@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"golang.org/x/net/idna"
+	"golang.org/x/text/unicode/norm"
 )
 
 type parsedURL struct {
@@ -378,20 +379,26 @@ func domainToASCII(d string) (string, bool) {
 		}
 	}
 	if fast {
-		lower := strings.ToLower(d)
-		for _, label := range strings.Split(lower, ".") {
-			if strings.HasPrefix(label, "xn--") {
-				fast = false
-				break
-			}
-		}
-		if fast {
-			return lower, true
-		}
+		// an ASCII domain is lowercased, its xn-- labels not decoded: what Node's URL (Ada) does
+		return strings.ToLower(d), true
 	}
 	a, err := uts46.ToASCII(d)
 	if err != nil {
 		return "", false
+	}
+	// UTS #46 since 15.1: an xn-- label with nothing after the prefix is an error; x/net/idna lets it
+	// through (as an empty label). The labels as mapped — separators, ignored code points removed,
+	// compatibility forms and case folded — are checked for it.
+	for _, label := range strings.FieldsFunc(d, func(r rune) bool { return r == '.' || r == 0x3002 || r == 0xFF0E || r == 0xFF61 }) {
+		label = strings.Map(func(r rune) rune {
+			if uts46Ignored(r) {
+				return -1
+			}
+			return r
+		}, label)
+		if norm.NFKC.String(strings.ToLower(norm.NFKC.String(label))) == "xn--" {
+			return "", false
+		}
 	}
 	return a, true
 }
@@ -628,3 +635,13 @@ func vCertifierURL(value string) *Error {
 }
 
 func regexpMust(s string) *regexp.Regexp { return regexp.MustCompile(s) }
+
+// uts46Ignored: the code points UTS #46 maps to nothing.
+func uts46Ignored(r rune) bool {
+	switch {
+	case r == 0xAD, r == 0x34F, r >= 0x180B && r <= 0x180F, r == 0x200B, r == 0x2060, r == 0x2064,
+		r >= 0xFE00 && r <= 0xFE0F, r == 0xFEFF, r >= 0x1BCA0 && r <= 0x1BCA3, r >= 0xE0100 && r <= 0xE01EF:
+		return true
+	}
+	return false
+}

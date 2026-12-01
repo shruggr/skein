@@ -219,8 +219,25 @@ for (const [wi, w] of nonceWallets.entries()) {
   }
 }
 
+// ---------------------------------------------------------------- TextDecoder (the nonce key ID's decoding)
+
+// 3000 byte strings of 1-24 bytes drawn mostly from UTF-8's lead and continuation bytes: what
+// toUTF8 (new TextDecoder().decode) makes of each, as UTF-8.
+const decode: Array<{ bytes: string; text: string }> = [];
+{
+  let x = 0x2545f491;
+  const r = (n: number) => { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x % n; };
+  const pick = [0x00, 0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf, 0xe0, 0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf3, 0xf4, 0xf5, 0xf7, 0xf8, 0xfe, 0xff, 0xbb];
+  for (let i = 0; i < 3000; i++) {
+    const n = 1 + r(24);
+    const b = Uint8Array.from({ length: n }, () => (r(4) === 0 ? r(256) : pick[r(pick.length)]!));
+    if (i % 7 === 0 && n >= 3) b.set([0xef, 0xbb, 0xbf], 0);
+    decode.push({ bytes: hex(b), text: hex(Buffer.from(new TextDecoder().decode(b), "utf8")) });
+  }
+}
+
 mkdirSync(OUT, { recursive: true });
-const out = { sdk: sdkVersion, signers, home, keyFileText, vars, parse, signed: signedOut, nonces };
+const out = { sdk: sdkVersion, signers, home, keyFileText, vars, parse, signed: signedOut, nonces, decode };
 // the temporary home is "<home>" in the file (the Go test puts its own there): the file is the same every run
 writeFileSync(join(OUT, "keys.json"), JSON.stringify(out, null, 1).replaceAll(home, "<home>") + "\n");
 console.log(`${join(OUT, "keys.json")}: ${signers.length} signers × ${handles.length} handles, ${vars.length} vars, ${parse.length} parse, ${signedOut.length} signed, ${nonces.length} nonce records`);

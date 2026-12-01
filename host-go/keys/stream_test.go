@@ -3,7 +3,6 @@ package keys
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"io"
 )
 
@@ -41,9 +40,4 @@ func (f *fixedReader) Read(p []byte) (int, error) {
 	n := copy(p, f.b)
 	f.b = f.b[n:]
 	return n, nil
-}
-
-func sha256hex(s string) string {
-	h := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(h[:])
 }

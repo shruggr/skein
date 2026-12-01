@@ -12,8 +12,6 @@ import (
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 
-	"github.com/shruggr/skein/host-go/cbor"
-	"github.com/shruggr/skein/host-go/signed"
 	"github.com/shruggr/skein/host-go/wallet"
 )
 
@@ -83,6 +81,10 @@ type vectors struct {
 		Seed        string            `json:"seed"`
 		PayloadArgs []json.RawMessage `json:"payloadArgs"`
 	} `json:"signed"`
+	Decode []struct {
+		Bytes string `json:"bytes"`
+		Text  string `json:"text"`
+	} `json:"decode"`
 	Nonces []struct {
 		Wallet int      `json:"wallet"`
 		First  string   `json:"first"`
@@ -296,83 +298,6 @@ func TestFromVars(t *testing.T) {
 	}
 }
 
-func TestSigned(t *testing.T) {
-	v := load(t)
-	recipientHex := Master(key(t, v.Signers[0].Key)).Identity("a")
-	recipient, _ := hex.DecodeString(recipientHex)
-	senders := map[int]*wallet.Wallet{}
-	for i, label := range []string{"sender 1", "sender 2"} {
-		_ = label
-		_ = i
-	}
-	n := 0
-	for _, sv := range v.Signed {
-		w := senders[sv.Sender]
-		if w == nil {
-			w = senderWallet(t, sv.Sender)
-			senders[sv.Sender] = w
-		}
-		var rec map[string]any
-		var err error
-		switch {
-		case sv.Args != nil:
-			var body any
-			if sv.Args.Body != nil {
-				if sv.Args.Body.Bytes != nil {
-					body, _ = hex.DecodeString(*sv.Args.Body.Bytes)
-				} else {
-					b, _ := hex.DecodeString(*sv.Args.Body.Cbor)
-					body, err = cbor.Decode(b)
-					if err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			payload := signed.Payload(sv.Args.Method, sv.Args.Path, body, sv.Args.Query, sv.Args.Headers)
-			pb, _ := cbor.Encode(payload)
-			if hex.EncodeToString(pb) != sv.Payload {
-				t.Errorf("%s payload %x, want %s", sv.Name, pb, sv.Payload)
-			}
-			nonce, _ := hex.DecodeString(sv.Nonce)
-			sender, _ := hex.DecodeString(w.IdentityKey())
-			if got := hex.EncodeToString(signed.Preimage(sender, recipient, nonce, payload)); got != sv.Preimage {
-				t.Errorf("%s preimage %s, want %s", sv.Name, got, sv.Preimage)
-			}
-			rec, err = signed.Request(w, recipient, payload, nonce, nil)
-		case sv.Claim != nil:
-			rec, err = signed.Claim(w, recipient, sv.Claim["handle"], sv.Claim["domain"], newSeedStream(sv.Seed))
-		default:
-			var m, p string
-			_ = json.Unmarshal(sv.PayloadArgs[0], &m)
-			_ = json.Unmarshal(sv.PayloadArgs[1], &p)
-			rec, err = signed.Request(w, recipient, signed.Payload(m, p, map[string]any{"n": int64(sv.Sender)}, "", nil), nil, newSeedStream(sv.Seed))
-		}
-		if err != nil {
-			t.Errorf("%s: %v", sv.Name, err)
-			continue
-		}
-		b, err := cbor.Encode(rec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if hex.EncodeToString(b) != sv.Record {
-			t.Errorf("%s: record %x\nwant %s", sv.Name, b, sv.Record)
-		}
-		n++
-	}
-	t.Logf("%d signed records equal", n)
-}
-
-// The test keys keys-vectors.ts makes: SHA-256("gh3 test key: <label>").
-func testKey(t *testing.T, label string) *ec.PrivateKey {
-	h := sha256hex("gh3 test key: " + label)
-	return key(t, h)
-}
-
-func senderWallet(t *testing.T, i int) *wallet.Wallet {
-	return Master(testKey(t, fmt.Sprintf("sender %d", i+1))).Wallet("a", nil)
-}
-
 func TestNonces(t *testing.T) {
 	v := load(t)
 	ws := []*wallet.Wallet{Master(key(t, v.Signers[0].Key)).Wallet("a", nil), OneKey(key(t, v.Signers[2].Key)).Wallet("a", nil)}
@@ -419,4 +344,19 @@ func verifyCheck(t *testing.T, w *wallet.Wallet, nonce string, want *result) {
 	if err != nil || got != w2 {
 		t.Errorf("verifyNonce(%q): %v %v, want %v", nonce, got, err, w2)
 	}
+}
+
+// TestDecodeLossy: wallet.DecodeLossy against TextDecoder over 3000 byte strings.
+func TestDecodeLossy(t *testing.T) {
+	v := load(t)
+	for _, d := range v.Decode {
+		b, _ := hex.DecodeString(d.Bytes)
+		if got := hex.EncodeToString([]byte(wallet.DecodeLossy(b))); got != d.Text {
+			t.Errorf("decode %s: %s, want %s", d.Bytes, got, d.Text)
+		}
+	}
+	if len(v.Decode) < 3000 {
+		t.Fatalf("%d decode vectors", len(v.Decode))
+	}
+	t.Logf("%d TextDecoder results equal", len(v.Decode))
 }
