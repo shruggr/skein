@@ -35,7 +35,12 @@
 //                   has the same tip anchor; each block checked against our
 //                   headers (its hash, the BUMP's root for every txid) before
 //                   any transaction is fetched (a height we hold no header for
-//                   yet ends the range: the next changed beat resumes it); per
+//                   yet ends the range: the next changed beat resumes it; no
+//                   range is planned above our own header tip, whatever tip
+//                   the peer claims — the locator's heights must be heights,
+//                   an integer 0..2^32-1, its agreed one not above its tip,
+//                   else the answer is a bad one: a line, the reconcile ends,
+//                   the peer is not dropped); per
 //                   block, each txid we do not list mined (skein 0.6.0, D3):
 //                   held by the chain app → its own path cut from the block's
 //                   BUMP (`MerklePath.extract`) admitted as ONE proof event in
@@ -44,8 +49,16 @@
 //                   per (handle, txid) while in flight, whatever path names
 //                   it), block by block in height order, no wait for it to land
 //                   (the 10-31 decision). A peer whose
-//                   list fails the check is dropped for the rest of the host's
-//                   run.
+//                   list fails the check (a BLOCK that fails against our
+//                   headers) is dropped for the rest of the host's run. A
+//                   path we fail to cut from a block that checked is not the
+//                   peer lying: that one transaction is skipped with a line
+//                   (its proof comes by the broadcaster's route or a later
+//                   beat) and the rest of the block and the blocks after it
+//                   go on. A level-0-only BUMP (every leaf of the block at
+//                   level 0, BRC-74 allows it) leaves out the duplicate of
+//                   an odd block's last leaf, which `MerklePath.extract`
+//                   (@bsv/sdk 2.8.6) needs: `cutPath` writes it in first.
 //   the tail        the reconcile's second half: when the mined side is equal
 //                   (its tip anchor is ours at its height, or neither has one)
 //                   and its `tailDigest` is not ours (our own beacon's body),
@@ -145,6 +158,8 @@ interface Admitted { topic: string; blocks: AdmittedBlock[]; nextHeight: number 
 interface Announced { app: string; topic: string; peers: string[]; tried: Set<string>; fetching: boolean }
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
+/** A block height: an integer 0..2^32-1 (our headers are keyed by a u32). */
+const isHeight = (v: number) => Number.isInteger(v) && v >= 0 && v <= 0xffff_ffff;
 const HEX64 = /^[0-9a-f]{64}$/;
 
 /** A peer ID's string from its multihash bytes. */
@@ -383,21 +398,34 @@ export class OverlaySync {
       locator: mine.anchors.map((x) => ({ height: x.height, anchor: Uint8Array.from(Buffer.from(x.anchor, "hex")) })),
     });
     if (typeof answer.tipHeight !== "number" || typeof answer.genesisHeight !== "number") return true;
+    // The peer's numbers size the work below: each a height, the agreed one not above its tip.
+    for (const k of ["genesisHeight", "tipHeight", "agreedHeight"] as const) {
+      const v = answer[k];
+      if (typeof v === "number" && !isHeight(v)) throw new Error(`${peer}: locator: ${k} ${v} is not a height`);
+    }
+    if (typeof answer.agreedHeight === "number" && answer.agreedHeight > answer.tipHeight) throw new Error(`${peer}: locator: agreedHeight ${answer.agreedHeight} is above tipHeight ${answer.tipHeight}`);
     const from = typeof answer.agreedHeight === "number" ? answer.agreedHeight + 1 : answer.genesisHeight;
     const to = answer.tipHeight;
     if (from > to) return true;
+    // No range planned above what we can check: our own header tip.
+    const top = await this.headerTip(handle, from, to);
+    if (top < from) {
+      this.say(handle, `${topic}: no header of ours at ${from} yet: ${peer}'s ${from}..${to} left for its next changed beat`);
+      return false;
+    }
     // The peers whose last beat has the same tip anchor: the ranges are spread across them.
     const agreeing = [peer, ...(tip ? this.o.beats(handle, `${topic}${LIVE}`).filter((b) => {
       if (b.from === peer || b.from === this.o.self(handle) || this.isDropped(handle, b.from)) return false;
       const t = OverlaySync.fields(b.body);
       return t?.tipHeight === tip.height && t.tipAnchor instanceof Uint8Array && hex(t.tipAnchor) === tip.anchor;
     }).map((b) => b.from) : [])];
-    this.say(handle, `${topic}: agreed with ${peer} through ${from - 1}; pulling ${from}..${to} from ${agreeing.length} peer(s)`);
+    this.say(handle, `${topic}: agreed with ${peer} through ${from - 1}; pulling ${from}..${top} from ${agreeing.length} peer(s)`);
+    if (top < to) this.say(handle, `${topic}: no header of ours above ${top} yet: ${peer}'s ${top + 1}..${to} left for its next changed beat`);
     const span = this.o.rangeHeights ?? 1_000;
     const ranges: Array<{ from: number; to: number; peer: string }> = [];
-    for (let h = from, i = 0; h <= to; h += span, i++) ranges.push({ from: h, to: Math.min(to, h + span - 1), peer: agreeing[i % agreeing.length]! });
+    for (let h = from, i = 0; h <= top; h += span, i++) ranges.push({ from: h, to: Math.min(top, h + span - 1), peer: agreeing[i % agreeing.length]! });
     const lists = await Promise.all(ranges.map(async (r) => ({ r, blocks: await this.pullRange(handle, topic, r.peer, r.from, r.to).catch((e) => { this.say(handle, `${topic}: ${r.from}..${r.to} from ${r.peer}: ${(e as Error).message}`); return undefined; }) })));
-    let whole = true;
+    let whole = top === to;
     for (const { r, blocks } of lists) {
       if (!blocks) { whole = false; continue; }
       const ok = await this.checked(handle, topic, r.peer, blocks);
@@ -418,14 +446,37 @@ export class OverlaySync {
         for (const txid of b.txids.filter((t) => !ours.has(t))) {
           if (this.stopped) return whole;
           if (await this.o.holdsTx(handle, txid)) {
-            mp ??= MerklePath.fromHex(b.bump);
-            await this.o.proof(handle, txid, Uint8Array.from(mp.extract([txid]).toBinary()))
+            let path: Uint8Array;
+            try {
+              mp ??= MerklePath.fromHex(b.bump);
+              path = Uint8Array.from(cutPath(mp, txid).toBinary());
+            } catch (e) {
+              // The block checked: a path we fail to cut is not the peer lying. This one skipped; the rest go on.
+              this.say(handle, `${topic}: ${txid}'s path at ${b.height} not cut (${(e as Error).message}): skipped`);
+              continue;
+            }
+            await this.o.proof(handle, txid, path)
               .catch((e) => this.say(handle, `${topic}: ${txid}'s proof at ${b.height}: ${(e as Error).message}`));
           } else await this.announce(handle, app, topic, txid, r.peer);
         }
       }
     }
     return whole;
+  }
+
+  /**
+   * The highest height in `from - 1 .. to` we hold a header for (the chain state's headers run unbroken
+   * up to its tip): `to` when we hold it (one read), else found by halving (at most 32 reads);
+   * `from - 1`: none in the range.
+   */
+  private async headerTip(handle: string, from: number, to: number): Promise<number> {
+    if (await this.o.header(handle, to)) return to;
+    let lo = from - 1, hi = to;
+    while (hi - lo > 1) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      if (await this.o.header(handle, mid)) lo = mid; else hi = mid;
+    }
+    return lo;
   }
 
   /** The peer's admitted lists for `from..to`, every page. */
@@ -437,6 +488,8 @@ export class OverlaySync {
       out.push(...blocks);
       const next = a.nextHeight;
       if (typeof next === "number" && next <= h) throw new Error("nextHeight does not advance");
+      // An integer, or the pages of one range are not bounded by its heights.
+      if (typeof next === "number" && !isHeight(next)) throw new Error(`nextHeight ${next} is not a height`);
       h = typeof next === "number" ? next : null;
     }
     return out;
@@ -496,6 +549,25 @@ export class OverlaySync {
     this.say(handle, `${topic}: ${txid} from ${peer}: ${r.verdict}${r.reason ? ` (${r.reason})` : ""}`);
     return false;
   }
+}
+
+/**
+ * `txid`'s own path cut from a block's BUMP `mp`: `mp.extract([txid])` (@bsv/sdk 2.8.6), save for the
+ * one shape it cannot cut — a level-0-only BUMP (every leaf at level 0) and `txid` the last leaf of an
+ * odd level 0 (block of 3, 5, 7 … transactions): there its sibling is the leaf itself (BRC-74's
+ * duplicate), which a level-0-only BUMP may leave out and extract does not write in, so the cut
+ * path (more than one level) has no sibling at height 0 ("Missing hash for index N at height 0").
+ * The duplicate marker is written into level 0 first; every other shape is extract's own (the bytes
+ * unchanged). A multi-level BUMP carries its duplicates (BRC-74; @bsv/sdk refuses one without them).
+ */
+export function cutPath(mp: MerklePath, txid: string): MerklePath {
+  const level0 = mp.path[0]!;
+  const last = level0.reduce((m, l) => Math.max(m, l.offset), 0);
+  const leaf = level0.find((l) => l.hash === txid);
+  if (mp.path.length === 1 && level0.length > 1 && leaf?.offset === last && last % 2 === 0) {
+    return new MerklePath(mp.blockHeight, [[...level0, { offset: last + 1, duplicate: true }]]).extract([txid]);
+  }
+  return mp.extract([txid]);
 }
 
 // ---------------------------------------------------------------- reads of an instance's chain state (moved from image-chain.ts, skein next)

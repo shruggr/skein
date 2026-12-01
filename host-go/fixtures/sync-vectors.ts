@@ -24,7 +24,7 @@ import { gunzipSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import * as dagCbor from "@ipld/dag-cbor";
 import { MerklePath } from "@bsv/sdk";
-import { chainHeader, chainHolds, OverlaySync } from "../../src/host/sync.ts";
+import { chainHeader, chainHolds, cutPath, OverlaySync } from "../../src/host/sync.ts";
 import { openSqliteSetStore } from "../../src/host/stores.ts";
 import { txCid } from "../../src/host/feeds.ts";
 import { headTree } from "../../src/runtime/heads.ts";
@@ -588,6 +588,45 @@ const scenarios: Array<Record<string, unknown>> = [];
   w.done();
 }
 
+// build-syncfix (2026-12-01): a path that cannot be cut, and a peer's numbers bounded by our own headers.
+{ // a block that checked, one txid whose path cannot be cut (a number: @bsv/sdk's computeRoot takes it as any leaf): skipped with a line, the rest go on
+  const a = new FakeOverlay([]);
+  const b = new FakeOverlay(Object.entries(BLOCKS).filter(([h]) => Number(h) <= 6).flatMap(([h, ts]) => ts.map((t) => [Number(h), t] as [number, string])));
+  a.chainHolds.add(7 as unknown as string); a.chainHolds.add(BLOCKS[5]![2]!); a.chainHolds.add(BLOCKS[6]![0]!);
+  const w = world("pull: a path that cannot be cut is skipped, the rest go on", { a, b }, {
+    answerWith: (p, req) => req.kind === "admitted" && p === peerOf("b") ? {
+      kind: "admitted", topic: req.topic, nextHeight: null, blocks: [5, 6].map((h) => ({ height: h, blockHash: hashOf(h), txids: h === 5 ? [BLOCKS[5]![0], 7, BLOCKS[5]![2]] : BLOCKS[h], bump: bumpOf(h, BLOCKS[h]!).toHex() })),
+    } : req.kind === "locator" ? { kind: "locator", topic: req.topic, genesisHeight: 5, tipHeight: 6 } : undefined,
+  });
+  w.reconnect("a", "b");
+  await w.idle("a");
+  w.done();
+}
+{ // a claimed tip: 2^53-1 (no height: a bad answer), 4294967295 (bounded by our header tip, 13), our tip below its genesis
+  const all = Object.entries(BLOCKS).flatMap(([h, ts]) => ts.map((t) => [Number(h), t] as [number, string]));
+  for (const [name, locator, range] of [
+    ["bound: a claimed tip of 2^53-1 is a bad answer", { genesisHeight: 2, tipHeight: 2 ** 53 - 1 }, 0],
+    ["bound: a claimed tip of 4294967295 pulls up to our header tip", { genesisHeight: 2, tipHeight: 4294967295 }, 3],
+    ["bound: our header tip below its genesis asks nothing", { genesisHeight: 20, tipHeight: 4294967295 }, 0],
+    ["bound: odd locator numbers are bad answers", undefined, 0],
+  ] as const) {
+    const odd = [{ genesisHeight: 2.5, tipHeight: 13 }, { genesisHeight: -1, tipHeight: 13 }, { genesisHeight: 2, tipHeight: 1e300 }, { genesisHeight: 2, tipHeight: 13, agreedHeight: 0.5 }, { genesisHeight: 2, tipHeight: 13, agreedHeight: 14 }];
+    let n = 0;
+    const w = world(name, { a: new FakeOverlay([]), b: new FakeOverlay(all) }, {
+      answerWith: (_p, req) => req.kind === "locator" ? { kind: "locator", topic: req.topic, ...(locator ?? odd[n++]) } : undefined,
+      ...(range ? { range } : {}),
+    });
+    for (let i = 0; i < (locator ? 1 : odd.length); i++) { w.reconnect("a", "b"); await w.idle("a"); }
+    w.done();
+  }
+  const w = world("bound: a nextHeight that is not a height ends the range", { a: new FakeOverlay([]), b: new FakeOverlay(all) }, {
+    answerWith: (_p, req) => req.kind === "admitted" ? { kind: "admitted", topic: req.topic, blocks: [], nextHeight: (req.fromHeight as number) + 0.5 } : undefined,
+  });
+  w.reconnect("a", "b");
+  await w.idle("a");
+  w.done();
+}
+
 writeFileSync(join(OUT, "flows.json"), JSON.stringify(scenarios, null, 1) + "\n");
 console.log(`flows.json: ${scenarios.length} scenarios, ${scenarios.reduce((n, s) => n + (s.trace as unknown[]).length, 0)} calls`);
 
@@ -604,6 +643,8 @@ function mpCase(h: string, txids: string[] = []) {
   c.roots = leaves.map((t) => { try { return { txid: t, root: mp.computeRoot(t) }; } catch (e) { return { txid: t, error: (e as Error).message }; } });
   try { c.root = mp.computeRoot(); } catch (e) { c.rootError = (e as Error).message; }
   c.extracts = leaves.map((t) => { try { return { txid: t, hex: mp.extract([t]).toHex() }; } catch (e) { return { txid: t, error: (e as Error).message }; } });
+  // build-syncfix: sync's own cut (extract, the duplicate of an odd level-0-only BUMP's last leaf written in first)
+  c.cuts = leaves.map((t) => { try { return { txid: t, hex: cutPath(mp, t).toHex() }; } catch (e) { return { txid: t, error: (e as Error).message }; } });
   merkle.push(c);
 }
 let seed = 0x5eed;
@@ -646,6 +687,26 @@ for (let k = 0; k < 400; k++) {
   const pos = rnd(b.length);
   b[pos] = rnd(3) === 0 ? b[pos]! ^ 1 : rnd(256);
   mpCase(b.toString("hex"));
+}
+// build-syncfix: blocks of 14..17 level-0-only, and every one-leaf multi-level path (ARC's and the chain
+// module's shape: each missing right sibling a duplicate) of blocks of 1..17.
+for (let n = 1; n <= 17; n++) {
+  const ts = Array.from({ length: n }, (_, i) => txidOf(`c ${n}.${i}`));
+  const height = 2000 + n;
+  if (n >= 14) mpCase(new MerklePath(height, [ts.map((t, i) => ({ offset: i, hash: t, txid: true }))]).toHex());
+  let lv: Buffer[] = ts.map(rev);
+  const levels: Buffer[][] = [lv];
+  while (lv.length > 1) { const nx: Buffer[] = []; for (let j = 0; j < lv.length; j += 2) nx.push(sha256d(Buffer.concat([lv[j]!, lv[j + 1] ?? lv[j]!]))); levels.push(lv = nx); }
+  for (let i = 0; i < n && n > 1; i++) {
+    const path = [];
+    for (let k = 0; k < levels.length - 1; k++) {
+      const so = (i >> k) ^ 1;
+      const level: Array<{ offset: number; hash?: string; txid?: boolean; duplicate?: boolean }> = k === 0 ? [{ offset: i, hash: ts[i], txid: true }] : [];
+      level.push(so < levels[k]!.length ? { offset: so, hash: Buffer.from(levels[k]![so]!).reverse().toString("hex") } : { offset: so, duplicate: true });
+      path.push(level.sort((x, y) => x.offset - y.offset));
+    }
+    mpCase(new MerklePath(height, path).toHex());
+  }
 }
 writeFileSync(join(OUT, "merkle.json"), JSON.stringify(merkle) + "\n");
 console.log(`merkle.json: ${merkle.length} cases`);

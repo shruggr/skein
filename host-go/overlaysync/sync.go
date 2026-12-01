@@ -15,6 +15,13 @@
 //	                      last beat has the same tip; each block checked against OUR chain state's
 //	                      header before anything is fetched; a txid we lack: held by the chain app → ONE
 //	                      proof (its path cut from the block's BUMP), else fetched as an announced one.
+//	                      No range is planned above OUR header tip whatever tip the peer claims; the
+//	                      locator's heights must be heights (an integer 0..2^32-1, agreed not above tip),
+//	                      else a bad answer: a line, the reconcile ends, the peer kept. A block that
+//	                      fails against our headers drops the peer for the rest of the run; a path we
+//	                      fail to cut from a block that checked is not the peer lying: that transaction
+//	                      skipped with a line, the rest go on (cut: the duplicate an odd level-0-only
+//	                      BUMP leaves out written in first).
 //	the tail              the mined side equal and the tail digest not ours: `{kind: "tail"}`, each txid
 //	                      we do not hold fetched (parents first: the peer's order).
 //	a start               Reconnect: the locator and the tail asked at once, no beat.

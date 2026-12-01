@@ -70,12 +70,31 @@ func (s *Sync) catchUp(handle, app, topic, peer string, tip *tipRef) (bool, erro
 	if !okT || !okG {
 		return true, nil
 	}
+	// The peer's numbers size the work below: each a height, the agreed one not above its tip.
+	for _, k := range []string{"genesisHeight", "tipHeight", "agreedHeight"} {
+		if v, ok := jsNumber(prop(answer, k)); ok && !isHeight(v) {
+			return false, fmt.Errorf("%s: locator: %s %s is not a height", peer, k, jsNumString(v))
+		}
+	}
+	agreed, okA := jsNumber(prop(answer, "agreedHeight"))
+	if okA && agreed > to {
+		return false, fmt.Errorf("%s: locator: agreedHeight %s is above tipHeight %s", peer, jsNumString(agreed), jsNumString(to))
+	}
 	from := genesis
-	if agreed, ok := jsNumber(prop(answer, "agreedHeight")); ok {
+	if okA {
 		from = agreed + 1
 	}
 	if from > to {
 		return true, nil
+	}
+	// No range planned above what we can check: our own header tip.
+	top, err := s.headerTip(handle, from, to)
+	if err != nil {
+		return false, err
+	}
+	if top < from {
+		s.say(handle, fmt.Sprintf("%s: no header of ours at %s yet: %s's %s..%s left for its next changed beat", topic, jsNumString(from), peer, jsNumString(from), jsNumString(to)))
+		return false, nil
 	}
 	// The peers whose last beat has the same tip anchor: the ranges are spread across them.
 	agreeing := []string{peer}
@@ -96,14 +115,17 @@ func (s *Sync) catchUp(handle, app, topic, peer string, tip *tipRef) (bool, erro
 			}
 		}
 	}
-	s.say(handle, fmt.Sprintf("%s: agreed with %s through %s; pulling %s..%s from %d peer(s)", topic, peer, jsNumString(from-1), jsNumString(from), jsNumString(to), len(agreeing)))
+	s.say(handle, fmt.Sprintf("%s: agreed with %s through %s; pulling %s..%s from %d peer(s)", topic, peer, jsNumString(from-1), jsNumString(from), jsNumString(top), len(agreeing)))
+	if top < to {
+		s.say(handle, fmt.Sprintf("%s: no header of ours above %s yet: %s's %s..%s left for its next changed beat", topic, jsNumString(top), peer, jsNumString(top+1), jsNumString(to)))
+	}
 	span := float64(s.o.RangeHeights)
 	if span == 0 {
 		span = 1000
 	}
 	var ranges []rng
-	for h, i := from, 0; h <= to; h, i = h+span, i+1 {
-		ranges = append(ranges, rng{h, math.Min(to, h+span-1), agreeing[i%len(agreeing)]})
+	for h, i := from, 0; h <= top; h, i = h+span, i+1 {
+		ranges = append(ranges, rng{h, math.Min(top, h+span-1), agreeing[i%len(agreeing)]})
 	}
 	lists := make([][]any, len(ranges))
 	failed := make([]bool, len(ranges))
@@ -122,7 +144,7 @@ func (s *Sync) catchUp(handle, app, topic, peer string, tip *tipRef) (bool, erro
 		}()
 	}
 	wg.Wait()
-	whole := true
+	whole := top == to
 	for i, r := range ranges {
 		if failed[i] {
 			whole = false
@@ -161,18 +183,25 @@ func (s *Sync) catchUp(handle, app, topic, peer string, tip *tipRef) (bool, erro
 					return false, err
 				}
 				if held {
+					var path []byte
 					if mp == nil {
 						bump, _ := prop(b, "bump").(string)
-						if mp, err = bumpFromHex(bump); err != nil {
-							return false, err
+						mp, err = bumpFromHex(bump)
+					}
+					if err == nil {
+						var c *merklePath
+						if c, err = mp.cut(t); err == nil {
+							path = c.toBinary()
 						}
 					}
-					txid, _ := t.(string)
-					cut, err := mp.extract([]string{txid})
 					if err != nil {
-						return false, err
+						// The block checked: a path we fail to cut is not the peer lying. This one
+						// skipped; the rest go on.
+						s.say(handle, fmt.Sprintf("%s: %s's path at %s not cut (%s): skipped", topic, jsString(t), jsString(prop(b, "height")), err))
+						continue
 					}
-					if err := s.o.Proof(handle, txid, cut.toBinary()); err != nil {
+					txid, _ := t.(string)
+					if err := s.o.Proof(handle, txid, path); err != nil {
 						s.say(handle, fmt.Sprintf("%s: %s's proof at %s: %s", topic, txid, jsString(prop(b, "height")), err))
 					}
 					continue
@@ -185,6 +214,36 @@ func (s *Sync) catchUp(handle, app, topic, peer string, tip *tipRef) (bool, erro
 		}
 	}
 	return whole, nil
+}
+
+// isHeight: a block height — an integer 0..2^32-1 (our headers are keyed by a u32).
+func isHeight(v float64) bool { return v == math.Trunc(v) && v >= 0 && v <= math.MaxUint32 }
+
+// headerTip: the highest height in from-1..to we hold a header for (the chain state's headers run
+// unbroken up to its tip): to when we hold it (one read), else found by halving (at most 32 reads);
+// from-1: none in the range.
+func (s *Sync) headerTip(handle string, from, to float64) (float64, error) {
+	h, err := s.header(handle, to)
+	if err != nil {
+		return 0, err
+	}
+	if h != nil {
+		return to, nil
+	}
+	lo, hi := from-1, to
+	for hi-lo > 1 {
+		mid := lo + math.Floor((hi-lo)/2)
+		h, err := s.header(handle, mid)
+		if err != nil {
+			return 0, err
+		}
+		if h != nil {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo, nil
 }
 
 // oursIn: the txids our overlay lists mined in r (fn `admitted`, every page).
@@ -245,6 +304,10 @@ func (s *Sync) pullRange(handle, topic, peer string, from, to float64) ([]any, e
 		next, ok := jsNumber(prop(a, "nextHeight"))
 		if ok && next <= h {
 			return nil, fmt.Errorf("nextHeight does not advance")
+		}
+		// An integer, or the pages of one range are not bounded by its heights.
+		if ok && !isHeight(next) {
+			return nil, fmt.Errorf("nextHeight %s is not a height", jsNumString(next))
 		}
 		h, more = next, ok
 	}
