@@ -46,6 +46,8 @@ var (
 	ErrBadName = errors.New("store: a set name is not empty and holds no 0x00 byte")
 	// ErrNotRecord: a host record key that is empty or starts with a block, member or pointer tag.
 	ErrNotRecord = errors.New("store: not a host record key")
+	// ErrInstance: DeleteSet of a set that has a host record (InstanceKey(set)): an instance.
+	ErrInstance = errors.New("store: the set is an instance (it has a host record): not deleted")
 )
 
 // Store is one store id as the kernel's skein_store imports see it. A Store made by Writer is used
@@ -95,7 +97,9 @@ type Engine interface {
 	// ScanRecords calls fn for every host record whose key starts with prefix, in key order.
 	ScanRecords(prefix []byte, fn func(key, value []byte) error) error
 	// DeleteSet removes the set's memberships and pointers (block bytes stay: nothing collects
-	// unreferenced blocks in step 1). For a scratch set; never for a set in use.
+	// unreferenced blocks in step 1). Allowed on any set WITHOUT a host record (InstanceKey(set)):
+	// a scratch set, or a set left by a failed boot or by a crash between a boot and the host
+	// writing the instance's record. A set with a host record is an instance: ErrInstance.
 	DeleteSet(set string) error
 	Close() error
 }

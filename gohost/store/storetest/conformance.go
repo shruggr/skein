@@ -442,6 +442,33 @@ func Run(t *testing.T, eng Engine) {
 		must(t, move(s, "state", p, nil)) // the set may be made again
 	})
 
+	t.Run("delete a set without a host record (a failed boot); refused for an instance", func(t *testing.T) {
+		e := eng.New(t)
+		defer e.Close()
+		// A set a boot left with blocks and a state pointer, and no host record: deleted, booted again.
+		left := writer(t, e, "ov1")
+		c, d := blk("genesis")
+		must(t, move(left, "state", c, nil, d))
+		must(t, e.DeleteSet("ov1"))
+		wantGet(t, left, c, nil)
+		wantPtr(t, left, "state", nil)
+		must(t, move(left, "state", c, nil, d))
+		// Once the host wrote its record, the set is an instance: refused, nothing removed.
+		must(t, e.PutRecords(store.KV{Key: store.InstanceKey("ov1"), Value: []byte("rec")}))
+		if err := e.DeleteSet("ov1"); !errors.Is(err, store.ErrInstance) {
+			t.Fatalf("DeleteSet of an instance: %v, want ErrInstance", err)
+		}
+		wantGet(t, left, c, d)
+		wantPtr(t, left, "state", c)
+		if !bytes.Equal(view(t, e, "ov1").At(), c) {
+			t.Fatal("a refused DeleteSet changed the durable state")
+		}
+		// Another set's record does not protect this one.
+		must(t, writer(t, e, "ov2").Put(c, d))
+		must(t, e.DeleteSet("ov2"))
+		wantGet(t, writer(t, e, "ov2"), c, nil)
+	})
+
 	t.Run("names", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
