@@ -1,0 +1,39 @@
+[
+ {
+  "do": "put a n0..n1029",
+  "size": 1024,
+  "n0": null,
+  "n5": null,
+  "n6": {
+   "client": "c6",
+   "clientNonce": "k6"
+  },
+  "n1029": {
+   "client": "c1029",
+   "clientNonce": "k1029"
+  }
+ },
+ {
+  "do": "put n6 again, put new",
+  "size": 1024,
+  "n6": null,
+  "n7": {
+   "client": "c7",
+   "clientNonce": "k7"
+  },
+  "new": {
+   "client": "new",
+   "clientNonce": "new"
+  }
+ },
+ {
+  "do": "put b n0, forget a",
+  "sizeA": 0,
+  "sizeB": 1,
+  "b0": {
+   "client": "b",
+   "clientNonce": "b"
+  },
+  "a6": null
+ }
+]
