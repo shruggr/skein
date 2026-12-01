@@ -4,11 +4,14 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { decode, encode } from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
+import * as Digest from "multiformats/hashes/digest";
 import { Kernel, MemoryStore } from "./kernel.js";
 
 const WASM = fileURLToPath(new URL("../zig-out/web/skein-kernel.wasm", import.meta.url));
@@ -245,4 +248,89 @@ test("kernel.js (WP-K2): a save that finds the pointer moved fails the frame —
   }
   k.close();
   assert.equal(String(CID.decode(store.getPointer("state"))), String(otherCid)); // the close wrote nothing
+});
+
+// WP-K6b: skein_boot — an instance made from a tree of files, as the host does it: walk the folder
+// (every regular file, `.git` skipped), put each file as a git blob object into a source store, call.
+const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+
+function gitBlob(store, bytes) {
+  const object = Buffer.concat([Buffer.from(`blob ${bytes.length}\0`), bytes]);
+  const cid = CID.create(1, 0x78, Digest.create(0x11, createHash("sha1").update(object).digest()));
+  store.putBlock(cid.bytes, new Uint8Array(object));
+  return cid;
+}
+
+function walk(store, dir, at = "") {
+  const out = [];
+  for (const name of readdirSync(join(dir, at)).sort()) {
+    const rel = at ? `${at}/${name}` : name;
+    const st = statSync(join(dir, rel));
+    if (st.isDirectory()) { if (name !== ".git") out.push(...walk(store, dir, rel)); continue; }
+    out.push({ path: rel, mode: st.mode & 0o100 ? "100755" : "100644", blob: gitBlob(store, readFileSync(join(dir, rel))) });
+  }
+  return out;
+}
+
+function nodeImage(src) {
+  const image = walk(src, join(ROOT, "images/default"));
+  image.push({ path: "etc/apps.json", mode: "100644", blob: gitBlob(src, Buffer.from(JSON.stringify({ install: ["../chain"] }))) });
+  return image;
+}
+const bootArgs = (image, apps) => encode({ image, apps, identity: IDENTITY, handle: "node", domain: "localhost", network: "regtest", time: [1764547200, 0] });
+
+test("kernel.js: boot — the node image: first the entry it still needs, then made; closed after; opened: routes, tip, cursor", async () => {
+  const src = new MemoryStore(), dst = new MemoryStore();
+  const k = await Kernel.load(readFileSync(WASM), { stores: { 1: src, 2: dst }, peers: { notify() {} } });
+  const image = nodeImage(src);
+
+  // No files for the chain app yet: the kernel names the entry; nothing written.
+  const need = decode(k.boot(1, 2, bootArgs(image, {})));
+  assert.deepEqual(need, { need: ["../chain"] });
+  assert.equal(dst.blocks.size, 0);
+  assert.equal(dst.getPointer("state"), undefined);
+
+  const chain = walk(src, join(ROOT, "kernel-zig/test/boot/chain"));
+  const before = src.blocks.size;
+  const made = decode(k.boot(1, 2, bootArgs(image, { "../chain": chain })));
+  assert.deepEqual(made.apps, ["chain"]);
+  assert.equal(made.own_chain, true);
+  for (const f of ["entry", "genesis", "tree"]) assert.ok(CID.asCID(made[f]), f);
+  assert.equal(src.blocks.size, before); // the source is only read
+  assert.equal(src.getPointer("state"), undefined);
+
+  // Nothing is open after boot: a writer opens; the instance is entry 0 processed.
+  k.open(2);
+  const call = (op, v) => decode(k.call(encode({ op, v: v ?? null })));
+  const st = decode(k.state()).ok;
+  assert.equal(st.cursor, 1);
+  assert.equal(String(st.log), String(made.entry));
+  assert.equal(String(call("tip").ok), String(made.entry));
+  const rows = call("routes").ok.rows;
+  assert.equal(rows.length, 8);
+  assert.deepEqual(rows.slice(5).map((r) => r.name ?? r.path), ["chain", "chain/proof", "/chain/rejected"]);
+  assert.equal(String(call("head", "main").ok), String(made.tree));
+  assert.ok(CID.asCID(call("head", "chain/app").ok));
+  assert.equal(String(CID.decode(dst.getPointer("state"))), String(st.state));
+  k.close();
+});
+
+test("kernel.js: boot — a refusal leaves dst without a block or a pointer; refused while open; refused over an instance", async () => {
+  const src = new MemoryStore(), dst = new MemoryStore();
+  const k = await Kernel.load(readFileSync(WASM), { stores: { 1: src, 2: dst, 3: new MemoryStore() }, peers: { notify() {} } });
+  const image = nodeImage(src).filter((f) => f.path !== "etc/routes.json");
+  assert.throws(() => k.boot(1, 2, bootArgs(image, {})), /etc\/routes\.json: missing/);
+  assert.equal(dst.blocks.size, 0);
+  assert.equal(dst.getPointer("state"), undefined);
+  assert.throws(() => k.boot(1, 2, Uint8Array.from([0xff])), /args malformed: not dag-cbor/);
+
+  k.open(3);
+  assert.throws(() => k.boot(1, 2, bootArgs(nodeImage(src), {})), /already open/);
+  k.close();
+
+  const chain = walk(src, join(ROOT, "kernel-zig/test/boot/chain"));
+  decode(k.boot(1, 2, bootArgs(nodeImage(src), { "../chain": chain })));
+  const ptr = dst.getPointer("state");
+  assert.throws(() => k.boot(1, 2, bootArgs(nodeImage(src), { "../chain": chain })), /dst not empty: it has a state/);
+  assert.equal(String(CID.decode(dst.getPointer("state"))), String(CID.decode(ptr)));
 });

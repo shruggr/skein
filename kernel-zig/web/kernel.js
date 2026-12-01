@@ -314,6 +314,17 @@ export class Kernel {
   openView(id, cid) { const c = this.push(cid); try { this.check(this.x.skein_open_view(id, c[0], c[1])); } finally { this.release(c); } }
   /** Drop what is open (writer, view, chain holder) without writing; the compiled programs are kept. */
   close() { this.check(this.x.skein_close()); }
+  /**
+   * WP-K6b: an instance made from a tree of files. Store `src` holds the files as git blob objects;
+   * store `dst` is the new instance's (it must hold no state pointer); `args` dag-cbor {image, apps,
+   * identity, handle, domain, network?, time}. Nothing may be open; nothing is open after. The answer's
+   * dag-cbor: {entry, genesis, tree, apps, own_chain} (made) | {need: [<entry>, …]} (nothing written:
+   * give those install entries' files in `apps` and call again). A refusal or failure throws.
+   */
+  boot(src, dst, args) {
+    const p = this.push(args);
+    try { return this.result(this.check(this.x.skein_boot(src, dst, p[0], p[1]))); } finally { this.release(p); }
+  }
   /** A call's return value: a failure (< 0) throws with the kernel's message. */
   check(r) { if (r < 0) throw new Error(`kernel: ${dec.decode(this.result(-r - 1))}`); return r; }
   putBlock(cid, bytes) {

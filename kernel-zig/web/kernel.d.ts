@@ -51,6 +51,8 @@ export declare class Kernel {
   open(id: number): void;
   openView(id: number, cid: Uint8Array): void;
   close(): void;
+  /** WP-K6b: an instance from a tree of files (dag-cbor args) into store `dst`; the dag-cbor answer. */
+  boot(src: number, dst: number, args: Uint8Array): Uint8Array;
   putBlock(cid: Uint8Array, bytes: Uint8Array): void;
   getBlock(cid: Uint8Array): Uint8Array | undefined;
   call(frame: Uint8Array): Uint8Array;

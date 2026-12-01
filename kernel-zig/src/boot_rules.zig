@@ -45,10 +45,11 @@ pub const Input = struct {
 
 /// Where blocks come from: the bytes stored under a CID (a git blob object for a git-raw CID, a
 /// module for a raw one), or null when the source has none. Called only for CIDs the input names.
+/// Its only error is a failure to allocate (WP-K6b, ruling Q4: never taken for "not in the source").
 pub const Source = struct {
     ctx: *anyopaque,
-    getFn: *const fn (ctx: *anyopaque, a: Allocator, cid: []const u8) ?[]const u8,
-    pub fn get(s: Source, a: Allocator, cid: []const u8) ?[]const u8 {
+    getFn: *const fn (ctx: *anyopaque, a: Allocator, cid: []const u8) Allocator.Error!?[]const u8,
+    pub fn get(s: Source, a: Allocator, cid: []const u8) Allocator.Error!?[]const u8 {
         return s.getFn(s.ctx, a, cid);
     }
 };
@@ -77,7 +78,10 @@ pub const Plan = struct {
     own_chain: bool,
 };
 
-pub const Outcome = union(enum) { ok: Plan, refused: []const u8 };
+/// `need` (WP-K6b, ruling Q1): the image installs entries outside it whose files were not given in
+/// `apps` — those entries, exactly as its etc/apps.json writes them, in its order. Nothing was planned:
+/// the caller gives their files and asks again.
+pub const Outcome = union(enum) { ok: Plan, refused: []const u8, need: []const []const u8 };
 
 // ---------------------------------------------------------------- the arguments (A6, as built)
 
@@ -208,12 +212,14 @@ fn treeOf(a: Allocator, items: []const File, at: []const u8, out: *std.array_lis
 
 // ---------------------------------------------------------------- the operation
 
-const Err = error{Refused} || Allocator.Error || tree.Error || error{ NotIpld, Overflow };
+const Err = error{ Refused, Need } || Allocator.Error || tree.Error || error{ NotIpld, Overflow };
 
 const Ctx = struct {
     a: Allocator,
     src: Source,
     why: []const u8 = "",
+    /// error.Need: the entries still needed (WP-K6b).
+    need: []const []const u8 = &.{},
     /// Blob bodies read, by CID.
     bodies: std.StringHashMap([]const u8),
     blobs: std.array_list.Managed([]const u8),
@@ -233,7 +239,7 @@ const Ctx = struct {
     /// blob object, hashing to its CID. Listed once in `blobs`.
     fn body(c: *Ctx, f: File, where: []const u8) Err![]const u8 {
         if (c.bodies.get(f.blob)) |b| return b;
-        const object = c.src.get(c.a, f.blob) orelse return c.no("{s}{s}: blob {s} is not in the source", .{ where, f.path, try c.fmtCid(f.blob) });
+        const object = (try c.src.get(c.a, f.blob)) orelse return c.no("{s}{s}: blob {s} is not in the source", .{ where, f.path, try c.fmtCid(f.blob) });
         if (!cidm.hashMatches(f.blob, object)) return c.no("{s}{s}: the block does not hash to {s}", .{ where, f.path, try c.fmtCid(f.blob) });
         const b = tree.objectBody(object, "blob") orelse return c.no("{s}{s}: {s} is not a git blob", .{ where, f.path, try c.fmtCid(f.blob) });
         try c.bodies.put(f.blob, b);
@@ -314,6 +320,7 @@ pub fn plan(a: Allocator, in: Input, src: Source) !Outcome {
     };
     const p = run(&c, in) catch |e| switch (e) {
         error.Refused => return .{ .refused = c.why },
+        error.Need => return .{ .need = c.need },
         error.OutOfMemory => return error.OutOfMemory,
         // tree.hashTree's entry checks, dag-cbor's range: every rule before them should have refused.
         else => |x| return .{ .refused = try std.fmt.allocPrint(a, "boot: {s} (a rule the install did not check first)", .{@errorName(x)}) },
@@ -374,18 +381,19 @@ fn run(c: *Ctx, in: Input) Err!Plan {
     for (image_tree.trees) |t| try c.add(t);
 
     // The install entries (R25-R31; rulings Q6: an entry inside the image is read from the image).
-    var apps = std.array_list.Managed(App).init(a);
-    var keys = std.array_list.Managed([]const u8).init(a);
+    // First every entry's form, then (WP-K6b, ruling Q1) the outside entries whose files were not
+    // given are answered as still needed — before any app is read — then each app is read.
+    const Entry = struct { entry: []const u8, key: []const u8, given: ?AppFiles, inside: ?[]const File };
+    var entries = std.array_list.Managed(Entry).init(a);
+    var need = std.array_list.Managed([]const u8).init(a);
     for (apps_json.install) |ev| {
         const entry = Value.str(ev) orelse return c.no("etc/apps.json: {{url, hash}}: a release tarball is not in step 1 (give the app's directory)", .{}); // R26
         const key = try bm.normalise(a, entry);
-        for (keys.items) |k| if (std.mem.eql(u8, k, key)) return c.no("etc/apps.json: {s} listed twice", .{key}); // R28
-        try keys.append(key);
+        for (entries.items) |e| if (std.mem.eql(u8, e.key, key)) return c.no("etc/apps.json: {s} listed twice", .{key}); // R28
         const given = for (in.apps) |x| {
             if (std.mem.eql(u8, x.entry, entry)) break x;
         } else null;
-        var files: []const File = undefined;
-        const where = try std.fmt.allocPrint(a, "{s}: ", .{entry});
+        var inside: ?[]const File = null;
         if (insideImage(key)) {
             if (given != null) return c.no("apps: {s} is inside the image: its files are the image's (give only entries outside it)", .{entry});
             var sub = std.array_list.Managed(File).init(a);
@@ -394,19 +402,32 @@ fn run(c: *Ctx, in: Input) Err!Plan {
                 if (!ignored(rel, .app)) try sub.append(.{ .path = rel, .mode = f.mode, .blob = f.blob });
             }
             if (sub.items.len == 0) return c.no("etc/apps.json: {s} is not a directory of the image", .{entry}); // R29 (TS boot.ts:274)
-            files = sub.items;
-        } else {
-            const g = given orelse return c.no("etc/apps.json: {s}: no files given for it (apps)", .{entry}); // R29 (A6)
-            files = try keptFiles(c, g.files, .app, where);
-            for (files) |f| _ = try c.body(f, where); // R6
-        }
-        try apps.append(try readApp(c, entry, files, where));
+            inside = sub.items;
+        } else if (given == null) try need.append(entry); // R29 (A6; WP-K6b Q1: answered, not refused)
+        try entries.append(.{ .entry = entry, .key = key, .given = given, .inside = inside });
     }
     for (in.apps) |x| { // R30
         const listed = for (apps_json.install) |ev| {
             if (Value.str(ev)) |s| if (std.mem.eql(u8, s, x.entry)) break true;
         } else false;
         if (!listed) return c.no("args malformed: apps: {s} is not an entry of the image's etc/apps.json", .{x.entry});
+    }
+    if (need.items.len > 0) {
+        c.need = need.items;
+        return error.Need;
+    }
+    var apps = std.array_list.Managed(App).init(a);
+    for (entries.items) |e| {
+        const entry = e.entry;
+        var files: []const File = undefined;
+        const where = try std.fmt.allocPrint(a, "{s}: ", .{entry});
+        if (e.inside) |sub| {
+            files = sub;
+        } else {
+            files = try keptFiles(c, e.given.?.files, .app, where);
+            for (files) |f| _ = try c.body(f, where); // R6
+        }
+        try apps.append(try readApp(c, entry, files, where));
     }
 
     // Installing each, against the instance as its genesis will stand (R64-R72).
@@ -643,7 +664,7 @@ fn readApp(c: *Ctx, entry: []const u8, files: []const File, where: []const u8) E
                 const text = trimJs(bytes);
                 module = cidm.parse(a, text) catch return c.no("{s}{s}: not a CID: {s}", .{ where, p.path, try q(a, text) });
                 if (cidm.codecOf(module) != cidm.RAW) return c.no("{s}{s}: {s} is not a raw module CID", .{ where, p.path, text });
-                module_bytes = c.src.get(a, module) orelse return c.no("{s}{s}: module {s} not supplied", .{ where, p.path, text });
+                module_bytes = (try c.src.get(a, module)) orelse return c.no("{s}{s}: module {s} not supplied", .{ where, p.path, text });
                 if (!cidm.hashMatches(module, module_bytes)) return c.no("{s}{s}: module {s}: the block does not hash to it", .{ where, p.path, text });
             },
         }
