@@ -72,9 +72,20 @@ func (r *remote) kick() {
 	r.pumping = true
 	done := make(chan struct{})
 	r.pumpDone = done
+	if r.timer != nil {
+		r.timer.Stop()
+		r.timer = nil
+	}
 	r.mu.Unlock()
+	// What is due is read here, in the caller (arc.ts pump reads dueBroadcasts before its first await): a
+	// transaction queued while these are posted waits for the next round, so several broadcasts of one step
+	// are posted in the order they were queued (a parent before its child), as Node posts them.
+	rows, err := r.db.DueBroadcasts(r.now())
 	go func() {
-		if err := r.pump(); err != nil {
+		if err == nil {
+			err = r.pump(rows)
+		}
+		if err != nil {
 			r.say("router", "broadcast queue: "+err.Error())
 		}
 		r.mu.Lock()
@@ -95,17 +106,7 @@ func (r *remote) isStopped() bool {
 	return r.stopped
 }
 
-func (r *remote) pump() error {
-	r.mu.Lock()
-	if r.timer != nil {
-		r.timer.Stop()
-		r.timer = nil
-	}
-	r.mu.Unlock()
-	rows, err := r.db.DueBroadcasts(r.now())
-	if err != nil {
-		return err
-	}
+func (r *remote) pump(rows []hostdb.Queued) error {
 	for _, row := range rows {
 		if r.isStopped() {
 			return nil
