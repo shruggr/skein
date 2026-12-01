@@ -31,6 +31,7 @@ import * as dagCbor from "@ipld/dag-cbor";
 import { txCid } from "./feeds.ts";
 import { REGTEST_GENESIS } from "./fake-teranode.ts";
 import { DoorAnswered } from "./door-answer.ts";
+import { placeOf } from "./events.ts";
 import { imageTree, testHost, until, bodyOf } from "./testhost.ts";
 import { openStoreFile } from "./stores.ts";
 import { chainHolds } from "./sync.ts";
@@ -159,6 +160,35 @@ test("the first cut: an instance with the chain app and the overlay, born from a
   assert.deepEqual(h.router.holdersOf(t1.id("hex")), ["ov"], "the host remembers the holder from the chain app's chain/tx fact");
   const fact = (await h.router.events.read("ov", { name: `overlay/topic/tx/${t1.id("hex")}` })).at(-1);
   assert.ok(fact && /"admitted"/.test(fact.data) && /"tm_demo"/.test(fact.data), `the overlay's admitted fact with its topics: ${fact?.data}`);
+  // STATUS 4 Q2 (build host-items): the gossip catch-up's read on this real store — the app's `overlay/topic/tx/`
+  // facts after a place hold nothing at or before it; with no libp2p in this run t1's admission was counted done
+  // (the planner's ruling on Q1.2); the catch-up itself (a stand-in node and publisher, the number reset to none)
+  // publishes t1's admit from the real fact and moves the number.
+  {
+    const at = placeOf(fact!.id)!;
+    const later = await h.router.events.read("ov", { name: "overlay/topic/tx/", prefix: true, after: at });
+    assert.ok(!later.some((d) => d.id === fact!.id), "`after` its place: the fact itself not read again");
+    assert.ok(later.every((d) => { const p = placeOf(d.id)!; return p.s > at.s || (p.s === at.s && p.i > at.i); }), "`after`: only later places");
+    const all = await h.router.events.read("ov", { name: "overlay/topic/tx/", prefix: true });
+    assert.ok(all.some((d) => d.id === fact!.id), "no `after` (no number yet): read from the start of the log");
+    const counted = h.db.get("ov")!.announced;
+    assert.ok(counted && placeOf(counted)!.s >= at.s, `no libp2p in this run: t1's admission counted done, the number past it (${counted})`);
+    h.db.db.prepare("UPDATE instances SET announced = NULL WHERE handle = ?").run("ov"); // none yet, as for an instance never announced
+    const r = h.router as unknown as { p2p?: unknown; catchUpAnnouncements(l: unknown): void };
+    const published: Array<{ topic: string; body: Uint8Array }> = [];
+    r.p2p = { node: () => ({}), publish: async (_h: string, topic: string, body: Uint8Array) => { published.push({ topic, body }); return { seqno: new Uint8Array(8), recipients: 0 }; } };
+    try {
+      r.catchUpAnnouncements(h.router.loaded.get("ov")!);
+      await h.router.settled();
+    } finally { r.p2p = undefined; }
+    const admits = published.map((p) => ({ topic: p.topic, body: dagCbor.decode(p.body) as { kind: string; txid: string; topics: Record<string, { outputsToAdmit: number[] }> } }));
+    const mine = admits.filter((a) => a.body.txid === t1.id("hex"));
+    const factTopics = Object.keys((JSON.parse(fact!.data) as { topics: Record<string, unknown> }).topics).sort();
+    assert.deepEqual(mine.map((m) => m.topic).sort(), factTopics, `t1's admit published once per topic of the real fact: ${JSON.stringify(admits.map((a) => [a.topic, a.body.txid]))}`);
+    assert.deepEqual(mine.find((m) => m.topic === "tm_demo")!.body.topics.tm_demo!.outputsToAdmit, [0], "the real fact's outputsToAdmit");
+    const num = h.db.get("ov")!.announced!;
+    assert.ok(num && placeOf(num)!.s >= at.s, `the number advanced to the last fact read (${num})`);
+  }
 
   // 2. A second BEEF spending the same output: past the checks, refused at COMMIT by the chain app's recheck
   //    (settled point 2, plan I.5: 409 ERR_SPENT naming the held spender), nothing written — no entry,

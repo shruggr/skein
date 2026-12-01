@@ -65,7 +65,7 @@ import { DEFAULT_BOX, txCid } from "./feeds.ts";
 import { TeranodeTracker } from "./teranode.ts";
 import { HttpHeaders } from "./headers-source.ts";
 import { rowApp, takesEvent, type DispatchRow } from "../runtime/dispatch.ts";
-import { parseRocksSpec, parseSqliteSpec, storeSpec } from "../runtime/index-store.ts";
+import { parseRocksSpec, parseSqliteSpec, storeSpec, type EventPlace } from "../runtime/index-store.ts";
 import { WasmHost } from "./wasm-kernel.ts";
 import { openStoreFile, storeExists } from "./stores.ts";
 import { rootOf } from "./install.ts";
@@ -81,7 +81,7 @@ import { HANDLE, pathOnly, TOKEN_HANDLE, topicsOf, validHandle, type HostDb, typ
 import { CLAIM_PATH, MESSAGE_KEY_ID, MESSAGE_PROTOCOL, signClaim, signRequest, type RequestPayload } from "../client/raw.ts";
 import { KernelHost, type Answer, type Answered, type HostChainTip, type KernelSurface, type RequestRecord } from "./kernel.ts";
 import { foldLiveness, LIVENESS_MAX_MS, livenessEvent, livenessOf, type Live } from "./liveness.ts";
-import { EventStreams, eventsPath, eventsQuery, sseMessage, type Delivered, type EventStore } from "./events.ts";
+import { EventStreams, eventsPath, eventsQuery, idOf, placeOf, sseMessage, type Delivered, type EventStore } from "./events.ts";
 import { beaconEvent, beaconsOf, LOOPBACK_LISTEN, foldBeacons, foldSubscriptions, libp2pConfig, P2PHost, REQUEST_PROTOCOL, subscribedTopics, subscriptionEvent, subscriptionsOf, type Beacon, type InboundAnswer, type InboundCall, type P2PHostConfig, type Subscription } from "./p2p.ts";
 import { peerIdFromMultihash } from "@libp2p/peer-id";
 import { Emits, type Outgoing, type ServiceName } from "./providers.ts";
@@ -417,7 +417,7 @@ export class Router {
       ...(this.arc ? { broadcast: (h: string, tx: Uint8Array, beef?: Uint8Array) => { this.arc!.enqueue(h, tx, beef); } } : {}),
       ...(p2p ? { topicEvent: (h: string, rec: Record<string, unknown>) => this.topicEvent(h, rec) } : {}),
       // #148: every fact to the event streams; SPEC 8: the host follows `chain/tx/<txid>` (the holder map) and the overlay's admitted fact (the gossip admit).
-      emitted: (h, rec, place) => { this.events.emitted(h, rec, place); this.followFact(h, rec); },
+      emitted: (h, rec, place) => { this.events.emitted(h, rec, place); this.followFact(h, rec, place); },
       log: (s, l) => this.say(s, l),
     });
     const idle = o.idleMs ?? 0;
@@ -990,45 +990,156 @@ export class Router {
   private announced = new Set<string>();
 
   /**
-   * A fact from `handle` (after its step's commit): `chain/tx/<txid>` → the holder map; the overlay's
-   * `<app>/topic/tx/<txid>` with verdict `admitted` → the gossip `admit` (announceAdmitted).
+   * STATUS 4 Q2 (David 2026-11-14: "the host keeps one number per instance on its own disk, the log position up
+   * to which it has published announcements; on start it reads the instance's events from there and publishes
+   * what it missed"): per instance, the announcement chain — each admitted fact's publishes, and the load's
+   * catch-up, run one after another in the order they were put on it, so the number (host.db `announced`, the
+   * fact's place) never passes a publish still in flight. In memory.
    */
-  private followFact(handle: string, rec: Record<string, unknown>): void {
+  private announceChain = new Map<string, Promise<void>>();
+
+  /**
+   * Per instance, held: its publishes still go out, but its number does not move — from the top of each load
+   * until that load's catch-up has published everything after the number (a fact emitted while the load runs
+   * its steps before the instance's node is declared, B1.3 of plan-host-items.md, is published by the
+   * catch-up), and from a failed publish until the next load's catch-up. In memory.
+   */
+  private announceHeld = new Set<string>();
+
+  /**
+   * A fact from `handle` (after its step's commit), with its place in the log: `chain/tx/<txid>` → the holder
+   * map; the overlay's `<app>/topic/tx/<txid>` with verdict `admitted` → the gossip `admit` (announceAdmitted).
+   */
+  private followFact(handle: string, rec: Record<string, unknown>, place: EventPlace): void {
     const name = typeof rec.event === "string" ? rec.event : "";
     const tx = /^chain\/tx\/([0-9a-f]{64})$/.exec(name);
     if (tx) return this.holdingFact(handle, tx[1]!, rec.status);
     const ov = /^([a-z0-9][a-z0-9-]*)\/topic\/tx\/([0-9a-f]{64})$/.exec(name);
-    if (ov && rec.verdict === "admitted") this.announceAdmitted(handle, ov[2]!, rec.topics);
+    if (ov && rec.verdict === "admitted") this.announceAdmitted(handle, ov[2]!, rec.topics, place);
   }
 
   /**
-   * SPEC 7/8: the host publishes the gossip `admit` when it sees the overlay's `admitted` fact — per topic the
-   * fact's `topics: {<topic>: {outputsToAdmit, coinsToRetain}}` names, `{kind: "admit", txid, topics: {<topic>:
-   * …}}` on `<topic>` from the instance's libp2p node (sync.ts admitBody), once per (instance, txid, topic) in
-   * this run. A fact with no `topics` publishes nothing here.
-   * WAITING ON build C: skein-overlay v0.28.1's fact carries no `topics`; until it does, its admission is
-   * published by the overlay itself through the libp2p provider's `publish` box (providers.ts, kept beside this:
-   * remove that path when the overlay stops asking for it).
+   * SPEC 7/8: the host publishes the gossip `admit` when it sees the overlay's `admitted` fact (skein-overlay
+   * submit.zig emitVerdict: the instance publishes nothing itself) — per topic the fact's `topics: {<topic>:
+   * {outputsToAdmit, coinsToRetain}}` names, `{kind: "admit", txid, topics: {<topic>: …}}` on `<topic>` from the
+   * instance's libp2p node (sync.ts admitBody), once per (instance, txid, topic) in this run, on the instance's
+   * announcement chain. When every topic of the fact is done the number advances to the fact's place (unless
+   * the instance is held); a failed publish holds it. A fact with no `topics` publishes nothing here.
    */
-  private announceAdmitted(handle: string, txid: string, topics: unknown): void {
-    if (!topics || typeof topics !== "object" || Array.isArray(topics) || topics instanceof Uint8Array) return;
-    const p2p = this.p2p;
-    if (!p2p) { this.say(handle, `gossip: ${txid.slice(0, 8)} admitted: this host runs no libp2p: not announced`); return; }
+  private announceAdmitted(handle: string, txid: string, topics: unknown, place: EventPlace): void {
+    const steaks = this.steaksOf(handle, txid, topics);
+    if (!steaks) return;
+    this.onAnnounceChain(handle, async () => {
+      const done = await this.announceSteaks(handle, txid, steaks);
+      if (!done) this.announceHeld.add(handle);
+      else if (!this.announceHeld.has(handle)) this.announceAdvance(handle, place);
+    });
+  }
+
+  /** A fact's `topics` → the per-topic entries to announce (a malformed one dropped with a line: it can never publish); undefined: no `topics`. */
+  private steaksOf(handle: string, txid: string, topics: unknown): Array<{ topic: string; outputsToAdmit: number[]; coinsToRetain: number[] }> | undefined {
+    if (!topics || typeof topics !== "object" || Array.isArray(topics) || topics instanceof Uint8Array) return undefined;
     const nums = (v: unknown): number[] | undefined => Array.isArray(v) && v.every((x) => (typeof x === "number" && Number.isInteger(x) && x >= 0) || typeof x === "bigint") ? v.map(Number) : undefined;
+    const out: Array<{ topic: string; outputsToAdmit: number[]; coinsToRetain: number[] }> = [];
     for (const [topic, e] of Object.entries(topics as Record<string, unknown>)) {
       const steak = e as { outputsToAdmit?: unknown; coinsToRetain?: unknown } | null;
       const outputsToAdmit = nums(steak?.outputsToAdmit), coinsToRetain = nums(steak?.coinsToRetain);
       if (!topic || !outputsToAdmit || !coinsToRetain) { this.say(handle, `gossip: ${txid.slice(0, 8)} admitted on ${topic}: not {outputsToAdmit, coinsToRetain}: not announced`); continue; }
+      out.push({ topic, outputsToAdmit, coinsToRetain });
+    }
+    return out;
+  }
+
+  /**
+   * One admitted fact's announcements, published in order → true when the fact is done: every topic published
+   * (or published already in this run), or the instance has no libp2p node — the host runs no libp2p, or the
+   * instance has none — which COUNTS AS DONE (the planner's ruling on Q1.2, David to review: "published while
+   * nobody is connected = the host has done its job, sync covers it"; nothing is kept owed). False: a publish
+   * failed (its key forgotten, so a fact handed over again publishes).
+   */
+  private async announceSteaks(handle: string, txid: string, steaks: Array<{ topic: string; outputsToAdmit: number[]; coinsToRetain: number[] }>): Promise<boolean> {
+    const p2p = this.p2p;
+    if (!p2p) { this.say(handle, `gossip: ${txid.slice(0, 8)} admitted: this host runs no libp2p: not announced`); return true; }
+    if (!p2p.node(handle)) { this.say(handle, `gossip: ${txid.slice(0, 8)} admitted: the instance has no libp2p node: not announced`); return true; }
+    let done = true;
+    for (const { topic, outputsToAdmit, coinsToRetain } of steaks) {
       const k = `${handle} ${txid} ${topic}`;
       if (this.announced.has(k)) continue;
       this.announced.add(k);
       if (this.announced.size > 100_000) this.announced.delete(this.announced.values().next().value!);
-      const p = p2p.publish(handle, topic, admitBody(txid, topic, { outputsToAdmit, coinsToRetain }))
-        .then((r) => this.say(handle, `gossip: ${txid.slice(0, 8)} admit published on ${topic} (${r.recipients} peer${r.recipients === 1 ? "" : "s"})`))
-        .catch((x) => { this.announced.delete(k); this.say(handle, `gossip: ${txid.slice(0, 8)} admit on ${topic} not published: ${(x as Error).message}`); });
-      this.syncing.add(p);
-      void p.finally(() => this.syncing.delete(p));
+      try {
+        const r = await p2p.publish(handle, topic, admitBody(txid, topic, { outputsToAdmit, coinsToRetain }));
+        this.say(handle, `gossip: ${txid.slice(0, 8)} admit published on ${topic} (${r.recipients} peer${r.recipients === 1 ? "" : "s"})`);
+      } catch (x) {
+        this.announced.delete(k);
+        done = false;
+        this.say(handle, `gossip: ${txid.slice(0, 8)} admit on ${topic} not published: ${(x as Error).message}`);
+      }
     }
+    return done;
+  }
+
+  /** Put `f` on `handle`'s announcement chain (after what is on it); `settled()` waits for it. */
+  private onAnnounceChain(handle: string, f: () => Promise<void>): void {
+    const prev = this.announceChain.get(handle) ?? Promise.resolve();
+    const next = prev.then(f).catch((e) => this.say(handle, `gossip: ${(e as Error).message}`));
+    this.announceChain.set(handle, next);
+    this.syncing.add(next);
+    void next.finally(() => {
+      this.syncing.delete(next);
+      if (this.announceChain.get(handle) === next) this.announceChain.delete(handle);
+    });
+  }
+
+  /** The number (host.db `announced`) to `place`, forward only (a fact handed over again by a start is behind it). */
+  private announceAdvance(handle: string, place: EventPlace): void {
+    const row = this.o.db.get(handle);
+    if (!row) return;
+    const at = row.announced ? placeOf(row.announced) : undefined;
+    if (at && (place.s < at.s || (place.s === at.s && place.i <= at.i))) return;
+    this.o.db.setAnnounced(handle, idOf(place));
+  }
+
+  /**
+   * The load's catch-up (STATUS 4 Q2: "on start it reads the instance's events from there and publishes what it
+   * missed"), on the instance's announcement chain after its node is declared; the instance is held until it
+   * ends. With a node: each app's `<app>/topic/tx/` facts after the number (EventStreams.read, the instance's
+   * event index read from its store, no kernel call; NULL: from the start of the log), in place order; each
+   * `admitted` one announced as a live one is (a fact also on the chain live is published once), the number
+   * advanced past each fact done, admitted or not; a failure stops it there, the instance left held. Without a
+   * node (the host runs no libp2p, or the instance has none): nothing read or published — the planner's ruling
+   * on Q1.2, David to review: what was owed counts as done; the facts followed from now on move the number.
+   */
+  private catchUpAnnouncements(l: Loaded): void {
+    const handle = l.row.handle;
+    this.onAnnounceChain(handle, async () => {
+      if (!this.p2p?.node(handle)) { this.announceHeld.delete(handle); return; }
+      if (!l.rows) { this.say(handle, "gossip: the route table not read: no catch-up (held until the next load)"); return; }
+      const from = this.o.db.get(handle)?.announced;
+      const after = from ? placeOf(from) : undefined;
+      const rows: Array<{ place: EventPlace; d: Delivered }> = [];
+      for (const app of appsOf(l.rows)) {
+        for (const d of await this.events.read(handle, { name: `${app}/topic/tx/`, prefix: true, ...(after ? { after } : {}) })) {
+          const place = placeOf(d.id);
+          if (place) rows.push({ place, d });
+        }
+      }
+      rows.sort((x, y) => x.place.s - y.place.s || x.place.i - y.place.i);
+      let published = 0;
+      for (const { place, d } of rows) {
+        const txid = /^[a-z0-9][a-z0-9-]*\/topic\/tx\/([0-9a-f]{64})$/.exec(d.event)?.[1];
+        let rec: { verdict?: unknown; topics?: unknown } = {};
+        try { rec = JSON.parse(d.data) as typeof rec; } catch { /* a record that is no JSON object announces nothing */ }
+        const steaks = txid && rec.verdict === "admitted" ? this.steaksOf(handle, txid, rec.topics) : undefined;
+        if (txid && steaks) {
+          if (!(await this.announceSteaks(handle, txid, steaks))) { this.say(handle, `gossip: the catch-up stopped at ${d.id} (held until the next load)`); return; }
+          published++;
+        }
+        this.announceAdvance(handle, place);
+      }
+      this.announceHeld.delete(handle);
+      if (published) this.say(handle, `gossip: the catch-up announced ${published} admission${published === 1 ? "" : "s"} after ${from ?? "the start of the log"}`);
+    });
   }
 
   // ---------------------------------------------------------------- hydration
@@ -1047,6 +1158,8 @@ export class Router {
 
   private async load(handle: string): Promise<Loaded> {
     if (this.stopped) throw new Error("the router is stopping");
+    // STATUS 4 Q2: held until this load's catch-up — a fact its steps emit before its node is declared is the catch-up's.
+    this.announceHeld.add(handle);
     const row = this.o.db.get(handle);
     if (!row || (row.status !== "enabled" && !this.unpublished.has(handle))) throw new Error(`no enabled instance ${handle}`);
     const wallet = await this.o.walletFor(row);
@@ -1096,8 +1209,10 @@ export class Router {
     // #138: the apps' liveness, read from the log the same way.
     const live = await this.readLiveness(storeSpec(row)).catch((e) => { this.say(handle, `libp2p: the liveness not read: ${(e as Error).message}`); return [] as Live[]; });
     const l: Loaded = { row, kernel, identity, wallet, genesis: g as Record<string, unknown>, subs, beacons, live };
-    // Its node (its apps' membership), before anything it runs can publish.
+    // Its node (its apps' membership). The steps the load ran (the start's resumed work, the first chain event) ran
+    // before it: an admission they announced found no node yet — the catch-up, after the node, publishes it.
     await this.syncDispatch(l, true);
+    this.catchUpAnnouncements(l);
     this.loaded.set(handle, l);
     // The settled sync design: the peers each overlay topic's beats came from (host.db), asked at once.
     if (this.sync) void this.askKnownPeers(l).catch((e) => this.say(handle, `sync: the known peers not asked: ${(e as Error).message}`));

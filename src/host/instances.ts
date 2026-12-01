@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS instances (
   knows             TEXT,                             -- JSON array of the handles this agent knows (its ROSTER.md); ["*"]: everyone; NULL: nobody
   status            TEXT NOT NULL DEFAULT 'enabled' CHECK (status IN ('enabled', 'disabled')),
   created_at        TEXT NOT NULL,
-  topics            TEXT                               -- JSON array: the overlay names (topics, lookup services) the host routes to it at the bare host (#137); NULL: none
+  topics            TEXT,                              -- JSON array: the overlay names (topics, lookup services) the host routes to it at the bare host (#137); NULL: none
+  announced         TEXT                               -- the place <s>.<i>.<thread> of the last overlay admission whose gossip admit the host is done with (published, or counted done: no node); NULL: none yet
 );
 -- The fuel of calls (#40): per instance, caller (hex, or '' for none) and op (the route).
 CREATE TABLE IF NOT EXISTS fuel_ledger (
@@ -140,10 +141,18 @@ export interface InstanceRow {
    * start named; Router.overlayTarget); null: none. See topicsOf.
    */
   topics?: string | null;
+  /**
+   * The place (`<s>.<i>.<thread>`, events.ts idOf) of the last overlay admission whose gossip `admit` the host is
+   * done with — published, or counted done while the instance had no node (STATUS 4 Q2, David 2026-11-14: "the
+   * log position up to which it has published announcements"); null: none yet (a catch-up reads from the
+   * start). Not a field `add` sets: Router.announceAdvance (setAnnounced).
+   */
+  announced?: string | null;
 }
 
+
 /** The fields `add` sets; absent ones keep their value (or the column's default on insert). */
-export type RowFields = Partial<Omit<InstanceRow, "handle" | "created_at">>;
+export type RowFields = Partial<Omit<InstanceRow, "handle" | "created_at" | "announced">>;
 
 const FIELDS = ["domain", "identity", "store", "tree", "source", "knows", "status", "topics"] as const;
 
@@ -181,6 +190,7 @@ export class HostDb {
     if (!cols.has("source")) this.db.exec("ALTER TABLE instances ADD COLUMN source TEXT");
     if (!cols.has("knows")) this.db.exec("ALTER TABLE instances ADD COLUMN knows TEXT");
     if (!cols.has("topics")) this.db.exec("ALTER TABLE instances ADD COLUMN topics TEXT");
+    if (!cols.has("announced")) this.db.exec("ALTER TABLE instances ADD COLUMN announced TEXT");
   }
 
   /**
@@ -225,6 +235,14 @@ export class HostDb {
   /** Set the overlay names a row is routed by (#137; topicsOf); an empty list is null; false if there is no such row. */
   setTopics(handle: string, topics: string[]): boolean {
     return Number(this.db.prepare("UPDATE instances SET topics = ? WHERE handle = ?").run(topics.length ? JSON.stringify(topics) : null, handle).changes) > 0;
+  }
+
+  /**
+   * The place (`<s>.<i>.<thread>`) of the last admission whose gossip admit the host is done with (InstanceRow.announced);
+   * false if there is no such row.
+   */
+  setAnnounced(handle: string, place: string): boolean {
+    return Number(this.db.prepare("UPDATE instances SET announced = ? WHERE handle = ?").run(place, handle).changes) > 0;
   }
 
   /** Set a row's status; false if there is no such row. */
