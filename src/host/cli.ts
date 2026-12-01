@@ -4,7 +4,7 @@
 //   skein-host run                    the host: the router, every enabled instance hydrated once
 //   skein-host grant <key> --instance <handle> [--role root|<app>.<role>] [--remove]   a grant: the operator's request
 //   skein-host add <handle> --image <default | dir> | --boot <dir|tree-cid> [--from store] | --packet <file>  [--domain d] …
-//   skein-host add <handle> [--domain d] [--derive] [--identity hex] [--tree cid] [--knows a,b|*] [--disabled]   (an existing row)
+//   skein-host add <handle> [--domain d] [--derive] [--identity hex] [--tree cid] [--knows a,b|*] [--disabled] [--libp2p on|off|""]   (an existing row)
 //   skein-host knows <handle> [a,b | --all | --none]
 //   skein-host list                   handle, status, identity, store, tree, libp2p peer ID
 //   skein-host identity <handle> [--peer]   an instance's identity key (from the master secret); --peer: its libp2p peer ID
@@ -92,6 +92,8 @@ const USAGE = `usage:
   skein-host add <handle> --boot <dir | tree-cid [--from store]>              … from a system tree (docs/BOOTSTRAP.md)
   skein-host add <handle> --packet <file> [--scope cid] [--proofs roots.json]  … from a packet: a system tree, or a checkpoint to restore
   skein-host add <handle> [--domain d] [--derive] [--identity hex] [--tree cid] [--knows a,b|*] [--disabled]   an existing row's fields
+  skein-host add <handle> … [--libp2p on|off|""]          the host's libp2p node for it: on (even with no topic), off (none, even with
+                                                          topics), "" (the default: a node when its apps subscribe, beacon or take liveness)
   skein-host knows <handle> [a,b | --all | --none]        which agents its ROSTER.md lists; no list: print them
   skein-host list                                         handle, status, identity, key, store, tree, libp2p peer ID
   skein-host identity <handle> [--peer]                   an instance's identity key; --peer: its libp2p peer ID (#51)
@@ -120,13 +122,18 @@ export async function main(argv: string[], given: Env): Promise<number> {
         const { values: v, positionals: [handle] } = parseArgs({
           args: rest, allowPositionals: true,
           options: {
-            domain: { type: "string" }, identity: { type: "string" }, derive: { type: "boolean" }, store: { type: "string" }, tree: { type: "string" }, knows: { type: "string" }, disabled: { type: "boolean" },
+            domain: { type: "string" }, identity: { type: "string" }, derive: { type: "boolean" }, store: { type: "string" }, tree: { type: "string" }, knows: { type: "string" }, disabled: { type: "boolean" }, libp2p: { type: "string" },
             boot: { type: "string" }, from: { type: "string" }, packet: { type: "string" }, scope: { type: "string" }, proofs: { type: "string" }, image: { type: "string" },
           },
         });
         if (!handle) { env.err(USAGE); return 2; }
         const f: RowFields = { domain: v.domain, identity: v.identity, store: v.store, tree: v.tree, status: v.disabled ? "disabled" : undefined };
         if (v.knows !== undefined) f.knows = knowsColumn(handles(v.knows));
+        // STATUS 4 Q1: the host's libp2p setting for the row; "" back to the default rule (as --knows "" is nobody).
+        if (v.libp2p !== undefined) {
+          if (v.libp2p !== "on" && v.libp2p !== "off" && v.libp2p !== "") { env.err(`skein-host add --libp2p: on | off | "" (the default), not ${JSON.stringify(v.libp2p)}`); return 2; }
+          f.libp2p = v.libp2p === "" ? null : v.libp2p;
+        }
         if (!db.get(handle)) {
           const sqlite = sqliteStoreOf(env.vars, home);
           f.store ??= sqlite ? `sqlite:${sqlite}` : `rocksdb:${resolve(env.vars.SKEIN_STORE_ROCKSDB!)}`; // #158, the settled split; no serve mode (SPEC 5)

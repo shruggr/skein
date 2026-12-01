@@ -1296,10 +1296,11 @@ export class Router {
    *   none      the instance keeps its claim row: the first claim's sender owns it.
    *
    * Only then (`publish`, default true) the row enabled, which publishes its hostname. `domain`: the
-   * handle's domain (default the host's). A refusal throws (a bad or taken handle, a bad key, another
+   * handle's domain (default the host's). `libp2p` (STATUS 4 Q1, host.db `libp2p`): true — a libp2p node even
+   * when its apps declare no topic; false — none even when they do; absent — a node when they do. A refusal throws (a bad or taken handle, a bad key, another
    * image, a claim not `owner`'s or refused: the row is left disabled, its store kept for a look).
    */
-  async createInstance(handle: string, owner: string, o: { image?: string; owned?: boolean; publish?: boolean; domain?: string; claim?: RequestRecord; needsClaim?: boolean; appConfig?: GenesisConfig["appConfig"]; topics?: string[] } = {}): Promise<{ handle: string; identity: string; url: string }> {
+  async createInstance(handle: string, owner: string, o: { image?: string; owned?: boolean; publish?: boolean; domain?: string; claim?: RequestRecord; needsClaim?: boolean; appConfig?: GenesisConfig["appConfig"]; topics?: string[]; libp2p?: boolean } = {}): Promise<{ handle: string; identity: string; url: string }> {
     if (!validHandle(handle)) throw new Error(`handle ${JSON.stringify(handle)}: lower-case letters, digits and "-", at most 63, as a hostname label; or a token id <txid>_<vout> (path-only, #161)`);
     if (this.reserved(handle)) throw new Error(`handle ${handle} is reserved`);
     if (!KEY.test(owner)) throw new Error("owner: not an identity key (33 bytes)");
@@ -1311,7 +1312,7 @@ export class Router {
     if (this.o.db.get(handle)) throw new Error(`handle ${handle} is taken`);
     const store = this.newStore(handle);
     if (storeExists(storeSpec({ store, handle }))) throw new Error(`handle ${handle}: a store is at ${storeSpec({ store, handle })} already`);
-    this.o.db.add(handle, { store, status: "disabled", domain: o.domain ?? this.domain(), ...(o.topics?.length ? { topics: JSON.stringify(o.topics) } : {}) }); // #137: the names it is routed by
+    this.o.db.add(handle, { store, status: "disabled", domain: o.domain ?? this.domain(), ...(o.topics?.length ? { topics: JSON.stringify(o.topics) } : {}), ...(o.libp2p !== undefined ? { libp2p: o.libp2p ? "on" as const : "off" as const } : {}) }); // #137: the names it is routed by; STATUS 4 Q1: the host's libp2p setting, before the first declare
     this.unpublished.add(handle);
     try {
       await this.bootRow(handle, await this.namedImage(o.image), { ...(o.owned ? { owner } : {}), ...(o.appConfig ? { appConfig: o.appConfig } : {}) });
@@ -1415,10 +1416,21 @@ export class Router {
     await this.declareP2P(l, first);
   }
 
-  /** The instance's libp2p node declared as its apps' membership asks (SPEC 7: the topics they subscribe; a beacon or liveness needs the node). */
+  /**
+   * The instance's libp2p node, declared as the host's setting and its apps' membership ask (STATUS 4 Q1, David
+   * 2026-11-14: "entirely up to the host configuration. That doesn't mean every instance has a provider either";
+   * topics only decide subscriptions): host.db `libp2p` `off` — no node, whatever its apps declare (no
+   * subscriptions, no beats, no announcements, no direct requests; in one-key mode it simply does not join the
+   * host node); `on` — a node even with no topic, beacon or liveness; unset — a node when its apps subscribe
+   * (SPEC 7), beacon or take liveness. The setting is the row as loaded: a change takes effect at its next load.
+   */
   private async declareP2P(l: Loaded, first = false): Promise<void> {
     if (!this.p2p) return;
-    await this.p2p.declare(l.row.handle, libp2pConfig(subscribedTopics(l.subs), l.beacons.length > 0 || l.live.length > 0)).catch((e) => this.say(l.row.handle, `libp2p: ${first ? "not started" : "not reconfigured"}: ${(e as Error).message}`));
+    const setting = l.row.libp2p;
+    const asked = subscribedTopics(l.subs).length > 0 || l.beacons.length > 0 || l.live.length > 0;
+    if (setting === "off" && asked && first) this.say(l.row.handle, "libp2p: off by the host's setting: no node, though its apps declare topics, beacons or liveness");
+    const config = setting === "off" ? undefined : libp2pConfig(subscribedTopics(l.subs), l.beacons.length > 0 || l.live.length > 0 || setting === "on");
+    await this.p2p.declare(l.row.handle, config).catch((e) => this.say(l.row.handle, `libp2p: ${first ? "not started" : "not reconfigured"}: ${(e as Error).message}`));
     this.p2p.beacons(l.row.handle, l.beacons);
     this.p2p.liveness(l.row.handle, l.live);
   }

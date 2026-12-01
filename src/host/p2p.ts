@@ -316,11 +316,13 @@ export function hostP2PConfig(vars: Record<string, string | undefined>, home?: s
 /**
  * An instance's libp2p config as it stands (skein next, SPEC 7/8: the instance states which topics it
  * serves; the host joins and listens): the topics its apps' `subscribe` events name (folded from the
- * log, then followed live), and — an app's beacon or liveness needs the node, and adds no topic — a
- * node at all. Undefined: no node. No protocols: every node serves the one REQUEST_PROTOCOL.
+ * log, then followed live), and `node` — a node even with no topic: an app's beacon or liveness needs
+ * one (and adds no topic), or the host's setting gives it one (host.db `libp2p` on, STATUS 4 Q1; the
+ * router's declareP2P, which also gives none for `off`). Undefined: no node. No protocols: every node
+ * serves the one REQUEST_PROTOCOL.
  */
-export function libp2pConfig(subscribed: string[] = [], beacons = false): P2PInstanceConfig | undefined {
-  if (!subscribed.length && !beacons) return undefined;
+export function libp2pConfig(subscribed: string[] = [], node = false): P2PInstanceConfig | undefined {
+  if (!subscribed.length && !node) return undefined;
   return { topics: [...new Set(subscribed)], protocols: [] };
 }
 

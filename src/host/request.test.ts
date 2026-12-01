@@ -193,3 +193,19 @@ test("/skein/request/1.0.0 between two hosts: a frame is a request record (signe
   assert.equal(await h1.entries("a"), n0 + 2, "the signed and the proven requests: an entry each; the refusal and the read none");
   assert.equal(peerIdOf(PrivateKey.fromRandom()).toString().length > 0, true);
 });
+
+test("STATUS 4 Q1: an instance the host gives a node (host.db libp2p `on`) though its apps declare no topic — reached on /skein/request/1.0.0 with no hand-made declare", { timeout: 120_000 }, async (t) => {
+  const h1 = await testHost(t, { libp2p: true });
+  const img = await imageTree(join(h1.home, "img"), { apps: [NEXT_APP], appRoutes: ROOT_ROWS });
+  await h1.instance("a", img);
+  h1.db.add("a", { libp2p: "on" });
+  await h1.router.start();
+  const h2 = await testHost(t, { libp2p: true });
+  await h2.instance("b");
+  h2.db.add("b", { libp2p: "on" });
+  await h2.router.start();
+  assert.deepEqual(h1.router.p2p!.served("a"), { topics: [], protocols: [] }, "a node at load, no topic");
+  await h2.router.p2p!.connect("b", h1.router.p2p!.peerId("a"), h1.router.p2p!.addrs("a"));
+  const rd = dagCbor.decode((await h2.router.p2p!.call("b", h1.router.p2p!.peerId("a"), REQUEST_PROTOCOL, dagCbor.encode({ kind: "request", payload: requestPayload("GET", "/next/read/x") }))).body) as { status: number; body: Uint8Array };
+  assert.deepEqual([rd.status, dagCbor.decode(rd.body)], [200, { read: "/next/read/x" }], "a read answered over the request protocol");
+});

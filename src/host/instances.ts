@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS instances (
   status            TEXT NOT NULL DEFAULT 'enabled' CHECK (status IN ('enabled', 'disabled')),
   created_at        TEXT NOT NULL,
   topics            TEXT,                              -- JSON array: the overlay names (topics, lookup services) the host routes to it at the bare host (#137); NULL: none
+  libp2p            TEXT,                              -- the host's choice of a libp2p node for it: 'on' (a node whatever its apps declare), 'off' (none, whatever they declare); NULL: a node when its apps subscribe, beacon or take liveness
   announced         TEXT                               -- the place <s>.<i>.<thread> of the last overlay admission whose gossip admit the host is done with (published, or counted done: no node); NULL: none yet
 );
 -- The fuel of calls (#40): per instance, caller (hex, or '' for none) and op (the route).
@@ -142,6 +143,13 @@ export interface InstanceRow {
    */
   topics?: string | null;
   /**
+   * The host's choice of a libp2p node for this instance (STATUS 4 Q1, David 2026-11-14: "entirely up to the
+   * host configuration"): `on` — a node even when its apps declare no topic; `off` — no node even when they do
+   * (no subscriptions, no beats, no announcements, no direct requests); null — a node when its apps subscribe,
+   * beacon or take liveness (Router.declareP2P).
+   */
+  libp2p?: Libp2pSetting | null;
+  /**
    * The place (`<s>.<i>.<thread>`, events.ts idOf) of the last overlay admission whose gossip `admit` the host is
    * done with — published, or counted done while the instance had no node (STATUS 4 Q2, David 2026-11-14: "the
    * log position up to which it has published announcements"); null: none yet (a catch-up reads from the
@@ -150,11 +158,13 @@ export interface InstanceRow {
   announced?: string | null;
 }
 
+/** An instance's libp2p setting (InstanceRow.libp2p): `on`, `off`; null is the default rule. */
+export type Libp2pSetting = "on" | "off";
 
 /** The fields `add` sets; absent ones keep their value (or the column's default on insert). */
 export type RowFields = Partial<Omit<InstanceRow, "handle" | "created_at" | "announced">>;
 
-const FIELDS = ["domain", "identity", "store", "tree", "source", "knows", "status", "topics"] as const;
+const FIELDS = ["domain", "identity", "store", "tree", "source", "knows", "status", "topics", "libp2p"] as const;
 
 /** The overlay names a row is routed by (#137): its `topics` column, a list (none: empty). */
 export function topicsOf(row: Pick<InstanceRow, "topics">): string[] {
@@ -190,6 +200,7 @@ export class HostDb {
     if (!cols.has("source")) this.db.exec("ALTER TABLE instances ADD COLUMN source TEXT");
     if (!cols.has("knows")) this.db.exec("ALTER TABLE instances ADD COLUMN knows TEXT");
     if (!cols.has("topics")) this.db.exec("ALTER TABLE instances ADD COLUMN topics TEXT");
+    if (!cols.has("libp2p")) this.db.exec("ALTER TABLE instances ADD COLUMN libp2p TEXT");
     if (!cols.has("announced")) this.db.exec("ALTER TABLE instances ADD COLUMN announced TEXT");
   }
 
@@ -198,6 +209,7 @@ export class HostDb {
    * provisioning script can run again). A new row needs `store`.
    */
   add(handle: string, f: RowFields, now = new Date()): InstanceRow {
+    if (f.libp2p !== undefined && f.libp2p !== null && f.libp2p !== "on" && f.libp2p !== "off") throw new Error(`libp2p: on | off (or none: the default rule), not ${JSON.stringify(f.libp2p)}`);
     const set = FIELDS.filter((k) => f[k] !== undefined);
     if (this.get(handle)) {
       if (set.length) this.db.prepare(`UPDATE instances SET ${set.map((k) => `${k} = ?`).join(", ")} WHERE handle = ?`).run(...set.map((k) => f[k]!), handle);

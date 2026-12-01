@@ -122,3 +122,16 @@ test("skein next (planner's call): createInstance of the router's own first labe
   assert.equal(sk.status, 200);
   assert.deepEqual((JSON.parse(new TextDecoder().decode(sk.body)) as Array<{ handle: string }>).map((x) => x.handle), ["swap"]);
 });
+
+test("STATUS 4 Q1: createInstance's `libp2p` — true writes `on` (a node with no topic: the image declares none), false `off`, absent unset", { skip, timeout: 120_000 }, async (t) => {
+  const h = await testHost(t, { libp2p: true });
+  await h.router.createInstance("withnode", h.ownerId, { owned: true, libp2p: true });
+  assert.equal(h.db.get("withnode")!.libp2p, "on");
+  assert.ok(h.router.p2p!.node("withnode"), "a node at its first load, though its apps declare no topic");
+  await h.router.createInstance("without", h.ownerId, { owned: true, libp2p: false });
+  assert.equal(h.db.get("without")!.libp2p, "off");
+  assert.equal(h.router.p2p!.node("without"), undefined);
+  await h.router.createInstance("plain", h.ownerId, { owned: true });
+  assert.equal(h.db.get("plain")!.libp2p, null, "unset");
+  assert.equal(h.router.p2p!.node("plain"), undefined, "no topic: no node (the default rule)");
+});
