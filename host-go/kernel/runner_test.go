@@ -179,7 +179,11 @@ func TestRunnerDies(t *testing.T) {
 	errs := make(chan error, 6)
 	for k := 0; k < 3; k++ {
 		wg.Add(2)
-		go func() { defer wg.Done(); _, err := r.Do(func(*Instance) ([]byte, error) { return nil, nil }); errs <- err }()
+		go func() {
+			defer wg.Done()
+			_, err := r.Do(func(*Instance) ([]byte, error) { return nil, nil })
+			errs <- err
+		}()
 		waitPending(r, 3+2*k)
 		go func() { defer wg.Done(); _, err := r.Frame(frameOf(t, "idle", nil)); errs <- err }()
 		waitPending(r, 4+2*k)
