@@ -56,6 +56,12 @@
 //                                                              every key under the name whose update
 //                                                              names its app; so in key order, the
 //                                                              order they were made)
+//   delivered name                       → {place, entry}      (WP-K4: per event name, the last service
+//                                                              event this instance logged — its place at
+//                                                              the service, {s, i, thread}, and its entry;
+//                                                              a log map, written in the entry's own save
+//                                                              (commitLog), from the entry's `door.place`;
+//                                                              left out of the state record while empty)
 //
 // Every map is a function of the chains and the log (the derivation is
 // sqlite.ts's, key for key), and the trees are canonical, so the state
@@ -101,7 +107,7 @@ pub const Backend = struct {
     };
 };
 
-pub const Map = enum(u8) { log, unique, chains, updates, threads, resting, awaits, edges, heads, events, on };
+pub const Map = enum(u8) { log, unique, chains, updates, threads, resting, awaits, edges, heads, events, on, delivered };
 const map_count = @typeInfo(Map).@"enum".fields.len;
 
 pub const STATE_KIND = "skein-state";
@@ -145,6 +151,9 @@ pub const STATE_KIND = "skein-state";
 /// entry's door names `chain` (the chain app's envelopes for the arrival, the chain stage), and its
 /// processing starts with the chain app's `record` step over them. A store in format 12 is refused:
 /// no migration (re-genesis).
+/// Still 13 after WP-K4 (2026-12-01): a service event's entry names its place at the service
+/// (`door.place`) and the `delivered` map keeps the last per event name; a record without the map
+/// reads as nothing delivered (no migration), and the map is left out of the record while empty.
 pub const FORMAT: i64 = 13;
 
 /// Whether a store's open logs its refusal (format_test.zig turns it off: the zig test runner fails
@@ -293,7 +302,10 @@ pub const Index = struct {
     fn stateValue(a: std.mem.Allocator, s: *const State) !Value {
         var idx = cbor.MapBuilder.init(a);
         inline for (@typeInfo(Map).@"enum".fields) |fld| {
-            if (fld.value != @intFromEnum(Map.heads)) try idx.put(fld.name, link(s.roots[fld.value].get()));
+            // WP-K4: `delivered` is written only once it holds something, so the state record of an
+            // instance that never logs a service event is the one it was before the map existed.
+            const omit = fld.value == @intFromEnum(Map.delivered) and s.roots[fld.value].get() == null;
+            if (fld.value != @intFromEnum(Map.heads) and !omit) try idx.put(fld.name, link(s.roots[fld.value].get()));
         }
         var m = cbor.MapBuilder.init(a);
         try m.put("kind", cbor.string(STATE_KIND));
@@ -371,7 +383,9 @@ pub const Index = struct {
         s.format = ix.work.format;
         s.roots[@intFromEnum(Map.log)] = ix.work.roots[@intFromEnum(Map.log)];
         s.roots[@intFromEnum(Map.unique)] = ix.work.roots[@intFromEnum(Map.unique)];
-        try ix.writeState(&s, &.{ .log, .unique });
+        // WP-K4: the marker moves in the entry's own save — the event logged and its place, or neither.
+        s.roots[@intFromEnum(Map.delivered)] = ix.work.roots[@intFromEnum(Map.delivered)];
+        try ix.writeState(&s, &.{ .log, .unique, .delivered });
         ix.committed = s;
     }
 
@@ -787,7 +801,14 @@ pub const Index = struct {
         const prefix = if (q.prefix) q.name else try cat(s, .{ q.name, &[_]u8{0} });
         const after: ?[]const u8 = if (q.after) |p| try placeKey(s, p) else null;
         var rows = std.array_list.Managed(PlacedRow).init(s);
-        for (try ix.scanPrefix(s, .events, prefix)) |kv| {
+        // WP-K4: one name and `after`: the read starts just past `after` (the least key above
+        // name ‖ 0 ‖ place(after) is that key ‖ 0) instead of reading every event of the name — the
+        // same rows, a cost that follows what comes after it. A prefix spans names: read whole.
+        const kvs = if (!q.prefix and after != null) blk: {
+            const hi_buf = try s.alloc(u8, prefix.len);
+            break :blk try ix.scan(s, .events, try cat(s, .{ prefix, after.?, &[_]u8{0} }), mst.successor(hi_buf, prefix));
+        } else try ix.scanPrefix(s, .events, prefix);
+        for (kvs) |kv| {
             const r = try parseEventKey(kv.key, kv.value);
             if (after) |x| if (std.mem.order(u8, r.place_key, x) != .gt) continue;
             // The keys come by name, then place: the last of a name replaces the one before.
@@ -837,12 +858,40 @@ pub const Index = struct {
         try ix.move(a, origin, o, origin, tip, seq);
     }
 
-    /// A log entry at n (and the record it is unique by, if any).
-    pub fn importEntry(ix: *Index, n: i64, cid: []const u8, uniq: ?[]const u8) !void {
+    /// A log entry at n (and the record it is unique by, if any; WP-K4: and the service place it
+    /// logged under its event name, if any).
+    pub fn importEntry(ix: *Index, n: i64, cid: []const u8, uniq: ?[]const u8, delivered: ?DeliveredOf) !void {
         const a = ix.forest.arena.allocator();
         try ix.mapPut(.log, try cat(a, .{n}), .{ .cid = cid });
         if (uniq) |u| try ix.mapPut(.unique, u, .{ .cid = cid });
+        if (delivered) |d| try ix.mapPut(.delivered, d.name, try deliveredValue(a, d.place, cid));
         ix.work.tip = Root.of(cid);
+    }
+
+    /// WP-K4: what an entry logs in the `delivered` map: an event entry whose door names `place`
+    /// (a service event, scheduler.zig COMMIT) — its name and that place.
+    pub const DeliveredOf = struct { name: []const u8, place: storem.Place };
+
+    pub fn deliveredOf(entry: Value) ?DeliveredOf {
+        if (Value.cidOf(entry.get("event")) == null) return null;
+        const name = Value.str(entry.get("name")) orelse return null;
+        const d = entry.get("door") orelse return null;
+        if (d != .map) return null;
+        const place = storem.placeOf(d.get("place")) orelse return null;
+        return .{ .name = name, .place = place };
+    }
+
+    fn deliveredValue(a: std.mem.Allocator, p: storem.Place, entry: []const u8) !Value {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("place", try storem.placeValue(a, p));
+        try m.put("entry", .{ .cid = entry });
+        return m.value();
+    }
+
+    fn deliveredRead(v: Value) ?storem.Delivered {
+        const place = storem.placeOf(v.get("place")) orelse return null;
+        const e = Value.cidOf(v.get("entry")) orelse return null;
+        return .{ .place = place, .entry = @constCast(e) };
     }
 
     pub fn setCursor(ix: *Index, n: i64) void {
@@ -882,7 +931,16 @@ pub const Index = struct {
         .subscribers = subscribersFn,
         .restingOn = restingOnFn,
         .lastStep = lastStepFn,
+        .delivered = deliveredFn,
     };
+
+    /// WP-K4: the last service event logged under `name` (its place and entry), or null.
+    fn deliveredFn(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?storem.Delivered {
+        const ix = self(ctx);
+        const v = (try ix.mapGet(ix.scratch(), .delivered, name)) orelse return null;
+        const d = deliveredRead(v) orelse return error.BadIndex;
+        return .{ .place = .{ .s = d.place.s, .i = d.place.i, .thread = try a.dupe(u8, d.place.thread) }, .entry = try a.dupe(u8, d.entry) };
+    }
 
     fn lastStepFn(ctx: *anyopaque) anyerror!i64 {
         return self(ctx).work.steps;
@@ -933,8 +991,35 @@ pub const Index = struct {
         const scr = ix.scratch();
         var log_root = s.roots[@intFromEnum(Map.log)].get();
         var uniq_root = s.roots[@intFromEnum(Map.unique)].get();
+        var deliv_root = s.roots[@intFromEnum(Map.delivered)].get();
         var ahead = std.array_list.Managed(mst.KV).init(scr);
         try ix.forest.range(scr, log_root, try cat(scr, .{n}), null, &ahead);
+        // WP-K4: a name an entry ahead of the cursor logged a place under goes back to the last place
+        // an entry before the cursor logged under it (or none): found walking the log back from there.
+        var names = std.array_list.Managed([]const u8).init(scr);
+        for (ahead.items) |kv| {
+            const ec = Value.cidOf(kv.value) orelse continue;
+            const e = ix.blockValue(scr, ec) catch continue;
+            const d = deliveredOf(e) orelse continue;
+            const seen = for (names.items) |x| {
+                if (std.mem.eql(u8, x, d.name)) break true;
+            } else false;
+            if (!seen) try names.append(d.name);
+        }
+        for (names.items) |name| {
+            var back: ?Value = null;
+            var k = n - 1;
+            while (k >= 0) : (k -= 1) {
+                const lv = (try ix.forest.get(scr, log_root, try cat(scr, .{k}))) orelse break;
+                const ec = Value.cidOf(lv) orelse continue;
+                const e = ix.blockValue(scr, ec) catch continue;
+                const d = deliveredOf(e) orelse continue;
+                if (!std.mem.eql(u8, d.name, name)) continue;
+                back = try deliveredValue(scr, d.place, ec);
+                break;
+            }
+            deliv_root = if (back) |b| try ix.forest.put(deliv_root, name, b) else try ix.forest.delete(deliv_root, name);
+        }
         for (ahead.items) |kv| {
             log_root = try ix.forest.delete(log_root, kv.key);
             const ec = Value.cidOf(kv.value) orelse continue;
@@ -948,6 +1033,7 @@ pub const Index = struct {
         const tip = (try ix.forest.get(scr, log_root, try cat(scr, .{n - 1}))) orelse return null;
         s.roots[@intFromEnum(Map.log)] = Root.of(log_root);
         s.roots[@intFromEnum(Map.unique)] = Root.of(uniq_root);
+        s.roots[@intFromEnum(Map.delivered)] = Root.of(deliv_root);
         s.tip = Root.of(Value.cidOf(tip) orelse return null);
         return try cbor.cidOfValue(a, try stateValue(a, &s));
     }
@@ -1062,8 +1148,14 @@ pub const Index = struct {
         if (!ok_prev or !ok_n or !ok_time) {
             return .{ .rejected = .{ .reason = .out_of_order, .message = try std.fmt.allocPrint(a, "log: entry #{d} does not extend the tip{s}", .{ n, if (ok_time) "" else " (stamped before it)" }) } };
         }
+        // WP-K4: a service event is logged once per place, in the service's order: at or below the
+        // last place logged under its name, refused here, nothing written (COMMIT tests it first).
+        const deliv = deliveredOf(entry);
+        if (deliv) |d| if (try ix.mapGet(ix.scratch(), .delivered, d.name)) |held| if (deliveredRead(held)) |h| if (d.place.order(h.place) != .gt) {
+            return .{ .rejected = .{ .reason = .already_delivered, .message = try std.fmt.allocPrint(a, "log: {s}: the service's event at {d}.{d} is at or below the last this instance logged ({d}.{d})", .{ d.name, d.place.s, d.place.i, h.place.s, h.place.i }) } };
+        };
         const cid = try ix.putValue(a, entry);
-        try ix.importEntry(@intCast(n), cid, uniq);
+        try ix.importEntry(@intCast(n), cid, uniq, deliv);
         try ix.commitLog();
         return .{ .ok = cid };
     }

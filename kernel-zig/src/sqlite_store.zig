@@ -300,7 +300,7 @@ pub const SqliteStore = struct {
             const st = try s.db.prepare("SELECT n, cid, envelope FROM entries ORDER BY n");
             while (try st.step()) {
                 const uniq: ?[]const u8 = if (st.isNull(2)) null else try a.dupe(u8, st.blob(2));
-                try s.ix.importEntry(st.int(0), try a.dupe(u8, st.blob(1)), uniq);
+                try s.ix.importEntry(st.int(0), try a.dupe(u8, st.blob(1)), uniq, null);
             }
         }
         if (try s.hasTable("chains")) {

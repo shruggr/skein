@@ -76,6 +76,9 @@ pub fn checkRows(a: Allocator, v: Value, what: []const u8) !Rows {
     if (v != .array) return .{ .bad = try std.fmt.allocPrint(a, "{s}: not a list", .{what}) };
     for (v.array, 0..) |r, i| {
         if (try dispatch.problem(a, r)) |why| return .{ .bad = try std.fmt.allocPrint(a, "{s}[{d}]: {s}", .{ what, i, why }) };
+        // WP-K4: a row with no handler hands its arrival to a service and is heard back on its app's
+        // own event row: it is an app's, never root's own (a root row has no app to own its callback).
+        if (r.get("handler") == null) return .{ .bad = try std.fmt.allocPrint(a, "{s}[{d}]: a row with no handler is an app's (its callback and answer are under the app's own name); a row at the image's root names a handler", .{ what, i }) };
         const key = Key.of(r);
         for (v.array[0..i]) |p| if (key.same(Key.of(p))) return .{ .bad = try std.fmt.allocPrint(a, "{s}[{d}]: {s} twice", .{ what, i, try key.show(a) }) };
     }
@@ -430,6 +433,13 @@ fn routeProblem(a: Allocator, app: []const u8, r: Value, programs: []const Progr
             return try std.fmt.allocPrint(a, "handler {s}: one of this app's functions (\"{s}.<fn>\" or \"{s}.<role>.<fn>\")", .{ if (hv == .string) try q(a, h) else "(not text)", app, app });
     }
     if (try dispatch.problem(a, r)) |why| return why; // R50: the kernel's row rule
+    // WP-K4: a row with no handler points its submissions only at its own app's rows: the callback an
+    // event name under the app's own, the answer a path under its own — the rules its own name and
+    // path follow.
+    if (r.get("handler") == null) {
+        if (Value.str(r.get("callback"))) |cb| if (try eventNameProblem(a, app, cb)) |p| return try std.fmt.allocPrint(a, "callback: {s}", .{p});
+        if (Value.str(r.get("answer"))) |an| if (try appPathProblem(a, app, an)) |p| return try std.fmt.allocPrint(a, "answer: {s}", .{p});
+    }
     for (try refsOf(a, r)) |ref| if (try ownRefProblem(a, app, ref, programs)) |p| return p; // R51
     return null;
 }

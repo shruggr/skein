@@ -60,6 +60,7 @@ const grants = @import("grants.zig");
 const subsm = @import("subscriptions.zig");
 const onm = @import("on.zig");
 const bitcoin = @import("bitcoin.zig");
+const storem = @import("store.zig");
 const Store = @import("store.zig").Store;
 const Rejected = @import("store.zig").Rejected;
 const Value = cbor.Value;
@@ -102,6 +103,12 @@ pub const STAGE_RECORD = "chain.record";
 pub const ERR_CHAIN_STAGE = "ERR_CHAIN_STAGE";
 /// The instance is stopped at an entry whose record did not finish: COMMIT refuses 503.
 pub const ERR_HALTED = "ERR_HALTED";
+/// WP-K4: an arrival a service flagged reached a row that does not take that service, or a row that
+/// takes only a service's arrivals got one not flagged: 403, nothing written.
+pub const ERR_SERVICE = "ERR_SERVICE";
+/// WP-K4: a service event at or below the last place this instance logged for its name: 409, nothing
+/// written (an event is logged once; the host drops it).
+pub const ERR_DELIVERED = "ERR_DELIVERED";
 /// A call's result (its stdout) may be this big: a listing, a page of the log.
 const CALL_OUTPUT_LIMIT = 64 << 20;
 
@@ -503,12 +510,82 @@ pub const Runtime = struct {
         fuel: u64 = 0,
     };
 
+    /// WP-K4: what an arrival says of the service it came from. `service`: the host flags an arrival
+    /// a kernel service delivers (only the host's service paths set it); `place`: a service event's
+    /// place at the service, {s, i, thread}; `blocks`: the blocks a service event carries.
+    pub const Service = struct {
+        service: ?[]const u8 = null,
+        place: ?Place = null,
+        blocks: []const Carried = &.{},
+    };
+    pub const Carried = struct { cid: []const u8, bytes: []const u8 };
+
+    const ServiceOf = union(enum) { ok: Service, bad: []const u8 };
+
+    /// WP-K4: an arrival's `service`, `place`, `blocks` — or why they are malformed (the host's bug):
+    /// `service` a kernel service that delivers (dispatch.row_services); `blocks` only on a service
+    /// event, each {cid, bytes} hashing to its CID; `place` on a service event and nowhere else.
+    fn serviceOf(a: std.mem.Allocator, arrival: Value) !ServiceOf {
+        var out = Service{};
+        const is_event = arrival.get("event") != null and arrival.get("request") == null;
+        if (arrival.get("service")) |sv| if (sv != .null) {
+            const x = Value.str(sv) orelse return .{ .bad = "check: service: a kernel service that delivers arrivals (chain)" };
+            if (!dispatch.isRowService(x)) return .{ .bad = "check: service: a kernel service that delivers arrivals (chain)" };
+            out.service = x;
+        };
+        if (arrival.get("blocks")) |bs| if (bs != .null) {
+            if (!is_event or out.service == null) return .{ .bad = "check: blocks come only with a service event" };
+            if (bs != .array) return .{ .bad = "check: blocks: a list of {cid, bytes}" };
+            var list = std.array_list.Managed(Carried).init(a);
+            for (bs.array) |b| {
+                if (b != .map) return .{ .bad = "check: blocks: a list of {cid, bytes}" };
+                const c = Value.cidOf(b.get("cid")) orelse return .{ .bad = "check: blocks: a list of {cid, bytes}" };
+                const bytes = Value.bytesOf(b.get("bytes")) orelse return .{ .bad = "check: blocks: a list of {cid, bytes}" };
+                if (!cidm.isValid(c) or !cidm.hashMatches(c, bytes)) return .{ .bad = try std.fmt.allocPrint(a, "check: block {s}: bytes do not hash to it", .{fmtCid(a, c)}) };
+                const seen = for (list.items) |x| {
+                    if (std.mem.eql(u8, x.cid, c)) break true;
+                } else false;
+                if (!seen) try list.append(.{ .cid = c, .bytes = bytes });
+            }
+            out.blocks = list.items;
+        };
+        const pv = arrival.get("place");
+        const has_place = pv != null and pv.? != .null;
+        if (is_event and out.service != null) {
+            out.place = storem.placeOf(pv) orelse return .{ .bad = "check: place: a service event names its place at the service, {s, i, thread}" };
+        } else if (has_place) return .{ .bad = "check: place: only a service event names one" };
+        return .{ .ok = out };
+    }
+
+    /// WP-K4: the gate both ways — a flagged arrival enters only a row that takes its service, and
+    /// such a row takes only flagged arrivals: 403 ERR_SERVICE, nothing written. Null: it passes.
+    fn serviceGate(a: std.mem.Allocator, row: dispatch.Row, svc: ?[]const u8) !?Refusal {
+        if (svc) |x| {
+            if (row.service == null or !std.mem.eql(u8, row.service.?, x)) return refusal(403, ERR_SERVICE, try std.fmt.allocPrint(a, "{s} takes no arrival from the {s} service", .{ row.key, x }));
+        } else if (row.service) |x| return refusal(403, ERR_SERVICE, try std.fmt.allocPrint(a, "{s} takes only arrivals from the {s} service", .{ row.key, x }));
+        return null;
+    }
+
+    /// WP-K4 (the watcher's marker): a service event whose place is at or below the last this
+    /// instance logged under its name (the `delivered` map) is refused 409 ERR_DELIVERED, nothing
+    /// written. Places compare as the event index orders them (Place.order). A gap is no fault: the
+    /// service numbers every one of its events, for every watcher, in one sequence.
+    fn deliveredProblem(a: std.mem.Allocator, store: Store, name: []const u8, place: Place) !?Refusal {
+        const held = (try store.delivered(a, name)) orelse return null;
+        if (place.order(held.place) == .gt) return null;
+        return refusal(409, ERR_DELIVERED, try std.fmt.allocPrint(a, "{s}: the service's event at {d}.{d} is at or below the last this instance logged ({d}.{d})", .{ name, place.s, place.i, held.place.s, held.place.i }));
+    }
+
     /// CHECK (SPEC 4): an arrival {request: <record>, time} | {event: <record>, name, time}.
     pub fn checkIn(rt: *Runtime, a: std.mem.Allocator, store: Store, genesis: ?Value, arrival: Value) !CheckOut {
         const g = genesis orelse return .{ .invalid = "check: no genesis" };
         if (arrival != .map) return .{ .invalid = "check: want {request, time} or {event, name, time}" };
         if (logm.stampOf(arrival.get("time")) == null) return .{ .invalid = "check: the arrival's stamp, `time: [sec, nsec]`, the host's clock at arrival" };
         const at = logm.stampOf(arrival.get("time")).?.ms();
+        const svc = switch (try serviceOf(a, arrival)) {
+            .ok => |x| x,
+            .bad => |why| return .{ .invalid = why },
+        };
         const rows = (try dispatch.current(a, store)) orelse &.{};
         const gr = try grants.load(a, store);
         const identity_key = Value.bytesOf(g.get("identity")).?;
@@ -539,6 +616,11 @@ pub const Runtime = struct {
             }
             const path = routeOf(signed_path, base).?;
             const row = dispatch.forPath(rows, path) orelse return .{ .refused = .{ .status = 404, .code = "ERR_NOT_FOUND", .reason = "no row for this path", .principal = principal } };
+            if (try serviceGate(a, row, svc.service)) |no| {
+                var x = no;
+                x.principal = principal;
+                return .{ .refused = x };
+            }
             switch (grants.gate(gr, row.role.?, principal)) {
                 .pass => {},
                 .no_principal => return .{ .refused = .{ .status = 401, .code = "ERR_UNAUTHORIZED", .reason = try std.fmt.allocPrint(a, "{s} names role {s}: the request names no proven sender (sign it)", .{ row.key, row.role.? }) } },
@@ -549,6 +631,9 @@ pub const Runtime = struct {
             // nothing written.
             if (row.op) |op| if (try kernelOpProblem(a, store, op, rec.get("payload").?, principal, row)) |why|
                 return .{ .refused = .{ .status = 400, .code = "ERR_KERNEL_OP", .reason = why, .principal = principal } };
+            // WP-K4: a row with no handler: its callback must be an event row taking the chain service.
+            if (row.handlerLess() and dispatch.callbackRow(rows, row) == null)
+                return .{ .refused = .{ .status = 500, .code = "ERR_CHECK", .reason = try std.fmt.allocPrint(a, "{s}: callback {s}: the table holds no event row of that name taking the chain service", .{ row.key, row.callback.? }), .principal = principal } };
             var pkg = Pkg{ .record = rec, .principal = principal, .base = base, .ran = .init(a) };
             for (row.checks) |c| {
                 if (try rt.runCheck(a, store, g, c.string, row, &pkg, rc, at, false)) |no| {
@@ -558,7 +643,10 @@ pub const Runtime = struct {
                     return .{ .refused = x };
                 }
             }
-            return .{ .ready = try readyValue(a, "request", arrival.get("time").?, rec, null, row, pkg, principal, scheme, try grantsTip(a, store)) };
+            // WP-K4: a row with no handler hands its checks' registration to the chain service (WP-K5);
+            // until then no check makes one: 500, nothing written, no READY.
+            if (row.handlerLess()) return .{ .refused = .{ .status = 500, .code = "ERR_CHECK", .reason = try std.fmt.allocPrint(a, "{s}: a row with no handler hands its checks' registration to the chain service; its checks made none", .{row.key}), .principal = pkg.principal, .fuel = pkg.fuel } };
+            return .{ .ready = try readyValue(a, "request", arrival.get("time").?, rec, null, row, pkg, principal, scheme, try grantsTip(a, store), .{ .service = svc.service }) };
         }
         const rec = arrival.get("event") orelse return .{ .invalid = "check: want {request, time} or {event, name, time}" };
         if (rec != .map) return .{ .invalid = "check: an event record is a map" };
@@ -566,7 +654,15 @@ pub const Runtime = struct {
         if (!dispatch.isBox(name)) return .{ .invalid = "check: an event's name is not empty and has no space or NUL" };
         const ec = try cbor.cidOfValue(a, rec);
         const row = dispatch.forName(rows, name) orelse return .{ .refused = refusal(404, "ERR_NOT_FOUND", try std.fmt.allocPrint(a, "no event row for {s}", .{name})) };
+        if (try serviceGate(a, row, svc.service)) |no| return .{ .refused = no };
         var pkg = Pkg{ .record = rec, .ran = .init(a) };
+        if (svc.place) |p| {
+            // WP-K4: the watcher's marker: an event is logged once, in the service's order.
+            if (try deliveredProblem(a, store, name, p)) |no| return .{ .refused = no };
+            // The blocks the event carries: the instance's own once committed (READY.blocks), visible
+            // to the row's checks now.
+            for (svc.blocks) |b| try pkg.blocks.put(a, b.cid, b.bytes);
+        }
         for (row.checks) |c| {
             if (try rt.runCheck(a, store, g, c.string, row, &pkg, ec, at, false)) |no| {
                 var x = no;
@@ -575,7 +671,7 @@ pub const Runtime = struct {
                 return .{ .refused = x };
             }
         }
-        return .{ .ready = try readyValue(a, "event", arrival.get("time").?, rec, name, row, pkg, null, null, try grantsTip(a, store)) };
+        return .{ .ready = try readyValue(a, "event", arrival.get("time").?, rec, name, row, pkg, null, null, try grantsTip(a, store), svc) };
     }
 
     /// The grants head's tree as it stands (the snapshot COMMIT compares), or null.
@@ -583,17 +679,21 @@ pub const Runtime = struct {
         return store.headTree(a, grants.HEAD);
     }
 
-    /// The READY package (SPEC 4): {kind: "ready", arrival, time, record, name?, row, principal?,
+    /// The READY package (SPEC 4): {kind: "ready", arrival, time, record, name?, service?, place?
+    /// (WP-K4: the service the arrival came from; a service event's place there), row, principal?,
     /// scheme?, base? (K2-3, absent when 0), checks, request? | event? (the package as the checks
     /// handed it back, when they rewrote it), blocks: [{cid, bytes?}], chain? (the chain stage's
     /// envelopes, I.3; absent when none), snapshot: {grants, signer?}, fuel}.
-    fn readyValue(a: std.mem.Allocator, kind: []const u8, time: Value, rec: Value, name: ?[]const u8, row: dispatch.Row, pkg: Pkg, signer_key: ?[]const u8, scheme: ?[]const u8, gtip: ?[]const u8) !Value {
+    fn readyValue(a: std.mem.Allocator, kind: []const u8, time: Value, rec: Value, name: ?[]const u8, row: dispatch.Row, pkg: Pkg, signer_key: ?[]const u8, scheme: ?[]const u8, gtip: ?[]const u8, svc: Service) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("kind", cbor.string("ready"));
         try m.put("arrival", cbor.string(kind));
         try m.put("time", time);
         try m.put("record", rec);
         if (name) |n| try m.put("name", cbor.string(n));
+        // WP-K4: the service the arrival came from, and a service event's place there.
+        if (svc.service) |x| try m.put("service", cbor.string(x));
+        if (svc.place) |p| try m.put("place", try storem.placeValue(a, p));
         try m.put("row", row.value);
         if (pkg.principal) |p| try m.put("principal", .{ .bytes = p });
         try m.put("scheme", cbor.optStr(scheme));
@@ -713,7 +813,7 @@ pub const Runtime = struct {
     /// fn the row's function, arg dag-cbor {caller?, method, path, query, headers, body, row} — its
     /// stdout the answer {status, type?, headers?, body}. Nothing is written.
     fn readRow(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Value, row: dispatch.Row, rec: Value, principal: ?[]const u8, base: usize, at: i64) !CheckOut {
-        const f = (try resolveFn(a, store, row.handler)) orelse return .{ .refused = refusal(500, "ERR_HANDLER", try std.fmt.allocPrint(a, "read {s}: no such function (the app's record names no program for it)", .{row.handler})) };
+        const f = (try resolveFn(a, store, row.handler.?)) orelse return .{ .refused = refusal(500, "ERR_HANDLER", try std.fmt.allocPrint(a, "read {s}: no such function (the app's record names no program for it)", .{row.handler.?})) };
         var m = cbor.MapBuilder.init(a);
         if (principal) |p| try m.put("caller", .{ .bytes = p });
         try putPayload(&m, rec.get("payload").?, base);
@@ -839,6 +939,15 @@ pub const Runtime = struct {
         const row_v = ready.get("row") orelse return .{ .invalid = "commit: no row" };
         if (try dispatch.problem(a, row_v)) |bad| return .{ .invalid = try std.fmt.allocPrint(a, "commit: row: {s}", .{bad}) };
         const row = dispatch.rowOf(row_v).?;
+        // WP-K4: a row with no handler hands its arrival on at CHECK; nothing of it is committed here.
+        if (row.handlerLess()) return .{ .invalid = "commit: a row with no handler is never committed (its CHECK hands its registration on)" };
+        // WP-K4: the service the arrival came from is the row's (both or neither); a service event's place.
+        const ready_svc: ?[]const u8 = if (ready.get("service")) |x| (if (x == .null) null else Value.str(x) orelse return .{ .invalid = "commit: service: text" }) else null;
+        const svc_same = if (ready_svc == null or row.service == null) (ready_svc == null and row.service == null) else std.mem.eql(u8, ready_svc.?, row.service.?);
+        if (!svc_same) return .{ .invalid = "commit: the arrival's service and the row's differ" };
+        const place: ?Place = if (ready.get("place")) |x| (if (x == .null) null else storem.placeOf(x) orelse return .{ .invalid = "commit: place: {s, i, thread}" }) else null;
+        if (place != null and (is_request or row.service == null)) return .{ .invalid = "commit: place: only a service event names one" };
+        if (!is_request and row.service != null and place == null) return .{ .invalid = "commit: a service event names its place" };
         if (is_request and !logm.isRequest(rec)) return .{ .invalid = "commit: the record is not a request record" };
         if (!is_request and rec != .map) return .{ .invalid = "commit: an event record is a map" };
         const name: ?[]const u8 = if (is_request) null else Value.str(ready.get("name")) orelse return .{ .invalid = "commit: an event names itself" };
@@ -849,6 +958,11 @@ pub const Runtime = struct {
             if (dispatch.sameKey(x, row) and std.mem.eql(u8, try cbor.encode(a, x.value), row_bytes)) break true;
         } else false;
         if (!same_row) return .{ .refused = refusal(409, "ERR_ROUTE_CHANGED", try std.fmt.allocPrint(a, "the row for {s} changed or is gone since the check", .{row.key})) };
+        // WP-K4: the watcher's marker again, at the tip: nothing written.
+        if (place) |p| if (try deliveredProblem(a, rt.store, name.?, p)) |no| {
+            rt.say("commit: {s} refused: {s}", .{ row.key, no.reason });
+            return .{ .refused = no };
+        };
         const principal = Value.bytesOf(ready.get("principal"));
         const handed = ready.get(kind);
         // K2-3: the base CHECK took, again against the record (V1, V2).
@@ -937,6 +1051,9 @@ pub const Runtime = struct {
         if (blocks.items.len > 0) try d.put("blocks", .{ .array = blocks.items });
         if (stage.len > 0) try d.put("chain", .{ .array = stage });
         if (handed != null) try d.put("received", cbor.cidv(rc));
+        // WP-K4: a service event's place at the service: the log keeps it, so the `delivered` map (the
+        // marker, index.zig) is a function of the log, rebuilt by a replay.
+        if (place) |p| try d.put("place", try storem.placeValue(a, p));
         var body = cbor.MapBuilder.init(a);
         try body.put("time", time);
         try body.put(kind, cbor.cidv(named));
@@ -1189,9 +1306,15 @@ pub const Runtime = struct {
             try rt.setAnswered(ctx.cid, null, try rt.kernelOp(a, op, payload, principal, row, by));
             return;
         }
-        const f = (try resolveFn(a, rt.store, row.handler)) orelse {
-            rt.say("{s}: {s} names no program of its app now; recorded, nothing runs", .{ what, row.handler });
-            try rt.setAnswered(ctx.cid, null, try errAnswer(a, 500, try std.fmt.allocPrint(a, "{s}: no such function", .{row.handler})));
+        // WP-K4: a row with no handler is never committed; an entry naming one (a crafted log) runs nothing.
+        const handler = row.handler orelse {
+            rt.say("{s}: its row has no handler; recorded, nothing runs", .{what});
+            try rt.setAnswered(ctx.cid, null, try errAnswer(a, 500, "the row has no handler"));
+            return;
+        };
+        const f = (try resolveFn(a, rt.store, handler)) orelse {
+            rt.say("{s}: {s} names no program of its app now; recorded, nothing runs", .{ what, handler });
+            try rt.setAnswered(ctx.cid, null, try errAnswer(a, 500, try std.fmt.allocPrint(a, "{s}: no such function", .{handler})));
             return;
         };
         var args = cbor.MapBuilder.init(a);
@@ -1209,7 +1332,7 @@ pub const Runtime = struct {
         try origin.put("at", cbor.int(at));
         const t = try rt.store.chainOpen(a, origin.value());
         try rt.setAnswered(ctx.cid, t, null);
-        rt.say("{s} → {s} {s}", .{ what, row.handler, short(a, t) });
+        rt.say("{s} → {s} {s}", .{ what, handler, short(a, t) });
         try rt.run(a, t);
     }
 
@@ -1306,8 +1429,9 @@ pub const Runtime = struct {
         const rec = rt.store.getOpt(a, rc);
         const kind = if (rec) |r| Value.str(r.get("kind")) orelse "?" else "?";
         const what = try std.fmt.allocPrint(a, "#{d} {s} {s} in {s}", .{ n, kind, short(a, rc), name });
-        const f = (try resolveFn(a, rt.store, row.handler)) orelse {
-            rt.say("{s}: {s} names no program of its app now; recorded, nothing runs", .{ what, row.handler });
+        const handler = row.handler.?; // an event row always names one (dispatch.problem)
+        const f = (try resolveFn(a, rt.store, handler)) orelse {
+            rt.say("{s}: {s} names no program of its app now; recorded, nothing runs", .{ what, handler });
             return;
         };
         var args = cbor.MapBuilder.init(a);
@@ -1322,7 +1446,7 @@ pub const Runtime = struct {
         try origin.put("input", cbor.cidv(ctx.cid));
         try origin.put("at", cbor.int(at));
         const t = try rt.store.chainOpen(a, origin.value());
-        rt.say("{s} → {s} {s}", .{ what, row.handler, short(a, t) });
+        rt.say("{s} → {s} {s}", .{ what, handler, short(a, t) });
         try rt.run(a, t);
     }
 
@@ -1484,7 +1608,7 @@ pub const Runtime = struct {
             const row = body.get("row").?;
             const r = dispatch.rowOf(row).?;
             const c = try dispatch.apply(a, rt.store, what, row, .{ .thread = null, .input = by.input, .at = by.at });
-            rt.say("kernel route: {s} {s} {s}{s} → {s}{s}", .{ what, @tagName(r.kind), r.key, if (r.prefix) "*" else "", r.handler, if (c == null) " (no change)" else "" });
+            rt.say("kernel route: {s} {s} {s}{s} → {s}{s}", .{ what, @tagName(r.kind), r.key, if (r.prefix) "*" else "", r.handler orelse "(no handler)", if (c == null) " (no change)" else "" });
             try out.put("op", cbor.string(what));
             try out.put("changed", .{ .bool = c != null });
             return out.value();

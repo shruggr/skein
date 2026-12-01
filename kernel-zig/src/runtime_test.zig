@@ -370,6 +370,23 @@ const World = struct {
         return out.committed;
     }
 
+    /// WP-K4: an event arrival checked and committed (the test fails on a refusal).
+    fn arriveEv(w: *World, arr: Value) !@FieldType(scheduler.Runtime.CommitOut, "committed") {
+        const c = try w.rt.check(w.a(), arr);
+        if (c != .ready) {
+            if (c == .refused) std.debug.print("refused: {d} {s}\n", .{ c.refused.status, c.refused.reason });
+            if (c == .invalid) std.debug.print("invalid: {s}\n", .{c.invalid});
+            return error.NotReady;
+        }
+        const out = try w.commit(c.ready);
+        if (out != .committed) {
+            if (out == .refused) std.debug.print("commit refused: {s}\n", .{out.refused.reason});
+            if (out == .invalid) std.debug.print("commit invalid: {s}\n", .{out.invalid});
+            return error.NotCommitted;
+        }
+        return out.committed;
+    }
+
     fn head(w: *World, name: []const u8) !?[]u8 {
         return w.store().headTree(w.a(), name);
     }
@@ -2106,13 +2123,12 @@ test "K6b-5 skein_boot: every refusal and a need leave dst without a block or a 
         e.value = .{ .bytes = &([_]u8{0x04} ** 33) };
     };
     try cases.append(.{ .args = .{ .map = es }, .want = "identity: not a public key" });
-    // FLIP-K4 / FLIP-K5: the A5-shaped overlay is refused today (boot_rules_test.zig's assertions);
-    // once K4 and K5 have merged it boots: own_chain false, its handler-less rows in `routes`,
+    // FLIP-K5: the A5-shaped overlay is refused today for its service (boot_rules_test.zig's
+    // assertions; WP-K4 flipped its rows, which are rows now); once K5 has merged it boots: own_chain false, its handler-less rows in `routes`,
     // grants.holdsService(overlay, chain).
     const a5 = try bt.entry(a, &src, "overlay-a5");
     var a5img = try bt.image(a, &src, "{\"install\": [\"../overlay-a5\"]}");
     try cases.append(.{ .args = try bootArgs(a, a5img.items(), &.{a5}, null), .want = "services: a list of kernel services (signer)" }); // FLIP-K5
-    try cases.append(.{ .args = try bootArgs(a, a5img.items(), &.{a5}, null), .want = "routes[0]: handler: \"<app>.<fn>\" or \"kernel.<op>\"" }); // FLIP-K4
 
     for (cases.items) |c| {
         var d = Mem.init(testing.allocator);
@@ -2176,4 +2192,418 @@ test "K6b-6 skein_boot: a save refused after writing began fails the boot (WP-K2
     try ix.loadAt(d2.ptr.?);
     try testing.expect((try ix.store().logTip(a)) != null);
     try testing.expectEqual(@as(i64, 0), try ix.store().cursorGet());
+}
+
+// ---------------------------------------------------------------- WP-K4: the service channel, the marker
+
+/// The rows of a K4 instance: today's, a callback event row taking the chain service (`next/svc`,
+/// with a check) and a second (`next/svc2`), a service request row (the node's register row's
+/// shape), and request rows with no handler.
+fn k4World() !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rows = std.array_list.Managed(Value).init(a);
+    try rows.appendSlice(try startRows(a));
+    try rows.appendSlice(&.{
+        try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/svc") }, .{ "service", S("chain") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.event") } }),
+        try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/svc2") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/register") }, .{ "role", S("anyone") }, .{ "service", S("chain") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "callback", S("next/svc") }, .{ "answer", S("/read/submitted") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submit-bad") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "callback", S("next/ev") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submit-refused") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.reject"}) }, .{ "callback", S("next/svc") } }),
+    });
+    return World.init(testing.allocator, rows.items, true);
+}
+
+/// The node's thread (any CID: a place's `thread` orders nothing).
+fn nodeThread(a: std.mem.Allocator) ![]u8 {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("kind", S("thread"));
+    try m.put("of", S("the node"));
+    return cbor.cidOfValue(a, m.value());
+}
+
+fn placeV(a: std.mem.Allocator, s: i64, i: i64) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("s", cbor.int(s));
+    try m.put("i", cbor.int(i));
+    try m.put("thread", cbor.cidv(try nodeThread(a)));
+    return m.value();
+}
+
+/// A raw block for an event to carry: its CID and bytes.
+fn rawBlock(a: std.mem.Allocator, text: []const u8) !scheduler.Runtime.Carried {
+    const bytes = try a.dupe(u8, text);
+    return .{ .cid = try cidm.ofRaw(a, bytes), .bytes = bytes };
+}
+
+const SvcOpts = struct { flagged: bool = true, place: ?Value = null, blocks: []const scheduler.Runtime.Carried = &.{}, name: []const u8 = "next/svc" };
+
+/// The arrival the host builds for a node's event: {event, name, time, service, place, blocks}.
+fn svcEvent(w: *World, s: i64, i: i64, o: SvcOpts) !Value {
+    const a = w.a();
+    var ev = cbor.MapBuilder.init(a);
+    try ev.put("kind", S("event"));
+    try ev.put("app", S("chain"));
+    try ev.put("event", S("chain/watch/t/next/svc"));
+    try ev.put("v", cbor.int(s * 1000 + i));
+    var m = cbor.MapBuilder.init(a);
+    try m.put("event", ev.value());
+    try m.put("name", S(o.name));
+    try m.put("time", try stamp(a, w.n));
+    w.n += 1;
+    if (o.flagged) try m.put("service", S("chain"));
+    if (o.place) |p| try m.put("place", p) else if (o.flagged) try m.put("place", try placeV(a, s, i));
+    if (o.blocks.len > 0) {
+        const bs = try a.alloc(Value, o.blocks.len);
+        for (o.blocks, bs) |b, *x| {
+            var bm = cbor.MapBuilder.init(a);
+            try bm.put("cid", cbor.cidv(b.cid));
+            try bm.put("bytes", .{ .bytes = b.bytes });
+            x.* = bm.value();
+        }
+        try m.put("blocks", .{ .array = bs });
+    }
+    return m.value();
+}
+
+/// A map with `key` set to `v` (null: removed).
+fn withKey(a: std.mem.Allocator, m: Value, key: []const u8, v: ?Value) !Value {
+    var b = cbor.MapBuilder.init(a);
+    for (m.map) |e| if (!std.mem.eql(u8, e.key, key)) try b.put(e.key, e.value);
+    if (v) |x| try b.put(key, x);
+    return b.value();
+}
+
+fn refusedWith(c: scheduler.Runtime.CheckOut, status: i128, code: []const u8) !void {
+    if (c != .refused) {
+        std.debug.print("not refused: {s}\n", .{@tagName(c)});
+        if (c == .invalid) std.debug.print("invalid: {s}\n", .{c.invalid});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(status, c.refused.status);
+    try testing.expectEqualStrings(code, c.refused.code.?);
+}
+
+fn markerOf(w: *World, name: []const u8) !?i64 {
+    const d = (try w.store().delivered(w.a(), name)) orelse return null;
+    return d.place.s;
+}
+
+test "WP-K4: a service event — flagged, with its place and blocks — enters its service row; READY carries the service and the place; COMMIT writes the blocks, the door lists them and names the place; the marker is that place" {
+    const w = try k4World();
+    defer w.deinit();
+    const a = w.a();
+    const b1 = try rawBlock(a, "tx one");
+    const b2 = try rawBlock(a, "tx two");
+    try testing.expect(!(try w.store().has(b1.cid)));
+    try testing.expect((try markerOf(w, "next/svc")) == null);
+    const c = try w.rt.check(a, try svcEvent(w, 5, 1, .{ .blocks = &.{ b1, b2, b1 } }));
+    try testing.expect(c == .ready);
+    try testing.expectEqualStrings("chain", Value.str(c.ready.get("service")).?);
+    try testing.expectEqual(@as(i128, 5), Value.intOf(c.ready.get("place").?.get("s")).?);
+    try testing.expectEqual(@as(usize, 2), c.ready.get("blocks").?.array.len);
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .committed);
+    try testing.expect(try w.store().has(b1.cid));
+    try testing.expect(try w.store().has(b2.cid));
+    const e = (try w.store().get(a, o.committed.entry)).?;
+    const d = e.get("door").?;
+    try testing.expectEqualSlices(u8, b1.cid, Value.cidOf(d.get("blocks").?.array[0]).?);
+    try testing.expectEqualSlices(u8, b2.cid, Value.cidOf(d.get("blocks").?.array[1]).?);
+    try testing.expectEqual(@as(i128, 5), Value.intOf(d.get("place").?.get("s")).?);
+    try testing.expectEqual(@as(i128, 1), Value.intOf(d.get("place").?.get("i")).?);
+    try testing.expect(d.get("service") == null); // the door's row names it
+    try testing.expectEqualStrings("chain", Value.str(d.get("row").?.get("service")).?);
+    // The callback row's handler ran on it.
+    try testing.expectEqualSlices(u8, Value.cidOf(e.get("event")).?, (try w.head("next/event")).?);
+    const m = (try w.store().delivered(a, "next/svc")).?;
+    try testing.expectEqual(@as(i64, 5), m.place.s);
+    try testing.expectEqual(@as(i64, 1), m.place.i);
+    try testing.expectEqualSlices(u8, o.committed.entry, m.entry);
+}
+
+test "WP-K4: the service gate, both ways — 403 ERR_SERVICE, nothing written" {
+    const w = try k4World();
+    defer w.deinit();
+    const a = w.a();
+    const tip = try w.tip();
+    const blocks = w.mem.blocks.count();
+    // A service row takes no arrival that is not flagged (an event; a request at the register row).
+    try refusedWith(try w.rt.check(a, try svcEvent(w, 5, 0, .{ .flagged = false })), 403, scheduler.ERR_SERVICE);
+    try refusedWith(try w.check(try plain(a, "/register", "beef")), 403, scheduler.ERR_SERVICE);
+    // A flagged arrival enters no ordinary row (an event row, a request row).
+    try refusedWith(try w.rt.check(a, try svcEvent(w, 5, 0, .{ .name = "next/ev" })), 403, scheduler.ERR_SERVICE);
+    var fr = cbor.MapBuilder.init(a);
+    try fr.put("request", try plain(a, "/proven", "x"));
+    try fr.put("time", try stamp(a, 50));
+    try fr.put("service", S("chain"));
+    try refusedWith(try w.rt.check(a, fr.value()), 403, scheduler.ERR_SERVICE);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqual(blocks, w.mem.blocks.count());
+    // The register row's shape: a flagged request is checked and committed (no place: a request).
+    try fr.put("request", try plain(a, "/register", "beef"));
+    const c = try w.rt.check(a, fr.value());
+    try testing.expect(c == .ready);
+    try testing.expectEqualStrings("chain", Value.str(c.ready.get("service")).?);
+    try testing.expect(c.ready.get("place") == null);
+    try testing.expect((try w.commit(c.ready)) == .committed);
+}
+
+test "WP-K4: malformed service arrivals are the host's defect (invalid): blocks without a service or on a request, a bad block hash, a place where none belongs or missing, an unknown service" {
+    const w = try k4World();
+    defer w.deinit();
+    const a = w.a();
+    const b1 = try rawBlock(a, "tx one");
+    const isInvalid = struct {
+        fn f(c: scheduler.Runtime.CheckOut) !void {
+            if (c != .invalid) return error.TestUnexpectedResult;
+        }
+    }.f;
+    // blocks without the flag
+    try isInvalid(try w.rt.check(a, try svcEvent(w, 5, 0, .{ .flagged = false, .blocks = &.{b1} })));
+    // a block whose bytes do not hash to its CID
+    try isInvalid(try w.rt.check(a, try svcEvent(w, 5, 0, .{ .blocks = &.{.{ .cid = b1.cid, .bytes = "other" }} })));
+    // a place on an event not flagged
+    try isInvalid(try w.rt.check(a, try svcEvent(w, 5, 0, .{ .flagged = false, .place = try placeV(a, 5, 0) })));
+    // a service event without a place; with a malformed one
+    try isInvalid(try w.rt.check(a, try withKey(a, try svcEvent(w, 5, 0, .{}), "place", null)));
+    try isInvalid(try w.rt.check(a, try svcEvent(w, 5, 0, .{ .place = try placeV(a, 0, 0) })));
+    try isInvalid(try w.rt.check(a, try svcEvent(w, 5, 0, .{ .place = try placeV(a, 5, -1) })));
+    try isInvalid(try w.rt.check(a, try svcEvent(w, 5, 0, .{ .place = try withKey(a, try placeV(a, 5, 0), "thread", S("x")) })));
+    // an unknown service
+    try isInvalid(try w.rt.check(a, try withKey(a, try svcEvent(w, 5, 0, .{}), "service", S("signer"))));
+    // a request with blocks or a place
+    var bs = cbor.MapBuilder.init(a);
+    try bs.put("cid", cbor.cidv(b1.cid));
+    try bs.put("bytes", .{ .bytes = b1.bytes });
+    var fr = cbor.MapBuilder.init(a);
+    try fr.put("request", try plain(a, "/register", "beef"));
+    try fr.put("time", try stamp(a, 60));
+    try fr.put("service", S("chain"));
+    try isInvalid(try w.rt.check(a, try withKey(a, fr.value(), "blocks", .{ .array = try a.dupe(Value, &.{bs.value()}) })));
+    try isInvalid(try w.rt.check(a, try withKey(a, fr.value(), "place", try placeV(a, 5, 0))));
+}
+
+test "WP-K4: COMMIT checks the READY's service against the row and its place — invalid otherwise, nothing written" {
+    const w = try k4World();
+    defer w.deinit();
+    const a = w.a();
+    const c = try w.rt.check(a, try svcEvent(w, 5, 0, .{}));
+    try testing.expect(c == .ready);
+    const tip = try w.tip();
+    const bad = [_]Value{
+        try withKey(a, c.ready, "service", null),
+        try withKey(a, c.ready, "place", null),
+        try withKey(a, c.ready, "place", try placeV(a, 0, 0)),
+    };
+    for (bad) |r| try testing.expect((try w.commit(r)) == .invalid);
+    // A request READY that names a service its row does not take, or a place.
+    const rq = try w.check(try plain(a, "/proven", "p"));
+    try testing.expect(rq == .ready);
+    try testing.expect((try w.commit(try withKey(a, rq.ready, "service", S("chain")))) == .invalid);
+    try testing.expect((try w.commit(try withKey(a, rq.ready, "place", try placeV(a, 5, 0)))) == .invalid);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expect((try w.commit(c.ready)) == .committed);
+}
+
+test "WP-K4: a request row with no handler — its callback must be a service event row; its checks run; then 500 ERR_CHECK (WP-K5 hands the registration on); nothing written; COMMIT never takes one" {
+    const w = try k4World();
+    defer w.deinit();
+    const a = w.a();
+    const tip = try w.tip();
+    const blocks = w.mem.blocks.count();
+    const ok = try w.check(try plain(a, "/submit", "beef"));
+    try refusedWith(ok, 500, "ERR_CHECK");
+    try testing.expect(std.mem.indexOf(u8, ok.refused.reason, "its checks made none") != null);
+    const bad = try w.check(try plain(a, "/submit-bad", "beef"));
+    try refusedWith(bad, 500, "ERR_CHECK");
+    try testing.expect(std.mem.indexOf(u8, bad.refused.reason, "callback next/ev") != null);
+    try refusedWith(try w.check(try plain(a, "/submit-refused", "beef")), 418, "ERR_NO");
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqual(blocks, w.mem.blocks.count());
+    // A READY made by hand for the handler-less row: invalid.
+    const rq = try w.check(try plain(a, "/proven", "p"));
+    const rows = (try dispatch.current(a, w.store())).?;
+    const hl = dispatch.forPath(rows, "/submit").?;
+    var forged = try withKey(a, rq.ready, "row", hl.value);
+    forged = try withKey(a, forged, "record", try plain(a, "/submit", "p"));
+    const o = try w.commit(forged);
+    try testing.expect(o == .invalid);
+    try testing.expect(std.mem.indexOf(u8, o.invalid, "no handler") != null);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+}
+
+test "WP-K4 (the marker): in order; a repeat refused 409 ERR_DELIVERED at CHECK and at COMMIT, nothing written; the same place twice refused; a gap allowed; one marker per callback" {
+    const w = try k4World();
+    defer w.deinit();
+    const a = w.a();
+    _ = try w.arriveEv(try svcEvent(w, 5, 0, .{}));
+    try testing.expectEqual(@as(?i64, 5), try markerOf(w, "next/svc"));
+    // A READY for (7, 0), made before (9, 2) is logged, committed after it: refused at COMMIT.
+    const early = try w.rt.check(a, try svcEvent(w, 7, 0, .{}));
+    try testing.expect(early == .ready);
+    _ = try w.arriveEv(try svcEvent(w, 9, 2, .{})); // a gap (6 … 8) is no fault
+    try testing.expectEqual(@as(?i64, 9), try markerOf(w, "next/svc"));
+    const tip = try w.tip();
+    const ptr = try a.dupe(u8, w.mem.ptr.?);
+    const blocks = w.mem.blocks.count();
+    const late = try w.commit(early.ready);
+    try testing.expect(late == .refused);
+    try testing.expectEqual(@as(i128, 409), late.refused.status);
+    try testing.expectEqualStrings(scheduler.ERR_DELIVERED, late.refused.code.?);
+    // At CHECK: below, equal (the same place again), and below in `i` within the same step.
+    try refusedWith(try w.rt.check(a, try svcEvent(w, 5, 0, .{})), 409, scheduler.ERR_DELIVERED);
+    try refusedWith(try w.rt.check(a, try svcEvent(w, 9, 2, .{})), 409, scheduler.ERR_DELIVERED);
+    try refusedWith(try w.rt.check(a, try svcEvent(w, 9, 1, .{})), 409, scheduler.ERR_DELIVERED);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqualSlices(u8, ptr, w.mem.ptr.?);
+    try testing.expectEqual(blocks, w.mem.blocks.count());
+    // Above in `i` within the same step: taken.
+    _ = try w.arriveEv(try svcEvent(w, 9, 3, .{}));
+    // Per callback: next/svc2 has its own marker — a place logged for next/svc is new to it.
+    try testing.expect((try markerOf(w, "next/svc2")) == null);
+    _ = try w.arriveEv(try svcEvent(w, 5, 0, .{ .name = "next/svc2" }));
+    try testing.expectEqual(@as(?i64, 5), try markerOf(w, "next/svc2"));
+    try testing.expectEqual(@as(i64, 3), (try w.store().delivered(a, "next/svc")).?.place.i);
+}
+
+test "WP-K4 (the marker): one save — the entry's save moves log and the marker together (nothing else); a processed-state save that fails leaves both; a fresh writer refuses the redelivery and takes the next" {
+    const w = try k4World();
+    defer w.deinit();
+    const a = w.a();
+    const prior = try a.dupe(u8, w.mem.ptr.?);
+    const moves = w.mem.moved.items.len;
+    _ = try w.arriveEv(try svcEvent(w, 5, 0, .{}));
+    const rec = struct {
+        fn of(al: std.mem.Allocator, m: *Mem, cid: []const u8) !Value {
+            return cbor.decode(al, m.blocks.get(cid).?);
+        }
+        fn enc(al: std.mem.Allocator, v: ?Value) ![]u8 {
+            return cbor.encode(al, v orelse .null);
+        }
+    };
+    const p = try rec.of(a, &w.mem, prior);
+    const s1 = try rec.of(a, &w.mem, w.mem.moved.items[moves]);
+    try testing.expect(p.get("index").?.get("delivered") == null); // never taken one: no key
+    try testing.expect(s1.get("index").?.get("delivered").? == .cid); // in the entry's own save
+    for ([_][]const u8{ "cursor", "steps", "heads", "format" }) |f| try testing.expectEqualSlices(u8, try rec.enc(a, p.get(f)), try rec.enc(a, s1.get(f)));
+    for (p.get("index").?.map) |e| {
+        if (std.mem.eql(u8, e.key, "log")) continue;
+        try testing.expectEqualSlices(u8, try rec.enc(a, e.value), try rec.enc(a, s1.get("index").?.get(e.key)));
+    }
+
+    // The processed-state save of the next service event refused: the entry is appended, and with it its marker.
+    const c = try w.rt.check(a, try svcEvent(w, 8, 0, .{}));
+    const m2 = w.mem.moved.items.len;
+    w.mem.refuse_at = m2 + 1;
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .failed and o.failed.entry != null);
+    w.mem.refuse_at = null;
+    // A fresh writer at the pointer: the marker is (8, 0); the redelivery refused, the next taken
+    // (its COMMIT processes the leftover first).
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    try testing.expectEqual(@as(i64, 8), (try k.store().delivered(a, "next/svc")).?.place.s);
+    try testing.expectEqualSlices(u8, o.failed.entry.?, (try k.store().delivered(a, "next/svc")).?.entry);
+    const again = try k.rt().check(a, try svcEvent(w, 8, 0, .{}));
+    try refusedWith(again, 409, scheduler.ERR_DELIVERED);
+    const next = try k.rt().check(a, try svcEvent(w, 11, 0, .{}));
+    try testing.expect(next == .ready);
+    const on = try k.rt().commit(a, next.ready);
+    try testing.expect(on == .committed);
+    try testing.expectEqualSlices(u8, o.failed.entry.?, Value.cidOf((try k.store().get(a, on.committed.entry)).?.get("prev")).?);
+}
+
+test "WP-K4 (the marker): read on a view after reopening — the host resumes from it; an instance that never took a service event has none and saves no `delivered` key" {
+    const w = try k4World();
+    defer w.deinit();
+    const a = w.a();
+    // Never taken one: null, and no key in the state record, also after an ordinary commit.
+    _ = try w.arrive(try plain(a, "/proven", "p"));
+    try testing.expect((try markerOf(w, "next/svc")) == null);
+    const st0 = try cbor.decode(a, w.mem.blocks.get(w.mem.ptr.?).?);
+    try testing.expect(st0.get("index").?.get("delivered") == null);
+    _ = try w.arriveEv(try svcEvent(w, 4, 0, .{}));
+    _ = try w.arriveEv(try svcEvent(w, 6, 1, .{}));
+    // A view at the pointer (another kernel, as the host reads it): the last place.
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openView(w.mem.backend(), w.mem.ptr.?, Kern.viewPeers(w))) == null);
+    const d = (try k.store().delivered(a, "next/svc")).?;
+    try testing.expectEqual(@as(i64, 6), d.place.s);
+    try testing.expectEqual(@as(i64, 1), d.place.i);
+    try testing.expect((try k.store().delivered(a, "next/other")) == null);
+    // CHECK on the view refuses what is delivered and takes what follows.
+    try refusedWith(try k.rt().check(a, try svcEvent(w, 6, 1, .{})), 409, scheduler.ERR_DELIVERED);
+    try testing.expect((try k.rt().check(a, try svcEvent(w, 6, 2, .{}))) == .ready);
+    k.close();
+    // A new writer: the same.
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    try refusedWith(try k.rt().check(a, try svcEvent(w, 6, 1, .{})), 409, scheduler.ERR_DELIVERED);
+    const c = try k.rt().check(a, try svcEvent(w, 7, 0, .{}));
+    try testing.expect((try k.rt().commit(a, c.ready)) == .committed);
+    try testing.expectEqual(@as(i64, 7), (try k.store().delivered(a, "next/svc")).?.place.s);
+}
+
+test "WP-K4: a replay of a log with service entries reproduces the same state — the marker and the carried blocks with it" {
+    const w = try k4World();
+    defer w.deinit();
+    const a = w.a();
+    const b1 = try rawBlock(a, "tx one");
+    _ = try w.arrive(try plain(a, "/proven", "p"));
+    _ = try w.arriveEv(try svcEvent(w, 3, 0, .{ .blocks = &.{b1} }));
+    _ = try w.arriveEv(try svcEvent(w, 5, 2, .{ .name = "next/svc2" }));
+    _ = try w.arriveEv(try svcEvent(w, 9, 0, .{}));
+    try w.store().commit();
+    const want = try w.ix.stateCid(a);
+    var mem2 = Mem.init(testing.allocator);
+    defer mem2.deinit();
+    const ix2 = try index.Index.init(testing.allocator, mem2.backend(), false);
+    defer ix2.deinit();
+    var it = w.mem.blocks.iterator();
+    while (it.next()) |e| if (cidm.codecOf(e.key_ptr.*) == cidm.RAW and !std.mem.eql(u8, e.key_ptr.*, b1.cid)) try ix2.store().putBlock(e.key_ptr.*, e.value_ptr.*);
+    try testing.expect(!(try ix2.store().has(b1.cid)));
+    try copylog.copyLog(a, w.store(), ix2.store());
+    const rt2 = try scheduler.Runtime.init(testing.allocator, ix2.store(), w.run, .{ .ctx = w });
+    defer rt2.deinit();
+    rt2.witness = try scheduler.Witness.from(testing.allocator, w.store());
+    defer {
+        rt2.witness.?.map.deinit();
+        rt2.witness.?.arena.deinit();
+        testing.allocator.destroy(rt2.witness.?);
+    }
+    try rt2.start();
+    rt2.kick();
+    try ix2.store().commit();
+    try testing.expectEqualSlices(u8, want, try ix2.stateCid(a));
+    try testing.expect(try ix2.store().has(b1.cid));
+    try testing.expectEqual(@as(i64, 9), (try ix2.store().delivered(a, "next/svc")).?.place.s);
+    try testing.expectEqual(@as(i64, 5), (try ix2.store().delivered(a, "next/svc2")).?.place.s);
+}
+
+test "WP-K4: processedState cuts the marker back with the log — to the place logged before the cursor, or none" {
+    const w = try k4World();
+    defer w.deinit();
+    const a = w.a();
+    // First service event left appended, not processed: the processed state is the one before it (no marker).
+    const c1 = try w.rt.check(a, try svcEvent(w, 4, 0, .{}));
+    const before1 = try a.dupe(u8, w.mem.ptr.?);
+    w.mem.refuse_at = w.mem.moved.items.len + 1;
+    try testing.expect((try w.commit(c1.ready)) == .failed);
+    try testing.expectEqualSlices(u8, before1, (try w.store().processedState(a)).?);
+    // A fresh writer processes it; then a second one left appended: the processed state names (4, 0).
+    w.mem.refuse_at = null;
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    _ = try k.rt().commit(a, (try k.rt().check(a, try w.arrival(try plain(a, "/proven", "p"), 0))).ready);
+    const c2 = try k.rt().check(a, try svcEvent(w, 6, 0, .{}));
+    const before2 = try a.dupe(u8, w.mem.ptr.?);
+    w.mem.refuse_at = w.mem.moved.items.len + 1;
+    try testing.expect((try k.rt().commit(a, c2.ready)) == .failed);
+    w.mem.refuse_at = null;
+    try testing.expectEqualSlices(u8, before2, (try k.store().processedState(a)).?);
 }

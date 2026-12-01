@@ -14,6 +14,9 @@ pub const Rejected = enum {
     duplicate_envelope,
     duplicate_outcome,
     out_of_order,
+    /// WP-K4: a service event at or below the last place this instance logged for its name (the
+    /// `delivered` map, index.zig): an event is logged once.
+    already_delivered,
     pub fn text(r: Rejected) []const u8 {
         return switch (r) {
             .bad_signature => "bad-signature",
@@ -21,6 +24,7 @@ pub const Rejected = enum {
             .duplicate_envelope => "duplicate-envelope",
             .duplicate_outcome => "duplicate-outcome",
             .out_of_order => "out-of-order",
+            .already_delivered => "already-delivered",
         };
     }
 };
@@ -36,7 +40,39 @@ pub const Edge = struct { from: []u8, seq: i64, ord: i64, rel: []u8, locator: ?V
 /// thread update the scheduler appends takes the next one, its `ord`), the record's index in that
 /// update's `emitted` (`i`) — the order, `s` then `i` — and the thread's origin (binary CID), which
 /// orders nothing: it finds the update. The stream's id `<s>.<i>.<thread>`.
-pub const Place = struct { s: i64, i: i64, thread: []const u8 };
+pub const Place = struct {
+    s: i64,
+    i: i64,
+    thread: []const u8,
+
+    /// The order of places: `s`, then `i`, then the thread's bytes (which never decide: one update
+    /// has one step number). The event index's key order (index.zig eventKey) and `after`'s.
+    pub fn order(x: Place, y: Place) std.math.Order {
+        if (x.s != y.s) return std.math.order(x.s, y.s);
+        if (x.i != y.i) return std.math.order(x.i, y.i);
+        return std.mem.order(u8, x.thread, y.thread);
+    }
+};
+
+/// WP-K4: a place as records and frames write it, {s, i, thread: <cid>} (`s` ≥ 1, `i` ≥ 0); null
+/// when it is not one.
+pub fn placeOf(v: ?Value) ?Place {
+    const p = v orelse return null;
+    if (p != .map) return null;
+    const sn = Value.intOf(p.get("s")) orelse return null;
+    const i = Value.intOf(p.get("i")) orelse return null;
+    const t = Value.cidOf(p.get("thread")) orelse return null;
+    if (sn < 1 or sn > std.math.maxInt(i64) or i < 0 or i > std.math.maxInt(i64)) return null;
+    return .{ .s = @intCast(sn), .i = @intCast(i), .thread = t };
+}
+
+pub fn placeValue(a: std.mem.Allocator, p: Place) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("s", cbor.int(p.s));
+    try m.put("i", cbor.int(p.i));
+    try m.put("thread", .{ .cid = p.thread });
+    return m.value();
+}
 
 /// A read of the event index (0.5.0): the events under `name` exactly, or (`prefix`) every name
 /// that starts with it; only those strictly after `after`; with `latest`, the last per name; at
@@ -94,7 +130,13 @@ pub const VTable = struct {
     restingOn: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![][]u8,
     /// 0.8.0: the greatest step number (`ord`) of any thread update so far; 0: none.
     lastStep: *const fn (ctx: *anyopaque) anyerror!i64,
+    /// WP-K4: the place of the last service event this instance logged under event name `name`, and
+    /// its entry (index.zig `delivered`); null: none yet.
+    delivered: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?Delivered,
 };
+
+/// WP-K4: a service event logged: the service's place for it and the entry that logged it.
+pub const Delivered = struct { place: Place, entry: []u8 };
 
 pub const Store = struct {
     ctx: *anyopaque,
@@ -191,5 +233,8 @@ pub const Store = struct {
     }
     pub fn restingOn(s: Store, a: std.mem.Allocator, name: []const u8) ![][]u8 {
         return s.vt.restingOn(s.ctx, a, name);
+    }
+    pub fn delivered(s: Store, a: std.mem.Allocator, name: []const u8) !?Delivered {
+        return s.vt.delivered(s.ctx, a, name);
     }
 };
