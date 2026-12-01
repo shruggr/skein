@@ -236,11 +236,14 @@ export async function planInstall(t: AppTree, view: InstanceView, o: { modules: 
     const who = taken.get(rowKey(r.row));
     if (who) throw new Error(`row ${rowKey(r.row)}: ${who} has it`);
   }
-  // An earlier version: its rows this one does not ask for are removed.
+  // An earlier version: the rows ITS manifest declared (the installed app record's `routes`) that this one does
+  // not ask for are removed. Any other row whose handler names the app (an image's root row, a row root added
+  // with /kernel/route) is not the manifest's and is left.
   const rows = [...want];
   if (before) {
     const keep = new Set(want.map((r) => rowKey(r.row)));
-    for (const r of view.dispatch) if (rowApp(r) === m.name && !keep.has(rowKey(r))) rows.push({ op: "remove", row: r });
+    const declared = new Set(((before.record.routes ?? []) as RouteIn[]).map((r) => rowKey(rowOf(m.name, r))));
+    for (const r of view.dispatch) if (rowApp(r) === m.name && declared.has(rowKey(r)) && !keep.has(rowKey(r))) rows.push({ op: "remove", row: r });
   }
   // Only what changes: a row the instance has as asked is not sent again.
   const have = new Map(view.dispatch.map((r) => [rowKey(r), r]));
