@@ -3,6 +3,7 @@ module github.com/shruggr/skein/host-go
 go 1.27
 
 require (
+	github.com/bytecodealliance/wasmtime-go/v51 v51.0.0
 	github.com/cockroachdb/pebble/v2 v2.1.7
 	github.com/fxamacker/cbor/v2 v2.9.6
 	github.com/ipfs/go-cid v0.6.2
