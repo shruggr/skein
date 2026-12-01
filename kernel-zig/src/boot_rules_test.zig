@@ -310,12 +310,19 @@ test "boot: calls and services — chain, signer, wallet and the swap app with a
     try testing.expectEqualStrings("signer", p.genesis.get("services").?.get("signer").?.array[0].string);
     const keys = try keysOf(a, p);
     try testing.expectEqualStrings("path / prefix", keys[keys.len - 1]);
-    // Its settings would be refused (Q8 strict rows): the swap image's `root` and `index`.
-    var with = try image(a, &mem,
-        \\{"install": ["../chain", "../signer", "../wallet", "../swap"],
-        \\ "routes": [{"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "amm.config.serve", "root": "www"}]}
-    );
-    try refused(try boot(a, &mem, with.items(), &apps, null), "routes[0]: root: not a row field");
+    // The swap image's root row as it is (open-exchange image/swap etc/apps.json): its handler's
+    // settings `root` and `index` install, and reach the genesis row unchanged.
+    const swap_row =
+        \\{"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "amm.config.serve", "root": "www", "index": "index.html"}
+    ;
+    var with = try image(a, &mem, "{\"install\": [\"../chain\", \"../signer\", \"../wallet\", \"../swap\"], \"routes\": [" ++ swap_row ++ "]}");
+    const pw = try ok(try boot(a, &mem, with.items(), &apps, null));
+    const rows = pw.genesis.get("routes").?.array;
+    const last = rows[rows.len - 1];
+    try testing.expectEqualStrings("www", Value.str(last.get("root")).?);
+    try testing.expectEqualStrings("index.html", Value.str(last.get("index")).?);
+    const written = (try @import("boot_json.zig").read(a, swap_row)).ok;
+    try testing.expectEqualSlices(u8, try cbor.encode(a, written), try cbor.encode(a, last));
     // A root row naming an app not installed; the swap app without the wallet it requires.
     var none = try image(a, &mem,
         \\{"install": ["../chain"], "routes": [{"kind": "read", "path": "/x", "role": "anyone", "handler": "amm.config.serve"}]}
@@ -391,7 +398,6 @@ test "boot: the manifest's refusals (R36-R58)" {
         .{ try manifestWith(a, ", \"roles\": {\"op\": 1}"), "roles.op: want text" },
         .{ try manifestWith(a, ", \"routes\": {}"), "routes: not a list" },
         .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"handler\": \"x.a\", \"transport\": \"http\"}]"), "routes[0]: transport: gone" },
-        .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"handler\": \"x.a\", \"limit\": 5}]"), "routes[0]: limit: not a row field" },
         .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"mail\", \"handler\": \"x.a\"}]"), "routes[0]: kind \"mail\": want request, read or event" },
         .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"event\", \"name\": \"y/e\", \"handler\": \"x.a\"}]"), "an app's event row takes a name under its own" },
         .{ try manifestWith(a, ", \"routes\": [{\"kind\": \"event\", \"name\": \"x/\", \"handler\": \"x.a\"}]"), "an empty, \".\" or \"..\" segment" },
@@ -430,10 +436,30 @@ test "boot: the manifest's refusals (R36-R58)" {
     };
     // Every problem is named at once (R57).
     try refused(try bootOne(a, &mem, "{\"kind\": \"lib\", \"name\": \"x\", \"version\": \"x\", \"programs\": {}}", &bins), "kind: want \"app\"\n  version: not semver");
-    // A good one with a declared role, an event row, a three-part handler.
-    _ = try ok(try bootOne(a, &mem, try manifestWith(a,
-        \\, "roles": {"op": "may"}, "routes": [{"kind": "request", "path": "/x", "role": "x.op", "handler": "x.main.a"}, {"kind": "event", "name": "x/e/f", "handler": "x.e"}, {"kind": "read", "path": "/x/", "prefix": true, "role": "anyone", "handler": "x.r"}]
+    // A good one with a declared role, an event row, a three-part handler, and a row carrying its
+    // handler's settings (kept unchanged, in the genesis row and in the app record).
+    const p = try ok(try bootOne(a, &mem, try manifestWith(a,
+        \\, "roles": {"op": "may"}, "routes": [{"kind": "request", "path": "/x", "role": "x.op", "handler": "x.main.a"}, {"kind": "event", "name": "x/e/f", "handler": "x.e"}, {"kind": "read", "path": "/x/", "prefix": true, "role": "anyone", "handler": "x.r", "limit": 5, "opts": {"deep": [1.5, null]}}]
     ), &bins));
+    const rows = p.genesis.get("routes").?.array;
+    const last = rows[rows.len - 1];
+    try testing.expectEqual(@as(i128, 5), last.get("limit").?.int);
+    try testing.expectEqual(@as(f64, 1.5), last.get("opts").?.get("deep").?.array[0].float);
+    const rec = try recordOf(a, p, p.genesis.get("heads").?.get("x/app").?.cid);
+    try testing.expectEqualSlices(u8, try cbor.encode(a, last), try cbor.encode(a, rec.get("routes").?.array[2]));
+}
+
+test "boot: an image's own rows keep their handler settings (R12; ruling 2026-12-01 on rows)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem.init(a);
+    var img = try image(a, &mem, null);
+    try img.set("etc/routes.json",
+        \\[{"kind": "request", "path": "/kernel/claim", "role": "user", "handler": "kernel.claim", "note": "kept"}]
+    );
+    const p = try ok(try boot(a, &mem, img.items(), &.{}, null));
+    try testing.expectEqualStrings("kept", Value.str(p.genesis.get("routes").?.array[0].get("note")).?);
 }
 
 test "boot: program records — .wasm checked, .cid supplied through the source, bin/<name>.json meta (R59-R63; Q5)" {
@@ -552,7 +578,6 @@ test "boot: the image's refusals (R8-R30)" {
         .{ .path = "etc/reads.json/x", .bytes = "[]", .want = "etc/reads.json: the old form is gone" },
         .{ .path = "etc/routes.json", .bytes = "{}", .want = "etc/routes.json: not a list" },
         .{ .path = "etc/routes.json", .bytes = "[{\"kind\": \"request\", \"path\": \"/x\", \"handler\": \"a.f\"}]", .want = "etc/routes.json[0]: role: every request and read row names its role" },
-        .{ .path = "etc/routes.json", .bytes = "[{\"kind\": \"request\", \"path\": \"/kernel/claim\", \"role\": \"user\", \"handler\": \"kernel.claim\", \"note\": 1}]", .want = "etc/routes.json[0]: note: not a row field" },
         .{ .path = "etc/routes.json", .bytes = "[{\"kind\": \"request\", \"path\": \"/kernel/claim\", \"role\": \"user\", \"handler\": \"kernel.claim\"}, {\"kind\": \"request\", \"path\": \"/kernel/claim\", \"role\": \"user\", \"handler\": \"kernel.claim\"}]", .want = "etc/routes.json[1]: path /kernel/claim twice" },
         .{ .path = "etc/routes.json", .bytes = "[{\"kind\": \"request\", \"path\": \"/kernel/head\", \"role\": \"root\", \"handler\": \"kernel.head\"}]", .want = "an image with no root at birth needs a claim row" },
         .{ .path = "etc/routes.json", .bytes = "[1,", .want = "etc/routes.json: not JSON" },

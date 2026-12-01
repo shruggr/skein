@@ -35,18 +35,12 @@ fn hasJsSpace(s: []const u8) bool {
     return false;
 }
 
-// ---------------------------------------------------------------- rows (R12, R73; Q8 strict)
+// ---------------------------------------------------------------- rows (R12, R73)
 
-/// The fields a row may name (Q8, 2026-12-01: unknown fields refused). The kernel's row fields
-/// (dispatch.zig) and step 1's A5 fields (`callback`, `answer`, `service`; their rules are WP-K4's).
-pub const row_fields = [_][]const u8{ "kind", "path", "name", "prefix", "role", "checks", "recheck", "handler", "callback", "answer", "service" };
-
-/// The first field of row `v` that is not a row field, or null.
-pub fn unknownRowField(v: Value) ?[]const u8 {
-    if (v != .map) return null;
-    for (v.map) |e| if (!inList(&row_fields, e.key)) return e.key;
-    return null;
-}
+// A row follows the kernel's own row rule (dispatch.problem) and nothing stricter: the fields that
+// rule does not know are the handler's own settings, kept and carried to it unchanged
+// (dispatch.zig; TS manifest.ts:24). (Ruling 2026-12-01, correcting Q8: the strict unknown-field
+// rule is for etc/apps.json and a manifest's top level only.)
 
 /// A row's key: (path, prefix) for request and read rows, the name for event rows (dispatch.zig
 /// sameKey). Read from a row the kernel's rule passed.
@@ -76,21 +70,16 @@ pub const Key = struct {
 pub const Rows = union(enum) { ok: []const Value, bad: []const u8 };
 
 /// A list of rows as the kernel takes them (etc/routes.json, etc/apps.json `routes`): a list; each
-/// row passes the kernel's row rule (dispatch.problem) and names only row fields; a key twice is
-/// refused (TS genesis.ts:106-119).
+/// row passes the kernel's row rule (dispatch.problem); a key twice is refused (TS
+/// genesis.ts:106-119). Its other fields are the handler's settings, kept.
 pub fn checkRows(a: Allocator, v: Value, what: []const u8) !Rows {
     if (v != .array) return .{ .bad = try std.fmt.allocPrint(a, "{s}: not a list", .{what}) };
     for (v.array, 0..) |r, i| {
         if (try dispatch.problem(a, r)) |why| return .{ .bad = try std.fmt.allocPrint(a, "{s}[{d}]: {s}", .{ what, i, why }) };
-        if (unknownRowField(r)) |k| return .{ .bad = try std.fmt.allocPrint(a, "{s}[{d}]: {s}: not a row field ({s})", .{ what, i, k, try rowFieldList(a) }) };
         const key = Key.of(r);
         for (v.array[0..i]) |p| if (key.same(Key.of(p))) return .{ .bad = try std.fmt.allocPrint(a, "{s}[{d}]: {s} twice", .{ what, i, try key.show(a) }) };
     }
     return .{ .ok = v.array };
-}
-
-fn rowFieldList(a: Allocator) ![]u8 {
-    return std.mem.join(a, ", ", &row_fields);
 }
 
 // ---------------------------------------------------------------- etc/config.json (R13-R19)
@@ -420,7 +409,6 @@ pub fn refsOf(a: Allocator, r: Value) ![]const []const u8 {
 fn routeProblem(a: Allocator, app: []const u8, r: Value, programs: []const Program, declared: []const []const u8) !?[]u8 {
     if (r != .map) return try a.dupe(u8, "not a map");
     for (row_gone) |g| if (r.get(g[0]) != null) return try std.fmt.allocPrint(a, "{s}: {s}", .{ g[0], g[1] });
-    if (unknownRowField(r)) |k| return try std.fmt.allocPrint(a, "{s}: not a row field ({s})", .{ k, try rowFieldList(a) }); // Q8
     const kind = Value.str(r.get("kind")) orelse "";
     if (!eql(kind, "request") and !eql(kind, "read") and !eql(kind, "event"))
         return try std.fmt.allocPrint(a, "kind {s}: want request, read or event", .{if (r.get("kind")) |k| (if (k == .string) try q(a, k.string) else "(not text)") else "(none)"});
