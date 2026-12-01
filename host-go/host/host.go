@@ -28,19 +28,19 @@ type Host struct {
 
 	answers door.Answers // the kernels' `answered` notices, by entry (door.ts)
 
-	mu          sync.Mutex
-	loaded      *ordered[*Loaded]       // insertion order, as the Router's Map
-	loading     map[string]*loadCall    // a load in progress, shared by every Hydrate of it
-	views       map[string]*view        // the machine each handle has (WasmHost.views): a reopen waits for a stopping one
-	sentChain   map[string]string       // the host chain record each running instance was last sent (its CID text)
-	unpublished map[string]bool         // rows being created: hydrated before they are enabled
-	queues      map[string]chan struct{} // Serial: the tail of each instance's queue
-	early       map[string]*ordered[map[string]any] // the early proofs, per instance, by proofKey
-	holding     *ordered[*ordered[struct{}]]        // txid → the instances holding it (unsettled)
-	owed        *ordered[*hostdb.Charge]             // the fuel not yet written: instance\0caller\0op
+	mu           sync.Mutex
+	loaded       *ordered[*Loaded]                   // insertion order, as the Router's Map
+	loading      map[string]*loadCall                // a load in progress, shared by every Hydrate of it
+	views        map[string]*view                    // the machine each handle has (WasmHost.views): a reopen waits for a stopping one
+	sentChain    map[string]string                   // the host chain record each running instance was last sent (its CID text)
+	unpublished  map[string]bool                     // rows being created: hydrated before they are enabled
+	queues       map[string]chan struct{}            // Serial: the tail of each instance's queue
+	early        map[string]*ordered[map[string]any] // the early proofs, per instance, by proofKey
+	holding      *ordered[*ordered[struct{}]]        // txid → the instances holding it (unsettled)
+	owed         *ordered[*hostdb.Charge]            // the fuel not yet written: instance\0caller\0op
 	announceTail map[string]chan struct{}            // each instance's announcement chain
 	announceHeld map[string]bool
-	stopped     bool
+	stopped      bool
 
 	statusOnce   sync.Once
 	statusWallet *wallet.Wallet

@@ -48,9 +48,9 @@ type Options struct {
 	Rand io.Reader            // NEW: the signed scheme's nonces, the wallets' IVs; nil = crypto/rand
 	Log  func(source, line string)
 
-	Broadcast     Broadcaster                                                   // nil: a broadcast event dropped with Node's line (providers.ts:60)
-	Followers     Followers                                                     // the event streams (GH6 `events.Streams`); nil: none
-	P2P           P2P                                                           // GH8 (subscriptions, beacons, liveness, announcements); nil: none
+	Broadcast     Broadcaster                                                        // nil: a broadcast event dropped with Node's line (providers.ts:60)
+	Followers     Followers                                                          // the event streams (GH6 `events.Streams`); nil: none
+	P2P           P2P                                                                // GH8 (subscriptions, beacons, liveness, announcements); nil: none
 	TopicResolver func(name string, enabled func(handle string) bool) (string, bool) // misfit 1: nil = host-held topics only
 }
 

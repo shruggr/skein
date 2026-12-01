@@ -15,7 +15,7 @@ import (
 )
 
 var (
-	reKey    = regexp.MustCompile(`^0[23][0-9a-f]{64}$`)                    // router.ts KEY
+	reKey    = regexp.MustCompile(`^0[23][0-9a-f]{64}$`)                      // router.ts KEY
 	reDomain = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$`) // router.ts DOMAIN
 )
 

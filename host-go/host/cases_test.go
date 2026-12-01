@@ -94,7 +94,8 @@ func TestManagerCases(t *testing.T) {
 		}
 		n++
 		name := e.Name()
-		t.Run(name, func(t *testing.T) { runCase(t, name) })
+		t.Run(name, func(t *testing.T) { runCase(t, name, "sqlite") })
+		t.Run(name+"/pebble", func(t *testing.T) { runCase(t, name, "pebble") })
 	}
 	if n == 0 {
 		t.Fatal("no case.json under " + casesDir)
@@ -103,18 +104,19 @@ func TestManagerCases(t *testing.T) {
 
 // run is one case's Go host and what the comparison needs of it.
 type run struct {
-	t        *testing.T
-	name     string
-	caseDir  string
-	home     string
-	o        Options
-	h        *Host
-	ms       int64
-	mu       sync.Mutex
-	lines    []string
-	pending  map[string]chan carried
-	engine   store.Engine
-	db       *hostdb.DB
+	t       *testing.T
+	name    string
+	caseDir string
+	home    string
+	o       Options
+	h       *Host
+	ms      int64
+	mu      sync.Mutex
+	lines   []string
+	pending map[string]chan carried
+	engine  store.Engine
+	db      *hostdb.DB
+	alias   string // a pebble spec, read as Node's SQLite spec
 }
 
 type carried struct {
@@ -122,7 +124,9 @@ type carried struct {
 	err error
 }
 
-func runCase(t *testing.T, name string) {
+// runCase runs one case on the Go host over engine (sqlite, or pebble: the same steps, the same sets —
+// host.db's store column and the lines naming it read as the SQLite spec Node's rows hold).
+func runCase(t *testing.T, name, engine string) {
 	caseDir, _ := filepath.Abs(filepath.Join(casesDir, name))
 	b, err := os.ReadFile(filepath.Join(caseDir, "case.json"))
 	if err != nil {
@@ -134,6 +138,10 @@ func runCase(t *testing.T, name string) {
 	}
 	r := &run{t: t, name: name, caseDir: caseDir, home: t.TempDir(), pending: map[string]chan carried{}}
 	spec := "sqlite:" + filepath.Join(r.home, "store.sqlite")
+	if engine == "pebble" {
+		spec = "pebble:" + filepath.Join(r.home, "store")
+		r.alias = spec
+	}
 	if r.engine, err = store.Open(spec); err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +226,11 @@ func (r *run) norm(v any) any {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	s := strings.ReplaceAll(string(b), r.home, "<home>")
+	s := string(b)
+	if r.alias != "" {
+		s = strings.ReplaceAll(s, r.alias, "sqlite:"+filepath.Join(r.home, "store.sqlite"))
+	}
+	s = strings.ReplaceAll(s, r.home, "<home>")
 	s = strings.ReplaceAll(s, r.caseDir, "<case>")
 	return json.RawMessage(s)
 }
@@ -235,6 +247,9 @@ func normLine(l string) string {
 func (r *run) normLines(ls []string) []string {
 	out := make([]string, len(ls))
 	for i, l := range ls {
+		if r.alias != "" {
+			l = strings.ReplaceAll(l, r.alias, "sqlite:"+filepath.Join(r.home, "store.sqlite"))
+		}
 		l = strings.ReplaceAll(l, r.home, "<home>")
 		out[i] = normLine(strings.ReplaceAll(l, r.caseDir, "<case>"))
 	}
