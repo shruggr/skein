@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/shruggr/skein/host-go/cbor"
+	"github.com/shruggr/skein/host-go/store"
 )
 
 // The runner's additions (plan-go-host-g1-g2.md I.5): K1 Frame (the worker's handle()), K2 RunChain
@@ -23,6 +24,16 @@ func newTestEngine(t *testing.T) *Engine {
 	}
 	t.Cleanup(func() { e.Close() })
 	return e
+}
+
+// emptySet: a new empty set (GH2's mem: engine).
+func emptySet(t *testing.T) store.Set {
+	t.Helper()
+	s, err := memEngine(t).Set("a", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
 
 func frameOf(t *testing.T, op string, v any) []byte {
@@ -55,7 +66,7 @@ func waitPending(r *Runner, n int) {
 // Start's and the drain runs before the next job; the jobs behind a stop get ErrStopped; Err is nil.
 func TestFrameWorkerOps(t *testing.T) {
 	e := newTestEngine(t)
-	r, err := e.Run(newMemSet("a", newMemSet(chainSet, nil)), Hooks{})
+	r, err := e.Run(emptySet(t), Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +75,7 @@ func TestFrameWorkerOps(t *testing.T) {
 		t.Fatalf("idle: %v %s", err, hx(got))
 	}
 	// start: the reply is Start's (compared with a direct Instance over a like set).
-	direct, err := e.Open(newMemSet("a", newMemSet(chainSet, nil)), Hooks{})
+	direct, err := e.Open(emptySet(t), Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +122,7 @@ func TestFrameWorkerOps(t *testing.T) {
 }
 
 // failGet: a store whose reads fail (a host failure: the kernel is trapped, "kernel fault").
-type failGet struct{ *memSet }
+type failGet struct{ store.Set }
 
 func (failGet) Get([]byte) ([]byte, bool, error) { return nil, false, errors.New("the disk is gone") }
 func (failGet) Has([]byte) (bool, error)         { return false, errors.New("the disk is gone") }
@@ -119,7 +130,7 @@ func (failGet) Has([]byte) (bool, error)         { return false, errors.New("the
 // TestFrameError: an error from Call is the reply {error: "<op>: <message>"}, the runner goes on.
 func TestFrameError(t *testing.T) {
 	e := newTestEngine(t)
-	s := failGet{newMemSet("a", nil)}
+	s := failGet{emptySet(t)}
 	r, err := e.Run(s, Hooks{})
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +150,7 @@ func TestFrameError(t *testing.T) {
 		t.Fatalf("reply %v", v)
 	}
 	// The same text the instance's own error gives.
-	direct, err := e.Open(failGet{newMemSet("a", nil)}, Hooks{})
+	direct, err := e.Open(failGet{emptySet(t)}, Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +172,7 @@ func TestFrameError(t *testing.T) {
 // kernel, so the job marks its Instance dead itself (what a panic notice does: shim_peer.go).
 func TestRunnerDies(t *testing.T) {
 	e := newTestEngine(t)
-	r, err := e.Run(newMemSet("a", nil), Hooks{})
+	r, err := e.Run(emptySet(t), Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +244,7 @@ func TestRunnerDies(t *testing.T) {
 // TestRunnerPending (K4): the jobs queued plus the one running, under 20 concurrent Do.
 func TestRunnerPending(t *testing.T) {
 	e := newTestEngine(t)
-	r, err := e.Run(newMemSet("a", nil), Hooks{})
+	r, err := e.Run(emptySet(t), Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}

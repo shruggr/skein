@@ -12,7 +12,18 @@ import (
 	"testing"
 
 	"github.com/bytecodealliance/wasmtime-go/v51"
+
+	"github.com/shruggr/skein/host-go/store"
 )
+
+func memEngine(t testing.TB) store.Engine {
+	e, err := store.Open("mem:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.Close() })
+	return e
+}
 
 // TestEngineTexts: the app engine's outcome and engine error for hand-built modules (the kernel's
 // own trap cases, kernel-zig/src/tests.zig; two link failures) equal kernel.js's on V8
@@ -101,11 +112,11 @@ func TestRelaxedSIMD(t *testing.T) {
 			if err != nil {
 				return nil
 			}
-			s := newMemSet("", nil)
-			if loadBundle(s, b) != nil {
+			blocks, _, err := parseBundle(b)
+			if err != nil {
 				return nil
 			}
-			for _, data := range s.blocks {
+			for _, data := range blocks {
 				if !bytes.HasPrefix(data, []byte{0, 'a', 's', 'm'}) {
 					continue
 				}
@@ -154,8 +165,12 @@ func TestSpikeFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	s := newMemSet("a", nil)
-	if err := loadBundle(s, read("before.bundle")); err != nil {
+	eng := memEngine(t)
+	if err := store.ReadBundle(eng, "a", read("before.bundle")); err != nil {
+		t.Fatal(err)
+	}
+	s, err := eng.Set("a", false)
+	if err != nil {
 		t.Fatal(err)
 	}
 	i, err := e.Open(s, Hooks{})
@@ -177,10 +192,14 @@ func TestSpikeFixture(t *testing.T) {
 		t.Fatalf("the reply differs:\n  go:   %s\n  node: %s", hx(reply), hx(want))
 	}
 	want, _ := bundleContent(read("node-after.bundle"))
-	if got := s.content(); got != want {
+	got, err := (&engineSets{e: eng}).content("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
 		t.Fatalf("the set after differs: %s", firstDiff(got, want))
 	}
-	t.Logf("the spike's COMMIT: reply and set equal to Node's (%d blocks after)", len(s.blocks))
+	t.Logf("the spike's COMMIT: reply and set equal to Node's (%d lines)", strings.Count(got, "\n"))
 }
 
 // TestRunner: calls through a Runner are taken one at a time in arrival order on its goroutine,
@@ -197,14 +216,15 @@ func TestRunner(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	chain := newMemSet(chainSet, nil)
-	s1, s2 := newMemSet("a", chain), newMemSet("a", chain)
-	if err := loadBundle(s1, b); err != nil {
+	e1, e2 := memEngine(t), memEngine(t)
+	if err := store.ReadBundle(e1, "a", b); err != nil {
 		t.Fatal(err)
 	}
-	if err := loadBundle(s2, b); err != nil {
+	if err := store.ReadBundle(e2, "a", b); err != nil {
 		t.Fatal(err)
 	}
+	s1, _ := e1.Set("a", false)
+	s2, _ := e2.Set("a", false)
 	direct, err := e.Open(s1, Hooks{})
 	if err != nil {
 		t.Fatal(err)
@@ -248,7 +268,8 @@ func TestRunner(t *testing.T) {
 		t.Fatalf("after Stop: %v", err)
 	}
 	// Arrival order: calls queued while one runs are taken in the order they arrived.
-	r2, err := e.Run(newMemSet("b", nil), Hooks{})
+	sb, _ := memEngine(t).Set("b", false)
+	r2, err := e.Run(sb, Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}
