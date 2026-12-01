@@ -52,7 +52,7 @@ func (h *Host) Beacons(handle string, bs []membership.Beacon) {
 		if ok {
 			x.mu.Lock()
 			if b.Every != x.b.Every {
-				x.ticker.Reset(time.Duration(b.Every) * time.Millisecond)
+				x.ticker.Reset(every(b.Every))
 			}
 			x.b = b // the next beat carries it
 			x.mu.Unlock()
@@ -67,7 +67,7 @@ func (h *Host) Beacons(handle string, bs []membership.Beacon) {
 			continue
 		}
 		b := want[k]
-		x := &beacon{b: b, ticker: time.NewTicker(time.Duration(b.Every) * time.Millisecond), done: make(chan struct{})}
+		x := &beacon{b: b, ticker: time.NewTicker(every(b.Every)), done: make(chan struct{})}
 		hs.beats[k] = x
 		started = append(started, x)
 	}
@@ -163,4 +163,12 @@ func (h *Host) Live(handle, topic string) []membership.Beat { return h.live.live
 // LiveRead is liveness.ts read: the beats live for app's liveness on topic, newest first; false: none kept.
 func (h *Host) LiveRead(handle, app, topic string) ([]membership.Beat, bool) {
 	return h.live.read(handle, app, topic)
+}
+
+// every is a beacon's interval (setInterval's: below 1 ms it is 1 ms).
+func every(ms int64) time.Duration {
+	if ms < 1 {
+		ms = 1
+	}
+	return time.Duration(ms) * time.Millisecond
 }

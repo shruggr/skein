@@ -95,7 +95,7 @@ func newTestHost(t *testing.T, s *keys.Signer, cfg Config) *testHost {
 			id, _ := peer.IDFromBytes(c.From)
 			th.mu.Lock()
 			defer th.mu.Unlock()
-			th.inbound = append(th.inbound, fmt.Sprintf("%s %s %s %s %s", handle, c.Topic, id, hex.EncodeToString(c.Seqno), c.Body))
+			th.inbound = append(th.inbound, fmt.Sprintf("%s %s %s %s %s", handle, c.Topic, id, hex.EncodeToString(c.SeqnoBytes()), c.Body))
 			return th.verdict
 		},
 		Sign: func(handle string, data []byte) ([]byte, error) {

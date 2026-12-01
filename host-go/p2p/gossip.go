@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"sync"
 
@@ -224,7 +225,7 @@ func (h *Host) validateFor(handle string, hs *handleState, topic string, m *pubs
 			v = Ignore
 		}
 	}()
-	return h.o.Inbound(handle, Inbound{Topic: topic, From: []byte(from), Seqno: seq8(m.GetSeqno()), Signature: m.GetSignature(), Body: m.GetData()})
+	return h.o.Inbound(handle, Inbound{Topic: topic, From: []byte(from), Seqno: binary.BigEndian.Uint64(seq8(m.GetSeqno())), Signature: m.GetSignature(), Body: m.GetData()})
 }
 
 // Publish is p2p.ts publish: body on topic from handle's node (signed with its peer key) → how many peers it went

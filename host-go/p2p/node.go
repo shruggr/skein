@@ -11,6 +11,7 @@ package p2p
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -39,13 +40,21 @@ import (
 )
 
 // Inbound is what the host is asked about an inbound topic message (p2p.ts InboundCall): the topic, the
-// publisher's peer ID as its multihash bytes, the seqno (u64 big-endian), the signature, the body.
+// publisher's peer ID as its multihash bytes, the seqno (Node passes it as u64 big-endian bytes: SeqnoBytes),
+// the signature, the body.
 type Inbound struct {
 	Topic     string
 	From      []byte
-	Seqno     []byte
+	Seqno     uint64
 	Signature []byte
 	Body      []byte
+}
+
+// SeqnoBytes is the seqno as Node's InboundCall carries it (p2p.ts u64: 8 bytes big-endian).
+func (c Inbound) SeqnoBytes() []byte {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], c.Seqno)
+	return b[:]
 }
 
 // Verdict is GossipSub's verdict on a message (p2p.ts InboundAnswer.verdict).
