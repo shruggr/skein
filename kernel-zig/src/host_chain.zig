@@ -140,7 +140,7 @@ pub const HostChain = struct {
             return answerOf(a, s, prior.?);
         }
         const root = (try h.save()) orelse return error.BadHostChain;
-        try b.vt.setPointer(b.ctx, POINTER, root);
+        try b.vt.setPointer(b.ctx, POINTER, root, prior); // WP-K2: still the record it extended
         try b.vt.commit(b.ctx);
         var ans = try answerOf(a, s, root);
         ans.added = res.added;
@@ -163,7 +163,7 @@ pub const HostChain = struct {
         errdefer b.vt.rollback(b.ctx);
         const got = (try h.import(root)) orelse return error.NoChain;
         const rec = (try h.save()) orelse return error.BadHostChain;
-        try b.vt.setPointer(b.ctx, POINTER, rec);
+        try b.vt.setPointer(b.ctx, POINTER, rec, null); // WP-K2: still empty, as checked above
         try b.vt.commit(b.ctx);
         var ans = try answerOf(a, s, rec);
         ans.added = got.headers;
@@ -398,4 +398,102 @@ test "host chain on RocksDB: headers into host/chain, read by every instance; no
     // Another network: refused.
     var hc3 = HostChain.init(cs2.backend(), .main, testing.io);
     try testing.expectError(error.NetworkMismatch, hc3.add(a, &.{&b9}));
+}
+
+/// WP-K2, test only: a backend that, at its next `begin`, has another writer move the pointer to `to`
+/// first (the move a writer must not overwrite).
+const MovedUnder = struct {
+    inner: index.Backend,
+    to: []const u8,
+    armed: bool = true,
+
+    fn self(ctx: *anyopaque) *MovedUnder {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn get(ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8 {
+        const m = self(ctx);
+        return m.inner.vt.get(m.inner.ctx, a, cid);
+    }
+    fn has(ctx: *anyopaque, cid: []const u8) anyerror!bool {
+        const m = self(ctx);
+        return m.inner.vt.has(m.inner.ctx, cid);
+    }
+    fn put(ctx: *anyopaque, cid: []const u8, bytes: []const u8) anyerror!void {
+        const m = self(ctx);
+        return m.inner.vt.put(m.inner.ctx, cid, bytes);
+    }
+    fn begin(ctx: *anyopaque) anyerror!void {
+        const m = self(ctx);
+        if (m.armed) {
+            m.armed = false;
+            const now = try m.inner.vt.pointer(m.inner.ctx, testing.allocator, POINTER);
+            defer if (now) |x| testing.allocator.free(x);
+            try m.inner.vt.setPointer(m.inner.ctx, POINTER, m.to, now);
+        }
+        return m.inner.vt.begin(m.inner.ctx);
+    }
+    fn commit(ctx: *anyopaque) anyerror!void {
+        const m = self(ctx);
+        return m.inner.vt.commit(m.inner.ctx);
+    }
+    fn rollback(ctx: *anyopaque) void {
+        const m = self(ctx);
+        m.inner.vt.rollback(m.inner.ctx);
+    }
+    fn pointer(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
+        const m = self(ctx);
+        return m.inner.vt.pointer(m.inner.ctx, a, name);
+    }
+    fn setPointer(ctx: *anyopaque, name: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void {
+        const m = self(ctx);
+        return m.inner.vt.setPointer(m.inner.ctx, name, cid, expected);
+    }
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer };
+    fn backend(m: *MovedUnder) index.Backend {
+        return .{ .ctx = m, .vt = &vt };
+    }
+};
+
+test "host chain (WP-K2): a run of headers whose record moved between the read and the commit is refused PointerMoved — the other writer's record kept, nothing of the run written; an import into a chain that got a record meanwhile likewise" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = if (std.c.getenv("TMPDIR")) |b| std.mem.span(b) else "/tmp";
+    const dir = try std.fmt.allocPrint(a, "{s}/skein-hostchain-k2-{d}", .{ base, std.c.getpid() });
+    std.Io.Dir.cwd().deleteTree(testing.io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(testing.io, dir) catch {};
+    const db = try rocks.Db.open(testing.allocator, testing.io, dir, false);
+    defer db.close(testing.allocator);
+    const cs = try rocks.RocksStore.openChain(testing.allocator, db);
+    defer cs.close();
+    var plainc = HostChain.init(cs.backend(), .regtest, testing.io);
+    const hs = try regtest(a, 6);
+    const r1 = try plainc.add(a, &.{ &hs[1], &hs[2] });
+
+    // The record moves (to any other CID) after this add read it.
+    const other = try cbor.block(a, cbor.string("another writer's record"));
+    var mu = MovedUnder{ .inner = cs.backend(), .to = other.cid };
+    var hc = HostChain.init(mu.backend(), .regtest, testing.io);
+    try testing.expectError(error.PointerMoved, hc.add(a, &.{&hs[3]}));
+    const now = (try cs.backend().vt.pointer(cs.backend().ctx, a, POINTER)).?;
+    try testing.expectEqualSlices(u8, other.cid, now);
+    try testing.expect(!std.mem.eql(u8, r1.root, now));
+
+    // An import into a chain that was empty when checked and got a record meanwhile: refused.
+    const dir2 = try std.fmt.allocPrint(a, "{s}-2", .{dir});
+    std.Io.Dir.cwd().deleteTree(testing.io, dir2) catch {};
+    defer std.Io.Dir.cwd().deleteTree(testing.io, dir2) catch {};
+    const db2 = try rocks.Db.open(testing.allocator, testing.io, dir2, false);
+    defer db2.close(testing.allocator);
+    const cs2 = try rocks.RocksStore.openChain(testing.allocator, db2);
+    defer cs2.close();
+    const eve = try rocks.RocksStore.openIn(testing.allocator, db2, "eve");
+    defer eve.close();
+    var ss = SetStore{ .b = eve.backend() };
+    const img = try lib.image.write(a, ss.store(), hs[0..4]);
+    var rd = SetRead{ .db = db2, .set = "eve" };
+    var mu2 = MovedUnder{ .inner = cs2.backend(), .to = other.cid };
+    var hc2 = HostChain.init(mu2.backend(), .regtest, testing.io);
+    try testing.expectError(error.PointerMoved, hc2.import(a, .{ .ctx = &rd, .get = SetRead.get }, &img.root));
+    try testing.expectEqualSlices(u8, other.cid, (try cs2.backend().vt.pointer(cs2.backend().ctx, a, POINTER)).?);
 }

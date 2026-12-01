@@ -64,6 +64,10 @@ const unkey = (s) => { const b = new Uint8Array(s.length); for (let i = 0; i < s
  * A store in memory: blocks by CID, named pointers, and a transaction buffer
  * (reads see it; commit applies it, rollback drops it). `onCommit(batch)` is
  * told every applied batch in order — IdbStore makes it durable there.
+ * A pointer move may name the value it expects (WP-K2: "from A to B only if
+ * it is still A"; null: the pointer must not exist): commit compares every
+ * such move with the committed pointers and, on a mismatch, drops the whole
+ * batch and answers "moved".
  */
 export class MemoryStore {
   constructor({ readOnly = false } = {}) {
@@ -90,14 +94,34 @@ export class MemoryStore {
     return true;
   }
   getPointer(name) { return this.tx?.pointers.has(name) ? this.tx.pointers.get(name) : this.pointers.get(name); }
-  setPointer(name, cid) {
+  /** `expected`: the CID the pointer must still hold (null: none); undefined: no compare. */
+  setPointer(name, cid, expected = undefined) {
     if (this.readOnly) return false;
-    if (this.tx) this.tx.pointers.set(name, cid);
-    else this.apply({ blocks: new Map(), pointers: new Map([[name, cid]]) });
+    if (this.tx) {
+      this.tx.pointers.set(name, cid);
+      // A second move of `name` in one batch keeps the first one's expectation.
+      if (expected !== undefined && !this.tx.expect.has(name)) this.tx.expect.set(name, expected);
+      return true;
+    }
+    if (expected !== undefined && !this.holds(name, expected)) return false;
+    this.apply({ blocks: new Map(), pointers: new Map([[name, cid]]) });
     return true;
   }
-  begin() { this.tx = { blocks: new Map(), pointers: new Map() }; }
-  commit() { const t = this.tx; this.tx = null; if (t) this.apply(t); return true; }
+  /** The committed pointer `name` is exactly `expected` (null: absent). */
+  holds(name, expected) {
+    const now = this.pointers.get(name);
+    if (expected === null || now === undefined) return expected === null && now === undefined;
+    return now.length === expected.length && now.every((b, i) => b === expected[i]);
+  }
+  begin() { this.tx = { blocks: new Map(), pointers: new Map(), expect: new Map() }; }
+  /** true: applied; "moved": a pointer no longer held what its move expected, nothing applied. */
+  commit() {
+    const t = this.tx; this.tx = null;
+    if (!t) return true;
+    for (const [name, e] of t.expect) if (!this.holds(name, e)) return "moved";
+    this.apply(t);
+    return true;
+  }
   rollback() { this.tx = null; }
   apply(batch) {
     for (const [k, v] of batch.blocks) this.blocks.set(k, v);
@@ -171,10 +195,12 @@ export class Kernel {
         has(id, c, n) { return store(id).hasBlock(k.bytesAt(c, n)) ? 1 : 0; },
         put(id, c, cn, b, bn) { return store(id).putBlock(k.bytesAt(c, cn).slice(), k.bytesAt(b, bn).slice()) ? 0 : -1; },
         begin(id) { store(id).begin(); },
-        commit(id) { return store(id).commit() ? 0 : -1; },
+        // WP-K2: 0 written, -1 a store error, -2 a pointer moved (nothing of the batch written).
+        commit(id) { const r = store(id).commit(); return r === "moved" ? -2 : r ? 0 : -1; },
         rollback(id) { store(id).rollback(); },
         pointer_get(id, p, n) { const c = store(id).getPointer(k.str(p, n)); if (c === undefined) return -1; return k.hold(c); },
-        pointer_set(id, p, n, c, cn) { return store(id).setPointer(k.str(p, n), k.bytesAt(c, cn).slice()) ? 0 : -1; },
+        // WP-K2: the move with the value it expects (en 0: the pointer must not exist), compared at commit.
+        pointer_set(id, p, n, c, cn, e, en) { return store(id).setPointer(k.str(p, n), k.bytesAt(c, cn).slice(), en ? k.bytesAt(e, en).slice() : null) ? 0 : -1; },
       },
       skein_engine: {
         compile(p, n, d, dn) { return k.compile(k.bytesAt(p, n), k.bytesAt(d, dn).slice()); },

@@ -380,6 +380,16 @@ export fn skein_state() i32 {
     return handleOp(a, "state", .null) catch |err| reply(a, null, @errorName(err), null);
 }
 
+/// WP-K2: a failed save's frame — `{error: <the error's name>, rejected: null, failed: {code:
+/// "ERR_NOT_APPENDED"} | {code: "ERR_APPENDED", entry: <CID>}}` (scheduler.zig failedValue).
+fn replyFailed(a: std.mem.Allocator, err: anyerror, entry: ?[]const u8) i32 {
+    var m = cbor.MapBuilder.init(a);
+    m.put("error", cbor.string(@errorName(err))) catch return -1;
+    m.put("rejected", .null) catch return -1;
+    m.put("failed", scheduler.failedValue(a, entry) catch return -1) catch return -1;
+    return setValue(a, m.value());
+}
+
 fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     const eq = std.mem.eql;
     if (host_chain.isOp(op)) return chainOp(a, op, v);
@@ -419,7 +429,14 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     }
     if (eq(u8, op, "put")) return reply(a, cbor.cidv(try s.put(a, v)), null, null);
     // K24: the genesis entry only, as the log's first (scheduler.zig appendGenesis); the rest is CHECK and COMMIT's.
-    if (eq(u8, op, "append")) return switch (try r.appendGenesis(a, v)) {
+    // WP-K2: after a failed save, the ops that write answer it until the kernel is closed.
+    if (r.failed) |err| for ([_][]const u8{ "append", "start", "drain" }) |w| {
+        if (eq(u8, op, w)) return replyFailed(a, err, null);
+    };
+    if (eq(u8, op, "append")) return switch (r.appendGenesis(a, v) catch |err| {
+        if (r.failed != null) return replyFailed(a, err, null);
+        return err;
+    }) {
         .ok => |c| reply(a, cbor.cidv(c), null, null),
         .rejected => |x| reply(a, null, x.message, x.reason.text()),
         .invalid => |m| reply(a, null, m, null),
@@ -438,18 +455,24 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     if (eq(u8, op, "commit")) {
         // COMMIT (SPEC 4): the entry written and its step run to completion here — {committed} | {refused}.
         const out = try r.commit(a, v);
+        if (out == .failed) return replyFailed(a, out.failed.err, out.failed.entry);
         if (try scheduler.commitOutValue(a, out)) |x| return reply(a, x, null, null);
         return reply(a, null, out.invalid, null);
     }
     if (eq(u8, op, "start")) {
         // Once per instance per host process: resume the threads whose first step never ended, then
         // process what is appended and not yet processed (WP-K1: the writer open does neither).
-        try r.start();
+        r.start() catch |err| {
+            if (r.failed != null) return replyFailed(a, err, null);
+            return err;
+        };
         r.kick();
+        if (r.failed) |err| return replyFailed(a, err, null);
         return reply(a, .null, null, null);
     }
     if (eq(u8, op, "drain")) {
         r.kick();
+        if (r.failed) |err| return replyFailed(a, err, null);
         return reply(a, .null, null, null);
     }
     if (eq(u8, op, "call")) {
@@ -510,6 +533,7 @@ fn replayInto(src_id: u32, dst_id: u32) !i32 {
     try run.start();
     run.kick();
     run.stop();
+    if (run.failed) |err| return err; // WP-K2: a save of the replay failed
 
     const tip = (try dst.store().logTip(a)) orelse "";
     var o = std.array_list.Managed(u8).init(a);

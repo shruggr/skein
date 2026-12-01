@@ -33,6 +33,7 @@ test {
     _ = @import("host.zig");
     _ = @import("host_chain.zig");
     _ = @import("format_test.zig");
+    _ = @import("boot_rules.zig");
 }
 
 fn fixtures(a: std.mem.Allocator) !std.json.Value {

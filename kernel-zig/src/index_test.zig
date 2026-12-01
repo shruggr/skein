@@ -49,8 +49,11 @@ const Mem = struct {
         const p = self(ctx).ptr orelse return null;
         return try a.dupe(u8, p);
     }
-    fn setPointer(ctx: *anyopaque, _: []const u8, cid: []const u8) anyerror!void {
+    /// No batches here: the compare is made at the move (WP-K2).
+    fn setPointer(ctx: *anyopaque, _: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void {
         const m = self(ctx);
+        const same = if (m.ptr == null or expected == null) m.ptr == null and expected == null else std.mem.eql(u8, m.ptr.?, expected.?);
+        if (!same) return error.PointerMoved;
         if (m.ptr) |p| m.gpa.free(p);
         m.ptr = try m.gpa.dupe(u8, cid);
     }
@@ -574,4 +577,56 @@ test "index (WP-K1): `at` — a writer's state() is its pointer after each commi
     const other = try index.Index.init(std.testing.allocator, mem.backend(), true);
     defer other.deinit();
     try std.testing.expectError(error.MissingState, other.loadAt(absent.cid));
+}
+
+test "index (WP-K2): every pointer move expects the state the index loaded or last wrote — a second writer's next save is refused PointerMoved, the pointer stays the first's, its own `at` and record unreferenced; a new index expects no pointer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem.init(std.testing.allocator);
+    defer mem.deinit();
+
+    // P: the first state.
+    const w0 = try index.Index.init(std.testing.allocator, mem.backend(), false);
+    defer w0.deinit();
+    _ = try w0.store().chainOpen(a, try thread(a, 1, "p"));
+    try w0.store().commit();
+    const p = try a.dupe(u8, mem.ptr.?);
+
+    // Two writers loaded at P.
+    const wa = try index.Index.init(std.testing.allocator, mem.backend(), false);
+    defer wa.deinit();
+    try std.testing.expect(try wa.load());
+    const wb = try index.Index.init(std.testing.allocator, mem.backend(), false);
+    defer wb.deinit();
+    try std.testing.expect(try wb.load());
+
+    // A moves P → PA.
+    _ = try wa.store().chainOpen(a, try thread(a, 2, "a"));
+    try wa.store().commit();
+    const pa = try a.dupe(u8, mem.ptr.?);
+    try std.testing.expect(!std.mem.eql(u8, p, pa));
+
+    // B's next save expects P: refused; the pointer is A's; B still at P; B's record is put but named by nothing.
+    _ = try wb.store().chainOpen(a, try thread(a, 3, "b"));
+    const would = try wb.stateCid(a);
+    try std.testing.expectError(error.PointerMoved, wb.store().commit());
+    try std.testing.expectEqualSlices(u8, pa, mem.ptr.?);
+    try std.testing.expectEqualSlices(u8, p, (try wb.store().state(a)).?);
+    try std.testing.expect(mem.blocks.contains(would));
+    // A goes on from PA.
+    _ = try wa.store().chainOpen(a, try thread(a, 4, "a2"));
+    try wa.store().commit();
+    try std.testing.expect(!std.mem.eql(u8, pa, mem.ptr.?));
+
+    // A new index over a store that has no pointer expects none: a pointer set behind it refuses its first save.
+    var fresh = Mem.init(std.testing.allocator);
+    defer fresh.deinit();
+    const wn = try index.Index.init(std.testing.allocator, fresh.backend(), false);
+    defer wn.deinit();
+    try std.testing.expect(!try wn.load());
+    try fresh.backend().vt.setPointer(&fresh, index.POINTER, p, null);
+    _ = try wn.store().chainOpen(a, try thread(a, 5, "n"));
+    try std.testing.expectError(error.PointerMoved, wn.store().commit());
+    try std.testing.expectEqualSlices(u8, p, fresh.ptr.?);
 }

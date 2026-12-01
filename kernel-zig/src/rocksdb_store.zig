@@ -267,6 +267,18 @@ const Gate = struct {
     }
 };
 
+/// A pointer move in an open batch (WP-K2): the new value and the value it expects (null: the pointer
+/// must not exist), compared when the batch is written.
+const PendingPtr = struct {
+    cid: []u8,
+    expected: ?[]u8,
+
+    fn free(p: PendingPtr, a: std.mem.Allocator) void {
+        a.free(p.cid);
+        if (p.expected) |e| a.free(e);
+    }
+};
+
 pub const RocksStore = struct {
     db: *Db,
     owns_db: bool,
@@ -280,8 +292,8 @@ pub const RocksStore = struct {
     /// What the open batch makes members (CID → bytes, gpa-owned): read back through the gate
     /// before the batch is written, and not counted twice in the size.
     pending: std.StringHashMap([]u8),
-    /// The pointers the open batch sets (name → value, gpa-owned).
-    pending_ptr: std.StringHashMap([]u8),
+    /// The pointers the open batch sets (name → value and the value it expects, gpa-owned).
+    pending_ptr: std.StringHashMap(PendingPtr),
     /// The set's size as the open batch leaves it.
     pending_size: ?u64 = null,
 
@@ -375,7 +387,7 @@ pub const RocksStore = struct {
         var ip = s.pending_ptr.iterator();
         while (ip.next()) |e| {
             s.alloc.free(e.key_ptr.*);
-            s.alloc.free(e.value_ptr.*);
+            e.value_ptr.free(s.alloc);
         }
         s.pending_ptr.clearRetainingCapacity();
         s.pending_size = null;
@@ -466,6 +478,15 @@ pub const RocksStore = struct {
         const s = self(ctx);
         const b = s.batch orelse return error.NoTransaction;
         defer s.dropBatch();
+        // WP-K2: every pointer the batch moves still holds the value its move expects, or nothing of
+        // the batch is written. (Read then written: one writer per set in this process, host.zig.)
+        var it = s.pending_ptr.iterator();
+        while (it.next()) |e| {
+            const now = try s.gate().pointer(s.alloc, e.key_ptr.*);
+            defer if (now) |x| s.alloc.free(x);
+            const same = if (now == null or e.value_ptr.expected == null) now == null and e.value_ptr.expected == null else std.mem.eql(u8, now.?, e.value_ptr.expected.?);
+            if (!same) return error.PointerMoved;
+        }
         if (c.rocksdb_writebatch_count(b) > 0) try s.db.write(b);
     }
 
@@ -475,11 +496,11 @@ pub const RocksStore = struct {
 
     fn pointerFn(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
         const s = self(ctx);
-        if (s.pending_ptr.get(name)) |v| return try a.dupe(u8, v);
+        if (s.pending_ptr.get(name)) |v| return try a.dupe(u8, v.cid);
         return s.gate().pointer(a, name);
     }
 
-    fn setPointerFn(ctx: *anyopaque, name: []const u8, cid: []const u8) anyerror!void {
+    fn setPointerFn(ctx: *anyopaque, name: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void {
         const s = self(ctx);
         if (s.read_only) return error.ReadOnly;
         const own = s.batch == null;
@@ -490,8 +511,16 @@ pub const RocksStore = struct {
         const k = try Gate.memberKey(fba.allocator(), s.prefix, name);
         c.rocksdb_writebatch_put_cf(s.batch.?, s.db.pointers(), k.ptr, k.len, cid.ptr, cid.len);
         const gop = try s.pending_ptr.getOrPut(name);
-        if (gop.found_existing) s.alloc.free(gop.value_ptr.*) else gop.key_ptr.* = try s.alloc.dupe(u8, name);
-        gop.value_ptr.* = try s.alloc.dupe(u8, cid);
+        // A second move of `name` in one batch keeps the first one's expectation (the committed value
+        // is what is compared).
+        const keep: ?[]u8 = if (gop.found_existing) blk: {
+            s.alloc.free(gop.value_ptr.cid);
+            break :blk gop.value_ptr.expected;
+        } else blk: {
+            gop.key_ptr.* = try s.alloc.dupe(u8, name);
+            break :blk if (expected) |e| try s.alloc.dupe(u8, e) else null;
+        };
+        gop.value_ptr.* = .{ .cid = try s.alloc.dupe(u8, cid), .expected = keep };
         if (own) try commitFn(s);
     }
 
@@ -562,7 +591,7 @@ pub const RocksStore = struct {
         const v = cbor.decode(a, b) catch return error.BadState;
         if (!std.mem.eql(u8, Value.str(v.get("kind")) orelse "", index.STATE_KIND)) return error.BadState;
         if ((Value.intOf(v.get("format")) orelse 0) != index.FORMAT) return error.PredatesFuel;
-        try setPointerFn(s, index.POINTER, state);
+        try setPointerFn(s, index.POINTER, state, s.ix.at.get());
         s.ix.forest.reset(true);
         if (!try s.ix.load()) return error.MissingState;
     }
@@ -579,7 +608,8 @@ pub const RocksStore = struct {
         try beginFn(s);
         errdefer rollbackFn(s);
         for (blocks) |b| try s.putInto(s.batch.?, b[0], b[1]);
-        if (state) |st| try setPointerFn(s, index.POINTER, st);
+        // migrate.zig refuses a target that has a state: the pointer must not exist yet.
+        if (state) |st| try setPointerFn(s, index.POINTER, st, null);
         try commitFn(s);
     }
 };
@@ -656,7 +686,7 @@ pub const View = struct {
         if (std.mem.eql(u8, name, index.POINTER)) return if (v.state) |x| try a.dupe(u8, x) else null;
         return v.g.pointer(a, name);
     }
-    fn vSetPointer(_: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
+    fn vSetPointer(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
         return error.ReadOnly;
     }
 };
@@ -717,7 +747,7 @@ test "rocksdb store: put/get through the gate, pointer, size, idempotent put, tw
     try testing.expectEqual(@as(u64, y.bytes.len + z.bytes.len), try B.vt.size.?(B.ctx));
 
     // Pointers are per set.
-    try A.vt.setPointer(A.ctx, "p", x.cid);
+    try A.vt.setPointer(A.ctx, "p", x.cid, null);
     try testing.expectEqualSlices(u8, x.cid, (try A.vt.pointer(A.ctx, a, "p")).?);
     try testing.expect((try B.vt.pointer(B.ctx, a, "p")) == null);
 
@@ -733,7 +763,7 @@ test "rocksdb store: put/get through the gate, pointer, size, idempotent put, tw
     try testing.expectEqual(@as(u64, x.bytes.len + z.bytes.len), try A.vt.size.?(A.ctx));
     try A.vt.begin(A.ctx);
     try A.vt.put(A.ctx, w.cid, w.bytes);
-    try A.vt.setPointer(A.ctx, "q", w.cid);
+    try A.vt.setPointer(A.ctx, "q", w.cid, null);
     try testing.expectEqualSlices(u8, w.cid, (try A.vt.pointer(A.ctx, a, "q")).?);
     try A.vt.commit(A.ctx);
     try testing.expect(try A.vt.has(A.ctx, w.cid));

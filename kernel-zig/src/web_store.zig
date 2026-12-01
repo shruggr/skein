@@ -20,10 +20,14 @@ const shim = struct {
     /// 0 stored; < 0 refused (a read-only store).
     extern "skein_store" fn put(store: u32, cid: [*]const u8, cid_len: usize, bytes: [*]const u8, len: usize) i32;
     extern "skein_store" fn begin(store: u32) void;
+    /// 0 written; -1 a store error; -2 (WP-K2) a pointer the batch moves no longer holds its expected
+    /// value: nothing of the batch written.
     extern "skein_store" fn commit(store: u32) i32;
     extern "skein_store" fn rollback(store: u32) void;
     extern "skein_store" fn pointer_get(store: u32, name: [*]const u8, name_len: usize) i32;
-    extern "skein_store" fn pointer_set(store: u32, name: [*]const u8, name_len: usize, cid: [*]const u8, cid_len: usize) i32;
+    /// WP-K2: the move recorded in the batch with the CID the pointer must still hold when the batch
+    /// commits (`expected_len` 0: the pointer must not exist). 0 recorded; < 0 refused (read only).
+    extern "skein_store" fn pointer_set(store: u32, name: [*]const u8, name_len: usize, cid: [*]const u8, cid_len: usize, expected: [*]const u8, expected_len: usize) i32;
 };
 
 pub const WebStore = struct {
@@ -92,7 +96,7 @@ pub const WebStore = struct {
         if ((Value.intOf(v.get("format")) orelse 0) != index.FORMAT) return error.PredatesFuel;
         try beginFn(s);
         errdefer rollbackFn(s);
-        try setPointerFn(s, index.POINTER, state);
+        try setPointerFn(s, index.POINTER, state, s.ix.at.get());
         try commitFn(s);
         s.ix.forest.reset(true);
         if (!try s.ix.load()) return error.MissingState;
@@ -155,7 +159,9 @@ pub const WebStore = struct {
         shim.begin(self(ctx).id);
     }
     fn commitFn(ctx: *anyopaque) anyerror!void {
-        if (shim.commit(self(ctx).id) < 0) return error.Store;
+        const r = shim.commit(self(ctx).id);
+        if (r == -2) return error.PointerMoved;
+        if (r < 0) return error.Store;
     }
     fn rollbackFn(ctx: *anyopaque) void {
         shim.rollback(self(ctx).id);
@@ -169,7 +175,8 @@ pub const WebStore = struct {
         return b;
     }
 
-    fn setPointerFn(ctx: *anyopaque, name: []const u8, cid: []const u8) anyerror!void {
-        if (shim.pointer_set(self(ctx).id, name.ptr, name.len, cid.ptr, cid.len) < 0) return error.Store;
+    fn setPointerFn(ctx: *anyopaque, name: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void {
+        const e: []const u8 = expected orelse "";
+        if (shim.pointer_set(self(ctx).id, name.ptr, name.len, cid.ptr, cid.len, e.ptr, e.len) < 0) return error.Store;
     }
 };

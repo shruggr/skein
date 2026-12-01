@@ -927,6 +927,7 @@ natively), and `runner.zig` picks the component backend by target.
 | `skein_alloc(n)`, `skein_free(p, n)`, `skein_result()`, `skein_args()` | buffers; `skein_args` is 16 × i64 for a host call's arguments and result |
 | `skein_open(store)` | a writer over the shim's store `store` at its state pointer: the genesis and the cursor read, started; no resume and no drain (`skein_start` and every COMMIT do those); an older-format store is refused and left as it was; refused "already open" while anything is open |
 | `skein_open_view(store, cid)` | a view: read only, at the state record `cid` (the pointer is not read); reads, `check` and `call` answer at that state; an op that writes (`commit`, `start`, `drain`, `append`, `put`, `putblock`, `restore`, `skein_put_block`) is refused "a view writes nothing" |
+| a failed save (WP-K2) | a save refused (the pointer moved) or failed answers `commit` with `{error: <name>, failed: {code: "ERR_NOT_APPENDED"}}` (nothing of it in the log: the same READY may be committed again on a fresh writer) or `{error: <name>, failed: {code: "ERR_APPENDED", entry}}` (the entry is appended, its step not saved: not committed again; the next writer processes it); from then on `commit`, `start`, `drain` and `append` answer the failure until `skein_close`, and nothing is emitted |
 | `skein_close()` | drop what is open (the writer, the view or the chain holder) without writing; the compiled programs are kept; the module can be opened again |
 | `skein_modules()` | `[{name, file, cid}]`: the pinned modules and files to install |
 | `skein_put_block(cid, bytes)`, `skein_get_block(cid)` | a block, checked against its CID on put |
@@ -940,7 +941,9 @@ natively), and `runner.zig` picks the component backend by target.
 Imports: `skein_engine` (`compile`, `instantiate`, `run`, `release`,
 `fuel_get`/`fuel_set`, `mem_read`/`mem_write`, `error_len`/`error_take`),
 `skein_store` (`get`/`take`, `has`, `put`, `begin`/`commit`/`rollback`,
-`pointer_get`/`pointer_set`), `skein_peer` (`request(op, v)` → the answer,
+`pointer_get`/`pointer_set`; WP-K2: `pointer_set(store, name, cid, expected)` records the move with the
+CID the pointer must still hold — empty: it must not exist — and `commit` answers 0 written, −1 a store
+error, −2 a pointer moved with nothing of the batch written), `skein_peer` (`request(op, v)` → the answer,
 blocking, for `wallet` and `http` (#126: authfetch's bytes, the page's fetch); `notify(op, v)` for `emit` (an intention among them),
 `say`, `panic`; `take`; 0.9.1: `now_ms()` → `performance.now()`, a monotonic clock read only for a step
 line's duration, never into anything recorded).

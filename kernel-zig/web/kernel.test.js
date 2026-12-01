@@ -194,3 +194,55 @@ test("kernel.js: a store in an older format is refused by open and openView and 
   assert.equal(String(CID.decode(store.getPointer("state"))), String(old.cid));
   assert.equal(store.blocks.size, blocks);
 });
+
+test("kernel.js (WP-K2): MemoryStore moves a pointer from A to B only if it is still A — a stale or unwanted move drops its whole batch (\"moved\")", () => {
+  const s = new MemoryStore();
+  const a = Uint8Array.from([1]), b = Uint8Array.from([2]), c = Uint8Array.from([3]);
+  const blk = Uint8Array.from([9]), bytes = Uint8Array.from([7]);
+  // Expecting none: written when there is none.
+  s.begin(); s.setPointer("p", a, null); assert.equal(s.commit(), true);
+  assert.deepEqual(s.getPointer("p"), a);
+  // Stale: p is a, not b — nothing of the batch applied.
+  s.begin(); s.putBlock(blk, bytes); s.setPointer("p", c, b); assert.equal(s.commit(), "moved");
+  assert.deepEqual(s.getPointer("p"), a);
+  assert.equal(s.hasBlock(blk), false);
+  // Expecting none where there is one: refused.
+  s.begin(); s.setPointer("p", c, null); assert.equal(s.commit(), "moved");
+  // The value it holds: written.
+  s.begin(); s.putBlock(blk, bytes); s.setPointer("p", c, a); assert.equal(s.commit(), true);
+  assert.deepEqual(s.getPointer("p"), c);
+  assert.equal(s.hasBlock(blk), true);
+  // Outside a batch: compared at once; a caller that names no expectation is not compared.
+  assert.equal(s.setPointer("p", a, b), false);
+  assert.equal(s.setPointer("p", a), true);
+  assert.deepEqual(s.getPointer("p"), a);
+});
+
+test("kernel.js (WP-K2): a save that finds the pointer moved fails the frame — {error: \"PointerMoved\", failed: {code: \"ERR_NOT_APPENDED\"}}, nothing written; the kernel answers it to start, drain and append until closed", async () => {
+  const store = new MemoryStore();
+  const k = await Kernel.load(readFileSync(WASM), { stores: { 1: store }, peers: { notify() {} } });
+  const call = (op, v) => decode(k.call(encode({ op, v: v ?? null })));
+  k.open(1); // an empty store: this writer expects no pointer
+  const g = call("put", { kind: "genesis", identity: IDENTITY, handle: "glue", domain: "example.com", routes: [ROW] });
+  // Another writer gives the store a state meanwhile.
+  const other = encode({ another: "writer's state" });
+  const otherCid = CID.create(1, 0x71, sha256.digest(other));
+  store.putBlock(otherCid.bytes, other);
+  store.setPointer("state", otherCid.bytes);
+  const before = new Set(store.blocks.keys());
+  const r = call("append", { kind: "log", prev: null, n: 0, time: [1, 0], genesis: g.ok });
+  assert.equal(r.error, "PointerMoved");
+  assert.deepEqual(r.failed, { code: "ERR_NOT_APPENDED" });
+  assert.equal(String(CID.decode(store.getPointer("state"))), String(otherCid));
+  // The entry's save dropped whole (its batch: the maps' nodes and the state record). Only the entry's own
+  // record, put before the save outside any batch, may be there, named by nothing.
+  const added = [...store.blocks.keys()].filter((k2) => !before.has(k2)).map((k2) => decode(store.blocks.get(k2)));
+  assert.ok(added.length <= 1 && added.every((v) => v.kind === "log"), JSON.stringify(added.map((v) => v.kind)));
+  for (const f of [() => decode(k.start()), () => decode(k.drain()), () => call("append", { kind: "log", prev: null, n: 0, time: [1, 0], genesis: g.ok })]) {
+    const x = f();
+    assert.equal(x.error, "PointerMoved");
+    assert.deepEqual(x.failed, { code: "ERR_NOT_APPENDED" });
+  }
+  k.close();
+  assert.equal(String(CID.decode(store.getPointer("state"))), String(otherCid)); // the close wrote nothing
+});
