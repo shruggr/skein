@@ -112,7 +112,7 @@ test "fuel: exhaustion traps at the limit, at the same point every time" {
         try std.testing.expect(r.out == .trapped and r.out.trapped == .out_of_fuel);
         try std.testing.expectEqual(@as(u64, 1_000_000), r.used); // an exhausted step used exactly its limit
     }
-    try std.testing.expectEqualStrings("fuel exhausted", engine.Trap.out_of_fuel.v8Message());
+    try std.testing.expectEqualStrings("fuel exhausted", engine.Trap.out_of_fuel.text());
     // A counting loop: its exact need passes; half of it runs out, every time.
     // (the rewritten module checks its counter at function entries, loop
     // headers and after a large bulk operation (wasm_fuel.zig), so a run

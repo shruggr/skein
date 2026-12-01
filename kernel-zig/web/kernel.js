@@ -5,7 +5,8 @@
 //   skein_engine   V8 as the kernel's engine: compile the (fuel-instrumented)
 //                  program modules it hands over, instantiate them with an
 //                  import object whose every function calls back into the
-//                  kernel (skein_host_call), run them, trap → code, read and
+//                  kernel (skein_host_call), run them, a trap → its number
+//                  (V8's message read here; the text is the kernel's), read and
 //                  write their memory and their fuel counter
 //   skein_store    stores by id: key→bytes + named pointers (MemoryStore here,
 //                  IdbStore in store.js), with begin/commit/rollback
@@ -26,6 +27,34 @@ class Abort extends Error {}
 /** The kernel itself failed inside a host call: rethrown out of `run`, never reported as the program's trap. */
 class KernelFault extends Error {
   constructor(cause) { super(`kernel fault: ${cause?.message ?? cause}`); this.cause = cause; }
+}
+
+/**
+ * A trap's number from V8's message: its class in the kernel (kernel-zig/src/engine.zig `Trap`, by
+ * index; `run` answers 16 + it). The kernel writes its own text per class, the same on every engine,
+ * so classes are only what every engine can tell apart: a table index out of range, a null entry and
+ * a signature mismatch are one; a divide overflow and a float truncation out of range or of NaN are
+ * one. Messages as V8 (Node 26) words them; anything else is `other`.
+ */
+const TRAP = { unreachable: 0, memory: 1, tableOrCall: 2, divideByZero: 3, integer: 4, stackOverflow: 5, other: 6 };
+const V8_TRAPS = new Map([
+  ["unreachable", TRAP.unreachable],
+  ["memory access out of bounds", TRAP.memory],
+  ["table index is out of bounds", TRAP.tableOrCall],
+  ["function signature mismatch", TRAP.tableOrCall], // a null entry too
+  ["divide by zero", TRAP.divideByZero],
+  ["remainder by zero", TRAP.divideByZero],
+  ["divide result unrepresentable", TRAP.integer],
+  ["float unrepresentable in integer range", TRAP.integer],
+  ["Maximum call stack size exceeded", TRAP.stackOverflow], // a RangeError
+]);
+function trapNumber(msg) {
+  const t = V8_TRAPS.get(msg);
+  if (t !== undefined) return t;
+  if (msg.includes("signature mismatch") || msg.includes("null function")) return TRAP.tableOrCall;
+  if (msg.includes("call stack")) return TRAP.stackOverflow;
+  if (msg.includes("out of bounds")) return msg.includes("table") ? TRAP.tableOrCall : TRAP.memory;
+  return TRAP.other;
 }
 
 const key = (b) => { let s = ""; for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]); return s; };
@@ -244,7 +273,7 @@ export class Kernel {
       if (e instanceof KernelFault) throw e;
       if (e instanceof Abort) return 1;
       if (inst.exports.__skein_oog?.value) return 3;
-      if (e instanceof WebAssembly.RuntimeError || e instanceof RangeError) { this.engineError = e.message; return 2; }
+      if (e instanceof WebAssembly.RuntimeError || e instanceof RangeError) { this.engineError = e.message; return 16 + trapNumber(String(e.message)); }
       this.engineError = e?.message ?? String(e);
       return -1;
     }
