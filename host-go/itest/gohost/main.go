@@ -1,4 +1,4 @@
-// gohost is milestone G1's Go fixture host (plan-go-host-g1-g2.md G1): the composed Go host (package g1) over
+// gohost is milestone G1's Go fixture host (plan-go-host-g1-g2.md G1): the composed Go host (package compose) over
 // the config the Node fixture host reads (itest/config.json), with the two pins only a test sets — the clock
 // (host.Options.Now: the value the fixture's control port sets) and the randomness (host.Options.Rand: the
 // stream fixtures/pin-random.ts gives the Node process, SHA-256(seed ‖ u64be(i)), seed SKEIN_TEST_SEED) — and
@@ -38,7 +38,7 @@ import (
 
 	"github.com/shruggr/skein/host-go/broadcast"
 	"github.com/shruggr/skein/host-go/cbor"
-	"github.com/shruggr/skein/host-go/g1"
+	"github.com/shruggr/skein/host-go/compose"
 	"github.com/shruggr/skein/host-go/host"
 	"github.com/shruggr/skein/host-go/index"
 	"github.com/shruggr/skein/host-go/keys"
@@ -166,7 +166,7 @@ func serve(args []string) error {
 			return err
 		}
 	}
-	h, err := g1.Open(g1.Config{
+	h, err := compose.Open(compose.Config{
 		Home: home, Store: spec, Keys: keys.Master(master), ImagesDir: imagesDir,
 		Network: cfg.Network, Defaults: cfg.Defaults, StatusGrant: cfg.Status, Port: port, Bind: cfg.Bind,
 		Arc: arc, HeadersURL: os.Getenv("SKEIN_HEADERS_URL"),

@@ -4,6 +4,8 @@
 // separated; past the list's end its last; unset: go; a `reuse` restart keeps the kind of the home it reuses):
 //
 //   node — testhost.ts's own testHost, unchanged (the Node host in this process);
+//   go-pebble — the same Go host with its store on the Pebble engine (host.env SKEIN_STORE_PEBBLE=<home>/store.pebble);
+//          a read of the instance's store (the TS reader: Node's SQLite layout only) refused by name there;
 //   go   — $SKEIN_GO_HOST_BIN `run` on a fresh home (or the reused one), host.env written from `o`, SKEIN_TEST_CONTROL=on;
 //          `router` a GoRouter: each Router member the tests use is a request on the wire, an I.19 op on host.sock
 //          (i19.ts), or a read of the home's files (store.sqlite read only, host.db through the TS HostDb) — the table in
@@ -17,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PrivateKey } from "@bsv/sdk";
 import * as dagCbor from "@ipld/dag-cbor";
+import * as dagJson from "@ipld/dag-json";
 import { CID } from "multiformats/cid";
 import * as real from "../../src/host/testhost.ts";
 import { requestPayload, signRequest } from "../../src/client/raw.ts";
@@ -40,7 +43,7 @@ export { DEFAULT_IMAGE_DIR, NEXT_APP, imageTree, until, bodyOf } from "../../src
 type Options = NonNullable<Parameters<typeof real.testHost>[1]>;
 type TestHost = Awaited<ReturnType<typeof real.testHost>>;
 type T = Parameters<typeof real.testHost>[0];
-export type HostKind = "go" | "node";
+export type HostKind = "go" | "go-pebble" | "node";
 
 // ---------------------------------------------------------------- which host, per call
 
@@ -48,7 +51,7 @@ export type HostKind = "go" | "node";
 export function hostKinds(env: string | undefined = process.env.SKEIN_TEST_HOSTS): HostKind[] {
   const kinds = (env ?? "go").split(",").map((s) => s.trim()).filter(Boolean);
   if (!kinds.length) return ["go"];
-  for (const k of kinds) if (k !== "go" && k !== "node") throw new Error(`SKEIN_TEST_HOSTS: go | node, comma-separated, not ${JSON.stringify(k)}`);
+  for (const k of kinds) if (k !== "go" && k !== "go-pebble" && k !== "node") throw new Error(`SKEIN_TEST_HOSTS: go | go-pebble | node, comma-separated, not ${JSON.stringify(k)}`);
   return kinds as HostKind[];
 }
 let calls = 0;
@@ -69,7 +72,7 @@ function nextKind(o: Options): HostKind {
 /** A host with instances: the Node host or the Go host, as SKEIN_TEST_HOSTS says (testhost.ts testHost's contract). */
 export async function testHost(t: T, o: Options = {}): Promise<TestHost> {
   const kind = nextKind(o);
-  const h = kind === "node" ? await real.testHost(t, o) : await goHost(t, o);
+  const h = kind === "node" ? await real.testHost(t, o) : await goHost(t, o, kind === "go-pebble");
   kindOfHome.set(h.home, kind);
   return h;
 }
@@ -106,7 +109,7 @@ const UNMAPPED: Partial<Record<keyof Options, string>> = {
 };
 
 /** host.env's lines for a Go test host (Node's setting names, cli.ts / p2p.ts / g1.FromVars). */
-export function hostEnvOf(o: Options, port: number, oneKeyFile?: string): string[] {
+export function hostEnvOf(o: Options, port: number, oneKeyFile?: string, pebbleDir?: string): string[] {
   for (const k of Object.keys(UNMAPPED) as Array<keyof Options>) if (o[k] !== undefined && o[k] !== false) throw new Error(`not mapped: testHost option ${k} — ${UNMAPPED[k]}`);
   const lines: string[] = [];
   const d = o.genesis?.defaults ?? {};
@@ -116,6 +119,7 @@ export function hostEnvOf(o: Options, port: number, oneKeyFile?: string): string
   if (network) lines.push(`SKEIN_NETWORK=${network}`);
   lines.push(`SKEIN_IDLE_MS=${o.idleMs ?? 0}`, `SKEIN_ROUTER_PORT=${port}`, "SKEIN_ROUTER_BIND=127.0.0.1", "SKEIN_TEST_CONTROL=on");
   if (oneKeyFile) lines.push(`SKEIN_KEY_FILE=${oneKeyFile}`); // absolute: the Go host reads it from its working directory
+  if (pebbleDir) lines.push(`SKEIN_STORE_PEBBLE=${pebbleDir}`); // the Go host's second engine (compose StoreSpec)
   // libp2p, loopback only as testhost.ts's router (LOOPBACK_LISTEN; no bootstrap, DHT, UPnP or mDNS).
   lines.push(`SKEIN_LIBP2P_LISTEN=${LOOPBACK_LISTEN.join(",")}`, "SKEIN_LIBP2P_BOOTSTRAP=off", "SKEIN_LIBP2P_DHT=off", "SKEIN_LIBP2P_UPNP=off", "SKEIN_LIBP2P_MDNS=off");
   if (o.arc) {
@@ -155,7 +159,7 @@ const live = new Map<string, Set<GoRouter>>();
 
 // ---------------------------------------------------------------- the Go host
 
-async function goHost(t: T, o: Options): Promise<TestHost> {
+async function goHost(t: T, o: Options, pebble: boolean): Promise<TestHost> {
   const bin = goHostBin();
   const home = o.reuse?.home ?? await fs.mkdtemp(join(tmpdir(), "skein-gohost-"));
   if (!o.reuse) t.after(async () => { for (const r of [...live.get(home) ?? []]) await r.stop(); await fs.rm(home, { recursive: true, force: true }); });
@@ -169,7 +173,7 @@ async function goHost(t: T, o: Options): Promise<TestHost> {
   const ownerKey = o.ownerKey ?? PrivateKey.fromRandom();
   const owner = ephemeralWallet(ownerKey), ownerId = ownerKey.toPublicKey().toString();
   const port = await freePort();
-  await fs.writeFile(join(home, "host.env"), hostEnvOf(o, port, oneKey ? oneKeyFile : undefined).join("\n") + "\n");
+  await fs.writeFile(join(home, "host.env"), hostEnvOf(o, port, oneKey ? oneKeyFile : undefined, pebble ? join(home, "store.pebble") : undefined).join("\n") + "\n");
   const lines: string[] = [];
   const router = new GoRouter(bin, home, port, lines, !!o.libp2p);
   let set = live.get(home);
@@ -201,7 +205,7 @@ async function goHost(t: T, o: Options): Promise<TestHost> {
     /** testhost.ts `install`: planned over the store (read only), each request signed by the owner and handed in. */
     async install(handle: string, dir: string, config?: Record<string, unknown>) {
       await router.hydrate(handle);
-      const st = openStoreFile(storeSpec(db.get(handle)!), { readOnly: true });
+      const st = openStoreFile(readable(storeSpec(db.get(handle)!)), { readOnly: true });
       let plan;
       try { plan = await planInstallApp(await readApp(dir), await instanceView(st as never), { config, modules: wasmDirObjects(WASM_DIR) }); } finally { st.close(); }
       for (const r of plan.requests) await h.request(handle, "POST", r.path, r.body);
@@ -216,6 +220,12 @@ async function goHost(t: T, o: Options): Promise<TestHost> {
 }
 
 type Store = ReturnType<typeof openStoreFile>;
+
+/** A store spec the TS reader can open beside the running host; a Pebble set refused by name (no TS reader of Pebble; the Go host holds its lock). */
+function readable(spec: string): string {
+  if (spec.startsWith("pebble:")) throw new Error(`not mapped: a read of the instance's store ${spec} — the TS reader (stores.ts openStoreFile) reads Node's SQLite layout only, and the running Go host holds Pebble's lock (plan-go-host-g3-g5.md G5(d): a Pebble run passes every check that is not a file read)`);
+  return spec;
+}
 type Publish = (handle: string, topic: string, body: Uint8Array) => Promise<unknown>;
 
 /** The Router as the tests use it, over the Go process (each member: the wire, an I.19 op, or a file read). */
@@ -303,7 +313,9 @@ export class GoRouter {
   op<K extends OpName>(op: K, fields: Ops[K]["in"]): Promise<Ops[K]["out"]> { return testOp(this.sock, op, fields); }
   opSync<K extends OpName>(op: K, fields: Ops[K]["in"]): Ops[K]["out"] { return testOpSync(this.sock, op, fields); }
   /** Track work a test does not await, for `settled`. */
-  track<P extends Promise<unknown>>(p: P): P { this.pending.add(p); void p.catch(() => {}).finally(() => this.pending.delete(p)); return p; }
+  track<P extends Promise<unknown>>(p: P): P { this.pending.add(p); void p.catch((e) => { this.failed.push(e); }).finally(() => this.pending.delete(p)); return p; }
+  /** What the adapter's own untracked work threw (an op the Go host lacks, its refusal): `settled` throws it, never swallows it. */
+  failed: unknown[] = [];
 
   // ---- the members (build-GH11.md reach table)
 
@@ -313,6 +325,7 @@ export class GoRouter {
   /** Router.settled: op settled, after what the adapter itself started; then the p2p tap's frames (if a test tapped). */
   async settled(): Promise<void> {
     while (this.pending.size) await Promise.all([...this.pending].map((p) => p.catch(() => {})));
+    if (this.failed.length) { const e = this.failed[0]; this.failed = []; throw e; }
     await this.op("settled", {});
     await this.p2pOwn?.drain();
   }
@@ -338,7 +351,7 @@ export class GoRouter {
   /** An instance's set, read only (the TS reader over the Go host's store.sqlite: Node's layout). */
   storeOf(handle: string): Store {
     let s = this.stores.get(handle);
-    if (!s) this.stores.set(handle, (s = openStoreFile(storeSpec(this.db!.get(handle)!), { readOnly: true })));
+    if (!s) this.stores.set(handle, (s = openStoreFile(readable(storeSpec(this.db!.get(handle)!)), { readOnly: true })));
     return s;
   }
 
@@ -347,7 +360,8 @@ export class GoRouter {
 
   /** Router.events.read → GET /@<handle>/events/<name>?after=&limit=&latest= (events.ts eventsQuery's form). */
   async readEvents(handle: string, q: EventsQuery): Promise<Delivered[]> {
-    if (q.prefix !== (q.name === "" || q.name.endsWith("/"))) throw new Error(`not mapped: router.events.read ${JSON.stringify(q)} — on the wire a prefix is a name ending in "/" (or none), and a name ending in "/" is a prefix (events.ts eventsPath)`);
+    // EventsQuery.prefix is optional (index-store.ts): absent = an exact name, as Node's readEvents takes it.
+    if ((q.prefix === true) !== (q.name === "" || q.name.endsWith("/"))) throw new Error(`not mapped: router.events.read ${JSON.stringify(q)} — on the wire a prefix is a name ending in "/" (or none), and a name ending in "/" is a prefix (events.ts eventsPath)`);
     const params = new URLSearchParams();
     if (q.after) params.set("after", idOf(q.after));
     if (q.limit !== undefined) params.set("limit", String(q.limit));
@@ -358,7 +372,11 @@ export class GoRouter {
     const text = await r.text();
     if (r.status !== 200) throw new Error(`GET /@${handle}/events/${path}${qs}: ${r.status} ${text}`);
     await this.p2pOwn?.drain();
-    return JSON.parse(text) as Delivered[];
+    // The wire's form (router.ts eventsRead, front/reads.go — the same on both hosts): [{id, event, record: <the record
+    // as DAG-JSON>}]. Router.events.read's Delivered carries `data`, the record's DAG-JSON text (events.ts dataOf:
+    // dagJson.encode of the decoded record) — read back here the same way, so `data` is Node's text byte for byte.
+    const rows = dagJson.decode(new TextEncoder().encode(text)) as Array<{ id: string; event: string; record: unknown }>;
+    return rows.map((d) => ({ id: d.id, event: d.event, data: new TextDecoder().decode(dagJson.encode(d.record)) }));
   }
 
   /** Router.submitBeef → op submit. */

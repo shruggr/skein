@@ -41,6 +41,19 @@ const MaxLine = 64 << 20
 // for handle (its dag-cbor) → the entry and the answer; an error's text is the answer's `error`.
 type Handler func(handle string, request []byte) (entry string, status int, body []byte, err error)
 
+// Ops is what the socket's owner answers beside `message` (plan-go-host-g3-g5.md I.17 R-control): op is the line's
+// `op` (a string, never "message"), line the whole line as parsed (numbers as json.Number). The answer: nil →
+// {"ok": true}; a door.Obj → {"ok": true, …its fields}; anything else (a list) → {"ok": true, "result": …}; an
+// error → {"ok": false, "error": its text}. An op the owner does not have answers ErrUnknownOp, so the line is
+// refused exactly as a socket with no Ops refuses it.
+type Ops func(op string, line map[string]any) (any, error)
+
+// Want is Node's refusal of a line that is no `message` (control.ts requestOf).
+const Want = `want {op: "message", handle, request}`
+
+// ErrUnknownOp is an op nobody answers here: its text is Want, the socket's answer to any op but `message`.
+var ErrUnknownOp = errors.New(Want)
+
 // ErrNoRouter: no host answers on the socket (no socket, or one left by a host that is gone).
 var ErrNoRouter = errors.New("no router answers on the control socket")
 
@@ -51,8 +64,9 @@ type listener struct {
 }
 
 // Listen listens on path (control.ts listenControl): a socket left by a host that is gone is replaced; one
-// that answers is another host's, and this one refuses to start on it.
-func Listen(path string, h Handler) (io.Closer, error) {
+// that answers is another host's, and this one refuses to start on it. more: the owner's other ops (nil: none —
+// every op but `message` refused with Node's text, as control.ts).
+func Listen(path string, h Handler, more Ops) (io.Closer, error) {
 	if _, err := os.Lstat(path); err == nil {
 		if answers(path) {
 			return nil, errors.New(path + ": another router answers on it")
@@ -75,7 +89,7 @@ func Listen(path string, h Handler) (io.Closer, error) {
 				return
 			}
 			l.wg.Add(1)
-			go func() { defer l.wg.Done(); serveOne(c, h) }()
+			go func() { defer l.wg.Done(); serveOne(c, h, more) }()
 		}
 	}()
 	return l, nil
@@ -106,7 +120,7 @@ func reply(c net.Conn, v door.Obj) {
 
 func failure(text string) door.Obj { return door.Obj{{K: "ok", V: false}, {K: "error", V: text}} }
 
-func serveOne(c net.Conn, h Handler) {
+func serveOne(c net.Conn, h Handler, more Ops) {
 	defer c.Close()
 	var buf []byte
 	units, scanned := 0, 0 // the UTF-16 length of buf[:scanned] as decoded text
@@ -116,7 +130,11 @@ func serveOne(c net.Conn, h Handler) {
 		if n > 0 {
 			buf = append(buf, chunk[:n]...)
 			if nl := bytes.IndexByte(buf, '\n'); nl >= 0 {
-				handle, request, problem := requestOf(buf[:nl])
+				handle, request, other, problem := requestOf(buf[:nl], more != nil)
+				if other != nil {
+					reply(c, answerOf(more(other["op"].(string), other)))
+					return
+				}
 				if problem != "" {
 					reply(c, failure(problem))
 					return
@@ -151,34 +169,56 @@ func serveOne(c net.Conn, h Handler) {
 	}
 }
 
-// requestOf: a request line, checked (control.ts requestOf), with Node's refusal texts.
-func requestOf(line []byte) (handle string, request []byte, problem string) {
+// answerOf: an Ops answer as its line.
+func answerOf(v any, err error) door.Obj {
+	if err != nil {
+		return failure(err.Error())
+	}
+	a := door.Obj{{K: "ok", V: true}}
+	switch x := v.(type) {
+	case nil:
+	case door.Obj:
+		a = append(a, x...)
+	default:
+		a = append(a, door.KV{K: "result", V: x})
+	}
+	return a
+}
+
+// requestOf: a request line, checked (control.ts requestOf), with Node's refusal texts. withOps: a line naming
+// another op (a string) is returned whole as other, for the owner's Ops.
+func requestOf(line []byte, withOps bool) (handle string, request []byte, other map[string]any, problem string) {
 	text := wallet.DecodeLossy(line)
 	if len(line) >= 3 && line[0] == 0xEF && line[1] == 0xBB && line[2] == 0xBF {
-		return "", nil, "not JSON" // the text keeps its BOM: JSON.parse refuses it
+		return "", nil, nil, "not JSON" // the text keeps its BOM: JSON.parse refuses it
 	}
 	d := json.NewDecoder(strings.NewReader(text))
 	d.UseNumber()
 	var v any
 	if err := d.Decode(&v); err != nil {
-		return "", nil, "not JSON"
+		return "", nil, nil, "not JSON"
 	}
 	if _, err := d.Token(); err != io.EOF {
-		return "", nil, "not JSON"
+		return "", nil, nil, "not JSON"
 	}
 	o, ok := v.(map[string]any)
+	if ok && withOps {
+		if op, isText := o["op"].(string); isText && op != "message" {
+			return "", nil, o, ""
+		}
+	}
 	if !ok || o["op"] != "message" {
-		return "", nil, `want {op: "message", handle, request}`
+		return "", nil, nil, Want
 	}
 	h, ok := o["handle"].(string)
 	if !ok || h == "" {
-		return "", nil, "a message names its instance (handle)"
+		return "", nil, nil, "a message names its instance (handle)"
 	}
 	r, ok := o["request"].(string)
 	if !ok {
-		return "", nil, "a message carries `request`: a signed request record's dag-cbor, base64"
+		return "", nil, nil, "a message carries `request`: a signed request record's dag-cbor, base64"
 	}
-	return h, js.Base64(r), ""
+	return h, js.Base64(r), nil, ""
 }
 
 // Request sends one request to the host on path (control.ts controlRequest): ErrNoRouter when no host
