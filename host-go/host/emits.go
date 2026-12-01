@@ -17,7 +17,7 @@ var topicEvents = map[string]bool{"subscribe": true, "unsubscribe": true, "beaco
 
 // deliver is Emits.deliver (providers.ts:52-69): every fact with its place to the event streams and the
 // host's own followers (the holder map, the announcement number); a broadcast event to the
-// broadcaster (none: a line); a membership event to the libp2p node (GH8's; none here: a line).
+// broadcaster (none: a line); a membership event to the libp2p node's wiring (topicEvent; no libp2p: a line).
 func (h *Host) deliver(handle string, out map[string]any) {
 	if h.emitsStopped.Load() || out == nil {
 		return
@@ -51,7 +51,11 @@ func (h *Host) deliver(handle string, out map[string]any) {
 		return
 	}
 	if topicEvents[address] && m["kind"] == "event" && m["event"] == address {
-		h.say(handle, address+": this host has no libp2p node: ignored")
+		if h.o.P2P == nil {
+			h.say(handle, address+": this host has no libp2p node: ignored")
+			return
+		}
+		h.topicEvent(handle, m)
 	}
 }
 

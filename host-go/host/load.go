@@ -77,12 +77,24 @@ func (h *Host) load(handle string) (*Loaded, error) {
 		_ = h.stopMachine(handle, m)
 		return nil, err
 	}
-	l := &Loaded{Row: row, Identity: identity, Wallet: w, Machine: m, Genesis: g}
+	// #119/#126/#138: the apps' subscriptions, beacons and liveness, read from the log (a libp2p host only).
+	subs, beacons, live := h.foldMembership(handle)
+	l := &Loaded{Row: row, Identity: identity, Wallet: w, Machine: m, Genesis: g, subs: subs, beacons: beacons, live: live}
+	// Its node (its apps' membership). An admission the load's own steps announced found no node yet: the
+	// catch-up, after the node, publishes it.
 	h.syncDispatch(l, true)
 	h.catchUpAnnouncements(l)
 	h.mu.Lock()
 	h.loaded.set(handle, l)
 	h.mu.Unlock()
+	// The settled sync design: the peers each overlay topic's beats came from (host.db), asked at once.
+	if h.o.Sync != nil {
+		go func() {
+			if err := h.askKnownPeers(l); err != nil {
+				h.say(handle, "sync: the known peers not asked: "+err.Error())
+			}
+		}()
+	}
 	h.say("router", fmt.Sprintf("hydrated %s (%s)", handle, short(identity)))
 	return l, nil
 }
@@ -263,8 +275,8 @@ func chainRecord(tip machine.ChainTip) map[string]any {
 
 // syncDispatch (router.ts:1392-1408): the route table read; when it moved since it was last followed
 // (or `first`), the rows kept and — not `first`: the load sent it — an app taking the event `chain`
-// installed into the running instance gets the chain pointer event now. A failure is a line. The
-// libp2p node's declaration is GH8's.
+// installed into the running instance gets the chain pointer event now; with a libp2p host, an uninstalled
+// app's beacons and liveness stop and the node is declared again (followRows). A failure is a line.
 func (h *Host) syncDispatch(l *Loaded, first bool) {
 	if gone(l.Machine) {
 		return
@@ -295,6 +307,7 @@ func (h *Host) syncDispatch(l *Loaded, first bool) {
 			}
 		})
 	}
+	h.followRows(l, first)
 }
 
 // settle (router.ts:1379-1383): the machine busy until it has processed what was committed (its

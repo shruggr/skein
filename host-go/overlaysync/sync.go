@@ -40,6 +40,7 @@ import (
 	"sync"
 
 	"github.com/shruggr/skein/host-go/cbor"
+	"github.com/shruggr/skein/host-go/membership"
 )
 
 // JUDGED: F1 — the overlay's sync row refuses a delivery it judged already (409): taken.
@@ -47,15 +48,9 @@ const JUDGED = "ERR_JUDGED"
 
 const live = "-live"
 
-// Beat: a beat kept from a peer on a liveness topic — I.14's membership.Beat, copied here until GH8's
-// `membership` is merged (then this becomes `type Beat = membership.Beat`).
-type Beat struct {
-	Body      []byte
-	At        int64
-	Sender    []byte
-	Signature []byte
-	From      string
-}
+// Beat: a beat kept from a peer on a liveness topic — I.14's membership.Beat (build-GH8 request: the copy GH9
+// carried until `membership` merged is now the alias, so *Sync meets host.Sync as written).
+type Beat = membership.Beat
 
 // Getter: an instance's set, read only (store.Set has it).
 type Getter interface {

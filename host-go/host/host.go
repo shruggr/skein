@@ -15,6 +15,7 @@ import (
 	"github.com/shruggr/skein/host-go/hostdb"
 	"github.com/shruggr/skein/host-go/kernel"
 	"github.com/shruggr/skein/host-go/machine"
+	"github.com/shruggr/skein/host-go/membership"
 	"github.com/shruggr/skein/host-go/store"
 	"github.com/shruggr/skein/host-go/wallet"
 )
@@ -40,6 +41,8 @@ type Host struct {
 	owed         *ordered[*hostdb.Charge]            // the fuel not yet written: instance\0caller\0op
 	announceTail map[string]chan struct{}            // each instance's announcement chain
 	announceHeld map[string]bool
+	announced    *ordered[struct{}] // "<handle> <txid> <topic>" published in this run (router.ts `announced`, at most 100 000)
+	memberTail   map[string]chan struct{} // each instance's membership events, applied in order (p2p.go topicEvent)
 	stopped      bool
 
 	statusOnce   sync.Once
@@ -71,6 +74,9 @@ type Loaded struct {
 	dispatchTip string
 	rows        []map[string]any
 	hasRows     bool
+	subs        []membership.Subscription // its apps' membership (router.ts Loaded subs/beacons/live): folded at load, then followed
+	beacons     []membership.Beacon
+	live        []membership.Live
 }
 
 type loadCall struct {
@@ -118,7 +124,7 @@ func New(o Options) (*Host, error) {
 		loaded: newOrdered[*Loaded](), loading: map[string]*loadCall{}, views: map[string]*view{},
 		sentChain: map[string]string{}, unpublished: map[string]bool{}, queues: map[string]chan struct{}{},
 		early: map[string]*ordered[map[string]any]{}, holding: newOrdered[*ordered[struct{}]](),
-		owed: newOrdered[*hostdb.Charge](), announceTail: map[string]chan struct{}{}, announceHeld: map[string]bool{},
+		owed: newOrdered[*hostdb.Charge](), announceTail: map[string]chan struct{}{}, announceHeld: map[string]bool{}, announced: newOrdered[struct{}](), memberTail: map[string]chan struct{}{},
 		recent: newOrdered[*headersCall](), stopping: make(chan struct{}), quit: make(chan struct{}),
 	}
 	set, err := o.Store.Set(store.ChainSet, false)

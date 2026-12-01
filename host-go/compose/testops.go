@@ -50,6 +50,11 @@ var testOps = map[string]testOp{
 		if err := h.Host.Settled(ctx); err != nil {
 			return nil, err
 		}
+		if h.Sync != nil {
+			if err := h.Sync.Idle(ctx); err != nil {
+				return nil, err
+			}
+		}
 		if h.Broadcast != nil {
 			return nil, h.Broadcast.Idle(ctx)
 		}

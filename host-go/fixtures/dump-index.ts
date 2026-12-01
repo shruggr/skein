@@ -3,7 +3,11 @@
 // per set that has committed a state (its `state` pointer), as the TypeScript reader reads it
 // (src/host/stores.ts openSqliteSetStore over src/runtime/index-store.ts):
 //
-//   { <set>: { tip, log: [{n, cid}], heads: {name: cid}, events: [{name, place: "s.i.thread", record}] } }
+//   { <set>: { tip, log: [{n, cid}], heads: {name: cid}, events: [{name, place: "s.i.thread", record}],
+//              threads: [origin], history: {<origin>: [origin, update…]} } }
+//
+// `threads` is `edges.query({kind: "thread"})` in its order, `history` each one's `chains.history` (GHW, R-index:
+// what p2p.ts emittedEvents reads).
 //
 // CIDs as strings; sets in name order. `--out <name>` writes that file name instead of index.json
 // (the Go tests read a Go-written home back through this script).
@@ -18,7 +22,7 @@ import { DatabaseSync } from "node:sqlite";
 import { openSqliteSetStore } from "../../src/host/stores.ts";
 import { fmt } from "../../src/runtime/cid.ts";
 
-type SetIndex = { tip: string | null; log: Array<{ n: number; cid: string }>; heads: Record<string, string>; events: Array<{ name: string; place: string; record: string }> };
+type SetIndex = { tip: string | null; log: Array<{ n: number; cid: string }>; heads: Record<string, string>; events: Array<{ name: string; place: string; record: string }>; threads: string[]; history: Record<string, string[]> };
 
 async function dumpSet(db: string, set: string): Promise<SetIndex> {
   const s = openSqliteSetStore(db, set);
@@ -29,7 +33,15 @@ async function dumpSet(db: string, set: string): Promise<SetIndex> {
     const heads: SetIndex["heads"] = {};
     for (const h of s.heads()) heads[h.name] = fmt(h.root);
     const events = s.events({ name: "", prefix: true }).map((r) => ({ name: r.name, place: `${r.place.s}.${r.place.i}.${fmt(r.place.thread)}`, record: fmt(r.record) }));
-    return { tip: st.log ? fmt(st.log) : null, log, heads, events };
+    const threads: string[] = [];
+    const history: SetIndex["history"] = {};
+    for await (const o of s.edges.query({ kind: "thread" })) {
+      threads.push(fmt(o));
+      const h: string[] = [];
+      for await (const c of s.chains.history(o)) h.push(fmt(c));
+      history[fmt(o)] = h;
+    }
+    return { tip: st.log ? fmt(st.log) : null, log, heads, events, threads, history };
   } finally { await s.close(); }
 }
 

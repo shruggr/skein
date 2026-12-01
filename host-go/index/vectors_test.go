@@ -124,7 +124,24 @@ func dump(s store.Set) (any, error) {
 	for _, e := range evs {
 		evv = append(evv, map[string]any{"name": e.Name, "place": fmt.Sprintf("%d.%d.%s", e.Place.S, e.Place.I, str(e.Place.Thread)), "record": str(e.Record)})
 	}
-	return normal(map[string]any{"tip": tipv, "log": logv, "heads": headsv, "events": evv}), nil
+	threads, err := r.Threads()
+	if err != nil {
+		return nil, err
+	}
+	thv, hv := []any{}, map[string]any{}
+	for _, o := range threads {
+		thv = append(thv, str(o))
+		hist, err := r.History(o)
+		if err != nil {
+			return nil, err
+		}
+		l := []any{}
+		for _, c := range hist {
+			l = append(l, str(c))
+		}
+		hv[str(o)] = l
+	}
+	return normal(map[string]any{"tip": tipv, "log": logv, "heads": headsv, "events": evv, "threads": thv, "history": hv}), nil
 }
 
 // normal: through JSON, so numbers and maps compare as the file's do.

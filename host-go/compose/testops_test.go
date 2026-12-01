@@ -66,6 +66,9 @@ func open(t *testing.T, vars map[string]string, more func(*Config)) *Host {
 	vars["SKEIN_ROUTER_BIND"] = "127.0.0.1"
 	vars["SKEIN_ARC_URL"] = "off"
 	vars["SKEIN_NETWORK"] = "regtest"
+	if _, ok := vars["SKEIN_LIBP2P"]; !ok {
+		vars["SKEIN_LIBP2P"] = "off" // no node on any network unless a test asks (then loopback: gotogo_test.go)
+	}
 	c, _, err := FromVars(vars)
 	if err != nil {
 		t.Fatal(err)

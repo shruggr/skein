@@ -12,6 +12,7 @@ import (
 
 	"github.com/shruggr/skein/host-go/broadcast"
 	"github.com/shruggr/skein/host-go/keys"
+	"github.com/shruggr/skein/host-go/p2p"
 )
 
 // HostEnv is the settings file's name in $SKEIN_HOME (hostenv.ts HOST_ENV).
@@ -222,16 +223,23 @@ func FromVars(vars map[string]string) (c Config, notes []string, err error) {
 		notes = append(notes, "SKEIN_TEST_CONTROL="+strconv.Quote(tc)+" is not `on`: the test-only control ops are off")
 	}
 	// SKEIN_LIBP2P (Go host only; the Node host has no such setting — its `run` always makes a libp2p host):
-	// `off` gives this host no libp2p at all (Config.P2P nil, once p2p is wired: GHW); on (default) or unset:
-	// the SKEIN_LIBP2P_* settings. Anything else is refused.
+	// `off` gives this host no libp2p at all (Config.P2P nil: no node, no sync); on (default) or unset: the
+	// SKEIN_LIBP2P_* settings (p2p.FromVars, Node's names and refusal texts). Anything else is refused. Whether an
+	// INSTANCE gets a node is host.db's `libp2p` (on / off / unset), as on Node.
 	switch strings.ToLower(vars["SKEIN_LIBP2P"]) {
-	case "", "on", "off":
+	case "", "on":
+		pc, err := p2p.FromVars(vars, home)
+		if err != nil {
+			return c, nil, err
+		}
+		c.P2P = &pc
+	case "off":
 	default:
 		return c, nil, fmt.Errorf("SKEIN_LIBP2P is on (default) or off, not %q", vars["SKEIN_LIBP2P"])
 	}
 	for _, v := range []string{"SKEIN_TERANODE", "SKEIN_TERANODE_BOOTSTRAP", "SKEIN_HEADERS_HUB", "SKEIN_HOST_PORT", "SKEIN_KERNEL_BIN", "SKEIN_WORKERS"} {
 		if vars[v] != "" {
-			notes = append(notes, v+" is set: not in this Go host yet (no libp2p, so no embedded header source; no host page)")
+			notes = append(notes, v+" is set: not in this Go host yet (no embedded header source; no host page)")
 		}
 	}
 	return c, notes, nil

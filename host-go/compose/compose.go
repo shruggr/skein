@@ -9,9 +9,9 @@
 // event streams (`events`), the one HTTP handler (`front`) on the router's port and the control socket
 // (`control`) at $SKEIN_HOME/host.sock, and the chain services (milestone G2): the broadcaster (REMOTE: an
 // Arcade, `broadcast`) whose webhook is the front's /arc/callback through host.Callback, and the header source
-// (REMOTE: an SSE stream of raw headers, `headers`) feeding the host's one intake — what `skein-host run`
-// (src/host/cli.ts runHost) starts, minus what is not in this host yet: no libp2p (so no embedded header
-// source), no host page.
+// (REMOTE: an SSE stream of raw headers, `headers`) feeding the host's one intake; the libp2p host and the
+// overlay sync (package GHW, p2p.go) — what `skein-host run` (src/host/cli.ts runHost) starts, minus what is not
+// in this host yet: no embedded header source (Teranode), no host page.
 //
 // The two adapters GH6 named live here: the event streams' read (a row's record CIDs from host.Events, each
 // block from the instance's set, through events.Deliver) and the control socket's handler over
@@ -44,6 +44,8 @@ import (
 	"github.com/shruggr/skein/host-go/kernelwasm"
 	"github.com/shruggr/skein/host-go/keys"
 	"github.com/shruggr/skein/host-go/machine"
+	"github.com/shruggr/skein/host-go/overlaysync"
+	"github.com/shruggr/skein/host-go/p2p"
 	"github.com/shruggr/skein/host-go/store"
 )
 
@@ -80,6 +82,10 @@ type Config struct {
 
 	KernelCache string // wasmtime's compile cache: "" its default, "off" none, else a cache config file
 
+	// P2P: the libp2p host's settings (p2p.FromVars: SKEIN_LIBP2P_*); nil: no libp2p and no overlay sync
+	// (SKEIN_LIBP2P=off; Node's test Router with no peer keys). Node's `run` always has one.
+	P2P *p2p.Config
+
 	// The chain services (G2). Arc: the broadcaster's settings (broadcast.FromVars; nil: no broadcaster — a
 	// broadcast event dropped, /arc/callback 404); its Now, when nil, is Now in ms. HeadersURL: the REMOTE
 	// header source (SKEIN_HEADERS_URL; "" none): its history fill awaited at Serve, then its stream.
@@ -90,7 +96,7 @@ type Config struct {
 	Images        images.Resolver                                                    // nil: images.Named(the embedded default image, ImagesDir)
 	AppRead       front.AppRead                                                      // an application host's own reads (front.Options.AppRead); nil: none
 	TopicResolver func(name string, enabled func(handle string) bool) (string, bool) // a bare topic name → its instance (host.Options.TopicResolver); nil: none
-	Wrap          func(http.RoundTripper) http.RoundTripper                          // an observing transport for the host's outbound peer requests (p2p.Options.Wrap; wired with p2p, GHW); nil: none
+	Wrap          func(http.RoundTripper) http.RoundTripper                          // an observing transport for the host's outbound peer requests (p2p.Options.Wrap); nil: none
 	TestControl   bool                                                               // SKEIN_TEST_CONTROL=on: the test-only ops (I.19, testops.go) on host.sock
 	Ops           control.Ops                                                        // an application's own test ops beside the host's (only when TestControl)
 
@@ -111,6 +117,10 @@ type Host struct {
 
 	Broadcast broadcast.Broadcaster // nil: none
 	Headers   headers.Source        // nil: none
+	P2P       *p2p.Host             // the libp2p host (nil: Config.P2P nil — no libp2p)
+	Sync      *overlaysync.Sync     // the overlay sync over it (nil with no libp2p)
+
+	tap *tap // the test ops' recording transport (SKEIN_TEST_CONTROL=on with libp2p)
 
 	testLines *[]string // tests: the lines Log was given
 
@@ -189,6 +199,10 @@ func Open(c Config) (*Host, error) {
 		}
 		bc = h.Broadcast
 	}
+	pp, sy, err := h.openP2P(c)
+	if err != nil {
+		return nil, fmt.Errorf("libp2p: %w", err)
+	}
 	h.Host, err = host.New(host.Options{
 		DB: h.DB, Store: h.Store, Spec: c.Store, Kernel: h.Kernel, Keys: c.Keys,
 		Images:  resolver,
@@ -199,6 +213,8 @@ func Open(c Config) (*Host, error) {
 		Followers:     h.Streams,
 		Broadcast:     bc,
 		TopicResolver: c.TopicResolver,
+		P2P:           pp,
+		Sync:          sy,
 	})
 	if err != nil {
 		return nil, err
@@ -206,7 +222,19 @@ func Open(c Config) (*Host, error) {
 	if c.HeadersURL != "" {
 		h.Headers = headers.Remote(headers.RemoteConfig{URL: c.HeadersURL, Log: func(l string) { h.say("router", l) }}, h.Host)
 	}
-	h.Front = front.New(h.Host, front.Options{Events: h.Streams, Rand: c.Rand, AppRead: c.AppRead})
+	fo := front.Options{Events: h.Streams, Rand: c.Rand, AppRead: c.AppRead}
+	if h.P2P != nil {
+		// GET /<app>/.live/<topic>: the liveness beats the host keeps (router.ts liveRead).
+		fo.Live = func(handle, app, topic string) ([]front.Beat, bool) {
+			bs, ok := h.P2P.LiveRead(handle, app, topic)
+			out := make([]front.Beat, len(bs))
+			for i, b := range bs {
+				out[i] = front.Beat{Sender: b.SenderHex(), At: b.At, Body: b.Body, From: b.From}
+			}
+			return out, ok
+		}
+	}
+	h.Front = front.New(h.Host, fo)
 	ok = true
 	return h, nil
 }
@@ -269,11 +297,17 @@ func (h *Host) say(source, line string) {
 func (h *Host) Close() error {
 	h.once.Do(func() {
 		var errs []error
+		if h.Sync != nil {
+			h.Sync.Stop()
+		}
 		if h.Broadcast != nil {
 			errs = append(errs, h.Broadcast.Stop())
 		}
 		if h.Headers != nil {
 			errs = append(errs, h.Headers.Stop())
+		}
+		if h.P2P != nil {
+			errs = append(errs, h.P2P.Stop()) // every node, its streams and requests ("the node stopped")
 		}
 		if h.Host != nil {
 			errs = append(errs, h.Host.Close())

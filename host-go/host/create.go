@@ -313,7 +313,7 @@ func (h *Host) StartInstance(handle string, topics []string) (string, error) {
 }
 
 // StopInstance is the host's own action (router.ts:1364-1373): the row disabled (unpublished), its
-// machine stopped, its event streams closed. (Off its libp2p node: GH8's.)
+// machine stopped, off its libp2p node (its beacons stop beating), its event streams closed.
 func (h *Host) StopInstance(handle string) error {
 	if _, ok := h.Row(handle); !ok {
 		return fmt.Errorf("no instance %s", handle)
@@ -329,6 +329,9 @@ func (h *Host) StopInstance(handle string) error {
 	h.mu.Unlock()
 	if ok {
 		_ = h.stopMachine(handle, l.Machine)
+	}
+	if h.o.P2P != nil {
+		_ = h.o.P2P.Declare(handle, nil) // off its libp2p node: its beacons stop beating
 	}
 	if h.o.Followers != nil {
 		h.o.Followers.Drop(handle)

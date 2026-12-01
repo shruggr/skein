@@ -217,22 +217,19 @@ func (h *Host) followFact(handle string, rec map[string]any, place Place) {
 // ------------------------------------------------------------------ the announcement number (STATUS 4 Q2)
 //
 // Per instance, the place of the last overlay admission whose gossip `admit` the host is done with
-// (host.db `announced`). With no libp2p (GH5: P2P is GH8's), an admission counts as done once it is
-// followed — the planner's ruling on Q1.2 (router.ts:1051-1054) — so the number moves past it, unless
-// the instance is held (from the top of its load until the load's catch-up has run).
-
-type steak struct {
-	topic string
-}
+// (host.db `announced`): published on every topic of it (p2p.go announceSteaks), or — with no libp2p, or no
+// node for the instance — counted done once it is followed (the planner's ruling on Q1.2, router.ts:1051-1054),
+// so the number moves past it, unless the instance is held (from the top of its load until the load's
+// catch-up has run; from a failed publish until the next load's catch-up).
 
 // announceAdmitted (router.ts:1020-1028).
 func (h *Host) announceAdmitted(handle, txid string, topics any, place Place) {
-	steaks, ok := h.steaksOf(handle, txid, topics)
+	steaks, ok := h.steaksOf(handle, txid, topics, jsKeys)
 	if !ok {
 		return
 	}
 	h.onAnnounceChain(handle, func() error {
-		if !h.announceSteaks(handle, txid, steaks) {
+		if !h.announceSteaks(handle, txid, steaks, h.o.P2P) {
 			h.mu.Lock()
 			h.announceHeld[handle] = true
 			h.mu.Unlock()
@@ -249,20 +246,20 @@ func (h *Host) announceAdmitted(handle, txid string, topics any, place Place) {
 }
 
 // steaksOf (router.ts:1031-1042): a fact's `topics` → the topics to announce (a malformed one dropped
-// with a line); false: no `topics`.
-func (h *Host) steaksOf(handle, txid string, topics any) ([]steak, bool) {
+// with a line), in the order keys lists them (the record as the caller read it); false: no `topics`.
+func (h *Host) steaksOf(handle, txid string, topics any, keys func(map[string]any) []string) ([]steak, bool) {
 	t, ok := topics.(map[string]any)
 	if !ok || t == nil {
 		return nil, false
 	}
 	out := []steak{}
-	for _, topic := range jsKeys(t) {
+	for _, topic := range keys(t) {
 		e, _ := t[topic].(map[string]any)
 		if topic == "" || e == nil || !nums(e["outputsToAdmit"]) || !nums(e["coinsToRetain"]) {
 			h.say(handle, fmt.Sprintf("gossip: %s admitted on %s: not {outputsToAdmit, coinsToRetain}: not announced", jsSlice8(txid), topic))
 			continue
 		}
-		out = append(out, steak{topic: topic})
+		out = append(out, steak{topic: topic, outputs: int64s(e["outputsToAdmit"]), coins: int64s(e["coinsToRetain"])})
 	}
 	return out, true
 }
@@ -293,15 +290,9 @@ func nums(v any) bool {
 	return true
 }
 
-// announceSteaks (router.ts:1051-1071): with no libp2p (GH8's), every fact counts as done.
-func (h *Host) announceSteaks(handle, txid string, _ []steak) bool {
-	h.say(handle, fmt.Sprintf("gossip: %s admitted: this host runs no libp2p: not announced", jsSlice8(txid)))
-	return true
-}
-
 // onAnnounceChain (router.ts:1074-1083): f after what is on the instance's announcement chain; Settled
 // waits for it; its failure is a line.
-func (h *Host) onAnnounceChain(handle string, f func() error) {
+func (h *Host) onAnnounceChain(handle string, f func() error) <-chan struct{} {
 	h.mu.Lock()
 	prev := h.announceTail[handle]
 	mine := make(chan struct{})
@@ -321,6 +312,7 @@ func (h *Host) onAnnounceChain(handle string, f func() error) {
 		}
 		h.mu.Unlock()
 	})
+	return mine
 }
 
 // announceAdvance (router.ts:1086-1092): the number to place, forward only.
@@ -336,18 +328,6 @@ func (h *Host) announceAdvance(handle string, place Place) error {
 	}
 	_, err := h.o.DB.SetAnnounced(handle, idOf(place))
 	return err
-}
-
-// catchUpAnnouncements (router.ts:1104-1134): on the instance's announcement chain after its load;
-// with no node (no libp2p: GH5) nothing is read or published, and the instance is no longer held.
-func (h *Host) catchUpAnnouncements(l *Loaded) {
-	handle := l.Row.Handle
-	h.onAnnounceChain(handle, func() error {
-		h.mu.Lock()
-		delete(h.announceHeld, handle)
-		h.mu.Unlock()
-		return nil
-	})
 }
 
 // placeOf / idOf: events.ts — an event's id `<s>.<i>.<thread>`.

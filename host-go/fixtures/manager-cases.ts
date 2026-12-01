@@ -32,6 +32,8 @@ import { Signer } from "../../src/host/signer.ts";
 import { mineHeader, REGTEST_GENESIS } from "../../src/host/fake-teranode.ts";
 import { txCid } from "../../src/host/feeds.ts";
 import { msStamp } from "../../src/runtime/syscalls.ts";
+import { peerIdFromString } from "@libp2p/peer-id";
+import { admitBody } from "../../src/host/sync.ts";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const REPO = resolve(HERE, "../..");
@@ -67,8 +69,56 @@ interface Config {
   key: { mode: "master" | "one"; hex: string };
   network?: string; defaults?: Record<string, string>; origin?: string; instanceOrigin?: string; port?: number;
   rootInstance?: string; fuelPerStep?: string;
+  /** GHW: the router's libp2p host and its overlay sync replaced by stand-ins recording every call (StandIn). */
+  p2p?: boolean;
 }
-interface Step { op: string; args: Record<string, Json>; result: Json; rows: Json; lines: string[] }
+interface Step { op: string; args: Record<string, Json>; result: Json; rows: Json; lines: string[]; calls?: Json[] }
+
+/**
+ * GHW's stand-ins (case `p2p`): the router's P2PHost and OverlaySync replaced, as first-cut.test.ts:179 stands in
+ * `router.p2p`, each call recorded with its bytes. The Go case (host/cases_test.go) records the same from its
+ * Options.P2P and Options.Sync. A handle has a node from a declare with a config until a declare without one;
+ * a publish on a topic set to fail fails once; a connect to a peer named "gone…" fails.
+ */
+class StandIn {
+  readonly calls: Json[];
+  readonly fail: Set<string>;
+  private nodes = new Set<string>();
+  constructor(calls: Json[], fail: Set<string>) { this.calls = calls; this.fail = fail; }
+  async declare(handle: string, c?: { topics: string[] }): Promise<void> {
+    this.calls.push({ call: "declare", handle, config: c ? { topics: [...c.topics] } : null });
+    if (c) this.nodes.add(handle); else this.nodes.delete(handle);
+  }
+  beacons(handle: string, bs: Array<{ app: string; topic: string; every: number; body: Uint8Array }>): void {
+    this.calls.push({ call: "beacons", handle, beacons: bs.map((b) => ({ app: b.app, topic: b.topic, every: b.every, body: hex(b.body) })) });
+  }
+  liveness(handle: string, ls: Array<{ app: string; topic: string; window: number }>): void {
+    this.calls.push({ call: "liveness", handle, live: ls.map((x) => ({ app: x.app, topic: x.topic, window: x.window })) });
+  }
+  async publish(handle: string, topic: string, body: Uint8Array): Promise<{ seqno: Uint8Array; recipients: number }> {
+    this.calls.push({ call: "publish", handle, topic, body: hex(body) });
+    if (this.fail.delete(topic)) throw new Error("the stand-in refuses this publish");
+    return { seqno: new Uint8Array(8), recipients: 2 };
+  }
+  node(handle: string): object | undefined { return this.nodes.has(handle) ? {} : undefined; }
+  peerId(handle: string): string { return `self-${handle}`; }
+  async connect(handle: string, peer: string, addrs: string[] = []): Promise<void> {
+    this.calls.push({ call: "connect", handle, peer, addrs: [...addrs] });
+    if (peer.startsWith("gone")) throw new Error("the stand-in cannot reach it");
+  }
+  async peerAddrs(_handle: string, peer: string): Promise<string[]> { return [`/ip4/127.0.0.1/tcp/4001/p2p/${peer}`]; }
+  async stop(): Promise<void> {}
+}
+class SyncStandIn {
+  readonly calls: Json[];
+  constructor(calls: Json[]) { this.calls = calls; }
+  admit(handle: string, app: string, topic: string, txid: string, from: string): void { this.calls.push({ call: "admit", handle, app, topic, txid, from }); }
+  beat(handle: string, topic: string, b: { sender: string; at: number; body: Uint8Array; from: string }): void {
+    this.calls.push({ call: "beat", handle, topic, sender: b.sender, at: b.at, body: hex(b.body), from: b.from });
+  }
+  reconnect(handle: string, app: string, topic: string, peer: string): void { this.calls.push({ call: "reconnect", handle, app, topic, peer }); }
+  stop(): void {}
+}
 
 /** One case: a router over a home of its own, its steps recorded. */
 class Case {
@@ -76,6 +126,8 @@ class Case {
   router!: Router; db!: HostDb; signer!: Signer;
   ms = T0;
   private lines: string[] = [];
+  private calls: Json[] = [];
+  private fail = new Set<string>();
   private pending = new Map<string, Promise<unknown>>();
   readonly name: string; readonly config: Config;
   constructor(name: string, config: Config) {
@@ -100,7 +152,7 @@ class Case {
   private makeRouter(): Router {
     const c = this.config;
     const signer = this.signer;
-    return new Router({
+    const router = new Router({
       db: this.db, walletFor: (row) => signer.wallet(row.handle), providerKeyFor: (n) => signer.providerKey(n),
       ...(signer.shared ? { claimer: signer.wallet("") } : {}),
       home: this.home, sqliteStore: join(this.home, "store.sqlite"), imagesDir: join(this.dir, "images"),
@@ -108,8 +160,15 @@ class Case {
       ...(c.network ? { network: c.network } : {}), ...(c.defaults ? { genesis: { defaults: c.defaults } } : {}),
       ...(c.origin ? { origin: c.origin } : {}), ...(c.instanceOrigin ? { instanceOrigin: c.instanceOrigin } : {}),
       port: c.port ?? 8100, ...(c.rootInstance ? { rootInstance: c.rootInstance } : {}), ...(c.fuelPerStep ? { fuelPerStep: c.fuelPerStep } : {}),
+      ...(c.p2p ? { peerKeyFor: (h: string) => signer.peerKey(h), hostPeerKey: signer.hostPeerKey() } : {}),
       log: (s, l) => { this.lines.push(`[${s}] ${l}`); if (process.env.VERBOSE) console.log(`  [${s}] ${l}`); },
     });
+    if (c.p2p) {
+      const r = router as unknown as { p2p: unknown; sync: unknown };
+      r.p2p = new StandIn(this.calls, this.fail);
+      r.sync = new SyncStandIn(this.calls);
+    }
+    return router;
   }
 
   /** The router stopped and a new one made over the same home and host.db, then started. */
@@ -128,11 +187,12 @@ class Case {
   /** One step: the call, its result (or its error), then settled; host.db's rows and the lines since. */
   async step(op: string, args: Record<string, Json>, f: () => Promise<Json>): Promise<Json> {
     this.lines = [];
+    this.calls.length = 0;
     let result: Json;
     try { result = await f(); } catch (e) { result = errorOf(e); }
     await this.router.settled();
     result = JSON.parse(this.norm(JSON.stringify(result))) as Json;
-    this.steps.push({ op, args, result, rows: this.rows(), lines: this.lines.map((l) => this.norm(l)) });
+    this.steps.push({ op, args, result, rows: this.rows(), lines: this.lines.map((l) => this.norm(l)), ...(this.config.p2p ? { calls: JSON.parse(this.norm(JSON.stringify(this.calls))) as Json[] } : {}) });
     return result;
   }
 
@@ -233,6 +293,35 @@ class Case {
       const o = await this.pending.get(id) as { kind: string; entry?: CID; answer?: { status: number; type?: string; body: Uint8Array } };
       return { kind: o.kind, entry: o.entry ? o.entry.toString() : null, answer: o.answer ? answerOf(o.answer) : null };
     });
+  }
+
+  // GHW (case p2p): the wiring's own entries, each the Node router's
+  failPublish(topic: string) { return this.step("failPublish", { topic }, async () => { this.fail.add(topic); return null; }); }
+  inbound(handle: string, topic: string, from: string, body: Uint8Array) {
+    return this.step("inbound", { handle, topic, from, body: hex(body) }, async () => {
+      const a = await this.router.p2pInbound(handle, { topic, from: peerIdFromString(from).toMultihash().bytes, seqno: new Uint8Array(8), signature: new Uint8Array(), body } as never);
+      return { verdict: a.verdict };
+    });
+  }
+  /** A beat kept from a peer: the router's own `beat` option of its P2PHost (router.ts:379). */
+  beat(handle: string, topic: string, from: string, sender: string, at: number, body: Uint8Array) {
+    return this.step("beat", { handle, topic, from, sender, at, body: hex(body) }, async () => {
+      (this.router.hostP2p as unknown as { o: { beat(h: string, t: string, b: unknown): void } }).o.beat(handle, topic, { sender, at, body, from });
+      return null;
+    });
+  }
+  signBeat(handle: string, data: Uint8Array) {
+    return this.step("signBeat", { handle, data: hex(data) }, async () => hex(await (this.router.hostP2p as unknown as { o: { sign(h: string, d: Uint8Array): Promise<Uint8Array> } }).o.sign(handle, data)));
+  }
+  overlayRead(handle: string, app: string, fn: string, query: Record<string, string>) {
+    return this.step("overlayRead", { handle, app, fn, query }, async () => await (this.router as unknown as { overlayRead(h: string, a: string, f: string, q: Record<string, string>): Promise<Json> }).overlayRead(handle, app, fn, query));
+  }
+  topicPeers(handle: string, topic: string) { return this.step("topicPeers", { handle, topic }, async () => this.db.topicPeers(handle, topic) as unknown as Json); }
+  seenPeer(handle: string, topic: string, peer: string, addrs: string[]) {
+    return this.step("seenPeer", { handle, topic, peer, addrs }, async () => { this.db.seenPeer(handle, topic, peer, addrs, this.ms); return null; });
+  }
+  announcedNull(handle: string) {
+    return this.step("announcedNull", { handle }, async () => { this.db.db.prepare("UPDATE instances SET announced = NULL WHERE handle = ?").run(handle); return null; });
   }
 
   /** The router stopped; its store and host.db kept beside case.json. */
@@ -560,5 +649,82 @@ if (existsSync(join(CHAIN_DIR, "bin/chain.wasm")) && existsSync(join(OVERLAY_DIR
   await c.events("ov", "", true);
   await c.close();
 } else console.log(`round: skipped (no chain app at ${CHAIN_DIR} or no overlay at ${OVERLAY_DIR})`);
+
+// ------------------------------------------------------------------ 7. GHW: the libp2p and sync wiring over stand-ins (case p2p)
+// The overlay's facts with a node: each admitted fact published once per topic, a failed publish holding the number;
+// the load's membership folds and declares by the host's setting (unset / on / off); the membership events
+// redeclaring; inbound gossip to the sync; a beat to the sync and host.db; the overlay's own reads; the catch-up
+// after a NULL number at a restart; the known peers asked at a load; a stop leaving the node.
+if (existsSync(join(CHAIN_DIR, "bin/chain.wasm")) && existsSync(join(OVERLAY_DIR, "bin/overlay.wasm"))) {
+  const c = new Case("p2p", { key: { mode: "master", hex: sha("gh5 master 6") }, network: "regtest", defaults: { walletNetwork: "regtest" }, p2p: true });
+  await c.open();
+  await c.image("ov", { apps: [CHAIN_DIR, OVERLAY_DIR] });
+  const internal = (d: string) => Buffer.from(d, "hex").reverse();
+  const TARGET = 0x7fffffn << BigInt(8 * (0x20 - 3));
+  const mine = (prev: Uint8Array, root: Uint8Array, time: number): Uint8Array => {
+    const h = Buffer.alloc(80);
+    h.writeInt32LE(1, 0); Buffer.from(prev).copy(h, 4); Buffer.from(root).copy(h, 36);
+    h.writeUInt32LE(time, 68); h.writeUInt32LE(0x207fffff, 72);
+    for (let nonce = 0; ; nonce++) { h.writeUInt32LE(nonce, 76); if (BigInt("0x" + Buffer.from(sha256d(h)).reverse().toString("hex")) <= TARGET) return new Uint8Array(h); }
+  };
+  const alice = new PrivateKey("4444", 16);
+  const lock = () => new P2PKH().lock(alice.toPublicKey().toHash());
+  const fund = new Transaction();
+  fund.addInput({ sourceTXID: "73".repeat(32), sourceOutputIndex: 0, unlockingScript: UnlockingScript.fromHex("51"), sequence: 0xffffffff });
+  for (let i = 0; i < 4; i++) fund.addOutput({ lockingScript: lock(), satoshis: 10_000 });
+  const headers: Uint8Array[] = [new Uint8Array(REGTEST_GENESIS)];
+  {
+    const cb = "11".repeat(32);
+    fund.merklePath = new MerklePath(1, [[{ offset: 0, hash: cb }, { offset: 1, hash: fund.id("hex"), txid: true }]]);
+    headers.push(mine(sha256d(headers[0]!), sha256d(Buffer.concat([internal(cb), internal(fund.id("hex"))])), 1_790_300_600));
+  }
+  const token = async (vout: number, n: number) => {
+    const tx = new Transaction();
+    tx.addInput({ sourceTransaction: fund, sourceOutputIndex: vout, unlockingScriptTemplate: new P2PKH().unlock(alice), sequence: 0xffffffff });
+    tx.addOutput({ lockingScript: Script.fromBinary([0x07, ...Buffer.from("tm_demo"), 0x75, ...lock().toBinary()]), satoshis: 9_000 + n });
+    await tx.sign();
+    return tx;
+  };
+  const peerA = "12D3KooWGzBfpL7HDQ5MuFgjSCLtpjrTK5Qe4B7WS7fyHHTLDsfh", peerB = "12D3KooWRBy97UB99e3J6hiPesre1MZeuNQvfan4gBziswrRJsNK";
+  await c.clock(T0);
+  await c.create("ov", owner, { image: "ov", owned: true });
+  await c.create("on1", owner, { owned: true, libp2p: true });
+  await c.create("off1", owner, { image: "ov", owned: true, libp2p: false });
+  await c.create("plain", owner, { owned: true });
+  await c.start();
+  await c.takeHeaders(headers, 0);
+  await c.clock(T0 + 1000);
+  const t1 = await token(0, 1);
+  await c.submitBeef("ov", "/overlay/submit", Uint8Array.from(t1.toBEEF()));
+  await c.events("ov", "overlay/topic/tx/", true);
+  await c.failPublish("tm_demo");
+  const t2 = await token(1, 2);
+  await c.submitBeef("ov", "/overlay/submit", Uint8Array.from(t2.toBEEF()));
+  const t3 = await token(2, 3);
+  await c.submitBeef("ov", "/overlay/submit", Uint8Array.from(t3.toBEEF()));
+  await c.submitBeef("off1", "/overlay/submit", Uint8Array.from(t1.toBEEF()));
+  await c.clock(T0 + 2000);
+  await c.inbound("ov", "tm_demo", peerA, admitBody("ab".repeat(32), "tm_demo", { outputsToAdmit: [0], coinsToRetain: [] }));
+  await c.inbound("ov", "tm_other", peerA, admitBody("ab".repeat(32), "tm_other", { outputsToAdmit: [0], coinsToRetain: [] }));
+  await c.inbound("ov", "tm_demo", peerA, new Uint8Array([1, 2, 3]));
+  await c.inbound("off1", "tm_demo", peerA, admitBody("ab".repeat(32), "tm_demo", { outputsToAdmit: [0], coinsToRetain: [] }));
+  await c.beat("ov", "tm_demo-live", peerA, "02" + "aa".repeat(32), T0 + 1500, new Uint8Array([9, 9]));
+  await c.beat("ov", "tm_none-live", peerB, "02" + "bb".repeat(32), T0 + 1500, new Uint8Array([8]));
+  await c.topicPeers("ov", "tm_demo");
+  await c.signBeat("ov", new TextEncoder().encode("a beat's preimage"));
+  await c.overlayRead("ov", "overlay", "anchors", { topic: "tm_demo", heights: "1,2" });
+  await c.overlayRead("ov", "overlay", "admitted", { topic: "tm_demo", fromHeight: "0", toHeight: "5" });
+  await c.overlayRead("ov", "overlay", "holds", { txid: t1.id("hex") });
+  await c.overlayRead("ov", "overlay", "nope", { topic: "a b&c" });
+  // a restart: the number NULL (never announced), a peer known and one gone: the catch-up publishes every admitted fact
+  await c.clock(T0 + 3000);
+  await c.seenPeer("ov", "tm_demo", "gone-peer", ["/ip4/127.0.0.1/tcp/9/p2p/gone-peer"]);
+  await c.announcedNull("ov");
+  await c.restart();
+  await c.clock(T0 + 4000);
+  await c.stopInstance("ov");
+  await c.stopInstance("on1");
+  await c.close();
+} else console.log(`p2p: skipped (no chain app at ${CHAIN_DIR} or no overlay at ${OVERLAY_DIR})`);
 
 void CID;

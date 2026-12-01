@@ -58,6 +58,7 @@ type caseFile struct {
 		Port           int               `json:"port"`
 		RootInstance   string            `json:"rootInstance"`
 		FuelPerStep    string            `json:"fuelPerStep"`
+		P2P            bool              `json:"p2p"`
 	} `json:"config"`
 	Steps []struct {
 		Op     string          `json:"op"`
@@ -65,6 +66,7 @@ type caseFile struct {
 		Result json.RawMessage `json:"result"`
 		Rows   json.RawMessage `json:"rows"`
 		Lines  []string        `json:"lines"`
+		Calls  json.RawMessage `json:"calls"`
 	} `json:"steps"`
 }
 
@@ -117,6 +119,7 @@ type run struct {
 	engine  store.Engine
 	db      *hostdb.DB
 	alias   string // a pebble spec, read as Node's SQLite spec
+	rec     *recorder // GHW (case p2p): the P2P and Sync stand-ins
 }
 
 type carried struct {
@@ -179,6 +182,10 @@ func runCase(t *testing.T, name, engine string) {
 			}
 		},
 	}
+	if cf.Config.P2P {
+		r.rec = &recorder{fail: map[string]bool{}}
+		r.o.P2P, r.o.Sync = r.rec.p2p(), r.rec
+	}
 	if r.h, err = New(r.o); err != nil {
 		t.Fatal(err)
 	}
@@ -187,11 +194,17 @@ func runCase(t *testing.T, name, engine string) {
 		r.mu.Lock()
 		r.lines = nil
 		r.mu.Unlock()
+		if r.rec != nil {
+			r.rec.take()
+		}
 		res := r.do(s.Op, s.Args)
 		if err := r.h.Settled(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		where := fmt.Sprintf("step %d %s %s", i, s.Op, argsText(s.Args))
+		if r.rec != nil {
+			r.sameCalls(where+": calls", r.rec.take(), s.Calls)
+		}
 		same(t, where+": result", r.norm(res), s.Result)
 		same(t, where+": rows", r.rows(), s.Rows)
 		r.mu.Lock()
@@ -376,6 +389,9 @@ func (r *run) do(op string, a map[string]any) any {
 			return errorOf(err)
 		}
 		var err error
+		if r.rec != nil {
+			r.o.P2P = r.rec.p2p() // Node: a new router, a new stand-in (no node yet), the same record
+		}
 		if r.h, err = New(r.o); err != nil {
 			t.Fatal(err)
 		}
@@ -557,6 +573,9 @@ func (r *run) do(op string, a map[string]any) any {
 			out["answer"] = answerOf(*c.o.Answer)
 		}
 		return out
+	}
+	if res, ok := r.doP2P(op, a); ok {
+		return res
 	}
 	t.Fatalf("op %s: not known here", op)
 	return nil
