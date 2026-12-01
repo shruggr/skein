@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/shruggr/skein/host-go/door"
 )
 
 // control.ts against Go (fixtures/control-vectors.ts → testdata/control/lines.json), and each side's client
@@ -96,7 +98,7 @@ func TestLines(t *testing.T) {
 	v := load(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "host.sock")
-	l, err := Listen(path, stub)
+	l, err := Listen(path, stub, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +119,7 @@ func TestLines(t *testing.T) {
 		t.Errorf("too long: %q", got)
 	}
 	// a second listener on a socket that answers
-	if _, err := Listen(path, stub); err == nil || strings.Replace(err.Error(), path, "<path>", 1) != v.Second {
+	if _, err := Listen(path, stub, nil); err == nil || strings.Replace(err.Error(), path, "<path>", 1) != v.Second {
 		t.Errorf("second listener: %v, Node %s", err, v.Second)
 	}
 	// Request against the Go server: the Node client's results
@@ -147,7 +149,7 @@ func TestLines(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal("no stale socket made")
 	}
-	if l2, err := Listen(path, stub); err != nil {
+	if l2, err := Listen(path, stub, nil); err != nil {
 		t.Errorf("a stale socket: %v (Node: %s)", err, v.Replaced)
 	} else {
 		l2.Close()
@@ -214,14 +216,14 @@ func TestAcross(t *testing.T) {
 		entry, status, body, err := Request(path, a.Handle, req, timeout)
 		checkAsk(t, "Go client, Node server", a.Handle, entry, status, body, err, a.Answer, path)
 	}
-	if _, err := Listen(path, stub); err == nil || strings.Replace(err.Error(), path, "<path>", 1) != v.Second {
+	if _, err := Listen(path, stub, nil); err == nil || strings.Replace(err.Error(), path, "<path>", 1) != v.Second {
 		t.Errorf("Go beside Node: %v", err)
 	}
 	stdin.Close()
 	srv.Wait()
 
 	path2 := filepath.Join(dir, "go.sock")
-	l, err := Listen(path2, stub)
+	l, err := Listen(path2, stub, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,6 +246,60 @@ func TestAcross(t *testing.T) {
 		wj, _ := json.Marshal(a.Answer)
 		if !bytes.Equal(gj, wj) {
 			t.Errorf("Node client, Go server %s: %s, want %s", a.Handle, gj, wj)
+		}
+	}
+}
+
+// R-control (plan-go-host-g3-g5.md I.17): with Ops that has no op of its own, every Node vector line is answered
+// byte for byte as with none; an owner's op is answered beside `message` (fields spread, a list under "result",
+// an error's text), and any line that is no object naming a string op still gets Node's text.
+func TestOps(t *testing.T) {
+	v := load(t)
+	path := filepath.Join(t.TempDir(), "host.sock")
+	none := func(op string, line map[string]any) (any, error) { return nil, ErrUnknownOp }
+	l, err := Listen(path, stub, none)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range v.Lines {
+		req, _ := hex.DecodeString(c.Request)
+		if got := send(t, path, req, c.Chunks); hex.EncodeToString(got) != c.Answer {
+			want, _ := hex.DecodeString(c.Answer)
+			t.Errorf("%s with Ops:\n Go   %q\n Node %q", c.Name, got, want)
+		}
+	}
+	l.Close()
+
+	l, err = Listen(path, stub, func(op string, line map[string]any) (any, error) {
+		switch op {
+		case "fields":
+			return door.Obj{{K: "a", V: 1}, {K: "b", V: line["x"]}}, nil
+		case "list":
+			return []string{"x", "y"}, nil
+		case "none":
+			return nil, nil
+		case "fails":
+			return nil, errors.New("it failed")
+		}
+		return nil, ErrUnknownOp
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	for line, want := range map[string]string{
+		`{"op":"fields","x":"y"}`: `{"ok":true,"a":1,"b":"y"}`,
+		`{"op":"list"}`:           `{"ok":true,"result":["x","y"]}`,
+		`{"op":"none"}`:           `{"ok":true}`,
+		`{"op":"fails"}`:          `{"ok":false,"error":"it failed"}`,
+		`{"op":"other"}`:          `{"ok":false,"error":"want {op: \"message\", handle, request}"}`,
+		`{"op":1}`:                `{"ok":false,"error":"want {op: \"message\", handle, request}"}`,
+		`["list"]`:                `{"ok":false,"error":"want {op: \"message\", handle, request}"}`,
+		`{"op":"message"}`:        `{"ok":false,"error":"a message names its instance (handle)"}`,
+		`not json`:                `{"ok":false,"error":"not JSON"}`,
+	} {
+		if got := string(send(t, path, []byte(line+"\n"), 1)); got != want+"\n" {
+			t.Errorf("%s: %q, want %q", line, got, want)
 		}
 	}
 }

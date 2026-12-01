@@ -364,6 +364,12 @@ func (d *DB) SetAnnounced(handle, place string) (bool, error) {
 	return changed(d.db.Exec("UPDATE instances SET announced = ? WHERE handle = ?", place, handle))
 }
 
+// ClearLibp2p: a row's libp2p setting back to the default rule (NULL) — Node's add with `libp2p: null`, which
+// Fields cannot say (nil there is "not given"); false: no such row.
+func (d *DB) ClearLibp2p(handle string) (bool, error) {
+	return changed(d.db.Exec("UPDATE instances SET libp2p = NULL WHERE handle = ?", handle))
+}
+
 // SetStatus: a row's status; false: no such row.
 func (d *DB) SetStatus(handle, status string) (bool, error) {
 	return changed(d.db.Exec("UPDATE instances SET status = ? WHERE handle = ?", status, handle))
