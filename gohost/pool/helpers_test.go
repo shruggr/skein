@@ -1,0 +1,435 @@
+package pool
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ipfs/go-cid"
+	mh "github.com/multiformats/go-multihash"
+
+	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/kernel"
+	"github.com/shruggr/skein/gohost/kernelwasm"
+	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/store/mem"
+	"github.com/shruggr/skein/gohost/store/pebble"
+)
+
+// The repository root (gohost/pool → ..).
+var root = filepath.Join("..", "..")
+
+// The secp256k1 generator, compressed: a valid identity key (as kernel.test.js).
+var identity, _ = hex.DecodeString("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+
+// One Engine per backend for the whole package.
+var (
+	enginesOnce sync.Once
+	engines     []*kernel.Engine
+	engineNames []string
+	enginesErr  error
+)
+
+func allEngines(t testing.TB) ([]*kernel.Engine, []string) {
+	enginesOnce.Do(func() {
+		for _, b := range enginetest.Backends() {
+			e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes())
+			if err != nil {
+				enginesErr = fmt.Errorf("%s: %w", b.Name, err)
+				return
+			}
+			engines = append(engines, e)
+			engineNames = append(engineNames, b.Name)
+		}
+	})
+	if enginesErr != nil {
+		t.Fatal(enginesErr)
+	}
+	return engines, engineNames
+}
+
+func eachEngine(t *testing.T, f func(t *testing.T, e *kernel.Engine)) {
+	es, names := allEngines(t)
+	for i, e := range es {
+		t.Run(names[i], func(t *testing.T) { f(t, e) })
+	}
+}
+
+// eachStore: the in-memory store and Pebble in a temp dir (node handle "node").
+func eachStore(t *testing.T, f func(t *testing.T, s store.Engine)) {
+	t.Run("mem", func(t *testing.T) { f(t, mem.New("node")) })
+	t.Run("pebble", func(t *testing.T) { f(t, pebbleStore(t)) })
+}
+
+func pebbleStore(t testing.TB) *pebble.Engine {
+	p, err := pebble.Open(t.TempDir(), pebble.Options{Node: "node"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	return p
+}
+
+// recorder: a sink that appends.
+type recorder struct {
+	mu  sync.Mutex
+	got map[string][]Notice
+}
+
+func (r *recorder) sink(h string, ns []Notice) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.got == nil {
+		r.got = map[string][]Notice{}
+	}
+	r.got[h] = append(r.got[h], ns...)
+}
+
+func (r *recorder) of(h, op string) []Notice {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []Notice
+	for _, n := range r.got[h] {
+		if op == "" || n.Op == op {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// newPool: a Pool closed at the end of the test; its sink a recorder.
+func newPool(t testing.TB, e *kernel.Engine, s store.Engine, c Config) (*Pool, *recorder) {
+	t.Helper()
+	rec := &recorder{}
+	c.Engine, c.Store = e, s
+	if c.Notices == nil {
+		c.Notices = rec.sink
+	}
+	p, err := New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	return p, rec
+}
+
+func readFile(t testing.TB, rel string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(root, rel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func rawCID(b []byte) cid.Cid {
+	h, _ := mh.Sum(b, mh.SHA2_256, -1)
+	return cid.NewCidV1(cid.Raw, h)
+}
+
+// ok: the frame answered ok; its value.
+func ok(t testing.TB) func(kernel.Reply, error) any {
+	return func(r kernel.Reply, err error) any {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Error != "" {
+			t.Fatalf("frame error %q (failed %+v)", r.Error, r.Failed)
+		}
+		v, err := r.Value()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+}
+
+func asMap(t testing.TB, v any) map[string]any {
+	t.Helper()
+	m, isMap := v.(map[string]any)
+	if !isMap {
+		t.Fatalf("not a map: %#v", v)
+	}
+	return m
+}
+
+// ------------------------------------------------------------------ the test instance
+
+// The rows every test instance has (kernel-zig/test/call/next.wasm as the app "next").
+var rows = []any{
+	map[string]any{"kind": "request", "path": "/kernel/head", "role": "root", "handler": "kernel.head"},
+	map[string]any{"kind": "request", "path": "/c", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "path": "/await", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.awaitname"},
+	map[string]any{"kind": "request", "path": "/state", "role": "anyone", "checks": []any{"next.main.chainstate"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "read", "path": "/r", "role": "anyone", "handler": "next.main.read"},
+}
+
+// progs: the program records' CIDs (the same in every instance: same content).
+type progs struct{ next, probe cid.Cid }
+
+// makeInstance: genesis of instance h through the pool (a Job), then its start (Recover).
+func makeInstance(t testing.TB, p *Pool, h string) progs {
+	t.Helper()
+	var ps progs
+	next := readFile(t, "kernel-zig/test/call/next.wasm")
+	probe := readFile(t, "kernel-zig/test/call/probe.wasm")
+	err := p.Job(context.Background(), h, func(w *Writer) error {
+		put := func(v any) cid.Cid { return ok(t)(w.Op("put", v)).(cid.Cid) }
+		program := func(name string, wasm []byte) cid.Cid {
+			ok(t)(w.Op("putblock", map[string]any{"cid": rawCID(wasm), "bytes": wasm}))
+			return put(map[string]any{"kind": "program", "name": name, "app": "next", "code": map[string]any{"wasm": rawCID(wasm)}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
+		}
+		ps.next = program("next", next)
+		ps.probe = program("probe", probe)
+		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": ps.next}})
+		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "domain": "example.com", "routes": rows,
+			"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": []any{"chain"}}})
+		ok(t)(w.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Recover(context.Background(), h); err != nil {
+		t.Fatal(err)
+	}
+	return ps
+}
+
+var clock atomic.Int64
+
+// request: a request arrival for path (unsigned; a time that moves forward).
+func request(path string, body []byte) map[string]any {
+	n := clock.Add(1)
+	return map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}},
+		"time": []any{int64(1764547200) + n/1000000, (n % 1000000) * 1000}}
+}
+
+// readyOf: a CHECK's READY (the raw value), or the test fails.
+func readyOf(t testing.TB, r kernel.Reply, err error) dagcbor.Raw {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs, ferr := dagcbor.Fields(r.OK)
+	if ferr != nil || fs["ready"] == nil {
+		t.Fatalf("no ready: %v %v %q", fs, ferr, r.Error)
+	}
+	return fs["ready"]
+}
+
+// check: CHECK on a view of h → READY.
+func check(t testing.TB, p *Pool, h, path string) dagcbor.Raw {
+	t.Helper()
+	var ready dagcbor.Raw
+	err := p.View(context.Background(), h, func(c *Call) error {
+		r, err := c.Check(request(path, []byte{}))
+		ready = readyOf(t, r, err)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ready
+}
+
+// commit: the front's flow — CHECK on a view, then COMMIT in a job.
+func commit(t testing.TB, p *Pool, h, path string) Committed {
+	t.Helper()
+	ready := check(t, p, h, path)
+	var out Committed
+	err := p.Job(context.Background(), h, func(w *Writer) error {
+		var err error
+		out, err = w.Commit(ready)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if committed(out) == nil {
+		t.Fatalf("not committed: %+v", out)
+	}
+	return out
+}
+
+func committed(c Committed) map[string]any {
+	v, err := c.Reply.Value()
+	if err != nil {
+		return nil
+	}
+	m, _ := v.(map[string]any)
+	x, _ := m["committed"].(map[string]any)
+	return x
+}
+
+// stateOf: {state, log, cursor} on a view of h.
+func stateOf(t testing.TB, p *Pool, h string) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := p.View(context.Background(), h, func(c *Call) error {
+		out = asMap(t, ok(t)(c.Op("state", nil)))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// logLen: the log tip's n + 1.
+func logLen(t testing.TB, p *Pool, h string) int64 {
+	t.Helper()
+	var n int64
+	if err := p.View(context.Background(), h, func(c *Call) error {
+		tip := ok(t)(c.Op("tip", nil)).(cid.Cid)
+		n = asMap(t, ok(t)(c.Op("get", tip)))["n"].(int64) + 1
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func eventually(t testing.TB, what string, f func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if f() {
+			return
+		}
+	}
+	t.Fatalf("never: %s", what)
+}
+
+// waiting: how many jobs wait in h's queue (-1: no queue).
+func (p *Pool) waiting(h string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	q := p.queues[h]
+	if q == nil {
+		return -1
+	}
+	return len(q.waiting)
+}
+
+// ------------------------------------------------------------------ a store that fails on demand
+
+// faulty wraps a store.Engine: hooks on a set's pointer-moving commits and on its reads.
+type faulty struct {
+	store.Engine
+	mu sync.Mutex
+	// onSave: called before a pointer-moving Commit of set; a non-nil error is that Commit's answer
+	// (nothing written).
+	onSave func(set string) error
+	// onGet: called before every Get of a store id of set.
+	onGet func(set string) error
+}
+
+func (f *faulty) hooks() (func(string) error, func(string) error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.onSave, f.onGet
+}
+
+func (f *faulty) set(save, get func(string) error) {
+	f.mu.Lock()
+	f.onSave, f.onGet = save, get
+	f.mu.Unlock()
+}
+
+func (f *faulty) Writer(set string) (store.Store, error) {
+	w, err := f.Engine.Writer(set)
+	if err != nil {
+		return nil, err
+	}
+	return &faultyStore{Store: w, f: f, set: set}, nil
+}
+
+func (f *faulty) View(set string) (store.View, error) {
+	v, err := f.Engine.View(set)
+	if err != nil {
+		return nil, err
+	}
+	return &faultyView{View: v, f: f, set: set}, nil
+}
+
+type faultyStore struct {
+	store.Store
+	f      *faulty
+	set    string
+	moving bool
+}
+
+func (s *faultyStore) Begin() error { s.moving = false; return s.Store.Begin() }
+
+func (s *faultyStore) SetPointer(name string, c, expected []byte) error {
+	s.moving = true
+	return s.Store.SetPointer(name, c, expected)
+}
+
+func (s *faultyStore) Commit() error {
+	if s.moving {
+		s.moving = false
+		if save, _ := s.f.hooks(); save != nil {
+			if err := save(s.set); err != nil {
+				s.Store.Rollback()
+				return err
+			}
+		}
+	}
+	return s.Store.Commit()
+}
+
+func (s *faultyStore) Get(c []byte) ([]byte, bool, error) {
+	if _, get := s.f.hooks(); get != nil {
+		if err := get(s.set); err != nil {
+			return nil, false, err
+		}
+	}
+	return s.Store.Get(c)
+}
+
+type faultyView struct {
+	store.View
+	f   *faulty
+	set string
+}
+
+func (v *faultyView) Get(c []byte) ([]byte, bool, error) {
+	if _, get := v.f.hooks(); get != nil {
+		if err := get(v.set); err != nil {
+			return nil, false, err
+		}
+	}
+	return v.View.Get(c)
+}
+
+// failNth: a save hook failing the n-th pointer-moving save (1 = the next) of set with err, then
+// passing; times: how many in a row fail from there (0: all).
+func failNth(set string, n, times int, err error) func(string) error {
+	var mu sync.Mutex
+	seen, failed := 0, 0
+	return func(s string) error {
+		if s != set {
+			return nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		seen++
+		if seen < n || (times > 0 && failed >= times) {
+			return nil
+		}
+		failed++
+		return err
+	}
+}
+
+var errDisk = errors.New("disk on fire")
