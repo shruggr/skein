@@ -9,8 +9,9 @@ const RocksStore = @import("rocksdb_store.zig").RocksStore;
 const Value = cbor.Value;
 const testing = std.testing;
 
-/// A state record in `format` with a log tip (any CID: the open reads only the record), put at the pointer.
-fn writeOldState(a: std.mem.Allocator, b: index.Backend, format: i64) ![]u8 {
+/// A state record in `format` with a log tip (any CID: the open reads only the record), put at the
+/// pointer, which holds `expected` (WP-K2).
+fn writeOldState(a: std.mem.Allocator, b: index.Backend, format: i64, expected: ?[]const u8) ![]u8 {
     const tip = try cbor.block(a, cbor.string("an old log's tip"));
     var idx = cbor.MapBuilder.init(a);
     var m = cbor.MapBuilder.init(a);
@@ -24,7 +25,7 @@ fn writeOldState(a: std.mem.Allocator, b: index.Backend, format: i64) ![]u8 {
     try b.vt.begin(b.ctx);
     try b.vt.put(b.ctx, tip.cid, tip.bytes);
     try b.vt.put(b.ctx, blk.cid, blk.bytes);
-    try b.vt.setPointer(b.ctx, index.POINTER, blk.cid);
+    try b.vt.setPointer(b.ctx, index.POINTER, blk.cid, expected);
     try b.vt.commit(b.ctx);
     return blk.cid;
 }
@@ -53,7 +54,7 @@ test "format 13 (skein next K2): a format-12 store is refused for writing — SQ
         const s = try SqliteStore.open(testing.allocator, testing.io, path);
         defer s.close();
         try s.store().commit(); // its own state record first: the close then writes nothing over ours
-        old = try writeOldState(a, s.backend(), 12);
+        old = try writeOldState(a, s.backend(), 12, s.ix.at.get());
     }
     try testing.expectError(error.PredatesFuel, SqliteStore.open(testing.allocator, testing.io, path));
     {
@@ -72,7 +73,7 @@ test "format 13 (skein next K2): a format-12 store is refused for writing — SQ
         const s = try RocksStore.open(testing.allocator, testing.io, dir, "ix");
         defer s.close();
         try s.store().commit(); // its own state record first: the close then writes nothing over ours
-        old = try writeOldState(a, s.backend(), 12);
+        old = try writeOldState(a, s.backend(), 12, s.ix.at.get());
     }
     try testing.expectError(error.PredatesFuel, RocksStore.open(testing.allocator, testing.io, dir, "ix"));
     {

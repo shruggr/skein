@@ -692,7 +692,8 @@ const Host = struct {
         } else if (eq(u8, op, "commit")) {
             // COMMIT (SPEC 4): the instance's one writer — the entry written and its step run here and now.
             const out = try rt.commit(a, v);
-            if (try scheduler.commitOutValue(a, out)) |x| h.reply(a, hd, id, x, null, null) else h.reply(a, hd, id, null, out.invalid, null);
+            // WP-K2: a failed save is the frame's error (its name); the instance writes nothing more.
+            if (out == .failed) h.reply(a, hd, id, null, @errorName(out.failed.err), null) else if (try scheduler.commitOutValue(a, out)) |x| h.reply(a, hd, id, x, null, null) else h.reply(a, hd, id, null, out.invalid, null);
             h.afterDrain(a, t);
         } else if (eq(u8, op, "call")) {
             // A call queued behind the open (it came before the instance was open): the same view.

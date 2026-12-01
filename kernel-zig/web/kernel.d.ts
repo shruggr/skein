@@ -6,9 +6,11 @@ export interface ShimStore {
   hasBlock(cid: Uint8Array): boolean;
   putBlock(cid: Uint8Array, bytes: Uint8Array): boolean;
   getPointer(name: string): Uint8Array | undefined;
-  setPointer(name: string, cid: Uint8Array): boolean;
+  /** WP-K2: `expected` the CID the pointer must still hold at commit (null: none); omitted: no compare. */
+  setPointer(name: string, cid: Uint8Array, expected?: Uint8Array | null): boolean;
   begin(): void;
-  commit(): boolean;
+  /** true written; false a store error; "moved" (WP-K2) a pointer moved: nothing of the batch written. */
+  commit(): boolean | "moved";
   rollback(): void;
   entries?(): Iterable<[Uint8Array, Uint8Array]>;
 }
@@ -26,9 +28,11 @@ export declare class MemoryStore implements ShimStore {
   hasBlock(cid: Uint8Array): boolean;
   putBlock(cid: Uint8Array, bytes: Uint8Array): boolean;
   getPointer(name: string): Uint8Array | undefined;
-  setPointer(name: string, cid: Uint8Array): boolean;
+  /** WP-K2: `expected` the CID the pointer must still hold at commit (null: none); omitted: no compare. */
+  setPointer(name: string, cid: Uint8Array, expected?: Uint8Array | null): boolean;
   begin(): void;
-  commit(): boolean;
+  /** true written; false a store error; "moved" (WP-K2) a pointer moved: nothing of the batch written. */
+  commit(): boolean | "moved";
   rollback(): void;
   entries(): Iterable<[Uint8Array, Uint8Array]>;
 }

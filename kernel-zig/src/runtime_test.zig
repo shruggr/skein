@@ -26,6 +26,11 @@ const Mem = struct {
     gpa: std.mem.Allocator,
     blocks: std.StringHashMap([]u8),
     ptr: ?[]u8 = null,
+    /// WP-K2, test only: every value the pointer moved to, in order (gpa-owned).
+    moved: std.ArrayListUnmanaged([]u8) = .empty,
+    /// WP-K2, test only: the move with this index in `moved` (counting from 0) is refused with `refuse_with`.
+    refuse_at: ?usize = null,
+    refuse_with: anyerror = error.PointerMoved,
 
     fn init(gpa: std.mem.Allocator) Mem {
         return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa) };
@@ -38,6 +43,8 @@ const Mem = struct {
         }
         m.blocks.deinit();
         if (m.ptr) |p| m.gpa.free(p);
+        for (m.moved.items) |x| m.gpa.free(x);
+        m.moved.deinit(m.gpa);
     }
     fn self(ctx: *anyopaque) *Mem {
         return @ptrCast(@alignCast(ctx));
@@ -60,8 +67,16 @@ const Mem = struct {
         const p = self(ctx).ptr orelse return null;
         return try a.dupe(u8, p);
     }
-    fn setPointer(ctx: *anyopaque, _: []const u8, cid: []const u8) anyerror!void {
+    /// No batches here: the compare is made at the move (WP-K2).
+    fn setPointer(ctx: *anyopaque, _: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void {
         const m = self(ctx);
+        const same = if (m.ptr == null or expected == null) m.ptr == null and expected == null else std.mem.eql(u8, m.ptr.?, expected.?);
+        if (!same) return error.PointerMoved;
+        if (m.refuse_at) |k| if (k == m.moved.items.len) {
+            m.refuse_at = null;
+            return m.refuse_with;
+        };
+        try m.moved.append(m.gpa, try m.gpa.dupe(u8, cid));
         if (m.ptr) |p| m.gpa.free(p);
         m.ptr = try m.gpa.dupe(u8, cid);
     }
@@ -172,6 +187,8 @@ const World = struct {
     answered: std.array_list.Managed(Answered),
     lines: std.array_list.Managed([]u8),
     n: i64 = 1,
+    /// WP-K2: emit notices counted (a test sets `rt.peers.emit = World.emit_`).
+    emits: usize = 0,
 
     fn a(w: *World) std.mem.Allocator {
         return w.arena.allocator();
@@ -180,6 +197,10 @@ const World = struct {
     fn onAnswer(ctx: *anyopaque, thread: []const u8, entry: []const u8) void {
         const w: *World = @ptrCast(@alignCast(ctx));
         w.answered.append(.{ .thread = w.a().dupe(u8, thread) catch return, .entry = w.a().dupe(u8, entry) catch return }) catch {};
+    }
+    fn emit_(ctx: *anyopaque, _: scheduler.Outgoing) void {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        w.emits += 1;
     }
     fn say(ctx: *anyopaque, line: []const u8) void {
         const w: *World = @ptrCast(@alignCast(ctx));
@@ -1578,7 +1599,7 @@ test "WP-K1: a store in an older format is refused by the writer open and the vi
     const old = try cbor.block(a, m.value());
     try b.vt.put(b.ctx, tip.cid, tip.bytes);
     try b.vt.put(b.ctx, old.cid, old.bytes);
-    try b.vt.setPointer(b.ctx, index.POINTER, old.cid);
+    try b.vt.setPointer(b.ctx, index.POINTER, old.cid, null);
     const blocks = mem.blocks.count();
     var k = Kern{ .run = try sharedRunner() };
     const why = (try k.openWriter(b, .{ .ctx = &mem })).?;
@@ -1587,4 +1608,195 @@ test "WP-K1: a store in an older format is refused by the writer open and the vi
     try testing.expectEqualStrings(index.formatRefusal(12), (try k.openView(b, old.cid, .{ .ctx = &mem })).?);
     try testing.expectEqualSlices(u8, old.cid, mem.ptr.?);
     try testing.expectEqual(blocks, mem.blocks.count());
+}
+
+// ---------------------------------------------------------------- WP-K2: the pointer as the guard
+
+/// The store's state as its pointer names it, read through a fresh read-only index: {tip, cursor}.
+fn atPointer(a: std.mem.Allocator, m: *Mem) !struct { tip: []u8, cursor: i64 } {
+    const ix = try index.Index.init(testing.allocator, m.backend(), true);
+    defer ix.deinit();
+    try testing.expect(try ix.load());
+    return .{ .tip = (try ix.store().logTip(a)).?, .cursor = try ix.store().cursorGet() };
+}
+
+/// Another writer over the same backend moves the pointer (a thread opened, committed).
+fn otherWriterMoves(a: std.mem.Allocator, m: *Mem) ![]u8 {
+    const ix = try index.Index.init(testing.allocator, m.backend(), false);
+    defer ix.deinit();
+    try testing.expect(try ix.load());
+    var t = cbor.MapBuilder.init(a);
+    try t.put("kind", S("thread"));
+    try t.put("nonce", S("another writer"));
+    _ = try ix.store().chainOpen(a, t.value());
+    try ix.store().commit();
+    return a.dupe(u8, m.ptr.?);
+}
+
+test "WP-K2: a COMMIT whose entry save finds the pointer moved fails — nothing of it in the log (ERR_NOT_APPENDED), the other writer's state kept, nothing emitted or answered; the kernel then answers that failure to every later COMMIT and writes nothing more" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    w.rt.peers.emit = World.emit_;
+    const c = try w.check(try signedBy(a, kk().stranger, "/ping", "", "k2e1")); // its step emits a fact
+    try testing.expect(c == .ready);
+    const before = try atPointer(a, &w.mem);
+    const theirs = try otherWriterMoves(a, &w.mem);
+    const moves = w.mem.moved.items.len;
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .failed);
+    try testing.expectEqual(error.PointerMoved, o.failed.err);
+    try testing.expect(o.failed.entry == null);
+    try testing.expectEqualSlices(u8, theirs, w.mem.ptr.?);
+    try testing.expectEqual(moves, w.mem.moved.items.len);
+    try testing.expectEqualSlices(u8, before.tip, (try atPointer(a, &w.mem)).tip);
+    try testing.expectEqual(@as(usize, 0), w.emits);
+    try testing.expectEqual(@as(usize, 0), w.answered.items.len);
+    try testing.expectEqual(error.PointerMoved, w.rt.failed.?);
+    try testing.expectEqualStrings(scheduler.FAILED_NOT_APPENDED, Value.str((try scheduler.failedValue(a, o.failed.entry)).get("code")).?);
+    // Inert: a later COMMIT answers the kept failure (nothing of it appended), kick writes nothing.
+    const c2 = try w.check(try signedBy(a, kk().stranger, "/user", "later", "k2e2"));
+    const o2 = try w.commit(c2.ready);
+    try testing.expect(o2 == .failed and o2.failed.entry == null and o2.failed.err == error.PointerMoved);
+    w.rt.kick();
+    try testing.expectEqual(moves, w.mem.moved.items.len);
+    try testing.expectError(error.PointerMoved, w.rt.appendGenesis(a, .null));
+    // A store failure at the entry save is the same case, under its own name.
+    const x = try world(true);
+    defer x.deinit();
+    const cx = try x.check(try signedBy(a, kk().stranger, "/user", "x", "k2e3"));
+    x.mem.refuse_at = x.mem.moved.items.len;
+    x.mem.refuse_with = error.Store;
+    const ox = try x.commit(cx.ready);
+    try testing.expect(ox == .failed and ox.failed.entry == null and ox.failed.err == error.Store);
+}
+
+test "WP-K2: a COMMIT whose processed-state save is refused fails with the entry appended (ERR_APPENDED, its CID) — the pointer names the entry's save, nothing emitted; a fresh writer's next COMMIT processes that entry first" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    w.rt.peers.emit = World.emit_;
+    const c = try w.check(try signedBy(a, kk().stranger, "/ping", "", "k2p1"));
+    const moves = w.mem.moved.items.len;
+    w.mem.refuse_at = moves + 1; // the entry's save passes; the processed state's is refused
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .failed);
+    try testing.expectEqual(error.PointerMoved, o.failed.err);
+    const entry = o.failed.entry.?;
+    try testing.expectEqual(moves + 1, w.mem.moved.items.len);
+    try testing.expectEqualSlices(u8, w.mem.moved.items[moves], w.mem.ptr.?);
+    const s1 = try atPointer(a, &w.mem);
+    try testing.expectEqualSlices(u8, entry, s1.tip);
+    const n = Value.intOf((try w.store().get(a, entry)).?.get("n")).?;
+    try testing.expectEqual(@as(i64, @intCast(n)), s1.cursor); // appended, not processed
+    try testing.expectEqual(@as(usize, 0), w.emits);
+    const fv = try scheduler.failedValue(a, entry);
+    try testing.expectEqualStrings(scheduler.FAILED_APPENDED, Value.str(fv.get("code")).?);
+    try testing.expectEqualSlices(u8, entry, Value.cidOf(fv.get("entry")).?);
+    // Later COMMITs on this kernel: the kept failure, nothing of theirs appended.
+    const c2 = try w.check(try signedBy(a, kk().stranger, "/user", "later", "k2p2"));
+    const o2 = try w.commit(c2.ready);
+    try testing.expect(o2 == .failed and o2.failed.entry == null);
+    try testing.expectEqual(moves + 1, w.mem.moved.items.len);
+
+    // A fresh writer: its COMMIT processes the appended entry first (its fact emitted then), then appends after it.
+    var k = Kern{ .run = w.run };
+    var peers = Kern.writerPeers(w);
+    peers.emit = World.emit_;
+    try testing.expect((try k.openWriter(w.mem.backend(), peers)) == null);
+    defer k.close();
+    const c3 = try k.rt().check(a, try w.arrival(try signedBy(a, kk().stranger, "/user", "after", "k2p3"), 0));
+    const o3 = try k.rt().commit(a, c3.ready);
+    try testing.expect(o3 == .committed);
+    try testing.expectEqualSlices(u8, entry, Value.cidOf((try k.store().get(a, o3.committed.entry)).?.get("prev")).?);
+    try testing.expectEqual(@as(i64, @intCast(n + 2)), k.rt().cursor);
+    try testing.expect(w.emits >= 1);
+    try testing.expectEqual(moves + 1 + 3, w.mem.moved.items.len); // the leftover's processed save, then the two of the new COMMIT
+}
+
+test "WP-K2 (PINNED): with nothing left unprocessed, a COMMIT moves the pointer exactly twice — first the entry's save (log, its unique key and the tip; the cursor and every other map as before), then the processed state (the cursor past the entry)" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const prior = try a.dupe(u8, w.mem.ptr.?);
+    const moves = w.mem.moved.items.len;
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/user", "pinned", "k2s1"));
+    try testing.expectEqual(moves + 2, w.mem.moved.items.len);
+    const rec = struct {
+        fn of(al: std.mem.Allocator, m: *Mem, cid: []const u8) !Value {
+            return cbor.decode(al, m.blocks.get(cid).?);
+        }
+    };
+    const p = try rec.of(a, &w.mem, prior);
+    const s1 = try rec.of(a, &w.mem, w.mem.moved.items[moves]);
+    const s2 = try rec.of(a, &w.mem, w.mem.moved.items[moves + 1]);
+    const enc = struct {
+        fn of(al: std.mem.Allocator, v: ?Value) ![]u8 {
+            return cbor.encode(al, v orelse .null);
+        }
+    };
+    // S1: log, tip and unique moved; everything else as before.
+    try testing.expectEqualSlices(u8, c.entry, Value.cidOf(s1.get("log")).?);
+    try testing.expect(!std.mem.eql(u8, try enc.of(a, p.get("index").?.get("log")), try enc.of(a, s1.get("index").?.get("log"))));
+    try testing.expect(!std.mem.eql(u8, try enc.of(a, p.get("index").?.get("unique")), try enc.of(a, s1.get("index").?.get("unique"))));
+    for ([_][]const u8{ "cursor", "steps", "heads", "format" }) |f| try testing.expectEqualSlices(u8, try enc.of(a, p.get(f)), try enc.of(a, s1.get(f)));
+    for (p.get("index").?.map) |e| {
+        const name = e.key;
+        if (std.mem.eql(u8, name, "log") or std.mem.eql(u8, name, "unique")) continue;
+        try testing.expectEqualSlices(u8, try enc.of(a, e.value), try enc.of(a, s1.get("index").?.get(name)));
+    }
+    // S2: the cursor past the entry, the same log.
+    const n = Value.intOf((try w.store().get(a, c.entry)).?.get("n")).?;
+    try testing.expectEqual(@as(i128, n + 1), Value.intOf(s2.get("cursor")).?);
+    try testing.expectEqualSlices(u8, c.entry, Value.cidOf(s2.get("log")).?);
+}
+
+test "WP-K2: a view opened between a COMMIT's two saves answers as the state before it — the same READY for a new arrival, routes and grants as before; only the appended signed request is already refused as a replay" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const s0 = try a.dupe(u8, w.mem.ptr.?);
+    const moves = w.mem.moved.items.len;
+    const r = try signedBy(a, kk().stranger, "/user", "admitted", "k2v1");
+    _ = try w.arrive(r);
+    const s1 = w.mem.moved.items[moves];
+    const s2 = w.mem.moved.items[moves + 1];
+    try testing.expect(!std.mem.eql(u8, s1, s2));
+
+    const x = try signedBy(a, kk().stranger, "/user", "new", "k2v2");
+    const at = struct {
+        fn answers(wd: *World, al: std.mem.Allocator, state: []const u8, recs: []const Value) ![][]const u8 {
+            var k = Kern{ .run = wd.run };
+            try testing.expect((try k.openView(wd.mem.backend(), state, Kern.viewPeers(wd))) == null);
+            defer k.close();
+            const out = try al.alloc([]const u8, recs.len + 1);
+            for (recs, 0..) |rc, i| out[i] = try k.check(al, try arrivalAt(al, rc, 900));
+            out[recs.len] = try cbor.encode(al, (try dispatch.valueOf(al, (try dispatch.current(al, k.store())) orelse &.{})));
+            return out;
+        }
+    };
+    const v0 = try at.answers(w, a, s0, &.{ x, r });
+    const v1 = try at.answers(w, a, s1, &.{ x, r });
+    try testing.expectEqualSlices(u8, v0[0], v1[0]); // the same READY: a COMMIT of it meets the same re-tests
+    try testing.expectEqualSlices(u8, v0[2], v1[2]); // the same routes
+    const rr0 = try cbor.decode(a, v0[1]);
+    const rr1 = try cbor.decode(a, v1[1]);
+    try testing.expect(rr0.get("ready") != null); // at S0 the request is not yet admitted
+    try testing.expectEqual(@as(i128, 409), Value.intOf(rr1.get("refused").?.get("status")).?); // at S1 it is
+    try testing.expect(grantsEqual: {
+        var k0 = Kern{ .run = w.run };
+        try testing.expect((try k0.openView(w.mem.backend(), s0, Kern.viewPeers(w))) == null);
+        defer k0.close();
+        var k1 = Kern{ .run = w.run };
+        // one open at a time per kernel; two kernels here
+        try testing.expect((try k1.openView(w.mem.backend(), s1, Kern.viewPeers(w))) == null);
+        defer k1.close();
+        const g0 = try k0.store().headTree(a, grants.HEAD);
+        const g1 = try k1.store().headTree(a, grants.HEAD);
+        break :grantsEqual std.mem.eql(u8, g0 orelse "", g1 orelse "");
+    });
+    // That READY (made at S1) commits on the writer, now at S2, like any other.
+    const ready1 = (try cbor.decode(a, v1[0])).get("ready").?;
+    const o = try w.commit(ready1);
+    try testing.expect(o == .committed);
 }

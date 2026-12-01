@@ -92,7 +92,10 @@ pub const Backend = struct {
         commit: *const fn (ctx: *anyopaque) anyerror!void,
         rollback: *const fn (ctx: *anyopaque) void,
         pointer: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8,
-        setPointer: *const fn (ctx: *anyopaque, name: []const u8, cid: []const u8) anyerror!void,
+        /// WP-K2: the move "from `expected` to `cid` only if the pointer is still `expected`" (null: the
+        /// pointer must not exist yet). A mismatch is refused with error.PointerMoved and nothing of the
+        /// batch is written — at this call or at `commit`, as the backend compares.
+        setPointer: *const fn (ctx: *anyopaque, name: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void,
         /// #130: the bytes the backend holds (a file's pages in use); absent: it cannot say (0).
         size: ?*const fn (ctx: *anyopaque) anyerror!u64 = null,
     };
@@ -328,7 +331,8 @@ pub const Index = struct {
         const sink = mst.Forest.Sink{ .ctx = ix, .put = sinkPut };
         for (maps) |m| try ix.forest.flush(s.roots[@intFromEnum(m)].get(), sink);
         try b.vt.put(b.ctx, blk.cid, blk.bytes);
-        try b.vt.setPointer(b.ctx, POINTER, blk.cid);
+        // WP-K2: the pointer still names the state this index loaded or last wrote, or the save is refused.
+        try b.vt.setPointer(b.ctx, POINTER, blk.cid, ix.at.get());
         try b.vt.commit(b.ctx);
         ix.at = Root.of(blk.cid);
         ix.commits += 1;

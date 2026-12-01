@@ -168,7 +168,7 @@ pub const SqliteStore = struct {
         if ((Value.intOf(v.get("format")) orelse 0) != index.FORMAT) return error.PredatesFuel;
         try beginFn(s);
         errdefer rollbackFn(s);
-        try setPointerFn(s, index.POINTER, state);
+        try setPointerFn(s, index.POINTER, state, s.ix.at.get());
         try commitFn(s);
         s.ix.forest.reset(true);
         if (!try s.ix.load()) return error.MissingState;
@@ -250,8 +250,22 @@ pub const SqliteStore = struct {
         return try a.dupe(u8, st.blob(0));
     }
 
-    fn setPointerFn(ctx: *anyopaque, name: []const u8, cid: []const u8) anyerror!void {
+    /// WP-K2: compared inside the transaction the caller began (BEGIN IMMEDIATE: the write lock is held
+    /// from the compare to the COMMIT); a mismatch is error.PointerMoved, and the caller's rollback
+    /// drops the batch.
+    fn setPointerFn(ctx: *anyopaque, name: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void {
+        if (!try self(ctx).pointerIs(name, expected)) return error.PointerMoved;
         try (try self(ctx).db.prepare("INSERT INTO pointers (name, cid) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET cid = excluded.cid")).run(&.{ .{ .text = name }, .{ .blob = cid } });
+    }
+
+    /// The pointer `name` holds exactly `expected` (null: it does not exist).
+    fn pointerIs(s: *SqliteStore, name: []const u8, expected: ?[]const u8) !bool {
+        const st = try s.db.prepare("SELECT cid FROM pointers WHERE name = ?");
+        try st.bind(&.{.{ .text = name }});
+        if (!try st.step()) return expected == null;
+        defer st.done();
+        const e = expected orelse return false;
+        return std.mem.eql(u8, st.blob(0), e);
     }
 
     // -------------------------------------------------------- the format before #30

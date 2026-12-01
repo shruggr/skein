@@ -55,6 +55,7 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, source: []const u8, out: []const
     try rt.start();
     rt.kick();
     rt.stop();
+    if (rt.failed) |err| return err; // WP-K2: a save of the replay failed
 
     const tip = (try dst.store().logTip(a)) orelse "";
     var o = std.array_list.Managed(u8).init(gpa);
