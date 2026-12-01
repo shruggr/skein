@@ -1,6 +1,6 @@
 // Running WASI modules: the engine, compiled modules by CID (cached for the
 // life of the process, as programs.ts loadModule does), and runModule
-// (shell.ts runModule): instantiate, run to exit, map traps as V8 reports them.
+// (shell.ts runModule): instantiate, run to exit, record a trap by its class (engine.zig `Trap`).
 // A module is a preview1 core module (skein next: the WASI 0.2 component runner moved out of the
 // kernel, to extras/component-runner/).
 const std = @import("std");
@@ -72,7 +72,16 @@ pub const Runner = struct {
 
     pub fn load(r: *Runner, s: Store, a: std.mem.Allocator, cid: []const u8, msg: *[]const u8) LoadError!*Compiled {
         const k = cidm.format(a, cid) catch return error.OutOfMemory;
-        if (r.cached(k)) |c| return c;
+        if (r.cached(k)) |c| {
+            // WP-K1: a hit answers as a miss would — the module must be in this store (a kernel's answer
+            // never depends on the instances it served before; the bytes were hashed on the miss).
+            const substituted = if (r.subst) |sub| std.mem.eql(u8, sub.cid, cid) else false;
+            if (!substituted and !(s.has(cid) catch return error.Store)) {
+                msg.* = std.fmt.allocPrint(a, "module not in store: {s}", .{k}) catch "module not in store";
+                return error.NotInStore;
+            }
+            return c;
+        }
         if (r.subst) |sub| if (std.mem.eql(u8, sub.cid, cid)) {
             var em: []const u8 = "";
             const c = r.compile(sub.bytes, &em) catch {
@@ -122,8 +131,8 @@ pub const Runner = struct {
                     svc.state.fatal = .{ .kind = .fuel, .message = FUEL_EXHAUSTED };
                     return error.Fatal;
                 }
-                if (t == .stack_overflow) return p.fail(t.v8Message()); // a RangeError under V8, not a RuntimeError
-                const line = try std.fmt.allocPrint(alloc, "{s}: trapped: {s}\n", .{ args[0], t.v8Message() });
+                if (t == .stack_overflow) return p.fail(t.text()); // a RangeError under V8, not a RuntimeError
+                const line = try std.fmt.allocPrint(alloc, "{s}: trapped: {s}\n", .{ args[0], t.text() });
                 wasi.writeTo(stdio[2], line);
                 return 134;
             },

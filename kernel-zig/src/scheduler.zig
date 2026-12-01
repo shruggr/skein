@@ -434,6 +434,8 @@ pub const Runtime = struct {
         rt.stepping.deinit();
         rt.life.deinit();
         rt.gpa.destroy(rt);
+        // WP-K1: no slice into this runtime's freed memory survives it (a kernel opened again).
+        last_error = "";
     }
 
     // ------------------------------------------------------------ CHECK (SPEC 4)
@@ -784,6 +786,10 @@ pub const Runtime = struct {
     /// then COMMIT in order on the instance's worker; the READY package is the host's to carry
     /// between them (the host is the kernel's one driver, as it is for the genesis).
     pub fn commit(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
+        // WP-K1: entries appended and not yet processed (a writer opened after a COMMIT that did not
+        // finish its step) are processed first, in log order, before anything is appended behind them;
+        // a chain-stage record that does not finish is found here (B9: halted, refused below).
+        rt.kick();
         // B9: stopped at an entry whose chain record did not finish: nothing more is appended.
         if (rt.halted) |why| return .{ .refused = refusal(503, ERR_HALTED, why) };
         try rt.loadGenesis();

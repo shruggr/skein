@@ -43,7 +43,7 @@ const F_READS = [_]u64{ 6, 11, 620, 726, 1159, 1769, 1771, 1776, 2025, 2131 };
 const F_USED: u64 = 2155;
 /// The exhaustion points of `f`: from `limit` on, `reads` host calls are reached
 /// (each read clamped to the limit) and the run traps out of fuel having used
-/// exactly the limit; from `F_FULL` on it runs to its own end (a bad_signature trap).
+/// exactly the limit; from `F_FULL` on it runs to its own end (a signature-mismatch trap: class table_or_indirect_call).
 const Exhaust = struct { limit: u64, reads: usize };
 const F_EXHAUST = [_]Exhaust{
     .{ .limit = 1, .reads = 0 },     .{ .limit = 4, .reads = 1 },     .{ .limit = 11, .reads = 2 },
@@ -61,7 +61,7 @@ test "fuel: the probe's recorded reading at every host call and at the end" {
     defer eng.deinit();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "test/fuel/probe.wasm", a, .limited(1 << 20));
     const f = try trace(a, &eng, bytes, "f", 1 << 40);
-    try std.testing.expect(f.out == .trapped and f.out.trapped == .bad_signature);
+    try std.testing.expect(f.out == .trapped and f.out.trapped == .table_or_indirect_call);
     try std.testing.expectEqualSlices(u64, &F_READS, f.reads);
     try std.testing.expectEqual(F_USED, f.used);
     const t = try trace(a, &eng, bytes, "trap", 1 << 40);
@@ -88,7 +88,7 @@ test "fuel: exhaustion at the recorded point for every limit" {
         for (F_READS[0..n], 0..) |r, i| want_reads[i] = @min(r, limit);
         const full = limit >= F_FULL;
         const ok = got.used == @min(limit, F_USED) and std.mem.eql(u64, want_reads[0..n], got.reads) and
-            got.out == .trapped and got.out.trapped == (if (full) engine.Trap.bad_signature else engine.Trap.out_of_fuel);
+            got.out == .trapped and got.out.trapped == (if (full) engine.Trap.table_or_indirect_call else engine.Trap.out_of_fuel);
         if (!ok) {
             std.debug.print("limit {d}: got {any} {any} {d}\n", .{ limit, got.out, got.reads, got.used });
             return error.TestUnexpectedResult;

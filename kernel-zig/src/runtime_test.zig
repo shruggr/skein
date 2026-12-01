@@ -13,6 +13,8 @@ const grants = @import("grants.zig");
 const logm = @import("log.zig");
 const copylog = @import("copylog.zig");
 const authfetch = @import("authfetch.zig");
+const session = @import("session.zig");
+const dispatch = @import("dispatch.zig");
 const Value = cbor.Value;
 const Secp = std.crypto.ecc.Secp256k1;
 
@@ -1258,4 +1260,331 @@ test "skein next (K3): a replay of a log with chain-stage entries — the record
     rt2.kick();
     try ix2.store().commit();
     try testing.expectEqualSlices(u8, want, try ix2.stateCid(a));
+}
+
+// ---------------------------------------------------------------- WP-K1: a kernel opened, closed, opened again
+
+/// A kernel as a host pools it (WP-K1): a runner kept across opens, and at most one session over an
+/// index it made from a store backend (as web.zig's WebStore does).
+const Kern = struct {
+    run: *runner.Runner,
+    ix: ?*index.Index = null,
+    s: ?*session.Session = null,
+
+    /// A fresh kernel: its own runner, an empty module cache.
+    fn fresh() !Kern {
+        return .{ .run = try runner.Runner.init(std.heap.page_allocator) };
+    }
+
+    fn writerPeers(w: *World) scheduler.Peers {
+        return .{ .ctx = w, .wallet = World.wallet_, .on_answer = World.onAnswer, .say = World.say };
+    }
+    fn viewPeers(w: *World) scheduler.Peers {
+        return .{ .ctx = w, .wallet = World.wallet_, .say = World.say };
+    }
+
+    /// A writer at the backend's pointer; null: refused (the reason in `why`), nothing open.
+    fn openWriter(k: *Kern, b: index.Backend, peers: scheduler.Peers) !?[]const u8 {
+        try testing.expect(k.s == null);
+        const ix = try index.Index.init(testing.allocator, b, false);
+        _ = ix.load() catch |err| {
+            ix.deinit();
+            return err;
+        };
+        return k.begin(ix, peers, .writer);
+    }
+
+    /// A view at state record `at`.
+    fn openView(k: *Kern, b: index.Backend, at: []const u8, peers: scheduler.Peers) !?[]const u8 {
+        try testing.expect(k.s == null);
+        const ix = try index.Index.init(testing.allocator, b, true);
+        ix.loadAt(at) catch |err| {
+            ix.deinit();
+            return err;
+        };
+        return k.begin(ix, peers, .view);
+    }
+
+    fn begin(k: *Kern, ix: *index.Index, peers: scheduler.Peers, kind: session.Kind) !?[]const u8 {
+        switch (try session.open(testing.allocator, ix, k.run, peers, kind)) {
+            .refused => |why| {
+                ix.deinit(); // dropped, never committed
+                return why;
+            },
+            .ok => |s| {
+                k.ix = ix;
+                k.s = s;
+                return null;
+            },
+        }
+    }
+
+    /// Drop what is open without writing (skein_close).
+    fn close(k: *Kern) void {
+        if (k.s) |s| s.close();
+        if (k.ix) |ix| ix.deinit();
+        k.s = null;
+        k.ix = null;
+    }
+
+    fn rt(k: *Kern) *scheduler.Runtime {
+        return k.s.?.rt;
+    }
+    fn store(k: *Kern) @import("store.zig").Store {
+        return k.ix.?.store();
+    }
+    fn check(k: *Kern, a: std.mem.Allocator, arrival: Value) ![]const u8 {
+        const out = try k.rt().check(a, arrival);
+        return cbor.encode(a, (try scheduler.checkOutValue(a, out)) orelse cbor.string(out.invalid));
+    }
+};
+
+/// An arrival with a fixed stamp (the same Value handed to every kernel compared).
+fn arrivalAt(a: std.mem.Allocator, rec: Value, n: i64) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("request", rec);
+    try m.put("time", try stamp(a, n));
+    return m.value();
+}
+
+/// The threads of program `prog` started by `entry`, read through `s`.
+fn threadsIn(a: std.mem.Allocator, s: @import("store.zig").Store, prog: []const u8, entry: []const u8) ![][]const u8 {
+    var out = std.array_list.Managed([]const u8).init(a);
+    for (try s.threads(a)) |t| {
+        const o = (try s.get(a, t)) orelse continue;
+        if (!std.mem.eql(u8, Value.cidOf(o.get("program")) orelse "", prog)) continue;
+        if (!std.mem.eql(u8, Value.cidOf(o.get("input")) orelse "", entry)) continue;
+        try out.append(t);
+    }
+    return out.items;
+}
+
+test "WP-K1: one kernel opened on X, closed, opened on Y, closed, opened on Z — every answer equals a fresh kernel's; a cached module is used only where the store holds it (else: module not in store, as a miss)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const x = try world(true);
+    defer x.deinit();
+    // Y: another image — two rows, no root.
+    const rows_y = try a.dupe(Value, &.{
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/user") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/proven") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.handle") } }),
+    });
+    const y = try World.init(testing.allocator, rows_y, false);
+    defer y.deinit();
+    // Z: Y's image, its store missing the program's module.
+    const z = try World.init(testing.allocator, rows_y, false);
+    defer z.deinit();
+    const module = Value.cidOf((try z.store().get(a, z.prog)).?.get("code").?.get("wasm")).?;
+    try testing.expectEqualSlices(u8, module, Value.cidOf((try x.store().get(a, x.prog)).?.get("code").?.get("wasm")).?);
+    const gone = z.mem.blocks.fetchRemove(module).?;
+    testing.allocator.free(gone.key);
+    testing.allocator.free(gone.value);
+
+    const arrivals = [_]Value{
+        try arrivalAt(a, try plain(a, "/read/x", ""), 1),
+        try arrivalAt(a, try signedBy(a, kk().root, "/root", "hi", "r1"), 2),
+        try arrivalAt(a, try plain(a, "/proven", "p"), 3),
+        try arrivalAt(a, try signedBy(a, kk().stranger, "/user", "hi", "u1"), 4),
+    };
+    const worlds = [_]*World{ x, y, z };
+    var pooled: [3][arrivals.len][]const u8 = undefined;
+    var k = Kern{ .run = try runner.Runner.init(std.heap.page_allocator) };
+    for (worlds, 0..) |w, i| {
+        try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+        const before = k.run.cache.count();
+        for (arrivals, 0..) |arr, j| pooled[i][j] = try k.check(a, arr);
+        if (i > 0) try testing.expectEqual(before, k.run.cache.count()); // the module: a hit (or refused), never compiled again
+        k.close();
+    }
+    for (worlds, 0..) |w, i| {
+        var f = try Kern.fresh();
+        try testing.expect((try f.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+        for (arrivals, 0..) |arr, j| try testing.expectEqualSlices(u8, try f.check(a, arr), pooled[i][j]);
+        f.close();
+    }
+    // What differs between the instances shows: X reads /read/x and admits root on /root; Y has no such rows.
+    const ok_x = try cbor.decode(a, pooled[0][0]);
+    try testing.expect(ok_x.get("read") != null);
+    try testing.expectEqual(@as(i128, 404), Value.intOf((try cbor.decode(a, pooled[1][0])).get("refused").?.get("status")).?);
+    try testing.expect((try cbor.decode(a, pooled[0][1])).get("ready") != null);
+    try testing.expectEqual(@as(i128, 404), Value.intOf((try cbor.decode(a, pooled[1][1])).get("refused").?.get("status")).?);
+    // /proven runs the module: Y admits it (the cache hit), Z refuses it — the module is not in Z's store.
+    try testing.expect((try cbor.decode(a, pooled[1][2])).get("ready") != null);
+    const zr = (try cbor.decode(a, pooled[2][2])).get("refused").?;
+    try testing.expect(std.mem.indexOf(u8, Value.str(zr.get("reason")).?, "module not in store") != null);
+}
+
+test "WP-K1: a view at P while the writer commits P' — the view checks against P's routes, grants and unique map; a call's input.state is P; the view refuses every op that writes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ra = arena.allocator();
+    const x = try World.initWith(testing.allocator, try startRows(ra), true, &.{"probe"});
+    defer x.deinit();
+    const a = x.a();
+    const p = try a.dupe(u8, x.mem.ptr.?);
+    var k = Kern{ .run = x.run };
+    try testing.expect((try k.openView(x.mem.backend(), p, Kern.viewPeers(x))) == null);
+    defer k.close();
+
+    // The writer moves on: a row added, next.admin granted to the stranger, a signed request admitted.
+    var add = cbor.MapBuilder.init(a);
+    try add.put("op", S("add"));
+    try add.put("row", try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/added") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }));
+    _ = try x.arrive(try signedBy(a, kk().root, "/kernel/route", try cbor.encode(a, add.value()), "v1"));
+    var gr = cbor.MapBuilder.init(a);
+    try gr.put("op", S("add"));
+    try gr.put("role", S("next.admin"));
+    try gr.put("principal", .{ .bytes = &kk().stranger.public });
+    _ = try x.arrive(try signedBy(a, kk().root, "/kernel/grant", try cbor.encode(a, gr.value()), "v2"));
+    const once = try signedBy(a, kk().stranger, "/user", "hi", "v3");
+    _ = try x.arrive(once);
+    const p2 = x.mem.ptr.?;
+    try testing.expect(!std.mem.eql(u8, p, p2));
+
+    const v = k.rt();
+    // The added row: there on the writer, not on the view.
+    const added = try arrivalAt(a, try signedBy(a, kk().stranger, "/added", "", "v4"), 10);
+    try testing.expect((try x.rt.check(a, added)) == .ready);
+    const va = try v.check(a, added);
+    try testing.expectEqual(@as(i128, 404), va.refused.status);
+    // The grant: the stranger holds next.admin on the writer, not on the view.
+    const admin = try arrivalAt(a, try signedBy(a, kk().stranger, "/admin", "", "v5"), 11);
+    try testing.expect((try x.rt.check(a, admin)) == .ready);
+    try testing.expectEqual(@as(i128, 403), (try v.check(a, admin)).refused.status);
+    // The unique map: the admitted request is a replay on the writer, not on the view.
+    const again = try arrivalAt(a, once, 12);
+    try testing.expectEqual(@as(i128, 409), (try x.rt.check(a, again)).refused.status);
+    try testing.expect((try v.check(a, again)) == .ready);
+    // The view's routes are P's: equal to a fresh view's at P, and without /added.
+    var f = try Kern.fresh();
+    try testing.expect((try f.openView(x.mem.backend(), p, Kern.viewPeers(x))) == null);
+    defer f.close();
+    const rows_v = (try dispatch.current(a, k.store())).?;
+    try testing.expectEqualSlices(u8, try cbor.encode(a, try dispatch.valueOf(a, (try dispatch.current(a, f.store())).?)), try cbor.encode(a, try dispatch.valueOf(a, rows_v)));
+    try testing.expect(dispatch.forPath(rows_v, "/added") == null);
+    // A call on the view is told the state it reads: P, not the pointer's P'.
+    const res = try v.call(a, try appProg(x, "probe"), "input", "", null, 1_800_000_000_000);
+    try testing.expect(res.ok);
+    try testing.expectEqualSlices(u8, p, Value.cidOf((try cbor.decode(a, res.result)).get("state")).?);
+    try testing.expectEqualSlices(u8, p, (try k.store().state(a)).?);
+    try testing.expectEqualSlices(u8, p, try k.ix.?.stateCid(a));
+    try testing.expectEqualSlices(u8, p2, (try x.store().state(a)).?);
+    // The gate: a view refuses exactly the ops that write; a writer refuses none.
+    for ([_][]const u8{ "commit", "start", "drain", "append", "put", "putblock", "restore" }) |op|
+        try testing.expectEqualStrings(session.VIEW_WRITES_NOTHING, k.s.?.refusal(op).?);
+    for ([_][]const u8{ "check", "call", "tip", "get", "has", "head", "genesis", "routes", "state", "idle" }) |op|
+        try testing.expect(k.s.?.refusal(op) == null);
+    var w2 = Kern{ .run = x.run };
+    try testing.expect((try w2.openWriter(x.mem.backend(), Kern.writerPeers(x))) == null);
+    defer w2.close();
+    for ([_][]const u8{ "commit", "start", "drain", "append", "put", "putblock", "restore" }) |op|
+        try testing.expect(w2.s.?.refusal(op) == null);
+}
+
+test "WP-K1: a writer opened over an appended, unprocessed entry does not process it at the open; the next COMMIT processes it first, in log order, then appends" {
+    const x = try world(true);
+    defer x.deinit();
+    const a = x.a();
+    // A COMMIT whose step never ran: a runtime not started appends and returns (kick does nothing).
+    const rt2 = try scheduler.Runtime.init(testing.allocator, x.store(), x.run, .{ .ctx = x, .wallet = World.wallet_, .say = World.say });
+    defer rt2.deinit();
+    const c1 = try x.check(try signedBy(a, kk().stranger, "/user", "first", "L1"));
+    const o1 = try rt2.commit(a, c1.ready);
+    const left = o1.committed.entry;
+    try x.store().commit();
+    const n1 = Value.intOf((try x.store().get(a, left)).?.get("n")).?;
+    try testing.expectEqual(@as(i64, @intCast(n1)), try x.store().cursorGet());
+
+    var k = Kern{ .run = x.run };
+    try testing.expect((try k.openWriter(x.mem.backend(), Kern.writerPeers(x))) == null);
+    defer k.close();
+    try testing.expect(k.rt().started);
+    try testing.expectEqual(@as(i64, @intCast(n1)), k.rt().cursor); // not drained at the open
+    try testing.expectEqual(@as(usize, 0), (try threadsIn(a, k.store(), x.prog, left)).len);
+    // The next COMMIT: the leftover processed first (its thread), then the new entry appended after it.
+    const c2 = try k.rt().check(a, try x.arrival(try signedBy(a, kk().stranger, "/user", "second", "L2"), 0));
+    const o2 = try k.rt().commit(a, c2.ready);
+    try testing.expect(o2 == .committed);
+    try testing.expectEqual(@as(usize, 1), (try threadsIn(a, k.store(), x.prog, left)).len);
+    const e2 = (try k.store().get(a, o2.committed.entry)).?;
+    try testing.expectEqualSlices(u8, left, Value.cidOf(e2.get("prev")).?);
+    try testing.expectEqual(@as(i64, @intCast(n1 + 2)), k.rt().cursor);
+    try testing.expectEqualStrings("finished", o2.committed.state);
+}
+
+test "WP-K1 (B9 across opens): a fresh writer over a store stopped at a chain-stage entry — its CHECK as ever; its COMMIT finds the unfinished record again, refuses 503 ERR_HALTED, appends nothing, steps the record no further" {
+    const w = try stageWorld();
+    defer w.deinit();
+    const a = w.a();
+    const c = try w.arrive(try plain(a, "/door1", "FAIL-one"));
+    try testing.expectEqual(@as(i128, 500), c.answer.?.status);
+    try testing.expect(w.rt.halted != null);
+    try w.store().commit();
+    const stage = try threadsOf(w, try appProg(w, "chain"), c.entry);
+    try testing.expectEqual(@as(usize, 1), stage.len);
+
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    try testing.expect(k.rt().halted == null); // nothing processed at the open
+    const later = try k.rt().check(a, try w.arrival(try plain(a, "/door2", try beefsBody(a, &.{"BEEF-later"})), 0));
+    try testing.expect(later == .ready);
+    const o = try k.rt().commit(a, later.ready);
+    try testing.expect(o == .refused);
+    try testing.expectEqual(@as(i128, 503), o.refused.status);
+    try testing.expectEqualStrings("ERR_HALTED", o.refused.code.?);
+    try testing.expect(k.rt().halted != null);
+    try testing.expectEqualSlices(u8, c.entry, (try k.store().logTip(a)).?);
+    try testing.expectEqual((try k.store().get(a, c.entry)).?.get("n").?.int, k.rt().cursor);
+    try testing.expectEqual(@as(usize, 1), (try k.store().chainUpdates(a, stage[0])).?.len);
+    try testing.expectEqual(@as(usize, 0), (try threadsIn(a, k.store(), try appProg(w, "caller"), c.entry)).len);
+}
+
+test "WP-K1: a close writes nothing — a writer that checked and a view, closed: the pointer and the blocks as they were" {
+    const x = try world(true);
+    defer x.deinit();
+    const a = x.a();
+    const p = try a.dupe(u8, x.mem.ptr.?);
+    const blocks = x.mem.blocks.count();
+    var k = Kern{ .run = x.run };
+    try testing.expect((try k.openWriter(x.mem.backend(), Kern.writerPeers(x))) == null);
+    try testing.expect((try k.rt().check(a, try x.arrival(try plain(a, "/stored", "kept?"), 0))) == .ready);
+    k.close();
+    try testing.expect((try k.openView(x.mem.backend(), p, Kern.viewPeers(x))) == null);
+    try testing.expect((try k.rt().check(a, try x.arrival(try plain(a, "/stored", "kept?"), 0))) == .ready);
+    k.close();
+    try testing.expectEqualSlices(u8, p, x.mem.ptr.?);
+    try testing.expectEqual(blocks, x.mem.blocks.count());
+}
+
+test "WP-K1: a store in an older format is refused by the writer open and the view open, and stays as it was (no state record written over it)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem.init(testing.allocator);
+    defer mem.deinit();
+    const b = mem.backend();
+    // A format-12 state record with a log tip (format_test.zig's shape), at the pointer.
+    const tip = try cbor.block(a, cbor.string("an old log's tip"));
+    var m = cbor.MapBuilder.init(a);
+    try m.put("kind", S(index.STATE_KIND));
+    try m.put("format", cbor.int(12));
+    try m.put("log", .{ .cid = tip.cid });
+    try m.put("cursor", cbor.int(3));
+    try m.put("heads", .null);
+    var idx = cbor.MapBuilder.init(a);
+    try m.put("index", idx.value());
+    const old = try cbor.block(a, m.value());
+    try b.vt.put(b.ctx, tip.cid, tip.bytes);
+    try b.vt.put(b.ctx, old.cid, old.bytes);
+    try b.vt.setPointer(b.ctx, index.POINTER, old.cid);
+    const blocks = mem.blocks.count();
+    var k = Kern{ .run = try sharedRunner() };
+    const why = (try k.openWriter(b, .{ .ctx = &mem })).?;
+    try testing.expectEqualStrings(index.formatRefusal(12), why);
+    try testing.expect(k.s == null);
+    try testing.expectEqualStrings(index.formatRefusal(12), (try k.openView(b, old.cid, .{ .ctx = &mem })).?);
+    try testing.expectEqualSlices(u8, old.cid, mem.ptr.?);
+    try testing.expectEqual(blocks, mem.blocks.count());
 }

@@ -36,8 +36,10 @@ const shim = struct {
     /// function is an export). An instance handle, or < 0 (take_error).
     extern "skein_engine" fn instantiate(module: i32) i32;
     /// Run it: the start function first when `has_start`, then the entry
-    /// export. 0 returned; 1 the kernel aborted it; 2 trapped (take_error: the
-    /// engine's message); 3 out of fuel; < 0 another failure (take_error).
+    /// export. 0 returned; 1 the kernel aborted it; 3 out of fuel; 16 + t
+    /// trapped, t the trap's index in engine.zig `Trap` (the shim maps its
+    /// engine's trap to it; the kernel writes the text, `Trap.text`); < 0
+    /// another failure (take_error).
     extern "skein_engine" fn run(instance: i32, has_start: i32, entry: [*]const u8, entry_len: usize) i32;
     extern "skein_engine" fn release(instance: i32) void;
     extern "skein_engine" fn fuel_get(instance: i32) i64;
@@ -128,11 +130,9 @@ pub const Module = struct {
         return switch (code) {
             0 => .returned,
             1 => .aborted,
-            2 => blk: {
-                const msg = takeError(alloc);
-                break :blk if (session.aborted) .aborted else .{ .trapped = trapOf(msg) };
-            },
             3 => .{ .trapped = .out_of_fuel },
+            // A trap's number: 16 + its index in `Trap`, `out_of_fuel` (index 7, 23) excepted.
+            16...22 => if (session.aborted) .aborted else .{ .trapped = @enumFromInt(@as(u3, @intCast(code - 16))) },
             else => {
                 err_msg.* = takeError(alloc);
                 return if (code == -2) error.Instantiate else error.Call;
@@ -140,22 +140,6 @@ pub const Module = struct {
         };
     }
 };
-
-/// A trap from V8's message (Trap.v8Message is the other direction).
-fn trapOf(msg: []const u8) Trap {
-    inline for (@typeInfo(Trap).@"enum".fields) |f| {
-        const t: Trap = @enumFromInt(f.value);
-        if (t != .other and t != .out_of_fuel and std.mem.eql(u8, msg, t.v8Message())) return t;
-    }
-    if (std.mem.indexOf(u8, msg, "signature mismatch") != null) return .bad_signature;
-    if (std.mem.indexOf(u8, msg, "null function") != null) return .indirect_call_null;
-    if (std.mem.indexOf(u8, msg, "call stack") != null) return .stack_overflow;
-    if (std.mem.indexOf(u8, msg, "out of bounds") != null) {
-        if (std.mem.indexOf(u8, msg, "table") != null) return .table_out_of_bounds;
-        return .memory_out_of_bounds;
-    }
-    return .other;
-}
 
 // ------------------------------------------------------------------ fuel
 
