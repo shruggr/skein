@@ -14,6 +14,10 @@ const std = @import("std");
 const index = @import("index.zig");
 const runner = @import("runner.zig");
 const scheduler = @import("scheduler.zig");
+const cbor = @import("cbor");
+const cidm = @import("cid");
+const boot_rules = @import("boot_rules.zig");
+const Value = cbor.Value;
 
 pub const Kind = enum { writer, view };
 
@@ -62,4 +66,99 @@ pub fn open(gpa: std.mem.Allocator, ix: *index.Index, r: *runner.Runner, peers: 
     const s = try gpa.create(Session);
     s.* = .{ .gpa = gpa, .ix = ix, .rt = rt, .kind = kind };
     return .{ .ok = s };
+}
+
+// ---------------------------------------------------------------- skein_boot (WP-K6b)
+
+/// What `boot` made: the answer of skein_boot.
+pub const Answer = struct {
+    /// Entry 0 as appended (the log's tip).
+    entry: []const u8,
+    /// The genesis record.
+    genesis: []const u8,
+    /// The image's root git tree (the genesis `tree`).
+    tree: []const u8,
+    /// The installed apps' names, in install order.
+    apps: []const []const u8,
+    /// An installed app is named `chain`.
+    own_chain: bool,
+};
+
+/// `ok`: the instance is made (entry 0 appended and processed). `refused`: nothing was written.
+/// `need` (ruling Q1): the image installs entries outside it whose files were not given — those
+/// entries as its etc/apps.json writes them; nothing was written.
+pub const Booted = union(enum) { ok: Answer, refused: []const u8, need: []const []const u8 };
+
+/// What `dst` answers when it already holds an instance.
+pub const DST_NOT_EMPTY = "dst not empty: it has a state";
+
+/// skein_boot's work (step1-plan A6; wp/K6a-build.md, wp/K6b-plan.md): an instance made from a tree of
+/// files. `ix`: the caller's index over the new instance's store, loaded at its pointer (dropped by the
+/// caller afterwards, never committed by it); `src`: where the files' blobs are, by CID. Every rule is
+/// checked first (boot_rules.plan, pure): a refusal or a need writes nothing. Then a writer session on
+/// `ix` (closed before this returns: nothing stays open), the blobs copied from `src`, the plan's other
+/// blocks put, entry 0 appended as the `append` op does (appendGenesis) and processed as the `start` op
+/// does (start, then kick) — a first start. A failure after writing began is an error (the store's, or
+/// error.PointerMoved under WP-K2, error.SourceChanged, error.NotAppended, error.NotProcessed): `dst` may
+/// then hold blocks and even its pointer (entry 0 unprocessed); the host deletes the set.
+pub fn boot(gpa: std.mem.Allocator, a: std.mem.Allocator, ix: *index.Index, r: *runner.Runner, peers: scheduler.Peers, src: boot_rules.Source, args: Value) !Booted {
+    const in = switch (try boot_rules.inputOf(a, args)) {
+        .ok => |x| x,
+        .bad => |why| return .{ .refused = why },
+    };
+    if (ix.at.get() != null) return .{ .refused = DST_NOT_EMPTY };
+    const p = switch (try boot_rules.plan(a, in, src)) {
+        .ok => |x| x,
+        .refused => |why| return .{ .refused = why },
+        .need => |n| return .{ .need = n },
+    };
+
+    const s = switch (try open(gpa, ix, r, peers, .writer)) {
+        .ok => |x| x,
+        .refused => |why| return .{ .refused = why }, // an empty store is never refused
+    };
+    defer s.close();
+    const rt = s.rt;
+    // The blobs, read again from the source and checked against their CIDs (as skein_put_block does).
+    for (p.blobs) |c| {
+        const b = (try src.get(a, c)) orelse return error.SourceChanged;
+        if (!cidm.hashMatches(c, b)) return error.SourceChanged;
+        try rt.store.putBlock(c, b);
+    }
+    // Trees, modules, program records, app records, the genesis record (K6a's order).
+    for (p.blocks) |b| try rt.store.putBlock(b.cid, b.bytes);
+    // Entry 0, as the `append` op appends it (scheduler.zig appendGenesis).
+    const entry = switch (try rt.appendGenesis(a, p.entry)) {
+        .ok => |c| c,
+        .rejected, .invalid => return error.NotAppended,
+    };
+    // Processed, as the `start` op does it (WP-K1: resume, then the drain): a first start.
+    try rt.start();
+    rt.kick();
+    if (rt.failed) |err| return err; // WP-K2: a save failed
+    if (rt.cursor != 1) return error.NotProcessed; // kick swallows a step's error (it says it)
+    return .{ .ok = .{ .entry = entry, .genesis = p.genesis_cid, .tree = p.tree, .apps = p.apps, .own_chain = p.own_chain } };
+}
+
+/// skein_boot's answer: {entry, genesis, tree, apps, own_chain} | {need: [<entry>]}.
+pub fn bootValue(a: std.mem.Allocator, b: Booted) !?Value {
+    var m = cbor.MapBuilder.init(a);
+    switch (b) {
+        .refused => return null,
+        .need => |n| {
+            const l = try a.alloc(Value, n.len);
+            for (n, l) |x, *o| o.* = cbor.string(x);
+            try m.put("need", .{ .array = l });
+        },
+        .ok => |x| {
+            try m.put("entry", cbor.cidv(x.entry));
+            try m.put("genesis", cbor.cidv(x.genesis));
+            try m.put("tree", cbor.cidv(x.tree));
+            const l = try a.alloc(Value, x.apps.len);
+            for (x.apps, l) |n, *o| o.* = cbor.string(n);
+            try m.put("apps", .{ .array = l });
+            try m.put("own_chain", .{ .bool = x.own_chain });
+        },
+    }
+    return m.value();
 }

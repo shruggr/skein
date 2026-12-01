@@ -1800,3 +1800,380 @@ test "WP-K2: a view opened between a COMMIT's two saves answers as the state bef
     const o = try w.commit(ready1);
     try testing.expect(o == .committed);
 }
+
+// ---------------------------------------------------------------- skein_boot (WP-K6b)
+//
+// The committed image cases of WP-K6a (boot_rules_test.zig's fixtures: images/default and the app
+// copies under test/boot/) booted for real by session.boot — the logic skein_boot binds — into an
+// in-memory store, then opened and asked for their routes, heads and grants.
+
+const bt = @import("boot_rules_test.zig");
+const br = @import("boot_rules.zig");
+
+const BOOT_TIME = [2]i64{ 1764547200, 5 };
+
+fn filesValue(a: std.mem.Allocator, files: []const br.File) !Value {
+    const out = try a.alloc(Value, files.len);
+    for (files, out) |f, *o| {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("path", cbor.string(f.path));
+        try m.put("mode", cbor.string(f.mode.text()));
+        try m.put("blob", cbor.cidv(f.blob));
+        o.* = m.value();
+    }
+    return .{ .array = out };
+}
+
+fn bootArgs(a: std.mem.Allocator, image: []const br.File, apps: []const br.AppFiles, network: ?[]const u8) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("image", try filesValue(a, image));
+    var am = cbor.MapBuilder.init(a);
+    for (apps) |x| try am.put(x.entry, try filesValue(a, x.files));
+    try m.put("apps", am.value());
+    try m.put("identity", .{ .bytes = &bt.identity });
+    try m.put("handle", cbor.string("a"));
+    try m.put("domain", cbor.string("localhost"));
+    if (network) |n| try m.put("network", cbor.string(n));
+    const t = try a.alloc(Value, 2);
+    t[0] = cbor.int(BOOT_TIME[0]);
+    t[1] = cbor.int(BOOT_TIME[1]);
+    try m.put("time", .{ .array = t });
+    return m.value();
+}
+
+/// session.boot over `dst` (an index loaded at its pointer, dropped after, as skein_boot does).
+fn bootInto(a: std.mem.Allocator, r: *runner.Runner, dst: *Mem, src: *bt.Mem, args: Value) !session.Booted {
+    const ix = try index.Index.init(testing.allocator, dst.backend(), false);
+    defer ix.deinit();
+    _ = try ix.load();
+    return session.boot(testing.allocator, a, ix, r, .{ .ctx = dst }, src.source(), args);
+}
+
+fn booted(b: session.Booted) !session.Answer {
+    return switch (b) {
+        .ok => |x| x,
+        .refused => |why| {
+            std.debug.print("unexpected refusal: {s}\n", .{why});
+            return error.TestUnexpectedResult;
+        },
+        .need => return error.TestUnexpectedResult,
+    };
+}
+
+fn expectRefusedEmpty(b: session.Booted, want: []const u8, dst: *const Mem) !void {
+    switch (b) {
+        .refused => |why| if (std.mem.indexOf(u8, why, want) == null) {
+            std.debug.print("refusal: {s}\ndoes not name: {s}\n", .{ why, want });
+            return error.TestUnexpectedResult;
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expect(dst.ptr == null);
+    try testing.expectEqual(@as(u32, 0), dst.blocks.count());
+}
+
+/// The booted instance, opened as a writer: its route keys, in order.
+fn routeKeys(a: std.mem.Allocator, k: *Kern) ![]const []const u8 {
+    const rows = (try dispatch.current(a, k.store())) orelse &.{};
+    const out = try a.alloc([]const u8, rows.len);
+    for (rows, out) |x, *o| o.* = try std.fmt.allocPrint(a, "{s} {s}", .{ @tagName(x.kind), x.key });
+    return out;
+}
+
+fn expectWriterAt(a: std.mem.Allocator, k: *Kern, dst: *Mem, ans: session.Answer) !void {
+    try testing.expect((try k.openWriter(dst.backend(), .{ .ctx = dst })) == null);
+    try testing.expectEqual(@as(i64, 1), try k.store().cursorGet());
+    try testing.expectEqualSlices(u8, ans.entry, (try k.store().logTip(a)).?);
+    try testing.expectEqualSlices(u8, ans.tree, (try k.store().headTree(a, "main")).?);
+    const g = (try logm.genesisOf(a, k.store()));
+    try testing.expectEqualSlices(u8, ans.genesis, try cbor.cidOfValue(a, g));
+}
+
+test "K6b-1 skein_boot: the default image alone and the node image — booted, opened: routes, heads, genesis, no grants" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var k = try Kern.fresh();
+    var src = bt.Mem.init(a);
+
+    // The default image alone.
+    var d1 = Mem.init(testing.allocator);
+    defer d1.deinit();
+    var img = try bt.image(a, &src, null);
+    const x1 = try booted(try bootInto(a, k.run, &d1, &src, try bootArgs(a, img.items(), &.{}, null)));
+    try testing.expectEqual(@as(usize, 0), x1.apps.len);
+    try testing.expect(!x1.own_chain);
+    try testing.expectEqualStrings("d626899d22cf53741fbf0b2a937d5bc82d57d96d", try std.fmt.allocPrint(a, "{x}", .{@import("tree.zig").gitDigest(x1.tree).?}));
+    try testing.expectEqual(@as(usize, 2), d1.moved.items.len); // the entry's save, the processed save
+    try expectWriterAt(a, &k, &d1, x1);
+    const want1 = [_][]const u8{ "request /kernel/objects", "request /kernel/head", "request /kernel/route", "request /kernel/grant", "request /kernel/claim" };
+    const got1 = try routeKeys(a, &k);
+    try testing.expectEqual(want1.len, got1.len);
+    for (want1, got1) |w, g| try testing.expectEqualStrings(w, g);
+    try testing.expect(!grants.hasRoot(try grants.load(a, k.store())));
+    k.close();
+
+    // The node image: the chain app, regtest.
+    var d2 = Mem.init(testing.allocator);
+    defer d2.deinit();
+    var node = try bt.image(a, &src, "{\"install\": [\"../chain\"]}");
+    const chain = try bt.entry(a, &src, "chain");
+    const x2 = try booted(try bootInto(a, k.run, &d2, &src, try bootArgs(a, node.items(), &.{chain}, "regtest")));
+    try testing.expect(x2.own_chain);
+    try testing.expectEqual(@as(usize, 1), x2.apps.len);
+    try testing.expectEqualStrings("chain", x2.apps[0]);
+    try expectWriterAt(a, &k, &d2, x2);
+    const got2 = try routeKeys(a, &k);
+    try testing.expectEqual(@as(usize, 8), got2.len);
+    try testing.expectEqualStrings("event chain", got2[5]);
+    try testing.expectEqualStrings("event chain/proof", got2[6]);
+    try testing.expectEqualStrings("request /chain/rejected", got2[7]);
+    const rec_cid = (try k.store().headTree(a, "chain/app")).?;
+    const rec = k.store().getOpt(a, rec_cid).?;
+    try testing.expectEqualStrings("app", Value.str(rec.get("kind")).?);
+    const prog = k.store().getOpt(a, rec.get("programs").?.get("chain").?.cid).?;
+    try testing.expect(try k.store().has(prog.get("code").?.get("wasm").?.cid));
+    try testing.expect(try k.store().has(rec.get("tree").?.cid));
+    const g2 = try logm.genesisOf(a, k.store());
+    try testing.expectEqualStrings("regtest", Value.str(g2.get("defaults").?.get("walletNetwork")).?);
+    k.close();
+}
+
+test "K6b-2 skein_boot: the overlay as it is today, and chain + signer + wallet + swap with a root row — rows, programs, calls, services" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var k = try Kern.fresh();
+    var src = bt.Mem.init(a);
+
+    var d1 = Mem.init(testing.allocator);
+    defer d1.deinit();
+    const chain = try bt.entry(a, &src, "chain");
+    const overlay = try bt.entry(a, &src, "overlay");
+    var img = try bt.image(a, &src, "{\"install\": [\"../chain\", \"../overlay\"]}");
+    const x1 = try booted(try bootInto(a, k.run, &d1, &src, try bootArgs(a, img.items(), &.{ chain, overlay }, null)));
+    try testing.expectEqual(@as(usize, 2), x1.apps.len);
+    try testing.expectEqualStrings("overlay", x1.apps[1]);
+    try expectWriterAt(a, &k, &d1, x1);
+    const keys = try routeKeys(a, &k);
+    try testing.expectEqual(@as(usize, 23), keys.len);
+    try testing.expectEqualStrings("request /overlay/submit", keys[8]);
+    const rec = k.store().getOpt(a, (try k.store().headTree(a, "overlay/app")).?).?;
+    try testing.expectEqual(@as(usize, 4), rec.get("programs").?.map.len);
+    for (rec.get("programs").?.map) |p| {
+        const pr = k.store().getOpt(a, p.value.cid).?;
+        try testing.expect(try k.store().has(pr.get("code").?.get("wasm").?.cid));
+    }
+    k.close();
+
+    var d2 = Mem.init(testing.allocator);
+    defer d2.deinit();
+    const apps = [_]br.AppFiles{ chain, try bt.entry(a, &src, "signer"), try bt.entry(a, &src, "wallet"), try bt.entry(a, &src, "swap") };
+    var swap = try bt.image(a, &src,
+        \\{"install": ["../chain", "../signer", "../wallet", "../swap"],
+        \\ "routes": [{"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "amm.config.serve", "root": "www", "index": "index.html"}]}
+    );
+    const x2 = try booted(try bootInto(a, k.run, &d2, &src, try bootArgs(a, swap.items(), &apps, null)));
+    try expectWriterAt(a, &k, &d2, x2);
+    const grec = try grants.load(a, k.store());
+    try testing.expect(grants.mayCall(grec, "amm", "signer", "*"));
+    try testing.expect(grants.mayCall(grec, "amm", "wallet", "bsv"));
+    try testing.expect(grants.holdsService(grec, "signer", "signer"));
+    try testing.expect(!grants.holdsService(grec, "amm", "chain"));
+    const rows = (try dispatch.current(a, k.store())).?;
+    const last = rows[rows.len - 1].value;
+    try testing.expectEqualStrings("www", Value.str(last.get("root")).?);
+    try testing.expectEqualStrings("index.html", Value.str(last.get("index")).?);
+    k.close();
+}
+
+test "K6b-3 skein_boot: grants at birth (no claim row); a view at the booted state; the same args, the same instance" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var k = try Kern.fresh();
+    var src = bt.Mem.init(a);
+    const k1 = "03" ++ "bb" ** 32;
+    const k2 = "02" ++ "aa" ** 32;
+    var img = try bt.image(a, &src, null);
+    try img.set("etc/config.json", "{\"grants\": {\"root\": [\"" ++ k1 ++ "\", \"" ++ k2 ++ "\"]}}");
+    const args = try bootArgs(a, img.items(), &.{}, "test");
+
+    var d1 = Mem.init(testing.allocator);
+    defer d1.deinit();
+    const x1 = try booted(try bootInto(a, k.run, &d1, &src, args));
+    try expectWriterAt(a, &k, &d1, x1);
+    const root = grants.holders(try grants.load(a, k.store()), "root");
+    try testing.expectEqual(@as(usize, 2), root.len);
+    try testing.expectEqual(@as(u8, 0x02), root[0].bytes[0]); // byte order
+    const keys = try routeKeys(a, &k);
+    try testing.expectEqual(@as(usize, 4), keys.len);
+    for (keys) |key| try testing.expect(!std.mem.eql(u8, key, "request /kernel/claim"));
+    k.close();
+
+    // A view at the booted state answers the same routes.
+    try testing.expect((try k.openView(d1.backend(), d1.ptr.?, .{ .ctx = &d1 })) == null);
+    const vk = try routeKeys(a, &k);
+    try testing.expectEqual(keys.len, vk.len);
+    for (keys, vk) |x, y| try testing.expectEqualStrings(x, y);
+    k.close();
+
+    // Deterministic: the same arguments into another empty store, the same instance.
+    var d2 = Mem.init(testing.allocator);
+    defer d2.deinit();
+    const x2 = try booted(try bootInto(a, k.run, &d2, &src, args));
+    try testing.expectEqualSlices(u8, x1.entry, x2.entry);
+    try testing.expectEqualSlices(u8, x1.genesis, x2.genesis);
+    try testing.expectEqualSlices(u8, d1.ptr.?, d2.ptr.?);
+}
+
+test "K6b-4 skein_boot: exactly the blocks the instance uses go into dst; the source is not changed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const k = try Kern.fresh();
+    var src = bt.Mem.init(a);
+    var img = try bt.image(a, &src, "{\"install\": [\"../chain\"]}");
+    try img.add("node_modules/x", "ignored by the image rule");
+    try img.add(".git", "gitdir: elsewhere");
+    const ignored_blob = img.items()[img.items().len - 2].blob;
+    const dotgit_blob = img.items()[img.items().len - 1].blob;
+    const stray = try src.blob(a, "a block the host put that no file names");
+    const chain = try bt.entry(a, &src, "chain");
+    const in: br.Input = .{ .image = img.items(), .apps = &.{chain}, .identity = &bt.identity, .handle = "a", .domain = "localhost", .time = .{ .sec = BOOT_TIME[0], .nsec = BOOT_TIME[1] } };
+    const p = switch (try br.plan(a, in, src.source())) {
+        .ok => |x| x,
+        else => return error.TestUnexpectedResult,
+    };
+    const src_count = src.map.count();
+
+    var d = Mem.init(testing.allocator);
+    defer d.deinit();
+    _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{chain}, null)));
+    for (p.blobs) |c| try testing.expect(d.blocks.contains(c));
+    for (p.blocks) |b| try testing.expectEqualSlices(u8, b.bytes, d.blocks.get(b.cid).?);
+    for ([_][]const u8{ ignored_blob, dotgit_blob, stray }) |c| try testing.expect(!d.blocks.contains(c));
+    // Every git object in dst is one the plan names (the rest are entry 0 and its processing's records).
+    var it = d.blocks.keyIterator();
+    while (it.next()) |c| if (cidm.codecOf(c.*) == cidm.GIT_RAW) {
+        const named = for (p.blobs) |x| {
+            if (std.mem.eql(u8, x, c.*)) break true;
+        } else for (p.blocks) |b| {
+            if (std.mem.eql(u8, b.cid, c.*)) break true;
+        } else false;
+        try testing.expect(named);
+    };
+    try testing.expectEqual(src_count, src.map.count());
+}
+
+test "K6b-5 skein_boot: every refusal and a need leave dst without a block or a pointer; a store with a state is refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const k = try Kern.fresh();
+    var src = bt.Mem.init(a);
+    const chain = try bt.entry(a, &src, "chain");
+    const overlay = try bt.entry(a, &src, "overlay");
+    var img = try bt.image(a, &src, "{\"install\": [\"../chain\", \"../overlay\"]}");
+
+    const Case = struct { args: Value, want: []const u8 };
+    var cases = std.array_list.Managed(Case).init(a);
+    // Malformed arguments.
+    try cases.append(.{ .args = cbor.string("not a map"), .want = "args malformed" });
+    // A blob the source does not hold.
+    var missing = try bt.image(a, &src, null);
+    try missing.list.append(.{ .path = "nowhere", .mode = .file, .blob = (try @import("tree.zig").hashBlob(a, "never put")).cid });
+    try cases.append(.{ .args = try bootArgs(a, missing.items(), &.{}, null), .want = "blob" });
+    // No etc/routes.json; a gone form.
+    var none = bt.Files.init(a, &src);
+    try none.add("SOUL.md", "x");
+    try cases.append(.{ .args = try bootArgs(a, none.items(), &.{}, null), .want = "etc/routes.json: missing" });
+    var gone = try bt.image(a, &src, null);
+    try gone.add("etc/dispatch.json", "[]");
+    try cases.append(.{ .args = try bootArgs(a, gone.items(), &.{}, null), .want = "etc/dispatch.json: the old form is gone" });
+    // An unmet requires (the overlay before chain).
+    var before = try bt.image(a, &src, "{\"install\": [\"../overlay\", \"../chain\"]}");
+    try cases.append(.{ .args = try bootArgs(a, before.items(), &.{ overlay, chain }, null), .want = "requires chain/1" });
+    // An inside entry given in apps.
+    var inside = try bt.image(a, &src, "{\"install\": [\"apps/x\"]}");
+    try inside.addAll(try bt.app(a, &src, "{}", &.{}));
+    for (inside.list.items[inside.list.items.len - 1 ..]) |*f| f.path = "apps/x/etc/app.json";
+    try cases.append(.{ .args = try bootArgs(a, inside.items(), &.{.{ .entry = "apps/x", .files = chain.files }}, null), .want = "is inside the image" });
+    // A bad identity.
+    const good = try bootArgs(a, img.items(), &.{ chain, overlay }, null);
+    const es = try a.dupe(cbor.Entry, good.map);
+    for (es) |*e| if (std.mem.eql(u8, e.key, "identity")) {
+        e.value = .{ .bytes = &([_]u8{0x04} ** 33) };
+    };
+    try cases.append(.{ .args = .{ .map = es }, .want = "identity: not a public key" });
+    // FLIP-K4 / FLIP-K5: the A5-shaped overlay is refused today (boot_rules_test.zig's assertions);
+    // once K4 and K5 have merged it boots: own_chain false, its handler-less rows in `routes`,
+    // grants.holdsService(overlay, chain).
+    const a5 = try bt.entry(a, &src, "overlay-a5");
+    var a5img = try bt.image(a, &src, "{\"install\": [\"../overlay-a5\"]}");
+    try cases.append(.{ .args = try bootArgs(a, a5img.items(), &.{a5}, null), .want = "services: a list of kernel services (signer)" }); // FLIP-K5
+    try cases.append(.{ .args = try bootArgs(a, a5img.items(), &.{a5}, null), .want = "routes[0]: handler: \"<app>.<fn>\" or \"kernel.<op>\"" }); // FLIP-K4
+
+    for (cases.items) |c| {
+        var d = Mem.init(testing.allocator);
+        defer d.deinit();
+        expectRefusedEmpty(try bootInto(a, k.run, &d, &src, c.args), c.want, &d) catch |e| {
+            std.debug.print("case: {s}\n", .{c.want});
+            return e;
+        };
+    }
+
+    // A need: nothing written; given the files, the same call makes the instance.
+    var d = Mem.init(testing.allocator);
+    defer d.deinit();
+    switch (try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{chain}, null))) {
+        .need => |n| {
+            try testing.expectEqual(@as(usize, 1), n.len);
+            try testing.expectEqualStrings("../overlay", n[0]);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expect(d.ptr == null);
+    try testing.expectEqual(@as(u32, 0), d.blocks.count());
+    _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{ chain, overlay }, null)));
+
+    // dst holds an instance: refused, its pointer and blocks unchanged.
+    const ptr = try a.dupe(u8, d.ptr.?);
+    const count = d.blocks.count();
+    switch (try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{ chain, overlay }, null))) {
+        .refused => |why| try testing.expectEqualStrings(session.DST_NOT_EMPTY, why),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqualSlices(u8, ptr, d.ptr.?);
+    try testing.expectEqual(count, d.blocks.count());
+}
+
+test "K6b-6 skein_boot: a save refused after writing began fails the boot (WP-K2): at the entry's save no pointer; at the processed save the pointer names entry 0 unprocessed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const k = try Kern.fresh();
+    var src = bt.Mem.init(a);
+    var img = try bt.image(a, &src, null);
+    const args = try bootArgs(a, img.items(), &.{}, null);
+
+    var d1 = Mem.init(testing.allocator);
+    defer d1.deinit();
+    d1.refuse_at = 0;
+    try testing.expectError(error.PointerMoved, bootInto(a, k.run, &d1, &src, args));
+    try testing.expect(d1.ptr == null);
+    try testing.expect(d1.blocks.count() > 0); // the blocks put before: named by nothing (the host deletes the set)
+
+    var d2 = Mem.init(testing.allocator);
+    defer d2.deinit();
+    d2.refuse_at = 1;
+    d2.refuse_with = error.Store;
+    try testing.expectError(error.Store, bootInto(a, k.run, &d2, &src, args));
+    try testing.expectEqual(@as(usize, 1), d2.moved.items.len);
+    // The pointer names the entry's save: entry 0 appended, the cursor before it.
+    const ix = try index.Index.init(testing.allocator, d2.backend(), true);
+    defer ix.deinit();
+    try ix.loadAt(d2.ptr.?);
+    try testing.expect((try ix.store().logTip(a)) != null);
+    try testing.expectEqual(@as(i64, 0), try ix.store().cursorGet());
+}

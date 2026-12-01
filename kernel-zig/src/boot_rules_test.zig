@@ -19,20 +19,20 @@ const testing = std.testing;
 const Value = cbor.Value;
 const Allocator = std.mem.Allocator;
 
-const Mem = struct {
+pub const Mem = struct {
     map: std.StringHashMap([]const u8),
 
-    fn init(a: Allocator) Mem {
+    pub fn init(a: Allocator) Mem {
         return .{ .map = std.StringHashMap([]const u8).init(a) };
     }
-    fn source(m: *Mem) br.Source {
+    pub fn source(m: *Mem) br.Source {
         return .{ .ctx = m, .getFn = get };
     }
-    fn get(ctx: *anyopaque, _: Allocator, cid: []const u8) ?[]const u8 {
+    fn get(ctx: *anyopaque, _: Allocator, cid: []const u8) Allocator.Error!?[]const u8 {
         const m: *Mem = @ptrCast(@alignCast(ctx));
         return m.map.get(cid);
     }
-    fn blob(m: *Mem, a: Allocator, bytes: []const u8) ![]const u8 {
+    pub fn blob(m: *Mem, a: Allocator, bytes: []const u8) ![]const u8 {
         const h = try tree.hashBlob(a, bytes);
         try m.map.put(h.cid, h.object);
         return h.cid;
@@ -40,29 +40,29 @@ const Mem = struct {
 };
 
 /// A file list under construction.
-const Files = struct {
+pub const Files = struct {
     a: Allocator,
     mem: *Mem,
     list: std.array_list.Managed(br.File),
 
-    fn init(a: Allocator, mem: *Mem) Files {
+    pub fn init(a: Allocator, mem: *Mem) Files {
         return .{ .a = a, .mem = mem, .list = std.array_list.Managed(br.File).init(a) };
     }
-    fn add(f: *Files, path: []const u8, bytes: []const u8) !void {
+    pub fn add(f: *Files, path: []const u8, bytes: []const u8) !void {
         try f.list.append(.{ .path = path, .mode = .file, .blob = try f.mem.blob(f.a, bytes) });
     }
-    fn addAll(f: *Files, files: []const br.File) !void {
+    pub fn addAll(f: *Files, files: []const br.File) !void {
         try f.list.appendSlice(files);
     }
     /// Replace (or add) the file at `path`.
-    fn set(f: *Files, path: []const u8, bytes: []const u8) !void {
+    pub fn set(f: *Files, path: []const u8, bytes: []const u8) !void {
         for (f.list.items) |*x| if (std.mem.eql(u8, x.path, path)) {
             x.blob = try f.mem.blob(f.a, bytes);
             return;
         };
         try f.add(path, bytes);
     }
-    fn items(f: *Files) []const br.File {
+    pub fn items(f: *Files) []const br.File {
         return f.list.items;
     }
 };
@@ -70,7 +70,7 @@ const Files = struct {
 /// A folder's files as the host hands them (WP-H5): every regular file, `.git` skipped. The test
 /// also does not descend into directories the rules drop anyway (node_modules, zig-out,
 /// .zig-cache, zig-pkg), only to keep the walk of a real app folder short.
-fn walkDir(a: Allocator, mem: *Mem, dir_path: []const u8, skip_build: bool) ![]const br.File {
+pub fn walkDir(a: Allocator, mem: *Mem, dir_path: []const u8, skip_build: bool) ![]const br.File {
     const io = testing.io;
     var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
@@ -97,7 +97,7 @@ fn walkDir(a: Allocator, mem: *Mem, dir_path: []const u8, skip_build: bool) ![]c
     return out.items;
 }
 
-const identity = [_]u8{0x02} ++ [_]u8{0x11} ** 32;
+pub const identity = [_]u8{0x02} ++ [_]u8{0x11} ** 32;
 
 fn boot(a: Allocator, mem: *Mem, img_files: []const br.File, apps: []const br.AppFiles, network: ?[]const u8) !br.Outcome {
     return br.plan(a, .{ .image = img_files, .apps = apps, .identity = &identity, .handle = "a", .domain = "localhost", .network = network, .time = .{ .sec = 1764547200, .nsec = 5 } }, mem.source());
@@ -110,12 +110,16 @@ fn ok(out: br.Outcome) !br.Plan {
             std.debug.print("unexpected refusal: {s}\n", .{r});
             return error.TestUnexpectedResult;
         },
+        .need => |n| {
+            std.debug.print("unexpected need: {d} entries\n", .{n.len});
+            return error.TestUnexpectedResult;
+        },
     };
 }
 
 fn refused(out: br.Outcome, want: []const u8) !void {
     switch (out) {
-        .ok => {
+        .ok, .need => {
             std.debug.print("expected a refusal naming {s}\n", .{want});
             return error.TestUnexpectedResult;
         },
@@ -166,18 +170,18 @@ fn hexCid(a: Allocator, c: []const u8) ![]const u8 {
 const kernel_rows = [_][]const u8{ "path /kernel/objects", "path /kernel/head", "path /kernel/route", "path /kernel/grant", "path /kernel/claim" };
 
 /// The default image's files plus `etc/apps.json` = `apps_json` (if any).
-fn image(a: Allocator, mem: *Mem, apps_json: ?[]const u8) !Files {
+pub fn image(a: Allocator, mem: *Mem, apps_json: ?[]const u8) !Files {
     var f = Files.init(a, mem);
     try f.addAll(try walkDir(a, mem, "../images/default", false));
     if (apps_json) |j| try f.set("etc/apps.json", j);
     return f;
 }
 
-fn fixture(a: Allocator, mem: *Mem, name: []const u8) ![]const br.File {
+pub fn fixture(a: Allocator, mem: *Mem, name: []const u8) ![]const br.File {
     return walkDir(a, mem, try std.fmt.allocPrint(a, "test/boot/{s}", .{name}), false);
 }
 
-fn entry(a: Allocator, mem: *Mem, name: []const u8) !br.AppFiles {
+pub fn entry(a: Allocator, mem: *Mem, name: []const u8) !br.AppFiles {
     return .{ .entry = try std.fmt.allocPrint(a, "../{s}", .{name}), .files = try fixture(a, mem, name) };
 }
 
@@ -335,7 +339,7 @@ test "boot: calls and services — chain, signer, wallet and the swap app with a
 // ---------------------------------------------------------------- an app made in memory
 
 /// An app's files: etc/app.json = `manifest`, and a stand-in wasm at each of `bins`.
-fn app(a: Allocator, mem: *Mem, manifest: []const u8, bins: []const []const u8) ![]const br.File {
+pub fn app(a: Allocator, mem: *Mem, manifest: []const u8, bins: []const []const u8) ![]const br.File {
     var f = Files.init(a, mem);
     try f.add("etc/app.json", manifest);
     for (bins) |b| try f.add(b, "\x00asm\x01\x00\x00\x00");
@@ -598,7 +602,6 @@ test "boot: the image's refusals (R8-R30)" {
         .{ .path = "etc/apps.json", .bytes = "{\"install\": [{\"url\": \"https://x/y.tgz\", \"hash\": \"00\"}]}", .want = "etc/apps.json: want {install" },
         .{ .path = "etc/apps.json", .bytes = "{\"install\": [\"../x\", \"../x/\"]}", .want = "etc/apps.json: ../x listed twice" },
         .{ .path = "etc/apps.json", .bytes = "{\"install\": [\"../x\", \"../z/../x\"]}", .want = "../x listed twice" },
-        .{ .path = "etc/apps.json", .bytes = "{\"install\": [\"../x\", \"../w\"]}", .want = "etc/apps.json: ../w: no files given for it" },
         .{ .path = "etc/apps.json", .bytes = "{\"install\": [\"apps/w\"]}", .want = "etc/apps.json: apps/w is not a directory of the image" },
         .{ .path = "etc/apps.json", .bytes = "{\"install\": []}", .want = "args malformed: apps: ../x is not an entry" },
         .{ .path = "etc/apps.json", .bytes = "{\"install\": [\"../x\"], \"routes\": {}}", .want = "etc/apps.json: want {install" },
@@ -710,6 +713,37 @@ test "boot: an entry inside the image is read from the image, the app rule on it
     try testing.expectEqualSlices(u8, want, rec.get("tree").?.cid);
     // Its files given in `apps` as well: refused.
     try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "./apps/x/", .files = xa }}, null), "apps: ./apps/x/ is inside the image");
+}
+
+test "boot: outside entries with no files are answered as still needed, in the image's order, before any app is read (WP-K6b Q1)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem.init(a);
+    const chain = try entry(a, &mem, "chain");
+    const overlay = try entry(a, &mem, "overlay");
+    var img = try image(a, &mem, "{\"install\": [\"../chain\", \"./apps/x\", \"../overlay\"]}");
+    try img.add("apps/x/etc/app.json", "not JSON: never read while entries are needed");
+    const want_need = struct {
+        fn f(out: br.Outcome, want: []const []const u8) !void {
+            switch (out) {
+                .need => |n| try expectNames(want, n),
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    }.f;
+    // None given: both outside entries, exactly as written, in order; the inside one is not named.
+    try want_need(try boot(a, &mem, img.items(), &.{}, null), &.{ "../chain", "../overlay" });
+    // One given: the other.
+    try want_need(try boot(a, &mem, img.items(), &.{chain}, null), &.{"../overlay"});
+    // All given: the apps are read (the inside one's manifest refused now).
+    try refused(try boot(a, &mem, img.items(), &.{ chain, overlay }, null), "apps/x: etc/app.json: not JSON");
+    // An entry given that the image does not list is refused, needed or not.
+    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../w", .files = chain.files }}, null), "args malformed: apps: ../w is not an entry");
+    // The image's own refusals come first (no etc/routes.json: refused, not a need).
+    var bare = Files.init(a, &mem);
+    try bare.add("etc/apps.json", "{\"install\": [\"../chain\"]}");
+    try refused(try boot(a, &mem, bare.items(), &.{}, null), "etc/routes.json: missing");
 }
 
 test "boot: grants at birth and the claim row; the instance's facts (R18-R22, R77-R79; Q3, Q7)" {
@@ -846,6 +880,10 @@ test "boot: SKEIN_K6A_COMPARE — print what the kernel would hold for each imag
             .ok => |p| p,
             .refused => |r| {
                 try out.print("case {s}\nrefused {s}\n", .{ name, r });
+                continue;
+            },
+            .need => |n| {
+                try out.print("case {s}\nneed {d}\n", .{ name, n.len });
                 continue;
             },
         };

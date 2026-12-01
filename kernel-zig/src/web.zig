@@ -32,6 +32,12 @@
 //                                                   putblock restore append head genesis routes check commit call
 //                                                   idle state; a chain holder's headers chain-import chain
 //                                                   chain-holds chain-at (kernel-zig/README.md, "The host surface")
+//   skein_boot(src, dst, args, n) → n | < 0         WP-K6b: an instance made from a tree of files (A6): the
+//                                                   files' git blobs in store `src`, the new instance's store
+//                                                   `dst` (no state pointer); args dag-cbor {image, apps,
+//                                                   identity, handle, domain, network?, time} → {entry,
+//                                                   genesis, tree, apps, own_chain} | {need: [<entry>]};
+//                                                   nothing open before or after (session.zig boot)
 //   skein_replay(src, dst) → n                      `skein-kernel replay`: the source store's log into dst, no
 //                                                   wallet; the same JSON report
 //   skein_host_call(instance, index, nargs, memlen) → 0 | 1   a program's import (engine_v8.zig)
@@ -54,6 +60,7 @@ const chainlib = @import("chainlib");
 const WebStore = @import("web_store.zig").WebStore;
 const indexm = @import("index.zig");
 const session = @import("session.zig");
+const boot_rules = @import("boot_rules.zig");
 const Value = cbor.Value;
 
 const gpa = std.heap.wasm_allocator;
@@ -497,6 +504,49 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         return reply(a, m.value(), null, null);
     }
     return reply(a, null, "unknown op", null);
+}
+
+// ------------------------------------------------------------------ boot (WP-K6b)
+
+/// The files' source for skein_boot: the shim's store `id`, read by CID (no index over it, nothing
+/// written to it).
+const BootSource = struct {
+    id: u32,
+    fn get(ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) std.mem.Allocator.Error!?[]const u8 {
+        const r: *BootSource = @ptrCast(@alignCast(ctx));
+        return WebStore.readBlock(r.id, a, cid);
+    }
+};
+
+/// skein_boot(src, dst, args, n): an instance made from a tree of files (step1-plan A6 as K6a built
+/// it; session.zig boot). Refused while anything is open; nothing is open after it. The answer:
+/// {entry, genesis, tree, apps, own_chain} (made) | {need: [<entry>]} (nothing written: give those
+/// entries' files and call again); < 0: a refusal (nothing written) or "boot: <error>" (a failure
+/// after writing began: the host deletes `dst`).
+export fn skein_boot(src: u32, dst: u32, args: [*]const u8, args_len: usize) i32 {
+    if (sess != null or hc != null) return fail("already open");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = cbor.decode(a, args[0..args_len]) catch return fail("args malformed: not dag-cbor");
+    const r = getRunner() catch |err| return bootFailed(a, err);
+    const d = WebStore.open(gpa, dst, false) catch |err| return bootFailed(a, err);
+    defer d.drop();
+    var bs = BootSource{ .id = src };
+    const out = session.boot(gpa, a, d.ix, r, .{
+        .ctx = @ptrCast(d),
+        .wallet = pWallet,
+        .emit = pEmit,
+        .on_answer = pOnAnswer,
+        .say = pSay,
+        .now_ns = pNow,
+    }, .{ .ctx = &bs, .getFn = BootSource.get }, v) catch |err| return bootFailed(a, err);
+    if (out == .refused) return fail(out.refused);
+    return setValue(a, (session.bootValue(a, out) catch |err| return bootFailed(a, err)).?);
+}
+
+fn bootFailed(a: std.mem.Allocator, err: anyerror) i32 {
+    return fail(std.fmt.allocPrint(a, "boot: {s}", .{@errorName(err)}) catch "boot: failed");
 }
 
 // ------------------------------------------------------------------ replay
