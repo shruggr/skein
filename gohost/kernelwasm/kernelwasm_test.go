@@ -11,7 +11,8 @@ import (
 	"time"
 )
 
-// A FRESH build in kernel-zig/zig-out (newer than every kernel source file) must equal the committed
+// A FRESH build in kernel-zig/zig-out (the release build, `zig build web --release`, as update.sh makes it; a debug
+// build there differs and fails this) (newer than every kernel source file) must equal the committed
 // copy: else the kernel changed and this copy was not refreshed (run ./update.sh). A build older than
 // the sources is stale and proves nothing; no build: nothing to compare.
 func TestCopyMatchesAFreshBuild(t *testing.T) {
@@ -19,7 +20,7 @@ func TestCopyMatchesAFreshBuild(t *testing.T) {
 	built := filepath.Join(kz, "zig-out", "web", "skein-kernel.wasm")
 	st, err := os.Stat(built)
 	if err != nil {
-		t.Skipf("no kernel build at %s (cd kernel-zig && zig build web): nothing to compare", built)
+		t.Skipf("no kernel build at %s (cd kernel-zig && zig build web --release): nothing to compare", built)
 	}
 	newest := time.Time{}
 	var newestPath string

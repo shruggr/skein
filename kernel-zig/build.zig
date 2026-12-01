@@ -19,10 +19,18 @@
 // dependency, fetched by URL+hash). scripts/sdk-local.sh overrides it with
 // a sibling checkout for development.
 //
-// The browser build (issue #35): `zig build web`, or any wasm target
+// The browser build (issue #35): `zig build web --release`, or any wasm target
 // (`zig build -Dtarget=wasm32-freestanding`) → zig-out/web/skein-kernel.wasm,
 // the same kernel with the engine and the store behind the JS shim
 // (src/web.zig; kernel-zig/web/). Needs neither wasmtime nor SQLite.
+// Without `--release` every build here is a DEBUG build (Zig picks Debug when
+// a preferred mode is set and --release is not given); `--release` is
+// ReleaseSafe. Everything that runs the wasm kernel runs the release build.
+//
+// `zig build web-poison --release` → zig-out/web-poison/skein-kernel.wasm: a
+// test build whose program-memory mirror is overwritten on every host call
+// (engine_v8.zig, `mirror_poison`), for kernel-zig/web/kernel.test.js. It is
+// never shipped (not in `zig build web`, the package or the Go copy).
 const std = @import("std");
 
 /// The wasmtime C API release the kernel is built against (scripts/wasmtime-c-api.sh fetches it).
@@ -33,10 +41,14 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
 
     const web_target = if (target.result.cpu.arch.isWasm()) target else b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
-    const web = webKernel(b, web_target, optimize);
+    const web = webKernel(b, web_target, optimize, false, "web");
     sdkImports(b, web.artifact.root_module, web_target, optimize);
     chainImport(b, web.artifact.root_module, web_target, optimize);
     b.step("web", "the browser build: zig-out/web/skein-kernel.wasm").dependOn(&web.step);
+    const web_poison = webKernel(b, web_target, optimize, true, "web-poison");
+    sdkImports(b, web_poison.artifact.root_module, web_target, optimize);
+    chainImport(b, web_poison.artifact.root_module, web_target, optimize);
+    b.step("web-poison", "the browser build for tests, its program-memory mirror overwritten on every host call: zig-out/web-poison/skein-kernel.wasm").dependOn(&web_poison.step);
     if (target.result.cpu.arch.isWasm()) {
         b.getInstallStep().dependOn(&web.step);
         return;
@@ -82,7 +94,8 @@ pub fn build(b: *std.Build) void {
     b.step("test", "run the unit tests").dependOn(&trun.step);
 }
 
-fn webKernel(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.InstallArtifact {
+/// `poison`: the test build (engine_v8.zig `mirror_poison`), installed under zig-out/<dir>.
+fn webKernel(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, poison: bool, dir: []const u8) *std.Build.Step.InstallArtifact {
     const mod = b.createModule(.{
         .root_source_file = b.path("src/web.zig"),
         .target = target,
@@ -91,6 +104,9 @@ fn webKernel(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         // No DWARF in what the page downloads (4.2 → 2.7 MB); panics still report their message.
         .strip = true,
     });
+    const opts = b.addOptions();
+    opts.addOption(bool, "mirror_poison", poison);
+    mod.addOptions("build_options", opts);
     // LLVM and LLD in every mode: Zig's own x86_64 backend and linker (its Debug default there)
     // leave every symbol of the static libwasmtime.a undefined.
     const exe = b.addExecutable(.{ .name = "skein-kernel", .root_module = mod, .use_llvm = true, .use_lld = true });
@@ -98,7 +114,7 @@ fn webKernel(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     exe.rdynamic = true;
     // The kernel's own stack (its shadow stack in linear memory): deep enough for the scheduler's recursion.
     exe.stack_size = 8 << 20;
-    return b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "web" } } });
+    return b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = dir } } });
 }
 
 /// The SDK's codecs, as the modules the kernel imports by name.

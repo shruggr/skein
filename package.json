@@ -15,7 +15,8 @@
     "typecheck": "tsc --noEmit",
     "web:typecheck": "echo 'web/kernel: not in the first cut (skein next): it boots by code genesis and the mail program (build H1 B1); not typechecked'",
     "build": "tsc -p tsconfig.build.json",
-    "build:kernel": "cd kernel-zig && zig build web",
+    "build:kernel": "cd kernel-zig && zig build web --release",
+    "build:kernel:test": "cd kernel-zig && zig build web-poison --release",
     "prepack": "npm run build && npm run build:kernel",
     "prepare": "patch-package"
   },

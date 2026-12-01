@@ -442,3 +442,58 @@ test("kernel.js (WP-K5): the chain service — a handler-less row's chain.beef a
   assert.ok(call("check", req("/submit", beef)).ok.handoff);
   k.close();
 });
+
+// WP-K8: the program-memory mirror (engine_v8.zig) is never cleared, so the kernel must read a byte of a
+// program's memory only after fetching its page in the same host call. The test build
+// (zig-out/web-poison: `npm run build:kernel:test`, never shipped) overwrites the whole mirror at the start
+// of every host call with a byte that changes per call: a read that skipped the fetch sees that byte, never
+// the program's. The same calls on both builds answer byte for byte the same, and each echo is exact.
+// Bodies cross 4 KiB pages and differ per call, so no earlier call or run leaves the right bytes behind.
+const POISONED = fileURLToPath(new URL("../zig-out/web-poison/skein-kernel.wasm", import.meta.url));
+
+test("kernel.js (WP-K8): every byte read of a program's memory is fetched in the same call — the poisoned test build answers byte for byte as the real one", async () => {
+  assert.ok(existsSync(POISONED), `no poisoned test kernel at ${POISONED}: build it first with \`npm run build:kernel:test\` (cd kernel-zig && zig build web-poison --release)`);
+  const wasm = readFileSync(fileURLToPath(new URL("../test/call/next.wasm", import.meta.url)));
+  const mod = CID.create(1, 0x55, await sha256.digest(wasm));
+  // The app `next` holds the chain service and the host answers it, so `chainstate` goes through the
+  // `chain` import, the host and back (take, error): more host calls per run over the same pages.
+  const peers = { notify() {}, request: (op, v) => ({ ok: encode(op === "chain" && decode(v).op === "state" ? { root: null } : { pass: {} }) }) };
+  const open = async (file) => {
+    const k = await Kernel.load(readFileSync(file), { stores: { 1: new MemoryStore() }, peers });
+    k.open(1);
+    const raw = (op, v) => k.call(encode({ op, v: v ?? null }));
+    assert.ok(decode(raw("putblock", { cid: mod, bytes: wasm })).ok);
+    const prog = decode(raw("put", { kind: "program", name: "next", app: "next", code: { wasm: mod }, inputs: {}, services: [], description: "" })).ok;
+    const app = decode(raw("put", { kind: "app", name: "next", programs: { main: prog } })).ok;
+    const g = decode(raw("put", { kind: "genesis", identity: IDENTITY, handle: "glue", domain: "example.com", routes: [ROW], heads: { "next/app": app }, services: { next: ["chain"] } }));
+    decode(raw("append", { kind: "log", prev: null, n: 0, time: [1, 0], genesis: g.ok }));
+    decode(k.start());
+    assert.ok(CID.asCID(prog));
+    return { k, raw, prog };
+  };
+  const real = await open(WASM);
+  const poisoned = await open(POISONED);
+  assert.equal(String(poisoned.prog), String(real.prog));
+  const body = (n, seed) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed * 7 + (i >> 12)) & 0xff);
+  const calls = [];
+  for (const [i, n] of [0, 1, 4095, 4096, 4097, 9000, 20000, 9000, 4097, 70000].entries()) {
+    calls.push({ fn: "principal", body: body(n, i) });
+    calls.push({ fn: "pass" }, { fn: "reject" }, { fn: "chainstate", arg: { op: "state" } }, { fn: "chainstate", arg: { op: "nothing" } });
+  }
+  for (const c of calls) {
+    const arg = c.body ? encode({ body: c.body }) : c.arg ? encode(c.arg) : new Uint8Array();
+    const v = { program: real.prog, fn: c.fn, arg, now: 1 };
+    const a = Buffer.from(real.raw("call", v));
+    const b = Buffer.from(poisoned.raw("call", v));
+    assert.ok(b.equals(a), `${c.fn} ${c.body?.length ?? ""}: the poisoned build answered ${JSON.stringify(decode(b))}, the real one ${JSON.stringify(decode(a))}`);
+    const r = decode(a).ok;
+    assert.ok(r, `${c.fn}: ${JSON.stringify(decode(a))}`);
+    if (c.fn === "chainstate") assert.equal(r.ok, true, JSON.stringify(r));
+    if (c.body) {
+      assert.equal(r.ok, true, JSON.stringify(r));
+      assert.deepEqual(decode(r.result).pass.principal, c.body);
+    }
+  }
+  real.k.close();
+  poisoned.k.close();
+});

@@ -50,6 +50,11 @@ jobs:
         working-directory: kernel-zig
         run: mise exec -- zig build --release && mise exec -- zig build web --release
 
+      # The test build of the wasm kernel (its program-memory mirror poisoned on every host call,
+      # zig-out/web-poison) that kernel-zig/web/kernel.test.js runs beside the real one. Never shipped.
+      - name: Build the poisoned test kernel
+        run: npm run build:kernel:test
+
       - name: The kernel's unit tests
         working-directory: kernel-zig
         run: mise exec -- zig build test --summary all

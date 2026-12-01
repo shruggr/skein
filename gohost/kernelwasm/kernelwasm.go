@@ -1,5 +1,5 @@
 // Package kernelwasm is the wasm kernel the Go host runs: a committed copy of
-// kernel-zig/zig-out/web/skein-kernel.wasm (`zig build web`), embedded in the binary.
+// kernel-zig/zig-out/web/skein-kernel.wasm (`zig build web --release`; a plain `zig build web` is a debug build), embedded in the binary.
 //
 // THE RULE: a commit that changes the kernel refreshes this copy (./update.sh) in the same commit.
 // kernelwasm_test.go fails when a fresh build in kernel-zig/zig-out differs from the copy.

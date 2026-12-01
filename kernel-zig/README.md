@@ -106,8 +106,10 @@ skein-kernel fuel <store.db> [--since n]   fuel per thread and in total
 skein-kernel migrate --from <store> --into rocksdb:<db dir> --set <handle>
 ```
 
-(skein next: `serve` and `shell` are gone.) `zig build web` builds zig-out/web/skein-kernel.wasm,
-which src/host/wasm-kernel.ts loads.
+(skein next: `serve` and `shell` are gone.) `zig build web --release` builds zig-out/web/skein-kernel.wasm,
+which src/host/wasm-kernel.ts loads. A plain `zig build web` (no `--release`) is a DEBUG build (about
+2.2× the size and slower); everything that runs the wasm kernel — the package, the Go host's copy
+(`gohost/kernelwasm/update.sh`), CI, the tests — runs the release build.
 
 ## Fuel (issue #5)
 
@@ -895,7 +897,8 @@ store behind a small JS shim. Nothing else changes: log, scheduler, index/MST,
 cbor/cid, vfs, syscalls, wasi and the programs compile as they are.
 
 ```
-cd kernel-zig && mise exec -- zig build web      # → zig-out/web/skein-kernel.wasm (2.4 MB, stripped)
+cd kernel-zig && mise exec -- zig build web --release  # → zig-out/web/skein-kernel.wasm (1.4 MB, stripped; without --release: a debug build)
+mise exec -- zig build web-poison --release      # → zig-out/web-poison/: the test build (npm run build:kernel:test), never shipped
 mise exec -- zig build -Dtarget=wasm32-freestanding   # the same (any wasm target builds only the web kernel)
 node --experimental-strip-types web/kernel/serve.ts   # the proof page on :4401 (builds web/kernel/dist)
 ```
@@ -966,7 +969,9 @@ wake, as natively: same records. The program's memory is not the kernel's:
 during a host call the callback's `mem` is a mirror in the kernel's memory,
 whose 4 KiB pages are fetched on first touch and written back when the call
 returns (nothing else runs in the program meanwhile, and nested instances each
-have their own mirror).
+have their own mirror). The mirror's buffer is never cleared, so a byte of it is
+read only after its page was fetched in that call; the test build
+`zig build web-poison` overwrites it on every host call to prove that.
 
 **Fuel by instrumentation** (`src/wasm_fuel.zig`). The kernel rewrites each
 module before handing it to the engine (wasmtime or V8) to count its own fuel
@@ -1081,7 +1086,7 @@ dispatch, the scheduler, program execution, the signer import, content
 addressing: everything below but the native host's files. It builds two
 ways from the same source:
 
-- **`zig build web`** → `zig-out/web/skein-kernel.wasm` (`web.zig` the
+- **`zig build web --release`** → `zig-out/web/skein-kernel.wasm` (`web.zig` the
   exported ABI, `engine_v8.zig` the engine through the host's wasm runtime,
   `web_store.zig` the host's store by id): **the node host loads it**, one
   per active instance on a worker thread, its storage the host's own (one
