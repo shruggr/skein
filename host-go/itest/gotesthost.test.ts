@@ -44,7 +44,7 @@ const canned = {
   p2p: [{ peerId: "16Uiu2HAm", addrs: ["/ip4/127.0.0.1/tcp/1"], handlesOn: ["a", "c"] }],
   "p2p-fetch": [{ status: 200, headers: { "content-type": "text/plain" }, body: b64("hi") }],
   frames: [[], [{ handle: "a", peer: "16Uiu2HAm", method: "POST", path: "/1color/syncFrame", query: "", topics: "tm_x", hex: Buffer.from(dagCbor.encode({ kind: "locator" })).toString("hex"), status: 200 }], []],
-  "GET /@ov/events/overlay/topic/tx/?after=3.1.bafyreihxwzmvxhcre6zcry7zno5eqkkmybuqwul3ddksopxvlx25rpblcy&latest=1": [[{ id: `4.0.${CID2}`, event: "overlay/topic/tx/t1", data: '{"verdict":"admitted"}' }]],
+  "GET /@ov/events/overlay/topic/tx/?after=3.1.bafyreihxwzmvxhcre6zcry7zno5eqkkmybuqwul3ddksopxvlx25rpblcy&latest=1": [[{ id: `4.0.${CID2}`, event: "overlay/topic/tx/t1", record: { verdict: "admitted", topics: { tm_demo: {} } } }]],
 };
 const cannedFile = join(scratch, "canned.json");
 writeFileSync(cannedFile, JSON.stringify(canned));
@@ -58,7 +58,8 @@ const sent = (home: string) => requests(home).map((r) => JSON.parse(r.line) as R
 test("SKEIN_TEST_HOSTS: go | node, comma-separated; unset: go", () => {
   assert.deepEqual(hostKinds(undefined), ["go"]);
   assert.deepEqual(hostKinds("go, node"), ["go", "node"]);
-  assert.throws(() => hostKinds("go,rust"), /SKEIN_TEST_HOSTS: go \| node/);
+  assert.deepEqual(hostKinds("go-pebble,node"), ["go-pebble", "node"]);
+  assert.throws(() => hostKinds("go,rust"), /SKEIN_TEST_HOSTS: go \| go-pebble \| node/);
 });
 
 test("host.env from the options: first-cut's, libp2p, one-key; the options with no Go setting refused by name", () => {
@@ -67,6 +68,8 @@ test("host.env from the options: first-cut's, libp2p, one-key; the options with 
     "SKEIN_LIBP2P_LISTEN=/ip4/127.0.0.1/tcp/0,/ip4/127.0.0.1/tcp/0/ws", "SKEIN_LIBP2P_BOOTSTRAP=off", "SKEIN_LIBP2P_DHT=off", "SKEIN_LIBP2P_UPNP=off", "SKEIN_LIBP2P_MDNS=off"]);
   assert.ok(hostEnvOf({ libp2p: "one-key", idleMs: 50 }, 1, "/h/host.key").includes("SKEIN_KEY_FILE=/h/host.key"));
   assert.ok(hostEnvOf({ idleMs: 50 }, 1).includes("SKEIN_IDLE_MS=50"));
+  assert.ok(hostEnvOf({}, 1, undefined, "/h/store.pebble").includes("SKEIN_STORE_PEBBLE=/h/store.pebble"), "go-pebble: the Go host's second engine");
+  assert.ok(!hostEnvOf({}, 1).some((l) => l.startsWith("SKEIN_STORE")), "go: the default engine (SQLite, <home>/store.sqlite)");
   assert.ok(hostEnvOf({ arc: { url: "http://127.0.0.1:9", token: "tk", events: "http://127.0.0.1:9/ev" }, headersUrl: "http://127.0.0.1:8" }, 1).join("\n").includes("SKEIN_ARC_URL=http://127.0.0.1:9\nSKEIN_ARC_TOKEN=tk\nSKEIN_ARC_EVENTS_URL=http://127.0.0.1:9/ev\nSKEIN_HEADERS_URL=http://127.0.0.1:8"));
   assert.throws(() => hostEnvOf({ now: () => ({ ms: 0 }) as never }, 1), /not mapped: testHost option now/);
   assert.throws(() => hostEnvOf({ rocks: true }, 1), /not mapped: testHost option rocks/);
@@ -135,7 +138,10 @@ test("against the stub: each member → its I.19 op (checked by the stub) or its
   // events over the wire.
   const ev = await h.router.events.read("ov", { name: "overlay/topic/tx/", prefix: true, after: { s: 3, i: 1, thread: CID.parse(CID1) }, latest: true });
   assert.deepEqual(ev.map((d) => d.event), ["overlay/topic/tx/t1"]);
+  assert.equal(ev[0]!.data, '{"topics":{"tm_demo":{}},"verdict":"admitted"}', "the wire's record read back as Delivered.data (events.ts dataOf: DAG-JSON)");
   assert.deepEqual(await h.router.events.read("ov", { name: "chain/tx/a b", prefix: false }), []);
+  assert.deepEqual(await h.router.events.read("ov", { name: "chain/tx/a b" }), [], "no prefix field: an exact name (first-cut:161)");
+  await assert.rejects(h.router.events.read("ov", { name: "chain/tx/" }), /not mapped: router.events.read/);
   await assert.rejects(h.router.events.read("ov", { name: "chain/tx", prefix: true }), /not mapped: router.events.read/);
   // first-cut:177-183: the stand-in p2p, the catch-up, its publishes.
   assert.equal(h.router.p2p, undefined, "no libp2p: no p2p");
@@ -170,7 +176,7 @@ test("against the stub: each member → its I.19 op (checked by the stub) or its
   assert.deepEqual(dagCbor.decode(Buffer.from(ops[17]!.body as string, "base64")), { kind: "status", txid: "t4", txStatus: "REJECTED" });
   assert.deepEqual(ops[18], { op: "catchup", handle: "ov" });
   const urls = readFileSync(join(h.home, "stub-http.jsonl"), "utf8").trim().split("\n").map((l) => (JSON.parse(l) as { url: string }).url).filter((u) => u.includes("/events/"));
-  assert.deepEqual(urls, [`/@ov/events/overlay/topic/tx/?after=3.1.${CID1}&latest=1`, "/@ov/events/chain/tx/a%20b"]);
+  assert.deepEqual(urls, [`/@ov/events/overlay/topic/tx/?after=3.1.${CID1}&latest=1`, "/@ov/events/chain/tx/a%20b", "/@ov/events/chain/tx/a%20b"]);
 
   // A restart (`reuse`): the same kind, home and keys.
   await h.router.stop();
@@ -239,11 +245,17 @@ test("an op the Go host lacks: named, with I.19 and GH10", { timeout: 60_000 }, 
   resetHostOrder();
   process.env.SKEIN_TEST_HOSTS = "go";
   const f = join(scratch, "canned-gone.json");
-  writeFileSync(f, JSON.stringify({ settled: [{ error: 'want {op: "message", handle, request}' }] }));
+  writeFileSync(f, JSON.stringify({ settled: [{ error: 'want {op: "message", handle, request}' }], catchup: [{ error: 'want {op: "message", handle, request}' }] }));
   process.env.STUB_CANNED = f;
   try {
     const h = await testHost(t, {});
     await assert.rejects(h.router.settled(), /this Go host has no test op settled \(I\.19, GH10; SKEIN_TEST_CONTROL=on\)/);
+    // first-cut:181-182: the catch-up the adapter starts untracked by the test; its op missing is thrown at `settled`,
+    // not swallowed (no publishes would otherwise read as "nothing to announce").
+    const r = h.router as unknown as { p2p?: unknown; catchUpAnnouncements(l: unknown): void };
+    r.p2p = { node: () => ({}), publish: async () => ({}) };
+    try { r.catchUpAnnouncements({ handle: "ov" }); } finally { r.p2p = undefined; }
+    await assert.rejects(h.router.settled(), /op catchup: this Go host has no test op catchup/);
   } finally { process.env.STUB_CANNED = cannedFile; }
 });
 
