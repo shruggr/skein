@@ -124,3 +124,73 @@ test("kernel.js: a program's trap comes back as its number; the kernel writes it
   const ok = run("trap", trapModule({ body: [] }));
   assert.equal(ok.ok, true, JSON.stringify(ok));
 });
+
+// WP-K1: one kernel opened, closed, opened again, and opened as a view.
+test("kernel.js: open, close, open again; a view at a state answers reads and refuses every write; one open at a time", async () => {
+  const store = new MemoryStore();
+  const k = await Kernel.load(readFileSync(WASM), { stores: { 1: store }, peers: { notify() {} } });
+  const call = (op, v) => decode(k.call(encode({ op, v: v ?? null })));
+  const empty = new Uint8Array();
+  const nothing = { request: { kind: "request", payload: { method: "GET", path: "/nothing", query: "", headers: {}, body: empty } }, time: [2, 0] };
+
+  k.open(1);
+  const g = call("put", { kind: "genesis", identity: IDENTITY, handle: "glue", domain: "example.com", routes: [ROW] });
+  call("append", { kind: "log", prev: null, n: 0, time: [1, 0], genesis: g.ok });
+  decode(k.start());
+  const st = decode(k.state()).ok;
+  assert.equal(st.cursor, 1); // start = resume, then the drain
+  const routes = call("routes").ok;
+  const refused = call("check", nothing).ok;
+  assert.throws(() => k.open(1), /already open/);
+  assert.throws(() => k.openView(1, st.state.bytes), /already open/);
+  k.close();
+  assert.deepEqual(decode(k.call(encode({ op: "routes", v: null }))).error, "no store open");
+
+  // Opened again: the same instance, the same answers.
+  k.open(1);
+  assert.equal(String(decode(k.state()).ok.state), String(st.state));
+  assert.deepEqual(call("routes").ok, routes);
+  assert.deepEqual(call("check", nothing).ok, refused);
+  k.close();
+
+  // A view at that state.
+  k.openView(1, st.state.bytes);
+  assert.equal(String(decode(k.state()).ok.state), String(st.state));
+  assert.deepEqual(call("routes").ok, routes);
+  assert.deepEqual(call("check", nothing).ok, refused);
+  assert.equal(String(call("tip").ok), String(st.log));
+  assert.equal(call("idle").error ?? null, null);
+  for (const [op, v] of [["commit", {}], ["append", {}], ["put", { kind: "x" }], ["putblock", {}], ["restore", st.state], ["start"], ["drain"]]) {
+    assert.equal(call(op, v).error, "a view writes nothing", op);
+  }
+  assert.equal(decode(k.start()).error, "a view writes nothing");
+  assert.equal(decode(k.drain()).error, "a view writes nothing");
+  const raw = Uint8Array.from([1, 2, 3]);
+  assert.throws(() => k.putBlock(CID.create(1, 0x55, sha256.digest(raw)).bytes, raw), /a view writes nothing/);
+  assert.throws(() => k.open(1), /already open/);
+  k.close();
+  k.close(); // nothing open: still 0
+
+  // The view wrote nothing: the store's pointer is the state it was opened at.
+  assert.equal(String(CID.decode(store.getPointer("state"))), String(st.state));
+  k.open(1);
+  assert.equal(String(decode(k.state()).ok.state), String(st.state));
+  k.close();
+});
+
+test("kernel.js: a store in an older format is refused by open and openView and left as it was", async () => {
+  const store = new MemoryStore();
+  const k = await Kernel.load(readFileSync(WASM), { stores: { 1: store }, peers: { notify() {} } });
+  const block = (v) => { const bytes = encode(v); return { cid: CID.create(1, 0x71, sha256.digest(bytes)), bytes }; };
+  const tip = block("an old log's tip");
+  const old = block({ kind: "skein-state", format: 12, log: tip.cid, cursor: 3, heads: null, index: {} });
+  store.putBlock(tip.cid.bytes, tip.bytes);
+  store.putBlock(old.cid.bytes, old.bytes);
+  store.setPointer("state", old.cid.bytes);
+  const blocks = store.blocks.size;
+  assert.throws(() => k.open(1), /format 12/);
+  assert.throws(() => k.openView(1, old.cid.bytes), /format 12/);
+  assert.throws(() => k.open(1), /format 12/); // still refused: nothing was written over it
+  assert.equal(String(CID.decode(store.getPointer("state"))), String(old.cid));
+  assert.equal(store.blocks.size, blocks);
+});

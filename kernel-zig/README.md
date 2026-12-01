@@ -925,11 +925,13 @@ natively), and `runner.zig` picks the component backend by target.
 | export | what (serve's op) |
 |---|---|
 | `skein_alloc(n)`, `skein_free(p, n)`, `skein_result()`, `skein_args()` | buffers; `skein_args` is 16 × i64 for a host call's arguments and result |
-| `skein_open(store)` | open the shim's store `store` and a runtime over it (an older-format store is refused) |
+| `skein_open(store)` | a writer over the shim's store `store` at its state pointer: the genesis and the cursor read, started; no resume and no drain (`skein_start` and every COMMIT do those); an older-format store is refused and left as it was; refused "already open" while anything is open |
+| `skein_open_view(store, cid)` | a view: read only, at the state record `cid` (the pointer is not read); reads, `check` and `call` answer at that state; an op that writes (`commit`, `start`, `drain`, `append`, `put`, `putblock`, `restore`, `skein_put_block`) is refused "a view writes nothing" |
+| `skein_close()` | drop what is open (the writer, the view or the chain holder) without writing; the compiled programs are kept; the module can be opened again |
 | `skein_modules()` | `[{name, file, cid}]`: the pinned modules and files to install |
 | `skein_put_block(cid, bytes)`, `skein_get_block(cid)` | a block, checked against its CID on put |
 | `skein_admit({entry, request?})` | `admit`: the one call in that writes (a request through the door, #121; `entry` the body and its stamp, the kernel appends it, #163); admitted, not yet processed |
-| `skein_start()`, `skein_drain()` | `start`; the step loop over everything admitted (`kick`) |
+| `skein_start()`, `skein_drain()` | `start`: once per instance per host process, resume the threads whose first step never ended, then the step loop (`kick`); `drain`: the step loop over everything admitted |
 | `skein_state()` | `{state, log, cursor}` |
 | `skein_call({op, v})` | the other serve ops: `tip get put append programs head genesis boxes byEnvelope state`, and `call` (#40; the browser requires `now`) |
 | `skein_replay(src, dst)` | `skein-kernel replay` between two shim stores, the same JSON report |

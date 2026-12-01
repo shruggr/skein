@@ -117,7 +117,8 @@ export function codecOf(cid) {
 /**
  * The kernel: one wasm instance of skein-kernel.wasm, with its stores (by id)
  * and its host (`peers`: request(op, bytes) → {ok: bytes} | {error: string},
- * notify(op, bytes)). One runtime per instance (skein_open); replay uses two stores.
+ * notify(op, bytes)). One open at a time — a writer (open) or a view (openView) of a store; close drops
+ * it without writing and the module can be opened again (WP-K1); replay uses two stores.
  */
 export class Kernel {
   static async load(source, o) {
@@ -281,8 +282,12 @@ export class Kernel {
 
   // ---------------------------------------------------------------- the kernel's exports
 
-  /** Open store `id` and a runtime over it. */
+  /** A writer over store `id` at its state pointer (no resume, no drain: `start`, and every COMMIT, do those). */
   open(id) { this.check(this.x.skein_open(id)); }
+  /** A view of store `id`: read only, at the state record `cid` (bytes); an op that writes is refused. */
+  openView(id, cid) { const c = this.push(cid); try { this.check(this.x.skein_open_view(id, c[0], c[1])); } finally { this.release(c); } }
+  /** Drop what is open (writer, view, chain holder) without writing; the compiled programs are kept. */
+  close() { this.check(this.x.skein_close()); }
   /** A call's return value: a failure (< 0) throws with the kernel's message. */
   check(r) { if (r < 0) throw new Error(`kernel: ${dec.decode(this.result(-r - 1))}`); return r; }
   putBlock(cid, bytes) {
