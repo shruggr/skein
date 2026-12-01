@@ -1,0 +1,237 @@
+[
+ {
+  "name": "one event",
+  "chunks": [
+   "646174613a20610a0a"
+  ],
+  "events": [
+   {
+    "data": "a"
+   }
+  ],
+  "after": null
+ },
+ {
+  "name": "fields",
+  "chunks": [
+   "69643a20310a6576656e743a207374617475730a646174613a20780a646174613a790a646174610a3a20636f6d6d656e740a72657472793a20350a666f6f0a0a"
+  ],
+  "events": [
+   {
+    "data": "x\ny\n",
+    "id": "1",
+    "event": "status"
+   }
+  ],
+  "after": "1"
+ },
+ {
+  "name": "CRLF and CR",
+  "chunks": [
+   "646174613a20610d0a0d0a646174613a20620d0d69643a20370d0a0d0a"
+  ],
+  "events": [
+   {
+    "data": "a"
+   },
+   {
+    "data": "b"
+   }
+  ],
+  "after": "7"
+ },
+ {
+  "name": "a CR at a chunk's end",
+  "chunks": [
+   "646174613a20610d",
+   "0a646174613a20620a0a"
+  ],
+  "events": [
+   {
+    "data": "a"
+   },
+   {
+    "data": "b"
+   }
+  ],
+  "after": null
+ },
+ {
+  "name": "split everywhere",
+  "chunks": [
+   "69",
+   "64",
+   "3a",
+   "20",
+   "39",
+   "0a",
+   "65",
+   "76",
+   "65",
+   "6e",
+   "74",
+   "3a",
+   "20",
+   "6d",
+   "65",
+   "73",
+   "73",
+   "61",
+   "67",
+   "65",
+   "0a",
+   "64",
+   "61",
+   "74",
+   "61",
+   "3a",
+   "20",
+   "7b",
+   "22",
+   "74",
+   "78",
+   "69",
+   "64",
+   "22",
+   "3a",
+   "20",
+   "31",
+   "7d",
+   "0a",
+   "0a"
+  ],
+  "events": [
+   {
+    "data": "{\"txid\": 1}",
+    "id": "9",
+    "event": "message"
+   }
+  ],
+  "after": "9"
+ },
+ {
+  "name": "id-only event",
+  "chunks": [
+   "69643a20350a0a646174613a207a0a0a"
+  ],
+  "events": [
+   {
+    "data": "z"
+   }
+  ],
+  "after": "5"
+ },
+ {
+  "name": "empty id",
+  "chunks": [
+   "69643a20330a646174613a20710a0a69640a646174613a20720a0a"
+  ],
+  "events": [
+   {
+    "data": "q",
+    "id": "3"
+   },
+   {
+    "data": "r",
+    "id": ""
+   }
+  ],
+  "after": ""
+ },
+ {
+  "name": "unfinished event",
+  "chunks": [
+   "646174613a20610a0a646174613a20620a"
+  ],
+  "events": [
+   {
+    "data": "a"
+   }
+  ],
+  "after": null
+ },
+ {
+  "name": "resumed",
+  "chunks": [
+   "646174613a20610a0a"
+  ],
+  "lastId": "41",
+  "events": [
+   {
+    "data": "a"
+   }
+  ],
+  "after": "41"
+ },
+ {
+  "name": "utf-8 split across chunks",
+  "chunks": [
+   "646174613a20e282",
+   "ac0a0a"
+  ],
+  "events": [
+   {
+    "data": "€"
+   }
+  ],
+  "after": null
+ },
+ {
+  "name": "invalid utf-8",
+  "chunks": [
+   "646174613a20ffe228f09f0a0a"
+  ],
+  "events": [
+   {
+    "data": "��(�"
+   }
+  ],
+  "after": null
+ },
+ {
+  "name": "a BOM first",
+  "chunks": [
+   "efbbbf646174613a20626f6d0a0a"
+  ],
+  "events": [
+   {
+    "data": "bom"
+   }
+  ],
+  "after": null
+ },
+ {
+  "name": "a handler that throws",
+  "chunks": [
+   "69643a20310a646174613a206f6b0a0a69643a20320a646174613a206261640a0a69643a20330a646174613a2061667465720a0a"
+  ],
+  "events": [
+   {
+    "data": "ok",
+    "id": "1"
+   },
+   {
+    "data": "bad",
+    "id": "2"
+   },
+   {
+    "data": "after",
+    "id": "3"
+   }
+  ],
+  "after": "3"
+ },
+ {
+  "name": "leading space kept after the first",
+  "chunks": [
+   "646174613a202074776f0a6576656e743a7374617475730a0a"
+  ],
+  "events": [
+   {
+    "data": " two",
+    "event": "status"
+   }
+  ],
+  "after": null
+ }
+]

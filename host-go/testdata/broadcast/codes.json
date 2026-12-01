@@ -1,0 +1,82 @@
+{
+ "460": {
+  "intake": "ours",
+  "stream": "ours",
+  "what": "not extended format"
+ },
+ "461": {
+  "intake": "invalid",
+  "stream": "invalid",
+  "what": "unlocking scripts"
+ },
+ "462": {
+  "intake": "invalid",
+  "stream": "invalid",
+  "what": "inputs"
+ },
+ "463": {
+  "intake": "invalid",
+  "stream": "invalid",
+  "what": "malformed"
+ },
+ "464": {
+  "intake": "invalid",
+  "stream": "invalid",
+  "what": "outputs"
+ },
+ "465": {
+  "intake": "invalid",
+  "stream": "invalid",
+  "what": "fees"
+ },
+ "466": {
+  "intake": "invalid",
+  "stream": "invalid",
+  "what": "conflict (double spend)"
+ },
+ "467": {
+  "intake": "ours",
+  "stream": "invalid",
+  "what": "generic validation"
+ },
+ "468": {
+  "intake": "ours",
+  "stream": "ours",
+  "what": "BEEF invalid"
+ },
+ "469": {
+  "intake": "ours",
+  "stream": "ours",
+  "what": "merkle roots"
+ },
+ "471": {
+  "intake": "invalid",
+  "stream": "invalid",
+  "what": "frozen input (policy)"
+ },
+ "472": {
+  "intake": "invalid",
+  "stream": "invalid",
+  "what": "frozen input (consensus)"
+ },
+ "473": {
+  "intake": "invalid",
+  "stream": "invalid",
+  "what": "cumulative fees"
+ },
+ "474": {
+  "intake": "invalid",
+  "stream": "invalid",
+  "what": "size"
+ },
+ "475": {
+  "intake": "ours",
+  "stream": "ours",
+  "what": "mined ancestors not in BUMP"
+ },
+ "476": {
+  "intake": "not-final",
+  "stream": "not-final",
+  "what": "not final"
+ }
+}
