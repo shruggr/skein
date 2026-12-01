@@ -1,0 +1,19 @@
+{
+ "comment": "Milestone G2's config (plan-go-host-g1-g2.md G2): G1's keys and pins on regtest, the chain.status grant on; the driver writes one copy per run with that run's instances. The chain services come from the environment (the fakes' URLs).",
+ "keys": {
+  "master": "def4d8aae8748a2366755acddf98947dd1ab07aca249d09d7434d8e174ca3ded",
+  "owner": "eb52786abfd3fa94454aa5816de128e02a750ae98e2f62ee2ccc15e7fa3913b5",
+  "client": "a084c297bab9350106d8d36c0a625abad77427483cc904f5acb5d60668d83589",
+  "admin": "3f803cd930a65c348ef98520b036ffd1d2f5069a813c0d0797bd375bf455ab6d",
+  "stranger": "d86513e3dcd7e7ac6aec35db4a7f2419d4edd2c67809127ea80a13cab7c0558b"
+ },
+ "t0": 1790100000000,
+ "network": "regtest",
+ "defaults": { "walletNetwork": "regtest" },
+ "statusGrant": true,
+ "idleMs": 0,
+ "ledgerMs": 3600000,
+ "bind": ["127.0.0.1"],
+ "arcToken": "g2-test-callback-token",
+ "instances": []
+}

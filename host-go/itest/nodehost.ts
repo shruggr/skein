@@ -22,6 +22,7 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { PrivateKey } from "@bsv/sdk";
+import * as dagCbor from "@ipld/dag-cbor";
 import { hostArcConfig } from "../../src/host/arc.ts";
 import { HostDb } from "../../src/host/instances.ts";
 import { openSqliteSetStore } from "../../src/host/stores.ts";
@@ -59,10 +60,11 @@ const router = new Router({
 });
 type Logged = { handle: string; request: string; result: unknown };
 let controlLog: Logged[] = [];
-const r = router as unknown as { messageLocal(h: string, b: Uint8Array): Promise<{ entry?: { toString(): string }; answer: { status: number; body: Uint8Array } }> };
+const r = router as unknown as { messageLocal(h: string, b: Uint8Array | Record<string, unknown>): Promise<{ entry?: { toString(): string }; answer: { status: number; body: Uint8Array } }> };
 const messageLocal = r.messageLocal.bind(router);
 r.messageLocal = async (h, b) => {
-  const rec: Logged = { handle: h, request: Buffer.from(b).toString("base64"), result: null };
+  // The router's own requests (the status service's: Router.statusRequest) hand in the record, not its bytes.
+  const rec: Logged = { handle: h, request: Buffer.from(b instanceof Uint8Array ? b : dagCbor.encode(b)).toString("base64"), result: null };
   controlLog.push(rec);
   try {
     const x = await messageLocal(h, b);
