@@ -140,3 +140,52 @@ test("sync (cut): a path that cannot be cut from a block that checked skips that
   assert.deepEqual(out.proofs.map((p) => [p.txid, p.rootOk]), [[B(5, 2), true], [B(6, 0), true]], "the rest of block 5, then block 6");
   assert.deepEqual(out.delivered, [B(5, 0), B(6, 1)]);
 });
+
+test("sync (bound): a peer's claimed tip of 2^53-1 or 4294967295 plans no range above our own header tip — ranges counted; a tip, genesis or agreed height that is not a height is a bad answer (a line, nothing pulled, the peer kept)", async () => {
+  // 2^53-1 (a safe integer, no block height): a bad answer, before any header read or request.
+  let out = await harness({ locator: { genesisHeight: 2, tipHeight: 2 ** 53 - 1 } }).run();
+  assert.deepEqual(out.admitted, []);
+  assert.deepEqual(out.headers, []);
+  assert.deepEqual(out.lines, ["sync: tm_t from P: P: locator: tipHeight 9007199254740991 is not a height"]);
+
+  // 4294967295 (the last u32): bounded by our tip, 13 — one range of 1 000 heights.
+  out = await harness({ locator: { genesisHeight: 2, tipHeight: 4294967295 } }).run();
+  assert.deepEqual(out.admitted, [{ fromHeight: 2, toHeight: 13 }], "one range planned: 2..13");
+  assert.ok(out.headers.filter((h) => h > 13).length <= 32, "our tip found in at most 32 header reads above it");
+  assert.deepEqual(out.lines, [
+    "sync: tm_t: agreed with P through 1; pulling 2..13 from 1 peer(s)",
+    "sync: tm_t: no header of ours above 13 yet: P's 14..4294967295 left for its next changed beat",
+  ]);
+  // ranges of 3 heights: 2..4, 5..7, 8..10, 11..13 — four, not 1 431 655 765.
+  out = await harness({ locator: { genesisHeight: 2, tipHeight: 4294967295 }, rangeHeights: 3 }).run();
+  assert.deepEqual(out.admitted.map((r) => `${r.fromHeight}..${r.toHeight}`).sort(), ["11..13", "2..4", "5..7", "8..10"]);
+  // our tip below where it would start: nothing asked
+  out = await harness({ locator: { genesisHeight: 20, tipHeight: 4294967295 } }).run();
+  assert.deepEqual(out.admitted, []);
+  assert.deepEqual(out.lines, ["sync: tm_t: no header of ours at 20 yet: P's 20..4294967295 left for its next changed beat"]);
+  // our tip inside a claimed range: pulled up to it
+  out = await harness({ locator: { genesisHeight: 2, tipHeight: 13 }, ourTip: 7 }).run();
+  assert.deepEqual(out.admitted, [{ fromHeight: 2, toHeight: 7 }]);
+
+  for (const [locator, line] of [
+    [{ genesisHeight: 2, tipHeight: 2 ** 32 }, "tipHeight 4294967296 is not a height"],
+    [{ genesisHeight: 2, tipHeight: 1e300 }, "tipHeight 1e+300 is not a height"],
+    [{ genesisHeight: 2.5, tipHeight: 13 }, "genesisHeight 2.5 is not a height"],
+    [{ genesisHeight: -1, tipHeight: 13 }, "genesisHeight -1 is not a height"],
+    [{ genesisHeight: 2, tipHeight: 13, agreedHeight: 0.5 }, "agreedHeight 0.5 is not a height"],
+    [{ genesisHeight: 2, tipHeight: 13, agreedHeight: 14 }, "agreedHeight 14 is above tipHeight 13"],
+  ] as const) {
+    out = await harness({ locator }).run();
+    assert.deepEqual(out.lines, [`sync: tm_t from P: P: locator: ${line}`]);
+    assert.deepEqual(out.admitted, []);
+  }
+});
+
+test("sync (bound): a nextHeight that is not a height ends that range with a line — one request, not one per fraction", async () => {
+  const out = await harness({ locator: { genesisHeight: 2, tipHeight: 13 }, next: (from) => from + 1e-9 }).run();
+  assert.equal(out.admitted.length, 1);
+  assert.deepEqual(out.lines, [
+    "sync: tm_t: agreed with P through 1; pulling 2..13 from 1 peer(s)",
+    "sync: tm_t: 2..13 from P: nextHeight 2.000000001 is not a height",
+  ]);
+});

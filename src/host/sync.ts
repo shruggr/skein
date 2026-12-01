@@ -35,7 +35,12 @@
 //                   has the same tip anchor; each block checked against our
 //                   headers (its hash, the BUMP's root for every txid) before
 //                   any transaction is fetched (a height we hold no header for
-//                   yet ends the range: the next changed beat resumes it); per
+//                   yet ends the range: the next changed beat resumes it; no
+//                   range is planned above our own header tip, whatever tip
+//                   the peer claims — the locator's heights must be heights,
+//                   an integer 0..2^32-1, its agreed one not above its tip,
+//                   else the answer is a bad one: a line, the reconcile ends,
+//                   the peer is not dropped); per
 //                   block, each txid we do not list mined (skein 0.6.0, D3):
 //                   held by the chain app → its own path cut from the block's
 //                   BUMP (`MerklePath.extract`) admitted as ONE proof event in
@@ -153,6 +158,8 @@ interface Admitted { topic: string; blocks: AdmittedBlock[]; nextHeight: number 
 interface Announced { app: string; topic: string; peers: string[]; tried: Set<string>; fetching: boolean }
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
+/** A block height: an integer 0..2^32-1 (our headers are keyed by a u32). */
+const isHeight = (v: number) => Number.isInteger(v) && v >= 0 && v <= 0xffff_ffff;
 const HEX64 = /^[0-9a-f]{64}$/;
 
 /** A peer ID's string from its multihash bytes. */
@@ -391,21 +398,34 @@ export class OverlaySync {
       locator: mine.anchors.map((x) => ({ height: x.height, anchor: Uint8Array.from(Buffer.from(x.anchor, "hex")) })),
     });
     if (typeof answer.tipHeight !== "number" || typeof answer.genesisHeight !== "number") return true;
+    // The peer's numbers size the work below: each a height, the agreed one not above its tip.
+    for (const k of ["genesisHeight", "tipHeight", "agreedHeight"] as const) {
+      const v = answer[k];
+      if (typeof v === "number" && !isHeight(v)) throw new Error(`${peer}: locator: ${k} ${v} is not a height`);
+    }
+    if (typeof answer.agreedHeight === "number" && answer.agreedHeight > answer.tipHeight) throw new Error(`${peer}: locator: agreedHeight ${answer.agreedHeight} is above tipHeight ${answer.tipHeight}`);
     const from = typeof answer.agreedHeight === "number" ? answer.agreedHeight + 1 : answer.genesisHeight;
     const to = answer.tipHeight;
     if (from > to) return true;
+    // No range planned above what we can check: our own header tip.
+    const top = await this.headerTip(handle, from, to);
+    if (top < from) {
+      this.say(handle, `${topic}: no header of ours at ${from} yet: ${peer}'s ${from}..${to} left for its next changed beat`);
+      return false;
+    }
     // The peers whose last beat has the same tip anchor: the ranges are spread across them.
     const agreeing = [peer, ...(tip ? this.o.beats(handle, `${topic}${LIVE}`).filter((b) => {
       if (b.from === peer || b.from === this.o.self(handle) || this.isDropped(handle, b.from)) return false;
       const t = OverlaySync.fields(b.body);
       return t?.tipHeight === tip.height && t.tipAnchor instanceof Uint8Array && hex(t.tipAnchor) === tip.anchor;
     }).map((b) => b.from) : [])];
-    this.say(handle, `${topic}: agreed with ${peer} through ${from - 1}; pulling ${from}..${to} from ${agreeing.length} peer(s)`);
+    this.say(handle, `${topic}: agreed with ${peer} through ${from - 1}; pulling ${from}..${top} from ${agreeing.length} peer(s)`);
+    if (top < to) this.say(handle, `${topic}: no header of ours above ${top} yet: ${peer}'s ${top + 1}..${to} left for its next changed beat`);
     const span = this.o.rangeHeights ?? 1_000;
     const ranges: Array<{ from: number; to: number; peer: string }> = [];
-    for (let h = from, i = 0; h <= to; h += span, i++) ranges.push({ from: h, to: Math.min(to, h + span - 1), peer: agreeing[i % agreeing.length]! });
+    for (let h = from, i = 0; h <= top; h += span, i++) ranges.push({ from: h, to: Math.min(top, h + span - 1), peer: agreeing[i % agreeing.length]! });
     const lists = await Promise.all(ranges.map(async (r) => ({ r, blocks: await this.pullRange(handle, topic, r.peer, r.from, r.to).catch((e) => { this.say(handle, `${topic}: ${r.from}..${r.to} from ${r.peer}: ${(e as Error).message}`); return undefined; }) })));
-    let whole = true;
+    let whole = top === to;
     for (const { r, blocks } of lists) {
       if (!blocks) { whole = false; continue; }
       const ok = await this.checked(handle, topic, r.peer, blocks);
@@ -444,6 +464,21 @@ export class OverlaySync {
     return whole;
   }
 
+  /**
+   * The highest height in `from - 1 .. to` we hold a header for (the chain state's headers run unbroken
+   * up to its tip): `to` when we hold it (one read), else found by halving (at most 32 reads);
+   * `from - 1`: none in the range.
+   */
+  private async headerTip(handle: string, from: number, to: number): Promise<number> {
+    if (await this.o.header(handle, to)) return to;
+    let lo = from - 1, hi = to;
+    while (hi - lo > 1) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      if (await this.o.header(handle, mid)) lo = mid; else hi = mid;
+    }
+    return lo;
+  }
+
   /** The peer's admitted lists for `from..to`, every page. */
   private async pullRange(handle: string, topic: string, peer: string, from: number, to: number): Promise<AdmittedBlock[]> {
     const out: AdmittedBlock[] = [];
@@ -453,6 +488,8 @@ export class OverlaySync {
       out.push(...blocks);
       const next = a.nextHeight;
       if (typeof next === "number" && next <= h) throw new Error("nextHeight does not advance");
+      // An integer, or the pages of one range are not bounded by its heights.
+      if (typeof next === "number" && !isHeight(next)) throw new Error(`nextHeight ${next} is not a height`);
       h = typeof next === "number" ? next : null;
     }
     return out;
