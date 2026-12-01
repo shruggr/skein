@@ -29,6 +29,7 @@ type mpVector struct {
 	Root        string                               `json:"root"`
 	RootError   string                               `json:"rootError"`
 	Extracts    []struct{ Txid, Hex, Error string }  `json:"extracts"`
+	Cuts        []struct{ Txid, Hex, Error string }  `json:"cuts"` // sync.ts cutPath (build-syncfix)
 }
 
 func TestMerklePathEqualsNode(t *testing.T) {
@@ -36,7 +37,7 @@ func TestMerklePathEqualsNode(t *testing.T) {
 	if err := json.Unmarshal(testdata(t, "merkle.json"), &vs); err != nil {
 		t.Fatal(err)
 	}
-	refused, extracts := 0, 0
+	refused, extracts, cuts := 0, 0, 0
 	for i, v := range vs {
 		mp, err := bumpFromHex(v.Hex)
 		if v.Error != nil {
@@ -73,8 +74,22 @@ func TestMerklePathEqualsNode(t *testing.T) {
 				t.Fatalf("case %d extract %s: %q %v, Node %q %q", i, x.Txid, got, err, x.Hex, x.Error)
 			}
 		}
+		if len(v.Cuts) != len(v.Extracts) {
+			t.Fatalf("case %d: %d cuts, %d extracts", i, len(v.Cuts), len(v.Extracts))
+		}
+		for _, x := range v.Cuts {
+			cuts++
+			cut, err := mp.cut(x.Txid)
+			got := ""
+			if err == nil {
+				got = hex.EncodeToString(cut.toBinary())
+			}
+			if got != x.Hex || errText(err) != x.Error {
+				t.Fatalf("case %d cut %s: %q %v, Node %q %q", i, x.Txid, got, err, x.Hex, x.Error)
+			}
+		}
 	}
-	t.Logf("%d BUMPs (%d refused), %d extracts: equal", len(vs), refused, extracts)
+	t.Logf("%d BUMPs (%d refused), %d extracts, %d cuts: equal", len(vs), refused, extracts, cuts)
 }
 
 func errText(err error) string {
