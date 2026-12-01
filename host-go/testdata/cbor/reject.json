@@ -1,0 +1,132 @@
+[
+ {
+  "name": "indefinite list",
+  "cbor": "9f01ff",
+  "js": "rejects: CBOR decode error: indefinite length items not allowed"
+ },
+ {
+  "name": "indefinite map",
+  "cbor": "bf616101ff",
+  "js": "rejects: CBOR decode error: indefinite length items not allowed"
+ },
+ {
+  "name": "indefinite text",
+  "cbor": "7f6161ff",
+  "js": "rejects: CBOR decode error: indefinite length bytes/strings are not supported"
+ },
+ {
+  "name": "int not minimal (1 in 1 byte)",
+  "cbor": "1801",
+  "js": "rejects: CBOR decode error: integer encoded in more bytes than necessary (strict decode)"
+ },
+ {
+  "name": "int not minimal (23 in 2 bytes)",
+  "cbor": "190017",
+  "js": "rejects: CBOR decode error: integer encoded in more bytes than necessary (strict decode)"
+ },
+ {
+  "name": "negative not minimal",
+  "cbor": "3800",
+  "js": "rejects: CBOR decode error: integer encoded in more bytes than necessary (strict decode)"
+ },
+ {
+  "name": "length not minimal",
+  "cbor": "580100",
+  "js": "rejects: CBOR decode error: integer encoded in more bytes than necessary (strict decode)"
+ },
+ {
+  "name": "map keys unsorted",
+  "cbor": "a2616201616102",
+  "js": "accepts: {\"map\":{\"b\":{\"int\":\"1\"},\"a\":{\"int\":\"2\"}}}"
+ },
+ {
+  "name": "map keys length-first violated",
+  "cbor": "a262616101616202",
+  "js": "accepts: {\"map\":{\"aa\":{\"int\":\"1\"},\"b\":{\"int\":\"2\"}}}"
+ },
+ {
+  "name": "map key twice",
+  "cbor": "a2616101616102",
+  "js": "rejects: CBOR decode error: found repeat map key \"a\""
+ },
+ {
+  "name": "map key not text",
+  "cbor": "a10101",
+  "js": "rejects: CBOR decode error: non-string keys not supported (got number)"
+ },
+ {
+  "name": "map key bytes",
+  "cbor": "a1416101",
+  "js": "rejects: CBOR decode error: non-string keys not supported (got object)"
+ },
+ {
+  "name": "float16",
+  "cbor": "f93e00",
+  "js": "accepts: {\"float\":1.5}"
+ },
+ {
+  "name": "float32",
+  "cbor": "fa3fc00000",
+  "js": "accepts: {\"float\":1.5}"
+ },
+ {
+  "name": "float64 NaN",
+  "cbor": "fb7ff8000000000000",
+  "js": "rejects: CBOR decode error: NaN values are not supported"
+ },
+ {
+  "name": "float64 infinity",
+  "cbor": "fb7ff0000000000000",
+  "js": "rejects: CBOR decode error: Infinity values are not supported"
+ },
+ {
+  "name": "undefined",
+  "cbor": "f7",
+  "js": "accepts: null"
+ },
+ {
+  "name": "simple value 16",
+  "cbor": "f0",
+  "js": "rejects: CBOR decode error: simple values are not supported"
+ },
+ {
+  "name": "tag 1",
+  "cbor": "c11a514b67b0",
+  "js": "rejects: CBOR decode error: tag not supported (1)"
+ },
+ {
+  "name": "bignum tag 2",
+  "cbor": "c249010000000000000000",
+  "js": "rejects: CBOR decode error: tag not supported (2)"
+ },
+ {
+  "name": "tag 42 without the 0x00 prefix",
+  "cbor": "d82a5824017112200000000000000000000000000000000000000000000000000000000000000000",
+  "js": "rejects: Invalid CID for CBOR tag 42; expected leading 0x00"
+ },
+ {
+  "name": "tag 42 over text",
+  "cbor": "d82a6161",
+  "js": "rejects: Invalid CID for CBOR tag 42; expected leading 0x00"
+ },
+ {
+  "name": "tag 42 over a bad cid",
+  "cbor": "d82a4400017112",
+  "js": "rejects: Could not decode varint"
+ },
+ {
+  "name": "trailing bytes",
+  "cbor": "0101",
+  "js": "rejects: CBOR decode error: too many terminals, data makes no sense"
+ },
+ {
+  "name": "truncated",
+  "cbor": "6261",
+  "js": "rejects: CBOR decode error: not enough data for type"
+ },
+ {
+  "name": "text not utf-8",
+  "cbor": "62c328",
+  "js": "accepts: \"�(\""
+ }
+]
