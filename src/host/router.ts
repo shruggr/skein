@@ -588,9 +588,9 @@ export class Router {
    * socket; an application host's own root requests — Open Exchange's install and terms), handed to
    * the instance as it is: `request` a request record, or its dag-cbor (src/client/raw.ts
    * signRequest). CHECK then COMMIT, in order (serial), then its answer. The host signs nothing.
-   * → {entry, answer}. Refused (nothing written): DoorAnswered, thrown; committed with an answer of
-   * status ≥ 400 (a kernel operation refused: its entry written, its refusal the answer): an Error
-   * naming the status and the answer.
+   * → {entry, answer}. Refused (nothing written; a kernel operation's refusal among them, 400
+   * ERR_KERNEL_OP): DoorAnswered, thrown; committed with an app handler's answer of status ≥ 400 (its
+   * entry written): an Error naming the status and the answer.
    */
   async messageLocal(handle: string, request: Uint8Array | RequestRecord): Promise<{ entry: CID; answer: Answer }> {
     if (!this.o.db.get(handle)) throw new Error(`no instance ${handle}`);

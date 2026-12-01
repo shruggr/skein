@@ -106,7 +106,7 @@ test("a content-proven request whose check refuses writes nothing; one whose che
   assert.equal(await h.entries("a"), n0 + 3);
 });
 
-test("a host-signed root request: the test app installed (objects, head, rows) and a role granted, each returning data; the granted key passes the role's row, another does not", { timeout: 120_000 }, async (t) => {
+test("a host-signed root request: the test app installed (objects, head, rows) and a role granted, each returning data; the granted key passes the role's row, another does not; a refused kernel operation writes nothing", { timeout: 120_000 }, async (t) => {
   const h = await testHost(t);
   await h.instance("b");
   await h.router.start();
@@ -120,8 +120,10 @@ test("a host-signed root request: the test app installed (objects, head, rows) a
   const ok = await h.request("b", "POST", "/next/admin", { x: 1 }, admin);
   assert.equal(ok.answer.status, 200);
   await assert.rejects(h.request("b", "POST", "/next/admin", { x: 2 }, PrivateKey.fromRandom()), (e) => e instanceof DoorAnswered && e.answer.status === 403);
-  // A refused kernel operation still writes its entry; its refusal is the answer (400).
-  await assert.rejects(h.request("b", "POST", "/kernel/grant", { op: "add", role: "user", principal: new Uint8Array(33) }), /400/);
+  // A kernel operation is checked before its entry: refused (400 ERR_KERNEL_OP), nothing written.
+  const n = await h.entries("b");
+  await assert.rejects(h.request("b", "POST", "/kernel/grant", { op: "add", role: "user", principal: new Uint8Array(33) }), (e) => e instanceof DoorAnswered && e.answer.status === 400 && e.answer.code === "ERR_KERNEL_OP");
+  assert.equal(await h.entries("b"), n, "no entry for a refused kernel operation");
 });
 
 test("a handler that awaits a fact: COMMIT is `waiting`, the client held; another request emits the fact, the thread answers in the `answered` notice", { timeout: 120_000 }, async (t) => {

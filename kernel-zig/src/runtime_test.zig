@@ -750,7 +750,7 @@ test "skein next: a replay of the log reproduces the same state without a signer
 
 // ---------------------------------------------------------------- kernel operations, claim
 
-test "skein next: kernel operations return data — done, or refused with the reason" {
+test "skein next: kernel operations return data — done, or refused at CHECK with the reason, nothing written" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
@@ -764,14 +764,74 @@ test "skein next: kernel operations return data — done, or refused with the re
     try testing.expect(done.get("changed").?.bool);
     // The row is there: a request to it is checked.
     try testing.expect((try w.check(try signedBy(a, kk().stranger, "/added", "", "k2"))) == .ready);
-    // Refused with the reason: the entry is written, nothing done.
+    // Refused at CHECK with the reason (400 ERR_KERNEL_OP): no entry, nothing done (K2-2).
     var bad = cbor.MapBuilder.init(a);
     try bad.put("op", S("add"));
     try bad.put("role", S("user"));
     try bad.put("principal", .{ .bytes = &kk().stranger.public });
-    const r = try w.arrive(try signedBy(a, kk().root, "/kernel/grant", try cbor.encode(a, bad.value()), "k3"));
-    try testing.expectEqual(@as(i128, 400), r.answer.?.status);
-    try testing.expect(Value.str((try bodyOf(a, r.answer)).get("refused")) != null);
+    const tip = try w.tip();
+    const r = try w.check(try signedBy(a, kk().root, "/kernel/grant", try cbor.encode(a, bad.value()), "k3"));
+    try testing.expect(r == .refused);
+    try testing.expectEqual(@as(i128, 400), r.refused.status);
+    try testing.expectEqualStrings("ERR_KERNEL_OP", r.refused.code.?);
+    try testing.expect(std.mem.indexOf(u8, r.refused.reason, "role") != null);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+}
+
+test "skein next (K2-2): a kernel operation refused on the state at COMMIT — nothing written; objects whose root is nowhere refused at CHECK, nothing stored" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(al);
+    try rs.appendSlice(try startRows(al));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/claim") }, .{ "role", S("user") }, .{ "handler", S("kernel.claim") } }));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/claim2") }, .{ "role", S("user") }, .{ "handler", S("kernel.claim") } }));
+    const w = try World.init(testing.allocator, rs.items, false);
+    defer w.deinit();
+    const a = w.a();
+    // Two claims checked on an unclaimed instance: both pass CHECK.
+    const c2 = try w.check(try signedBy(a, kk().admin, "/claim2", "", "cc2"));
+    try testing.expect(c2 == .ready);
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/claim", "", "cc1"));
+    // Root is held now: the second, its row unchanged, is refused at COMMIT, nothing written.
+    const tip = try w.tip();
+    const o = try w.commit(c2.ready);
+    try testing.expect(o == .refused);
+    try testing.expectEqual(@as(i128, 400), o.refused.status);
+    try testing.expectEqualStrings("ERR_KERNEL_OP", o.refused.code.?);
+    try testing.expect(std.mem.indexOf(u8, o.refused.reason, "root is held") != null);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expect(!grants.holds(try grants.load(a, w.store()), grants.ROOT, &kk().admin.public));
+    // objects with a root neither among its records nor in the store: refused at CHECK, its records NOT stored.
+    var rs2 = std.array_list.Managed(Value).init(al);
+    try rs2.appendSlice(try startRows(al));
+    try rs2.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/objects") }, .{ "role", S("root") }, .{ "handler", S("kernel.objects") } }));
+    const w2 = try World.init(testing.allocator, rs2.items, true);
+    defer w2.deinit();
+    const blk = try cbor.block(a, S("an object"));
+    const nowhere = try cbor.block(a, S("nowhere"));
+    var rec = cbor.MapBuilder.init(a);
+    try rec.put("cid", cbor.cidv(blk.cid));
+    try rec.put("bytes", .{ .bytes = blk.bytes });
+    var ob = cbor.MapBuilder.init(a);
+    try ob.put("records", .{ .array = try a.dupe(Value, &.{rec.value()}) });
+    try ob.put("root", cbor.cidv(nowhere.cid));
+    const blocks = w2.mem.blocks.count();
+    const tip2 = try w2.tip();
+    const r = try w2.check(try signedBy(a, kk().root, "/kernel/objects", try cbor.encode(a, ob.value()), "ob1"));
+    try testing.expect(r == .refused);
+    try testing.expectEqualStrings("ERR_KERNEL_OP", r.refused.code.?);
+    try testing.expectEqual(blocks, w2.mem.blocks.count());
+    try testing.expect(!(try w2.store().has(blk.cid)));
+    try testing.expectEqualSlices(u8, tip2, try w2.tip());
+    // Its root among its records: admitted, stored, main set.
+    var ob2 = cbor.MapBuilder.init(a);
+    try ob2.put("records", .{ .array = try a.dupe(Value, &.{rec.value()}) });
+    try ob2.put("root", cbor.cidv(blk.cid));
+    const ok = try w2.arrive(try signedBy(a, kk().root, "/kernel/objects", try cbor.encode(a, ob2.value()), "ob2"));
+    try testing.expectEqual(@as(i128, 200), ok.answer.?.status);
+    try testing.expect(try w2.store().has(blk.cid));
+    try testing.expectEqualSlices(u8, blk.cid, (try w2.head("main")).?);
 }
 
 test "skein next: claim — root to the claimant's key and the claim row removed, in one step" {

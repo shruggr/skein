@@ -486,6 +486,10 @@ pub const Runtime = struct {
                 .not_granted => return .{ .refused = .{ .status = 403, .code = "ERR_FORBIDDEN", .reason = try std.fmt.allocPrint(a, "{s} names role {s}, which the sender does not hold", .{ row.key, row.role.? }), .principal = principal } },
             }
             if (row.isRead()) return rt.readRow(a, store, g, row, rec, principal, at);
+            // A kernel operation is checked before its entry (its row has no checks): refused here,
+            // nothing written.
+            if (row.op) |op| if (try kernelOpProblem(a, store, op, rec.get("payload").?, principal, row)) |why|
+                return .{ .refused = .{ .status = 400, .code = "ERR_KERNEL_OP", .reason = why, .principal = principal } };
             var pkg = Pkg{ .record = rec, .principal = principal, .ran = .init(a) };
             for (row.checks) |c| {
                 if (try rt.runCheck(a, store, g, c.string, row, &pkg, rc, at, false)) |no| {
@@ -749,6 +753,12 @@ pub const Runtime = struct {
                 else => return .{ .refused = .{ .status = 403, .code = "ERR_FORBIDDEN", .reason = try std.fmt.allocPrint(a, "{s} names role {s}: the grants changed since the check, and the sender no longer holds it", .{ row.key, role }), .principal = principal } },
             }
         };
+        // A kernel operation checked again at the tip (what depends on the state: root held, the
+        // tree or root in the store), before anything is written.
+        if (row.op) |op| if (try kernelOpProblem(a, rt.store, op, (handed orelse rec).get("payload") orelse .null, principal, row)) |why| {
+            rt.say("commit: {s} refused: kernel {s}: {s}", .{ row.key, op, why });
+            return .{ .refused = .{ .status = 400, .code = "ERR_KERNEL_OP", .reason = why, .principal = principal } };
+        };
         // The blocks the checks named, visible to the recheck before anything is written.
         var blocks = std.array_list.Managed(Value).init(a);
         var pending = std.StringHashMap([]const u8).init(a);
@@ -983,7 +993,7 @@ pub const Runtime = struct {
         const what = try std.fmt.allocPrint(a, "#{d} request {s} {s}{s}{s}", .{ n, short(a, rc), Value.str(payload.get("path")) orelse "?", if (principal != null) " from " else "", if (principal) |p| shortKey(p) else "" });
         if (row.op) |op| {
             const by = heads.By{ .thread = null, .input = ctx.cid, .at = at };
-            try rt.setAnswered(ctx.cid, null, try rt.kernelOp(a, op, payload, principal, row, by, what));
+            try rt.setAnswered(ctx.cid, null, try rt.kernelOp(a, op, payload, principal, row, by));
             return;
         }
         const f = (try resolveFn(a, rt.store, row.handler)) orelse {
@@ -1085,12 +1095,15 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ the kernel's operations (SPEC 3)
 
-    /// A request at a kernel row: the kernel itself performs the table write — validated whole, then
-    /// written, under the entry (no thread; the chain updates carry `thread: null`) — and RETURNS
-    /// DATA: done, or refused with the reason (nothing written). The body is the payload's body,
+    /// A request at a kernel row: the kernel itself performs the table write and RETURNS DATA. It is
+    /// checked before its entry exists — at CHECK over the snapshot and again at COMMIT at the tip
+    /// (kernelOpProblem): a refusal is 400 ERR_KERNEL_OP with the reason, nothing written. The step
+    /// then applies it (no thread; the chain updates carry `thread: null`) under the entry: the
+    /// state is the one COMMIT checked, so the apply refuses nothing. The body is the payload's body,
     /// dag-cbor. The row's role gated the sender already (root; the claim: user).
     ///   objects   {records: [{cid, bytes}], root?} → {done: {stored, main?}}: each block stored
     ///             under its CID (hash-checked); `root` becomes `main` if the instance has none
+    ///             (`root` one of the records, or in the store)
     ///   head      {name, tree | root} → {done: {name, tree}}: the head advanced to the record
     ///   route     {op: "add" | "remove", row} → {done: {op, changed}}: the route table changed
     ///             (dispatch.zig); a claim row is refused while root is held
@@ -1099,54 +1112,111 @@ pub const Runtime = struct {
     ///   claim     {handle?, domain?} → {done: {root: <the claimant>}}: in one step, root granted to
     ///             the sender, the claim's own row removed, the head `claim` → {claimant, handle?,
     ///             domain?}. Refused when root is held already.
-    fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, row: dispatch.Row, by: heads.By, what: []const u8) !Answer {
-        const raw = Value.bytesOf(payload.get("body")) orelse "";
-        const body: Value = if (raw.len == 0) .{ .map = &.{} } else cbor.decode(a, raw) catch return rt.opRefused(a, what, op, "the body is not dag-cbor");
-        const done = (if (std.mem.eql(u8, op, "claim"))
-            rt.claim(a, row, principal orelse return rt.opRefused(a, what, op, "no proven sender"), body, by)
+    fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, row: dispatch.Row, by: heads.By) !Answer {
+        const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
+        const done = if (std.mem.eql(u8, op, "claim"))
+            try rt.claim(a, row, principal.?, body, by)
         else
-            rt.kernelOpBody(a, op, body, by)) catch |err| switch (err) {
-            error.Refused => return rt.opRefused(a, what, op, last_error),
-            else => return err,
-        };
+            try rt.kernelOpApply(a, op, body, by);
         var m = cbor.MapBuilder.init(a);
         try m.put("done", done);
         return .{ .status = 200, .type = "application/cbor", .body = try cbor.encode(a, m.value()) };
     }
 
-    fn opRefused(rt: *Runtime, a: std.mem.Allocator, what: []const u8, op: []const u8, why: []const u8) !Answer {
-        rt.say("{s}: kernel {s} refused: {s}; nothing done", .{ what, op, why });
-        var m = cbor.MapBuilder.init(a);
-        try m.put("refused", cbor.string(why));
-        return .{ .status = 400, .type = "application/cbor", .body = try cbor.encode(a, m.value()) };
+    /// A kernel operation's body: the payload's body, dag-cbor (empty: {}); null when it is not.
+    fn kernelOpBodyOf(a: std.mem.Allocator, payload: Value) !?Value {
+        const raw = Value.bytesOf(payload.get("body")) orelse "";
+        if (raw.len == 0) return .{ .map = &.{} };
+        return cbor.decode(a, raw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
     }
 
-    fn refuse(a: std.mem.Allocator, comptime f: []const u8, args: anytype) error{ Refused, OutOfMemory } {
-        last_error = try std.fmt.allocPrint(a, f, args);
-        return error.Refused;
+    /// Why a kernel operation is refused over `store` as it stands, or null (read only): every
+    /// refusal the operation has, the state-dependent ones (root held, a tree or root not in the
+    /// store) included. CHECK runs it over the snapshot, COMMIT again at the tip.
+    pub fn kernelOpProblem(a: std.mem.Allocator, store: Store, op: []const u8, payload: Value, principal: ?[]const u8, row: dispatch.Row) !?[]const u8 {
+        _ = row;
+        const body = (try kernelOpBodyOf(a, payload)) orelse return "the body is not dag-cbor";
+        if (std.mem.eql(u8, op, "claim")) {
+            const sender = principal orelse return "no proven sender";
+            if (body != .map) return "the body is not a map";
+            if (!secp.isKey(sender)) return "the sender is not an identity key: the claimant is the claim's sender";
+            if (grants.hasRoot(try grants.load(a, store))) return "root is held already: this instance is claimed";
+            return null;
+        }
+        if (body != .map) return "the body is not a map";
+        if (std.mem.eql(u8, op, "objects")) {
+            const records = body.get("records") orelse return try std.fmt.allocPrint(a, "want {{records: [{{cid, bytes}}], root?}}", .{});
+            if (records != .array) return "records: not a list";
+            for (records.array, 0..) |r, i| {
+                const c = Value.cidOf(r.get("cid")) orelse return try std.fmt.allocPrint(a, "record {d}: cid is not a CID", .{i});
+                const bytes = Value.bytesOf(r.get("bytes")) orelse return try std.fmt.allocPrint(a, "record {d}: bytes: not bytes", .{i});
+                if (!cidm.hashMatches(c, bytes)) return try std.fmt.allocPrint(a, "record {d}: bytes do not hash to {s}", .{ i, fmtCid(a, c) });
+            }
+            if (body.get("root")) |x| if (x != .null) {
+                const t = Value.cidOf(x) orelse return "root: not a CID";
+                if ((try store.headTree(a, "main")) == null) {
+                    const among = for (records.array) |r| {
+                        if (std.mem.eql(u8, Value.cidOf(r.get("cid")).?, t)) break true;
+                    } else false;
+                    if (!among and !(try store.has(t))) return try std.fmt.allocPrint(a, "root {s} is not in the store", .{fmtCid(a, t)});
+                }
+            };
+            return null;
+        }
+        if (std.mem.eql(u8, op, "head")) {
+            const name = Value.str(body.get("name")) orelse return try std.fmt.allocPrint(a, "want {{name, tree}}", .{});
+            const tree = Value.cidOf(body.get("tree")) orelse Value.cidOf(body.get("root")) orelse return try std.fmt.allocPrint(a, "want {{name, tree}}", .{});
+            if (!heads.isHeadName(name)) return try std.fmt.allocPrint(a, "bad head name {s}", .{try json.quoted(a, name)});
+            if (std.mem.eql(u8, name, grants.HEAD)) return try std.fmt.allocPrint(a, "the head {s} is the kernel's own (the grants; the `grant` operation changes them)", .{grants.HEAD});
+            if (!(try store.has(tree))) return try std.fmt.allocPrint(a, "tree {s} is not in the store", .{fmtCid(a, tree)});
+            return null;
+        }
+        if (std.mem.eql(u8, op, "route")) {
+            const what = Value.str(body.get("op")) orelse return try std.fmt.allocPrint(a, "want {{op: add|remove, row}}", .{});
+            if (!std.mem.eql(u8, what, "add") and !std.mem.eql(u8, what, "remove")) return try std.fmt.allocPrint(a, "op {s}: add or remove", .{try json.quoted(a, what)});
+            const r = body.get("row") orelse return try std.fmt.allocPrint(a, "want {{op: add|remove, row}}", .{});
+            if (try dispatch.problem(a, r)) |bad| return try std.fmt.allocPrint(a, "row: {s}", .{bad});
+            const rr = dispatch.rowOf(r).?;
+            if (std.mem.eql(u8, what, "add") and rr.op != null and std.mem.eql(u8, rr.op.?, "claim") and grants.hasRoot(try grants.load(a, store))) return "a claim row: root is held already (the claim grants root to a claimant of an unclaimed instance)";
+            return null;
+        }
+        if (std.mem.eql(u8, op, "grant")) {
+            const what = Value.str(body.get("op")) orelse return try std.fmt.allocPrint(a, "want {{op: add|remove, role, principal}}, {{op, calls: {{caller, callee, name}}}} or {{op, service: {{caller, service}}}}", .{});
+            if (!std.mem.eql(u8, what, "add") and !std.mem.eql(u8, what, "remove")) return try std.fmt.allocPrint(a, "op {s}: add or remove", .{try json.quoted(a, what)});
+            if (body.get("calls")) |c| {
+                const caller = Value.str(c.get("caller")) orelse "";
+                const callee = Value.str(c.get("callee")) orelse "";
+                const name = Value.str(c.get("name")) orelse "";
+                if (!grants.isParty(caller)) return try std.fmt.allocPrint(a, "calls.caller {s}: an app's name", .{try json.quoted(a, caller)});
+                if (!grants.isParty(callee)) return try std.fmt.allocPrint(a, "calls.callee {s}: an app's name", .{try json.quoted(a, callee)});
+                if (!grants.isCallName(name)) return try std.fmt.allocPrint(a, "calls.name: 1 to {d} bytes of UTF-8 with no NUL (\"*\": any name)", .{grants.MAX_NAME});
+            } else if (body.get("service")) |c| {
+                const caller = Value.str(c.get("caller")) orelse "";
+                const service = Value.str(c.get("service")) orelse "";
+                if (!grants.isParty(caller)) return try std.fmt.allocPrint(a, "service.caller {s}: an app's name", .{try json.quoted(a, caller)});
+                if (!grants.isService(service)) return try std.fmt.allocPrint(a, "service {s}: not a kernel service (signer)", .{try json.quoted(a, service)});
+            } else {
+                const role = Value.str(body.get("role")) orelse return try std.fmt.allocPrint(a, "want {{op: add|remove, role, principal}}", .{});
+                if (!grants.isGrantable(role)) return try std.fmt.allocPrint(a, "role {s}: root, or <app>.<role> (user and anyone are never granted)", .{try json.quoted(a, role)});
+                if (grants.keyOf(a, body.get("principal")) == null) return "`principal` is not an identity key";
+            }
+            return null;
+        }
+        return "no such operation";
     }
 
-    fn kernelOpBody(rt: *Runtime, a: std.mem.Allocator, op: []const u8, body: Value, by: heads.By) !Value {
-        if (body != .map) return refuse(a, "the body is not a map", .{});
+    /// A kernel operation applied (kernelOpProblem passed it at COMMIT, over this state).
+    fn kernelOpApply(rt: *Runtime, a: std.mem.Allocator, op: []const u8, body: Value, by: heads.By) !Value {
         var out = cbor.MapBuilder.init(a);
         if (std.mem.eql(u8, op, "objects")) {
-            const records = body.get("records") orelse return refuse(a, "want {{records: [{{cid, bytes}}], root?}}", .{});
-            if (records != .array) return refuse(a, "records: not a list", .{});
-            // Checked whole before anything is stored.
-            for (records.array, 0..) |r, i| {
-                const c = Value.cidOf(r.get("cid")) orelse return refuse(a, "record {d}: cid is not a CID", .{i});
-                const bytes = Value.bytesOf(r.get("bytes")) orelse return refuse(a, "record {d}: bytes: not bytes", .{i});
-                if (!cidm.hashMatches(c, bytes)) return refuse(a, "record {d}: bytes do not hash to {s}", .{ i, fmtCid(a, c) });
-            }
-            var root: ?[]const u8 = null;
-            if (body.get("root")) |x| if (x != .null) {
-                root = Value.cidOf(x) orelse return refuse(a, "root: not a CID", .{});
-            };
+            const records = body.get("records").?;
             for (records.array) |r| try rt.store.putBlock(Value.cidOf(r.get("cid")).?, Value.bytesOf(r.get("bytes")).?);
             rt.say("kernel objects: {d} record{s} stored", .{ records.array.len, if (records.array.len == 1) "" else "s" });
             try out.put("stored", cbor.int(records.array.len));
-            if (root) |t| if ((try rt.store.headTree(a, "main")) == null) {
-                if (!(try rt.store.has(t))) return refuse(a, "root {s} is not in the store", .{fmtCid(a, t)});
+            if (body.get("root")) |x| if (Value.cidOf(x)) |t| if ((try rt.store.headTree(a, "main")) == null) {
                 _ = try heads.advanceHead(a, rt.store, "main", t, by);
                 rt.say("kernel objects: main → {s}", .{short(a, t)});
                 try out.put("main", cbor.cidv(t));
@@ -1154,11 +1224,8 @@ pub const Runtime = struct {
             return out.value();
         }
         if (std.mem.eql(u8, op, "head")) {
-            const name = Value.str(body.get("name")) orelse return refuse(a, "want {{name, tree}}", .{});
-            const tree = Value.cidOf(body.get("tree")) orelse Value.cidOf(body.get("root")) orelse return refuse(a, "want {{name, tree}}", .{});
-            if (!heads.isHeadName(name)) return refuse(a, "bad head name {s}", .{try json.quoted(a, name)});
-            if (std.mem.eql(u8, name, grants.HEAD)) return refuse(a, "the head {s} is the kernel's own (the grants; the `grant` operation changes them)", .{grants.HEAD});
-            if (!(try rt.store.has(tree))) return refuse(a, "tree {s} is not in the store", .{fmtCid(a, tree)});
+            const name = Value.str(body.get("name")).?;
+            const tree = Value.cidOf(body.get("tree")) orelse Value.cidOf(body.get("root")).?;
             _ = try heads.advanceHead(a, rt.store, name, tree, by);
             rt.say("kernel head: {s} → {s} (owner {s})", .{ name, short(a, tree), heads.ownerOf(name) });
             try out.put("name", cbor.string(name));
@@ -1166,12 +1233,9 @@ pub const Runtime = struct {
             return out.value();
         }
         if (std.mem.eql(u8, op, "route")) {
-            const what = Value.str(body.get("op")) orelse return refuse(a, "want {{op: add|remove, row}}", .{});
-            if (!std.mem.eql(u8, what, "add") and !std.mem.eql(u8, what, "remove")) return refuse(a, "op {s}: add or remove", .{try json.quoted(a, what)});
-            const row = body.get("row") orelse return refuse(a, "want {{op: add|remove, row}}", .{});
-            if (try dispatch.problem(a, row)) |bad| return refuse(a, "row: {s}", .{bad});
+            const what = Value.str(body.get("op")).?;
+            const row = body.get("row").?;
             const r = dispatch.rowOf(row).?;
-            if (std.mem.eql(u8, what, "add") and r.op != null and std.mem.eql(u8, r.op.?, "claim") and grants.hasRoot(try grants.load(a, rt.store))) return refuse(a, "a claim row: root is held already (the claim grants root to a claimant of an unclaimed instance)", .{});
             const c = try dispatch.apply(a, rt.store, what, row, .{ .thread = null, .input = by.input, .at = by.at });
             rt.say("kernel route: {s} {s} {s}{s} → {s}{s}", .{ what, @tagName(r.kind), r.key, if (r.prefix) "*" else "", r.handler, if (c == null) " (no change)" else "" });
             try out.put("op", cbor.string(what));
@@ -1179,48 +1243,39 @@ pub const Runtime = struct {
             return out.value();
         }
         if (std.mem.eql(u8, op, "grant")) {
-            const what = Value.str(body.get("op")) orelse return refuse(a, "want {{op: add|remove, role, principal}}, {{op, calls: {{caller, callee, name}}}} or {{op, service: {{caller, service}}}}", .{});
-            if (!std.mem.eql(u8, what, "add") and !std.mem.eql(u8, what, "remove")) return refuse(a, "op {s}: add or remove", .{try json.quoted(a, what)});
+            const what = Value.str(body.get("op")).?;
             var moved = false;
             if (body.get("calls")) |c| {
                 // Call permissions: who may call whom under which name.
-                const caller = Value.str(c.get("caller")) orelse "";
-                const callee = Value.str(c.get("callee")) orelse "";
-                const name = Value.str(c.get("name")) orelse "";
-                if (!grants.isParty(caller)) return refuse(a, "calls.caller {s}: an app's name", .{try json.quoted(a, caller)});
-                if (!grants.isParty(callee)) return refuse(a, "calls.callee {s}: an app's name", .{try json.quoted(a, callee)});
-                if (!grants.isCallName(name)) return refuse(a, "calls.name: 1 to {d} bytes of UTF-8 with no NUL (\"*\": any name)", .{grants.MAX_NAME});
+                const caller = Value.str(c.get("caller")).?;
+                const callee = Value.str(c.get("callee")).?;
+                const name = Value.str(c.get("name")).?;
                 moved = try grants.applyCalls(a, rt.store, what, caller, callee, name, by);
                 rt.say("kernel grant: {s} calls {s} → {s} as {s}{s}", .{ what, caller, callee, try json.quoted(a, name), if (moved) "" else " (no change)" });
             } else if (body.get("service")) |c| {
                 // A kernel service (the raw signer: "signer").
-                const caller = Value.str(c.get("caller")) orelse "";
-                const service = Value.str(c.get("service")) orelse "";
-                if (!grants.isParty(caller)) return refuse(a, "service.caller {s}: an app's name", .{try json.quoted(a, caller)});
-                if (!grants.isService(service)) return refuse(a, "service {s}: not a kernel service (signer)", .{try json.quoted(a, service)});
+                const caller = Value.str(c.get("caller")).?;
+                const service = Value.str(c.get("service")).?;
                 moved = try grants.applyService(a, rt.store, what, caller, service, by);
                 rt.say("kernel grant: {s} service {s} to {s}{s}", .{ what, service, caller, if (moved) "" else " (no change)" });
             } else {
-                const role = Value.str(body.get("role")) orelse return refuse(a, "want {{op: add|remove, role, principal}}", .{});
-                if (!grants.isGrantable(role)) return refuse(a, "role {s}: root, or <app>.<role> (user and anyone are never granted)", .{try json.quoted(a, role)});
-                const key = grants.keyOf(a, body.get("principal")) orelse return refuse(a, "`principal` is not an identity key", .{});
+                const role = Value.str(body.get("role")).?;
+                const key = grants.keyOf(a, body.get("principal")).?;
                 moved = try grants.apply(a, rt.store, what, role, key, by);
                 rt.say("kernel grant: {s} {s} {s}{s}", .{ what, role, shortKey(key), if (moved) "" else " (no change)" });
             }
             try out.put("changed", .{ .bool = moved });
             return out.value();
         }
-        return refuse(a, "no such operation", .{});
+        return error.NoSuchOperation;
     }
 
     /// The head the claim leaves (#89): its root is {claimant: the claim's sender, handle?, domain?}.
     pub const CLAIM_HEAD = "claim";
 
-    /// The claim (#89, #127, #143): root to the sender, the claim's row removed, in one step.
+    /// The claim (#89, #127, #143): root to the sender, the claim's row removed, in one step
+    /// (kernelOpProblem passed it at COMMIT).
     fn claim(rt: *Runtime, a: std.mem.Allocator, row: dispatch.Row, sender: []const u8, body: Value, by: heads.By) !Value {
-        if (body != .map) return refuse(a, "the body is not a map", .{});
-        if (!secp.isKey(sender)) return refuse(a, "the sender is not an identity key: the claimant is the claim's sender", .{});
-        if (grants.hasRoot(try grants.load(a, rt.store))) return refuse(a, "root is held already: this instance is claimed", .{});
         var claimed = cbor.MapBuilder.init(a);
         try claimed.put("claimant", .{ .bytes = sender });
         if (Value.str(body.get("handle"))) |x| try claimed.put("handle", cbor.string(x));
