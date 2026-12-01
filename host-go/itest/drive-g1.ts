@@ -13,38 +13,27 @@
 // Go runs (default "sqlite,pebble"). The results go to $G1_OUT (default <work>/results.json); the exit code is 1
 // on any difference. Nothing under src/ is changed: the Node host is driven through its own code.
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { cpSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
 import { AuthFetch, PrivateKey } from "@bsv/sdk";
 import * as dagCbor from "@ipld/dag-cbor";
 import { requestPayload, signRequest } from "../../src/client/raw.ts";
 import { controlRequest } from "../../src/host/control.ts";
-import { openSqliteSetStore } from "../../src/host/stores.ts";
-import { fmt } from "../../src/runtime/cid.ts";
 import { prefixedFetch } from "../../src/session-base.ts";
 import { ephemeralWallet } from "../../src/wallet.ts";
+import { b64, compareExchanges, eq, freePort, GOHOST, goDump, headerObj, HERE, hex, NODE, pinned, REPO, rowsOf, type Run, sdkVersion, session, sortKeys, tsDump } from "./harness.ts";
 
-const HERE = fileURLToPath(new URL(".", import.meta.url));
-const REPO = resolve(HERE, "../..");
-const GOHOST = resolve(process.env.GOHOST ?? join(REPO, "host-go/bin/gohost"));
 const CONFIG = join(HERE, "config.json");
 const cfg = JSON.parse(readFileSync(CONFIG, "utf8")) as { keys: Record<string, string>; t0: number; instances: Array<{ handle: string }> };
-const seed = (globalThis as { __skeinSeed?: (s: string) => void }).__skeinSeed;
-if (!seed) { console.error("run with --import ./host-go/fixtures/pin-random.ts"); process.exit(2); }
-const sdk = JSON.parse(readFileSync(join(REPO, "node_modules/@bsv/sdk/package.json"), "utf8")).version as string;
+const seed = pinned();
+const sdk = sdkVersion();
 console.log(`@bsv/sdk ${sdk}`);
 
 const keyOf = (label: string) => PrivateKey.fromHex(cfg.keys[label]!);
 const pub = (label: string) => keyOf(label).toPublicKey().toString();
-const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
-const b64 = (b: Uint8Array) => Buffer.from(b).toString("base64");
-const IGNORED = new Set(["date", "connection", "keep-alive", "content-length", "transfer-encoding"]);
-const NODE = [process.execPath, "--experimental-strip-types", "--no-warnings", "--import", "./host-go/fixtures/pin-random.ts"];
 
 // ------------------------------------------------------------------ the image and the apps (one copy, both hosts read it)
 const work = mkdtempSync(join(tmpdir(), "g1-work-"));
@@ -76,87 +65,17 @@ function prepare(): { imagesDir: string; oneApp: string } {
 }
 const { imagesDir, oneApp } = prepare();
 
-async function freePort(): Promise<number> {
-  const s = createServer();
-  await new Promise<void>((ok) => s.listen(0, "127.0.0.1", () => ok()));
-  const p = (s.address() as { port: number }).port;
-  await new Promise((ok) => s.close(ok));
-  return p;
-}
 const PORT = await freePort();
 const CTL = await freePort();
 const base = `http://127.0.0.1:${PORT}`;
 
 // ------------------------------------------------------------------ one run
-type Exchange = { step: string; method: string; url: string; reqHeaders: Record<string, string>; reqBody: string; status: number; headers: Record<string, string>; body: string };
-type Note = { step: string; what: string; value: unknown };
-interface Run { kind: string; home: string; exchanges: Exchange[]; notes: Note[]; controlLog: unknown[]; dump: Record<string, unknown>; tsDump?: Record<string, unknown>; rows: unknown[]; ledger: unknown[] }
-
-const headerObj = (h: Headers) => { const o: Record<string, string> = {}; h.forEach((v, k) => { if (!IGNORED.has(k)) o[k] = v; }); return o; };
-const initHeaders = (h: HeadersInit | undefined) => { const o: Record<string, string> = {}; new Headers(h ?? {}).forEach((v, k) => { o[k] = v; }); return o; };
-async function bodyBytes(b: BodyInit | null | undefined): Promise<string> {
-  if (b == null) return "";
-  return hex(new Uint8Array(await new Response(b).arrayBuffer()));
-}
-
 async function sequence(kind: "node" | "go-sqlite" | "go-pebble", replay?: Run): Promise<Run> {
   const home = mkdtempSync(join(tmpdir(), `g1-${kind}-`));
   writeFileSync(join(home, "operator.key"), `${cfg.keys.owner}\n`, { mode: 0o600 });
   const run: Run = { kind, home, exchanges: [], notes: [], controlLog: [], dump: {}, rows: [], ledger: [] };
-  let step = "";
-  let child: ChildProcess | undefined;
-  const start = async (hostSeed: string) => {
-    const args = kind === "node"
-      ? [...NODE.slice(1), join(HERE, "nodehost.ts"), CONFIG, home, String(PORT), String(CTL), imagesDir]
-      : ["serve", CONFIG, home, String(PORT), String(CTL), imagesDir, kind === "go-sqlite" ? "sqlite" : "pebble"];
-    const c = spawn(kind === "node" ? process.execPath : GOHOST, args, { cwd: REPO, stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, SKEIN_TEST_SEED: hostSeed } });
-    await new Promise<void>((ok, fail) => {
-      let out = "";
-      c.stdout!.on("data", (d: Buffer) => { out += d.toString(); if (process.env.VERBOSE) process.stdout.write(d); if (out.includes("ready")) ok(); });
-      c.once("exit", (code) => fail(new Error(`${kind} host exited ${code} before ready`)));
-    });
-    child = c;
-  };
-  const exited = () => new Promise<void>((ok) => { if (!child || child.exitCode !== null) ok(); else child.once("exit", () => ok()); });
-  const ctl = async (path: string, method = "POST") => (await fetch(`http://127.0.0.1:${CTL}${path}`, { method })).json() as Promise<Record<string, unknown>>;
-
-  /** fetch, the exchange recorded on the wire (the AuthFetch's underlying fetch too: handshakes, signed replies). */
-  const wfetch = (async (input: string | URL | Request, init?: RequestInit) => {
-    const req = input instanceof Request ? input : new Request(input, init);
-    const reqBody = req.body ? hex(new Uint8Array(await req.clone().arrayBuffer())) : await bodyBytes(init?.body);
-    const r = await fetch(req);
-    const body = hex(new Uint8Array(await r.clone().arrayBuffer()));
-    run.exchanges.push({ step, method: req.method, url: req.url, reqHeaders: initHeaders(req.headers), reqBody, status: r.status, headers: headerObj(r.headers), body });
-    return r;
-  }) as typeof fetch;
-  /** A raw HTTP/1.1 request with its own Host header. */
-  const raw = (method: string, path: string, headers: Record<string, string>, body = ""): Promise<void> => new Promise((ok, fail) => {
-    const q = httpRequest({ host: "127.0.0.1", port: PORT, method, path, headers: { ...headers, "content-length": String(Buffer.byteLength(body)) } }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on("data", (c: Buffer) => chunks.push(c));
-      res.on("end", () => {
-        const h: Record<string, string> = {};
-        for (const [k, v] of Object.entries(res.headers)) if (!IGNORED.has(k) && v !== undefined) h[k] = Array.isArray(v) ? v.join(", ") : v;
-        run.exchanges.push({ step, method, url: `http://${headers.host}${path}`, reqHeaders: headers, reqBody: hex(Buffer.from(body)), status: res.statusCode ?? 0, headers: h, body: hex(Buffer.concat(chunks)) });
-        ok();
-      });
-    });
-    q.on("error", fail);
-    q.end(body);
-  });
-  let k = 0;
-  const S = async (name: string, f: () => Promise<unknown>) => {
-    step = name;
-    await ctl(`/clock?ms=${cfg.t0 + ++k * 1000}`);
-    try { await f(); } catch (e) { run.notes.push({ step, what: "error", value: (e as Error).message }); }
-    await ctl("/settled");
-  };
-  const note = (what: string, value: unknown) => run.notes.push({ step, what, value });
-  const tip = async (h: string) => String((await ctl(`/tip?h=${h}`, "GET")).tip);
-  const until = async (what: string, f: () => Promise<boolean>) => {
-    for (let i = 0; i < 600; i++) { if (await f()) return; await new Promise((r) => setTimeout(r, 25)); }
-    throw new Error(`timed out: ${what}`);
-  };
+  const h = session({ kind, run, config: CONFIG, port: PORT, ctl: CTL, imagesDir, t0: cfg.t0 });
+  const { start, exited, ctl, wfetch, raw, S, note, tip, until } = h;
   const authFetch = (label: string) => new AuthFetch(ephemeralWallet(keyOf(label)), undefined, undefined, undefined, {}, prefixedFetch(`${base}/@a`, wfetch));
   const json = { "content-type": "application/json" };
   const sock = join(home, "host.sock");
@@ -178,7 +97,7 @@ async function sequence(kind: "node" | "go-sqlite" | "go-pebble", replay?: Run):
   seed!("g1 client");
   await start("g1 host 1");
   const ready = await ctl("/ready", "GET") as { created: Record<string, { identity?: string } | null> };
-  step = "1 birth";
+  h.step = "1 birth";
   note("created", ready.created);
   const idA = ready.created.a?.identity ?? "";
   const af = authFetch("client");
@@ -203,7 +122,7 @@ async function sequence(kind: "node" | "go-sqlite" | "go-pebble", replay?: Run):
   await S("4 AuthFetch: the handshake and a request", () => af.fetch(`${base}/@a/next/user`, { method: "POST", headers: json, body: JSON.stringify({ hi: 1 }) }));
   await S("4 AuthFetch: a second request on the session", () => af.fetch(`${base}/@a/next/user`, { method: "POST", headers: json, body: JSON.stringify({ hi: 2 }) }));
   // 5. a forgotten session: the host restarted on the same home (sessions are memory only)
-  step = "5 restart";
+  h.step = "5 restart";
   await ctl("/stop");
   await exited();
   await start("g1 host 2");
@@ -262,8 +181,8 @@ async function sequence(kind: "node" | "go-sqlite" | "go-pebble", replay?: Run):
   await S("halted: a signed request to the halted instance", () => new AuthFetch(ephemeralWallet(keyOf("client")), undefined, undefined, undefined, {}, prefixedFetch(`${base}/@h`, wfetch)).fetch(`${base}/@h/next/user`, { method: "POST", headers: json, body: "{}" }));
   // 9. CORS, and a shutdown with an awaiting request in flight
   await S("9 OPTIONS (CORS)", () => wfetch(`${base}/@a/x`, { method: "OPTIONS" }));
-  step = "9 a shutdown with an awaiting request in flight";
-  await ctl(`/clock?ms=${cfg.t0 + ++k * 1000}`);
+  h.step = "9 a shutdown with an awaiting request in flight";
+  await h.tick();
   {
     const before = await tip("a");
     const waiting = af.fetch(`${base}/@a/next/awaitname`, { method: "POST", headers: json, body: "{}" }).then(
@@ -290,33 +209,6 @@ async function sequence(kind: "node" | "go-sqlite" | "go-pebble", replay?: Run):
   return run;
 }
 
-function goDump(spec: string, sets: string[]): Promise<Record<string, unknown>> {
-  return new Promise((ok, fail) => {
-    const c = spawn(GOHOST, ["dump", spec, ...sets], { stdio: ["ignore", "pipe", "inherit"] });
-    let out = "";
-    c.stdout!.on("data", (d: Buffer) => { out += d.toString(); });
-    c.once("exit", (code) => (code === 0 ? ok(JSON.parse(out)) : fail(new Error(`gohost dump ${spec}: exit ${code}`))));
-  });
-}
-
-/** The sets as the TypeScript reader reads them (dump-index.ts's form, plus the state record's CID). */
-async function tsDump(db: string, sets: string[]): Promise<Record<string, unknown>> {
-  const out: Record<string, unknown> = {};
-  for (const set of sets) {
-    const s = openSqliteSetStore(db, set) as ReturnType<typeof openSqliteSetStore> & { state(): { cid?: unknown; log?: unknown } };
-    try {
-      const st = s.state();
-      const log: Array<{ n: number; cid: string }> = [];
-      for await (const { cid, entry } of s.log.entries()) log.push({ n: Number(entry.n), cid: fmt(cid) });
-      const heads: Record<string, string> = {};
-      for (const h of s.heads()) heads[h.name] = fmt(h.root);
-      const events = s.events({ name: "", prefix: true }).map((r) => ({ name: r.name, place: `${r.place.s}.${r.place.i}.${fmt(r.place.thread)}`, record: fmt(r.record) }));
-      out[set] = { state: st.cid ? fmt(st.cid as never) : "", tip: st.log ? fmt(st.log as never) : "", log, heads, events };
-    } finally { await s.close(); }
-  }
-  return out;
-}
-
 // ------------------------------------------------------------------ the runs and the comparison
 const runs: Run[] = [];
 const engines = (process.env.G1_ENGINES ?? "sqlite,pebble").split(",").filter(Boolean);
@@ -331,20 +223,9 @@ for (const e of engines) {
 }
 
 const differences: Array<{ run: string; where: string; node: unknown; go: unknown }> = [];
-const eq = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-const sortKeys = (o: unknown): unknown => (o && typeof o === "object" && !Array.isArray(o) ? Object.fromEntries(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, sortKeys(v)])) : Array.isArray(o) ? o.map(sortKeys) : o);
 for (const r of runs.slice(1)) {
   const d = (where: string, a: unknown, b: unknown) => { if (!eq(sortKeys(a), sortKeys(b))) differences.push({ run: r.kind, where, node: a, go: b }); };
-  d("exchange count", node.exchanges.length, r.exchanges.length);
-  for (let i = 0; i < Math.max(node.exchanges.length, r.exchanges.length); i++) {
-    const a = node.exchanges[i], b = r.exchanges[i];
-    if (!a || !b) { d(`exchange ${i}`, a ?? null, b ?? null); continue; }
-    const at = `exchange ${i} (${a.step}: ${a.method} ${a.url.replace(base, "")})`;
-    d(`${at}: the request`, { method: a.method, url: a.url, h: a.reqHeaders, b: a.reqBody }, { method: b.method, url: b.url, h: b.reqHeaders, b: b.reqBody });
-    d(`${at}: status`, a.status, b.status);
-    d(`${at}: headers`, a.headers, b.headers);
-    d(`${at}: body`, a.body, b.body);
-  }
+  compareExchanges(node, r, base, d);
   const notesOf = (x: Run) => x.notes.filter((n) => !(r.kind === "go-pebble" && /^skein (install|grant)$|^control$/.test(n.what)));
   d("notes", notesOf(node), notesOf(r));
   if (r.kind === "go-pebble") {
@@ -355,8 +236,7 @@ for (const r of runs.slice(1)) {
   }
   for (const set of ["a", "h", "host/chain"]) d(`store ${set} (Go reader)`, node.dump[set], r.dump[set]);
   if (r.tsDump) for (const set of ["a", "h"]) d(`store ${set} (TS reader)`, node.tsDump![set], r.tsDump[set]);
-  const rows = (x: Run) => x.rows.map((row) => ({ ...(row as Record<string, unknown>), store: String((row as { store: string }).store).replace(/^(sqlite|pebble):<home>\/store\.(sqlite|pebble)$/, "<the host's store>") }));
-  d("host.db instances (created_at aside; the store column as the host's store)", rows(node), rows(r));
+  d("host.db instances (created_at aside; the store column as the host's store)", rowsOf(node), rowsOf(r));
   d("the fuel ledger (updated_at aside)", node.ledger, r.ledger);
 }
 // Go's and the TS reader agree on the Node home (the reader check itself)
