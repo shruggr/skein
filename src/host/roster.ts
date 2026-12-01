@@ -164,10 +164,14 @@ export function serveRoster(port: number, get: () => Promise<RosterEntry[]>, hos
     res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "*");
     if (req.method === "OPTIONS") { res.writeHead(204).end(); return; }
-    // A target that makes no URL (`//a%zz/`: a scheme-relative URL's host) is the client's malformed request, not
-    // the process's end (this listener is async: a throw is an unhandled rejection).
-    let path: string;
-    try { path = new URL(req.url ?? "/", "http://x").pathname; } catch (e) { res.writeHead(400, { "content-type": "text/plain" }).end(`${(e as Error).message}\n`); return; }
+    // A request the host cannot parse (a malformed percent-escape in the target; a target that makes no URL, as
+    // `//a%zz/`: a scheme-relative URL's host) is the client's error: 400 ERR_BAD_REQUEST before any routing, as the
+    // router's listener (the planner's ruling on build-G3 F3), never the process's end (this listener is async).
+    const target = req.url ?? "/";
+    const malformed = /%(?![0-9A-Fa-f]{2})/.test(target.split("?")[0]!) ? "a malformed percent-escape in the request's target"
+      : (() => { try { new URL(target, "http://x"); return undefined; } catch { return "the request's target makes no URL"; } })();
+    if (malformed) { req.resume(); res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ status: "error", code: "ERR_BAD_REQUEST", description: malformed })); return; }
+    const path = new URL(target, "http://x").pathname;
     if (req.method === "GET" && path === "/" && page) {
       try {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(await page());

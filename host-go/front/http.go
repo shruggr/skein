@@ -63,7 +63,11 @@ func (f *Front) Handler(on Interface) http.Handler {
 		u, err := ParseURL(host, raw)
 		var resp Response
 		if err != nil {
-			resp = internal(err)
+			// A request the host cannot parse is the CLIENT's error: 400 ERR_BAD_REQUEST before any routing, as the Node
+			// host's listener answers it (the planner's ruling on build-G3 F3). Go's server already refuses a malformed
+			// percent-escape and a Host with a space before this handler; what reaches here is a Host it accepts that
+			// makes no URL (`a%zz`, `x:99999`) or a target that makes none with it.
+			resp = unparseable(host)
 		} else {
 			resp = f.Dispatch(r.Context(), Request{Method: r.Method, URL: u, Headers: headers, Body: body}, on)
 		}
@@ -231,6 +235,15 @@ func (f *Front) eventStream(w http.ResponseWriter, r *http.Request, handle, rout
 	if !qu.drain(r.Context(), w) {
 		forget()
 	}
+}
+
+// unparseable: the 400 of a request whose URL does not parse — its Host makes none, else its target (router.ts
+// unparseable's descriptions).
+func unparseable(host string) Response {
+	if _, err := ParseURL(host, "/"); err != nil {
+		return problem(400, "ERR_BAD_REQUEST", "the request's Host makes no URL")
+	}
+	return problem(400, "ERR_BAD_REQUEST", "the request's target makes no URL")
 }
 
 // Servers are the HTTP listeners (router.ts listen).

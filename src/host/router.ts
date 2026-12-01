@@ -1917,10 +1917,20 @@ export class Router {
         "access-control-allow-origin": "*", "access-control-allow-headers": "*", "access-control-allow-methods": "*", "access-control-expose-headers": "*",
       };
       if (req.method === "OPTIONS") { res.writeHead(200, cors).end(); return; }
+      // A request the host cannot parse — a malformed percent-escape in its target, a Host or target that makes no
+      // URL — is the CLIENT's error: refused 400 here, at the listener, before any routing (the planner's ruling on
+      // build-G3 F3, 2026-12-01; the Go host's server refuses the same before its handler). Never 500, never fatal.
+      const malformed = unparseable(req, this.port);
+      if (malformed) {
+        req.resume(); // its body, if any, read and dropped: a kept-alive connection stays usable
+        res.writeHead(400, { ...cors, "content-type": "application/json" });
+        res.end(JSON.stringify({ status: "error", code: "ERR_BAD_REQUEST", description: malformed }));
+        return;
+      }
       // 0.5.0: an event stream is held open, not buffered.
-      // A URL that does not parse (a Host that makes no URL; a `/@` segment that is no URI component) would throw
-      // out of this listener and end the process (build-GH6 F1): such a request is answered as any other, below —
-      // dispatch meets the same URL and the catch answers 500 ERR_INTERNAL with its text, as the Go host does.
+      // A URL that still does not route (a `/@` segment that is no URI component) would throw out of this listener
+      // and end the process (build-GH6 F1): such a request is answered as any other, below — dispatch meets the
+      // same URL and the catch answers 500 ERR_INTERNAL with its text, as the Go host does (the backstop).
       const at = req.method === "GET" && /text\/event-stream/.test(req.headers.accept ?? "") ? this.streamTarget(req, on) : undefined;
       if (at) {
         const { url, named } = at;
@@ -2039,4 +2049,19 @@ const jsonBytes = (v: unknown): Uint8Array => new TextEncoder().encode(JSON.stri
 /** An answer's body as text for an error line: dag-cbor decoded (a kernel operation's {refused}), else UTF-8. */
 function answerText(a: Answer): string {
   try { return JSON.stringify(dagCbor.decode(a.body), (_k, v) => (v instanceof Uint8Array ? Buffer.from(v).toString("hex") : typeof v === "bigint" ? Number(v) : v)); } catch { return new TextDecoder().decode(a.body).slice(0, 300); }
+}
+
+/**
+ * What makes a request one the host cannot parse (the listener refuses it 400 ERR_BAD_REQUEST before any routing), or
+ * undefined: a malformed percent-escape in the target's path (`%` not followed by two hex digits — what Go's server
+ * refuses, url.ParseRequestURI), a Host that makes no URL, a target that makes none with it.
+ */
+export function unparseable(req: { url?: string; headers: { host?: string } }, port?: number): string | undefined {
+  const target = req.url ?? "/";
+  const q = target.indexOf("?");
+  if (/%(?![0-9A-Fa-f]{2})/.test(q < 0 ? target : target.slice(0, q))) return "a malformed percent-escape in the request's target";
+  const host = req.headers.host ?? `127.0.0.1:${port ?? 0}`;
+  try { new URL(`http://${host}/`); } catch { return "the request's Host makes no URL"; }
+  try { new URL(`http://${host}${target}`); } catch { return "the request's target makes no URL"; }
+  return undefined;
 }

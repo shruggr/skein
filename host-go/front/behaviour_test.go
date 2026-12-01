@@ -139,7 +139,7 @@ func rawHTTP(t *testing.T, addr, req string) (*http.Response, string) {
 }
 
 // The handler (router.ts:1914-1953) through Listen: CORS on every answer, OPTIONS 200, a URL that does not
-// parse → 500 ERR_INTERNAL "Invalid URL", no Host → 127.0.0.1:<port>, a status Node's writeHead refuses → 500
+// parse → 400 ERR_BAD_REQUEST (the planner's ruling on build-G3 F3: the client's error, before routing), no Host → 127.0.0.1:<port>, a status Node's writeHead refuses → 500
 // with Node's text, an AppRead's held stream, and the IPv6 listener on the first one's port.
 func TestHandler(t *testing.T) {
 	h := simpleHost(t)
@@ -181,8 +181,12 @@ func TestHandler(t *testing.T) {
 		t.Errorf("skein-host: %q", body)
 	}
 	resp, body = rawHTTP(t, addr, "GET /x HTTP/1.1\r\nHost: a:99999\r\n\r\n")
-	if resp.StatusCode != 500 || body != `{"status":"error","code":"ERR_INTERNAL","description":"Invalid URL"}` {
+	if resp.StatusCode != 400 || body != `{"status":"error","code":"ERR_BAD_REQUEST","description":"the request's Host makes no URL"}` || resp.Header.Get("access-control-allow-origin") != "*" {
 		t.Errorf("a URL that does not parse: %d %q", resp.StatusCode, body)
+	}
+	resp, body = rawHTTP(t, addr, "GET /x HTTP/1.1\r\nHost: a%zz\r\nAccept: text/event-stream\r\n\r\n")
+	if resp.StatusCode != 400 || body != `{"status":"error","code":"ERR_BAD_REQUEST","description":"the request's Host makes no URL"}` {
+		t.Errorf("an event stream whose Host makes no URL: %d %q", resp.StatusCode, body)
 	}
 	resp, body = rawHTTP(t, addr, "GET /@a/weird HTTP/1.1\r\nHost: x\r\n\r\n")
 	if resp.StatusCode != 500 || body != `{"status":"error","code":"ERR_INTERNAL","description":"Invalid status code: 70000"}` {

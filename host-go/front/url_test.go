@@ -290,7 +290,7 @@ var knownWireDifferences = []string{
 }
 
 // knownHeaderDifference: an absolute-form target — Go's server takes the request's host from the target and
-// drops the Host header, Node keeps the Host header; the URL either builds is "Invalid URL" (a 500 from both).
+// drops the Host header, Node keeps the Host header; the URL either builds is "Invalid URL" (a 400 ERR_BAD_REQUEST from both: build-G3 F3 ruling).
 var knownHeaderDifference = map[string]bool{"absolute-form target": true}
 
 // asterisk: Go's server answers OPTIONS * itself (200, no handler: no CORS headers); Node hands it to the

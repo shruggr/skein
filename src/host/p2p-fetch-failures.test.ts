@@ -7,7 +7,8 @@
 // connection mid-request and mid-response; the peer stops while a response is streaming; a real host that
 // stopped — and nothing is left unhandled (the probe below, in this file only) and nothing keeps the
 // process alive once the nodes stop. The server side's mirror: a client that sends garbage, or resets
-// mid-request or mid-response, does not crash or wedge the answering host — it answers the next request.
+// mid-request or mid-response, or a request it cannot parse (refused: a 400 or the stream reset), does not crash
+// or wedge the answering host — it answers the next request.
 // Loopback only: no bootstrap, DHT, mDNS or UPnP.
 
 import { test } from "node:test";
@@ -372,29 +373,42 @@ test("the server side: garbage, a reset mid-request and mid-response, a head nev
   // the whole connection reset while an event stream is open
   await raw("GET /@a/events/ HTTP/1.1\r\nhost: x\r\naccept: text/event-stream\r\n\r\n", async (_s, got) => { await until(() => got().startsWith("HTTP/1.1 200"), "the event stream's head"); resetAll(a, "ask"); });
   await ok("after the connection was reset");
-  // build-badreq (GH6 F1): an event-stream request whose URL does not parse threw out of the ONE handler and ended
-  // the process. On a direct connection a `/@` segment that is no URI component reaches the handler and is answered
-  // as any other (500 ERR_INTERNAL "URI malformed"); a Host that makes no URL never reaches it — @libp2p/http's own
-  // registrar builds the URL first (registrar.js canHandle → http-utils normalizeUrl), its handler rejects and libp2p
-  // resets the stream: no answer, nothing unhandled. Either way the next request is served.
-  {
-    const what = "an event stream at /@%zz/events";
-    const got = await raw("GET /@%zz/events/ HTTP/1.1\r\nhost: x\r\naccept: text/event-stream\r\n\r\n", async (s, got) => { await until(() => got().endsWith("\r\n0\r\n\r\n"), what, 5_000); await s.close(); });
-    console.log(`  ${what} → ${JSON.stringify(got.split("\r\n")[0])}`);
-    assert.match(got, /^HTTP\/1\.1 500 /, `${what}: 500`);
-    assert.match(got, /\r\naccess-control-allow-origin: \*\r\n/i, `${what}: CORS`);
-    assert.ok(got.includes(JSON.stringify({ status: "error", code: "ERR_INTERNAL", description: "URI malformed" })), `${what}: the body`);
-    await ok(`after ${what}`);
-  }
+  // A request the host cannot parse (build-badreq, GH6 F1; the planner's ruling on build-G3 F3: the CLIENT's error,
+  // refused 400 before any routing, never fatal). Over a direct connection what refuses it is the serving side's
+  // transport: the client gets a 400 (the Node host's listener — JSON ERR_BAD_REQUEST — for a malformed escape; the
+  // Go host's server — plain 400 — for both) OR the stream is reset (@libp2p/http's own registrar builds the URL
+  // first and resets the stream on a Host that makes none, before the Node host's handler). Either way nothing goes
+  // unhandled, the serving host stays up, and the next ordinary request on a new stream is answered.
+  /** A whole answer in `g` (by content-length, chunked to its end, or closed by the peer after its head). */
+  const whole = (g: string, s: { remoteWriteStatus?: string }) => {
+    const head = g.indexOf("\r\n\r\n");
+    if (head < 0) return false;
+    const len = /\r\ncontent-length: (\d+)/i.exec(g.slice(0, head));
+    if (len) return g.length >= head + 4 + Number(len[1]);
+    if (/\r\ntransfer-encoding: chunked/i.test(g.slice(0, head))) return g.endsWith("\r\n0\r\n\r\n");
+    return s.remoteWriteStatus !== undefined && s.remoteWriteStatus !== "writable";
+  };
   for (const [what, req] of [
+    ["an event stream at /@%zz/events", "GET /@%zz/events/ HTTP/1.1\r\nhost: x\r\naccept: text/event-stream\r\n\r\n"],
+    ["no event stream at /@%zz/events", "GET /@%zz/events/ HTTP/1.1\r\nhost: x\r\n\r\n"],
     ["an event stream, Host 'a b'", "GET /@a/events/ HTTP/1.1\r\nhost: a b\r\naccept: text/event-stream\r\n\r\n"],
     ["no event stream, Host 'a b'", "GET /@a/.well-known/skein HTTP/1.1\r\nhost: a b\r\n\r\n"],
   ] as const) {
+    const from = unhandled.length;
     let status = "";
-    const got = await raw(req, async (s) => { await until(() => s.status !== "open", `${what}: the stream ends`, 5_000); status = s.status; });
-    console.log(`  ${what} → ${JSON.stringify(got)} (stream ${status})`);
-    assert.equal(got, "", `${what}: no answer (@libp2p/http refuses it before the host's handler)`);
-    assert.equal(status, "reset", `${what}: the stream reset`);
+    const got = await raw(req, async (s, got) => {
+      await until(() => s.status !== "open" || whole(got(), s as unknown as { remoteWriteStatus?: string }), `${what}: refused`, 5_000);
+      status = s.status;
+      if (s.status === "open") await s.close();
+    });
+    console.log(`  ${what} → ${JSON.stringify(got.split("\r\n")[0])} (stream ${status})`);
+    assert.ok(/^HTTP\/1\.1 400 /.test(got) || (got === "" && status === "reset"), `${what}: refused — a 400, or the stream reset (got ${JSON.stringify(got.slice(0, 80))}, stream ${status})`);
+    if (/^HTTP\/1\.1 400 /.test(got) && /\r\ncontent-type: application\/json/i.test(got)) {
+      assert.match(got, /\r\naccess-control-allow-origin: \*\r\n/i, `${what}: CORS`);
+      assert.match(got, /"code":"ERR_BAD_REQUEST"/, `${what}: the code`);
+    }
+    await sleep(100);
+    assert.deepEqual(unhandled.slice(from), [], `${what}: nothing unhandled`);
     await ok(`after ${what}`);
   }
   await a.stop();

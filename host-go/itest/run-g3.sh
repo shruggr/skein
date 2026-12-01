@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Milestone G3 (plan-go-host-g3-g5.md G3): a Go host and a Node host interoperate, both ways — skein's own two-host
 # tests through the --import hook, UNEDITED, in every host mix (SKEIN_TEST_HOSTS: per test, host 1 then host 2):
-#   src/host/sync-instances.test.ts (both key modes), src/host/http-direct.test.ts, src/host/p2p-fetch-failures.test.ts
+#   src/host/sync-instances.test.ts (both key modes), src/host/http-direct.test.ts, src/host/bad-request.test.ts (one
+#   host: the mix's first), src/host/p2p-fetch-failures.test.ts
 #   tests 8-9 (+ its closing check), and the restart case host-go/itest/sync-restart.test.ts (~4 min per key mode: real
 #   120 s beats). Logs and SKEIN_TEST_DUMP state dumps under $G3_OUT (default: a temp directory). Exits non-zero on any
 #   failure; prints one line per run.
@@ -28,6 +29,7 @@ run() { # tag mix args…
 for mix in "${mixes[@]}"; do
   run sync-instances "$mix" --test src/host/sync-instances.test.ts
   run http-direct "$mix" --test src/host/http-direct.test.ts
+  run bad-request "$mix" --test src/host/bad-request.test.ts
   run fetch-failures-8-9 "$mix" --test-name-pattern="^a real host|^the server side|^nothing left" --test src/host/p2p-fetch-failures.test.ts
   run sync-restart "$mix" --test host-go/itest/sync-restart.test.ts
 done
