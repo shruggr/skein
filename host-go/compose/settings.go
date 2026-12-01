@@ -212,6 +212,23 @@ func FromVars(vars map[string]string) (c Config, notes []string, err error) {
 		return c, nil, err
 	}
 	c.HeadersURL = vars["SKEIN_HEADERS_URL"]
+	// The test-only control ops (I.19): on only when the setting is exactly `on`; anything else is off (a value
+	// that is neither on nor off is said, and stays off).
+	switch tc := vars["SKEIN_TEST_CONTROL"]; tc {
+	case "on":
+		c.TestControl = true
+	case "", "off":
+	default:
+		notes = append(notes, "SKEIN_TEST_CONTROL="+strconv.Quote(tc)+" is not `on`: the test-only control ops are off")
+	}
+	// SKEIN_LIBP2P (Go host only; the Node host has no such setting — its `run` always makes a libp2p host):
+	// `off` gives this host no libp2p at all (Config.P2P nil, once p2p is wired: GHW); on (default) or unset:
+	// the SKEIN_LIBP2P_* settings. Anything else is refused.
+	switch strings.ToLower(vars["SKEIN_LIBP2P"]) {
+	case "", "on", "off":
+	default:
+		return c, nil, fmt.Errorf("SKEIN_LIBP2P is on (default) or off, not %q", vars["SKEIN_LIBP2P"])
+	}
 	for _, v := range []string{"SKEIN_TERANODE", "SKEIN_TERANODE_BOOTSTRAP", "SKEIN_HEADERS_HUB", "SKEIN_HOST_PORT", "SKEIN_KERNEL_BIN", "SKEIN_WORKERS"} {
 		if vars[v] != "" {
 			notes = append(notes, v+" is set: not in this Go host yet (no libp2p, so no embedded header source; no host page)")

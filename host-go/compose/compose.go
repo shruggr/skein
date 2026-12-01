@@ -1,4 +1,9 @@
-// Package compose composes the Go host's packages into one running host (plan-go-host-g1-g2.md, milestone G1):
+// Package compose composes the Go host's packages into one running host — THE ONE ENTRY both executables call
+// (plan-go-host-g3-g5.md I.18): `skein-host` (cmd/skein-host) and an application host's binary (Open Exchange's
+// `open-exchange`) open the same composition; what an application adds comes in through Config (its images, its
+// reads, its topic rule, its own test ops), never as code here. Nothing in this package names an application.
+//
+// What it composes (plan-go-host-g1-g2.md, milestones G1 and G2):
 // the store (SQLite or Pebble) and host.db opened, the wasm kernel, the key holder, the image resolver
 // (the embedded default image, and directories under SKEIN_IMAGES_DIR), the instance manager (`host`), the
 // event streams (`events`), the one HTTP handler (`front`) on the router's port and the control socket
@@ -18,7 +23,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,12 +50,12 @@ import (
 // The structural meetings of the packages this composition joins (each consumer declares what it asks; the
 // producer satisfies it without importing the consumer).
 var (
-	_ front.Host      = (*host.Host)(nil)
-	_ host.Followers  = (*events.Streams)(nil)
-	_ headers.Intake  = (*host.Host)(nil)
-	_ kernel.Store    = store.Set(nil)
-	_ images.Kernel   = (*machine.Machine)(nil)
-	_ control.Handler = (*Host)(nil).Message
+	_ front.Host       = (*host.Host)(nil)
+	_ host.Followers   = (*events.Streams)(nil)
+	_ headers.Intake   = (*host.Host)(nil)
+	_ kernel.Store     = store.Set(nil)
+	_ images.Kernel    = (*machine.Machine)(nil)
+	_ control.Handler  = (*Host)(nil).Message
 	_ host.Broadcaster = broadcast.Broadcaster(nil)
 )
 
@@ -79,6 +86,14 @@ type Config struct {
 	Arc        *broadcast.Config
 	HeadersURL string
 
+	// What an application host adds (I.18; Open Exchange's binary sets them, skein-host leaves them zero):
+	Images        images.Resolver                                                    // nil: images.Named(the embedded default image, ImagesDir)
+	AppRead       front.AppRead                                                      // an application host's own reads (front.Options.AppRead); nil: none
+	TopicResolver func(name string, enabled func(handle string) bool) (string, bool) // a bare topic name → its instance (host.Options.TopicResolver); nil: none
+	Wrap          func(http.RoundTripper) http.RoundTripper                          // an observing transport for the host's outbound peer requests (p2p.Options.Wrap; wired with p2p, GHW); nil: none
+	TestControl   bool                                                               // SKEIN_TEST_CONTROL=on: the test-only ops (I.19, testops.go) on host.sock
+	Ops           control.Ops                                                        // an application's own test ops beside the host's (only when TestControl)
+
 	Now  func() machine.Stamp      // nil: the wall clock
 	Rand io.Reader                 // nil: crypto/rand. One stream for the host and the front (both draw from it)
 	Log  func(source, line string) // nil: none
@@ -94,8 +109,10 @@ type Host struct {
 	Kernel  *kernel.Engine
 	Config  Config
 
-	Broadcaster broadcast.Broadcaster // nil: none
-	Headers     headers.Source        // nil: none
+	Broadcast broadcast.Broadcaster // nil: none
+	Headers   headers.Source        // nil: none
+
+	testLines *[]string // tests: the lines Log was given
 
 	servers *front.Servers
 	control io.Closer
@@ -144,6 +161,10 @@ func Open(c Config) (*Host, error) {
 		return nil, err
 	}
 	h.Streams = events.NewStreams(h.ReadEvents)
+	resolver := c.Images
+	if resolver == nil {
+		resolver = images.Named(imagesdefault.Source(), c.ImagesDir)
+	}
 	var bc host.Broadcaster
 	if c.Arc != nil {
 		ac := *c.Arc
@@ -152,25 +173,32 @@ func Open(c Config) (*Host, error) {
 		}
 		// The hooks reach the manager made just below (nothing calls them before Serve starts the broadcaster).
 		// The manager's two answer the entry's CID; the broadcaster asks only whether it was taken.
-		if h.Broadcaster, err = broadcast.Open(ac, h.DB, broadcast.Hooks{
-			Admit:   func(handle string, proof map[string]any) error { _, err := h.Host.OfferProof(handle, proof); return err },
-			Status:  func(handle string, body map[string]any) error { _, err := h.Host.StatusRequest(handle, body); return err },
+		if h.Broadcast, err = broadcast.Open(ac, h.DB, broadcast.Hooks{
+			Admit: func(handle string, proof map[string]any) error {
+				_, err := h.Host.OfferProof(handle, proof)
+				return err
+			},
+			Status: func(handle string, body map[string]any) error {
+				_, err := h.Host.StatusRequest(handle, body)
+				return err
+			},
 			Holders: func(txid string) []string { return h.Host.HoldersOf(txid) },
 			Log:     c.Log,
 		}); err != nil {
 			return nil, fmt.Errorf("broadcaster: %w", err)
 		}
-		bc = h.Broadcaster
+		bc = h.Broadcast
 	}
 	h.Host, err = host.New(host.Options{
 		DB: h.DB, Store: h.Store, Spec: c.Store, Kernel: h.Kernel, Keys: c.Keys,
-		Images:  images.Named(imagesdefault.Source(), c.ImagesDir),
+		Images:  resolver,
 		Network: c.Network, Defaults: c.Defaults, FuelPerStep: c.FuelPerStep, StatusGrant: c.StatusGrant,
 		Origin: c.Origin, InstanceOrigin: c.InstanceOrigin, Port: c.Port, RootInstance: c.RootInstance,
 		IdleMs: c.IdleMs, LedgerMs: c.LedgerMs,
 		Now: c.Now, Rand: c.Rand, Log: c.Log,
-		Followers: h.Streams,
-		Broadcast: bc,
+		Followers:     h.Streams,
+		Broadcast:     bc,
+		TopicResolver: c.TopicResolver,
 	})
 	if err != nil {
 		return nil, err
@@ -178,7 +206,7 @@ func Open(c Config) (*Host, error) {
 	if c.HeadersURL != "" {
 		h.Headers = headers.Remote(headers.RemoteConfig{URL: c.HeadersURL, Log: func(l string) { h.say("router", l) }}, h.Host)
 	}
-	h.Front = front.New(h.Host, front.Options{Events: h.Streams, Rand: c.Rand})
+	h.Front = front.New(h.Host, front.Options{Events: h.Streams, Rand: c.Rand, AppRead: c.AppRead})
 	ok = true
 	return h, nil
 }
@@ -192,16 +220,25 @@ func (h *Host) Serve(ctx context.Context) error {
 	if h.servers, err = h.Front.Listen(h.Config.Port, h.Config.Bind, func(l string) { h.say("router", l) }); err != nil {
 		return fmt.Errorf("router: %w", err)
 	}
-	if h.Broadcaster != nil {
-		if err := h.Broadcaster.Start(); err != nil {
+	if h.Broadcast != nil {
+		if err := h.Broadcast.Start(); err != nil {
 			return fmt.Errorf("broadcaster: %w", err)
 		}
 	}
 	sock := filepath.Join(h.Config.Home, control.Socket)
-	if h.control, err = control.Listen(sock, h.Message); err != nil {
+	// The test-only ops (I.19) exist on the socket only when the settings say SKEIN_TEST_CONTROL=on: otherwise
+	// they are not registered at all (every one answered as an op the socket does not have).
+	var ops control.Ops
+	if h.Config.TestControl {
+		ops = h.testOps()
+	}
+	if h.control, err = control.Listen(sock, h.Message, ops); err != nil {
 		return fmt.Errorf("control socket: %w", err)
 	}
 	h.say("router", "control socket at "+sock)
+	if h.Config.TestControl {
+		h.say("router", "SKEIN_TEST_CONTROL=on: TEST-ONLY control ops ON at "+sock+" ("+strings.Join(TestOps, ", ")+") — for tests; never on a host that serves anyone")
+	}
 	if h.Headers != nil {
 		if err := h.Headers.Start(ctx); err != nil {
 			return fmt.Errorf("headers: %w", err)
@@ -232,8 +269,8 @@ func (h *Host) say(source, line string) {
 func (h *Host) Close() error {
 	h.once.Do(func() {
 		var errs []error
-		if h.Broadcaster != nil {
-			errs = append(errs, h.Broadcaster.Stop())
+		if h.Broadcast != nil {
+			errs = append(errs, h.Broadcast.Stop())
 		}
 		if h.Headers != nil {
 			errs = append(errs, h.Headers.Stop())
