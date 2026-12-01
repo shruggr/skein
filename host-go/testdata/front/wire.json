@@ -1,0 +1,614 @@
+[
+ {
+  "name": "plain",
+  "request": "474554202f40612f783f793d3120485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f00400061002f0078003f0079003d0031",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/@a/x",
+    "search": "?y=1"
+   }
+  }
+ },
+ {
+  "name": "mixed-case names, spaces around values",
+  "request": "504f5354202f7820485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a582d4253562d5468696e673a2020207620200d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e203b20636861727365743d7574662d380d0a436f6e74656e742d4c656e6774683a20320d0a0d0a7b7d",
+  "status": 200,
+  "answer": {
+   "method": "POST",
+   "urlU16": "002f0078",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031",
+    "x-bsv-thing": "0076",
+    "content-type": "006100700070006c00690063006100740069006f006e002f006a0073006f006e0020003b00200063006800610072007300650074003d007500740066002d0038",
+    "content-length": "0032"
+   },
+   "body": "7b7d",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/x",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "duplicates of every known field",
+  "request": "474554202f20485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a436f6e74656e742d547970653a206f6e650d0a636f6e74656e742d747970653a2074776f0d0a417574686f72697a6174696f6e3a206f6e650d0a617574686f72697a6174696f6e3a2074776f0d0a557365722d4167656e743a206f6e650d0a757365722d6167656e743a2074776f0d0a526566657265723a206f6e650d0a726566657265723a2074776f0d0a46726f6d3a206f6e650d0a66726f6d3a2074776f0d0a4c6f636174696f6e3a206f6e650d0a6c6f636174696f6e3a2074776f0d0a4d61782d466f7277617264733a206f6e650d0a6d61782d666f7277617264733a2074776f0d0a52657472792d41667465723a206f6e650d0a72657472792d61667465723a2074776f0d0a455461673a206f6e650d0a657461673a2074776f0d0a4c6173742d4d6f6469666965643a206f6e650d0a6c6173742d6d6f6469666965643a2074776f0d0a5365727665723a206f6e650d0a7365727665723a2074776f0d0a4167653a206f6e650d0a6167653a2074776f0d0a457870697265733a206f6e650d0a657870697265733a2074776f0d0a49662d4d6f6469666965642d53696e63653a206f6e650d0a69662d6d6f6469666965642d73696e63653a2074776f0d0a49662d556e6d6f6469666965642d53696e63653a206f6e650d0a69662d756e6d6f6469666965642d73696e63653a2074776f0d0a50726f78792d417574686f72697a6174696f6e3a206f6e650d0a70726f78792d617574686f72697a6174696f6e3a2074776f0d0a4163636570743a206f6e650d0a6163636570743a2074776f0d0a4163636570742d456e636f64696e673a206f6e650d0a6163636570742d656e636f64696e673a2074776f0d0a4163636570742d4c616e67756167653a206f6e650d0a6163636570742d6c616e67756167653a2074776f0d0a436f6f6b69653a206f6e650d0a636f6f6b69653a2074776f0d0a5365742d436f6f6b69653a206f6e650d0a7365742d636f6f6b69653a2074776f0d0a43616368652d436f6e74726f6c3a206f6e650d0a63616368652d636f6e74726f6c3a2074776f0d0a436f6e6e656374696f6e3a206f6e650d0a636f6e6e656374696f6e3a2074776f0d0a566172793a206f6e650d0a766172793a2074776f0d0a5669613a206f6e650d0a7669613a2074776f0d0a582d546f706963733a206f6e650d0a782d746f706963733a2074776f0d0a582d4253562d413a206f6e650d0a782d6273762d613a2074776f0d0a4c6173742d4576656e742d49443a206f6e650d0a6c6173742d6576656e742d69643a2074776f0d0a557067726164653a206f6e650d0a757067726164653a2074776f0d0a4f726967696e3a206f6e650d0a6f726967696e3a2074776f0d0a436f6e74656e742d456e636f64696e673a206f6e650d0a636f6e74656e742d656e636f64696e673a2074776f0d0a436f6e74656e742d4c616e67756167653a206f6e650d0a636f6e74656e742d6c616e67756167653a2074776f0d0a436f6e74656e742d446973706f736974696f6e3a206f6e650d0a636f6e74656e742d646973706f736974696f6e3a2074776f0d0a436f6e74656e742d52616e67653a206f6e650d0a636f6e74656e742d72616e67653a2074776f0d0a52616e67653a206f6e650d0a72616e67653a2074776f0d0a507261676d613a206f6e650d0a707261676d613a2074776f0d0a5761726e696e673a206f6e650d0a7761726e696e673a2074776f0d0a5757572d41757468656e7469636174653a206f6e650d0a7777772d61757468656e7469636174653a2074776f0d0a4c696e6b3a206f6e650d0a6c696e6b3a2074776f0d0a446174653a206f6e650d0a646174653a2074776f0d0a486f7374323a206f6e650d0a686f7374323a2074776f0d0a446e743a206f6e650d0a646e743a2074776f0d0a5365632d576562536f636b65742d50726f746f636f6c3a206f6e650d0a7365632d776562736f636b65742d70726f746f636f6c3a2074776f0d0a5365632d576562536f636b65742d457874656e73696f6e733a206f6e650d0a7365632d776562736f636b65742d657874656e73696f6e733a2074776f0d0a49662d4d617463683a206f6e650d0a69662d6d617463683a2074776f0d0a49662d4e6f6e652d4d617463683a206f6e650d0a69662d6e6f6e652d6d617463683a2074776f0d0a466f727761726465643a206f6e650d0a666f727761726465643a2074776f0d0a582d466f727761726465642d466f723a206f6e650d0a782d666f727761726465642d666f723a2074776f0d0a5472616e736665722d456e636f64696e67323a206f6e650d0a7472616e736665722d656e636f64696e67323a2074776f0d0a457870656374323a206f6e650d0a657870656374323a2074776f0d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031",
+    "content-type": "006f006e0065",
+    "authorization": "006f006e0065",
+    "user-agent": "006f006e0065",
+    "referer": "006f006e0065",
+    "from": "006f006e0065",
+    "location": "006f006e0065",
+    "max-forwards": "006f006e0065",
+    "retry-after": "006f006e0065",
+    "etag": "006f006e0065",
+    "last-modified": "006f006e0065",
+    "server": "006f006e0065",
+    "age": "006f006e0065",
+    "expires": "006f006e0065",
+    "if-modified-since": "006f006e0065",
+    "if-unmodified-since": "006f006e0065",
+    "proxy-authorization": "006f006e0065",
+    "accept": "006f006e0065002c002000740077006f",
+    "accept-encoding": "006f006e0065002c002000740077006f",
+    "accept-language": "006f006e0065002c002000740077006f",
+    "cookie": "006f006e0065003b002000740077006f",
+    "set-cookie": "006f006e0065002c002000740077006f",
+    "cache-control": "006f006e0065002c002000740077006f",
+    "connection": "006f006e0065002c002000740077006f",
+    "vary": "006f006e0065002c002000740077006f",
+    "via": "006f006e0065002c002000740077006f",
+    "x-topics": "006f006e0065002c002000740077006f",
+    "x-bsv-a": "006f006e0065002c002000740077006f",
+    "last-event-id": "006f006e0065002c002000740077006f",
+    "upgrade": "006f006e0065002c002000740077006f",
+    "origin": "006f006e0065002c002000740077006f",
+    "content-encoding": "006f006e0065002c002000740077006f",
+    "content-language": "006f006e0065002c002000740077006f",
+    "content-disposition": "006f006e0065002c002000740077006f",
+    "content-range": "006f006e0065002c002000740077006f",
+    "range": "006f006e0065002c002000740077006f",
+    "pragma": "006f006e0065002c002000740077006f",
+    "warning": "006f006e0065002c002000740077006f",
+    "www-authenticate": "006f006e0065002c002000740077006f",
+    "link": "006f006e0065002c002000740077006f",
+    "date": "006f006e0065002c002000740077006f",
+    "host2": "006f006e0065002c002000740077006f",
+    "dnt": "006f006e0065002c002000740077006f",
+    "sec-websocket-protocol": "006f006e0065002c002000740077006f",
+    "sec-websocket-extensions": "006f006e0065002c002000740077006f",
+    "if-match": "006f006e0065002c002000740077006f",
+    "if-none-match": "006f006e0065002c002000740077006f",
+    "forwarded": "006f006e0065002c002000740077006f",
+    "x-forwarded-for": "006f006e0065002c002000740077006f",
+    "transfer-encoding2": "006f006e0065002c002000740077006f",
+    "expect2": "006f006e0065002c002000740077006f"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "two Host headers",
+  "request": "474554202f20485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a486f73743a20622e6c6f63616c686f73740d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "empty values",
+  "request": "474554202f20485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a582d456d7074793a0d0a582d456d707479323a200d0a417574686f72697a6174696f6e3a0d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031",
+    "x-empty": "",
+    "x-empty2": "",
+    "authorization": ""
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "latin1 bytes in a value and the target",
+  "request": "474554202fe9ff3f713dfc20485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a582d546f706963733a20746d5fe92ca078a00d0a0d0a",
+  "status": 400
+ },
+ {
+  "name": "latin1 bytes in a value",
+  "request": "474554202f40612f7820485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a582d546f706963733a20746d5fe92ca078a00d0a582d423a20ff800d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f00400061002f0078",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031",
+    "x-topics": "0074006d005f00e9002c00a0007800a0",
+    "x-b": "00ff0080"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/@a/x",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "absolute-form target",
+  "request": "47455420687474703a2f2f622e6c6f63616c686f73743a322f40612f7820485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "0068007400740070003a002f002f0062002e006c006f00630061006c0068006f00730074003a0032002f00400061002f0078",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031"
+   },
+   "body": "",
+   "url": {
+    "ok": false,
+    "error": "Invalid URL"
+   }
+  }
+ },
+ {
+  "name": "no Host, HTTP/1.1",
+  "request": "474554202f7820485454502f312e310d0a582d413a20310d0a0d0a",
+  "status": 400
+ },
+ {
+  "name": "no Host, HTTP/1.0",
+  "request": "474554202f7820485454502f312e300d0a582d413a20310d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f0078",
+   "headers": {
+    "x-a": "0031"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "127.0.0.1",
+    "pathname": "/x",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "empty Host",
+  "request": "474554202f40612f7820485454502f312e310d0a486f73743a0d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f00400061002f0078",
+   "headers": {
+    "host": ""
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a",
+    "pathname": "/x",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "Host with a space",
+  "request": "474554202f7820485454502f312e310d0a486f73743a206120620d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f0078",
+   "headers": {
+    "host": "006100200062"
+   },
+   "body": "",
+   "url": {
+    "ok": false,
+    "error": "Invalid URL"
+   }
+  }
+ },
+ {
+  "name": "Host with latin1",
+  "request": "474554202f7820485454502f312e310d0a486f73743a20ff2e6c6f63616c686f73740d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f0078",
+   "headers": {
+    "host": "00ff002e006c006f00630061006c0068006f00730074"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "xn--wda.localhost",
+    "pathname": "/x",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "Host IPv6",
+  "request": "474554202f7820485454502f312e310d0a486f73743a205b3a3a315d3a383130300d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f0078",
+   "headers": {
+    "host": "005b003a003a0031005d003a0038003100300030"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "[::1]",
+    "pathname": "/x",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "a tab in a value",
+  "request": "474554202f20485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a582d413a206109620d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031",
+    "x-a": "006100090062"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "obs-fold",
+  "request": "474554202f20485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a582d413a20610d0a20620d0a0d0a",
+  "status": 400
+ },
+ {
+  "name": "a space in a name",
+  "request": "474554202f20485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a5820413a20310d0a0d0a",
+  "status": 400
+ },
+ {
+  "name": "chunked body",
+  "request": "504f5354202f7820485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a5472616e736665722d456e636f64696e673a206368756e6b65640d0a0d0a320d0a61620d0a300d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "POST",
+   "urlU16": "002f0078",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031",
+    "transfer-encoding": "006300680075006e006b00650064"
+   },
+   "body": "6162",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/x",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "a percent escape that is bad",
+  "request": "474554202f40612f257a7a2f783f793d257a7a20485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f00400061002f0025007a007a002f0078003f0079003d0025007a007a",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/@a/%zz/x",
+    "search": "?y=%zz"
+   }
+  }
+ },
+ {
+  "name": "dot segments",
+  "request": "474554202f612f2e2e2f40612f2e2f782f2532652532652f7920485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f0061002f002e002e002f00400061002f002e002f0078002f002500320065002500320065002f0079",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/@a/y",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "backslashes",
+  "request": "474554202f40615c785c7920485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f00400061005c0078005c0079",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/@a/x/y",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "a fragment",
+  "request": "474554202f40612f78236672616720485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f00400061002f007800230066007200610067",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/@a/x",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "unicode-ish target bytes",
+  "request": "474554202f40612fc3bc20485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a0d0a",
+  "status": 400
+ },
+ {
+  "name": "a request target without a slash",
+  "request": "474554203f783d3120485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a0d0a",
+  "status": 400
+ },
+ {
+  "name": "asterisk",
+  "request": "4f5054494f4e53202a20485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "OPTIONS",
+   "urlU16": "002a",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031"
+   },
+   "body": "",
+   "url": {
+    "ok": false,
+    "error": "Invalid URL"
+   }
+  }
+ },
+ {
+  "name": "lower-case method",
+  "request": "676574202f20485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a0d0a",
+  "status": 400
+ },
+ {
+  "name": "custom method",
+  "request": "50524f5046494e44202f20485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "PROPFIND",
+   "urlU16": "002f",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "the BRC-104 headers",
+  "request": "504f5354202f40612f6e6578742f7573657220485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a582d4273762d417574682d56657273696f6e3a20302e310d0a782d6273762d617574682d6964656e746974792d6b65793a20303241420d0a782d6273762d617574682d6e6f6e63653a20626d39755932553d0d0a436f6e74656e742d4c656e6774683a20300d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "POST",
+   "urlU16": "002f00400061002f006e006500780074002f0075007300650072",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031",
+    "x-bsv-auth-version": "0030002e0031",
+    "x-bsv-auth-identity-key": "0030003200410042",
+    "x-bsv-auth-nonce": "0062006d00390075005900320055003d",
+    "content-length": "0030"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/@a/next/user",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "a control character in the target",
+  "request": "474554202f61016220485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a0d0a",
+  "status": 400
+ },
+ {
+  "name": "a DEL in a value",
+  "request": "474554202f20485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a582d413a20617f620d0a0d0a",
+  "status": 400
+ },
+ {
+  "name": "a NUL in a value",
+  "request": "474554202f20485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a582d413a206100620d0a0d0a",
+  "status": 400
+ },
+ {
+  "name": "Expect",
+  "request": "504f5354202f7820485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a436f6e74656e742d4c656e6774683a20310d0a4578706563743a203130302d636f6e74696e75650d0a0d0a61",
+  "status": 200,
+  "answer": {
+   "method": "POST",
+   "urlU16": "002f0078",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031",
+    "content-length": "0031",
+    "expect": "003100300030002d0063006f006e00740069006e00750065"
+   },
+   "body": "61",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/x",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "Content-Length and the body",
+  "request": "504f5354202f7820485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a436f6e74656e742d4c656e6774683a20330d0a0d0a616263",
+  "status": 200,
+  "answer": {
+   "method": "POST",
+   "urlU16": "002f0078",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031",
+    "content-length": "0033"
+   },
+   "body": "616263",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/x",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "Upgrade",
+  "request": "474554202f7820485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a436f6e6e656374696f6e3a20557067726164650d0a557067726164653a20776562736f636b65740d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f0078",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031",
+    "connection": "0055007000670072006100640065",
+    "upgrade": "0077006500620073006f0063006b00650074"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/x",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "Connection close",
+  "request": "474554202f7820485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f0078",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031",
+    "connection": "0063006c006f00730065"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/x",
+    "search": ""
+   }
+  }
+ },
+ {
+  "name": "Proxy-Connection, TE, Trailer, Keep-Alive",
+  "request": "474554202f7820485454502f312e310d0a486f73743a20612e6c6f63616c686f73743a310d0a50726f78792d436f6e6e656374696f6e3a206b6565702d616c6976650d0a54453a20747261696c6572730d0a547261696c65723a20582d410d0a4b6565702d416c6976653a2074696d656f75743d350d0a0d0a",
+  "status": 200,
+  "answer": {
+   "method": "GET",
+   "urlU16": "002f0078",
+   "headers": {
+    "host": "0061002e006c006f00630061006c0068006f00730074003a0031",
+    "proxy-connection": "006b006500650070002d0061006c006900760065",
+    "te": "0074007200610069006c006500720073",
+    "trailer": "0058002d0041",
+    "keep-alive": "00740069006d0065006f00750074003d0035"
+   },
+   "body": "",
+   "url": {
+    "ok": true,
+    "hostname": "a.localhost",
+    "pathname": "/x",
+    "search": ""
+   }
+  }
+ }
+]
