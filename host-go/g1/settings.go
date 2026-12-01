@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/shruggr/skein/host-go/broadcast"
 	"github.com/shruggr/skein/host-go/keys"
 )
 
@@ -203,10 +204,17 @@ func FromVars(vars map[string]string) (c Config, notes []string, err error) {
 	if c.Keys, err = keys.FromVars(vars, home, nil); err != nil {
 		return c, nil, err
 	}
-	for _, v := range []string{"SKEIN_ARC_URL", "SKEIN_ARC_TOKEN", "SKEIN_ARC_EVENTS_URL", "SKEIN_ARC_CALLBACK_URL", "SKEIN_HEADERS_URL",
-		"SKEIN_TERANODE", "SKEIN_TERANODE_BOOTSTRAP", "SKEIN_HEADERS_HUB", "SKEIN_HOST_PORT", "SKEIN_KERNEL_BIN", "SKEIN_WORKERS"} {
+	// The chain services (cli.ts routerOptions): the broadcaster (hostArcConfig: SKEIN_ARC_URL, else the network's
+	// Arcade; SKEIN_ARC_TOKEN made and kept in host.env when unset) and the REMOTE header source.
+	if c.Arc, err = broadcast.FromVars(vars, home, nil, func(f string) {
+		notes = append(notes, "the host's Arcade callback token made and kept in "+f+" (SKEIN_ARC_TOKEN)")
+	}); err != nil {
+		return c, nil, err
+	}
+	c.HeadersURL = vars["SKEIN_HEADERS_URL"]
+	for _, v := range []string{"SKEIN_TERANODE", "SKEIN_TERANODE_BOOTSTRAP", "SKEIN_HEADERS_HUB", "SKEIN_HOST_PORT", "SKEIN_KERNEL_BIN", "SKEIN_WORKERS"} {
 		if vars[v] != "" {
-			notes = append(notes, v+" is set: not in this Go host yet (milestone G1: no broadcaster, no header source, no libp2p, no host page)")
+			notes = append(notes, v+" is set: not in this Go host yet (no libp2p, so no embedded header source; no host page)")
 		}
 	}
 	return c, notes, nil

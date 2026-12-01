@@ -10,9 +10,11 @@
 // its control port: POST / with a JSON body {op, ...}, a JSON answer ({error} with status 400 on a bad op).
 //   mine    {n}               the chain: the regtest chain of n headers (fake-teranode.ts mineHeader over
 //                             REGTEST_GENESIS, as headers.test.ts chainOf) → {headers: [hex]}
+//   chain   {headers: [hex]}  the chain set to these headers, in order (G2: first-cut's own regtest chain)
 //   serve   {count}           how many headers the history endpoint offers
 //   stream  {data}            `data: <data>\n\n` written to every open tip stream → {streams}
 //   emit    {txid, status}    FakeArcade.emit → {id}
+//   webhook {txid}            FakeArcade.webhookBody → {body} (the body Arcade would post for its last status)
 //   mode    {mode}            FakeArcade.mode ("ok" | "reject" | "busy")
 //   answer  {answer|null}     FakeArcade.answer ({status, body}) or none
 //   drop    {which?}          "arcade" (default): FakeArcade.drop(); "chaintracks": its tip streams ended
@@ -62,9 +64,11 @@ const ops: Record<string, (a: Record<string, unknown>) => unknown> = {
     while (chain.length < n) chain.push(mineHeader(sha256d(chain.at(-1)!), chain.length));
     return { headers: chain.map(hex) };
   },
+  chain: (a) => { chain = (a.headers as string[]).map((h) => new Uint8Array(Buffer.from(h, "hex"))); return { length: chain.length }; },
   serve: (a) => { served = Number(a.count); return {}; },
   stream: (a) => { for (const c of tips) c.write(`data: ${String(a.data)}\n\n`); return { streams: tips.length }; },
   emit: (a) => ({ id: arcade.emit(String(a.txid), a.status as Parameters<FakeArcade["emit"]>[1]) }),
+  webhook: (a) => ({ body: arcade.webhookBody(String(a.txid)) }),
   mode: (a) => { arcade.mode = a.mode as FakeArcade["mode"]; return {}; },
   answer: (a) => { arcade.answer = (a.answer ?? undefined) as FakeArcade["answer"]; return {}; },
   drop: (a) => {
