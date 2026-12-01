@@ -598,7 +598,7 @@ var dnsLabelRe = regexpMust(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 var dottedRe = regexpMust(`^\d+(?:\.\d+){0,3}$`)
 
 // vCertifierURL is validateCertificateIssuerUrl's refusals.
-func vCertifierURL(value string) *Error {
+func vCertifierURL(value string) *jsErr {
 	if e := vStringLength(value, "certifierUrl", 1, 2048); e != nil {
 		return e
 	}

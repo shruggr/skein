@@ -15,8 +15,8 @@ import (
 	"strconv"
 )
 
-// MaxFrame is MAX_WALLET_WIRE_FRAME_BYTES: a longer request is refused before it is read.
-const MaxFrame = 256 * 1024 * 1024
+// maxFrame is MAX_WALLET_WIRE_FRAME_BYTES: a longer request is refused before it is read.
+const maxFrame = 256 * 1024 * 1024
 
 const maxWireItems = 100_000 // MAX_WIRE_COLLECTION_ITEMS
 
@@ -33,9 +33,9 @@ var callNames = [...]string{"", "createAction", "signAction", "abortAction", "li
 	"isAuthenticated", "waitForAuthentication", "getHeight", "getHeaderForHeight", "getNetwork", "getVersion"}
 
 // Wire answers one wallet-wire request frame as the Node host's WalletWireProcessor does. A frame
-// longer than MaxFrame is refused by transmitToWallet before any frame is written: nil.
+// longer than maxFrame is refused by transmitToWallet before any frame is written: nil.
 func (w *Wallet) Wire(frame []byte) []byte {
-	if len(frame) > MaxFrame {
+	if len(frame) > maxFrame {
 		return nil
 	}
 	return w.process(frame)
@@ -55,7 +55,7 @@ func (w *Wallet) process(frame []byte) (out []byte) {
 	return p.run()
 }
 
-func errorFrame(e *Error) []byte {
+func errorFrame(e *jsErr) []byte {
 	msg := []byte(e.Message)
 	if len(msg) > 4096 {
 		msg = msg[:4096]
@@ -83,7 +83,7 @@ func invoke(err error) {
 	if err == nil {
 		return
 	}
-	if e, isErr := err.(*Error); isErr && e.explicit && e.Code >= codeUnsupportedAction && e.Code <= codeAbortRefused {
+	if e, isErr := err.(*jsErr); isErr && e.explicit && e.Code >= codeUnsupportedAction && e.Code <= codeAbortRefused {
 		throw(e)
 	}
 	throw(walletFailed)

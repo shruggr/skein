@@ -9,7 +9,7 @@ import (
 // KernelHook is the answer to the kernel's `wallet` import (kernel.Hooks.Wallet): the request is a
 // dag-cbor byte string holding a wire frame, the answer the wire's answer frame as a dag-cbor byte
 // string (wasm-kernel.ts:265-271: `encode(transmitToWallet([...decode(v)]))`). A request that is not
-// a byte string, or a frame over MaxFrame, is refused as transmitToWallet refuses it.
+// a byte string, or a frame over maxFrame, is refused as transmitToWallet refuses it.
 func (w *Wallet) KernelHook() func(req []byte) ([]byte, error) {
 	return func(req []byte) ([]byte, error) {
 		v, err := cbor.Decode(req)
@@ -34,7 +34,7 @@ func (w *Wallet) KernelHook() func(req []byte) ([]byte, error) {
 				frame[i] = byte(n)
 			}
 		}
-		if len(frame) > MaxFrame {
+		if len(frame) > maxFrame {
 			return nil, errors.New("Wallet Wire request exceeds the maximum permitted size")
 		}
 		return cbor.Encode(w.process(frame))

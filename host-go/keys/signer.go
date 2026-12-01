@@ -21,10 +21,10 @@ import (
 )
 
 var (
-	// InstanceProtocol is [2, "skein instance"] (signer.ts:45).
-	InstanceProtocol = wallet.Protocol{Level: 2, Name: "skein instance"}
-	// ProviderProtocol is [2, "skein provider"] (signer.ts:46).
-	ProviderProtocol = wallet.Protocol{Level: 2, Name: "skein provider"}
+	// instanceProtocol is [2, "skein instance"] (signer.ts:45).
+	instanceProtocol = wallet.Protocol{Level: 2, Name: "skein instance"}
+	// providerProtocol is [2, "skein provider"] (signer.ts:46).
+	providerProtocol = wallet.Protocol{Level: 2, Name: "skein provider"}
 )
 
 // Signer is the host's keys: a master key, or (one-key mode) the one shared key.
@@ -65,27 +65,27 @@ func (s *Signer) InstanceKey(id string) *ec.PrivateKey {
 	if s.shared {
 		return s.master
 	}
-	return derive(s.master, InstanceProtocol, id)
+	return derive(s.master, instanceProtocol, id)
 }
 
 // PeerKey is an instance's libp2p peer key: the instance key's child `libp2p:<id>`; one-key mode:
 // the key's child `libp2p`, whatever the id.
 func (s *Signer) PeerKey(id string) *ec.PrivateKey {
 	if s.shared {
-		return derive(s.master, InstanceProtocol, "libp2p")
+		return derive(s.master, instanceProtocol, "libp2p")
 	}
-	return derive(s.InstanceKey(id), InstanceProtocol, "libp2p:"+id)
+	return derive(s.InstanceKey(id), instanceProtocol, "libp2p:"+id)
 }
 
 // HostPeerKey is the host node's peer key: the master's (or the one key's) child `libp2p`.
-func (s *Signer) HostPeerKey() *ec.PrivateKey { return derive(s.master, InstanceProtocol, "libp2p") }
+func (s *Signer) HostPeerKey() *ec.PrivateKey { return derive(s.master, instanceProtocol, "libp2p") }
 
 // Identity is an instance's identity key, compressed, hex (what `skein-host add` records).
-func (s *Signer) Identity(id string) string { return PublicHex(s.InstanceKey(id).PubKey()) }
+func (s *Signer) Identity(id string) string { return publicHex(s.InstanceKey(id).PubKey()) }
 
-// PublicHex is PublicKey.toString(): the compressed point in hex; "00" for the point at infinity
+// publicHex is PublicKey.toString(): the compressed point in hex; "00" for the point at infinity
 // (a zero key's public key).
-func PublicHex(p *ec.PublicKey) string {
+func publicHex(p *ec.PublicKey) string {
 	if p.X == nil || p.X.Sign() == 0 && p.Y.Sign() == 0 {
 		return "00"
 	}
@@ -95,7 +95,7 @@ func PublicHex(p *ec.PublicKey) string {
 // ProviderKey is a service's key: the master's child [2, "skein provider"], key ID = name (used
 // today: "status").
 func (s *Signer) ProviderKey(name string) *ec.PrivateKey {
-	return derive(s.master, ProviderProtocol, name)
+	return derive(s.master, providerProtocol, name)
 }
 
 // Wallet is the instance's wallet, one per id (made once, with rand as its randomness); one-key

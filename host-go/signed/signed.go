@@ -18,10 +18,10 @@ import (
 	"github.com/shruggr/skein/host-go/wallet"
 )
 
-// MessageProtocol and MessageKeyID: what a `signed` request is signed under.
-var MessageProtocol = wallet.Protocol{Level: 2, Name: "metanet handles envelope"}
+// messageProtocol and messageKeyID: what a `signed` request is signed under.
+var messageProtocol = wallet.Protocol{Level: 2, Name: "metanet handles envelope"}
 
-const MessageKeyID = "send"
+const messageKeyID = "send"
 
 // ClaimPath is the kernel's claim row's path (images/default etc/routes.json).
 const ClaimPath = "/kernel/claim"
@@ -92,7 +92,7 @@ func Request(w *wallet.Wallet, recipient []byte, payload map[string]any, nonce [
 		return nil, err
 	}
 	p, _ := dec.(map[string]any)
-	sig, err := w.CreateSignature(MessageProtocol, MessageKeyID, "anyone", Preimage(sender, recipient, nonce, p))
+	sig, err := w.CreateSignature(messageProtocol, messageKeyID, "anyone", Preimage(sender, recipient, nonce, p))
 	if err != nil {
 		return nil, err
 	}

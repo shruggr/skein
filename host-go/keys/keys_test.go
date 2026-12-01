@@ -186,7 +186,7 @@ func TestSigners(t *testing.T) {
 			if w.IdentityKey() != h.WalletIdentity {
 				t.Errorf("wallet identity %s: %s, want %s", id, w.IdentityKey(), h.WalletIdentity)
 			}
-			got, err := w.PublicKey(InstanceProtocol, "libp2p:"+id, "self", false)
+			got, err := w.PublicKey(instanceProtocol, "libp2p:"+id, "self", false)
 			check(t, "peer lookup "+id, h.PeerLookup, got, errText(err))
 			got, err = w.PublicKey(wallet.Protocol{Level: 2, Name: "Skein Instance "}, "libp2p:zz", "", false)
 			check(t, "peer lookup other "+id, h.PeerLookupOther, got, errText(err))

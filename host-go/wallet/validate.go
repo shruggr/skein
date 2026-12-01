@@ -18,7 +18,7 @@ import (
 
 const maxUint32 = 0xffffffff
 
-func ok(e *Error) error {
+func ok(e *jsErr) error {
 	if e == nil {
 		return nil
 	}
@@ -26,7 +26,7 @@ func ok(e *Error) error {
 }
 
 // validateStringLength(s, name, min, max) — byte lengths of the UTF-8; min/max < 0: none.
-func vStringLength(s, name string, min, max int) *Error {
+func vStringLength(s, name string, min, max int) *jsErr {
 	n := len(s)
 	if min >= 0 && n < min {
 		return werrInvalid(name, "at least "+strconv.Itoa(min)+" length.")
@@ -37,7 +37,7 @@ func vStringLength(s, name string, min, max int) *Error {
 	return nil
 }
 
-func vOptStringLength(s *string, name string, min, max int) *Error {
+func vOptStringLength(s *string, name string, min, max int) *jsErr {
 	if s == nil {
 		return nil
 	}
@@ -45,13 +45,13 @@ func vOptStringLength(s *string, name string, min, max int) *Error {
 }
 
 // validateIdentifier: trimmed, lowercased, then its byte length.
-func vIdentifier(s, name string, min, max int) *Error {
+func vIdentifier(s, name string, min, max int) *jsErr {
 	return vStringLength(jsLower(jsTrim(s)), name, min, max)
 }
 
 // validateInteger(v, name, defaultValue, min, max) over a value read off the wire (always a safe
 // integer). v nil: undefined.
-func vInteger(v *int64, name string, hasDefault bool, min, max *int64) *Error {
+func vInteger(v *int64, name string, hasDefault bool, min, max *int64) *jsErr {
 	if v == nil {
 		if hasDefault {
 			return nil
@@ -76,7 +76,7 @@ var (
 
 // validateHexString: trimmed; even length; hex; char-length bounds (< 0: none). Returns the
 // lowercased string.
-func vHex(s, name string, min, max int) (string, *Error) {
+func vHex(s, name string, min, max int) (string, *jsErr) {
 	s = jsTrim(s)
 	if n := utf16Len(s); n%2 == 1 {
 		return "", werrInvalid(name, "even length, not "+strconv.Itoa(n)+".")
@@ -94,7 +94,7 @@ func vHex(s, name string, min, max int) (string, *Error) {
 	return strings.ToLower(s), nil
 }
 
-func vOptHex(s *string, name string) *Error {
+func vOptHex(s *string, name string) *jsErr {
 	if s == nil {
 		return nil
 	}
@@ -104,8 +104,8 @@ func vOptHex(s *string, name string) *Error {
 
 // validateBase64String: trimmed, non-empty, the alphabet, padding only at the end, the decoded
 // length's bounds (< 0: none).
-func vBase64(s, name string, min, max int) *Error {
-	bad := func() *Error { return werrInvalid(name, "valid base64 string") }
+func vBase64(s, name string, min, max int) *jsErr {
+	bad := func() *jsErr { return werrInvalid(name, "valid base64 string") }
 	s = jsTrim(s)
 	if s == "" {
 		return bad()
@@ -151,7 +151,7 @@ func vBase64(s, name string, min, max int) *Error {
 	return nil
 }
 
-func vOptBase64(s *string, name string, min, max int) *Error {
+func vOptBase64(s *string, name string, min, max int) *jsErr {
 	if s == nil {
 		return nil
 	}
@@ -213,7 +213,7 @@ func isCanonicalDERSignature(b []byte) bool {
 	return off == len(b)
 }
 
-func vPublicKey(v, name string) *Error {
+func vPublicKey(v, name string) *jsErr {
 	enc, e := vHex(v, name, 66, 66)
 	if e != nil {
 		return e
@@ -224,14 +224,14 @@ func vPublicKey(v, name string) *Error {
 	return nil
 }
 
-func vCounterparty(v, name string) *Error {
+func vCounterparty(v, name string) *jsErr {
 	if v == "self" || v == "anyone" {
 		return nil
 	}
 	return vPublicKey(v, name)
 }
 
-func vProtocol(p Protocol) *Error {
+func vProtocol(p Protocol) *jsErr {
 	lv := int64(p.Level)
 	if e := vInteger(&lv, "protocolID[0]", false, i64(0), i64(2)); e != nil {
 		return e
@@ -240,7 +240,7 @@ func vProtocol(p Protocol) *Error {
 }
 
 // validatePrivilege(value, includeSeekPermission): the booleans cannot fail off the wire.
-func vPrivilege(privileged *bool, reason *string) *Error {
+func vPrivilege(privileged *bool, reason *string) *jsErr {
 	if e := vOptStringLength(reason, "privilegedReason", 5, 50); e != nil {
 		return e
 	}
@@ -250,7 +250,7 @@ func vPrivilege(privileged *bool, reason *string) *Error {
 	return nil
 }
 
-func vSignatureHex(s, name string) *Error {
+func vSignatureHex(s, name string) *jsErr {
 	enc, e := vHex(s, name, -1, -1)
 	if e != nil {
 		return e
@@ -265,7 +265,7 @@ func vSignatureHex(s, name string) *Error {
 // --- the key-related calls (validateGetPublicKeyArgs … validateVerifySignatureArgs) ----------------
 
 // validateEncryptionArgs: protocol, keyID 1-800, counterparty, privilege.
-func vEncryption(a *kargs) *Error {
+func vEncryption(a *kargs) *jsErr {
 	if !a.hasProtocol {
 		return werrInvalid("protocolID", "a [securityLevel, protocolName] tuple")
 	}
@@ -322,7 +322,7 @@ func validateVerifyHmac(a *kargs) error {
 }
 
 // validateExclusiveDataAndHash
-func vDataOrHash(a *kargs, hashField string) *Error {
+func vDataOrHash(a *kargs, hashField string) *jsErr {
 	if a.hasData == a.hasHash {
 		return werrInvalid("data, "+hashField, "exactly one value")
 	}
@@ -392,7 +392,7 @@ func validateRevealSpecific(a *kargs) error {
 var originatorPartRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
 var portRe = regexp.MustCompile(`^\d{1,5}$`)
 
-func vOriginator(s string) *Error {
+func vOriginator(s string) *jsErr {
 	s = jsLower(jsTrim(s))
 	if e := vStringLength(s, "originator", 1, 250); e != nil {
 		return e

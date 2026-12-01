@@ -15,9 +15,9 @@ const (
 	codeAbortRefused      = 8
 )
 
-// Error is an error the Node host's wallet answers with: the text JavaScript would carry in
+// jsErr is an error the Node host's wallet answers with: the text JavaScript would carry in
 // `message`, and the numeric `code` (0 for a plain Error).
-type Error struct {
+type jsErr struct {
 	Code    int
 	Message string
 	// explicit: a WalletError or a WERR_* (isError, name WERR_…) with a code 2-8 — one the processor's
@@ -25,33 +25,33 @@ type Error struct {
 	explicit bool
 }
 
-func (e *Error) Error() string { return e.Message }
+func (e *jsErr) Error() string { return e.Message }
 
 // jsError is a plain JavaScript Error (or TypeError / RangeError): no numeric code.
-func jsError(msg string) *Error { return &Error{Message: msg} }
+func jsError(msg string) *jsErr { return &jsErr{Message: msg} }
 
-func jsErrorf(format string, a ...any) *Error { return jsError(fmt.Sprintf(format, a...)) }
+func jsErrorf(format string, a ...any) *jsErr { return jsError(fmt.Sprintf(format, a...)) }
 
 // werrInvalid is WERR_INVALID_PARAMETER(parameter, mustBe): "The <parameter> parameter must be
 // <mustBe>", code 6 (WERR_INVALID_PARAMETER.js).
-func werrInvalid(parameter, mustBe string) *Error {
-	return &Error{Code: codeInvalidParameter, Message: "The " + parameter + " parameter must be " + mustBe, explicit: true}
+func werrInvalid(parameter, mustBe string) *jsErr {
+	return &jsErr{Code: codeInvalidParameter, Message: "The " + parameter + " parameter must be " + mustBe, explicit: true}
 }
 
 // walletFailed is #invokeWallet's replacement for any error a wallet throws that is not an explicit
 // wallet error: WalletError('Wallet operation failed', unknownError).
-var walletFailed = &Error{Code: codeUnknown, Message: "Wallet operation failed", explicit: true}
+var walletFailed = &jsErr{Code: codeUnknown, Message: "Wallet operation failed", explicit: true}
 
-// asJS is err as the processor sees it: an *Error as it is, anything else a plain Error.
-func asJS(err error) *Error {
-	if e, ok := err.(*Error); ok {
+// asJS is err as the processor sees it: an *jsErr as it is, anything else a plain Error.
+func asJS(err error) *jsErr {
+	if e, ok := err.(*jsErr); ok {
 		return e
 	}
 	return jsError(err.Error())
 }
 
 // frameCode is the processor's code byte for err.
-func frameCode(e *Error) byte {
+func frameCode(e *jsErr) byte {
 	if e.Code >= codeUnsupportedAction && e.Code <= codeAbortRefused {
 		return byte(e.Code)
 	}
@@ -59,9 +59,9 @@ func frameCode(e *Error) byte {
 }
 
 // throw / catch: the processor's parse and validation steps are written straight-line, as the
-// JavaScript is; a step that throws panics with an *Error, recovered once at the top of Wire.
-type thrown struct{ err *Error }
+// JavaScript is; a step that throws panics with an *jsErr, recovered once at the top of Wire.
+type thrown struct{ err *jsErr }
 
-func throw(e *Error) { panic(thrown{e}) }
+func throw(e *jsErr) { panic(thrown{e}) }
 
 func throwf(format string, a ...any) { throw(jsErrorf(format, a...)) }
