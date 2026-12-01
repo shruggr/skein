@@ -120,7 +120,10 @@ export function hostEnvOf(o: Options, port: number, oneKeyFile?: string, pebbleD
   lines.push(`SKEIN_IDLE_MS=${o.idleMs ?? 0}`, `SKEIN_ROUTER_PORT=${port}`, "SKEIN_ROUTER_BIND=127.0.0.1", "SKEIN_TEST_CONTROL=on");
   if (oneKeyFile) lines.push(`SKEIN_KEY_FILE=${oneKeyFile}`); // absolute: the Go host reads it from its working directory
   if (pebbleDir) lines.push(`SKEIN_STORE_PEBBLE=${pebbleDir}`); // the Go host's second engine (compose StoreSpec)
-  // libp2p, loopback only as testhost.ts's router (LOOPBACK_LISTEN; no bootstrap, DHT, UPnP or mDNS).
+  // libp2p: testhost.ts makes a libp2p host only when `libp2p` is given (no peer keys otherwise: `router.p2p`
+  // undefined) — the Go host's SKEIN_LIBP2P=off. Given: loopback only as testhost.ts's router (LOOPBACK_LISTEN; no
+  // bootstrap, DHT, UPnP or mDNS).
+  if (!o.libp2p) lines.push("SKEIN_LIBP2P=off");
   lines.push(`SKEIN_LIBP2P_LISTEN=${LOOPBACK_LISTEN.join(",")}`, "SKEIN_LIBP2P_BOOTSTRAP=off", "SKEIN_LIBP2P_DHT=off", "SKEIN_LIBP2P_UPNP=off", "SKEIN_LIBP2P_MDNS=off");
   if (o.arc) {
     lines.push(`SKEIN_ARC_URL=${o.arc.url}`, `SKEIN_ARC_TOKEN=${o.arc.token}`);
@@ -468,7 +471,11 @@ export class GoP2P {
   peerId(handle: string): string { return this.r.opSync("p2p", { handle }).peerId; }
   addrs(handle: string): string[] { return this.r.opSync("p2p", { handle }).addrs; }
   async connect(handle: string, peer: string, addrs: unknown[]): Promise<void> { await this.r.op("p2p-connect", { handle, peer, addrs: addrs.map(String) }); }
-  async declare(handle: string, topics: string[]): Promise<void> { await this.r.op("p2p-declare", { handle, topics }); }
+  /** P2PHost.declare(handle, config): a config's topics (op p2p-declare); no config (leave the node) has no op. */
+  async declare(handle: string, c?: { topics?: string[] }): Promise<void> {
+    if (!c) throw new Error("not mapped: router.p2p.declare(handle, undefined) — I.19's p2p-declare declares a config");
+    await this.r.op("p2p-declare", { handle, topics: c.topics ?? [] });
+  }
   async subscribers(handle: string, topic: string): Promise<string[]> { return await this.r.op("p2p-subscribers", { handle, topic }); }
 
   /** p2p.fetch: the Go node as the client (op p2p-fetch); while a tapped frame is fed, that frame's recorded outcome. */

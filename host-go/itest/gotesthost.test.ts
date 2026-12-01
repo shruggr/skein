@@ -64,8 +64,9 @@ test("SKEIN_TEST_HOSTS: go | node, comma-separated; unset: go", () => {
 
 test("host.env from the options: first-cut's, libp2p, one-key; the options with no Go setting refused by name", () => {
   const fc = hostEnvOf({ network: "regtest", genesis: { defaults: { walletNetwork: "regtest" } } }, 8123);
-  assert.deepEqual(fc, ["SKEIN_NETWORK=regtest", "SKEIN_IDLE_MS=0", "SKEIN_ROUTER_PORT=8123", "SKEIN_ROUTER_BIND=127.0.0.1", "SKEIN_TEST_CONTROL=on",
+  assert.deepEqual(fc, ["SKEIN_NETWORK=regtest", "SKEIN_IDLE_MS=0", "SKEIN_ROUTER_PORT=8123", "SKEIN_ROUTER_BIND=127.0.0.1", "SKEIN_TEST_CONTROL=on", "SKEIN_LIBP2P=off",
     "SKEIN_LIBP2P_LISTEN=/ip4/127.0.0.1/tcp/0,/ip4/127.0.0.1/tcp/0/ws", "SKEIN_LIBP2P_BOOTSTRAP=off", "SKEIN_LIBP2P_DHT=off", "SKEIN_LIBP2P_UPNP=off", "SKEIN_LIBP2P_MDNS=off"]);
+  assert.ok(!hostEnvOf({ libp2p: true }, 1).includes("SKEIN_LIBP2P=off"), "libp2p given: a libp2p host (testhost.ts's peer keys)");
   assert.ok(hostEnvOf({ libp2p: "one-key", idleMs: 50 }, 1, "/h/host.key").includes("SKEIN_KEY_FILE=/h/host.key"));
   assert.ok(hostEnvOf({ idleMs: 50 }, 1).includes("SKEIN_IDLE_MS=50"));
   assert.ok(hostEnvOf({}, 1, undefined, "/h/store.pebble").includes("SKEIN_STORE_PEBBLE=/h/store.pebble"), "go-pebble: the Go host's second engine");
