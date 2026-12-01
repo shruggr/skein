@@ -2,8 +2,11 @@
 // the store (SQLite or Pebble) and host.db opened, the wasm kernel, the key holder, the image resolver
 // (the embedded default image, and directories under SKEIN_IMAGES_DIR), the instance manager (`host`), the
 // event streams (`events`), the one HTTP handler (`front`) on the router's port and the control socket
-// (`control`) at $SKEIN_HOME/host.sock — what `skein-host run` (src/host/cli.ts runHost) starts, minus what
-// is not in this host yet: no libp2p, no broadcaster, no header source, no host page.
+// (`control`) at $SKEIN_HOME/host.sock, and the chain services (milestone G2): the broadcaster (REMOTE: an
+// Arcade, `broadcast`) whose webhook is the front's /arc/callback through host.Callback, and the header source
+// (REMOTE: an SSE stream of raw headers, `headers`) feeding the host's one intake — what `skein-host run`
+// (src/host/cli.ts runHost) starts, minus what is not in this host yet: no libp2p (so no embedded header
+// source), no host page.
 //
 // The two adapters GH6 named live here: the event streams' read (a row's record CIDs from host.Events, each
 // block from the instance's set, through events.Deliver) and the control socket's handler over
@@ -19,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/shruggr/skein/host-go/broadcast"
 	"github.com/shruggr/skein/host-go/cbor"
 	"github.com/shruggr/skein/host-go/control"
 	"github.com/shruggr/skein/host-go/events"
@@ -45,6 +49,7 @@ var (
 	_ kernel.Store    = store.Set(nil)
 	_ images.Kernel   = (*machine.Machine)(nil)
 	_ control.Handler = (*Host)(nil).Message
+	_ host.Broadcaster = broadcast.Broadcaster(nil)
 )
 
 // Config is one host's settings (FromVars reads them from the environment and host.env).
@@ -68,6 +73,12 @@ type Config struct {
 
 	KernelCache string // wasmtime's compile cache: "" its default, "off" none, else a cache config file
 
+	// The chain services (G2). Arc: the broadcaster's settings (broadcast.FromVars; nil: no broadcaster — a
+	// broadcast event dropped, /arc/callback 404); its Now, when nil, is Now in ms. HeadersURL: the REMOTE
+	// header source (SKEIN_HEADERS_URL; "" none): its history fill awaited at Serve, then its stream.
+	Arc        *broadcast.Config
+	HeadersURL string
+
 	Now  func() machine.Stamp      // nil: the wall clock
 	Rand io.Reader                 // nil: crypto/rand. One stream for the host and the front (both draw from it)
 	Log  func(source, line string) // nil: none
@@ -82,6 +93,9 @@ type Host struct {
 	Store   store.Engine
 	Kernel  *kernel.Engine
 	Config  Config
+
+	Broadcaster broadcast.Broadcaster // nil: none
+	Headers     headers.Source        // nil: none
 
 	servers *front.Servers
 	control io.Closer
@@ -130,6 +144,24 @@ func Open(c Config) (*Host, error) {
 		return nil, err
 	}
 	h.Streams = events.NewStreams(h.ReadEvents)
+	var bc host.Broadcaster
+	if c.Arc != nil {
+		ac := *c.Arc
+		if ac.Now == nil && c.Now != nil {
+			ac.Now = func() int64 { s := c.Now(); return s[0]*1000 + s[1]/1_000_000 } // stampMs (router.ts: now: () => stampMs(this.now()))
+		}
+		// The hooks reach the manager made just below (nothing calls them before Serve starts the broadcaster).
+		// The manager's two answer the entry's CID; the broadcaster asks only whether it was taken.
+		if h.Broadcaster, err = broadcast.Open(ac, h.DB, broadcast.Hooks{
+			Admit:   func(handle string, proof map[string]any) error { _, err := h.Host.OfferProof(handle, proof); return err },
+			Status:  func(handle string, body map[string]any) error { _, err := h.Host.StatusRequest(handle, body); return err },
+			Holders: func(txid string) []string { return h.Host.HoldersOf(txid) },
+			Log:     c.Log,
+		}); err != nil {
+			return nil, fmt.Errorf("broadcaster: %w", err)
+		}
+		bc = h.Broadcaster
+	}
 	h.Host, err = host.New(host.Options{
 		DB: h.DB, Store: h.Store, Spec: c.Store, Kernel: h.Kernel, Keys: c.Keys,
 		Images:  images.Named(imagesdefault.Source(), c.ImagesDir),
@@ -138,27 +170,43 @@ func Open(c Config) (*Host, error) {
 		IdleMs: c.IdleMs, LedgerMs: c.LedgerMs,
 		Now: c.Now, Rand: c.Rand, Log: c.Log,
 		Followers: h.Streams,
+		Broadcast: bc,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if c.HeadersURL != "" {
+		h.Headers = headers.Remote(headers.RemoteConfig{URL: c.HeadersURL, Log: func(l string) { h.say("router", l) }}, h.Host)
 	}
 	h.Front = front.New(h.Host, front.Options{Events: h.Streams, Rand: c.Rand})
 	ok = true
 	return h, nil
 }
 
-// Serve starts the host as runHost does: the router's port (Front.Listen), the control socket, then every
-// enabled row hydrated (host.Start). The port is Port() once it returns.
+// Serve starts the host as runHost does: the router's port (Front.Listen) and then the broadcaster's one
+// status subscription (router.ts listen: `this.arc?.start()`), the control socket, the header source (its
+// history fill awaited, then its stream: router.ts start, before any instance loads), then every enabled row
+// hydrated (host.Start). The port is Port() once it returns.
 func (h *Host) Serve(ctx context.Context) error {
 	var err error
 	if h.servers, err = h.Front.Listen(h.Config.Port, h.Config.Bind, func(l string) { h.say("router", l) }); err != nil {
 		return fmt.Errorf("router: %w", err)
+	}
+	if h.Broadcaster != nil {
+		if err := h.Broadcaster.Start(); err != nil {
+			return fmt.Errorf("broadcaster: %w", err)
+		}
 	}
 	sock := filepath.Join(h.Config.Home, control.Socket)
 	if h.control, err = control.Listen(sock, h.Message); err != nil {
 		return fmt.Errorf("control socket: %w", err)
 	}
 	h.say("router", "control socket at "+sock)
+	if h.Headers != nil {
+		if err := h.Headers.Start(ctx); err != nil {
+			return fmt.Errorf("headers: %w", err)
+		}
+	}
 	return h.Host.Start(ctx)
 }
 
@@ -176,12 +224,20 @@ func (h *Host) say(source, line string) {
 	}
 }
 
-// Close stops the host (router.ts shutdown): the manager first — every answer waited on is answered 503, the
-// ledger flushed, the machines stopped — then the listeners (their requests in flight answered), the control
-// socket (its file removed), and the store, host.db and kernel.
+// Close stops the host (router.ts shutdown): the chain services first (no post, status or header reaches a
+// closing manager: the broadcaster's post under way and its routing finished, its subscription closed; the
+// header source's stream closed once the header in hand is taken), then the manager — every answer waited on
+// is answered 503, the ledger flushed, the machines stopped — then the listeners (their requests in flight
+// answered), the control socket (its file removed), and the store, host.db and kernel.
 func (h *Host) Close() error {
 	h.once.Do(func() {
 		var errs []error
+		if h.Broadcaster != nil {
+			errs = append(errs, h.Broadcaster.Stop())
+		}
+		if h.Headers != nil {
+			errs = append(errs, h.Headers.Stop())
+		}
 		if h.Host != nil {
 			errs = append(errs, h.Host.Close())
 		}

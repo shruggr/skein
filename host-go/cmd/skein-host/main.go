@@ -15,7 +15,9 @@
 // SKEIN_IDLE_MS, SKEIN_FUEL_PER_STEP, SKEIN_ROUTER_PORT, SKEIN_ROUTER_BIND, SKEIN_ROUTER_ORIGIN,
 // SKEIN_INSTANCE_ORIGIN, SKEIN_ROOT_INSTANCE, SKEIN_STORE_SQLITE (default $SKEIN_HOME/store.sqlite); the Go
 // host's own: SKEIN_STORE_PEBBLE (a directory: the Pebble engine instead), SKEIN_STATUS_GRANT (on | off).
-// Not in this host yet: the broadcaster, the header sources, libp2p, the host page.
+// The chain services: SKEIN_ARC_URL (`off`; unset: the network's Arcade), SKEIN_ARC_TOKEN (made and kept in
+// host.env when unset), SKEIN_ARC_EVENTS_URL, SKEIN_ARC_CALLBACK_URL (the broadcaster, REMOTE); SKEIN_HEADERS_URL
+// (the header source, REMOTE). Not in this host yet: libp2p (so no embedded header source), the host page.
 package main
 
 import (
@@ -129,7 +131,26 @@ func run(args []string) (int, error) {
 	out(fmt.Sprintf("skein-host: router at http://127.0.0.1:%d · an instance at %s (or /@<handle>)", h.Port(), h.OriginOf("<handle>")))
 	out(fmt.Sprintf("skein-host: network %s (SKEIN_NETWORK): every new genesis's defaults.walletNetwork, the chain app's network", c.Network))
 	out("skein-host: store " + c.Store)
-	out("skein-host: no broadcaster in this Go host yet: a broadcast event is dropped")
+	if c.Arc != nil {
+		ev := c.Arc.Events
+		if ev == "" {
+			ev = c.Arc.URL + "/events"
+		}
+		hook := ""
+		if c.Arc.CallbackURL != "" {
+			hook = " and webhooks at /arc/callback (" + c.Arc.CallbackURL + ")"
+		}
+		out("skein-host: broadcaster: broadcast events → Arcade " + c.Arc.URL + "; proofs (events) and rejections (the status service's requests) from " + ev + hook)
+	} else {
+		why := "unset, and network " + c.Network + " has none"
+		if strings.ToLower(g1.WithHostEnv(g1.Environ())["SKEIN_ARC_URL"]) == "off" {
+			why = "off"
+		}
+		out("skein-host: no Arcade (SKEIN_ARC_URL " + why + "): a broadcast event is dropped")
+	}
+	if c.HeadersURL != "" {
+		out("skein-host: headers: " + c.HeadersURL + " (SKEIN_HEADERS_URL) into the host's one header intake")
+	}
 	enabled := h.Rows("enabled")
 	names := make([]string, 0, len(enabled))
 	for _, r := range enabled {

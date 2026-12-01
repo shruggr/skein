@@ -12,12 +12,20 @@
 // POST /clock?ms=N, POST /settled, POST /stop (the router stopped, then the process ends), GET /tip?h=<handle>
 // (the instance's log tip), GET /control-log (the control socket's requests and answers since the last call).
 // Nothing under src/ is changed; the router's messageLocal is wrapped on the instance to record them.
+// Milestone G2: the config's `defaults` (RouterOptions.genesis.defaults), and the chain services from the
+// environment as cli.ts reads them — the broadcaster (hostArcConfig over SKEIN_ARC_URL / SKEIN_ARC_TOKEN /
+// SKEIN_ARC_EVENTS_URL / SKEIN_ARC_CALLBACK_URL; none unless SKEIN_ARC_URL is set, so no network's default Arcade
+// is ever dialled) and SKEIN_HEADERS_URL (RouterOptions.headersUrl); the control port's GET /chaintip,
+// GET /holders?tx=, GET /state?h= (as itest/gohost).
 
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { PrivateKey } from "@bsv/sdk";
+import { hostArcConfig } from "../../src/host/arc.ts";
 import { HostDb } from "../../src/host/instances.ts";
+import { openSqliteSetStore } from "../../src/host/stores.ts";
+import { fmt } from "../../src/runtime/cid.ts";
 import { Router } from "../../src/host/router.ts";
 import { Signer } from "../../src/host/signer.ts";
 import { msStamp } from "../../src/runtime/syscalls.ts";
@@ -32,7 +40,7 @@ if (!(globalThis as { __skeinSeed?: unknown }).__skeinSeed) { console.error("run
 // scalar multipliers' probeRandomBytes, reached through the router's imports) — library start-up, not the host.
 (globalThis as unknown as { __skeinSeed(s: string): void }).__skeinSeed(process.env.SKEIN_TEST_SEED ?? "skein");
 const cfg = JSON.parse(readFileSync(configPath, "utf8")) as {
-  keys: Record<string, string>; t0: number; network: string; idleMs: number; ledgerMs: number; bind: string[];
+  keys: Record<string, string>; t0: number; network: string; defaults?: Record<string, string>; idleMs: number; ledgerMs: number; bind: string[];
   instances: Array<{ handle: string; image: string }>;
 };
 const port = Number(portText);
@@ -44,6 +52,9 @@ const router = new Router({
   db, walletFor: (row) => signer.wallet(row.handle), providerKeyFor: (n) => signer.providerKey(n),
   home, sqliteStore: join(home, "store.sqlite"), imagesDir, idleMs: cfg.idleMs, ledgerMs: cfg.ledgerMs, port,
   network: cfg.network, now: () => msStamp(ms),
+  ...(cfg.defaults ? { genesis: { defaults: cfg.defaults } } : {}),
+  ...(process.env.SKEIN_ARC_URL ? { arc: hostArcConfig({ ...process.env, SKEIN_NETWORK: cfg.network }, home) } : {}),
+  ...(process.env.SKEIN_HEADERS_URL ? { headersUrl: process.env.SKEIN_HEADERS_URL } : {}),
   log: (s, l) => { if (process.env.VERBOSE) console.log(`[${s}] ${l}`); },
 });
 type Logged = { handle: string; request: string; result: unknown };
@@ -85,6 +96,23 @@ const control = createServer((req, res) => {
       case "GET /tip": {
         const k = (await router.hydrate(u.searchParams.get("h") ?? "")).kernel;
         return done({ tip: String((await k.store.log.tip()) ?? "") });
+      }
+      case "GET /chaintip": {
+        const t = await (router as unknown as { hostTip(): Promise<{ height: number; hash: string } | undefined> }).hostTip();
+        return done({ tip: t ? { height: t.height, hash: t.hash } : null });
+      }
+      case "GET /holders": return done({ holders: router.holdersOf(u.searchParams.get("tx") ?? "") });
+      case "GET /state": {
+        const s = openSqliteSetStore(join(home, "store.sqlite"), u.searchParams.get("h") ?? "") as ReturnType<typeof openSqliteSetStore> & { state(): { cid?: unknown; log?: unknown } };
+        try {
+          const st = s.state();
+          if (!st.cid) return done({ tip: "", entries: 0, heads: {} });
+          let entries = 0;
+          for await (const _ of s.log.entries()) entries++;
+          const heads: Record<string, string> = {};
+          for (const x of s.heads()) heads[x.name] = fmt(x.root);
+          return done({ tip: st.log ? fmt(st.log as never) : "", entries, heads });
+        } finally { await s.close(); }
       }
       case "GET /control-log": { const l = controlLog; controlLog = []; return done(l); }
       case "POST /stop": {
