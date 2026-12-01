@@ -38,7 +38,7 @@ import (
 	"github.com/mattn/go-sqlite3"
 
 	"github.com/shruggr/skein/host-go/cbor"
-	"github.com/shruggr/skein/host-go/g1"
+	"github.com/shruggr/skein/host-go/compose"
 	"github.com/shruggr/skein/host-go/hostdb"
 	"github.com/shruggr/skein/host-go/images"
 	"github.com/shruggr/skein/host-go/imagesdefault"
@@ -92,9 +92,9 @@ func main() {
 func out(line string) { fmt.Println(line) }
 
 // settings: the environment over host.env, as a Config; the notes printed.
-func settings() (g1.Config, error) {
-	vars := g1.WithHostEnv(g1.Environ())
-	c, notes, err := g1.FromVars(vars)
+func settings() (compose.Config, error) {
+	vars := compose.WithHostEnv(compose.Environ())
+	c, notes, err := compose.FromVars(vars)
 	if err != nil {
 		return c, err
 	}
@@ -118,7 +118,7 @@ func run(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
-	h, err := g1.Open(c)
+	h, err := compose.Open(c)
 	if err != nil {
 		return 1, err
 	}
@@ -143,7 +143,7 @@ func run(args []string) (int, error) {
 		out("skein-host: broadcaster: broadcast events → Arcade " + c.Arc.URL + "; proofs (events) and rejections (the status service's requests) from " + ev + hook)
 	} else {
 		why := "unset, and network " + c.Network + " has none"
-		if strings.ToLower(g1.WithHostEnv(g1.Environ())["SKEIN_ARC_URL"]) == "off" {
+		if strings.ToLower(compose.WithHostEnv(compose.Environ())["SKEIN_ARC_URL"]) == "off" {
 			why = "off"
 		}
 		out("skein-host: no Arcade (SKEIN_ARC_URL " + why + "): a broadcast event is dropped")
@@ -208,7 +208,7 @@ func add(args []string) (int, error) {
 	if err != nil {
 		return 1, fmt.Errorf("add %s: %w", handle, err)
 	}
-	h, err := g1.Open(c)
+	h, err := compose.Open(c)
 	if err != nil {
 		return 1, err
 	}

@@ -1,4 +1,4 @@
-package g1
+package compose
 
 import (
 	"bufio"

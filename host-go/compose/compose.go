@@ -1,4 +1,4 @@
-// Package g1 composes the Go host's packages into one running host (plan-go-host-g1-g2.md, milestone G1):
+// Package compose composes the Go host's packages into one running host (plan-go-host-g1-g2.md, milestone G1):
 // the store (SQLite or Pebble) and host.db opened, the wasm kernel, the key holder, the image resolver
 // (the embedded default image, and directories under SKEIN_IMAGES_DIR), the instance manager (`host`), the
 // event streams (`events`), the one HTTP handler (`front`) on the router's port and the control socket
@@ -11,7 +11,7 @@
 // The two adapters GH6 named live here: the event streams' read (a row's record CIDs from host.Events, each
 // block from the instance's set, through events.Deliver) and the control socket's handler over
 // host.MessageLocal.
-package g1
+package compose
 
 import (
 	"context"
@@ -118,7 +118,7 @@ func (l *lockedRand) Read(p []byte) (int, error) {
 // Open opens the store, host.db and the kernel and composes the host over them. Nothing listens yet.
 func Open(c Config) (*Host, error) {
 	if c.Keys == nil {
-		return nil, errors.New("g1: Config.Keys is required")
+		return nil, errors.New("compose: Config.Keys is required")
 	}
 	if c.HostDB == "" {
 		c.HostDB = filepath.Join(c.Home, "host.db")
