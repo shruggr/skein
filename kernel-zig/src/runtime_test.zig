@@ -191,6 +191,12 @@ const World = struct {
     /// A world over its own store; `rows` the genesis's starting rows (each given its settings),
     /// `with_root`: root granted to kk().root and next.admin to kk().admin at birth (else: an unclaimed image).
     fn init(gpa: std.mem.Allocator, rows: []const Value, with_root: bool) !*World {
+        return initWith(gpa, rows, with_root, &.{});
+    }
+
+    /// The same, with more apps installed at birth: each `name` the stand-in test/call/<name>.wasm,
+    /// one program (named and keyed `name`, its record's app `name`), its record at `<name>/app`.
+    fn initWith(gpa: std.mem.Allocator, rows: []const Value, with_root: bool, apps: []const []const u8) !*World {
         const w = try gpa.create(World);
         w.* = .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa), .mem = Mem.init(gpa), .ix = undefined, .run = undefined, .rt = undefined, .answered = .init(gpa), .lines = .init(gpa) };
         w.ix = try index.Index.init(gpa, w.mem.backend(), false);
@@ -221,6 +227,29 @@ const World = struct {
         const ac = try s.put(a_, app.value());
         var hs = cbor.MapBuilder.init(a_);
         try hs.put("next/app", cbor.cidv(ac));
+        for (apps) |name| {
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fmt.allocPrint(a_, "test/call/{s}.wasm", .{name}), a_, .limited(1 << 22));
+            const bc = try cidm.ofRaw(a_, bytes);
+            try s.putBlock(bc, bytes);
+            var cd = cbor.MapBuilder.init(a_);
+            try cd.put("wasm", cbor.cidv(bc));
+            var pr = cbor.MapBuilder.init(a_);
+            try pr.put("kind", cbor.string("program"));
+            try pr.put("name", cbor.string(name));
+            try pr.put("app", cbor.string(name));
+            try pr.put("code", cd.value());
+            try pr.put("inputs", .{ .map = &.{} });
+            try pr.put("services", .{ .array = &.{} });
+            try pr.put("description", cbor.string("a chain-stage stand-in"));
+            const pc = try s.put(a_, pr.value());
+            var pm = cbor.MapBuilder.init(a_);
+            try pm.put(name, cbor.cidv(pc));
+            var ar = cbor.MapBuilder.init(a_);
+            try ar.put("kind", cbor.string("app"));
+            try ar.put("name", cbor.string(name));
+            try ar.put("programs", pm.value());
+            try hs.put(try std.fmt.allocPrint(a_, "{s}/app", .{name}), cbor.cidv(try s.put(a_, ar.value())));
+        }
         // The rows, each carrying the program's CID as a handler setting (`prog`: what `launch` runs).
         const rs = try a_.alloc(Value, rows.len);
         for (rows, rs) |r, *o| {
@@ -941,4 +970,292 @@ test "skein next: a module importing the old deadline still links, and the call 
     try testing.expectEqual(@as(i128, 52), Value.intOf((try bodyOf(a, d.answer)).get("deadline")).?);
     const e = try w.arrive(try signedBy(a, kk().stranger, "/emitkey", "", "d2"));
     try testing.expect(std.mem.indexOf(u8, Value.str((try bodyOf(a, e.answer)).get("error")).?, "out of this cut") != null);
+}
+
+// ---------------------------------------------------------------- the chain stage (K3)
+//
+// Over two stand-ins (test/call/chain.zig, caller.zig; build-stage.sh): the app `chain` — its side
+// of plan-chain-stage.md section I in miniature over stand-in "BEEFs" (any bytes; "BAD…" is not
+// one; "FAIL…" does not record) — and the app `caller`, whose check hands the BEEFs of its own field
+// to the chain app's validate.
+
+fn stageRows(a: std.mem.Allocator) ![]const Value {
+    var rs = std.array_list.Managed(Value).init(a);
+    try rs.appendSlice(try startRows(a));
+    try rs.appendSlice(&.{
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/door1") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"chain.beef"}) }, .{ "handler", S("caller.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/door2") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"caller.check"}) }, .{ "handler", S("caller.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/foreign") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"caller.foreign"}) }, .{ "handler", S("caller.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/fakeptr") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"caller.fakeptr"}) }, .{ "handler", S("caller.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/door2fail") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"caller.check"}) }, .{ "handler", S("caller.fail") } }),
+        try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("caller/ev") }, .{ "checks", try strs(a, &.{"caller.check"}) }, .{ "handler", S("caller.handle") } }),
+    });
+    return rs.items;
+}
+
+fn stageWorld() !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    return World.initWith(testing.allocator, try stageRows(arena.allocator()), true, &.{ "chain", "caller" });
+}
+
+/// A body of the caller's message: dag-cbor {beefs: [bytes]}.
+fn beefsBody(a: std.mem.Allocator, beefs: []const []const u8) ![]u8 {
+    const xs = try a.alloc(Value, beefs.len);
+    for (beefs, xs) |b, *x| x.* = .{ .bytes = b };
+    var m = cbor.MapBuilder.init(a);
+    try m.put("beefs", .{ .array = xs });
+    return cbor.encode(a, m.value());
+}
+
+fn doorOf(w: *World, entry: []const u8) !Value {
+    return (try w.store().get(w.a(), entry)).?.get("door").?;
+}
+
+/// The program an installed app's record lists (one program, keyed by the app's name).
+fn appProg(w: *World, app: []const u8) ![]const u8 {
+    const a = w.a();
+    const rec = (try w.store().get(a, (try w.head(try std.fmt.allocPrint(a, "{s}/app", .{app}))).?)).?;
+    return Value.cidOf(rec.get("programs").?.get(app)).?;
+}
+
+/// The threads of `prog` (optionally only those driven by `entry`).
+fn threadsOf(w: *World, prog: []const u8, entry: ?[]const u8) ![][]const u8 {
+    const a = w.a();
+    var out = std.array_list.Managed([]const u8).init(a);
+    for (try w.store().threads(a)) |t| {
+        const o = (try w.store().get(a, t)) orelse continue;
+        if (!std.mem.eql(u8, Value.cidOf(o.get("program")) orelse "", prog)) continue;
+        if (entry) |e| if (!std.mem.eql(u8, Value.cidOf(o.get("input")) orelse "", e)) continue;
+        try out.append(t);
+    }
+    return out.items;
+}
+
+/// The pointers chain/state records (empty: no chain/state).
+fn recordedPointers(w: *World) ![]const Value {
+    const h = (try w.head("chain/state")) orelse return &.{};
+    return (try w.store().get(w.a(), h)).?.get("recorded").?.array;
+}
+
+fn hasCid(list: []const Value, c: []const u8) bool {
+    for (list) |x| if (Value.cidOf(x)) |y| if (std.mem.eql(u8, y, c)) return true;
+    return false;
+}
+
+test "skein next (K3): door 1 (chain.beef, the row check) and door 2 (another app's check calling validate) — the chain app's envelope in READY and door.chain, its pointer in door.blocks, recorded before the handler runs" {
+    const w = try stageWorld();
+    defer w.deinit();
+    const a = w.a();
+    // Door 1.
+    const c1 = try w.check(try plain(a, "/door1", "BEEF-one"));
+    try testing.expect(c1 == .ready);
+    try testing.expectEqual(@as(usize, 1), c1.ready.get("chain").?.array.len);
+    const o1 = try w.commit(c1.ready);
+    try testing.expect(o1 == .committed);
+    try testing.expectEqualStrings("finished", o1.committed.state);
+    const d1 = try doorOf(w, o1.committed.entry);
+    const ch1 = d1.get("chain").?.array;
+    try testing.expectEqual(@as(usize, 1), ch1.len);
+    const p1 = Value.cidOf(ch1[0].get("beef")).?;
+    try testing.expect(hasCid(d1.get("blocks").?.array, p1));
+    // The package handed on names the envelope as its body.
+    const named = (try w.store().get(a, Value.cidOf((try w.store().get(a, o1.committed.entry)).?.get("request")).?)).?;
+    try testing.expectEqualSlices(u8, try cbor.encode(a, ch1[0]), try cbor.encode(a, named.get("payload").?.get("body").?));
+    // The record step ran first: the handler found chain/state recording it.
+    const seen = Value.cidOf((try bodyOf(a, o1.committed.answer)).get("state")).?;
+    try testing.expectEqualSlices(u8, (try w.head("chain/state")).?, seen);
+    try testing.expect(hasCid(try recordedPointers(w), p1));
+    try testing.expectEqual(@as(usize, 1), (try threadsOf(w, try appProg(w, "chain"), o1.committed.entry)).len);
+    // Door 2: the caller's check names no block; the kernel kept what validate answered.
+    const c2 = try w.arrive(try plain(a, "/door2", try beefsBody(a, &.{"BEEF-two"})));
+    const d2 = try doorOf(w, c2.entry);
+    const ch2 = d2.get("chain").?.array;
+    try testing.expectEqual(@as(usize, 1), ch2.len);
+    const p2 = Value.cidOf(ch2[0].get("beef")).?;
+    try testing.expect(hasCid(d2.get("blocks").?.array, p2));
+    try testing.expect(d2.get("received") == null); // the caller handed no package back
+    try testing.expect(hasCid(try recordedPointers(w), p2));
+    try testing.expectEqualSlices(u8, (try w.head("chain/state")).?, Value.cidOf((try bodyOf(a, c2.answer)).get("state")).?);
+    // A BEEF the chain app refuses, at either door: its refusal, nothing written.
+    const tip = try w.tip();
+    const r1 = try w.check(try plain(a, "/door1", "BAD-one"));
+    try testing.expect(r1 == .refused and r1.refused.status == 400 and std.mem.eql(u8, r1.refused.code.?, "ERR_BEEF"));
+    const r2 = try w.check(try plain(a, "/door2", try beefsBody(a, &.{ "BEEF-fine", "BAD-two" })));
+    try testing.expect(r2 == .refused and r2.refused.status == 400 and std.mem.eql(u8, r2.refused.code.?, "ERR_BEEF"));
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+}
+
+test "skein next (K3): two validates in one arrival — two envelopes, in order; the same BEEF twice — one" {
+    const w = try stageWorld();
+    defer w.deinit();
+    const a = w.a();
+    const two = try w.arrive(try plain(a, "/door2", try beefsBody(a, &.{ "BEEF-A", "BEEF-B" })));
+    const ch = (try doorOf(w, two.entry)).get("chain").?.array;
+    try testing.expectEqual(@as(usize, 2), ch.len);
+    for ([_][]const u8{ "BEEF-A", "BEEF-B" }, ch) |want, e| {
+        const p = (try w.store().get(a, Value.cidOf(e.get("beef")).?)).?;
+        try testing.expectEqualStrings(want, Value.bytesOf(p.get("beef")).?);
+    }
+    try testing.expectEqual(@as(usize, 2), (try recordedPointers(w)).len);
+    const same = try w.arrive(try plain(a, "/door2", try beefsBody(a, &.{ "BEEF-C", "BEEF-C" })));
+    try testing.expectEqual(@as(usize, 1), (try doorOf(w, same.entry)).get("chain").?.array.len);
+    try testing.expectEqual(@as(usize, 3), (try recordedPointers(w)).len);
+}
+
+test "skein next (K3): only the chain app fills the slot — a foreign check's pass.envelope refused 500 with nothing written; a pointer a foreign check puts and names is in door.blocks only: no door.chain, no record step" {
+    const w = try stageWorld();
+    defer w.deinit();
+    const a = w.a();
+    const tip = try w.tip();
+    const blocks = w.mem.blocks.count();
+    const r = try w.check(try plain(a, "/foreign", "x"));
+    try testing.expect(r == .refused);
+    try testing.expectEqual(@as(i128, 500), r.refused.status);
+    try testing.expectEqualStrings("ERR_CHECK", r.refused.code.?);
+    try testing.expect(std.mem.indexOf(u8, r.refused.reason, "only the chain app") != null);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqual(blocks, w.mem.blocks.count());
+    // The fake pointer: carried as the check's block, never as the chain stage's.
+    const f = try w.arrive(try plain(a, "/fakeptr", "x"));
+    const d = try doorOf(w, f.entry);
+    try testing.expectEqual(@as(usize, 1), d.get("blocks").?.array.len);
+    const fake = (try w.store().get(a, Value.cidOf(d.get("blocks").?.array[0]).?)).?;
+    try testing.expectEqualStrings("FAKE", Value.bytesOf(fake.get("beef")).?);
+    try testing.expect(d.get("chain") == null);
+    try testing.expect((try w.head("chain/state")) == null);
+    try testing.expectEqual(@as(usize, 0), (try threadsOf(w, try appProg(w, "chain"), null)).len);
+    try testing.expect(Value.cidOf((try bodyOf(a, f.answer)).get("state")) == null);
+}
+
+test "skein next (K3): the chain app's confirm at COMMIT refuses — exactly its refusal, nothing written" {
+    const w = try stageWorld();
+    defer w.deinit();
+    const a = w.a();
+    // The same BEEF checked twice before either commits: both READY; the second's confirm refuses.
+    const c1 = try w.check(try plain(a, "/door1", "BEEF-dup"));
+    const c2 = try w.check(try plain(a, "/door2", try beefsBody(a, &.{"BEEF-dup"})));
+    try testing.expect(c1 == .ready and c2 == .ready);
+    try testing.expect((try w.commit(c1.ready)) == .committed);
+    const tip = try w.tip();
+    const state = (try w.head("chain/state")).?;
+    const o = try w.commit(c2.ready);
+    try testing.expect(o == .refused);
+    try testing.expectEqual(@as(i128, 409), o.refused.status);
+    try testing.expectEqualStrings("ERR_SPENT", o.refused.code.?);
+    try testing.expectEqualStrings("recorded already (the stand-in's switch)", o.refused.reason);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqualSlices(u8, state, (try w.head("chain/state")).?);
+}
+
+test "skein next (K3): a record that does not finish stops the instance at that entry — the arrival answered 500 ERR_CHAIN_STAGE, the handler not run, the cursor kept; a later COMMIT refused 503 ERR_HALTED with nothing appended; a second runtime stops at the same entry without stepping the record again" {
+    const w = try stageWorld();
+    defer w.deinit();
+    const a = w.a();
+    const c = try w.arrive(try plain(a, "/door1", "FAIL-one"));
+    try testing.expectEqual(@as(i128, 500), c.answer.?.status);
+    const body = try bodyOf(a, c.answer);
+    try testing.expectEqualStrings("ERR_CHAIN_STAGE", Value.str(body.get("code")).?);
+    try testing.expect(std.mem.indexOf(u8, Value.str(body.get("error")).?, "chain stage") != null);
+    const e = (try w.store().get(a, c.entry)).?;
+    const n = Value.intOf(e.get("n")).?;
+    try testing.expectEqualSlices(u8, c.entry, try w.tip()); // the entry is written
+    try testing.expectEqual(@as(i64, @intCast(n)), w.rt.cursor); // and not passed
+    try testing.expectEqual(@as(i64, @intCast(n)), try w.store().cursorGet());
+    try testing.expect(w.rt.halted != null);
+    try testing.expectEqual(@as(usize, 0), (try threadsOf(w, try appProg(w, "caller"), c.entry)).len); // no handler
+    try testing.expect((try w.head("chain/state")) == null);
+    const stage = try threadsOf(w, try appProg(w, "chain"), c.entry);
+    try testing.expectEqual(@as(usize, 1), stage.len);
+    try testing.expectEqual(@as(usize, 1), (try w.store().chainUpdates(a, stage[0])).?.len);
+    // While stopped: CHECK as ever (it writes nothing); COMMIT appends nothing.
+    const later = try w.check(try plain(a, "/door2", try beefsBody(a, &.{"BEEF-later"})));
+    try testing.expect(later == .ready);
+    const o = try w.commit(later.ready);
+    try testing.expect(o == .refused);
+    try testing.expectEqual(@as(i128, 503), o.refused.status);
+    try testing.expectEqualStrings("ERR_HALTED", o.refused.code.?);
+    try testing.expect(std.mem.indexOf(u8, o.refused.reason, "stopped at entry") != null);
+    try testing.expectEqualSlices(u8, c.entry, try w.tip());
+    // A second runtime over the same store: stops at the same entry, the record step not run again.
+    try w.store().commit();
+    const rt2 = try scheduler.Runtime.init(testing.allocator, w.store(), w.run, .{ .ctx = w, .say = World.say });
+    defer rt2.deinit();
+    try rt2.start();
+    rt2.kick();
+    try testing.expect(rt2.halted != null);
+    try testing.expectEqual(@as(i64, @intCast(n)), rt2.cursor);
+    try testing.expectEqual(@as(usize, 1), (try w.store().chainUpdates(a, stage[0])).?.len);
+    try testing.expectEqual(@as(usize, 0), (try threadsOf(w, try appProg(w, "caller"), c.entry)).len);
+}
+
+test "skein next (K3): a failing handler after a good record — the entry stays, the chain state moved, the cursor moves (as any failing handler)" {
+    const w = try stageWorld();
+    defer w.deinit();
+    const a = w.a();
+    const c = try w.arrive(try plain(a, "/door2fail", try beefsBody(a, &.{"BEEF-F"})));
+    try testing.expectEqualStrings("errored", c.state);
+    try testing.expectEqual(@as(i128, 500), c.answer.?.status);
+    try testing.expectEqualSlices(u8, c.entry, try w.tip());
+    const p = Value.cidOf((try doorOf(w, c.entry)).get("chain").?.array[0].get("beef")).?;
+    try testing.expect(hasCid(try recordedPointers(w), p));
+    try testing.expect(w.rt.halted == null);
+    try testing.expectEqual(Value.intOf((try w.store().get(a, c.entry)).?.get("n")).? + 1, w.rt.cursor);
+    _ = try w.arrive(try plain(a, "/door1", "BEEF-after")); // the instance goes on
+}
+
+test "skein next (K3): an event row whose check validates — captured as a request's, door.chain written, recorded before its handler" {
+    const w = try stageWorld();
+    defer w.deinit();
+    const a = w.a();
+    var ev = cbor.MapBuilder.init(a);
+    try ev.put("kind", S("deploy"));
+    try ev.put("beefs", .{ .array = try a.dupe(Value, &.{.{ .bytes = "BEEF-event" }}) });
+    var arr = cbor.MapBuilder.init(a);
+    try arr.put("event", ev.value());
+    try arr.put("name", S("caller/ev"));
+    try arr.put("time", try stamp(a, 50));
+    const c = try w.rt.check(a, arr.value());
+    try testing.expect(c == .ready);
+    try testing.expectEqual(@as(usize, 1), c.ready.get("chain").?.array.len);
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .committed);
+    const d = try doorOf(w, o.committed.entry);
+    const p = Value.cidOf(d.get("chain").?.array[0].get("beef")).?;
+    try testing.expect(hasCid(d.get("blocks").?.array, p));
+    try testing.expect(hasCid(try recordedPointers(w), p));
+    try testing.expectEqual(@as(usize, 1), (try threadsOf(w, try appProg(w, "chain"), o.committed.entry)).len);
+    try testing.expectEqual(@as(usize, 1), (try threadsOf(w, try appProg(w, "caller"), o.committed.entry)).len);
+}
+
+test "skein next (K3): a replay of a log with chain-stage entries — the record applied again from door.chain — reproduces the same state" {
+    const w = try stageWorld();
+    defer w.deinit();
+    const a = w.a();
+    _ = try w.arrive(try plain(a, "/door1", "BEEF-r1"));
+    _ = try w.arrive(try plain(a, "/door2", try beefsBody(a, &.{ "BEEF-r2", "BEEF-r3" })));
+    _ = try w.arrive(try plain(a, "/fakeptr", "x"));
+    _ = try w.arrive(try plain(a, "/door2fail", try beefsBody(a, &.{"BEEF-r4"})));
+    _ = try w.arriveAt(try plain(a, "/@t/door1", "BEEF-r5"), 3);
+    try w.store().commit();
+    const want = try w.ix.stateCid(a);
+    var mem2 = Mem.init(testing.allocator);
+    defer mem2.deinit();
+    const ix2 = try index.Index.init(testing.allocator, mem2.backend(), false);
+    defer ix2.deinit();
+    var it = w.mem.blocks.iterator();
+    while (it.next()) |e| if (cidm.codecOf(e.key_ptr.*) == cidm.RAW) try ix2.store().putBlock(e.key_ptr.*, e.value_ptr.*);
+    try copylog.copyLog(a, w.store(), ix2.store());
+    const rt2 = try scheduler.Runtime.init(testing.allocator, ix2.store(), w.run, .{ .ctx = w });
+    defer rt2.deinit();
+    rt2.witness = try scheduler.Witness.from(testing.allocator, w.store());
+    defer {
+        rt2.witness.?.map.deinit();
+        rt2.witness.?.arena.deinit();
+        testing.allocator.destroy(rt2.witness.?);
+    }
+    try rt2.start();
+    rt2.kick();
+    try ix2.store().commit();
+    try testing.expectEqualSlices(u8, want, try ix2.stateCid(a));
 }
