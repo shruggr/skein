@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
@@ -74,7 +75,7 @@ func open(t *testing.T, vars map[string]string, more func(*Config)) *Host {
 		t.Fatal(err)
 	}
 	var lines []string
-	c.Log = func(s, l string) { lines = append(lines, "["+s+"] "+l) }
+	c.Log = func(s, l string) { testLinesMu.Lock(); lines = append(lines, "["+s+"] "+l); testLinesMu.Unlock() }
 	if more != nil {
 		more(&c)
 	}
@@ -138,6 +139,15 @@ func refused(t *testing.T, a map[string]any, text string) {
 	}
 }
 
+// testLinesMu: the lines a test host's Log collects come from the host's goroutines (the machines' notices).
+var testLinesMu sync.Mutex
+
+func linesOf(h *Host) []string {
+	testLinesMu.Lock()
+	defer testLinesMu.Unlock()
+	return append([]string(nil), *h.testLines...)
+}
+
 func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 
 func TestTestControlSwitch(t *testing.T) {
@@ -182,7 +192,7 @@ func TestTestOpsOffAnswerAsUnknown(t *testing.T) {
 				}
 			}
 		}
-		for _, l := range *h.testLines {
+		for _, l := range linesOf(h) {
 			if strings.Contains(l, "TEST-ONLY") {
 				t.Fatalf("the test ops' line with the switch off: %s", l)
 			}
@@ -216,13 +226,13 @@ func TestTestOps(t *testing.T) {
 		}
 	})
 	found := false
-	for _, l := range *h.testLines {
+	for _, l := range linesOf(h) {
 		if strings.Contains(l, "TEST-ONLY") && strings.Contains(l, "SKEIN_TEST_CONTROL=on") {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("no line says the test ops are on: %q", *h.testLines)
+		t.Fatalf("no line says the test ops are on: %q", linesOf(h))
 	}
 
 	// Unknown, not yet built, the application's, and field checks.
