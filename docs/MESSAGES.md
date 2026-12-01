@@ -1613,22 +1613,23 @@ answer  {verdict: "accept" | "reject" | "ignore", reason?, admit?: [entry], body
   logged; the instance's program never sees these requests.
 - **An application host's own calls** (0.3.1: the open-exchange host relays
   a swap itself; the instance logs facts, never attempts). Host code, outside
-  any step, nothing logged for the attempt: `p2p.call(handle, peer, protocol,
-  body, {signal})` — one frame to a peer on a protocol and the one frame
-  back, `{from, body}`, on a live stream with no timer; a break throws, named
-  (the dial refused, the protocol not served, the write failed, the stream
-  closed without an answer); once `signal` fires a dial in progress is
-  cancelled, a request not yet written is never written, an open stream is
-  closed ("the call was cancelled"). `p2pInbound(handle, {protocol, from,
-  body})` — a frame handed to an instance on THIS host as one arriving from a
-  peer would be (a `p2p-frame` request entry, the same front door, the
-  frame's answer waited for until its thread rests) → `{verdict, body?,
-  reason?}`. `signMessage(handle, {recipient?, box, body, nonce?})` — a
-  BRC-169 mail record signed by the instance's key through the host's key
-  holder, as an intention's request is → `{message, body}`. `dispatch({method:
-  "POST", url: <origin>/@<handle>/submit, headers: {"x-topics": …}, body:
-  <BEEF>})` — the overlay submission in process, its STEAK or its failure as
-  the HTTP answer.
+  any step, nothing logged for the attempt. skein next (2026-11-30): a direct
+  connection between nodes carries real HTTP/1.1 on libp2p's `/http/1.1`
+  (@libp2p/http; go-libp2p p2p/http), so a call to a peer is an ordinary HTTP
+  request: `p2p.fetch(handle, peer, url, init)` — from `handle`'s node to
+  `peer` (a peer ID, or a multiaddr with /p2p/<id>), `url` a path with its
+  query (`/@<handle>/…`, or a bare-host path such as `/submit` with
+  `X-Topics`), or a whole `http://<host>/…` URL whose host the request states;
+  `init` as fetch's (`signal` the caller's only bound) → a standard Response.
+  The peer's host answers it exactly as its HTTP listener would (one handler:
+  the same routing, BRC-104 handshake and sessions, refusals and answers),
+  limited to the instances the node carries; a node carrying one instance
+  answers as it by default. A request signed as someone carries BRC-104
+  itself (the stock `AuthFetch` with `p2p.fetch` as its fetch); the
+  connection's own peer proof is never a sender. To an instance on THIS
+  host: `dispatch({method, url: <origin>/@<handle>/…, headers, body})` in
+  process. (`p2p.call`, `p2pInbound`'s frames and `/skein/request/1.0.0` are
+  gone.)
 - **What the node subscribes** (#72, #77, #119). The instance's node takes
   the genesis's `libp2p` (topics, protocols, listen), the topics and
   protocols named by the `libp2p` rows added since the genesis — an app's
