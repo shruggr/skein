@@ -14,6 +14,7 @@ import { HostDb } from "./instances.ts";
 import { main } from "./cli.ts";
 import { Router } from "./router.ts";
 import { Signer } from "./signer.ts";
+import { HTTP_PROTOCOL } from "./p2p.ts";
 
 async function host(t: { after(f: () => unknown): void }, o: { oneKey?: boolean } = {}) {
   const home = await fs.mkdtemp(join(tmpdir(), "skein-libp2p-setting-"));
@@ -37,15 +38,16 @@ async function host(t: { after(f: () => unknown): void }, o: { oneKey?: boolean 
   return { r, db, declare, lines };
 }
 
-test("libp2p setting (STATUS 4 Q1): unset — a node only for declared topics; on — a node with no topic, serving the request protocol; off — no node though its apps declare a topic", async (t) => {
+test("libp2p setting (STATUS 4 Q1): unset — a node only for declared topics; on — a node with no topic, serving HTTP on /http/1.1; off — no node though its apps declare a topic", async (t) => {
   const { r, declare, lines } = await host(t);
   await declare("plain", null);
   assert.equal(r.p2p!.node("plain"), undefined, "unset, no topic: no node (as before)");
   await declare("topical", null, ["tm_a"]);
-  assert.deepEqual(r.p2p!.served("topical"), { topics: ["tm_a"], protocols: [] }, "unset, a topic: a node subscribed to it");
+  assert.deepEqual(r.p2p!.served("topical"), { topics: ["tm_a"] }, "unset, a topic: a node subscribed to it");
   await declare("wanted", "on");
   assert.ok(r.p2p!.node("wanted"), "on, no topic: a node");
-  assert.deepEqual(r.p2p!.served("wanted"), { topics: [], protocols: [] }, "no subscriptions; every node serves /skein/request/1.0.0");
+  assert.deepEqual(r.p2p!.served("wanted"), { topics: [] }, "no subscriptions");
+  assert.ok(r.p2p!.handledProtocols("wanted").includes(HTTP_PROTOCOL), "every node serves /http/1.1");
   await declare("refused", "off", ["tm_a"]);
   assert.equal(r.p2p!.node("refused"), undefined, "off, a topic: no node");
   assert.ok(lines.some((l) => l.includes("[refused] libp2p: off by the host's setting")), "one line says why");
@@ -65,7 +67,7 @@ test("libp2p setting, one-key mode (signer.ts): `on` joins the shared host node 
   await declare("swap", "on");
   await declare("quiet", "off", ["tm_a"]);
   assert.equal(r.p2p!.nodeCount(), 1, "one node: every instance's peer key is the one key's");
-  assert.deepEqual(r.p2p!.handlesOn("tok").sort(), ["swap", "tok"], "on: a handle on the shared node (a frame names it by /@swap/… or its signed recipient)");
+  assert.deepEqual(r.p2p!.handlesOn("tok").sort(), ["swap", "tok"], "on: a handle on the shared node (a direct connection reaches it by /@swap/… or the bare-host rules among the node's instances)");
   assert.equal(r.p2p!.node("quiet"), undefined, "off: not joined");
 });
 

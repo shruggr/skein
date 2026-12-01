@@ -53,7 +53,7 @@ export const until = async <T>(what: string, f: () => Promise<T | undefined> | T
 };
 
 /** A host with instances, each instance's key its own (the signer's stand-in). */
-export async function testHost(t: { after(f: () => unknown): void }, o: { idleMs?: number; ownerKey?: PrivateKey; genesis?: Router["o"]["genesis"]; now?: Router["o"]["now"]; arc?: Router["o"]["arc"]; arcRetry?: Router["o"]["arcRetry"]; arcFetch?: Router["o"]["arcFetch"]; teranode?: Router["o"]["teranode"]; headersUrl?: string; rocks?: boolean; sqlite?: boolean; libp2p?: boolean; network?: string; reuse?: { home: string; keyOf(handle: string): PrivateKey } } = {}) {
+export async function testHost(t: { after(f: () => unknown): void }, o: { idleMs?: number; ownerKey?: PrivateKey; genesis?: Router["o"]["genesis"]; now?: Router["o"]["now"]; arc?: Router["o"]["arc"]; arcRetry?: Router["o"]["arcRetry"]; arcFetch?: Router["o"]["arcFetch"]; teranode?: Router["o"]["teranode"]; headersUrl?: string; rocks?: boolean; sqlite?: boolean; libp2p?: boolean | "one-key"; network?: string; reuse?: { home: string; keyOf(handle: string): PrivateKey } } = {}) {
   // `reuse` — a second host over the first's home and keys (a restart: the first's router stopped first).
   const home = o.reuse?.home ?? await fs.mkdtemp(join(tmpdir(), "skein-router-"));
   const storeOf = () => (o.rocks ? `rocksdb:${join(home, "store-rocksdb")}` : `sqlite:${join(home, "store.sqlite")}`);
@@ -66,6 +66,8 @@ export async function testHost(t: { after(f: () => unknown): void }, o: { idleMs
   const lines: string[] = [];
   const providerMaster = PrivateKey.fromRandom();
   const peerKeys = new Map<string, PrivateKey>();
+  // libp2p "one-key": every instance's peer key the host's (as signer.ts in one-key mode), so they share the host node; true: a key per instance (a node each).
+  const sharedPeer = o.libp2p === "one-key" ? PrivateKey.fromRandom() : undefined;
   const router = new Router({
     db, walletFor: (row) => ephemeralWallet(keyOf(row.handle)), home,
     idleMs: o.idleMs ?? 0, genesis: o.genesis, now: o.now, ledgerMs: 60_000, kernel: { env: { SKEIN_HOME: home } },
@@ -74,7 +76,7 @@ export async function testHost(t: { after(f: () => unknown): void }, o: { idleMs
     ...(o.teranode ? { teranode: o.teranode } : {}),
     ...(o.headersUrl ? { headersUrl: o.headersUrl } : {}),
     ...(o.rocks ? { rocksStore: join(home, "store-rocksdb") } : { sqliteStore: join(home, "store.sqlite") }),
-    ...(o.libp2p ? { peerKeyFor: (h: string) => { let k = peerKeys.get(h); if (!k) peerKeys.set(h, (k = PrivateKey.fromRandom())); return k; } } : {}),
+    ...(sharedPeer ? { peerKeyFor: () => sharedPeer, hostPeerKey: sharedPeer } : o.libp2p ? { peerKeyFor: (h: string) => { let k = peerKeys.get(h); if (!k) peerKeys.set(h, (k = PrivateKey.fromRandom())); return k; } } : {}),
     providerKeyFor: (name) => new Signer(providerMaster).providerKey(name),
     log: (s, l) => { lines.push(`[${s}] ${l}`); if (process.env.VERBOSE) console.log(`[${s}] ${l}`); },
   });

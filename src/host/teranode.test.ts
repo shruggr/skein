@@ -156,7 +156,7 @@ test("teranode: one node, one DHT — B's Teranode bootstrap is S (a Teranode no
   const dKey = PrivateKey.fromRandom();
   const D = new P2PHost({ host: cfg("client", [a]), hostKey: dKey, keyOf: () => dKey, inbound, discoveryMs: 300 });
   t.after(() => D.stop());
-  await D.declare("dee", { topics: ["tm_demo"], protocols: [] });
+  await D.declare("dee", { topics: ["tm_demo"] });
   // B: an install — A its skein bootstrap, S its Teranode bootstrap; the tracker on its host node, then an instance on the same key.
   const bKey = PrivateKey.fromRandom();
   const B = new P2PHost({ host: cfg("client", [a]), hostKey: bKey, keyOf: () => bKey, inbound, discoveryMs: 300 });
@@ -171,7 +171,7 @@ test("teranode: one node, one DHT — B's Teranode bootstrap is S (a Teranode no
   });
   t.after(async () => { await tracker.stop(); await B.stop(); });
   await tracker.start();
-  await B.declare("bee", { topics: ["tm_demo"], protocols: [] });
+  await B.declare("bee", { topics: ["tm_demo"] });
   assert.equal(B.nodeCount(), 1, "one node: the host node, the instance on it");
   assert.equal(B.node("bee")!.peerId.toString(), B.hostId);
   const bNode = B.node("bee")!;

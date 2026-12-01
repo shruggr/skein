@@ -10,13 +10,8 @@
 // fetches from the announcer unless held, a failure moves to the next
 // announcing peer and stops when none is left (no timer); the tail reconcile;
 // one reconcile per peer at a time, restarted only on a changed beat; a start
-// asks without a beat. Then two P2PHosts: a host protocol's round trip and the
-// beat hook.
-// Then two routers (#154): the serving instance's libp2p row
-// /skein/overlay/sync/1.0.0 with a filter (programs/test/sync-demo, standing in
-// for the engine's `sync`) answers each frame at its door, the answer written
-// back as the frame through p2p.ts `serve`, a rejection closing the stream,
-// nothing logged; and a puller completes a catch-up against it.
+// asks without a beat. Then two P2PHosts: the beat hook. (The requests over a
+// direct connection between real hosts: sync-instances.test.ts.)
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -177,9 +172,10 @@ function world(overlays: Record<string, FakeOverlay>, o: { lie?: string; refuse?
         return { verdict: "accept" };
       },
       header: async (_h, height) => BLOCKS[height] ? { hash: hashOf(height), root: rootOf(height) } : undefined,
-      request: async (_h, p, _app, body) => {
+      request: async (_h, p, _app, topic, body) => {
         const other = byPeer(p);
-        const req = dagCbor.decode(body) as { kind?: unknown; txid?: unknown };
+        const req = dagCbor.decode(body) as { kind?: unknown; txid?: unknown; topic?: unknown };
+        assert.equal(topic, req.topic, "the request names the frame's topic (X-Topics: the peer's instance by it)");
         (asked[h] ??= []).push(`${other} ${String(req.kind)}`);
         if (req.kind === "tx" && typeof req.txid === "string") (servedBy[h] ??= {})[req.txid] = p;
         const answer = engineSync(overlays[other]!, body);
@@ -374,31 +370,25 @@ test("sync: one reconcile per (topic, peer) at a time; a new one only when that 
   assert.deepEqual(c.delivered.map((x) => x.txid), [X, Y, Z, W]);
 });
 
-const HOST_PROTOCOL = "/skein/test/host/1.0.0";
-
-test("sync: a host protocol on two nodes — one request, one answer, nothing at the front door; a beat newly kept reaches the hook, not the node's own", async (t) => {
+test("sync: two nodes — a beat newly kept reaches the hook, not the node's own", async (t) => {
   const inbound = async (): Promise<InboundAnswer> => { throw new Error("nothing reaches the front door"); };
   const kept: Array<{ handle: string; topic: string; from: string }> = [];
   const mk = (bootstrap: string[] = []) => new P2PHost({
     host: { listen: ["/ip4/127.0.0.1/tcp/0"], bootstrap, dht: "off", relays: [], mdns: false },
     keyOf: (h) => signer.peerKey(h), inbound, discoveryMs: 300,
-    hostProtocols: { [HOST_PROTOCOL]: async (h, remote, frame) => new TextEncoder().encode(`${h} heard ${new TextDecoder().decode(frame)} from ${remote.toString() === peer("alpha") ? "alpha" : "?"}`) },
     beat: (handle, topic, b) => kept.push({ handle, topic, from: b.from }),
     sign: async (h, d) => Uint8Array.from((await signer.wallet(h).createSignature({ protocolID: SIGN_PROTOCOL, keyID: MESSAGE_KEY_ID, counterparty: "anyone", data: [...d] })).signature),
     identity: async (h) => Uint8Array.from(Buffer.from(signer.identity(h), "hex")),
   });
   const a = mk();
   t.after(() => a.stop());
-  await a.declare("alpha", { topics: [], protocols: [] });
+  await a.declare("alpha", { topics: [] });
   const b = mk(a.addrs("alpha"));
   t.after(() => b.stop());
-  await b.declare("beta", { topics: [], protocols: [] });
+  await b.declare("beta", { topics: [] });
   a.liveness("alpha", [{ app: "overlay", topic: "tm_t-live", window: 40_000 }]);
   b.liveness("beta", [{ app: "overlay", topic: "tm_t-live", window: 40_000 }]);
   await until(() => a.node("alpha")!.getConnections().length > 0, "beta connects to alpha");
-  const answer = await a.request("alpha", b.peerId("beta"), HOST_PROTOCOL, new TextEncoder().encode("hi"));
-  assert.equal(new TextDecoder().decode(answer), "beta heard hi from alpha");
-  assert.ok(!b.served("beta")!.protocols.includes(HOST_PROTOCOL), "not the config's: the host's own");
 
   await until(() => b.subscribers("beta", "tm_t-live").length > 0, "beta sees alpha on tm_t-live");
   await sleep(1200);

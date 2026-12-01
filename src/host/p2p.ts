@@ -37,20 +37,19 @@
 //              With the DHT on, each topic name is a rendezvous: provide the
 //              CID v1 raw sha2-256 of the name and dial the providers found
 //              (go-libp2p's RoutingDiscovery, as go-p2p-message-bus uses it).
-//   protocols  the instance's `libp2p.protocols` and its dispatch table's
-//              libp2p rows' protocols (`/…`): for each inbound stream the
-//              router reads length-prefixed frames (unsigned varint), makes one
-//              front-door call per frame and writes the answer's body back.
-//              Every node also serves /skein/message/1.0.0 (#70): a frame there is
-//              a signed message to the instance, its package {message, body}; the
-//              front door checks and routes it, no route needed.
-//   changes    `declare` again with the instance's config as it now stands (the
-//              router does when the dispatch table changed: an install or an
-//              uninstall added or removed libp2p rows, #72/#77): new topics are
-//              subscribed and new protocols handled; gone ones unsubscribed and
-//              unhandled; no topic or protocol left: the node stops. No restart.
-//   outbound   the `libp2p` provider's work (#70, providers.ts): publish for the
-//              messages an instance emits to it.
+//   HTTP       a direct connection between nodes carries real HTTP/1.1 on libp2p's
+//              standard HTTP-over-streams protocol `/http/1.1` (@libp2p/http; go-libp2p
+//              p2p/http): every node serves it into the router's ONE HTTP handler
+//              (`serve`: Router.handler for this node), so paths, instance routing,
+//              BRC-104 and answers are the HTTP listener's — the only difference is
+//              the interface (2026-11-14 / 2026-11-30, David). A node is an interface
+//              for the instances it carries (the router limits a request to them).
+//              Outbound, `fetch`: an ordinary HTTP request to a peer (its peer ID or
+//              multiaddr), written by undici over a `/http/1.1` stream.
+//   changes    `declare` again with the instance's config as it now stands:
+//              new topics are subscribed, gone ones unsubscribed; no handle
+//              left: the node stops. No restart.
+//   outbound   gossip: publish (the overlay's admit announcements, beacons).
 //
 // The host node (#156, one node): the node of the HOST key (hostKey: on a one-key host the key
 // every instance's node uses, so the instances join it) runs whether or not an instance declares
@@ -86,7 +85,12 @@ import { circuitRelayTransport } from "@libp2p/circuit-relay-v2";
 import { privateKeyFromRaw } from "@libp2p/crypto/keys";
 import { gossipsub, TopicValidatorResult } from "@libp2p/gossipsub";
 import { identify } from "@libp2p/identify";
-import type { Libp2p, PeerId, Stream } from "@libp2p/interface";
+import type { Libp2p, PeerId } from "@libp2p/interface";
+import { http, HTTP_PROTOCOL as LIBP2P_HTTP_PROTOCOL, type HTTP } from "@libp2p/http";
+import { nodeServer } from "@libp2p/http-server";
+import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
+import { fetch as undiciFetch, type Dispatcher, type RequestInit as UndiciRequestInit, type Response as UndiciResponse } from "undici";
+import { base36 } from "multiformats/bases/base36";
 import { autoNAT } from "@libp2p/autonat";
 import type { ComponentLogger, Logger } from "@libp2p/interface";
 import { kadDHT, passthroughMapper, removePrivateAddressesMapper, type KadDHT } from "@libp2p/kad-dht";
@@ -96,7 +100,7 @@ import { peerIdFromPrivateKey, peerIdFromString } from "@libp2p/peer-id";
 import { ping } from "@libp2p/ping";
 import { tcp } from "@libp2p/tcp";
 import { uPnPNAT } from "@libp2p/upnp-nat";
-import { isPrivate, lpStream } from "@libp2p/utils";
+import { isPrivate } from "@libp2p/utils";
 import { webSockets } from "@libp2p/websockets";
 import { multiaddr, type Multiaddr } from "@multiformats/multiaddr";
 import { PrivateKey } from "@bsv/sdk";
@@ -135,7 +139,6 @@ export const skeinDhtProtocol = (network = "main") => `/skein/kad/${NETWORK_NAME
 /** One instance's libp2p config (the genesis's `libp2p`): what the router subscribes and serves for it. */
 export interface P2PInstanceConfig {
   topics: string[];
-  protocols: string[];
   /** This instance's listen addresses (over the host's): a fixed port belongs to one node. */
   listen?: string[];
 }
@@ -156,44 +159,50 @@ export const LOOPBACK_LISTEN = ["/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/tcp/0/ws
 /** `listen` with DEFAULT_PORT made an OS-chosen port (the fallback when the default port is taken). */
 export const anyPort = (listen: string[]) => listen.map((a) => a.replace(new RegExp(`/tcp/${DEFAULT_PORT}(?=/|$)`), "/tcp/0"));
 
-/** What the front door is called with for an inbound message or stream frame (#51). */
+/** What the front door is called with for an inbound topic message (#51). */
 export interface InboundCall {
   transport: "libp2p";
   topic?: string;
-  protocol?: string;
-  /** The publisher's peer ID (topics) or the remote peer's (streams): its multihash bytes. */
+  /** The publisher's peer ID: its multihash bytes. */
   from: Uint8Array;
   seqno?: Uint8Array;
   signature?: Uint8Array;
   body: Uint8Array;
-  /** A REQUEST_PROTOCOL frame's base (K2-3): the bytes of `/@<handle>` its path starts with, naming the instance it went to; absent: 0. */
-  base?: number;
 }
 
-/** The front door's answer: the verdict for GossipSub; for a stream frame, what to write back and whether to close. */
+/** The front door's answer: the verdict for GossipSub. */
 export interface InboundAnswer {
   verdict: "accept" | "reject" | "ignore";
-  body?: Uint8Array;
-  close?: boolean;
   reason?: string;
 }
 
 /**
- * The one skein stream protocol (skein next, SPEC 8 [P]): a frame is the dag-cbor request record (its
- * payload, and its signature when it has one), the answer frame is the handler's answer (dag-cbor
- * {status, type?, headers?, body}). Every node serves it.
+ * The label a direct connection between nodes states (2026-11-14, David: "why isn't it HTTP for their
+ * protocol name?"; 2026-11-30: the Node host too): libp2p's standard HTTP-over-streams protocol, real
+ * HTTP/1.1 on the stream (@libp2p/http; go-libp2p p2p/http). Every node serves it.
  */
-export const REQUEST_PROTOCOL = "/skein/request/1.0.0";
+export const HTTP_PROTOCOL: string = LIBP2P_HTTP_PROTOCOL;
 
-/** Whether a node handles `protocol` inbound for its handles: not the host's own. */
-const inboundRow = (protocol: string, host: Record<string, unknown>) => protocol !== REQUEST_PROTOCOL && !(protocol in host);
+/**
+ * A node as an interface (2026-11-30, the planner's ruling on plan-http-over-libp2p Q3): the instances
+ * it carries now. A request arriving on the node reaches only these; a node carrying one answers as it
+ * by default, as an instance's own hostname does.
+ */
+export interface NodeInterface {
+  handles(): string[];
+}
 
 export interface P2POptions {
   host: P2PHostConfig;
   /** The instance's peer key (signer.ts peerKey). */
   keyOf(handle: string): PrivateKey;
-  /** One front-door call for an inbound message or frame (Router.p2pInbound). */
+  /** One front-door call for an inbound topic message (Router.p2pInbound). */
   inbound(handle: string, call: InboundCall): Promise<InboundAnswer>;
+  /**
+   * The HTTP handler a node serves on `/http/1.1` (Router.handler for that node: the router's ONE handler,
+   * limited to the instances the node carries). Absent: the node serves no HTTP.
+   */
+  serve?(on: NodeInterface): (req: IncomingMessage, res: ServerResponse) => void;
   log?(source: string, line: string): void;
   /**
    * Signs `data` with the instance's signer (#126 beacons), as the host signs
@@ -205,12 +214,6 @@ export interface P2POptions {
   identity?(handle: string): Promise<Uint8Array | undefined>;
   /** How often topics are re-advertised and looked up in the DHT, and bootstrap peers redialled (ms). */
   discoveryMs?: number;
-  /**
-   * Protocols the host itself serves on every node, beside /skein/message/1.0.0: each inbound frame
-   * answered by the handler, its answer written back; nothing reaches the front door. (The router
-   * names none: the overlay's sync, its one user under #150, is a row an app declares since #154.)
-   */
-  hostProtocols?: Record<string, (handle: string, remote: PeerId, frame: Uint8Array) => Promise<Uint8Array>>;
   /** Each beat the liveness tool newly keeps from another peer (shruggr/skein#150). */
   beat?(handle: string, topic: string, beat: LiveBeat): void;
   /** Where the liveness tool persists the beats it keeps (host.db `live_beats`), reloaded when an instance's liveness is set. Absent: memory only. */
@@ -318,12 +321,12 @@ export function hostP2PConfig(vars: Record<string, string | undefined>, home?: s
  * serves; the host joins and listens): the topics its apps' `subscribe` events name (folded from the
  * log, then followed live), and `node` — a node even with no topic: an app's beacon or liveness needs
  * one (and adds no topic), or the host's setting gives it one (host.db `libp2p` on, STATUS 4 Q1; the
- * router's declareP2P, which also gives none for `off`). Undefined: no node. No protocols: every node
- * serves the one REQUEST_PROTOCOL.
+ * router's declareP2P, which also gives none for `off`). Undefined: no node. Every node serves HTTP on
+ * HTTP_PROTOCOL for the instances it carries.
  */
 export function libp2pConfig(subscribed: string[] = [], node = false): P2PInstanceConfig | undefined {
   if (!subscribed.length && !node) return undefined;
-  return { topics: [...new Set(subscribed)], protocols: [] };
+  return { topics: [...new Set(subscribed)] };
 }
 
 // ---------------------------------------------------------------- subscriptions (skein next, SPEC 7)
@@ -517,18 +520,13 @@ const isCid = (x: unknown): x is CID => CID.asCID(x) !== null;
 //              every handle that takes it — Accept if any accepts, Reject only
 //              if all reject, else Ignore (a discovery instance and a token
 //              instance may share a topic, #137).
-//   protocols  the node handles the union of its handles' protocols (and
-//              /skein/message/1.0.0, every handle's). An inbound stream's
-//              first frame is read and decoded as dag-cbor: its `topic` picks
-//              the handle that declares the protocol and takes that topic; a
-//              frame naming none goes to the one handle that declares the
-//              protocol, and with several is answered {kind: "error",
-//              message: "topic required"} and the stream closed. The frame
-//              is then served to that handle as every frame is (not read twice).
+//   HTTP       the node serves `/http/1.1` into the router's one HTTP handler,
+//              for the handles it carries (NodeInterface): the router picks the
+//              instance as it does for its HTTP listener, among those.
 //   listen     the host's listen addresses, once per node; an instance's own
 //              `listen` is honoured when its node has that one handle (a line
 //              otherwise).
-//   outbound   publish, request: from the handle's node, as before.
+//   outbound   publish, fetch: from the handle's node.
 
 /** One handle on a node: its config, its beacons' timers (#126, by "<app> <topic>"). */
 interface Handle {
@@ -546,8 +544,10 @@ interface Node {
   seqnos: Map<Uint8Array, bigint>;
   /** The topics subscribed: the handles' configs' and their liveness tools' (#138). */
   subscribed: Set<string>;
-  /** The protocols handled for the handles (the host's own aside). */
-  handled: Set<string>;
+  /** The HTTP server the node's `/http/1.1` streams are handed to (never listening on a socket of its own). */
+  server?: HttpServer;
+  /** `fetch`'s HTTP clients, one per peer asked (undici dispatchers over HTTP_PROTOCOL streams); closed with the node. */
+  dispatchers: Map<string, Dispatcher>;
   timer?: ReturnType<typeof setInterval>;
   /** The host node (#156): it runs with no handles, and does not stop with its last one. */
   host?: boolean;
@@ -556,9 +556,6 @@ interface Node {
 }
 
 const u64 = (n: bigint): Uint8Array => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, n, false); return b; };
-
-/** The answer to a stream whose first frame names no topic where several instances declare its protocol (#160). */
-export const TOPIC_REQUIRED = "topic required";
 
 export class P2PHost {
   readonly o: P2POptions;
@@ -673,7 +670,7 @@ export class P2PHost {
 
   /**
    * `handle`'s libp2p config is this: its key's node started (once) with its peer key, the handle's
-   * topics subscribed with the validator, its protocols handled. Declared again, the handle is brought
+   * topics subscribed with the validator. Declared again, the handle is brought
    * to the new config. No config: the handle leaves its node; the node stops with its last handle.
    */
   async declare(handle: string, config: P2PInstanceConfig | undefined): Promise<void> {
@@ -694,33 +691,30 @@ export class P2PHost {
     await next;
   }
 
-  /** The topics and protocols an instance's node serves for it now. */
-  served(handle: string): { topics: string[]; protocols: string[] } | undefined {
+  /** The topics an instance's node subscribes for its config now (it serves HTTP_PROTOCOL for every instance it carries). */
+  served(handle: string): { topics: string[] } | undefined {
     const h = this.byHandle.get(handle)?.handles.get(handle);
-    return h && { topics: [...h.config.topics], protocols: [...h.config.protocols] };
+    return h && { topics: [...h.config.topics] };
   }
 
-  /** Bring `handle` on a running node to `config` (joining it if it is new there): subscribe and handle what is new, unsubscribe and unhandle what no handle takes any more. */
+  /** Bring `handle` on a running node to `config` (joining it if it is new there): subscribe what is new, unsubscribe what no handle takes any more. */
   private async reconfigure(n: Node, handle: string, config: P2PInstanceConfig): Promise<void> {
     let h = n.handles.get(handle);
     const joined = !h;
     if (!h) {
-      n.handles.set(handle, (h = { config: { topics: [], protocols: [] }, beats: new Map() }));
+      n.handles.set(handle, (h = { config: { topics: [] }, beats: new Map() }));
       this.byHandle.set(handle, n);
       if (config.listen?.length) this.say(handle, `libp2p: its listen ${config.listen.join(" ")} not honoured: its key's node (${n.id}) carries ${n.handles.size} instances and listens on ${n.node.getMultiaddrs().map(String).join(" ") || "(nothing)"} (#160)`);
     }
     const was = h.config;
     const added = config.topics.filter((t) => !was.topics.includes(t));
     const removed = was.topics.filter((t) => !config.topics.includes(t));
-    const addedP = config.protocols.filter((p) => !was.protocols.includes(p) && !this.hostServed(p));
-    const removedP = was.protocols.filter((p) => !config.protocols.includes(p) && !this.hostServed(p));
     h.config = { ...config, listen: joined ? undefined : was.listen };
-    if (!joined && !added.length && !removed.length && !addedP.length && !removedP.length) return;
+    if (!joined && !added.length && !removed.length) return;
     const sub = this.resubscribe(n);
-    await this.rehandle(n);
     const list = (xs: string[]) => xs.join(", ") || "none";
-    if (joined) this.say(handle, `libp2p: on the node of its key ${n.id} (${n.handles.size} instances); topics ${list(config.topics)}; protocols ${list(config.protocols)}`);
-    else this.say(handle, `libp2p: topics ${list(config.topics)} (+${list(added)} −${list(removed)}); protocols ${list(config.protocols)} (+${list(addedP)} −${list(removedP)})`);
+    if (joined) this.say(handle, `libp2p: on the node of its key ${n.id} (${n.handles.size} instances); topics ${list(config.topics)}`);
+    else this.say(handle, `libp2p: topics ${list(config.topics)} (+${list(added)} −${list(removed)})`);
     if (added.length || sub.added.length) setTimeout(() => void this.discover(n).catch((e) => this.say(this.nameOf(n), `libp2p: discovery: ${(e as Error).message}`)), 200);
   }
 
@@ -745,14 +739,6 @@ export class P2PHost {
     return { added, removed };
   }
 
-  /** Handle the protocols the handles declare, unhandle those none declares any more (the host's own aside). */
-  private async rehandle(n: Node): Promise<void> {
-    const host = this.o.hostProtocols ?? {};
-    const want = new Set([...n.handles.values()].flatMap((h) => h.config.protocols).filter((p) => inboundRow(p, host)));
-    for (const p of [...n.handled]) if (!want.has(p)) { n.handled.delete(p); await n.node.unhandle(p); }
-    for (const p of want) if (!n.handled.has(p)) { n.handled.add(p); await this.handleProtocol(n, p); }
-  }
-
   /** The topics `handle`'s node subscribes for it now: its config's and its apps' liveness topics (#138). */
   listening(handle: string): string[] {
     const n = this.byHandle.get(handle);
@@ -775,39 +761,12 @@ export class P2PHost {
     if (added.length) setTimeout(() => void this.discover(n).catch((e) => this.say(this.nameOf(n), `libp2p: discovery: ${(e as Error).message}`)), 200);
   }
 
-  /** Whether the host serves `protocol` on every node itself (/skein/message/1.0.0, `hostProtocols`). */
-  private hostServed(protocol: string): boolean { return protocol === REQUEST_PROTOCOL || protocol in (this.o.hostProtocols ?? {}); }
-
-  private async handleHostProtocol(n: Node, protocol: string, f: (handle: string, remote: PeerId, frame: Uint8Array) => Promise<Uint8Array>): Promise<void> {
-    await n.node.handle(protocol, (stream, connection) => {
-      void (async () => {
-        const lp = lpStream(stream);
-        try {
-          for (;;) {
-            let frame: Uint8Array;
-            try { frame = (await lp.read()).subarray(); } catch { break; }
-            // The router names no host protocol (#154); a node's first handle answers for it.
-            await lp.write(await f(this.nameOf(n), connection.remotePeer, frame));
-          }
-          await stream.close().catch(() => {});
-        } catch (e) {
-          this.say(this.nameOf(n), `libp2p: ${protocol} from ${connection.remotePeer}: ${(e as Error).message}`);
-          stream.abort(e as Error);
-        }
-      })();
-    }, { runOnLimitedConnection: true });
-  }
-
-  private async handleProtocol(n: Node, protocol: string): Promise<void> {
-    await n.node.handle(protocol, (stream, connection) => { void this.serve(n, protocol, stream, connection.remotePeer); }, { runOnLimitedConnection: true });
-  }
-
   /** A node for `key` (its private key `pk`): with `handle` and its config, or the host node with none (#156). */
   private async start(key: string, pk: PrivateKey, handle: string | undefined, config: P2PInstanceConfig | undefined): Promise<Node | undefined> {
     const h = this.o.host;
     const n: Node = {
       id: key, node: undefined as never, handles: new Map(handle && config ? [[handle, { config, beats: new Map() }]] : []),
-      seqnos: new Map(), subscribed: new Set(), handled: new Set(), hostTopics: new Map(), ...(key === this.hostId ? { host: true } : {}),
+      seqnos: new Map(), subscribed: new Set(), hostTopics: new Map(), dispatchers: new Map(), ...(key === this.hostId ? { host: true } : {}),
     };
     const listen = [...(config?.listen ?? h.listen), ...h.relays.map((r) => `${r.replace(/\/+$/, "")}/p2p-circuit`)];
     // An address that does not parse counts as private here; start() reports it when it is dialled or listened on.
@@ -845,6 +804,15 @@ export class P2PHost {
     // 2026-11-01: AutoNAT confirms the node's public addresses (DHT auto flips to server on one; UPnP's mapped address needs it).
     if (h.upnp || h.dht === "auto" || h.dht === "server") services.autoNAT = autoNAT();
     if (h.upnp) services.upnpNAT = uPnPNAT();
+    // 2026-11-30 (David): a direct connection carries real HTTP on /http/1.1 — each inbound stream handed to an
+    // http.Server (Node's own parser) running the router's ONE handler for this node's instances; `fetch` asks peers.
+    if (this.o.serve) {
+      const server = createServer(this.o.serve({ handles: () => [...n.handles.keys()] }));
+      server.keepAliveTimeout = 65_000; // as Router.listen: an idle connection is the client's to close
+      server.headersTimeout = 66_000;
+      n.server = server;
+      services.http = http({ server: nodeServer(server) });
+    } else services.http = http();
     const name = handle ?? "router";
     const create = (addrs: string[]) => createLibp2p({
       privateKey: libp2pKey(pk),
@@ -875,12 +843,8 @@ export class P2PHost {
     if (handle) this.byHandle.set(handle, n);
     if (h.mdns) node.addEventListener("peer:discovery", (e) => { void node.dial(e.detail.id).catch((err) => this.say(this.nameOf(n), `libp2p: mDNS peer ${e.detail.id}: ${(err as Error).message}`)); });
     this.resubscribe(n);
-    const host = this.o.hostProtocols ?? {};
-    for (const protocol of (config?.protocols ?? []).filter((p) => inboundRow(p, host))) { n.handled.add(protocol); await this.handleProtocol(n, protocol); }
-    await this.handleProtocol(n, REQUEST_PROTOCOL);
-    for (const [protocol, f] of Object.entries(host)) await this.handleHostProtocol(n, protocol, f);
     const dhts = (h.dht === "off" ? "DHT off" : `DHT ${h.dht} (${skeinDhtProtocol(h.network)})`) + `; UPnP ${h.upnp ? "on" : "off"}; bootstrap ${h.bootstrap.join(", ") || "none"}`;
-    if (handle && config) this.say(handle, `libp2p: peer ${node.peerId} listening on ${node.getMultiaddrs().map(String).join(" ") || "(nothing)"}; topics ${config.topics.join(", ") || "none"}; protocols ${config.protocols.join(", ") || "none"}; ${dhts}`);
+    if (handle && config) this.say(handle, `libp2p: peer ${node.peerId} listening on ${node.getMultiaddrs().map(String).join(" ") || "(nothing)"}; topics ${config.topics.join(", ") || "none"}; HTTP on ${HTTP_PROTOCOL}; ${dhts}`);
     else this.say("router", `libp2p: the host node, peer ${node.peerId} listening on ${node.getMultiaddrs().map(String).join(" ") || "(nothing)"}; ${dhts}`);
     const discover = () => void this.discover(n).catch((e) => this.say(this.nameOf(n), `libp2p: discovery: ${(e as Error).message}`));
     setTimeout(discover, 200);
@@ -958,66 +922,6 @@ export class P2PHost {
     }
   }
 
-  /**
-   * Which handle an inbound frame on `protocol` is for (#160). On REQUEST_PROTOCOL: the node's one
-   * handle; with several, the request record's path naming one (`/@<handle>/…`, as the HTTP dev form
-   * does), else its `signed` recipient's (the instance whose identity it is); else a problem. On a
-   * protocol handles declare: the one declaring it; with several, the frame's `topic` picks. K2-3: a
-   * request frame whose path starts `/@<the chosen handle>` (then `/` or the end) has that as its
-   * `base` (its bytes), the route following it; else none (0).
-   */
-  private async streamHandle(n: Node, protocol: string, frame: Uint8Array): Promise<{ handle: string; base?: number } | { problem: string }> {
-    const declaring = [...n.handles].filter(([, h]) => protocol === REQUEST_PROTOCOL || h.config.protocols.includes(protocol)).map(([handle]) => handle);
-    if (!declaring.length) return { problem: `no instance here declares ${protocol}` };
-    let v: Record<string, unknown> | undefined;
-    if (declaring.length > 1 || protocol === REQUEST_PROTOCOL) {
-      try { const x = dagCbor.decode(frame) as Record<string, unknown> | null; v = x && typeof x === "object" ? x : undefined; } catch { /* not dag-cbor: it names nothing */ }
-    }
-    const path = protocol === REQUEST_PROTOCOL ? (v?.payload as { path?: unknown } | undefined)?.path : undefined;
-    const named = typeof path === "string" ? /^\/@([^/]+)(?:\/|$)/.exec(path)?.[1] : undefined;
-    const based = (handle: string) => ({ handle, ...(named === handle ? { base: Buffer.byteLength(`/@${named}`) } : {}) });
-    if (declaring.length === 1) return based(declaring[0]!);
-    if (protocol === REQUEST_PROTOCOL) {
-      if (named) return declaring.includes(named) ? based(named) : { problem: `no instance ${named} on this node` };
-      const to = (v?.signature as { recipient?: unknown } | undefined)?.recipient;
-      if (to instanceof Uint8Array && this.o.identity) {
-        for (const h of declaring) { const id = await this.o.identity(h); if (id && Buffer.from(id).equals(Buffer.from(to))) return { handle: h }; }
-      }
-      return { problem: `this node carries ${declaring.length} instances: name one (a path /@<handle>/…, or a signed request's recipient)` };
-    }
-    const topic = v?.topic;
-    if (typeof topic !== "string" || !topic) return { problem: TOPIC_REQUIRED };
-    // A topic several declaring instances take (a discovery instance beside a token instance, #137): the first declared of them.
-    const taker = declaring.find((handle) => n.handles.get(handle)!.config.topics.includes(topic));
-    return taker ? { handle: taker } : { problem: `no instance here takes ${topic}` };
-  }
-
-  /** An inbound stream on a handled protocol: each frame picks its handle (#160) and is one call (Router.p2pInbound), its answer written back. */
-  private async serve(n: Node, protocol: string, stream: Stream, remote: PeerId): Promise<void> {
-    const lp = lpStream(stream);
-    let handle = this.nameOf(n);
-    try {
-      for (;;) {
-        let frame: Uint8Array;
-        try { frame = (await lp.read()).subarray(); } catch { break; } // the remote closed or reset its side: nothing here is owed an answer
-        const to = await this.streamHandle(n, protocol, frame);
-        if ("problem" in to) {
-          this.say(handle, `libp2p: ${protocol} from ${remote}: ${to.problem}: answered and closed`);
-          await lp.write(dagCbor.encode(protocol === REQUEST_PROTOCOL ? { status: 404, type: "application/json", body: new TextEncoder().encode(JSON.stringify({ status: "error", code: "ERR_NOT_FOUND", description: to.problem })) } : { kind: "error", message: to.problem }));
-          break;
-        }
-        handle = to.handle;
-        const a = await this.o.inbound(handle, { transport: "libp2p", protocol, from: remote.toMultihash().bytes, body: frame, ...(to.base ? { base: to.base } : {}) });
-        if (a.body) await lp.write(a.body);
-        if (a.close || a.verdict === "reject") break;
-      }
-      await stream.close().catch(() => {}); // a stream the remote already closed or reset cannot be closed again; every frame was answered
-    } catch (e) {
-      this.say(handle, `libp2p: ${protocol} from ${remote}: ${(e as Error).message}`);
-      stream.abort(e as Error);
-    }
-  }
-
   // ---------------------------------------------------------------- outbound (the libp2p provider's, #70)
 
   private nodeOf(handle: string): Node {
@@ -1092,61 +996,25 @@ export class P2PHost {
   }
 
   /**
-   * One request to a peer on `protocol` (a host protocol, shruggr/skein#150): a stream opened, one
-   * frame written, one frame read back, the stream closed. → the answer's bytes.
+   * An ordinary HTTP request to `peer` (a peer ID, or a multiaddr with /p2p/<id>) from `handle`'s node
+   * (2026-11-30, David: a direct connection carries real HTTP): undici writes HTTP/1.1 over a stream on
+   * HTTP_PROTOCOL (@libp2p/http's dispatcher for that peer, kept per node and peer: keep-alive reuses the
+   * stream). `url`: a path with its query (`/@<handle>/…?q`, `/submit`), sent with the peer's own host
+   * name (its peer ID as a base36 CID, @libp2p/http's default: no dots, so it names no instance), or a
+   * whole `http://<host>/…` URL whose host the request states (an instance's name, as at an HTTP host).
+   * Nothing of the connection is a sender: a request signed as someone carries BRC-104 itself (AuthFetch
+   * with this as its fetch). `init.signal` is the caller's bound. → undici's Response.
    */
-  async request(handle: string, peer: string, protocol: string, body: Uint8Array, timeoutMs = 15_000): Promise<Uint8Array> {
+  async fetch(handle: string, peer: string, url: string | URL, init: UndiciRequestInit = {}): Promise<UndiciResponse> {
     const n = this.nodeOf(handle);
-    const signal = AbortSignal.timeout(timeoutMs);
-    const stream = await n.node.dialProtocol(peerIdFromString(peer), protocol, { signal });
-    try {
-      const lp = lpStream(stream);
-      await lp.write(body, { signal });
-      const answer = (await lp.read({ signal })).subarray();
-      await stream.close().catch(() => {});
-      return answer;
-    } catch (e) {
-      stream.abort(e as Error);
-      throw e;
-    }
+    const target = peerTarget(peer);
+    const u = typeof url === "string" && url.startsWith("/") ? new URL(`http://${peerHost(peer)}${url}`) : new URL(url);
+    let d = n.dispatchers.get(peer);
+    if (!d) n.dispatchers.set(peer, (d = (n.node.services as unknown as { http: HTTP }).http.dispatcher(target)));
+    return await undiciFetch(u, { ...init, dispatcher: d });
   }
 
-  /**
-   * One request to a peer and its answer, for host code (the open-exchange host's swap relay,
-   * 2026-11-06): from `handle`'s node, a connection to `peer` (a peer ID, or a multiaddr with
-   * /p2p/<id>), a stream on `protocol`, ONE frame written, ONE frame read back, the stream closed →
-   * the answer's bytes and the peer the connection proved (Noise: its peer ID's multihash). Nothing
-   * is logged anywhere. No timer of its own: the stream is live until the peer answers or the
-   * connection breaks. A break throws, its message saying which: the dial refused, the protocol not
-   * served, the write failed, the stream closed without an answer. `signal` is the caller's only
-   * bound: once it fires, a dial in progress is cancelled, a request not yet written is never
-   * written, an open stream is closed, and the call throws "the call was cancelled".
-   */
-  async call(handle: string, peer: string, protocol: string, body: Uint8Array, o: { signal?: AbortSignal } = {}): Promise<{ from: Uint8Array; body: Uint8Array }> {
-    const n = this.nodeOf(handle);
-    const signal = o.signal;
-    const cancelled = () => new Error(`the call was cancelled${signal?.reason instanceof Error ? `: ${signal.reason.message}` : typeof signal?.reason === "string" ? `: ${signal.reason}` : ""}`);
-    if (signal?.aborted) throw cancelled();
-    let target: Multiaddr | PeerId;
-    try { target = peer.startsWith("/") ? multiaddr(peer) : peerIdFromString(peer); } catch (e) { throw new Error(`not a peer: ${peer}: ${(e as Error).message}`); }
-    const conn = await n.node.dial(target, signal ? { signal } : {}).catch((e: Error) => { throw signal?.aborted ? cancelled() : new Error(`the dial was refused: ${e.message}`); });
-    if (signal?.aborted) throw cancelled();
-    const stream = await conn.newStream(protocol, signal ? { signal } : {}).catch((e: Error) => { throw signal?.aborted ? cancelled() : new Error(`the peer does not serve ${protocol}: ${e.message}`); });
-    const lp = lpStream(stream);
-    try {
-      // Never written once the signal has fired.
-      if (signal?.aborted) throw cancelled();
-      await lp.write(body, signal ? { signal } : {}).catch((e: Error) => { throw signal?.aborted ? cancelled() : new Error(`the write failed: ${e.message}`); });
-      const answer = await lp.read(signal ? { signal } : {}).catch((e: Error) => { throw signal?.aborted ? cancelled() : new Error(`the stream closed without an answer: ${e.message}`); });
-      await stream.close().catch(() => {});
-      return { from: conn.remotePeer.toMultihash().bytes, body: answer.subarray() };
-    } catch (e) {
-      stream.abort(e as Error);
-      throw e;
-    }
-  }
-
-  /** The protocols `handle`'s node handles inbound now (the libp2p node's own registry: its rows', the host's, /skein/message/1.0.0). */
+  /** The protocols `handle`'s node handles inbound now (the libp2p node's own registry: HTTP_PROTOCOL, identify, ping, gossip, the DHT). */
   handledProtocols(handle: string): string[] { return this.byHandle.get(handle)?.node.getProtocols() ?? []; }
 
   /** The addresses `handle`'s node knows for `peer` (its peer store), as multiaddr strings. */
@@ -1185,12 +1053,12 @@ export class P2PHost {
     this.live.drop(handle);
     if (n.handles.size || n.host) {
       this.resubscribe(n);
-      await this.rehandle(n).catch((e) => this.say(handle, `libp2p: leaving its key's node: ${(e as Error).message}`));
       this.say(handle, `libp2p: left the node of its key ${n.id} (${n.handles.size} instances on it)`);
       return;
     }
     this.nodes.delete(n.id);
     clearInterval(n.timer);
+    await closeHttp(n);
     try { await n.node.stop(); } catch (e) { this.say(handle, `libp2p: stop: ${(e as Error).message}`); } // dropped either way
   }
 
@@ -1207,9 +1075,33 @@ export class P2PHost {
       n.handles.clear();
       this.nodes.delete(n.id);
       clearInterval(n.timer);
+      await closeHttp(n);
       try { await n.node.stop(); } catch (e) { this.say(n.id, `libp2p: stop: ${(e as Error).message}`); } // dropped either way
     }));
   }
+}
+
+/** A peer as `fetch` takes it: a peer ID, or a multiaddr with /p2p/<id>. */
+function peerTarget(peer: string): Multiaddr | PeerId {
+  try { return peer.startsWith("/") ? multiaddr(peer) : peerIdFromString(peer); } catch (e) { throw new Error(`not a peer: ${peer}: ${(e as Error).message}`); }
+}
+
+/**
+ * The host name a request to `peer` states by default (P2PHost.fetch with a path; an AuthFetch's origin
+ * `http://<this>`): the peer ID as a base36 CID, as @libp2p/http names a peer (case-insensitive, no dots: it
+ * names no instance, so the node's own routing applies).
+ */
+export function peerHost(peer: string): string {
+  const t = peerTarget(peer);
+  const id = "toCID" in t ? t : peerIdFromString(t.getComponents().findLast((c) => c.name === "p2p")?.value ?? "");
+  return id.toCID().toString(base36);
+}
+
+/** A stopping node's HTTP: `fetch`'s clients destroyed, the server's connections (its streams) closed. */
+async function closeHttp(n: Node): Promise<void> {
+  await Promise.all([...n.dispatchers.values()].map((d) => d.destroy().catch(() => {})));
+  n.dispatchers.clear();
+  n.server?.closeAllConnections();
 }
 
 /** A multiaddr on a loopback or private network (dev: the DHT keeps such addresses). */

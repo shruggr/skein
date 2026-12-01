@@ -42,9 +42,10 @@
 // the broadcaster (arc.ts), topic membership to the libp2p node (p2p.ts: one node per key; gossip is
 // the host's, nothing of it handed to the kernel), every fact to the event streams and the host's
 // followers: the holder map (`chain/tx/<txid>`), the gossip `admit` (the overlay's admitted fact).
-// A direct libp2p stream carries a request on ONE protocol, /skein/request/1.0.0: a frame is the
-// dag-cbor request record, the answer frame the handler's answer (p2pInbound: the same CHECK/COMMIT
-// path as HTTP).
+// A direct connection between nodes carries real HTTP on libp2p's `/http/1.1` (2026-11-14 / 2026-11-30,
+// David): each node serves THIS handler (`handler(node)`), limited to the instances the node carries —
+// the same paths, instance routing, BRC-104 and answers as the HTTP listener; the host asks peers by
+// ordinary HTTP requests (P2PHost.fetch).
 //
 // The host's headers (SPEC 8): ONE intake (`takeHeaders`) — the Teranode tracker and SKEIN_HEADERS_URL
 // feed it — validates and updates the host chain once, then every loaded instance whose table takes
@@ -82,7 +83,7 @@ import { CLAIM_PATH, MESSAGE_KEY_ID, MESSAGE_PROTOCOL, signClaim, signRequest, t
 import { KernelHost, type Answer, type Answered, type HostChainTip, type KernelSurface, type RequestRecord } from "./kernel.ts";
 import { foldLiveness, LIVENESS_MAX_MS, livenessEvent, livenessOf, type Live } from "./liveness.ts";
 import { EventStreams, eventsPath, eventsQuery, idOf, placeOf, sseMessage, type Delivered, type EventStore } from "./events.ts";
-import { beaconEvent, beaconsOf, LOOPBACK_LISTEN, foldBeacons, foldSubscriptions, libp2pConfig, P2PHost, REQUEST_PROTOCOL, subscribedTopics, subscriptionEvent, subscriptionsOf, type Beacon, type InboundAnswer, type InboundCall, type P2PHostConfig, type Subscription } from "./p2p.ts";
+import { beaconEvent, beaconsOf, LOOPBACK_LISTEN, foldBeacons, foldSubscriptions, libp2pConfig, P2PHost, subscribedTopics, subscriptionEvent, subscriptionsOf, type Beacon, type InboundAnswer, type InboundCall, type NodeInterface, type P2PHostConfig, type Subscription } from "./p2p.ts";
 import { peerIdFromMultihash } from "@libp2p/peer-id";
 import { Emits, type Outgoing, type ServiceName } from "./providers.ts";
 import { closeControl, listenControl } from "./control.ts";
@@ -369,6 +370,8 @@ export class Router {
         host: hostConfig, ...(o.hostPeerKey ? { hostKey: o.hostPeerKey } : {}),
         keyOf: o.peerKeyFor, discoveryMs: o.libp2pDiscoveryMs,
         inbound: (h, c) => this.p2pInbound(h, c),
+        // 2026-11-30: each node serves the router's one HTTP handler on /http/1.1, for the instances it carries.
+        serve: (on) => this.handler(on),
         log: (s, l) => this.say(s, l),
         // #126: a beacon's beat signed by the instance's signer.
         sign: (h, data) => this.signAs(h, data),
@@ -397,12 +400,16 @@ export class Router {
           const st = openStoreFile(storeSpec(row), { readOnly: true });
           try { return await chainHeader(st, height); } finally { st.close(); }
         },
-        // The peer's overlay's sync read row (/<app>/syncFrame), asked over the one request protocol (SPEC 7 [P]).
-        request: async (h, peer, app, frame) => {
-          const rec: RequestRecord = { kind: "request", payload: { method: "POST", path: syncFramePath(app), query: "", headers: { "content-type": "application/cbor" }, body: frame } };
-          const a = dagCbor.decode(await p2pHost.request(h, peer, REQUEST_PROTOCOL, dagCbor.encode(rec))) as { status?: number; body?: Uint8Array };
-          if (a.status !== 200 || !(a.body instanceof Uint8Array)) throw new Error(`${peer}: ${syncFramePath(app)}: ${String(a.status)}${a.body instanceof Uint8Array ? ` ${new TextDecoder().decode(a.body).slice(0, 200)}` : ""}`);
-          return a.body;
+        // The peer's overlay's sync read row (/<app>/syncFrame), asked by an ordinary HTTP request over a direct
+        // connection (2026-11-30): unsigned (an `anyone` read), its topic in X-Topics so the peer's host picks the
+        // instance by the topic routing a public submit uses (overlayTarget; David, plan-http-over-libp2p Q1).
+        request: async (h, peer, app, topic, frame) => {
+          const r = await p2pHost.fetch(h, peer, syncFramePath(app), {
+            method: "POST", headers: { "content-type": "application/cbor", "x-topics": topic }, body: frame, signal: AbortSignal.timeout(SYNC_REQUEST_MS),
+          });
+          const body = new Uint8Array(await r.arrayBuffer());
+          if (r.status !== 200) throw new Error(`${peer}: ${syncFramePath(app)}: ${r.status} ${new TextDecoder().decode(body).slice(0, 200)}`);
+          return body;
         },
         beats: (h, liveTopic) => p2pHost.live.live(h, liveTopic),
         self: (h) => p2pHost.peerId(h),
@@ -701,50 +708,34 @@ export class Router {
   }
 
   /**
-   * An inbound libp2p topic message or stream frame (#51). A topic message is the host's (SPEC 7/8:
-   * nothing of gossip is handed to the kernel): an overlay's `admit` announcement is fetched by the
-   * host unless held (sync.ts), anything else ignored. A frame on REQUEST_PROTOCOL is a request record
-   * (dag-cbor): the same CHECK / COMMIT path as HTTP, its answer frame the handler's answer (dag-cbor
-   * {status, type?, headers?, body}); the stream stays open until it comes. skein 0.9.0: a frame's
-   * answer carrying a signed transaction (`signedTxOf`) is held until this host's broadcast of it is
-   * taken by Arcade; refused by Arcade as invalid, it is answered `{ok: false, reason: "rejected",
-   * detail}` instead (`heldAnswer`).
+   * An inbound libp2p topic message (#51): the host's (SPEC 7/8: nothing of gossip is handed to the
+   * kernel): an overlay's `admit` announcement is fetched by the host unless held (sync.ts), anything
+   * else ignored. (A direct connection carries HTTP to `handler`, not here.)
    */
   async p2pInbound(handle: string, call: InboundCall): Promise<InboundAnswer> {
     let from = "";
     try { from = peerIdFromMultihash(Digest.decode(call.from)).toString(); } catch { /* not a peer ID: only this log line's name */ }
-    if (call.topic !== undefined) {
-      const app = this.loaded.get(handle)?.beacons.find((b) => b.topic === `${call.topic}-live`)?.app;
-      const txid = app && this.sync ? admitOf(call.topic, call.body) : undefined;
-      if (app && txid && from) {
-        this.sync!.admit(handle, app, call.topic, txid, from);
-        return { verdict: "ignore", reason: "an announcement: the host fetches it" };
-      }
-      return { verdict: "ignore", reason: "gossip is the host's: nothing of it goes to the instance" };
+    const app = call.topic === undefined ? undefined : this.loaded.get(handle)?.beacons.find((b) => b.topic === `${call.topic}-live`)?.app;
+    const txid = app && this.sync ? admitOf(call.topic!, call.body) : undefined;
+    if (app && txid && from) {
+      this.sync!.admit(handle, app, call.topic!, txid, from);
+      return { verdict: "ignore", reason: "an announcement: the host fetches it" };
     }
-    const frame = (a: Answer): InboundAnswer => ({ verdict: a.status < 400 ? "accept" : "ignore", body: dagCbor.encode({ status: a.status, ...(a.type ? { type: a.type } : {}), ...(a.headers ? { headers: a.headers } : {}), body: a.body }) });
-    if (call.protocol !== REQUEST_PROTOCOL) return frame({ status: 404, type: "application/json", body: jsonBytes({ status: "error", code: "ERR_NOT_FOUND", description: `this host serves ${REQUEST_PROTOCOL}` }) });
-    let r: RequestRecord;
-    try { r = dagCbor.decode(call.body) as RequestRecord; } catch { return frame({ status: 400, type: "application/json", body: jsonBytes({ status: "error", code: "ERR_BAD_REQUEST", description: "a frame is a dag-cbor request record" }) }); }
-    if (!r || typeof r !== "object" || r.kind !== "request" || !r.payload) return frame({ status: 400, type: "application/json", body: jsonBytes({ status: "error", code: "ERR_BAD_REQUEST", description: "a frame is a request record {kind: \"request\", payload, signature?}" }) });
-    let o: Outcome;
-    try { o = await this.carryIn(handle, { request: r, ...(call.base ? { base: call.base } : {}) }); } catch (e) { return frame({ status: 503, type: "application/json", body: jsonBytes({ status: "error", code: "ERR_UNAVAILABLE", description: (e as Error).message }) }); }
-    const a = httpOf(o);
-    if (o.kind === "refused" || process.env.SKEIN_LIBP2P_VERBOSE) this.say(handle, `libp2p: ${String(r.payload.method)} ${String(r.payload.path)} from ${from}: ${a.status}`);
-    const answer: Answer = { status: a.status, ...(a.headers["content-type"] ? { type: a.headers["content-type"] } : {}), body: await this.heldAnswer(handle, a.body) };
-    return frame(answer);
+    return { verdict: "ignore", reason: "gossip is the host's: nothing of it goes to the instance" };
   }
 
   /**
-   * skein 0.9.0 (rule 10): a stream frame's answer, as the requester gets it. One carrying a signed
-   * transaction (`signedTxOf`) is held until THIS host's broadcast of it is taken by Arcade, then answered as
-   * it is; refused by Arcade as invalid, it is answered `{ok: false, reason: "rejected", detail: <Arcade's
-   * reason>}`. One carrying none (a refusal: nothing broadcast) goes at once.
+   * skein 0.9.0 (rule 10): an answer, as the requester gets it — over the HTTP listener and a direct
+   * connection alike (2026-11-30: one handler; was a stream frame's only). One carrying a signed
+   * transaction (`signedTxOf`: a dag-cbor body whose `tx` is a transaction) is held until THIS host's
+   * broadcast of it is taken by Arcade, then answered as it is; refused by Arcade as invalid, it is answered
+   * `{ok: false, reason: "rejected", detail: <Arcade's reason>}`. One carrying none (a refusal: nothing
+   * broadcast) goes at once. `signal`: the requester's connection (gone: the body as it is, unread).
    */
-  async heldAnswer(handle: string, body: Uint8Array): Promise<Uint8Array> {
+  async heldAnswer(handle: string, body: Uint8Array, signal?: AbortSignal): Promise<Uint8Array> {
     const txid = signedTxOf(body);
     if (!txid) return body;
-    const t = await this.broadcastTaken(handle, txid);
+    const t = await this.broadcastTaken(handle, txid, signal);
     if ("gone" in t || t.taken) return body;
     this.say(handle, `${txid.slice(0, 8)}: refused by Arcade (${t.reason}): the held answer is a refusal`);
     return dagCbor.encode({ ok: false, reason: "rejected", detail: t.reason });
@@ -1685,22 +1676,47 @@ export class Router {
     return undefined;
   }
 
-  /** One request, whoever made it: a socket's, or an instance's own http. */
-  async dispatch(req: RouterRequest): Promise<RouterResponse> {
+  /**
+   * `target` on an interface (2026-11-30, the planner's ruling on plan-http-over-libp2p Q3): a request that
+   * arrived on a libp2p node (`on`) reaches only the instances that node carries — one it names that the node
+   * does not carry is `{notHere}`. No `on` (the HTTP listener, the host's own calls): `target` as it is.
+   */
+  private targetOn(url: URL, on?: NodeInterface): { handle: string; route: string; base: number } | { notHere: string } | undefined {
+    const t = this.target(url);
+    if (!t || !on) return t;
+    return on.handles().includes(t.handle) ? t : { notHere: t.handle };
+  }
+
+  /** The instance a node answers as by default (Q3): the one it carries, when it carries exactly one, enabled. */
+  private onlyOn(on?: NodeInterface): string | undefined {
+    const here = on?.handles() ?? [];
+    return here.length === 1 && this.o.db.get(here[0]!)?.status === "enabled" ? here[0] : undefined;
+  }
+
+  /**
+   * One request, whoever made it: a socket's (the HTTP listener's, or — `on` — a direct connection's on a
+   * libp2p node, 2026-11-30), or an instance's own http. The same routing for every interface; `on` only
+   * limits it to the instances the node carries and makes the one it carries the default (targetOn, onlyOn).
+   */
+  async dispatch(req: RouterRequest, on?: NodeInterface): Promise<RouterResponse> {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/.well-known/skein-host") {
       return json(200, { origin: this.origin(), domain: this.domain() });
     }
-    const t = this.target(url);
+    const named = this.targetOn(url, on);
+    if (named && "notHere" in named) return json(404, { status: "error", code: "ERR_NOT_FOUND", description: `no instance ${named.notHere} on this node` });
+    const t = named;
     // The router's own paths at its own hostname stay the router's when the root instance takes that label (ownLabelInstance).
     if (t && !/^\/@/.test(url.pathname) && this.ownLabelInstance(t.handle)) {
       if (req.method === "GET" && url.pathname === "/skeins") return await this.skeinsHeldBy(url.searchParams.get("key") ?? "");
       if (url.pathname === `${ARC_ROUTE}/callback`) return await this.arcRequest(req, url.pathname);
     }
     // #161: an overlay request routed by its topic goes to the token instance it names, at an instance's
-    // hostname too (one public name for the pages and the wallets' provider URL, 2026-10-28).
-    if (req.method === "POST" && (url.pathname === "/submit" || url.pathname === "/lookup") && (!t || t.route === url.pathname)) {
-      const o = this.overlayTarget(url.pathname, req);
+    // hostname too (one public name for the pages and the wallets' provider URL, 2026-10-28). 2026-11-30 (David,
+    // plan-http-over-libp2p Q1): a host's sync read `/<app>/syncFrame` with X-Topics, by the same rule.
+    const topical = url.pathname === "/submit" || url.pathname === "/lookup" || SYNC_FRAME.test(url.pathname);
+    if (req.method === "POST" && topical && (!t || t.route === url.pathname)) {
+      const o = this.overlayTarget(url.pathname, req, on);
       if ("problem" in o) return json(400, { status: "error", code: "ERR_BAD_REQUEST", description: o.problem });
       if (o.handle) {
         // An application host answers its instance's overlay door first (appRead), as at the instance's own paths.
@@ -1736,8 +1752,11 @@ export class Router {
     // SKEIN_ROOT_INSTANCE: a hostname that is no instance's serves the root instance (the standalone's one app at
     // localhost:<port>/) — every path but the router's own three above (.well-known/skein-host, /skeins, the ARC
     // callback); its handshake (/.well-known/auth) is the root instance's.
+    // Q3: a node that carries one instance answers as it, as that instance's own hostname would.
+    const only = this.onlyOn(on);
+    if (only) return await serve({ handle: only, route: path, base: 0 });
     const root = this.o.rootInstance;
-    if (root && this.o.db.get(root)?.status === "enabled") return await serve({ handle: root, route: path, base: 0 });
+    if (root && this.o.db.get(root)?.status === "enabled" && (!on || on.handles().includes(root))) return await serve({ handle: root, route: path, base: 0 });
     return json(404, { status: "error", code: "ERR_NOT_FOUND", description: "no instance here: an instance is at http://<handle>.localhost:<port>/ or /@<handle>/" });
   }
 
@@ -1756,10 +1775,15 @@ export class Router {
    * Every name that maps must map to the same instance (else a problem: 400); a name mapping to no
    * instance here beside one that does is a problem too. Nothing maps: no handle (the hostname's
    * instance, or the bare host, as before).
+   *
+   * 2026-11-30 (David, plan-http-over-libp2p Q1): also a host's sync read, POST `/<app>/syncFrame`, by
+   * its X-Topics, the same rule (the names the host holds for its instances; a topic the host was never
+   * told is not routed — the public submit's limit too). `on` (a request on a libp2p node): only the
+   * instances that node carries are candidates.
    */
-  overlayTarget(path: "/submit" | "/lookup", req: RouterRequest): { handle?: string } | { problem: string } {
+  overlayTarget(path: string, req: RouterRequest, on?: NodeInterface): { handle?: string } | { problem: string } {
     const names: string[] = [];
-    if (path === "/submit") {
+    if (path !== "/lookup") {
       const h = (req.headers["x-topics"] ?? "").trim();
       if (!h) return {};
       if (h.startsWith("[")) {
@@ -1775,8 +1799,9 @@ export class Router {
       const q = j.query as Record<string, unknown> | undefined;
       for (const t of [j.service, j.topic, q && typeof q === "object" ? q.topic : undefined]) if (typeof t === "string") names.push(t);
     }
-    const enabled = (h: string) => this.o.db.get(h)?.status === "enabled";
-    const rows = this.o.db.list("enabled");
+    const here = on ? new Set(on.handles()) : undefined;
+    const enabled = (h: string) => this.o.db.get(h)?.status === "enabled" && (!here || here.has(h));
+    const rows = this.o.db.list("enabled").filter((r) => !here || here.has(r.handle));
     const mapped: Array<string | undefined> = [];
     for (const name of names) {
       const id = /^(?:tm|ls)_color_(.+)$/.exec(name)?.[1];
@@ -1876,12 +1901,17 @@ export class Router {
     if (rec.auth && (!session || session.client !== rec.auth.identityKey)) return sessionGone();
     let a: HttpAnswer;
     try { a = httpOf(await this.carryIn(handle, { request: rec.record, ...(base ? { base } : {}) }, req.signal)); } catch (e) { return json(503, { status: "error", code: "ERR_UNAVAILABLE", description: (e as Error).message }); }
+    // Rule 10 on every interface (2026-11-30: one handler): an answer carrying a signed transaction waits on this host's broadcast of it.
+    a = { ...a, body: await this.heldAnswer(handle, a.body, req.signal) };
     if (rec.auth && session) a = await signReply(l.wallet, session, rec.auth.requestId, a);
     return a;
   }
 
-  /** The HTTP handler: CORS, then dispatch. */
-  handler(): (req: IncomingMessage, res: ServerResponse) => void {
+  /**
+   * The HTTP handler: CORS, then dispatch. The ONE handler for every interface (2026-11-30): the HTTP
+   * listener's (no `on`), and each libp2p node's on `/http/1.1` (`on`: the instances that node carries).
+   */
+  handler(on?: NodeInterface): (req: IncomingMessage, res: ServerResponse) => void {
     return (req, res) => {
       const cors: Record<string, string> = {
         "access-control-allow-origin": "*", "access-control-allow-headers": "*", "access-control-allow-methods": "*", "access-control-expose-headers": "*",
@@ -1890,7 +1920,9 @@ export class Router {
       // 0.5.0: an event stream is held open, not buffered.
       if (req.method === "GET" && /text\/event-stream/.test(req.headers.accept ?? "")) {
         const url = new URL(`http://${req.headers.host ?? `127.0.0.1:${this.port}`}${req.url ?? "/"}`);
-        const t = this.target(url);
+        const named = this.targetOn(url, on);
+        const only = named ? undefined : this.onlyOn(on);
+        const t = named && !("notHere" in named) ? named : only ? { handle: only, route: url.pathname, base: 0 } : undefined;
         if (t && eventsPath(t.route)) { void this.eventStream(t.handle, t.route, url, req, res, cors); return; }
       }
       // 0.3.2: the client's connection closing before the answer is written (the response's `close`
@@ -1901,7 +1933,7 @@ export class Router {
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
         const url = `http://${req.headers.host ?? `127.0.0.1:${this.port}`}${req.url ?? "/"}`;
-        this.dispatch({ method: req.method ?? "GET", url, headers: headerMap(req.headers), body: new Uint8Array(Buffer.concat(chunks)), signal: gone.signal })
+        this.dispatch({ method: req.method ?? "GET", url, headers: headerMap(req.headers), body: new Uint8Array(Buffer.concat(chunks)), signal: gone.signal }, on)
           .then((r) => {
             if (!r.stream) { res.writeHead(r.status, { ...cors, ...r.headers, "content-length": String(r.body.length) }); res.end(r.body); return; }
             // A response held open (an appRead's event stream): written as it comes, until either side ends it.
@@ -1986,6 +2018,10 @@ export const STATUS_ROLE = "chain.status";
 export const syncPath = (app: string): string => `/${app}/sync`;
 /** An overlay app's sync read row: one sync frame in the body, its answer frame the answer (build C: `/overlay/syncFrame`). */
 export const syncFramePath = (app: string): string => `/${app}/syncFrame`;
+/** A sync read's path, any app's (`/<app>/syncFrame`): routed by X-Topics at the bare host as a public submit is. */
+const SYNC_FRAME = /^\/[^/@][^/]*\/syncFrame$/;
+/** How long the host waits for a peer's answer to one sync request (as the stream request's 15 s before 2026-11-30). */
+export const SYNC_REQUEST_MS = 15_000;
 
 const proofKey = (p: Record<string, unknown>): string => `${String(p.txid ?? "")} ${p.path instanceof Uint8Array ? Buffer.from(p.path).toString("hex").slice(0, 64) : ""}`;
 const jsonBytes = (v: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(v));

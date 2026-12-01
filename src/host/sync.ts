@@ -10,10 +10,9 @@
 //                   unless the instance holds the txid (the engine's `holds`
 //                   read, by kernel call) or a fetch of it is under way, the
 //                   host asks that peer `{kind: "tx", topic, txid}` and
-//                   submits the BEEF by the one submit path: the overlay's
-//                   submit message in `<app>/submit`, signed as the instance
-//                   itself, naming the ONE topic it was fetched for (skein
-//                   0.6.1, D10; 0.6.0 D4 the one topic). Per (handle,
+//                   hands the BEEF to the overlay's sync row `/<app>/sync`
+//                   (SPEC 7/8: plain BEEF, content-proven, no signature, no
+//                   topics; router.ts submitBeef). Per (handle,
 //                   txid) it keeps the SET of peers whose admit named it:
 //                   fetch from one; on a failure (no answer, no `beef`, the
 //                   delivery not taken) the next; the set exhausted, it stops
@@ -21,15 +20,14 @@
 //                   try, from that peer). A delivery taken (accepted, refused
 //                   by the overlay as judged already — F1, 409 ERR_JUDGED — or
 //                   the transaction now held) drops the entry. Nothing logged in
-//                   the instance but the submit message.
+//                   the instance but the sync delivery.
 //   the beat        a beat newly kept from another peer on `<topic>-live`
 //                   starts a reconcile from it — at most one per (handle,
 //                   topic, peer) at a time, and a new one only when that
 //                   peer's LATEST beat body differs from the one that started
 //                   (or, at its end, was the latest for) the last one.
 //   mined history   the reconcile's first half: when its tip anchor is not
-//                   ours, the locator on the direct stream
-//                   /skein/overlay/sync/1.0.0 (our anchors at tip, tip-1,
+//                   ours, the locator (our anchors at tip, tip-1,
 //                   tip-2, tip-4 … genesis; the peer answers the highest height
 //                   where it agrees, its genesis and its tip), then the
 //                   peer's admitted lists above the agreed height, by ranges
@@ -57,13 +55,17 @@
 //   a start         `reconnect`: the peers a topic's beats came from (host.db,
 //                   router.ts) asked at once — the locator and the tail —
 //                   without waiting for a beat.
-//   answering       not the host's (#154): the engine answers the stream
-//                   through the front door, on the libp2p row an app declares.
+//   answering       not the host's (#154): the engine's read row
+//                   `/<app>/syncFrame` answers, through the router's one
+//                   HTTP handler.
 //   our own reads   the locator, "what we lack" and "do we hold it" read our
 //                   own overlay's state by a kernel call of its engine (fn
 //                   `anchors`, `admitted`, `holds`; router.ts `overlayRead`).
 //
-// The wire, one dag-cbor frame each way:
+// The wire (2026-11-30): an ordinary HTTP request over a direct connection between nodes (libp2p
+// `/http/1.1`, P2PHost.fetch): `POST /<app>/syncFrame`, content-type application/cbor, `X-Topics: <topic>`
+// (the answering host picks the instance by it, as for a public submit), unsigned; the body one dag-cbor
+// frame, the 200 answer's body one dag-cbor frame:
 //
 //   {kind: "locator", topic, locator: [{height, anchor: bytes(32)}]}
 //       → {kind: "locator", topic, genesisHeight?, agreedHeight?, tipHeight?}
@@ -116,10 +118,11 @@ export interface SyncOptions {
   /** The chain state's header at `height`: its hash and merkle root (display hex). */
   header(handle: string, height: number): Promise<{ hash: string; root: string } | undefined>;
   /**
-   * One sync frame to `peer`'s overlay `app` (SPEC 7 [P]: the sync protocol's read is a read row,
-   * `/<app>/syncFrame`, asked over the one request protocol): its answer frame.
+   * One sync frame to `peer`'s overlay `app` for `topic` (SPEC 7 [P]: the sync protocol's read is a read
+   * row, `/<app>/syncFrame`; 2026-11-30: asked by an ordinary HTTP request over a direct connection, the
+   * topic naming the peer's instance): its answer frame.
    */
-  request(handle: string, peer: string, app: string, frame: Uint8Array): Promise<Uint8Array>;
+  request(handle: string, peer: string, app: string, topic: string, frame: Uint8Array): Promise<Uint8Array>;
   /** The live beats on a liveness topic at `handle` (the liveness tool's: the latest per sender). */
   beats(handle: string, liveTopic: string): LiveBeat[];
   /** Our own beacon's body on a liveness topic (what our overlay declared last), if any. */
@@ -306,7 +309,7 @@ export class OverlaySync {
   private async ask(handle: string, peer: string, req: Record<string, unknown>): Promise<Record<string, unknown>> {
     const app = this.o.overlayOf(handle, `${String(req.topic)}${LIVE}`);
     if (!app) throw new Error(`${String(req.topic)}: no overlay beats on it here`);
-    const a = dagCbor.decode(await this.o.request(handle, peer, app, dagCbor.encode(req))) as Record<string, unknown>;
+    const a = dagCbor.decode(await this.o.request(handle, peer, app, String(req.topic), dagCbor.encode(req))) as Record<string, unknown>;
     if (a.kind === "error") throw new Error(`${peer}: ${String(a.message)}`);
     if (a.kind !== req.kind) throw new Error(`${peer}: answered ${String(a.kind)} to ${String(req.kind)}`);
     return a;

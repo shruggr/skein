@@ -1,11 +1,12 @@
 // The router's libp2p host (#51, p2p.ts) on its own, no kernel: the peer key
 // and its peer ID both ways, the host-wide settings, and two nodes on
 // loopback — a topic message judged by the validator (the front-door call is
-// a stand-in here), a stream round trip (a request: one frame and its answer),
-// and a frame on /skein/request/1.0.0, which every node serves; a node declared again
-// following its instance's config (#72: the routes an install adds and removes).
+// a stand-in here), and real HTTP over a direct connection on /http/1.1 (2026-11-30:
+// every node serves its `serve` handler for the instances it carries; `fetch` asks a
+// peer); a node declared again following its instance's config.
 
 import { test } from "node:test";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -14,7 +15,7 @@ import { PrivateKey, ProtoWallet, WalletWireProcessor, WalletWireTransceiver } f
 import { CID } from "multiformats/cid";
 import { INSTANCE_PROTOCOL, Signer } from "./signer.ts";
 import { MESSAGE_KEY_ID, MESSAGE_PROTOCOL as SIGN_PROTOCOL } from "../client/raw.ts";
-import { anyPort, bootstrapDials, OVERLAY_BOOTSTRAP, overlayBootstrap, beaconBeat, beaconFrame, DEFAULT_LISTEN, DEFAULT_PORT, dhtClientMode, foldSubscriptions, upnpTold, hostP2PConfig, type DhtMode, keyOfPeerId, libp2pConfig, REQUEST_PROTOCOL as MESSAGE_PROTOCOL, P2PHost, peerIdOf, subscribedTopics, subscriptionEvent, topicCid, type InboundAnswer, type InboundCall } from "./p2p.ts";
+import { anyPort, bootstrapDials, OVERLAY_BOOTSTRAP, overlayBootstrap, beaconBeat, beaconFrame, DEFAULT_LISTEN, DEFAULT_PORT, dhtClientMode, foldSubscriptions, upnpTold, hostP2PConfig, type DhtMode, keyOfPeerId, libp2pConfig, HTTP_PROTOCOL, P2PHost, type NodeInterface, peerIdOf, subscribedTopics, subscriptionEvent, topicCid, type InboundAnswer, type InboundCall } from "./p2p.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(f: () => T | undefined | false, what: string, ms = 15_000): Promise<T> {
@@ -86,26 +87,33 @@ test("p2p: host-wide settings from the environment, else host.env", async (t) =>
   assert.equal((await topicCid("hello")).toString(), CID.parse("bafkreibm6jg3ux5qumhcn2b3flc3tyu6dmlb4xa7u5bf44yegnrjhc4yeq").toString());
 });
 
-test("p2p: two nodes — a topic message through the validator, a stream round trip (a request and its answer), a frame on /skein/request/1.0.0 needing no declaration", async (t) => {
+test("p2p: two nodes — a topic message through the validator; real HTTP over a direct connection on /http/1.1 (the node's handler, for the instances it carries; the query and body kept; keep-alive)", async (t) => {
   const master = PrivateKey.fromHex("44".repeat(32));
   const o = new Signer(master);
   const calls: Array<{ handle: string; call: InboundCall }> = [];
   const inbound = async (handle: string, call: InboundCall): Promise<InboundAnswer> => {
     calls.push({ handle, call });
-    if (call.protocol === "/skein/echo/1") return { verdict: "accept", body: new TextEncoder().encode(`echo: ${new TextDecoder().decode(call.body)}`) };
-    if (call.protocol === MESSAGE_PROTOCOL) return { verdict: "accept", body: new TextEncoder().encode("taken"), close: true };
     return { verdict: new TextDecoder().decode(call.body).startsWith("bad") ? "reject" : "accept" };
+  };
+  // The node's HTTP handler (the router's, in the host): here an echo of what arrived and which instances the node carries.
+  const serve = (on: NodeInterface) => (req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      res.writeHead(req.url?.startsWith("/missing") ? 404 : 200, { "content-type": "application/json", "x-bsv-thing": "kept" });
+      res.end(JSON.stringify({ method: req.method, url: req.url, host: req.headers.host, topics: req.headers["x-topics"] ?? null, body: Buffer.concat(chunks).toString("utf8"), on: on.handles() }));
+    });
   };
   const mk = (bootstrap: string[] = []) => new P2PHost({
     host: { listen: ["/ip4/127.0.0.1/tcp/0"], bootstrap, dht: "off", relays: [], mdns: false },
-    keyOf: (h) => o.peerKey(h), inbound, discoveryMs: 300,
+    keyOf: (h) => o.peerKey(h), inbound, serve, discoveryMs: 300,
   });
   const a = mk();
   t.after(() => a.stop());
-  await a.declare("alpha", { topics: ["demo"], protocols: [] });
+  await a.declare("alpha", { topics: ["demo"] });
   const b = mk(a.addrs("alpha"));
   t.after(() => b.stop());
-  await b.declare("beta", { topics: ["demo"], protocols: ["/skein/echo/1"] });
+  await b.declare("beta", { topics: ["demo"] });
   assert.equal(a.peerId("alpha"), a.node("alpha")!.peerId.toString(), "the node runs as the derived peer ID");
 
   // Gossip: beta finds alpha by bootstrap; alpha's topic mesh then includes beta.
@@ -121,23 +129,30 @@ test("p2p: two nodes — a topic message through the validator, a stream round t
   assert.equal(new TextDecoder().decode(got.call.body), "hello");
   assert.ok(got.call.signature && got.call.signature.length > 60, "the GossipSub signature");
 
-  // A stream: one frame written, the echo's answer read back (a request).
-  const answer = await a.request("alpha", b.peerId("beta"), "/skein/echo/1", new TextEncoder().encode("ping"));
-  assert.equal(new TextDecoder().decode(answer), "echo: ping");
-  const s = calls.find((c) => c.call.protocol === "/skein/echo/1");
-  assert.equal(keyOfPeerId(s!.call.from), o.peerKey("alpha").toPublicKey().toString(), "a stream frame's from: the remote peer");
-  await assert.rejects(a.request("alpha", b.peerId("beta"), "/x", new Uint8Array([1])));
+  // HTTP over a direct connection: every node serves /http/1.1 (no skein label of its own any more).
+  assert.ok(b.handledProtocols("beta").includes(HTTP_PROTOCOL), "beta's node serves /http/1.1");
+  assert.ok(!b.handledProtocols("beta").some((p) => p.startsWith("/skein/request") || p.startsWith("/skein/message")), "no skein request label");
+  const r = await a.fetch("alpha", b.peerId("beta"), "/@beta/x/y?q=1&r=two", { method: "POST", headers: { "content-type": "text/plain", "x-topics": "tm_a" }, body: "ping" });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("x-bsv-thing"), "kept", "the handler's headers come back");
+  const got1 = await r.json() as { method: string; url: string; host: string; topics: string; body: string; on: string[] };
+  assert.deepEqual({ ...got1, host: undefined }, { method: "POST", url: "/@beta/x/y?q=1&r=two", host: undefined, topics: "tm_a", body: "ping", on: ["beta"] }, "the request as sent, its query kept; the node's instances");
+  assert.ok(got1.host && !got1.host.includes("."), `the host name a peer ID states names no instance (${got1.host})`);
+  // A second request on the same client (keep-alive), a full URL whose host the request states, a 404 from the handler.
+  const r2 = await a.fetch("alpha", b.peerId("beta"), "http://beta.example/missing");
+  assert.equal(r2.status, 404);
+  assert.equal((await r2.json() as { host: string }).host, "beta.example", "a whole URL: its host is the request's");
+  // A peer by multiaddr.
+  const r3 = await a.fetch("alpha", b.addrs("beta")[0]!, "/z");
+  assert.equal((await r3.json() as { url: string }).url, "/z");
+  await assert.rejects(a.fetch("nobody", b.peerId("beta"), "/z"), /no libp2p node/);
   await assert.rejects(a.publish("nobody", "demo", new Uint8Array()), /no libp2p node/);
-
-  // Every node serves MESSAGE_PROTOCOL (#70): a frame there goes to the front door with no protocol declared.
-  await a.request("alpha", b.peerId("beta"), MESSAGE_PROTOCOL, new TextEncoder().encode("a package"));
-  await until(() => calls.find((c) => c.call.protocol === MESSAGE_PROTOCOL), "beta's front door gets the message frame");
 });
 
 test("p2p: subscriptions (SPEC 7) — the topics the apps subscribe ({topic} only: membership); keyed by (app, topic), folded in order; the node's config from them", () => {
   assert.equal(libp2pConfig([]), undefined, "nothing: no node");
-  assert.deepEqual(libp2pConfig(["tm_ab"]), { topics: ["tm_ab"], protocols: [] }, "a subscribed topic starts one");
-  assert.deepEqual(libp2pConfig([], true), { topics: [], protocols: [] }, "a beacon or liveness needs the node, adds no topic");
+  assert.deepEqual(libp2pConfig(["tm_ab"]), { topics: ["tm_ab"] }, "a subscribed topic starts one");
+  assert.deepEqual(libp2pConfig([], true), { topics: [] }, "a beacon or liveness needs the node, adds no topic");
   const sub = (app: string, topic: string) => ({ event: "subscribe" as const, sub: { app, topic } });
   const unsub = (app: string, topic: string) => ({ event: "unsubscribe" as const, app, topic });
   const subs = foldSubscriptions([sub("overlay", "tm_ab"), sub("overlay", "tm_cd"), sub("other", "tm_ab"), sub("overlay", "tm_ab"), unsub("overlay", "tm_cd"), unsub("other", "tm_zz")]);
@@ -151,39 +166,36 @@ test("p2p: subscriptions (SPEC 7) — the topics the apps subscribe ({topic} onl
   assert.ok("refused" in subscriptionEvent({ kind: "event", event: "made-up", app: "overlay" }), "another event: not the node's");
 });
 
-test("p2p: a node declared again follows its config — subscribed, unsubscribed, handled, unhandled, stopped — with no restart", async (t) => {
+test("p2p: a node declared again follows its config — subscribed, unsubscribed, stopped — with no restart", async (t) => {
   const o = new Signer(PrivateKey.fromHex("45".repeat(32)));
   const calls: InboundCall[] = [];
   const mk = (bootstrap: string[] = []) => new P2PHost({
     host: { listen: ["/ip4/127.0.0.1/tcp/0"], bootstrap, dht: "off", relays: [], mdns: false },
-    keyOf: (h) => o.peerKey(h), inbound: async (_h, call) => { calls.push(call); return { verdict: "accept", ...(call.protocol ? { body: new Uint8Array([1]), close: true } : {}) }; }, discoveryMs: 300,
+    keyOf: (h) => o.peerKey(h), inbound: async (_h, call) => { calls.push(call); return { verdict: "accept" }; }, discoveryMs: 300,
   });
   const a = mk();
   t.after(() => a.stop());
-  await a.declare("alpha", { topics: ["one"], protocols: [] });
+  await a.declare("alpha", { topics: ["one"] });
   const b = mk(a.addrs("alpha"));
   t.after(() => b.stop());
-  await b.declare("beta", { topics: ["one"], protocols: [] });
+  await b.declare("beta", { topics: ["one"] });
   const subs = (h: P2PHost, x: string, topic: string) => (h.node(x)!.services as { pubsub: { getSubscribers(t: string): unknown[] } }).pubsub.getSubscribers(topic).length;
   await until(() => subs(a, "alpha", "one") > 0, "alpha sees beta on one");
   const node = b.node("beta");
 
-  // Declared again: `two` subscribed and a protocol handled, on the same node.
-  await b.declare("beta", { topics: ["one", "two"], protocols: ["/p/1"] });
+  // Declared again: `two` subscribed, on the same node.
+  await b.declare("beta", { topics: ["one", "two"] });
   assert.equal(b.node("beta"), node, "the same node: no restart");
-  assert.deepEqual(b.served("beta"), { topics: ["one", "two"], protocols: ["/p/1"] });
+  assert.deepEqual(b.served("beta"), { topics: ["one", "two"] });
   await until(() => subs(a, "alpha", "two") > 0, "alpha sees beta on two");
   await sleep(1200); // a heartbeat: beta in alpha's mesh for two
   await a.publish("alpha", "two", new TextEncoder().encode("on two"));
   await until(() => calls.find((c) => c.topic === "two"), "beta's validator is called on two");
-  await a.request("alpha", b.peerId("beta"), "/p/1", new TextEncoder().encode("frame"));
-  await until(() => calls.find((c) => c.protocol === "/p/1"), "beta serves /p/1");
 
-  // Declared again without them: unsubscribed, unhandled.
-  await b.declare("beta", { topics: ["one"], protocols: [] });
-  assert.deepEqual(b.served("beta"), { topics: ["one"], protocols: [] });
+  // Declared again without it: unsubscribed.
+  await b.declare("beta", { topics: ["one"] });
+  assert.deepEqual(b.served("beta"), { topics: ["one"] });
   await until(() => subs(a, "alpha", "two") === 0, "alpha sees beta leave two");
-  await assert.rejects(a.request("alpha", b.peerId("beta"), "/p/1", new Uint8Array([1])), "/p/1 is no longer served");
 
   // No config: the node stops.
   await b.declare("beta", undefined);
@@ -219,7 +231,7 @@ test("p2p: beacons publish on the timer only (the settled sync design, David 202
     sign, identity: async (h) => Uint8Array.from(Buffer.from(o.identity(h), "hex")),
   });
   t.after(() => a.stop());
-  await a.declare("alpha", { topics: [], protocols: [] });
+  await a.declare("alpha", { topics: [] });
   const sent: string[] = [];
   a.publish = async (_h: string, _t: string, frame: Uint8Array) => {
     const b = beaconBeat("tm_x-live", frame);

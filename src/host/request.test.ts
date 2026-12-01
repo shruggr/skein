@@ -8,7 +8,8 @@
 //   - a host-signed root request installing an app's rows and granting a role, the result returned;
 //   - a read row: CHECK only, nothing written;
 //   - a handler that awaits a fact: the client held until the `answered` notice;
-//   - a request over /skein/request/1.0.0 between two hosts (signed, content-proven, a read);
+//   - HTTP over a direct connection between two hosts (libp2p /http/1.1: BRC-104 by the stock AuthFetch,
+//     content-proven, refused, a read) — the same requests, the same answers;
 //   - K2-3: the host names the base — the hostname form and /@a/… reach the same row.
 
 import { test } from "node:test";
@@ -21,7 +22,7 @@ import { requestPayload } from "../client/raw.ts";
 import { prefixedFetch } from "../session-base.ts";
 import { ephemeralWallet } from "../wallet.ts";
 import { DoorAnswered } from "./door-answer.ts";
-import { peerIdOf, REQUEST_PROTOCOL } from "./p2p.ts";
+import { peerHost } from "./p2p.ts";
 import { bodyOf, imageTree, NEXT_APP, testHost } from "./testhost.ts";
 
 const ROOT_ROWS = [
@@ -168,33 +169,41 @@ test("a handler that awaits a fact: COMMIT is `waiting`, the client held; anothe
   assert.deepEqual(dagCbor.decode(new Uint8Array(await r.arrayBuffer())), { woke: "next/ping" }, "the answer from the woken thread, signed on the session");
 });
 
-test("/skein/request/1.0.0 between two hosts: a frame is a request record (signed, content-proven, a read), the answer frame the handler's answer", { timeout: 120_000 }, async (t) => {
-  const { h: h1, id: aId } = await hostWithApp(t, { libp2p: true });
+test("HTTP over a direct connection between two hosts (libp2p /http/1.1): a BRC-104 request by the stock AuthFetch (the handshake over the connection), content-proven, refused, a read — the node of one instance answering as it", { timeout: 120_000 }, async (t) => {
+  const { h: h1 } = await hostWithApp(t, { libp2p: true });
   const h2 = await testHost(t, { libp2p: true });
   await h2.instance("b");
   await h2.router.start();
   // The nodes (no app here declares membership: the test starts them).
-  await h1.router.p2p!.declare("a", { topics: [], protocols: [] });
-  await h2.router.p2p!.declare("b", { topics: [], protocols: [] });
-  await h2.router.p2p!.connect("b", h1.router.p2p!.peerId("a"), h1.router.p2p!.addrs("a"));
-  const ask = async (record: unknown) => dagCbor.decode((await h2.router.p2p!.call("b", h1.router.p2p!.peerId("a"), REQUEST_PROTOCOL, dagCbor.encode(record))).body) as { status: number; body: Uint8Array };
+  await h1.router.p2p!.declare("a", { topics: [] });
+  await h2.router.p2p!.declare("b", { topics: [] });
+  const peerA = h1.router.p2p!.peerId("a");
+  await h2.router.p2p!.connect("b", peerA, h1.router.p2p!.addrs("a"));
+  const ask = (path: string, init: Parameters<NonNullable<typeof h2.router.p2p>["fetch"]>[3] = {}) => h2.router.p2p!.fetch("b", peerA, path, init);
   const n0 = await h1.entries("a");
-  // Signed by b's key (Router.signRequest) to a: the kernel verifies the `signed` scheme; the caller is b.
-  const signed = await h2.router.signRequest("b", { recipient: aId, payload: requestPayload("POST", "/next/user", { from: "b" }) });
-  const a1 = await ask(signed);
+  // Signed with BRC-104 by the stock AuthFetch, its fetch the direct connection: the handshake at the node's /.well-known/auth (a's: the node carries a alone), the reply signed and verified.
+  const key = PrivateKey.fromRandom();
+  let handshakes = 0;
+  const viaPeer = (u: string | URL | Request, i?: RequestInit) => { if (String(u instanceof Request ? u.url : u).endsWith("/.well-known/auth")) handshakes++; return ask(String(u instanceof Request ? u.url : u), i as never) as unknown as Promise<Response>; };
+  const af = new AuthFetch(ephemeralWallet(key), undefined, undefined, undefined, {}, viaPeer as typeof fetch);
+  const a1 = await af.fetch(`http://${peerHost(peerA)}/next/user`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ from: "b" }) });
   assert.equal(a1.status, 200);
-  assert.equal(Buffer.from((dagCbor.decode(a1.body) as { caller: Uint8Array }).caller).toString("hex"), (await h2.router.hydrate("b")).identity);
-  // Content-proven, and refused.
-  assert.equal((await ask({ kind: "request", payload: requestPayload("POST", "/next/proven", new Uint8Array([1])) })).status, 200);
-  assert.equal((await ask({ kind: "request", payload: requestPayload("POST", "/next/refused", new Uint8Array([1])) })).status, 418);
-  // A read.
-  const rd = await ask({ kind: "request", payload: requestPayload("GET", "/next/read/x") });
-  assert.deepEqual([rd.status, dagCbor.decode(rd.body)], [200, { read: "/next/read/x" }]);
+  const v = dagCbor.decode(new Uint8Array(await a1.arrayBuffer())) as { path: string; caller: Uint8Array };
+  assert.equal(Buffer.from(v.caller).toString("hex"), key.toPublicKey().toString(), "the caller: the BRC-104 sender, verified by the kernel (not the connection's peer)");
+  assert.equal(v.path, "/next/user");
+  assert.equal(handshakes, 1, "one handshake, over the direct connection");
+  assert.equal(h1.router.sessions.size("a"), 1, "the session in host memory, as over the HTTP listener");
+  // Content-proven, and refused (the check's own status and code).
+  assert.equal((await ask("/next/proven", { method: "POST", body: new Uint8Array([1]) })).status, 200);
+  const refused = await ask("/next/refused", { method: "POST", body: new Uint8Array([1]) });
+  assert.deepEqual([refused.status, await refused.json()], [418, { status: "error", code: "ERR_NO", description: "no" }]);
+  // A read, by /@a as at the HTTP listener.
+  const rd = await ask("/@a/next/read/x");
+  assert.deepEqual([rd.status, dagCbor.decode(new Uint8Array(await rd.arrayBuffer()))], [200, { read: "/next/read/x" }]);
   assert.equal(await h1.entries("a"), n0 + 2, "the signed and the proven requests: an entry each; the refusal and the read none");
-  assert.equal(peerIdOf(PrivateKey.fromRandom()).toString().length > 0, true);
 });
 
-test("STATUS 4 Q1: an instance the host gives a node (host.db libp2p `on`) though its apps declare no topic — reached on /skein/request/1.0.0 with no hand-made declare", { timeout: 120_000 }, async (t) => {
+test("STATUS 4 Q1: an instance the host gives a node (host.db libp2p `on`) though its apps declare no topic — reached over a direct connection with no hand-made declare", { timeout: 120_000 }, async (t) => {
   const h1 = await testHost(t, { libp2p: true });
   const img = await imageTree(join(h1.home, "img"), { apps: [NEXT_APP], appRoutes: ROOT_ROWS });
   await h1.instance("a", img);
@@ -204,8 +213,8 @@ test("STATUS 4 Q1: an instance the host gives a node (host.db libp2p `on`) thoug
   await h2.instance("b");
   h2.db.add("b", { libp2p: "on" });
   await h2.router.start();
-  assert.deepEqual(h1.router.p2p!.served("a"), { topics: [], protocols: [] }, "a node at load, no topic");
+  assert.deepEqual(h1.router.p2p!.served("a"), { topics: [] }, "a node at load, no topic");
   await h2.router.p2p!.connect("b", h1.router.p2p!.peerId("a"), h1.router.p2p!.addrs("a"));
-  const rd = dagCbor.decode((await h2.router.p2p!.call("b", h1.router.p2p!.peerId("a"), REQUEST_PROTOCOL, dagCbor.encode({ kind: "request", payload: requestPayload("GET", "/next/read/x") }))).body) as { status: number; body: Uint8Array };
-  assert.deepEqual([rd.status, dagCbor.decode(rd.body)], [200, { read: "/next/read/x" }], "a read answered over the request protocol");
+  const rd = await h2.router.p2p!.fetch("b", h1.router.p2p!.peerId("a"), "/next/read/x");
+  assert.deepEqual([rd.status, dagCbor.decode(new Uint8Array(await rd.arrayBuffer()))], [200, { read: "/next/read/x" }], "a read answered over the direct connection");
 });
