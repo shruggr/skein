@@ -15,7 +15,8 @@
     "web:typecheck": "echo 'web/kernel: not in the first cut (skein next): it boots by code genesis and the mail program (build H1 B1); not typechecked'",
     "build": "tsc -p tsconfig.build.json",
     "build:kernel": "cd kernel-zig && zig build web",
-    "prepack": "npm run build && npm run build:kernel"
+    "prepack": "npm run build && npm run build:kernel",
+    "prepare": "patch-package"
   },
   "license": "MIT",
   "publishConfig": {
@@ -37,6 +38,7 @@
     "@libp2p/gossipsub": "17.1.2",
     "@libp2p/http": "2.0.6",
     "@libp2p/http-server": "2.0.4",
+    "@libp2p/http-utils": "2.0.6",
     "@libp2p/identify": "4.1.14",
     "@libp2p/kad-dht": "16.4.5",
     "@libp2p/logger": "6.2.16",
@@ -57,6 +59,7 @@
     "@types/node": "^26.6.2",
     "buffer": "^6.0.3",
     "esbuild": "^0.28.2",
+    "patch-package": "8.0.1",
     "typescript": "^7.0.2"
   },
   "files": [
