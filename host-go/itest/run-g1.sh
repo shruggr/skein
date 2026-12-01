@@ -7,4 +7,4 @@ cd "$REPO"
 host-go/scripts/build.sh
 (cd host-go && mise exec -- go build -o bin/gohost ./itest/gohost)
 node --experimental-strip-types --no-warnings --import ./host-go/fixtures/pin-random.ts host-go/itest/drive-g1.ts
-(cd host-go && G1_GOCLIENT=1 mise exec -- go test -count=1 -v ./itest/goclient/...)
+(cd host-go && mise exec -- go test -count=1 -v ./itest/goclient/...)
