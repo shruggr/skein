@@ -264,7 +264,7 @@ func TestRunner(t *testing.T) {
 			defer wg2.Done()
 			_, _ = r2.Do(func(*Instance) ([]byte, error) { seq = append(seq, k); return nil, nil })
 		}()
-		for r2.queued() != k+1 {
+		for r2.Pending() != k+2 { // the gated job running, k+1 queued
 			runtime.Gosched()
 		}
 	}

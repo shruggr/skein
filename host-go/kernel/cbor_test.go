@@ -164,10 +164,3 @@ func cborHeadBytes(major byte, n uint64) []byte {
 	}
 	return binary.BigEndian.AppendUint64([]byte{major<<5 | 27}, n)
 }
-
-// The worker's own replies (wasm-worker.ts), as @ipld/dag-cbor encodes them.
-var okNull = []byte{0xa1, 0x62, 'o', 'k', 0xf6}
-
-func errorReply(msg string) []byte {
-	return append([]byte{0xa1, 0x65, 'e', 'r', 'r', 'o', 'r'}, cborText(msg)...)
-}

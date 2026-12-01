@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -235,7 +236,7 @@ type callTime struct {
 }
 
 type machine struct {
-	inst *Instance
+	r    *Runner
 	set  *memSet
 	mode string
 }
@@ -269,7 +270,26 @@ func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
 		}
 	}
 	var tr *transcript
-	o := EngineOptions{}
+	// The state pointer at a start's reply (before the drain the runner does after it, as the worker
+	// does): taken on the runner's goroutine when skein_start returns (the export's trace record).
+	var setsMu sync.Mutex
+	setByM := map[int]*memSet{}
+	startState := map[int][]byte{}
+	o := EngineOptions{Trace: func(ev TraceEvent) {
+		if ev.Ns == "export" && ev.Fn == "skein_start" {
+			setsMu.Lock()
+			if s := setByM[ev.M]; s != nil {
+				startState[ev.M] = append([]byte(nil), s.ptrs["state"]...)
+				if s.ptrs["state"] == nil {
+					startState[ev.M] = nil
+				}
+			}
+			setsMu.Unlock()
+		}
+		if tr != nil {
+			tr.take(ev)
+		}
+	}}
 	if trace {
 		l, err := openLp(filepath.Join(dir, "calls.bin"))
 		if err != nil {
@@ -277,7 +297,6 @@ func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
 		}
 		defer l.f.Close()
 		tr = &transcript{l: l}
-		o.Trace = tr.take
 	}
 	e, err := NewEngine(wasm, o)
 	if err != nil {
@@ -327,9 +346,11 @@ func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
 	machines := map[int]*machine{}
 	defer func() {
 		for _, mc := range machines {
-			mc.inst.Close()
+			_ = mc.r.Stop()
 		}
 	}()
+	// barrier: a job behind everything the runner has (a start's drain included).
+	barrier := func(r *Runner) { _, _ = r.Do(func(*Instance) ([]byte, error) { return nil, nil }) }
 	hooks := func(m int) Hooks {
 		return Hooks{
 			Wallet: func(req []byte) ([]byte, error) {
@@ -386,20 +407,25 @@ func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
 				fail("%s: set %s differs from its before.bundle: %s", at, name, firstDiff(s.content(), want))
 				continue
 			}
-			var inst *Instance
+			setsMu.Lock()
+			setByM[m] = s
+			setsMu.Unlock()
+			var run *Runner
 			if r["mode"] == "chain" {
-				inst, err = e.OpenChain(s, r["network"].(string), hooks(m))
+				run, err = e.RunChain(s, r["network"].(string), hooks(m))
 			} else {
-				inst, err = e.Open(s, hooks(m))
+				run, err = e.Run(s, hooks(m))
 			}
 			if err != nil {
 				fail("%s: open: %v", at, err)
 				continue
 			}
-			if inst.m != m {
-				fail("%s: the engine numbered this machine %d", at, inst.m)
+			got := 0
+			_, _ = run.Do(func(i *Instance) ([]byte, error) { got = i.m; return nil, nil })
+			if got != m {
+				fail("%s: the engine numbered this machine %d", at, got)
 			}
-			machines[m] = &machine{inst: inst, set: s, mode: r["mode"].(string)}
+			machines[m] = &machine{r: run, set: s, mode: r["mode"].(string)}
 		case "call":
 			mc := machines[m]
 			frame := r["frame"].([]byte)
@@ -408,39 +434,36 @@ func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
 				t.Fatal(err)
 			}
 			op, _ := fv.(map[string]any)["op"].(string)
-			t0 := time.Now()
-			var reply []byte
-			var cerr error
-			drain := false
-			switch op {
-			case "start":
-				reply, cerr = mc.inst.Start()
-				drain = true
-			case "drain":
-				reply, cerr = mc.inst.Drain()
-			case "idle", "stop":
-				reply = okNull
-			case "chain-import":
+			if op == "chain-import" {
 				fail("%s: chain-import is not replayed (no case has one)", at)
 				continue
-			default:
-				reply, cerr = mc.inst.Call(frame)
 			}
-			if cerr != nil {
-				reply = errorReply(op + ": " + cerr.Error())
+			t0 := time.Now()
+			// The worker's handling of the frame: Runner.Frame (K1).
+			reply, ferr := mc.r.Frame(frame)
+			if ferr != nil {
+				fail("%s %s: the runner is gone: %v", at, op, ferr)
+				continue
 			}
 			if want, _ := r["reply"].([]byte); !bytes.Equal(reply, want) {
 				fail("%s %s: the reply differs:\n  go:   %s\n  node: %s", at, op, hx(reply), hx(want))
 			}
+			if op == "stop" {
+				<-mc.r.Done()
+			} else {
+				barrier(mc.r)
+			}
 			if mc.mode == "instance" {
 				st := mc.set.ptrs["state"]
+				if op == "start" {
+					setsMu.Lock()
+					st = startState[m]
+					setsMu.Unlock()
+				}
 				want, _ := r["state"].([]byte)
 				if !bytes.Equal(st, want) || (st == nil) != (want == nil) {
 					fail("%s %s: the state pointer differs: go %s node %s", at, op, hx(st), hx(want))
 				}
-			}
-			if drain {
-				_, _ = mc.inst.Drain()
 			}
 			res.goMs = append(res.goMs, callTime{idx, m, op, float64(time.Since(t0).Microseconds()) / 1000})
 			res.calls++
@@ -453,7 +476,7 @@ func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
 			if want, _ := bundleContent(after); mc.set.content() != want {
 				fail("%s: set %s differs from its after.bundle: %s", at, mc.set.name, firstDiff(mc.set.content(), want))
 			}
-			mc.inst.Close()
+			_ = mc.r.Stop()
 			delete(machines, m)
 		}
 	}
