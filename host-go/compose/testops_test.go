@@ -227,7 +227,13 @@ func TestTestOps(t *testing.T) {
 
 	// Unknown, not yet built, the application's, and field checks.
 	refused(t, op(t, h, map[string]any{"op": "no-such-op"}), control.Want)
-	refused(t, op(t, h, map[string]any{"op": "catchup", "handle": "a"}), control.Want)
+	refused(t, op(t, h, map[string]any{"op": "catchup", "handle": "a"}), "no enabled instance a")
+	for _, o := range []map[string]any{{"op": "p2p", "handle": "a"}, {"op": "frames"}, {"op": "sync-reconnect", "handle": "a", "app": "x", "topic": "t", "peer": "p"},
+		{"op": "fault", "match": "/x", "when": "after", "once": true}, {"op": "p2p-subscribers", "handle": "a", "topic": "t"}} {
+		refused(t, op(t, h, o), errNoLibp2p.Error()) // SKEIN_LIBP2P=off
+	}
+	refused(t, op(t, h, map[string]any{"op": "fault", "match": "/x", "when": "during", "once": true}), "fault: when is not before|after")
+	refused(t, op(t, h, map[string]any{"op": "p2p-fetch", "handle": "a", "peer": "p", "method": "GET", "url": "/", "headers": map[string]any{"a": 1}, "body": ""}), "p2p-fetch: headers is not object")
 	if a := ok(t, op(t, h, map[string]any{"op": "idle"})); len(a) != 0 {
 		t.Fatalf("idle: %v", a)
 	}

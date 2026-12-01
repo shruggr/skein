@@ -13,10 +13,8 @@ package compose
 // the answer to any op but `message`). They are reached only on the control socket (a Unix socket, mode 0600, its
 // owner's); no HTTP route or libp2p protocol leads to them. Serve says so in one line when they are on.
 //
-// Not here yet (their packages are not on `next`): `catchup` (host.CatchUp, GHW), `p2p`, `p2p-declare`,
-// `p2p-connect`, `p2p-subscribers`, `p2p-fetch` (p2p, GH8), `sync-reconnect` (overlaysync, GH9), `frames` and
-// `fault` (the recording Config.Wrap of p2p's outbound requests, GH8) — until they land each is answered as an
-// unknown op.
+// The ops that need the libp2p and sync wiring (catchup, p2p, p2p-*, sync-reconnect, frames, fault) are in
+// testops_p2p.go (GHW).
 
 import (
 	"context"
@@ -303,6 +301,22 @@ func ofKind(v any, kind string) bool {
 		return true
 	case "on|off":
 		return v == "on" || v == "off"
+	case "before|after":
+		return v == "before" || v == "after"
+	case "boolean":
+		_, ok := v.(bool)
+		return ok
+	case "object": // an object of strings (p2p-fetch's headers)
+		m, ok := v.(map[string]any)
+		if !ok {
+			return false
+		}
+		for _, x := range m {
+			if _, ok := x.(string); !ok {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
