@@ -1918,9 +1918,12 @@ export class Router {
       };
       if (req.method === "OPTIONS") { res.writeHead(200, cors).end(); return; }
       // 0.5.0: an event stream is held open, not buffered.
-      if (req.method === "GET" && /text\/event-stream/.test(req.headers.accept ?? "")) {
-        const url = new URL(`http://${req.headers.host ?? `127.0.0.1:${this.port}`}${req.url ?? "/"}`);
-        const named = this.targetOn(url, on);
+      // A URL that does not parse (a Host that makes no URL; a `/@` segment that is no URI component) would throw
+      // out of this listener and end the process (build-GH6 F1): such a request is answered as any other, below —
+      // dispatch meets the same URL and the catch answers 500 ERR_INTERNAL with its text, as the Go host does.
+      const at = req.method === "GET" && /text\/event-stream/.test(req.headers.accept ?? "") ? this.streamTarget(req, on) : undefined;
+      if (at) {
+        const { url, named } = at;
         const only = named ? undefined : this.onlyOn(on);
         const t = named && !("notHere" in named) ? named : only ? { handle: only, route: url.pathname, base: 0 } : undefined;
         if (t && eventsPath(t.route)) { void this.eventStream(t.handle, t.route, url, req, res, cors); return; }
@@ -1950,6 +1953,14 @@ export class Router {
           .catch((e: Error) => { if (!res.headersSent) { res.writeHead(500, { ...cors, "content-type": "application/json" }); res.end(JSON.stringify({ status: "error", code: "ERR_INTERNAL", description: e.message })); } });
       });
     };
+  }
+
+  /** An event-stream request's URL and the instance it names (targetOn); undefined when the URL does not parse or the /@ segment is no URI component. */
+  private streamTarget(req: IncomingMessage, on?: NodeInterface): { url: URL; named: ReturnType<Router["targetOn"]> } | undefined {
+    try {
+      const url = new URL(`http://${req.headers.host ?? `127.0.0.1:${this.port}`}${req.url ?? "/"}`);
+      return { url, named: this.targetOn(url, on) };
+    } catch { return undefined; }
   }
 
   /**

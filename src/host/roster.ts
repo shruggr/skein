@@ -164,7 +164,10 @@ export function serveRoster(port: number, get: () => Promise<RosterEntry[]>, hos
     res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "*");
     if (req.method === "OPTIONS") { res.writeHead(204).end(); return; }
-    const path = new URL(req.url ?? "/", "http://x").pathname;
+    // A target that makes no URL (`//a%zz/`: a scheme-relative URL's host) is the client's malformed request, not
+    // the process's end (this listener is async: a throw is an unhandled rejection).
+    let path: string;
+    try { path = new URL(req.url ?? "/", "http://x").pathname; } catch (e) { res.writeHead(400, { "content-type": "text/plain" }).end(`${(e as Error).message}\n`); return; }
     if (req.method === "GET" && path === "/" && page) {
       try {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(await page());

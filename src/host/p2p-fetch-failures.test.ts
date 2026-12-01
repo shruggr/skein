@@ -372,6 +372,31 @@ test("the server side: garbage, a reset mid-request and mid-response, a head nev
   // the whole connection reset while an event stream is open
   await raw("GET /@a/events/ HTTP/1.1\r\nhost: x\r\naccept: text/event-stream\r\n\r\n", async (_s, got) => { await until(() => got().startsWith("HTTP/1.1 200"), "the event stream's head"); resetAll(a, "ask"); });
   await ok("after the connection was reset");
+  // build-badreq (GH6 F1): an event-stream request whose URL does not parse threw out of the ONE handler and ended
+  // the process. On a direct connection a `/@` segment that is no URI component reaches the handler and is answered
+  // as any other (500 ERR_INTERNAL "URI malformed"); a Host that makes no URL never reaches it — @libp2p/http's own
+  // registrar builds the URL first (registrar.js canHandle → http-utils normalizeUrl), its handler rejects and libp2p
+  // resets the stream: no answer, nothing unhandled. Either way the next request is served.
+  {
+    const what = "an event stream at /@%zz/events";
+    const got = await raw("GET /@%zz/events/ HTTP/1.1\r\nhost: x\r\naccept: text/event-stream\r\n\r\n", async (s, got) => { await until(() => got().endsWith("\r\n0\r\n\r\n"), what, 5_000); await s.close(); });
+    console.log(`  ${what} → ${JSON.stringify(got.split("\r\n")[0])}`);
+    assert.match(got, /^HTTP\/1\.1 500 /, `${what}: 500`);
+    assert.match(got, /\r\naccess-control-allow-origin: \*\r\n/i, `${what}: CORS`);
+    assert.ok(got.includes(JSON.stringify({ status: "error", code: "ERR_INTERNAL", description: "URI malformed" })), `${what}: the body`);
+    await ok(`after ${what}`);
+  }
+  for (const [what, req] of [
+    ["an event stream, Host 'a b'", "GET /@a/events/ HTTP/1.1\r\nhost: a b\r\naccept: text/event-stream\r\n\r\n"],
+    ["no event stream, Host 'a b'", "GET /@a/.well-known/skein HTTP/1.1\r\nhost: a b\r\n\r\n"],
+  ] as const) {
+    let status = "";
+    const got = await raw(req, async (s) => { await until(() => s.status !== "open", `${what}: the stream ends`, 5_000); status = s.status; });
+    console.log(`  ${what} → ${JSON.stringify(got)} (stream ${status})`);
+    assert.equal(got, "", `${what}: no answer (@libp2p/http refuses it before the host's handler)`);
+    assert.equal(status, "reset", `${what}: the stream reset`);
+    await ok(`after ${what}`);
+  }
   await a.stop();
   await h1.router.stop();
   await clean("the server side");
