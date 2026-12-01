@@ -3,12 +3,17 @@
 // (host.Options.Now: the value the fixture's control port sets) and the randomness (host.Options.Rand: the
 // stream fixtures/pin-random.ts gives the Node process, SHA-256(seed ‖ u64be(i)), seed SKEIN_TEST_SEED) — and
 // on first start the config's instances created (CreateInstance(handle, owner, {Image, Owned: true})).
+// Milestone G2: the config's `defaults` (a new genesis's), and the chain services from the environment as
+// skein-host reads them — SKEIN_ARC_URL / SKEIN_ARC_TOKEN / SKEIN_ARC_EVENTS_URL / SKEIN_ARC_CALLBACK_URL (the
+// broadcaster, REMOTE: broadcast.FromVars; none unless SKEIN_ARC_URL is set, so no network's default Arcade is
+// ever dialled) and SKEIN_HEADERS_URL (the header source, REMOTE).
 //
 //	gohost serve <config.json> <home> <port> <control port> <images dir> <sqlite|pebble>
 //	gohost dump <store spec> <set> …        the sets as the Go index reader reads them (JSON on stdout)
 //
 // The fixture's own control port (127.0.0.1), as itest/nodehost.ts: GET /ready, POST /clock?ms=N,
-// POST /settled, POST /stop, GET /tip?h=<handle>.
+// POST /settled, POST /stop, GET /tip?h=<handle>; G2: GET /chaintip (the host chain's tip), GET /holders?tx=
+// (the holder map), GET /state?h= (the set's committed state: its log tip, the entry count, the heads).
 package main
 
 import (
@@ -31,6 +36,7 @@ import (
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 
+	"github.com/shruggr/skein/host-go/broadcast"
 	"github.com/shruggr/skein/host-go/cbor"
 	"github.com/shruggr/skein/host-go/g1"
 	"github.com/shruggr/skein/host-go/host"
@@ -44,6 +50,7 @@ type config struct {
 	Keys      map[string]string `json:"keys"`
 	T0        int64             `json:"t0"`
 	Network   string            `json:"network"`
+	Defaults  map[string]string `json:"defaults"`
 	Status    bool              `json:"statusGrant"`
 	IdleMs    int64             `json:"idleMs"`
 	LedgerMs  int64             `json:"ledgerMs"`
@@ -149,9 +156,20 @@ func serve(args []string) error {
 	var ms atomic.Int64
 	ms.Store(cfg.T0)
 	verbose := os.Getenv("VERBOSE") != ""
+	var arc *broadcast.Config
+	if os.Getenv("SKEIN_ARC_URL") != "" {
+		vars := map[string]string{"SKEIN_NETWORK": cfg.Network}
+		for _, k := range []string{"SKEIN_ARC_URL", "SKEIN_ARC_TOKEN", "SKEIN_ARC_EVENTS_URL", "SKEIN_ARC_CALLBACK_URL"} {
+			vars[k] = os.Getenv(k)
+		}
+		if arc, err = broadcast.FromVars(vars, home, nil, nil); err != nil {
+			return err
+		}
+	}
 	h, err := g1.Open(g1.Config{
 		Home: home, Store: spec, Keys: keys.Master(master), ImagesDir: imagesDir,
-		Network: cfg.Network, StatusGrant: cfg.Status, Port: port, Bind: cfg.Bind,
+		Network: cfg.Network, Defaults: cfg.Defaults, StatusGrant: cfg.Status, Port: port, Bind: cfg.Bind,
+		Arc: arc, HeadersURL: os.Getenv("SKEIN_HEADERS_URL"),
 		IdleMs: cfg.IdleMs, LedgerMs: cfg.LedgerMs,
 		Now:  func() machine.Stamp { return machine.MsStamp(ms.Load()) },
 		Rand: &seedStream{seed: []byte(seed)},
@@ -230,6 +248,35 @@ func serve(args []string) error {
 		}
 		reply(w, map[string]any{"tip": t})
 	})
+	mux.HandleFunc("GET /chaintip", func(w http.ResponseWriter, r *http.Request) {
+		t, err := h.HostTip()
+		if err != nil {
+			w.WriteHeader(500)
+			reply(w, map[string]any{"error": err.Error()})
+			return
+		}
+		if t == nil {
+			reply(w, map[string]any{"tip": nil})
+			return
+		}
+		reply(w, map[string]any{"tip": map[string]any{"height": t.Height, "hash": t.Hash}})
+	})
+	mux.HandleFunc("GET /holders", func(w http.ResponseWriter, r *http.Request) {
+		hs := h.HoldersOf(r.URL.Query().Get("tx"))
+		if hs == nil {
+			hs = []string{}
+		}
+		reply(w, map[string]any{"holders": hs})
+	})
+	mux.HandleFunc("GET /state", func(w http.ResponseWriter, r *http.Request) {
+		st, err := stateOf(h.Store, r.URL.Query().Get("h"))
+		if err != nil {
+			w.WriteHeader(500)
+			reply(w, map[string]any{"error": err.Error()})
+			return
+		}
+		reply(w, st)
+	})
 	mux.HandleFunc("POST /stop", func(w http.ResponseWriter, r *http.Request) {
 		var err error
 		stopOnce.Do(func() { err = h.Close(); close(done) })
@@ -253,6 +300,40 @@ func serve(args []string) error {
 	defer cancel()
 	srv.Shutdown(ctx)
 	return nil
+}
+
+// stateOf: a set's committed state as the index reader reads it — the log's tip, the number of entries, the
+// heads (name → root CID).
+func stateOf(e store.Engine, name string) (map[string]any, error) {
+	s, err := e.Set(name, true)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"tip": "", "entries": 0, "heads": map[string]string{}}
+	if _, ok, err := s.Pointer(index.Pointer); err != nil || !ok {
+		return out, err
+	}
+	r := index.Open(s)
+	if t, ok, err := r.Tip(); err != nil {
+		return nil, err
+	} else if ok {
+		out["tip"] = cbor.CID(t).String()
+	}
+	log, err := r.Log()
+	if err != nil {
+		return nil, err
+	}
+	out["entries"] = len(log)
+	heads, err := r.Heads()
+	if err != nil {
+		return nil, err
+	}
+	hs := map[string]string{}
+	for k, v := range heads {
+		hs[k] = cbor.CID(v).String()
+	}
+	out["heads"] = hs
+	return out, nil
 }
 
 type setDump struct {
