@@ -216,8 +216,9 @@ const home = await fs.mkdtemp(join(tmpdir(), "gh6-front-"));
 const out: unknown[] = [];
 for (const cfg of CONFIGS) {
   const db = new HostDb(join(home, `${cfg.name}.db`));
-  for (const r of ROWS) {
-    db.add(r.handle, { store: `sqlite:${join(home, "none.sqlite")}`, status: r.status as "enabled", ...(r.identity === false ? {} : { identity: signer.identity(r.handle) }), ...(r.topics ? { topics: JSON.stringify(r.topics) } : {}) });
+  for (const [i, r] of ROWS.entries()) {
+    // fixed stamps, one second apart: list() orders by created_at, then handle
+    db.add(r.handle, { store: "sqlite:<home>/none.sqlite", status: r.status as "enabled", ...(r.identity === false ? {} : { identity: signer.identity(r.handle) }), ...(r.topics ? { topics: JSON.stringify(r.topics) } : {}) }, new Date(Date.UTC(2026, 0, 1, 0, 0, i)));
   }
   const router = new Router({
     db, walletFor: (row) => signer.wallet(row.handle), port: cfg.port, ...(cfg.origin ? { origin: cfg.origin } : {}), ...(cfg.instanceOrigin ? { instanceOrigin: cfg.instanceOrigin } : {}),
