@@ -460,6 +460,8 @@ async function appCopy(dir: string, name: string, edit: (m: Record<string, any>)
 
 async function appTreeOf(dir: string): Promise<{ t: AppTree; dump: Record<string, unknown> }> {
   const t = await readApp(dir);
+  // readApp's records come in the order a concurrent scan finished them: fixed here (by CID) so the vector is stable.
+  t.records.sort((a, b) => (a.cid.toString() < b.cid.toString() ? -1 : a.cid.toString() > b.cid.toString() ? 1 : 0));
   const files: string[] = [];
   const walk = async (d: string, at: string) => { for (const e of await fs.readdir(d, { withFileTypes: true })) { const p = at ? `${at}/${e.name}` : e.name; if (appIgnore(p)) continue; if (e.isDirectory()) await walk(join(d, e.name), p); else if (e.isFile()) files.push(p); } };
   await walk(dir, "");
