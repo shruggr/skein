@@ -1,0 +1,71 @@
+{
+ "of": [
+  {
+   "codec": "dag-cbor",
+   "input": "a16568656c6c6f65776f726c64",
+   "cid": "bafyreidykglsfhoixmivffc5uwhcgshx4j465xwqntbmu43nb2dzqwfvae"
+  },
+  {
+   "codec": "dag-cbor",
+   "input": "80",
+   "cid": "bafyreidwx2fvfdiaox32v2mnn6sxu3j4qoxeqcuenhtgrv5qv6litfnmoe"
+  },
+  {
+   "codec": "dag-cbor",
+   "input": "a2616e00646b696e64636c6f67",
+   "cid": "bafyreih4gixnqhsu4tnuqwnzk66ul2vnlukq523zkoqgbi3w3wbme2a5uq"
+  },
+  {
+   "codec": "raw",
+   "input": "",
+   "cid": "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+  },
+  {
+   "codec": "raw",
+   "input": "6d6f64756c65",
+   "cid": "bafkreiasbfynqeudn4myrbrflb5embvfvur454y4q2comalxcvjfjd6gxe"
+  },
+  {
+   "codec": "raw",
+   "input": "0061736d01000000",
+   "cid": "bafkreieturf3xfwhkeqy4taa2r46jqkdlajcuoe2zsqwebnr4tinyx4uoy"
+  },
+  {
+   "codec": "git-raw",
+   "input": "626c6f62203000",
+   "cid": "baf4bcfhgtxrjxmwr2zbuxczjvz3vvwgc4sgfhei"
+  },
+  {
+   "codec": "git-raw",
+   "input": "626c6f6220330068690a",
+   "cid": "baf4bcfcfxgb34nvxhqdyrxe4xs3wzo4a7r53avy"
+  }
+ ],
+ "parse": [
+  {
+   "input": "bafyreihltcnuuyqp2jm24aqydpnlj7b6w3ogwrplomrjtg5rifv44mmjey",
+   "bytes": "01711220eb989b4a620fd259ae02181bdab4fc3eb6dc6b45eb7322999bb1416bce318926",
+   "string": "bafyreihltcnuuyqp2jm24aqydpnlj7b6w3ogwrplomrjtg5rifv44mmjey"
+  },
+  {
+   "input": "QmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR",
+   "bytes": "1220c3c4733ec8affd06cf9e9ff50ffc6bcd2ec85a6170004bb709669c31de94391a",
+   "string": "QmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR"
+  },
+  {
+   "input": "zdpuB2H7FsgxU1PVuGcwk4TDYGgv7xrQ7naFJ1YHfRV71t7Rf",
+   "bytes": "01711220eb989b4a620fd259ae02181bdab4fc3eb6dc6b45eb7322999bb1416bce318926",
+   "string": "bafyreihltcnuuyqp2jm24aqydpnlj7b6w3ogwrplomrjtg5rifv44mmjey"
+  },
+  {
+   "input": "bagyqcvrahor637l2pmjle6whfq7go5upmf74qg6drcffcmr2t64kusy6lzfa",
+   "bytes": "01b10156203ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a",
+   "string": "bagyqcvrahor637l2pmjle6whfq7go5upmf74qg6drcffcmr2t64kusy6lzfa"
+  },
+  {
+   "input": "baf4bcfhgtxrjxmwr2zbuxczjvz3vvwgc4sgfhei",
+   "bytes": "01781114e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+   "string": "baf4bcfhgtxrjxmwr2zbuxczjvz3vvwgc4sgfhei"
+  }
+ ]
+}

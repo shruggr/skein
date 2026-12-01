@@ -1,0 +1,7 @@
+[
+ {
+  "set": "b",
+  "m": 3,
+  "report": "{\"lines\":[\"runtime 49019668 · log 0 processed · no wallet (replay)\",\"#0 genesis: main → ifvl5s3i (system tree)\",\"#0 genesis: b@localhost, 4 routes, 2 grants\",\"kernel objects: 9 records stored\",\"kernel head: next/app → 5oymwiqm (owner next)\",\"kernel route: add request /next/user → next.main.handle\",\"kernel route: add request /next/root → next.main.handle\",\"kernel route: add request /next/admin → next.main.handle\",\"kernel route: add request /next/proven → next.main.handle\",\"kernel route: add request /next/refused → next.main.handle\",\"kernel route: add request /next/vouched → next.main.handle\",\"kernel route: add read /next/read/* → next.main.read\",\"kernel route: add request /next/awaitname → next.main.awaitname\",\"kernel route: add event next/event → next.main.event\",\"kernel grant: add next.admin 8b5b0408\",\"#13 request ykjyiit4 /next/admin from 8b5b0408 → next.main.handle hutrzhua\",\"hutrzhua next step 1 → finished · fuel 57355\"],\"state\":\"bafyreicsudarcfp3yrvoxaq2ajzegwumfrilwyxrc6js5g2tre7qw54fzy\",\"index\":{\"states\":28,\"commits\":28,\"nodes\":63,\"bytes\":29954,\"record\":\"bafyreigqlqlp4qnolkxoy3t2ljkuuw7d64vwya3s2dkfseu4kdlvqfnozu\"}}\n"
+ }
+]

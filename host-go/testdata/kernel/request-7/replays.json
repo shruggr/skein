@@ -1,0 +1,7 @@
+[
+ {
+  "set": "b",
+  "m": 3,
+  "report": "{\"lines\":[\"runtime 0534758c · log 0 processed · no wallet (replay)\",\"#0 genesis: main → ifvl5s3i (system tree)\",\"#0 genesis: b@localhost, 4 routes, 2 grants\"],\"state\":\"bafyreialtazabezlboozjbzq4xewl7yz352i47wgb5ghymakuue642ti2a\",\"index\":{\"states\":2,\"commits\":2,\"nodes\":4,\"bytes\":1082,\"record\":\"bafyreidpequ6e3oz5po43z2tgf4z67shta2ou2hbglqac4kvcik5d6gmne\"}}\n"
+ }
+]

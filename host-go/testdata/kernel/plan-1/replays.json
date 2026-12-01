@@ -1,0 +1,7 @@
+[
+ {
+  "set": "a",
+  "m": 3,
+  "report": "{\"lines\":[\"runtime afb207b6 · log 0 processed · no wallet (replay)\",\"#0 genesis: main → e2mfclcq (system tree)\",\"#0 genesis: one/app → l3ja2sky\",\"#0 genesis: a@localhost, 14 routes, 2 grants\",\"kernel objects: 4 records stored\",\"kernel head: one/app → vsoze7lu (owner one)\",\"kernel route: remove request /one/root → one.main.handle\",\"kernel route: add request /one/admin → one.main.handle\",\"kernel route: add request /one/extra → one.main.handle\",\"#6 request ednz5c3y /one/extra from ab9e35c5 → one.main.handle jwe2w4yy\",\"jwe2w4yy next step 1 → finished · fuel 57149\"],\"state\":\"bafyreiehuyxu7a5vgtv4us5c5vy5ner5mkqfnhvmhdttq3lldmqo7qfgy4\",\"index\":{\"states\":14,\"commits\":14,\"nodes\":36,\"bytes\":15452,\"record\":\"bafyreiatzvxkakzbxz5q6xznaciqd72hwhttwabysvuzenufjhxwuzqnqa\"}}\n"
+ }
+]
