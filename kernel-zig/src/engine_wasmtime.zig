@@ -256,19 +256,22 @@ fn outcomeOf(s: *Session, t: *c.wasm_trap_t) Outcome {
     if (s.aborted) return .aborted;
     var code: c.wasmtime_trap_code_t = 0;
     if (!c.wasmtime_trap_code(t, &code)) return .{ .trapped = .other };
+    // wasmtime's codes onto the classes every engine can report (engine.zig `Trap`), so the
+    // native and the wasm kernel record the same trap the same way.
     return .{ .trapped = switch (code) {
         c.WASMTIME_TRAP_CODE_STACK_OVERFLOW => .stack_overflow,
         c.WASMTIME_TRAP_CODE_MEMORY_OUT_OF_BOUNDS => .memory_out_of_bounds,
-        c.WASMTIME_TRAP_CODE_HEAP_MISALIGNED => .heap_misaligned,
-        c.WASMTIME_TRAP_CODE_TABLE_OUT_OF_BOUNDS => .table_out_of_bounds,
-        c.WASMTIME_TRAP_CODE_INDIRECT_CALL_TO_NULL => .indirect_call_null,
-        c.WASMTIME_TRAP_CODE_BAD_SIGNATURE => .bad_signature,
-        c.WASMTIME_TRAP_CODE_INTEGER_OVERFLOW => .integer_overflow,
+        c.WASMTIME_TRAP_CODE_TABLE_OUT_OF_BOUNDS,
+        c.WASMTIME_TRAP_CODE_INDIRECT_CALL_TO_NULL,
+        c.WASMTIME_TRAP_CODE_BAD_SIGNATURE,
+        => .table_or_indirect_call,
+        c.WASMTIME_TRAP_CODE_INTEGER_OVERFLOW,
+        c.WASMTIME_TRAP_CODE_BAD_CONVERSION_TO_INTEGER,
+        => .integer_unrepresentable,
         c.WASMTIME_TRAP_CODE_INTEGER_DIVISION_BY_ZERO => .divide_by_zero,
-        c.WASMTIME_TRAP_CODE_BAD_CONVERSION_TO_INTEGER => .bad_conversion,
         c.WASMTIME_TRAP_CODE_UNREACHABLE_CODE_REACHED => .unreachable_code,
         c.WASMTIME_TRAP_CODE_OUT_OF_FUEL => .out_of_fuel,
-        else => .other,
+        else => .other, // HEAP_MISALIGNED (an unaligned atomic) among them
     } };
 }
 

@@ -1,6 +1,6 @@
 // Running WASI modules: the engine, compiled modules by CID (cached for the
 // life of the process, as programs.ts loadModule does), and runModule
-// (shell.ts runModule): instantiate, run to exit, map traps as V8 reports them.
+// (shell.ts runModule): instantiate, run to exit, record a trap by its class (engine.zig `Trap`).
 // A module is a preview1 core module (skein next: the WASI 0.2 component runner moved out of the
 // kernel, to extras/component-runner/).
 const std = @import("std");
@@ -131,8 +131,8 @@ pub const Runner = struct {
                     svc.state.fatal = .{ .kind = .fuel, .message = FUEL_EXHAUSTED };
                     return error.Fatal;
                 }
-                if (t == .stack_overflow) return p.fail(t.v8Message()); // a RangeError under V8, not a RuntimeError
-                const line = try std.fmt.allocPrint(alloc, "{s}: trapped: {s}\n", .{ args[0], t.v8Message() });
+                if (t == .stack_overflow) return p.fail(t.text()); // a RangeError under V8, not a RuntimeError
+                const line = try std.fmt.allocPrint(alloc, "{s}: trapped: {s}\n", .{ args[0], t.text() });
                 wasi.writeTo(stdio[2], line);
                 return 134;
             },

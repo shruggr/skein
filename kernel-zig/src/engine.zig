@@ -51,35 +51,35 @@ pub const Ret = union(enum) {
 
 pub const HostFn = *const fn (ctx: *anyopaque, index: usize, args: []const i64, mem: []u8) Ret;
 
+/// How a program trapped, in classes every wasm engine can report (V8, wasmtime, a pure-Go
+/// engine): what the kernel records for a trap must not depend on the engine. Where engines tell
+/// traps apart at different grain the class is the coarser one (a table index out of range, a null
+/// table entry and a signature mismatch are one class; an integer divide overflow and a float
+/// truncation out of range or of NaN are one class); a trap in none of these is `other`.
+/// A trap's index here is its number on the engine boundary: the wasm kernel's
+/// `skein_engine.run` answers 16 + it (`out_of_fuel` has its own answer, 3). Never reorder.
 pub const Trap = enum {
     unreachable_code,
     memory_out_of_bounds,
+    table_or_indirect_call,
     divide_by_zero,
-    integer_overflow,
-    bad_conversion,
-    table_out_of_bounds,
-    indirect_call_null,
-    bad_signature,
-    heap_misaligned,
+    integer_unrepresentable,
     stack_overflow,
+    other,
     /// The step's fuel ran out (the scheduler records it as `fuel exhausted`, never as a trap).
     out_of_fuel,
-    other,
 
-    /// What V8 says for the same trap (a RuntimeError's message), written
-    /// as "<argv0>: trapped: <message>" (as the TypeScript shell did).
-    /// Stack overflow is not a RuntimeError under V8 but a RangeError. Checked
-    /// against Node 26 with hand-built modules (README, "What is not the same").
-    pub fn v8Message(t: Trap) []const u8 {
+    /// The kernel's text for the trap, written as "<argv0>: trapped: <text>" (a stack overflow
+    /// as the step's fatal, bare). The texts are the kernel's own, the same on every engine; most
+    /// are V8's wording (as the TypeScript shell wrote them). The browser glue (web/kernel.js)
+    /// maps V8's messages to the trap numbers.
+    pub fn text(t: Trap) []const u8 {
         return switch (t) {
             .unreachable_code => "unreachable",
             .memory_out_of_bounds => "memory access out of bounds",
+            .table_or_indirect_call => "table access or indirect call failed",
             .divide_by_zero => "divide by zero",
-            .integer_overflow => "divide result unrepresentable",
-            .bad_conversion => "float unrepresentable in integer range",
-            .table_out_of_bounds => "table index is out of bounds",
-            .indirect_call_null, .bad_signature => "function signature mismatch", // V8 (Node 26) says this for a null entry too
-            .heap_misaligned => "operation does not support unaligned accesses",
+            .integer_unrepresentable => "integer result unrepresentable",
             .stack_overflow => "Maximum call stack size exceeded",
             .out_of_fuel => "fuel exhausted",
             .other => "wasm trap",
