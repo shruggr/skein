@@ -19,10 +19,11 @@ func (f *Front) forward(ctx context.Context, handle, route string, base int, req
 	if f.stopped() {
 		return fromHTTP(door.Unavailable("the host is shutting down"))
 	}
-	w, err := f.h.Wallet(handle)
+	l, err := f.h.Hydrate(handle)
 	if err != nil {
 		return problem(503, "ERR_UNAVAILABLE", err.Error())
 	}
+	w := l.Wallet
 	if route == auth.HandshakePath {
 		if req.Method != "POST" {
 			return problem(405, "ERR_METHOD", auth.HandshakePath+" takes POST (the BRC-103 handshake)")

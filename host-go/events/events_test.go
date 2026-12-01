@@ -10,8 +10,12 @@ import (
 	"testing"
 
 	"github.com/shruggr/skein/host-go/cbor"
+	"github.com/shruggr/skein/host-go/host"
 	"github.com/shruggr/skein/host-go/index"
 )
+
+// The meeting (I.11/I.12): the streams are the instance manager's followers.
+var _ host.Followers = (*Streams)(nil)
 
 // events.ts against Go (fixtures/front-vectors.ts → testdata/events/events.json; dagjson-vectors.ts).
 
@@ -131,13 +135,13 @@ func TestStreams(t *testing.T) {
 	rec := func(event string, value int64, app string) map[string]any {
 		return map[string]any{"kind": "event", "event": event, "app": app, "value": value}
 	}
-	at := func(s int64, i int64) index.Place { return index.Place{S: s, I: i, Thread: thread} }
+	at := func(s int64, i int64) host.Place { return host.Place{S: s, I: i, Thread: thread} }
 	// the first subscribe's read runs while two events come (Node: both emitted before the read's promise settles)
 	var forget1 func()
 	s.read = func(handle string, q index.EventsQuery) ([]Delivered, error) {
 		s.Emitted("x", rec("amm/price/a", 1, "amm"), at(5, 0))
 		s.Emitted("x", rec("amm/price/a", 0, "amm"), at(4, 0))
-		d, err := Deliver(index.EventRow{Name: "amm/price/a", Place: at(4, 0)}, recBytes)
+		d, err := Deliver(index.EventRow{Name: "amm/price/a", Place: index.Place(at(4, 0))}, recBytes)
 		return []Delivered{d}, err
 	}
 	forget1, err := s.Subscribe("x", index.EventsQuery{Name: "amm/price/", Prefix: true}, func(d Delivered) { got = append(got, "1 "+SSE(d)) }, func() { got = append(got, "1 end") })
@@ -145,7 +149,7 @@ func TestStreams(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.read = func(handle string, q index.EventsQuery) ([]Delivered, error) {
-		d, err := Deliver(index.EventRow{Name: "amm/price/a", Place: at(4, 0)}, recBytes)
+		d, err := Deliver(index.EventRow{Name: "amm/price/a", Place: index.Place(at(4, 0))}, recBytes)
 		return []Delivered{d}, err
 	}
 	forget2, _ := s.Subscribe("x", index.EventsQuery{Name: "amm/volume/a"}, func(d Delivered) { got = append(got, "2 "+SSE(d)) }, func() { got = append(got, "2 end") })
@@ -155,7 +159,7 @@ func TestStreams(t *testing.T) {
 	s.Emitted("x", rec("subscribe", 4, "amm"), at(7, 1))
 	s.Emitted("x", rec("amm/price/b", 5, "other"), at(7, 2))
 	s.Emitted("x", map[string]any{"kind": "event", "event": "\uFEFFamm/price/c", "app": "amm", "\uFEFFk": "\uFEFFv"}, at(8, 0))
-	s.Emitted("y", rec("amm/price/a", 9, "amm"), index.Place{S: 1, Thread: thread})
+	s.Emitted("y", rec("amm/price/a", 9, "amm"), host.Place{S: 1, Thread: thread})
 	forget2()
 	s.Emitted("x", rec("amm/volume/a", 10, "amm"), at(9, 0))
 	s.Drop("x")

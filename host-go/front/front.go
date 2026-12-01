@@ -16,9 +16,9 @@ import (
 	"github.com/shruggr/skein/host-go/auth"
 	"github.com/shruggr/skein/host-go/door"
 	"github.com/shruggr/skein/host-go/events"
+	"github.com/shruggr/skein/host-go/host"
 	"github.com/shruggr/skein/host-go/hostdb"
 	"github.com/shruggr/skein/host-go/machine"
-	"github.com/shruggr/skein/host-go/wallet"
 )
 
 // Interface is a libp2p node a request arrived on (NodeInterface): the instances it carries. nil: the HTTP
@@ -67,10 +67,8 @@ type Host interface {
 	RootInstance() string
 	TopicName(name string) (handle string, ok bool)
 	Stopping() <-chan struct{}
-	// Wallet hydrates the instance (its load; an error is the 503's description) and gives its signer's
-	// wallet — the one part of a load the front uses. (I.12 wrote Hydrate(string) (*host.Loaded, error):
-	// a type of the package built beside this one; see the build log.)
-	Wallet(handle string) (*wallet.Wallet, error)
+	// Hydrate loads the instance (an error is the 503's description); the front uses its Wallet only.
+	Hydrate(handle string) (*host.Loaded, error)
 	Carry(ctx context.Context, handle string, a machine.Arrival) (door.Outcome, error)
 	HeldAnswer(ctx context.Context, handle string, body []byte) []byte
 	SyncRows(handle string) map[string]bool

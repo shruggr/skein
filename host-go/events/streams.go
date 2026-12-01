@@ -3,6 +3,7 @@ package events
 import (
 	"sync"
 
+	"github.com/shruggr/skein/host-go/host"
 	"github.com/shruggr/skein/host-go/index"
 )
 
@@ -90,7 +91,7 @@ func (s *Streams) Subscribe(handle string, q index.EventsQuery, send func(Delive
 // Emitted: an event handed over for handle after its step's commit, with its place (events.ts:178-191):
 // sent as it is to each open stream it matches — no store read. Only a fact the index holds; one handed over
 // again is not sent again. (host.Followers.)
-func (s *Streams) Emitted(handle string, rec map[string]any, place index.Place) {
+func (s *Streams) Emitted(handle string, rec map[string]any, place host.Place) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	subs := s.subs[handle]

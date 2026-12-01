@@ -25,6 +25,7 @@ import (
 
 	"github.com/shruggr/skein/host-go/cbor"
 	"github.com/shruggr/skein/host-go/door"
+	"github.com/shruggr/skein/host-go/host"
 	"github.com/shruggr/skein/host-go/index"
 	"github.com/shruggr/skein/host-go/internal/js"
 )
@@ -38,26 +39,26 @@ var placeRe = regexp.MustCompile(`^(\d+)\.(\d+)\.([a-z0-9]+)$`)
 // PlaceOf is placeOf (events.ts:56-60): the place of id `<s>.<i>.<thread>` — the thread a CID as
 // multiformats' CID.parse reads one with no decoder given (a `b` base32, `z` base58btc or `k` base36
 // string; a v0 only as `Qm…`, which this pattern cannot hold).
-func PlaceOf(id string) (index.Place, bool) {
+func PlaceOf(id string) (host.Place, bool) {
 	m := placeRe.FindStringSubmatch(id)
 	if m == nil {
-		return index.Place{}, false
+		return host.Place{}, false
 	}
 	s, ok1 := jsNumber(m[1])
 	i, ok2 := jsNumber(m[2])
 	if !ok1 || !ok2 {
-		return index.Place{}, false
+		return host.Place{}, false
 	}
 	switch m[3][0] {
 	case 'b', 'z', 'k':
 	default:
-		return index.Place{}, false
+		return host.Place{}, false
 	}
 	c, err := gocid.Decode(m[3])
 	if err != nil || c.Version() == 0 {
-		return index.Place{}, false
+		return host.Place{}, false
 	}
-	return index.Place{S: s, I: i, Thread: c.Bytes()}, true
+	return host.Place{S: s, I: i, Thread: c.Bytes()}, true
 }
 
 // jsNumber is Number(digits) as a place's s or i: the nearest double (9007199254740993 → …992). A number
@@ -71,7 +72,7 @@ func jsNumber(digits string) (int64, bool) {
 }
 
 // IDOf: the id of the event at p, `<s>.<i>.<thread>`.
-func IDOf(p index.Place) string {
+func IDOf(p host.Place) string {
 	return strconv.FormatInt(p.S, 10) + "." + strconv.FormatInt(p.I, 10) + "." + cbor.CID(p.Thread).String()
 }
 
@@ -139,7 +140,8 @@ func Query(route string, params url.Values, lastEventID string) (index.EventsQue
 		if !ok {
 			return index.EventsQuery{}, "after: " + string(door.Stringify(after)) + " is not an event's place (<s>.<i>.<thread>)", true
 		}
-		q.After = &at
+		p := index.Place(at)
+		q.After = &p
 	}
 	if limit, ok := first(params, "limit"); ok {
 		if !limitRe.MatchString(limit) {
@@ -237,5 +239,5 @@ func Deliver(row index.EventRow, record []byte) (Delivered, error) {
 	if err != nil {
 		return Delivered{}, err
 	}
-	return Delivered{ID: IDOf(row.Place), Event: row.Name, Data: data}, nil
+	return Delivered{ID: IDOf(host.Place(row.Place)), Event: row.Name, Data: data}, nil
 }

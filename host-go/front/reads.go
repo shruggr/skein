@@ -69,7 +69,7 @@ func (f *Front) liveRead(handle, app, topic string) Response {
 	if f.o.Live == nil {
 		return none
 	}
-	if _, err := f.h.Wallet(handle); err != nil {
+	if _, err := f.h.Hydrate(handle); err != nil {
 		return problem(503, "ERR_UNAVAILABLE", err.Error())
 	}
 	beats, ok := f.o.Live(handle, app, topic)
@@ -96,7 +96,7 @@ func (f *Front) eventsRead(handle, route string, u *URL) (Response, error) {
 	if f.stopped() {
 		return problem(503, "ERR_UNAVAILABLE", "the host is shutting down"), nil
 	}
-	if _, err := f.h.Wallet(handle); err != nil {
+	if _, err := f.h.Hydrate(handle); err != nil {
 		return problem(503, "ERR_UNAVAILABLE", err.Error()), nil
 	}
 	var rows []events.Delivered

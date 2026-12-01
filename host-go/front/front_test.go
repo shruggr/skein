@@ -19,11 +19,11 @@ import (
 	"github.com/shruggr/skein/host-go/cbor"
 	"github.com/shruggr/skein/host-go/door"
 	"github.com/shruggr/skein/host-go/events"
+	"github.com/shruggr/skein/host-go/host"
 	"github.com/shruggr/skein/host-go/hostdb"
 	"github.com/shruggr/skein/host-go/index"
 	"github.com/shruggr/skein/host-go/keys"
 	"github.com/shruggr/skein/host-go/machine"
-	"github.com/shruggr/skein/host-go/wallet"
 )
 
 // The routing and dispatch of router.ts against Go (fixtures/front-vectors.ts → testdata/front/routing.json):
@@ -63,7 +63,6 @@ type fakeHost struct {
 	signer                       *keys.Signer
 	stopping                     chan struct{}
 	carried                      []machine.Arrival
-	wallets                      map[string]*wallet.Wallet
 	hydrateErr                   error
 	carryFn                      func(handle string, a machine.Arrival) (door.Outcome, error)
 }
@@ -126,14 +125,12 @@ func (h *fakeHost) TopicName(name string) (string, bool) {
 	return "", false
 }
 func (h *fakeHost) Stopping() <-chan struct{} { return h.stopping }
-func (h *fakeHost) Wallet(handle string) (*wallet.Wallet, error) {
+func (h *fakeHost) Hydrate(handle string) (*host.Loaded, error) {
 	if h.hydrateErr != nil {
 		return nil, h.hydrateErr
 	}
-	if w := h.wallets[handle]; w != nil {
-		return w, nil
-	}
-	return h.signer.Wallet(handle, nil), nil
+	r, _ := h.Row(handle)
+	return &host.Loaded{Row: r, Identity: h.signer.Identity(handle), Wallet: h.signer.Wallet(handle, nil)}, nil
 }
 func (h *fakeHost) Carry(_ context.Context, handle string, a machine.Arrival) (door.Outcome, error) {
 	h.carried = append(h.carried, a)
@@ -160,7 +157,11 @@ func (h *fakeHost) Callback(map[string]string, []byte) (door.HTTPAnswer, bool) {
 	return door.HTTPAnswer{}, false
 }
 
-var _ Host = (*fakeHost)(nil)
+// The meeting (I.12): the instance manager as built satisfies Host.
+var (
+	_ Host = (*fakeHost)(nil)
+	_ Host = (*host.Host)(nil)
+)
 
 type nodeOn []string
 
@@ -256,10 +257,10 @@ func streamsFor() *events.Streams {
 	return events.NewStreams(func(handle string, q index.EventsQuery) ([]events.Delivered, error) {
 		var after any
 		if q.After != nil {
-			after = events.IDOf(*q.After)
+			after = events.IDOf(host.Place(*q.After))
 		}
 		data := door.Stringify(door.Obj{{K: "name", V: q.Name}, {K: "prefix", V: q.Prefix}, {K: "after", V: after}, {K: "limit", V: q.Limit}, {K: "latest", V: q.Latest}})
-		return []events.Delivered{{ID: events.IDOf(index.Place{S: 1, I: 0, Thread: thread}), Event: "next/ping", Data: string(data)}}, nil
+		return []events.Delivered{{ID: events.IDOf(host.Place{S: 1, I: 0, Thread: thread}), Event: "next/ping", Data: string(data)}}, nil
 	})
 }
 

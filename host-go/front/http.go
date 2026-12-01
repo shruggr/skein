@@ -212,7 +212,7 @@ func (f *Front) eventStream(w http.ResponseWriter, r *http.Request, handle, rout
 		write(w, p.Status, p.Headers, p.Body)
 		return
 	}
-	if _, err := f.h.Wallet(handle); err != nil {
+	if _, err := f.h.Hydrate(handle); err != nil {
 		p := problem(503, "ERR_UNAVAILABLE", err.Error())
 		write(w, p.Status, p.Headers, p.Body)
 		return
