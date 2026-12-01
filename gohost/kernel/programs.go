@@ -1,0 +1,258 @@
+package kernel
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+
+	"github.com/shruggr/skein/gohost/engine"
+)
+
+// The kernel's programs (skein_engine, engine_v8.zig): `compile` hands over the fuel-instrumented
+// bytes (compiled once per content per Engine); `instantiate` makes an instance; `run` runs its start
+// function and entry; `release` closes it — after every run, so no program instance outlives its run.
+// A program's every function import is a trampoline into the kernel's skein_host_call.
+
+// guestRef: what a program instance's imports find with Caller.Data.
+type guestRef struct {
+	k  *Kernel
+	id int32
+}
+
+// compile(bytes, n, desc, dn) → module handle | -1 (error_take). `desc` (kernel.js's import object
+// recipe: result kinds and first occurrences) is not needed: each import's own type gives its result,
+// and imports are linked by module and name.
+func engCompile(k *Kernel, s []uint64) error {
+	b, err := k.memCopy(arg(s, 0), arg(s, 1))
+	if err != nil {
+		return err
+	}
+	p := k.e.program(b)
+	if p.err != "" {
+		k.engineErr = p.err
+		set(s, -1)
+		return nil
+	}
+	k.progs = append(k.progs, p)
+	set(s, int32(len(k.progs)-1))
+	return nil
+}
+
+// instantiate(module) → instance id | -1 (error_take): no code runs.
+func engInstantiate(k *Kernel, s []uint64) error {
+	h := int32(arg(s, 0))
+	if h < 0 || int(h) >= len(k.progs) {
+		return fmt.Errorf("no module %d", h)
+	}
+	id := k.next
+	k.next++
+	p := k.progs[h]
+	inst, err := p.mod.Instantiate(p.hosts, &guestRef{k: k, id: id})
+	if err != nil {
+		k.engineErr = err.Error()
+		set(s, -1)
+		return nil
+	}
+	k.e.live.Add(1)
+	k.guests[id] = inst
+	set(s, id)
+	return nil
+}
+
+// release(instance): the run is over; the instance and its memory go.
+func engRelease(k *Kernel, s []uint64) error {
+	id := int32(arg(s, 0))
+	if g := k.guests[id]; g != nil {
+		delete(k.guests, id)
+		k.e.live.Add(-1)
+		return g.Close()
+	}
+	return nil
+}
+
+func (k *Kernel) guest(s []uint64) (engine.Instance, error) {
+	g := k.guests[int32(arg(s, 0))]
+	if g == nil {
+		return nil, fmt.Errorf("no program instance %d", int32(arg(s, 0)))
+	}
+	return g, nil
+}
+
+func fuelGet(k *Kernel, s []uint64) error {
+	g, err := k.guest(s)
+	if err != nil {
+		return err
+	}
+	v, ok := g.GlobalGet("__skein_fuel")
+	if !ok {
+		return errors.New("the program exports no __skein_fuel")
+	}
+	s[0] = v
+	return nil
+}
+
+func fuelSet(k *Kernel, s []uint64) error {
+	g, err := k.guest(s)
+	if err != nil {
+		return err
+	}
+	if !g.GlobalSet("__skein_fuel", s[1]) {
+		return errors.New("the program exports no mutable __skein_fuel")
+	}
+	return nil
+}
+
+// progMem: the program's memory [at, at+n), checked.
+func progMem(g engine.Instance, at, n uint32) ([]byte, error) {
+	m := g.Memory()
+	if uint64(at)+uint64(n) > uint64(len(m)) {
+		return nil, fmt.Errorf("program memory [%d, %d) is outside its %d bytes", at, uint64(at)+uint64(n), len(m))
+	}
+	return m[at : at+n], nil
+}
+
+// mem_read(instance, at, n, p): program [at, at+n) → kernel [p, p+n).
+func memRead(k *Kernel, s []uint64) error {
+	g, err := k.guest(s)
+	if err != nil {
+		return err
+	}
+	src, err := progMem(g, arg(s, 1), arg(s, 2))
+	if err != nil {
+		return err
+	}
+	dst, err := k.mem(arg(s, 3), arg(s, 2))
+	if err != nil {
+		return err
+	}
+	copy(dst, src)
+	return nil
+}
+
+// mem_write(instance, at, n, p): kernel [p, p+n) → program [at, at+n).
+func memWrite(k *Kernel, s []uint64) error {
+	g, err := k.guest(s)
+	if err != nil {
+		return err
+	}
+	dst, err := progMem(g, arg(s, 1), arg(s, 2))
+	if err != nil {
+		return err
+	}
+	src, err := k.mem(arg(s, 3), arg(s, 2))
+	if err != nil {
+		return err
+	}
+	copy(dst, src)
+	return nil
+}
+
+// run(instance, has_start, entry, n), in WP-K3's order: 1 the kernel aborted the program; a failure
+// of the kernel itself inside the run fails the kernel's call; -2 no such entry ("no <entry>"); 3 out
+// of fuel (`__skein_oog`); 16 + t a trap of class t; -1 anything else (its text); 0 returned.
+func engRun(k *Kernel, s []uint64) error {
+	e, err := k.memCopy(arg(s, 2), arg(s, 3))
+	if err != nil {
+		return err
+	}
+	g, err := k.guest(s)
+	if err != nil {
+		return err
+	}
+	r, err := k.run(g, arg(s, 1) != 0, string(e))
+	if err != nil {
+		return err
+	}
+	set(s, r)
+	return nil
+}
+
+var errAbort = errors.New("the kernel aborted the program")
+
+func (k *Kernel) run(g engine.Instance, hasStart bool, entry string) (int32, error) {
+	outer := k.aborted
+	k.aborted = false
+	defer func() { k.aborted = outer }()
+	var err error
+	if hasStart {
+		_, err = g.Call("__skein_start")
+	}
+	if err == nil {
+		if !g.HasExport(entry) {
+			k.engineErr = "no " + entry
+			return -2, nil
+		}
+		if _, err = g.Call(entry); err == nil {
+			return 0, nil
+		}
+	}
+	if k.aborted {
+		return 1, nil
+	}
+	if k.fault != nil {
+		return 0, k.fault
+	}
+	if k.dead != nil {
+		return 0, k.dead
+	}
+	if v, ok := g.GlobalGet("__skein_oog"); ok && uint32(v) != 0 {
+		return 3, nil
+	}
+	if c, ok := k.e.rt.TrapClass(err); ok {
+		return 16 + int32(c), nil
+	}
+	k.engineErr = err.Error()
+	return -1, nil
+}
+
+// trampoline: a program's function import `index` → skein_host_call(instance, index, nargs, memlen):
+// up to 16 arguments through skein_args (an i32 sign-extended to its i64 slot, an i64 as is, a float
+// as its bits); the result from slot 0 (an i32 its low 32 bits). The kernel answering 1 aborts the
+// program.
+func trampoline(fi engine.FuncImport, index int32) engine.HostDef {
+	params, results := fi.Params, fi.Results
+	return engine.HostDef{Module: fi.Module, Name: fi.Name, Params: params, Results: results, Fn: func(c engine.Caller, s []uint64) error {
+		gr := c.Data().(*guestRef)
+		k := gr.k
+		ap, err := k.x("skein_args")
+		if err != nil {
+			return err
+		}
+		n := min(len(params), 16)
+		slots, err := k.mem(uint32(ap), 16*8)
+		if err != nil {
+			return k.failHost(fmt.Errorf("skein_args: %w", err))
+		}
+		for j := 0; j < n; j++ {
+			v := s[j]
+			if params[j] == engine.I32 {
+				v = uint64(int64(int32(uint32(v))))
+			}
+			binary.LittleEndian.PutUint64(slots[8*j:], v)
+		}
+		var memLen uint32
+		if g := k.guests[gr.id]; g != nil {
+			memLen = uint32(len(g.Memory()))
+		}
+		r, err := k.x("skein_host_call", gr.id, index, int32(n), int32(memLen))
+		if err != nil {
+			return err
+		}
+		if r != 0 {
+			k.aborted = true
+			return errAbort
+		}
+		slots, err = k.mem(uint32(ap), 8)
+		if err != nil {
+			return k.failHost(fmt.Errorf("skein_args: %w", err))
+		}
+		v := binary.LittleEndian.Uint64(slots)
+		if len(results) > 0 {
+			if results[0] == engine.I32 {
+				v = uint64(uint32(v))
+			}
+			s[0] = v
+		}
+		return nil
+	}}
+}
