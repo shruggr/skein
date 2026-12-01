@@ -17,12 +17,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/shruggr/skein/host-go/store"
 )
 
 // The kernel driver against the Node host, case by case (plan D "GH1"): each case captured by
 // fixtures/record.ts from an unchanged src/host test and replayed on kernel.js by
-// fixtures/calls.ts is replayed here, machine by machine in frames.bin's order, over memSets
-// loaded from the bundles, with wasm-worker.ts's handling of the frames: every reply byte-equal,
+// fixtures/calls.ts is replayed here, machine by machine in frames.bin's order, over the sets of
+// one engine (store.Open: mem:, sqlite:, pebble: — GH2's; G0-INT) loaded from the bundles, with wasm-worker.ts's handling of the frames: every reply byte-equal,
 // every notice equal and in order, every wallet request equal (answered from the recorded pair),
 // the state pointer after every call equal, each set equal to its after.bundle; with Trace on, the
 // import-call transcript equal to calls.bin (the first differing call reported); Replay of each
@@ -220,7 +222,13 @@ func (tr *transcript) take(ev TraceEvent) {
 
 // ------------------------------------------------------------ a case
 
+type replayReport struct {
+	Set    string `json:"set"`
+	Report string `json:"report"`
+}
+
 type caseResult struct {
+	reports    []replayReport
 	calls      int
 	goMs       []callTime
 	transcript int
@@ -236,12 +244,15 @@ type callTime struct {
 
 type machine struct {
 	inst *Instance
-	set  *memSet
+	set  store.Set
+	name string
 	mode string
 }
 
 // runCase replays one case; trace: compare with calls.bin. A difference fails t (the first one).
-func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
+// spec: the engine the sets are in (store.Open); keep, when set, is handed the engine and the instance
+// sets (first-open order) before it closes.
+func runCase(t *testing.T, dir string, wasm []byte, trace bool, spec string, keep func(store.Engine, []string, []replayReport)) caseResult {
 	var res caseResult
 	fb, err := os.ReadFile(filepath.Join(dir, "frames.bin"))
 	if err != nil {
@@ -307,21 +318,25 @@ func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
 			problem = fmt.Sprintf(format, a...)
 		}
 	}
-	sets := map[string]*memSet{}
-	chain := func() *memSet {
-		if sets[chainSet] == nil {
-			sets[chainSet] = newMemSet(chainSet, nil)
-		}
-		return sets[chainSet]
+	eng, err := store.Open(spec)
+	if err != nil {
+		t.Fatal(err)
 	}
-	setOf := func(name string) *memSet {
-		if sets[name] == nil {
-			if name == chainSet {
-				return chain()
-			}
-			sets[name] = newMemSet(name, chain())
+	defer eng.Close()
+	sets := &engineSets{e: eng, open: map[string]store.Set{}}
+	setOf := func(name string) store.Set {
+		s, err := sets.set(name)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return sets[name]
+		return s
+	}
+	content := func(name string) string {
+		c, err := sets.content(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
 	}
 	var order []string
 	machines := map[int]*machine{}
@@ -378,12 +393,12 @@ func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
 				t.Fatal(err)
 			}
 			if !contains(order, name) {
-				if err := loadBundle(s, before); err != nil {
+				if err := store.ReadBundle(eng, name, before); err != nil {
 					t.Fatal(err)
 				}
 				order = append(order, name)
-			} else if want, _ := bundleContent(before); s.content() != want {
-				fail("%s: set %s differs from its before.bundle: %s", at, name, firstDiff(s.content(), want))
+			} else if want, _ := bundleContent(before); content(name) != want {
+				fail("%s: set %s differs from its before.bundle: %s", at, name, firstDiff(content(name), want))
 				continue
 			}
 			var inst *Instance
@@ -399,7 +414,7 @@ func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
 			if inst.m != m {
 				fail("%s: the engine numbered this machine %d", at, inst.m)
 			}
-			machines[m] = &machine{inst: inst, set: s, mode: r["mode"].(string)}
+			machines[m] = &machine{inst: inst, set: s, name: name, mode: r["mode"].(string)}
 		case "call":
 			mc := machines[m]
 			frame := r["frame"].([]byte)
@@ -433,7 +448,10 @@ func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
 				fail("%s %s: the reply differs:\n  go:   %s\n  node: %s", at, op, hx(reply), hx(want))
 			}
 			if mc.mode == "instance" {
-				st := mc.set.ptrs["state"]
+				st, _, err := mc.set.Pointer("state")
+				if err != nil {
+					t.Fatal(err)
+				}
 				want, _ := r["state"].([]byte)
 				if !bytes.Equal(st, want) || (st == nil) != (want == nil) {
 					fail("%s %s: the state pointer differs: go %s node %s", at, op, hx(st), hx(want))
@@ -450,8 +468,8 @@ func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if want, _ := bundleContent(after); mc.set.content() != want {
-				fail("%s: set %s differs from its after.bundle: %s", at, mc.set.name, firstDiff(mc.set.content(), want))
+			if want, _ := bundleContent(after); content(mc.name) != want {
+				fail("%s: set %s differs from its after.bundle: %s", at, mc.name, firstDiff(content(mc.name), want))
 			}
 			mc.inst.Close()
 			delete(machines, m)
@@ -489,13 +507,18 @@ func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
 			if name == chainSet {
 				continue
 			}
-			final := setOf(name)
-			src := final.readOnlyView()
-			dst := newMemSet(name, chain())
-			for cid, b := range src.blocks {
-				if codecOf([]byte(cid)) == 0x55 {
-					_ = dst.Put([]byte(cid), b)
+			src, err := eng.Set(name, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dst := setOf("replay/" + name)
+			if err := src.Entries(func(cid, b []byte) error {
+				if codecOf(cid) == 0x55 {
+					return dst.Put(cid, b)
 				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 			t0 := time.Now()
 			rep, err := e.Replay(src, dst)
@@ -504,6 +527,7 @@ func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
 				got = "error: " + err.Error()
 			}
 			res.goMs = append(res.goMs, callTime{-1, 0, "replay " + name, float64(time.Since(t0).Microseconds()) / 1000})
+			res.reports = append(res.reports, replayReport{Set: name, Report: got})
 			if k >= len(want) || want[k].Set != name || want[k].Report != got {
 				w := ""
 				if k < len(want) {
@@ -514,6 +538,9 @@ func runCase(t *testing.T, dir string, wasm []byte, trace bool) caseResult {
 			k++
 			res.replays++
 		}
+	}
+	if keep != nil {
+		keep(eng, order, res.reports)
 	}
 	if tr != nil {
 		res.transcript = tr.n
@@ -546,6 +573,10 @@ func contains(xs []string, x string) bool {
 
 // ------------------------------------------------------------ tests
 
+// TestCases: every case over each engine of SKEIN_GH1_ENGINES (default mem,sqlite,pebble), the
+// engine's files in SKEIN_GH1_STOREDIR (default a test temp dir). SKEIN_GH1_NOTRACE=1: no transcript
+// (timings). SKEIN_G0_HOMES=<dir>: the SQLite runs keep their store at <dir>/<case>/store.sqlite and
+// Go's replay reports in go-replays.json (fixtures/replay-home.ts replays them on kernel.js).
 func TestCases(t *testing.T) {
 	wasm := kernelWasm(t)
 	checkKernel(t, caseRoots[0], wasm)
@@ -553,26 +584,77 @@ func TestCases(t *testing.T) {
 		checkKernel(t, caseRoots[1], wasm)
 	}
 	trace := os.Getenv("SKEIN_GH1_NOTRACE") == ""
-	for _, dir := range caseDirs(t) {
-		dir := dir
-		t.Run(filepath.Base(dir), func(t *testing.T) {
-			t0 := time.Now()
-			res := runCase(t, dir, wasm, trace)
-			total, replays, largest := 0.0, 0.0, callTime{}
-			for _, c := range res.goMs {
-				if c.idx < 0 {
-					replays += c.ms
-					continue
-				}
-				total += c.ms
-				if c.ms > largest.ms {
-					largest = c
-				}
+	engines := strings.Split(envOr("SKEIN_GH1_ENGINES", "mem,sqlite,pebble"), ",")
+	homes := os.Getenv("SKEIN_G0_HOMES")
+	for _, kind := range engines {
+		kind := kind
+		t.Run(kind, func(t *testing.T) {
+			for _, dir := range caseDirs(t) {
+				dir := dir
+				name := filepath.Base(dir)
+				t.Run(name, func(t *testing.T) {
+					base := os.Getenv("SKEIN_GH1_STOREDIR")
+					if base == "" {
+						base = t.TempDir()
+					} else {
+						base = filepath.Join(base, kind, name)
+						_ = os.RemoveAll(base)
+						if err := os.MkdirAll(base, 0o755); err != nil {
+							t.Fatal(err)
+						}
+						defer os.RemoveAll(base)
+					}
+					var keep func(store.Engine, []string, []replayReport)
+					spec := "mem:"
+					switch kind {
+					case "sqlite":
+						spec = "sqlite:" + filepath.Join(base, "store.sqlite")
+						if homes != "" {
+							h := filepath.Join(homes, name)
+							_ = os.RemoveAll(h)
+							if err := os.MkdirAll(h, 0o755); err != nil {
+								t.Fatal(err)
+							}
+							spec = "sqlite:" + filepath.Join(h, "store.sqlite")
+							keep = func(_ store.Engine, _ []string, reps []replayReport) {
+								b, _ := json.MarshalIndent(reps, "", " ")
+								if err := os.WriteFile(filepath.Join(h, "go-replays.json"), b, 0o644); err != nil {
+									t.Fatal(err)
+								}
+							}
+						}
+					case "pebble":
+						spec = "pebble:" + filepath.Join(base, "pebble")
+					case "mem":
+					default:
+						t.Fatalf("no engine %q", kind)
+					}
+					t0 := time.Now()
+					res := runCase(t, dir, wasm, trace, spec, keep)
+					total, replays, largest := 0.0, 0.0, callTime{}
+					for _, c := range res.goMs {
+						if c.idx < 0 {
+							replays += c.ms
+							continue
+						}
+						total += c.ms
+						if c.ms > largest.ms {
+							largest = c
+						}
+					}
+					t.Logf("equal over %s: %d calls, %d replays, transcript %d calls (trace %v); Go %.0f ms in calls (largest: record %d, m%d %s, %.1f ms), %.0f ms in replays; wall %.1f s; Node: %s",
+						kind, res.calls, res.replays, res.transcript, trace, total, largest.idx, largest.m, largest.op, largest.ms, replays, time.Since(t0).Seconds(), nodeTimes(dir))
+				})
 			}
-			t.Logf("equal: %d calls, %d replays, transcript %d calls (trace %v); Go %.0f ms in calls (largest: record %d, m%d %s, %.1f ms), %.0f ms in replays; wall %.1f s; Node: %s",
-				res.calls, res.replays, res.transcript, trace, total, largest.idx, largest.m, largest.op, largest.ms, replays, time.Since(t0).Seconds(), nodeTimes(dir))
 		})
 	}
+}
+
+func envOr(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
 }
 
 // nodeTimes: the live run's call times (timings.json, send-to-reply on the host's main thread)
