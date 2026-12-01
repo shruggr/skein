@@ -73,7 +73,17 @@ func serveHTTPWith(base context.Context, h host.Host, handler http.Handler) (*se
 }
 
 // close stops the service: the handler removed, every connection (its stream) closed (p2p.ts closeHttp:
-// `server.closeAllConnections()`).
+// `server.closeAllConnections()`). An answer whose handler has just returned is written out first: Node's
+// `res.end()` puts an answer's last bytes on its stream at once, so closing the connections after it never cuts an
+// answer already ended (the host ends its event streams before its nodes stop: router.ts shutdown); net/http
+// writes them after the handler returns, on the connection's goroutine. So a short Shutdown first (each connection
+// closed once idle — its answer written; at most closeGrace), then Close cuts what is still in progress, as before.
 func (s *server) close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), closeGrace)
+	defer cancel()
+	_ = s.srv.Shutdown(ctx)
 	return s.srv.Close()
 }
+
+// closeGrace bounds how long a node's stop waits for answers being written (one still in progress is cut after it).
+const closeGrace = 100 * time.Millisecond

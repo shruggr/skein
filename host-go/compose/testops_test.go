@@ -38,7 +38,7 @@ import (
 
 // allTestOps: every op I.19 names (the host's, built or not yet), and Open Exchange's two.
 var allTestOps = []string{"settled", "create", "headers", "routes", "holders", "submit", "local", "proof", "status", "catchup",
-	"chain-tip", "hydrate", "forget-sessions", "p2p", "p2p-declare", "p2p-connect", "p2p-subscribers", "p2p-fetch",
+	"chain-tip", "hydrate", "forget-sessions", "p2p", "p2p-declare", "p2p-connect", "p2p-subscribers", "p2p-fetch", "p2p-fetch-body",
 	"sync-reconnect", "frames", "fault", "idle", "folds-ensure"}
 
 func keyOf(label string) *ec.PrivateKey {

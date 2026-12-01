@@ -7,7 +7,9 @@ package compose
 //	p2p-declare      {handle, topics}                           → {}                             p2p Declare
 //	p2p-connect      {handle, peer, addrs}                      → {}                             p2p Connect
 //	p2p-subscribers  {handle, topic}                            → result: [peer]                 p2p Subscribers
-//	p2p-fetch        {handle, peer, method, url, headers, body} → {status, headers, body}       p2p Fetch (the Go node as the client)
+//	p2p-fetch        {handle, peer, method, url, headers, body, stream?} → {status, headers, body} p2p Fetch (the Go node as the client)
+//	                 with stream: true                          → {status, headers, id}          at the answer's head; its body read on
+//	p2p-fetch-body   {id}                                       → {body} | the body's error      the rest of that body, when it ends
 //	sync-reconnect   {handle, app, topic, peer}                 → {}                             Sync.Reconnect (it runs on; `settled` waits)
 //	frames           {clear?}                                   → result: [frame]                the recording transport (testtap.go)
 //	fault            {match, when: before|after, once}          → {}                             the recording transport drops one
@@ -19,10 +21,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/shruggr/skein/host-go/door"
 	"github.com/shruggr/skein/host-go/host"
@@ -31,7 +36,7 @@ import (
 )
 
 func init() {
-	TestOps = append(TestOps, "catchup", "p2p", "p2p-declare", "p2p-connect", "p2p-subscribers", "p2p-fetch", "sync-reconnect", "frames", "fault")
+	TestOps = append(TestOps, "catchup", "p2p", "p2p-declare", "p2p-connect", "p2p-subscribers", "p2p-fetch", "p2p-fetch-body", "sync-reconnect", "frames", "fault")
 	for k, v := range p2pOps {
 		testOps[k] = v
 	}
@@ -75,7 +80,7 @@ var p2pOps = map[string]testOp{
 	"p2p-subscribers": {map[string]string{"handle": "string", "topic": "string"}, needP2P(func(h *Host, a args) (any, error) {
 		return h.P2P.Subscribers(a.str("handle"), a.str("topic")), nil
 	})},
-	"p2p-fetch": {map[string]string{"handle": "string", "peer": "string", "method": "string", "url": "string", "headers": "object", "body": "string"}, needP2P(func(h *Host, a args) (any, error) {
+	"p2p-fetch": {map[string]string{"handle": "string", "peer": "string", "method": "string", "url": "string", "headers": "object", "body": "string", "stream": "boolean?"}, needP2P(func(h *Host, a args) (any, error) {
 		body, err := a.bytes("body")
 		if err != nil {
 			return nil, err
@@ -97,11 +102,6 @@ var p2pOps = map[string]testOp{
 		if err != nil {
 			return nil, err
 		}
-		defer res.Body.Close()
-		b, err := io.ReadAll(res.Body)
-		if err != nil {
-			return nil, err
-		}
 		names := make([]string, 0, len(res.Header))
 		for k := range res.Header {
 			names = append(names, k)
@@ -111,7 +111,25 @@ var p2pOps = map[string]testOp{
 		for _, k := range names {
 			ho = append(ho, door.KV{K: strings.ToLower(k), V: strings.Join(res.Header.Values(k), ", ")})
 		}
+		// stream: the answer at its head (as a fetch resolves: Node's undici fetch, the adapter's Response), the body
+		// read on and handed over by op p2p-fetch-body — an event stream held open by the peer is answered at all.
+		if stream, _ := a.line["stream"].(bool); stream {
+			id := h.bodies.read(res.Body)
+			return door.Obj{{K: "status", V: res.StatusCode}, {K: "headers", V: ho}, {K: "id", V: id}}, nil
+		}
+		defer res.Body.Close()
+		b, err := io.ReadAll(res.Body)
+		if err != nil {
+			return nil, err
+		}
 		return door.Obj{{K: "status", V: res.StatusCode}, {K: "headers", V: ho}, {K: "body", V: base64.StdEncoding.EncodeToString(b)}}, nil
+	})},
+	"p2p-fetch-body": {map[string]string{"id": "string"}, needP2P(func(h *Host, a args) (any, error) {
+		b, err := h.bodies.take(a.str("id"))
+		if err != nil {
+			return nil, err
+		}
+		return door.Obj{{K: "body", V: base64.StdEncoding.EncodeToString(b)}}, nil
 	})},
 	"sync-reconnect": {map[string]string{"handle": "string", "app": "string", "topic": "string", "peer": "string"}, needP2P(func(h *Host, a args) (any, error) {
 		h.Sync.Reconnect(a.str("handle"), a.str("app"), a.str("topic"), a.str("peer"))
@@ -151,4 +169,48 @@ func (c *catchupP2P) Publish(_ string, topic string, body []byte) (int, error) {
 		body  []byte
 	}{topic, append([]byte(nil), body...)})
 	return 0, nil
+}
+
+// bodyTable: the bodies op p2p-fetch (stream) left being read, each until it ends; op p2p-fetch-body takes one.
+type bodyTable struct {
+	mu sync.Mutex
+	n  int
+	m  map[string]chan bodyResult
+}
+
+type bodyResult struct {
+	b   []byte
+	err error
+}
+
+// read starts reading body to its end (closing it); its id.
+func (t *bodyTable) read(body io.ReadCloser) string {
+	t.mu.Lock()
+	t.n++
+	id := strconv.Itoa(t.n)
+	if t.m == nil {
+		t.m = map[string]chan bodyResult{}
+	}
+	ch := make(chan bodyResult, 1)
+	t.m[id] = ch
+	t.mu.Unlock()
+	go func() {
+		defer body.Close()
+		b, err := io.ReadAll(body)
+		ch <- bodyResult{b, err}
+	}()
+	return id
+}
+
+// take waits for body id to end: what it read, or its error. Once.
+func (t *bodyTable) take(id string) ([]byte, error) {
+	t.mu.Lock()
+	ch, ok := t.m[id]
+	delete(t.m, id)
+	t.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("p2p-fetch-body: no body %s (p2p-fetch with stream: true answers its id; each is taken once)", id)
+	}
+	r := <-ch
+	return r.b, r.err
 }

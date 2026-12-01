@@ -582,3 +582,42 @@ func TestServerSurvives(t *testing.T) {
 	_ = s.Close()
 	ok("after Host 'a b'")
 }
+
+// TestServerCloseWritesAnAnswerJustEnded (G3-INT): a node's HTTP service, stopped the moment a held answer has been
+// ended (the host ends its event streams before its nodes stop, as router.ts shutdown does), writes that answer out
+// first — Node's res.end() puts the last bytes on the stream at once; net/http writes them after the handler
+// returns — so the peer reads it to its end, never cut (server.close: a short Shutdown before Close). Twenty times
+// (without the grace one try in twenty or so was cut: "unexpected EOF").
+func TestServerCloseWritesAnAnswerJustEnded(t *testing.T) {
+	warm(t)
+	for i := 0; i < 20; i++ {
+		end := make(chan struct{})
+		held := func(func() []string) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("content-type", "text/event-stream")
+				w.WriteHeader(200)
+				w.(http.Flusher).Flush()
+				<-end
+				io.WriteString(w, "data: last\n\n")
+			})
+		}
+		b := ffHost(t, "srv", held)
+		a := ffHost(t, "ask", nil)
+		res, err := get(a, "ask", tcpAddr(b, "srv"), "/events/", context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		close(end) // the answer ended (the host's events.stop()), and at once the service stops
+		b.mu.Lock()
+		n := b.byHandle["srv"]
+		b.mu.Unlock()
+		_ = n.srv.close()
+		body, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err != nil || string(body) != "data: last\n\n" {
+			t.Fatalf("try %d: the answer ended just before the service stopped: %q, %v (want it whole)", i, body, err)
+		}
+		_ = a.Stop()
+		_ = b.Stop()
+	}
+}

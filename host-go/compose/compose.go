@@ -122,6 +122,8 @@ type Host struct {
 
 	tap *tap // the test ops' recording transport (SKEIN_TEST_CONTROL=on with libp2p)
 
+	bodies bodyTable // op p2p-fetch with `stream`: the answers' bodies still being read (op p2p-fetch-body)
+
 	testLines *[]string // tests: the lines Log was given
 
 	servers *front.Servers
@@ -299,6 +301,13 @@ func (h *Host) Close() error {
 		var errs []error
 		if h.Sync != nil {
 			h.Sync.Stop()
+		}
+		// The open event streams ended (each held response finished, its last chunk written) BEFORE the chain
+		// services and the libp2p nodes stop — router.ts shutdown: `this.events.stop()` before `this.p2p?.stop()`
+		// — so a peer reading one over a direct connection sees it END, not cut (G3: p2p-fetch-failures test 8
+		// with a Go host stopping; build-G3.md finding). host.Close's Followers.Stop finds none left.
+		if h.Streams != nil {
+			h.Streams.Stop()
 		}
 		if h.Broadcast != nil {
 			errs = append(errs, h.Broadcast.Stop())
