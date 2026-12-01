@@ -1,0 +1,349 @@
+package boot
+
+import (
+	"context"
+	"crypto/sha1"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/ipfs/go-cid"
+	mh "github.com/multiformats/go-multihash"
+
+	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/kernel"
+	"github.com/shruggr/skein/gohost/kernelwasm"
+	"github.com/shruggr/skein/gohost/keys"
+	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/store/mem"
+	"github.com/shruggr/skein/gohost/store/pebble"
+)
+
+// The repository root (gohost/boot → ..).
+var root = filepath.Join("..", "..")
+
+// The node's handle in these tests (the stores are opened with it).
+const nodeHandle = "chain"
+
+var (
+	enginesOnce sync.Once
+	engines     []*kernel.Engine
+	engineNames []string
+	enginesErr  error
+)
+
+func allEngines(t testing.TB) ([]*kernel.Engine, []string) {
+	enginesOnce.Do(func() {
+		for _, b := range enginetest.Backends() {
+			e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes())
+			if err != nil {
+				enginesErr = fmt.Errorf("%s: %w", b.Name, err)
+				return
+			}
+			engines = append(engines, e)
+			engineNames = append(engineNames, b.Name)
+		}
+	})
+	if enginesErr != nil {
+		t.Fatal(enginesErr)
+	}
+	return engines, engineNames
+}
+
+// eachEngine: f on every backend (wazero; wasmtime under its tag).
+func eachEngine(t *testing.T, f func(t *testing.T, e *kernel.Engine)) {
+	es, names := allEngines(t)
+	for i, e := range es {
+		t.Run(names[i], func(t *testing.T) { f(t, e) })
+	}
+}
+
+// firstEngine: the default backend.
+func firstEngine(t testing.TB) *kernel.Engine {
+	es, _ := allEngines(t)
+	return es[0]
+}
+
+// eachStore: the in-memory store and Pebble in a temp dir.
+func eachStore(t *testing.T, f func(t *testing.T, s store.Engine)) {
+	t.Run("mem", func(t *testing.T) { f(t, mem.New(nodeHandle)) })
+	t.Run("pebble", func(t *testing.T) { f(t, pebbleStore(t, t.TempDir())) })
+}
+
+func pebbleStore(t testing.TB, dir string) *pebble.Engine {
+	p, err := pebble.Open(dir, pebble.Options{Node: nodeHandle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	return p
+}
+
+var masterKey, _ = ec.NewPrivateKey()
+
+// newMaker: a pool and a Maker over s (master-key mode, regtest, domain localhost).
+func newMaker(t testing.TB, e *kernel.Engine, s store.Engine) (*Maker, *pool.Pool, *keys.Keys) {
+	t.Helper()
+	p, err := pool.New(pool.Config{Engine: e, Store: s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	k := keys.Master(masterKey, 0)
+	return New(Config{Pool: p, Store: s, Keys: k, Domain: "localhost", Network: "regtest", Node: nodeHandle}), p, k
+}
+
+// copyDir: a plain copy of the regular files under from into to.
+func copyDir(t testing.TB, from, to string) {
+	t.Helper()
+	err := filepath.WalkDir(from, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(from, p)
+		dst := filepath.Join(to, rel)
+		if d.IsDir() {
+			return os.MkdirAll(dst, 0o755)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		in, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			out.Close()
+			return err
+		}
+		return out.Close()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func write(t testing.TB, path, text string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// image: a folder with images/default's etc/ and an etc/apps.json installing the given entries.
+func image(t testing.TB, dir string, install ...string) string {
+	t.Helper()
+	copyDir(t, filepath.Join(root, "images", "default", "etc"), filepath.Join(dir, "etc"))
+	b, _ := jsonList(install)
+	write(t, filepath.Join(dir, "etc", "apps.json"), `{"install": `+b+`}`)
+	return dir
+}
+
+func jsonList(l []string) (string, error) {
+	s := "["
+	for i, x := range l {
+		if i > 0 {
+			s += ", "
+		}
+		s += fmt.Sprintf("%q", x)
+	}
+	return s + "]", nil
+}
+
+// layout: a temp dir with node/ (installs ../chain), ov/ (installs ../overlay), and chain/,
+// overlay/ copied from the committed kernel-zig/test/boot fixtures (or from chainDir / overlayDir
+// when given: their etc/ and bin/).
+type layout struct{ dir, node, ov, chain, overlay string }
+
+func newLayout(t testing.TB, chainDir, overlayDir string) layout {
+	t.Helper()
+	d := t.TempDir()
+	l := layout{dir: d, node: filepath.Join(d, "node"), ov: filepath.Join(d, "ov"), chain: filepath.Join(d, "chain"), overlay: filepath.Join(d, "overlay")}
+	image(t, l.node, "../chain")
+	image(t, l.ov, "../overlay")
+	if chainDir == "" {
+		copyDir(t, filepath.Join(root, "kernel-zig", "test", "boot", "chain"), l.chain)
+	} else {
+		copyDir(t, filepath.Join(chainDir, "etc"), filepath.Join(l.chain, "etc"))
+		copyDir(t, filepath.Join(chainDir, "bin"), filepath.Join(l.chain, "bin"))
+	}
+	if overlayDir == "" {
+		copyDir(t, filepath.Join(root, "kernel-zig", "test", "boot", "overlay-a5"), l.overlay)
+	} else {
+		copyDir(t, filepath.Join(overlayDir, "etc"), filepath.Join(l.overlay, "etc"))
+		copyDir(t, filepath.Join(overlayDir, "bin"), filepath.Join(l.overlay, "bin"))
+	}
+	return l
+}
+
+// rows: how many rows the instance's routes hold (a view).
+func rows(t testing.TB, p *pool.Pool, h string) int {
+	t.Helper()
+	n := -1
+	if err := p.View(context.Background(), h, func(c *pool.Call) error {
+		r, err := c.Op("routes", nil)
+		if err != nil {
+			return err
+		}
+		if r.Error != "" {
+			return errors.New(r.Error)
+		}
+		v, err := dagcbor.Map(r.OK)
+		if err != nil {
+			return err
+		}
+		n = len(v["rows"].([]any))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// hasState: whether set h has a state pointer.
+func hasState(t testing.TB, s store.Engine, h string) bool {
+	t.Helper()
+	w, err := s.Writer(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ok, err := w.Pointer("state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ok
+}
+
+// spy: a store.Engine that counts what is written to each set, and can fail (or exit the process
+// at) a set's n-th pointer-moving commit, its first Put, or PutRecords.
+type spy struct {
+	store.Engine
+
+	mu      sync.Mutex
+	puts    map[string]int
+	writers map[string]int
+	commits map[string]int
+
+	failCommit map[string]int // set → which pointer-moving commit fails (1-based)
+	exitAt     string         // "put:<set>" | "commit:<set>:<n>" | "records"
+}
+
+func newSpy(e store.Engine) *spy {
+	return &spy{Engine: e, puts: map[string]int{}, writers: map[string]int{}, commits: map[string]int{}, failCommit: map[string]int{}}
+}
+
+func (s *spy) count(m map[string]int, k string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return m[k]
+}
+
+func (s *spy) Writer(set string) (store.Store, error) {
+	w, err := s.Engine.Writer(set)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.writers[set]++
+	s.mu.Unlock()
+	return &spyStore{Store: w, s: s, set: set}, nil
+}
+
+func (s *spy) PutRecords(recs ...store.KV) error {
+	err := s.Engine.PutRecords(recs...)
+	if err == nil && s.exitAt == "records" {
+		os.Exit(3)
+	}
+	return err
+}
+
+type spyStore struct {
+	store.Store
+	s     *spy
+	set   string
+	moves bool
+}
+
+func (w *spyStore) Put(c, b []byte) error {
+	if w.s.exitAt == "put:"+w.set {
+		os.Exit(3)
+	}
+	w.s.mu.Lock()
+	w.s.puts[w.set]++
+	w.s.mu.Unlock()
+	return w.Store.Put(c, b)
+}
+
+func (w *spyStore) Begin() error { w.moves = false; return w.Store.Begin() }
+
+func (w *spyStore) SetPointer(name string, c, expected []byte) error {
+	w.moves = true
+	return w.Store.SetPointer(name, c, expected)
+}
+
+func (w *spyStore) Commit() error {
+	if !w.moves {
+		return w.Store.Commit()
+	}
+	w.moves = false
+	w.s.mu.Lock()
+	w.s.commits[w.set]++
+	n := w.s.commits[w.set]
+	fail := w.s.failCommit[w.set] == n
+	w.s.mu.Unlock()
+	if fail {
+		w.Store.Rollback()
+		return errors.New("spy: the disk is full")
+	}
+	err := w.Store.Commit()
+	if err == nil && w.s.exitAt == fmt.Sprintf("commit:%s:%d", w.set, n) {
+		os.Exit(3)
+	}
+	return err
+}
+
+func newMemStore() *mem.Engine { return mem.New(nodeHandle) }
+
+func newPebble(t testing.TB) *pebble.Engine { return pebbleStore(t, t.TempDir()) }
+
+func mustHash(b []byte) []byte {
+	h, err := mh.Sum(b, mh.SHA2_256, -1)
+	if err != nil {
+		panic(err)
+	}
+	return h
+}
+
+// gitCID: the git-raw CID of a blob with these bytes.
+func gitCID(t testing.TB, b []byte) cid.Cid {
+	t.Helper()
+	h := sha1.New()
+	h.Write(prefix(int64(len(b))))
+	h.Write(b)
+	c, err := blobCID(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func openPebble(dir string) (*pebble.Engine, error) {
+	return pebble.Open(dir, pebble.Options{Node: nodeHandle})
+}
