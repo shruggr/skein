@@ -65,6 +65,7 @@ type fakeHost struct {
 	carried                      []machine.Arrival
 	wallets                      map[string]*wallet.Wallet
 	hydrateErr                   error
+	carryFn                      func(handle string, a machine.Arrival) (door.Outcome, error)
 }
 
 func (h *fakeHost) Row(handle string) (hostdb.Row, bool) {
@@ -136,6 +137,9 @@ func (h *fakeHost) Wallet(handle string) (*wallet.Wallet, error) {
 }
 func (h *fakeHost) Carry(_ context.Context, handle string, a machine.Arrival) (door.Outcome, error) {
 	h.carried = append(h.carried, a)
+	if h.carryFn != nil {
+		return h.carryFn(handle, a)
+	}
 	rec, err := cbor.Encode(a.Request)
 	if err != nil {
 		return door.Outcome{}, err
