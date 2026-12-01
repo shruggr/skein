@@ -8,9 +8,13 @@ package images
 import (
 	"errors"
 	"fmt"
+
+	"github.com/shruggr/skein/host-go/machine"
 )
 
 // Kernel is what the loader asks of an instance's machine (*machine.Machine satisfies it).
+var _ Kernel = (*machine.Machine)(nil)
+
 type Kernel interface {
 	Tip() ([]byte, error)
 	HasBlock([]byte) (bool, error)
@@ -31,6 +35,14 @@ type Booted struct {
 }
 
 var errHasLog = errors.New("the store already has a log: boot only into an empty store")
+
+// Boot is boot.ts boot for a tree (:212-237) through the machine of an empty store: the tree's objects
+// pre-filled, the image's apps installed at birth (installAtBirth: ReadStoredApp, PlanInstall,
+// PlanRootRoute, their call permissions), the claim-row rule, the genesis record and its entry stamped
+// `time` (the host's). The kernel processes the genesis when the instance starts.
+func Boot(m Kernel, img Image, c GenesisConfig, time machine.Stamp) (Booted, error) {
+	return boot(m, img, c, [2]int64(time))
+}
 
 // boot is Boot with the stamp as [sec, nsec].
 func boot(k Kernel, img Image, c GenesisConfig, time [2]int64) (Booted, error) {
