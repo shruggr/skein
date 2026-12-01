@@ -158,7 +158,10 @@ type jsonParser struct {
 	pos int
 }
 
-// parseJSON is JSON.parse(text). Its syntax-error texts are Go's own (V8's are engine texts).
+// ParseJSON is JSON.parse(text) into the values the loader reads (an object keeps its key order, a
+// number is a float64). Its syntax-error texts are Go's own (V8's are engine texts).
+func ParseJSON(text string) (any, error) { return parseJSON(text) }
+
 func parseJSON(text string) (any, error) {
 	p := &jsonParser{s: []byte(text)}
 	p.ws()

@@ -275,10 +275,14 @@ func truthy(v any) bool {
 	return true
 }
 
-// CheckManifest is manifest.ts checkManifest: a manifest (a JSON value) checked and normalised.
+// CheckManifest is manifest.ts checkManifest: a manifest checked and normalised — a JSON value from
+// ParseJSON (its key order is the order problems are found in), or a map (read in DAG-CBOR key order).
 // has: whether the tree has a file at the path. A refusal is a *ManifestError.
 func CheckManifest(json any, has func(string) bool) (*Checked, error) {
 	var bad []string
+	if mm, isMap := json.(map[string]any); isMap && mm != nil {
+		json = toObj(mm)
+	}
 	m, ok := json.(*jsObj)
 	if !ok || m == nil {
 		return nil, &ManifestError{Problems: []string{"not a JSON object"}}
@@ -520,4 +524,25 @@ func missingInterfaces(requires []string, installed []any) []string {
 		}
 	}
 	return out
+}
+
+// toObj: a map as a JSON object, its keys in DAG-CBOR order (nested maps likewise).
+func toObj(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		o := newObj()
+		for _, k := range keysOf(x) {
+			o.set(k, toObj(x[k]))
+		}
+		return o
+	case []any:
+		a := make([]any, len(x))
+		for i, e := range x {
+			a[i] = toObj(e)
+		}
+		return a
+	case int64:
+		return float64(x)
+	}
+	return v
 }

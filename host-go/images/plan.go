@@ -199,8 +199,8 @@ func mergeConfigObj(base any, over map[string]any) *jsObj {
 	return out
 }
 
-// GrantsOf is plan.ts grantsOf: the grants a manifest asks for (its calls and services), as adds.
-func GrantsOf(caller string, manifest *jsObj) []GrantOp {
+// grantsOf is plan.ts grantsOf: the grants a manifest asks for (its calls and services), as adds.
+func grantsOf(caller string, manifest *jsObj) []GrantOp {
 	var out []GrantOp
 	if calls, ok := manifest.get("calls"); ok && isMap(calls) {
 		for _, callee := range keysOf(calls) {
@@ -571,7 +571,7 @@ func PlanInstall(t *AppTree, v *View, modules Objects) (*Plan, error) {
 			all = append(all, r)
 		}
 	}
-	asked := GrantsOf(name, m)
+	asked := grantsOf(name, m)
 	askedKeys := map[string]bool{}
 	for _, g := range asked {
 		askedKeys[g.key()] = true
