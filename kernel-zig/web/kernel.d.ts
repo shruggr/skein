@@ -16,6 +16,11 @@ export interface ShimStore {
 }
 
 export interface Peers {
+  /**
+   * The kernel's blocking requests: `wallet` (v: dag-cbor bytes of a BRC-100 wire frame) and, WP-K5, `chain`
+   * (v: dag-cbor {op: "register", body, callback} → {pass: {ticket: bytes(16)}} | {reject: {status, code?, reason}};
+   * {op: "state"} → {root: CID | null}). `{error}`: the request failed (its text reaches the refusal).
+   */
   request?(op: string, v: Uint8Array): { ok: Uint8Array } | { error: string };
   notify?(op: string, v: Uint8Array | string): void;
 }

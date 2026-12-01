@@ -46,6 +46,12 @@
 //   off(name, len, fn, fn_len) → 0 (0.5.3) the calling app's one subscription of `fn` to
 //                                  `name` ends (the same two arguments as `on`; its others to
 //                                  `name` stay), when the step ends without error
+//   chain(frame, len, out, cap) → n   (WP-K5) the chain service: dag-cbor {op: "state"} → {root:
+//                                  <the chain state record's CID> | null} — the instance's own app
+//                                  `chain`'s head, else the install's node's (the host's). For an
+//                                  unlogged call only (a check at CHECK, a read, a kernel call):
+//                                  refused in a step and a recheck; never recorded. The calling
+//                                  app holds the `chain` service (grants.zig)
 // putblock also takes bitcoin-tx / bitcoin-block (dbl-sha2-256) CIDs. The `deadline` and
 // `authfetch` imports are gone (skein next): a module importing them still links (wasi.zig `bind`:
 // an unknown name), and a call answers 52.
@@ -99,7 +105,13 @@ pub const Host = struct {
     on: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void = noOn,
     /// 0.5.3: end the calling app's one subscription of a function to a name (on.zig).
     off: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void = noOff,
+    /// WP-K5: the chain service: dag-cbor {op: "state"} → dag-cbor {root: <cid> | null}.
+    chain: *const fn (imp: *Imports, frame: []const u8) Err![]const u8 = noChain,
 };
+
+fn noChain(imp: *Imports, _: []const u8) Err![]const u8 {
+    return imp.failWith("chain: this host has no chain service");
+}
 
 fn noCallAs(imp: *Imports, _: []const u8, _: []const u8, _: []const u8, _: []const u8) Err![]const u8 {
     return imp.failWith("callAs: this host makes no named calls");
@@ -423,6 +435,7 @@ pub const Imports = struct {
                 return 0;
             },
             .wallet => return imp.out(p, try h.wallet(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
+            .chain => return imp.out(p, try h.chain(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
             .emit => return imp.out(p, try h.emit(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
             .call => {
                 const prog = try imp.alloc.dupe(u8, try imp.cidAt(p, a[0], a[1]));

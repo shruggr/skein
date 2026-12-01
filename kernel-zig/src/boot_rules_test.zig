@@ -279,21 +279,50 @@ test "boot: the overlay as it is today — with chain first; alone or before cha
     try refused(try boot(a, &mem, before.items(), &.{ overlay, chain }, null), "requires chain/1");
 }
 
-test "boot: the A5-shaped overlay is refused today only for its service; WP-K4 flipped its rows, WP-K5 flips the rest (Q2)" {
+/// The A5-shaped overlay fixture's rows (test/boot/overlay-a5/etc/app.json), in its order.
+pub const a5_keys = [_][]const u8{
+    "path /overlay/submit",                                  "path /overlay/sync",
+    "event overlay/chain",                                   "path /overlay/submitted",
+    "path /overlay/synced",                                  "path /overlay/register",
+    "path /overlay/deregister",                              "path /overlay/registerLookup",
+    "path /overlay/deregisterLookup",                        "path /overlay/lookup",
+    "path /overlay/listTopicManagers",                       "path /overlay/listLookupServiceProviders",
+    "path /overlay/getDocumentationForTopicManager",         "path /overlay/getDocumentationForLookupServiceProvider",
+    "path /overlay/holds",                                   "path /overlay/anchors",
+    "path /overlay/admitted",                                "path /overlay/syncFrame",
+};
+
+test "boot: the A5-shaped overlay boots — its handler-less rows (WP-K4) and its chain service (WP-K5); no app chain (Q1, Q2)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var mem = Mem.init(a);
     const a5 = try entry(a, &mem, "overlay-a5");
     var img = try image(a, &mem, "{\"install\": [\"../overlay-a5\"]}");
-    const out = try boot(a, &mem, img.items(), &.{a5}, null);
-    // FLIP-K5: `chain` is not yet a kernel service (grants.services_known).
-    try refused(out, "services: a list of kernel services (signer)");
-    // FLIPPED by WP-K4: a request row with no handler, naming its `callback` and checks, is a row now —
-    // nothing about the rows is refused.
-    try testing.expect(std.mem.indexOf(u8, out.refused, "routes[") == null);
-    // Once K5 has merged this boot succeeds with own_chain false, services {overlay: ["chain"]} and
-    // its `chain.beef` checks accepted as the chain service's (Q1): K5 rewrites this test.
+    // FLIPPED by WP-K5: `chain` is a kernel service (grants.services_known); with WP-K4's rows the boot succeeds.
+    const p = try ok(try boot(a, &mem, img.items(), &.{a5}, null));
+    try testing.expect(!p.own_chain);
+    try expectNames(&.{"overlay"}, p.apps);
+    const svc = p.genesis.get("services").?;
+    try testing.expectEqual(@as(usize, 1), svc.map.len);
+    try testing.expectEqualStrings("overlay", svc.map[0].key);
+    try testing.expectEqual(@as(usize, 1), svc.map[0].value.array.len);
+    try testing.expectEqualStrings("chain", svc.map[0].value.array[0].string);
+    // The image's five kernel rows, then the fixture's in its order.
+    const keys = try keysOf(a, p);
+    try testing.expectEqual(@as(usize, 5 + a5_keys.len), keys.len);
+    for (a5_keys, keys[5..]) |w, g| try testing.expectEqualStrings(w, g);
+    // The submit and sync rows: no handler, their callback and answer, `chain.beef` accepted as the
+    // chain service's (no app chain; the overlay asks `services: ["chain"]`).
+    const rows = p.genesis.get("routes").?.array;
+    for ([_][2][]const u8{ .{ "/overlay/submitted", "overlay.overlay.admits" }, .{ "/overlay/synced", "chain.beef" } }, rows[5..7]) |want, r| {
+        try testing.expect(r.get("handler") == null);
+        try testing.expectEqualStrings("overlay/chain", r.get("callback").?.string);
+        try testing.expectEqualStrings(want[0], r.get("answer").?.string);
+        try testing.expectEqualStrings(want[1], r.get("checks").?.array[0].string);
+    }
+    try testing.expectEqualStrings("chain.beef", rows[5].get("checks").?.array[1].string);
+    try testing.expectEqualStrings("chain", rows[7].get("service").?.string);
 }
 
 test "boot (WP-K4): a row with no handler is an app's — its callback an event under the app's own name, its answer a path under its own; never root's own" {
@@ -804,8 +833,12 @@ test "boot: grants at birth and the claim row; the instance's facts (R18-R22, R7
     const facts = [_]struct { id: []const u8, handle: []const u8, domain: []const u8, network: ?[]const u8, want: []const u8 }{
         .{ .id = &([_]u8{0x04} ++ [_]u8{1} ** 32), .handle = "a", .domain = "", .network = null, .want = "identity: not a public key" },
         .{ .id = &identity, .handle = "", .domain = "", .network = null, .want = "handle \"\": non-empty" },
-        .{ .id = &identity, .handle = "a/b", .domain = "", .network = null, .want = "no NUL and no /" },
-        .{ .id = &identity, .handle = "a\x00", .domain = "", .network = null, .want = "no NUL and no /" },
+        .{ .id = &identity, .handle = "a/b", .domain = "", .network = null, .want = "no NUL, no / and no white space" },
+        .{ .id = &identity, .handle = "a\x00", .domain = "", .network = null, .want = "no NUL, no / and no white space" },
+        // WP-K5 (ruling Q5): white space refused, so every instance can be a watcher at the chain node.
+        .{ .id = &identity, .handle = "a b", .domain = "", .network = null, .want = "no NUL, no / and no white space" },
+        .{ .id = &identity, .handle = "a\tb", .domain = "", .network = null, .want = "no NUL, no / and no white space" },
+        .{ .id = &identity, .handle = "a\n", .domain = "", .network = null, .want = "no NUL, no / and no white space" },
         .{ .id = &identity, .handle = "a", .domain = "x\x00", .network = null, .want = "domain: text with no NUL" },
         .{ .id = &identity, .handle = "a", .domain = "", .network = "mainnet", .want = "network \"mainnet\": main, test or regtest" },
     };

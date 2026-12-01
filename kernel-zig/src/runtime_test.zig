@@ -189,6 +189,16 @@ const World = struct {
     n: i64 = 1,
     /// WP-K2: emit notices counted (a test sets `rt.peers.emit = World.emit_`).
     emits: usize = 0,
+    /// WP-K5: the stand-in for the host's chain service (`Peers.chain`, chain_): every request it was
+    /// asked (dag-cbor), and what it answers — `chain_fail` a failure text; `{op: "state"}` →
+    /// `chain_state` as given, else {root: chain_root}; a register → `chain_reply` as given, else
+    /// {pass: {ticket: 16 × the request's number}}.
+    chain_asked: std.ArrayListUnmanaged([]const u8) = .empty,
+    chain_fail: ?[]const u8 = null,
+    chain_reply: ?Value = null,
+    chain_state: ?Value = null,
+    chain_root: ?[]const u8 = null,
+    chain_n: u8 = 0,
 
     fn a(w: *World) std.mem.Allocator {
         return w.arena.allocator();
@@ -210,6 +220,28 @@ const World = struct {
         const w: *World = @ptrCast(@alignCast(ctx));
         return Wallet.call(&w.wallet, al, frame);
     }
+    fn chain_(ctx: *anyopaque, al: std.mem.Allocator, req: Value) anyerror!scheduler.PeerAnswer {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        try w.chain_asked.append(w.a(), try cbor.encode(w.a(), req));
+        if (w.chain_fail) |t| return .{ .failed = t };
+        if (std.mem.eql(u8, Value.str(req.get("op")) orelse "", "state")) {
+            if (w.chain_state) |v| return .{ .answer = v };
+            var m = cbor.MapBuilder.init(al);
+            try m.put("root", if (w.chain_root) |c| cbor.cidv(c) else .null);
+            return .{ .answer = m.value() };
+        }
+        if (w.chain_reply) |v| return .{ .answer = v };
+        w.chain_n += 1;
+        var t = cbor.MapBuilder.init(al);
+        try t.put("ticket", .{ .bytes = try al.dupe(u8, &([_]u8{w.chain_n} ** 16)) });
+        var m = cbor.MapBuilder.init(al);
+        try m.put("pass", t.value());
+        return .{ .answer = m.value() };
+    }
+    /// WP-K5: the i-th request the chain service was asked, decoded.
+    fn asked(w: *World, i: usize) !Value {
+        return cbor.decode(w.a(), w.chain_asked.items[i]);
+    }
 
     /// A world over its own store; `rows` the genesis's starting rows (each given its settings),
     /// `with_root`: root granted to kk().root and next.admin to kk().admin at birth (else: an unclaimed image).
@@ -220,6 +252,11 @@ const World = struct {
     /// The same, with more apps installed at birth: each `name` the stand-in test/call/<name>.wasm,
     /// one program (named and keyed `name`, its record's app `name`), its record at `<name>/app`.
     fn initWith(gpa: std.mem.Allocator, rows: []const Value, with_root: bool, apps: []const []const u8) !*World {
+        return initFull(gpa, rows, with_root, apps, null);
+    }
+
+    /// WP-K5: the same, with the genesis's kernel services (`services: {<app>: [<service>]}`).
+    fn initFull(gpa: std.mem.Allocator, rows: []const Value, with_root: bool, apps: []const []const u8, services: ?Value) !*World {
         const w = try gpa.create(World);
         w.* = .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa), .mem = Mem.init(gpa), .ix = undefined, .run = undefined, .rt = undefined, .answered = .init(gpa), .lines = .init(gpa) };
         w.ix = try index.Index.init(gpa, w.mem.backend(), false);
@@ -294,9 +331,10 @@ const World = struct {
             try g.put("grants", gs.value());
         }
         try g.put("heads", hs.value());
+        if (services) |sv| try g.put("services", sv);
         try testing.expect(logm.isGenesis(g.value()));
         const gc = try s.put(a_, g.value());
-        w.rt = try scheduler.Runtime.init(gpa, s, w.run, .{ .ctx = w, .wallet = wallet_, .on_answer = onAnswer, .say = say });
+        w.rt = try scheduler.Runtime.init(gpa, s, w.run, .{ .ctx = w, .wallet = wallet_, .on_answer = onAnswer, .say = say, .chain = chain_ });
         var e = cbor.MapBuilder.init(a_);
         try e.put("kind", cbor.string("log"));
         try e.put("prev", .null);
@@ -1318,7 +1356,7 @@ const Kern = struct {
         return .{ .ctx = w, .wallet = World.wallet_, .on_answer = World.onAnswer, .say = World.say };
     }
     fn viewPeers(w: *World) scheduler.Peers {
-        return .{ .ctx = w, .wallet = World.wallet_, .say = World.say };
+        return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain = World.chain_ };
     }
 
     /// A writer at the backend's pointer; null: refused (the reason in `why`), nothing open.
@@ -2087,7 +2125,7 @@ test "K6b-5 skein_boot: every refusal and a need leave dst without a block or a 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const k = try Kern.fresh();
+    var k = try Kern.fresh();
     var src = bt.Mem.init(a);
     const chain = try bt.entry(a, &src, "chain");
     const overlay = try bt.entry(a, &src, "overlay");
@@ -2123,12 +2161,6 @@ test "K6b-5 skein_boot: every refusal and a need leave dst without a block or a 
         e.value = .{ .bytes = &([_]u8{0x04} ** 33) };
     };
     try cases.append(.{ .args = .{ .map = es }, .want = "identity: not a public key" });
-    // FLIP-K5: the A5-shaped overlay is refused today for its service (boot_rules_test.zig's
-    // assertions; WP-K4 flipped its rows, which are rows now); once K5 has merged it boots: own_chain false, its handler-less rows in `routes`,
-    // grants.holdsService(overlay, chain).
-    const a5 = try bt.entry(a, &src, "overlay-a5");
-    var a5img = try bt.image(a, &src, "{\"install\": [\"../overlay-a5\"]}");
-    try cases.append(.{ .args = try bootArgs(a, a5img.items(), &.{a5}, null), .want = "services: a list of kernel services (signer)" }); // FLIP-K5
 
     for (cases.items) |c| {
         var d = Mem.init(testing.allocator);
@@ -2137,6 +2169,29 @@ test "K6b-5 skein_boot: every refusal and a need leave dst without a block or a 
             std.debug.print("case: {s}\n", .{c.want});
             return e;
         };
+    }
+
+    // FLIPPED by WP-K5 (with WP-K4's rows): the A5-shaped overlay boots — no app chain, its handler-less
+    // rows in `routes` in the fixture's order, the overlay holding the chain service.
+    {
+        const a5 = try bt.entry(a, &src, "overlay-a5");
+        var a5img = try bt.image(a, &src, "{\"install\": [\"../overlay-a5\"]}");
+        var d5 = Mem.init(testing.allocator);
+        defer d5.deinit();
+        const x5 = try booted(try bootInto(a, k.run, &d5, &src, try bootArgs(a, a5img.items(), &.{a5}, null)));
+        try testing.expect(!x5.own_chain);
+        try expectWriterAt(a, &k, &d5, x5);
+        const keys = try routeKeys(a, &k);
+        try testing.expectEqual(@as(usize, 5 + bt.a5_keys.len), keys.len);
+        const rows = (try dispatch.current(a, k.store())).?;
+        for (bt.a5_keys, rows[5..]) |w, r| {
+            const kd = @import("boot_manifest.zig").Key.of(r.value);
+            try testing.expectEqualStrings(w, try kd.show(a));
+        }
+        try testing.expect(rows[5].handlerLess() and rows[6].handlerLess());
+        try testing.expectEqualStrings("overlay/chain", rows[5].callback.?);
+        try testing.expect(grants.holdsService(try grants.load(a, k.store()), "overlay", grants.CHAIN));
+        k.close();
     }
 
     // A need: nothing written; given the files, the same call makes the instance.
@@ -2606,4 +2661,292 @@ test "WP-K4: processedState cuts the marker back with the log — to the place l
     try testing.expect((try k.rt().commit(a, c2.ready)) == .failed);
     w.mem.refuse_at = null;
     try testing.expectEqualSlices(u8, before2, (try k.store().processedState(a)).?);
+}
+
+// ---------------------------------------------------------------- WP-K5: the chain service
+
+/// WP-K5: rows over the chain service — handler-less request rows whose checks name `chain.beef`
+/// (callback `next/svc`, a service event row of the app `next`), the places it is refused, and rows
+/// whose checks, recheck, read handler and step use the `chain` import.
+fn k5Rows(a: std.mem.Allocator) ![]const Value {
+    var rows = std.array_list.Managed(Value).init(a);
+    try rows.appendSlice(try startRows(a));
+    const cb = .{ "callback", S("next/svc") };
+    const any = .{ "role", S("anyone") };
+    const req = .{ "kind", S("request") };
+    try rows.appendSlice(&.{
+        try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/svc") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }),
+        try row(a, &.{ req, .{ "path", S("/submit") }, any, .{ "checks", try strs(a, &.{ "next.main.pass", "chain.beef" }) }, cb, .{ "answer", S("/read/submitted") } }),
+        try row(a, &.{ req, .{ "path", S("/submit2") }, any, .{ "checks", try strs(a, &.{ "chain.beef", "chain.beef" }) }, cb }),
+        try row(a, &.{ req, .{ "path", S("/submit-later") }, any, .{ "checks", try strs(a, &.{ "chain.beef", "next.main.reject" }) }, cb }),
+        try row(a, &.{ req, .{ "path", S("/submit-store") }, any, .{ "checks", try strs(a, &.{ "next.main.store", "chain.beef" }) }, cb }),
+        try row(a, &.{ req, .{ "path", S("/submit-validate") }, any, .{ "checks", try strs(a, &.{"chain.validate"}) }, cb }),
+        try row(a, &.{ req, .{ "path", S("/submit-fake") }, any, .{ "checks", try strs(a, &.{"next.main.fakepass"}) }, cb }),
+        try row(a, &.{ req, .{ "path", S("/handled") }, any, .{ "checks", try strs(a, &.{"chain.beef"}) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ req, .{ "path", S("/rechecked") }, any, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "recheck", S("chain.beef") }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/beefev") }, .{ "checks", try strs(a, &.{"chain.beef"}) }, .{ "handler", S("next.main.event") } }),
+        try row(a, &.{ req, .{ "path", S("/state") }, any, .{ "checks", try strs(a, &.{"next.main.chainstate"}) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ req, .{ "path", S("/state-recheck") }, any, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "recheck", S("next.main.chainstate") }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ req, .{ "path", S("/state-step") }, any, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.chainstep") } }),
+        try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/state-read") }, any, .{ "handler", S("next.main.chainstate") } }),
+    });
+    return rows.items;
+}
+
+/// `{<app>: ["chain"]}`: the genesis's kernel services.
+fn chainGrant(a: std.mem.Allocator, app: []const u8) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put(app, try strs(a, &.{"chain"}));
+    return m.value();
+}
+
+/// A world over k5Rows; `granted`: next holds the chain service; `apps`: more apps installed (e.g. chain).
+fn k5World(granted: bool, apps: []const []const u8) !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    return World.initFull(testing.allocator, try k5Rows(a), true, apps, if (granted) try chainGrant(a, "next") else null);
+}
+
+/// Nothing written since `tip` / `blocks`.
+fn expectUnwritten(w: *World, tip: []const u8, blocks: u32) !void {
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqual(blocks, w.mem.blocks.count());
+}
+
+fn refusedNaming(c: scheduler.Runtime.CheckOut, status: i128, code: []const u8, text: []const u8) !void {
+    try refusedWith(c, status, code);
+    if (std.mem.indexOf(u8, c.refused.reason, text) == null) {
+        std.debug.print("reason: {s}\ndoes not name: {s}\n", .{ c.refused.reason, text });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "WP-K5: a handler-less row's chain.beef asks the host's chain service; CHECK ends with the hand-off — the service's pass exactly as given, the checks, the row; nothing written; the same on a view" {
+    const w = try k5World(true, &.{});
+    defer w.deinit();
+    const a = w.a();
+    const tip = try w.tip();
+    const blocks = w.mem.blocks.count();
+    const c = try w.check(try plain(a, "/submit", "the beef"));
+    if (c != .handoff) {
+        if (c == .refused) std.debug.print("refused: {s}\n", .{c.refused.reason});
+        return error.TestUnexpectedResult;
+    }
+    const h = c.handoff;
+    try testing.expectEqual(@as(usize, 1), h.chain.len);
+    try testing.expectEqualSlices(u8, &([_]u8{1} ** 16), h.chain[0].get("ticket").?.bytes);
+    try testing.expectEqual(@as(usize, 1), h.chain[0].map.len);
+    try testing.expectEqual(@as(usize, 2), h.checks.len);
+    try testing.expectEqualStrings("next.main.pass", h.checks[0].string);
+    try testing.expectEqualStrings("chain.beef", h.checks[1].string);
+    try testing.expect(h.fuel > 0);
+    try testing.expectEqualStrings("/submit", Value.str(h.row.get("path")).?);
+    try testing.expectEqualStrings("next/svc", Value.str(h.row.get("callback")).?);
+    try testing.expectEqualStrings("/read/submitted", Value.str(h.row.get("answer")).?);
+    // The one request: {op: "register", body: <the request's body>, callback: <the row's>}.
+    try testing.expectEqual(@as(usize, 1), w.chain_asked.items.len);
+    const q = try w.asked(0);
+    try testing.expectEqual(@as(usize, 3), q.map.len);
+    try testing.expectEqualStrings("register", q.get("op").?.string);
+    try testing.expectEqualStrings("the beef", q.get("body").?.bytes);
+    try testing.expectEqualStrings("next/svc", q.get("callback").?.string);
+    try expectUnwritten(w, tip, blocks);
+    // The host frame: {handoff: {chain, checks, fuel, row}}.
+    const fv = (try scheduler.checkOutValue(a, c)).?.get("handoff").?;
+    try testing.expectEqualSlices(u8, try cbor.encode(a, h.chain[0]), try cbor.encode(a, fv.get("chain").?.array[0]));
+    try testing.expect(fv.get("row") != null and fv.get("checks") != null and fv.get("fuel") != null and fv.get("principal") == null);
+    // The hand-off is not a READY: COMMIT takes it as invalid.
+    try testing.expect((try w.commit(fv)) == .invalid);
+    try expectUnwritten(w, tip, blocks);
+    // Two chain.beef checks: two requests, both passes in order.
+    const two = try w.check(try plain(a, "/submit2", "b"));
+    try testing.expectEqual(@as(usize, 2), two.handoff.chain.len);
+    try testing.expectEqual(@as(u8, 2), two.handoff.chain[0].get("ticket").?.bytes[0]);
+    try testing.expectEqual(@as(u8, 3), two.handoff.chain[1].get("ticket").?.bytes[0]);
+    // On a view of the same state: the same hand-off.
+    var k = try Kern.fresh();
+    try testing.expect((try k.openView(w.mem.backend(), w.mem.ptr.?, Kern.viewPeers(w))) == null);
+    defer k.close();
+    const v = try k.rt().check(a, try w.arrival(try plain(a, "/submit", "the beef"), 0));
+    try testing.expect(v == .handoff);
+    try testing.expectEqual(@as(u8, 4), v.handoff.chain[0].get("ticket").?.bytes[0]);
+    try expectUnwritten(w, tip, blocks);
+}
+
+test "WP-K5: the service's reject is the check's refusal as given; a later check refusing drops the pass; a program's own claimed pass is never kept" {
+    const w = try k5World(true, &.{});
+    defer w.deinit();
+    const a = w.a();
+    const tip = try w.tip();
+    const blocks = w.mem.blocks.count();
+    var rj = cbor.MapBuilder.init(a);
+    try rj.put("status", cbor.int(400));
+    try rj.put("code", S("ERR_BEEF"));
+    try rj.put("reason", S("MissingInput"));
+    w.chain_reply = try row(a, &.{.{ "reject", rj.value() }});
+    const r = try w.check(try plain(a, "/submit", "x"));
+    try refusedWith(r, 400, "ERR_BEEF");
+    try testing.expectEqualStrings("MissingInput", r.refused.reason);
+    w.chain_reply = null;
+    const later = try w.check(try plain(a, "/submit-later", "x"));
+    try refusedWith(later, 418, "ERR_NO");
+    try testing.expectEqual(@as(usize, 2), w.chain_asked.items.len); // asked, then dropped
+    try refusedNaming(try w.check(try plain(a, "/submit-fake", "x")), 500, "ERR_CHECK", "its checks made none");
+    try testing.expectEqual(@as(usize, 2), w.chain_asked.items.len);
+    try expectUnwritten(w, tip, blocks);
+}
+
+test "WP-K5: every wiring fault of the service is 500 ERR_CHECK, nothing kept or written — no grant, a row or a recheck it does not serve, a function but beef, a body not bytes, no service, a failure, a malformed answer" {
+    const nog = try k5World(false, &.{});
+    defer nog.deinit();
+    try refusedNaming(try nog.check(try plain(nog.a(), "/submit", "x")), 500, "ERR_CHECK", "check chain.beef: next does not hold the chain service");
+    try testing.expectEqual(@as(usize, 0), nog.chain_asked.items.len);
+
+    const w = try k5World(true, &.{});
+    defer w.deinit();
+    const a = w.a();
+    const tip = try w.tip();
+    const blocks = w.mem.blocks.count();
+    const only = "only a handler-less row's check reaches the chain service";
+    try refusedNaming(try w.check(try plain(a, "/handled", "x")), 500, "ERR_CHECK", only);
+    var ev = cbor.MapBuilder.init(a);
+    try ev.put("event", try row(a, &.{.{ "kind", S("event") }}));
+    try ev.put("name", S("next/beefev"));
+    try ev.put("time", try stamp(a, 99));
+    try refusedNaming(try w.rt.check(a, ev.value()), 500, "ERR_CHECK", only);
+    const rc = try w.check(try plain(a, "/rechecked", "x"));
+    const ro = try w.commit(rc.ready);
+    try testing.expect(ro == .refused);
+    try testing.expectEqual(@as(i128, 500), ro.refused.status);
+    try testing.expectEqualStrings("ERR_CHECK", ro.refused.code.?);
+    try testing.expect(std.mem.indexOf(u8, ro.refused.reason, "recheck chain.beef: " ++ only) != null);
+    try refusedNaming(try w.check(try plain(a, "/submit-validate", "x")), 500, "ERR_CHECK", "check chain.validate: the chain service answers only chain.beef");
+    try refusedNaming(try w.check(try plain(a, "/submit-store", "x")), 500, "ERR_CHECK", "the chain service takes the request body's bytes");
+    try testing.expectEqual(@as(usize, 0), w.chain_asked.items.len);
+    w.chain_fail = "node down";
+    try refusedNaming(try w.check(try plain(a, "/submit", "x")), 500, "ERR_CHECK", "check chain.beef: the chain service failed: node down");
+    w.chain_fail = null;
+    const neither = "answered neither {pass: {ticket}} nor {reject: {status, code?, reason}}";
+    const bads = [_]Value{
+        S("not a map"),
+        try row(a, &.{.{ "pass", try row(a, &.{.{ "ticket", .{ .bytes = "short" } }}) }}),
+        try row(a, &.{.{ "pass", try row(a, &.{ .{ "ticket", .{ .bytes = &([_]u8{9} ** 16) } }, .{ "txids", .{ .array = &.{} } } }) }}),
+        try row(a, &.{.{ "reject", try row(a, &.{.{ "status", cbor.int(400) }}) }}),
+        try row(a, &.{.{ "other", cbor.int(1) }}),
+    };
+    for (bads) |b| {
+        w.chain_reply = b;
+        try refusedNaming(try w.check(try plain(a, "/submit", "x")), 500, "ERR_CHECK", neither);
+    }
+    w.chain_reply = null;
+    w.rt.peers.chain = null;
+    try refusedNaming(try w.check(try plain(a, "/submit", "x")), 500, "ERR_CHECK", "check chain.beef: this host has no chain service");
+    try expectUnwritten(w, tip, blocks);
+}
+
+test "WP-K5: an instance with its own app chain and a handler-less row — refused 500 before any check runs, the host not asked" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const w = try World.initFull(testing.allocator, try k5Rows(arena.allocator()), true, &.{"chain"}, try chainGrant(arena.allocator(), "next"));
+    defer w.deinit();
+    const r = try w.check(try plain(w.a(), "/submit", "x"));
+    try refusedNaming(r, 500, "ERR_CHECK", "/submit: a row with no handler, in an instance with its own app chain: that wiring is not built (step 1)");
+    try testing.expectEqual(@as(u64, 0), r.refused.fuel);
+    try testing.expectEqual(@as(usize, 0), w.chain_asked.items.len);
+}
+
+/// What the `chainstate` check saw (its refusal's reason).
+fn seenBy(w: *World, path: []const u8) ![]const u8 {
+    const c = try w.check(try plain(w.a(), path, "x"));
+    try refusedWith(c, 418, "ERR_SEEN");
+    return c.refused.reason;
+}
+
+test "WP-K5: the chain import {op: state} — the node's root through the service in a check, a read and a kernel call; refused in a step and a recheck; the grant, the frame and the answer checked; nothing recorded" {
+    const w = try k5World(true, &.{});
+    defer w.deinit();
+    const a = w.a();
+    try testing.expectEqualStrings("root null", try seenBy(w, "/state"));
+    const root = try cbor.cidOfValue(a, try row(a, &.{.{ "kind", S("chain-state") }}));
+    w.chain_root = root;
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "root {x}", .{root}), try seenBy(w, "/state"));
+    const q0 = try w.asked(0);
+    try testing.expectEqual(@as(usize, 1), q0.map.len);
+    try testing.expectEqualStrings("state", q0.get("op").?.string);
+    // A read row's handler.
+    const rd = try w.check(try plain(a, "/state-read", ""));
+    try testing.expect(rd == .read);
+    try testing.expectEqualSlices(u8, root, (try cbor.decode(a, rd.read.answer.body)).get("root").?.cid);
+    // A kernel call.
+    const cr = try w.rt.call(a, w.prog, "chainstate", try cbor.encode(a, try row(a, &.{.{ "op", S("state") }})), null, 1);
+    try testing.expect(cr.ok);
+    try testing.expectEqualSlices(u8, root, (try cbor.decode(a, (scheduler.Answer.of(a, cr.result) orelse return error.NoAnswer).body)).get("root").?.cid);
+    const asked = w.chain_asked.items.len;
+    // A step: refused (and its in-VM callees, which run on the step's host).
+    const st = try w.arrive(try plain(a, "/state-step", "x"));
+    try testing.expectEqualStrings("chain: a step reads only what its instance holds", (try bodyOf(a, st.answer)).get("error").?.string);
+    // A recheck: refused (the COMMIT's refusal carries what the recheck saw).
+    const rc = try w.check(try plain(a, "/state-recheck", "x"));
+    const ro = try w.commit(rc.ready);
+    try testing.expect(ro == .refused);
+    try testing.expectEqualStrings("error chain: a step reads only what its instance holds", ro.refused.reason);
+    try testing.expectEqual(asked, w.chain_asked.items.len);
+    // The frame: only {op: "state"}.
+    const fr = try w.rt.call(a, w.prog, "chainstate", try cbor.encode(a, try row(a, &.{.{ "op", S("register") }})), null, 1);
+    try testing.expectEqualStrings("chain: want {op: \"state\"}", (try cbor.decode(a, (scheduler.Answer.of(a, fr.result) orelse return error.NoAnswer).body)).get("error").?.string);
+    // The service's answer: a map with root a CID or null; its failure's text.
+    w.chain_state = try row(a, &.{.{ "nope", cbor.int(1) }});
+    try testing.expectEqualStrings("error chain: the chain service answered no {root: <cid> | null}", try seenBy(w, "/state"));
+    w.chain_state = null;
+    w.chain_fail = "node down";
+    try testing.expectEqualStrings("error chain: the chain service failed: node down", try seenBy(w, "/state"));
+    w.chain_fail = null;
+    w.rt.peers.chain = null;
+    try testing.expectEqualStrings("error chain: this host has no chain service", try seenBy(w, "/state"));
+    // Without the grant.
+    const nog = try k5World(false, &.{});
+    defer nog.deinit();
+    try testing.expectEqualStrings("error chain: next does not hold the chain service", try seenBy(nog, "/state"));
+    try testing.expectEqual(@as(usize, 0), nog.chain_asked.items.len);
+}
+
+test "WP-K5: the chain import in an instance with its own app chain — its own head chain/state (null, then the record the stage wrote); the service never asked" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var rows = std.array_list.Managed(Value).init(aa);
+    try rows.appendSlice(try stageRows(aa));
+    try rows.append(try row(aa, &.{ .{ "kind", S("request") }, .{ "path", S("/state") }, .{ "role", S("anyone") }, .{ "checks", try strs(aa, &.{"next.main.chainstate"}) }, .{ "handler", S("next.main.handle") } }));
+    const w = try World.initFull(testing.allocator, rows.items, true, &.{ "chain", "caller" }, try chainGrant(aa, "next"));
+    defer w.deinit();
+    const a = w.a();
+    try testing.expectEqualStrings("root null", try seenBy(w, "/state"));
+    _ = try w.arrive(try plain(a, "/door1", "a beef"));
+    const head = (try w.head("chain/state")).?;
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "root {x}", .{head}), try seenBy(w, "/state"));
+    try testing.expectEqual(@as(usize, 0), w.chain_asked.items.len);
+}
+
+test "WP-K5: root's grant takes the chain service; an unknown service is refused naming the kernel's services" {
+    const w = try k5World(false, &.{});
+    defer w.deinit();
+    const a = w.a();
+    var svc = cbor.MapBuilder.init(a);
+    try svc.put("caller", S("next"));
+    try svc.put("service", S("chain"));
+    var gr = cbor.MapBuilder.init(a);
+    try gr.put("op", S("add"));
+    try gr.put("service", svc.value());
+    _ = try w.arrive(try signedBy(a, kk().root, "/kernel/grant", try cbor.encode(a, gr.value()), "g1"));
+    try testing.expect(grants.holdsService(try grants.load(a, w.store()), "next", grants.CHAIN));
+    try testing.expect(try w.check(try plain(a, "/submit", "x")) == .handoff);
+    var bad = cbor.MapBuilder.init(a);
+    try bad.put("caller", S("next"));
+    try bad.put("service", S("oracle"));
+    var gb = cbor.MapBuilder.init(a);
+    try gb.put("op", S("add"));
+    try gb.put("service", bad.value());
+    const r = try w.check(try signedBy(a, kk().root, "/kernel/grant", try cbor.encode(a, gb.value()), "g2"));
+    try refusedNaming(r, 400, "ERR_KERNEL_OP", "service \"oracle\": not a kernel service (signer, chain)");
 }

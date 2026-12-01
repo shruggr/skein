@@ -43,7 +43,8 @@
 //   skein_host_call(instance, index, nargs, memlen) → 0 | 1   a program's import (engine_v8.zig)
 //
 // Imports: `skein_engine` (engine_v8.zig), `skein_store` (web_store.zig), and `skein_peer`:
-// request(op, v) → the answer (wallet: blocking), notify(op, v) (emit: an event for the host to
+// request(op, v) → the answer (blocking: `wallet`, the signer; WP-K5 `chain`, the chain service —
+// v dag-cbor {op: "register", body, callback} | {op: "state"}), notify(op, v) (emit: an event for the host to
 // carry out; answered: a request's thread came to rest after its commit; say), take.
 const std = @import("std");
 const cbor = @import("cbor");
@@ -211,16 +212,17 @@ export fn skein_open(store: u32) i32 {
         .on_answer = pOnAnswer,
         .say = pSay,
         .now_ns = pNow,
+        .chain = pChain,
     });
 }
 
 /// A view: read only, at the state record `cid` (no pointer read). Its peers: the wallet (the brc104
-/// and signed checks) and say; nothing is emitted from a view.
+/// and signed checks), the chain service (WP-K5) and say; nothing is emitted from a view.
 export fn skein_open_view(store: u32, c: [*]const u8, cn: usize) i32 {
     if (sess != null or hc != null) return fail("already open");
     if (!cidm.isValid(c[0..cn])) return fail("skein_open_view: the state is a CID");
     const s = WebStore.openAt(gpa, store, c[0..cn]) catch |err| return fail(@errorName(err));
-    return begin(s, .view, .{ .ctx = @ptrCast(s), .wallet = pWallet, .say = pSay });
+    return begin(s, .view, .{ .ctx = @ptrCast(s), .wallet = pWallet, .say = pSay, .chain = pChain });
 }
 
 /// The session over `s`, or the refusal: on any failure `s` is dropped (never committed: a refused
@@ -286,6 +288,16 @@ fn request(a: std.mem.Allocator, op: []const u8, v: Value) !Value {
 fn pWallet(_: *anyopaque, a: std.mem.Allocator, fr: []const u8) anyerror![]u8 {
     const r = try request(a, "wallet", .{ .bytes = fr });
     return @constCast(Value.bytesOf(r) orelse return error.BadAnswer);
+}
+
+/// WP-K5: the chain service: the request's `v` is the dag-cbor map itself; a host failure's text is
+/// carried (the refusal or the import's error names it).
+fn pChain(_: *anyopaque, a: std.mem.Allocator, req: Value) anyerror!scheduler.PeerAnswer {
+    const v = request(a, "chain", req) catch |err| switch (err) {
+        error.PeerError => return .{ .failed = try a.dupe(u8, last_peer_error) },
+        else => return err,
+    };
+    return .{ .answer = v };
 }
 
 
@@ -455,7 +467,7 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     }
     if (eq(u8, op, "genesis")) return reply(a, logm.genesisOf(a, s) catch .null, null, null);
     if (eq(u8, op, "check")) {
-        // CHECK (SPEC 4): reads only, nothing written — {refused} | {ready} | {read}.
+        // CHECK (SPEC 4): reads only, nothing written — {refused} | {ready} | {read} | WP-K5 {handoff}.
         const out = try r.check(a, v);
         if (try scheduler.checkOutValue(a, out)) |x| return reply(a, x, null, null);
         return reply(a, null, out.invalid, null);

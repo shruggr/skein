@@ -141,7 +141,7 @@ pub fn apply(a: std.mem.Allocator, s: Store, op: []const u8, role: []const u8, k
 // kernel service:
 //
 //   calls?:    {<caller>: {<callee>: [<name> …]}}   names sorted, unique; "*" among them: any name
-//   services?: {<caller>: [<service> …]}           sorted, unique; the one defined: "signer"
+//   services?: {<caller>: [<service> …]}           sorted, unique; those defined: "signer", "chain"
 //
 // A caller or callee is an installed app's name. Written by root's `grant` operation
 // ({op, calls: {caller, callee, name}} / {op, service: {caller, service}}) and by the genesis's
@@ -154,8 +154,11 @@ pub const ANY = "*";
 pub const MAX_NAME = 256;
 /// The raw signer import (the `wallet` import), granted as a kernel service.
 pub const SIGNER = "signer";
+/// WP-K5: the chain service — `chain.beef` on a handler-less row and the `chain` program import
+/// (scheduler.zig): the instance's own app `chain`, or, with none, the install's node the host wires.
+pub const CHAIN = "chain";
 /// The kernel services that may be granted.
-pub const services_known = [_][]const u8{SIGNER};
+pub const services_known = [_][]const u8{ SIGNER, CHAIN };
 
 /// Whether `s` names a caller or callee: an app's name — the manifest's name grammar
 /// (src/host/manifest.ts NAME): [a-z0-9][a-z0-9._-]*. (Roles keep `isName`, with no dot: a role is
@@ -416,4 +419,9 @@ test "kernel services: granted per caller, only known ones" {
     try std.testing.expect(!holdsService(rec, "swap", SIGNER));
     try std.testing.expect(rec.?.get("services") == null);
     try std.testing.expect(isService("signer") and !isService("http"));
+    // WP-K5: the chain service, granted beside the signer.
+    try std.testing.expect(isService("chain"));
+    rec = (try serviceChanged(a, rec, "add", "overlay", CHAIN)).?;
+    try std.testing.expect(holdsService(rec, "overlay", CHAIN));
+    try std.testing.expect(!holdsService(rec, "overlay", SIGNER));
 }

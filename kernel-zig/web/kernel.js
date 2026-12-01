@@ -12,8 +12,12 @@
 //                  IdbStore in store.js), with begin/commit/rollback
 //   skein_peer     the host: request(op, v) answered synchronously (wallet:
 //                  the signer — a Worker blocks on a SharedArrayBuffer while
-//                  the page answers: worker.js), notify(op, v) (emit: a
-//                  message or an event to carry out; say, panic)
+//                  the page answers: worker.js; WP-K5 chain: the chain
+//                  service, v dag-cbor {op: "register", body, callback} |
+//                  {op: "state"} → {pass: {ticket}} | {reject: {status,
+//                  code?, reason}} | {root}; a host with no `request` answers
+//                  every op "this host answers no <op>"), notify(op, v) (emit:
+//                  a message or an event to carry out; say, panic)
 //
 // and wraps the kernel's exports as methods (Kernel below). Values cross as
 // dag-cbor bytes; decoding them is the caller's (the page bundles

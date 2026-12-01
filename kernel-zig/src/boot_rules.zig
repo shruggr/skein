@@ -332,7 +332,9 @@ fn run(c: *Ctx, in: Input) Err!Plan {
     const a = c.a;
     // The instance's facts (R77-R79; rulings Q3, Q7).
     if (!secp.isKey(in.identity)) return c.no("identity: not a public key (33 bytes, 02 or 03 first)", .{});
-    if (in.handle.len == 0 or std.mem.indexOfAny(u8, in.handle, "\x00/") != null) return c.no("handle {s}: non-empty text with no NUL and no /", .{try q(a, in.handle)});
+    // WP-K5 (ruling Q5): no white space either, so every instance can be a watcher at the chain node
+    // (its watcher id `<handle>/<callback>` refuses a space).
+    if (in.handle.len == 0 or std.mem.indexOfAny(u8, in.handle, "\x00/") != null or std.mem.indexOfAny(u8, in.handle, &std.ascii.whitespace) != null) return c.no("handle {s}: non-empty text with no NUL, no / and no white space", .{try q(a, in.handle)});
     if (std.mem.indexOfScalar(u8, in.domain, 0) != null) return c.no("domain: text with no NUL", .{});
     if (in.network) |n| if (!isNetwork(n)) return c.no("network {s}: main, test or regtest", .{try q(a, n)}); // TS src/host/cli.ts:232-235
     if (in.time.sec < 0 or in.time.nsec < 0 or in.time.nsec >= 1_000_000_000) return c.no("time: [sec ≥ 0, 0 ≤ nsec < 10^9]", .{});

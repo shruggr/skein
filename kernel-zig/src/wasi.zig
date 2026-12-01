@@ -220,6 +220,8 @@ pub const Fn = enum {
     off,
     take,
     @"error",
+    /// WP-K5: the chain service's `state` (program.zig).
+    chain,
 };
 
 const wasi_first = @intFromEnum(Fn.args_sizes_get);
