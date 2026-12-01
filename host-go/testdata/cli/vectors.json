@@ -1,0 +1,1206 @@
+{
+ "master": "0101010101010101010101010101010101010101010101010101010101010101",
+ "steps": [
+  {
+   "argv": [
+    "list"
+   ],
+   "code": 0,
+   "out": [],
+   "err": [],
+   "rows": []
+  },
+  {
+   "argv": [
+    "add",
+    "a",
+    "--image",
+    "default"
+   ],
+   "code": 0,
+   "out": [
+    "a@localhost enabled · store sqlite:<home>/store.sqlite · a14db2c3",
+    "skein-host: the host's Arcade callback token made and kept in <home>/host.env (SKEIN_ARC_TOKEN)",
+    "a: booted from the image baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i · 5 objects pre-filled · genesis <genesis> · no owner: claim it (skein claim --instance a)"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "add",
+    "b",
+    "--image",
+    "default",
+    "--domain",
+    "example.test",
+    "--disabled"
+   ],
+   "code": 0,
+   "out": [
+    "b@example.test disabled · store sqlite:<home>/store.sqlite · 52267041",
+    "b: booted from the image baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i · 5 objects pre-filled · genesis <genesis> · no owner: claim it (skein claim --instance b)"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "add",
+    "a",
+    "--libp2p",
+    "on"
+   ],
+   "code": 0,
+   "out": [
+    "a@localhost enabled · store sqlite:<home>/store.sqlite · a14db2c3"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     "on",
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "add",
+    "a",
+    "--libp2p",
+    ""
+   ],
+   "code": 0,
+   "out": [
+    "a@localhost enabled · store sqlite:<home>/store.sqlite · a14db2c3"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "add",
+    "a",
+    "--libp2p",
+    "bogus"
+   ],
+   "code": 2,
+   "out": [],
+   "err": [
+    "skein-host add --libp2p: on | off | \"\" (the default), not \"bogus\""
+   ],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "add",
+    "c"
+   ],
+   "code": 2,
+   "out": [],
+   "err": [
+    "skein-host add c: a new instance starts from a tree: give --image, --boot or --packet"
+   ],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "add",
+    "a",
+    "--identity",
+    "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   ],
+   "code": 0,
+   "out": [
+    "a@localhost enabled · store sqlite:<home>/store.sqlite · aaaaaaaa"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "add",
+    "a",
+    "--derive"
+   ],
+   "code": 0,
+   "out": [
+    "a@localhost enabled · store sqlite:<home>/store.sqlite · a14db2c3"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "add",
+    "b",
+    "--store",
+    "sqlite:<home>/other.sqlite"
+   ],
+   "code": 0,
+   "out": [
+    "b@example.test disabled · store sqlite:<home>/other.sqlite · 52267041"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/other.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "add",
+    "--libp2p",
+    "off",
+    "b"
+   ],
+   "code": 0,
+   "out": [
+    "b@example.test disabled · store sqlite:<home>/other.sqlite · 52267041"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/other.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     "off",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "add",
+    "c",
+    "--image",
+    "0000000000000000000000000000000000000000000000000000000000000000_0"
+   ],
+   "code": 2,
+   "out": [],
+   "err": [
+    "skein-host add --image 0000000000000000000000000000000000000000000000000000000000000000_0: an image by outpoint is read through the ORDFS app, which is not built yet; give a directory or a tree CID"
+   ],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/other.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     "off",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "add"
+   ],
+   "code": 2,
+   "out": [],
+   "err": [
+    "usage:",
+    "  skein-host run                                          the host: the router on :8100 (instances at <handle>.localhost:8100), a kernel per",
+    "                                                          instance on demand; host page and roster on :4600",
+    "  skein-host grant <key> --instance <handle> [--role root|<app>.<role>] [--remove] [--dry-run]",
+    "                                                          a grant (root by default): the operator's request, to the running host",
+    "  skein-host add <handle> --image <default | dir> [--domain d]   a new instance from an image: no owner, a claim row (claim it: skein claim)",
+    "  skein-host add <handle> --boot <dir | tree-cid [--from store]>              … from a system tree (docs/BOOTSTRAP.md)",
+    "  skein-host add <handle> --packet <file> [--scope cid] [--proofs roots.json]  … from a packet: a system tree, or a checkpoint to restore",
+    "  skein-host add <handle> [--domain d] [--derive] [--identity hex] [--tree cid] [--knows a,b|*] [--disabled]   an existing row's fields",
+    "  skein-host add <handle> … [--libp2p on|off|\"\"]          the host's libp2p node for it: on (even with no topic), off (none, even with",
+    "                                                          topics), \"\" (the default: a node when its apps subscribe, beacon or take liveness)",
+    "  skein-host knows <handle> [a,b | --all | --none]        which agents its ROSTER.md lists; no list: print them",
+    "  skein-host list                                         handle, status, identity, key, store, tree, libp2p peer ID",
+    "  skein-host identity <handle> [--peer]                   an instance's identity key; --peer: its libp2p peer ID (#51)",
+    "  skein-host ledger [handle]                              the fuel ledger: calls and fuel per instance, caller, op",
+    "  skein-host enable|disable|remove <handle>",
+    "  skein-host roster                                       the front end's roster JSON",
+    "  skein-host roster --for <handle>                        that agent's ROSTER.md",
+    "  skein-host pack <handle|dir|tree-cid> <out> [--from store] [--tree cid] [--checkpoint] [--form ordfs|git] [--no-index] [--mined roots.json]",
+    "  skein-host chain [handle]                               the host chain's tip (height, hash, record)",
+    "settings: $SKEIN_HOME/host.env (every SKEIN_* line; the environment wins). Root's requests (installing an app, rows,",
+    "grants, a directory into main) are the client's: `skein install|routes|grant|… --instance <handle>`"
+   ],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/other.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     "off",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "list"
+   ],
+   "code": 0,
+   "out": [
+    "a@localhost\tenabled\t039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3\t039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3\tsqlite:<home>/store.sqlite\tbaf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i\t16Uiu2HAmBEREkycbhU5o9aq68fiLriaXobFh8L5RYqEgbcRUQ593",
+    "b@example.test\tdisabled\t02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041\t02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041\tsqlite:<home>/other.sqlite\tbaf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i\t16Uiu2HAmQgdjEuMybH2KetEHvcwU5AAaMwDYGCU2pw4GtS39gN1U"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/other.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     "off",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "identity",
+    "a"
+   ],
+   "code": 0,
+   "out": [
+    "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/other.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     "off",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "identity",
+    "a",
+    "--peer"
+   ],
+   "code": 0,
+   "out": [
+    "16Uiu2HAmBEREkycbhU5o9aq68fiLriaXobFh8L5RYqEgbcRUQ593"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/other.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     "off",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "identity"
+   ],
+   "code": 2,
+   "out": [],
+   "err": [
+    "usage:",
+    "  skein-host run                                          the host: the router on :8100 (instances at <handle>.localhost:8100), a kernel per",
+    "                                                          instance on demand; host page and roster on :4600",
+    "  skein-host grant <key> --instance <handle> [--role root|<app>.<role>] [--remove] [--dry-run]",
+    "                                                          a grant (root by default): the operator's request, to the running host",
+    "  skein-host add <handle> --image <default | dir> [--domain d]   a new instance from an image: no owner, a claim row (claim it: skein claim)",
+    "  skein-host add <handle> --boot <dir | tree-cid [--from store]>              … from a system tree (docs/BOOTSTRAP.md)",
+    "  skein-host add <handle> --packet <file> [--scope cid] [--proofs roots.json]  … from a packet: a system tree, or a checkpoint to restore",
+    "  skein-host add <handle> [--domain d] [--derive] [--identity hex] [--tree cid] [--knows a,b|*] [--disabled]   an existing row's fields",
+    "  skein-host add <handle> … [--libp2p on|off|\"\"]          the host's libp2p node for it: on (even with no topic), off (none, even with",
+    "                                                          topics), \"\" (the default: a node when its apps subscribe, beacon or take liveness)",
+    "  skein-host knows <handle> [a,b | --all | --none]        which agents its ROSTER.md lists; no list: print them",
+    "  skein-host list                                         handle, status, identity, key, store, tree, libp2p peer ID",
+    "  skein-host identity <handle> [--peer]                   an instance's identity key; --peer: its libp2p peer ID (#51)",
+    "  skein-host ledger [handle]                              the fuel ledger: calls and fuel per instance, caller, op",
+    "  skein-host enable|disable|remove <handle>",
+    "  skein-host roster                                       the front end's roster JSON",
+    "  skein-host roster --for <handle>                        that agent's ROSTER.md",
+    "  skein-host pack <handle|dir|tree-cid> <out> [--from store] [--tree cid] [--checkpoint] [--form ordfs|git] [--no-index] [--mined roots.json]",
+    "  skein-host chain [handle]                               the host chain's tip (height, hash, record)",
+    "settings: $SKEIN_HOME/host.env (every SKEIN_* line; the environment wins). Root's requests (installing an app, rows,",
+    "grants, a directory into main) are the client's: `skein install|routes|grant|… --instance <handle>`"
+   ],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/other.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     "off",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "identity",
+    "a",
+    "--x"
+   ],
+   "code": 2,
+   "out": [],
+   "err": [
+    "usage:",
+    "  skein-host run                                          the host: the router on :8100 (instances at <handle>.localhost:8100), a kernel per",
+    "                                                          instance on demand; host page and roster on :4600",
+    "  skein-host grant <key> --instance <handle> [--role root|<app>.<role>] [--remove] [--dry-run]",
+    "                                                          a grant (root by default): the operator's request, to the running host",
+    "  skein-host add <handle> --image <default | dir> [--domain d]   a new instance from an image: no owner, a claim row (claim it: skein claim)",
+    "  skein-host add <handle> --boot <dir | tree-cid [--from store]>              … from a system tree (docs/BOOTSTRAP.md)",
+    "  skein-host add <handle> --packet <file> [--scope cid] [--proofs roots.json]  … from a packet: a system tree, or a checkpoint to restore",
+    "  skein-host add <handle> [--domain d] [--derive] [--identity hex] [--tree cid] [--knows a,b|*] [--disabled]   an existing row's fields",
+    "  skein-host add <handle> … [--libp2p on|off|\"\"]          the host's libp2p node for it: on (even with no topic), off (none, even with",
+    "                                                          topics), \"\" (the default: a node when its apps subscribe, beacon or take liveness)",
+    "  skein-host knows <handle> [a,b | --all | --none]        which agents its ROSTER.md lists; no list: print them",
+    "  skein-host list                                         handle, status, identity, key, store, tree, libp2p peer ID",
+    "  skein-host identity <handle> [--peer]                   an instance's identity key; --peer: its libp2p peer ID (#51)",
+    "  skein-host ledger [handle]                              the fuel ledger: calls and fuel per instance, caller, op",
+    "  skein-host enable|disable|remove <handle>",
+    "  skein-host roster                                       the front end's roster JSON",
+    "  skein-host roster --for <handle>                        that agent's ROSTER.md",
+    "  skein-host pack <handle|dir|tree-cid> <out> [--from store] [--tree cid] [--checkpoint] [--form ordfs|git] [--no-index] [--mined roots.json]",
+    "  skein-host chain [handle]                               the host chain's tip (height, hash, record)",
+    "settings: $SKEIN_HOME/host.env (every SKEIN_* line; the environment wins). Root's requests (installing an app, rows,",
+    "grants, a directory into main) are the client's: `skein install|routes|grant|… --instance <handle>`"
+   ],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/other.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     "off",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "ledger"
+   ],
+   "ledger": [
+    [
+     "a",
+     "",
+     "read",
+     3,
+     159924,
+     "2026-12-01T00:00:00.000Z"
+    ],
+    [
+     "a",
+     "02bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "refused",
+     4,
+     729142,
+     "2026-12-01T00:00:01.000Z"
+    ],
+    [
+     "b",
+     "",
+     "read",
+     1,
+     1000,
+     "2026-12-01T00:00:02.000Z"
+    ]
+   ],
+   "code": 0,
+   "out": [
+    "a\t02bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefused\t4\t729142\t2026-12-01T00:00:01.000Z",
+    "a\t-\tread\t3\t159924\t2026-12-01T00:00:00.000Z",
+    "b\t-\tread\t1\t1000\t2026-12-01T00:00:02.000Z"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/other.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     "off",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "ledger",
+    "a"
+   ],
+   "code": 0,
+   "out": [
+    "a\t02bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefused\t4\t729142\t2026-12-01T00:00:01.000Z",
+    "a\t-\tread\t3\t159924\t2026-12-01T00:00:00.000Z"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/other.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     "off",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "ledger",
+    "zz"
+   ],
+   "code": 0,
+   "out": [],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/other.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     "off",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "disable",
+    "a"
+   ],
+   "code": 0,
+   "out": [
+    "a: disabled"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/other.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     "off",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "enable",
+    "a"
+   ],
+   "code": 0,
+   "out": [
+    "a: enabled"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ],
+    [
+     "b",
+     "example.test",
+     "02ab30773a51d3936f3864fb882f1a47bce57a5f7c69286e58d2d3415b52267041",
+     "sqlite:<home>/other.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "disabled",
+     "off",
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "remove",
+    "b"
+   ],
+   "code": 0,
+   "out": [
+    "b: removed (its store and wallet are untouched)"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "remove",
+    "zz"
+   ],
+   "code": 1,
+   "out": [],
+   "err": [
+    "skein-host remove: no instance zz"
+   ],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "enable"
+   ],
+   "code": 2,
+   "out": [],
+   "err": [
+    "usage:",
+    "  skein-host run                                          the host: the router on :8100 (instances at <handle>.localhost:8100), a kernel per",
+    "                                                          instance on demand; host page and roster on :4600",
+    "  skein-host grant <key> --instance <handle> [--role root|<app>.<role>] [--remove] [--dry-run]",
+    "                                                          a grant (root by default): the operator's request, to the running host",
+    "  skein-host add <handle> --image <default | dir> [--domain d]   a new instance from an image: no owner, a claim row (claim it: skein claim)",
+    "  skein-host add <handle> --boot <dir | tree-cid [--from store]>              … from a system tree (docs/BOOTSTRAP.md)",
+    "  skein-host add <handle> --packet <file> [--scope cid] [--proofs roots.json]  … from a packet: a system tree, or a checkpoint to restore",
+    "  skein-host add <handle> [--domain d] [--derive] [--identity hex] [--tree cid] [--knows a,b|*] [--disabled]   an existing row's fields",
+    "  skein-host add <handle> … [--libp2p on|off|\"\"]          the host's libp2p node for it: on (even with no topic), off (none, even with",
+    "                                                          topics), \"\" (the default: a node when its apps subscribe, beacon or take liveness)",
+    "  skein-host knows <handle> [a,b | --all | --none]        which agents its ROSTER.md lists; no list: print them",
+    "  skein-host list                                         handle, status, identity, key, store, tree, libp2p peer ID",
+    "  skein-host identity <handle> [--peer]                   an instance's identity key; --peer: its libp2p peer ID (#51)",
+    "  skein-host ledger [handle]                              the fuel ledger: calls and fuel per instance, caller, op",
+    "  skein-host enable|disable|remove <handle>",
+    "  skein-host roster                                       the front end's roster JSON",
+    "  skein-host roster --for <handle>                        that agent's ROSTER.md",
+    "  skein-host pack <handle|dir|tree-cid> <out> [--from store] [--tree cid] [--checkpoint] [--form ordfs|git] [--no-index] [--mined roots.json]",
+    "  skein-host chain [handle]                               the host chain's tip (height, hash, record)",
+    "settings: $SKEIN_HOME/host.env (every SKEIN_* line; the environment wins). Root's requests (installing an app, rows,",
+    "grants, a directory into main) are the client's: `skein install|routes|grant|… --instance <handle>`"
+   ],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "chain"
+   ],
+   "code": 0,
+   "out": [
+    "no host chain"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "chain",
+    "a"
+   ],
+   "code": 0,
+   "out": [
+    "no host chain"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "chain",
+    "zz"
+   ],
+   "code": 1,
+   "out": [],
+   "err": [
+    "skein-host chain: no instance zz"
+   ],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "list"
+   ],
+   "vars": {
+    "SKEIN_MASTER_KEY_FILE": "<home>/missing.key"
+   },
+   "code": 0,
+   "out": [
+    "a@localhost\tenabled\t039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3\t-\tsqlite:<home>/store.sqlite\tbaf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i\t-"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "list"
+   ],
+   "vars": {
+    "SKEIN_NETWORK": "bogus"
+   },
+   "code": 2,
+   "out": [],
+   "err": [
+    "skein-host: SKEIN_NETWORK is main, test or regtest (default main), not \"bogus\""
+   ],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "list"
+   ],
+   "vars": {
+    "SKEIN_KEY": "0202020202020202020202020202020202020202020202020202020202020202"
+   },
+   "code": 0,
+   "out": [
+    "a@localhost\tenabled\t039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3\t024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766\tsqlite:<home>/store.sqlite\tbaf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i\t16Uiu2HAmVQ91sLcN5F7PP9UTbj9iRCxFXvDFnhLhUYEkxutuK8eH"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "identity",
+    "a",
+    "--peer"
+   ],
+   "vars": {
+    "SKEIN_KEY": "0202020202020202020202020202020202020202020202020202020202020202"
+   },
+   "code": 0,
+   "out": [
+    "16Uiu2HAmVQ91sLcN5F7PP9UTbj9iRCxFXvDFnhLhUYEkxutuK8eH"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "identity",
+    "a"
+   ],
+   "vars": {
+    "SKEIN_KEY": "0202020202020202020202020202020202020202020202020202020202020202"
+   },
+   "code": 0,
+   "out": [
+    "024d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  },
+  {
+   "argv": [
+    "list"
+   ],
+   "code": 0,
+   "out": [
+    "a@localhost\tenabled\t039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3\t039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3\tsqlite:<home>/store.sqlite\tbaf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i\t16Uiu2HAmBEREkycbhU5o9aq68fiLriaXobFh8L5RYqEgbcRUQ593"
+   ],
+   "err": [],
+   "rows": [
+    [
+     "a",
+     "localhost",
+     "039e23e71c9e988b95f6f944f22d5ac353dd09fa43650c8e35b0d6eaafa14db2c3",
+     "sqlite:<home>/store.sqlite",
+     "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+     "enabled",
+     null,
+     null,
+     null
+    ]
+   ]
+  }
+ ]
+}
