@@ -540,3 +540,38 @@ test "events (0.8.0): a step's own facts, read before its update, are exactly wh
     // Nothing pending: exactly the index.
     try sameRows(try s.events(a, .{ .name = "", .prefix = true }), try program.eventsRows(a, s, .{ .name = "", .prefix = true }, null));
 }
+
+test "index (WP-K1): `at` — a writer's state() is its pointer after each commit; a read-only index loaded at P answers P after the pointer moved; loadAt of an absent record is MissingState" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem.init(std.testing.allocator);
+    defer mem.deinit();
+    const ix = try index.Index.init(std.testing.allocator, mem.backend(), false);
+    defer ix.deinit();
+    const s = ix.store();
+    try std.testing.expect((try s.state(a)) == null);
+    _ = try s.chainOpen(a, try thread(a, 1, "a"));
+    try s.commit();
+    const p = (try s.state(a)).?;
+    try std.testing.expectEqualSlices(u8, mem.ptr.?, p);
+
+    // A view at P: its own read-only index, loaded at P (no pointer read).
+    const view = try index.Index.init(std.testing.allocator, mem.backend(), true);
+    defer view.deinit();
+    try view.loadAt(p);
+
+    // The writer moves on.
+    _ = try s.chainOpen(a, try thread(a, 2, "b"));
+    try s.commit();
+    const p2 = (try s.state(a)).?;
+    try std.testing.expect(!std.mem.eql(u8, p, p2));
+    try std.testing.expectEqualSlices(u8, mem.ptr.?, p2);
+    try std.testing.expectEqualSlices(u8, p, (try view.store().state(a)).?);
+    try std.testing.expectEqualSlices(u8, p, try view.stateCid(a));
+
+    const absent = try cbor.block(a, cbor.string("no state record"));
+    const other = try index.Index.init(std.testing.allocator, mem.backend(), true);
+    defer other.deinit();
+    try std.testing.expectError(error.MissingState, other.loadAt(absent.cid));
+}

@@ -206,6 +206,9 @@ pub const Index = struct {
     work: State = .{},
     committed: State = .{},
     has_state: bool = false,
+    /// The state record's CID as loaded (`load`, `loadAt`) or last written (`writeState`): what
+    /// `stateFn` answers. A writer's is its pointer's value; a view's the record it was opened at.
+    at: Root = .{},
     /// The format of the state record the store held when opened: 0 = before fuel,
     /// or no state record (an older file's tables, imported).
     loaded_format: i64 = 0,
@@ -250,8 +253,18 @@ pub const Index = struct {
     pub fn load(ix: *Index) !bool {
         var arena = std.heap.ArenaAllocator.init(ix.gpa);
         defer arena.deinit();
+        const c = (try ix.backend.vt.pointer(ix.backend.ctx, arena.allocator(), POINTER)) orelse return false;
+        try ix.loadAt(c);
+        return true;
+    }
+
+    /// Load the state record `c` (no pointer read: a view's open, WP-K1). error.MissingState when the
+    /// store does not hold it.
+    pub fn loadAt(ix: *Index, c: []const u8) !void {
+        if (c.len == 0 or c.len > @sizeOf(@FieldType(Root, "buf"))) return error.BadState;
+        var arena = std.heap.ArenaAllocator.init(ix.gpa);
+        defer arena.deinit();
         const a = arena.allocator();
-        const c = (try ix.backend.vt.pointer(ix.backend.ctx, a, POINTER)) orelse return false;
         const bytes = (try ix.backend.vt.get(ix.backend.ctx, a, c)) orelse return error.MissingState;
         const v = try cbor.decode(a, bytes);
         if (!std.mem.eql(u8, Value.str(v.get("kind")) orelse "", STATE_KIND)) return error.BadState;
@@ -271,7 +284,7 @@ pub const Index = struct {
         if (!ix.read_only) s.format = FORMAT; // written in this kernel's format from here on
         ix.work = s;
         ix.has_state = true;
-        return true;
+        ix.at = Root.of(c);
     }
 
     fn stateValue(a: std.mem.Allocator, s: *const State) !Value {
@@ -317,6 +330,7 @@ pub const Index = struct {
         try b.vt.put(b.ctx, blk.cid, blk.bytes);
         try b.vt.setPointer(b.ctx, POINTER, blk.cid);
         try b.vt.commit(b.ctx);
+        ix.at = Root.of(blk.cid);
         ix.commits += 1;
         ix.states += 1;
         ix.has_state = true;
@@ -939,8 +953,10 @@ pub const Index = struct {
     }
 
     fn stateFn(ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8 {
+        // WP-K1: the state this index was loaded at or last wrote, not the live pointer (a view's call
+        // is told the state it reads).
         const ix = self(ctx);
-        return ix.backend.vt.pointer(ix.backend.ctx, a, POINTER);
+        return if (ix.at.get()) |c| try a.dupe(u8, c) else null;
     }
 
     fn self(ctx: *anyopaque) *Index {

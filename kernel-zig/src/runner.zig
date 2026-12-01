@@ -72,7 +72,16 @@ pub const Runner = struct {
 
     pub fn load(r: *Runner, s: Store, a: std.mem.Allocator, cid: []const u8, msg: *[]const u8) LoadError!*Compiled {
         const k = cidm.format(a, cid) catch return error.OutOfMemory;
-        if (r.cached(k)) |c| return c;
+        if (r.cached(k)) |c| {
+            // WP-K1: a hit answers as a miss would — the module must be in this store (a kernel's answer
+            // never depends on the instances it served before; the bytes were hashed on the miss).
+            const substituted = if (r.subst) |sub| std.mem.eql(u8, sub.cid, cid) else false;
+            if (!substituted and !(s.has(cid) catch return error.Store)) {
+                msg.* = std.fmt.allocPrint(a, "module not in store: {s}", .{k}) catch "module not in store";
+                return error.NotInStore;
+            }
+            return c;
+        }
         if (r.subst) |sub| if (std.mem.eql(u8, sub.cid, cid)) {
             var em: []const u8 = "";
             const c = r.compile(sub.bytes, &em) catch {

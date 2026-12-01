@@ -12,11 +12,20 @@
 //   skein_alloc(n) → ptr · skein_free(ptr, n)       buffers for arguments
 //   skein_result() → ptr                            the last call's result bytes
 //   skein_args() → ptr                              16 × i64: a host call's arguments / result
-//   skein_open(store) → 0 | < 0                     open the shim's store `store` and a runtime over it
+//   skein_open(store) → 0 | < 0                     a WRITER over the shim's store `store`, at its state
+//                                                   pointer (WP-K1: genesis and cursor read, started; no
+//                                                   resume, no drain — skein_start and COMMIT do those)
+//   skein_open_view(store, cid, n) → 0 | < 0        a VIEW: read only, at the state record `cid` (no pointer
+//                                                   read); reads and CHECK; an op that writes is refused
+//                                                   "a view writes nothing"
+//   skein_close() → 0                               drop what is open (an instance, a view, the chain
+//                                                   holder) without writing; the compiled modules are kept
+//                                                   (one open at a time: a second is refused "already open")
 //   skein_open_chain(store, net, n) → 0 | < 0       this module as the host's chain holder (#156) over store `store`
 //   skein_put_block(cid, n, bytes, n) → 0 | < 0     a block, checked against its CID (the loader's pre-fill)
 //   skein_get_block(cid, n) → n | -1                a block's bytes
-//   skein_start() → n                               resume what the last run left, then the step loop
+//   skein_start() → n                               resume what the last run left, then the step loop (the
+//                                                   drain); once per instance per host process
 //   skein_drain() → n                               process everything appended (the step loop)
 //   skein_state() → n                               dag-cbor {state, log, cursor}
 //   skein_call(frame, n) → n                        an op: {op, v} → {ok} | {error, rejected?} — tip get put has
@@ -44,6 +53,7 @@ const host_chain = @import("host_chain.zig");
 const chainlib = @import("chainlib");
 const WebStore = @import("web_store.zig").WebStore;
 const indexm = @import("index.zig");
+const session = @import("session.zig");
 const Value = cbor.Value;
 
 const gpa = std.heap.wasm_allocator;
@@ -132,7 +142,7 @@ var hc: ?*host_chain.HostChain = null;
 /// skein_call's `headers {raws}`, `chain-import {root, store}` (an image's chain/headers, whose
 /// blocks the shim's store `store` holds — an instance's set) and `chain`, as host.zig's frames.
 export fn skein_open_chain(store: u32, net: [*]const u8, net_len: usize) i32 {
-    if (rt != null or hc != null) return fail("already open");
+    if (sess != null or hc != null) return fail("already open");
     const network = chainlib.chain.Network.parse(net[0..net_len]) orelse return fail("the network is main, test or regtest");
     const s = WebStore.bare(gpa, store) catch |err| return fail(@errorName(err));
     const h = gpa.create(host_chain.HostChain) catch |err| return fail(@errorName(err));
@@ -165,7 +175,9 @@ fn chainOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
 
 var the_runner: ?*runner.Runner = null;
 var ws: ?*WebStore = null;
-var rt: ?*scheduler.Runtime = null;
+/// What is open (WP-K1): a writer or a view over `ws`; its runtime is `sess.rt`.
+var sess: ?*session.Session = null;
+/// The last peer request's error text (owned when not empty).
 var last_peer_error: []const u8 = "";
 
 fn getRunner() !*runner.Runner {
@@ -179,25 +191,74 @@ fn fail(msg: []const u8) i32 {
     return if (n < 0) -1 else -n - 1;
 }
 
+/// A writer at the store's state pointer (WP-K1: session.zig). Refused while anything is open; a store
+/// in an older format is refused and dropped unwritten.
 export fn skein_open(store: u32) i32 {
-    if (rt != null) return fail("already open");
+    if (sess != null or hc != null) return fail("already open");
     const s = WebStore.open(gpa, store, false) catch |err| return fail(@errorName(err));
-    if (s.predatesFuel()) {
-        const why = indexm.formatRefusal(s.ix.loaded_format);
-        s.close();
-        return fail(why);
-    }
-    ws = s;
-    const r = getRunner() catch |err| return fail(@errorName(err));
-    rt = scheduler.Runtime.init(gpa, s.store(), r, .{
+    return begin(s, .writer, .{
         .ctx = @ptrCast(s),
         .wallet = pWallet,
         .emit = pEmit,
         .on_answer = pOnAnswer,
         .say = pSay,
         .now_ns = pNow,
-    }) catch |err| return fail(@errorName(err));
+    });
+}
+
+/// A view: read only, at the state record `cid` (no pointer read). Its peers: the wallet (the brc104
+/// and signed checks) and say; nothing is emitted from a view.
+export fn skein_open_view(store: u32, c: [*]const u8, cn: usize) i32 {
+    if (sess != null or hc != null) return fail("already open");
+    if (!cidm.isValid(c[0..cn])) return fail("skein_open_view: the state is a CID");
+    const s = WebStore.openAt(gpa, store, c[0..cn]) catch |err| return fail(@errorName(err));
+    return begin(s, .view, .{ .ctx = @ptrCast(s), .wallet = pWallet, .say = pSay });
+}
+
+/// The session over `s`, or the refusal: on any failure `s` is dropped (never committed: a refused
+/// older-format store stays as it was) and nothing is open.
+fn begin(s: *WebStore, kind: session.Kind, peers: scheduler.Peers) i32 {
+    const r = getRunner() catch |err| {
+        s.drop();
+        return fail(@errorName(err));
+    };
+    const o = session.open(gpa, s.ix, r, peers, kind) catch |err| {
+        s.drop();
+        return fail(@errorName(err));
+    };
+    switch (o) {
+        .refused => |why| {
+            s.drop();
+            return fail(why);
+        },
+        .ok => |x| {
+            ws = s;
+            sess = x;
+        },
+    }
     return 0;
+}
+
+/// Drop what is open — the instance or view (its runtime freed, its store dropped WITHOUT a commit) or
+/// the chain holder — and the last peer error. The runner (compiled modules) stays. Always 0.
+export fn skein_close() i32 {
+    if (sess) |x| x.close();
+    sess = null;
+    if (ws) |s| s.drop();
+    ws = null;
+    if (hc) |h| {
+        // The bare WebStore skein_open_chain made it over (WebStore.bare: no index).
+        gpa.destroy(@as(*WebStore, @ptrCast(@alignCast(h.backend.ctx))));
+        gpa.destroy(h);
+    }
+    hc = null;
+    setPeerError("");
+    return 0;
+}
+
+fn setPeerError(text: []const u8) void {
+    if (last_peer_error.len > 0) gpa.free(last_peer_error);
+    last_peer_error = if (text.len > 0) gpa.dupe(u8, text) catch "" else "";
 }
 
 fn request(a: std.mem.Allocator, op: []const u8, v: Value) !Value {
@@ -208,7 +269,7 @@ fn request(a: std.mem.Allocator, op: []const u8, v: Value) !Value {
     const out = try a.alloc(u8, len);
     if (len > 0) peer.take(out.ptr);
     if (n < 0) {
-        last_peer_error = gpa.dupe(u8, out) catch "peer error";
+        setPeerError(out);
         return error.PeerError;
     }
     return try cbor.decode(a, out);
@@ -224,7 +285,7 @@ fn pWallet(_: *anyopaque, a: std.mem.Allocator, fr: []const u8) anyerror![]u8 {
 fn pOnAnswer(_: *anyopaque, thread: []const u8, entry: []const u8) void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const r = rt orelse return;
+    const r = (sess orelse return).rt;
     notifyValue("answered", scheduler.answeredValue(r, arena.allocator(), thread, entry) catch return);
 }
 
@@ -263,6 +324,7 @@ fn pSay(_: *anyopaque, line: []const u8) void {
 
 export fn skein_put_block(c: [*]const u8, cn: usize, b: [*]const u8, bn: usize) i32 {
     const s = ws orelse return fail("no store open");
+    if (sess) |x| if (x.refusal("putblock")) |why| return fail(why);
     const cid = c[0..cn];
     const bytes = b[0..bn];
     if (!cidm.isValid(cid) or !cidm.hashMatches(cid, bytes)) return fail("the bytes do not match the CID");
@@ -321,7 +383,9 @@ export fn skein_state() i32 {
 fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     const eq = std.mem.eql;
     if (host_chain.isOp(op)) return chainOp(a, op, v);
-    const r = rt orelse return reply(a, null, "no store open", null);
+    const se = sess orelse return reply(a, null, "no store open", null);
+    if (se.refusal(op)) |why| return reply(a, null, why, null);
+    const r = se.rt;
     const s = r.store;
     if (eq(u8, op, "has")) {
         const c = Value.cidOf(v) orelse return error.BadRequest;
@@ -378,7 +442,10 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         return reply(a, null, out.invalid, null);
     }
     if (eq(u8, op, "start")) {
+        // Once per instance per host process: resume the threads whose first step never ended, then
+        // process what is appended and not yet processed (WP-K1: the writer open does neither).
         try r.start();
+        r.kick();
         return reply(a, .null, null, null);
     }
     if (eq(u8, op, "drain")) {

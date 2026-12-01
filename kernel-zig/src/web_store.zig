@@ -38,7 +38,20 @@ pub const WebStore = struct {
         errdefer alloc.destroy(s);
         s.* = .{ .id = id, .alloc = alloc, .ix = undefined, .read_only = read_only };
         s.ix = try index.Index.init(alloc, s.backend(), read_only);
+        errdefer s.ix.deinit();
         _ = try s.ix.load();
+        return s;
+    }
+
+    /// WP-K1: the shim's store `id` read only, its index loaded at the state record `at` (no pointer
+    /// read): a view.
+    pub fn openAt(alloc: std.mem.Allocator, id: u32, at: []const u8) !*WebStore {
+        const s = try alloc.create(WebStore);
+        errdefer alloc.destroy(s);
+        s.* = .{ .id = id, .alloc = alloc, .ix = undefined, .read_only = true };
+        s.ix = try index.Index.init(alloc, s.backend(), true);
+        errdefer s.ix.deinit();
+        try s.ix.loadAt(at);
         return s;
     }
 
@@ -47,6 +60,14 @@ pub const WebStore = struct {
         return s.ix.loaded_format < index.FORMAT and s.ix.work.tip.get() != null;
     }
 
+    /// WP-K1: freed WITHOUT a commit (skein_close, a refused open): nothing of the working state is
+    /// written.
+    pub fn drop(s: *WebStore) void {
+        s.ix.deinit();
+        s.alloc.destroy(s);
+    }
+
+    /// Committed (a writer), then freed: skein_replay's stores.
     pub fn close(s: *WebStore) void {
         if (!s.read_only) s.ix.commitAll() catch {};
         s.ix.deinit();
