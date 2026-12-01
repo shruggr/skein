@@ -86,10 +86,11 @@ import { privateKeyFromRaw } from "@libp2p/crypto/keys";
 import { gossipsub, TopicValidatorResult } from "@libp2p/gossipsub";
 import { identify } from "@libp2p/identify";
 import type { Libp2p, PeerId } from "@libp2p/interface";
-import { http, HTTP_PROTOCOL as LIBP2P_HTTP_PROTOCOL, type HTTP } from "@libp2p/http";
+import { http, HTTP_PROTOCOL as LIBP2P_HTTP_PROTOCOL } from "@libp2p/http";
+import { streamToSocket } from "@libp2p/http-utils";
 import { nodeServer } from "@libp2p/http-server";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
-import { fetch as undiciFetch, type Dispatcher, type RequestInit as UndiciRequestInit, type Response as UndiciResponse } from "undici";
+import { Agent as UndiciAgent, fetch as undiciFetch, type Dispatcher, type RequestInit as UndiciRequestInit, type Response as UndiciResponse } from "undici";
 import { base36 } from "multiformats/bases/base36";
 import { autoNAT } from "@libp2p/autonat";
 import type { ComponentLogger, Logger } from "@libp2p/interface";
@@ -548,6 +549,8 @@ interface Node {
   server?: HttpServer;
   /** `fetch`'s HTTP clients, one per peer asked (undici dispatchers over HTTP_PROTOCOL streams); closed with the node. */
   dispatchers: Map<string, Dispatcher>;
+  /** Aborted when the node stops: every dial, stream opening and request `fetch` has in flight on it. */
+  closing: AbortController;
   timer?: ReturnType<typeof setInterval>;
   /** The host node (#156): it runs with no handles, and does not stop with its last one. */
   host?: boolean;
@@ -766,7 +769,7 @@ export class P2PHost {
     const h = this.o.host;
     const n: Node = {
       id: key, node: undefined as never, handles: new Map(handle && config ? [[handle, { config, beats: new Map() }]] : []),
-      seqnos: new Map(), subscribed: new Set(), hostTopics: new Map(), dispatchers: new Map(), ...(key === this.hostId ? { host: true } : {}),
+      seqnos: new Map(), subscribed: new Set(), hostTopics: new Map(), dispatchers: new Map(), closing: new AbortController(), ...(key === this.hostId ? { host: true } : {}),
     };
     const listen = [...(config?.listen ?? h.listen), ...h.relays.map((r) => `${r.replace(/\/+$/, "")}/p2p-circuit`)];
     // An address that does not parse counts as private here; start() reports it when it is dialled or listened on.
@@ -998,20 +1001,29 @@ export class P2PHost {
   /**
    * An ordinary HTTP request to `peer` (a peer ID, or a multiaddr with /p2p/<id>) from `handle`'s node
    * (2026-11-30, David: a direct connection carries real HTTP): undici writes HTTP/1.1 over a stream on
-   * HTTP_PROTOCOL (@libp2p/http's dispatcher for that peer, kept per node and peer: keep-alive reuses the
-   * stream). `url`: a path with its query (`/@<handle>/…?q`, `/submit`), sent with the peer's own host
-   * name (its peer ID as a base36 CID, @libp2p/http's default: no dots, so it names no instance), or a
-   * whole `http://<host>/…` URL whose host the request states (an instance's name, as at an HTTP host).
+   * HTTP_PROTOCOL (an undici client kept per node and peer: keep-alive reuses the stream). `url`: a path
+   * with its query (`/@<handle>/…?q`, `/submit`), sent with the peer's own host name (its peer ID as a
+   * base36 CID, @libp2p/http's default: no dots, so it names no instance), or a whole `http://<host>/…` URL
+   * whose host the request states (an instance's name, as at an HTTP host).
    * Nothing of the connection is a sender: a request signed as someone carries BRC-104 itself (AuthFetch
    * with this as its fetch). `init.signal` is the caller's bound. → undici's Response.
+   *
+   * A failure is this call's rejection (or its body's error), never the process's (2026-12-01, build-PX6's
+   * blocker): the connection is dialled HERE, awaited, under the caller's signal, the node's stop and
+   * CONNECT_MS; the client's streams are opened by `openStream` (awaited, every failure to undici's
+   * callback). @libp2p/http's own `dispatcher()` is not used: it wraps a dial still in progress in a socket
+   * that rethrows the dial's failure onto a promise nobody awaits (@libp2p/http-utils stream-to-socket.js),
+   * and gives the dial no signal but undici's connect timeout.
    */
   async fetch(handle: string, peer: string, url: string | URL, init: UndiciRequestInit = {}): Promise<UndiciResponse> {
     const n = this.nodeOf(handle);
     const target = peerTarget(peer);
     const u = typeof url === "string" && url.startsWith("/") ? new URL(`http://${peerHost(peer)}${url}`) : new URL(url);
+    const signal = init.signal ? AbortSignal.any([init.signal, n.closing.signal]) : n.closing.signal;
+    await n.node.dial(target, { signal: AbortSignal.any([signal, AbortSignal.timeout(CONNECT_MS)]) });
     let d = n.dispatchers.get(peer);
-    if (!d) n.dispatchers.set(peer, (d = (n.node.services as unknown as { http: HTTP }).http.dispatcher(target)));
-    return await undiciFetch(u, { ...init, dispatcher: d });
+    if (!d) n.dispatchers.set(peer, (d = new UndiciAgent({ connect: (_o, cb) => { openStream(n, target).then((s) => cb(null, s), (e: Error) => cb(e, null)); } })));
+    return await undiciFetch(u, { ...init, signal, dispatcher: d });
   }
 
   /** The protocols `handle`'s node handles inbound now (the libp2p node's own registry: HTTP_PROTOCOL, identify, ping, gossip, the DHT). */
@@ -1097,8 +1109,28 @@ export function peerHost(peer: string): string {
   return id.toCID().toString(base36);
 }
 
-/** A stopping node's HTTP: `fetch`'s clients destroyed, the server's connections (its streams) closed. */
+/** How long `fetch` gives a connection to a peer, and a stream on it, to open (undici's own connect default). */
+const CONNECT_MS = 10_000;
+
+/**
+ * A `/http/1.1` stream to `target` on `n`'s node, as the socket undici writes HTTP on: the connection (the one
+ * open, else a dial) and the stream are awaited here under the node's stop and CONNECT_MS, so their failures
+ * are this promise's; only then wrapped by @libp2p/http-utils' `streamToSocket(stream, connection)` — the
+ * form for a stream that exists (what @libp2p/http-server wraps every inbound stream with), which has no
+ * dial to fail. That socket's write to a stream the peer already closed threw out of `_write` (on the
+ * serving side: Node's 400 to a request cut short by a clean close → an uncaught exception): carried as
+ * patches/@libp2p+http-utils+2.0.6.patch (applied by `prepare`) until upstream takes it (David to review).
+ */
+async function openStream(n: Node, target: Multiaddr | PeerId) {
+  const signal = AbortSignal.any([n.closing.signal, AbortSignal.timeout(CONNECT_MS)]);
+  const connection = await n.node.dial(target, { signal });
+  const stream = await connection.newStream(HTTP_PROTOCOL, { signal });
+  return streamToSocket(stream, connection);
+}
+
+/** A stopping node's HTTP: what `fetch` has in flight aborted, its clients destroyed, the server's connections (its streams) closed. */
 async function closeHttp(n: Node): Promise<void> {
+  n.closing.abort(new Error("the node stopped"));
   await Promise.all([...n.dispatchers.values()].map((d) => d.destroy().catch(() => {})));
   n.dispatchers.clear();
   n.server?.closeAllConnections();
