@@ -17,6 +17,14 @@
 //                   entry appended with its `door`, its step run to completion, and the entry and
 //                   the handler's answer returned — or the refusal, nothing written.
 //
+// The chain stage (plan-chain-stage.md section I): the app installed under the name `chain` is
+// the one way a BEEF enters. What its program answers inside a row's checks (`{pass: {envelope,
+// blocks?}}`, from the check itself or a call nested in it) the kernel keeps for the arrival alone —
+// READY `chain`, the entry's `door.chain` — never from what another app reports. At COMMIT, before
+// the row's recheck, the kernel calls `chain.confirm` with that list at the tip; processing the
+// entry starts with a `chain.record` step over it, before the handler. A record that does not finish
+// stops the instance at that entry. The kernel knows the chain app's place, not what a BEEF is.
+//
 // A request entry runs its row's handler directly: a kernel operation (objects, head, route,
 // grant, claim: done here, its answer data) or an app's function as a thread of its own (the
 // request's thread), whose last update's stdout is the answer. An event entry runs its row's
@@ -83,6 +91,17 @@ pub fn callFuelLimit(g: ?Value) u64 {
 
 /// How deep in-VM calls may nest.
 const MAX_CALL_DEPTH = 8;
+
+/// The chain stage (plan-chain-stage.md section I): the app installed under this name (its record
+/// at `chain/app`); no such app, no stage. Its program's answers in a check are captured (I.2); the
+/// kernel calls its `confirm` at COMMIT (I.5) and steps its `record` before the handler (I.6).
+pub const STAGE_APP = "chain";
+pub const STAGE_CONFIRM = "chain.confirm";
+pub const STAGE_RECORD = "chain.record";
+/// The stage could not confirm (COMMIT) or record (the entry): 500.
+pub const ERR_CHAIN_STAGE = "ERR_CHAIN_STAGE";
+/// The instance is stopped at an entry whose record did not finish: COMMIT refuses 503.
+pub const ERR_HALTED = "ERR_HALTED";
 /// A call's result (its stdout) may be this big: a listing, a page of the log.
 const CALL_OUTPUT_LIMIT = 64 << 20;
 
@@ -223,6 +242,10 @@ pub const Runtime = struct {
     stopped: bool = false,
     draining: bool = false,
     again: bool = false,
+    /// The chain stage's record did not finish for an entry (B9): the instance is stopped there —
+    /// COMMIT appends nothing and refuses 503 ERR_HALTED with this reason; kick does not drain. Not
+    /// saved: found again on restart (the same entry fails the same way).
+    halted: ?[]const u8 = null,
 
     stepping: std.StringHashMap(void),
     /// A field for the next program step's input: `event` (a fact a thread awaited by name) or
@@ -448,6 +471,9 @@ pub const Runtime = struct {
         base: usize = 0,
         ran: std.array_list.Managed(Value),
         blocks: std.StringArrayHashMapUnmanaged(?[]const u8) = .empty,
+        /// The chain stage's list (I.2): the envelopes the chain program answered in this arrival's
+        /// checks, in first-capture order, byte-equal duplicates once.
+        stage: std.ArrayListUnmanaged(Value) = .empty,
         fuel: u64 = 0,
     };
 
@@ -533,7 +559,8 @@ pub const Runtime = struct {
 
     /// The READY package (SPEC 4): {kind: "ready", arrival, time, record, name?, row, principal?,
     /// scheme?, base? (K2-3, absent when 0), checks, request? | event? (the package as the checks
-    /// handed it back, when they rewrote it), blocks: [{cid, bytes?}], snapshot: {grants, signer?}, fuel}.
+    /// handed it back, when they rewrote it), blocks: [{cid, bytes?}], chain? (the chain stage's
+    /// envelopes, I.3; absent when none), snapshot: {grants, signer?}, fuel}.
     fn readyValue(a: std.mem.Allocator, kind: []const u8, time: Value, rec: Value, name: ?[]const u8, row: dispatch.Row, pkg: Pkg, signer_key: ?[]const u8, scheme: ?[]const u8, gtip: ?[]const u8) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("kind", cbor.string("ready"));
@@ -558,6 +585,7 @@ pub const Runtime = struct {
             bs[i] = b.value();
         }
         try m.put("blocks", .{ .array = bs });
+        if (pkg.stage.items.len > 0) try m.put("chain", .{ .array = pkg.stage.items });
         var snap = cbor.MapBuilder.init(a);
         try snap.put("grants", cbor.optCid(gtip) orelse .null);
         if (signer_key) |k| try snap.put("signer", .{ .bytes = k });
@@ -579,13 +607,19 @@ pub const Runtime = struct {
         var pending = std.StringHashMap([]const u8).init(a);
         var it = pkg.blocks.iterator();
         while (it.next()) |e| if (e.value_ptr.*) |b| try pending.put(e.key_ptr.*, b);
-        const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, arg), null, at, .{ .seed = seed, .pending = &pending });
+        const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, arg), null, at, .{ .seed = seed, .pending = &pending, .capture = !recheck });
         pkg.fuel += res.result.fuel;
         if (!res.result.ok) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} failed: {s}", .{ what, name, res.result.err }));
+        if (res.capture_problem) |why| return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: the chain stage: {s}", .{ name, why }));
         const out = cbor.decode(a, res.result.result) catch return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered no dag-cbor", .{ what, name }));
         if (out.get("reject")) |x| return .{ .status = Value.intOf(x.get("status")) orelse 400, .code = Value.str(x.get("code")), .reason = Value.str(x.get("reason")) orelse "refused" };
         const pass = out.get("pass") orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered neither reject nor pass", .{ what, name }));
         if (recheck or pass != .map) return null;
+        // I.2: only the chain program hands the chain stage a result (its answer captured in callIn).
+        if (pass.get("envelope") != null) {
+            const rec = store.getOpt(a, f.program) orelse Value.null;
+            if (!(try isChainProgram(a, store, f.program, rec))) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: only the chain app hands the chain stage a result (its answer names an envelope)", .{name}));
+        }
         if (pass.get("principal")) |p| if (p != .null) {
             const k = Value.bytesOf(p) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: a principal is a key (33 bytes)", .{name}));
             if (!secp.isKey(k)) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: a principal is a key (33 bytes)", .{name}));
@@ -608,7 +642,25 @@ pub const Runtime = struct {
                 } else return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: block {s} is not one it put", .{ name, fmtCid(a, c) }));
             }
         };
+        // I.2: what the chain program answered in this check (the check itself, or a call nested in
+        // it): its envelope to the arrival's list (byte-equal once), its blocks to READY's.
+        for (res.captures) |cap| {
+            const bytes = try cbor.encode(a, cap.envelope);
+            const seen = for (pkg.stage.items) |x| {
+                if (std.mem.eql(u8, try cbor.encode(a, x), bytes)) break true;
+            } else false;
+            if (!seen) try pkg.stage.append(a, cap.envelope);
+            for (cap.blocks) |b| if (!pkg.blocks.contains(b.cid)) try pkg.blocks.put(a, b.cid, b.bytes);
+        }
         return null;
+    }
+
+    /// I.1: whether `prog` (its record `record`) is the chain program — a program record whose `app`
+    /// is the stage app's name AND that the record at `chain/app` lists (installedIn: app).
+    fn isChainProgram(a: std.mem.Allocator, store: Store, prog: []const u8, record: Value) !bool {
+        if (record != .map) return false;
+        if (!std.mem.eql(u8, Value.str(record.get("app")) orelse "", STAGE_APP)) return false;
+        return (try installedIn(a, store, prog, record)) == .app;
     }
 
     /// What a check is called with (input kind "call", `check: true`; arg dag-cbor): a request's
@@ -732,6 +784,8 @@ pub const Runtime = struct {
     /// then COMMIT in order on the instance's worker; the READY package is the host's to carry
     /// between them (the host is the kernel's one driver, as it is for the genesis).
     pub fn commit(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
+        // B9: stopped at an entry whose chain record did not finish: nothing more is appended.
+        if (rt.halted) |why| return .{ .refused = refusal(503, ERR_HALTED, why) };
         try rt.loadGenesis();
         const g = rt.genesis orelse return .{ .invalid = "commit: no genesis" };
         if (ready != .map or !std.mem.eql(u8, Value.str(ready.get("kind")) orelse "", "ready")) return .{ .invalid = "commit: want the READY package CHECK made ({kind: \"ready\", …})" };
@@ -795,6 +849,24 @@ pub const Runtime = struct {
             try blocks.append(cbor.cidv(c));
         };
         var fuel: u64 = @intCast(std.math.clamp(Value.intOf(ready.get("fuel")) orelse 0, 0, std.math.maxInt(u64)));
+        // I.3, I.5: the chain stage's list CHECK kept; the chain app's confirm at the tip, before the
+        // row's own recheck — its refusal exactly as it gave it, nothing written.
+        const stage: []const Value = if (ready.get("chain")) |c| blk: {
+            if (c == .null) break :blk &.{};
+            if (c != .array) return .{ .invalid = "commit: chain: a list of envelopes (maps)" };
+            for (c.array) |x| if (x != .map) return .{ .invalid = "commit: chain: a list of envelopes (maps)" };
+            break :blk c.array;
+        } else &.{};
+        if (stage.len > 0) {
+            const no = try rt.confirmStage(a, g, stage, rc, at, &pending, &fuel);
+            if (no) |r| {
+                var x = r;
+                x.fuel = fuel;
+                x.principal = principal;
+                rt.say("commit: {s} refused by the chain stage's confirm: {s}", .{ row.key, x.reason });
+                return .{ .refused = x };
+            }
+        }
         if (row.recheck) |rn| {
             var pkg = Pkg{ .record = handed orelse rec, .principal = principal, .ran = .init(a) };
             var it = pending.iterator();
@@ -823,6 +895,7 @@ pub const Runtime = struct {
         try d.put("row", row_v);
         try d.put("checks", ready.get("checks") orelse Value{ .array = &.{} });
         if (blocks.items.len > 0) try d.put("blocks", .{ .array = blocks.items });
+        if (stage.len > 0) try d.put("chain", .{ .array = stage });
         if (handed != null) try d.put("received", cbor.cidv(rc));
         var body = cbor.MapBuilder.init(a);
         try body.put("time", time);
@@ -843,6 +916,26 @@ pub const Runtime = struct {
         const t = try a.dupe(u8, done.thread orelse return .{ .committed = .{ .entry = entry, .state = "none" } });
         const r = try rt.answerOf(a, t);
         return .{ .committed = .{ .entry = entry, .thread = t, .state = r.state, .answer = r.answer } };
+    }
+
+    /// I.5: the chain app's `confirm` over the arrival's envelopes, at the tip — a call in the check
+    /// profile (seed: the arrival record's CID, clock: the arrival time, READY's blocks visible, its
+    /// own call fuel), input fn "confirm", arg dag-cbor {envelopes}. Null: confirmed; else the
+    /// refusal — the chain app's own {status, code, reason}, or 500 ERR_CHAIN_STAGE when it does not
+    /// resolve, fails, or answers neither.
+    fn confirmStage(rt: *Runtime, a: std.mem.Allocator, g: Value, stage: []const Value, rc: []const u8, at: i64, pending: *const std.StringHashMap([]const u8), fuel: *u64) !?Refusal {
+        const f = (try resolveFn(a, rt.store, STAGE_CONFIRM)) orelse return refusal(500, ERR_CHAIN_STAGE, "the chain stage: chain.confirm does not resolve (no app chain, or no such function)");
+        var arg = cbor.MapBuilder.init(a);
+        try arg.put("envelopes", .{ .array = stage });
+        const res = try rt.callIn(a, rt.store, g, f.program, f.func, try cbor.encode(a, arg.value()), null, at, .{ .seed = rc, .pending = pending });
+        fuel.* += res.result.fuel;
+        if (!res.result.ok) return refusal(500, ERR_CHAIN_STAGE, try std.fmt.allocPrint(a, "the chain stage: chain.confirm failed: {s}", .{res.result.err}));
+        const out = cbor.decode(a, res.result.result) catch return refusal(500, ERR_CHAIN_STAGE, "the chain stage: chain.confirm answered no dag-cbor");
+        if (out == .map) {
+            if (out.get("reject")) |x| return .{ .status = Value.intOf(x.get("status")) orelse 400, .code = Value.str(x.get("code")), .reason = Value.str(x.get("reason")) orelse "refused" };
+            if (out.get("pass") != null) return null;
+        }
+        return refusal(500, ERR_CHAIN_STAGE, "the chain stage: chain.confirm answered neither reject nor pass");
     }
 
     /// #163: `e` as the next entry of the log as it stands — {kind: "log", prev: <the tip>, n: <the
@@ -884,7 +977,7 @@ pub const Runtime = struct {
     // ------------------------------------------------------------ the loop
 
     pub fn kick(rt: *Runtime) void {
-        if (!rt.started or rt.stopped) return;
+        if (!rt.started or rt.stopped or rt.halted != null) return;
         if (rt.draining) {
             rt.again = true;
             return;
@@ -893,7 +986,7 @@ pub const Runtime = struct {
         defer rt.draining = false;
         while (true) {
             rt.drain() catch |err| rt.say("runtime: {s}", .{rt.errText(err)});
-            if (!rt.again) break;
+            if (!rt.again or rt.halted != null) break;
             rt.again = false;
         }
         rt.store.commit() catch |err| rt.say("runtime: commit: {s}", .{@errorName(err)});
@@ -922,7 +1015,11 @@ pub const Runtime = struct {
                 const a = arena.allocator();
                 const e = try rt.getOrNotFound(a, cid);
                 last_error = "";
-                try rt.process(a, cid, e);
+                rt.process(a, cid, e) catch |err| {
+                    // B9: the chain stage's record did not finish: the instance stops at this entry.
+                    if (err == error.ChainStage) rt.halted = try std.fmt.allocPrint(rt.life.allocator(), "the instance is stopped at entry #{d}: {s}", .{ Value.intOf(e.get("n")) orelse 0, stageWhy(last_error) });
+                    return err;
+                };
                 rt.cursor = @intCast((Value.intOf(e.get("n")) orelse rt.cursor) + 1);
                 try rt.store.cursorSet(rt.cursor);
             }
@@ -1016,6 +1113,8 @@ pub const Runtime = struct {
         const principal = Value.bytesOf(d.get("principal"));
         const payload = pkg.get("payload") orelse .null;
         const what = try std.fmt.allocPrint(a, "#{d} request {s} {s}{s}{s}", .{ n, short(a, rc), Value.str(payload.get("path")) orelse "?", if (principal != null) " from " else "", if (principal) |p| shortKey(p) else "" });
+        // I.6: the chain stage's record first; the handler only after it finished.
+        try rt.chainStage(a, n, ctx, rc, d, at);
         if (row.op) |op| {
             const by = heads.By{ .thread = null, .input = ctx.cid, .at = at };
             try rt.setAnswered(ctx.cid, null, try rt.kernelOp(a, op, payload, principal, row, by));
@@ -1043,6 +1142,59 @@ pub const Runtime = struct {
         try rt.setAnswered(ctx.cid, t, null);
         rt.say("{s} → {s} {s}", .{ what, row.handler, short(a, t) });
         try rt.run(a, t);
+    }
+
+    /// I.6: when the entry's `door.chain` lists envelopes, the chain app's `record` step over them,
+    /// before the handler: the thread {kind: "thread", program: chain.record's program, args: {fn:
+    /// "record", envelopes: <door.chain>}, launchedBy: <the request or event record>, input: <the
+    /// entry>, at}, run to rest (a normal step: its own fuel, writes in the chain app's scope). Its
+    /// tip finished: on to the handler. Anything else — or chain.record not resolving — stops the
+    /// instance at this entry (B9, stageStop). A thread that exists already (a retry, a restart, a
+    /// replay of a run that finished) is not stepped again: its tip decides.
+    fn chainStage(rt: *Runtime, a: std.mem.Allocator, n: i128, ctx: Ctx, launched_by: []const u8, d: Value, at: i64) !void {
+        const envs = d.get("chain") orelse return;
+        if (envs != .array or envs.array.len == 0) return;
+        const f = (try resolveFn(a, rt.store, STAGE_RECORD)) orelse return rt.stageStop(a, n, ctx, "chain.record does not resolve (no app chain, or no such function)");
+        var args = cbor.MapBuilder.init(a);
+        try args.put("fn", cbor.string(f.func));
+        try args.put("envelopes", envs);
+        var origin = cbor.MapBuilder.init(a);
+        try origin.put("kind", cbor.string("thread"));
+        try origin.put("program", cbor.cidv(f.program));
+        try origin.put("args", args.value());
+        try origin.put("launchedBy", cbor.cidv(launched_by));
+        try origin.put("input", cbor.cidv(ctx.cid));
+        try origin.put("at", cbor.int(at));
+        const t = try rt.store.chainOpen(a, origin.value());
+        const tip0 = (try rt.store.chainTip(a, t)) orelse t;
+        if (std.mem.eql(u8, tip0, t)) {
+            rt.say("#{d} chain stage → {s} {s} ({d} envelope{s})", .{ n, STAGE_RECORD, short(a, t), envs.array.len, if (envs.array.len == 1) "" else "s" });
+            try rt.run(a, t);
+        }
+        const tip = (try rt.tipOf(a, t)) orelse return rt.stageStop(a, n, ctx, "the record step left no update");
+        if (stateIs(tip, "finished")) return;
+        if (stateIs(tip, "errored")) {
+            const em = tip.get("error");
+            return rt.stageStop(a, n, ctx, if (em) |x| Value.str(x.get("message")) orelse "errored" else "errored");
+        }
+        return rt.stageStop(a, n, ctx, try std.fmt.allocPrint(a, "the record step ended {s}, not finished", .{Value.str(tip.get("state")) orelse "?"}));
+    }
+
+    /// B9: the chain stage's record did not finish: the arrival's answer is 500 ERR_CHAIN_STAGE with
+    /// the reason (the sender of this arrival hears it), `last_error` is "#<n> chain stage: <why>",
+    /// and error.ChainStage stops the loop at this entry (drain: the cursor stays, `halted` is set).
+    fn stageStop(rt: *Runtime, a: std.mem.Allocator, n: i128, ctx: Ctx, why: []const u8) !void {
+        last_error = try std.fmt.allocPrint(rt.life.allocator(), "#{d} chain stage: {s}", .{ n, why });
+        var m = cbor.MapBuilder.init(a);
+        try m.put("code", cbor.string(ERR_CHAIN_STAGE));
+        try m.put("error", cbor.string(last_error));
+        try rt.setAnswered(ctx.cid, null, .{ .status = 500, .type = "application/cbor", .body = try cbor.encode(a, m.value()) });
+        return error.ChainStage;
+    }
+
+    /// "chain stage: <why>" out of last_error's "#<n> chain stage: <why>".
+    fn stageWhy(text: []const u8) []const u8 {
+        return if (std.mem.indexOfScalar(u8, text, ' ')) |i| text[i + 1 ..] else text;
     }
 
     /// Whether a thread is a request's (processRequest's origin: args name the request's package,
@@ -1079,7 +1231,8 @@ pub const Runtime = struct {
     /// record's CID (as the checks handed it back, else as received)>, box: <the event's name>}.
     fn processEvent(rt: *Runtime, a: std.mem.Allocator, n: i128, ctx: Ctx, ev: []const u8, d: Value, row: dispatch.Row, at: i64) !void {
         const name = Value.str(ctx.e.get("name")).?;
-        _ = d;
+        // I.6: the chain stage's record first; the handler only after it finished.
+        try rt.chainStage(a, n, ctx, ev, d, at);
         const rc = ev;
         const rec = rt.store.getOpt(a, rc);
         const kind = if (rec) |r| Value.str(r.get("kind")) orelse "?" else "?";
@@ -2294,14 +2447,30 @@ pub const Runtime = struct {
         seed: ?[]const u8 = null,
         pending: ?*const std.StringHashMap([]const u8) = null,
         read: bool = false,
+        /// A row check's call at CHECK (not a recheck, not COMMIT's confirm): the chain program's
+        /// answers in it, at any depth, are captured for the chain stage (I.2).
+        capture: bool = false,
+    };
+
+    /// What the chain program answered in a check (I.2): its envelope and the blocks it named
+    /// (bytes: put during that call; null: in the store already).
+    pub const Capture = struct { envelope: Value, blocks: []const CaptureBlock };
+    pub const CaptureBlock = struct { cid: []const u8, bytes: ?[]const u8 };
+
+    const CallOut = struct {
+        result: CallResult,
+        puts: std.StringHashMap([]const u8),
+        captures: []const Capture = &.{},
+        /// A capture refused (an envelope not a map, a named block it did not put): the check is refused.
+        capture_problem: ?[]const u8 = null,
     };
 
     /// A call (#40), a check's in the deterministic profile (CHECK, COMMIT's recheck), or a read
     /// row's. Its random is the one rule (syscalls.Entropy.seeded): the head is the log's tip as the
     /// call reads it; a check's input is the arrival record's CID and it runs in (program, fn); a
     /// call's input is (program, fn, arg, caller) and nothing else. The blocks it put come back.
-    fn callIn(rt: *Runtime, a: std.mem.Allocator, store: Store, genesis: ?Value, prog: []const u8, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64, mode: CallMode) !struct { result: CallResult, puts: std.StringHashMap([]const u8) } {
-        var cs = CallState{ .rt = rt, .store = store, .a = a, .overlay = std.StringHashMap([]const u8).init(a), .meter = undefined, .random = undefined, .genesis = genesis, .progs = .init(a) };
+    fn callIn(rt: *Runtime, a: std.mem.Allocator, store: Store, genesis: ?Value, prog: []const u8, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64, mode: CallMode) !CallOut {
+        var cs = CallState{ .rt = rt, .store = store, .a = a, .overlay = std.StringHashMap([]const u8).init(a), .meter = undefined, .random = undefined, .genesis = genesis, .progs = .init(a), .capture = mode.capture, .captures = .init(a), .put_log = .init(a) };
         if (genesis == null) return .{ .result = .{ .ok = false, .err = "call: no genesis", .fuel = 0 }, .puts = cs.overlay };
         if (mode.pending) |p| cs.visible = p;
         var meter = engine.Meter.init(callFuelLimit(genesis));
@@ -2351,7 +2520,57 @@ pub const Runtime = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
         if (out.exit_code != 0) return .{ .result = .{ .ok = false, .err = lastLine(a, out.stderr, out.exit_code), .fuel = meter.used() }, .puts = cs.overlay };
-        return .{ .result = .{ .ok = true, .result = out.stdout, .fuel = meter.used() }, .puts = cs.overlay };
+        // I.2: the check itself is the chain program (door 1).
+        try captureFrom(&cs, prog, loaded.record, out.stdout, 0);
+        return .{ .result = .{ .ok = true, .result = out.stdout, .fuel = meter.used() }, .puts = cs.overlay, .captures = cs.captures.items, .capture_problem = cs.capture_problem };
+    }
+
+    /// I.2: in a capturing call, a run of the chain program that exited 0 and answered dag-cbor
+    /// {pass: {…, envelope, blocks?}}: the envelope (a map) and its blocks (each put since `since` in
+    /// this call's put log, or in the store) kept for the arrival. Anything else of its answer is its
+    /// caller's. A malformed one makes `capture_problem`, and the check is refused.
+    fn captureFrom(cs: *CallState, prog: []const u8, record: Value, stdout: []const u8, since: usize) error{OutOfMemory}!void {
+        if (!cs.capture or cs.capture_problem != null) return;
+        const a = cs.a;
+        const chain = isChainProgram(a, cs.store, prog, record) catch {
+            cs.capture_problem = "store error";
+            return;
+        };
+        if (!chain) return;
+        const out = cbor.decode(a, stdout) catch return;
+        if (out != .map) return;
+        const pass = out.get("pass") orelse return;
+        if (pass != .map) return;
+        const env = pass.get("envelope") orelse return;
+        if (env != .map) {
+            cs.capture_problem = "the chain app's envelope is not a map";
+            return;
+        }
+        var blocks = std.array_list.Managed(CaptureBlock).init(a);
+        if (pass.get("blocks")) |bs| if (bs != .null) {
+            if (bs != .array) {
+                cs.capture_problem = "the chain app's blocks are not a list of CIDs";
+                return;
+            }
+            for (bs.array) |b| {
+                const c = Value.cidOf(b) orelse {
+                    cs.capture_problem = "the chain app's blocks are not a list of CIDs";
+                    return;
+                };
+                const put = for (cs.put_log.items[since..]) |x| {
+                    if (std.mem.eql(u8, x, c)) break true;
+                } else false;
+                if (put) {
+                    try blocks.append(.{ .cid = try a.dupe(u8, c), .bytes = cs.overlay.get(c).? });
+                } else if (cs.store.has(c) catch false) {
+                    try blocks.append(.{ .cid = try a.dupe(u8, c), .bytes = null });
+                } else {
+                    cs.capture_problem = try std.fmt.allocPrint(a, "the chain app named block {s}, which it did not put and the store does not hold", .{fmtCid(a, c)});
+                    return;
+                }
+            }
+        };
+        try cs.captures.append(.{ .envelope = env, .blocks = blocks.items });
     }
 
     /// A call's world: the records it put (in memory only), what it may read beside the store, its
@@ -2376,6 +2595,12 @@ pub const Runtime = struct {
         /// The program running now (the call's, and under it each nested callee): who asks the signer
         /// and who makes a named call (call permissions).
         progs: std.array_list.Managed(Running),
+        /// I.2: a row check's call (CHECK): the chain program's answers in it are captured.
+        capture: bool = false,
+        captures: std.array_list.Managed(Capture),
+        capture_problem: ?[]const u8 = null,
+        /// Every block put in this call's world, in order (a capture's blocks: put during its call).
+        put_log: std.array_list.Managed([]const u8),
     };
 
     const callHost = program.Host{
@@ -2427,12 +2652,15 @@ pub const Runtime = struct {
         const v = cbor.decode(cs.a, bytes) catch return imp.failWith("CBOR decode error");
         const blk = cbor.block(cs.a, v) catch return imp.failWith("the value is not IPLD");
         try cs.overlay.put(blk.cid, blk.bytes);
+        try cs.put_log.append(blk.cid);
         return blk.cid;
     }
     fn cPutBlock(imp: *program.Imports, c: []const u8, bytes: []const u8) program.Err!void {
         const cs = callOf(imp);
         if (!cidm.hashMatches(c, bytes)) return imp.failFmt("putblock: bytes do not hash to {s}", .{fmtCid(cs.a, c)});
-        try cs.overlay.put(try cs.a.dupe(u8, c), try cs.a.dupe(u8, bytes));
+        const k = try cs.a.dupe(u8, c);
+        try cs.overlay.put(k, try cs.a.dupe(u8, bytes));
+        try cs.put_log.append(k);
     }
     fn cKeep(imp: *program.Imports, _: []const u8) program.Err!void {
         return readOnly(imp, "keep");
@@ -2518,7 +2746,11 @@ pub const Runtime = struct {
             cs.input = saved;
             cs.depth -= 1;
         }
-        return runCallee(imp, a, cs.rt, loaded, func, cs.host.?, cs.svc.?);
+        const since = cs.put_log.items.len;
+        const out = try runCallee(imp, a, cs.rt, loaded, func, cs.host.?, cs.svc.?);
+        // I.2: a call nested in a check, to the chain program (door 2: another app's check calls its validate).
+        try captureFrom(cs, prog, loaded.record, out, since);
+        return out;
     }
 };
 
