@@ -111,10 +111,12 @@ which src/host/wasm-kernel.ts loads.
 
 ## Fuel (issue #5)
 
-wasmtime's fuel is on for every instance the kernel runs (`engine.zig`:
-`wasmtime_config_consume_fuel_set`). Fuel is an instruction count, not a
-clock: the same module and input burn the same fuel on every machine, so it
-is recorded and replayed like any other field.
+One fuel rule on every engine: each module the kernel runs is rewritten by
+`wasm_fuel.zig` to count its own fuel (below, "Fuel by instrumentation"), on
+wasmtime natively as under V8 in the browser; wasmtime's own counting
+(`consume_fuel`) is off. Fuel is an instruction count, not a clock: the same
+module and input burn the same fuel on every machine, so it is recorded and
+replayed like any other field.
 
 - **Per step, one budget** (`engine.Meter`): a handler program's step, or a
   shell step — the shell and every child it spawns (`skein.spawn`, pipes),
@@ -134,7 +136,7 @@ is recorded and replayed like any other field.
   string, as every default is; `src/runtime/log.ts` `DEFAULTS` gives
   `"1000000000000"`, 10^12), read at the start of each step; a genesis
   without it gets the same 10^12 (`scheduler.FUEL_PER_STEP`). Out of fuel
-  (wasmtime's out-of-fuel trap, in whichever instance) the step ends
+  (the counter running out, in whichever instance) the step ends
   `errored` with `error: {kind: "cant-do", message: "fuel exhausted"}` and
   `fuel` = the limit — stable, never retried. An errored step's update
   lists the recorded calls it made before failing, so a replay has their
@@ -953,9 +955,9 @@ whose 4 KiB pages are fetched on first touch and written back when the call
 returns (nothing else runs in the program meanwhile, and nested instances each
 have their own mirror).
 
-**Fuel by instrumentation** (`src/wasm_fuel.zig`). V8 has no fuel, so the
-kernel rewrites each module before handing it over to count its own fuel in
-an exported i64 global, exactly as wasmtime v49's `consume_fuel` counts it
+**Fuel by instrumentation** (`src/wasm_fuel.zig`). The kernel rewrites each
+module before handing it to the engine (wasmtime or V8) to count its own fuel
+in an exported i64 global; the rule was taken from wasmtime v49's `consume_fuel`
 (read from `crates/cranelift/src/func_environ.rs` and wasmtime-environ's
 `tunables.rs`): 1 per operator except `nop drop block loop unreachable return
 else end`; 1 per function entry; the bulk operators 1 per unit
@@ -967,14 +969,12 @@ return, unreachable and at the exit, reloaded after calls; checked (≥ 0 → ou
 of fuel) at function entries, loop headers and after a bulk operator with a
 runtime or large count. A start function runs through a wrapper that costs
 what wasmtime's start trampoline costs (2). The kernel's `Meter` then works
-over that counter exactly as over wasmtime's fuel, so `fuel`, the in-step
-clock (#38) and exhaustion are the same numbers. **Identical to wasmtime** on
-everything checked: `wasm_fuel_test.zig` runs a probe module both ways under
-wasmtime (the fuel read at every host call, at the end, and the exhaustion
-point for every limit), `SKEIN_FUEL_MODE=instrument` runs the native kernel
-with instrumented modules (the 15 corpus stores replay to identical reports),
-and the corpus replays identically in Chrome. Not modelled, and absent from
-every pinned program: a statically out-of-bounds load/store (wasmtime makes
+over that counter, so `fuel`, the in-step clock (#38) and exhaustion are the
+same numbers on every engine. The rule is skein's own, independent of
+wasmtime's version: `wasm_fuel_test.zig` holds a probe module's numbers fixed
+(the fuel read at every host call, at the end, and the exhaustion point for
+every limit), recorded from the run that matched wasmtime v49 exactly. Not
+modelled, and absent from every pinned program: a statically out-of-bounds load/store (wasmtime makes
 what follows unreachable), and a bulk count that is a constant carried in a
 local across a control-flow merge (wasmtime may see a constant there; the
 total on success is the same, only a failed small grow or the exhaustion

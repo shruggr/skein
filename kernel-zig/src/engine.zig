@@ -1,6 +1,8 @@
 // The wasm engine behind a small interface: compile a module, run its
 // `_start` with every function import answered by one host callback (by
 // import index), meter it with fuel (issue #5), and report how it ended.
+// One fuel rule on both backends: every module is rewritten by wasm_fuel.zig
+// to count its own fuel, and the Meter works over that counter.
 // Two backends, chosen by the target: wasmtime's C API natively
 // (engine_wasmtime.zig) and V8 through the browser shim when the kernel
 // itself is compiled to wasm (engine_v8.zig, issue #35). Nothing outside the
@@ -15,8 +17,6 @@ const impl = if (web) @import("engine_v8.zig") else @import("engine_wasmtime.zig
 pub const Engine = impl.Engine;
 pub const Module = impl.Module;
 pub const Meter = impl.Meter;
-pub const setFuel = impl.setFuel;
-pub const getFuel = impl.getFuel;
 /// wasmtime's C API (native only: the component host, component.zig).
 pub const c = impl.c;
 

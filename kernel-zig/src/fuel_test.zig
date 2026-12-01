@@ -114,7 +114,8 @@ test "fuel: exhaustion traps at the limit, at the same point every time" {
     }
     try std.testing.expectEqualStrings("fuel exhausted", engine.Trap.out_of_fuel.v8Message());
     // A counting loop: its exact need passes; half of it runs out, every time.
-    // (wasmtime checks fuel at function entries and loop headers, so a run
+    // (the rewritten module checks its counter at function entries, loop
+    // headers and after a large bulk operation (wasm_fuel.zig), so a run
     // may overshoot by the few instructions after its last check; `used` is
     // then clamped to the limit. Exhaustion itself is only ever at a check.)
     const m = try t.compile(try counter(t.a, false, 1000));

@@ -637,7 +637,6 @@ where they use one. Unset means the default.
 | `SKEIN_EXTRA_MODULES` | `file:file…`: modules that are not pinned, installed into the store too (tests) |
 | `SKEIN_REPLAY_MODULE` | `<cid>=<file>`: replay runs `<file>` wherever the log runs that module (another build of a program) |
 | `SKEIN_REPLAY_ECHO` | set: replay echoes the steps' log lines |
-| `SKEIN_FUEL_MODE` | `instrument`: count fuel by instrumenting the modules, as the browser build does |
 | `SKEIN_WASMTIME_CACHE` | `0`: no wasmtime compilation cache |
 | `SKEIN_SHELL_COMPONENTS` | `kernel shell`: run the tools found in that directory as components (#34) |
 | `SKEIN_COMPONENT_TRACE` | `1`: every component call on stderr (debugging) |

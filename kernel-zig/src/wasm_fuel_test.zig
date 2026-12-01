@@ -1,12 +1,12 @@
-// Fuel by instrumentation (issue #35, wasm_fuel.zig) against wasmtime's own:
-// the same module run both ways under wasmtime — metered by wasmtime's fuel,
-// and rewritten and metered by its own counter (what the browser build does
-// under V8) — must read the same fuel at every host call, end with the same
-// fuel, and run out at the same point for any limit. And every program the
-// kernel pins instruments to a valid module.
+// Fuel is skein's own rule (wasm_fuel.zig rewrites every module to count its
+// own fuel), on wasmtime as under V8. Its numbers are fixed here: a probe
+// module's fuel at every host call, at the end, and the exhaustion point for
+// every limit, recorded from the run that matched wasmtime v49's own fuel
+// (the comparison this test made before wasmtime's counting was turned off).
+// A change in any of them changes every recorded `fuel`. And every program the
+// kernel's tests run instruments to a valid module.
 const std = @import("std");
 const engine = @import("engine.zig");
-const wt = @import("engine_wasmtime.zig");
 const wasm_fuel = @import("wasm_fuel.zig");
 
 const Probe = struct {
@@ -25,9 +25,9 @@ const Probe = struct {
 
 const Trace = struct { out: engine.Outcome, reads: []u64, used: u64 };
 
-fn trace(a: std.mem.Allocator, eng: *engine.Engine, bytes: []const u8, instrumented: bool, entry: []const u8, limit: u64) !Trace {
+fn trace(a: std.mem.Allocator, eng: *engine.Engine, bytes: []const u8, entry: []const u8, limit: u64) !Trace {
     var em: []const u8 = "";
-    const mod = wt.Module.compileWith(eng, a, bytes, &em, instrumented) catch |err| {
+    const mod = engine.Module.compile(eng, a, bytes, &em) catch |err| {
         std.debug.print("compile: {s}\n", .{em});
         return err;
     };
@@ -38,49 +38,62 @@ fn trace(a: std.mem.Allocator, eng: *engine.Engine, bytes: []const u8, instrumen
     return .{ .out = out, .reads = p.reads.items, .used = meter.used() };
 }
 
-fn expectSame(x: Trace, y: Trace) !void {
-    try std.testing.expectEqualDeep(x.out, y.out);
-    try std.testing.expectEqualSlices(u64, x.reads, y.reads);
-    try std.testing.expectEqual(x.used, y.used);
-}
+/// The probe's `f`: the fuel read at each host call, and in total.
+const F_READS = [_]u64{ 6, 11, 620, 726, 1159, 1769, 1771, 1776, 2025, 2131 };
+const F_USED: u64 = 2155;
+/// The exhaustion points of `f`: from `limit` on, `reads` host calls are reached
+/// (each read clamped to the limit) and the run traps out of fuel having used
+/// exactly the limit; from `F_FULL` on it runs to its own end (a bad_signature trap).
+const Exhaust = struct { limit: u64, reads: usize };
+const F_EXHAUST = [_]Exhaust{
+    .{ .limit = 1, .reads = 0 },     .{ .limit = 4, .reads = 1 },     .{ .limit = 11, .reads = 2 },
+    .{ .limit = 615, .reads = 3 },   .{ .limit = 717, .reads = 4 },   .{ .limit = 1151, .reads = 5 },
+    .{ .limit = 1761, .reads = 7 },  .{ .limit = 1776, .reads = 8 },  .{ .limit = 2020, .reads = 9 },
+    .{ .limit = 2122, .reads = 10 },
+};
+const F_FULL: u64 = 2145;
 
-test "instrumented fuel: the same reading at every host call and at the end as wasmtime's" {
+test "fuel: the probe's recorded reading at every host call and at the end" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var eng = try engine.Engine.init();
     defer eng.deinit();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "test/fuel/probe.wasm", a, .limited(1 << 20));
-    for ([_][]const u8{ "f", "trap" }) |entry| {
-        const native = try trace(a, &eng, bytes, false, entry, 1 << 40);
-        const counted = try trace(a, &eng, bytes, true, entry, 1 << 40);
-        try std.testing.expect(native.reads.len >= 1);
-        try expectSame(native, counted);
-    }
-    const t = try trace(a, &eng, bytes, true, "trap", 1 << 40);
+    const f = try trace(a, &eng, bytes, "f", 1 << 40);
+    try std.testing.expect(f.out == .trapped and f.out.trapped == .bad_signature);
+    try std.testing.expectEqualSlices(u64, &F_READS, f.reads);
+    try std.testing.expectEqual(F_USED, f.used);
+    const t = try trace(a, &eng, bytes, "trap", 1 << 40);
     try std.testing.expect(t.out == .trapped and t.out.trapped == .divide_by_zero);
+    try std.testing.expectEqualSlices(u64, &.{ 6, 8 }, t.reads);
+    try std.testing.expectEqual(@as(u64, 14), t.used);
 }
 
-test "instrumented fuel: exhaustion at the same point for every limit" {
+test "fuel: exhaustion at the recorded point for every limit" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var eng = try engine.Engine.init();
     defer eng.deinit();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "test/fuel/probe.wasm", a, .limited(1 << 20));
-    const need = (try trace(a, &eng, bytes, false, "f", 1 << 40)).used;
     var limit: u64 = 1;
-    var exhausted: usize = 0;
-    while (limit <= need + 1) : (limit = if (limit < 64) limit + 1 else limit + limit / 13 + 1) {
-        const native = try trace(a, &eng, bytes, false, "f", limit);
-        const counted = try trace(a, &eng, bytes, true, "f", limit);
-        expectSame(native, counted) catch |err| {
-            std.debug.print("limit {d}: native {any} {any} {d}, counted {any} {any} {d}\n", .{ limit, native.out, native.reads, native.used, counted.out, counted.reads, counted.used });
-            return err;
+    while (limit <= F_USED + 1) : (limit += 1) {
+        const got = try trace(a, &eng, bytes, "f", limit);
+        var n: usize = 0;
+        for (F_EXHAUST) |e| if (limit >= e.limit) {
+            n = e.reads;
         };
-        if (native.out == .trapped) exhausted += 1;
+        var want_reads: [F_READS.len]u64 = undefined;
+        for (F_READS[0..n], 0..) |r, i| want_reads[i] = @min(r, limit);
+        const full = limit >= F_FULL;
+        const ok = got.used == @min(limit, F_USED) and std.mem.eql(u64, want_reads[0..n], got.reads) and
+            got.out == .trapped and got.out.trapped == (if (full) engine.Trap.bad_signature else engine.Trap.out_of_fuel);
+        if (!ok) {
+            std.debug.print("limit {d}: got {any} {any} {d}\n", .{ limit, got.out, got.reads, got.used });
+            return error.TestUnexpectedResult;
+        }
     }
-    try std.testing.expect(exhausted > 20);
 }
 
 test "instrumented fuel: the kernel's own test programs instrument to valid modules" {

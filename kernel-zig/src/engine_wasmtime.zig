@@ -1,8 +1,9 @@
 // The native engine backend (engine.zig is the interface): wasmtime's C API.
 // Compile a module, run its `_start` with every function import answered by
-// one host callback (by import index), and report how it ended; fuel is
-// wasmtime's own (`consume_fuel`). The browser build puts V8 behind the same
-// calls (engine_v8.zig).
+// one host callback (by import index), and report how it ended. Fuel is
+// skein's own rule on every engine: each module is rewritten by wasm_fuel.zig
+// to count its own fuel in an exported global, here on wasmtime as under V8
+// in the browser build (engine_v8.zig); wasmtime's own counting is off.
 const std = @import("std");
 const envm = @import("env.zig");
 pub const c = @cImport(@cInclude("wasmtime.h"));
@@ -15,19 +16,6 @@ const Trap = iface.Trap;
 const Outcome = iface.Outcome;
 const wasm_fuel = @import("wasm_fuel.zig");
 
-/// SKEIN_FUEL_MODE=instrument: run every module rewritten by wasm_fuel.zig and
-/// meter it by the counter it keeps itself, as the browser build does under V8
-/// (issue #35) — wasmtime's own fuel is then only a backstop. A check, not a
-/// mode to run instances in: the equivalence suite replays the corpus both ways
-/// and requires the same fuel on every update.
-pub fn instrumentMode() bool {
-    const S = struct {
-        var v: ?bool = null;
-    };
-    if (S.v == null) S.v = if (envm.get("SKEIN_FUEL_MODE")) |m| std.mem.eql(u8, m, "instrument") else false;
-    return S.v.?;
-}
-
 pub const Engine = struct {
     e: *c.wasm_engine_t,
 
@@ -39,10 +27,10 @@ pub const Engine = struct {
         if (!off) {
             if (c.wasmtime_config_cache_config_load(cfg, null)) |err| c.wasmtime_error_delete(err);
         }
-        // Fuel (issue #5): every instance counts the wasm it executes. An
-        // instruction count, not a clock: the same module and input burn the
-        // same fuel on every machine, so it is recorded and replays exactly.
-        c.wasmtime_config_consume_fuel_set(cfg, true);
+        // Fuel (issue #5) is counted by the module itself (wasm_fuel.zig): an
+        // instruction count, not a clock, the same on every engine and machine,
+        // so it is recorded and replays exactly. wasmtime's own counting is off.
+        c.wasmtime_config_consume_fuel_set(cfg, false);
         const e = c.wasm_engine_new_with_config(cfg) orelse return error.Engine;
         return .{ .e = e };
     }
@@ -58,27 +46,17 @@ pub const Module = struct {
     imports: []Import,
     /// The export to run; `_start` unless a test says otherwise.
     entry: ?[]const u8 = null,
-    /// Rewritten by wasm_fuel.zig (instrumentMode): metered by its own counter.
-    instrumented: bool = false,
     has_start: bool = false,
 
-    /// Compile. On failure `err_msg` gets the engine's message.
+    /// Rewrite (wasm_fuel.zig: the module counts its own fuel), then compile.
+    /// On failure `err_msg` gets the reason.
     pub fn compile(eng: *Engine, alloc: std.mem.Allocator, original: []const u8, err_msg: *[]const u8) !*Module {
-        return compileWith(eng, alloc, original, err_msg, instrumentMode());
-    }
-
-    /// Compile, rewritten by wasm_fuel.zig when `instrumented` (the tests compare the two).
-    pub fn compileWith(eng: *Engine, alloc: std.mem.Allocator, original: []const u8, err_msg: *[]const u8, instrumented: bool) !*Module {
-        var bytes = original;
-        var has_start = false;
-        if (instrumented) {
-            const ins = wasm_fuel.instrument(alloc, original) catch |err| {
-                err_msg.* = @errorName(err);
-                return error.Compile;
-            };
-            bytes = ins.bytes;
-            has_start = ins.has_start;
-        }
+        const ins = wasm_fuel.instrument(alloc, original) catch |err| {
+            err_msg.* = @errorName(err);
+            return error.Compile;
+        };
+        const bytes = ins.bytes;
+        const has_start = ins.has_start;
         var m: ?*c.wasmtime_module_t = null;
         if (c.wasmtime_module_new(eng.e, bytes.ptr, bytes.len, &m)) |err| {
             err_msg.* = errorText(alloc, err);
@@ -121,22 +99,20 @@ pub const Module = struct {
             }
         }
         const mod = try alloc.create(Module);
-        mod.* = .{ .m = m.?, .linker = linker, .imports = try list.toOwnedSlice(), .instrumented = instrumented, .has_start = has_start };
+        mod.* = .{ .m = m.?, .linker = linker, .imports = try list.toOwnedSlice(), .has_start = has_start };
         return mod;
     }
 
-    /// Instantiate in a store of its own and run `_start`. With a meter the
-    /// instance draws on its budget (and what it burns is added to it); without
-    /// one it runs unmetered (UNMETERED fuel: runs outside a step).
+    /// Instantiate in a store of its own (nothing runs: the start function is
+    /// an export), then run the start function and `_start`, metered by the
+    /// module's own counter. With a meter the instance draws on its budget (and
+    /// what it burns is added to it); without one it runs unmetered (UNMETERED
+    /// fuel: runs outside a step).
     pub fn run(mod: *Module, eng: *Engine, host_ctx: *anyopaque, host: HostFn, err_msg: *[]const u8, alloc: std.mem.Allocator, meter: ?*Meter) !Outcome {
         var session = Session{ .ctx = host_ctx, .host = host, .mod = mod };
         const store = c.wasmtime_store_new(eng.e, &session, null) orelse return error.Engine;
         defer c.wasmtime_store_delete(store);
-        const ctx = c.wasmtime_store_context(store);
-        if (mod.instrumented) return mod.runInstrumented(ctx.?, &session, err_msg, alloc, meter);
-        var frame = Meter.Frame{ .ctx = ctx.? };
-        if (meter) |m| m.enter(&frame) else setFuel(ctx.?, UNMETERED);
-        defer if (meter) |m| m.exit(&frame);
+        const ctx = c.wasmtime_store_context(store).?;
         var inst: c.wasmtime_instance_t = undefined;
         var trap: ?*c.wasm_trap_t = null;
         if (c.wasmtime_linker_instantiate(mod.linker, ctx, mod.m, &inst, &trap)) |err| {
@@ -144,35 +120,6 @@ pub const Module = struct {
             return error.Instantiate;
         }
         if (trap) |t| return outcomeOf(&session, t);
-        var ext: c.wasmtime_extern_t = undefined;
-        const entry = if (mod.entry) |e| e else "_start";
-        if (!c.wasmtime_instance_export_get(ctx, &inst, entry.ptr, entry.len, &ext) or ext.kind != c.WASMTIME_EXTERN_FUNC) {
-            err_msg.* = "no _start";
-            return error.Instantiate;
-        }
-        if (c.wasmtime_func_call(ctx, &ext.of.func, null, 0, null, 0, &trap)) |err| {
-            if (session.aborted) {
-                c.wasmtime_error_delete(err);
-                return .aborted;
-            }
-            err_msg.* = errorText(alloc, err); // deletes err
-            return error.Call;
-        }
-        if (trap) |t| return outcomeOf(&session, t);
-        return .returned;
-    }
-
-    /// instrumentMode: instantiate (nothing runs: the start function is an
-    /// export), then meter by the module's own counter, as engine_v8.zig does.
-    fn runInstrumented(mod: *Module, ctx: *c.wasmtime_context_t, session: *Session, err_msg: *[]const u8, alloc: std.mem.Allocator, meter: ?*Meter) !Outcome {
-        setFuel(ctx, UNMETERED); // wasmtime's own: a backstop only
-        var inst: c.wasmtime_instance_t = undefined;
-        var trap: ?*c.wasm_trap_t = null;
-        if (c.wasmtime_linker_instantiate(mod.linker, ctx, mod.m, &inst, &trap)) |err| {
-            err_msg.* = errorText(alloc, err);
-            return error.Instantiate;
-        }
-        if (trap) |t| return outcomeOf(session, t);
         var g: c.wasmtime_extern_t = undefined;
         var oog: c.wasmtime_extern_t = undefined;
         if (!c.wasmtime_instance_export_get(ctx, &inst, wasm_fuel.FUEL_EXPORT, wasm_fuel.FUEL_EXPORT.len, &g) or g.kind != c.WASMTIME_EXTERN_GLOBAL) return error.Instantiate;
@@ -203,43 +150,26 @@ pub const Module = struct {
                     c.wasm_trap_delete(t);
                     return .{ .trapped = .out_of_fuel };
                 }
-                return outcomeOf(session, t);
+                return outcomeOf(&session, t);
             }
         }
         return .returned;
     }
 };
 
-/// What an instance has left: wasmtime's fuel, or an instrumented module's counter (−counter, 0 once ≥ 0).
+/// What an instance has left: its counter's negation (−counter, 0 once ≥ 0).
 fn frameGet(f: *const Meter.Frame) u64 {
-    if (f.global) |g| {
-        var v: c.wasmtime_val_t = undefined;
-        c.wasmtime_global_get(f.ctx, &g, &v);
-        return if (v.of.i64 < 0) @intCast(-v.of.i64) else 0;
-    }
-    return getFuel(f.ctx);
+    var v: c.wasmtime_val_t = undefined;
+    c.wasmtime_global_get(f.ctx, &f.global, &v);
+    return if (v.of.i64 < 0) @intCast(-v.of.i64) else 0;
 }
 
 fn frameSet(f: *Meter.Frame, fuel: u64) void {
-    if (f.global) |g| {
-        var v = c.wasmtime_val_t{ .kind = c.WASMTIME_I64, .of = .{ .i64 = -@as(i64, @intCast(fuel)) } };
-        if (c.wasmtime_global_set(f.ctx, &g, &v)) |err| c.wasmtime_error_delete(err);
-        return;
-    }
-    setFuel(f.ctx, fuel);
+    var v = c.wasmtime_val_t{ .kind = c.WASMTIME_I64, .of = .{ .i64 = -@as(i64, @intCast(fuel)) } };
+    if (c.wasmtime_global_set(f.ctx, &f.global, &v)) |err| c.wasmtime_error_delete(err);
 }
 
 const UNMETERED = iface.UNMETERED;
-
-pub fn setFuel(ctx: *c.wasmtime_context_t, f: u64) void {
-    if (c.wasmtime_context_set_fuel(ctx, f)) |err| c.wasmtime_error_delete(err);
-}
-
-pub fn getFuel(ctx: *const c.wasmtime_context_t) u64 {
-    var f: u64 = 0;
-    if (c.wasmtime_context_get_fuel(ctx, &f)) |err| c.wasmtime_error_delete(err);
-    return f;
-}
 
 /// One step's fuel (issue #5): a single budget shared by every instance that
 /// runs in the step — the handler program, or the shell and each child it
@@ -259,8 +189,8 @@ pub const Meter = struct {
 
     pub const Frame = struct {
         ctx: *c.wasmtime_context_t,
-        /// An instrumented module's counter (instrumentMode); null: wasmtime's fuel.
-        global: ?c.wasmtime_global_t = null,
+        /// The module's fuel counter (wasm_fuel.zig's exported global).
+        global: c.wasmtime_global_t,
         /// The fuel this instance held when last settled.
         given: u64 = 0,
         prev: ?*Frame = null,
