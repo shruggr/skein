@@ -7,8 +7,11 @@ package kernel
 //   - Put of a CID already present is a success and changes nothing.
 //   - Begin opens a new batch (an open one is dropped); Commit writes the whole batch atomically
 //     (an empty or absent batch is a success); Rollback drops it.
-//   - A read-only store: ReadOnly() is true and the shim never calls Put/SetPointer/Commit on it
-//     (it answers the kernel -1); nothing is written.
+//   - A read-only store: ReadOnly() is true and the shim never calls Put/SetPointer/Commit on it;
+//     it answers the kernel's put and pointer_set -1 and its commit 0, as the Node host's stores
+//     answer (kernel.js MemoryStore and store-sqlite.ts SqliteSetStore return true for a commit on a
+//     read-only store: its batch can hold nothing); nothing is written. (Amended at G0-INT: I.1 said
+//     -1 for all three; planner's ruling, David to review.)
 //   - Returned slices belong to the caller. Any error is a host failure: the shim traps the
 //     kernel ("kernel fault"), the frame's reply is {error}.
 //   - Not safe for concurrent use: one goroutine (the instance's) at a time.
