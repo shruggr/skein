@@ -273,19 +273,17 @@ func (s *Sync) local(handle, app, fn string, q url.Values) (any, error) {
 }
 
 // pursue: fetch an announced transaction from its peers, one after another, until one delivery is
-// taken or none is left.
+// taken or none is left. Each exit clears `fetching` under the lock that decided it (sync.ts: the
+// `finally` runs in the same tick as the decision), so an admit adding a peer is either seen by
+// the loop or starts its own pursue — never added to a set no fetch will look at again.
 func (s *Sync) pursue(handle, k, txid string, e *announced) {
 	s.mu.Lock()
 	e.fetching = true
 	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		e.fetching = false
-		s.mu.Unlock()
-	}()
 	for {
 		s.mu.Lock()
 		if s.stopped || s.announced[k] != e {
+			e.fetching = false
 			s.mu.Unlock()
 			return
 		}
@@ -297,6 +295,7 @@ func (s *Sync) pursue(handle, k, txid string, e *announced) {
 			}
 		}
 		if peer == "" {
+			e.fetching = false
 			s.mu.Unlock()
 			return // exhausted: a new admit adds a peer
 		}
@@ -310,6 +309,7 @@ func (s *Sync) pursue(handle, k, txid string, e *announced) {
 		if taken || s.holds(handle, e.app, txid) {
 			s.mu.Lock()
 			delete(s.announced, k)
+			e.fetching = false
 			s.mu.Unlock()
 			return
 		}
