@@ -703,7 +703,7 @@ writeFileSync(join(OUT, "chain.json"), JSON.stringify(chain, null, 1) + "\n");
 
 // ================================================================ misc.json
 
-const proofs = [X, Y, W].map((t, i) => ({ txid: t, path: hex(bumpOf(2, [X]).extract([X]).toBinary().slice(0, 10 + i)), record: hex(dagCbor.encode({ kind: "proof", subject: txCid(t), txid: t, path: Uint8Array.from(bumpOf(2, [X]).extract([X]).toBinary().slice(0, 10 + i)) })) }));
+const proofs = [X, Y, W].map((t, i) => ({ txid: t, path: hex(Uint8Array.from(bumpOf(2, [X]).extract([X]).toBinary().slice(0, 10 + i))), record: hex(dagCbor.encode({ kind: "proof", subject: txCid(t), txid: t, path: Uint8Array.from(bumpOf(2, [X]).extract([X]).toBinary().slice(0, 10 + i)) })) }));
 const numbers = [0, -0, 1, -1, 1.5, 4294967296, 9007199254740991, 1e21, 1.5e21, 1e-6, 1e-7, 123456789.125, -2.5e-8, 0.1, 1 / 3, 2 ** 53 * 3];
 const numStrings = numbers.map((n) => ({ n: hex(dagCbor.encode(n)), s: String(n) }));
 const values = [null, true, "x", 5, -3, 1.25, [1, "a", null], { a: 1 }, new Uint8Array([1, 2, 255]), 2n ** 64n - 1n, -(2n ** 63n) - 5n, 9007199254740993n, [], [[1, 2], 3]];

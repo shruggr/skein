@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/shruggr/skein/host-go/cbor"
+	"github.com/shruggr/skein/host-go/internal/js"
 )
 
 // tipRef: the tip a beat named (height, anchor hex).
@@ -508,19 +509,11 @@ func toNumber(v any) (float64, error) {
 	return math.NaN(), nil
 }
 
-func isJSSpace(r rune) bool {
-	switch r {
-	case '\t', '\n', '\v', '\f', '\r', ' ', 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff:
-		return true
-	}
-	return r >= 0x2000 && r <= 0x200a
-}
-
 var decimalLiteral = regexp.MustCompile(`^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
 
 // stringToNumber: JavaScript's StringToNumber.
 func stringToNumber(s string) float64 {
-	t := strings.TrimFunc(s, isJSSpace)
+	t := js.Trim(s)
 	if t == "" {
 		return 0
 	}
