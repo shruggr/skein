@@ -1,0 +1,993 @@
+{
+ "steps": [
+  {
+   "op": "add",
+   "args": [
+    "a",
+    {
+     "store": "sqlite:/h/store.sqlite",
+     "identity": "021111111111111111111111111111111111111111111111111111111111111111",
+     "domain": "example.test"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "args": [
+    "abababababababababababababababababababababababababababababababab_0",
+    {
+     "store": "sqlite:/h/store.sqlite"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "args": [
+    "b",
+    {
+     "store": "sqlite:/h/store.sqlite",
+     "status": "disabled",
+     "topics": "[\"tm_b\",\"ls_b\"]",
+     "libp2p": "off"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "args": [
+    "c-1",
+    {
+     "store": "pebble:/h/store",
+     "identity": "032222222222222222222222222222222222222222222222222222222222222222",
+     "libp2p": "on",
+     "tree": "baf4bcfe",
+     "source": "/src/c"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "args": [
+    "a",
+    {
+     "domain": "localhost",
+     "tree": "baf4bcfa"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "args": [
+    "a",
+    {}
+   ]
+  },
+  {
+   "op": "add",
+   "args": [
+    "Bad",
+    {
+     "store": "x"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "args": [
+    "-x",
+    {
+     "store": "x"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "args": [
+    "d",
+    {}
+   ]
+  },
+  {
+   "op": "add",
+   "args": [
+    "d",
+    {
+     "store": ""
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "args": [
+    "d",
+    {
+     "store": "x",
+     "libp2p": "maybe"
+    }
+   ]
+  },
+  {
+   "op": "add",
+   "args": [
+    "b",
+    {
+     "status": "paused"
+    }
+   ]
+  },
+  {
+   "op": "get",
+   "args": [
+    "a"
+   ]
+  },
+  {
+   "op": "get",
+   "args": [
+    "zz"
+   ]
+  },
+  {
+   "op": "identityOf",
+   "args": [
+    "a",
+    "localhost"
+   ]
+  },
+  {
+   "op": "identityOf",
+   "args": [
+    "a",
+    "example.test"
+   ]
+  },
+  {
+   "op": "identityOf",
+   "args": [
+    "abababababababababababababababababababababababababababababababab_0",
+    "localhost"
+   ]
+  },
+  {
+   "op": "list",
+   "args": [
+    null
+   ]
+  },
+  {
+   "op": "list",
+   "args": [
+    "enabled"
+   ]
+  },
+  {
+   "op": "list",
+   "args": [
+    "disabled"
+   ]
+  },
+  {
+   "op": "setKnows",
+   "args": [
+    "a",
+    [
+     "b",
+     "c-1",
+     "b"
+    ]
+   ]
+  },
+  {
+   "op": "setKnows",
+   "args": [
+    "b",
+    [
+     "x",
+     "*"
+    ]
+   ]
+  },
+  {
+   "op": "setKnows",
+   "args": [
+    "c-1",
+    []
+   ]
+  },
+  {
+   "op": "setKnows",
+   "args": [
+    "zz",
+    [
+     "a"
+    ]
+   ]
+  },
+  {
+   "op": "setTopics",
+   "args": [
+    "a",
+    [
+     "tm_a",
+     "ü "
+    ]
+   ]
+  },
+  {
+   "op": "setTopics",
+   "args": [
+    "b",
+    []
+   ]
+  },
+  {
+   "op": "setTopics",
+   "args": [
+    "zz",
+    [
+     "t"
+    ]
+   ]
+  },
+  {
+   "op": "setAnnounced",
+   "args": [
+    "a",
+    "3.1.bafy"
+   ]
+  },
+  {
+   "op": "setAnnounced",
+   "args": [
+    "zz",
+    "1.0.x"
+   ]
+  },
+  {
+   "op": "setStatus",
+   "args": [
+    "b",
+    "enabled"
+   ]
+  },
+  {
+   "op": "setStatus",
+   "args": [
+    "zz",
+    "enabled"
+   ]
+  },
+  {
+   "op": "putBeat",
+   "args": [
+    "a",
+    "tm_a-live",
+    {
+     "sender": "021111111111111111111111111111111111111111111111111111111111111111",
+     "at": 1000,
+     "from": "12D3KooA",
+     "frame": "0102"
+    }
+   ]
+  },
+  {
+   "op": "putBeat",
+   "args": [
+    "a",
+    "tm_a-live",
+    {
+     "sender": "032222222222222222222222222222222222222222222222222222222222222222",
+     "at": 2000,
+     "from": "12D3KooB",
+     "frame": ""
+    }
+   ]
+  },
+  {
+   "op": "putBeat",
+   "args": [
+    "a",
+    "tm_b-live",
+    {
+     "sender": "021111111111111111111111111111111111111111111111111111111111111111",
+     "at": 1500,
+     "from": "12D3KooA",
+     "frame": "ff"
+    }
+   ]
+  },
+  {
+   "op": "putBeat",
+   "args": [
+    "a",
+    "tm_a-live",
+    {
+     "sender": "021111111111111111111111111111111111111111111111111111111111111111",
+     "at": 3000,
+     "from": "12D3KooC",
+     "frame": "0303"
+    }
+   ]
+  },
+  {
+   "op": "putBeat",
+   "args": [
+    "b",
+    "tm_a-live",
+    {
+     "sender": "021111111111111111111111111111111111111111111111111111111111111111",
+     "at": 500,
+     "from": "12D3KooA",
+     "frame": "05"
+    }
+   ]
+  },
+  {
+   "op": "beatsOf",
+   "args": [
+    "a",
+    null
+   ]
+  },
+  {
+   "op": "beatsOf",
+   "args": [
+    "a",
+    "tm_a-live"
+   ]
+  },
+  {
+   "op": "beatsOf",
+   "args": [
+    "zz",
+    null
+   ]
+  },
+  {
+   "op": "dropBeats",
+   "args": [
+    "a",
+    "tm_b-live",
+    null
+   ]
+  },
+  {
+   "op": "dropBeats",
+   "args": [
+    "a",
+    "tm_a-live",
+    "032222222222222222222222222222222222222222222222222222222222222222"
+   ]
+  },
+  {
+   "op": "beatsOf",
+   "args": [
+    "a",
+    null
+   ]
+  },
+  {
+   "op": "pruneBeats",
+   "args": [
+    1000
+   ]
+  },
+  {
+   "op": "beatsOf",
+   "args": [
+    "b",
+    null
+   ]
+  },
+  {
+   "op": "putBeat",
+   "args": [
+    "b",
+    "t",
+    {
+     "sender": "032222222222222222222222222222222222222222222222222222222222222222",
+     "at": 10,
+     "from": "p",
+     "frame": ""
+    }
+   ]
+  },
+  {
+   "op": "dropBeats",
+   "args": [
+    "b",
+    null,
+    null
+   ]
+  },
+  {
+   "op": "beatsOf",
+   "args": [
+    "b",
+    null
+   ]
+  },
+  {
+   "op": "seenPeer",
+   "args": [
+    "a",
+    "tm_a",
+    "12D3KooA",
+    [
+     "/ip4/1.2.3.4/tcp/1"
+    ],
+    100
+   ]
+  },
+  {
+   "op": "seenPeer",
+   "args": [
+    "a",
+    "tm_a",
+    "12D3KooB",
+    [],
+    200
+   ]
+  },
+  {
+   "op": "seenPeer",
+   "args": [
+    "a",
+    "tm_a",
+    "12D3KooA",
+    [],
+    300
+   ]
+  },
+  {
+   "op": "seenPeer",
+   "args": [
+    "a",
+    "tm_a",
+    "12D3KooB",
+    [
+     "/dns4/x/tcp/2",
+     "/ip6/::1/tcp/3"
+    ],
+    300
+   ]
+  },
+  {
+   "op": "seenPeer",
+   "args": [
+    "a",
+    "tm_z",
+    "12D3KooC",
+    [
+     "a"
+    ],
+    50
+   ]
+  },
+  {
+   "op": "topicPeers",
+   "args": [
+    "a",
+    "tm_a"
+   ]
+  },
+  {
+   "op": "topicPeers",
+   "args": [
+    "a",
+    "nope"
+   ]
+  },
+  {
+   "op": "prunePeers",
+   "args": [
+    100
+   ]
+  },
+  {
+   "op": "topicPeers",
+   "args": [
+    "a",
+    "tm_z"
+   ]
+  },
+  {
+   "op": "charge",
+   "args": [
+    [
+     {
+      "instance": "a",
+      "caller": "",
+      "op": "/x",
+      "calls": 1,
+      "fuel": 100
+     },
+     {
+      "instance": "a",
+      "caller": "021111111111111111111111111111111111111111111111111111111111111111",
+      "op": "/x",
+      "calls": 2,
+      "fuel": 50
+     },
+     {
+      "instance": "b",
+      "caller": "",
+      "op": "/y",
+      "calls": 1,
+      "fuel": 7
+     }
+    ]
+   ]
+  },
+  {
+   "op": "charge",
+   "args": [
+    [
+     {
+      "instance": "a",
+      "caller": "",
+      "op": "/x",
+      "calls": 3,
+      "fuel": 1000
+     }
+    ]
+   ]
+  },
+  {
+   "op": "ledger",
+   "args": [
+    null
+   ]
+  },
+  {
+   "op": "ledger",
+   "args": [
+    "a"
+   ]
+  },
+  {
+   "op": "ledger",
+   "args": [
+    "zz"
+   ]
+  },
+  {
+   "op": "cursor",
+   "args": [
+    "https://arc/events"
+   ]
+  },
+  {
+   "op": "setCursor",
+   "args": [
+    "https://arc/events",
+    "17"
+   ]
+  },
+  {
+   "op": "setCursor",
+   "args": [
+    "https://arc/events",
+    "18-0"
+   ]
+  },
+  {
+   "op": "cursor",
+   "args": [
+    "https://arc/events"
+   ]
+  },
+  {
+   "op": "markStatus",
+   "args": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "SEEN_ON_NETWORK "
+   ]
+  },
+  {
+   "op": "markStatus",
+   "args": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "SEEN_ON_NETWORK "
+   ]
+  },
+  {
+   "op": "markStatus",
+   "args": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "MINED 00ff"
+   ]
+  },
+  {
+   "op": "markStatus",
+   "args": [
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "REJECTED "
+   ]
+  },
+  {
+   "op": "hasStatus",
+   "args": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "MINED 00ff"
+   ]
+  },
+  {
+   "op": "hasStatus",
+   "args": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "MINED"
+   ]
+  },
+  {
+   "op": "statusesOf",
+   "args": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   ]
+  },
+  {
+   "op": "statusesOf",
+   "args": [
+    "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+   ]
+  },
+  {
+   "op": "queueBroadcast",
+   "args": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "0100",
+    "a",
+    5000
+   ]
+  },
+  {
+   "op": "queueBroadcast",
+   "args": [
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "0200",
+    "b",
+    4000
+   ]
+  },
+  {
+   "op": "queueBroadcast",
+   "args": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "ffff",
+    "b",
+    6000
+   ]
+  },
+  {
+   "op": "queueBroadcast",
+   "args": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "ffff",
+    "c-1",
+    4500
+   ]
+  },
+  {
+   "op": "queueBroadcast",
+   "args": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "ffff",
+    "a",
+    9000
+   ]
+  },
+  {
+   "op": "queueBroadcast",
+   "args": [
+    "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+    "",
+    "c-1",
+    4000
+   ]
+  },
+  {
+   "op": "dueBroadcasts",
+   "args": [
+    4000
+   ]
+  },
+  {
+   "op": "dueBroadcasts",
+   "args": [
+    10000000000000
+   ]
+  },
+  {
+   "op": "nextBroadcastAt",
+   "args": []
+  },
+  {
+   "op": "retryBroadcast",
+   "args": [
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    8000,
+    "500 server error ü"
+   ]
+  },
+  {
+   "op": "retryBroadcast",
+   "args": [
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    9000,
+    ""
+   ]
+  },
+  {
+   "op": "retryBroadcast",
+   "args": [
+    "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+    4001,
+    "x"
+   ]
+  },
+  {
+   "op": "broadcasts",
+   "args": []
+  },
+  {
+   "op": "unqueueBroadcast",
+   "args": [
+    "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+   ]
+  },
+  {
+   "op": "unqueueBroadcast",
+   "args": [
+    "nope"
+   ]
+  },
+  {
+   "op": "broadcasts",
+   "args": []
+  },
+  {
+   "op": "nextBroadcastAt",
+   "args": []
+  },
+  {
+   "op": "byIdentity",
+   "args": [
+    "021111111111111111111111111111111111111111111111111111111111111111"
+   ]
+  },
+  {
+   "op": "byIdentity",
+   "args": [
+    "032222222222222222222222222222222222222222222222222222222222222222"
+   ]
+  },
+  {
+   "op": "byIdentity",
+   "args": [
+    "03"
+   ]
+  },
+  {
+   "op": "setting",
+   "args": [
+    "host_skein"
+   ]
+  },
+  {
+   "op": "hostSkein",
+   "args": []
+  },
+  {
+   "op": "setSetting",
+   "args": [
+    "host_skein",
+    "c-1"
+   ]
+  },
+  {
+   "op": "setSetting",
+   "args": [
+    "host_skein",
+    "a"
+   ]
+  },
+  {
+   "op": "setSetting",
+   "args": [
+    "other",
+    "ü"
+   ]
+  },
+  {
+   "op": "setting",
+   "args": [
+    "host_skein"
+   ]
+  },
+  {
+   "op": "hostSkein",
+   "args": []
+  },
+  {
+   "op": "remove",
+   "args": [
+    "c-1"
+   ]
+  },
+  {
+   "op": "remove",
+   "args": [
+    "c-1"
+   ]
+  },
+  {
+   "op": "list",
+   "args": [
+    null
+   ]
+  },
+  {
+   "op": "add",
+   "args": [
+    "c-1",
+    {
+     "store": "sqlite:/h/store.sqlite",
+     "knows": "[\"*\"]"
+    }
+   ]
+  }
+ ],
+ "reads": [
+  {
+   "op": "get",
+   "args": [
+    "a"
+   ]
+  },
+  {
+   "op": "get",
+   "args": [
+    "b"
+   ]
+  },
+  {
+   "op": "get",
+   "args": [
+    "c-1"
+   ]
+  },
+  {
+   "op": "get",
+   "args": [
+    "abababababababababababababababababababababababababababababababab_0"
+   ]
+  },
+  {
+   "op": "get",
+   "args": [
+    "zz"
+   ]
+  },
+  {
+   "op": "list",
+   "args": [
+    null
+   ]
+  },
+  {
+   "op": "list",
+   "args": [
+    "enabled"
+   ]
+  },
+  {
+   "op": "list",
+   "args": [
+    "disabled"
+   ]
+  },
+  {
+   "op": "identityOf",
+   "args": [
+    "a",
+    "localhost"
+   ]
+  },
+  {
+   "op": "identityOf",
+   "args": [
+    "b",
+    "localhost"
+   ]
+  },
+  {
+   "op": "beatsOf",
+   "args": [
+    "a",
+    null
+   ]
+  },
+  {
+   "op": "beatsOf",
+   "args": [
+    "b",
+    null
+   ]
+  },
+  {
+   "op": "topicPeers",
+   "args": [
+    "a",
+    "tm_a"
+   ]
+  },
+  {
+   "op": "topicPeers",
+   "args": [
+    "a",
+    "tm_z"
+   ]
+  },
+  {
+   "op": "ledger",
+   "args": [
+    null
+   ]
+  },
+  {
+   "op": "ledger",
+   "args": [
+    "a"
+   ]
+  },
+  {
+   "op": "cursor",
+   "args": [
+    "https://arc/events"
+   ]
+  },
+  {
+   "op": "statusesOf",
+   "args": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   ]
+  },
+  {
+   "op": "hasStatus",
+   "args": [
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "REJECTED "
+   ]
+  },
+  {
+   "op": "dueBroadcasts",
+   "args": [
+    10000000000000
+   ]
+  },
+  {
+   "op": "nextBroadcastAt",
+   "args": []
+  },
+  {
+   "op": "broadcasts",
+   "args": []
+  },
+  {
+   "op": "byIdentity",
+   "args": [
+    "021111111111111111111111111111111111111111111111111111111111111111"
+   ]
+  },
+  {
+   "op": "setting",
+   "args": [
+    "other"
+   ]
+  },
+  {
+   "op": "hostSkein",
+   "args": []
+  }
+ ]
+}
