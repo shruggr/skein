@@ -1,0 +1,7 @@
+[
+ {
+  "set": "a",
+  "m": 3,
+  "report": "{\"lines\":[\"runtime bf526553 · log 0 processed · no wallet (replay)\",\"#0 genesis: main → flvwbl5i (system tree)\",\"#0 genesis: next/app → 5oymwiqm\",\"#0 genesis: a@localhost, 15 routes, 2 grants\",\"#1 request xt5wnvd4 /@a/next/awaitname from 021eb6d4 → next.main.awaitname kpqw47cu\",\"kpqw47cu next step 1 → waiting · awaits next/ping · fuel 41413\",\"#2 request d5mu2hc4 /ping from 026cf78a → next.main.handle 54trtbvu\",\"54trtbvu next step 1 → finished · emitted obvjuc2a · fuel 60839\",\"event next/ping obvjuc2a → kpqw47cu (awaits it)\",\"kpqw47cu next step 2 → finished · fuel 63698\"],\"state\":\"bafyreicodzgs5uru24glpfhmdetniidqqcpxmwe3wkjhzapfan7zi5ij3i\",\"index\":{\"states\":6,\"commits\":6,\"nodes\":19,\"bytes\":8467,\"record\":\"bafyreib4ixibu4agytcf5asb4ujacqtbf5qlvcpxlw566wyxwkb3ez5cr4\"}}\n"
+ }
+]

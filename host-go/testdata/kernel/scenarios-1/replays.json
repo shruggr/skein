@@ -1,0 +1,7 @@
+[
+ {
+  "set": "a",
+  "m": 3,
+  "report": "{\"lines\":[\"runtime 7d7a11de · log 0 processed · no wallet (replay)\",\"#0 genesis: main → kfua6ilq (system tree)\",\"#0 genesis: next/app → 5oymwiqm\",\"#0 genesis: a@localhost, 14 routes, 2 grants\",\"#1 request svs3wi7y /ping from e82e9462 → next.main.handle t3witeqq\",\"t3witeqq step failed · fuel 20000: fuel exhausted\"],\"state\":\"bafyreifmc66j3tolhogtrvcvwladbxowh7cgnjlwkic3xzqna7d44bjsqq\",\"index\":{\"states\":4,\"commits\":4,\"nodes\":11,\"bytes\":4851,\"record\":\"bafyreifvxwglheahqznj76z7i7hugp2ton6va56h3jq53yqmi7l2a6vi4q\"}}\n"
+ }
+]

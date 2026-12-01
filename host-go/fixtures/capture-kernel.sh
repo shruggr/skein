@@ -5,7 +5,7 @@
 #      bundles of every machine, one case per host database;
 #   2. calls.ts replays every case on kernel.js (equal to the live run, else it stops) and writes
 #      calls.bin, replays.json, kjs-timings.json; traps.bin and kernel.sha256 once;
-#   3. a case of at most ~2 MB goes to host-go/testdata/kernel/<case>/ (committed), a larger one to
+#   3. a case of at most 3 MB (the plan: ~2 MB) goes to host-go/testdata/kernel/<case>/ (committed), a larger one to
 #      host-go/testdata/gen/kernel/<case>/ (ignored; the Go tests skip it when absent).
 # The sibling apps first-cut and sync-instances need (../wt-skein-chain-next, ../wt-skein-overlay-next,
 # ../wt-skein-mandala-next, ../skein-amm) are read as those tests read them.
@@ -32,7 +32,7 @@ cp "$raw/kernel.sha256" "$big/"
 for d in "$raw"/*/; do
   name=$(basename "$d")
   size=$(du -sb "$d" | cut -f1)
-  if [ "$size" -le 2200000 ]; then dest="$small/$name"; else dest="$big/$name"; fi
+  if [ "$size" -le 3000000 ]; then dest="$small/$name"; else dest="$big/$name"; fi
   rm -rf "$small/$name" "$big/$name"
   cp -r "$d" "$dest"
   echo "$name $size -> $dest"
