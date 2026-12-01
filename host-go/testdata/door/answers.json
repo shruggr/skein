@@ -1,0 +1,1547 @@
+[
+ {
+  "step": "early",
+  "n": 1,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 2,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 3,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 4,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 5,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 6,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 7,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 8,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 9,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 10,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 11,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 12,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 13,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 14,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 15,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 16,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 17,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 18,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 19,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 20,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 21,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 22,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 23,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 24,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 25,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 26,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 27,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 28,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 29,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 30,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 31,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 32,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 33,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 34,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 35,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 36,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 37,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 38,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 39,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 40,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 41,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 42,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 43,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 44,
+  "kept": false
+ },
+ {
+  "step": "early",
+  "n": 45,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 46,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 47,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 48,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 49,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 50,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 51,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 52,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 53,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 54,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 55,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 56,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 57,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 58,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 59,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 60,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 61,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 62,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 63,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 64,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 65,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 66,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 67,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 68,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 69,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 70,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 71,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 72,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 73,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 74,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 75,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 76,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 77,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 78,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 79,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 80,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 81,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 82,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 83,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 84,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 85,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 86,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 87,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 88,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 89,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 90,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 91,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 92,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 93,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 94,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 95,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 96,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 97,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 98,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 99,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 100,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 101,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 102,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 103,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 104,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 105,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 106,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 107,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 108,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 109,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 110,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 111,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 112,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 113,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 114,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 115,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 116,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 117,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 118,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 119,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 120,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 121,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 122,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 123,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 124,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 125,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 126,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 127,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 128,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 129,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 130,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 131,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 132,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 133,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 134,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 135,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 136,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 137,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 138,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 139,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 140,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 141,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 142,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 143,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 144,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 145,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 146,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 147,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 148,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 149,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 150,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 151,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 152,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 153,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 154,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 155,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 156,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 157,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 158,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 159,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 160,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 161,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 162,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 163,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 164,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 165,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 166,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 167,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 168,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 169,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 170,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 171,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 172,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 173,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 174,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 175,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 176,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 177,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 178,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 179,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 180,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 181,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 182,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 183,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 184,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 185,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 186,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 187,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 188,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 189,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 190,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 191,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 192,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 193,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 194,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 195,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 196,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 197,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 198,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 199,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 200,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 201,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 202,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 203,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 204,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 205,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 206,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 207,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 208,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 209,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 210,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 211,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 212,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 213,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 214,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 215,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 216,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 217,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 218,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 219,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 220,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 221,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 222,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 223,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 224,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 225,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 226,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 227,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 228,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 229,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 230,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 231,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 232,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 233,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 234,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 235,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 236,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 237,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 238,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 239,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 240,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 241,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 242,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 243,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 244,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 245,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 246,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 247,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 248,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 249,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 250,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 251,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 252,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 253,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 254,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 255,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 256,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 257,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 258,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 259,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 260,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 261,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 262,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 263,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 264,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 265,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 266,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 267,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 268,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 269,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 270,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 271,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 272,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 273,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 274,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 275,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 276,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 277,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 278,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 279,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 280,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 281,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 282,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 283,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 284,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 285,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 286,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 287,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 288,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 289,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 290,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 291,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 292,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 293,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 294,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 295,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 296,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 297,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 298,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 299,
+  "kept": true
+ },
+ {
+  "step": "early",
+  "n": 300,
+  "kept": true
+ },
+ {
+  "step": "again",
+  "n": 1,
+  "kept": false,
+  "state": null
+ },
+ {
+  "step": "again",
+  "n": 2,
+  "kept": true,
+  "state": "finished"
+ },
+ {
+  "step": "again",
+  "n": 257,
+  "kept": true,
+  "state": "finished"
+ },
+ {
+  "step": "two waits",
+  "answered": [
+   "finished",
+   "finished"
+  ]
+ },
+ {
+  "step": "after",
+  "kept": false
+ },
+ {
+  "step": "aborted",
+  "got": null
+ },
+ {
+  "step": "kept after abort",
+  "kept": true
+ },
+ {
+  "step": "aborted before",
+  "got": null
+ },
+ {
+  "step": "stopped",
+  "got": null
+ }
+]

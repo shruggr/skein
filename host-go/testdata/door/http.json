@@ -1,0 +1,305 @@
+{
+ "httpOf": [
+  {
+   "name": "refused, code and reason",
+   "outcome": {
+    "kind": "refused",
+    "refusal": {
+     "status": 403,
+     "code": "ERR_NOT_ALLOWED",
+     "reason": "a role is needed: next.admin",
+     "fuel": 12
+    }
+   },
+   "http": {
+    "status": 403,
+    "headers": {
+     "content-type": "application/json"
+    },
+    "body": "7b22737461747573223a226572726f72222c22636f6465223a224552525f4e4f545f414c4c4f574544222c226465736372697074696f6e223a226120726f6c65206973206e65656465643a206e6578742e61646d696e227d"
+   }
+  },
+  {
+   "name": "refused, no code",
+   "outcome": {
+    "kind": "refused",
+    "refusal": {
+     "status": 404,
+     "reason": "no route <here> & \"there\"",
+     "fuel": 0
+    }
+   },
+   "http": {
+    "status": 404,
+    "headers": {
+     "content-type": "application/json"
+    },
+    "body": "7b22737461747573223a226572726f72222c22636f6465223a224552525f52454655534544222c226465736372697074696f6e223a226e6f20726f757465203c686572653e2026205c2274686572655c22227d"
+   }
+  },
+  {
+   "name": "refused, no reason",
+   "outcome": {
+    "kind": "refused",
+    "refusal": {
+     "status": 409,
+     "code": "ERR_SPENT",
+     "fuel": 3,
+     "principal": "0203"
+    }
+   },
+   "http": {
+    "status": 409,
+    "headers": {
+     "content-type": "application/json"
+    },
+    "body": "7b22737461747573223a226572726f72222c22636f6465223a224552525f5350454e54222c226465736372697074696f6e223a2272656675736564227d"
+   }
+  },
+  {
+   "name": "refused, unicode",
+   "outcome": {
+    "kind": "refused",
+    "refusal": {
+     "status": 503,
+     "code": "ERR_HALTED",
+     "reason": "the instance is stopped at entry #2    ü 🙂 \u0007",
+     "fuel": 0
+    }
+   },
+   "http": {
+    "status": 503,
+    "headers": {
+     "content-type": "application/json"
+    },
+    "body": "7b22737461747573223a226572726f72222c22636f6465223a224552525f48414c544544222c226465736372697074696f6e223a2274686520696e7374616e63652069732073746f7070656420617420656e74727920233220e280a8e280a920c3bc20f09f9982205c7530303037227d"
+   }
+  },
+  {
+   "name": "read, typed",
+   "outcome": {
+    "kind": "read",
+    "answer": {
+     "status": 200,
+     "type": "text/plain",
+     "body": "68656c6c6f"
+    },
+    "fuel": 7
+   },
+   "http": {
+    "status": 200,
+    "headers": {
+     "content-type": "text/plain"
+    },
+    "body": "68656c6c6f"
+   }
+  },
+  {
+   "name": "read, headers and type",
+   "outcome": {
+    "kind": "read",
+    "answer": {
+     "status": 201,
+     "type": "application/cbor",
+     "headers": {
+      "x-a": "1",
+      "content-type": "overridden"
+     },
+     "body": "0102"
+    },
+    "fuel": 7
+   },
+   "http": {
+    "status": 201,
+    "headers": {
+     "x-a": "1",
+     "content-type": "application/cbor"
+    },
+    "body": "0102"
+   }
+  },
+  {
+   "name": "read, headers only",
+   "outcome": {
+    "kind": "read",
+    "answer": {
+     "status": 302,
+     "headers": {
+      "location": "/there"
+     },
+     "body": ""
+    },
+    "fuel": 0
+   },
+   "http": {
+    "status": 302,
+    "headers": {
+     "location": "/there"
+    },
+    "body": ""
+   }
+  },
+  {
+   "name": "committed, answer",
+   "outcome": {
+    "kind": "committed",
+    "entry": "01711220f58dd672129c417ece63b3dc344e3af2053e7c894c597d50003a657fb010641d",
+    "state": "finished",
+    "thread": "0171122014593a53282403d6ebb299a6da954463a2a27a57844565392cf081bdae3f7ac2",
+    "answer": {
+     "status": 200,
+     "type": "application/json",
+     "body": "7b226f6b223a747275657d"
+    }
+   },
+   "http": {
+    "status": 200,
+    "headers": {
+     "content-type": "application/json"
+    },
+    "body": "7b226f6b223a747275657d"
+   }
+  },
+  {
+   "name": "committed, errored",
+   "outcome": {
+    "kind": "committed",
+    "entry": "017112203857d4fae326e0c8214d67c6c62f6a991ba894ddff0dc1fd103b7627645b267b",
+    "state": "errored",
+    "thread": "017112202c11a1ba5a3c33b42dbb70553ec64b5a95fbb0367cf6e8083cc56a61d197705e"
+   },
+   "http": {
+    "status": 500,
+    "headers": {
+     "content-type": "application/json"
+    },
+    "body": "7b22737461747573223a226572726f72222c22636f6465223a224552525f48414e444c4552222c226465736372697074696f6e223a227468652068616e646c6572206661696c65642028656e747279206261667972656962796b376b7076797a673464656363746c68793364633632757a646f756a6a78703762786137326562336f79747769777a67706d29227d"
+   }
+  },
+  {
+   "name": "committed, no answer",
+   "outcome": {
+    "kind": "committed",
+    "entry": "01711220383d055184510997466eac62112078ad6e4b821b33d67f06f6ac5a75559306a7",
+    "state": "finished"
+   },
+   "http": {
+    "status": 204,
+    "headers": {},
+    "body": ""
+   }
+  },
+  {
+   "name": "committed, kernel",
+   "outcome": {
+    "kind": "committed",
+    "entry": "01711220dfd43c3fb0508cecc5e2acb51a96db029521f8d03bb86b44bb344bbc65d256b0",
+    "state": "kernel"
+   },
+   "http": {
+    "status": 204,
+    "headers": {},
+    "body": ""
+   }
+  },
+  {
+   "name": "gone",
+   "outcome": {
+    "kind": "gone",
+    "entry": "01711220d2805738904afa80ca9a0a61a2c70b5533361f215d4317e328735602e26d9ab0"
+   },
+   "http": {
+    "status": 503,
+    "headers": {
+     "content-type": "application/json",
+     "retry-after": "5"
+    },
+    "body": "7b22737461747573223a226572726f72222c22636f6465223a224552525f554e415641494c41424c45222c226465736372697074696f6e223a226e6f7420616e737765726564206265666f726520746865207761697420656e6465642028656e7472792062616679726569677371626c747265636b376b616d7667716b6d67726d6f633276676d336236696b35696d6c36676b64746b79626f65336d327761293a206974732074687265616420676f6573206f6e227d"
+   }
+  }
+ ],
+ "unavailable": [
+  {
+   "description": "the host is stopping",
+   "http": {
+    "status": 503,
+    "headers": {
+     "content-type": "application/json",
+     "retry-after": "5"
+    },
+    "body": "7b22737461747573223a226572726f72222c22636f6465223a224552525f554e415641494c41424c45222c226465736372697074696f6e223a2274686520686f73742069732073746f7070696e67227d"
+   }
+  },
+  {
+   "description": "",
+   "http": {
+    "status": 503,
+    "headers": {
+     "content-type": "application/json",
+     "retry-after": "5"
+    },
+    "body": "7b22737461747573223a226572726f72222c22636f6465223a224552525f554e415641494c41424c45222c226465736372697074696f6e223a22227d"
+   }
+  },
+  {
+   "description": "ü   <>& \"q\" \\ \n\t",
+   "http": {
+    "status": 503,
+    "headers": {
+     "content-type": "application/json",
+     "retry-after": "5"
+    },
+    "body": "7b22737461747573223a226572726f72222c22636f6465223a224552525f554e415641494c41424c45222c226465736372697074696f6e223a22c3bc20e280a8203c3e26205c22715c22205c5c205c6e5c74227d"
+   }
+  }
+ ],
+ "answerHttp": [
+  {
+   "answer": {
+    "status": 200,
+    "body": ""
+   },
+   "http": {
+    "status": 200,
+    "headers": {},
+    "body": ""
+   }
+  },
+  {
+   "answer": {
+    "status": 418,
+    "type": "",
+    "headers": {
+     "x-y": "z"
+    },
+    "body": "74"
+   },
+   "http": {
+    "status": 418,
+    "headers": {
+     "x-y": "z"
+    },
+    "body": "74"
+   }
+  },
+  {
+   "answer": {
+    "status": 200,
+    "type": "text/html",
+    "headers": {
+     "content-type": "a/b",
+     "x-q": "1"
+    },
+    "body": "3c703e"
+   },
+   "http": {
+    "status": 200,
+    "headers": {
+     "content-type": "text/html",
+     "x-q": "1"
+    },
+    "body": "3c703e"
+   }
+  }
+ ]
+}
