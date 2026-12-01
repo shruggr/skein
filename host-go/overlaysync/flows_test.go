@@ -7,6 +7,16 @@ package overlaysync
 // goroutines here) — a run of consecutive events of the parallel pulls (`admitted` requests and the
 // range failure lines) is compared range by range (stably sorted by the range's last height), both
 // sides alike.
+//
+// The script's steps and the Sync's own goroutines: on Node a run of steps that do not wait (admit,
+// beat, reconnect, keep, stop, release) is one synchronous stretch — every one of them reaches the
+// Sync before any answer of a fake comes back — and the trace was recorded so. Here the Sync's work
+// runs on goroutines the moment a step starts it, so a busy machine could let a fetch finish between
+// two admits Node delivered back to back (an admit arriving after the transaction was taken: one more
+// `holds` read, correct, but not the scenario recorded). So the replay HOLDS every call and line of
+// the Sync's goroutines while such a run of steps is being given, and lets them go at the next step
+// that waits (idle, await, settle) or at the end: the order Node's event loop guarantees, imposed;
+// everything after it compared strictly as before.
 
 import (
 	"context"
@@ -132,6 +142,25 @@ type replay struct {
 	gates   map[string]*gate
 	blocked int
 	missing []string
+	held    bool       // the script is giving a run of steps: the Sync's goroutines wait (see the top)
+	cond    *sync.Cond // on mu: held lifted
+}
+
+// hold: hold, or let go, the Sync's goroutines' calls and lines.
+func (r *replay) hold(h bool) {
+	r.mu.Lock()
+	r.held = h
+	if !h {
+		r.cond.Broadcast()
+	}
+	r.mu.Unlock()
+}
+
+// wait: under mu, until the script lets the Sync go on.
+func (r *replay) wait() {
+	for r.held {
+		r.cond.Wait()
+	}
 }
 
 func (r *replay) gate(name string) *gate {
@@ -148,6 +177,7 @@ func (r *replay) gate(name string) *gate {
 func (r *replay) call(ev map[string]any) map[string]any {
 	key := canon(ev)
 	r.mu.Lock()
+	r.wait()
 	r.actual = append(r.actual, ev)
 	for i, e := range r.expect {
 		if r.used[i] || canon(e) != key {
@@ -202,6 +232,8 @@ func jsonArg(v any) any {
 
 func runScenario(t *testing.T, sc scenario) {
 	r := &replay{t: t, expect: sc.Trace, used: make([]bool, len(sc.Trace)), gates: map[string]*gate{}}
+	r.cond = sync.NewCond(&r.mu)
+	t.Cleanup(func() { r.hold(false) }) // a step that fails while held leaves no goroutine waiting
 	self := map[string]string{}
 	for h, x := range sc.Handles {
 		self[h] = x.Self
@@ -265,6 +297,7 @@ func runScenario(t *testing.T, sc scenario) {
 		RangeHeights: sc.Range,
 		Log: func(source, line string) {
 			r.mu.Lock()
+			r.wait()
 			r.actual = append(r.actual, map[string]any{"call": "log", "source": source, "line": line})
 			r.mu.Unlock()
 		},
@@ -298,6 +331,12 @@ func runScenario(t *testing.T, sc scenario) {
 	}
 	for _, st := range sc.Steps {
 		str := func(k string) string { return fmt.Sprint(st[k]) }
+		switch st["op"] {
+		case "idle", "await", "settle":
+			r.hold(false)
+		default:
+			r.hold(true)
+		}
 		switch st["op"] {
 		case "beat":
 			s.Beat(str("handle"), str("topic"), Beat{From: str("from"), Body: hexBytes(st["body"])})
@@ -342,6 +381,7 @@ func runScenario(t *testing.T, sc scenario) {
 			t.Fatalf("%s: unknown step %v", sc.Name, st["op"])
 		}
 	}
+	r.hold(false)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := s.Idle(ctx); err != nil {
@@ -384,5 +424,7 @@ func TestFlowsEqualNode(t *testing.T) {
 			}
 		})
 	}
-	t.Logf("%d scenarios, %d calls each run five times: equal", len(scs), calls)
+	if !t.Failed() {
+		t.Logf("%d scenarios, %d calls each run five times: equal", len(scs), calls)
+	}
 }
