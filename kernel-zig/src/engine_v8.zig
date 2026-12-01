@@ -11,7 +11,18 @@
 // own: its pages are fetched from the program on first touch (engine.touch,
 // from wasi.zig's accessors) and every fetched page is written back when the
 // host call returns. Nothing else runs in the program meanwhile, so the
-// mirror is exact for the call's duration; nothing is kept between calls.
+// mirror is exact for the call's duration.
+//
+// The mirror's buffer is never cleared: getting it, giving it back and
+// resizing it write nothing to it (rawAlloc/rawFree: Allocator.alloc and free
+// would overwrite all of it in a safe build, ~17 MB twice per resize for a
+// 16 MiB program), so it holds whatever an earlier call or run left there —
+// possibly another instance's program. What makes that harmless, and must stay
+// true: a mirror byte is read only after its page was fetched in the same call
+// (wasi.zig's accessors call touch first), and only pages fetched in the call
+// are written back. A test build (`zig build web-poison`) overwrites the whole
+// mirror at the start of every host call so that a read that skipped the fetch
+// shows (kernel.test.js).
 //
 // Fuel: the instrumented module keeps wasmtime's counter in its exported
 // global; the shim reads and writes it (fuel_get/fuel_set), so the Meter here
@@ -25,6 +36,7 @@ const HostFn = iface.HostFn;
 const Trap = iface.Trap;
 const Outcome = iface.Outcome;
 const UNMETERED = iface.UNMETERED;
+const build_options = @import("build_options");
 
 // The shim's engine (kernel-zig/web/kernel.js, `skein_engine`).
 const shim = struct {
@@ -230,7 +242,8 @@ const Session = struct {
     alloc: std.mem.Allocator,
     prev: ?*Session,
     aborted: bool = false,
-    /// The mirror of the program's memory (as long as it was at the last call).
+    /// The mirror of the program's memory (as long as it was at the last call). Never cleared:
+    /// only the pages fetched in the current call hold the program's bytes.
     mirror: []u8 = &.{},
     fetched: std.DynamicBitSetUnmanaged = .{},
     /// Runs of fetched pages [first, first+n), to write back.
@@ -238,22 +251,31 @@ const Session = struct {
     runs_init: bool = false,
 
     fn deinit(s: *Session) void {
-        if (s.mirror.len > 0) std.heap.wasm_allocator.free(s.mirror);
+        if (s.mirror.len > 0) std.heap.wasm_allocator.rawFree(s.mirror, .@"1", @returnAddress());
         s.fetched.deinit(std.heap.wasm_allocator);
         if (s.runs_init) s.runs.deinit();
     }
 
-    /// The mirror sized to the program's memory now (contents are refetched per call).
+    /// The mirror sized to the program's memory now (contents are refetched per call). A new
+    /// size gives the buffer back and takes one of the new size, writing nothing to either (the
+    /// allocator reuses the same slot while the size stays in its power-of-two class).
     fn size(s: *Session, len: usize) ![]u8 {
         if (s.mirror.len != len) {
-            if (s.mirror.len > 0) std.heap.wasm_allocator.free(s.mirror);
+            if (s.mirror.len > 0) std.heap.wasm_allocator.rawFree(s.mirror, .@"1", @returnAddress());
             s.mirror = &.{};
-            s.mirror = try std.heap.wasm_allocator.alloc(u8, len);
+            // No buffer for a memoryless program (rawAlloc, unlike alloc, would hand out a slot for 0).
+            if (len > 0) s.mirror = (std.heap.wasm_allocator.rawAlloc(len, .@"1", @returnAddress()) orelse return error.OutOfMemory)[0..len];
             try s.fetched.resize(std.heap.wasm_allocator, (len + PAGE - 1) / PAGE, false);
         }
         if (!s.runs_init) {
             s.runs = std.array_list.Managed([2]u32).init(std.heap.wasm_allocator);
             s.runs_init = true;
+        }
+        // The test build only: every host call starts with the whole mirror overwritten by a byte
+        // that changes per call, so a read that skipped the fetch cannot see the right bytes by chance.
+        if (build_options.mirror_poison) {
+            poison_n +%= 1;
+            @memset(s.mirror, @as(u8, @truncate(poison_n)) | 0x80);
         }
         return s.mirror;
     }
@@ -289,14 +311,21 @@ const Session = struct {
     }
 };
 
+/// The poisoned test build's per-call byte (build_options.mirror_poison).
+var poison_n: u32 = 0;
+
 /// The running instances, innermost first (a shell's child runs inside its spawn call).
 var active: ?*Session = null;
 
+/// Fetch the pages of mem[start..start+n] that this call has not fetched yet. `mem` must be the
+/// mirror a live host call was given; anything else would read bytes nobody fetched, so the kernel
+/// dies instead (an explicit panic: it holds in every build mode).
 pub fn touch(mem: []u8, start: usize, n: usize) void {
     var s = active;
     while (s) |x| : (s = x.prev) {
         if (x.mirror.ptr == mem.ptr and x.mirror.len == mem.len) return x.fetch(start, n);
     }
+    @panic("engine_v8.touch: memory that is no live host call's mirror");
 }
 
 /// The arguments of the host call in progress, and its result (web.zig exports the address).

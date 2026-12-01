@@ -4,7 +4,7 @@
 //   /                           web/kernel/index.html
 //   /dist/*                     the bundle
 //   /web/*                      kernel-zig/web (the shim, the worker)
-//   /kernel/skein-kernel.wasm   kernel-zig/zig-out/web (cd kernel-zig && zig build web)
+//   /kernel/skein-kernel.wasm   kernel-zig/zig-out/web (cd kernel-zig && zig build web --release)
 //   /wasm/*                     the pinned modules (installed into IndexedDB once)
 //
 //   node --experimental-strip-types web/kernel/serve.ts [port]      (default 4401, 127.0.0.1)

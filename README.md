@@ -179,7 +179,7 @@ replays every store the wasm host writes with the native `skein-kernel
 replay` and compares the state CIDs.
 
 The package: `npm pack` (its `prepack` builds `dist/` with tsc and the wasm
-kernel with `zig build web`); it carries no native binary. `bin/skein-host.js`
+kernel with `zig build web --release`); it carries no native binary. `bin/skein-host.js`
 and `bin/skein.js` run `dist/` (or a checkout's `src/`).
 
 A host runs skeins for others too. It has one of its own, the **host
@@ -482,6 +482,7 @@ clone, as `.github/workflows/test.yml` runs it:
 scripts/wasmtime-c-api.sh                        # once: the wasmtime C API where build.zig looks
 npm ci
 cd kernel-zig && mise exec -- zig build --release && mise exec -- zig build web --release # first: the host tests run zig-out/bin/skein-kernel and zig-out/web/skein-kernel.wasm
+npm run build:kernel:test                        # the poisoned test kernel kernel-zig/web/kernel.test.js also runs (zig-out/web-poison; never shipped)
 cd kernel-zig && mise exec -- zig build test     # the kernel's unit tests (the storage interface among them)
 npm run typecheck && npm run web:typecheck
 npm test                                         # the client, formats, the kernel's browser glue (src/host is out: npm run test:node-host)

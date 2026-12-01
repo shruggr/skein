@@ -1,8 +1,8 @@
 # gohost/kernelwasm
 
 The wasm kernel the Go host embeds: a committed copy of `kernel-zig/zig-out/web/skein-kernel.wasm`
-(`cd kernel-zig && zig build web`; the build is reproducible: the same commit gives the same bytes in any
-directory).
+(`cd kernel-zig && zig build web --release`, the release build; a plain `zig build web` is a DEBUG build and
+must not be copied here). The build is reproducible: the same commit gives the same bytes in any directory.
 
 **Rule: a commit that changes the kernel refreshes this copy in the same commit** — run `./update.sh`
 (it rebuilds the kernel and copies it here). `go test ./kernelwasm` fails when a fresh build in

@@ -446,7 +446,7 @@ sequence and the records: docs/MESSAGES.md "Registering a handle" and
 
 ## The browser host
 
-The same kernel compiled for `wasm32-freestanding` (`zig build web`) runs
+The same kernel compiled for `wasm32-freestanding` (`zig build web --release`) runs
 in a Worker, programs on V8 with fuel counted by instrumentation (the same
 numbers as wasmtime's), the store in IndexedDB, preview1 modules only
 (`web/kernel/host.ts`). One instance whose identity is the connected
