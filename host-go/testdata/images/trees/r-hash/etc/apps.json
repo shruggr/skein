@@ -1,0 +1,8 @@
+{
+  "install": [
+    {
+      "url": "http://skein-tarball.test/next.tgz",
+      "hash": "0000000000000000000000000000000000000000"
+    }
+  ]
+}

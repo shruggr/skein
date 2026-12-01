@@ -1,0 +1,868 @@
+{
+ "tarball": {
+  "host": "skein-tarball.test",
+  "file": "next.tgz",
+  "tree": "3eeb609cd86e97e383874ae51cc52a4b303a4d08"
+ },
+ "cases": [
+  {
+   "name": "default-unowned",
+   "src": {
+    "image": "images/default"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "booted": {
+    "entry": "bafyreibzoda7a4tcd5vfiqtbsre2rtztvtx7eewxsmmn6vezby3tpkkdje",
+    "tree": "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+    "objects": 5,
+    "programs": []
+   },
+   "bundle": "default-unowned.bundle",
+   "warn": []
+  },
+  {
+   "name": "default-owned",
+   "src": {
+    "image": "images/default"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "booted": {
+    "entry": "bafyreihrrkqkkc7f7dhyhb6cuqhwt5q5ysixnps2cmhdapclxabkvbwvxi",
+    "tree": "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+    "objects": 5,
+    "programs": []
+   },
+   "bundle": "default-owned.bundle",
+   "warn": []
+  },
+  {
+   "name": "default-regtest-defaults",
+   "src": {
+    "image": "images/default"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "regtest",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    },
+    "defaults": {
+     "walletNetwork": "test",
+     "z": "1"
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "booted": {
+    "entry": "bafyreiamadmhuuyblwro72snw2stt2wiuna2oans3xtxbxgxcnz6pdvzju",
+    "tree": "baf4bcfgwe2ez2iwpkn2b7pylfkjx2w6ifvl5s3i",
+    "objects": 5,
+    "programs": []
+   },
+   "bundle": "default-regtest-defaults.bundle",
+   "warn": []
+  },
+  {
+   "name": "next-inside",
+   "src": {
+    "image": "host-go/testdata/images/trees/next-inside"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    },
+    "overrides": {
+     "fuelPerStep": "5"
+    },
+    "appConfig": {
+     "next": {
+      "a": 1,
+      "nested": {
+       "b": 2
+      },
+      "list": [
+       1,
+       "x"
+      ]
+     }
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "booted": {
+    "entry": "bafyreie6l6q5ce2f4vpxu6kx6y7gy7v36n4twlciiejcr4mugwpyuyugxa",
+    "tree": "baf4bcfavd6rqbutvpoqejs52lw67qcve6yiqiji",
+    "objects": 14,
+    "programs": [],
+    "apps": [
+     {
+      "name": "next",
+      "version": "0.1.0",
+      "notes": []
+     }
+    ]
+   },
+   "bundle": "next-inside.bundle",
+   "warn": [
+    "host override: fuelPerStep = 5 replaces the system tree's fuelPerStep = 7"
+   ]
+  },
+  {
+   "name": "next-beside",
+   "src": {
+    "image": "host-go/testdata/images/trees/next-beside"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "booted": {
+    "entry": "bafyreihzahnw6bp7wkrl3japrmpzbbthgnhy36gmbpzwm4s7tdxwdffyqi",
+    "tree": "baf4bcfb5mellxq5dtqyh464nljlahs5mauxr75a",
+    "objects": 14,
+    "programs": [],
+    "apps": [
+     {
+      "name": "next",
+      "version": "0.1.0",
+      "notes": []
+     }
+    ]
+   },
+   "bundle": "next-beside.bundle",
+   "warn": []
+  },
+  {
+   "name": "overlay-next",
+   "src": {
+    "overlays": [
+     "host-go/testdata/images/trees/overlay-next"
+    ]
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "booted": {
+    "entry": "bafyreigrrfpkjfsrcejtsj4cyjcgfwg3jq4w2y3eun5dyl2kowa6jyjqfu",
+    "tree": "baf4bcfditp6muadptjualmruxnumumewtmzsxti",
+    "objects": 15,
+    "programs": [],
+    "apps": [
+     {
+      "name": "next",
+      "version": "0.1.0",
+      "notes": []
+     }
+    ]
+   },
+   "bundle": "overlay-next.bundle",
+   "warn": []
+  },
+  {
+   "name": "overlay-two",
+   "src": {
+    "overlays": [
+     "host-go/testdata/images/trees/overlay-next",
+     "host-go/testdata/images/trees/overlay-root2"
+    ]
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "booted": {
+    "entry": "bafyreif3dojaux3guxitdgnyj2openvkrhtkn44zkovlw57vwhujeg7y3i",
+    "tree": "baf4bcfa3yylwjczktvhe2utgcympejmyvoupwna",
+    "objects": 17,
+    "programs": [],
+    "apps": [
+     {
+      "name": "next",
+      "version": "0.1.0",
+      "notes": []
+     }
+    ]
+   },
+   "bundle": "overlay-two.bundle",
+   "warn": []
+  },
+  {
+   "name": "tarball",
+   "src": {
+    "image": "host-go/testdata/images/trees/tarball"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "booted": {
+    "entry": "bafyreiaeixazkcca2ixqgvuifnuxuqmk7ejdgju7s3vlwamiodyioqgzea",
+    "tree": "baf4bcffetaf6jr6ls5wqygrpudsijsdsmnyt4li",
+    "objects": 13,
+    "programs": [],
+    "apps": [
+     {
+      "name": "next",
+      "version": "0.1.0",
+      "notes": []
+     }
+    ]
+   },
+   "bundle": "tarball.bundle",
+   "warn": []
+  },
+  {
+   "name": "r-haslog",
+   "src": {
+    "image": "images/default"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "the store already has a log: boot only into an empty store",
+   "warn": []
+  },
+  {
+   "name": "r-hash",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-hash"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "etc/apps.json: http://skein-tarball.test/next.tgz: its tree is 3eeb609cd86e97e383874ae51cc52a4b303a4d08, not 0000000000000000000000000000000000000000",
+   "warn": []
+  },
+  {
+   "name": "r-404",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-404"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "etc/apps.json: http://skein-tarball.test/gone.tgz: 404 Not Found",
+   "warn": []
+  },
+  {
+   "name": "r-bin",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-bin"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "bin/: gone (skein next): an image's programs come in its apps (etc/apps.json)",
+   "warn": []
+  },
+  {
+   "name": "r-gone",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-gone"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "etc/dispatch.json: the old form is gone (skein next) — name the rows in etc/routes.json ({kind, path | name, role, checks?, recheck?, handler})",
+   "warn": []
+  },
+  {
+   "name": "r-noclaim",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-noclaim"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "an image with no root at birth needs a claim row in etc/routes.json: {\"kind\": \"request\", \"path\": \"/kernel/claim\", \"role\": \"user\", \"handler\": \"kernel.claim\"}",
+   "warn": []
+  },
+  {
+   "name": "r-noclaim-owned",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-noclaim"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "booted": {
+    "entry": "bafyreic3ioaoayjpa5sbykh5p5ws67zlezwxh3qc2oocjpirzffwhsah34",
+    "tree": "baf4bcfcy4kjc2ff4yp6p5f3vkfbpxvn47gyyala",
+    "objects": 3,
+    "programs": []
+   },
+   "bundle": "r-noclaim-owned.bundle",
+   "warn": []
+  },
+  {
+   "name": "r-twice",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-twice"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "etc/apps.json: ../../../../../programs/test/next-app listed twice",
+   "warn": []
+  },
+  {
+   "name": "r-notdir",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-notdir"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "etc/apps.json: apps/none is not a directory of the image (a directory beside it is read when the image is booted from its directory)",
+   "warn": []
+  },
+  {
+   "name": "r-noroutes",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-noroutes"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "etc/routes.json: missing (a system tree names its rows)",
+   "warn": []
+  },
+  {
+   "name": "r-row",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-row"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "etc/routes.json[5]: a request row naming role anyone names at least one check (a content-proven row)",
+   "warn": []
+  },
+  {
+   "name": "r-rowtwice",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-rowtwice"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "etc/routes.json[5]: path /kernel/objects twice",
+   "warn": []
+  },
+  {
+   "name": "r-config",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-config"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "etc/config.json: `owner` gone: root is a grant (`grants: {root: [<key>]}`) or the claim's",
+   "warn": []
+  },
+  {
+   "name": "r-config2",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-config2"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "etc/config.json: grants is {<role>: [<identity key, hex>]}",
+   "warn": []
+  },
+  {
+   "name": "r-taken",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-taken"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "etc/apps.json: routes: path /next/user: another row has it",
+   "warn": []
+  },
+  {
+   "name": "r-rootnoapp",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-rootnoapp"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "row path /x: other.main.handle: no app other is installed",
+   "warn": []
+  },
+  {
+   "name": "r-manifest",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-manifest"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "etc/app.json:\n  name: \"Bad\" is not a name ([a-z0-9][a-z0-9_-]*)\n  version: \"1\" is not semver\n  handler: the form before #77 is gone: name routes\n  programs.main: bin/none.wasm is not in the tree\n  routes[0]: path \"/x\": an app's row takes a path under its own (/Bad or /Bad/…)",
+   "warn": []
+  },
+  {
+   "name": "r-appsjson",
+   "src": {
+    "image": "host-go/testdata/images/trees/r-appsjson"
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "etc/apps.json: reads: gone — root's own read is a row in `routes` (kind read)",
+   "warn": []
+  },
+  {
+   "name": "r-overlay-collide",
+   "src": {
+    "overlays": [
+     "host-go/testdata/images/trees/overlay-collide"
+    ]
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "images: README.md is in both images (a merge adds paths; it does not replace one)",
+   "warn": []
+  },
+  {
+   "name": "r-overlay-both",
+   "src": {
+    "overlays": [
+     "host-go/testdata/images/trees/overlay-next",
+     "host-go/testdata/images/trees/overlay-twice"
+    ]
+   },
+   "config": {
+    "identity": "027670d1cbc190bc530ebde2669e76e7ab3c23b3ac0add9aa0902170d1280bddb4",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ],
+     "root": [
+      "0222ca50390e660f601036dd7502bb973bdcd104b5dcb8f2e74de8edc6c292b03a"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "etc/apps.json: ../../../../../programs/test/next-app installed by both images",
+   "warn": []
+  },
+  {
+   "name": "r-identity",
+   "src": {
+    "image": "images/default"
+   },
+   "config": {
+    "identity": "nope",
+    "handle": "a",
+    "domain": "a.test",
+    "network": "main",
+    "grants": {
+     "chain.status": [
+      "03cc04957053b8e8f9ad503ad1037b4351bf08471781895952646548ce09386db4"
+     ]
+    }
+   },
+   "time": [
+    1764547200,
+    123000000
+   ],
+   "error": "not an identity key: nope",
+   "warn": []
+  }
+ ]
+}

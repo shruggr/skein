@@ -4,3 +4,7 @@ testdata/gen/
 kernelwasm/skein-kernel.wasm
 # Build output of scripts/build.sh.
 bin/
+# Copied in by scripts/build.sh from images/default (go:embed cannot reach outside the module).
+imagesdefault/default/
+# The loader's vector trees carry bin/ directories of their own (an app's programs; the refused bin/).
+!testdata/images/trees/**/bin/
