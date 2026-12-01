@@ -444,6 +444,8 @@ pub const Runtime = struct {
     const Pkg = struct {
         record: Value,
         principal: ?[]const u8 = null,
+        /// A request's base (K2-3): the bytes of the signed path before the route.
+        base: usize = 0,
         ran: std.array_list.Managed(Value),
         blocks: std.StringArrayHashMapUnmanaged(?[]const u8) = .empty,
         fuel: u64 = 0,
@@ -461,6 +463,13 @@ pub const Runtime = struct {
         if (arrival.get("request")) |rec| {
             if (arrival.get("event") != null) return .{ .invalid = "check: a request or an event, not both" };
             if (!logm.isRequest(rec)) return .{ .invalid = "check: a request record {kind: \"request\", payload: {method, path, query, headers, body}, signature?} (log.zig)" };
+            // K2-3: the host names where the route starts in the signed path (`base`, bytes); a base
+            // outside the path or not on a `/` boundary is the host's defect.
+            const signed_path = Value.str(rec.get("payload").?.get("path")).?;
+            const base = switch (baseOf(arrival.get("base"), signed_path)) {
+                .ok => |b| b,
+                .bad => |why| return .{ .invalid = why },
+            };
             const rc = try cbor.cidOfValue(a, rec);
             var principal: ?[]const u8 = null;
             var scheme: ?[]const u8 = null;
@@ -476,21 +485,19 @@ pub const Runtime = struct {
                     },
                 }
             }
-            const payload = rec.get("payload").?;
-            const signed_path = Value.str(payload.get("path")).?;
-            const path = routePath(g, signed_path) orelse return .{ .refused = .{ .status = 404, .code = "ERR_NOT_FOUND", .reason = "the path names another instance (/@<handle>/…)", .principal = principal } };
+            const path = routeOf(signed_path, base).?;
             const row = dispatch.forPath(rows, path) orelse return .{ .refused = .{ .status = 404, .code = "ERR_NOT_FOUND", .reason = "no row for this path", .principal = principal } };
             switch (grants.gate(gr, row.role.?, principal)) {
                 .pass => {},
                 .no_principal => return .{ .refused = .{ .status = 401, .code = "ERR_UNAUTHORIZED", .reason = try std.fmt.allocPrint(a, "{s} names role {s}: the request names no proven sender (sign it)", .{ row.key, row.role.? }) } },
                 .not_granted => return .{ .refused = .{ .status = 403, .code = "ERR_FORBIDDEN", .reason = try std.fmt.allocPrint(a, "{s} names role {s}, which the sender does not hold", .{ row.key, row.role.? }), .principal = principal } },
             }
-            if (row.isRead()) return rt.readRow(a, store, g, row, rec, principal, at);
+            if (row.isRead()) return rt.readRow(a, store, g, row, rec, principal, base, at);
             // A kernel operation is checked before its entry (its row has no checks): refused here,
             // nothing written.
             if (row.op) |op| if (try kernelOpProblem(a, store, op, rec.get("payload").?, principal, row)) |why|
                 return .{ .refused = .{ .status = 400, .code = "ERR_KERNEL_OP", .reason = why, .principal = principal } };
-            var pkg = Pkg{ .record = rec, .principal = principal, .ran = .init(a) };
+            var pkg = Pkg{ .record = rec, .principal = principal, .base = base, .ran = .init(a) };
             for (row.checks) |c| {
                 if (try rt.runCheck(a, store, g, c.string, row, &pkg, rc, at, false)) |no| {
                     var x = no;
@@ -525,8 +532,8 @@ pub const Runtime = struct {
     }
 
     /// The READY package (SPEC 4): {kind: "ready", arrival, time, record, name?, row, principal?,
-    /// scheme?, checks, request? | event? (the package as the checks handed it back, when they
-    /// rewrote it), blocks: [{cid, bytes?}], snapshot: {grants, signer?}, fuel}.
+    /// scheme?, base? (K2-3, absent when 0), checks, request? | event? (the package as the checks
+    /// handed it back, when they rewrote it), blocks: [{cid, bytes?}], snapshot: {grants, signer?}, fuel}.
     fn readyValue(a: std.mem.Allocator, kind: []const u8, time: Value, rec: Value, name: ?[]const u8, row: dispatch.Row, pkg: Pkg, signer_key: ?[]const u8, scheme: ?[]const u8, gtip: ?[]const u8) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("kind", cbor.string("ready"));
@@ -537,6 +544,7 @@ pub const Runtime = struct {
         try m.put("row", row.value);
         if (pkg.principal) |p| try m.put("principal", .{ .bytes = p });
         try m.put("scheme", cbor.optStr(scheme));
+        if (pkg.base > 0) try m.put("base", cbor.int(pkg.base));
         try m.put("checks", .{ .array = pkg.ran.items });
         const same = std.mem.eql(u8, try cbor.encode(a, pkg.record), try cbor.encode(a, rec));
         if (!same) try m.put(kind, pkg.record);
@@ -567,7 +575,7 @@ pub const Runtime = struct {
         if (!recheck) try pkg.ran.append(cbor.string(name));
         const what = if (recheck) "recheck" else "check";
         const f = (try resolveFn(a, store, name)) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: no such function (the app's record at <app>/app names no program for it)", .{ what, name }));
-        const arg = try checkArg(a, g, row, pkg);
+        const arg = try checkArg(a, row, pkg);
         var pending = std.StringHashMap([]const u8).init(a);
         var it = pkg.blocks.iterator();
         while (it.next()) |e| if (e.value_ptr.*) |b| try pending.put(e.key_ptr.*, b);
@@ -607,7 +615,7 @@ pub const Runtime = struct {
     /// {request: <the package as it stands>, row, principal?, caller?, method, path, query, headers,
     /// body} (the payload's fields as the package stands); an event's {event: <the record as it
     /// stands>, row}.
-    fn checkArg(a: std.mem.Allocator, g: Value, row: dispatch.Row, pkg: *const Pkg) !Value {
+    fn checkArg(a: std.mem.Allocator, row: dispatch.Row, pkg: *const Pkg) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("row", row.value);
         if (row.kind == .event) {
@@ -619,18 +627,18 @@ pub const Runtime = struct {
             try m.put("principal", .{ .bytes = p });
             try m.put("caller", .{ .bytes = p });
         }
-        if (pkg.record.get("payload")) |p| if (p == .map) try putPayload(&m, g, p);
+        if (pkg.record.get("payload")) |p| if (p == .map) try putPayload(&m, p, pkg.base);
         return m.value();
     }
 
     /// A read row (SPEC 4 [P]): the handler as a read-only call — input kind "call", `read: true`,
     /// fn the row's function, arg dag-cbor {caller?, method, path, query, headers, body, row} — its
     /// stdout the answer {status, type?, headers?, body}. Nothing is written.
-    fn readRow(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Value, row: dispatch.Row, rec: Value, principal: ?[]const u8, at: i64) !CheckOut {
+    fn readRow(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Value, row: dispatch.Row, rec: Value, principal: ?[]const u8, base: usize, at: i64) !CheckOut {
         const f = (try resolveFn(a, store, row.handler)) orelse return .{ .refused = refusal(500, "ERR_HANDLER", try std.fmt.allocPrint(a, "read {s}: no such function (the app's record names no program for it)", .{row.handler})) };
         var m = cbor.MapBuilder.init(a);
         if (principal) |p| try m.put("caller", .{ .bytes = p });
-        try putPayload(&m, g, rec.get("payload").?);
+        try putPayload(&m, rec.get("payload").?, base);
         try m.put("row", row.value);
         const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, m.value()), principal, at, .{ .read = true });
         if (!res.result.ok) return .{ .read = .{ .answer = try errAnswer(a, 500, res.result.err), .fuel = res.result.fuel, .principal = principal } };
@@ -644,26 +652,37 @@ pub const Runtime = struct {
         return .{ .status = status, .type = "application/cbor", .body = try cbor.encode(a, m.value()) };
     }
 
-    /// What the route table matches for a request's path (KF1): `payload.path` is the path exactly as
-    /// the client signed it; a leading `/@<this instance's handle>` (followed by `/` or the end) is
-    /// stripped ("/" when nothing is left). A path naming another instance (`/@<other>…`): null.
-    pub fn routePath(g: Value, path: []const u8) ?[]const u8 {
-        if (!std.mem.startsWith(u8, path, "/@")) return path;
-        const handle = Value.str(g.get("handle")) orelse return null;
-        const rest = path[2..];
-        if (!std.mem.startsWith(u8, rest, handle)) return null;
-        const after = rest[handle.len..];
-        if (after.len == 0) return "/";
-        if (after[0] != '/') return null;
-        return after;
+    /// The route in a request's path (K2-3): `payload.path` is the path exactly as the client signed
+    /// it; the host names where the route starts, `base` (bytes of the path before it). The route is
+    /// `path[base..]`, "/" when nothing is left; null when `base` is outside the path (V1) or not on a
+    /// `/` boundary (V2). The kernel knows nothing of what the prefix holds.
+    pub fn routeOf(path: []const u8, base: usize) ?[]const u8 {
+        if (base > path.len) return null;
+        if (base == path.len) return "/";
+        if (path[base] != '/') return null;
+        return path[base..];
     }
 
-    /// A payload's fields as a check, a read and a handler get them: method, path (as the route
-    /// table matched it: routePath), query, headers, body.
-    fn putPayload(m: *cbor.MapBuilder, g: Value, p: Value) !void {
+    const BaseOf = union(enum) { ok: usize, bad: []const u8 };
+
+    /// An arrival's `base` (K2-3): absent or null = 0; else a uint naming a route in `path` (routeOf).
+    fn baseOf(v: ?Value, path: []const u8) BaseOf {
+        const x = v orelse return .{ .ok = 0 };
+        if (x == .null) return .{ .ok = 0 };
+        const n = Value.intOf(x) orelse return .{ .bad = "base: a uint (the bytes of the signed path before the route)" };
+        if (n < 0 or n > path.len) return .{ .bad = "base: outside the signed path" };
+        const b: usize = @intCast(n);
+        if (routeOf(path, b) == null) return .{ .bad = "base: the route does not begin on a `/` of the signed path" };
+        return .{ .ok = b };
+    }
+
+    /// A payload's fields as a check, a read and a handler get them: method, path (the route:
+    /// routeOf over the base; a path the base does not fit — a package a check rewrote — as it
+    /// stands), query, headers, body.
+    fn putPayload(m: *cbor.MapBuilder, p: Value, base: usize) !void {
         for ([_][]const u8{ "method", "query", "headers", "body" }) |k| try m.put(k, p.get(k));
         const sp = Value.str(p.get("path")) orelse "/";
-        try m.put("path", cbor.string(routePath(g, sp) orelse sp));
+        try m.put("path", cbor.string(routeOf(sp, base) orelse sp));
     }
 
     /// An app's function "<app>.<fn>" (dispatch.zig fnRef: "<app>.<role>.<fn>", or "<app>.<fn>" for an
@@ -738,6 +757,11 @@ pub const Runtime = struct {
         if (!same_row) return .{ .refused = refusal(409, "ERR_ROUTE_CHANGED", try std.fmt.allocPrint(a, "the row for {s} changed or is gone since the check", .{row.key})) };
         const principal = Value.bytesOf(ready.get("principal"));
         const handed = ready.get(kind);
+        // K2-3: the base CHECK took, again against the record (V1, V2).
+        const base: usize = if (is_request) switch (baseOf(ready.get("base"), Value.str(rec.get("payload").?.get("path")).?)) {
+            .ok => |b| b,
+            .bad => |why| return .{ .invalid = why },
+        } else 0;
         const rc = try cbor.cidOfValue(a, rec);
         // A signed request admitted meanwhile: refused (the unique map, as at CHECK).
         if (is_request and logm.isSigned(rec)) if (try rt.store.byUnique(a, rc)) |_| return .{ .refused = refusal(409, "ERR_REPLAYED", "this signed request is admitted already (an identical request is admitted once)") };
@@ -795,6 +819,7 @@ pub const Runtime = struct {
         var d = cbor.MapBuilder.init(a);
         if (principal) |p| try d.put("principal", .{ .bytes = p });
         try d.put("scheme", ready.get("scheme"));
+        if (base > 0) try d.put("base", cbor.int(base));
         try d.put("row", row_v);
         try d.put("checks", ready.get("checks") orelse Value{ .array = &.{} });
         if (blocks.items.len > 0) try d.put("blocks", .{ .array = blocks.items });
@@ -921,7 +946,7 @@ pub const Runtime = struct {
             return error.NoGenesis;
         };
         if (!logm.isLogEntry(e)) {
-            last_error = try std.fmt.allocPrint(rt.life.allocator(), "#{d} {s}: not a format-12 log entry; stopping", .{ n, short(a, entry) });
+            last_error = try std.fmt.allocPrint(rt.life.allocator(), "#{d} {s}: not a format-13 log entry; stopping", .{ n, short(a, entry) });
             return error.BadSignature;
         }
         const at = logm.stampOf(e.get("time")).?.ms();
@@ -1004,7 +1029,7 @@ pub const Runtime = struct {
         var args = cbor.MapBuilder.init(a);
         try args.put("fn", cbor.string(f.func));
         if (principal) |p| try args.put("caller", .{ .bytes = p });
-        try putPayload(&args, rt.genesis.?, payload);
+        try putPayload(&args, payload, @intCast(std.math.clamp(Value.intOf(d.get("base")) orelse 0, 0, std.math.maxInt(u32))));
         try args.put("row", row.value);
         try args.put("request", cbor.cidv(pc));
         var origin = cbor.MapBuilder.init(a);

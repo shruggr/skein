@@ -36,7 +36,7 @@ test("handles: one grammar for add and create; the reserved names and the router
   // A row named like the router's origin (an older host.db) still never takes the router's requests.
   db.add("id", { store: join(home, "id.db") });
   assert.equal(router.target(new URL("https://id.example.test/manifest.json")), undefined);
-  assert.deepEqual(router.target(new URL("https://alice.example.test/x")), { handle: "alice", route: "/x" });
+  assert.deepEqual(router.target(new URL("https://alice.example.test/x")), { handle: "alice", route: "/x", base: 0 });
 
   // #161: a token id is a path-only handle: added, reached by /@<handle> only, its origin the host's /@<handle>.
   const tok = `${"ab".repeat(32)}_0`;
@@ -44,7 +44,7 @@ test("handles: one grammar for add and create; the reserved names and the router
   assert.equal(router.originOf(tok), `https://id.example.test/@${tok}`);
   assert.equal(router.target(new URL(`https://id.example.test/@${tok}/x`)), undefined, "disabled: not routed");
   db.setStatus(tok, "enabled");
-  assert.deepEqual(router.target(new URL(`https://id.example.test/@${tok}/x`)), { handle: tok, route: "/x" });
+  assert.deepEqual(router.target(new URL(`https://id.example.test/@${tok}/x`)), { handle: tok, route: "/x", base: Buffer.byteLength(`/@${tok}`) });
   assert.equal(router.target(new URL(`https://${tok}.example.test/x`)), undefined, "never by host name");
   for (const bad of [`${"AB".repeat(32)}_0`, `${"ab".repeat(31)}_0`, `${"ab".repeat(32)}_`, `${"ab".repeat(32)}.0`]) assert.throws(() => db.add(bad, { store: join(home, "x.db") }), /hostname label/, `add ${bad}`);
 
@@ -55,8 +55,8 @@ test("handles: one grammar for add and create; the reserved names and the router
   assert.equal(own.ownLabel(), "swap");
   assert.ok(!own.reserved("swap") && own.ownLabelInstance("swap"), "the root instance may take the router's own label");
   assert.ok(own.reserved("id") && own.reserved("host"));
-  assert.deepEqual(own.target(new URL("https://swap.example.test/amm/tokens")), { handle: "swap", route: "/amm/tokens" });
-  assert.deepEqual(own.target(new URL(`https://swap.example.test/@${tok}/x`)), { handle: tok, route: "/x" }, "/@<handle> at the shared name");
+  assert.deepEqual(own.target(new URL("https://swap.example.test/amm/tokens")), { handle: "swap", route: "/amm/tokens", base: 0 });
+  assert.deepEqual(own.target(new URL(`https://swap.example.test/@${tok}/x`)), { handle: tok, route: "/x", base: Buffer.byteLength(`/@${tok}`) }, "/@<handle> at the shared name");
   const otherRoot = new Router({ db, walletFor: () => ephemeralWallet(PrivateKey.fromRandom()), home, origin: "https://swap.example.test", rootInstance: "tokens", idleMs: 0, ledgerMs: 60_000 });
   t.after(() => otherRoot.stop());
   assert.ok(otherRoot.reserved("swap") && !otherRoot.ownLabelInstance("swap"), "another root instance: the label stays reserved");
@@ -66,7 +66,7 @@ test("handles: one grammar for add and create; the reserved names and the router
   assert.equal(notNamed.ownLabel(), "swap");
   assert.ok(notNamed.reserved("id") && notNamed.reserved("host"));
   assert.equal(notNamed.target(new URL("https://swap.example.test/amm/tokens")), undefined, "no root instance: the router's own label is never routed");
-  assert.deepEqual(notNamed.target(new URL(`https://swap.example.test/@${tok}/x`)), { handle: tok, route: "/x" }, "/@<handle> at the router's name");
+  assert.deepEqual(notNamed.target(new URL(`https://swap.example.test/@${tok}/x`)), { handle: tok, route: "/x", base: Buffer.byteLength(`/@${tok}`) }, "/@<handle> at the router's name");
 
   // A router at a loopback address has no label of its own.
   const local = new Router({ db, walletFor: () => ephemeralWallet(PrivateKey.fromRandom()), home, idleMs: 0, ledgerMs: 60_000 });

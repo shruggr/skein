@@ -135,8 +135,12 @@ pub const STATE_KIND = "skein-state";
 /// address book, no mail; a request entry {request, door: {principal?, scheme?, row, checks,
 /// blocks?, request?}} written at COMMIT, an event entry {event, name, door}; rows {kind, path |
 /// name, role, checks?, recheck?, handler}; the genesis's `routes` and `grants`. A store in format 11
-/// is refused: no migration (re-genesis).
-pub const FORMAT: i64 = 12;
+/// is refused: no migration (re-genesis);
+/// 13 = skein next K2 (2026-11-30): a kernel operation is checked before its entry (a refused one has
+/// none); a request's door names `base` (the bytes of the signed path before the route, the host's),
+/// the route being path[base..] — no `/@<handle>` stripped by the kernel. A store in format 12 is
+/// refused: no migration (re-genesis).
+pub const FORMAT: i64 = 13;
 
 /// Whether a store's open logs its refusal (format_test.zig turns it off: the zig test runner fails
 /// a test that logs an error, and that test asserts the refusal itself).
@@ -146,6 +150,7 @@ pub var log_refusals = true;
 /// since, and what to do (every backend says the same, sqlite_store.zig and rocksdb_store.zig).
 pub fn formatRefusal(loaded: i64) []const u8 {
     return switch (loaded) {
+        12 => "a store written in format 12, before format 13 (skein next K2: kernel operations checked before their entry, the route named by the host's base): refused, no migration — start a fresh home (re-genesis)",
         11 => "a store written in format 11, before format 12 (skein next: requests checked then committed, rows with roles, no mail, no address book, no deadline): refused, no migration — start a fresh home (re-genesis)",
         10 => "a store written in format 10, before format 11 (skein 0.8.0: events placed by the instance's step number — every thread update carries `ord`, an event's place is {s, i, thread}, its id <s>.<i>.<thread>): refused, no migration — start a fresh home (re-genesis)",
         9 => "a store written before format 10 (issue #146: the BEEF envelope beside the pointer record, not in it; Subject BEEF): refused (start a new store: re-genesis)",

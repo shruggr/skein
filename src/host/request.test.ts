@@ -8,13 +8,15 @@
 //   - a host-signed root request installing an app's rows and granting a role, the result returned;
 //   - a read row: CHECK only, nothing written;
 //   - a handler that awaits a fact: the client held until the `answered` notice;
-//   - a request over /skein/request/1.0.0 between two hosts (signed, content-proven, a read).
+//   - a request over /skein/request/1.0.0 between two hosts (signed, content-proven, a read);
+//   - K2-3: the host names the base — the hostname form and /@a/… reach the same row.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { AuthFetch, PrivateKey } from "@bsv/sdk";
 import * as dagCbor from "@ipld/dag-cbor";
+import type { CID } from "multiformats/cid";
 import { requestPayload } from "../client/raw.ts";
 import { prefixedFetch } from "../session-base.ts";
 import { ephemeralWallet } from "../wallet.ts";
@@ -53,7 +55,7 @@ test("BRC-104 from the real AuthFetch: the handshake at the host (nothing logged
   const r = await c.af.fetch(`${h.base}/@a/next/user`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ hi: 1 }) });
   assert.equal(r.status, 200);
   const v = dagCbor.decode(new Uint8Array(await r.arrayBuffer())) as { path: string; caller: Uint8Array; body: Uint8Array };
-  assert.equal(v.path, "/next/user", "the handler gets the matched path (the kernel stripped /@a)");
+  assert.equal(v.path, "/next/user", "the handler gets the route (the host named /@a as the base)");
   assert.equal(Buffer.from(v.caller).toString("hex"), c.key.toPublicKey().toString(), "the caller is the session's key, verified by the kernel");
   assert.equal(c.handshakes(), 1);
   assert.equal(await h.entries("a"), n0 + 1, "one entry: the request (the handshake logs nothing)");
@@ -73,6 +75,32 @@ test("BRC-104 from the real AuthFetch: the handshake at the host (nothing logged
   assert.equal(forged.status, 401);
   assert.equal(forged.headers.get("x-bsv-auth-signature"), null, "a plain 401: no auth headers");
   assert.equal(await h.entries("a"), n0 + 2);
+});
+
+test("K2-3: the host names where the route starts — the hostname form (base 0) and /@a/… (base 3) reach the same row; the record keeps the path as sent, door.base the base", { timeout: 120_000 }, async (t) => {
+  const { h } = await hostWithApp(t);
+  const port = new URL(h.base).port;
+  const viaName = await h.router.dispatch({ method: "GET", url: `http://a.localhost:${port}/next/read/thing`, headers: {}, body: new Uint8Array() });
+  const viaPath = await h.router.dispatch({ method: "GET", url: `${h.base}/@a/next/read/thing`, headers: {}, body: new Uint8Array() });
+  assert.equal(viaName.status, 200);
+  assert.equal(viaPath.status, 200);
+  assert.deepEqual(dagCbor.decode(viaName.body), { read: "/next/read/thing" });
+  assert.deepEqual(dagCbor.decode(viaPath.body), { read: "/next/read/thing" });
+  const k = (await h.router.hydrate("a")).kernel;
+  const last = async () => {
+    const e = await k.store.get((await k.store.log.tip())!) as unknown as { request: CID; door: { base?: number; row: { path: string } } };
+    return { door: e.door, path: (await k.store.get(e.request) as unknown as { payload: { path: string } }).payload.path };
+  };
+  assert.equal((await h.router.dispatch({ method: "POST", url: `http://a.localhost:${port}/next/proven`, headers: {}, body: new TextEncoder().encode("n") })).status, 200);
+  const byName = await last();
+  assert.equal((await h.router.dispatch({ method: "POST", url: `${h.base}/@a/next/proven`, headers: {}, body: new TextEncoder().encode("p") })).status, 200);
+  const byPath = await last();
+  assert.equal(byName.door.row.path, "/next/proven");
+  assert.deepEqual(byPath.door.row, byName.door.row, "the same row");
+  assert.equal(byName.door.base, undefined, "base 0: omitted");
+  assert.equal(byPath.door.base, 3, "the bytes of /@a");
+  assert.equal(byName.path, "/next/proven");
+  assert.equal(byPath.path, "/@a/next/proven", "the path as sent");
 });
 
 test("a content-proven request whose check refuses writes nothing; one whose check passes is committed; a read row is CHECK only", { timeout: 120_000 }, async (t) => {

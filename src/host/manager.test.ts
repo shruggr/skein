@@ -116,7 +116,7 @@ test("skein next (planner's call): createInstance of the router's own first labe
   const c = await h.router.createInstance("swap", h.ownerId, { owned: true });
   assert.equal(c.handle, "swap");
   assert.equal(h.db.get("swap")!.status, "enabled");
-  assert.deepEqual(h.router.target(new URL("https://swap.example.test/amm/x")), { handle: "swap", route: "/amm/x" }, "its hostname routes to it");
+  assert.deepEqual(h.router.target(new URL("https://swap.example.test/amm/x")), { handle: "swap", route: "/amm/x", base: 0 }, "its hostname routes to it");
   // The router's own paths there stay the router's.
   const sk = await h.router.dispatch({ method: "GET", url: `https://swap.example.test/skeins?key=${h.ownerId}`, headers: {}, body: new Uint8Array() });
   assert.equal(sk.status, 200);

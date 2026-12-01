@@ -9,7 +9,8 @@
 //                                         another template). The stock AuthFetch keeps one session per
 //                                         origin and shakes hands at <origin>/.well-known/auth
 //   http://<host>:<port>/@<handle>/…      the same instance (a dev form): the request's path is handed
-//                                         over exactly as sent — the kernel strips `/@<its handle>`
+//                                         over exactly as sent, and the host names where the route
+//                                         starts in it (`base`: the bytes of `/@<handle>`)
 //   POST /.well-known/auth                at an instance's origin: the BRC-103 handshake, answered by the
 //                                         host for the instance (brc104.ts): the stock self-checking
 //                                         nonce under the instance's key, the session in host memory
@@ -559,7 +560,7 @@ export class Router {
   }
 
   /** One arrival through `handle` (door.ts carry): CHECK then COMMIT on its worker, then its answer; `signal` the client's connection. */
-  private async carryIn(handle: string, arrival: { request: RequestRecord } | { event: Record<string, unknown>; name: string }, signal?: AbortSignal): Promise<Outcome> {
+  private async carryIn(handle: string, arrival: { request: RequestRecord; base?: number } | { event: Record<string, unknown>; name: string }, signal?: AbortSignal): Promise<Outcome> {
     const l = await this.hydrate(handle);
     const o = await carry(l.kernel, arrival, { now: this.now(), answers: this.answers, signal, stop: this.stopping });
     if (o.kind === "read") this.charge(handle, o.principal ? keyHex(o.principal) : "", "read", o.fuel);
@@ -726,7 +727,7 @@ export class Router {
     try { r = dagCbor.decode(call.body) as RequestRecord; } catch { return frame({ status: 400, type: "application/json", body: jsonBytes({ status: "error", code: "ERR_BAD_REQUEST", description: "a frame is a dag-cbor request record" }) }); }
     if (!r || typeof r !== "object" || r.kind !== "request" || !r.payload) return frame({ status: 400, type: "application/json", body: jsonBytes({ status: "error", code: "ERR_BAD_REQUEST", description: "a frame is a request record {kind: \"request\", payload, signature?}" }) });
     let o: Outcome;
-    try { o = await this.carryIn(handle, { request: r }); } catch (e) { return frame({ status: 503, type: "application/json", body: jsonBytes({ status: "error", code: "ERR_UNAVAILABLE", description: (e as Error).message }) }); }
+    try { o = await this.carryIn(handle, { request: r, ...(call.base ? { base: call.base } : {}) }); } catch (e) { return frame({ status: 503, type: "application/json", body: jsonBytes({ status: "error", code: "ERR_UNAVAILABLE", description: (e as Error).message }) }); }
     const a = httpOf(o);
     if (o.kind === "refused" || process.env.SKEIN_LIBP2P_VERBOSE) this.say(handle, `libp2p: ${String(r.payload.method)} ${String(r.payload.path)} from ${from}: ${a.status}`);
     const answer: Answer = { status: a.status, ...(a.headers["content-type"] ? { type: a.headers["content-type"] } : {}), body: await this.heldAnswer(handle, a.body) };
@@ -1541,14 +1542,18 @@ export class Router {
 
   // ---------------------------------------------------------------- HTTP
 
-  /** Which instance a URL is for: `/@<handle>` (stripped for the routes), or a `<handle>.` host name. */
-  target(url: URL): { handle: string; route: string } | undefined {
+  /**
+   * Which instance a URL is for: `/@<handle>` or a `<handle>.` host name; `route` what follows, and
+   * `base` where it starts in the path as sent (K2-3: the bytes of the raw `/@<segment>`; 0 for the
+   * host-name form) — the kernel takes the route as path[base..] and strips nothing itself.
+   */
+  target(url: URL): { handle: string; route: string; base: number } | undefined {
     const enabled = (h: string) => this.o.db.get(h)?.status === "enabled";
     const m = /^\/@([^/]+)(\/.*)?$/.exec(url.pathname);
-    if (m) { const h = decodeURIComponent(m[1]!); return enabled(h) ? { handle: h, route: m[2] ?? "/" } : undefined; }
+    if (m) { const h = decodeURIComponent(m[1]!); return enabled(h) ? { handle: h, route: m[2] ?? "/", base: Buffer.byteLength(`/@${m[1]!}`) } : undefined; }
     const name = url.hostname.toLowerCase();
     const label = name.includes(".") ? name.split(".")[0]! : "";
-    if (label && HANDLE.test(label) && (label !== this.ownLabel() || this.ownLabelInstance(label)) && enabled(label)) return { handle: label, route: url.pathname }; // #161: a path-only handle never by hostname
+    if (label && HANDLE.test(label) && (label !== this.ownLabel() || this.ownLabelInstance(label)) && enabled(label)) return { handle: label, route: url.pathname, base: 0 }; // #161: a path-only handle never by hostname
     return undefined;
   }
 
@@ -1575,10 +1580,10 @@ export class Router {
           const a = await this.o.appRead(o.handle, url.pathname, url, req);
           if (a) return a;
         }
-        return await this.held(this.forward(o.handle, url.pathname, url, req));
+        return await this.held(this.forward(o.handle, url.pathname, 0, url, req)); // the route is the whole path
       }
     }
-    const serve = async (x: { handle: string; route: string }): Promise<RouterResponse> => {
+    const serve = async (x: { handle: string; route: string; base: number }): Promise<RouterResponse> => {
       // The instance's own card, the host's read (no program): whether anyone holds root yet.
       if (req.method === "GET" && x.route === "/.well-known/skein") return await this.instanceCard(x.handle);
       // #138: the liveness tool's read, the host's own (no program).
@@ -1594,7 +1599,7 @@ export class Router {
         const a = await this.o.appRead(x.handle, x.route, url, req);
         if (a) return a;
       }
-      return await this.held(this.forward(x.handle, x.route, url, req));
+      return await this.held(this.forward(x.handle, x.route, x.base, url, req));
     };
     if (t) return await serve(t);
     const path = url.pathname;
@@ -1604,7 +1609,7 @@ export class Router {
     // localhost:<port>/) — every path but the router's own three above (.well-known/skein-host, /skeins, the ARC
     // callback); its handshake (/.well-known/auth) is the root instance's.
     const root = this.o.rootInstance;
-    if (root && this.o.db.get(root)?.status === "enabled") return await serve({ handle: root, route: path });
+    if (root && this.o.db.get(root)?.status === "enabled") return await serve({ handle: root, route: path, base: 0 });
     return json(404, { status: "error", code: "ERR_NOT_FOUND", description: "no instance here: an instance is at http://<handle>.localhost:<port>/ or /@<handle>/" });
   }
 
@@ -1724,9 +1729,10 @@ export class Router {
    * and COMMIT, the client's connection held until the handler answers (the connection is the only
    * timer: a client that goes ends the wait; the host shutting down answers 503). A signed request on
    * a session the host does not hold: 401 before the kernel is asked. A signed request's answer is
-   * signed on its session. A read's fuel and a refusal's go to the ledger.
+   * signed on its session. A read's fuel and a refusal's go to the ledger. `base` (K2-3): where `route`
+   * starts in the path as sent, handed to the kernel with the record.
    */
-  private async forward(handle: string, route: string, url: URL, req: RouterRequest): Promise<RouterResponse> {
+  private async forward(handle: string, route: string, base: number, url: URL, req: RouterRequest): Promise<RouterResponse> {
     if (this.stopped) return unavailable("the host is shutting down");
     let l: Loaded;
     try { l = await this.hydrate(handle); } catch (e) { return json(503, { status: "error", code: "ERR_UNAVAILABLE", description: (e as Error).message }); }
@@ -1741,7 +1747,7 @@ export class Router {
     const session = rec.auth ? this.sessions.get(handle, rec.auth.yourNonce) : undefined;
     if (rec.auth && (!session || session.client !== rec.auth.identityKey)) return sessionGone();
     let a: HttpAnswer;
-    try { a = httpOf(await this.carryIn(handle, { request: rec.record }, req.signal)); } catch (e) { return json(503, { status: "error", code: "ERR_UNAVAILABLE", description: (e as Error).message }); }
+    try { a = httpOf(await this.carryIn(handle, { request: rec.record, ...(base ? { base } : {}) }, req.signal)); } catch (e) { return json(503, { status: "error", code: "ERR_UNAVAILABLE", description: (e as Error).message }); }
     if (rec.auth && session) a = await signReply(l.wallet, session, rec.auth.requestId, a);
     return a;
   }

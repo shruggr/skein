@@ -275,16 +275,23 @@ const World = struct {
         return (try w.store().logTip(w.a())).?;
     }
 
-    fn arrival(w: *World, rec: Value) !Value {
+    /// An arrival {request, base?, time}: `base` the bytes of the signed path before the route
+    /// (K2-3; the host names it), omitted when 0.
+    fn arrival(w: *World, rec: Value, base: usize) !Value {
         var m = cbor.MapBuilder.init(w.a());
         try m.put("request", rec);
+        if (base > 0) try m.put("base", cbor.int(base));
         try m.put("time", try stamp(w.a(), w.n));
         w.n += 1;
         return m.value();
     }
 
     fn check(w: *World, rec: Value) !scheduler.Runtime.CheckOut {
-        return w.rt.check(w.a(), try w.arrival(rec));
+        return w.rt.check(w.a(), try w.arrival(rec, 0));
+    }
+
+    fn checkAt(w: *World, rec: Value, base: usize) !scheduler.Runtime.CheckOut {
+        return w.rt.check(w.a(), try w.arrival(rec, base));
     }
 
     fn commit(w: *World, ready: Value) !scheduler.Runtime.CommitOut {
@@ -293,7 +300,11 @@ const World = struct {
 
     /// CHECK then COMMIT: the committed outcome (the test fails on a refusal).
     fn arrive(w: *World, rec: Value) !@FieldType(scheduler.Runtime.CommitOut, "committed") {
-        const c = try w.check(rec);
+        return w.arriveAt(rec, 0);
+    }
+
+    fn arriveAt(w: *World, rec: Value, base: usize) !@FieldType(scheduler.Runtime.CommitOut, "committed") {
+        const c = try w.checkAt(rec, base);
         if (c != .ready) {
             if (c == .refused) std.debug.print("refused: {d} {s}\n", .{ c.refused.status, c.refused.reason });
             return error.NotReady;
@@ -501,28 +512,40 @@ test "skein next: a content-proven arrival — no signature, a row naming anyone
     try testing.expect(r == .refused and r.refused.status == 401);
 }
 
-test "skein next (KF1): the path as signed — /@<own handle>/x matches the row /x and verifies over the signed path; /@other/x refused; bare /x matches" {
+test "skein next (K2-3): the host names where the route starts — brc104 over /@t/admin with base 3 matches /admin and verifies over the signed path; base 0 finds no row; a bad base is invalid; door.base recorded" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
     w.wallet.want_path = "/@t/admin";
-    const c = try w.arrive(try brc104By(a, kk().admin, "/@t/admin", 0xAA, "GOOD"));
+    const c = try w.arriveAt(try brc104By(a, kk().admin, "/@t/admin", 0xAA, "GOOD"), 3);
     try testing.expectEqualStrings("finished", c.state);
+    // The handler sees the route.
     try testing.expectEqualStrings("/admin", Value.str((try bodyOf(a, c.answer)).get("path")).?);
     const e = (try w.store().get(a, c.entry)).?;
     try testing.expectEqualStrings("/admin", Value.str(e.get("door").?.get("row").?.get("path")).?);
+    try testing.expectEqual(@as(i128, 3), Value.intOf(e.get("door").?.get("base")).?);
+    // The record keeps the path as signed.
+    try testing.expectEqualStrings("/@t/admin", Value.str((try w.store().get(a, Value.cidOf(e.get("request")).?)).?.get("payload").?.get("path")).?);
     // The signature is over the signed path: a request whose payload path differs does not verify.
     const bad = try w.check(try brc104By(a, kk().admin, "/admin", 0xAA, "GOOD"));
     try testing.expect(bad == .refused and bad.refused.status == 401);
     w.wallet.want_path = null;
-    const other = try w.check(try brc104By(a, kk().admin, "/@other/admin", 0xAA, "GOOD"));
-    try testing.expect(other == .refused and other.refused.status == 404);
-    const prefix = try w.check(try brc104By(a, kk().admin, "/@tt/admin", 0xAA, "GOOD"));
-    try testing.expect(prefix == .refused and prefix.refused.status == 404);
-    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", 0xAA, "GOOD"));
-    // A content-proven request follows the same rule.
-    _ = try w.arrive(try plain(a, "/@t/proven", "x"));
-    try testing.expect((try w.check(try plain(a, "/@other/proven", "x"))) == .refused);
+    // Base 0 over /@t/admin: the route is the whole path — no row (the kernel strips nothing).
+    const whole = try w.check(try plain(a, "/@t/admin", ""));
+    try testing.expect(whole == .refused and whole.refused.status == 404);
+    // A bad base is the host's defect: inside a segment, or past the end.
+    const tip = try w.tip();
+    try testing.expect((try w.checkAt(try brc104By(a, kk().admin, "/@t/admin", 0xAA, "GOOD"), 2)) == .invalid);
+    try testing.expect((try w.checkAt(try brc104By(a, kk().admin, "/@t/admin", 0xAA, "GOOD"), 10)) == .invalid);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    // Base 0, the bare route: matches; door.base omitted.
+    const b0 = try w.arrive(try brc104By(a, kk().admin, "/admin", 0xAA, "GOOD"));
+    try testing.expect((try w.store().get(a, b0.entry)).?.get("door").?.get("base") == null);
+    // The whole path as the base (`/@t` and nothing after): the route "/".
+    try testing.expect((try w.checkAt(try plain(a, "/@t", "x"), 3)) == .refused); // no row "/" here: 404, not invalid
+    // A content-proven request follows the same rule; its check sees the route.
+    const p = try w.arriveAt(try plain(a, "/@anything/proven", "x"), 10);
+    try testing.expectEqualStrings("/proven", Value.str((try bodyOf(a, p.answer)).get("path")).?);
 }
 
 // ---------------------------------------------------------------- refusals, roles
@@ -721,6 +744,7 @@ test "skein next: a replay of the log reproduces the same state without a signer
     _ = try w.arrive(try plain(a, "/stored", "raw"));
     _ = try w.arrive(try signedBy(a, kk().stranger, "/stored", "raw2", "r3"));
     _ = try w.arrive(try plain(a, "/spend", "s"));
+    _ = try w.arriveAt(try plain(a, "/@t/proven", "based"), 3);
     _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "r2"));
     try w.store().commit();
     const want = try w.ix.stateCid(a);

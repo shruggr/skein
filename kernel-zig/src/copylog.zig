@@ -21,7 +21,7 @@ pub fn copyLog(a: std.mem.Allocator, src: Store, dst: Store) !void {
     if (g.get("heads")) |hs| if (hs == .map) for (hs.map) |h| if (Value.cidOf(h.value)) |c| try copyRecords(a, src, dst, c);
     for (try src.logFrom(a, 0)) |c| {
         const e = (try src.get(a, c)) orelse return error.NotFound;
-        if (!logm.isLogEntry(e)) return error.BadSignature; // not a format-12 entry
+        if (!logm.isLogEntry(e)) return error.BadSignature; // not a format-13 entry
         for ([_][]const u8{ "genesis", "event", "request" }) |k| if (Value.cidOf(e.get(k))) |x| {
             const b = (try src.bytes(a, x)) orelse return error.NotFound;
             try dst.putBlock(x, b);

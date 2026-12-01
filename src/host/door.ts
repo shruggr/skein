@@ -3,8 +3,9 @@
 // ONE record, and the host calls CHECK then COMMIT on the instance's worker:
 //
 //   request record  {kind: "request", payload: {method, path, query, headers, body}, signature?}
-//                   `path` exactly as the client sent it (the kernel strips a leading
-//                   `/@<its own handle>` for matching); `headers` the ones BRC-104 signs (content-type,
+//                   `path` exactly as the client sent it; the arrival names where the route starts in
+//                   it (`base`, bytes: `/@<handle>` in the dev form, else 0 — the kernel strips nothing
+//                   itself); `headers` the ones BRC-104 signs (content-type,
 //                   authorization, x-bsv-* but x-bsv-auth-*): what a handler sees and what makes an
 //                   identical signed request the same record; the x-bsv-auth-* headers gathered into
 //                   `signature {scheme: "brc104", …}`; no auth headers: no `signature` (a content-proven
@@ -126,7 +127,7 @@ const norm = (a: unknown): Answer => {
  * One arrival through the instance (SPEC 4): CHECK, then — READY — COMMIT on the instance's worker,
  * then (a handler that awaits) the wait for its `answered` notice.
  */
-export async function carry(k: KernelSurface, arrival: { request: RequestRecord } | { event: Record<string, unknown>; name: string }, o: { now?: Stamp; answers?: Answers; signal?: AbortSignal; stop?: Promise<unknown> } = {}): Promise<Outcome> {
+export async function carry(k: KernelSurface, arrival: { request: RequestRecord; base?: number } | { event: Record<string, unknown>; name: string }, o: { now?: Stamp; answers?: Answers; signal?: AbortSignal; stop?: Promise<unknown> } = {}): Promise<Outcome> {
   const c = await k.check(arrival, o.now ?? clockNow());
   if ("refused" in c) return { kind: "refused", refusal: doorAnswer(c.refused as unknown as Record<string, unknown>) };
   if ("read" in c) return { kind: "read", answer: norm(c.read.answer), fuel: Number(c.read.fuel ?? 0), ...(c.read.principal ? { principal: c.read.principal } : {}) };

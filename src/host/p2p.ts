@@ -166,6 +166,8 @@ export interface InboundCall {
   seqno?: Uint8Array;
   signature?: Uint8Array;
   body: Uint8Array;
+  /** A REQUEST_PROTOCOL frame's base (K2-3): the bytes of `/@<handle>` its path starts with, naming the instance it went to; absent: 0. */
+  base?: number;
 }
 
 /** The front door's answer: the verdict for GossipSub; for a stream frame, what to write back and whether to close. */
@@ -958,18 +960,23 @@ export class P2PHost {
    * Which handle an inbound frame on `protocol` is for (#160). On REQUEST_PROTOCOL: the node's one
    * handle; with several, the request record's path naming one (`/@<handle>/…`, as the HTTP dev form
    * does), else its `signed` recipient's (the instance whose identity it is); else a problem. On a
-   * protocol handles declare: the one declaring it; with several, the frame's `topic` picks.
+   * protocol handles declare: the one declaring it; with several, the frame's `topic` picks. K2-3: a
+   * request frame whose path starts `/@<the chosen handle>` (then `/` or the end) has that as its
+   * `base` (its bytes), the route following it; else none (0).
    */
-  private async streamHandle(n: Node, protocol: string, frame: Uint8Array): Promise<{ handle: string } | { problem: string }> {
+  private async streamHandle(n: Node, protocol: string, frame: Uint8Array): Promise<{ handle: string; base?: number } | { problem: string }> {
     const declaring = [...n.handles].filter(([, h]) => protocol === REQUEST_PROTOCOL || h.config.protocols.includes(protocol)).map(([handle]) => handle);
-    if (declaring.length === 1) return { handle: declaring[0]! };
     if (!declaring.length) return { problem: `no instance here declares ${protocol}` };
     let v: Record<string, unknown> | undefined;
-    try { const x = dagCbor.decode(frame) as Record<string, unknown> | null; v = x && typeof x === "object" ? x : undefined; } catch { /* not dag-cbor: it names nothing */ }
+    if (declaring.length > 1 || protocol === REQUEST_PROTOCOL) {
+      try { const x = dagCbor.decode(frame) as Record<string, unknown> | null; v = x && typeof x === "object" ? x : undefined; } catch { /* not dag-cbor: it names nothing */ }
+    }
+    const path = protocol === REQUEST_PROTOCOL ? (v?.payload as { path?: unknown } | undefined)?.path : undefined;
+    const named = typeof path === "string" ? /^\/@([^/]+)(?:\/|$)/.exec(path)?.[1] : undefined;
+    const based = (handle: string) => ({ handle, ...(named === handle ? { base: Buffer.byteLength(`/@${named}`) } : {}) });
+    if (declaring.length === 1) return based(declaring[0]!);
     if (protocol === REQUEST_PROTOCOL) {
-      const path = (v?.payload as { path?: unknown } | undefined)?.path;
-      const named = typeof path === "string" ? /^\/@([^/]+)(?:\/|$)/.exec(path)?.[1] : undefined;
-      if (named) return declaring.includes(named) ? { handle: named } : { problem: `no instance ${named} on this node` };
+      if (named) return declaring.includes(named) ? based(named) : { problem: `no instance ${named} on this node` };
       const to = (v?.signature as { recipient?: unknown } | undefined)?.recipient;
       if (to instanceof Uint8Array && this.o.identity) {
         for (const h of declaring) { const id = await this.o.identity(h); if (id && Buffer.from(id).equals(Buffer.from(to))) return { handle: h }; }
@@ -998,7 +1005,7 @@ export class P2PHost {
           break;
         }
         handle = to.handle;
-        const a = await this.o.inbound(handle, { transport: "libp2p", protocol, from: remote.toMultihash().bytes, body: frame });
+        const a = await this.o.inbound(handle, { transport: "libp2p", protocol, from: remote.toMultihash().bytes, body: frame, ...(to.base ? { base: to.base } : {}) });
         if (a.body) await lp.write(a.body);
         if (a.close || a.verdict === "reject") break;
       }

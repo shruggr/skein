@@ -1,5 +1,5 @@
-// The input log and the record shapes the scheduler checks, in format 12 (skein next, SPEC.md
-// sections 2-4: no backward compatibility — a store in format 11 or older is refused, index.zig).
+// The input log and the record shapes the scheduler checks, in format 13 (skein next, SPEC.md
+// sections 2-4: no backward compatibility — a store in format 12 or older is refused, index.zig).
 // An instance is a log, a store, a route table with roles, and programs. An arrival earns its log
 // entry in one of two ways: its SENDER is proven (a signed request) or its CONTENT is proven (the
 // route's checks). The kernel checks it (CHECK), then writes it (COMMIT) — scheduler.zig.
@@ -10,15 +10,17 @@
 //            and its stamp (`time`), COMMIT assigns `prev` and `n` from its tip and raises `time` to
 //            the tip's when it is behind. The genesis (n = 0, no prev) is the host's (`append`).
 //   door     what CHECK established, so a replay never needs the signer or a re-verification:
-//            {principal?: bytes(33), scheme?: text, row: <the matched row>, checks: [<names that
-//            ran>], blocks?: [<cids the checks stored>], received?: <cid>}. When a check handed the
+//            {principal?: bytes(33), scheme?: text, base?: uint, row: <the matched row>, checks:
+//            [<names that ran>], blocks?: [<cids the checks stored>], received?: <cid>}. `base`
+//            (a request's; absent when 0): the bytes of the signed `path` before the route — the
+//            host names it with the arrival, the route is path[base..]. When a check handed the
 //            package back rewritten, the entry's `request` (or `event`) names the REWRITTEN record,
 //            the only one stored, and `received` is the content hash of the record as received (not
 //            stored: a BEEF's raw bytes are not kept beside its blocks); else the entry names the
 //            record as received. An arrival CHECK refuses writes nothing.
 //   request  {kind: "request", payload: {method, path, query, headers: {name: text}, body: bytes},
 //             signature?: {scheme, …}}
-//            `path` is what the route table matches. `signature` absent: a content-proven arrival
+//            `path` is the path as signed; the route table matches path[door.base..]. `signature` absent: a content-proven arrival
 //            (the row's role is `anyone` and its checks prove it). Schemes (door.zig):
 //              brc104  {scheme: "brc104", version: text, identityKey: bytes(33), nonce: text,
 //                       yourNonce: text, requestId: text (base64 of 32 bytes), signature: bytes}
@@ -175,7 +177,7 @@ pub fn stampOf(v: ?Value) ?syscalls.Stamp {
     return .{ .sec = @intCast(s), .nsec = @intCast(n) };
 }
 
-/// The one entry encoding (format 12): {kind: "log", prev, n, time} and exactly one of genesis |
+/// The one entry encoding (format 13): {kind: "log", prev, n, time} and exactly one of genesis |
 /// request (+ door) | event (+ name, door). No signature on any of them.
 pub fn isLogEntry(e: Value) bool {
     if (e != .map) return false;

@@ -41,7 +41,8 @@ export type Answer = { status: number; type?: string; headers?: Record<string, s
 /** A refusal: nothing was stored or logged. */
 export type Refusal = { status: number; code?: string; reason: string; principal?: Uint8Array; fuel: number };
 /** The READY package CHECK hands back, for COMMIT (the host carries it between the two calls, untouched). */
-export type Ready = Record<string, unknown> & { kind: "ready" };
+/** The READY package CHECK made (opaque to the host; `base` when the route starts past 0, K2-3). */
+export type Ready = Record<string, unknown> & { kind: "ready"; base?: number };
 /** CHECK's outcome: refused (nothing written), READY, or a read row's answer (nothing written). */
 export type CheckResult = { refused: Refusal } | { ready: Ready } | { read: { answer: Answer; fuel: number; principal?: Uint8Array } };
 /** COMMIT's outcome: the entry written and its step run (the handler's answer when it came to rest), or refused. */
@@ -112,12 +113,13 @@ export abstract class KernelSurface {
   async routes(): Promise<{ tip: CID | null; rows: Record<string, unknown>[] }> { return await this.call("routes") as { tip: CID | null; rows: Record<string, unknown>[] }; }
   async genesis(): Promise<Record<string, unknown>> { return await this.call("genesis") as Record<string, unknown>; }
   /**
-   * CHECK (SPEC 4): an arrival — a request record, or an event record and its name — with its
+   * CHECK (SPEC 4): an arrival — a request record (with `base`, K2-3: the bytes of its signed path
+   * before the route, the host's to name; absent = 0), or an event record and its name — with its
    * stamp (the host's clock at arrival; default now). Reads only: nothing is stored or logged. A
    * read row answers here; a refusal is sent back; READY goes to `commit`. On a hosted kernel
    * (#158) it runs over the set as committed, beside the instance's step.
    */
-  async check(arrival: { request: RequestRecord } | { event: Record<string, unknown>; name: string }, time: Stamp = clockNow()): Promise<CheckResult> {
+  async check(arrival: { request: RequestRecord; base?: number } | { event: Record<string, unknown>; name: string }, time: Stamp = clockNow()): Promise<CheckResult> {
     return await this.call("check", { ...arrival, time }) as CheckResult;
   }
   /**
