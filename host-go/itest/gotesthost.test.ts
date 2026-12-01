@@ -62,18 +62,18 @@ test("SKEIN_TEST_HOSTS: go | node, comma-separated; unset: go", () => {
 });
 
 test("host.env from the options: first-cut's, libp2p, one-key; the options with no Go setting refused by name", () => {
-  const fc = hostEnvOf({ network: "regtest", genesis: { defaults: { walletNetwork: "regtest" } } }, 8123, false);
+  const fc = hostEnvOf({ network: "regtest", genesis: { defaults: { walletNetwork: "regtest" } } }, 8123);
   assert.deepEqual(fc, ["SKEIN_NETWORK=regtest", "SKEIN_IDLE_MS=0", "SKEIN_ROUTER_PORT=8123", "SKEIN_ROUTER_BIND=127.0.0.1", "SKEIN_TEST_CONTROL=on",
     "SKEIN_LIBP2P_LISTEN=/ip4/127.0.0.1/tcp/0,/ip4/127.0.0.1/tcp/0/ws", "SKEIN_LIBP2P_BOOTSTRAP=off", "SKEIN_LIBP2P_DHT=off", "SKEIN_LIBP2P_UPNP=off", "SKEIN_LIBP2P_MDNS=off"]);
-  assert.ok(hostEnvOf({ libp2p: "one-key", idleMs: 50 }, 1, true).includes("SKEIN_KEY_FILE=host.key"));
-  assert.ok(hostEnvOf({ idleMs: 50 }, 1, false).includes("SKEIN_IDLE_MS=50"));
-  assert.ok(hostEnvOf({ arc: { url: "http://127.0.0.1:9", token: "tk", events: "http://127.0.0.1:9/ev" }, headersUrl: "http://127.0.0.1:8" }, 1, false).join("\n").includes("SKEIN_ARC_URL=http://127.0.0.1:9\nSKEIN_ARC_TOKEN=tk\nSKEIN_ARC_EVENTS_URL=http://127.0.0.1:9/ev\nSKEIN_HEADERS_URL=http://127.0.0.1:8"));
-  assert.throws(() => hostEnvOf({ now: () => ({ ms: 0 }) as never }, 1, false), /not mapped: testHost option now/);
-  assert.throws(() => hostEnvOf({ rocks: true }, 1, false), /not mapped: testHost option rocks/);
-  assert.throws(() => hostEnvOf({ teranode: { bootstrap: [] } }, 1, false), /not mapped: testHost option teranode/);
-  assert.throws(() => hostEnvOf({ arcFetch: fetch }, 1, false), /not mapped: testHost option arcFetch/);
-  assert.throws(() => hostEnvOf({ genesis: { defaults: { fuelPerStep: "9" } } }, 1, false), /not mapped: testHost option genesis.defaults.fuelPerStep/);
-  assert.throws(() => hostEnvOf({ network: "main", genesis: { defaults: { walletNetwork: "regtest" } } }, 1, false), /one setting/);
+  assert.ok(hostEnvOf({ libp2p: "one-key", idleMs: 50 }, 1, "/h/host.key").includes("SKEIN_KEY_FILE=/h/host.key"));
+  assert.ok(hostEnvOf({ idleMs: 50 }, 1).includes("SKEIN_IDLE_MS=50"));
+  assert.ok(hostEnvOf({ arc: { url: "http://127.0.0.1:9", token: "tk", events: "http://127.0.0.1:9/ev" }, headersUrl: "http://127.0.0.1:8" }, 1).join("\n").includes("SKEIN_ARC_URL=http://127.0.0.1:9\nSKEIN_ARC_TOKEN=tk\nSKEIN_ARC_EVENTS_URL=http://127.0.0.1:9/ev\nSKEIN_HEADERS_URL=http://127.0.0.1:8"));
+  assert.throws(() => hostEnvOf({ now: () => ({ ms: 0 }) as never }, 1), /not mapped: testHost option now/);
+  assert.throws(() => hostEnvOf({ rocks: true }, 1), /not mapped: testHost option rocks/);
+  assert.throws(() => hostEnvOf({ teranode: { bootstrap: [] } }, 1), /not mapped: testHost option teranode/);
+  assert.throws(() => hostEnvOf({ arcFetch: fetch }, 1), /not mapped: testHost option arcFetch/);
+  assert.throws(() => hostEnvOf({ genesis: { defaults: { fuelPerStep: "9" } } }, 1), /not mapped: testHost option genesis.defaults.fuelPerStep/);
+  assert.throws(() => hostEnvOf({ network: "main", genesis: { defaults: { walletNetwork: "regtest" } } }, 1), /one setting/);
 });
 
 test("I.19 requests checked as the stub checks them", () => {
@@ -192,7 +192,7 @@ test("a libp2p host: router.p2p and router.sync over the p2p ops; a tap on p2p.f
   process.env.SKEIN_TEST_HOSTS = "go";
   const h = await testHost(t, { libp2p: "one-key" });
   assert.ok(existsSync(join(h.home, "host.key")) && !existsSync(join(h.home, "master.key")), "one-key: host.key");
-  assert.match(readFileSync(join(h.home, "host.env"), "utf8"), /SKEIN_KEY_FILE=host\.key/);
+  assert.ok(readFileSync(join(h.home, "host.env"), "utf8").includes(`SKEIN_KEY_FILE=${join(h.home, "host.key")}\n`));
   const key = PrivateKey.fromHex(readFileSync(join(h.home, "host.key"), "utf8").trim());
   assert.equal(h.keyOf("a").toHex(), Signer.oneKey(key).instanceKey("a").toHex(), "one-key: every instance's key the host's");
   type P = { handlesOn(h: string): string[]; peerId(h: string): string; addrs(h: string): string[]; connect(h: string, p: string, a: unknown[]): Promise<void>; fetch: (h: string, p: string, u: string, i?: { method?: string; headers?: HeadersInit; body?: Uint8Array }) => Promise<Response> };

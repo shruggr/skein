@@ -141,6 +141,19 @@ for (const kind of ["go", "node"] as const) {
   });
 }
 
+test("one-key (testHost {libp2p: \"one-key\"}): SKEIN_KEY_FILE in the home; keyOf is the key the Go host signs every instance with", { skip, timeout: 120_000 }, async (t) => {
+  resetHostOrder();
+  process.env.SKEIN_TEST_HOSTS = "go";
+  let h = await testHost(t, { libp2p: "one-key" });
+  await h.router.stop();
+  execFileSync(goHostBin(), ["add", "a", "--image", "default"], { env: { ...process.env, SKEIN_HOME: h.home }, encoding: "utf8" });
+  execFileSync(goHostBin(), ["add", "b", "--image", "default"], { env: { ...process.env, SKEIN_HOME: h.home }, encoding: "utf8" });
+  h = await testHost(t, { libp2p: "one-key", reuse: { home: h.home, keyOf: h.keyOf } });
+  const id = async (x: string) => ((await (await fetch(`${h.base}/@${x}/.well-known/skein`)).json()) as { identity: string }).identity;
+  assert.equal(await id("a"), h.keyOf("a").toPublicKey().toString());
+  assert.equal(await id("b"), await id("a"), "one key for every instance");
+});
+
 test("after the Go run: its process stopped, its home removed", { skip }, () => {
   assert.ok(goHome && !existsSync(goHome), "the home removed");
   assert.throws(() => process.kill(goPid, 0), /ESRCH/, "the process gone");

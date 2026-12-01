@@ -106,7 +106,7 @@ const UNMAPPED: Partial<Record<keyof Options, string>> = {
 };
 
 /** host.env's lines for a Go test host (Node's setting names, cli.ts / p2p.ts / g1.FromVars). */
-export function hostEnvOf(o: Options, port: number, oneKey: boolean): string[] {
+export function hostEnvOf(o: Options, port: number, oneKeyFile?: string): string[] {
   for (const k of Object.keys(UNMAPPED) as Array<keyof Options>) if (o[k] !== undefined && o[k] !== false) throw new Error(`not mapped: testHost option ${k} — ${UNMAPPED[k]}`);
   const lines: string[] = [];
   const d = o.genesis?.defaults ?? {};
@@ -115,7 +115,7 @@ export function hostEnvOf(o: Options, port: number, oneKey: boolean): string[] {
   const network = o.network ?? d.walletNetwork;
   if (network) lines.push(`SKEIN_NETWORK=${network}`);
   lines.push(`SKEIN_IDLE_MS=${o.idleMs ?? 0}`, `SKEIN_ROUTER_PORT=${port}`, "SKEIN_ROUTER_BIND=127.0.0.1", "SKEIN_TEST_CONTROL=on");
-  if (oneKey) lines.push("SKEIN_KEY_FILE=host.key");
+  if (oneKeyFile) lines.push(`SKEIN_KEY_FILE=${oneKeyFile}`); // absolute: the Go host reads it from its working directory
   // libp2p, loopback only as testhost.ts's router (LOOPBACK_LISTEN; no bootstrap, DHT, UPnP or mDNS).
   lines.push(`SKEIN_LIBP2P_LISTEN=${LOOPBACK_LISTEN.join(",")}`, "SKEIN_LIBP2P_BOOTSTRAP=off", "SKEIN_LIBP2P_DHT=off", "SKEIN_LIBP2P_UPNP=off", "SKEIN_LIBP2P_MDNS=off");
   if (o.arc) {
@@ -169,7 +169,7 @@ async function goHost(t: T, o: Options): Promise<TestHost> {
   const ownerKey = o.ownerKey ?? PrivateKey.fromRandom();
   const owner = ephemeralWallet(ownerKey), ownerId = ownerKey.toPublicKey().toString();
   const port = await freePort();
-  await fs.writeFile(join(home, "host.env"), hostEnvOf(o, port, oneKey).join("\n") + "\n");
+  await fs.writeFile(join(home, "host.env"), hostEnvOf(o, port, oneKey ? oneKeyFile : undefined).join("\n") + "\n");
   const lines: string[] = [];
   const router = new GoRouter(bin, home, port, lines, !!o.libp2p);
   let set = live.get(home);
