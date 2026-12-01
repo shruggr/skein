@@ -1,17 +1,25 @@
-// The first cut's bar (skein next, the H2 brief): an instance born from an image on this host with the
-// rebuilt chain app and overlay installed at birth (build C's skein-chain and skein-overlay `next`
-// worktrees: SKEIN_CHAIN_DIR / SKEIN_OVERLAY_DIR, default ../wt-skein-chain-next, ../wt-skein-overlay-next),
-// on regtest with the host's one header intake:
-//   - a BEEF taken in through the public submit row (/overlay/submit: chain.beef, overlay.admits; recheck
-//     chain.unspent) → BRC-22's STEAK; the chain app's chain/tx fact makes the host remember the holder;
-//     the overlay's admitted fact carries `topics`;
-//   - a second BEEF spending the same output: checks pass, refused at COMMIT ("already spent"), nothing written;
+// The first cut's bar (skein next, the H2 brief), on the chain stage (plan-chain-stage.md revision 3,
+// PK-HOST; chain-stage-settled-2026-11-30.md): an instance born from an image on this host with the
+// rebuilt chain app and overlay installed at birth (skein-chain and skein-overlay `next` worktrees:
+// SKEIN_CHAIN_DIR / SKEIN_OVERLAY_DIR, default ../wt-skein-chain-next, ../wt-skein-overlay-next), on regtest
+// with the host's one header intake:
+//   - a BEEF taken in through the public submit row (/overlay/submit: checks chain.beef, overlay.admits; no
+//     recheck — the chain stage's confirm is the kernel's) → BRC-22's STEAK; the entry carries the chain
+//     stage's result (door.chain) and the overlay's door verdict (door.blocks); the chain app's record step
+//     ran for the entry; its chain/tx fact makes the host remember the holder; the overlay's admitted fact
+//     carries `topics`;
+//   - a second BEEF spending the same output: checks pass, refused at COMMIT by the chain app's confirm
+//     (409 ERR_SPENT), nothing written (no entry, chain/state unchanged, no chain/tx/<t2>);
 //   - a sync delivery (the host's own: /overlay/sync, plain BEEF) taken in; the sync row not offered over HTTP;
+//     a parent+child BEEF both new: both judged and admitted in the one step; the same BEEF again changes
+//     nothing (no fact, chain/state and overlay/state unchanged);
 //   - a merkle proof as the event chain/proof (checked by chain.proof): taken; an EARLY one (its header not
 //     held yet) refused 425, kept, and offered again by the host when the header arrives;
 //   - a rejected status from the host's status service (its own key, role chain.status) → outcome rejected.
 // The second test: the undecided flow (SPEC 7) over the demo topic tm_chain_demo (a root: its first output
 // tm_demo's marker; a non-root spending nothing admitted, with a source unreadable here: MissingParents).
+// Replay of an instance's log is not exercised here: the host harness exposes none (the kernel's runtime_test
+// replays a chain-stage log; `skein-kernel replay` is run by hand).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -23,7 +31,13 @@ import * as dagCbor from "@ipld/dag-cbor";
 import { txCid } from "./feeds.ts";
 import { REGTEST_GENESIS } from "./fake-teranode.ts";
 import { DoorAnswered } from "./door-answer.ts";
-import { imageTree, testHost, until } from "./testhost.ts";
+import { imageTree, testHost, until, bodyOf } from "./testhost.ts";
+import { openStoreFile } from "./stores.ts";
+import { chainHolds } from "./sync.ts";
+import { storeSpec } from "../runtime/index-store.ts";
+import { headTree } from "../runtime/heads.ts";
+import type { Store } from "../runtime/store.ts";
+import type { CID } from "multiformats/cid";
 
 const AGENT_ENV = resolve(import.meta.dirname, "../../..");
 const CHAIN_DIR = process.env.SKEIN_CHAIN_DIR ?? join(AGENT_ENV, "wt-skein-chain-next");
@@ -71,6 +85,42 @@ test("the first cut: an instance with the chain app and the overlay, born from a
   const k = (await h.router.hydrate("ov")).kernel;
   const rows = (await k.routes()).rows as Array<Record<string, unknown>>;
   assert.ok(rows.some((r) => r.path === "/overlay/submit") && rows.some((r) => r.name === "chain/proof") && rows.some((r) => r.path === "/chain/rejected"), "the apps' rows installed at birth");
+  // The overlay's BEEF rows: the chain app's check first, no recheck (settled point 6: the double-spend guard is
+  // the chain stage's own confirm, not a row's recheck; plan B5, build-O3 O3-1).
+  const rowAt = (path: string) => rows.find((r) => r.path === path)!;
+  assert.deepEqual(rowAt("/overlay/submit").checks, ["chain.beef", "overlay.overlay.admits"]);
+  assert.deepEqual(rowAt("/overlay/sync").checks, ["chain.beef"]);
+  for (const path of ["/overlay/submit", "/overlay/sync"]) assert.equal(rowAt(path).recheck, undefined, `${path}: no recheck`);
+
+  // The ov store, read: a head's tree, whether the chain app holds a transaction, the log's tip entry, the
+  // chain app's record steps opened for an entry (plan section I.6: args {fn: "record", envelopes}, input the entry).
+  const withStore = async <T>(f: (st: ReturnType<typeof openStoreFile>) => Promise<T>): Promise<T> => {
+    const st = openStoreFile(storeSpec(h.db.get("ov")!), { readOnly: true });
+    try { return await f(st); } finally { await st.close(); }
+  };
+  const headNow = (name: string) => withStore(async (st) => (await headTree(st as unknown as Store, name))?.toString());
+  const holds = (txid: string) => withStore((st) => chainHolds(st as unknown as Store, txid));
+  type Door = { row: Record<string, unknown>; checks: string[]; blocks?: CID[]; chain?: Array<Record<string, unknown>> };
+  const tipEntry = async () => { const cid = (await k.store.log.tip())!; return { cid, e: await k.store.get(cid) as unknown as { n: number; door: Door } }; };
+  const recordSteps = (entry: CID) => withStore(async (st) => {
+    const out: string[] = [];
+    for await (const th of st.edges.query({ kind: "thread" })) {
+      const o = await st.get(th) as unknown as { args?: { fn?: unknown; envelopes?: unknown }; input?: CID };
+      if (o.args?.fn !== "record" || !o.input || !o.input.equals(entry)) continue;
+      out.push(String((await st.get(await st.chains.tip(th)) as unknown as { state?: string }).state));
+    }
+    return out;
+  });
+  /** The dag-cbor blocks among `cids` that are the overlay's door verdict ({kind: "submit", txid}). */
+  const verdictsIn = async (cids: CID[] = []) => {
+    const out: string[] = [];
+    for (const c of cids) {
+      if (c.code !== 0x71) continue;
+      const v = await k.store.get(c).catch(() => undefined) as { kind?: string; txid?: unknown } | undefined;
+      if (v?.kind === "submit") out.push(String(v.txid));
+    }
+    return out;
+  };
 
   /** A tm_demo token spending F's output `vout`. */
   const token = async (vout: number, n: number) => {
@@ -90,17 +140,42 @@ test("the first cut: an instance with the chain app and the overlay, born from a
   assert.equal(r1.status, 200, steak);
   assert.deepEqual(JSON.parse(steak).tm_demo?.outputsToAdmit, [0], `BRC-22's STEAK: ${steak}`);
   assert.equal(await h.entries("ov"), n0 + 1, "one entry");
+  // The entry (plan I.3, build-O3 "what the host test must expect"): the row as matched has no recheck; door.chain
+  // holds the chain stage's one envelope (chain.beef's), its pointer record among door.blocks; door.blocks also
+  // lists the overlay's door verdict for t1; the chain app's record step ran for the entry and finished (I.6).
+  const { cid: e1, e: entry1 } = await tipEntry();
+  assert.equal(entry1.n, n0, "the tip is the submission's entry");
+  assert.equal(entry1.door.row.path, "/overlay/submit");
+  assert.equal(entry1.door.row.recheck, undefined, "the matched row has no recheck");
+  assert.equal(entry1.door.chain?.length, 1, `door.chain: one envelope (${JSON.stringify(entry1.door.chain)})`);
+  const env1 = entry1.door.chain![0]!;
+  assert.ok((entry1.door.blocks ?? []).some((c) => c.equals(env1.beef as CID)), "the envelope's pointer record is among door.blocks");
+  assert.deepEqual(await verdictsIn(entry1.door.blocks), [t1.id("hex")], "the overlay's door verdict for t1 in door.blocks");
+  assert.deepEqual(await recordSteps(e1), ["finished"], "the chain app's record step for the entry, finished");
+  assert.equal(await holds(t1.id("hex")), true, "t1 in chain/state");
   await h.router.settled();
   assert.deepEqual(h.router.holdersOf(t1.id("hex")), ["ov"], "the host remembers the holder from the chain app's chain/tx fact");
   const fact = (await h.router.events.read("ov", { name: `overlay/topic/tx/${t1.id("hex")}` })).at(-1);
   assert.ok(fact && /"admitted"/.test(fact.data) && /"tm_demo"/.test(fact.data), `the overlay's admitted fact with its topics: ${fact?.data}`);
 
-  // 2. A second BEEF spending the same output: past the checks, refused at COMMIT, nothing written.
+  // 2. A second BEEF spending the same output: past the checks, refused at COMMIT by the chain app's confirm
+  //    (settled point 2, plan I.5: 409 ERR_SPENT naming the held spender), nothing written — no entry,
+  //    chain/state unchanged, t2 not held, no chain/tx/<t2> fact.
   const t2 = await token(0, 2);
+  const chainBefore = await headNow("chain/state");
+  assert.ok(chainBefore, "chain/state exists");
+  const tipBefore = (await k.store.log.tip())!.toString();
   const r2 = await submit(t2);
-  assert.equal(r2.status, 409, await r2.clone().text());
-  assert.equal(((await r2.json()) as { code: string }).code, "ERR_SPENT");
-  assert.equal(await h.entries("ov"), n0 + 1, "nothing written");
+  const r2text = await r2.text();
+  assert.equal(r2.status, 409, r2text);
+  const refusal = JSON.parse(r2text) as { code: string; description: string };
+  assert.equal(refusal.code, "ERR_SPENT");
+  assert.ok(refusal.description.includes(t1.id("hex")), `confirm names the held spender t1: ${refusal.description}`);
+  assert.equal(await h.entries("ov"), n0 + 1, "nothing written: no entry");
+  assert.equal((await k.store.log.tip())!.toString(), tipBefore, "the log's tip unchanged");
+  assert.equal(await headNow("chain/state"), chainBefore, "chain/state unchanged");
+  assert.equal(await holds(t2.id("hex")), false, "t2 not held");
+  assert.equal((await h.router.events.read("ov", { name: `chain/tx/${t2.id("hex")}` })).length, 0, "no chain/tx/<t2>");
 
   // 3. A sync delivery: the host's own (plain BEEF to /overlay/sync); the sync row not offered over HTTP.
   const t3 = await token(1, 3);
@@ -109,6 +184,49 @@ test("the first cut: an instance with the chain app and the overlay, born from a
   const viaHttp = await fetch(`${h.base}/@ov/overlay/sync`, { method: "POST", body: Buffer.from(t3.toBEEF()) });
   assert.equal(viaHttp.status, 404, "the sync row is the host's: not offered over HTTP");
   assert.equal(await h.entries("ov"), n0 + 2);
+
+  // 3b. A parent+child BEEF, both new (P spends F:3, C spends P:0; F mined, carried with its BUMP), to the sync row
+  //     (settled "The sync route — FINAL", plan B10/B11, build-O3): the chain stage records both before the
+  //     handler; the handler judges what the overlay's own record says it has not judged — both — and admits both
+  //     in its one step; the answer is the subject's (C) verdict. The same BEEF again: logged (a valid
+  //     content-proven arrival), nothing judged — no fact, chain/state and overlay/state unchanged — the answer
+  //     still `admitted`. (Router.messageLocal hands in the same unsigned record submitBeef builds, and gives the answer.)
+  const P = await token(3, 5);
+  const C = new Transaction();
+  C.addInput({ sourceTransaction: P, sourceOutputIndex: 0, unlockingScriptTemplate: new P2PKH().unlock(alice), sequence: 0xffffffff });
+  C.addOutput({ lockingScript: Script.fromBinary([0x07, ...Buffer.from("tm_demo"), 0x75, ...lock().toBinary()]), satoshis: 8_000 });
+  await C.sign();
+  const pcBeef = Uint8Array.from(C.toBEEF());
+  const syncRecord = (beef: Uint8Array) => ({ kind: "request" as const, payload: { method: "POST", path: "/overlay/sync", query: "", headers: { "content-type": "application/octet-stream" }, body: beef } });
+  const txFacts = async (tx: Transaction) => (await h.router.events.read("ov", { name: `overlay/topic/tx/${tx.id("hex")}` })).map((d) => ({ id: d.id, verdict: (JSON.parse(d.data) as { verdict?: string }).verdict }));
+  const placeThread = (id: string) => id.split(".")[2];
+  const e3 = await h.entries("ov");
+  const pc = await h.router.messageLocal("ov", syncRecord(pcBeef));
+  await h.router.settled();
+  assert.deepEqual(bodyOf(pc.answer), { txid: C.id("hex"), verdict: "admitted" }, "the sync answer: the subject admitted");
+  assert.equal(await h.entries("ov"), e3 + 1, "one entry");
+  const { e: entryPC } = await tipEntry();
+  assert.equal(entryPC.door.row.path, "/overlay/sync");
+  assert.equal(entryPC.door.chain?.length, 1, "door.chain: the chain stage's one envelope");
+  assert.deepEqual(await recordSteps(pc.entry), ["finished"], "the chain app's record step for the entry, finished");
+  assert.equal(await holds(P.id("hex")), true, "P in chain/state");
+  assert.equal(await holds(C.id("hex")), true, "C in chain/state");
+  const pFacts = await txFacts(P), cFacts = await txFacts(C);
+  assert.deepEqual(pFacts.map((f) => f.verdict), ["admitted"], "the parent judged and admitted");
+  assert.deepEqual(cFacts.map((f) => f.verdict), ["admitted"], "the child judged and admitted");
+  assert.equal(placeThread(pFacts[0]!.id), placeThread(cFacts[0]!.id), "both admitted in the one step");
+  const pOut = (await h.router.events.read("ov", { name: `overlay/topic/output/${P.id("hex")}.0` })).at(-1);
+  const pOutState = pOut && JSON.parse(pOut.data) as { state?: string; spentBy?: string };
+  assert.ok(pOutState?.state === "spent" && pOutState.spentBy === C.id("hex"), `P:0 spent by C: ${pOut?.data}`);
+  const chainPC = await headNow("chain/state"), overlayPC = await headNow("overlay/state");
+  const again = await h.router.messageLocal("ov", syncRecord(pcBeef));
+  await h.router.settled();
+  assert.deepEqual(bodyOf(again.answer), { txid: C.id("hex"), verdict: "admitted" }, "the repeat's answer: still admitted");
+  assert.equal(await h.entries("ov"), e3 + 2, "the repeat is logged");
+  assert.deepEqual((await txFacts(P)).map((f) => f.verdict), ["admitted"], "no new fact for P");
+  assert.deepEqual((await txFacts(C)).map((f) => f.verdict), ["admitted"], "no new fact for C");
+  assert.equal(await headNow("chain/state"), chainPC, "chain/state unchanged by the repeat");
+  assert.equal(await headNow("overlay/state"), overlayPC, "overlay/state unchanged by the repeat");
 
   // 4. Proofs: t1 mined at height 2 (its header first) — taken; t3 mined at 3, its proof offered before the
   //    header — refused early (425), kept, offered again when the header arrives.
