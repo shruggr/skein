@@ -1128,11 +1128,11 @@ test "skein next (K3): only the chain app fills the slot — a foreign check's p
     try testing.expect(Value.cidOf((try bodyOf(a, f.answer)).get("state")) == null);
 }
 
-test "skein next (K3): the chain app's confirm at COMMIT refuses — exactly its refusal, nothing written" {
+test "skein next (K3): the chain app's recheck at COMMIT refuses — exactly its refusal, nothing written" {
     const w = try stageWorld();
     defer w.deinit();
     const a = w.a();
-    // The same BEEF checked twice before either commits: both READY; the second's confirm refuses.
+    // The same BEEF checked twice before either commits: both READY; the second's recheck refuses.
     const c1 = try w.check(try plain(a, "/door1", "BEEF-dup"));
     const c2 = try w.check(try plain(a, "/door2", try beefsBody(a, &.{"BEEF-dup"})));
     try testing.expect(c1 == .ready and c2 == .ready);

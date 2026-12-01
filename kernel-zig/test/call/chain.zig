@@ -10,7 +10,7 @@
 //!             event: {reject: {status: 400, code: "ERR_BEEF", reason}}
 //!   validate  door 2 (I.4), called by another app's check with dag-cbor {beef: bytes} → {pass:
 //!             {envelope, blocks: [<pointer>]}} | the same refusal
-//!   confirm   COMMIT (I.5), arg {envelopes}: 409 ERR_SPENT when an envelope's pointer is recorded
+//!   recheck   COMMIT (I.5), arg {envelopes}: 409 ERR_SPENT when an envelope's pointer is recorded
 //!             in chain/state already (the switch: the same BEEF committed twice), else {pass: {}}
 //! As a step (input kind "step"), by `args.fn`:
 //!   record    (I.6) each of `args.envelopes` in order: its pointer read; one whose bytes start
@@ -107,7 +107,7 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
         pass.put("envelope", p.envelope) catch c.fail("oom");
         pass.put("blocks", .{ .array = a.dupe(Value, &.{cbor.cidv(p.cid)}) catch c.fail("oom") }) catch c.fail("oom");
         c.write(a, c.wrap(a, "pass", pass.value()));
-    } else if (std.mem.eql(u8, func, "confirm")) {
+    } else if (std.mem.eql(u8, func, "recheck")) {
         const envs = arg.get("envelopes") orelse c.fail("no envelopes");
         const list = recorded(a);
         for (envs.array) |e| {

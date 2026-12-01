@@ -21,7 +21,7 @@
 // the one way a BEEF enters. What its program answers inside a row's checks (`{pass: {envelope,
 // blocks?}}`, from the check itself or a call nested in it) the kernel keeps for the arrival alone —
 // READY `chain`, the entry's `door.chain` — never from what another app reports. At COMMIT, before
-// the row's recheck, the kernel calls `chain.confirm` with that list at the tip; processing the
+// the row's recheck, the kernel calls `chain.recheck` with that list at the tip; processing the
 // entry starts with a `chain.record` step over it, before the handler. A record that does not finish
 // stops the instance at that entry. The kernel knows the chain app's place, not what a BEEF is.
 //
@@ -94,11 +94,11 @@ const MAX_CALL_DEPTH = 8;
 
 /// The chain stage (plan-chain-stage.md section I): the app installed under this name (its record
 /// at `chain/app`); no such app, no stage. Its program's answers in a check are captured (I.2); the
-/// kernel calls its `confirm` at COMMIT (I.5) and steps its `record` before the handler (I.6).
+/// kernel calls its `recheck` at COMMIT (I.5) and steps its `record` before the handler (I.6).
 pub const STAGE_APP = "chain";
-pub const STAGE_CONFIRM = "chain.confirm";
+pub const STAGE_RECHECK = "chain.recheck";
 pub const STAGE_RECORD = "chain.record";
-/// The stage could not confirm (COMMIT) or record (the entry): 500.
+/// The stage could not recheck (COMMIT) or record (the entry): 500.
 pub const ERR_CHAIN_STAGE = "ERR_CHAIN_STAGE";
 /// The instance is stopped at an entry whose record did not finish: COMMIT refuses 503.
 pub const ERR_HALTED = "ERR_HALTED";
@@ -849,7 +849,7 @@ pub const Runtime = struct {
             try blocks.append(cbor.cidv(c));
         };
         var fuel: u64 = @intCast(std.math.clamp(Value.intOf(ready.get("fuel")) orelse 0, 0, std.math.maxInt(u64)));
-        // I.3, I.5: the chain stage's list CHECK kept; the chain app's confirm at the tip, before the
+        // I.3, I.5: the chain stage's list CHECK kept; the chain app's recheck at the tip, before the
         // row's own recheck — its refusal exactly as it gave it, nothing written.
         const stage: []const Value = if (ready.get("chain")) |c| blk: {
             if (c == .null) break :blk &.{};
@@ -858,12 +858,12 @@ pub const Runtime = struct {
             break :blk c.array;
         } else &.{};
         if (stage.len > 0) {
-            const no = try rt.confirmStage(a, g, stage, rc, at, &pending, &fuel);
+            const no = try rt.recheckStage(a, g, stage, rc, at, &pending, &fuel);
             if (no) |r| {
                 var x = r;
                 x.fuel = fuel;
                 x.principal = principal;
-                rt.say("commit: {s} refused by the chain stage's confirm: {s}", .{ row.key, x.reason });
+                rt.say("commit: {s} refused by the chain stage's recheck: {s}", .{ row.key, x.reason });
                 return .{ .refused = x };
             }
         }
@@ -918,24 +918,24 @@ pub const Runtime = struct {
         return .{ .committed = .{ .entry = entry, .thread = t, .state = r.state, .answer = r.answer } };
     }
 
-    /// I.5: the chain app's `confirm` over the arrival's envelopes, at the tip — a call in the check
+    /// I.5: the chain app's `recheck` over the arrival's envelopes, at the tip — a call in the check
     /// profile (seed: the arrival record's CID, clock: the arrival time, READY's blocks visible, its
-    /// own call fuel), input fn "confirm", arg dag-cbor {envelopes}. Null: confirmed; else the
+    /// own call fuel), input fn "recheck", arg dag-cbor {envelopes}. Null: passed; else the
     /// refusal — the chain app's own {status, code, reason}, or 500 ERR_CHAIN_STAGE when it does not
     /// resolve, fails, or answers neither.
-    fn confirmStage(rt: *Runtime, a: std.mem.Allocator, g: Value, stage: []const Value, rc: []const u8, at: i64, pending: *const std.StringHashMap([]const u8), fuel: *u64) !?Refusal {
-        const f = (try resolveFn(a, rt.store, STAGE_CONFIRM)) orelse return refusal(500, ERR_CHAIN_STAGE, "the chain stage: chain.confirm does not resolve (no app chain, or no such function)");
+    fn recheckStage(rt: *Runtime, a: std.mem.Allocator, g: Value, stage: []const Value, rc: []const u8, at: i64, pending: *const std.StringHashMap([]const u8), fuel: *u64) !?Refusal {
+        const f = (try resolveFn(a, rt.store, STAGE_RECHECK)) orelse return refusal(500, ERR_CHAIN_STAGE, "the chain stage: chain.recheck does not resolve (no app chain, or no such function)");
         var arg = cbor.MapBuilder.init(a);
         try arg.put("envelopes", .{ .array = stage });
         const res = try rt.callIn(a, rt.store, g, f.program, f.func, try cbor.encode(a, arg.value()), null, at, .{ .seed = rc, .pending = pending });
         fuel.* += res.result.fuel;
-        if (!res.result.ok) return refusal(500, ERR_CHAIN_STAGE, try std.fmt.allocPrint(a, "the chain stage: chain.confirm failed: {s}", .{res.result.err}));
-        const out = cbor.decode(a, res.result.result) catch return refusal(500, ERR_CHAIN_STAGE, "the chain stage: chain.confirm answered no dag-cbor");
+        if (!res.result.ok) return refusal(500, ERR_CHAIN_STAGE, try std.fmt.allocPrint(a, "the chain stage: chain.recheck failed: {s}", .{res.result.err}));
+        const out = cbor.decode(a, res.result.result) catch return refusal(500, ERR_CHAIN_STAGE, "the chain stage: chain.recheck answered no dag-cbor");
         if (out == .map) {
             if (out.get("reject")) |x| return .{ .status = Value.intOf(x.get("status")) orelse 400, .code = Value.str(x.get("code")), .reason = Value.str(x.get("reason")) orelse "refused" };
             if (out.get("pass") != null) return null;
         }
-        return refusal(500, ERR_CHAIN_STAGE, "the chain stage: chain.confirm answered neither reject nor pass");
+        return refusal(500, ERR_CHAIN_STAGE, "the chain stage: chain.recheck answered neither reject nor pass");
     }
 
     /// #163: `e` as the next entry of the log as it stands — {kind: "log", prev: <the tip>, n: <the
@@ -2447,7 +2447,7 @@ pub const Runtime = struct {
         seed: ?[]const u8 = null,
         pending: ?*const std.StringHashMap([]const u8) = null,
         read: bool = false,
-        /// A row check's call at CHECK (not a recheck, not COMMIT's confirm): the chain program's
+        /// A row check's call at CHECK (not a row's recheck, not the chain stage's recheck): the chain program's
         /// answers in it, at any depth, are captured for the chain stage (I.2).
         capture: bool = false,
     };

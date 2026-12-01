@@ -3,7 +3,7 @@
 // matches the row, gates it and runs the row's checks (scheduler.zig). The BEEF check is not the
 // kernel's: it is the chain app's (`chain.beef`, or its `validate` called by another app's check).
 // The kernel knows only the chain app's place — the app named `chain`, its program, three calls
-// (what its program answers in a check is captured, `confirm` at COMMIT, `record` before the
+// (what its program answers in a check is captured, `recheck` at COMMIT, `record` before the
 // handler) and an opaque list of its envelopes (scheduler.zig, the chain stage); it keeps no BEEF
 // code and names no `chain/state`.
 const std = @import("std");
