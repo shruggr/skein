@@ -584,6 +584,40 @@ func (mp *merklePath) extract(txids []string) (*merklePath, error) {
 	return compound, nil
 }
 
+// cut: sync.ts cutPath — t's own path cut from a block's BUMP: extract([t]), save for the one shape
+// @bsv/sdk 2.8.6's extract cannot cut — a level-0-only BUMP and t the last leaf of an odd level 0
+// (a block of 3, 5, 7 … transactions), whose sibling is BRC-74's duplicate of itself, which a
+// level-0-only BUMP may leave out and extract does not write in ("Missing hash for index N at height
+// 0"). There the duplicate marker is written into level 0 first; every other shape is extract's own.
+func (mp *merklePath) cut(t any) (*merklePath, error) {
+	txid, ok := t.(string)
+	if !ok {
+		// extract([t]) for a t that is no string: the original root, then no leaf's hash is t.
+		if _, err := mp.computeRoot("", false); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("Transaction ID %s not found in the Merkle Path", jsString(t))
+	}
+	level0 := mp.Path[0]
+	last := mp.maxOffset()
+	var leaf *mpLeaf
+	for i := range level0 {
+		if level0[i].Hash != "" && level0[i].Hash == txid {
+			leaf = &level0[i]
+			break
+		}
+	}
+	if len(mp.Path) == 1 && len(level0) > 1 && leaf != nil && leaf.Offset == last && last%2 == 0 {
+		withDup := append(append([]mpLeaf{}, level0...), mpLeaf{Offset: last + 1, Dup: true})
+		p, err := newMerklePath(mp.BlockHeight, [][]mpLeaf{withDup})
+		if err != nil {
+			return nil, err
+		}
+		return p.extract([]string{txid})
+	}
+	return mp.extract([]string{txid})
+}
+
 // trim: MerklePath.trim.
 func (mp *merklePath) trim() error {
 	pushIfNew := func(v uint64, a []uint64) []uint64 {

@@ -161,18 +161,25 @@ func (s *Sync) catchUp(handle, app, topic, peer string, tip *tipRef) (bool, erro
 					return false, err
 				}
 				if held {
+					var path []byte
 					if mp == nil {
 						bump, _ := prop(b, "bump").(string)
-						if mp, err = bumpFromHex(bump); err != nil {
-							return false, err
+						mp, err = bumpFromHex(bump)
+					}
+					if err == nil {
+						var c *merklePath
+						if c, err = mp.cut(t); err == nil {
+							path = c.toBinary()
 						}
 					}
-					txid, _ := t.(string)
-					cut, err := mp.extract([]string{txid})
 					if err != nil {
-						return false, err
+						// The block checked: a path we fail to cut is not the peer lying. This one
+						// skipped; the rest go on.
+						s.say(handle, fmt.Sprintf("%s: %s's path at %s not cut (%s): skipped", topic, jsString(t), jsString(prop(b, "height")), err))
+						continue
 					}
-					if err := s.o.Proof(handle, txid, cut.toBinary()); err != nil {
+					txid, _ := t.(string)
+					if err := s.o.Proof(handle, txid, path); err != nil {
 						s.say(handle, fmt.Sprintf("%s: %s's proof at %s: %s", topic, txid, jsString(prop(b, "height")), err))
 					}
 					continue
