@@ -1,0 +1,11 @@
+{
+  "install": [],
+  "routes": [
+    {
+      "kind": "request",
+      "path": "/x",
+      "role": "user",
+      "handler": "other.main.handle"
+    }
+  ]
+}

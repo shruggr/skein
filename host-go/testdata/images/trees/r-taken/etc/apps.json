@@ -1,0 +1,13 @@
+{
+  "install": [
+    "../../../../../programs/test/next-app"
+  ],
+  "routes": [
+    {
+      "kind": "request",
+      "path": "/next/user",
+      "role": "user",
+      "handler": "next.main.handle"
+    }
+  ]
+}

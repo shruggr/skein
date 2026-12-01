@@ -1,0 +1,8 @@
+{
+  "install": [
+    {
+      "url": "http://skein-tarball.test/gone.tgz",
+      "hash": "1111111111111111111111111111111111111111"
+    }
+  ]
+}
