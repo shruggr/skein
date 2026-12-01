@@ -44,8 +44,16 @@
 //                   per (handle, txid) while in flight, whatever path names
 //                   it), block by block in height order, no wait for it to land
 //                   (the 10-31 decision). A peer whose
-//                   list fails the check is dropped for the rest of the host's
-//                   run.
+//                   list fails the check (a BLOCK that fails against our
+//                   headers) is dropped for the rest of the host's run. A
+//                   path we fail to cut from a block that checked is not the
+//                   peer lying: that one transaction is skipped with a line
+//                   (its proof comes by the broadcaster's route or a later
+//                   beat) and the rest of the block and the blocks after it
+//                   go on. A level-0-only BUMP (every leaf of the block at
+//                   level 0, BRC-74 allows it) leaves out the duplicate of
+//                   an odd block's last leaf, which `MerklePath.extract`
+//                   (@bsv/sdk 2.8.6) needs: `cutPath` writes it in first.
 //   the tail        the reconcile's second half: when the mined side is equal
 //                   (its tip anchor is ours at its height, or neither has one)
 //                   and its `tailDigest` is not ours (our own beacon's body),
@@ -418,8 +426,16 @@ export class OverlaySync {
         for (const txid of b.txids.filter((t) => !ours.has(t))) {
           if (this.stopped) return whole;
           if (await this.o.holdsTx(handle, txid)) {
-            mp ??= MerklePath.fromHex(b.bump);
-            await this.o.proof(handle, txid, Uint8Array.from(mp.extract([txid]).toBinary()))
+            let path: Uint8Array;
+            try {
+              mp ??= MerklePath.fromHex(b.bump);
+              path = Uint8Array.from(cutPath(mp, txid).toBinary());
+            } catch (e) {
+              // The block checked: a path we fail to cut is not the peer lying. This one skipped; the rest go on.
+              this.say(handle, `${topic}: ${txid}'s path at ${b.height} not cut (${(e as Error).message}): skipped`);
+              continue;
+            }
+            await this.o.proof(handle, txid, path)
               .catch((e) => this.say(handle, `${topic}: ${txid}'s proof at ${b.height}: ${(e as Error).message}`));
           } else await this.announce(handle, app, topic, txid, r.peer);
         }
@@ -496,6 +512,25 @@ export class OverlaySync {
     this.say(handle, `${topic}: ${txid} from ${peer}: ${r.verdict}${r.reason ? ` (${r.reason})` : ""}`);
     return false;
   }
+}
+
+/**
+ * `txid`'s own path cut from a block's BUMP `mp`: `mp.extract([txid])` (@bsv/sdk 2.8.6), save for the
+ * one shape it cannot cut — a level-0-only BUMP (every leaf at level 0) and `txid` the last leaf of an
+ * odd level 0 (block of 3, 5, 7 … transactions): there its sibling is the leaf itself (BRC-74's
+ * duplicate), which a level-0-only BUMP may leave out and extract does not write in, so the cut
+ * path (more than one level) has no sibling at height 0 ("Missing hash for index N at height 0").
+ * The duplicate marker is written into level 0 first; every other shape is extract's own (the bytes
+ * unchanged). A multi-level BUMP carries its duplicates (BRC-74; @bsv/sdk refuses one without them).
+ */
+export function cutPath(mp: MerklePath, txid: string): MerklePath {
+  const level0 = mp.path[0]!;
+  const last = level0.reduce((m, l) => Math.max(m, l.offset), 0);
+  const leaf = level0.find((l) => l.hash === txid);
+  if (mp.path.length === 1 && level0.length > 1 && leaf?.offset === last && last % 2 === 0) {
+    return new MerklePath(mp.blockHeight, [[...level0, { offset: last + 1, duplicate: true }]]).extract([txid]);
+  }
+  return mp.extract([txid]);
 }
 
 // ---------------------------------------------------------------- reads of an instance's chain state (moved from image-chain.ts, skein next)
