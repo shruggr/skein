@@ -150,7 +150,7 @@ function engineSync(ov: FakeOverlay, frame: Uint8Array): Uint8Array {
 }
 
 /** Instances by handle, each with its overlay and its OverlaySync; requests answered by the other's fake engine. */
-function world(overlays: Record<string, FakeOverlay>, o: { lie?: string } = {}) {
+function world(overlays: Record<string, FakeOverlay>, o: { lie?: string; refuse?: (txid: string) => (InboundAnswer & { code?: string }) | undefined } = {}) {
   const syncs: Record<string, OverlaySync> = {};
   /** Every request frame, by asker: `${to} ${kind}`. */
   const asked: Record<string, string[]> = {};
@@ -165,11 +165,13 @@ function world(overlays: Record<string, FakeOverlay>, o: { lie?: string } = {}) 
       local: async (_h, _app, fn, q) => ov.read(`/${fn}`, q),
       holdsTx: async (_h, t) => ov.holdsTx(t),
       proof: async (_h, t, path) => ov.proven(t, path),
-      submit: async (_h, app, beef, topic): Promise<InboundAnswer> => {
+      submit: async (_h, app, beef, topic): Promise<InboundAnswer & { code?: string }> => {
         assert.equal(topic, "tm_t", "the one topic it was fetched for (D4)");
         assert.equal(app, "overlay", "the topic's overlay, from its beats (D10)");
         const txid = Buffer.from(beef).toString("utf8");
         ov.delivered.push({ peer: servedBy[h]?.[txid] ?? "", txid });
+        const refused = o.refuse?.(txid);
+        if (refused) return refused;
         const height = Number(Object.keys(BLOCKS).find((k) => BLOCKS[Number(k)]!.includes(txid)) ?? 0);
         if (height) ov.have.push({ height, txid }); else if (!ov.tail.includes(txid)) ov.tail.push(txid);
         return { verdict: "accept" };
@@ -286,6 +288,28 @@ test("sync: announce, then fetch — an admit fetches from the announcer unless 
   w2.syncs.d!.admit("d", "overlay", "tm_t", txidOf("own"), peer("d"));
   await w2.syncs.d!.idle();
   assert.deepEqual(w2.asked.d, ["c tx", "b tx"]);
+});
+
+test("sync (F1): a delivery the overlay refuses as judged already (409 ERR_JUDGED, nothing written) is taken — the entry dropped, no other peer asked; another refusal moves to the next peer", async () => {
+  const body = { b: new FakeOverlay([]), c: new FakeOverlay([]) };
+  body.b.holdsW = true;
+  body.c.holdsW = true;
+  // Judged already: b's delivery refused ERR_JUDGED — taken; c never asked; a later admit from c asks nobody new.
+  const a = new FakeOverlay([]);
+  const w = world({ a, ...body }, { refuse: () => ({ verdict: "reject", code: "ERR_JUDGED", reason: "Judged: …" }) });
+  w.syncs.a!.admit("a", "overlay", "tm_t", W, peer("b"));
+  w.syncs.a!.admit("a", "overlay", "tm_t", W, peer("c"));
+  await w.syncs.a!.idle();
+  assert.deepEqual(w.asked.a, ["b tx"], "one fetch: the refusal as judged is the delivery taken");
+  assert.deepEqual(w.syncs.a!.pending("a"), [], "the entry dropped");
+  // Another refusal (the chain stage's, say): not taken — the next announcing peer is asked.
+  const d = new FakeOverlay([]);
+  const w2 = world({ d, ...body }, { refuse: () => ({ verdict: "reject", code: "ERR_SPENT", reason: "InputSpent: …" }) });
+  w2.syncs.d!.admit("d", "overlay", "tm_t", W, peer("b"));
+  w2.syncs.d!.admit("d", "overlay", "tm_t", W, peer("c"));
+  await w2.syncs.d!.idle();
+  assert.deepEqual(w2.asked.d, ["b tx", "c tx"]);
+  assert.deepEqual(w2.syncs.d!.pending("d"), [{ txid: W, peers: [peer("b"), peer("c")], fetching: false }], "kept: waiting for a new admit");
 });
 
 test("sync: the tail — a beat whose mined side is ours and whose tail digest is not: the tail asked, what we lack fetched from that peer", async () => {

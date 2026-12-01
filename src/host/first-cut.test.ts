@@ -11,8 +11,8 @@
 //   - a second BEEF spending the same output: checks pass, refused at COMMIT by the chain app's recheck
 //     (409 ERR_SPENT), nothing written (no entry, chain/state unchanged, no chain/tx/<t2>);
 //   - a sync delivery (the host's own: /overlay/sync, plain BEEF) taken in; the sync row not offered over HTTP;
-//     a parent+child BEEF both new: both judged and admitted in the one step; the same BEEF again changes
-//     nothing (no fact, chain/state and overlay/state unchanged);
+//     a parent+child BEEF both new: both judged and admitted in the one step; the same BEEF again refused at
+//     COMMIT by the sync row's recheck (F1: 409 ERR_JUDGED), nothing written, no fact, the state heads unchanged;
 //   - a merkle proof as the event chain/proof (checked by chain.proof): taken; an EARLY one (its header not
 //     held yet) refused 425, kept, and offered again by the host when the header arrives;
 //   - a rejected status from the host's status service (its own key, role chain.status) → outcome rejected.
@@ -85,12 +85,14 @@ test("the first cut: an instance with the chain app and the overlay, born from a
   const k = (await h.router.hydrate("ov")).kernel;
   const rows = (await k.routes()).rows as Array<Record<string, unknown>>;
   assert.ok(rows.some((r) => r.path === "/overlay/submit") && rows.some((r) => r.name === "chain/proof") && rows.some((r) => r.path === "/chain/rejected"), "the apps' rows installed at birth");
-  // The overlay's BEEF rows: the chain app's check first, no recheck (settled point 6: the double-spend guard is
-  // the chain stage's own recheck (chain.recheck), not a row's recheck; plan B5, build-O3 O3-1).
+  // The overlay's BEEF rows: the chain app's check first (settled point 6: the double-spend guard is the chain
+  // stage's own recheck (chain.recheck), not a row's recheck; plan B5, build-O3 O3-1). The submit row has no row
+  // recheck; the sync row's recheck is the overlay's `unjudged` (F1: a delivery it judged already refused).
   const rowAt = (path: string) => rows.find((r) => r.path === path)!;
   assert.deepEqual(rowAt("/overlay/submit").checks, ["chain.beef", "overlay.overlay.admits"]);
   assert.deepEqual(rowAt("/overlay/sync").checks, ["chain.beef"]);
-  for (const path of ["/overlay/submit", "/overlay/sync"]) assert.equal(rowAt(path).recheck, undefined, `${path}: no recheck`);
+  assert.equal(rowAt("/overlay/submit").recheck, undefined, "/overlay/submit: no recheck");
+  assert.equal(rowAt("/overlay/sync").recheck, "overlay.overlay.unjudged", "/overlay/sync: the overlay's recheck (F1)");
 
   // The ov store, read: a head's tree, whether the chain app holds a transaction, the log's tip entry, the
   // chain app's record steps opened for an entry (plan section I.6: args {fn: "record", envelopes}, input the entry).
@@ -188,9 +190,11 @@ test("the first cut: an instance with the chain app and the overlay, born from a
   // 3b. A parent+child BEEF, both new (P spends F:3, C spends P:0; F mined, carried with its BUMP), to the sync row
   //     (settled "The sync route — FINAL", plan B10/B11, build-O3): the chain stage records both before the
   //     handler; the handler judges what the overlay's own record says it has not judged — both — and admits both
-  //     in its one step; the answer is the subject's (C) verdict. The same BEEF again: logged (a valid
-  //     content-proven arrival), nothing judged — no fact, chain/state and overlay/state unchanged — the answer
-  //     still `admitted`. (Router.messageLocal hands in the same unsigned record submitBeef builds, and gives the answer.)
+  //     in its one step; the answer is the subject's (C) verdict. The same BEEF again (F1, build-review item 4):
+  //     refused at COMMIT by the sync row's recheck `overlay.unjudged` — 409 ERR_JUDGED, the overlay judged it all
+  //     already by its own record — nothing written: no entry, the log tip, chain/state and overlay/state
+  //     unchanged, no new fact; the host's carrier (submitBeef) hands the sync the code it takes as the delivery
+  //     taken. (Router.messageLocal hands in the same unsigned record submitBeef builds, and gives the answer.)
   const P = await token(3, 5);
   const C = new Transaction();
   C.addInput({ sourceTransaction: P, sourceOutputIndex: 0, unlockingScriptTemplate: new P2PKH().unlock(alice), sequence: 0xffffffff });
@@ -218,11 +222,24 @@ test("the first cut: an instance with the chain app and the overlay, born from a
   const pOut = (await h.router.events.read("ov", { name: `overlay/topic/output/${P.id("hex")}.0` })).at(-1);
   const pOutState = pOut && JSON.parse(pOut.data) as { state?: string; spentBy?: string };
   assert.ok(pOutState?.state === "spent" && pOutState.spentBy === C.id("hex"), `P:0 spent by C: ${pOut?.data}`);
+  assert.equal(entryPC.door.row.recheck, "overlay.overlay.unjudged", "the sync entry's row names the overlay's recheck");
   const chainPC = await headNow("chain/state"), overlayPC = await headNow("overlay/state");
-  const again = await h.router.messageLocal("ov", syncRecord(pcBeef));
+  const tipPC = (await k.store.log.tip())!.toString();
+  const chainFactsC = (await h.router.events.read("ov", { name: `chain/tx/${C.id("hex")}` })).length;
+  await assert.rejects(h.router.messageLocal("ov", syncRecord(pcBeef)), (x) => {
+    assert.ok(x instanceof DoorAnswered, String(x));
+    assert.equal(x.answer.status, 409);
+    assert.equal(x.answer.code, "ERR_JUDGED");
+    assert.ok(x.answer.reason?.startsWith(`Judged: ${C.id("hex")} `), `the refusal names C: ${x.answer.reason}`);
+    return true;
+  }, "the repeat refused by the sync row's recheck");
+  const carried = await h.router.submitBeef("ov", "/overlay/sync", pcBeef);
+  assert.equal(carried.verdict, "reject", carried.reason ?? "");
+  assert.equal(carried.code, "ERR_JUDGED", "the carrier hands the sync the code it takes as taken (sync.ts fetchInto)");
   await h.router.settled();
-  assert.deepEqual(bodyOf(again.answer), { txid: C.id("hex"), verdict: "admitted" }, "the repeat's answer: still admitted");
-  assert.equal(await h.entries("ov"), e3 + 2, "the repeat is logged");
+  assert.equal(await h.entries("ov"), e3 + 1, "the repeat is not logged");
+  assert.equal((await k.store.log.tip())!.toString(), tipPC, "the log's tip unchanged");
+  assert.equal((await h.router.events.read("ov", { name: `chain/tx/${C.id("hex")}` })).length, chainFactsC, "no chain/tx fact raised again");
   assert.deepEqual((await txFacts(P)).map((f) => f.verdict), ["admitted"], "no new fact for P");
   assert.deepEqual((await txFacts(C)).map((f) => f.verdict), ["admitted"], "no new fact for C");
   assert.equal(await headNow("chain/state"), chainPC, "chain/state unchanged by the repeat");
@@ -361,12 +378,15 @@ test("the undecided flow (SPEC 7): children delivered before their root are unde
   assert.deepEqual((await facts(C2)).map((f) => f.verdict), ["undecided"]);
   record.push("2. C2 (parent held, undecided): committed, verdict undecided");
 
-  // 3. C1 again: no new verdict fact, no re-judge.
+  // 3. C1 again (nothing new beside it): refused by the sync row's recheck (F1: 409 ERR_JUDGED, the overlay's own
+  //    record says undecided), not logged; no new verdict fact, no re-judge.
   const s3 = await sync(C1);
-  assert.equal(s3.v.verdict, "accept", s3.v.reason ?? "");
+  assert.equal(s3.v.verdict, "reject", s3.v.reason ?? "");
+  assert.equal((s3.v as { code?: string }).code, "ERR_JUDGED", s3.v.reason ?? "");
+  assert.equal(s3.entries, 0, "not logged");
   assert.deepEqual((await facts(C1)).map((f) => f.verdict), ["undecided"], "no new verdict fact");
   assert.equal((await rejudges()).length, 0, "no re-judge");
-  record.push(`3. C1 again: ${s3.entries} entry, no new fact, no re-judge`);
+  record.push(`3. C1 again: refused ${(s3.v as { code?: string }).code}, ${s3.entries} entry, no new fact, no re-judge`);
 
   // 4. C1 to the PUBLIC row of an instance lacking its parent: refused, nothing written.
   const nf = await h.entries("fresh");

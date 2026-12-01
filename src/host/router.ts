@@ -614,13 +614,14 @@ export class Router {
    * BEEF, no signature, no topics): the host's sync deliveries go to the overlay's sync row
    * (`/<app>/sync`); an application host hands a public submission to the submit row. → the verdict
    * for the carrier: accept (committed), reject (refused 4xx: the sender's fault), ignore (refused
-   * otherwise, or the instance could not take it).
+   * otherwise, or the instance could not take it); a refusal's `code` carried (F1: the overlay's sync
+   * row refuses a delivery it judged already, 409 ERR_JUDGED — the host's sync takes that as taken).
    */
-  async submitBeef(handle: string, path: string, beef: Uint8Array): Promise<InboundAnswer & { entry?: CID }> {
+  async submitBeef(handle: string, path: string, beef: Uint8Array): Promise<InboundAnswer & { entry?: CID; code?: string }> {
     if (!this.o.db.get(handle)) return { verdict: "ignore", reason: `no instance ${handle} here` };
     try {
       const o = await this.carryIn(handle, { request: { kind: "request", payload: { method: "POST", path, query: "", headers: { "content-type": "application/octet-stream" }, body: beef } } });
-      if (o.kind === "refused") return { verdict: o.refusal.status < 500 ? "reject" : "ignore", reason: o.refusal.reason ?? `refused (${o.refusal.status})` };
+      if (o.kind === "refused") return { verdict: o.refusal.status < 500 ? "reject" : "ignore", reason: o.refusal.reason ?? `refused (${o.refusal.status})`, ...(o.refusal.code ? { code: o.refusal.code } : {}) };
       if (o.kind === "read") return { verdict: "ignore", reason: `${path} is a read row` };
       return { verdict: "accept", entry: o.entry };
     } catch (e) {

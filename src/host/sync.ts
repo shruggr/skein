@@ -18,8 +18,9 @@
 //                   fetch from one; on a failure (no answer, no `beef`, the
 //                   delivery not taken) the next; the set exhausted, it stops
 //                   and waits for a new admit to add a peer (then one more
-//                   try, from that peer). A delivery taken (accepted, or the
-//                   transaction now held) drops the entry. Nothing logged in
+//                   try, from that peer). A delivery taken (accepted, refused
+//                   by the overlay as judged already — F1, 409 ERR_JUDGED — or
+//                   the transaction now held) drops the entry. Nothing logged in
 //                   the instance but the submit message.
 //   the beat        a beat newly kept from another peer on `<topic>-live`
 //                   starts a reconcile from it — at most one per (handle,
@@ -86,6 +87,8 @@ import { headTree } from "../runtime/heads.ts";
 import type { Store } from "../runtime/store.ts";
 
 export const SYNC_PROTOCOL = "/skein/overlay/sync/1.0.0";
+/** F1: the overlay's sync row refuses a delivery it judged already (its recheck `overlay.unjudged`): taken. */
+export const JUDGED = "ERR_JUDGED";
 const LIVE = "-live";
 
 export interface SyncOptions {
@@ -99,9 +102,10 @@ export interface SyncOptions {
   local(handle: string, app: string, fn: "anchors" | "admitted" | "holds", query: Record<string, string>): Promise<unknown>;
   /**
    * One fetched BEEF handed to `handle`'s overlay `app`'s sync row (SPEC 7, 8: `/<app>/sync`, plain BEEF,
-   * no signature, no topics: the instance serves what it serves). → the verdict (accept: committed).
+   * no signature, no topics: the instance serves what it serves). → the verdict (accept: committed),
+   * and a refusal's code (F1: `ERR_JUDGED`, the overlay judged it all already — taken).
    */
-  submit(handle: string, app: string, beef: Uint8Array, topic: string): Promise<InboundAnswer>;
+  submit(handle: string, app: string, beef: Uint8Array, topic: string): Promise<InboundAnswer & { code?: string }>;
   /** Whether `handle`'s chain state holds `txid` (the chain app's `txs`). */
   holdsTx(handle: string, txid: string): Promise<boolean>;
   /**
@@ -474,15 +478,20 @@ export class OverlaySync {
     return undefined;
   }
 
-  /** One transaction asked of `peer` and submitted to the topic's overlay for `topic` (D10). → whether it was accepted. */
+  /**
+   * One transaction asked of `peer` and submitted to the topic's overlay for `topic` (D10). → whether it
+   * was taken: accepted, or refused by the overlay's sync row as judged already (F1: 409 `ERR_JUDGED`,
+   * nothing written — the entry is dropped, no other peer asked).
+   */
   private async fetchInto(handle: string, peer: string, topic: string, txid: string): Promise<boolean> {
     const app = this.o.overlayOf(handle, `${topic}${LIVE}`);
     if (!app) { this.say(handle, `${topic}: ${txid}: no overlay beats on ${topic}${LIVE} here`); return false; }
     const a = await this.ask(handle, peer, { kind: "tx", topic, txid });
     if (!(a.beef instanceof Uint8Array)) return false;
     const r = await this.o.submit(handle, app, a.beef, topic);
-    if (r.verdict !== "accept") this.say(handle, `${topic}: ${txid} from ${peer}: ${r.verdict}${r.reason ? ` (${r.reason})` : ""}`);
-    return r.verdict === "accept";
+    if (r.verdict === "accept" || r.code === JUDGED) return true;
+    this.say(handle, `${topic}: ${txid} from ${peer}: ${r.verdict}${r.reason ? ` (${r.reason})` : ""}`);
+    return false;
   }
 }
 
