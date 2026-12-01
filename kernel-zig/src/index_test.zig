@@ -630,3 +630,120 @@ test "index (WP-K2): every pointer move expects the state the index loaded or la
     try std.testing.expectError(error.PointerMoved, wn.store().commit());
     try std.testing.expectEqualSlices(u8, p, fresh.ptr.?);
 }
+
+fn appendService(a: std.mem.Allocator, s: anytype, prev: *Value, n: *i64, name: []const u8, ps: i64, pi: i64, thread_cid: []const u8) !@import("store.zig").AppendResult {
+    const ev = try putV(s, a, try evRec(a, "chain/watch/t/x", "chain", ps * 100 + pi));
+    var e = cbor.MapBuilder.init(a);
+    try e.put("kind", cbor.string("log"));
+    try e.put("prev", prev.*);
+    try e.put("n", cbor.int(n.*));
+    try e.put("time", .{ .array = try a.dupe(Value, &.{ cbor.int(1), cbor.int(n.*) }) });
+    try e.put("event", .{ .cid = ev });
+    try e.put("name", cbor.string(name));
+    var d = cbor.MapBuilder.init(a);
+    try d.put("place", try storem.placeValue(a, .{ .s = ps, .i = pi, .thread = thread_cid }));
+    try e.put("door", d.value());
+    const r = try s.logAppend(a, e.value());
+    if (r == .ok) {
+        prev.* = .{ .cid = r.ok };
+        n.* += 1;
+    }
+    return r;
+}
+
+test "index (WP-K4): the marker — the last place per event name, written with the entry; the append refuses a place at or below it (already-delivered), nothing written" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem.init(gpa);
+    defer mem.deinit();
+    const ix = try index.Index.init(gpa, mem.backend(), false);
+    defer ix.deinit();
+    const s = ix.store();
+    const th = try putV(s, a, try thread(a, 1, "node"));
+    var prev: Value = .null;
+    var n: i64 = 0;
+    try std.testing.expect((try s.delivered(a, "x/cb")) == null);
+    try std.testing.expect((try appendService(a, s, &prev, &n, "x/cb", 5, 1, th)) == .ok);
+    try std.testing.expectEqual(@as(i64, 5), (try s.delivered(a, "x/cb")).?.place.s);
+    try std.testing.expectEqualSlices(u8, prev.cid, (try s.delivered(a, "x/cb")).?.entry);
+    // The entry's save carried it (commitLog): the pointer's record names the map.
+    const rec = try cbor.decode(a, mem.blocks.get(mem.ptr.?).?);
+    try std.testing.expect(rec.get("index").?.get("delivered").? == .cid);
+    // Below, equal: refused; nothing written.
+    for ([_][2]i64{ .{ 4, 9 }, .{ 5, 0 }, .{ 5, 1 } }) |p| {
+        const ptr = try a.dupe(u8, mem.ptr.?);
+        const r = try appendService(a, s, &prev, &n, "x/cb", p[0], p[1], th);
+        try std.testing.expect(r == .rejected);
+        try std.testing.expectEqualStrings("already-delivered", r.rejected.reason.text());
+        try std.testing.expectEqualSlices(u8, ptr, mem.ptr.?); // no save
+        try std.testing.expectEqual(@as(usize, 1), (try ix.all(a, .log)).len);
+    }
+    // Above (a gap), and another name at a lower place: taken.
+    try std.testing.expect((try appendService(a, s, &prev, &n, "x/cb", 9, 0, th)) == .ok);
+    try std.testing.expect((try appendService(a, s, &prev, &n, "x/other", 2, 0, th)) == .ok);
+    try std.testing.expectEqual(@as(i64, 9), (try s.delivered(a, "x/cb")).?.place.s);
+    try std.testing.expectEqual(@as(i64, 2), (try s.delivered(a, "x/other")).?.place.s);
+    // One value per name: the map holds two rows, not one per event.
+    try std.testing.expectEqual(@as(usize, 2), (try ix.all(a, .delivered)).len);
+}
+
+test "index (WP-K4): the events read seeks to `after` for one name — the same rows as reading every event of the name, for every `after` and `limit`; paging gives each once" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem.init(gpa);
+    defer mem.deinit();
+    const ix = try index.Index.init(gpa, mem.backend(), false);
+    defer ix.deinit();
+    const s = ix.store();
+    const t1 = try s.chainOpen(a, try thread(a, 1, "a"));
+    const t2 = try s.chainOpen(a, try thread(a, 2, "b"));
+    const e = try entry(a, s, 1);
+    // Two names interleaved over 12 steps (several facts in some steps), and a name that extends one.
+    var step: i64 = 10;
+    while (step < 22) : (step += 1) {
+        var list = std.array_list.Managed([]const u8).init(a);
+        try list.append(try putV(s, a, try evRec(a, "chain/watch/a/cb", "chain", step)));
+        if (@mod(step, 3) == 0) try list.append(try putV(s, a, try evRec(a, "chain/watch/b/cb", "chain", step)));
+        if (@mod(step, 4) == 0) try list.append(try putV(s, a, try evRec(a, "chain/watch/a/cb", "chain", step + 100)));
+        if (@mod(step, 5) == 0) try list.append(try putV(s, a, try evRec(a, "chain/watch/a/cbx", "chain", step)));
+        _ = try s.chainAppend(a, if (@mod(step, 2) == 0) t1 else t2, try emitting(a, step, e, list.items));
+    }
+    for ([_][]const u8{ "chain/watch/a/cb", "chain/watch/b/cb", "chain/watch/a/cbx" }) |name| {
+        const every = try s.events(a, .{ .name = name });
+        try std.testing.expect(every.len > 0);
+        var cut: usize = 0;
+        while (cut <= every.len) : (cut += 1) {
+            const after: ?storem.Place = if (cut == 0) null else every[cut - 1].place;
+            for ([_]?usize{ null, 1, 2, 5 }) |limit| {
+                // The reference: every event of the name, those strictly after `after`, the first `limit`.
+                var want = std.array_list.Managed(storem.EventRow).init(a);
+                for (every) |r| if (after == null or r.place.order(after.?) == .gt) try want.append(r);
+                const n = if (limit) |l| @min(l, want.items.len) else want.items.len;
+                try sameRows(want.items[0..n], try s.events(a, .{ .name = name, .after = after, .limit = limit }));
+                // latest with after: the last after it, if any.
+                const lt = try s.events(a, .{ .name = name, .after = after, .latest = true });
+                try std.testing.expectEqual(@as(usize, if (want.items.len > 0) 1 else 0), lt.len);
+            }
+        }
+        // Paging by 2 from nothing: every event exactly once, in order.
+        var got = std.array_list.Managed(storem.EventRow).init(a);
+        var after: ?storem.Place = null;
+        while (true) {
+            const page = try s.events(a, .{ .name = name, .after = after, .limit = 2 });
+            if (page.len == 0) break;
+            try got.appendSlice(page);
+            after = page[page.len - 1].place;
+        }
+        try sameRows(every, got.items);
+    }
+    // An `after` that is no event's place (between two): the same as the reference.
+    const every = try s.events(a, .{ .name = "chain/watch/a/cb" });
+    const mid = storem.Place{ .s = every[2].place.s, .i = every[2].place.i + 1, .thread = every[2].place.thread };
+    var want = std.array_list.Managed(storem.EventRow).init(a);
+    for (every) |r| if (r.place.order(mid) == .gt) try want.append(r);
+    try sameRows(want.items, try s.events(a, .{ .name = "chain/watch/a/cb", .after = mid }));
+}

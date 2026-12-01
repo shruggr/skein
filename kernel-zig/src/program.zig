@@ -120,8 +120,15 @@ fn noEvents(imp: *Imports, _: []const u8) Err![]const u8 {
 pub const EVENTS_WANT = "events: want {name: <a name> | prefix: <a name prefix>, after?: {s, i, thread: <cid>}, limit?: <n > 0>, latest?: bool}";
 
 /// The read's query (0.5.0) from its dag-cbor, or why it is not one.
-pub fn eventsQueryOf(a: std.mem.Allocator, bytes: []const u8) !union(enum) { ok: storem.EventsQuery, bad: []const u8 } {
+pub fn eventsQueryOf(a: std.mem.Allocator, bytes: []const u8) !EventsQueryOf {
     const q = cbor.decode(a, bytes) catch return .{ .bad = "events: the query is not dag-cbor" };
+    return eventsQueryOfValue(q);
+}
+
+pub const EventsQueryOf = union(enum) { ok: storem.EventsQuery, bad: []const u8 };
+
+/// WP-K4: the same, from the query as a value (the host's `events` op).
+pub fn eventsQueryOfValue(q: Value) EventsQueryOf {
     if (q != .map) return .{ .bad = EVENTS_WANT };
     const name = Value.str(q.get("name"));
     const prefix = Value.str(q.get("prefix"));
@@ -164,9 +171,7 @@ pub const Pending = struct {
 /// The order of the event index (index.zig placeKey: s ‖ i ‖ thread; the thread breaks no tie a
 /// real place has — (s, i) is one fact's).
 pub fn placeOrder(x: storem.Place, y: storem.Place) std.math.Order {
-    if (x.s != y.s) return std.math.order(x.s, y.s);
-    if (x.i != y.i) return std.math.order(x.i, y.i);
-    return std.mem.order(u8, x.thread, y.thread);
+    return x.order(y);
 }
 
 /// 0.8.0: the event index read as it will stand once the running step's update is written: the
@@ -263,6 +268,15 @@ pub fn eventsRead(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery) 
 }
 
 pub fn eventsReadWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, pending: ?Pending) ![]u8 {
+    return cbor.encode(a, try eventsValueWith(a, s, q, pending));
+}
+
+/// WP-K4: the answer as a value (the host's `events` op: no step, nothing pending).
+pub fn eventsValue(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery) !Value {
+    return eventsValueWith(a, s, q, null);
+}
+
+fn eventsValueWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, pending: ?Pending) !Value {
     const rows = try eventsRows(a, s, q, pending);
     const out = try a.alloc(Value, rows.len);
     for (rows, out) |r, *o| {
@@ -278,7 +292,7 @@ pub fn eventsReadWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQue
         try m.put("record", try cbor.decode(a, b));
         o.* = m.value();
     }
-    return cbor.encode(a, .{ .array = out });
+    return .{ .array = out };
 }
 
 fn noEdges(imp: *Imports, _: []const u8, _: ?[]const u8) Err![]const u8 {

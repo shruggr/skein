@@ -339,7 +339,9 @@ export class Kernel {
    * An op as a frame {op, v} (dag-cbor) → the reply frame (dag-cbor {ok} | {error, rejected}) —
    * among them `check` (CHECK: reads only) and `commit` (COMMIT: the entry written and its step run
    * here, before the next call), and the kernel's `call` (#40): {op: "call", v: {program, fn, arg,
-   * caller?, now}} → ok {ok, result | error, fuel}. kernel-zig/README.md, "The host surface".
+   * caller?, now}} → ok {ok, result | error, fuel}; WP-K4: `events` (the event index read) and
+   * `delivered` ({name} → the place of the last service event logged under it, or null), both on a
+   * view. kernel-zig/README.md, "The host surface".
    */
   call(frame) { const f = this.push(frame); try { return this.result(this.x.skein_call(f[0], f[1])); } finally { this.release(f); } }
   start() { return this.result(this.x.skein_start()); }

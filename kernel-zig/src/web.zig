@@ -61,6 +61,7 @@ const WebStore = @import("web_store.zig").WebStore;
 const indexm = @import("index.zig");
 const session = @import("session.zig");
 const boot_rules = @import("boot_rules.zig");
+const program = @import("program.zig");
 const Value = cbor.Value;
 
 const gpa = std.heap.wasm_allocator;
@@ -502,6 +503,22 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         try m.put("log", cbor.optCid(try s.logTip(a)) orelse .null);
         try m.put("cursor", cbor.int(try s.cursorGet()));
         return reply(a, m.value(), null, null);
+    }
+    if (eq(u8, op, "events")) {
+        // WP-K4: the event index read programs make (program.zig eventsRead), for the host: on a view of
+        // the chain node, the events a watcher has not logged yet (`after` its `delivered` place).
+        const q = switch (program.eventsQueryOfValue(v)) {
+            .ok => |x| x,
+            .bad => |why| return reply(a, null, why, null),
+        };
+        return reply(a, try program.eventsValue(a, s, q), null, null);
+    }
+    if (eq(u8, op, "delivered")) {
+        // WP-K4: the watcher's marker — the place of the last service event this instance logged under
+        // event name `name`, or null (nothing delivered yet). On a view or a writer.
+        const name = Value.str(v.get("name")) orelse return reply(a, null, "delivered: want {name: <the event name>}", null);
+        const d = (try s.delivered(a, name)) orelse return reply(a, .null, null, null);
+        return reply(a, try storem.placeValue(a, d.place), null, null);
     }
     return reply(a, null, "unknown op", null);
 }

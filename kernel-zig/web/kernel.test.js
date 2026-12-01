@@ -334,3 +334,53 @@ test("kernel.js: boot — a refusal leaves dst without a block or a pointer; ref
   assert.throws(() => k.boot(1, 2, bootArgs(nodeImage(src), { "../chain": chain })), /dst not empty: it has a state/);
   assert.equal(String(CID.decode(dst.getPointer("state"))), String(CID.decode(ptr)));
 });
+
+test("kernel.js (WP-K4): a service event — flagged, its place and a block — commits into its service row; `delivered` names its place on a view; the same place again is 409 ERR_DELIVERED; an unflagged one 403 ERR_SERVICE; `events` answers on a view", async () => {
+  const store = new MemoryStore();
+  const k = await Kernel.load(readFileSync(WASM), { stores: { 1: store }, peers: { notify() {} } });
+  k.open(1);
+  const call = (op, v) => decode(k.call(encode({ op, v: v ?? null })));
+  const SVC = { kind: "event", name: "x/svc", service: "chain", handler: "x.h" };
+  const g = call("put", { kind: "genesis", identity: IDENTITY, handle: "glue", domain: "example.com", routes: [ROW, SVC] });
+  call("append", { kind: "log", prev: null, n: 0, time: [1, 0], genesis: g.ok });
+  decode(k.start());
+  assert.equal(call("delivered", { name: "x/svc" }).ok, null); // nothing delivered yet
+
+  const thread = CID.create(1, 0x71, await sha256.digest(encode({ kind: "thread", of: "the node" })));
+  const bytes = new TextEncoder().encode("a transaction");
+  const block = CID.create(1, 0x55, await sha256.digest(bytes));
+  const arrival = (s, i, flagged = true) => ({
+    event: { kind: "event", app: "chain", event: "chain/watch/glue/x/svc", v: s },
+    name: "x/svc", time: [2, s],
+    ...(flagged ? { service: "chain", place: { s, i, thread }, blocks: [{ cid: block, bytes }] } : {}),
+  });
+  const c = call("check", arrival(5, 0));
+  assert.ok(c.ok.ready, JSON.stringify(c));
+  assert.equal(c.ok.ready.service, "chain");
+  const o = call("commit", c.ok.ready);
+  assert.ok(o.ok.committed, JSON.stringify(o));
+  assert.deepEqual(k.getBlock(block.bytes), bytes);
+  const entry = decode(k.getBlock(o.ok.committed.entry.bytes));
+  assert.equal(entry.door.place.s, 5);
+  assert.equal(String(entry.door.blocks[0]), String(block));
+
+  const un = call("check", arrival(6, 0, false));
+  assert.equal(un.ok.refused.status, 403);
+  assert.equal(un.ok.refused.code, "ERR_SERVICE");
+
+  // The host's view of the instance: the marker, the refusal of a redelivery, the events read.
+  k.close();
+  k.openView(1, store.pointer("state"));
+  const d = call("delivered", { name: "x/svc" }).ok;
+  assert.equal(d.s, 5);
+  assert.equal(d.i, 0);
+  assert.equal(String(d.thread), String(thread));
+  const again = call("check", arrival(5, 0));
+  assert.equal(again.ok.refused.status, 409);
+  assert.equal(again.ok.refused.code, "ERR_DELIVERED");
+  assert.ok(call("check", arrival(7, 0)).ok.ready);
+  assert.deepEqual(call("events", { prefix: "" }).ok, []);
+  assert.deepEqual(call("events", { name: "x/svc", after: { s: 5, i: 0, thread }, limit: 10 }).ok, []);
+  assert.match(call("events", { limit: 1 }).error, /^events: want/);
+  k.close();
+});

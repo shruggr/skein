@@ -279,7 +279,7 @@ test "boot: the overlay as it is today — with chain first; alone or before cha
     try refused(try boot(a, &mem, before.items(), &.{ overlay, chain }, null), "requires chain/1");
 }
 
-test "boot: the A5-shaped overlay is refused today; WP-K4 and WP-K5 flip exactly these assertions (Q2)" {
+test "boot: the A5-shaped overlay is refused today only for its service; WP-K4 flipped its rows, WP-K5 flips the rest (Q2)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -289,11 +289,48 @@ test "boot: the A5-shaped overlay is refused today; WP-K4 and WP-K5 flip exactly
     const out = try boot(a, &mem, img.items(), &.{a5}, null);
     // FLIP-K5: `chain` is not yet a kernel service (grants.services_known).
     try refused(out, "services: a list of kernel services (signer)");
-    // FLIP-K4: a request row with no handler (A5: `callback` + checks) is not yet a row.
-    try refused(out, "routes[0]: handler: \"<app>.<fn>\" or \"kernel.<op>\"");
-    try refused(out, "routes[1]: handler: \"<app>.<fn>\" or \"kernel.<op>\"");
-    // Once K4 and K5 have merged this boot succeeds with own_chain false, services {overlay:
-    // ["chain"]} and its `chain.beef` checks accepted as the chain service's (Q1).
+    // FLIPPED by WP-K4: a request row with no handler, naming its `callback` and checks, is a row now —
+    // nothing about the rows is refused.
+    try testing.expect(std.mem.indexOf(u8, out.refused, "routes[") == null);
+    // Once K5 has merged this boot succeeds with own_chain false, services {overlay: ["chain"]} and
+    // its `chain.beef` checks accepted as the chain service's (Q1): K5 rewrites this test.
+}
+
+test "boot (WP-K4): a row with no handler is an app's — its callback an event under the app's own name, its answer a path under its own; never root's own" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem.init(a);
+    const bins = [_][]const u8{"bin/main.wasm"};
+    const rows = struct {
+        fn of(al: Allocator, callback: []const u8, answer: []const u8) ![]const u8 {
+            return manifestWith(al, try std.fmt.allocPrint(al,
+                \\, "routes": [{{"kind": "request", "path": "/x/submit", "role": "anyone", "checks": ["x.c"], "callback": "{s}", "answer": "{s}"}}, {{"kind": "event", "name": "x/heard", "service": "chain", "handler": "x.h"}}, {{"kind": "read", "path": "/x/done", "role": "anyone", "handler": "x.d"}}]
+            , .{ callback, answer }));
+        }
+    }.of;
+    // Its own: installed, the row as written (no handler) in the genesis.
+    const p = try ok(try bootOne(a, &mem, try rows(a, "x/heard", "/x/done"), &bins));
+    const g = p.genesis.get("routes").?.array;
+    const sub = for (g) |r| {
+        if (std.mem.eql(u8, Value.str(r.get("path")) orelse "", "/x/submit")) break r;
+    } else return error.TestUnexpectedResult;
+    try testing.expect(sub.get("handler") == null);
+    try testing.expectEqualStrings("x/heard", Value.str(sub.get("callback")).?);
+    try testing.expectEqualStrings("/x/done", Value.str(sub.get("answer")).?);
+    // Another app's callback or answer: refused.
+    try refused(try bootOne(a, &mem, try rows(a, "y/heard", "/x/done"), &bins), "routes[0]: callback: name \"y/heard\": an app's event row takes a name under its own");
+    try refused(try bootOne(a, &mem, try rows(a, "x/heard", "/y/done"), &bins), "routes[0]: answer: path \"/y/done\": an app's row takes a path under its own");
+    // The chain node's watcher grammar: no empty segment (dispatch's own rule, checked first).
+    try refused(try bootOne(a, &mem, try rows(a, "x//heard", "/x/done"), &bins), "routes[0]: callback \"x//heard\": an event name of /-separated segments, none empty");
+    // A row at the image's root (etc/routes.json, etc/apps.json routes) has no app: it names a handler.
+    var img = try image(a, &mem, null);
+    try img.set("etc/routes.json",
+        \\[{"kind": "request", "path": "/s", "role": "anyone", "checks": ["x.c"], "callback": "x/heard"}]
+    );
+    try refused(try boot(a, &mem, img.items(), &.{}, null), "etc/routes.json[0]: a row with no handler is an app's");
+    var img2 = try image(a, &mem, "{\"install\": [], \"routes\": [{\"kind\": \"request\", \"path\": \"/s\", \"role\": \"anyone\", \"checks\": [\"x.c\"], \"callback\": \"x/heard\"}]}");
+    try refused(try boot(a, &mem, img2.items(), &.{}, null), "etc/apps.json: routes[0]: a row with no handler is an app's");
 }
 
 test "boot: calls and services — chain, signer, wallet and the swap app with a root row (R55, R56, R64, R70, R73-R76)" {
