@@ -157,6 +157,12 @@ wallet's identity key, one line of hex). The tests and the dev stack use it.
 
 ## Run a host
 
+**On `next` this Node server host is out of date** (`src/host/OUT-OF-DATE.md`):
+it is not kept working here; the working Node host is the released line
+(v0.9.1). Nothing is deleted. Its tests are not in `npm test`; `npm run
+test:node-host` runs them. The kernel's TypeScript glue (`kernel-zig/web/`)
+is kept in step with the kernel for the browser.
+
 ### Two shapes: the host loads the kernel, or runs it as a process
 
 The kernel is one zig source built two ways (kernel-zig/README.md, "The
@@ -478,7 +484,7 @@ npm ci
 cd kernel-zig && mise exec -- zig build --release && mise exec -- zig build web --release # first: the host tests run zig-out/bin/skein-kernel and zig-out/web/skein-kernel.wasm
 cd kernel-zig && mise exec -- zig build test     # the kernel's unit tests (the storage interface among them)
 npm run typecheck && npm run web:typecheck
-npm test                                         # the host, client, formats (node --test src/**/*.test.ts)
+npm test                                         # the client, formats, the kernel's browser glue (src/host is out: npm run test:node-host)
 TMPDIR=/tmp/sk kernel-zig/equiv/run.sh           # the scenarios, once each, replayed; the browser parts need Playwright
 ```
 

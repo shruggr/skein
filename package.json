@@ -10,7 +10,8 @@
   "scripts": {
     "skein": "bin/skein",
     "skein-dev": "bin/skein-dev",
-    "test": "node --experimental-strip-types --no-warnings --test 'src/**/*.test.ts'",
+    "test": "node --experimental-strip-types --no-warnings --test 'src/*.test.ts' 'src/!(host)/**/*.test.ts' kernel-zig/web/kernel.test.js",
+    "test:node-host": "node --experimental-strip-types --no-warnings --test 'src/host/**/*.test.ts'",
     "typecheck": "tsc --noEmit",
     "web:typecheck": "echo 'web/kernel: not in the first cut (skein next): it boots by code genesis and the mail program (build H1 B1); not typechecked'",
     "build": "tsc -p tsconfig.build.json",
