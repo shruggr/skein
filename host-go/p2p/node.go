@@ -573,7 +573,7 @@ func (h *Host) services(n *node, cfg Config, allPrivate bool) error {
 	}
 	n.fetch = newFetcher(n.h, h.o.Wrap)
 	if h.o.Serve != nil {
-		srv, err := serveHTTP(n.h, wellKnown(h.o.Serve(func() []string {
+		srv, err := serveHTTPWith(n.ctx, n.h, wellKnown(h.o.Serve(func() []string {
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			return n.handleList()

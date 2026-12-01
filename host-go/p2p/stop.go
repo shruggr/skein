@@ -49,12 +49,12 @@ func (h *Host) closeNode(n *node) {
 		n.fetch.close()
 	}
 	if n.srv != nil {
-		_ = n.srv.close()
+		_ = n.srv.close() // every stream closed first: a response in progress ends unfinished for its peer
 	}
 	if n.mdns != nil {
 		_ = n.mdns.Close()
 	}
-	n.cancel()
+	n.cancel() // then every handler's request context (serveHTTPWith): one still running (an event stream) returns
 	n.wg.Wait()
 	n.subMu.Lock()
 	for _, s := range n.subs {

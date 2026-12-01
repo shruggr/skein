@@ -39,6 +39,13 @@ func streamOf(ctx context.Context) network.Stream {
 // serveHTTP starts h's HTTP service on HTTPProtocol over `handler`. Keep-alive 65 s and headers 66 s, as
 // Router.listen and the node's server (p2p.ts:813-815).
 func serveHTTP(h host.Host, handler http.Handler) (*server, error) {
+	return serveHTTPWith(context.Background(), h, handler)
+}
+
+// serveHTTPWith: every request's context also ends with base (the node's: its stop ends every handler still
+// running — an event stream held open — as Node's closeAllConnections does; gostream's IgnoreEOF hides a
+// closed stream's EOF from net/http's own background read).
+func serveHTTPWith(base context.Context, h host.Host, handler http.Handler) (*server, error) {
 	l, err := gostream.Listen(h, HTTPProtocol, gostream.IgnoreEOF())
 	if err != nil {
 		return nil, err
@@ -54,7 +61,8 @@ func serveHTTP(h host.Host, handler http.Handler) (*server, error) {
 			}
 			return ctx
 		},
-		ErrorLog: quietLog,
+		ErrorLog:    quietLog,
+		BaseContext: func(net.Listener) context.Context { return base },
 	}
 	go func() {
 		if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, context.Canceled) {

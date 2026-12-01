@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
 	"time"
 
@@ -92,7 +93,7 @@ func (f *fetcher) client(ai peer.AddrInfo) *http.Client {
 			if err != nil {
 				return nil, stopped(ctx, err)
 			}
-			return c, nil
+			return &watchedConn{Conn: c, dead: make(chan struct{})}, nil
 		},
 		DisableCompression:  true, // the request as the caller wrote it: no Accept-Encoding added
 		MaxIdleConnsPerHost: 8,
@@ -124,14 +125,33 @@ func (f *fetcher) fetch(ctx context.Context, p string, req *http.Request) (*http
 		release()
 		return nil, err
 	}
-	r := req.Clone(ctx)
-	if r.Body != nil && r.Body != http.NoBody {
-		// net/http's Transport does not return on cancellation while it is blocked reading the request body
-		// (it waits for its write loop): the body is closed when ctx ends, which ends that read.
-		body := r.Body
-		stopClose := context.AfterFunc(ctx, func() { _ = body.Close() })
+	var kb *killableBody
+	if req.Body != nil && req.Body != http.NoBody {
+		// net/http's Transport does not return, on cancellation or on its connection failing, while it is blocked
+		// reading a request body that has not ended (it waits for its write loop): the body is closed when ctx
+		// ends or when the stream it is being written to fails, which ends that read with that reason.
+		kb = &killableBody{rc: req.Body}
+		done := make(chan struct{})
+		bctx := ctx
+		stopClose := context.AfterFunc(ctx, func() { kb.kill(stopped(bctx, context.Cause(bctx))) })
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			if wc, ok := info.Conn.(*watchedConn); ok {
+				go func() {
+					select {
+					case <-wc.dead:
+						kb.kill(wc.cause)
+					case <-done:
+					}
+				}()
+			}
+		}})
 		prev := release
-		release = func() { stopClose(); prev() }
+		var once sync.Once
+		release = func() { stopClose(); once.Do(func() { close(done) }); prev() }
+	}
+	r := req.Clone(ctx)
+	if kb != nil {
+		r.Body = kb
 	}
 	if r.URL.Host == "" {
 		r.URL.Scheme, r.URL.Host = "http", PeerHost(p)
@@ -147,6 +167,74 @@ func (f *fetcher) fetch(ctx context.Context, p string, req *http.Request) (*http
 	res.Body = &releasing{ReadCloser: res.Body, ctx: ctx, release: release}
 	return res, nil
 }
+
+// watchedConn is a /http/1.1 stream as the Transport's connection; `dead` closes at its first failed read or
+// write, or its close.
+type watchedConn struct {
+	net.Conn
+	dead  chan struct{}
+	once  sync.Once
+	cause error
+}
+
+func (c *watchedConn) die(err error) {
+	c.once.Do(func() { c.cause = err; close(c.dead) })
+}
+
+func (c *watchedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil {
+		c.die(err)
+	}
+	return n, err
+}
+
+func (c *watchedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		c.die(err)
+	}
+	return n, err
+}
+
+func (c *watchedConn) Close() error {
+	c.die(net.ErrClosed)
+	return c.Conn.Close()
+}
+
+// killableBody is a request body whose read ends with a reason when it is killed (its source closed).
+type killableBody struct {
+	rc   io.ReadCloser
+	mu   sync.Mutex
+	err  error
+	once sync.Once
+}
+
+func (b *killableBody) kill(err error) {
+	if err == nil {
+		err = net.ErrClosed
+	}
+	b.once.Do(func() {
+		b.mu.Lock()
+		b.err = err
+		b.mu.Unlock()
+		_ = b.rc.Close()
+	})
+}
+
+func (b *killableBody) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if err != nil && err != io.EOF {
+		b.mu.Lock()
+		if b.err != nil {
+			err = b.err
+		}
+		b.mu.Unlock()
+	}
+	return n, err
+}
+
+func (b *killableBody) Close() error { return b.rc.Close() }
 
 // releasing frees a request's bound when its body is closed, and names the node's stop as a read's error.
 type releasing struct {

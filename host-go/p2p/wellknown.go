@@ -1,7 +1,9 @@
 package p2p
 
 import (
+	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"sync/atomic"
 )
@@ -24,30 +26,48 @@ func wellKnown(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		hd := w.Header()
+		hd := map[string]string{"connection": "close"} // the JS registrar closes the stream after its answer
 		const allow = "OPTIONS, GET"
 		if r.Header.Get("Access-Control-Request-Method") != "" {
-			hd.Set("access-control-allow-methods", allow)
+			hd["access-control-allow-methods"] = allow
 		}
 		if v, ok := r.Header["Access-Control-Request-Headers"]; ok {
-			hd.Set("access-control-allow-headers", strings.Join(v, ", "))
+			hd["access-control-allow-headers"] = strings.Join(v, ", ")
 		}
 		if o := r.Header.Get("Origin"); o != "" {
-			hd.Set("access-control-allow-origin", o)
-			hd.Set("vary", "Origin")
+			hd["access-control-allow-origin"] = o
+			hd["vary"] = "Origin"
 		}
-		hd.Set("Connection", "close") // the JS registrar closes the stream after its answer
+		status, body := 405, ""
 		switch r.Method {
 		case http.MethodGet:
-			hd.Set("content-type", "application/json")
-			hd.Set("content-length", "2")
-			w.WriteHeader(200)
-			_, _ = w.Write([]byte("{}"))
+			status, body = 200, "{}"
+			hd["content-type"] = "application/json"
+			hd["content-length"] = "2"
 		case http.MethodOptions:
-			hd.Set("allow", allow)
-			w.WriteHeader(204)
-		default:
-			w.WriteHeader(405)
+			status = 204
+			hd["allow"] = allow
 		}
+		// The registrar's bytes (http-utils responseToStream): `HTTP/1.1 <status> ` (a Response's empty statusText),
+		// the headers as a Fetch Headers object lists them (lowercase, sorted), the body; then the stream closes.
+		names := make([]string, 0, len(hd))
+		for k := range hd {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		var b strings.Builder
+		fmt.Fprintf(&b, "HTTP/1.1 %d \r\n", status)
+		for _, k := range names {
+			b.WriteString(k + ": " + hd[k] + "\r\n")
+		}
+		b.WriteString("\r\n" + body)
+		c, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		_, _ = rw.WriteString(b.String())
+		_ = rw.Flush()
+		_ = c.Close()
 	})
 }
