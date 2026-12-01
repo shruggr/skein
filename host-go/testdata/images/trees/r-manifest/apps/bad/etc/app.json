@@ -1,0 +1,16 @@
+{
+  "kind": "app",
+  "name": "Bad",
+  "version": "1",
+  "programs": {
+    "main": "bin/none.wasm"
+  },
+  "routes": [
+    {
+      "kind": "request",
+      "path": "/x",
+      "handler": "bad.x"
+    }
+  ],
+  "handler": {}
+}

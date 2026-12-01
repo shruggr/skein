@@ -1,0 +1,6 @@
+{
+  "install": [
+    "../../../../../programs/test/next-app"
+  ],
+  "reads": []
+}

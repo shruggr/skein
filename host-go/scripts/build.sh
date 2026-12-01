@@ -4,8 +4,9 @@
 #   host-go/scripts/build.sh [<goos>/<goarch> ...]     default: this machine's
 #
 # 1. Copies the wasm kernel in: kernel-zig/zig-out/web/skein-kernel.wasm → host-go/kernelwasm/
-#    (go:embed cannot reach outside the module; build it first: cd kernel-zig && zig build web --release).
-#    `go vet`, `go test` and `go build` of host-go need this copy.
+#    (go:embed cannot reach outside the module; build it first: cd kernel-zig && zig build web --release),
+#    and the default image: images/default → host-go/imagesdefault/default (a fresh copy each run).
+#    `go vet`, `go test` and `go build` of host-go need these copies.
 # 2. Builds cmd/skein-host for each target into host-go/bin/skein-host-<goos>-<goarch>[.exe], stripped,
 #    cgo on (wasmtime's static library and SQLite are C): this machine's own target with its C compiler,
 #    every other with `zig cc` (mise's zig) — Linux against glibc 2.28, Windows against MinGW, macOS
@@ -27,6 +28,10 @@ fi
 cp "$KERNEL" "$HERE/kernelwasm/skein-kernel.wasm"
 KSUM="$(sha256sum "$KERNEL" | cut -d' ' -f1)"
 echo "kernel: $KERNEL sha256:$KSUM"
+# The default image (GH4: imagesdefault embeds it).
+rm -rf "$HERE/imagesdefault/default"
+cp -R "$REPO/images/default" "$HERE/imagesdefault/default"
+echo "default image: $REPO/images/default → $HERE/imagesdefault/default"
 
 NATIVE="$(cd "$HERE" && mise exec -- go env GOOS)/$(cd "$HERE" && mise exec -- go env GOARCH)"
 TARGETS=("$@")
