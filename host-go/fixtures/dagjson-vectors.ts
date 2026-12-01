@@ -41,7 +41,7 @@ const corpus: Array<[string, unknown]> = [
   ["floats", { a: 1.5, b: -0.25, c: 1e21, d: 1e-7, e: 123456789.125, f: 5e-324, g: 1.7976931348623157e308, h: 0.1, i: 1e-6, j: 1.234e-7, k: 2 ** 53 + 2, l: 1e300, m: 3.14159, n: -1e-10 }],
   ["floats that are integers", [dagCbor.decode(Uint8Array.from([0xfb, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0])), dagCbor.decode(Uint8Array.from([0xfb, 0x80, 0, 0, 0, 0, 0, 0, 0]))]],
   ["a leading BOM in a value and a key", { "\ufeffk": "\ufeffv", l: ["\ufeff", "a\ufeff", "\ufeff\ufeffx"] }],
-  ["strings", ["", "a", "\"", "\\", "\b\f\n\r\t", "\u0000\u0001\u001f", "\u007f", "<>&'", "  ", "é", "\u{1f600}", "﻿", "/", "\u{10ffff}"]],
+  ["strings", ["", "a", "\"", "\\", "\b\f\n\r\t", "\u0000\u0001\u001f", "\u007f", "<>&'", "  ", "é", "\u{1f600}", "\ufeff", "/", "\u{10ffff}"]],
   ["key order: UTF-16, not UTF-8", { "\u{10000}": 1, "￿": 2, "": 3, z: 4, a: 5, aa: 6, B: 7, "": 8, "é": 9, "1": 10, "10": 11, "2": 12 }],
   ["bytes", { empty: new Uint8Array(), one: bytes(1), two: bytes(2), three: bytes(3), many: bytes(70) }],
   ["links", { v1: cid1, v0: cid0, list: [cid1, cid0] }],

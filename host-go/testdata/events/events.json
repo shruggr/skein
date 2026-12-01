@@ -1,0 +1,2018 @@
+{
+ "queries": [
+  {
+   "route": "/events",
+   "query": "",
+   "last": null,
+   "path": {
+    "name": "",
+    "prefix": true
+   },
+   "q": {
+    "name": "",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events",
+   "query": "limit=2",
+   "last": null,
+   "path": {
+    "name": "",
+    "prefix": true
+   },
+   "q": {
+    "name": "",
+    "prefix": true,
+    "after": null,
+    "limit": 2,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/",
+   "query": "",
+   "last": null,
+   "path": {
+    "name": "",
+    "prefix": true
+   },
+   "q": {
+    "name": "",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/",
+   "query": "limit=2",
+   "last": null,
+   "path": {
+    "name": "",
+    "prefix": true
+   },
+   "q": {
+    "name": "",
+    "prefix": true,
+    "after": null,
+    "limit": 2,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pools",
+   "query": "",
+   "last": null,
+   "path": {
+    "name": "amm/pools",
+    "prefix": false
+   },
+   "q": {
+    "name": "amm/pools",
+    "prefix": false,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pools",
+   "query": "limit=2",
+   "last": null,
+   "path": {
+    "name": "amm/pools",
+    "prefix": false
+   },
+   "q": {
+    "name": "amm/pools",
+    "prefix": false,
+    "after": null,
+    "limit": 2,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=5&latest=1",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 5,
+    "latest": true
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=5&latest=1",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 5,
+    "latest": true
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=5&latest=1",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 5,
+    "latest": true
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=5&latest=1",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 5,
+    "latest": true
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=5&latest=1",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=0",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "limit: a whole number of events, 1 or more"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=0",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "limit: a whole number of events, 1 or more"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=0",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "limit: a whole number of events, 1 or more"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=0",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "limit: a whole number of events, 1 or more"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=0",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=05",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "limit: a whole number of events, 1 or more"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=05",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "limit: a whole number of events, 1 or more"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=05",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "limit: a whole number of events, 1 or more"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=05",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "limit: a whole number of events, 1 or more"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=05",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=99999999999999999999",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 100000000000000000000,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=99999999999999999999",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 100000000000000000000,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=99999999999999999999",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 100000000000000000000,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=99999999999999999999",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 100000000000000000000,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=99999999999999999999",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=yes",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "latest: 1 (the last per name) or 0"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=yes",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "latest: 1 (the last per name) or 0"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=yes",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "latest: 1 (the last per name) or 0"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=yes",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "latest: 1 (the last per name) or 0"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=yes",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=0",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=0",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=0",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=0",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=0",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=1&latest=0",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": true
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=1&latest=0",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": true
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=1&latest=0",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": true
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=1&latest=0",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": true
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "latest=1&latest=0",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=nonsense",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"nonsense\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=nonsense",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"nonsense\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=nonsense",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"nonsense\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=nonsense",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=nonsense",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 1,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 1,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 1,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=7.0.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy&limit=2",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 7,
+     "i": 0,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 2,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=7.0.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy&limit=2",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 7,
+     "i": 0,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 2,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=7.0.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy&limit=2",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 7,
+     "i": 0,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 2,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=7.0.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy&limit=2",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 2,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=7.0.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy&limit=2",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.2.3.4",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.2.3.4\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.2.3.4",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.2.3.4\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.2.3.4",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.2.3.4\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.2.3.4",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.2.3.4",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=01.002.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 1,
+     "i": 2,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=01.002.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 1,
+     "i": 2,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=01.002.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 1,
+     "i": 2,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=01.002.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=01.002.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.QmPZ9gcCEpqKTo6aq61g2nXGUhM4iCL3ewB6LDXZCtioEB",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.1.QmPZ9gcCEpqKTo6aq61g2nXGUhM4iCL3ewB6LDXZCtioEB\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.QmPZ9gcCEpqKTo6aq61g2nXGUhM4iCL3ewB6LDXZCtioEB",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.1.QmPZ9gcCEpqKTo6aq61g2nXGUhM4iCL3ewB6LDXZCtioEB\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.QmPZ9gcCEpqKTo6aq61g2nXGUhM4iCL3ewB6LDXZCtioEB",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.1.QmPZ9gcCEpqKTo6aq61g2nXGUhM4iCL3ewB6LDXZCtioEB\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.QmPZ9gcCEpqKTo6aq61g2nXGUhM4iCL3ewB6LDXZCtioEB",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.QmPZ9gcCEpqKTo6aq61g2nXGUhM4iCL3ewB6LDXZCtioEB",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.zdpuAyvkgEDQm9TenwGkd5eNaosSxjgEYd8QatfPetgB1CdEZ",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.1.zdpuAyvkgEDQm9TenwGkd5eNaosSxjgEYd8QatfPetgB1CdEZ\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.zdpuAyvkgEDQm9TenwGkd5eNaosSxjgEYd8QatfPetgB1CdEZ",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.1.zdpuAyvkgEDQm9TenwGkd5eNaosSxjgEYd8QatfPetgB1CdEZ\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.zdpuAyvkgEDQm9TenwGkd5eNaosSxjgEYd8QatfPetgB1CdEZ",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.1.zdpuAyvkgEDQm9TenwGkd5eNaosSxjgEYd8QatfPetgB1CdEZ\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.zdpuAyvkgEDQm9TenwGkd5eNaosSxjgEYd8QatfPetgB1CdEZ",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.zdpuAyvkgEDQm9TenwGkd5eNaosSxjgEYd8QatfPetgB1CdEZ",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.f01711220abcd",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.1.f01711220abcd\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.f01711220abcd",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.1.f01711220abcd\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.f01711220abcd",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.1.f01711220abcd\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.f01711220abcd",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.f01711220abcd",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.k2jmtxw8rjh1z69c6not6rgm6rgcrdi0n3vmhm8g5ru8m3kj8tjpfi2y",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 1,
+     "i": 1,
+     "thread": "01701220c3c4733ec8affd06cff698cd4287c5f673b50f91ff7684b2efe2f7ee35efbe4a"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.k2jmtxw8rjh1z69c6not6rgm6rgcrdi0n3vmhm8g5ru8m3kj8tjpfi2y",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 1,
+     "i": 1,
+     "thread": "01701220c3c4733ec8affd06cff698cd4287c5f673b50f91ff7684b2efe2f7ee35efbe4a"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.k2jmtxw8rjh1z69c6not6rgm6rgcrdi0n3vmhm8g5ru8m3kj8tjpfi2y",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 1,
+     "i": 1,
+     "thread": "01701220c3c4733ec8affd06cff698cd4287c5f673b50f91ff7684b2efe2f7ee35efbe4a"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.k2jmtxw8rjh1z69c6not6rgm6rgcrdi0n3vmhm8g5ru8m3kj8tjpfi2y",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.k2jmtxw8rjh1z69c6not6rgm6rgcrdi0n3vmhm8g5ru8m3kj8tjpfi2y",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52z",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52z\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52z",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52z\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52z",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"1.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52z\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52z",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "after=1.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52z",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=1&limit=x",
+   "last": null,
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 1,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=1&limit=x",
+   "last": "",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 1,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=1&limit=x",
+   "last": "  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": null,
+    "limit": 1,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=1&limit=x",
+   "last": "  9.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy  ",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "name": "amm/pool/",
+    "prefix": true,
+    "after": {
+     "s": 9,
+     "i": 1,
+     "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace"
+    },
+    "limit": 1,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/pool/",
+   "query": "limit=1&limit=x",
+   "last": "bad",
+   "path": {
+    "name": "amm/pool/",
+    "prefix": true
+   },
+   "q": {
+    "problem": "after: \"bad\" is not an event's place (<s>.<i>.<thread>)"
+   }
+  },
+  {
+   "route": "/events/amm/a%2Fb",
+   "query": "",
+   "last": null,
+   "path": {
+    "name": "amm/a/b",
+    "prefix": false
+   },
+   "q": {
+    "name": "amm/a/b",
+    "prefix": false,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm/a%2Fb",
+   "query": "limit=2",
+   "last": null,
+   "path": {
+    "name": "amm/a/b",
+    "prefix": false
+   },
+   "q": {
+    "name": "amm/a/b",
+    "prefix": false,
+    "after": null,
+    "limit": 2,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/amm//x",
+   "query": "",
+   "last": null,
+   "path": {
+    "problem": "\"amm//x\": an empty segment"
+   },
+   "q": {
+    "problem": "\"amm//x\": an empty segment"
+   }
+  },
+  {
+   "route": "/events/amm//x",
+   "query": "limit=2",
+   "last": null,
+   "path": {
+    "problem": "\"amm//x\": an empty segment"
+   },
+   "q": {
+    "problem": "\"amm//x\": an empty segment"
+   }
+  },
+  {
+   "route": "/events/amm/a%20b",
+   "query": "",
+   "last": null,
+   "path": {
+    "problem": "\"amm/a b\": a name has no space or NUL"
+   },
+   "q": {
+    "problem": "\"amm/a b\": a name has no space or NUL"
+   }
+  },
+  {
+   "route": "/events/amm/a%20b",
+   "query": "limit=2",
+   "last": null,
+   "path": {
+    "problem": "\"amm/a b\": a name has no space or NUL"
+   },
+   "q": {
+    "problem": "\"amm/a b\": a name has no space or NUL"
+   }
+  },
+  {
+   "route": "/events/a%00",
+   "query": "",
+   "last": null,
+   "path": {
+    "problem": "\"a\\u0000\": a name has no space or NUL"
+   },
+   "q": {
+    "problem": "\"a\\u0000\": a name has no space or NUL"
+   }
+  },
+  {
+   "route": "/events/a%00",
+   "query": "limit=2",
+   "last": null,
+   "path": {
+    "problem": "\"a\\u0000\": a name has no space or NUL"
+   },
+   "q": {
+    "problem": "\"a\\u0000\": a name has no space or NUL"
+   }
+  },
+  {
+   "route": "/events/%zz",
+   "query": "",
+   "last": null,
+   "path": {
+    "problem": "/events/%zz: not a name (a bad %-escape)"
+   },
+   "q": {
+    "problem": "/events/%zz: not a name (a bad %-escape)"
+   }
+  },
+  {
+   "route": "/events/%zz",
+   "query": "limit=2",
+   "last": null,
+   "path": {
+    "problem": "/events/%zz: not a name (a bad %-escape)"
+   },
+   "q": {
+    "problem": "/events/%zz: not a name (a bad %-escape)"
+   }
+  },
+  {
+   "route": "/eventsx",
+   "query": "",
+   "last": null,
+   "path": null,
+   "q": null
+  },
+  {
+   "route": "/eventsx",
+   "query": "limit=2",
+   "last": null,
+   "path": null,
+   "q": null
+  },
+  {
+   "route": "/amm/pools",
+   "query": "",
+   "last": null,
+   "path": null,
+   "q": null
+  },
+  {
+   "route": "/amm/pools",
+   "query": "limit=2",
+   "last": null,
+   "path": null,
+   "q": null
+  },
+  {
+   "route": "/events/a/",
+   "query": "",
+   "last": null,
+   "path": {
+    "name": "a/",
+    "prefix": true
+   },
+   "q": {
+    "name": "a/",
+    "prefix": true,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/a/",
+   "query": "limit=2",
+   "last": null,
+   "path": {
+    "name": "a/",
+    "prefix": true
+   },
+   "q": {
+    "name": "a/",
+    "prefix": true,
+    "after": null,
+    "limit": 2,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events//",
+   "query": "",
+   "last": null,
+   "path": {
+    "problem": "\"/\": an empty segment"
+   },
+   "q": {
+    "problem": "\"/\": an empty segment"
+   }
+  },
+  {
+   "route": "/events//",
+   "query": "limit=2",
+   "last": null,
+   "path": {
+    "problem": "\"/\": an empty segment"
+   },
+   "q": {
+    "problem": "\"/\": an empty segment"
+   }
+  },
+  {
+   "route": "/events/%C3%BC/x",
+   "query": "",
+   "last": null,
+   "path": {
+    "name": "ü/x",
+    "prefix": false
+   },
+   "q": {
+    "name": "ü/x",
+    "prefix": false,
+    "after": null,
+    "limit": 0,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/%C3%BC/x",
+   "query": "limit=2",
+   "last": null,
+   "path": {
+    "name": "ü/x",
+    "prefix": false
+   },
+   "q": {
+    "name": "ü/x",
+    "prefix": false,
+    "after": null,
+    "limit": 2,
+    "latest": false
+   }
+  },
+  {
+   "route": "/events/a%2F",
+   "query": "",
+   "last": null,
+   "path": {
+    "problem": "\"a/\": an empty segment"
+   },
+   "q": {
+    "problem": "\"a/\": an empty segment"
+   }
+  },
+  {
+   "route": "/events/a%2F",
+   "query": "limit=2",
+   "last": null,
+   "path": {
+    "problem": "\"a/\": an empty segment"
+   },
+   "q": {
+    "problem": "\"a/\": an empty segment"
+   }
+  },
+  {
+   "route": "/events/a%2F%2Fb",
+   "query": "",
+   "last": null,
+   "path": {
+    "problem": "\"a//b\": an empty segment"
+   },
+   "q": {
+    "problem": "\"a//b\": an empty segment"
+   }
+  },
+  {
+   "route": "/events/a%2F%2Fb",
+   "query": "limit=2",
+   "last": null,
+   "path": {
+    "problem": "\"a//b\": an empty segment"
+   },
+   "q": {
+    "problem": "\"a//b\": an empty segment"
+   }
+  }
+ ],
+ "places": [
+  {
+   "id": "7.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "place": {
+    "s": 7,
+    "i": 1,
+    "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace",
+    "id": "7.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy"
+   }
+  },
+  {
+   "id": "7.2.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "place": null
+  },
+  {
+   "id": "1.1.QmPZ9gcCEpqKTo6aq61g2nXGUhM4iCL3ewB6LDXZCtioEB",
+   "place": null
+  },
+  {
+   "id": "1.1.zdpuAyvkgEDQm9TenwGkd5eNaosSxjgEYd8QatfPetgB1CdEZ",
+   "place": null
+  },
+  {
+   "id": "1.1.f01711220abcd",
+   "place": null
+  },
+  {
+   "id": "1.1.k2jmtxw8rjh1z69c6not6rgm6rgcrdi0n3vmhm8g5ru8m3kj8tjpfi2y",
+   "place": {
+    "s": 1,
+    "i": 1,
+    "thread": "01701220c3c4733ec8affd06cff698cd4287c5f673b50f91ff7684b2efe2f7ee35efbe4a",
+    "id": "1.1.bafybeigdyrzt5sfp7udm75uyzvbiprpwoo2q7ep7o2clf37c67xdl356ji"
+   }
+  },
+  {
+   "id": "0.0.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "place": {
+    "s": 0,
+    "i": 0,
+    "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace",
+    "id": "0.0.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy"
+   }
+  },
+  {
+   "id": "9007199254740993.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "place": {
+    "s": 9007199254740992,
+    "i": 1,
+    "thread": "01711220c7d01489080858c500065836c658f847a6ca67c4864619212be4f8200e4bbace",
+    "id": "9007199254740992.1.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy"
+   }
+  },
+  {
+   "id": "1.1.b",
+   "place": null
+  },
+  {
+   "id": "1.1.bafy",
+   "place": null
+  },
+  {
+   "id": "-1.0.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+   "place": null
+  }
+ ],
+ "script": [
+  "1 id: 4.0.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\nevent: amm/price/a\ndata: {\"app\":\"amm\",\"event\":\"amm/price/a\",\"kind\":\"event\",\"value\":0}\n\n",
+  "1 id: 5.0.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\nevent: amm/price/a\ndata: {\"app\":\"amm\",\"event\":\"amm/price/a\",\"kind\":\"event\",\"value\":1}\n\n",
+  "2 id: 4.0.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\nevent: amm/price/a\ndata: {\"app\":\"amm\",\"event\":\"amm/price/a\",\"kind\":\"event\",\"value\":0}\n\n",
+  "1 id: 6.0.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\nevent: amm/price/a\ndata: {\"app\":\"amm\",\"event\":\"amm/price/a\",\"kind\":\"event\",\"value\":2}\n\n",
+  "2 id: 7.0.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\nevent: amm/volume/a\ndata: {\"app\":\"amm\",\"event\":\"amm/volume/a\",\"kind\":\"event\",\"value\":3}\n\n",
+  "1 id: 8.0.bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\nevent: amm/price/c\ndata: {\"app\":\"amm\",\"event\":\"amm/price/c\",\"k\":\"v\",\"kind\":\"event\"}\n\n",
+  "1 end"
+ ],
+ "read": {
+  "cid": "bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+  "record": "a46361707063616d6d646b696e64656576656e74656576656e746b616d6d2f70726963652f616576616c756500",
+  "live": [
+   [
+    1,
+    "amm/price/a",
+    5,
+    0
+   ],
+   [
+    0,
+    "amm/price/a",
+    4,
+    0
+   ],
+   [
+    2,
+    "amm/price/a",
+    6,
+    0
+   ],
+   [
+    2,
+    "amm/price/a",
+    6,
+    0
+   ],
+   [
+    3,
+    "amm/volume/a",
+    7,
+    0
+   ],
+   [
+    4,
+    "subscribe",
+    7,
+    1
+   ],
+   [
+    5,
+    "amm/price/b",
+    7,
+    2,
+    "other"
+   ]
+  ]
+ }
+}
