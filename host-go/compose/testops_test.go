@@ -37,7 +37,7 @@ import (
 )
 
 // allTestOps: every op I.19 names (the host's, built or not yet), and Open Exchange's two.
-var allTestOps = []string{"settled", "create", "headers", "routes", "holders", "submit", "local", "proof", "status", "catchup",
+var allTestOps = []string{"settled", "create", "headers", "routes", "holders", "submit", "local", "proof", "status", "event", "catchup",
 	"chain-tip", "hydrate", "forget-sessions", "p2p", "p2p-declare", "p2p-connect", "p2p-subscribers", "p2p-fetch", "p2p-fetch-body",
 	"sync-reconnect", "frames", "fault", "idle", "folds-ensure"}
 
@@ -404,7 +404,36 @@ func TestTestOps(t *testing.T) {
 		t.Fatalf("status: %v", s)
 	}
 
-	t.Logf("submit %v · local claim %v · second claim %v · a stranger %v · proof %v · status %v", sv, la, lr, ls, pa, st)
+	// event: Host.AdmitEvent. An instance from an image with the test app (its event row next/event): the event
+	// committed (its entry the log's tip); an event no row takes, refused as the library refuses it (nothing
+	// written, so the call made again answers the same); a record that is not a map; no instance.
+	ok(t, op(t, h, map[string]any{"op": "create", "handle": "e", "dir": appImageDir(t), "owner": owner.IdentityKey()}))
+	ev := map[string]any{"kind": "event", "n": int64(1)}
+	eb, _ := cbor.Encode(ev)
+	ea := ok(t, op(t, h, map[string]any{"op": "event", "handle": "e", "name": "next/event", "event": b64(eb)}))
+	le, _ := h.Hydrate("e")
+	etip, _ := le.Machine.Tip()
+	if ea["entry"] != cbor.CID(etip).String() || len(ea) != 1 {
+		t.Fatalf("event committed: %v (tip %s)", ea, cbor.CID(etip))
+	}
+	er := ok(t, op(t, h, map[string]any{"op": "event", "handle": "e", "name": "next/no-such-event", "event": b64(eb)}))
+	_, eerr := h.AdmitEvent("e", "next/no-such-event", ev)
+	var erf *door.Refused
+	if !errors.As(eerr, &erf) {
+		t.Fatalf("an event no row takes, by the library: %v", eerr)
+	}
+	if er["refused"] != true || er["entry"] != nil || er["status"] != json.Number(itoa(erf.Answer.Status)) || str(er["code"]) != erf.Answer.Code || str(er["reason"]) != erf.Answer.Reason {
+		t.Fatalf("event refused: op %v, library %+v", er, erf.Answer)
+	}
+	if etip2, _ := le.Machine.Tip(); !bytes.Equal(etip2, etip) {
+		t.Fatal("a refused event wrote an entry")
+	}
+	refused(t, op(t, h, map[string]any{"op": "event", "handle": "e", "name": "next/event", "event": b64([]byte{0x01})}), "event: event is not a record (a map)")
+	refused(t, op(t, h, map[string]any{"op": "event", "handle": "e", "name": "next/event"}), "event: event missing")
+	_, zerr := h.AdmitEvent("zz", "next/event", ev)
+	refused(t, op(t, h, map[string]any{"op": "event", "handle": "zz", "name": "next/event", "event": b64(eb)}), zerr.Error())
+
+	t.Logf("submit %v · local claim %v · second claim %v · a stranger %v · proof %v · status %v · event %v, %v", sv, la, lr, ls, pa, st, ea, er)
 
 	// forget-sessions
 	h.Front.Sessions().Put("a", "nonce", authSession())
@@ -419,6 +448,31 @@ func TestTestOps(t *testing.T) {
 	if a := raw(t, h, `{"op":"message"}`); a != `{"ok":false,"error":"a message names its instance (handle)"}`+"\n" {
 		t.Fatalf("message: %q", a)
 	}
+}
+
+// appImageDir: an image directory with the default image's rows and the test app (programs/test/next-app, its
+// event row next/event) installed by folder, as host_test.go appImage writes one.
+func appImageDir(t *testing.T) string {
+	t.Helper()
+	def := defaultImageDir(t)
+	next, err := filepath.Abs(filepath.Join(def, "..", "..", "programs", "test", "next-app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := filepath.Join(t.TempDir(), "app")
+	if err := os.MkdirAll(filepath.Join(d, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := os.ReadFile(filepath.Join(def, "etc", "routes.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range map[string][]byte{"routes.json": rows, "config.json": []byte("{}"), "apps.json": []byte(`{"install":[` + strconv.Quote(next) + `]}`)} {
+		if err := os.WriteFile(filepath.Join(d, "etc", name), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return d
 }
 
 func str(v any) string { s, _ := v.(string); return s }

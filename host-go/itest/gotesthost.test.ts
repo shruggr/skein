@@ -40,6 +40,7 @@ const canned = {
   ],
   proof: [{ taken: true, entry: CID1 }, { taken: false }],
   status: [{ entry: CID2 }],
+  event: [{ entry: CID1 }, { refused: true, status: 409, code: "ERR_HAS_TOKEN", reason: "a token here already" }],
   catchup: [{ published: [{ topic: "tm_demo", body: b64(dagCbor.encode({ kind: "admit", txid: "t1" })) }] }],
   p2p: [{ peerId: "16Uiu2HAm", addrs: ["/ip4/127.0.0.1/tcp/1"], handlesOn: ["a", "c"] }],
   "p2p-fetch": [{ status: 200, headers: { "content-type": "text/plain" }, body: b64("hi") }],
@@ -158,9 +159,10 @@ test("against the stub: each member → its I.19 op (checked by the stub) or its
   assert.equal(h.origin("ov"), `http://ov.localhost:${h.router.port}`);
   assert.equal(h.origin(`${"ab".repeat(32)}_0`), `${h.base}/@${"ab".repeat(32)}_0`);
   // Not mapped: by name.
-  assert.throws(() => (h.router as unknown as { createInstance: unknown }).createInstance, /not mapped: router.createInstance/);
+  assert.throws(() => (h.router as unknown as { stopInstance: unknown }).stopInstance, /not mapped: router.stopInstance/);
   assert.throws(() => (h.router.events as unknown as { subscribe: unknown }).subscribe, /not mapped: router.events.subscribe/);
-  assert.throws(() => (h.router as unknown as { o: unknown }).o, /not mapped: router.o/);
+  assert.throws(() => (h.router.o as unknown as { claimer: unknown }).claimer, /not mapped: router.o.claimer/);
+  assert.throws(() => { (h.router.o as unknown as { arc: unknown }).arc = 1; }, /not mapped: setting router.o.arc/);
 
   // What the adapter sent: every line an I.19 request (the stub's check), in order.
   const rs = requests(h.home);
@@ -191,6 +193,58 @@ test("against the stub: each member → its I.19 op (checked by the stub) or its
   assert.ok(!(h2.router instanceof Router), "a reuse keeps the kind: go");
   assert.equal(h2.keyOf("ov").toHex(), h.keyOf("ov").toHex());
   assert.ok(h2.db.get("ov"), "host.db kept");
+});
+
+test("against the stub: the app tests' members — router.o.imagesDir, createInstance, startInstance, admitEvent, beacons; a reuse of a home the test made, its key file and keyOf checked", { timeout: 120_000 }, async (t) => {
+  resetHostOrder();
+  process.env.SKEIN_TEST_HOSTS = "go";
+  // A home the test made itself, with its own host.key (skein-amm next-token.ts): the next place, one-key mode.
+  const home = mkdtempSync(join(tmpdir(), "gh11-apptests-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const key = PrivateKey.fromHex("7f".repeat(32));
+  writeFileSync(join(home, "host.key"), `${key.toHex()}\n`);
+  const h = await testHost(t, { network: "regtest", reuse: { home, keyOf: (x: string) => (x === "other" ? PrivateKey.fromHex("01".repeat(32)) : key) } });
+  assert.equal(h.home, home);
+  assert.ok(readFileSync(join(home, "host.env"), "utf8").includes(`SKEIN_KEY_FILE=${join(home, "host.key")}\n`), "the home's host.key: one-key mode");
+  assert.ok(!existsSync(join(home, "master.key")), "no master.key written");
+  // router.o: imagesDir only.
+  assert.equal(h.router.o.imagesDir, undefined);
+  h.router.o.imagesDir = "/the/images";
+  // createInstance → op create (the image under imagesDir; owner when owned) then op hydrate; its answer in Node's shape.
+  const made = await h.router.createInstance(`${"ab".repeat(32)}_0`, h.ownerId, { image: "token", owned: true, topics: ["tm_a"], libp2p: true });
+  assert.deepEqual(made, { handle: `${"ab".repeat(32)}_0`, identity: canned.create[0]!.identity, url: h.origin(`${"ab".repeat(32)}_0`) });
+  await h.router.createInstance("u", h.ownerId);
+  await assert.rejects(h.router.createInstance("x", h.ownerId, { claim: {} } as never), /not mapped: router.createInstance option claim/);
+  await assert.rejects(h.router.createInstance("other", h.ownerId, { owned: true }), /not mapped: reuse\.keyOf\("other"\) is not the Go host's key for other/);
+  // startInstance → host.db's topics and status (the TS HostDb), then op hydrate.
+  h.db.setStatus("u", "disabled");
+  const st = await h.router.startInstance("u", { topics: ["tm_u", "ls_u"] });
+  assert.deepEqual(st, { handle: "u", started: true, url: h.origin("u") });
+  assert.equal(h.db.get("u")!.topics, JSON.stringify(["tm_u", "ls_u"]));
+  assert.equal(h.db.get("u")!.status, "enabled");
+  await h.router.startInstance("u");
+  assert.equal(h.db.get("u")!.topics, JSON.stringify(["tm_u", "ls_u"]), "no topics: kept");
+  await assert.rejects(h.router.startInstance("u", { topics: ["a", "a"] }), /topics: the overlay names the host routes to it/);
+  await assert.rejects(h.router.startInstance("nobody"), /no instance nobody/);
+  // admitEvent → op event: the entry; refused → DoorAnswered.
+  const ev = { kind: "deploy", beef: new Uint8Array([1, 2]) };
+  assert.equal((await h.router.admitEvent("u", "amm/deploy", ev)).toString(), CID1);
+  await assert.rejects(h.router.admitEvent("u", "amm/deploy", ev), (x) => x instanceof DoorAnswered && x.answer.status === 409 && x.answer.code === "ERR_HAS_TOKEN" && x.answer.reason === "a token here already");
+  // beacons: a host with no libp2p has none (router.ts foldBeacons), no store read; kernel.call: "head" only.
+  const l = await h.router.hydrate("u");
+  assert.deepEqual(l.beacons, []);
+  await assert.rejects(l.kernel.call("grant", {}), /not mapped: kernel.call\("grant"\)/);
+  const ops = sent(home);
+  assert.deepEqual(requests(home).filter((x) => x.problem), [], "no request the stub refused");
+  assert.deepEqual(ops.map((o) => o.op), ["create", "hydrate", "create", "hydrate", "hydrate", "hydrate", "event", "event", "hydrate"]);
+  assert.deepEqual(ops[0], { op: "create", handle: `${"ab".repeat(32)}_0`, dir: "/the/images/token", owner: h.ownerId, topics: ["tm_a"], libp2p: "on" });
+  assert.deepEqual(ops[2], { op: "create", handle: "u", dir: DEFAULT_IMAGE_DIR });
+  assert.deepEqual({ ...ops[6], event: undefined }, { op: "event", handle: "u", name: "amm/deploy", event: undefined });
+  assert.deepEqual(dagCbor.decode(Buffer.from(ops[6]!.event as string, "base64")), ev);
+  // A home the test made with no key file: refused by name.
+  const bare = mkdtempSync(join(tmpdir(), "gh11-apptests-"));
+  t.after(() => rmSync(bare, { recursive: true, force: true }));
+  await assert.rejects(testHost(t, { reuse: { home: bare, keyOf: () => key } }), /not mapped: reuse of .* with no host\.key or master\.key in it/);
 });
 
 test("after the test: every Go process stopped, its home removed", async () => {

@@ -35,7 +35,7 @@ import (
 )
 
 // TestOps names the test-only ops this host answers when SKEIN_TEST_CONTROL=on (I.19, as built).
-var TestOps = []string{"settled", "create", "headers", "routes", "holders", "submit", "local", "proof", "status", "chain-tip", "hydrate", "forget-sessions"}
+var TestOps = []string{"settled", "create", "headers", "routes", "holders", "submit", "local", "proof", "status", "event", "chain-tip", "hydrate", "forget-sessions"}
 
 type testOp struct {
 	fields map[string]string // field → kind ("string", "number", "strings", "on|off"); a "?" suffix: optional
@@ -191,6 +191,31 @@ var testOps = map[string]testOp{
 			return nil, err
 		}
 		entry, err := h.Host.StatusRequest(a.str("handle"), b)
+		if err != nil {
+			return nil, err
+		}
+		return door.Obj{{K: "entry", V: cbor.CID(entry).String()}}, nil
+	}},
+	// event: Router.admitEvent (router.ts:585-592) → Host.AdmitEvent: an event from the host's own wiring (a deploy
+	// BEEF, …), {event, name} through CHECK then COMMIT. event: the record's dag-cbor. Committed → {entry}; refused
+	// (nothing written) → {refused: true, status, code?, reason?}, as `local` answers a refusal beside "ok".
+	"event": {map[string]string{"handle": "string", "name": "string", "event": "string"}, func(h *Host, a args) (any, error) {
+		ev, err := a.record("event")
+		if err != nil {
+			return nil, err
+		}
+		entry, err := h.Host.AdmitEvent(a.str("handle"), a.str("name"), ev)
+		var refused *door.Refused
+		if errors.As(err, &refused) {
+			o := door.Obj{{K: "refused", V: true}, {K: "status", V: refused.Answer.Status}}
+			if refused.Answer.Code != "" {
+				o = append(o, door.KV{K: "code", V: refused.Answer.Code})
+			}
+			if refused.Answer.Reason != "" {
+				o = append(o, door.KV{K: "reason", V: refused.Answer.Reason})
+			}
+			return o, nil
+		}
 		if err != nil {
 			return nil, err
 		}

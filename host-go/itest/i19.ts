@@ -26,6 +26,8 @@ export interface Ops {
   local: { in: { handle: string; record: B64 }; out: { entry?: string; status: number; code?: string; reason?: string; body: B64 } };
   proof: { in: { handle: string; proof: B64 }; out: { taken: boolean; entry?: string } };
   status: { in: { handle: string; body: B64 }; out: { entry: string } };
+  /** Router.admitEvent → Host.AdmitEvent: `event` the record's dag-cbor. Committed: {entry}; refused (nothing written): {refused: true, status, code?, reason?}. */
+  event: { in: { handle: string; name: string; event: B64 }; out: { entry?: string; refused?: true; status?: number; code?: string; reason?: string } };
   catchup: { in: { handle: string }; out: { published: Array<{ topic: string; body: B64 }> } };
   "chain-tip": { in: { handle?: string }; out: { height: number; hash: string; root: string } };
   hydrate: { in: { handle: string }; out: Record<string, never> };
@@ -58,6 +60,7 @@ export const FIELDS: { [K in OpName]: Record<string, `${Kind}` | `${Kind}?`> } =
   local: { handle: "string", record: "string" },
   proof: { handle: "string", proof: "string" },
   status: { handle: "string", body: "string" },
+  event: { handle: "string", name: "string", event: "string" },
   catchup: { handle: "string" },
   "chain-tip": { handle: "string?" },
   hydrate: { handle: "string" },
@@ -75,7 +78,7 @@ export const FIELDS: { [K in OpName]: Record<string, `${Kind}` | `${Kind}?`> } =
 
 const B64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 /** The base64 fields (bytes or a record's dag-cbor): checked as base64 by the stub. */
-const B64_FIELDS: Partial<Record<OpName, string[]>> = { submit: ["beef"], local: ["record"], proof: ["proof"], status: ["body"], "p2p-fetch": ["body"], headers: ["raws"] };
+const B64_FIELDS: Partial<Record<OpName, string[]>> = { submit: ["beef"], local: ["record"], proof: ["proof"], status: ["body"], event: ["event"], "p2p-fetch": ["body"], headers: ["raws"] };
 
 /** Why `msg` is not a request I.19 defines, or undefined when it is one (every field known, every kind right). */
 export function checkRequest(msg: unknown): string | undefined {

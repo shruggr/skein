@@ -1,7 +1,8 @@
 // The Go host behind skein's own reference tests (plan-go-host-g3-g5.md D "GH11", G4, G3). Loaded in place of
 // src/host/testhost.ts by use-go-host.ts (a resolve hook: nothing under src/ is edited), it exports everything
 // testhost.ts exports. `testHost(t, o)` gives, per call in order, the host SKEIN_TEST_HOSTS names (go | node, comma-
-// separated; past the list's end its last; unset: go; a `reuse` restart keeps the kind of the home it reuses):
+// separated; past the list's end its last; unset: go; a `reuse` restart keeps the kind of the home it reuses, and a reuse
+// of a home the test made itself takes the next place, its keys the home's own key file):
 //
 //   node — testhost.ts's own testHost, unchanged (the Node host in this process);
 //   go-pebble — the same Go host with its store on the Pebble engine (host.env SKEIN_STORE_PEBBLE=<home>/store.pebble);
@@ -31,7 +32,7 @@ import { DoorAnswered } from "../../src/host/door-answer.ts";
 import { idOf, type Delivered } from "../../src/host/events.ts";
 import { HostDb, pathOnly } from "../../src/host/instances.ts";
 import { instanceView, readApp } from "../../src/host/install.ts";
-import { LOOPBACK_LISTEN } from "../../src/host/p2p.ts";
+import { beaconsOf, LOOPBACK_LISTEN, type Beacon } from "../../src/host/p2p.ts";
 import { Signer } from "../../src/host/signer.ts";
 import { openStoreFile } from "../../src/host/stores.ts";
 import { storeSpec, type EventsQuery } from "../../src/runtime/index-store.ts";
@@ -64,12 +65,15 @@ let perTest = new WeakMap<object, { n: number; hosts: Array<{ kind: HostKind; h:
 const kindOfHome = new Map<string, HostKind>();
 /** The adapter's own tests: the next testHost() of any test takes SKEIN_TEST_HOSTS's first place again. */
 export function resetHostOrder(): void { perTest = new WeakMap(); }
-/** The kind of the next testHost() call of test `t` (a `reuse` takes its home's and takes no place in the list). */
+/**
+ * The kind of the next testHost() call of test `t`: a `reuse` of a home a testHost() of this process made takes that
+ * home's kind and no place in the list; a reuse of a home the test made itself (testhost.ts takes any home) takes the
+ * next place, as a fresh host does.
+ */
 function nextKind(t: T, o: Options): HostKind {
   if (o.reuse) {
     const k = kindOfHome.get(o.reuse.home);
-    if (!k) throw new Error(`reuse: ${o.reuse.home} is no home a testHost() of this process made`);
-    return k;
+    if (k) return k;
   }
   const kinds = hostKinds();
   return kinds[Math.min(testOf(t).n++, kinds.length - 1)]!;
@@ -247,18 +251,26 @@ async function goHost(t: T, o: Options, pebble: boolean): Promise<TestHost> {
   const home = o.reuse?.home ?? await fs.mkdtemp(join(tmpdir(), "skein-gohost-"));
   if (!o.reuse) t.after(async () => { for (const r of [...live.get(home) ?? []]) await r.stop(); await fs.rm(home, { recursive: true, force: true }); });
   // Keys: one-key (libp2p "one-key") — host.key, every instance's key; else master.key, each instance's key derived (signer.ts).
+  // A reuse takes the home's own key file: the first host's, or — a home the test made itself — the one the test wrote
+  // there (host.key → one-key mode, else master.key). The Go host takes an instance's key from that file only, so the
+  // test's `reuse.keyOf(handle)` must be the host's key for the handle: checked when an instance is made (keyCheck).
   const oneKeyFile = join(home, "host.key"), masterFile = join(home, "master.key");
   if (!o.reuse) await fs.writeFile(o.libp2p === "one-key" ? oneKeyFile : masterFile, `${PrivateKey.fromRandom().toHex().padStart(64, "0")}\n`, { mode: 0o600 });
   const oneKey = existsSync(oneKeyFile);
+  if (!oneKey && !existsSync(masterFile)) throw new Error(`not mapped: reuse of ${home} with no host.key or master.key in it — the Go host takes its instances' keys from the home's key file (host.key: one key for every instance; master.key: a key derived per instance), not from reuse.keyOf`);
   const hostKey = PrivateKey.fromHex(readFileSync(oneKey ? oneKeyFile : masterFile, "utf8").trim());
   const signer = oneKey ? Signer.oneKey(hostKey) : new Signer(hostKey);
   const keyOf = (h: string) => (o.reuse ? o.reuse.keyOf(h) : signer.instanceKey(h));
+  const keyCheck = (handle: string) => {
+    if (o.reuse && o.reuse.keyOf(handle).toHex() !== signer.instanceKey(handle).toHex()) throw new Error(`not mapped: reuse.keyOf(${JSON.stringify(handle)}) is not the Go host's key for ${handle} (${oneKey ? "host.key: one key for every instance" : "master.key: the key derived for the handle"}) — the Go host takes an instance's key from its home's key file only`);
+  };
   const ownerKey = o.ownerKey ?? PrivateKey.fromRandom();
   const owner = ephemeralWallet(ownerKey), ownerId = ownerKey.toPublicKey().toString();
   const port = await freePort();
   await fs.writeFile(join(home, "host.env"), hostEnvOf(o, port, oneKey ? oneKeyFile : undefined, pebble ? join(home, "store.pebble") : undefined).join("\n") + "\n");
   const lines: string[] = [];
   const router = new GoRouter(bin, home, port, lines, !!o.libp2p);
+  router.keyCheck = keyCheck;
   let set = live.get(home);
   if (!set) live.set(home, (set = new Set()));
   set.add(router);
@@ -273,10 +285,12 @@ async function goHost(t: T, o: Options, pebble: boolean): Promise<TestHost> {
     home, db, router: proxied, base, owner, ownerKey, ownerId, lines, keyOf,
     /** testhost.ts `instance`: born owned by the owner from the image directory (op create with owner). Its identity. */
     async instance(handle: string, dir = real.DEFAULT_IMAGE_DIR) {
+      keyCheck(handle);
       return (await router.op("create", { handle, dir: resolve(dir), owner: ownerId })).identity;
     },
     /** testhost.ts `image`: unowned, its claim row from anyone (op create). The Go answer is {identity} (Node's is the boot result). */
     async image(handle: string, dir = real.DEFAULT_IMAGE_DIR) {
+      keyCheck(handle);
       return await router.op("create", { handle, dir: resolve(dir) });
     },
     /** testhost.ts `request`: signed by `key` (default the owner's), handed in (messageLocal → op local). */
@@ -333,6 +347,10 @@ export class GoRouter {
   readonly events: { read(handle: string, q: EventsQuery): Promise<Delivered[]> };
   readonly loaded: { get(handle: string): { handle: string } | undefined; has(handle: string): boolean };
   readonly sessions: { forget(handle: string): void };
+  /** Router.o: `imagesDir` only (router.ts:179) — set by a test after the launch (next-token.ts:144); createInstance resolves a named image under it. */
+  readonly o: { imagesDir?: string };
+  /** goHost's check that a reuse's keyOf(handle) is the Go host's key for the handle (an instance being made). */
+  keyCheck: (handle: string) => void = () => {};
 
   constructor(bin: string, home: string, port: number, lines: string[], libp2p: boolean) {
     this.bin = bin; this.home = home; this.port = port; this.lines = lines; this.libp2p = libp2p;
@@ -343,6 +361,7 @@ export class GoRouter {
       has: (handle: string) => !!this.db?.get(handle),
     }, "router.loaded");
     this.sessions = strict({ forget: (handle: string) => { this.opSync("forget-sessions", { handle }); } }, "router.sessions");
+    this.o = strict({ imagesDir: undefined as string | undefined }, "router.o");
   }
 
   // ---- the process
@@ -414,6 +433,52 @@ export class GoRouter {
     await this.op("settled", {});
   }
 
+  /**
+   * Router.createInstance (router.ts:1294-1333) → op create, then op hydrate. Options `image` (the default image, or
+   * `<o.imagesDir>/<image>`: op create resolves it as the Go host's images.Named(default, <imagesDir>)(<image>), the
+   * resolver CreateInstance uses), `owned` (the owner sent: born owned; else unowned, its claim row from anyone),
+   * `topics`, `libp2p`; any other option refused by name. NOT exercised (op create is DB.Add + BootRow, not
+   * Host.CreateInstance): the row born enabled (no disabled → enabled), the "created … from the" line, create.go's
+   * checks (handle, reserved, owner key, domain, a store already there).
+   */
+  async createInstance(handle: string, owner: string, o: { image?: string; owned?: boolean; topics?: string[]; libp2p?: boolean } & Record<string, unknown> = {}): Promise<{ handle: string; identity: string; url: string }> {
+    for (const k of Object.keys(o)) if (!["image", "owned", "topics", "libp2p"].includes(k)) throw new Error(`not mapped: router.createInstance option ${k} — op create has no field for it (gotesthost.ts)`);
+    this.keyCheck(handle);
+    let dir = real.DEFAULT_IMAGE_DIR;
+    if (o.image !== undefined && o.image !== "default") {
+      if (!this.o.imagesDir) throw new Error(`image ${JSON.stringify(o.image)}: this host has the default image`);
+      dir = join(this.o.imagesDir, o.image);
+    }
+    const { identity } = await this.op("create", { handle, dir, ...(o.owned ? { owner } : {}), ...(o.topics ? { topics: o.topics } : {}), ...(o.libp2p !== undefined ? { libp2p: o.libp2p ? "on" as const : "off" as const } : {}) });
+    await this.op("hydrate", { handle });
+    return { handle, identity, url: this.originOf(handle) };
+  }
+
+  /**
+   * Router.startInstance (router.ts:1348-1357; Go Host.StartInstance create.go:289-310): the topics checked as
+   * router.ts topicsArg, host.db's topics (when given) and status `enabled` through the TS HostDb over the Go host's
+   * host.db (the Go host reads host.db per request), then op hydrate. NOT exercised: Host.StartInstance itself, its
+   * "<handle>: started" line.
+   */
+  async startInstance(handle: string, o: { topics?: string[] } = {}): Promise<{ handle: string; started: true; url: string }> {
+    const db = this.db!;
+    if (!db.get(handle)) throw new Error(`no instance ${handle}`);
+    const t: unknown = o.topics;
+    if (t != null && (!Array.isArray(t) || t.some((x) => typeof x !== "string" || !x) || new Set(t).size !== t.length)) throw new Error("topics: the overlay names the host routes to it, [text, …], each non-empty, no duplicates");
+    if (t) db.setTopics(handle, t as string[]);
+    db.setStatus(handle, "enabled");
+    await this.op("hydrate", { handle });
+    return { handle, started: true, url: this.originOf(handle) };
+  }
+
+  /** Router.admitEvent (router.ts:585-592) → op event (Host.AdmitEvent): the entry; refused → DoorAnswered thrown, as Node. */
+  async admitEvent(handle: string, name: string, event: Record<string, unknown>): Promise<CID> {
+    const a = await this.op("event", { handle, name, event: b64(dagCbor.encode(event)) });
+    if (a.refused) throw new DoorAnswered({ kind: "reject", status: a.status ?? 0, fuel: 0, ...(a.code !== undefined ? { code: a.code } : {}), ...(a.reason !== undefined ? { reason: a.reason } : {}) });
+    if (a.entry === undefined) throw new Error("op event: no entry and not refused");
+    return CID.parse(a.entry);
+  }
+
   /** Router.settled: op settled, after what the adapter itself started; then the p2p tap's frames (if a test tapped). */
   async settled(): Promise<void> {
     while (this.pending.size) await Promise.all([...this.pending].map((p) => p.catch(() => {})));
@@ -425,7 +490,13 @@ export class GoRouter {
   /** Router.takeHeaders → op headers. */
   async takeHeaders(raws: Uint8Array[], at: number): Promise<void> { await this.op("headers", { raws: raws.map(b64), at }); }
 
-  /** Router.hydrate → op hydrate; its kernel: routes() → op routes, store → the home's store.sqlite read only. */
+  /**
+   * Router.hydrate → op hydrate; its kernel: routes() → op routes, store → the home's store.sqlite read only,
+   * call("head", name) → the head's tree read from that store (runtime/heads.ts headTree; the kernel's head op
+   * answers the same CID, or null). `beacons` (router.ts Loaded.beacons): [] on a host with no libp2p, else folded from
+   * the store read only (p2p.ts beaconsOf — router.ts foldBeacons :1436-1440). Both are store reads: on Pebble refused
+   * by name (call through `readable`; `beacons` absent, so `strict` names it).
+   */
   async hydrate(handle: string) {
     await this.op("hydrate", { handle });
     const row = this.db!.get(handle);
@@ -435,9 +506,16 @@ export class GoRouter {
     const self = this;
     const kernel = strict({
       routes: async () => ({ rows: await self.op("routes", { handle }) }),
+      call: async (op: string, v?: unknown) => {
+        if (op !== "head" || typeof v !== "string") throw new Error(`not mapped: kernel.call(${JSON.stringify(op)}) — only "head" (a head name) is read, from the store`);
+        return (await headTree(self.storeOf(handle) as never, v)) ?? null;
+      },
       get store(): Store { return self.storeOf(handle); },
     }, `router.hydrate(${handle}).kernel`);
-    return strict({ identity, row, kernel }, `router.hydrate(${handle})`);
+    let beacons: Beacon[] | undefined;
+    if (!this.libp2p) beacons = [];
+    else if (!row.store.startsWith("pebble:")) beacons = await beaconsOf(this.storeOf(handle) as never);
+    return strict({ identity, row, kernel, ...(beacons ? { beacons } : {}) }, `router.hydrate(${handle})`);
   }
 
   /** An instance's set, read only (the TS reader over the Go host's store.sqlite: Node's layout). */

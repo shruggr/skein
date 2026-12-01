@@ -14,7 +14,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { MerklePath, P2PKH, PrivateKey, Script, Transaction, UnlockingScript } from "@bsv/sdk";
 import { placeOf } from "../../src/host/events.ts";
@@ -23,7 +24,8 @@ import { chainHolds } from "../../src/host/sync.ts";
 import { storeSpec } from "../../src/runtime/index-store.ts";
 import { headTree } from "../../src/runtime/heads.ts";
 import type { Store } from "../../src/runtime/store.ts";
-import { goHostBin, imageTree, resetHostOrder, testHost, until } from "./gotesthost.ts";
+import { DoorAnswered } from "../../src/host/door-answer.ts";
+import { goHostBin, imageTree, NEXT_APP, resetHostOrder, testHost, until } from "./gotesthost.ts";
 
 const AGENT_ENV = resolve(import.meta.dirname, "../../..");
 const CHAIN_DIR = process.env.SKEIN_CHAIN_DIR ?? join(AGENT_ENV, "wt-skein-chain-next");
@@ -152,6 +154,89 @@ test("one-key (testHost {libp2p: \"one-key\"}): SKEIN_KEY_FILE in the home; keyO
   const id = async (x: string) => ((await (await fetch(`${h.base}/@${x}/.well-known/skein`)).json()) as { identity: string }).identity;
   assert.equal(await id("a"), h.keyOf("a").toPublicKey().toString());
   assert.equal(await id("b"), await id("a"), "one key for every instance");
+});
+
+// The members the app end-to-end tests reach (skein-amm scripts/e2e/next-token.ts, skein-1color next-1color.ts;
+// plan-apptests-go.md), on both hosts through the adapter, the observations compared: a reuse of a home the test made
+// itself with its own host.key (the instance's key the test's), router.o.imagesDir, createInstance from a named image,
+// admitEvent (committed; refused), kernel.call("head"), hydrate().beacons, startInstance with topics (the bare host's
+// /submit routed by them).
+const appSeen: Partial<Record<"go" | "node", Seen>> = {};
+for (const kind of ["go", "node"] as const) {
+  test(`the app tests' members on the ${kind} host (reuse of the test's home and key, imagesDir, createInstance, admitEvent, kernel.call head, beacons, startInstance topics)`, { skip, timeout: 300_000 }, async (t) => {
+    resetHostOrder();
+    process.env.SKEIN_TEST_HOSTS = kind;
+    const s: Seen = {};
+    const work = mkdtempSync(join(tmpdir(), "gh11-apptests-"));
+    t.after(() => rmSync(work, { recursive: true, force: true }));
+    const home = join(work, "home");
+    mkdirSync(home);
+    const key = PrivateKey.fromHex("5a".repeat(32));
+    writeFileSync(join(home, "host.key"), `${key.toHex()}\n`, { mode: 0o600 });
+    const h = await testHost(t, { network: "regtest", libp2p: true, reuse: { home, keyOf: () => key } });
+    const images = join(work, "images");
+    await imageTree(join(images, "app"), { apps: [NEXT_APP] });
+    h.router.o.imagesDir = images;
+    await h.router.start();
+    const made = await h.router.createInstance("app1", h.ownerId, { image: "app", owned: true });
+    await h.router.settled();
+    s.identityIsTheTests = made.identity === key.toPublicKey().toString();
+    s.url = made.url === h.origin("app1");
+    const l = await h.router.hydrate("app1");
+    const tip = async () => (await l.kernel.store.log.tip())!.toString();
+    const e1 = await h.router.admitEvent("app1", "next/event", { kind: "event", n: 1 });
+    await h.router.settled();
+    s.eventEntryIsTip = e1.toString() === await tip();
+    const before = await tip();
+    await assert.rejects(h.router.admitEvent("app1", "next/no-such-event", { kind: "event", n: 2 }), (x: unknown) => {
+      assert.ok(x instanceof DoorAnswered, String(x));
+      s.refused = { status: x.answer.status, code: x.answer.code, reason: x.answer.reason };
+      return true;
+    });
+    s.refusedWroteNothing = await tip() === before;
+    const grants = await l.kernel.call("head", "grants");
+    const st = openStoreFile(storeSpec(h.db.get("app1")!), { readOnly: true });
+    try { s.headGrants = grants !== null && String(grants) === String(await headTree(st as unknown as Store, "grants")); } finally { await st.close(); }
+    s.headNone = await l.kernel.call("head", "no/such/head");
+    s.beacons = (await h.router.hydrate("app1")).beacons.length;
+    const submit = () => fetch(`${h.base}/submit`, { method: "POST", headers: { "content-type": "application/octet-stream", "x-topics": JSON.stringify(["tm_app1"]) }, body: Buffer.from([1, 2, 3]) }).then(async (r) => { const j = JSON.parse(await r.text()) as { code?: string; description?: string }; return { status: r.status, code: j.code, description: j.description }; });
+    s.submitBefore = await submit();
+    const started = await h.router.startInstance("app1", { topics: ["tm_app1", "ls_app1"] });
+    s.started = started.started === true && started.url === h.origin("app1");
+    s.topicsRow = h.db.get("app1")!.topics;
+    s.submitAfter = await submit();
+    await assert.rejects(h.router.startInstance("app1", { topics: ["x", "x"] }), /topics: the overlay names the host routes to it/);
+    appSeen[kind] = s;
+    console.log(`GH11-APPTESTS ${kind} ${JSON.stringify(s)}`);
+  });
+}
+
+test("the app tests' members: the Go host's observations equal the Node host's", { skip }, () => {
+  const g = appSeen.go!, n = appSeen.node!;
+  assert.ok(g && n, "both ran");
+  assert.equal(g.identityIsTheTests, true, "the instance's key is the home's host.key (the test's reuse.keyOf)");
+  assert.equal(g.eventEntryIsTip, true);
+  assert.equal(g.headGrants, true);
+  assert.notDeepEqual(g.submitBefore, g.submitAfter, "startInstance's topics route the bare host's /submit");
+  assert.deepEqual(g, n);
+});
+
+test("a reuse of the test's home: a keyOf that is not the home's key file's is refused by name when an instance is made; a home with no key file refused", { skip, timeout: 120_000 }, async (t) => {
+  resetHostOrder();
+  process.env.SKEIN_TEST_HOSTS = "go";
+  const work = mkdtempSync(join(tmpdir(), "gh11-apptests-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const home = join(work, "home");
+  mkdirSync(home);
+  writeFileSync(join(home, "host.key"), `${"5a".repeat(32)}\n`, { mode: 0o600 });
+  const other = PrivateKey.fromHex("6b".repeat(32));
+  const h = await testHost(t, { reuse: { home, keyOf: () => other } });
+  await assert.rejects(h.router.createInstance("a", h.ownerId, { owned: true }), /not mapped: reuse\.keyOf\("a"\) is not the Go host's key for a/);
+  await assert.rejects(h.instance("b"), /not mapped: reuse\.keyOf\("b"\) is not the Go host's key for b/);
+  assert.equal(h.db.get("a"), undefined, "nothing made");
+  const bare = join(work, "bare");
+  mkdirSync(bare);
+  await assert.rejects(testHost(t, { reuse: { home: bare, keyOf: () => other } }), /not mapped: reuse of .* with no host\.key or master\.key in it/);
 });
 
 test("after the Go run: its process stopped, its home removed", { skip }, () => {
