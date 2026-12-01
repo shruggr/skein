@@ -65,13 +65,15 @@ test("SKEIN_TEST_HOSTS: go | node, comma-separated; unset: go", () => {
 test("host.env from the options: first-cut's, libp2p, one-key; the options with no Go setting refused by name", () => {
   const fc = hostEnvOf({ network: "regtest", genesis: { defaults: { walletNetwork: "regtest" } } }, 8123);
   assert.deepEqual(fc, ["SKEIN_NETWORK=regtest", "SKEIN_IDLE_MS=0", "SKEIN_ROUTER_PORT=8123", "SKEIN_ROUTER_BIND=127.0.0.1", "SKEIN_TEST_CONTROL=on", "SKEIN_LIBP2P=off",
-    "SKEIN_LIBP2P_LISTEN=/ip4/127.0.0.1/tcp/0,/ip4/127.0.0.1/tcp/0/ws", "SKEIN_LIBP2P_BOOTSTRAP=off", "SKEIN_LIBP2P_DHT=off", "SKEIN_LIBP2P_UPNP=off", "SKEIN_LIBP2P_MDNS=off"]);
+    "SKEIN_LIBP2P_LISTEN=/ip4/127.0.0.1/tcp/0,/ip4/127.0.0.1/tcp/0/ws", "SKEIN_LIBP2P_BOOTSTRAP=off", "SKEIN_LIBP2P_DHT=off", "SKEIN_LIBP2P_UPNP=off", "SKEIN_LIBP2P_MDNS=off",
+    "SKEIN_ARC_URL=off"]); // no `arc`: no broadcaster, as testhost.ts (the Go default would be the network's real Arcade)
   assert.ok(!hostEnvOf({ libp2p: true }, 1).includes("SKEIN_LIBP2P=off"), "libp2p given: a libp2p host (testhost.ts's peer keys)");
   assert.ok(hostEnvOf({ libp2p: "one-key", idleMs: 50 }, 1, "/h/host.key").includes("SKEIN_KEY_FILE=/h/host.key"));
   assert.ok(hostEnvOf({ idleMs: 50 }, 1).includes("SKEIN_IDLE_MS=50"));
   assert.ok(hostEnvOf({}, 1, undefined, "/h/store.pebble").includes("SKEIN_STORE_PEBBLE=/h/store.pebble"), "go-pebble: the Go host's second engine");
   assert.ok(!hostEnvOf({}, 1).some((l) => l.startsWith("SKEIN_STORE")), "go: the default engine (SQLite, <home>/store.sqlite)");
   assert.ok(hostEnvOf({ arc: { url: "http://127.0.0.1:9", token: "tk", events: "http://127.0.0.1:9/ev" }, headersUrl: "http://127.0.0.1:8" }, 1).join("\n").includes("SKEIN_ARC_URL=http://127.0.0.1:9\nSKEIN_ARC_TOKEN=tk\nSKEIN_ARC_EVENTS_URL=http://127.0.0.1:9/ev\nSKEIN_HEADERS_URL=http://127.0.0.1:8"));
+  assert.ok(!hostEnvOf({ arc: { url: "http://127.0.0.1:9", token: "tk" } }, 1).includes("SKEIN_ARC_URL=off"));
   assert.throws(() => hostEnvOf({ now: () => ({ ms: 0 }) as never }, 1), /not mapped: testHost option now/);
   assert.throws(() => hostEnvOf({ rocks: true }, 1), /not mapped: testHost option rocks/);
   assert.throws(() => hostEnvOf({ teranode: { bootstrap: [] } }, 1), /not mapped: testHost option teranode/);
@@ -164,18 +166,20 @@ test("against the stub: each member → its I.19 op (checked by the stub) or its
   const rs = requests(h.home);
   assert.deepEqual(rs.filter((x) => x.problem), [], "no request the stub refused");
   const ops = sent(h.home);
-  assert.deepEqual(ops.map((o) => o.op), ["create", "create", "headers", "settled", "hydrate", "routes", "holders", "holders", "submit", "submit", "local", "local", "local", "local", "local", "proof", "proof", "status", "catchup", "settled", "forget-sessions"]);
+  // router.start(): each enabled row hydrated, then settled (Node's start hydrates every enabled row — G3-INT)
+  assert.deepEqual(ops.map((o) => o.op), ["create", "create", "hydrate", "hydrate", "settled", "headers", "settled", "hydrate", "routes", "holders", "holders", "submit", "submit", "local", "local", "local", "local", "local", "proof", "proof", "status", "catchup", "settled", "forget-sessions"]);
   assert.deepEqual(ops[0], { op: "create", handle: "ov", dir: "/some/img", owner: h.ownerId });
   assert.deepEqual(ops[1], { op: "create", handle: "u", dir: DEFAULT_IMAGE_DIR });
-  assert.deepEqual(ops[2], { op: "headers", raws: [b64(new Uint8Array([1, 2])), b64(new Uint8Array([3]))], at: 7 });
-  assert.deepEqual(ops[8], { op: "submit", handle: "ov", path: "/overlay/sync", beef: b64(new Uint8Array([9])) });
-  assert.deepEqual(dagCbor.decode(Buffer.from(ops[10]!.record as string, "base64")), rec);
-  const signed = dagCbor.decode(Buffer.from(ops[14]!.record as string, "base64")) as { kind: string; payload: { path: string; method: string } };
+  assert.deepEqual([ops[2], ops[3]], [{ op: "hydrate", handle: "ov" }, { op: "hydrate", handle: "u" }], "start: host.db's enabled rows, in order");
+  assert.deepEqual(ops[5], { op: "headers", raws: [b64(new Uint8Array([1, 2])), b64(new Uint8Array([3]))], at: 7 });
+  assert.deepEqual(ops[11], { op: "submit", handle: "ov", path: "/overlay/sync", beef: b64(new Uint8Array([9])) });
+  assert.deepEqual(dagCbor.decode(Buffer.from(ops[13]!.record as string, "base64")), rec);
+  const signed = dagCbor.decode(Buffer.from(ops[17]!.record as string, "base64")) as { kind: string; payload: { path: string; method: string } };
   assert.equal(signed.kind, "request");
   assert.equal(signed.payload.path, "/chain/rejected");
-  assert.deepEqual(dagCbor.decode(Buffer.from(ops[15]!.proof as string, "base64")), proofRec);
-  assert.deepEqual(dagCbor.decode(Buffer.from(ops[17]!.body as string, "base64")), { kind: "status", txid: "t4", txStatus: "REJECTED" });
-  assert.deepEqual(ops[18], { op: "catchup", handle: "ov" });
+  assert.deepEqual(dagCbor.decode(Buffer.from(ops[18]!.proof as string, "base64")), proofRec);
+  assert.deepEqual(dagCbor.decode(Buffer.from(ops[20]!.body as string, "base64")), { kind: "status", txid: "t4", txStatus: "REJECTED" });
+  assert.deepEqual(ops[21], { op: "catchup", handle: "ov" });
   const urls = readFileSync(join(h.home, "stub-http.jsonl"), "utf8").trim().split("\n").map((l) => (JSON.parse(l) as { url: string }).url).filter((u) => u.includes("/events/"));
   assert.deepEqual(urls, [`/@ov/events/overlay/topic/tx/?after=3.1.${CID1}&latest=1`, "/@ov/events/chain/tx/a%20b", "/@ov/events/chain/tx/a%20b"]);
 
@@ -226,7 +230,7 @@ test("a libp2p host: router.p2p and router.sync over the p2p ops; a tap on p2p.f
   const ops = sent(h.home);
   assert.deepEqual(requests(h.home).filter((x) => x.problem), []);
   assert.deepEqual(ops.map((o) => o.op), ["p2p", "p2p", "p2p", "p2p-connect", "p2p-fetch", "frames", "sync-reconnect", "settled", "frames"]);
-  assert.deepEqual(ops[4], { op: "p2p-fetch", handle: "a", peer: "16Uiu2HAm", method: "POST", url: "/next/user", headers: { "x-topics": "tm_x" }, body: b64(new Uint8Array([1])) });
+  assert.deepEqual(ops[4], { op: "p2p-fetch", handle: "a", peer: "16Uiu2HAm", method: "POST", url: "/next/user", headers: { "x-topics": "tm_x" }, body: b64(new Uint8Array([1])), stream: true });
   assert.deepEqual(ops[5], { op: "frames", clear: true }, "tapping drops what was sent before");
   assert.deepEqual(ops[6], { op: "sync-reconnect", handle: "a", app: "1color", topic: "tm_x", peer: "16Uiu2HAm" });
 });

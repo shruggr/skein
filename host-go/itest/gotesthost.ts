@@ -14,6 +14,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import * as fs from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -34,6 +35,7 @@ import { LOOPBACK_LISTEN } from "../../src/host/p2p.ts";
 import { Signer } from "../../src/host/signer.ts";
 import { openStoreFile } from "../../src/host/stores.ts";
 import { storeSpec, type EventsQuery } from "../../src/runtime/index-store.ts";
+import { headTree } from "../../src/runtime/heads.ts";
 import type { Answer } from "../../src/host/kernel.ts";
 import { testOp, testOpSync } from "./control-client.ts";
 import type { Frame, OpName, Ops } from "./i19.ts";
@@ -54,27 +56,100 @@ export function hostKinds(env: string | undefined = process.env.SKEIN_TEST_HOSTS
   for (const k of kinds) if (k !== "go" && k !== "go-pebble" && k !== "node") throw new Error(`SKEIN_TEST_HOSTS: go | go-pebble | node, comma-separated, not ${JSON.stringify(k)}`);
   return kinds as HostKind[];
 }
-let calls = 0;
+// The places are counted PER TEST (G3-INT): the n-th testHost() of a test (its test context `t`) is the n-th kind, in
+// every test of the run — `go,node` makes every test's host 1 Go and host 2 Node, whatever the tests before it made.
+// (GH11 counted across the whole process, so a mixed run's direction depended on how many hosts earlier tests made:
+// build-G4.md "The sync-instances smoke".)
+let perTest = new WeakMap<object, { n: number; hosts: Array<{ kind: HostKind; h: TestHost }> }>();
 const kindOfHome = new Map<string, HostKind>();
-/** The adapter's own tests: the next testHost() takes SKEIN_TEST_HOSTS's first place again. */
-export function resetHostOrder(): void { calls = 0; }
-/** The kind of the next testHost() call (a `reuse` takes its home's and takes no place in the list). */
-function nextKind(o: Options): HostKind {
+/** The adapter's own tests: the next testHost() of any test takes SKEIN_TEST_HOSTS's first place again. */
+export function resetHostOrder(): void { perTest = new WeakMap(); }
+/** The kind of the next testHost() call of test `t` (a `reuse` takes its home's and takes no place in the list). */
+function nextKind(t: T, o: Options): HostKind {
   if (o.reuse) {
     const k = kindOfHome.get(o.reuse.home);
     if (!k) throw new Error(`reuse: ${o.reuse.home} is no home a testHost() of this process made`);
     return k;
   }
   const kinds = hostKinds();
-  return kinds[Math.min(calls++, kinds.length - 1)]!;
+  return kinds[Math.min(testOf(t).n++, kinds.length - 1)]!;
+}
+function testOf(t: T) {
+  let s = perTest.get(t);
+  if (!s) {
+    perTest.set(t, (s = { n: 0, hosts: [] }));
+    // SKEIN_TEST_DUMP=<dir>: at the test's end, before any host of it stops (the first `after` registered runs
+    // first), each live host's instances' state written to <dir> — evidence only (G3: the two hosts' final states
+    // compared); nothing is asserted here and no test reads it.
+    const dir = process.env.SKEIN_TEST_DUMP;
+    if (dir) t.after(() => dumpHosts(dir, (t as { name?: string }).name ?? "test", s!.hosts));
+  }
+  return s;
 }
 
 /** A host with instances: the Node host or the Go host, as SKEIN_TEST_HOSTS says (testhost.ts testHost's contract). */
 export async function testHost(t: T, o: Options = {}): Promise<TestHost> {
-  const kind = nextKind(o);
+  const kind = nextKind(t, o);
+  const rec = testOf(t);
   const h = kind === "node" ? await real.testHost(t, o) : await goHost(t, o, kind === "go-pebble");
   kindOfHome.set(h.home, kind);
+  const place = o.reuse ? rec.hosts.findIndex((x) => x.h.home === h.home) : -1;
+  if (place >= 0) rec.hosts[place] = { kind, h }; else rec.hosts.push({ kind, h });
+  // Which host of the test is which kind, in the run's output (node:test prints a diagnostic under the test).
+  (t as { diagnostic?(m: string): void }).diagnostic?.(`testHost ${place >= 0 ? `${place + 1} (restarted over its home)` : rec.hosts.length}: ${kind}${kind === "node" ? "" : ` (${h.home})`}`);
   return h;
+}
+
+/** A tree read out of the store as JSON for the dump: each dag-cbor block's links expanded (raw blocks as hex), bounded. */
+async function expand(st: Store, cid: CID, depth: number): Promise<unknown> {
+  if (depth > 12) return { "/": cid.toString() };
+  let v: unknown;
+  try { v = await st.get(cid as never); } catch { return { "/": cid.toString(), missing: true }; }
+  const walk = async (x: unknown): Promise<unknown> => {
+    const c = CID.asCID(x);
+    if (c) return { "/": c.toString(), v: await expand(st, c, depth + 1) };
+    if (x instanceof Uint8Array) return { bytes: Buffer.from(x).toString("hex") };
+    if (Array.isArray(x)) return Promise.all(x.map(walk));
+    if (x && typeof x === "object") { const o: Record<string, unknown> = {}; for (const [k, y] of Object.entries(x)) o[k] = await walk(y); return o; }
+    return typeof x === "bigint" ? String(x) : x;
+  };
+  return walk(v);
+}
+
+/** SKEIN_TEST_DUMP: each live host's instances — every event (name, record) over the wire and the named heads' trees. */
+async function dumpHosts(dir: string, test: string, hosts: Array<{ kind: HostKind; h: TestHost }>): Promise<void> {
+  const out: unknown[] = [];
+  for (const [i, { kind, h }] of hosts.entries()) {
+    const one: Record<string, unknown> = { host: i + 1, kind, instances: {}, lines: [...h.lines] };
+    try {
+      // A Go host's recorded requests (its own outbound: the sync's, p2p-fetch's) not yet drained by a test's tap.
+      if (kind !== "node") one.frames = await (h.router as unknown as GoRouter).op("frames", {}).catch((e: Error) => `frames: ${e.message}`);
+      for (const row of h.db.list()) {
+        const events = await fetch(`${h.base}/@${row.handle}/events/`, { headers: { accept: "application/json" } });
+        if (events.status !== 200) throw new Error(`events of ${row.handle}: ${events.status}`);
+        const rows = dagJson.decode(new Uint8Array(await events.arrayBuffer())) as Array<{ event: string; record: unknown }>;
+        const heads: Record<string, string | null> = {};
+        const trees: Record<string, unknown> = {};
+        if (!row.store.startsWith("pebble:")) {
+          const st = openStoreFile(storeSpec(row), { readOnly: true });
+          try {
+            for (const name of ["chain/state", "1color/state", "overlay/state"]) {
+              const tree = await headTree(st as never, name);
+              heads[name] = tree?.toString() ?? null;
+              if (tree) trees[name] = await expand(st, tree, 0);
+            }
+          } finally { await st.close(); }
+        }
+        (one.instances as Record<string, unknown>)[row.handle] = {
+          heads, trees,
+          events: rows.map((d) => ({ event: d.event, record: JSON.parse(new TextDecoder().decode(dagJson.encode(d.record))) })).sort((a, b) => a.event < b.event ? -1 : a.event > b.event ? 1 : 0),
+        };
+      }
+    } catch (e) { one.error = (e as Error).message; }
+    out.push(one);
+  }
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(join(dir, `${test.replace(/[^A-Za-z0-9-]+/g, "_").slice(0, 80)}.${Date.now()}.json`), JSON.stringify({ test, kinds: process.env.SKEIN_TEST_HOSTS, hosts: out }, null, 1));
 }
 
 // ---------------------------------------------------------------- strictness
@@ -129,6 +204,11 @@ export function hostEnvOf(o: Options, port: number, oneKeyFile?: string, pebbleD
     lines.push(`SKEIN_ARC_URL=${o.arc.url}`, `SKEIN_ARC_TOKEN=${o.arc.token}`);
     if (o.arc.events) lines.push(`SKEIN_ARC_EVENTS_URL=${o.arc.events}`);
     if (o.arc.callbackUrl) lines.push(`SKEIN_ARC_CALLBACK_URL=${o.arc.callbackUrl}`);
+  } else {
+    // testhost.ts gives its Router a broadcaster only with `arc`; the Go host's default is the network's Arcade (on
+    // main — a test host with no `network` — the real https://arcade.1sat.app). Off, as Node's test host: nothing
+    // leaves loopback.
+    lines.push("SKEIN_ARC_URL=off");
   }
   if (o.headersUrl) lines.push(`SKEIN_HEADERS_URL=${o.headersUrl}`);
   return lines;
@@ -322,8 +402,17 @@ export class GoRouter {
 
   // ---- the members (build-GH11.md reach table)
 
-  /** Router.start: the Go host started at launch (every enabled row hydrated by `run`). */
-  async start(): Promise<void> {}
+  /**
+   * Router.start: Node's start hydrates every enabled row (router.ts start: `for (const row of db.list("enabled"))
+   * hydrate`), so an instance created after the launch is LOADED — its first declare made — before start resolves.
+   * The Go host's `run` hydrated only the rows there at launch: each enabled row → op hydrate, in host.db's order,
+   * then op settled (the loads' membership chains, their declares). (GH11 had this a no-op; http-direct found it: a
+   * node declared by the test before the instance's load was dropped by the load's own declare.)
+   */
+  async start(): Promise<void> {
+    for (const row of this.db!.list("enabled")) await this.op("hydrate", { handle: row.handle });
+    await this.op("settled", {});
+  }
 
   /** Router.settled: op settled, after what the adapter itself started; then the p2p tap's frames (if a test tapped). */
   async settled(): Promise<void> {
@@ -419,6 +508,29 @@ export class GoRouter {
     return CID.parse((await this.op("status", { handle, body: b64(dagCbor.encode(body)) })).entry);
   }
 
+  /**
+   * Router.dispatch (http-direct:127: a request by the instance's hostname, `http://a.localhost:<port>/…`) → the same
+   * request on the wire to the Go host's HTTP listener, its Host the URL's host. Node's answer form: {status,
+   * headers (lowercase, a repeated one joined ", "), body}.
+   */
+  async dispatch(r: { method: string; url: string; headers: Record<string, string>; body: Uint8Array }): Promise<{ status: number; headers: Record<string, string>; body: Uint8Array }> {
+    const u = new URL(r.url);
+    return await new Promise((resolve, reject) => {
+      const q = httpRequest({ host: "127.0.0.1", port: this.port, method: r.method, path: `${u.pathname}${u.search}`, headers: { ...r.headers, host: u.host } }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          const headers: Record<string, string> = {};
+          for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) headers[k] = Array.isArray(v) ? v.join(", ") : v;
+          resolve({ status: res.statusCode ?? 0, headers, body: new Uint8Array(Buffer.concat(chunks)) });
+        });
+        res.on("error", reject);
+      });
+      q.on("error", reject);
+      q.end(r.body.length ? Buffer.from(r.body) : undefined);
+    });
+  }
+
   /** Router.originOf: as Node's (router.ts originOf; the Go host's front: host/origin.go OriginOf). */
   originOf(handle: string): string {
     return pathOnly(handle) ? `http://127.0.0.1:${this.port}/@${handle}` : `http://${handle}.localhost:${this.port}`;
@@ -487,10 +599,24 @@ export class GoP2P {
       if (fr.error !== undefined) throw new Error(fr.error);
       return new Response(null, { status: fr.status ?? 200 });
     }
+    // Node's P2PHost.fetch hands `init` to undici's fetch as it is (p2p.ts fetch), so the request is what a Request
+    // makes of it: a string body as UTF-8 with `content-type: text/plain;charset=UTF-8` when none is set, and so on
+    // (the Fetch standard's body extraction). The same Request here, its headers and bytes handed to the Go node.
+    const q = new Request(new URL(String(url), "http://peer.invalid"), { method: init.method ?? "GET", headers: init.headers, body: init.body as BodyInit | undefined });
     const headers: Record<string, string> = {};
-    new Headers(init.headers).forEach((v, k) => { headers[k] = v; });
-    const a = await this.r.op("p2p-fetch", { handle, peer, method: init.method ?? "GET", url: String(url), headers, body: b64(init.body ?? new Uint8Array()) });
-    return new Response(a.status === 204 || a.status === 304 ? null : unb64(a.body), { status: a.status, headers: a.headers });
+    q.headers.forEach((v, k) => { headers[k] = v; });
+    const body = q.body ? new Uint8Array(await q.arrayBuffer()) : new Uint8Array();
+    // Head first, as a fetch resolves (undici: at the answer's head; its body read after — an event stream the peer
+    // holds open is answered at all): op p2p-fetch with `stream`, the body by op p2p-fetch-body when it is read.
+    const a = await this.r.op("p2p-fetch", { handle, peer, method: q.method, url: String(url), headers, body: b64(body), stream: true });
+    const take = async (): Promise<Uint8Array> => (a.id === undefined ? unb64(a.body ?? "") : unb64((await this.r.op("p2p-fetch-body", { id: a.id })).body));
+    if (a.status === 204 || a.status === 304) { void take().catch(() => {}); return new Response(null, { status: a.status, headers: a.headers }); }
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(c) {
+        try { const b = await take(); if (b.length) c.enqueue(b); c.close(); } catch (e) { c.error(e); }
+      },
+    });
+    return new Response(stream, { status: a.status, headers: a.headers });
   };
 
   /** The frames the Go host sent since the last drain, each fed through the tap (op frames {clear: true}). */

@@ -34,7 +34,9 @@ export interface Ops {
   "p2p-declare": { in: { handle: string; topics: string[] }; out: Record<string, never> };
   "p2p-connect": { in: { handle: string; peer: string; addrs: string[] }; out: Record<string, never> };
   "p2p-subscribers": { in: { handle: string; topic: string }; out: string[] };
-  "p2p-fetch": { in: { handle: string; peer: string; method: string; url: string; headers: Record<string, string>; body: B64 }; out: { status: number; headers: Record<string, string>; body: B64 } };
+  "p2p-fetch": { in: { handle: string; peer: string; method: string; url: string; headers: Record<string, string>; body: B64; stream?: boolean }; out: { status: number; headers: Record<string, string>; body?: B64; id?: string } };
+  /** G3-INT: the rest of a `stream: true` answer's body, when it ends (or its error). */
+  "p2p-fetch-body": { in: { id: string }; out: { body: B64 } };
   "sync-reconnect": { in: { handle: string; app: string; topic: string; peer: string }; out: Record<string, never> };
   frames: { in: { clear?: boolean }; out: Frame[] };
   fault: { in: { match: string; when: "before" | "after"; once: boolean }; out: Record<string, never> };
@@ -64,7 +66,8 @@ export const FIELDS: { [K in OpName]: Record<string, `${Kind}` | `${Kind}?`> } =
   "p2p-declare": { handle: "string", topics: "strings" },
   "p2p-connect": { handle: "string", peer: "string", addrs: "strings" },
   "p2p-subscribers": { handle: "string", topic: "string" },
-  "p2p-fetch": { handle: "string", peer: "string", method: "string", url: "string", headers: "object", body: "string" },
+  "p2p-fetch": { handle: "string", peer: "string", method: "string", url: "string", headers: "object", body: "string", stream: "boolean?" },
+  "p2p-fetch-body": { id: "string" },
   "sync-reconnect": { handle: "string", app: "string", topic: "string", peer: "string" },
   frames: { clear: "boolean?" },
   fault: { match: "string", when: "before|after", once: "boolean" },
