@@ -1,7 +1,8 @@
 // skein-host — the Go host runtime (plan-go-host.md section S). At G0 a stub: it embeds the wasm
 // kernel and links wasmtime and SQLite, to prove the single executable builds and runs for each
 // target. `skein-host version` prints its version, the embedded kernel's SHA-256, wasmtime's version
-// (the kernel validated by it) and SQLite's.
+// (the kernel validated by it), SQLite's and Pebble's (a pointer written and read back in a
+// temporary directory: the engine linked and working).
 package main
 
 import (
@@ -16,6 +17,7 @@ import (
 	"github.com/mattn/go-sqlite3"
 
 	"github.com/shruggr/skein/host-go/kernelwasm"
+	"github.com/shruggr/skein/host-go/store/pebble"
 )
 
 // version is set by scripts/build.sh (-ldflags "-X main.version=…": the skein commit it was built at).
@@ -53,10 +55,40 @@ func printVersion() error {
 			}
 		}
 	}
+	peb, err := pebbleWorks()
+	if err != nil {
+		return fmt.Errorf("pebble: %w", err)
+	}
 	lib, _, src := sqlite3.Version()
 	fmt.Printf("skein-host %s (%s/%s, %s)\n", version, runtime.GOOS, runtime.GOARCH, runtime.Version())
 	fmt.Printf("kernel sha256:%s %d bytes (%s; valid under wasmtime)\n", hex.EncodeToString(sum[:]), len(k), from)
 	fmt.Printf("wasmtime %s (wasmtime-go)\n", wt)
 	fmt.Printf("sqlite %s (%s)\n", lib, src)
+	fmt.Printf("pebble %s (%s)\n", peb, "a pointer written and read back")
 	return nil
+}
+
+// pebbleWorks: Pebble opened in a temporary directory, a pointer set and read back.
+func pebbleWorks() (string, error) {
+	dir, err := os.MkdirTemp("", "skein-host-pebble-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
+	e, err := pebble.Open(dir)
+	if err != nil {
+		return "", err
+	}
+	defer e.Close()
+	s, err := e.Set("version", false)
+	if err != nil {
+		return "", err
+	}
+	if err := s.SetPointer("p", []byte{1, 2, 3}); err != nil {
+		return "", err
+	}
+	if c, ok, err := s.Pointer("p"); err != nil || !ok || string(c) != "\x01\x02\x03" {
+		return "", fmt.Errorf("the pointer read back as %x %v %v", c, ok, err)
+	}
+	return pebble.Version, nil
 }
