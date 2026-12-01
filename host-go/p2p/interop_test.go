@@ -117,7 +117,7 @@ func (e echoed) header(name string) string {
 func TestInteropGoToJS(t *testing.T) {
 	js := startJS(t, "--key", jsKeyHex, "--mode", "master", "--handle", "peer")
 	g := goNode(t, keyOf(t, goKeyHex))
-	f := newFetcher(g)
+	f := newFetcher(g, nil)
 	t.Cleanup(f.close)
 	jsID, _ := peer.Decode(js.Hello.NodePeerID)
 	at := js.Addr()

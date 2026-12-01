@@ -28,6 +28,8 @@ type server struct {
 
 type streamKey struct{}
 
+type stateKey struct{}
+
 // streamOf is the libp2p stream a request on a node's HTTP service arrived on (nil over any other listener).
 func streamOf(ctx context.Context) network.Stream {
 	s, _ := ctx.Value(streamKey{}).(network.Stream)
@@ -46,6 +48,7 @@ func serveHTTP(h host.Host, handler http.Handler) (*server, error) {
 		IdleTimeout:       65 * time.Second,
 		ReadHeaderTimeout: 66 * time.Second,
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			ctx = context.WithValue(ctx, stateKey{}, &streamState{})
 			if s, ok := c.(network.Stream); ok {
 				return context.WithValue(ctx, streamKey{}, s)
 			}

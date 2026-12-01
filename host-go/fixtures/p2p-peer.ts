@@ -23,7 +23,18 @@
 //   score     {peer}                                → {score (gossipsub's), stats (its dump for the peer)}
 //   served    {}                                    → {requests: [{method, url, host, headers, len, sha256}]}
 //   reset     {}                                    → every connection of the node aborted
+//   liveness  {lives: [{app, topic, window}]}       P2PHost.liveness
+//   beacons   {beacons: [{app, topic, every, body}]} P2PHost.beacons
+//   live      {topic}                               → {beats} (Liveness.live)
+//   stored    {}                                    → {rows}: the in-memory BeatStore (host.db live_beats' rows)
+//   told      {}                                    → {beats} the `beat` hook was told (and clears)
+//   inbound   {verdict?}                            → {seen}: the front-door calls (and clears); verdict from now on
+//   frame     {topic, body, at}                     → {frame}: beaconFrame signed as this instance
+//   providers {topic, ms?}                          → {peers}: the skein DHT's providers of the topic's CID
+//   declare   {topics?}                             P2PHost.declare (no topics: the handle leaves)
 //   stop      {}                                    → the host stopped; the process exits
+// More flags (GH8): --dht off|auto|client|server, --network <name> (default regtest), --bootstrap a,b,
+// --discovery <ms>. The instance signs beats with its own wallet (signer.instanceKey), keeps beats in memory.
 //
 // The echo handler (the node's one handler): GET /big → 4 MiB of the pattern (content-length; `?chunked=1`:
 // chunked); GET /reset-mid → 1 MiB of the pattern, then every inbound /http/1.1 stream reset (abort); GET /stream
@@ -36,7 +47,11 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { PrivateKey } from "@bsv/sdk";
 import { publicKeyToProtobuf } from "@libp2p/crypto/keys";
 import { peerIdFromString } from "@libp2p/peer-id";
-import { HTTP_PROTOCOL, P2PHost, peerHost, peerIdOf, type NodeInterface } from "../../src/host/p2p.ts";
+import { beaconFrame, dhtOf, HTTP_PROTOCOL, P2PHost, peerHost, peerIdOf, providersOf, topicCid, type NodeInterface } from "../../src/host/p2p.ts";
+import type { BeatStore, StoredBeat } from "../../src/host/liveness.ts";
+import { ProtoWallet } from "@bsv/sdk";
+import { peerIdFromMultihash } from "@libp2p/peer-id";
+import * as Digest from "multiformats/hashes/digest";
 import { Signer } from "../../src/host/signer.ts";
 
 const args = new Map<string, string>();
@@ -107,13 +122,31 @@ function serve(_on: NodeInterface) {
 
 // ---- gossip: what the node received (the library's own id, and the JS id function recomputed)
 const received: unknown[] = [];
+// GH8: the instance's beat signer and identity as the router's (signAs: the instance wallet, [2, "metanet handles
+// envelope"] / send / anyone), a BeatStore in memory (host.db live_beats' rows), the beats told (the router's beat hook).
+const dhtMode = (args.get("dht") ?? "off") as "off" | "auto" | "client" | "server";
+const network = args.get("network") ?? "regtest";
+const stored = new Map<string, StoredBeat & { handle: string }>();
+const beatStore: BeatStore = {
+  putBeat: (h, topic, b) => { stored.set(`${h} ${topic} ${b.sender}`, { handle: h, topic, ...b }); },
+  beatsOf: (h, topic) => [...stored.values()].filter((r) => r.handle === h && (topic === undefined || r.topic === topic)),
+  dropBeats: (h, topic, sender) => { for (const [k, r] of stored) if (r.handle === h && (topic === undefined || r.topic === topic) && (sender === undefined || r.sender === sender)) stored.delete(k); },
+};
+const told: unknown[] = [];
+const inboundSeen: unknown[] = [];
+let inboundVerdict: "accept" | "reject" | "ignore" = "accept";
+const instanceWallet = (h: string) => new ProtoWallet(signer.instanceKey(h));
 host = new P2PHost({
-  host: { listen: ["/ip4/127.0.0.1/tcp/0"], bootstrap: [], dht: "off", relays: [], mdns: false },
+  host: { listen: ["/ip4/127.0.0.1/tcp/0"], bootstrap: (args.get("bootstrap") ?? "").split(",").filter(Boolean), dht: dhtMode, relays: [], mdns: false, network },
   keyOf: (h) => signer.peerKey(h),
   hostKey: signer.hostPeerKey(),
-  inbound: async () => ({ verdict: "accept" }),
+  inbound: async (h, c) => { inboundSeen.push({ handle: h, topic: c.topic, from: peerIdFromMultihash(Digest.decode(c.from)).toString(), seqno: hex(c.seqno!), body: b64(c.body) }); return { verdict: inboundVerdict }; },
   serve,
-  discoveryMs: 3_600_000,
+  discoveryMs: Number(args.get("discovery") ?? 3_600_000),
+  sign: async (h, d) => Uint8Array.from((await instanceWallet(h).createSignature({ protocolID: [2, "metanet handles envelope"], keyID: "send", counterparty: "anyone", data: [...d] })).signature),
+  identity: async (h) => Uint8Array.from(signer.instanceKey(h).toPublicKey().encode(true) as number[]),
+  beat: (h, topic, b) => { told.push({ handle: h, topic, sender: b.sender, at: b.at, body: b64(b.body), from: b.from }); },
+  beats: beatStore,
   log: (source, line) => process.stderr.write(`p2p-peer ${source}: ${line}\n`),
 });
 await host.declare(handle, { topics });
@@ -184,6 +217,21 @@ async function op(m: Record<string, any>): Promise<Record<string, unknown>> {
     case "score": return { score: ps.getScore(m.peer), stats: ps.dumpPeerScoreStats()[m.peer] ?? null };
     case "served": return { requests: served.splice(0) };
     case "reset": for (const c of [...node.getConnections()]) c.abort(new Error("reset by the fixture")); return {};
+    case "liveness": host.liveness(handle, m.lives); return {};
+    case "beacons": host.beacons(handle, (m.beacons as Array<Record<string, any>>).map((b) => ({ app: b.app, topic: b.topic, every: b.every, body: Buffer.from(b.body, "base64") }))); return {};
+    case "live": return { beats: host.live.live(handle, m.topic).map((b) => ({ sender: b.sender, at: b.at, body: b64(b.body), from: b.from })) };
+    case "stored": return { rows: [...stored.values()].map((r) => ({ handle: r.handle, topic: r.topic, sender: r.sender, at: r.at, from: r.from, frame: hex(r.frame) })) };
+    case "told": return { beats: told.splice(0) };
+    case "inbound": if (m.verdict) inboundVerdict = m.verdict; return { seen: inboundSeen.splice(0) };
+    case "frame": return { frame: hex(await beaconFrame(m.topic, Buffer.from(m.body ?? "", "base64"), m.at, Uint8Array.from(signer.instanceKey(handle).toPublicKey().encode(true) as number[]), async (d) => Uint8Array.from((await instanceWallet(handle).createSignature({ protocolID: [2, "metanet handles envelope"], keyID: "send", counterparty: "anyone", data: [...d] })).signature))) };
+    case "providers": {
+      const dht = dhtOf(node);
+      if (!dht) return { peers: [] };
+      const out: string[] = [];
+      for await (const p of providersOf(dht, await topicCid(m.topic), { signal: AbortSignal.timeout(m.ms ?? 10_000) })) out.push(p.id.toString());
+      return { peers: out };
+    }
+    case "declare": await host.declare(handle, m.topics ? { topics: m.topics } : undefined); return {};
     case "stop": await host.stop(); return {};
     default: throw new Error(`unknown op ${m.op}`);
   }

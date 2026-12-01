@@ -34,11 +34,12 @@ type fetcher struct {
 	stop    context.CancelCauseFunc
 	mu      sync.Mutex
 	clients map[peer.ID]*http.Client
+	wrap    func(http.RoundTripper) http.RoundTripper // Options.Wrap: an observing transport (nil none)
 }
 
-func newFetcher(h host.Host) *fetcher {
+func newFetcher(h host.Host, wrap func(http.RoundTripper) http.RoundTripper) *fetcher {
 	ctx, cancel := context.WithCancelCause(context.Background())
-	return &fetcher{h: h, closing: ctx, stop: cancel, clients: map[peer.ID]*http.Client{}}
+	return &fetcher{h: h, closing: ctx, stop: cancel, clients: map[peer.ID]*http.Client{}, wrap: wrap}
 }
 
 // bound is ctx also ended by the node's stop (cause errStopped); release frees it.
@@ -98,7 +99,11 @@ func (f *fetcher) client(ai peer.AddrInfo) *http.Client {
 		IdleConnTimeout:     65 * time.Second,
 		ForceAttemptHTTP2:   false,
 	}
-	c := &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var rt http.RoundTripper = t
+	if f.wrap != nil {
+		rt = f.wrap(t)
+	}
+	c := &http.Client{Transport: rt, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	f.clients[id] = c
 	return c
 }
@@ -172,7 +177,7 @@ func (f *fetcher) close() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, c := range f.clients {
-		c.Transport.(*http.Transport).CloseIdleConnections()
+		c.CloseIdleConnections()
 	}
 	f.clients = map[peer.ID]*http.Client{}
 }
