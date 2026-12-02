@@ -30,6 +30,8 @@ import (
 	"time"
 
 	"github.com/shruggr/skein/gohost/admin"
+	"github.com/shruggr/skein/gohost/auth"
+	"github.com/shruggr/skein/gohost/authwasm"
 	"github.com/shruggr/skein/gohost/boot"
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
@@ -83,6 +85,12 @@ type Config struct {
 	AnswerWait     time.Duration // 0 → front.DefaultAnswerWait
 	RequestTimeout time.Duration // 0 → front.DefaultRequestTimeout
 
+	// WP-H9: the BRC-103 sessions' bounds (auth.Sessions); 0 → the defaults (65,536 over the host,
+	// 1,024 per instance, 1 h idle).
+	MaxSessions            int
+	MaxSessionsPerInstance int
+	SessionIdle            time.Duration
+
 	Runtime     func() engine.Runtime // nil → wazero (mmap memory on linux)
 	Broadcaster chain.Broadcaster     // nil → each broadcast logged, sent nowhere (WP-H6)
 	Log         *slog.Logger          // nil → slog.Default()
@@ -96,6 +104,8 @@ type Host struct {
 	st   *pebble.Engine
 	rt   engine.Runtime
 	eng  *kernel.Engine
+	au   *auth.Module
+	ses  *auth.Sessions
 	p    *pool.Pool
 	svc  *chain.Service
 	dl   *deliver.Deliverer
@@ -166,6 +176,10 @@ func (h *Host) start(ctx context.Context) error {
 	if h.eng, err = kernel.NewEngine(h.rt, kernelwasm.Bytes()); err != nil {
 		return err
 	}
+	// WP-H9: the BRC-103/104 module on the same engine, its key work the instances' own keys.
+	if h.au, err = auth.New(h.rt, authwasm.Bytes(), ks.Answer); err != nil {
+		return err
+	}
 	// Whether this host has a chain node: its instance is there, or the node image makes it now.
 	handles, err := instances(st)
 	if err != nil {
@@ -195,7 +209,9 @@ func (h *Host) start(ctx context.Context) error {
 	if h.p, err = pool.New(pc); err != nil {
 		return err
 	}
-	fo := front.Options{Pool: h.p, Store: st, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log}
+	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
+	fo := front.Options{Pool: h.p, Store: st, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
+		Auth: h.au, Sessions: h.ses}
 	if !h.nodeLess {
 		if h.svc, err = chain.New(h.p, chain.Config{Node: c.Node, Network: Network, Broadcaster: c.Broadcaster, Log: h.log}); err != nil {
 			return err
@@ -450,6 +466,9 @@ func (h *Host) close() error {
 	if h.eng != nil {
 		errs = append(errs, h.eng.Close())
 	}
+	if h.au != nil {
+		errs = append(errs, h.au.Close())
+	}
 	if h.rt != nil {
 		errs = append(errs, h.rt.Close())
 	}
@@ -483,3 +502,6 @@ func (h *Host) Store() store.Engine { return h.st }
 
 // Socket: the admin socket's path.
 func (h *Host) Socket() string { return filepath.Join(h.c.Home, SocketName) }
+
+// Sessions: the host's BRC-103 sessions (WP-H9; in memory, empty at every start).
+func (h *Host) Sessions() *auth.Sessions { return h.ses }

@@ -27,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/shruggr/skein/gohost/auth"
 	"github.com/shruggr/skein/gohost/boot"
 	"github.com/shruggr/skein/gohost/engine/wazero"
 	"github.com/shruggr/skein/gohost/front"
@@ -93,6 +94,9 @@ func run(args []string, stderr io.Writer) int {
 	maxBody := fl.Int64("max-body", front.DefaultMaxBody, "the largest request body, bytes")
 	answerWait := fl.Duration("answer-wait", front.DefaultAnswerWait, "how long a request waits for its answer after the commit, then 202")
 	requestTimeout := fl.Duration("request-timeout", front.DefaultRequestTimeout, "the whole request")
+	maxSessions := fl.Int("max-sessions", auth.DefaultMaxSessions, "BRC-103 sessions kept over the host; past it the least recently used goes")
+	maxPerInstance := fl.Int("max-sessions-per-instance", auth.DefaultMaxPerInstance, "BRC-103 sessions kept per instance")
+	sessionIdle := fl.Duration("session-idle", auth.DefaultSessionIdle, "a BRC-103 session not used for this long is forgotten")
 	level := fl.String("log-level", "info", "debug, info, warn or error")
 	if err := fl.Parse(args); err != nil {
 		return 2
@@ -123,7 +127,8 @@ func run(args []string, stderr io.Writer) int {
 	}()
 	h, err := host.Start(ctx, host.Config{Home: *home, Listen: *listen, Node: *node, NodeImage: *nodeImage, Domain: *domain,
 		Kernels: *kernels, KernelMemory: *kernelMemory, Cache: *cache, MaxBody: *maxBody,
-		AnswerWait: *answerWait, RequestTimeout: *requestTimeout, Log: log})
+		AnswerWait: *answerWait, RequestTimeout: *requestTimeout, Log: log,
+		MaxSessions: *maxSessions, MaxSessionsPerInstance: *maxPerInstance, SessionIdle: *sessionIdle})
 	close(starting)
 	if err != nil {
 		log.Error("not started", "error", err)

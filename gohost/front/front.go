@@ -4,10 +4,16 @@
 // instance's queue), or a hand-off to the chain service (the node's commit, the instance hearing its
 // own event, then the row's answer read).
 //
-// The host matches no route: the only path rule here is the `/@<handle>` prefix that names the
-// instance; dispatch is the kernel's one layer, and a hand-off carries the matched row. The host
-// parses no body. Signed requests (BRC-103/104) are not served in step 1: a request carrying an
-// x-bsv-auth-* header is refused 401 and nothing of it reaches a kernel.
+// The host matches no route: the only rules here name the instance — a path starting `/@<handle>`
+// (instanceOf) — and the BRC-103 handshake,
+// `POST /.well-known/auth` at an instance (signed.go). Dispatch is the kernel's one layer, and a
+// hand-off carries the matched row. The host parses no body.
+//
+// Signed requests (BRC-103/104, WP-H9, signed.go): the handshake is answered through the BRC-103/104
+// module (gohost/auth) and its session kept in go-sdk's session manager (auth.Sessions). A request
+// with x-bsv-auth-* headers reaches the kernel only if it names a live session of its instance for
+// its identity key and its nonce is unused there; the kernel checks its signature itself. Every answer
+// after that gate is signed through the module; every refusal before it is not.
 package front
 
 import (
@@ -22,6 +28,7 @@ import (
 
 	"github.com/ipfs/go-cid"
 
+	"github.com/shruggr/skein/gohost/auth"
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/deliver"
@@ -55,6 +62,10 @@ type Options struct {
 	AnswerWait     time.Duration // 0 → DefaultAnswerWait
 	RequestTimeout time.Duration // 0 → DefaultRequestTimeout
 	Log            *slog.Logger  // nil → slog.Default()
+	// Auth and Sessions (WP-H9): the BRC-103/104 module and the host's sessions, both or neither.
+	// Neither: a request with x-bsv-auth-* headers is refused 401 ERR_SIGNED, nothing of it read.
+	Auth     *auth.Module
+	Sessions *auth.Sessions
 }
 
 // Front: an http.Handler. Safe for concurrent use.
@@ -118,14 +129,15 @@ func (f *Front) recovered(w *tracked, r *http.Request) {
 }
 
 func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
-	if signed(r.Header) {
-		writeError(w, http.StatusUnauthorized, "ERR_SIGNED", "signed requests (BRC-103/104) are not served by this host yet")
+	isSigned := signed(r.Header)
+	if isSigned && f.o.Auth == nil {
+		writeError(w, http.StatusUnauthorized, "ERR_SIGNED", "signed requests (BRC-103/104) are not served by this host")
 		return
 	}
 	path := pathOf(r)
-	h, base, ok := handleOf(path)
+	h, base, ok := f.instanceOf(r, path)
 	if !ok {
-		writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "the path names no instance (/@<handle>/…)")
+		writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "the request names no instance (/@<handle>/…)")
 		return
 	}
 	if _, ok, err := f.o.Store.Record(store.InstanceKey(h)); err != nil {
@@ -138,6 +150,10 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if !utf8.ValidString(path) {
 		writeError(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "the path is not UTF-8 text")
+		return
+	}
+	if f.o.Auth != nil && r.Method == http.MethodPost && routeOf(path, base) == wellKnownAuth {
+		f.handshake(w, r, h)
 		return
 	}
 	query, err := queryOf(r.URL)
@@ -162,6 +178,21 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), f.o.RequestTimeout)
 	defer cancel()
+	if isSigned {
+		g, ok := f.gate(ctx, w, h, headers)
+		if !ok {
+			return // refused before the kernel, unsigned
+		}
+		rec["signature"] = g.signature
+		sw, out := newSigningWriter(), w
+		defer func() {
+			if x := recover(); x != nil {
+				panic(x) // nothing signed: ServeHTTP's recovery answers (unsigned)
+			}
+			f.signAndWrite(r.Context(), out, sw, h, g)
+		}()
+		w = sw
+	}
 	ctx2, tk := ctx, (*chain.Tickets)(nil)
 	if f.o.Chain != nil {
 		ctx2, tk = f.o.Chain.Tickets(ctx)

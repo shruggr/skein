@@ -12,7 +12,7 @@ import (
 // dropped: answer headers the host does not pass from a kernel answer: the framing and connection
 // fields net/http owns (RFC 9110 §7.6.1; an app's Content-Length would be written as given and break
 // the response), content-type (the answer's `type` sets it), and the BRC-104 reply headers (the
-// host's, step 1b).
+// host's own: front/signed.go signAndWrite).
 var dropped = map[string]bool{
 	"content-length": true, "transfer-encoding": true, "connection": true, "keep-alive": true,
 	"proxy-connection": true, "te": true, "trailer": true, "upgrade": true, "content-type": true,

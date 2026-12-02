@@ -50,7 +50,7 @@ func TestHostAnswers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantErr(t, r, 401, "ERR_SIGNED")
+		wantErr(t, r, 400, "ERR_AUTH_MALFORMED") // WP-H9: the module gathers the x-bsv-auth-* headers; one alone is malformed
 		r = v.post("/@chain/chain/register?watcher=app&callback=next/svc", v.spend())
 		wantErr(t, r, 403, "ERR_SERVICE")
 		// the kernel's own refusals, written in the host's shape
