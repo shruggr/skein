@@ -837,3 +837,90 @@ func TestMisuse(t *testing.T) {
 		}
 	})
 }
+
+// ------------------------------------------------------------------ WP-K9: what an open costs
+
+// readCounter: every Get through a writer or a view, counted.
+type readCounter struct {
+	store.Engine
+	gets atomic.Int64
+}
+
+func (r *readCounter) Writer(set string) (store.Store, error) {
+	w, err := r.Engine.Writer(set)
+	if err != nil {
+		return nil, err
+	}
+	return &countedStore{Store: w, n: &r.gets}, nil
+}
+
+func (r *readCounter) View(set string) (store.View, error) {
+	v, err := r.Engine.View(set)
+	if err != nil {
+		return nil, err
+	}
+	return &countedView{View: v, n: &r.gets}, nil
+}
+
+type countedStore struct {
+	store.Store
+	n *atomic.Int64
+}
+
+func (s *countedStore) Get(c []byte) ([]byte, bool, error) { s.n.Add(1); return s.Store.Get(c) }
+
+type countedView struct {
+	store.View
+	n *atomic.Int64
+}
+
+func (v *countedView) Get(c []byte) ([]byte, bool, error) { v.n.Add(1); return v.View.Get(c) }
+
+// TestOpenReadsDoNotGrow (WP-K9): an empty Job (the writer open and close), a view's CHECK and a
+// Recover read the same number of blocks with 1 log entry and with 2,000 (within the log map's
+// depth): no open reads the whole log, no start reads every resting thread.
+func TestOpenReadsDoNotGrow(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		rc := &readCounter{Engine: mem.New("node")}
+		p, _ := newPool(t, e, rc, Config{Size: 1})
+		const h = "k9"
+		makeInstance(t, p, h)
+		ctx := context.Background()
+		reads := func() (job, view, recover int64) {
+			g := rc.gets.Load()
+			if err := p.Job(ctx, h, func(*Writer) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			job, g = rc.gets.Load()-g, rc.gets.Load()
+			check(t, p, h, "/c")
+			view, g = rc.gets.Load()-g, rc.gets.Load()
+			if err := p.Recover(ctx, h); err != nil {
+				t.Fatal(err)
+			}
+			return job, view, rc.gets.Load() - g
+		}
+		j0, v0, r0 := reads()
+		err := p.Job(ctx, h, func(w *Writer) error {
+			for i := 0; i < 2000; i++ {
+				r, err := w.Check(request("/ping", []byte{}))
+				if _, err := w.Commit(readyOf(t, r, err)); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := logLen(t, p, h); n < 2000 {
+			t.Fatalf("log %d", n)
+		}
+		j1, v1, r1 := reads()
+		t.Logf("reads at 1 / 2,000 entries: job %d / %d, view CHECK %d / %d, Recover %d / %d", j0, j1, v0, v1, r0, r1)
+		// The allowance is the maps' depth: from 1 entry to 2,000 each map a path crosses gains up to 2
+		// levels (the job: the log map; a CHECK: ~4 maps; a Recover: log, chains, resting, log again).
+		if j1 > j0+3 || v1 > v0+8 || r1 > r0+10 {
+			t.Fatalf("reads grew with the log: job %d → %d, view CHECK %d → %d, Recover %d → %d", j0, j1, v0, v1, r0, r1)
+		}
+	})
+}

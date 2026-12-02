@@ -337,9 +337,9 @@ pub fn isSignerCall(x: ?Value) bool {
 
 /// The genesis a log starts with (log.ts genesisOf).
 pub fn genesisOf(a: std.mem.Allocator, s: Store) !Value {
-    const first = try s.logFrom(a, 0);
-    if (first.len == 0) return error.EmptyLog;
-    const e = (try s.get(a, first[0])) orelse return error.NotFound;
+    // WP-K9: entry 0 by one lookup, never the whole log (an open paid a read of every log node).
+    const first = (try s.logAt(a, 0)) orelse return error.EmptyLog;
+    const e = (try s.get(a, first)) orelse return error.NotFound;
     const gc = Value.cidOf(e.get("genesis")) orelse return error.NoGenesis;
     const g = s.getOpt(a, gc);
     if (!isGenesis(g)) return error.NoGenesis;

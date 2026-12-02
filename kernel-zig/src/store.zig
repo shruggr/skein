@@ -99,9 +99,14 @@ pub const VTable = struct {
     logAppend: *const fn (ctx: *anyopaque, a: std.mem.Allocator, entry: Value) anyerror!AppendResult,
     logTip: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8,
     logFrom: *const fn (ctx: *anyopaque, a: std.mem.Allocator, from: i64) anyerror![][]u8,
+    /// WP-K9: the entry at `n` — one lookup in the log map, never the log — or null.
+    logAt: *const fn (ctx: *anyopaque, a: std.mem.Allocator, n: i64) anyerror!?[]u8,
     /// The entry whose unique key is `cid` (a signed request record: index.zig uniqueOf).
     logByUnique: *const fn (ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8,
     resting: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror![][]u8,
+    /// WP-K9: the resting threads whose tip has step number 0 — no update yet (or an update with no `ord`):
+    /// the ones `start` can step, in `resting`'s order, without reading every thread that rests.
+    unstepped: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror![][]u8,
     awaiting: *const fn (ctx: *anyopaque, a: std.mem.Allocator, envelope: []const u8) anyerror![][]u8,
     threads: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror![][]u8,
     /// The tree a named head names, or null if it never moved.
@@ -186,11 +191,17 @@ pub const Store = struct {
     pub fn logFrom(s: Store, a: std.mem.Allocator, from: i64) ![][]u8 {
         return s.vt.logFrom(s.ctx, a, from);
     }
+    pub fn logAt(s: Store, a: std.mem.Allocator, n: i64) !?[]u8 {
+        return s.vt.logAt(s.ctx, a, n);
+    }
     pub fn byUnique(s: Store, a: std.mem.Allocator, cid: []const u8) !?[]u8 {
         return s.vt.logByUnique(s.ctx, a, cid);
     }
     pub fn resting(s: Store, a: std.mem.Allocator) ![][]u8 {
         return s.vt.resting(s.ctx, a);
+    }
+    pub fn unstepped(s: Store, a: std.mem.Allocator) ![][]u8 {
+        return s.vt.unstepped(s.ctx, a);
     }
     pub fn awaiting(s: Store, a: std.mem.Allocator, envelope: []const u8) ![][]u8 {
         return s.vt.awaiting(s.ctx, a, envelope);
