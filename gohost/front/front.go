@@ -40,11 +40,13 @@ const (
 	DefaultRequestTimeout = 60 * time.Second
 )
 
-// Options of a Front. Pool, Chain, Deliver and Store are required.
+// Options of a Front. Pool and Store are required. Chain and Deliver are both set on a host with a
+// chain node and both nil on a host with none (WP-H10): no ticket table is made, and a request whose
+// check asks the chain gets the kernel's refusal, as given.
 type Options struct {
 	Pool    *pool.Pool
-	Chain   *chain.Service
-	Deliver *deliver.Deliverer
+	Chain   *chain.Service     // nil: this host has no chain node
+	Deliver *deliver.Deliverer // nil exactly when Chain is
 	// Store: the instance records; only a handle with an i<handle> record is served (a set with a
 	// state and no record is a leftover, never an instance: WP-H5).
 	Store          store.Engine
@@ -155,8 +157,11 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), f.o.RequestTimeout)
 	defer cancel()
-	ctx2, tk := f.o.Chain.Tickets(ctx)
-	defer tk.Drop()
+	ctx2, tk := ctx, (*chain.Tickets)(nil)
+	if f.o.Chain != nil {
+		ctx2, tk = f.o.Chain.Tickets(ctx)
+		defer tk.Drop()
+	}
 	var rep kernel.Reply
 	err = f.o.Pool.View(ctx2, h, func(c *pool.Call) error {
 		var err error
@@ -184,6 +189,9 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 		f.read(w, h, fs["read"])
 	case fs["ready"] != nil:
 		f.ready(ctx, w, r, h, fs["ready"])
+	case fs["handoff"] != nil && tk == nil:
+		// Cannot arise: with no chain service the kernel refuses every chain check before a pass.
+		f.defect(w, h, "the check's answer", errors.New("a hand-off, and this host has no chain service"))
 	case fs["handoff"] != nil:
 		f.handoff(ctx, w, r, h, rec, base, tk, fs["handoff"])
 	default:

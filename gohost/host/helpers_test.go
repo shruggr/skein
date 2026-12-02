@@ -91,7 +91,8 @@ func (r *recorder) count() int {
 	return len(r.got)
 }
 
-// env: a started host in a temp home, its node made from images/default + the chain app.
+// env: a started host in a temp home, its node made from images/default + the chain app (none
+// with opt.noNode).
 type env struct {
 	t     testing.TB
 	h     *Host
@@ -105,11 +106,16 @@ type opt struct {
 	answerWait time.Duration
 	home       string
 	listen     string
+	noNode     bool         // no node image: the host starts node-less (WP-H10)
+	log        *slog.Logger // nil → quiet
 }
 
 func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
 	t.Helper()
-	nodeImage := image(t, apptest.Chain(t))
+	nodeImage := ""
+	if !o.noNode {
+		nodeImage = image(t, apptest.Chain(t))
+	}
 	home := o.home
 	if home == "" {
 		home = filepath.Join(t.TempDir(), "home")
@@ -119,7 +125,11 @@ func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
 		listen = "127.0.0.1:0"
 	}
 	v := &env{t: t, rec: &recorder{}, chain: chaintest.New(t)}
-	v.cfg = Config{Home: home, Listen: listen, NodeImage: nodeImage, Runtime: b.New, Kernels: 4, Log: quiet,
+	log := o.log
+	if log == nil {
+		log = quiet
+	}
+	v.cfg = Config{Home: home, Listen: listen, NodeImage: nodeImage, Runtime: b.New, Kernels: 4, Log: log,
 		Broadcaster: v.rec, AnswerWait: o.answerWait}
 	v.start()
 	t.Cleanup(func() { v.stop() })

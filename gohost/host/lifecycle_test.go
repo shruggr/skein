@@ -17,20 +17,26 @@ import (
 
 func wazeroOnly() enginetest.Backend { return enginetest.Backends()[0] }
 
-// START on homes: no node and no image → refused naming the flag; with the image → the node made;
-// a second start keeps it (the image not used); a changed node setting on a home with instances →
-// refused; the released host's home → refused with nothing written; the store held by another host
-// → refused.
+// START on homes: no node and no image → started node-less (WP-H10); with the image → the node
+// made; a second start keeps it (the image not used); a changed node setting with an image → the
+// node not made beside the instance that holds the chain app, the message naming it; the same with
+// no image → a node-less start with a Warn naming it; the released host's home → refused with
+// nothing written; the store held by another host → refused.
 func TestStartHomes(t *testing.T) {
 	b := wazeroOnly()
 	chainImg := image(t, apptest.Chain(t))
 	home := filepath.Join(t.TempDir(), "home")
 	cfg := Config{Home: home, Runtime: b.New, Kernels: 2, Log: quiet}
-	if _, err := Start(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "-node-image") {
-		t.Fatalf("%v", err)
-	}
-	cfg.NodeImage = chainImg
 	h, err := Start(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := h.Maker().Get("chain"); ok || h.Chain() != nil {
+		t.Fatal("a node with no node image")
+	}
+	stop(t, h)
+	cfg.NodeImage = chainImg
+	h, err = Start(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,9 +57,23 @@ func TestStartHomes(t *testing.T) {
 	other := cfg
 	other.Node = "node2"
 	other.NodeImage = chainImg
-	if _, err := Start(context.Background(), other); err == nil || !strings.Contains(err.Error(), "was the node setting changed") {
+	if _, err := Start(context.Background(), other); err == nil || !strings.Contains(err.Error(), `not making the node "node2"`) ||
+		!strings.Contains(err.Error(), "chain") || !strings.Contains(err.Error(), "-node") {
 		t.Fatalf("%v", err)
 	}
+	lb := &logBuf{}
+	other.NodeImage, other.Log = "", lb.logger()
+	h, err = Start(context.Background(), other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Chain() != nil || !strings.Contains(lb.String(), "level=WARN") || !strings.Contains(lb.String(), "holders=chain") {
+		t.Fatalf("%v\n%s", h.Chain(), lb)
+	}
+	if _, ok, _ := h.Maker().Get("node2"); ok {
+		t.Fatal("node2 was made")
+	}
+	stop(t, h)
 	// the released host's home: files and no store/
 	old := filepath.Join(t.TempDir(), "old")
 	os.MkdirAll(old, 0o700)

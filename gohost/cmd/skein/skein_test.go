@@ -180,12 +180,59 @@ func TestBinary(t *testing.T) {
 	}
 }
 
-// A run on a fresh home without -node-image says what to give.
-func TestRunNoNode(t *testing.T) {
-	code := cli([]string{"run", "-home", filepath.Join(t.TempDir(), "h"), "-listen", "127.0.0.1:0"}, io.Discard, io.Discard)
-	if code != 1 {
-		t.Fatalf("exit %d", code)
+// The binary as a process with NO chain node (WP-H10): run on a fresh home without -node-image
+// listens and says it has no chain node; `skein create` makes an overlay; its read row answers; a
+// clean stop; a second run on the home serves the same and stops cleanly.
+func TestBinaryNoNode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signals")
 	}
+	overlayDir := apptest.Overlay(t)
+	bin := filepath.Join(t.TempDir(), "skein")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	home := filepath.Join(t.TempDir(), "home")
+	p := runHost(t, bin, "-home", home)
+	ovImg := image(t, overlayDir)
+	if out, err := exec.Command(bin, "create", "-home", home, "ov", ovImg).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"ov"`) {
+		t.Fatalf("create: %v %s", err, out)
+	}
+	read := func(p *proc) {
+		t.Helper()
+		resp, err := http.Get("http://" + p.addr + "/@ov/overlay/listTopicManagers")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || !strings.Contains(string(body), "tm_demo") {
+			t.Fatalf("%d %s", resp.StatusCode, body)
+		}
+	}
+	read(p)
+	p.cmd.Process.Signal(syscall.SIGTERM)
+	if code := p.wait(t); code != 0 {
+		t.Fatalf("exit %d\n%s", code, p.log)
+	}
+	if !strings.Contains(p.log.String(), "no chain node") {
+		t.Fatalf("%s", p.log)
+	}
+	if _, err := os.Stat(filepath.Join(home, "host.sock")); err == nil {
+		t.Fatal("the socket is left")
+	}
+	p = runHost(t, bin, "-home", home)
+	read(p)
+	p.cmd.Process.Signal(syscall.SIGTERM)
+	if code := p.wait(t); code != 0 {
+		t.Fatalf("exit %d\n%s", code, p.log)
+	}
+}
+
+// An unknown command → 2.
+func TestUnknownCommand(t *testing.T) {
 	var b bytes.Buffer
 	if cli([]string{"nope"}, io.Discard, &b) != 2 || !strings.Contains(b.String(), "unknown command") {
 		t.Fatal(b.String())
