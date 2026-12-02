@@ -81,9 +81,13 @@ func BenchmarkE1Kernels(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			for _, m := range cm.ExportedMemories() {
+			mems := cm.ExportedMemories()
+			for k, m := range cm.ImportedMemories() {
+				mems[fmt.Sprint("import ", k)] = m
+			}
+			for _, m := range mems {
 				max, has := m.Max()
-				b.Logf("E1KERNEL\tprogram %s: memory min %.1f MiB (max %v %.0f MiB)", filepath.Base(w), float64(m.Min())*65536/(1<<20), has, float64(max)*65536/(1<<20))
+				emitf(b, "E1KERNEL\tprogram %s: memory min %.1f MiB (max %v %.0f MiB)", filepath.Base(w), float64(m.Min())*65536/(1<<20), has, float64(max)*65536/(1<<20))
 			}
 		}
 	}
@@ -105,7 +109,7 @@ func BenchmarkE1Kernels(b *testing.B) {
 					b.Fatal(err)
 				}
 				if i == 0 {
-					b.Logf("E1KERNEL\t%s a fresh kernel's memory: %.1f MiB", name, float64(k.MemorySize())/(1<<20))
+					emitf(b, "E1KERNEL\t%s a fresh kernel's memory: %.1f MiB", name, float64(k.MemorySize())/(1<<20))
 				}
 				k.Discard()
 			}
@@ -126,20 +130,20 @@ func BenchmarkE1Kernels(b *testing.B) {
 				tk := e.token(f, v)
 				e.submit("ov1", e.beef(tk))
 				e.settle("ov1", time.Minute)
-				b.Logf("E1KERNEL\t%s A: one tm_demo submission, every kernel's memory at give-back (MiB, in order): %s", name, mibs(cp.take()))
+				emitf(b, "E1KERNEL\t%s A: one tm_demo submission, every kernel's memory at give-back (MiB, in order): %s", name, mibs(cp.take()))
 				c := e.child(tk)
 				e.submit("ov1", e.beef(c))
 				e.settle("ov1", time.Minute)
-				b.Logf("E1KERNEL\t%s A: one tm_chain_demo child: %s", name, mibs(cp.take()))
+				emitf(b, "E1KERNEL\t%s A: one tm_chain_demo child: %s", name, mibs(cp.take()))
 				e.pointRead(b, "ov1", tk)
-				b.Logf("E1KERNEL\t%s A: one point lookup: %s", name, mibs(cp.take()))
+				emitf(b, "E1KERNEL\t%s A: one point lookup: %s", name, mibs(cp.take()))
 				e.get("/@ov1/overlay/listTopicManagers")
-				b.Logf("E1KERNEL\t%s A: one listTopicManagers: %s", name, mibs(cp.take()))
+				emitf(b, "E1KERNEL\t%s A: one listTopicManagers: %s", name, mibs(cp.take()))
 				e.headers(e.mine(c))
-				b.Logf("E1KERNEL\t%s A: one header: %s", name, mibs(cp.take()))
+				emitf(b, "E1KERNEL\t%s A: one header: %s", name, mibs(cp.take()))
 				e.h.Chain().OfferProof(ctx, chain.Proof{Txid: hexID(c), Path: c.MerklePath.Bytes()})
 				e.settle("ov1", time.Minute)
-				b.Logf("E1KERNEL\t%s A: one proof and its delivery: %s", name, mibs(cp.take()))
+				emitf(b, "E1KERNEL\t%s A: one proof and its delivery: %s", name, mibs(cp.take()))
 				e.stop()
 			}
 
@@ -175,11 +179,37 @@ func BenchmarkE1Kernels(b *testing.B) {
 					if len(ms) > 0 {
 						mm = fmt.Sprintf("memory at discard min %.1f / median %.1f / max %.1f MiB", float64(ms[0])/(1<<20), float64(ms[len(ms)/2])/(1<<20), float64(ms[len(ms)-1])/(1<<20))
 					}
-					b.Logf("E1KERNEL\t%s B: bound %s, %d submitters, 200 submissions over 100 instances in %v: kernels made %d (%.1f/s), discarded %d: %d past the bound, %d with the idle stack full; nested borrows %d; %s",
+					emitf(b, "E1KERNEL\t%s B: bound %s, %d submitters, 200 submissions over 100 instances in %v: kernels made %d (%.1f/s), discarded %d: %d past the bound, %d with the idle stack full; nested borrows %d; %s",
 						name, bl, g, d.Round(time.Millisecond), made, float64(made)/d.Seconds(), disc, len(ms), disc-len(ms), s1.Nested-s0.Nested, mm)
 				}
 				e.stop()
 			}
+		})
+	}
+}
+
+func emitf(b *testing.B, f string, a ...any) { emit(b, fmt.Sprintf(f, a...)) }
+
+// BenchmarkE1KernelRSS: the process memory one pooled kernel holds — RSS (after a GC) before and
+// after the pool grew from a few kernels to many under concurrent lookups.
+func BenchmarkE1KernelRSS(b *testing.B) {
+	measuring(b)
+	for _, be := range enginetest.Backends() {
+		b.Run(be.Name, func(b *testing.B) {
+			e := newEnv(b, be, opts{home: filepath.Join(diskDir(b), "home"), kernels: 32})
+			e.overlays("ov1")
+			f, v := e.outputs().take()
+			tk := e.token(f, v)
+			e.submit("ov1", e.beef(tk))
+			e.settle("ov1", time.Minute)
+			r0, l0 := settledRSS(), e.h.Pool().Stats().Live
+			readRate(32, 2*time.Second, func(int, int) { e.pointRead(b, "ov1", tk) })
+			r1, l1 := settledRSS(), e.h.Pool().Stats().Live
+			emitf(b, "E1KERNEL\t%s RSS %.1f MiB with %d kernels live → %.1f MiB with %d after 32 concurrent lookups", be.Name, float64(r0)/(1<<20), l0, float64(r1)/(1<<20), l1)
+			if l1 > l0 {
+				result(b, be.Name, fmt.Sprintf("RSS per pooled kernel (Live %d → %d)", l0, l1), float64(r1-r0)/float64(l1-l0)/(1<<20), "MiB", "1 sample")
+			}
+			e.stop()
 		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,10 +38,13 @@ func TestPath(t *testing.T) {
 		beef := e.beef(tk)
 		nN, nO := e.tipN(node), e.tipN("ov1")
 
-		// 1. The gate is in front of the node: what it refuses never reaches the node. (With the
-		// shipped demo topics the lenient gate refuses only what is not a BEEF: tm_chain_demo cannot
-		// rule on a proven funding whose inputs it cannot read, so every valid BEEF passes.)
+		// 1. The overlay's check is in front of the node: what it refuses never reaches the node.
+		// Bytes that are no BEEF; and the funding alone, which tm_chain_demo cannot judge (its own
+		// inputs' sources are not here): unknown is refused, nothing recorded (WP-O4).
 		errorOf(t, e.submit("ov1", []byte("not a beef")), 422, "ERR_NOT_ADMITTED")
+		if h := errorOf(t, e.submit("ov1", e.beef(f)), 422, "ERR_NOT_ADMITTED"); !strings.HasPrefix(h.Description, "Unknown: tm_chain_demo: MissingParents: ") {
+			t.Fatalf("the funding alone: %q", h.Description)
+		}
 		if e.tipN(node) != nN || e.tipN("ov1") != nO || e.rec.count() != 0 {
 			t.Fatal("a submission the gate refused reached the node or the instance")
 		}

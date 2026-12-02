@@ -26,7 +26,7 @@ import (
 
 // The measurements (wp/E1-plan.md §5): reported, not a gate. Run only with SKEIN_E1_MEASURE=1:
 //
-//	SKEIN_E1_MEASURE=1 go test -tags wasmtime -run '^$' -bench BenchmarkE1 -benchtime 1x -timeout 3h ./slice/
+//	SKEIN_E1_MEASURE=1 SKEIN_E1_OUT=<file> go test -tags wasmtime -run '^$' -bench BenchmarkE1 -benchtime 1x -timeout 3h ./slice/
 //
 // Every home is on the real disk (/var/tmp/skein-e1-*, removed afterwards). Each result is one
 // line `E1RESULT <backend> <name> <value> <unit> <what it is the median of>`.
@@ -40,7 +40,23 @@ func measuring(b *testing.B) {
 }
 
 func result(b *testing.B, backend, name string, v float64, unit, of string) {
-	b.Logf("E1RESULT\t%s\t%s\t%.4g\t%s\t%s", backend, name, v, unit, of)
+	emit(b, fmt.Sprintf("E1RESULT\t%s\t%s\t%.4g\t%s\t%s", backend, name, v, unit, of))
+}
+
+var emitMu sync.Mutex
+
+// emit: a result line, logged and appended to $SKEIN_E1_OUT (a benchmark's log is cut short).
+func emit(b *testing.B, line string) {
+	b.Log(line)
+	if out := os.Getenv("SKEIN_E1_OUT"); out != "" {
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		f, err := os.OpenFile(out, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err == nil {
+			fmt.Fprintln(f, line)
+			f.Close()
+		}
+	}
 }
 
 func median(xs []float64) float64 {

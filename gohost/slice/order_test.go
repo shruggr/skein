@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"sort"
-	"strings"
 	"testing"
 	"time"
 
@@ -100,6 +99,12 @@ func TestOrders(t *testing.T) {
 				t.Fatalf("the child's STEAK: %s", r)
 			}
 		}
+		unknown := func(r reply, p *transaction.Transaction) {
+			t.Helper()
+			if h := errorOf(t, r, 422, "ERR_NOT_ADMITTED"); h.Description != "Unknown: tm_chain_demo: MissingParents: "+hexID(p) {
+				t.Fatalf("want unknown naming the parent, got %q", h.Description)
+			}
+		}
 		inOrder := func(h string, p, c *transaction.Transaction) {
 			t.Helper()
 			vp, pp := e.verdict(h, p)
@@ -159,14 +164,12 @@ func TestOrders(t *testing.T) {
 				parentSteak(e.post("/@ov1/overlay/submitted", e.beef(p)))
 				inOrder("ov1", p, c)
 			}
-			// (c) the child alone, its parent unknown to the node: refused, nothing recorded.
+			// (c) the child alone, its parent unknown to the node: refused as unknown by the overlay's
+			// check, nothing recorded anywhere; admitted once its parent has been heard.
 			{
 				p, c := root()
 				nN, nO, bc := e.tipN(node), e.tipN("ov1"), e.rec.count()
-				h := errorOf(t, e.submit("ov1", e.alone(c)), 400, "ERR_BEEF")
-				if !strings.Contains(h.Description, "MissingInput") {
-					t.Fatalf("(c): %s", h.Description)
-				}
+				unknown(e.submit("ov1", e.alone(c)), p)
 				if e.tipN(node) != nN || e.tipN("ov1") != nO || e.rec.count() != bc {
 					t.Fatal("(c): a refused child left something")
 				}
@@ -174,18 +177,18 @@ func TestOrders(t *testing.T) {
 					t.Fatalf("(c) submitted: %s", r)
 				}
 				// The race: the child alone sent while the parent's registration is in flight. The
-				// node's check refuses it (400, nothing recorded) if the parent is not held yet; else it
-				// is recorded after the parent, so ov1 hears the parent first and admits both.
+				// check passes it only when ov1 has heard the parent; else it is refused unknown with
+				// nothing recorded, and sent again after the parent's answer it is admitted.
 				chP := e.async("ov1", e.beef(p))
 				delay()
 				rc := e.submit("ov1", e.alone(c))
 				parentSteak(<-chP)
-				if rc.status == 400 {
-					errorOf(t, rc, 400, "ERR_BEEF")
-					count["c: the child reached the node before its parent"]++
+				if rc.status == 422 {
+					unknown(rc, p)
+					count["c: the child refused unknown, sent again"]++
 					rc = e.submit("ov1", e.alone(c))
 				} else {
-					count["c: the child after its parent"]++
+					count["c: the child after its parent heard"]++
 				}
 				childSteak(rc)
 				e.settle("ov1", time.Minute)
@@ -209,27 +212,33 @@ func TestOrders(t *testing.T) {
 					t.Fatal("(d): ov2 heard the child it never registered")
 				}
 			}
-			// (e) a child whose topic-level parent ov1 has not admitted: undecided, then released.
+			// (e) a child whose topic-level parent ov1 has not heard (the parent went through ov2):
+			// refused unknown, nothing recorded anywhere; admitted at once after ov1 hears the parent.
 			{
 				p, c := root()
 				parentSteak(e.submit("ov2", e.beef(p)))
-				rc := e.submit("ov1", e.alone(c))
-				if s := steakOf(t, rc); !s.empty() {
-					t.Fatalf("(e) undecided: %s", rc)
+				nN, nO, bc := e.tipN(node), e.tipN("ov1"), e.rec.count()
+				unknown(e.submit("ov1", e.alone(c)), p)
+				if e.tipN(node) != nN || e.tipN("ov1") != nO || e.rec.count() != bc || e.fact(node, "chain/tx/"+hexID(c)) != nil {
+					t.Fatal("(e): a refused child left something")
 				}
-				if v, _ := e.verdict("ov1", c); v != "undecided" {
-					t.Fatalf("(e): verdict %q", v)
+				if v, _ := e.verdict("ov1", c); v != "" {
+					t.Fatalf("(e): a verdict %q on a refused child", v)
 				}
-				if v := e.syncedOf("ov1", e.alone(c)); v != "undecided" {
-					t.Fatalf("(e): synced %q", v)
+				for _, path := range []string{"/@ov1/overlay/submitted", "/@ov1/overlay/synced"} {
+					if r := e.post(path, e.alone(c)); r.status != 404 {
+						t.Fatalf("(e) %s: %s", path, r)
+					}
 				}
 				delay()
 				parentSteak(e.submit("ov1", e.beef(p)))
-				eventually(t, time.Minute, "(e): the child released", func() bool { v, _ := e.verdict("ov1", c); return v == "admitted" })
+				childSteak(e.submit("ov1", e.alone(c)))
+				if v, _ := e.verdict("ov1", c); v != "admitted" {
+					t.Fatalf("(e): verdict %q", v)
+				}
 				if v := e.syncedOf("ov1", e.alone(c)); v != "admitted" {
 					t.Fatalf("(e): synced %q", v)
 				}
-				childSteak(e.post("/@ov1/overlay/submitted", e.alone(c)))
 				ids := e.changedTxids("ov1")
 				nP, nC := 0, 0
 				for _, x := range ids {
@@ -254,11 +263,11 @@ func TestOrders(t *testing.T) {
 	})
 }
 
-// C3 (c), made deterministic (the defect WP-O3 fixed, wp/E1-build.md): the child alone sent while
-// its parent's callback is still pending at ov1 (ov1's commit turn held). The gate passes it (the
-// overlay has not heard the parent: undecided, not refused); the node records it after the parent;
-// while ov1 has not heard them the host answers 202 after its answer wait (H8); once the turn is
-// free ov1 hears the parent first, then the child, and a resend is answered from the overlay.
+// C3 (c), made deterministic: the child alone sent while its parent's callback is still pending at
+// ov1 (ov1's commit turn held). The overlay has not heard the parent, so its check refuses the child
+// as unknown and nothing is recorded, not at the node either; the parent is answered 202 after the
+// host's answer wait (H8); once the turn is free and ov1 has heard the parent, the child alone is
+// admitted.
 func TestChildWhileParentPending(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := newEnv(t, b, opts{wait: 5 * time.Minute, answer: 2 * time.Second})
@@ -270,14 +279,14 @@ func TestChildWhileParentPending(t *testing.T) {
 		nO := e.tipN("ov1")
 		chP := e.async("ov1", e.beef(p))
 		eventually(t, time.Minute, "the parent recorded at the node", func() bool { return e.fact(node, "chain/tx/"+hexID(p)) != nil })
-		rc := e.submit("ov1", e.alone(c))
-		if rc.status != 202 || !has(rc.body, "ov1 has not heard it yet") {
-			t.Fatalf("the child alone while its parent's callback is pending: %s", rc)
+		nN, bc := e.tipN(node), e.rec.count()
+		if h := errorOf(t, e.submit("ov1", e.alone(c)), 422, "ERR_NOT_ADMITTED"); h.Description != "Unknown: tm_chain_demo: MissingParents: "+hexID(p) {
+			t.Fatalf("the child alone while its parent's callback is pending: %q", h.Description)
 		}
-		if e.fact(node, "chain/tx/"+hexID(c)) == nil {
-			t.Fatal("the child was not recorded at the node")
+		if e.fact(node, "chain/tx/"+hexID(c)) != nil || e.tipN(node) != nN || e.rec.count() != bc {
+			t.Fatal("a child refused unknown was recorded at the node")
 		}
-		if r := <-chP; r.status != 202 {
+		if r := <-chP; r.status != 202 || !has(r.body, "ov1 has not heard it yet") {
 			t.Fatalf("the parent while the turn is held: %s", r)
 		}
 		if e.tipN("ov1") != nO {
