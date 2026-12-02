@@ -837,3 +837,108 @@ func TestMisuse(t *testing.T) {
 		}
 	})
 }
+
+// The `failed` notice: after a WRITER frame that answered K2's `failed` (one per attempt, after that
+// frame's own notices) or whose kernel died; never for a view, never for a frame that worked.
+func TestFailedNotice(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		f := &faulty{Engine: mem.New("node")}
+		p, rec := newPool(t, e, f, Config{})
+		makeInstance(t, p, "a")
+		failed := func() int { return len(rec.of("a", "failed")) }
+		job := func(ready dagcbor.Raw) error {
+			return p.Job(context.Background(), "a", func(w *Writer) error {
+				_, err := w.Commit(ready)
+				return err
+			})
+		}
+		// A frame that works: none.
+		commit(t, p, "a", "/ping")
+		if failed() != 0 {
+			t.Fatal("a failed notice for a commit that worked")
+		}
+		// ERR_NOT_APPENDED twice: one per attempt.
+		ready := check(t, p, "a", "/ping")
+		f.set(func(set string) error {
+			if set == "a" {
+				return store.ErrPointerMoved
+			}
+			return nil
+		}, nil)
+		err := job(ready)
+		f.set(nil, nil)
+		if !errors.Is(err, ErrNotAppended) || failed() != 2 {
+			t.Fatalf("%v; %d failed notices", err, failed())
+		}
+		// ERR_APPENDED: one, from the failed COMMIT frame (the drain after it works).
+		ready = check(t, p, "a", "/ping")
+		f.set(failNth("a", 2, 1, errDisk), nil)
+		if err := job(ready); err != nil {
+			t.Fatal(err)
+		}
+		f.set(nil, nil)
+		if failed() != 3 {
+			t.Fatalf("%d failed notices", failed())
+		}
+		// A leftover processed (its emit durable) and then this COMMIT's own save refused: the
+		// leftover's emit, THEN the failed notice, in one sink call's order.
+		ready = check(t, p, "a", "/ping")
+		f.set(failNth("a", 2, 2, errDisk), nil)
+		if err := job(ready); err == nil {
+			t.Fatal("no failure")
+		}
+		f.set(nil, nil)
+		if failed() != 5 { // the COMMIT and its drain both failed
+			t.Fatalf("%d failed notices", failed())
+		}
+		ready = check(t, p, "a", "/c")
+		f.set(failNth("a", 2, 1, store.ErrPointerMoved), nil)
+		if err := job(ready); err != nil {
+			t.Fatal(err)
+		}
+		f.set(nil, nil)
+		all := rec.of("a", "")
+		var lastEmit, lastFailed int
+		for i, n := range all {
+			switch n.Op {
+			case "emit":
+				lastEmit = i
+			case "failed":
+				lastFailed = i
+			}
+		}
+		if failed() != 6 || lastFailed < lastEmit {
+			t.Fatalf("%d failed notices; the leftover's emit at %d, the failed notice at %d", failed(), lastEmit, lastFailed)
+		}
+		// A kernel dying inside a COMMIT: one.
+		ready = check(t, p, "a", "/c")
+		die := func(set string) error {
+			if set == "a" {
+				return errDisk
+			}
+			return nil
+		}
+		err = p.Job(context.Background(), "a", func(w *Writer) error {
+			f.set(nil, die)
+			defer f.set(nil, nil)
+			_, err := w.Commit(ready)
+			return err
+		})
+		if !errors.Is(err, kernel.ErrDead) || failed() != 7 {
+			t.Fatalf("%v; %d failed notices", err, failed())
+		}
+		// A view whose kernel dies: none.
+		err = p.View(context.Background(), "a", func(c *Call) error {
+			f.set(nil, die)
+			defer f.set(nil, nil)
+			_, err := c.Check(request("/r", nil))
+			return err
+		})
+		if !errors.Is(err, kernel.ErrDead) || failed() != 7 {
+			t.Fatalf("%v; %d failed notices", err, failed())
+		}
+		if n := rec.of("a", "failed")[0]; n.V != nil {
+			t.Fatalf("a failed notice carries %x", n.V)
+		}
+	})
+}

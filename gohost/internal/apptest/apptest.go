@@ -74,3 +74,12 @@ func copyTree(from, to string) error {
 		return os.WriteFile(dst, b, info.Mode().Perm())
 	})
 }
+
+// OverlayEnv: the variable naming a skein-overlay folder (its etc/app.json and its built bin/*.wasm).
+const OverlayEnv = "SKEIN_OVERLAY_DIR"
+
+// Overlay: a clean copy of the overlay app named by SKEIN_OVERLAY_DIR.
+func Overlay(t testing.TB) string {
+	t.Helper()
+	return App(t, OverlayEnv, "bin/overlay.wasm")
+}
