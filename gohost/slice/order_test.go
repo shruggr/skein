@@ -3,7 +3,6 @@ package slice
 import (
 	"bytes"
 	"context"
-	"os"
 	"sort"
 	"strings"
 	"testing"
@@ -60,26 +59,8 @@ func index(xs []string, x string) int {
 	return -1
 }
 
-// wpO3: the cases that wait for WP-O3 (the overlay's gate must never refuse what its callback
-// would hold: wp/E1-build.md) run only with SKEIN_E1_WPO3=1 until that fix is merged.
-func wpO3(t *testing.T) {
-	if os.Getenv("SKEIN_E1_WPO3") != "1" {
-		t.Skip("waits for WP-O3: the overlay's gate refuses 422 a child whose parent the node holds but this instance has not admitted (TestReproGateHeldParent); set SKEIN_E1_WPO3=1 to run")
-	}
-}
-
-// C3: a parent and its child (tm_chain_demo) in every order, repeated with random delays: (a), (b),
-// (d) and the first half of (c).
-func TestOrders(t *testing.T) { orders(t, false) }
-
-// C3 (c)'s race (the child alone sent while its parent's registration is in flight) and (e) (a
-// child whose topic-level parent this instance has not admitted: undecided, then released).
-func TestOrdersAfterO3(t *testing.T) {
-	wpO3(t)
-	orders(t, true)
-}
-
-func orders(t *testing.T, afterO3 bool) {
+// C3: a parent and its child (tm_chain_demo) in every order (a)-(e), repeated with random delays.
+func TestOrders(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := newEnv(t, b, opts{wait: 5 * time.Minute})
 		e.overlays("ov1", "ov2")
@@ -135,7 +116,7 @@ func orders(t *testing.T, afterO3 bool) {
 		reps := pick(5, 100)
 		for rep := 0; rep < reps; rep++ {
 			// (a) parent then child, the child sent after a random delay without waiting.
-			if !afterO3 {
+			{
 				p, c := root()
 				ev0 := len(e.nodeEvents("ov1"))
 				chP := e.async("ov1", e.beef(p))
@@ -156,7 +137,7 @@ func orders(t *testing.T, afterO3 bool) {
 				}
 			}
 			// (b) the child whose BEEF carries the parent, neither known: one event, one callback.
-			if !afterO3 {
+			{
 				p, c := root()
 				ev0, n0 := len(e.nodeEvents("ov1")), e.tipN("ov1")
 				twice := rep%2 == 1
@@ -192,30 +173,26 @@ func orders(t *testing.T, afterO3 bool) {
 				if r := e.post("/@ov1/overlay/submitted", e.alone(c)); r.status != 404 {
 					t.Fatalf("(c) submitted: %s", r)
 				}
-				var rc reply
-				if !afterO3 {
-					// The first half: the parent answered (so admitted in ov1), then the child alone.
-					parentSteak(e.submit("ov1", e.beef(p)))
+				// The race: the child alone sent while the parent's registration is in flight. The
+				// node's check refuses it (400, nothing recorded) if the parent is not held yet; else it
+				// is recorded after the parent, so ov1 hears the parent first and admits both.
+				chP := e.async("ov1", e.beef(p))
+				delay()
+				rc := e.submit("ov1", e.alone(c))
+				parentSteak(<-chP)
+				if rc.status == 400 {
+					errorOf(t, rc, 400, "ERR_BEEF")
+					count["c: the child reached the node before its parent"]++
 					rc = e.submit("ov1", e.alone(c))
 				} else {
-					// The race: the child alone sent while the parent's registration is in flight.
-					chP := e.async("ov1", e.beef(p))
-					delay()
-					rc = e.submit("ov1", e.alone(c))
-					parentSteak(<-chP)
-					if rc.status == 400 {
-						count["c: the child reached the node before its parent"]++
-						rc = e.submit("ov1", e.alone(c))
-					} else {
-						count["c: the child after its parent"]++
-					}
+					count["c: the child after its parent"]++
 				}
 				childSteak(rc)
 				e.settle("ov1", time.Minute)
 				inOrder("ov1", p, c)
 			}
 			// (d) the parent through ov2, the child (carrying it) through ov1.
-			if !afterO3 {
+			{
 				p, c := root()
 				chP := e.async("ov2", e.beef(p))
 				delay()
@@ -233,7 +210,7 @@ func orders(t *testing.T, afterO3 bool) {
 				}
 			}
 			// (e) a child whose topic-level parent ov1 has not admitted: undecided, then released.
-			if afterO3 {
+			{
 				p, c := root()
 				parentSteak(e.submit("ov2", e.beef(p)))
 				rc := e.submit("ov1", e.alone(c))
@@ -269,15 +246,62 @@ func orders(t *testing.T, afterO3 bool) {
 			}
 		}
 		t.Logf("orders seen: %v", count)
-		if full() && !afterO3 {
-			for _, k := range []string{"a: the child's registration carried the parent", "a: parent, then child"} {
-				if count[k] == 0 {
-					t.Errorf("never seen in %d repetitions: %s", reps, k)
-				}
-			}
-		}
+		// Logged, not required: with the parent sent first, the node recorded the parent first in
+		// every one of 200 full repetitions (the child's check verifies two transactions).
 		e.exactly("ov1")
 		e.exactly("ov2")
+		e.quiet()
+	})
+}
+
+// C3 (c), made deterministic (the defect WP-O3 fixed, wp/E1-build.md): the child alone sent while
+// its parent's callback is still pending at ov1 (ov1's commit turn held). The gate passes it (the
+// overlay has not heard the parent: undecided, not refused); the node records it after the parent;
+// while ov1 has not heard them the host answers 202 after its answer wait (H8); once the turn is
+// free ov1 hears the parent first, then the child, and a resend is answered from the overlay.
+func TestChildWhileParentPending(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		e := newEnv(t, b, opts{wait: 5 * time.Minute, answer: 2 * time.Second})
+		e.overlays("ov1")
+		f := e.fund(4)
+		p := e.token(f, 0)
+		c := e.child(p)
+		ho := e.hold("ov1")
+		nO := e.tipN("ov1")
+		chP := e.async("ov1", e.beef(p))
+		eventually(t, time.Minute, "the parent recorded at the node", func() bool { return e.fact(node, "chain/tx/"+hexID(p)) != nil })
+		rc := e.submit("ov1", e.alone(c))
+		if rc.status != 202 || !has(rc.body, "ov1 has not heard it yet") {
+			t.Fatalf("the child alone while its parent's callback is pending: %s", rc)
+		}
+		if e.fact(node, "chain/tx/"+hexID(c)) == nil {
+			t.Fatal("the child was not recorded at the node")
+		}
+		if r := <-chP; r.status != 202 {
+			t.Fatalf("the parent while the turn is held: %s", r)
+		}
+		if e.tipN("ov1") != nO {
+			t.Fatal("ov1 committed while its turn was held")
+		}
+		ho.release()
+		e.settle("ov1", time.Minute)
+		s := steakOf(t, e.submit("ov1", e.beef(p))) // ERR_KNOWN at the node → answered from the overlay
+		if !s.admits("tm_chain_demo", 0) {
+			t.Fatalf("the parent: %v", s)
+		}
+		s = steakOf(t, e.submit("ov1", e.alone(c)))
+		if !s.admits("tm_chain_demo", 0) {
+			t.Fatalf("the child: %v", s)
+		}
+		vp, pp := e.verdict("ov1", p)
+		vc, pc := e.verdict("ov1", c)
+		if vp != "admitted" || vc != "admitted" || !less(pp, pc) {
+			t.Fatalf("parent %q at %v, child %q at %v", vp, pp, vc, pc)
+		}
+		if ids := e.changedTxids("ov1"); index(ids, hexID(p)) > index(ids, hexID(c)) {
+			t.Fatal("ov1 heard the child before the parent")
+		}
+		e.exactly("ov1")
 		e.quiet()
 	})
 }

@@ -55,7 +55,7 @@ func TestConcurrency(t *testing.T) {
 		}
 		eventually(t, 2*time.Minute, "every check done and parked for the node's turn", func() bool {
 			s := e.h.Pool().Stats()
-			return s.Nested == s0.Nested+2*k && s.Live-s.Idle == 2
+			return s.Nested == s0.Nested+k && s.Live-s.Idle == 2 // one nested borrow each: the node's check of `register` (the gate reads nothing of the node since WP-O3)
 		})
 		s1 := e.h.Pool().Stats()
 		if e.tipN(node) != nN || e.tipN("ov1") != nO {

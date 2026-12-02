@@ -6,8 +6,7 @@
 //
 // Flags: SKEIN_E1_FULL=1 runs section C's counts (1,000 instances, 100 repetitions, the random
 // kill rounds); SKEIN_E1_MEASURE=1 with -bench BenchmarkE1 runs the measurements; SKEIN_E1_SEED
-// replays the random delays of a run; -short skips the child-process tests; SKEIN_E1_WPO3=1 runs
-// the cases that wait for the overlay's WP-O3 (TestOrdersAfterO3).
+// replays the random delays of a run; -short skips the child-process tests.
 package slice
 
 import (
@@ -156,6 +155,7 @@ type opts struct {
 	wait    time.Duration // AnswerWait and RequestTimeout; 0 → the host's defaults
 	cache   int64         // the store's block cache; 0 → the host's default
 	images  string        // where the images are written; "" → a temp dir
+	answer  time.Duration // AnswerWait alone (over wait); 0 → as wait
 }
 
 // env: a whole host started by host.Start, its chain builder and tracker, an HTTP client.
@@ -199,7 +199,7 @@ func prepare(t testing.TB, b enginetest.Backend, o opts) *env {
 		client:  &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 256}},
 		ovImage: image(t, filepath.Join(imgs, "ov"), ovApp)}
 	e.cfg = host.Config{Home: home, Listen: "127.0.0.1:0", NodeImage: image(t, filepath.Join(imgs, "node"), chainApp),
-		Runtime: b.New, Broadcaster: e.rec, Log: quiet, Kernels: o.kernels, AnswerWait: o.wait, RequestTimeout: o.wait, Cache: o.cache}
+		Runtime: b.New, Broadcaster: e.rec, Log: quiet, Kernels: o.kernels, AnswerWait: answerOf(o), RequestTimeout: o.wait, Cache: o.cache}
 	t.Cleanup(e.stop)
 	return e
 }
@@ -363,7 +363,9 @@ func (e *env) hold(handle string) *held {
 		e.t.Fatalf("hold %s: the turn was not had in 60 s", handle)
 	}
 	var once sync.Once
-	return &held{release: func() { once.Do(func() { close(rel) }) }, done: done}
+	release := func() { once.Do(func() { close(rel) }) }
+	e.t.Cleanup(release) // runs before the host's stop (cleanups run last first): a failed test never hangs the stop
+	return &held{release: release, done: done}
 }
 
 // eventually: f within d, polled.
@@ -376,4 +378,11 @@ func eventually(t testing.TB, d time.Duration, what string, f func() bool) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+func answerOf(o opts) time.Duration {
+	if o.answer != 0 {
+		return o.answer
+	}
+	return o.wait
 }
