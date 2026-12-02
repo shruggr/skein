@@ -424,7 +424,7 @@ func TestOpnsMeasure(t *testing.T) {
 	}
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		var checks, submits []time.Duration
-		var fuel any
+		var fuel []any
 		for i := 0; i < 5; i++ {
 			e, fx := opnsEnv(t, b, opts{disk: true})
 			g, m, sh, shr := fx.tx("58b7558e"), fx.tx("935e2a47"), fx.tx("29ad92e0"), fx.tx("2b17a6c5")
@@ -450,7 +450,7 @@ func TestOpnsMeasure(t *testing.T) {
 				t.Fatalf("the node's check: %v %v %s", err, rep.Error, rep.OK)
 			}
 			if rm, err := dagcbor.Map(fs["ready"]); err == nil {
-				fuel = rm["fuel"]
+				fuel = append(fuel, rm["fuel"])
 			}
 			t1 := time.Now()
 			r := e.opnsSubmit(beef)
@@ -458,7 +458,7 @@ func TestOpnsMeasure(t *testing.T) {
 			sameJSON(t, r.body, opnsSteak("[0,1,2]", "[0]"))
 			e.stop()
 		}
-		t.Logf("OPNSRESULT %s node check (view, the covenant run) median of 5: %v (all %v); fuel %v of the call allowance 10000000000", b.Name, durMedian(checks), checks, fuel)
+		t.Logf("OPNSRESULT %s node check (view, the covenant run) median of 5: %v (all %v); fuels %v of the call allowance 10000000000", b.Name, durMedian(checks), checks, fuel)
 		t.Logf("OPNSRESULT %s the whole submission over HTTP median of 5: %v (all %v)", b.Name, durMedian(submits), submits)
 	})
 }
