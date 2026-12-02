@@ -167,7 +167,7 @@ func TestErrors(t *testing.T) {
 		}
 	}
 	// the kernel's refusal, its text exactly as given
-	if _, v := do(t, c, "POST", body("a b", node)); v["refused"] != `handle "a b": non-empty text with no NUL, no / and no white space` {
+	if _, v := do(t, c, "POST", body("a b", node)); v["refused"] != `handle "a b": one or more of ASCII letters, digits, -, _ and .` {
 		t.Errorf("%v", v)
 	}
 	if code, _ := do(t, c, "PUT", ""); code != 405 {

@@ -173,9 +173,10 @@ func TestHandlesRefusedByTheKernel(t *testing.T) {
 		if err := hc.Commit(); err != nil {
 			t.Fatal(err)
 		}
-		for _, h := range []string{"a b", "a\tb", "x/y", "boot/abc", store.ChainSet} {
+		// WP-K11: one or more of ASCII letters, digits, -, _ and . (w&x+y%=#: the escaping handle)
+		for _, h := range []string{"a b", "a\tb", "x/y", "boot/abc", store.ChainSet, "w&x+y%=#"} {
 			_, err := m.Create(bg, h, l.node)
-			want := `handle "` + strings.ReplaceAll(h, "\t", `\t`) + `": non-empty text with no NUL, no / and no white space`
+			want := `handle "` + strings.ReplaceAll(h, "\t", `\t`) + `": one or more of ASCII letters, digits, -, _ and .`
 			if txt := refusal(t, err); txt != want {
 				t.Errorf("%q: %q, want %q", h, txt, want)
 			}
