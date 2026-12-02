@@ -1,6 +1,8 @@
 package pebble
 
 import (
+	"bytes"
+	"context"
 	"crypto/rand"
 	"path/filepath"
 	"testing"
@@ -9,6 +11,10 @@ import (
 // CacheSize reaches Pebble: after 24 MiB of blocks are flushed to tables and read back, Pebble's
 // block cache holds more than its 8 MB default only when the option asked for more; 0 keeps the
 // default.
+//
+// The tables are compacted to rest before the reads. Pebble drops a table's cached blocks when a
+// compaction deletes that table, so a compaction that ends during the reads empties part of the
+// cache: read once at the end, the size was then anywhere from 3 to 23 MiB.
 func TestCacheSize(t *testing.T) {
 	held := func(size int64) int64 {
 		e, err := Open(filepath.Join(t.TempDir(), "db"), Options{Node: "node", CacheSize: size})
@@ -32,6 +38,9 @@ func TestCacheSize(t *testing.T) {
 			keys = append(keys, k)
 		}
 		if err := e.db.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.db.Compact(context.Background(), []byte{0}, bytes.Repeat([]byte{0xff}, 64), false); err != nil {
 			t.Fatal(err)
 		}
 		for _, k := range keys {
