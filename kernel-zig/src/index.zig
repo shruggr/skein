@@ -1132,14 +1132,17 @@ pub const Index = struct {
     }
 
     /// The key an entry holds in the `unique` map: a SIGNED request's (its door names a `scheme`,
-    /// kernel-written) record as received — `door.received` when a check rewrote the package (KF3:
-    /// that record is not stored), else the record the entry names. A content-proven arrival: none.
+    /// kernel-written) `door.unique` — WP-K12, the CID of what its signature covers (door.zig
+    /// replayKey) — and, for an entry logged before WP-K12 (no `door.unique`), its record as received:
+    /// `door.received` when a check rewrote the package (KF3: that record is not stored), else the
+    /// record the entry names. A content-proven arrival: none.
     fn uniqueOf(ix: *Index, a: std.mem.Allocator, entry: Value) !?[]const u8 {
         _ = ix;
         _ = a;
         const rc = Value.cidOf(entry.get("request")) orelse return null;
         const d = entry.get("door") orelse return null;
         if (d != .map or Value.str(d.get("scheme")) == null) return null;
+        if (Value.cidOf(d.get("unique"))) |u| return u;
         return Value.cidOf(d.get("received")) orelse rc;
     }
 

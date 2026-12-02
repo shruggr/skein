@@ -81,6 +81,46 @@ fn brc104(a: std.mem.Allocator, w: ?Signer, sig: Value, payload: Value) !Verifie
     return .{ .ok = .{ .principal = peer, .scheme = BRC104 } };
 }
 
+/// WP-K12: a signed request's replay key — the CID of what its signature covers, not of the record.
+/// The record holds parts no signature covers (a `content-type`'s parameters, the brc104 `version`
+/// text, the signature's own bytes, which a high-S or BER re-encoding changes and still verifies), so
+/// keying on the record's CID admits a copy of one signed request once per variant. Keyed on what is
+/// signed, a request signed once is admitted once:
+///   brc104  dag-cbor {scheme: "brc104", identityKey: bytes(33), keyID: "<nonce> <yourNonce>",
+///           data: the request payload (authfetch.requestPayload, the bytes the signature covers)}
+///   signed  dag-cbor {scheme: "signed", sender: bytes(33), data: signedPreimage}
+/// (the recipient — this instance — is in the brc104 key's derivation and in the signed preimage).
+/// Null when the record's signature is not of either shape: verify refuses it. Pure: no wallet.
+pub fn replayKey(a: std.mem.Allocator, rec: Value) !?[]u8 {
+    const sig = rec.get("signature") orelse return null;
+    const payload = rec.get("payload") orelse return null;
+    const scheme = Value.str(sig.get("scheme")) orelse return null;
+    var m = cbor.MapBuilder.init(a);
+    if (std.mem.eql(u8, scheme, BRC104)) {
+        const peer = Value.bytesOf(sig.get("identityKey")) orelse return null;
+        const nonce = Value.str(sig.get("nonce")) orelse return null;
+        const your = Value.str(sig.get("yourNonce")) orelse return null;
+        const rid_text = Value.str(sig.get("requestId")) orelse return null;
+        const b64 = std.base64.standard.Decoder;
+        const rid = try a.alloc(u8, b64.calcSizeForSlice(rid_text) catch return null);
+        b64.decode(rid, rid_text) catch return null;
+        const body = Value.bytesOf(payload.get("body")) orelse "";
+        const bytes = try authfetch.requestPayload(a, rid, Value.str(payload.get("method")) orelse return null, Value.str(payload.get("path")) orelse return null, Value.str(payload.get("query")) orelse return null, try authfetch.headerList(a, payload.get("headers")), body);
+        try m.put("scheme", cbor.string(BRC104));
+        try m.put("identityKey", .{ .bytes = peer });
+        try m.put("keyID", cbor.string(try std.fmt.allocPrint(a, "{s} {s}", .{ nonce, your })));
+        try m.put("data", .{ .bytes = bytes });
+    } else if (std.mem.eql(u8, scheme, SIGNED)) {
+        const sender = Value.bytesOf(sig.get("sender")) orelse return null;
+        const recipient = Value.bytesOf(sig.get("recipient")) orelse return null;
+        const nonce = Value.bytesOf(sig.get("nonce")) orelse return null;
+        try m.put("scheme", cbor.string(SIGNED));
+        try m.put("sender", .{ .bytes = sender });
+        try m.put("data", .{ .bytes = try signedPreimage(a, sender, recipient, nonce, payload) });
+    } else return null;
+    return try cbor.cidOfValue(a, m.value());
+}
+
 /// What the `signed` scheme signs: dag-cbor {sender, recipient, nonce, payload} — the request
 /// without its signature, the signature's own fields beside the payload.
 pub fn signedPreimage(a: std.mem.Allocator, sender: []const u8, recipient: []const u8, nonce: []const u8, payload: Value) ![]u8 {

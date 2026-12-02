@@ -591,8 +591,9 @@ test "skein next (WP-K7): a brc104 request — the signature checked through the
     const made_up = try w.arrive(try brc104By(a, kk().admin, "/admin", "made-up-nonce", "GOOD"));
     try testing.expectEqualStrings("finished", made_up.state);
     const tip = try w.tip();
-    // A signature that does not verify: 401.
-    const r2 = try w.check(try brc104By(a, kk().admin, "/admin", "server-nonce", "BAD!"));
+    // A signature that does not verify: 401 (a fresh nonce pair: a bad copy of an admitted request is
+    // its replay first, WP-K12).
+    const r2 = try w.check(try brc104By(a, kk().admin, "/admin", "server-nonce-3", "BAD!"));
     try testing.expect(r2 == .refused and r2.refused.status == 401);
     try testing.expectEqualSlices(u8, tip, try w.tip());
 }
@@ -3286,4 +3287,69 @@ test "skein next (WP-K10): a `signed` request is taken as it is — every header
     try testing.expectEqual(@as(usize, k10_extras.len), hs.map.len);
     try testing.expectEqualStrings("a=1", Value.str(hs.get("Cookie")).?);
     try testing.expectEqualStrings("Go-http-client/1.1", Value.str((try w.store().get(a, c.thread.?)).?.get("args").?.get("headers").?.get("User-Agent")).?);
+}
+
+// ---------------------------------------------------------------- WP-K12: the replay key over what is signed
+
+/// The record with one field of its signature set to `v`.
+fn withSig(a: std.mem.Allocator, rec: Value, key: []const u8, v: Value) !Value {
+    var s = cbor.MapBuilder.init(a);
+    for (rec.get("signature").?.map) |e| try s.put(e.key, e.value);
+    try s.put(key, v);
+    var r = cbor.MapBuilder.init(a);
+    for (rec.map) |e| try r.put(e.key, if (std.mem.eql(u8, e.key, "signature")) s.value() else e.value);
+    return r.value();
+}
+
+/// The same ECDSA signature with its other S (n − s): DER of (r, n − s). Both verify.
+fn otherS(a: std.mem.Allocator, der: []const u8) ![]u8 {
+    const E = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256;
+    const sig = try E.Signature.fromDer(der);
+    const n: u256 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+    const s = std.mem.readInt(u256, &sig.s, .big);
+    var flipped = sig;
+    std.mem.writeInt(u256, &flipped.s, n - s, .big);
+    var buf: [E.Signature.der_encoded_length_max]u8 = undefined;
+    return a.dupe(u8, flipped.toDer(&buf));
+}
+
+test "skein next (WP-K12): one brc104 request is admitted once — a content-type parameter copy, a re-encoded signature, a version copy are each 409; two honest requests that differ in their nonce pair are both admitted" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const base = try withHeaders(a, try brc104By(a, kk().admin, "/admin", "server-nonce", "GOOD"), &.{.{ "content-type", "application/cbor" }});
+    const first = try w.arrive(base);
+    try testing.expectEqualStrings("finished", first.state);
+    // The entry's door names the replay key: the CID of what the signature covers.
+    const e = (try w.store().get(a, first.entry)).?;
+    try testing.expectEqualSlices(u8, (try doorm.replayKey(a, base)).?, Value.cidOf(e.get("door").?.get("unique")).?);
+    const copies = [_]Value{
+        try withHeaders(a, base, &.{.{ "content-type", "application/cbor; charset=x" }}), // the signature covers the media type only
+        try withSig(a, base, "signature", .{ .bytes = "GOOD, re-encoded" }), // the test signer verifies it, as go-sdk does a high-S or BER copy
+        try withSig(a, base, "version", cbor.string("0.1x")), // no signature covers `version`
+    };
+    for (copies) |c| {
+        try testing.expect(!std.mem.eql(u8, try cbor.cidOfValue(a, c), try cbor.cidOfValue(a, base))); // another record
+        const r = try w.check(c);
+        try testing.expect(r == .refused and std.mem.eql(u8, r.refused.code.?, "ERR_REPLAYED"));
+    }
+    // Another nonce pair is another signed request: admitted.
+    const other = try w.arrive(try withHeaders(a, try brc104By(a, kk().admin, "/admin", "server-nonce-2", "GOOD"), &.{.{ "content-type", "application/cbor" }}));
+    try testing.expectEqualStrings("finished", other.state);
+}
+
+test "skein next (WP-K12): a `signed` request is admitted once — its other-S copy verifies and is 409" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const rec = try signedOver(a, kk().stranger, (try plain(a, "/user", "hi")).get("payload").?, "k12-signed");
+    const c = try w.arrive(rec);
+    try testing.expectEqualStrings("finished", c.state);
+    const flipped = try withSig(a, rec, "signature", .{ .bytes = try otherS(a, Value.bytesOf(rec.get("signature").?.get("signature")).?) });
+    try testing.expect(!std.mem.eql(u8, try cbor.cidOfValue(a, flipped), try cbor.cidOfValue(a, rec)));
+    // The copy verifies (the kernel's secp takes either S) …
+    try testing.expect((try doorm.verify(a, null, &kk().instance.public, flipped)) == .ok);
+    // … and is the same signed request: refused.
+    const r = try w.check(flipped);
+    try testing.expect(r == .refused and std.mem.eql(u8, r.refused.code.?, "ERR_REPLAYED"));
 }

@@ -645,8 +645,10 @@ pub const Runtime = struct {
             var principal: ?[]const u8 = null;
             var scheme: ?[]const u8 = null;
             if (logm.isSigned(rec)) {
-                // Replay of an identical signed request: refused by its content hash (the `unique` map).
-                if (try store.byUnique(a, rc)) |_| return .{ .refused = refusal(409, "ERR_REPLAYED", "this signed request is admitted already (an identical request is admitted once)") };
+                // WP-K12: a signed request admitted already — keyed on what its signature covers
+                // (door.zig replayKey), so a re-encoded copy is the same request: refused (the `unique` map).
+                const uk = (try doorm.replayKey(a, rec)) orelse rc;
+                if (try store.byUnique(a, uk)) |_| return .{ .refused = refusal(409, "ERR_REPLAYED", "this signed request is admitted already (a request signed once is admitted once)") };
                 const w: ?doorm.Signer = if (rt.peers.wallet) |f| .{ .ctx = rt.peers.ctx, .call = f } else null;
                 switch (try doorm.verify(a, w, identity_key, rec)) {
                     .refused => |x| return .{ .refused = .{ .status = x.status, .code = x.code, .reason = x.reason } },
@@ -1073,8 +1075,10 @@ pub const Runtime = struct {
             .bad => |why| return .{ .invalid = why },
         } else 0;
         const rc = try cbor.cidOfValue(a, rec);
-        // A signed request admitted meanwhile: refused (the unique map, as at CHECK).
-        if (is_request and logm.isSigned(rec)) if (try rt.store.byUnique(a, rc)) |_| return .{ .refused = refusal(409, "ERR_REPLAYED", "this signed request is admitted already (an identical request is admitted once)") };
+        // A signed request admitted meanwhile: refused (the unique map, as at CHECK; WP-K12: keyed on
+        // what its signature covers, door.zig replayKey, written as the entry's door.unique below).
+        const unique: ?[]const u8 = if (is_request and logm.isSigned(rec)) (try doorm.replayKey(a, rec)) orelse rc else null;
+        if (unique) |uk| if (try rt.store.byUnique(a, uk)) |_| return .{ .refused = refusal(409, "ERR_REPLAYED", "this signed request is admitted already (a request signed once is admitted once)") };
         // The grants moved since the snapshot: the gate again, for the key the gate checked.
         const snap = ready.get("snapshot") orelse .null;
         const was = if (snap == .map) Value.cidOf(snap.get("grants")) else null;
@@ -1153,6 +1157,8 @@ pub const Runtime = struct {
         if (blocks.items.len > 0) try d.put("blocks", .{ .array = blocks.items });
         if (stage.len > 0) try d.put("chain", .{ .array = stage });
         if (handed != null) try d.put("received", cbor.cidv(rc));
+        // WP-K12: a signed request's replay key (index.zig uniqueOf prefers it).
+        if (unique) |uk| try d.put("unique", cbor.cidv(uk));
         // WP-K4: a service event's place at the service: the log keeps it, so the `delivered` map (the
         // marker, index.zig) is a function of the log, rebuilt by a replay.
         if (place) |p| try d.put("place", try storem.placeValue(a, p));

@@ -12,7 +12,8 @@
 //   door     what CHECK established, so a replay never needs the signer or a re-verification:
 //            {principal?: bytes(33), scheme?: text, base?: uint, row: <the matched row>, checks:
 //            [<names that ran>], blocks?: [<cids the checks stored>], chain?: [<envelope>],
-//            received?: <cid>}. `chain` (absent when empty): what the chain app validated for this
+//            received?: <cid>, unique?: <cid>}. `unique` (WP-K12): a signed request's replay key, the
+//            CID of what its signature covers (door.zig replayKey). `chain` (absent when empty): what the chain app validated for this
 //            arrival — the envelopes its program answered in the checks, written by the kernel from
 //            the chain app's own answers only (the chain stage, scheduler.zig); opaque to the kernel,
 //            and processing the entry starts with the chain app's `record` over it. `blocks`: every
@@ -40,9 +41,11 @@
 //                       signature: bytes} — BRC-169's message signing ([2, "metanet handles
 //                       envelope"], key "send", counterparty anyone) over dag-cbor {sender,
 //                       recipient, nonce, payload}; `recipient` is this instance
-//            A signed request record is admitted once: the `unique` map keys it by its CID as
-//            received, its headers kept (index.zig uniqueOf: door.received, else the entry's), so an identical one is
-//            refused at CHECK and at COMMIT.
+//            A signed request is admitted once (WP-K12): the `unique` map keys it by what its
+//            signature covers (door.zig replayKey; the entry's door.unique), so any copy of it —
+//            another content-type parameter, version text or signature encoding — is refused at
+//            CHECK and at COMMIT. An entry logged before WP-K12 keeps its record's CID as its key
+//            (index.zig uniqueOf: door.received, else the entry's record).
 //   event    any map: the host's own fact (the chain pointer {kind: "chain", root, height}, a merkle
 //            proof, a deploy BEEF), routed by its `name` to an event row.
 //   genesis  {kind: "genesis", identity: bytes(33), handle, domain, routes: [<row>],
