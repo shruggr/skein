@@ -15,21 +15,25 @@ import (
 // wellKnownAuth: the BRC-104 handshake's path at an instance (BRC-104 §6.1).
 const wellKnownAuth = "/.well-known/auth"
 
-// instanceOf: the instance a request names (WP-H9), and where its route starts in the path:
+// InstanceOf: the instance a request names (WP-H9), and where its route starts in the path — the
+// front's own rule:
 //   - a path that starts `/@<handle>` (handleOf): that handle, base = the prefix's length — the
 //     handshake at `/@<handle>/.well-known/auth` included;
-//   - otherwise the request's host name (hostHandle): its first label, base 0, the path as sent.
+//   - otherwise the host name (hostHandle): its first label, base 0, the path as sent.
 //
-// An instance at its own origin is the reference's (docs/MESSAGES.md, docs/ARCH.md). Whether the
-// handle is an instance here is the caller's test (its i<handle> record).
-func (f *Front) instanceOf(r *http.Request, path string) (handle string, base int, ok bool) {
+// host: the request's Host (with or without a port); path: the path as the client sent it. A service
+// beside the front (H1: a socket) names the instance with this same function: the Host its client
+// connected with, and the path or namespace it named. An instance at its own origin is the
+// reference's (docs/MESSAGES.md, docs/ARCH.md). Whether the handle is an instance here is NOT tested
+// (its i<handle> record; ServeHTTP tests it).
+func InstanceOf(host, path string) (handle string, base int, ok bool) {
 	if h, b, ok := handleOf(path); ok {
 		return h, b, true
 	}
 	if !strings.HasPrefix(path, "/") {
 		return "", 0, false
 	}
-	h, ok := hostHandle(r.Host)
+	h, ok := hostHandle(host)
 	return h, 0, ok
 }
 

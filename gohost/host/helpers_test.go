@@ -106,8 +106,9 @@ type opt struct {
 	answerWait time.Duration
 	home       string
 	listen     string
-	noNode     bool         // no node image: the host starts node-less (WP-H10)
-	log        *slog.Logger // nil → quiet
+	noNode     bool                                  // no node image: the host starts node-less (WP-H10)
+	log        *slog.Logger                          // nil → quiet
+	notices    func(handle string, ns []pool.Notice) // Config.Notices (H1)
 }
 
 func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
@@ -130,7 +131,7 @@ func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
 		log = quiet
 	}
 	v.cfg = Config{Home: home, Listen: listen, NodeImage: nodeImage, Runtime: b.New, Kernels: 4, Log: log,
-		Broadcaster: v.rec, AnswerWait: o.answerWait}
+		Broadcaster: v.rec, AnswerWait: o.answerWait, Notices: o.notices}
 	v.start()
 	t.Cleanup(func() { v.stop() })
 	return v

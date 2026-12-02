@@ -10,6 +10,9 @@
 // no chain (pool.Config.Chain nil), and a request whose check asks the chain gets the kernel's own
 // refusal for that, passed on as given. The node is added by a start with a node image; instances
 // made before it need nothing.
+//
+// A product built on this host (H1) takes every notice through Config.Notices, after the stock
+// consumers, and uses the host's own keys (Keys).
 package host
 
 import (
@@ -94,6 +97,18 @@ type Config struct {
 	Runtime     func() engine.Runtime // nil → wazero (mmap memory on linux)
 	Broadcaster chain.Broadcaster     // nil → each broadcast logged, sent nowhere (WP-H6)
 	Log         *slog.Logger          // nil → slog.Default()
+
+	// Notices: a product's part of the pool's one sink (H1). Called with every notice of every
+	// handle (the node's, the header holder's, every app instance's) AFTER the stock consumers, on
+	// the frame's goroutine, inside the instance's turn for a writer: one instance's notices arrive
+	// in the kernel's order. Same contract as the stock consumers: it must not block, must not call
+	// the pool (nor the Front, nor anything that does), must not panic, and must not keep ns past the
+	// call (each Notice's V is its own copy and may be kept). Use it as a wake-up only and read the
+	// instance's event index (`events`) from your own marker; on a `failed` notice for a handle, read
+	// again every name you follow on that handle (the kernel may have dropped emits of saves that did
+	// commit, pool.Notice). Notices raised by the start's Recover reach it before Start returns. Nil:
+	// none.
+	Notices func(handle string, ns []pool.Notice)
 }
 
 // Host: a started host.
@@ -105,6 +120,7 @@ type Host struct {
 	rt   engine.Runtime
 	eng  *kernel.Engine
 	au   *auth.Module
+	ks   *keys.Keys
 	ses  *auth.Sessions
 	p    *pool.Pool
 	svc  *chain.Service
@@ -170,14 +186,14 @@ func (h *Host) start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("host: the master key: %w", err)
 	}
-	ks := keys.Master(master, 0)
+	h.ks = keys.Master(master, 0)
 	// 4. The kernel.
 	h.rt = c.Runtime()
 	if h.eng, err = kernel.NewEngine(h.rt, kernelwasm.Bytes()); err != nil {
 		return err
 	}
 	// WP-H9: the BRC-103/104 module on the same engine, its key work the instances' own keys.
-	if h.au, err = auth.New(h.rt, authwasm.Bytes(), ks.Answer); err != nil {
+	if h.au, err = auth.New(h.rt, authwasm.Bytes(), h.ks.Answer); err != nil {
 		return err
 	}
 	// Whether this host has a chain node: its instance is there, or the node image makes it now.
@@ -195,15 +211,24 @@ func (h *Host) start(ctx context.Context) error {
 	}
 	// 5, 6. The pool, the chain service, delivery, the maker, the front, through one sink. With no
 	// node: no chain service, no delivery; the pool answers no chain and the sink is the front's.
-	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: ks.Answer, Log: h.log}
+	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.Answer, Log: h.log}
+	hook := c.Notices // H1: a product's, after the stock consumers
 	if h.nodeLess {
-		pc.Notices = func(handle string, ns []pool.Notice) { h.fr.Notices(handle, ns) }
+		pc.Notices = func(handle string, ns []pool.Notice) {
+			h.fr.Notices(handle, ns)
+			if hook != nil {
+				hook(handle, ns)
+			}
+		}
 	} else {
 		pc.Chain = func(ctx context.Context, a *pool.Asker, v []byte) ([]byte, error) { return h.svc.Answer(ctx, a, v) }
 		pc.Notices = func(handle string, ns []pool.Notice) {
 			h.svc.Notices(handle, ns) // node only: broadcasts; the running registration's events
 			h.dl.Notices(handle, ns)  // node only: wake-ups; `failed` → a pass
 			h.fr.Notices(handle, ns)  // `answered` → the waiting request
+			if hook != nil {
+				hook(handle, ns)
+			}
 		}
 	}
 	if h.p, err = pool.New(pc); err != nil {
@@ -221,7 +246,7 @@ func (h *Host) start(ctx context.Context) error {
 		}
 		fo.Chain, fo.Deliver = h.svc, h.dl
 	}
-	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: ks, Domain: c.Domain, Network: Network, Node: c.Node, Log: h.log})
+	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Domain: c.Domain, Network: Network, Node: c.Node, Log: h.log})
 	h.fr = front.New(fo)
 	// 7. The node.
 	switch {
@@ -505,3 +530,7 @@ func (h *Host) Socket() string { return filepath.Join(h.c.Home, SocketName) }
 
 // Sessions: the host's BRC-103 sessions (WP-H9; in memory, empty at every start).
 func (h *Host) Sessions() *auth.Sessions { return h.ses }
+
+// Keys: the host's keys, the ones the pool, the BRC-103/104 module and the maker use (H1: a product's
+// own service takes an instance's go-sdk wallet from them, Keys.Wallet).
+func (h *Host) Keys() *keys.Keys { return h.ks }
