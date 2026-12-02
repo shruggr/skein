@@ -3107,3 +3107,74 @@ test "WP-K9: events latest on one name reads the name's last key only — the sa
     // a name with none, and a name that is a prefix of another (no NUL in names: next/pin ≠ next/ping).
     try testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "next/pin", .latest = true })).len);
 }
+
+// ---------------------------------------------------------------- WP-S2: an events page costs the page
+
+/// WP-S2: `n` `/ping` commits (each emits one `next/ping` fact).
+fn pings(w: *World, n: usize, tag: []const u8) !void {
+    const a = w.a();
+    var nonce: [32]u8 = undefined;
+    for (0..n) |i| _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", try std.fmt.bufPrint(&nonce, "{s}{d}", .{ tag, i })));
+}
+
+test "WP-S2: events with limit on one name read the page, not the name — the first rows of a whole read, from the start and past after" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    try pings(w, 300, "s2p");
+    const s = w.store();
+    try s.commit(); // the forest's cache dropped: the reads below go to the store
+    const g0 = w.mem.gets;
+    const page = try s.events(a, .{ .name = "next/ping", .limit = 5 });
+    const page_reads = w.mem.gets - g0;
+    const g1 = w.mem.gets;
+    const all = try s.events(a, .{ .name = "next/ping" });
+    try testing.expectEqual(@as(usize, 300), all.len);
+    try testing.expect(page_reads <= 10);
+    try testing.expect(page_reads * 2 < w.mem.gets - g1); // a whole read of the name reads its every node
+    try testing.expectEqual(@as(usize, 5), page.len);
+    for (page, all[0..5]) |x, y| try testing.expectEqualSlices(u8, y.record, x.record);
+    // past `after`: the next page; past the end: the rest; past the last: none.
+    const next = try s.events(a, .{ .name = "next/ping", .limit = 5, .after = all[99].place });
+    for (next, all[100..105]) |x, y| try testing.expectEqualSlices(u8, y.record, x.record);
+    try testing.expectEqual(@as(usize, 5), next.len);
+    try testing.expectEqual(@as(usize, 2), (try s.events(a, .{ .name = "next/ping", .limit = 5, .after = all[297].place })).len);
+    try testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "next/ping", .limit = 5, .after = all[299].place })).len);
+    try testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "next/pin", .limit = 5 })).len);
+}
+
+test "WP-S2: events — every after × limit × latest over one name, and the prefix reads, equal the whole read filtered" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    try pings(w, 40, "s2c");
+    const s = w.store();
+    const all = try s.events(a, .{ .name = "next/ping" });
+    try testing.expectEqual(@as(usize, 40), all.len);
+    const afters = [_]?usize{ null, 0, 7, 38, 39 };
+    const limits = [_]?usize{ null, 1, 3, 40, 100 };
+    for ([_]bool{ false, true }) |latest| for (afters) |af| for (limits) |lim| for ([_]bool{ false, true }) |by_prefix| {
+        // The expected rows: those after `af`, the last with `latest`, the first `lim`.
+        const from: usize = if (af) |x| x + 1 else 0;
+        var want = all[from..];
+        if (latest and want.len > 0) want = want[want.len - 1 ..];
+        if (lim) |l| if (want.len > l) {
+            want = want[0..l];
+        };
+        try s.commit(); // a cold read each time
+        const got = try s.events(a, .{
+            .name = if (by_prefix) "next/" else "next/ping",
+            .prefix = by_prefix,
+            .latest = latest,
+            .limit = lim,
+            .after = if (af) |x| all[x].place else null,
+        });
+        try testing.expectEqual(want.len, got.len);
+        for (got, want) |x, y| {
+            try testing.expectEqualSlices(u8, y.record, x.record);
+            try testing.expectEqualStrings(y.name, x.name);
+            try testing.expectEqual(y.place.s, x.place.s);
+            try testing.expectEqual(y.place.i, x.place.i);
+        }
+    };
+}

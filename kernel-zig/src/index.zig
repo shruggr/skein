@@ -208,7 +208,8 @@ pub const State = struct {
     steps: i64 = 0,
 };
 
-pub const Stats = struct { commits: usize, nodes: usize, node_bytes: usize, states: usize };
+/// WP-S2: `nodes` and `node_bytes` are the forest's u64 counters (in wasm32 a usize overflowed past 4 GiB).
+pub const Stats = struct { commits: usize, nodes: u64, node_bytes: u64, states: usize };
 
 pub const Index = struct {
     gpa: std.mem.Allocator,
@@ -812,6 +813,14 @@ pub const Index = struct {
             var back = std.array_list.Managed(mst.KV).init(s);
             try ix.forest.rangeBack(s, ix.root(.events), lo, mst.successor(hi_buf, prefix), 1, &back);
             break :blk back.items;
+        } else if (!q.prefix and q.limit != null) blk: {
+            // WP-S2: the first `limit` of one name (past `after`, if given): one forward step from
+            // there (mst.rangeFirst), not every event of the name — a page costs the page.
+            const hi_buf = try s.alloc(u8, prefix.len);
+            const lo = if (after) |x| try cat(s, .{ prefix, x, &[_]u8{0} }) else prefix;
+            var first = std.array_list.Managed(mst.KV).init(s);
+            try ix.forest.rangeFirst(s, ix.root(.events), lo, mst.successor(hi_buf, prefix), q.limit.?, &first);
+            break :blk first.items;
         } else if (!q.prefix and after != null) blk: {
             const hi_buf = try s.alloc(u8, prefix.len);
             break :blk try ix.scan(s, .events, try cat(s, .{ prefix, after.?, &[_]u8{0} }), mst.successor(hi_buf, prefix));

@@ -924,3 +924,62 @@ func TestOpenReadsDoNotGrow(t *testing.T) {
 		}
 	})
 }
+
+// TestEventsPageReadsDoNotGrow (WP-S2): an `events` page of one on a view — from the start, and past
+// `after` — reads the same number of blocks with 100 events of the name and with 2,000 (within the
+// map's depth): a page costs the page, not the name's history.
+func TestEventsPageReadsDoNotGrow(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		rc := &readCounter{Engine: mem.New("node")}
+		p, _ := newPool(t, e, rc, Config{Size: 1})
+		const h = "s2"
+		makeInstance(t, p, h)
+		ctx := context.Background()
+		grow := func(n int) {
+			if err := p.Job(ctx, h, func(w *Writer) error {
+				for i := 0; i < n; i++ {
+					r, err := w.Check(request("/ping", []byte{}))
+					if _, err := w.Commit(readyOf(t, r, err)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Each read on a fresh view (a cold cache: every block it needs comes from the store).
+		cold := func(q map[string]any) ([]any, int64) {
+			var got []any
+			var n int64
+			if err := p.View(ctx, h, func(c *Call) error {
+				g := rc.gets.Load()
+				got = ok(t)(c.Op("events", q)).([]any)
+				n = rc.gets.Load() - g
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return got, n
+		}
+		reads := func() (first, past int64) {
+			page, f := cold(map[string]any{"name": "next/ping", "limit": 1})
+			if len(page) != 1 {
+				t.Fatalf("a page of %d", len(page))
+			}
+			next, pa := cold(map[string]any{"name": "next/ping", "limit": 1, "after": asMap(t, page[0])["place"]})
+			if len(next) != 1 {
+				t.Fatalf("past after: %d", len(next))
+			}
+			return f, pa
+		}
+		grow(100)
+		f0, p0 := reads()
+		grow(1900)
+		f1, p1 := reads()
+		t.Logf("reads of a page of one at 100 / 2,000 events: from the start %d / %d, past after %d / %d", f0, f1, p0, p1)
+		if f1 > f0+3 || p1 > p0+3 {
+			t.Fatalf("a page's reads grew with the name's events: %d → %d, %d → %d", f0, f1, p0, p1)
+		}
+	})
+}
