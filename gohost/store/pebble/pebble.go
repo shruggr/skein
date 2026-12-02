@@ -64,11 +64,15 @@ const (
 // Put asking whether b‖cid is stored, a gate falling back from a set's own member row.
 const BloomBitsPerKey = 10
 
-// Options: the install's node handle (the view gate reads it), and a filesystem (nil: the disk;
-// tests pass Pebble's crashable in-memory FS or its errorfs wrapper).
+// Options: the install's node handle (the view gate reads it), a filesystem (nil: the disk;
+// tests pass Pebble's crashable in-memory FS or its errorfs wrapper), and the size of Pebble's block
+// cache in bytes (0: Pebble's default, 8 MB, options.go CacheSize). The cache is filled as blocks are
+// read, so it takes at most CacheSize and only what reads filled (research F §4.4, §6: 8 MB held
+// almost nothing of a node's working set; 256 MB held it at ~15 MB).
 type Options struct {
-	Node string
-	FS   vfs.FS
+	Node      string
+	FS        vfs.FS
+	CacheSize int64
 }
 
 // Engine is one Pebble database.
@@ -111,6 +115,7 @@ func Open(dir string, o Options) (*Engine, error) {
 		MemTableStopWritesThreshold: memTableStopWrites,
 		Logger:                      quiet{},
 		FS:                          o.FS,
+		CacheSize:                   o.CacheSize,
 	}
 	po.Levels[0].FilterPolicy = bloom.FilterPolicy(BloomBitsPerKey)
 	db, err := pebble.Open(dir, po)
