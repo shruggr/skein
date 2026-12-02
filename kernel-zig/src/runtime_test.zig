@@ -142,6 +142,8 @@ const Wallet = struct {
     calls: usize = 0,
     /// KF1: when set, a signature verifies only over a payload holding this path (as the client signed it).
     want_path: ?[]const u8 = null,
+    /// WP-K10: when set, a signature verifies only over exactly this payload (the bytes the client signed).
+    want_payload: ?[]const u8 = null,
     last_key_id: [128]u8 = undefined,
     last_key_len: usize = 0,
 
@@ -157,6 +159,7 @@ const Wallet = struct {
             if (std.mem.indexOf(u8, frame, "GOOD") == null) return error.SignatureNotValid;
             if (std.mem.indexOf(u8, frame, "client-nonce ") == null) return error.WrongKeyId;
             if (w.want_path) |p| if (std.mem.indexOf(u8, frame, p) == null) return error.SignatureNotValid;
+            if (w.want_payload) |p| if (std.mem.indexOf(u8, frame, p) == null) return error.SignatureNotValid;
             return a.dupe(u8, &.{0});
         }
         return error.Unexpected;
@@ -477,7 +480,11 @@ fn plain(a: std.mem.Allocator, path: []const u8, body: []const u8) !Value {
 /// A request signed by `k` under the `signed` scheme (BRC-169's message signing over {sender,
 /// recipient, nonce, payload}).
 fn signedBy(a: std.mem.Allocator, k: Key, path: []const u8, body: []const u8, nonce: []const u8) !Value {
-    const p = try payload(a, path, body);
+    return signedOver(a, k, try payload(a, path, body), nonce);
+}
+
+/// A request signed by `k` under the `signed` scheme over the payload `p` as it is.
+fn signedOver(a: std.mem.Allocator, k: Key, p: Value, nonce: []const u8) !Value {
     const pre = try doorm.signedPreimage(a, &k.public, &kk().instance.public, nonce, p);
     const sigbuf = try a.alloc(u8, 80);
     const der = try k.signAnyone(sigbuf, logm.MESSAGE_PROTOCOL, logm.MESSAGE_KEY_ID, pre);
@@ -3177,4 +3184,120 @@ test "WP-S2: events — every after × limit × latest over one name, and the pr
             try testing.expectEqual(y.place.i, x.place.i);
         }
     };
+}
+
+// ---------------------------------------------------------------- WP-K10: the headers a request record keeps
+
+/// The record with its payload's headers replaced by `hs` (name, value).
+fn withHeaders(a: std.mem.Allocator, rec: Value, hs: []const [2][]const u8) !Value {
+    var h = cbor.MapBuilder.init(a);
+    for (hs) |x| try h.put(x[0], S(x[1]));
+    var p = cbor.MapBuilder.init(a);
+    for (rec.get("payload").?.map) |e| try p.put(e.key, if (std.mem.eql(u8, e.key, "headers")) h.value() else e.value);
+    var r = cbor.MapBuilder.init(a);
+    for (rec.map) |e| try r.put(e.key, if (std.mem.eql(u8, e.key, "payload")) p.value() else e.value);
+    return r.value();
+}
+
+/// What a host hands in beside the signed headers (mixed case, an x-bsv-auth-* one among them).
+const k10_extras = [_][2][]const u8{
+    .{ "Cookie", "a=1" },        .{ "User-Agent", "Go-http-client/1.1" }, .{ "Content-Type", "application/cbor; charset=x" },
+    .{ "X-Bsv-Topic", "T" },     .{ "x-bsv-auth-nonce", "n" },            .{ "X-Aggregation", "yes" },
+    .{ "if-none-match", "\"e\"" }, .{ "Accept-Encoding", "gzip" },
+};
+/// What the record keeps of them: the signed set, names lower-cased, values as given.
+const k10_kept = [_][2][]const u8{ .{ "content-type", "application/cbor; charset=x" }, .{ "x-bsv-topic", "T" } };
+
+fn expectKept(hs: ?Value) !void {
+    const m = hs orelse return error.NoHeaders;
+    try testing.expectEqual(@as(usize, k10_kept.len), m.map.len);
+    for (k10_kept) |x| try testing.expectEqualStrings(x[1], Value.str(m.get(x[0])) orelse return error.Missing);
+}
+
+test "skein next (WP-K10): an unsigned request's unsigned headers are dropped at CHECK — the checks, READY, the logged entry and the handler see the signed set only" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    // A check's input: /stored's check hands back the request it was given (its body replaced).
+    const rec = try withHeaders(a, try plain(a, "/stored", "raw"), &k10_extras);
+    const c = try w.check(rec);
+    try testing.expect(c == .ready);
+    try expectKept(c.ready.get("record").?.get("payload").?.get("headers"));
+    try expectKept(c.ready.get("request").?.get("payload").?.get("headers"));
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .committed);
+    const e = (try w.store().get(a, o.committed.entry)).?;
+    try expectKept((try w.store().get(a, Value.cidOf(e.get("request")).?)).?.get("payload").?.get("headers"));
+    // door.received: the record as the kernel took it — the one built with the kept headers alone.
+    const want_rc = try cbor.cidOfValue(a, try withHeaders(a, try plain(a, "/stored", "raw"), &k10_kept));
+    try testing.expectEqualSlices(u8, want_rc, Value.cidOf(e.get("door").?.get("received")).?);
+    // The handler's input and the logged record: /proven (a check that passes, the handler `handle`).
+    const p = try w.arrive(try withHeaders(a, try plain(a, "/proven", "x"), &k10_extras));
+    try testing.expectEqualStrings("finished", p.state);
+    const pe = (try w.store().get(a, p.entry)).?;
+    const named = Value.cidOf(pe.get("request")).?;
+    try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, try withHeaders(a, try plain(a, "/proven", "x"), &k10_kept)), named);
+    try expectKept((try w.store().get(a, named)).?.get("payload").?.get("headers"));
+    const origin = (try w.store().get(a, p.thread.?)).?;
+    try expectKept(origin.get("args").?.get("headers"));
+}
+
+test "skein next (WP-K10): a record already holding only signed, lower-case headers keeps its CID; two names alike once lower-cased are the host's defect" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const rec = try withHeaders(a, try plain(a, "/proven", "same"), &k10_kept);
+    const c = try w.arrive(rec);
+    const e = (try w.store().get(a, c.entry)).?;
+    try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, rec), Value.cidOf(e.get("request")).?);
+    const tip = try w.tip();
+    const twice = try w.check(try withHeaders(a, try plain(a, "/proven", "twice"), &.{ .{ "Content-Type", "a/b" }, .{ "content-type", "a/b" } }));
+    try testing.expect(twice == .invalid);
+    // Two DROPPED names alike: both gone, no defect.
+    try testing.expect((try w.check(try withHeaders(a, try plain(a, "/proven", "c"), &.{ .{ "Cookie", "a" }, .{ "cookie", "b" } }))) == .ready);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+}
+
+test "skein next (WP-K10): a brc104 request with unsigned headers verifies over exactly what it signed and is logged without them; the same request with other unsigned headers is a replay" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const rid = [_]u8{7} ** 32; // brc104By's requestId
+    var hs: [k10_kept.len]authfetch.Header = undefined;
+    for (k10_kept, 0..) |x, i| hs[i] = .{ .name = x[0], .value = x[1] };
+    const signed_bytes = try authfetch.requestPayload(a, &rid, "POST", "/admin", "", &hs, "");
+    const base = try brc104By(a, kk().admin, "/admin", 0xAA, "GOOD");
+    // The test signer verifies only over another payload: refused (the payload is what is checked).
+    w.wallet.want_payload = try authfetch.requestPayload(a, &rid, "POST", "/admin", "", &.{.{ .name = "x-bsv-topic", .value = "U" }}, "");
+    const no = try w.check(try withHeaders(a, base, &k10_extras));
+    try testing.expect(no == .refused and no.refused.status == 401);
+    // Over the signed headers: admitted, its principal the client; logged with the kept headers only.
+    w.wallet.want_payload = signed_bytes;
+    const c = try w.arrive(try withHeaders(a, base, &k10_extras));
+    try testing.expectEqualStrings("finished", c.state);
+    const e = (try w.store().get(a, c.entry)).?;
+    try testing.expectEqualSlices(u8, &kk().admin.public, Value.bytesOf(e.get("door").?.get("principal")).?);
+    const named = Value.cidOf(e.get("request")).?;
+    try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, try withHeaders(a, base, &k10_kept)), named);
+    try expectKept((try w.store().get(a, named)).?.get("payload").?.get("headers"));
+    // The same signed request, other unsigned headers: the same record, refused as a replay.
+    const again = try w.check(try withHeaders(a, base, &.{ .{ "cookie", "b=2" }, .{ "Accept", "*/*" }, .{ "Content-Type", "application/cbor; charset=x" }, .{ "x-bsv-topic", "T" } }));
+    try testing.expect(again == .refused and std.mem.eql(u8, again.refused.code.?, "ERR_REPLAYED"));
+}
+
+test "skein next (WP-K10): a `signed` request is taken as it is — every header in it is signed; it verifies and is logged with them all" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const p = (try withHeaders(a, try plain(a, "/user", "hi"), &k10_extras)).get("payload").?;
+    const rec = try signedOver(a, kk().stranger, p, "k10-signed");
+    const c = try w.arrive(rec);
+    try testing.expectEqualStrings("finished", c.state);
+    const e = (try w.store().get(a, c.entry)).?;
+    try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(e.get("door").?.get("principal")).?);
+    try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, rec), Value.cidOf(e.get("request")).?);
+    const hs = (try w.store().get(a, Value.cidOf(e.get("request")).?)).?.get("payload").?.get("headers").?;
+    try testing.expectEqual(@as(usize, k10_extras.len), hs.map.len);
+    try testing.expectEqualStrings("a=1", Value.str(hs.get("Cookie")).?);
+    try testing.expectEqualStrings("Go-http-client/1.1", Value.str((try w.store().get(a, c.thread.?)).?.get("args").?.get("headers").?.get("User-Agent")).?);
 }

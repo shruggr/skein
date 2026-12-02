@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ipfs/go-cid"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/pool"
@@ -371,5 +372,43 @@ func TestConcurrentOverlay(t *testing.T) {
 			t.Error(e)
 		}
 		v.exactly("ov", "overlay/chain", 10*time.Second)
+	})
+}
+
+// WP-K10: whatever headers the front passes, the logged request record keeps only those a request
+// signs (content-type, authorization, x-bsv-* but x-bsv-auth*), names lower-cased, values as given;
+// the kernel drops the rest (Go's client adds User-Agent and Accept-Encoding of its own).
+func TestRecordKeepsSignedHeaders(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{})
+		v.app("app", true)
+		r, err := v.do(context.Background(), "POST", "/@app/ping", []byte("hi"), map[string]string{
+			"Cookie": "a=1", "User-Agent": "k10", "X-Aggregation": "yes", "If-None-Match": `"e"`,
+			"Content-Type": "text/plain; charset=x", "X-Bsv-Topic": "T",
+		})
+		if err != nil || r.status != 200 {
+			t.Fatalf("%v %v", r, err)
+		}
+		var got map[string]any
+		if err := v.h.Pool().View(context.Background(), "app", func(c *pool.Call) error {
+			for tip := okv(t)(c.Op("tip", nil)); tip != nil; {
+				e := okv(t)(c.Op("get", tip.(cid.Cid))).(map[string]any)
+				if rc, ok := e["request"].(cid.Cid); ok {
+					rec := okv(t)(c.Op("get", rc)).(map[string]any)
+					if p := rec["payload"].(map[string]any); p["path"] == "/@app/ping" {
+						got = p["headers"].(map[string]any)
+						break
+					}
+				}
+				tip = e["prev"]
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]any{"content-type": "text/plain; charset=x", "x-bsv-topic": "T"}
+		if len(got) != len(want) || got["content-type"] != want["content-type"] || got["x-bsv-topic"] != want["x-bsv-topic"] {
+			t.Fatalf("the logged record's headers: %v, want %v", got, want)
+		}
 	})
 }
