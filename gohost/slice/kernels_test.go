@@ -213,3 +213,23 @@ func BenchmarkE1KernelRSS(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkE1Memory: the process memory idle with 1,000 instances, measured alone in its process
+// (run one backend per process: -bench 'BenchmarkE1Memory/<backend>'): a home made with 1,000
+// instances, the host stopped, started again, nothing served; RSS after a GC.
+func BenchmarkE1Memory(b *testing.B) {
+	measuring(b)
+	for _, be := range enginetest.Backends() {
+		b.Run(be.Name, func(b *testing.B) {
+			base := settledRSS()
+			e := newEnv(b, be, opts{home: filepath.Join(diskDir(b), "home")})
+			e.overlays(names(1000)...)
+			e.stop()
+			e.start()
+			r := settledRSS()
+			st := e.h.Pool().Stats()
+			result(b, be.Name, fmt.Sprintf("RSS idle with 1,000 instances, alone in its process (before the host: %.1f MiB; kernels live %d)", float64(base)/(1<<20), st.Live), float64(r)/(1<<20), "MiB", "1 sample")
+			e.stop()
+		})
+	}
+}
