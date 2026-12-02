@@ -46,7 +46,9 @@ var (
 )
 
 // Notice: what a kernel raised during a frame for the host to carry out: "emit" or "answered", the
-// dag-cbor value as the kernel sent it (web.zig pEmit, pOnAnswer).
+// dag-cbor value as the kernel sent it (web.zig pEmit, pOnAnswer). And one the pool adds itself:
+// "failed" (V nil), after the notices of a WRITER frame that answered K2's `failed` or whose kernel
+// died — emits of saves that did commit may have been discarded by the kernel, never handed over.
 type Notice struct {
 	Op string
 	V  []byte
@@ -73,7 +75,8 @@ type Config struct {
 	// frame's goroutine, in the order the kernel raised them, whatever the frame answered (the
 	// kernel raises an emit only after its save, and an `answered` names an entry already in the
 	// log). For a writer it is called INSIDE the instance's turn, so one instance's notices reach it
-	// in the kernel's order. It must not block and must not call the pool. Nil: dropped.
+	// in the kernel's order; a writer frame that failed a save or whose kernel died ends its notices
+	// with a "failed" one. It must not block and must not call the pool. Nil: dropped.
 	Notices func(handle string, ns []Notice)
 	// Log: `say` lines (Debug), a view's notice and discards (Warn). Nil: slog.Default().
 	Log *slog.Logger
@@ -273,6 +276,7 @@ func (p *Pool) Boot(ctx context.Context, handle string, src store.Store, args []
 			return err
 		}
 		b, err := c.k.Boot(src, dst, args, c.peers())
+		c.failed(false, err)
 		c.flush()
 		out = b
 		return err
