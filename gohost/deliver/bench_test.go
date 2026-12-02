@@ -9,6 +9,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/internal/chaintest"
+	"github.com/shruggr/skein/gohost/store/pebble"
 )
 
 // BenchmarkDeliver (reported, not a gate; run with -benchtime 1x): events delivered per second to
@@ -25,7 +26,7 @@ func BenchmarkDeliver(b *testing.B) {
 	for i, e := range engines {
 		for _, n := range []int{1, 10, 100} {
 			b.Run(fmt.Sprintf("%s/live/watchers=%d", names[i], n), func(b *testing.B) {
-				v := newEnv(b, e, envOpt{st: pebbleStore(b, b.TempDir()), size: 16})
+				v := newEnv(b, e, envOpt{st: benchStore(b), size: 16})
 				hs := watchers(v, n)
 				v.start()
 				rounds := map[int]int{1: 20, 10: 10, 100: 3}[n]
@@ -51,7 +52,7 @@ func BenchmarkDeliver(b *testing.B) {
 				v.current().cost.snapshot().since(before).report(b)
 			})
 			b.Run(fmt.Sprintf("%s/start/watchers=%d", names[i], n), func(b *testing.B) {
-				v := newEnv(b, e, envOpt{st: pebbleStore(b, b.TempDir()), size: 16})
+				v := newEnv(b, e, envOpt{st: benchStore(b), size: 16})
 				hs := watchers(v, n)
 				v.start()
 				k := map[int]int{1: 20, 10: 20, 100: 5}[n]
@@ -83,7 +84,7 @@ func BenchmarkDeliver(b *testing.B) {
 		}
 		for _, behind := range []int{1000, 2000} {
 			b.Run(fmt.Sprintf("%s/behind=%d", names[i], behind), func(b *testing.B) {
-				v := newEnv(b, e, envOpt{st: pebbleStore(b, b.TempDir()), size: 16})
+				v := newEnv(b, e, envOpt{st: benchStore(b), size: 16})
 				v.instanceRows("ov", oneRows, true)
 				v.start()
 				v.noH7.Store(true)
@@ -163,3 +164,11 @@ func (s costSnap) report(b *testing.B) {
 }
 
 var _ = chaintest.BEEF
+
+// benchStore: Pebble in b.TempDir() (TMPDIR decides the disk), closed after the host and before the
+// directory is removed.
+func benchStore(b *testing.B) *pebble.Engine {
+	db := pebbleStore(b, b.TempDir())
+	b.Cleanup(func() { db.Close() })
+	return db
+}
