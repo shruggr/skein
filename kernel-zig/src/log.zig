@@ -20,13 +20,18 @@
 //            (a request's; absent when 0): the bytes of the signed `path` before the route — the
 //            host names it with the arrival, the route is path[base..]. When a check handed the
 //            package back rewritten, the entry's `request` (or `event`) names the REWRITTEN record,
-//            the only one stored, and `received` is the content hash of the record as received (not
-//            stored: a BEEF's raw bytes are not kept beside its blocks); else the entry names the
-//            record as received. An arrival CHECK refuses writes nothing.
+//            the only one stored, and `received` is the content hash of the record as received (as
+//            the kernel takes it: a request's headers kept, keptRequest; not stored: a BEEF's raw
+//            bytes are not kept beside its blocks); else the entry names the record as received.
+//            An arrival CHECK refuses writes nothing.
 //   request  {kind: "request", payload: {method, path, query, headers: {name: text}, body: bytes},
 //             signature?: {scheme, …}}
 //            `path` is the path as signed; the route table matches path[door.base..]. `signature` absent: a content-proven arrival
-//            (the row's role is `anyone` and its checks prove it). Schemes (door.zig):
+//            (the row's role is `anyone` and its checks prove it). `headers` (WP-K10, keptRequest):
+//            only those a request signs — content-type, authorization, x-bsv-* but x-bsv-auth*
+//            (authfetch.isSignedHeader) — names lower-cased, values as given; CHECK drops the rest
+//            before anything reads the record. A `signed` record is taken as it is (its signature
+//            covers the whole payload). Schemes (door.zig):
 //              brc104  {scheme: "brc104", version: text, identityKey: bytes(33), nonce: text,
 //                       yourNonce: text, requestId: text (base64 of 32 bytes), signature: bytes}
 //                      — the x-bsv-auth-* headers as the host gathered them; the signed payload is
@@ -36,7 +41,7 @@
 //                       envelope"], key "send", counterparty anyone) over dag-cbor {sender,
 //                       recipient, nonce, payload}; `recipient` is this instance
 //            A signed request record is admitted once: the `unique` map keys it by its CID as
-//            received (index.zig uniqueOf: door.received, else the entry's), so an identical one is
+//            received, its headers kept (index.zig uniqueOf: door.received, else the entry's), so an identical one is
 //            refused at CHECK and at COMMIT.
 //   event    any map: the host's own fact (the chain pointer {kind: "chain", root, height}, a merkle
 //            proof, a deploy BEEF), routed by its `name` to an event row.
@@ -56,6 +61,8 @@ const secp = @import("secp");
 const syscalls = @import("syscalls.zig");
 const grants = @import("grants.zig");
 const dispatch = @import("dispatch.zig");
+const authfetch = @import("authfetch.zig");
+const doorm = @import("door.zig");
 const Store = @import("store.zig").Store;
 const Value = cbor.Value;
 
@@ -236,6 +243,39 @@ pub fn isRequest(x: ?Value) bool {
     return true;
 }
 
+pub const Kept = union(enum) { ok: Value, bad: []const u8 };
+
+/// WP-K10: a request record as the kernel takes it (CHECK, before anything reads it). The request
+/// record keeps only the headers a request signs (authfetch.isSignedHeader, the one list), each
+/// name lower-cased, each value as given; the rest — unsigned — is dropped. A record of the `signed`
+/// scheme is taken as it is: its signature covers the whole payload, so every header in it is
+/// signed. Nothing to change (every header kept, every name lower-case already): the record itself,
+/// its CID unchanged. Two kept names alike once lower-cased: `bad` (the host's defect). The record
+/// is isRequest's already.
+pub fn keptRequest(a: std.mem.Allocator, rec: Value) !Kept {
+    if (rec.get("signature")) |sig| if (std.mem.eql(u8, Value.str(sig.get("scheme")) orelse "", doorm.SIGNED)) return .{ .ok = rec };
+    const p = rec.get("payload").?;
+    const hs = p.get("headers").?.map;
+    var kept = std.array_list.Managed(cbor.Entry).init(a);
+    var same = true;
+    for (hs) |e| {
+        if (!authfetch.isSignedHeader(e.key)) {
+            same = false;
+            continue;
+        }
+        const k = try std.ascii.allocLowerString(a, e.key);
+        if (!std.mem.eql(u8, k, e.key)) same = false;
+        for (kept.items) |x| if (std.mem.eql(u8, x.key, k)) return .{ .bad = try std.fmt.allocPrint(a, "check: two request headers named {s} once lower-cased", .{k}) };
+        try kept.append(.{ .key = k, .value = e.value });
+    }
+    if (same) return .{ .ok = rec };
+    var pm = cbor.MapBuilder.init(a);
+    for (p.map) |e| try pm.put(e.key, if (std.mem.eql(u8, e.key, "headers")) Value{ .map = kept.items } else e.value);
+    var rm = cbor.MapBuilder.init(a);
+    for (rec.map) |e| try rm.put(e.key, if (std.mem.eql(u8, e.key, "payload")) pm.value() else e.value);
+    return .{ .ok = rm.value() };
+}
+
 /// Whether a request record carries a signature (an arrival of kind (a), SPEC 1).
 pub fn isSigned(r: Value) bool {
     return r.get("signature") != null;
@@ -344,4 +384,64 @@ pub fn genesisOf(a: std.mem.Allocator, s: Store) !Value {
     const g = s.getOpt(a, gc);
     if (!isGenesis(g)) return error.NoGenesis;
     return g.?;
+}
+
+fn k10Record(a: std.mem.Allocator, headers: []const [2][]const u8, sig: ?Value) !Value {
+    var h = cbor.MapBuilder.init(a);
+    for (headers) |x| try h.put(x[0], cbor.string(x[1]));
+    var p = cbor.MapBuilder.init(a);
+    try p.put("method", cbor.string("POST"));
+    try p.put("path", cbor.string("/x"));
+    try p.put("query", cbor.string("?q=1"));
+    try p.put("headers", h.value());
+    try p.put("body", .{ .bytes = "b" });
+    var r = cbor.MapBuilder.init(a);
+    try r.put("kind", cbor.string("request"));
+    try r.put("payload", p.value());
+    if (sig) |s| try r.put("signature", s);
+    return r.value();
+}
+
+fn k10Sig(a: std.mem.Allocator, scheme: []const u8) !Value {
+    var s = cbor.MapBuilder.init(a);
+    try s.put("scheme", cbor.string(scheme));
+    try s.put("nonce", cbor.string("n"));
+    return s.value();
+}
+
+test "keptRequest (WP-K10): only the signed headers, names lower-cased, values as given; nothing to change: the record itself" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Every header kept, lower-case already: the same record (the same CID).
+    const plain = try k10Record(a, &.{ .{ "content-type", "application/cbor; charset=x" }, .{ "x-bsv-topic", "t" } }, null);
+    const same = (try keptRequest(a, plain)).ok;
+    try std.testing.expectEqualSlices(u8, try cbor.encode(a, plain), try cbor.encode(a, same));
+    // Extras, mixed case, an x-bsv-auth-* header: only the signed set, lower-cased; values verbatim.
+    for ([_]?Value{ null, try k10Sig(a, "brc104") }) |sig| {
+        const rec = try k10Record(a, &.{
+            .{ "Cookie", "a=1" },              .{ "Content-Type", "application/cbor; charset=x" }, .{ "User-Agent", "Go-http-client/1.1" },
+            .{ "X-Bsv-Topic", "T" },           .{ "x-bsv-auth-nonce", "n" },                       .{ "X-BSV-AUTH-SIGNATURE", "s" },
+            .{ "AUTHORIZATION", "Bearer Z" }, .{ "x-aggregation", "yes" },                         .{ "if-none-match", "\"e\"" },
+        }, sig);
+        const kept = (try keptRequest(a, rec)).ok;
+        const hs = kept.get("payload").?.get("headers").?;
+        try std.testing.expectEqual(@as(usize, 3), hs.map.len);
+        try std.testing.expectEqualStrings("application/cbor; charset=x", Value.str(hs.get("content-type")).?);
+        try std.testing.expectEqualStrings("T", Value.str(hs.get("x-bsv-topic")).?);
+        try std.testing.expectEqualStrings("Bearer Z", Value.str(hs.get("authorization")).?);
+        // The rest of the record as it was: the record built with the kept headers alone.
+        const want = try k10Record(a, &.{ .{ "content-type", "application/cbor; charset=x" }, .{ "x-bsv-topic", "T" }, .{ "authorization", "Bearer Z" } }, sig);
+        try std.testing.expectEqualSlices(u8, try cbor.encode(a, want), try cbor.encode(a, kept));
+        try std.testing.expect(isRequest(kept));
+    }
+    // A `signed` record: taken as it is, every header (its signature covers the whole payload).
+    const signed = try k10Record(a, &.{ .{ "Cookie", "a=1" }, .{ "content-type", "x/y" } }, try k10Sig(a, "signed"));
+    try std.testing.expectEqualSlices(u8, try cbor.encode(a, signed), try cbor.encode(a, (try keptRequest(a, signed)).ok));
+    // Two kept names alike once lower-cased: the host's defect.
+    const twice = try k10Record(a, &.{ .{ "Content-Type", "a/b" }, .{ "content-type", "a/b" } }, null);
+    try std.testing.expect((try keptRequest(a, twice)) == .bad);
+    // Two DROPPED names alike: no matter, both gone.
+    const dropped = try k10Record(a, &.{ .{ "Cookie", "a" }, .{ "cookie", "b" } }, null);
+    try std.testing.expectEqual(@as(usize, 0), (try keptRequest(a, dropped)).ok.get("payload").?.get("headers").?.map.len);
 }

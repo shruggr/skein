@@ -44,14 +44,24 @@ pub fn lessHeader(_: void, x: Header, y: Header) bool {
     return std.mem.order(u8, x.name, y.name) == .lt;
 }
 
-/// The headers a request signs: x-bsv-* (not x-bsv-auth*), content-type (its media type only) and authorization; lower-cased, sorted.
+/// Whether a request signs this header (BRC-104, SimplifiedFetchTransport): x-bsv-* but x-bsv-auth*
+/// (the prefix without its dash, as @bsv/sdk and the Node host have it), content-type and
+/// authorization; the name compared lower-cased. The one list: the signature's payload
+/// (signedRequestHeaders) and the headers a request record keeps (log.zig keptRequest, WP-K10).
+pub fn isSignedHeader(name: []const u8) bool {
+    if (std.ascii.startsWithIgnoreCase(name, "x-bsv-auth")) return false;
+    return std.ascii.startsWithIgnoreCase(name, "x-bsv-") or std.ascii.eqlIgnoreCase(name, "content-type") or std.ascii.eqlIgnoreCase(name, "authorization");
+}
+
+/// The headers a request signs (isSignedHeader): lower-cased, content-type its media type only, sorted.
 fn signedRequestHeaders(a: std.mem.Allocator, headers: []const Header) ![]Header {
     var out = std.array_list.Managed(Header).init(a);
     for (headers) |h| {
+        if (!isSignedHeader(h.name)) continue;
         const k = try std.ascii.allocLowerString(a, h.name);
         var v = h.value;
         if (std.mem.eql(u8, k, "content-type")) v = std.mem.trim(u8, v[0 .. std.mem.indexOfScalar(u8, v, ';') orelse v.len], " ");
-        if ((std.mem.startsWith(u8, k, "x-bsv-") or std.mem.eql(u8, k, "content-type") or std.mem.eql(u8, k, "authorization")) and !std.mem.startsWith(u8, k, "x-bsv-auth")) try out.append(.{ .name = k, .value = v });
+        try out.append(.{ .name = k, .value = v });
     }
     std.mem.sort(Header, out.items, {}, lessHeader);
     return out.items;
@@ -125,4 +135,28 @@ test "authfetch: the request payload is SimplifiedFetchTransport's (lower-cased 
     try want_.appendSlice(&.{2});
     try want_.appendSlice("hi");
     try std.testing.expectEqualSlices(u8, want_.items, p);
+}
+
+test "authfetch (WP-K10): the one list — x-bsv-* but x-bsv-auth*, content-type, authorization; names compared lower-cased" {
+    for ([_][]const u8{ "content-type", "Content-Type", "AUTHORIZATION", "authorization", "x-bsv-topic", "X-BSV-Foo", "x-bsv-payment" }) |n| try std.testing.expect(isSignedHeader(n));
+    for ([_][]const u8{ "x-bsv-auth-nonce", "X-Bsv-Auth-Signature", "x-bsv-authz", "cookie", "user-agent", "accept", "accept-encoding", "x-topics", "x-aggregation", "if-none-match", "content-length", "x-bsv", "host" }) |n| try std.testing.expect(!isSignedHeader(n));
+}
+
+test "authfetch (WP-K10): the payload a request signs is the same over its headers and over the kept ones alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rid = [_]u8{9} ** 32;
+    const all = [_]Header{
+        .{ .name = "Cookie", .value = "a=1" },
+        .{ .name = "Content-Type", .value = "application/cbor; charset=x" },
+        .{ .name = "x-bsv-auth-nonce", .value = "n" },
+        .{ .name = "X-Bsv-Topic", .value = "t" },
+        .{ .name = "accept", .value = "*/*" },
+        .{ .name = "authorization", .value = "Bearer x" },
+    };
+    var kept = std.array_list.Managed(Header).init(a);
+    for (all) |h| if (isSignedHeader(h.name)) try kept.append(.{ .name = try std.ascii.allocLowerString(a, h.name), .value = h.value });
+    try std.testing.expectEqual(@as(usize, 3), kept.items.len);
+    try std.testing.expectEqualSlices(u8, try requestPayload(a, &rid, "POST", "/x", "?q", &all, "b"), try requestPayload(a, &rid, "POST", "/x", "?q", kept.items, "b"));
 }

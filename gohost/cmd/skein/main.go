@@ -1,6 +1,6 @@
 // Command skein: the skein host as one program.
 //
-//	skein run [-home DIR] [-listen ADDR] [-node-image DIR] [flags]   serve (the node made on first run)
+//	skein run [-home DIR] [-listen ADDR] [-node-image DIR] [flags]   serve (-node-image makes the chain node)
 //	skein create [-home DIR] <handle> <image>                         make an instance on the running host
 //	skein version                                                     what this binary is
 //
@@ -84,8 +84,8 @@ func run(args []string, stderr io.Writer) int {
 	fl.SetOutput(stderr)
 	home := fl.String("home", defaultHome(), "the home: store/, master.key, host.sock (SKEIN_HOME)")
 	listen := fl.String("listen", "127.0.0.1:8080", "the HTTP address")
-	node := fl.String("node", boot.DefaultNode, "the node's handle")
-	nodeImage := fl.String("node-image", "", "on a home with no node: the image it is made from (etc/apps.json installs the chain app)")
+	node := fl.String("node", boot.DefaultNode, "the chain node's handle")
+	nodeImage := fl.String("node-image", "", "on a home with no node: the image it is made from (etc/apps.json installs the chain app); none: the host runs no chain node")
 	domain := fl.String("domain", "localhost", "the domain written into every new instance's genesis")
 	kernels := fl.Int("kernels", runtime.GOMAXPROCS(0), "kernels running at once (the pool's size)")
 	kernelMemory := fl.Int("kernel-memory", pool.DefaultMaxMemory, "bytes of wasm memory past which a kernel is not reused")

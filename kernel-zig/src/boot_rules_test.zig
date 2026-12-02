@@ -832,17 +832,26 @@ test "boot: grants at birth and the claim row; the instance's facts (R18-R22, R7
     const plain = try image(a, &mem, null);
     const facts = [_]struct { id: []const u8, handle: []const u8, domain: []const u8, network: ?[]const u8, want: []const u8 }{
         .{ .id = &([_]u8{0x04} ++ [_]u8{1} ** 32), .handle = "a", .domain = "", .network = null, .want = "identity: not a public key" },
-        .{ .id = &identity, .handle = "", .domain = "", .network = null, .want = "handle \"\": non-empty" },
-        .{ .id = &identity, .handle = "a/b", .domain = "", .network = null, .want = "no NUL, no / and no white space" },
-        .{ .id = &identity, .handle = "a\x00", .domain = "", .network = null, .want = "no NUL, no / and no white space" },
-        // WP-K5 (ruling Q5): white space refused, so every instance can be a watcher at the chain node.
-        .{ .id = &identity, .handle = "a b", .domain = "", .network = null, .want = "no NUL, no / and no white space" },
-        .{ .id = &identity, .handle = "a\tb", .domain = "", .network = null, .want = "no NUL, no / and no white space" },
-        .{ .id = &identity, .handle = "a\n", .domain = "", .network = null, .want = "no NUL, no / and no white space" },
+        .{ .id = &identity, .handle = "", .domain = "", .network = null, .want = "handle \"\": one or more of" },
+        .{ .id = &identity, .handle = "a/b", .domain = "", .network = null, .want = "one or more of ASCII letters, digits, -, _ and ." },
+        .{ .id = &identity, .handle = "a\x00", .domain = "", .network = null, .want = "one or more of ASCII letters, digits, -, _ and ." },
+        // WP-K5 (ruling Q5): white space refused; WP-K11: every other character but [A-Za-z0-9._-] too.
+        .{ .id = &identity, .handle = "a b", .domain = "", .network = null, .want = "one or more of ASCII letters, digits, -, _ and ." },
+        .{ .id = &identity, .handle = "a\tb", .domain = "", .network = null, .want = "one or more of ASCII letters, digits, -, _ and ." },
+        .{ .id = &identity, .handle = "a\n", .domain = "", .network = null, .want = "one or more of ASCII letters, digits, -, _ and ." },
         .{ .id = &identity, .handle = "a", .domain = "x\x00", .network = null, .want = "domain: text with no NUL" },
         .{ .id = &identity, .handle = "a", .domain = "", .network = "mainnet", .want = "network \"mainnet\": main, test or regtest" },
     };
     for (facts) |f| try refused(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = f.id, .handle = f.handle, .domain = f.domain, .network = f.network, .time = .{ .sec = 1, .nsec = 0 } }, mem.source()), f.want);
+    // WP-K11: a handle is one or more of ASCII letters, digits, -, _ and . (the set, its edges included).
+    for ([_][]const u8{ "a&b", "a+b", "a%b", "a=b", "a#b", "a?b", "a:b", "a@b", "a~b", "a!b", "\u{fc}", "a\x7f", "a\\b", "a\"b" }) |h|
+        try refused(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = h, .domain = "", .time = .{ .sec = 1, .nsec = 0 } }, mem.source()), "one or more of ASCII letters, digits, -, _ and .");
+    switch (try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = "a&b", .domain = "", .time = .{ .sec = 1, .nsec = 0 } }, mem.source())) {
+        .refused => |r| try testing.expectEqualStrings("handle \"a&b\": one or more of ASCII letters, digits, -, _ and .", r),
+        else => return error.TestUnexpectedResult,
+    }
+    for ([_][]const u8{ "Az09-_.", ".", "..", "-a", "_", "A", "a" }) |h|
+        _ = try ok(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = h, .domain = "", .time = .{ .sec = 1, .nsec = 0 } }, mem.source()));
     try refused(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = "a", .domain = "", .time = .{ .sec = 1, .nsec = 1_000_000_000 } }, mem.source()), "time:");
     _ = try ok(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = "a", .domain = "", .time = .{ .sec = 0, .nsec = 0 } }, mem.source()));
 }

@@ -624,9 +624,16 @@ pub const Runtime = struct {
         const rows = (try dispatch.current(a, store)) orelse &.{};
         const gr = try grants.load(a, store);
         const identity_key = Value.bytesOf(g.get("identity")).?;
-        if (arrival.get("request")) |rec| {
+        if (arrival.get("request")) |received| {
             if (arrival.get("event") != null) return .{ .invalid = "check: a request or an event, not both" };
-            if (!logm.isRequest(rec)) return .{ .invalid = "check: a request record {kind: \"request\", payload: {method, path, query, headers, body}, signature?} (log.zig)" };
+            if (!logm.isRequest(received)) return .{ .invalid = "check: a request record {kind: \"request\", payload: {method, path, query, headers, body}, signature?} (log.zig)" };
+            // WP-K10: only the headers a request signs are kept, names lower-cased (log.zig
+            // keptRequest; a `signed` record as it is): the door, the unique key, the read, the
+            // checks, READY and the entry see the kept record only.
+            const rec = switch (try logm.keptRequest(a, received)) {
+                .ok => |r| r,
+                .bad => |why| return .{ .invalid = why },
+            };
             // K2-3: the host names where the route starts in the signed path (`base`, bytes); a base
             // outside the path or not on a `/` boundary is the host's defect.
             const signed_path = Value.str(rec.get("payload").?.get("path")).?;
