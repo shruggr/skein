@@ -4,8 +4,8 @@
 // instance's queue), or a hand-off to the chain service (the node's commit, the instance hearing its
 // own event, then the row's answer read).
 //
-// The host matches no route: the only rules here name the instance — a path starting `/@<handle>`
-// (instanceOf) — and the BRC-103 handshake,
+// The host matches no route: the only rules here name the instance — a path starting `/@<handle>`,
+// else the request's host name `<handle>.<…>` (instanceOf) — and the BRC-103 handshake,
 // `POST /.well-known/auth` at an instance (signed.go). Dispatch is the kernel's one layer, and a
 // hand-off carries the matched row. The host parses no body.
 //
@@ -137,7 +137,7 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 	path := pathOf(r)
 	h, base, ok := f.instanceOf(r, path)
 	if !ok {
-		writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "the request names no instance (/@<handle>/…)")
+		writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "the request names no instance (/@<handle>/…, or the host name <handle>.<…>)")
 		return
 	}
 	if _, ok, err := f.o.Store.Record(store.InstanceKey(h)); err != nil {

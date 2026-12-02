@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"net"
 	"net/http"
 	"strings"
 
@@ -14,10 +15,51 @@ import (
 // wellKnownAuth: the BRC-104 handshake's path at an instance (BRC-104 §6.1).
 const wellKnownAuth = "/.well-known/auth"
 
-// instanceOf: the instance a request names: a path that starts `/@<handle>` (handleOf), base = the
-// prefix's length — the handshake at `/@<handle>/.well-known/auth` included.
+// instanceOf: the instance a request names (WP-H9), and where its route starts in the path:
+//   - a path that starts `/@<handle>` (handleOf): that handle, base = the prefix's length — the
+//     handshake at `/@<handle>/.well-known/auth` included;
+//   - otherwise the request's host name (hostHandle): its first label, base 0, the path as sent.
+//
+// An instance at its own origin is the reference's (docs/MESSAGES.md, docs/ARCH.md). Whether the
+// handle is an instance here is the caller's test (its i<handle> record).
 func (f *Front) instanceOf(r *http.Request, path string) (handle string, base int, ok bool) {
-	return handleOf(path)
+	if h, b, ok := handleOf(path); ok {
+		return h, b, true
+	}
+	if !strings.HasPrefix(path, "/") {
+		return "", 0, false
+	}
+	h, ok := hostHandle(r.Host)
+	return h, 0, ok
+}
+
+// hostHandle: the handle a Host names — the port dropped; an IP literal or a name of one label names
+// none; else its FIRST label, lower-cased, when that is a DNS label (lower-case letters, digits and
+// `-`, not at either end, 1 to 63 characters). No domain setting: `ov.localhost`, `ov.example.com`
+// and `ov.a.b` all name `ov`. A handle that is not a DNS label is reachable by path only.
+func hostHandle(host string) (string, bool) {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if host == "" || net.ParseIP(host) != nil {
+		return "", false
+	}
+	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	if len(labels) < 2 {
+		return "", false
+	}
+	l := strings.ToLower(labels[0])
+	if len(l) == 0 || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+		return "", false
+	}
+	for i := 0; i < len(l); i++ {
+		c := l[i]
+		if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' {
+			return "", false
+		}
+	}
+	return l, true
 }
 
 // routeOf: the route of a path over a base (kernel-zig/src/scheduler.zig routeOf; the base is

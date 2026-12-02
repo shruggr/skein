@@ -228,7 +228,9 @@ func TestPanicRecovered(t *testing.T) {
 		}
 	}
 	w := httptest.NewRecorder()
-	f.ServeHTTP(w, httptest.NewRequest("GET", "/x", nil))
+	req := httptest.NewRequest("GET", "/x", nil)
+	req.Host = "127.0.0.1" // WP-H9: a host name (httptest's example.com) would name the instance `example`
+	f.ServeHTTP(w, req)
 	if w.Code != 404 {
 		t.Fatalf("%d", w.Code)
 	}
@@ -293,4 +295,20 @@ func testCID() cid.Cid { return testCIDOf("x") }
 func testCIDOf(s string) cid.Cid {
 	h, _ := mh.Sum([]byte(s), mh.SHA2_256, -1)
 	return cid.NewCidV1(cid.DagCBOR, h)
+}
+
+// WP-H9: the handle a Host names: its first label when that is a DNS label; no IP literal, no
+// one-label name, no port.
+func TestHostHandle(t *testing.T) {
+	for host, want := range map[string]string{
+		"ov.localhost": "ov", "OV.localhost:8080": "ov", "ov.example.com": "ov", "a-1.b": "a-1", "ov.localhost.": "ov",
+		"ov": "", "localhost:80": "", "127.0.0.1": "", "127.0.0.1:8080": "", "[::1]:80": "", "::1": "", "": "",
+		"-ov.localhost": "", "ov-.localhost": "", "o_v.localhost": "", "o.v.localhost": "o", strings.Repeat("a", 64) + ".x": "",
+		strings.Repeat("a", 63) + ".x": strings.Repeat("a", 63),
+	} {
+		got, ok := hostHandle(host)
+		if got != want || ok != (want != "") {
+			t.Errorf("%q: %q %v, want %q", host, got, ok, want)
+		}
+	}
 }
