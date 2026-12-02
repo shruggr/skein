@@ -34,10 +34,48 @@ func signed(h http.Header) bool {
 	return false
 }
 
-// handleOf: the instance a path names, `/@<handle>/…`, from the ESCAPED path: the segment after
-// "/@" up to the next "/" of the escaped path, unescaped (`+` stays `+`). base: the bytes of the
-// escaped path before the route (kernel-zig/src/scheduler.zig:932-951 routeOf, baseOf). ok false:
-// the path names no instance (no "/@", an empty segment, a bad escape).
+// pathOf: the request's path exactly as the client sent it (and signed it): the raw request target
+// (r.RequestURI) up to its first "?", not decoded and not re-encoded. r.URL.EscapedPath is not that:
+// it re-encodes a path holding a byte Go would escape (`/a|b` → `/a%7Cb`).
+//   - origin form `/p?q`: `/p`;
+//   - absolute form `scheme://authority/p?q`: `/p`, without the scheme and the authority ("" when
+//     the authority is followed by no path); `scheme:/p` (no authority): `/p`, as net/http reads it;
+//   - anything else — `*`, the authority form of CONNECT (net/http's own rule: a CONNECT target not
+//     starting with "/"), an opaque `scheme:x` — has no path: "", which names no instance.
+//
+// net/http has already refused a target it cannot read as one of these (400).
+func pathOf(r *http.Request) string {
+	t := r.RequestURI
+	if i := strings.IndexByte(t, '?'); i >= 0 {
+		t = t[:i]
+	}
+	if strings.HasPrefix(t, "/") {
+		return t
+	}
+	if r.Method == http.MethodConnect {
+		return ""
+	}
+	i := strings.IndexByte(t, ':') // net/http took the target as `scheme:…`: no ':' in a scheme
+	if i < 0 {
+		return ""
+	}
+	t = t[i+1:]
+	if strings.HasPrefix(t, "//") {
+		if j := strings.IndexByte(t[2:], '/'); j >= 0 {
+			return t[2+j:]
+		}
+		return ""
+	}
+	if strings.HasPrefix(t, "/") {
+		return t
+	}
+	return ""
+}
+
+// handleOf: the instance a path names, `/@<handle>/…`, from the path AS SENT (pathOf): the segment
+// after "/@" up to the next "/" of that path, unescaped (`+` stays `+`). base: the bytes of that
+// path before the route (kernel-zig/src/scheduler.zig:932-951 routeOf, baseOf). ok false: the path
+// names no instance (no "/@", an empty segment, a bad escape).
 func handleOf(p string) (handle string, base int, ok bool) {
 	if !strings.HasPrefix(p, "/@") {
 		return "", 0, false
@@ -111,7 +149,7 @@ func bodyOf(w http.ResponseWriter, r *http.Request, max int64) ([]byte, error) {
 
 // record: the request record the kernel reads (kernel-zig/src/log.zig:219-237 isRequest):
 // {kind: "request", payload: {method, path, query, headers: {name: text}, body: bytes}}. path is the
-// escaped path as the request gave it.
+// path as the client sent it (pathOf).
 func record(r *http.Request, path, query string, headers map[string]any, body []byte) map[string]any {
 	return map[string]any{"kind": "request", "payload": map[string]any{
 		"method": r.Method, "path": path, "query": query, "headers": headers, "body": body,

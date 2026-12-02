@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"runtime/debug"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ipfs/go-cid"
 
@@ -110,7 +111,7 @@ func (f *Front) recovered(w *tracked, r *http.Request) {
 	if x == http.ErrAbortHandler {
 		panic(x)
 	}
-	f.log.Error("front: a panic in a request", "path", r.URL.EscapedPath(), "panic", x, "stack", string(debug.Stack()))
+	f.log.Error("front: a panic in a request", "path", pathOf(r), "panic", x, "stack", string(debug.Stack()))
 	if !w.wrote {
 		writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host failed on this request")
 	}
@@ -121,7 +122,7 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "ERR_SIGNED", "signed requests (BRC-103/104) are not served by this host yet")
 		return
 	}
-	path := r.URL.EscapedPath()
+	path := pathOf(r)
 	h, base, ok := handleOf(path)
 	if !ok {
 		writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "the path names no instance (/@<handle>/…)")
@@ -133,6 +134,10 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if !ok {
 		writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "no instance "+h+" here")
+		return
+	}
+	if !utf8.ValidString(path) {
+		writeError(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "the path is not UTF-8 text")
 		return
 	}
 	query, err := queryOf(r.URL)

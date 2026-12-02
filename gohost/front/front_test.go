@@ -3,6 +3,7 @@ package front
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -38,6 +39,54 @@ func TestHandleOf(t *testing.T) {
 		}
 		if ok && base < len(c.path) && c.path[base] != '/' {
 			t.Errorf("%s: the route does not start on a /", c.path)
+		}
+	}
+}
+
+// WP-H11: pathOf is the raw target up to "?", as net/http read the request line (httptest.NewRequest
+// parses it with http.ReadRequest). old: r.URL.EscapedPath(), what the record held before.
+func TestPathOf(t *testing.T) {
+	for _, c := range []struct {
+		method, target, path, old string
+	}{
+		{"GET", "/@a|b^c/x|y?q=|", "/@a|b^c/x|y", "/@a%7Cb%5Ec/x%7Cy"},
+		{"GET", "/@a/x%7c%41|\u00e9", "/@a/x%7c%41|\u00e9", "/@a/x%7CA%7C%C3%A9"},
+		{"GET", "/@a/x%7c%41", "/@a/x%7c%41", "/@a/x%7c%41"},
+		{"POST", "/@w&x+y%25=%23/submit", "/@w&x+y%25=%23/submit", "/@w&x+y%25=%23/submit"}, // TestEscapedHandle's handle: as today
+		{"GET", "/", "/", "/"},
+		{"GET", "/?x=/@a/b", "/", "/"},
+		{"GET", "//@a/x", "//@a/x", "//@a/x"},
+		{"GET", "http://h:1/@a|b/x?q=/y", "/@a|b/x", "/@a%7Cb/x"},
+		{"GET", "HTTP://user@h/@a/x", "/@a/x", "/@a/x"},
+		{"GET", "http://h", "", ""},
+		{"GET", "http://h?x=/@a/b", "", ""},
+		{"GET", "http:/@a/x", "/@a/x", "/@a/x"},
+		{"GET", "mailto:x/@a", "", ""},
+		{"OPTIONS", "*", "", "*"},
+		{"CONNECT", "h:443", "", ""},
+		{"CONNECT", "/@a/x", "/@a/x", "/@a/x"},
+	} {
+		r := httptest.NewRequest(c.method, c.target, nil)
+		if got := pathOf(r); got != c.path {
+			t.Errorf("%s %s: %q, want %q", c.method, c.target, got, c.path)
+		}
+		if got := r.URL.EscapedPath(); got != c.old {
+			t.Errorf("%s %s: EscapedPath %q, want %q", c.method, c.target, got, c.old)
+		}
+	}
+	// the handle and base on the path as sent
+	for _, c := range []struct {
+		target, handle string
+		base           int
+	}{
+		{"/@a|b^c/x|y", "a|b^c", 7},
+		{"/@a%7Cb/x", "a|b", 7},
+		{"/@w&x+y%25=%23/submit", "w&x+y%=#", 14},
+		{"http://h/@ov/x", "ov", 4},
+	} {
+		h, base, ok := handleOf(pathOf(httptest.NewRequest("GET", c.target, nil)))
+		if !ok || h != c.handle || base != c.base {
+			t.Errorf("%s: %q %d %v", c.target, h, base, ok)
 		}
 	}
 }
@@ -182,6 +231,31 @@ func TestPanicRecovered(t *testing.T) {
 	f.ServeHTTP(w, httptest.NewRequest("GET", "/x", nil))
 	if w.Code != 404 {
 		t.Fatalf("%d", w.Code)
+	}
+}
+
+// WP-H11: a target with no path (`*`, CONNECT's authority form, an absolute URI with none) names no
+// instance: 404 before any store call (this Front has none).
+func TestNoPathRefused(t *testing.T) {
+	f := newTestFront()
+	for _, c := range [][2]string{{"OPTIONS", "*"}, {"CONNECT", "h:443"}, {"GET", "http://h"}, {"GET", "mailto:x/@a"}} {
+		w := httptest.NewRecorder()
+		f.ServeHTTP(w, httptest.NewRequest(c[0], c[1], nil))
+		if w.Code != 404 || !strings.Contains(w.Body.String(), `"code":"ERR_NO_INSTANCE"`) {
+			t.Fatalf("%s %s: %d %s", c[0], c[1], w.Code, w.Body)
+		}
+	}
+}
+
+// WP-H11: the panic log line names the path as sent.
+func TestPanicLogPath(t *testing.T) {
+	var buf bytes.Buffer
+	f := New(Options{Log: slog.New(slog.NewJSONHandler(&buf, nil))}) // no store: the instance lookup panics
+	w := httptest.NewRecorder()
+	f.ServeHTTP(w, httptest.NewRequest("GET", "/@ov/x|y^?q", nil))
+	var line struct{ Msg, Path string }
+	if err := json.Unmarshal(buf.Bytes(), &line); err != nil || w.Code != 500 || line.Msg != "front: a panic in a request" || line.Path != "/@ov/x|y^" {
+		t.Fatalf("%d %v %s", w.Code, err, buf.Bytes())
 	}
 }
 
