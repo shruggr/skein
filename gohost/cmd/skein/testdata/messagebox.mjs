@@ -1,0 +1,156 @@
+// The messagebox app (skein-messagebox, event-first) against a host, through the clients as they are:
+// the stock @bsv/message-box-client (BRC-33 JSON over AuthFetch) and 1sat-sdk's relay (BRC-231 dag-cbor
+// over AuthFetch). Used by gohost/slice TestMessagebox and cmd/skein TestBinaryMessagebox.
+//
+// Usage: node messagebox.mjs <instance origin> <node_modules with @bsv/sdk, @bsv/message-box-client,
+//        @ipld/dag-cbor, multiformats> [<a 1sat-sdk checkout>]
+//
+// 1. Root claims the instance and seeds the head onboard/index ({kind: "onboard-index", handles: {},
+//    keys: {<hex>: <handle>}}) with the recipients the clients use (what skein-onboard writes; it is not
+//    on skein next yet), through the kernel's own rows: /kernel/claim, /kernel/objects, /kernel/head.
+// 2. The stock client, once from the node_modules given and, with a 1sat-sdk checkout, once more from
+//    its packages/actions install: A sends 2 to B's `inbox` and 1 to B's `box two`; B lists both; B
+//    acknowledges the older inbox message and the box-two one in ONE request; B lists both again (the
+//    acknowledged ones gone); acknowledging an acknowledged id fails; a send to C (not hosted) fails 403.
+// 3. With a 1sat-sdk checkout: its relay.ts run in place (read only): D sends to E's
+//    `transaction-delivery`, E lists (the bytes, the sender), acknowledges, lists again (gone); a send
+//    to C fails 403.
+// Prints one JSON line (keys, ids, versions, the relay file's sha256) for the Go test to check the
+// instance's event index against. Any expectation not met: the error on stderr, exit 1. No network
+// call but to the origin given.
+import { createRequire } from 'node:module'
+import { createHash } from 'node:crypto'
+import { readFileSync, existsSync, realpathSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const [origin, modules, oneSat] = process.argv.slice(2)
+const base = `${origin}/messagebox`
+
+function fail (what) { throw new Error(what) }
+function expect (cond, what) { if (!cond) fail(what) }
+
+/** The version of the package `name` whose entry is `entry` (its nearest package.json naming it). */
+function versionOf (entry, name) {
+  let d = dirname(realpathSync(entry))
+  for (;;) {
+    const p = join(d, 'package.json')
+    if (existsSync(p)) {
+      const j = JSON.parse(readFileSync(p, 'utf8'))
+      if (j.name === name) return j.version
+    }
+    const up = dirname(d)
+    if (up === d) return 'unknown'
+    d = up
+  }
+}
+
+const req = createRequire(join(modules, '_.js'))
+const sdkPath = req.resolve('@bsv/sdk')
+const { AuthFetch, ProtoWallet, PrivateKey } = await import(sdkPath)
+const dagCbor = await import(req.resolve('@ipld/dag-cbor'))
+const { CID } = await import(req.resolve('multiformats/cid'))
+const { sha256 } = await import(req.resolve('multiformats/hashes/sha2'))
+
+const keyHex = (k) => k.toPublicKey().toString()
+
+// The stock-client installs to run: the node_modules given, then 1sat-sdk's.
+const installs = [{ label: 'node_modules', root: modules }]
+if (oneSat) installs.push({ label: '1sat-sdk', root: join(oneSat, 'packages', 'actions', 'node_modules') })
+const people = installs.map(() => ({ a: PrivateKey.fromRandom(), b: PrivateKey.fromRandom() }))
+const c = PrivateKey.fromRandom()
+const d = PrivateKey.fromRandom()
+const e = PrivateKey.fromRandom()
+
+// 1. Seed.
+{
+  const hosted = people.map((p) => keyHex(p.b))
+  if (oneSat) hosted.push(keyHex(e))
+  const keys = Object.fromEntries(hosted.map((h, i) => [h, `h${i}`]))
+  const bytes = dagCbor.encode({ kind: 'onboard-index', handles: {}, keys })
+  const cid = CID.createV1(dagCbor.code, await sha256.digest(bytes))
+  const af = new AuthFetch(new ProtoWallet(PrivateKey.fromRandom()))
+  const post = async (path, body) => {
+    const r = await af.fetch(`${origin}${path}`, { method: 'POST', headers: { 'content-type': 'application/cbor' }, body: dagCbor.encode(body) })
+    const b = Buffer.from(await r.arrayBuffer())
+    expect(r.status === 200, `${path}: ${r.status} ${b.toString()}`)
+  }
+  await post('/kernel/claim', {})
+  await post('/kernel/objects', { records: [{ cid, bytes }] })
+  await post('/kernel/head', { name: 'onboard/index', tree: cid })
+}
+
+const out = { c: keyHex(c), runs: [], relay: null }
+
+// 2. The stock client.
+for (const [n, inst] of installs.entries()) {
+  const r = createRequire(join(inst.root, '_.js'))
+  const clientPath = r.resolve('@bsv/message-box-client')
+  const { MessageBoxClient } = await import(clientPath)
+  // The wallet from the @bsv/sdk this client itself loads.
+  const csdkPath = createRequire(clientPath).resolve('@bsv/sdk')
+  const csdk = await import(csdkPath)
+  const { a, b } = people[n]
+  const client = (k) => new MessageBoxClient({ walletClient: new csdk.ProtoWallet(csdk.PrivateKey.fromHex(k.toHex())), host: base, networkPreset: 'local' })
+  const A = client(a)
+  const B = client(b)
+  const bHex = keyHex(b)
+  const run = { install: inst.label, client: versionOf(clientPath, '@bsv/message-box-client'), sdk: versionOf(csdkPath, '@bsv/sdk'), a: keyHex(a), b: bHex }
+
+  for (const [box, body] of [['inbox', 'inbox 1'], ['inbox', 'inbox 2'], ['box two', { note: 'box two 1' }]]) {
+    const s = await A.sendMessage({ recipient: bHex, messageBox: box, body }, base)
+    expect(s.status === 'success' && typeof s.messageId === 'string', `send ${body}: ${JSON.stringify(s)}`)
+  }
+  const list = async (box) => (await B.listMessages({ messageBox: box, host: base })).map((m) => ({ id: m.messageId, body: m.body, sender: m.sender }))
+  const inbox = await list('inbox')
+  const two = await list('box two')
+  expect(inbox.length === 2 && two.length === 1, `first lists: ${JSON.stringify({ inbox, two })}`)
+  for (const m of [...inbox, ...two]) expect(m.sender === run.a, `sender ${m.sender}`)
+  const older = inbox.find((m) => m.body === 'inbox 1') ?? fail(`no "inbox 1": ${JSON.stringify(inbox)}`)
+  const newer = inbox.find((m) => m.body === 'inbox 2') ?? fail(`no "inbox 2": ${JSON.stringify(inbox)}`)
+  expect(two[0].body?.note === 'box two 1', `box two body: ${JSON.stringify(two[0].body)}`)
+  run.inbox = [older.id, newer.id]
+  run.boxTwo = [two[0].id]
+
+  const ack = await B.acknowledgeMessage({ messageIds: [older.id, two[0].id], host: base })
+  expect(ack === 'success', `acknowledge: ${ack}`)
+  const inbox2 = await list('inbox')
+  const two2 = await list('box two')
+  expect(inbox2.length === 1 && inbox2[0].id === newer.id && two2.length === 0, `lists after the acknowledgment: ${JSON.stringify({ inbox2, two2 })}`)
+  run.reack = await B.acknowledgeMessage({ messageIds: [older.id], host: base }).then((x) => fail(`acknowledged twice: ${x}`), (err) => String(err.message))
+  run.unhosted = await A.sendMessage({ recipient: out.c, messageBox: 'inbox', body: 'nobody' }, base).then((x) => fail(`sent to C: ${JSON.stringify(x)}`), (err) => String(err.message))
+  out.runs.push(run)
+}
+
+// 3. 1sat-sdk's relay, as it is in the checkout.
+if (oneSat) {
+  const relayPath = join(oneSat, 'packages', 'actions', 'src', 'metanet', 'relay.ts')
+  const relay = await import(pathToFileURL(relayPath).href)
+  const rr = createRequire(relayPath)
+  const rsdkPath = rr.resolve('@bsv/sdk')
+  const rsdk = await import(rsdkPath)
+  const rcbor = await import(rr.resolve('@ipld/dag-cbor'))
+  const wallet = (k) => new rsdk.ProtoWallet(rsdk.PrivateKey.fromHex(k.toHex()))
+  const D = wallet(d)
+  const E = wallet(e)
+  const box = 'transaction-delivery'
+  const body = rcbor.encode({ amount: 1, note: 'm1' })
+  const r = { file: relayPath, sha256: createHash('sha256').update(readFileSync(relayPath)).digest('hex'), sdk: versionOf(rsdkPath, '@bsv/sdk'), d: keyHex(d), e: keyHex(e) }
+  const sent = await relay.sendCborMessage(D, base, r.e, box, body)
+  expect(sent.status === 'success' && typeof sent.messageId === 'string', `relay send: ${JSON.stringify(sent)}`)
+  r.messageId = sent.messageId
+  const listed = await relay.listCborMessages(E, base, box)
+  expect(listed.length === 1, `relay list: ${listed.length}`)
+  expect(listed[0].messageId === sent.messageId, `relay list id ${listed[0].messageId} != ${sent.messageId}`)
+  expect(Buffer.from(listed[0].body).equals(Buffer.from(body)), 'relay list: the body bytes differ')
+  expect(Buffer.from(listed[0].sender).toString('hex') === r.d, 'relay list: the sender differs')
+  const acked = await relay.acknowledgeCborMessages(E, base, [sent.messageId])
+  expect(acked.status === 'success', `relay acknowledge: ${JSON.stringify(acked)}`)
+  const after = await relay.listCborMessages(E, base, box)
+  expect(after.length === 0, `relay list after the acknowledgment: ${after.length}`)
+  r.unhosted = await relay.sendCborMessage(D, base, out.c, box, body).then((x) => fail(`relay sent to C: ${JSON.stringify(x)}`), (err) => String(err.message))
+  out.relay = r
+}
+
+console.log(JSON.stringify(out))
+process.exit(0)
