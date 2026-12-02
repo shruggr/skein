@@ -393,7 +393,9 @@ pub const Runtime = struct {
         if (rt.cursor > 0 and (try rt.store.chainTip(a, try dispatch.origin(a))) == null) return error.PredatesDispatch;
         rt.say("runtime {s} · log {d} processed{s}", .{ shortKey(rt.identity()), rt.cursor, if (rt.has_wallet) "" else " · no wallet (replay)" });
         rt.started = true;
-        for (try rt.store.resting(a)) |t| rt.resume_(a, t) catch |err| rt.say("runtime: {s}", .{@errorName(err)});
+        // WP-K9: only the threads with no update yet — resume_ steps nothing else; reading every thread
+        // that rests (errored ones never leave) made a start cost the instance's history.
+        for (try rt.store.unstepped(a)) |t| rt.resume_(a, t) catch |err| rt.say("runtime: {s}", .{@errorName(err)});
         rt.store.commit() catch |err| {
             // WP-K2: not saved: nothing it emitted goes out.
             rt.failed = err;

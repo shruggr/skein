@@ -804,7 +804,15 @@ pub const Index = struct {
         // WP-K4: one name and `after`: the read starts just past `after` (the least key above
         // name ‖ 0 ‖ place(after) is that key ‖ 0) instead of reading every event of the name — the
         // same rows, a cost that follows what comes after it. A prefix spans names: read whole.
-        const kvs = if (!q.prefix and after != null) blk: {
+        const kvs = if (!q.prefix and q.latest) blk: {
+            // WP-K9: the last of one name: one backward step from the name's end (past `after`, if
+            // given), not every event of the name.
+            const hi_buf = try s.alloc(u8, prefix.len);
+            const lo = if (after) |x| try cat(s, .{ prefix, x, &[_]u8{0} }) else prefix;
+            var back = std.array_list.Managed(mst.KV).init(s);
+            try ix.forest.rangeBack(s, ix.root(.events), lo, mst.successor(hi_buf, prefix), 1, &back);
+            break :blk back.items;
+        } else if (!q.prefix and after != null) blk: {
             const hi_buf = try s.alloc(u8, prefix.len);
             break :blk try ix.scan(s, .events, try cat(s, .{ prefix, after.?, &[_]u8{0} }), mst.successor(hi_buf, prefix));
         } else try ix.scanPrefix(s, .events, prefix);
@@ -915,8 +923,10 @@ pub const Index = struct {
         .logAppend = logAppendFn,
         .logTip = logTipFn,
         .logFrom = logFromFn,
+        .logAt = logAtFn,
         .logByUnique = logByUniqueFn,
         .resting = restingFn,
+        .unstepped = unsteppedFn,
         .awaiting = awaitingFn,
         .threads = threadsFn,
         .headTree = headTreeFn,
@@ -1181,6 +1191,14 @@ pub const Index = struct {
         return out;
     }
 
+    /// WP-K9: one lookup; the key and the value in the caller's allocator (the nodes read go to the
+    /// forest's cache, as every read's).
+    fn logAtFn(ctx: *anyopaque, a: std.mem.Allocator, n: i64) anyerror!?[]u8 {
+        const ix = self(ctx);
+        const v = (try ix.mapGet(a, .log, try cat(a, .{n}))) orelse return null;
+        return @constCast(Value.cidOf(v) orelse return error.BadIndex);
+    }
+
     fn logByUniqueFn(ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8 {
         const ix = self(ctx);
         const v = (try ix.mapGet(ix.scratch(), .unique, cid)) orelse return null;
@@ -1195,6 +1213,15 @@ pub const Index = struct {
     fn restingFn(ctx: *anyopaque, a: std.mem.Allocator) anyerror![][]u8 {
         const ix = self(ctx);
         const kvs = try ix.scan(ix.scratch(), .resting, null, null);
+        const out = try a.alloc([]u8, kvs.len);
+        for (kvs, out) |kv, *o| o.* = try tailCid(a, kv.key, 8);
+        return out;
+    }
+
+    /// WP-K9: `resting` under step number 0 only (keys ord ‖ origin, ord 0: no update yet).
+    fn unsteppedFn(ctx: *anyopaque, a: std.mem.Allocator) anyerror![][]u8 {
+        const ix = self(ctx);
+        const kvs = try ix.scan(ix.scratch(), .resting, null, try cat(ix.scratch(), .{@as(i64, 1)}));
         const out = try a.alloc([]u8, kvs.len);
         for (kvs, out) |kv, *o| o.* = try tailCid(a, kv.key, 8);
         return out;

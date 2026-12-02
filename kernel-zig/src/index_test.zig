@@ -747,3 +747,34 @@ test "index (WP-K4): the events read seeks to `after` for one name — the same 
     for (every) |r| if (r.place.order(mid) == .gt) try want.append(r);
     try sameRows(want.items, try s.events(a, .{ .name = "chain/watch/a/cb", .after = mid }));
 }
+
+test "WP-K9: unstepped is resting's step-number-0 range — the threads with no update (or no ord), in resting's order; a stepped one is not in it" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem.init(gpa);
+    defer mem.deinit();
+    const ix = try index.Index.init(gpa, mem.backend(), false);
+    defer ix.deinit();
+    const s = ix.store();
+
+    const t1 = try s.chainOpen(a, try thread(a, 10, "a"));
+    const t2 = try s.chainOpen(a, try thread(a, 5, "b"));
+    const t3 = try s.chainOpen(a, try thread(a, 7, "c"));
+    // No update yet: all three, in resting's order.
+    try std.testing.expectEqual(@as(usize, 3), (try s.unstepped(a)).len);
+    for (try s.resting(a), try s.unstepped(a)) |x, y| try std.testing.expectEqualSlices(u8, x, y);
+    // t1 stepped (an update with a step number): it rests, not unstepped. t2's update has no `ord`: still under 0.
+    var u = cbor.MapBuilder.init(a);
+    try u.put("state", cbor.string("waiting"));
+    try u.put("at", cbor.int(11));
+    try u.put("ord", cbor.int(1));
+    _ = try s.chainAppend(a, t1, u.value());
+    _ = try s.chainAppend(a, t2, try upd(a, "waiting", 12, null, null));
+    try std.testing.expectEqual(@as(usize, 3), (try s.resting(a)).len);
+    const un = try s.unstepped(a);
+    try std.testing.expectEqual(@as(usize, 2), un.len);
+    for (un) |x| try std.testing.expect(!std.mem.eql(u8, x, t1));
+    _ = t3;
+}

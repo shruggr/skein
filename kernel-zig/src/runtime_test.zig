@@ -31,6 +31,8 @@ const Mem = struct {
     /// WP-K2, test only: the move with this index in `moved` (counting from 0) is refused with `refuse_with`.
     refuse_at: ?usize = null,
     refuse_with: anyerror = error.PointerMoved,
+    /// WP-K9, test only: every block read (get), counted.
+    gets: usize = 0,
 
     fn init(gpa: std.mem.Allocator) Mem {
         return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa) };
@@ -50,6 +52,7 @@ const Mem = struct {
         return @ptrCast(@alignCast(ctx));
     }
     fn get(ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8 {
+        self(ctx).gets += 1;
         const b = self(ctx).blocks.get(cid) orelse return null;
         return try a.dupe(u8, b);
     }
@@ -2949,4 +2952,158 @@ test "WP-K5: root's grant takes the chain service; an unknown service is refused
     try gb.put("service", bad.value());
     const r = try w.check(try signedBy(a, kk().root, "/kernel/grant", try cbor.encode(a, gb.value()), "g2"));
     try refusedNaming(r, 400, "ERR_KERNEL_OP", "service \"oracle\": not a kernel service (signer, chain)");
+}
+
+// ---------------------------------------------------------------- WP-K9: what an open costs
+
+/// WP-K9: commits of plain `/proven` requests until the log holds `n` entries.
+fn growTo(w: *World, n: usize) !void {
+    const a = w.a();
+    while (true) {
+        const tip = (try w.store().get(a, try w.tip())).?;
+        if (Value.intOf(tip.get("n")).? + 1 >= n) return;
+        _ = try w.arrive(try plain(a, "/proven", "k9"));
+    }
+}
+
+/// WP-K9: the blocks a fresh writer's open and close read over `w`'s store.
+fn openReads(w: *World) !usize {
+    var k = Kern{ .run = w.run };
+    const before = w.mem.gets;
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    k.close();
+    return w.mem.gets - before;
+}
+
+/// WP-K9: the bound on the blocks a writer open reads — the state record, the log map's path to entry 0
+/// (its depth: an MST of fan-out ~32, at most 4 levels up to ~32^4 ≈ 1M entries), entry 0 and the genesis.
+const OPEN_BOUND = 8;
+
+test "WP-K9: a writer open reads at most 8 blocks whatever the log's length (the bound holds up to ~1M entries: 4 levels of the log map) — at 3, 64 and 1,100 entries; never a read of the whole log" {
+    const w = try world(true);
+    defer w.deinit();
+    try growTo(w, 3);
+    const small = try openReads(w);
+    try testing.expect(small <= OPEN_BOUND);
+    try growTo(w, 64);
+    try testing.expect(try openReads(w) <= OPEN_BOUND);
+    try growTo(w, 1100);
+    const large = try openReads(w);
+    try testing.expect(large <= OPEN_BOUND);
+    try testing.expect(large <= small + 2); // the log map's depth, nothing more
+}
+
+test "WP-K9: a view's CHECK finds the genesis by one lookup — genesisOf reads at most 6 blocks, and the CHECK reads no more at 1,100 entries than at 3 but for the maps' depth" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    var reads: [2]usize = undefined;
+    for ([_]usize{ 3, 1100 }, 0..) |n, i| {
+        try growTo(w, n);
+        const at = (try w.store().state(a)).?;
+        var k = Kern{ .run = w.run };
+        try testing.expect((try k.openView(w.mem.backend(), at, Kern.viewPeers(w))) == null);
+        defer k.close();
+        const g0 = w.mem.gets;
+        _ = try logm.genesisOf(a, k.store());
+        try testing.expect(w.mem.gets - g0 <= 6);
+        const c0 = w.mem.gets;
+        _ = try k.check(a, try w.arrival(try plain(a, "/proven", "view"), 0));
+        reads[i] = w.mem.gets - c0;
+    }
+    try testing.expect(reads[1] <= reads[0] + 8);
+}
+
+test "WP-K9: genesisOf — an empty log is EmptyLog; an entry 0 that names no genesis record is NoGenesis" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m = Mem.init(testing.allocator);
+    defer m.deinit();
+    const ix = try index.Index.init(testing.allocator, m.backend(), false);
+    defer ix.deinit();
+    try testing.expectError(error.EmptyLog, logm.genesisOf(a, ix.store()));
+    var e = cbor.MapBuilder.init(a);
+    try e.put("kind", S("log"));
+    try e.put("n", cbor.int(0));
+    const ec = try ix.store().put(a, e.value());
+    try ix.importEntry(0, ec, null, null);
+    try testing.expectError(error.NoGenesis, logm.genesisOf(a, ix.store()));
+    try testing.expectEqualSlices(u8, ec, (try ix.store().logAt(a, 0)).?);
+    try testing.expect((try ix.store().logAt(a, 1)) == null);
+}
+
+/// WP-K9: the blocks a fresh writer's `start` reads (after its open).
+fn startReads(w: *World) !usize {
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    const before = w.mem.gets;
+    try k.rt().start();
+    return w.mem.gets - before;
+}
+
+test "WP-K9: start reads the same blocks with 0 and with 200 threads waiting, and still steps a thread whose first step never ended" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const none = try startReads(w);
+    var nonce: [16]u8 = undefined;
+    for (0..200) |i| {
+        const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", try std.fmt.bufPrint(&nonce, "k9w{d}", .{i})));
+        try testing.expectEqualStrings("waiting", c.state);
+    }
+    try testing.expect((try w.store().resting(a)).len >= 200);
+    const many = try startReads(w);
+    try testing.expect(many <= none + 4);
+    // A thread launched whose first step never ended (as processRequest launches one; no step ran).
+    var args = cbor.MapBuilder.init(a);
+    try args.put("fn", S("handle"));
+    try args.put("method", S("POST"));
+    try args.put("path", S("/proven"));
+    try args.put("query", S(""));
+    try args.put("headers", .{ .map = &.{} });
+    try args.put("body", .{ .bytes = "" });
+    var o = cbor.MapBuilder.init(a);
+    try o.put("kind", S("thread"));
+    try o.put("program", cbor.cidv(w.prog));
+    try o.put("args", args.value());
+    try o.put("input", cbor.cidv(try w.tip()));
+    try o.put("at", cbor.int(1));
+    const t = try w.store().chainOpen(a, o.value());
+    try w.store().commit();
+    try testing.expectEqual(@as(usize, 1), (try w.store().unstepped(a)).len);
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    try k.rt().start();
+    try testing.expect(!std.mem.eql(u8, t, (try k.store().chainTip(a, t)).?)); // stepped
+    try testing.expectEqual(@as(usize, 0), (try k.store().unstepped(a)).len);
+}
+
+test "WP-K9: events latest on one name reads the name's last key only — the same row as the last of a whole read, with and without after" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    var nonce: [16]u8 = undefined;
+    for (0..300) |i| _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", try std.fmt.bufPrint(&nonce, "k9p{d}", .{i})));
+    const s = w.store();
+    try s.commit(); // the forest's cache dropped: the reads below go to the store
+    const g0 = w.mem.gets;
+    const last = try s.events(a, .{ .name = "next/ping", .latest = true });
+    const latest_reads = w.mem.gets - g0;
+    const g1 = w.mem.gets;
+    const all = try s.events(a, .{ .name = "next/ping" });
+    try testing.expectEqual(@as(usize, 300), all.len);
+    try testing.expect(latest_reads <= 8);
+    try testing.expect(latest_reads * 2 < w.mem.gets - g1); // a whole read of the name reads its every node
+    try testing.expectEqual(@as(usize, 1), last.len);
+    try testing.expectEqualSlices(u8, all[299].record, last[0].record);
+    try testing.expectEqual(all[299].place.s, last[0].place.s);
+    // after a place before the last: the last; after the last itself: none.
+    const mid = try s.events(a, .{ .name = "next/ping", .latest = true, .after = all[150].place });
+    try testing.expectEqualSlices(u8, all[299].record, mid[0].record);
+    try testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "next/ping", .latest = true, .after = all[299].place })).len);
+    // a name with none, and a name that is a prefix of another (no NUL in names: next/pin ≠ next/ping).
+    try testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "next/pin", .latest = true })).len);
 }
