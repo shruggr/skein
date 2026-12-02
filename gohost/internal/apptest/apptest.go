@@ -83,3 +83,13 @@ func Overlay(t testing.TB) string {
 	t.Helper()
 	return App(t, OverlayEnv, "bin/overlay.wasm")
 }
+
+// OpnsEnv: the variable naming a skein-opns folder (its etc/app.json and its built bin/*.wasm; its
+// src/fixtures/opns holds the mainnet transactions the OpNS tests use).
+const OpnsEnv = "SKEIN_OPNS_DIR"
+
+// OpNS: a clean copy of the OpNS app named by SKEIN_OPNS_DIR.
+func OpNS(t testing.TB) string {
+	t.Helper()
+	return App(t, OpnsEnv, "bin/overlay.wasm", "bin/opns-topic.wasm", "bin/opns-lookup.wasm")
+}

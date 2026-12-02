@@ -17,7 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
+
 	"github.com/shruggr/skein/gohost/internal/apptest"
+	"github.com/shruggr/skein/gohost/internal/chaintest"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 )
 
@@ -173,6 +176,97 @@ func TestBinary(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("%d", resp.StatusCode)
+	}
+	p.cmd.Process.Signal(syscall.SIGTERM)
+	if code := p.wait(t); code != 0 {
+		t.Fatalf("exit %d\n%s", code, p.log)
+	}
+}
+
+// The OpNS app (skein-opns, SKEIN_OPNS_DIR: unset → skipped, set but unusable → failed) through the
+// built binary: `skein run -node-image <a chain image>`, `skein create opns <the app's own image folder>`
+// (its image/: the default image's rows, apps.json installing ../zig-out/dist/opns, which `zig build
+// dist` writes), then its reads over HTTP by /@opns/… and by the host name opns.localhost. The binary
+// feeds its node no headers (regtest, step 1), so the mined genesis is refused by the node (400
+// ERR_BEEF) and the mining frontier stays empty.
+func TestBinaryOpNS(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signals")
+	}
+	chainDir := apptest.Chain(t)
+	apptest.OpNS(t) // the variable named and the app's files there, or skip / fail
+	appRoot := os.Getenv(apptest.OpnsEnv)
+	img := filepath.Join(appRoot, "image")
+	if _, err := os.Stat(filepath.Join(appRoot, "zig-out", "dist", "opns", "etc", "app.json")); err != nil {
+		t.Fatalf("%s=%s: no zig-out/dist/opns (run zig build dist there): %v", apptest.OpnsEnv, appRoot, err)
+	}
+	bin := filepath.Join(t.TempDir(), "skein")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	home := filepath.Join(t.TempDir(), "home")
+	p := runHost(t, bin, "-home", home, "-node-image", image(t, chainDir))
+	c := exec.Command(bin, "create", "-home", home, "opns", img)
+	if out, err := c.CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"opns"`) || !strings.Contains(string(out), `"own_chain":false`) {
+		t.Fatalf("create: %v %s", err, out)
+	}
+	get := func(host, path string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest("GET", "http://"+p.addr+path, nil)
+		if host != "" {
+			req.Host = host
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if code, body := get("", "/@opns/opns/listTopicManagers"); code != 200 || !strings.Contains(body, `"tm_opns"`) {
+		t.Fatalf("listTopicManagers: %d %s", code, body)
+	}
+	if code, body := get("", "/@opns/opns/listLookupServiceProviders"); code != 200 || !strings.Contains(body, `"ls_opns"`) {
+		t.Fatalf("listLookupServiceProviders: %d %s", code, body)
+	}
+	for _, host := range []string{"", "opns.localhost"} {
+		prefix := "/@opns"
+		if host != "" {
+			prefix = ""
+		}
+		if code, body := get(host, prefix+"/opns/mine/b"); code != 404 || body != `{"error":"No outpoint found"}` {
+			t.Fatalf("%q mine/b: %d %s", host, code, body)
+		}
+		if code, body := get(host, prefix+"/opns/origin/s"); code != 404 || body != `{"error":"Name not registered"}` {
+			t.Fatalf("%q origin/s: %d %s", host, code, body)
+		}
+	}
+	// The genesis, as a mined transaction in a regtest block the host was never told of: the overlay's
+	// check passes it (tm_opns admits it), the node refuses it (no header), nothing is recorded.
+	raw, err := os.ReadFile(filepath.Join(appRoot, "src", "fixtures", "opns", "58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25.hex"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := transaction.NewTransactionFromHex(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chaintest.New(t).Mine(g)
+	resp, err := http.Post("http://"+p.addr+"/@opns/opns/submit", "application/octet-stream", bytes.NewReader(chaintest.BEEF(t, g)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 400 || !strings.Contains(string(b), `"ERR_BEEF"`) {
+		t.Fatalf("the genesis: %d %s", resp.StatusCode, b)
+	}
+	t.Logf("the genesis, no header at the node: %d %s", resp.StatusCode, b)
+	if code, body := get("", "/@opns/opns/mine/b"); code != 404 || body != `{"error":"No outpoint found"}` {
+		t.Fatalf("mine/b after the refused genesis: %d %s", code, body)
 	}
 	p.cmd.Process.Signal(syscall.SIGTERM)
 	if code := p.wait(t); code != 0 {

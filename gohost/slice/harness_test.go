@@ -149,13 +149,14 @@ func (r *recorder) count() int {
 // ------------------------------------------------------------------ the env
 
 type opts struct {
-	home    string        // "" → a new one (disk or temp dir)
-	disk    bool          // the home on the real disk
-	kernels int           // the pool's Size; 0 → the host's default
-	wait    time.Duration // AnswerWait and RequestTimeout; 0 → the host's defaults
-	cache   int64         // the store's block cache; 0 → the host's default
-	images  string        // where the images are written; "" → a temp dir
-	answer  time.Duration // AnswerWait alone (over wait); 0 → as wait
+	home    string                  // "" → a new one (disk or temp dir)
+	disk    bool                    // the home on the real disk
+	kernels int                     // the pool's Size; 0 → the host's default
+	wait    time.Duration           // AnswerWait and RequestTimeout; 0 → the host's defaults
+	cache   int64                   // the store's block cache; 0 → the host's default
+	images  string                  // where the images are written; "" → a temp dir
+	answer  time.Duration           // AnswerWait alone (over wait); 0 → as wait
+	app     func(testing.TB) string // the app the instances are made from; nil → apptest.Overlay
 }
 
 // env: a whole host started by host.Start, its chain builder and tracker, an HTTP client.
@@ -182,7 +183,11 @@ func newEnv(t testing.TB, b enginetest.Backend, o opts) *env {
 // prepare: the env with its Config, images and chain builder, the host not started.
 func prepare(t testing.TB, b enginetest.Backend, o opts) *env {
 	t.Helper()
-	chainApp, ovApp := apptest.Chain(t), apptest.Overlay(t)
+	app := o.app
+	if app == nil {
+		app = apptest.Overlay
+	}
+	chainApp, ovApp := apptest.Chain(t), app(t)
 	imgs := o.images
 	if imgs == "" {
 		imgs = t.TempDir()
