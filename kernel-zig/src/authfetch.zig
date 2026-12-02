@@ -5,7 +5,6 @@ const cbor = @import("cbor");
 const Value = cbor.Value;
 
 pub const AUTH_PROTOCOL = "auth message signature";
-pub const NONCE_PROTOCOL = "server hmac";
 pub const WELL_KNOWN = "/.well-known/auth";
 pub const VERSION = "0.1";
 

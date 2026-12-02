@@ -285,7 +285,7 @@ const TestWallet = struct {
             if (t.fail_sig) return a.dupe(u8, &([_]u8{ 1, 7 } ++ "no key!".* ++ [_]u8{0}));
             return a.dupe(u8, &([_]u8{0} ++ SIG));
         }
-        if (frame[0] == 14 or frame[0] == 16) return a.dupe(u8, &.{0}); // door.verify's frames (the round trip)
+        if (frame[0] == 16) return a.dupe(u8, &.{0}); // door.verify's frame (the round trip)
         return error.Unexpected;
     }
 };
@@ -392,8 +392,8 @@ test "auth (WP-Z1): request — the record's brc104 signature from the headers, 
     defer arena.deinit();
     const a = arena.allocator();
     var tw = TestWallet{ .frames = .init(a) };
-    // A yourNonce of the shape door.zig's nonce gate takes today (16 bytes ‖ 32; WP-K7 removes the gate).
-    const your = try b64(a, &([_]u8{0x42} ** 48));
+    // Any yourNonce text (WP-K7: the session is the host's; the door checks the signature only).
+    const your = "server-nonce";
     const out = try call(a, tw.wallet(), try frameOf(a, "request", try map(a, .{.{ "headers", try authHeaders(a, your) }})));
     const ok = out.ok;
     try testing.expectEqualStrings(your, Value.str(ok.get("session")).?);

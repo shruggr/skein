@@ -50,14 +50,15 @@ pub fn verify(a: std.mem.Allocator, w: ?Signer, identity: []const u8, rec: Value
     return refused(401, "ERR_AUTH_SCHEME", try std.fmt.allocPrint(a, "signature scheme {s}: want brc104 or signed", .{scheme}));
 }
 
-/// `brc104` (SPEC 2, review points 3, 33): the host answered the one BRC-103 handshake with the
-/// standard @bsv/sdk self-checking nonce (createNonce: 16 random bytes ‖ HMAC [2, "server hmac"],
-/// key ID their UTF-8 reading, counterparty self, base64) and gathered the request's x-bsv-auth-*
-/// headers into the signature: {identityKey: bytes(33), nonce, yourNonce, requestId (base64 of 32
-/// bytes), signature: bytes, version}. Checked here through the signer, nothing stored: `yourNonce`
-/// verifies as this instance's (verifyNonce: verifyHmac), and the signature verifies for
+/// `brc104` (SPEC 2, review points 3, 33): the host answered the BRC-103 handshake and keeps the
+/// sessions (WP-H9, gohost/front and gohost/auth): it passes a request in only when its `yourNonce`
+/// names a live session of this instance for this `identityKey` and its `nonce` was not used on that
+/// session before. It gathered the request's x-bsv-auth-* headers into the signature:
+/// {identityKey: bytes(33), nonce, yourNonce, requestId (base64 of 32 bytes), signature: bytes,
+/// version}. Checked here through the signer, nothing stored: the signature verifies for
 /// `identityKey` under [2, "auth message signature"], key "<nonce> <yourNonce>", over BRC-104's
-/// request serialization of the payload. No session table, no expiry (this cut).
+/// request serialization of the payload. Any non-empty `yourNonce` text is taken (WP-K7): the session
+/// is the host's, who sent it and what was signed is the kernel's.
 fn brc104(a: std.mem.Allocator, w: ?Signer, sig: Value, payload: Value) !Verified {
     const MALFORMED = "ERR_AUTH_MALFORMED";
     const peer = Value.bytesOf(sig.get("identityKey")) orelse return refused(400, MALFORMED, "brc104: identityKey: want 33 bytes");
@@ -71,13 +72,6 @@ fn brc104(a: std.mem.Allocator, w: ?Signer, sig: Value, payload: Value) !Verifie
     const rid = try a.alloc(u8, b64.calcSizeForSlice(rid_text) catch return refused(400, MALFORMED, "brc104: requestId is not base64"));
     b64.decode(rid, rid_text) catch return refused(400, MALFORMED, "brc104: requestId is not base64");
     const sg = w orelse return refused(401, "ERR_AUTH_FAILED", "brc104: this host has no signer to check the request with");
-    // The server nonce: ours, by its HMAC (@bsv/sdk verifyNonce).
-    const nb = try a.alloc(u8, b64.calcSizeForSlice(your) catch return refused(401, "ERR_AUTH_FAILED", "brc104: yourNonce is not this instance's"));
-    b64.decode(nb, your) catch return refused(401, "ERR_AUTH_FAILED", "brc104: yourNonce is not this instance's");
-    if (nb.len != 48) return refused(401, "ERR_AUTH_FAILED", "brc104: yourNonce is not this instance's");
-    const key_id = try cbor.utf8Fix(a, nb[0..16]);
-    const hm = sg.call(sg.ctx, a, try signer.verifyHmacFrame(a, authfetch.NONCE_PROTOCOL, key_id, .self, nb[0..16], nb[16..48])) catch return refused(401, "ERR_AUTH_FAILED", "brc104: yourNonce is not this instance's (expired or unknown: shake hands again)");
-    if (hm.len == 0 or hm[0] != 0) return refused(401, "ERR_AUTH_FAILED", "brc104: yourNonce is not this instance's (expired or unknown: shake hands again)");
     // The request's signature, the client's.
     const body = Value.bytesOf(payload.get("body")) orelse "";
     const bytes = try authfetch.requestPayload(a, rid, Value.str(payload.get("method")).?, Value.str(payload.get("path")).?, Value.str(payload.get("query")).?, try authfetch.headerList(a, payload.get("headers")), body);

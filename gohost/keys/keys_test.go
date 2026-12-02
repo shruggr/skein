@@ -142,8 +142,6 @@ func TestSevenCallsThroughTheWire(t *testing.T) {
 // the door's BRC-104 checks (kernel-zig/src/door.zig brc104) answered by the instance's wallet.
 const (
 	kernelCreateSignature     = "0f00021661757468206d657373616765207369676e6174757265056e31206e32031b8e29200689205b534f6199b73b2dc35d45d9623f8b8b188ff17ab37196e63000ff01137468652072657175657374207061796c6f616400"
-	kernelVerifyHmacGood      = "0e00020b73657276657220686d6163106162636465666768696a6b6c6d6e6f700b00ffad44bfb3bb3f1ea293e9c24d78acaadef8a97eb93d202cd51e6663184540f633106162636465666768696a6b6c6d6e6f7000"
-	kernelVerifyHmacBad       = "0e00020b73657276657220686d6163106162636465666768696a6b6c6d6e6f700b00ffac44bfb3bb3f1ea293e9c24d78acaadef8a97eb93d202cd51e6663184540f633106162636465666768696a6b6c6d6e6f7000"
 	kernelVerifySignatureGood = "1000021661757468206d657373616765207369676e6174757265056e31206e3202466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f2700ffff473045022100a120193200f1cda8ca180d7968692ceb53c05eafd8aeaa3c7de637ec50fc7fd902207403089ae6d6ec22dcd95198d527611bcb98c5afab0f9087604010ff27bc7abb01137468652072657175657374207061796c6f616400"
 	kernelVerifySignatureBad  = "1000021661757468206d657373616765207369676e6174757265056e31206e3202466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f2700ffff473045022100a120193200f1cda8ca180d7968692ceb53c05eafd8aeaa3c7de637ec50fc7fd902207403089ae6d6ec22dcd95198d527611bcb98c5afab0f9087604010ff27bc7abb01137468652072657175657374207061796c6f614400"
 )
@@ -163,10 +161,6 @@ func TestKernelFrames(t *testing.T) {
 	if !strings.Contains(kernelVerifySignatureGood, hex.EncodeToString(s[1:])) {
 		t.Fatalf("the signature is not the one the frames were made with: %x", s[1:])
 	}
-	if a := inst.Answer(ctx, "ov", unhex(t, kernelVerifyHmacGood)); !bytes.Equal(a, []byte{0}) {
-		t.Fatalf("verifyHmac good: %x", a)
-	}
-	wantRefused(t, "verifyHmac bad", inst.Answer(ctx, "ov", unhex(t, kernelVerifyHmacBad)))
 	if a := inst.Answer(ctx, "ov", unhex(t, kernelVerifySignatureGood)); !bytes.Equal(a, []byte{0}) {
 		t.Fatalf("verifySignature good: %x", a)
 	}
