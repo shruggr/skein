@@ -92,9 +92,90 @@ pub fn headerOf(hs: []const Header, name: []const u8) ?[]const u8 {
     return null;
 }
 
+// ---------------------------------------------------------------- the reply's framing (BRC-104 §6.9)
 
+/// Whether a reply signs this header: x-bsv-* but x-bsv-auth*, and authorization — not
+/// content-type (BRC-104 §6.3; @bsv/sdk SimplifiedFetchTransport's reply rule); the name compared
+/// lower-cased.
+pub fn isSignedResponseHeader(name: []const u8) bool {
+    if (std.ascii.startsWithIgnoreCase(name, "x-bsv-auth")) return false;
+    return std.ascii.startsWithIgnoreCase(name, "x-bsv-") or std.ascii.eqlIgnoreCase(name, "authorization");
+}
 
+/// The payload a reply signs: requestId (32 bytes), the status (varint), the signed headers
+/// (isSignedResponseHeader; lower-cased, sorted by bytes), the body (-1 when empty). Two signed names
+/// alike once lower-cased: error.DuplicateHeader.
+pub fn responsePayload(a: std.mem.Allocator, request_id: []const u8, status: u64, headers: []const Header, body: []const u8) ![]u8 {
+    var signed = std.array_list.Managed(Header).init(a);
+    for (headers) |h| {
+        if (!isSignedResponseHeader(h.name)) continue;
+        const k = try std.ascii.allocLowerString(a, h.name);
+        for (signed.items) |x| if (std.mem.eql(u8, x.name, k)) return error.DuplicateHeader;
+        try signed.append(.{ .name = k, .value = h.value });
+    }
+    std.mem.sort(Header, signed.items, {}, lessHeader);
+    var w = std.array_list.Managed(u8).init(a);
+    try w.appendSlice(request_id);
+    try varint(&w, status);
+    try varint(&w, signed.items.len);
+    for (signed.items) |h| {
+        try varint(&w, h.name.len);
+        try w.appendSlice(h.name);
+        try varint(&w, h.value.len);
+        try w.appendSlice(h.value);
+    }
+    try writeField(&w, body);
+    return w.toOwnedSlice();
+}
 
+// ---------------------------------------------------------------- a signed request's x-bsv-auth-* headers
+
+/// A request's x-bsv-auth-* headers gathered: the record's brc104 `signature` (log.zig; door.zig
+/// reads these names) and what the host's session gate needs, or why they are malformed.
+pub const Gathered = union(enum) {
+    ok: struct { signature: Value, identity: []const u8, nonce: []const u8, your_nonce: []const u8 },
+    bad: []const u8,
+};
+
+/// The record's `signature` from a request's x-bsv-auth-* headers (BRC-104 §6.2; names compared
+/// lower-cased): {scheme: "brc104", version, identityKey: bytes(33), nonce, yourNonce, requestId
+/// (text, base64 of 32 bytes), signature: bytes}. Checked here: all six present, version "0.1", the
+/// identity key 33 bytes of hex and a compressed key, the signature non-empty hex, the request ID
+/// canonical base64 of 32 bytes, both nonces non-empty. Nothing is verified here: the signature is
+/// the kernel's to check (door.zig brc104).
+pub fn brc104Signature(a: std.mem.Allocator, headers: []const Header) !Gathered {
+    const version = headerOf(headers, "x-bsv-auth-version");
+    const key_hex = headerOf(headers, "x-bsv-auth-identity-key");
+    const nonce = headerOf(headers, "x-bsv-auth-nonce");
+    const your = headerOf(headers, "x-bsv-auth-your-nonce");
+    const rid = headerOf(headers, "x-bsv-auth-request-id");
+    const sig_hex = headerOf(headers, "x-bsv-auth-signature");
+    if (version == null or key_hex == null or nonce == null or your == null or rid == null or sig_hex == null)
+        return .{ .bad = "a BRC-104 request names x-bsv-auth-version, -identity-key, -nonce, -your-nonce, -request-id and -signature" };
+    if (!std.mem.eql(u8, version.?, VERSION)) return .{ .bad = "x-bsv-auth-version: this host speaks 0.1" };
+    if (key_hex.?.len != 66) return .{ .bad = "x-bsv-auth-identity-key: not an identity key (33 bytes, hex)" };
+    const key = try a.alloc(u8, 33);
+    _ = std.fmt.hexToBytes(key, key_hex.?) catch return .{ .bad = "x-bsv-auth-identity-key: not an identity key (33 bytes, hex)" };
+    if (key[0] != 2 and key[0] != 3) return .{ .bad = "x-bsv-auth-identity-key: not an identity key (33 bytes, hex)" };
+    if (sig_hex.?.len == 0 or sig_hex.?.len % 2 != 0) return .{ .bad = "x-bsv-auth-signature: not hex" };
+    const sig = try a.alloc(u8, sig_hex.?.len / 2);
+    _ = std.fmt.hexToBytes(sig, sig_hex.?) catch return .{ .bad = "x-bsv-auth-signature: not hex" };
+    const b64 = std.base64.standard.Decoder;
+    const rid_len = b64.calcSizeForSlice(rid.?) catch return .{ .bad = "x-bsv-auth-request-id: not 32 bytes (base64)" };
+    if (rid_len != 32) return .{ .bad = "x-bsv-auth-request-id: not 32 bytes (base64)" };
+    var rid_bytes: [32]u8 = undefined;
+    b64.decode(&rid_bytes, rid.?) catch return .{ .bad = "x-bsv-auth-request-id: not 32 bytes (base64)" };
+    if (nonce.?.len == 0 or your.?.len == 0) return .{ .bad = "x-bsv-auth-nonce and -your-nonce: not empty" };
+    var m = cbor.MapBuilder.init(a);
+    try m.put("scheme", cbor.string("brc104"));
+    try m.put("version", cbor.string(version.?));
+    try m.put("identityKey", .{ .bytes = key });
+    try m.put("nonce", cbor.string(nonce.?));
+    try m.put("yourNonce", cbor.string(your.?));
+    try m.put("requestId", cbor.string(rid.?));
+    try m.put("signature", .{ .bytes = sig });
+    return .{ .ok = .{ .signature = m.value(), .identity = key, .nonce = nonce.?, .your_nonce = your.? } };
+}
 
 /// A header map ({name: text}) as a list.
 pub fn headerList(a: std.mem.Allocator, v: ?Value) ![]Header {
@@ -159,4 +240,47 @@ test "authfetch (WP-K10): the payload a request signs is the same over its heade
     for (all) |h| if (isSignedHeader(h.name)) try kept.append(.{ .name = try std.ascii.allocLowerString(a, h.name), .value = h.value });
     try std.testing.expectEqual(@as(usize, 3), kept.items.len);
     try std.testing.expectEqualSlices(u8, try requestPayload(a, &rid, "POST", "/x", "?q", &all, "b"), try requestPayload(a, &rid, "POST", "/x", "?q", kept.items, "b"));
+}
+
+test "authfetch (WP-Z1): the reply's signed headers — x-bsv-* but x-bsv-auth*, authorization; not content-type" {
+    for ([_][]const u8{ "x-bsv-topic", "X-BSV-Foo", "authorization", "Authorization" }) |n| try std.testing.expect(isSignedResponseHeader(n));
+    for ([_][]const u8{ "content-type", "x-bsv-auth-nonce", "x-bsv-authz", "x-bsvfoo", "date", "content-length", "x-bsv" }) |n| try std.testing.expect(!isSignedResponseHeader(n));
+}
+
+test "authfetch (WP-Z1): the payload a reply signs — requestId, status, the signed headers lower-cased and sorted, the body (-1 when empty)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rid = [_]u8{7} ** 32;
+    const hs = [_]Header{
+        .{ .name = "X-Bsv-B", .value = "2" },
+        .{ .name = "content-type", .value = "application/cbor" },
+        .{ .name = "x-bsv-a", .value = "1" },
+        .{ .name = "x-bsv-auth-signature", .value = "skipped" },
+        .{ .name = "Authorization", .value = "t" },
+    };
+    const p = try responsePayload(a, &rid, 404, &hs, "");
+    const want = rid ++ [_]u8{ 0xfd, 0x94, 0x01, 3, 13 } ++ "authorization".* ++ [_]u8{1} ++ "t".* ++ [_]u8{7} ++ "x-bsv-a".* ++ [_]u8{1} ++ "1".* ++ [_]u8{7} ++ "x-bsv-b".* ++ [_]u8{1} ++ "2".* ++ [_]u8{0xff} ** 9;
+    try std.testing.expectEqualSlices(u8, &want, p);
+    try std.testing.expectError(error.DuplicateHeader, responsePayload(a, &rid, 200, &.{ .{ .name = "x-bsv-a", .value = "1" }, .{ .name = "X-BSV-A", .value = "2" } }, ""));
+}
+
+test "authfetch (WP-Z1): a request's x-bsv-auth-* headers gathered into the record's brc104 signature" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hs = [_]Header{
+        .{ .name = "X-Bsv-Auth-Version", .value = "0.1" },
+        .{ .name = "x-bsv-auth-identity-key", .value = "03" ++ "ab" ** 32 },
+        .{ .name = "x-bsv-auth-nonce", .value = "n" },
+        .{ .name = "x-bsv-auth-your-nonce", .value = "y" },
+        .{ .name = "x-bsv-auth-request-id", .value = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=" },
+        .{ .name = "x-bsv-auth-signature", .value = "30ff" },
+    };
+    const g = (try brc104Signature(a, &hs)).ok;
+    try std.testing.expectEqualSlices(u8, &([_]u8{3} ++ [_]u8{0xab} ** 32), g.identity);
+    try std.testing.expectEqualStrings("n", g.nonce);
+    try std.testing.expectEqualStrings("y", g.your_nonce);
+    try std.testing.expectEqualSlices(u8, &.{ 0x30, 0xff }, Value.bytesOf(g.signature.get("signature")).?);
+    try std.testing.expect((try brc104Signature(a, hs[0..5])) == .bad);
 }

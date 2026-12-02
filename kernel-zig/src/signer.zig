@@ -87,6 +87,35 @@ pub fn createSignatureFrame(a: std.mem.Allocator, protocol: []const u8, key_id: 
     return f.toOwnedSlice();
 }
 
+/// getPublicKey (call 8) for the identity key: the call, an empty originator, identityKey true,
+/// privileged false, no privileged reason, seekPermission false. The answer frame is 0 ‖ the
+/// 33-byte key.
+pub fn identityKeyFrame() []const u8 {
+    return &.{ 8, 0, 1, 0, 0xff, 0 };
+}
+
+/// A getPublicKey answer's 33-byte key, or null for a wallet error or another shape.
+pub fn publicKeyOf(frame: []const u8) ?[]const u8 {
+    if (frame.len != 34 or frame[0] != 0 or (frame[1] != 2 and frame[1] != 3)) return null;
+    return frame[1..];
+}
+
+/// A wallet error frame's message (code ≠ 0 ‖ varint length ‖ text ‖ …), or null when the frame
+/// is not an error.
+pub fn errorOf(frame: []const u8) ?[]const u8 {
+    if (frame.len == 0) return "an empty answer";
+    if (frame[0] == 0) return null;
+    if (frame.len < 2) return "an error with no message";
+    var n: u64 = frame[1];
+    var at: usize = 2;
+    if (frame[1] == 0xfd and frame.len >= 4) {
+        n = std.mem.readInt(u16, frame[2..4], .little);
+        at = 4;
+    } else if (frame[1] >= 0xfd) return "an error with no message";
+    if (at + n > frame.len) return frame[at..];
+    return frame[at .. at + @as(usize, @intCast(n))];
+}
+
 /// A createSignature answer's DER signature, or null for a wallet error.
 pub fn signatureOf(frame: []const u8) ?[]const u8 {
     if (frame.len < 9 or frame[0] != 0 or frame[1] != 0x30) return null;

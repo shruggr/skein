@@ -27,6 +27,7 @@ test {
     _ = @import("runtime_test.zig");
     _ = @import("session.zig");
     _ = @import("authfetch.zig");
+    _ = @import("auth.zig");
     _ = @import("grants.zig");
     _ = @import("rocksdb_store.zig");
     _ = @import("store_iface_test.zig");

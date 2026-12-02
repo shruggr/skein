@@ -27,6 +27,9 @@
 // a preferred mode is set and --release is not given); `--release` is
 // ReleaseSafe. Everything that runs the wasm kernel runs the release build.
 //
+// `zig build auth --release` → zig-out/auth/skein-auth.wasm: WP-Z1, skein's first library module
+// (BRC-103/104; src/auth_module.zig), a wasm a host loads beside the kernel (gohost/authwasm).
+//
 // `zig build web-poison --release` → zig-out/web-poison/skein-kernel.wasm: a
 // test build whose program-memory mirror is overwritten on every host call
 // (engine_v8.zig, `mirror_poison`), for kernel-zig/web/kernel.test.js. It is
@@ -49,6 +52,9 @@ pub fn build(b: *std.Build) void {
     sdkImports(b, web_poison.artifact.root_module, web_target, optimize);
     chainImport(b, web_poison.artifact.root_module, web_target, optimize);
     b.step("web-poison", "the browser build for tests, its program-memory mirror overwritten on every host call: zig-out/web-poison/skein-kernel.wasm").dependOn(&web_poison.step);
+    const auth = authModule(b, web_target, optimize);
+    sdkImports(b, auth.artifact.root_module, web_target, optimize);
+    b.step("auth", "the BRC-103/104 library module (WP-Z1): zig-out/auth/skein-auth.wasm").dependOn(&auth.step);
     if (target.result.cpu.arch.isWasm()) {
         b.getInstallStep().dependOn(&web.step);
         return;
@@ -115,6 +121,23 @@ fn webKernel(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     // The kernel's own stack (its shadow stack in linear memory): deep enough for the scheduler's recursion.
     exe.stack_size = 8 << 20;
     return b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = dir } } });
+}
+
+/// WP-Z1: skein's first library module, BRC-103's handshake answer and BRC-104's request gathering
+/// and reply signing (src/auth_module.zig, over the kernel's own authfetch.zig and signer.zig) →
+/// zig-out/auth/skein-auth.wasm. `zig build auth --release`, as the kernel: a plain build is Debug.
+fn authModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.InstallArtifact {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/auth_module.zig"),
+        .target = target,
+        .optimize = optimize,
+        .single_threaded = true,
+        .strip = true,
+    });
+    const exe = b.addExecutable(.{ .name = "skein-auth", .root_module = mod, .use_llvm = true, .use_lld = true });
+    exe.entry = .disabled;
+    exe.rdynamic = true;
+    return b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "auth" } } });
 }
 
 /// The SDK's codecs, as the modules the kernel imports by name.
