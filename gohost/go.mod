@@ -53,7 +53,7 @@ require (
 )
 
 require (
-	github.com/bsv-blockchain/go-sdk v1.7.9
+	github.com/bsv-blockchain/go-sdk v1.7.10
 	github.com/bytecodealliance/wasmtime-go/v51 v51.0.0
 	github.com/cockroachdb/pebble/v2 v2.1.7
 	github.com/fxamacker/cbor/v2 v2.9.6

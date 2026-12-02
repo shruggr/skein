@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -77,14 +78,40 @@ func (s *signedHost) restart(t *testing.T) {
 	s.p = runHost(t, s.bin, "-home", s.home, "-listen", "127.0.0.1:"+s.port)
 }
 
-// goClient: go-sdk's own client, dialing the binary whatever the host name says.
-func goClient(addr string) *authhttp.AuthFetch {
+// goClient: go-sdk's own client, dialing the binary whatever the host name says; seen counts its
+// handshakes and the 401s it was answered.
+func goClient(addr string) (*authhttp.AuthFetch, *seen) {
 	k, _ := ec.NewPrivateKey()
 	w, _ := wallet.NewCompletedProtoWallet(k)
-	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+	tr := &seen{base: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-	}}
-	return authhttp.New(w, authhttp.WithHttpClientTransport(tr), authhttp.WithoutLogging())
+	}}}
+	return authhttp.New(w, authhttp.WithHttpClientTransport(tr), authhttp.WithoutLogging()), tr
+}
+
+type seen struct {
+	base                 http.RoundTripper
+	mu                   sync.Mutex
+	handshakes, unauthed int
+}
+
+func (s *seen) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := s.base.RoundTrip(r)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.URL.Path == "/.well-known/auth" {
+		s.handshakes++
+	}
+	if err == nil && resp.StatusCode == http.StatusUnauthorized {
+		s.unauthed++
+	}
+	return resp, err
+}
+
+func (s *seen) counts() (int, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.handshakes, s.unauthed
 }
 
 func goFetch(t *testing.T, af *authhttp.AuthFetch, method, url string, o *authhttp.SimplifiedFetchRequestOptions) (int, string, error) {
@@ -101,11 +128,11 @@ func goFetch(t *testing.T, af *authhttp.AuthFetch, method, url string, o *authht
 
 // THE BINARY, go-sdk's own client at ov's own host name: a signed GET and a signed JSON POST (kept
 // away from go-sdk's framing cases: no escaped path, no empty JSON body), their signed replies
-// verified by the client; after a restart the old client's Fetch fails (go-sdk does not shake hands
-// again on the host's 401) and a new client is served.
+// verified by the client; after a restart the client meets the host's 401, shakes hands again once by
+// itself (go-sdk v1.7.10) and is answered 200.
 func TestBinaryGoClient(t *testing.T) {
 	s := startSigned(t)
-	af := goClient(s.p.addr)
+	af, sn := goClient(s.p.addr)
 	st, body, err := goFetch(t, af, "GET", s.origin+"/overlay/listTopicManagers", &authhttp.SimplifiedFetchRequestOptions{})
 	if err != nil || st != 200 || !strings.Contains(body, "tm_demo") {
 		t.Fatalf("GET: %d %s %v", st, body, err)
@@ -117,13 +144,16 @@ func TestBinaryGoClient(t *testing.T) {
 	}
 	t.Logf("signed lookup: %d %s", st, body)
 	s.restart(t)
-	if _, _, err := goFetch(t, af, "GET", s.origin+"/overlay/listTopicManagers", &authhttp.SimplifiedFetchRequestOptions{}); err == nil {
-		t.Fatal("go-sdk's client took the restarted host's 401")
-	} else {
-		t.Logf("go-sdk's client after the restart: %v", err)
+	// go-sdk v1.7.10 ("[Auth] Re-handshake once when the server drops the session (#449)"): the
+	// restarted host's unsigned 401 ERR_SESSION is the client's ErrServerLostSession; it shakes hands
+	// again once by itself and is answered 200, as the TypeScript client is.
+	h0, u0 := sn.counts()
+	st, body, err = goFetch(t, af, "GET", s.origin+"/overlay/listTopicManagers", &authhttp.SimplifiedFetchRequestOptions{})
+	if err != nil || st != 200 || !strings.Contains(body, "tm_demo") {
+		t.Fatalf("go-sdk's client after the restart: %d %s %v", st, body, err)
 	}
-	if st, _, err := goFetch(t, goClient(s.p.addr), "GET", s.origin+"/overlay/listTopicManagers", &authhttp.SimplifiedFetchRequestOptions{}); err != nil || st != 200 {
-		t.Fatalf("a new client: %d %v", st, err)
+	if h, u := sn.counts(); h-h0 != 1 || u-u0 != 1 {
+		t.Fatalf("go-sdk's client after the restart: %d handshakes, %d 401s (want 1, 1)", h-h0, u-u0)
 	}
 }
 

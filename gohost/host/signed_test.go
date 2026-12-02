@@ -269,14 +269,28 @@ func TestSigned(t *testing.T) {
 			t.Fatal("a copy wrote")
 		}
 
-		// go-sdk's client on a session the host forgot: the host's plain 401 ends its Fetch with an
-		// error; the client does not shake hands again by itself (authhttp.go retries only on its own
-		// "Session not found for nonce").
+		// go-sdk's client on a session the host forgot (v1.7.10, "[Auth] Re-handshake once when the server
+		// drops the session (#449)"): the host's unsigned 401 ERR_SESSION is its ErrServerLostSession
+		// (G/auth/transports/simplified_http_transport.go generalResponseIndicatesLostSession: status
+		// 401); it drops that session, shakes hands again ONCE and sends the request again: 200.
+		count := func(path string) int {
+			c.cap.mu.Lock()
+			defer c.cap.mu.Unlock()
+			n := 0
+			for _, x := range c.cap.got {
+				if strings.HasSuffix(strings.SplitN(x.url, "?", 2)[0], path) {
+					n++
+				}
+			}
+			return n
+		}
+		hs0, rd0 := count("/.well-known/auth"), count("/read")
 		v.h.Sessions().Clear()
-		if _, err := c.af.Fetch(context.Background(), v.at("appa", "/read"), &authhttp.SimplifiedFetchRequestOptions{Method: "GET"}); err == nil {
-			t.Fatal("go-sdk's client took a forgotten session's 401")
-		} else {
-			t.Logf("go-sdk's client on a forgotten session: %v", err)
+		if r := c.fetch(t, "GET", v.at("appa", "/read"), "", nil); r.status != 200 {
+			t.Fatalf("go-sdk's client on a forgotten session: %s", r)
+		}
+		if hs, rd := count("/.well-known/auth")-hs0, count("/read")-rd0; hs != 1 || rd != 2 {
+			t.Fatalf("go-sdk's client on a forgotten session: %d handshakes, %d sends of the read (want 1, 2)", hs, rd)
 		}
 		// A new client shakes hands and is served.
 		if r := v.client().fetch(t, "GET", v.at("appa", "/read"), "", nil); r.status != 200 {
