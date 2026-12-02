@@ -311,13 +311,7 @@ func (h *Host) start(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("host: listening on %s: %w", c.Listen, err)
 		}
-		rt := c.RequestTimeout
-		if rt <= 0 {
-			rt = front.DefaultRequestTimeout
-		}
-		h.web = &http.Server{Handler: h.fr, ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: rt,
-			WriteTimeout: rt + 10*time.Second, IdleTimeout: idleTimeout, MaxHeaderBytes: maxHeaderBytes,
-			ErrorLog: slog.NewLogLogger(h.log.Handler(), slog.LevelWarn)}
+		h.web = h.Server(h.fr)
 		h.addr = l.Addr()
 		go h.web.Serve(l)
 		h.log.Info("listening", "addr", h.addr.String(), "home", c.Home, "node", c.Node, "engine", h.eng.Name())
@@ -505,6 +499,22 @@ func (h *Host) close() error {
 
 // Addr: the HTTP listener's address (nil when Config.Listen was "").
 func (h *Host) Addr() net.Addr { return h.addr }
+
+// Server: an http.Server for handler with exactly the limits the host gives its own (H1):
+// ReadHeaderTimeout, ReadTimeout = the configured request timeout, WriteTimeout = that + 10 s,
+// IdleTimeout, MaxHeaderBytes, and the ErrorLog on the host's logger. Not listening, not started.
+// For a product started with Listen "" that serves the front (Front()) beside its own handlers on one
+// listener: the product owns listening, serving and shutting it down, and stops it before Stop.
+// The host's own listener is built by this same function.
+func (h *Host) Server(handler http.Handler) *http.Server {
+	rt := h.c.RequestTimeout
+	if rt <= 0 {
+		rt = front.DefaultRequestTimeout
+	}
+	return &http.Server{Handler: handler, ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: rt,
+		WriteTimeout: rt + 10*time.Second, IdleTimeout: idleTimeout, MaxHeaderBytes: maxHeaderBytes,
+		ErrorLog: slog.NewLogLogger(h.log.Handler(), slog.LevelWarn)}
+}
 
 // Front: the HTTP handler (for httptest).
 func (h *Host) Front() *front.Front { return h.fr }
