@@ -277,14 +277,25 @@ func TestChildWhileParentPending(t *testing.T) {
 		c := e.child(p)
 		ho := e.hold("ov1")
 		nO := e.tipN("ov1")
+		b0 := e.rec.count()
 		chP := e.async("ov1", e.beef(p))
-		eventually(t, time.Minute, "the parent recorded at the node", func() bool { return e.fact(node, "chain/tx/"+hexID(p)) != nil })
+		// The parent's fact is readable as soon as the node's commit lands; its broadcast is handed over
+		// after that, in the same turn. Both are waited for, so the counts below are taken at rest.
+		eventually(t, time.Minute, "the parent recorded at the node and handed to the broadcaster", func() bool {
+			return e.fact(node, "chain/tx/"+hexID(p)) != nil && e.rec.count() == b0+1
+		})
 		nN, bc := e.tipN(node), e.rec.count()
 		if h := errorOf(t, e.submit("ov1", e.alone(c)), 422, "ERR_NOT_ADMITTED"); h.Description != "Unknown: tm_chain_demo: MissingParents: "+hexID(p) {
 			t.Fatalf("the child alone while its parent's callback is pending: %q", h.Description)
 		}
-		if e.fact(node, "chain/tx/"+hexID(c)) != nil || e.tipN(node) != nN || e.rec.count() != bc {
-			t.Fatal("a child refused unknown was recorded at the node")
+		if e.fact(node, "chain/tx/"+hexID(c)) != nil {
+			t.Fatal("a child refused unknown has a fact at the node")
+		}
+		if n := e.tipN(node); n != nN {
+			t.Fatalf("a child refused unknown: the node's tip moved from %d to %d", nN, n)
+		}
+		if n := e.rec.count(); n != bc {
+			t.Fatalf("a child refused unknown: broadcasts went from %d to %d", bc, n)
 		}
 		if r := <-chP; r.status != 202 || !has(r.body, "ov1 has not heard it yet") {
 			t.Fatalf("the parent while the turn is held: %s", r)
