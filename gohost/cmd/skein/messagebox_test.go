@@ -435,6 +435,9 @@ type mbAPIRun struct {
 	Paid, ANotify                    string
 	CSet                             string   `json:"cSet"`
 	BatchIDs                         []string `json:"batchIds"`
+	T1, T2                           string
+	CRegister                        string `json:"cRegister"`
+	Devices                          struct{ B1, B2, F2 int64 }
 }
 
 type mbAPIRelay struct {
@@ -446,6 +449,11 @@ type mbAPIOut struct {
 	C     string
 	Runs  []mbAPIRun
 	Relay *mbAPIRelay
+}
+
+// mbDevice: a device registration fact's name.
+func mbDevice(key, token string) string {
+	return "messagebox/device/" + key + "/" + hex.EncodeToString([]byte(token))
 }
 
 // mbPerm: a permission fact's name (sender "" for the box-wide one).
@@ -564,6 +572,23 @@ func mbAPICheck(t testing.TB, out mbAPIOut, oneSat bool, q func(map[string]any) 
 			t.Fatalf("%s: the batch's client ids %v", r.Install, r.BatchIDs)
 		}
 		facts += 3 + 1
+
+		// Devices: B/t1 registered twice then unregistered (the id carried), B/t2 and F/t2 once each.
+		t1 := q(map[string]any{"name": mbDevice(r.B, r.T1)})
+		if len(t1) != 3 || t1[0].rec["id"] != nil || t1[0].s != r.Devices.B1 || t1[1].rec["id"] != r.Devices.B1 || t1[2].rec["id"] != r.Devices.B1 ||
+			t1[0].rec["active"] != true || t1[1].rec["active"] != true || t1[2].rec["active"] != false ||
+			t1[1].rec["created"] != t1[0].rec["at"] || t1[0].rec["token"] != r.T1 || t1[0].rec["device"] != "phone" || t1[0].rec["platform"] != "ios" {
+			t.Fatalf("%s: B's t1 device facts %v (id %d)", r.Install, t1, r.Devices.B1)
+		}
+		b2 := q(map[string]any{"name": mbDevice(r.B, r.T2)})
+		f2 := q(map[string]any{"name": mbDevice(r.F, r.T2)})
+		if len(b2) != 1 || b2[0].s != r.Devices.B2 || len(f2) != 1 || f2[0].s != r.Devices.F2 || b2[0].rec["device"] != nil {
+			t.Fatalf("%s: the t2 device facts B %v F %v", r.Install, b2, f2)
+		}
+		if n := len(q(map[string]any{"prefix": "messagebox/device/" + out.C + "/"})); n != 0 || !strings.Contains(r.CRegister, "HTTP 403") {
+			t.Fatalf("%s: C's device facts %d, its register %q", r.Install, n, r.CRegister)
+		}
+		facts += 5
 	}
 	if oneSat {
 		r := out.Relay

@@ -21,6 +21,9 @@
 //    batch — A sends one message to B and F (both get it); F blocks the box; the multi-quote names F
 //    blocked; A's batch to B and F reaches B only (F listed blocked by the client); to F alone none is
 //    sent; a batch naming C (not hosted) is refused whole.
+//    devices — B registers t1 (twice: the same id) and t2; the list, newest first, masked; a page;
+//    t1 unregistered (a signed AuthFetch request: no stock client has the call), twice; F registers t2
+//    too (its own id); C (not hosted) may neither register nor unregister, but may list (none).
 // 3. With a 1sat-sdk checkout, its relay.ts in place: D sends 3 to E, E lists them in one page (the
 //    paging keys of the answer ignored), acknowledges them, lists none.
 // Prints one JSON line for the Go test to check the instance's event index against. Any expectation
@@ -226,6 +229,50 @@ for (const [n, inst] of installs.entries()) {
     run.batchIds = first.sent.map((x) => x.messageId)
     const bNews = await B.listMessages({ messageBox: box, host: base })
     expect(same(bNews.map((m) => m.body), ['hello all', 'hello again']), `B's news at the end: ${JSON.stringify(bNews)}`)
+  }
+
+  // Device registrations (stored and listed; no push): one per identity and token.
+  {
+    const F = client(p.f)
+    const C = client(c)
+    run.t1 = `fcm-${n}-one:${'a'.repeat(40)}`
+    run.t2 = `fcm-${n}-two:${'b'.repeat(40)}`
+    const r1 = await B.registerDevice({ fcmToken: run.t1, deviceId: 'phone', platform: 'ios' }, base)
+    expect(r1.status === 'success' && Number.isSafeInteger(r1.deviceId) && r1.deviceId > 0, `register t1: ${JSON.stringify(r1)}`)
+    const again = await B.registerDevice({ fcmToken: run.t1, deviceId: 'phone', platform: 'ios' }, base)
+    expect(again.deviceId === r1.deviceId, `register t1 again: ${JSON.stringify(again)} (first ${r1.deviceId})`)
+    const r2 = await B.registerDevice({ fcmToken: run.t2, platform: 'android' }, base)
+    expect(r2.deviceId !== r1.deviceId, `register t2: ${JSON.stringify(r2)}`)
+    const ds = await B.listRegisteredDevices(base)
+    expect(ds.length === 2 && ds[0].id === r2.deviceId && ds[1].id === r1.deviceId, `B's devices: ${JSON.stringify(ds)}`)
+    expect(ds[0].fcmToken === `...${run.t2.slice(-10)}` && ds[0].deviceId === null && ds[0].platform === 'android' && ds[0].active === true, `B's newest device: ${JSON.stringify(ds[0])}`)
+    expect(ds[1].deviceId === 'phone' && ds[1].platform === 'ios', `B's first device: ${JSON.stringify(ds[1])}`)
+    const one = await B.listRegisteredDevices(base, { limit: 1, offset: 1 })
+    expect(one.length === 1 && one[0].id === r1.deviceId, `B's devices, limit 1 offset 1: ${JSON.stringify(one)}`)
+    // unregisterDevice: no stock client has a call for it; a signed request as the client signs its own.
+    const unregister = async (k, token) => {
+      const af = new csdk.AuthFetch(new csdk.ProtoWallet(csdk.PrivateKey.fromHex(k.toHex())))
+      const res = await af.fetch(`${base}/unregisterDevice`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fcmToken: token }) })
+      return { status: res.status, body: await res.json() }
+    }
+    const u1 = await unregister(p.b, run.t1)
+    expect(u1.status === 200 && u1.body.status === 'success' && u1.body.message === 'Device unregistered from push notifications', `unregister t1: ${JSON.stringify(u1)}`)
+    const u2 = await unregister(p.b, run.t1)
+    expect(u2.status === 200 && u2.body.status === 'success', `unregister t1 again: ${JSON.stringify(u2)}`)
+    const ds2 = await B.listRegisteredDevices(base)
+    expect(ds2.length === 1 && ds2[0].id === r2.deviceId, `B's devices after unregistering t1: ${JSON.stringify(ds2)}`)
+    // Another identity on the same token: its own registration (B's untouched).
+    const rf = await F.registerDevice({ fcmToken: run.t2, platform: 'android' }, base)
+    expect(rf.deviceId !== r2.deviceId, `F on t2: ${JSON.stringify(rf)}`)
+    expect((await F.listRegisteredDevices(base)).length === 1 && (await B.listRegisteredDevices(base)).length === 1, 'F and B each one device')
+    // A key with no mailbox here has nothing to register.
+    run.cRegister = await refused(C.registerDevice({ fcmToken: 'c-token' }, base), "C's register")
+    expect(run.cRegister.includes('HTTP 403'), `C's register: ${run.cRegister}`)
+    const uc = await unregister(c, 'c-token')
+    expect(uc.status === 403 && uc.body.code === 'ERR_ACCOUNT_REQUIRED', `C's unregister: ${JSON.stringify(uc)}`)
+    const cl = await C.listRegisteredDevices(base)
+    expect(cl.length === 0, `C's devices (a read, open): ${JSON.stringify(cl)}`)
+    run.devices = { b1: r1.deviceId, b2: r2.deviceId, f2: rf.deviceId }
   }
 
   out.runs.push(run)
