@@ -16,25 +16,41 @@ import (
 const wellKnownAuth = "/.well-known/auth"
 
 // InstanceOf: the instance a request names (WP-H9), and where its route starts in the path — the
-// front's own rule:
+// front's own rule, in order:
 //   - a path that starts `/@<handle>` (handleOf): that handle, base = the prefix's length — the
 //     handshake at `/@<handle>/.well-known/auth` included;
-//   - otherwise the host name (hostHandle): its first label, base 0, the path as sent.
+//   - otherwise, for a path that starts `/`, the host-name table (Options.HostNames, H2): the
+//     handle its exact host name names (compared as HostKey gives it), base 0;
+//   - otherwise the host name's first label (hostHandle), base 0, the path as sent.
 //
-// host: the request's Host (with or without a port); path: the path as the client sent it. A service
-// beside the front (H1: a socket) names the instance with this same function: the Host its client
-// connected with, and the path or namespace it named. An instance at its own origin is the
-// reference's (docs/MESSAGES.md, docs/ARCH.md). Whether the handle is an instance here is NOT tested
-// (its i<handle> record; ServeHTTP tests it).
-func InstanceOf(host, path string) (handle string, base int, ok bool) {
+// host: the request's Host (with or without a port); path: the path as the client sent it. This is
+// the ONE way to name an instance: a service beside the front (a socket, a host service handing a
+// record in through ServeRecord) calls it on the host's Front (host.Host.Front().InstanceOf), so it
+// sees the same table. An instance at its own origin is the reference's (docs/MESSAGES.md,
+// docs/ARCH.md). Whether the handle is an instance here is NOT tested (its i<handle> record:
+// ServeHTTP and ServeRecord test it).
+func (f *Front) InstanceOf(host, path string) (handle string, base int, ok bool) {
 	if h, b, ok := handleOf(path); ok {
 		return h, b, true
 	}
 	if !strings.HasPrefix(path, "/") {
 		return "", 0, false
 	}
+	if h, ok := f.hosts[HostKey(host)]; ok {
+		return h, 0, true
+	}
 	h, ok := hostHandle(host)
 	return h, 0, ok
+}
+
+// HostKey: the form a host name is compared in (H2): the port dropped, `[…]` unwrapped, one trailing
+// dot dropped, lower-cased. `ID.1sat.app.:443` → `id.1sat.app`.
+func HostKey(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	return strings.ToLower(strings.TrimSuffix(host, "."))
 }
 
 // hostHandle: the handle a Host names — the port dropped; an IP literal or a name of one label names
@@ -42,14 +58,11 @@ func InstanceOf(host, path string) (handle string, base int, ok bool) {
 // `-`, not at either end, 1 to 63 characters). No domain setting: `ov.localhost`, `ov.example.com`
 // and `ov.a.b` all name `ov`. A handle that is not a DNS label is reachable by path only.
 func hostHandle(host string) (string, bool) {
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	host = HostKey(host)
 	if host == "" || net.ParseIP(host) != nil {
 		return "", false
 	}
-	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	labels := strings.Split(host, ".")
 	if len(labels) < 2 {
 		return "", false
 	}
@@ -121,11 +134,7 @@ type gated struct {
 // manager): a live session of THIS instance naming the request's identity key, and the request's
 // nonce claimed on it. Every refusal here is unsigned and nothing reaches the kernel: 400 malformed
 // headers, 401 ERR_SESSION, 409 ERR_REPLAYED.
-func (f *Front) gate(ctx context.Context, w http.ResponseWriter, h string, headers map[string]any) (gated, bool) {
-	hs := make(map[string]string, len(headers))
-	for k, v := range headers {
-		hs[k], _ = v.(string)
-	}
+func (f *Front) gate(ctx context.Context, w http.ResponseWriter, h string, hs map[string]string) (gated, bool) {
 	req, err := f.o.Auth.Request(ctx, hs)
 	if err != nil {
 		f.log.Error("front: gathering a signed request's headers", "handle", h, "error", err)

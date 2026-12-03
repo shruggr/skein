@@ -109,6 +109,13 @@ type Config struct {
 	// commit, pool.Notice). Notices raised by the start's Recover reach it before Start returns. Nil:
 	// none.
 	Notices func(handle string, ns []pool.Notice)
+
+	// HostNames (H2): exact host names that name an instance ("id.1sat.app" → "accounts"), the
+	// front's table (front.Options.HostNames): a request at that host name, or a service asking
+	// Front().InstanceOf for it, reaches that instance; a `/@<handle>` path still names its own.
+	// Compared as front.HostKey gives them (case, port and a trailing dot do not matter). A name
+	// may name a handle that is not an instance yet (404 until it is). Nil: none.
+	HostNames map[string]string
 }
 
 // Host: a started host.
@@ -142,6 +149,9 @@ type Host struct {
 func Start(ctx context.Context, c Config) (*Host, error) {
 	if c.Home == "" {
 		return nil, errors.New("host: no home (SKEIN_HOME)")
+	}
+	if err := checkHostNames(c.HostNames); err != nil {
+		return nil, err
 	}
 	if c.Node == "" {
 		c.Node = boot.DefaultNode
@@ -236,7 +246,7 @@ func (h *Host) start(ctx context.Context) error {
 	}
 	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
 	fo := front.Options{Pool: h.p, Store: st, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
-		Auth: h.au, Sessions: h.ses}
+		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames}
 	if !h.nodeLess {
 		if h.svc, err = chain.New(h.p, chain.Config{Node: c.Node, Network: Network, Broadcaster: c.Broadcaster, Log: h.log}); err != nil {
 			return err
@@ -399,6 +409,23 @@ func checkHome(home string, log *slog.Logger) error {
 	}
 	if st, err := os.Stat(home); err == nil && st.Mode().Perm()&0o077 != 0 {
 		log.Warn("host: the home can be read by others than its owner (0700 is expected)", "home", home, "mode", st.Mode().Perm().String())
+	}
+	return nil
+}
+
+// checkHostNames: every host name and handle non-empty, and no two names the same host
+// (front.HostKey).
+func checkHostNames(m map[string]string) error {
+	seen := make(map[string]string, len(m))
+	for name, handle := range m {
+		k := front.HostKey(name)
+		if k == "" || handle == "" {
+			return fmt.Errorf("host: the host name %q → %q: neither may be empty", name, handle)
+		}
+		if other, ok := seen[k]; ok {
+			return fmt.Errorf("host: the host names %q and %q are the same host (%s)", other, name, k)
+		}
+		seen[k] = name
 	}
 	return nil
 }

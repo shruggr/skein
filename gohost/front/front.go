@@ -5,7 +5,8 @@
 // own event, then the row's answer read).
 //
 // The host matches no route: the only rules here name the instance — a path starting `/@<handle>`,
-// else the request's host name `<handle>.<…>` (InstanceOf) — and the BRC-103 handshake,
+// else the host-name table, else the request's host name `<handle>.<…>` (InstanceOf) — and the
+// BRC-103 handshake,
 // `POST /.well-known/auth` at an instance (signed.go). Dispatch is the kernel's one layer, and a
 // hand-off carries the matched row. The host parses no body.
 //
@@ -14,6 +15,15 @@
 // with x-bsv-auth-* headers reaches the kernel only if it names a live session of its instance for
 // its identity key and its nonce is unused there; the kernel checks its signature itself. Every answer
 // after that gate is signed through the module; every refusal before it is not.
+//
+// Other carriers (H2, ServeRecord): a request record that did not come over HTTP (a host service's
+// `signed` request) goes through the same flow from its record on — the instance record, CHECK, the
+// refusal, read, READY or hand-off, the `answered` wait — and is answered as ServeHTTP answers before
+// any BRC-104 signing. Its caller names the instance with InstanceOf.
+//
+// CORS (H2): every answer ServeHTTP writes carries the four `Access-Control-*: *` headers, and a
+// browser's preflight (OPTIONS with Access-Control-Request-Method) is answered 204 here, before
+// anything else; any other OPTIONS goes to the kernel as any request does.
 package front
 
 import (
@@ -66,13 +76,18 @@ type Options struct {
 	// Neither: a request with x-bsv-auth-* headers is refused 401 ERR_SIGNED, nothing of it read.
 	Auth     *auth.Module
 	Sessions *auth.Sessions
+	// HostNames (H2): exact host names that name an instance ("id.1sat.app" → "accounts"),
+	// consulted by InstanceOf after a `/@<handle>` path and before the first-label rule; names are
+	// compared as HostKey gives them. Nil: none.
+	HostNames map[string]string
 }
 
 // Front: an http.Handler. Safe for concurrent use.
 type Front struct {
-	o   Options
-	log *slog.Logger
-	ws  *waiters
+	o     Options
+	log   *slog.Logger
+	ws    *waiters
+	hosts map[string]string // Options.HostNames, keyed by HostKey
 }
 
 // New makes a Front.
@@ -90,7 +105,28 @@ func New(o Options) *Front {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Front{o: o, log: log, ws: newWaiters()}
+	hosts := make(map[string]string, len(o.HostNames))
+	for name, h := range o.HostNames {
+		hosts[HostKey(name)] = h
+	}
+	return &Front{o: o, log: log, ws: newWaiters(), hosts: hosts}
+}
+
+// cors: the CORS headers of every answer ServeHTTP writes and of a preflight (H2) — the old router's
+// set (v0.4.1 src/host/router.ts:2336-2339). A browser's AuthFetch sends no credentials, so `*` is
+// a wildcard: any origin; any request header (its content-type, x-bsv-auth-* and x-bsv-* headers —
+// not `authorization`, which the wildcard does not cover); any method; every response header
+// exposed (it reads the x-bsv-auth-* reply headers and verifies every x-bsv-* one).
+var cors = [...][2]string{
+	{"Access-Control-Allow-Origin", "*"},
+	{"Access-Control-Allow-Headers", "*"},
+	{"Access-Control-Allow-Methods", "*"},
+	{"Access-Control-Expose-Headers", "*"},
+}
+
+// preflight: a browser's CORS preflight (OPTIONS naming the method it wants to send).
+func preflight(r *http.Request) bool {
+	return r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != ""
 }
 
 // tracked: whether anything was written (a panic answers 500 only if nothing was).
@@ -105,16 +141,25 @@ func (t *tracked) Write(b []byte) (int, error) {
 	return t.ResponseWriter.Write(b)
 }
 
-// ServeHTTP: see the package comment.
+// ServeHTTP: see the package comment. The CORS headers first, on every answer; a preflight is
+// answered 204 here and goes no further (no instance, no session, no kernel).
 func (f *Front) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	hd := rw.Header()
+	for _, c := range cors {
+		hd.Set(c[0], c[1])
+	}
+	if preflight(r) {
+		rw.WriteHeader(http.StatusNoContent)
+		return
+	}
 	w := &tracked{ResponseWriter: rw}
-	defer f.recovered(w, r)
+	defer f.recovered(w, pathOf(r))
 	f.serve(w, r)
 }
 
 // recovered: a panic in the handler (one the pool raised again after discarding its kernel
 // included) is logged and answered 500 when nothing was written; http.ErrAbortHandler goes on.
-func (f *Front) recovered(w *tracked, r *http.Request) {
+func (f *Front) recovered(w *tracked, path string) {
 	x := recover()
 	if x == nil {
 		return
@@ -122,7 +167,7 @@ func (f *Front) recovered(w *tracked, r *http.Request) {
 	if x == http.ErrAbortHandler {
 		panic(x)
 	}
-	f.log.Error("front: a panic in a request", "path", pathOf(r), "panic", x, "stack", string(debug.Stack()))
+	f.log.Error("front: a panic in a request", "path", path, "panic", x, "stack", string(debug.Stack()))
 	if !w.wrote {
 		writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host failed on this request")
 	}
@@ -135,21 +180,16 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := pathOf(r)
-	h, base, ok := InstanceOf(r.Host, path)
+	h, base, ok := f.InstanceOf(r.Host, path)
 	if !ok {
 		writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "the request names no instance (/@<handle>/…, or the host name <handle>.<…>)")
 		return
 	}
-	if _, ok, err := f.o.Store.Record(store.InstanceKey(h)); err != nil {
-		f.log.Error("front: reading an instance record", "handle", h, "error", err)
-		writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host could not read its instance records")
-		return
-	} else if !ok {
-		writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "no instance "+h+" here")
+	if !f.known(w, h) {
 		return
 	}
 	if !utf8.ValidString(path) {
-		writeError(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "the path is not UTF-8 text")
+		writeHostError(w, errPathText)
 		return
 	}
 	if f.o.Auth != nil && r.Method == http.MethodPost && routeOf(path, base) == wellKnownAuth {
@@ -174,7 +214,7 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		return // a read error: the client is gone
 	}
-	rec := record(r, path, query, headers, body)
+	rec := Record{Method: r.Method, Path: path, Query: query, Headers: headers, Body: body}
 
 	ctx, cancel := context.WithTimeout(r.Context(), f.o.RequestTimeout)
 	defer cancel()
@@ -183,7 +223,7 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return // refused before the kernel, unsigned
 		}
-		rec["signature"] = g.signature
+		rec.Signature = g.signature
 		sw, out := newSigningWriter(), w
 		defer func() {
 			if x := recover(); x != nil {
@@ -193,19 +233,84 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 		}()
 		w = sw
 	}
+	f.answer(ctx, r.Context(), w, h, base, rec.value())
+}
+
+// known: whether h is an instance here (its i<handle> record); if not, answered (404, or 500 when
+// the records cannot be read).
+func (f *Front) known(w http.ResponseWriter, h string) bool {
+	if _, ok, err := f.o.Store.Record(store.InstanceKey(h)); err != nil {
+		f.log.Error("front: reading an instance record", "handle", h, "error", err)
+		writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host could not read its instance records")
+		return false
+	} else if !ok {
+		writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "no instance "+h+" here")
+		return false
+	}
+	return true
+}
+
+// ServeRecord: one request record that did NOT come over HTTP (first: a host service's `signed`
+// request), through the same flow as an HTTP request after its record is built: the instance record
+// checked (404 ERR_NO_INSTANCE), the record's text checked (400 ERR_BAD_REQUEST), CHECK under
+// RequestTimeout, then the refusal, read, READY (COMMIT and the `answered` wait) or hand-off —
+// answered into w exactly as ServeHTTP answers before any BRC-104 signing and without its CORS
+// headers. The answer is written UNSIGNED. A panic is recovered as ServeHTTP recovers it (500
+// ERR_HOST when nothing was written).
+//
+// handle, base: f.InstanceOf over the caller's host name and rec.Path. ctx: the caller's; done means
+// its client is gone, and then nothing is written.
+//
+// What the caller has done before calling, by the record's kind:
+//   - unsigned (rec.Signature nil): nothing more; the row's role decides, as for an unsigned HTTP
+//     request.
+//   - `brc104` (a wallet's BRC-104 request taken off some carrier): the signature gathered (the
+//     host's module) and the session gate ServeHTTP runs itself for HTTP passed —
+//     Sessions.Take(handle, yourNonce, identity key, nonce) answering Live, a live session of THIS
+//     instance for that identity key, the message nonce claimed now; on Unknown or Replayed it
+//     refuses and does not call this (the kernel no longer checks the nonce: that gate is the host's).
+//   - `signed` (a host service handing a request in, SPEC 2): no session and no gate. The caller
+//     signed with its own key under [2, "metanet handles envelope"], key "send", counterparty anyone
+//     (go-sdk CreateSignature), over the dag-cbor of {sender, recipient, nonce, payload}: recipient
+//     the instance's identity key (its genesis `identity`), nonce fresh random bytes, payload exactly
+//     rec.Payload(), the {method, path, query, headers, body} the kernel gets.
+//
+// Whatever the caller did, this entry never reads rec.Signature: the kernel's check verifies it and
+// refuses a signed request admitted once (its replay map), and the row's role decides who may call.
+//
+// Also the caller's: bounding the body (MaxBody is the HTTP body's), and not calling this from a
+// notice consumer (it calls the pool) or after the host's Stop began (the store closes).
+func (f *Front) ServeRecord(ctx context.Context, rw http.ResponseWriter, handle string, base int, rec Record) {
+	w := &tracked{ResponseWriter: rw}
+	defer f.recovered(w, rec.Path)
+	if !f.known(w, handle) {
+		return
+	}
+	if he := rec.text(); he != nil {
+		writeHostError(w, he)
+		return
+	}
+	ctx2, cancel := context.WithTimeout(ctx, f.o.RequestTimeout)
+	defer cancel()
+	f.answer(ctx2, ctx, w, handle, base, rec.value())
+}
+
+// answer: the flow from a record on, for both carriers. ctx: the request's (RequestTimeout);
+// client: the carrier's own (done = the client is gone: nothing is written).
+func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h string, base int, rec map[string]any) {
 	ctx2, tk := ctx, (*chain.Tickets)(nil)
 	if f.o.Chain != nil {
 		ctx2, tk = f.o.Chain.Tickets(ctx)
 		defer tk.Drop()
 	}
 	var rep kernel.Reply
-	err = f.o.Pool.View(ctx2, h, func(c *pool.Call) error {
+	err := f.o.Pool.View(ctx2, h, func(c *pool.Call) error {
 		var err error
 		rep, err = c.Check(arrival(rec, base, time.Now()))
 		return err
 	})
 	if err != nil {
-		f.failed(w, r, h, "the check", err)
+		f.failed(w, client, h, "the check", err)
 		return
 	}
 	if rep.Error != "" {
@@ -224,12 +329,12 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 	case fs["read"] != nil:
 		f.read(w, h, fs["read"])
 	case fs["ready"] != nil:
-		f.ready(ctx, w, r, h, fs["ready"])
+		f.ready(ctx, client, w, h, fs["ready"])
 	case fs["handoff"] != nil && tk == nil:
 		// Cannot arise: with no chain service the kernel refuses every chain check before a pass.
 		f.defect(w, h, "the check's answer", errors.New("a hand-off, and this host has no chain service"))
 	case fs["handoff"] != nil:
-		f.handoff(ctx, w, r, h, rec, base, tk, fs["handoff"])
+		f.handoff(ctx, client, w, h, rec, base, tk, fs["handoff"])
 	default:
 		f.defect(w, h, "the check's answer", fmt.Errorf("neither refused, read, ready nor handoff"))
 	}
@@ -237,8 +342,8 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 
 // failed: a pool or service error, mapped to what the client is told. wrote: whether the failed
 // step may have written (a commit), for the text.
-func (f *Front) failed(w http.ResponseWriter, r *http.Request, h, what string, err error) {
-	if r.Context().Err() != nil {
+func (f *Front) failed(w http.ResponseWriter, client context.Context, h, what string, err error) {
+	if client.Err() != nil {
 		return // the client is gone; nobody to answer
 	}
 	switch {
@@ -287,7 +392,7 @@ func (f *Front) read(w http.ResponseWriter, h string, raw dagcbor.Raw) {
 }
 
 // ready: COMMIT on the instance's queue; the committed answer, or the thread's `answered` notice.
-func (f *Front) ready(ctx context.Context, w http.ResponseWriter, r *http.Request, h string, ready dagcbor.Raw) {
+func (f *Front) ready(ctx, client context.Context, w http.ResponseWriter, h string, ready dagcbor.Raw) {
 	var c pool.Committed
 	var cerr error
 	var wk waitKey
@@ -312,7 +417,7 @@ func (f *Front) ready(ctx context.Context, w http.ResponseWriter, r *http.Reques
 		return nil
 	})
 	if err != nil {
-		f.failed(w, r, h, "the commit", err)
+		f.failed(w, client, h, "the commit", err)
 		return
 	}
 	if c.Appended.Defined() {
@@ -363,7 +468,7 @@ func (f *Front) ready(ctx context.Context, w http.ResponseWriter, r *http.Reques
 	case <-f.ws.stop.Done():
 		writeAccepted(w, "committed; its answer is not known yet (the host is stopping)", entry, thread)
 	case <-ctx.Done():
-		if r.Context().Err() == nil {
+		if client.Err() == nil {
 			writeAccepted(w, "committed; its answer is not known yet", entry, thread)
 		}
 	}
@@ -385,7 +490,7 @@ func committedOf(r kernel.Reply) (map[string]any, bool) {
 // handoff: the node commits the registrations (H6 HandOff); the instance hears its own event (H7
 // Wait / WaitLatest); then the row's answer read on a fresh view. Without an `answer` on the row, the
 // node's own registration answer, at once (WP-K4 Q4).
-func (f *Front) handoff(ctx context.Context, w http.ResponseWriter, r *http.Request, h string, rec map[string]any, base int, tk *chain.Tickets, raw dagcbor.Raw) {
+func (f *Front) handoff(ctx, client context.Context, w http.ResponseWriter, h string, rec map[string]any, base int, tk *chain.Tickets, raw dagcbor.Raw) {
 	hm, err := dagcbor.Map(raw)
 	if err != nil {
 		f.defect(w, h, "the hand-off", err)
@@ -396,7 +501,7 @@ func (f *Front) handoff(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	answer, hasAnswer := row["answer"].(string)
 	regs, err := tk.HandOff(ctx, raw)
 	if regs == nil {
-		f.failed(w, r, h, "the chain node's commit", err)
+		f.failed(w, client, h, "the chain node's commit", err)
 		return
 	}
 	if err != nil {
@@ -409,7 +514,7 @@ func (f *Front) handoff(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	var nodeAnswer map[string]any
 	for i, reg := range regs {
 		if reg.Err != nil {
-			f.failed(w, r, h, "the chain node's commit", reg.Err)
+			f.failed(w, client, h, "the chain node's commit", reg.Err)
 			return
 		}
 		known := false
@@ -449,7 +554,7 @@ func (f *Front) handoff(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			res, err = f.o.Deliver.WaitLatest(wctx, addr)
 		}
 		if err != nil {
-			if r.Context().Err() != nil {
+			if client.Err() != nil {
 				return
 			}
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, deliver.ErrClosed) {
@@ -486,7 +591,7 @@ func (f *Front) handoff(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		return err
 	})
 	if err != nil {
-		f.failed(w, r, h, "the answer read", err)
+		f.failed(w, client, h, "the answer read", err)
 		return
 	}
 	if rep.Error != "" {

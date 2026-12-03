@@ -109,6 +109,7 @@ type opt struct {
 	noNode     bool                                  // no node image: the host starts node-less (WP-H10)
 	log        *slog.Logger                          // nil → quiet
 	notices    func(handle string, ns []pool.Notice) // Config.Notices (H1)
+	hostNames  map[string]string                     // Config.HostNames (H2)
 }
 
 func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
@@ -131,7 +132,7 @@ func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
 		log = quiet
 	}
 	v.cfg = Config{Home: home, Listen: listen, NodeImage: nodeImage, Runtime: b.New, Kernels: 4, Log: log,
-		Broadcaster: v.rec, AnswerWait: o.answerWait, Notices: o.notices}
+		Broadcaster: v.rec, AnswerWait: o.answerWait, Notices: o.notices, HostNames: o.hostNames}
 	v.start()
 	t.Cleanup(func() { v.stop() })
 	return v

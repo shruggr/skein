@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -68,6 +69,23 @@ func cli(args []string, stdout, stderr io.Writer) int {
 	return 2
 }
 
+// hostNamesFlag: -host-name name=handle, repeatable (host.Config.HostNames, H2).
+type hostNamesFlag map[string]string
+
+func (f hostNamesFlag) String() string { return "" }
+
+func (f hostNamesFlag) Set(v string) error {
+	name, handle, ok := strings.Cut(v, "=")
+	if !ok || name == "" || handle == "" {
+		return fmt.Errorf("want <host name>=<handle>, got %q", v)
+	}
+	if _, dup := f[name]; dup {
+		return fmt.Errorf("the host name %q is given twice", name)
+	}
+	f[name] = handle
+	return nil
+}
+
 // defaultHome: SKEIN_HOME, else ~/.skein-next.
 func defaultHome() string {
 	if h := os.Getenv("SKEIN_HOME"); h != "" {
@@ -97,6 +115,8 @@ func run(args []string, stderr io.Writer) int {
 	maxSessions := fl.Int("max-sessions", auth.DefaultMaxSessions, "BRC-103 sessions kept over the host; past it the least recently used goes")
 	maxPerInstance := fl.Int("max-sessions-per-instance", auth.DefaultMaxPerInstance, "BRC-103 sessions kept per instance")
 	sessionIdle := fl.Duration("session-idle", auth.DefaultSessionIdle, "a BRC-103 session not used for this long is forgotten")
+	hostNames := hostNamesFlag{}
+	fl.Var(hostNames, "host-name", "`name=handle`: this exact host name names that instance (repeatable)")
 	level := fl.String("log-level", "info", "debug, info, warn or error")
 	if err := fl.Parse(args); err != nil {
 		return 2
@@ -128,7 +148,8 @@ func run(args []string, stderr io.Writer) int {
 	h, err := host.Start(ctx, host.Config{Home: *home, Listen: *listen, Node: *node, NodeImage: *nodeImage, Domain: *domain,
 		Kernels: *kernels, KernelMemory: *kernelMemory, Cache: *cache, MaxBody: *maxBody,
 		AnswerWait: *answerWait, RequestTimeout: *requestTimeout, Log: log,
-		MaxSessions: *maxSessions, MaxSessionsPerInstance: *maxPerInstance, SessionIdle: *sessionIdle})
+		MaxSessions: *maxSessions, MaxSessionsPerInstance: *maxPerInstance, SessionIdle: *sessionIdle,
+		HostNames: hostNames})
 	close(starting)
 	if err != nil {
 		log.Error("not started", "error", err)

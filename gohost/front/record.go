@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/shruggr/skein/gohost/dagcbor"
 )
 
 // hostError: a request the host answers itself, before any kernel call (or after one failed).
@@ -102,7 +104,7 @@ func queryOf(u *url.URL) (string, error) {
 		return "", nil
 	}
 	if !utf8.ValidString(u.RawQuery) {
-		return "", &hostError{http.StatusBadRequest, "ERR_BAD_REQUEST", "the query is not UTF-8 text"}
+		return "", errQueryText
 	}
 	return "?" + u.RawQuery, nil
 }
@@ -110,8 +112,8 @@ func queryOf(u *url.URL) (string, error) {
 // headersOf: every request header as net/http gives it (Host is r.Host, not a header), its name
 // lower-cased; repeated field lines joined in arrival order with ", " (RFC 9110 §5.3), `cookie` with
 // "; " (RFC 6265 §5.4). A name or value that is not UTF-8 text: refused (the record holds text).
-func headersOf(h http.Header) (map[string]any, error) {
-	out := make(map[string]any, len(h))
+func headersOf(h http.Header) (map[string]string, error) {
+	out := make(map[string]string, len(h))
 	names := make([]string, 0, len(h))
 	for k := range h {
 		names = append(names, k)
@@ -125,9 +127,9 @@ func headersOf(h http.Header) (map[string]any, error) {
 		}
 		v := strings.Join(h[k], sep)
 		if !utf8.ValidString(name) || !utf8.ValidString(v) {
-			return nil, &hostError{http.StatusBadRequest, "ERR_BAD_REQUEST", "a header is not UTF-8 text"}
+			return nil, errHeaderText
 		}
-		if prev, ok := out[name].(string); ok { // two keys that lower-case alike (not from net/http's own parsing)
+		if prev, ok := out[name]; ok { // two keys that lower-case alike (not from net/http's own parsing)
 			v = prev + sep + v
 		}
 		out[name] = v
@@ -148,13 +150,75 @@ func bodyOf(w http.ResponseWriter, r *http.Request, max int64) ([]byte, error) {
 	return b, nil
 }
 
-// record: the request record the kernel reads (kernel-zig/src/log.zig:219-237 isRequest):
-// {kind: "request", payload: {method, path, query, headers: {name: text}, body: bytes}}. path is the
-// path as the client sent it (pathOf).
-func record(r *http.Request, path, query string, headers map[string]any, body []byte) map[string]any {
-	return map[string]any{"kind": "request", "payload": map[string]any{
-		"method": r.Method, "path": path, "query": query, "headers": headers, "body": body,
-	}}
+// The texts of a record that is not UTF-8 text (the record holds text; dagcbor refuses anything
+// else): one set for both carriers, so ServeHTTP and ServeRecord answer alike.
+var (
+	errPathText   = &hostError{http.StatusBadRequest, "ERR_BAD_REQUEST", "the path is not UTF-8 text"}
+	errQueryText  = &hostError{http.StatusBadRequest, "ERR_BAD_REQUEST", "the query is not UTF-8 text"}
+	errHeaderText = &hostError{http.StatusBadRequest, "ERR_BAD_REQUEST", "a header is not UTF-8 text"}
+)
+
+// Record: one request record (kernel-zig/src/log.zig:219-237 isRequest; SPEC 2) —
+// {kind: "request", payload: {method, path, query, headers: {name: text}, body: bytes}, signature?}.
+// ServeHTTP builds one per HTTP request; a caller other than HTTP (a host service) builds one and
+// hands it to ServeRecord (H2).
+type Record struct {
+	Method string
+	// Path: as the client sent (and signed) it (pathOf); InstanceOf's base is counted on it.
+	Path string
+	// Query: "" or "?" + the raw query, not decoded.
+	Query string
+	// Headers: names lower-case; nil = none.
+	Headers map[string]string
+	// Body: nil = empty.
+	Body []byte
+	// Signature: the record's `signature`, embedded as it is: the module's bytes for brc104; for
+	// `signed`, dag-cbor {scheme: "signed", sender, recipient, nonce, signature} (kernel-zig/src/
+	// log.zig:28-45); nil = an unsigned request (the record has no `signature` key). Never read by
+	// the front: the kernel's check verifies it.
+	Signature dagcbor.Raw
+}
+
+// Payload: the record's payload exactly as the kernel gets it — {method, path, query, headers, body},
+// nil Headers and Body as an empty map and empty bytes (what an HTTP request with none gives). A
+// `signed` sender signs dag-cbor {sender, recipient, nonce, payload: Payload()} (kernel-zig/src/
+// door.zig signedPreimage).
+func (r Record) Payload() map[string]any {
+	hs := r.Headers
+	if hs == nil {
+		hs = map[string]string{}
+	}
+	body := r.Body
+	if body == nil {
+		body = []byte{}
+	}
+	return map[string]any{"method": r.Method, "path": r.Path, "query": r.Query, "headers": hs, "body": body}
+}
+
+// value: the record as the kernel reads it, so both carriers make the same record bytes.
+func (r Record) value() map[string]any {
+	m := map[string]any{"kind": "request", "payload": r.Payload()}
+	if r.Signature != nil {
+		m["signature"] = r.Signature
+	}
+	return m
+}
+
+// text: a record that is not UTF-8 text, refused as ServeHTTP refuses it (the path, the query, a
+// header name or value); nil: text throughout.
+func (r Record) text() *hostError {
+	if !utf8.ValidString(r.Path) {
+		return errPathText
+	}
+	if !utf8.ValidString(r.Query) {
+		return errQueryText
+	}
+	for k, v := range r.Headers {
+		if !utf8.ValidString(k) || !utf8.ValidString(v) {
+			return errHeaderText
+		}
+	}
+	return nil
 }
 
 // withPath: the record with another path (the answer read: the base + the row's answer path).
