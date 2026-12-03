@@ -5,8 +5,8 @@ package main
 // binary runs no certifier and no HTTP path takes a `signed` record, so the registration's answer over
 // the binary is a 202 (the thread still waits, -answer-wait 2s); the binary is then stopped, its home
 // opened in process, and this test plays the host's certifier there (the same code as gohost/slice
-// TestOnboard's: go-sdk's BRC-52 issuing, the `signed` record offered through the pool — TEST CODE
-// until gohost package H2's Front.ServeRecord); the binary started again answers resolve with the
+// TestOnboard's: go-sdk's BRC-52 issuing, the `signed` record handed in through Front.ServeRecord);
+// the binary started again answers resolve with the
 // certificate, a profile, search.
 //
 // SKEIN_ONBOARD_DIR: a skein-onboard folder with zig-out/dist/onboard (zig build dist) and
@@ -23,6 +23,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,6 +41,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/internal/apptest"
 	"github.com/shruggr/skein/gohost/pool"
@@ -336,8 +339,8 @@ func obRows(t testing.TB, v any) []obRow {
 }
 
 // ------------------------------------------------------------------ the certifier, played by the test
-// (a copy of gohost/slice/onboard_test.go's; see there. TEST CODE: it offers the `signed` record
-// through the pool as gohost/deliver does, until gohost package H2's Front.ServeRecord is merged.)
+// (a copy of gohost/slice/onboard_test.go's; see there: the `signed` record handed in through
+// Front.ServeRecord.)
 
 const obHandleType = "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8="
 
@@ -448,13 +451,13 @@ func (c *obCertifier) certify(ctx context.Context, row map[string]any) error {
 }
 
 func (c *obCertifier) handIn(ctx context.Context, path string, body, recipient []byte) error {
-	payload := map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{"content-type": "application/cbor"}, "body": body}
+	rec := front.Record{Method: "POST", Path: path, Headers: map[string]string{"content-type": "application/cbor"}, Body: body}
 	nonce := make([]byte, 32)
 	if _, err := rand.Read(nonce); err != nil {
 		return err
 	}
 	sender := c.pub.Compressed()
-	pre, err := dagcbor.Encode(map[string]any{"sender": sender, "recipient": recipient, "nonce": nonce, "payload": payload})
+	pre, err := dagcbor.Encode(map[string]any{"sender": sender, "recipient": recipient, "nonce": nonce, "payload": rec.Payload()})
 	if err != nil {
 		return err
 	}
@@ -464,48 +467,14 @@ func (c *obCertifier) handIn(ctx context.Context, path string, body, recipient [
 	if err != nil {
 		return err
 	}
-	now := time.Now()
-	arrival := map[string]any{"time": []any{now.Unix(), int64(now.Nanosecond())}, "base": int64(0), "request": map[string]any{
-		"kind": "request", "payload": payload, "signature": map[string]any{"scheme": "signed", "sender": sender, "recipient": recipient,
-			"nonce": nonce, "signature": sig.Signature.Serialize()}}}
-	return c.h.Pool().Job(ctx, obHandle, func(wr *pool.Writer) error {
-		r, err := wr.Check(arrival)
-		if err != nil {
-			return err
-		}
-		if r.Error != "" {
-			return fmt.Errorf("check: %s", r.Error)
-		}
-		fs, err := dagcbor.Fields(r.OK)
-		if err != nil {
-			return err
-		}
-		if ref, ok := fs["refused"]; ok {
-			m, _ := dagcbor.Map(ref)
-			return fmt.Errorf("check refused: %v", m)
-		}
-		ready, ok := fs["ready"]
-		if !ok {
-			return fmt.Errorf("check answered neither refused nor ready")
-		}
-		cm, err := wr.Commit(ready)
-		if cm.Appended.Defined() {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if cm.Reply.Error != "" {
-			return fmt.Errorf("commit: %s", cm.Reply.Error)
-		}
-		cf, err := dagcbor.Fields(cm.Reply.OK)
-		if err != nil {
-			return err
-		}
-		if _, ok := cf["committed"]; !ok {
-			m, _ := dagcbor.Map(cm.Reply.OK)
-			return fmt.Errorf("commit: %v", m)
-		}
-		return nil
-	})
+	if rec.Signature, err = dagcbor.Encode(map[string]any{"scheme": "signed", "sender": sender, "recipient": recipient,
+		"nonce": nonce, "signature": sig.Signature.Serialize()}); err != nil {
+		return err
+	}
+	w := httptest.NewRecorder()
+	c.h.Front().ServeRecord(ctx, w, obHandle, 0, rec)
+	if w.Code != http.StatusOK {
+		return fmt.Errorf("ServeRecord: %d %s", w.Code, w.Body.String())
+	}
+	return nil
 }

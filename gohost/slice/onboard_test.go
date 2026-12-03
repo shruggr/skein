@@ -18,6 +18,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,6 +36,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/internal/apptest"
 	"github.com/shruggr/skein/gohost/kernel"
@@ -324,10 +327,9 @@ func obRows(t testing.TB, v any) []obRow {
 // issues the BRC-52 certificate for each with go-sdk (the resolver's copy: plaintext fields; the
 // holder's: IssueCertificateForSubject), and hands it in as a `signed` request (kernel-zig door.zig:
 // [2, "metanet handles envelope"], key "send", counterparty anyone, over dag-cbor {sender, recipient,
-// nonce, payload}) to POST /onboard/certified. Before gohost package H2 (Front.ServeRecord) is merged,
-// nothing on `next` takes a handed-in record, so this TEST CODE offers the arrival through the exported
-// pool as gohost/deliver does (Check, then Commit, in one job). When H2 lands this moves to
-// Front.ServeRecord; nothing else changes.
+// nonce, payload: Record.Payload()}) to POST /onboard/certified through Front.ServeRecord (gohost H2).
+// The service itself (skein-onboard server/certify) lives in a module that requires gohost, so
+// gohost's tests cannot import it: they keep this small certifier as the app's contract test.
 
 const obHandleType = "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8="
 
@@ -483,16 +485,16 @@ func (c *obCertifier) certify(ctx context.Context, row map[string]any) error {
 	return c.handIn(ctx, "/onboard/certified", body, id.PublicKey.Compressed())
 }
 
-// handIn: the `signed` request record, CHECK then COMMIT on the instance's queue (gohost/deliver's
-// offer); an error unless committed. TEST CODE until H2's Front.ServeRecord.
+// handIn: the `signed` request record handed in through Front.ServeRecord (gohost H2); an error unless
+// answered 200.
 func (c *obCertifier) handIn(ctx context.Context, path string, body, recipient []byte) error {
-	payload := map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{"content-type": "application/cbor"}, "body": body}
+	rec := front.Record{Method: "POST", Path: path, Headers: map[string]string{"content-type": "application/cbor"}, Body: body}
 	nonce := make([]byte, 32)
 	if _, err := rand.Read(nonce); err != nil {
 		return err
 	}
 	sender := c.pub.Compressed()
-	pre, err := dagcbor.Encode(map[string]any{"sender": sender, "recipient": recipient, "nonce": nonce, "payload": payload})
+	pre, err := dagcbor.Encode(map[string]any{"sender": sender, "recipient": recipient, "nonce": nonce, "payload": rec.Payload()})
 	if err != nil {
 		return err
 	}
@@ -502,50 +504,16 @@ func (c *obCertifier) handIn(ctx context.Context, path string, body, recipient [
 	if err != nil {
 		return err
 	}
-	now := time.Now()
-	arrival := map[string]any{"time": []any{now.Unix(), int64(now.Nanosecond())}, "base": int64(0), "request": map[string]any{
-		"kind": "request", "payload": payload, "signature": map[string]any{"scheme": "signed", "sender": sender, "recipient": recipient,
-			"nonce": nonce, "signature": sig.Signature.Serialize()}}}
-	return c.h.Pool().Job(ctx, c.handle, func(wr *pool.Writer) error {
-		r, err := wr.Check(arrival)
-		if err != nil {
-			return err
-		}
-		if r.Error != "" {
-			return fmt.Errorf("check: %s", r.Error)
-		}
-		fs, err := dagcbor.Fields(r.OK)
-		if err != nil {
-			return err
-		}
-		if ref, ok := fs["refused"]; ok {
-			m, _ := dagcbor.Map(ref)
-			return fmt.Errorf("check refused: %v", m)
-		}
-		ready, ok := fs["ready"]
-		if !ok {
-			return fmt.Errorf("check answered neither refused nor ready")
-		}
-		cm, err := wr.Commit(ready)
-		if cm.Appended.Defined() {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if cm.Reply.Error != "" {
-			return fmt.Errorf("commit: %s", cm.Reply.Error)
-		}
-		cf, err := dagcbor.Fields(cm.Reply.OK)
-		if err != nil {
-			return err
-		}
-		if _, ok := cf["committed"]; !ok {
-			m, _ := dagcbor.Map(cm.Reply.OK)
-			return fmt.Errorf("commit: %v", m)
-		}
-		return nil
-	})
+	if rec.Signature, err = dagcbor.Encode(map[string]any{"scheme": "signed", "sender": sender, "recipient": recipient,
+		"nonce": nonce, "signature": sig.Signature.Serialize()}); err != nil {
+		return err
+	}
+	w := httptest.NewRecorder()
+	c.h.Front().ServeRecord(ctx, w, c.handle, 0, rec)
+	if w.Code != http.StatusOK {
+		return fmt.Errorf("ServeRecord: %d %s", w.Code, w.Body.String())
+	}
+	return nil
 }
 
 // obDigest: the SHA-256 digest a CID's multihash carries.
