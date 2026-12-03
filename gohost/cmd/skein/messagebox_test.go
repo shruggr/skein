@@ -1,16 +1,19 @@
 package main
 
-// The messagebox app (skein-messagebox `next`, event-first; agent-env plans/accounts-next/wp/M1-plan.md)
-// through the BUILT binary: `skein run` with no chain node (a messagebox needs none), `skein create
-// accounts <the app's own image folder>` (its image/: the default image's rows, apps.json installing
-// ../zig-out/dist/messagebox, which `zig build dist` writes), then the clients as they are against
+// The messagebox app (skein-messagebox `next`, event-first; agent-env plans/accounts-next/wp/M1-plan.md,
+// MB2-plan.md) through the BUILT binary: `skein run` with no chain node (a messagebox needs none) and a
+// 200 ms answer wait, `skein create accounts <an image installing skein-onboard and the messagebox>` (the
+// default image's rows; the onboard app from SKEIN_ONBOARD_DIR's zig-out/dist/onboard with its
+// config.onboard written for the test; the messagebox's zig-out/dist/messagebox) — a key is hosted once it
+// registered through the onboard app — then the clients as they are against
 // http://accounts.localhost:<port> — the stock @bsv/message-box-client (BRC-33 JSON) and 1sat-sdk's relay
 // (BRC-231 dag-cbor), run by testdata/messagebox.mjs. After the binary stops, its home is opened in this
 // process and the instance's event index read: one `in` fact per send, one `ack` fact per box
 // acknowledged, the floor where the acknowledgments put it.
 //
-// SKEIN_MESSAGEBOX_DIR: the app folder (etc/app.json, bin/messagebox.wasm, zig-out/dist/messagebox,
-// image/). SKEIN_NODE_MODULES: a node_modules holding @bsv/sdk, @bsv/message-box-client, @ipld/dag-cbor
+// SKEIN_MESSAGEBOX_DIR: the app folder (etc/app.json, bin/messagebox.wasm, zig-out/dist/messagebox).
+// SKEIN_ONBOARD_DIR: a skein-onboard folder (etc/app.json, bin/onboard.wasm, zig-out/dist/onboard).
+// SKEIN_NODE_MODULES: a node_modules holding @bsv/sdk, @bsv/message-box-client, @ipld/dag-cbor
 // and multiformats. Each unset: SKIPPED, naming it; set but unusable: FAILED. SKEIN_1SAT_SDK_DIR: a
 // 1sat-sdk checkout, used read only — its relay.ts run in place, and its installed message-box-client
 // run as a second stock client; unset: that part is SKIPPED and says so; set but unusable: FAILED.
@@ -67,8 +70,9 @@ func TestBinaryMessagebox(t *testing.T) {
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	ln.Close()
 	home := filepath.Join(t.TempDir(), "home")
-	p := runHost(t, bin, "-home", home, "-listen", "127.0.0.1:"+port)
-	if out, err := exec.Command(bin, "create", "-home", home, mbHandle, filepath.Join(appRoot, "image")).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"accounts"`) {
+	img := mbImage(t, mbOnboard(t), filepath.Join(appRoot, "zig-out", "dist", "messagebox"))
+	p := runHost(t, bin, "-home", home, "-listen", "127.0.0.1:"+port, "-answer-wait", "200ms")
+	if out, err := exec.Command(bin, "create", "-home", home, mbHandle, img).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"accounts"`) {
 		t.Fatalf("create: %v %s", err, out)
 	}
 	out := mbHarness(t, node, filepath.Join("testdata", "messagebox.mjs"), "http://"+mbHandle+".localhost:"+port, modules, oneSat)
@@ -156,6 +160,7 @@ type mbRun struct {
 	Install, Client, Sdk, A, B string
 	Inbox, BoxTwo              []string
 	Reack, Unhosted            string
+	K, Late                    string
 }
 
 type mbRelay struct {
@@ -297,8 +302,19 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 		if a1.s != a2.s || a1.i == a2.i {
 			t.Fatalf("%s: the two ack facts are not one request's (one step): (%d, %d) (%d, %d)", r.Install, a1.s, a1.i, a2.s, a2.i)
 		}
-		facts += 5
+		// Hosted = the onboard app's key fact: B's and K's (K's after its refusal), one message to K.
+		if !strings.Contains(r.Late, "HTTP 403 (ERR_ACCOUNT_REQUIRED)") {
+			t.Fatalf("%s: a send to K before it registered: %q", r.Install, r.Late)
+		}
+		mbHostedFact(t, q, r.B, 1)
+		k := mbHostedFact(t, q, r.K, 1)
+		toK := q(map[string]any{"name": mbName("in", r.K, "inbox")})
+		if len(toK) != 1 || toK[0].s <= k.s {
+			t.Fatalf("%s: K's in facts %v (its key fact at s %d)", r.Install, toK, k.s)
+		}
+		facts += 5 + 1
 	}
+	mbHostedFact(t, q, out.C, 0)
 	for _, kind := range []string{"in", "ack"} {
 		if n := len(q(map[string]any{"prefix": "messagebox/" + kind + "/" + out.C + "/"})); n != 0 {
 			t.Fatalf("the unhosted key has %d %s facts", n, kind)
@@ -318,6 +334,7 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 			t.Fatalf("relay: in facts %v, want one, %s from %s", in, r.MessageID, r.D)
 		}
 		mbAck(t, q, r.E, "transaction-delivery", in[0], []string{r.MessageID})
+		mbHostedFact(t, q, r.E, 1)
 		facts += 2
 	} else if out.Relay != nil {
 		t.Fatal("the relay ran without a 1sat-sdk checkout")
@@ -356,8 +373,9 @@ func TestBinaryMessageboxAPI(t *testing.T) {
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	ln.Close()
 	home := filepath.Join(t.TempDir(), "home")
-	p := runHost(t, bin, "-home", home, "-listen", "127.0.0.1:"+port)
-	if out, err := exec.Command(bin, "create", "-home", home, mbHandle, filepath.Join(appRoot, "image")).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"accounts"`) {
+	img := mbImage(t, mbOnboard(t), filepath.Join(appRoot, "zig-out", "dist", "messagebox"))
+	p := runHost(t, bin, "-home", home, "-listen", "127.0.0.1:"+port, "-answer-wait", "200ms")
+	if out, err := exec.Command(bin, "create", "-home", home, mbHandle, img).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"accounts"`) {
 		t.Fatalf("create: %v %s", err, out)
 	}
 	raw := mbHarnessRaw(t, node, filepath.Join("testdata", "messagebox-api.mjs"), "http://"+mbHandle+".localhost:"+port, modules, oneSat)
@@ -451,6 +469,98 @@ type mbAPIOut struct {
 	Relay *mbAPIRelay
 }
 
+// mbHostedFact: the onboard app's key fact of keyHex (what makes it hosted): exactly want of them; the
+// last when there is one.
+func mbHostedFact(t testing.TB, q func(map[string]any) []mbRow, keyHex string, want int) mbRow {
+	t.Helper()
+	rows := q(map[string]any{"name": "onboard/key/" + keyHex})
+	if len(rows) != want {
+		t.Fatalf("onboard/key/%s: %d facts, want %d", keyHex, len(rows), want)
+	}
+	if want == 0 {
+		return mbRow{}
+	}
+	r := rows[len(rows)-1]
+	if b, _ := r.rec["subject"].([]byte); hex.EncodeToString(b) != keyHex || r.rec["app"] != "onboard" {
+		t.Fatalf("onboard/key/%s: %v", keyHex, r.rec)
+	}
+	return r
+}
+
+// ------------------------------------------------------------------ the image: skein-onboard and the messagebox
+
+// mbOnboardEnv: the skein-onboard folder the messagebox tests register their keys through (MB2).
+const mbOnboardEnv = "SKEIN_ONBOARD_DIR"
+
+// mbOnboard: a copy of SKEIN_ONBOARD_DIR's zig-out/dist/onboard with its config.onboard written for the
+// test (next has no install-time config) — or skip (unset) / fail (unusable).
+func mbOnboard(t *testing.T) string {
+	t.Helper()
+	apptest.App(t, mbOnboardEnv, "bin/onboard.wasm")
+	dist := filepath.Join(os.Getenv(mbOnboardEnv), "zig-out", "dist", "onboard")
+	if _, err := os.Stat(filepath.Join(dist, "etc", "app.json")); err != nil {
+		t.Fatalf("%s=%s: no zig-out/dist/onboard (run zig build dist there): %v", mbOnboardEnv, os.Getenv(mbOnboardEnv), err)
+	}
+	app := filepath.Join(t.TempDir(), "onboard")
+	if err := os.CopyFS(app, os.DirFS(dist)); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(app, "etc", "app.json")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	// Without `messagebox` every registration is 503 ERR_NO_MESSAGEBOX.
+	m["config"] = map[string]any{"onboard": map[string]any{"domain": "localhost", "origin": "http://accounts.localhost",
+		"messagebox": "http://accounts.localhost/messagebox"}}
+	if b, err = json.MarshalIndent(m, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return app
+}
+
+// mbImage: an image installing the apps given (absolute folders) over skein's default rows; no root rows
+// of its own (the clients use the apps' rows: /onboard/register, /messagebox/…).
+func mbImage(t *testing.T, apps ...string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "image")
+	if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"routes.json", "config.json"} {
+		b, err := os.ReadFile(filepath.Join("..", "..", "..", "images", "default", "etc", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "etc", f), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	abs := make([]string, len(apps))
+	for i, a := range apps {
+		x, err := filepath.Abs(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		abs[i] = x
+	}
+	b, _ := json.Marshal(map[string]any{"install": abs})
+	if err := os.WriteFile(filepath.Join(dir, "etc", "apps.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 // mbDevice: a device registration fact's name.
 func mbDevice(key, token string) string {
 	return "messagebox/device/" + key + "/" + hex.EncodeToString([]byte(token))
@@ -496,6 +606,11 @@ func mbAPICheck(t testing.TB, out mbAPIOut, oneSat bool, q func(map[string]any) 
 			t.Fatalf("%s: paged ack facts %v", r.Install, acks)
 		}
 		facts += 8
+		mbHostedFact(t, q, r.B, 1)
+		mbHostedFact(t, q, r.F, 1)
+		for _, k := range []string{r.A, r.G} {
+			mbHostedFact(t, q, k, 0)
+		}
 
 		// Permissions: the facts of the sets that were taken, none of the refused ones.
 		sender := func(row mbRow) string {
@@ -596,6 +711,7 @@ func mbAPICheck(t testing.TB, out mbAPIOut, oneSat bool, q func(map[string]any) 
 			t.Fatal("the relay did not run")
 		}
 		t.Logf("1sat-sdk relay %s (sha256 %s) on @bsv/sdk %s", r.File, r.Sha256, r.Sdk)
+		mbHostedFact(t, q, r.E, 1)
 		in := q(map[string]any{"name": mbName("in", r.E, "paged-cbor")})
 		if !same(mbCids(in), r.IDs) || len(in) != 3 {
 			t.Fatalf("relay: in facts %v, sent %v", mbCids(in), r.IDs)

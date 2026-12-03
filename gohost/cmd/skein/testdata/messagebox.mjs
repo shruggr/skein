@@ -5,13 +5,15 @@
 // Usage: node messagebox.mjs <instance origin> <node_modules with @bsv/sdk, @bsv/message-box-client,
 //        @ipld/dag-cbor, multiformats> [<a 1sat-sdk checkout>]
 //
-// 1. Root claims the instance and seeds the head onboard/index ({kind: "onboard-index", handles: {},
-//    keys: {<hex>: <handle>}}) with the recipients the clients use (what skein-onboard writes; it is not
-//    on skein next yet), through the kernel's own rows: /kernel/claim, /kernel/objects, /kernel/head.
+// 1. The recipients the clients use are HOSTED: each registers a handle through the skein-onboard app
+//    installed in the same instance (a signed POST /onboard/register, the key's own signature under
+//    [2, "skein register"]; no certifier runs, so each answers 202 once the answer wait ends — all at
+//    once). The onboard app's fact onboard/key/<hex> is what the messagebox's `hosted` reads.
 // 2. The stock client, once from the node_modules given and, with a 1sat-sdk checkout, once more from
 //    its packages/actions install: A sends 2 to B's `inbox` and 1 to B's `box two`; B lists both; B
 //    acknowledges the older inbox message and the box-two one in ONE request; B lists both again (the
-//    acknowledged ones gone); acknowledging an acknowledged id fails; a send to C (not hosted) fails 403.
+//    acknowledged ones gone); acknowledging an acknowledged id fails; a send to C (not hosted) fails 403;
+//    K is refused 403 until K registers through onboard, then A's send to K succeeds.
 // 3. With a 1sat-sdk checkout: its relay.ts run in place (read only): D sends to E's
 //    `transaction-delivery`, E lists (the bytes, the sender), acknowledges, lists again (gone); a send
 //    to C fails 403.
@@ -47,10 +49,7 @@ function versionOf (entry, name) {
 
 const req = createRequire(join(modules, '_.js'))
 const sdkPath = req.resolve('@bsv/sdk')
-const { AuthFetch, ProtoWallet, PrivateKey } = await import(sdkPath)
-const dagCbor = await import(req.resolve('@ipld/dag-cbor'))
-const { CID } = await import(req.resolve('multiformats/cid'))
-const { sha256 } = await import(req.resolve('multiformats/hashes/sha2'))
+const { AuthFetch, ProtoWallet, PrivateKey, Utils } = await import(sdkPath)
 
 const keyHex = (k) => k.toPublicKey().toString()
 
@@ -62,22 +61,28 @@ const c = PrivateKey.fromRandom()
 const d = PrivateKey.fromRandom()
 const e = PrivateKey.fromRandom()
 
-// 1. Seed.
+/** Each key registers its handle through the onboard app (all at once): 202 each, no certifier runs. */
+async function register (list) {
+  await Promise.all(list.map(async ({ key, handle }) => {
+    const w = new ProtoWallet(key)
+    const { signature } = await w.createSignature({
+      protocolID: [2, 'skein register'], keyID: handle, counterparty: 'anyone',
+      data: Utils.toArray(`register ${handle}@localhost`, 'utf8')
+    })
+    const r = await new AuthFetch(w).fetch(`${origin}/onboard/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: handle, identityKey: keyHex(key), signature: Utils.toHex(signature) })
+    })
+    const text = await r.text()
+    expect(r.status === 202 && JSON.parse(text).status === 'accepted', `register ${handle}: ${r.status} ${text}`)
+  }))
+}
+
+// 1. The recipients are hosted.
 {
-  const hosted = people.map((p) => keyHex(p.b))
-  if (oneSat) hosted.push(keyHex(e))
-  const keys = Object.fromEntries(hosted.map((h, i) => [h, `h${i}`]))
-  const bytes = dagCbor.encode({ kind: 'onboard-index', handles: {}, keys })
-  const cid = CID.createV1(dagCbor.code, await sha256.digest(bytes))
-  const af = new AuthFetch(new ProtoWallet(PrivateKey.fromRandom()))
-  const post = async (path, body) => {
-    const r = await af.fetch(`${origin}${path}`, { method: 'POST', headers: { 'content-type': 'application/cbor' }, body: dagCbor.encode(body) })
-    const b = Buffer.from(await r.arrayBuffer())
-    expect(r.status === 200, `${path}: ${r.status} ${b.toString()}`)
-  }
-  await post('/kernel/claim', {})
-  await post('/kernel/objects', { records: [{ cid, bytes }] })
-  await post('/kernel/head', { name: 'onboard/index', tree: cid })
+  const list = people.map((p, i) => ({ key: p.b, handle: `h${i}` }))
+  if (oneSat) list.push({ key: e, handle: 'e0' })
+  await register(list)
 }
 
 const out = { c: keyHex(c), runs: [], relay: null }
@@ -119,6 +124,14 @@ for (const [n, inst] of installs.entries()) {
   expect(inbox2.length === 1 && inbox2[0].id === newer.id && two2.length === 0, `lists after the acknowledgment: ${JSON.stringify({ inbox2, two2 })}`)
   run.reack = await B.acknowledgeMessage({ messageIds: [older.id], host: base }).then((x) => fail(`acknowledged twice: ${x}`), (err) => String(err.message))
   run.unhosted = await A.sendMessage({ recipient: out.c, messageBox: 'inbox', body: 'nobody' }, base).then((x) => fail(`sent to C: ${JSON.stringify(x)}`), (err) => String(err.message))
+  // K: refused until it registers through onboard, then hosted.
+  const k = PrivateKey.fromRandom()
+  run.k = keyHex(k)
+  run.late = await A.sendMessage({ recipient: run.k, messageBox: 'inbox', body: 'too early' }, base).then((x) => fail(`sent to K before it registered: ${JSON.stringify(x)}`), (err) => String(err.message))
+  expect(run.late.includes('HTTP 403 (ERR_ACCOUNT_REQUIRED)'), `K before it registered: ${run.late}`)
+  await register([{ key: k, handle: `k${n}` }])
+  const sentK = await A.sendMessage({ recipient: run.k, messageBox: 'inbox', body: 'in time' }, base)
+  expect(sentK.status === 'success', `A to K after it registered: ${JSON.stringify(sentK)}`)
   out.runs.push(run)
 }
 

@@ -6,8 +6,8 @@
 // Usage: node messagebox-api.mjs <instance origin> <node_modules with @bsv/sdk, @bsv/message-box-client,
 //        @ipld/dag-cbor, multiformats> [<a 1sat-sdk checkout>]
 //
-// 1. Root claims the instance and seeds the head onboard/index with the hosted keys (as
-//    testdata/messagebox.mjs does).
+// 1. The hosted keys register their handles through the skein-onboard app installed in the same
+//    instance (as testdata/messagebox.mjs does: 202 each, all at once).
 // 2. Per stock-client install (the node_modules given; with a 1sat-sdk checkout also its
 //    packages/actions install), with the client's own calls:
 //    paging — A sends 7 to B's `paged`; B lists them in pages of 2; one page with maxPages 1 throws
@@ -60,10 +60,7 @@ function versionOf (entry, name) {
 
 const req = createRequire(join(modules, '_.js'))
 const sdkPath = req.resolve('@bsv/sdk')
-const { AuthFetch, ProtoWallet, PrivateKey } = await import(sdkPath)
-const dagCbor = await import(req.resolve('@ipld/dag-cbor'))
-const { CID } = await import(req.resolve('multiformats/cid'))
-const { sha256 } = await import(req.resolve('multiformats/hashes/sha2'))
+const { AuthFetch, ProtoWallet, PrivateKey, Utils } = await import(sdkPath)
 
 const keyHex = (k) => k.toPublicKey().toString()
 
@@ -76,22 +73,23 @@ const c = PrivateKey.fromRandom() // never hosted
 const d = PrivateKey.fromRandom()
 const e = PrivateKey.fromRandom()
 
-// 1. Seed.
+// 1. The hosted keys register through onboard (all at once): 202 each, no certifier runs.
 {
-  const hosted = people.flatMap((p) => [keyHex(p.b), keyHex(p.f)])
-  if (oneSat) hosted.push(keyHex(e))
-  const keys = Object.fromEntries(hosted.map((h, i) => [h, `h${i}`]))
-  const bytes = dagCbor.encode({ kind: 'onboard-index', handles: {}, keys })
-  const cid = CID.createV1(dagCbor.code, await sha256.digest(bytes))
-  const af = new AuthFetch(new ProtoWallet(PrivateKey.fromRandom()))
-  const post = async (path, body) => {
-    const r = await af.fetch(`${origin}${path}`, { method: 'POST', headers: { 'content-type': 'application/cbor' }, body: dagCbor.encode(body) })
-    const b = Buffer.from(await r.arrayBuffer())
-    expect(r.status === 200, `${path}: ${r.status} ${b.toString()}`)
-  }
-  await post('/kernel/claim', {})
-  await post('/kernel/objects', { records: [{ cid, bytes }] })
-  await post('/kernel/head', { name: 'onboard/index', tree: cid })
+  const list = people.flatMap((p, i) => [{ key: p.b, handle: `b${i}` }, { key: p.f, handle: `f${i}` }])
+  if (oneSat) list.push({ key: e, handle: 'e0' })
+  await Promise.all(list.map(async ({ key, handle }) => {
+    const w = new ProtoWallet(key)
+    const { signature } = await w.createSignature({
+      protocolID: [2, 'skein register'], keyID: handle, counterparty: 'anyone',
+      data: Utils.toArray(`register ${handle}@localhost`, 'utf8')
+    })
+    const r = await new AuthFetch(w).fetch(`${origin}/onboard/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: handle, identityKey: keyHex(key), signature: Utils.toHex(signature) })
+    })
+    const text = await r.text()
+    expect(r.status === 202 && JSON.parse(text).status === 'accepted', `register ${handle}: ${r.status} ${text}`)
+  }))
 }
 
 const out = { c: keyHex(c), runs: [], relay: null }
