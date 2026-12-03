@@ -10,7 +10,10 @@
 // BRC-42 child [2, "skein instance"], key ID = the instance's handle, counterparty self — the Node
 // host's src/host/signer.ts INSTANCE_PROTOCOL), or one key that every instance uses.
 //
-// Not here: libp2p peer keys, the service ([2, "skein provider"]) and certifier keys, BRC-103/104
+// A host service's own key ([2, "skein provider"], key ID the service's name, counterparty self — the
+// released host's providers' and the onboard certifier's derivation) is ProviderKey.
+//
+// Not here: libp2p peer keys, BRC-103/104
 // handshakes and sessions, reading settings, the dag-cbor wrap of the kernel's `wallet` request
 // (the engine's import), and any gate on the call code (the kernel's `wallet_calls` is the gate).
 package keys
@@ -32,6 +35,16 @@ var (
 	instanceProtocol = wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "skein instance"}
 	self             = wallet.Counterparty{Type: wallet.CounterpartyTypeSelf}
 )
+
+// providerProtocol: a host service's key is the master's child under it, key ID = the service's name.
+var providerProtocol = wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "skein provider"}
+
+// ProviderKey: the key of the host service named id ("status": the one that attests a rejection at
+// the node's /chain/rejected): the master's BRC-42 child [2, "skein provider"], key ID id,
+// counterparty self. A host keeping its master key keeps every service key.
+func ProviderKey(master *ec.PrivateKey, id string) (*ec.PrivateKey, error) {
+	return wallet.NewKeyDeriver(master).DerivePrivateKey(providerProtocol, id, self)
+}
 
 // Keys is the host's keys in one of the two modes. Safe for concurrent use.
 type Keys struct {

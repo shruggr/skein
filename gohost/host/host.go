@@ -17,6 +17,7 @@ package host
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -31,6 +32,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 
 	"github.com/shruggr/skein/gohost/admin"
 	"github.com/shruggr/skein/gohost/auth"
@@ -160,6 +163,8 @@ type Host struct {
 
 	nodeLess bool // started with no chain node: svc and dl are nil
 
+	status *ec.PrivateKey // the host's status service key (keys.ProviderKey(master, StatusKeyID))
+
 	network string // the home's (homeNetwork)
 }
 
@@ -222,6 +227,9 @@ func (h *Host) start(ctx context.Context) error {
 		return fmt.Errorf("host: the master key: %w", err)
 	}
 	h.ks = keys.Master(master, 0)
+	if h.status, err = keys.ProviderKey(master, StatusKeyID); err != nil {
+		return fmt.Errorf("host: the status key: %w", err)
+	}
 	// 4. The kernel.
 	h.rt = c.Runtime()
 	if h.eng, err = kernel.NewEngine(h.rt, kernelwasm.Bytes()); err != nil {
@@ -304,7 +312,9 @@ func (h *Host) start(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		in, err := h.m.Create(ctx, c.Node, img)
+		// The node made here grants the chain app's role `chain.status` ("the host's status service:
+		// posts a rejection (/chain/rejected); granted to its own key") to this host's status key.
+		in, err := h.m.CreateGranting(ctx, c.Node, img, map[string][]string{StatusRole: {hex.EncodeToString(h.status.PubKey().Compressed())}})
 		if err != nil {
 			return fmt.Errorf("host: making the node %q from %s: %w", c.Node, img, err)
 		}
@@ -589,6 +599,20 @@ func (h *Host) close() error {
 
 // Network: the home's network (main, test or regtest).
 func (h *Host) Network() string { return h.network }
+
+// StatusKeyID and StatusRole: the host's status service key is keys.ProviderKey(master,
+// StatusKeyID); a node this host makes grants it the chain app's role StatusRole, the one that may
+// post a rejection at /chain/rejected.
+const (
+	StatusKeyID = "status"
+	StatusRole  = "chain.status"
+)
+
+// StatusKey: the host's status service key — the key a rejection is attested by at the node's
+// /chain/rejected (a signed request; the kernel checks the signature and the role). A node made by
+// this host grants it StatusRole; a node made before that (or from elsewhere) may not, and then
+// the node refuses the attestation.
+func (h *Host) StatusKey() *ec.PrivateKey { return h.status }
 
 // Addr: the HTTP listener's address (nil when Config.Listen was "").
 func (h *Host) Addr() net.Addr { return h.addr }

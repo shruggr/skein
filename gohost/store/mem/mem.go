@@ -116,6 +116,20 @@ func (e *Engine) PutRecords(recs ...store.KV) error {
 	return nil
 }
 
+func (e *Engine) DeleteRecords(keys ...[]byte) error {
+	for _, k := range keys {
+		if err := store.CheckRecordKey(k); err != nil {
+			return err
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, k := range keys {
+		delete(e.records, string(k))
+	}
+	return nil
+}
+
 func (e *Engine) ScanRecords(prefix []byte, fn func(k, v []byte) error) error {
 	if err := store.CheckRecordKey(prefix); err != nil {
 		return err

@@ -27,11 +27,13 @@ func (e *FolderError) Error() string { return e.Path + ": " + e.Why }
 // ErrReadOnly: a write to the folder source (skein_boot only reads its source).
 var ErrReadOnly = errors.New("boot: the folder source is read-only")
 
-// file: one walked file — where it is on disk, its size when it was hashed, its git blob CID.
+// file: one walked file — where it is on disk, its size when it was hashed, its git blob CID; or a
+// file the host wrote itself (data: its bytes, no disk).
 type file struct {
 	disk string
 	size int64
 	blob cid.Cid
+	data []byte
 }
 
 // source is the store.Store handed to skein_boot as `src`: the walked folders' files as git blob
@@ -130,6 +132,23 @@ func (s *source) add(p string, size int64) (cid.Cid, error) {
 	return c, nil
 }
 
+// addBytes: a file the host made (not on disk) as a git blob; its CID.
+func (s *source) addBytes(b []byte) (cid.Cid, error) {
+	h := sha1.New()
+	h.Write(prefix(int64(len(b))))
+	h.Write(b)
+	c, err := blobCID(h)
+	if err != nil {
+		return cid.Undef, err
+	}
+	s.mu.Lock()
+	if _, ok := s.files[string(c.Bytes())]; !ok {
+		s.files[string(c.Bytes())] = file{size: int64(len(b)), blob: c, data: append([]byte(nil), b...)}
+	}
+	s.mu.Unlock()
+	return c, nil
+}
+
 func prefix(size int64) []byte { return []byte("blob " + strconv.FormatInt(size, 10) + "\x00") }
 
 // blobCID: CIDv1, codec git-raw, multihash sha1 of the git object hashed into h.
@@ -153,6 +172,10 @@ func (s *source) Get(c []byte) ([]byte, bool, error) {
 	pre := prefix(f.size)
 	obj := make([]byte, len(pre)+int(f.size))
 	copy(obj, pre)
+	if f.data != nil {
+		copy(obj[len(pre):], f.data)
+		return obj, true, nil
+	}
 	r, err := os.Open(f.disk)
 	if err != nil {
 		return nil, false, fmt.Errorf("boot: %s: %w", f.disk, err)

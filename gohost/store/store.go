@@ -94,6 +94,8 @@ type Engine interface {
 	Record(key []byte) (value []byte, ok bool, err error)
 	// PutRecords writes the records in one synced write.
 	PutRecords(recs ...KV) error
+	// DeleteRecords removes the records in one synced write (a key with no record: nothing).
+	DeleteRecords(keys ...[]byte) error
 	// ScanRecords calls fn for every host record whose key starts with prefix, in key order.
 	ScanRecords(prefix []byte, fn func(key, value []byte) error) error
 	// DeleteSet removes the set's memberships and pointers (block bytes stay: nothing collects

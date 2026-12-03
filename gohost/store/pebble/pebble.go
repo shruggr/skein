@@ -512,6 +512,26 @@ func (e *Engine) PutRecords(recs ...store.KV) error {
 	return b.Commit(pebble.Sync)
 }
 
+// DeleteRecords: one synced write removing the records.
+func (e *Engine) DeleteRecords(keys ...[]byte) error {
+	for _, k := range keys {
+		if err := store.CheckRecordKey(k); err != nil {
+			return err
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	b := e.db.NewBatch()
+	defer b.Close()
+	for _, k := range keys {
+		if err := b.Delete(k, nil); err != nil {
+			return err
+		}
+	}
+	return b.Commit(pebble.Sync)
+}
+
 // ScanRecords: every host record with the prefix, in key order.
 func (e *Engine) ScanRecords(prefix []byte, fn func(k, v []byte) error) error {
 	if err := store.CheckRecordKey(prefix); err != nil {

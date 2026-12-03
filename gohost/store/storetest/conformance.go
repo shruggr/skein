@@ -417,6 +417,22 @@ func Run(t *testing.T, eng Engine) {
 		if _, ok, _ := e.Record(store.InstanceKey("ov9")); ok {
 			t.Fatal("part of a refused PutRecords was written")
 		}
+		// DeleteRecords: the records go; an absent key is nothing; a refused key deletes nothing.
+		must(t, e.DeleteRecords(store.InstanceKey("ov2"), []byte("W"), store.InstanceKey("ov8")))
+		if _, ok, _ := e.Record(store.InstanceKey("ov2")); ok {
+			t.Fatal("a deleted record is present")
+		}
+		if err := e.DeleteRecords(store.InstanceKey("ov1"), []byte("bad")); !errors.Is(err, store.ErrNotRecord) {
+			t.Fatalf("DeleteRecords with a block key: %v", err)
+		}
+		got = nil
+		must(t, e.ScanRecords([]byte{'i'}, func(k, v []byte) error {
+			got = append(got, string(k)+"="+string(v))
+			return nil
+		}))
+		if fmt.Sprint(got) != "[iov1=one]" {
+			t.Fatalf("ScanRecords after DeleteRecords: %v", got)
+		}
 	})
 
 	t.Run("delete a set", func(t *testing.T) {

@@ -16,10 +16,14 @@ package boot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -120,6 +124,16 @@ func (m *Maker) unclaim(h string) {
 // save failed), or another error (the store, the keys, a dead kernel). Whatever the answer, a set
 // the attempt left with a state pointer and no record has been deleted again.
 func (m *Maker) Create(ctx context.Context, handle, image string) (Instance, error) {
+	return m.CreateGranting(ctx, handle, image, nil)
+}
+
+// CreateGranting: Create, with grants added to the image's etc/config.json as the kernel reads it
+// ({role: [identity key hex, …]}, each key added to the role's list when not in it already; the file
+// made when the image has none). The folder on disk is not written: the kernel is handed the changed
+// file in its place. The host uses it to grant its own service keys a role at the making of an
+// instance it makes itself (the node: `chain.status` to the host's status key; STATUS.md, 2026-11-14:
+// "A host MAY write the grant at creation"). Nil or empty grants: exactly Create.
+func (m *Maker) CreateGranting(ctx context.Context, handle, image string, grants map[string][]string) (Instance, error) {
 	if !filepath.IsAbs(image) {
 		return Instance{}, &FolderError{image, "the image folder must be an absolute path"}
 	}
@@ -136,7 +150,7 @@ func (m *Maker) Create(ctx context.Context, handle, image string) (Instance, err
 	if err := m.clearLeftover(handle); err != nil {
 		return Instance{}, err
 	}
-	ans, err := m.boot(ctx, handle, image)
+	ans, err := m.boot(ctx, handle, image, grants)
 	if err == nil {
 		var in Instance
 		if in, err = decode(handle, ans); err == nil {
@@ -155,7 +169,7 @@ func (m *Maker) Create(ctx context.Context, handle, image string) (Instance, err
 
 // boot: walk the image, call skein_boot; on a need, walk the entries asked for and call once more.
 // Returns the kernel's MADE answer bytes.
-func (m *Maker) boot(ctx context.Context, handle, image string) ([]byte, error) {
+func (m *Maker) boot(ctx context.Context, handle, image string, grants map[string][]string) ([]byte, error) {
 	identity, err := m.identity(ctx, handle)
 	if err != nil {
 		return nil, err
@@ -164,6 +178,11 @@ func (m *Maker) boot(ctx context.Context, handle, image string) ([]byte, error) 
 	files, err := src.walk(image)
 	if err != nil {
 		return nil, err
+	}
+	if len(grants) > 0 {
+		if files, err = granted(src, image, files, grants); err != nil {
+			return nil, err
+		}
 	}
 	now := time.Now()
 	args := map[string]any{
@@ -206,6 +225,68 @@ func (m *Maker) boot(ctx context.Context, handle, image string) ([]byte, error) 
 		}
 		args["apps"] = apps
 	}
+}
+
+// configPath: the image file the kernel reads an instance's defaults and grants from.
+const configPath = "etc/config.json"
+
+// granted: the walked image's file list with etc/config.json replaced by one whose `grants` carry
+// grants too (every other field as the image's file has it).
+func granted(src *source, image string, files []any, grants map[string][]string) ([]any, error) {
+	conf := map[string]json.RawMessage{}
+	disk := filepath.Join(image, filepath.FromSlash(configPath))
+	if b, err := os.ReadFile(disk); err == nil {
+		if err := json.Unmarshal(b, &conf); err != nil {
+			return nil, &FolderError{disk, "not a JSON object: " + err.Error()}
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, &FolderError{disk, err.Error()}
+	}
+	have := map[string][]string{}
+	if g, ok := conf["grants"]; ok {
+		if err := json.Unmarshal(g, &have); err != nil {
+			return nil, &FolderError{disk, "grants is not {<role>: [<key>, …]}: " + err.Error()}
+		}
+	}
+	for role, ks := range grants {
+		for _, k := range ks {
+			if !slices.Contains(have[role], k) {
+				have[role] = append(have[role], k)
+			}
+		}
+	}
+	g, err := json.Marshal(have)
+	if err != nil {
+		return nil, err
+	}
+	conf["grants"] = g
+	b, err := json.Marshal(conf)
+	if err != nil {
+		return nil, err
+	}
+	c, err := src.addBytes(b)
+	if err != nil {
+		return nil, err
+	}
+	entry := map[string]any{"path": configPath, "mode": "100644", "blob": c}
+	out := make([]any, 0, len(files)+1)
+	placed := false
+	for _, f := range files {
+		p, _ := f.(map[string]any)["path"].(string)
+		switch {
+		case placed:
+		case p == configPath:
+			out, placed = append(out, entry), true
+			continue
+		case p > configPath: // none in the image: in its place in the walk's order
+			out, placed = append(out, entry), true
+		}
+		out = append(out, f)
+	}
+	if !placed {
+		out = append(out, entry)
+	}
+	return out, nil
 }
 
 // identity: the instance key's public key, 33 bytes compressed (keys, H4). Only this goes to the
