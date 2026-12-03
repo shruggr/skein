@@ -13,6 +13,11 @@
 //    paging — A sends 7 to B's `paged`; B lists them in pages of 2; one page with maxPages 1 throws
 //    (the server said hasMore; listMessagesLite, which throws it as it is); a limit of 3; B acknowledges the 2nd and 4th; pages of 2 again list the
 //    other 5; an offset of 4 lists the last; listMessagesLite in pages of 2.
+//    permissions — B blocks A in `inbox`; the get, the blocked send (403 ERR_DELIVERY_BLOCKED, and the
+//    client's own refusal after its quote), the quote; B blocks the box and allows A: A sends, G is
+//    blocked; the list and a page of it; a positive fee refused (no payments yet); notifications: B
+//    denies A, the status, the peers; G's quote is 0 and its notification arrives (no 10-satoshi
+//    default); A's is refused; C (not hosted) may not set a permission but may ask for a quote.
 // 3. With a 1sat-sdk checkout, its relay.ts in place: D sends 3 to E, E lists them in one page (the
 //    paging keys of the answer ignored), acknowledges them, lists none.
 // Prints one JSON line for the Go test to check the instance's event index against. Any expectation
@@ -132,6 +137,67 @@ for (const [n, inst] of installs.entries()) {
     const lite = await B.listMessagesLite({ messageBox: box, host: base, pageSize: 2 })
     expect(same(lite.map((m) => m.body), ['p1', 'p3', 'p5', 'p6', 'p7']), `listMessagesLite in pages of 2: ${JSON.stringify(lite.map((m) => m.body))}`)
     run.pagedAcked = [all[1].id, all[3].id]
+  }
+
+  // Permissions (no payments: -1 blocked, 0 allowed; no permission is 0 for every box).
+  {
+    const G = client(p.g)
+    const C = client(c)
+    const box = 'inbox'
+    await B.setMessageBoxPermission({ messageBox: box, sender: run.a, recipientFee: -1 }, base)
+    const got = await B.getMessageBoxPermission({ recipient: run.b, messageBox: box, sender: run.a }, base)
+    expect(got != null && got.recipientFee === -1 && got.status === 'blocked' && got.sender === run.a && got.messageBox === box, `get A's: ${JSON.stringify(got)}`)
+    expect(Number.isFinite(Date.parse(got.createdAt)) && Number.isFinite(Date.parse(got.updatedAt)), `get times: ${JSON.stringify(got)}`)
+    const none = await B.getMessageBoxPermission({ recipient: run.b, messageBox: box }, base)
+    expect(none === null, `get box-wide before any: ${JSON.stringify(none)}`)
+    run.blocked = await refused(A.sendMessage({ recipient: run.b, messageBox: box, body: 'blocked 1' }, base), 'a send A is blocked from')
+    expect(run.blocked.includes('HTTP 403 (ERR_DELIVERY_BLOCKED)'), `blocked send: ${run.blocked}`)
+    run.blockedChecked = await refused(A.sendMessage({ recipient: run.b, messageBox: box, body: 'blocked 2', checkPermissions: true }, base), 'a checked send A is blocked from')
+    expect(run.blockedChecked.includes('You have been blocked'), `blocked checked send: ${run.blockedChecked}`)
+    const q = await A.getMessageBoxQuote({ recipient: run.b, messageBox: box }, base)
+    expect(q.recipientFee === -1 && q.deliveryFee === 0 && typeof q.deliveryAgentIdentityKey === 'string', `quote: ${JSON.stringify(q)}`)
+    run.agent = q.deliveryAgentIdentityKey
+    // Box-wide blocked, A allowed: A's own permission wins.
+    await B.setMessageBoxPermission({ messageBox: box, recipientFee: -1 }, base)
+    await B.setMessageBoxPermission({ messageBox: box, sender: run.a, recipientFee: 0 }, base)
+    const sent = await A.sendMessage({ recipient: run.b, messageBox: box, body: 'allowed 1', checkPermissions: true }, base)
+    expect(sent.status === 'success', `A's send after it is allowed: ${JSON.stringify(sent)}`)
+    run.gBlocked = await refused(G.sendMessage({ recipient: run.b, messageBox: box, body: 'blocked 3' }, base), 'a send G is blocked from (box-wide)')
+    expect(run.gBlocked.includes('HTTP 403 (ERR_DELIVERY_BLOCKED)'), `G's send: ${run.gBlocked}`)
+    const inbox = await B.listMessages({ messageBox: box, host: base })
+    expect(same(inbox.map((m) => m.body), ['allowed 1']) && inbox[0].sender === run.a, `B's inbox: ${JSON.stringify(inbox)}`)
+    const perms = await B.listMessageBoxPermissions(undefined, base)
+    expect(perms.length === 2 && perms[0].sender === null && perms[0].recipientFee === -1 && perms[1].sender === run.a && perms[1].recipientFee === 0 && perms[1].status === 'always_allow', `list: ${JSON.stringify(perms)}`)
+    const page = await B.listMessageBoxPermissions({ messageBox: box, limit: 1, offset: 1 }, base)
+    expect(page.length === 1 && page[0].sender === run.a, `list page: ${JSON.stringify(page)}`)
+    // No payments yet: a positive fee is refused when it is set.
+    run.paid = await refused(B.setMessageBoxPermission({ messageBox: box, recipientFee: 5 }, base), 'a positive fee')
+    expect(run.paid.includes('HTTP 400') && run.paid.includes('does not take payments'), `a positive fee: ${run.paid}`)
+    // notifications: no 10-satoshi default here; a peer denied is blocked.
+    await B.denyNotificationsFromPeer(run.a, base)
+    const st = await B.checkPeerNotificationStatus(run.a, base)
+    expect(st != null && st.status === 'blocked', `notification status of A: ${JSON.stringify(st)}`)
+    const peers = await B.listPeerNotifications(base)
+    expect(peers.length === 1 && peers[0].sender === run.a && peers[0].messageBox === 'notifications', `notification peers: ${JSON.stringify(peers)}`)
+    const nq = await G.getMessageBoxQuote({ recipient: run.b, messageBox: 'notifications' }, base)
+    expect(nq.recipientFee === 0, `notifications quote for G: ${JSON.stringify(nq)}`)
+    const note = await G.sendNotification(run.b, 'n1', base)
+    expect(note.status === 'success', `G's notification: ${JSON.stringify(note)}`)
+    const notes = await B.listMessages({ messageBox: 'notifications', host: base })
+    expect(same(notes.map((m) => m.body), ['n1']), `B's notifications: ${JSON.stringify(notes)}`)
+    run.aNotify = await refused(A.sendNotification(run.b, 'n2', base), "A's notification (denied)")
+    // A box whose name the query string must escape (a space, a slash, a non-ASCII letter).
+    const odd = 'box two/\u00e9'
+    await B.setMessageBoxPermission({ messageBox: odd, sender: run.g, recipientFee: -1 }, base)
+    const oddGot = await B.getMessageBoxPermission({ recipient: run.b, messageBox: odd, sender: run.g }, base)
+    expect(oddGot != null && oddGot.messageBox === odd && oddGot.recipientFee === -1, `get of an escaped box: ${JSON.stringify(oddGot)}`)
+    const oddList = await B.listMessageBoxPermissions({ messageBox: odd }, base)
+    expect(oddList.length === 1 && oddList[0].sender === run.g, `list of an escaped box: ${JSON.stringify(oddList)}`)
+    // A key with no mailbox here manages nothing; it may still ask for a quote.
+    run.cSet = await refused(C.setMessageBoxPermission({ messageBox: box, recipientFee: -1 }, base), "C's set")
+    expect(run.cSet.includes('HTTP 403'), `C's set: ${run.cSet}`)
+    const cq = await C.getMessageBoxQuote({ recipient: run.b, messageBox: box }, base)
+    expect(cq.recipientFee === -1, `C's quote (box-wide blocked): ${JSON.stringify(cq)}`)
   }
 
   out.runs.push(run)

@@ -429,6 +429,11 @@ type mbAPIRun struct {
 	PagedIDs                         []string `json:"pagedIds"`
 	PagedAcked                       []string `json:"pagedAcked"`
 	OnePage                          string   `json:"onePage"`
+	Agent                            string
+	Blocked, BlockedChecked          string
+	GBlocked                         string `json:"gBlocked"`
+	Paid, ANotify                    string
+	CSet                             string `json:"cSet"`
 }
 
 type mbAPIRelay struct {
@@ -440,6 +445,14 @@ type mbAPIOut struct {
 	C     string
 	Runs  []mbAPIRun
 	Relay *mbAPIRelay
+}
+
+// mbPerm: a permission fact's name (sender "" for the box-wide one).
+func mbPerm(recipient, box, sender string) string {
+	if sender == "" {
+		sender = "all"
+	}
+	return "messagebox/perm/" + recipient + "/" + hex.EncodeToString([]byte(box)) + "/" + sender
 }
 
 func mbCids(rows []mbRow) []string {
@@ -474,6 +487,62 @@ func mbAPICheck(t testing.TB, out mbAPIOut, oneSat bool, q func(map[string]any) 
 			t.Fatalf("%s: paged ack facts %v", r.Install, acks)
 		}
 		facts += 8
+
+		// Permissions: the facts of the sets that were taken, none of the refused ones.
+		sender := func(row mbRow) string {
+			b, _ := row.rec["sender"].([]byte)
+			return hex.EncodeToString(b)
+		}
+		fee := func(row mbRow) int64 { f, _ := row.rec["fee"].(int64); return f }
+		permA := q(map[string]any{"name": mbPerm(r.B, "inbox", r.A)})
+		if len(permA) != 2 || fee(permA[0]) != -1 || fee(permA[1]) != 0 || sender(permA[1]) != r.A ||
+			permA[1].rec["created"] != permA[0].rec["at"] || permA[0].rec["created"] != permA[0].rec["at"] {
+			t.Fatalf("%s: A's inbox permission facts %v", r.Install, permA)
+		}
+		wide := q(map[string]any{"name": mbPerm(r.B, "inbox", "")})
+		if len(wide) != 1 || fee(wide[0]) != -1 || wide[0].rec["sender"] != nil || wide[0].rec["box"] != "inbox" {
+			t.Fatalf("%s: the box-wide inbox permission facts %v", r.Install, wide)
+		}
+		note := q(map[string]any{"name": mbPerm(r.B, "notifications", r.A)})
+		if len(note) != 1 || fee(note[0]) != -1 {
+			t.Fatalf("%s: A's notifications permission facts %v", r.Install, note)
+		}
+		if odd := q(map[string]any{"name": mbPerm(r.B, "box two/\u00e9", r.G)}); len(odd) != 1 || odd[0].rec["box"] != "box two/\u00e9" {
+			t.Fatalf("%s: the escaped box's permission facts %v", r.Install, odd)
+		}
+		if n := len(q(map[string]any{"prefix": "messagebox/perm/" + r.B + "/"})); n != 5 {
+			t.Fatalf("%s: %d permission facts of B, want 5 (the positive fee refused)", r.Install, n)
+		}
+		for _, k := range []string{r.A, r.G, out.C} {
+			if n := len(q(map[string]any{"prefix": "messagebox/perm/" + k + "/"})); n != 0 {
+				t.Fatalf("%s: %d permission facts of %s", r.Install, n, k)
+			}
+		}
+		// The blocked sends left nothing: B's inbox holds A's one allowed message; its notifications G's.
+		inbox := q(map[string]any{"name": mbName("in", r.B, "inbox")})
+		if len(inbox) != 1 || sender(inbox[0]) != r.A {
+			t.Fatalf("%s: B's inbox in facts %v", r.Install, inbox)
+		}
+		notes := q(map[string]any{"name": mbName("in", r.B, "notifications")})
+		if len(notes) != 1 || sender(notes[0]) != r.G {
+			t.Fatalf("%s: B's notifications in facts %v", r.Install, notes)
+		}
+		for _, x := range []struct{ what, got, want string }{
+			{"blocked send", r.Blocked, "HTTP 403 (ERR_DELIVERY_BLOCKED)"},
+			{"blocked checked send", r.BlockedChecked, "You have been blocked"},
+			{"G's blocked send", r.GBlocked, "HTTP 403 (ERR_DELIVERY_BLOCKED)"},
+			{"positive fee", r.Paid, "does not take payments"},
+			{"C's set", r.CSet, "HTTP 403"},
+			{"A's denied notification", r.ANotify, "You have been blocked"},
+		} {
+			if !strings.Contains(x.got, x.want) {
+				t.Fatalf("%s: %s: %q, want %q", r.Install, x.what, x.got, x.want)
+			}
+		}
+		if len(r.Agent) != 66 {
+			t.Fatalf("%s: the quote's delivery agent %q", r.Install, r.Agent)
+		}
+		facts += 5 + 2
 	}
 	if oneSat {
 		r := out.Relay
