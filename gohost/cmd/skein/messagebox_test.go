@@ -326,3 +326,177 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 		t.Fatalf("%d messagebox facts, want %d", n, facts)
 	}
 }
+
+// ------------------------------------------------------------------ the rest of the standard API (L3)
+
+// TestBinaryMessageboxAPI: the rest of the standard MessageBox API that the app serves
+// (skein-messagebox L3; agent-env plans/accounts-next/wp/L3-plan.md) through the BUILT binary, as
+// TestBinaryMessagebox runs it (its own home and instance), the clients as they are run by
+// testdata/messagebox-api.mjs; then the instance's event index. The same variables and rules.
+func TestBinaryMessageboxAPI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signals")
+	}
+	apptest.App(t, messageboxEnv, "bin/messagebox.wasm")
+	appRoot := os.Getenv(messageboxEnv)
+	if _, err := os.Stat(filepath.Join(appRoot, "zig-out", "dist", "messagebox", "etc", "app.json")); err != nil {
+		t.Fatalf("%s=%s: no zig-out/dist/messagebox (run zig build dist there): %v", messageboxEnv, appRoot, err)
+	}
+	node, modules, oneSat := mbClients(t)
+	bin := filepath.Join(t.TempDir(), "skein")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	ln.Close()
+	home := filepath.Join(t.TempDir(), "home")
+	p := runHost(t, bin, "-home", home, "-listen", "127.0.0.1:"+port)
+	if out, err := exec.Command(bin, "create", "-home", home, mbHandle, filepath.Join(appRoot, "image")).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"accounts"`) {
+		t.Fatalf("create: %v %s", err, out)
+	}
+	raw := mbHarnessRaw(t, node, filepath.Join("testdata", "messagebox-api.mjs"), "http://"+mbHandle+".localhost:"+port, modules, oneSat)
+	p.cmd.Process.Signal(syscall.SIGTERM)
+	if code := p.wait(t); code != 0 {
+		t.Fatalf("exit %d\n%s", code, p.log)
+	}
+	var out mbAPIOut
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("the clients said %q: %v", raw, err)
+	}
+
+	h, err := host.Start(context.Background(), host.Config{Home: home, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := h.Stop(ctx); err != nil {
+			t.Errorf("stop: %v", err)
+		}
+	}()
+	mbAPICheck(t, out, oneSat != "", func(q map[string]any) []mbRow {
+		var rows []mbRow
+		err := h.Pool().View(context.Background(), mbHandle, func(c *pool.Call) error {
+			r, err := c.Op("events", q)
+			if err != nil {
+				return err
+			}
+			if r.Error != "" {
+				t.Fatalf("events %v: %s", q, r.Error)
+			}
+			v, err := r.Value()
+			if err != nil {
+				return err
+			}
+			rows = mbRows(t, v)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	})
+}
+
+// mbHarnessRaw: a harness against origin; its JSON line, as printed.
+func mbHarnessRaw(t *testing.T, node, script, origin, modules, oneSat string) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	args := []string{script, origin, modules}
+	if oneSat != "" {
+		args = append(args, oneSat)
+	}
+	cmd := exec.CommandContext(ctx, node, args...)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	stdout, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("the clients: %v\n%s", err, stderr.String())
+	}
+	return stdout
+}
+
+type mbAPIRun struct {
+	Install, Client, Sdk, A, G, B, F string
+	PagedIDs                         []string `json:"pagedIds"`
+	PagedAcked                       []string `json:"pagedAcked"`
+	OnePage                          string   `json:"onePage"`
+}
+
+type mbAPIRelay struct {
+	File, Sha256, Sdk, D, E string
+	IDs                     []string `json:"ids"`
+}
+
+type mbAPIOut struct {
+	C     string
+	Runs  []mbAPIRun
+	Relay *mbAPIRelay
+}
+
+func mbCids(rows []mbRow) []string {
+	out := []string{}
+	for _, r := range rows {
+		out = append(out, r.cid)
+	}
+	return out
+}
+
+// mbAPICheck: what the clients did, and the instance's event index after it.
+func mbAPICheck(t testing.TB, out mbAPIOut, oneSat bool, q func(map[string]any) []mbRow) {
+	t.Helper()
+	want := 1
+	if oneSat {
+		want = 2
+	}
+	if len(out.Runs) != want {
+		t.Fatalf("%d stock-client runs, want %d", len(out.Runs), want)
+	}
+	facts := 0
+	for _, r := range out.Runs {
+		t.Logf("stock client: @bsv/message-box-client %s on @bsv/sdk %s (%s)", r.Client, r.Sdk, r.Install)
+		// Paging: 7 in facts, the ids the client listed; one ack fact, the floor none (the oldest is
+		// not acknowledged), above the 2nd and the 4th.
+		paged := q(map[string]any{"name": mbName("in", r.B, "paged")})
+		if !same(mbCids(paged), r.PagedIDs) || len(paged) != 7 {
+			t.Fatalf("%s: paged in facts %v, the client listed %v", r.Install, mbCids(paged), r.PagedIDs)
+		}
+		acks := q(map[string]any{"name": mbName("ack", r.B, "paged")})
+		if len(acks) != 1 || acks[0].rec["floor"] != nil || !same(cidStrings(t, acks[0].rec["above"]), r.PagedAcked) || !same(r.PagedAcked, []string{r.PagedIDs[1], r.PagedIDs[3]}) {
+			t.Fatalf("%s: paged ack facts %v", r.Install, acks)
+		}
+		facts += 8
+	}
+	if oneSat {
+		r := out.Relay
+		if r == nil {
+			t.Fatal("the relay did not run")
+		}
+		t.Logf("1sat-sdk relay %s (sha256 %s) on @bsv/sdk %s", r.File, r.Sha256, r.Sdk)
+		in := q(map[string]any{"name": mbName("in", r.E, "paged-cbor")})
+		if !same(mbCids(in), r.IDs) || len(in) != 3 {
+			t.Fatalf("relay: in facts %v, sent %v", mbCids(in), r.IDs)
+		}
+		acks := q(map[string]any{"name": mbName("ack", r.E, "paged-cbor")})
+		if len(acks) != 1 {
+			t.Fatalf("relay: %d ack facts", len(acks))
+		}
+		if f, ok := acks[0].rec["floor"].(map[string]any); !ok || f["s"] != in[2].s || f["i"] != in[2].i {
+			t.Fatalf("relay: the floor %v, want the newest's place", acks[0].rec["floor"])
+		}
+		facts += 4
+	} else if out.Relay != nil {
+		t.Fatal("the relay ran without a 1sat-sdk checkout")
+	}
+	if n := len(q(map[string]any{"prefix": "messagebox/"})); n != facts {
+		t.Fatalf("%d messagebox facts, want %d", n, facts)
+	}
+}
