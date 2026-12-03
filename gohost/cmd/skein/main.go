@@ -1,10 +1,13 @@
 // Command skein: the skein host as one program.
 //
-//	skein run [-home DIR] [-listen ADDR] [-node-image DIR] [flags]   serve (-node-image makes the chain node)
+//	skein run [-home DIR] [-listen ADDR] [-node-image DIR] [-network N] [-headers URL] [flags]
+//	                                                                  serve (-node-image makes the chain node;
+//	                                                                  -headers follows a chaintracks service)
 //	skein create [-home DIR] <handle> <image>                         make an instance on the running host
 //	skein version                                                     what this binary is
 //
-// SKEIN_HOME names the home (store/, master.key, host.sock); -home overrides it; the default is
+// The run flags are gohost/hostflags (shared with every product binary). SKEIN_HOME names the home
+// (store/, master.key, network, host.sock); -home overrides it; the default is
 // ~/.skein.
 package main
 
@@ -24,17 +27,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
-	"strings"
 	"syscall"
 	"time"
 
-	"github.com/shruggr/skein/gohost/auth"
-	"github.com/shruggr/skein/gohost/boot"
 	"github.com/shruggr/skein/gohost/engine/wazero"
-	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/host"
+	"github.com/shruggr/skein/gohost/hostflags"
 	"github.com/shruggr/skein/gohost/kernelwasm"
-	"github.com/shruggr/skein/gohost/pool"
 )
 
 // stopGrace: how long a stop lets requests in flight finish before their connections are closed.
@@ -69,55 +68,13 @@ func cli(args []string, stdout, stderr io.Writer) int {
 	return 2
 }
 
-// hostNamesFlag: -host-name name=handle, repeatable (host.Config.HostNames, H2).
-type hostNamesFlag map[string]string
-
-func (f hostNamesFlag) String() string { return "" }
-
-func (f hostNamesFlag) Set(v string) error {
-	name, handle, ok := strings.Cut(v, "=")
-	if !ok || name == "" || handle == "" {
-		return fmt.Errorf("want <host name>=<handle>, got %q", v)
-	}
-	if _, dup := f[name]; dup {
-		return fmt.Errorf("the host name %q is given twice", name)
-	}
-	f[name] = handle
-	return nil
-}
-
 // defaultHome: SKEIN_HOME, else ~/.skein.
-func defaultHome() string {
-	if h := os.Getenv("SKEIN_HOME"); h != "" {
-		return h
-	}
-	d, err := os.UserHomeDir()
-	if err != nil {
-		return ".skein"
-	}
-	return filepath.Join(d, ".skein")
-}
+func defaultHome() string { return hostflags.DefaultHome(".skein") }
 
 func run(args []string, stderr io.Writer) int {
 	fl := flag.NewFlagSet("run", flag.ContinueOnError)
 	fl.SetOutput(stderr)
-	home := fl.String("home", defaultHome(), "the home: store/, master.key, host.sock (SKEIN_HOME)")
-	listen := fl.String("listen", "127.0.0.1:8080", "the HTTP address")
-	node := fl.String("node", boot.DefaultNode, "the chain node's handle")
-	nodeImage := fl.String("node-image", "", "on a home with no node: the image it is made from (etc/apps.json installs the chain app); none: the host runs no chain node")
-	domain := fl.String("domain", "localhost", "the domain written into every new instance's genesis")
-	kernels := fl.Int("kernels", runtime.GOMAXPROCS(0), "kernels running at once (the pool's size)")
-	kernelMemory := fl.Int("kernel-memory", pool.DefaultMaxMemory, "bytes of wasm memory past which a kernel is not reused")
-	cache := fl.Int64("cache", host.DefaultCache, "bytes of the store's block cache")
-	maxBody := fl.Int64("max-body", front.DefaultMaxBody, "the largest request body, bytes")
-	answerWait := fl.Duration("answer-wait", front.DefaultAnswerWait, "how long a request waits for its answer after the commit, then 202")
-	requestTimeout := fl.Duration("request-timeout", front.DefaultRequestTimeout, "the whole request")
-	maxSessions := fl.Int("max-sessions", auth.DefaultMaxSessions, "BRC-103 sessions kept over the host; past it the least recently used goes")
-	maxPerInstance := fl.Int("max-sessions-per-instance", auth.DefaultMaxPerInstance, "BRC-103 sessions kept per instance")
-	sessionIdle := fl.Duration("session-idle", auth.DefaultSessionIdle, "a BRC-103 session not used for this long is forgotten")
-	hostNames := hostNamesFlag{}
-	fl.Var(hostNames, "host-name", "`name=handle`: this exact host name names that instance (repeatable)")
-	level := fl.String("log-level", "info", "debug, info, warn or error")
+	r := hostflags.Register(fl, defaultHome())
 	if err := fl.Parse(args); err != nil {
 		return 2
 	}
@@ -125,12 +82,15 @@ func run(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "skein run: unexpected %q\n", fl.Arg(0))
 		return 2
 	}
-	var lv slog.Level
-	if err := lv.UnmarshalText([]byte(*level)); err != nil {
-		fmt.Fprintf(stderr, "skein run: -log-level: %v\n", err)
+	if err := r.Check(); err != nil {
+		fmt.Fprintf(stderr, "skein run: %v\n", err)
 		return 2
 	}
-	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: lv}))
+	log, err := r.Logger(stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "skein run: %v\n", err)
+		return 2
+	}
 
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
@@ -145,14 +105,16 @@ func run(args []string, stderr io.Writer) int {
 		case <-starting:
 		}
 	}()
-	h, err := host.Start(ctx, host.Config{Home: *home, Listen: *listen, Node: *node, NodeImage: *nodeImage, Domain: *domain,
-		Kernels: *kernels, KernelMemory: *kernelMemory, Cache: *cache, MaxBody: *maxBody,
-		AnswerWait: *answerWait, RequestTimeout: *requestTimeout, Log: log,
-		MaxSessions: *maxSessions, MaxSessionsPerInstance: *maxPerInstance, SessionIdle: *sessionIdle,
-		HostNames: hostNames})
+	h, err := host.Start(ctx, r.Config(log))
 	close(starting)
 	if err != nil {
 		log.Error("not started", "error", err)
+		return 1
+	}
+	follower, err := r.StartHeaders(ctx, h, log)
+	if err != nil {
+		log.Error("not started: the header follower", "error", err)
+		stopHost(h, log)
 		return 1
 	}
 	<-sig
@@ -162,6 +124,17 @@ func run(args []string, stderr io.Writer) int {
 		log.Warn("second signal: exiting now; the next start finishes what was half-done")
 		os.Exit(1)
 	}()
+	if follower != nil {
+		follower.Close()
+	}
+	if code := stopHost(h, log); code != 0 {
+		return code
+	}
+	return 0
+}
+
+// stopHost: Stop with the grace; 1 when it ended with an error.
+func stopHost(h *host.Host, log *slog.Logger) int {
 	sctx, scancel := context.WithTimeout(context.Background(), stopGrace)
 	defer scancel()
 	if err := h.Stop(sctx); err != nil {

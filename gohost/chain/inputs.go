@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ipfs/go-cid"
@@ -126,10 +127,36 @@ func holderOp(w *pool.Writer, op string, v any) (Tip, error) {
 		return Tip{}, err
 	}
 	if r.Error != "" {
+		if strings.HasSuffix(r.Error, ": Unconnected") {
+			return Tip{}, fmt.Errorf("%w: the header holder's %s: %s", ErrUnconnected, op, r.Error)
+		}
 		return Tip{}, fmt.Errorf("chain: the header holder's %s: %s", op, r.Error)
 	}
 	return tipOf(r)
 }
+
+// ErrUnconnected: a run of headers whose first header's parent is not on the holder's best chain
+// (the SDK chain module's error.Unconnected, the kernel's frame error `headers: Unconnected`). A
+// header source answers it by offering a run that starts lower (the competing branch from below
+// the fork). Any other refusal of a run (a bad header, a bad link inside the run) is not this.
+var ErrUnconnected = errors.New("chain: the run does not connect to the holder's best chain")
+
+// Tip: the header holder's record as it stands (Root undefined, Height 0: it holds nothing yet).
+// Taken on the holder's queue, so it is never half a TakeHeaders.
+func (s *Service) Tip(ctx context.Context) (Tip, error) {
+	s.hmu.Lock()
+	defer s.hmu.Unlock()
+	var tip Tip
+	err := s.p.Headers(ctx, s.network, func(w *pool.Writer) error {
+		var err error
+		tip, err = holderOp(w, "chain", nil)
+		return err
+	})
+	return tip, err
+}
+
+// Network: the header holder's network (Config.Network).
+func (s *Service) Network() string { return s.network }
 
 func tipOf(r kernel.Reply) (Tip, error) {
 	v, err := r.Value()

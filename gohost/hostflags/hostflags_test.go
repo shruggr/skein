@@ -1,4 +1,4 @@
-package main
+package hostflags
 
 import (
 	"flag"
@@ -8,10 +8,10 @@ import (
 
 // H2: -host-name name=handle, repeatable.
 func TestHostNameFlag(t *testing.T) {
-	parse := func(args ...string) (hostNamesFlag, error) {
+	parse := func(args ...string) (HostNames, error) {
 		fl := flag.NewFlagSet("run", flag.ContinueOnError)
 		fl.SetOutput(io.Discard)
-		m := hostNamesFlag{}
+		m := HostNames{}
 		fl.Var(m, "host-name", "")
 		return m, fl.Parse(args)
 	}

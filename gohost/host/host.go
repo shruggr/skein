@@ -50,9 +50,21 @@ import (
 	"github.com/shruggr/skein/gohost/store/pebble"
 )
 
-// Network: step 1 runs regtest only. It is written into every genesis and is the header holder's,
-// so a later change needs it stored per home; until then it is a constant, not a setting.
-const Network = "regtest"
+// The networks a home can be for: the header holder's genesis anchor and every genesis's
+// `defaults.walletNetwork` (kernel-zig boot_rules.zig: main, test or regtest).
+const (
+	Main    = "main"
+	Test    = "test"
+	Regtest = "regtest"
+)
+
+// NetworkName: the home's network file, `<home>/network` (one word and a newline, mode 0600). It is
+// written once, by the first start of a home, and never changed: the holder's record and every
+// genesis made on the home name that network.
+const NetworkName = "network"
+
+// ErrNetwork: a start whose Config.Network is not the home's, or names no network.
+var ErrNetwork = errors.New("host: the network")
 
 // DefaultCache: Pebble's block cache (research F §4.4, §6: Pebble's 8 MB held almost nothing of a
 // node's working set; 256 MB gave 95 % hits and a registration −30 % on disk while holding ≈15 MB).
@@ -79,6 +91,11 @@ type Config struct {
 	Node      string // the node's handle; "" → boot.DefaultNode
 	NodeImage string // the image the node is made from on a home that has none; "" → none is made (node-less)
 	Domain    string // passed into every genesis; "" → "localhost"
+	// Network: main, test or regtest — the home's, stored in <home>/network by its first start (see
+	// NetworkName). "": the home's stored network; a NEW home given none is regtest, and a home made
+	// before the file existed (a store and no file) is regtest, which every such home is. A value
+	// that is not the stored one: the start is refused (ErrNetwork), nothing opened.
+	Network string
 
 	Kernels      int   // the pool's Size; 0 → GOMAXPROCS
 	KernelMemory int   // the pool's MaxMemory; 0 → pool.DefaultMaxMemory
@@ -142,6 +159,8 @@ type Host struct {
 	stopErr  error
 
 	nodeLess bool // started with no chain node: svc and dl are nil
+
+	network string // the home's (homeNetwork)
 }
 
 // Start: the START sequence (wp/H8-plan.md §2). On any failure everything it opened is closed again
@@ -185,6 +204,12 @@ func (h *Host) start(ctx context.Context) error {
 	if err := checkHome(c.Home, h.log); err != nil {
 		return err
 	}
+	// 1b. The home's network (stored by its first start).
+	network, err := homeNetwork(c.Home, c.Network)
+	if err != nil {
+		return err
+	}
+	h.network = network
 	// 2. The store.
 	st, err := pebble.Open(filepath.Join(c.Home, StoreDir), pebble.Options{Node: c.Node, CacheSize: c.Cache})
 	if err != nil {
@@ -248,7 +273,7 @@ func (h *Host) start(ctx context.Context) error {
 	fo := front.Options{Pool: h.p, Store: st, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
 		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames}
 	if !h.nodeLess {
-		if h.svc, err = chain.New(h.p, chain.Config{Node: c.Node, Network: Network, Broadcaster: c.Broadcaster, Log: h.log}); err != nil {
+		if h.svc, err = chain.New(h.p, chain.Config{Node: c.Node, Network: h.network, Broadcaster: c.Broadcaster, Log: h.log}); err != nil {
 			return err
 		}
 		if h.dl, err = deliver.New(deliver.Config{Pool: h.p, Store: st, Node: c.Node, Log: h.log}); err != nil {
@@ -256,7 +281,7 @@ func (h *Host) start(ctx context.Context) error {
 		}
 		fo.Chain, fo.Deliver = h.svc, h.dl
 	}
-	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Domain: c.Domain, Network: Network, Node: c.Node, Log: h.log})
+	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Domain: c.Domain, Network: h.network, Node: c.Node, Log: h.log})
 	h.fr = front.New(fo)
 	// 7. The node.
 	switch {
@@ -398,6 +423,59 @@ func checkHome(home string, log *slog.Logger) error {
 	return nil
 }
 
+// ValidNetwork: whether n is one of main, test, regtest.
+func ValidNetwork(n string) bool { return n == Main || n == Test || n == Regtest }
+
+// HomeNetwork: the network stored in home's network file; ok false when the home has none (a new
+// home, or one made before the file existed). A file that names no network is an error.
+func HomeNetwork(home string) (network string, ok bool, err error) {
+	b, err := os.ReadFile(filepath.Join(home, NetworkName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	} else if err != nil {
+		return "", false, fmt.Errorf("%w: %v", ErrNetwork, err)
+	}
+	n := strings.TrimSpace(string(b))
+	if !ValidNetwork(n) {
+		return "", false, fmt.Errorf("%w: %s names %q, not main, test or regtest", ErrNetwork, filepath.Join(home, NetworkName), n)
+	}
+	return n, true, nil
+}
+
+// homeNetwork: the home's network. Stored: it, and a different want is refused. Not stored: want
+// ("" → regtest), written to the file — on a new home, and on a home made before the file existed
+// (it has a store), which is regtest whatever is wanted (a different want is refused, nothing
+// written).
+func homeNetwork(home, want string) (string, error) {
+	if want != "" && !ValidNetwork(want) {
+		return "", fmt.Errorf("%w: %q is not main, test or regtest", ErrNetwork, want)
+	}
+	stored, ok, err := HomeNetwork(home)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		if want != "" && want != stored {
+			return "", fmt.Errorf("%w: the home %s is for %s; started for %s (a home is one network for good)", ErrNetwork, home, stored, want)
+		}
+		return stored, nil
+	}
+	n := want
+	if _, err := os.Stat(filepath.Join(home, StoreDir)); err == nil {
+		// A home made before the network file: regtest, the only network such a home could be.
+		if want != "" && want != Regtest {
+			return "", fmt.Errorf("%w: the home %s was made before homes stored their network, so it is regtest; started for %s", ErrNetwork, home, want)
+		}
+		n = Regtest
+	} else if n == "" {
+		n = Regtest
+	}
+	if err := os.WriteFile(filepath.Join(home, NetworkName), []byte(n+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("%w: writing %s: %v", ErrNetwork, filepath.Join(home, NetworkName), err)
+	}
+	return n, nil
+}
+
 // checkHostNames: every host name and handle non-empty, and no two names the same host
 // (front.HostKey).
 func checkHostNames(m map[string]string) error {
@@ -508,6 +586,9 @@ func (h *Host) close() error {
 	}
 	return errors.Join(errs...)
 }
+
+// Network: the home's network (main, test or regtest).
+func (h *Host) Network() string { return h.network }
 
 // Addr: the HTTP listener's address (nil when Config.Listen was "").
 func (h *Host) Addr() net.Addr { return h.addr }
