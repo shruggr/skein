@@ -5,7 +5,7 @@
 //	skein version                                                     what this binary is
 //
 // SKEIN_HOME names the home (store/, master.key, host.sock); -home overrides it; the default is
-// ~/.skein-next (never ~/.skein, the released host's home).
+// ~/.skein.
 package main
 
 import (
@@ -86,16 +86,16 @@ func (f hostNamesFlag) Set(v string) error {
 	return nil
 }
 
-// defaultHome: SKEIN_HOME, else ~/.skein-next.
+// defaultHome: SKEIN_HOME, else ~/.skein.
 func defaultHome() string {
 	if h := os.Getenv("SKEIN_HOME"); h != "" {
 		return h
 	}
 	d, err := os.UserHomeDir()
 	if err != nil {
-		return ".skein-next"
+		return ".skein"
 	}
-	return filepath.Join(d, ".skein-next")
+	return filepath.Join(d, ".skein")
 }
 
 func run(args []string, stderr io.Writer) int {

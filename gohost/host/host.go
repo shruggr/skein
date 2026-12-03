@@ -380,41 +380,17 @@ func (h *Host) recoverAll(ctx context.Context, handles []string) error {
 	return nil
 }
 
-// checkHome: the home is made 0700 when absent. An existing home is this host's when it is empty
-// or holds this host's store/ (the store is opened before any other file of the home is written);
-// anything else — e.g. the released skein host's home, which holds host.db, store.sqlite and
-// host.env and no store/ — is refused, nothing written into it. The master key file is no part of
-// this judgement: the key and the store have nothing to do with each other, so a home holding a
-// key and no store (a key brought from another host before the first start) is this host's, the
-// key used as it is and the store made beside it. Group or other permission bits on the home: a
-// warning (the admin socket's only guard is its 0600 mode, set after bind).
+// checkHome: the home is made 0700 when absent. An existing home is used as it is, whatever it
+// holds: there is one home for the host, whichever version of it runs there. The store is made
+// beside what is there (the released skein host's host.db, store.sqlite and host.env are left
+// alone), and the master key file found there is the key: the key and the store have nothing to
+// do with each other. Group or other permission bits on the home: a warning (the admin socket's
+// only guard is its 0600 mode, set after bind).
 func checkHome(home string, log *slog.Logger) error {
-	entries, err := os.ReadDir(home)
-	if errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.ReadDir(home); errors.Is(err, fs.ErrNotExist) {
 		return os.MkdirAll(home, 0o700)
-	}
-	if err != nil {
+	} else if err != nil {
 		return fmt.Errorf("host: the home %s: %w", home, err)
-	}
-	others := make([]string, 0, len(entries)) // what the home holds besides the key file
-	for _, e := range entries {
-		if e.Name() != keys.MasterKeyName {
-			others = append(others, e.Name())
-		}
-	}
-	if len(others) > 0 {
-		st, err := os.Stat(filepath.Join(home, StoreDir))
-		if err != nil || !st.IsDir() {
-			names := make([]string, 0, 4)
-			for i, n := range others {
-				if i == 4 {
-					names = append(names, "…")
-					break
-				}
-				names = append(names, n)
-			}
-			return fmt.Errorf("host: %s holds files (%s) and no %s/: it is not this host's home (it may be the released skein host's); give another SKEIN_HOME", home, strings.Join(names, ", "), StoreDir)
-		}
 	}
 	if st, err := os.Stat(home); err == nil && st.Mode().Perm()&0o077 != 0 {
 		log.Warn("host: the home can be read by others than its owner (0700 is expected)", "home", home, "mode", st.Mode().Perm().String())

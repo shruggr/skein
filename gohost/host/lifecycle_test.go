@@ -23,9 +23,9 @@ func wazeroOnly() enginetest.Backend { return enginetest.Backends()[0] }
 // START on homes: no node and no image → started node-less (WP-H10); with the image → the node
 // made; a second start keeps it (the image not used); a changed node setting with an image → the
 // node not made beside the instance that holds the chain app, the message naming it; the same with
-// no image → a node-less start with a Warn naming it; the released host's home → refused with
-// nothing written; a home holding a key and no store → started on that key; the store held by
-// another host → refused.
+// no image → a node-less start with a Warn naming it; the released host's home → the same home:
+// started on its key, its files left alone; a home holding a key and no store → started on that
+// key; the store held by another host → refused.
 func TestStartHomes(t *testing.T) {
 	b := wazeroOnly()
 	chainImg := image(t, apptest.Chain(t))
@@ -78,22 +78,29 @@ func TestStartHomes(t *testing.T) {
 		t.Fatal("node2 was made")
 	}
 	stop(t, h)
-	// the released host's home: files and no store/
+	// the released host's home (its files and no store/): the same home. The host starts in it, on
+	// the key that is there; that host's files are left as they are and the store is made beside them.
 	old := filepath.Join(t.TempDir(), "old")
 	os.MkdirAll(old, 0o700)
+	const oldKey = "1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff001\n"
 	os.WriteFile(filepath.Join(old, "host.db"), []byte("x"), 0o600)
-	os.WriteFile(filepath.Join(old, "master.key"), []byte("y"), 0o600)
+	os.WriteFile(filepath.Join(old, "host.env"), []byte("SKEIN_NETWORK=test\n"), 0o600)
+	os.WriteFile(filepath.Join(old, keys.MasterKeyName), []byte(oldKey), 0o600)
 	rel := cfg
-	rel.Home = old
-	rel.NodeImage = chainImg
-	if _, err := Start(context.Background(), rel); err == nil || !strings.Contains(err.Error(), "not this host's home") {
-		t.Fatalf("%v", err)
+	rel.Home, rel.NodeImage = old, ""
+	h, err = Start(context.Background(), rel)
+	if err != nil {
+		t.Fatalf("the released host's home: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(old, StoreDir)); err == nil {
-		t.Fatal("a store was written into the released host's home")
+	stop(t, h)
+	if st, err := os.Stat(filepath.Join(old, StoreDir)); err != nil || !st.IsDir() {
+		t.Fatalf("no store was made in the released host's home: %v", err)
 	}
-	if b, _ := os.ReadFile(filepath.Join(old, "master.key")); string(b) != "y" {
-		t.Fatal("the released host's key file was touched")
+	if b, _ := os.ReadFile(filepath.Join(old, keys.MasterKeyName)); string(b) != oldKey {
+		t.Fatal("the key file of the home was rewritten")
+	}
+	if b, _ := os.ReadFile(filepath.Join(old, "host.db")); string(b) != "x" {
+		t.Fatal("the released host's file was touched")
 	}
 	// a key and no store: the key and the store have nothing to do with each other. A home holding
 	// only a master key (brought from another host before the first start) starts: the key is used
