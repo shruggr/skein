@@ -1,8 +1,8 @@
 // Package hostflags: the `run` flags every binary built on the host shares (the stock `skein` and
 // each product binary: skein-opns, later Open Exchange's), defined once so they read the same
 // everywhere — the home, listening, the node, the domain, host names, the network, the header
-// source, the pool, the store, request and session bounds, the log level — and what they make: a
-// host.Config, a logger, the header follower.
+// source, the broadcaster, the pool, the store, request and session bounds, the log level — and what
+// they make: a host.Config, a logger, the header follower, the broadcast service.
 //
 // A product registers these on its own FlagSet, adds its own flags beside them, parses, and builds
 // its host from Run.Config. Nothing here starts a host or reads a home.
@@ -15,16 +15,20 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
+	"github.com/b-open-io/1sat-stack/pkg/arcadeclient"
 	ctclient "github.com/bsv-blockchain/go-chaintracks/client"
+	"github.com/bsv-blockchain/go-sdk/transaction/broadcaster"
 
 	"github.com/shruggr/skein/gohost/auth"
 	"github.com/shruggr/skein/gohost/boot"
+	"github.com/shruggr/skein/gohost/broadcast"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/headers"
 	"github.com/shruggr/skein/gohost/host"
@@ -40,6 +44,9 @@ type Run struct {
 	Domain    string
 	Network   string
 	Headers   string
+	Arc       string // -arc: the broadcaster's API (POST /tx, GET /tx/<txid>)
+	ArcEvents string // -arc-events: the broadcaster's status stream (GET /events)
+	ArcToken  string // -arc-token: the callback token; "" → the home's arc.token, made once
 
 	Kernels        int
 	KernelMemory   int
@@ -79,6 +86,9 @@ func Register(fs *flag.FlagSet, home string) *Run {
 	fs.StringVar(&r.Domain, "domain", "localhost", "the domain written into every new instance's genesis")
 	fs.StringVar(&r.Network, "network", "", "main, test or regtest: written into a new home and checked on every later start (none: the home's own; a new home is then regtest)")
 	fs.StringVar(&r.Headers, "headers", "", "a chaintracks service the header follower reads raw headers from (go-chaintracks' client: the URL under which /v2/... is served, e.g. http://127.0.0.1:3014/chaintracks); none: no header follower")
+	fs.StringVar(&r.Arc, "arc", "", "the broadcaster (an ARC/Arcade API: POST /tx, GET /tx/<txid>) every transaction the node holds unproven is sent to, through go-sdk's ARC client; none: broadcasts are sent nowhere (needs -arc-events)")
+	fs.StringVar(&r.ArcEvents, "arc-events", "", "the broadcaster's status stream (Arcade's /events; its SSE listener), read with 1sat-stack's arcadeclient (needs -arc)")
+	fs.StringVar(&r.ArcToken, "arc-token", "", "the callback token the broadcaster scopes its stream by; none: <home>/arc.token, made once")
 	fs.IntVar(&r.Kernels, "kernels", runtime.GOMAXPROCS(0), "kernels running at once (the pool's size)")
 	fs.IntVar(&r.KernelMemory, "kernel-memory", pool.DefaultMaxMemory, "bytes of wasm memory past which a kernel is not reused")
 	fs.Int64Var(&r.Cache, "cache", host.DefaultCache, "bytes of the store's block cache")
@@ -97,6 +107,12 @@ func Register(fs *flag.FlagSet, home string) *Run {
 func (r *Run) Check() error {
 	if r.Network != "" && !host.ValidNetwork(r.Network) {
 		return fmt.Errorf("-network %q: want main, test or regtest", r.Network)
+	}
+	if (r.Arc == "") != (r.ArcEvents == "") {
+		return errors.New("-arc and -arc-events go together (the broadcaster's API and its status stream)")
+	}
+	if r.ArcToken != "" && r.Arc == "" {
+		return errors.New("-arc-token without -arc")
 	}
 	return nil
 }
@@ -136,6 +152,28 @@ func (r *Run) StartHeaders(ctx context.Context, h *host.Host, log *slog.Logger) 
 	f.Start(ctx)
 	log.Info("headers: following", "source", r.Headers, "network", h.Network())
 	return f, nil
+}
+
+// Broadcast: the broadcaster and status intake over -arc and -arc-events (nil, nil when -arc is not
+// given: the host then logs each broadcast as sent nowhere). Make it before host.Start and give it to
+// host.Config.Broadcaster; Start it on the started host; Close it before the host's Stop. go-sdk's
+// ARC client posts (with the callback token and full status updates); two arcadeclient clients read
+// the status (GET /tx on -arc) and the stream (/events on -arc-events). No API key: arcadeclient
+// sends none.
+func (r *Run) Broadcast(log *slog.Logger) (*broadcast.Service, error) {
+	if r.Arc == "" {
+		return nil, nil
+	}
+	token, err := broadcast.Token(r.Home, r.ArcToken)
+	if err != nil {
+		return nil, err
+	}
+	api := strings.TrimRight(r.Arc, "/")
+	arc := &broadcaster.Arc{ApiUrl: api, CallbackToken: &token, FullStatusUpdates: true,
+		Client: &http.Client{Timeout: 30 * time.Second}}
+	return broadcast.New(broadcast.Config{Broadcaster: arc,
+		Status: arcadeclient.New(api, token, nil, log),
+		Events: arcadeclient.New(strings.TrimRight(r.ArcEvents, "/"), token, nil, log), Log: log})
 }
 
 // HostNames: -host-name name=handle, repeatable (host.Config.HostNames, H2).

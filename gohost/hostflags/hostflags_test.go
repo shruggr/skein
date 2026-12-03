@@ -3,7 +3,13 @@ package hostflags
 import (
 	"flag"
 	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/shruggr/skein/gohost/broadcast"
 )
 
 // H2: -host-name name=handle, repeatable.
@@ -27,5 +33,57 @@ func TestHostNameFlag(t *testing.T) {
 		if _, err := parse(args...); err == nil {
 			t.Errorf("%q: no error", bad)
 		}
+	}
+}
+
+// N1: -arc and -arc-events go together; none: no broadcast service (the host as before); given: the
+// service, its callback token made once into the home and read from then on, or the flag's.
+func TestArcFlags(t *testing.T) {
+	parse := func(home string, args ...string) (*Run, error) {
+		fl := flag.NewFlagSet("run", flag.ContinueOnError)
+		fl.SetOutput(io.Discard)
+		r := Register(fl, home)
+		if err := fl.Parse(args); err != nil {
+			return nil, err
+		}
+		return r, r.Check()
+	}
+	home := filepath.Join(t.TempDir(), "home")
+	for _, bad := range [][]string{{"-arc", "http://a"}, {"-arc-events", "http://e"}, {"-arc-token", "x"}} {
+		if _, err := parse(home, bad...); err == nil {
+			t.Errorf("%v: no error", bad)
+		}
+	}
+	r, err := parse(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc, err := r.Broadcast(slog.New(slog.NewTextHandler(io.Discard, nil))); svc != nil || err != nil {
+		t.Fatalf("no -arc: %v %v", svc, err)
+	}
+	if _, err := os.Stat(home); err == nil {
+		t.Fatal("no -arc made the home")
+	}
+	r, err = parse(home, "-arc", "http://a/", "-arc-events", "http://e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := r.Broadcast(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if svc == nil || err != nil {
+		t.Fatalf("-arc: %v %v", svc, err)
+	}
+	b, err := os.ReadFile(filepath.Join(home, broadcast.TokenName))
+	if err != nil || len(strings.TrimSpace(string(b))) != 64 {
+		t.Fatalf("the token file: %q %v", b, err)
+	}
+	if st, _ := os.Stat(filepath.Join(home, broadcast.TokenName)); st.Mode().Perm() != 0o600 {
+		t.Fatalf("the token file's mode: %v", st.Mode())
+	}
+	again, err := broadcast.Token(home, "")
+	if err != nil || again != strings.TrimSpace(string(b)) {
+		t.Fatalf("the token read again: %q %v", again, err)
+	}
+	if got, _ := broadcast.Token(home, "given"); got != "given" {
+		t.Fatalf("the flag's token: %q", got)
 	}
 }

@@ -105,15 +105,35 @@ func run(args []string, stderr io.Writer) int {
 		case <-starting:
 		}
 	}()
-	h, err := host.Start(ctx, r.Config(log))
+	bc, err := r.Broadcast(log)
+	if err != nil {
+		log.Error("not started: the broadcaster", "error", err)
+		return 1
+	}
+	cfg := r.Config(log)
+	if bc != nil {
+		cfg.Broadcaster = bc
+	}
+	h, err := host.Start(ctx, cfg)
 	close(starting)
 	if err != nil {
 		log.Error("not started", "error", err)
 		return 1
 	}
+	if bc != nil {
+		if err := bc.Start(h); err != nil {
+			log.Error("not started: the broadcaster", "error", err)
+			stopHost(h, log)
+			return 1
+		}
+		log.Info("broadcast: sending to "+r.Arc+", status from "+r.ArcEvents, "node", h.Chain().Node())
+	}
 	follower, err := r.StartHeaders(ctx, h, log)
 	if err != nil {
 		log.Error("not started: the header follower", "error", err)
+		if bc != nil {
+			bc.Close()
+		}
 		stopHost(h, log)
 		return 1
 	}
@@ -126,6 +146,9 @@ func run(args []string, stderr io.Writer) int {
 	}()
 	if follower != nil {
 		follower.Close()
+	}
+	if bc != nil {
+		bc.Close()
 	}
 	if code := stopHost(h, log); code != 0 {
 		return code
