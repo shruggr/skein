@@ -433,7 +433,8 @@ type mbAPIRun struct {
 	Blocked, BlockedChecked          string
 	GBlocked                         string `json:"gBlocked"`
 	Paid, ANotify                    string
-	CSet                             string `json:"cSet"`
+	CSet                             string   `json:"cSet"`
+	BatchIDs                         []string `json:"batchIds"`
 }
 
 type mbAPIRelay struct {
@@ -513,7 +514,7 @@ func mbAPICheck(t testing.TB, out mbAPIOut, oneSat bool, q func(map[string]any) 
 		if n := len(q(map[string]any{"prefix": "messagebox/perm/" + r.B + "/"})); n != 5 {
 			t.Fatalf("%s: %d permission facts of B, want 5 (the positive fee refused)", r.Install, n)
 		}
-		for _, k := range []string{r.A, r.G, out.C} {
+		for _, k := range []string{r.A, r.G, out.C} { // F's is the batch's
 			if n := len(q(map[string]any{"prefix": "messagebox/perm/" + k + "/"})); n != 0 {
 				t.Fatalf("%s: %d permission facts of %s", r.Install, n, k)
 			}
@@ -543,6 +544,26 @@ func mbAPICheck(t testing.TB, out mbAPIOut, oneSat bool, q func(map[string]any) 
 			t.Fatalf("%s: the quote's delivery agent %q", r.Install, r.Agent)
 		}
 		facts += 5 + 2
+
+		// The batch: one step's two in facts (the same request, places i 0 and 1), then B's alone.
+		bNews := q(map[string]any{"name": mbName("in", r.B, "news")})
+		fNews := q(map[string]any{"name": mbName("in", r.F, "news")})
+		if len(bNews) != 2 || len(fNews) != 1 {
+			t.Fatalf("%s: news in facts: B %d, F %d (want 2, 1)", r.Install, len(bNews), len(fNews))
+		}
+		if bNews[0].s != fNews[0].s || bNews[0].i != 0 || fNews[0].i != 1 || bNews[0].rec["request"] != fNews[0].rec["request"] || sender(fNews[0]) != r.A {
+			t.Fatalf("%s: the batch's facts are not one step's: %v %v", r.Install, bNews[0], fNews[0])
+		}
+		if bNews[0].rec["body"] != fNews[0].rec["body"] {
+			t.Fatalf("%s: the batch's two facts link different bodies", r.Install)
+		}
+		if fPerm := q(map[string]any{"prefix": "messagebox/perm/" + r.F + "/"}); len(fPerm) != 1 || fee(fPerm[0]) != -1 {
+			t.Fatalf("%s: F's permission facts %v", r.Install, fPerm)
+		}
+		if len(r.BatchIDs) != 2 {
+			t.Fatalf("%s: the batch's client ids %v", r.Install, r.BatchIDs)
+		}
+		facts += 3 + 1
 	}
 	if oneSat {
 		r := out.Relay

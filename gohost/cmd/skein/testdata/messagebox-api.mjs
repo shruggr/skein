@@ -18,6 +18,9 @@
 //    blocked; the list and a page of it; a positive fee refused (no payments yet); notifications: B
 //    denies A, the status, the peers; G's quote is 0 and its notification arrives (no 10-satoshi
 //    default); A's is refused; C (not hosted) may not set a permission but may ask for a quote.
+//    batch — A sends one message to B and F (both get it); F blocks the box; the multi-quote names F
+//    blocked; A's batch to B and F reaches B only (F listed blocked by the client); to F alone none is
+//    sent; a batch naming C (not hosted) is refused whole.
 // 3. With a 1sat-sdk checkout, its relay.ts in place: D sends 3 to E, E lists them in one page (the
 //    paging keys of the answer ignored), acknowledges them, lists none.
 // Prints one JSON line for the Go test to check the instance's event index against. Any expectation
@@ -198,6 +201,31 @@ for (const [n, inst] of installs.entries()) {
     expect(run.cSet.includes('HTTP 403'), `C's set: ${run.cSet}`)
     const cq = await C.getMessageBoxQuote({ recipient: run.b, messageBox: box }, base)
     expect(cq.recipientFee === -1, `C's quote (box-wide blocked): ${JSON.stringify(cq)}`)
+  }
+
+  // Batch send (sendMessageToRecipients: it always quotes first, and drops the blocked).
+  {
+    const F = client(p.f)
+    const box = 'news'
+    const first = await A.sendMessageToRecipients({ recipients: [run.b, run.f], messageBox: box, body: 'hello all', skipEncryption: true }, base)
+    expect(first.status === 'success' && first.sent.length === 2 && first.blocked.length === 0 && first.failed.length === 0, `batch to B and F: ${JSON.stringify(first)}`)
+    expect(same(first.sent.map((x) => x.recipient), [run.b, run.f]), `batch results: ${JSON.stringify(first.sent)}`)
+    for (const [who, k] of [[B, run.b], [F, run.f]]) {
+      const got = await who.listMessages({ messageBox: box, host: base })
+      expect(same(got.map((m) => m.body), ['hello all']) && got[0].sender === run.a, `${k}'s news: ${JSON.stringify(got)}`)
+    }
+    await F.setMessageBoxPermission({ messageBox: box, recipientFee: -1 }, base)
+    const mq = await A.getMessageBoxQuote({ recipient: [run.b, run.f], messageBox: box }, base)
+    expect(mq.quotesByRecipient.length === 2 && same(mq.blockedRecipients, [run.f]) && mq.totals.totalForPayableRecipients === 0, `multi-quote: ${JSON.stringify(mq)}`)
+    const second = await A.sendMessageToRecipients({ recipients: [run.b, run.f], messageBox: box, body: 'hello again', skipEncryption: true }, base)
+    expect(second.status === 'success' && same(second.sent.map((x) => x.recipient), [run.b]) && same(second.blocked, [run.f]), `batch with F blocking: ${JSON.stringify(second)}`)
+    const onlyF = await A.sendMessageToRecipients({ recipients: [run.f], messageBox: box, body: 'to F only', skipEncryption: true }, base)
+    expect(onlyF.status === 'error' && onlyF.description === 'All 1 recipients are blocked.', `batch to F alone: ${JSON.stringify(onlyF)}`)
+    const withC = await A.sendMessageToRecipients({ recipients: [run.b, out.c], messageBox: box, body: 'with C', skipEncryption: true }, base)
+    expect(withC.status === 'error' && withC.description === 'Batch send failed.' && withC.sent.length === 0, `batch naming C: ${JSON.stringify(withC)}`)
+    run.batchIds = first.sent.map((x) => x.messageId)
+    const bNews = await B.listMessages({ messageBox: box, host: base })
+    expect(same(bNews.map((m) => m.body), ['hello all', 'hello again']), `B's news at the end: ${JSON.stringify(bNews)}`)
   }
 
   out.runs.push(run)
