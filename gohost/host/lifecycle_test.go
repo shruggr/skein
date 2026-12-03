@@ -11,8 +11,11 @@ import (
 
 	pdb "github.com/cockroachdb/pebble/v2"
 
+	"github.com/bsv-blockchain/go-sdk/wallet"
+
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/internal/apptest"
+	"github.com/shruggr/skein/gohost/keys"
 )
 
 func wazeroOnly() enginetest.Backend { return enginetest.Backends()[0] }
@@ -21,7 +24,8 @@ func wazeroOnly() enginetest.Backend { return enginetest.Backends()[0] }
 // made; a second start keeps it (the image not used); a changed node setting with an image → the
 // node not made beside the instance that holds the chain app, the message naming it; the same with
 // no image → a node-less start with a Warn naming it; the released host's home → refused with
-// nothing written; the store held by another host → refused.
+// nothing written; a home holding a key and no store → started on that key; the store held by
+// another host → refused.
 func TestStartHomes(t *testing.T) {
 	b := wazeroOnly()
 	chainImg := image(t, apptest.Chain(t))
@@ -91,6 +95,51 @@ func TestStartHomes(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(old, "master.key")); string(b) != "y" {
 		t.Fatal("the released host's key file was touched")
 	}
+	// a key and no store: the key and the store have nothing to do with each other. A home holding
+	// only a master key (brought from another host before the first start) starts: the key is used
+	// as it is, never rewritten, and the store is made beside it.
+	keyed := filepath.Join(t.TempDir(), "keyed")
+	os.MkdirAll(keyed, 0o700)
+	const brought = "3f9c1d2e4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeeff0\n"
+	keyPath := filepath.Join(keyed, keys.MasterKeyName)
+	os.WriteFile(keyPath, []byte(brought), 0o600)
+	kc := cfg
+	kc.Home, kc.NodeImage = keyed, ""
+	h, err = Start(context.Background(), kc)
+	if err != nil {
+		t.Fatalf("a home with a key and no store: %v", err)
+	}
+	if b, _ := os.ReadFile(keyPath); string(b) != brought {
+		t.Fatal("the key brought into the home was rewritten")
+	}
+	if st, err := os.Stat(filepath.Join(keyed, StoreDir)); err != nil || !st.IsDir() {
+		t.Fatalf("no store was made beside the key: %v", err)
+	}
+	mk, err := keys.ReadKeyFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := func(k *keys.Keys) string {
+		w, err := k.Wallet("accounts")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pk, err := w.GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pk.PublicKey.ToDERHex()
+	}
+	if got, want := identity(h.Keys()), identity(keys.Master(mk, 0)); got != want {
+		t.Fatalf("the host's keys are not the brought key's: an instance's identity %s, want %s", got, want)
+	}
+	stop(t, h)
+	// and a second start on it (now a key and a store) is the same home
+	h, err = Start(context.Background(), kc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop(t, h)
 }
 
 func stop(t testing.TB, h *Host) {

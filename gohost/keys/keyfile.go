@@ -11,10 +11,13 @@ import (
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 )
 
+// MasterKeyName is the master key file's name in a home.
+const MasterKeyName = "master.key"
+
 // MasterKeyFile is the master key in <dir>/master.key, made (mode 0600) when absent. The file is 64
 // hexadecimal digits and a newline (the Node host's format).
 func MasterKeyFile(dir string) (*ec.PrivateKey, error) {
-	path := filepath.Join(dir, "master.key")
+	path := filepath.Join(dir, MasterKeyName)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, fs.ErrExist) {
 		return ReadKeyFile(path)

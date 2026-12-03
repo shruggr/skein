@@ -383,8 +383,11 @@ func (h *Host) recoverAll(ctx context.Context, handles []string) error {
 // checkHome: the home is made 0700 when absent. An existing home is this host's when it is empty
 // or holds this host's store/ (the store is opened before any other file of the home is written);
 // anything else — e.g. the released skein host's home, which holds host.db, store.sqlite and
-// host.env and no store/ — is refused, nothing written into it. Group or other permission bits on
-// the home: a warning (the admin socket's only guard is its 0600 mode, set after bind).
+// host.env and no store/ — is refused, nothing written into it. The master key file is no part of
+// this judgement: the key and the store have nothing to do with each other, so a home holding a
+// key and no store (a key brought from another host before the first start) is this host's, the
+// key used as it is and the store made beside it. Group or other permission bits on the home: a
+// warning (the admin socket's only guard is its 0600 mode, set after bind).
 func checkHome(home string, log *slog.Logger) error {
 	entries, err := os.ReadDir(home)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -393,16 +396,22 @@ func checkHome(home string, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("host: the home %s: %w", home, err)
 	}
-	if len(entries) > 0 {
+	others := make([]string, 0, len(entries)) // what the home holds besides the key file
+	for _, e := range entries {
+		if e.Name() != keys.MasterKeyName {
+			others = append(others, e.Name())
+		}
+	}
+	if len(others) > 0 {
 		st, err := os.Stat(filepath.Join(home, StoreDir))
 		if err != nil || !st.IsDir() {
 			names := make([]string, 0, 4)
-			for i, e := range entries {
+			for i, n := range others {
 				if i == 4 {
 					names = append(names, "…")
 					break
 				}
-				names = append(names, e.Name())
+				names = append(names, n)
 			}
 			return fmt.Errorf("host: %s holds files (%s) and no %s/: it is not this host's home (it may be the released skein host's); give another SKEIN_HOME", home, strings.Join(names, ", "), StoreDir)
 		}
