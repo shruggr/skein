@@ -1,0 +1,30 @@
+// The 1sat-accounts page app (skein next, P1) against the built binary (accounts_test.go
+// TestBinaryAccountsPage): the fixed /account/status fetched as released Yours wallets fetch it —
+// @bsv/sdk's AuthFetch, a signed GET over a BRC-104 session (yours-wallet
+// src/hooks/useRemoteStatus.ts:55-69) — and the page's index signed the same way. AuthFetch itself
+// refuses an answer the host did not sign. Prints one JSON line: for each, the status, the content
+// type, the body (base64) and the identity key the answer was signed by.
+// Usage: node accounts.mjs <instance origin> <a node_modules directory holding @bsv/sdk>
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
+
+const [origin, modules] = process.argv.slice(2)
+const require = createRequire(join(modules, '_.js'))
+const { AuthFetch, ProtoWallet, PrivateKey } = await import(require.resolve('@bsv/sdk'))
+
+async function get (af, path) {
+  const r = await af.fetch(`${origin}${path}`, { method: 'GET' })
+  const body = Buffer.from(await r.arrayBuffer()).toString('base64')
+  return { status: r.status, type: r.headers.get('content-type'), body, signer: r.headers.get('x-bsv-auth-identity-key') }
+}
+
+try {
+  const af = new AuthFetch(new ProtoWallet(PrivateKey.fromRandom()))
+  const status = await get(af, '/account/status')
+  const index = await get(af, '/')
+  console.log(JSON.stringify({ status, index }))
+  process.exit(0)
+} catch (e) {
+  console.error(e)
+  process.exit(1)
+}
