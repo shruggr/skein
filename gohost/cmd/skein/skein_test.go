@@ -188,7 +188,9 @@ func TestBinary(t *testing.T) {
 // The OpNS app (skein-opns, SKEIN_OPNS_DIR: unset → skipped, set but unusable → failed) through the
 // built binary: `skein run -node-image <a chain image>`, `skein create opns <the app's own image folder>`
 // (its image/: the default image's rows, apps.json installing ../zig-out/dist/opns, which `zig build
-// dist` writes), then its reads over HTTP by /@opns/… and by the host name opns.localhost. The binary
+// dist` writes), claimed and its topic and lookup registered over HTTP by go-sdk's BRC-104 client at
+// the host name opns.localhost (skein-opns 0.2.0 configures nothing: a topic is served only once root
+// registers it), then its reads over HTTP by /@opns/… and by the host name opns.localhost. The binary
 // feeds its node no headers (regtest, step 1), so the mined genesis is refused by the node (400
 // ERR_BEEF) and the mining frontier stays empty.
 func TestBinaryOpNS(t *testing.T) {
@@ -214,6 +216,8 @@ func TestBinaryOpNS(t *testing.T) {
 	if out, err := c.CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"opns"`) || !strings.Contains(string(out), `"own_chain":false`) {
 		t.Fatalf("create: %v %s", err, out)
 	}
+	_, port, _ := net.SplitHostPort(p.addr)
+	setUpHTTP(t, p.addr, "http://opns.localhost:"+port, apptest.OpnsRegistrations)
 	get := func(host, path string) (int, string) {
 		t.Helper()
 		req, _ := http.NewRequest("GET", "http://"+p.addr+path, nil)

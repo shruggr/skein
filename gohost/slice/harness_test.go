@@ -71,15 +71,15 @@ func seeded(t testing.TB) *rand.Rand {
 	return rand.New(rand.NewSource(seed))
 }
 
-// awaitsOverlay: sets a test aside until skein-opns is rebuilt on the overlay on facts (agent-env
-// plans/skein-next/plan-overlay-facts.md, point 8: skein-opns is out of that build). These tests run
-// skein-opns' own engine copy (its `ls_opns` keeps maps under a head, and its overlay engine is the old
-// shape), which the overlay on facts no longer is.
+// awaitsOverlay: sets a test aside until the owner answers how OpNS history is imported (agent-env
+// plans/opns-overlay/plan-opns-on-facts.md, Q3: whether the importer stays, as a hand-run sender over
+// HTTP, or goes). skein-opns is rebuilt on the overlay on facts (TestOpns runs again); the two importer
+// tests (TestImportOpns, TestImportStops) run gohost/importer in process, which waits on that answer.
 //
-// The test comes back with skein-opns' rebuild.
+// The tests come back, rewritten or removed, with the owner's answer.
 func awaitsOverlay(t *testing.T) {
 	t.Helper()
-	t.Skip("set aside until skein-opns is rebuilt on the overlay on facts (not in the overlay-facts build)")
+	t.Skip("set aside until the owner answers about the OpNS history import (plan-opns-on-facts.md Q3)")
 }
 
 // eachBackend: f on every engine backend of this build (wazero; + wasmtime under the tag).

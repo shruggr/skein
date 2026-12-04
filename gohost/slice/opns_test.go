@@ -113,13 +113,18 @@ func (f *opnsFixtures) link(tx *transaction.Transaction) {
 	}
 }
 
-// opnsEnv: a host with the node and one OpNS instance.
+// opnsEnv: a host with the node and one OpNS instance, claimed by the env's root and its topic and
+// lookup registered (apptest.OpnsRegistrations: skein-opns 0.2.0 configures nothing; a topic is
+// served only once root registers it), each a signed request handed in through the host's front.
 func opnsEnv(t testing.TB, b enginetest.Backend, o opts) (*env, *opnsFixtures) {
 	t.Helper()
 	o.app = apptest.OpNS
 	e := newEnv(t, b, o)
 	fx := loadOpnsFixtures(t)
 	if _, err := e.h.Maker().Create(context.Background(), opnsHandle, e.ovImage); err != nil {
+		t.Fatal(err)
+	}
+	if err := apptest.SetUp(context.Background(), e.root, e.identity(opnsHandle), serveTo(e.h, opnsHandle), apptest.OpnsRegistrations); err != nil {
 		t.Fatal(err)
 	}
 	return e, fx
@@ -238,11 +243,10 @@ func (e *env) opnsLookup(query any) reply {
 // node runs the covenant); two more unmined mints; a mint whose node parent never came; the reads;
 // BRC-24 and /holds; the same read by host name; a proof; a stop and a start.
 func TestOpns(t *testing.T) {
-	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e, fx := opnsEnv(t, b, opts{})
 
-		// 1. The rows at birth: the declared topic and lookup (no registration).
+		// 1. The rows once root claimed the instance and registered tm_opns and ls_opns (opnsEnv).
 		if r := e.get("/@opns/opns/listTopicManagers"); r.status != 200 || !bytes.Contains(r.body, []byte(`"tm_opns"`)) {
 			t.Fatalf("listTopicManagers: %s", r)
 		}

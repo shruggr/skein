@@ -18,15 +18,25 @@ import (
 // same thing"). A test's demo overlay instance is set up the way a product's set-up does it: claimed,
 // then its demo topics and lookup registered, each a `signed` request.
 
-// DemoRegistrations: the demo app's topics and lookup service as root registers them
-// (skein-overlay's programs topic-demo, topic-chain-demo, lookup-demo).
-var DemoRegistrations = []struct {
+// Registration: one of root's signed set-up requests, its path and its (dag-cbor) body.
+type Registration struct {
 	Path string
 	Body map[string]any
-}{
+}
+
+// DemoRegistrations: the demo app's topics and lookup service as root registers them
+// (skein-overlay's programs topic-demo, topic-chain-demo, lookup-demo).
+var DemoRegistrations = []Registration{
 	{"/overlay/register", map[string]any{"topic": "tm_demo", "program": "topic-demo"}},
 	{"/overlay/register", map[string]any{"topic": "tm_chain_demo", "program": "topic-chain-demo"}},
 	{"/overlay/registerLookup", map[string]any{"service": "ls_demo", "program": "lookup-demo", "topics": []any{"tm_demo"}}},
+}
+
+// OpnsRegistrations: skein-opns' topic and lookup service as root registers them (its programs
+// opns-topic and opns-lookup, under its app name `opns`; skein-opns 0.2.0 configures nothing).
+var OpnsRegistrations = []Registration{
+	{"/opns/register", map[string]any{"topic": "tm_opns", "program": "opns-topic"}},
+	{"/opns/registerLookup", map[string]any{"service": "ls_opns", "program": "opns-lookup", "topics": []any{"tm_opns"}}},
 }
 
 // Root: a fresh key a test claims its instances with, as a go-sdk wallet.
@@ -51,6 +61,12 @@ type Send func(path string, headers map[string]string, body []byte, signature da
 // root and its demo topics and lookup registered (DemoRegistrations), each a signed request handed in
 // by send.
 func SetUpDemo(ctx context.Context, root *wallet.CompletedProtoWallet, identity []byte, send Send) error {
+	return SetUp(ctx, root, identity, send, DemoRegistrations)
+}
+
+// SetUp: an overlay instance (its identity key `identity`) claimed by root (`/kernel/claim`), then
+// regs registered, each a signed request handed in by send.
+func SetUp(ctx context.Context, root *wallet.CompletedProtoWallet, identity []byte, send Send, regs []Registration) error {
 	post := func(path string, body map[string]any) error {
 		b, err := dagcbor.Encode(body)
 		if err != nil {
@@ -70,7 +86,7 @@ func SetUpDemo(ctx context.Context, root *wallet.CompletedProtoWallet, identity 
 	if err := post("/kernel/claim", map[string]any{}); err != nil {
 		return err
 	}
-	for _, r := range DemoRegistrations {
+	for _, r := range regs {
 		if err := post(r.Path, r.Body); err != nil {
 			return err
 		}

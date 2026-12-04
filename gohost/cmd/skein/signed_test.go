@@ -121,6 +121,13 @@ func (s *seen) counts() (int, int) {
 // by that client, now root (skein-overlay 0.29.0 serves only what root registered).
 func setUpDemoHTTP(t *testing.T, addr, origin string) {
 	t.Helper()
+	setUpHTTP(t, addr, origin, apptest.DemoRegistrations)
+}
+
+// setUpHTTP: an overlay instance at origin (its host name; connections to addr) claimed by go-sdk's
+// BRC-104 client (`/kernel/claim`), then regs registered by that client, now root.
+func setUpHTTP(t *testing.T, addr, origin string, regs []apptest.Registration) {
+	t.Helper()
 	af, _ := goClient(addr)
 	post := func(path string, body map[string]any) {
 		b := dagcbor.MustEncode(body)
@@ -131,7 +138,7 @@ func setUpDemoHTTP(t *testing.T, addr, origin string) {
 		}
 	}
 	post("/kernel/claim", map[string]any{})
-	for _, r := range apptest.DemoRegistrations {
+	for _, r := range regs {
 		post(r.Path, r.Body)
 	}
 }
