@@ -115,8 +115,6 @@ pub const SERVICE_CHECK = "chain.beef";
 const CHAIN_IN_STEP = "chain: a step reads only what its instance holds";
 /// The stage could not recheck (COMMIT) or record (the entry): 500.
 pub const ERR_CHAIN_STAGE = "ERR_CHAIN_STAGE";
-/// The instance is stopped at an entry whose record did not finish: COMMIT refuses 503.
-pub const ERR_HALTED = "ERR_HALTED";
 /// WP-K4: an arrival a service flagged reached a row that does not take that service, or a row that
 /// takes only a service's arrivals got one not flagged: 403, nothing written.
 pub const ERR_SERVICE = "ERR_SERVICE";
@@ -129,39 +127,28 @@ const CALL_OUTPUT_LIMIT = 64 << 20;
 /// BRC-100 wire call codes a program may make: key derivation and crypto only.
 const wallet_calls = [_]u8{ 8, 11, 12, 13, 14, 15, 16 };
 
-/// The signer's answers by (thread, step, i): what replay serves instead of a wallet.
+/// The signer's answers by (thread, step, i) in another store (a replay's source): what a replay
+/// serves instead of a wallet. Each is the source's pointer of its own (index.zig signerName), not
+/// index: a replay cannot make it again.
 pub const Witness = struct {
-    arena: std.heap.ArenaAllocator,
-    map: std.StringHashMap(Value),
+    gpa: std.mem.Allocator,
+    store: Store,
 
-    fn key(a: std.mem.Allocator, thread: []const u8, step: i128, i: i128) ![]u8 {
-        return std.fmt.allocPrint(a, "{x} {d} {d}", .{ thread, step, i });
-    }
-
-    /// Every signer record the source's thread chains list (scheduler.ts witnessFrom).
     pub fn from(gpa: std.mem.Allocator, s: Store) !*Witness {
         const w = try gpa.create(Witness);
-        w.* = .{ .arena = std.heap.ArenaAllocator.init(gpa), .map = std.StringHashMap(Value).init(gpa) };
-        const a = w.arena.allocator();
-        for (try s.threads(a)) |t| {
-            for ((try s.chainUpdates(a, t)) orelse &.{}) |u| {
-                const uv = (try s.get(a, u)) orelse continue;
-                const calls = uv.get("calls") orelse continue;
-                if (calls != .array) continue;
-                for (calls.array) |c| {
-                    if (c != .cid) continue;
-                    const av = s.getOpt(a, c.cid);
-                    if (!logm.isSignerCall(av)) continue;
-                    const k = try key(a, Value.cidOf(av.?.get("thread")).?, Value.intOf(av.?.get("step")) orelse -1, Value.intOf(av.?.get("i")) orelse -1);
-                    try w.map.put(k, av.?);
-                }
-            }
-        }
+        w.* = .{ .gpa = gpa, .store = s };
         return w;
     }
 
+    pub fn deinit(w: *Witness) void {
+        w.gpa.destroy(w);
+    }
+
     fn find(w: *Witness, a: std.mem.Allocator, thread: []const u8, step: i64, i: usize) !?Value {
-        return w.map.get(try key(a, thread, step, @intCast(i)));
+        const c = (try w.store.signerAnswer(a, thread, step, i)) orelse return null;
+        const v = w.store.getOpt(a, c) orelse return null;
+        if (!logm.isSignerCall(v)) return null;
+        return v;
     }
 };
 
@@ -271,15 +258,15 @@ pub const Runtime = struct {
     stopped: bool = false,
     draining: bool = false,
     again: bool = false,
-    /// The chain stage's record did not finish for an entry (B9): the instance is stopped there —
-    /// COMMIT appends nothing and refuses 503 ERR_HALTED with this reason; kick does not drain. Not
-    /// saved: found again on restart (the same entry fails the same way).
-    halted: ?[]const u8 = null,
-    /// WP-K2: a save that failed (the pointer had moved, or the store failed): its error. From then on
-    /// this runtime writes nothing more — `kick` does nothing, and COMMIT (and the host's start, drain
-    /// and append) answer it until the kernel is closed. The working state may be ahead of the store:
-    /// the host closes this kernel (nothing of it is written at the close).
+    /// WP-K2: a write that failed (the pointer had moved, the store failed, or an entry's processing
+    /// did not complete — B9's chain-stage record among them): its error. The write is rolled back
+    /// (nothing of it written); from then on this runtime writes nothing more — `kick` does nothing,
+    /// and COMMIT (and the host's start, drain and append) answer it until the kernel is closed.
     failed: ?anyerror = null,
+    /// Catching up (a rebuild under way, index.zig): the entries are the log's own, processed once
+    /// already — no wallet is asked (the signer's recorded answers only), nothing they emit or answer
+    /// goes out again.
+    replaying: bool = false,
 
     stepping: std.StringHashMap(void),
     /// A field for the next program step's input: `event` (a fact a thread awaited by name) or
@@ -388,21 +375,19 @@ pub const Runtime = struct {
         var arena = std.heap.ArenaAllocator.init(rt.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        try rt.loadGenesis();
+        try rt.loadGenesis(); // (none yet if the index has no log: the genesis entry's processing loads it)
         rt.cursor = try rt.store.cursorGet();
+        // A rebuild cut off: the log's own entries beyond the index first, one write each.
+        rt.started = true;
+        rt.catchUp();
+        if (rt.failed) |err| return err;
+        try rt.loadGenesis();
         if (rt.cursor > 0 and (try rt.store.chainTip(a, try dispatch.origin(a))) == null) return error.PredatesDispatch;
         rt.say("runtime {s} · log {d} processed{s}", .{ shortKey(rt.identity()), rt.cursor, if (rt.has_wallet) "" else " · no wallet (replay)" });
-        rt.started = true;
         // WP-K9: only the threads with no update yet — resume_ steps nothing else; reading every thread
         // that rests (errored ones never leave) made a start cost the instance's history.
         for (try rt.store.unstepped(a)) |t| rt.resume_(a, t) catch |err| rt.say("runtime: {s}", .{@errorName(err)});
-        rt.store.commit() catch |err| {
-            // WP-K2: not saved: nothing it emitted goes out.
-            rt.failed = err;
-            rt.discardOutbox();
-            return err;
-        };
-        rt.flushOutbox();
+        // Saved by the kick that follows a start (its one write).
     }
 
     /// A broadcast event (#65): {kind: "broadcast", tx: <cid>, beef?: bytes}.
@@ -1012,7 +997,7 @@ pub const Runtime = struct {
         failed: Failed,
     };
 
-    pub const Failed = struct { err: anyerror, entry: ?[]const u8 = null };
+    pub const Failed = struct { err: anyerror };
 
     /// COMMIT (SPEC 4): the READY package CHECK made, under the instance's one writer. The row's
     /// recheck at the current tip; the gate again if the grants moved since the snapshot; then the
@@ -1021,15 +1006,13 @@ pub const Runtime = struct {
     /// then COMMIT in order on the instance's worker; the READY package is the host's to carry
     /// between them (the host is the kernel's one driver, as it is for the genesis).
     pub fn commit(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
-        // WP-K1: entries appended and not yet processed (a writer opened after a COMMIT that did not
-        // finish its step) are processed first, in log order, before anything is appended behind them;
-        // a chain-stage record that does not finish is found here (B9: halted, refused below).
+        // A rebuild cut off: the log's own entries beyond the index are processed first (kick:
+        // catchUp), before anything is appended behind them. (B9: a chain-stage record that does
+        // not finish fails the write: nothing of it written.)
         if (rt.failed) |err| return .{ .failed = .{ .err = err } };
         rt.kick();
-        // WP-K2: a leftover's save failed: nothing of this COMMIT is in the log.
+        // WP-K2: a leftover's write failed: nothing of this COMMIT is in the log.
         if (rt.failed) |err| return .{ .failed = .{ .err = err } };
-        // B9: stopped at an entry whose chain record did not finish: nothing more is appended.
-        if (rt.halted) |why| return .{ .refused = refusal(503, ERR_HALTED, why) };
         try rt.loadGenesis();
         const g = rt.genesis orelse return .{ .invalid = "commit: no genesis" };
         if (ready != .map or !std.mem.eql(u8, Value.str(ready.get("kind")) orelse "", "ready")) return .{ .invalid = "commit: want the READY package CHECK made ({kind: \"ready\", …})" };
@@ -1140,7 +1123,9 @@ pub const Runtime = struct {
                 return .{ .refused = x };
             }
         }
-        // Written: the blocks, the record as received, the package as handed back, the entry.
+        // Written (one write, landing at the kick's commit below, or not at all): the blocks, the
+        // record as received, the package as handed back, the entry, its processing.
+        errdefer rt.store.rollback();
         var pit = pending.iterator();
         while (pit.next()) |e| if (!(try rt.store.has(e.key_ptr.*))) try rt.store.putBlock(e.key_ptr.*, e.value_ptr.*);
         // KF3: the entry names the package as the checks handed it back, and only that record is
@@ -1168,22 +1153,24 @@ pub const Runtime = struct {
         if (name) |n| try body.put("name", cbor.string(n));
         try body.put("door", d.value());
         const extended = try rt.extend(a, body.value());
-        // WP-K2: the entry's save (index.zig commitLog) refused or failed: nothing of this COMMIT is in
-        // the log; kept (this runtime writes nothing more).
         const appended = rt.store.logAppend(a, extended) catch |err| {
+            rt.store.rollback();
             rt.failed = err;
             return .{ .failed = .{ .err = err } };
         };
         const entry = switch (appended) {
             .ok => |c| c,
-            .rejected => |r| return .{ .refused = refusal(409, r.reason.text(), r.message) },
+            .rejected => |r| {
+                rt.store.rollback();
+                return .{ .refused = refusal(409, r.reason.text(), r.message) };
+            },
         };
-        // The step, to completion, before anything else is admitted.
+        // The step, to completion, before anything else is admitted; then the one write.
         rt.clearAnswered();
         rt.kick();
-        // WP-K2: the processed state's save refused or failed: the entry is appended (the commit
-        // happened); its step's effects are not saved; nothing it emitted went out.
-        if (rt.failed) |err| return .{ .failed = .{ .err = err, .entry = entry } };
+        // WP-K2: the write refused or failed (or the entry's processing did not complete): rolled
+        // back — nothing of this COMMIT is in the log; nothing it emitted went out.
+        if (rt.failed) |err| return .{ .failed = .{ .err = err } };
         const done = rt.answered orelse return .{ .committed = .{ .entry = entry, .state = "none" } };
         defer rt.clearAnswered();
         if (!std.mem.eql(u8, done.entry, entry)) return .{ .committed = .{ .entry = entry, .state = "none" } };
@@ -1244,42 +1231,88 @@ pub const Runtime = struct {
         if ((try rt.store.logTip(a)) != null) return .{ .invalid = "append: the log has its genesis already" };
         const gc = Value.cidOf(entry.get("genesis")).?;
         if (!logm.isGenesis(rt.store.getOpt(a, gc))) return .{ .invalid = "append: the genesis record is not in the store, or is malformed (put it first)" };
+        // Into the write; written with its processing by the kick that follows (the `append` op's;
+        // session.zig boot's, after its start).
         const appended = rt.store.logAppend(a, entry) catch |err| {
+            rt.store.rollback();
             rt.failed = err; // WP-K2: kept, as at COMMIT
             return err;
         };
         return switch (appended) {
             .ok => |c| .{ .ok = c },
-            .rejected => |r| .{ .rejected = .{ .reason = r.reason, .message = r.message } },
+            .rejected => |r| blk: {
+                rt.store.rollback();
+                break :blk .{ .rejected = .{ .reason = r.reason, .message = r.message } };
+            },
         };
     }
 
     // ------------------------------------------------------------ the loop
 
     pub fn kick(rt: *Runtime) void {
-        if (!rt.started or rt.stopped or rt.halted != null or rt.failed != null) return;
+        if (!rt.started or rt.stopped or rt.failed != null) return;
         if (rt.draining) {
             rt.again = true;
             return;
         }
+        rt.catchUp();
+        if (rt.failed != null) return;
         rt.draining = true;
         defer rt.draining = false;
         while (true) {
-            rt.drain() catch |err| rt.say("runtime: {s}", .{rt.errText(err)});
-            if (!rt.again or rt.halted != null or rt.failed != null) break;
+            rt.drain() catch |err| {
+                // An entry's processing did not complete (B9's chain stage among the causes): the
+                // write is not made — no entry lands without its processing.
+                rt.say("runtime: {s}", .{rt.errText(err)});
+                rt.failed = err;
+                break;
+            };
+            if (!rt.again or rt.failed != null) break;
             rt.again = false;
         }
-        // WP-K2: a save that fails is kept (`failed`), not swallowed; nothing the unsaved steps
-        // emitted goes out.
+        rt.save();
+    }
+
+    /// The write's end: committed, the outbox handed over; or (a failure, kept in `failed`) rolled
+    /// back, nothing emitted.
+    fn save(rt: *Runtime) void {
         if (rt.failed == null) rt.store.commit() catch |err| {
             rt.failed = err;
         };
         if (rt.failed) |err| {
-            rt.say("runtime: a save failed: {s}; this kernel writes nothing more", .{@errorName(err)});
+            rt.store.rollback();
+            rt.cursor = rt.store.cursorGet() catch rt.cursor;
+            rt.say("runtime: the write failed: {s}; nothing of it is written; this kernel writes nothing more", .{@errorName(err)});
             rt.discardOutbox();
             return;
         }
-        rt.flushOutbox();
+        if (rt.replaying) rt.discardOutbox() else rt.flushOutbox();
+    }
+
+    /// A rebuild under way (index.zig): each entry the log holds beyond the index, indexed and
+    /// processed, one write each — the log's own entries, processed once already: no wallet, nothing
+    /// emitted or answered again.
+    pub fn catchUp(rt: *Runtime) void {
+        if (rt.failed != null or rt.stopped) return;
+        rt.replaying = true;
+        defer rt.replaying = false;
+        while (true) {
+            const more = rt.store.adoptTail() catch |err| {
+                rt.failed = err;
+                rt.save();
+                return;
+            };
+            if (!more) return;
+            rt.draining = true;
+            rt.drain() catch |err| {
+                rt.say("runtime: {s}", .{rt.errText(err)});
+                rt.failed = err;
+            };
+            rt.draining = false;
+            rt.again = false;
+            rt.save();
+            if (rt.failed != null) return;
+        }
     }
 
     // Per thread (#158: `skein-kernel host` steps instances on a pool of workers): the message of
@@ -1304,18 +1337,9 @@ pub const Runtime = struct {
                 const a = arena.allocator();
                 const e = try rt.getOrNotFound(a, cid);
                 last_error = "";
-                rt.process(a, cid, e) catch |err| {
-                    // B9: the chain stage's record did not finish: the instance stops at this entry.
-                    if (err == error.ChainStage) rt.halted = try std.fmt.allocPrint(rt.life.allocator(), "the instance is stopped at entry #{d}: {s}", .{ Value.intOf(e.get("n")) orelse 0, stageWhy(last_error) });
-                    return err;
-                };
+                try rt.process(a, cid, e);
                 rt.cursor = @intCast((Value.intOf(e.get("n")) orelse rt.cursor) + 1);
-                // WP-K2: the processed state's save; a failure is kept (only this one: a step's own
-                // failure above is not a save and behaves as before).
-                rt.store.cursorSet(rt.cursor) catch |err| {
-                    rt.failed = err;
-                    return err;
-                };
+                try rt.store.cursorSet(rt.cursor);
             }
             if (!any or rt.stopped) return;
         }
@@ -1482,7 +1506,7 @@ pub const Runtime = struct {
 
     /// B9: the chain stage's record did not finish: the arrival's answer is 500 ERR_CHAIN_STAGE with
     /// the reason (the sender of this arrival hears it), `last_error` is "#<n> chain stage: <why>",
-    /// and error.ChainStage stops the loop at this entry (drain: the cursor stays, `halted` is set).
+    /// and error.ChainStage fails the write (kick: rolled back, nothing of the entry written).
     fn stageStop(rt: *Runtime, a: std.mem.Allocator, n: i128, ctx: Ctx, why: []const u8) !void {
         last_error = try std.fmt.allocPrint(rt.life.allocator(), "#{d} chain stage: {s}", .{ n, why });
         var m = cbor.MapBuilder.init(a);
@@ -1490,11 +1514,6 @@ pub const Runtime = struct {
         try m.put("error", cbor.string(last_error));
         try rt.setAnswered(ctx.cid, null, .{ .status = 500, .type = "application/cbor", .body = try cbor.encode(a, m.value()) });
         return error.ChainStage;
-    }
-
-    /// "chain stage: <why>" out of last_error's "#<n> chain stage: <why>".
-    fn stageWhy(text: []const u8) []const u8 {
-        return if (std.mem.indexOfScalar(u8, text, ' ')) |i| text[i + 1 ..] else text;
     }
 
     /// Whether a thread is a request's (processRequest's origin: args name the request's package,
@@ -2019,7 +2038,7 @@ pub const Runtime = struct {
             after_rested = r.rested;
         }
         // A request's thread at rest after its COMMIT returned (it waited first): the host hears now.
-        if (after_rested and !rt.stopped) if (rt.peers.on_answer) |f| {
+        if (after_rested and !rt.stopped and !rt.replaying) if (rt.peers.on_answer) |f| {
             const o = rt.store.getOpt(a, origin);
             if (o != null and rt.isRequestThread(a, o.?)) {
                 const answering = if (rt.answered) |x| x.thread != null and std.mem.eql(u8, x.thread.?, origin) else false;
@@ -2616,13 +2635,15 @@ pub const Runtime = struct {
         const a = st.a;
         const i = st.calls.items.len;
         var result: []const u8 = undefined;
-        const w: ?Value = if (rt.witness) |wi| (wi.find(a, st.origin, st.n, i) catch null) else null;
+        // Recorded already (a rebuild, or a replay's source): served from there, never asked again.
+        const own: ?Value = if (rt.store.signerAnswer(a, st.origin, st.n, i) catch null) |c| rt.store.getOpt(a, c) else null;
+        const w: ?Value = own orelse if (rt.witness) |wi| (wi.find(a, st.origin, st.n, i) catch null) else null;
         if (w) |x| {
             if (!std.mem.eql(u8, Value.bytesOf(x.get("request")) orelse "", frame)) {
                 return imp.fatalWith(.diverged, try std.fmt.allocPrint(a, "{s} step {d} call {d}: the request differs from the recorded one", .{ short(a, st.origin), st.n, i }));
             }
             result = Value.bytesOf(x.get("result")).?;
-        } else if (rt.has_wallet) {
+        } else if (rt.has_wallet and !rt.replaying) {
             // The router gone mid-call is the environment failing, not the step: nothing is
             // recorded, and the thread runs again at the next hydration (#33).
             result = rt.peers.wallet.?(rt.peers.ctx, a, frame) catch |err| return if (err == error.PeerGone)
@@ -2639,7 +2660,10 @@ pub const Runtime = struct {
         try rec.put("i", cbor.int(i));
         try rec.put("request", .{ .bytes = frame });
         try rec.put("result", .{ .bytes = result });
-        try st.calls.append(rt.store.put(a, rec.value()) catch return imp.failWith("store error"));
+        const rc = rt.store.put(a, rec.value()) catch return imp.failWith("store error");
+        // The answer kept outside the index (a pointer of its own, set with this write).
+        rt.store.signerRecord(st.origin, st.n, i, rc) catch return imp.failWith("store error");
+        try st.calls.append(rc);
         return result;
     }
 
@@ -2815,7 +2839,6 @@ pub const Runtime = struct {
             for (try store.logFrom(a, try store.cursorGet())) |c| try pend.append(cbor.cidv(c));
             try ctx.put("pending", .{ .array = pend.items });
         }
-        try ctx.put("state", cbor.optCid(try store.state(a)));
         cs.input = try cbor.encode(a, ctx.value());
         var host = callHost;
         host.ctx = &cs;
@@ -3202,16 +3225,13 @@ pub fn commitOutValue(a: std.mem.Allocator, out: Runtime.CommitOut) !?Value {
     return m.value();
 }
 
-/// WP-K2: a failed save as the host frame's `failed` field: {code: "ERR_NOT_APPENDED"} (nothing of this
-/// COMMIT is in the log: the same READY may be committed again on a fresh writer) | {code:
-/// "ERR_APPENDED", entry: <CID>} (the entry is appended, its step's effects not saved: not committed
-/// again; the next writer processes it). The frame's `error` is the error's name.
+/// WP-K2: a failed write as the host frame's `failed` field: {code: "ERR_NOT_APPENDED"} — nothing of
+/// this COMMIT is in the log (an entry is written with its processing or not at all): the same READY
+/// may be committed again on a fresh writer. The frame's `error` is the error's name.
 pub const FAILED_NOT_APPENDED = "ERR_NOT_APPENDED";
-pub const FAILED_APPENDED = "ERR_APPENDED";
-pub fn failedValue(a: std.mem.Allocator, entry: ?[]const u8) !Value {
+pub fn failedValue(a: std.mem.Allocator) !Value {
     var m = cbor.MapBuilder.init(a);
-    try m.put("code", cbor.string(if (entry != null) FAILED_APPENDED else FAILED_NOT_APPENDED));
-    if (entry) |e| try m.put("entry", cbor.cidv(e));
+    try m.put("code", cbor.string(FAILED_NOT_APPENDED));
     return m.value();
 }
 

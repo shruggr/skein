@@ -65,15 +65,6 @@ func (d *Deliverer) offer(w *watcher, r row) (Result, error) {
 			return stop{"check answered neither refused nor ready"}
 		}
 		cm, err := wr.Commit(ready)
-		if cm.Appended.Defined() {
-			// The entry is the commit; the marker moved with it (the pool drained it, or the next
-			// writer will).
-			if err != nil {
-				d.log.Warn("deliver: committed; its processing is left to the next writer", "watcher", w.addr, "error", err)
-			}
-			res = Result{Outcome: Delivered}
-			return nil
-		}
 		if err != nil {
 			return err
 		}
@@ -117,7 +108,7 @@ func arrivalOf(r row, callback string, blocks []any, now time.Time) map[string]a
 }
 
 // refused: what a refusal of the watcher's kernel means (Q2): ERR_DELIVERED → Delivered (the marker
-// is at or past it); ERR_HALTED → stop; anything else → Refused, final (nothing written there).
+// is at or past it); anything else → Refused, final (nothing written there).
 func (d *Deliverer) refused(w *watcher, r row, raw dagcbor.Raw) (Result, error) {
 	m, err := dagcbor.Map(raw)
 	if err != nil {
@@ -129,8 +120,6 @@ func (d *Deliverer) refused(w *watcher, r row, raw dagcbor.Raw) (Result, error) 
 	switch code {
 	case "ERR_DELIVERED":
 		return Result{Outcome: Delivered}, nil
-	case "ERR_HALTED":
-		return Result{}, stop{fmt.Sprintf("the instance is halted (503 ERR_HALTED): %s", reason)}
 	}
 	res := Result{Outcome: Refused, Status: status, Code: code, Reason: reason, Place: r.place}
 	if status == 404 || code == "ERR_SERVICE" {

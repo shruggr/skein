@@ -1,91 +1,77 @@
-// The kernel's index as IPLD maps in the store (issue #30): what SQLite's
-// chains/updates/edges/entries tables were, now Merkle search trees
-// (mst.zig) whose nodes are blocks beside every other record, and one state
-// record naming their roots:
+// The kernel's index (issue #30; format 14, plan-facts-index R-c): what SQLite's
+// chains/updates/edges/entries tables were, as ORDERED KEYS the store keeps beside its blocks and
+// pointers — the index operations of the storage interface (Backend: keyGet, keyRange, keyPut,
+// keyDel, keyClear; each engine does them its own way). Each query shape the scheduler asks is its
+// own map, a one-byte tag before the map's key, so that the question is a lookup, a range or a
+// prefix (numbers are 8-byte big-endian with the sign bit flipped, so they order as numbers; CIDs
+// are prefix-free in binary, so concatenations of them split unambiguously; strings are
+// uvarint-length-prefixed). The value is dag-cbor (null for the maps that only hold keys):
 //
-//   {kind: "skein-state", format: 2, log: <log tip>|null, cursor: <entries processed>,
-//    heads: <root>|null, index: {<map>: <root>|null, …}}
+//   l log       n                          → entry CID           (log.ts entries by n)
+//   u unique    request record CID         → entry CID           (skein next: a SIGNED request record's entry —
+//                                                                an identical signed request is admitted once)
+//   c chains    origin                     → {tip, seq, kind?}   (every chain's tip)
+//   p updates   origin ‖ seq               → update CID          (a chain's history)
+//   t threads   at ‖ origin                → null                (thread chains, by origin.at)
+//   r resting   ord ‖ origin               → null                (threads not finished: what start resumes, 0.8.0: in
+//                                                                the order of their tips' step numbers; 0: no update yet)
+//   a awaits    thread ‖ at ‖ origin       → null                (skein next: threads awaiting a thread, `awaits`;
+//               name ‖ 0 ‖ s ‖ origin                            and threads awaiting a fact's name, `restsOn`,
+//                                                                s the step number of the update that began the wait)
+//   e edges     to ‖ from ‖ seq ‖ ord      → [rel, locator?]     (pointers out of chains, by target;
+//                                                                an update's own, then its kept records' `refs`;
+//                                                                and a kept bitcoin transaction's inputs, from the
+//                                                                block at seq 0 (#42, bitcoin.zig): `spends`
+//                                                                (locator = vout); headers and merkle nodes: none)
+//   h heads     name                       → tree CID            (named heads)
+//   v events    name ‖ 0 ‖ s ‖ i ‖ thread  → record CID          (0.5.0: the event index — every fact a
+//                                                                step emitted, keyed by its name (raw bytes,
+//                                                                then a 0) and its place (0.8.0): the step
+//                                                                number of the update listing it (its `ord`),
+//                                                                the record's index in `emitted`, the thread)
+//   o on        name ‖ 0 ‖ seq             → update CID          (0.5.2: the subscriptions the steps made,
+//                                                                on.zig — an `on` puts its update at the name
+//                                                                and its seq, an `off` deletes every key under
+//                                                                the name whose update names its app)
+//   d delivered name                       → {place, entry}      (WP-K4: per event name, the last service
+//                                                                event this instance logged — its place at
+//                                                                the service, {s, i, thread}, and its entry)
+//   m meta      "format"                   → 14                  (this index's format)
+//               "steps"                    → the greatest `ord`  (0.8.0: the instance's step number so far)
 //
-// `format` says what the records the maps reach look like: 1 = every step's
-// update carries its `fuel` (issue #5); 2 = log entries are unsigned and
-// identity keys, hashes and signatures are byte strings in every record,
-// envelopes kept in the encoding they were made in (issue #33). A store with
-// a log in an older format is refused for running (sqlite_store.zig).
+// Every map is a function of the log (the derivation is sqlite.ts's, key for key): two runtimes
+// that consumed the same log hold the same keys, and an index rebuilt from the log (`rebuild`)
+// holds the keys the one kept up to date entry by entry holds.
 //
-// The state record's CID is the instance's one mutable pointer (the backend
-// keeps it under the name "state"); everything else is an immutable block.
-// Each query shape the scheduler asks is its own map, keyed so that the
-// question is a lookup, a range or a prefix (numbers are 8-byte big-endian
-// with the sign bit flipped, so they order as numbers; CIDs are prefix-free
-// in binary, so concatenations of them split unambiguously; strings are
-// uvarint-length-prefixed):
+// THE ONE WRITE. The pointer `log` names the log's tip (the last entry's CID); there is no state
+// record. An entry, its processing (every step it drives, their records) and the index changes are
+// written together: the blocks go into the store's open batch as they are put (and are read back
+// from it), the index changes are held here (the overlay, below), and `commit` puts the overlay into
+// the batch, moves `log` "from the tip this writer loaded, only if still it", and commits — all or
+// nothing. `rollback` drops it all. So after every commit the cursor (entries processed) IS the log's
+// length: `commit` refuses to write an entry without its processing.
 //
-//   log       n                          → entry CID           (log.ts entries by n)
-//   unique    request record CID         → entry CID           (skein next: a SIGNED request record's entry —
-//                                                              an identical signed request is admitted once)
-//   chains    origin                     → {tip, seq, kind?}   (every chain's tip)
-//   updates   origin ‖ seq               → update CID          (a chain's history)
-//   threads   at ‖ origin                → null                (thread chains, by origin.at)
-//   resting   ord ‖ origin               → null                (threads not finished: what start resumes, 0.8.0: in
-//                                                              the order of their tips' step numbers; 0: no update yet)
-//   awaits    thread ‖ at ‖ origin       → null                (skein next: threads awaiting a thread, `awaits`;
-//             name ‖ 0 ‖ s ‖ origin                            and threads awaiting a fact's name, `restsOn`,
-//                                                              s the step number of the update that began the wait)
-//   edges     to ‖ from ‖ seq ‖ ord      → [rel, locator?]     (pointers out of chains, by target;
-//                                                              an update's own, then its kept records' `refs`;
-//                                                              and a kept bitcoin transaction's inputs, from the
-//                                                              block at seq 0 (#42, bitcoin.zig): `spends`
-//                                                              (locator = vout); headers and merkle nodes: none)
-//   heads     name                       → tree CID            (named heads)
-//   events    name ‖ 0 ‖ s ‖ i ‖ thread  → record CID          (0.5.0: the event index — every fact a
-//                                                              step emitted, {kind: "event", event:
-//                                                              <name>, app, …} with its name under its
-//                                                              app and no intention's (log.zig
-//                                                              indexedName), keyed by its name (raw
-//                                                              bytes, then a 0: a name has no NUL, so
-//                                                              a prefix of names is a prefix of keys)
-//                                                              and its place (0.8.0): the step number
-//                                                              of the update listing it (its `ord`),
-//                                                              the record's index in `emitted`, the
-//                                                              thread's origin (no order: it finds
-//                                                              the update))
-//   on        name ‖ 0 ‖ seq             → update CID          (0.5.2: the subscriptions the steps made,
-//                                                              on.zig — the {kind: "on"} chain's updates
-//                                                              applied in order: an `on` puts its update
-//                                                              at the name and its seq, an `off` deletes
-//                                                              every key under the name whose update
-//                                                              names its app; so in key order, the
-//                                                              order they were made)
-//   delivered name                       → {place, entry}      (WP-K4: per event name, the last service
-//                                                              event this instance logged — its place at
-//                                                              the service, {s, i, thread}, and its entry;
-//                                                              a log map, written in the entry's own save
-//                                                              (commitLog), from the entry's `door.place`;
-//                                                              left out of the state record while empty)
+// A step's own uncommitted changes are seen by its own reads: the overlay (key → value | deleted,
+// and a `cleared` mark) answers a point read first; a range read merges it over the store's rows.
 //
-// Every map is a function of the chains and the log (the derivation is
-// sqlite.ts's, key for key), and the trees are canonical, so the state
-// record is a function of the log: two runtimes that consumed the same log
-// have the same state CID, and a store rebuilt from its blocks and log has
-// the same roots as the one kept up to date entry by entry.
+// The signer's recorded answers are not index (a replay cannot make them again): each is a pointer
+// of its own, `signer/<thread hex>/<step>/<call>` → the {kind: "oracle"} record, set in the write of
+// the step that made the call, never cleared. A replay or a rebuild serves them from there.
 //
-// Writes go to a working state in memory; nodes are written, and the state
-// record with them, at commit points: after each log append (the log maps
-// only — the entry is durable before the provider hears back) and after each
-// entry is processed (everything, with the cursor). A crash in between loses
-// only the unprocessed entry's derived changes, which reprocessing makes
-// again.
+// REBUILD (`rebuildStart`, then the runtime's ordinary catch-up): one write clears the keys (and
+// writes `m‖format`), leaving `log` where it is; then the entries the log holds beyond the index's
+// own tip (found from `log` back by `prev`: blocks, not index) are indexed and processed one write
+// each. An open that finds the index behind `log` (a rebuild cut off) carries on the same way.
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
-const mst = @import("mst");
 const storem = @import("store.zig");
 const bitcoin = @import("bitcoin.zig");
 const logm = @import("log.zig");
 const onm = @import("on.zig");
 const Value = cbor.Value;
 
-/// What the index needs of a store: blocks by CID, and one named pointer.
+/// What the index needs of a store: blocks by CID, named pointers, and ordered keys.
 pub const Backend = struct {
     ctx: *anyopaque,
     vt: *const VT,
@@ -104,13 +90,63 @@ pub const Backend = struct {
         setPointer: *const fn (ctx: *anyopaque, name: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void,
         /// #130: the bytes the backend holds (a file's pages in use); absent: it cannot say (0).
         size: ?*const fn (ctx: *anyopaque) anyerror!u64 = null,
+
+        // The index operations (plan-facts-index R-b): ordered keys of the store's own, beside its
+        // blocks and pointers. Reads read the committed keys (a view: its snapshot); writes go into
+        // the open batch (outside one: error.NoTransaction) and land with it, all or nothing.
+        // `keyClear` clears the store's keys only: never a block, never a pointer.
+        /// The value at `key`, or null.
+        keyGet: *const fn (ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8,
+        /// The keys in [lo, hi) in key order (reverse: from the last), at most `limit` (0: all).
+        /// hi null: no upper bound.
+        keyRange: *const fn (ctx: *anyopaque, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) anyerror![]KV,
+        keyPut: *const fn (ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void,
+        keyDel: *const fn (ctx: *anyopaque, key: []const u8) anyerror!void,
+        keyClear: *const fn (ctx: *anyopaque) anyerror!void,
     };
 };
 
-pub const Map = enum(u8) { log, unique, chains, updates, threads, resting, awaits, edges, heads, events, on, delivered };
-const map_count = @typeInfo(Map).@"enum".fields.len;
+/// One key and its value, as `keyRange` answers them.
+pub const KV = struct { key: []u8, value: []u8 };
 
-pub const STATE_KIND = "skein-state";
+/// One key of a map (without its tag) and its value, decoded.
+pub const Row = struct { key: []const u8, value: Value };
+
+pub const Map = enum(u8) {
+    log,
+    unique,
+    chains,
+    updates,
+    threads,
+    resting,
+    awaits,
+    edges,
+    heads,
+    events,
+    on,
+    delivered,
+    meta,
+
+    /// The map's tag: the first byte of each of its keys.
+    pub fn tag(m: Map) u8 {
+        return switch (m) {
+            .log => 'l',
+            .unique => 'u',
+            .chains => 'c',
+            .updates => 'p',
+            .threads => 't',
+            .resting => 'r',
+            .awaits => 'a',
+            .edges => 'e',
+            .heads => 'h',
+            .events => 'v',
+            .on => 'o',
+            .delivered => 'd',
+            .meta => 'm',
+        };
+    }
+};
+
 /// The store format this kernel writes (see the header): 2 = unsigned entries, keys as bytes (#33);
 /// 3 = messages as `mail` records, no envelopes, emits or outcomes (#40);
 /// 4 = recorded `http`/`libp2p` calls carry the host's attestation, the genesis its `attest` key (#62);
@@ -119,74 +155,39 @@ pub const STATE_KIND = "skein-state";
 /// 6 = one outbound primitive, `emit` (#70, #67): a step's update lists the signed messages it emitted
 /// (`emitted`), no recorded `http`/`libp2p` calls and no attestations; the signer's answers are `oracle`
 /// records; the address book (head `peers`) names each recipient's transport; the genesis names no `attest` key;
-/// 7 = broadcast out is an event (#65): `emitted` may list a `broadcast` record ({kind, tx, beef?}) beside the
-/// messages; no `wake` entries (#69: a step's deadline and a shell's sleep are wake-me messages to the waker,
-/// a shell's waiting update listing its wake-me in `emitted`/`awaits` and the signer call in `calls`); the
-/// genesis names no `jobs` (a schedule is a message to the cron provider);
-/// 8 = the kernel's four tables (#77): one dispatch chain ({kind: "dispatch"}: rows {transport, address,
-/// sender, program, fn?}) replaces the subscriptions chain, the genesis's `routes` and the head `routes`; the
-/// genesis carries `dispatch` and `scopes`, no `subscriptions` or `routes`; a head update carries `owner`; the
-/// admin operations (objects, head, dispatch, peers) are the kernel's, on a message at a kernel row — no
-/// handler program, no `subscribe` import; a program advances only heads in its write scope;
-/// 9 = routes, filters, roles (#143): a route has no `sender` (its key is (transport, address, prefix)), names
-/// `filters` run before anything is recorded (a rejection or an answer writes no entry: no `refused` entries),
-/// and may have no handler (a read route); events are their own transport; the head `grants` (roles → keys)
-/// gates functions; the genesis names `root` (no `owner`, no `reads`) and `roles`; the claim grants root; the
-/// steps' and calls' input has no `owner`. A store in format 8 is refused: no migration (re-genesis);
-/// 10 = the BEEF envelope beside the pointer record (#146): the door puts {form, beef: <record>, subject?,
-/// vout?} where a BEEF's bytes were, and the pointer record is the BEEF alone (no form, subject or vout);
-/// Subject BEEF (BRC-233) is one more form. A store in format 9 is refused: no migration (re-genesis);
-/// 11 = the instance's step number (0.8.0): every thread update the scheduler appends carries `ord`, the
-/// next one (the state record's `steps` the greatest so far); an event's place is {s: that ord, i, thread},
-/// the event index keyed name ‖ 0 ‖ s ‖ i ‖ thread; `resting` by the tip's ord, `restsOn` by the ord that
-/// began the rest. A store in format 10 is refused: no migration (re-genesis);
-/// 12 = skein next (2026-11-13): no `deadline` (no `sleepers` map, no `until` on an update), no
-/// address book, no mail; a request entry {request, door: {principal?, scheme?, row, checks,
-/// blocks?, request?}} written at COMMIT, an event entry {event, name, door}; rows {kind, path |
-/// name, role, checks?, recheck?, handler}; the genesis's `routes` and `grants`. A store in format 11
-/// is refused: no migration (re-genesis);
-/// 13 = skein next K2 and the chain stage (2026-11-30): a kernel operation is checked before its entry
-/// (a refused one has none); a request's door names `base` (the bytes of the signed path before the
-/// route, the host's), the route being path[base..] — no `/@<handle>` stripped by the kernel; an
-/// entry's door names `chain` (the chain app's envelopes for the arrival, the chain stage), and its
-/// processing starts with the chain app's `record` step over them. A store in format 12 is refused:
-/// no migration (re-genesis).
-/// Still 13 after WP-K4 (2026-12-01): a service event's entry names its place at the service
-/// (`door.place`) and the `delivered` map keeps the last per event name; a record without the map
-/// reads as nothing delivered (no migration), and the map is left out of the record while empty.
-pub const FORMAT: i64 = 13;
+/// 7 = broadcast out is an event (#65); 8 = the kernel's four tables (#77); 9 = routes, filters, roles (#143);
+/// 10 = the BEEF envelope beside the pointer record (#146); 11 = the instance's step number (0.8.0);
+/// 12 = skein next (2026-11-13); 13 = skein next K2 and the chain stage (2026-11-30), WP-K4's `delivered`;
+/// 14 = the index as ordered keys beside the log (plan-facts-index, 2026-12-04): no state record and no
+/// index trees; the pointer `log` names the log's tip; an entry is written with its processing in one
+/// write; the signer's answers are pointers of their own. A store written before format 14 (a `state`
+/// pointer) is refused: this kernel does not read it.
+pub const FORMAT: i64 = 14;
 
 /// Whether a store's open logs its refusal (format_test.zig turns it off: the zig test runner fails
 /// a test that logs an error, and that test asserts the refusal itself).
 pub var log_refusals = true;
 
-/// Why a store in format `loaded` (lower than FORMAT) is refused for running, one line: what changed
-/// since, and what to do (every backend says the same, sqlite_store.zig and rocksdb_store.zig).
-pub fn formatRefusal(loaded: i64) []const u8 {
-    return switch (loaded) {
-        12 => "a store written in format 12, before format 13 (skein next K2: kernel operations checked before their entry, the route named by the host's base; the chain stage, door.chain): refused, no migration — start a fresh home (re-genesis)",
-        11 => "a store written in format 11, before format 12 (skein next: requests checked then committed, rows with roles, no mail, no address book, no deadline): refused, no migration — start a fresh home (re-genesis)",
-        10 => "a store written in format 10, before format 11 (skein 0.8.0: events placed by the instance's step number — every thread update carries `ord`, an event's place is {s, i, thread}, its id <s>.<i>.<thread>): refused, no migration — start a fresh home (re-genesis)",
-        9 => "a store written before format 10 (issue #146: the BEEF envelope beside the pointer record, not in it; Subject BEEF): refused (start a new store: re-genesis)",
-        8 => "a store written before format 9 (issue #143: routes without senders, filters before anything is recorded, roles and the grants head, root instead of an owner): refused (start a new store: re-genesis)",
-        7 => "a store written before format 8 (issue #77: the kernel's four tables — one dispatch table, admin operations in the kernel, write scope by app name): refused (start a new store: re-genesis)",
-        6 => "a store written before format 7 (issues #65, #69: broadcast out an event, wakes and ticks messages from the waker and cron providers, no genesis jobs): refused (start a new store: re-genesis)",
-        5 => "a store written before format 6 (issues #70, #67: one outbound primitive, emit; no recorded http/libp2p calls or attestations): refused (start a new store: re-genesis)",
-        4 => "a store written before format 5 (issue #68: every request appended and the front door stepped on it, sessions as records): refused (start a new store: re-genesis)",
-        3 => "a store written before format 4 (issue #62: recorded calls attested by the host, its key in the genesis): refused (start a new store: re-genesis)",
-        2 => "a store written before format 3 (issue #40: messages as mail records, no envelopes or emits): refused (start a new store: re-genesis)",
-        1 => "a store written before format 2 (issue #33: unsigned entries, keys as bytes): refused (start a new store: re-genesis)",
-        else => if (loaded < 1) "a store written before fuel metering (issue #5): its updates carry no fuel; refused (start a new store: re-genesis)" else "a store in an older format: refused (start a new store: re-genesis)",
-    };
-}
-pub const POINTER = "state";
+/// Why a store written before format 14 is refused, one line (every backend says the same).
+pub const OLD_FORMAT_REFUSAL = "a store written before format 14 (its index as trees under a `state` record): refused — this kernel keeps the index as keys beside the log and does not read the older format";
 
-/// A CID held by value (roots outlive the forest's arena).
+/// The pointer naming the log's tip.
+pub const POINTER = "log";
+/// The pointer a store before format 14 kept its state record under (its presence alone refuses the store).
+pub const OLD_POINTER = "state";
+/// A signer answer's pointer: `signer/<thread hex>/<step>/<call>`.
+pub const SIGNER_PREFIX = "signer/";
+
+pub fn signerName(a: std.mem.Allocator, thread: []const u8, step: i64, i: usize) ![]u8 {
+    return std.fmt.allocPrint(a, SIGNER_PREFIX ++ "{x}/{d}/{d}", .{ thread, step, i });
+}
+
+/// A CID held by value.
 pub const Root = struct {
     buf: [64]u8 = undefined,
     len: u8 = 0,
 
-    fn of(c: ?[]const u8) Root {
+    pub fn of(c: ?[]const u8) Root {
         var r = Root{};
         if (c) |x| {
             @memcpy(r.buf[0..x.len], x);
@@ -199,195 +200,299 @@ pub const Root = struct {
     }
 };
 
-pub const State = struct {
-    roots: [map_count]Root = [_]Root{.{}} ** map_count,
-    tip: Root = .{},
-    cursor: i64 = 0,
-    format: i64 = FORMAT,
-    /// 0.8.0: the greatest `ord` of any thread update recorded (the instance's step number so far).
-    steps: i64 = 0,
-};
+/// What a write has written so far: commits, and the keys put or deleted.
+pub const Stats = struct { commits: usize, keys: u64 };
 
-/// WP-S2: `nodes` and `node_bytes` are the forest's u64 counters (in wasm32 a usize overflowed past 4 GiB).
-pub const Stats = struct { commits: usize, nodes: u64, node_bytes: u64, states: usize };
+/// The index's own position: the last entry it holds (null: none) and its n, the entries processed
+/// (== the entries it holds, after every commit), the greatest step number.
+const Pos = struct {
+    tip: Root = .{},
+    tip_n: i64 = -1,
+    cursor: i64 = 0,
+    steps: i64 = 0,
+    /// How many of `tail` the index holds now.
+    tail_pos: usize = 0,
+};
 
 pub const Index = struct {
     gpa: std.mem.Allocator,
     backend: Backend,
-    forest: mst.Forest,
     read_only: bool,
-    work: State = .{},
-    committed: State = .{},
-    has_state: bool = false,
-    /// The state record's CID as loaded (`load`, `loadAt`) or last written (`writeState`): what
-    /// `stateFn` answers. A writer's is its pointer's value; a view's the record it was opened at.
-    at: Root = .{},
-    /// The format of the state record the store held when opened: 0 = before fuel,
-    /// or no state record (an older file's tables, imported).
-    loaded_format: i64 = 0,
-    commits: usize = 0,
-    states: usize = 0,
+    /// Scratch for reads (reset at each commit and rollback).
+    arena: std.heap.ArenaAllocator,
+    /// The write's index changes, full key (tag ‖ map key) → dag-cbor value | null (deleted); keys
+    /// and values in `ov_arena`.
+    overlay: std.StringHashMapUnmanaged(?[]u8) = .empty,
+    ov_arena: std.heap.ArenaAllocator,
+    /// The write cleared every key first (a rebuild).
+    cleared: bool = false,
+    /// The signer answers the write records (pointer name → record CID, in `ov_arena`).
+    signers: std.ArrayListUnmanaged([2][]const u8) = .empty,
+    /// The store's batch is open (opened at the write's first block or at its commit).
+    batch: bool = false,
+    pos: Pos = .{},
+    committed: Pos = .{},
+    /// The `log` pointer as loaded or last written (what the next commit expects it to be).
+    log_ptr: Root = .{},
+    /// The entries the log holds beyond the index's own tip, in log order (gpa-owned): a rebuild
+    /// not finished. Indexed and processed one write each (`adoptTail`).
+    tail: [][]u8 = &.{},
+    /// The store holds a `state` pointer and no `log`: written before format 14 (refused, unread).
+    old_format: bool = false,
+    stats_: Stats = .{ .commits = 0, .keys = 0 },
 
     pub fn init(gpa: std.mem.Allocator, backend: Backend, read_only: bool) !*Index {
         const ix = try gpa.create(Index);
         ix.* = .{
             .gpa = gpa,
             .backend = backend,
-            .forest = mst.Forest.init(gpa, .{ .ctx = ix, .get = blockGet }),
             .read_only = read_only,
+            .arena = std.heap.ArenaAllocator.init(gpa),
+            .ov_arena = std.heap.ArenaAllocator.init(gpa),
         };
         return ix;
     }
 
+    /// Freed; an open batch is dropped (nothing of an uncommitted write is written).
     pub fn deinit(ix: *Index) void {
-        ix.forest.deinit();
+        if (ix.batch) ix.backend.vt.rollback(ix.backend.ctx);
+        ix.freeTail();
+        ix.overlay.deinit(ix.gpa);
+        ix.signers.deinit(ix.gpa);
+        ix.ov_arena.deinit();
+        ix.arena.deinit();
         ix.gpa.destroy(ix);
     }
 
-    fn blockGet(ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8 {
-        const ix: *Index = @ptrCast(@alignCast(ctx));
-        return ix.backend.vt.get(ix.backend.ctx, a, cid);
-    }
-
-    fn root(ix: *Index, m: Map) ?[]const u8 {
-        return ix.work.roots[@intFromEnum(m)].get();
-    }
-    fn setRoot(ix: *Index, m: Map, r: ?[]const u8) void {
-        ix.work.roots[@intFromEnum(m)] = Root.of(r);
+    fn freeTail(ix: *Index) void {
+        for (ix.tail) |c| ix.gpa.free(c);
+        if (ix.tail.len > 0) ix.gpa.free(ix.tail);
+        ix.tail = &.{};
     }
 
     pub fn stats(ix: *Index) Stats {
-        return .{ .commits = ix.commits, .nodes = ix.forest.flushed_nodes, .node_bytes = ix.forest.flushed_bytes, .states = ix.states };
+        return ix.stats_;
     }
 
-    // ------------------------------------------------------------ the state record
+    /// The `log` pointer as this index last saw it (the log's tip), or null.
+    pub fn logPointer(ix: *Index) ?[]const u8 {
+        return ix.log_ptr.get();
+    }
 
-    /// Load the state the pointer names; false if there is none.
+    /// Entries the log holds that the index does not yet (a rebuild not finished).
+    pub fn behind(ix: *Index) usize {
+        return ix.tail.len - ix.pos.tail_pos;
+    }
+
+    // ------------------------------------------------------------ open
+
+    /// Read the store's position: the `log` pointer, the format and step number (meta keys), the
+    /// index's own tip (its last log key). A store with a `state` pointer and no `log` was written
+    /// before format 14: `old_format`, nothing read (the caller refuses it). A writer finds the
+    /// entries the log holds beyond the index's tip (a rebuild cut off), from `log` back by `prev`.
+    /// true: the store has a log.
     pub fn load(ix: *Index) !bool {
-        var arena = std.heap.ArenaAllocator.init(ix.gpa);
-        defer arena.deinit();
-        const c = (try ix.backend.vt.pointer(ix.backend.ctx, arena.allocator(), POINTER)) orelse return false;
-        try ix.loadAt(c);
-        return true;
-    }
-
-    /// Load the state record `c` (no pointer read: a view's open, WP-K1). error.MissingState when the
-    /// store does not hold it.
-    pub fn loadAt(ix: *Index, c: []const u8) !void {
-        if (c.len == 0 or c.len > @sizeOf(@FieldType(Root, "buf"))) return error.BadState;
-        var arena = std.heap.ArenaAllocator.init(ix.gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const bytes = (try ix.backend.vt.get(ix.backend.ctx, a, c)) orelse return error.MissingState;
-        const v = try cbor.decode(a, bytes);
-        if (!std.mem.eql(u8, Value.str(v.get("kind")) orelse "", STATE_KIND)) return error.BadState;
-        var s = State{};
-        s.tip = Root.of(Value.cidOf(v.get("log")));
-        s.cursor = @intCast(Value.intOf(v.get("cursor")) orelse 0);
-        s.steps = @intCast(Value.intOf(v.get("steps")) orelse 0);
-        s.format = @intCast(Value.intOf(v.get("format")) orelse 0);
-        const idx = v.get("index") orelse return error.BadState;
-        inline for (@typeInfo(Map).@"enum".fields) |fld| {
-            const m: Map = @enumFromInt(fld.value);
-            const r = if (m == .heads) v.get("heads") else idx.get(fld.name);
-            s.roots[fld.value] = Root.of(Value.cidOf(r));
+        const s = ix.scratch();
+        defer ix.resetScratch();
+        const lp = try ix.backend.vt.pointer(ix.backend.ctx, s, POINTER);
+        if (lp == null) if (try ix.backend.vt.pointer(ix.backend.ctx, s, OLD_POINTER)) |_| {
+            ix.old_format = true;
+            return false;
+        };
+        const fmt = try ix.metaInt(s, "format");
+        if (fmt) |f| if (f != FORMAT) {
+            ix.old_format = true;
+            return false;
+        };
+        if (lp != null and fmt == null) return error.BadIndex;
+        var p = Pos{};
+        p.steps = (try ix.metaInt(s, "steps")) orelse 0;
+        const last = try ix.backend.vt.keyRange(ix.backend.ctx, s, &.{Map.log.tag()}, &.{Map.log.tag() + 1}, 1, true);
+        if (last.len == 1) {
+            if (last[0].key.len != 9) return error.BadIndex;
+            p.tip_n = readBe64(last[0].key[1..9]);
+            const v = cbor.decode(s, last[0].value) catch return error.BadIndex;
+            p.tip = Root.of(Value.cidOf(v) orelse return error.BadIndex);
+            p.cursor = p.tip_n + 1;
         }
-        ix.loaded_format = s.format;
-        ix.committed = s;
-        if (!ix.read_only) s.format = FORMAT; // written in this kernel's format from here on
-        ix.work = s;
-        ix.has_state = true;
-        ix.at = Root.of(c);
+        ix.log_ptr = Root.of(lp);
+        ix.freeTail();
+        if (lp != null and !ix.read_only and !optEq(p.tip.get(), lp)) try ix.findTail(s, lp.?, p);
+        ix.pos = p;
+        ix.committed = p;
+        return lp != null;
     }
 
-    fn stateValue(a: std.mem.Allocator, s: *const State) !Value {
-        var idx = cbor.MapBuilder.init(a);
-        inline for (@typeInfo(Map).@"enum".fields) |fld| {
-            // WP-K4: `delivered` is written only once it holds something, so the state record of an
-            // instance that never logs a service event is the one it was before the map existed.
-            const omit = fld.value == @intFromEnum(Map.delivered) and s.roots[fld.value].get() == null;
-            if (fld.value != @intFromEnum(Map.heads) and !omit) try idx.put(fld.name, link(s.roots[fld.value].get()));
+    fn metaInt(ix: *Index, a: std.mem.Allocator, name: []const u8) !?i64 {
+        const k = try cat(a, .{ &[_]u8{Map.meta.tag()}, name });
+        const b = (try ix.backend.vt.keyGet(ix.backend.ctx, a, k)) orelse return null;
+        const v = cbor.decode(a, b) catch return error.BadIndex;
+        return @intCast(Value.intOf(v) orelse return error.BadIndex);
+    }
+
+    /// The entries from `from` back by `prev` to (not including) the index's tip, in log order.
+    fn findTail(ix: *Index, a: std.mem.Allocator, from: []const u8, p: Pos) !void {
+        var list = std.array_list.Managed([]u8).init(ix.gpa);
+        errdefer {
+            for (list.items) |c| ix.gpa.free(c);
+            list.deinit();
         }
-        var m = cbor.MapBuilder.init(a);
-        try m.put("kind", cbor.string(STATE_KIND));
-        try m.put("format", cbor.int(s.format));
-        try m.put("log", link(s.tip.get()));
-        try m.put("cursor", cbor.int(s.cursor));
-        try m.put("steps", cbor.int(s.steps));
-        try m.put("heads", link(s.roots[@intFromEnum(Map.heads)].get()));
-        try m.put("index", idx.value());
-        return m.value();
+        var c: []const u8 = from;
+        while (true) {
+            const e = try ix.blockValue(a, c);
+            const n = Value.intOf(e.get("n")) orelse return error.BadLog;
+            if (n == p.tip_n) {
+                if (!optEq(p.tip.get(), c)) return error.BadLog; // the log and the index part ways
+                break;
+            }
+            if (n < p.tip_n) return error.BadLog;
+            try list.append(try ix.gpa.dupe(u8, c));
+            if (n == 0) break;
+            c = Value.cidOf(e.get("prev")) orelse return error.BadLog;
+        }
+        std.mem.reverse([]u8, list.items);
+        ix.tail = try list.toOwnedSlice();
     }
 
-    fn link(c: ?[]const u8) Value {
-        return if (c) |x| .{ .cid = x } else .null;
+    // ------------------------------------------------------------ the one write
+
+    fn ensureBatch(ix: *Index) !void {
+        if (ix.batch) return;
+        try ix.backend.vt.begin(ix.backend.ctx);
+        ix.batch = true;
     }
 
-    /// The state record the working state would be, and its CID.
-    pub fn stateCid(ix: *Index, a: std.mem.Allocator) ![]u8 {
-        return cbor.cidOfValue(a, try stateValue(a, &ix.work));
+    fn changed(ix: *Index) bool {
+        const p = ix.pos;
+        const c = ix.committed;
+        return ix.overlay.count() > 0 or ix.cleared or ix.signers.items.len > 0 or !optEq(p.tip.get(), c.tip.get()) or
+            p.steps != c.steps or p.tail_pos != c.tail_pos;
     }
 
-    fn sinkPut(ctx: *anyopaque, cid: []const u8, bytes: []const u8) anyerror!void {
-        const ix: *Index = @ptrCast(@alignCast(ctx));
-        return ix.backend.vt.put(ix.backend.ctx, cid, bytes);
-    }
-
-    fn writeState(ix: *Index, s: *const State, maps: []const Map) !void {
-        var arena = std.heap.ArenaAllocator.init(ix.gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const blk = try cbor.block(a, try stateValue(a, s));
+    /// The write: the overlay into the batch, the signer answers' pointers, `log` moved from the tip
+    /// this index loaded or last wrote (only if still it), committed. Refused (error.Unprocessed)
+    /// when an entry the index holds is not processed. On any error nothing is written: the caller
+    /// rolls back. Nothing changed: an open batch (blocks only) is committed as it is.
+    pub fn commit(ix: *Index) !void {
+        if (ix.read_only) return;
+        if (!ix.changed()) {
+            if (ix.batch) {
+                ix.batch = false;
+                try ix.backend.vt.commit(ix.backend.ctx);
+            }
+            ix.resetWrite();
+            return;
+        }
         const b = ix.backend;
-        try b.vt.begin(b.ctx);
-        errdefer b.vt.rollback(b.ctx);
-        const sink = mst.Forest.Sink{ .ctx = ix, .put = sinkPut };
-        for (maps) |m| try ix.forest.flush(s.roots[@intFromEnum(m)].get(), sink);
-        try b.vt.put(b.ctx, blk.cid, blk.bytes);
-        // WP-K2: the pointer still names the state this index loaded or last wrote, or the save is refused.
-        try b.vt.setPointer(b.ctx, POINTER, blk.cid, ix.at.get());
+        // WP-K2: another writer moved `log` since this index loaded or last wrote it: refused (the
+        // move below compares again, in the batch; this names the cause before anything else).
+        if (!optEq(try b.vt.pointer(b.ctx, ix.scratch(), POINTER), ix.log_ptr.get())) return error.PointerMoved;
+        if (ix.pos.cursor != ix.pos.tip_n + 1) return error.Unprocessed;
+        if (ix.pos.steps != ix.committed.steps) try ix.metaPut("steps", ix.pos.steps);
+        if (ix.log_ptr.get() == null and ix.committed.tip.get() == null) try ix.metaPut("format", FORMAT);
+        try ix.ensureBatch();
+        if (ix.cleared) try b.vt.keyClear(b.ctx);
+        var it = ix.overlay.iterator();
+        var n: u64 = 0;
+        while (it.next()) |e| {
+            if (e.value_ptr.*) |v| try b.vt.keyPut(b.ctx, e.key_ptr.*, v) else try b.vt.keyDel(b.ctx, e.key_ptr.*);
+            n += 1;
+        }
+        for (ix.signers.items) |x| try b.vt.setPointer(b.ctx, x[0], x[1], null);
+        // The log's tip: the index's, unless the log holds entries beyond it (a rebuild under way:
+        // `log` stays where it is, still compared).
+        const to: ?[]const u8 = if (ix.pos.tail_pos < ix.tail.len) ix.log_ptr.get() else ix.pos.tip.get();
+        if (to) |t| try b.vt.setPointer(b.ctx, POINTER, t, ix.log_ptr.get());
+        ix.batch = false;
         try b.vt.commit(b.ctx);
-        ix.at = Root.of(blk.cid);
-        ix.commits += 1;
-        ix.states += 1;
-        ix.has_state = true;
+        ix.log_ptr = Root.of(to);
+        ix.committed = ix.pos;
+        ix.stats_.commits += 1;
+        ix.stats_.keys += n;
+        ix.resetWrite();
     }
 
-    fn same(x: *const State, y: *const State) bool {
-        if (x.cursor != y.cursor or x.steps != y.steps or x.format != y.format or !optEq(x.tip.get(), y.tip.get())) return false;
-        for (x.roots, y.roots) |p, q| if (!optEq(p.get(), q.get())) return false;
+    /// Nothing of the write is written: the batch dropped, the overlay and the position back to the
+    /// last commit.
+    pub fn rollback(ix: *Index) void {
+        if (ix.batch) ix.backend.vt.rollback(ix.backend.ctx);
+        ix.batch = false;
+        ix.pos = ix.committed;
+        ix.resetWrite();
+    }
+
+    fn resetWrite(ix: *Index) void {
+        ix.overlay.clearRetainingCapacity();
+        ix.signers.clearRetainingCapacity();
+        _ = ix.ov_arena.reset(.retain_capacity);
+        ix.cleared = false;
+        ix.resetScratch();
+    }
+
+    fn resetScratch(ix: *Index) void {
+        _ = ix.arena.reset(.retain_capacity);
+    }
+
+    fn metaPut(ix: *Index, name: []const u8, n: i64) !void {
+        try ix.mapPut(.meta, name, cbor.int(n));
+    }
+
+    /// REBUILD, the first write: every key cleared and the format written, `log` left where it is
+    /// (compared); the index then holds no entry, and the log's entries are its tail, from `log` back
+    /// by `prev` — indexed and processed one write each by the runtime (scheduler.zig catchUp). Only
+    /// on a store in this format with a log.
+    pub fn rebuildStart(ix: *Index) !void {
+        if (ix.read_only) return error.ReadOnly;
+        const lp = ix.log_ptr.get() orelse return error.NoLog;
+        ix.rollback();
+        const s = ix.scratch();
+        var tail_from = Pos{};
+        tail_from.tip_n = -1;
+        ix.freeTail();
+        try ix.findTail(s, lp, tail_from);
+        const b = ix.backend;
+        try ix.ensureBatch();
+        errdefer ix.rollback();
+        try b.vt.keyClear(b.ctx);
+        try b.vt.keyPut(b.ctx, try cat(s, .{ &[_]u8{Map.meta.tag()}, "format" }), try cbor.encode(s, cbor.int(FORMAT)));
+        try b.vt.setPointer(b.ctx, POINTER, lp, lp);
+        ix.batch = false;
+        try b.vt.commit(b.ctx);
+        ix.pos = .{};
+        ix.committed = ix.pos;
+        ix.stats_.commits += 1;
+        ix.resetWrite();
+    }
+
+    /// The next entry of the tail into the index (its log, unique and delivered keys), as an append
+    /// would have put it; false when there is none. Its processing is the caller's, in this write.
+    pub fn adoptTail(ix: *Index) !bool {
+        if (ix.pos.tail_pos >= ix.tail.len) return false;
+        const c = ix.tail[ix.pos.tail_pos];
+        const s = ix.scratch();
+        const e = try ix.blockValue(s, c);
+        const n = Value.intOf(e.get("n")) orelse return error.BadLog;
+        if (n != ix.pos.tip_n + 1) return error.BadLog;
+        try ix.importEntry(@intCast(n), c, try ix.uniqueOf(s, e), deliveredOf(e));
+        ix.pos.tail_pos += 1;
         return true;
     }
 
-    /// Write every map's new nodes and the state record; the pointer moves to it.
-    pub fn commitAll(ix: *Index) !void {
-        if (ix.read_only) return;
-        if (!(ix.has_state and same(&ix.work, &ix.committed))) {
-            const every = comptime blk: {
-                var ms: [map_count]Map = undefined;
-                for (&ms, 0..) |*m, i| m.* = @enumFromInt(i);
-                break :blk ms;
-            };
-            try ix.writeState(&ix.work, &every);
-            ix.committed = ix.work;
+    /// A signer answer recorded in this write (its pointer set at the commit), unless the store
+    /// holds it already.
+    fn signerRecord(ix: *Index, thread: []const u8, step: i64, i: usize, rec: []const u8) !void {
+        const a = ix.ov_arena.allocator();
+        const name = try signerName(a, thread, step, i);
+        if (try ix.signerFind(ix.scratch(), name)) |held| {
+            if (std.mem.eql(u8, held, rec)) return;
+            return error.SignerDiverged;
         }
-        ix.forest.reset(true);
+        try ix.signers.append(ix.gpa, .{ name, try a.dupe(u8, rec) });
     }
 
-    /// After a log append: the log maps' nodes and a state record with them,
-    /// the other maps as last committed (their changes belong to an entry
-    /// still being processed).
-    fn commitLog(ix: *Index) !void {
-        if (ix.read_only) return;
-        var s = ix.committed;
-        s.tip = ix.work.tip;
-        s.format = ix.work.format;
-        s.roots[@intFromEnum(Map.log)] = ix.work.roots[@intFromEnum(Map.log)];
-        s.roots[@intFromEnum(Map.unique)] = ix.work.roots[@intFromEnum(Map.unique)];
-        // WP-K4: the marker moves in the entry's own save — the event logged and its place, or neither.
-        s.roots[@intFromEnum(Map.delivered)] = ix.work.roots[@intFromEnum(Map.delivered)];
-        try ix.writeState(&s, &.{ .log, .unique, .delivered });
-        ix.committed = s;
+    fn signerFind(ix: *Index, a: std.mem.Allocator, name: []const u8) !?[]u8 {
+        for (ix.signers.items) |x| if (std.mem.eql(u8, x[0], name)) return try a.dupe(u8, x[1]);
+        return ix.backend.vt.pointer(ix.backend.ctx, a, name);
     }
 
     // ------------------------------------------------------------ keys
@@ -426,26 +531,87 @@ pub const Index = struct {
         return out.items;
     }
 
+
     // ------------------------------------------------------------ map helpers
 
+    /// tag ‖ key.
+    fn fullKey(a: std.mem.Allocator, m: Map, key: []const u8) ![]u8 {
+        const k = try a.alloc(u8, key.len + 1);
+        k[0] = m.tag();
+        @memcpy(k[1..], key);
+        return k;
+    }
+
     fn mapGet(ix: *Index, a: std.mem.Allocator, m: Map, key: []const u8) !?Value {
-        return ix.forest.get(a, ix.root(m), key);
+        const k = try fullKey(a, m, key);
+        if (ix.overlay.get(k)) |ov| return if (ov) |b| try cbor.decode(a, b) else null;
+        if (ix.cleared) return null;
+        const b = (try ix.backend.vt.keyGet(ix.backend.ctx, a, k)) orelse return null;
+        return try cbor.decode(a, b);
+    }
+    fn mapSet(ix: *Index, m: Map, key: []const u8, v: ?Value) !void {
+        const oa = ix.ov_arena.allocator();
+        const k = try fullKey(oa, m, key);
+        const b: ?[]u8 = if (v) |x| try cbor.encode(oa, x) else null;
+        try ix.overlay.put(ix.gpa, k, b);
     }
     fn mapPut(ix: *Index, m: Map, key: []const u8, v: Value) !void {
-        ix.setRoot(m, try ix.forest.put(ix.root(m), key, v));
+        return ix.mapSet(m, key, v);
     }
     fn mapDel(ix: *Index, m: Map, key: []const u8) !void {
-        ix.setRoot(m, try ix.forest.delete(ix.root(m), key));
+        return ix.mapSet(m, key, null);
     }
-    fn scan(ix: *Index, a: std.mem.Allocator, m: Map, lo: ?[]const u8, hi: ?[]const u8) ![]mst.KV {
-        var out = std.array_list.Managed(mst.KV).init(a);
-        try ix.forest.range(a, ix.root(m), lo, hi, &out);
-        return out.items;
+
+    /// The least key after every key `p` starts (null: none — p is empty or all 0xff).
+    fn successor(a: std.mem.Allocator, p: []const u8) !?[]u8 {
+        var i = p.len;
+        while (i > 0) : (i -= 1) if (p[i - 1] != 0xff) {
+            const s = try a.dupe(u8, p[0..i]);
+            s[i - 1] += 1;
+            return s;
+        };
+        return null;
     }
-    fn scanPrefix(ix: *Index, a: std.mem.Allocator, m: Map, prefix: []const u8) ![]mst.KV {
-        var out = std.array_list.Managed(mst.KV).init(a);
-        try ix.forest.prefixed(a, ix.root(m), prefix, &out);
-        return out.items;
+
+    /// The map's keys in [lo, hi) (lo null: from the first; hi null: to the last), in key order or
+    /// reverse, at most `limit` (null: all): the store's rows with the write's own changes over them.
+    fn range(ix: *Index, a: std.mem.Allocator, m: Map, lo: ?[]const u8, hi: ?[]const u8, limit: ?usize, reverse: bool) ![]Row {
+        const flo = try fullKey(a, m, lo orelse "");
+        const fhi = if (hi) |h| try fullKey(a, m, h) else try a.dupe(u8, &[_]u8{m.tag() + 1});
+        const In = struct {
+            fn in(k: []const u8, l: []const u8, h: []const u8) bool {
+                return std.mem.order(u8, k, l) != .lt and std.mem.order(u8, k, h) == .lt;
+            }
+        };
+        var dels: usize = 0;
+        var mine = std.StringHashMap(?[]u8).init(a);
+        var it = ix.overlay.iterator();
+        while (it.next()) |e| if (In.in(e.key_ptr.*, flo, fhi)) {
+            try mine.put(e.key_ptr.*, e.value_ptr.*);
+            if (e.value_ptr.* == null) dels += 1;
+        };
+        const rows: []KV = if (ix.cleared) &.{} else try ix.backend.vt.keyRange(ix.backend.ctx, a, flo, fhi, if (limit) |l| l + dels else 0, reverse);
+        var out = std.array_list.Managed(KV).init(a);
+        for (rows) |r| if (!mine.contains(r.key)) try out.append(r);
+        var mi = mine.iterator();
+        while (mi.next()) |e| if (e.value_ptr.*) |v| try out.append(.{ .key = @constCast(e.key_ptr.*), .value = v });
+        const Ord = struct {
+            fn lt(rev: bool, x: KV, y: KV) bool {
+                const o = std.mem.order(u8, x.key, y.key);
+                return if (rev) o == .gt else o == .lt;
+            }
+        };
+        if (mine.count() > 0) std.mem.sort(KV, out.items, reverse, Ord.lt);
+        const n = if (limit) |l| @min(l, out.items.len) else out.items.len;
+        const res = try a.alloc(Row, n);
+        for (out.items[0..n], res) |kv, *r| r.* = .{ .key = kv.key[1..], .value = cbor.decode(a, kv.value) catch return error.BadIndex };
+        return res;
+    }
+    fn scan(ix: *Index, a: std.mem.Allocator, m: Map, lo: ?[]const u8, hi: ?[]const u8) ![]Row {
+        return ix.range(a, m, lo, hi, null, false);
+    }
+    fn scanPrefix(ix: *Index, a: std.mem.Allocator, m: Map, prefix: []const u8) ![]Row {
+        return ix.range(a, m, prefix, try successor(a, prefix), null, false);
     }
 
     fn blockValue(ix: *Index, a: std.mem.Allocator, c: []const u8) !Value {
@@ -455,6 +621,8 @@ pub const Index = struct {
 
     fn putValue(ix: *Index, a: std.mem.Allocator, v: Value) ![]u8 {
         const blk = try cbor.block(a, v);
+        if (ix.read_only) return error.ReadOnly;
+        try ix.ensureBatch(); // into the write: nothing of it lands outside its commit
         try ix.backend.vt.put(ix.backend.ctx, blk.cid, blk.bytes);
         return blk.cid;
     }
@@ -713,7 +881,7 @@ pub const Index = struct {
         try ix.writeEvents(a, origin, u);
         // 0.8.0: the instance's step number so far.
         const o = ordOf(u);
-        if (o > ix.work.steps) ix.work.steps = o;
+        if (o > ix.pos.steps) ix.pos.steps = o;
         try ix.writeOn(a, origin, seq, cid, u);
     }
 
@@ -795,6 +963,7 @@ pub const Index = struct {
         };
     }
 
+
     /// The event index read (0.5.0): the events under a name (or every name a prefix starts),
     /// strictly after `after`, the last per name with `latest`, the first `limit`; newest last.
     pub fn eventsRead(ix: *Index, a: std.mem.Allocator, q: storem.EventsQuery) ![]storem.EventRow {
@@ -805,26 +974,16 @@ pub const Index = struct {
         // WP-K4: one name and `after`: the read starts just past `after` (the least key above
         // name ‖ 0 ‖ place(after) is that key ‖ 0) instead of reading every event of the name — the
         // same rows, a cost that follows what comes after it. A prefix spans names: read whole.
-        const kvs = if (!q.prefix and q.latest) blk: {
-            // WP-K9: the last of one name: one backward step from the name's end (past `after`, if
-            // given), not every event of the name.
-            const hi_buf = try s.alloc(u8, prefix.len);
-            const lo = if (after) |x| try cat(s, .{ prefix, x, &[_]u8{0} }) else prefix;
-            var back = std.array_list.Managed(mst.KV).init(s);
-            try ix.forest.rangeBack(s, ix.root(.events), lo, mst.successor(hi_buf, prefix), 1, &back);
-            break :blk back.items;
-        } else if (!q.prefix and q.limit != null) blk: {
-            // WP-S2: the first `limit` of one name (past `after`, if given): one forward step from
-            // there (mst.rangeFirst), not every event of the name — a page costs the page.
-            const hi_buf = try s.alloc(u8, prefix.len);
-            const lo = if (after) |x| try cat(s, .{ prefix, x, &[_]u8{0} }) else prefix;
-            var first = std.array_list.Managed(mst.KV).init(s);
-            try ix.forest.rangeFirst(s, ix.root(.events), lo, mst.successor(hi_buf, prefix), q.limit.?, &first);
-            break :blk first.items;
-        } else if (!q.prefix and after != null) blk: {
-            const hi_buf = try s.alloc(u8, prefix.len);
-            break :blk try ix.scan(s, .events, try cat(s, .{ prefix, after.?, &[_]u8{0} }), mst.successor(hi_buf, prefix));
-        } else try ix.scanPrefix(s, .events, prefix);
+        const lo = if (!q.prefix and after != null) try cat(s, .{ prefix, after.?, &[_]u8{0} }) else prefix;
+        const hi = try successor(s, prefix);
+        const kvs = if (!q.prefix and q.latest)
+            // WP-K9: the last of one name: one backward step from the name's end.
+            try ix.range(s, .events, lo, hi, 1, true)
+        else if (!q.prefix and q.limit != null)
+            // WP-S2: the first `limit` of one name: a page costs the page.
+            try ix.range(s, .events, lo, hi, q.limit.?, false)
+        else
+            try ix.range(s, .events, lo, hi, null, false);
         for (kvs) |kv| {
             const r = try parseEventKey(kv.key, kv.value);
             if (after) |x| if (std.mem.order(u8, r.place_key, x) != .gt) continue;
@@ -862,27 +1021,15 @@ pub const Index = struct {
         } else if (isKind(o, "head")) try ix.moveHead(a, o, t);
     }
 
-    // ------------------------------------------------------------ rebuild
-
-    /// A chain as a store without the state record holds it: its origin, its
-    /// updates in seq order, its tip. The maps come out as the incremental path
-    /// makes them (the trees are canonical).
-    pub fn importChain(ix: *Index, origin: []const u8, updates: []const []const u8, tip: []const u8, seq: i64) !void {
-        const a = ix.forest.arena.allocator();
-        const o = try ix.blockValue(a, origin);
-        _ = try ix.register(a, origin, o);
-        for (updates, 1..) |u, i| try ix.recordUpdate(a, origin, @intCast(i), u, try ix.blockValue(a, u));
-        try ix.move(a, origin, o, origin, tip, seq);
-    }
-
-    /// A log entry at n (and the record it is unique by, if any; WP-K4: and the service place it
-    /// logged under its event name, if any).
-    pub fn importEntry(ix: *Index, n: i64, cid: []const u8, uniq: ?[]const u8, delivered: ?DeliveredOf) !void {
-        const a = ix.forest.arena.allocator();
+    /// A log entry at n into the index (and the record it is unique by, if any; WP-K4: and the
+    /// service place it logged under its event name, if any): it is the index's tip.
+    fn importEntry(ix: *Index, n: i64, cid: []const u8, uniq: ?[]const u8, delivered: ?DeliveredOf) !void {
+        const a = ix.scratch();
         try ix.mapPut(.log, try cat(a, .{n}), .{ .cid = cid });
         if (uniq) |u| try ix.mapPut(.unique, u, .{ .cid = cid });
         if (delivered) |d| try ix.mapPut(.delivered, d.name, try deliveredValue(a, d.place, cid));
-        ix.work.tip = Root.of(cid);
+        ix.pos.tip = Root.of(cid);
+        ix.pos.tip_n = n;
     }
 
     /// WP-K4: what an entry logs in the `delivered` map: an event entry whose door names `place`
@@ -909,10 +1056,6 @@ pub const Index = struct {
         const place = storem.placeOf(v.get("place")) orelse return null;
         const e = Value.cidOf(v.get("entry")) orelse return null;
         return .{ .place = place, .entry = @constCast(e) };
-    }
-
-    pub fn setCursor(ix: *Index, n: i64) void {
-        ix.work.cursor = n;
     }
 
     // ------------------------------------------------------------ the Store
@@ -942,15 +1085,17 @@ pub const Index = struct {
         .cursorGet = cursorGetFn,
         .cursorSet = cursorSetFn,
         .commit = commitFn,
-        .state = stateFn,
+        .rollback = rollbackFn,
         .edges = edgesFn,
-        .processedState = processedStateFn,
         .size = sizeFn,
         .events = eventsFn,
         .subscribers = subscribersFn,
         .restingOn = restingOnFn,
         .lastStep = lastStepFn,
         .delivered = deliveredFn,
+        .adoptTail = adoptTailFn,
+        .signerAnswer = signerAnswerFn,
+        .signerRecord = signerRecordFn,
     };
 
     /// WP-K4: the last service event logged under `name` (its place and entry), or null.
@@ -962,7 +1107,7 @@ pub const Index = struct {
     }
 
     fn lastStepFn(ctx: *anyopaque) anyerror!i64 {
-        return self(ctx).work.steps;
+        return self(ctx).pos.steps;
     }
 
     /// 0.5.4: the threads resting on event name `name` (the waits index), in the order they began
@@ -993,88 +1138,17 @@ pub const Index = struct {
         return f(ix.backend.ctx);
     }
 
-    /// #130: the state record as it stood when the last processed entry (the cursor's) had been
-    /// processed. The maps but the log's are the committed ones — what the cursor's commit wrote,
-    /// for an entry being processed now touches only the working state — and the log and unique
-    /// maps are cut back to the entries before the cursor (a host admits ahead of processing: the
-    /// committed log may hold entries not processed yet, and their unique keys). So it is a
-    /// function of the log up to that entry: a replay, which appends the whole log first, comes to
-    /// the same record. Its CID; nothing is written (the record is what a store that had admitted
-    /// no further committed there, and anyone who replays the log to that entry computes it).
-    fn processedStateFn(ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8 {
-        const ix = self(ctx);
-        if (!ix.has_state or ix.read_only) return null;
-        var s = ix.committed;
-        const n = s.cursor;
-        if (n <= 0) return null;
-        const scr = ix.scratch();
-        var log_root = s.roots[@intFromEnum(Map.log)].get();
-        var uniq_root = s.roots[@intFromEnum(Map.unique)].get();
-        var deliv_root = s.roots[@intFromEnum(Map.delivered)].get();
-        var ahead = std.array_list.Managed(mst.KV).init(scr);
-        try ix.forest.range(scr, log_root, try cat(scr, .{n}), null, &ahead);
-        // WP-K4: a name an entry ahead of the cursor logged a place under goes back to the last place
-        // an entry before the cursor logged under it (or none): found walking the log back from there.
-        var names = std.array_list.Managed([]const u8).init(scr);
-        for (ahead.items) |kv| {
-            const ec = Value.cidOf(kv.value) orelse continue;
-            const e = ix.blockValue(scr, ec) catch continue;
-            const d = deliveredOf(e) orelse continue;
-            const seen = for (names.items) |x| {
-                if (std.mem.eql(u8, x, d.name)) break true;
-            } else false;
-            if (!seen) try names.append(d.name);
-        }
-        for (names.items) |name| {
-            var back: ?Value = null;
-            var k = n - 1;
-            while (k >= 0) : (k -= 1) {
-                const lv = (try ix.forest.get(scr, log_root, try cat(scr, .{k}))) orelse break;
-                const ec = Value.cidOf(lv) orelse continue;
-                const e = ix.blockValue(scr, ec) catch continue;
-                const d = deliveredOf(e) orelse continue;
-                if (!std.mem.eql(u8, d.name, name)) continue;
-                back = try deliveredValue(scr, d.place, ec);
-                break;
-            }
-            deliv_root = if (back) |b| try ix.forest.put(deliv_root, name, b) else try ix.forest.delete(deliv_root, name);
-        }
-        for (ahead.items) |kv| {
-            log_root = try ix.forest.delete(log_root, kv.key);
-            const ec = Value.cidOf(kv.value) orelse continue;
-            const e = ix.blockValue(scr, ec) catch continue;
-            const u = (try ix.uniqueOf(scr, e)) orelse continue;
-            const held = (try ix.forest.get(scr, uniq_root, u)) orelse continue;
-            if (Value.cidOf(held)) |hc| if (std.mem.eql(u8, hc, ec)) {
-                uniq_root = try ix.forest.delete(uniq_root, u);
-            };
-        }
-        const tip = (try ix.forest.get(scr, log_root, try cat(scr, .{n - 1}))) orelse return null;
-        s.roots[@intFromEnum(Map.log)] = Root.of(log_root);
-        s.roots[@intFromEnum(Map.unique)] = Root.of(uniq_root);
-        s.roots[@intFromEnum(Map.delivered)] = Root.of(deliv_root);
-        s.tip = Root.of(Value.cidOf(tip) orelse return null);
-        return try cbor.cidOfValue(a, try stateValue(a, &s));
-    }
-
     fn edgesFn(ctx: *anyopaque, a: std.mem.Allocator, to: []const u8, rel: ?[]const u8) anyerror![]storem.Edge {
         return self(ctx).edgesTo(a, to, rel);
-    }
-
-    fn stateFn(ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8 {
-        // WP-K1: the state this index was loaded at or last wrote, not the live pointer (a view's call
-        // is told the state it reads).
-        const ix = self(ctx);
-        return if (ix.at.get()) |c| try a.dupe(u8, c) else null;
     }
 
     fn self(ctx: *anyopaque) *Index {
         return @ptrCast(@alignCast(ctx));
     }
 
-    /// Scratch for one operation (reset with the forest at the next commitAll).
+    /// Scratch for one operation (reset at the next commit or rollback).
     fn scratch(ix: *Index) std.mem.Allocator {
-        return ix.forest.arena.allocator();
+        return ix.arena.allocator();
     }
 
     fn bytesFn(ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8 {
@@ -1085,8 +1159,12 @@ pub const Index = struct {
         const ix = self(ctx);
         return ix.backend.vt.has(ix.backend.ctx, cid);
     }
+    /// A block into the write's batch (opened here at its first block): it lands with the write's
+    /// commit, or not at all.
     fn putBlockFn(ctx: *anyopaque, cid: []const u8, b: []const u8) anyerror!void {
         const ix = self(ctx);
+        if (ix.read_only) return error.ReadOnly;
+        try ix.ensureBatch();
         return ix.backend.vt.put(ix.backend.ctx, cid, b);
     }
 
@@ -1146,8 +1224,10 @@ pub const Index = struct {
         return Value.cidOf(d.get("received")) orelse rc;
     }
 
+    /// The next entry, into the write (not saved here: the write's commit saves it with its processing).
     fn logAppendFn(ctx: *anyopaque, a: std.mem.Allocator, entry: Value) anyerror!storem.AppendResult {
         const ix = self(ctx);
+        if (ix.behind() > 0) return error.LogBehind; // the log's own entries first (a rebuild under way)
         // A signed request is admitted once (its record's CID): refused here, nothing written.
         const uniq = try ix.uniqueOf(a, entry);
         if (uniq) |e| if (try logByUniqueFn(ctx, a, e) != null) {
@@ -1158,7 +1238,7 @@ pub const Index = struct {
         var ok_n: bool = undefined;
         var ok_time = true;
         const prev = entry.get("prev");
-        if (ix.work.tip.get()) |t| {
+        if (ix.pos.tip.get()) |t| {
             ok_prev = prev != null and prev.? == .cid and std.mem.eql(u8, prev.?.cid, t);
             const tip = try ix.blockValue(a, t);
             ok_n = n == (Value.intOf(tip.get("n")) orelse -2) + 1;
@@ -1178,7 +1258,6 @@ pub const Index = struct {
         };
         const cid = try ix.putValue(a, entry);
         try ix.importEntry(@intCast(n), cid, uniq, deliv);
-        try ix.commitLog();
         return .{ .ok = cid };
     }
 
@@ -1190,9 +1269,10 @@ pub const Index = struct {
         return sec * 1_000_000_000 + ns;
     }
 
+    /// The index's tip (the log's, but while a rebuild is under way).
     fn logTipFn(ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8 {
         const ix = self(ctx);
-        return if (ix.work.tip.get()) |t| try a.dupe(u8, t) else null;
+        return if (ix.pos.tip.get()) |t| try a.dupe(u8, t) else null;
     }
 
     fn logFromFn(ctx: *anyopaque, a: std.mem.Allocator, from: i64) anyerror![][]u8 {
@@ -1203,8 +1283,7 @@ pub const Index = struct {
         return out;
     }
 
-    /// WP-K9: one lookup; the key and the value in the caller's allocator (the nodes read go to the
-    /// forest's cache, as every read's).
+    /// WP-K9: one lookup; the value in the caller's allocator.
     fn logAtFn(ctx: *anyopaque, a: std.mem.Allocator, n: i64) anyerror!?[]u8 {
         const ix = self(ctx);
         const v = (try ix.mapGet(a, .log, try cat(a, .{n}))) orelse return null;
@@ -1263,24 +1342,39 @@ pub const Index = struct {
     }
 
     fn cursorGetFn(ctx: *anyopaque) anyerror!i64 {
-        return self(ctx).work.cursor;
+        return self(ctx).pos.cursor;
     }
 
+    /// The entries processed (not saved here: the write's commit saves it).
     fn cursorSetFn(ctx: *anyopaque, n: i64) anyerror!void {
-        const ix = self(ctx);
-        ix.work.cursor = n;
-        try ix.commitAll();
+        self(ctx).pos.cursor = n;
     }
 
     fn commitFn(ctx: *anyopaque) anyerror!void {
-        return self(ctx).commitAll();
+        return self(ctx).commit();
+    }
+
+    fn rollbackFn(ctx: *anyopaque) void {
+        self(ctx).rollback();
+    }
+
+    fn adoptTailFn(ctx: *anyopaque) anyerror!bool {
+        return self(ctx).adoptTail();
+    }
+
+    /// The signer's recorded answer for (thread, step, call): this write's, else the store's pointer.
+    fn signerAnswerFn(ctx: *anyopaque, a: std.mem.Allocator, thread: []const u8, step: i64, i: usize) anyerror!?[]u8 {
+        const ix = self(ctx);
+        return ix.signerFind(a, try signerName(ix.scratch(), thread, step, i));
+    }
+
+    fn signerRecordFn(ctx: *anyopaque, thread: []const u8, step: i64, i: usize, rec: []const u8) anyerror!void {
+        return self(ctx).signerRecord(thread, step, i, rec);
     }
 
     // ------------------------------------------------------------ reading it all (dump)
 
-    pub const Scan = struct { map: Map, kvs: []mst.KV };
-
-    pub fn all(ix: *Index, a: std.mem.Allocator, m: Map) ![]mst.KV {
+    pub fn all(ix: *Index, a: std.mem.Allocator, m: Map) ![]Row {
         return ix.scan(a, m, null, null);
     }
 };

@@ -56,6 +56,7 @@ const runner = @import("runner.zig");
 const scheduler = @import("scheduler.zig");
 const storem = @import("store.zig");
 const rocks = @import("rocksdb_store.zig");
+const indexm = @import("index.zig");
 const any = @import("any_store.zig");
 const host_chain = @import("host_chain.zig");
 const AnyStore = any.AnyStore;
@@ -442,7 +443,7 @@ const Host = struct {
     }
 
     /// The ungated host reads (#158): `get`/`has` a block by CID whichever set holds it, `state` a
-    /// set's committed pointer. The answer frame, or null if `op` is not one.
+    /// set's committed `log` pointer (the log's tip; format 14). The answer frame, or null if `op` is not one.
     fn hostRead(h: *Host, a: std.mem.Allocator, op: []const u8, id: i64, v: Value, handle: ?[]const u8, set: ?[]const u8) ?Value {
         const eq = std.mem.eql;
         var m = cbor.MapBuilder.init(a);
@@ -466,7 +467,7 @@ const Host = struct {
                 // #156: the host chain as it stands: {root, height, hash} | null.
                 break :blk host_chain.run(&h.hc, a, op, v, null) catch |e| break :blk e;
             } else if (eq(u8, op, "state") and handle != null) {
-                const p = h.db.pointerOf(a, handle.?, "state") catch |e| break :blk e;
+                const p = h.db.pointerOf(a, handle.?, indexm.POINTER) catch |e| break :blk e;
                 break :blk if (p) |x| cbor.cidv(x) else .null;
             } else return null;
         };
@@ -655,7 +656,10 @@ const Host = struct {
             const c = Value.cidOf(v) orelse return error.BadRequest;
             h.reply(a, hd, id, (try s.get(a, c)) orelse .null, null, null);
         } else if (eq(u8, op, "put")) {
-            h.reply(a, hd, id, cbor.cidv(try s.put(a, v)), null, null);
+            // A block in a write of its own (a blocks-only write moves no pointer).
+            const blk = try cbor.block(a, v);
+            try putNow(s, blk.cid, blk.bytes);
+            h.reply(a, hd, id, cbor.cidv(blk.cid), null, null);
         } else if (eq(u8, op, "has")) {
             const c = Value.cidOf(v) orelse return error.BadRequest;
             h.reply(a, hd, id, .{ .bool = try s.has(c) }, null, null);
@@ -663,15 +667,15 @@ const Host = struct {
             const c = Value.cidOf(v.get("cid")) orelse return error.BadRequest;
             const b = Value.bytesOf(v.get("bytes")) orelse return error.BadRequest;
             if (!cidm.hashMatches(c, b)) return h.reply(a, hd, id, null, try std.fmt.allocPrint(a, "putblock: bytes do not hash to {s}", .{try cidm.format(a, c)}), null);
-            try s.putBlock(c, b);
-            h.reply(a, hd, id, cbor.cidv(c), null, null);
-        } else if (eq(u8, op, "restore")) {
-            const c = Value.cidOf(v) orelse return error.BadRequest;
-            try t.store.?.restore(c);
+            try putNow(s, c, b);
             h.reply(a, hd, id, cbor.cidv(c), null, null);
         } else if (eq(u8, op, "append")) {
+            // Entry 0 appended and processed: one write (format 14), as boot makes it.
             switch (try rt.appendGenesis(a, v)) {
-                .ok => |c| h.reply(a, hd, id, cbor.cidv(c), null, null),
+                .ok => |c| {
+                    rt.kick();
+                    if (rt.failed) |err| h.reply(a, hd, id, null, @errorName(err), null) else h.reply(a, hd, id, cbor.cidv(c), null, null);
+                },
                 .rejected => |r| h.reply(a, hd, id, null, r.message, r.reason.text()),
                 .invalid => |m| h.reply(a, hd, id, null, m, null),
             }
@@ -713,6 +717,12 @@ const Host = struct {
         } else {
             h.reply(a, hd, id, null, "unknown op", null);
         }
+    }
+
+    fn putNow(s: storem.Store, cid: []const u8, bytes: []const u8) !void {
+        errdefer s.rollback();
+        try s.putBlock(cid, bytes);
+        try s.commit();
     }
 
     fn afterDrain(h: *Host, a: std.mem.Allocator, t: *Inst) void {

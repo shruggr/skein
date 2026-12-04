@@ -163,7 +163,7 @@ func (d *Deliverer) loop(w *watcher) error {
 		d.mu.Unlock()
 		for {
 			// `woken` is cleared BEFORE the node view is opened: a wake-up after this point (an event
-			// saved after the view's durable state) is seen at the end check below.
+			// saved after the view's snapshot) is seen at the end check below.
 			d.mu.Lock()
 			if w.restart {
 				d.mu.Unlock()
@@ -299,7 +299,7 @@ func (d *Deliverer) marker(w *watcher) (*chain.Place, error) {
 }
 
 // page: the node's events of this watcher after `after` (nil: from the first), at most Page, oldest
-// first, on a view of the node (its durable state).
+// first, on a view of the node (its snapshot).
 func (d *Deliverer) page(w *watcher, after *chain.Place) ([]row, error) {
 	t0 := time.Now()
 	defer func() { d.cost.page.Add(int64(time.Since(t0))); d.cost.pages.Add(1) }()

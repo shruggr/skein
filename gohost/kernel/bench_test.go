@@ -101,7 +101,7 @@ func opened(b *testing.B, e *Engine, s *mem.Engine, i int, wasm []byte) (*Kernel
 	if err := k.Open(w, quiet); err != nil {
 		b.Fatal(err)
 	}
-	if _, has, _ := w.Pointer("state"); !has {
+	if _, has, _ := w.Pointer("log"); !has {
 		genesis(b, k, h, []any{row}, nil)
 	}
 	var p cid.Cid

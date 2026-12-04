@@ -37,11 +37,10 @@ func TestCrash(t *testing.T) {
 	for _, c := range []struct {
 		point string
 		whole bool // a record is written: the instance exists after the crash
-		state bool // the set has a state pointer after the crash
+		state bool // the set has a `log` pointer after the crash
 	}{
-		{"put:ov1", false, false},     // the kernel writing the instance's blocks, before entry 0's save
-		{"commit:ov1:1", false, true}, // after entry 0's save, before the processed save
-		{"commit:ov1:2", false, true}, // after the processed save, before the record
+		{"put:ov1", false, false},     // the kernel writing the instance's blocks, before its one write
+		{"commit:ov1:1", false, true}, // after the one write (entry 0 and its processing), before the record
 		{"records", true, true},       // after the record
 	} {
 		t.Run(c.point, func(t *testing.T) {
@@ -67,7 +66,7 @@ func TestCrash(t *testing.T) {
 				t.Fatalf("listed %d", len(list))
 			}
 			if got := hasState(t, s, "ov1"); got != c.state {
-				t.Fatalf("state pointer %v", got)
+				t.Fatalf("log pointer %v", got)
 			}
 			if c.whole {
 				// the host's start: Recover each recorded instance

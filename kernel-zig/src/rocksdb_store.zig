@@ -5,7 +5,8 @@
 //
 //   blocks    cid → bytes                 every block once, content-addressed (never overwritten)
 //   members   <set> ‖ 0x00 ‖ cid → ∅      what the set holds
-//   pointers  <set> ‖ 0x00 ‖ name → cid   the set's pointers (index.POINTER), and `size`
+//   pointers  <set> ‖ 0x00 ‖ name → cid   the set's pointers (`log`, the signer's answers: index.zig), and `size`
+//   keys      <set> ‖ 0x00 ‖ key → value  the set's index keys (plan-facts-index R-d), in key order
 //
 // One process opens the database (RocksDB's LOCK file refuses a second): the
 // `host` subcommand holds it for every instance, each instance's store a
@@ -13,19 +14,17 @@
 // fuel, shell, migrate) open it alone, while the host is down. The host's own
 // reads go to that process over its frames (host.zig: get/has/state).
 //
-// Writes: the index brackets every commit in begin … commit (index.zig): the
-// commit's blocks, memberships, size and the state pointer go into one write
+// Writes: the index brackets every write in begin … commit (index.zig): the
+// write's blocks, memberships, size, keys and pointers go into one write
 // batch, written at commit with sync = false — the WAL is written, not
-// fsynced: an OS crash may lose the last commits, never corrupts. A put
-// outside a commit is a batch of its own. A batch belongs to one instance,
-// and an instance is on one worker at a time (host.zig), so the store needs
-// no lock of its own; the database is thread safe.
+// fsynced: an OS crash may lose the last commits, never corrupts. A batch
+// belongs to one instance, and an instance is on one worker at a time
+// (host.zig), so the store needs no lock of its own; the database is thread safe.
 //
 // Reads: `get`/`has` answer through the set's members, then `host/chain`'s;
 // a block only another set holds is absent. A call (#40, #158) reads through
-// a `View`: the set at the state pointer as committed when the view was made,
-// never the writer's batch — the blocks are immutable, so the CID is the
-// snapshot (no RocksDB snapshot needed).
+// a `View`: the set's pointers and keys at one RocksDB snapshot taken when the
+// view was made, never the writer's batch.
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -49,7 +48,7 @@ fn check(err: ?[*:0]u8) Error!void {
 }
 
 /// The column families, in the order they are opened (RocksDB requires `default`).
-const CF_NAMES = [_][*:0]const u8{ "default", "blocks", "members", "pointers" };
+const CF_NAMES = [_][*:0]const u8{ "default", "blocks", "members", "pointers", "keys" };
 
 /// One RocksDB database, opened once per process.
 pub const Db = struct {
@@ -71,6 +70,9 @@ pub const Db = struct {
     }
     pub fn pointers(d: *Db) *c.rocksdb_column_family_handle_t {
         return d.cfs[3];
+    }
+    pub fn keys(d: *Db) *c.rocksdb_column_family_handle_t {
+        return d.cfs[4];
     }
 
     /// The database at `dir`, created (the directory and the column families) unless read only.
@@ -157,8 +159,13 @@ pub const Db = struct {
 
     /// The value at `key` in `cf`, copied into `a`; null if absent.
     pub fn read(d: *Db, a: std.mem.Allocator, cf: *c.rocksdb_column_family_handle_t, key: []const u8) !?[]u8 {
+        return d.readAt(d.ro, a, cf, key);
+    }
+
+    /// As `read`, with read options of the caller's (a view's snapshot).
+    pub fn readAt(d: *Db, ro: *c.rocksdb_readoptions_t, a: std.mem.Allocator, cf: *c.rocksdb_column_family_handle_t, key: []const u8) !?[]u8 {
         var err: ?[*:0]u8 = null;
-        const p = c.rocksdb_get_pinned_cf(d.db, d.ro, cf, key.ptr, key.len, @ptrCast(&err));
+        const p = c.rocksdb_get_pinned_cf(d.db, ro, cf, key.ptr, key.len, @ptrCast(&err));
         try check(err);
         const ps = p orelse return null;
         defer c.rocksdb_pinnableslice_destroy(ps);
@@ -224,6 +231,40 @@ pub const Db = struct {
         try check(err);
         return out.items;
     }
+    /// The set's index keys (`prefix` = `<set> ‖ 0x00`) in [lo, hi), in key order or reverse, at most
+    /// `limit` (0: all); hi null: to the set's end. `snap`: read at a view's snapshot.
+    pub fn keyRange(d: *Db, snap: ?*const c.rocksdb_snapshot_t, a: std.mem.Allocator, prefix: []const u8, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) ![]index.KV {
+        const lower = try std.mem.concat(a, u8, &.{ prefix, lo });
+        const upper = if (hi) |h| try std.mem.concat(a, u8, &.{ prefix, h }) else blk: {
+            const e = try a.dupe(u8, prefix);
+            e[e.len - 1] += 1; // <set> ‖ 0x01: just past the set's keys
+            break :blk e;
+        };
+        var out = std.array_list.Managed(index.KV).init(a);
+        if (std.mem.order(u8, lower, upper) != .lt) return out.items;
+        const ro = c.rocksdb_readoptions_create().?;
+        defer c.rocksdb_readoptions_destroy(ro);
+        if (snap) |x| c.rocksdb_readoptions_set_snapshot(ro, x);
+        c.rocksdb_readoptions_set_iterate_lower_bound(ro, lower.ptr, lower.len);
+        c.rocksdb_readoptions_set_iterate_upper_bound(ro, upper.ptr, upper.len);
+        const it = c.rocksdb_create_iterator_cf(d.db, ro, d.keys()).?;
+        defer c.rocksdb_iter_destroy(it);
+        if (reverse) c.rocksdb_iter_seek_to_last(it) else c.rocksdb_iter_seek_to_first(it);
+        while (c.rocksdb_iter_valid(it) != 0) : (if (reverse) c.rocksdb_iter_prev(it) else c.rocksdb_iter_next(it)) {
+            var kn: usize = 0;
+            const k = @as([*]const u8, @ptrCast(c.rocksdb_iter_key(it, &kn)))[0..kn];
+            var vn: usize = 0;
+            const vp = c.rocksdb_iter_value(it, &vn);
+            const v: []const u8 = if (vn == 0) "" else @as([*]const u8, @ptrCast(vp))[0..vn];
+            try out.append(.{ .key = try a.dupe(u8, k[prefix.len..]), .value = try a.dupe(u8, v) });
+            if (limit != 0 and out.items.len == limit) break;
+        }
+        var err: ?[*:0]u8 = null;
+        c.rocksdb_iter_get_error(it, @ptrCast(&err));
+        try check(err);
+        return out.items;
+    }
+
     /// A set's pointer (`state`, `size`), as committed.
     pub fn pointerOf(d: *Db, a: std.mem.Allocator, set: []const u8, name: []const u8) !?[]u8 {
         const k = try std.mem.concat(a, u8, &.{ set, "\x00", name });
@@ -236,6 +277,8 @@ const Gate = struct {
     db: *Db,
     prefix: []const u8,
     chain_prefix: []const u8 = CHAIN_SET ++ "\x00",
+    /// A view's read options (its snapshot) for pointers and keys; null: as committed now.
+    ro: ?*c.rocksdb_readoptions_t = null,
 
     fn memberKey(a: std.mem.Allocator, prefix: []const u8, rest: []const u8) ![]u8 {
         return std.mem.concat(a, u8, &.{ prefix, rest });
@@ -263,7 +306,13 @@ const Gate = struct {
     fn pointer(g: Gate, a: std.mem.Allocator, name: []const u8) !?[]u8 {
         var buf: [256]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&buf);
-        return g.db.read(a, g.db.pointers(), try memberKey(fba.allocator(), g.prefix, name));
+        return g.db.readAt(g.ro orelse g.db.ro, a, g.db.pointers(), try memberKey(fba.allocator(), g.prefix, name));
+    }
+
+    fn keyGet(g: Gate, a: std.mem.Allocator, key: []const u8) !?[]u8 {
+        const k = try memberKey(a, g.prefix, key);
+        defer a.free(k);
+        return g.db.readAt(g.ro orelse g.db.ro, a, g.db.keys(), k);
     }
 };
 
@@ -336,23 +385,16 @@ pub const RocksStore = struct {
         s.ix = try index.Index.init(alloc, s.backend(), read_only or bare);
         errdefer s.ix.deinit();
         if (!bare) _ = try s.ix.load();
-        // 0.8.0: a set whose log was written in an older format is refused for writing, before
-        // anything is rewritten (as SQLite's open does); a read-only open holds it, and says so.
-        if (!bare and !read_only and s.predatesFuel()) {
-            if (index.log_refusals) std.log.err("rocksdb set {s}: {s}", .{ set, index.formatRefusal(s.ix.loaded_format) });
-            return error.PredatesFuel;
+        // A set in an older format (a `state` pointer) is refused, not read (as SQLite's open).
+        if (s.ix.old_format) {
+            if (index.log_refusals) std.log.err("rocksdb set {s}: {s}", .{ set, index.OLD_FORMAT_REFUSAL });
+            return error.OldFormat;
         }
         return s;
     }
 
-    /// Holds a log written in an older format than this kernel's (a state record with a lower
-    /// `format`, as sqlite_store.zig's).
-    pub fn predatesFuel(s: *RocksStore) bool {
-        return s.ix.loaded_format < index.FORMAT and s.ix.work.tip.get() != null;
-    }
-
+    /// Freed; nothing of an open write is written.
     pub fn close(s: *RocksStore) void {
-        s.ix.commitAll() catch |err| std.log.err("store: final commit: {s}", .{@errorName(err)});
         s.ix.deinit();
         s.dropBatch();
         s.pending.deinit();
@@ -410,6 +452,11 @@ pub const RocksStore = struct {
         .pointer = pointerFn,
         .setPointer = setPointerFn,
         .size = sizeFn,
+        .keyGet = keyGetFn,
+        .keyRange = keyRangeFn,
+        .keyPut = keyPutFn,
+        .keyDel = keyDelFn,
+        .keyClear = keyClearFn,
     };
 
     fn self(ctx: *anyopaque) *RocksStore {
@@ -529,6 +576,48 @@ pub const RocksStore = struct {
         return self(ctx).sizeNow();
     }
 
+    // The index's keys (R-d): `keys` CF, `<set> ‖ 0x00 ‖ key`. Reads read the committed keys, never
+    // the open batch; writes go into the batch.
+
+    fn keyGetFn(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
+        return self(ctx).gate().keyGet(a, key);
+    }
+
+    fn keyRangeFn(ctx: *anyopaque, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) anyerror![]index.KV {
+        const s = self(ctx);
+        return s.db.keyRange(null, a, s.prefix, lo, hi, limit, reverse);
+    }
+
+    fn openBatch(s: *RocksStore) !*c.rocksdb_writebatch_t {
+        if (s.read_only) return error.ReadOnly;
+        return s.batch orelse error.NoTransaction;
+    }
+
+    fn keyPutFn(ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
+        const s = self(ctx);
+        const b = try s.openBatch();
+        const k = try std.mem.concat(s.alloc, u8, &.{ s.prefix, key });
+        defer s.alloc.free(k);
+        c.rocksdb_writebatch_put_cf(b, s.db.keys(), k.ptr, k.len, value.ptr, value.len);
+    }
+
+    fn keyDelFn(ctx: *anyopaque, key: []const u8) anyerror!void {
+        const s = self(ctx);
+        const b = try s.openBatch();
+        const k = try std.mem.concat(s.alloc, u8, &.{ s.prefix, key });
+        defer s.alloc.free(k);
+        c.rocksdb_writebatch_delete_cf(b, s.db.keys(), k.ptr, k.len);
+    }
+
+    fn keyClearFn(ctx: *anyopaque) anyerror!void {
+        const s = self(ctx);
+        const b = try s.openBatch();
+        const end = try s.alloc.dupe(u8, s.prefix);
+        defer s.alloc.free(end);
+        end[end.len - 1] += 1;
+        c.rocksdb_writebatch_delete_range_cf(b, s.db.keys(), s.prefix.ptr, s.prefix.len, end.ptr, end.len);
+    }
+
     // -------------------------------------------------------- what the tools read
 
     /// Each member CID of the set, in CID order, with `f` called on each.
@@ -579,49 +668,34 @@ pub const RocksStore = struct {
         return out.items;
     }
 
-    /// Adopt a checkpoint (issue #4), as SqliteStore.restore: the pointer moves to the state record
-    /// (its blocks already put) and the index is read from it. Only into a set with no log.
-    pub fn restore(s: *RocksStore, state: []const u8) !void {
-        if (s.read_only) return error.ReadOnly;
-        if (s.ix.work.tip.get() != null or s.ix.work.cursor != 0) return error.StoreNotEmpty;
-        var arena = std.heap.ArenaAllocator.init(s.alloc);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const b = (try getFn(s, a, state)) orelse return error.MissingState;
-        const v = cbor.decode(a, b) catch return error.BadState;
-        if (!std.mem.eql(u8, Value.str(v.get("kind")) orelse "", index.STATE_KIND)) return error.BadState;
-        if ((Value.intOf(v.get("format")) orelse 0) != index.FORMAT) return error.PredatesFuel;
-        try setPointerFn(s, index.POINTER, state, s.ix.at.get());
-        s.ix.forest.reset(true);
-        if (!try s.ix.load()) return error.MissingState;
-    }
-
-    /// Whether the set has a state pointer (the migrate tool refuses such a target).
-    pub fn hasState(s: *RocksStore) !bool {
+    /// Whether the set has a log (the migrate tool refuses such a target).
+    pub fn hasLog(s: *RocksStore) !bool {
         var arena = std.heap.ArenaAllocator.init(s.alloc);
         defer arena.deinit();
         return (try pointerFn(s, arena.allocator(), index.POINTER)) != null;
     }
 
-    /// Put many blocks in one batch (the migrate tool), then optionally the state pointer.
-    pub fn putBatch(s: *RocksStore, blocks: []const [2][]const u8, state: ?[]const u8) !void {
+    /// Put many blocks in one batch (the migrate tool), then keys and pointers (none may exist yet:
+    /// migrate.zig refuses a target that has a log).
+    pub fn putBatch(s: *RocksStore, blocks: []const [2][]const u8, keys: []const index.KV, pointers: []const [2][]const u8) !void {
         try beginFn(s);
         errdefer rollbackFn(s);
         for (blocks) |b| try s.putInto(s.batch.?, b[0], b[1]);
-        // migrate.zig refuses a target that has a state: the pointer must not exist yet.
-        if (state) |st| try setPointerFn(s, index.POINTER, st, null);
+        for (keys) |kv| try keyPutFn(s, kv.key, kv.value);
+        for (pointers) |p| try setPointerFn(s, p[0], p[1], null);
         try commitFn(s);
     }
 };
 
-/// A call's view of a set (#40, #158): the index at the state pointer as committed when the view
-/// is made, read through the gate, never the writer's batch. Read only; its own forest, so a
-/// worker reading it shares nothing mutable with the worker stepping the instance.
+/// A call's view of a set (#40, #158): the set's pointers and keys as one RocksDB snapshot taken
+/// when the view is made (plan-facts-index R-b), its blocks through the gate (blocks never change),
+/// never the writer's batch. Read only; its own index, so a worker reading it shares nothing
+/// mutable with the worker stepping the instance. The snapshot is released at `close`.
 pub const View = struct {
     alloc: std.mem.Allocator,
     g: Gate,
-    /// The state pointer as read at the view's making (null: no state yet).
-    state: ?[]u8,
+    snap: *const c.rocksdb_snapshot_t,
+    ro: *c.rocksdb_readoptions_t,
     ix: *index.Index,
 
     pub fn open(alloc: std.mem.Allocator, db: *Db, set: []const u8) !*View {
@@ -629,18 +703,23 @@ pub const View = struct {
         errdefer alloc.destroy(v);
         const prefix = try std.mem.concat(alloc, u8, &.{ set, "\x00" });
         errdefer alloc.free(prefix);
-        v.* = .{ .alloc = alloc, .g = .{ .db = db, .prefix = prefix }, .state = null, .ix = undefined };
-        v.state = try v.g.pointer(alloc, index.POINTER);
-        errdefer if (v.state) |x| alloc.free(x);
+        const snap = c.rocksdb_create_snapshot(db.db).?;
+        errdefer c.rocksdb_release_snapshot(db.db, snap);
+        const ro = c.rocksdb_readoptions_create().?;
+        errdefer c.rocksdb_readoptions_destroy(ro);
+        c.rocksdb_readoptions_set_snapshot(ro, snap);
+        v.* = .{ .alloc = alloc, .g = .{ .db = db, .prefix = prefix, .ro = ro }, .snap = snap, .ro = ro, .ix = undefined };
         v.ix = try index.Index.init(alloc, v.backend(), true);
         errdefer v.ix.deinit();
         _ = try v.ix.load();
+        if (v.ix.old_format) return error.OldFormat;
         return v;
     }
 
     pub fn close(v: *View) void {
         v.ix.deinit();
-        if (v.state) |x| v.alloc.free(x);
+        c.rocksdb_readoptions_destroy(v.ro);
+        c.rocksdb_release_snapshot(v.g.db.db, v.snap);
         v.alloc.free(v.g.prefix);
         v.alloc.destroy(v);
     }
@@ -663,7 +742,26 @@ pub const View = struct {
         .pointer = vPointer,
         .setPointer = vSetPointer,
         .size = null,
+        .keyGet = vKeyGet,
+        .keyRange = vKeyRange,
+        .keyPut = vKeyPut,
+        .keyDel = vKeyDel,
+        .keyClear = vBegin,
     };
+
+    fn vKeyGet(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
+        return vself(ctx).g.keyGet(a, key);
+    }
+    fn vKeyRange(ctx: *anyopaque, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) anyerror![]index.KV {
+        const v = vself(ctx);
+        return v.g.db.keyRange(v.snap, a, v.g.prefix, lo, hi, limit, reverse);
+    }
+    fn vKeyPut(_: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
+        return error.ReadOnly;
+    }
+    fn vKeyDel(_: *anyopaque, _: []const u8) anyerror!void {
+        return error.ReadOnly;
+    }
 
     fn vself(ctx: *anyopaque) *View {
         return @ptrCast(@alignCast(ctx));
@@ -682,9 +780,7 @@ pub const View = struct {
     }
     fn vRollback(_: *anyopaque) void {}
     fn vPointer(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
-        const v = vself(ctx);
-        if (std.mem.eql(u8, name, index.POINTER)) return if (v.state) |x| try a.dupe(u8, x) else null;
-        return v.g.pointer(a, name);
+        return vself(ctx).g.pointer(a, name);
     }
     fn vSetPointer(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
         return error.ReadOnly;
@@ -788,7 +884,16 @@ test "rocksdb store: put/get through the gate, pointer, size, idempotent put, tw
     try testing.expectEqual(@as(usize, 3), (try sa.allCids(a)).len);
 }
 
-test "rocksdb store: the index commits, reopens, reads only through its set; a view holds its state" {
+/// A log entry at n after `prev` (null: the first), stamped n seconds.
+fn testEntry(a: std.mem.Allocator, n: i64, prev: ?[]const u8) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("n", .{ .int = n });
+    try m.put("prev", if (prev) |p| cbor.cidv(p) else .null);
+    try m.put("time", .{ .array = try a.dupe(Value, &.{ .{ .int = n }, .{ .int = 0 } }) });
+    return m.value();
+}
+
+test "rocksdb store (format 14): an entry and its processing land in one write; `log` names the tip; a view holds its snapshot; reopen reads the log; another set holds nothing" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -796,41 +901,115 @@ test "rocksdb store: the index commits, reopens, reads only through its set; a v
     rmTree(dir);
     defer rmTree(dir);
 
-    var state: []u8 = undefined;
+    var tip: []u8 = undefined;
     {
         const db = try Db.open(testing.allocator, testing.io, dir, false);
         defer db.close(testing.allocator);
         const s = try RocksStore.openIn(testing.allocator, db, "alice");
         defer s.close();
         const st = s.store();
-        _ = try st.put(a, cbor.string("a record"));
+        const e0 = (try st.logAppend(a, try testEntry(a, 0, null))).ok;
+        // Not processed: the write is refused, nothing written.
+        try testing.expectError(error.Unprocessed, st.commit());
+        try testing.expect((try db.pointerOf(a, "alice", index.POINTER)) == null);
         try st.cursorSet(1);
-        state = try a.dupe(u8, (try st.state(a)).?);
+        try st.commit();
+        try testing.expectEqualSlices(u8, e0, (try db.pointerOf(a, "alice", index.POINTER)).?);
 
-        // A view made now holds this state while the writer moves on.
+        // A view made now holds this log while the writer moves on.
         const v = try View.open(testing.allocator, db, "alice");
         defer v.close();
+        const e1 = (try st.logAppend(a, try testEntry(a, 1, e0))).ok;
         try st.cursorSet(2);
-        try testing.expect(!std.mem.eql(u8, state, (try st.state(a)).?));
-        try testing.expectEqualSlices(u8, state, (try v.store().state(a)).?);
+        try st.commit();
+        try testing.expectEqualSlices(u8, e0, (try v.store().logTip(a)).?);
         try testing.expectEqual(@as(i64, 1), try v.store().cursorGet());
+        try testing.expect((try v.store().logAt(a, 1)) == null);
         try testing.expectEqual(@as(i64, 2), try st.cursorGet());
-        try testing.expectEqualSlices(u8, (try st.state(a)).?, (try db.pointerOf(a, "alice", index.POINTER)).?);
-        state = try a.dupe(u8, (try st.state(a)).?);
+        try testing.expectEqualSlices(u8, e1, (try db.pointerOf(a, "alice", index.POINTER)).?);
+        tip = try a.dupe(u8, e1);
+
+        // A write rolled back leaves nothing.
+        _ = try st.logAppend(a, try testEntry(a, 2, e1));
+        try st.cursorSet(3);
+        st.rollback();
+        try testing.expectEqual(@as(i64, 2), try st.cursorGet());
+        try testing.expectEqualSlices(u8, e1, (try st.logTip(a)).?);
     }
     {
         const s = try RocksStore.openReadOnly(testing.allocator, testing.io, dir, "alice");
         defer s.close();
-        try testing.expectEqualSlices(u8, state, (try s.store().state(a)).?);
+        try testing.expectEqualSlices(u8, tip, (try s.store().logTip(a)).?);
         try testing.expectEqual(@as(i64, 2), try s.store().cursorGet());
-        try testing.expect(try s.hasState());
-        try testing.expectError(error.ReadOnly, s.store().putBlock(state, "x"));
+        try testing.expect(try s.hasLog());
+        try testing.expectError(error.ReadOnly, s.store().putBlock(tip, "x"));
     }
     {
         const s = try RocksStore.open(testing.allocator, testing.io, dir, "bob");
         defer s.close();
-        try testing.expect((try s.store().state(a)) == null);
-        try testing.expect(!try s.store().has(state));
-        try testing.expect(!try s.hasState());
+        try testing.expect((try s.store().logTip(a)) == null);
+        try testing.expect(!try s.store().has(tip));
+        try testing.expect(!try s.hasLog());
     }
+}
+
+test "rocksdb store (plan-facts-index R-d): a set's keys are its own; a view reads its keys and pointers at its snapshot while the writer commits; a clear touches only its set's keys" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try tmpDir(a, "keys");
+    rmTree(dir);
+    defer rmTree(dir);
+
+    const db = try Db.open(testing.allocator, testing.io, dir, false);
+    defer db.close(testing.allocator);
+    const sa = try RocksStore.openIn(testing.allocator, db, "alice");
+    defer sa.close();
+    const sb = try RocksStore.openIn(testing.allocator, db, "alicea"); // a set whose name extends alice's
+    defer sb.close();
+    const A = sa.backend();
+    const B = sb.backend();
+    const x = try cbor.block(a, cbor.string("x"));
+
+    try A.vt.begin(A.ctx);
+    try A.vt.keyPut(A.ctx, "k1", "a1");
+    try A.vt.keyPut(A.ctx, "k2", "a2");
+    try A.vt.setPointer(A.ctx, "p", x.cid, null);
+    try A.vt.commit(A.ctx);
+    try B.vt.begin(B.ctx);
+    try B.vt.keyPut(B.ctx, "k1", "b1");
+    try B.vt.commit(B.ctx);
+    try testing.expectEqual(@as(usize, 2), (try A.vt.keyRange(A.ctx, a, "", null, 0, false)).len);
+    try testing.expectEqual(@as(usize, 1), (try B.vt.keyRange(B.ctx, a, "", null, 0, true)).len);
+    try testing.expectEqualStrings("b1", (try B.vt.keyGet(B.ctx, a, "k1")).?);
+
+    // A view made now: the writer's next commits (a put, a delete, a pointer move, a clear) are not its.
+    const v = try View.open(testing.allocator, db, "alice");
+    defer v.close();
+    const V = v.backend();
+    const y = try cbor.block(a, cbor.string("y"));
+    try A.vt.begin(A.ctx);
+    try A.vt.keyPut(A.ctx, "k3", "a3");
+    try A.vt.keyDel(A.ctx, "k1");
+    try A.vt.setPointer(A.ctx, "p", y.cid, x.cid);
+    try A.vt.commit(A.ctx);
+    try testing.expectEqualStrings("a1", (try V.vt.keyGet(V.ctx, a, "k1")).?);
+    try testing.expect((try V.vt.keyGet(V.ctx, a, "k3")) == null);
+    try testing.expectEqualSlices(u8, x.cid, (try V.vt.pointer(V.ctx, a, "p")).?);
+    try testing.expectEqualSlices(u8, y.cid, (try A.vt.pointer(A.ctx, a, "p")).?);
+    try A.vt.begin(A.ctx);
+    try A.vt.keyClear(A.ctx);
+    try A.vt.commit(A.ctx);
+    try testing.expectEqual(@as(usize, 0), (try A.vt.keyRange(A.ctx, a, "", null, 0, false)).len);
+    const seen = try V.vt.keyRange(V.ctx, a, "", null, 0, false);
+    try testing.expectEqual(@as(usize, 2), seen.len);
+    try testing.expectEqualStrings("k1", seen[0].key);
+    try testing.expectEqualStrings("k2", seen[1].key);
+    try testing.expectError(error.ReadOnly, V.vt.keyPut(V.ctx, "k9", "z"));
+    // The other set's key is untouched by alice's clear.
+    try testing.expectEqualStrings("b1", (try B.vt.keyGet(B.ctx, a, "k1")).?);
+    // A view made after: the writer's state.
+    const v2 = try View.open(testing.allocator, db, "alice");
+    defer v2.close();
+    try testing.expectEqual(@as(usize, 0), (try v2.backend().vt.keyRange(v2.backend().ctx, a, "", null, 0, false)).len);
 }

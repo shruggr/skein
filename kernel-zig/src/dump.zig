@@ -1,16 +1,15 @@
 // `skein-kernel dump <store.db | rocksdb:<db dir>#<set>>`: a store's derived state as JSON, read
-// through the index (issue #30) — the store's own state record, or, for a
-// file in the format before #30, the maps imported from its tables in memory.
-// CIDs in their base32 text form.
+// through the index (issue #30; format 14: the index's keys beside the log). CIDs in their base32
+// text form.
 //
-//   {state, roots: {map: cid|null}, cursor, log,
+//   {cursor, log,
 //    entries: [[n, cid, unique|null]], chains: [[origin, tip, seq, kind|null]],
 //    updates: [[origin, seq, cid, fuel|null]], threads: [origin] (at, origin),
 //    resting: [origin] (0.8.0: the tip's step number, origin),
 //    awaits: [[envelope, origin]], edges: [[from, seq, ord, to, rel, locator|null]],
 //    heads: [[name, tree, owner]], events: [[name, s, i, thread, record]] (0.5.0; 0.8.0: the place {s, i, thread}), fuel: {total, threads: [[origin, fuel, steps]]}
 //    (issue #5: each update's `fuel`, summed per thread in thread order),
-//    blocks: [cid] (not index nodes or state records), indexBlocks: n}
+//    blocks: [cid]}
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -60,19 +59,6 @@ const W = struct {
     }
 };
 
-fn isIndexBlock(a: std.mem.Allocator, c: []const u8, bytes: []const u8) bool {
-    if (cidm.codecOf(c) != cidm.DAG_CBOR) return false;
-    const v = cbor.decode(a, bytes) catch return false;
-    if (v == .map) return std.mem.eql(u8, Value.str(v.get("kind")) orelse "", index.STATE_KIND);
-    if (v != .array or v.array.len != 2 or v.array[1] != .array) return false;
-    if (v.array[0] != .null and v.array[0] != .cid) return false;
-    for (v.array[1].array) |e| {
-        if (e != .array or e.array.len != 3 or e.array[0] != .bytes) return false;
-        if (e.array[2] != .null and e.array[2] != .cid) return false;
-    }
-    return v.array[1].array.len > 0;
-}
-
 pub fn main(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !u8 {
     const ss = try AnyStore.openReadOnly(gpa, io, path);
     defer ss.close();
@@ -83,18 +69,10 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !u8 {
     var w = W{ .out = std.array_list.Managed(u8).init(gpa), .a = a };
     defer w.out.deinit();
 
-    try w.raw("{\"state\":");
-    try w.cid(try ix.stateCid(a));
-    try w.raw(",\"roots\":{");
-    inline for (@typeInfo(index.Map).@"enum".fields, 0..) |f, i| {
-        try w.sep(i);
-        try w.out.print("\"{s}\":", .{f.name});
-        try w.cid(ix.work.roots[f.value].get());
-    }
-    try w.raw("},\"cursor\":");
-    try w.int(ix.work.cursor);
+    try w.raw("{\"cursor\":");
+    try w.int(try ix.store().cursorGet());
     try w.raw(",\"log\":");
-    try w.cid(ix.work.tip.get());
+    try w.cid(try ix.store().logTip(a));
 
     // entries: the log map, with each entry's unique record from the unique map
     var uniq = std.StringHashMap([]const u8).init(a);
@@ -246,19 +224,11 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !u8 {
         }
     }
     try w.raw("]},\"blocks\":[");
-    var n_index: usize = 0;
-    var first = true;
-    for (try ss.allCids(a)) |c| {
-        const b = (try ss.store().bytes(a, c)).?;
-        if (isIndexBlock(a, c, b)) {
-            n_index += 1;
-            continue;
-        }
-        if (!first) try w.raw(",");
-        first = false;
+    for (try ss.allCids(a), 0..) |c, i| {
+        try w.sep(i);
         try w.cid(c);
     }
-    try w.out.print("],\"indexBlocks\":{d}}}\n", .{n_index});
+    try w.raw("]}\n");
     try std.Io.File.stdout().writeStreamingAll(io, w.out.items);
     return 0;
 }

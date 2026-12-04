@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -283,6 +284,29 @@ func stateOf(t testing.TB, p *Pool, h string) map[string]any {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// dump: the set's index keys and pointers as text, read through a writer of the store (committed).
+func dump(t testing.TB, s store.Engine, set string) string {
+	t.Helper()
+	w, err := s.Writer(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks, err := w.Keys(nil, nil, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, kv := range ks {
+		fmt.Fprintf(&b, "%x = %x\n", kv.Key, kv.Value)
+	}
+	p, _, err := w.Pointer("log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(&b, "log = %x\n", p)
+	return b.String()
 }
 
 // logLen: the log tip's n + 1.

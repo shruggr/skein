@@ -195,7 +195,12 @@ func TestBroadcast(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			return vw.At()
+			defer vw.Close()
+			p, _, err := vw.Pointer("log")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return p
 		}
 		at := nodeView()
 		durable := true

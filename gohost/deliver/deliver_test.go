@@ -83,7 +83,7 @@ func TestArrival(t *testing.T) {
 	}
 }
 
-// What a refusal means (no kernel): ERR_DELIVERED → Delivered; ERR_HALTED → a stop; anything else →
+// What a refusal means (no kernel): ERR_DELIVERED → Delivered; anything else →
 // Refused with the refusal (404 and ERR_SERVICE logged as wiring).
 func TestClassify(t *testing.T) {
 	d := &Deliverer{log: quiet}
@@ -94,11 +94,6 @@ func TestClassify(t *testing.T) {
 	}
 	if res, err := d.refused(w, r, ref(409, "ERR_DELIVERED")); err != nil || res.Outcome != Delivered {
 		t.Fatalf("%+v %v", res, err)
-	}
-	if _, err := d.refused(w, r, ref(503, "ERR_HALTED")); err == nil {
-		t.Fatal("halted did not stop")
-	} else if _, ok := isStop(err); !ok {
-		t.Fatal(err)
 	}
 	for _, c := range []struct {
 		s    int64

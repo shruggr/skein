@@ -34,8 +34,8 @@ const DefaultMaxMemory = 128 << 20
 var (
 	// ErrClosed: a call made after Close.
 	ErrClosed = errors.New("pool: closed")
-	// ErrNoState: a view of a set that has no durable state (not an instance).
-	ErrNoState = errors.New("pool: the set has no state")
+	// ErrNoState: a view of a set that has no `log` pointer (not an instance).
+	ErrNoState = errors.New("pool: the set has no log")
 	// ErrDone: a Call, Writer or Asker used after the function it was given to returned.
 	ErrDone = errors.New("pool: the call is over")
 	// ErrNested: Asker.View while a nested view of the same request runs (depth is 1).
@@ -222,8 +222,8 @@ func (p *Pool) discard(k *kernel.Kernel) {
 
 // ------------------------------------------------------------------ the calls
 
-// View runs fn on a kernel opened as a VIEW of handle at the set's durable state, then closes the
-// kernel and gives it back. Any number at once; a view never waits for a commit.
+// View runs fn on a kernel opened as a VIEW of handle (its keys and pointers at one snapshot of the
+// set), then closes the kernel and gives it back. Any number at once.
 func (p *Pool) View(ctx context.Context, handle string, fn func(c *Call) error) error {
 	if err := p.enter(); err != nil {
 		return err
@@ -284,6 +284,23 @@ func (p *Pool) Boot(ctx context.Context, handle string, src store.Store, args []
 	return out, err
 }
 
+// Rebuild: the instance's index rebuilt from its log on its queue (plan-facts-index R-c4: the kernel's
+// `rebuild` op — the keys cleared in one write, then every entry indexed and processed again, one
+// write each, with the signer's recorded answers and nothing emitted). Never run at open. A rebuild
+// cut off is finished by the next writer's first kick.
+func (p *Pool) Rebuild(ctx context.Context, handle string) error {
+	return p.job(ctx, handle, handle, p.openWriter(handle), func(c *call) error {
+		r, err := c.frame(false, func() (kernel.Reply, error) { return c.k.Op("rebuild", nil) })
+		if err != nil {
+			return err
+		}
+		if r.Error != "" {
+			return fmt.Errorf("pool: rebuild %s: %s", handle, r.Error)
+		}
+		return nil
+	})
+}
+
 // Recover: skein_start for handle on its queue — once per instance per process, before anything
 // else is served (the host's start calls it for the node and every instance). Resting threads whose
 // first step never ended are resumed and leftover entries processed; their notices go to the sink.
@@ -323,12 +340,12 @@ func (p *Pool) openView(handle string) func(*call) error {
 		if err != nil {
 			return err
 		}
-		if len(v.At()) == 0 {
-			v.Close()
+		c.view = v // closed by with, after the kernel
+		if _, ok, err := v.Pointer("log"); err != nil {
+			return err
+		} else if !ok {
 			return ErrNoState
 		}
-		c.view = v // closed by with, after the kernel
-		c.at = v.At()
 		return c.k.OpenView(v, c.peers())
 	}
 }

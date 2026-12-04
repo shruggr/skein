@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -10,7 +11,7 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// THE TABLE of the kernel's 23 imports (kernel-zig/src/web_store.zig `shim`, engine_v8.zig `shim`,
+// THE TABLE of the kernel's 28 imports (kernel-zig/src/web_store.zig `shim`, engine_v8.zig `shim`,
 // web.zig `peer`): defined once per Engine. An import is added or changed here, and only here;
 // NewEngine refuses a kernel whose import list differs.
 //
@@ -29,6 +30,11 @@ func imports() []engine.HostDef {
 		def("skein_store", "rollback", i32s(1), nil, storeRollback),
 		def("skein_store", "pointer_get", i32s(3), i32s(1), pointerGet),
 		def("skein_store", "pointer_set", i32s(7), i32s(1), pointerSet),
+		def("skein_store", "key_get", i32s(3), i32s(1), keyGet),
+		def("skein_store", "key_range", i32s(7), i32s(1), keyRange),
+		def("skein_store", "key_put", i32s(5), i32s(1), keyPut),
+		def("skein_store", "key_del", i32s(3), i32s(1), keyDel),
+		def("skein_store", "key_clear", i32s(1), i32s(1), keyClear),
 		def("skein_engine", "compile", i32s(4), i32s(1), engCompile),
 		def("skein_engine", "instantiate", i32s(1), i32s(1), engInstantiate),
 		def("skein_engine", "run", i32s(4), i32s(1), engRun),
@@ -264,6 +270,122 @@ func pointerSet(k *Kernel, s []uint64) error {
 		set(s, 0)
 	}
 	return nil
+}
+
+// ------------------------------------------------------------------ the index operations (plan-facts-index R-b)
+
+// key_get: the value's length (its bytes by take), or -1 absent. A store error has no answer (-1
+// would read as "absent"): it fails the call.
+func keyGet(k *Kernel, s []uint64) error {
+	st, err := k.store(arg(s, 0))
+	if err != nil {
+		return err
+	}
+	key, err := k.memCopy(arg(s, 1), arg(s, 2))
+	if err != nil {
+		return err
+	}
+	v, ok, err := st.Key(key)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		set(s, -1)
+		return nil
+	}
+	set(s, k.hold(v))
+	return nil
+}
+
+// key_range: the keys in [lo, hi) (hi length 0: no upper bound), in order or reverse (1), at most
+// limit (0: all), as rows u32le klen ‖ key ‖ u32le vlen ‖ value: their length (the bytes by take);
+// -1 a store error.
+func keyRange(k *Kernel, s []uint64) error {
+	st, err := k.store(arg(s, 0))
+	if err != nil {
+		return err
+	}
+	lo, err := k.memCopy(arg(s, 1), arg(s, 2))
+	if err != nil {
+		return err
+	}
+	var hi []byte
+	if arg(s, 4) > 0 {
+		if hi, err = k.memCopy(arg(s, 3), arg(s, 4)); err != nil {
+			return err
+		}
+	}
+	rows, err := st.Keys(lo, hi, int(arg(s, 5)), arg(s, 6) != 0)
+	if err != nil {
+		set(s, -1)
+		return nil
+	}
+	n := 0
+	for _, r := range rows {
+		n += 8 + len(r.Key) + len(r.Value)
+	}
+	if n > math.MaxInt32 {
+		set(s, -1)
+		return nil
+	}
+	out := make([]byte, 0, n)
+	for _, r := range rows {
+		out = binary.LittleEndian.AppendUint32(out, uint32(len(r.Key)))
+		out = append(out, r.Key...)
+		out = binary.LittleEndian.AppendUint32(out, uint32(len(r.Value)))
+		out = append(out, r.Value...)
+	}
+	set(s, k.hold(out))
+	return nil
+}
+
+// key_put, key_del, key_clear: into the open batch; 0, or -1 (no batch, a view, a store error).
+func keyPut(k *Kernel, s []uint64) error {
+	st, err := k.store(arg(s, 0))
+	if err != nil {
+		return err
+	}
+	key, err := k.memCopy(arg(s, 1), arg(s, 2))
+	if err != nil {
+		return err
+	}
+	v, err := k.memCopy(arg(s, 3), arg(s, 4))
+	if err != nil {
+		return err
+	}
+	answer(s, st.PutKey(key, v))
+	return nil
+}
+
+func keyDel(k *Kernel, s []uint64) error {
+	st, err := k.store(arg(s, 0))
+	if err != nil {
+		return err
+	}
+	key, err := k.memCopy(arg(s, 1), arg(s, 2))
+	if err != nil {
+		return err
+	}
+	answer(s, st.DeleteKey(key))
+	return nil
+}
+
+func keyClear(k *Kernel, s []uint64) error {
+	st, err := k.store(arg(s, 0))
+	if err != nil {
+		return err
+	}
+	answer(s, st.ClearKeys())
+	return nil
+}
+
+// answer: 0 for nil, -1 for an error.
+func answer(s []uint64, err error) {
+	if err != nil {
+		set(s, -1)
+	} else {
+		set(s, 0)
+	}
 }
 
 // ------------------------------------------------------------------ skein_engine (programs.go runs them)

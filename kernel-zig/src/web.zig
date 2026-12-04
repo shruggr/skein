@@ -12,29 +12,31 @@
 //   skein_alloc(n) → ptr · skein_free(ptr, n)       buffers for arguments
 //   skein_result() → ptr                            the last call's result bytes
 //   skein_args() → ptr                              16 × i64: a host call's arguments / result
-//   skein_open(store) → 0 | < 0                     a WRITER over the shim's store `store`, at its state
+//   skein_open(store) → 0 | < 0                     a WRITER over the shim's store `store`, at its `log`
 //                                                   pointer (WP-K1: genesis and cursor read, started; no
-//                                                   resume, no drain — skein_start and COMMIT do those)
-//   skein_open_view(store, cid, n) → 0 | < 0        a VIEW: read only, at the state record `cid` (no pointer
-//                                                   read); reads and CHECK; an op that writes is refused
-//                                                   "a view writes nothing"
+//                                                   resume — skein_start does that); a store in an older
+//                                                   format is refused, not read
+//   skein_open_view(store) → 0 | < 0                a VIEW: read only, over the shim's store `store` (a view
+//                                                   the host made: its reads at one snapshot); reads and
+//                                                   CHECK; an op that writes is refused "a view writes nothing"
 //   skein_close() → 0                               drop what is open (an instance, a view, the chain
 //                                                   holder) without writing; the compiled modules are kept
 //                                                   (one open at a time: a second is refused "already open")
 //   skein_open_chain(store, net, n) → 0 | < 0       this module as the host's chain holder (#156) over store `store`
-//   skein_put_block(cid, n, bytes, n) → 0 | < 0     a block, checked against its CID (the loader's pre-fill)
+//   skein_put_block(cid, n, bytes, n) → 0 | < 0     a block, checked against its CID (the loader's pre-fill;
+//                                                   written at once, in a write of its own)
 //   skein_get_block(cid, n) → n | -1                a block's bytes
 //   skein_start() → n                               resume what the last run left, then the step loop (the
 //                                                   drain); once per instance per host process
 //   skein_drain() → n                               process everything appended (the step loop)
-//   skein_state() → n                               dag-cbor {state, log, cursor}
+//   skein_state() → n                               dag-cbor {log, cursor}
 //   skein_call(frame, n) → n                        an op: {op, v} → {ok} | {error, rejected?} — tip get put has
-//                                                   putblock restore append head genesis routes check commit call
-//                                                   idle state; a chain holder's headers chain-import chain
+//                                                   putblock append head genesis routes check commit call
+//                                                   idle state rebuild; a chain holder's headers chain-import chain
 //                                                   chain-holds chain-at (kernel-zig/README.md, "The host surface")
 //   skein_boot(src, dst, args, n) → n | < 0         WP-K6b: an instance made from a tree of files (A6): the
 //                                                   files' git blobs in store `src`, the new instance's store
-//                                                   `dst` (no state pointer); args dag-cbor {image, apps,
+//                                                   `dst` (no `log` pointer); args dag-cbor {image, apps,
 //                                                   identity, handle, domain, network?, time} → {entry,
 //                                                   genesis, tree, apps, own_chain} | {need: [<entry>]};
 //                                                   nothing open before or after (session.zig boot)
@@ -200,7 +202,7 @@ fn fail(msg: []const u8) i32 {
     return if (n < 0) -1 else -n - 1;
 }
 
-/// A writer at the store's state pointer (WP-K1: session.zig). Refused while anything is open; a store
+/// A writer at the store's `log` pointer (WP-K1: session.zig). Refused while anything is open; a store
 /// in an older format is refused and dropped unwritten.
 export fn skein_open(store: u32) i32 {
     if (sess != null or hc != null) return fail("already open");
@@ -216,12 +218,12 @@ export fn skein_open(store: u32) i32 {
     });
 }
 
-/// A view: read only, at the state record `cid` (no pointer read). Its peers: the wallet (the brc104
-/// and signed checks), the chain service (WP-K5) and say; nothing is emitted from a view.
-export fn skein_open_view(store: u32, c: [*]const u8, cn: usize) i32 {
+/// A view: read only, over the shim's store `store` (the host's view of the instance's set: its reads
+/// at one snapshot). Its peers: the wallet (the brc104 and signed checks), the chain service (WP-K5)
+/// and say; nothing is emitted from a view.
+export fn skein_open_view(store: u32) i32 {
     if (sess != null or hc != null) return fail("already open");
-    if (!cidm.isValid(c[0..cn])) return fail("skein_open_view: the state is a CID");
-    const s = WebStore.openAt(gpa, store, c[0..cn]) catch |err| return fail(@errorName(err));
+    const s = WebStore.open(gpa, store, true) catch |err| return fail(@errorName(err));
     return begin(s, .view, .{ .ctx = @ptrCast(s), .wallet = pWallet, .say = pSay, .chain = pChain });
 }
 
@@ -348,7 +350,7 @@ export fn skein_put_block(c: [*]const u8, cn: usize, b: [*]const u8, bn: usize) 
     const cid = c[0..cn];
     const bytes = b[0..bn];
     if (!cidm.isValid(cid) or !cidm.hashMatches(cid, bytes)) return fail("the bytes do not match the CID");
-    s.store().putBlock(cid, bytes) catch |err| return fail(@errorName(err));
+    putNow(s.store(), cid, bytes) catch |err| return fail(@errorName(err));
     return 0;
 }
 
@@ -358,6 +360,14 @@ export fn skein_get_block(c: [*]const u8, cn: usize) i32 {
     defer arena.deinit();
     const b = (s.store().bytes(arena.allocator(), c[0..cn]) catch |err| return fail(@errorName(err))) orelse return -1;
     return setResult(b);
+}
+
+/// The loader's pre-fill: a block in a write of its own (index.zig: a blocks-only write moves no
+/// pointer); on a failure nothing of it is written.
+fn putNow(s: storem.Store, cid: []const u8, bytes: []const u8) !void {
+    errdefer s.rollback();
+    try s.putBlock(cid, bytes);
+    try s.commit();
 }
 
 // ------------------------------------------------------------------ the ops
@@ -400,13 +410,13 @@ export fn skein_state() i32 {
     return handleOp(a, "state", .null) catch |err| reply(a, null, @errorName(err), null);
 }
 
-/// WP-K2: a failed save's frame — `{error: <the error's name>, rejected: null, failed: {code:
-/// "ERR_NOT_APPENDED"} | {code: "ERR_APPENDED", entry: <CID>}}` (scheduler.zig failedValue).
-fn replyFailed(a: std.mem.Allocator, err: anyerror, entry: ?[]const u8) i32 {
+/// WP-K2: a failed write's frame — `{error: <the error's name>, rejected: null, failed: {code:
+/// "ERR_NOT_APPENDED"}}` (scheduler.zig failedValue): nothing of it is written.
+fn replyFailed(a: std.mem.Allocator, err: anyerror) i32 {
     var m = cbor.MapBuilder.init(a);
     m.put("error", cbor.string(@errorName(err))) catch return -1;
     m.put("rejected", .null) catch return -1;
-    m.put("failed", scheduler.failedValue(a, entry) catch return -1) catch return -1;
+    m.put("failed", scheduler.failedValue(a) catch return -1) catch return -1;
     return setValue(a, m.value());
 }
 
@@ -426,12 +436,7 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         const c = Value.cidOf(v.get("cid")) orelse return error.BadRequest;
         const b = Value.bytesOf(v.get("bytes")) orelse return error.BadRequest;
         if (!cidm.hashMatches(c, b)) return reply(a, null, try std.fmt.allocPrint(a, "putblock: bytes do not hash to {s}", .{try cidm.format(a, c)}), null);
-        try s.putBlock(c, b);
-        return reply(a, cbor.cidv(c), null, null);
-    }
-    if (eq(u8, op, "restore")) {
-        const c = Value.cidOf(v) orelse return error.BadRequest;
-        try ws.?.restore(c);
+        try putNow(s, c, b);
         return reply(a, cbor.cidv(c), null, null);
     }
     if (eq(u8, op, "routes")) {
@@ -447,17 +452,26 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         const c = Value.cidOf(v) orelse return error.BadRequest;
         return reply(a, (try s.get(a, c)) orelse .null, null, null);
     }
-    if (eq(u8, op, "put")) return reply(a, cbor.cidv(try s.put(a, v)), null, null);
+    if (eq(u8, op, "put")) {
+        const blk = try cbor.block(a, v);
+        try putNow(s, blk.cid, blk.bytes);
+        return reply(a, cbor.cidv(blk.cid), null, null);
+    }
     // K24: the genesis entry only, as the log's first (scheduler.zig appendGenesis); the rest is CHECK and COMMIT's.
-    // WP-K2: after a failed save, the ops that write answer it until the kernel is closed.
-    if (r.failed) |err| for ([_][]const u8{ "append", "start", "drain" }) |w| {
-        if (eq(u8, op, w)) return replyFailed(a, err, null);
+    // WP-K2: after a failed write, the ops that write answer it until the kernel is closed.
+    if (r.failed) |err| for ([_][]const u8{ "append", "start", "drain", "rebuild" }) |w| {
+        if (eq(u8, op, w)) return replyFailed(a, err);
     };
+    // Entry 0 appended and processed: one write (format 14), as boot makes it.
     if (eq(u8, op, "append")) return switch (r.appendGenesis(a, v) catch |err| {
-        if (r.failed != null) return replyFailed(a, err, null);
+        if (r.failed != null) return replyFailed(a, err);
         return err;
     }) {
-        .ok => |c| reply(a, cbor.cidv(c), null, null),
+        .ok => |c| blk: {
+            r.kick();
+            if (r.failed) |err| break :blk replyFailed(a, err);
+            break :blk reply(a, cbor.cidv(c), null, null);
+        },
         .rejected => |x| reply(a, null, x.message, x.reason.text()),
         .invalid => |m| reply(a, null, m, null),
     };
@@ -475,7 +489,7 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     if (eq(u8, op, "commit")) {
         // COMMIT (SPEC 4): the entry written and its step run to completion here — {committed} | {refused}.
         const out = try r.commit(a, v);
-        if (out == .failed) return replyFailed(a, out.failed.err, out.failed.entry);
+        if (out == .failed) return replyFailed(a, out.failed.err);
         if (try scheduler.commitOutValue(a, out)) |x| return reply(a, x, null, null);
         return reply(a, null, out.invalid, null);
     }
@@ -483,17 +497,29 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         // Once per instance per host process: resume the threads whose first step never ended, then
         // process what is appended and not yet processed (WP-K1: the writer open does neither).
         r.start() catch |err| {
-            if (r.failed != null) return replyFailed(a, err, null);
+            if (r.failed != null) return replyFailed(a, err);
             return err;
         };
         r.kick();
-        if (r.failed) |err| return replyFailed(a, err, null);
+        if (r.failed) |err| return replyFailed(a, err);
         return reply(a, .null, null, null);
     }
     if (eq(u8, op, "drain")) {
         r.kick();
-        if (r.failed) |err| return replyFailed(a, err, null);
+        if (r.failed) |err| return replyFailed(a, err);
         return reply(a, .null, null, null);
+    }
+    if (eq(u8, op, "rebuild")) {
+        // R-c4: the index rebuilt from the log (the writer's; a store in this format with a log):
+        // the keys cleared in one write, then the log's entries, one write each (scheduler.zig).
+        session.rebuild(se) catch |err| {
+            if (se.rt.failed != null) return replyFailed(a, err);
+            return err;
+        };
+        var m = cbor.MapBuilder.init(a);
+        try m.put("log", cbor.optCid(try s.logTip(a)) orelse .null);
+        try m.put("cursor", cbor.int(try s.cursorGet()));
+        return reply(a, m.value(), null, null);
     }
     if (eq(u8, op, "call")) {
         // The kernel's `call` (#40): {program: <cid>, fn, arg, caller?, now} → {ok, result | error, fuel}.
@@ -511,7 +537,6 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     if (eq(u8, op, "idle")) return reply(a, .null, null, null); // nothing runs between calls
     if (eq(u8, op, "state")) {
         var m = cbor.MapBuilder.init(a);
-        try m.put("state", cbor.cidv(try ws.?.ix.stateCid(a)));
         try m.put("log", cbor.optCid(try s.logTip(a)) orelse .null);
         try m.put("cursor", cbor.int(try s.cursorGet()));
         return reply(a, m.value(), null, null);
@@ -603,26 +628,16 @@ fn replayInto(src_id: u32, dst_id: u32) !i32 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    try copylog.copyLog(a, src.store(), dst.store());
 
     const r = try getRunner();
     var cap = Capture{ .lines = .init(gpa) };
     const run = try scheduler.Runtime.init(gpa, dst.store(), r, .{ .ctx = &cap, .say = Capture.say });
+    defer run.deinit();
     run.witness = try scheduler.Witness.from(gpa, src.store());
+    defer run.witness.?.deinit();
     try run.start();
-    run.kick();
+    try copylog.copyLog(a, src.store(), dst.store(), .{ .ctx = run, .f = copylog.kickEach });
     run.stop();
-    if (run.failed) |err| return err; // WP-K2: a save of the replay failed
-
-    const tip = (try dst.store().logTip(a)) orelse "";
-    var o = std.array_list.Managed(u8).init(a);
-    const w = &o;
-    try w.appendSlice("{\"lines\":[");
-    for (cap.lines.items, 0..) |l, i| try w.print("{s}{f}", .{ if (i > 0) "," else "", std.json.fmt(l, .{}) });
-    try dst.store().commit();
-    const st = dst.ix.stats();
-    try w.print("],\"state\":\"{s}\",\"index\":{{\"states\":{d},\"commits\":{d},\"nodes\":{d},\"bytes\":{d},\"record\":\"{s}\"}}}}\n", .{
-        if (tip.len > 0) try cidm.format(a, tip) else "", st.states, st.commits, st.nodes, st.node_bytes, try cidm.format(a, try dst.ix.stateCid(a)),
-    });
-    return setResult(o.items);
+    if (run.failed) |err| return err; // WP-K2: a write of the replay failed
+    return setResult(try copylog.report(a, cap.lines.items, try dst.store().logTip(a), dst.ix.stats()));
 }

@@ -1,6 +1,6 @@
 // Package kernel runs skein's wasm kernel (kernel-zig, `zig build web`) as Go values, to the
 // kernel's own interface (kernel-zig/src/web.zig, web_store.zig, engine_v8.zig): an Engine is the
-// kernel compiled once with its 23 imports defined once; a Kernel is one instance of it, opened on
+// kernel compiled once with its 28 imports defined once; a Kernel is one instance of it, opened on
 // one instance's store at a time (a writer, a view, the host chain holder) or used for one
 // skein_boot. Every import finds the Kernel it serves from the call itself (engine.Caller.Data), and
 // the Kernel holds what it is open on: its stores by kernel store id and its Peers. No globals.

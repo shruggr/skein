@@ -33,7 +33,7 @@ test("kernel.js: a minimal genesis (no apps) appended and processed; state, rout
   assert.equal(decode(k.drain()).ok, null);
 
   const st = decode(k.state()).ok;
-  assert.ok(CID.asCID(st.state));
+  assert.equal(st.state, undefined); // format 14: no state record, the log and the cursor
   assert.equal(String(st.log), String(e.ok));
   assert.equal(st.cursor, 1);
 
@@ -129,7 +129,7 @@ test("kernel.js: a program's trap comes back as its number; the kernel writes it
 });
 
 // WP-K1: one kernel opened, closed, opened again, and opened as a view.
-test("kernel.js: open, close, open again; a view at a state answers reads and refuses every write; one open at a time", async () => {
+test("kernel.js: open, close, open again; a view (a snapshot of the store) answers reads and refuses every write; one open at a time", async () => {
   const store = new MemoryStore();
   const k = await Kernel.load(readFileSync(WASM), { stores: { 1: store }, peers: { notify() {} } });
   const call = (op, v) => decode(k.call(encode({ op, v: v ?? null })));
@@ -145,25 +145,28 @@ test("kernel.js: open, close, open again; a view at a state answers reads and re
   const routes = call("routes").ok;
   const refused = call("check", nothing).ok;
   assert.throws(() => k.open(1), /already open/);
-  assert.throws(() => k.openView(1, st.state.bytes), /already open/);
+  k.stores[2] = store.snapshot();
+  assert.throws(() => k.openView(2), /already open/);
   k.close();
   assert.deepEqual(decode(k.call(encode({ op: "routes", v: null }))).error, "no store open");
 
   // Opened again: the same instance, the same answers.
   k.open(1);
-  assert.equal(String(decode(k.state()).ok.state), String(st.state));
+  assert.equal(String(decode(k.state()).ok.log), String(st.log));
   assert.deepEqual(call("routes").ok, routes);
   assert.deepEqual(call("check", nothing).ok, refused);
   k.close();
 
-  // A view at that state.
-  k.openView(1, st.state.bytes);
-  assert.equal(String(decode(k.state()).ok.state), String(st.state));
+  // A view: the store's keys and pointers as committed now.
+  k.stores[2] = store.snapshot();
+  k.openView(2);
+  assert.equal(String(decode(k.state()).ok.log), String(st.log));
+  assert.equal(decode(k.state()).ok.cursor, 1);
   assert.deepEqual(call("routes").ok, routes);
   assert.deepEqual(call("check", nothing).ok, refused);
   assert.equal(String(call("tip").ok), String(st.log));
   assert.equal(call("idle").error ?? null, null);
-  for (const [op, v] of [["commit", {}], ["append", {}], ["put", { kind: "x" }], ["putblock", {}], ["restore", st.state], ["start"], ["drain"]]) {
+  for (const [op, v] of [["commit", {}], ["append", {}], ["put", { kind: "x" }], ["putblock", {}], ["rebuild"], ["start"], ["drain"]]) {
     assert.equal(call(op, v).error, "a view writes nothing", op);
   }
   assert.equal(decode(k.start()).error, "a view writes nothing");
@@ -174,14 +177,15 @@ test("kernel.js: open, close, open again; a view at a state answers reads and re
   k.close();
   k.close(); // nothing open: still 0
 
-  // The view wrote nothing: the store's pointer is the state it was opened at.
-  assert.equal(String(CID.decode(store.getPointer("state"))), String(st.state));
+  // The view wrote nothing: the store's `log` is the tip it was opened at, its keys as they were.
+  assert.equal(String(CID.decode(store.getPointer("log"))), String(st.log));
+  assert.deepEqual(store.keys, k.stores[2].keys);
   k.open(1);
-  assert.equal(String(decode(k.state()).ok.state), String(st.state));
+  assert.equal(String(decode(k.state()).ok.log), String(st.log));
   k.close();
 });
 
-test("kernel.js: a store in an older format is refused by open and openView and left as it was", async () => {
+test("kernel.js: a store in an older format (its `state` pointer) is refused by open and openView and left as it was", async () => {
   const store = new MemoryStore();
   const k = await Kernel.load(readFileSync(WASM), { stores: { 1: store }, peers: { notify() {} } });
   const block = (v) => { const bytes = encode(v); return { cid: CID.create(1, 0x71, sha256.digest(bytes)), bytes }; };
@@ -191,10 +195,13 @@ test("kernel.js: a store in an older format is refused by open and openView and 
   store.putBlock(old.cid.bytes, old.bytes);
   store.setPointer("state", old.cid.bytes);
   const blocks = store.blocks.size;
-  assert.throws(() => k.open(1), /format 12/);
-  assert.throws(() => k.openView(1, old.cid.bytes), /format 12/);
-  assert.throws(() => k.open(1), /format 12/); // still refused: nothing was written over it
+  assert.throws(() => k.open(1), /format 14/);
+  k.stores[2] = store.snapshot();
+  assert.throws(() => k.openView(2), /format 14/);
+  assert.throws(() => k.open(1), /format 14/); // still refused: nothing was written over it
   assert.equal(String(CID.decode(store.getPointer("state"))), String(old.cid));
+  assert.equal(store.getPointer("log"), undefined);
+  assert.equal(store.keys.size, 0);
   assert.equal(store.blocks.size, blocks);
 });
 
@@ -221,24 +228,26 @@ test("kernel.js (WP-K2): MemoryStore moves a pointer from A to B only if it is s
   assert.deepEqual(s.getPointer("p"), a);
 });
 
-test("kernel.js (WP-K2): a save that finds the pointer moved fails the frame — {error: \"PointerMoved\", failed: {code: \"ERR_NOT_APPENDED\"}}, nothing written; the kernel answers it to start, drain and append until closed", async () => {
+test("kernel.js (WP-K2): a write that finds `log` moved fails the frame — {error: \"PointerMoved\", failed: {code: \"ERR_NOT_APPENDED\"}}, nothing written; the kernel answers it to start, drain and append until closed", async () => {
   const store = new MemoryStore();
   const k = await Kernel.load(readFileSync(WASM), { stores: { 1: store }, peers: { notify() {} } });
   const call = (op, v) => decode(k.call(encode({ op, v: v ?? null })));
   k.open(1); // an empty store: this writer expects no pointer
   const g = call("put", { kind: "genesis", identity: IDENTITY, handle: "glue", domain: "example.com", routes: [ROW] });
-  // Another writer gives the store a state meanwhile.
-  const other = encode({ another: "writer's state" });
+  // Another writer gives the store a log meanwhile.
+  const other = encode({ another: "writer's log tip" });
   const otherCid = CID.create(1, 0x71, sha256.digest(other));
   store.putBlock(otherCid.bytes, other);
-  store.setPointer("state", otherCid.bytes);
+  store.setPointer("log", otherCid.bytes);
   const before = new Set(store.blocks.keys());
+  // Entry 0 appended and processed: one write, refused (format 14).
   const r = call("append", { kind: "log", prev: null, n: 0, time: [1, 0], genesis: g.ok });
   assert.equal(r.error, "PointerMoved");
   assert.deepEqual(r.failed, { code: "ERR_NOT_APPENDED" });
-  assert.equal(String(CID.decode(store.getPointer("state"))), String(otherCid));
-  // The entry's save dropped whole (its batch: the maps' nodes and the state record). Only the entry's own
-  // record, put before the save outside any batch, may be there, named by nothing.
+  assert.equal(String(CID.decode(store.getPointer("log"))), String(otherCid));
+  assert.equal(store.keys.size, 0); // none of the write's keys
+  // The write dropped whole (its batch: the entry and its keys). Only the entry's own record, put before
+  // the write's batch opened, may be there, named by nothing.
   const added = [...store.blocks.keys()].filter((k2) => !before.has(k2)).map((k2) => decode(store.blocks.get(k2)));
   assert.ok(added.length <= 1 && added.every((v) => v.kind === "log"), JSON.stringify(added.map((v) => v.kind)));
   for (const f of [() => decode(k.start()), () => decode(k.drain()), () => call("append", { kind: "log", prev: null, n: 0, time: [1, 0], genesis: g.ok })]) {
@@ -247,7 +256,7 @@ test("kernel.js (WP-K2): a save that finds the pointer moved fails the frame —
     assert.deepEqual(x.failed, { code: "ERR_NOT_APPENDED" });
   }
   k.close();
-  assert.equal(String(CID.decode(store.getPointer("state"))), String(otherCid)); // the close wrote nothing
+  assert.equal(String(CID.decode(store.getPointer("log"))), String(otherCid)); // the close wrote nothing
 });
 
 // WP-K6b: skein_boot — an instance made from a tree of files, as the host does it: walk the folder
@@ -288,7 +297,7 @@ test("kernel.js: boot — the node image: first the entry it still needs, then m
   const need = decode(k.boot(1, 2, bootArgs(image, {})));
   assert.deepEqual(need, { need: ["../chain"] });
   assert.equal(dst.blocks.size, 0);
-  assert.equal(dst.getPointer("state"), undefined);
+  assert.equal(dst.getPointer("log"), undefined);
 
   const chain = walk(src, join(ROOT, "kernel-zig/test/boot/chain"));
   const before = src.blocks.size;
@@ -297,7 +306,7 @@ test("kernel.js: boot — the node image: first the entry it still needs, then m
   assert.equal(made.own_chain, true);
   for (const f of ["entry", "genesis", "tree"]) assert.ok(CID.asCID(made[f]), f);
   assert.equal(src.blocks.size, before); // the source is only read
-  assert.equal(src.getPointer("state"), undefined);
+  assert.equal(src.getPointer("log"), undefined);
 
   // Nothing is open after boot: a writer opens; the instance is entry 0 processed.
   k.open(2);
@@ -311,7 +320,7 @@ test("kernel.js: boot — the node image: first the entry it still needs, then m
   assert.deepEqual(rows.slice(5).map((r) => r.name ?? r.path), ["chain", "chain/proof", "/chain/rejected"]);
   assert.equal(String(call("head", "main").ok), String(made.tree));
   assert.ok(CID.asCID(call("head", "chain/app").ok));
-  assert.equal(String(CID.decode(dst.getPointer("state"))), String(st.state));
+  assert.equal(String(CID.decode(dst.getPointer("log"))), String(st.log));
   k.close();
 });
 
@@ -321,7 +330,7 @@ test("kernel.js: boot — a refusal leaves dst without a block or a pointer; ref
   const image = nodeImage(src).filter((f) => f.path !== "etc/routes.json");
   assert.throws(() => k.boot(1, 2, bootArgs(image, {})), /etc\/routes\.json: missing/);
   assert.equal(dst.blocks.size, 0);
-  assert.equal(dst.getPointer("state"), undefined);
+  assert.equal(dst.getPointer("log"), undefined);
   assert.throws(() => k.boot(1, 2, Uint8Array.from([0xff])), /args malformed: not dag-cbor/);
 
   k.open(3);
@@ -330,9 +339,9 @@ test("kernel.js: boot — a refusal leaves dst without a block or a pointer; ref
 
   const chain = walk(src, join(ROOT, "kernel-zig/test/boot/chain"));
   decode(k.boot(1, 2, bootArgs(nodeImage(src), { "../chain": chain })));
-  const ptr = dst.getPointer("state");
-  assert.throws(() => k.boot(1, 2, bootArgs(nodeImage(src), { "../chain": chain })), /dst not empty: it has a state/);
-  assert.equal(String(CID.decode(dst.getPointer("state"))), String(CID.decode(ptr)));
+  const ptr = dst.getPointer("log");
+  assert.throws(() => k.boot(1, 2, bootArgs(nodeImage(src), { "../chain": chain })), /dst not empty: it has a log/);
+  assert.equal(String(CID.decode(dst.getPointer("log"))), String(CID.decode(ptr)));
 });
 
 test("kernel.js (WP-K4): a service event — flagged, its place and a block — commits into its service row; `delivered` names its place on a view; the same place again is 409 ERR_DELIVERED; an unflagged one 403 ERR_SERVICE; `events` answers on a view", async () => {
@@ -370,7 +379,8 @@ test("kernel.js (WP-K4): a service event — flagged, its place and a block — 
 
   // The host's view of the instance: the marker, the refusal of a redelivery, the events read.
   k.close();
-  k.openView(1, store.pointer("state"));
+  k.stores[2] = store.snapshot();
+  k.openView(2);
   const d = call("delivered", { name: "x/svc" }).ok;
   assert.equal(d.s, 5);
   assert.equal(d.i, 0);
@@ -434,7 +444,8 @@ test("kernel.js (WP-K5): the chain service — a handler-less row's chain.beef a
   assert.equal(String(call("tip").ok), String(tip)); // nothing written
   // The import, on a view: the service's root.
   k.close();
-  k.openView(1, store.pointer("state"));
+  k.stores[2] = store.snapshot();
+  k.openView(2);
   const seen = call("check", req("/state", new Uint8Array()));
   assert.equal(seen.ok.refused.status, 418);
   assert.equal(seen.ok.refused.reason, "root null");

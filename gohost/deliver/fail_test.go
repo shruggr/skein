@@ -57,67 +57,7 @@ func TestMissedWakeUpAlone(t *testing.T) {
 	})
 }
 
-// M5, case B: the node's kernel dies after the save that made a watcher's event durable and before
-// its outbox was handed over (a store read failing in the same kick, after the processed save): the
-// event is in the node's index but never reaches the sink. The pool's `failed` notice reaches the
-// Deliverer and its pass wakes every watcher: the event is delivered; a later live event of that
-// watcher follows it, in order. Without the `failed` notice it waits for the next wake-up.
-func TestFailedNotice(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		for _, withFailed := range []bool{true, false} {
-			v := newEnv(t, e, envOpt{})
-			v.instance("ov1", true)
-			v.start()
-			v.noFailed.Store(!withFailed)
-			txs := v.spends(2)
-			// The node's 2nd pointer-moving save of the registration's COMMIT (the processed state)
-			// arms a failure of the node writer's next store read.
-			var saves atomic.Int32
-			var armed atomic.Bool
-			v.f.setSave(func(set string) error {
-				if set == node && saves.Add(1) == 2 {
-					armed.Store(true)
-				}
-				return nil
-			})
-			v.f.setGet(func(set string, writer bool, _ []byte) ([]byte, error) {
-				if set == node && writer && armed.Load() {
-					return nil, errDisk
-				}
-				return nil, nil
-			})
-			regs := v.submit("ov1", "/submit", chaintest.BEEF(t, txs[0]))
-			v.f.setSave(nil)
-			v.f.setGet(nil)
-			if len(regs) != 1 || !errors.Is(regs[0].Err, kernel.ErrDead) {
-				t.Fatalf("R1: %+v", regs)
-			}
-			addr := chain.WatchAddress("ov1", "next/svc")
-			if n := len(v.nodeEvents(addr)); n != 1 {
-				t.Fatalf("the node holds %d events for ov1", n)
-			}
-			if n := len(v.emits(addr)); n != 0 {
-				t.Fatalf("ov1's event reached the sink (%d): the outbox was handed over", n)
-			}
-			if withFailed {
-				eventually(t, 10*time.Second, "ov1's event delivered by the pass", func() bool { return len(v.doors("ov1", "next/svc")) == 1 })
-			} else {
-				time.Sleep(300 * time.Millisecond)
-				if n := len(v.doors("ov1", "next/svc")); n != 0 {
-					t.Fatalf("delivered with no wake-up: %d", n)
-				}
-			}
-			live := v.register("ov1", "/submit", txs[1])
-			v.wait(live, Delivered)
-			if got := v.exactly("ov1", "next/svc"); len(got) != 2 {
-				t.Fatalf("%v", got)
-			}
-			v.close()
-		}
-	})
-}
-
-// The watcher's ENTRY save refused twice (the pool's one retry too): ErrNotAppended, nothing at the
+// The watcher's write refused twice (the pool's one retry too): ErrNotAppended, nothing at the
 // watcher; the Deliverer retries after its back-off; delivered once.
 func TestEntrySaveFails(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -136,15 +76,16 @@ func TestEntrySaveFails(t *testing.T) {
 	})
 }
 
-// The watcher's PROCESSED save fails: ERR_APPENDED — committed (the entry and the marker), never
-// offered again; a new start offers nothing.
-func TestProcessedSaveFails(t *testing.T) {
+// The watcher's write fails once (a store error): nothing of it written; the pool's retry on a fresh
+// writer commits it (the entry, the marker and its processing, one write) — offered once, delivered
+// once; a new start offers nothing.
+func TestWriteFailsOnce(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		v := newEnv(t, e, envOpt{})
 		v.instance("ov", true)
 		v.start()
 		tx := v.spends(1)[0]
-		v.f.setSave(failNth("ov", 2, 1, errDisk))
+		v.f.setSave(failNth("ov", 1, 1, errDisk))
 		evs := v.register("ov", "/submit", tx)
 		v.wait(evs, Delivered)
 		v.f.setSave(nil)

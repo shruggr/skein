@@ -219,10 +219,11 @@ func Crash(t *testing.T, eng Engine, iterations int) {
 			t.Fatal(err)
 		}
 		opens = append(opens, time.Since(t0))
-		p := v.At()
-		if p != nil {
+		p, err := At(v)
+		if err == nil && p != nil {
 			_, err = Verify(v, p)
 		}
+		v.Close()
 		e.Close()
 		if err != nil {
 			t.Fatalf("iteration %d (killed after %v): the reopened set is not consistent: %v", it, delay, err)

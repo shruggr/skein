@@ -122,7 +122,7 @@ func (m *Maker) unclaim(h string) {
 // when absolute). The answer is the made Instance, or: ErrExists, ErrCreating, ErrNodeWithoutChain,
 // a *FolderError, the kernel's *kernel.Refusal as given (a rule's text, or "boot: <Error>" when a
 // save failed), or another error (the store, the keys, a dead kernel). Whatever the answer, a set
-// the attempt left with a state pointer and no record has been deleted again.
+// the attempt left with a `log` pointer and no record has been deleted again.
 func (m *Maker) Create(ctx context.Context, handle, image string) (Instance, error) {
 	return m.CreateGranting(ctx, handle, image, nil)
 }
@@ -311,9 +311,9 @@ func entryFolder(image, e string) string {
 	return filepath.Join(image, e)
 }
 
-// clearLeftover: a set with a state pointer and no i<handle> record is what a failed boot or a crash
+// clearLeftover: a set with a `log` pointer and no i<handle> record is what a failed boot or a crash
 // before the record left; it is not an instance and is deleted. Nothing else is ever deleted: a set
-// without a state pointer is not touched (the header holder's set, host/chain, keeps its record
+// without a `log` pointer is not touched (the header holder's set, host/chain, keeps its record
 // under another pointer name).
 func (m *Maker) clearLeftover(handle string) error {
 	if _, ok, err := m.c.Store.Record(store.InstanceKey(handle)); err != nil || ok {
@@ -323,7 +323,7 @@ func (m *Maker) clearLeftover(handle string) error {
 	if err != nil {
 		return err
 	}
-	if _, ok, err := w.Pointer("state"); err != nil || !ok {
+	if _, ok, err := w.Pointer("log"); err != nil || !ok {
 		return err
 	}
 	return m.c.Store.DeleteSet(handle)

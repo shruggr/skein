@@ -112,19 +112,16 @@ pub const VTable = struct {
     /// The tree a named head names, or null if it never moved.
     headTree: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8,
     cursorGet: *const fn (ctx: *anyopaque) anyerror!i64,
-    /// Sets the cursor and commits (an entry is processed).
+    /// Sets the cursor (an entry is processed); saved by the write's commit.
     cursorSet: *const fn (ctx: *anyopaque, n: i64) anyerror!void,
-    /// Make what was derived since the last commit durable (index.zig).
+    /// THE ONE WRITE (index.zig commit): the blocks, the entries, their processing and the index
+    /// changes since the last commit, all or nothing; refused (nothing written) when an entry is
+    /// not processed. On an error the caller rolls back.
     commit: *const fn (ctx: *anyopaque) anyerror!void,
-    /// The committed state record's CID (index.zig), or null before the first commit (#40: a call reads through it).
-    state: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8,
+    /// Nothing of the write since the last commit is written.
+    rollback: *const fn (ctx: *anyopaque) void,
     /// The edges into `to` (a binary CID), with `rel` only if given, in key order (from, seq, ord).
     edges: *const fn (ctx: *anyopaque, a: std.mem.Allocator, to: []const u8, rel: ?[]const u8) anyerror![]Edge,
-    /// #130: the state record as it stood when the last processed entry had been processed — the
-    /// maps as committed then, the log cut back to that entry (entries admitted since and their
-    /// unique keys left out) — its CID (null: none yet); nothing written. A function of the log up
-    /// to there: the same on every machine that consumed it (index.zig).
-    processedState: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8,
     /// #130: the bytes the store holds, as its backend measures them (0: it cannot say).
     size: *const fn (ctx: *anyopaque) anyerror!u64,
     /// 0.5.0: the event index read (index.zig `events`), newest last.
@@ -138,6 +135,13 @@ pub const VTable = struct {
     /// WP-K4: the place of the last service event this instance logged under event name `name`, and
     /// its entry (index.zig `delivered`); null: none yet.
     delivered: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?Delivered,
+    /// A rebuild under way (index.zig): the next entry the log holds beyond the index, into the
+    /// write (its processing the caller's, in the same write); false: none.
+    adoptTail: *const fn (ctx: *anyopaque) anyerror!bool,
+    /// The signer's recorded answer for (thread, step, call): its {kind: "oracle"} record's CID, or null.
+    signerAnswer: *const fn (ctx: *anyopaque, a: std.mem.Allocator, thread: []const u8, step: i64, i: usize) anyerror!?[]u8,
+    /// A signer answer recorded by this write (kept outside the index: a replay cannot make it again).
+    signerRecord: *const fn (ctx: *anyopaque, thread: []const u8, step: i64, i: usize, rec: []const u8) anyerror!void,
 };
 
 /// WP-K4: a service event logged: the service's place for it and the entry that logged it.
@@ -218,17 +222,23 @@ pub const Store = struct {
     pub fn cursorSet(s: Store, n: i64) !void {
         return s.vt.cursorSet(s.ctx, n);
     }
-    pub fn state(s: Store, a: std.mem.Allocator) !?[]u8 {
-        return s.vt.state(s.ctx, a);
-    }
     pub fn commit(s: Store) !void {
         return s.vt.commit(s.ctx);
     }
+    pub fn rollback(s: Store) void {
+        s.vt.rollback(s.ctx);
+    }
+    pub fn adoptTail(s: Store) !bool {
+        return s.vt.adoptTail(s.ctx);
+    }
+    pub fn signerAnswer(s: Store, a: std.mem.Allocator, thread: []const u8, step: i64, i: usize) !?[]u8 {
+        return s.vt.signerAnswer(s.ctx, a, thread, step, i);
+    }
+    pub fn signerRecord(s: Store, thread: []const u8, step: i64, i: usize, rec: []const u8) !void {
+        return s.vt.signerRecord(s.ctx, thread, step, i, rec);
+    }
     pub fn edges(s: Store, a: std.mem.Allocator, to: []const u8, rel: ?[]const u8) ![]Edge {
         return s.vt.edges(s.ctx, a, to, rel);
-    }
-    pub fn processedState(s: Store, a: std.mem.Allocator) !?[]u8 {
-        return s.vt.processedState(s.ctx, a);
     }
     pub fn size(s: Store) !u64 {
         return s.vt.size(s.ctx);

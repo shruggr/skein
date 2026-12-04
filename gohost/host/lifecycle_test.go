@@ -190,7 +190,7 @@ func TestStopInFlight(t *testing.T) {
 	})
 }
 
-// Recover failing for one instance at start (a block of its state removed while the host was
+// Recover failing for one instance at start (its log's tip block removed while the host was
 // stopped): the host does not start, and says which instance.
 func TestRecoverFails(t *testing.T) {
 	v := newEnv(t, wazeroOnly(), opt{})
@@ -201,7 +201,7 @@ func TestRecoverFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ptr, closer, err := db.Get(append([]byte("pbad\x00"), "state"...))
+	ptr, closer, err := db.Get(append([]byte("pbad\x00"), "log"...))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,6 +5,7 @@ const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
 const index = @import("index.zig");
+const test_keys = @import("test_keys.zig");
 const program = @import("program.zig");
 const storem = @import("store.zig");
 const Value = cbor.Value;
@@ -12,11 +13,16 @@ const Value = cbor.Value;
 const Mem = struct {
     gpa: std.mem.Allocator,
     blocks: std.StringHashMap([]u8),
-    ptr: ?[]u8 = null,
+    keys: test_keys.Keys,
+    ptrs: std.StringHashMap([]u8),
     puts: usize = 0,
 
     fn init(gpa: std.mem.Allocator) Mem {
-        return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa) };
+        return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa), .keys = test_keys.Keys.init(gpa), .ptrs = std.StringHashMap([]u8).init(gpa) };
+    }
+    /// The `log` pointer (the log's tip), or null.
+    fn ptr(m: *Mem) ?[]u8 {
+        return m.ptrs.get(index.POINTER);
     }
     fn deinit(m: *Mem) void {
         var it = m.blocks.iterator();
@@ -25,7 +31,13 @@ const Mem = struct {
             m.gpa.free(e.value_ptr.*);
         }
         m.blocks.deinit();
-        if (m.ptr) |p| m.gpa.free(p);
+        m.keys.deinit();
+        var pi = m.ptrs.iterator();
+        while (pi.next()) |e| {
+            m.gpa.free(e.key_ptr.*);
+            m.gpa.free(e.value_ptr.*);
+        }
+        m.ptrs.deinit();
     }
     fn self(ctx: *anyopaque) *Mem {
         return @ptrCast(@alignCast(ctx));
@@ -43,25 +55,58 @@ const Mem = struct {
         m.puts += 1;
         try m.blocks.put(try m.gpa.dupe(u8, cid), try m.gpa.dupe(u8, bytes));
     }
-    fn nop(_: *anyopaque) anyerror!void {}
-    fn nop2(_: *anyopaque) void {}
-    fn pointer(ctx: *anyopaque, a: std.mem.Allocator, _: []const u8) anyerror!?[]u8 {
-        const p = self(ctx).ptr orelse return null;
+    fn begin(ctx: *anyopaque) anyerror!void {
+        self(ctx).keys.begin();
+    }
+    fn commit(ctx: *anyopaque) anyerror!void {
+        try self(ctx).keys.commit();
+    }
+    fn rollback(ctx: *anyopaque) void {
+        self(ctx).keys.rollback();
+    }
+    fn keyGet(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
+        return self(ctx).keys.get(a, key);
+    }
+    fn keyRange(ctx: *anyopaque, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) anyerror![]index.KV {
+        return self(ctx).keys.range(a, lo, hi, limit, reverse);
+    }
+    fn keyPut(ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
+        return self(ctx).keys.put(key, value);
+    }
+    fn keyDel(ctx: *anyopaque, key: []const u8) anyerror!void {
+        return self(ctx).keys.del(key);
+    }
+    fn keyClear(ctx: *anyopaque) anyerror!void {
+        return self(ctx).keys.clear();
+    }
+    fn pointer(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
+        const p = self(ctx).ptrs.get(name) orelse return null;
         return try a.dupe(u8, p);
     }
     /// No batches here: the compare is made at the move (WP-K2).
-    fn setPointer(ctx: *anyopaque, _: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void {
+    fn setPointer(ctx: *anyopaque, name: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void {
         const m = self(ctx);
-        const same = if (m.ptr == null or expected == null) m.ptr == null and expected == null else std.mem.eql(u8, m.ptr.?, expected.?);
+        const now = m.ptrs.get(name);
+        const same = if (now == null or expected == null) now == null and expected == null else std.mem.eql(u8, now.?, expected.?);
         if (!same) return error.PointerMoved;
-        if (m.ptr) |p| m.gpa.free(p);
-        m.ptr = try m.gpa.dupe(u8, cid);
+        if (m.ptrs.fetchRemove(name)) |old| {
+            m.gpa.free(old.key);
+            m.gpa.free(old.value);
+        }
+        try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = nop, .commit = nop, .rollback = nop2, .pointer = pointer, .setPointer = setPointer };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear };
     fn backend(m: *Mem) index.Backend {
         return .{ .ctx = m, .vt = &vt };
     }
 };
+
+/// Every committed key and value, in key order, as text (two indexes compared key for key).
+fn keyDump(a: std.mem.Allocator, b: index.Backend) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (try b.vt.keyRange(b.ctx, a, "", null, 0, false)) |kv| try out.print(a, "{x} = {x}\n", .{ kv.key, kv.value });
+    return out.items;
+}
 
 fn thread(a: std.mem.Allocator, at: i64, nonce: []const u8) !Value {
     var m = cbor.MapBuilder.init(a);
@@ -80,7 +125,7 @@ fn upd(a: std.mem.Allocator, state: []const u8, at: i64, until: ?i64, awaits: ?[
     return m.value();
 }
 
-test "index: maps follow chains; commits write new nodes only; import = incremental" {
+test "index: maps follow chains; a commit writes the write's keys; a reopened index reads the same" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -117,36 +162,25 @@ test "index: maps follow chains; commits write new nodes only; import = incremen
     try std.testing.expectError(error.NotFound, s.chainAppend(a, env, try upd(a, "x", 1, null, null)));
     try std.testing.expectError(error.NoAt, s.chainAppend(a, t1, .{ .map = &.{} }));
 
-    try s.cursorSet(1);
-    const puts0 = mem.puts;
     // t1 runs on; t2's await stays
     const u = try s.chainAppend(a, t1, try upd(a, "running", 600, null, null));
     try std.testing.expectEqualSlices(u8, u, (try s.chainTip(a, t1)).?);
-    try s.cursorSet(2);
-    const written = mem.puts - puts0; // the update, the new nodes, the state record
-    try std.testing.expect(written >= 3 and written <= 12);
+    // Nothing committed yet: the store holds no key; the write's own reads saw every change.
+    try std.testing.expectEqualStrings("", try keyDump(a, mem.backend()));
+    try s.commit();
+    const want = try keyDump(a, mem.backend());
+    try std.testing.expect(want.len > 0);
+    // No log: no `log` pointer moved.
+    try std.testing.expect(mem.ptr() == null);
 
-    // a second index imported from the chains and cursor reaches the same state record
-    const want = try ix.stateCid(a);
-    var mem2 = Mem.init(gpa);
-    defer mem2.deinit();
-    var it = mem.blocks.iterator();
-    while (it.next()) |e| try Mem.put(&mem2, e.key_ptr.*, e.value_ptr.*);
-    const ix2 = try index.Index.init(gpa, mem2.backend(), false);
-    defer ix2.deinit();
-    for ([_][]const u8{ t3, t1, t2 }) |t| {
-        const ups = (try s.chainUpdates(a, t)).?;
-        try ix2.importChain(t, ups, (try s.chainTip(a, t)).?, @intCast(ups.len));
-    }
-    ix2.setCursor(2);
-    try std.testing.expectEqualSlices(u8, want, try ix2.stateCid(a));
-
-    // reopen from the pointer
+    // reopen: the same keys answer the same
     const ix3 = try index.Index.init(gpa, mem.backend(), false);
     defer ix3.deinit();
-    try std.testing.expect(try ix3.load());
-    try std.testing.expectEqualSlices(u8, want, try ix3.stateCid(a));
+    try std.testing.expect(!try ix3.load());
     try std.testing.expectEqual(@as(usize, 2), (try ix3.store().resting(a)).len);
+    try std.testing.expectEqualSlices(u8, u, (try ix3.store().chainTip(a, t1)).?);
+    try std.testing.expectEqual(@as(usize, 1), (try ix3.store().awaiting(a, env)).len);
+    try std.testing.expectEqualStrings(want, try keyDump(a, mem.backend()));
 }
 
 test "index: a kept record's refs are edges with the record's own rel (#37)" {
@@ -202,17 +236,13 @@ test "index: a kept record's refs are edges with the record's own rel (#37)" {
     }
     try std.testing.expectEqual(@as(usize, 2), seen);
 
-    // The rebuild path derives the same edges: the same state record.
-    const want = try ix.stateCid(a);
-    var mem2 = Mem.init(gpa);
-    defer mem2.deinit();
-    var it = mem.blocks.iterator();
-    while (it.next()) |e| try Mem.put(&mem2, e.key_ptr.*, e.value_ptr.*);
-    const ix2 = try index.Index.init(gpa, mem2.backend(), false);
+    // Committed and reopened: the same edges.
+    try s.commit();
+    const ix2 = try index.Index.init(gpa, mem.backend(), true);
     defer ix2.deinit();
-    const ups = (try s.chainUpdates(a, t)).?;
-    try ix2.importChain(t, ups, (try s.chainTip(a, t)).?, @intCast(ups.len));
-    try std.testing.expectEqualSlices(u8, want, try ix2.stateCid(a));
+    _ = try ix2.load();
+    try std.testing.expectEqual(@as(usize, 2), (try ix2.all(a, .edges)).len);
+    try std.testing.expectEqual(@as(usize, 1), (try ix2.store().edges(a, tx, "mentions")).len);
 }
 
 fn hexBytes(a: std.mem.Allocator, s: []const u8) ![]u8 {
@@ -269,19 +299,12 @@ test "index: a kept bitcoin transaction's inputs are edges from the block (#42);
     try std.testing.expectEqual(@as(usize, 0), (try s.edges(a, Value.cidOf(hv.get("previousblockhash")).?, null)).len);
     try std.testing.expectEqual(@as(usize, 0), (try s.edges(a, Value.cidOf(hv.get("merkleroot")).?, null)).len);
 
-    // The rebuild path derives the same edges.
-    const want = try ix.stateCid(a);
-    var mem2 = Mem.init(gpa);
-    defer mem2.deinit();
-    var it = mem.blocks.iterator();
-    while (it.next()) |e| try Mem.put(&mem2, e.key_ptr.*, e.value_ptr.*);
-    const ix2 = try index.Index.init(gpa, mem2.backend(), false);
+    // Committed and reopened: the same edge.
+    try s.commit();
+    const ix2 = try index.Index.init(gpa, mem.backend(), true);
     defer ix2.deinit();
-    for ([_][]const u8{ t1, t2 }) |t| {
-        const ups = (try s.chainUpdates(a, t)).?;
-        try ix2.importChain(t, ups, (try s.chainTip(a, t)).?, @intCast(ups.len));
-    }
-    try std.testing.expectEqualSlices(u8, want, try ix2.stateCid(a));
+    _ = try ix2.load();
+    try std.testing.expectEqual(@as(usize, 1), (try ix2.store().edges(a, spent, "spends")).len);
 }
 
 fn appendRequest(a: std.mem.Allocator, s: anytype, prev: *Value, n: *i64, request: []const u8, door: Value) !@import("store.zig").AppendResult {
@@ -383,7 +406,7 @@ fn emitting(a: std.mem.Allocator, at: i64, input: []const u8, emitted: []const [
     return m.value();
 }
 
-test "index: the event index (0.5.0) — facts by name and place; prefix, after, limit, latest; intentions and other apps' names apart; import = incremental" {
+test "index: the event index (0.5.0) — facts by name and place; prefix, after, limit, latest; intentions and other apps' names apart; committed and reopened, the same" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -447,21 +470,14 @@ test "index: the event index (0.5.0) — facts by name and place; prefix, after,
     try std.testing.expectEqualSlices(u8, y1, one[0].record);
     try std.testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "amm/pool/", .prefix = true, .after = pool[2].place })).len);
 
-    // The rebuild path comes to the same state record.
-    try s.cursorSet(5);
-    const want = try ix.stateCid(a);
-    var mem2 = Mem.init(gpa);
-    defer mem2.deinit();
-    var it = mem.blocks.iterator();
-    while (it.next()) |e| try Mem.put(&mem2, e.key_ptr.*, e.value_ptr.*);
-    const ix2 = try index.Index.init(gpa, mem2.backend(), false);
+    // Committed and reopened: the same answers.
+    try s.commit();
+    const ix2 = try index.Index.init(gpa, mem.backend(), true);
     defer ix2.deinit();
-    for ([_][]const u8{ t2, t1 }) |t| {
-        const ups = (try s.chainUpdates(a, t)).?;
-        try ix2.importChain(t, ups, (try s.chainTip(a, t)).?, @intCast(ups.len));
-    }
-    ix2.setCursor(5);
-    try std.testing.expectEqualSlices(u8, want, try ix2.stateCid(a));
+    _ = try ix2.load();
+    try sameRows(all, try ix2.store().events(a, .{ .name = "", .prefix = true }));
+    try sameRows(latest, try ix2.store().events(a, .{ .name = "amm/", .prefix = true, .latest = true }));
+    try sameRows(one, try ix2.store().events(a, .{ .name = "amm/pool/", .prefix = true, .after = pool[0].place, .limit = 1 }));
 }
 
 fn sameRows(want: []const storem.EventRow, got: []const storem.EventRow) !void {
@@ -544,7 +560,13 @@ test "events (0.8.0): a step's own facts, read before its update, are exactly wh
     try sameRows(try s.events(a, .{ .name = "", .prefix = true }), try program.eventsRows(a, s, .{ .name = "", .prefix = true }, null));
 }
 
-test "index (WP-K1): `at` — a writer's state() is its pointer after each commit; a read-only index loaded at P answers P after the pointer moved; loadAt of an absent record is MissingState" {
+/// A log entry at the index's next place, a request entry naming `body`'s record (unsigned: no unique key).
+fn plainEntry(a: std.mem.Allocator, s: anytype, prev: *Value, n: *i64, body: []const u8) ![]const u8 {
+    const r = try appendRequest(a, s, prev, n, try putV(s, a, cbor.string(body)), .{ .map = &.{} });
+    return r.ok;
+}
+
+test "index (format 14): the one write — an entry and its processing land together, `log` names the tip; a commit with an entry unprocessed is refused, nothing written; a rollback drops the write" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -553,47 +575,65 @@ test "index (WP-K1): `at` — a writer's state() is its pointer after each commi
     const ix = try index.Index.init(std.testing.allocator, mem.backend(), false);
     defer ix.deinit();
     const s = ix.store();
-    try std.testing.expect((try s.state(a)) == null);
+    var prev: Value = .null;
+    var n: i64 = 0;
+
+    const e0 = try plainEntry(a, s, &prev, &n, "zero");
     _ = try s.chainOpen(a, try thread(a, 1, "a"));
+    // Appended, not processed: refused; nothing of it is written (the overlay kept for the caller).
+    try std.testing.expectError(error.Unprocessed, s.commit());
+    try std.testing.expect(mem.ptr() == null);
+    try std.testing.expectEqualStrings("", try keyDump(a, mem.backend()));
+    try s.cursorSet(1);
     try s.commit();
-    const p = (try s.state(a)).?;
-    try std.testing.expectEqualSlices(u8, mem.ptr.?, p);
+    try std.testing.expectEqualSlices(u8, e0, mem.ptr().?);
+    const at1 = try keyDump(a, mem.backend());
 
-    // A view at P: its own read-only index, loaded at P (no pointer read).
-    const view = try index.Index.init(std.testing.allocator, mem.backend(), true);
-    defer view.deinit();
-    try view.loadAt(p);
-
-    // The writer moves on.
+    // A second entry, processed, then rolled back: nothing of it; the position back to entry 0.
+    _ = try plainEntry(a, s, &prev, &n, "one");
     _ = try s.chainOpen(a, try thread(a, 2, "b"));
-    try s.commit();
-    const p2 = (try s.state(a)).?;
-    try std.testing.expect(!std.mem.eql(u8, p, p2));
-    try std.testing.expectEqualSlices(u8, mem.ptr.?, p2);
-    try std.testing.expectEqualSlices(u8, p, (try view.store().state(a)).?);
-    try std.testing.expectEqualSlices(u8, p, try view.stateCid(a));
+    try s.cursorSet(2);
+    s.rollback();
+    try std.testing.expectEqual(@as(i64, 1), try s.cursorGet());
+    try std.testing.expectEqualSlices(u8, e0, (try s.logTip(a)).?);
+    try std.testing.expectEqual(@as(usize, 1), (try s.threads(a)).len);
+    try std.testing.expectEqualSlices(u8, e0, mem.ptr().?);
+    try std.testing.expectEqualStrings(at1, try keyDump(a, mem.backend()));
 
-    const absent = try cbor.block(a, cbor.string("no state record"));
-    const other = try index.Index.init(std.testing.allocator, mem.backend(), true);
-    defer other.deinit();
-    try std.testing.expectError(error.MissingState, other.loadAt(absent.cid));
+    // Appended again (the same entry): it lands with its processing.
+    prev = .{ .cid = e0 };
+    n = 1;
+    const e1 = try plainEntry(a, s, &prev, &n, "one");
+    try s.cursorSet(2);
+    try s.commit();
+    try std.testing.expectEqualSlices(u8, e1, mem.ptr().?);
+
+    // A reopened writer reads the position from the keys.
+    const ix2 = try index.Index.init(std.testing.allocator, mem.backend(), false);
+    defer ix2.deinit();
+    try std.testing.expect(try ix2.load());
+    try std.testing.expectEqual(@as(i64, 2), try ix2.store().cursorGet());
+    try std.testing.expectEqualSlices(u8, e1, (try ix2.store().logTip(a)).?);
+    try std.testing.expectEqual(@as(usize, 0), ix2.behind());
 }
 
-test "index (WP-K2): every pointer move expects the state the index loaded or last wrote — a second writer's next save is refused PointerMoved, the pointer stays the first's, its own `at` and record unreferenced; a new index expects no pointer" {
+test "index (WP-K2): every write expects `log` as this index loaded or last wrote it — a second writer's write is refused PointerMoved and writes nothing; a new index expects no pointer" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var mem = Mem.init(std.testing.allocator);
     defer mem.deinit();
 
-    // P: the first state.
+    // Entry 0, written.
     const w0 = try index.Index.init(std.testing.allocator, mem.backend(), false);
     defer w0.deinit();
-    _ = try w0.store().chainOpen(a, try thread(a, 1, "p"));
+    var prev: Value = .null;
+    var n: i64 = 0;
+    const e0 = try plainEntry(a, w0.store(), &prev, &n, "zero");
+    try w0.store().cursorSet(1);
     try w0.store().commit();
-    const p = try a.dupe(u8, mem.ptr.?);
 
-    // Two writers loaded at P.
+    // Two writers loaded at entry 0.
     const wa = try index.Index.init(std.testing.allocator, mem.backend(), false);
     defer wa.deinit();
     try std.testing.expect(try wa.load());
@@ -601,34 +641,150 @@ test "index (WP-K2): every pointer move expects the state the index loaded or la
     defer wb.deinit();
     try std.testing.expect(try wb.load());
 
-    // A moves P → PA.
-    _ = try wa.store().chainOpen(a, try thread(a, 2, "a"));
+    // A writes entry 1.
+    var pa: Value = .{ .cid = e0 };
+    var na: i64 = 1;
+    const ea = try plainEntry(a, wa.store(), &pa, &na, "a");
+    try wa.store().cursorSet(2);
     try wa.store().commit();
-    const pa = try a.dupe(u8, mem.ptr.?);
-    try std.testing.expect(!std.mem.eql(u8, p, pa));
+    try std.testing.expectEqualSlices(u8, ea, mem.ptr().?);
+    const after_a = try keyDump(a, mem.backend());
 
-    // B's next save expects P: refused; the pointer is A's; B still at P; B's record is put but named by nothing.
-    _ = try wb.store().chainOpen(a, try thread(a, 3, "b"));
-    const would = try wb.stateCid(a);
+    // B's entry 1 expects entry 0 at `log`: refused; nothing of B's write is written.
+    var pb: Value = .{ .cid = e0 };
+    var nb: i64 = 1;
+    _ = try plainEntry(a, wb.store(), &pb, &nb, "b");
+    try wb.store().cursorSet(2);
     try std.testing.expectError(error.PointerMoved, wb.store().commit());
-    try std.testing.expectEqualSlices(u8, pa, mem.ptr.?);
-    try std.testing.expectEqualSlices(u8, p, (try wb.store().state(a)).?);
-    try std.testing.expect(mem.blocks.contains(would));
-    // A goes on from PA.
-    _ = try wa.store().chainOpen(a, try thread(a, 4, "a2"));
-    try wa.store().commit();
-    try std.testing.expect(!std.mem.eql(u8, pa, mem.ptr.?));
+    wb.store().rollback();
+    try std.testing.expectEqualSlices(u8, ea, mem.ptr().?);
+    try std.testing.expectEqualStrings(after_a, try keyDump(a, mem.backend()));
 
-    // A new index over a store that has no pointer expects none: a pointer set behind it refuses its first save.
+    // A goes on.
+    const eb = try plainEntry(a, wa.store(), &pa, &na, "a2");
+    try wa.store().cursorSet(3);
+    try wa.store().commit();
+    try std.testing.expectEqualSlices(u8, eb, mem.ptr().?);
+
+    // A new index over a store with no log expects none: a `log` set behind it refuses its first write.
     var fresh = Mem.init(std.testing.allocator);
     defer fresh.deinit();
     const wn = try index.Index.init(std.testing.allocator, fresh.backend(), false);
     defer wn.deinit();
     try std.testing.expect(!try wn.load());
-    try fresh.backend().vt.setPointer(&fresh, index.POINTER, p, null);
-    _ = try wn.store().chainOpen(a, try thread(a, 5, "n"));
+    try fresh.backend().vt.setPointer(&fresh, index.POINTER, e0, null);
+    var pn: Value = .null;
+    var nn: i64 = 0;
+    _ = try plainEntry(a, wn.store(), &pn, &nn, "n");
+    try wn.store().cursorSet(1);
     try std.testing.expectError(error.PointerMoved, wn.store().commit());
-    try std.testing.expectEqualSlices(u8, p, fresh.ptr.?);
+    try std.testing.expectEqualSlices(u8, e0, fresh.ptr().?);
+}
+
+test "index: a write's own reads — the overlay over the store's keys: a put, a delete, ranges forward and reverse, a limit past the write's deletes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem.init(std.testing.allocator);
+    defer mem.deinit();
+    const ix = try index.Index.init(std.testing.allocator, mem.backend(), false);
+    defer ix.deinit();
+    const s = ix.store();
+    // Five threads committed: five `threads` keys in the store.
+    var ts: [5][]u8 = undefined;
+    for (&ts, 0..) |*t, i| t.* = try s.chainOpen(a, try thread(a, @intCast(10 + i), "t"));
+    try s.commit();
+    // This write: the first two finish (their `resting` keys deleted), a sixth begins (a key put).
+    for (ts[0..2]) |t| _ = try s.chainAppend(a, t, try upd(a, "finished", 20, null, null));
+    const t6 = try s.chainOpen(a, try thread(a, 1, "first"));
+    // resting (by step number 0, then origin): the store's five less two, plus the sixth.
+    const r = try s.resting(a);
+    try std.testing.expectEqual(@as(usize, 4), r.len);
+    for (r) |x| for (ts[0..2]) |t| try std.testing.expect(!std.mem.eql(u8, x, t));
+    // threads by at: the sixth (at 1) first; the newest-first read answers it last.
+    const th = try s.threads(a);
+    try std.testing.expectEqual(@as(usize, 6), th.len);
+    try std.testing.expectEqualSlices(u8, t6, th[5]);
+    // unstepped: resting under step number 0, a range with an upper bound, over the write's deletes.
+    try std.testing.expectEqual(@as(usize, 4), (try s.unstepped(a)).len);
+    // Rolled back: the store's five again.
+    s.rollback();
+    try std.testing.expectEqual(@as(usize, 5), (try s.resting(a)).len);
+    try std.testing.expectEqual(@as(usize, 5), (try s.threads(a)).len);
+}
+
+test "index (R-c4, ruling 3): the signer's answers are pointers of their own — seen by the write that records them, set at its commit, never cleared by a rebuild; rebuildStart clears the keys in one write, `log` kept, the whole log the tail; a writer opened midway finds what is left" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem.init(std.testing.allocator);
+    defer mem.deinit();
+    const ix = try index.Index.init(std.testing.allocator, mem.backend(), false);
+    defer ix.deinit();
+    const s = ix.store();
+    var prev: Value = .null;
+    var n: i64 = 0;
+    var es: [3][]const u8 = undefined;
+    const ans = try putV(s, a, cbor.string("an oracle record"));
+    const t = try putV(s, a, cbor.string("a thread"));
+    for (&es, 0..) |*e, i| {
+        e.* = try plainEntry(a, s, &prev, &n, if (i == 0) "e0" else if (i == 1) "e1" else "e2");
+        _ = try s.chainOpen(a, try thread(a, @intCast(i), "x"));
+        if (i == 1) {
+            try s.signerRecord(t, 4, 0, ans);
+            try std.testing.expectEqualSlices(u8, ans, (try s.signerAnswer(a, t, 4, 0)).?);
+            try std.testing.expect((try mem.backend().vt.pointer(&mem, a, try index.signerName(a, t, 4, 0))) == null);
+            // The same answer again: nothing more; another for the same call: refused.
+            try s.signerRecord(t, 4, 0, ans);
+            try std.testing.expectError(error.SignerDiverged, s.signerRecord(t, 4, 0, es[0]));
+        }
+        try s.cursorSet(n);
+        try s.commit();
+    }
+    const name = try index.signerName(a, t, 4, 0);
+    try std.testing.expectEqualSlices(u8, ans, (try mem.backend().vt.pointer(&mem, a, name)).?);
+    const full = try keyDump(a, mem.backend());
+
+    // The rebuild's first write: the keys cleared but `m‖format`; `log` and the signer's answer kept.
+    try ix.rebuildStart();
+    try std.testing.expectEqualSlices(u8, es[2], mem.ptr().?);
+    try std.testing.expectEqualSlices(u8, ans, (try mem.backend().vt.pointer(&mem, a, name)).?);
+    try std.testing.expectEqualStrings("6d666f726d6174 = 0e\n", try keyDump(a, mem.backend()));
+    try std.testing.expectEqual(@as(usize, 3), ix.behind());
+    try std.testing.expect((try s.logTip(a)) == null);
+    try std.testing.expectEqual(@as(i64, 0), try s.cursorGet());
+    // A new entry may not be appended while the log's own are not taken.
+    try std.testing.expectError(error.LogBehind, appendRequest(a, s, &prev, &n, es[0], .{ .map = &.{} }));
+
+    // Entry 0 taken (here processed by hand, as the runtime would), one write: `log` stays at the tip.
+    try std.testing.expect(try ix.adoptTail());
+    _ = try s.chainOpen(a, try thread(a, 0, "x"));
+    try s.cursorSet(1);
+    try s.commit();
+    try std.testing.expectEqualSlices(u8, es[2], mem.ptr().?);
+    try std.testing.expectEqualSlices(u8, es[0], (try s.logTip(a)).?);
+
+    // Cut off here: a writer opened now finds the two left, from `log` back by `prev`.
+    const ix2 = try index.Index.init(std.testing.allocator, mem.backend(), false);
+    defer ix2.deinit();
+    try std.testing.expect(try ix2.load());
+    try std.testing.expectEqual(@as(usize, 2), ix2.behind());
+    try std.testing.expectEqual(@as(i64, 1), try ix2.store().cursorGet());
+    for (1..3) |i| {
+        try std.testing.expect(try ix2.adoptTail());
+        _ = try ix2.store().chainOpen(a, try thread(a, @intCast(i), "x"));
+        try ix2.store().cursorSet(@intCast(i + 1));
+        try ix2.store().commit();
+    }
+    try std.testing.expect(!try ix2.adoptTail());
+    try std.testing.expectEqual(@as(usize, 0), ix2.behind());
+    // The same keys as before the rebuild.
+    try std.testing.expectEqualStrings(full, try keyDump(a, mem.backend()));
+    // A read-only index never looks for a tail.
+    const v = try index.Index.init(std.testing.allocator, mem.backend(), true);
+    defer v.deinit();
+    _ = try v.load();
+    try std.testing.expectEqual(@as(usize, 0), v.behind());
 }
 
 fn appendService(a: std.mem.Allocator, s: anytype, prev: *Value, n: *i64, name: []const u8, ps: i64, pi: i64, thread_cid: []const u8) !@import("store.zig").AppendResult {
@@ -668,16 +824,23 @@ test "index (WP-K4): the marker — the last place per event name, written with 
     try std.testing.expect((try appendService(a, s, &prev, &n, "x/cb", 5, 1, th)) == .ok);
     try std.testing.expectEqual(@as(i64, 5), (try s.delivered(a, "x/cb")).?.place.s);
     try std.testing.expectEqualSlices(u8, prev.cid, (try s.delivered(a, "x/cb")).?.entry);
-    // The entry's save carried it (commitLog): the pointer's record names the map.
-    const rec = try cbor.decode(a, mem.blocks.get(mem.ptr.?).?);
-    try std.testing.expect(rec.get("index").?.get("delivered").? == .cid);
+    // The entry's write carries it (with its processing: here none).
+    try s.cursorSet(n);
+    try s.commit();
+    try std.testing.expectEqualSlices(u8, prev.cid, mem.ptr().?);
+    {
+        const ro = try index.Index.init(gpa, mem.backend(), true);
+        defer ro.deinit();
+        _ = try ro.load();
+        try std.testing.expectEqual(@as(i64, 5), (try ro.store().delivered(a, "x/cb")).?.place.s);
+    }
     // Below, equal: refused; nothing written.
     for ([_][2]i64{ .{ 4, 9 }, .{ 5, 0 }, .{ 5, 1 } }) |p| {
-        const ptr = try a.dupe(u8, mem.ptr.?);
+        const ptr = try a.dupe(u8, mem.ptr().?);
         const r = try appendService(a, s, &prev, &n, "x/cb", p[0], p[1], th);
         try std.testing.expect(r == .rejected);
         try std.testing.expectEqualStrings("already-delivered", r.rejected.reason.text());
-        try std.testing.expectEqualSlices(u8, ptr, mem.ptr.?); // no save
+        try std.testing.expectEqualSlices(u8, ptr, mem.ptr().?); // no write
         try std.testing.expectEqual(@as(usize, 1), (try ix.all(a, .log)).len);
     }
     // Above (a gap), and another name at a lower place: taken.

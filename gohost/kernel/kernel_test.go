@@ -29,7 +29,7 @@ func TestImportTable(t *testing.T) {
 			}
 			got := m.FuncImports()
 			m.Close()
-			if len(got) != 23 {
+			if len(got) != 28 {
 				t.Fatalf("%d imports", len(got))
 			}
 			if err := sameImports(got, imports()); err != nil {
@@ -127,7 +127,7 @@ func TestOpenViewCloseReopen(t *testing.T) {
 			if !asCID(t, ok(t)(k.Tip())).Equals(tips["a"]) {
 				t.Fatal("a's tip on the view")
 			}
-			for _, op := range []string{"commit", "start", "drain", "append", "put", "putblock", "restore"} {
+			for _, op := range []string{"commit", "start", "drain", "append", "put", "putblock", "rebuild"} {
 				r, err := k.Op(op, map[string]any{})
 				if err != nil || r.Error != "a view writes nothing" {
 					t.Fatalf("%s on a view: %+v %v", op, r, err)
@@ -139,6 +139,7 @@ func TestOpenViewCloseReopen(t *testing.T) {
 			if err := k.Close(); err != nil {
 				t.Fatal(err)
 			}
+			va.Close()                        // after the kernel reading it
 			if err := k.Close(); err != nil { // nothing open: still 0
 				t.Fatal(err)
 			}
@@ -161,8 +162,9 @@ func TestOpenViewCloseReopen(t *testing.T) {
 	})
 }
 
-// WP-K2: a pointer set behind the writer → the frame `failed` ERR_NOT_APPENDED, nothing written; the
-// kernel answers it to start, drain and append until closed.
+// WP-K2: `log` set behind the writer → the write fails: the frame `failed` ERR_NOT_APPENDED, nothing
+// written (format 14: the genesis entry and its processing are one write); the kernel answers it to
+// start, drain and append until closed.
 func TestPointerMoved(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		eachStore(t, func(t *testing.T, se store.Engine) {
@@ -174,7 +176,7 @@ func TestPointerMoved(t *testing.T) {
 			g := asCID(t, ok(t)(k.Op("put", map[string]any{"kind": "genesis", "identity": identity, "handle": "a", "domain": "example.com", "routes": []any{row}})))
 			other, _ := se.Writer("a")
 			other.Begin()
-			other.SetPointer("state", g.Bytes(), nil)
+			other.SetPointer("log", g.Bytes(), nil)
 			if err := other.Commit(); err != nil {
 				t.Fatal(err)
 			}
@@ -183,13 +185,16 @@ func TestPointerMoved(t *testing.T) {
 			if err != nil || r.Error != "PointerMoved" || r.Failed == nil || r.Failed.Code != FailedNotAppended {
 				t.Fatalf("%+v %v", r, err)
 			}
-			for _, f := range []func() (Reply, error){k.Start, k.Drain} {
+			for _, f := range []func() (Reply, error){k.Start, k.Drain, func() (Reply, error) { return k.Op("append", app) }} {
 				r, err := f()
 				if err != nil || r.Failed == nil || r.Failed.Code != FailedNotAppended {
 					t.Fatalf("%+v %v", r, err)
 				}
 			}
-			p, _, _ := other.Pointer("state")
+			if ks, _ := other.Keys(nil, nil, 0, false); len(ks) != 0 {
+				t.Fatalf("%d keys written", len(ks))
+			}
+			p, _, _ := other.Pointer("log")
 			if !bytes.Equal(p, g.Bytes()) {
 				t.Fatal("the pointer moved")
 			}
@@ -219,7 +224,7 @@ func TestBoot(t *testing.T) {
 			if l, _ := need["need"].([]any); len(l) != 1 || l[0] != "../chain" {
 				t.Fatalf("%v", need)
 			}
-			if _, has, _ := dst.Pointer("state"); has {
+			if _, has, _ := dst.Pointer("log"); has {
 				t.Fatal("a need wrote a pointer")
 			}
 			chain := walk(t, src, root+"/kernel-zig/test/boot/chain")
@@ -265,7 +270,7 @@ func TestBoot(t *testing.T) {
 			}
 			// Into an instance: refused, nothing changed.
 			var ref *Refusal
-			if _, err := k.Boot(src, ov, bootArgs(img2, map[string]any{"../overlay-a5": a5}, "ov"), quiet); !errors.As(err, &ref) || ref.Text != "dst not empty: it has a state" {
+			if _, err := k.Boot(src, ov, bootArgs(img2, map[string]any{"../overlay-a5": a5}, "ov"), quiet); !errors.As(err, &ref) || ref.Text != "dst not empty: it has a log" {
 				t.Fatalf("%v", err)
 			}
 			// A refused image (no etc/routes.json) leaves no pointer.
@@ -274,7 +279,7 @@ func TestBoot(t *testing.T) {
 			if !errors.As(err, &ref) || !strings.Contains(ref.Text, "etc/routes.json") {
 				t.Fatalf("%v", err)
 			}
-			if _, has, _ := bad.Pointer("state"); has {
+			if _, has, _ := bad.Pointer("log"); has {
 				t.Fatal("a refusal wrote a pointer")
 			}
 			if _, err := k.Boot(src, bad, []byte{0xff}, quiet); !errors.As(err, &ref) || ref.Text != "args malformed: not dag-cbor" {
@@ -491,6 +496,7 @@ func TestServiceEventDeliveredEvents(t *testing.T) {
 			}
 			k.Close()
 			v, _ := se.View("glue")
+			defer v.Close()
 			if err := k.OpenView(v, quiet); err != nil {
 				t.Fatal(err)
 			}
@@ -575,6 +581,7 @@ func TestChainService(t *testing.T) {
 		}
 		k.Close()
 		v, _ := s.View("glue")
+		defer v.Close()
 		if err := k.OpenView(v, peers); err != nil {
 			t.Fatal(err)
 		}

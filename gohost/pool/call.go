@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/ipfs/go-cid"
-
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store"
@@ -20,7 +18,6 @@ type call struct {
 	k      *kernel.Kernel
 	nested bool
 	writer bool
-	at     []byte
 	view   store.View // the store view a view call's kernel reads (closed after it)
 	asker  *Asker
 	notes  []Notice
@@ -129,9 +126,6 @@ type Call struct{ c *call }
 // Handle: the instance viewed.
 func (v *Call) Handle() string { return v.c.handle }
 
-// At: the state record's CID the view is at (the set's durable state).
-func (v *Call) At() []byte { return v.c.at }
-
 // Check: CHECK of an arrival: {refused} | {ready} | {read} | {handoff}.
 func (v *Call) Check(arrival any) (kernel.Reply, error) {
 	return v.c.frame(false, func() (kernel.Reply, error) { return v.c.k.Check(arrival) })
@@ -157,30 +151,26 @@ func (w *Writer) Check(arrival any) (kernel.Reply, error) {
 	return w.c.frame(false, func() (kernel.Reply, error) { return w.c.k.Check(arrival) })
 }
 
-// Op: a skein_call op other than commit, start, drain, restore (those are Commit's and Recover's).
+// Op: a skein_call op other than commit, start, drain, rebuild (those are Commit's, Recover's and
+// Rebuild's).
 func (w *Writer) Op(op string, val any) (kernel.Reply, error) {
 	switch op {
-	case "commit", "start", "drain", "restore":
-		return kernel.Reply{}, fmt.Errorf("pool: Writer.Op(%q): not here (Commit, Recover)", op)
+	case "commit", "start", "drain", "rebuild":
+		return kernel.Reply{}, fmt.Errorf("pool: Writer.Op(%q): not here (Commit, Recover, Rebuild)", op)
 	}
 	return w.c.frame(false, func() (kernel.Reply, error) { return w.c.k.Op(op, val) })
 }
 
 // Committed: the outcome of Writer.Commit.
 type Committed struct {
-	// Reply: the COMMIT's answer: {ok: {committed: …}} or {ok: {refused: …}} (503 ERR_HALTED among
-	// them), a frame error for an invalid READY, or — with Appended — the failed frame.
+	// Reply: the COMMIT's answer: {ok: {committed: …}} or {ok: {refused: …}}, or a frame error for
+	// an invalid READY.
 	Reply kernel.Reply
-	// Appended (defined): K2 ERR_APPENDED — the entry is in the log (committed), its processing was
-	// not saved by this COMMIT, and its answer is not known. Never commit that READY again.
-	Appended cid.Cid
 }
 
-// Commit: COMMIT of the READY a check made. On K2 ERR_NOT_APPENDED (nothing of it in the log) the
-// same READY is committed once more on a fresh writer; failing again: ErrNotAppended. On K2
-// ERR_APPENDED the READY is never committed again: Committed.Appended is set and the entry is
-// processed at once by one Drain on a fresh writer (if that fails, its error is returned with
-// Appended still set; the next writer or the next start processes the entry).
+// Commit: COMMIT of the READY a check made. A COMMIT that fails writes nothing (format 14: the entry
+// and its processing are one write): ERR_NOT_APPENDED, and the same READY is committed once more on
+// a fresh writer; failing again: ErrNotAppended.
 func (w *Writer) Commit(ready dagcbor.Raw) (Committed, error) {
 	c := w.c
 	if c.reopen == nil {
@@ -206,21 +196,6 @@ func (w *Writer) Commit(ready dagcbor.Raw) (Committed, error) {
 		if r.Failed != nil && r.Failed.Code == kernel.FailedNotAppended {
 			return Committed{}, errors.Join(fmt.Errorf("%w: %s, then %s", ErrNotAppended, first, r.Error), c.fresh())
 		}
-	}
-	if r.Failed != nil && r.Failed.Code == kernel.FailedAppended {
-		out := Committed{Reply: r, Appended: r.Failed.Entry}
-		c.p.log.Warn("pool: a commit appended its entry and did not save its processing; draining it", "handle", c.handle, "entry", r.Failed.Entry, "error", r.Error)
-		if err := c.fresh(); err != nil {
-			return out, err
-		}
-		d, err := c.frame(true, c.k.Drain)
-		if err != nil {
-			return out, err
-		}
-		if d.Error != "" {
-			return out, errors.Join(fmt.Errorf("pool: the drain after ERR_APPENDED: %s", d.Error), c.fresh())
-		}
-		return out, nil
 	}
 	if r.Failed != nil {
 		return Committed{}, errors.Join(fmt.Errorf("pool: a commit failed with %q: %s", r.Failed.Code, r.Error), c.fresh())

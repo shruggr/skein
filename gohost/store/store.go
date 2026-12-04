@@ -1,9 +1,10 @@
 // Package store is the Go host's storage (step1-plan.md A2, wp/H2-plan.md): one database per
 // install, shared by every instance. Blocks are named by their content and stored once; a SET (one
-// per instance, its handle) lists the blocks it holds and has named pointers — an instance's one
-// pointer is `state`. The kernel does the storage work itself (its index, log and state record are
-// all blocks) over the nine skein_store imports (kernel-zig/src/web_store.zig); a Store is one
-// store id those imports reach.
+// per instance, its handle) lists the blocks it holds, has named pointers — an instance's `log` (the
+// log's tip) and the signer's recorded answers (`signer/…`) — and ordered index keys. The kernel does
+// the storage work itself (its log entries are blocks; its index is the set's keys) over the
+// fourteen skein_store imports (kernel-zig/src/web_store.zig); a Store is one store id those
+// imports reach.
 //
 // Store ids, and what each reads (in order) and writes:
 //
@@ -16,9 +17,7 @@
 //	View(ChainSet)             ChainSet                                 nothing
 //
 // Pointers are always the set's own. A writer's Pointer answers its open batch, else the set's
-// committed value. A view is opened at the set's DURABLE `state`: the last value whose save has
-// been synced to disk (never one a crash could still lose); View.At and View.Pointer("state")
-// answer it for the view's whole life.
+// committed value.
 //
 // A pointer moves only inside a batch, "from expected to cid only if it is still expected": the
 // compare and the write are made atomic by the store's own lock per set, so two writers of one set
@@ -31,7 +30,8 @@
 // never a block, a membership or a pointer.
 //
 // A view reads its pointers and keys from one snapshot of the engine, taken at its first pointer or
-// key read and released by Close; blocks need none (they never change).
+// key read and released by Close; blocks need none (they never change). The snapshot never holds a
+// write whose sync has not returned (a crash could still lose it).
 //
 // Host records (instance records and the like) live in the same database under keys whose first
 // byte is none of the block, member, pointer and key tags.
@@ -69,7 +69,7 @@ type Store interface {
 	// Put: the block (its bytes stored once per database; a CID already stored keeps its bytes) and
 	// the set's membership. Inside a batch it is buffered; outside it is written at once, unsynced.
 	Put(cid, data []byte) error
-	// Pointer: a writer's open batch first, then the committed value; a view's `state` is At().
+	// Pointer: a writer's open batch first, then the committed value; a view's at its snapshot.
 	Pointer(name string) (cid []byte, ok bool, err error)
 	// Begin opens a batch (an open one is dropped).
 	Begin() error
@@ -96,11 +96,9 @@ type Store interface {
 	ClearKeys() error
 }
 
-// View is a store id fixed at a set's durable `state` pointer.
+// View is a read-only store id whose pointers and keys stay at one snapshot of its set.
 type View interface {
 	Store
-	// At: the durable `state` value the view was opened at; nil: the set had none.
-	At() []byte
 	// Close releases the view's snapshot (if it took one). The view is not used after.
 	Close() error
 }
@@ -112,7 +110,7 @@ type KV struct{ Key, Value []byte }
 type Engine interface {
 	// Writer: a writer of set (costs nothing).
 	Writer(set string) (Store, error)
-	// View: a view of set at its durable `state`.
+	// View: a view of set (its snapshot taken at its first pointer or key read).
 	View(set string) (View, error)
 	// Record: a host record's committed value.
 	Record(key []byte) (value []byte, ok bool, err error)

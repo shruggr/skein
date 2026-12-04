@@ -3,7 +3,8 @@
 // (web.zig) run before a runtime with no wallet processes the log again. A replay needs no signer
 // and no re-verification: each request and event entry carries its `door` (what CHECK established),
 // so the records it names and the blocks its checks stored are copied beside it, and the step runs
-// from them.
+// from them. Entry by entry: each appended, then `each` (the caller's runtime processes it and makes
+// the one write, index.zig), as the instance wrote it.
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -11,8 +12,32 @@ const logm = @import("log.zig");
 const tree = @import("tree.zig");
 const Store = @import("store.zig").Store;
 const Value = cbor.Value;
+const scheduler = @import("scheduler.zig");
 
-pub fn copyLog(a: std.mem.Allocator, src: Store, dst: Store) !void {
+/// What follows each entry's append (the caller's kick); an error stops the copy.
+pub const Each = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque) anyerror!void,
+};
+
+/// After each entry copied: processed, its one write made (a failed write stops the copy).
+pub fn kickEach(ctx: *anyopaque) anyerror!void {
+    const rt: *scheduler.Runtime = @ptrCast(@alignCast(ctx));
+    rt.kick();
+    if (rt.failed) |err| return err;
+}
+
+/// The report's JSON: {lines, log, index: {commits, keys}}.
+pub fn report(a: std.mem.Allocator, lines: []const []const u8, tip: ?[]const u8, st: @import("index.zig").Stats) ![]u8 {
+    var o = std.array_list.Managed(u8).init(a);
+    const w = &o;
+    try w.appendSlice("{\"lines\":[");
+    for (lines, 0..) |l, i| try w.print("{s}{f}", .{ if (i > 0) "," else "", std.json.fmt(l, .{}) });
+    try w.print("],\"log\":\"{s}\",\"index\":{{\"commits\":{d},\"keys\":{d}}}}}\n", .{ if (tip) |t| try cidm.format(a, t) else "", st.commits, st.keys });
+    return o.items;
+}
+
+pub fn copyLog(a: std.mem.Allocator, src: Store, dst: Store, each: Each) !void {
     const g = try logm.genesisOf(a, src);
     // The system tree the genesis booted from (issue #4): pre-filled, not carried by any entry.
     if (Value.cidOf(g.get("tree"))) |t| try copyTree(a, src, dst, t);
@@ -43,6 +68,7 @@ pub fn copyLog(a: std.mem.Allocator, src: Store, dst: Store) !void {
             .ok => |got| if (!std.mem.eql(u8, got, c)) return error.CopiedToDifferentCid,
             .rejected => return error.Rejected,
         }
+        try each.f(each.ctx);
     }
 }
 

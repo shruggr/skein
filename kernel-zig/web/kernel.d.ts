@@ -12,6 +12,14 @@ export interface ShimStore {
   /** true written; false a store error; "moved" (WP-K2) a pointer moved: nothing of the batch written. */
   commit(): boolean | "moved";
   rollback(): void;
+  /** The index operations (plan-facts-index R-b): reads read the committed keys. */
+  keyGet(key: Uint8Array): Uint8Array | undefined;
+  /** [lo, hi) (hi null: no bound), in order or reverse, at most `limit` (0: all). */
+  keyRange(lo: Uint8Array, hi: Uint8Array | null, limit: number, reverse: boolean): [Uint8Array, Uint8Array][];
+  /** Into the open transaction only (false: none open, or read only); `value` null: a delete. */
+  keySet(key: Uint8Array, value: Uint8Array | null): boolean;
+  /** The store's keys cleared in the open transaction (never a block or a pointer). */
+  keyClear(): boolean;
   entries?(): Iterable<[Uint8Array, Uint8Array]>;
 }
 
@@ -39,6 +47,13 @@ export declare class MemoryStore implements ShimStore {
   /** true written; false a store error; "moved" (WP-K2) a pointer moved: nothing of the batch written. */
   commit(): boolean | "moved";
   rollback(): void;
+  keys: Map<string, Uint8Array>;
+  keyGet(key: Uint8Array): Uint8Array | undefined;
+  keyRange(lo: Uint8Array, hi: Uint8Array | null, limit: number, reverse: boolean): [Uint8Array, Uint8Array][];
+  keySet(key: Uint8Array, value: Uint8Array | null): boolean;
+  keyClear(): boolean;
+  /** A view's store: read only, the pointers and keys as committed now. */
+  snapshot(): MemoryStore;
   entries(): Iterable<[Uint8Array, Uint8Array]>;
 }
 
@@ -54,7 +69,8 @@ export declare class Kernel {
   result(n: number): Uint8Array;
   check(r: number): number;
   open(id: number): void;
-  openView(id: number, cid: Uint8Array): void;
+  /** A view of store `id` (a read-only store, e.g. `MemoryStore.snapshot()`). */
+  openView(id: number): void;
   close(): void;
   /** WP-K6b: an instance from a tree of files (dag-cbor args) into store `dst`; the dag-cbor answer. */
   boot(src: number, dst: number, args: Uint8Array): Uint8Array;

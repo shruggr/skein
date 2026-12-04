@@ -27,14 +27,13 @@
 //     nothing; on open the newest WAL's torn tail is dropped (open.go replayWAL) and memtables flush
 //     oldest first. So what survives a crash is always every write up to some point: a prefix.
 //
-// Hence a pointer is never durable without every block written before it — the blocks its state
+// Hence a pointer is never durable without every block written before it — the blocks its log
 // reaches. And because Pebble shows a commit to readers before its fsync ("waiting for the WAL sync
 // after ratcheting the visible sequence number allows another goroutine to read committed data
-// before the WAL has synced", commit.go), views are opened at the DURABLE pointer: the value the
-// engine records per set only after the Sync of the batch that moved it has returned. A view's
-// other pointers and its keys are read from a Pebble snapshot taken while holding the set's commit
-// lock (which every batch that moves a pointer or changes a key holds through its Sync), so a view
-// never sees a write of its set whose Sync has not returned.
+// before the WAL has synced", commit.go), a view reads its pointers and its keys from a Pebble
+// snapshot taken while holding the set's commit lock (which every batch that moves a pointer or
+// changes a key holds through its Sync), so a view never sees a write of its set whose Sync has not
+// returned (plan-facts-index R-b: the snapshot replaces the per-set durable pointer map).
 //
 // Open: Pebble reads the MANIFEST and replays only the WALs not yet flushed (at most
 // MemTableStopWritesThreshold memtables of MemTableSize: about 8 MB here); no compaction is waited
@@ -88,18 +87,10 @@ type Engine struct {
 	sets map[string]*setState
 }
 
-// setState: one set's lock (the compare and the move of its pointers) and its durable pointers.
+// setState: one set's lock, held through a keyed or pointer-moving batch's compare and Sync commit,
+// and by a view taking its snapshot.
 type setState struct {
-	commit sync.Mutex // held through compare, Sync commit and the durable update
-	dmu    sync.Mutex
-	// durable: name → value as last synced; an absent name has not been loaded yet (a loaded absent
-	// pointer is a present entry with ok false).
-	durable map[string]durable
-}
-
-type durable struct {
-	cid []byte
-	ok  bool
+	commit sync.Mutex
 }
 
 type quiet struct{}
@@ -276,40 +267,10 @@ func (e *Engine) state(set string) *setState {
 	defer e.mu.Unlock()
 	s := e.sets[set]
 	if s == nil {
-		s = &setState{durable: map[string]durable{}}
+		s = &setState{}
 		e.sets[set] = s
 	}
 	return s
-}
-
-// loadLocked: the durable value of set's pointer name, read from the database at first use. Called
-// with s.dmu held. Every move goes through Commit, which loads before it writes and records after
-// its Sync, and Open flushed what it replayed: so a value read here is on disk.
-func (e *Engine) loadLocked(s *setState, set, name string) (durable, error) {
-	if d, ok := s.durable[name]; ok {
-		return d, nil
-	}
-	v, ok, err := get(dbGetter{e.db}, pointerKey(set, name))
-	if err != nil {
-		return durable{}, err
-	}
-	d := durable{cid: v, ok: ok}
-	s.durable[name] = d
-	return d, nil
-}
-
-func (e *Engine) durablePointer(set, name string) ([]byte, bool, error) {
-	s := e.state(set)
-	s.dmu.Lock()
-	defer s.dmu.Unlock()
-	d, err := e.loadLocked(s, set, name)
-	if err != nil {
-		return nil, false, err
-	}
-	if !d.ok {
-		return nil, false, nil
-	}
-	return append([]byte(nil), d.cid...), true, nil
 }
 
 // Writer: a writer of set.
@@ -320,16 +281,12 @@ func (e *Engine) Writer(set string) (store.Store, error) {
 	return &writer{reader: reader{e: e, set: set, fb: e.fallbacks(set, false)}}, nil
 }
 
-// View: a view of set at its durable `state`.
+// View: a view of set: its pointers and keys at one snapshot, taken at its first such read.
 func (e *Engine) View(set string) (store.View, error) {
 	if err := store.CheckName(set); err != nil {
 		return nil, err
 	}
-	at, _, err := e.durablePointer(set, "state")
-	if err != nil {
-		return nil, err
-	}
-	return &view{reader: reader{e: e, set: set, fb: e.fallbacks(set, true)}, at: at}, nil
+	return &view{reader: reader{e: e, set: set, fb: e.fallbacks(set, true)}}, nil
 }
 
 // reader: the gated block reads of one store id.
@@ -365,18 +322,15 @@ func (r *reader) get(g getter, cid []byte) ([]byte, bool, error) {
 	return v, ok, err
 }
 
-// view: a read-only store id at a durable `state`; its other pointers and its keys from one snapshot
-// taken at the first such read, under the set's commit lock.
+// view: a read-only store id; its pointers and its keys from one snapshot taken at the first such
+// read, under the set's commit lock.
 type view struct {
 	reader
-	at []byte
 
 	mu     sync.Mutex
 	snap   *pebble.Snapshot
 	closed bool
 }
-
-func (v *view) At() []byte { return append([]byte(nil), v.at...) }
 
 var errClosed = errors.New("pebble: the view is closed")
 
@@ -437,14 +391,8 @@ func (v *view) Commit() error                        { return store.ErrReadOnly 
 
 func (v *view) SetPointer(string, []byte, []byte) error { return store.ErrReadOnly }
 
-// Pointer: `state` is the value the view was opened at; any other name as the snapshot holds it.
+// Pointer: as the snapshot holds it.
 func (v *view) Pointer(name string) ([]byte, bool, error) {
-	if name == "state" {
-		if v.at == nil {
-			return nil, false, nil
-		}
-		return v.At(), true, nil
-	}
 	sn, err := v.snapshot()
 	if err != nil {
 		return nil, false, err
@@ -597,16 +545,6 @@ func (w *writer) Commit() error {
 	s := w.e.state(w.set)
 	s.commit.Lock()
 	defer s.commit.Unlock()
-	// Load the durable values first: a view loading after this point finds them loaded and never
-	// reads the value this batch is about to make visible before its Sync.
-	s.dmu.Lock()
-	for _, n := range order {
-		if _, err := w.e.loadLocked(s, w.set, n); err != nil {
-			s.dmu.Unlock()
-			return err
-		}
-	}
-	s.dmu.Unlock()
 	if bad {
 		return store.ErrPointerMoved
 	}
@@ -620,15 +558,7 @@ func (w *writer) Commit() error {
 			return store.ErrPointerMoved
 		}
 	}
-	if err := t.Commit(pebble.Sync); err != nil {
-		return err
-	}
-	s.dmu.Lock()
-	for _, n := range order {
-		s.durable[n] = durable{cid: moves[n].cid, ok: true}
-	}
-	s.dmu.Unlock()
-	return nil
+	return t.Commit(pebble.Sync)
 }
 
 // Record: a host record's committed value.
@@ -719,13 +649,7 @@ func (e *Engine) DeleteSet(set string) error {
 			return err
 		}
 	}
-	if err := b.Commit(pebble.Sync); err != nil {
-		return err
-	}
-	s.dmu.Lock()
-	s.durable = map[string]durable{}
-	s.dmu.Unlock()
-	return nil
+	return b.Commit(pebble.Sync)
 }
 
 var (

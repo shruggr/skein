@@ -400,11 +400,8 @@ func (f *Front) ready(ctx, client context.Context, w http.ResponseWriter, h stri
 	var entry, thread cid.Cid
 	err := f.o.Pool.Job(ctx, h, func(wr *pool.Writer) error {
 		c, cerr = wr.Commit(ready)
-		if cerr != nil && !c.Appended.Defined() {
+		if cerr != nil {
 			return cerr
-		}
-		if c.Appended.Defined() {
-			return nil
 		}
 		// A thread still waiting: its waiter, before the turn is handed on.
 		if cm, ok := committedOf(c.Reply); ok {
@@ -418,13 +415,6 @@ func (f *Front) ready(ctx, client context.Context, w http.ResponseWriter, h stri
 	})
 	if err != nil {
 		f.failed(w, client, h, "the commit", err)
-		return
-	}
-	if c.Appended.Defined() {
-		if cerr != nil {
-			f.log.Warn("front: a commit appended and its drain failed; the next writer processes it", "handle", h, "error", cerr)
-		}
-		writeAccepted(w, "committed; its answer is not known", c.Appended, cid.Undef)
 		return
 	}
 	if c.Reply.Error != "" {
@@ -518,31 +508,29 @@ func (f *Front) handoff(ctx, client context.Context, w http.ResponseWriter, h st
 			return
 		}
 		known := false
-		if !reg.Committed.Appended.Defined() {
-			rep := reg.Committed.Reply
-			if rep.Error != "" {
-				f.defect(w, h, "the chain node's commit", errors.New(rep.Error))
-				return
-			}
-			fs, err := dagcbor.Fields(rep.OK)
+		rep := reg.Committed.Reply
+		if rep.Error != "" {
+			f.defect(w, h, "the chain node's commit", errors.New(rep.Error))
+			return
+		}
+		fs, err := dagcbor.Fields(rep.OK)
+		if err != nil {
+			f.defect(w, h, "the chain node's commit", err)
+			return
+		}
+		if fs["refused"] != nil {
+			ref, err := dagcbor.Map(fs["refused"])
 			if err != nil {
-				f.defect(w, h, "the chain node's commit", err)
+				f.defect(w, h, "the chain node's refusal", err)
 				return
 			}
-			if fs["refused"] != nil {
-				ref, err := dagcbor.Map(fs["refused"])
-				if err != nil {
-					f.defect(w, h, "the chain node's refusal", err)
-					return
-				}
-				if code, _ := ref["code"].(string); code != "ERR_KNOWN" || !hasAnswer {
-					writeRefusal(w, ref)
-					return
-				}
-				known = true
-			} else if cm, ok := committedOf(rep); ok && i == 0 {
-				nodeAnswer, _ = cm["answer"].(map[string]any)
+			if code, _ := ref["code"].(string); code != "ERR_KNOWN" || !hasAnswer {
+				writeRefusal(w, ref)
+				return
 			}
+			known = true
+		} else if cm, ok := committedOf(rep); ok && i == 0 {
+			nodeAnswer, _ = cm["answer"].(map[string]any)
 		}
 		if !hasAnswer {
 			continue
@@ -579,7 +567,7 @@ func (f *Front) handoff(ctx, client context.Context, w http.ResponseWriter, h st
 			f.writeAnswer(w, nodeAnswer)
 			return
 		}
-		writeAccepted(w, "recorded at the chain node; its answer is not known", regs[0].Committed.Appended, cid.Undef)
+		writeAccepted(w, "recorded at the chain node; its answer is not known", cid.Undef, cid.Undef)
 		return
 	}
 	// The answer read: the same record, the path the base + the row's answer, on a fresh view.

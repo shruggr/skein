@@ -168,55 +168,166 @@ test "the storage interface: SQLite and RocksDB answer the same script (put, get
         try testing.expect(std.mem.indexOf(u8, sqlite, want) != null);
 }
 
-/// An empty state record in this kernel's format (no log), distinguished by `steps`.
-fn emptyState(a: std.mem.Allocator, steps: i64) !cbor.Block {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("kind", cbor.string(index.STATE_KIND));
-    try m.put("format", cbor.int(index.FORMAT));
-    try m.put("log", .null);
-    try m.put("cursor", cbor.int(0));
-    try m.put("steps", cbor.int(steps));
-    try m.put("heads", .null);
-    var idx = cbor.MapBuilder.init(a);
-    try m.put("index", idx.value());
-    return cbor.block(a, m.value());
+/// The index operations' script (plan-facts-index R-b) over one backend: writes only inside a batch;
+/// committed, rolled back, deleted, cleared; ranges forward, reverse and limited; then reopen. Reads are
+/// made outside a batch (the kernel never reads an engine's open batch: it holds its own changes).
+fn keyScript(a: std.mem.Allocator, open: *const fn ([]const u8) anyerror!Opened, where: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const w = struct {
+        fn hex(o: *std.ArrayList(u8), al: std.mem.Allocator, v: []const u8) !void {
+            for (v) |byte| try o.print(al, "{x:0>2}", .{byte});
+        }
+        fn get(o: *std.ArrayList(u8), al: std.mem.Allocator, B: index.Backend, k: []const u8) !void {
+            try o.print(al, "get {s} = ", .{k});
+            if (try B.vt.keyGet(B.ctx, al, k)) |v| try hex(o, al, v) else try o.appendSlice(al, "none");
+            try o.append(al, '\n');
+        }
+        fn range(o: *std.ArrayList(u8), al: std.mem.Allocator, B: index.Backend, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) !void {
+            try o.print(al, "range [{s}, {s}) limit {d} reverse {} =", .{ lo, hi orelse "end", limit, reverse });
+            for (try B.vt.keyRange(B.ctx, al, lo, hi, limit, reverse)) |kv| {
+                try o.print(al, " {s}:", .{kv.key});
+                try hex(o, al, kv.value);
+            }
+            try o.append(al, '\n');
+        }
+        fn all(o: *std.ArrayList(u8), al: std.mem.Allocator, B: index.Backend, what: []const u8) !void {
+            try o.print(al, "{s}: ", .{what});
+            try range(o, al, B, "", null, 0, false);
+        }
+    };
+    {
+        const s = try open(where);
+        defer s.close(s.ctx);
+        const B = s.b;
+        const v = B.vt;
+        try w.get(&out, a, B, "a1");
+        try w.all(&out, a, B, "empty");
+        // Outside a batch: refused, nothing written.
+        try out.print(a, "put outside a batch = {s}\n", .{if (v.keyPut(B.ctx, "a1", "x")) |_| "written" else |e| @errorName(e)});
+        try out.print(a, "clear outside a batch = {s}\n", .{if (v.keyClear(B.ctx)) |_| "written" else |e| @errorName(e)});
+
+        try v.begin(B.ctx);
+        for ([_][2][]const u8{ .{ "a1", "1" }, .{ "a2", "2" }, .{ "a3", "3" }, .{ "b1", "4" }, .{ "b2", "5" }, .{ "c", "" }, .{ "a\x00z", "6" } }) |kv| try v.keyPut(B.ctx, kv[0], kv[1]);
+        try v.keyPut(B.ctx, "a2", "22"); // the last put of a key in a batch wins
+        try v.commit(B.ctx);
+        try w.get(&out, a, B, "a2");
+        try w.get(&out, a, B, "c");
+        try w.get(&out, a, B, "zz");
+        try w.all(&out, a, B, "committed");
+        try w.range(&out, a, B, "a", "b", 0, false);
+        try w.range(&out, a, B, "a", "b", 0, true);
+        try w.range(&out, a, B, "a", "b", 2, false);
+        try w.range(&out, a, B, "a", "b", 1, true);
+        try w.range(&out, a, B, "b", null, 0, false);
+        try w.range(&out, a, B, "b", null, 1, true);
+        try w.range(&out, a, B, "a2", "a3", 0, false);
+        try w.range(&out, a, B, "b", "b", 0, false);
+        try w.range(&out, a, B, "x", null, 0, true);
+
+        // Rolled back: none of it.
+        try v.begin(B.ctx);
+        try v.keyPut(B.ctx, "a2", "rolled");
+        try v.keyDel(B.ctx, "a1");
+        try v.keyPut(B.ctx, "d", "7");
+        try v.keyClear(B.ctx);
+        v.rollback(B.ctx);
+        try w.all(&out, a, B, "rolled back");
+
+        // Deletes, an absent key's delete, a put after a delete.
+        try v.begin(B.ctx);
+        try v.keyDel(B.ctx, "a1");
+        try v.keyDel(B.ctx, "nothing");
+        try v.keyDel(B.ctx, "b1");
+        try v.keyPut(B.ctx, "b1", "44");
+        try v.commit(B.ctx);
+        try w.all(&out, a, B, "deleted");
+
+        // A clear, then a put in the same batch: only that put.
+        try v.begin(B.ctx);
+        try v.keyClear(B.ctx);
+        try v.keyPut(B.ctx, "e", "8");
+        try v.commit(B.ctx);
+        try w.all(&out, a, B, "cleared");
+
+        // The keys and the blocks and pointers in one batch; a refused pointer move drops the keys too.
+        const x = try cbor.block(a, cbor.string("k: with keys"));
+        try v.begin(B.ctx);
+        try v.keyPut(B.ctx, "f", "9");
+        try v.put(B.ctx, x.cid, x.bytes);
+        try v.setPointer(B.ctx, "p", x.cid, null);
+        try v.commit(B.ctx);
+        try w.all(&out, a, B, "with a pointer");
+        try out.print(a, "refused = {s}\n", .{blk: {
+            v.begin(B.ctx) catch |e| break :blk @errorName(e);
+            v.keyPut(B.ctx, "g", "10") catch |e| break :blk @errorName(e);
+            v.setPointer(B.ctx, "p", x.cid, null) catch |e| {
+                v.rollback(B.ctx);
+                break :blk @errorName(e);
+            };
+            v.commit(B.ctx) catch |e| {
+                v.rollback(B.ctx);
+                break :blk @errorName(e);
+            };
+            break :blk "written";
+        }});
+        try w.all(&out, a, B, "after the refusal");
+        // A clear leaves blocks and pointers.
+        try v.begin(B.ctx);
+        try v.keyClear(B.ctx);
+        try v.commit(B.ctx);
+        try w.all(&out, a, B, "cleared again");
+        try out.print(a, "cleared again: pointer p kept = {}\n", .{(try v.pointer(B.ctx, a, "p")) != null});
+        try out.print(a, "cleared again: block kept = {}\n", .{try v.has(B.ctx, x.cid)});
+        try v.begin(B.ctx);
+        try v.keyPut(B.ctx, "h", "11");
+        try v.commit(B.ctx);
+    }
+    {
+        const s = try open(where);
+        defer s.close(s.ctx);
+        try w.all(&out, a, s.b, "reopened");
+    }
+    return out.items;
 }
 
-fn restoreScript(a: std.mem.Allocator, s: anytype) !void {
-    const B = s.backend();
-    const sa = try emptyState(a, 1);
-    const sb = try emptyState(a, 2);
-    const sc = try emptyState(a, 3);
-    for ([_]cbor.Block{ sa, sb, sc }) |x| try B.vt.put(B.ctx, x.cid, x.bytes);
-    // Restore into a store with no pointer: expected none; `at` is the restored record.
-    try s.restore(sa.cid);
-    try testing.expectEqualSlices(u8, sa.cid, s.ix.at.get().?);
-    try testing.expectEqualSlices(u8, sa.cid, (try B.vt.pointer(B.ctx, a, index.POINTER)).?);
-    // Another writer moves the pointer; a restore that expects the record this store loaded is refused.
-    try B.vt.begin(B.ctx);
-    try B.vt.setPointer(B.ctx, index.POINTER, sb.cid, sa.cid);
-    try B.vt.commit(B.ctx);
-    try testing.expectError(error.PointerMoved, s.restore(sc.cid));
-    try testing.expectEqualSlices(u8, sb.cid, (try B.vt.pointer(B.ctx, a, index.POINTER)).?);
-}
-
-test "WP-K2: restore moves the pointer from the record the store loaded (none for a new one) and sets `at`; after another writer moved it, a restore is refused PointerMoved — SQLite and RocksDB" {
+test "the index operations: SQLite and RocksDB answer the same key script (batches committed, rolled back and refused; deletes; clears; ranges forward, reverse and limited; reopen) with the same bytes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const base = if (std.c.getenv("TMPDIR")) |b| std.mem.span(b) else "/tmp";
-    const dir = try std.fmt.allocPrint(a, "{s}/skein-store-restore-{d}", .{ base, std.c.getpid() });
+    const dir = try std.fmt.allocPrint(a, "{s}/skein-store-keys-{d}", .{ base, std.c.getpid() });
     std.Io.Dir.cwd().deleteTree(testing.io, dir) catch {};
     try std.Io.Dir.cwd().createDirPath(testing.io, dir);
     defer std.Io.Dir.cwd().deleteTree(testing.io, dir) catch {};
-    {
-        const s = try SqliteStore.open(testing.allocator, testing.io, try std.fmt.allocPrint(a, "{s}/s.db", .{dir}));
-        defer s.close();
-        try restoreScript(a, s);
-    }
-    {
-        const s = try RocksStore.open(testing.allocator, testing.io, try std.fmt.allocPrint(a, "{s}/rocks", .{dir}), "r");
-        defer s.close();
-        try restoreScript(a, s);
+
+    const sqlite = try keyScript(a, openSqlite, try std.fmt.allocPrint(a, "{s}/s.db", .{dir}));
+    const rocks = try keyScript(a, openRocks, try std.fmt.allocPrint(a, "{s}/rocks", .{dir}));
+    try testing.expectEqualStrings(sqlite, rocks);
+    for ([_][]const u8{
+        "get a1 = none\nempty: range [, end) limit 0 reverse false =\n",
+        "put outside a batch = NoTransaction\n",
+        "clear outside a batch = NoTransaction\n",
+        "get a2 = 3232\n",
+        "get c = \n",
+        "committed: range [, end) limit 0 reverse false = a\x00z:36 a1:31 a2:3232 a3:33 b1:34 b2:35 c:\n",
+        "range [a, b) limit 2 reverse false = a\x00z:36 a1:31\n",
+        "range [a, b) limit 1 reverse true = a3:33\n",
+        "range [b, end) limit 1 reverse true = c:\n",
+        "range [a2, a3) limit 0 reverse false = a2:3232\n",
+        "range [b, b) limit 0 reverse false =\n",
+        "rolled back: range [, end) limit 0 reverse false = a\x00z:36 a1:31 a2:3232 a3:33 b1:34 b2:35 c:\n",
+        "deleted: range [, end) limit 0 reverse false = a\x00z:36 a2:3232 a3:33 b1:3434 b2:35 c:\n",
+        "cleared: range [, end) limit 0 reverse false = e:38\n",
+        "refused = PointerMoved\n",
+        "after the refusal: range [, end) limit 0 reverse false = e:38 f:39\n",
+        "cleared again: range [, end) limit 0 reverse false =\n",
+        "cleared again: pointer p kept = true\n",
+        "cleared again: block kept = true\n",
+        "reopened: range [, end) limit 0 reverse false = h:3131\n",
+    }) |want| {
+        if (std.mem.indexOf(u8, sqlite, want) == null) {
+            std.debug.print("missing: {s}\nin:\n{s}\n", .{ want, sqlite });
+            return error.TestExpectedEqual;
+        }
     }
 }

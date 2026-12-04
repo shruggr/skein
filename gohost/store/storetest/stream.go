@@ -31,8 +31,17 @@ func RawCID(b []byte) []byte {
 
 const cidLen = 36
 
-// Pointer is the pointer the stream moves.
-const Pointer = "state"
+// Pointer is the pointer the stream moves (an instance's: the log's tip).
+const Pointer = "log"
+
+// At: the stream's pointer as the view's snapshot holds it (nil: none).
+func At(v store.View) ([]byte, error) {
+	p, ok, err := v.Pointer(Pointer)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return p, nil
+}
 
 // Stream: one set's stream in one process.
 type Stream struct {

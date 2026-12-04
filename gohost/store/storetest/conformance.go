@@ -83,6 +83,14 @@ func wantPtr(t testing.TB, s store.Store, name string, want []byte) {
 }
 
 // move: one batch moving name from expected to cid, with blocks put in it.
+// wantViewPtr: a new view of set reads the stream's pointer as want (nil: absent); closed after.
+func wantViewPtr(t testing.TB, e store.Engine, set string, want []byte) {
+	t.Helper()
+	v := view(t, e, set)
+	defer v.Close()
+	wantPtr(t, v, Pointer, want)
+}
+
 func move(s store.Store, name string, cid, expected []byte, blocks ...[]byte) error {
 	if err := s.Begin(); err != nil {
 		return err
@@ -107,12 +115,10 @@ func Run(t *testing.T, eng Engine) {
 		defer e.Close()
 		c, _ := blk("x")
 		wantGet(t, writer(t, e, "a"), c, nil)
-		wantPtr(t, writer(t, e, "a"), "state", nil)
+		wantPtr(t, writer(t, e, "a"), Pointer, nil)
 		v := view(t, e, "a")
-		if v.At() != nil {
-			t.Fatalf("a set with no state: At %x", v.At())
-		}
-		wantPtr(t, v, "state", nil)
+		defer v.Close()
+		wantPtr(t, v, Pointer, nil)
 	})
 
 	t.Run("put outside a batch is written at once; slices are the caller's", func(t *testing.T) {
@@ -156,21 +162,21 @@ func Run(t *testing.T, eng Engine) {
 		c2, d2 := blk("b2")
 		p0, _ := blk("p0")
 		p1, _ := blk("p1")
-		must(t, move(s, "state", p0, nil))
+		must(t, move(s, Pointer, p0, nil))
 		must(t, s.Begin())
 		must(t, s.Put(c1, d1))
 		must(t, s.Put(c2, d2))
-		must(t, s.SetPointer("state", p1, p0))
+		must(t, s.SetPointer(Pointer, p1, p0))
 		wantGet(t, s, c1, d1)
-		wantPtr(t, s, "state", p1)
+		wantPtr(t, s, Pointer, p1)
 		v := view(t, e, "a")
 		wantGet(t, v, c1, nil)
-		wantPtr(t, v, "state", p0)
+		wantPtr(t, v, Pointer, p0)
 		must(t, s.Commit())
 		v = view(t, e, "a")
 		wantGet(t, v, c1, d1)
 		wantGet(t, v, c2, d2)
-		wantPtr(t, v, "state", p1)
+		wantPtr(t, v, Pointer, p1)
 		must(t, s.Commit()) // no batch
 		must(t, s.Begin())
 		must(t, s.Commit()) // an empty batch
@@ -185,10 +191,10 @@ func Run(t *testing.T, eng Engine) {
 		p, _ := blk("p")
 		must(t, s.Begin())
 		must(t, s.Put(c1, d1))
-		must(t, s.SetPointer("state", p, nil))
+		must(t, s.SetPointer(Pointer, p, nil))
 		must(t, s.Rollback())
 		wantGet(t, s, c1, nil)
-		wantPtr(t, s, "state", nil)
+		wantPtr(t, s, Pointer, nil)
 		must(t, s.Begin())
 		must(t, s.Put(c1, d1))
 		must(t, s.Begin())
@@ -206,13 +212,13 @@ func Run(t *testing.T, eng Engine) {
 		a := writer(t, e, "a")
 		p1, _ := blk("1")
 		p2, _ := blk("2")
-		must(t, move(a, "state", p1, nil))
+		must(t, move(a, Pointer, p1, nil))
 		must(t, move(a, "other", p2, nil))
-		must(t, move(a, "state", p2, p1))
-		wantPtr(t, a, "state", p2)
+		must(t, move(a, Pointer, p2, p1))
+		wantPtr(t, a, Pointer, p2)
 		wantPtr(t, a, "other", p2)
 		wantPtr(t, view(t, e, "a"), "other", p2)
-		wantPtr(t, writer(t, e, "b"), "state", nil)
+		wantPtr(t, writer(t, e, "b"), Pointer, nil)
 		must(t, move(writer(t, e, store.ChainSet), store.ChainSet, p1, nil))
 		wantPtr(t, a, store.ChainSet, nil) // the chain exception is blocks only
 		wantPtr(t, view(t, e, "a"), store.ChainSet, nil)
@@ -229,7 +235,7 @@ func Run(t *testing.T, eng Engine) {
 		for name, err := range map[string]error{
 			"Put":        v.Put(c, d),
 			"Begin":      v.Begin(),
-			"SetPointer": v.SetPointer("state", c, nil),
+			"SetPointer": v.SetPointer(Pointer, c, nil),
 			"Commit":     v.Commit(),
 			"PutKey":     v.PutKey([]byte("k"), d),
 			"DeleteKey":  v.DeleteKey([]byte("k")),
@@ -241,7 +247,7 @@ func Run(t *testing.T, eng Engine) {
 		}
 		must(t, v.Rollback())
 		wantGet(t, w, c, nil)
-		wantPtr(t, w, "state", nil)
+		wantPtr(t, w, Pointer, nil)
 		wantGet(t, v, c0, d0)
 	})
 
@@ -286,27 +292,23 @@ func Run(t *testing.T, eng Engine) {
 		wantGet(t, wa, hc, hd)
 	})
 
-	t.Run("a view stays at the state it was opened at", func(t *testing.T) {
+	t.Run("a view's pointers stay at its snapshot, taken at its first pointer read", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		w := writer(t, e, "a")
 		p1, d1 := blk("s1")
 		p2, d2 := blk("s2")
-		must(t, move(w, "state", p1, nil, d1))
+		must(t, move(w, Pointer, p1, nil, d1))
 		v := view(t, e, "a")
-		if !bytes.Equal(v.At(), p1) {
-			t.Fatalf("At %x, want %x", v.At(), p1)
-		}
-		must(t, move(w, "state", p2, p1, d2))
-		if !bytes.Equal(v.At(), p1) {
-			t.Fatalf("At after a move: %x, want %x", v.At(), p1)
-		}
-		wantPtr(t, v, "state", p1)
+		defer v.Close()
+		wantPtr(t, v, Pointer, p1)
+		must(t, move(w, Pointer, p2, p1, d2))
+		wantPtr(t, v, Pointer, p1)
 		wantGet(t, v, p1, d1)
-		wantPtr(t, w, "state", p2)
-		if !bytes.Equal(view(t, e, "a").At(), p2) {
-			t.Fatal("a new view is not at the new state")
-		}
+		wantPtr(t, w, Pointer, p2)
+		v2 := view(t, e, "a")
+		defer v2.Close()
+		wantPtr(t, v2, Pointer, p2)
 	})
 
 	t.Run("a pointer moves only inside a batch", func(t *testing.T) {
@@ -314,10 +316,10 @@ func Run(t *testing.T, eng Engine) {
 		defer e.Close()
 		w := writer(t, e, "a")
 		p, _ := blk("p")
-		if err := w.SetPointer("state", p, nil); !errors.Is(err, store.ErrNoBatch) {
+		if err := w.SetPointer(Pointer, p, nil); !errors.Is(err, store.ErrNoBatch) {
 			t.Fatalf("SetPointer outside a batch: %v, want ErrNoBatch", err)
 		}
-		wantPtr(t, w, "state", nil)
+		wantPtr(t, w, Pointer, nil)
 	})
 
 	t.Run("the compare: absent, present, stale, matching", func(t *testing.T) {
@@ -327,25 +329,23 @@ func Run(t *testing.T, eng Engine) {
 		p1, _ := blk("p1")
 		p2, _ := blk("p2")
 		p3, _ := blk("p3")
-		must(t, move(w, "state", p1, nil))                                            // must not exist: it does not
-		if err := move(w, "state", p2, nil); !errors.Is(err, store.ErrPointerMoved) { // it does now
+		must(t, move(w, Pointer, p1, nil))                                            // must not exist: it does not
+		if err := move(w, Pointer, p2, nil); !errors.Is(err, store.ErrPointerMoved) { // it does now
 			t.Fatalf("expected absent over a present pointer: %v", err)
 		}
-		if err := move(w, "state", p2, []byte{}); !errors.Is(err, store.ErrPointerMoved) { // empty = absent
+		if err := move(w, Pointer, p2, []byte{}); !errors.Is(err, store.ErrPointerMoved) { // empty = absent
 			t.Fatalf("expected empty over a present pointer: %v", err)
 		}
 		lost, lostBytes := blk("the moved batch's block")
-		if err := move(w, "state", p3, p2, lostBytes); !errors.Is(err, store.ErrPointerMoved) { // stale
+		if err := move(w, Pointer, p3, p2, lostBytes); !errors.Is(err, store.ErrPointerMoved) { // stale
 			t.Fatalf("a stale expected: %v", err)
 		}
 		wantGet(t, w, lost, nil)
 		wantGet(t, view(t, e, "a"), lost, nil)
-		wantPtr(t, w, "state", p1)
-		if !bytes.Equal(view(t, e, "a").At(), p1) {
-			t.Fatal("a refused move changed the durable state")
-		}
-		must(t, move(w, "state", p2, p1)) // matching
-		wantPtr(t, w, "state", p2)
+		wantPtr(t, w, Pointer, p1)
+		wantViewPtr(t, e, "a", p1)        // a refused move changed nothing
+		must(t, move(w, Pointer, p2, p1)) // matching
+		wantPtr(t, w, Pointer, p2)
 	})
 
 	t.Run("the compare: two pointers in one batch, one stale, neither moves", func(t *testing.T) {
@@ -448,41 +448,37 @@ func Run(t *testing.T, eng Engine) {
 		p, _ := blk("p")
 		must(t, s.Put(c, d))
 		must(t, s.Put(o, od))
-		must(t, move(s, "state", p, nil))
+		must(t, move(s, Pointer, p, nil))
 		a := writer(t, e, "a")
 		must(t, a.Put(c, d))
 		must(t, e.DeleteSet("boot/x"))
 		wantGet(t, s, c, nil)
 		wantGet(t, s, o, nil)
-		wantPtr(t, s, "state", nil)
-		if view(t, e, "boot/x").At() != nil {
-			t.Fatal("a deleted set's view has a state")
-		}
+		wantPtr(t, s, Pointer, nil)
+		wantViewPtr(t, e, "boot/x", nil) // a deleted set's view has no log
 		wantGet(t, a, c, d)
-		must(t, move(s, "state", p, nil)) // the set may be made again
+		must(t, move(s, Pointer, p, nil)) // the set may be made again
 	})
 
 	t.Run("delete a set without a host record (a failed boot); refused for an instance", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
-		// A set a boot left with blocks and a state pointer, and no host record: deleted, booted again.
+		// A set a boot left with blocks and a `log` pointer, and no host record: deleted, booted again.
 		left := writer(t, e, "ov1")
 		c, d := blk("genesis")
-		must(t, move(left, "state", c, nil, d))
+		must(t, move(left, Pointer, c, nil, d))
 		must(t, e.DeleteSet("ov1"))
 		wantGet(t, left, c, nil)
-		wantPtr(t, left, "state", nil)
-		must(t, move(left, "state", c, nil, d))
+		wantPtr(t, left, Pointer, nil)
+		must(t, move(left, Pointer, c, nil, d))
 		// Once the host wrote its record, the set is an instance: refused, nothing removed.
 		must(t, e.PutRecords(store.KV{Key: store.InstanceKey("ov1"), Value: []byte("rec")}))
 		if err := e.DeleteSet("ov1"); !errors.Is(err, store.ErrInstance) {
 			t.Fatalf("DeleteSet of an instance: %v, want ErrInstance", err)
 		}
 		wantGet(t, left, c, d)
-		wantPtr(t, left, "state", c)
-		if !bytes.Equal(view(t, e, "ov1").At(), c) {
-			t.Fatal("a refused DeleteSet changed the durable state")
-		}
+		wantPtr(t, left, Pointer, c)
+		wantViewPtr(t, e, "ov1", c) // a refused DeleteSet changed nothing
 		// Another set's record does not protect this one.
 		must(t, writer(t, e, "ov2").Put(c, d))
 		must(t, e.DeleteSet("ov2"))
@@ -669,10 +665,10 @@ func Run(t *testing.T, eng Engine) {
 		c2, d2 := blk("lost")
 		p1, _ := blk("p1")
 		p2, _ := blk("p2")
-		must(t, move(a, "state", p1, nil, d1))
+		must(t, move(a, Pointer, p1, nil, d1))
 		must(t, a.Begin())
 		must(t, a.Put(c2, d2))
-		must(t, a.SetPointer("state", p2, p1))
+		must(t, a.SetPointer(Pointer, p2, p1))
 		must(t, e.PutRecords(store.KV{Key: store.InstanceKey("a"), Value: []byte("rec")}))
 		must(t, e.Close())
 		e, err = eng.OpenDir(dir)
@@ -681,14 +677,11 @@ func Run(t *testing.T, eng Engine) {
 		v := view(t, e, "a")
 		wantGet(t, v, c1, d1)
 		wantGet(t, v, c2, nil)
-		wantPtr(t, v, "state", p1)
-		if !bytes.Equal(v.At(), p1) {
-			t.Fatal("the durable state after reopen")
-		}
+		wantPtr(t, v, Pointer, p1)
 		if r, ok, _ := e.Record(store.InstanceKey("a")); !ok || string(r) != "rec" {
 			t.Fatal("the record after reopen")
 		}
-		must(t, move(writer(t, e, "a"), "state", p2, p1)) // the compare after reopen
+		must(t, move(writer(t, e, "a"), Pointer, p2, p1)) // the compare after reopen
 	})
 
 	t.Run("reopen: committed keys are there; an open batch's are not", func(t *testing.T) {

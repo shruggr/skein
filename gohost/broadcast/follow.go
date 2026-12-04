@@ -182,7 +182,7 @@ func (s *Service) follow() error {
 }
 
 // page: the node's facts under FactPrefix after `after` (nil: from the first), at most Page, in log
-// order, on a view of the node (its durable state).
+// order, on a view of the node (its snapshot).
 func (s *Service) page(h *host.Host, after *chain.Place) ([]fact, error) {
 	q := map[string]any{"prefix": FactPrefix, "limit": s.c.Page}
 	if after != nil {

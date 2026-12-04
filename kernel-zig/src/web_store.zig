@@ -1,10 +1,10 @@
-// The browser build's store backend (issue #35): the key→bytes map and the
-// `state` pointer (issue #30) kept by the JS shim — over IndexedDB for an
-// instance, in memory for tests (kernel-zig/web/store.js). The index
-// (index.zig) is the same as over SQLite; only the backend differs, the way
-// sqlite_store.zig is the native one. Transactions are the shim's: begin
+// The browser build's store backend (issue #35): the blocks, the pointers and
+// the index's ordered keys (plan-facts-index R-b) kept by the JS shim — over
+// IndexedDB for an instance, in memory for tests (kernel-zig/web/store.js). The
+// index (index.zig) is the same as over SQLite; only the backend differs, the
+// way sqlite_store.zig is the native one. Transactions are the shim's: begin
 // buffers, commit makes the batch durable (write-behind to IndexedDB, in
-// order), rollback drops it.
+// order), rollback drops it. Key reads read the committed keys.
 const std = @import("std");
 const storem = @import("store.zig");
 const index = @import("index.zig");
@@ -28,6 +28,17 @@ const shim = struct {
     /// WP-K2: the move recorded in the batch with the CID the pointer must still hold when the batch
     /// commits (`expected_len` 0: the pointer must not exist). 0 recorded; < 0 refused (read only).
     extern "skein_store" fn pointer_set(store: u32, name: [*]const u8, name_len: usize, cid: [*]const u8, cid_len: usize, expected: [*]const u8, expected_len: usize) i32;
+    /// The index operations (plan-facts-index R-b). key_get: the value's length, or -1 if absent;
+    /// its bytes then come from take.
+    extern "skein_store" fn key_get(store: u32, key: [*]const u8, key_len: usize) i32;
+    /// The keys in [lo, hi) (hi_len 0: no upper bound), in key order or reverse (reverse 1), at most
+    /// `limit` (0: all): the rows' length in bytes, each `u32 klen ‖ key ‖ u32 vlen ‖ value`
+    /// (little-endian), by take; < 0 a store error.
+    extern "skein_store" fn key_range(store: u32, lo: [*]const u8, lo_len: usize, hi: [*]const u8, hi_len: usize, limit: u32, reverse: u32) i32;
+    /// Into the open batch: 0, or < 0 (no batch, or a read-only store).
+    extern "skein_store" fn key_put(store: u32, key: [*]const u8, key_len: usize, value: [*]const u8, value_len: usize) i32;
+    extern "skein_store" fn key_del(store: u32, key: [*]const u8, key_len: usize) i32;
+    extern "skein_store" fn key_clear(store: u32) i32;
 };
 
 pub const WebStore = struct {
@@ -36,7 +47,8 @@ pub const WebStore = struct {
     ix: *index.Index,
     read_only: bool,
 
-    /// The shim's store `id`, its index loaded from the state pointer if there is one.
+    /// The shim's store `id`, its index loaded at its `log` pointer if there is one (a view: read
+    /// only, its reads at the shim's snapshot).
     pub fn open(alloc: std.mem.Allocator, id: u32, read_only: bool) !*WebStore {
         const s = try alloc.create(WebStore);
         errdefer alloc.destroy(s);
@@ -47,59 +59,26 @@ pub const WebStore = struct {
         return s;
     }
 
-    /// WP-K1: the shim's store `id` read only, its index loaded at the state record `at` (no pointer
-    /// read): a view.
-    pub fn openAt(alloc: std.mem.Allocator, id: u32, at: []const u8) !*WebStore {
-        const s = try alloc.create(WebStore);
-        errdefer alloc.destroy(s);
-        s.* = .{ .id = id, .alloc = alloc, .ix = undefined, .read_only = true };
-        s.ix = try index.Index.init(alloc, s.backend(), true);
-        errdefer s.ix.deinit();
-        try s.ix.loadAt(at);
-        return s;
-    }
-
-    /// Holds a log in an older format than this kernel's (sqlite_store.zig predatesFuel).
+    /// Written before format 14 (a `state` pointer, no `log`): refused, not read.
     pub fn predatesFuel(s: *WebStore) bool {
-        return s.ix.loaded_format < index.FORMAT and s.ix.work.tip.get() != null;
+        return s.ix.old_format;
     }
 
-    /// WP-K1: freed WITHOUT a commit (skein_close, a refused open): nothing of the working state is
+    /// WP-K1: freed WITHOUT a commit (skein_close, a refused open): nothing of an open write is
     /// written.
     pub fn drop(s: *WebStore) void {
         s.ix.deinit();
         s.alloc.destroy(s);
     }
 
-    /// Committed (a writer), then freed: skein_replay's stores.
+    /// Freed (skein_replay's stores; its writes were committed by its runtime).
     pub fn close(s: *WebStore) void {
-        if (!s.read_only) s.ix.commitAll() catch {};
         s.ix.deinit();
         s.alloc.destroy(s);
     }
 
     pub fn store(s: *WebStore) storem.Store {
         return s.ix.store();
-    }
-
-    /// A checkpoint (issue #4): its blocks already put, the state record becomes this empty
-    /// store's state (sqlite_store.zig restore).
-    pub fn restore(s: *WebStore, state: []const u8) !void {
-        if (s.read_only) return error.ReadOnly;
-        if (s.ix.work.tip.get() != null or s.ix.work.cursor != 0) return error.StoreNotEmpty;
-        var arena = std.heap.ArenaAllocator.init(s.alloc);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const b = (try getFn(s, a, state)) orelse return error.MissingState;
-        const v = cbor.decode(a, b) catch return error.BadState;
-        if (!std.mem.eql(u8, Value.str(v.get("kind")) orelse "", index.STATE_KIND)) return error.BadState;
-        if ((Value.intOf(v.get("format")) orelse 0) != index.FORMAT) return error.PredatesFuel;
-        try beginFn(s);
-        errdefer rollbackFn(s);
-        try setPointerFn(s, index.POINTER, state, s.ix.at.get());
-        try commitFn(s);
-        s.ix.forest.reset(true);
-        if (!try s.ix.load()) return error.MissingState;
     }
 
     /// The shim's store `id` as a bare backend, no index over it (the host chain's store, #156:
@@ -132,7 +111,54 @@ pub const WebStore = struct {
         .rollback = rollbackFn,
         .pointer = pointerFn,
         .setPointer = setPointerFn,
+        .keyGet = keyGetFn,
+        .keyRange = keyRangeFn,
+        .keyPut = keyPutFn,
+        .keyDel = keyDelFn,
+        .keyClear = keyClearFn,
     };
+
+    fn keyGetFn(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
+        const n = shim.key_get(self(ctx).id, key.ptr, key.len);
+        if (n < 0) return null;
+        const b = try a.alloc(u8, @intCast(n));
+        if (n > 0) shim.take(b.ptr);
+        return b;
+    }
+
+    fn keyRangeFn(ctx: *anyopaque, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) anyerror![]index.KV {
+        const h: []const u8 = hi orelse "";
+        const n = shim.key_range(self(ctx).id, lo.ptr, lo.len, h.ptr, h.len, @intCast(@min(limit, std.math.maxInt(u32))), @intFromBool(reverse));
+        if (n < 0) return error.Store;
+        const b = try a.alloc(u8, @intCast(n));
+        if (n > 0) shim.take(b.ptr);
+        var out = std.array_list.Managed(index.KV).init(a);
+        var i: usize = 0;
+        while (i < b.len) {
+            if (b.len - i < 4) return error.Store;
+            const kl = std.mem.readInt(u32, b[i..][0..4], .little);
+            i += 4;
+            if (b.len - i < kl + 4) return error.Store;
+            const k = b[i .. i + kl];
+            i += kl;
+            const vl = std.mem.readInt(u32, b[i..][0..4], .little);
+            i += 4;
+            if (b.len - i < vl) return error.Store;
+            try out.append(.{ .key = k, .value = b[i .. i + vl] });
+            i += vl;
+        }
+        return out.items;
+    }
+
+    fn keyPutFn(ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
+        if (shim.key_put(self(ctx).id, key.ptr, key.len, value.ptr, value.len) < 0) return error.Store;
+    }
+    fn keyDelFn(ctx: *anyopaque, key: []const u8) anyerror!void {
+        if (shim.key_del(self(ctx).id, key.ptr, key.len) < 0) return error.Store;
+    }
+    fn keyClearFn(ctx: *anyopaque) anyerror!void {
+        if (shim.key_clear(self(ctx).id) < 0) return error.Store;
+    }
 
     fn self(ctx: *anyopaque) *WebStore {
         return @ptrCast(@alignCast(ctx));

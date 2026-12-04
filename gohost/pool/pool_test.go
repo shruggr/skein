@@ -1,7 +1,6 @@
 package pool
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -32,8 +31,8 @@ func TestFlows(t *testing.T) {
 				if r["read"] == nil {
 					t.Fatalf("%v", r)
 				}
-				if len(c.At()) == 0 || c.Handle() != "a" {
-					t.Fatal("At/Handle")
+				if c.Handle() != "a" {
+					t.Fatal("Handle")
 				}
 				// A refusal: no row.
 				f := asMap(t, ok(t)(c.Check(request("/nothing", nil))))
@@ -46,7 +45,7 @@ func TestFlows(t *testing.T) {
 			}
 			before := logLen(t, p, "a")
 			c := commit(t, p, "a", "/c")
-			if committed(c)["answer"] == nil || c.Appended.Defined() {
+			if committed(c)["answer"] == nil {
 				t.Fatalf("%+v", c)
 			}
 			if logLen(t, p, "a") != before+1 {
@@ -90,9 +89,14 @@ func TestViewsWhileCommitting(t *testing.T) {
 						default:
 						}
 						err := p.View(context.Background(), "a", func(c *Call) error {
+							// One snapshot: the view's log and its index agree while the writer commits.
 							st := asMap(t, ok(t)(c.Op("state", nil)))
-							if !bytes.Equal(st["state"].(cid.Cid).Bytes(), c.At()) {
-								t.Errorf("a view answers at %v, opened at %x", st["state"], c.At())
+							tip := ok(t)(c.Op("tip", nil)).(cid.Cid)
+							if !st["log"].(cid.Cid).Equals(tip) {
+								t.Errorf("a view's log %v, its index's tip %v", st["log"], tip)
+							}
+							if n := asMap(t, ok(t)(c.Op("get", tip)))["n"].(int64); st["cursor"] != n+1 {
+								t.Errorf("a view at entry %d with cursor %v", n, st["cursor"])
 							}
 							if r := asMap(t, ok(t)(c.Check(request("/r", nil)))); r["read"] == nil {
 								t.Errorf("%v", r)
@@ -252,8 +256,9 @@ func TestPointerMovedRetry(t *testing.T) {
 			if committed(c) == nil || logLen(t, p, "a") != before+2 {
 				t.Fatalf("%+v, log %d → %d", c, before, logLen(t, p, "a"))
 			}
-			// The pool's first save was refused (the store's own compare), then its retry saved twice.
-			if saves != 3 {
+			// The pool's first write was refused (the store's own compare), then its retry wrote once
+			// (format 14: an entry and its processing are one write).
+			if saves != 2 {
 				t.Fatalf("%d pointer-moving saves", saves)
 			}
 		})
@@ -291,10 +296,10 @@ func TestNotAppendedTwice(t *testing.T) {
 	})
 }
 
-// ERR_APPENDED: the processed state's save fails. Never committed again; one Drain on a fresh writer
-// processes it at once (its emit reaches the sink). With the drain failing too: Appended and the
-// error; the next job's COMMIT processes it first.
-func TestAppended(t *testing.T) {
+// A COMMIT's one write fails (a store error): nothing of it written, ERR_NOT_APPENDED, and the pool's
+// retry on a fresh writer commits it once (one entry, one emit). Failing twice: ErrNotAppended,
+// nothing written or emitted; the instance goes on.
+func TestFailedWriteWritesNothing(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			f := &faulty{Engine: s}
@@ -311,44 +316,28 @@ func TestAppended(t *testing.T) {
 			}
 			before := logLen(t, p, "a")
 			ready := check(t, p, "a", "/ping")
-			f.set(failNth("a", 2, 1, errDisk), nil)
+			f.set(failNth("a", 1, 1, errDisk), nil)
 			c, err := job(ready)
 			f.set(nil, nil)
-			if err != nil || !c.Appended.Defined() || c.Reply.Failed == nil || c.Reply.Failed.Code != kernel.FailedAppended {
+			if err != nil || committed(c) == nil {
 				t.Fatalf("%+v %v", c, err)
 			}
 			if len(rec.of("a", "emit")) != 1 || logLen(t, p, "a") != before+1 {
-				t.Fatal("the drain did not process it, or it was committed twice")
+				t.Fatal("not committed once")
 			}
 			if st := stateOf(t, p, "a"); st["cursor"] != before+1 {
 				t.Fatalf("%v", st)
 			}
-			// The drain fails too.
 			ready = check(t, p, "a", "/ping")
-			f.set(failNth("a", 2, 2, errDisk), nil)
-			c, err = job(ready)
+			f.set(failNth("a", 1, 2, errDisk), nil)
+			_, err = job(ready)
 			f.set(nil, nil)
-			if err == nil || !c.Appended.Defined() || len(rec.of("a", "emit")) != 1 {
-				t.Fatalf("%+v %v", c, err)
+			if !errors.Is(err, ErrNotAppended) || len(rec.of("a", "emit")) != 1 || logLen(t, p, "a") != before+1 {
+				t.Fatalf("%v: %d emits, log %d", err, len(rec.of("a", "emit")), logLen(t, p, "a")-before)
 			}
-			commit(t, p, "a", "/c") // its COMMIT processes the leftover first
-			if len(rec.of("a", "emit")) != 2 || logLen(t, p, "a") != before+3 {
-				t.Fatal("the leftover was not processed by the next writer")
-			}
-			// A COMMIT that processes a leftover (its save and emit done) and then fails its own
-			// append (ERR_NOT_APPENDED): the leftover's emit still reaches the sink, once.
-			ready = check(t, p, "a", "/ping")
-			f.set(failNth("a", 2, 2, errDisk), nil)
-			if _, err := job(ready); err == nil {
-				t.Fatal("no failure")
-			}
-			f.set(nil, nil)
-			ready = check(t, p, "a", "/c")
-			f.set(failNth("a", 2, 1, store.ErrPointerMoved), nil)
-			c, err = job(ready)
-			f.set(nil, nil)
-			if err != nil || committed(c) == nil || len(rec.of("a", "emit")) != 3 || logLen(t, p, "a") != before+5 {
-				t.Fatalf("%+v %v: %d emits, log %d", c, err, len(rec.of("a", "emit")), logLen(t, p, "a")-before)
+			commit(t, p, "a", "/c")
+			if logLen(t, p, "a") != before+2 {
+				t.Fatal("the instance did not go on")
 			}
 		})
 	})
@@ -689,36 +678,65 @@ func TestThousandsLeaveNothing(t *testing.T) {
 	})
 }
 
-// Recover: a leftover a failed commit left (its drain failing too) is processed by a new pool's
-// Recover; its emit reaches that pool's sink.
+// Rebuild (plan-facts-index R-c4) on Pebble through the pool: an instance built commit by commit and
+// the same instance after Rebuild hold the same keys and pointers; nothing is emitted again.
+func TestRebuild(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		s := pebbleStore(t)
+		p, rec := newPool(t, e, s, Config{})
+		makeInstance(t, p, "a")
+		for i := 0; i < 3; i++ {
+			commit(t, p, "a", "/ping")
+			commit(t, p, "a", "/c")
+		}
+		want := dump(t, s, "a")
+		emits := len(rec.of("a", "emit"))
+		st := stateOf(t, p, "a")
+		if err := p.Rebuild(context.Background(), "a"); err != nil {
+			t.Fatal(err)
+		}
+		if got := dump(t, s, "a"); got != want {
+			t.Fatalf("rebuilt:\n%s\nbuilt commit by commit:\n%s", got, want)
+		}
+		if len(rec.of("a", "emit")) != emits {
+			t.Fatal("a rebuild emitted")
+		}
+		if got := stateOf(t, p, "a"); !got["log"].(cid.Cid).Equals(st["log"].(cid.Cid)) || got["cursor"] != st["cursor"] {
+			t.Fatalf("%v, want %v", got, st)
+		}
+		commit(t, p, "a", "/c") // the instance goes on
+	})
+}
+
+// Recover: a rebuild cut off after its clear (its next write fails) is finished by a new pool's
+// Recover (the start's catch-up): the same keys as before the rebuild; nothing emitted.
 func TestRecover(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		s := pebbleStore(t)
 		f := &faulty{Engine: s}
 		p, _ := newPool(t, e, f, Config{})
 		makeInstance(t, p, "a")
-		ready := check(t, p, "a", "/ping")
-		f.set(failNth("a", 2, 2, errDisk), nil)
-		var c Committed
-		err := p.Job(context.Background(), "a", func(w *Writer) error {
-			var err error
-			c, err = w.Commit(ready)
-			return err
-		})
+		commit(t, p, "a", "/ping")
+		commit(t, p, "a", "/c")
+		want := dump(t, s, "a")
+		f.set(failNth("a", 2, 1, errDisk), nil) // the clear's write lands; the first entry's fails
+		if err := p.Rebuild(context.Background(), "a"); err == nil {
+			t.Fatal("the rebuild did not fail")
+		}
 		f.set(nil, nil)
-		if err == nil || !c.Appended.Defined() {
-			t.Fatalf("%+v %v", c, err)
+		if dump(t, s, "a") == want {
+			t.Fatal("nothing was cleared")
 		}
 		p.Close()
 		p2, rec := newPool(t, e, s, Config{})
-		if st := stateOf(t, p2, "a"); st["cursor"] == logLen(t, p2, "a") {
-			t.Fatal("no leftover")
-		}
 		if err := p2.Recover(context.Background(), "a"); err != nil {
 			t.Fatal(err)
 		}
-		if st := stateOf(t, p2, "a"); st["cursor"] != logLen(t, p2, "a") || len(rec.of("a", "emit")) != 1 {
-			t.Fatalf("%v %v", st, rec.of("a", ""))
+		if got := dump(t, s, "a"); got != want {
+			t.Fatalf("recovered:\n%s\nbefore:\n%s", got, want)
+		}
+		if len(rec.of("a", "emit")) != 0 {
+			t.Fatal("the catch-up emitted")
 		}
 	})
 }
@@ -819,7 +837,7 @@ func TestMisuse(t *testing.T) {
 		makeInstance(t, p, "a")
 		var kw *Writer
 		p.Job(context.Background(), "a", func(w *Writer) error {
-			for _, op := range []string{"commit", "start", "drain", "restore"} {
+			for _, op := range []string{"commit", "start", "drain", "rebuild"} {
 				if _, err := w.Op(op, nil); err == nil {
 					t.Errorf("Op(%q) allowed", op)
 				}
@@ -870,9 +888,9 @@ func TestFailedNotice(t *testing.T) {
 		if !errors.Is(err, ErrNotAppended) || failed() != 2 {
 			t.Fatalf("%v; %d failed notices", err, failed())
 		}
-		// ERR_APPENDED: one, from the failed COMMIT frame (the drain after it works).
+		// A store error on the write, once: one (the retry on a fresh writer works).
 		ready = check(t, p, "a", "/ping")
-		f.set(failNth("a", 2, 1, errDisk), nil)
+		f.set(failNth("a", 1, 1, errDisk), nil)
 		if err := job(ready); err != nil {
 			t.Fatal(err)
 		}
@@ -880,35 +898,15 @@ func TestFailedNotice(t *testing.T) {
 		if failed() != 3 {
 			t.Fatalf("%d failed notices", failed())
 		}
-		// A leftover processed (its emit durable) and then this COMMIT's own save refused: the
-		// leftover's emit, THEN the failed notice, in one sink call's order.
+		// Twice: one per attempt.
 		ready = check(t, p, "a", "/ping")
-		f.set(failNth("a", 2, 2, errDisk), nil)
-		if err := job(ready); err == nil {
-			t.Fatal("no failure")
-		}
-		f.set(nil, nil)
-		if failed() != 5 { // the COMMIT and its drain both failed
-			t.Fatalf("%d failed notices", failed())
-		}
-		ready = check(t, p, "a", "/c")
-		f.set(failNth("a", 2, 1, store.ErrPointerMoved), nil)
-		if err := job(ready); err != nil {
+		f.set(failNth("a", 1, 2, errDisk), nil)
+		if err := job(ready); !errors.Is(err, ErrNotAppended) {
 			t.Fatal(err)
 		}
 		f.set(nil, nil)
-		all := rec.of("a", "")
-		var lastEmit, lastFailed int
-		for i, n := range all {
-			switch n.Op {
-			case "emit":
-				lastEmit = i
-			case "failed":
-				lastFailed = i
-			}
-		}
-		if failed() != 6 || lastFailed < lastEmit {
-			t.Fatalf("%d failed notices; the leftover's emit at %d, the failed notice at %d", failed(), lastEmit, lastFailed)
+		if failed() != 5 {
+			t.Fatalf("%d failed notices", failed())
 		}
 		// A kernel dying inside a COMMIT: one.
 		ready = check(t, p, "a", "/c")
@@ -924,7 +922,7 @@ func TestFailedNotice(t *testing.T) {
 			_, err := w.Commit(ready)
 			return err
 		})
-		if !errors.Is(err, kernel.ErrDead) || failed() != 7 {
+		if !errors.Is(err, kernel.ErrDead) || failed() != 6 {
 			t.Fatalf("%v; %d failed notices", err, failed())
 		}
 		// A view whose kernel dies: none.
@@ -934,7 +932,7 @@ func TestFailedNotice(t *testing.T) {
 			_, err := c.Check(request("/r", nil))
 			return err
 		})
-		if !errors.Is(err, kernel.ErrDead) || failed() != 7 {
+		if !errors.Is(err, kernel.ErrDead) || failed() != 6 {
 			t.Fatalf("%v; %d failed notices", err, failed())
 		}
 		if n := rec.of("a", "failed")[0]; n.V != nil {

@@ -92,11 +92,6 @@ pub const AnyStore = union(enum) {
             inline else => |x| x.ix,
         };
     }
-    pub fn predatesFuel(s: AnyStore) bool {
-        return switch (s) {
-            inline else => |x| x.predatesFuel(),
-        };
-    }
     pub fn blocksOfCodec(s: AnyStore, a: std.mem.Allocator, codec: u64) ![][2][]u8 {
         return switch (s) {
             inline else => |x| x.blocksOfCodec(a, codec),
@@ -105,11 +100,6 @@ pub const AnyStore = union(enum) {
     pub fn allCids(s: AnyStore, a: std.mem.Allocator) ![][]u8 {
         return switch (s) {
             inline else => |x| x.allCids(a),
-        };
-    }
-    pub fn restore(s: AnyStore, state: []const u8) !void {
-        return switch (s) {
-            inline else => |x| x.restore(state),
         };
     }
 };

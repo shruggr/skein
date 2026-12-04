@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/ipfs/go-cid"
-
 	"github.com/shruggr/skein/gohost/dagcbor"
 )
 
@@ -21,18 +19,13 @@ type Reply struct {
 	Failed *Failed
 }
 
-// Failed (WP-K2): Code FailedNotAppended (nothing of the COMMIT is in the log: the same READY may
-// be committed again on a fresh writer) or FailedAppended (the entry is appended, its processing not
-// saved: never commit it again; Entry names it).
+// Failed (WP-K2): Code FailedNotAppended — nothing of the write is in the log (format 14: an entry
+// and its processing are one write): the same READY may be committed again on a fresh writer.
 type Failed struct {
-	Code  string
-	Entry cid.Cid
+	Code string
 }
 
-const (
-	FailedNotAppended = "ERR_NOT_APPENDED"
-	FailedAppended    = "ERR_APPENDED"
-)
+const FailedNotAppended = "ERR_NOT_APPENDED"
 
 // Value: OK decoded.
 func (r Reply) Value() (any, error) {
@@ -76,9 +69,6 @@ func parseReply(b []byte) (Reply, error) {
 				return Reply{}, errors.New("a frame answer's failed has no code")
 			}
 			r.Failed = &Failed{Code: code}
-			if e, ok := m["entry"].(cid.Cid); ok {
-				r.Failed.Entry = e
-			}
 		default:
 			return Reply{}, fmt.Errorf("a frame answer with the field %q", k)
 		}

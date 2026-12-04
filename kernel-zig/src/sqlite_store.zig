@@ -1,16 +1,11 @@
-// The store as one SQLite file, and only as a key→bytes map (issue #30): the
-// `blocks` table (the same as src/runtime/sqlite.ts's) and a `pointers` table
-// holding one row, the CID of the state record (index.zig). The index — the
-// log by n, chains, thread states, awaits, edges, heads — is blocks
-// like any other record; nothing about it is a schema.
+// The store as one SQLite file (issue #30; format 14, plan-facts-index R-b): the
+// `blocks` table, the `pointers` table (`log` → the log's tip, and the signer's
+// recorded answers, index.zig) and the `keys` table, the index's ordered keys
+// (index.zig): every write the kernel makes is one SQLite transaction.
 //
-// A file the kernel before #30 (or the deleted TypeScript runtime) wrote has the log
-// in `entries` and the index in `chains`/`updates`/`edges`. Opened here, it
-// is imported: the maps are built from those rows (the log from `entries`,
-// every chain from its origin and updates, all derived as the incremental
-// path derives them), then — opened for writing — the state record is written
-// and the old tables are renamed `legacy_*` so nothing reads them stale. Read
-// only (a replay's source), the import stays in memory.
+// A file in an older format — a `state` pointer (format 13 and before), or the
+// tables of the format before #30 (`entries`, `chains`) — is refused at the
+// open, not read (index.zig OLD_FORMAT_REFUSAL).
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -25,16 +20,19 @@ pub const DDL =
     \\  bytes BLOB NOT NULL
     \\) WITHOUT ROWID;
     \\
-    \\-- The mutable pointers: "state" → the state record (index.zig).
+    \\-- The mutable pointers: "log" → the log's tip; the signer's answers (index.zig).
     \\CREATE TABLE IF NOT EXISTS pointers (
     \\  name TEXT PRIMARY KEY,
     \\  cid  BLOB NOT NULL
     \\) WITHOUT ROWID;
     \\
+    \\-- The index's keys (plan-facts-index R-b, R-d): ordered, written in the batch.
+    \\CREATE TABLE IF NOT EXISTS keys (
+    \\  k BLOB PRIMARY KEY,
+    \\  v BLOB NOT NULL
+    \\) WITHOUT ROWID;
+    \\
 ;
-
-/// The tables of the format before #30, renamed on import.
-const LEGACY = [_][]const u8{ "chains", "updates", "edges", "messages", "handles", "entries", "meta" };
 
 pub const SqliteStore = struct {
     db: *sql.Db,
@@ -42,7 +40,7 @@ pub const SqliteStore = struct {
     ix: *index.Index,
     read_only: bool,
 
-    /// An existing file for reading only: nothing is written (an import stays in memory).
+    /// An existing file for reading only: nothing is written. One in an older format: refused.
     pub fn openReadOnly(alloc: std.mem.Allocator, path: []const u8) !*SqliteStore {
         const db = try sql.Db.open(alloc, path, true);
         errdefer db.close();
@@ -50,28 +48,12 @@ pub const SqliteStore = struct {
         return init(alloc, db, path, true);
     }
 
-    /// A store to run on, created if missing. A store with a log in an older
-    /// format is refused (re-genesis): before fuel metering (issue #5) its
-    /// updates carry no fuel; before format 2 (issue #33) its entries are
-    /// host-signed and its keys hex; before format 4 (issue #62) its recorded
-    /// calls carry no attestation; before format 5 (issue #68) requests were
-    /// kernel calls and wrote nothing; before format 6 (issues #70, #67)
-    /// steps made mid-step `http`/`libp2p` calls, attested by the host;
-    /// before format 7 (issues #65, #69) broadcasts were messages, wakes were
-    /// entries and the genesis carried jobs; before format 8 (#77) routing was
-    /// a subscriptions chain plus routes, and the admin boxes had handler programs;
-    /// before format 9 (#143) routes had senders and an owner sat in the genesis;
-    /// before format 10 (#146) a BEEF pointer record carried its envelope.
+    /// A store to run on, created if missing. A store in an older format is refused
+    /// (index.zig OLD_FORMAT_REFUSAL), not read.
     pub fn open(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !*SqliteStore {
+        // Probed read only first: an older file is refused before anything is written to it.
         if (std.Io.Dir.cwd().statFile(io, path, .{})) |st| {
-            if (st.size > 0) {
-                const probe = try openReadOnly(alloc, path);
-                defer probe.close();
-                if (probe.predatesFuel()) {
-                    if (index.log_refusals) std.log.err("{s}: {s}", .{ path, index.formatRefusal(probe.ix.loaded_format) });
-                    return error.PredatesFuel;
-                }
-            }
+            if (st.size > 0) (try openReadOnly(alloc, path)).close();
         } else |_| {}
         const db = try sql.Db.open(alloc, path, false);
         errdefer db.close();
@@ -92,29 +74,18 @@ pub const SqliteStore = struct {
         s.* = .{ .db = db, .alloc = alloc, .ix = undefined, .read_only = read_only };
         s.ix = try index.Index.init(alloc, s.backend(), read_only);
         errdefer s.ix.deinit();
-        const has_pointers = try s.hasTable("pointers");
-        if (has_pointers and try s.ix.load()) {
-            if (!read_only) try s.retireLegacy();
-            return s;
-        }
-        if (try s.hasTable("entries") or try s.hasTable("chains")) {
-            try s.importLegacy(path);
-            if (!read_only) {
-                try s.ix.commitAll();
-                try s.retireLegacy();
-            }
+        // The tables of the format before #30: an older format, not read.
+        if (try s.hasTable("entries") or try s.hasTable("chains")) s.ix.old_format = true;
+        if (!s.ix.old_format and try s.hasTable("pointers")) _ = try s.ix.load();
+        if (s.ix.old_format) {
+            if (index.log_refusals) std.log.err("{s}: {s}", .{ path, index.OLD_FORMAT_REFUSAL });
+            return error.OldFormat;
         }
         return s;
     }
 
-    /// Holds a log written in an older format than this kernel's (a state
-    /// record without `format` or with a lower one, or an older file's tables).
-    pub fn predatesFuel(s: *SqliteStore) bool {
-        return s.ix.loaded_format < index.FORMAT and s.ix.work.tip.get() != null;
-    }
-
+    /// Freed; nothing of an open write is written.
     pub fn close(s: *SqliteStore) void {
-        s.ix.commitAll() catch |err| std.log.err("store: final commit: {s}", .{@errorName(err)});
         s.ix.deinit();
         s.db.close();
         s.alloc.destroy(s);
@@ -152,28 +123,6 @@ pub const SqliteStore = struct {
         return out.items;
     }
 
-    /// Adopt a checkpoint (issue #4): the state record `state`, whose blocks
-    /// the loader has already put (verified against its packet), becomes this
-    /// store's state — the pointer moves to it and the index is read from it,
-    /// never rebuilt. Only into a store with no log; only this kernel's format.
-    pub fn restore(s: *SqliteStore, state: []const u8) !void {
-        if (s.read_only) return error.ReadOnly;
-        if (s.ix.work.tip.get() != null or s.ix.work.cursor != 0) return error.StoreNotEmpty;
-        var arena = std.heap.ArenaAllocator.init(s.alloc);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const b = (try getFn(s, a, state)) orelse return error.MissingState;
-        const v = cbor.decode(a, b) catch return error.BadState;
-        if (!std.mem.eql(u8, Value.str(v.get("kind")) orelse "", index.STATE_KIND)) return error.BadState;
-        if ((Value.intOf(v.get("format")) orelse 0) != index.FORMAT) return error.PredatesFuel;
-        try beginFn(s);
-        errdefer rollbackFn(s);
-        try setPointerFn(s, index.POINTER, state, s.ix.at.get());
-        try commitFn(s);
-        s.ix.forest.reset(true);
-        if (!try s.ix.load()) return error.MissingState;
-    }
-
     // -------------------------------------------------------- the backend
 
     /// The backend under the store's index (host_chain.zig writes the host chain through it, #156).
@@ -191,7 +140,58 @@ pub const SqliteStore = struct {
         .pointer = pointerFn,
         .setPointer = setPointerFn,
         .size = sizeFn,
+        .keyGet = keyGetFn,
+        .keyRange = keyRangeFn,
+        .keyPut = keyPutFn,
+        .keyDel = keyDelFn,
+        .keyClear = keyClearFn,
     };
+
+    // The index's keys: one table, written inside the transaction the batch is (BEGIN IMMEDIATE).
+    // One file is one instance, so the table holds only its keys.
+
+    fn keyGetFn(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
+        const st = try self(ctx).db.prepare("SELECT v FROM keys WHERE k = ?");
+        try st.bind(&.{.{ .blob = key }});
+        if (!try st.step()) return null;
+        defer st.done();
+        return try a.dupe(u8, st.blob(0));
+    }
+
+    fn keyRangeFn(ctx: *anyopaque, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) anyerror![]index.KV {
+        const s = self(ctx);
+        // Static SQL per shape (the statement cache keys on the text); LIMIT -1 is no limit.
+        const st = if (hi != null)
+            (if (reverse) try s.db.prepare("SELECT k, v FROM keys WHERE k >= ? AND k < ? ORDER BY k DESC LIMIT ?") else try s.db.prepare("SELECT k, v FROM keys WHERE k >= ? AND k < ? ORDER BY k LIMIT ?"))
+        else
+            (if (reverse) try s.db.prepare("SELECT k, v FROM keys WHERE k >= ? ORDER BY k DESC LIMIT ?") else try s.db.prepare("SELECT k, v FROM keys WHERE k >= ? ORDER BY k LIMIT ?"));
+        const lim: i64 = if (limit == 0) -1 else @intCast(limit);
+        if (hi) |h| try st.bind(&.{ .{ .blob = lo }, .{ .blob = h }, .{ .int = lim } }) else try st.bind(&.{ .{ .blob = lo }, .{ .int = lim } });
+        var out = std.array_list.Managed(index.KV).init(a);
+        while (try st.step()) try out.append(.{ .key = try a.dupe(u8, st.blob(0)), .value = try a.dupe(u8, st.blob(1)) });
+        return out.items;
+    }
+
+    fn keyPutFn(ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
+        const s = self(ctx);
+        if (s.read_only) return error.ReadOnly;
+        if (!s.db.inTransaction()) return error.NoTransaction;
+        try (try s.db.prepare("INSERT INTO keys (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v")).run(&.{ .{ .blob = key }, .{ .blob = value } });
+    }
+
+    fn keyDelFn(ctx: *anyopaque, key: []const u8) anyerror!void {
+        const s = self(ctx);
+        if (s.read_only) return error.ReadOnly;
+        if (!s.db.inTransaction()) return error.NoTransaction;
+        try (try s.db.prepare("DELETE FROM keys WHERE k = ?")).run(&.{.{ .blob = key }});
+    }
+
+    fn keyClearFn(ctx: *anyopaque) anyerror!void {
+        const s = self(ctx);
+        if (s.read_only) return error.ReadOnly;
+        if (!s.db.inTransaction()) return error.NoTransaction;
+        try (try s.db.prepare("DELETE FROM keys")).run(&.{});
+    }
 
     /// #130: the bytes the file holds — its pages in use (page_count − freelist_count) × page_size.
     fn sizeFn(ctx: *anyopaque) anyerror!u64 {
@@ -266,97 +266,5 @@ pub const SqliteStore = struct {
         defer st.done();
         const e = expected orelse return false;
         return std.mem.eql(u8, st.blob(0), e);
-    }
-
-    // -------------------------------------------------------- the format before #30
-
-    fn columns(s: *SqliteStore, table: []const u8, a: std.mem.Allocator) ![][]u8 {
-        // Static SQL: the statement cache keys on the text.
-        const st = try s.db.prepare("SELECT cid, name FROM pragma_table_info(?)");
-        try st.bind(&.{.{ .text = table }});
-        var out = std.array_list.Managed([]u8).init(a);
-        while (try st.step()) try out.append(try a.dupe(u8, st.text(1)));
-        return out.items;
-    }
-
-    fn importLegacy(s: *SqliteStore, path: []const u8) !void {
-        var arena = std.heap.ArenaAllocator.init(s.alloc);
-        defer arena.deinit();
-        const a = arena.allocator();
-        // sqlite.ts rebuilds an older index before use; that rebuild is not ported (README).
-        if (try s.hasTable("chains")) {
-            const cols = try s.columns("chains", a);
-            for ([_][]const u8{ "tip_at", "program", "waiting_from", "awaits" }) |want| {
-                var found = false;
-                for (cols) |c| if (std.mem.eql(u8, c, want)) {
-                    found = true;
-                };
-                if (!found) return stale(path);
-            }
-            if (!try s.hasTable("messages")) return stale(path);
-            if (!try s.hasTable("updates")) return stale(path);
-        }
-        if (try s.hasTable("entries")) {
-            const st = try s.db.prepare("SELECT n, cid, envelope FROM entries ORDER BY n");
-            while (try st.step()) {
-                const uniq: ?[]const u8 = if (st.isNull(2)) null else try a.dupe(u8, st.blob(2));
-                try s.ix.importEntry(st.int(0), try a.dupe(u8, st.blob(1)), uniq, null);
-            }
-        }
-        if (try s.hasTable("chains")) {
-            const Chain = struct { origin: []u8, tip: []u8, seq: i64 };
-            var chains = std.array_list.Managed(Chain).init(a);
-            {
-                const st = try s.db.prepare("SELECT origin, tip, seq FROM chains ORDER BY origin");
-                while (try st.step()) try chains.append(.{ .origin = try a.dupe(u8, st.blob(0)), .tip = try a.dupe(u8, st.blob(1)), .seq = st.int(2) });
-            }
-            for (chains.items) |c| {
-                const st = try s.db.prepare("SELECT cid FROM updates WHERE origin = ? ORDER BY seq");
-                try st.bind(&.{.{ .blob = c.origin }});
-                var ups = std.array_list.Managed([]const u8).init(a);
-                while (try st.step()) try ups.append(try a.dupe(u8, st.blob(0)));
-                try s.ix.importChain(c.origin, ups.items, c.tip, c.seq);
-            }
-        }
-        if (try s.hasTable("meta")) {
-            const st = try s.db.prepare("SELECT value FROM meta WHERE key = 'cursor'");
-            if (try st.step()) {
-                s.ix.setCursor(st.int(0));
-                st.done();
-            }
-        }
-    }
-
-    fn stale(path: []const u8) error{StaleIndex} {
-        std.log.err("{s}: an older store whose tables' index is stale (from before #30): nothing rebuilds it", .{path});
-        return error.StaleIndex;
-    }
-
-    /// The pre-#30 tables, renamed so that nothing reads them as current.
-    fn retireLegacy(s: *SqliteStore) !void {
-        var buf: [128]u8 = undefined;
-        for (LEGACY) |t| {
-            if (!try s.hasTable(t)) continue;
-            const legacy = try std.fmt.bufPrint(&buf, "legacy_{s}", .{t});
-            if (try s.hasTable(legacy)) {
-                // Already retired once; a TS opener (sqlite.ts) recreated the table empty
-                // on a later open. Drop the empty duplicate; a filled one is a real conflict.
-                var qb: [128]u8 = undefined;
-                const cnt = try s.db.prepare(try std.fmt.bufPrint(&qb, "SELECT COUNT(*) FROM \"{s}\"", .{t}));
-                _ = try cnt.step();
-                const n = cnt.int(0);
-                cnt.done();
-                if (n != 0) {
-                    std.log.err("store: both {s} and {s} hold rows; refusing to retire", .{ t, legacy });
-                    return error.LegacyConflict;
-                }
-                var qd: [128]u8 = undefined;
-                try s.db.exec(try std.fmt.bufPrint(&qd, "DROP TABLE \"{s}\"", .{t}));
-                continue;
-            }
-            var qr: [160]u8 = undefined;
-            const q = try std.fmt.bufPrint(&qr, "ALTER TABLE \"{s}\" RENAME TO \"legacy_{s}\"", .{ t, t });
-            try s.db.exec(q);
-        }
     }
 };

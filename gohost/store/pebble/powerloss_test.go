@@ -134,7 +134,10 @@ func powerLoss(t *testing.T, pct int) {
 				t.Fatal(err)
 			}
 			floor, has := c.floor[name]
-			at := v.At()
+			at, err := storetest.At(v)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if at == nil {
 				if has {
 					t.Fatalf("clone %d %s: no state, but save %v had returned", ci, name, floor)

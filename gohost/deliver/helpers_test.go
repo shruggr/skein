@@ -563,7 +563,7 @@ func (v *env) register(h, path string, tx *transaction.Transaction) []chain.Emit
 	if len(regs) != 1 || regs[0].Err != nil {
 		v.t.Fatalf("registrations %+v", regs)
 	}
-	if c := committedOf(regs[0].Committed); c == nil && !regs[0].Committed.Appended.Defined() {
+	if c := committedOf(regs[0].Committed); c == nil {
 		m, _ := dagcbor.Map(regs[0].Committed.Reply.OK)
 		v.t.Fatalf("not committed: %v %q", m, regs[0].Committed.Reply.Error)
 	}

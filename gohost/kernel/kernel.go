@@ -225,26 +225,16 @@ func (k *Kernel) frame(r int32, err error) (Reply, error) {
 
 // ------------------------------------------------------------------ opening
 
-// Open: a WRITER over s at its `state` pointer (skein_open). Refused (*Refusal) while anything is
+// Open: a WRITER over s at its `log` pointer (skein_open). Refused (*Refusal) while anything is
 // open ("already open") or for a store the kernel cannot open; then nothing is open.
 func (k *Kernel) Open(s store.Store, p Peers) error {
 	return k.open(p, func() (int32, error) { return k.x("skein_open", 1) }, s)
 }
 
-// OpenView: a VIEW of v at v.At() (skein_open_view): reads, CHECK, `call`; ops that write answer
-// "a view writes nothing".
+// OpenView: a VIEW of v (skein_open_view): its keys and pointers at v's snapshot; reads, CHECK,
+// `call`; ops that write answer "a view writes nothing". The caller closes v after this kernel.
 func (k *Kernel) OpenView(v store.View, p Peers) error {
-	return k.open(p, func() (int32, error) {
-		cp, cn, err := k.push(v.At())
-		if err != nil {
-			return 0, err
-		}
-		r, err := k.x("skein_open_view", 1, cp, cn)
-		if err == nil {
-			err = k.free(cp, cn)
-		}
-		return r, err
-	}, v)
+	return k.open(p, func() (int32, error) { return k.x("skein_open_view", 1) }, v)
 }
 
 // OpenChain: this kernel as the host's chain holder over s (skein_open_chain), network main | test |
@@ -323,7 +313,7 @@ func (k *Kernel) Start() (Reply, error) { return k.frame(k.x("skein_start")) }
 // Drain: skein_drain.
 func (k *Kernel) Drain() (Reply, error) { return k.frame(k.x("skein_drain")) }
 
-// State: skein_state — {state, log, cursor}.
+// State: skein_state — {log, cursor}.
 func (k *Kernel) State() (Reply, error) { return k.frame(k.x("skein_state")) }
 
 // Op: skein_call with the frame {op, v}; v any dagcbor value (nil is null).

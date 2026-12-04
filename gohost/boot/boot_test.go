@@ -144,7 +144,7 @@ func TestRefusals(t *testing.T) {
 				t.Errorf("%s: a record", h)
 			}
 			if hasState(t, s, h) {
-				t.Errorf("%s: a state pointer", h)
+				t.Errorf("%s: a log pointer", h)
 			}
 			if n := s.count(s.puts, h); n != 0 {
 				t.Errorf("%s: %d puts", h, n)
@@ -295,10 +295,11 @@ func TestLeftover(t *testing.T) {
 	})
 }
 
-// A boot whose save fails: the kernel's text as given; the set is cleared; no record.
+// A boot whose write fails (format 14: a boot is one write): the kernel's text as given; the set is
+// cleared; no record.
 func TestFailedBoot(t *testing.T) {
 	eachStore(t, func(t *testing.T, base store.Engine) {
-		for _, n := range []int{1, 2} {
+		for _, n := range []int{1} {
 			s := newSpy(base)
 			h := "f" + string(rune('0'+n))
 			s.failCommit[h] = n
@@ -309,7 +310,7 @@ func TestFailedBoot(t *testing.T) {
 				t.Errorf("save %d: %q", n, txt)
 			}
 			if hasState(t, s, h) {
-				t.Errorf("save %d: the set kept a state pointer", n)
+				t.Errorf("save %d: the set kept a log pointer", n)
 			}
 			if _, ok, _ := s.Record(store.InstanceKey(h)); ok {
 				t.Errorf("save %d: a record", n)

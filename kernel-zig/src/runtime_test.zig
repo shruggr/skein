@@ -6,6 +6,7 @@ const cbor = @import("cbor");
 const cidm = @import("cid");
 const secp = @import("secp");
 const index = @import("index.zig");
+const test_keys = @import("test_keys.zig");
 const runner = @import("runner.zig");
 const scheduler = @import("scheduler.zig");
 const doorm = @import("door.zig");
@@ -25,17 +26,25 @@ const testing = std.testing;
 const Mem = struct {
     gpa: std.mem.Allocator,
     blocks: std.StringHashMap([]u8),
-    ptr: ?[]u8 = null,
-    /// WP-K2, test only: every value the pointer moved to, in order (gpa-owned).
+    keys: test_keys.Keys,
+    /// The pointers by name: `log` (the log's tip), the signer's answers (index.zig).
+    ptrs: std.StringHashMap([]u8),
+    /// WP-K2, test only: every value `log` moved to, in order (gpa-owned).
     moved: std.ArrayListUnmanaged([]u8) = .empty,
-    /// WP-K2, test only: the move with this index in `moved` (counting from 0) is refused with `refuse_with`.
+    /// WP-K2, test only: the move of `log` with this index in `moved` (counting from 0) is refused with `refuse_with`.
     refuse_at: ?usize = null,
     refuse_with: anyerror = error.PointerMoved,
     /// WP-K9, test only: every block read (get), counted.
     gets: usize = 0,
+    /// WP-K9, test only: every key row read (a keyGet's one, a keyRange's rows), counted.
+    rows: usize = 0,
 
     fn init(gpa: std.mem.Allocator) Mem {
-        return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa) };
+        return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa), .keys = test_keys.Keys.init(gpa), .ptrs = std.StringHashMap([]u8).init(gpa) };
+    }
+    /// The `log` pointer, or null.
+    fn ptr(m: *const Mem) ?[]u8 {
+        return m.ptrs.get(index.POINTER);
     }
     fn deinit(m: *Mem) void {
         var it = m.blocks.iterator();
@@ -44,7 +53,13 @@ const Mem = struct {
             m.gpa.free(e.value_ptr.*);
         }
         m.blocks.deinit();
-        if (m.ptr) |p| m.gpa.free(p);
+        m.keys.deinit();
+        var pi = m.ptrs.iterator();
+        while (pi.next()) |e| {
+            m.gpa.free(e.key_ptr.*);
+            m.gpa.free(e.value_ptr.*);
+        }
+        m.ptrs.deinit();
         for (m.moved.items) |x| m.gpa.free(x);
         m.moved.deinit(m.gpa);
     }
@@ -64,30 +79,155 @@ const Mem = struct {
         if (m.blocks.contains(cid)) return;
         try m.blocks.put(try m.gpa.dupe(u8, cid), try m.gpa.dupe(u8, bytes));
     }
-    fn nop(_: *anyopaque) anyerror!void {}
-    fn nop2(_: *anyopaque) void {}
-    fn pointer(ctx: *anyopaque, a: std.mem.Allocator, _: []const u8) anyerror!?[]u8 {
-        const p = self(ctx).ptr orelse return null;
+    fn begin(ctx: *anyopaque) anyerror!void {
+        self(ctx).keys.begin();
+    }
+    fn commit(ctx: *anyopaque) anyerror!void {
+        try self(ctx).keys.commit();
+    }
+    fn rollback(ctx: *anyopaque) void {
+        self(ctx).keys.rollback();
+    }
+    fn keyGet(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
+        self(ctx).rows += 1;
+        return self(ctx).keys.get(a, key);
+    }
+    fn keyRange(ctx: *anyopaque, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) anyerror![]index.KV {
+        const r = try self(ctx).keys.range(a, lo, hi, limit, reverse);
+        self(ctx).rows += r.len;
+        return r;
+    }
+    fn keyPut(ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
+        return self(ctx).keys.put(key, value);
+    }
+    fn keyDel(ctx: *anyopaque, key: []const u8) anyerror!void {
+        return self(ctx).keys.del(key);
+    }
+    fn keyClear(ctx: *anyopaque) anyerror!void {
+        return self(ctx).keys.clear();
+    }
+    fn pointer(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
+        const p = self(ctx).ptrs.get(name) orelse return null;
         return try a.dupe(u8, p);
     }
-    /// No batches here: the compare is made at the move (WP-K2).
-    fn setPointer(ctx: *anyopaque, _: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void {
+    /// No batches here: the compare is made at the move (WP-K2). A move of `log` is the write's
+    /// last step (index.zig commit): a refusal there is the write refused (its keys roll back).
+    fn setPointer(ctx: *anyopaque, name: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void {
         const m = self(ctx);
-        const same = if (m.ptr == null or expected == null) m.ptr == null and expected == null else std.mem.eql(u8, m.ptr.?, expected.?);
+        const now = m.ptrs.get(name);
+        const same = if (now == null or expected == null) now == null and expected == null else std.mem.eql(u8, now.?, expected.?);
         if (!same) return error.PointerMoved;
-        if (m.refuse_at) |k| if (k == m.moved.items.len) {
-            m.refuse_at = null;
-            return m.refuse_with;
-        };
-        try m.moved.append(m.gpa, try m.gpa.dupe(u8, cid));
-        if (m.ptr) |p| m.gpa.free(p);
-        m.ptr = try m.gpa.dupe(u8, cid);
+        const is_log = std.mem.eql(u8, name, index.POINTER);
+        if (is_log) {
+            if (m.refuse_at) |k| if (k == m.moved.items.len) {
+                m.refuse_at = null;
+                return m.refuse_with;
+            };
+            try m.moved.append(m.gpa, try m.gpa.dupe(u8, cid));
+        }
+        if (m.ptrs.fetchRemove(name)) |old| {
+            m.gpa.free(old.key);
+            m.gpa.free(old.value);
+        }
+        try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = nop, .commit = nop, .rollback = nop2, .pointer = pointer, .setPointer = setPointer };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear };
     fn backend(m: *Mem) index.Backend {
         return .{ .ctx = m, .vt = &vt };
     }
 };
+
+/// A view's store over a Mem (plan-facts-index R-b, as the engines' views and the Go host's mem
+/// store): the committed keys and pointers as they stood when it was made; the blocks the Mem's
+/// (blocks never change). Read only.
+const Snap = struct {
+    inner: *Mem,
+    keys: test_keys.Keys,
+    ptrs: std.StringHashMap([]u8),
+
+    fn make(m: *Mem) !*Snap {
+        const gpa = m.gpa;
+        const v = try gpa.create(Snap);
+        v.* = .{ .inner = m, .keys = test_keys.Keys.init(gpa), .ptrs = std.StringHashMap([]u8).init(gpa) };
+        var it = m.keys.committed.iterator();
+        while (it.next()) |e| try v.keys.committed.put(try gpa.dupe(u8, e.key_ptr.*), try gpa.dupe(u8, e.value_ptr.*));
+        var pi = m.ptrs.iterator();
+        while (pi.next()) |e| try v.ptrs.put(try gpa.dupe(u8, e.key_ptr.*), try gpa.dupe(u8, e.value_ptr.*));
+        return v;
+    }
+    fn deinit(v: *Snap) void {
+        const gpa = v.inner.gpa;
+        v.keys.deinit();
+        var pi = v.ptrs.iterator();
+        while (pi.next()) |e| {
+            gpa.free(e.key_ptr.*);
+            gpa.free(e.value_ptr.*);
+        }
+        v.ptrs.deinit();
+        gpa.destroy(v);
+    }
+    fn self(ctx: *anyopaque) *Snap {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn get(ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8 {
+        return Mem.get(self(ctx).inner, a, cid);
+    }
+    fn has(ctx: *anyopaque, cid: []const u8) anyerror!bool {
+        return Mem.has(self(ctx).inner, cid);
+    }
+    fn put(_: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
+        return error.ReadOnly;
+    }
+    fn begin(_: *anyopaque) anyerror!void {
+        return error.ReadOnly;
+    }
+    fn rollback(_: *anyopaque) void {}
+    fn keyGet(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
+        return self(ctx).keys.get(a, key);
+    }
+    fn keyRange(ctx: *anyopaque, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) anyerror![]index.KV {
+        return self(ctx).keys.range(a, lo, hi, limit, reverse);
+    }
+    fn keyPut(_: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
+        return error.ReadOnly;
+    }
+    fn keyDel(_: *anyopaque, _: []const u8) anyerror!void {
+        return error.ReadOnly;
+    }
+    fn pointer(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
+        const p = self(ctx).ptrs.get(name) orelse return null;
+        return try a.dupe(u8, p);
+    }
+    fn setPointer(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
+        return error.ReadOnly;
+    }
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = begin, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = begin };
+    fn backend(v: *Snap) index.Backend {
+        return .{ .ctx = v, .vt = &vt };
+    }
+};
+
+/// Every committed key and value of a backend, in key order, as text (two indexes compared key for key).
+fn keyDump(a: std.mem.Allocator, b: index.Backend) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (try b.vt.keyRange(b.ctx, a, "", null, 0, false)) |kv| try out.print(a, "{x} = {x}\n", .{ kv.key, kv.value });
+    return out.items;
+}
+
+/// Every pointer of a Mem, by name, as text (`log` and the signer's answers).
+fn ptrDump(a: std.mem.Allocator, m: *const Mem) ![]u8 {
+    var names = std.array_list.Managed([]const u8).init(a);
+    var it = m.ptrs.iterator();
+    while (it.next()) |e| try names.append(e.key_ptr.*);
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    var out: std.ArrayList(u8) = .empty;
+    for (names.items) |n| try out.print(a, "{s} = {x}\n", .{ n, m.ptrs.get(n).? });
+    return out.items;
+}
 
 // ---------------------------------------------------------------- keys and signatures
 
@@ -350,6 +490,62 @@ const World = struct {
 
     fn store(w: *World) @import("store.zig").Store {
         return w.ix.store();
+    }
+
+    /// The log replayed into `into` (an empty Mem), as `skein-kernel replay` does (copylog.zig): the
+    /// modules first, then entry by entry, each processed in its own write; no wallet, the signer's
+    /// answers from this store.
+    fn replayInto(w: *World, into: *Mem) !void {
+        return w.replayOnto(into.backend());
+    }
+
+    /// The same, onto any backend (an engine's store).
+    fn replayOnto(w: *World, b: index.Backend) !void {
+        const ix2 = try index.Index.init(testing.allocator, b, false);
+        defer ix2.deinit();
+        const rt2 = try scheduler.Runtime.init(testing.allocator, ix2.store(), w.run, .{ .ctx = w });
+        defer rt2.deinit();
+        rt2.witness = try scheduler.Witness.from(testing.allocator, w.store());
+        defer rt2.witness.?.deinit();
+        try rt2.start();
+        var it = w.mem.blocks.iterator();
+        while (it.next()) |e| if (cidm.codecOf(e.key_ptr.*) == cidm.RAW) try ix2.store().putBlock(e.key_ptr.*, e.value_ptr.*);
+        try copylog.copyLog(w.a(), w.store(), ix2.store(), .{ .ctx = rt2, .f = copylog.kickEach });
+        if (rt2.failed) |err| return err;
+    }
+
+    /// R-c4: this store's index rebuilt in place (session.zig rebuild's steps): the keys cleared in
+    /// one write, then the log's entries one write each, with no wallet. The world's own runtime is
+    /// replaced (its state was the index's). The signer is never asked.
+    fn rebuild(w: *World) !void {
+        const calls = w.wallet.calls;
+        try w.ix.rebuildStart();
+        const rt2 = try scheduler.Runtime.init(w.gpa, w.store(), w.run, w.rt.peers);
+        w.rt.deinit();
+        w.rt = rt2;
+        rt2.started = true;
+        rt2.catchUp();
+        if (rt2.failed) |err| return err;
+        try testing.expectEqual(calls, w.wallet.calls);
+        try testing.expectEqual(@as(usize, 0), w.ix.behind());
+    }
+
+    /// The store as built entry by entry equals the same log replayed into a fresh store and the
+    /// same store rebuilt in place: the same keys, the same pointers (`log`, the signer's answers).
+    fn expectReplayAndRebuildSame(w: *World) !void {
+        const al = w.a();
+        const keys = try keyDump(al, w.mem.backend());
+        const ptrs = try ptrDump(al, &w.mem);
+        const calls = w.wallet.calls;
+        var mem2 = Mem.init(testing.allocator);
+        defer mem2.deinit();
+        try w.replayInto(&mem2);
+        try testing.expectEqual(calls, w.wallet.calls); // the signer was not asked
+        try testing.expectEqualStrings(keys, try keyDump(al, mem2.backend()));
+        try testing.expectEqualStrings(ptrs, try ptrDump(al, &mem2));
+        try w.rebuild();
+        try testing.expectEqualStrings(keys, try keyDump(al, w.mem.backend()));
+        try testing.expectEqualStrings(ptrs, try ptrDump(al, &w.mem));
     }
 
     fn tip(w: *World) ![]u8 {
@@ -839,7 +1035,7 @@ test "skein next: an identical signed request is refused (the unique map), at CH
     _ = try w.arrive(try plain(a, "/proven", "same"));
 }
 
-test "skein next: a replay of the log reproduces the same state without a signer" {
+test "skein next: a replay of the log, and a rebuild of the index in place (R-c4), reproduce the same keys and pointers without a signer" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
@@ -850,30 +1046,74 @@ test "skein next: a replay of the log reproduces the same state without a signer
     _ = try w.arrive(try plain(a, "/spend", "s"));
     _ = try w.arriveAt(try plain(a, "/@t/proven", "based"), 3);
     _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "r2"));
-    try w.store().commit();
-    const want = try w.ix.stateCid(a);
+    try w.expectReplayAndRebuildSame();
+}
+
+/// R-c4 on an engine's store: its index rebuilt in place (session.zig rebuild's steps, no wallet).
+fn rebuildOn(w: *World, b: index.Backend) !void {
+    const ix = try index.Index.init(testing.allocator, b, false);
+    defer ix.deinit();
+    try testing.expect(try ix.load());
+    try ix.rebuildStart();
+    const rt = try scheduler.Runtime.init(testing.allocator, ix.store(), w.run, .{ .ctx = w });
+    defer rt.deinit();
+    rt.started = true;
+    rt.catchUp();
+    if (rt.failed) |err| return err;
+    try testing.expectEqual(@as(usize, 0), ix.behind());
+}
+
+test "R-c4 (every engine): the log replayed into SQLite and into RocksDB holds the keys of the store built entry by entry; each rebuilt in place holds them again; a rebuild cut off after its clear is finished by the next writer's first kick" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", "GOOD"));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", "e1"));
+    _ = try w.arrive(try plain(a, "/stored", "raw"));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "e2"));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "e3"));
+    const want = try keyDump(a, w.mem.backend());
     const calls = w.wallet.calls;
-    // A fresh store: the modules (raw blocks) first, then the log copied; a runtime with no wallet.
-    var mem2 = Mem.init(testing.allocator);
-    defer mem2.deinit();
-    const ix2 = try index.Index.init(testing.allocator, mem2.backend(), false);
-    defer ix2.deinit();
-    var it = w.mem.blocks.iterator();
-    while (it.next()) |e| if (cidm.codecOf(e.key_ptr.*) == cidm.RAW) try ix2.store().putBlock(e.key_ptr.*, e.value_ptr.*);
-    try copylog.copyLog(a, w.store(), ix2.store());
-    const rt2 = try scheduler.Runtime.init(testing.allocator, ix2.store(), w.run, .{ .ctx = w });
-    defer rt2.deinit();
-    rt2.witness = try scheduler.Witness.from(testing.allocator, w.store());
-    defer {
-        rt2.witness.?.map.deinit();
-        rt2.witness.?.arena.deinit();
-        testing.allocator.destroy(rt2.witness.?);
+    const base = if (std.c.getenv("TMPDIR")) |x| std.mem.span(x) else "/tmp";
+    const dir = try std.fmt.allocPrint(a, "{s}/skein-rebuild-engines-{d}", .{ base, std.c.getpid() });
+    std.Io.Dir.cwd().deleteTree(testing.io, dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(testing.io, dir);
+    defer std.Io.Dir.cwd().deleteTree(testing.io, dir) catch {};
+    const SqliteStore = @import("sqlite_store.zig").SqliteStore;
+    const rocks = @import("rocksdb_store.zig");
+    {
+        const st = try SqliteStore.open(testing.allocator, testing.io, try std.fmt.allocPrint(a, "{s}/s.db", .{dir}));
+        defer st.close();
+        try w.replayOnto(st.backend());
+        try testing.expectEqualStrings(want, try keyDump(a, st.backend()));
+        try rebuildOn(w, st.backend());
+        try testing.expectEqualStrings(want, try keyDump(a, st.backend()));
     }
-    try rt2.start();
-    rt2.kick();
-    try ix2.store().commit();
-    try testing.expectEqualSlices(u8, want, try ix2.stateCid(a));
-    try testing.expectEqual(calls, w.wallet.calls); // the signer was not asked
+    {
+        const st = try rocks.RocksStore.open(testing.allocator, testing.io, try std.fmt.allocPrint(a, "{s}/rocks", .{dir}), "t");
+        defer st.close();
+        try w.replayOnto(st.backend());
+        try testing.expectEqualStrings(want, try keyDump(a, st.backend()));
+        try rebuildOn(w, st.backend());
+        try testing.expectEqualStrings(want, try keyDump(a, st.backend()));
+        // Cut off after the clear: the keys hold the format alone; a writer's open finds the whole log
+        // behind, and its first kick takes it, one write per entry.
+        {
+            const ix = try index.Index.init(testing.allocator, st.backend(), false);
+            defer ix.deinit();
+            _ = try ix.load();
+            try ix.rebuildStart();
+        }
+        try testing.expect(!std.mem.eql(u8, want, try keyDump(a, st.backend())));
+        var k = Kern{ .run = w.run };
+        try testing.expect((try k.openWriter(st.backend(), .{ .ctx = w })) == null);
+        try testing.expect(k.ix.?.behind() > 0);
+        k.rt().kick();
+        try testing.expect(k.rt().failed == null);
+        k.close();
+        try testing.expectEqualStrings(want, try keyDump(a, st.backend()));
+    }
+    try testing.expectEqual(calls, w.wallet.calls); // the signer was never asked
 }
 
 // ---------------------------------------------------------------- kernel operations, claim
@@ -1223,45 +1463,41 @@ test "skein next (K3): the chain app's recheck at COMMIT refuses — exactly its
     try testing.expectEqualSlices(u8, state, (try w.head("chain/state")).?);
 }
 
-test "skein next (K3): a record that does not finish stops the instance at that entry — the arrival answered 500 ERR_CHAIN_STAGE, the handler not run, the cursor kept; a later COMMIT refused 503 ERR_HALTED with nothing appended; a second runtime stops at the same entry without stepping the record again" {
+test "skein next (K3, ruling 2): a record that does not finish fails the COMMIT — nothing of it written (no entry, no record step, no handler); the kernel writes nothing more; a fresh writer goes on and commits what follows" {
     const w = try stageWorld();
     defer w.deinit();
     const a = w.a();
-    const c = try w.arrive(try plain(a, "/door1", "FAIL-one"));
-    try testing.expectEqual(@as(i128, 500), c.answer.?.status);
-    const body = try bodyOf(a, c.answer);
-    try testing.expectEqualStrings("ERR_CHAIN_STAGE", Value.str(body.get("code")).?);
-    try testing.expect(std.mem.indexOf(u8, Value.str(body.get("error")).?, "chain stage") != null);
-    const e = (try w.store().get(a, c.entry)).?;
-    const n = Value.intOf(e.get("n")).?;
-    try testing.expectEqualSlices(u8, c.entry, try w.tip()); // the entry is written
-    try testing.expectEqual(@as(i64, @intCast(n)), w.rt.cursor); // and not passed
-    try testing.expectEqual(@as(i64, @intCast(n)), try w.store().cursorGet());
-    try testing.expect(w.rt.halted != null);
-    try testing.expectEqual(@as(usize, 0), (try threadsOf(w, try appProg(w, "caller"), c.entry)).len); // no handler
+    const tip = try a.dupe(u8, try w.tip());
+    const keys = try keyDump(a, w.mem.backend());
+    const c = try w.check(try plain(a, "/door1", "FAIL-one"));
+    try testing.expect(c == .ready);
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .failed);
+    try testing.expectEqual(error.ChainStage, o.failed.err);
+    try testing.expectEqualStrings(scheduler.FAILED_NOT_APPENDED, Value.str((try scheduler.failedValue(a)).get("code")).?);
+    // Nothing written: the log, the keys, the pointer as before; no record step, no handler.
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
+    try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
     try testing.expect((try w.head("chain/state")) == null);
-    const stage = try threadsOf(w, try appProg(w, "chain"), c.entry);
-    try testing.expectEqual(@as(usize, 1), stage.len);
-    try testing.expectEqual(@as(usize, 1), (try w.store().chainUpdates(a, stage[0])).?.len);
-    // While stopped: CHECK as ever (it writes nothing); COMMIT appends nothing.
+    try testing.expectEqual(error.ChainStage, w.rt.failed.?);
+    // This kernel writes nothing more: a later COMMIT answers the failure.
     const later = try w.check(try plain(a, "/door2", try beefsBody(a, &.{"BEEF-later"})));
-    try testing.expect(later == .ready);
-    const o = try w.commit(later.ready);
-    try testing.expect(o == .refused);
-    try testing.expectEqual(@as(i128, 503), o.refused.status);
-    try testing.expectEqualStrings("ERR_HALTED", o.refused.code.?);
-    try testing.expect(std.mem.indexOf(u8, o.refused.reason, "stopped at entry") != null);
-    try testing.expectEqualSlices(u8, c.entry, try w.tip());
-    // A second runtime over the same store: stops at the same entry, the record step not run again.
-    try w.store().commit();
-    const rt2 = try scheduler.Runtime.init(testing.allocator, w.store(), w.run, .{ .ctx = w, .say = World.say });
-    defer rt2.deinit();
-    try rt2.start();
-    rt2.kick();
-    try testing.expect(rt2.halted != null);
-    try testing.expectEqual(@as(i64, @intCast(n)), rt2.cursor);
-    try testing.expectEqual(@as(usize, 1), (try w.store().chainUpdates(a, stage[0])).?.len);
-    try testing.expectEqual(@as(usize, 0), (try threadsOf(w, try appProg(w, "caller"), c.entry)).len);
+    try testing.expect((try w.commit(later.ready)) == .failed);
+    try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
+    // A fresh writer (the host's retry): the failing record fails again, nothing written; a good one commits.
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    const again = try k.rt().commit(a, (try k.rt().check(a, try w.arrival(try plain(a, "/door1", "FAIL-one"), 0))).ready);
+    try testing.expect(again == .failed);
+    try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
+    k.close();
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    const good = try k.rt().commit(a, (try k.rt().check(a, try w.arrival(try plain(a, "/door2", try beefsBody(a, &.{"BEEF-later"})), 0))).ready);
+    try testing.expect(good == .committed);
+    try testing.expectEqualSlices(u8, good.committed.entry, w.mem.ptr().?);
+    try testing.expectEqualSlices(u8, tip, Value.cidOf((try k.store().get(a, good.committed.entry)).?.get("prev")).?);
 }
 
 test "skein next (K3): a failing handler after a good record — the entry stays, the chain state moved, the cursor moves (as any failing handler)" {
@@ -1274,7 +1510,7 @@ test "skein next (K3): a failing handler after a good record — the entry stays
     try testing.expectEqualSlices(u8, c.entry, try w.tip());
     const p = Value.cidOf((try doorOf(w, c.entry)).get("chain").?.array[0].get("beef")).?;
     try testing.expect(hasCid(try recordedPointers(w), p));
-    try testing.expect(w.rt.halted == null);
+    try testing.expect(w.rt.failed == null);
     try testing.expectEqual(Value.intOf((try w.store().get(a, c.entry)).?.get("n")).? + 1, w.rt.cursor);
     _ = try w.arrive(try plain(a, "/door1", "BEEF-after")); // the instance goes on
 }
@@ -1303,7 +1539,7 @@ test "skein next (K3): an event row whose check validates — captured as a requ
     try testing.expectEqual(@as(usize, 1), (try threadsOf(w, try appProg(w, "caller"), o.committed.entry)).len);
 }
 
-test "skein next (K3): a replay of a log with chain-stage entries — the record applied again from door.chain — reproduces the same state" {
+test "skein next (K3): a replay of a log with chain-stage entries — the record applied again from door.chain — and a rebuild in place reproduce the same keys" {
     const w = try stageWorld();
     defer w.deinit();
     const a = w.a();
@@ -1312,27 +1548,7 @@ test "skein next (K3): a replay of a log with chain-stage entries — the record
     _ = try w.arrive(try plain(a, "/fakeptr", "x"));
     _ = try w.arrive(try plain(a, "/door2fail", try beefsBody(a, &.{"BEEF-r4"})));
     _ = try w.arriveAt(try plain(a, "/@t/door1", "BEEF-r5"), 3);
-    try w.store().commit();
-    const want = try w.ix.stateCid(a);
-    var mem2 = Mem.init(testing.allocator);
-    defer mem2.deinit();
-    const ix2 = try index.Index.init(testing.allocator, mem2.backend(), false);
-    defer ix2.deinit();
-    var it = w.mem.blocks.iterator();
-    while (it.next()) |e| if (cidm.codecOf(e.key_ptr.*) == cidm.RAW) try ix2.store().putBlock(e.key_ptr.*, e.value_ptr.*);
-    try copylog.copyLog(a, w.store(), ix2.store());
-    const rt2 = try scheduler.Runtime.init(testing.allocator, ix2.store(), w.run, .{ .ctx = w });
-    defer rt2.deinit();
-    rt2.witness = try scheduler.Witness.from(testing.allocator, w.store());
-    defer {
-        rt2.witness.?.map.deinit();
-        rt2.witness.?.arena.deinit();
-        testing.allocator.destroy(rt2.witness.?);
-    }
-    try rt2.start();
-    rt2.kick();
-    try ix2.store().commit();
-    try testing.expectEqualSlices(u8, want, try ix2.stateCid(a));
+    try w.expectReplayAndRebuildSame();
 }
 
 // ---------------------------------------------------------------- WP-K1: a kernel opened, closed, opened again
@@ -1343,6 +1559,8 @@ const Kern = struct {
     run: *runner.Runner,
     ix: ?*index.Index = null,
     s: ?*session.Session = null,
+    /// A view's snapshot (freed at close).
+    snap: ?*Snap = null,
 
     /// A fresh kernel: its own runner, an empty module cache.
     fn fresh() !Kern {
@@ -1367,15 +1585,23 @@ const Kern = struct {
         return k.begin(ix, peers, .writer);
     }
 
-    /// A view at state record `at`.
-    fn openView(k: *Kern, b: index.Backend, at: []const u8, peers: scheduler.Peers) !?[]const u8 {
+    /// A view of `m` as committed now (its snapshot: the writer may move on).
+    fn openView(k: *Kern, m: *Mem, peers: scheduler.Peers) !?[]const u8 {
         try testing.expect(k.s == null);
-        const ix = try index.Index.init(testing.allocator, b, true);
-        ix.loadAt(at) catch |err| {
+        const v = try Snap.make(m);
+        const ix = try index.Index.init(testing.allocator, v.backend(), true);
+        _ = ix.load() catch |err| {
             ix.deinit();
+            v.deinit();
             return err;
         };
-        return k.begin(ix, peers, .view);
+        k.snap = v;
+        const why = try k.begin(ix, peers, .view);
+        if (why != null) {
+            v.deinit();
+            k.snap = null;
+        }
+        return why;
     }
 
     fn begin(k: *Kern, ix: *index.Index, peers: scheduler.Peers, kind: session.Kind) !?[]const u8 {
@@ -1396,8 +1622,10 @@ const Kern = struct {
     fn close(k: *Kern) void {
         if (k.s) |s| s.close();
         if (k.ix) |ix| ix.deinit();
+        if (k.snap) |v| v.deinit();
         k.s = null;
         k.ix = null;
+        k.snap = null;
     }
 
     fn rt(k: *Kern) *scheduler.Runtime {
@@ -1488,17 +1716,21 @@ test "WP-K1: one kernel opened on X, closed, opened on Y, closed, opened on Z �
     try testing.expect(std.mem.indexOf(u8, Value.str(zr.get("reason")).?, "module not in store") != null);
 }
 
-test "WP-K1: a view at P while the writer commits P' — the view checks against P's routes, grants and unique map; a call's input.state is P; the view refuses every op that writes" {
+test "WP-K1: a view made at P while the writer commits past it — the view checks against P's routes, grants and unique map (its snapshot); the view refuses every op that writes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const ra = arena.allocator();
     const x = try World.initWith(testing.allocator, try startRows(ra), true, &.{"probe"});
     defer x.deinit();
     const a = x.a();
-    const p = try a.dupe(u8, x.mem.ptr.?);
+    const p = try a.dupe(u8, x.mem.ptr().?);
     var k = Kern{ .run = x.run };
-    try testing.expect((try k.openView(x.mem.backend(), p, Kern.viewPeers(x))) == null);
+    try testing.expect((try k.openView(&x.mem, Kern.viewPeers(x))) == null);
     defer k.close();
+    // A second view at P, in another kernel.
+    var f = try Kern.fresh();
+    try testing.expect((try f.openView(&x.mem, Kern.viewPeers(x))) == null);
+    defer f.close();
 
     // The writer moves on: a row added, next.admin granted to the stranger, a signed request admitted.
     var add = cbor.MapBuilder.init(a);
@@ -1512,7 +1744,7 @@ test "WP-K1: a view at P while the writer commits P' — the view checks against
     _ = try x.arrive(try signedBy(a, kk().root, "/kernel/grant", try cbor.encode(a, gr.value()), "v2"));
     const once = try signedBy(a, kk().stranger, "/user", "hi", "v3");
     _ = try x.arrive(once);
-    const p2 = x.mem.ptr.?;
+    const p2 = x.mem.ptr().?;
     try testing.expect(!std.mem.eql(u8, p, p2));
 
     const v = k.rt();
@@ -1529,137 +1761,100 @@ test "WP-K1: a view at P while the writer commits P' — the view checks against
     const again = try arrivalAt(a, once, 12);
     try testing.expectEqual(@as(i128, 409), (try x.rt.check(a, again)).refused.status);
     try testing.expect((try v.check(a, again)) == .ready);
-    // The view's routes are P's: equal to a fresh view's at P, and without /added.
-    var f = try Kern.fresh();
-    try testing.expect((try f.openView(x.mem.backend(), p, Kern.viewPeers(x))) == null);
-    defer f.close();
+    // The view's routes are P's: equal to the other view's at P, and without /added.
     const rows_v = (try dispatch.current(a, k.store())).?;
     try testing.expectEqualSlices(u8, try cbor.encode(a, try dispatch.valueOf(a, (try dispatch.current(a, f.store())).?)), try cbor.encode(a, try dispatch.valueOf(a, rows_v)));
     try testing.expect(dispatch.forPath(rows_v, "/added") == null);
-    // A call on the view is told the state it reads: P, not the pointer's P'.
+    // A call on the view runs at P; its input names no state (format 14: there is no state record).
     const res = try v.call(a, try appProg(x, "probe"), "input", "", null, 1_800_000_000_000);
     try testing.expect(res.ok);
-    try testing.expectEqualSlices(u8, p, Value.cidOf((try cbor.decode(a, res.result)).get("state")).?);
-    try testing.expectEqualSlices(u8, p, (try k.store().state(a)).?);
-    try testing.expectEqualSlices(u8, p, try k.ix.?.stateCid(a));
-    try testing.expectEqualSlices(u8, p2, (try x.store().state(a)).?);
+    try testing.expect((try cbor.decode(a, res.result)).get("state") == null);
+    try testing.expectEqualSlices(u8, p, (try k.store().logTip(a)).?);
+    try testing.expectEqualSlices(u8, p, k.ix.?.logPointer().?);
+    try testing.expectEqualSlices(u8, p2, (try x.store().logTip(a)).?);
     // The gate: a view refuses exactly the ops that write; a writer refuses none.
-    for ([_][]const u8{ "commit", "start", "drain", "append", "put", "putblock", "restore" }) |op|
+    for ([_][]const u8{ "commit", "start", "drain", "append", "put", "putblock", "rebuild" }) |op|
         try testing.expectEqualStrings(session.VIEW_WRITES_NOTHING, k.s.?.refusal(op).?);
     for ([_][]const u8{ "check", "call", "tip", "get", "has", "head", "genesis", "routes", "state", "idle" }) |op|
         try testing.expect(k.s.?.refusal(op) == null);
     var w2 = Kern{ .run = x.run };
     try testing.expect((try w2.openWriter(x.mem.backend(), Kern.writerPeers(x))) == null);
     defer w2.close();
-    for ([_][]const u8{ "commit", "start", "drain", "append", "put", "putblock", "restore" }) |op|
+    for ([_][]const u8{ "commit", "start", "drain", "append", "put", "putblock", "rebuild" }) |op|
         try testing.expect(w2.s.?.refusal(op) == null);
 }
 
-test "WP-K1: a writer opened over an appended, unprocessed entry does not process it at the open; the next COMMIT processes it first, in log order, then appends" {
+test "WP-K1 (format 14): an entry never lands without its processing — a COMMIT on a runtime that does not process (not started) leaves its entry unwritten: the write is refused Unprocessed, nothing of it in the store; a writer opened after finds nothing left over" {
     const x = try world(true);
     defer x.deinit();
     const a = x.a();
-    // A COMMIT whose step never ran: a runtime not started appends and returns (kick does nothing).
+    const tip = try a.dupe(u8, x.mem.ptr().?);
+    const keys = try keyDump(a, x.mem.backend());
+    // A runtime not started: its COMMIT appends into the write and kick does nothing (no write made).
     const rt2 = try scheduler.Runtime.init(testing.allocator, x.store(), x.run, .{ .ctx = x, .wallet = World.wallet_, .say = World.say });
     defer rt2.deinit();
     const c1 = try x.check(try signedBy(a, kk().stranger, "/user", "first", "L1"));
-    const o1 = try rt2.commit(a, c1.ready);
-    const left = o1.committed.entry;
-    try x.store().commit();
-    const n1 = Value.intOf((try x.store().get(a, left)).?.get("n")).?;
-    try testing.expectEqual(@as(i64, @intCast(n1)), try x.store().cursorGet());
+    _ = try rt2.commit(a, c1.ready);
+    try testing.expectError(error.Unprocessed, x.store().commit());
+    x.store().rollback();
+    try testing.expectEqualSlices(u8, tip, x.mem.ptr().?);
+    try testing.expectEqualStrings(keys, try keyDump(a, x.mem.backend()));
 
     var k = Kern{ .run = x.run };
     try testing.expect((try k.openWriter(x.mem.backend(), Kern.writerPeers(x))) == null);
     defer k.close();
     try testing.expect(k.rt().started);
-    try testing.expectEqual(@as(i64, @intCast(n1)), k.rt().cursor); // not drained at the open
-    try testing.expectEqual(@as(usize, 0), (try threadsIn(a, k.store(), x.prog, left)).len);
-    // The next COMMIT: the leftover processed first (its thread), then the new entry appended after it.
-    const c2 = try k.rt().check(a, try x.arrival(try signedBy(a, kk().stranger, "/user", "second", "L2"), 0));
+    const n = Value.intOf((try k.store().get(a, tip)).?.get("n")).?;
+    try testing.expectEqual(@as(i64, @intCast(n + 1)), k.rt().cursor);
+    // The same arrival commits now, after the tip.
+    const c2 = try k.rt().check(a, try x.arrival(try signedBy(a, kk().stranger, "/user", "first", "L1"), 0));
     const o2 = try k.rt().commit(a, c2.ready);
     try testing.expect(o2 == .committed);
-    try testing.expectEqual(@as(usize, 1), (try threadsIn(a, k.store(), x.prog, left)).len);
-    const e2 = (try k.store().get(a, o2.committed.entry)).?;
-    try testing.expectEqualSlices(u8, left, Value.cidOf(e2.get("prev")).?);
-    try testing.expectEqual(@as(i64, @intCast(n1 + 2)), k.rt().cursor);
+    try testing.expectEqualSlices(u8, tip, Value.cidOf((try k.store().get(a, o2.committed.entry)).?.get("prev")).?);
+    try testing.expectEqual(@as(i64, @intCast(n + 2)), k.rt().cursor);
     try testing.expectEqualStrings("finished", o2.committed.state);
-}
-
-test "WP-K1 (B9 across opens): a fresh writer over a store stopped at a chain-stage entry — its CHECK as ever; its COMMIT finds the unfinished record again, refuses 503 ERR_HALTED, appends nothing, steps the record no further" {
-    const w = try stageWorld();
-    defer w.deinit();
-    const a = w.a();
-    const c = try w.arrive(try plain(a, "/door1", "FAIL-one"));
-    try testing.expectEqual(@as(i128, 500), c.answer.?.status);
-    try testing.expect(w.rt.halted != null);
-    try w.store().commit();
-    const stage = try threadsOf(w, try appProg(w, "chain"), c.entry);
-    try testing.expectEqual(@as(usize, 1), stage.len);
-
-    var k = Kern{ .run = w.run };
-    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
-    defer k.close();
-    try testing.expect(k.rt().halted == null); // nothing processed at the open
-    const later = try k.rt().check(a, try w.arrival(try plain(a, "/door2", try beefsBody(a, &.{"BEEF-later"})), 0));
-    try testing.expect(later == .ready);
-    const o = try k.rt().commit(a, later.ready);
-    try testing.expect(o == .refused);
-    try testing.expectEqual(@as(i128, 503), o.refused.status);
-    try testing.expectEqualStrings("ERR_HALTED", o.refused.code.?);
-    try testing.expect(k.rt().halted != null);
-    try testing.expectEqualSlices(u8, c.entry, (try k.store().logTip(a)).?);
-    try testing.expectEqual((try k.store().get(a, c.entry)).?.get("n").?.int, k.rt().cursor);
-    try testing.expectEqual(@as(usize, 1), (try k.store().chainUpdates(a, stage[0])).?.len);
-    try testing.expectEqual(@as(usize, 0), (try threadsIn(a, k.store(), try appProg(w, "caller"), c.entry)).len);
 }
 
 test "WP-K1: a close writes nothing — a writer that checked and a view, closed: the pointer and the blocks as they were" {
     const x = try world(true);
     defer x.deinit();
     const a = x.a();
-    const p = try a.dupe(u8, x.mem.ptr.?);
+    const p = try a.dupe(u8, x.mem.ptr().?);
     const blocks = x.mem.blocks.count();
     var k = Kern{ .run = x.run };
     try testing.expect((try k.openWriter(x.mem.backend(), Kern.writerPeers(x))) == null);
     try testing.expect((try k.rt().check(a, try x.arrival(try plain(a, "/stored", "kept?"), 0))) == .ready);
     k.close();
-    try testing.expect((try k.openView(x.mem.backend(), p, Kern.viewPeers(x))) == null);
+    try testing.expect((try k.openView(&x.mem, Kern.viewPeers(x))) == null);
     try testing.expect((try k.rt().check(a, try x.arrival(try plain(a, "/stored", "kept?"), 0))) == .ready);
     k.close();
-    try testing.expectEqualSlices(u8, p, x.mem.ptr.?);
+    try testing.expectEqualSlices(u8, p, x.mem.ptr().?);
     try testing.expectEqual(blocks, x.mem.blocks.count());
 }
 
-test "WP-K1: a store in an older format is refused by the writer open and the view open, and stays as it was (no state record written over it)" {
+test "WP-K1 (Q-R1): a store in an older format (a `state` pointer, no `log`) is refused by the writer open and the view open, unread, and stays as it was" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var mem = Mem.init(testing.allocator);
     defer mem.deinit();
     const b = mem.backend();
-    // A format-12 state record with a log tip (format_test.zig's shape), at the pointer.
-    const tip = try cbor.block(a, cbor.string("an old log's tip"));
-    var m = cbor.MapBuilder.init(a);
-    try m.put("kind", S(index.STATE_KIND));
-    try m.put("format", cbor.int(12));
-    try m.put("log", .{ .cid = tip.cid });
-    try m.put("cursor", cbor.int(3));
-    try m.put("heads", .null);
-    var idx = cbor.MapBuilder.init(a);
-    try m.put("index", idx.value());
-    const old = try cbor.block(a, m.value());
-    try b.vt.put(b.ctx, tip.cid, tip.bytes);
+    // The pointer an older store kept, at any CID (nothing reads what it names).
+    const old = try cbor.block(a, cbor.string("an old state record"));
     try b.vt.put(b.ctx, old.cid, old.bytes);
-    try b.vt.setPointer(b.ctx, index.POINTER, old.cid, null);
+    try b.vt.setPointer(b.ctx, index.OLD_POINTER, old.cid, null);
     const blocks = mem.blocks.count();
+    const gets = mem.gets;
     var k = Kern{ .run = try sharedRunner() };
     const why = (try k.openWriter(b, .{ .ctx = &mem })).?;
-    try testing.expectEqualStrings(index.formatRefusal(12), why);
+    try testing.expectEqualStrings(index.OLD_FORMAT_REFUSAL, why);
     try testing.expect(k.s == null);
-    try testing.expectEqualStrings(index.formatRefusal(12), (try k.openView(b, old.cid, .{ .ctx = &mem })).?);
-    try testing.expectEqualSlices(u8, old.cid, mem.ptr.?);
+    try testing.expectEqualStrings(index.OLD_FORMAT_REFUSAL, (try k.openView(&mem, .{ .ctx = &mem })).?);
+    try testing.expectEqual(gets, mem.gets); // not read
+    try testing.expectEqualSlices(u8, old.cid, mem.ptrs.get(index.OLD_POINTER).?);
+    try testing.expect(mem.ptr() == null);
     try testing.expectEqual(blocks, mem.blocks.count());
+    try testing.expectEqualStrings("", try keyDump(a, b));
 }
 
 // ---------------------------------------------------------------- WP-K2: the pointer as the guard
@@ -1672,44 +1867,43 @@ fn atPointer(a: std.mem.Allocator, m: *Mem) !struct { tip: []u8, cursor: i64 } {
     return .{ .tip = (try ix.store().logTip(a)).?, .cursor = try ix.store().cursorGet() };
 }
 
-/// Another writer over the same backend moves the pointer (a thread opened, committed).
+/// Another writer over the same backend moves `log` (a COMMIT of its own on a writer of its own).
 fn otherWriterMoves(a: std.mem.Allocator, m: *Mem) ![]u8 {
-    const ix = try index.Index.init(testing.allocator, m.backend(), false);
-    defer ix.deinit();
-    try testing.expect(try ix.load());
-    var t = cbor.MapBuilder.init(a);
-    try t.put("kind", S("thread"));
-    try t.put("nonce", S("another writer"));
-    _ = try ix.store().chainOpen(a, t.value());
-    try ix.store().commit();
-    return a.dupe(u8, m.ptr.?);
+    const w: *World = @alignCast(@fieldParentPtr("mem", m));
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(m.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    const c = try k.rt().check(a, try w.arrival(try plain(a, "/proven", "another writer"), 0));
+    try testing.expect((try k.rt().commit(a, c.ready)) == .committed);
+    return a.dupe(u8, m.ptr().?);
 }
 
-test "WP-K2: a COMMIT whose entry save finds the pointer moved fails — nothing of it in the log (ERR_NOT_APPENDED), the other writer's state kept, nothing emitted or answered; the kernel then answers that failure to every later COMMIT and writes nothing more" {
+test "WP-K2: a COMMIT whose write finds `log` moved fails — nothing of it in the log or the keys (ERR_NOT_APPENDED), the other writer's state kept, nothing emitted or answered; the kernel then answers that failure to every later COMMIT and writes nothing more" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
     w.rt.peers.emit = World.emit_;
     const c = try w.check(try signedBy(a, kk().stranger, "/ping", "", "k2e1")); // its step emits a fact
     try testing.expect(c == .ready);
-    const before = try atPointer(a, &w.mem);
     const theirs = try otherWriterMoves(a, &w.mem);
+    const keys = try keyDump(a, w.mem.backend());
     const moves = w.mem.moved.items.len;
+    const answered = w.answered.items.len;
     const o = try w.commit(c.ready);
     try testing.expect(o == .failed);
     try testing.expectEqual(error.PointerMoved, o.failed.err);
-    try testing.expect(o.failed.entry == null);
-    try testing.expectEqualSlices(u8, theirs, w.mem.ptr.?);
+    try testing.expectEqualSlices(u8, theirs, w.mem.ptr().?);
     try testing.expectEqual(moves, w.mem.moved.items.len);
-    try testing.expectEqualSlices(u8, before.tip, (try atPointer(a, &w.mem)).tip);
+    try testing.expectEqualSlices(u8, theirs, (try atPointer(a, &w.mem)).tip);
+    try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
     try testing.expectEqual(@as(usize, 0), w.emits);
-    try testing.expectEqual(@as(usize, 0), w.answered.items.len);
+    try testing.expectEqual(answered, w.answered.items.len);
     try testing.expectEqual(error.PointerMoved, w.rt.failed.?);
-    try testing.expectEqualStrings(scheduler.FAILED_NOT_APPENDED, Value.str((try scheduler.failedValue(a, o.failed.entry)).get("code")).?);
+    try testing.expectEqualStrings(scheduler.FAILED_NOT_APPENDED, Value.str((try scheduler.failedValue(a)).get("code")).?);
     // Inert: a later COMMIT answers the kept failure (nothing of it appended), kick writes nothing.
     const c2 = try w.check(try signedBy(a, kk().stranger, "/user", "later", "k2e2"));
     const o2 = try w.commit(c2.ready);
-    try testing.expect(o2 == .failed and o2.failed.entry == null and o2.failed.err == error.PointerMoved);
+    try testing.expect(o2 == .failed and o2.failed.err == error.PointerMoved);
     w.rt.kick();
     try testing.expectEqual(moves, w.mem.moved.items.len);
     try testing.expectError(error.PointerMoved, w.rt.appendGenesis(a, .null));
@@ -1720,137 +1914,55 @@ test "WP-K2: a COMMIT whose entry save finds the pointer moved fails — nothing
     x.mem.refuse_at = x.mem.moved.items.len;
     x.mem.refuse_with = error.Store;
     const ox = try x.commit(cx.ready);
-    try testing.expect(ox == .failed and ox.failed.entry == null and ox.failed.err == error.Store);
+    try testing.expect(ox == .failed and ox.failed.err == error.Store);
+    try testing.expect(x.mem.keys.batch == null); // the write's keys dropped
 }
 
-test "WP-K2: a COMMIT whose processed-state save is refused fails with the entry appended (ERR_APPENDED, its CID) — the pointer names the entry's save, nothing emitted; a fresh writer's next COMMIT processes that entry first" {
+test "WP-K2 (format 14): a COMMIT whose one write is refused writes nothing — no entry, no processing, nothing emitted; a fresh writer's COMMIT of the same READY (the host's one retry) lands entry and processing together" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
     w.rt.peers.emit = World.emit_;
+    const tip = try a.dupe(u8, w.mem.ptr().?);
+    const keys = try keyDump(a, w.mem.backend());
     const c = try w.check(try signedBy(a, kk().stranger, "/ping", "", "k2p1"));
     const moves = w.mem.moved.items.len;
-    w.mem.refuse_at = moves + 1; // the entry's save passes; the processed state's is refused
+    w.mem.refuse_at = moves;
+    w.mem.refuse_with = error.Store;
     const o = try w.commit(c.ready);
     try testing.expect(o == .failed);
-    try testing.expectEqual(error.PointerMoved, o.failed.err);
-    const entry = o.failed.entry.?;
-    try testing.expectEqual(moves + 1, w.mem.moved.items.len);
-    try testing.expectEqualSlices(u8, w.mem.moved.items[moves], w.mem.ptr.?);
-    const s1 = try atPointer(a, &w.mem);
-    try testing.expectEqualSlices(u8, entry, s1.tip);
-    const n = Value.intOf((try w.store().get(a, entry)).?.get("n")).?;
-    try testing.expectEqual(@as(i64, @intCast(n)), s1.cursor); // appended, not processed
+    try testing.expectEqual(error.Store, o.failed.err);
+    try testing.expectEqual(moves, w.mem.moved.items.len);
+    try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
+    try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
     try testing.expectEqual(@as(usize, 0), w.emits);
-    const fv = try scheduler.failedValue(a, entry);
-    try testing.expectEqualStrings(scheduler.FAILED_APPENDED, Value.str(fv.get("code")).?);
-    try testing.expectEqualSlices(u8, entry, Value.cidOf(fv.get("entry")).?);
-    // Later COMMITs on this kernel: the kept failure, nothing of theirs appended.
-    const c2 = try w.check(try signedBy(a, kk().stranger, "/user", "later", "k2p2"));
-    const o2 = try w.commit(c2.ready);
-    try testing.expect(o2 == .failed and o2.failed.entry == null);
-    try testing.expectEqual(moves + 1, w.mem.moved.items.len);
 
-    // A fresh writer: its COMMIT processes the appended entry first (its fact emitted then), then appends after it.
+    // A fresh writer: the same READY commits — the entry and its processing in one write (its fact emitted then).
     var k = Kern{ .run = w.run };
     var peers = Kern.writerPeers(w);
     peers.emit = World.emit_;
     try testing.expect((try k.openWriter(w.mem.backend(), peers)) == null);
     defer k.close();
-    const c3 = try k.rt().check(a, try w.arrival(try signedBy(a, kk().stranger, "/user", "after", "k2p3"), 0));
-    const o3 = try k.rt().commit(a, c3.ready);
+    const o3 = try k.rt().commit(a, c.ready);
     try testing.expect(o3 == .committed);
-    try testing.expectEqualSlices(u8, entry, Value.cidOf((try k.store().get(a, o3.committed.entry)).?.get("prev")).?);
-    try testing.expectEqual(@as(i64, @intCast(n + 2)), k.rt().cursor);
+    try testing.expectEqualSlices(u8, tip, Value.cidOf((try k.store().get(a, o3.committed.entry)).?.get("prev")).?);
+    try testing.expectEqualSlices(u8, o3.committed.entry, w.mem.ptr().?);
     try testing.expect(w.emits >= 1);
-    try testing.expectEqual(moves + 1 + 3, w.mem.moved.items.len); // the leftover's processed save, then the two of the new COMMIT
+    try testing.expectEqual(moves + 1, w.mem.moved.items.len);
 }
 
-test "WP-K2 (PINNED): with nothing left unprocessed, a COMMIT moves the pointer exactly twice — first the entry's save (log, its unique key and the tip; the cursor and every other map as before), then the processed state (the cursor past the entry)" {
+test "WP-K2 (PINNED, format 14): a COMMIT moves `log` exactly once — to its entry, in the write that holds the entry's processing (the cursor past it)" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    const prior = try a.dupe(u8, w.mem.ptr.?);
     const moves = w.mem.moved.items.len;
     const c = try w.arrive(try signedBy(a, kk().stranger, "/user", "pinned", "k2s1"));
-    try testing.expectEqual(moves + 2, w.mem.moved.items.len);
-    const rec = struct {
-        fn of(al: std.mem.Allocator, m: *Mem, cid: []const u8) !Value {
-            return cbor.decode(al, m.blocks.get(cid).?);
-        }
-    };
-    const p = try rec.of(a, &w.mem, prior);
-    const s1 = try rec.of(a, &w.mem, w.mem.moved.items[moves]);
-    const s2 = try rec.of(a, &w.mem, w.mem.moved.items[moves + 1]);
-    const enc = struct {
-        fn of(al: std.mem.Allocator, v: ?Value) ![]u8 {
-            return cbor.encode(al, v orelse .null);
-        }
-    };
-    // S1: log, tip and unique moved; everything else as before.
-    try testing.expectEqualSlices(u8, c.entry, Value.cidOf(s1.get("log")).?);
-    try testing.expect(!std.mem.eql(u8, try enc.of(a, p.get("index").?.get("log")), try enc.of(a, s1.get("index").?.get("log"))));
-    try testing.expect(!std.mem.eql(u8, try enc.of(a, p.get("index").?.get("unique")), try enc.of(a, s1.get("index").?.get("unique"))));
-    for ([_][]const u8{ "cursor", "steps", "heads", "format" }) |f| try testing.expectEqualSlices(u8, try enc.of(a, p.get(f)), try enc.of(a, s1.get(f)));
-    for (p.get("index").?.map) |e| {
-        const name = e.key;
-        if (std.mem.eql(u8, name, "log") or std.mem.eql(u8, name, "unique")) continue;
-        try testing.expectEqualSlices(u8, try enc.of(a, e.value), try enc.of(a, s1.get("index").?.get(name)));
-    }
-    // S2: the cursor past the entry, the same log.
+    try testing.expectEqual(moves + 1, w.mem.moved.items.len);
+    try testing.expectEqualSlices(u8, c.entry, w.mem.moved.items[moves]);
+    const at = try atPointer(a, &w.mem);
+    try testing.expectEqualSlices(u8, c.entry, at.tip);
     const n = Value.intOf((try w.store().get(a, c.entry)).?.get("n")).?;
-    try testing.expectEqual(@as(i128, n + 1), Value.intOf(s2.get("cursor")).?);
-    try testing.expectEqualSlices(u8, c.entry, Value.cidOf(s2.get("log")).?);
-}
-
-test "WP-K2: a view opened between a COMMIT's two saves answers as the state before it — the same READY for a new arrival, routes and grants as before; only the appended signed request is already refused as a replay" {
-    const w = try world(true);
-    defer w.deinit();
-    const a = w.a();
-    const s0 = try a.dupe(u8, w.mem.ptr.?);
-    const moves = w.mem.moved.items.len;
-    const r = try signedBy(a, kk().stranger, "/user", "admitted", "k2v1");
-    _ = try w.arrive(r);
-    const s1 = w.mem.moved.items[moves];
-    const s2 = w.mem.moved.items[moves + 1];
-    try testing.expect(!std.mem.eql(u8, s1, s2));
-
-    const x = try signedBy(a, kk().stranger, "/user", "new", "k2v2");
-    const at = struct {
-        fn answers(wd: *World, al: std.mem.Allocator, state: []const u8, recs: []const Value) ![][]const u8 {
-            var k = Kern{ .run = wd.run };
-            try testing.expect((try k.openView(wd.mem.backend(), state, Kern.viewPeers(wd))) == null);
-            defer k.close();
-            const out = try al.alloc([]const u8, recs.len + 1);
-            for (recs, 0..) |rc, i| out[i] = try k.check(al, try arrivalAt(al, rc, 900));
-            out[recs.len] = try cbor.encode(al, (try dispatch.valueOf(al, (try dispatch.current(al, k.store())) orelse &.{})));
-            return out;
-        }
-    };
-    const v0 = try at.answers(w, a, s0, &.{ x, r });
-    const v1 = try at.answers(w, a, s1, &.{ x, r });
-    try testing.expectEqualSlices(u8, v0[0], v1[0]); // the same READY: a COMMIT of it meets the same re-tests
-    try testing.expectEqualSlices(u8, v0[2], v1[2]); // the same routes
-    const rr0 = try cbor.decode(a, v0[1]);
-    const rr1 = try cbor.decode(a, v1[1]);
-    try testing.expect(rr0.get("ready") != null); // at S0 the request is not yet admitted
-    try testing.expectEqual(@as(i128, 409), Value.intOf(rr1.get("refused").?.get("status")).?); // at S1 it is
-    try testing.expect(grantsEqual: {
-        var k0 = Kern{ .run = w.run };
-        try testing.expect((try k0.openView(w.mem.backend(), s0, Kern.viewPeers(w))) == null);
-        defer k0.close();
-        var k1 = Kern{ .run = w.run };
-        // one open at a time per kernel; two kernels here
-        try testing.expect((try k1.openView(w.mem.backend(), s1, Kern.viewPeers(w))) == null);
-        defer k1.close();
-        const g0 = try k0.store().headTree(a, grants.HEAD);
-        const g1 = try k1.store().headTree(a, grants.HEAD);
-        break :grantsEqual std.mem.eql(u8, g0 orelse "", g1 orelse "");
-    });
-    // That READY (made at S1) commits on the writer, now at S2, like any other.
-    const ready1 = (try cbor.decode(a, v1[0])).get("ready").?;
-    const o = try w.commit(ready1);
-    try testing.expect(o == .committed);
+    try testing.expectEqual(@as(i64, @intCast(n + 1)), at.cursor);
 }
 
 // ---------------------------------------------------------------- skein_boot (WP-K6b)
@@ -1920,7 +2032,7 @@ fn expectRefusedEmpty(b: session.Booted, want: []const u8, dst: *const Mem) !voi
         },
         else => return error.TestUnexpectedResult,
     }
-    try testing.expect(dst.ptr == null);
+    try testing.expect(dst.ptr() == null);
     try testing.expectEqual(@as(u32, 0), dst.blocks.count());
 }
 
@@ -1956,7 +2068,7 @@ test "K6b-1 skein_boot: the default image alone and the node image — booted, o
     try testing.expectEqual(@as(usize, 0), x1.apps.len);
     try testing.expect(!x1.own_chain);
     try testing.expectEqualStrings("d626899d22cf53741fbf0b2a937d5bc82d57d96d", try std.fmt.allocPrint(a, "{x}", .{@import("tree.zig").gitDigest(x1.tree).?}));
-    try testing.expectEqual(@as(usize, 2), d1.moved.items.len); // the entry's save, the processed save
+    try testing.expectEqual(@as(usize, 1), d1.moved.items.len); // one write: entry 0 and its processing
     try expectWriterAt(a, &k, &d1, x1);
     const want1 = [_][]const u8{ "request /kernel/objects", "request /kernel/head", "request /kernel/route", "request /kernel/grant", "request /kernel/claim" };
     const got1 = try routeKeys(a, &k);
@@ -2064,7 +2176,7 @@ test "K6b-3 skein_boot: grants at birth (no claim row); a view at the booted sta
     k.close();
 
     // A view at the booted state answers the same routes.
-    try testing.expect((try k.openView(d1.backend(), d1.ptr.?, .{ .ctx = &d1 })) == null);
+    try testing.expect((try k.openView(&d1, .{ .ctx = &d1 })) == null);
     const vk = try routeKeys(a, &k);
     try testing.expectEqual(keys.len, vk.len);
     for (keys, vk) |x, y| try testing.expectEqualStrings(x, y);
@@ -2076,7 +2188,7 @@ test "K6b-3 skein_boot: grants at birth (no claim row); a view at the booted sta
     const x2 = try booted(try bootInto(a, k.run, &d2, &src, args));
     try testing.expectEqualSlices(u8, x1.entry, x2.entry);
     try testing.expectEqualSlices(u8, x1.genesis, x2.genesis);
-    try testing.expectEqualSlices(u8, d1.ptr.?, d2.ptr.?);
+    try testing.expectEqualSlices(u8, d1.ptr().?, d2.ptr().?);
 }
 
 test "K6b-4 skein_boot: exactly the blocks the instance uses go into dst; the source is not changed" {
@@ -2118,7 +2230,7 @@ test "K6b-4 skein_boot: exactly the blocks the instance uses go into dst; the so
     try testing.expectEqual(src_count, src.map.count());
 }
 
-test "K6b-5 skein_boot: every refusal and a need leave dst without a block or a pointer; a store with a state is refused" {
+test "K6b-5 skein_boot: every refusal and a need leave dst without a block or a pointer; a store with a log is refused" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2201,22 +2313,22 @@ test "K6b-5 skein_boot: every refusal and a need leave dst without a block or a 
         },
         else => return error.TestUnexpectedResult,
     }
-    try testing.expect(d.ptr == null);
+    try testing.expect(d.ptr() == null);
     try testing.expectEqual(@as(u32, 0), d.blocks.count());
     _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{ chain, overlay }, null)));
 
     // dst holds an instance: refused, its pointer and blocks unchanged.
-    const ptr = try a.dupe(u8, d.ptr.?);
+    const ptr = try a.dupe(u8, d.ptr().?);
     const count = d.blocks.count();
     switch (try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{ chain, overlay }, null))) {
         .refused => |why| try testing.expectEqualStrings(session.DST_NOT_EMPTY, why),
         else => return error.TestUnexpectedResult,
     }
-    try testing.expectEqualSlices(u8, ptr, d.ptr.?);
+    try testing.expectEqualSlices(u8, ptr, d.ptr().?);
     try testing.expectEqual(count, d.blocks.count());
 }
 
-test "K6b-6 skein_boot: a save refused after writing began fails the boot (WP-K2): at the entry's save no pointer; at the processed save the pointer names entry 0 unprocessed" {
+test "K6b-6 skein_boot (WP-K2, format 14): its one write refused fails the boot — no pointer, no key (the engines roll its blocks back with it; this Mem writes blocks as they are put)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2229,21 +2341,20 @@ test "K6b-6 skein_boot: a save refused after writing began fails the boot (WP-K2
     defer d1.deinit();
     d1.refuse_at = 0;
     try testing.expectError(error.PointerMoved, bootInto(a, k.run, &d1, &src, args));
-    try testing.expect(d1.ptr == null);
-    try testing.expect(d1.blocks.count() > 0); // the blocks put before: named by nothing (the host deletes the set)
+    try testing.expect(d1.ptr() == null);
+    try testing.expectEqual(@as(usize, 0), d1.moved.items.len);
+    try testing.expectEqualStrings("", try keyDump(a, d1.backend()));
 
     var d2 = Mem.init(testing.allocator);
     defer d2.deinit();
-    d2.refuse_at = 1;
+    d2.refuse_at = 0;
     d2.refuse_with = error.Store;
     try testing.expectError(error.Store, bootInto(a, k.run, &d2, &src, args));
+    try testing.expect(d2.ptr() == null);
+    try testing.expectEqualStrings("", try keyDump(a, d2.backend()));
+    // Booted again into it (nothing of the failed write there): made, one move.
+    _ = try booted(try bootInto(a, k.run, &d2, &src, args));
     try testing.expectEqual(@as(usize, 1), d2.moved.items.len);
-    // The pointer names the entry's save: entry 0 appended, the cursor before it.
-    const ix = try index.Index.init(testing.allocator, d2.backend(), true);
-    defer ix.deinit();
-    try ix.loadAt(d2.ptr.?);
-    try testing.expect((try ix.store().logTip(a)) != null);
-    try testing.expectEqual(@as(i64, 0), try ix.store().cursorGet());
 }
 
 // ---------------------------------------------------------------- WP-K4: the service channel, the marker
@@ -2499,7 +2610,7 @@ test "WP-K4 (the marker): in order; a repeat refused 409 ERR_DELIVERED at CHECK 
     _ = try w.arriveEv(try svcEvent(w, 9, 2, .{})); // a gap (6 … 8) is no fault
     try testing.expectEqual(@as(?i64, 9), try markerOf(w, "next/svc"));
     const tip = try w.tip();
-    const ptr = try a.dupe(u8, w.mem.ptr.?);
+    const ptr = try a.dupe(u8, w.mem.ptr().?);
     const blocks = w.mem.blocks.count();
     const late = try w.commit(early.ready);
     try testing.expect(late == .refused);
@@ -2510,7 +2621,7 @@ test "WP-K4 (the marker): in order; a repeat refused 409 ERR_DELIVERED at CHECK 
     try refusedWith(try w.rt.check(a, try svcEvent(w, 9, 2, .{})), 409, scheduler.ERR_DELIVERED);
     try refusedWith(try w.rt.check(a, try svcEvent(w, 9, 1, .{})), 409, scheduler.ERR_DELIVERED);
     try testing.expectEqualSlices(u8, tip, try w.tip());
-    try testing.expectEqualSlices(u8, ptr, w.mem.ptr.?);
+    try testing.expectEqualSlices(u8, ptr, w.mem.ptr().?);
     try testing.expectEqual(blocks, w.mem.blocks.count());
     // Above in `i` within the same step: taken.
     _ = try w.arriveEv(try svcEvent(w, 9, 3, .{}));
@@ -2521,68 +2632,60 @@ test "WP-K4 (the marker): in order; a repeat refused 409 ERR_DELIVERED at CHECK 
     try testing.expectEqual(@as(i64, 3), (try w.store().delivered(a, "next/svc")).?.place.i);
 }
 
-test "WP-K4 (the marker): one save — the entry's save moves log and the marker together (nothing else); a processed-state save that fails leaves both; a fresh writer refuses the redelivery and takes the next" {
+test "WP-K4 (the marker): one write — the entry, its marker and its processing land together; a write that fails leaves the marker where it was; a fresh writer refuses a redelivery of what landed and takes the event that did not" {
     const w = try k4World();
     defer w.deinit();
     const a = w.a();
-    const prior = try a.dupe(u8, w.mem.ptr.?);
     const moves = w.mem.moved.items.len;
-    _ = try w.arriveEv(try svcEvent(w, 5, 0, .{}));
-    const rec = struct {
-        fn of(al: std.mem.Allocator, m: *Mem, cid: []const u8) !Value {
-            return cbor.decode(al, m.blocks.get(cid).?);
-        }
-        fn enc(al: std.mem.Allocator, v: ?Value) ![]u8 {
-            return cbor.encode(al, v orelse .null);
-        }
-    };
-    const p = try rec.of(a, &w.mem, prior);
-    const s1 = try rec.of(a, &w.mem, w.mem.moved.items[moves]);
-    try testing.expect(p.get("index").?.get("delivered") == null); // never taken one: no key
-    try testing.expect(s1.get("index").?.get("delivered").? == .cid); // in the entry's own save
-    for ([_][]const u8{ "cursor", "steps", "heads", "format" }) |f| try testing.expectEqualSlices(u8, try rec.enc(a, p.get(f)), try rec.enc(a, s1.get(f)));
-    for (p.get("index").?.map) |e| {
-        if (std.mem.eql(u8, e.key, "log")) continue;
-        try testing.expectEqualSlices(u8, try rec.enc(a, e.value), try rec.enc(a, s1.get("index").?.get(e.key)));
-    }
+    try testing.expect((try keyOf(w, "d", "next/svc")) == null); // never taken one: no key
+    const e5 = try w.arriveEv(try svcEvent(w, 5, 0, .{}));
+    try testing.expectEqual(moves + 1, w.mem.moved.items.len);
+    try testing.expectEqualSlices(u8, e5.entry, w.mem.ptr().?);
+    try testing.expect((try keyOf(w, "d", "next/svc")) != null); // in the entry's own write
 
-    // The processed-state save of the next service event refused: the entry is appended, and with it its marker.
+    // The write of the next service event refused: nothing of it, its marker neither.
     const c = try w.rt.check(a, try svcEvent(w, 8, 0, .{}));
-    const m2 = w.mem.moved.items.len;
-    w.mem.refuse_at = m2 + 1;
+    w.mem.refuse_at = w.mem.moved.items.len;
+    w.mem.refuse_with = error.Store;
     const o = try w.commit(c.ready);
-    try testing.expect(o == .failed and o.failed.entry != null);
+    try testing.expect(o == .failed);
     w.mem.refuse_at = null;
-    // A fresh writer at the pointer: the marker is (8, 0); the redelivery refused, the next taken
-    // (its COMMIT processes the leftover first).
+    // A fresh writer at the pointer: the marker is (5, 0); the redelivery of 5 refused; 8 taken.
     var k = Kern{ .run = w.run };
     try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
     defer k.close();
-    try testing.expectEqual(@as(i64, 8), (try k.store().delivered(a, "next/svc")).?.place.s);
-    try testing.expectEqualSlices(u8, o.failed.entry.?, (try k.store().delivered(a, "next/svc")).?.entry);
-    const again = try k.rt().check(a, try svcEvent(w, 8, 0, .{}));
+    try testing.expectEqual(@as(i64, 5), (try k.store().delivered(a, "next/svc")).?.place.s);
+    try testing.expectEqualSlices(u8, e5.entry, (try k.store().delivered(a, "next/svc")).?.entry);
+    const again = try k.rt().check(a, try svcEvent(w, 5, 0, .{}));
     try refusedWith(again, 409, scheduler.ERR_DELIVERED);
-    const next = try k.rt().check(a, try svcEvent(w, 11, 0, .{}));
+    const next = try k.rt().check(a, try svcEvent(w, 8, 0, .{}));
     try testing.expect(next == .ready);
     const on = try k.rt().commit(a, next.ready);
     try testing.expect(on == .committed);
-    try testing.expectEqualSlices(u8, o.failed.entry.?, Value.cidOf((try k.store().get(a, on.committed.entry)).?.get("prev")).?);
+    try testing.expectEqualSlices(u8, e5.entry, Value.cidOf((try k.store().get(a, on.committed.entry)).?.get("prev")).?);
+    try testing.expectEqual(@as(i64, 8), (try k.store().delivered(a, "next/svc")).?.place.s);
+}
+
+/// The committed value of map `tag`'s key `key` in `w`'s store (a fresh read-only index's view of it), or null.
+fn keyOf(w: *World, comptime tag: []const u8, key: []const u8) !?[]u8 {
+    const a = w.a();
+    const b = w.mem.backend();
+    return b.vt.keyGet(b.ctx, a, try std.mem.concat(a, u8, &.{ tag, key }));
 }
 
 test "WP-K4 (the marker): read on a view after reopening — the host resumes from it; an instance that never took a service event has none and saves no `delivered` key" {
     const w = try k4World();
     defer w.deinit();
     const a = w.a();
-    // Never taken one: null, and no key in the state record, also after an ordinary commit.
+    // Never taken one: null, and no key, also after an ordinary commit.
     _ = try w.arrive(try plain(a, "/proven", "p"));
     try testing.expect((try markerOf(w, "next/svc")) == null);
-    const st0 = try cbor.decode(a, w.mem.blocks.get(w.mem.ptr.?).?);
-    try testing.expect(st0.get("index").?.get("delivered") == null);
+    try testing.expect((try keyOf(w, "d", "next/svc")) == null);
     _ = try w.arriveEv(try svcEvent(w, 4, 0, .{}));
     _ = try w.arriveEv(try svcEvent(w, 6, 1, .{}));
     // A view at the pointer (another kernel, as the host reads it): the last place.
     var k = Kern{ .run = w.run };
-    try testing.expect((try k.openView(w.mem.backend(), w.mem.ptr.?, Kern.viewPeers(w))) == null);
+    try testing.expect((try k.openView(&w.mem, Kern.viewPeers(w))) == null);
     const d = (try k.store().delivered(a, "next/svc")).?;
     try testing.expectEqual(@as(i64, 6), d.place.s);
     try testing.expectEqual(@as(i64, 1), d.place.i);
@@ -2600,7 +2703,7 @@ test "WP-K4 (the marker): read on a view after reopening — the host resumes fr
     try testing.expectEqual(@as(i64, 7), (try k.store().delivered(a, "next/svc")).?.place.s);
 }
 
-test "WP-K4: a replay of a log with service entries reproduces the same state — the marker and the carried blocks with it" {
+test "WP-K4: a replay of a log with service entries, and a rebuild in place, reproduce the same keys — the marker and the carried blocks with it" {
     const w = try k4World();
     defer w.deinit();
     const a = w.a();
@@ -2609,55 +2712,17 @@ test "WP-K4: a replay of a log with service entries reproduces the same state �
     _ = try w.arriveEv(try svcEvent(w, 3, 0, .{ .blocks = &.{b1} }));
     _ = try w.arriveEv(try svcEvent(w, 5, 2, .{ .name = "next/svc2" }));
     _ = try w.arriveEv(try svcEvent(w, 9, 0, .{}));
-    try w.store().commit();
-    const want = try w.ix.stateCid(a);
+    // The carried block is in the replay only by the log (the modules alone copied first).
     var mem2 = Mem.init(testing.allocator);
     defer mem2.deinit();
-    const ix2 = try index.Index.init(testing.allocator, mem2.backend(), false);
+    try w.replayInto(&mem2);
+    try testing.expect(mem2.blocks.contains(b1.cid));
+    const ix2 = try index.Index.init(testing.allocator, mem2.backend(), true);
     defer ix2.deinit();
-    var it = w.mem.blocks.iterator();
-    while (it.next()) |e| if (cidm.codecOf(e.key_ptr.*) == cidm.RAW and !std.mem.eql(u8, e.key_ptr.*, b1.cid)) try ix2.store().putBlock(e.key_ptr.*, e.value_ptr.*);
-    try testing.expect(!(try ix2.store().has(b1.cid)));
-    try copylog.copyLog(a, w.store(), ix2.store());
-    const rt2 = try scheduler.Runtime.init(testing.allocator, ix2.store(), w.run, .{ .ctx = w });
-    defer rt2.deinit();
-    rt2.witness = try scheduler.Witness.from(testing.allocator, w.store());
-    defer {
-        rt2.witness.?.map.deinit();
-        rt2.witness.?.arena.deinit();
-        testing.allocator.destroy(rt2.witness.?);
-    }
-    try rt2.start();
-    rt2.kick();
-    try ix2.store().commit();
-    try testing.expectEqualSlices(u8, want, try ix2.stateCid(a));
-    try testing.expect(try ix2.store().has(b1.cid));
+    _ = try ix2.load();
     try testing.expectEqual(@as(i64, 9), (try ix2.store().delivered(a, "next/svc")).?.place.s);
     try testing.expectEqual(@as(i64, 5), (try ix2.store().delivered(a, "next/svc2")).?.place.s);
-}
-
-test "WP-K4: processedState cuts the marker back with the log — to the place logged before the cursor, or none" {
-    const w = try k4World();
-    defer w.deinit();
-    const a = w.a();
-    // First service event left appended, not processed: the processed state is the one before it (no marker).
-    const c1 = try w.rt.check(a, try svcEvent(w, 4, 0, .{}));
-    const before1 = try a.dupe(u8, w.mem.ptr.?);
-    w.mem.refuse_at = w.mem.moved.items.len + 1;
-    try testing.expect((try w.commit(c1.ready)) == .failed);
-    try testing.expectEqualSlices(u8, before1, (try w.store().processedState(a)).?);
-    // A fresh writer processes it; then a second one left appended: the processed state names (4, 0).
-    w.mem.refuse_at = null;
-    var k = Kern{ .run = w.run };
-    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
-    defer k.close();
-    _ = try k.rt().commit(a, (try k.rt().check(a, try w.arrival(try plain(a, "/proven", "p"), 0))).ready);
-    const c2 = try k.rt().check(a, try svcEvent(w, 6, 0, .{}));
-    const before2 = try a.dupe(u8, w.mem.ptr.?);
-    w.mem.refuse_at = w.mem.moved.items.len + 1;
-    try testing.expect((try k.rt().commit(a, c2.ready)) == .failed);
-    w.mem.refuse_at = null;
-    try testing.expectEqualSlices(u8, before2, (try k.store().processedState(a)).?);
+    try w.expectReplayAndRebuildSame();
 }
 
 // ---------------------------------------------------------------- WP-K5: the chain service
@@ -2763,7 +2828,7 @@ test "WP-K5: a handler-less row's chain.beef asks the host's chain service; CHEC
     try testing.expectEqual(@as(u8, 3), two.handoff.chain[1].get("ticket").?.bytes[0]);
     // On a view of the same state: the same hand-off.
     var k = try Kern.fresh();
-    try testing.expect((try k.openView(w.mem.backend(), w.mem.ptr.?, Kern.viewPeers(w))) == null);
+    try testing.expect((try k.openView(&w.mem, Kern.viewPeers(w))) == null);
     defer k.close();
     const v = try k.rt().check(a, try w.arrival(try plain(a, "/submit", "the beef"), 0));
     try testing.expect(v == .handoff);
@@ -2969,8 +3034,8 @@ fn openReads(w: *World) !usize {
     return w.mem.gets - before;
 }
 
-/// WP-K9: the bound on the blocks a writer open reads — the state record, the log map's path to entry 0
-/// (its depth: an MST of fan-out ~32, at most 4 levels up to ~32^4 ≈ 1M entries), entry 0 and the genesis.
+/// WP-K9: the bound on the blocks a writer open reads (format 14: its position from keys, no block) —
+/// entry 0 and the genesis (by one key, the log map's), and what the session's open reads besides.
 const OPEN_BOUND = 8;
 
 test "WP-K9: a writer open reads at most 8 blocks whatever the log's length (the bound holds up to ~1M entries: 4 levels of the log map) — at 3, 64 and 1,100 entries; never a read of the whole log" {
@@ -2994,9 +3059,8 @@ test "WP-K9: a view's CHECK finds the genesis by one lookup — genesisOf reads 
     var reads: [2]usize = undefined;
     for ([_]usize{ 3, 1100 }, 0..) |n, i| {
         try growTo(w, n);
-        const at = (try w.store().state(a)).?;
         var k = Kern{ .run = w.run };
-        try testing.expect((try k.openView(w.mem.backend(), at, Kern.viewPeers(w))) == null);
+        try testing.expect((try k.openView(&w.mem, Kern.viewPeers(w))) == null);
         defer k.close();
         const g0 = w.mem.gets;
         _ = try logm.genesisOf(a, k.store());
@@ -3019,9 +3083,9 @@ test "WP-K9: genesisOf — an empty log is EmptyLog; an entry 0 that names no ge
     try testing.expectError(error.EmptyLog, logm.genesisOf(a, ix.store()));
     var e = cbor.MapBuilder.init(a);
     try e.put("kind", S("log"));
+    try e.put("prev", .null);
     try e.put("n", cbor.int(0));
-    const ec = try ix.store().put(a, e.value());
-    try ix.importEntry(0, ec, null, null);
+    const ec = (try ix.store().logAppend(a, e.value())).ok;
     try testing.expectError(error.NoGenesis, logm.genesisOf(a, ix.store()));
     try testing.expectEqualSlices(u8, ec, (try ix.store().logAt(a, 0)).?);
     try testing.expect((try ix.store().logAt(a, 1)) == null);
@@ -3082,15 +3146,14 @@ test "WP-K9: events latest on one name reads the name's last key only — the sa
     var nonce: [16]u8 = undefined;
     for (0..300) |i| _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", try std.fmt.bufPrint(&nonce, "k9p{d}", .{i})));
     const s = w.store();
-    try s.commit(); // the forest's cache dropped: the reads below go to the store
-    const g0 = w.mem.gets;
+    const g0 = w.mem.rows;
     const last = try s.events(a, .{ .name = "next/ping", .latest = true });
-    const latest_reads = w.mem.gets - g0;
-    const g1 = w.mem.gets;
+    const latest_reads = w.mem.rows - g0;
+    const g1 = w.mem.rows;
     const all = try s.events(a, .{ .name = "next/ping" });
     try testing.expectEqual(@as(usize, 300), all.len);
     try testing.expect(latest_reads <= 8);
-    try testing.expect(latest_reads * 2 < w.mem.gets - g1); // a whole read of the name reads its every node
+    try testing.expect(latest_reads * 2 < w.mem.rows - g1); // a whole read of the name reads its every key
     try testing.expectEqual(@as(usize, 1), last.len);
     try testing.expectEqualSlices(u8, all[299].record, last[0].record);
     try testing.expectEqual(all[299].place.s, last[0].place.s);
@@ -3117,15 +3180,14 @@ test "WP-S2: events with limit on one name read the page, not the name — the f
     const a = w.a();
     try pings(w, 300, "s2p");
     const s = w.store();
-    try s.commit(); // the forest's cache dropped: the reads below go to the store
-    const g0 = w.mem.gets;
+    const g0 = w.mem.rows;
     const page = try s.events(a, .{ .name = "next/ping", .limit = 5 });
-    const page_reads = w.mem.gets - g0;
-    const g1 = w.mem.gets;
+    const page_reads = w.mem.rows - g0;
+    const g1 = w.mem.rows;
     const all = try s.events(a, .{ .name = "next/ping" });
     try testing.expectEqual(@as(usize, 300), all.len);
     try testing.expect(page_reads <= 10);
-    try testing.expect(page_reads * 2 < w.mem.gets - g1); // a whole read of the name reads its every node
+    try testing.expect(page_reads * 2 < w.mem.rows - g1); // a whole read of the name reads its every key
     try testing.expectEqual(@as(usize, 5), page.len);
     for (page, all[0..5]) |x, y| try testing.expectEqualSlices(u8, y.record, x.record);
     // past `after`: the next page; past the end: the rest; past the last: none.

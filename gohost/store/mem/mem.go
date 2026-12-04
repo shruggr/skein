@@ -91,8 +91,7 @@ func (e *Engine) View(set string) (store.View, error) {
 	if err := store.CheckName(set); err != nil {
 		return nil, err
 	}
-	at, _ := e.pointer(set, "state")
-	return &view{e: e, set: set, fb: e.fallbacks(set, true), at: at}, nil
+	return &view{e: e, set: set, fb: e.fallbacks(set, true)}, nil
 }
 
 func (e *Engine) Record(k []byte) ([]byte, bool, error) {
@@ -198,13 +197,11 @@ func keyRange(m map[string][]byte, lo, hi []byte, limit int, reverse bool) []sto
 	return out
 }
 
-// view: read only, at the committed (here: durable) `state`; its other pointers and its keys copied
-// at the first such read (the snapshot).
+// view: read only; its pointers and its keys copied at the first such read (the snapshot).
 type view struct {
 	e   *Engine
 	set string
 	fb  []string
-	at  []byte
 
 	mu       sync.Mutex
 	taken    bool
@@ -265,8 +262,6 @@ func (v *view) PutKey([]byte, []byte) error { return store.ErrReadOnly }
 func (v *view) DeleteKey([]byte) error      { return store.ErrReadOnly }
 func (v *view) ClearKeys() error            { return store.ErrReadOnly }
 
-func (v *view) At() []byte { return clone(v.at) }
-
 func (v *view) Get(cid []byte) ([]byte, bool, error) {
 	k := string(cid)
 	v.e.mu.RLock()
@@ -284,9 +279,6 @@ func (v *view) Has(cid []byte) (bool, error) {
 }
 
 func (v *view) Pointer(name string) ([]byte, bool, error) {
-	if name == "state" {
-		return v.At(), v.at != nil, nil
-	}
 	ps, _, err := v.snapshot()
 	if err != nil {
 		return nil, false, err

@@ -217,14 +217,14 @@ func rows(t testing.TB, p *pool.Pool, h string) int {
 	return n
 }
 
-// hasState: whether set h has a state pointer.
+// hasState: whether set h has a `log` pointer (an instance's).
 func hasState(t testing.TB, s store.Engine, h string) bool {
 	t.Helper()
 	w, err := s.Writer(h)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, ok, err := w.Pointer("state")
+	_, ok, err := w.Pointer("log")
 	if err != nil {
 		t.Fatal(err)
 	}

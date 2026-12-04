@@ -102,24 +102,5 @@ func TestStops(t *testing.T) {
 				t.Fatalf("the start offered %d (want the 2 missing)", n)
 			}
 		})
-		// Between the watcher's two saves: its entry (and the marker) saved, its processing not.
-		t.Run("between-saves", func(t *testing.T) {
-			s := newStopped(t, e, 0)
-			s.v.instanceRows("ov", oneRows, true)
-			s.v.start()
-			tx := s.v.spends(1)[0]
-			s.v.f.setSave(failNth("ov", 2, 0, errDisk)) // every processed save of ov fails from here
-			evs := s.v.register("ov", "/submit", tx)
-			s.v.wait(evs, Delivered) // ERR_APPENDED: the entry is the commit
-			s.v.f.setSave(nil)
-			v := s.restart(0) // its Recover processes the leftover
-			if !v.settledAll(10 * time.Second) {
-				t.Fatal("a loop still runs")
-			}
-			if n := v.current().cost.offers.Load(); n != 0 {
-				t.Fatalf("the start offered %d", n)
-			}
-			v.exactly("ov", "next/svc")
-		})
 	})
 }

@@ -117,8 +117,8 @@ func (t *Tickets) take(handoff dagcbor.Raw) ([]kept, error) {
 // Registration: what the node's writer made of one ticket of a hand-off.
 type Registration struct {
 	// Committed: the node's COMMIT answer as given — {ok: {committed}} (200 {txids}) or {ok:
-	// {refused}} (409 ERR_SPENT, ERR_HELD, ERR_REORGED, ERR_KNOWN; 400 ERR_WATCHER; 500 ERR_UNSPENT;
-	// 503 ERR_HALTED), a frame error, or with Appended set: committed, its answer not known.
+	// {refused}} (409 ERR_SPENT, ERR_HELD, ERR_REORGED, ERR_KNOWN; 400 ERR_WATCHER; 500 ERR_UNSPENT),
+	// or a frame error.
 	Committed pool.Committed
 	// Err: non-nil when the registration was not committed (pool.ErrNotAppended, a ctx error, an
 	// earlier registration of the same hand-off failing) or it is not known whether it was

@@ -8,8 +8,9 @@
 //                  kernel (skein_host_call), run them, a trap → its number
 //                  (V8's message read here; the text is the kernel's), read and
 //                  write their memory and their fuel counter
-//   skein_store    stores by id: key→bytes + named pointers (MemoryStore here,
-//                  IdbStore in store.js), with begin/commit/rollback
+//   skein_store    stores by id: blocks by CID, named pointers and the index's
+//                  ordered keys (MemoryStore here, IdbStore in store.js), with
+//                  begin/commit/rollback
 //   skein_peer     the host: request(op, v) answered synchronously (wallet:
 //                  the signer — a Worker blocks on a SharedArrayBuffer while
 //                  the page answers: worker.js; WP-K5 chain: the chain
@@ -65,20 +66,57 @@ const key = (b) => { let s = ""; for (let i = 0; i < b.length; i++) s += String.
 const unkey = (s) => { const b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i); return b; };
 
 /**
- * A store in memory: blocks by CID, named pointers, and a transaction buffer
- * (reads see it; commit applies it, rollback drops it). `onCommit(batch)` is
- * told every applied batch in order — IdbStore makes it durable there.
- * A pointer move may name the value it expects (WP-K2: "from A to B only if
- * it is still A"; null: the pointer must not exist): commit compares every
- * such move with the committed pointers and, on a mismatch, drops the whole
- * batch and answers "moved".
+ * A store in memory: blocks by CID, named pointers, the index's ordered keys
+ * (plan-facts-index R-b), and a transaction buffer (block and pointer reads see
+ * it; key reads read the committed keys only — the kernel holds its own
+ * changes; commit applies it, rollback drops it). Key writes go into the
+ * transaction only. `onCommit(batch)` is told every applied batch in order —
+ * IdbStore makes it durable there. A pointer move may name the value it
+ * expects (WP-K2: "from A to B only if it is still A"; null: the pointer must
+ * not exist): commit compares every such move with the committed pointers
+ * and, on a mismatch, drops the whole batch and answers "moved".
  */
 export class MemoryStore {
   constructor({ readOnly = false } = {}) {
     this.blocks = new Map();
     this.pointers = new Map();
+    /** The index's keys: latin1 string of the key's bytes → value bytes. */
+    this.keys = new Map();
     this.readOnly = readOnly;
     this.tx = null;
+  }
+  /**
+   * A view's store (plan-facts-index R-b): read only, the pointers and keys as committed now (the
+   * blocks shared: they never change), for `Kernel.openView`.
+   */
+  snapshot() {
+    const v = new MemoryStore({ readOnly: true });
+    v.blocks = this.blocks;
+    v.pointers = new Map(this.pointers);
+    v.keys = new Map(this.keys);
+    return v;
+  }
+  keyGet(k) { return this.keys.get(key(k)); }
+  /** The keys in [lo, hi) (hi null: no bound) in order or reverse, at most `limit` (0: all): [[key, value]]. */
+  keyRange(lo, hi, limit, reverse) {
+    const l = key(lo), h = hi === null ? null : key(hi);
+    const ks = [...this.keys.keys()].filter((x) => x >= l && (h === null || x < h)).sort();
+    if (reverse) ks.reverse();
+    const out = [];
+    for (const x of ks) { if (limit && out.length >= limit) break; out.push([unkey(x), this.keys.get(x)]); }
+    return out;
+  }
+  /** Into the transaction only (none open, or read only: false). `value` null: a delete. */
+  keySet(k, value) {
+    if (this.readOnly || !this.tx) return false;
+    this.tx.keys.set(key(k), value);
+    return true;
+  }
+  keyClear() {
+    if (this.readOnly || !this.tx) return false;
+    this.tx.keys.clear();
+    this.tx.cleared = true;
+    return true;
   }
   /** Every block (cid bytes, bytes) and pointer, e.g. to write the store out. */
   *entries() { for (const [k, v] of this.blocks) yield [unkey(k), v]; }
@@ -94,7 +132,7 @@ export class MemoryStore {
     const k = key(cid);
     if (this.hasBlock(cid)) return true;
     if (this.tx) this.tx.blocks.set(k, bytes);
-    else this.apply({ blocks: new Map([[k, bytes]]), pointers: new Map() });
+    else this.apply({ blocks: new Map([[k, bytes]]), pointers: new Map(), keys: new Map(), cleared: false });
     return true;
   }
   getPointer(name) { return this.tx?.pointers.has(name) ? this.tx.pointers.get(name) : this.pointers.get(name); }
@@ -108,7 +146,7 @@ export class MemoryStore {
       return true;
     }
     if (expected !== undefined && !this.holds(name, expected)) return false;
-    this.apply({ blocks: new Map(), pointers: new Map([[name, cid]]) });
+    this.apply({ blocks: new Map(), pointers: new Map([[name, cid]]), keys: new Map(), cleared: false });
     return true;
   }
   /** The committed pointer `name` is exactly `expected` (null: absent). */
@@ -117,7 +155,7 @@ export class MemoryStore {
     if (expected === null || now === undefined) return expected === null && now === undefined;
     return now.length === expected.length && now.every((b, i) => b === expected[i]);
   }
-  begin() { this.tx = { blocks: new Map(), pointers: new Map(), expect: new Map() }; }
+  begin() { this.tx = { blocks: new Map(), pointers: new Map(), expect: new Map(), keys: new Map(), cleared: false }; }
   /** true: applied; "moved": a pointer no longer held what its move expected, nothing applied. */
   commit() {
     const t = this.tx; this.tx = null;
@@ -130,6 +168,8 @@ export class MemoryStore {
   apply(batch) {
     for (const [k, v] of batch.blocks) this.blocks.set(k, v);
     for (const [k, v] of batch.pointers) this.pointers.set(k, v);
+    if (batch.cleared) this.keys.clear();
+    for (const [k, v] of batch.keys) { if (v === null) this.keys.delete(k); else this.keys.set(k, v); }
     this.onCommit?.(batch);
   }
 }
@@ -205,6 +245,24 @@ export class Kernel {
         pointer_get(id, p, n) { const c = store(id).getPointer(k.str(p, n)); if (c === undefined) return -1; return k.hold(c); },
         // WP-K2: the move with the value it expects (en 0: the pointer must not exist), compared at commit.
         pointer_set(id, p, n, c, cn, e, en) { return store(id).setPointer(k.str(p, n), k.bytesAt(c, cn).slice(), en ? k.bytesAt(e, en).slice() : null) ? 0 : -1; },
+        // The index operations (plan-facts-index R-b): reads the committed keys; writes into the batch.
+        key_get(id, p, n) { const v = store(id).keyGet(k.bytesAt(p, n)); if (v === undefined) return -1; return k.hold(v); },
+        // The rows as u32le klen ‖ key ‖ u32le vlen ‖ value, by take.
+        key_range(id, lp, ln, hp, hn, limit, reverse) {
+          const rows = store(id).keyRange(k.bytesAt(lp, ln).slice(), hn ? k.bytesAt(hp, hn).slice() : null, limit >>> 0, reverse !== 0);
+          let size = 0;
+          for (const [kk, v] of rows) size += 8 + kk.length + v.length;
+          const out = new Uint8Array(size), dv = new DataView(out.buffer);
+          let i = 0;
+          for (const [kk, v] of rows) {
+            dv.setUint32(i, kk.length, true); out.set(kk, i + 4); i += 4 + kk.length;
+            dv.setUint32(i, v.length, true); out.set(v, i + 4); i += 4 + v.length;
+          }
+          return k.hold(out);
+        },
+        key_put(id, p, n, v, vn) { return store(id).keySet(k.bytesAt(p, n).slice(), k.bytesAt(v, vn).slice()) ? 0 : -1; },
+        key_del(id, p, n) { return store(id).keySet(k.bytesAt(p, n).slice(), null) ? 0 : -1; },
+        key_clear(id) { return store(id).keyClear() ? 0 : -1; },
       },
       skein_engine: {
         compile(p, n, d, dn) { return k.compile(k.bytesAt(p, n), k.bytesAt(d, dn).slice()); },
@@ -312,15 +370,15 @@ export class Kernel {
 
   // ---------------------------------------------------------------- the kernel's exports
 
-  /** A writer over store `id` at its state pointer (no resume, no drain: `start`, and every COMMIT, do those). */
+  /** A writer over store `id` at its `log` pointer (no resume: `start` does that). */
   open(id) { this.check(this.x.skein_open(id)); }
-  /** A view of store `id`: read only, at the state record `cid` (bytes); an op that writes is refused. */
-  openView(id, cid) { const c = this.push(cid); try { this.check(this.x.skein_open_view(id, c[0], c[1])); } finally { this.release(c); } }
+  /** A view of store `id` (a read-only store: `MemoryStore.snapshot()`); an op that writes is refused. */
+  openView(id) { this.check(this.x.skein_open_view(id)); }
   /** Drop what is open (writer, view, chain holder) without writing; the compiled programs are kept. */
   close() { this.check(this.x.skein_close()); }
   /**
    * WP-K6b: an instance made from a tree of files. Store `src` holds the files as git blob objects;
-   * store `dst` is the new instance's (it must hold no state pointer); `args` dag-cbor {image, apps,
+   * store `dst` is the new instance's (it must hold no `log` pointer); `args` dag-cbor {image, apps,
    * identity, handle, domain, network?, time}. Nothing may be open; nothing is open after. The answer's
    * dag-cbor: {entry, genesis, tree, apps, own_chain} (made) | {need: [<entry>, …]} (nothing written:
    * give those install entries' files in `apps` and call again). A refusal or failure throws.

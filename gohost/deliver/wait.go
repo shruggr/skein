@@ -18,7 +18,7 @@ const (
 	Delivered Outcome = iota + 1
 	// Refused: finally refused by the watcher's own checks; nothing written there.
 	Refused
-	// Stopped: the watcher is parked until the host starts again (halted, a defect, not an instance).
+	// Stopped: the watcher is parked until the host starts again (a defect, not an instance).
 	Stopped
 	// Nothing: WaitLatest only — the node holds no event for that watcher.
 	Nothing

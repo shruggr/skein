@@ -448,7 +448,27 @@ const MovedUnder = struct {
         const m = self(ctx);
         return m.inner.vt.setPointer(m.inner.ctx, name, cid, expected);
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer };
+    fn keyGet(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
+        const m = self(ctx);
+        return m.inner.vt.keyGet(m.inner.ctx, a, key);
+    }
+    fn keyRange(ctx: *anyopaque, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) anyerror![]index.KV {
+        const m = self(ctx);
+        return m.inner.vt.keyRange(m.inner.ctx, a, lo, hi, limit, reverse);
+    }
+    fn keyPut(ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
+        const m = self(ctx);
+        return m.inner.vt.keyPut(m.inner.ctx, key, value);
+    }
+    fn keyDel(ctx: *anyopaque, key: []const u8) anyerror!void {
+        const m = self(ctx);
+        return m.inner.vt.keyDel(m.inner.ctx, key);
+    }
+    fn keyClear(ctx: *anyopaque) anyerror!void {
+        const m = self(ctx);
+        return m.inner.vt.keyClear(m.inner.ctx);
+    }
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear };
     fn backend(m: *MovedUnder) index.Backend {
         return .{ .ctx = m, .vt = &vt };
     }

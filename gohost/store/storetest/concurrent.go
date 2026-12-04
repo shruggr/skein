@@ -1,7 +1,6 @@
 package storetest
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"sync"
@@ -58,11 +57,16 @@ func RunConcurrent(t *testing.T, eng Engine) {
 							errs <- err
 							return
 						}
-						if at := v.At(); at != nil {
-							if _, err := Verify(v, at); err != nil {
-								errs <- fmt.Errorf("%s: the view at %x: %w", name, at, err)
-								return
+						at, err := At(v)
+						if err == nil && at != nil {
+							if _, err = Verify(v, at); err != nil {
+								err = fmt.Errorf("%s: the view at %x: %w", name, at, err)
 							}
+						}
+						v.Close()
+						if err != nil {
+							errs <- err
+							return
 						}
 					}
 				}()
@@ -76,8 +80,11 @@ func RunConcurrent(t *testing.T, eng Engine) {
 		for i := 0; i < sets; i++ {
 			v, err := e.View(fmt.Sprint("inst-", i))
 			must(t, err)
-			st, err := Verify(v, v.At())
+			at, err := At(v)
 			must(t, err)
+			st, err := Verify(v, at)
+			must(t, err)
+			v.Close()
 			if st.N != steps-1 || st.Kind != '2' {
 				t.Fatalf("inst-%d ended at entry %d state %c", i, st.N, st.Kind)
 			}
@@ -94,6 +101,9 @@ func RunConcurrent(t *testing.T, eng Engine) {
 			must(t, s.Step())
 		}
 		v := view(t, e, "a")
+		defer v.Close()
+		at, err := At(v)
+		must(t, err)
 		var wg sync.WaitGroup
 		var bad atomic.Value
 		for g := 0; g < 16; g++ {
@@ -101,7 +111,7 @@ func RunConcurrent(t *testing.T, eng Engine) {
 			go func() {
 				defer wg.Done()
 				for k := 0; k < 20; k++ {
-					if _, err := Verify(v, v.At()); err != nil {
+					if _, err := Verify(v, at); err != nil {
 						bad.Store(err)
 						return
 					}
@@ -129,7 +139,7 @@ func RunConcurrent(t *testing.T, eng Engine) {
 					if g%2 == 0 {
 						err = w.Put(c, d)
 					} else {
-						err = move(w, "state", c, nil, d)
+						err = move(w, Pointer, c, nil, d)
 					}
 				}
 				if err != nil {
@@ -167,13 +177,13 @@ func RunConcurrent(t *testing.T, eng Engine) {
 					return
 				}
 				for k := 0; k < per; k++ {
-					cur, _, err := w.Pointer("state")
+					cur, _, err := w.Pointer(Pointer)
 					if err != nil {
 						errs <- err
 						return
 					}
 					next := RawCID([]byte(fmt.Sprint(g, "/", k)))
-					err = move(w, "state", next, cur, []byte(fmt.Sprint(g, "/", k)))
+					err = move(w, Pointer, next, cur, []byte(fmt.Sprint(g, "/", k)))
 					switch {
 					case err == nil:
 						mu.Lock()
@@ -212,10 +222,8 @@ func RunConcurrent(t *testing.T, eng Engine) {
 		if n != len(wins) {
 			t.Fatalf("the winners do not form one chain: %d of %d", n, len(wins))
 		}
-		wantPtr(t, writer(t, e, "a"), "state", []byte(at))
-		if !bytes.Equal(view(t, e, "a").At(), []byte(at)) {
-			t.Fatal("the durable state is not the chain's end")
-		}
+		wantPtr(t, writer(t, e, "a"), Pointer, []byte(at))
+		wantViewPtr(t, e, "a", []byte(at))
 		t.Logf("%d moves won, %d refused ErrPointerMoved", len(wins), moved.Load())
 	})
 

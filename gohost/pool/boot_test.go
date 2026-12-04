@@ -121,7 +121,7 @@ func TestBoot(t *testing.T) {
 				t.Fatal(err)
 			}
 			var ref *kernel.Refusal
-			if _, err := p.Boot(context.Background(), "node", src, args); !errors.As(err, &ref) || ref.Text != "dst not empty: it has a state" {
+			if _, err := p.Boot(context.Background(), "node", src, args); !errors.As(err, &ref) || ref.Text != "dst not empty: it has a log" {
 				t.Fatal(err)
 			}
 		})
