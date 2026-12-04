@@ -185,7 +185,6 @@ func TestBroadcastMinedBeforeHeader(t *testing.T) {
 // brings the proof and the instance hears it; a proof before its header is taken at once and mined in
 // the header step; a stream event lost is caught by the periodic reconcile.
 func TestBroadcastMined(t *testing.T) {
-	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := prepare(t, b, opts{})
 		a := arctest.New(t)

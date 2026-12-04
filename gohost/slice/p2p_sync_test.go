@@ -126,13 +126,13 @@ func (x *netHost) state() map[string]any {
 	return r.record
 }
 
-// sameState: x's and y's tm_demo states equal — tip, tail and view.
+// sameState: x's and y's tm_demo states equal — mined history, tail and view (overlay-facts).
 func sameState(x, y *netHost) bool {
 	a, b := x.state(), y.state()
 	if a == nil || b == nil {
 		return false
 	}
-	for _, k := range []string{"tipHeight", "tipAnchor", "tailDigest", "view"} {
+	for _, k := range []string{"mined", "tailDigest", "tailCount", "view"} {
 		ab, _ := dagcbor.Encode(a[k])
 		bb, _ := dagcbor.Encode(b[k])
 		if !bytes.Equal(ab, bb) {
@@ -151,7 +151,6 @@ func (w *testNet) converge(x, y *netHost) {
 // the mined history arrives with its proofs (B's node holds them mined at A's heights) and the tail with
 // it.
 func TestSyncLateRegister(t *testing.T) {
-	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		w := newNet(t, b)
 		a := w.add()
@@ -162,7 +161,11 @@ func TestSyncLateRegister(t *testing.T) {
 		w.admit(a, t2)
 		h2 := w.mined(a, t2)
 		w.admit(a, t3) // the tail
-		eventually(t, time.Minute, "a's state has its tip", func() bool { s := a.state(); return s != nil && s["tipHeight"] == int64(h2) })
+		eventually(t, time.Minute, "a's state has its mined history", func() bool {
+			s := a.state()
+			m, _ := s["mined"].(map[string]any)
+			return m != nil && m["count"] == int64(2)
+		})
 
 		bb := w.add() // registers tm_demo now
 		link(t, bb, a)
@@ -186,7 +189,6 @@ func TestSyncLateRegister(t *testing.T) {
 
 // N3: B stopped while A admits more (mined and unmined) → B catches up after its start.
 func TestSyncStoppedAndStarted(t *testing.T) {
-	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		w := newNet(t, b)
 		a, bb := w.add(), w.add()
@@ -209,7 +211,6 @@ func TestSyncStoppedAndStarted(t *testing.T) {
 // N3 (ruling 1): a missed admission — B not connected to A when A admits, so it never hears it — is
 // recovered from A's next state announcement once they connect.
 func TestSyncMissedAdmission(t *testing.T) {
-	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		w := newNet(t, b)
 		a, bb := w.add(), w.add()
@@ -229,7 +230,6 @@ func TestSyncMissedAdmission(t *testing.T) {
 // N3: A and B, not connected, each admit different transactions mined at different heights → connected,
 // both reach the same state, each with the other's history mined at its node.
 func TestSyncTwoHalvesConverge(t *testing.T) {
-	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		w := newNet(t, b)
 		a, bb := w.add(), w.add()
@@ -289,7 +289,7 @@ func TestSyncUnbackedState(t *testing.T) {
 		k, _ := ec.NewPrivateKey()
 		kw, _ := wallet.NewCompletedProtoWallet(k)
 		body := dagcbor.MustEncode(map[string]any{"view": map[string]any{"count": int64(9), "digest": bytes.Repeat([]byte{9}, 32)},
-			"tipHeight": int64(50), "tipAnchor": bytes.Repeat([]byte{7}, 32), "tailDigest": bytes.Repeat([]byte{5}, 32)})
+			"mined": map[string]any{"count": int64(50), "total": bytes.Repeat([]byte{7}, 32)}, "tailDigest": bytes.Repeat([]byte{5}, 32)})
 		time.Sleep(2 * time.Second) // GossipSub's mesh
 		for i := 0; i < 10; i++ {
 			frame, err := p2p.BeatFrame(ctx, kw, "tm_demo-live", body, time.Now().UnixMilli())

@@ -123,7 +123,6 @@ func TestConcurrency(t *testing.T) {
 // node's chain state record, which the old overlay loads through the `chain` import — both gone in
 // step 4. Set aside until the overlay is rebuilt on facts.
 func TestConcurrencyReads(t *testing.T) {
-	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := newEnv(t, b, opts{wait: 5 * time.Minute, kernels: 8})
 		e.overlays("ov1")

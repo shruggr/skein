@@ -87,7 +87,6 @@ func (e *env) readers(t *testing.T, c, n int, f func(i int)) {
 // C7: reads never wait for commits. The "slow topic program" of section C is a held commit turn:
 // a commit that lasts as long as the test wants.
 func TestReadsDoNotWait(t *testing.T) {
-	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := newEnv(t, b, opts{wait: 5 * time.Minute})
 		e.overlays("ov1", "ov2")

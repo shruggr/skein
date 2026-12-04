@@ -23,9 +23,9 @@ import (
 // transactions are missing and in what order they land is the overlay's and the node's; the host moves
 // bytes.
 //
-//   - Compared: our latest `<app>/topic/state/<topic>` fact with the peer's beat body. `tipHeight` and
-//     `tipAnchor` different (or on one side only) → block sync; `tailDigest` different → tail sync;
-//     `view` is not acted on. Equal tip and tail: nothing.
+//   - Compared: our latest `<app>/topic/state/<topic>` fact with the peer's beat body. `mined` ({count,
+//     total}: the topic's mined history, overlay-facts) different → block sync when the peer has any;
+//     `tailDigest` different → tail sync; `view` is not acted on. Equal mined and tail: nothing.
 //   - Bounded: one sync per (instance, topic) at a time; a peer is tried again only when something
 //     changed since its last attempt — its beat body, our state, or our header holder's tip. No timer of
 //     its own: the announce clock is the only clock.
@@ -37,17 +37,16 @@ const maxBlocks = 1000
 
 // stateOf: a topic state's fields as compared (the state fact's, or a beat body's).
 type stateOf struct {
-	tip       bool
-	tipHeight int64
-	tipAnchor []byte
-	tail      []byte
+	minedCount int64
+	minedTotal []byte
+	tail       []byte
 }
 
 func readState(m map[string]any) stateOf {
 	var s stateOf
-	if h, ok := m["tipHeight"].(int64); ok {
-		s.tip, s.tipHeight = true, h
-		s.tipAnchor, _ = m["tipAnchor"].([]byte)
+	if mined, ok := m["mined"].(map[string]any); ok {
+		s.minedCount, _ = mined["count"].(int64)
+		s.minedTotal, _ = mined["total"].([]byte)
 	}
 	s.tail, _ = m["tailDigest"].([]byte)
 	return s
@@ -71,9 +70,9 @@ func (s *Service) compare(n *node, topic string, b Beat, from peer.ID) {
 		}
 		rec := rows[len(rows)-1]
 		ours := readState(rec.record)
-		tipDiff := ours.tip != theirs.tip || ours.tipHeight != theirs.tipHeight || !bytes.Equal(ours.tipAnchor, theirs.tipAnchor)
+		minedDiff := ours.minedCount != theirs.minedCount || !bytes.Equal(ours.minedTotal, theirs.minedTotal)
 		tailDiff := !bytes.Equal(ours.tail, theirs.tail)
-		if !tipDiff && !tailDiff {
+		if !minedDiff && !tailDiff {
 			continue
 		}
 		var holder int64
@@ -103,7 +102,7 @@ func (s *Service) compare(n *node, topic string, b Beat, from peer.ID) {
 				s.mu.Unlock()
 			}()
 			got := 0
-			if tipDiff && theirs.tip {
+			if minedDiff && theirs.minedCount > 0 {
 				got += s.blockSync(n, x, from, holder)
 			}
 			if tailDiff {
@@ -139,28 +138,30 @@ func (s *Service) readJSON(handle, path, query string, v any) error {
 	return json.Unmarshal(body, v)
 }
 
-// blockSync: mined history from peer p (B1): our locator, the peer's agreed height, its admitted blocks
+// blockSync: mined history from peer p (B1): our locator (our running totals at the locator's heights,
+// the overlay's `/<app>/totals`), the peer's agreed height, its admitted blocks
 // from there up to the lower of its tip and our header holder's, and each transaction it lists that we
 // do not list at that height fetched and handed in, heights ascending, block order within. → how many
 // were handed in.
 func (s *Service) blockSync(n *node, x served, p peer.ID, holder int64) int {
 	var ours struct {
-		Anchors []struct {
+		Totals []struct {
 			Height int64  `json:"height"`
-			Anchor string `json:"anchor"`
-		} `json:"anchors"`
+			Count  int64  `json:"count"`
+			Total  string `json:"total"`
+		} `json:"totals"`
 	}
-	if err := s.readJSON(x.handle, "/"+x.app+"/anchors", "?topic="+url.QueryEscape(x.name), &ours); err != nil {
+	if err := s.readJSON(x.handle, "/"+x.app+"/totals", "?topic="+url.QueryEscape(x.name), &ours); err != nil {
 		s.log.Warn("p2p: our locator", "handle", x.handle, "topic", x.name, "error", err)
 		return 0
 	}
-	loc := make([]any, 0, len(ours.Anchors))
-	for _, a := range ours.Anchors {
-		b, err := hex.DecodeString(a.Anchor)
+	loc := make([]any, 0, len(ours.Totals))
+	for _, a := range ours.Totals {
+		b, err := hex.DecodeString(a.Total)
 		if err != nil {
 			continue
 		}
-		loc = append(loc, map[string]any{"height": a.Height, "anchor": b})
+		loc = append(loc, map[string]any{"height": a.Height, "count": a.Count, "total": b})
 	}
 	ans, err := s.frame(n, p, x.name, map[string]any{"kind": "locator", "topic": x.name, "locator": loc})
 	if err != nil {

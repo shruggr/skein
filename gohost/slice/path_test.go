@@ -3,6 +3,7 @@ package slice
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -166,7 +167,6 @@ func TestPath(t *testing.T) {
 // a BEEF built from the node's chain state record, which the old overlay loads through the `chain`
 // import — both gone in step 4. Set aside until the overlay is rebuilt on facts.
 func TestPathReads(t *testing.T) {
-	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := newEnv(t, b, opts{})
 		e.overlays("ov1")
@@ -215,10 +215,10 @@ func refusalOf(t testing.TB, c pool.Committed) (string, bool) {
 	return "", false
 }
 
-// C2: a header alone commits nothing in the instance; the proof reaches it, places the output,
-// and runs no topic again.
+// C2: a header alone commits nothing in the instance; a proof before its header is taken at the node and
+// reaches the instance only with its header (overlay-facts: the 425 early proof is gone since
+// plan-facts-index step 4); then it is placed (/admitted, /totals) and no topic runs again.
 func TestMined(t *testing.T) {
-	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := newEnv(t, b, opts{})
 		e.overlays("ov1")
@@ -231,35 +231,23 @@ func TestMined(t *testing.T) {
 		if v0 != "admitted" {
 			t.Fatalf("verdict %q", v0)
 		}
-		sameJSON(t, e.get("/@ov1/overlay/anchors?topic=tm_demo").body, `{"topic":"tm_demo","anchors":[]}`)
+		sameJSON(t, e.get("/@ov1/overlay/totals?topic=tm_demo").body, `{"topic":"tm_demo","totals":[]}`)
 		e.settle("ov1", time.Minute)
 
-		// A proof before its header: refused at the node, nothing anywhere.
+		// The header of a block with no topic transaction proven in it: one commit at the node (a
+		// `chain/headers` event), none in ov1.
 		h2 := e.mine(other) // height 2
 		h3 := e.mine(tk)    // height 3
 		nN, nO, evN := e.tipN(node), e.tipN("ov1"), len(e.nodeEvents("ov1"))
-		c, err := e.h.Chain().OfferProof(ctx, chain.Proof{Txid: hexID(tk), Path: tk.MerklePath.Bytes()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if code, refused := refusalOf(t, c); !refused || code != "ERR_EARLY_PROOF" {
-			t.Fatalf("an early proof: %q %v", code, refused)
-		}
-		if e.tipN(node) != nN || e.tipN("ov1") != nO {
-			t.Fatal("an early proof wrote something")
-		}
-
-		// The headers alone: one commit at the node (a `chain/headers` event), none in ov1.
-		tip, cm, err := e.h.Chain().TakeHeaders(ctx, 0, [][]byte{h2, h3})
-		if err != nil || !tip.Moved || tip.Height != 3 {
+		tip, cm, err := e.h.Chain().TakeHeaders(ctx, 0, [][]byte{h2})
+		if err != nil || !tip.Moved || tip.Height != 2 {
 			t.Fatalf("headers: %+v %v", tip, err)
 		}
 		if _, refused := refusalOf(t, cm); refused {
-			t.Fatal("the node refused the headers")
+			t.Fatal("the node refused the header")
 		}
-		nes := e.entriesAfter(node, nN)
-		if len(nes) != 1 || nes[0].name() != "chain/headers" {
-			t.Fatalf("node: %d new entries after the headers", len(nes))
+		if nes := e.entriesAfter(node, nN); len(nes) != 1 || nes[0].name() != "chain/headers" {
+			t.Fatalf("node: %d new entries after the header", len(nes))
 		}
 		e.settle("ov1", time.Minute)
 		if e.tipN("ov1") != nO || len(e.nodeEvents("ov1")) != evN {
@@ -269,9 +257,10 @@ func TestMined(t *testing.T) {
 			t.Fatalf("a header alone changed the verdict: %q %v", v, p)
 		}
 
-		// The proof: the node commits `mined`; ov1 hears it once; placed; no topic runs again.
+		// A proof before its header (plan-facts-index step 4): taken and committed at the node, recorded
+		// by its root; ov1 hears nothing yet.
 		nN = e.tipN(node)
-		c, err = e.h.Chain().OfferProof(ctx, chain.Proof{Txid: hexID(tk), Path: tk.MerklePath.Bytes()})
+		c, err := e.h.Chain().OfferProof(ctx, chain.Proof{Txid: hexID(tk), Path: tk.MerklePath.Bytes()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -281,9 +270,28 @@ func TestMined(t *testing.T) {
 		if nes := e.entriesAfter(node, nN); len(nes) != 1 || nes[0].name() != "chain/proof" {
 			t.Fatalf("node: %d new entries after the proof", len(nes))
 		}
+		e.settle("ov1", time.Minute)
+		if e.tipN("ov1") != nO || len(e.nodeEvents("ov1")) != evN {
+			t.Fatal("a proof before its header reached ov1")
+		}
+
+		// Its header: the node mines tk in the header step; ov1 hears `mined` once; placed; no topic
+		// runs again.
+		nN = e.tipN(node)
+		tip, cm, err = e.h.Chain().TakeHeaders(ctx, 0, [][]byte{h3})
+		if err != nil || !tip.Moved || tip.Height != 3 {
+			t.Fatalf("headers: %+v %v", tip, err)
+		}
+		if _, refused := refusalOf(t, cm); refused {
+			t.Fatal("the node refused the header")
+		}
+		if nes := e.entriesAfter(node, nN); len(nes) != 1 || nes[0].name() != "chain/headers" {
+			t.Fatalf("node: %d new entries after the header", len(nes))
+		}
 		if st := e.fact(node, "chain/tx/"+hexID(tk)); st == nil || st.record["status"] != "mined" || st.record["height"] != int64(3) {
 			t.Fatalf("node fact: %v", st)
 		}
+		e.settle("ov1", time.Minute)
 		evs := e.nodeEvents("ov1")
 		if len(evs) != evN+1 {
 			t.Fatalf("node events for ov1: %d, want %d", len(evs), evN+1)
@@ -295,16 +303,15 @@ func TestMined(t *testing.T) {
 			c0["block"] != h3hash.String() || c0["offset"] != int64(1) {
 			t.Fatalf("the mined event: %v", chg)
 		}
-		e.settle("ov1", time.Minute)
 		if e.tipN("ov1") != nO+1 {
-			t.Fatalf("ov1: %d new entries after the proof, want 1", e.tipN("ov1")-nO)
+			t.Fatalf("ov1: %d new entries after the header, want 1", e.tipN("ov1")-nO)
 		}
 		e.exactly("ov1")
 		if v, p := e.verdict("ov1", tk); v != "admitted" || p != vp0 {
 			t.Fatalf("the topic ran again: %q %v (was %v)", v, p, vp0)
 		}
 
-		// Placed: /admitted lists its block, the BUMP proves it on the test's headers; anchors moved.
+		// Placed: /admitted lists its block, the BUMP proves it on the test's headers; the totals moved.
 		var adm struct {
 			Blocks []struct {
 				Height    int      `json:"height"`
@@ -329,18 +336,23 @@ func TestMined(t *testing.T) {
 		if ok, _ := e.tr.IsValidRootForHeight(ctx, root, 3); err != nil || !ok {
 			t.Fatal("the BUMP of /overlay/admitted does not prove the block")
 		}
-		var anc struct {
+		// The running total: one transaction mined at 3, its txid (internal byte order) the XOR.
+		var tot struct {
 			Genesis int `json:"genesisHeight"`
 			Tip     int `json:"tipHeight"`
-			Anchors []struct {
+			Totals  []struct {
 				Height int    `json:"height"`
-				Anchor string `json:"anchor"`
-			} `json:"anchors"`
+				Count  int    `json:"count"`
+				Total  string `json:"total"`
+			} `json:"totals"`
 		}
-		an := e.get("/@ov1/overlay/anchors?topic=tm_demo")
-		if json.Unmarshal(an.body, &anc) != nil || anc.Genesis != 3 || anc.Tip != 3 || len(anc.Anchors) != 1 ||
-			anc.Anchors[0].Height != 3 || len(anc.Anchors[0].Anchor) != 64 {
-			t.Fatalf("/overlay/anchors: %s", an)
+		tr := e.get("/@ov1/overlay/totals?topic=tm_demo")
+		if json.Unmarshal(tr.body, &tot) != nil || tot.Genesis != 3 || tot.Tip != 3 || len(tot.Totals) != 1 ||
+			tot.Totals[0].Height != 3 || tot.Totals[0].Count != 1 || tot.Totals[0].Total != hex.EncodeToString(tk.TxID()[:]) {
+			t.Fatalf("/overlay/totals: %s", tr)
+		}
+		if m, _ := e.fact("ov1", "overlay/topic/state/tm_demo").record["mined"].(map[string]any); m == nil || m["count"] != int64(1) || !bytes.Equal(m["total"].([]byte), tk.TxID()[:]) {
+			t.Fatalf("the state's mined total: %v", m)
 		}
 
 		// The lookup's BEEF now carries tk's proof.

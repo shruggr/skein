@@ -136,7 +136,6 @@ func TestHeaderFollower(t *testing.T) {
 // proven on one branch is reverted when a heavier branch from below its block comes (the node's
 // `seen`, reason `reorged`, told to the watcher). Set aside with the other overlay tests.
 func TestHeaderFollowerWatcher(t *testing.T) {
-	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := newEnv(t, b, opts{})
 		e.overlays("ov0")

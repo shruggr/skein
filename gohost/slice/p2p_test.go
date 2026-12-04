@@ -194,7 +194,6 @@ func TestPeersRegisteredAndLive(t *testing.T) {
 // N2: a transaction submitted at A is announced, fetched from A over libp2phttp and admitted at B, and
 // B announces it in turn (C, linked to B alone, has it from B).
 func TestPeersAdmission(t *testing.T) {
-	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		hs := network(t, b, 3)
 		a, bb, c := hs[0], hs[1], hs[2]
@@ -214,7 +213,6 @@ func TestPeersAdmission(t *testing.T) {
 // announced; B fetches the child, whose BEEF from A carries the unmined parent, and admits both
 // (tm_chain_demo: the child's input 0 is the parent's coin).
 func TestPeersChildOfUnheardParent(t *testing.T) {
-	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		hs := network(t, b, 2)
 		a, bb := hs[0], hs[1]
@@ -294,7 +292,6 @@ func TestPeersRestartAndLeave(t *testing.T) {
 // routes.zig syncTx) is a BEEF built from the node's chain state record, which the old overlay loads
 // through the `chain` import — both gone in step 4. Set aside until the overlay is rebuilt on facts.
 func TestPeersAdmittedAfterRestart(t *testing.T) {
-	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		hs := network(t, b, 2)
 		a, bb := hs[0], hs[1]
