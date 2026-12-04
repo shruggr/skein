@@ -538,7 +538,8 @@ func TestChainService(t *testing.T) {
 		app := asCID(t, ok(t)(k.Op("put", map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})))
 		svc := map[string]any{"kind": "event", "name": "next/svc", "service": "chain", "handler": "next.main.event"}
 		submit := map[string]any{"kind": "request", "path": "/submit", "role": "anyone", "checks": []any{"chain.beef"}, "callback": "next/svc", "answer": "/read"}
-		genesis(t, k, "glue", []any{row, svc, submit}, map[string]any{"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": []any{"chain"}}})
+		state := map[string]any{"kind": "request", "path": "/state", "role": "anyone", "checks": []any{"next.main.chainevents"}, "handler": "next.main.handle"}
+		genesis(t, k, "glue", []any{row, svc, submit, state}, map[string]any{"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": []any{"chain"}}})
 		tip := asCID(t, ok(t)(k.Tip()))
 		req := func(path string, body []byte) map[string]any {
 			return map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}}, "time": []any{3, 0}}
@@ -558,6 +559,9 @@ func TestChainService(t *testing.T) {
 				return nil, err
 			}
 			asked = append(asked, m)
+			if m["op"] == "events" {
+				return dagcbor.Encode(map[string]any{"rows": []any{map[string]any{"name": "chain/tip"}}})
+			}
 			return dagcbor.Encode(map[string]any{"pass": map[string]any{"ticket": ticket}})
 		}}
 		w2, _ := s.Writer("glue")
@@ -581,11 +585,16 @@ func TestChainService(t *testing.T) {
 		if err := k.OpenView(v, peers); err != nil {
 			t.Fatal(err)
 		}
-		// On a view: the same hand-off (plan-facts-index step 4: no `chain` import, no {op: "state"}).
+		// On a view: the same hand-off, and the `chain` import {op: "events"} (overlay-facts step 1):
+		// the peer's rows.
 		if _, isMap := asMap(t, ok(t)(k.Check(req("/submit", beef))))["handoff"].(map[string]any); !isMap {
 			t.Fatal("no hand-off on a view")
 		}
-		if len(asked) != 2 || asked[1]["op"] != "register" {
+		seen := asMap(t, asMap(t, ok(t)(k.Check(req("/state", []byte{}))))["refused"])
+		if seen["status"] != int64(418) || seen["reason"] != "rows 1 chain/tip" {
+			t.Fatalf("%v", seen)
+		}
+		if len(asked) != 3 || asked[1]["op"] != "register" || asked[2]["op"] != "events" || asked[2]["name"] != "chain/tip" || asked[2]["latest"] != true {
 			t.Fatalf("%v", asked)
 		}
 		k.Close()

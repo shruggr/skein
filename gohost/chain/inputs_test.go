@@ -265,6 +265,10 @@ func TestNoNode(t *testing.T) {
 		if !contains(ref["reason"], "the chain node node has no state") {
 			t.Fatal(ref)
 		}
+		seen := v.expectRefused(v.submit(context.Background(), "ov", "/state", nil).reply, 418, "ERR_SEEN")
+		if seen["reason"] != "error chain: the chain service failed: chain: the chain node node has no state" {
+			t.Fatal(seen)
+		}
 		if _, err := New(v.p, Config{Network: "regtest"}); err == nil {
 			t.Fatal("no node taken")
 		}
@@ -470,6 +474,28 @@ func TestNested(t *testing.T) {
 		v.one(v.submit(context.Background(), "ov", "/submit", beefOf(t, v.chain.spend(f, 0, 900))))
 		if v.p.Stats().Nested != before+1 {
 			t.Fatalf("%+v", v.p.Stats())
+		}
+	})
+}
+
+// overlay-facts step 1: an instance's check reads the node's facts by name through the `chain` import
+// ({op: "events"}): the rows of the node's own index on a nested view of the node (no slot, nothing
+// written at the node); none before the node holds a header, the latest chain/tip after.
+func TestEvents(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		v := newEnv(t, e, envOpt{size: 1})
+		v.instance("ov")
+		n := v.logLen(node)
+		before := v.p.Stats().Nested
+		if seen := v.expectRefused(v.submit(context.Background(), "ov", "/state", nil).reply, 418, "ERR_SEEN"); seen["reason"] != "rows 0 -" {
+			t.Fatal(seen)
+		}
+		if v.p.Stats().Nested != before+1 || v.logLen(node) != n {
+			t.Fatalf("%+v", v.p.Stats())
+		}
+		v.headers(v.chain.empty())
+		if seen := v.expectRefused(v.submit(context.Background(), "ov", "/state", nil).reply, 418, "ERR_SEEN"); seen["reason"] != "rows 1 chain/tip" {
+			t.Fatal(seen)
 		}
 	})
 }

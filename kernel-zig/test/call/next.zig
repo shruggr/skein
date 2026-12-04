@@ -11,6 +11,11 @@
 //!   unspent     a recheck: refuses ("already spent") when the head next/spent is set, else passes
 //!   read        a read row's handler: {status: 200, body: dag-cbor {read: path}}
 //!   fakepass    (WP-K5) a check claiming a registration of its own: {pass: {ticket: <16 bytes>}}
+//!   chainevents (overlay-facts step 1) the `chain` import with the arg's `frame` (default {op:
+//!               "events", name: "chain/tip", latest: true}): as a check or a recheck, a refusal
+//!               saying what it saw — {reject: {status: 418, code: "ERR_SEEN", reason: "rows <n>
+//!               <last row's name | ->" | "error <the import's error>"}}; as a read or a plain call,
+//!               {status: 200, body: dag-cbor {rows} | {error}}
 //! As a step (input kind "step"), by `args.fn`:
 //!   handle      {status: 200, type: "application/cbor", body: dag-cbor {path, caller?, body?}};
 //!               path /spend advances next/spent; path /ping emits the fact next/ping; path /watch
@@ -24,6 +29,7 @@
 //!   deadline    calls the old `deadline` import: answers with what it returned (52: unknown)
 //!   emitkey     emits a message to a key: answers with the error
 //!   event       an event row's handler: advances next/event to the event record
+//!   chainstep   (overlay-facts step 1) the `chain` import from a step: answers {rows} | {error}
 const std = @import("std");
 const cbor = @import("cbor");
 const Value = cbor.Value;
@@ -41,6 +47,7 @@ const sk = struct {
     extern "skein" fn deadline(until: i64) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
+    extern "skein" fn chain(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
 };
 
 fn io() std.Io {
@@ -109,6 +116,41 @@ fn wrap(a: std.mem.Allocator, key: []const u8, v: Value) Value {
     var m = cbor.MapBuilder.init(a);
     m.put(key, v) catch fail("oom");
     return m.value();
+}
+
+/// The `chain` import with `frame` (null: {op: "events", name: "chain/tip", latest: true}): the
+/// decoded rows, or the error text.
+const Seen = union(enum) { rows: Value, err: []const u8 };
+fn chainEvents(a: std.mem.Allocator, frame: ?Value) Seen {
+    const f = frame orelse blk: {
+        var m = cbor.MapBuilder.init(a);
+        m.put("op", cbor.string("events")) catch fail("oom");
+        m.put("name", cbor.string("chain/tip")) catch fail("oom");
+        m.put("latest", .{ .bool = true }) catch fail("oom");
+        break :blk m.value();
+    };
+    const b = cbor.encode(a, f) catch fail("encode");
+    const n = sk.chain(b.ptr, @intCast(b.len), &scratch, 0);
+    if (n < 0) return .{ .err = a.dupe(u8, lastError()) catch fail("oom") };
+    return .{ .rows = cbor.decode(a, result(a, n, "chain")) catch fail("decode") };
+}
+
+fn seenText(a: std.mem.Allocator, x: Seen) []const u8 {
+    return switch (x) {
+        .err => |e| std.fmt.allocPrint(a, "error {s}", .{e}) catch fail("oom"),
+        .rows => |r| blk: {
+            const items = if (r == .array) r.array else &[_]Value{};
+            const last = if (items.len > 0) Value.str(items[items.len - 1].get("name")) orelse "?" else "-";
+            break :blk std.fmt.allocPrint(a, "rows {d} {s}", .{ items.len, last }) catch fail("oom");
+        },
+    };
+}
+
+fn seenValue(a: std.mem.Allocator, x: Seen) Value {
+    return switch (x) {
+        .err => |e| wrap(a, "error", cbor.string(e)),
+        .rows => |r| wrap(a, "rows", r),
+    };
 }
 
 pub fn main() u8 {
@@ -202,6 +244,10 @@ pub fn main() u8 {
         advance("next/event", Value.cidOf(args.get("event")) orelse fail("no event"));
         return 0;
     }
+    if (std.mem.eql(u8, func, "chainstep")) {
+        answer(a, seenValue(a, chainEvents(a, null)));
+        return 0;
+    }
     fail("no such fn");
 }
 
@@ -243,6 +289,21 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
             r.put("reason", cbor.string("already spent")) catch fail("oom");
             write(a, wrap(a, "reject", r.value()));
         } else write(a, wrap(a, "pass", .{ .map = &.{} }));
+    } else if (std.mem.eql(u8, func, "chainevents")) {
+        const frame: ?Value = if (arg == .map) (if (arg.get("frame")) |f| (if (f == .map) f else null) else null) else null;
+        const seen = chainEvents(a, frame);
+        if (in.get("check") != null) {
+            var r = cbor.MapBuilder.init(a);
+            r.put("status", cbor.int(418)) catch fail("oom");
+            r.put("code", cbor.string("ERR_SEEN")) catch fail("oom");
+            r.put("reason", cbor.string(seenText(a, seen))) catch fail("oom");
+            write(a, wrap(a, "reject", r.value()));
+        } else {
+            var m = cbor.MapBuilder.init(a);
+            m.put("status", cbor.int(200)) catch fail("oom");
+            m.put("body", .{ .bytes = cbor.encode(a, seenValue(a, seen)) catch fail("encode") }) catch fail("oom");
+            write(a, m.value());
+        }
     } else if (std.mem.eql(u8, func, "fakepass")) {
         write(a, wrap(a, "pass", wrap(a, "ticket", .{ .bytes = &([_]u8{7} ** 16) })));
     } else if (std.mem.eql(u8, func, "read")) {

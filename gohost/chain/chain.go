@@ -7,9 +7,12 @@
 // callback}`); this package runs the NODE's CHECK of the register arrival on a nested view (any
 // number at once), keeps the node's READY under a ticket of that CHECK, and when the instance's
 // CHECK ends in a hand-off commits those READYs on the node's commit queue — the one ordering point,
-// where the node rechecks what can go stale. (plan-facts-index step 4: no `{op: "state"}` — the
-// node's chain state is its facts, read with the kernel's `events`.) It also hands the node its other inputs: headers (through the host's header holder), proofs, and
-// broadcasts what the node records to a Broadcaster.
+// where the node rechecks what can go stale. While an instance's unlogged call (a check at CHECK, a
+// read) asks for the node's facts (`{op: "events", …query}`, the kernel's `chain` import; never a
+// step: the kernel refuses it there), this package reads them with the kernel's `events` on a nested
+// VIEW of the node and hands the rows back as they are (overlay-facts step 1). It also hands the
+// node its other inputs: headers (through the host's header holder), proofs, and broadcasts what
+// the node records to a Broadcaster.
 //
 // Nothing here reads a BEEF, a transaction, a header or a merkle path, signs anything, or decides
 // which transaction is valid or which claim wins: the node's own code does. Nothing of the node's
@@ -81,7 +84,7 @@ func New(p *pool.Pool, c Config) (*Service, error) {
 // Node: the node's handle.
 func (s *Service) Node() string { return s.node }
 
-var errWant = errors.New(`chain: want {op: "register", body: <bytes>, callback: <text>}`)
+var errWant = errors.New(`chain: want {op: "register", body: <bytes>, callback: <text>} | {op: "events", …query}`)
 
 // Answer: the kernel's `chain` request (K5) — the pool's Config.Chain. v is the dag-cbor map the
 // kernel sent; the answer a dag-cbor map, or an error whose text the kernel carries in its refusal
@@ -101,8 +104,38 @@ func (s *Service) Answer(ctx context.Context, from *pool.Asker, v []byte) ([]byt
 			return nil, errWant
 		}
 		return s.register(ctx, from, body, callback)
+	case "events":
+		q := make(map[string]any, len(m))
+		for k, x := range m {
+			if k != "op" {
+				q[k] = x
+			}
+		}
+		return s.events(ctx, from, q)
 	}
 	return nil, errWant
+}
+
+// events: the node's facts for an unlogged call: the kernel's `events` with q on a nested VIEW of the
+// node (no slot, never waits; no node code runs) → {rows: <the node kernel's answer as given>}. The
+// asking kernel checked the frame (an events query under chain/); the node's kernel checks the query.
+func (s *Service) events(ctx context.Context, from *pool.Asker, q map[string]any) ([]byte, error) {
+	var r kernel.Reply
+	err := from.View(ctx, s.node, func(c *pool.Call) error {
+		var err error
+		r, err = c.Op("events", q)
+		return err
+	})
+	if errors.Is(err, pool.ErrNoState) {
+		return nil, fmt.Errorf("chain: the chain node %s has no state", s.node)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("chain: the node's events: %w", err)
+	}
+	if r.Error != "" {
+		return nil, fmt.Errorf("chain: the node's events: %s", r.Error)
+	}
+	return dagcbor.Encode(map[string]any{"rows": dagcbor.Raw(r.OK)})
 }
 
 // register: the node's CHECK of the register arrival on a nested view; READY kept under a ticket of

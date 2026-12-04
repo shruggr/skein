@@ -321,11 +321,14 @@ const World = struct {
     /// WP-K2: emit notices counted (a test sets `rt.peers.emit = World.emit_`).
     emits: usize = 0,
     /// WP-K5: the stand-in for the host's chain service (`Peers.chain`, chain_): every request it was
-    /// asked (dag-cbor), and what it answers — `chain_fail` a failure text; a register →
-    /// `chain_reply` as given, else {pass: {ticket: 16 × the request's number}}.
+    /// asked (dag-cbor), and what it answers — `chain_fail` a failure text; `{op: "events"}` →
+    /// `chain_events` as given, else {rows: chain_rows}; a register → `chain_reply` as given, else
+    /// {pass: {ticket: 16 × the request's number}}.
     chain_asked: std.ArrayListUnmanaged([]const u8) = .empty,
     chain_fail: ?[]const u8 = null,
     chain_reply: ?Value = null,
+    chain_events: ?Value = null,
+    chain_rows: []const Value = &.{},
     chain_n: u8 = 0,
 
     fn a(w: *World) std.mem.Allocator {
@@ -352,6 +355,12 @@ const World = struct {
         const w: *World = @ptrCast(@alignCast(ctx));
         try w.chain_asked.append(w.a(), try cbor.encode(w.a(), req));
         if (w.chain_fail) |t| return .{ .failed = t };
+        if (std.mem.eql(u8, Value.str(req.get("op")) orelse "", "events")) {
+            if (w.chain_events) |v| return .{ .answer = v };
+            var m = cbor.MapBuilder.init(al);
+            try m.put("rows", .{ .array = try al.dupe(Value, w.chain_rows) });
+            return .{ .answer = m.value() };
+        }
         if (w.chain_reply) |v| return .{ .answer = v };
         w.chain_n += 1;
         var t = cbor.MapBuilder.init(al);
@@ -2738,6 +2747,10 @@ fn k5Rows(a: std.mem.Allocator) ![]const Value {
         try row(a, &.{ req, .{ "path", S("/handled") }, any, .{ "checks", try strs(a, &.{"chain.beef"}) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ req, .{ "path", S("/rechecked") }, any, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "recheck", S("chain.beef") }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/beefev") }, .{ "checks", try strs(a, &.{"chain.beef"}) }, .{ "handler", S("next.main.event") } }),
+        try row(a, &.{ req, .{ "path", S("/state") }, any, .{ "checks", try strs(a, &.{"next.main.chainevents"}) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ req, .{ "path", S("/state-recheck") }, any, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "recheck", S("next.main.chainevents") }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ req, .{ "path", S("/state-step") }, any, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.chainstep") } }),
+        try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/state-read") }, any, .{ "handler", S("next.main.chainevents") } }),
     });
     return rows.items;
 }
@@ -3329,4 +3342,88 @@ test "skein next (WP-K12): a `signed` request is admitted once — its other-S c
     // … and is the same signed request: refused.
     const r = try w.check(flipped);
     try testing.expect(r == .refused and std.mem.eql(u8, r.refused.code.?, "ERR_REPLAYED"));
+}
+
+/// What the `chainevents` check saw (its refusal's reason).
+fn seenBy(w: *World, path: []const u8) ![]const u8 {
+    const c = try w.check(try plain(w.a(), path, "x"));
+    try refusedWith(c, 418, "ERR_SEEN");
+    return c.refused.reason;
+}
+
+/// A kernel call of `chainevents` with `frame`: what it answered ({rows} | {error}).
+fn chainCall(w: *World, frame: Value) !Value {
+    const a = w.a();
+    const cr = try w.rt.call(a, w.prog, "chainevents", try cbor.encode(a, try row(a, &.{.{ "frame", frame }})), null, 1);
+    try testing.expect(cr.ok);
+    return cbor.decode(a, (scheduler.Answer.of(a, cr.result) orelse return error.NoAnswer).body);
+}
+
+test "overlay-facts step 1: the chain import {op: events} — the node's facts through the service in a check, a read and a kernel call; refused in a step and a recheck; the grant, the frame, the name and the answer checked; nothing recorded" {
+    const w = try k5World(true, &.{});
+    defer w.deinit();
+    const a = w.a();
+    try testing.expectEqualStrings("rows 0 -", try seenBy(w, "/state"));
+    w.chain_rows = &.{try row(a, &.{ .{ "name", S("chain/tip") }, .{ "record", try row(a, &.{.{ "height", cbor.int(7) }}) } })};
+    try testing.expectEqualStrings("rows 1 chain/tip", try seenBy(w, "/state"));
+    // The request: the frame as the program gave it.
+    const q0 = try w.asked(0);
+    try testing.expectEqual(@as(usize, 3), q0.map.len);
+    try testing.expectEqualStrings("events", q0.get("op").?.string);
+    try testing.expectEqualStrings("chain/tip", q0.get("name").?.string);
+    try testing.expect(q0.get("latest").?.bool);
+    // A read row's handler.
+    const rd = try w.check(try plain(a, "/state-read", ""));
+    try testing.expect(rd == .read);
+    const rows = (try cbor.decode(a, rd.read.answer.body)).get("rows").?;
+    try testing.expectEqual(@as(usize, 1), rows.array.len);
+    try testing.expectEqual(@as(i128, 7), Value.intOf(rows.array[0].get("record").?.get("height")).?);
+    // A kernel call, by prefix.
+    const pre = try chainCall(w, try row(a, &.{ .{ "op", S("events") }, .{ "prefix", S("chain/tx/") } }));
+    try testing.expectEqual(@as(usize, 1), pre.get("rows").?.array.len);
+    try testing.expectEqualStrings("chain/tx/", (try w.asked(w.chain_asked.items.len - 1)).get("prefix").?.string);
+    const asked = w.chain_asked.items.len;
+    // A step: refused (and its in-VM callees, which run on the step's host).
+    const st = try w.arrive(try plain(a, "/state-step", "x"));
+    try testing.expectEqualStrings("chain: a step reads only what its instance holds", (try bodyOf(a, st.answer)).get("error").?.string);
+    // A recheck: refused (the COMMIT's refusal carries what the recheck saw).
+    const rc = try w.check(try plain(a, "/state-recheck", "x"));
+    const ro = try w.commit(rc.ready);
+    try testing.expect(ro == .refused);
+    try testing.expectEqualStrings("error chain: a step reads only what its instance holds", ro.refused.reason);
+    try testing.expectEqual(asked, w.chain_asked.items.len);
+    // The frame: only {op: "events", …a query}; only names under chain/.
+    const want = "chain: want {op: \"events\", name: <a name> | prefix: <a name prefix>, after?, limit?, latest?}";
+    try testing.expectEqualStrings(want, (try chainCall(w, try row(a, &.{.{ "op", S("state") }}))).get("error").?.string);
+    try testing.expectEqualStrings(want, (try chainCall(w, try row(a, &.{.{ "op", S("events") }}))).get("error").?.string);
+    try testing.expectEqualStrings("chain: reads only the node's facts (names under chain/)", (try chainCall(w, try row(a, &.{ .{ "op", S("events") }, .{ "name", S("next/ping") } }))).get("error").?.string);
+    try testing.expectEqual(asked, w.chain_asked.items.len);
+    // The service's answer: a map with an array `rows`; its failure's text.
+    w.chain_events = try row(a, &.{.{ "nope", cbor.int(1) }});
+    try testing.expectEqualStrings("error chain: the chain service answered no {rows: [...]}", try seenBy(w, "/state"));
+    w.chain_events = null;
+    w.chain_fail = "node down";
+    try testing.expectEqualStrings("error chain: the chain service failed: node down", try seenBy(w, "/state"));
+    w.chain_fail = null;
+    w.rt.peers.chain = null;
+    try testing.expectEqualStrings("error chain: this host has no chain service", try seenBy(w, "/state"));
+    // Without the grant.
+    const nog = try k5World(false, &.{});
+    defer nog.deinit();
+    try testing.expectEqualStrings("error chain: next does not hold the chain service", try seenBy(nog, "/state"));
+    try testing.expectEqual(@as(usize, 0), nog.chain_asked.items.len);
+}
+
+test "overlay-facts step 1: the chain import in an instance with its own app chain — its own index; the service never asked" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var rows = std.array_list.Managed(Value).init(aa);
+    try rows.appendSlice(try stageRows(aa));
+    try rows.append(try row(aa, &.{ .{ "kind", S("request") }, .{ "path", S("/state") }, .{ "role", S("anyone") }, .{ "checks", try strs(aa, &.{"next.main.chainevents"}) }, .{ "handler", S("next.main.handle") } }));
+    const w = try World.initFull(testing.allocator, rows.items, true, &.{ "chain", "caller" }, try chainGrant(aa, "next"));
+    defer w.deinit();
+    w.chain_rows = &.{try row(w.a(), &.{.{ "name", S("chain/tip") }})};
+    try testing.expectEqualStrings("rows 0 -", try seenBy(w, "/state"));
+    try testing.expectEqual(@as(usize, 0), w.chain_asked.items.len);
 }

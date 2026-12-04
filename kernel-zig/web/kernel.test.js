@@ -395,7 +395,7 @@ test("kernel.js (WP-K4): a service event — flagged, its place and a block — 
   k.close();
 });
 
-test("kernel.js (WP-K5): the chain service — a handler-less row's chain.beef asks the host (`request(\"chain\")`) and CHECK hands off with its pass and the row, nothing written; a host with no chain service refuses 500 (plan-facts-index step 4: no `chain` import)", async () => {
+test("kernel.js (WP-K5): the chain service — a handler-less row's chain.beef asks the host (`request(\"chain\")`) and CHECK hands off with its pass and the row, nothing written; a host with no chain service refuses 500; the `chain` import {op: \"events\"} reads the node's facts through the host in a check (overlay-facts step 1)", async () => {
   const store = new MemoryStore();
   const peers = { notify() {} }; // no `request` yet: the glue's own default answers
   const k = await Kernel.load(readFileSync(WASM), { stores: { 1: store }, peers });
@@ -409,7 +409,8 @@ test("kernel.js (WP-K5): the chain service — a handler-less row's chain.beef a
   const app = call("put", { kind: "app", name: "next", programs: { main: prog } }).ok;
   const SVC = { kind: "event", name: "next/svc", service: "chain", handler: "next.main.event" };
   const SUBMIT = { kind: "request", path: "/submit", role: "anyone", checks: ["chain.beef"], callback: "next/svc", answer: "/read" };
-  const g = call("put", { kind: "genesis", identity: IDENTITY, handle: "glue", domain: "example.com", routes: [ROW, SVC, SUBMIT], heads: { "next/app": app }, services: { next: ["chain"] } });
+  const STATE = { kind: "request", path: "/state", role: "anyone", checks: ["next.main.chainevents"], handler: "next.main.handle" };
+  const g = call("put", { kind: "genesis", identity: IDENTITY, handle: "glue", domain: "example.com", routes: [ROW, SVC, SUBMIT, STATE], heads: { "next/app": app }, services: { next: ["chain"] } });
   call("append", { kind: "log", prev: null, n: 0, time: [1, 0], genesis: g.ok });
   decode(k.start());
   const tip = call("tip").ok;
@@ -421,13 +422,16 @@ test("kernel.js (WP-K5): the chain service — a handler-less row's chain.beef a
   assert.equal(none.ok.refused.status, 500);
   assert.equal(none.ok.refused.code, "ERR_CHECK");
   assert.equal(none.ok.refused.reason, "check chain.beef: the chain service failed: this host answers no chain");
+  const seenNone = call("check", req("/state", new Uint8Array()));
+  assert.equal(seenNone.ok.refused.reason, "error chain: the chain service failed: this host answers no chain");
 
   // A host whose chain service passes: the hand-off, the pass exactly as given, the row.
   const asked = [];
   const ticket = new Uint8Array(16).fill(5);
   peers.request = (op, v) => {
     asked.push([op, decode(v)]);
-    return op === "chain" ? { ok: encode({ pass: { ticket } }) } : { error: "no" };
+    if (op !== "chain") return { error: "no" };
+    return { ok: encode(decode(v).op === "events" ? { rows: [{ name: "chain/tip" }] } : { pass: { ticket } }) };
   };
   const h = call("check", req("/submit", beef));
   assert.ok(h.ok.handoff, JSON.stringify(h));
@@ -439,11 +443,15 @@ test("kernel.js (WP-K5): the chain service — a handler-less row's chain.beef a
   assert.equal(asked[0][0], "chain");
   assert.deepEqual(asked[0][1], { op: "register", body: beef, callback: "next/svc" });
   assert.equal(String(call("tip").ok), String(tip)); // nothing written
-  // On a view: the same hand-off.
+  // On a view: the same hand-off, and the import: the host's rows.
   k.close();
   k.stores[2] = store.snapshot();
   k.openView(2);
   assert.ok(call("check", req("/submit", beef)).ok.handoff);
+  const seen = call("check", req("/state", new Uint8Array()));
+  assert.equal(seen.ok.refused.status, 418);
+  assert.equal(seen.ok.refused.reason, "rows 1 chain/tip");
+  assert.deepEqual(asked[2], ["chain", { op: "events", name: "chain/tip", latest: true }]);
   k.close();
 });
 

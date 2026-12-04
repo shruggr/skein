@@ -220,6 +220,8 @@ pub const Fn = enum {
     off,
     take,
     @"error",
+    /// WP-K5 (overlay-facts step 1): the node's facts for an unlogged call (program.zig).
+    chain,
 };
 
 const wasi_first = @intFromEnum(Fn.args_sizes_get);

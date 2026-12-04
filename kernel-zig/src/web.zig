@@ -44,7 +44,7 @@
 //
 // Imports: `skein_engine` (engine_v8.zig), `skein_store` (web_store.zig), and `skein_peer`:
 // request(op, v) → the answer (blocking: `wallet`, the signer; WP-K5 `chain`, the chain service —
-// v dag-cbor {op: "register", body, callback}), notify(op, v) (emit: an event for the host to
+// v dag-cbor {op: "register", body, callback} | {op: "events", …query} → {rows}), notify(op, v) (emit: an event for the host to
 // carry out; answered: a request's thread came to rest after its commit; say), take.
 const std = @import("std");
 const cbor = @import("cbor");
