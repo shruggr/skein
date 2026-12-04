@@ -13,7 +13,8 @@
 //!   fakepass    (WP-K5) a check claiming a registration of its own: {pass: {ticket: <16 bytes>}}
 //! As a step (input kind "step"), by `args.fn`:
 //!   handle      {status: 200, type: "application/cbor", body: dag-cbor {path, caller?, body?}};
-//!               path /spend advances next/spent; path /ping emits the fact next/ping
+//!               path /spend advances next/spent; path /ping emits the fact next/ping; path /watch
+//!               emits the fact next/watching/<the body as text> (plan-facts-index step 5)
 //!   launch      launches a thread of `args.row.prog` on {fn: "child"}; awaits it unless the row's
 //!               `nowait`; answers with what it launched, or (resumed) what the child finished with
 //!   child       stdout "child"
@@ -126,6 +127,14 @@ pub fn main() u8 {
             const b = cbor.encode(a, wrap(a, "event", cbor.string("next/ping"))) catch fail("encode");
             break :blk b.ptr;
         }, @intCast((cbor.encode(a, wrap(a, "event", cbor.string("next/ping"))) catch fail("encode")).len), &scratch, 0), "emit");
+        // plan-facts-index step 5: a watch from app code — the fact next/watching/<the body as text>
+        // (body e.g. "tx/<txid>/svc": the host registers it with the node, callback next/svc).
+        if (std.mem.eql(u8, path, "/watch")) {
+            const tail = Value.bytesOf(args.get("body")) orelse fail("/watch: no body");
+            const name = std.mem.concat(a, u8, &.{ "next/watching/", tail }) catch fail("oom");
+            const b = cbor.encode(a, wrap(a, "event", cbor.string(name))) catch fail("encode");
+            _ = result(a, sk.emit(b.ptr, @intCast(b.len), &scratch, 0), "emit");
+        }
         var m = cbor.MapBuilder.init(a);
         m.put("path", cbor.string(path)) catch fail("oom");
         if (Value.bytesOf(args.get("caller"))) |c| m.put("caller", .{ .bytes = c }) catch fail("oom");
