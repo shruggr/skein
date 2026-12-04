@@ -98,10 +98,23 @@ func (s *Service) admission(n *node, x served, a admit, from peer.ID) {
 	}()
 }
 
-// fetch: one `{kind: "tx", topic, txid}` frame to peer p over libp2phttp (the topic named in
-// X-Topics) → its BEEF.
+// fetch: one `{kind: "tx", topic, txid}` frame to peer p → its BEEF.
 func (s *Service) fetch(n *node, p peer.ID, topic, txid string) ([]byte, error) {
-	frame, err := dagcbor.Encode(map[string]any{"kind": "tx", "topic": topic, "txid": txid})
+	m, err := s.frame(n, p, topic, map[string]any{"kind": "tx", "topic": topic, "txid": txid})
+	if err != nil {
+		return nil, err
+	}
+	beef, ok := m["beef"].([]byte)
+	if !ok || len(beef) == 0 {
+		return nil, errors.New("the peer does not hold it")
+	}
+	return beef, nil
+}
+
+// ask: one sync frame f to peer p over libp2phttp (SyncProtocol; X-Topics names the topic; a deadline of
+// Fetch) → the answer's bytes.
+func (s *Service) ask(n *node, p peer.ID, topic string, f map[string]any) ([]byte, error) {
+	frame, err := dagcbor.Encode(f)
 	if err != nil {
 		return nil, err
 	}
@@ -129,18 +142,7 @@ func (s *Service) fetch(n *node, p peer.ID, topic, txid string) ([]byte, error) 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("answered %d: %s", resp.StatusCode, b)
 	}
-	m, err := dagcbor.Map(b)
-	if err != nil {
-		return nil, fmt.Errorf("the answer is not a frame: %w", err)
-	}
-	if m["kind"] == "error" {
-		return nil, fmt.Errorf("the peer: %v", m["message"])
-	}
-	beef, ok := m["beef"].([]byte)
-	if !ok || len(beef) == 0 {
-		return nil, errors.New("the peer does not hold it")
-	}
-	return beef, nil
+	return b, nil
 }
 
 // parents: from the transaction and the announcement, the parents that matter (its inputs at

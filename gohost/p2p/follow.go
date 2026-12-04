@@ -165,6 +165,9 @@ func (s *Service) serve(x served) error {
 	if err := n.join(live, validateBeat(live), func(m *pubsub.Message) {
 		if b, err := readBeat(s.ctx, live, m.Data); err == nil {
 			n.keep(live, b, m.ReceivedFrom)
+			if !x.lookup {
+				s.compare(n, x.name, b, m.ReceivedFrom) // N3: behind this peer?
+			}
 		}
 	}); err != nil {
 		return err

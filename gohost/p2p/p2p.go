@@ -23,6 +23,10 @@
 //     topic named in X-Topics), its parents worked out from the transaction and the announcement, then
 //     handed to the instance's sync row `/<app>/sync` (unsigned, as any arrival of bytes). A parent
 //     mined and not held is block sync's (a later step): logged; the instance's check refuses the child.
+//   - A peer's announced topic state that differs from ours starts one sync with it (N3, sync.go): mined
+//     history by the overlay's `locator` and `admitted` frames, the unmined tail by its `tail` frame,
+//     each transaction we lack fetched with `tx` and handed in at `/<app>/sync`. It is how a host that
+//     joined late, was offline, or missed an announcement catches up.
 //   - A peer's fetch is answered by the node: X-Topics names the topic, the instance on this node that
 //     serves it answers the frame through its read row `/<app>/syncFrame` (a read of its state).
 //
@@ -108,6 +112,9 @@ type Service struct {
 	byHandle map[string]*node
 	served   map[string]served
 	pending  map[string]*fetching // handle ‖ txid → an announced transaction being fetched
+	syncing  map[string]bool      // handle ‖ topic → a sync with a peer under way (N3)
+	tried    map[string]string    // handle ‖ topic ‖ peer → the last attempt's key (its beat, our state, our header tip)
+	attempts map[string]int       // handle ‖ topic → syncs started
 
 	// Test hooks (nil in use).
 	onSynced func(handle, txid string, status int, body []byte)
@@ -152,7 +159,8 @@ func New(c Config) (*Service, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{c: c, log: log, ctx: ctx, cancel: cancel, wakes: make(chan wakeUp, 1024),
-		nodes: map[peer.ID]*node{}, byHandle: map[string]*node{}, served: map[string]served{}, pending: map[string]*fetching{}}, nil
+		nodes: map[peer.ID]*node{}, byHandle: map[string]*node{}, served: map[string]served{}, pending: map[string]*fetching{},
+		syncing: map[string]bool{}, tried: map[string]string{}, attempts: map[string]int{}}, nil
 }
 
 // Notices: the service's part of the host's one notice sink (host.Config.Notices). A wake-up only:
