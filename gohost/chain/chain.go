@@ -7,8 +7,8 @@
 // callback}`); this package runs the NODE's CHECK of the register arrival on a nested view (any
 // number at once), keeps the node's READY under a ticket of that CHECK, and when the instance's
 // CHECK ends in a hand-off commits those READYs on the node's commit queue — the one ordering point,
-// where the node rechecks what can go stale. `{op: "state"}` answers the node's `chain/state` head.
-// It also hands the node its other inputs: headers (through the host's header holder), proofs, and
+// where the node rechecks what can go stale. (plan-facts-index step 4: no `{op: "state"}` — the
+// node's chain state is its facts, read with the kernel's `events`.) It also hands the node its other inputs: headers (through the host's header holder), proofs, and
 // broadcasts what the node records to a Broadcaster.
 //
 // Nothing here reads a BEEF, a transaction, a header or a merkle path, signs anything, or decides
@@ -26,8 +26,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
@@ -80,11 +78,11 @@ func New(p *pool.Pool, c Config) (*Service, error) {
 // Node: the node's handle.
 func (s *Service) Node() string { return s.node }
 
-var errWant = errors.New(`chain: want {op: "register", body: <bytes>, callback: <text>} or {op: "state"}`)
+var errWant = errors.New(`chain: want {op: "register", body: <bytes>, callback: <text>}`)
 
 // Answer: the kernel's `chain` request (K5) — the pool's Config.Chain. v is the dag-cbor map the
 // kernel sent; the answer a dag-cbor map, or an error whose text the kernel carries in its refusal
-// (a row's check) or the import's error (`state`). It runs on the requesting kernel's goroutine
+// (a row's check). It runs on the requesting kernel's goroutine
 // with the ctx of that kernel's View or Job; from names the requesting instance (the watcher) and
 // is the only way to borrow a kernel here.
 func (s *Service) Answer(ctx context.Context, from *pool.Asker, v []byte) ([]byte, error) {
@@ -100,8 +98,6 @@ func (s *Service) Answer(ctx context.Context, from *pool.Asker, v []byte) ([]byt
 			return nil, errWant
 		}
 		return s.register(ctx, from, body, callback)
-	case "state":
-		return s.state(ctx, from)
 	}
 	return nil, errWant
 }
@@ -162,33 +158,6 @@ func (s *Service) nodeCheck(ctx context.Context, from *pool.Asker, arrival any) 
 		return kernel.Reply{}, fmt.Errorf("chain: the chain node answered neither ready nor refused: %s", r.Error)
 	}
 	return r, nil
-}
-
-// state: {root: <the node's chain/state head> | null}, from a nested VIEW of the node.
-func (s *Service) state(ctx context.Context, from *pool.Asker) ([]byte, error) {
-	var r kernel.Reply
-	err := from.View(ctx, s.node, func(c *pool.Call) error {
-		var err error
-		r, err = c.Op("head", "chain/state")
-		return err
-	})
-	if err != nil {
-		return nil, s.viewFailed(err)
-	}
-	if r.Error != "" {
-		return nil, fmt.Errorf("chain: the chain node's head chain/state: %s", r.Error)
-	}
-	v, err := r.Value()
-	if err != nil {
-		return nil, fmt.Errorf("chain: the chain node's head chain/state: %v", err)
-	}
-	switch root := v.(type) {
-	case nil:
-		return dagcbor.Encode(map[string]any{"root": nil})
-	case cid.Cid:
-		return dagcbor.Encode(map[string]any{"root": root})
-	}
-	return nil, fmt.Errorf("chain: the chain node's head chain/state is not a CID: %T", v)
 }
 
 func (s *Service) viewFailed(err error) error {

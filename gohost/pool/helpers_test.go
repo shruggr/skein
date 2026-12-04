@@ -171,7 +171,8 @@ var rows = []any{
 	map[string]any{"kind": "request", "path": "/c", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/await", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.awaitname"},
-	map[string]any{"kind": "request", "path": "/state", "role": "anyone", "checks": []any{"next.main.chainstate"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "event", "name": "next/svc", "service": "chain", "handler": "next.main.event"},
+	map[string]any{"kind": "request", "path": "/submit", "role": "anyone", "checks": []any{"chain.beef"}, "callback": "next/svc"},
 	map[string]any{"kind": "read", "path": "/r", "role": "anyone", "handler": "next.main.read"},
 }
 

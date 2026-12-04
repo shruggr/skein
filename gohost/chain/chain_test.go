@@ -236,51 +236,6 @@ func contains(x any, sub string) bool {
 	return bytes.Contains([]byte(s), []byte(sub))
 }
 
-// `state`: before the node has a chain state, root null; after headers, the node's chain/state
-// head — from a check and from a read row.
-func TestState(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		v := newEnv(t, e, envOpt{})
-		v.instance("ov")
-		seen := func() string {
-			s := v.submit(context.Background(), "ov", "/state", nil)
-			return v.expectRefused(s.reply, 418, "ERR_SEEN")["reason"].(string)
-		}
-		if before := v.head(node, "chain/state"); before != nil {
-			t.Fatalf("a chain state before any header: %v", before)
-		}
-		if got := seen(); got != "root null" {
-			t.Fatalf("before: %q", got)
-		}
-		v.headers(v.chain.empty())
-		h, ok := v.head(node, "chain/state").(cid.Cid)
-		if !ok {
-			t.Fatal("no chain/state after a header")
-		}
-		if got := seen(); got != "root "+hexOf(h) {
-			t.Fatalf("after: %q, head %s", got, h)
-		}
-		var rr kernel.Reply
-		ctx2, tk := v.svc.Tickets(context.Background())
-		defer tk.Drop()
-		if err := v.p.View(ctx2, "ov", func(c *poolCall) error {
-			var err error
-			rr, err = c.Check(map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "GET", "path": "/state-read", "query": "", "headers": map[string]any{}, "body": []byte{}}}, "time": []any{int64(1764547200), int64(0)}})
-			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
-		m, _ := dagcbor.Map(rr.OK)
-		read, _ := m["read"].(map[string]any)
-		ans, _ := read["answer"].(map[string]any)
-		body, _ := ans["body"].([]byte)
-		got, _ := dagcbor.Map(body)
-		if r, ok := got["root"].(cid.Cid); !ok || !r.Equals(h) {
-			t.Fatalf("the read row: %v", m)
-		}
-	})
-}
-
 func hexOf(c cid.Cid) string {
 	const digits = "0123456789abcdef"
 	b := c.Bytes()

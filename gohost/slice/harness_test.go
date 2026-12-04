@@ -73,13 +73,19 @@ func seeded(t testing.TB) *rand.Rand {
 
 // awaitsOverlay: sets a test aside until the overlay is rebuilt on facts (agent-env
 // plans/skein-next/design-agreed-2026-12-01.md, "The overlay's sync summaries"). The overlay engine
-// used here still computes BRC-136's chained anchor by reading the chain's headers inside a step
-// (skein-overlay src/state.zig settleAnchors); headers are the node's own now and a step reads only
-// its own set, so a mined topic transaction is not placed. That is the overlay's old shape failing,
-// not the host; the test comes back with the overlay's rebuild.
+// used here is the old shape, failing in two places, neither of them the host's:
+//   - its anchor code computes BRC-136's chained anchor by reading the chain's headers inside a step
+//     (skein-overlay src/state.zig settleAnchors); headers are the node's own now and a step reads only
+//     its own set, so a mined topic transaction is not placed;
+//   - its reads (lookup, /overlay/holds, the p2p `tx` and sync frames) load the node's chain state
+//     record through the kernel's `chain` import {op: "state"} (skein-overlay src/vm.zig chainRoot,
+//     engine_vm.zig load); plan-facts-index step 4 removed both — the chain state is the chain app's
+//     facts — so those reads fail.
+//
+// The test comes back with the overlay's rebuild.
 func awaitsOverlay(t *testing.T) {
 	t.Helper()
-	t.Skip("set aside until the overlay is rebuilt on facts: its old anchor code reads the node's headers inside a step")
+	t.Skip("set aside until the overlay is rebuilt on facts: its old anchor code reads the node's headers inside a step, and its old reads load the chain state record step 4 removed")
 }
 
 // eachBackend: f on every engine backend of this build (wazero; + wasmtime under the tag).

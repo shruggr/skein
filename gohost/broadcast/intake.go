@@ -52,8 +52,8 @@ func isRejection(w string) bool { return w == "REJECTED" || w == "INVALID" || w 
 // isMined: the statuses that carry a merkle path.
 func isMined(w string) bool { return w == "MINED" || w == "IMMUTABLE" }
 
-// Take: the one intake of a status. A merkle path is offered to the node as a proof (an early one
-// kept and offered again after its header); a rejection word becomes the host's signed attestation
+// Take: the one intake of a status. A merkle path is offered to the node as a proof, once (the node
+// records it under the root it proves, its header there or not: plan-facts-index step 4); a rejection word becomes the host's signed attestation
 // at the node's /chain/rejected. Every other status changes nothing (it marks the transaction taken by
 // the broadcaster). The error: the node could not be asked (the status is not lost: the next
 // reconcile asks again).
@@ -76,31 +76,21 @@ func (s *Service) Take(ctx context.Context, st Status) error {
 	return nil
 }
 
-// offer: the proof to the node. Taken → the follower woken (the node's `mined` fact settles the row);
-// 425 ERR_EARLY_PROOF → kept in memory, offered again when the tip reaches its height; any other
-// refusal → logged, not kept.
+// offer: the proof to the node. Taken → the follower woken (the node's `mined` fact settles the row,
+// in the proof's step or, the header not there yet, in the header step that brings it); a refusal →
+// logged, not kept.
 func (s *Service) offer(ctx context.Context, txid string, path []byte, height uint64) error {
 	c, err := s.h.Chain().OfferProof(ctx, chain.Proof{Txid: txid, Path: path})
 	if err != nil {
 		return fmt.Errorf("broadcast: offering the proof of %s: %w", txid, err)
 	}
 	code, refused, why := refusalOf(c)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	switch {
-	case refused && code == "ERR_EARLY_PROOF":
-		if _, had := s.early[txid]; !had {
-			s.log.Info("broadcast: a proof before its header; kept until the header", "txid", txid, "height", height)
-		}
-		s.early[txid] = early{path: path, height: height}
-	case refused:
-		delete(s.early, txid)
+	if refused {
 		s.log.Warn("broadcast: the node refused a proof", "txid", txid, "code", code, "why", why)
-	default:
-		delete(s.early, txid)
-		s.log.Info("broadcast: proof taken", "txid", txid, "height", height)
-		wake(s.followWake)
+		return nil
 	}
+	s.log.Info("broadcast: proof taken", "txid", txid, "height", height)
+	wake(s.followWake)
 	return nil
 }
 
@@ -252,9 +242,8 @@ func (s *Service) reconcile(all bool) {
 }
 
 // tickLoop: at start, one reconcile of every row (after the first read of the facts); then every
-// Tick the follower woken and the header holder's tip looked at (a new tip: the early proofs at or
-// below it offered again, the follower woken for a reorg's facts); every Reconcile a reconcile of the
-// rows queued long enough.
+// Tick the follower woken (a header step's facts, a reorg's too, are read so); every Reconcile a
+// reconcile of the rows queued long enough.
 func (s *Service) tickLoop() {
 	defer s.wg.Done()
 	s.firstFollow()
@@ -269,7 +258,6 @@ func (s *Service) tickLoop() {
 		case <-t.C:
 		}
 		wake(s.followWake)
-		s.tipMoved()
 		if time.Since(last) >= s.c.Reconcile {
 			last = time.Now()
 			s.reconcile(false)
@@ -282,38 +270,5 @@ func (s *Service) tickLoop() {
 func (s *Service) firstFollow() {
 	if err := s.follow(); err != nil && s.ctx.Err() == nil {
 		s.log.Warn("broadcast: reading the node's facts", "error", err)
-	}
-}
-
-// tipMoved: the holder's tip; when it moved, the early proofs at or below it are offered again.
-func (s *Service) tipMoved() {
-	tip, err := s.h.Chain().Tip(s.ctx)
-	if err != nil {
-		if s.ctx.Err() == nil {
-			s.log.Warn("broadcast: the header holder's tip", "error", err)
-		}
-		return
-	}
-	key := tip.Hash
-	s.mu.Lock()
-	moved := key != s.lastTip
-	s.lastTip = key
-	var due []string
-	var paths []early
-	if moved {
-		for t, e := range s.early {
-			if e.height == 0 || e.height <= uint64(tip.Height) {
-				due, paths = append(due, t), append(paths, e)
-			}
-		}
-	}
-	s.mu.Unlock()
-	if !moved {
-		return
-	}
-	for i, t := range due {
-		if err := s.offer(s.ctx, t, paths[i].path, paths[i].height); err != nil && s.ctx.Err() == nil {
-			s.log.Warn("broadcast: offering a kept proof again", "txid", t, "error", err)
-		}
 	}
 }

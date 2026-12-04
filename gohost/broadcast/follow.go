@@ -73,13 +73,12 @@ func (s *Service) addLocked(txid string, since time.Time) bool {
 	return true
 }
 
-// dropLocked: a row out of memory (its early proof too). Under s.mu.
+// dropLocked: a row out of memory. Under s.mu.
 func (s *Service) dropLocked(txid string) bool {
 	if s.items[txid] == nil {
 		return false
 	}
 	delete(s.items, txid)
-	delete(s.early, txid)
 	if len(s.order) > 2*len(s.items)+64 {
 		kept := s.order[:0]
 		for _, t := range s.order {

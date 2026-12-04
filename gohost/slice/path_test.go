@@ -98,11 +98,11 @@ func TestPath(t *testing.T) {
 			ev["event"] != addr("ov1") || !reflect.DeepEqual(ev["blocks"], []any{fc, tc}) {
 			t.Fatalf("the event: %v", ev)
 		}
-		if _, ok := ev["node"].(cid.Cid); !ok {
-			t.Fatalf("the event names no node state: %v", ev)
+		if _, ok := ev["node"]; ok {
+			t.Fatalf("the event names a node state (plan-facts-index step 4: none): %v", ev)
 		}
-		if _, ok := ev["headers"].(cid.Cid); !ok {
-			t.Fatalf("the event names no headers root: %v", ev)
+		if _, ok := ev["headers"]; ok {
+			t.Fatalf("the event names a headers root (plan-facts-index step 4: none): %v", ev)
 		}
 		ch := ev["changes"].([]any)
 		c0, c1 := ch[0].(map[string]any), ch[1].(map[string]any)
@@ -149,6 +149,31 @@ func TestPath(t *testing.T) {
 			t.Fatalf("/overlay/submitted: %s", r2)
 		}
 
+		// 3. A repeat: the same STEAK, nothing written anywhere.
+		r3 := e.submit("ov1", beef)
+		if r3.status != 200 || !bytes.Equal(r3.body, r.body) {
+			t.Fatalf("repeat: %s", r3)
+		}
+		if e.tipN(node) != nN+1 || e.tipN("ov1") != nO+1 || e.rec.count() != 1 || len(e.nodeEvents("ov1")) != 1 {
+			t.Fatal("the repeat wrote something")
+		}
+		e.exactly("ov1")
+		e.quiet()
+	})
+}
+
+// C1's reads, split from TestPath (plan-facts-index step 4, R5): the lookup and /overlay/holds answer
+// a BEEF built from the node's chain state record, which the old overlay loads through the `chain`
+// import — both gone in step 4. Set aside until the overlay is rebuilt on facts.
+func TestPathReads(t *testing.T) {
+	awaitsOverlay(t)
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		e := newEnv(t, b, opts{})
+		e.overlays("ov1")
+		f := e.fund(4)
+		tk := e.token(f, 0)
+		sameJSON(t, e.submit("ov1", e.beef(tk)).body, tokenSteak)
+
 		// The lookup: a BEEF from the node's current state, verified by go-sdk on the test's headers.
 		for _, q := range []map[string]any{{"topic": "tm_demo"}, {"txid": hexID(tk), "outputIndex": 0, "topic": "tm_demo"}} {
 			os := lookupOf(t, e.lookupJSON("ov1", q))
@@ -169,16 +194,6 @@ func TestPath(t *testing.T) {
 			t.Fatalf("/overlay/holds: %s", hr)
 		}
 
-		// 3. A repeat: the same STEAK, nothing written anywhere.
-		r3 := e.submit("ov1", beef)
-		if r3.status != 200 || !bytes.Equal(r3.body, r.body) {
-			t.Fatalf("repeat: %s", r3)
-		}
-		if e.tipN(node) != nN+1 || e.tipN("ov1") != nO+1 || e.rec.count() != 1 || len(e.nodeEvents("ov1")) != 1 {
-			t.Fatal("the repeat wrote something")
-		}
-		e.exactly("ov1")
-		e.quiet()
 	})
 }
 

@@ -12,7 +12,8 @@ import (
 
 // Concurrency itself, not only outcomes (wp/E1-plan.md §4): checks of one instance run beside each
 // other and never behind a commit; commits of one instance run one at a time; commits of different
-// instances run at the same time; reads run throughout; nothing is left for an idle instance.
+// instances run at the same time; nothing is left for an idle instance. (Reads running throughout:
+// TestConcurrencyReads, set aside — plan-facts-index step 4, R5.)
 func TestConcurrency(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		const k, size = 16, 32
@@ -29,17 +30,11 @@ func TestConcurrency(t *testing.T) {
 			f, v := o.take()
 			bs = append(bs, e.token(f, v))
 		}
-		// One admitted token on ov1 for the reads.
+		// One admitted token on ov1 (the reads that used it: TestConcurrencyReads).
 		f, v := o.take()
 		r0 := e.token(f, v)
 		sameJSON(t, e.submit("ov1", e.beef(r0)).body, tokenSteak)
 		e.settle("ov1", time.Minute)
-		read := func() {
-			t.Helper()
-			if os := lookupOf(t, e.lookupJSON("ov1", map[string]any{"txid": hexID(r0), "outputIndex": 0, "topic": "tm_demo"})); len(os) != 1 {
-				t.Fatalf("a read: %v", os)
-			}
-		}
 		beefs := make([][]byte, k)
 		for i := range beefs {
 			beefs[i] = e.beef(a[i])
@@ -68,7 +63,6 @@ func TestConcurrency(t *testing.T) {
 			default:
 			}
 		}
-		read()
 		// Overlap, from the pool's counters: a kernel is made only when the idle stack is empty, so
 		// at the last make every live kernel was borrowed: the checks held at least
 		// Idle₀ + made − discarded kernels at once, one check holding at most two.
@@ -97,7 +91,6 @@ func TestConcurrency(t *testing.T) {
 		if got := e.tipN("ov2") - n2; got != 4 {
 			t.Fatalf("ov2 logged %d while ov1's turn was held, want 4", got)
 		}
-		read()
 		if e.tipN("ov1") != nO {
 			t.Fatal("ov1 committed while its turn was held")
 		}
@@ -120,8 +113,39 @@ func TestConcurrency(t *testing.T) {
 		}
 		e.exactly("ov1")
 		e.exactly("ov2")
-		read()
 		// (e) Nothing is left for an idle instance.
 		e.idle(base, size)
+	})
+}
+
+// The reads of TestConcurrency, split from it (plan-facts-index step 4, R5): a lookup on ov1 answers
+// while the node's and ov1's commit turns are both held. The lookup answers a BEEF built from the
+// node's chain state record, which the old overlay loads through the `chain` import — both gone in
+// step 4. Set aside until the overlay is rebuilt on facts.
+func TestConcurrencyReads(t *testing.T) {
+	awaitsOverlay(t)
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		e := newEnv(t, b, opts{wait: 5 * time.Minute, kernels: 8})
+		e.overlays("ov1")
+		o := e.outputs()
+		f, v := o.take()
+		r0 := e.token(f, v)
+		sameJSON(t, e.submit("ov1", e.beef(r0)).body, tokenSteak)
+		e.settle("ov1", time.Minute)
+		f, v = o.take()
+		tk := e.token(f, v)
+		hn, ho := e.hold(node), e.hold("ov1")
+		ch := e.async("ov1", e.beef(tk))
+		if os := lookupOf(t, e.lookupJSON("ov1", map[string]any{"txid": hexID(r0), "outputIndex": 0, "topic": "tm_demo"})); len(os) != 1 {
+			t.Fatalf("a read with both turns held: %v", os)
+		}
+		hn.release()
+		if err := <-hn.done; err != nil {
+			t.Fatal(err)
+		}
+		ho.release()
+		if s := steakOf(t, <-ch); !s.admits("tm_demo", 0) {
+			t.Fatal("the held submission was not admitted")
+		}
 	})
 }

@@ -194,6 +194,7 @@ func TestPeersRegisteredAndLive(t *testing.T) {
 // N2: a transaction submitted at A is announced, fetched from A over libp2phttp and admitted at B, and
 // B announces it in turn (C, linked to B alone, has it from B).
 func TestPeersAdmission(t *testing.T) {
+	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		hs := network(t, b, 3)
 		a, bb, c := hs[0], hs[1], hs[2]
@@ -213,6 +214,7 @@ func TestPeersAdmission(t *testing.T) {
 // announced; B fetches the child, whose BEEF from A carries the unmined parent, and admits both
 // (tm_chain_demo: the child's input 0 is the parent's coin).
 func TestPeersChildOfUnheardParent(t *testing.T) {
+	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		hs := network(t, b, 2)
 		a, bb := hs[0], hs[1]
@@ -237,8 +239,9 @@ func TestPeersChildOfUnheardParent(t *testing.T) {
 	})
 }
 
-// N2: B restarted — its topics rejoined from its registration facts, nothing asked of a row — and A's
-// next admission reaches it. B's root deregisters tm_demo: B leaves `tm_demo` and `tm_demo-live` and
+// N2: B restarted — its topics rejoined from its registration facts, nothing asked of a row. (A's next
+// admission reaching it: TestPeersAdmittedAfterRestart, set aside — plan-facts-index step 4, R5.) B's
+// root deregisters tm_demo: B leaves `tm_demo` and `tm_demo-live` and
 // stays on tm_chain_demo; deregistered from both, B leaves them and A's next admission is not fetched.
 func TestPeersRestartAndLeave(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
@@ -257,11 +260,6 @@ func TestPeersRestartAndLeave(t *testing.T) {
 			return slices.Contains(j, "tm_demo") && slices.Contains(j, "tm_demo-live") && slices.Contains(j, "tm_chain_demo")
 		})
 		link(t, bb, a)
-		t1 := a.token(f, 0)
-		if r := a.submit("ov", a.beef(t1)); r.status != 200 {
-			t.Fatalf("submit: %s", r)
-		}
-		eventually(t, time.Minute, "admitted at b after its restart", func() bool { return admitted(bb.env, t1) })
 
 		if r := bb.signedTo("ov", "/overlay/deregister", map[string]any{"topic": "tm_demo"}); r.status != 200 {
 			t.Fatalf("deregister: %s", r)
@@ -288,5 +286,30 @@ func TestPeersRestartAndLeave(t *testing.T) {
 		if v, _ := bb.verdict("ov", t2); v != "" {
 			t.Fatalf("b fetched an admission of topics it left: %q", v)
 		}
+	})
+}
+
+// N2, split from TestPeersRestartAndLeave (plan-facts-index step 4, R5): after B's restart, A's next
+// admission is fetched from A and admitted at B. A's answer to the fetch (`tx` frame, skein-overlay
+// routes.zig syncTx) is a BEEF built from the node's chain state record, which the old overlay loads
+// through the `chain` import — both gone in step 4. Set aside until the overlay is rebuilt on facts.
+func TestPeersAdmittedAfterRestart(t *testing.T) {
+	awaitsOverlay(t)
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		hs := network(t, b, 2)
+		a, bb := hs[0], hs[1]
+		link(t, bb, a)
+		f := fundAll(t, hs, 4)
+		bb.p.Close()
+		bb.stop()
+		bb.p = bb.peers()
+		bb.start()
+		bb.startPeers(bb.p)
+		link(t, bb, a)
+		t1 := a.token(f, 0)
+		if r := a.submit("ov", a.beef(t1)); r.status != 200 {
+			t.Fatalf("submit: %s", r)
+		}
+		eventually(t, time.Minute, "admitted at b after its restart", func() bool { return admitted(bb.env, t1) })
 	})
 }

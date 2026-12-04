@@ -16,7 +16,7 @@ type Peers struct {
 	// string around them is this package's). Nil: "this host answers no wallet".
 	Wallet func(frame []byte) ([]byte, error)
 	// Chain answers the chain service's request (WP-K5): a dag-cbor map in ({op: "register", body,
-	// callback} | {op: "state"}), a dag-cbor map out, or an error whose text the kernel carries. It
+	// callback}), a dag-cbor map out, or an error whose text the kernel carries. It
 	// must use ANOTHER Kernel. Nil: "this host answers no chain".
 	Chain func(v []byte) ([]byte, error)
 	// Notify: emit and answered (dag-cbor), say and panic (text).

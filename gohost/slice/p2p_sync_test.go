@@ -209,6 +209,7 @@ func TestSyncStoppedAndStarted(t *testing.T) {
 // N3 (ruling 1): a missed admission — B not connected to A when A admits, so it never hears it — is
 // recovered from A's next state announcement once they connect.
 func TestSyncMissedAdmission(t *testing.T) {
+	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		w := newNet(t, b)
 		a, bb := w.add(), w.add()

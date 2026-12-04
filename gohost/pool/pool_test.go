@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -513,15 +514,16 @@ func TestNested(t *testing.T) {
 				if err := from.View(ctx, "a", func(*Call) error { return nil }); !errors.Is(err, ErrNested) {
 					t.Errorf("depth 2: %v", err)
 				}
-				// The nested kernel has no chain peer.
-				r := asMap(t, ok(t)(c.Check(request("/state", nil))))
+				// The nested kernel has no chain peer (plan-facts-index step 4: reached through a
+				// handler-less row's chain.beef; there is no `chain` import).
+				r := asMap(t, ok(t)(c.Check(request("/submit", []byte("a beef")))))
 				innerReason.Store(asMap(t, r["refused"])["reason"])
 				return nil
 			})
 			if err != nil {
 				return nil, err
 			}
-			return dagcbor.Encode(map[string]any{"root": nil})
+			return dagcbor.Encode(map[string]any{"pass": map[string]any{"ticket": bytes.Repeat([]byte{5}, 16)}})
 		}
 		p, _ := newPool(t, e, mem.New("node"), Config{Size: 1, Chain: chain})
 		pp.Store(p)
@@ -529,8 +531,8 @@ func TestNested(t *testing.T) {
 		outer := func() {
 			p := pp.Load()
 			if err := p.View(context.Background(), "a", func(c *Call) error {
-				r := asMap(t, ok(t)(c.Check(request("/state", nil))))
-				if f := asMap(t, r["refused"]); f["status"] != int64(418) || f["reason"] != "root null" {
+				r := asMap(t, ok(t)(c.Check(request("/submit", []byte("a beef")))))
+				if _, ok := r["handoff"].(map[string]any); !ok {
 					t.Errorf("%v", r)
 				}
 				return nil

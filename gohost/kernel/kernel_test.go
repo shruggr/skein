@@ -538,8 +538,7 @@ func TestChainService(t *testing.T) {
 		app := asCID(t, ok(t)(k.Op("put", map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})))
 		svc := map[string]any{"kind": "event", "name": "next/svc", "service": "chain", "handler": "next.main.event"}
 		submit := map[string]any{"kind": "request", "path": "/submit", "role": "anyone", "checks": []any{"chain.beef"}, "callback": "next/svc", "answer": "/read"}
-		state := map[string]any{"kind": "request", "path": "/state", "role": "anyone", "checks": []any{"next.main.chainstate"}, "handler": "next.main.handle"}
-		genesis(t, k, "glue", []any{row, svc, submit, state}, map[string]any{"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": []any{"chain"}}})
+		genesis(t, k, "glue", []any{row, svc, submit}, map[string]any{"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": []any{"chain"}}})
 		tip := asCID(t, ok(t)(k.Tip()))
 		req := func(path string, body []byte) map[string]any {
 			return map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}}, "time": []any{3, 0}}
@@ -559,9 +558,6 @@ func TestChainService(t *testing.T) {
 				return nil, err
 			}
 			asked = append(asked, m)
-			if m["op"] == "state" {
-				return dagcbor.Encode(map[string]any{"root": nil})
-			}
 			return dagcbor.Encode(map[string]any{"pass": map[string]any{"ticket": ticket}})
 		}}
 		w2, _ := s.Writer("glue")
@@ -585,11 +581,11 @@ func TestChainService(t *testing.T) {
 		if err := k.OpenView(v, peers); err != nil {
 			t.Fatal(err)
 		}
-		seen := asMap(t, asMap(t, ok(t)(k.Check(req("/state", []byte{}))))["refused"])
-		if seen["status"] != int64(418) || seen["reason"] != "root null" {
-			t.Fatalf("%v", seen)
+		// On a view: the same hand-off (plan-facts-index step 4: no `chain` import, no {op: "state"}).
+		if _, isMap := asMap(t, ok(t)(k.Check(req("/submit", beef))))["handoff"].(map[string]any); !isMap {
+			t.Fatal("no hand-off on a view")
 		}
-		if len(asked) != 2 || asked[1]["op"] != "state" {
+		if len(asked) != 2 || asked[1]["op"] != "register" {
 			t.Fatalf("%v", asked)
 		}
 		k.Close()

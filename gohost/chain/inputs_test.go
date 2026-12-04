@@ -142,8 +142,9 @@ func TestTipEmpty(t *testing.T) {
 	})
 }
 
-// A proof before its header: 425 ERR_EARLY_PROOF as given, nothing at the node; after the header:
-// committed and the watcher hears `mined`; a proof for a transaction not held: 404 ERR_PROOF.
+// A proof before its header (plan-facts-index step 4): taken and committed at the node (recorded by
+// its root), the watcher hears nothing; after the header run the watcher hears `mined` (the header
+// step's); the same proof again changes nothing; a proof for a transaction not held: 404 ERR_PROOF.
 func TestProof(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		v := newEnv(t, e, envOpt{})
@@ -154,28 +155,33 @@ func TestProof(t *testing.T) {
 		hdr := v.chain.mine(t1)
 		proof := Proof{Txid: t1.TxID().String(), Path: t1.MerklePath.Bytes()}
 		n := v.logLen(node)
-		c, err := v.svc.OfferProof(context.Background(), proof)
-		if err != nil {
-			t.Fatal(err)
-		}
-		v.expectRefused(c.Reply, 425, "ERR_EARLY_PROOF")
-		if v.logLen(node) != n {
-			t.Fatal("written at the node")
-		}
-		v.headers(hdr)
 		before := len(v.sink.emits(t, "chain/watch/ov/next/svc"))
-		c, err = v.svc.OfferProof(context.Background(), proof)
+		c, err := v.svc.OfferProof(context.Background(), proof)
 		if err != nil || committed(c) == nil {
 			t.Fatalf("%v %v", refusal(t, c.Reply), err)
 		}
+		if v.logLen(node) == n {
+			t.Fatal("nothing written at the node")
+		}
+		if got := len(v.sink.emits(t, "chain/watch/ov/next/svc")); got != before {
+			t.Fatalf("%d events after an early proof, %d before", got, before)
+		}
+		v.headers(hdr)
 		evs := v.sink.emits(t, "chain/watch/ov/next/svc")
 		if len(evs) != before+1 {
-			t.Fatalf("%d events after the proof, %d before", len(evs), before)
+			t.Fatalf("%d events after the header, %d before", len(evs), before)
 		}
 		rec, _ := dagcbor.Map(evs[len(evs)-1].Message)
 		ch := rec["changes"].([]any)[0].(map[string]any)
 		if ch["txid"] != t1.TxID().String() || ch["status"] != "mined" || ch["height"] != int64(2) {
 			t.Fatalf("%v", ch)
+		}
+		c, err = v.svc.OfferProof(context.Background(), proof)
+		if err != nil || committed(c) == nil {
+			t.Fatalf("again: %v %v", refusal(t, c.Reply), err)
+		}
+		if got := len(v.sink.emits(t, "chain/watch/ov/next/svc")); got != before+1 {
+			t.Fatalf("%d events after the same proof again", got)
 		}
 		other := v.chain.spend(f, 0, 1)
 		v.chain.mine(other)
@@ -250,16 +256,12 @@ func TestBroadcast(t *testing.T) {
 	})
 }
 
-// A host whose node set has no state: `state` and `register` fail naming it; New refuses no node.
+// A host whose node set has no state: `register` fails naming it; New refuses no node.
 func TestNoNode(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		v := newEnv(t, e, envOpt{noBoot: true})
 		v.instance("ov")
-		ref := v.expectRefused(v.submit(context.Background(), "ov", "/state", nil).reply, 418, "ERR_SEEN")
-		if !contains(ref["reason"], "the chain node node has no state") {
-			t.Fatal(ref)
-		}
-		ref = v.expectRefused(v.submit(context.Background(), "ov", "/submit", []byte{1}).reply, 500, "ERR_CHECK")
+		ref := v.expectRefused(v.submit(context.Background(), "ov", "/submit", []byte{1}).reply, 500, "ERR_CHECK")
 		if !contains(ref["reason"], "the chain node node has no state") {
 			t.Fatal(ref)
 		}

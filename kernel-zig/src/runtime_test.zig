@@ -321,14 +321,11 @@ const World = struct {
     /// WP-K2: emit notices counted (a test sets `rt.peers.emit = World.emit_`).
     emits: usize = 0,
     /// WP-K5: the stand-in for the host's chain service (`Peers.chain`, chain_): every request it was
-    /// asked (dag-cbor), and what it answers — `chain_fail` a failure text; `{op: "state"}` →
-    /// `chain_state` as given, else {root: chain_root}; a register → `chain_reply` as given, else
-    /// {pass: {ticket: 16 × the request's number}}.
+    /// asked (dag-cbor), and what it answers — `chain_fail` a failure text; a register →
+    /// `chain_reply` as given, else {pass: {ticket: 16 × the request's number}}.
     chain_asked: std.ArrayListUnmanaged([]const u8) = .empty,
     chain_fail: ?[]const u8 = null,
     chain_reply: ?Value = null,
-    chain_state: ?Value = null,
-    chain_root: ?[]const u8 = null,
     chain_n: u8 = 0,
 
     fn a(w: *World) std.mem.Allocator {
@@ -355,12 +352,6 @@ const World = struct {
         const w: *World = @ptrCast(@alignCast(ctx));
         try w.chain_asked.append(w.a(), try cbor.encode(w.a(), req));
         if (w.chain_fail) |t| return .{ .failed = t };
-        if (std.mem.eql(u8, Value.str(req.get("op")) orelse "", "state")) {
-            if (w.chain_state) |v| return .{ .answer = v };
-            var m = cbor.MapBuilder.init(al);
-            try m.put("root", if (w.chain_root) |c| cbor.cidv(c) else .null);
-            return .{ .answer = m.value() };
-        }
         if (w.chain_reply) |v| return .{ .answer = v };
         w.chain_n += 1;
         var t = cbor.MapBuilder.init(al);
@@ -2747,10 +2738,6 @@ fn k5Rows(a: std.mem.Allocator) ![]const Value {
         try row(a, &.{ req, .{ "path", S("/handled") }, any, .{ "checks", try strs(a, &.{"chain.beef"}) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ req, .{ "path", S("/rechecked") }, any, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "recheck", S("chain.beef") }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/beefev") }, .{ "checks", try strs(a, &.{"chain.beef"}) }, .{ "handler", S("next.main.event") } }),
-        try row(a, &.{ req, .{ "path", S("/state") }, any, .{ "checks", try strs(a, &.{"next.main.chainstate"}) }, .{ "handler", S("next.main.handle") } }),
-        try row(a, &.{ req, .{ "path", S("/state-recheck") }, any, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "recheck", S("next.main.chainstate") }, .{ "handler", S("next.main.handle") } }),
-        try row(a, &.{ req, .{ "path", S("/state-step") }, any, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.chainstep") } }),
-        try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/state-read") }, any, .{ "handler", S("next.main.chainstate") } }),
     });
     return rows.items;
 }
@@ -2915,78 +2902,6 @@ test "WP-K5: an instance with its own app chain and a handler-less row — refus
     const r = try w.check(try plain(w.a(), "/submit", "x"));
     try refusedNaming(r, 500, "ERR_CHECK", "/submit: a row with no handler, in an instance with its own app chain: that wiring is not built (step 1)");
     try testing.expectEqual(@as(u64, 0), r.refused.fuel);
-    try testing.expectEqual(@as(usize, 0), w.chain_asked.items.len);
-}
-
-/// What the `chainstate` check saw (its refusal's reason).
-fn seenBy(w: *World, path: []const u8) ![]const u8 {
-    const c = try w.check(try plain(w.a(), path, "x"));
-    try refusedWith(c, 418, "ERR_SEEN");
-    return c.refused.reason;
-}
-
-test "WP-K5: the chain import {op: state} — the node's root through the service in a check, a read and a kernel call; refused in a step and a recheck; the grant, the frame and the answer checked; nothing recorded" {
-    const w = try k5World(true, &.{});
-    defer w.deinit();
-    const a = w.a();
-    try testing.expectEqualStrings("root null", try seenBy(w, "/state"));
-    const root = try cbor.cidOfValue(a, try row(a, &.{.{ "kind", S("chain-state") }}));
-    w.chain_root = root;
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "root {x}", .{root}), try seenBy(w, "/state"));
-    const q0 = try w.asked(0);
-    try testing.expectEqual(@as(usize, 1), q0.map.len);
-    try testing.expectEqualStrings("state", q0.get("op").?.string);
-    // A read row's handler.
-    const rd = try w.check(try plain(a, "/state-read", ""));
-    try testing.expect(rd == .read);
-    try testing.expectEqualSlices(u8, root, (try cbor.decode(a, rd.read.answer.body)).get("root").?.cid);
-    // A kernel call.
-    const cr = try w.rt.call(a, w.prog, "chainstate", try cbor.encode(a, try row(a, &.{.{ "op", S("state") }})), null, 1);
-    try testing.expect(cr.ok);
-    try testing.expectEqualSlices(u8, root, (try cbor.decode(a, (scheduler.Answer.of(a, cr.result) orelse return error.NoAnswer).body)).get("root").?.cid);
-    const asked = w.chain_asked.items.len;
-    // A step: refused (and its in-VM callees, which run on the step's host).
-    const st = try w.arrive(try plain(a, "/state-step", "x"));
-    try testing.expectEqualStrings("chain: a step reads only what its instance holds", (try bodyOf(a, st.answer)).get("error").?.string);
-    // A recheck: refused (the COMMIT's refusal carries what the recheck saw).
-    const rc = try w.check(try plain(a, "/state-recheck", "x"));
-    const ro = try w.commit(rc.ready);
-    try testing.expect(ro == .refused);
-    try testing.expectEqualStrings("error chain: a step reads only what its instance holds", ro.refused.reason);
-    try testing.expectEqual(asked, w.chain_asked.items.len);
-    // The frame: only {op: "state"}.
-    const fr = try w.rt.call(a, w.prog, "chainstate", try cbor.encode(a, try row(a, &.{.{ "op", S("register") }})), null, 1);
-    try testing.expectEqualStrings("chain: want {op: \"state\"}", (try cbor.decode(a, (scheduler.Answer.of(a, fr.result) orelse return error.NoAnswer).body)).get("error").?.string);
-    // The service's answer: a map with root a CID or null; its failure's text.
-    w.chain_state = try row(a, &.{.{ "nope", cbor.int(1) }});
-    try testing.expectEqualStrings("error chain: the chain service answered no {root: <cid> | null}", try seenBy(w, "/state"));
-    w.chain_state = null;
-    w.chain_fail = "node down";
-    try testing.expectEqualStrings("error chain: the chain service failed: node down", try seenBy(w, "/state"));
-    w.chain_fail = null;
-    w.rt.peers.chain = null;
-    try testing.expectEqualStrings("error chain: this host has no chain service", try seenBy(w, "/state"));
-    // Without the grant.
-    const nog = try k5World(false, &.{});
-    defer nog.deinit();
-    try testing.expectEqualStrings("error chain: next does not hold the chain service", try seenBy(nog, "/state"));
-    try testing.expectEqual(@as(usize, 0), nog.chain_asked.items.len);
-}
-
-test "WP-K5: the chain import in an instance with its own app chain — its own head chain/state (null, then the record the stage wrote); the service never asked" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const aa = arena.allocator();
-    var rows = std.array_list.Managed(Value).init(aa);
-    try rows.appendSlice(try stageRows(aa));
-    try rows.append(try row(aa, &.{ .{ "kind", S("request") }, .{ "path", S("/state") }, .{ "role", S("anyone") }, .{ "checks", try strs(aa, &.{"next.main.chainstate"}) }, .{ "handler", S("next.main.handle") } }));
-    const w = try World.initFull(testing.allocator, rows.items, true, &.{ "chain", "caller" }, try chainGrant(aa, "next"));
-    defer w.deinit();
-    const a = w.a();
-    try testing.expectEqualStrings("root null", try seenBy(w, "/state"));
-    _ = try w.arrive(try plain(a, "/door1", "a beef"));
-    const head = (try w.head("chain/state")).?;
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "root {x}", .{head}), try seenBy(w, "/state"));
     try testing.expectEqual(@as(usize, 0), w.chain_asked.items.len);
 }
 

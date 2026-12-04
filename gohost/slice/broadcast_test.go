@@ -110,9 +110,80 @@ func postsOf(a *arctest.Arcade, tx *transaction.Transaction) []arctest.Post {
 	return a.PostsOf(hexID(tx))
 }
 
+// plan-facts-index step 4: MINED before its block's header — the proof is offered to the node once and
+// taken (one `chain/proof` entry; recorded under its root: `chain/proven/<txid>/<root>`), nothing is
+// kept as early, the status stays pending and the watcher hears nothing; the header run then states it
+// mined in the header step, and the watcher hears `mined`. Read at the node only (no overlay read).
+func TestBroadcastMinedBeforeHeader(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		e := prepare(t, b, opts{})
+		a := arctest.New(t)
+		svc := e.broadcaster(a, bcOpts{reconcile: time.Hour})
+		e.start()
+		e.startBroadcast(svc)
+		e.overlays("ov1")
+		f := e.fund(4) // height 1
+		tk := e.token(f, 0)
+		if r := e.submit("ov1", e.beef(tk)); r.status != 200 {
+			t.Fatalf("submit: %s", r)
+		}
+		eventually(t, time.Minute, "posted", func() bool { return len(postsOf(a, tk)) > 0 })
+		e.waitStatus(tk, "pending", 0)
+		nN, ev0 := e.tipN(node), len(e.nodeEvents("ov1"))
+
+		h2 := e.mine(tk) // height 2, its header not taken yet
+		a.Mined(hexID(tk), tk.MerklePath.Bytes(), 2, "")
+		proven := func() int { return len(e.eventsOf(node, map[string]any{"prefix": "chain/proven/" + hexID(tk) + "/", "latest": true})) }
+		eventually(t, time.Minute, "the proof taken at the node", func() bool { return proven() == 1 })
+		time.Sleep(300 * time.Millisecond)
+		var proofs int
+		for _, x := range e.entriesAfter(node, nN) {
+			if x.name() == "chain/proof" {
+				proofs++
+			}
+		}
+		if proofs != 1 {
+			t.Fatalf("%d chain/proof entries at the node, want 1", proofs)
+		}
+		if s, _ := e.status(tk); s != "pending" {
+			t.Fatalf("before its header: %q", s)
+		}
+		if got := len(e.nodeEvents("ov1")); got != ev0 {
+			t.Fatalf("the watcher heard %d events before the header", got-ev0)
+		}
+
+		n2 := e.tipN(node)
+		e.headers(h2)
+		e.waitStatus(tk, "mined", 2)
+		var hdr *entry
+		for _, x := range e.entriesAfter(node, n2) {
+			if x.name() == "chain/proof" {
+				t.Fatal("the proof offered again")
+			}
+			if x.name() == "chain/headers" {
+				x := x
+				hdr = &x
+			}
+		}
+		if hdr == nil {
+			t.Fatal("no header entry at the node")
+		}
+		evs := e.nodeEvents("ov1")
+		if len(evs) != ev0+1 {
+			t.Fatalf("the watcher heard %d events after the header, want 1", len(evs)-ev0)
+		}
+		ch := evs[len(evs)-1].record["changes"].([]any)
+		c0 := ch[0].(map[string]any)
+		if len(ch) != 1 || c0["txid"] != hexID(tk) || c0["status"] != "mined" || c0["height"] != int64(2) {
+			t.Fatalf("the watcher's changes: %v", ch)
+		}
+		eventually(t, time.Minute, "nothing queued once mined", func() bool { return len(svc.Queued()) == 0 })
+	})
+}
+
 // N1: a transaction submitted is sent once, in Extended Format, a parent before its child; MINED
-// brings the proof and the instance hears it; a proof before its header is kept and taken after the
-// header; a stream event lost is caught by the periodic reconcile.
+// brings the proof and the instance hears it; a proof before its header is taken at once and mined in
+// the header step; a stream event lost is caught by the periodic reconcile.
 func TestBroadcastMined(t *testing.T) {
 	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
@@ -149,17 +220,17 @@ func TestBroadcastMined(t *testing.T) {
 		a.Mined(hexID(tk), tk.MerklePath.Bytes(), 2, "")
 		e.waitStatus(tk, "mined", 2)
 
-		// MINED before its header: kept; taken once the header is.
+		// MINED before its header (plan-facts-index step 4): offered once and taken — recorded by its
+		// root at the node; mined in the header step that brings the header.
 		h3 := e.mine(t2) // height 3, not taken yet
 		a.Mined(hexID(t2), t2.MerklePath.Bytes(), 3, "")
-		eventually(t, time.Minute, "t2's proof kept as early", func() bool { return slices.Contains(svc.Early(), hexID(t2)) })
 		time.Sleep(200 * time.Millisecond)
 		if s, _ := e.status(t2); s != "pending" {
 			t.Fatalf("t2 before its header: %q", s)
 		}
 		e.headers(h3)
 		e.waitStatus(t2, "mined", 3)
-		eventually(t, time.Minute, "nothing queued or kept", func() bool { return len(svc.Queued()) == 0 && len(svc.Early()) == 0 })
+		eventually(t, time.Minute, "nothing queued", func() bool { return len(svc.Queued()) == 0 })
 		e.settle("ov1", time.Minute)
 		if ad := e.get("/@ov1/overlay/admitted?topic=tm_demo"); !strings.Contains(string(ad.body), hexID(tk)) || !strings.Contains(string(ad.body), hexID(t2)) {
 			t.Fatalf("the instance has not placed them: %s", ad)

@@ -26,7 +26,7 @@
 //
 // Stored (host records): 'q' ‖ txid hex → dag-cbor {since: ms} per queued transaction; 't' ‖
 // "chain/tx/" → the follower's marker (the place {s, i, thread} of the last fact read). Everything
-// else (retry state, taken, early proofs) is in memory and rebuilt by the start's reconcile.
+// else (retry state, taken) is in memory and rebuilt by the start's reconcile.
 package broadcast
 
 import (
@@ -96,12 +96,6 @@ type item struct {
 	givenUp  bool      // not posted again until a reconcile finds it untaken
 }
 
-// early: a proof the node refused as early (no header at its height yet).
-type early struct {
-	path   []byte
-	height uint64 // 0: not known (offered at every tick)
-}
-
 // Service: see the package comment. Safe for concurrent use.
 type Service struct {
 	c   Config
@@ -115,15 +109,13 @@ type Service struct {
 	sendWake   chan struct{}
 	fmu        sync.Mutex // one read of the facts at a time
 
-	mu      sync.Mutex
-	h       *host.Host
-	status  *wallet.CompletedProtoWallet // the host's status key
-	closed  bool
-	items   map[string]*item
-	order   []string // queued txids in the order the follower queued them (parents first)
-	early   map[string]early
-	marker  *chain.Place
-	lastTip string
+	mu     sync.Mutex
+	h      *host.Host
+	status *wallet.CompletedProtoWallet // the host's status key
+	closed bool
+	items  map[string]*item
+	order  []string // queued txids in the order the follower queued them (parents first)
+	marker *chain.Place
 
 	// Test hooks (nil in use).
 	onPost   func(txid string, ok bool, code string)
@@ -164,7 +156,7 @@ func New(c Config) (*Service, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{c: c, log: log, ctx: ctx, cancel: cancel,
 		followWake: make(chan struct{}, 1), sendWake: make(chan struct{}, 1),
-		items: map[string]*item{}, early: map[string]early{}}, nil
+		items: map[string]*item{}}, nil
 }
 
 // Broadcast: chain.Broadcaster — the node recorded a transaction unproven. A nudge only: the
@@ -183,7 +175,7 @@ func wake(ch chan struct{}) {
 
 // Start: the service over h (started, with its chain node): the queue's rows and the follower's
 // marker read, then the loops — the follower (from the marker), the sender, the stream, the tick
-// (tip, early proofs, the periodic reconcile) — and one reconcile of every row once the first read of
+// (the follower woken, the periodic reconcile) — and one reconcile of every row once the first read of
 // the facts is done.
 func (s *Service) Start(h *host.Host) error {
 	if h == nil || h.Chain() == nil {
@@ -242,17 +234,6 @@ func (s *Service) Queued() []string {
 		if s.items[t] != nil {
 			out = append(out, t)
 		}
-	}
-	return out
-}
-
-// Early: the txids whose proof waits for its header (tests, diagnostics).
-func (s *Service) Early() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]string, 0, len(s.early))
-	for t := range s.early {
-		out = append(out, t)
 	}
 	return out
 }

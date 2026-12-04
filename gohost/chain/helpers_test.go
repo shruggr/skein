@@ -319,8 +319,6 @@ var rows = []any{
 	map[string]any{"kind": "request", "path": "/submit", "role": "anyone", "checks": []any{"next.main.pass", "chain.beef"}, "callback": "next/svc"},
 	map[string]any{"kind": "request", "path": "/submit2", "role": "anyone", "checks": []any{"chain.beef", "chain.beef"}, "callback": "next/svc"},
 	map[string]any{"kind": "request", "path": "/submit-later", "role": "anyone", "checks": []any{"chain.beef", "next.main.reject"}, "callback": "next/svc"},
-	map[string]any{"kind": "request", "path": "/state", "role": "anyone", "checks": []any{"next.main.chainstate"}, "handler": "next.main.handle"},
-	map[string]any{"kind": "read", "path": "/state-read", "role": "anyone", "handler": "next.main.chainstate"},
 }
 
 func rawCID(b []byte) cid.Cid {

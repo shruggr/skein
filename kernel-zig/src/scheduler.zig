@@ -30,10 +30,8 @@
 // `chain.beef` on a request row with no handler is a request to the host (`Peers.chain`, {op:
 // "register", body, callback}); the service's pass answers are kept for the arrival alone — never
 // what a program reports — and CHECK ends with a hand-off naming them ({handoff: {chain, checks,
-// principal?, fuel, row}}), nothing written in the instance. The program import `chain` ({op:
-// "state"} → {root}) tells an unlogged call (a check at CHECK, a read, a kernel call) the chain
-// state's current root — the own app's head, or the node's through the host; a step and a recheck
-// are refused it (a step reads only what its instance holds).
+// principal?, fuel, row}}), nothing written in the instance. (plan-facts-index step 4: the program
+// import `chain`, {op: "state"}, is gone — the chain state is the chain app's facts.)
 //
 // A request entry runs its row's handler directly: a kernel operation (objects, head, route,
 // grant, claim: done here, its answer data) or an app's function as a thread of its own (the
@@ -111,8 +109,6 @@ pub const STAGE_RECHECK = "chain.recheck";
 pub const STAGE_RECORD = "chain.record";
 /// WP-K5: the one row check the chain service takes (an instance with no app `chain`).
 pub const SERVICE_CHECK = "chain.beef";
-/// WP-K5: what the `chain` import answers in a step or a recheck.
-const CHAIN_IN_STEP = "chain: a step reads only what its instance holds";
 /// The stage could not recheck (COMMIT) or record (the entry): 500.
 pub const ERR_CHAIN_STAGE = "ERR_CHAIN_STAGE";
 /// WP-K4: an arrival a service flagged reached a row that does not take that service, or a row that
@@ -179,7 +175,7 @@ pub const Peers = struct {
     /// never into an update, a record, an event, the in-step clock or anything a replay reads.
     now_ns: ?*const fn (ctx: *anyopaque) u64 = null,
     /// WP-K5: the chain service (the host wires it to the install's node): a dag-cbor request {op:
-    /// "register", body, callback} | {op: "state"} → the service's answer, or its failure text.
+    /// "register", body, callback} → the service's answer, or its failure text.
     /// Absent: this host has no chain service.
     chain: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, req: Value) anyerror!PeerAnswer = null,
 };
@@ -2161,7 +2157,6 @@ pub const Runtime = struct {
             .head = hHead,
             .advance = hAdvance,
             .wallet = hWallet,
-            .chain = hChain,
             .emit = hEmit,
             .call = hCall,
             .callAs = hCallAs,
@@ -2422,21 +2417,6 @@ pub const Runtime = struct {
         const party = partyOf(me.record, me.install.?) orelse return try std.fmt.allocPrint(a, "wallet: {s} (a program record no app lists) does not hold the signer service", .{fmtCid(a, me.cid)});
         if (grants.holdsService(try grants.load(a, store), party, grants.SIGNER)) return null;
         return try std.fmt.allocPrint(a, "wallet: {s} does not hold the signer service", .{party});
-    }
-
-    /// WP-K5: why the program running now (`me`) may not use the `chain` import — the `chain` kernel
-    /// service (grants.zig) — or null when it may (the rule `signerProblem` applies to the signer).
-    fn chainProblem(a: std.mem.Allocator, store: Store, me: *Running) !?[]const u8 {
-        if (me.install == null) me.install = try installedIn(a, store, me.cid, me.record);
-        const party = partyOf(me.record, me.install.?) orelse return try std.fmt.allocPrint(a, "chain: {s} (a program record no app lists) does not hold the chain service", .{fmtCid(a, me.cid)});
-        if (grants.holdsService(try grants.load(a, store), party, grants.CHAIN)) return null;
-        return try std.fmt.allocPrint(a, "chain: {s} does not hold the chain service", .{party});
-    }
-
-    /// WP-K5: the `chain` import in a step (and a step's in-VM callees): refused — a step reads only what
-    /// its instance holds (the node's state reaches it only as delivered events it logs).
-    fn hChain(imp: *program.Imports, _: []const u8) program.Err![]const u8 {
-        return imp.failWith(CHAIN_IN_STEP);
     }
 
     /// Why `caller` (the program running now) may not call `prog` (`callee`, its record) under
@@ -2957,7 +2937,6 @@ pub const Runtime = struct {
         .head = cHead,
         .advance = cAdvance,
         .wallet = cWallet,
-        .chain = cChain,
         .emit = cEmit,
         .call = cCall,
         .callAs = cCallAs,
@@ -3055,43 +3034,6 @@ pub const Runtime = struct {
         if (signerProblem(cs.a, cs.store, &cs.progs.items[cs.progs.items.len - 1]) catch return imp.failWith("store error")) |why| return imp.failWith(why);
         const f = cs.rt.peers.wallet orelse return imp.failWith("wallet: this host has no signer");
         return f(cs.rt.peers.ctx, cs.a, frame) catch |err| imp.failFmt("wallet: {s}", .{@errorName(err)});
-    }
-    /// WP-K5: the `chain` import, {op: "state"} → {root: <the chain state record's CID> | null}: a check at
-    /// CHECK, a read, a kernel call (never a recheck: a step reads only what its instance holds). The
-    /// instance's own app `chain`: its own head `chain/state`; else the host's chain service (the node's
-    /// current state). Answered by the host or the store and not recorded (a call is never replayed).
-    fn cChain(imp: *program.Imports, frame: []const u8) program.Err![]const u8 {
-        const cs = callOf(imp);
-        const a = cs.a;
-        if (cs.recheck) return imp.failWith(CHAIN_IN_STEP);
-        const want = "chain: want {op: \"state\"}";
-        const f = cbor.decode(a, frame) catch return imp.failWith(want);
-        if (f != .map or !std.mem.eql(u8, Value.str(f.get("op")) orelse "", "state")) return imp.failWith(want);
-        if (chainProblem(a, cs.store, &cs.progs.items[cs.progs.items.len - 1]) catch return imp.failWith("store error")) |why| return imp.failWith(why);
-        var m = cbor.MapBuilder.init(a);
-        if ((appRecord(a, cs.store, STAGE_APP) catch return imp.failWith("store error")) != null) {
-            const h = heads.headTree(a, cs.store, "chain/state") catch return imp.failWith("store error");
-            try m.put("root", cbor.optCid(h) orelse .null);
-            return cbor.encode(a, m.value()) catch error.OutOfMemory;
-        }
-        const svc = cs.rt.peers.chain orelse return imp.failWith("chain: this host has no chain service");
-        var req = cbor.MapBuilder.init(a);
-        try req.put("op", cbor.string("state"));
-        const ans = switch (svc(cs.rt.peers.ctx, a, req.value()) catch |err| return imp.failFmt("chain: {s}", .{@errorName(err)})) {
-            .failed => |t| return imp.failFmt("chain: the chain service failed: {s}", .{t}),
-            .answer => |v| v,
-        };
-        const bad = "chain: the chain service answered no {root: <cid> | null}";
-        if (ans != .map) return imp.failWith(bad);
-        const r = ans.get("root") orelse return imp.failWith(bad);
-        if (r == .null) {
-            try m.put("root", .null);
-        } else {
-            const c = Value.cidOf(r) orelse return imp.failWith(bad);
-            if (!cidm.isValid(c)) return imp.failWith(bad);
-            try m.put("root", cbor.cidv(c));
-        }
-        return cbor.encode(a, m.value()) catch error.OutOfMemory;
     }
     /// A call within a call: the same world (records put, fuel, clock), its own fn and arg.
     fn cCall(imp: *program.Imports, prog: []const u8, func: []const u8, arg: []const u8) program.Err![]const u8 {

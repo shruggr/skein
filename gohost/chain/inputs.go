@@ -63,9 +63,10 @@ func (s *Service) TakeHeaders(ctx context.Context, from uint32, raws [][]byte) (
 }
 
 // OfferProof: the event `chain/proof` {kind: "proof", txid, path} to the node. The node's check
-// answers as it does (425 ERR_EARLY_PROOF: no header at the path's height yet — offer it again
-// after the header; 404 / 422 ERR_PROOF), returned as given in Committed.Reply; a proof it takes is
-// committed (the transaction mined; its watchers' events reach the sink).
+// answers as it does (404 / 422 ERR_PROOF; no header is read: a proof before its header is taken
+// and recorded under the root it proves), returned as given in Committed.Reply; a proof it takes is
+// committed (the transaction mined in that step when the root is our header's at the path's height,
+// else in the header step that brings it; its watchers' events reach the sink).
 func (s *Service) OfferProof(ctx context.Context, pr Proof) (pool.Committed, error) {
 	return s.nodeEvent(ctx, "chain/proof", map[string]any{"kind": "proof", "txid": pr.Txid, "path": pr.Path})
 }
