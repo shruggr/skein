@@ -74,16 +74,23 @@ func (s *Service) OfferProof(ctx context.Context, pr Proof) (pool.Committed, err
 // nodeEvent: CHECK and COMMIT of an event arrival on one writer open of the node, on its queue. A
 // CHECK that ends in anything but READY is returned as given.
 func (s *Service) nodeEvent(ctx context.Context, name string, record map[string]any) (pool.Committed, error) {
+	return s.nodeArrival(ctx, name, map[string]any{"event": record, "name": name, "time": stamp(time.Now())})
+}
+
+// nodeArrival: CHECK and COMMIT of an arrival (an event's, or a request's such as the watch request,
+// plan-facts-index step 5) on one writer open of the node, on its queue; `what` names it in errors. A
+// CHECK that ends in anything but READY is returned as given.
+func (s *Service) nodeArrival(ctx context.Context, what string, arrival map[string]any) (pool.Committed, error) {
 	var out pool.Committed
 	err := s.p.Job(ctx, s.node, func(w *pool.Writer) error {
-		r, err := w.Check(map[string]any{"event": record, "name": name, "time": stamp(time.Now())})
+		r, err := w.Check(arrival)
 		if err != nil {
 			return err
 		}
 		if r.Error == "" {
 			fs, err := dagcbor.Fields(r.OK)
 			if err != nil {
-				return fmt.Errorf("chain: the node's check of %s: %w", name, err)
+				return fmt.Errorf("chain: the node's check of %s: %w", what, err)
 			}
 			if ready := fs["ready"]; ready != nil {
 				out, err = w.Commit(ready)

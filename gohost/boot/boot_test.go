@@ -451,7 +451,7 @@ func TestRealFolders(t *testing.T) {
 		}
 		nr, or := rows(t, p, nodeHandle), rows(t, p, "ov1")
 		t.Logf("real folders: node %d rows (own_chain %v), overlay %d rows (own_chain %v)", nr, node.OwnChain, or, ov.OwnChain)
-		if !node.OwnChain || ov.OwnChain || nr != 9 || or != 23 {
+		if !node.OwnChain || ov.OwnChain || nr != 10 || or != 23 { // 10: chain 0.15.0 adds /chain/watch (plan-facts-index step 5)
 			t.Fatalf("node %d rows %v, overlay %d rows %v", nr, node.OwnChain, or, ov.OwnChain)
 		}
 	})

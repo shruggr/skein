@@ -319,6 +319,8 @@ var rows = []any{
 	map[string]any{"kind": "request", "path": "/submit", "role": "anyone", "checks": []any{"next.main.pass", "chain.beef"}, "callback": "next/svc"},
 	map[string]any{"kind": "request", "path": "/submit2", "role": "anyone", "checks": []any{"chain.beef", "chain.beef"}, "callback": "next/svc"},
 	map[string]any{"kind": "request", "path": "/submit-later", "role": "anyone", "checks": []any{"chain.beef", "next.main.reject"}, "callback": "next/svc"},
+	// plan-facts-index step 5: the app's code emits next/watching/<the body> (next.wasm `handle`).
+	map[string]any{"kind": "request", "path": "/watch", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 }
 
 func rawCID(b []byte) cid.Cid {

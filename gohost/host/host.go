@@ -1,5 +1,5 @@
 // Package host is the whole server program as one Go value: it opens the store, the keys and the
-// kernel pool, wires the chain service, delivery and the HTTP front through ONE sink, makes the
+// kernel pool, wires the chain service, delivery, the watches and the HTTP front through ONE sink, makes the
 // chain node when it is given a node image on a home that has none, finishes what a stop left
 // half-done (Recover of every instance, the chain service's Start, delivery's Resume), then serves
 // the admin socket and HTTP. Stop undoes it in order. The binary (cmd/skein) and the end-to-end
@@ -152,6 +152,7 @@ type Host struct {
 	p    *pool.Pool
 	svc  *chain.Service
 	dl   *deliver.Deliverer
+	wt   *chain.Watches // plan-facts-index step 5: apps' watch facts registered with the node
 	m    *boot.Maker
 	fr   *front.Front
 	adm  *http.Server
@@ -268,6 +269,7 @@ func (h *Host) start(ctx context.Context) error {
 		pc.Notices = func(handle string, ns []pool.Notice) {
 			h.svc.Notices(handle, ns) // node only: broadcasts; the running registration's events
 			h.dl.Notices(handle, ns)  // node only: wake-ups; `failed` → a pass
+			h.wt.Notices(handle, ns)  // not the node: an app's watch fact → registered with the node
 			h.fr.Notices(handle, ns)  // `answered` → the waiting request
 			if hook != nil {
 				hook(handle, ns)
@@ -285,6 +287,9 @@ func (h *Host) start(ctx context.Context) error {
 			return err
 		}
 		if h.dl, err = deliver.New(deliver.Config{Pool: h.p, Store: st, Node: c.Node, Log: h.log}); err != nil {
+			return err
+		}
+		if h.wt, err = chain.NewWatches(h.svc, chain.WatchesConfig{Instances: h.watchInstances, Log: h.log}); err != nil {
 			return err
 		}
 		fo.Chain, fo.Deliver = h.svc, h.dl
@@ -335,6 +340,10 @@ func (h *Host) start(ctx context.Context) error {
 	if !h.nodeLess {
 		if err := h.dl.Resume(ctx); err != nil {
 			return fmt.Errorf("host: resuming delivery: %w", err)
+		}
+		// plan-facts-index step 5: every instance's watch facts read; each the node lacks, sent.
+		if err := h.wt.Start(); err != nil {
+			return fmt.Errorf("host: starting the watches: %w", err)
 		}
 	}
 	// 11. The admin socket.
@@ -520,6 +529,25 @@ func chainHolders(st store.Engine) ([]string, error) {
 }
 
 // instances: every handle with an instance record (the records' keys; no record is decoded).
+// watchInstances: the instances as chain.Watches reads them, from the instance records; a record that
+// is not an instance record of the maker's (it cannot be decoded) is left out.
+func (h *Host) watchInstances() ([]chain.WatchInstance, error) {
+	handles, err := instances(h.st)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]chain.WatchInstance, 0, len(handles))
+	for _, hd := range handles {
+		in, ok, err := h.m.Get(hd)
+		if err != nil || !ok {
+			h.log.Debug("host: an instance record not read for its watches", "handle", hd, "error", err)
+			continue
+		}
+		out = append(out, chain.WatchInstance{Handle: in.Handle, Apps: in.Apps, OwnChain: in.OwnChain})
+	}
+	return out, nil
+}
+
 func instances(st store.Engine) ([]string, error) {
 	var out []string
 	err := st.ScanRecords([]byte{'i'}, func(k, _ []byte) error {
@@ -565,7 +593,7 @@ func (h *Host) Stop(ctx context.Context) error {
 	return h.stopErr
 }
 
-// close: delivery, the pool, the kernel, the store, as far as they were opened.
+// close: the watches, delivery, the pool, the kernel, the store, as far as they were opened.
 func (h *Host) close() error {
 	var errs []error
 	if h.adm != nil {
@@ -573,6 +601,9 @@ func (h *Host) close() error {
 	}
 	if h.web != nil {
 		h.web.Close()
+	}
+	if h.wt != nil {
+		h.wt.Close()
 	}
 	if h.dl != nil {
 		errs = append(errs, h.dl.Close())
@@ -643,6 +674,9 @@ func (h *Host) Chain() *chain.Service { return h.svc }
 
 // Deliver: delivery of the node's events (WaitLatest); nil on a host started with no chain node.
 func (h *Host) Deliver() *deliver.Deliverer { return h.dl }
+
+// Watches: the apps' watch facts registered with the node (nil with no node).
+func (h *Host) Watches() *chain.Watches { return h.wt }
 
 // Maker: making instances in-process (the admin socket does the same).
 func (h *Host) Maker() *boot.Maker { return h.m }

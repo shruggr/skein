@@ -14,6 +14,9 @@
 // Nothing here reads a BEEF, a transaction, a header or a merkle path, signs anything, or decides
 // which transaction is valid or which claim wins: the node's own code does. Nothing of the node's
 // state is kept in host memory beyond a CHECK's tickets.
+//
+// Watches (watches.go, plan-facts-index step 5) carries an app's watch facts to the node as watch
+// requests; the node's own code checks them and decides who is told.
 package chain
 
 import (
