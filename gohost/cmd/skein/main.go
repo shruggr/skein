@@ -110,9 +110,17 @@ func run(args []string, stderr io.Writer) int {
 		log.Error("not started: the broadcaster", "error", err)
 		return 1
 	}
+	peers, err := r.P2P(log)
+	if err != nil {
+		log.Error("not started: libp2p", "error", err)
+		return 1
+	}
 	cfg := r.Config(log)
 	if bc != nil {
 		cfg.Broadcaster = bc
+	}
+	if peers != nil {
+		cfg.Notices = peers.Notices
 	}
 	h, err := host.Start(ctx, cfg)
 	close(starting)
@@ -128,9 +136,22 @@ func run(args []string, stderr io.Writer) int {
 		}
 		log.Info("broadcast: sending to "+r.Arc+", status from "+r.ArcEvents, "node", h.Chain().Node())
 	}
+	if peers != nil {
+		if err := peers.Start(h); err != nil {
+			log.Error("not started: libp2p", "error", err)
+			if bc != nil {
+				bc.Close()
+			}
+			stopHost(h, log)
+			return 1
+		}
+	}
 	follower, err := r.StartHeaders(ctx, h, log)
 	if err != nil {
 		log.Error("not started: the header follower", "error", err)
+		if peers != nil {
+			peers.Close()
+		}
 		if bc != nil {
 			bc.Close()
 		}
@@ -146,6 +167,9 @@ func run(args []string, stderr io.Writer) int {
 	}()
 	if follower != nil {
 		follower.Close()
+	}
+	if peers != nil {
+		peers.Close()
 	}
 	if bc != nil {
 		bc.Close()

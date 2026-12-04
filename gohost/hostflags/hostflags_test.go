@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shruggr/skein/gohost/broadcast"
 )
@@ -86,4 +87,46 @@ func TestArcFlags(t *testing.T) {
 	if got, _ := broadcast.Token(home, "given"); got != "given" {
 		t.Fatalf("the flag's token: %q", got)
 	}
+}
+
+// N2: -p2p-listen (repeatable) makes the peers service; none: no service; -p2p-dht's words;
+// -p2p-bootstrap needs -p2p-listen; the announce and window defaults are 120 s and 300 s.
+func TestP2PFlags(t *testing.T) {
+	parse := func(args ...string) (*Run, error) {
+		fl := flag.NewFlagSet("run", flag.ContinueOnError)
+		fl.SetOutput(io.Discard)
+		r := Register(fl, t.TempDir())
+		if err := fl.Parse(args); err != nil {
+			return nil, err
+		}
+		return r, r.Check()
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	r, err := parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.P2PAnnounce != 120*time.Second || r.P2PWindow != 300*time.Second || r.P2PDHT != "off" {
+		t.Fatalf("defaults: %v %v %q", r.P2PAnnounce, r.P2PWindow, r.P2PDHT)
+	}
+	if svc, err := r.P2P(log); svc != nil || err != nil {
+		t.Fatalf("no -p2p-listen: %v %v", svc, err)
+	}
+	for _, bad := range [][]string{{"-p2p-dht", "on"}, {"-p2p-bootstrap", "/ip4/1.2.3.4/tcp/1"}} {
+		if _, err := parse(bad...); err == nil {
+			t.Errorf("%v: no error", bad)
+		}
+	}
+	r, err = parse("-p2p-listen", "/ip4/127.0.0.1/tcp/0", "-p2p-listen", "/ip4/127.0.0.1/tcp/1", "-p2p-dht", "client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.P2PListen) != 2 {
+		t.Fatalf("listen: %v", r.P2PListen)
+	}
+	svc, err := r.P2P(log)
+	if svc == nil || err != nil {
+		t.Fatalf("-p2p-listen: %v %v", svc, err)
+	}
+	svc.Close()
 }

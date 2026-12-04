@@ -314,3 +314,45 @@ func TestReadKeyFile(t *testing.T) {
 		}
 	}
 }
+
+// N2: an instance's peer key is the key its own wallet answers for getPublicKey([2, "skein
+// instance"], "libp2p:<handle>", self) — what skein-amm's amm-p2p computes its peer ID from — and
+// differs per instance; a one-key host's shared peer key is not built. The status key is the master's
+// child [2, "skein provider"] "status", self.
+func TestPeerAndProviderKeys(t *testing.T) {
+	master, _ := ec.NewPrivateKey()
+	k := Master(master, 0)
+	ctx := context.Background()
+	for _, h := range []string{"ov", "tm"} {
+		pk, err := k.PeerKey(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, _ := k.Wallet(h)
+		r, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{EncryptionArgs: wallet.EncryptionArgs{
+			ProtocolID: wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "skein instance"},
+			KeyID:      "libp2p:" + h, Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeSelf}}}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(r.PublicKey.Compressed(), pk.PubKey().Compressed()) {
+			t.Fatalf("%s: the peer key is not the one the instance's wallet answers", h)
+		}
+	}
+	a, _ := k.PeerKey("ov")
+	b, _ := k.PeerKey("tm")
+	if bytes.Equal(a.Serialize(), b.Serialize()) {
+		t.Fatal("two instances, one peer key")
+	}
+	if _, err := OneKey(master).PeerKey("ov"); !errors.Is(err, ErrPeerKeyOneKey) {
+		t.Fatalf("one-key: %v", err)
+	}
+	st, err := ProviderKey(master, "status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := wallet.NewKeyDeriver(master).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein provider"}, "status", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
+	if !bytes.Equal(st.Serialize(), want.Serialize()) {
+		t.Fatal("the status key")
+	}
+}

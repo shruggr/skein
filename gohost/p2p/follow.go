@@ -1,0 +1,404 @@
+package p2p
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"time"
+
+	"github.com/ipfs/go-cid"
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+
+	"github.com/shruggr/skein/gohost/chain"
+	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/front"
+	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
+)
+
+// The facts followed (skein-overlay 0.29.0), after the app's name.
+const (
+	topicRegistered  = "/topic/registered/"
+	lookupRegistered = "/lookup/registered/"
+	topicState       = "/topic/state/"
+	lookupState      = "/lookup/state/"
+	topicTx          = "/topic/tx/"
+)
+
+// row: one row of an `events` answer.
+type row struct {
+	name   string
+	place  chain.Place
+	record map[string]any
+}
+
+// events: handle's event index for q, on a view of it.
+func (s *Service) events(handle string, q map[string]any) ([]row, error) {
+	var out []row
+	err := s.h.Pool().View(s.ctx, handle, func(c *pool.Call) error {
+		r, err := c.Op("events", q)
+		if err != nil {
+			return err
+		}
+		if r.Error != "" {
+			return fmt.Errorf("events: %s", r.Error)
+		}
+		v, err := r.Value()
+		if err != nil {
+			return err
+		}
+		list, _ := v.([]any)
+		for _, x := range list {
+			m, _ := x.(map[string]any)
+			name, _ := m["name"].(string)
+			p, okp := placeOf(m["place"])
+			rec, okr := m["record"].(map[string]any)
+			if !okp || !okr {
+				return errors.New("events: a row that is not {name, place, record}")
+			}
+			out = append(out, row{name: name, place: p, record: rec})
+		}
+		return nil
+	})
+	if errors.Is(err, pool.ErrNoState) {
+		return nil, nil
+	}
+	return out, err
+}
+
+// registrations: handle's served names read from its facts now (the latest `registered` fact per name,
+// each app's), and the network made to match: a new one joined, one no longer active left.
+func (s *Service) registrations(handle string) {
+	in, ok, err := s.h.Maker().Get(handle)
+	if err != nil || !ok {
+		return
+	}
+	now := map[string]served{}
+	for _, app := range in.Apps {
+		for _, kind := range []string{topicRegistered, lookupRegistered} {
+			prefix := app + kind
+			rows, err := s.events(handle, map[string]any{"prefix": prefix, "latest": true})
+			if err != nil {
+				if s.ctx.Err() == nil {
+					s.log.Warn("p2p: reading the registrations", "handle", handle, "app", app, "error", err)
+				}
+				return
+			}
+			for _, r := range rows {
+				if r.record["active"] != true {
+					continue
+				}
+				x := served{handle: handle, app: app, name: strings.TrimPrefix(r.name, prefix), lookup: kind == lookupRegistered}
+				now[x.key()] = x
+			}
+		}
+	}
+	s.mu.Lock()
+	var gone, added []served
+	for k, x := range s.served {
+		if x.handle == handle && now[k] == (served{}) {
+			gone = append(gone, x)
+		}
+	}
+	for k, x := range now {
+		if _, ok := s.served[k]; !ok {
+			added = append(added, x)
+		}
+	}
+	s.mu.Unlock()
+	for _, x := range gone {
+		s.unserve(x)
+	}
+	for _, x := range added {
+		if err := s.serve(x); err != nil && s.ctx.Err() == nil {
+			s.log.Warn("p2p: joining", "handle", x.handle, "name", x.name, "error", err)
+		}
+	}
+}
+
+// nodeFor: handle's node, made when none: the node of its peer key (another instance's when they
+// share the key), the first node on Listen, every further one on the same interfaces, OS-chosen ports.
+func (s *Service) nodeFor(handle string) (*node, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := s.byHandle[handle]; n != nil {
+		return n, nil
+	}
+	k, err := s.h.Keys().PeerKey(handle)
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range s.nodes {
+		if bytes.Equal(n.key, k.Serialize()) {
+			s.byHandle[handle] = n
+			n.handles[handle] = true
+			return n, nil
+		}
+	}
+	listen := s.c.Listen
+	if len(s.nodes) > 0 {
+		listen = anyPort(listen)
+	}
+	n, err := s.newNode(k, listen)
+	if err != nil {
+		return nil, err
+	}
+	n.key = k.Serialize()
+	n.handles[handle] = true
+	s.nodes[n.h.ID()] = n
+	s.byHandle[handle] = n
+	s.log.Info("p2p: a node", "handle", handle, "peer", n.h.ID(), "addrs", fmt.Sprint(n.h.Addrs()))
+	return n, nil
+}
+
+// serve: x on the network — its node, its channels — and its state announced at once.
+func (s *Service) serve(x served) error {
+	n, err := s.nodeFor(x.handle)
+	if err != nil {
+		return err
+	}
+	live := x.name + LiveSuffix
+	if err := n.join(live, validateBeat(live), func(m *pubsub.Message) {
+		if b, err := readBeat(s.ctx, live, m.Data); err == nil {
+			n.keep(live, b, m.ReceivedFrom)
+		}
+	}); err != nil {
+		return err
+	}
+	if !x.lookup {
+		if err := n.join(x.name, validateAdmit(x.name), func(m *pubsub.Message) { s.onAdmit(n, x.name, m) }); err != nil {
+			n.leave(live)
+			return err
+		}
+	}
+	s.mu.Lock()
+	s.served[x.key()] = x
+	s.mu.Unlock()
+	s.log.Info("p2p: on the network", "handle", x.handle, "app", x.app, "name", x.name, "lookup", x.lookup, "peer", n.h.ID())
+	go s.announce(x)
+	return nil
+}
+
+// unserve: x off the network.
+func (s *Service) unserve(x served) {
+	s.mu.Lock()
+	delete(s.served, x.key())
+	n := s.byHandle[x.handle]
+	s.mu.Unlock()
+	if n == nil {
+		return
+	}
+	n.leave(x.name + LiveSuffix)
+	if !x.lookup {
+		n.leave(x.name)
+	}
+	s.log.Info("p2p: off the network", "handle", x.handle, "app", x.app, "name", x.name)
+}
+
+// servedOn: the served names (not lookups) of node n's instances called topic.
+func (s *Service) servedOn(n *node, topic string) []served {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []served
+	for _, x := range s.served {
+		if !x.lookup && x.name == topic && s.byHandle[x.handle] == n {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// isServed: whether handle's app serves topic.
+func (s *Service) isServed(handle, app, topic string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.served[served{handle: handle, app: app, name: topic}.key()]
+	return ok
+}
+
+// ------------------------------------------------------------------ announcing
+
+// announceAll: every served name's state, now.
+func (s *Service) announceAll() {
+	s.mu.Lock()
+	xs := make([]served, 0, len(s.served))
+	for _, x := range s.served {
+		xs = append(xs, x)
+	}
+	s.mu.Unlock()
+	for _, x := range xs {
+		s.announce(x)
+	}
+}
+
+// announce: x's latest state fact as a beat on `<name>-live`, signed by the instance; kept in this
+// node's own liveness table too (gossip does not echo a node's own messages). No state fact yet:
+// nothing.
+func (s *Service) announce(x served) {
+	kind := topicState
+	if x.lookup {
+		kind = lookupState
+	}
+	rows, err := s.events(x.handle, map[string]any{"name": x.app + kind + x.name, "latest": true})
+	if err != nil || len(rows) == 0 {
+		return
+	}
+	rec := rows[len(rows)-1].record
+	var body []byte
+	if x.lookup {
+		body, _ = rec["body"].([]byte)
+	} else {
+		fields := map[string]any{}
+		for k, v := range rec {
+			if k != "kind" && k != "event" && k != "app" {
+				fields[k] = v
+			}
+		}
+		if body, err = dagcbor.Encode(fields); err != nil {
+			return
+		}
+	}
+	w, err := s.h.Keys().Wallet(x.handle)
+	if err != nil {
+		return
+	}
+	live := x.name + LiveSuffix
+	at := time.Now().UnixMilli()
+	frame, err := signBeat(s.ctx, w, live, body, at)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	n := s.byHandle[x.handle]
+	s.mu.Unlock()
+	if n == nil {
+		return
+	}
+	if b, err := readBeat(s.ctx, live, frame); err == nil {
+		n.keep(live, b, n.h.ID())
+	}
+	if err := n.publish(s.ctx, live, frame); err != nil && s.ctx.Err() == nil {
+		s.log.Info("p2p: a beat not published", "handle", x.handle, "name", x.name, "error", err)
+	}
+}
+
+// markerKey: the announcer's marker of handle's app: 'a' ‖ handle ‖ 0x00 ‖ app.
+func markerKey(handle, app string) []byte { return []byte("a" + handle + "\x00" + app) }
+
+// announceAdmitted: handle's admission verdicts after each app's marker, page by page: each
+// `admitted` one published on each of its topics this instance serves, then the marker moved past
+// it. An instance serving nothing is not read (its marker stays).
+func (s *Service) announceAdmitted(handle string) {
+	s.mu.Lock()
+	n := s.byHandle[handle]
+	apps := map[string]bool{}
+	for _, x := range s.served {
+		if x.handle == handle && !x.lookup {
+			apps[x.app] = true
+		}
+	}
+	s.mu.Unlock()
+	if n == nil {
+		return
+	}
+	for app := range apps {
+		if err := s.announceApp(n, handle, app); err != nil && s.ctx.Err() == nil {
+			s.log.Warn("p2p: announcing admissions", "handle", handle, "app", app, "error", err)
+		}
+	}
+}
+
+func (s *Service) announceApp(n *node, handle, app string) error {
+	st := s.h.Store()
+	var after *chain.Place
+	if v, ok, err := st.Record(markerKey(handle, app)); err != nil {
+		return err
+	} else if ok {
+		m, err := dagcbor.Map(v)
+		if err != nil {
+			return err
+		}
+		p, ok := placeOf(m)
+		if !ok {
+			return errors.New("the marker is not {s, i, thread}")
+		}
+		after = &p
+	}
+	prefix := app + topicTx
+	for {
+		q := map[string]any{"prefix": prefix, "limit": s.c.Page}
+		if after != nil {
+			q["after"] = placeValue(*after)
+		}
+		rows, err := s.events(handle, q)
+		if err != nil || len(rows) == 0 {
+			return err
+		}
+		for _, r := range rows {
+			if r.record["verdict"] != "admitted" {
+				continue
+			}
+			txid := strings.TrimPrefix(r.name, prefix)
+			ts, _ := r.record["topics"].(map[string]any)
+			for topic, entry := range ts {
+				if !s.isServed(handle, app, topic) {
+					continue
+				}
+				body, err := admitBody(txid, topic, entry)
+				if err != nil {
+					return err
+				}
+				if err := n.publish(s.ctx, topic, body); err != nil {
+					return err // the marker stays before it: published at the next wake-up
+				}
+				s.log.Info("p2p: admission announced", "handle", handle, "topic", topic, "txid", txid)
+			}
+			p := r.place
+			after = &p
+			v, err := dagcbor.Encode(placeValue(p))
+			if err != nil {
+				return err
+			}
+			if err := st.PutRecords(store.KV{Key: markerKey(handle, app), Value: v}); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// ------------------------------------------------------------------ hand-ins
+
+// serveRecord: rec through the host's Front.ServeRecord to handle: its status, content type and body.
+func (s *Service) serveRecord(ctx context.Context, handle string, rec front.Record) (int, string, []byte) {
+	rw := httptest.NewRecorder()
+	s.h.Front().ServeRecord(ctx, rw, handle, 0, rec)
+	return rw.Code, rw.Header().Get("Content-Type"), rw.Body.Bytes()
+}
+
+// holds: whether handle's app holds txid (its read row `/<app>/holds`: `{}` when not).
+func (s *Service) holds(ctx context.Context, handle, app, txid string) bool {
+	st, _, body := s.serveRecord(ctx, handle, front.Record{Method: http.MethodGet, Path: "/" + app + "/holds", Query: "?txid=" + txid})
+	return st == http.StatusOK && strings.Contains(string(body), `"txid"`)
+}
+
+func placeValue(p chain.Place) map[string]any {
+	return map[string]any{"s": p.S, "i": p.I, "thread": p.Thread}
+}
+
+func placeOf(v any) (chain.Place, bool) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return chain.Place{}, false
+	}
+	si, oks := m["s"].(int64)
+	ii, oki := m["i"].(int64)
+	th, okt := m["thread"].(cid.Cid)
+	if !oks || !oki || !okt {
+		return chain.Place{}, false
+	}
+	return chain.Place{S: si, I: ii, Thread: th}, true
+}

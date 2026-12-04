@@ -20,6 +20,7 @@ package keys
 
 import (
 	"context"
+	"errors"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
@@ -101,6 +102,26 @@ func (k *Keys) entry(handle string) (*entry, error) {
 		return nil, err
 	}
 	return k.cache.put(handle, e), nil
+}
+
+// ErrPeerKeyOneKey: a one-key host's peer key (one node shared by every instance) is not built (Open
+// Exchange's step).
+var ErrPeerKeyOneKey = errors.New("keys: a one-key host's shared peer key is not built")
+
+// PeerKey: the instance's libp2p peer key, derived the way the instance's other keys are (the released
+// host's signer.ts peerKey; skein-amm's amm-p2p computes its own peer ID the same way): the instance
+// key's BRC-42 child [2, "skein instance"], key ID `libp2p:<handle>`, counterparty self — the key whose
+// public half the instance's own wallet answers for getPublicKey with those arguments. Master mode
+// only.
+func (k *Keys) PeerKey(handle string) (*ec.PrivateKey, error) {
+	if k.one != nil {
+		return nil, ErrPeerKeyOneKey
+	}
+	ik, err := wallet.NewKeyDeriver(k.master).DerivePrivateKey(instanceProtocol, handle, self)
+	if err != nil {
+		return nil, err
+	}
+	return wallet.NewKeyDeriver(ik).DerivePrivateKey(instanceProtocol, "libp2p:"+handle, self)
 }
 
 // Wallet is the instance's wallet: its identity key is the instance's key.
