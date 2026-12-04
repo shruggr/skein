@@ -127,6 +127,8 @@ func TestBinary(t *testing.T) {
 	if out, err := c.CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"ov"`) {
 		t.Fatalf("create: %v %s", err, out)
 	}
+	_, port, _ := net.SplitHostPort(p.addr)
+	setUpDemoHTTP(t, p.addr, "http://ov.localhost:"+port)
 	resp, err := http.Get("http://" + p.addr + "/@ov/overlay/listTopicManagers")
 	if err != nil {
 		t.Fatal(err)
@@ -294,6 +296,8 @@ func TestBinaryNoNode(t *testing.T) {
 	if out, err := exec.Command(bin, "create", "-home", home, "ov", ovImg).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"ov"`) {
 		t.Fatalf("create: %v %s", err, out)
 	}
+	_, port, _ := net.SplitHostPort(p.addr)
+	setUpDemoHTTP(t, p.addr, "http://ov.localhost:"+port)
 	read := func(p *proc) {
 		t.Helper()
 		resp, err := http.Get("http://" + p.addr + "/@ov/overlay/listTopicManagers")

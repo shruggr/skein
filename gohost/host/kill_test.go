@@ -34,6 +34,7 @@ func TestKillChild(t *testing.T) {
 		if _, err := h.Maker().Create(context.Background(), "ov", os.Getenv("SKEIN_H8_OVERLAY_IMAGE")); err != nil {
 			t.Fatal(err)
 		}
+		setUpDemo(t, h, "ov")
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "headers"))
 	if err != nil {

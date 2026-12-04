@@ -17,6 +17,7 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/signed"
 )
 
 // Status: one status of one transaction, as any source gives it (Arcade's stream and GET /tx now; its
@@ -123,7 +124,7 @@ func refusalOf(c pool.Committed) (code string, refused bool, why string) {
 }
 
 // attest: the rejection as a `signed` request POST /chain/rejected, body dag-cbor {txid, txStatus},
-// from the host's status key to the node, through Front.ServeRecord (the onboard certifier's way). The
+// from the host's status key to the node, through Front.ServeRecord (the onboard certifier's way; the signature package `signed`). The
 // kernel checks the signature; the row's role `chain.status` admits only a granted key. A node that
 // does not grant this host's status key refuses it: logged plainly, nothing else (a proven
 // transaction is never changed by it: the chain module's rule).
@@ -142,9 +143,8 @@ func (s *Service) attest(ctx context.Context, txid, word string) error {
 	if err != nil {
 		return err
 	}
-	rec, err := front.Sign(ctx, s.status, id.PublicKey.Compressed(), front.Record{Method: http.MethodPost, Path: "/chain/rejected",
-		Headers: map[string]string{"content-type": "application/cbor"}, Body: body})
-	if err != nil {
+	rec := front.Record{Method: http.MethodPost, Path: "/chain/rejected", Headers: map[string]string{"content-type": "application/cbor"}, Body: body}
+	if rec.Signature, err = signed.Signature(ctx, s.status, id.PublicKey.Compressed(), rec.Payload()); err != nil {
 		return err
 	}
 	rw := httptest.NewRecorder()

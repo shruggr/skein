@@ -142,6 +142,7 @@ func TestNoNodeOverlay(t *testing.T) {
 		if _, err := adminPost(v.h.Socket(), "ov", image(t, apptest.Overlay(t))); err != nil {
 			t.Fatal(err)
 		}
+		setUpDemo(t, v.h, "ov")
 		if r := v.get("/@ov/overlay/listTopicManagers"); r.status != 200 || !has(r.body, "tm_demo") {
 			t.Fatalf("%s", r)
 		}

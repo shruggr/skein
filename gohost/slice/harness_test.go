@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"math/rand"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,8 +27,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/wallet"
+
 	"github.com/shruggr/skein/gohost/chain"
+	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/internal/apptest"
 	"github.com/shruggr/skein/gohost/internal/chaintest"
@@ -171,6 +176,11 @@ type env struct {
 	base    string
 	client  *http.Client
 	ovImage string
+	// demo: the instances are the overlay's demo app, set up as a product's set-up does it
+	// (apptest.SetUpDemo: claimed by root, tm_demo, tm_chain_demo and ls_demo registered; skein-overlay
+	// 0.29.0 serves nothing unregistered).
+	demo bool
+	root *wallet.CompletedProtoWallet
 }
 
 func newEnv(t testing.TB, b enginetest.Backend, o opts) *env {
@@ -200,7 +210,7 @@ func prepare(t testing.TB, b enginetest.Backend, o opts) *env {
 			home = filepath.Join(t.TempDir(), "home")
 		}
 	}
-	e := &env{t: t, b: b, rec: &recorder{}, c: chaintest.New(t), tr: newTracker(),
+	e := &env{t: t, b: b, rec: &recorder{}, c: chaintest.New(t), tr: newTracker(), demo: o.app == nil, root: apptest.Root(t),
 		client:  &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 256}},
 		ovImage: image(t, filepath.Join(imgs, "ov"), ovApp)}
 	e.cfg = host.Config{Home: home, Listen: "127.0.0.1:0", NodeImage: image(t, filepath.Join(imgs, "node"), chainApp),
@@ -247,6 +257,10 @@ func (e *env) overlays(handles ...string) {
 			for hd := range work {
 				if _, err := e.h.Maker().Create(context.Background(), hd, e.ovImage); err != nil {
 					errs <- fmt.Errorf("%s: %w", hd, err)
+				} else if e.demo {
+					if err := e.setUp(hd); err != nil {
+						errs <- err
+					}
 				}
 			}
 		}()
@@ -260,6 +274,33 @@ func (e *env) overlays(handles ...string) {
 	for err := range errs {
 		e.t.Fatal(err)
 	}
+}
+
+// setUp: the demo instance h claimed by the env's root and its demo topics and lookup registered.
+func (e *env) setUp(h string) error {
+	return apptest.SetUpDemo(context.Background(), e.root, e.identity(h), serveTo(e.h, h))
+}
+
+// serveTo: apptest's Send through h's Front.ServeRecord to the instance handle.
+func serveTo(h *host.Host, handle string) apptest.Send {
+	return func(path string, hs map[string]string, body []byte, sig dagcbor.Raw) (int, []byte, error) {
+		rw := httptest.NewRecorder()
+		h.Front().ServeRecord(context.Background(), rw, handle, 0, front.Record{Method: http.MethodPost, Path: path, Headers: hs, Body: body, Signature: sig})
+		return rw.Code, rw.Body.Bytes(), nil
+	}
+}
+
+// identity: instance h's identity key (33 bytes).
+func (e *env) identity(h string) []byte {
+	w, err := e.h.Keys().Wallet(h)
+	if err != nil {
+		panic(err)
+	}
+	r, err := w.GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+	if err != nil {
+		panic(err)
+	}
+	return r.PublicKey.Compressed()
 }
 
 // names: ov0 … ov<n-1>.

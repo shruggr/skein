@@ -21,6 +21,7 @@ import (
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
+	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/internal/apptest"
 )
 
@@ -59,6 +60,7 @@ func startSigned(t *testing.T) *signedHost {
 	if out, err := exec.Command(s.bin, "create", "-home", s.home, "ov", image(t, overlayDir)).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"ov"`) {
 		t.Fatalf("create: %v %s", err, out)
 	}
+	setUpDemoHTTP(t, s.p.addr, s.origin)
 	return s
 }
 
@@ -112,6 +114,26 @@ func (s *seen) counts() (int, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.handshakes, s.unauthed
+}
+
+// setUpDemoHTTP: the demo overlay instance at origin (its host name, e.g. http://ov.localhost:<port>;
+// connections to addr) claimed by go-sdk's BRC-104 client and its demo topics and lookup registered
+// by that client, now root (skein-overlay 0.29.0 serves only what root registered).
+func setUpDemoHTTP(t *testing.T, addr, origin string) {
+	t.Helper()
+	af, _ := goClient(addr)
+	post := func(path string, body map[string]any) {
+		b := dagcbor.MustEncode(body)
+		st, ans, err := goFetch(t, af, "POST", origin+path, &authhttp.SimplifiedFetchRequestOptions{
+			Headers: map[string]string{"content-type": "application/octet-stream"}, Body: b})
+		if err != nil || st != 200 {
+			t.Fatalf("set-up %s: %d %s %v", path, st, ans, err)
+		}
+	}
+	post("/kernel/claim", map[string]any{})
+	for _, r := range apptest.DemoRegistrations {
+		post(r.Path, r.Body)
+	}
 }
 
 func goFetch(t *testing.T, af *authhttp.AuthFetch, method, url string, o *authhttp.SimplifiedFetchRequestOptions) (int, string, error) {

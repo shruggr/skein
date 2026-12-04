@@ -15,10 +15,12 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/shruggr/skein/gohost/deliver"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/host"
+	"github.com/shruggr/skein/gohost/internal/apptest"
 	"github.com/shruggr/skein/gohost/pool"
 )
 
@@ -131,6 +133,11 @@ func TestE1Child(t *testing.T) {
 	for _, ov := range strings.Fields(os.Getenv("SKEIN_E1_OVERLAYS")) {
 		if _, ok, _ := h.Maker().Get(ov); !ok {
 			if _, err := h.Maker().Create(ctx, ov, os.Getenv("SKEIN_E1_OVERLAY_IMAGE")); err != nil {
+				t.Fatal(err)
+			}
+			w, _ := h.Keys().Wallet(ov)
+			id, _ := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+			if err := apptest.SetUpDemo(ctx, apptest.Root(t), id.PublicKey.Compressed(), serveTo(h, ov)); err != nil {
 				t.Fatal(err)
 			}
 		}

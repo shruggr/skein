@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,12 +19,14 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/internal/apptest"
 	"github.com/shruggr/skein/gohost/internal/chaintest"
 	"github.com/shruggr/skein/gohost/kernel"
@@ -160,11 +163,34 @@ func (v *env) stop() {
 	v.h = nil
 }
 
-// overlay: an overlay instance h made through the Maker.
+// overlay: an overlay instance h made through the Maker and set up (setUpDemo).
 func (v *env) overlay(h string) {
 	v.t.Helper()
 	if _, err := v.h.Maker().Create(context.Background(), h, image(v.t, apptest.Overlay(v.t))); err != nil {
 		v.t.Fatal(err)
+	}
+	setUpDemo(v.t, v.h, h)
+}
+
+// setUpDemo: the demo overlay instance h set up as a product's set-up does it (skein-overlay 0.29.0
+// serves only what root registered): claimed by a test key, its demo topics and lookup registered.
+func setUpDemo(t testing.TB, hst *Host, h string) {
+	t.Helper()
+	w, err := hst.Keys().Wallet(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := w.GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(path string, hs map[string]string, body []byte, sig dagcbor.Raw) (int, []byte, error) {
+		rw := httptest.NewRecorder()
+		hst.Front().ServeRecord(context.Background(), rw, h, 0, front.Record{Method: http.MethodPost, Path: path, Headers: hs, Body: body, Signature: sig})
+		return rw.Code, rw.Body.Bytes(), nil
+	}
+	if err := apptest.SetUpDemo(context.Background(), apptest.Root(t), id.PublicKey.Compressed(), send); err != nil {
+		t.Fatal(err)
 	}
 }
 

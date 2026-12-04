@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
@@ -27,6 +28,7 @@ import (
 	"github.com/shruggr/skein/gohost/internal/chaintest"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/kernelwasm"
+	"github.com/shruggr/skein/gohost/keys"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
@@ -41,6 +43,14 @@ const node = "node"
 
 // The secp256k1 generator, compressed: a valid identity key.
 var identity, _ = hex.DecodeString("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+
+// identityKeys: the keys behind `identity` (the private key 1: its public key is `identity`), one key
+// for every instance, so the kernel can check a `signed` request to one (skein-overlay 0.29.0: an
+// overlay's topics are registered by root's signed request).
+var identityKeys = keys.OneKey(func() *ec.PrivateKey {
+	k, _ := ec.PrivateKeyFromHex("0000000000000000000000000000000000000000000000000000000000000001")
+	return k
+}())
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -255,7 +265,7 @@ func newEnv(t testing.TB, e *kernel.Engine, o envOpt) *env {
 	if size == 0 {
 		size = 8
 	}
-	p, err := pool.New(pool.Config{Engine: e, Store: v.f, Size: size, Log: quiet,
+	p, err := pool.New(pool.Config{Engine: e, Store: v.f, Size: size, Log: quiet, Wallet: identityKeys.Answer,
 		Chain: func(ctx context.Context, a *pool.Asker, val []byte) ([]byte, error) { return svc.Answer(ctx, a, val) },
 		Notices: func(h string, ns []pool.Notice) {
 			svc.Notices(h, ns)

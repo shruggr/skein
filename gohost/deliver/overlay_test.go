@@ -3,6 +3,7 @@ package deliver
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -42,6 +43,52 @@ func (v *env) bootOverlay(h, overlayDir string) {
 	}
 }
 
+// setUpDemo: the overlay instance h (started) claimed by a test key and its demo topics and lookup
+// registered (apptest.SetUpDemo), each a `signed` request CHECKed and COMMITted on h's queue
+// (skein-overlay 0.29.0 serves only what root registered).
+func (v *env) setUpDemo(h string) {
+	t := v.t
+	t.Helper()
+	ctx := context.Background()
+	send := func(path string, hs map[string]string, body []byte, sig dagcbor.Raw) (int, []byte, error) {
+		arrival := request(path, body)
+		req := arrival["request"].(map[string]any)
+		p := req["payload"].(map[string]any)
+		hm := map[string]any{}
+		for k, x := range hs {
+			hm[k] = x
+		}
+		p["headers"] = hm
+		req["signature"] = sig
+		var st int
+		err := v.p.Job(ctx, h, func(w *pool.Writer) error {
+			r, err := w.Check(arrival)
+			if err != nil {
+				return err
+			}
+			fs, err := dagcbor.Fields(r.OK)
+			if err != nil || fs["ready"] == nil {
+				m, _ := dagcbor.Map(r.OK)
+				return fmt.Errorf("%s: not ready: %v %q", path, m, r.Error)
+			}
+			c, err := w.Commit(fs["ready"])
+			if err != nil {
+				return err
+			}
+			if committedOf(c) == nil {
+				m, _ := dagcbor.Map(c.Reply.OK)
+				return fmt.Errorf("%s: not committed: %v", path, m)
+			}
+			st = 200
+			return nil
+		})
+		return st, nil, err
+	}
+	if err := apptest.SetUpDemo(ctx, apptest.Root(t), identity, send); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The real overlay (its demo topic): a tm_demo token submitted through /overlay/submit is registered
 // at the node, the node's event is delivered to the overlay's callback row `overlay/chain` (its
 // handler `heard` runs the topic), the marker is the event's place, and the answer read
@@ -52,6 +99,7 @@ func TestOverlay(t *testing.T) {
 		v := newEnv(t, e, envOpt{})
 		v.bootOverlay("ov", overlayDir)
 		v.start()
+		v.setUpDemo("ov")
 		f := v.funded(1)
 		token := v.chain.Spend(f, 0, 1, v.chain.DemoLock())
 		beef := chaintest.BEEF(t, token)
