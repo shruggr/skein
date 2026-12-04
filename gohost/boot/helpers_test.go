@@ -14,7 +14,6 @@ import (
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/ipfs/go-cid"
-	mh "github.com/multiformats/go-multihash"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
@@ -322,14 +321,6 @@ func (w *spyStore) Commit() error {
 func newMemStore() *mem.Engine { return mem.New(nodeHandle) }
 
 func newPebble(t testing.TB) *pebble.Engine { return pebbleStore(t, t.TempDir()) }
-
-func mustHash(b []byte) []byte {
-	h, err := mh.Sum(b, mh.SHA2_256, -1)
-	if err != nil {
-		panic(err)
-	}
-	return h
-}
 
 // gitCID: the git-raw CID of a blob with these bytes.
 func gitCID(t testing.TB, b []byte) cid.Cid {

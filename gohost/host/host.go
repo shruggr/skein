@@ -330,11 +330,9 @@ func (h *Host) start(ctx context.Context) error {
 	if err := h.recoverAll(ctx, handles); err != nil {
 		return err
 	}
-	// 9, 10. The header holder's record to the node; delivery resumed (a host with a node only).
+	// 9, 10. Delivery resumed (a host with a node only; step 3: the node keeps its headers itself,
+	// so there is no header holder's record to tell it).
 	if !h.nodeLess {
-		if _, _, err := h.svc.Start(ctx); err != nil {
-			return fmt.Errorf("host: telling the node the header holder's record: %w", err)
-		}
 		if err := h.dl.Resume(ctx); err != nil {
 			return fmt.Errorf("host: resuming delivery: %w", err)
 		}

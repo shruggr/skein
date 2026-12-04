@@ -1,6 +1,6 @@
 // The store in one RocksDB database per host (#158, #96): the one-process
 // kernel's backend (`skein-kernel host`, host.zig). One block table, a member
-// set per instance as the read gate, `host/chain` the one shared set (#133) — in three
+// set per instance as the read gate — in four
 // column families of one database ($SKEIN_HOME/store-rocksdb/ by default):
 //
 //   blocks    cid → bytes                 every block once, content-addressed (never overwritten)
@@ -21,8 +21,8 @@
 // belongs to one instance, and an instance is on one worker at a time
 // (host.zig), so the store needs no lock of its own; the database is thread safe.
 //
-// Reads: `get`/`has` answer through the set's members, then `host/chain`'s;
-// a block only another set holds is absent. A call (#40, #158) reads through
+// Reads: `get`/`has` answer through the set's members; a block only another
+// set holds is absent (plan-facts-index step 3: no `host/chain` set). A call (#40, #158) reads through
 // a `View`: the set's pointers and keys at one RocksDB snapshot taken when the
 // view was made, never the writer's batch.
 const std = @import("std");
@@ -33,8 +33,6 @@ const index = @import("index.zig");
 const Value = cbor.Value;
 pub const c = @cImport(@cInclude("rocksdb/c.h"));
 
-/// The chain's member set (#133): readable by every set; written by the host's chain service only.
-pub const CHAIN_SET = "host/chain";
 /// The pointer name of a set's size counter.
 pub const SIZE = "size";
 
@@ -272,11 +270,10 @@ pub const Db = struct {
     }
 };
 
-/// The gate's reads, shared by the store and a call's view: the set's own members, then the chain's.
+/// The gate's reads, shared by the store and a call's view: the set's own members.
 const Gate = struct {
     db: *Db,
     prefix: []const u8,
-    chain_prefix: []const u8 = CHAIN_SET ++ "\x00",
     /// A view's read options (its snapshot) for pointers and keys; null: as committed now.
     ro: ?*c.rocksdb_readoptions_t = null,
 
@@ -288,9 +285,7 @@ const Gate = struct {
         var buf: [256]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&buf);
         const fa = fba.allocator();
-        if (try g.db.present(g.db.members(), try memberKey(fa, g.prefix, cid))) return true;
-        fba.reset();
-        return g.db.present(g.db.members(), try memberKey(fa, g.chain_prefix, cid));
+        return g.db.present(g.db.members(), try memberKey(fa, g.prefix, cid));
     }
 
     fn get(g: Gate, a: std.mem.Allocator, cid: []const u8) !?[]u8 {
@@ -365,26 +360,16 @@ pub const RocksStore = struct {
         return init(alloc, db, false, set, db.read_only);
     }
 
-    /// The `host/chain` set (#156) for the host chain's tracker (host_chain.zig): written through
-    /// the backend alone — its index never loads or writes a state record of its own.
-    pub fn openChain(alloc: std.mem.Allocator, db: *Db) !*RocksStore {
-        return initWith(alloc, db, false, CHAIN_SET, db.read_only, true);
-    }
-
     fn init(alloc: std.mem.Allocator, db: *Db, owns_db: bool, set: []const u8, read_only: bool) !*RocksStore {
-        return initWith(alloc, db, owns_db, set, read_only, false);
-    }
-
-    fn initWith(alloc: std.mem.Allocator, db: *Db, owns_db: bool, set: []const u8, read_only: bool, bare: bool) !*RocksStore {
         if (set.len == 0 or std.mem.indexOfScalar(u8, set, 0) != null) return error.BadSet;
         const s = try alloc.create(RocksStore);
         errdefer alloc.destroy(s);
         const prefix = try std.mem.concat(alloc, u8, &.{ set, "\x00" });
         errdefer alloc.free(prefix);
         s.* = .{ .db = db, .owns_db = owns_db, .alloc = alloc, .ix = undefined, .read_only = read_only, .prefix = prefix, .pending = .init(alloc), .pending_ptr = .init(alloc) };
-        s.ix = try index.Index.init(alloc, s.backend(), read_only or bare);
+        s.ix = try index.Index.init(alloc, s.backend(), read_only);
         errdefer s.ix.deinit();
-        if (!bare) _ = try s.ix.load();
+        _ = try s.ix.load();
         // A set in an older format (a `state` pointer) is refused, not read (as SQLite's open).
         if (s.ix.old_format) {
             if (index.log_refusals) std.log.err("rocksdb set {s}: {s}", .{ set, index.OLD_FORMAT_REFUSAL });
@@ -437,7 +422,7 @@ pub const RocksStore = struct {
 
     // -------------------------------------------------------- the backend
 
-    /// The backend under the store's index (host_chain.zig writes the host chain through it, #156).
+    /// The backend under the store's index.
     pub fn backend(s: *RocksStore) index.Backend {
         return .{ .ctx = s, .vt = &backend_vt };
     }
@@ -872,14 +857,16 @@ test "rocksdb store: put/get through the gate, pointer, size, idempotent put, tw
     for (ids) |id| try testing.expect(!std.mem.eql(u8, id, y.cid));
     try testing.expectEqual(@as(usize, 3), (try sa.blocksOfCodec(a, cidm.DAG_CBOR)).len);
 
-    // The chain's set: readable by every set, counted in no set's size.
-    const ch = try RocksStore.openIn(testing.allocator, db, CHAIN_SET);
-    defer ch.close();
-    const C = ch.ix.backend;
+    // Another set's blocks are not read through this one (no shared set any more, step 3).
+    const other = try RocksStore.openIn(testing.allocator, db, "other");
+    defer other.close();
+    const O = other.ix.backend;
     const h = try cbor.block(a, cbor.string("a header"));
-    try C.vt.put(C.ctx, h.cid, h.bytes);
-    try testing.expectEqualSlices(u8, h.bytes, (try A.vt.get(A.ctx, a, h.cid)).?);
-    try testing.expect(try B.vt.has(B.ctx, h.cid));
+    try O.vt.begin(O.ctx);
+    try O.vt.put(O.ctx, h.cid, h.bytes);
+    try O.vt.commit(O.ctx);
+    try testing.expect((try A.vt.get(A.ctx, a, h.cid)) == null);
+    try testing.expect(!try B.vt.has(B.ctx, h.cid));
     try testing.expectEqual(@as(u64, y.bytes.len + z.bytes.len), try B.vt.size.?(B.ctx));
     try testing.expectEqual(@as(usize, 3), (try sa.allCids(a)).len);
 }

@@ -38,7 +38,7 @@ import (
 type Config struct {
 	// Node: the node's handle (the instance whose image installs the chain app).
 	Node string
-	// Network: the header holder's network ("regtest" in step 1).
+	// Network: the node's network ("regtest" in step 1).
 	Network string
 	// Broadcaster: where the node's broadcasts go; it must not block (it is called inside the
 	// node's turn). Nil: each broadcast is logged (Info) and sent nowhere.
@@ -58,7 +58,7 @@ type Service struct {
 	mu  sync.Mutex // guards cur
 	cur *collector // the register commit the node's job is making now (HandOff), or nil
 
-	hmu sync.Mutex // header batches one at a time: the holder's job, then the node's
+	hmu sync.Mutex // header runs one at a time (TakeHeaders)
 }
 
 // New: a Service over p for the node c.Node. The pool is made first; its Config.Chain calls

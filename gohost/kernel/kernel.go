@@ -237,25 +237,6 @@ func (k *Kernel) OpenView(v store.View, p Peers) error {
 	return k.open(p, func() (int32, error) { return k.x("skein_open_view", 1) }, v)
 }
 
-// OpenChain: this kernel as the host's chain holder over s (skein_open_chain), network main | test |
-// regtest. sources are store ids 2, 3 for the `chain-import` op's `store`.
-func (k *Kernel) OpenChain(s store.Store, network string, p Peers, sources ...store.Store) error {
-	if len(sources) > 2 {
-		return errors.New("kernel: at most two chain-import sources")
-	}
-	return k.open(p, func() (int32, error) {
-		np, nn, err := k.push([]byte(network))
-		if err != nil {
-			return 0, err
-		}
-		r, err := k.x("skein_open_chain", 1, np, nn)
-		if err == nil {
-			err = k.free(np, nn)
-		}
-		return r, err
-	}, append([]store.Store{s}, sources...)...)
-}
-
 func (k *Kernel) open(p Peers, call func() (int32, error), ss ...store.Store) error {
 	if err := k.usable(); err != nil {
 		return err

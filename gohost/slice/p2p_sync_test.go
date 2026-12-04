@@ -151,6 +151,7 @@ func (w *testNet) converge(x, y *netHost) {
 // the mined history arrives with its proofs (B's node holds them mined at A's heights) and the tail with
 // it.
 func TestSyncLateRegister(t *testing.T) {
+	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		w := newNet(t, b)
 		a := w.add()
@@ -185,6 +186,7 @@ func TestSyncLateRegister(t *testing.T) {
 
 // N3: B stopped while A admits more (mined and unmined) → B catches up after its start.
 func TestSyncStoppedAndStarted(t *testing.T) {
+	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		w := newNet(t, b)
 		a, bb := w.add(), w.add()
@@ -226,6 +228,7 @@ func TestSyncMissedAdmission(t *testing.T) {
 // N3: A and B, not connected, each admit different transactions mined at different heights → connected,
 // both reach the same state, each with the other's history mined at its node.
 func TestSyncTwoHalvesConverge(t *testing.T) {
+	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		w := newNet(t, b)
 		a, bb := w.add(), w.add()

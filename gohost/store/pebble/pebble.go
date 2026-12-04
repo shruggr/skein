@@ -252,14 +252,10 @@ func keys(r iterReader, set string, lo, hi []byte, limit int, reverse bool) ([]s
 
 // fallbacks: the sets a store id reads after its own (store.go's table).
 func (e *Engine) fallbacks(set string, view bool) []string {
-	switch {
-	case set == store.ChainSet:
-		return nil
-	case view && set != e.node:
-		return []string{e.node, store.ChainSet}
-	default:
-		return []string{store.ChainSet}
+	if view && set != e.node {
+		return []string{e.node}
 	}
+	return nil
 }
 
 func (e *Engine) state(set string) *setState {

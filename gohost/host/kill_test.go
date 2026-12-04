@@ -45,7 +45,7 @@ func TestKillChild(t *testing.T) {
 		r, _ := hex.DecodeString(l)
 		raws = append(raws, r)
 	}
-	if _, _, err := h.Chain().TakeHeaders(context.Background(), raws); err != nil {
+	if _, _, err := h.Chain().TakeHeaders(context.Background(), 1, raws); err != nil { // from height 1: known after the first round
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "addr.tmp"), []byte(h.Addr().String()), 0o600); err != nil {

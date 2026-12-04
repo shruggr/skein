@@ -516,10 +516,10 @@ func (v *env) facts(name string) []any {
 	return out
 }
 
-// headers: TakeHeaders of raws, which must move the holder and commit at the node.
+// headers: TakeHeaders of raws following the node's tip, which must be taken (one node commit).
 func (v *env) headers(raws ...[]byte) Tip {
 	v.t.Helper()
-	tip, c, err := v.svc.TakeHeaders(context.Background(), raws)
+	tip, c, err := v.svc.TakeHeaders(context.Background(), 0, raws)
 	if err != nil {
 		v.t.Fatal(err)
 	}

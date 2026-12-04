@@ -247,19 +247,6 @@ func (p *Pool) Job(ctx context.Context, handle string, fn func(w *Writer) error)
 	})
 }
 
-// Headers runs fn on the queue of store.ChainSet with a kernel opened as the host's header chain
-// holder (skein_open_chain) for network.
-func (p *Pool) Headers(ctx context.Context, network string, fn func(w *Writer) error) error {
-	open := func(c *call) error {
-		w, err := p.cfg.Store.Writer(store.ChainSet)
-		if err != nil {
-			return err
-		}
-		return c.k.OpenChain(w, network, c.peers())
-	}
-	return p.job(ctx, store.ChainSet, store.ChainSet, open, func(c *call) error { return fn(&Writer{c}) })
-}
-
 // Boot: skein_boot into handle's set (it must be empty), on handle's queue. src holds the files as
 // git blob objects; args the dag-cbor arguments (A6). The answer's dag-cbor ({entry, genesis, tree,
 // apps, own_chain} | {need}); a rule's refusal is a *kernel.Refusal. A booted instance has had its

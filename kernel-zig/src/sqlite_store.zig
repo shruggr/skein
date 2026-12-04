@@ -125,7 +125,7 @@ pub const SqliteStore = struct {
 
     // -------------------------------------------------------- the backend
 
-    /// The backend under the store's index (host_chain.zig writes the host chain through it, #156).
+    /// The backend under the store's index.
     pub fn backend(s: *SqliteStore) index.Backend {
         return .{ .ctx = s, .vt = &backend_vt };
     }

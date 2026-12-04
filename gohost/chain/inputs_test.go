@@ -8,95 +8,107 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ipfs/go-cid"
-
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// lastChainEvent: the record of the node's last entry, which must be a `chain` pointer event.
-func (v *env) lastChainEvent() map[string]any {
+// lastHeadersEvent: the record of the node's last entry, which must be a `chain/headers` event.
+func (v *env) lastHeadersEvent() map[string]any {
 	v.t.Helper()
 	e := v.tipEntry(node)
-	if e["name"] != "chain" {
-		v.t.Fatalf("the node's last entry is not the chain event: %v", e)
+	if e["name"] != "chain/headers" {
+		v.t.Fatalf("the node's last entry is not a header event: %v", e)
 	}
 	return v.resolve(e["event"]).(map[string]any)
 }
 
-// Headers move the holder; the node is told only when the holder's record moved; a run that does
-// not connect is refused and the node not told; two feeds at once leave the node at the holder's
-// final record.
+// latestFact: the record of the latest fact of a name at the node (nil: none).
+func (v *env) latestFact(name string) map[string]any {
+	v.t.Helper()
+	fs := v.facts(name)
+	if len(fs) == 0 {
+		return nil
+	}
+	rec, _ := fs[len(fs)-1].(map[string]any)["record"].(map[string]any)
+	return rec
+}
+
+// Headers are events at the node (plan-facts-index step 3): a run taken is one node commit of a
+// `chain/headers` event, and the node states each height as `chain/header/<h>` and its tip as
+// `chain/tip`, which Tip reads; a known run, an unconnected run and a bad header write nothing; two
+// feeds at once leave the node at the longer run's tip.
 func TestHeaders(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		v := newEnv(t, e, envOpt{})
 		n := v.logLen(node)
 		h1 := v.chain.empty()
 		tip := v.headers(h1)
-		if tip.Height != 1 || !tip.Root.Defined() || tip.Hash == "" {
+		if tip.Height != 1 || tip.Hash == "" {
 			t.Fatalf("%+v", tip)
 		}
 		if v.logLen(node) != n+1 {
 			t.Fatal("not one node commit")
 		}
-		if ev := v.lastChainEvent(); ev["kind"] != "chain" || !ev["root"].(cid.Cid).Equals(tip.Root) || ev["height"] != int64(1) {
+		if ev := v.lastHeadersEvent(); ev["kind"] != "headers" || len(ev["raws"].([]any)) != 1 || ev["from"] != nil {
 			t.Fatalf("%v", ev)
 		}
-		// The same header again: nothing new at the holder, nothing at the node.
-		again, c, err := v.svc.TakeHeaders(context.Background(), [][]byte{h1})
-		if err != nil || again.Moved || c.Reply.OK != nil || !again.Root.Equals(tip.Root) {
+		if f := v.latestFact("chain/header/0000000001"); f == nil || f["height"] != int64(1) || f["hash"] != tip.Hash {
+			t.Fatalf("%v", f)
+		}
+		if f := v.latestFact("chain/tip"); f == nil || f["height"] != int64(1) || f["hash"] != tip.Hash {
+			t.Fatalf("%v", f)
+		}
+		// The same header again, from its height: known, nothing at the node.
+		again, c, err := v.svc.TakeHeaders(context.Background(), 1, [][]byte{h1})
+		if err != nil || again.Moved || c.Reply.OK != nil || again != (Tip{Height: 1, Hash: tip.Hash}) {
 			t.Fatalf("%+v %+v %v", again, c, err)
 		}
-		// A run that does not connect.
+		// A run that does not connect; a header that is not one.
 		stray := newFakeChain(t)
 		stray.prev[0] ^= 0xff
-		if _, _, err := v.svc.TakeHeaders(context.Background(), [][]byte{stray.empty()}); err == nil {
-			t.Fatal("an unconnected header taken")
+		if _, _, err := v.svc.TakeHeaders(context.Background(), 0, [][]byte{stray.empty()}); !errors.Is(err, ErrUnconnected) {
+			t.Fatalf("an unconnected header: %v", err)
+		}
+		if _, _, err := v.svc.TakeHeaders(context.Background(), 0, [][]byte{h1[:79]}); err == nil || errors.Is(err, ErrUnconnected) {
+			t.Fatalf("a short header: %v", err)
 		}
 		if v.logLen(node) != n+1 {
-			t.Fatal("the node was told")
+			t.Fatal("written at the node")
 		}
-		// Two feeds at once: [h2, h3] and [h2 … h5].
+		// Two feeds at once, both from 2: [h2, h3] and [h2 … h5].
 		hs := [][]byte{v.chain.empty(), v.chain.empty(), v.chain.empty(), v.chain.empty()}
 		var wg sync.WaitGroup
 		for _, run := range [][][]byte{hs[:2], hs} {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if _, _, err := v.svc.TakeHeaders(context.Background(), run); err != nil {
+				if _, _, err := v.svc.TakeHeaders(context.Background(), 2, run); err != nil {
 					t.Error(err)
 				}
 			}()
 		}
 		wg.Wait()
-		final, _, err := v.svc.TakeHeaders(context.Background(), nil)
+		final, err := v.svc.Tip(context.Background())
 		if err != nil || final.Height != 5 {
 			t.Fatalf("%+v %v", final, err)
 		}
-		if ev := v.lastChainEvent(); !ev["root"].(cid.Cid).Equals(final.Root) {
-			t.Fatalf("the node at %v, the holder at %v", ev["root"], final.Root)
+		if f := v.latestFact("chain/header/0000000005"); f == nil || f["hash"] != final.Hash {
+			t.Fatalf("%v", f)
 		}
 	})
 }
 
-// A stop between the holder's save and the node's commit (Pebble, reopened): Start tells the node
-// the holder's record, and a BEEF proven at that height then verifies at the node.
-func TestStart(t *testing.T) {
+// The node's headers are its own (Pebble, reopened): Tip reads them from its facts, and a BEEF
+// proven at that height verifies at the node with no other step.
+func TestHeadersReopened(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		dir := t.TempDir()
 		st := pebbleStore(t, dir)
 		v := newEnv(t, e, envOpt{st: st})
 		f := v.chain.fund(1)
-		raw := v.chain.mine(f)
-		// The holder's half only: what a stop between the two leaves.
-		if err := v.p.Headers(context.Background(), "regtest", func(w *pool.Writer) error {
-			_, err := holderOp(w, "headers", map[string]any{"raws": []any{raw}})
-			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
+		tip := v.headers(v.chain.mine(f))
 		v.p.Close()
 		if err := st.Close(); err != nil {
 			t.Fatal(err)
@@ -109,28 +121,23 @@ func TestStart(t *testing.T) {
 		if err := w.p.Recover(context.Background(), node); err != nil {
 			t.Fatal(err)
 		}
+		got, err := w.svc.Tip(context.Background())
+		if err != nil || got != (Tip{Height: 1, Hash: tip.Hash}) {
+			t.Fatalf("%+v %v", got, err)
+		}
 		w.instance("ov")
-		body := beefOf(t, w.chain.spend(f, 0, 900))
-		w.expectRefused(w.submit(context.Background(), "ov", "/submit", body).reply, 400, "ERR_BEEF")
-		tip, c, err := w.svc.Start(context.Background())
-		if err != nil || committed(c) == nil || tip.Height != 1 {
-			t.Fatalf("%+v %v %v", tip, refusal(t, c.Reply), err)
-		}
-		if ev := w.lastChainEvent(); !ev["root"].(cid.Cid).Equals(tip.Root) {
-			t.Fatal(ev)
-		}
-		w.one(w.submit(context.Background(), "ov", "/submit", body))
+		w.one(w.submit(context.Background(), "ov", "/submit", beefOf(t, w.chain.spend(f, 0, 900))))
 	})
 }
 
-// Start on an empty holder tells the node nothing.
-func TestStartEmpty(t *testing.T) {
+// A node that holds no header: Tip is the zero Tip and nothing is written.
+func TestTipEmpty(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		v := newEnv(t, e, envOpt{})
 		n := v.logLen(node)
-		tip, c, err := v.svc.Start(context.Background())
-		if err != nil || tip.Root.Defined() || c.Reply.OK != nil || v.logLen(node) != n {
-			t.Fatalf("%+v %+v %v", tip, c, err)
+		tip, err := v.svc.Tip(context.Background())
+		if err != nil || tip != (Tip{}) || v.logLen(node) != n {
+			t.Fatalf("%+v %v", tip, err)
 		}
 	})
 }

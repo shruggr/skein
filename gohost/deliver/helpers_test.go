@@ -342,7 +342,7 @@ func (v *env) renew() {
 }
 
 // start: the host's start after the node and the instances exist: Recover every instance record
-// and the node, the chain service's Start, then Resume.
+// and the node, then Resume.
 func (v *env) start() {
 	v.t.Helper()
 	ctx := context.Background()
@@ -354,9 +354,6 @@ func (v *env) start() {
 		if err := v.p.Recover(ctx, h); err != nil {
 			v.t.Fatal(err)
 		}
-	}
-	if _, _, err := v.svc.Start(ctx); err != nil {
-		v.t.Fatal(err)
 	}
 	if err := v.current().Resume(ctx); err != nil {
 		v.t.Fatal(err)
@@ -580,10 +577,19 @@ func committedOf(c pool.Committed) map[string]any {
 	return out
 }
 
-// headers: TakeHeaders of raws.
+// headers: TakeHeaders of raws, following the node's tip.
 func (v *env) headers(raws ...[]byte) {
 	v.t.Helper()
-	if _, _, err := v.svc.TakeHeaders(context.Background(), raws); err != nil {
+	if _, _, err := v.svc.TakeHeaders(context.Background(), 0, raws); err != nil {
+		v.t.Fatal(err)
+	}
+}
+
+// headersFrom: TakeHeaders of raws whose first is at height from (a competing branch says where it
+// starts: plan-facts-index step 3, headers attach by height).
+func (v *env) headersFrom(from uint32, raws ...[]byte) {
+	v.t.Helper()
+	if _, _, err := v.svc.TakeHeaders(context.Background(), from, raws); err != nil {
 		v.t.Fatal(err)
 	}
 }

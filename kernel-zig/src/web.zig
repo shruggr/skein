@@ -19,10 +19,9 @@
 //   skein_open_view(store) → 0 | < 0                a VIEW: read only, over the shim's store `store` (a view
 //                                                   the host made: its reads at one snapshot); reads and
 //                                                   CHECK; an op that writes is refused "a view writes nothing"
-//   skein_close() → 0                               drop what is open (an instance, a view, the chain
-//                                                   holder) without writing; the compiled modules are kept
-//                                                   (one open at a time: a second is refused "already open")
-//   skein_open_chain(store, net, n) → 0 | < 0       this module as the host's chain holder (#156) over store `store`
+//   skein_close() → 0                               drop what is open (an instance or a view) without
+//                                                   writing; the compiled modules are kept (one open at a
+//                                                   time: a second is refused "already open")
 //   skein_put_block(cid, n, bytes, n) → 0 | < 0     a block, checked against its CID (the loader's pre-fill;
 //                                                   written at once, in a write of its own)
 //   skein_get_block(cid, n) → n | -1                a block's bytes
@@ -32,8 +31,7 @@
 //   skein_state() → n                               dag-cbor {log, cursor}
 //   skein_call(frame, n) → n                        an op: {op, v} → {ok} | {error, rejected?} — tip get put has
 //                                                   putblock append head genesis routes check commit call
-//                                                   idle state rebuild; a chain holder's headers chain-import chain
-//                                                   chain-holds chain-at (kernel-zig/README.md, "The host surface")
+//                                                   idle state rebuild (kernel-zig/README.md, "The host surface")
 //   skein_boot(src, dst, args, n) → n | < 0         WP-K6b: an instance made from a tree of files (A6): the
 //                                                   files' git blobs in store `src`, the new instance's store
 //                                                   `dst` (no `log` pointer); args dag-cbor {image, apps,
@@ -58,8 +56,6 @@ const storem = @import("store.zig");
 const engine_v8 = @import("engine_v8.zig");
 const dispatchm = @import("dispatch.zig");
 const copylog = @import("copylog.zig");
-const host_chain = @import("host_chain.zig");
-const chainlib = @import("chainlib");
 const WebStore = @import("web_store.zig").WebStore;
 const indexm = @import("index.zig");
 const session = @import("session.zig");
@@ -142,46 +138,6 @@ export fn skein_host_call(inst: i32, index: u32, nargs: u32, mem_len: u32) i32 {
     return engine_v8.hostCall(inst, index, nargs, mem_len);
 }
 
-// ------------------------------------------------------------------ the host chain (#156)
-
-/// The host chain's holder, when this module was opened as one (skein_open_chain): the header chain
-/// a host keeps once for all its instances, in a store of its own (the host's `host/chain` set).
-var hc: ?*host_chain.HostChain = null;
-
-/// skein_open_chain(store, network, n) → 0 | < 0: this module as the host's chain holder over the
-/// shim's store `store` (no instance, no runtime); `network` main | test | regtest. Its ops then are
-/// skein_call's `headers {raws}`, `chain-import {root, store}` (an image's chain/headers, whose
-/// blocks the shim's store `store` holds — an instance's set) and `chain`, as host.zig's frames.
-export fn skein_open_chain(store: u32, net: [*]const u8, net_len: usize) i32 {
-    if (sess != null or hc != null) return fail("already open");
-    const network = chainlib.chain.Network.parse(net[0..net_len]) orelse return fail("the network is main, test or regtest");
-    const s = WebStore.bare(gpa, store) catch |err| return fail(@errorName(err));
-    const h = gpa.create(host_chain.HostChain) catch |err| return fail(@errorName(err));
-    h.* = host_chain.HostChain.init(s.backend(), network, std.Io.failing);
-    hc = h;
-    return 0;
-}
-
-const SetReader = struct {
-    id: u32,
-    fn get(ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8 {
-        const r: *SetReader = @ptrCast(@alignCast(ctx));
-        return WebStore.readBlock(r.id, a, cid);
-    }
-};
-
-fn chainOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
-    const h = hc orelse return reply(a, null, try std.fmt.allocPrint(a, "{s}: this module holds no host chain (skein_open_chain)", .{op}), null);
-    var rd: SetReader = undefined;
-    var from: ?host_chain.Reader = null;
-    if (std.mem.eql(u8, op, "chain-import")) if (Value.intOf(v.get("store"))) |id| {
-        rd = .{ .id = @intCast(id) };
-        from = .{ .ctx = &rd, .get = SetReader.get };
-    };
-    const ans = host_chain.run(h, a, op, v, from) catch |err| return reply(a, null, try std.fmt.allocPrint(a, "{s}: {s}", .{ op, @errorName(err) }), null);
-    return reply(a, ans, null, null);
-}
-
 // ------------------------------------------------------------------ the instance
 
 var the_runner: ?*runner.Runner = null;
@@ -205,7 +161,7 @@ fn fail(msg: []const u8) i32 {
 /// A writer at the store's `log` pointer (WP-K1: session.zig). Refused while anything is open; a store
 /// in an older format is refused and dropped unwritten.
 export fn skein_open(store: u32) i32 {
-    if (sess != null or hc != null) return fail("already open");
+    if (sess != null) return fail("already open");
     const s = WebStore.open(gpa, store, false) catch |err| return fail(@errorName(err));
     return begin(s, .writer, .{
         .ctx = @ptrCast(s),
@@ -222,7 +178,7 @@ export fn skein_open(store: u32) i32 {
 /// at one snapshot). Its peers: the wallet (the brc104 and signed checks), the chain service (WP-K5)
 /// and say; nothing is emitted from a view.
 export fn skein_open_view(store: u32) i32 {
-    if (sess != null or hc != null) return fail("already open");
+    if (sess != null) return fail("already open");
     const s = WebStore.open(gpa, store, true) catch |err| return fail(@errorName(err));
     return begin(s, .view, .{ .ctx = @ptrCast(s), .wallet = pWallet, .say = pSay, .chain = pChain });
 }
@@ -251,19 +207,13 @@ fn begin(s: *WebStore, kind: session.Kind, peers: scheduler.Peers) i32 {
     return 0;
 }
 
-/// Drop what is open — the instance or view (its runtime freed, its store dropped WITHOUT a commit) or
-/// the chain holder — and the last peer error. The runner (compiled modules) stays. Always 0.
+/// Drop what is open — the instance or view (its runtime freed, its store dropped WITHOUT a commit) —
+/// and the last peer error. The runner (compiled modules) stays. Always 0.
 export fn skein_close() i32 {
     if (sess) |x| x.close();
     sess = null;
     if (ws) |s| s.drop();
     ws = null;
-    if (hc) |h| {
-        // The bare WebStore skein_open_chain made it over (WebStore.bare: no index).
-        gpa.destroy(@as(*WebStore, @ptrCast(@alignCast(h.backend.ctx))));
-        gpa.destroy(h);
-    }
-    hc = null;
     setPeerError("");
     return 0;
 }
@@ -422,7 +372,6 @@ fn replyFailed(a: std.mem.Allocator, err: anyerror) i32 {
 
 fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     const eq = std.mem.eql;
-    if (host_chain.isOp(op)) return chainOp(a, op, v);
     const se = sess orelse return reply(a, null, "no store open", null);
     if (se.refusal(op)) |why| return reply(a, null, why, null);
     const r = se.rt;
@@ -578,7 +527,7 @@ const BootSource = struct {
 /// entries' files and call again); < 0: a refusal (nothing written) or "boot: <error>" (a failure
 /// after writing began: the host deletes `dst`).
 export fn skein_boot(src: u32, dst: u32, args: [*]const u8, args_len: usize) i32 {
-    if (sess != null or hc != null) return fail("already open");
+    if (sess != null) return fail("already open");
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();

@@ -139,11 +139,11 @@ func (v *Call) Op(op string, val any) (kernel.Reply, error) {
 
 // ------------------------------------------------------------------ Writer: a job's kernel
 
-// Writer: a kernel opened as an instance's WRITER (or the header holder) inside its turn, valid
-// only inside the function it was given to.
+// Writer: a kernel opened as an instance's WRITER inside its turn, valid only inside the function
+// it was given to.
 type Writer struct{ c *call }
 
-// Handle: the instance written (store.ChainSet for the header holder).
+// Handle: the instance written.
 func (w *Writer) Handle() string { return w.c.handle }
 
 // Check: CHECK of an arrival on the writer (an event's check inside its job, A4 (c)).

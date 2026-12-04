@@ -741,41 +741,6 @@ func TestRecover(t *testing.T) {
 	})
 }
 
-// Headers: the header holder on host/chain's queue.
-func TestHeaders(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		p, _ := newPool(t, e, mem.New("node"), Config{})
-		var inflight atomic.Int32
-		var wg sync.WaitGroup
-		for i := 0; i < 4; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				err := p.Headers(context.Background(), "regtest", func(w *Writer) error {
-					if inflight.Add(1) != 1 {
-						t.Error("two header jobs at once")
-					}
-					defer inflight.Add(-1)
-					if w.Handle() != store.ChainSet {
-						t.Error(w.Handle())
-					}
-					if v := ok(t)(w.Op("chain", nil)); v != nil {
-						t.Errorf("%v", v)
-					}
-					if _, err := w.Commit(dagcbor.Raw{0xf6}); err == nil {
-						t.Error("Commit on the holder")
-					}
-					return nil
-				})
-				if err != nil {
-					t.Error(err)
-				}
-			}()
-		}
-		wg.Wait()
-	})
-}
-
 // A panic in fn: raised to the caller; the kernel discarded; the instance's next job runs.
 func TestPanic(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {

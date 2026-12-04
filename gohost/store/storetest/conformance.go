@@ -219,9 +219,6 @@ func Run(t *testing.T, eng Engine) {
 		wantPtr(t, a, "other", p2)
 		wantPtr(t, view(t, e, "a"), "other", p2)
 		wantPtr(t, writer(t, e, "b"), Pointer, nil)
-		must(t, move(writer(t, e, store.ChainSet), store.ChainSet, p1, nil))
-		wantPtr(t, a, store.ChainSet, nil) // the chain exception is blocks only
-		wantPtr(t, view(t, e, "a"), store.ChainSet, nil)
 	})
 
 	t.Run("a view refuses every write and writes nothing", func(t *testing.T) {
@@ -259,37 +256,31 @@ func Run(t *testing.T, eng Engine) {
 			must(t, writer(t, e, set).Put(c, d))
 			return c, d
 		}
-		hc, hd := put(store.ChainSet, "header")
 		nc, nd := put(Node, "node's")
 		ac, ad := put("a", "a's")
-		bc, _ := put("b", "b's")
-		// A writer of an instance: its own, then host/chain; not the node's, not another's.
+		bc, bd := put("b", "b's")
+		hc, _ := put("host/chain", "header") // plan-facts-index step 3: no set is read by every set
+		// A writer of an instance: its own only; not the node's, not another's.
 		wa := writer(t, e, "a")
 		wantGet(t, wa, ac, ad)
-		wantGet(t, wa, hc, hd)
 		wantGet(t, wa, nc, nil)
 		wantGet(t, wa, bc, nil)
-		// A view of an instance: its own, the node's, host/chain's; not another's.
+		wantGet(t, wa, hc, nil)
+		// A view of an instance: its own, then the node's; not another's.
 		va := view(t, e, "a")
 		wantGet(t, va, ac, ad)
 		wantGet(t, va, nc, nd)
-		wantGet(t, va, hc, hd)
 		wantGet(t, va, bc, nil)
-		// The node's writer and view: its own and host/chain's; not an instance's.
+		wantGet(t, va, hc, nil)
+		// The node's writer and view: its own only.
 		for _, s := range []store.Store{writer(t, e, Node), view(t, e, Node)} {
 			wantGet(t, s, nc, nd)
-			wantGet(t, s, hc, hd)
 			wantGet(t, s, ac, nil)
+			wantGet(t, s, hc, nil)
 		}
-		// host/chain reads only its own.
-		for _, s := range []store.Store{writer(t, e, store.ChainSet), view(t, e, store.ChainSet)} {
-			wantGet(t, s, hc, hd)
-			wantGet(t, s, nc, nil)
-			wantGet(t, s, ac, nil)
-		}
-		// Putting a chain block makes it the set's own as well.
-		must(t, wa.Put(hc, hd))
-		wantGet(t, wa, hc, hd)
+		// Putting another set's block makes it the set's own as well.
+		must(t, wa.Put(bc, bd))
+		wantGet(t, wa, bc, bd)
 	})
 
 	t.Run("a view's pointers stay at its snapshot, taken at its first pointer read", func(t *testing.T) {

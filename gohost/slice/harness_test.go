@@ -71,6 +71,17 @@ func seeded(t testing.TB) *rand.Rand {
 	return rand.New(rand.NewSource(seed))
 }
 
+// awaitsOverlay: sets a test aside until the overlay is rebuilt on facts (agent-env
+// plans/skein-next/design-agreed-2026-12-01.md, "The overlay's sync summaries"). The overlay engine
+// used here still computes BRC-136's chained anchor by reading the chain's headers inside a step
+// (skein-overlay src/state.zig settleAnchors); headers are the node's own now and a step reads only
+// its own set, so a mined topic transaction is not placed. That is the overlay's old shape failing,
+// not the host; the test comes back with the overlay's rebuild.
+func awaitsOverlay(t *testing.T) {
+	t.Helper()
+	t.Skip("set aside until the overlay is rebuilt on facts: its old anchor code reads the node's headers inside a step")
+}
+
 // eachBackend: f on every engine backend of this build (wazero; + wasmtime under the tag).
 func eachBackend(t *testing.T, f func(t *testing.T, b enginetest.Backend)) {
 	for _, b := range enginetest.Backends() {

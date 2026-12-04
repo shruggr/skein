@@ -32,7 +32,6 @@ test {
     _ = @import("rocksdb_store.zig");
     _ = @import("store_iface_test.zig");
     _ = @import("host.zig");
-    _ = @import("host_chain.zig");
     _ = @import("format_test.zig");
     _ = @import("boot_rules.zig");
 }

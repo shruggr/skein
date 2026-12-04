@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/wallet"
-	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
@@ -156,37 +155,18 @@ func TestRefusals(t *testing.T) {
 	})
 }
 
-// Handles: the kernel's rule refuses them, with its text; no rule in Go. A create named host/chain
-// leaves the header holder's set untouched (M1).
+// Handles: the kernel's rule refuses them, with its text; no rule in Go.
 func TestHandlesRefusedByTheKernel(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		m, _, _ := newMaker(t, firstEngine(t), s)
 		l := newLayout(t, "", "")
-		// the header holder's set: a block and its pointer named host/chain
-		hc, _ := s.Writer(store.ChainSet)
-		blk := cid.NewCidV1(cid.Raw, mustHash([]byte("headers")))
-		if err := hc.Begin(); err != nil {
-			t.Fatal(err)
-		}
-		hc.Put(blk.Bytes(), []byte("headers"))
-		hc.SetPointer(store.ChainSet, blk.Bytes(), nil)
-		if err := hc.Commit(); err != nil {
-			t.Fatal(err)
-		}
 		// WP-K11: one or more of ASCII letters, digits, -, _ and . (w&x+y%=#: the escaping handle)
-		for _, h := range []string{"a b", "a\tb", "x/y", "boot/abc", store.ChainSet, "w&x+y%=#"} {
+		for _, h := range []string{"a b", "a\tb", "x/y", "boot/abc", "host/chain", "w&x+y%=#"} {
 			_, err := m.Create(bg, h, l.node)
 			want := `handle "` + strings.ReplaceAll(h, "\t", `\t`) + `": one or more of ASCII letters, digits, -, _ and .`
 			if txt := refusal(t, err); txt != want {
 				t.Errorf("%q: %q, want %q", h, txt, want)
 			}
-		}
-		hc, _ = s.Writer(store.ChainSet)
-		if c, ok, _ := hc.Pointer(store.ChainSet); !ok || !bytes.Equal(c, blk.Bytes()) {
-			t.Errorf("host/chain's pointer: %x %v", c, ok)
-		}
-		if ok, _ := hc.Has(blk.Bytes()); !ok {
-			t.Error("host/chain's block is gone")
 		}
 		// the store's own name rule answers first for an empty handle (M4)
 		if _, err := m.Create(bg, "", l.node); !errors.Is(err, store.ErrBadName) {

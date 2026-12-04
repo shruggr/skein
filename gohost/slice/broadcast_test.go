@@ -114,6 +114,7 @@ func postsOf(a *arctest.Arcade, tx *transaction.Transaction) []arctest.Post {
 // brings the proof and the instance hears it; a proof before its header is kept and taken after the
 // header; a stream event lost is caught by the periodic reconcile.
 func TestBroadcastMined(t *testing.T) {
+	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := prepare(t, b, opts{})
 		a := arctest.New(t)
@@ -333,7 +334,7 @@ func TestBroadcastReorg(t *testing.T) {
 		e.c.Fork(1)
 		h2b := e.c.Empty()
 		h3b := e.c.Mine(tk)
-		e.headers(h2b, h3b)
+		e.headersFrom(2, h2b, h3b)
 		e.waitStatus(tk, "seen", 0)
 		if r := e.fact(node, "chain/tx/"+hexID(tk)); r.record["reason"] != "reorged" {
 			t.Fatalf("the reorged fact: %v", r.record)

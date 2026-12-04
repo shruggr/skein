@@ -238,6 +238,7 @@ func (e *env) opnsLookup(query any) reply {
 // node runs the covenant); two more unmined mints; a mint whose node parent never came; the reads;
 // BRC-24 and /holds; the same read by host name; a proof; a stop and a start.
 func TestOpns(t *testing.T) {
+	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e, fx := opnsEnv(t, b, opts{})
 

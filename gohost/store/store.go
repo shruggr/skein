@@ -8,13 +8,14 @@
 //
 // Store ids, and what each reads (in order) and writes:
 //
-//	Writer(h), h an instance   its open batch, h, ChainSet              h's blocks and pointers
-//	Writer(node)               its open batch, node, ChainSet           the node's
-//	Writer(ChainSet)           its open batch, ChainSet                 ChainSet's (the header chain holder)
-//	Writer(other, e.g. scratch) its open batch, the set, ChainSet       the set's
-//	View(h), h an instance     h, the node, ChainSet                    nothing (ErrReadOnly)
-//	View(node)                 node, ChainSet                           nothing
-//	View(ChainSet)             ChainSet                                 nothing
+//	Writer(h), h an instance   its open batch, h                        h's blocks and pointers
+//	Writer(node)               its open batch, node                     the node's
+//	Writer(other, e.g. scratch) its open batch, the set                 the set's
+//	View(h), h an instance     h, the node                              nothing (ErrReadOnly)
+//	View(node)                 node                                     nothing
+//
+// (plan-facts-index step 3: there is no header chain holder's set any more; the node keeps its
+// headers itself.)
 //
 // Pointers are always the set's own. A writer's Pointer answers its open batch, else the set's
 // committed value.
@@ -38,10 +39,6 @@
 package store
 
 import "errors"
-
-// ChainSet is the header chain holder's set: every set reads its blocks (the 11-30 chain
-// exception, kept for block headers only); only the chain holder writes it.
-const ChainSet = "host/chain"
 
 var (
 	// ErrPointerMoved: a pointer the batch moves no longer holds its expected value; nothing of the

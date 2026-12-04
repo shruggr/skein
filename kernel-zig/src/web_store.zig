@@ -81,15 +81,7 @@ pub const WebStore = struct {
         return s.ix.store();
     }
 
-    /// The shim's store `id` as a bare backend, no index over it (the host chain's store, #156:
-    /// host_chain.zig keeps its record under a pointer of its own, outside any instance's log).
-    pub fn bare(alloc: std.mem.Allocator, id: u32) !*WebStore {
-        const s = try alloc.create(WebStore);
-        s.* = .{ .id = id, .alloc = alloc, .ix = undefined, .read_only = false };
-        return s;
-    }
-
-    /// A read of the shim's store `id` by CID (host_chain.zig Reader: an instance's set for chain-import).
+    /// A read of the shim's store `id` by CID (skein_boot's source: the files' blocks).
     pub fn readBlock(id: u32, a: std.mem.Allocator, cid: []const u8) !?[]u8 {
         const n = shim.get(id, cid.ptr, cid.len);
         if (n < 0) return null;

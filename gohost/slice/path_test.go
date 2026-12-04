@@ -203,6 +203,7 @@ func refusalOf(t testing.TB, c pool.Committed) (string, bool) {
 // C2: a header alone commits nothing in the instance; the proof reaches it, places the output,
 // and runs no topic again.
 func TestMined(t *testing.T) {
+	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := newEnv(t, b, opts{})
 		e.overlays("ov1")
@@ -233,8 +234,8 @@ func TestMined(t *testing.T) {
 			t.Fatal("an early proof wrote something")
 		}
 
-		// The headers alone: one commit at the host chain, one at the node, none in ov1.
-		tip, cm, err := e.h.Chain().TakeHeaders(ctx, [][]byte{h2, h3})
+		// The headers alone: one commit at the node (a `chain/headers` event), none in ov1.
+		tip, cm, err := e.h.Chain().TakeHeaders(ctx, 0, [][]byte{h2, h3})
 		if err != nil || !tip.Moved || tip.Height != 3 {
 			t.Fatalf("headers: %+v %v", tip, err)
 		}
@@ -242,7 +243,7 @@ func TestMined(t *testing.T) {
 			t.Fatal("the node refused the headers")
 		}
 		nes := e.entriesAfter(node, nN)
-		if len(nes) != 1 || nes[0].name() != "chain" {
+		if len(nes) != 1 || nes[0].name() != "chain/headers" {
 			t.Fatalf("node: %d new entries after the headers", len(nes))
 		}
 		e.settle("ov1", time.Minute)

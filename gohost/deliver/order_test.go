@@ -118,7 +118,7 @@ func TestPlaces(t *testing.T) {
 		// 5. a reorg: a longer branch from below t2's block (two empty blocks) — ov hears t2 again.
 		before := len(v.emits(addr))
 		v.chain.Fork(hdr)
-		v.headers(v.chain.Empty(), v.chain.Empty())
+		v.headersFrom(hdr+1, v.chain.Empty(), v.chain.Empty())
 		reorged := len(v.emits(addr)) > before
 		all := v.emits(addr)
 		for i := 1; i < len(all); i++ {

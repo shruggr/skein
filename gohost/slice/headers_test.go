@@ -63,12 +63,80 @@ func (e *env) level(tracks *chaintest.Tracks, d time.Duration) {
 // put: the chain builder's last header into tracks.
 func (e *env) put(tracks *chaintest.Tracks, raw []byte) { tracks.Put(e.c.Height(), raw) }
 
-// TestHeaderFollower: a home fills from zero; a tip event is followed; a tip whose event is lost is
-// caught by the interval; a transaction proven on one branch is reverted when a heavier branch from
-// below its block comes (the node's `seen`, reason `reorged`, told to the watcher) and the holder
-// takes that branch; a stop and a start resumes from the holder's tip (only the new headers asked
+// TestHeaderFollower: the follower and the node alone, no instance: a home fills from zero; a tip
+// event is followed; a tip whose event is lost is caught by the interval; a heavier branch from
+// below our tip is taken; a stop and a start resumes from the node's tip (only the new headers asked
 // for and taken).
 func TestHeaderFollower(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		e := newEnv(t, b, opts{})
+		tracks := chaintest.NewTracks(t)
+
+		// 1. From zero: 40 empty blocks, pages of 16 (three runs).
+		for i := 0; i < 40; i++ {
+			e.put(tracks, e.c.Empty())
+		}
+		f, err := headers.New(headers.Config{Chain: e.h.Chain(), Source: ctclient.New(tracks.URL()), Page: 16, Log: quiet})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := f.Fill(context.Background())
+		if err != nil || res.Taken != 40 || res.Runs != 3 || res.Tip.Height != 40 || res.Tip.Hash != tracks.TipHeader().Hash.String() {
+			t.Fatalf("the fill from zero: %+v %v", res, err)
+		}
+		select {
+		case <-f.CaughtUp():
+		default:
+			t.Fatal("CaughtUp not closed after a fill that reached the source's tip")
+		}
+
+		// 2. Started: two blocks, each announced by a tip event.
+		f = e.follow(tracks, 16, time.Hour)
+		for i := 0; i < 2; i++ {
+			e.put(tracks, e.c.Empty())
+			tracks.Notify()
+			e.level(tracks, 30*time.Second)
+		}
+		forkAt := e.c.Height()
+
+		// 3. A tip whose event is lost (no Notify): the interval's fill takes it.
+		f.Close()
+		f = e.follow(tracks, 16, 100*time.Millisecond)
+		e.put(tracks, e.c.Empty())
+		e.level(tracks, 30*time.Second)
+
+		// 4. A reorg: a heavier branch from below block forkAt (three empty blocks against our two),
+		// announced as a reorg; the node takes it.
+		e.c.Fork(forkAt - 1)
+		for i := 0; i < 3; i++ {
+			e.put(tracks, e.c.Empty())
+		}
+		tracks.NotifyReorg(forkAt-1, 2)
+		e.level(tracks, 30*time.Second)
+
+		// 5. A stop and a start: the node's tip stands; a fill asks only for what is new.
+		f.Close()
+		e.stop()
+		e.start()
+		e.level(tracks, time.Second)
+		for i := 0; i < 5; i++ {
+			e.put(tracks, e.c.Empty())
+		}
+		f2, _ := headers.New(headers.Config{Chain: e.h.Chain(), Source: ctclient.New(tracks.URL()), Page: 16, Log: quiet})
+		gets := tracks.Gets()
+		res, err = f2.Fill(context.Background())
+		if err != nil || res.Taken != 5 || res.Runs != 1 || tracks.Gets() != gets+1 {
+			t.Fatalf("after a restart: %+v %v (gets %d → %d)", res, err, gets, tracks.Gets())
+		}
+		e.level(tracks, time.Second)
+	})
+}
+
+// TestHeaderFollowerWatcher: the same follower with an overlay instance watching: a transaction
+// proven on one branch is reverted when a heavier branch from below its block comes (the node's
+// `seen`, reason `reorged`, told to the watcher). Set aside with the other overlay tests.
+func TestHeaderFollowerWatcher(t *testing.T) {
+	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := newEnv(t, b, opts{})
 		e.overlays("ov0")

@@ -77,7 +77,7 @@ func TestStopResume(t *testing.T) {
 		}
 		e.h = nil
 
-		e.start() // Recover, the chain service's Start, delivery's Resume
+		e.start() // Recover, delivery's Resume
 		e.exactly("ov1")
 		es := e.entriesAfter("ov1", nO)
 		if len(es) != 2 {
@@ -95,9 +95,10 @@ func TestStopResume(t *testing.T) {
 		if e.tipN(node) != n1 || e.tipN("ov1") != nO+2 {
 			t.Fatal("a resend after the start wrote something")
 		}
-		// The start's own node entry (the header holder's record told again, H6 Q4) is the only one.
-		if n1 != nN+1 {
-			t.Fatalf("the node gained %d entries over the stop and start, want 1", n1-nN)
+		// The start writes nothing at the node (plan-facts-index step 3: no header holder's record to
+		// tell it again, H6 Q4 gone).
+		if n1 != nN {
+			t.Fatalf("the node gained %d entries over the stop and start, want 0", n1-nN)
 		}
 		e.quiet()
 	})
@@ -151,7 +152,7 @@ func TestE1Child(t *testing.T) {
 		r, _ := hex.DecodeString(l)
 		raws = append(raws, r)
 	}
-	if _, _, err := h.Chain().TakeHeaders(ctx, raws); err != nil {
+	if _, _, err := h.Chain().TakeHeaders(ctx, 1, raws); err != nil { // the file's headers from height 1: known after a restart
 		t.Fatal(err)
 	}
 	put(t, dir, "addr", h.Addr().String())

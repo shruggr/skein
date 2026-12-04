@@ -13,11 +13,10 @@
 // the browser build.
 // The codecs (cid, cbor, mst, secp) are the SDK's (shruggr/skein-sdk, a Zig
 // package dependency by URL+hash in build.zig.zon, #75; with -Dwallet=false).
-// Both builds also take the SDK's `chain` module (as `chainlib`: the host
-// chain's tracker, host_chain.zig, #156 — skein next: the BEEF check is the
-// chain app's, no longer the kernel's), which brings bsvz (the SDK's lazy
-// dependency, fetched by URL+hash). scripts/sdk-local.sh overrides it with
-// a sibling checkout for development.
+// The kernel takes no chain module (plan-facts-index step 3: the host chain's
+// tracker is gone; the BEEF check is the chain app's), so bsvz is never fetched
+// for it. scripts/sdk-local.sh overrides the SDK with a sibling checkout for
+// development.
 //
 // The browser build (issue #35): `zig build web --release`, or any wasm target
 // (`zig build -Dtarget=wasm32-freestanding`) → zig-out/web/skein-kernel.wasm,
@@ -46,11 +45,9 @@ pub fn build(b: *std.Build) void {
     const web_target = if (target.result.cpu.arch.isWasm()) target else b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
     const web = webKernel(b, web_target, optimize, false, "web");
     sdkImports(b, web.artifact.root_module, web_target, optimize);
-    chainImport(b, web.artifact.root_module, web_target, optimize);
     b.step("web", "the browser build: zig-out/web/skein-kernel.wasm").dependOn(&web.step);
     const web_poison = webKernel(b, web_target, optimize, true, "web-poison");
     sdkImports(b, web_poison.artifact.root_module, web_target, optimize);
-    chainImport(b, web_poison.artifact.root_module, web_target, optimize);
     b.step("web-poison", "the browser build for tests, its program-memory mirror overwritten on every host call: zig-out/web-poison/skein-kernel.wasm").dependOn(&web_poison.step);
     const auth = authModule(b, web_target, optimize);
     sdkImports(b, auth.artifact.root_module, web_target, optimize);
@@ -74,7 +71,6 @@ pub fn build(b: *std.Build) void {
     });
     link(b, mod, wt);
     sdkImports(b, mod, target, optimize);
-    chainImport(b, mod, target, optimize);
 
     // LLVM and LLD in every mode: Zig's own x86_64 backend and linker (its Debug default there)
     // leave every symbol of the static libwasmtime.a undefined.
@@ -93,7 +89,6 @@ pub fn build(b: *std.Build) void {
     });
     link(b, tmod, wt);
     sdkImports(b, tmod, target, optimize);
-    chainImport(b, tmod, target, optimize);
     const tests = b.addTest(.{ .root_module = tmod, .use_llvm = true, .use_lld = true });
     const trun = b.addRunArtifact(tests);
     trun.setCwd(b.path("."));
@@ -144,15 +139,6 @@ fn authModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
 fn sdkImports(b: *std.Build, m: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
     const sdk = b.dependency("skein_sdk", .{ .target = target, .optimize = optimize, .wallet = false });
     for ([_][]const u8{ "cid", "cbor", "mst", "secp" }) |name| m.addImport(name, sdk.module(name));
-}
-
-/// The SDK's chain module, as `chainlib`: the host chain's tracker (host_chain.zig, #156), in both
-/// builds (the browser build's chain holder too). It brings bsvz (the SDK's lazy
-/// dependency); skein-sdk 0.21.2 registers a placeholder `chain` module in the first configure pass,
-/// before bsvz is fetched, so a clean clone builds without a guard here.
-fn chainImport(b: *std.Build, m: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
-    const sdk = b.dependency("skein_sdk", .{ .target = target, .optimize = optimize, .wallet = false });
-    m.addImport("chainlib", sdk.module("chain"));
 }
 
 fn link(b: *std.Build, m: *std.Build.Module, wt: []const u8) void {

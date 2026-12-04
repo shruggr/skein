@@ -115,6 +115,7 @@ func (s *overlaySource) beef(w http.ResponseWriter, r *http.Request) {
 //  3. a second pass, one entry appended: only that one (and the marker's own entry again) is sent;
 //  4. a stop and a start: the marker file holds; a pass sends nothing new.
 func TestImportOpns(t *testing.T) {
+	awaitsOverlay(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e, fx := opnsEnv(t, b, opts{})
 		tracks := chaintest.NewTracks(t)
@@ -206,6 +207,7 @@ func TestImportOpns(t *testing.T) {
 // TestImportStops: a pass stops at an entry the node cannot check yet (its block's header not taken:
 // 400 ERR_BEEF), keeps its marker before it, and the next pass, after the header, takes it.
 func TestImportStops(t *testing.T) {
+	awaitsOverlay(t)
 	b := enginetest.Backends()[0]
 	e, fx := opnsEnv(t, b, opts{})
 	src := newOverlaySource(t, "tm_opns")

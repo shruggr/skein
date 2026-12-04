@@ -238,10 +238,10 @@ func (v *env) get(path string) reply {
 	return r
 }
 
-// headers: TakeHeaders of raws on the host's chain service.
+// headers: TakeHeaders of raws on the host's chain service, following the node's tip.
 func (v *env) headers(raws ...[]byte) {
 	v.t.Helper()
-	if _, _, err := v.h.Chain().TakeHeaders(context.Background(), raws); err != nil {
+	if _, _, err := v.h.Chain().TakeHeaders(context.Background(), 0, raws); err != nil {
 		v.t.Fatal(err)
 	}
 }

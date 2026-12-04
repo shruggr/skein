@@ -54,11 +54,10 @@ commands with `mise exec --` or activate mise).
   cache, bloom filter, `flush_wal`); not checked against 10.1.3's header. Not
   in the browser build.
 - **skein-sdk** (by tag URL and hash in `build.zig.zon`): the codecs (`cid`,
-  `cbor`, `mst`, `secp`) and the `chain` module (as `chainlib`: the door's
-  BEEF parser and SPV verifier, #121, in both builds; natively also the host
-  chain's tracker, #156), which brings bsvz (the
-  SDK's lazy dependency, fetched by URL and hash). `-Dwallet=false`: the
-  wallet module is never built. Zig fetches both on the first build into
+  `cbor`, `mst`, `secp`); no `chain` module (plan-facts-index step 3: the host
+  chain's tracker is gone and the BEEF check is the chain app's), so bsvz is
+  not fetched for the kernel. `-Dwallet=false`: the
+  wallet module is never built. Zig fetches it on the first build into
   `kernel-zig/zig-pkg/` (git-ignored; nothing to set up or link: a clean clone
   builds with the toolchain, the two system libraries and wasmtime).
 
@@ -588,8 +587,7 @@ CID; through a set's gate if the frame names `set`, else any block),
 - **The store.** One database per host: column families `blocks`, `members`
   (`<set>‖0x00‖cid`), `pointers` (`<set>‖0x00‖name`). A **set** is an
   instance's handle; its members are its **read gate**: `has`/`bytes` answer
-  through the set, then through the reserved set `host/chain` (the one shared
-  set, #133) — a block only another set holds is absent. A new membership
+  through the set — a block only another set holds is absent. A new membership
   adds the block's length to the set's size (#130). A commit
   is one write batch written with `sync = false` (the WAL written, not
   fsynced: an OS crash may lose the last commits, never corrupt); the WAL is
@@ -617,40 +615,14 @@ CID; through a set's gate if the frame names `set`, else any block),
   `rocksdb:<dir>`. LMDB (`lmdb:` specs, `SKEIN_STORE`) is no longer
   supported: refused with that message.
 
-### The host chain (issue #156)
+### Headers (plan-facts-index step 3)
 
-The header chain is the host's, held once and kept by the kernel process
-(`host_chain.zig`, over skein-sdk's `chain.host`: `Chain.add` with its checks
-and the heavier-branch rule, `image.loadMaps`). `skein-kernel host` writes it
-into the set `host/chain` of its database (every instance reads it through
-the chain exception, #133); `serve` writes it into its one instance's own
-store (SQLite). Its record, under the
-pointer `host/chain`:
-
-```
-{kind: "host-chain", network, maps: {headers, heights}, tip: {height, hash}}
-```
-
-Three host-level frames (no `h`; on `serve`'s stdin too), run in order on the
-host process's own chain thread (an import of a whole chain takes seconds):
-
-| op | v | answers |
-|---|---|---|
-| `headers` | `{raws: [bytes]}`, parents first | `{root, height, hash, added, replaced}`; nothing new: nothing written, the record as it stands; a run that does not connect: refused |
-| `chain-import` | `{set, root}`: an image tree the instance `set` holds | the same; refused `NotEmpty` when the host chain has a tip, `NoChain` when the tree has no `chain/headers` |
-| `chain` | — | `{root, height, hash}` or null; also on the host-read socket (`skein-host chain`) |
-
-The network is `SKEIN_NETWORK` (default main; the router passes the host's).
-Writes serialize on one mutex; reads are by CID. The router (`feeds.ts`,
-`router.ts`) sends a `headers` frame per feed event (the backfill in runs of
-2016) and, on a changed record, the event `{kind: "chain", root, height}` in
-box `chain` to each subscribed running instance; once at each start and when
-an app taking box `chain` is installed; and `chain-import` from the
-instance's tree (its head `main`) when the host chain is empty, before its
-first event. The chain app (shruggr/skein-chain 0.7.0) points its state's
-`headers` and `heights` at the record (`State.pointAt`). `skein-kernel
-replay` copies, beside a `chain` event, the record and the blocks it reaches
-into the fresh store.
+The kernel keeps no header chain: there is no host chain, no `host/chain`
+set, no `headers`, `chain-import` or `chain` frame and no `skein_open_chain`.
+Headers are arrivals at the chain node: the host commits each run as the
+event `chain/headers` {kind: "headers", from?, raws} on the node's queue, and
+the chain app (shruggr/skein-chain 0.13.0) checks it, takes it and states each
+height as the fact `chain/header/<height>` and its tip as `chain/tip`.
 
 ### How serve is put together (issue #33)
 
@@ -1090,9 +1062,7 @@ ways from the same source:
   exported ABI, `engine_v8.zig` the engine through the host's wasm runtime,
   `web_store.zig` the host's store by id): **the node host loads it**, one
   per active instance on a worker thread, its storage the host's own (one
-  SQLite database for the host, `src/host/store-sqlite.ts`; the host chain
-  held by one more machine over the `host/chain` set,
-  `skein_open_chain`) — what the npm package ships (`src/host/wasm-kernel.ts`);
+  SQLite database for the host, `src/host/store-sqlite.ts`) — what the npm package ships (`src/host/wasm-kernel.ts`);
   the browser host loads the same file.
 - **`zig build`** → `zig-out/bin/skein-kernel`: the **native host**, the
   hosted version, a peer of the node host kept here beside the machine:
@@ -1113,11 +1083,10 @@ ways from the same source:
 | `cbor.zig`, `cid.zig` | dag-cbor as @ipld/dag-cbor + cborg do it; CIDs (`cid.ts`) |
 | `json.zig` | JSON.stringify quoting, Number::toString, RFC 8785 (`envelope.ts jcs`) |
 | `secp.zig` | BRC-42 "anyone" keys, ECDSA verify as @bsv/sdk (`identity.ts`) |
-| `store.zig`, `sqlite.zig`, `sqlite_store.zig` | the store interface; the SQLite file as blocks + the state pointer, and the import of the old format (`store.ts`, `sqlite.ts`; `index-store.ts` reads this format) |
+| `store.zig`, `sqlite.zig`, `sqlite_store.zig` | the store interface; the SQLite file as blocks, pointers and the index keys (an older format refused, nothing of it read) |
 | `any_store.zig`, `migrate.zig` | either backend for serve and the tools (a SQLite file or a RocksDB set; an `lmdb:` spec refused); `skein-kernel migrate` (a file into a RocksDB set) |
-| `host_chain.zig` | the host chain's tracker (#156): the SDK's `chain.host` over a kernel backend (`get`, `put`, `putBlock`), the frames `headers`, `chain-import`, `chain` |
 | `rocksdb_store.zig`, `host.zig` | the one-process kernel (#158): the RocksDB backend (a set of one database, its gate, a call's committed `View`); `skein-kernel host` (the I/O thread, the worker pool and run queue, the host-read socket) |
-| `index.zig`, `mst.zig`, `dump.zig` | the index as maps in the store and the state record (#30); the Merkle search tree; `skein-kernel dump` |
+| `index.zig`, `mst.zig`, `dump.zig` | the index as ordered keys beside the log (format 14, plan-facts-index step 2: `tag ‖ map key`, the pointer `log`, no state record); the Merkle search tree; `skein-kernel dump` |
 | `log.zig`, `heads.zig`, `dispatch.zig`, `programs.zig`, `syscalls.zig` | `log.ts`, `records.ts`, `heads.ts`, the dispatch table (#77; `src/runtime/dispatch.ts` reads it), `programs.ts`, `syscalls.ts` |
 | `engine.zig`, `engine_wasmtime.zig` | the engine interface; wasmtime behind compile/run/one host callback; traps in classes every engine can report (`Trap`); the fuel meter (#5) |
 | `engine_v8.zig`, `web_store.zig`, `component_web.zig`, `web.zig`, `wasm_fuel.zig`, `web/` | the browser build (#35): V8 through the shim, the shim's stores, preview1 only, the exported ABI, fuel by instrumentation, the JS shim |

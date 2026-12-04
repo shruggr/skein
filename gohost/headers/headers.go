@@ -111,7 +111,7 @@ func (f *Follower) Fill(ctx context.Context) (Result, error) {
 	defer f.fill.Unlock()
 	res, err := f.fillOnce(ctx)
 	f.mu.Lock()
-	if res.Tip.Root.Defined() || err == nil {
+	if res.Tip.Hash != "" || err == nil {
 		f.tip = res.Tip
 	}
 	if err == nil && !f.isCaught {
@@ -167,7 +167,7 @@ func (f *Follower) fillOnce(ctx context.Context) (Result, error) {
 			}
 			raws = append(raws, h.Header.Bytes())
 		}
-		got, _, err := f.c.Chain.TakeHeaders(ctx, raws)
+		got, _, err := f.c.Chain.TakeHeaders(ctx, from, raws)
 		res.Runs++
 		if errors.Is(err, chain.ErrUnconnected) {
 			// The run's first parent is not on our best chain: the source forked below it. Offer

@@ -294,7 +294,7 @@ func (s *Service) tipMoved() {
 		}
 		return
 	}
-	key := tip.Root.String()
+	key := tip.Hash
 	s.mu.Lock()
 	moved := key != s.lastTip
 	s.lastTip = key

@@ -50,14 +50,10 @@ func clone(b []byte) []byte {
 }
 
 func (e *Engine) fallbacks(set string, view bool) []string {
-	switch {
-	case set == store.ChainSet:
-		return nil
-	case view && set != e.node:
-		return []string{e.node, store.ChainSet}
-	default:
-		return []string{store.ChainSet}
+	if view && set != e.node {
+		return []string{e.node}
 	}
+	return nil
 }
 
 // holdsLocked: with e.mu held.
