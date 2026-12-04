@@ -324,8 +324,10 @@ func (p *Pool) openView(handle string) func(*call) error {
 			return err
 		}
 		if len(v.At()) == 0 {
+			v.Close()
 			return ErrNoState
 		}
+		c.view = v // closed by with, after the kernel
 		c.at = v.At()
 		return c.k.OpenView(v, c.peers())
 	}
@@ -357,6 +359,10 @@ func (p *Pool) with(ctx context.Context, handle string, nested, writer bool, ope
 		c.done = true
 		if c.k != nil {
 			p.giveBack(c.k, broken)
+		}
+		// The view's snapshot is released once the kernel reading it is closed or discarded.
+		if c.view != nil {
+			c.view.Close()
 		}
 	}()
 	if err := open(c); err != nil {

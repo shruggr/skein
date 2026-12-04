@@ -15,6 +15,8 @@ import (
 
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
+
+	"github.com/shruggr/skein/gohost/store"
 )
 
 // FolderError: the walk could not take a folder (a symlink or another non-regular entry inside it,
@@ -215,3 +217,10 @@ func (s *source) Begin() error                            { return ErrReadOnly }
 func (s *source) Rollback() error                         { return ErrReadOnly }
 func (s *source) SetPointer(string, []byte, []byte) error { return ErrReadOnly }
 func (s *source) Commit() error                           { return ErrReadOnly }
+
+// The source holds no index keys (the boot reads only its blocks).
+func (s *source) Key([]byte) ([]byte, bool, error)                   { return nil, false, nil }
+func (s *source) Keys([]byte, []byte, int, bool) ([]store.KV, error) { return nil, nil }
+func (s *source) PutKey([]byte, []byte) error                        { return ErrReadOnly }
+func (s *source) DeleteKey([]byte) error                             { return ErrReadOnly }
+func (s *source) ClearKeys() error                                   { return ErrReadOnly }

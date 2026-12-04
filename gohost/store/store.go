@@ -24,8 +24,17 @@
 // compare and the write are made atomic by the store's own lock per set, so two writers of one set
 // cannot both win. A stale expected → ErrPointerMoved, and nothing of that batch is written.
 //
+// The index operations (plan-facts-index R-b): each set also has ordered KEYS of its own (the
+// kernel's index), read by Key and Keys and written by PutKey, DeleteKey and ClearKeys. Reads read
+// the committed keys (a view: at its snapshot), never the open batch; writes go into the open batch
+// (outside one: ErrNoBatch) and land with it, all or nothing. ClearKeys clears the set's keys only:
+// never a block, a membership or a pointer.
+//
+// A view reads its pointers and keys from one snapshot of the engine, taken at its first pointer or
+// key read and released by Close; blocks need none (they never change).
+//
 // Host records (instance records and the like) live in the same database under keys whose first
-// byte is none of the block, member and pointer tags.
+// byte is none of the block, member, pointer and key tags.
 package store
 
 import "errors"
@@ -40,11 +49,11 @@ var (
 	ErrPointerMoved = errors.New("store: a pointer moved")
 	// ErrReadOnly: a write through a view.
 	ErrReadOnly = errors.New("store: a view writes nothing")
-	// ErrNoBatch: SetPointer outside Begin … Commit.
+	// ErrNoBatch: SetPointer or a key write outside Begin … Commit.
 	ErrNoBatch = errors.New("store: no batch is open")
 	// ErrBadName: a set name that is empty or holds a 0x00 byte.
 	ErrBadName = errors.New("store: a set name is not empty and holds no 0x00 byte")
-	// ErrNotRecord: a host record key that is empty or starts with a block, member or pointer tag.
+	// ErrNotRecord: a host record key that is empty or starts with a block, member, pointer or key tag.
 	ErrNotRecord = errors.New("store: not a host record key")
 	// ErrInstance: DeleteSet of a set that has a host record (InstanceKey(set)): an instance.
 	ErrInstance = errors.New("store: the set is an instance (it has a host record): not deleted")
@@ -70,8 +79,21 @@ type Store interface {
 	// pointer still holds expected when the batch commits; expected nil or empty: it must not exist.
 	SetPointer(name string, cid, expected []byte) error
 	// Commit writes the whole batch or nothing: nil; ErrPointerMoved; another error. Synced when a
-	// pointer moves, unsynced otherwise. No batch, or an empty one: nil.
+	// pointer moves or a key changes, unsynced otherwise. No batch, or an empty one: nil.
 	Commit() error
+
+	// Key: the set's index key k as committed (a view: at its snapshot); never the open batch.
+	Key(k []byte) (v []byte, ok bool, err error)
+	// Keys: the set's index keys in [lo, hi) in key order (reverse: from the last), at most limit
+	// (0: all); hi nil: no upper bound. As committed (a view: at its snapshot).
+	Keys(lo, hi []byte, limit int, reverse bool) ([]KV, error)
+	// PutKey sets k to v in the open batch.
+	PutKey(k, v []byte) error
+	// DeleteKey deletes k in the open batch (an absent key: nothing).
+	DeleteKey(k []byte) error
+	// ClearKeys deletes every index key of the set in the open batch (puts after it in the batch
+	// stay). Blocks, memberships and pointers are untouched.
+	ClearKeys() error
 }
 
 // View is a store id fixed at a set's durable `state` pointer.
@@ -79,6 +101,8 @@ type View interface {
 	Store
 	// At: the durable `state` value the view was opened at; nil: the set had none.
 	At() []byte
+	// Close releases the view's snapshot (if it took one). The view is not used after.
+	Close() error
 }
 
 // KV is one host record.
@@ -98,7 +122,7 @@ type Engine interface {
 	DeleteRecords(keys ...[]byte) error
 	// ScanRecords calls fn for every host record whose key starts with prefix, in key order.
 	ScanRecords(prefix []byte, fn func(key, value []byte) error) error
-	// DeleteSet removes the set's memberships and pointers (block bytes stay: nothing collects
+	// DeleteSet removes the set's memberships, pointers and keys (block bytes stay: nothing collects
 	// unreferenced blocks in step 1). Allowed on any set WITHOUT a host record (InstanceKey(set)):
 	// a scratch set, or a set left by a failed boot or by a crash between a boot and the host
 	// writing the instance's record. A set with a host record is an instance: ErrInstance.
@@ -122,13 +146,13 @@ func CheckName(set string) error {
 	return nil
 }
 
-// CheckRecordKey: a host record key is not empty and does not start with 'b', 'm' or 'p'.
+// CheckRecordKey: a host record key is not empty and does not start with 'b', 'm', 'p' or 'x'.
 func CheckRecordKey(key []byte) error {
 	if len(key) == 0 {
 		return ErrNotRecord
 	}
 	switch key[0] {
-	case 'b', 'm', 'p':
+	case 'b', 'm', 'p', 'x':
 		return ErrNotRecord
 	}
 	return nil

@@ -9,6 +9,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
+	"github.com/shruggr/skein/gohost/store"
 )
 
 // call: one open of one borrowed kernel.
@@ -20,6 +21,7 @@ type call struct {
 	nested bool
 	writer bool
 	at     []byte
+	view   store.View // the store view a view call's kernel reads (closed after it)
 	asker  *Asker
 	notes  []Notice
 	done   bool

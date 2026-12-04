@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/shruggr/skein/gohost/store"
@@ -230,6 +231,9 @@ func Run(t *testing.T, eng Engine) {
 			"Begin":      v.Begin(),
 			"SetPointer": v.SetPointer("state", c, nil),
 			"Commit":     v.Commit(),
+			"PutKey":     v.PutKey([]byte("k"), d),
+			"DeleteKey":  v.DeleteKey([]byte("k")),
+			"ClearKeys":  v.ClearKeys(),
 		} {
 			if !errors.Is(err, store.ErrReadOnly) {
 				t.Fatalf("a view's %s: %v, want ErrReadOnly", name, err)
@@ -399,7 +403,7 @@ func Run(t *testing.T, eng Engine) {
 		if fmt.Sprint(got) != "[iov1=one iov2=two]" {
 			t.Fatalf("ScanRecords: %v", got)
 		}
-		for _, k := range [][]byte{nil, {'b'}, {'m', 1}, {'p', 'x'}} {
+		for _, k := range [][]byte{nil, {'b'}, {'m', 1}, {'p', 'x'}, {'x', 'a'}} {
 			if err := e.PutRecords(store.KV{Key: k, Value: []byte("x")}); !errors.Is(err, store.ErrNotRecord) {
 				t.Fatalf("PutRecords %q: %v, want ErrNotRecord", k, err)
 			}
@@ -485,6 +489,154 @@ func Run(t *testing.T, eng Engine) {
 		wantGet(t, writer(t, e, "ov2"), c, nil)
 	})
 
+	t.Run("keys: written only in a batch, read as committed, in order, bounded, reversed, limited", func(t *testing.T) {
+		e := eng.New(t)
+		defer e.Close()
+		w := writer(t, e, "a")
+		wantKey(t, w, "k", nil)
+		wantKeys(t, w, nil, nil, 0, false, "")
+		for name, err := range map[string]error{
+			"PutKey":    w.PutKey([]byte("k"), []byte("v")),
+			"DeleteKey": w.DeleteKey([]byte("k")),
+			"ClearKeys": w.ClearKeys(),
+		} {
+			if !errors.Is(err, store.ErrNoBatch) {
+				t.Fatalf("%s outside a batch: %v, want ErrNoBatch", name, err)
+			}
+		}
+		must(t, w.Begin())
+		for _, kv := range [][2]string{{"a1", "1"}, {"a2", "2"}, {"a3", "3"}, {"b1", "4"}, {"b2", "5"}, {"c", ""}, {"a\x00z", "6"}} {
+			must(t, w.PutKey([]byte(kv[0]), []byte(kv[1])))
+		}
+		must(t, w.PutKey([]byte("a2"), []byte("22"))) // the last put in a batch wins
+		// Reads never see the open batch.
+		wantKey(t, w, "a1", nil)
+		wantKeys(t, w, nil, nil, 0, false, "")
+		must(t, w.Commit())
+		wantKey(t, w, "a2", []byte("22"))
+		wantKey(t, w, "c", []byte{})
+		wantKeys(t, w, nil, nil, 0, false, "a\x00z=6 a1=1 a2=22 a3=3 b1=4 b2=5 c=")
+		wantKeys(t, w, []byte("a"), []byte("b"), 0, false, "a\x00z=6 a1=1 a2=22 a3=3")
+		wantKeys(t, w, []byte("a"), []byte("b"), 0, true, "a3=3 a2=22 a1=1 a\x00z=6")
+		wantKeys(t, w, []byte("a"), []byte("b"), 2, false, "a\x00z=6 a1=1")
+		wantKeys(t, w, []byte("a"), []byte("b"), 1, true, "a3=3")
+		wantKeys(t, w, []byte("b"), nil, 0, false, "b1=4 b2=5 c=")
+		wantKeys(t, w, []byte("b"), nil, 1, true, "c=")
+		wantKeys(t, w, []byte("a2"), []byte("a3"), 0, false, "a2=22")
+		wantKeys(t, w, []byte("b"), []byte("b"), 0, false, "")
+		wantKeys(t, w, []byte("x"), nil, 0, true, "")
+		// A view reads the same.
+		v := view(t, e, "a")
+		defer v.Close()
+		wantKeys(t, v, []byte("a"), []byte("b"), 1, true, "a3=3")
+		wantKey(t, v, "b1", []byte("4"))
+	})
+
+	t.Run("keys: rolled back, deleted, cleared; a clear then puts in one batch; another set's keys untouched", func(t *testing.T) {
+		e := eng.New(t)
+		defer e.Close()
+		w := writer(t, e, "a")
+		other := writer(t, e, "ab") // "a" and "ab": the 0x00 separator keeps their keys apart
+		must(t, w.Begin())
+		for _, k := range []string{"a1", "a2", "b1"} {
+			must(t, w.PutKey([]byte(k), []byte("v"+k)))
+		}
+		must(t, w.Commit())
+		must(t, other.Begin())
+		must(t, other.PutKey([]byte("a1"), []byte("other")))
+		must(t, other.Commit())
+		must(t, w.Begin())
+		must(t, w.PutKey([]byte("a2"), []byte("rolled")))
+		must(t, w.DeleteKey([]byte("a1")))
+		must(t, w.ClearKeys())
+		must(t, w.Rollback())
+		wantKeys(t, w, nil, nil, 0, false, "a1=va1 a2=va2 b1=vb1")
+		must(t, w.Begin())
+		must(t, w.DeleteKey([]byte("a1")))
+		must(t, w.DeleteKey([]byte("absent")))
+		must(t, w.DeleteKey([]byte("b1")))
+		must(t, w.PutKey([]byte("b1"), []byte("again")))
+		must(t, w.Commit())
+		wantKeys(t, w, nil, nil, 0, false, "a2=va2 b1=again")
+		must(t, w.Begin())
+		must(t, w.ClearKeys())
+		must(t, w.PutKey([]byte("e"), []byte("8")))
+		must(t, w.Commit())
+		wantKeys(t, w, nil, nil, 0, false, "e=8")
+		wantKeys(t, other, nil, nil, 0, false, "a1=other")
+		wantKeys(t, writer(t, e, "abc"), nil, nil, 0, false, "")
+	})
+
+	t.Run("keys: a refused pointer move drops its batch's keys; a clear leaves blocks and pointers", func(t *testing.T) {
+		e := eng.New(t)
+		defer e.Close()
+		w := writer(t, e, "a")
+		p1, d1 := blk("log1")
+		must(t, w.Begin())
+		must(t, w.PutKey([]byte("f"), []byte("9")))
+		must(t, w.Put(p1, d1))
+		must(t, w.SetPointer("log", p1, nil))
+		must(t, w.Commit())
+		must(t, w.Begin())
+		must(t, w.PutKey([]byte("g"), []byte("10")))
+		must(t, w.SetPointer("log", p1, nil)) // stale: log exists
+		if err := w.Commit(); !errors.Is(err, store.ErrPointerMoved) {
+			t.Fatalf("commit: %v, want ErrPointerMoved", err)
+		}
+		wantKeys(t, w, nil, nil, 0, false, "f=9")
+		must(t, w.Begin())
+		must(t, w.ClearKeys())
+		must(t, w.SetPointer("log", p1, p1))
+		must(t, w.Commit())
+		wantKeys(t, w, nil, nil, 0, false, "")
+		wantPtr(t, w, "log", p1)
+		wantGet(t, w, p1, d1)
+	})
+
+	t.Run("keys: a view's keys and pointers stay at its snapshot while the writer commits", func(t *testing.T) {
+		e := eng.New(t)
+		defer e.Close()
+		w := writer(t, e, "a")
+		p1, _ := blk("t1")
+		p2, _ := blk("t2")
+		must(t, w.Begin())
+		must(t, w.PutKey([]byte("k1"), []byte("1")))
+		must(t, w.PutKey([]byte("k2"), []byte("2")))
+		must(t, w.SetPointer("log", p1, nil))
+		must(t, w.Commit())
+		v := view(t, e, "a")
+		defer v.Close()
+		wantKey(t, v, "k1", []byte("1")) // the snapshot is taken here
+		must(t, w.Begin())
+		must(t, w.PutKey([]byte("k3"), []byte("3")))
+		must(t, w.DeleteKey([]byte("k1")))
+		must(t, w.SetPointer("log", p2, p1))
+		must(t, w.Commit())
+		must(t, w.Begin())
+		must(t, w.ClearKeys())
+		must(t, w.Commit())
+		wantKeys(t, v, nil, nil, 0, false, "k1=1 k2=2")
+		wantPtr(t, v, "log", p1)
+		wantKeys(t, w, nil, nil, 0, false, "")
+		wantPtr(t, w, "log", p2)
+		v2 := view(t, e, "a")
+		defer v2.Close()
+		wantKeys(t, v2, nil, nil, 0, false, "")
+		wantPtr(t, v2, "log", p2)
+		must(t, v.Close())
+	})
+
+	t.Run("keys: DeleteSet clears the set's keys", func(t *testing.T) {
+		e := eng.New(t)
+		defer e.Close()
+		w := writer(t, e, "boot/x")
+		must(t, w.Begin())
+		must(t, w.PutKey([]byte("k"), []byte("v")))
+		must(t, w.Commit())
+		must(t, e.DeleteSet("boot/x"))
+		wantKeys(t, w, nil, nil, 0, false, "")
+	})
+
 	t.Run("names", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
@@ -538,4 +690,50 @@ func Run(t *testing.T, eng Engine) {
 		}
 		must(t, move(writer(t, e, "a"), "state", p2, p1)) // the compare after reopen
 	})
+
+	t.Run("reopen: committed keys are there; an open batch's are not", func(t *testing.T) {
+		dir := eng.Dir(t)
+		e, err := eng.OpenDir(dir)
+		must(t, err)
+		a := writer(t, e, "a")
+		must(t, a.Begin())
+		must(t, a.PutKey([]byte("kept"), []byte("1")))
+		must(t, a.Commit())
+		must(t, a.Begin())
+		must(t, a.PutKey([]byte("lost"), []byte("2")))
+		must(t, a.DeleteKey([]byte("kept")))
+		must(t, e.Close())
+		e, err = eng.OpenDir(dir)
+		must(t, err)
+		defer e.Close()
+		wantKeys(t, writer(t, e, "a"), nil, nil, 0, false, "kept=1")
+	})
+}
+
+func wantKey(t testing.TB, s store.Store, k string, want []byte) {
+	t.Helper()
+	got, ok, err := s.Key([]byte(k))
+	must(t, err)
+	if want == nil {
+		if ok {
+			t.Fatalf("Key %q: %q, want absent", k, got)
+		}
+		return
+	}
+	if !ok || !bytes.Equal(got, want) {
+		t.Fatalf("Key %q: %q %v, want %q", k, got, ok, want)
+	}
+}
+
+func wantKeys(t testing.TB, s store.Store, lo, hi []byte, limit int, reverse bool, want string) {
+	t.Helper()
+	kvs, err := s.Keys(lo, hi, limit, reverse)
+	must(t, err)
+	var parts []string
+	for _, kv := range kvs {
+		parts = append(parts, string(kv.Key)+"="+string(kv.Value))
+	}
+	if got := strings.Join(parts, " "); got != want {
+		t.Fatalf("Keys [%q, %q) limit %d reverse %v: %q, want %q", lo, hi, limit, reverse, got, want)
+	}
 }

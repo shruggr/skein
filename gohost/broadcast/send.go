@@ -38,6 +38,7 @@ func raw(h *host.Host, txid string) (*transaction.Transaction, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer v.Close()
 	b, ok, err := v.Get(c.Bytes())
 	if err != nil {
 		return nil, err

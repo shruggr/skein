@@ -148,6 +148,7 @@ func (d *Deliverer) blocksOf(list []any) ([]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer v.Close()
 	out := make([]any, 0, len(list))
 	for _, x := range list {
 		c, ok := x.(cid.Cid)

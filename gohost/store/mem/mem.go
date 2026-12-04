@@ -1,10 +1,11 @@
 // Package mem is the in-memory store engine for tests: the same contract as store/pebble (the
-// conformance suite in store/storetest runs on both). Blocks once, each set's members and
-// pointers, host records; one lock. Nothing is lost, so every committed pointer is durable.
+// conformance suite in store/storetest runs on both). Blocks once, each set's members,
+// pointers and index keys, host records; one lock. Nothing is lost, so every committed pointer is durable.
 package mem
 
 import (
 	"bytes"
+	"errors"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ type Engine struct {
 	blocks   map[string][]byte
 	members  map[string]map[string]struct{}
 	pointers map[string]map[string][]byte
+	keys     map[string]map[string][]byte
 	records  map[string][]byte
 }
 
@@ -33,6 +35,7 @@ func New(node string) *Engine {
 		blocks:   map[string][]byte{},
 		members:  map[string]map[string]struct{}{},
 		pointers: map[string]map[string][]byte{},
+		keys:     map[string]map[string][]byte{},
 		records:  map[string][]byte{},
 	}
 }
@@ -166,16 +169,101 @@ func (e *Engine) DeleteSet(set string) error {
 	}
 	delete(e.members, set)
 	delete(e.pointers, set)
+	delete(e.keys, set)
 	return nil
 }
 
-// view: read only, at the committed (here: durable) `state`.
+// keyRange: the sorted keys of m in [lo, hi) (hi nil: no bound), at most limit (0: all).
+func keyRange(m map[string][]byte, lo, hi []byte, limit int, reverse bool) []store.KV {
+	var ks []string
+	for k := range m {
+		if k < string(lo) || (hi != nil && k >= string(hi)) {
+			continue
+		}
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	if reverse {
+		for i, j := 0, len(ks)-1; i < j; i, j = i+1, j-1 {
+			ks[i], ks[j] = ks[j], ks[i]
+		}
+	}
+	if limit > 0 && len(ks) > limit {
+		ks = ks[:limit]
+	}
+	out := make([]store.KV, 0, len(ks))
+	for _, k := range ks {
+		out = append(out, store.KV{Key: []byte(k), Value: clone(m[k])})
+	}
+	return out
+}
+
+// view: read only, at the committed (here: durable) `state`; its other pointers and its keys copied
+// at the first such read (the snapshot).
 type view struct {
 	e   *Engine
 	set string
 	fb  []string
 	at  []byte
+
+	mu       sync.Mutex
+	taken    bool
+	closed   bool
+	pointers map[string][]byte
+	keys     map[string][]byte
 }
+
+func (v *view) snapshot() (map[string][]byte, map[string][]byte, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return nil, nil, errClosed
+	}
+	if !v.taken {
+		v.e.mu.RLock()
+		v.pointers = map[string][]byte{}
+		for n, c := range v.e.pointers[v.set] {
+			v.pointers[n] = clone(c)
+		}
+		v.keys = map[string][]byte{}
+		for k, x := range v.e.keys[v.set] {
+			v.keys[k] = clone(x)
+		}
+		v.e.mu.RUnlock()
+		v.taken = true
+	}
+	return v.pointers, v.keys, nil
+}
+
+var errClosed = errors.New("mem: the view is closed")
+
+func (v *view) Close() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.closed, v.pointers, v.keys = true, nil, nil
+	return nil
+}
+
+func (v *view) Key(k []byte) ([]byte, bool, error) {
+	_, ks, err := v.snapshot()
+	if err != nil {
+		return nil, false, err
+	}
+	x, ok := ks[string(k)]
+	return clone(x), ok, nil
+}
+
+func (v *view) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
+	_, ks, err := v.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	return keyRange(ks, lo, hi, limit, reverse), nil
+}
+
+func (v *view) PutKey([]byte, []byte) error { return store.ErrReadOnly }
+func (v *view) DeleteKey([]byte) error      { return store.ErrReadOnly }
+func (v *view) ClearKeys() error            { return store.ErrReadOnly }
 
 func (v *view) At() []byte { return clone(v.at) }
 
@@ -199,8 +287,12 @@ func (v *view) Pointer(name string) ([]byte, bool, error) {
 	if name == "state" {
 		return v.At(), v.at != nil, nil
 	}
-	c, ok := v.e.pointer(v.set, name)
-	return c, ok, nil
+	ps, _, err := v.snapshot()
+	if err != nil {
+		return nil, false, err
+	}
+	c, ok := ps[name]
+	return clone(c), ok, nil
 }
 
 func (v *view) Put([]byte, []byte) error                { return store.ErrReadOnly }
@@ -216,6 +308,13 @@ type batch struct {
 	pointers map[string][]byte
 	expected map[string][]byte
 	bad      bool
+	keyOps   []keyOp // in order
+}
+
+// keyOp: a put (del false), a delete, or a clear of the set's keys.
+type keyOp struct {
+	k, v       []byte
+	del, clear bool
 }
 
 type writer struct {
@@ -298,6 +397,31 @@ func (w *writer) Pointer(name string) ([]byte, bool, error) {
 	return c, ok, nil
 }
 
+func (w *writer) Key(k []byte) ([]byte, bool, error) {
+	w.e.mu.RLock()
+	defer w.e.mu.RUnlock()
+	x, ok := w.e.keys[w.set][string(k)]
+	return clone(x), ok, nil
+}
+
+func (w *writer) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
+	w.e.mu.RLock()
+	defer w.e.mu.RUnlock()
+	return keyRange(w.e.keys[w.set], lo, hi, limit, reverse), nil
+}
+
+func (w *writer) keyOp(op keyOp) error {
+	if w.tx == nil {
+		return store.ErrNoBatch
+	}
+	w.tx.keyOps = append(w.tx.keyOps, op)
+	return nil
+}
+
+func (w *writer) PutKey(k, v []byte) error { return w.keyOp(keyOp{k: clone(k), v: clone(v)}) }
+func (w *writer) DeleteKey(k []byte) error { return w.keyOp(keyOp{k: clone(k), del: true}) }
+func (w *writer) ClearKeys() error         { return w.keyOp(keyOp{clear: true}) }
+
 func (w *writer) Begin() error {
 	w.tx = &batch{blocks: map[string][]byte{}, pointers: map[string][]byte{}, expected: map[string][]byte{}}
 	return nil
@@ -343,6 +467,24 @@ func (w *writer) Commit() error {
 		}
 	}
 	w.applyBlocksLocked(t.blocks)
+	if len(t.keyOps) > 0 {
+		ks := w.e.keys[w.set]
+		if ks == nil {
+			ks = map[string][]byte{}
+			w.e.keys[w.set] = ks
+		}
+		for _, op := range t.keyOps {
+			switch {
+			case op.clear:
+				ks = map[string][]byte{}
+				w.e.keys[w.set] = ks
+			case op.del:
+				delete(ks, string(op.k))
+			default:
+				ks[string(op.k)] = op.v
+			}
+		}
+	}
 	if len(t.order) > 0 {
 		p := w.e.pointers[w.set]
 		if p == nil {

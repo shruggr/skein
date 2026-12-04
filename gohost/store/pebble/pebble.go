@@ -9,6 +9,7 @@
 //	b ‖ cid                  → the block's bytes (once per database; never overwritten or deleted)
 //	m ‖ set ‖ 0x00 ‖ cid     → empty: the set holds the block
 //	p ‖ set ‖ 0x00 ‖ name    → the pointer's CID
+//	x ‖ set ‖ 0x00 ‖ key     → the set's index key's value (plan-facts-index R-d)
 //	any other first byte     → a host record (store.CheckRecordKey), e.g. i ‖ handle
 //
 // What is synced, and what Pebble guarantees (v2.1.7):
@@ -30,7 +31,10 @@
 // reaches. And because Pebble shows a commit to readers before its fsync ("waiting for the WAL sync
 // after ratcheting the visible sequence number allows another goroutine to read committed data
 // before the WAL has synced", commit.go), views are opened at the DURABLE pointer: the value the
-// engine records per set only after the Sync of the batch that moved it has returned.
+// engine records per set only after the Sync of the batch that moved it has returned. A view's
+// other pointers and its keys are read from a Pebble snapshot taken while holding the set's commit
+// lock (which every batch that moves a pointer or changes a key holds through its Sync), so a view
+// never sees a write of its set whose Sync has not returned.
 //
 // Open: Pebble reads the MANIFEST and replays only the WALs not yet flushed (at most
 // MemTableStopWritesThreshold memtables of MemTableSize: about 8 MB here); no compaction is waited
@@ -149,6 +153,7 @@ var sep = []byte{0}
 func memberKey(set string, cid []byte) []byte { return key('m', []byte(set), sep, cid) }
 func blockKey(cid []byte) []byte              { return key('b', cid) }
 func pointerKey(set, name string) []byte      { return key('p', []byte(set), sep, []byte(name)) }
+func indexKey(set string, k []byte) []byte    { return key('x', []byte(set), sep, k) }
 
 // succ: the least key after every key with prefix p.
 func succ(p []byte) []byte {
@@ -171,6 +176,13 @@ type dbGetter struct{ db *pebble.DB }
 
 func (g dbGetter) Get(k []byte) ([]byte, interface{ Close() error }, error) {
 	v, c, err := g.db.Get(k)
+	return v, c, err
+}
+
+type snapGetter struct{ s *pebble.Snapshot }
+
+func (g snapGetter) Get(k []byte) ([]byte, interface{ Close() error }, error) {
+	v, c, err := g.s.Get(k)
 	return v, c, err
 }
 
@@ -205,6 +217,46 @@ func has(g getter, k []byte) (bool, error) {
 	_ = v
 	c.Close()
 	return true, nil
+}
+
+// iterReader: the DB or a snapshot (never a writer's batch: a key read is of the committed keys).
+type iterReader interface {
+	NewIter(o *pebble.IterOptions) (*pebble.Iterator, error)
+}
+
+// keys: set's index keys in [lo, hi) (hi nil: to the set's end), at most limit (0: all).
+func keys(r iterReader, set string, lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
+	p := key('x', []byte(set), sep)
+	lower := append(append([]byte(nil), p...), lo...)
+	upper := succ(p)
+	if hi != nil {
+		upper = append(append([]byte(nil), p...), hi...)
+	}
+	if bytes.Compare(lower, upper) >= 0 {
+		return nil, nil
+	}
+	it, err := r.NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: upper})
+	if err != nil {
+		return nil, err
+	}
+	defer it.Close()
+	var out []store.KV
+	ok := it.First()
+	if reverse {
+		ok = it.Last()
+	}
+	for ; ok; ok = func() bool {
+		if reverse {
+			return it.Prev()
+		}
+		return it.Next()
+	}() {
+		out = append(out, store.KV{Key: append([]byte(nil), it.Key()[len(p):]...), Value: append([]byte{}, it.Value()...)})
+		if limit > 0 && len(out) == limit {
+			break
+		}
+	}
+	return out, it.Error()
 }
 
 // fallbacks: the sets a store id reads after its own (store.go's table).
@@ -313,13 +365,68 @@ func (r *reader) get(g getter, cid []byte) ([]byte, bool, error) {
 	return v, ok, err
 }
 
-// view: a read-only store id at a durable `state`.
+// view: a read-only store id at a durable `state`; its other pointers and its keys from one snapshot
+// taken at the first such read, under the set's commit lock.
 type view struct {
 	reader
 	at []byte
+
+	mu     sync.Mutex
+	snap   *pebble.Snapshot
+	closed bool
 }
 
 func (v *view) At() []byte { return append([]byte(nil), v.at...) }
+
+var errClosed = errors.New("pebble: the view is closed")
+
+func (v *view) snapshot() (*pebble.Snapshot, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return nil, errClosed
+	}
+	if v.snap == nil {
+		s := v.e.state(v.set)
+		s.commit.Lock()
+		v.snap = v.e.db.NewSnapshot()
+		s.commit.Unlock()
+	}
+	return v.snap, nil
+}
+
+// Close releases the snapshot, if one was taken.
+func (v *view) Close() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.closed = true
+	if v.snap == nil {
+		return nil
+	}
+	err := v.snap.Close()
+	v.snap = nil
+	return err
+}
+
+func (v *view) Key(k []byte) ([]byte, bool, error) {
+	sn, err := v.snapshot()
+	if err != nil {
+		return nil, false, err
+	}
+	return get(snapGetter{sn}, indexKey(v.set, k))
+}
+
+func (v *view) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
+	sn, err := v.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	return keys(sn, v.set, lo, hi, limit, reverse)
+}
+
+func (v *view) PutKey([]byte, []byte) error { return store.ErrReadOnly }
+func (v *view) DeleteKey([]byte) error      { return store.ErrReadOnly }
+func (v *view) ClearKeys() error            { return store.ErrReadOnly }
 
 func (v *view) Get(cid []byte) ([]byte, bool, error) { return v.get(dbGetter{v.e.db}, cid) }
 func (v *view) Has(cid []byte) (bool, error)         { return v.holds(dbGetter{v.e.db}, cid) }
@@ -330,7 +437,7 @@ func (v *view) Commit() error                        { return store.ErrReadOnly 
 
 func (v *view) SetPointer(string, []byte, []byte) error { return store.ErrReadOnly }
 
-// Pointer: `state` is the value the view was opened at; any other name its durable value.
+// Pointer: `state` is the value the view was opened at; any other name as the snapshot holds it.
 func (v *view) Pointer(name string) ([]byte, bool, error) {
 	if name == "state" {
 		if v.at == nil {
@@ -338,7 +445,11 @@ func (v *view) Pointer(name string) ([]byte, bool, error) {
 		}
 		return v.At(), true, nil
 	}
-	return v.e.durablePointer(v.set, name)
+	sn, err := v.snapshot()
+	if err != nil {
+		return nil, false, err
+	}
+	return get(snapGetter{sn}, pointerKey(v.set, name))
 }
 
 // move: one pointer move of a batch.
@@ -353,6 +464,7 @@ type writer struct {
 	moves map[string]*move
 	order []string
 	bad   bool // a second SetPointer of a name did not expect the batch's own value
+	keyed bool // the batch changes index keys
 }
 
 func (w *writer) g() getter {
@@ -395,6 +507,41 @@ func (w *writer) Pointer(name string) ([]byte, bool, error) {
 	return get(w.g(), pointerKey(w.set, name))
 }
 
+// Key: the committed value (never the open batch).
+func (w *writer) Key(k []byte) ([]byte, bool, error) {
+	return get(dbGetter{w.e.db}, indexKey(w.set, k))
+}
+
+// Keys: the committed keys (never the open batch).
+func (w *writer) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
+	return keys(w.e.db, w.set, lo, hi, limit, reverse)
+}
+
+func (w *writer) PutKey(k, v []byte) error {
+	if w.tx == nil {
+		return store.ErrNoBatch
+	}
+	w.keyed = true
+	return w.tx.Set(indexKey(w.set, k), v, nil)
+}
+
+func (w *writer) DeleteKey(k []byte) error {
+	if w.tx == nil {
+		return store.ErrNoBatch
+	}
+	w.keyed = true
+	return w.tx.Delete(indexKey(w.set, k), nil)
+}
+
+func (w *writer) ClearKeys() error {
+	if w.tx == nil {
+		return store.ErrNoBatch
+	}
+	w.keyed = true
+	p := key('x', []byte(w.set), sep)
+	return w.tx.DeleteRange(p, succ(p), nil)
+}
+
 func (w *writer) Begin() error {
 	w.Rollback()
 	w.tx = w.e.db.NewIndexedBatch()
@@ -405,7 +552,7 @@ func (w *writer) Rollback() error {
 	if w.tx != nil {
 		w.tx.Close()
 	}
-	w.tx, w.moves, w.order, w.bad = nil, nil, nil, false
+	w.tx, w.moves, w.order, w.bad, w.keyed = nil, nil, nil, false, false
 	return nil
 }
 
@@ -435,8 +582,8 @@ func (w *writer) SetPointer(name string, cid, expected []byte) error {
 }
 
 func (w *writer) Commit() error {
-	t, moves, order, bad := w.tx, w.moves, w.order, w.bad
-	w.tx, w.moves, w.order, w.bad = nil, nil, nil, false
+	t, moves, order, bad, keyed := w.tx, w.moves, w.order, w.bad, w.keyed
+	w.tx, w.moves, w.order, w.bad, w.keyed = nil, nil, nil, false, false
 	if t == nil {
 		return nil
 	}
@@ -444,7 +591,7 @@ func (w *writer) Commit() error {
 	if t.Empty() {
 		return nil
 	}
-	if len(order) == 0 {
+	if len(order) == 0 && !keyed {
 		return t.Commit(pebble.NoSync)
 	}
 	s := w.e.state(w.set)
@@ -550,7 +697,7 @@ func (e *Engine) ScanRecords(prefix []byte, fn func(k, v []byte) error) error {
 	return it.Error()
 }
 
-// DeleteSet: the set's member and pointer rows, in one synced write (block bytes stay); refused
+// DeleteSet: the set's member, pointer and key rows, in one synced write (block bytes stay); refused
 // for a set with a host record (an instance).
 func (e *Engine) DeleteSet(set string) error {
 	if err := store.CheckName(set); err != nil {
@@ -566,7 +713,7 @@ func (e *Engine) DeleteSet(set string) error {
 	}
 	b := e.db.NewBatch()
 	defer b.Close()
-	for _, tag := range []byte{'m', 'p'} {
+	for _, tag := range []byte{'m', 'p', 'x'} {
 		p := key(tag, []byte(set), sep)
 		if err := b.DeleteRange(p, succ(p), nil); err != nil {
 			return err
