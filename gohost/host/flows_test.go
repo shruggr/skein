@@ -210,7 +210,7 @@ func TestOverlaySubmit(t *testing.T) {
 
 // The hand-off rows of the test app: no `answer` → the node's registration answer at once; a
 // watcher that refuses its event → the answer read's answer; the wait past AnswerWait → 202, then
-// the event is delivered and a repeat (ERR_KNOWN) is answered from the instance.
+// the event is delivered (waited for) and a repeat (ERR_KNOWN) is answered from the instance.
 func TestHandOffRows(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{answerWait: 500 * time.Millisecond})
@@ -224,11 +224,20 @@ func TestHandOffRows(t *testing.T) {
 			t.Fatalf("%s", r)
 		}
 		beef := v.spend()
+		heard := len(v.doors("app", "next/svc"))
 		release := hold(t, v, "app")
 		r = v.post("/@app/submit-ans", beef)
 		release()
 		if s, _, _ := hostErr(t, r); r.status != 202 || s != "accepted" {
 			t.Fatalf("%s", r)
+		}
+		// The event is delivered once the instance's turn is free: waited for as the event, not on a
+		// clock (F1b: the repeat's own 500 ms is the instance's to hear it in, and a loaded machine
+		// may take longer to commit it after the hold).
+		for deadline := time.Now().Add(10 * time.Second); len(v.doors("app", "next/svc")) == heard; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the instance did not hear the event within 10 s")
+			}
 		}
 		r = v.post("/@app/submit-ans", beef)
 		if m, err := dagcbor.Map(r.body); r.status != 200 || err != nil || m["read"] != "/read" {
