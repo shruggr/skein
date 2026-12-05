@@ -650,5 +650,56 @@ func TestAMM(t *testing.T) {
 		if r := e.fact(ammPool, "amm/swap/"+swapID(u9.Bytes())); r != nil {
 			t.Fatal("the check's refusal reached the step: its outcome was stated")
 		}
+
+		// 10. The LP's Close of the current pool output (skein-amm's builder; the LP's signature), its
+		// sats to one key of the LP's, every token to another, submitted to the token instance. The node
+		// tells the pool instance's watch: the pool is closed; /amm/validator/pool says so.
+		lpOut := newKey(t)
+		cl := x.run(t, map[string]any{"op": "close", "params": params, "source": map[string]any{"tx": hex.EncodeToString(swap2.Bytes()), "vout": 0},
+			"lpKey": hex.EncodeToString(lp.Serialize()), "satsPkh": hex.EncodeToString(lpOut.PubKey().Hash()),
+			"tokenPkh": hex.EncodeToString(lpTokenFee.PubKey().Hash()), "fee": 600})
+		closeTx, err := transaction.NewTransactionFromBytes(hexOf(t, cl, "tx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		closeTx.Inputs[0].SourceTransaction = swap2
+		e.ammSubmit(closeTx, topic, "[1]", "[0]")
+		eventually(t, time.Minute, "the pool closed", func() bool {
+			r := e.fact(ammPool, "amm/pool/current")
+			return r != nil && r.record["closed"] == true
+		})
+		if r := e.ammRecord(ammPool, "amm/pool/current"); r["last"] != sw2+"_0" || r["by"] != hexID(closeTx) {
+			t.Fatalf("amm/pool/current after the Close: %v", r)
+		}
+		if p, _ := e.poolRead()["pool"].(map[string]any); p["closed"] != true || p["outpoint"] != sw2+"_0" || p["closedBy"] != hexID(closeTx) {
+			t.Fatalf("/amm/validator/pool after the Close: %v", p)
+		}
+		if hop := e.ammRecord(ammToken, "amm/output/"+sw2+".0"); hop["type"] != "swap" {
+			t.Fatalf("swap 2's hop row after the Close: %v", hop)
+		}
+
+		// 11. A restart: the host stopped and started again on its home (a new broadcaster); the pool's
+		// reads and both swaps' outcomes answer byte for byte as before.
+		reads := []string{"/@pool/amm/validator/pool", "/@pool/amm/validator/outcome?swap=" + swapID(u1.Bytes()),
+			"/@pool/amm/validator/outcome?swap=" + swapID(u2.Bytes()), "/@token/amm/token"}
+		before := map[string]reply{}
+		for _, path := range reads {
+			if before[path] = e.get(path); before[path].status != 200 {
+				t.Fatalf("GET %s: %s", path, before[path])
+			}
+		}
+		svc.Close()
+		e.stop()
+		svc = e.broadcaster(a, bcOpts{})
+		e.start()
+		e.startBroadcast(svc)
+		for _, path := range reads {
+			if r := e.get(path); r.status != 200 || r.typ != before[path].typ || !bytes.Equal(r.body, before[path].body) {
+				t.Fatalf("GET %s after the restart: %s, before %s", path, r, before[path])
+			}
+		}
+		if f, ok, err := e.h.FactsOf(ammPool); err != nil || !ok || f != ammToken {
+			t.Fatalf("the pool instance's facts wiring after the restart: %q %v %v", f, ok, err)
+		}
 	})
 }
