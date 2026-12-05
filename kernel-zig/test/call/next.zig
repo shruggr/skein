@@ -19,7 +19,10 @@
 //! As a step (input kind "step"), by `args.fn`:
 //!   handle      {status: 200, type: "application/cbor", body: dag-cbor {path, caller?, body?}};
 //!               path /spend advances next/spent; path /ping emits the fact next/ping; path /watch
-//!               emits the fact next/watching/<the body as text> (plan-facts-index step 5)
+//!               emits the fact next/watching/<the body as text> (plan-facts-index step 5); path
+//!               /pings emits, for each byte of the body, the fact next/ping {v: <that byte as text>}
+//!               (body "aba": A, B, A under one name in one step), then answers with the step's own
+//!               `events` read of next/ping: {seen: [v of every row], latest: v of the latest row}
 //!   launch      launches a thread of `args.row.prog` on {fn: "child"}; awaits it unless the row's
 //!               `nowait`; answers with what it launched, or (resumed) what the child finished with
 //!   child       stdout "child"
@@ -48,7 +51,21 @@ const sk = struct {
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
     extern "skein" fn chain(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
 };
+
+/// The step's own `events` read of next/ping (`latest` or every row): the rows' `v`, in order.
+fn pingsSeen(a: std.mem.Allocator, latest: bool) []Value {
+    var q = cbor.MapBuilder.init(a);
+    q.put("name", cbor.string("next/ping")) catch fail("oom");
+    if (latest) q.put("latest", .{ .bool = true }) catch fail("oom");
+    const b = cbor.encode(a, q.value()) catch fail("encode");
+    const rows = cbor.decode(a, result(a, sk.events(b.ptr, @intCast(b.len), &scratch, 0), "events")) catch fail("decode");
+    if (rows != .array) fail("events: not a list");
+    const out = a.alloc(Value, rows.array.len) catch fail("oom");
+    for (rows.array, out) |r, *o| o.* = (r.get("record") orelse fail("events: no record")).get("v") orelse Value.null;
+    return out;
+}
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -176,6 +193,23 @@ pub fn main() u8 {
             const name = std.mem.concat(a, u8, &.{ "next/watching/", tail }) catch fail("oom");
             const b = cbor.encode(a, wrap(a, "event", cbor.string(name))) catch fail("encode");
             _ = result(a, sk.emit(b.ptr, @intCast(b.len), &scratch, 0), "emit");
+        }
+        // B1 (build-1color.md): a fact emitted again in one step — each byte of the body one next/ping.
+        if (std.mem.eql(u8, path, "/pings")) {
+            const vs = Value.bytesOf(args.get("body")) orelse fail("/pings: no body");
+            for (vs) |ch| {
+                var ev = cbor.MapBuilder.init(a);
+                ev.put("event", cbor.string("next/ping")) catch fail("oom");
+                ev.put("v", cbor.string(a.dupe(u8, &.{ch}) catch fail("oom"))) catch fail("oom");
+                const b = cbor.encode(a, ev.value()) catch fail("encode");
+                _ = result(a, sk.emit(b.ptr, @intCast(b.len), &scratch, 0), "emit");
+            }
+            var m = cbor.MapBuilder.init(a);
+            m.put("seen", .{ .array = pingsSeen(a, false) }) catch fail("oom");
+            const last = pingsSeen(a, true);
+            m.put("latest", if (last.len > 0) last[last.len - 1] else Value.null) catch fail("oom");
+            answer(a, m.value());
+            return 0;
         }
         var m = cbor.MapBuilder.init(a);
         m.put("path", cbor.string(path)) catch fail("oom");
