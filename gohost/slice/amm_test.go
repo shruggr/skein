@@ -11,11 +11,16 @@ package slice
 // contract is written here. Every other transaction is made here with go-sdk.
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -92,6 +97,99 @@ func (e *env) signedBy(w *wallet.CompletedProtoWallet, h, path string, body map[
 	return reply{status: rw.Code, typ: rw.Header().Get("Content-Type"), body: rw.Body.Bytes()}
 }
 
+// ammtx: skein-amm's cmd/ammtx built from SKEIN_AMM_DIR (unset: the test is skipped), run once per
+// request: one JSON request on stdin, its answer on stdout, from SKEIN_AMM_DIR (the contract is read
+// there, pool/Pool.runar.go).
+type ammtx struct {
+	bin, dir string
+}
+
+func buildAmmtx(t testing.TB) *ammtx {
+	t.Helper()
+	dir := os.Getenv(ammEnv)
+	if dir == "" {
+		t.Skipf("%s is not set: set it to a skein-amm folder (zig build dist run) to run this test", ammEnv)
+	}
+	x := &ammtx{bin: filepath.Join(t.TempDir(), "ammtx"), dir: dir}
+	build := exec.Command("go", "-C", dir, "build", "-o", x.bin, "./cmd/ammtx")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("%s=%s: go build ./cmd/ammtx: %v\n%s", ammEnv, dir, err, out)
+	}
+	return x
+}
+
+// run: the answer to req (the test fails on the command's error).
+func (x *ammtx) run(t testing.TB, req map[string]any) map[string]any {
+	t.Helper()
+	in, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := exec.Command(x.bin)
+	c.Dir = x.dir
+	c.Stdin = bytes.NewReader(in)
+	var out, errOut bytes.Buffer
+	c.Stdout, c.Stderr = &out, &errOut
+	runErr := c.Run()
+	var ans map[string]any
+	if err := json.Unmarshal(out.Bytes(), &ans); err != nil || runErr != nil {
+		t.Fatalf("ammtx %v: %v %s %s", req["op"], runErr, out.Bytes(), errOut.Bytes())
+	}
+	return ans
+}
+
+// hexOf: the bytes of a hex field of an answer.
+func hexOf(t testing.TB, m map[string]any, k string) []byte {
+	t.Helper()
+	s, ok := m[k].(string)
+	b, err := hex.DecodeString(s)
+	if !ok || err != nil {
+		t.Fatalf("%s: not hex (%v)", k, m[k])
+	}
+	return b
+}
+
+// djBytes: a dag-json bytes value ({"/": {"bytes": <base64>}}).
+func djBytes(t testing.TB, v any) []byte {
+	t.Helper()
+	m, _ := v.(map[string]any)
+	in, _ := m["/"].(map[string]any)
+	s, ok := in["bytes"].(string)
+	b, err := base64.RawStdEncoding.DecodeString(s)
+	if !ok || err != nil {
+		t.Fatalf("not dag-json bytes: %v", v)
+	}
+	return b
+}
+
+// anyoneKey: BRC-42's `anyone` counterparty (the scalar 1).
+func anyoneKey() *ec.PrivateKey {
+	k, _ := ec.PrivateKeyFromBytes(append(make([]byte, 31), 1))
+	return k
+}
+
+// validatorKey: the validator key a pool names for key ID id: the identity's BRC-42 child with the
+// anyone counterparty under `1-amm pool-<id>` (skein-amm src/pool.zig validator_protocol), derived
+// from public keys alone.
+func validatorKey(t testing.TB, identity *ec.PublicKey, id string) []byte {
+	t.Helper()
+	k, err := identity.DeriveChild(anyoneKey(), "1-amm pool-"+id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k.Compressed()
+}
+
+// p2pkhIn: an input spending src:vout, a p2pkh output to k.
+func p2pkhIn(t testing.TB, src *transaction.Transaction, vout uint32, k *ec.PrivateKey) *transaction.TransactionInput {
+	t.Helper()
+	u, err := p2pkh.Unlock(k, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &transaction.TransactionInput{SourceTXID: src.TxID(), SourceTxOutIndex: vout, SourceTransaction: src, UnlockingScriptTemplate: u, SequenceNumber: 0xffffffff}
+}
+
 // ammFund: a funding transaction paying each amount to the p2pkh of its key (its own input a made-up
 // prevout, as chaintest's Fund: proven by its block), mined in a block of its own.
 func (e *env) ammFund(pays ...ammPay) *transaction.Transaction {
@@ -148,20 +246,32 @@ func sameTerms(t testing.TB, what string, rec any) {
 	}
 }
 
-// admitted: POST tx's BEEF to path (the token instance's /amm/sync or /amm/submit): answered 200,
-// dag-cbor {txid, verdict: "admitted"} (the overlay's /amm/synced, /amm/submitted).
-func (e *env) admitted(path string, tx *transaction.Transaction) {
+// synced: POST tx's BEEF to the token instance's /amm/sync: answered 200, dag-cbor {txid, verdict:
+// "admitted"} (the overlay's /amm/synced).
+func (e *env) synced(tx *transaction.Transaction) {
 	e.t.Helper()
-	r := e.post(path, e.beef(tx))
+	r := e.post("/@"+ammToken+"/amm/sync", e.beef(tx))
 	m, err := dagcbor.Map(r.body)
 	if r.status != 200 || err != nil || m["txid"] != hexID(tx) || m["verdict"] != "admitted" {
-		e.t.Fatalf("POST %s %s: %d %v (%v)", path, hexID(tx), r.status, m, err)
+		e.t.Fatalf("POST /amm/sync %s: %s (%v)", hexID(tx), r, err)
 	}
+}
+
+// ammSubmit: POST tx's BEEF to the token instance's /amm/submit: answered the topic's STEAK.
+func (e *env) ammSubmit(tx *transaction.Transaction, topic, admit, retain string) {
+	e.t.Helper()
+	r := e.post("/@"+ammToken+"/amm/submit", e.beef(tx))
+	if r.status != 200 {
+		e.t.Fatalf("POST /amm/submit %s: %s", hexID(tx), r)
+	}
+	sameJSON(e.t, r.body, colorSteak(topic, admit, retain))
 }
 
 // TestAMM: the AMM's two apps end to end on one shared-key host (BUILD-amm-e2e.md, steps 1-11).
 func TestAMM(t *testing.T) {
+	tx := buildAmmtx(t)
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		x := tx
 		tokenApp := ammDist(t, "token")
 		signer := apptest.App(t, signerEnv, "bin/signer.wasm")
 		file, one := sharedKey(t)
@@ -175,8 +285,12 @@ func TestAMM(t *testing.T) {
 		e.startBroadcast(svc)
 		ctx := context.Background()
 
-		// The LP: a throwaway key of this test.
-		lp := newKey(t)
+		// The parties, throwaway keys of this test: the LP (its two fee keys apart), the taker.
+		lp, lpSatsFee, lpTokenFee, taker := newKey(t), newKey(t), newKey(t), newKey(t)
+		lpW, err := wallet.NewCompletedProtoWallet(lp)
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		// 1. The token: a 1Color deploy of 10,000,000 to the LP, mined; the token instance made, claimed
 		// by root, its topic and both lookups registered; the deploy delivered to /amm/sync.
@@ -199,7 +313,7 @@ func TestAMM(t *testing.T) {
 		if err := apptest.SetUp(ctx, e.root, e.identity(ammToken), serveTo(e.h, ammToken), regs); err != nil {
 			t.Fatal(err)
 		}
-		e.admitted("/@token/amm/sync", d)
+		e.synced(d)
 		if r := e.get("/@token/amm/token"); r.status != 200 || !has(r.body, `"tokenId":"`+asset+`"`) || !has(r.body, `"topic":"`+topic+`"`) {
 			t.Fatalf("GET /amm/token: %s", r)
 		}
@@ -216,5 +330,53 @@ func TestAMM(t *testing.T) {
 			t.Fatalf("the ls_amm state body: %v", err)
 		}
 		sameTerms(t, "the ls_amm state body's terms", st["terms"])
+
+		// 3. The pool deploy (skein-amm 0.13.0): the LP proposes the pool (its validator key, nonce and
+		// affirmation not yet known) and asks the token instance to affirm it (/amm/call, signed by the
+		// LP: role user); the deploy built with the answer — 0 the pool, 1 50,000 tokens to the taker, 2
+		// the LP's token change, 3 its sats change — and submitted to the token instance.
+		const poolSats, poolTokens, deployFee = 1_000_000, 5_000_000, 500
+		lpFund := e.ammFund(ammPay{poolSats + 1_000_000, lp})
+		params := map[string]any{"assetId": hex.EncodeToString(d.TxID().CloneBytes()), "lpFeeBps": ammTerms["lpFeeBps"],
+			"validatorFeeBps": ammTerms["validatorFeeBps"], "commissionBps": ammTerms["commissionBps"]}
+		state := map[string]any{"bsv": poolSats, "tokens": poolTokens, "lpPubKey": hex.EncodeToString(lp.PubKey().Compressed()),
+			"validatorPubKey": hex.EncodeToString(make([]byte, 33)), "identity": hex.EncodeToString(one.PubKey().Compressed()),
+			"nonce": hex.EncodeToString(make([]byte, 32)), "lpSatsPkh": hex.EncodeToString(lpSatsFee.PubKey().Hash()),
+			"lpTokenPkh": hex.EncodeToString(lpTokenFee.PubKey().Hash()), "affirmation": ""}
+		proposed := hexOf(t, x.run(t, map[string]any{"op": "pool", "params": params, "pool": state}), "script")
+		r := e.signedBy(lpW, ammToken, "/amm/call", map[string]any{"fn": "amm.pool.affirm", "args": map[string]any{"pool": proposed, "satoshis": uint64(poolSats)}})
+		var aff struct {
+			Fn     string         `json:"fn"`
+			Result map[string]any `json:"result"`
+		}
+		if r.status != 200 || json.Unmarshal(r.body, &aff) != nil || aff.Fn != "amm.pool.affirm" || aff.Result == nil {
+			t.Fatalf("/amm/call amm.pool.affirm: %s", r)
+		}
+		vpk, nonce, affirmation := djBytes(t, aff.Result["validatorPubKey"]), djBytes(t, aff.Result["nonce"]), djBytes(t, aff.Result["signature"])
+		if !bytes.Equal(vpk, validatorKey(t, one.PubKey(), hex.EncodeToString(nonce))) {
+			t.Fatal("the affirmed validatorPubKey is not the identity's child keyed by the nonce")
+		}
+		state["validatorPubKey"], state["nonce"], state["affirmation"] = hex.EncodeToString(vpk), hex.EncodeToString(nonce), hex.EncodeToString(affirmation)
+		poolLock := hexOf(t, x.run(t, map[string]any{"op": "pool", "params": params, "pool": state}), "script")
+		id := d.TxID().CloneBytes()
+		deploy := transaction.NewTransaction()
+		deploy.AddInput(p2pkhIn(t, d, 0, lp))
+		deploy.AddInput(p2pkhIn(t, lpFund, 0, lp))
+		deploy.AddOutput(&transaction.TransactionOutput{Satoshis: poolSats, LockingScript: script.NewFromBytes(poolLock)})
+		deploy.AddOutput(&transaction.TransactionOutput{Satoshis: 1, LockingScript: colorLock(t, id, 50_000, p2pkhOf(t, taker))})
+		deploy.AddOutput(&transaction.TransactionOutput{Satoshis: 1, LockingScript: colorLock(t, id, 10_000_000-poolTokens-50_000, p2pkhOf(t, lp))})
+		deploy.AddOutput(&transaction.TransactionOutput{Satoshis: 1 + poolSats + 1_000_000 - poolSats - 2 - deployFee, LockingScript: p2pkhOf(t, lp)})
+		if err := deploy.Sign(); err != nil {
+			t.Fatal(err)
+		}
+		e.ammSubmit(deploy, topic, "[0,1,2]", "[0]")
+		judged := e.ammRecord(ammToken, "amm/judged/"+topic+"/"+hexID(deploy))
+		if judged["verdict"] != "applied" || fmt.Sprint(judged["outputsToAdmit"]) != "[0 1 2]" {
+			t.Fatalf("the deploy's judgement: %v", judged)
+		}
+		hop := e.ammRecord(ammToken, "amm/output/"+hexID(deploy)+".0")
+		if hop["type"] != "deploy" || hop["validatorIdentityKey"] != hex.EncodeToString(one.PubKey().Compressed()) || hop["keyId"] != hex.EncodeToString(nonce) {
+			t.Fatalf("the deploy's hop row: %v", hop)
+		}
 	})
 }
