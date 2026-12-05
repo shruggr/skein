@@ -79,7 +79,7 @@ func serve(t *testing.T, m *boot.Maker) (string, *http.Client) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: Handler(m)}
+	srv := &http.Server{Handler: Handler(m, nil)}
 	go srv.Serve(l)
 	t.Cleanup(func() { srv.Close() })
 	return sock, &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {

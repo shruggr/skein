@@ -78,7 +78,11 @@ func (s *Service) registrations(handle string) {
 		return
 	}
 	now := map[string]served{}
+	// H5: a stopped instance serves nothing (its names left; read again at its start).
 	for _, app := range in.Apps {
+		if s.h.Stopped(handle) {
+			break
+		}
 		for _, kind := range []string{topicRegistered, lookupRegistered} {
 			prefix := app + kind
 			rows, err := s.events(handle, map[string]any{"prefix": prefix, "latest": true})

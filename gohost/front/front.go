@@ -80,6 +80,11 @@ type Options struct {
 	// consulted by InstanceOf after a `/@<handle>` path and before the first-label rule; names are
 	// compared as HostKey gives them. Nil: none.
 	HostNames map[string]string
+	// Stopped (BUILD-host H5): whether the host has stopped the instance. A stopped instance is
+	// answered exactly as a handle that is no instance here (404 ERR_NO_INSTANCE, as the released host
+	// answered a disabled row: no target, its 404), by path, host name and ServeRecord alike, and no
+	// check is run. Nil: none is stopped.
+	Stopped func(handle string) bool
 }
 
 // Front: an http.Handler. Safe for concurrent use.
@@ -236,18 +241,27 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 	f.answer(ctx, r.Context(), w, h, base, rec.value())
 }
 
-// known: whether h is an instance here (its i<handle> record); if not, answered (404, or 500 when
-// the records cannot be read).
+// known: whether h is an instance here (its i<handle> record) and not stopped; if not, answered
+// (404, or 500 when the records cannot be read).
 func (f *Front) known(w http.ResponseWriter, h string) bool {
+	if f.o.Stopped != nil && f.o.Stopped(h) {
+		writeNoInstance(w, h)
+		return false
+	}
 	if _, ok, err := f.o.Store.Record(store.InstanceKey(h)); err != nil {
 		f.log.Error("front: reading an instance record", "handle", h, "error", err)
 		writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host could not read its instance records")
 		return false
 	} else if !ok {
-		writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "no instance "+h+" here")
+		writeNoInstance(w, h)
 		return false
 	}
 	return true
+}
+
+// writeNoInstance: the answer for a handle that is no instance here (or a stopped one).
+func writeNoInstance(w http.ResponseWriter, h string) {
+	writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "no instance "+h+" here")
 }
 
 // ServeRecord: one request record that did NOT come over HTTP (first: a host service's `signed`
@@ -353,6 +367,8 @@ func (f *Front) failed(w http.ResponseWriter, client context.Context, h, what st
 		writeError(w, http.StatusServiceUnavailable, "ERR_NOT_APPENDED", "nothing was recorded; send it again")
 	case errors.Is(err, pool.ErrClosed):
 		writeError(w, http.StatusServiceUnavailable, "ERR_STOPPING", "the host is stopping")
+	case errors.Is(err, pool.ErrStopped): // stopped after known(): as known() answers a stopped one
+		writeNoInstance(w, h)
 	case errors.Is(err, kernel.ErrDead):
 		f.log.Error("front: a kernel died", "handle", h, "during", what, "error", err)
 		writeError(w, http.StatusInternalServerError, "ERR_HOST", what+" failed in the kernel; it is not known whether anything was recorded")

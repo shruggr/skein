@@ -42,6 +42,8 @@ var (
 	ErrDone = errors.New("pool: the call is over")
 	// ErrNested: Asker.View while a nested view of the same request runs (depth is 1).
 	ErrNested = errors.New("pool: a nested call borrows no further kernel")
+	// ErrStopped: a call for an instance the host has STOPPED (Config.Stopped): nothing is run on it.
+	ErrStopped = errors.New("pool: the instance is stopped")
 	// ErrNotAppended: a COMMIT failed with nothing of it in the log (K2 ERR_NOT_APPENDED), again on
 	// a fresh writer; the READY may be sent again.
 	ErrNotAppended = errors.New("pool: the commit was not appended")
@@ -82,6 +84,11 @@ type Config struct {
 	Notices func(handle string, ns []Notice)
 	// Log: `say` lines (Debug), a view's notice and discards (Warn). Nil: slog.Default().
 	Log *slog.Logger
+	// Stopped: whether the host has stopped the instance handle (BUILD-host H5: the host's record, not
+	// the instance's). A top-level call for a stopped handle — View, Job, Recover, Rebuild, Boot — runs
+	// nothing and answers ErrStopped; calls already running finish. Called on every top-level call:
+	// it must be cheap and must not call the pool. Nil: none is stopped.
+	Stopped func(handle string) bool
 }
 
 // Stats: the pool's counters now.
@@ -352,6 +359,9 @@ func (p *Pool) openWriter(handle string) func(*call) error {
 // with: borrow, open, body, close, give back. A panic in body discards the kernel (it may be
 // mid-call) and is raised again after everything is released.
 func (p *Pool) with(ctx context.Context, handle string, nested, writer bool, open, body func(*call) error) (err error) {
+	if !nested && p.cfg.Stopped != nil && p.cfg.Stopped(handle) {
+		return ErrStopped
+	}
 	k, err := p.borrow()
 	if err != nil {
 		return err

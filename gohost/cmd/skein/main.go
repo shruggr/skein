@@ -4,6 +4,8 @@
 //	                                                                  serve (-node-image makes the chain node;
 //	                                                                  -headers follows a chaintracks service)
 //	skein create [-home DIR] <handle> <image>                         make an instance on the running host
+//	skein stop [-home DIR] <handle>                                   stop an instance on the running host
+//	skein start [-home DIR] <handle>                                  start a stopped instance again
 //	skein version                                                     what this binary is
 //
 // The run flags are gohost/hostflags (shared with every product binary). SKEIN_HOME names the home
@@ -43,6 +45,8 @@ const usage = `usage:
   skein run [-home DIR] [flags]           serve this home (skein run -h for the flags)
   skein create [-home DIR] <handle> <image>
                                           make an instance on the running host (its admin socket)
+  skein stop [-home DIR] <handle>         stop an instance: not served, not woken, off the network; kept
+  skein start [-home DIR] <handle>        start a stopped instance again
   skein version                           print what this binary is
 `
 
@@ -58,6 +62,8 @@ func cli(args []string, stdout, stderr io.Writer) int {
 		return run(args[1:], stderr)
 	case "create":
 		return create(args[1:], stdout, stderr)
+	case "stop", "start":
+		return state(args[0], args[1:], stdout, stderr)
 	case "version":
 		return version(stdout)
 	case "-h", "-help", "--help", "help":
@@ -208,19 +214,39 @@ func create(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "skein create: %v\n", err)
 		return 1
 	}
-	sock := filepath.Join(*home, host.SocketName)
+	return adminPost("create", *home, "/instances", map[string]string{"handle": handle, "image": abs}, http.StatusCreated, stdout, stderr)
+}
+
+// state: `skein stop|start [-home DIR] <handle>` over the admin socket (BUILD-host H5).
+func state(cmd string, args []string, stdout, stderr io.Writer) int {
+	fl := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	fl.SetOutput(stderr)
+	home := fl.String("home", defaultHome(), "the home of the running host (SKEIN_HOME)")
+	if err := fl.Parse(args); err != nil {
+		return 2
+	}
+	if fl.NArg() != 1 {
+		fmt.Fprintf(stderr, "usage: skein %s [-home DIR] <handle>\n", cmd)
+		return 2
+	}
+	return adminPost(cmd, *home, "/instances/"+cmd, map[string]string{"handle": fl.Arg(0)}, http.StatusOK, stdout, stderr)
+}
+
+// adminPost: one POST to the running host's admin socket; its answer printed; 0 when it is want.
+func adminPost(cmd, home, path string, body any, want int, stdout, stderr io.Writer) int {
+	sock := filepath.Join(home, host.SocketName)
 	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
 	}}}
-	body, _ := json.Marshal(map[string]string{"handle": handle, "image": abs})
-	resp, err := client.Post("http://skein/instances", "application/json", bytes.NewReader(body))
+	b, _ := json.Marshal(body)
+	resp, err := client.Post("http://skein"+path, "application/json", bytes.NewReader(b))
 	if err != nil {
 		var op *net.OpError
 		if errors.As(err, &op) && op.Op == "dial" {
-			fmt.Fprintf(stderr, "skein create: no host is running on %s (start it with `skein run`)\n", *home)
+			fmt.Fprintf(stderr, "skein %s: no host is running on %s (start it with `skein run`)\n", cmd, home)
 			return 1
 		}
-		fmt.Fprintf(stderr, "skein create: %v\n", err)
+		fmt.Fprintf(stderr, "skein %s: %v\n", cmd, err)
 		return 1
 	}
 	defer resp.Body.Close()
@@ -229,7 +255,7 @@ func create(args []string, stdout, stderr io.Writer) int {
 	if len(out) > 0 && out[len(out)-1] != '\n' {
 		fmt.Fprintln(stdout)
 	}
-	if resp.StatusCode != http.StatusCreated {
+	if resp.StatusCode != want {
 		return 1
 	}
 	return 0

@@ -138,6 +138,30 @@ func TestBinary(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(string(body), "tm_demo") {
 		t.Fatalf("%d %s", resp.StatusCode, body)
 	}
+	// H5: `skein stop` and `skein start` over the admin socket; an unknown handle is an error.
+	status := func() int {
+		resp, err := http.Get("http://" + p.addr + "/@ov/overlay/listTopicManagers")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if out, err := exec.Command(bin, "stop", "-home", home, "ov").CombinedOutput(); err != nil || !strings.Contains(string(out), `"stopped":true`) {
+		t.Fatalf("stop: %v %s", err, out)
+	}
+	if st := status(); st != 404 {
+		t.Fatalf("a stopped instance answered %d", st)
+	}
+	if out, err := exec.Command(bin, "stop", "-home", home, "nobody").CombinedOutput(); err == nil || !strings.Contains(string(out), "no such instance") {
+		t.Fatalf("stop of an unknown handle: %v %s", err, out)
+	}
+	if out, err := exec.Command(bin, "start", "-home", home, "ov").CombinedOutput(); err != nil || !strings.Contains(string(out), `"stopped":false`) {
+		t.Fatalf("start: %v %s", err, out)
+	}
+	if st := status(); st != 200 {
+		t.Fatalf("a started instance answered %d", st)
+	}
 	p.cmd.Process.Signal(syscall.SIGTERM)
 	if code := p.wait(t); code != 0 {
 		t.Fatalf("exit %d\n%s", code, p.log)

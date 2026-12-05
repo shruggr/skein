@@ -133,8 +133,10 @@ type Config struct {
 	// call (each Notice's V is its own copy and may be kept). Use it as a wake-up only and read the
 	// instance's event index (`events`) from your own marker; on a `failed` notice for a handle, read
 	// again every name you follow on that handle (the kernel may have dropped emits of saves that did
-	// commit, pool.Notice). Notices raised by the start's Recover reach it before Start returns. Nil:
-	// none.
+	// commit, pool.Notice). Notices raised by the start's Recover reach it before Start returns. The
+	// host raises two of its own on the same sink, V nil, on the caller's goroutine of StopInstance and
+	// StartInstance (BUILD-host H5): NoticeStopped after an instance is stopped, NoticeStarted after
+	// it is started again. Nil: none.
 	Notices func(handle string, ns []pool.Notice)
 
 	// HostNames (H2): exact host names that name an instance ("id.1sat.app" → "accounts"), the
@@ -172,6 +174,15 @@ type Host struct {
 	nodeLess bool // started with no chain node: svc and dl are nil
 
 	status *ec.PrivateKey // the host's status service key (keys.ProviderKey(master, StatusKeyID))
+
+	// H5: the stopped instances (stopped.go). stopMu guards stopped (read on every pool call);
+	// stateOp makes stops and starts one at a time; unrecovered: stopped at this start, Recover not
+	// run yet (guarded by stateOp after the start).
+	stopMu      sync.RWMutex
+	stopped     map[string]bool
+	stateOp     sync.Mutex
+	unrecovered map[string]bool
+	sink        func(handle string, ns []pool.Notice) // the pool's one sink (stopped.go raises host notices on it)
 
 	network string // the home's (homeNetwork)
 }
@@ -237,6 +248,10 @@ func (h *Host) start(ctx context.Context) error {
 		return fmt.Errorf("host: could not open %s (is another host running on this home?): %w", filepath.Join(c.Home, StoreDir), err)
 	}
 	h.st = st
+	// 2b. The stopped instances (H5), before anything runs on them.
+	if err := h.loadStopped(); err != nil {
+		return fmt.Errorf("host: reading the stopped instances: %w", err)
+	}
 	// 3. The keys: the shared key (1a), else the home's master key. The service keys derive from
 	// either the same way.
 	root := one
@@ -275,7 +290,7 @@ func (h *Host) start(ctx context.Context) error {
 	}
 	// 5, 6. The pool, the chain service, delivery, the maker, the front, through one sink. With no
 	// node: no chain service, no delivery; the pool answers no chain and the sink is the front's.
-	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.Answer, Log: h.log}
+	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.Answer, Log: h.log, Stopped: h.Stopped}
 	hook := c.Notices // H1: a product's, after the stock consumers
 	if h.nodeLess {
 		pc.Notices = func(handle string, ns []pool.Notice) {
@@ -296,20 +311,21 @@ func (h *Host) start(ctx context.Context) error {
 			}
 		}
 	}
+	h.sink = pc.Notices
 	if h.p, err = pool.New(pc); err != nil {
 		return err
 	}
 	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
 	fo := front.Options{Pool: h.p, Store: st, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
-		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames}
+		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped}
 	if !h.nodeLess {
 		if h.svc, err = chain.New(h.p, chain.Config{Node: c.Node, Network: h.network, Broadcaster: c.Broadcaster, Log: h.log}); err != nil {
 			return err
 		}
-		if h.dl, err = deliver.New(deliver.Config{Pool: h.p, Store: st, Node: c.Node, Log: h.log}); err != nil {
+		if h.dl, err = deliver.New(deliver.Config{Pool: h.p, Store: st, Node: c.Node, Log: h.log, Stopped: h.Stopped}); err != nil {
 			return err
 		}
-		if h.wt, err = chain.NewWatches(h.svc, chain.WatchesConfig{Instances: h.watchInstances, Log: h.log}); err != nil {
+		if h.wt, err = chain.NewWatches(h.svc, chain.WatchesConfig{Instances: h.watchInstances, Stopped: h.Stopped, Log: h.log}); err != nil {
 			return err
 		}
 		fo.Chain, fo.Deliver = h.svc, h.dl
@@ -371,7 +387,7 @@ func (h *Host) start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("host: %w", err)
 	}
-	var ah http.Handler = admin.Handler(h.m)
+	var ah http.Handler = admin.Handler(h.m, h)
 	if h.nodeLess {
 		ah = h.nodeLater(ah)
 	}
@@ -429,9 +445,14 @@ func (h *Host) recoverAll(ctx context.Context, handles []string) error {
 		}()
 	}
 	for _, hd := range handles {
-		if hd != h.c.Node {
-			work <- hd
+		if hd == h.c.Node {
+			continue
 		}
+		if h.Stopped(hd) { // H5: nothing runs on it; its start recovers it
+			h.unrecovered[hd] = true
+			continue
+		}
+		work <- hd
 	}
 	close(work)
 	wg.Wait()

@@ -52,6 +52,10 @@ type WatchesConfig struct {
 	// Instances: the install's instances (the host's instance records); one whose record cannot be read
 	// is left out by the function (its watches are read once it can be).
 	Instances func() ([]WatchInstance, error)
+	// Stopped (BUILD-host H5): whether the host has stopped an instance. Its watches are skipped (a
+	// kept one dropped: the fact stays in the instance and ReadWhole at its start reads it again). Nil:
+	// none is stopped.
+	Stopped func(handle string) bool
 	// Log: nil → slog.Default().
 	Log *slog.Logger
 }
@@ -88,6 +92,7 @@ func ParseWatching(name string) (watched, callback string, ok bool) {
 type Watches struct {
 	s         *Service
 	instances func() ([]WatchInstance, error)
+	stopped   func(handle string) bool
 	log       *slog.Logger
 
 	ctx    context.Context
@@ -117,7 +122,7 @@ func NewWatches(s *Service, c WatchesConfig) (*Watches, error) {
 		log = slog.Default()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Watches{s: s, instances: c.Instances, log: log, ctx: ctx, cancel: cancel, wakeCh: make(chan struct{}, 1),
+	return &Watches{s: s, instances: c.Instances, stopped: c.Stopped, log: log, ctx: ctx, cancel: cancel, wakeCh: make(chan struct{}, 1),
 		pending: map[Watch]struct{}{}, full: map[string]bool{}}, nil
 }
 
@@ -163,6 +168,24 @@ func wakeUp(ch chan struct{}) {
 	default:
 	}
 }
+
+// ReadWhole (BUILD-host H5): every `<app>/watching/` fact of handle read again (by the loop) and each
+// one the node has no watcher fact for sent — the host's start of a stopped instance.
+func (w *Watches) ReadWhole(handle string) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	w.full[handle] = true
+	started := w.started
+	w.mu.Unlock()
+	if started {
+		wakeUp(w.wakeCh)
+	}
+}
+
+func (w *Watches) isStopped(handle string) bool { return w.stopped != nil && w.stopped(handle) }
 
 // Start: once, after delivery's Resume: every instance's watch facts read (by the loop) and each one
 // the node has no watcher fact for sent; then the loop goes on with the notices.
@@ -269,6 +292,9 @@ func (w *Watches) pass() bool {
 		if w.ctx.Err() != nil {
 			return true
 		}
+		if w.isStopped(x.Handle) {
+			continue // dropped: ReadWhole at its start reads the fact again
+		}
 		if err := w.register(x); err != nil {
 			if w.ctx.Err() == nil {
 				w.log.Warn("chain: a watch not sent to the node; again later", "watcher", x.Handle, "name", x.Watched, "callback", x.Callback, "error", err)
@@ -291,7 +317,7 @@ func (w *Watches) readWhole(all bool, handles map[string]bool) error {
 	}
 	var first error
 	for _, in := range ins {
-		if in.Handle == w.s.node || in.OwnChain || (!all && !handles[in.Handle]) {
+		if in.Handle == w.s.node || in.OwnChain || (!all && !handles[in.Handle]) || w.isStopped(in.Handle) {
 			continue
 		}
 		for _, app := range in.Apps {

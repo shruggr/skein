@@ -1,11 +1,16 @@
 // Package admin is the host's own administration surface (step1-plan.md WP-H5): net/http on a unix
 // socket, $SKEIN_HOME/host.sock, mode 0600. Whoever can open that file may call it; its file
-// permission is the only authorisation (no token, no peer-credential check). Two requests: create an
-// instance, list instances. These are host operations, never kernel requests.
+// permission is the only authorisation (no token, no peer-credential check). Four requests: create an
+// instance, list instances, stop and start one (BUILD-host H5). These are host operations, never kernel
+// requests.
 //
-//	POST /instances  {"handle": "<text>", "image": "<absolute folder>"}
-//	                 → 201 {"handle", "entry", "genesis", "tree", "apps", "own_chain"}
-//	GET  /instances  → 200 {"instances": [<the same shape>, …]}  (handle byte order)
+//	POST /instances        {"handle": "<text>", "image": "<absolute folder>"}
+//	                       → 201 {"handle", "entry", "genesis", "tree", "apps", "own_chain", "stopped"}
+//	GET  /instances        → 200 {"instances": [<the same shape>, …]}  (handle byte order)
+//	POST /instances/stop   {"handle": "<text>"} → 200 {"handle", "stopped": true}
+//	POST /instances/start  {"handle": "<text>"} → 200 {"handle", "stopped": false}
+//
+// Stop and start: 404 {"error"} no such instance; 422 {"error"} the chain node (never stopped).
 //
 // Errors are JSON: 400 {"error"} a malformed request; 409 {"error"} the instance exists or is being
 // created; 422 {"refused"} the kernel's refusal, its text exactly as given; 422 {"error"} a folder
@@ -70,10 +75,24 @@ type Instance struct {
 	Tree     string   `json:"tree"`
 	Apps     []string `json:"apps"`
 	OwnChain bool     `json:"own_chain"`
+	Stopped  bool     `json:"stopped"`
 }
 
-func shape(in boot.Instance) Instance {
-	return Instance{Handle: in.Handle, Entry: in.Entry.String(), Genesis: in.Genesis.String(), Tree: in.Tree.String(), Apps: in.Apps, OwnChain: in.OwnChain}
+func shape(in boot.Instance, stopped bool) Instance {
+	return Instance{Handle: in.Handle, Entry: in.Entry.String(), Genesis: in.Genesis.String(), Tree: in.Tree.String(), Apps: in.Apps, OwnChain: in.OwnChain, Stopped: stopped}
+}
+
+// States: the host's stop and start of an instance (host.Host). Nil: the stop and start requests are
+// answered 404.
+type States interface {
+	Stopped(handle string) bool
+	StopInstance(ctx context.Context, handle string) error
+	StartInstance(ctx context.Context, handle string) error
+}
+
+// HandleRequest: the body of POST /instances/stop and /instances/start.
+type HandleRequest struct {
+	Handle *string `json:"handle"`
 }
 
 // CreateRequest: the body of POST /instances.
@@ -82,8 +101,9 @@ type CreateRequest struct {
 	Image  *string `json:"image"`
 }
 
-// Handler: the admin requests over m.
-func Handler(m *boot.Maker) http.Handler {
+// Handler: the admin requests over m and the host's states st.
+func Handler(m *boot.Maker, st States) http.Handler {
+	stopped := func(h string) bool { return st != nil && st.Stopped(h) }
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /instances", func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
@@ -113,7 +133,7 @@ func Handler(m *boot.Maker) http.Handler {
 			reply(w, status, body)
 			return
 		}
-		reply(w, http.StatusCreated, shape(in))
+		reply(w, http.StatusCreated, shape(in, stopped(in.Handle)))
 	})
 	mux.HandleFunc("GET /instances", func(w http.ResponseWriter, r *http.Request) {
 		l, err := m.List()
@@ -123,10 +143,46 @@ func Handler(m *boot.Maker) http.Handler {
 		}
 		out := make([]Instance, 0, len(l))
 		for _, in := range l {
-			out = append(out, shape(in))
+			out = append(out, shape(in, stopped(in.Handle)))
 		}
 		reply(w, http.StatusOK, map[string]any{"instances": out})
 	})
+	if st != nil {
+		state := func(stop bool) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
+				if err != nil {
+					reply(w, http.StatusBadRequest, map[string]any{"error": "the body: " + err.Error()})
+					return
+				}
+				var req HandleRequest
+				d := json.NewDecoder(bytes.NewReader(body))
+				d.DisallowUnknownFields()
+				if err := d.Decode(&req); err != nil || d.More() || req.Handle == nil {
+					reply(w, http.StatusBadRequest, map[string]any{"error": "the body is not {\"handle\"}"})
+					return
+				}
+				ctx := context.WithoutCancel(r.Context())
+				if stop {
+					err = st.StopInstance(ctx, *req.Handle)
+				} else {
+					err = st.StartInstance(ctx, *req.Handle)
+				}
+				switch {
+				case err == nil:
+					reply(w, http.StatusOK, map[string]any{"handle": *req.Handle, "stopped": stop})
+				case errors.Is(err, boot.ErrNoInstance):
+					reply(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+				case errors.Is(err, boot.ErrNodeState):
+					reply(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error()})
+				default:
+					reply(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				}
+			}
+		}
+		mux.HandleFunc("POST /instances/stop", state(true))
+		mux.HandleFunc("POST /instances/start", state(false))
+	}
 	return mux
 }
 

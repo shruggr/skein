@@ -51,6 +51,10 @@ type Config struct {
 	Node  string       // the node's handle: only its emits and its `failed` notices concern delivery
 	Page  int          // rows per `events` read; 0 → DefaultPage
 	Log   *slog.Logger // nil → slog.Default()
+	// Stopped (BUILD-host H5): whether the host has stopped an instance. A stopped watcher is HELD:
+	// nothing is offered to it and nothing is dropped — its events stay in the node's index after its
+	// marker, and Started resumes it from there, in the node's order. Nil: none is stopped.
+	Stopped func(handle string) bool
 }
 
 // Deliverer: see the package comment. Safe for concurrent use.
@@ -215,6 +219,9 @@ func (d *Deliverer) pass(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if d.stopped(h) {
+			continue // held; Started wakes it
+		}
 		names, err := d.callbacks(ctx, h)
 		if err != nil {
 			d.log.Warn("deliver: an instance's callbacks not read", "handle", h, "error", err)
@@ -228,6 +235,32 @@ func (d *Deliverer) pass(ctx context.Context) error {
 		}
 	}
 	return first
+}
+
+// stopped: whether the host has stopped h.
+func (d *Deliverer) stopped(h string) bool { return d.cfg.Stopped != nil && d.cfg.Stopped(h) }
+
+// Started (BUILD-host H5): the host started h again — every chain callback of h woken, each loop
+// reading from h's own marker, so the events the node recorded for it while it was stopped are offered
+// now, in the node's order. Its error: h's callbacks could not be read.
+func (d *Deliverer) Started(ctx context.Context, h string) error {
+	d.mu.Lock()
+	started, closed := d.started, d.closed
+	d.mu.Unlock()
+	if closed {
+		return ErrClosed
+	}
+	if !started {
+		return ErrNotStarted
+	}
+	names, err := d.callbacks(ctx, h)
+	if err != nil {
+		return err
+	}
+	for _, n := range names {
+		d.wake(chain.WatchAddress(h, n), h, n)
+	}
+	return nil
 }
 
 // callbacks: the names of h's event rows that take the chain service.

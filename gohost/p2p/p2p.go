@@ -27,6 +27,9 @@
 //     history by the overlay's `locator` and `admitted` frames, the unmined tail by its `tail` frame,
 //     each transaction we lack fetched with `tx` and handed in at `/<app>/sync`. It is how a host that
 //     joined late, was offline, or missed an announcement catches up.
+//   - A STOPPED instance (the host's H5 notices `stopped` and `started`) serves nothing: its topics
+//     and lookups are left (no join, no beat, no admission announced, no fetch or sync answered or
+//     asked for them); its start reads its registrations again.
 //   - A peer's fetch is answered by the node: X-Topics names the topic, the instance on this node that
 //     serves it answers the frame through its read row `/<app>/syncFrame` (a read of its state).
 //
@@ -170,8 +173,10 @@ func (s *Service) Notices(handle string, ns []pool.Notice) {
 	var w wakeUp
 	for _, n := range ns {
 		switch n.Op {
-		case "failed":
+		case "failed", host.NoticeStarted:
 			w.regs, w.admits = true, true
+		case host.NoticeStopped: // H5: off the network
+			w.regs = true
 		case "emit":
 			e, err := chain.DecodeEmit(n.V)
 			if err != nil {

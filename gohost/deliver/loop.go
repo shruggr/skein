@@ -42,6 +42,9 @@ type row struct {
 	record map[string]any // the event record as the kernel stored it (encodes to the same bytes)
 }
 
+// heldReason: a waiter's Stopped answer while the host has stopped the watcher's instance (H5).
+const heldReason = "the instance is stopped"
+
 // stop: an answer that parks the watcher until the host starts again.
 type stop struct{ why string }
 
@@ -81,6 +84,9 @@ func (d *Deliverer) wake(addr, handle, name string) {
 	defer d.mu.Unlock()
 	if !d.started || d.closed {
 		return
+	}
+	if d.stopped(handle) {
+		return // held: Started wakes it
 	}
 	w := d.watcherLocked(addr, handle, name)
 	if w.parked != "" {
@@ -124,6 +130,15 @@ func (d *Deliverer) run(w *watcher) {
 		w.answerAll(answer{res: Result{Outcome: Stopped, Reason: why}})
 		return
 	}
+	if errors.Is(err, pool.ErrStopped) {
+		// Held (H5): the instance is stopped; nothing offered, nothing dropped. Started reads on from
+		// its marker.
+		w.answerAll(answer{res: Result{Outcome: Stopped, Reason: heldReason}})
+		if w.parked == "" {
+			delete(d.ws, w.addr)
+		}
+		return
+	}
 	// Closing.
 	w.answerAll(answer{err: ErrClosed})
 	delete(d.ws, w.addr)
@@ -133,6 +148,9 @@ func (d *Deliverer) run(w *watcher) {
 // offered in order; end on a page shorter than Page when nothing woke the watcher since the page
 // was asked for. nil: ended (the watcher left the map, or stays for waiters); else a stop or the end.
 func (d *Deliverer) loop(w *watcher) error {
+	if d.stopped(w.handle) {
+		return pool.ErrStopped
+	}
 	if err := d.retry(w, "the instance record", func() error {
 		_, ok, err := d.cfg.Store.Record(store.InstanceKey(w.handle))
 		if err != nil {
@@ -254,7 +272,7 @@ func (d *Deliverer) retry(w *watcher, what string, f func() error) error {
 		if err == nil {
 			return nil
 		}
-		if _, ok := isStop(err); ok || d.closing(err) {
+		if _, ok := isStop(err); ok || d.closing(err) || errors.Is(err, pool.ErrStopped) {
 			return err
 		}
 		d.cost.retries.Add(1)

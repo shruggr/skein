@@ -42,6 +42,11 @@ const DefaultNode = "chain"
 var (
 	// ErrExists: the handle already names an instance (it has an i<handle> record).
 	ErrExists = errors.New("boot: the instance exists")
+	// ErrNoInstance: the handle names no instance here (it has no i<handle> record): the host's stop
+	// and start of an instance (BUILD-host H5) answer it.
+	ErrNoInstance = errors.New("boot: no such instance")
+	// ErrNodeState: the chain node is never stopped (BUILD-host H5).
+	ErrNodeState = errors.New("boot: the chain node is not stopped or started")
 	// ErrCreating: another Create of the same handle is running in this process.
 	ErrCreating = errors.New("boot: the instance is being created")
 	// ErrNodeWithoutChain: the node's handle was given an image that installs no app chain (the
