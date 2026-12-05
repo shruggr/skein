@@ -1,6 +1,6 @@
 // Package hostflags: the `run` flags every binary built on the host shares (the stock `skein` and
 // each product binary: skein-opns, later Open Exchange's), defined once so they read the same
-// everywhere — the home, listening, the node, the domain, host names, the network, the header
+// everywhere — the home, the shared key, listening, the node, the domain, host names, the network, the header
 // source, the broadcaster, the pool, the store, request and session bounds, the log level — and what
 // they make: a host.Config, a logger, the header follower, the broadcast service.
 //
@@ -39,6 +39,7 @@ import (
 // Run: the parsed flags.
 type Run struct {
 	Home      string
+	KeyFile   string // -key-file: the shared-key host mode's key (SKEIN_KEY_FILE); none: the home's master key
 	Listen    string
 	Node      string
 	NodeImage string
@@ -87,6 +88,7 @@ func DefaultHome(dir string) string {
 func Register(fs *flag.FlagSet, home string) *Run {
 	r := &Run{HostNames: HostNames{}}
 	fs.StringVar(&r.Home, "home", home, "the home: store/, master.key, network, host.sock (SKEIN_HOME)")
+	fs.StringVar(&r.KeyFile, "key-file", os.Getenv("SKEIN_KEY_FILE"), "the shared-key host mode: every instance's key is the key in this file (64 hex digits; read, never made; refused on a home holding master.key) (SKEIN_KEY_FILE); none: a key per instance, derived from the home's master.key")
 	fs.StringVar(&r.Listen, "listen", "127.0.0.1:8080", "the HTTP address")
 	fs.StringVar(&r.Node, "node", boot.DefaultNode, "the chain node's handle")
 	fs.StringVar(&r.NodeImage, "node-image", "", "on a home with no node: the image it is made from (etc/apps.json installs the chain app); none: the host runs no chain node")
@@ -149,7 +151,7 @@ func (r *Run) Logger(w io.Writer) (*slog.Logger, error) {
 // Config: the host.Config the flags give (Listen as given: a product serving its own listener sets
 // it to "" itself).
 func (r *Run) Config(log *slog.Logger) host.Config {
-	return host.Config{Home: r.Home, Listen: r.Listen, Node: r.Node, NodeImage: r.NodeImage, Domain: r.Domain, Network: r.Network,
+	return host.Config{Home: r.Home, KeyFile: r.KeyFile, Listen: r.Listen, Node: r.Node, NodeImage: r.NodeImage, Domain: r.Domain, Network: r.Network,
 		Kernels: r.Kernels, KernelMemory: r.KernelMemory, Cache: r.Cache, MaxBody: r.MaxBody,
 		AnswerWait: r.AnswerWait, RequestTimeout: r.RequestTimeout, Log: log,
 		MaxSessions: r.MaxSessions, MaxSessionsPerInstance: r.MaxPerInstance, SessionIdle: r.SessionIdle,

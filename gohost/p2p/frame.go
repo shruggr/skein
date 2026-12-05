@@ -39,12 +39,12 @@ func beatPreimage(channel string, body []byte, at int64, sender []byte) ([]byte,
 
 // BeatFrame: a beat's frame for channel (`<name>-live`) as a node publishes it, signed by w (the
 // instance's wallet), at the time at (ms).
-func BeatFrame(ctx context.Context, w *wallet.CompletedProtoWallet, channel string, body []byte, at int64) ([]byte, error) {
+func BeatFrame(ctx context.Context, w wallet.Interface, channel string, body []byte, at int64) ([]byte, error) {
 	return signBeat(ctx, w, channel, body, at)
 }
 
 // signBeat: the frame for channel, signed by the instance's wallet.
-func signBeat(ctx context.Context, w *wallet.CompletedProtoWallet, channel string, body []byte, at int64) ([]byte, error) {
+func signBeat(ctx context.Context, w wallet.Interface, channel string, body []byte, at int64) ([]byte, error) {
 	id, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
 	if err != nil {
 		return nil, err

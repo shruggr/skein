@@ -317,7 +317,7 @@ func TestReadKeyFile(t *testing.T) {
 
 // N2: an instance's peer key is the key its own wallet answers for getPublicKey([2, "skein
 // instance"], "libp2p:<handle>", self) — what skein-amm's amm-p2p computes its peer ID from — and
-// differs per instance; a one-key host's shared peer key is not built. The status key is the master's
+// differs per instance. The status key is the master's
 // child [2, "skein provider"] "status", self.
 func TestPeerAndProviderKeys(t *testing.T) {
 	master, _ := ec.NewPrivateKey()
@@ -344,9 +344,6 @@ func TestPeerAndProviderKeys(t *testing.T) {
 	if bytes.Equal(a.Serialize(), b.Serialize()) {
 		t.Fatal("two instances, one peer key")
 	}
-	if _, err := OneKey(master).PeerKey("ov"); !errors.Is(err, ErrPeerKeyOneKey) {
-		t.Fatalf("one-key: %v", err)
-	}
 	st, err := ProviderKey(master, "status")
 	if err != nil {
 		t.Fatal(err)
@@ -354,5 +351,80 @@ func TestPeerAndProviderKeys(t *testing.T) {
 	want, _ := wallet.NewKeyDeriver(master).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein provider"}, "status", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
 	if !bytes.Equal(st.Serialize(), want.Serialize()) {
 		t.Fatal("the status key")
+	}
+}
+
+// H1: the shared-key mode's peer key is the key's child [2, "skein instance"] `libp2p`, self, for every
+// handle (signer.ts peerKey); the one wallet — go-sdk's over the key, as Wallet gives it and as the
+// kernel's `wallet` request reaches it — answers getPublicKey([2, "skein instance"], "libp2p:<handle>",
+// self) with it, whatever the handle; every other getPublicKey is go-sdk's (the identity is the key;
+// another key ID, protocol or counterparty derives as usual).
+func TestOneKeyPeerKey(t *testing.T) {
+	one, _ := ec.NewPrivateKey()
+	k := OneKey(one)
+	if !k.Shared() || Master(one, 0).Shared() {
+		t.Fatal("Shared")
+	}
+	ctx := context.Background()
+	want, _ := wallet.NewKeyDeriver(one).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein instance"}, "libp2p", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
+	peerArgs := func(h string, cp wallet.Counterparty) wallet.GetPublicKeyArgs {
+		return wallet.GetPublicKeyArgs{EncryptionArgs: wallet.EncryptionArgs{
+			ProtocolID: wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "skein instance"},
+			KeyID:      "libp2p:" + h, Counterparty: cp}}
+	}
+	self := wallet.Counterparty{Type: wallet.CounterpartyTypeSelf}
+	for _, h := range []string{"ov", "tm"} {
+		pk, err := k.PeerKey(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(pk.Serialize(), want.Serialize()) {
+			t.Fatalf("%s: the peer key is not the key's child `libp2p`", h)
+		}
+		w, _ := k.Wallet(h)
+		for _, cp := range []wallet.Counterparty{self, {}} {
+			r, err := w.GetPublicKey(ctx, peerArgs(h, cp), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(r.PublicKey.Compressed(), want.PubKey().Compressed()) {
+				t.Fatalf("%s: the wallet's peer lookup", h)
+			}
+		}
+		r, err := client(k, h).GetPublicKey(ctx, peerArgs(h, self), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(r.PublicKey.Compressed(), want.PubKey().Compressed()) {
+			t.Fatalf("%s: the kernel's wallet request's peer lookup", h)
+		}
+		if id := identity(t, k, h); !bytes.Equal(id, one.PubKey().Compressed()) {
+			t.Fatalf("%s: the identity is not the one key", h)
+		}
+	}
+	// not a peer lookup: go-sdk's derivation (another counterparty; another key ID)
+	w, _ := k.Wallet("ov")
+	anyone := peerArgs("ov", wallet.Counterparty{Type: wallet.CounterpartyTypeAnyone})
+	r, err := w.GetPublicKey(ctx, anyone, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(r.PublicKey.Compressed(), want.PubKey().Compressed()) {
+		t.Fatal("a lookup for counterparty anyone was answered with the peer key")
+	}
+	other := peerArgs("ov", self)
+	other.KeyID = "libp2q:ov"
+	r, err = w.GetPublicKey(ctx, other, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _ := wallet.NewKeyDeriver(one).DerivePublicKey(other.ProtocolID, other.KeyID, self, true)
+	if !bytes.Equal(r.PublicKey.Compressed(), d.Compressed()) {
+		t.Fatal("another key ID: not go-sdk's derivation")
+	}
+	// the master mode's peer keys are not the shared one
+	m, _ := Master(one, 0).PeerKey("ov")
+	if bytes.Equal(m.Serialize(), want.Serialize()) {
+		t.Fatal("master mode: the shared peer key")
 	}
 }
