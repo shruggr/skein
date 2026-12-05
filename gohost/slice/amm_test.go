@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -267,6 +268,19 @@ func (e *env) ammSubmit(tx *transaction.Transaction, topic, admit, retain string
 	sameJSON(e.t, r.body, colorSteak(topic, admit, retain))
 }
 
+// poolRead: GET the pool instance's /amm/validator/pool: 200, dag-cbor {pool, terms?}.
+func (e *env) poolRead() map[string]any {
+	e.t.Helper()
+	r := e.get("/@" + ammPool + "/amm/validator/pool")
+	m, err := dagcbor.Map(r.body)
+	if r.status != 200 || err != nil {
+		e.t.Fatalf("GET /amm/validator/pool: %s (%v)", r, err)
+	}
+	return m
+}
+
+func asBytes(v any) []byte { b, _ := v.([]byte); return b }
+
 // TestAMM: the AMM's two apps end to end on one shared-key host (BUILD-amm-e2e.md, steps 1-11).
 func TestAMM(t *testing.T) {
 	tx := buildAmmtx(t)
@@ -278,6 +292,7 @@ func TestAMM(t *testing.T) {
 		e := prepare(t, b, opts{app: func(testing.TB) string { return tokenApp }})
 		imgs := t.TempDir()
 		tokenImage := ammImage(t, filepath.Join(imgs, "token"), signer, tokenApp)
+		poolImage := ammImage(t, filepath.Join(imgs, "pool"), signer, ammDist(t, "pool"))
 		e.cfg.KeyFile = file
 		a := arctest.New(t)
 		svc := e.broadcaster(a, bcOpts{})
@@ -378,5 +393,46 @@ func TestAMM(t *testing.T) {
 		if hop["type"] != "deploy" || hop["validatorIdentityKey"] != hex.EncodeToString(one.PubKey().Compressed()) || hop["keyId"] != hex.EncodeToString(nonce) {
 			t.Fatalf("the deploy's hop row: %v", hop)
 		}
+
+		// 4. The pool instance: made from the pool image wired to read the token instance's facts, claimed,
+		// root's terms on it; the deploy's BEEF to /amm/pool/deploy. The node's word on the deploy makes
+		// it the pool: the facts deploy, current and the watch on the pool output; a second deploy is
+		// refused; /amm/validator/pool answers the live pool and the terms.
+		if _, err := e.h.CreateReading(ctx, ammPool, poolImage, ammToken); err != nil {
+			t.Fatalf("the pool instance (the signer and the pool app): %v", err)
+		}
+		if f, ok, err := e.h.FactsOf(ammPool); err != nil || !ok || f != ammToken {
+			t.Fatalf("the pool instance's facts wiring: %q %v %v", f, ok, err)
+		}
+		if err := apptest.SetUp(ctx, e.root, e.identity(ammPool), serveTo(e.h, ammPool), nil); err != nil {
+			t.Fatal(err)
+		}
+		if r := e.signedTo(ammPool, "/amm/validator", map[string]any{"fn": "terms", "args": ammTerms}); r.status != 200 {
+			t.Fatalf("the pool's /amm/validator terms: %s", r)
+		}
+		sameTerms(t, "the pool's amm/terms", e.ammRecord(ammPool, "amm/terms"))
+		deployOp := hexID(deploy) + "_0"
+		if r := e.post("/@pool/amm/pool/deploy", e.beef(deploy)); r.status != 200 {
+			t.Fatalf("POST /amm/pool/deploy: %s", r)
+		}
+		eventually(t, time.Minute, "the pool's current output", func() bool {
+			r := e.fact(ammPool, "amm/pool/current")
+			return r != nil && r.record["outpoint"] == deployOp
+		})
+		if r := e.ammRecord(ammPool, "amm/pool/deploy"); r["outpoint"] != deployOp {
+			t.Fatalf("amm/pool/deploy: %v", r)
+		}
+		e.ammRecord(ammPool, "amm/watching/output/"+hexID(deploy)+".0/chain")
+		e.ammRecord(ammPool, "amm/pool/tx/"+hexID(deploy))
+		if r := e.post("/@pool/amm/pool/deploy", e.beef(deploy)); r.status != 409 || !has(r.body, "ERR_HAS_POOL") {
+			t.Fatalf("a second deploy: %s", r)
+		}
+		live := e.poolRead()
+		lp0, _ := live["pool"].(map[string]any)
+		if lp0["outpoint"] != deployOp || colorNum(lp0["bsvReserve"]) != poolSats || colorNum(lp0["tokenReserve"]) != poolTokens ||
+			!bytes.Equal(asBytes(lp0["validatorPubKey"]), vpk) || !bytes.Equal(asBytes(lp0["validatorIdentity"]), one.PubKey().Compressed()) {
+			t.Fatalf("/amm/validator/pool: %v", live)
+		}
+		sameTerms(t, "/amm/validator/pool's terms", live["terms"])
 	})
 }
