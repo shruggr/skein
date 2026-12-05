@@ -232,7 +232,7 @@ func (w *Watches) loop() {
 			continue
 		}
 		// Something was not sent (a Go failure): again after a pause, holding nothing.
-		if err := pause(w.ctx, failures); err != nil {
+		if err := Pause(w.ctx, failures); err != nil {
 			return
 		}
 		failures++
@@ -240,8 +240,9 @@ func (w *Watches) loop() {
 	}
 }
 
-// pause n: the back-off before retry n (0-based): 100 ms doubling to 10 s.
-func pause(ctx context.Context, n int) error {
+// Pause n: the back-off before retry n (0-based): 100 ms doubling to 10 s (the host's Submits uses it
+// too). ctx done: its error.
+func Pause(ctx context.Context, n int) error {
 	d := 100 * time.Millisecond
 	for i := 0; i < n && d < 10*time.Second; i++ {
 		d *= 2

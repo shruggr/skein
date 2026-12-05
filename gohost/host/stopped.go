@@ -132,6 +132,9 @@ func (h *Host) StartInstance(ctx context.Context, handle string) error {
 	if h.wt != nil {
 		h.wt.ReadWhole(handle)
 	}
+	if h.sb != nil {
+		h.sb.ReadWhole(handle)
+	}
 	h.sink(handle, []pool.Notice{{Op: NoticeStarted}})
 	h.log.Info("host: an instance started", "handle", handle)
 	return nil

@@ -162,6 +162,7 @@ type Host struct {
 	svc  *chain.Service
 	dl   *deliver.Deliverer
 	wt   *chain.Watches // plan-facts-index step 5: apps' watch facts registered with the node
+	sb   *Submits       // BUILD-pool-services S2: apps' submit facts submitted to their own rows
 	m    *boot.Maker
 	fr   *front.Front
 	adm  *http.Server
@@ -310,6 +311,7 @@ func (h *Host) start(ctx context.Context) error {
 			h.svc.Notices(handle, ns) // node only: broadcasts; the running registration's events
 			h.dl.Notices(handle, ns)  // node only: wake-ups; `failed` → a pass
 			h.wt.Notices(handle, ns)  // not the node: an app's watch fact → registered with the node
+			h.sb.Notices(handle, ns)  // not the node: an app's submit fact → submitted to its own row
 			h.fr.Notices(handle, ns)  // `answered` → the waiting request
 			h.tp.Notices(handle, ns)  // a registration fact → the bare-host routes read again
 			if hook != nil {
@@ -334,6 +336,7 @@ func (h *Host) start(ctx context.Context) error {
 		if h.wt, err = chain.NewWatches(h.svc, chain.WatchesConfig{Instances: h.watchInstances, Stopped: h.Stopped, Log: h.log}); err != nil {
 			return err
 		}
+		h.sb = newSubmits(h) // S2 (submits.go)
 		fo.Chain, fo.Deliver = h.svc, h.dl
 	}
 	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Domain: c.Domain, Network: h.network, Node: c.Node, Log: h.log})
@@ -386,6 +389,10 @@ func (h *Host) start(ctx context.Context) error {
 		// plan-facts-index step 5: every instance's watch facts read; each the node lacks, sent.
 		if err := h.wt.Start(); err != nil {
 			return fmt.Errorf("host: starting the watches: %w", err)
+		}
+		// S2: every instance's submit facts read; each not done, submitted.
+		if err := h.sb.Start(); err != nil {
+			return fmt.Errorf("host: starting the submits: %w", err)
 		}
 	}
 	// 10b. The served names the bare-host routes go by (H2), read before the front listens.
@@ -675,6 +682,9 @@ func (h *Host) close() error {
 	}
 	if h.web != nil {
 		h.web.Close()
+	}
+	if h.sb != nil {
+		h.sb.Close()
 	}
 	if h.wt != nil {
 		h.wt.Close()

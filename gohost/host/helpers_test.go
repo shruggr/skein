@@ -268,6 +268,9 @@ var appRows = []any{
 	map[string]any{"kind": "request", "path": "/factscheck", "role": "anyone", "checks": []any{"next.main.factsevents"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/keep", "role": "anyone", "checks": []any{"next.main.factskeep"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/factsstep", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.factsstep"},
+	// S2: a submit fact (next.wasm /submitfact) and the ordinary submit row it names (/next/submit).
+	map[string]any{"kind": "request", "path": "/submitfact", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "path": "/next/submit", "role": "anyone", "checks": []any{"chain.beef"}, "callback": "next/svc", "answer": "/read"},
 }
 
 func rawCID(b []byte) cid.Cid {

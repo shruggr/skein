@@ -19,7 +19,8 @@
 // state is kept in host memory beyond a CHECK's tickets.
 //
 // Watches (watches.go, plan-facts-index step 5) carries an app's watch facts to the node as watch
-// requests; the node's own code checks them and decides who is told.
+// requests; the node's own code checks them and decides who is told. An app's submit facts are
+// the host's (host/submits.go): submitted to the app's own submit row, they reach the node by `register`.
 package chain
 
 import (
