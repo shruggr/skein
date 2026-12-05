@@ -184,6 +184,8 @@ type Host struct {
 	unrecovered map[string]bool
 	sink        func(handle string, ns []pool.Notice) // the pool's one sink (stopped.go raises host notices on it)
 
+	tp *topics // H2: the served names a bare-host /submit and /lookup are routed by (topics.go)
+
 	network string // the home's (homeNetwork)
 }
 
@@ -292,9 +294,11 @@ func (h *Host) start(ctx context.Context) error {
 	// node: no chain service, no delivery; the pool answers no chain and the sink is the front's.
 	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.Answer, Log: h.log, Stopped: h.Stopped}
 	hook := c.Notices // H1: a product's, after the stock consumers
+	h.tp = newTopics(h)
 	if h.nodeLess {
 		pc.Notices = func(handle string, ns []pool.Notice) {
 			h.fr.Notices(handle, ns)
+			h.tp.Notices(handle, ns)
 			if hook != nil {
 				hook(handle, ns)
 			}
@@ -306,6 +310,7 @@ func (h *Host) start(ctx context.Context) error {
 			h.dl.Notices(handle, ns)  // node only: wake-ups; `failed` → a pass
 			h.wt.Notices(handle, ns)  // not the node: an app's watch fact → registered with the node
 			h.fr.Notices(handle, ns)  // `answered` → the waiting request
+			h.tp.Notices(handle, ns)  // a registration fact → the bare-host routes read again
 			if hook != nil {
 				hook(handle, ns)
 			}
@@ -317,7 +322,7 @@ func (h *Host) start(ctx context.Context) error {
 	}
 	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
 	fo := front.Options{Pool: h.p, Store: st, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
-		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped}
+		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped, Route: h.tp.Route}
 	if !h.nodeLess {
 		if h.svc, err = chain.New(h.p, chain.Config{Node: c.Node, Network: h.network, Broadcaster: c.Broadcaster, Log: h.log}); err != nil {
 			return err
@@ -381,6 +386,10 @@ func (h *Host) start(ctx context.Context) error {
 		if err := h.wt.Start(); err != nil {
 			return fmt.Errorf("host: starting the watches: %w", err)
 		}
+	}
+	// 10b. The served names the bare-host routes go by (H2), read before the front listens.
+	if err := h.tp.start(handles); err != nil {
+		h.log.Warn("host: registrations not read for the bare-host routes (read again at the instance's next notice)", "error", err)
 	}
 	// 11. The admin socket.
 	al, err := admin.Listen(filepath.Join(c.Home, SocketName))
@@ -668,6 +677,9 @@ func (h *Host) close() error {
 	}
 	if h.wt != nil {
 		h.wt.Close()
+	}
+	if h.tp != nil {
+		h.tp.close()
 	}
 	if h.dl != nil {
 		errs = append(errs, h.dl.Close())

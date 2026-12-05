@@ -85,6 +85,9 @@ type Options struct {
 	// answered a disabled row: no target, its 404), by path, host name and ServeRecord alike, and no
 	// check is run. Nil: none is stopped.
 	Stopped func(handle string) bool
+	// Route (BUILD-host H2, topics.go): which running instances serve a topic or lookup service, for a
+	// bare-host POST /submit or /lookup. Nil: no such routing (those requests name no instance).
+	Route Route
 }
 
 // Front: an http.Handler. Safe for concurrent use.
@@ -186,18 +189,20 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	path := pathOf(r)
 	h, base, ok := f.InstanceOf(r.Host, path)
-	if !ok {
+	// H2: a bare-host POST /submit or /lookup that names no running instance goes by its topic.
+	byTopic := f.o.Route != nil && r.Method == http.MethodPost && base == 0 && topicPath(path) && (!ok || !f.running(h))
+	if !ok && !byTopic {
 		writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "the request names no instance (/@<handle>/…, or the host name <handle>.<…>)")
 		return
 	}
-	if !f.known(w, h) {
+	if !byTopic && !f.known(w, h) {
 		return
 	}
 	if !utf8.ValidString(path) {
 		writeHostError(w, errPathText)
 		return
 	}
-	if f.o.Auth != nil && r.Method == http.MethodPost && routeOf(path, base) == wellKnownAuth {
+	if !byTopic && f.o.Auth != nil && r.Method == http.MethodPost && routeOf(path, base) == wellKnownAuth {
 		f.handshake(w, r, h)
 		return
 	}
@@ -220,6 +225,16 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 		return // a read error: the client is gone
 	}
 	rec := Record{Method: r.Method, Path: path, Query: query, Headers: headers, Body: body}
+	if byTopic {
+		var app string
+		if h, app, ok = f.routeByTopic(w, path, headers, body); !ok {
+			return
+		}
+		rec.Path, base = "/"+app+path, 0
+		if !f.known(w, h) {
+			return
+		}
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), f.o.RequestTimeout)
 	defer cancel()
@@ -257,6 +272,16 @@ func (f *Front) known(w http.ResponseWriter, h string) bool {
 		return false
 	}
 	return true
+}
+
+// running: whether h is an instance here and not stopped (nothing answered; a record that cannot be
+// read: not).
+func (f *Front) running(h string) bool {
+	if f.o.Stopped != nil && f.o.Stopped(h) {
+		return false
+	}
+	_, ok, err := f.o.Store.Record(store.InstanceKey(h))
+	return err == nil && ok
 }
 
 // writeNoInstance: the answer for a handle that is no instance here (or a stopped one).
