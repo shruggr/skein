@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/ipfs/go-cid"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 
@@ -136,10 +137,19 @@ func (s *Service) nodeFor(handle string) (*node, error) {
 	if err != nil {
 		return nil, err
 	}
+	n, err := s.nodeOfKeyLocked(k)
+	if err != nil {
+		return nil, err
+	}
+	s.byHandle[handle] = n
+	n.handles[handle] = true
+	return n, nil
+}
+
+// nodeOfKeyLocked: the node of peer key k, made when none. Under s.mu.
+func (s *Service) nodeOfKeyLocked(k *ec.PrivateKey) (*node, error) {
 	for _, n := range s.nodes {
 		if bytes.Equal(n.key, k.Serialize()) {
-			s.byHandle[handle] = n
-			n.handles[handle] = true
 			return n, nil
 		}
 	}
@@ -152,11 +162,34 @@ func (s *Service) nodeFor(handle string) (*node, error) {
 		return nil, err
 	}
 	n.key = k.Serialize()
-	n.handles[handle] = true
 	s.nodes[n.h.ID()] = n
-	s.byHandle[handle] = n
-	s.log.Info("p2p: a node", "handle", handle, "peer", n.h.ID(), "addrs", fmt.Sprint(n.h.Addrs()))
+	s.log.Info("p2p: a node", "peer", n.h.ID(), "addrs", fmt.Sprint(n.h.Addrs()))
 	return n, nil
+}
+
+// running (H6): whether handle is a running instance of the host other than the chain node: its
+// instance record is there and the host has not stopped it.
+func (s *Service) running(handle string) bool {
+	if handle == s.h.Node() || s.h.Stopped(handle) {
+		return false
+	}
+	_, ok, err := s.h.Store().Record(store.InstanceKey(handle))
+	return err == nil && ok
+}
+
+// nodeOf: the node that carries handle now — in shared-key mode the host's one node for every running
+// instance (H6); else handle's own node, which it has once it serves a name.
+func (s *Service) nodeOf(handle string) *node {
+	s.mu.Lock()
+	one, n := s.one, s.byHandle[handle]
+	s.mu.Unlock()
+	if one != nil {
+		if s.running(handle) {
+			return one
+		}
+		return nil
+	}
+	return n
 }
 
 // serve: x on the network — its node, its channels — and its state announced at once.

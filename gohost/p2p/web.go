@@ -7,6 +7,12 @@ package p2p
 // (the same flow, signed requests and refusals included). A handle the node does not carry, or a path
 // that names none: 404 ERR_NO_INSTANCE (a stopped instance is the front's own 404). Product code sends
 // such requests with Client: an http.Client from one of its instances' node to another node's front.
+//
+// Which instances a node carries (H6): with a key per instance, those that serve a topic or lookup on it
+// (an instance that serves nothing has no node). On a shared-key host (keys.Shared) the host's ONE node,
+// made at Start, carries every running instance of the host — not the chain node, not a stopped one —
+// from the start, and as instances are made, stopped and started: it is read from the host's records
+// at each request, nothing is kept.
 
 import (
 	"encoding/json"
@@ -50,22 +56,26 @@ func (n *node) front(w http.ResponseWriter, r *http.Request) {
 	n.s.h.Front().ServeHTTP(w, r2)
 }
 
-// carries: whether h is one of the node's instances.
+// carries: whether h is one of the node's instances — in shared-key mode every running instance of
+// the host on its one node (H6); else the instances that serve a name on it.
 func (n *node) carries(h string) bool {
 	n.s.mu.Lock()
-	defer n.s.mu.Unlock()
-	return n.handles[h]
+	one, mine := n.s.one, n.handles[h]
+	n.s.mu.Unlock()
+	if one != nil {
+		return n == one && n.s.running(h)
+	}
+	return mine
 }
 
 // Client: an HTTP client from handle's node to the front of the node server (its peer ID, and its
 // addresses when this node knows none) over libp2phttp: a request's path names the instance there,
 // `/@<handle>/…` (FrontPath is put before it). The first client to a server reads its protocols
-// (libp2phttp's well-known document). Errors: handle has no node; the server cannot be reached or
-// serves no FrontProtocol. A request's own context bounds it.
+// (libp2phttp's well-known document). Errors: handle has no node (in shared-key mode: handle is not a
+// running instance here); the server cannot be reached or serves no FrontProtocol. A request's own
+// context bounds it.
 func (s *Service) Client(handle string, server peer.AddrInfo) (*http.Client, error) {
-	s.mu.Lock()
-	n := s.byHandle[handle]
-	s.mu.Unlock()
+	n := s.nodeOf(handle)
 	if n == nil {
 		return nil, fmt.Errorf("p2p: %s has no node", handle)
 	}

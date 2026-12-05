@@ -33,7 +33,8 @@
 //   - A peer's fetch is answered by the node: X-Topics names the topic, the instance on this node that
 //     serves it answers the frame through its read row `/<app>/syncFrame` (a read of its state).
 //   - Every node serves the host's front for the instances it carries over libp2phttp (FrontProtocol,
-//     web.go), and Client gives product code an HTTP client to another node's front (H3).
+//     web.go), and Client gives product code an HTTP client to another node's front (H3). On a
+//     shared-key host the one node is made at Start and carries every running instance (H6).
 //
 // Stored (host records): 'a' ‖ handle ‖ 0x00 ‖ app → the announcer's marker (dag-cbor {s, i, thread}).
 package p2p
@@ -115,6 +116,7 @@ type Service struct {
 	closed   bool
 	nodes    map[peer.ID]*node
 	byHandle map[string]*node
+	one      *node // shared-key mode (H6): the host's one node, made at Start; nil with a key per instance
 	served   map[string]served
 	pending  map[string]*fetching // handle ‖ txid → an announced transaction being fetched
 	syncing  map[string]bool      // handle ‖ topic → a sync with a peer under way (N3)
@@ -215,6 +217,17 @@ func (s *Service) Start(h *host.Host) error {
 		return errors.New("p2p: closed or started already")
 	}
 	s.h, s.network = h, h.Network()
+	if h.Keys().Shared() {
+		// H6: the one node, up from the start, carries every running instance (web.go).
+		k, err := h.Keys().PeerKey("")
+		if err == nil {
+			s.one, err = s.nodeOfKeyLocked(k)
+		}
+		if err != nil {
+			s.mu.Unlock()
+			return fmt.Errorf("p2p: the host's one node: %w", err)
+		}
+	}
 	s.mu.Unlock()
 	ins, err := h.Maker().List()
 	if err != nil {
@@ -244,7 +257,7 @@ func (s *Service) Close() {
 	s.wg.Wait()
 	s.mu.Lock()
 	nodes := s.nodes
-	s.nodes, s.byHandle = map[peer.ID]*node{}, map[string]*node{}
+	s.nodes, s.byHandle, s.one = map[peer.ID]*node{}, map[string]*node{}, nil
 	s.mu.Unlock()
 	for _, n := range nodes {
 		n.close()
@@ -296,33 +309,27 @@ func (s *Service) clock() {
 
 // ------------------------------------------------------------------ diagnostics (tests)
 
-// PeerID: the peer ID of handle's node (false: it has none).
+// PeerID: the peer ID of the node that carries handle (nodeOf; false: none).
 func (s *Service) PeerID(handle string) (peer.ID, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := s.byHandle[handle]
+	n := s.nodeOf(handle)
 	if n == nil {
 		return "", false
 	}
 	return n.h.ID(), true
 }
 
-// AddrInfo: handle's node's ID and addresses.
+// AddrInfo: the ID and addresses of the node that carries handle (nodeOf; false: none).
 func (s *Service) AddrInfo(handle string) (peer.AddrInfo, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := s.byHandle[handle]
+	n := s.nodeOf(handle)
 	if n == nil {
 		return peer.AddrInfo{}, false
 	}
 	return peer.AddrInfo{ID: n.h.ID(), Addrs: n.h.Addrs()}, true
 }
 
-// Connect: handle's node dialled to ai.
+// Connect: the node that carries handle (nodeOf) dialled to ai.
 func (s *Service) Connect(ctx context.Context, handle string, ai peer.AddrInfo) error {
-	s.mu.Lock()
-	n := s.byHandle[handle]
-	s.mu.Unlock()
+	n := s.nodeOf(handle)
 	if n == nil {
 		return fmt.Errorf("p2p: %s has no node", handle)
 	}

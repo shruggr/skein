@@ -754,6 +754,10 @@ func (h *Host) Deliver() *deliver.Deliverer { return h.dl }
 // Watches: the apps' watch facts registered with the node (nil with no node).
 func (h *Host) Watches() *chain.Watches { return h.wt }
 
+// Node: the handle of the install's chain node (Config.Node; on a node-less host the handle a node
+// would have).
+func (h *Host) Node() string { return h.c.Node }
+
 // Maker: making instances in-process (the admin socket does the same).
 func (h *Host) Maker() *boot.Maker { return h.m }
 
