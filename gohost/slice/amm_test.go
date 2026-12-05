@@ -591,5 +591,64 @@ func TestAMM(t *testing.T) {
 		if live := e.poolRead(); !has([]byte(fmt.Sprint(live["pool"])), "outpoint:"+sw1+"_0") || colorNum(live["pool"].(map[string]any)["tokenReserve"]) != uint64(next1["tokens"].(float64)) {
 			t.Fatalf("/amm/validator/pool after swap 1: %v (the builder's next %v)", live, next1)
 		}
+
+		// 6. Swap 2 on swap 1's continuation: the taker's 50,000 tokens (the deploy's output 1) in for
+		// sats; signed, relayed, admitted (the token fees' outputs with the continuation).
+		u2, _ := w.build(swap1, 0, 50_000, false, 0, ammIn{deploy, 1}, ammIn{takerFund, 1})
+		swap2, beef2 := w.signedSwap(w.ask(u2), u2)
+		sw2 := hexID(swap2)
+		if r := e.ammRecord(ammPool, "amm/pool/current"); r["outpoint"] != sw2+"_0" {
+			t.Fatalf("amm/pool/current after swap 2: %v", r)
+		}
+		e.relay(beef2, topic, "[0,2,3,4]", "[0,1]")
+		if hop := e.ammRecord(ammToken, "amm/output/"+sw2+".0"); hop["type"] != "swap" || hop["keyId"] != sw1+"_0" {
+			t.Fatalf("swap 2's hop row: %v", hop)
+		}
+
+		// 7. Swap 1's request again: its outcome answered, byte for byte; nothing stated again.
+		if r := w.ask(u1); r.status != 200 || !bytes.Equal(r.body, r1.body) {
+			t.Fatalf("swap 1 again: %s, want %s", r, r1)
+		}
+		for _, name := range []string{"amm/pool/tx/" + sw1, "amm/submitting/" + sw1 + "/pool/submit", "amm/swap/" + swapID(u1.Bytes())} {
+			if n := len(e.events(ammPool, name)); n != 1 {
+				t.Fatalf("%s: %d facts after the resend, want 1", name, n)
+			}
+		}
+
+		// 8. A swap naming the deploy's pool output, spent: passed by the check as stale, answered by the
+		// step 200 {ok: false, reason: pool_spent} with the newest pool (swap 2's continuation); its outcome
+		// stated (every step states its answer, pool_app.zig emitOutcome), the pool as it was.
+		u8, _ := w.build(deploy, 0, 10_000, true, 0, ammIn{takerFund, 2})
+		r8 := w.ask(u8)
+		m8, err := dagcbor.Map(r8.body)
+		if r8.status != 200 || err != nil || m8["ok"] != false || m8["reason"] != "pool_spent" {
+			t.Fatalf("the stale swap: %s (%v)", r8, err)
+		}
+		if p8, _ := m8["pool"].(map[string]any); p8["outpoint"] != sw2+"_0" {
+			t.Fatalf("the stale swap's newest pool: %v", m8["pool"])
+		}
+		if r := e.ammRecord(ammPool, "amm/swap/"+swapID(u8.Bytes())); !bytes.Equal(asBytes(r["answer"]), r8.body) {
+			t.Fatal("the stale swap's outcome is not its answer")
+		}
+
+		// 9. A tokens-in swap on the current pool output whose token input is a transfer the topic never
+		// saw (the LP's token change moved to the taker, not submitted): refused 400 topic_refused by the
+		// check (no step: nothing stated); the pool as it was.
+		moved := transaction.NewTransaction()
+		moved.AddInput(p2pkhIn(t, deploy, 2, lp))
+		moved.AddOutput(&transaction.TransactionOutput{Satoshis: 1, LockingScript: colorLock(t, id, 10_000_000-poolTokens-50_000, p2pkhOf(t, taker))})
+		if err := moved.Sign(); err != nil {
+			t.Fatal(err)
+		}
+		u9, _ := w.build(swap2, 0, 40_000, false, 10_000_000-poolTokens-50_000-40_000, ammIn{moved, 0}, ammIn{takerFund, 3})
+		if r := w.ask(u9); r.status != 400 || !has(r.body, "topic_refused") {
+			t.Fatalf("the swap with an unseen token input: %s", r)
+		}
+		if r := e.ammRecord(ammPool, "amm/pool/current"); r["outpoint"] != sw2+"_0" {
+			t.Fatalf("amm/pool/current after the refused swaps: %v", r)
+		}
+		if r := e.fact(ammPool, "amm/swap/"+swapID(u9.Bytes())); r != nil {
+			t.Fatal("the check's refusal reached the step: its outcome was stated")
+		}
 	})
 }
