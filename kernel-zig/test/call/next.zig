@@ -28,6 +28,9 @@
 //!               /pings emits, for each byte of the body, the fact next/ping {v: <that byte as text>}
 //!               (body "aba": A, B, A under one name in one step), then answers with the step's own
 //!               `events` read of next/ping: {seen: [v of every row], latest: v of the latest row}
+//!               path /submitfact (S2): body dag-cbor {name: <txid>/<rest…>, beef?: bytes} → the fact
+//!               next/submitting/<name> {beef} (no beef in the body: none in the fact);
+//!               answered as any other path, {path, body}
 //!   launch      launches a thread of `args.row.prog` on {fn: "child"}; awaits it unless the row's
 //!               `nowait`; answers with what it launched, or (resumed) what the child finished with
 //!   child       stdout "child"
@@ -241,6 +244,17 @@ pub fn main() u8 {
             m.put("latest", if (last.len > 0) last[last.len - 1] else Value.null) catch fail("oom");
             answer(a, m.value());
             return 0;
+        }
+        // S2 (BUILD-pool-services): a submit fact — body dag-cbor {name: <txid>/<rest…>, beef: bytes} →
+        // the fact next/submitting/<name> {beef} (the host submits the beef to /next/<rest…> here).
+        if (std.mem.eql(u8, path, "/submitfact")) {
+            const body = cbor.decode(a, Value.bytesOf(args.get("body")) orelse fail("/submitfact: no body")) catch fail("/submitfact: not dag-cbor");
+            const tail = Value.str(body.get("name")) orelse fail("/submitfact: no name");
+            var ev = cbor.MapBuilder.init(a);
+            ev.put("event", cbor.string(std.mem.concat(a, u8, &.{ "next/submitting/", tail }) catch fail("oom"))) catch fail("oom");
+            if (body.get("beef")) |bf| ev.put("beef", bf) catch fail("oom");
+            const b = cbor.encode(a, ev.value()) catch fail("encode");
+            _ = result(a, sk.emit(b.ptr, @intCast(b.len), &scratch, 0), "emit");
         }
         var m = cbor.MapBuilder.init(a);
         m.put("path", cbor.string(path)) catch fail("oom");
