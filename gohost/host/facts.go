@@ -6,7 +6,8 @@ package host
 // app holds the service by its manifest (`services: ["facts"]`) and the kernel checks that grant; a
 // step and a recheck are refused by the kernel. WHICH instance P reads is the HOST's wiring, as the
 // chain node is: the host's own record of P, FactsKey(P) → dag-cbor {instance: T}, written when the host
-// makes P (CreateReading: in process, and the admin socket's create with "facts") and nowhere else. The
+// makes P (CreateReading or CreateReadingGranting: in process, and the admin socket's create with
+// "facts") and nowhere else. The
 // kernel's request names no instance.
 //
 // The answer: the kernel's `events` with the query on a NESTED view of T (no slot, never waits; no code
@@ -40,10 +41,20 @@ var ErrFactsWiring = errors.New("host: the facts wiring names no instance")
 // is not there is refused at the read. A failure after the making: the instance exists, unwired (its
 // reads are refused); the error says so.
 func (h *Host) CreateReading(ctx context.Context, handle, image, facts string) (boot.Instance, error) {
+	return h.CreateReadingGranting(ctx, handle, image, facts, nil)
+}
+
+// CreateReadingGranting (BUILD-host-2 K1): CreateReading, with grants written at the making
+// (Maker.CreateGranting: {role: [identity key hex, …]} added to the image's etc/config.json as the
+// kernel reads it). A product that makes an instance for itself names its own key under "root": the
+// kernel then makes the instance owned from its first entry and drops its claim row
+// (kernel-zig/src/boot_rules.zig:367-379), so it is never unclaimed. Nil or empty grants: exactly
+// CreateReading.
+func (h *Host) CreateReadingGranting(ctx context.Context, handle, image, facts string, grants map[string][]string) (boot.Instance, error) {
 	if facts == "" {
 		return boot.Instance{}, ErrFactsWiring
 	}
-	in, err := h.m.Create(ctx, handle, image)
+	in, err := h.m.CreateGranting(ctx, handle, image, grants)
 	if err != nil {
 		return in, err
 	}

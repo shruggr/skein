@@ -2,15 +2,24 @@ package host
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/bsv-blockchain/go-sdk/wallet"
+
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/internal/apptest"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/signed"
 	"github.com/shruggr/skein/gohost/store"
 )
 
@@ -205,6 +214,148 @@ func TestFactsWiringAtCreation(t *testing.T) {
 		}
 		if _, ok, err := v.h.FactsOf("ov5"); ok || err != nil {
 			t.Fatalf("ov5 wired: %v %v", ok, err)
+		}
+	})
+}
+
+// factsApp: an app folder `next` (kernel-zig/test/call/next.wasm) that holds the facts service, with a
+// read row /next/facts (factsevents: the wired instance's next/ping) and a root row /next/root.
+func factsApp(t testing.TB) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "next")
+	if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wasm, err := os.ReadFile(filepath.Join(root, "kernel-zig", "test", "call", "next.wasm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bin", "next.wasm"), wasm, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	man := map[string]any{"kind": "app", "name": "next", "version": "0.1.0", "programs": map[string]any{"main": "bin/next.wasm"},
+		"services": []any{"facts"}, "routes": []any{
+			map[string]any{"kind": "read", "path": "/next/facts", "role": "anyone", "handler": "next.main.factsevents"},
+			map[string]any{"kind": "request", "path": "/next/root", "role": "root", "handler": "next.main.handle"},
+		}}
+	b, err := json.Marshal(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "etc", "app.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// signedBy: one `signed` POST of path (an empty dag-cbor map) from w to the instance h, handed in
+// through ServeRecord: its status and body.
+func (v *env) signedBy(w *wallet.CompletedProtoWallet, h, path string) reply {
+	v.t.Helper()
+	ctx := context.Background()
+	iw, err := v.h.Keys().Wallet(h)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	id, err := iw.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	body := dagcbor.MustEncode(map[string]any{})
+	hs := map[string]string{"content-type": "application/cbor"}
+	sig, err := signed.Signature(ctx, w, id.PublicKey.Compressed(), map[string]any{"method": http.MethodPost, "path": path, "query": "", "headers": hs, "body": body})
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	rw := httptest.NewRecorder()
+	v.h.Front().ServeRecord(ctx, rw, h, 0, front.Record{Method: http.MethodPost, Path: path, Headers: hs, Body: body, Signature: sig})
+	return reply{rw.Code, rw.Header(), rw.Body.Bytes()}
+}
+
+// BUILD-host-2 K1: an instance made wired AND granted in one call (CreateReadingGranting): it reads
+// its wired instance's facts; its granted key's signed root request is taken with no claim; a claim
+// by another key, and that key's root request, are refused. An instance made by CreateReading alone
+// is unclaimed until someone claims it (the window K1 closes). No instance named: refused, nothing
+// made.
+func TestCreateReadingGranting(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{})
+		ctx := context.Background()
+		v.app("t", true)
+		if r := v.post("/@t/ping", nil); r.status != 200 {
+			t.Fatal(r)
+		}
+		owner, other := apptest.Root(t), apptest.Root(t)
+		ok, err := owner.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		grants := map[string][]string{"root": {hex.EncodeToString(ok.PublicKey.Compressed())}}
+		img := image(t, factsApp(t))
+
+		if _, err := v.h.CreateReadingGranting(ctx, "p", img, "t", grants); err != nil {
+			t.Fatal(err)
+		}
+		if got, wired, err := v.h.FactsOf("p"); err != nil || !wired || got != "t" {
+			t.Fatalf("FactsOf(p) = %q %v %v", got, wired, err)
+		}
+		// It reads t's facts, byte for byte as t's own events.
+		r := v.get("/@p/next/facts")
+		m, err := dagcbor.Map(r.body)
+		if r.status != 200 || err != nil {
+			t.Fatalf("/@p/next/facts: %s %v", r, err)
+		}
+		got, err := dagcbor.Encode(m["rows"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rows := rowsOf(t, m); len(rows) != 1 {
+			t.Fatalf("rows: %v", rows)
+		}
+		if own := v.eventsOf("t", map[string]any{"name": "next/ping", "latest": true}); string(got) != string(own) {
+			t.Fatalf("p read %x; t's own events %x", got, own)
+		}
+
+		// Another key: its claim is refused (root held at birth, the kernel dropped the claim row:
+		// boot_rules.zig:375-379) and so is its root request; nothing logged.
+		tip := v.tipOf("p")
+		if r := v.signedBy(other, "p", "/kernel/claim"); r.status != 404 || !has(r.body, "ERR_NOT_FOUND", "no row for this path") {
+			t.Fatalf("another key's claim: %s", r)
+		}
+		if r := v.signedBy(other, "p", "/next/root"); r.status != 403 || !has(r.body, "ERR_FORBIDDEN", "role root") {
+			t.Fatalf("another key's root request: %s", r)
+		}
+		if v.tipOf("p") != tip {
+			t.Fatal("p's log moved by another key's requests")
+		}
+		// The granted key: its root request is taken, with no claim before it.
+		if r := v.signedBy(owner, "p", "/next/root"); r.status != 200 || !has(r.body, "/next/root") {
+			t.Fatalf("the granted key's root request: %s", r)
+		}
+		if v.tipOf("p") == tip {
+			t.Fatal("the root request was not logged")
+		}
+
+		// CreateReading alone: unclaimed; the first claimant (here another key) takes root.
+		if _, err := v.h.CreateReading(ctx, "q", img, "t"); err != nil {
+			t.Fatal(err)
+		}
+		if r := v.signedBy(other, "q", "/kernel/claim"); r.status != 200 {
+			t.Fatalf("a claim of an instance made without grants: %s", r)
+		}
+		if r := v.signedBy(owner, "q", "/next/root"); r.status == 200 {
+			t.Fatalf("q is the claimant's, not owner's: %s", r)
+		}
+
+		// No instance named: refused, nothing made.
+		if _, err := v.h.CreateReadingGranting(ctx, "s", img, "", grants); !errors.Is(err, ErrFactsWiring) {
+			t.Fatalf("no instance named: %v", err)
+		}
+		if _, made, _ := v.h.Maker().Get("s"); made {
+			t.Fatal("s was made")
 		}
 	})
 }
