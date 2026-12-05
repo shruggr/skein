@@ -153,6 +153,14 @@ type Config struct {
 	// topic first (H2) and reaches it only when no name maps. A stopped or missing default instance
 	// answers as any stopped or missing instance. "": none (exactly as before).
 	DefaultInstance string
+
+	// Origin and InstanceOrigin (BUILD-host-3; the released SKEIN_ROUTER_ORIGIN and SKEIN_INSTANCE_ORIGIN,
+	// skein v0.9.1 router.ts:653, :685-689): what the instance card writes as an instance's `origin`
+	// (OriginOf). Origin: this host's own origin, `{port}` the listener's port ("" → DefaultOrigin); a
+	// path-only handle's origin is `<Origin>/@<handle>`. InstanceOrigin: any other instance's origin
+	// template, `{handle}` and `{port}` filled in ("" → DefaultInstanceOrigin). Nothing else reads them.
+	Origin         string
+	InstanceOrigin string
 }
 
 // Host: a started host.
@@ -333,7 +341,8 @@ func (h *Host) start(ctx context.Context) error {
 	}
 	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
 	fo := front.Options{Pool: h.p, Store: st, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
-		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped, Route: h.tp.Route, Default: c.DefaultInstance}
+		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped, Route: h.tp.Route, Default: c.DefaultInstance,
+		Card: h.Card} // BUILD-host-3 (card.go)
 	if !h.nodeLess {
 		if h.svc, err = chain.New(h.p, chain.Config{Node: c.Node, Network: h.network, Broadcaster: c.Broadcaster, Log: h.log}); err != nil {
 			return err

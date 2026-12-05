@@ -93,16 +93,27 @@ func hostHandle(host string) (string, bool) {
 		return "", false
 	}
 	l := strings.ToLower(labels[0])
-	if len(l) == 0 || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+	if !ByHostName(l) {
 		return "", false
+	}
+	return l, true
+}
+
+// ByHostName: whether a handle can be named by a host name's first label (hostHandle's rule): a DNS
+// label — lower-case letters, digits and `-`, not at either end, 1 to 63 characters. Any other handle
+// is reachable by path only (`/@<handle>`).
+func ByHostName(handle string) bool {
+	l := handle
+	if len(l) == 0 || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+		return false
 	}
 	for i := 0; i < len(l); i++ {
 		c := l[i]
 		if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' {
-			return "", false
+			return false
 		}
 	}
-	return l, true
+	return true
 }
 
 // routeOf: the route of a path over a base (kernel-zig/src/scheduler.zig routeOf; the base is

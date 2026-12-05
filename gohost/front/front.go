@@ -8,7 +8,8 @@
 // else the host-name table, else the request's host name `<handle>.<…>`, else the default instance when
 // the host has one (InstanceOf) — and the
 // BRC-103 handshake,
-// `POST /.well-known/auth` at an instance (signed.go). Dispatch is the kernel's one layer, and a
+// `POST /.well-known/auth` at an instance (signed.go), and the instance card, `GET /.well-known/skein`
+// at an instance (card.go, the host's own read). Dispatch is the kernel's one layer, and a
 // hand-off carries the matched row. The host parses no body.
 //
 // Signed requests (BRC-103/104, WP-H9, signed.go): the handshake is answered through the BRC-103/104
@@ -95,6 +96,12 @@ type Options struct {
 	// and reaches Default only when no name maps. A stopped or missing Default answers as any stopped or
 	// missing instance (404 ERR_NO_INSTANCE). "": none (such a request names no instance).
 	Default string
+	// Card (BUILD-host-3, card.go): the instance card of a running instance, for a `GET` whose route is
+	// CardPath at the instance the request names (the same rules as for any request; a missing or
+	// stopped one: its 404 first). Answered here, before the handshake, the session gate and the
+	// kernel; unsigned. ErrNoCard: answered as no instance. Nil: that path goes to the instance as
+	// any other.
+	Card func(ctx context.Context, handle string) (Card, error)
 }
 
 // Front: an http.Handler. Safe for concurrent use.
@@ -208,6 +215,12 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !byTopic && !f.known(w, h) {
+		return
+	}
+	// BUILD-host-3: the instance card, the host's own read (the released router answered it first,
+	// v0.9.1 router.ts:2035): no session gate, no kernel request, unsigned.
+	if !byTopic && f.o.Card != nil && isCard(r.Method, path, base) {
+		f.card(r.Context(), w, h)
 		return
 	}
 	if !utf8.ValidString(path) {

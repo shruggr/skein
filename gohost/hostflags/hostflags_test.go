@@ -157,3 +157,34 @@ func TestDefaultInstanceFlag(t *testing.T) {
 		t.Fatalf("the flag over the variable: %q", got)
 	}
 }
+
+// BUILD-host-3: -origin and -instance-origin, defaulting to the released SKEIN_ROUTER_ORIGIN and
+// SKEIN_INSTANCE_ORIGIN; the flag over the variable; none: "" (the host's defaults).
+func TestOriginFlags(t *testing.T) {
+	parse := func(args ...string) (string, string) {
+		fl := flag.NewFlagSet("run", flag.ContinueOnError)
+		fl.SetOutput(io.Discard)
+		r := Register(fl, t.TempDir())
+		if err := fl.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		c := r.Config(slog.New(slog.NewTextHandler(io.Discard, nil)))
+		return c.Origin, c.InstanceOrigin
+	}
+	t.Setenv("SKEIN_ROUTER_ORIGIN", "")
+	t.Setenv("SKEIN_INSTANCE_ORIGIN", "")
+	if o, i := parse(); o != "" || i != "" {
+		t.Fatalf("none: %q %q", o, i)
+	}
+	if o, i := parse("-origin", "https://x.example", "-instance-origin", "https://{handle}.example"); o != "https://x.example" || i != "https://{handle}.example" {
+		t.Fatalf("flags: %q %q", o, i)
+	}
+	t.Setenv("SKEIN_ROUTER_ORIGIN", "https://swap.skein.nexus")
+	t.Setenv("SKEIN_INSTANCE_ORIGIN", "https://{handle}.skein.nexus")
+	if o, i := parse(); o != "https://swap.skein.nexus" || i != "https://{handle}.skein.nexus" {
+		t.Fatalf("the variables: %q %q", o, i)
+	}
+	if o, i := parse("-origin", "https://a", "-instance-origin", "https://b"); o != "https://a" || i != "https://b" {
+		t.Fatalf("the flags over the variables: %q %q", o, i)
+	}
+}

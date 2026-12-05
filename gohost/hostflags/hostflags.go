@@ -68,6 +68,8 @@ type Run struct {
 
 	HostNames       HostNames
 	DefaultInstance string
+	Origin          string // -origin: this host's own origin, written into the instance card (SKEIN_ROUTER_ORIGIN)
+	InstanceOrigin  string // -instance-origin: an instance's origin template, written into the instance card (SKEIN_INSTANCE_ORIGIN)
 	LogLevel        string
 }
 
@@ -115,6 +117,8 @@ func Register(fs *flag.FlagSet, home string) *Run {
 	fs.DurationVar(&r.SessionIdle, "session-idle", auth.DefaultSessionIdle, "a BRC-103 session not used for this long is forgotten")
 	fs.Var(r.HostNames, "host-name", "`name=handle`: this exact host name names that instance (repeatable)")
 	fs.StringVar(&r.DefaultInstance, "default-instance", os.Getenv("SKEIN_DEFAULT_INSTANCE"), "the instance that serves a request whose path and host name name no instance (http://127.0.0.1:<port>/, a host name whose first label names no running instance), its path as sent; a bare POST /submit or /lookup goes by its topic first (SKEIN_DEFAULT_INSTANCE); none: such a request names no instance")
+	fs.StringVar(&r.Origin, "origin", os.Getenv("SKEIN_ROUTER_ORIGIN"), "this host's own origin, {port} the -listen port: a path-only instance's origin (an instance card's origin) is <origin>/@<handle> (SKEIN_ROUTER_ORIGIN); none: "+host.DefaultOrigin)
+	fs.StringVar(&r.InstanceOrigin, "instance-origin", os.Getenv("SKEIN_INSTANCE_ORIGIN"), "an instance's origin, {handle} and {port} filled in: what an instance card names as its origin (SKEIN_INSTANCE_ORIGIN); none: "+host.DefaultInstanceOrigin)
 	fs.StringVar(&r.LogLevel, "log-level", "info", "debug, info, warn or error")
 	return r
 }
@@ -157,7 +161,7 @@ func (r *Run) Config(log *slog.Logger) host.Config {
 		Kernels: r.Kernels, KernelMemory: r.KernelMemory, Cache: r.Cache, MaxBody: r.MaxBody,
 		AnswerWait: r.AnswerWait, RequestTimeout: r.RequestTimeout, Log: log,
 		MaxSessions: r.MaxSessions, MaxSessionsPerInstance: r.MaxPerInstance, SessionIdle: r.SessionIdle,
-		HostNames: r.HostNames, DefaultInstance: r.DefaultInstance}
+		HostNames: r.HostNames, DefaultInstance: r.DefaultInstance, Origin: r.Origin, InstanceOrigin: r.InstanceOrigin}
 }
 
 // StartHeaders: the header follower over -headers, started on h (nil, nil when -headers is not
