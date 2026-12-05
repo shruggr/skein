@@ -10,7 +10,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/broadcast"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/internal/arctest"
+	"github.com/shruggr/skein/gohost/testsupport/arctest"
 )
 
 // waitTaken: svc.WaitTaken(tx) started now (its hold registered before the submit that follows); the

@@ -35,9 +35,9 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/front"
-	"github.com/shruggr/skein/gohost/internal/apptest"
-	"github.com/shruggr/skein/gohost/internal/arctest"
 	"github.com/shruggr/skein/gohost/signed"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
+	"github.com/shruggr/skein/gohost/testsupport/arctest"
 )
 
 // The variables naming skein-amm's folder (its zig-out/dist and cmd/ammtx) and the signer app's.

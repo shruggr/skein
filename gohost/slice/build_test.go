@@ -11,7 +11,7 @@ import (
 	mh "github.com/multiformats/go-multihash"
 )
 
-// The go-sdk builders E1 adds on top of internal/chaintest (which it uses unchanged).
+// The go-sdk builders E1 adds on top of testsupport/chaintest (which it uses unchanged).
 
 // tracker: a go-sdk ChainTracker over the headers the test itself made (height → merkle root):
 // what a lookup's BEEF is verified against. Nothing from the host is trusted for it.

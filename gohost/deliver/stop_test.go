@@ -7,9 +7,9 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
-	"github.com/shruggr/skein/gohost/internal/chaintest"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store/pebble"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
 // stopped: a host on Pebble in dir, stopped (Deliverer, pool and store closed) and opened again; the

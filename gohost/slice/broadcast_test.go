@@ -17,11 +17,11 @@ import (
 
 	"github.com/shruggr/skein/gohost/broadcast"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/internal/arctest"
+	"github.com/shruggr/skein/gohost/testsupport/arctest"
 )
 
 // The host's network side, step N1 (plans/skein-next/plan-host-network.md A, D): broadcast and proofs
-// on one host, against a stand-in Arcade (internal/arctest) over httptest, on regtest, with the
+// on one host, against a stand-in Arcade (testsupport/arctest) over httptest, on regtest, with the
 // overlay engine's demo topic. go-sdk's ARC client posts; 1sat-stack's arcadeclient reads the status
 // and the stream; the broadcast service follows the node's facts.
 

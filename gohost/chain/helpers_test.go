@@ -28,13 +28,13 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/internal/apptest"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/store/pebble"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
 // The repository root (gohost/chain → ..).

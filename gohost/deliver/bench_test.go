@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/shruggr/skein/gohost/chain"
-	"github.com/shruggr/skein/gohost/internal/chaintest"
 	"github.com/shruggr/skein/gohost/store/pebble"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
 // BenchmarkDeliver (reported, not a gate; run with -benchtime 1x): events delivered per second to

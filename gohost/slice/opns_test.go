@@ -34,9 +34,9 @@ import (
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/internal/apptest"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
 // The OpNS instance's handle and its callback event (skein-opns etc/app.json).

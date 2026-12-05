@@ -22,7 +22,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
-	"github.com/shruggr/skein/gohost/internal/apptest"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
 // NodeModulesEnv: a node_modules directory holding @bsv/sdk. Unset: the TypeScript test is SKIPPED,

@@ -20,8 +20,8 @@ import (
 	"github.com/shruggr/skein/gohost/deliver"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/host"
-	"github.com/shruggr/skein/gohost/internal/apptest"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
 // The stop is placed with no hook in the binary or in a package: the instance's commit turn is

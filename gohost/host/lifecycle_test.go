@@ -14,8 +14,8 @@ import (
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/internal/apptest"
 	"github.com/shruggr/skein/gohost/keys"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
 func wazeroOnly() enginetest.Backend { return enginetest.Backends()[0] }

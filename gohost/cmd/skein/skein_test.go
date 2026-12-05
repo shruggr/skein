@@ -19,9 +19,9 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
-	"github.com/shruggr/skein/gohost/internal/apptest"
-	"github.com/shruggr/skein/gohost/internal/chaintest"
 	"github.com/shruggr/skein/gohost/kernelwasm"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
 // image: images/default's etc/ + etc/apps.json installing the app folder.

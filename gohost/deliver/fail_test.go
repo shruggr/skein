@@ -12,9 +12,9 @@ import (
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
-	"github.com/shruggr/skein/gohost/internal/chaintest"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
 // M5, case A: an emit that never reaches the Deliverer (the sink wired without it for one node

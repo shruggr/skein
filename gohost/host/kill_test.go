@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/shruggr/skein/gohost/internal/apptest"
-	"github.com/shruggr/skein/gohost/internal/chaintest"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
 // The child: a whole host on SKEIN_H8_CHILD (its home), headers from <home>/../headers, the

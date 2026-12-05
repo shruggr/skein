@@ -43,8 +43,8 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/host"
-	"github.com/shruggr/skein/gohost/internal/apptest"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
 const (

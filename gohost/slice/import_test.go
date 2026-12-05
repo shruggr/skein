@@ -26,7 +26,7 @@ import (
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/headers"
 	"github.com/shruggr/skein/gohost/importer"
-	"github.com/shruggr/skein/gohost/internal/chaintest"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
 // overlaySource: a stand-in go-overlay-services node for one topic: the list (scores in the order

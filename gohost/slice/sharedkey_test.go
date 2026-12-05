@@ -16,9 +16,9 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/internal/apptest"
-	"github.com/shruggr/skein/gohost/internal/arctest"
 	"github.com/shruggr/skein/gohost/keys"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
+	"github.com/shruggr/skein/gohost/testsupport/arctest"
 )
 
 // The shared-key host mode (BUILD-host H1; plan-ox-host.md §3): one key file, read and never made,

@@ -35,7 +35,7 @@ import (
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 
-	"github.com/shruggr/skein/gohost/internal/apptest"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
 const (

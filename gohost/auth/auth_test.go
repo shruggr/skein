@@ -393,7 +393,7 @@ func TestGoSDKClient(t *testing.T) {
 
 // NodeModulesEnv names a node_modules directory holding @bsv/sdk (the browser clients' SDK). Unset:
 // TestTSClient is SKIPPED, naming it. Set but unusable (no `node` on PATH, no SDK, a failing client):
-// the test FAILS (the rule of gohost/internal/apptest).
+// the test FAILS (the rule of gohost/testsupport/apptest).
 const NodeModulesEnv = "SKEIN_NODE_MODULES"
 
 // The stock TypeScript client (@bsv/sdk AuthFetch, its Peer and SimplifiedFetchTransport) takes the

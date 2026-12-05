@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/shruggr/skein/gohost/chain"
-	"github.com/shruggr/skein/gohost/internal/chaintest"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
 // hold: a Job on h that keeps h's turn until release is called.

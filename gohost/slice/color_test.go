@@ -3,7 +3,7 @@ package slice
 // The 1Color token app on the Go host (agent-env plans/open-exchange-next/BUILD-1color.md, plan-ox-apps.md
 // 6.1): the whole host as host.Start makes it, the real kernel, the real chain node (SKEIN_CHAIN_DIR), the
 // skein-1color app with the overlay engine it carries (SKEIN_1COLOR_DIR: unset → skipped, set but unusable
-// → failed), every request over real HTTP, broadcast to a stand-in Arcade (internal/arctest) whose
+// → failed), every request over real HTTP, broadcast to a stand-in Arcade (testsupport/arctest) whose
 // network rejection the host's status key attests. Every transaction is made here with go-sdk: a BRC-162
 // deploy, transfers, a burn. Nothing is a fixture.
 
@@ -23,8 +23,8 @@ import (
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/internal/apptest"
-	"github.com/shruggr/skein/gohost/internal/arctest"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
+	"github.com/shruggr/skein/gohost/testsupport/arctest"
 )
 
 // colorEnv: the variable naming a skein-1color folder (its etc/app.json and its built bin/*.wasm).

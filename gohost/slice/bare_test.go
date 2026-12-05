@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/internal/apptest"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
 // A bare-host BRC-22 /submit and BRC-24 /lookup routed by topic (BUILD-host H2): the instance whose

@@ -3,7 +3,7 @@ package slice
 // The header follower (agent-env plans/opns-overlay/plan-real-chain.md 2b, 2e; build-real-chain-1.md
 // 1a) end to end: the whole host as host.Start makes it, the real kernel and chain node, the overlay
 // demo app, and go-chaintracks' own client (`client.New`, as the binary uses it) reading a stand-in
-// chaintracks service over HTTP (internal/chaintest Tracks). Every header is made here (chaintest);
+// chaintracks service over HTTP (testsupport/chaintest Tracks). Every header is made here (chaintest);
 // the host takes headers ONLY through the follower.
 //
 // SKEIN_HEADERS_MEASURE=N (e.g. 100000) runs TestHeadersMeasure: N regtest headers filled from zero
@@ -25,7 +25,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/headers"
-	"github.com/shruggr/skein/gohost/internal/chaintest"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
 // follow: a follower over tracks for e's host (pages of page; interval iv), started.

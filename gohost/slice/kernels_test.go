@@ -17,9 +17,9 @@ import (
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/internal/apptest"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/kernelwasm"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
 // The kernels the pool throws away (a measurement, SKEIN_E1_MEASURE): which flow makes a kernel pass
