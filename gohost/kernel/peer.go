@@ -51,6 +51,12 @@ func (k *Kernel) request(op string, v []byte) ([]byte, error) {
 			return nil, errors.New("this host answers no chain")
 		}
 		return k.peers.Chain(v)
+	case "facts":
+		// The facts service: the program's `events` query in, {rows} out, as they are.
+		if k.peers.Facts == nil {
+			return nil, errors.New("this host answers no facts")
+		}
+		return k.peers.Facts(v)
 	}
 	return nil, fmt.Errorf("this host answers no %s", op)
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -262,6 +263,11 @@ var appRows = []any{
 	map[string]any{"kind": "request", "path": "/submit-no", "role": "anyone", "checks": []any{"chain.beef"}, "callback": "next/no", "answer": "/read"},
 	// plan-facts-index step 5: the app's code emits next/watching/<the body> (next.wasm `handle`).
 	map[string]any{"kind": "request", "path": "/watch", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
+	// S1: the facts service (an instance granted it reads the facts of the instance the host wired to it).
+	map[string]any{"kind": "read", "path": "/facts", "role": "anyone", "handler": "next.main.factsevents"},
+	map[string]any{"kind": "request", "path": "/factscheck", "role": "anyone", "checks": []any{"next.main.factsevents"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "path": "/keep", "role": "anyone", "checks": []any{"next.main.factskeep"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "path": "/factsstep", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.factsstep"},
 }
 
 func rawCID(b []byte) cid.Cid {
@@ -271,7 +277,12 @@ func rawCID(b []byte) cid.Cid {
 
 // app: an instance h of the test app (granted the chain service) made with the `append` op, then
 // Recover, and (record) its instance record — the shape deliver's tests use.
-func (v *env) app(h string, record bool) {
+func (v *env) app(h string, record bool) { v.appWith(h, record, []any{"chain"}) }
+
+// appGranted: an instance h of the test app (with its instance record) whose app holds services.
+func (v *env) appGranted(h string, services []any) { v.appWith(h, true, services) }
+
+func (v *env) appWith(h string, record bool, services []any) {
 	t := v.t
 	t.Helper()
 	wasm, err := os.ReadFile(filepath.Join(root, "kernel-zig", "test", "call", "next.wasm"))
@@ -285,7 +296,7 @@ func (v *env) app(h string, record bool) {
 		prog := put(map[string]any{"kind": "program", "name": "next", "app": "next", "code": map[string]any{"wasm": rawCID(wasm)}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
 		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
 		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "domain": "example.com", "routes": appRows,
-			"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": []any{"chain"}}})
+			"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": services}})
 		ok(w.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}))
 		return nil
 	})
@@ -433,11 +444,19 @@ func has(b []byte, parts ...string) bool {
 
 // adminPost: POST /instances over the admin socket at sock (what cmd/skein create sends).
 func adminPost(sock, handle, image string) ([]byte, error) {
+	return adminPostBody(sock, map[string]any{"handle": handle, "image": image})
+}
+
+// adminPostBody: POST /instances with body (JSON) over the admin socket at sock.
+func adminPostBody(sock string, body map[string]any) ([]byte, error) {
 	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
 	}}}
-	body := fmt.Sprintf(`{"handle": %q, "image": %q}`, handle, image)
-	resp, err := client.Post("http://skein/instances", "application/json", strings.NewReader(body))
+	req, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Post("http://skein/instances", "application/json", bytes.NewReader(req))
 	if err != nil {
 		return nil, err
 	}

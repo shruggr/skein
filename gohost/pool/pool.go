@@ -75,6 +75,10 @@ type Config struct {
 	// instance and is the only way to borrow a kernel while answering (from.View: never waits).
 	// Nil: "this host answers no chain". A kernel borrowed by from.View has no chain peer.
 	Chain func(ctx context.Context, from *Asker, v []byte) ([]byte, error)
+	// Facts answers the kernel's `facts` request (the facts of the instance the host wires to the
+	// requesting one), as Chain: on the requesting kernel's goroutine, from the only way to borrow
+	// a kernel while answering. Nil: "this host answers no facts".
+	Facts func(ctx context.Context, from *Asker, v []byte) ([]byte, error)
 	// Notices: THE ONE PATH of every notice. Called after every frame that raised any, on the
 	// frame's goroutine, in the order the kernel raised them, whatever the frame answered (the
 	// kernel raises an emit only after its save, and an `answered` names an entry already in the
@@ -367,7 +371,7 @@ func (p *Pool) with(ctx context.Context, handle string, nested, writer bool, ope
 		return err
 	}
 	c := &call{p: p, ctx: ctx, handle: handle, k: k, nested: nested, writer: writer}
-	if !nested && p.cfg.Chain != nil {
+	if !nested && (p.cfg.Chain != nil || p.cfg.Facts != nil) {
 		c.asker = &Asker{c: c}
 	}
 	broken := true

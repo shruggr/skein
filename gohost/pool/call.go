@@ -32,12 +32,18 @@ func (c *call) peers() kernel.Peers {
 	if p.cfg.Wallet != nil {
 		ps.Wallet = func(frame []byte) ([]byte, error) { return p.cfg.Wallet(c.ctx, c.handle, frame), nil }
 	}
-	if c.asker != nil {
-		a := c.asker
+	if a := c.asker; a != nil && p.cfg.Chain != nil {
 		ps.Chain = func(v []byte) ([]byte, error) {
 			a.live = true
 			defer func() { a.live = false }()
 			return p.cfg.Chain(c.ctx, a, v)
+		}
+	}
+	if a := c.asker; a != nil && p.cfg.Facts != nil {
+		ps.Facts = func(v []byte) ([]byte, error) {
+			a.live = true
+			defer func() { a.live = false }()
+			return p.cfg.Facts(c.ctx, a, v)
 		}
 	}
 	ps.Notify = func(op string, v []byte) {
@@ -205,7 +211,8 @@ func (w *Writer) Commit(ready dagcbor.Raw) (Committed, error) {
 
 // ------------------------------------------------------------------ Asker: borrowing while answering
 
-// Asker: the instance whose kernel is waiting in a chain request; valid while that request runs.
+// Asker: the instance whose kernel is waiting in a chain or facts request; valid while that request
+// runs.
 type Asker struct {
 	c    *call
 	live bool // its request is running

@@ -292,7 +292,8 @@ func (h *Host) start(ctx context.Context) error {
 	}
 	// 5, 6. The pool, the chain service, delivery, the maker, the front, through one sink. With no
 	// node: no chain service, no delivery; the pool answers no chain and the sink is the front's.
-	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.Answer, Log: h.log, Stopped: h.Stopped}
+	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.Answer, Log: h.log, Stopped: h.Stopped,
+		Facts: h.answerFacts} // S1: the wired instance's facts (facts.go)
 	hook := c.Notices // H1: a product's, after the stock consumers
 	h.tp = newTopics(h)
 	if h.nodeLess {

@@ -19,6 +19,10 @@ type Peers struct {
 	// callback}), a dag-cbor map out, or an error whose text the kernel carries. It
 	// must use ANOTHER Kernel. Nil: "this host answers no chain".
 	Chain func(v []byte) ([]byte, error)
+	// Facts answers the facts service's request: the program's `events` query (dag-cbor) in, a
+	// dag-cbor map {rows} out, or an error whose text the kernel carries. It must use ANOTHER Kernel.
+	// Nil: "this host answers no facts".
+	Facts func(v []byte) ([]byte, error)
 	// Notify: emit and answered (dag-cbor), say and panic (text).
 	Notify func(op string, v []byte)
 }

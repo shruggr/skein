@@ -4,13 +4,17 @@
 // instance, list instances, stop and start one (BUILD-host H5). These are host operations, never kernel
 // requests.
 //
-//	POST /instances        {"handle": "<text>", "image": "<absolute folder>"}
-//	                       → 201 {"handle", "entry", "genesis", "tree", "apps", "own_chain", "stopped"}
+//	POST /instances        {"handle": "<text>", "image": "<absolute folder>", "facts"?: "<handle>"}
+//	                       → 201 {"handle", "entry", "genesis", "tree", "apps", "own_chain", "stopped", "facts"?}
 //	GET  /instances        → 200 {"instances": [<the same shape>, …]}  (handle byte order)
 //	POST /instances/stop   {"handle": "<text>"} → 200 {"handle", "stopped": true}
 //	POST /instances/start  {"handle": "<text>"} → 200 {"handle", "stopped": false}
 //
 // Stop and start: 404 {"error"} no such instance; 422 {"error"} the chain node (never stopped).
+//
+// "facts" (BUILD-pool-services S1): the instance whose facts the new one reads through the kernel's
+// `facts` service, written in the host's own record of it at its making (host.CreateReading); "" is
+// 400. Shown as "facts" wherever an instance is.
 //
 // Errors are JSON: 400 {"error"} a malformed request; 409 {"error"} the instance exists or is being
 // created; 422 {"refused"} the kernel's refusal, its text exactly as given; 422 {"error"} a folder
@@ -76,18 +80,21 @@ type Instance struct {
 	Apps     []string `json:"apps"`
 	OwnChain bool     `json:"own_chain"`
 	Stopped  bool     `json:"stopped"`
+	Facts    string   `json:"facts,omitempty"`
 }
 
-func shape(in boot.Instance, stopped bool) Instance {
-	return Instance{Handle: in.Handle, Entry: in.Entry.String(), Genesis: in.Genesis.String(), Tree: in.Tree.String(), Apps: in.Apps, OwnChain: in.OwnChain, Stopped: stopped}
+func shape(in boot.Instance, stopped bool, facts string) Instance {
+	return Instance{Handle: in.Handle, Entry: in.Entry.String(), Genesis: in.Genesis.String(), Tree: in.Tree.String(), Apps: in.Apps, OwnChain: in.OwnChain, Stopped: stopped, Facts: facts}
 }
 
-// States: the host's stop and start of an instance (host.Host). Nil: the stop and start requests are
-// answered 404.
+// States: the host's stop and start of an instance, and its facts wiring (host.Host). Nil: the stop
+// and start requests are answered 404, and a create naming "facts" is 422.
 type States interface {
 	Stopped(handle string) bool
 	StopInstance(ctx context.Context, handle string) error
 	StartInstance(ctx context.Context, handle string) error
+	CreateReading(ctx context.Context, handle, image, facts string) (boot.Instance, error)
+	FactsOf(handle string) (string, bool, error)
 }
 
 // HandleRequest: the body of POST /instances/stop and /instances/start.
@@ -99,11 +106,19 @@ type HandleRequest struct {
 type CreateRequest struct {
 	Handle *string `json:"handle"`
 	Image  *string `json:"image"`
+	Facts  *string `json:"facts"`
 }
 
 // Handler: the admin requests over m and the host's states st.
 func Handler(m *boot.Maker, st States) http.Handler {
 	stopped := func(h string) bool { return st != nil && st.Stopped(h) }
+	factsOf := func(h string) string {
+		if st == nil {
+			return ""
+		}
+		t, _, _ := st.FactsOf(h)
+		return t
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /instances", func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
@@ -127,13 +142,26 @@ func Handler(m *boot.Maker, st States) http.Handler {
 			return
 		}
 		// A creation, once begun, finishes (or clears what it left) even if the caller goes away.
-		in, err := m.Create(context.WithoutCancel(r.Context()), *req.Handle, *req.Image)
+		ctx := context.WithoutCancel(r.Context())
+		var in boot.Instance
+		switch {
+		case req.Facts == nil:
+			in, err = m.Create(ctx, *req.Handle, *req.Image)
+		case *req.Facts == "":
+			reply(w, http.StatusBadRequest, map[string]any{"error": "\"facts\" names no instance"})
+			return
+		case st == nil:
+			reply(w, http.StatusUnprocessableEntity, map[string]any{"error": "this host wires no facts"})
+			return
+		default:
+			in, err = st.CreateReading(ctx, *req.Handle, *req.Image, *req.Facts)
+		}
 		if err != nil {
 			status, body := failure(err)
 			reply(w, status, body)
 			return
 		}
-		reply(w, http.StatusCreated, shape(in, stopped(in.Handle)))
+		reply(w, http.StatusCreated, shape(in, stopped(in.Handle), factsOf(in.Handle)))
 	})
 	mux.HandleFunc("GET /instances", func(w http.ResponseWriter, r *http.Request) {
 		l, err := m.List()
@@ -143,7 +171,7 @@ func Handler(m *boot.Maker, st States) http.Handler {
 		}
 		out := make([]Instance, 0, len(l))
 		for _, in := range l {
-			out = append(out, shape(in, stopped(in.Handle)))
+			out = append(out, shape(in, stopped(in.Handle), factsOf(in.Handle)))
 		}
 		reply(w, http.StatusOK, map[string]any{"instances": out})
 	})
