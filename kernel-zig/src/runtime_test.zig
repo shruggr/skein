@@ -332,6 +332,13 @@ const World = struct {
     chain_events: ?Value = null,
     chain_rows: []const Value = &.{},
     chain_n: u8 = 0,
+    /// The stand-in for the host's facts service (`Peers.facts`, facts_): every query it was asked
+    /// (dag-cbor), and what it answers — `facts_fail` a failure text; `facts_answer` as given; else
+    /// {rows: facts_rows}.
+    facts_asked: std.ArrayListUnmanaged([]const u8) = .empty,
+    facts_fail: ?[]const u8 = null,
+    facts_answer: ?Value = null,
+    facts_rows: []const Value = &.{},
 
     fn a(w: *World) std.mem.Allocator {
         return w.arena.allocator();
@@ -378,6 +385,15 @@ const World = struct {
         try t.put("ticket", .{ .bytes = try al.dupe(u8, &([_]u8{w.chain_n} ** 16)) });
         var m = cbor.MapBuilder.init(al);
         try m.put("pass", t.value());
+        return .{ .answer = m.value() };
+    }
+    fn facts_(ctx: *anyopaque, al: std.mem.Allocator, q: Value) anyerror!scheduler.PeerAnswer {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        try w.facts_asked.append(w.a(), try cbor.encode(w.a(), q));
+        if (w.facts_fail) |t| return .{ .failed = t };
+        if (w.facts_answer) |v| return .{ .answer = v };
+        var m = cbor.MapBuilder.init(al);
+        try m.put("rows", .{ .array = try al.dupe(Value, w.facts_rows) });
         return .{ .answer = m.value() };
     }
     /// WP-K5: the i-th request the chain service was asked, decoded.
@@ -476,7 +492,7 @@ const World = struct {
         if (services) |sv| try g.put("services", sv);
         try testing.expect(logm.isGenesis(g.value()));
         const gc = try s.put(a_, g.value());
-        w.rt = try scheduler.Runtime.init(gpa, s, w.run, .{ .ctx = w, .wallet = wallet_, .on_answer = onAnswer, .say = say, .chain = chain_ });
+        w.rt = try scheduler.Runtime.init(gpa, s, w.run, .{ .ctx = w, .wallet = wallet_, .on_answer = onAnswer, .say = say, .chain = chain_, .facts = facts_ });
         var e = cbor.MapBuilder.init(a_);
         try e.put("kind", cbor.string("log"));
         try e.put("prev", .null);
@@ -1682,7 +1698,7 @@ const Kern = struct {
         return .{ .ctx = w, .wallet = World.wallet_, .on_answer = World.onAnswer, .say = World.say };
     }
     fn viewPeers(w: *World) scheduler.Peers {
-        return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain = World.chain_ };
+        return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain = World.chain_, .facts = World.facts_ };
     }
 
     /// A writer at the backend's pointer; null: refused (the reason in `why`), nothing open.
@@ -3049,7 +3065,7 @@ test "WP-K5: root's grant takes the chain service; an unknown service is refused
     try gb.put("op", S("add"));
     try gb.put("service", bad.value());
     const r = try w.check(try signedBy(a, kk().root, "/kernel/grant", try cbor.encode(a, gb.value()), "g2"));
-    try refusedNaming(r, 400, "ERR_KERNEL_OP", "service \"oracle\": not a kernel service (signer, chain)");
+    try refusedNaming(r, 400, "ERR_KERNEL_OP", "service \"oracle\": not a kernel service (signer, chain, facts)");
 }
 
 // ---------------------------------------------------------------- WP-K9: what an open costs
@@ -3537,4 +3553,130 @@ test "overlay-facts step 1: the chain import in an instance with its own app cha
     w.chain_rows = &.{try row(w.a(), &.{.{ "name", S("chain/tip") }})};
     try testing.expectEqualStrings("rows 0 -", try seenBy(w, "/state"));
     try testing.expectEqual(@as(usize, 0), w.chain_asked.items.len);
+}
+
+// ---------------------------------------------------------------- the facts service (S1-a)
+
+/// Rows over the facts service: checks, a recheck, a read handler and a step using the `facts` import
+/// (test program next's factsevents, factskeep, factsstep).
+fn factsRows(a: std.mem.Allocator) ![]const Value {
+    var rows = std.array_list.Managed(Value).init(a);
+    try rows.appendSlice(try startRows(a));
+    const any = .{ "role", S("anyone") };
+    const req = .{ "kind", S("request") };
+    try rows.appendSlice(&.{
+        try row(a, &.{ req, .{ "path", S("/facts") }, any, .{ "checks", try strs(a, &.{"next.main.factsevents"}) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ req, .{ "path", S("/facts-keep") }, any, .{ "checks", try strs(a, &.{"next.main.factskeep"}) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ req, .{ "path", S("/facts-recheck") }, any, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "recheck", S("next.main.factsevents") }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ req, .{ "path", S("/facts-step") }, any, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.factsstep") } }),
+        try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/facts-read") }, any, .{ "handler", S("next.main.factsevents") } }),
+    });
+    return rows.items;
+}
+
+/// A world over factsRows; `granted`: next holds the facts service.
+fn factsWorld(granted: bool) !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var g: ?Value = null;
+    if (granted) {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("next", try strs(a, &.{"facts"}));
+        g = m.value();
+    }
+    return World.initFull(testing.allocator, try factsRows(a), true, &.{}, g);
+}
+
+/// A kernel call of `factsevents` with `frame`: what it answered ({rows} | {error}).
+fn factsCall(w: *World, frame: Value) !Value {
+    const a = w.a();
+    const cr = try w.rt.call(a, w.prog, "factsevents", try cbor.encode(a, try row(a, &.{.{ "frame", frame }})), null, 1);
+    try testing.expect(cr.ok);
+    return cbor.decode(a, (scheduler.Answer.of(a, cr.result) orelse return error.NoAnswer).body);
+}
+
+test "S1-a: the facts import — the wired instance's facts through the host's facts service in a check, a read and a kernel call, any names; the query as given, no instance named; refused in a step and a recheck; the grant, the query and the answer checked; nothing recorded" {
+    const w = try factsWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    const tip0 = try w.tip();
+    const blocks0 = w.mem.blocks.count();
+    try testing.expectEqualStrings("rows 0 -", try seenBy(w, "/facts"));
+    w.facts_rows = &.{try row(a, &.{ .{ "name", S("next/ping") }, .{ "record", try row(a, &.{.{ "state", S("applied") }}) } })};
+    try testing.expectEqualStrings("rows 1 next/ping", try seenBy(w, "/facts"));
+    // The request: exactly the program's query (no op, no instance).
+    const q0 = try cbor.decode(a, w.facts_asked.items[0]);
+    try testing.expectEqual(@as(usize, 2), q0.map.len);
+    try testing.expectEqualStrings("next/ping", q0.get("name").?.string);
+    try testing.expect(q0.get("latest").?.bool);
+    // A read row's handler.
+    const rd = try w.check(try plain(a, "/facts-read", ""));
+    try testing.expect(rd == .read);
+    const rows = (try cbor.decode(a, rd.read.answer.body)).get("rows").?;
+    try testing.expectEqual(@as(usize, 1), rows.array.len);
+    try testing.expectEqualStrings("applied", rows.array[0].get("record").?.get("state").?.string);
+    // A kernel call, by prefix: any name (not only chain/).
+    const pre = try factsCall(w, try row(a, &.{.{ "prefix", S("ov/topic/output/") }}));
+    try testing.expectEqual(@as(usize, 1), pre.get("rows").?.array.len);
+    try testing.expectEqualStrings("ov/topic/output/", (try cbor.decode(a, w.facts_asked.items[w.facts_asked.items.len - 1])).get("prefix").?.string);
+    const asked = w.facts_asked.items.len;
+    // Nothing recorded by the reads.
+    try expectUnwritten(w, tip0, blocks0);
+    // A step: refused.
+    const st = try w.arrive(try plain(a, "/facts-step", "x"));
+    try testing.expectEqualStrings("facts: a step reads only what its instance holds", (try bodyOf(a, st.answer)).get("error").?.string);
+    // A recheck: refused (the COMMIT's refusal carries what the recheck saw).
+    const rc = try w.check(try plain(a, "/facts-recheck", "x"));
+    const ro = try w.commit(rc.ready);
+    try testing.expect(ro == .refused);
+    try testing.expectEqualStrings("error facts: a step reads only what its instance holds", ro.refused.reason);
+    try testing.expectEqual(asked, w.facts_asked.items.len);
+    // The query: only an `events` query.
+    const want = "facts: want {name: <a name> | prefix: <a name prefix>, after?, limit?, latest?}";
+    try testing.expectEqualStrings(want, (try factsCall(w, try row(a, &.{.{ "latest", .{ .bool = true } }}))).get("error").?.string);
+    try testing.expectEqualStrings(want, (try factsCall(w, try row(a, &.{ .{ "name", S("a") }, .{ "prefix", S("b") } }))).get("error").?.string);
+    try testing.expectEqual(asked, w.facts_asked.items.len);
+    // The service's answer: a map with an array `rows`; its failure's text; none.
+    w.facts_answer = try row(a, &.{.{ "nope", cbor.int(1) }});
+    try testing.expectEqualStrings("error facts: the facts service answered no {rows: [...]}", try seenBy(w, "/facts"));
+    w.facts_answer = null;
+    w.facts_fail = "no instance wired";
+    try testing.expectEqualStrings("error facts: the facts service failed: no instance wired", try seenBy(w, "/facts"));
+    w.facts_fail = null;
+    w.rt.peers.facts = null;
+    try testing.expectEqualStrings("error facts: this host has no facts service", try seenBy(w, "/facts"));
+    // Without the grant: the service is never asked.
+    const nog = try factsWorld(false);
+    defer nog.deinit();
+    try testing.expectEqualStrings("error facts: next does not hold the facts service", try seenBy(nog, "/facts"));
+    try testing.expectEqual(@as(usize, 0), nog.facts_asked.items.len);
+    // The chain service's grant is not the facts service's.
+    const chg = try k5World(true, &.{});
+    defer chg.deinit();
+    const c = try chg.rt.call(chg.a(), chg.prog, "factsevents", try cbor.encode(chg.a(), try row(chg.a(), &.{})), null, 1);
+    try testing.expect(c.ok);
+    try testing.expectEqualStrings("facts: next does not hold the facts service", (try cbor.decode(chg.a(), (scheduler.Answer.of(chg.a(), c.result) orelse return error.NoAnswer).body)).get("error").?.string);
+}
+
+test "S1-a: a check keeps what it read of the wired instance as its own block — named in pass.blocks, written with the entry, in door.blocks; the log replays and rebuilds to the same state with no facts service" {
+    const w = try factsWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    const rec = try row(a, &.{ .{ "state", S("applied") }, .{ "outputsToAdmit", .{ .array = try a.dupe(Value, &.{cbor.int(0)}) } } });
+    w.facts_rows = &.{try row(a, &.{ .{ "name", S("next/ping") }, .{ "record", rec } })};
+    const want = try cbor.cidOfValue(a, rec);
+    try testing.expect((try w.store().get(a, want)) == null);
+    const r = try w.arrive(try plain(a, "/facts-keep", "x"));
+    try testing.expectEqualStrings("finished", r.state);
+    // The block is the instance's own now, and the entry lists it.
+    try testing.expect((try w.store().get(a, want)) != null);
+    const e = (try w.store().get(a, r.entry)).?;
+    const listed = e.get("door").?.get("blocks").?.array;
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualSlices(u8, want, Value.cidOf(listed[0]).?);
+    try testing.expectEqual(@as(usize, 1), w.facts_asked.items.len); // the check only; the step reads nothing of it
+    w.rt.peers.facts = null;
+    try w.expectReplayAndRebuildSame();
+    try testing.expectEqual(@as(usize, 1), w.facts_asked.items.len);
 }

@@ -27,7 +27,9 @@ export interface Peers {
   /**
    * The kernel's blocking requests: `wallet` (v: dag-cbor bytes of a BRC-100 wire frame) and, WP-K5, `chain`
    * (v: dag-cbor {op: "register", body, callback} → {pass: {ticket: bytes(16)}} | {reject: {status, code?, reason}};
-   * {op: "events", name | prefix, after?, limit?, latest?} → {rows: [{name, place, cid, record}]}, the node's facts).
+   * {op: "events", name | prefix, after?, limit?, latest?} → {rows: [{name, place, cid, record}]}, the node's facts)
+   * and `facts` (v: dag-cbor `events` query {name | prefix, after?, limit?, latest?} → {rows: [...]}, the facts of
+   * the instance the host wires to this one; in the browser there is none).
    * `{error}`: the request failed (its text reaches the refusal).
    */
   request?(op: string, v: Uint8Array): { ok: Uint8Array } | { error: string };

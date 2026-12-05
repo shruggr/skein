@@ -141,7 +141,7 @@ pub fn apply(a: std.mem.Allocator, s: Store, op: []const u8, role: []const u8, k
 // kernel service:
 //
 //   calls?:    {<caller>: {<callee>: [<name> …]}}   names sorted, unique; "*" among them: any name
-//   services?: {<caller>: [<service> …]}           sorted, unique; those defined: "signer", "chain"
+//   services?: {<caller>: [<service> …]}           sorted, unique; those defined: "signer", "chain", "facts"
 //
 // A caller or callee is an installed app's name. Written by root's `grant` operation
 // ({op, calls: {caller, callee, name}} / {op, service: {caller, service}}) and by the genesis's
@@ -157,8 +157,11 @@ pub const SIGNER = "signer";
 /// WP-K5: the chain service — `chain.beef` on a handler-less row and the `chain` program import
 /// (scheduler.zig): the instance's own app `chain`, or, with none, the install's node the host wires.
 pub const CHAIN = "chain";
+/// The facts service — the `facts` program import (scheduler.zig): a read of the facts of ANOTHER
+/// instance of the host, the one the host wires to this instance (the kernel names none).
+pub const FACTS = "facts";
 /// The kernel services that may be granted.
-pub const services_known = [_][]const u8{ SIGNER, CHAIN };
+pub const services_known = [_][]const u8{ SIGNER, CHAIN, FACTS };
 
 /// Whether `s` names a caller or callee: an app's name — the manifest's name grammar
 /// (src/host/manifest.ts NAME): [a-z0-9][a-z0-9._-]*. (Roles keep `isName`, with no dot: a role is
@@ -424,4 +427,9 @@ test "kernel services: granted per caller, only known ones" {
     rec = (try serviceChanged(a, rec, "add", "overlay", CHAIN)).?;
     try std.testing.expect(holdsService(rec, "overlay", CHAIN));
     try std.testing.expect(!holdsService(rec, "overlay", SIGNER));
+    // The facts service, granted beside them.
+    try std.testing.expect(isService("facts"));
+    rec = (try serviceChanged(a, rec, "add", "pool", FACTS)).?;
+    try std.testing.expect(holdsService(rec, "pool", FACTS));
+    try std.testing.expect(!holdsService(rec, "pool", CHAIN));
 }

@@ -44,7 +44,9 @@
 //
 // Imports: `skein_engine` (engine_v8.zig), `skein_store` (web_store.zig), and `skein_peer`:
 // request(op, v) → the answer (blocking: `wallet`, the signer; WP-K5 `chain`, the chain service —
-// v dag-cbor {op: "register", body, callback} | {op: "events", …query} → {rows}), notify(op, v) (emit: an event for the host to
+// v dag-cbor {op: "register", body, callback} | {op: "events", …query} → {rows}; `facts`, the facts
+// service — v the program's `events` query → {rows} of the instance the host wires to this one),
+// notify(op, v) (emit: an event for the host to
 // carry out; answered: a request's thread came to rest after its commit; say), take.
 const std = @import("std");
 const cbor = @import("cbor");
@@ -171,16 +173,17 @@ export fn skein_open(store: u32) i32 {
         .say = pSay,
         .now_ns = pNow,
         .chain = pChain,
+        .facts = pFacts,
     });
 }
 
 /// A view: read only, over the shim's store `store` (the host's view of the instance's set: its reads
-/// at one snapshot). Its peers: the wallet (the brc104 and signed checks), the chain service (WP-K5)
-/// and say; nothing is emitted from a view.
+/// at one snapshot). Its peers: the wallet (the brc104 and signed checks), the chain service (WP-K5),
+/// the facts service and say; nothing is emitted from a view.
 export fn skein_open_view(store: u32) i32 {
     if (sess != null) return fail("already open");
     const s = WebStore.open(gpa, store, true) catch |err| return fail(@errorName(err));
-    return begin(s, .view, .{ .ctx = @ptrCast(s), .wallet = pWallet, .say = pSay, .chain = pChain });
+    return begin(s, .view, .{ .ctx = @ptrCast(s), .wallet = pWallet, .say = pSay, .chain = pChain, .facts = pFacts });
 }
 
 /// The session over `s`, or the refusal: on any failure `s` is dropped (never committed: a refused
@@ -246,6 +249,16 @@ fn pWallet(_: *anyopaque, a: std.mem.Allocator, fr: []const u8) anyerror![]u8 {
 /// carried (the refusal or the import's error names it).
 fn pChain(_: *anyopaque, a: std.mem.Allocator, req: Value) anyerror!scheduler.PeerAnswer {
     const v = request(a, "chain", req) catch |err| switch (err) {
+        error.PeerError => return .{ .failed = try a.dupe(u8, last_peer_error) },
+        else => return err,
+    };
+    return .{ .answer = v };
+}
+
+/// The facts service: the request's `v` is the program's `events` query itself; the host answers
+/// {rows: [...]} from the instance it wires to this one; a host failure's text is carried.
+fn pFacts(_: *anyopaque, a: std.mem.Allocator, query: Value) anyerror!scheduler.PeerAnswer {
+    const v = request(a, "facts", query) catch |err| switch (err) {
         error.PeerError => return .{ .failed = try a.dupe(u8, last_peer_error) },
         else => return err,
     };

@@ -17,7 +17,11 @@
 //                  service, v dag-cbor {op: "register", body, callback}
 //                  → {pass: {ticket}} | {reject: {status, code?,
 //                  reason}}; {op: "events", …query} → {rows}, the
-//                  node's facts; a host with no `request` answers
+//                  node's facts; facts: the facts service, v the
+//                  program's `events` query {name | prefix, …} →
+//                  {rows} of the instance the host wires to this
+//                  one (none in the browser: no other instance);
+//                  a host with no `request` answers
 //                  every op "this host answers no <op>"), notify(op, v) (emit:
 //                  a message or an event to carry out; say, panic)
 //

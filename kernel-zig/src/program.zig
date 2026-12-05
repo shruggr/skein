@@ -54,6 +54,15 @@
 //                                  only (a check at CHECK, a read, a kernel call): refused in a step
 //                                  and a recheck (a step reads only what its instance holds); never
 //                                  recorded. The calling app holds the `chain` service (grants.zig)
+//   facts(query, len, out, cap) → n  the facts of ANOTHER instance of the host — the one the host
+//                                  wires to this one (the kernel names none and sends none): the
+//                                  dag-cbor `events` query {name | prefix, after?, limit?, latest?}
+//                                  → the rows `events` answers ([{name, place, cid, record}]) of
+//                                  that instance's index, as the host's facts service answers it.
+//                                  Any names. For an unlogged call only (a check at CHECK, a read, a
+//                                  kernel call): refused in a step and a recheck (a step reads only
+//                                  what its instance holds); never recorded. The calling app holds
+//                                  the `facts` service (grants.zig)
 // putblock also takes bitcoin-tx / bitcoin-block (dbl-sha2-256) CIDs. The `deadline` and
 // `authfetch` imports are gone (skein next): a module importing them still links (wasi.zig `bind`:
 // an unknown name), and a call answers 52.
@@ -109,10 +118,16 @@ pub const Host = struct {
     off: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void = noOff,
     /// WP-K5 (overlay-facts step 1): the node's facts, dag-cbor {op: "events", …query} → the rows.
     chain: *const fn (imp: *Imports, frame: []const u8) Err![]const u8 = noChain,
+    /// The wired instance's facts, a dag-cbor `events` query → the rows.
+    facts: *const fn (imp: *Imports, query: []const u8) Err![]const u8 = noFacts,
 };
 
 fn noChain(imp: *Imports, _: []const u8) Err![]const u8 {
     return imp.failWith("chain: this host has no chain service");
+}
+
+fn noFacts(imp: *Imports, _: []const u8) Err![]const u8 {
+    return imp.failWith("facts: this host has no facts service");
 }
 
 fn noCallAs(imp: *Imports, _: []const u8, _: []const u8, _: []const u8, _: []const u8) Err![]const u8 {
@@ -438,6 +453,7 @@ pub const Imports = struct {
             },
             .wallet => return imp.out(p, try h.wallet(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
             .chain => return imp.out(p, try h.chain(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
+            .facts => return imp.out(p, try h.facts(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
             .emit => return imp.out(p, try h.emit(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
             .call => {
                 const prog = try imp.alloc.dupe(u8, try imp.cidAt(p, a[0], a[1]));

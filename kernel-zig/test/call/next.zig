@@ -16,6 +16,11 @@
 //!               saying what it saw — {reject: {status: 418, code: "ERR_SEEN", reason: "rows <n>
 //!               <last row's name | ->" | "error <the import's error>"}}; as a read or a plain call,
 //!               {status: 200, body: dag-cbor {rows} | {error}}
+//!   factsevents the `facts` import (the facts of the instance the host wires to this one) with the
+//!               arg's `frame` (default {name: "next/ping", latest: true}): answered as chainevents
+//!   factskeep   a check: the `facts` import with the default query; no row → the same refusal as
+//!               factsevents; else the last row's record put as this instance's own block and named:
+//!               {pass: {blocks: [<its CID>]}}
 //! As a step (input kind "step"), by `args.fn`:
 //!   handle      {status: 200, type: "application/cbor", body: dag-cbor {path, caller?, body?}};
 //!               path /spend advances next/spent; path /ping emits the fact next/ping; path /watch
@@ -33,6 +38,7 @@
 //!   emitkey     emits a message to a key: answers with the error
 //!   event       an event row's handler: advances next/event to the event record
 //!   chainstep   (overlay-facts step 1) the `chain` import from a step: answers {rows} | {error}
+//!   factsstep   the `facts` import from a step: answers {rows} | {error}
 const std = @import("std");
 const cbor = @import("cbor");
 const Value = cbor.Value;
@@ -51,6 +57,7 @@ const sk = struct {
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
     extern "skein" fn chain(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn facts(query: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
 };
 
@@ -150,6 +157,30 @@ fn chainEvents(a: std.mem.Allocator, frame: ?Value) Seen {
     const n = sk.chain(b.ptr, @intCast(b.len), &scratch, 0);
     if (n < 0) return .{ .err = a.dupe(u8, lastError()) catch fail("oom") };
     return .{ .rows = cbor.decode(a, result(a, n, "chain")) catch fail("decode") };
+}
+
+/// The `facts` import with `query` (null: {name: "next/ping", latest: true}): the decoded rows, or the
+/// error text.
+fn factsEvents(a: std.mem.Allocator, query: ?Value) Seen {
+    const q = query orelse blk: {
+        var m = cbor.MapBuilder.init(a);
+        m.put("name", cbor.string("next/ping")) catch fail("oom");
+        m.put("latest", .{ .bool = true }) catch fail("oom");
+        break :blk m.value();
+    };
+    const b = cbor.encode(a, q) catch fail("encode");
+    const n = sk.facts(b.ptr, @intCast(b.len), &scratch, 0);
+    if (n < 0) return .{ .err = a.dupe(u8, lastError()) catch fail("oom") };
+    return .{ .rows = cbor.decode(a, result(a, n, "facts")) catch fail("decode") };
+}
+
+/// A check's refusal saying what it saw.
+fn seenRefusal(a: std.mem.Allocator, seen: Seen) Value {
+    var r = cbor.MapBuilder.init(a);
+    r.put("status", cbor.int(418)) catch fail("oom");
+    r.put("code", cbor.string("ERR_SEEN")) catch fail("oom");
+    r.put("reason", cbor.string(seenText(a, seen))) catch fail("oom");
+    return wrap(a, "reject", r.value());
 }
 
 fn seenText(a: std.mem.Allocator, x: Seen) []const u8 {
@@ -282,6 +313,10 @@ pub fn main() u8 {
         answer(a, seenValue(a, chainEvents(a, null)));
         return 0;
     }
+    if (std.mem.eql(u8, func, "factsstep")) {
+        answer(a, seenValue(a, factsEvents(a, null)));
+        return 0;
+    }
     fail("no such fn");
 }
 
@@ -337,6 +372,29 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
             m.put("status", cbor.int(200)) catch fail("oom");
             m.put("body", .{ .bytes = cbor.encode(a, seenValue(a, seen)) catch fail("encode") }) catch fail("oom");
             write(a, m.value());
+        }
+    } else if (std.mem.eql(u8, func, "factsevents")) {
+        const frame: ?Value = if (arg == .map) (if (arg.get("frame")) |f| (if (f == .map) f else null) else null) else null;
+        const seen = factsEvents(a, frame);
+        if (in.get("check") != null) {
+            write(a, seenRefusal(a, seen));
+        } else {
+            var m = cbor.MapBuilder.init(a);
+            m.put("status", cbor.int(200)) catch fail("oom");
+            m.put("body", .{ .bytes = cbor.encode(a, seenValue(a, seen)) catch fail("encode") }) catch fail("oom");
+            write(a, m.value());
+        }
+    } else if (std.mem.eql(u8, func, "factskeep")) {
+        const seen = factsEvents(a, null);
+        const items: []const Value = switch (seen) {
+            .rows => |r| if (r == .array) r.array else &.{},
+            .err => &.{},
+        };
+        if (items.len == 0) {
+            write(a, seenRefusal(a, seen));
+        } else {
+            const c = putValue(a, items[items.len - 1].get("record") orelse Value.null);
+            write(a, wrap(a, "pass", wrap(a, "blocks", .{ .array = a.dupe(Value, &.{cbor.cidv(c)}) catch fail("oom") })));
         }
     } else if (std.mem.eql(u8, func, "fakepass")) {
         write(a, wrap(a, "pass", wrap(a, "ticket", .{ .bytes = &([_]u8{7} ** 16) })));

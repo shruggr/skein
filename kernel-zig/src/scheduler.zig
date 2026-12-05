@@ -115,6 +115,8 @@ pub const SERVICE_CHECK = "chain.beef";
 const CHAIN_IN_STEP = "chain: a step reads only what its instance holds";
 /// What the `chain` import takes.
 const CHAIN_WANT = "chain: want {op: \"events\", name: <a name> | prefix: <a name prefix>, after?, limit?, latest?}";
+const FACTS_IN_STEP = "facts: a step reads only what its instance holds";
+const FACTS_WANT = "facts: want {name: <a name> | prefix: <a name prefix>, after?, limit?, latest?}";
 /// The stage could not recheck (COMMIT) or record (the entry): 500.
 pub const ERR_CHAIN_STAGE = "ERR_CHAIN_STAGE";
 /// WP-K4: an arrival a service flagged reached a row that does not take that service, or a row that
@@ -185,6 +187,10 @@ pub const Peers = struct {
     /// events), or its failure text.
     /// Absent: this host has no chain service.
     chain: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, req: Value) anyerror!PeerAnswer = null,
+    /// The facts service (the host wires which instance it reads, by its own record of this one; the
+    /// kernel names none): the dag-cbor `events` query as the program gave it → {rows: [...]}, or its
+    /// failure text. Absent: this host has no facts service.
+    facts: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, query: Value) anyerror!PeerAnswer = null,
 };
 
 /// WP-K5: a peer's answer (`Peers.chain`): its value, or the text it failed with (carried into the
@@ -2159,6 +2165,7 @@ pub const Runtime = struct {
             .advance = hAdvance,
             .wallet = hWallet,
             .chain = hChain,
+            .facts = hFacts,
             .emit = hEmit,
             .call = hCall,
             .callAs = hCallAs,
@@ -2434,6 +2441,21 @@ pub const Runtime = struct {
     /// its instance holds (the node's facts reach it only as delivered events it logs).
     fn hChain(imp: *program.Imports, _: []const u8) program.Err![]const u8 {
         return imp.failWith(CHAIN_IN_STEP);
+    }
+
+    /// Why `me` may not use the `facts` import — the `facts` kernel service (grants.zig) — or null
+    /// when it may (as `chainProblem`).
+    fn factsProblem(a: std.mem.Allocator, store: Store, me: *Running) !?[]const u8 {
+        if (me.install == null) me.install = try installedIn(a, store, me.cid, me.record);
+        const party = partyOf(me.record, me.install.?) orelse return try std.fmt.allocPrint(a, "facts: {s} (a program record no app lists) does not hold the facts service", .{fmtCid(a, me.cid)});
+        if (grants.holdsService(try grants.load(a, store), party, grants.FACTS)) return null;
+        return try std.fmt.allocPrint(a, "facts: {s} does not hold the facts service", .{party});
+    }
+
+    /// The `facts` import in a step (and a step's in-VM callees): refused — a step reads only what
+    /// its instance holds.
+    fn hFacts(imp: *program.Imports, _: []const u8) program.Err![]const u8 {
+        return imp.failWith(FACTS_IN_STEP);
     }
 
     /// Why `caller` (the program running now) may not call `prog` (`callee`, its record) under
@@ -2964,6 +2986,7 @@ pub const Runtime = struct {
         .advance = cAdvance,
         .wallet = cWallet,
         .chain = cChain,
+        .facts = cFacts,
         .emit = cEmit,
         .call = cCall,
         .callAs = cCallAs,
@@ -3091,6 +3114,32 @@ pub const Runtime = struct {
             .answer => |v| v,
         };
         const bad = "chain: the chain service answered no {rows: [...]}";
+        if (ans != .map) return imp.failWith(bad);
+        const rows = ans.get("rows") orelse return imp.failWith(bad);
+        if (rows != .array) return imp.failWith(bad);
+        return cbor.encode(a, rows) catch error.OutOfMemory;
+    }
+    /// The `facts` import, the dag-cbor `events` query {name | prefix, after?, limit?, latest?} → the
+    /// rows of the instance the host wires to this one (the kernel names none and sends none): a
+    /// check at CHECK, a read, a kernel call (never a recheck: a step reads only what its instance
+    /// holds). Any names: the wired instance's own kernel answers the query. Answered by the host's
+    /// facts service and not recorded (a call is never replayed).
+    fn cFacts(imp: *program.Imports, query: []const u8) program.Err![]const u8 {
+        const cs = callOf(imp);
+        const a = cs.a;
+        if (cs.recheck) return imp.failWith(FACTS_IN_STEP);
+        const q = cbor.decode(a, query) catch return imp.failWith(FACTS_WANT);
+        switch (program.eventsQueryOfValue(q)) {
+            .ok => {},
+            .bad => return imp.failWith(FACTS_WANT),
+        }
+        if (factsProblem(a, cs.store, &cs.progs.items[cs.progs.items.len - 1]) catch return imp.failWith("store error")) |why| return imp.failWith(why);
+        const svc = cs.rt.peers.facts orelse return imp.failWith("facts: this host has no facts service");
+        const ans = switch (svc(cs.rt.peers.ctx, a, q) catch |err| return imp.failFmt("facts: {s}", .{@errorName(err)})) {
+            .failed => |t| return imp.failFmt("facts: the facts service failed: {s}", .{t}),
+            .answer => |v| v,
+        };
+        const bad = "facts: the facts service answered no {rows: [...]}";
         if (ans != .map) return imp.failWith(bad);
         const rows = ans.get("rows") orelse return imp.failWith(bad);
         if (rows != .array) return imp.failWith(bad);
