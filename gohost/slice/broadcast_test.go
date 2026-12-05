@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,7 +29,8 @@ const arcToken = "test-callback-token"
 
 // bcOpts: the service's timings in a test.
 type bcOpts struct {
-	reconcile time.Duration // 0 → an hour (only the start's)
+	reconcile time.Duration                           // 0 → an hour (only the start's)
+	wrap      func(broadcast.Config) broadcast.Config // nil: the config as made
 }
 
 // broadcaster: a broadcast.Service over the stand-in, given to the env's Config (start the host,
@@ -40,14 +42,18 @@ func (e *env) broadcaster(a *arctest.Arcade, o bcOpts) *broadcast.Service {
 	if rec == 0 {
 		rec = time.Hour
 	}
-	svc, err := broadcast.New(broadcast.Config{
+	c := broadcast.Config{
 		Broadcaster: &broadcaster.Arc{ApiUrl: a.API.URL, CallbackToken: &tok, FullStatusUpdates: true, Client: &http.Client{Timeout: 10 * time.Second}},
 		Status:      arcadeclient.New(a.API.URL, tok, nil, quiet),
 		Events:      arcadeclient.New(a.Events.URL, tok, nil, quiet),
 		Retry:       20 * time.Millisecond, MaxRetry: 100 * time.Millisecond,
 		Tick: 50 * time.Millisecond, Reconcile: rec, ReconcileAge: time.Nanosecond,
 		Log: quiet,
-	})
+	}
+	if o.wrap != nil {
+		c = o.wrap(c)
+	}
+	svc, err := broadcast.New(c)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -133,7 +139,9 @@ func TestBroadcastMinedBeforeHeader(t *testing.T) {
 
 		h2 := e.mine(tk) // height 2, its header not taken yet
 		a.Mined(hexID(tk), tk.MerklePath.Bytes(), 2, "")
-		proven := func() int { return len(e.eventsOf(node, map[string]any{"prefix": "chain/proven/" + hexID(tk) + "/", "latest": true})) }
+		proven := func() int {
+			return len(e.eventsOf(node, map[string]any{"prefix": "chain/proven/" + hexID(tk) + "/", "latest": true}))
+		}
 		eventually(t, time.Minute, "the proof taken at the node", func() bool { return proven() == 1 })
 		time.Sleep(300 * time.Millisecond)
 		var proofs int
@@ -377,6 +385,98 @@ func TestBroadcastRestart(t *testing.T) {
 		e.waitStatus(tk, "mined", int64(e.c.Height()))
 		eventually(t, time.Minute, "the queue empty", func() bool { return len(third.Queued()) == 0 })
 	})
+}
+
+// F1 (BUILD-pool-services): the start's reconcile asks the status of a row whose first post is in
+// flight. Made to happen every time: the post of tk waits (at most a second) until the broadcaster has
+// been asked of tk and has answered "no record"; that answer is handed back to the service only once
+// the post has been taken. The row is posted once: a "no record" that may predate the post does not
+// send it again.
+func TestBroadcastAskDuringPost(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		e := prepare(t, b, opts{})
+		a := arctest.New(t)
+		first := e.broadcaster(a, bcOpts{}) // never started: the node records, nothing is sent
+		e.start()
+		e.overlays("ov1")
+		f := e.fund(4)
+		tk := e.token(f, 0)
+		if r := e.submit("ov1", e.beef(tk)); r.status != 200 {
+			t.Fatalf("submit: %s", r)
+		}
+		first.Close()
+		e.stop()
+
+		r := &askRace{txid: hexID(tk), asked: make(chan struct{})}
+		second := e.broadcaster(a, bcOpts{wrap: r.wrap})
+		r.svc = second
+		e.start()
+		e.startBroadcast(second)
+		eventually(t, time.Minute, "posted and taken", func() bool { return len(postsOf(a, tk)) >= 1 && a.StatusOf(hexID(tk)) != nil })
+		time.Sleep(500 * time.Millisecond)
+		if n := len(postsOf(a, tk)); n != 1 {
+			t.Fatalf("posted %d times (asked during the post: %v)", n, r.wasAsked())
+		}
+	})
+}
+
+// askRace: the broadcaster and status source of a service, wrapped so that a status asked of txid
+// while its post is held answers "no record" after the post was taken.
+type askRace struct {
+	txid  string
+	svc   *broadcast.Service
+	asked chan struct{}
+	once  sync.Once
+	b     transaction.Broadcaster
+	s     broadcast.StatusSource
+}
+
+func (r *askRace) wrap(c broadcast.Config) broadcast.Config {
+	r.b, r.s = c.Broadcaster, c.Status
+	c.Broadcaster, c.Status = raceBroadcaster{r}, raceStatus{r}
+	return c
+}
+
+func (r *askRace) wasAsked() bool {
+	select {
+	case <-r.asked:
+		return true
+	default:
+		return false
+	}
+}
+
+type raceBroadcaster struct{ r *askRace }
+
+func (b raceBroadcaster) Broadcast(tx *transaction.Transaction) (*transaction.BroadcastSuccess, *transaction.BroadcastFailure) {
+	return b.BroadcastCtx(context.Background(), tx)
+}
+
+func (b raceBroadcaster) BroadcastCtx(ctx context.Context, tx *transaction.Transaction) (*transaction.BroadcastSuccess, *transaction.BroadcastFailure) {
+	if tx.TxID().String() == b.r.txid {
+		select {
+		case <-b.r.asked:
+		case <-time.After(time.Second):
+		}
+	}
+	return b.r.b.BroadcastCtx(ctx, tx)
+}
+
+type raceStatus struct{ r *askRace }
+
+func (s raceStatus) GetStatus(ctx context.Context, txid string) (*arcadeclient.TransactionStatus, error) {
+	st, err := s.r.s.GetStatus(ctx, txid)
+	if txid != s.r.txid || st != nil || err != nil {
+		return st, err
+	}
+	first := false
+	s.r.once.Do(func() { first = true; close(s.r.asked) })
+	if first {
+		wctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		s.r.svc.WaitTaken(wctx, txid) // the post held above is sent now and taken
+	}
+	return nil, nil
 }
 
 // N1: a reorg turns a proven transaction back (the node's `seen`, reason reorged); the host queues it

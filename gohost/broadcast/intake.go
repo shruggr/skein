@@ -197,7 +197,14 @@ func (s *Service) streamLoop() {
 }
 
 // ask: one transaction's status from the broadcaster, taken. Not known there (nil): posted again.
+// A row whose post is in flight is not asked about until that post has answered (the broadcaster may
+// not have a record of it yet); a "not known" answer is acted on only when no post of the row began
+// while it was asked (that post's own answer says whether it was taken).
 func (s *Service) ask(txid string) {
+	n, ok := s.afterPost(txid)
+	if !ok {
+		return
+	}
 	st, err := s.c.Status.GetStatus(s.ctx, txid)
 	if err != nil {
 		if s.ctx.Err() == nil {
@@ -207,7 +214,7 @@ func (s *Service) ask(txid string) {
 	}
 	if st == nil {
 		s.mu.Lock()
-		if it := s.items[txid]; it != nil {
+		if it := s.items[txid]; it != nil && it.posting == nil && it.posts == n {
 			it.taken, it.givenUp, it.next = false, false, time.Time{}
 		}
 		s.mu.Unlock()
@@ -222,6 +229,30 @@ func (s *Service) ask(txid string) {
 	in.Txid = txid
 	if err := s.Take(s.ctx, in); err != nil && s.ctx.Err() == nil {
 		s.log.Warn("broadcast: taking a status", "txid", txid, "error", err)
+	}
+}
+
+// afterPost: once no post of txid is in flight, the number of its posts begun so far; false when the
+// service is closing.
+func (s *Service) afterPost(txid string) (int, bool) {
+	for {
+		s.mu.Lock()
+		it := s.items[txid]
+		if it == nil || it.posting == nil {
+			n := 0
+			if it != nil {
+				n = it.posts
+			}
+			s.mu.Unlock()
+			return n, true
+		}
+		answered := it.posting
+		s.mu.Unlock()
+		select {
+		case <-answered:
+		case <-s.ctx.Done():
+			return 0, false
+		}
 	}
 }
 

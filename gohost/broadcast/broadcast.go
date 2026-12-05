@@ -95,9 +95,11 @@ type item struct {
 	since    time.Time // when it was queued (the row's)
 	taken    bool      // the broadcaster has it (a post answered success, or it reported a status)
 	attempts int
-	next     time.Time // a failed post's next try
-	givenUp  bool      // not posted again until a reconcile finds it untaken
-	outcome  *Taken    // this host's broadcast of it taken or refused (taken.go), once known
+	next     time.Time     // a failed post's next try
+	givenUp  bool          // not posted again until a reconcile finds it untaken
+	outcome  *Taken        // this host's broadcast of it taken or refused (taken.go), once known
+	posting  chan struct{} // non-nil while a post of it is in flight; closed when that post has answered
+	posts    int           // posts of it begun in this process
 }
 
 // Service: see the package comment. Safe for concurrent use.

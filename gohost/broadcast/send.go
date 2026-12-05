@@ -149,10 +149,16 @@ func (s *Service) post(h *host.Host, txid string) {
 			return
 		}
 	}
+	answered := make(chan struct{}) // a status is not asked of the row until this post has answered (ask)
+	posting := it
+	posting.posting = answered
+	posting.posts++
 	s.mu.Unlock()
 	ok, fail := s.c.Broadcaster.BroadcastCtx(s.ctx, tx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	posting.posting = nil
+	close(answered)
 	if s.onPost != nil {
 		code := ""
 		if fail != nil {
