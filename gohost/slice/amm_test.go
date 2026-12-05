@@ -13,6 +13,7 @@ package slice
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -281,6 +282,121 @@ func (e *env) poolRead() map[string]any {
 
 func asBytes(v any) []byte { b, _ := v.([]byte); return b }
 
+// ammSwapper: what the test's swaps share: the builder, the pool's params, the taker and the relay.
+type ammSwapper struct {
+	e      *env
+	x      *ammtx
+	params map[string]any
+	taker  *ec.PrivateKey
+	relay  *ec.PrivateKey
+}
+
+// build: a Swap of the pool output src:vout (an unsigned one, as a taker sends it: the validator's slot
+// OP_0, the taker's inputs signed) of amountIn (bsvIn: sats) from the taker's inputs ins (each its
+// source and vout), tokenChange back to the taker; the payout, token change and sats change to the
+// taker, the commission to the relay, 500 sat to the miner. Its sources attached (the funding's BEEF is
+// the swap's own: the sources back to proven ones).
+func (w *ammSwapper) build(src *transaction.Transaction, vout uint32, amountIn int64, bsvIn bool, tokenChange int64, ins ...ammIn) (*transaction.Transaction, map[string]any) {
+	t := w.e.t
+	t.Helper()
+	var inputs []any
+	known := map[string]*transaction.Transaction{hexID(src): src}
+	for _, i := range ins {
+		inputs = append(inputs, map[string]any{"tx": hex.EncodeToString(i.src.Bytes()), "vout": i.vout, "key": hex.EncodeToString(w.taker.Serialize())})
+		known[hexID(i.src)] = i.src
+	}
+	th := hex.EncodeToString(w.taker.PubKey().Hash())
+	ans := w.x.run(t, map[string]any{"op": "swap", "params": w.params, "source": map[string]any{"tx": hex.EncodeToString(src.Bytes()), "vout": vout},
+		"amountIn": amountIn, "bsvIn": bsvIn, "userPkh": th, "commissionPkh": hex.EncodeToString(w.relay.PubKey().Hash()),
+		"tokenChangePkh": th, "tokenChange": tokenChange, "changePkh": th, "fee": 500, "inputs": inputs})
+	tx, err := transaction.NewTransactionFromBytes(hexOf(t, ans, "tx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range tx.Inputs {
+		in.SourceTransaction = known[in.SourceTXID.String()]
+		if in.SourceTransaction == nil {
+			t.Fatalf("the swap's input %s: no source", in.SourceTXID)
+		}
+	}
+	return tx, ans
+}
+
+type ammIn struct {
+	src  *transaction.Transaction
+	vout uint32
+}
+
+// ask: POST the swap request {funding: <the swap's BEEF>, swap: <its raw bytes>, pool: "<txid>_<vout>"}
+// (dag-cbor) to the pool instance's /amm/validator/swap.
+func (w *ammSwapper) ask(swap *transaction.Transaction) reply {
+	t := w.e.t
+	t.Helper()
+	in := swap.Inputs[0]
+	body := dagcbor.MustEncode(map[string]any{"funding": w.e.beef(swap), "swap": swap.Bytes(), "pool": fmt.Sprintf("%s_%d", in.SourceTXID, in.SourceTxOutIndex)})
+	r, err := w.e.do(context.Background(), "POST", "/@"+ammPool+"/amm/validator/swap", "application/cbor", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// signedSwap: the answer of a swap the validator signed, {ok: true, tx, txid, beef}: the signed
+// transaction (its sources the unsigned one's), the pool input verified by go-sdk's interpreter (the
+// builder's verify), and the answer's BEEF.
+func (w *ammSwapper) signedSwap(r reply, unsigned *transaction.Transaction) (*transaction.Transaction, []byte) {
+	t := w.e.t
+	t.Helper()
+	m, err := dagcbor.Map(r.body)
+	if r.status != 200 || err != nil || m["ok"] != true {
+		t.Fatalf("the swap: %s (%v)", r, err)
+	}
+	tx, err := transaction.NewTransactionFromBytes(asBytes(m["tx"]))
+	if err != nil || m["txid"] != hexID(tx) {
+		t.Fatalf("the answer's tx and txid: %v %v", m["txid"], err)
+	}
+	if len(tx.Inputs) != len(unsigned.Inputs) {
+		t.Fatal("the signed swap is not the swap asked")
+	}
+	var sources []any
+	for i, in := range tx.Inputs {
+		u := unsigned.Inputs[i]
+		if !in.SourceTXID.IsEqual(u.SourceTXID) || in.SourceTxOutIndex != u.SourceTxOutIndex {
+			t.Fatal("the signed swap spends other outputs than the swap asked")
+		}
+		in.SourceTransaction = u.SourceTransaction
+		sources = append(sources, hex.EncodeToString(u.SourceTransaction.Bytes()))
+	}
+	if !bytes.Equal(tx.Outputs[0].LockingScript.Bytes(), unsigned.Outputs[0].LockingScript.Bytes()) {
+		t.Fatal("the signed swap's continuation is not the swap asked")
+	}
+	w.x.run(t, map[string]any{"op": "verify", "tx": hex.EncodeToString(tx.Bytes()), "sources": sources, "input": 0})
+	beef, _ := m["beef"].([]byte)
+	if len(beef) == 0 {
+		t.Fatal("the answer carries no BEEF")
+	}
+	return tx, beef
+}
+
+// swapID: the swap's id (skein-amm messages.zig swapId): the first 16 bytes of
+// sha256("amm-swap-relay" ‖ sha256(swap)), as 32 hex digits.
+func swapID(swap []byte) string {
+	in := sha256.Sum256(swap)
+	out := sha256.Sum256(append([]byte("amm-swap-relay"), in[:]...))
+	return hex.EncodeToString(out[:16])
+}
+
+// relay: the relay's part (BUILD-amm-e2e step 5): the signed swap's BEEF as the validator answered it,
+// POSTed to the token instance's /amm/submit: answered the topic's STEAK.
+func (e *env) relay(beef []byte, topic, admit, retain string) {
+	e.t.Helper()
+	r := e.post("/@"+ammToken+"/amm/submit", beef)
+	if r.status != 200 {
+		e.t.Fatalf("the relay's POST /amm/submit: %s", r)
+	}
+	sameJSON(e.t, r.body, colorSteak(topic, admit, retain))
+}
+
 // TestAMM: the AMM's two apps end to end on one shared-key host (BUILD-amm-e2e.md, steps 1-11).
 func TestAMM(t *testing.T) {
 	tx := buildAmmtx(t)
@@ -434,5 +550,46 @@ func TestAMM(t *testing.T) {
 			t.Fatalf("/amm/validator/pool: %v", live)
 		}
 		sameTerms(t, "/amm/validator/pool's terms", live["terms"])
+
+		// 5. Swap 1: 20,000 sats in for tokens, sent unsigned to the pool instance; signed (the pool
+		// input verifies); the pool's facts move to the continuation; the host submits it to the node
+		// and broadcasts it (taken); the relay's part: the signed swap's BEEF to the token instance.
+		w := &ammSwapper{e: e, x: x, params: params, taker: taker, relay: newKey(t)}
+		takerFund := e.ammFund(ammPay{500_000, taker}, ammPay{100_000, taker}, ammPay{100_000, taker}, ammPay{100_000, taker})
+		u1, q1 := w.build(deploy, 0, 20_000, true, 0, ammIn{takerFund, 0})
+		r1 := w.ask(u1)
+		swap1, beef1 := w.signedSwap(r1, u1)
+		sw1 := hexID(swap1)
+		if r := e.ammRecord(ammPool, "amm/pool/current"); r["outpoint"] != sw1+"_0" {
+			t.Fatalf("amm/pool/current after swap 1: %v", r)
+		}
+		if r := e.ammRecord(ammPool, "amm/pool/tx/"+sw1); r["pool"] != deployOp || r["swap"] != swapID(u1.Bytes()) {
+			t.Fatalf("amm/pool/tx/<swap 1>: %v", r)
+		}
+		if r := e.ammRecord(ammPool, "amm/pool/output/"+hexID(deploy)+".0"); r["state"] != "spent" || r["spentBy"] != sw1 {
+			t.Fatalf("the deploy's pool output: %v", r)
+		}
+		if r := e.ammRecord(ammPool, "amm/submitting/"+sw1+"/pool/submit"); !bytes.Equal(asBytes(r["beef"]), beef1) {
+			t.Fatalf("the submit fact of swap 1: %v", r)
+		}
+		e.ammRecord(ammPool, "amm/watching/output/"+sw1+".0/chain")
+		if r := e.ammRecord(ammPool, "amm/swap/"+swapID(u1.Bytes())); !bytes.Equal(asBytes(r["answer"]), r1.body) {
+			t.Fatalf("amm/swap/<id> of swap 1: %v", r)
+		}
+		eventually(t, time.Minute, "the node holds swap 1", func() bool { s, _ := e.status(swap1); return s != "" })
+		wctx, cancel := context.WithTimeout(ctx, time.Minute)
+		taken, err := svc.WaitTaken(wctx, sw1)
+		cancel()
+		if err != nil || !taken.Taken {
+			t.Fatalf("swap 1's broadcast: %+v %v", taken, err)
+		}
+		e.relay(beef1, topic, "[0,1]", "[0]")
+		if hop := e.ammRecord(ammToken, "amm/output/"+sw1+".0"); hop["type"] != "swap" || hop["keyId"] != deployOp {
+			t.Fatalf("swap 1's hop row: %v", hop)
+		}
+		next1, _ := q1["next"].(map[string]any)
+		if live := e.poolRead(); !has([]byte(fmt.Sprint(live["pool"])), "outpoint:"+sw1+"_0") || colorNum(live["pool"].(map[string]any)["tokenReserve"]) != uint64(next1["tokens"].(float64)) {
+			t.Fatalf("/amm/validator/pool after swap 1: %v (the builder's next %v)", live, next1)
+		}
 	})
 }
