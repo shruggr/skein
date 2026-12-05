@@ -24,9 +24,12 @@
 //     periodically, so a status the stream lost is taken, and a transaction Arcade never got is posted
 //     again.
 //
+// A product waits on the outcome of this host's broadcast of a transaction (taken, or refused as
+// invalid) with WaitTaken (taken.go).
+//
 // Stored (host records): 'q' ‖ txid hex → dag-cbor {since: ms} per queued transaction; 't' ‖
 // "chain/tx/" → the follower's marker (the place {s, i, thread} of the last fact read). Everything
-// else (retry state, taken) is in memory and rebuilt by the start's reconcile.
+// else (retry state, taken, the waits) is in memory and rebuilt by the start's reconcile.
 package broadcast
 
 import (
@@ -94,6 +97,7 @@ type item struct {
 	attempts int
 	next     time.Time // a failed post's next try
 	givenUp  bool      // not posted again until a reconcile finds it untaken
+	outcome  *Taken    // this host's broadcast of it taken or refused (taken.go), once known
 }
 
 // Service: see the package comment. Safe for concurrent use.
@@ -116,6 +120,7 @@ type Service struct {
 	items  map[string]*item
 	order  []string // queued txids in the order the follower queued them (parents first)
 	marker *chain.Place
+	holds  map[string]map[hold]struct{} // the waits on a txid's outcome (taken.go)
 
 	// Test hooks (nil in use).
 	onPost   func(txid string, ok bool, code string)

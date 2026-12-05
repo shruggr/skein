@@ -109,6 +109,7 @@ func (s *Service) followLoop() {
 type fact struct {
 	txid   string
 	status string
+	reason string // a `rejected` fact's
 	place  chain.Place
 }
 
@@ -140,6 +141,7 @@ func (s *Service) follow() error {
 					touched[f.txid], added = true, true
 				}
 			case "mined", "rejected":
+				s.releaseLocked(f.txid, Taken{Taken: f.status == "mined", Reason: f.reason})
 				if s.dropLocked(f.txid) {
 					touched[f.txid] = true
 				}
@@ -213,7 +215,8 @@ func (s *Service) page(h *host.Host, after *chain.Place) ([]fact, error) {
 				return fmt.Errorf("events: a row that is not {name: %s…, place, record}", FactPrefix)
 			}
 			status, _ := rec["status"].(string)
-			out = append(out, fact{txid: strings.TrimPrefix(name, FactPrefix), status: status, place: p})
+			reason, _ := rec["reason"].(string)
+			out = append(out, fact{txid: strings.TrimPrefix(name, FactPrefix), status: status, reason: reason, place: p})
 		}
 		return nil
 	})

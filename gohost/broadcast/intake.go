@@ -55,7 +55,8 @@ func isMined(w string) bool { return w == "MINED" || w == "IMMUTABLE" }
 // Take: the one intake of a status. A merkle path is offered to the node as a proof, once (the node
 // records it under the root it proves, its header there or not: plan-facts-index step 4); a rejection word becomes the host's signed attestation
 // at the node's /chain/rejected. Every other status changes nothing (it marks the transaction taken by
-// the broadcaster). The error: the node could not be asked (the status is not lost: the next
+// the broadcaster). Any status releases the waits on the transaction (taken.go): a rejection word as
+// refused, any other as taken. The error: the node could not be asked (the status is not lost: the next
 // reconcile asks again).
 func (s *Service) Take(ctx context.Context, st Status) error {
 	s.mu.Lock()
@@ -63,6 +64,7 @@ func (s *Service) Take(ctx context.Context, st Status) error {
 	if it := s.items[st.Txid]; it != nil {
 		it.taken, it.givenUp = true, false
 	}
+	s.releaseLocked(st.Txid, outcomeOf(st.TxStatus))
 	s.mu.Unlock()
 	if h == nil {
 		return fmt.Errorf("broadcast: not started")
@@ -182,6 +184,9 @@ func (s *Service) streamLoop() {
 		it := s.items[txid]
 		if it != nil {
 			it.taken, it.givenUp = true, false
+		}
+		if !isRejection(ev.TxStatus) { // a rejection is the outcome once taken in full (ask → Take)
+			s.releaseLocked(txid, Taken{Taken: true})
 		}
 		s.mu.Unlock()
 		if it == nil || !(isMined(ev.TxStatus) || isRejection(ev.TxStatus)) {

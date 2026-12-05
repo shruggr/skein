@@ -165,6 +165,7 @@ func (s *Service) post(h *host.Host, txid string) {
 	}
 	if ok != nil {
 		it.taken = true
+		s.releaseLocked(txid, Taken{Taken: true})
 		s.log.Info("broadcast: taken", "txid", txid, "message", ok.Message)
 		wake(s.sendWake) // its children may go now
 		return
