@@ -5,7 +5,7 @@
 // own event, then the row's answer read).
 //
 // The host matches no route: the only rules here name the instance — a path starting `/@<handle>`,
-// else the host-name table, else the request's host name `<handle>.<…>`, else the root instance when
+// else the host-name table, else the request's host name `<handle>.<…>`, else the default instance when
 // the host has one (InstanceOf) — and the
 // BRC-103 handshake,
 // `POST /.well-known/auth` at an instance (signed.go). Dispatch is the kernel's one layer, and a
@@ -89,12 +89,12 @@ type Options struct {
 	// Route (BUILD-host H2, topics.go): which running instances serve a topic or lookup service, for a
 	// bare-host POST /submit or /lookup. Nil: no such routing (those requests name no instance).
 	Route Route
-	// Root (BUILD-host-2 K3; the released host's SKEIN_ROOT_INSTANCE, skein v0.9.1 router.ts:2055-2060):
-	// the instance a request is served by when its path and host name name no instance (rootTakes),
+	// Default (BUILD-host-2 K3; the released host's SKEIN_ROOT_INSTANCE, skein v0.9.1 router.ts:2055-2060):
+	// the instance a request is served by when its path and host name name no instance (defaultTakes),
 	// its path as sent (base 0). A bare-host POST /submit or /lookup goes by its names first (Route)
-	// and reaches Root only when no name maps. A stopped or missing Root answers as any stopped or
+	// and reaches Default only when no name maps. A stopped or missing Default answers as any stopped or
 	// missing instance (404 ERR_NO_INSTANCE). "": none (such a request names no instance).
-	Root string
+	Default string
 }
 
 // Front: an http.Handler. Safe for concurrent use.
@@ -196,12 +196,12 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	path := pathOf(r)
 	h, base, ok := f.named(r.Host, path)
-	// K3: the root instance's when path and host name name no instance — after the topic routing.
-	root := f.rootTakes(r.Host, path, h, base, ok)
+	// K3: the default instance's when path and host name name no instance — after the topic routing.
+	dflt := f.defaultTakes(r.Host, path, h, base, ok)
 	// H2: a bare-host POST /submit or /lookup that names no running instance goes by its topic.
 	byTopic := f.o.Route != nil && r.Method == http.MethodPost && base == 0 && topicPath(path) && (!ok || !f.running(h))
-	if root && !byTopic {
-		h, base, ok = f.o.Root, 0, true
+	if dflt && !byTopic {
+		h, base, ok = f.o.Default, 0, true
 	}
 	if !ok && !byTopic {
 		writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "the request names no instance (/@<handle>/…, or the host name <handle>.<…>)")
@@ -239,11 +239,11 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 	rec := Record{Method: r.Method, Path: path, Query: query, Headers: headers, Body: body}
 	if byTopic {
 		var app string
-		if h, app, ok = f.routeByTopic(w, path, headers, body, root); !ok {
+		if h, app, ok = f.routeByTopic(w, path, headers, body, dflt); !ok {
 			return
 		}
-		if h == "" { // K3: no name maps: the root instance, the path as sent
-			h, base = f.o.Root, 0
+		if h == "" { // K3: no name maps: the default instance, the path as sent
+			h, base = f.o.Default, 0
 		} else {
 			rec.Path, base = "/"+app+path, 0
 		}

@@ -146,13 +146,13 @@ type Config struct {
 	// may name a handle that is not an instance yet (404 until it is). Nil: none.
 	HostNames map[string]string
 
-	// RootInstance (BUILD-host-2 K3; the released SKEIN_ROOT_INSTANCE): the instance that serves a
-	// request whose path and host name name no instance (front.Options.Root) — the bare origin
+	// DefaultInstance (BUILD-host-2 K3; the released SKEIN_ROOT_INSTANCE): the instance that serves a
+	// request whose path and host name name no instance (front.Options.Default) — the bare origin
 	// (http://127.0.0.1:<port>/), and a host name that is not in HostNames and whose first label
 	// names no running instance — its path as sent. A bare-host POST /submit or /lookup goes by its
-	// topic first (H2) and reaches it only when no name maps. A stopped or missing root instance
+	// topic first (H2) and reaches it only when no name maps. A stopped or missing default instance
 	// answers as any stopped or missing instance. "": none (exactly as before).
-	RootInstance string
+	DefaultInstance string
 }
 
 // Host: a started host.
@@ -333,7 +333,7 @@ func (h *Host) start(ctx context.Context) error {
 	}
 	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
 	fo := front.Options{Pool: h.p, Store: st, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
-		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped, Route: h.tp.Route, Root: c.RootInstance}
+		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped, Route: h.tp.Route, Default: c.DefaultInstance}
 	if !h.nodeLess {
 		if h.svc, err = chain.New(h.p, chain.Config{Node: c.Node, Network: h.network, Broadcaster: c.Broadcaster, Log: h.log}); err != nil {
 			return err

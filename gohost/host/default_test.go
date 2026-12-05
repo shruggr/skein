@@ -31,19 +31,19 @@ func within(t testing.TB, what string, f func() bool) {
 	}
 }
 
-// BUILD-host-2 K3: the root instance (Config.RootInstance; the released SKEIN_ROOT_INSTANCE). A request
+// BUILD-host-2 K3: the default instance (Config.DefaultInstance; the released SKEIN_ROOT_INSTANCE). A request
 // whose path and host name name no instance — at the bare origin (an IP, `localhost`) or at a host
-// name whose first label names no running instance — is the root instance's, its path as sent. A
+// name whose first label names no running instance — is the default instance's, its path as sent. A
 // `/@<handle>` path, an exact host name of the table and a first label naming a running instance keep
 // their own instance. The order against the bare-host topic routing (H2) is the released router's
 // (skein v0.9.1 router.ts:2032-2061): a bare POST /submit or /lookup goes by its names first; when no
-// name maps, to the root instance; a routing problem (400) stays the answer. A stopped or missing root
+// name maps, to the default instance; a routing problem (400) stays the answer. A stopped or missing default
 // instance answers as any stopped or missing instance (404 ERR_NO_INSTANCE). A signed (BRC-104)
-// request at the bare origin shakes hands with the root instance and verifies at its kernel: the path
+// request at the bare origin shakes hands with the default instance and verifies at its kernel: the path
 // the client signed is the path logged. Unset: exactly as before.
-func TestRootInstance(t *testing.T) {
+func TestDefaultInstance(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		v := newEnv(t, b, opt{root: "app", hostNames: map[string]string{"id.localhost": "gone"}})
+		v := newEnv(t, b, opt{dflt: "app", hostNames: map[string]string{"id.localhost": "gone"}})
 		v.app("app", true)
 		v.overlay("ov")
 		_, port, _ := net.SplitHostPort(v.h.Addr().String())
@@ -53,7 +53,7 @@ func TestRootInstance(t *testing.T) {
 		if own.status != 200 {
 			t.Fatal(own)
 		}
-		// The bare origin and a host name naming no instance: the root instance, its path as sent.
+		// The bare origin and a host name naming no instance: the default instance, its path as sent.
 		for _, host := range []string{bare, "localhost:" + port, "nobody.localhost:" + port} {
 			if r := v.rawAt("GET", "/read", host, nil, nil); r.status != 200 || !bytes.Equal(r.body, own.body) {
 				t.Fatalf("GET /read at %s: %s (its own path: %s)", host, r, own)
@@ -63,7 +63,7 @@ func TestRootInstance(t *testing.T) {
 			t.Fatalf("InstanceOf(bare): %q %d %v", h, base, ok)
 		}
 		// Named instances keep their own: a /@ path (a missing one too), a running instance's label, the
-		// table (its handle missing: 404, not the root instance).
+		// table (its handle missing: 404, not the default instance).
 		if r := v.rawAt("GET", "/@nobody/read", bare, nil, nil); !isErr(r, 404, "ERR_NO_INSTANCE") {
 			t.Fatalf("/@nobody: %s", r)
 		}
@@ -84,23 +84,23 @@ func TestRootInstance(t *testing.T) {
 			r := v.rawAt("POST", "/lookup", bare, map[string]string{"Content-Type": "application/json"}, q)
 			return r.status == ovOwn.status && bytes.Equal(r.body, ovOwn.body)
 		})
-		// No name maps: the root instance (the test app has no /lookup row: the KERNEL's 404, not the host's).
+		// No name maps: the default instance (the test app has no /lookup row: the KERNEL's 404, not the host's).
 		appLog := len(v.logged("app"))
 		if r := v.rawAt("POST", "/lookup", bare, map[string]string{"Content-Type": "application/json"}, []byte(`{"service":"ls_none"}`)); !isErr(r, 404, "ERR_NOT_FOUND") || !has(r.body, "no row for this path") {
-			t.Fatalf("a lookup no instance serves, with a root instance: %s", r)
+			t.Fatalf("a lookup no instance serves, with a default instance: %s", r)
 		}
 		if r := v.rawAt("POST", "/submit", bare, map[string]string{"X-Topics": "tm_none"}, []byte("x")); isErr(r, 404, "ERR_NO_INSTANCE") || r.status == 200 {
-			t.Fatalf("a submit no instance serves, with a root instance: %s", r)
+			t.Fatalf("a submit no instance serves, with a default instance: %s", r)
 		}
 		// A routing problem stays the answer (a name beside one that maps).
 		if r := v.rawAt("POST", "/submit", bare, map[string]string{"X-Topics": "tm_demo, tm_none"}, []byte("x")); !isErr(r, 400, "ERR_BAD_REQUEST") {
 			t.Fatalf("a stray name: %s", r)
 		}
 		if n := len(v.logged("app")); n != appLog {
-			t.Fatalf("the root instance logged %d requests from refused ones", n-appLog)
+			t.Fatalf("the default instance logged %d requests from refused ones", n-appLog)
 		}
 
-		// Signed at the bare origin: the handshake and the request are the root instance's; the path
+		// Signed at the bare origin: the handshake and the request are the default instance's; the path
 		// the client signed (/ping) is the path its kernel checked (door scheme brc104, the client's key
 		// its principal) and logged.
 		k, _ := ec.NewPrivateKey()
@@ -117,7 +117,7 @@ func TestRootInstance(t *testing.T) {
 			t.Fatalf("logged path: %v", p["path"])
 		}
 
-		// A label naming a STOPPED instance names no running instance: the root instance's (the released
+		// A label naming a STOPPED instance names no running instance: the default instance's (the released
 		// router's target(): only an enabled instance is named by its label); started, its own again.
 		ctx := context.Background()
 		if err := v.h.StopInstance(ctx, "ov"); err != nil {
@@ -138,7 +138,7 @@ func TestRootInstance(t *testing.T) {
 			t.Fatal(err)
 		}
 		if r := v.rawAt("GET", "/read", bare, nil, nil); !isErr(r, 404, "ERR_NO_INSTANCE") || !has(r.body, "no instance app here") {
-			t.Fatalf("a stopped root instance: %s", r)
+			t.Fatalf("a stopped default instance: %s", r)
 		}
 		if err := v.h.StartInstance(ctx, "app"); err != nil {
 			t.Fatal(err)
@@ -149,29 +149,29 @@ func TestRootInstance(t *testing.T) {
 	})
 }
 
-// K3: a root instance that is missing answers as any missing instance; unset, a request naming no
+// K3: a default instance that is missing answers as any missing instance; unset, a request naming no
 // instance is answered exactly as before (404 ERR_NO_INSTANCE from the host, the bare routes' 404).
-func TestRootInstanceUnsetMissing(t *testing.T) {
+func TestDefaultInstanceUnsetMissing(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		for _, root := range []string{"", "ghost"} {
-			v := newEnv(t, b, opt{noNode: true, root: root})
+		for _, dflt := range []string{"", "ghost"} {
+			v := newEnv(t, b, opt{noNode: true, dflt: dflt})
 			v.app("app", true)
 			_, port, _ := net.SplitHostPort(v.h.Addr().String())
 			bare := "127.0.0.1:" + port
 			want := "the request names no instance"
-			if root != "" {
+			if dflt != "" {
 				want = "no instance ghost here"
 			}
 			for _, host := range []string{bare, "localhost:" + port, "nobody.localhost:" + port} {
 				if r := v.rawAt("GET", "/read", host, nil, nil); !isErr(r, 404, "ERR_NO_INSTANCE") || (host == bare && !has(r.body, want)) {
-					t.Fatalf("root %q, at %s: %s", root, host, r)
+					t.Fatalf("default %q, at %s: %s", dflt, host, r)
 				}
 			}
 			if r := v.rawAt("POST", "/lookup", bare, map[string]string{"Content-Type": "application/json"}, []byte(`{"service":"ls_none"}`)); !isErr(r, 404, "ERR_NO_INSTANCE") {
-				t.Fatalf("root %q, a lookup no instance serves: %s", root, r)
+				t.Fatalf("default %q, a lookup no instance serves: %s", dflt, r)
 			}
 			if r := v.rawAt("GET", "/read", "app.localhost:"+port, nil, nil); r.status != 200 {
-				t.Fatalf("root %q, app by its label: %s", root, r)
+				t.Fatalf("default %q, app by its label: %s", dflt, r)
 			}
 			v.stop()
 		}

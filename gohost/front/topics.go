@@ -16,9 +16,9 @@ import (
 // facts). The request is then that instance's `/<app>/submit` or `/<app>/lookup`, as if it were sent
 // there: the same record otherwise, the same flow, the same answer.
 //
-// Nothing maps: 404 ERR_NO_INSTANCE, or (BUILD-host-2 K3) the root instance when the host has one and
+// Nothing maps: 404 ERR_NO_INSTANCE, or (BUILD-host-2 K3) the default instance when the host has one and
 // the request names no instance otherwise — the released router's order (router.ts:2032-2061: the
-// names first, then the root instance), the path as sent. A name two instances serve, names mapping to two instances, or a
+// names first, then the default instance), the path as sent. A name two instances serve, names mapping to two instances, or a
 // name no instance serves beside one that maps: 400 ERR_BAD_REQUEST (the released texts).
 
 // Route: the running instances (handles, and beside each the app) that serve name, a topic (lookup
@@ -66,8 +66,8 @@ func topicNames(path string, headers map[string]string, body []byte) []string {
 }
 
 // routeByTopic: the instance and app a bare-host request goes to; false: answered (404 or 400). With
-// root (K3: the root instance takes the request), no name mapping is not answered: handle "", true.
-func (f *Front) routeByTopic(w http.ResponseWriter, path string, headers map[string]string, body []byte, root bool) (handle, app string, ok bool) {
+// dflt (K3: the default instance takes the request), no name mapping is not answered: handle "", true.
+func (f *Front) routeByTopic(w http.ResponseWriter, path string, headers map[string]string, body []byte, dflt bool) (handle, app string, ok bool) {
 	names := topicNames(path, headers, body)
 	lookup := path == "/lookup"
 	type target struct{ handle, app string }
@@ -93,7 +93,7 @@ func (f *Front) routeByTopic(w http.ResponseWriter, path string, headers map[str
 		}
 	}
 	switch {
-	case len(hits) == 0 && root:
+	case len(hits) == 0 && dflt:
 		return "", "", true
 	case len(hits) == 0:
 		what := "names no topic"

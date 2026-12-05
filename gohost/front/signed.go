@@ -23,8 +23,8 @@ const wellKnownAuth = "/.well-known/auth"
 //     handle its exact host name names (compared as HostKey gives it), base 0;
 //   - otherwise the host name's first label (hostHandle), base 0, the path as sent;
 //   - (BUILD-host-2 K3) when that names no instance — no `/@<handle>` path, no host name of the table,
-//     and no first label naming a running instance — the root instance (Options.Root), base 0, the
-//     path as sent (rootTakes). The front serves a bare POST /submit or /lookup by its names first.
+//     and no first label naming a running instance — the default instance (Options.Default), base 0, the
+//     path as sent (defaultTakes). The front serves a bare POST /submit or /lookup by its names first.
 //
 // host: the request's Host (with or without a port); path: the path as the client sent it. This is
 // the ONE way to name an instance: a service beside the front (a socket, a host service handing a
@@ -34,18 +34,18 @@ const wellKnownAuth = "/.well-known/auth"
 // ServeHTTP and ServeRecord test it).
 func (f *Front) InstanceOf(host, path string) (handle string, base int, ok bool) {
 	h, base, ok := f.named(host, path)
-	if f.rootTakes(host, path, h, base, ok) {
-		return f.o.Root, 0, true
+	if f.defaultTakes(host, path, h, base, ok) {
+		return f.o.Default, 0, true
 	}
 	return h, base, ok
 }
 
-// rootTakes (K3): whether the root instance serves a request named (h, base, ok) by named: a root
+// defaultTakes (K3): whether the default instance serves a request named (h, base, ok) by named: a default
 // instance is set; the path starts `/` and names no instance (base 0: no `/@<handle>`); no exact host
 // name of the table names one; and the host name's first label names none, or one that is no running
 // instance (the released router's target(): only an enabled instance is named by its label).
-func (f *Front) rootTakes(host, path, h string, base int, ok bool) bool {
-	if f.o.Root == "" || base > 0 || !strings.HasPrefix(path, "/") {
+func (f *Front) defaultTakes(host, path, h string, base int, ok bool) bool {
+	if f.o.Default == "" || base > 0 || !strings.HasPrefix(path, "/") {
 		return false
 	}
 	if _, named := f.hosts[HostKey(host)]; named {
@@ -54,7 +54,7 @@ func (f *Front) rootTakes(host, path, h string, base int, ok bool) bool {
 	return !ok || !f.running(h)
 }
 
-// named: InstanceOf's rule without the root instance.
+// named: InstanceOf's rule without the default instance.
 func (f *Front) named(host, path string) (handle string, base int, ok bool) {
 	if h, b, ok := handleOf(path); ok {
 		return h, b, true

@@ -131,8 +131,8 @@ func TestP2PFlags(t *testing.T) {
 	svc.Close()
 }
 
-// BUILD-host-2 K3: -root-instance (default SKEIN_ROOT_INSTANCE) → host.Config.RootInstance; none: "".
-func TestRootInstanceFlag(t *testing.T) {
+// BUILD-host-2 K3: -default-instance (default SKEIN_DEFAULT_INSTANCE) → host.Config.DefaultInstance; none: "".
+func TestDefaultInstanceFlag(t *testing.T) {
 	parse := func(args ...string) string {
 		fl := flag.NewFlagSet("run", flag.ContinueOnError)
 		fl.SetOutput(io.Discard)
@@ -140,20 +140,20 @@ func TestRootInstanceFlag(t *testing.T) {
 		if err := fl.Parse(args); err != nil {
 			t.Fatal(err)
 		}
-		return r.Config(slog.New(slog.NewTextHandler(io.Discard, nil))).RootInstance
+		return r.Config(slog.New(slog.NewTextHandler(io.Discard, nil))).DefaultInstance
 	}
-	t.Setenv("SKEIN_ROOT_INSTANCE", "")
+	t.Setenv("SKEIN_DEFAULT_INSTANCE", "")
 	if got := parse(); got != "" {
 		t.Fatalf("none: %q", got)
 	}
-	if got := parse("-root-instance", "swap"); got != "swap" {
-		t.Fatalf("-root-instance swap: %q", got)
+	if got := parse("-default-instance", "swap"); got != "swap" {
+		t.Fatalf("-default-instance swap: %q", got)
 	}
-	t.Setenv("SKEIN_ROOT_INSTANCE", "app")
+	t.Setenv("SKEIN_DEFAULT_INSTANCE", "app")
 	if got := parse(); got != "app" {
-		t.Fatalf("SKEIN_ROOT_INSTANCE=app: %q", got)
+		t.Fatalf("SKEIN_DEFAULT_INSTANCE=app: %q", got)
 	}
-	if got := parse("-root-instance", "swap"); got != "swap" {
+	if got := parse("-default-instance", "swap"); got != "swap" {
 		t.Fatalf("the flag over the variable: %q", got)
 	}
 }

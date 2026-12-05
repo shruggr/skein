@@ -114,7 +114,7 @@ type opt struct {
 	log        *slog.Logger                          // nil → quiet
 	notices    func(handle string, ns []pool.Notice) // Config.Notices (H1)
 	hostNames  map[string]string                     // Config.HostNames (H2)
-	root       string                                // Config.RootInstance (K3)
+	dflt       string                                // Config.DefaultInstance (K3)
 }
 
 func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
@@ -137,7 +137,7 @@ func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
 		log = quiet
 	}
 	v.cfg = Config{Home: home, Listen: listen, NodeImage: nodeImage, Runtime: b.New, Kernels: 4, Log: log,
-		Broadcaster: v.rec, AnswerWait: o.answerWait, Notices: o.notices, HostNames: o.hostNames, RootInstance: o.root}
+		Broadcaster: v.rec, AnswerWait: o.answerWait, Notices: o.notices, HostNames: o.hostNames, DefaultInstance: o.dflt}
 	v.start()
 	t.Cleanup(func() { v.stop() })
 	return v

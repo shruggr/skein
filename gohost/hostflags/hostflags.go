@@ -66,9 +66,9 @@ type Run struct {
 	MaxPerInstance int
 	SessionIdle    time.Duration
 
-	HostNames    HostNames
-	RootInstance string
-	LogLevel     string
+	HostNames       HostNames
+	DefaultInstance string
+	LogLevel        string
 }
 
 // DefaultHome: SKEIN_HOME when set, else ~/<dir> (dir: the binary's own folder name, ".skein",
@@ -114,7 +114,7 @@ func Register(fs *flag.FlagSet, home string) *Run {
 	fs.IntVar(&r.MaxPerInstance, "max-sessions-per-instance", auth.DefaultMaxPerInstance, "BRC-103 sessions kept per instance")
 	fs.DurationVar(&r.SessionIdle, "session-idle", auth.DefaultSessionIdle, "a BRC-103 session not used for this long is forgotten")
 	fs.Var(r.HostNames, "host-name", "`name=handle`: this exact host name names that instance (repeatable)")
-	fs.StringVar(&r.RootInstance, "root-instance", os.Getenv("SKEIN_ROOT_INSTANCE"), "the instance that serves a request whose path and host name name no instance (http://127.0.0.1:<port>/, a host name whose first label names no running instance), its path as sent; a bare POST /submit or /lookup goes by its topic first (SKEIN_ROOT_INSTANCE); none: such a request names no instance")
+	fs.StringVar(&r.DefaultInstance, "default-instance", os.Getenv("SKEIN_DEFAULT_INSTANCE"), "the instance that serves a request whose path and host name name no instance (http://127.0.0.1:<port>/, a host name whose first label names no running instance), its path as sent; a bare POST /submit or /lookup goes by its topic first (SKEIN_DEFAULT_INSTANCE); none: such a request names no instance")
 	fs.StringVar(&r.LogLevel, "log-level", "info", "debug, info, warn or error")
 	return r
 }
@@ -157,7 +157,7 @@ func (r *Run) Config(log *slog.Logger) host.Config {
 		Kernels: r.Kernels, KernelMemory: r.KernelMemory, Cache: r.Cache, MaxBody: r.MaxBody,
 		AnswerWait: r.AnswerWait, RequestTimeout: r.RequestTimeout, Log: log,
 		MaxSessions: r.MaxSessions, MaxSessionsPerInstance: r.MaxPerInstance, SessionIdle: r.SessionIdle,
-		HostNames: r.HostNames, RootInstance: r.RootInstance}
+		HostNames: r.HostNames, DefaultInstance: r.DefaultInstance}
 }
 
 // StartHeaders: the header follower over -headers, started on h (nil, nil when -headers is not
