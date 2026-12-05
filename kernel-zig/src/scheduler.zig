@@ -404,7 +404,8 @@ pub const Runtime = struct {
 
     /// Queue an event for the host (#65, #119): transport "event", address its name (`broadcast`,
     /// or the record's `event`); `message` the record's dag-cbor, `body` a broadcast's transaction
-    /// bytes (empty for any other). `place`: the record's place in the log (placeIn).
+    /// bytes (empty for any other). `place`: the record's place in the log (`deliver`: its own
+    /// position in the update that listed it).
     fn handOverEvent(rt: *Runtime, a: std.mem.Allocator, c: []const u8, m: Value, place: ?Place) !void {
         if (rt.peers.emit == null) return;
         const bytes = (try rt.store.bytes(a, c)) orelse return;
@@ -418,20 +419,6 @@ pub const Runtime = struct {
             .address = try rt.gpa.dupe(u8, name),
             .place = if (place) |p| .{ .s = p.s, .i = p.i, .thread = try rt.gpa.dupe(u8, p.thread) } else null,
         });
-    }
-
-    /// #148: where event record `c` is, in update `tip` of `thread` (the update that listed it):
-    /// 0.8.0: the update's step number (`ord`), the record's index in its `emitted`. Null when the
-    /// update does not list it, or is no thread run's (no `ord`).
-    fn placeIn(c: []const u8, tip: Value, thread: []const u8) ?Place {
-        const emitted = tip.get("emitted") orelse return null;
-        if (emitted != .array) return null;
-        const i = for (emitted.array, 0..) |x, k| {
-            if (std.mem.eql(u8, Value.cidOf(x) orelse continue, c)) break k;
-        } else return null;
-        const ord = Value.intOf(tip.get("ord")) orelse return null;
-        if (ord <= 0) return null;
-        return .{ .s = @intCast(ord), .i = @intCast(i), .thread = thread };
     }
 
     /// What is in the outbox goes to the host: after a commit, so nothing leaves before the step that emitted it is durable.
@@ -1796,13 +1783,18 @@ pub const Runtime = struct {
     /// commit, and each fact (log.zig indexedName) steps every subscription to its name (on.zig),
     /// then every thread awaiting the name. A function of the update and the state, so replay steps
     /// the same threads (and hands nothing over: it has no host). Each event's place is in
-    /// `update`, the step's own update, never the thread's tip.
+    /// `update`, the step's own update, never the thread's tip: #148, 0.8.0, the update's step
+    /// number (`ord`) and the event's OWN position in its `emitted` — `emitted` here is that list,
+    /// whole and in order (`stepBody` lists `st.emitted` on the update and returns the same slice),
+    /// so a record listed twice in one step (a fact emitted again, `listEvent`) has two places. No
+    /// place when the update is no thread run's (no `ord`, or `ord <= 0`).
     fn deliver(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, thread: []const u8, update: []const u8, emitted: []const []const u8) !void {
         const u = try rt.getOrNotFound(a, update);
-        for (emitted) |mc| {
+        const ord: ?i128 = if (Value.intOf(u.get("ord"))) |o| (if (o > 0) o else null) else null;
+        for (emitted, 0..) |mc, k| {
             if (rt.stopped) return;
             const m = rt.store.getOpt(a, mc) orelse continue;
-            const place = placeIn(mc, u, thread);
+            const place: ?Place = if (ord) |o| .{ .s = @intCast(o), .i = @intCast(k), .thread = thread } else null;
             try rt.handOverEvent(a, mc, m, place);
             if (logm.indexedName(m)) |name| if (place) |p| {
                 try rt.deliverFact(a, ctx, mc, name, p);
@@ -1967,7 +1959,9 @@ pub const Runtime = struct {
         progs: std.array_list.Managed(Running),
         /// The events the step emitted, in order: listed on its update, handed over when it ends without error.
         emitted: std.array_list.Managed([]const u8),
-        /// 0.8.0: each CID in `emitted` → its index there (the first): a record is listed once, in O(1).
+        /// 0.8.0: each CID in `emitted` → its index there (the first listing). The once-per-step
+        /// guard of a record that is not a fact (an intention, a broadcast); a fact is listed again
+        /// when its name's latest in this step is another record (`listEvent`).
         emitted_at: std.StringHashMap(u32),
         /// 0.8.0: the facts among them (log.zig indexedName), in order, and by name — what the
         /// step's `events` reads see beside the index (program.zig eventsRows).
@@ -2534,13 +2528,22 @@ pub const Runtime = struct {
         return listEvent(st, imp, rec);
     }
 
-    /// Put an event record and list it on the update (once per step).
+    /// Put an event record and list it on the update: a record that is not a fact (an intention, a
+    /// broadcast) once per step; a fact (log.zig indexedName) again whenever its name's latest fact in
+    /// this step is another record — "a later fact of the same name replaces the earlier one", so a
+    /// step emitting A, B, A under one name ends with A — and not again while it is the name's latest
+    /// (A, A lists once).
     fn listEvent(st: *StepState, imp: *program.Imports, rec: Value) program.Err![]const u8 {
         const c = st.rt.store.put(st.a, rec) catch return imp.failWith("emit: the event is not IPLD, or a store error");
-        if (st.emitted_at.contains(c)) return c;
+        const fact_name = logm.indexedName(rec);
+        if (st.emitted_at.contains(c)) {
+            const name = fact_name orelse return c;
+            const ixs = st.fact_names.get(name) orelse return c;
+            if (ixs.items.len == 0 or std.mem.eql(u8, st.facts.items[ixs.items[ixs.items.len - 1]].record, c)) return c;
+        }
         try appendEmitted(st, c);
         // 0.8.0: a fact (as index.zig writeEvents takes it) is seen by the step's own `events` reads.
-        if (logm.indexedName(rec)) |name| {
+        if (fact_name) |name| {
             const k: u32 = @intCast(st.facts.items.len);
             try st.facts.append(.{ .name = name, .i = @intCast(st.emitted.items.len - 1), .record = c });
             const g = try st.fact_names.getOrPut(name);

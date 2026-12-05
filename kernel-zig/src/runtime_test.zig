@@ -320,6 +320,8 @@ const World = struct {
     n: i64 = 1,
     /// WP-K2: emit notices counted (a test sets `rt.peers.emit = World.emit_`).
     emits: usize = 0,
+    /// B1: the emit notices themselves, in order (their message, address and place).
+    notices: std.ArrayListUnmanaged(scheduler.Outgoing) = .empty,
     /// WP-K5: the stand-in for the host's chain service (`Peers.chain`, chain_): every request it was
     /// asked (dag-cbor), and what it answers — `chain_fail` a failure text; `{op: "events"}` →
     /// `chain_events` as given, else {rows: chain_rows}; a register → `chain_reply` as given, else
@@ -339,9 +341,18 @@ const World = struct {
         const w: *World = @ptrCast(@alignCast(ctx));
         w.answered.append(.{ .thread = w.a().dupe(u8, thread) catch return, .entry = w.a().dupe(u8, entry) catch return }) catch {};
     }
-    fn emit_(ctx: *anyopaque, _: scheduler.Outgoing) void {
+    fn emit_(ctx: *anyopaque, o: scheduler.Outgoing) void {
         const w: *World = @ptrCast(@alignCast(ctx));
         w.emits += 1;
+        const al = w.a();
+        const kept: scheduler.Outgoing = .{
+            .message = al.dupe(u8, o.message) catch return,
+            .body = al.dupe(u8, o.body) catch return,
+            .transport = al.dupe(u8, o.transport) catch return,
+            .address = al.dupe(u8, o.address) catch return,
+            .place = if (o.place) |p| .{ .s = p.s, .i = p.i, .thread = al.dupe(u8, p.thread) catch return } else null,
+        };
+        w.notices.append(al, kept) catch {};
     }
     fn say(ctx: *anyopaque, line: []const u8) void {
         const w: *World = @ptrCast(@alignCast(ctx));
@@ -722,6 +733,7 @@ fn startRows(a: std.mem.Allocator) ![]const Value {
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/launch-nowait") }, .{ "role", S("user") }, .{ "handler", S("next.main.launch") }, .{ "nowait", T } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/awaitname") }, .{ "role", S("user") }, .{ "handler", S("next.main.awaitname") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/ping") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/pings") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/on") }, .{ "role", S("user") }, .{ "handler", S("next.main.on") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/on-nofn") }, .{ "role", S("user") }, .{ "handler", S("next.main.on") }, .{ "nofn", T } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/deadline") }, .{ "role", S("user") }, .{ "handler", S("next.main.deadline") } }),
@@ -1263,6 +1275,105 @@ test "skein next: await on a fact's name — the thread resumes once when the fa
     // Once: a second fact wakes nothing more.
     _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "w3"));
     try testing.expectEqual(@as(usize, 1), w.answered.items.len);
+}
+
+/// The `v` of a next/ping record (dag-cbor bytes or a decoded value).
+fn pingV(v: Value) []const u8 {
+    return Value.str(v.get("v")) orelse "?";
+}
+
+/// `v` of each value of a list, joined ("aba").
+fn vsOf(a: std.mem.Allocator, xs: []const Value) ![]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    for (xs) |x| try out.appendSlice(a, Value.str(x) orelse "?");
+    return out.items;
+}
+
+test "B1: a fact emitted again in one step is listed again when its name's latest differs — A, B, A ends with A in the step's own read, the index, a replay and a rebuild; the host's notices carry three places in order; A, A lists once" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    w.rt.peers.emit = World.emit_;
+    // A subscription to the name, and a thread awaiting it.
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/on", "", "b1"));
+    const waiting = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "b2"));
+    try testing.expectEqualStrings("waiting", waiting.state);
+    const lines0 = w.lines.items.len;
+    const n0 = w.notices.items.len;
+
+    // A, B, A in one step: the step's own read sees three rows, the latest A.
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/pings", "aba", "b3"));
+    try testing.expectEqualStrings("finished", c.state);
+    const body = try bodyOf(a, c.answer);
+    try testing.expectEqualStrings("aba", try vsOf(a, body.get("seen").?.array));
+    try testing.expectEqualStrings("a", Value.str(body.get("latest").?).?);
+    // The update lists three records, the first and the third the same CID.
+    const tipc = (try w.store().chainTip(a, c.thread.?)).?;
+    const upd = (try w.store().get(a, tipc)).?;
+    const em = upd.get("emitted").?.array;
+    try testing.expectEqual(@as(usize, 3), em.len);
+    try testing.expectEqualSlices(u8, Value.cidOf(em[0]).?, Value.cidOf(em[2]).?);
+    try testing.expect(!std.mem.eql(u8, Value.cidOf(em[0]).?, Value.cidOf(em[1]).?));
+
+    // The index after the commit: three rows, places (s, 0), (s, 1), (s, 2); the latest A.
+    const s = w.store();
+    const all = try s.events(a, .{ .name = "next/ping" });
+    try testing.expectEqual(@as(usize, 3), all.len);
+    for (all, 0..) |r, i| {
+        try testing.expectEqual(all[0].place.s, r.place.s);
+        try testing.expectEqual(@as(i64, @intCast(i)), r.place.i);
+        try testing.expectEqualStrings(if (i == 1) "b" else "a", pingV(try s.get(a, r.record) orelse return error.NotFound));
+    }
+    const last = try s.events(a, .{ .name = "next/ping", .latest = true });
+    try testing.expectEqual(@as(usize, 1), last.len);
+    try testing.expectEqual(@as(i64, 2), last[0].place.i);
+    try testing.expectEqualStrings("a", pingV((try s.get(a, last[0].record)).?));
+
+    // The host's notices: three next/ping events, places strictly increasing, the third A.
+    var notes: std.ArrayListUnmanaged(scheduler.Outgoing) = .empty;
+    for (w.notices.items[n0..]) |o| if (std.mem.eql(u8, o.address, "next/ping")) try notes.append(a, o);
+    try testing.expectEqual(@as(usize, 3), notes.items.len);
+    for (notes.items, 0..) |o, i| {
+        const p = o.place.?;
+        try testing.expectEqual(all[0].place.s, p.s);
+        try testing.expectEqual(@as(i64, @intCast(i)), p.i);
+        try testing.expectEqualStrings(if (i == 1) "b" else "a", pingV(try cbor.decode(a, o.message)));
+    }
+
+    // The subscription: stepped once per listing, three times, in order — its head ends at A's record.
+    var ran: usize = 0;
+    for (w.lines.items[lines0..]) |l| {
+        if (std.mem.indexOf(u8, l, "event next/ping") != null and std.mem.indexOf(u8, l, "next.onping") != null) ran += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), ran);
+    try testing.expectEqualSlices(u8, Value.cidOf(em[2]).?, (try w.head("next/pinged")).?);
+    // The awaiting thread: woken once (by the first listing), as before.
+    const r = try w.rt.answerOf(a, waiting.thread.?);
+    try testing.expectEqualStrings("finished", r.state);
+    try testing.expectEqualStrings("next/ping", Value.str((try bodyOf(a, r.answer)).get("woke")).?);
+    try testing.expectEqual(@as(usize, 1), w.answered.items.len);
+
+    // A, A in one step: listed once (the name's latest in the step is that record).
+    const c2 = try w.arrive(try signedBy(a, kk().stranger, "/pings", "bb", "b4"));
+    const b2 = try bodyOf(a, c2.answer);
+    try testing.expectEqualStrings("b", try vsOf(a, b2.get("seen").?.array[3..]));
+    try testing.expectEqual(@as(usize, 4), b2.get("seen").?.array.len);
+    const upd2 = (try w.store().get(a, (try w.store().chainTip(a, c2.thread.?)).?)).?;
+    try testing.expectEqual(@as(usize, 1), upd2.get("emitted").?.array.len);
+    try testing.expectEqual(@as(usize, 4), (try s.events(a, .{ .name = "next/ping" })).len);
+
+    // A replay of the log into a fresh store and a rebuild in place: the same keys; the latest A.
+    try w.expectReplayAndRebuildSame();
+    var mem2 = Mem.init(testing.allocator);
+    defer mem2.deinit();
+    try w.replayInto(&mem2);
+    const ix2 = try index.Index.init(testing.allocator, mem2.backend(), false);
+    defer ix2.deinit();
+    try testing.expect(try ix2.load());
+    const all2 = try ix2.store().events(a, .{ .name = "next/ping" });
+    try testing.expectEqual(@as(usize, 4), all2.len);
+    try testing.expectEqualStrings("a", pingV((try ix2.store().get(a, all2[2].record)).?));
+    try testing.expectEqual(@as(i64, 2), all2[2].place.i);
 }
 
 test "skein next: on(name, fn) runs the app's function on each fact; on with no fn is refused" {
