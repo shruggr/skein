@@ -115,6 +115,7 @@ func (s *Service) newNode(k *ec.PrivateKey, listen []string) (*node, error) {
 	}
 	n.web = &libp2phttp.Host{StreamHost: h, ServeMux: http.NewServeMux()}
 	n.web.SetHTTPHandlerAtPath(SyncProtocol, SyncPath, http.HandlerFunc(n.answer))
+	n.web.SetHTTPHandlerAtPath(FrontProtocol, FrontPath, http.HandlerFunc(n.front)) // H3, web.go
 	go n.web.Serve()
 	for _, b := range s.c.Bootstrap {
 		ai, err := peer.AddrInfoFromString(b)

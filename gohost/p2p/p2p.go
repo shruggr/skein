@@ -32,6 +32,8 @@
 //     asked for them); its start reads its registrations again.
 //   - A peer's fetch is answered by the node: X-Topics names the topic, the instance on this node that
 //     serves it answers the frame through its read row `/<app>/syncFrame` (a read of its state).
+//   - Every node serves the host's front for the instances it carries over libp2phttp (FrontProtocol,
+//     web.go), and Client gives product code an HTTP client to another node's front (H3).
 //
 // Stored (host records): 'a' ‖ handle ‖ 0x00 ‖ app → the announcer's marker (dag-cbor {s, i, thread}).
 package p2p
