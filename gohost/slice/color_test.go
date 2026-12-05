@@ -164,11 +164,6 @@ func colorNum(v any) uint64 {
 // output's spendability false; /1color/<tok>/holders and the token's totals fact; a burn the network
 // rejects, attested by the host's status key, reverted (the burn fact, the totals, the balance).
 func TestColor(t *testing.T) {
-	// Blocker B1 (agent-env plans/open-exchange-next/build-1color.md): the kernel lists an event once per
-	// step (kernel-zig scheduler.zig:2540 listEvent), so a fact re-emitted in one step with a record equal
-	// to one the step already emitted is dropped, and color-lookup's totals fact keeps a stale value (here
-	// step 6: supply 2000, want 1000). Remove this line once B1 is settled.
-	t.Skip("blocked: build-1color.md B1 (a fact re-emitted in one step equal to an earlier one of the step is dropped: scheduler.zig:2540)")
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := prepare(t, b, opts{app: colorApp})
 		a := arctest.New(t)
