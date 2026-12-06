@@ -113,7 +113,8 @@ pub const Backend = struct {
         /// The chain slice (I-14: optional; a backend without it names no transaction): names, on the
         /// open batch, the transaction it commits to the chain (`beef`: the CID of the BEEF as one raw
         /// block in the same batch). Only a batch that moves `log` names one. The batch's commit then
-        /// answers error.RefusedByChain when the chain refuses it: nothing of the batch written.
+        /// answers error.ConditionLost when a condition of it no longer holds (the chain's for this
+        /// transaction, or the host's on another source's keys a check read): nothing written.
         chainTx: ?*const fn (ctx: *anyopaque, beef: []const u8) anyerror!void = null,
     };
 };

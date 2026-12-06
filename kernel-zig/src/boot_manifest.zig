@@ -240,7 +240,7 @@ const manifest_gone = [_][2][]const u8{
     .{ "handler", "the form before #77 is gone: name routes" },
     .{ "boxes", "the form before #77 is gone: name routes" },
     .{ "heads", "the form before #77 is gone: an app writes only heads under its own name" },
-    .{ "dispatch", "gone: name `routes` (skein next rows: {kind, path | name, role, checks?, recheck?, handler})" },
+    .{ "dispatch", "gone: name `routes` (skein next rows: {kind, path | name, role, checks?, handler})" },
     .{ "reads", "gone: a read is a row of kind read" },
     .{ "filters", "gone (skein next): a check is a function a row names in `checks` (\"<app>.<fn>\")" },
     .{ "start", "gone (skein next): nothing is sent into an app's box at install" },
@@ -396,12 +396,11 @@ fn ownRefProblem(a: Allocator, app: []const u8, ref: []const u8, roles: []const 
     return null;
 }
 
-/// The function references a row names: its handler (when it names one), its checks, its recheck.
+/// The function references a row names: its handler (when it names one), its checks.
 pub fn refsOf(a: Allocator, r: Value) ![]const []const u8 {
     var out = std.array_list.Managed([]const u8).init(a);
     if (Value.str(r.get("handler"))) |h| try out.append(h);
     if (r.get("checks")) |cs| if (cs == .array) for (cs.array) |c| if (Value.str(c)) |s| try out.append(s);
-    if (Value.str(r.get("recheck"))) |s| try out.append(s);
     return out.items;
 }
 

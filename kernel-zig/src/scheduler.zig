@@ -9,13 +9,16 @@
 //                   the row's checks run in order (programs' functions as deterministic calls).
 //                   A refusal is sent back and NOTHING is stored or logged; a read row's handler
 //                   answers as a read-only call; otherwise a READY package {row, principal?,
-//                   scheme?, request, blocks, snapshot} — the blocks the checks named carried in
-//                   it, not written.
+//                   scheme?, request, blocks, head} — the blocks the checks named carried in it,
+//                   not written; `head` the instance's state the check read (its log head).
 //   COMMIT(ready)   under the instance's one writer (the runtime is single-threaded; the host runs
-//                   it on the instance's worker): the row's `recheck` at the current tip, the gate
-//                   again if the grants moved since the snapshot, then the blocks written, the
-//                   entry appended with its `door`, its step run to completion, and the entry and
-//                   the handler's answer returned — or the refusal, nothing written.
+//                   it on the instance's worker): ONE condition on the instance's own state — the
+//                   head is still the check's (design 2b: no recheck), else `again`, nothing
+//                   written — then the blocks written, the entry appended with its `door`, its step
+//                   run to completion, and the one write: the entry and the handler's answer
+//                   returned. A condition the store's commit finds lost (the chain's for a named
+//                   transaction, the host's on what the check read of another source) is `again`
+//                   too, rolled back in place: the host checks the arrival again and commits again.
 //
 // The chain (the chain slice, design 2026-12-05): the chain is the host's service, never an app in an
 // instance. A submit is an ordinary row whose checks include `chain.beef` (the host's chain service
@@ -633,14 +636,14 @@ pub const Runtime = struct {
                 return .{ .refused = .{ .status = 400, .code = "ERR_KERNEL_OP", .reason = why, .principal = principal } };
             var pkg = Pkg{ .record = rec, .principal = principal, .base = base, .ran = .init(a) };
             for (row.checks) |c| {
-                if (try rt.runCheck(a, store, g, c.string, row, &pkg, rc, at, false)) |no| {
+                if (try rt.runCheck(a, store, g, c.string, row, &pkg, rc, at)) |no| {
                     var x = no;
                     x.fuel = pkg.fuel;
                     if (x.principal == null) x.principal = pkg.principal;
                     return .{ .refused = x };
                 }
             }
-            return .{ .ready = try readyValue(a, "request", arrival.get("time").?, rec, null, row, pkg, principal, scheme, try grantsTip(a, store)) };
+            return .{ .ready = try readyValue(a, "request", arrival.get("time").?, rec, null, row, pkg, scheme, try headOf(a, store)) };
         }
         const rec = arrival.get("event") orelse return .{ .invalid = "check: want {request, time} or {event, name, time}" };
         // The chain slice (I-10): every event arrival is a ping: {name: <the route>, event: {source, fact}, time}.
@@ -659,27 +662,56 @@ pub const Runtime = struct {
         };
         pkg.read = read;
         for (row.checks) |c| {
-            if (try rt.runCheck(a, store, g, c.string, row, &pkg, ec, at, false)) |no| {
+            if (try rt.runCheck(a, store, g, c.string, row, &pkg, ec, at)) |no| {
                 var x = no;
                 x.fuel = pkg.fuel;
                 rt.say("check: an event {s} refused by {s}: {s}", .{ name, c.string, x.reason });
                 return .{ .refused = x };
             }
         }
-        return .{ .ready = try readyValue(a, "event", arrival.get("time").?, rec, name, row, pkg, null, null, try grantsTip(a, store)) };
+        return .{ .ready = try readyValue(a, "event", arrival.get("time").?, rec, name, row, pkg, null, try headOf(a, store)) };
     }
 
-    /// The grants head's tree as it stands (the snapshot COMMIT compares), or null.
-    fn grantsTip(a: std.mem.Allocator, store: Store) !?[]u8 {
-        return store.headTree(a, grants.HEAD);
+    /// The instance's state as `store` holds it (K-5, design 2b): its log head — the last entry the
+    /// index holds, processed (an index never commits an entry unprocessed) — and the last step it
+    /// recorded (a step made with no new entry, a thread resumed at a start, moves only this). Equal
+    /// heads: the same state of the instance, everything a check read of it.
+    pub const Head = struct { entry: ?[]const u8, steps: i64 };
+
+    fn headOf(a: std.mem.Allocator, store: Store) !Head {
+        return .{ .entry = try store.logTip(a), .steps = try store.lastStep() };
+    }
+
+    fn headValue(a: std.mem.Allocator, h: Head) !Value {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("entry", cbor.optCid(h.entry) orelse .null);
+        try m.put("steps", cbor.int(h.steps));
+        return m.value();
+    }
+
+    /// READY's head, or null when malformed.
+    fn headOfValue(v: ?Value) ?Head {
+        const x = v orelse return null;
+        if (x != .map) return null;
+        const e = x.get("entry") orelse return null;
+        const entry: ?[]const u8 = if (e == .null) null else Value.cidOf(e) orelse return null;
+        const steps = Value.intOf(x.get("steps")) orelse return null;
+        return .{ .entry = entry, .steps = @intCast(steps) };
+    }
+
+    fn sameHead(x: Head, y: Head) bool {
+        if (x.steps != y.steps) return false;
+        if (x.entry == null or y.entry == null) return x.entry == null and y.entry == null;
+        return std.mem.eql(u8, x.entry.?, y.entry.?);
     }
 
     /// The READY package (SPEC 4): {kind: "ready", arrival, time, record, name?, row, principal?,
     /// scheme?, base? (K2-3, absent when 0), checks, request? | event? (the package as the checks
     /// handed it back, when they rewrote it), blocks: [{cid, bytes?}], tx? (the chain slice: {beef:
     /// <the BEEF's raw block CID>, txid: bytes(32)}, what chain.beef validated), read? (a ping's:
-    /// {source, name, version, cid}), snapshot: {grants, signer?}, fuel}.
-    fn readyValue(a: std.mem.Allocator, kind: []const u8, time: Value, rec: Value, name: ?[]const u8, row: dispatch.Row, pkg: Pkg, signer_key: ?[]const u8, scheme: ?[]const u8, gtip: ?[]const u8) !Value {
+    /// {source, name, version, cid}), head: {entry: <the log head's CID | null>, steps} (the state the
+    /// check read: COMMIT's one condition on the instance), fuel}.
+    fn readyValue(a: std.mem.Allocator, kind: []const u8, time: Value, rec: Value, name: ?[]const u8, row: dispatch.Row, pkg: Pkg, scheme: ?[]const u8, head: Head) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("kind", cbor.string("ready"));
         try m.put("arrival", cbor.string(kind));
@@ -705,35 +737,32 @@ pub const Runtime = struct {
         try m.put("blocks", .{ .array = bs });
         if (pkg.tx) |t| try m.put("tx", try txValue(a, t));
         if (pkg.read) |r| try m.put("read", try readValue(a, r));
-        var snap = cbor.MapBuilder.init(a);
-        try snap.put("grants", cbor.optCid(gtip) orelse .null);
-        if (signer_key) |k| try snap.put("signer", .{ .bytes = k });
-        try m.put("snapshot", snap.value());
+        try m.put("head", try headValue(a, head));
         try m.put("fuel", cbor.int(pkg.fuel));
         return m.value();
     }
 
-    /// One check (or, `recheck`, the row's recheck at COMMIT) of the row over the package (SPEC 4):
+    /// One check of the row over the package (SPEC 4):
     /// a function of an app's program, run as a call in the deterministic profile — its clock the
     /// arrival's time, its random seeded by the arrival record's CID, the blocks earlier checks
     /// named visible to it, nothing written. It answers {reject: {status, code?, reason}} or
     /// {pass: {principal?, request?, blocks?}}. Null: passed on (`pkg` updated); else the refusal.
-    fn runCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Value, name: []const u8, row: dispatch.Row, pkg: *Pkg, seed: []const u8, at: i64, recheck: bool) !?Refusal {
-        if (!recheck) try pkg.ran.append(cbor.string(name));
-        if (std.mem.eql(u8, name, SERVICE_CHECK)) return rt.chainCheck(a, store, row, pkg, recheck);
-        const what = if (recheck) "recheck" else "check";
+    fn runCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Value, name: []const u8, row: dispatch.Row, pkg: *Pkg, seed: []const u8, at: i64) !?Refusal {
+        try pkg.ran.append(cbor.string(name));
+        if (std.mem.eql(u8, name, SERVICE_CHECK)) return rt.chainCheck(a, store, row, pkg);
+        const what = "check";
         const f = (try resolveFn(a, store, name)) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: no such function (the app's record at <app>/app names no program for it)", .{ what, name }));
         const arg = try checkArg(a, row, pkg);
         var pending = std.StringHashMap([]const u8).init(a);
         var it = pkg.blocks.iterator();
         while (it.next()) |e| if (e.value_ptr.*) |b| try pending.put(e.key_ptr.*, b);
-        const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, arg), null, at, .{ .seed = seed, .pending = &pending, .recheck = recheck });
+        const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, arg), null, at, .{ .seed = seed, .pending = &pending });
         pkg.fuel += res.result.fuel;
         if (!res.result.ok) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} failed: {s}", .{ what, name, res.result.err }));
         const out = cbor.decode(a, res.result.result) catch return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered no dag-cbor", .{ what, name }));
         if (out.get("reject")) |x| return .{ .status = Value.intOf(x.get("status")) orelse 400, .code = Value.str(x.get("code")), .reason = Value.str(x.get("reason")) orelse "refused" };
         const pass = out.get("pass") orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered neither reject nor pass", .{ what, name }));
-        if (recheck or pass != .map) return null;
+        if (pass != .map) return null;
         if (pass.get("principal")) |p| if (p != .null) {
             const k = Value.bytesOf(p) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: a principal is a key (33 bytes)", .{name}));
             if (!secp.isKey(k)) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: a principal is a key (33 bytes)", .{name}));
@@ -772,16 +801,15 @@ pub const Runtime = struct {
     /// answers {pass: {txid: bytes(32)}} | {reject: {status, code, reason}} (passed on exactly as
     /// given) | a failure text. On a pass the kernel keeps the BEEF's bytes as one raw block (READY's
     /// blocks, written with the entry) and the txid (READY.tx, door.tx): what a program answers is
-    /// never kept as a pass. Every wiring fault — a recheck, an event row, a second BEEF, the row's app
+    /// never kept as a pass. Every wiring fault — an event row, a second BEEF, the row's app
     /// not holding the chain service, no service, a body not bytes, a failure, a malformed answer —
     /// is 500 ERR_CHECK, nothing kept.
-    fn chainCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, row: dispatch.Row, pkg: *Pkg, recheck: bool) !?Refusal {
+    fn chainCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, row: dispatch.Row, pkg: *Pkg) !?Refusal {
         const no = struct {
             fn f(al: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !Refusal {
                 return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(al, "check " ++ SERVICE_CHECK ++ ": " ++ fmt, args));
             }
         }.f;
-        if (recheck) return try no(a, "the chain service is asked once, at CHECK (it is no recheck)", .{});
         if (row.kind != .request) return try no(a, "a request's body is the BEEF (no event row takes it)", .{});
         if (pkg.tx != null) return try no(a, "one BEEF per commit", .{});
         const app: ?[]const u8 = if (row.handler) |h| (if (dispatch.fnRef(h)) |f| f.app else null) else null;
@@ -928,6 +956,12 @@ pub const Runtime = struct {
         },
         refused: Refusal,
         invalid: []const u8,
+        /// K-5 (design 2b): check this arrival again and commit again — nothing of this COMMIT is
+        /// written and the kernel goes on. `head`: the instance's state is not the one the check read
+        /// (found before anything is written); `store`: the store's commit found a condition lost
+        /// (-3: the chain's for the named transaction, or the host's on another source's keys the
+        /// check read), the write rolled back in place.
+        again: Again,
         /// WP-K2: a save failed (`err`: error.PointerMoved, or the store's error). `entry` null: nothing
         /// of this COMMIT is in the log (the host may commit the same READY again on a fresh writer);
         /// `entry` set: the entry IS appended (the log entry is the commit) and its step's effects are
@@ -936,11 +970,15 @@ pub const Runtime = struct {
     };
 
     pub const Failed = struct { err: anyerror };
+    pub const Again = enum { head, store };
 
-    /// COMMIT (SPEC 4): the READY package CHECK made, under the instance's one writer. The row's
-    /// recheck at the current tip; the gate again if the grants moved since the snapshot; then the
-    /// blocks written, the entry appended with its `door`, its step run to completion, the entry and
-    /// the handler's answer returned — or the refusal, nothing written. The Node host calls CHECK
+    /// COMMIT (SPEC 4): the READY package CHECK made, under the instance's one writer. Its one
+    /// condition on the instance (K-5, design 2b): the head is still the one the check read, else
+    /// `again` (nothing written) — that covers everything the check read of the instance (its row,
+    /// its role's grants, a kernel operation's state, the unique map, a ping's subscription and taken
+    /// version). Then the blocks written, the entry appended with its `door`, its step run to
+    /// completion, the one write — the entry and the handler's answer returned; or `again` when the
+    /// store's commit finds a condition lost (rolled back in place). The Node host calls CHECK
     /// then COMMIT in order on the instance's worker; the READY package is the host's to carry
     /// between them (the host is the kernel's one driver, as it is for the genesis).
     pub fn commit(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
@@ -951,29 +989,22 @@ pub const Runtime = struct {
         // WP-K2: a leftover's write failed: nothing of this COMMIT is in the log.
         if (rt.failed) |err| return .{ .failed = .{ .err = err } };
         try rt.loadGenesis();
-        const g = rt.genesis orelse return .{ .invalid = "commit: no genesis" };
+        if (rt.genesis == null) return .{ .invalid = "commit: no genesis" };
         if (ready != .map or !std.mem.eql(u8, Value.str(ready.get("kind")) orelse "", "ready")) return .{ .invalid = "commit: want the READY package CHECK made ({kind: \"ready\", …})" };
         const kind = Value.str(ready.get("arrival")) orelse return .{ .invalid = "commit: no arrival kind" };
         const is_request = std.mem.eql(u8, kind, "request");
         if (!is_request and !std.mem.eql(u8, kind, "event")) return .{ .invalid = "commit: arrival is request or event" };
         const time = ready.get("time") orelse return .{ .invalid = "commit: no time" };
         if (logm.stampOf(time) == null) return .{ .invalid = "commit: time is [sec, nsec]" };
-        const at = logm.stampOf(time).?.ms();
         const rec = ready.get("record") orelse return .{ .invalid = "commit: no record" };
         const row_v = ready.get("row") orelse return .{ .invalid = "commit: no row" };
         if (try dispatch.problem(a, row_v)) |bad| return .{ .invalid = try std.fmt.allocPrint(a, "commit: row: {s}", .{bad}) };
         const row = dispatch.rowOf(row_v).?;
         for ([_][]const u8{ "service", "place", "chain" }) |k| if (ready.get(k)) |x| if (x != .null) return .{ .invalid = try std.fmt.allocPrint(a, "commit: {s}: a READY names none (the chain slice)", .{k}) };
+        const head = headOfValue(ready.get("head")) orelse return .{ .invalid = "commit: head: {entry: <cid> | null, steps} (the state the check read)" };
         if (is_request and !logm.isRequest(rec)) return .{ .invalid = "commit: the record is not a request record" };
         if (!is_request and rec != .map) return .{ .invalid = "commit: an event record is a map" };
         const name: ?[]const u8 = if (is_request) null else Value.str(ready.get("name")) orelse return .{ .invalid = "commit: an event names itself" };
-        // KF2: the row is still in the table as it was at CHECK (the same row record); else refused.
-        const now_rows = (try dispatch.current(a, rt.store)) orelse &.{};
-        const row_bytes = try cbor.encode(a, row_v);
-        const same_row = for (now_rows) |x| {
-            if (dispatch.sameKey(x, row) and std.mem.eql(u8, try cbor.encode(a, x.value), row_bytes)) break true;
-        } else false;
-        if (!same_row) return .{ .refused = refusal(409, "ERR_ROUTE_CHANGED", try std.fmt.allocPrint(a, "the row for {s} changed or is gone since the check", .{row.key})) };
         const principal = Value.bytesOf(ready.get("principal"));
         const handed = ready.get(kind);
         // K2-3: the base CHECK took, again against the record (V1, V2).
@@ -982,29 +1013,11 @@ pub const Runtime = struct {
             .bad => |why| return .{ .invalid = why },
         } else 0;
         const rc = try cbor.cidOfValue(a, rec);
-        // A signed request admitted meanwhile: refused (the unique map, as at CHECK; WP-K12: keyed on
-        // what its signature covers, door.zig replayKey, written as the entry's door.unique below).
+        // WP-K12: a signed request's replay key (keyed on what its signature covers, door.zig
+        // replayKey), written as the entry's door.unique; CHECK refused it if admitted at its head,
+        // and the log append refuses it too (duplicate-envelope).
         const unique: ?[]const u8 = if (is_request and logm.isSigned(rec)) (try doorm.replayKey(a, rec)) orelse rc else null;
-        if (unique) |uk| if (try rt.store.byUnique(a, uk)) |_| return .{ .refused = refusal(409, "ERR_REPLAYED", "this signed request is admitted already (a request signed once is admitted once)") };
-        // The grants moved since the snapshot: the gate again, for the key the gate checked.
-        const snap = ready.get("snapshot") orelse .null;
-        const was = if (snap == .map) Value.cidOf(snap.get("grants")) else null;
-        const now = try grantsTip(a, rt.store);
-        const moved = if (was == null or now == null) (was == null) != (now == null) else !std.mem.eql(u8, was.?, now.?);
-        if (moved) if (row.role) |role| {
-            const signer_key = if (snap == .map) Value.bytesOf(snap.get("signer")) else null;
-            switch (grants.gate(try grants.load(a, rt.store), role, signer_key)) {
-                .pass => {},
-                else => return .{ .refused = .{ .status = 403, .code = "ERR_FORBIDDEN", .reason = try std.fmt.allocPrint(a, "{s} names role {s}: the grants changed since the check, and the sender no longer holds it", .{ row.key, role }), .principal = principal } },
-            }
-        };
-        // A kernel operation checked again at the tip (what depends on the state: root held, the
-        // tree or root in the store), before anything is written.
-        if (row.op) |op| if (try kernelOpProblem(a, rt.store, op, (handed orelse rec).get("payload") orelse .null, principal, row)) |why| {
-            rt.say("commit: {s} refused: kernel {s}: {s}", .{ row.key, op, why });
-            return .{ .refused = .{ .status = 400, .code = "ERR_KERNEL_OP", .reason = why, .principal = principal } };
-        };
-        // The blocks the checks named, visible to the recheck before anything is written.
+        // The blocks the checks named, hash-checked (READY is the host's to carry).
         var blocks = std.array_list.Managed(Value).init(a);
         var pending = std.StringHashMap([]const u8).init(a);
         if (ready.get("blocks")) |bs| if (bs == .array) for (bs.array) |b| {
@@ -1030,8 +1043,8 @@ pub const Runtime = struct {
             tx = .{ .beef = bc, .txid = txid };
         };
         if (asks_chain and tx == null) return .{ .invalid = "commit: the row's chain.beef passed, and READY names no tx" };
-        // The chain slice: a ping names what it read (READY.read), its record's block carried; at the
-        // tip only the version is tested again — still newer than the one taken (I-13: no re-read).
+        // The chain slice: a ping names what it read (READY.read), its record's block carried (the
+        // version rule was CHECK's, at the head; the log append refuses a version taken already).
         var read: ?Read = null;
         if (ready.get("read")) |x| if (x != .null) {
             if (is_request) return .{ .invalid = "commit: read: only a ping names one" };
@@ -1042,24 +1055,12 @@ pub const Runtime = struct {
             const p = pingOf(rec) orelse return .{ .invalid = "commit: an event record is a ping {source, fact}" };
             if (!std.mem.eql(u8, p.source, r.source) or !std.mem.eql(u8, p.fact, r.name)) return .{ .invalid = "commit: read: not the ping's source and fact" };
             if (!pending.contains(r.cid)) return .{ .invalid = "commit: read: READY does not carry the fact's record" };
-            if (try rt.store.taken(a, r.source, r.name)) |t| if (std.mem.order(u8, r.version, t.version) != .gt) {
-                rt.say("commit: {s} refused: {s} {s} is not newer than the version taken", .{ row.key, r.source, r.name });
-                return .{ .refused = refusal(409, "ERR_NOT_NEWER", try std.fmt.allocPrint(a, "{s}: {s} {s}: no version newer than the one taken", .{ name.?, r.source, r.name })) };
-            };
         }
-        var fuel: u64 = @intCast(std.math.clamp(Value.intOf(ready.get("fuel")) orelse 0, 0, std.math.maxInt(u64)));
-        if (row.recheck) |rn| {
-            var pkg = Pkg{ .record = handed orelse rec, .principal = principal, .ran = .init(a) };
-            var it = pending.iterator();
-            while (it.next()) |e| try pkg.blocks.put(a, e.key_ptr.*, e.value_ptr.*);
-            if (try rt.runCheck(a, rt.store, g, rn, row, &pkg, rc, at, true)) |no| {
-                var x = no;
-                fuel += pkg.fuel;
-                x.fuel = fuel;
-                x.principal = principal;
-                rt.say("commit: {s} refused by its recheck {s}: {s}", .{ row.key, rn, x.reason });
-                return .{ .refused = x };
-            }
+        // K-5 (design 2b): the one condition on the instance — its head is the one the check read
+        // (after the kick above: leftovers processed). Else check again; nothing written.
+        if (!sameHead(head, try headOf(a, rt.store))) {
+            rt.say("commit: {s}: the instance moved since the check: check again", .{row.key});
+            return .{ .again = .head };
         }
         // Written (one write, landing at the kick's commit below, or not at all): the blocks, the
         // record as received, the package as handed back, the entry, its processing.
@@ -1111,10 +1112,15 @@ pub const Runtime = struct {
         rt.clearAnswered();
         rt.kick();
         // WP-K2: the write refused or failed (or the entry's processing did not complete): rolled
-        // back — nothing of this COMMIT is in the log; nothing it emitted went out. The chain slice
-        // (I-1 b): refused by the chain, the same — this kernel writes nothing more — answered 409.
+        // back — nothing of this COMMIT is in the log; nothing it emitted went out. K-5: a condition
+        // the store found lost (-3) is `again`, rolled back IN PLACE (save: the index's write dropped,
+        // the cursor read again, the outbox discarded; here: the answer dropped) — the kernel goes on.
         if (rt.failed) |err| {
-            if (err == error.RefusedByChain) return .{ .refused = .{ .status = 409, .code = "ERR_CHAIN_REFUSED", .reason = "refused by the chain", .principal = principal } };
+            if (err == error.ConditionLost) {
+                rt.failed = null;
+                rt.clearAnswered();
+                return .{ .again = .store };
+            }
             return .{ .failed = .{ .err = err } };
         }
         const done = rt.answered orelse return .{ .committed = .{ .entry = entry, .state = "none" } };
@@ -1208,7 +1214,10 @@ pub const Runtime = struct {
         if (rt.failed) |err| {
             rt.store.rollback();
             rt.cursor = rt.store.cursorGet() catch rt.cursor;
-            rt.say("runtime: the write failed: {s}; nothing of it is written; this kernel writes nothing more", .{@errorName(err)});
+            if (err == error.ConditionLost)
+                rt.say("runtime: the store found a condition of the write lost; nothing of it is written", .{})
+            else
+                rt.say("runtime: the write failed: {s}; nothing of it is written; this kernel writes nothing more", .{@errorName(err)});
             rt.discardOutbox();
             return;
         }
@@ -1469,10 +1478,10 @@ pub const Runtime = struct {
     // ------------------------------------------------------------ the kernel's operations (SPEC 3)
 
     /// A request at a kernel row: the kernel itself performs the table write and RETURNS DATA. It is
-    /// checked before its entry exists — at CHECK over the snapshot and again at COMMIT at the tip
-    /// (kernelOpProblem): a refusal is 400 ERR_KERNEL_OP with the reason, nothing written. The step
+    /// checked before its entry exists — at CHECK (kernelOpProblem; COMMIT's head condition makes the
+    /// state the same): a refusal is 400 ERR_KERNEL_OP with the reason, nothing written. The step
     /// then applies it (no thread; the chain updates carry `thread: null`) under the entry: the
-    /// state is the one COMMIT checked, so the apply refuses nothing. The body is the payload's body,
+    /// state is the one CHECK checked, so the apply refuses nothing. The body is the payload's body,
     /// dag-cbor. The row's role gated the sender already (root; the claim: user).
     ///   objects   {records: [{cid, bytes}], root?} → {done: {stored, main?}}: each block stored
     ///             under its CID (hash-checked); `root` becomes `main` if the instance has none
@@ -1508,7 +1517,7 @@ pub const Runtime = struct {
 
     /// Why a kernel operation is refused over `store` as it stands, or null (read only): every
     /// refusal the operation has, the state-dependent ones (root held, a tree or root not in the
-    /// store) included. CHECK runs it over the snapshot, COMMIT again at the tip.
+    /// store) included. CHECK runs it; COMMIT's head condition keeps that state.
     pub fn kernelOpProblem(a: std.mem.Allocator, store: Store, op: []const u8, payload: Value, principal: ?[]const u8, row: dispatch.Row) !?[]const u8 {
         _ = row;
         const body = (try kernelOpBodyOf(a, payload)) orelse return "the body is not dag-cbor";
@@ -1581,7 +1590,7 @@ pub const Runtime = struct {
         return "no such operation";
     }
 
-    /// A kernel operation applied (kernelOpProblem passed it at COMMIT, over this state).
+    /// A kernel operation applied (kernelOpProblem passed it at CHECK, over this state).
     fn kernelOpApply(rt: *Runtime, a: std.mem.Allocator, op: []const u8, body: Value, by: heads.By) !Value {
         var out = cbor.MapBuilder.init(a);
         if (std.mem.eql(u8, op, "objects")) {
@@ -1647,7 +1656,7 @@ pub const Runtime = struct {
     pub const CLAIM_HEAD = "claim";
 
     /// The claim (#89, #127, #143): root to the sender, the claim's row removed, in one step
-    /// (kernelOpProblem passed it at COMMIT).
+    /// (kernelOpProblem passed it at CHECK, over this state).
     fn claim(rt: *Runtime, a: std.mem.Allocator, row: dispatch.Row, sender: []const u8, body: Value, by: heads.By) !Value {
         var claimed = cbor.MapBuilder.init(a);
         try claimed.put("claimant", .{ .bytes = sender });
@@ -2492,8 +2501,8 @@ pub const Runtime = struct {
         return eventsAnswer(imp, st.a, st.rt.store, query, pending);
     }
 
-    /// Whether an `events` query names another source (the chain slice: a step and a recheck read
-    /// only this instance, I-12). A query that is not one is left to eventsAnswer's refusal.
+    /// Whether an `events` query names another source (the chain slice: a step reads only this
+    /// instance). A query that is not one is left to eventsAnswer's refusal.
     fn readsSource(imp: *program.Imports, a: std.mem.Allocator, query: []const u8) program.Err!bool {
         _ = imp;
         return switch (program.eventsQueryOf(a, query) catch return error.OutOfMemory) {
@@ -2675,8 +2684,6 @@ pub const Runtime = struct {
         seed: ?[]const u8 = null,
         pending: ?*const std.StringHashMap([]const u8) = null,
         read: bool = false,
-        /// A row's recheck at COMMIT: it reads only this instance (a step's rule).
-        recheck: bool = false,
     };
 
     const CallOut = struct {
@@ -2684,12 +2691,12 @@ pub const Runtime = struct {
         puts: std.StringHashMap([]const u8),
     };
 
-    /// A call (#40), a check's in the deterministic profile (CHECK, COMMIT's recheck), or a read
+    /// A call (#40), a check's in the deterministic profile (CHECK), or a read
     /// row's. Its random is the one rule (syscalls.Entropy.seeded): the head is the log's tip as the
     /// call reads it; a check's input is the arrival record's CID and it runs in (program, fn); a
     /// call's input is (program, fn, arg, caller) and nothing else. The blocks it put come back.
     fn callIn(rt: *Runtime, a: std.mem.Allocator, store: Store, genesis: ?Value, prog: []const u8, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64, mode: CallMode) !CallOut {
-        var cs = CallState{ .rt = rt, .store = store, .a = a, .overlay = std.StringHashMap([]const u8).init(a), .meter = undefined, .random = undefined, .genesis = genesis, .progs = .init(a), .recheck = mode.recheck, .put_log = .init(a) };
+        var cs = CallState{ .rt = rt, .store = store, .a = a, .overlay = std.StringHashMap([]const u8).init(a), .meter = undefined, .random = undefined, .genesis = genesis, .progs = .init(a), .put_log = .init(a) };
         if (genesis == null) return .{ .result = .{ .ok = false, .err = "call: no genesis", .fuel = 0 }, .puts = cs.overlay };
         if (mode.pending) |p| cs.visible = p;
         var meter = engine.Meter.init(callFuelLimit(genesis));
@@ -2763,8 +2770,6 @@ pub const Runtime = struct {
         /// The program running now (the call's, and under it each nested callee): who asks the signer
         /// and who makes a named call (call permissions).
         progs: std.array_list.Managed(Running),
-        /// A row's recheck at COMMIT: it reads only this instance (`events` with a source refused).
-        recheck: bool = false,
         /// Every block put in this call's world, in order.
         put_log: std.array_list.Managed([]const u8),
     };
@@ -2860,7 +2865,6 @@ pub const Runtime = struct {
     }
     fn cEvents(imp: *program.Imports, query: []const u8) program.Err![]const u8 {
         const cs = callOf(imp);
-        if (cs.recheck and try readsSource(imp, cs.a, query)) return imp.failWith("events: source: a recheck reads only what its instance holds");
         return eventsAnswer(imp, cs.a, cs.store, query, null);
     }
     fn cHead(imp: *program.Imports, name: []const u8) program.Err!?[]const u8 {
@@ -2980,12 +2984,18 @@ pub fn checkOutValue(a: std.mem.Allocator, out: Runtime.CheckOut) !?Value {
 }
 
 /// A COMMIT's outcome as the host frame's value: {committed: {entry, state, thread?, answer?}} |
-/// {refused: {status, code?, reason, principal?, fuel}}. An invalid READY is the frame's error.
+/// {refused: {status, code?, reason, principal?, fuel}} | {again: {kind: "head" | "store"}} (K-5:
+/// check the arrival again, then commit again; nothing written). An invalid READY is the frame's error.
 pub fn commitOutValue(a: std.mem.Allocator, out: Runtime.CommitOut) !?Value {
     var m = cbor.MapBuilder.init(a);
     switch (out) {
         .invalid, .failed => return null,
         .refused => |r| try m.put("refused", try r.value(a)),
+        .again => |k| {
+            var x = cbor.MapBuilder.init(a);
+            try x.put("kind", cbor.string(@tagName(k)));
+            try m.put("again", x.value());
+        },
         .committed => |c| {
             var x = cbor.MapBuilder.init(a);
             try x.put("entry", cbor.cidv(c.entry));

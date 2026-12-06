@@ -10,16 +10,18 @@ gives the same entries, records, CIDs, derived state and fuel on every replay.
 **skein next (store format 12, 2026-11-13; plans/skein-next/SPEC.md).** An instance is a log, a
 store, a route table with roles, and programs. An arrival earns its entry in one of two ways: its
 SENDER is proven (a signed request: `brc104` or `signed`, door.zig) or its CONTENT is proven (its
-row's checks: the chain app's `chain.beef`, a proof check). Two kernel calls: CHECK (reads only;
-signature, row, role gate, checks; a refusal writes nothing; a read row answers) and COMMIT (the
-recheck at the tip, the gate again if the grants moved, the blocks and the entry written, the step
-run to completion, the handler's answer returned). The row's handler runs directly — an app's
+row's checks: the chain service's `chain.beef`, a proof check). Two kernel calls: CHECK (reads only;
+signature, row, role gate, checks; a refusal writes nothing; a read row answers; READY names the
+instance's head it read) and COMMIT (K-5, no recheck: one condition on the instance — its head is
+still the check's, else `again` — then the blocks and the entry written, the step run to completion,
+the one write, the handler's answer returned; a condition the store's commit finds lost is `again`
+too, rolled back in place). The row's handler runs directly — an app's
 function (the request's thread) or a kernel operation (objects, head, route, grant, claim) that
 returns data. Later work: `launch` (no wait), `await(name | thread)`, `on(name, fn)`. Gone: the
 `serve` mode, mail and the address book, the front door / mail / resolve programs, middleware,
 `kernel.brc104` sessions, `kernel.beef` (now the chain app's, skein-sdk chain/door), `deadline`,
 `authfetch`, the shell and component runners (extras/ at the repo root). The interface as built —
-records, rows, the CHECK and COMMIT frames, what a check / recheck / handler receives and returns,
+records, rows, the CHECK and COMMIT frames, what a check / handler receives and returns,
 the import table, the genesis — is "The host surface" below; the sections after it describe the
 kernel up to v0.9.1 and are history until they are rewritten.
 
@@ -911,9 +913,10 @@ natively), and `runner.zig` picks the component backend by target.
 | `skein_start()`, `skein_drain()` | `start`: once per instance per host process, resume the threads whose first step never ended, then the step loop (`kick`); `drain`: the step loop over everything admitted |
 | `skein_state()` | `{state, log, cursor}` |
 | `skein_call({op, v})` | the other serve ops: `tip get put append programs head genesis boxes byEnvelope state`, and `call` (#40; the browser requires `now`) |
-| `check` arrivals (the chain slice) | `{request, time, base?}` \| `{event: {source, fact}, name, time}`. Every event arrival is a ping (I-10): `name` the route (an event row), `source` one path segment (another instance's handle, or `chain`), `fact` a name. `service`, `place` or `blocks` on an arrival is malformed (invalid). The kernel's own check runs before the row's checks: this instance's latest `<app>/subscription/<source>/<fact>` (app: the route's handler's) must name `{route: <name>}` — else `403 ERR_NOT_SUBSCRIBED` (none, ended with `route: null`, another route); the fact's latest version read from its source (`events` with `source`) — none or no such source `404 ERR_NO_FACT`; newer than the version this instance took (the `taken` map) — else `409 ERR_NOT_NEWER`. The checks and the handler get the package `{source, name, version, cid, record}`; READY names `read: {source, name, version, cid}` and carries the record's block; COMMIT tests only "still newer" at the tip (`409 ERR_NOT_NEWER`) and writes `door.read`, the block and the `taken` key in the one write |
+| `check` arrivals (the chain slice) | `{request, time, base?}` \| `{event: {source, fact}, name, time}`. Every event arrival is a ping (I-10): `name` the route (an event row), `source` one path segment (another instance's handle, or `chain`), `fact` a name. `service`, `place` or `blocks` on an arrival is malformed (invalid). The kernel's own check runs before the row's checks: this instance's latest `<app>/subscription/<source>/<fact>` (app: the route's handler's) must name `{route: <name>}` — else `403 ERR_NOT_SUBSCRIBED` (none, ended with `route: null`, another route); the fact's latest version read from its source (`events` with `source`) — none or no such source `404 ERR_NO_FACT`; newer than the version this instance took (the `taken` map) — else `409 ERR_NOT_NEWER`. The checks and the handler get the package `{source, name, version, cid, record}`; READY names `read: {source, name, version, cid}` and carries the record's block; COMMIT writes `door.read`, the block and the `taken` key in the one write |
 | rows (the chain slice) | every row names a `handler`; `callback`, `answer` and `service` are no row fields (refused by the row rule) |
-| the chain service (the chain slice) | the kernel service `chain` (granted as `signer` is: genesis `services`, root's `grant`); there is no app `chain`. A row check `chain.beef` (a request row whose handler's app holds `chain`) asks the host `skein_peer.request("chain", {op: "validate", beef: <the request body's bytes>})` → `{pass: {txid: bytes(32)}}` \| `{reject: {status, code, reason}}` (that check's refusal, as given) \| a failure text. On a pass the kernel keeps the BEEF as one raw block (READY `blocks`) and `READY.tx` / `door.tx` = `{beef: <cid>, txid}`. Every wiring fault is `500 ERR_CHECK`: a recheck, an event row, two BEEFs, no grant, no service, a body not bytes, a failure, a malformed answer. COMMIT names the BEEF on its one write (`skein_store.chain_tx`); `commit` −3 is COMMIT's `409 ERR_CHAIN_REFUSED`, and the kernel writes nothing more (as after any failed save) |
+| the chain service (the chain slice) | the kernel service `chain` (granted as `signer` is: genesis `services`, root's `grant`); there is no app `chain`. A row check `chain.beef` (a request row whose handler's app holds `chain`) asks the host `skein_peer.request("chain", {op: "validate", beef: <the request body's bytes>})` → `{pass: {txid: bytes(32)}}` \| `{reject: {status, code, reason}}` (that check's refusal, as given) \| a failure text. On a pass the kernel keeps the BEEF as one raw block (READY `blocks`) and `READY.tx` / `door.tx` = `{beef: <cid>, txid}`. Every wiring fault is `500 ERR_CHECK`: a recheck, an event row, two BEEFs, no grant, no service, a body not bytes, a failure, a malformed answer. COMMIT names the BEEF on its one write (`skein_store.chain_tx`); `commit` −3 is COMMIT's `again` (kind `store`, below) |
+| COMMIT's conditions (K-5, design 2b: no recheck) | READY carries `head: {entry: <the log head's CID \| null>, steps}`: the instance's state the check read (the index's last entry, every entry processed, and its last recorded step). COMMIT's one condition on the instance: the head is still that one, else `{again: {kind: "head"}}`, nothing written, the kernel goes on. The store's commit answers −3 when a condition attached to the write no longer holds (the chain's for a named transaction, or one the host attached for what the check read of another source): `{again: {kind: "store"}}`, the write rolled back in place, the kernel goes on. On `again` the host runs CHECK on the same arrival and COMMIT again; a real conflict comes back as the rerun CHECK's own refusal. A row naming `recheck` is malformed |
 | `skein_call({op: "events", v})` | the event index read programs make: `v` = `{name \| prefix, after?: {s, i, thread}, limit?, latest?, source?}` → `[{name, place, cid, record}]`, oldest first; on a view or a writer. One `name` with `after` starts at `after` (cost follows what comes after it). With `source` (the chain slice: another instance's handle, or `chain`) the read goes through `skein_store.source`, `after` is a version (bytes) and the rows are `[{name, version, cid, record}]` in key order; a step and a recheck are refused a source |
 | `skein_replay(src, dst)` | `skein-kernel replay` between two shim stores, the same JSON report |
 | `skein_host_call(instance, index, nargs, memlen)` | a program's import (the shim's import functions call it) |
@@ -923,7 +926,8 @@ Imports: `skein_engine` (`compile`, `instantiate`, `run`, `release`,
 `skein_store` (`get`/`take`, `has`, `put`, `begin`/`commit`/`rollback`,
 `pointer_get`/`pointer_set`; WP-K2: `pointer_set(store, name, cid, expected)` records the move with the
 CID the pointer must still hold — empty: it must not exist — and `commit` answers 0 written, −1 a store
-error, −2 a pointer moved, −3 (the chain slice) refused by the chain, with nothing of the batch written;
+error, −2 a pointer moved, −3 (K-5) a condition of the write lost (the chain's, or one the host
+attached for another source's keys a check read), with nothing of the batch written;
 the chain slice: `source(name)` → a read-only store id over another instance or `chain`, read with
 `get`/`has`/`key_get`/`key_range`/`take`, and `chain_tx(store, cid)` names on the open batch the
 transaction it commits), `skein_peer` (`request(op, v)` → the answer,
