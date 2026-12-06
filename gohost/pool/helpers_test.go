@@ -171,8 +171,6 @@ var rows = []any{
 	map[string]any{"kind": "request", "path": "/c", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/await", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.awaitname"},
-	map[string]any{"kind": "event", "name": "next/svc", "service": "chain", "handler": "next.main.event"},
-	map[string]any{"kind": "request", "path": "/submit", "role": "anyone", "checks": []any{"chain.beef"}, "callback": "next/svc"},
 	map[string]any{"kind": "read", "path": "/r", "role": "anyone", "handler": "next.main.read"},
 }
 
@@ -195,7 +193,7 @@ func makeInstance(t testing.TB, p *Pool, h string) progs {
 		ps.probe = program("probe", probe)
 		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": ps.next}})
 		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "domain": "example.com", "routes": rows,
-			"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": []any{"chain"}}})
+			"heads": map[string]any{"next/app": app}})
 		ok(t)(w.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}))
 		return nil
 	})
@@ -230,19 +228,30 @@ func readyOf(t testing.TB, r kernel.Reply, err error) dagcbor.Raw {
 	return fs["ready"]
 }
 
-// check: CHECK on a view of h → READY.
-func check(t testing.TB, p *Pool, h, path string) dagcbor.Raw {
+// pend: a request checked (its arrival and the CHECK's answer, a READY), to be committed.
+type pend struct {
+	arrival any
+	reply   kernel.Reply
+}
+
+// in: its COMMIT on w.
+func (x pend) in(w *Writer) (Committed, error) { return w.Commit(x.arrival, x.reply) }
+
+// check: CHECK on a view of h → the READY, pending.
+func check(t testing.TB, p *Pool, h, path string) pend {
 	t.Helper()
-	var ready dagcbor.Raw
+	var x pend
 	err := p.View(context.Background(), h, func(c *Call) error {
-		r, err := c.Check(request(path, []byte{}))
-		ready = readyOf(t, r, err)
+		x.arrival = request(path, []byte{})
+		r, err := c.Check(x.arrival)
+		readyOf(t, r, err)
+		x.reply = r
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ready
+	return x
 }
 
 // commit: the front's flow — CHECK on a view, then COMMIT in a job.
@@ -252,7 +261,7 @@ func commit(t testing.TB, p *Pool, h, path string) Committed {
 	var out Committed
 	err := p.Job(context.Background(), h, func(w *Writer) error {
 		var err error
-		out, err = w.Commit(ready)
+		out, err = ready.in(w)
 		return err
 	})
 	if err != nil {

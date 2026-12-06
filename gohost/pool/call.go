@@ -16,13 +16,12 @@ type call struct {
 	ctx    context.Context
 	handle string
 	k      *kernel.Kernel
-	nested bool
 	writer bool
 	view   store.View // the store view a view call's kernel reads (closed after it)
-	asker  *Asker
 	notes  []Notice
 	done   bool
 	reopen func(*call) error // a writer's open, for a fresh writer after a failed save
+	join   *joined           // a writer's store id (openWriter)
 }
 
 // peers: what the kernel reaches while this call runs. The Notify closure only collects.
@@ -32,20 +31,10 @@ func (c *call) peers() kernel.Peers {
 	if p.cfg.Wallet != nil {
 		ps.Wallet = func(frame []byte) ([]byte, error) { return p.cfg.Wallet(c.ctx, c.handle, frame), nil }
 	}
-	if a := c.asker; a != nil && p.cfg.Chain != nil {
-		ps.Chain = func(v []byte) ([]byte, error) {
-			a.live = true
-			defer func() { a.live = false }()
-			return p.cfg.Chain(c.ctx, a, v)
-		}
+	if p.cfg.Chain != nil {
+		ps.Chain = func(v []byte) ([]byte, error) { return p.cfg.Chain.Answer(c.ctx, v) }
 	}
-	if a := c.asker; a != nil && p.cfg.Facts != nil {
-		ps.Facts = func(v []byte) ([]byte, error) {
-			a.live = true
-			defer func() { a.live = false }()
-			return p.cfg.Facts(c.ctx, a, v)
-		}
-	}
+	ps.Source = p.source
 	ps.Notify = func(op string, v []byte) {
 		switch op {
 		case "say":
@@ -94,15 +83,16 @@ func (c *call) frame(always bool, f func() (kernel.Reply, error)) (kernel.Reply,
 		}
 	}
 	r, err := f()
-	c.failed(r.Failed != nil, err)
+	c.failed(r.Failed != nil || againOf(r) == "store", err)
 	c.flush()
 	return r, err
 }
 
-// failed: after a WRITER frame that answered K2's `failed` or whose kernel died, one `failed`
-// notice after that frame's own: the kernel may have discarded emits of saves that did commit
-// (kernel-zig/src/scheduler.zig kick: the whole outbox is dropped when a later save of the same
-// kick fails, and a dead kernel's outbox is gone), so a consumer must not rely on having seen them.
+// failed: after a WRITER frame that answered K2's `failed` or `again` for the store or whose kernel
+// died, one `failed` notice after that frame's own: the kernel may have discarded emits of saves
+// that did commit (kernel-zig/src/scheduler.zig kick: the whole outbox is dropped when a later save
+// of the same kick fails, and a dead kernel's outbox is gone), so a consumer must not rely on having
+// seen them: it reads again what it follows of the instance.
 func (c *call) failed(answered bool, err error) {
 	if c.writer && (answered || errors.Is(err, kernel.ErrDead)) {
 		c.notes = append(c.notes, Notice{Op: "failed"})
@@ -132,13 +122,13 @@ type Call struct{ c *call }
 // Handle: the instance viewed.
 func (v *Call) Handle() string { return v.c.handle }
 
-// Check: CHECK of an arrival: {refused} | {ready} | {read} | {handoff}.
+// Check: CHECK of an arrival: {refused} | {ready} | {read}.
 func (v *Call) Check(arrival any) (kernel.Reply, error) {
 	return v.c.frame(false, func() (kernel.Reply, error) { return v.c.k.Check(arrival) })
 }
 
-// Op: any skein_call op (head, get, events, delivered, routes, call, …); a write answers "a view
-// writes nothing".
+// Op: any skein_call op (head, get, events, routes, call, …); a write answers "a view writes
+// nothing".
 func (v *Call) Op(op string, val any) (kernel.Reply, error) {
 	return v.c.frame(false, func() (kernel.Reply, error) { return v.c.k.Op(op, val) })
 }
@@ -170,70 +160,137 @@ func (w *Writer) Op(op string, val any) (kernel.Reply, error) {
 // Committed: the outcome of Writer.Commit.
 type Committed struct {
 	// Reply: the COMMIT's answer: {ok: {committed: …}} or {ok: {refused: …}}, or a frame error for
-	// an invalid READY.
+	// an invalid READY; after a rerun whose CHECK did not pass, that CHECK's answer ({ok: {refused:
+	// …}}: the truth at the new tip).
 	Reply kernel.Reply
+	// Reruns: how often the CHECK ran again on this writer (the kernel answered `again`).
+	Reruns int
 }
 
-// Commit: COMMIT of the READY a check made. A COMMIT that fails writes nothing (format 14: the entry
-// and its processing are one write): ERR_NOT_APPENDED, and the same READY is committed once more on
-// a fresh writer; failing again: ErrNotAppended.
-func (w *Writer) Commit(ready dagcbor.Raw) (Committed, error) {
+// MaxReruns: how often a request whose commit lost a read of the store (the kernel's `again`, kind
+// "store": a chain condition or a read of another source changed, design-agreed-2026-12-05 section
+// 2b) is checked and committed again before the caller is told to send it again (ErrContended).
+// A moved log head is rerun once, apart from these: the turn is held, so it cannot move again.
+const MaxReruns = 4
+
+// ErrContended: the reruns' bound was reached (MaxReruns): nothing was recorded; the caller may send
+// the request again. It is an ErrNotAppended.
+var ErrContended = fmt.Errorf("%w: the store kept changing under it", ErrNotAppended)
+
+// Commit: COMMIT of a CHECK's READY (checked: the CHECK's answer, on a view of the instance or on
+// this writer, which must be {ready}), its reads of other sources the write's conditions. When the
+// kernel answers `again` (nothing written: the log head moved since the CHECK, or the store refused a
+// condition) the CHECK runs again on arrival HERE, inside this writer's turn, and its answer is the
+// truth: a refusal is what the caller gets; a READY is committed again — once for a moved head, at
+// most MaxReruns times for the store (then ErrContended). A COMMIT that fails writes nothing (format
+// 14: the entry and its processing are one write): ERR_NOT_APPENDED, and the same READY is committed
+// once more on a fresh writer; failing again: ErrNotAppended.
+func (w *Writer) Commit(arrival any, checked kernel.Reply) (Committed, error) {
 	c := w.c
-	if c.reopen == nil {
-		return Committed{}, errors.New("pool: Commit on the header holder")
-	}
-	r, err := c.frame(false, func() (kernel.Reply, error) { return c.k.Commit(ready) })
+	ready, err := readyIn(checked)
 	if err != nil {
 		return Committed{}, err
+	}
+	reads := checked.Reads
+	heads, stores := 0, 0
+	for {
+		r, err := w.commit(ready, reads)
+		if err != nil {
+			return Committed{}, err
+		}
+		kind := againOf(r)
+		switch kind {
+		case "":
+			return Committed{Reply: r, Reruns: heads + stores}, nil
+		case "head":
+			if heads++; heads > 1 {
+				return Committed{}, fmt.Errorf("pool: the log head moved again inside the turn (%s)", c.handle)
+			}
+		default:
+			if stores++; stores > MaxReruns {
+				return Committed{}, ErrContended
+			}
+		}
+		ck, err := w.Check(arrival)
+		if err != nil {
+			return Committed{}, err
+		}
+		if ck.Error != "" {
+			return Committed{Reply: ck, Reruns: heads + stores}, nil
+		}
+		if ready, err = readyIn(ck); err != nil {
+			return Committed{Reply: ck, Reruns: heads + stores}, nil // refused (or a read row): the truth
+		}
+		reads = ck.Reads
+	}
+}
+
+// readyIn: the READY of a CHECK's answer; an error when it answered anything else.
+func readyIn(checked kernel.Reply) (dagcbor.Raw, error) {
+	if checked.Error != "" {
+		return nil, fmt.Errorf("pool: the check failed: %s", checked.Error)
+	}
+	fs, err := dagcbor.Fields(checked.OK)
+	if err != nil || fs["ready"] == nil || len(fs) != 1 {
+		return nil, errors.New("pool: Commit of a check that answered no READY")
+	}
+	return fs["ready"], nil
+}
+
+// againOf: the kind of a COMMIT's `again` answer ("" none).
+func againOf(r kernel.Reply) string {
+	if r.Error != "" || r.OK == nil {
+		return ""
+	}
+	fs, err := dagcbor.Fields(r.OK)
+	if err != nil || fs["again"] == nil {
+		return ""
+	}
+	m, err := dagcbor.Map(fs["again"])
+	if err != nil {
+		return "store"
+	}
+	k, _ := m["kind"].(string)
+	if k == "" {
+		k = "store"
+	}
+	return k
+}
+
+// commit: one COMMIT of ready, reads the write's conditions; ERR_NOT_APPENDED once more on a fresh
+// writer.
+func (w *Writer) commit(ready dagcbor.Raw, reads []store.Range) (kernel.Reply, error) {
+	c := w.c
+	if c.reopen == nil {
+		return kernel.Reply{}, errors.New("pool: Commit on a writer that cannot reopen")
+	}
+	once := func() (kernel.Reply, error) {
+		c.join.reads = reads
+		defer func() { c.join.reads = nil }()
+		return c.frame(false, func() (kernel.Reply, error) { return c.k.Commit(ready) })
+	}
+	r, err := once()
+	if err != nil {
+		return kernel.Reply{}, err
 	}
 	if r.Failed != nil && r.Failed.Code == kernel.FailedNotAppended {
 		first := r.Error
 		if err := c.ctx.Err(); err != nil {
-			return Committed{}, errors.Join(fmt.Errorf("%w: %s", ErrNotAppended, first), c.fresh(), err)
+			return kernel.Reply{}, errors.Join(fmt.Errorf("%w: %s", ErrNotAppended, first), c.fresh(), err)
 		}
 		c.p.log.Warn("pool: a commit was not appended; once more on a fresh writer", "handle", c.handle, "error", first)
 		if err := c.fresh(); err != nil {
-			return Committed{}, err
+			return kernel.Reply{}, err
 		}
-		r, err = c.frame(false, func() (kernel.Reply, error) { return c.k.Commit(ready) })
-		if err != nil {
-			return Committed{}, err
+		if r, err = once(); err != nil {
+			return kernel.Reply{}, err
 		}
 		if r.Failed != nil && r.Failed.Code == kernel.FailedNotAppended {
-			return Committed{}, errors.Join(fmt.Errorf("%w: %s, then %s", ErrNotAppended, first, r.Error), c.fresh())
+			return kernel.Reply{}, errors.Join(fmt.Errorf("%w: %s, then %s", ErrNotAppended, first, r.Error), c.fresh())
 		}
 	}
 	if r.Failed != nil {
-		return Committed{}, errors.Join(fmt.Errorf("pool: a commit failed with %q: %s", r.Failed.Code, r.Error), c.fresh())
+		return kernel.Reply{}, errors.Join(fmt.Errorf("pool: a commit failed with %q: %s", r.Failed.Code, r.Error), c.fresh())
 	}
-	return Committed{Reply: r}, nil
-}
-
-// ------------------------------------------------------------------ Asker: borrowing while answering
-
-// Asker: the instance whose kernel is waiting in a chain or facts request; valid while that request
-// runs.
-type Asker struct {
-	c    *call
-	live bool // its request is running
-	busy bool // a nested view of it is running
-}
-
-// Handle: the requesting instance (the watcher, for H6).
-func (a *Asker) Handle() string { return a.c.handle }
-
-// View runs fn on a kernel opened as a VIEW of handle — a NESTED borrow: an idle kernel or a new
-// one, no slot, never waits. That kernel has no chain peer, so nesting stops here.
-func (a *Asker) View(ctx context.Context, handle string, fn func(c *Call) error) error {
-	if !a.live || a.c.done {
-		return ErrDone
-	}
-	if a.busy {
-		return ErrNested
-	}
-	a.busy = true
-	defer func() { a.busy = false }()
-	p := a.c.p
-	p.nested.Add(1)
-	return p.with(ctx, handle, true, false, p.openView(handle), func(c *call) error { return fn(&Call{c}) })
+	return r, nil
 }

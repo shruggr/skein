@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/store"
 )
 
 // Reply: a frame answer, {ok} | {error, rejected?, failed?} (web.zig reply, replyFailed).
@@ -17,6 +18,10 @@ type Reply struct {
 	Rejected string
 	// Failed: a save failed (WP-K2): the kernel answers this until it is closed.
 	Failed *Failed
+	// Reads: the reads of other sources (skein_store.source ids) this frame made, as the host
+	// served them (design-agreed-2026-12-05 section 2b): a CHECK's are the conditions of its
+	// request's commit.
+	Reads []store.Range
 }
 
 // Failed (WP-K2): Code FailedNotAppended — nothing of the write is in the log (format 14: an entry

@@ -46,17 +46,11 @@ func (k *Kernel) request(op string, v []byte) ([]byte, error) {
 		}
 		return dagcbor.Encode(ans)
 	case "chain":
-		// WP-K5: a dag-cbor map each way, handed through as it is.
+		// The chain slice: {op: "validate", beef} in, {pass} | {reject} out, as they are.
 		if k.peers.Chain == nil {
 			return nil, errors.New("this host answers no chain")
 		}
 		return k.peers.Chain(v)
-	case "facts":
-		// The facts service: the program's `events` query in, {rows} out, as they are.
-		if k.peers.Facts == nil {
-			return nil, errors.New("this host answers no facts")
-		}
-		return k.peers.Facts(v)
 	}
 	return nil, fmt.Errorf("this host answers no %s", op)
 }

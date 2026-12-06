@@ -29,7 +29,7 @@ func TestImportTable(t *testing.T) {
 			}
 			got := m.FuncImports()
 			m.Close()
-			if len(got) != 28 {
+			if len(got) != 30 {
 				t.Fatalf("%d imports", len(got))
 			}
 			if err := sameImports(got, imports()); err != nil {
@@ -214,26 +214,27 @@ func TestBoot(t *testing.T) {
 		eachStore(t, func(t *testing.T, se store.Engine) {
 			k := newKernel(t, e)
 			src, _ := se.Writer("boot/1")
-			dst, _ := se.Writer("chain")
-			img := image(t, src, `{"install": ["../chain"]}`)
-			ans, err := k.Boot(src, dst, bootArgs(img, map[string]any{}, "chain"), quiet)
+			dst, _ := se.Writer("ts")
+			img := image(t, src, `{"install": ["../txstatus"]}`)
+			ans, err := k.Boot(src, dst, bootArgs(img, map[string]any{}, "ts"), quiet)
 			if err != nil {
 				t.Fatal(err)
 			}
 			need, _ := dagcbor.Map(ans)
-			if l, _ := need["need"].([]any); len(l) != 1 || l[0] != "../chain" {
+			if l, _ := need["need"].([]any); len(l) != 1 || l[0] != "../txstatus" {
 				t.Fatalf("%v", need)
 			}
 			if _, has, _ := dst.Pointer("log"); has {
 				t.Fatal("a need wrote a pointer")
 			}
-			chain := walk(t, src, root+"/kernel-zig/test/boot/chain")
-			ans, err = k.Boot(src, dst, bootArgs(img, map[string]any{"../chain": chain}, "chain"), quiet)
+			app := walk(t, src, root+"/kernel-zig/test/call/txstatus")
+			args := bootArgs(img, map[string]any{"../txstatus": app}, "ts")
+			ans, err = k.Boot(src, dst, args, quiet)
 			if err != nil {
 				t.Fatal(err)
 			}
 			made, _ := dagcbor.Map(ans)
-			if made["own_chain"] != true || len(made["apps"].([]any)) != 1 {
+			if _, gone := made["own_chain"]; gone || len(made["apps"].([]any)) != 1 {
 				t.Fatalf("%v", made)
 			}
 			// Nothing open after: a writer opens; entry 0 processed.
@@ -247,8 +248,12 @@ func TestBoot(t *testing.T) {
 			if !asCID(t, ok(t)(k.Head("main"))).Equals(asCID(t, made["tree"])) {
 				t.Fatal("head main")
 			}
-			if rows := asMap(t, ok(t)(k.Routes()))["rows"].([]any); len(rows) != 8 {
-				t.Fatalf("%d rows", len(rows))
+			found := false
+			for _, r := range asMap(t, ok(t)(k.Routes()))["rows"].([]any) {
+				found = found || asMap(t, r)["path"] == "/txstatus/submit"
+			}
+			if !found {
+				t.Fatal("no /txstatus/submit row")
 			}
 			st := asMap(t, ok(t)(k.State()))
 			if st["cursor"] != int64(1) {
@@ -256,21 +261,9 @@ func TestBoot(t *testing.T) {
 			}
 			k.Close()
 
-			// The A5 overlay: its own handle, no chain app.
-			ov, _ := se.Writer("ov")
-			img2 := image(t, src, `{"install": ["../overlay-a5"]}`)
-			a5 := walk(t, src, root+"/kernel-zig/test/boot/overlay-a5")
-			ans, err = k.Boot(src, ov, bootArgs(img2, map[string]any{"../overlay-a5": a5}, "ov"), quiet)
-			if err != nil {
-				t.Fatal(err)
-			}
-			made2, _ := dagcbor.Map(ans)
-			if made2["own_chain"] != false {
-				t.Fatalf("%v", made2)
-			}
 			// Into an instance: refused, nothing changed.
 			var ref *Refusal
-			if _, err := k.Boot(src, ov, bootArgs(img2, map[string]any{"../overlay-a5": a5}, "ov"), quiet); !errors.As(err, &ref) || ref.Text != "dst not empty: it has a log" {
+			if _, err := k.Boot(src, dst, args, quiet); !errors.As(err, &ref) || ref.Text != "dst not empty: it has a log" {
 				t.Fatalf("%v", err)
 			}
 			// A refused image (no etc/routes.json) leaves no pointer.
@@ -446,159 +439,6 @@ func TestPeerRequests(t *testing.T) {
 	if _, err := k.request("other", nil); err == nil || err.Error() != "this host answers no other" {
 		t.Fatal(err)
 	}
-}
-
-// WP-K4 through the engine: a service event commits into its row; `delivered` names its place on a
-// view; a redelivery is 409; an unflagged one 403; `events` answers (kernel.test.js's K4 test).
-func TestServiceEventDeliveredEvents(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *Engine) {
-		eachStore(t, func(t *testing.T, se store.Engine) {
-			k := newKernel(t, e)
-			w, _ := se.Writer("glue")
-			if err := k.Open(w, quiet); err != nil {
-				t.Fatal(err)
-			}
-			svc := map[string]any{"kind": "event", "name": "x/svc", "service": "chain", "handler": "x.h"}
-			genesis(t, k, "glue", []any{row, svc}, nil)
-			if r, err := k.Delivered("x/svc"); err != nil || string(r.OK) != "\xf6" {
-				t.Fatalf("%+v %v", r, err)
-			}
-			thread := cborCID(map[string]any{"kind": "thread", "of": "the node"})
-			tx := []byte("a transaction")
-			block := rawCID(tx)
-			arrival := func(s, i int, flagged bool) map[string]any {
-				a := map[string]any{"event": map[string]any{"kind": "event", "app": "chain", "event": "chain/watch/glue/x/svc", "v": s}, "name": "x/svc", "time": []any{2, s}}
-				if flagged {
-					a["service"] = "chain"
-					a["place"] = map[string]any{"s": s, "i": i, "thread": thread}
-					a["blocks"] = []any{map[string]any{"cid": block, "bytes": tx}}
-				}
-				return a
-			}
-			r, err := k.Check(arrival(5, 0, true))
-			if err != nil {
-				t.Fatal(err)
-			}
-			fs, err := dagcbor.Fields(r.OK)
-			if err != nil || fs["ready"] == nil {
-				t.Fatalf("%v %v", fs, err)
-			}
-			c := asMap(t, ok(t)(k.Commit(fs["ready"])))
-			if c["committed"] == nil {
-				t.Fatalf("%v", c)
-			}
-			if b, has, err := k.GetBlock(block.Bytes()); err != nil || !has || !bytes.Equal(b, tx) {
-				t.Fatal("the carried block")
-			}
-			un := asMap(t, ok(t)(k.Check(arrival(6, 0, false))))
-			if asMap(t, un["refused"])["code"] != "ERR_SERVICE" {
-				t.Fatalf("%v", un)
-			}
-			k.Close()
-			v, _ := se.View("glue")
-			defer v.Close()
-			if err := k.OpenView(v, quiet); err != nil {
-				t.Fatal(err)
-			}
-			d := asMap(t, ok(t)(k.Delivered("x/svc")))
-			if d["s"] != int64(5) || d["i"] != int64(0) || !asCID(t, d["thread"]).Equals(thread) {
-				t.Fatalf("%v", d)
-			}
-			again := asMap(t, ok(t)(k.Check(arrival(5, 0, true))))
-			if asMap(t, again["refused"])["code"] != "ERR_DELIVERED" {
-				t.Fatalf("%v", again)
-			}
-			if ev := ok(t)(k.Events(map[string]any{"prefix": ""})).([]any); len(ev) != 0 {
-				t.Fatalf("%v", ev)
-			}
-			if r, err := k.Events(map[string]any{"limit": 1}); err != nil || !strings.HasPrefix(r.Error, "events: want") {
-				t.Fatalf("%+v %v", r, err)
-			}
-			k.Close()
-		})
-	})
-}
-
-// WP-K5 through the engine: a handler-less row's chain.beef asks Peers.Chain; CHECK hands off with
-// the pass as given; no chain service: refused 500 with the host's text; the `chain` import on a view.
-func TestChainService(t *testing.T) {
-	next := readFile(t, "kernel-zig/test/call/next.wasm")
-	eachEngine(t, func(t *testing.T, e *Engine) {
-		s := mem.New("chain")
-		k := newKernel(t, e)
-		w, _ := s.Writer("glue")
-		if err := k.Open(w, quiet); err != nil {
-			t.Fatal(err)
-		}
-		mod := rawCID(next)
-		if err := k.PutBlock(mod.Bytes(), next); err != nil {
-			t.Fatal(err)
-		}
-		prog := asCID(t, ok(t)(k.Op("put", map[string]any{"kind": "program", "name": "next", "app": "next", "code": map[string]any{"wasm": mod}, "inputs": map[string]any{}, "services": []any{}, "description": "the skein-next test program"})))
-		app := asCID(t, ok(t)(k.Op("put", map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})))
-		svc := map[string]any{"kind": "event", "name": "next/svc", "service": "chain", "handler": "next.main.event"}
-		submit := map[string]any{"kind": "request", "path": "/submit", "role": "anyone", "checks": []any{"chain.beef"}, "callback": "next/svc", "answer": "/read"}
-		state := map[string]any{"kind": "request", "path": "/state", "role": "anyone", "checks": []any{"next.main.chainevents"}, "handler": "next.main.handle"}
-		genesis(t, k, "glue", []any{row, svc, submit, state}, map[string]any{"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": []any{"chain"}}})
-		tip := asCID(t, ok(t)(k.Tip()))
-		req := func(path string, body []byte) map[string]any {
-			return map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}}, "time": []any{3, 0}}
-		}
-		beef := []byte("a beef")
-		none := asMap(t, asMap(t, ok(t)(k.Check(req("/submit", beef))))["refused"])
-		if none["status"] != int64(500) || none["reason"] != "check chain.beef: the chain service failed: this host answers no chain" {
-			t.Fatalf("%v", none)
-		}
-		k.Close()
-
-		var asked []map[string]any
-		ticket := bytes.Repeat([]byte{5}, 16)
-		peers := Peers{Notify: quiet.Notify, Chain: func(v []byte) ([]byte, error) {
-			m, err := dagcbor.Map(v)
-			if err != nil {
-				return nil, err
-			}
-			asked = append(asked, m)
-			if m["op"] == "events" {
-				return dagcbor.Encode(map[string]any{"rows": []any{map[string]any{"name": "chain/tip"}}})
-			}
-			return dagcbor.Encode(map[string]any{"pass": map[string]any{"ticket": ticket}})
-		}}
-		w2, _ := s.Writer("glue")
-		if err := k.Open(w2, peers); err != nil {
-			t.Fatal(err)
-		}
-		h := asMap(t, asMap(t, ok(t)(k.Check(req("/submit", beef))))["handoff"])
-		chain := h["chain"].([]any)
-		if len(chain) != 1 || !bytes.Equal(asMap(t, chain[0])["ticket"].([]byte), ticket) || asMap(t, h["row"])["callback"] != "next/svc" {
-			t.Fatalf("%v", h)
-		}
-		if len(asked) != 1 || asked[0]["op"] != "register" || !bytes.Equal(asked[0]["body"].([]byte), beef) || asked[0]["callback"] != "next/svc" {
-			t.Fatalf("%v", asked)
-		}
-		if !asCID(t, ok(t)(k.Tip())).Equals(tip) {
-			t.Fatal("a hand-off wrote")
-		}
-		k.Close()
-		v, _ := s.View("glue")
-		defer v.Close()
-		if err := k.OpenView(v, peers); err != nil {
-			t.Fatal(err)
-		}
-		// On a view: the same hand-off, and the `chain` import {op: "events"} (overlay-facts step 1):
-		// the peer's rows.
-		if _, isMap := asMap(t, ok(t)(k.Check(req("/submit", beef))))["handoff"].(map[string]any); !isMap {
-			t.Fatal("no hand-off on a view")
-		}
-		seen := asMap(t, asMap(t, ok(t)(k.Check(req("/state", []byte{}))))["refused"])
-		if seen["status"] != int64(418) || seen["reason"] != "rows 1 chain/tip" {
-			t.Fatalf("%v", seen)
-		}
-		if len(asked) != 3 || asked[1]["op"] != "register" || asked[2]["op"] != "events" || asked[2]["name"] != "chain/tip" || asked[2]["latest"] != true {
-			t.Fatalf("%v", asked)
-		}
-		k.Close()
-	})
 }
 
 // N kernels on N goroutines, each its own instance; -race clean.

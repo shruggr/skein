@@ -152,11 +152,30 @@ func (e *env) entry(h string) store.Store {
 func (e *env) commit(h string, beef []byte) (*Prepared, *Refusal, error) {
 	w := e.entry(h)
 	tip, _, _ := w.Pointer("log")
-	p, r, err := e.s.Commit(e.ctx, w, beef)
+	p, r, err := joinCommit(e.ctx, e.s, w, beef)
 	if r == nil && err == nil {
 		e.tip[h] = tip
 	}
 	return p, r, err
+}
+
+// joinCommit: the pool's join (pool/join.go) over a bare writer: the part added, the batch committed,
+// and on success Saved.
+func joinCommit(ctx context.Context, s *Service, w store.Store, beef []byte) (*Prepared, *Refusal, error) {
+	p, r, err := s.Part(ctx, beef)
+	if r != nil || err != nil {
+		w.Rollback()
+		return nil, r, err
+	}
+	if err := w.(store.Conditional).Chain(p.Part); err != nil {
+		w.Rollback()
+		return nil, nil, err
+	}
+	if err := w.Commit(); err != nil {
+		return nil, nil, err
+	}
+	s.Saved(p)
+	return p, nil, nil
 }
 
 func (e *env) mustCommit(h string, beef []byte) *Prepared {
@@ -365,8 +384,8 @@ func TestCommitRace(t *testing.T) {
 			t.Fatalf("parts: %v %v %v %v", r1, r2, err1, err2)
 		}
 		w1, w2 := e.entry("a"), e.entry("b")
-		w1.(store.Chainer).Chain(p1.Part)
-		w2.(store.Chainer).Chain(p2.Part)
+		w1.(store.Conditional).Chain(p1.Part)
+		w2.(store.Conditional).Chain(p2.Part)
 		if err := w1.Commit(); err != nil {
 			t.Fatal(err)
 		}
@@ -394,7 +413,7 @@ func TestCommitRace(t *testing.T) {
 				c := cid.NewCidV1(cid.Raw, []byte{byte(i)}).Bytes()
 				w.Put(c, []byte{byte(i)})
 				w.SetPointer("log", c, nil)
-				_, r, err := e.s.Commit(e.ctx, w, beef)
+				_, r, err := joinCommit(e.ctx, e.s, w, beef)
 				switch {
 				case r == nil && err == nil:
 					won.Store(i, true)
@@ -425,8 +444,8 @@ func TestCommitSameTransactionRace(t *testing.T) {
 			t.Fatal(err1, err2)
 		}
 		w1, w2 := e.entry("a"), e.entry("b")
-		w1.(store.Chainer).Chain(p1.Part)
-		w2.(store.Chainer).Chain(p2.Part)
+		w1.(store.Conditional).Chain(p1.Part)
+		w2.(store.Conditional).Chain(p2.Part)
 		if err := w1.Commit(); err != nil {
 			t.Fatal(err)
 		}
@@ -466,7 +485,7 @@ func TestRejectAndProof(t *testing.T) {
 			t.Fatalf("reject g: %v %v", ok, err)
 		}
 		w := e.entry("z")
-		w.(store.Chainer).Chain(pg.Part)
+		w.(store.Conditional).Chain(pg.Part)
 		if err := w.Commit(); !errors.Is(err, store.ErrRefused) {
 			t.Fatalf("a save relying on a parent rejected since: %v", err)
 		}
@@ -559,7 +578,7 @@ func TestReorg(t *testing.T) {
 		}
 		sameIDs(t, "broadcast after the reorg", e.broadcasts()[before:], s)
 		w := e.entry("b")
-		w.(store.Chainer).Chain(pg.Part)
+		w.(store.Conditional).Chain(pg.Part)
 		if err := w.Commit(); !errors.Is(err, store.ErrRefused) {
 			t.Fatalf("a save relying on a replaced header: %v", err)
 		}
@@ -573,7 +592,7 @@ func TestBroadcastAfterSaveAndRefill(t *testing.T) {
 		s := e.c.Spend(f, 0, 900, nil)
 		w := e.entry("a")
 		w.SetPointer("log", []byte("x"), []byte("not the tip")) // the instance's own safeguard fails
-		if _, _, err := e.s.Commit(e.ctx, w, beefOf(t, s)); !errors.Is(err, store.ErrPointerMoved) {
+		if _, _, err := joinCommit(e.ctx, e.s, w, beefOf(t, s)); !errors.Is(err, store.ErrPointerMoved) {
 			t.Fatalf("a save whose log moved: %v", err)
 		}
 		if len(e.broadcasts()) != 0 || e.status(s) != "" {
@@ -612,8 +631,8 @@ func TestCommitSharedFreshParentRace(t *testing.T) {
 			t.Fatalf("parts: %v %v %v %v", r1, r2, err1, err2)
 		}
 		w1, w2 := e.entry("a"), e.entry("b")
-		w1.(store.Chainer).Chain(p1.Part)
-		w2.(store.Chainer).Chain(p2.Part)
+		w1.(store.Conditional).Chain(p1.Part)
+		w2.(store.Conditional).Chain(p2.Part)
 		if err := w1.Commit(); err != nil {
 			t.Fatal(err)
 		}
@@ -628,5 +647,36 @@ func TestCommitSharedFreshParentRace(t *testing.T) {
 		e.wantOutput(f, 0, "spent", p)
 		e.wantOutput(p, 0, "spent", c1)
 		e.wantOutput(p, 1, "spent", c2)
+	})
+}
+
+// The cache of validated txids (design-agreed-2026-12-05 section 2b): a transaction's script work is
+// done once — a second check of it runs no spv.Verify — and every state check still runs on a hit: a
+// spend of an output the chain now holds spent is refused even though its script work passed. A
+// transaction that does not verify is never remembered.
+func TestValidatedCache(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		f := e.funded(2)
+		a, b := e.c.Spend(f, 0, 900, nil), e.c.Spend(f, 0, 800, nil)
+		if _, r, err := e.s.Validate(e.ctx, beefOf(t, b)); r != nil || err != nil {
+			t.Fatal(r, err)
+		}
+		n := e.s.verifies.Load()
+		if _, r, err := e.s.Validate(e.ctx, beefOf(t, b)); r != nil || err != nil || e.s.verifies.Load() != n {
+			t.Fatalf("%v %v: %d verifies, want %d", r, err, e.s.verifies.Load(), n)
+		}
+		e.mustCommit("x", beefOf(t, a))
+		_, r, err := e.s.Validate(e.ctx, beefOf(t, b))
+		wantRefusal(t, r, err, "ERR_SPENT")
+		if e.s.verifies.Load() != n {
+			t.Fatal("a hit verified again")
+		}
+		bad := e.c.Spend(f, 1, 700, nil)
+		bad.Inputs[0].UnlockingScript = bad.Inputs[0].UnlockingScript.Slice(0, 1) // the signature cut: the txid changes, the script fails
+		_, r, err = e.s.Validate(e.ctx, beefOf(t, bad))
+		wantRefusal(t, r, err, "ERR_BEEF")
+		if e.s.seen.has(*bad.TxID()) {
+			t.Fatal("a transaction that does not verify was remembered")
+		}
 	})
 }

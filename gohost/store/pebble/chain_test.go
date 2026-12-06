@@ -35,13 +35,13 @@ func TestChainPartIsSynced(t *testing.T) {
 		w.Begin()
 		c := []byte("in a batch")
 		w.Put(storetest.RawCID(c), c)
-		w.(store.Chainer).Chain(part)
+		w.(store.Conditional).Chain(part)
 		return w.Commit()
 	}, true)
 	step("ChainCommit", func() error { return e.ChainCommit(part) }, true)
 	step("a refused chain part", func() error {
 		w.Begin()
-		w.(store.Chainer).Chain(store.ChainPart{Conds: []store.Cond{{Key: []byte("k"), Absent: true}}})
+		w.(store.Conditional).Chain(store.ChainPart{Conds: []store.Cond{{Key: []byte("k"), Absent: true}}})
 		if err := w.Commit(); err == nil {
 			return errNotRefused
 		}
@@ -98,7 +98,7 @@ func TestChainViewsNeverSeeAnUnsyncedWrite(t *testing.T) {
 		w, _ := e.Writer("a")
 		w.Begin()
 		w.SetPointer(storetest.Pointer, storetest.RawCID([]byte("tip")), nil)
-		w.(store.Chainer).Chain(store.ChainPart{Conds: []store.Cond{{Key: k, Want: []byte("one")}},
+		w.(store.Conditional).Chain(store.ChainPart{Conds: []store.Cond{{Key: k, Want: []byte("one")}},
 			Puts: []store.KV{{Key: k, Value: []byte("two")}}})
 		done <- w.Commit()
 	}()

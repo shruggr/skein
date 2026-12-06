@@ -306,6 +306,7 @@ type batch struct {
 	bad      bool
 	keyOps   []keyOp // in order
 	chain    store.ChainPart
+	reads    []store.Range
 }
 
 // keyOp: a put (del false), a delete, or a clear of the set's keys.
@@ -426,7 +427,7 @@ func (w *writer) Begin() error {
 
 func (w *writer) Rollback() error { w.tx = nil; return nil }
 
-// Chain: store.Chainer.
+// Chain: store.Conditional.
 func (w *writer) Chain(p store.ChainPart) error {
 	if w.tx == nil {
 		return store.ErrNoBatch
@@ -435,6 +436,35 @@ func (w *writer) Chain(p store.ChainPart) error {
 	w.tx.chain.Conds = append(w.tx.chain.Conds, c.Conds...)
 	w.tx.chain.Puts = append(w.tx.chain.Puts, c.Puts...)
 	w.tx.chain.Blocks = append(w.tx.chain.Blocks, c.Blocks...)
+	return nil
+}
+
+// Hold: store.Conditional.
+func (w *writer) Hold(rs ...store.Range) error {
+	if w.tx == nil {
+		return store.ErrNoBatch
+	}
+	for _, r := range rs {
+		r.Lo = clone(r.Lo)
+		if r.Hi != nil {
+			r.Hi = clone(r.Hi)
+		}
+		w.tx.reads = append(w.tx.reads, r)
+	}
+	return nil
+}
+
+// checkReadsLocked: with e.mu held, every read relied on, read again from the committed keys.
+func (e *Engine) checkReadsLocked(rs []store.Range) error {
+	for _, r := range rs {
+		m := e.keys[r.Source]
+		if r.Source == store.ChainSource {
+			m = e.chainKeys
+		}
+		if store.Digest(keyRange(m, r.Lo, r.Hi, r.Limit, r.Reverse)) != r.Digest {
+			return &store.Refused{Source: r.Source, Key: clone(r.Lo)}
+		}
+	}
 	return nil
 }
 
@@ -619,6 +649,9 @@ func (w *writer) Commit() error {
 			return store.ErrPointerMoved
 		}
 	}
+	if err := w.e.checkReadsLocked(t.reads); err != nil {
+		return err
+	}
 	if err := w.e.checkChainLocked(t.chain); err != nil {
 		return err
 	}
@@ -656,9 +689,9 @@ func (w *writer) Commit() error {
 }
 
 var (
-	_ store.Engine  = (*Engine)(nil)
-	_ store.Store   = (*writer)(nil)
-	_ store.View    = (*view)(nil)
-	_ store.View    = (*chainView)(nil)
-	_ store.Chainer = (*writer)(nil)
+	_ store.Engine      = (*Engine)(nil)
+	_ store.Store       = (*writer)(nil)
+	_ store.View        = (*view)(nil)
+	_ store.View        = (*chainView)(nil)
+	_ store.Conditional = (*writer)(nil)
 )

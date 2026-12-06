@@ -111,6 +111,7 @@ func move(s store.Store, name string, cid, expected []byte, blocks ...[]byte) er
 // Run: the conformance suite on one engine.
 func Run(t *testing.T, eng Engine) {
 	runChain(t, eng)
+	runReads(t, eng)
 	t.Run("absent", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()

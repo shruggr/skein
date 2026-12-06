@@ -77,16 +77,16 @@ func bootArgs(image []any, apps map[string]any, handle string) []byte {
 	return dagcbor.MustEncode(map[string]any{"image": image, "apps": apps, "identity": identity, "handle": handle, "domain": "localhost", "network": "regtest", "time": []any{1764547200, 0}})
 }
 
-// Boot through the pool, on the handle's queue: the node image (images/default + ../chain), first
-// the entry it needs, then made; a view and a job work on it with no Recover; a second boot of the
-// handle is refused.
+// Boot through the pool, on the handle's queue: the default image with the fixture app txstatus
+// (kernel-zig/test/call/txstatus), first the entry it needs, then made; a view and a job work on it
+// with no Recover; a second boot of the handle is refused.
 func TestBoot(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			p, _ := newPool(t, e, s, Config{})
 			src, _ := s.Writer("boot/1")
 			img := walk(t, src, filepath.Join(root, "images", "default"))
-			img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(t, src, []byte(`{"install": ["../chain"]}`))})
+			img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(t, src, []byte(`{"install": ["../txstatus"]}`))})
 			ans, err := p.Boot(context.Background(), "node", src, bootArgs(img, map[string]any{}, "node"))
 			if err != nil {
 				t.Fatal(err)
@@ -94,19 +94,23 @@ func TestBoot(t *testing.T) {
 			if need, _ := dagcbor.Map(ans); need["need"] == nil {
 				t.Fatalf("%v", need)
 			}
-			chain := walk(t, src, filepath.Join(root, "kernel-zig", "test", "boot", "chain"))
-			args := bootArgs(img, map[string]any{"../chain": chain}, "node")
+			app := walk(t, src, filepath.Join(root, "kernel-zig", "test", "call", "txstatus"))
+			args := bootArgs(img, map[string]any{"../txstatus": app}, "node")
 			ans, err = p.Boot(context.Background(), "node", src, args)
 			if err != nil {
 				t.Fatal(err)
 			}
 			made, _ := dagcbor.Map(ans)
-			if made["own_chain"] != true {
+			if _, ok := made["entry"]; !ok {
 				t.Fatalf("%v", made)
 			}
 			if err := p.View(context.Background(), "node", func(c *Call) error {
-				if rows := asMap(t, ok(t)(c.Op("routes", nil)))["rows"].([]any); len(rows) != 8 {
-					t.Errorf("%d rows", len(rows))
+				found := false
+				for _, r := range asMap(t, ok(t)(c.Op("routes", nil)))["rows"].([]any) {
+					found = found || asMap(t, r)["path"] == "/txstatus/submit"
+				}
+				if !found {
+					t.Error("no /txstatus/submit row")
 				}
 				return nil
 			}); err != nil {

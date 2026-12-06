@@ -40,7 +40,7 @@
 // THE CHAIN AREA (plan-chain-slice-go.md A2-A7; design-agreed-2026-12-05 sections 2, 3): one more
 // space beside the sets, owned by the host's chain service. It holds blocks (its own membership) and
 // ordered keys, like a set, and no pointers. It is written only with a ChainPart: either added to a
-// set writer's open batch (Chainer.Chain: "commit these writes if these keys still hold these
+// set writer's open batch (Conditional.Chain: "commit these writes if these keys still hold these
 // values", the instance's entry and the chain part in ONE synced write) or on its own
 // (Engine.ChainCommit). A condition that no longer holds refuses the whole write with an error that
 // is ErrRefused (a *Refused naming the key); nothing of the batch, set or chain, is written. Commits
@@ -52,6 +52,8 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 )
@@ -70,17 +72,24 @@ var (
 	ErrNotRecord = errors.New("store: not a host record key")
 	// ErrInstance: DeleteSet of a set that has a host record (InstanceKey(set)): an instance.
 	ErrInstance = errors.New("store: the set is an instance (it has a host record): not deleted")
-	// ErrRefused: a chain condition no longer holds; nothing of the batch was written (the kernel's
-	// commit import answers -3). The error is a *Refused naming the key.
+	// ErrRefused: a condition no longer holds — a chain condition, or a read of another source
+	// (Range); nothing of the batch was written (the kernel's commit import answers -3). The error is
+	// a *Refused naming it.
 	ErrRefused = errors.New("store: refused by the chain")
 )
 
 // Refused: the chain condition that failed (errors.Is(err, ErrRefused)).
 type Refused struct {
-	Key []byte // the chain key whose value was not the one relied on
+	Source string // "" a chain condition; else the Range's source (a set, or ChainSource)
+	Key    []byte // the chain key whose value was not the one relied on; a Range: its Lo
 }
 
-func (r *Refused) Error() string     { return fmt.Sprintf("store: refused by the chain at key %q", r.Key) }
+func (r *Refused) Error() string {
+	if r.Source != "" {
+		return fmt.Sprintf("store: a read of %s from %q changed", r.Source, r.Key)
+	}
+	return fmt.Sprintf("store: refused by the chain at key %q", r.Key)
+}
 func (r *Refused) Is(err error) bool { return err == ErrRefused }
 
 // Cond: a chain key the write relies on. Absent with no Want: the key must not exist. Absent with a
@@ -116,12 +125,60 @@ type ChainPart struct {
 // Empty: no conditions, no puts, no blocks.
 func (p ChainPart) Empty() bool { return len(p.Conds) == 0 && len(p.Puts) == 0 && len(p.Blocks) == 0 }
 
-// Chainer is a set writer that can carry a chain part in its open batch.
-type Chainer interface {
-	// Chain adds p to the open batch (outside one: ErrNoBatch); called again, the parts add up. The
-	// batch's Commit then checks every condition, after its pointers, under the chain keys' locks,
-	// and writes the set's writes and the chain part in one synced write, or nothing (ErrRefused).
+// Range: a read of another source a write relies on (design-agreed-2026-12-05 section 2b: "commit
+// these writes if what the check read is unchanged"): Keys(Lo, Hi, Limit, Reverse) of Source — a
+// set's name, or ChainSource for the chain area's keys — answered rows whose Digest is Digest. At the
+// commit the same Keys are read again from the committed state; a different digest refuses the
+// write (ErrRefused). A single key's read (Key) is the range [k, k‖0x00) with Limit 1.
+type Range struct {
+	Source  string
+	Lo, Hi  []byte // Hi nil: no upper bound
+	Limit   int    // 0: all
+	Reverse bool
+	Digest  [32]byte
+}
+
+// Digest: the digest of a Keys answer: SHA-256 over u32be(len k) ‖ k ‖ u32be(len v) ‖ v per row,
+// in the order given.
+func Digest(rows []KV) [32]byte {
+	h := sha256.New()
+	var n [4]byte
+	for _, r := range rows {
+		binary.BigEndian.PutUint32(n[:], uint32(len(r.Key)))
+		h.Write(n[:])
+		h.Write(r.Key)
+		binary.BigEndian.PutUint32(n[:], uint32(len(r.Value)))
+		h.Write(n[:])
+		h.Write(r.Value)
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+// KeyRange: the range a single key's read (Key) is: [k, k‖0x00), Limit 1.
+func KeyRange(source string, k []byte, v []byte, ok bool) Range {
+	r := Range{Source: source, Lo: append([]byte(nil), k...), Hi: append(append([]byte(nil), k...), 0), Limit: 1}
+	if ok {
+		r.Digest = Digest([]KV{{Key: k, Value: v}})
+	} else {
+		r.Digest = Digest(nil)
+	}
+	return r
+}
+
+// Conditional is a set writer whose open batch can carry conditions: the chain's part and reads of
+// other sources. Its Commit takes, in this order, the commit lock of the writer's set and of every
+// set a Range names (sorted by name, each once: two writers that read each other's sets take them in
+// the same order), then the chain area's lock — exclusive when a Range names the chain, else shared
+// with the lock of each chain key the part names (sorted) — checks its pointers, then every Range
+// (read again from the committed state), then every chain condition, and writes the set's writes and
+// the chain part in one synced write, or nothing (ErrPointerMoved, or ErrRefused).
+type Conditional interface {
+	// Chain adds p to the open batch (outside one: ErrNoBatch); called again, the parts add up.
 	Chain(p ChainPart) error
+	// Hold adds the reads rs to the open batch's conditions (outside one: ErrNoBatch).
+	Hold(rs ...Range) error
 }
 
 // ChainSource: the reserved source name of the chain area.

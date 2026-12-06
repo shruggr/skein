@@ -1,12 +1,10 @@
 package pool
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -134,7 +132,7 @@ func TestCommitsInOrder(t *testing.T) {
 		p, _ := newPool(t, e, mem.New("node"), Config{Size: 8})
 		makeInstance(t, p, "a")
 		const n = 50
-		readies := make([]dagcbor.Raw, n)
+		readies := make([]pend, n)
 		for i := range readies {
 			readies[i] = check(t, p, "a", "/c")
 		}
@@ -154,7 +152,7 @@ func TestCommitsInOrder(t *testing.T) {
 					}
 					defer inflight.Add(-1)
 					order = append(order, i)
-					c, err := w.Commit(readies[i])
+					c, err := readies[i].in(w)
 					if err == nil && committed(c) == nil {
 						t.Errorf("%d: %+v", i, c)
 					}
@@ -248,7 +246,7 @@ func TestPointerMovedRetry(t *testing.T) {
 			var c Committed
 			if err := p.Job(context.Background(), "a", func(w *Writer) error {
 				var err error
-				c, err = w.Commit(ready)
+				c, err = ready.in(w)
 				return err
 			}); err != nil {
 				t.Fatal(err)
@@ -283,7 +281,7 @@ func TestNotAppendedTwice(t *testing.T) {
 			return nil
 		}, nil)
 		err := p.Job(context.Background(), "a", func(w *Writer) error {
-			_, err := w.Commit(ready)
+			_, err := ready.in(w)
 			return err
 		})
 		f.set(nil, nil)
@@ -306,11 +304,11 @@ func TestFailedWriteWritesNothing(t *testing.T) {
 			f := &faulty{Engine: s}
 			p, rec := newPool(t, e, f, Config{})
 			makeInstance(t, p, "a")
-			job := func(ready dagcbor.Raw) (Committed, error) {
+			job := func(ready pend) (Committed, error) {
 				var c Committed
 				err := p.Job(context.Background(), "a", func(w *Writer) error {
 					var err error
-					c, err = w.Commit(ready)
+					c, err = ready.in(w)
 					return err
 				})
 				return c, err
@@ -362,7 +360,7 @@ func TestKernelDies(t *testing.T) {
 		err := p.Job(context.Background(), "a", func(w *Writer) error {
 			f.set(nil, fail)
 			defer f.set(nil, nil)
-			_, err := w.Commit(ready)
+			_, err := ready.in(w)
 			return err
 		})
 		if !errors.Is(err, kernel.ErrDead) || p.Stats().Discarded != gone+1 {
@@ -449,7 +447,7 @@ func TestCancel(t *testing.T) {
 		ctx, cancel = context.WithCancel(context.Background())
 		err := p.Job(ctx, "a", func(w *Writer) error {
 			cancel()
-			_, err := w.Commit(ready)
+			_, err := ready.in(w)
 			return err
 		})
 		if !errors.Is(err, context.Canceled) || logLen(t, p, "a") != before {
@@ -490,75 +488,6 @@ func TestGrantedWhileCancelling(t *testing.T) {
 			if p.waiting("q") != -1 {
 				t.Fatalf("round %d: a queue is left", i)
 			}
-		}
-	})
-}
-
-// Nested borrows never wait (the outer call holds the only slot), stop at depth 1, and stay within
-// 2 × Size kernels under load.
-func TestNested(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		var pp atomic.Pointer[Pool]
-		var maxLive atomic.Int64
-		var kept atomic.Pointer[Asker]
-		var innerReason atomic.Value
-		chain := func(ctx context.Context, from *Asker, v []byte) ([]byte, error) {
-			kept.Store(from)
-			if from.Handle() != "a" {
-				t.Errorf("asked by %q", from.Handle())
-			}
-			err := from.View(ctx, "a", func(c *Call) error {
-				l := int64(pp.Load().Stats().Live)
-				for m := maxLive.Load(); l > m && !maxLive.CompareAndSwap(m, l); m = maxLive.Load() {
-				}
-				if err := from.View(ctx, "a", func(*Call) error { return nil }); !errors.Is(err, ErrNested) {
-					t.Errorf("depth 2: %v", err)
-				}
-				// The nested kernel has no chain peer (plan-facts-index step 4: reached through a
-				// handler-less row's chain.beef; there is no `chain` import).
-				r := asMap(t, ok(t)(c.Check(request("/submit", []byte("a beef")))))
-				innerReason.Store(asMap(t, r["refused"])["reason"])
-				return nil
-			})
-			if err != nil {
-				return nil, err
-			}
-			return dagcbor.Encode(map[string]any{"pass": map[string]any{"ticket": bytes.Repeat([]byte{5}, 16)}})
-		}
-		p, _ := newPool(t, e, mem.New("node"), Config{Size: 1, Chain: chain})
-		pp.Store(p)
-		makeInstance(t, p, "a")
-		outer := func() {
-			p := pp.Load()
-			if err := p.View(context.Background(), "a", func(c *Call) error {
-				r := asMap(t, ok(t)(c.Check(request("/submit", []byte("a beef")))))
-				if _, ok := r["handoff"].(map[string]any); !ok {
-					t.Errorf("%v", r)
-				}
-				return nil
-			}); err != nil {
-				t.Error(err)
-			}
-		}
-		outer()
-		if r, _ := innerReason.Load().(string); !strings.Contains(r, "no chain") {
-			t.Fatalf("the nested kernel's chain: %q", r)
-		}
-		if err := kept.Load().View(context.Background(), "a", func(*Call) error { return nil }); !errors.Is(err, ErrDone) {
-			t.Fatal(err)
-		}
-		// Under load: Size 2, 32 goroutines.
-		p2, _ := newPool(t, e, p.cfg.Store, Config{Size: 2, Chain: chain})
-		pp.Store(p2)
-		maxLive.Store(0)
-		var wg sync.WaitGroup
-		for g := 0; g < 32; g++ {
-			wg.Add(1)
-			go func() { defer wg.Done(); outer() }()
-		}
-		wg.Wait()
-		if st := p2.Stats(); maxLive.Load() > 4 || st.Live > 4 || st.Nested != 32 {
-			t.Fatalf("max live %d, %+v", maxLive.Load(), st)
 		}
 	})
 }
@@ -831,9 +760,9 @@ func TestFailedNotice(t *testing.T) {
 		p, rec := newPool(t, e, f, Config{})
 		makeInstance(t, p, "a")
 		failed := func() int { return len(rec.of("a", "failed")) }
-		job := func(ready dagcbor.Raw) error {
+		job := func(ready pend) error {
 			return p.Job(context.Background(), "a", func(w *Writer) error {
-				_, err := w.Commit(ready)
+				_, err := ready.in(w)
 				return err
 			})
 		}
@@ -886,7 +815,7 @@ func TestFailedNotice(t *testing.T) {
 		err = p.Job(context.Background(), "a", func(w *Writer) error {
 			f.set(nil, die)
 			defer f.set(nil, nil)
-			_, err := w.Commit(ready)
+			_, err := ready.in(w)
 			return err
 		})
 		if !errors.Is(err, kernel.ErrDead) || failed() != 6 {
@@ -972,8 +901,12 @@ func TestOpenReadsDoNotGrow(t *testing.T) {
 		j0, v0, r0 := reads()
 		err := p.Job(ctx, h, func(w *Writer) error {
 			for i := 0; i < 2000; i++ {
-				r, err := w.Check(request("/ping", []byte{}))
-				if _, err := w.Commit(readyOf(t, r, err)); err != nil {
+				a := request("/ping", []byte{})
+				r, err := w.Check(a)
+				if err != nil {
+					return err
+				}
+				if _, err := w.Commit(a, r); err != nil {
 					return err
 				}
 			}
@@ -1008,8 +941,12 @@ func TestEventsPageReadsDoNotGrow(t *testing.T) {
 		grow := func(n int) {
 			if err := p.Job(ctx, h, func(w *Writer) error {
 				for i := 0; i < n; i++ {
-					r, err := w.Check(request("/ping", []byte{}))
-					if _, err := w.Commit(readyOf(t, r, err)); err != nil {
+					a := request("/ping", []byte{})
+					r, err := w.Check(a)
+					if err != nil {
+						return err
+					}
+					if _, err := w.Commit(a, r); err != nil {
 						return err
 					}
 				}

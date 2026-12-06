@@ -15,14 +15,15 @@ type Peers struct {
 	// Wallet answers a BRC-100 request frame with a result frame (raw frames: the dag-cbor byte
 	// string around them is this package's). Nil: "this host answers no wallet".
 	Wallet func(frame []byte) ([]byte, error)
-	// Chain answers the chain service's request (WP-K5): a dag-cbor map in ({op: "register", body,
-	// callback}), a dag-cbor map out, or an error whose text the kernel carries. It
-	// must use ANOTHER Kernel. Nil: "this host answers no chain".
+	// Chain answers the chain service's request (the chain slice): dag-cbor {op: "validate", beef}
+	// in, {pass: {txid}} | {reject: {status, code, reason}} out, or an error whose text the kernel
+	// carries. Nil: "this host answers no chain".
 	Chain func(v []byte) ([]byte, error)
-	// Facts answers the facts service's request: the program's `events` query (dag-cbor) in, a
-	// dag-cbor map {rows} out, or an error whose text the kernel carries. It must use ANOTHER Kernel.
-	// Nil: "this host answers no facts".
-	Facts func(v []byte) ([]byte, error)
+	// Source answers skein_store.source (the one read): a read-only view of the committed, synced
+	// state of another source, an instance by its handle or the chain (store.ChainSource); a nil
+	// view: no such source. The Kernel closes it when the export call that opened it returns (there
+	// is no close import). Nil: no source.
+	Source func(name string) (store.View, error)
 	// Notify: emit and answered (dag-cbor), say and panic (text).
 	Notify func(op string, v []byte)
 }
@@ -46,8 +47,10 @@ type Kernel struct {
 	e    *Engine
 	inst engine.Instance
 
-	stores [4]store.Store // by kernel store id (1..3); set by an open or Boot, cleared by Close
-	peers  Peers
+	stores  [4]store.Store // by kernel store id (1..3); set by an open or Boot, cleared by Close
+	sources []store.View   // skein_store.source's, ids 4…; closed when the export call returns
+	reads   []store.Range  // the reads made through them in the frame running (Reply.Reads)
+	peers   Peers
 
 	held      []byte // what `take` writes (store and peer answers)
 	engineErr string // what error_len / error_take give
@@ -111,7 +114,15 @@ func (k *Kernel) bind(p Peers, ss ...store.Store) {
 	k.peers = p
 }
 
-func (k *Kernel) unbind() { k.stores = [4]store.Store{}; k.peers = Peers{} }
+func (k *Kernel) unbind() { k.release(); k.stores = [4]store.Store{}; k.peers = Peers{} }
+
+// release: every source the kernel bound in the call just ended, closed.
+func (k *Kernel) release() {
+	for _, v := range k.sources {
+		v.Close()
+	}
+	k.sources = nil
+}
 
 // ------------------------------------------------------------------ calling the kernel's exports
 
@@ -142,6 +153,7 @@ func (k *Kernel) x(name string, args ...int32) (int32, error) {
 		a[i] = uint64(uint32(v))
 	}
 	r, err := k.inst.Call(name, a...)
+	k.release() // a source is bound for the rest of the op only
 	if err != nil {
 		if k.fault != nil {
 			return 0, k.die(k.fault)
@@ -265,7 +277,7 @@ func (k *Kernel) Close() error {
 
 // Boot: skein_boot (WP-K6b). src holds the files as git blob objects, dst is the new instance's
 // writer, args the dag-cbor arguments. Nothing may be open before; nothing is open after. The
-// answer's dag-cbor ({entry, genesis, tree, apps, own_chain} | {need: [...]}), or a *Refusal: a rule's
+// answer's dag-cbor ({entry, genesis, tree, apps} | {need: [...]}), or a *Refusal: a rule's
 // text (nothing written) or "boot: <Error>" (the caller deletes dst).
 func (k *Kernel) Boot(src, dst store.Store, args []byte, p Peers) ([]byte, error) {
 	if err := k.usable(); err != nil {
@@ -311,6 +323,7 @@ func (k *Kernel) Op(op string, v any) (Reply, error) {
 	if err != nil {
 		return Reply{}, err
 	}
+	k.reads = nil
 	r, err := k.x("skein_call", p, n)
 	if err != nil {
 		return Reply{}, err
@@ -319,6 +332,7 @@ func (k *Kernel) Op(op string, v any) (Reply, error) {
 	if err != nil {
 		return Reply{}, err
 	}
+	rep.Reads, k.reads = k.reads, nil
 	return rep, k.free(p, n)
 }
 

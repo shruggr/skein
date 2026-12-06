@@ -11,7 +11,7 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// THE TABLE of the kernel's 28 imports (kernel-zig/src/web_store.zig `shim`, engine_v8.zig `shim`,
+// THE TABLE of the kernel's 30 imports (kernel-zig/src/web_store.zig `shim`, engine_v8.zig `shim`,
 // web.zig `peer`): defined once per Engine. An import is added or changed here, and only here;
 // NewEngine refuses a kernel whose import list differs.
 //
@@ -35,6 +35,8 @@ func imports() []engine.HostDef {
 		def("skein_store", "key_put", i32s(5), i32s(1), keyPut),
 		def("skein_store", "key_del", i32s(3), i32s(1), keyDel),
 		def("skein_store", "key_clear", i32s(1), i32s(1), keyClear),
+		def("skein_store", "source", i32s(2), i32s(1), storeSource),
+		def("skein_store", "chain_tx", i32s(3), i32s(1), chainTx),
 		def("skein_engine", "compile", i32s(4), i32s(1), engCompile),
 		def("skein_engine", "instantiate", i32s(1), i32s(1), engInstantiate),
 		def("skein_engine", "run", i32s(4), i32s(1), engRun),
@@ -102,7 +104,11 @@ func (k *Kernel) memCopy(p, n uint32) ([]byte, error) {
 }
 
 func (k *Kernel) store(id uint32) (store.Store, error) {
-	if id == 0 || id >= uint32(len(k.stores)) || k.stores[id] == nil {
+	n := uint32(len(k.stores))
+	if id >= n && id-n < uint32(len(k.sources)) {
+		return k.sources[id-n], nil
+	}
+	if id == 0 || id >= n || k.stores[id] == nil {
 		return nil, fmt.Errorf("no store %d is bound", id)
 	}
 	return k.stores[id], nil
@@ -198,20 +204,112 @@ func storeBegin(k *Kernel, s []uint64) error {
 	return nil
 }
 
-// commit: 0 written; -1 a store error (a view's refusal included); -2 a pointer moved (WP-K2).
+// commit: 0 written; -1 a store error (a view's refusal included); -2 a pointer moved (WP-K2); -3
+// refused by the chain (store.ErrRefused: a condition of the chain's part no longer held), nothing of
+// the batch written.
 func storeCommit(k *Kernel, s []uint64) error {
 	st, err := k.store(arg(s, 0))
 	if err != nil {
 		return err
+	}
+	// The reads of other sources this frame made so far are the write's conditions too (the COMMIT's
+	// own reads, e.g. a ping's fact at the tip).
+	if c, ok := st.(store.Conditional); ok && len(k.reads) > 0 {
+		if err := c.Hold(k.reads...); err != nil {
+			set(s, -1)
+			return nil
+		}
 	}
 	switch err := st.Commit(); {
 	case err == nil:
 		set(s, 0)
 	case errors.Is(err, store.ErrPointerMoved):
 		set(s, -2)
+	case errors.Is(err, store.ErrRefused):
+		set(s, -3)
 	default:
 		set(s, -1)
 	}
+	return nil
+}
+
+// source (the one read): a read-only store id over another source's committed, synced state
+// (Peers.Source), bound until the export call returns; -1: no such source (or the host serves none).
+// A store error fails the call: -1 would read as "no such source".
+func storeSource(k *Kernel, s []uint64) error {
+	name, err := k.memCopy(arg(s, 0), arg(s, 1))
+	if err != nil {
+		return err
+	}
+	if k.peers.Source == nil {
+		set(s, -1)
+		return nil
+	}
+	v, err := k.peers.Source(string(name))
+	if err != nil {
+		return err
+	}
+	if v == nil {
+		set(s, -1)
+		return nil
+	}
+	k.sources = append(k.sources, &noted{View: v, k: k, name: string(name)})
+	set(s, int32(len(k.stores)+len(k.sources)-1))
+	return nil
+}
+
+// noted: a source's view as the kernel reads it: every key read is noted on the Kernel (Reply.Reads)
+// with a digest of its answer — the host serves every read of another source, so the host notes it.
+// Blocks need nothing: they never change.
+type noted struct {
+	store.View
+	k    *Kernel
+	name string
+}
+
+func (n *noted) Key(key []byte) ([]byte, bool, error) {
+	v, ok, err := n.View.Key(key)
+	if err == nil {
+		n.k.reads = append(n.k.reads, store.KeyRange(n.name, key, v, ok))
+	}
+	return v, ok, err
+}
+
+func (n *noted) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
+	rows, err := n.View.Keys(lo, hi, limit, reverse)
+	if err == nil {
+		r := store.Range{Source: n.name, Lo: append([]byte(nil), lo...), Limit: limit, Reverse: reverse, Digest: store.Digest(rows)}
+		if hi != nil {
+			r.Hi = append([]byte(nil), hi...)
+		}
+		n.k.reads = append(n.k.reads, r)
+	}
+	return rows, err
+}
+
+// ChainTxNamer: a writer that takes skein_store.chain_tx — the host's join (pool), which makes the
+// chain's part of the batch at its Commit from the BEEF block named.
+type ChainTxNamer interface {
+	ChainTx(cid []byte) error
+}
+
+// chain_tx: the transaction the open batch commits to the chain, named by its BEEF block's CID: 0,
+// or -1 (a store that joins no chain, a second name, no batch).
+func chainTx(k *Kernel, s []uint64) error {
+	st, err := k.store(arg(s, 0))
+	if err != nil {
+		return err
+	}
+	c, err := k.memCopy(arg(s, 1), arg(s, 2))
+	if err != nil {
+		return err
+	}
+	n, ok := st.(ChainTxNamer)
+	if !ok {
+		set(s, -1)
+		return nil
+	}
+	answer(s, n.ChainTx(c))
 	return nil
 }
 

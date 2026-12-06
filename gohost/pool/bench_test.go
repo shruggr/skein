@@ -108,7 +108,7 @@ func BenchmarkRecover(b *testing.B) {
 							h := fmt.Sprint("i", i*(n/left))
 							ready := check(b, p, h, "/ping")
 							f.set(failNth(h, 2, 2, errDisk), nil)
-							p.Job(context.Background(), h, func(w *Writer) error { _, err := w.Commit(ready); return err })
+							p.Job(context.Background(), h, func(w *Writer) error { _, err := ready.in(w); return err })
 							f.set(nil, nil)
 						}
 						before := len(rec.of("", ""))
@@ -186,7 +186,7 @@ var benchCases = []benchCase{
 func opCommit(b *testing.B, p *Pool, h string) {
 	ready := check(b, p, h, "/c")
 	must(p.Job(context.Background(), h, func(w *Writer) error {
-		c, err := w.Commit(ready)
+		c, err := ready.in(w)
 		if err == nil && committed(c) == nil {
 			err = fmt.Errorf("not committed: %+v", c)
 		}

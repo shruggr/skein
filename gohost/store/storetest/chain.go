@@ -14,11 +14,11 @@ import (
 // The chain area (plan-chain-slice-go.md A2-A10): the conditional commit, its refusal, the chain view
 // and the source read. Run by Run and RunConcurrent.
 
-func chainer(t testing.TB, s store.Store) store.Chainer {
+func chainer(t testing.TB, s store.Store) store.Conditional {
 	t.Helper()
-	c, ok := s.(store.Chainer)
+	c, ok := s.(store.Conditional)
 	if !ok {
-		t.Fatalf("a writer is not a store.Chainer")
+		t.Fatalf("a writer is not a store.Conditional")
 	}
 	return c
 }
@@ -247,7 +247,7 @@ func runChainConcurrent(t *testing.T, eng Engine) {
 					must(t, w.Begin())
 					must(t, w.Put(RawCID(body), body))
 					must(t, w.SetPointer(Pointer, RawCID(body), tip))
-					must(t, w.(store.Chainer).Chain(store.ChainPart{Conds: []store.Cond{{Key: []byte(key), Absent: true}},
+					must(t, w.(store.Conditional).Chain(store.ChainPart{Conds: []store.Cond{{Key: []byte(key), Absent: true}},
 						Puts: []store.KV{{Key: []byte(key), Value: body}}}))
 					switch err := w.Commit(); {
 					case err == nil:

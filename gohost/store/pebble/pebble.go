@@ -56,6 +56,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"sync"
 
@@ -437,7 +438,8 @@ type writer struct {
 	order []string
 	bad   bool            // a second SetPointer of a name did not expect the batch's own value
 	keyed bool            // the batch changes index keys
-	chain store.ChainPart // the chain part (store.Chainer), checked and written at Commit
+	chain store.ChainPart // the chain part (store.Conditional), checked and written at Commit
+	reads []store.Range   // the reads of other sources relied on (store.Conditional), checked at Commit
 }
 
 func (w *writer) g() getter {
@@ -525,11 +527,33 @@ func (w *writer) Rollback() error {
 	if w.tx != nil {
 		w.tx.Close()
 	}
-	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain = nil, nil, nil, false, false, store.ChainPart{}
+	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads = nil, nil, nil, false, false, store.ChainPart{}, nil
 	return nil
 }
 
-// Chain: store.Chainer.
+// Hold: store.Conditional.
+func (w *writer) Hold(rs ...store.Range) error {
+	if w.tx == nil {
+		return store.ErrNoBatch
+	}
+	for _, r := range rs {
+		r.Lo, r.Hi = clone(r.Lo), cloneHi(r.Hi)
+		w.reads = append(w.reads, r)
+	}
+	return nil
+}
+
+func clone(b []byte) []byte { return append([]byte{}, b...) }
+
+// cloneHi: nil stays nil (no upper bound).
+func cloneHi(b []byte) []byte {
+	if b == nil {
+		return nil
+	}
+	return clone(b)
+}
+
+// Chain: store.Conditional.
 func (w *writer) Chain(p store.ChainPart) error {
 	if w.tx == nil {
 		return store.ErrNoBatch
@@ -566,27 +590,25 @@ func (w *writer) SetPointer(name string, cid, expected []byte) error {
 }
 
 func (w *writer) Commit() error {
-	t, moves, order, bad, keyed, part := w.tx, w.moves, w.order, w.bad, w.keyed, w.chain
-	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain = nil, nil, nil, false, false, store.ChainPart{}
+	t, moves, order, bad, keyed, part, holds := w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads
+	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads = nil, nil, nil, false, false, store.ChainPart{}, nil
 	if t == nil {
 		return nil
 	}
 	defer t.Close()
 	chained := !part.Empty()
-	if t.Empty() && !chained {
+	if t.Empty() && !chained && len(holds) == 0 {
 		return nil
 	}
-	if len(order) == 0 && !keyed && !chained {
+	if len(order) == 0 && !keyed && !chained && len(holds) == 0 {
 		return t.Commit(pebble.NoSync)
 	}
-	s := w.e.state(w.set)
-	s.commit.Lock()
-	defer s.commit.Unlock()
+	defer w.e.lockSets(w.set, holds)()
 	if bad {
 		return store.ErrPointerMoved
 	}
-	if chained {
-		defer w.e.lockChain(part)()
+	if chained || chainRead(holds) {
+		defer w.e.lockChain(part, chainRead(holds))()
 	}
 	for _, n := range order {
 		cur, ok, err := get(dbGetter{w.e.db}, pointerKey(w.set, n))
@@ -598,6 +620,21 @@ func (w *writer) Commit() error {
 			return store.ErrPointerMoved
 		}
 	}
+	for _, r := range holds {
+		var rows []store.KV
+		var err error
+		if r.Source == store.ChainSource {
+			rows, err = keysUnder(w.e.db, chainKeyPrefix, r.Lo, r.Hi, r.Limit, r.Reverse)
+		} else {
+			rows, err = keys(w.e.db, r.Source, r.Lo, r.Hi, r.Limit, r.Reverse)
+		}
+		if err != nil {
+			return err
+		}
+		if store.Digest(rows) != r.Digest {
+			return &store.Refused{Source: r.Source, Key: clone(r.Lo)}
+		}
+	}
 	if chained {
 		if err := w.e.addChain(t, part); err != nil {
 			return err
@@ -606,9 +643,48 @@ func (w *writer) Commit() error {
 	return t.Commit(pebble.Sync)
 }
 
-// lockChain takes the chain area's lock shared and every chain key's lock the part names, in key
-// order; the answer releases them (after the Sync).
-func (e *Engine) lockChain(p store.ChainPart) func() {
+// chainRead: whether a read relied on is of the chain area.
+func chainRead(holds []store.Range) bool {
+	for _, r := range holds {
+		if r.Source == store.ChainSource {
+			return true
+		}
+	}
+	return false
+}
+
+// lockSets takes the commit lock of set and of every set a read names, sorted by name, each once
+// (two writers that read each other's sets take them in the same order: no deadlock); the answer
+// releases them.
+func (e *Engine) lockSets(set string, holds []store.Range) func() {
+	names := []string{set}
+	for _, r := range holds {
+		if r.Source != store.ChainSource && !slices.Contains(names, r.Source) {
+			names = append(names, r.Source)
+		}
+	}
+	sort.Strings(names)
+	held := make([]*setState, len(names))
+	for i, n := range names {
+		held[i] = e.state(n)
+		held[i].commit.Lock()
+	}
+	return func() {
+		for i := len(held) - 1; i >= 0; i-- {
+			held[i].commit.Unlock()
+		}
+	}
+}
+
+// lockChain takes the chain area's lock — exclusive when the write relies on a read of the chain's
+// keys (a range: no other chain write may land between its check and this write's sync), else
+// shared with every chain key's lock the part names, in key order; the answer releases them (after
+// the Sync).
+func (e *Engine) lockChain(p store.ChainPart, exclusive bool) func() {
+	if exclusive {
+		e.chain.Lock()
+		return e.chain.Unlock
+	}
 	e.chain.RLock()
 	names := chainNames(p)
 	held := make([]*keyLock, len(names))
@@ -698,7 +774,7 @@ func (e *Engine) ChainCommit(p store.ChainPart) error {
 		return nil
 	}
 	p = store.ChainPart{Conds: cloneConds(p.Conds), Puts: cloneKVs(p.Puts), Blocks: cloneKVs(p.Blocks)}
-	defer e.lockChain(p)()
+	defer e.lockChain(p, false)()
 	b := e.db.NewBatch()
 	defer b.Close()
 	if err := e.addChain(b, p); err != nil {
@@ -903,9 +979,9 @@ func (e *Engine) DeleteSet(set string) error {
 }
 
 var (
-	_ store.Engine  = (*Engine)(nil)
-	_ store.Store   = (*writer)(nil)
-	_ store.View    = (*view)(nil)
-	_ store.View    = (*chainView)(nil)
-	_ store.Chainer = (*writer)(nil)
+	_ store.Engine      = (*Engine)(nil)
+	_ store.Store       = (*writer)(nil)
+	_ store.View        = (*view)(nil)
+	_ store.View        = (*chainView)(nil)
+	_ store.Conditional = (*writer)(nil)
 )

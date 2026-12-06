@@ -5,9 +5,7 @@
 // on the instance a call is for, closed after it, and given back.
 //
 // The pool has three things, all in memory and none per idle instance:
-//   - SLOTS: at most Config.Size kernels run top-level calls at once; a top-level call waits for a
-//     slot. A kernel borrowed while answering another kernel's chain request (Asker.View) takes no
-//     slot and never waits.
+//   - SLOTS: at most Config.Size kernels run calls at once; a call waits for a slot.
 //   - the IDLE stack: at most Size kernels kept for reuse, the most recently used on top.
 //   - the QUEUES: one per handle while a job of it runs or waits; the job runs on its caller's
 //     goroutine when its turn comes (the turn is handed on; no goroutine of the pool's own).
@@ -38,10 +36,8 @@ var (
 	ErrClosed = errors.New("pool: closed")
 	// ErrNoState: a view of a set that has no `log` pointer (not an instance).
 	ErrNoState = errors.New("pool: the set has no log")
-	// ErrDone: a Call, Writer or Asker used after the function it was given to returned.
+	// ErrDone: a Call or Writer used after the function it was given to returned.
 	ErrDone = errors.New("pool: the call is over")
-	// ErrNested: Asker.View while a nested view of the same request runs (depth is 1).
-	ErrNested = errors.New("pool: a nested call borrows no further kernel")
 	// ErrStopped: a call for an instance the host has STOPPED (Config.Stopped): nothing is run on it.
 	ErrStopped = errors.New("pool: the instance is stopped")
 	// ErrNotAppended: a COMMIT failed with nothing of it in the log (K2 ERR_NOT_APPENDED), again on
@@ -70,15 +66,10 @@ type Config struct {
 	// Wallet answers the kernel's `wallet` request (H4's keys.Answer). Nil: "this host answers no
 	// wallet".
 	Wallet func(ctx context.Context, handle string, frame []byte) []byte
-	// Chain answers the kernel's `chain` request (K5), on the requesting kernel's goroutine while
-	// it waits. ctx is the ctx of the View or Job that kernel runs in; from names the requesting
-	// instance and is the only way to borrow a kernel while answering (from.View: never waits).
-	// Nil: "this host answers no chain". A kernel borrowed by from.View has no chain peer.
-	Chain func(ctx context.Context, from *Asker, v []byte) ([]byte, error)
-	// Facts answers the kernel's `facts` request (the facts of the instance the host wires to the
-	// requesting one), as Chain: on the requesting kernel's goroutine, from the only way to borrow
-	// a kernel while answering. Nil: "this host answers no facts".
-	Facts func(ctx context.Context, from *Asker, v []byte) ([]byte, error)
+	// Chain: the host's chain service — the kernel's `chain` request, and the chain's part of a
+	// commit that names a transaction (skein_store.chain_tx). Nil: "this host answers no chain", and
+	// a batch naming a transaction is not written.
+	Chain Chain
 	// Notices: THE ONE PATH of every notice. Called after every frame that raised any, on the
 	// frame's goroutine, in the order the kernel raised them, whatever the frame answered (the
 	// kernel raises an emit only after its save, and an `answered` names an entry already in the
@@ -95,13 +86,24 @@ type Config struct {
 	Stopped func(handle string) bool
 }
 
+// Chain: the chain service as the pool reaches it (the chain slice).
+type Chain interface {
+	// Answer: the kernel's `chain` request, on the requesting kernel's goroutine while it waits:
+	// dag-cbor {op: "validate", beef} in, {pass: {txid}} | {reject: {status, code, reason}} out, or an
+	// error whose text the kernel carries. It must not call the pool.
+	Answer(ctx context.Context, v []byte) ([]byte, error)
+	// Join: the chain's part of the write that commits the transaction whose BEEF is beef, made from
+	// the chain as it stands now, and what to call once that write is synced (saved). An error
+	// wrapping store.ErrRefused: the chain refuses it (the kernel's commit answers -3).
+	Join(ctx context.Context, beef []byte) (part store.ChainPart, saved func(), err error)
+}
+
 // Stats: the pool's counters now.
 type Stats struct {
 	Live      int // kernels made and not discarded
 	Idle      int // on the idle stack
 	Made      int // kernels made
 	Discarded int // kernels discarded
-	Nested    int // nested borrows (Asker.View)
 	Queues    int // handles with a job running or waiting
 }
 
@@ -118,7 +120,7 @@ type Pool struct {
 
 	running sync.WaitGroup
 
-	live, made, discarded, nested atomic.Int64
+	live, made, discarded atomic.Int64
 }
 
 // New: a pool over c.Engine and c.Store. Nothing is made until a call needs it.
@@ -161,7 +163,7 @@ func (p *Pool) Stats() Stats {
 	p.mu.Lock()
 	idle, queues := len(p.idle), len(p.queues)
 	p.mu.Unlock()
-	return Stats{Live: int(p.live.Load()), Idle: idle, Made: int(p.made.Load()), Discarded: int(p.discarded.Load()), Nested: int(p.nested.Load()), Queues: queues}
+	return Stats{Live: int(p.live.Load()), Idle: idle, Made: int(p.made.Load()), Discarded: int(p.discarded.Load()), Queues: queues}
 }
 
 // enter: a top-level call starts (counted for Close).
@@ -246,7 +248,7 @@ func (p *Pool) View(ctx context.Context, handle string, fn func(c *Call) error) 
 		return err
 	}
 	defer p.freeSlot()
-	return p.with(ctx, handle, false, false, p.openView(handle), func(c *call) error { return fn(&Call{c}) })
+	return p.with(ctx, handle, false, p.openView(handle), func(c *call) error { return fn(&Call{c}) })
 }
 
 // Job runs fn on handle's commit queue — after every job of handle queued before it, one at a
@@ -262,7 +264,7 @@ func (p *Pool) Job(ctx context.Context, handle string, fn func(w *Writer) error)
 
 // Boot: skein_boot into handle's set (it must be empty), on handle's queue. src holds the files as
 // git blob objects; args the dag-cbor arguments (A6). The answer's dag-cbor ({entry, genesis, tree,
-// apps, own_chain} | {need}); a rule's refusal is a *kernel.Refusal. A booted instance has had its
+// apps} | {need}); a rule's refusal is a *kernel.Refusal. A booted instance has had its
 // start: no Recover for it in this process.
 func (p *Pool) Boot(ctx context.Context, handle string, src store.Store, args []byte) ([]byte, error) {
 	var out []byte
@@ -302,7 +304,7 @@ func (p *Pool) Rebuild(ctx context.Context, handle string) error {
 }
 
 // Recover: skein_start for handle on its queue — once per instance per process, before anything
-// else is served (the host's start calls it for the node and every instance). Resting threads whose
+// else is served (the host's start calls it for every instance). Resting threads whose
 // first step never ended are resumed and leftover entries processed; their notices go to the sink.
 func (p *Pool) Recover(ctx context.Context, handle string) error {
 	return p.job(ctx, handle, handle, p.openWriter(handle), func(c *call) error {
@@ -331,7 +333,7 @@ func (p *Pool) job(ctx context.Context, key, handle string, open, body func(*cal
 		return err
 	}
 	defer p.freeSlot()
-	return p.with(ctx, handle, false, true, open, body)
+	return p.with(ctx, handle, true, open, body)
 }
 
 func (p *Pool) openView(handle string) func(*call) error {
@@ -356,24 +358,22 @@ func (p *Pool) openWriter(handle string) func(*call) error {
 		if err != nil {
 			return err
 		}
-		return c.k.Open(w, c.peers())
+		c.join = &joined{Store: w, c: c}
+		return c.k.Open(c.join, c.peers())
 	}
 }
 
 // with: borrow, open, body, close, give back. A panic in body discards the kernel (it may be
 // mid-call) and is raised again after everything is released.
-func (p *Pool) with(ctx context.Context, handle string, nested, writer bool, open, body func(*call) error) (err error) {
-	if !nested && p.cfg.Stopped != nil && p.cfg.Stopped(handle) {
+func (p *Pool) with(ctx context.Context, handle string, writer bool, open, body func(*call) error) (err error) {
+	if p.cfg.Stopped != nil && p.cfg.Stopped(handle) {
 		return ErrStopped
 	}
 	k, err := p.borrow()
 	if err != nil {
 		return err
 	}
-	c := &call{p: p, ctx: ctx, handle: handle, k: k, nested: nested, writer: writer}
-	if !nested && (p.cfg.Chain != nil || p.cfg.Facts != nil) {
-		c.asker = &Asker{c: c}
-	}
+	c := &call{p: p, ctx: ctx, handle: handle, k: k, writer: writer}
 	broken := true
 	defer func() {
 		c.done = true

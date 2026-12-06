@@ -9,7 +9,8 @@ import (
 // The skein_call ops as methods: one line each. A new op is one more line here (or none: Op takes
 // any op).
 
-// Check: CHECK of an arrival (`check`): {refused} | {ready} | {read} | {handoff} (K5).
+// Check: CHECK of an arrival (`check`): {refused} | {ready} | {read}. An arrival is a request
+// {request, time, base?} or a ping {name: <route>, event: {source, fact}, time}.
 func (k *Kernel) Check(arrival any) (Reply, error) { return k.Op("check", arrival) }
 
 // Commit: COMMIT of the READY a check made, handed back as the kernel encoded it.
@@ -25,10 +26,6 @@ func (k *Kernel) Head(name string) (Reply, error) { return k.Op("head", name) }
 func (k *Kernel) Genesis() (Reply, error)         { return k.Op("genesis", nil) }
 func (k *Kernel) Routes() (Reply, error)          { return k.Op("routes", nil) }
 
-// Events: WP-K4's `events` {name | prefix, after?, limit?, latest?}.
+// Events: `events` {name | prefix, after?, limit?, latest?, source?}; with source, the rows of that
+// source's facts (the one read).
 func (k *Kernel) Events(q any) (Reply, error) { return k.Op("events", q) }
-
-// Delivered: WP-K4's `delivered` — the last service event place logged under name, or null.
-func (k *Kernel) Delivered(name string) (Reply, error) {
-	return k.Op("delivered", map[string]any{"name": name})
-}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"sync"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/spv"
@@ -24,6 +25,9 @@ type Refusal struct {
 }
 
 func (r *Refusal) Error() string { return fmt.Sprintf("chain: %d %s: %s", r.Status, r.Code, r.Reason) }
+
+// Is: a refusal is the store's ErrRefused (Join: the kernel's commit answers -3).
+func (r *Refusal) Is(err error) bool { return err == store.ErrRefused }
 
 func refuse(status int, code, f string, a ...any) *Refusal {
 	return &Refusal{Status: status, Code: code, Reason: fmt.Sprintf(f, a...)}
@@ -229,6 +233,9 @@ func (s *Service) verify(ctx context.Context, t *txn, b *transaction.Beef, c *ch
 	}
 	ct := spv.WithActivationHeights(tracker{t: t, n: s.net}, s.net.heights())
 	for i, id := range c.ids {
+		if s.seen.has(id) {
+			continue // its script work passed already; its state is checked by check, as every time
+		}
 		tx := b.FindAtomicTransactionByHash(&id)
 		if tx == nil {
 			tx = c.fresh[i]
@@ -236,6 +243,7 @@ func (s *Service) verify(ctx context.Context, t *txn, b *transaction.Beef, c *ch
 		if r, err := hydrate(tx, map[*transaction.Transaction]bool{}); r != nil || err != nil {
 			return r, err
 		}
+		s.verifies.Add(1)
 		ok, err := spv.Verify(ctx, tx, ct, nil)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -243,8 +251,52 @@ func (s *Service) verify(ctx context.Context, t *txn, b *transaction.Beef, c *ch
 		if err != nil || !ok {
 			return refuse(400, "ERR_BEEF", "%s does not verify: %v", id, err), nil
 		}
+		s.seen.add(id)
 	}
 	return nil, nil
+}
+
+// SeenMax: how many txids the cache of validated transactions holds (the oldest dropped first).
+const SeenMax = 1 << 16
+
+// seenTxids: the txids whose script and proof-structure work (spv.Verify) passed here lately, in
+// memory, bounded by SeenMax (design-agreed-2026-12-05 section 2b: "the chain could keep a cache of
+// txids it has recently validated"; a check runs again as an ordinary thing). Keyed by the txid alone:
+// a txid fixes the transaction's inputs, unlocking scripts and outputs, and the outputs it spends are
+// fixed by their own txids, so its scripts verify the same every time. Only that work is skipped on a
+// hit: every state check (held and not rejected, unspent or this one's, each BUMP's root on our best
+// chain) runs every time.
+type seenTxids struct {
+	mu   sync.Mutex
+	set  map[chainhash.Hash]struct{}
+	ring []chainhash.Hash
+	next int
+}
+
+func (c *seenTxids) has(id chainhash.Hash) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.set[id]
+	return ok
+}
+
+func (c *seenTxids) add(id chainhash.Hash) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.set == nil {
+		c.set = map[chainhash.Hash]struct{}{}
+	}
+	if _, ok := c.set[id]; ok {
+		return
+	}
+	if len(c.ring) < SeenMax {
+		c.ring = append(c.ring, id)
+	} else {
+		delete(c.set, c.ring[c.next])
+		c.ring[c.next] = id
+		c.next = (c.next + 1) % SeenMax
+	}
+	c.set[id] = struct{}{}
 }
 
 // Validate: the CHECK (design-agreed-2026-12-05 section 2.1): the BEEF verified against the chain as
@@ -346,31 +398,6 @@ func (s *Service) Part(ctx context.Context, beef []byte) (*Prepared, *Refusal, e
 // the broadcaster (design section 2.3: what was never saved is never broadcast).
 func (s *Service) Saved(p *Prepared) {
 	s.after(p.Fired, p.Broadcast)
-}
-
-// Commit: the join in one call, for a set writer with an open batch (G3 calls Part, Chain, Commit and
-// Saved itself): the part added, the batch committed, and on success Saved. A refusal by the chain
-// comes back as the store's ErrRefused (the batch is not written).
-func (s *Service) Commit(ctx context.Context, w store.Store, beef []byte) (*Prepared, *Refusal, error) {
-	p, r, err := s.Part(ctx, beef)
-	if r != nil || err != nil {
-		w.Rollback()
-		return nil, r, err
-	}
-	ch, ok := w.(store.Chainer)
-	if !ok {
-		w.Rollback()
-		return nil, nil, fmt.Errorf("chain: the writer carries no chain part")
-	}
-	if err := ch.Chain(p.Part); err != nil {
-		w.Rollback()
-		return nil, nil, err
-	}
-	if err := w.Commit(); err != nil {
-		return nil, nil, err
-	}
-	s.Saved(p)
-	return p, nil, nil
 }
 
 // sortedIDs: the ids marked true, in byte order.

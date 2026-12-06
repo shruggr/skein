@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -36,8 +37,10 @@ type Service struct {
 	c   Config
 	log *slog.Logger
 
-	mu sync.Mutex // the service's own writes (headers, proofs, rejections), one at a time
+	mu   sync.Mutex // the service's own writes (headers, proofs, rejections), one at a time
+	seen seenTxids  // the txids validated lately (validate.go)
 
+	verifies atomic.Int64 // spv.Verify calls (tests)
 }
 
 // New: a chain service over the store.
