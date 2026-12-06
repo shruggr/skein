@@ -28,11 +28,6 @@
 //
 // `zig build auth --release` → zig-out/auth/skein-auth.wasm: WP-Z1, skein's first library module
 // (BRC-103/104; src/auth_module.zig), a wasm a host loads beside the kernel (gohost/authwasm).
-//
-// `zig build web-poison --release` → zig-out/web-poison/skein-kernel.wasm: a
-// test build whose program-memory mirror is overwritten on every host call
-// (engine_v8.zig, `mirror_poison`), for kernel-zig/web/kernel.test.js. It is
-// never shipped (not in `zig build web`, the package or the Go copy).
 const std = @import("std");
 
 /// The wasmtime C API release the kernel is built against (scripts/wasmtime-c-api.sh fetches it).
@@ -43,12 +38,9 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
 
     const web_target = if (target.result.cpu.arch.isWasm()) target else b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
-    const web = webKernel(b, web_target, optimize, false, "web");
+    const web = webKernel(b, web_target, optimize, "web");
     sdkImports(b, web.artifact.root_module, web_target, optimize);
     b.step("web", "the browser build: zig-out/web/skein-kernel.wasm").dependOn(&web.step);
-    const web_poison = webKernel(b, web_target, optimize, true, "web-poison");
-    sdkImports(b, web_poison.artifact.root_module, web_target, optimize);
-    b.step("web-poison", "the browser build for tests, its program-memory mirror overwritten on every host call: zig-out/web-poison/skein-kernel.wasm").dependOn(&web_poison.step);
     const auth = authModule(b, web_target, optimize);
     sdkImports(b, auth.artifact.root_module, web_target, optimize);
     b.step("auth", "the BRC-103/104 library module (WP-Z1): zig-out/auth/skein-auth.wasm").dependOn(&auth.step);
@@ -95,8 +87,8 @@ pub fn build(b: *std.Build) void {
     b.step("test", "run the unit tests").dependOn(&trun.step);
 }
 
-/// `poison`: the test build (engine_v8.zig `mirror_poison`), installed under zig-out/<dir>.
-fn webKernel(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, poison: bool, dir: []const u8) *std.Build.Step.InstallArtifact {
+/// The wasm kernel, installed under zig-out/<dir>.
+fn webKernel(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, dir: []const u8) *std.Build.Step.InstallArtifact {
     const mod = b.createModule(.{
         .root_source_file = b.path("src/web.zig"),
         .target = target,
@@ -105,9 +97,6 @@ fn webKernel(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         // No DWARF in what the page downloads (4.2 → 2.7 MB); panics still report their message.
         .strip = true,
     });
-    const opts = b.addOptions();
-    opts.addOption(bool, "mirror_poison", poison);
-    mod.addOptions("build_options", opts);
     // LLVM and LLD in every mode: Zig's own x86_64 backend and linker (its Debug default there)
     // leave every symbol of the static libwasmtime.a undefined.
     const exe = b.addExecutable(.{ .name = "skein-kernel", .root_module = mod, .use_llvm = true, .use_lld = true });

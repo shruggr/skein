@@ -31,15 +31,13 @@
 //   skein_state() → n                               dag-cbor {log, cursor}
 //   skein_call(frame, n) → n                        an op: {op, v} → {ok} | {error, rejected?} — tip get put has
 //                                                   putblock append head genesis routes check commit call
-//                                                   idle state rebuild (kernel-zig/README.md, "The host surface")
+//                                                   state rebuild (kernel-zig/README.md, "The host surface")
 //   skein_boot(src, dst, args, n) → n | < 0         WP-K6b: an instance made from a tree of files (A6): the
 //                                                   files' git blobs in store `src`, the new instance's store
 //                                                   `dst` (no `log` pointer); args dag-cbor {image, apps,
 //                                                   identity, handle, domain, network?, time} → {entry,
 //                                                   genesis, tree, apps} | {need: [<entry>]};
 //                                                   nothing open before or after (session.zig boot)
-//   skein_replay(src, dst) → n                      `skein-kernel replay`: the source store's log into dst, no
-//                                                   wallet; the same JSON report
 //   skein_host_call(instance, index, nargs, memlen) → 0 | 1   a program's import (engine_v8.zig)
 //
 // Imports: `skein_engine` (engine_v8.zig), `skein_store` (web_store.zig; the chain slice: `source(name)`
@@ -57,7 +55,6 @@ const scheduler = @import("scheduler.zig");
 const storem = @import("store.zig");
 const engine_v8 = @import("engine_v8.zig");
 const dispatchm = @import("dispatch.zig");
-const copylog = @import("copylog.zig");
 const WebStore = @import("web_store.zig").WebStore;
 const indexm = @import("index.zig");
 const session = @import("session.zig");
@@ -485,7 +482,6 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         try m.put("fuel", cbor.int(res.fuel));
         return reply(a, m.value(), null, null);
     }
-    if (eq(u8, op, "idle")) return reply(a, .null, null, null); // nothing runs between calls
     if (eq(u8, op, "state")) {
         var m = cbor.MapBuilder.init(a);
         try m.put("log", cbor.optCid(try s.logTip(a)) orelse .null);
@@ -547,41 +543,3 @@ fn bootFailed(a: std.mem.Allocator, err: anyerror) i32 {
     return fail(std.fmt.allocPrint(a, "boot: {s}", .{@errorName(err)}) catch "boot: failed");
 }
 
-// ------------------------------------------------------------------ replay
-
-const Capture = struct {
-    lines: std.array_list.Managed([]u8),
-
-    fn say(ctx: *anyopaque, line: []const u8) void {
-        const c: *Capture = @ptrCast(@alignCast(ctx));
-        c.lines.append(gpa.dupe(u8, line) catch return) catch return;
-    }
-};
-
-/// `skein-kernel replay`, in the browser: the shim has put the source's raw
-/// blocks (the modules) into `dst` first, as replay.zig does.
-export fn skein_replay(src_id: u32, dst_id: u32) i32 {
-    return replayInto(src_id, dst_id) catch |err| fail(@errorName(err));
-}
-
-fn replayInto(src_id: u32, dst_id: u32) !i32 {
-    const src = try WebStore.open(gpa, src_id, true);
-    defer src.close();
-    const dst = try WebStore.open(gpa, dst_id, false);
-    defer dst.close();
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    const r = try getRunner();
-    var cap = Capture{ .lines = .init(gpa) };
-    const run = try scheduler.Runtime.init(gpa, dst.store(), r, .{ .ctx = &cap, .say = Capture.say });
-    defer run.deinit();
-    run.witness = try scheduler.Witness.from(gpa, src.store());
-    defer run.witness.?.deinit();
-    try run.start();
-    try copylog.copyLog(a, src.store(), dst.store(), .{ .ctx = run, .f = copylog.kickEach });
-    run.stop();
-    if (run.failed) |err| return err; // WP-K2: a write of the replay failed
-    return setResult(try copylog.report(a, cap.lines.items, try dst.store().logTip(a), dst.ix.stats()));
-}
