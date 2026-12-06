@@ -364,10 +364,8 @@ fn run(c: *Ctx, in: Input) Err!Plan {
     const owned = for (roles) |r| {
         if (std.mem.eql(u8, r.role, grants.ROOT)) break r.keys.len > 0;
     } else false;
-    const has_claim = for (image_rows) |r| {
-        if (isClaimRow(r)) break true;
-    } else false;
-    if (!owned and !has_claim) return c.no("an image with no root at birth needs a claim row in etc/routes.json: {{\"kind\": \"request\", \"path\": \"/kernel/claim\", \"role\": \"user\", \"handler\": \"kernel.claim\"}}", .{});
+    // Root at birth: the image's claim row is dropped (no one may claim an owned instance). An
+    // image with neither root nor a claim row is booted as it is (design-agreed 2026-12-05, section 7).
     if (owned) {
         var kept = std.array_list.Managed(Value).init(a);
         for (image_rows) |r| if (!isClaimRow(r)) try kept.append(r);

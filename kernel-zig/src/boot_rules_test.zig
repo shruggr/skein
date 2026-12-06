@@ -529,7 +529,6 @@ test "boot: the image's refusals (R8-R30)" {
         .{ .path = "etc/routes.json", .bytes = "{}", .want = "etc/routes.json: not a list" },
         .{ .path = "etc/routes.json", .bytes = "[{\"kind\": \"request\", \"path\": \"/x\", \"handler\": \"a.f\"}]", .want = "etc/routes.json[0]: role: every request and read row names its role" },
         .{ .path = "etc/routes.json", .bytes = "[{\"kind\": \"request\", \"path\": \"/kernel/claim\", \"role\": \"user\", \"handler\": \"kernel.claim\"}, {\"kind\": \"request\", \"path\": \"/kernel/claim\", \"role\": \"user\", \"handler\": \"kernel.claim\"}]", .want = "etc/routes.json[1]: path /kernel/claim twice" },
-        .{ .path = "etc/routes.json", .bytes = "[{\"kind\": \"request\", \"path\": \"/kernel/head\", \"role\": \"root\", \"handler\": \"kernel.head\"}]", .want = "an image with no root at birth needs a claim row" },
         .{ .path = "etc/routes.json", .bytes = "[1,", .want = "etc/routes.json: not JSON" },
         .{ .path = "etc/config.json", .bytes = "[]", .want = "etc/config.json: not a map" },
         .{ .path = "etc/config.json", .bytes = "{\"feeds\": null}", .want = "etc/config.json: `feeds` gone" },
@@ -707,6 +706,15 @@ test "boot: grants at birth and the claim row; the instance's facts (R18-R22, R7
     try testing.expectEqual(@as(u8, 0x02), root[0].bytes[0]);
     try testing.expect(p.genesis.get("grants").?.get("x.y") == null);
     try testing.expectEqual(@as(usize, 4), p.genesis.get("routes").?.array.len); // the claim row dropped
+    // No root at birth and no claim row: booted as it is — its rows exactly, no root.
+    var nc = try image(a, &mem, null);
+    try nc.set("etc/routes.json", "[{\"kind\": \"request\", \"path\": \"/kernel/head\", \"role\": \"root\", \"handler\": \"kernel.head\"}]");
+    const q = try ok(try boot(a, &mem, nc.items(), &.{}, null));
+    const nrows = q.genesis.get("routes").?.array;
+    try testing.expectEqual(@as(usize, 1), nrows.len);
+    try testing.expectEqualStrings("kernel.head", Value.str(nrows[0].get("handler")).?);
+    const ng = q.genesis.get("grants");
+    try testing.expect(ng == null or ng.? == .null or ng.?.get("root") == null);
     try testing.expectEqualStrings("test", Value.str(p.genesis.get("defaults").?.get("walletNetwork")).?); // the argument wins
     try testing.expectEqualStrings("5", Value.str(p.genesis.get("defaults").?.get("fuelPerStep")).?);
     const plain = try image(a, &mem, null);
