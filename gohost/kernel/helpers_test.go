@@ -63,7 +63,7 @@ func eachEngine(t *testing.T, f func(t *testing.T, e *Engine)) {
 	}
 }
 
-// storeEngines: the real store, in memory and on Pebble (a temp dir); node handle "chain".
+// eachStore: the real store, in memory and on Pebble (a temp dir).
 func eachStore(t *testing.T, f func(t *testing.T, s store.Engine)) {
 	t.Run("mem", func(t *testing.T) { f(t, mem.New()) })
 	t.Run("pebble", func(t *testing.T) {

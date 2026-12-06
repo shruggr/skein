@@ -261,8 +261,8 @@ func (s *Service) tailSync(n *node, x served, p peer.ID) int {
 }
 
 // fetchAndHandIn: txid's BEEF from peer p, handed in at our `/<app>/sync`. A refusal is logged and the
-// sync goes on (the design's backstop: "cannot judge yet" is the instance's answer, not a host state);
-// 409 ERR_KNOWN (held, watched, nothing new) counts as had. → whether it was taken.
+// sync goes on (the design's backstop: "cannot judge yet" is the instance's answer, not a host state).
+// → whether it was taken.
 func (s *Service) fetchAndHandIn(n *node, x served, p peer.ID, txid string) bool {
 	beef, err := s.fetch(n, p, x.name, txid)
 	if err != nil {
@@ -274,13 +274,8 @@ func (s *Service) fetchAndHandIn(n *node, x served, p peer.ID, txid string) bool
 	if s.onSynced != nil {
 		s.onSynced(x.handle, txid, st, body)
 	}
-	switch st {
-	case http.StatusOK:
+	if st == http.StatusOK {
 		return true
-	case http.StatusConflict:
-		if bytes.Contains(body, []byte("ERR_KNOWN")) {
-			return false
-		}
 	}
 	s.log.Info("p2p: a transaction from a peer not taken by the instance", "handle", x.handle, "topic", x.name, "txid", txid, "status", st, "answer", string(body))
 	return false

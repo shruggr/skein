@@ -77,7 +77,7 @@ func wantRefused(t *testing.T, name string, a []byte) {
 func TestMasterDerivation(t *testing.T) {
 	m := key(t, "11")
 	k := Master(m, 0)
-	for _, h := range []string{"ov", "node"} {
+	for _, h := range []string{"ov", "tm"} {
 		want, err := wallet.NewKeyDeriver(m).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein instance"}, h, wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
 		if err != nil {
 			t.Fatal(err)
@@ -86,7 +86,7 @@ func TestMasterDerivation(t *testing.T) {
 			t.Fatalf("%s: identity %x, want %x", h, got, want.PubKey().Compressed())
 		}
 	}
-	if bytes.Equal(identity(t, k, "ov"), identity(t, k, "node")) {
+	if bytes.Equal(identity(t, k, "ov"), identity(t, k, "tm")) {
 		t.Fatal("two handles, one key")
 	}
 }
@@ -94,7 +94,7 @@ func TestMasterDerivation(t *testing.T) {
 func TestOneKey(t *testing.T) {
 	one := key(t, "22")
 	k := OneKey(one)
-	for _, h := range []string{"ov", "node"} {
+	for _, h := range []string{"ov", "tm"} {
 		if got := identity(t, k, h); !bytes.Equal(got, one.PubKey().Compressed()) {
 			t.Fatalf("%s: identity %x, want the one key", h, got)
 		}
@@ -317,8 +317,8 @@ func TestReadKeyFile(t *testing.T) {
 
 // N2: an instance's peer key is the key its own wallet answers for getPublicKey([2, "skein
 // instance"], "libp2p:<handle>", self) — what skein-amm's amm-p2p computes its peer ID from — and
-// differs per instance. The status key is the master's
-// child [2, "skein provider"] "status", self.
+// differs per instance. A host service's key (ProviderKey) is the master's child [2, "skein provider"]
+// <the service's name>, self.
 func TestPeerAndProviderKeys(t *testing.T) {
 	master, _ := ec.NewPrivateKey()
 	k := Master(master, 0)
@@ -344,13 +344,13 @@ func TestPeerAndProviderKeys(t *testing.T) {
 	if bytes.Equal(a.Serialize(), b.Serialize()) {
 		t.Fatal("two instances, one peer key")
 	}
-	st, err := ProviderKey(master, "status")
+	st, err := ProviderKey(master, "certifier")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, _ := wallet.NewKeyDeriver(master).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein provider"}, "status", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
+	want, _ := wallet.NewKeyDeriver(master).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein provider"}, "certifier", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
 	if !bytes.Equal(st.Serialize(), want.Serialize()) {
-		t.Fatal("the status key")
+		t.Fatal("the service key")
 	}
 }
 

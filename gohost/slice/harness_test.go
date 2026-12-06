@@ -1,30 +1,22 @@
 // Package slice is the end-to-end proof of the host (step1-plan.md section C, wp/E1-plan.md; since
 // plan-chain-slice-go.md G5 on the host's chain service): the whole host as host.Start makes it (the
 // binary's own wiring), the real kernel, the apps (the chain slice's fixture app txstatus; messagebox
-// and onboard; the overlay, OpNS, AMM and 1Color skipped or not built until step 5 ports them:
-// apptest.NotPorted), every request over real HTTP. Every transaction, BEEF, merkle path and header is
-// made in the test with go-sdk, and every answer is checked against what the test itself built. Test
-// code only.
-//
-// Flags (read by the tests not built until step 5): SKEIN_E1_FULL=1 runs section C's counts (1,000
-// instances, 100 repetitions, the random kill rounds); SKEIN_E1_SEED replays the random delays of a
-// run.
+// and onboard; the overlay's tests skipped until step 5 ports it: apptest.NotPorted), every request
+// over real HTTP. Every transaction, BEEF, merkle path and header is made in the test with go-sdk, and
+// every answer is checked against what the test itself built. Test code only.
 package slice
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -45,38 +37,6 @@ import (
 var root = filepath.Join("..", "..")
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
-
-// full: section C's counts (SKEIN_E1_FULL=1).
-func full() bool { return os.Getenv("SKEIN_E1_FULL") == "1" }
-
-// pick: the ordinary count, or the full one.
-func pick(ordinary, fullCount int) int {
-	if full() {
-		return fullCount
-	}
-	return ordinary
-}
-
-// seeded: a random source whose seed is logged (SKEIN_E1_SEED replays it).
-func seeded(t testing.TB) *rand.Rand {
-	seed := time.Now().UnixNano()
-	if s := os.Getenv("SKEIN_E1_SEED"); s != "" {
-		seed, _ = strconv.ParseInt(s, 10, 64)
-	}
-	t.Logf("seed %d (SKEIN_E1_SEED replays it)", seed)
-	return rand.New(rand.NewSource(seed))
-}
-
-// awaitsOverlay: sets a test aside until the owner answers how OpNS history is imported (agent-env
-// plans/opns-overlay/plan-opns-on-facts.md, Q3: whether the importer stays, as a hand-run sender over
-// HTTP, or goes). skein-opns is rebuilt on the overlay on facts (TestOpns runs again); the two importer
-// tests (TestImportOpns, TestImportStops) run gohost/importer in process, which waits on that answer.
-//
-// The tests come back, rewritten or removed, with the owner's answer.
-func awaitsOverlay(t *testing.T) {
-	t.Helper()
-	t.Skip("set aside until the owner answers about the OpNS history import (plan-opns-on-facts.md Q3)")
-}
 
 // eachBackend: f on every engine backend of this build (wazero; + wasmtime under the tag).
 func eachBackend(t *testing.T, f func(t *testing.T, b enginetest.Backend)) {
@@ -147,12 +107,6 @@ func (r *recorder) Broadcast(txid chainhash.Hash) {
 
 func (r *recorder) Changed([]string) {}
 
-func (r *recorder) all() []stamped {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]stamped(nil), r.got...)
-}
-
 func (r *recorder) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -162,14 +116,9 @@ func (r *recorder) count() int {
 // ------------------------------------------------------------------ the env
 
 type opts struct {
-	home    string                  // "" → a new one (disk or temp dir)
-	disk    bool                    // the home on the real disk
-	kernels int                     // the pool's Size; 0 → the host's default
-	wait    time.Duration           // AnswerWait and RequestTimeout; 0 → the host's defaults
-	cache   int64                   // the store's block cache; 0 → the host's default
-	images  string                  // where the images are written; "" → a temp dir
-	answer  time.Duration           // AnswerWait alone (over wait); 0 → as wait
-	app     func(testing.TB) string // the app the instances are made from; nil → apptest.Overlay
+	disk   bool                    // the home on the real disk
+	answer time.Duration           // AnswerWait; 0 → the host's default
+	app    func(testing.TB) string // the app the instances are made from; nil → apptest.Overlay
 }
 
 // env: a whole host started by host.Start, its chain builder and tracker, an HTTP client.
@@ -206,23 +155,15 @@ func prepare(t testing.TB, b enginetest.Backend, o opts) *env {
 		app = apptest.Overlay
 	}
 	ovApp := app(t)
-	imgs := o.images
-	if imgs == "" {
-		imgs = t.TempDir()
-	}
-	home := o.home
-	if home == "" {
-		if o.disk {
-			home = filepath.Join(diskDir(t), "home")
-		} else {
-			home = filepath.Join(t.TempDir(), "home")
-		}
+	home := filepath.Join(t.TempDir(), "home")
+	if o.disk {
+		home = filepath.Join(diskDir(t), "home")
 	}
 	e := &env{t: t, b: b, rec: &recorder{}, c: chaintest.New(t), tr: newTracker(), demo: o.app == nil, root: apptest.Root(t),
 		client:  &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 256}},
-		ovImage: image(t, filepath.Join(imgs, "ov"), ovApp)}
+		ovImage: image(t, filepath.Join(t.TempDir(), "ov"), ovApp)}
 	e.cfg = host.Config{Home: home, Listen: "127.0.0.1:0",
-		Runtime: b.New, Broadcaster: e.rec, Log: quiet, Kernels: o.kernels, AnswerWait: answerOf(o), RequestTimeout: o.wait, Cache: o.cache}
+		Runtime: b.New, Broadcaster: e.rec, Log: quiet, AnswerWait: o.answer}
 	t.Cleanup(e.stop)
 	return e
 }
@@ -311,15 +252,6 @@ func (e *env) identity(h string) []byte {
 	return r.PublicKey.Compressed()
 }
 
-// names: ov0 … ov<n-1>.
-func names(n int) []string {
-	out := make([]string, n)
-	for i := range out {
-		out[i] = "ov" + strconv.Itoa(i)
-	}
-	return out
-}
-
 // ------------------------------------------------------------------ HTTP
 
 // reply: one HTTP answer, with when it was sent and received.
@@ -377,17 +309,6 @@ func (e *env) submit(h string, beef []byte) reply {
 	return e.post("/@"+h+"/overlay/submit", beef)
 }
 
-// lookupJSON: POST /@h/overlay/lookup with {service: ls_demo, query}.
-func (e *env) lookupJSON(h string, query any) reply {
-	e.t.Helper()
-	b, _ := json.Marshal(map[string]any{"service": "ls_demo", "query": query})
-	r, err := e.do(context.Background(), "POST", "/@"+h+"/overlay/lookup", "application/json", b)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	return r
-}
-
 // ------------------------------------------------------------------ holding a turn
 
 // held: a commit turn held by a pool Job that runs until release is called (a commit as long as
@@ -432,11 +353,4 @@ func eventually(t testing.TB, d time.Duration, what string, f func() bool) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-}
-
-func answerOf(o opts) time.Duration {
-	if o.answer != 0 {
-		return o.answer
-	}
-	return o.wait
 }

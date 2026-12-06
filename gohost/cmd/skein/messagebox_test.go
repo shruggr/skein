@@ -1,7 +1,7 @@
 package main
 
 // The messagebox app (skein-messagebox `next`, event-first; agent-env plans/accounts-next/wp/M1-plan.md,
-// MB2-plan.md) through the BUILT binary: `skein run` with no chain node (a messagebox needs none) and a
+// MB2-plan.md) through the BUILT binary: `skein run` with a
 // 200 ms answer wait, `skein create accounts <an image installing skein-onboard and the messagebox>` (the
 // default image's rows; the onboard app from SKEIN_ONBOARD_DIR's zig-out/dist/onboard with its
 // config.onboard written for the test; the messagebox's zig-out/dist/messagebox) — a key is hosted once it

@@ -28,7 +28,8 @@ import (
 // (wasm memory never shrinks, so a kernel that grew is not kept for reuse). Nothing fails at this
 // size; it only decides which kernels are reused. Seen: 41.6 MiB after one run of a 16 MiB program,
 // 73.9 MiB with one program nested in another (wp/H3-build.md), 136 MiB after one request of 2016
-// headers at the node (rack, testnet, 2026-12-04): the ordinary largest request stays reusable.
+// headers at the chain node, before G5 (rack, testnet, 2026-12-04): the ordinary largest request
+// stays reusable.
 const DefaultMaxMemory = 256 << 20
 
 var (

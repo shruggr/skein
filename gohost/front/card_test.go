@@ -15,11 +15,11 @@ import (
 // BUILD-host-3: the instance card is the front's own answer to a GET whose route is CardPath, at the
 // instance the request names by the same rules as any request (`/@<handle>`, the host-name table, the
 // first label, the default instance); missing or stopped: the 404 of any request to it, Card not asked;
-// ErrNoCard: 404 as no instance; Card's other errors: the front's failure answers. The JSON keys in the
-// released order. Not the card (Card not asked): another method, a longer or shorter route, no Card.
+// Card's errors: the front's failure answers. The JSON keys in the released order. Not the card (Card
+// not asked): another method, a longer or shorter route, no Card.
 func TestCard(t *testing.T) {
 	st := mem.New()
-	for _, h := range []string{"a", "b", "chain", "dflt", "gone"} {
+	for _, h := range []string{"a", "b", "dflt", "gone"} {
 		if err := st.PutRecords(store.KV{Key: store.InstanceKey(h), Value: dagcbor.MustEncode(map[string]any{})}); err != nil {
 			t.Fatal(err)
 		}
@@ -27,10 +27,7 @@ func TestCard(t *testing.T) {
 	var asked []string
 	card := func(_ context.Context, h string) (Card, error) {
 		asked = append(asked, h)
-		switch h {
-		case "chain":
-			return Card{}, ErrNoCard
-		case "gone":
+		if h == "gone" {
 			return Card{}, errors.New("a store failure")
 		}
 		return Card{Handle: h, Identity: "02ab", Origin: "http://" + h + ".localhost:1", Claimed: h == "b"}, nil
@@ -63,7 +60,7 @@ func TestCard(t *testing.T) {
 			t.Errorf("%s %s: Card asked for %v", c.host, c.target, asked)
 		}
 	}
-	// No card: missing, stopped (Card never asked), the node (ErrNoCard), a failure.
+	// No card: missing, stopped (Card never asked), a failure.
 	stopped := New(Options{Store: st, Log: quietLog(), Card: card, Stopped: func(h string) bool { return h == "a" }})
 	for _, c := range []struct {
 		f      *Front
@@ -74,7 +71,6 @@ func TestCard(t *testing.T) {
 	}{
 		{f, "/@nobody/.well-known/skein", 404, `"code":"ERR_NO_INSTANCE","description":"no instance nobody here"`, 0},
 		{stopped, "/@a/.well-known/skein", 404, `"code":"ERR_NO_INSTANCE","description":"no instance a here"`, 0},
-		{f, "/@chain/.well-known/skein", 404, `"code":"ERR_NO_INSTANCE","description":"no instance chain here"`, 1},
 		{f, "/@gone/.well-known/skein", 500, `"code":"ERR_HOST","description":"the instance card failed"`, 1},
 	} {
 		asked = nil

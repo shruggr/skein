@@ -93,8 +93,7 @@ type Options struct {
 	// Card (BUILD-host-3, card.go): the instance card of a running instance, for a `GET` whose route is
 	// CardPath at the instance the request names (the same rules as for any request; a missing or
 	// stopped one: its 404 first). Answered here, before the handshake, the session gate and the
-	// kernel; unsigned. ErrNoCard: answered as no instance. Nil: that path goes to the instance as
-	// any other.
+	// kernel; unsigned. Nil: that path goes to the instance as any other.
 	Card func(ctx context.Context, handle string) (Card, error)
 }
 

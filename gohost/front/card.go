@@ -2,7 +2,6 @@ package front
 
 import (
 	"context"
-	"errors"
 	"net/http"
 )
 
@@ -24,10 +23,6 @@ type Card struct {
 	Claimed bool `json:"claimed"`
 }
 
-// ErrNoCard: Options.Card's answer for a handle that is an instance here and has no card. Answered as
-// no instance (404 ERR_NO_INSTANCE).
-var ErrNoCard = errors.New("front: no instance card for this handle")
-
 // isCard: whether a request is the card's — a GET whose route (the path past `/@<handle>`, or the path
 // as sent) is CardPath exactly. Any other method goes on to the instance as before.
 func isCard(method, path string, base int) bool {
@@ -40,12 +35,9 @@ func (f *Front) card(ctx context.Context, w http.ResponseWriter, h string) {
 	ctx2, cancel := context.WithTimeout(ctx, f.o.RequestTimeout)
 	defer cancel()
 	c, err := f.o.Card(ctx2, h)
-	switch {
-	case errors.Is(err, ErrNoCard):
-		writeNoInstance(w, h)
-	case err != nil:
+	if err != nil {
 		f.failed(w, ctx, h, "the instance card", err)
-	default:
-		writeJSON(w, http.StatusOK, c)
+		return
 	}
+	writeJSON(w, http.StatusOK, c)
 }

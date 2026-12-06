@@ -1,14 +1,12 @@
 package slice
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"reflect"
 	"testing"
 	"time"
 
-	"github.com/bsv-blockchain/go-sdk/spv"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/ipfs/go-cid"
 
@@ -58,18 +56,6 @@ func (x entry) name() string {
 	return s
 }
 func (x entry) door() map[string]any { d, _ := x.m["door"].(map[string]any); return d }
-
-// tipN: the n of h's last log entry (-1: none).
-func (e *env) tipN(h string) int64 {
-	e.t.Helper()
-	n := int64(-1)
-	e.view(h, func(c *pool.Call, ok func(kernel.Reply, error) any) {
-		if tip := ok(c.Op("tip", nil)); tip != nil {
-			n = ok(c.Op("get", tip.(cid.Cid))).(map[string]any)["n"].(int64)
-		}
-	})
-	return n
-}
 
 // entriesAfter: h's log entries with n > after, oldest first; and the chain is checked: each
 // entry's prev is the one before and n rises by one.
@@ -132,8 +118,6 @@ func placeOf(x any) (pool.Place, bool) {
 	th, okt := m["thread"].(cid.Cid)
 	return pool.Place{S: s, I: i, Thread: th}, oks && oki && okt
 }
-
-func less(a, b pool.Place) bool { return a.S < b.S || a.S == b.S && a.I < b.I }
 
 func (e *env) eventsOf(h string, q map[string]any) []row {
 	e.t.Helper()
@@ -206,31 +190,6 @@ type steakTopic struct {
 
 type steak map[string]steakTopic
 
-func steakOf(t testing.TB, r reply) steak {
-	t.Helper()
-	if r.status != 200 || r.typ != "application/json" {
-		t.Fatalf("want a STEAK, got %s (%s)", r, r.typ)
-	}
-	var s steak
-	if err := json.Unmarshal(r.body, &s); err != nil {
-		t.Fatalf("the STEAK %s: %v", r.body, err)
-	}
-	return s
-}
-
-func (s steak) admits(topic string, out ...int) bool {
-	got := s[topic].OutputsToAdmit
-	if len(got) != len(out) {
-		return false
-	}
-	for i := range got {
-		if got[i] != out[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // empty: every topic's entry empty.
 func (s steak) empty() bool {
 	for _, x := range s {
@@ -239,22 +198,6 @@ func (s steak) empty() bool {
 		}
 	}
 	return len(s) > 0
-}
-
-// errorOf: the host's error body.
-type hostError struct {
-	Status      string `json:"status"`
-	Code        string `json:"code"`
-	Description string `json:"description"`
-}
-
-func errorOf(t testing.TB, r reply, status int, code string) hostError {
-	t.Helper()
-	var h hostError
-	if r.status != status || json.Unmarshal(r.body, &h) != nil || h.Status != "error" || h.Code != code {
-		t.Fatalf("want %d %s, got %s", status, code, r)
-	}
-	return h
 }
 
 // output: one output of a lookup's output-list.
@@ -274,36 +217,3 @@ func lookupOf(t testing.TB, r reply) []output {
 	}
 	return a.Outputs
 }
-
-func bytesOf(xs []int) []byte {
-	b := make([]byte, len(xs))
-	for i, x := range xs {
-		b[i] = byte(x)
-	}
-	return b
-}
-
-// verifyBEEF: the BEEF verifies with go-sdk against the test's own headers (the BUMPs' roots and
-// the subject's scripts and signatures back to proven parents); its subject is returned.
-func (e *env) verifyBEEF(b []byte) *transaction.Transaction {
-	e.t.Helper()
-	ctx := context.Background()
-	bf, err := transaction.NewBeefFromBytes(b)
-	if err != nil {
-		e.t.Fatalf("the BEEF does not parse: %v", err)
-	}
-	if ok, err := bf.Verify(ctx, e.tr, false); !ok || err != nil {
-		e.t.Fatalf("the BEEF does not verify against the test's headers: %v %v", ok, err)
-	}
-	tx, err := transaction.NewTransactionFromBEEF(b)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	if ok, err := spv.Verify(ctx, tx, e.tr, nil); !ok || err != nil {
-		e.t.Fatalf("spv.Verify of %s: %v %v", tx.TxID(), ok, err)
-	}
-	return tx
-}
-
-// sameTx: the transaction a has b's bytes.
-func sameTx(a, b *transaction.Transaction) bool { return bytes.Equal(a.Bytes(), b.Bytes()) }

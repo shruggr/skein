@@ -247,7 +247,7 @@ func TestBinaryOpNS(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "home")
 	p := runHost(t, bin, "-home", home)
 	c := exec.Command(bin, "create", "-home", home, "opns", img)
-	if out, err := c.CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"opns"`) || !strings.Contains(string(out), `"own_chain":false`) {
+	if out, err := c.CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"opns"`) {
 		t.Fatalf("create: %v %s", err, out)
 	}
 	_, port, _ := net.SplitHostPort(p.addr)

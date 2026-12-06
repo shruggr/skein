@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// startStop: host.Start of c (node-less: no node image) and its Stop; the start's error.
+// startStop: host.Start of c and its Stop; the start's error.
 func startStop(t *testing.T, c Config) (string, error) {
 	t.Helper()
 	c.Log = quiet

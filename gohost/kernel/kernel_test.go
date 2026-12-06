@@ -206,9 +206,9 @@ func TestPointerMoved(t *testing.T) {
 	})
 }
 
-// skein_boot of the committed test images, through the engine: the node image (default + ../chain):
-// first the entry it needs (nothing written), then made; opened. The A5 overlay (WP-K5: own_chain
-// false). A refusal writes nothing.
+// skein_boot through the engine of images/default installing the fixture app txstatus: first the
+// entry it needs (nothing written), then made (its answer names no `own_chain`: the node is gone);
+// opened. A refusal writes nothing.
 func TestBoot(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		eachStore(t, func(t *testing.T, se store.Engine) {

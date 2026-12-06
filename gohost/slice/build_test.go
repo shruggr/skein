@@ -7,8 +7,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/block"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
-	"github.com/ipfs/go-cid"
-	mh "github.com/multiformats/go-multihash"
 )
 
 // The go-sdk builders E1 adds on top of testsupport/chaintest (which it uses unchanged).
@@ -53,12 +51,6 @@ func (tr *tracker) CurrentHeight(context.Context) (uint32, error) {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	return tr.height, nil
-}
-
-func (tr *tracker) hashAt(height uint32) chainhash.Hash {
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
-	return tr.hashes[height]
 }
 
 // mine: the next header over a block holding tx (its merkle path set), recorded in the tracker.
@@ -121,11 +113,6 @@ func (e *env) token(f *transaction.Transaction, vout uint32) *transaction.Transa
 	return e.c.Spend(f, vout, 900, e.c.DemoLock())
 }
 
-// tokenAt: a token with another amount (a second spend of the same output: another txid).
-func (e *env) tokenAt(f *transaction.Transaction, vout uint32, amount uint64) *transaction.Transaction {
-	return e.c.Spend(f, vout, amount, e.c.DemoLock())
-}
-
 // plain: a p2pkh spend of f:vout (no token: every served topic takes nothing).
 func (e *env) plain(f *transaction.Transaction, vout uint32) *transaction.Transaction {
 	return e.c.Spend(f, vout, 900, nil)
@@ -160,22 +147,5 @@ func (e *env) alone(tx *transaction.Transaction) []byte {
 	return out
 }
 
-// txCID: the bitcoin-tx CID of a raw transaction (codec 0xb1, double sha-256).
-func txCID(raw []byte) cid.Cid {
-	h, err := mh.Sum(raw, mh.DBL_SHA2_256, -1)
-	if err != nil {
-		panic(err)
-	}
-	return cid.NewCidV1(0xb1, h)
-}
-
 // hexID: tx's id as txids are written (display hex).
 func hexID(tx *transaction.Transaction) string { return tx.TxID().String() }
-
-func idsOf(txs ...*transaction.Transaction) []string {
-	out := make([]string, len(txs))
-	for i, t := range txs {
-		out[i] = hexID(t)
-	}
-	return out
-}

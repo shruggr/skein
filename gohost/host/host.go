@@ -61,8 +61,9 @@ const NetworkName = "network"
 // ErrNetwork: a start whose Config.Network is not the home's, or names no network.
 var ErrNetwork = errors.New("host: the network")
 
-// DefaultCache: Pebble's block cache (research F §4.4, §6: Pebble's 8 MB held almost nothing of a
-// node's working set; 256 MB gave 95 % hits and a registration −30 % on disk while holding ≈15 MB).
+// DefaultCache: Pebble's block cache (research F §4.4, §6, measured on the chain node's working set
+// before G5: Pebble's 8 MB held almost nothing of it; 256 MB gave 95 % hits and a registration −30 %
+// on disk while holding ≈15 MB).
 const DefaultCache = 128 << 20
 
 // The home's own files: what makes a folder this host's home.
@@ -85,7 +86,7 @@ type Config struct {
 	Home string // SKEIN_HOME: store/, master.key, host.sock
 	// KeyFile: the shared-key host mode (the released host's one-key mode, SKEIN_KEY_FILE): every
 	// instance's key is the key in this file (64 hexadecimal digits, keys.ReadKeyFile), read and never
-	// made; the status key and every other service key derive from it as from a master. Refused when
+	// made; every service key (keys.ProviderKey) derives from it as from a master. Refused when
 	// the home holds a master key (two modes: one home is one of them). "": the master key in the home
 	// (made when absent), a key derived per instance.
 	KeyFile string

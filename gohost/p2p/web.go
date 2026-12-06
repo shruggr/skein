@@ -10,7 +10,7 @@ package p2p
 //
 // Which instances a node carries (H6): with a key per instance, those that serve a topic or lookup on it
 // (an instance that serves nothing has no node). On a shared-key host (keys.Shared) the host's ONE node,
-// made at Start, carries every running instance of the host — not the chain node, not a stopped one —
+// made at Start, carries every running instance of the host — not a stopped one —
 // from the start, and as instances are made, stopped and started: it is read from the host's records
 // at each request, nothing is kept.
 
