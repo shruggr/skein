@@ -1,5 +1,5 @@
 // `zig build test`: the unit tests of every module, plus the fixtures the
-// TypeScript formats made (test/fixtures.json, test/fixtures.ts).
+// TypeScript formats once made (test/fixtures.json: frozen data; its generator left with the TypeScript host).
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");

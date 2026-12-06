@@ -161,7 +161,7 @@ wallet's identity key, one line of hex). The tests and the dev stack use it.
 it is not kept working here; the working Node host is the released line
 (v0.9.1). Nothing is deleted. Its tests are not in `npm test`; `npm run
 test:node-host` runs them. The kernel's TypeScript glue (`kernel-zig/web/`)
-is kept in step with the kernel for the browser.
+has left `next` too (step 0); it stays on `main` and the tags.
 
 ### Two shapes: the host loads the kernel, or runs it as a process
 
