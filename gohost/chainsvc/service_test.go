@@ -1,0 +1,598 @@
+package chain
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/ipfs/go-cid"
+
+	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/store/mem"
+	"github.com/shruggr/skein/gohost/store/pebble"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
+)
+
+// env: a chain service over a fresh store (both engines), a regtest chain made in the test, and what
+// the service fired and handed to the broadcaster.
+type env struct {
+	t   *testing.T
+	ctx context.Context
+	st  store.Engine
+	s   *Service
+	c   *chaintest.Chain
+
+	mu    sync.Mutex
+	bc    []chainhash.Hash
+	fired []string
+	tip   map[string][]byte // each instance's log tip
+}
+
+func eachEngine(t *testing.T, f func(t *testing.T, e *env)) {
+	for _, name := range []string{"mem", "pebble"} {
+		t.Run(name, func(t *testing.T) {
+			var st store.Engine
+			if name == "mem" {
+				st = mem.New("node")
+			} else {
+				p, err := pebble.Open(filepath.Join(t.TempDir(), "db"), pebble.Options{Node: "node"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				st = p
+			}
+			t.Cleanup(func() { st.Close() })
+			f(t, newEnv(t, st))
+		})
+	}
+}
+
+func newEnv(t *testing.T, st store.Engine) *env {
+	e := &env{t: t, ctx: context.Background(), st: st, c: chaintest.New(t), tip: map[string][]byte{}}
+	e.s = e.service()
+	return e
+}
+
+func (e *env) service() *Service {
+	s, err := New(Config{Store: e.st, Network: Regtest,
+		Broadcast: func(h chainhash.Hash) { e.mu.Lock(); e.bc = append(e.bc, h); e.mu.Unlock() },
+		Fired:     func(n []string) { e.mu.Lock(); e.fired = append(e.fired, n...); e.mu.Unlock() }})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return s
+}
+
+func (e *env) broadcasts() []chainhash.Hash {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]chainhash.Hash(nil), e.bc...)
+}
+
+func (e *env) headers(from uint32, raws ...[]byte) HeadersResult {
+	e.t.Helper()
+	r, err := e.s.TakeHeaders(e.ctx, from, raws)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return r
+}
+
+// funded: a funding transaction of n outputs, mined in the next block, the header taken.
+func (e *env) funded(n int) *transaction.Transaction {
+	e.t.Helper()
+	f := e.c.Fund(n)
+	e.headers(e.c.Height()+1, e.c.Mine(f))
+	return f
+}
+
+func (e *env) status(tx *transaction.Transaction) string {
+	e.t.Helper()
+	r, err := e.s.Status(e.ctx, *tx.TxID())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if r == nil {
+		return ""
+	}
+	return r.text("status")
+}
+
+func (e *env) wantStatus(tx *transaction.Transaction, want string) *Record {
+	e.t.Helper()
+	r, err := e.s.Status(e.ctx, *tx.TxID())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	got := ""
+	if r != nil {
+		got = r.text("status")
+	}
+	if got != want {
+		e.t.Fatalf("%s: status %q, want %q (%v)", tx.TxID(), got, want, r)
+	}
+	return r
+}
+
+func (e *env) wantOutput(src *transaction.Transaction, vout uint32, state string, by *transaction.Transaction) {
+	e.t.Helper()
+	r, err := e.s.Latest(OutputName(*src.TxID(), vout))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if r == nil || r.text("state") != state || r.text("spentBy") != by.TxID().String() {
+		e.t.Fatalf("output %s.%d: %v, want %s by %s", src.TxID(), vout, r, state, by.TxID())
+	}
+}
+
+// entry: an open batch of instance h moving its log to a new entry.
+func (e *env) entry(h string) store.Store {
+	e.t.Helper()
+	w, err := e.st.Writer(h)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	body := []byte(fmt.Sprintf("%s entry %d", h, len(e.tip[h])))
+	c := cid.NewCidV1(cid.Raw, append([]byte{0}, body...)).Bytes()
+	w.Begin()
+	w.Put(c, body)
+	w.SetPointer("log", c, e.tip[h])
+	return w
+}
+
+// commit: the submit's one write at instance h: its entry and what the BEEF commits to the chain.
+func (e *env) commit(h string, beef []byte) (*Prepared, *Refusal, error) {
+	w := e.entry(h)
+	tip, _, _ := w.Pointer("log")
+	p, r, err := e.s.Commit(e.ctx, w, beef)
+	if r == nil && err == nil {
+		e.tip[h] = tip
+	}
+	return p, r, err
+}
+
+func (e *env) mustCommit(h string, beef []byte) *Prepared {
+	e.t.Helper()
+	p, r, err := e.commit(h, beef)
+	if r != nil || err != nil {
+		e.t.Fatalf("commit at %s: %v %v", h, r, err)
+	}
+	return p
+}
+
+func (e *env) logTip(h string) []byte {
+	e.t.Helper()
+	v, err := e.st.View(h)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer v.Close()
+	p, _, _ := v.Pointer("log")
+	return p
+}
+
+func beefOf(t *testing.T, tx *transaction.Transaction) []byte { return chaintest.BEEF(t, tx) }
+
+// txidOnly: tx's Atomic BEEF with each of the named transactions by txid alone.
+func txidOnly(t *testing.T, tx *transaction.Transaction, held ...*transaction.Transaction) []byte {
+	t.Helper()
+	b, err := transaction.NewBeefFromTransaction(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range held {
+		b.MakeTxidOnly(h.TxID())
+	}
+	out, err := b.AtomicBytes(tx.TxID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func wantRefusal(t *testing.T, r *Refusal, err error, code string) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r == nil || r.Code != code {
+		t.Fatalf("refusal %v, want %s", r, code)
+	}
+}
+
+func sameIDs(t *testing.T, what string, got []chainhash.Hash, want ...*transaction.Transaction) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: %v, want %d", what, got, len(want))
+	}
+	for i := range got {
+		if !got[i].IsEqual(want[i].TxID()) {
+			t.Fatalf("%s[%d]: %s, want %s", what, i, got[i], want[i].TxID())
+		}
+	}
+}
+
+// The facts in the kernel's events layout: v ‖ name ‖ 0 ‖ 8-byte version → the record CID (DAG-CBOR),
+// the record {kind: event, event, app: chain, …}; every version kept, in order.
+func TestFactLayout(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		raws := [][]byte{e.c.Empty(), e.c.Empty()}
+		e.headers(0, raws...)
+		v, err := e.st.ChainView()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.Close()
+		k := append(append([]byte{'v'}, TipName...), 0)
+		rows, err := v.Keys(k, succ(k), 0, false)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("the tip's versions: %d %v", len(rows), err)
+		}
+		if want := binary.BigEndian.AppendUint64(append([]byte(nil), k...), 1); !bytes.Equal(rows[0].Key, want) {
+			t.Fatalf("the tip's key %x, want %x", rows[0].Key, want)
+		}
+		c, err := dagcbor.Decode(rows[0].Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, ok, err := v.Get(c.(cid.Cid).Bytes())
+		if err != nil || !ok {
+			t.Fatalf("the record block: %v %v", ok, err)
+		}
+		m, _ := dagcbor.Map(b)
+		if m["kind"] != "event" || m["event"] != TipName || m["app"] != App || m["height"] != int64(2) {
+			t.Fatalf("the record %v", m)
+		}
+		e.headers(0, e.c.Empty())
+		vs, err := e.s.Versions(TipName)
+		if err != nil || len(vs) != 2 || vs[0].Version != 1 || vs[1].Version != 2 {
+			t.Fatalf("versions %v %v", vs, err)
+		}
+		if h, _ := vs[1].uint("height"); h != 3 {
+			t.Fatalf("the latest tip %v", vs[1].Fields)
+		}
+	})
+}
+
+func TestHeaders(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		h1, h2, h3 := e.c.Empty(), e.c.Empty(), e.c.Empty()
+		if r := e.headers(0, h1, h2, h3); r.Added != 3 || r.Tip != 3 {
+			t.Fatalf("first run %+v", r)
+		}
+		if r := e.headers(1, h1, h2, h3); r.Known != 3 || r.Added != 0 {
+			t.Fatalf("known %+v", r)
+		}
+		if _, err := e.s.TakeHeaders(e.ctx, 9, [][]byte{e.c.Empty()}); !errors.Is(err, ErrUnconnected) {
+			t.Fatalf("a run above the tip: %v", err)
+		}
+		bad := append([]byte(nil), h1...)
+		binary.LittleEndian.PutUint32(bad[72:76], 0x03000001) // its bits: a target of 1, not met
+		if _, err := e.s.TakeHeaders(e.ctx, 1, [][]byte{bad}); !errors.Is(err, ErrHeader) {
+			t.Fatalf("a bad header: %v", err)
+		}
+		if _, err := e.s.TakeHeaders(e.ctx, 1, [][]byte{h2, h1}); !errors.Is(err, ErrHeader) {
+			t.Fatalf("a run that does not link: %v", err)
+		}
+		// A branch from 1 as heavy as ours: ignored; heavier: taken, the replaced heights counted.
+		e.c.Fork(1)
+		f2, f3 := e.c.Empty(), e.c.Empty()
+		if r := e.headers(2, f2, f3); r.Ignored != 2 || r.Tip != 3 {
+			t.Fatalf("an equal branch %+v", r)
+		}
+		f4 := e.c.Empty()
+		if r := e.headers(2, f2, f3, f4); r.Added != 3 || r.Replaced != 2 || r.Tip != 4 {
+			t.Fatalf("a heavier branch %+v", r)
+		}
+		tp, err := e.s.Tip(e.ctx)
+		if err != nil || tp.Height != 4 {
+			t.Fatalf("tip %+v %v", tp, err)
+		}
+	})
+}
+
+// A submit's one write: the instance's entry and the chain part land together; the parent's proof is
+// recorded, the spend is the output's fact, the new transaction is pending and handed to the
+// broadcaster only after the save.
+func TestCommit(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		f := e.funded(2)
+		s := e.c.Spend(f, 0, 900, nil)
+		id, r, err := e.s.Validate(e.ctx, beefOf(t, s))
+		if r != nil || err != nil || !id.IsEqual(s.TxID()) {
+			t.Fatalf("validate: %s %v %v", id, r, err)
+		}
+		if len(e.broadcasts()) != 0 {
+			t.Fatal("broadcast before any save")
+		}
+		p := e.mustCommit("a", beefOf(t, s))
+		if !bytes.Equal(e.logTip("a"), e.tip["a"]) {
+			t.Fatal("the instance's entry was not written")
+		}
+		e.wantStatus(f, "mined")
+		e.wantStatus(s, "pending")
+		e.wantOutput(f, 0, "spent", s)
+		sameIDs(t, "broadcast", e.broadcasts(), s)
+		if len(p.Fired) == 0 {
+			t.Fatal("nothing fired")
+		}
+		raw, err := e.s.Tx(e.ctx, *s.TxID())
+		if err != nil || !bytes.Equal(raw.Bytes(), s.Bytes()) || raw.Inputs[0].SourceTransaction == nil {
+			t.Fatalf("the held transaction: %v", err)
+		}
+		// The same BEEF again (another instance): already claimed by this same transaction.
+		e.mustCommit("b", beefOf(t, s))
+		e.wantStatus(s, "pending")
+		if v, _ := e.s.Versions(TxName(*s.TxID())); len(v) != 1 {
+			t.Fatalf("%d versions of the status after the same BEEF twice", len(v))
+		}
+		// Another spend of the same output: the chain's refusal, nothing written.
+		s2 := e.c.Spend(f, 0, 800, nil)
+		_, r, err = e.s.Validate(e.ctx, beefOf(t, s2))
+		wantRefusal(t, r, err, "ERR_SPENT")
+		_, r, err = e.commit("c", beefOf(t, s2))
+		wantRefusal(t, r, err, "ERR_SPENT")
+		if e.logTip("c") != nil || e.status(s2) != "" {
+			t.Fatal("a refused spend was written")
+		}
+		// A BEEF that does not verify.
+		bad := e.c.Spend(f, 1, 900, nil)
+		bad.Inputs[0].UnlockingScript = s2.Inputs[0].UnlockingScript
+		_, r, err = e.s.Validate(e.ctx, beefOf(t, bad))
+		wantRefusal(t, r, err, "ERR_BEEF")
+		_, r, err = e.commit("d", beefOf(t, bad)) // never validated: verified in full at the save
+		wantRefusal(t, r, err, "ERR_BEEF")
+		_, r, err = e.s.Validate(e.ctx, []byte("not a beef"))
+		wantRefusal(t, r, err, "ERR_BEEF")
+	})
+}
+
+// Two spends of one output, each checked before either is saved: exactly one save holds; the other is
+// refused by the store, and nothing of it is written anywhere or broadcast.
+func TestCommitRace(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		f := e.funded(1)
+		s1, s2 := e.c.Spend(f, 0, 900, nil), e.c.Spend(f, 0, 800, nil)
+		p1, r1, err1 := e.s.Part(e.ctx, beefOf(t, s1))
+		p2, r2, err2 := e.s.Part(e.ctx, beefOf(t, s2))
+		if r1 != nil || r2 != nil || err1 != nil || err2 != nil {
+			t.Fatalf("parts: %v %v %v %v", r1, r2, err1, err2)
+		}
+		w1, w2 := e.entry("a"), e.entry("b")
+		w1.(store.Chainer).Chain(p1.Part)
+		w2.(store.Chainer).Chain(p2.Part)
+		if err := w1.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		e.s.Saved(p1)
+		if err := w2.Commit(); !errors.Is(err, store.ErrRefused) {
+			t.Fatalf("the second spend's save: %v", err)
+		}
+		if e.logTip("b") != nil || e.status(s2) != "" {
+			t.Fatal("the refused save wrote something")
+		}
+		e.wantOutput(f, 0, "spent", s1)
+		sameIDs(t, "broadcast", e.broadcasts(), s1)
+		// Many at once, through the one call: exactly one wins.
+		g := e.funded(1)
+		var wg sync.WaitGroup
+		var won sync.Map
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			s := e.c.Spend(g, 0, uint64(900-i), nil)
+			beef := beefOf(t, s)
+			go func() {
+				defer wg.Done()
+				w, _ := e.st.Writer(fmt.Sprint("r", i))
+				w.Begin()
+				c := cid.NewCidV1(cid.Raw, []byte{byte(i)}).Bytes()
+				w.Put(c, []byte{byte(i)})
+				w.SetPointer("log", c, nil)
+				_, r, err := e.s.Commit(e.ctx, w, beef)
+				switch {
+				case r == nil && err == nil:
+					won.Store(i, true)
+				case r != nil && r.Code == "ERR_SPENT", errors.Is(err, store.ErrRefused):
+				default:
+					t.Errorf("claimant %d: %v %v", i, r, err)
+				}
+			}()
+		}
+		wg.Wait()
+		n := 0
+		won.Range(func(any, any) bool { n++; return true })
+		if n != 1 {
+			t.Fatalf("%d claimants won one output", n)
+		}
+	})
+}
+
+// The same new transaction saved by two instances at once: both saves hold (an output already
+// claimed by this same transaction), one status fact.
+func TestCommitSameTransactionRace(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		f := e.funded(1)
+		s := e.c.Spend(f, 0, 900, nil)
+		p1, _, err1 := e.s.Part(e.ctx, beefOf(t, s))
+		p2, _, err2 := e.s.Part(e.ctx, beefOf(t, s))
+		if err1 != nil || err2 != nil {
+			t.Fatal(err1, err2)
+		}
+		w1, w2 := e.entry("a"), e.entry("b")
+		w1.(store.Chainer).Chain(p1.Part)
+		w2.(store.Chainer).Chain(p2.Part)
+		if err := w1.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := w2.Commit(); err != nil {
+			t.Fatalf("the same transaction's second save: %v", err)
+		}
+		if v, _ := e.s.Versions(TxName(*s.TxID())); len(v) != 1 {
+			t.Fatalf("%d status versions", len(v))
+		}
+	})
+}
+
+// A child named with its held parent by txid alone; the parent rejected (an attestation): the child
+// follows, input-rejected; a proof of the parent overrides the attestation, the child is revived
+// and broadcast again. A commit relying on a parent rejected after its part was made is refused.
+func TestRejectAndProof(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		f := e.funded(2)
+		s := e.c.Spend(f, 0, 900, nil)
+		e.mustCommit("a", beefOf(t, s))
+		c := e.c.Spend(s, 0, 800, nil)
+		beefC := txidOnly(t, c, s)
+		if _, r, err := e.s.Validate(e.ctx, beefC); r != nil || err != nil {
+			t.Fatalf("a child of a held parent named by txid alone: %v %v", r, err)
+		}
+		e.mustCommit("a", beefC)
+		e.wantStatus(c, "pending")
+		// A part made, then its parent rejected: the save is refused.
+		g := e.c.Spend(f, 1, 900, nil)
+		e.mustCommit("a", beefOf(t, g))
+		gc := e.c.Spend(g, 0, 800, nil)
+		pg, r, err := e.s.Part(e.ctx, txidOnly(t, gc, g))
+		if r != nil || err != nil {
+			t.Fatal(r, err)
+		}
+		if ok, err := e.s.Reject(e.ctx, *g.TxID(), "REJECTED"); err != nil || !ok {
+			t.Fatalf("reject g: %v %v", ok, err)
+		}
+		w := e.entry("z")
+		w.(store.Chainer).Chain(pg.Part)
+		if err := w.Commit(); !errors.Is(err, store.ErrRefused) {
+			t.Fatalf("a save relying on a parent rejected since: %v", err)
+		}
+		_, r, err = e.s.Validate(e.ctx, txidOnly(t, gc, g))
+		wantRefusal(t, r, err, "ERR_HELD")
+		// The attestation and its cascade.
+		before := len(e.broadcasts())
+		if ok, err := e.s.Reject(e.ctx, *s.TxID(), "REJECTED"); err != nil || !ok {
+			t.Fatalf("reject s: %v %v", ok, err)
+		}
+		rs := e.wantStatus(s, "rejected")
+		if rs.text("reason") != "REJECTED" {
+			t.Fatalf("s %v", rs.Fields)
+		}
+		rc := e.wantStatus(c, "rejected")
+		if rc.text("reason") != "input-rejected" || rc.text("by") != s.TxID().String() {
+			t.Fatalf("c %v", rc.Fields)
+		}
+		e.wantOutput(f, 0, "rolledBack", s)
+		// The proof overrides it.
+		e.headers(e.c.Height()+1, e.c.Mine(s))
+		if err := e.s.OfferProof(e.ctx, *s.TxID(), s.MerklePath.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		e.wantStatus(s, "mined")
+		e.wantStatus(c, "pending")
+		e.wantOutput(f, 0, "spent", s)
+		sameIDs(t, "broadcast after the proof", e.broadcasts()[before:], c)
+		// Never rejected again: proven.
+		if ok, _ := e.s.Reject(e.ctx, *s.TxID(), "REJECTED"); ok {
+			t.Fatal("a proven transaction rejected")
+		}
+		if _, err := e.s.Reject(e.ctx, chainhash.Hash{1}, "REJECTED"); !errors.Is(err, ErrUnknown) {
+			t.Fatalf("reject of one not held: %v", err)
+		}
+		if err := e.s.OfferProof(e.ctx, chainhash.Hash{1}, s.MerklePath.Bytes()); !errors.Is(err, ErrUnknown) {
+			t.Fatalf("proof of one not held: %v", err)
+		}
+	})
+}
+
+// A double spend is proven: a transaction mined elsewhere arrives proven by its BEEF, spending what
+// a held pending one spends: never refused; it is mined, the other rejected double-spent by it.
+func TestProvenDoubleSpend(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		f := e.funded(1)
+		s := e.c.Spend(f, 0, 900, nil)
+		e.mustCommit("a", beefOf(t, s))
+		w := e.c.Spend(f, 0, 800, nil)
+		e.headers(e.c.Height()+1, e.c.Mine(w))
+		if _, r, err := e.s.Validate(e.ctx, beefOf(t, w)); r != nil || err != nil {
+			t.Fatalf("a proven spend: %v %v", r, err)
+		}
+		e.mustCommit("b", beefOf(t, w))
+		e.wantStatus(w, "mined")
+		rs := e.wantStatus(s, "rejected")
+		if rs.text("reason") != "double-spent" || rs.text("by") != w.TxID().String() {
+			t.Fatalf("s %v", rs.Fields)
+		}
+		e.wantOutput(f, 0, "spent", w)
+	})
+}
+
+// A reorg: what was mined under a replaced header is seen (reorged) and broadcast again; a part
+// relying on a header replaced since is refused.
+func TestReorg(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		f := e.funded(2)
+		base := e.c.Height()
+		s := e.c.Spend(f, 0, 900, nil)
+		e.mustCommit("a", beefOf(t, s))
+		e.headers(base+1, e.c.Mine(s))
+		if err := e.s.OfferProof(e.ctx, *s.TxID(), s.MerklePath.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		e.wantStatus(s, "mined")
+		// A transaction proven by its BEEF at the next height: its part made, then that header replaced.
+		g := e.c.Spend(f, 1, 900, nil)
+		e.headers(base+2, e.c.Mine(g))
+		pg, r, err := e.s.Part(e.ctx, beefOf(t, g))
+		if r != nil || err != nil {
+			t.Fatal(r, err)
+		}
+		before := len(e.broadcasts())
+		e.c.Fork(base)
+		e.headers(base+1, e.c.Empty(), e.c.Empty(), e.c.Empty())
+		rs := e.wantStatus(s, "seen")
+		if rs.text("reason") != "reorged" {
+			t.Fatalf("s %v", rs.Fields)
+		}
+		sameIDs(t, "broadcast after the reorg", e.broadcasts()[before:], s)
+		w := e.entry("b")
+		w.(store.Chainer).Chain(pg.Part)
+		if err := w.Commit(); !errors.Is(err, store.ErrRefused) {
+			t.Fatalf("a save relying on a replaced header: %v", err)
+		}
+	})
+}
+
+// Only a successful save is fired and broadcast; on start the pending and seen are handed over again.
+func TestBroadcastAfterSaveAndRefill(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		f := e.funded(2)
+		s := e.c.Spend(f, 0, 900, nil)
+		w := e.entry("a")
+		w.SetPointer("log", []byte("x"), []byte("not the tip")) // the instance's own safeguard fails
+		if _, _, err := e.s.Commit(e.ctx, w, beefOf(t, s)); !errors.Is(err, store.ErrPointerMoved) {
+			t.Fatalf("a save whose log moved: %v", err)
+		}
+		if len(e.broadcasts()) != 0 || e.status(s) != "" {
+			t.Fatal("an unsaved transaction was broadcast or written")
+		}
+		e.mustCommit("a", beefOf(t, s))
+		s2 := e.c.Spend(f, 1, 900, nil)
+		e.mustCommit("a", beefOf(t, s2))
+		e2 := &env{t: t, ctx: e.ctx, st: e.st, c: e.c, tip: e.tip}
+		e2.s = e2.service()
+		n, err := e2.s.Refill(e.ctx)
+		if err != nil || n != 2 {
+			t.Fatalf("refill: %d %v", n, err)
+		}
+		got := e2.broadcasts()
+		if len(got) != 2 {
+			t.Fatalf("refilled %v", got)
+		}
+	})
+}
