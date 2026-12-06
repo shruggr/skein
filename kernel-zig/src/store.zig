@@ -14,9 +14,6 @@ pub const Rejected = enum {
     duplicate_envelope,
     duplicate_outcome,
     out_of_order,
-    /// WP-K4: a service event at or below the last place this instance logged for its name (the
-    /// `delivered` map, index.zig): an event is logged once.
-    already_delivered,
     pub fn text(r: Rejected) []const u8 {
         return switch (r) {
             .bad_signature => "bad-signature",
@@ -24,7 +21,6 @@ pub const Rejected = enum {
             .duplicate_envelope => "duplicate-envelope",
             .duplicate_outcome => "duplicate-outcome",
             .out_of_order => "out-of-order",
-            .already_delivered => "already-delivered",
         };
     }
 };
@@ -132,9 +128,6 @@ pub const VTable = struct {
     restingOn: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![][]u8,
     /// 0.8.0: the greatest step number (`ord`) of any thread update so far; 0: none.
     lastStep: *const fn (ctx: *anyopaque) anyerror!i64,
-    /// WP-K4: the place of the last service event this instance logged under event name `name`, and
-    /// its entry (index.zig `delivered`); null: none yet.
-    delivered: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?Delivered,
     /// A rebuild under way (index.zig): the next entry the log holds beyond the index, into the
     /// write (its processing the caller's, in the same write); false: none.
     adoptTail: *const fn (ctx: *anyopaque) anyerror!bool,
@@ -143,9 +136,6 @@ pub const VTable = struct {
     /// A signer answer recorded by this write (kept outside the index: a replay cannot make it again).
     signerRecord: *const fn (ctx: *anyopaque, thread: []const u8, step: i64, i: usize, rec: []const u8) anyerror!void,
 };
-
-/// WP-K4: a service event logged: the service's place for it and the entry that logged it.
-pub const Delivered = struct { place: Place, entry: []u8 };
 
 pub const Store = struct {
     ctx: *anyopaque,
@@ -254,8 +244,5 @@ pub const Store = struct {
     }
     pub fn restingOn(s: Store, a: std.mem.Allocator, name: []const u8) ![][]u8 {
         return s.vt.restingOn(s.ctx, a, name);
-    }
-    pub fn delivered(s: Store, a: std.mem.Allocator, name: []const u8) !?Delivered {
-        return s.vt.delivered(s.ctx, a, name);
     }
 };

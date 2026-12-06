@@ -807,51 +807,6 @@ fn appendService(a: std.mem.Allocator, s: anytype, prev: *Value, n: *i64, name: 
     return r;
 }
 
-test "index (WP-K4): the marker — the last place per event name, written with the entry; the append refuses a place at or below it (already-delivered), nothing written" {
-    const gpa = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var mem = Mem.init(gpa);
-    defer mem.deinit();
-    const ix = try index.Index.init(gpa, mem.backend(), false);
-    defer ix.deinit();
-    const s = ix.store();
-    const th = try putV(s, a, try thread(a, 1, "node"));
-    var prev: Value = .null;
-    var n: i64 = 0;
-    try std.testing.expect((try s.delivered(a, "x/cb")) == null);
-    try std.testing.expect((try appendService(a, s, &prev, &n, "x/cb", 5, 1, th)) == .ok);
-    try std.testing.expectEqual(@as(i64, 5), (try s.delivered(a, "x/cb")).?.place.s);
-    try std.testing.expectEqualSlices(u8, prev.cid, (try s.delivered(a, "x/cb")).?.entry);
-    // The entry's write carries it (with its processing: here none).
-    try s.cursorSet(n);
-    try s.commit();
-    try std.testing.expectEqualSlices(u8, prev.cid, mem.ptr().?);
-    {
-        const ro = try index.Index.init(gpa, mem.backend(), true);
-        defer ro.deinit();
-        _ = try ro.load();
-        try std.testing.expectEqual(@as(i64, 5), (try ro.store().delivered(a, "x/cb")).?.place.s);
-    }
-    // Below, equal: refused; nothing written.
-    for ([_][2]i64{ .{ 4, 9 }, .{ 5, 0 }, .{ 5, 1 } }) |p| {
-        const ptr = try a.dupe(u8, mem.ptr().?);
-        const r = try appendService(a, s, &prev, &n, "x/cb", p[0], p[1], th);
-        try std.testing.expect(r == .rejected);
-        try std.testing.expectEqualStrings("already-delivered", r.rejected.reason.text());
-        try std.testing.expectEqualSlices(u8, ptr, mem.ptr().?); // no write
-        try std.testing.expectEqual(@as(usize, 1), (try ix.all(a, .log)).len);
-    }
-    // Above (a gap), and another name at a lower place: taken.
-    try std.testing.expect((try appendService(a, s, &prev, &n, "x/cb", 9, 0, th)) == .ok);
-    try std.testing.expect((try appendService(a, s, &prev, &n, "x/other", 2, 0, th)) == .ok);
-    try std.testing.expectEqual(@as(i64, 9), (try s.delivered(a, "x/cb")).?.place.s);
-    try std.testing.expectEqual(@as(i64, 2), (try s.delivered(a, "x/other")).?.place.s);
-    // One value per name: the map holds two rows, not one per event.
-    try std.testing.expectEqual(@as(usize, 2), (try ix.all(a, .delivered)).len);
-}
-
 test "index (WP-K4): the events read seeks to `after` for one name — the same rows as reading every event of the name, for every `after` and `limit`; paging gives each once" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);

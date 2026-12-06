@@ -33,9 +33,7 @@
       }
     }
   ],
-  "requires": [
-    "chain/1"
-  ],
+  "requires": [],
   "routes": [
     {
       "kind": "read",

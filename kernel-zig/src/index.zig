@@ -33,9 +33,6 @@
 //                                                                on.zig — an `on` puts its update at the name
 //                                                                and its seq, an `off` deletes every key under
 //                                                                the name whose update names its app)
-//   d delivered name                       → {place, entry}      (WP-K4: per event name, the last service
-//                                                                event this instance logged — its place at
-//                                                                the service, {s, i, thread}, and its entry)
 //   m meta      "format"                   → 14                  (this index's format)
 //               "steps"                    → the greatest `ord`  (0.8.0: the instance's step number so far)
 //
@@ -124,7 +121,6 @@ pub const Map = enum(u8) {
     heads,
     events,
     on,
-    delivered,
     meta,
 
     /// The map's tag: the first byte of each of its keys.
@@ -141,7 +137,6 @@ pub const Map = enum(u8) {
             .heads => 'h',
             .events => 'v',
             .on => 'o',
-            .delivered => 'd',
             .meta => 'm',
         };
     }
@@ -464,7 +459,7 @@ pub const Index = struct {
         ix.resetWrite();
     }
 
-    /// The next entry of the tail into the index (its log, unique and delivered keys), as an append
+    /// The next entry of the tail into the index (its log and unique keys), as an append
     /// would have put it; false when there is none. Its processing is the caller's, in this write.
     pub fn adoptTail(ix: *Index) !bool {
         if (ix.pos.tail_pos >= ix.tail.len) return false;
@@ -473,7 +468,7 @@ pub const Index = struct {
         const e = try ix.blockValue(s, c);
         const n = Value.intOf(e.get("n")) orelse return error.BadLog;
         if (n != ix.pos.tip_n + 1) return error.BadLog;
-        try ix.importEntry(@intCast(n), c, try ix.uniqueOf(s, e), deliveredOf(e));
+        try ix.importEntry(@intCast(n), c, try ix.uniqueOf(s, e));
         ix.pos.tail_pos += 1;
         return true;
     }
@@ -1021,41 +1016,13 @@ pub const Index = struct {
         } else if (isKind(o, "head")) try ix.moveHead(a, o, t);
     }
 
-    /// A log entry at n into the index (and the record it is unique by, if any; WP-K4: and the
-    /// service place it logged under its event name, if any): it is the index's tip.
-    fn importEntry(ix: *Index, n: i64, cid: []const u8, uniq: ?[]const u8, delivered: ?DeliveredOf) !void {
+    /// A log entry at n into the index (and the record it is unique by, if any): it is the index's tip.
+    fn importEntry(ix: *Index, n: i64, cid: []const u8, uniq: ?[]const u8) !void {
         const a = ix.scratch();
         try ix.mapPut(.log, try cat(a, .{n}), .{ .cid = cid });
         if (uniq) |u| try ix.mapPut(.unique, u, .{ .cid = cid });
-        if (delivered) |d| try ix.mapPut(.delivered, d.name, try deliveredValue(a, d.place, cid));
         ix.pos.tip = Root.of(cid);
         ix.pos.tip_n = n;
-    }
-
-    /// WP-K4: what an entry logs in the `delivered` map: an event entry whose door names `place`
-    /// (a service event, scheduler.zig COMMIT) — its name and that place.
-    pub const DeliveredOf = struct { name: []const u8, place: storem.Place };
-
-    pub fn deliveredOf(entry: Value) ?DeliveredOf {
-        if (Value.cidOf(entry.get("event")) == null) return null;
-        const name = Value.str(entry.get("name")) orelse return null;
-        const d = entry.get("door") orelse return null;
-        if (d != .map) return null;
-        const place = storem.placeOf(d.get("place")) orelse return null;
-        return .{ .name = name, .place = place };
-    }
-
-    fn deliveredValue(a: std.mem.Allocator, p: storem.Place, entry: []const u8) !Value {
-        var m = cbor.MapBuilder.init(a);
-        try m.put("place", try storem.placeValue(a, p));
-        try m.put("entry", .{ .cid = entry });
-        return m.value();
-    }
-
-    fn deliveredRead(v: Value) ?storem.Delivered {
-        const place = storem.placeOf(v.get("place")) orelse return null;
-        const e = Value.cidOf(v.get("entry")) orelse return null;
-        return .{ .place = place, .entry = @constCast(e) };
     }
 
     // ------------------------------------------------------------ the Store
@@ -1092,19 +1059,10 @@ pub const Index = struct {
         .subscribers = subscribersFn,
         .restingOn = restingOnFn,
         .lastStep = lastStepFn,
-        .delivered = deliveredFn,
         .adoptTail = adoptTailFn,
         .signerAnswer = signerAnswerFn,
         .signerRecord = signerRecordFn,
     };
-
-    /// WP-K4: the last service event logged under `name` (its place and entry), or null.
-    fn deliveredFn(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?storem.Delivered {
-        const ix = self(ctx);
-        const v = (try ix.mapGet(ix.scratch(), .delivered, name)) orelse return null;
-        const d = deliveredRead(v) orelse return error.BadIndex;
-        return .{ .place = .{ .s = d.place.s, .i = d.place.i, .thread = try a.dupe(u8, d.place.thread) }, .entry = try a.dupe(u8, d.entry) };
-    }
 
     fn lastStepFn(ctx: *anyopaque) anyerror!i64 {
         return self(ctx).pos.steps;
@@ -1250,14 +1208,8 @@ pub const Index = struct {
         if (!ok_prev or !ok_n or !ok_time) {
             return .{ .rejected = .{ .reason = .out_of_order, .message = try std.fmt.allocPrint(a, "log: entry #{d} does not extend the tip{s}", .{ n, if (ok_time) "" else " (stamped before it)" }) } };
         }
-        // WP-K4: a service event is logged once per place, in the service's order: at or below the
-        // last place logged under its name, refused here, nothing written (COMMIT tests it first).
-        const deliv = deliveredOf(entry);
-        if (deliv) |d| if (try ix.mapGet(ix.scratch(), .delivered, d.name)) |held| if (deliveredRead(held)) |h| if (d.place.order(h.place) != .gt) {
-            return .{ .rejected = .{ .reason = .already_delivered, .message = try std.fmt.allocPrint(a, "log: {s}: the service's event at {d}.{d} is at or below the last this instance logged ({d}.{d})", .{ d.name, d.place.s, d.place.i, h.place.s, h.place.i }) } };
-        };
         const cid = try ix.putValue(a, entry);
-        try ix.importEntry(@intCast(n), cid, uniq, deliv);
+        try ix.importEntry(@intCast(n), cid, uniq);
         return .{ .ok = cid };
     }
 

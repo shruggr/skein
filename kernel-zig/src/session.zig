@@ -100,8 +100,6 @@ pub const Answer = struct {
     tree: []const u8,
     /// The installed apps' names, in install order.
     apps: []const []const u8,
-    /// An installed app is named `chain`.
-    own_chain: bool,
 };
 
 /// `ok`: the instance is made (entry 0 appended and processed). `refused`: nothing was written.
@@ -159,10 +157,10 @@ pub fn boot(gpa: std.mem.Allocator, a: std.mem.Allocator, ix: *index.Index, r: *
     rt.kick();
     if (rt.failed) |err| return err; // WP-K2: the write failed (rolled back)
     if (rt.cursor != 1) return error.NotProcessed;
-    return .{ .ok = .{ .entry = entry, .genesis = p.genesis_cid, .tree = p.tree, .apps = p.apps, .own_chain = p.own_chain } };
+    return .{ .ok = .{ .entry = entry, .genesis = p.genesis_cid, .tree = p.tree, .apps = p.apps } };
 }
 
-/// skein_boot's answer: {entry, genesis, tree, apps, own_chain} | {need: [<entry>]}.
+/// skein_boot's answer: {entry, genesis, tree, apps} | {need: [<entry>]}.
 pub fn bootValue(a: std.mem.Allocator, b: Booted) !?Value {
     var m = cbor.MapBuilder.init(a);
     switch (b) {
@@ -179,7 +177,6 @@ pub fn bootValue(a: std.mem.Allocator, b: Booted) !?Value {
             const l = try a.alloc(Value, x.apps.len);
             for (x.apps, l) |n, *o| o.* = cbor.string(n);
             try m.put("apps", .{ .array = l });
-            try m.put("own_chain", .{ .bool = x.own_chain });
         },
     }
     return m.value();

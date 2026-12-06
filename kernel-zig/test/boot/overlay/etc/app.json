@@ -24,9 +24,8 @@
       }
     }
   },
-  "requires": [
-    "chain/1"
-  ],
+  "requires": [],
+  "services": ["chain"],
   "roles": {},
   "routes": [
     {

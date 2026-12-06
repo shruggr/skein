@@ -1,7 +1,7 @@
 // Tests of the install rules (boot_rules.zig, WP-K6a). The cases on disk: the default image
 // (images/default) and copies of today's app manifests with stand-in wasm files
-// (kernel-zig/test/boot/: chain, overlay, signer, wallet, swap; overlay-a5 is the overlay in the
-// shape of step1-plan A5). The file lists are made as WP-H5's host will make them: walk a folder,
+// (kernel-zig/test/boot/: overlay, signer, wallet, swap; the chain slice: no app chain, the
+// overlay and swap ask the host's chain service). The file lists are made as WP-H5's host will make them: walk a folder,
 // skip `.git`, a git blob per file, the mode from the owner's execute bit.
 //
 // SKEIN_K6A_COMPARE=<dir>: the gated comparison run (wp/K6a-build.md): each sub-directory of <dir>
@@ -204,180 +204,53 @@ test "boot: the default image alone — its git tree, the five kernel rows, no a
     try testing.expect(p.entry.get("prev").? == .null);
     try testing.expectEqualSlices(u8, p.genesis_cid, p.entry.get("genesis").?.cid);
     try testing.expectEqual(@as(usize, 0), p.apps.len);
-    try testing.expect(!p.own_chain);
     try testing.expectEqual(@as(usize, 3), p.blobs.len);
     // Deterministic: the same inputs, the same genesis.
     const p2 = try ok(try boot(a, &mem, img.items(), &.{}, null));
     try testing.expectEqualSlices(u8, p.genesis_cid, p2.genesis_cid);
+    // The network names the wallet network (R81).
+    const pr = try ok(try boot(a, &mem, img.items(), &.{}, "regtest"));
+    try testing.expectEqualStrings("regtest", Value.str(pr.genesis.get("defaults").?.get("walletNetwork")).?);
 }
 
-test "boot: the node image — the chain app installed; its record, program record, rows and head; the network (R59-R72, R81; Q3)" {
+test "boot: the overlay as it is today — alone, asking the chain service (the chain slice: no app chain) (R64, R67)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var mem = Mem.init(a);
-    var img = try image(a, &mem, "{\"install\": [\"../chain\"]}");
-    const chain = try entry(a, &mem, "chain");
-    const p = try ok(try boot(a, &mem, img.items(), &.{chain}, "regtest"));
-    try expectKeys(a, p, &(kernel_rows ++ [_][]const u8{ "event chain", "event chain/proof", "path /chain/rejected" }));
-    try testing.expect(p.own_chain);
-    try testing.expectEqualStrings("chain", p.apps[0]);
-    try testing.expectEqualStrings("regtest", Value.str(p.genesis.get("defaults").?.get("walletNetwork")).?);
-    try testing.expect(p.genesis.get("calls") == null and p.genesis.get("services") == null);
-    const rec_cid = p.genesis.get("heads").?.get("chain/app").?.cid;
-    const rec = try recordOf(a, p, rec_cid);
-    try testing.expectEqualStrings("app", Value.str(rec.get("kind")).?);
-    try testing.expectEqualStrings("0.12.1", Value.str(rec.get("version")).?);
-    try testing.expectEqual(@as(usize, 3), rec.get("routes").?.array.len);
-    try testing.expectEqual(@as(usize, 0), rec.get("requires").?.array.len);
-    try testing.expectEqualStrings("chain/1", Value.str(rec.get("provides").?.array[0].get("interface")).?);
-    try testing.expect(rec.get("config").?.get("chain") != null);
-    try testing.expect(rec.get("roles").?.get("status") != null);
-    try testing.expect(Value.str(rec.get("description")) != null);
-    // The app's tree is the fixture folder's git tree.
-    const at = switch (try br.buildTree(a, chain.files)) {
-        .ok => |t| t,
-        .bad => return error.TestUnexpectedResult,
-    };
-    try testing.expectEqualSlices(u8, at.root, rec.get("tree").?.cid);
-    // The program record.
-    const prog = try recordOf(a, p, rec.get("programs").?.get("chain").?.cid);
-    try testing.expectEqualStrings("program", Value.str(prog.get("kind")).?);
-    try testing.expectEqualStrings("chain", Value.str(prog.get("name")).?);
-    try testing.expectEqualStrings("chain", Value.str(prog.get("app")).?);
-    try testing.expectEqualStrings("chain (from the system tree)", Value.str(prog.get("description")).?);
-    try testing.expectEqual(@as(usize, 0), prog.get("services").?.array.len);
-    try testing.expectEqualStrings("identity", Value.str(prog.get("inputs").?.get("sender")).?);
-    try testing.expect(@import("programs.zig").isProgram(prog));
-    const module = prog.get("code").?.get("wasm").?.cid;
-    try testing.expectEqualSlices(u8, try cidm.ofRaw(a, "\x00asm\x01\x00\x00\x00"), module);
-    try testing.expectEqualStrings("\x00asm\x01\x00\x00\x00", blockOf(p, module).?);
-    // Every block it names is in the plan: the trees of the image and the app.
-    try testing.expect(blockOf(p, p.tree) != null and blockOf(p, at.root) != null);
-}
-
-test "boot: the overlay as it is today — with chain first; alone or before chain refused by requires (R64, R67)" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var mem = Mem.init(a);
-    const chain = try entry(a, &mem, "chain");
     const overlay = try entry(a, &mem, "overlay");
-    var img = try image(a, &mem, "{\"install\": [\"../chain\", \"../overlay\"]}");
-    const p = try ok(try boot(a, &mem, img.items(), &.{ chain, overlay }, null));
+    var img = try image(a, &mem, "{\"install\": [\"../overlay\"]}");
+    const p = try ok(try boot(a, &mem, img.items(), &.{overlay}, null));
     const keys = try keysOf(a, p);
-    try testing.expectEqual(@as(usize, 5 + 3 + 15), keys.len);
-    try testing.expectEqualStrings("path /overlay/submit", keys[8]);
+    try testing.expectEqual(@as(usize, 5 + 15), keys.len);
+    try testing.expectEqualStrings("path /overlay/submit", keys[5]);
     try testing.expectEqualStrings("path /overlay/syncFrame", keys[keys.len - 1]);
     const rec = try recordOf(a, p, p.genesis.get("heads").?.get("overlay/app").?.cid);
     try testing.expectEqual(@as(usize, 4), rec.get("programs").?.map.len);
-    try expectNames(&.{ "chain", "overlay" }, p.apps);
-
-    var alone = try image(a, &mem, "{\"install\": [\"../overlay\"]}");
-    try refused(try boot(a, &mem, alone.items(), &.{overlay}, null), "requires chain/1: no installed app provides it");
-    var before = try image(a, &mem, "{\"install\": [\"../overlay\", \"../chain\"]}");
-    try refused(try boot(a, &mem, before.items(), &.{ overlay, chain }, null), "requires chain/1");
-}
-
-/// The A5-shaped overlay fixture's rows (test/boot/overlay-a5/etc/app.json), in its order.
-pub const a5_keys = [_][]const u8{
-    "path /overlay/submit",                                  "path /overlay/sync",
-    "event overlay/chain",                                   "path /overlay/submitted",
-    "path /overlay/synced",                                  "path /overlay/register",
-    "path /overlay/deregister",                              "path /overlay/registerLookup",
-    "path /overlay/deregisterLookup",                        "path /overlay/lookup",
-    "path /overlay/listTopicManagers",                       "path /overlay/listLookupServiceProviders",
-    "path /overlay/getDocumentationForTopicManager",         "path /overlay/getDocumentationForLookupServiceProvider",
-    "path /overlay/holds",                                   "path /overlay/anchors",
-    "path /overlay/admitted",                                "path /overlay/syncFrame",
-};
-
-test "boot: the A5-shaped overlay boots — its handler-less rows (WP-K4) and its chain service (WP-K5); no app chain (Q1, Q2)" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var mem = Mem.init(a);
-    const a5 = try entry(a, &mem, "overlay-a5");
-    var img = try image(a, &mem, "{\"install\": [\"../overlay-a5\"]}");
-    // FLIPPED by WP-K5: `chain` is a kernel service (grants.services_known); with WP-K4's rows the boot succeeds.
-    const p = try ok(try boot(a, &mem, img.items(), &.{a5}, null));
-    try testing.expect(!p.own_chain);
     try expectNames(&.{"overlay"}, p.apps);
     const svc = p.genesis.get("services").?;
     try testing.expectEqual(@as(usize, 1), svc.map.len);
     try testing.expectEqualStrings("overlay", svc.map[0].key);
-    try testing.expectEqual(@as(usize, 1), svc.map[0].value.array.len);
     try testing.expectEqualStrings("chain", svc.map[0].value.array[0].string);
-    // The image's five kernel rows, then the fixture's in its order.
-    const keys = try keysOf(a, p);
-    try testing.expectEqual(@as(usize, 5 + a5_keys.len), keys.len);
-    for (a5_keys, keys[5..]) |w, g| try testing.expectEqualStrings(w, g);
-    // The submit and sync rows: no handler, their callback and answer, `chain.beef` accepted as the
-    // chain service's (no app chain; the overlay asks `services: ["chain"]`).
-    const rows = p.genesis.get("routes").?.array;
-    for ([_][2][]const u8{ .{ "/overlay/submitted", "overlay.overlay.admits" }, .{ "/overlay/synced", "chain.beef" } }, rows[5..7]) |want, r| {
-        try testing.expect(r.get("handler") == null);
-        try testing.expectEqualStrings("overlay/chain", r.get("callback").?.string);
-        try testing.expectEqualStrings(want[0], r.get("answer").?.string);
-        try testing.expectEqualStrings(want[1], r.get("checks").?.array[0].string);
-    }
-    try testing.expectEqualStrings("chain.beef", rows[5].get("checks").?.array[1].string);
-    try testing.expectEqualStrings("chain", rows[7].get("service").?.string);
 }
 
-test "boot (WP-K4): a row with no handler is an app's — its callback an event under the app's own name, its answer a path under its own; never root's own" {
+test "boot: calls and services — signer, wallet and the swap app with a root row (R55, R56, R64, R70, R73-R76)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var mem = Mem.init(a);
-    const bins = [_][]const u8{"bin/main.wasm"};
-    const rows = struct {
-        fn of(al: Allocator, callback: []const u8, answer: []const u8) ![]const u8 {
-            return manifestWith(al, try std.fmt.allocPrint(al,
-                \\, "routes": [{{"kind": "request", "path": "/x/submit", "role": "anyone", "checks": ["x.c"], "callback": "{s}", "answer": "{s}"}}, {{"kind": "event", "name": "x/heard", "service": "chain", "handler": "x.h"}}, {{"kind": "read", "path": "/x/done", "role": "anyone", "handler": "x.d"}}]
-            , .{ callback, answer }));
-        }
-    }.of;
-    // Its own: installed, the row as written (no handler) in the genesis.
-    const p = try ok(try bootOne(a, &mem, try rows(a, "x/heard", "/x/done"), &bins));
-    const g = p.genesis.get("routes").?.array;
-    const sub = for (g) |r| {
-        if (std.mem.eql(u8, Value.str(r.get("path")) orelse "", "/x/submit")) break r;
-    } else return error.TestUnexpectedResult;
-    try testing.expect(sub.get("handler") == null);
-    try testing.expectEqualStrings("x/heard", Value.str(sub.get("callback")).?);
-    try testing.expectEqualStrings("/x/done", Value.str(sub.get("answer")).?);
-    // Another app's callback or answer: refused.
-    try refused(try bootOne(a, &mem, try rows(a, "y/heard", "/x/done"), &bins), "routes[0]: callback: name \"y/heard\": an app's event row takes a name under its own");
-    try refused(try bootOne(a, &mem, try rows(a, "x/heard", "/y/done"), &bins), "routes[0]: answer: path \"/y/done\": an app's row takes a path under its own");
-    // The chain node's watcher grammar: no empty segment (dispatch's own rule, checked first).
-    try refused(try bootOne(a, &mem, try rows(a, "x//heard", "/x/done"), &bins), "routes[0]: callback \"x//heard\": an event name of /-separated segments, none empty");
-    // A row at the image's root (etc/routes.json, etc/apps.json routes) has no app: it names a handler.
-    var img = try image(a, &mem, null);
-    try img.set("etc/routes.json",
-        \\[{"kind": "request", "path": "/s", "role": "anyone", "checks": ["x.c"], "callback": "x/heard"}]
-    );
-    try refused(try boot(a, &mem, img.items(), &.{}, null), "etc/routes.json[0]: a row with no handler is an app's");
-    var img2 = try image(a, &mem, "{\"install\": [], \"routes\": [{\"kind\": \"request\", \"path\": \"/s\", \"role\": \"anyone\", \"checks\": [\"x.c\"], \"callback\": \"x/heard\"}]}");
-    try refused(try boot(a, &mem, img2.items(), &.{}, null), "etc/apps.json: routes[0]: a row with no handler is an app's");
-}
-
-test "boot: calls and services — chain, signer, wallet and the swap app with a root row (R55, R56, R64, R70, R73-R76)" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var mem = Mem.init(a);
-    const apps = [_]br.AppFiles{ try entry(a, &mem, "chain"), try entry(a, &mem, "signer"), try entry(a, &mem, "wallet"), try entry(a, &mem, "swap") };
+    const apps = [_]br.AppFiles{ try entry(a, &mem, "signer"), try entry(a, &mem, "wallet"), try entry(a, &mem, "swap") };
     var img = try image(a, &mem,
-        \\{"install": ["../chain", "../signer", "../wallet", "../swap"],
+        \\{"install": ["../signer", "../wallet", "../swap"],
         \\ "routes": [{"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "amm.config.serve"}]}
     );
     const p = try ok(try boot(a, &mem, img.items(), &apps, null));
-    try expectNames(&.{ "chain", "signer", "wallet", "amm" }, p.apps);
+    try expectNames(&.{ "signer", "wallet", "amm" }, p.apps);
     const calls = p.genesis.get("calls").?;
     try testing.expectEqualStrings("*", calls.get("amm").?.get("signer").?.array[0].string);
     try testing.expectEqualStrings("bsv", calls.get("amm").?.get("wallet").?.array[0].string);
     try testing.expectEqualStrings("signer", p.genesis.get("services").?.get("signer").?.array[0].string);
+    try testing.expectEqualStrings("chain", p.genesis.get("services").?.get("amm").?.array[0].string);
     const keys = try keysOf(a, p);
     try testing.expectEqualStrings("path / prefix", keys[keys.len - 1]);
     // The swap image's root row as it is (open-exchange image/swap etc/apps.json): its handler's
@@ -385,7 +258,7 @@ test "boot: calls and services — chain, signer, wallet and the swap app with a
     const swap_row =
         \\{"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "amm.config.serve", "root": "www", "index": "index.html"}
     ;
-    var with = try image(a, &mem, "{\"install\": [\"../chain\", \"../signer\", \"../wallet\", \"../swap\"], \"routes\": [" ++ swap_row ++ "]}");
+    var with = try image(a, &mem, "{\"install\": [\"../signer\", \"../wallet\", \"../swap\"], \"routes\": [" ++ swap_row ++ "]}");
     const pw = try ok(try boot(a, &mem, with.items(), &apps, null));
     const rows = pw.genesis.get("routes").?.array;
     const last = rows[rows.len - 1];
@@ -395,11 +268,11 @@ test "boot: calls and services — chain, signer, wallet and the swap app with a
     try testing.expectEqualSlices(u8, try cbor.encode(a, written), try cbor.encode(a, last));
     // A root row naming an app not installed; the swap app without the wallet it requires.
     var none = try image(a, &mem,
-        \\{"install": ["../chain"], "routes": [{"kind": "read", "path": "/x", "role": "anyone", "handler": "amm.config.serve"}]}
+        \\{"install": ["../signer"], "routes": [{"kind": "read", "path": "/x", "role": "anyone", "handler": "amm.config.serve"}]}
     );
     try refused(try boot(a, &mem, none.items(), apps[0..1], null), "row path /x: amm.config.serve: no app amm is installed");
-    var short = try image(a, &mem, "{\"install\": [\"../chain\", \"../signer\", \"../swap\"]}");
-    try refused(try boot(a, &mem, short.items(), &.{ apps[0], apps[1], apps[3] }, null), "amm: requires wallet/1");
+    var short = try image(a, &mem, "{\"install\": [\"../signer\", \"../swap\"]}");
+    try refused(try boot(a, &mem, short.items(), &.{ apps[0], apps[2] }, null), "amm: requires wallet/1");
 }
 
 // ---------------------------------------------------------------- an app made in memory
@@ -600,7 +473,7 @@ test "boot: install across apps — another app's function, twice installed, a k
         .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"y.ok\"], \"handler\": \"x.a\"}", "y.ok: app y has several programs" },
         .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"y.constructor.ok\"], \"handler\": \"x.a\"}", "app y has no program constructor" },
         .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"recheck\": \"z.ok\", \"handler\": \"x.a\"}", "z.ok: no app z is installed" },
-        .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"chain.beef\"], \"handler\": \"x.a\"}", "chain.beef: no app chain is installed, and the row's app does not ask the chain service" },
+        .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"chain.beef\"], \"handler\": \"x.a\"}", "chain.beef: the row's app does not ask the chain service" },
     };
     for (cases) |cs| {
         var img = try image(a, &mem, both);
@@ -612,11 +485,17 @@ test "boot: install across apps — another app's function, twice installed, a k
     var after = try image(a, &mem, "{\"install\": [\"../x\", \"../y\"]}");
     const x1 = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xm.m(a, cases[0][0]), &.{"bin/main.wasm"}) };
     try refused(try boot(a, &mem, after.items(), &.{ x1, y }, null), "y.p.ok: no app y is installed");
-    // The chain app wherever the image installs it (Q1): x before chain names chain.beef.
-    var cimg = try image(a, &mem, "{\"install\": [\"../x\", \"../chain\"]}");
-    const xc = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xm.m(a, cases[4][0]), &.{"bin/main.wasm"}) };
-    const pc = try ok(try boot(a, &mem, cimg.items(), &.{ xc, try entry(a, &mem, "chain") }, null));
-    try testing.expect(pc.own_chain);
+    // The chain slice: `chain.beef` is the chain service's, for an app asking it; no other chain.<fn>.
+    const xs = struct {
+        fn m(al: Allocator, check: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(al, "{{\"kind\": \"app\", \"name\": \"x\", \"version\": \"1.0.0\", \"programs\": {{\"main\": \"bin/main.wasm\"}}, \"services\": [\"chain\"], \"routes\": [{{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"{s}\"], \"handler\": \"x.a\"}}]}}", .{check});
+        }
+    };
+    var cimg = try image(a, &mem, "{\"install\": [\"../x\"]}");
+    const xc = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xs.m(a, "chain.beef"), &.{"bin/main.wasm"}) };
+    _ = try ok(try boot(a, &mem, cimg.items(), &.{xc}, null));
+    const xp = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xs.m(a, "chain.proof"), &.{"bin/main.wasm"}) };
+    try refused(try boot(a, &mem, cimg.items(), &.{xp}, null), "chain.proof: the chain service answers only chain.beef");
     // The same name twice (R65; J11).
     var twice = try image(a, &mem, "{\"install\": [\"../y\", \"../y2\"]}");
     try refused(try boot(a, &mem, twice.items(), &.{ y, .{ .entry = "../y2", .files = y.files } }, null), "app y installed twice (by ../y and ../y2)");
@@ -786,9 +665,9 @@ test "boot: outside entries with no files are answered as still needed, in the i
     defer arena.deinit();
     const a = arena.allocator();
     var mem = Mem.init(a);
-    const chain = try entry(a, &mem, "chain");
+    const chain = try entry(a, &mem, "signer");
     const overlay = try entry(a, &mem, "overlay");
-    var img = try image(a, &mem, "{\"install\": [\"../chain\", \"./apps/x\", \"../overlay\"]}");
+    var img = try image(a, &mem, "{\"install\": [\"../signer\", \"./apps/x\", \"../overlay\"]}");
     try img.add("apps/x/etc/app.json", "not JSON: never read while entries are needed");
     const want_need = struct {
         fn f(out: br.Outcome, want: []const []const u8) !void {
@@ -799,7 +678,7 @@ test "boot: outside entries with no files are answered as still needed, in the i
         }
     }.f;
     // None given: both outside entries, exactly as written, in order; the inside one is not named.
-    try want_need(try boot(a, &mem, img.items(), &.{}, null), &.{ "../chain", "../overlay" });
+    try want_need(try boot(a, &mem, img.items(), &.{}, null), &.{ "../signer", "../overlay" });
     // One given: the other.
     try want_need(try boot(a, &mem, img.items(), &.{chain}, null), &.{"../overlay"});
     // All given: the apps are read (the inside one's manifest refused now).
@@ -808,7 +687,7 @@ test "boot: outside entries with no files are answered as still needed, in the i
     try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../w", .files = chain.files }}, null), "args malformed: apps: ../w is not an entry");
     // The image's own refusals come first (no etc/routes.json: refused, not a need).
     var bare = Files.init(a, &mem);
-    try bare.add("etc/apps.json", "{\"install\": [\"../chain\"]}");
+    try bare.add("etc/apps.json", "{\"install\": [\"../signer\"]}");
     try refused(try boot(a, &mem, bare.items(), &.{}, null), "etc/routes.json: missing");
 }
 

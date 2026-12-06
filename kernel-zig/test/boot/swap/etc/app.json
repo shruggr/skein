@@ -5,8 +5,8 @@
   "programs": {
     "config": "bin/config.wasm"
   },
+  "services": ["chain"],
   "requires": [
-    "chain/1",
     "wallet/1",
     "signer/1"
   ],
