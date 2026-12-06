@@ -46,14 +46,15 @@ func copyDir(t *testing.T, from, to string) {
 	}
 }
 
-// setup: a Maker over an in-memory store; a node image and an overlay image in a temp dir.
-func setup(t *testing.T) (m *boot.Maker, node, ov string) {
+// setup: a Maker over an in-memory store; an image of the fixture app txstatus and an overlay image
+// in a temp dir.
+func setup(t *testing.T) (m *boot.Maker, ts, ov string) {
 	t.Helper()
 	e, err := kernel.NewEngine(wazero.New(wazero.Options{}), kernelwasm.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := mem.New("chain")
+	s := mem.New()
 	p, err := pool.New(pool.Config{Engine: e, Store: s})
 	if err != nil {
 		t.Fatal(err)
@@ -62,13 +63,14 @@ func setup(t *testing.T) (m *boot.Maker, node, ov string) {
 	k, _ := ec.NewPrivateKey()
 	m = boot.New(boot.Config{Pool: p, Store: s, Keys: keys.Master(k, 0), Domain: "localhost", Network: "regtest"})
 	d := t.TempDir()
-	for name, app := range map[string]string{"node": "chain", "ov": "overlay"} {
+	for name, app := range map[string]string{"ts": "txstatus", "ov": "overlay"} {
 		copyDir(t, filepath.Join(root, "images", "default", "etc"), filepath.Join(d, name, "etc"))
 		os.WriteFile(filepath.Join(d, name, "etc", "apps.json"), []byte(`{"install": ["../`+app+`"]}`), 0o644)
 	}
-	copyDir(t, filepath.Join(root, "kernel-zig", "test", "boot", "chain"), filepath.Join(d, "chain"))
-	copyDir(t, filepath.Join(root, "kernel-zig", "test", "boot", "overlay-a5"), filepath.Join(d, "overlay"))
-	return m, filepath.Join(d, "node"), filepath.Join(d, "ov")
+	copyDir(t, filepath.Join(root, "kernel-zig", "test", "call", "txstatus", "etc"), filepath.Join(d, "txstatus", "etc"))
+	copyDir(t, filepath.Join(root, "kernel-zig", "test", "call", "txstatus", "bin"), filepath.Join(d, "txstatus", "bin"))
+	copyDir(t, filepath.Join(root, "kernel-zig", "test", "boot", "overlay"), filepath.Join(d, "overlay"))
+	return m, filepath.Join(d, "ts"), filepath.Join(d, "ov")
 }
 
 // serve: the admin surface on a socket in a temp dir; a client that dials it.
@@ -111,39 +113,39 @@ func body(h, img string) string {
 	return string(b)
 }
 
-// Create the node and an overlay over the socket, then list them.
+// Create two instances over the socket, then list them.
 func TestCreateAndList(t *testing.T) {
-	m, node, ov := setup(t)
+	m, ts, ov := setup(t)
 	sock, c := serve(t, m)
 	st, err := os.Lstat(sock)
 	if err != nil || st.Mode()&os.ModeSocket == 0 || st.Mode().Perm() != 0o600 {
 		t.Fatalf("%v %v", st.Mode(), err)
 	}
-	code, v := do(t, c, "POST", body("chain", node))
-	if code != 201 || v["handle"] != "chain" || v["own_chain"] != true || !strings.HasPrefix(v["genesis"].(string), "bafy") {
+	code, v := do(t, c, "POST", body("ts", ts))
+	if code != 201 || v["handle"] != "ts" || v["apps"].([]any)[0] != "txstatus" || !strings.HasPrefix(v["genesis"].(string), "bafy") {
 		t.Fatal(code, v)
 	}
 	code, v = do(t, c, "POST", body("ov1", ov))
-	if code != 201 || v["own_chain"] != false || v["apps"].([]any)[0] != "overlay" {
+	if code != 201 || v["apps"].([]any)[0] != "overlay" {
 		t.Fatal(code, v)
 	}
 	code, v = do(t, c, "GET", "")
 	l := v["instances"].([]any)
-	if code != 200 || len(l) != 2 || l[0].(map[string]any)["handle"] != "chain" || l[1].(map[string]any)["handle"] != "ov1" {
+	if code != 200 || len(l) != 2 || l[0].(map[string]any)["handle"] != "ov1" || l[1].(map[string]any)["handle"] != "ts" {
 		t.Fatal(code, v)
 	}
 }
 
 // Every error, its status and body.
 func TestErrors(t *testing.T) {
-	m, node, ov := setup(t)
+	m, ts, ov := setup(t)
 	_, c := serve(t, m)
-	os.Symlink(filepath.Join(node, "etc", "routes.json"), filepath.Join(ov, "etc", "link.json"))
+	os.Symlink(filepath.Join(ts, "etc", "routes.json"), filepath.Join(ov, "etc", "link.json"))
 	noRoutes := filepath.Join(t.TempDir(), "img")
 	os.MkdirAll(filepath.Join(noRoutes, "etc"), 0o755)
 	os.WriteFile(filepath.Join(noRoutes, "etc", "apps.json"), []byte(`{"install": []}`), 0o644)
 
-	if code, _ := do(t, c, "POST", body("chain", node)); code != 201 {
+	if code, _ := do(t, c, "POST", body("ts", ts)); code != 201 {
 		t.Fatal(code)
 	}
 	for _, x := range []struct {
@@ -155,11 +157,11 @@ func TestErrors(t *testing.T) {
 		{`{"handle": "a"}`, "error", 400},
 		{`{"handle": "a", "image": "/x"} {}`, "error", 400},
 		{body("a", "relative/img"), "error", 422},
-		{body("chain", node), "error", 409},
-		{body("a b", node), "refused", 422},
+		{body("ts", ts), "error", 409},
+		{body("a b", ts), "refused", 422},
 		{body("a", noRoutes), "refused", 422},
 		{body("a", ov), "error", 422},
-		{body("", node), "error", 422},
+		{body("", ts), "error", 422},
 	} {
 		code, v := do(t, c, "POST", x.body)
 		if code != x.code || v[x.field] == nil {
@@ -167,7 +169,7 @@ func TestErrors(t *testing.T) {
 		}
 	}
 	// the kernel's refusal, its text exactly as given
-	if _, v := do(t, c, "POST", body("a b", node)); v["refused"] != `handle "a b": one or more of ASCII letters, digits, -, _ and .` {
+	if _, v := do(t, c, "POST", body("a b", ts)); v["refused"] != `handle "a b": one or more of ASCII letters, digits, -, _ and .` {
 		t.Errorf("%v", v)
 	}
 	if code, _ := do(t, c, "PUT", ""); code != 405 {

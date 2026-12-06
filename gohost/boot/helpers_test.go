@@ -29,8 +29,8 @@ import (
 // The repository root (gohost/boot → ..).
 var root = filepath.Join("..", "..")
 
-// The node's handle in these tests (the stores are opened with it).
-const nodeHandle = "chain"
+// The handle of the txstatus fixture's instance in these tests.
+const tsHandle = "ts"
 
 var (
 	enginesOnce sync.Once
@@ -73,12 +73,12 @@ func firstEngine(t testing.TB) *kernel.Engine {
 
 // eachStore: the in-memory store and Pebble in a temp dir.
 func eachStore(t *testing.T, f func(t *testing.T, s store.Engine)) {
-	t.Run("mem", func(t *testing.T) { f(t, mem.New(nodeHandle)) })
+	t.Run("mem", func(t *testing.T) { f(t, mem.New()) })
 	t.Run("pebble", func(t *testing.T) { f(t, pebbleStore(t, t.TempDir())) })
 }
 
 func pebbleStore(t testing.TB, dir string) *pebble.Engine {
-	p, err := pebble.Open(dir, pebble.Options{Node: nodeHandle})
+	p, err := pebble.Open(dir, pebble.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func newMaker(t testing.TB, e *kernel.Engine, s store.Engine) (*Maker, *pool.Poo
 	}
 	t.Cleanup(func() { p.Close() })
 	k := keys.Master(masterKey, 0)
-	return New(Config{Pool: p, Store: s, Keys: k, Domain: "localhost", Network: "regtest", Node: nodeHandle}), p, k
+	return New(Config{Pool: p, Store: s, Keys: k, Domain: "localhost", Network: "regtest"}), p, k
 }
 
 // copyDir: a plain copy of the regular files under from into to.
@@ -166,25 +166,22 @@ func jsonList(l []string) (string, error) {
 	return s + "]", nil
 }
 
-// layout: a temp dir with node/ (installs ../chain), ov/ (installs ../overlay), and chain/,
-// overlay/ copied from the committed kernel-zig/test/boot fixtures (or from chainDir / overlayDir
-// when given: their etc/ and bin/).
-type layout struct{ dir, node, ov, chain, overlay string }
+// layout: a temp dir with ts/ (installs ../txstatus), ov/ (installs ../overlay), and txstatus/,
+// overlay/ copied from the committed kernel-zig fixtures (test/call/txstatus, test/boot/overlay; or
+// the overlay from overlayDir when given: its etc/ and bin/).
+type layout struct{ dir, ts, ov, txstatus, overlay string }
 
-func newLayout(t testing.TB, chainDir, overlayDir string) layout {
+func newLayout(t testing.TB, overlayDir string) layout {
 	t.Helper()
 	d := t.TempDir()
-	l := layout{dir: d, node: filepath.Join(d, "node"), ov: filepath.Join(d, "ov"), chain: filepath.Join(d, "chain"), overlay: filepath.Join(d, "overlay")}
-	image(t, l.node, "../chain")
+	l := layout{dir: d, ts: filepath.Join(d, "ts"), ov: filepath.Join(d, "ov"), txstatus: filepath.Join(d, "txstatus"), overlay: filepath.Join(d, "overlay")}
+	image(t, l.ts, "../txstatus")
 	image(t, l.ov, "../overlay")
-	if chainDir == "" {
-		copyDir(t, filepath.Join(root, "kernel-zig", "test", "boot", "chain"), l.chain)
-	} else {
-		copyDir(t, filepath.Join(chainDir, "etc"), filepath.Join(l.chain, "etc"))
-		copyDir(t, filepath.Join(chainDir, "bin"), filepath.Join(l.chain, "bin"))
+	for _, sub := range []string{"etc", "bin"} {
+		copyDir(t, filepath.Join(root, "kernel-zig", "test", "call", "txstatus", sub), filepath.Join(l.txstatus, sub))
 	}
 	if overlayDir == "" {
-		copyDir(t, filepath.Join(root, "kernel-zig", "test", "boot", "overlay-a5"), l.overlay)
+		copyDir(t, filepath.Join(root, "kernel-zig", "test", "boot", "overlay"), l.overlay)
 	} else {
 		copyDir(t, filepath.Join(overlayDir, "etc"), filepath.Join(l.overlay, "etc"))
 		copyDir(t, filepath.Join(overlayDir, "bin"), filepath.Join(l.overlay, "bin"))
@@ -318,7 +315,7 @@ func (w *spyStore) Commit() error {
 	return err
 }
 
-func newMemStore() *mem.Engine { return mem.New(nodeHandle) }
+func newMemStore() *mem.Engine { return mem.New() }
 
 func newPebble(t testing.TB) *pebble.Engine { return pebbleStore(t, t.TempDir()) }
 
@@ -336,5 +333,5 @@ func gitCID(t testing.TB, b []byte) cid.Cid {
 }
 
 func openPebble(dir string) (*pebble.Engine, error) {
-	return pebble.Open(dir, pebble.Options{Node: nodeHandle})
+	return pebble.Open(dir, pebble.Options{})
 }

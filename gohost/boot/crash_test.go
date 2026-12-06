@@ -33,7 +33,7 @@ func TestCrash(t *testing.T) {
 	if os.Getenv("H5_CRASH") != "" {
 		t.Skip("in the child")
 	}
-	l := newLayout(t, "", "")
+	l := newLayout(t, "")
 	for _, c := range []struct {
 		point string
 		whole bool // a record is written: the instance exists after the crash
@@ -73,7 +73,7 @@ func TestCrash(t *testing.T) {
 				if err := p.Recover(bg, "ov1"); err != nil {
 					t.Fatal(err)
 				}
-				if n := rows(t, p, "ov1"); n != 23 {
+				if n := rows(t, p, "ov1"); n != 20 {
 					t.Errorf("%d rows", n)
 				}
 				if _, err := m.Create(bg, "ov1", l.ov); !errors.Is(err, ErrExists) {
@@ -88,7 +88,7 @@ func TestCrash(t *testing.T) {
 			if _, ok, _ := s.Record(store.InstanceKey("ov1")); !ok || in.Handle != "ov1" {
 				t.Fatal("not made")
 			}
-			if n := rows(t, p, "ov1"); n != 23 {
+			if n := rows(t, p, "ov1"); n != 20 {
 				t.Errorf("%d rows", n)
 			}
 		})

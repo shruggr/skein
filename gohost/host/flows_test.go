@@ -8,10 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/ipfs/go-cid"
+
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
 // hostErr: the host's JSON error body.
@@ -34,8 +37,7 @@ func wantErr(t testing.TB, r reply, status int, code string) {
 	}
 }
 
-// The host's own answers: a path that names no instance, a leftover set, a signed request, and the
-// node's register row from HTTP (the kernel's 403).
+// The host's own answers: a path that names no instance, a leftover set, a signed request.
 func TestHostAnswers(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
@@ -51,8 +53,6 @@ func TestHostAnswers(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantErr(t, r, 400, "ERR_AUTH_MALFORMED") // WP-H9: the module gathers the x-bsv-auth-* headers; one alone is malformed
-		r = v.post("/@chain/chain/register?watcher=app&callback=next/svc", v.spend())
-		wantErr(t, r, 403, "ERR_SERVICE")
 		// the kernel's own refusals, written in the host's shape
 		wantErr(t, v.get("/@app/nothing"), 404, "ERR_NOT_FOUND")
 	})
@@ -120,9 +120,10 @@ func TestReadyTimeout(t *testing.T) {
 	})
 }
 
-// A recheck's 409 at COMMIT: two /spend checked on one state; the first commits (next/spent), the
-// second is refused by its recheck, as the kernel gave it.
-func TestRecheckRefusal(t *testing.T) {
+// No recheck (design-agreed-2026-12-05 2b): two /spend checked on one state (the row's check
+// `unspent` reads next/spent); the first commits (next/spent), the second's COMMIT is `again` (the
+// head moved) and its CHECK again refuses 409, as the kernel gave it.
+func TestSpendAgain(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
 		v.app("app", true)
@@ -163,9 +164,9 @@ func hold(t testing.TB, v *env, h string) func() {
 	return func() { once.Do(func() { close(out) }) }
 }
 
-// Submissions through the real overlay: the STEAK after the callback; a repeat (the node's
-// ERR_KNOWN) gets the same STEAK and nothing more is written; the node's broadcast reached the
-// recorder; a conflicting spend gets the node's 409 ERR_SPENT; a body that is not a BEEF the gate's
+// Submissions through the real overlay: the STEAK; a repeat gets the same STEAK and is not broadcast
+// again; the chain's broadcast reached the recorder; a conflicting spend gets the chain's 409
+// ERR_SPENT; a body that is not a BEEF the gate's
 // refusal; a root row unsigned the kernel's 401.
 func TestOverlaySubmit(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
@@ -182,14 +183,12 @@ func TestOverlaySubmit(t *testing.T) {
 		if v.rec.count() != 1 {
 			t.Fatalf("broadcasts %d", v.rec.count())
 		}
-		v.exactly("ov", "overlay/chain", 10*time.Second)
-		before := len(v.doors("ov", "overlay/chain"))
 		again := v.post("/@ov/overlay/submit", token)
 		if again.status != 200 || !bytes.Equal(again.body, r.body) {
 			t.Fatalf("repeat %s", again)
 		}
-		if n := len(v.doors("ov", "overlay/chain")); n != before || v.rec.count() != 1 {
-			t.Fatalf("the repeat wrote: %d entries, %d broadcasts", n, v.rec.count())
+		if v.rec.count() != 1 {
+			t.Fatalf("the repeat broadcast: %d", v.rec.count())
 		}
 		other := tokenOf(t, v, f, 0, 2) // the same output, spent again
 		wantErr(t, v.post("/@ov/overlay/submit", other), 409, "ERR_SPENT")
@@ -208,94 +207,24 @@ func TestOverlaySubmit(t *testing.T) {
 	})
 }
 
-// The hand-off rows of the test app: no `answer` → the node's registration answer at once; a
-// watcher that refuses its event → the answer read's answer; the wait past AnswerWait → 202, then
-// the event is delivered (waited for) and a repeat (ERR_KNOWN) is answered from the instance.
-func TestHandOffRows(t *testing.T) {
-	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		v := newEnv(t, b, opt{answerWait: 500 * time.Millisecond})
-		v.app("app", true)
-		r := v.post("/@app/submit", v.spend())
-		if m, err := dagcbor.Map(r.body); r.status != 200 || err != nil || m["txids"] == nil {
-			t.Fatalf("%s", r)
-		}
-		r = v.post("/@app/submit-no", v.spend())
-		if m, err := dagcbor.Map(r.body); r.status != 200 || err != nil || m["read"] != "/read" {
-			t.Fatalf("%s", r)
-		}
-		beef := v.spend()
-		heard := len(v.doors("app", "next/svc"))
-		release := hold(t, v, "app")
-		r = v.post("/@app/submit-ans", beef)
-		release()
-		if s, _, _ := hostErr(t, r); r.status != 202 || s != "accepted" {
-			t.Fatalf("%s", r)
-		}
-		// The event is delivered once the instance's turn is free: waited for as the event, not on a
-		// clock (F1b: the repeat's own 500 ms is the instance's to hear it in, and a loaded machine
-		// may take longer to commit it after the hold).
-		for deadline := time.Now().Add(10 * time.Second); len(v.doors("app", "next/svc")) == heard; time.Sleep(10 * time.Millisecond) {
-			if time.Now().After(deadline) {
-				t.Fatal("the instance did not hear the event within 10 s")
-			}
-		}
-		r = v.post("/@app/submit-ans", beef)
-		if m, err := dagcbor.Map(r.body); r.status != 200 || err != nil || m["read"] != "/read" {
-			t.Fatalf("repeat %s", r)
-		}
-		v.exactly("app", "next/svc", 10*time.Second)
-	})
-}
-
-// A client gone while the node's turn is held: nothing at the node. A client gone while waiting for
-// the instance: the event is still delivered.
-func TestClientGone(t *testing.T) {
-	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		v := newEnv(t, b, opt{})
-		v.app("app", true)
-		addr := "chain/watch/app/next/svc"
-		first, second := v.spend(), v.spend() // the headers taken before the node's turn is held
-		release := hold(t, v, "chain")
-		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		_, err := v.do(ctx, "POST", "/@app/submit-ans", first, nil)
-		cancel()
-		if err == nil {
-			t.Fatal("the request was answered while the node's turn was held")
-		}
-		time.Sleep(200 * time.Millisecond)
-		release()
-		time.Sleep(300 * time.Millisecond)
-		if n := len(v.nodeEvents(addr)); n != 0 {
-			t.Fatalf("the node registered %d", n)
-		}
-		release = hold(t, v, "app")
-		ctx, cancel = context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		_, err = v.do(ctx, "POST", "/@app/submit-ans", second, nil)
-		cancel()
-		if err == nil {
-			t.Fatal("answered while the instance's turn was held")
-		}
-		release()
-		v.exactly("app", "next/svc", 10*time.Second)
-	})
-}
-
 // Many requests at once (-race): reads of one instance overlapping its commits; commits of one
-// instance one at a time; submissions to many instances, each watcher exactly once.
+// instance one at a time; submissions to many instances of the fixture app txstatus, each written,
+// each pinged by the follower.
 func TestConcurrent(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
+		v.app("appa", true)
 		const apps = 8
 		names := make([]string, apps)
 		for i := range names {
-			names[i] = "app" + string(rune('a'+i))
-			v.app(names[i], true)
+			names[i] = "ts" + string(rune('a'+i))
+			v.txstatus(names[i])
 		}
-		beefs := make([][]byte, 4*apps)
-		f := v.chain.Fund(len(beefs))
+		txs := make([]*transaction.Transaction, 4*apps)
+		f := v.chain.Fund(len(txs))
 		v.headers(v.chain.Mine(f))
-		for i := range beefs {
-			beefs[i] = spendOf(t, v, f, uint32(i))
+		for i := range txs {
+			txs[i] = v.chain.Spend(f, uint32(i), 900, nil)
 		}
 		var wg sync.WaitGroup
 		errs := make(chan string, 1000)
@@ -328,11 +257,11 @@ func TestConcurrent(t *testing.T) {
 				}
 			}()
 		}
-		for i, beef := range beefs {
+		for i, tx := range txs {
 			cw.Add(1)
 			go func() {
 				defer cw.Done()
-				r, err := v.do(context.Background(), "POST", "/@"+names[i%apps]+"/submit-ans", beef, nil)
+				r, err := v.do(context.Background(), "POST", "/@"+names[i%apps]+"/txstatus/submit", chaintest.BEEF(t, tx), nil)
 				if err != nil || r.status != 200 {
 					errs <- "submit " + r.String()
 				}
@@ -345,8 +274,11 @@ func TestConcurrent(t *testing.T) {
 		for e := range errs {
 			t.Error(e)
 		}
-		for _, n := range names {
-			v.exactly(n, "next/svc", 10*time.Second)
+		for i, tx := range txs {
+			v.wantStatus(names[i%apps], *tx.TxID(), "pending")
+		}
+		if v.rec.count() != len(txs) {
+			t.Fatalf("%d broadcasts, want %d", v.rec.count(), len(txs))
 		}
 	})
 }
@@ -380,7 +312,6 @@ func TestConcurrentOverlay(t *testing.T) {
 		for e := range errs {
 			t.Error(e)
 		}
-		v.exactly("ov", "overlay/chain", 10*time.Second)
 	})
 }
 

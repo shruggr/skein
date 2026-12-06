@@ -10,7 +10,7 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
-	chain "github.com/shruggr/skein/gohost/chainsvc"
+	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/kernel"
@@ -38,9 +38,9 @@ func engine(t testing.TB) *kernel.Engine {
 }
 
 func eachStore(t *testing.T, f func(t *testing.T, s store.Engine)) {
-	t.Run("mem", func(t *testing.T) { f(t, mem.New("node")) })
+	t.Run("mem", func(t *testing.T) { f(t, mem.New()) })
 	t.Run("pebble", func(t *testing.T) {
-		p, err := pebble.Open(filepath.Join(t.TempDir(), "db"), pebble.Options{Node: "node"})
+		p, err := pebble.Open(filepath.Join(t.TempDir(), "db"), pebble.Options{})
 		if err != nil {
 			t.Fatal(err)
 		}

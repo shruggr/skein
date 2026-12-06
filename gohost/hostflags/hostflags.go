@@ -1,6 +1,6 @@
 // Package hostflags: the `run` flags every binary built on the host shares (the stock `skein` and
 // each product binary: skein-opns, later Open Exchange's), defined once so they read the same
-// everywhere — the home, the shared key, listening, the node, the domain, host names, the network, the header
+// everywhere — the home, the shared key, listening, the domain, host names, the network, the header
 // source, the broadcaster, the pool, the store, request and session bounds, the log level — and what
 // they make: a host.Config, a logger, the header follower, the broadcast service.
 //
@@ -27,7 +27,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction/broadcaster"
 
 	"github.com/shruggr/skein/gohost/auth"
-	"github.com/shruggr/skein/gohost/boot"
 	"github.com/shruggr/skein/gohost/broadcast"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/headers"
@@ -41,8 +40,6 @@ type Run struct {
 	Home      string
 	KeyFile   string // -key-file: the shared-key host mode's key (SKEIN_KEY_FILE); none: the home's master key
 	Listen    string
-	Node      string
-	NodeImage string
 	Domain    string
 	Network   string
 	Headers   string
@@ -93,12 +90,10 @@ func Register(fs *flag.FlagSet, home string) *Run {
 	fs.StringVar(&r.Home, "home", home, "the home: store/, master.key, network, host.sock (SKEIN_HOME)")
 	fs.StringVar(&r.KeyFile, "key-file", os.Getenv("SKEIN_KEY_FILE"), "the shared-key host mode: every instance's key is the key in this file (64 hex digits; read, never made; refused on a home holding master.key) (SKEIN_KEY_FILE); none: a key per instance, derived from the home's master.key")
 	fs.StringVar(&r.Listen, "listen", "127.0.0.1:8080", "the HTTP address")
-	fs.StringVar(&r.Node, "node", boot.DefaultNode, "the chain node's handle")
-	fs.StringVar(&r.NodeImage, "node-image", "", "on a home with no node: the image it is made from (etc/apps.json installs the chain app); none: the host runs no chain node")
 	fs.StringVar(&r.Domain, "domain", "localhost", "the domain written into every new instance's genesis")
 	fs.StringVar(&r.Network, "network", "", "main, test or regtest: written into a new home and checked on every later start (none: the home's own; a new home is then regtest)")
 	fs.StringVar(&r.Headers, "headers", "", "a chaintracks service the header follower reads raw headers from (go-chaintracks' client: the URL under which /v2/... is served, e.g. http://127.0.0.1:3014/chaintracks); none: no header follower")
-	fs.StringVar(&r.Arc, "arc", "", "the broadcaster (an ARC/Arcade API: POST /tx, GET /tx/<txid>) every transaction the node holds unproven is sent to, through go-sdk's ARC client; none: broadcasts are sent nowhere (needs -arc-events)")
+	fs.StringVar(&r.Arc, "arc", "", "the broadcaster (an ARC/Arcade API: POST /tx, GET /tx/<txid>) every transaction the chain holds unproven is sent to, through go-sdk's ARC client; none: broadcasts are sent nowhere (needs -arc-events)")
 	fs.StringVar(&r.ArcEvents, "arc-events", "", "the broadcaster's status stream (Arcade's /events; its SSE listener), read with 1sat-stack's arcadeclient (needs -arc)")
 	fs.StringVar(&r.ArcToken, "arc-token", "", "the callback token the broadcaster scopes its stream by; none: <home>/arc.token, made once")
 	fs.Var(&r.P2PListen, "p2p-listen", "a multiaddr the libp2p node of an instance serving a topic listens on (repeatable; every further node in this process: the same interfaces, OS-chosen ports); none: no libp2p, the host as before")
@@ -157,7 +152,7 @@ func (r *Run) Logger(w io.Writer) (*slog.Logger, error) {
 // Config: the host.Config the flags give (Listen as given: a product serving its own listener sets
 // it to "" itself).
 func (r *Run) Config(log *slog.Logger) host.Config {
-	return host.Config{Home: r.Home, KeyFile: r.KeyFile, Listen: r.Listen, Node: r.Node, NodeImage: r.NodeImage, Domain: r.Domain, Network: r.Network,
+	return host.Config{Home: r.Home, KeyFile: r.KeyFile, Listen: r.Listen, Domain: r.Domain, Network: r.Network,
 		Kernels: r.Kernels, KernelMemory: r.KernelMemory, Cache: r.Cache, MaxBody: r.MaxBody,
 		AnswerWait: r.AnswerWait, RequestTimeout: r.RequestTimeout, Log: log,
 		MaxSessions: r.MaxSessions, MaxSessionsPerInstance: r.MaxPerInstance, SessionIdle: r.SessionIdle,
@@ -165,13 +160,10 @@ func (r *Run) Config(log *slog.Logger) host.Config {
 }
 
 // StartHeaders: the header follower over -headers, started on h (nil, nil when -headers is not
-// given). It needs the host's chain node.
+// given).
 func (r *Run) StartHeaders(ctx context.Context, h *host.Host, log *slog.Logger) (*headers.Follower, error) {
 	if r.Headers == "" {
 		return nil, nil
-	}
-	if h.Chain() == nil {
-		return nil, errors.New("-headers: this host runs no chain node (give -node-image on the start that makes it)")
 	}
 	f, err := headers.New(headers.Config{Chain: h.Chain(), Source: ctclient.New(r.Headers), Log: log})
 	if err != nil {

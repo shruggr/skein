@@ -17,8 +17,6 @@ import (
 
 // Engine is an in-memory database.
 type Engine struct {
-	node string
-
 	mu       sync.RWMutex
 	blocks   map[string][]byte
 	members  map[string]map[string]struct{}
@@ -30,13 +28,9 @@ type Engine struct {
 	chainKeys    map[string][]byte
 }
 
-// New: an empty engine; node is the install's node handle (the view gate reads it).
-func New(node string) *Engine {
-	if err := store.CheckName(node); err != nil {
-		panic("mem.New: the node handle: " + err.Error())
-	}
+// New: an empty engine.
+func New() *Engine {
 	return &Engine{
-		node:     node,
 		blocks:   map[string][]byte{},
 		members:  map[string]map[string]struct{}{},
 		pointers: map[string]map[string][]byte{},
@@ -57,24 +51,10 @@ func clone(b []byte) []byte {
 	return append([]byte{}, b...)
 }
 
-func (e *Engine) fallbacks(set string, view bool) []string {
-	if view && set != e.node {
-		return []string{e.node}
-	}
-	return nil
-}
-
 // holdsLocked: with e.mu held.
-func (e *Engine) holdsLocked(set string, fb []string, k string) bool {
-	if _, ok := e.members[set][k]; ok {
-		return true
-	}
-	for _, f := range fb {
-		if _, ok := e.members[f][k]; ok {
-			return true
-		}
-	}
-	return false
+func (e *Engine) holdsLocked(set string, k string) bool {
+	_, ok := e.members[set][k]
+	return ok
 }
 
 func (e *Engine) pointer(set, name string) ([]byte, bool) {
@@ -88,14 +68,14 @@ func (e *Engine) Writer(set string) (store.Store, error) {
 	if err := store.CheckName(set); err != nil {
 		return nil, err
 	}
-	return &writer{e: e, set: set, fb: e.fallbacks(set, false)}, nil
+	return &writer{e: e, set: set}, nil
 }
 
 func (e *Engine) View(set string) (store.View, error) {
 	if err := store.CheckName(set); err != nil {
 		return nil, err
 	}
-	return &view{e: e, set: set, fb: e.fallbacks(set, true)}, nil
+	return &view{e: e, set: set}, nil
 }
 
 func (e *Engine) Record(k []byte) ([]byte, bool, error) {
@@ -205,7 +185,6 @@ func keyRange(m map[string][]byte, lo, hi []byte, limit int, reverse bool) []sto
 type view struct {
 	e   *Engine
 	set string
-	fb  []string
 
 	mu       sync.Mutex
 	taken    bool
@@ -270,7 +249,7 @@ func (v *view) Get(cid []byte) ([]byte, bool, error) {
 	k := string(cid)
 	v.e.mu.RLock()
 	defer v.e.mu.RUnlock()
-	if !v.e.holdsLocked(v.set, v.fb, k) {
+	if !v.e.holdsLocked(v.set, k) {
 		return nil, false, nil
 	}
 	return clone(v.e.blocks[k]), true, nil
@@ -279,7 +258,7 @@ func (v *view) Get(cid []byte) ([]byte, bool, error) {
 func (v *view) Has(cid []byte) (bool, error) {
 	v.e.mu.RLock()
 	defer v.e.mu.RUnlock()
-	return v.e.holdsLocked(v.set, v.fb, string(cid)), nil
+	return v.e.holdsLocked(v.set, string(cid)), nil
 }
 
 func (v *view) Pointer(name string) ([]byte, bool, error) {
@@ -318,7 +297,6 @@ type keyOp struct {
 type writer struct {
 	e   *Engine
 	set string
-	fb  []string
 	tx  *batch
 }
 
@@ -331,7 +309,7 @@ func (w *writer) Get(cid []byte) ([]byte, bool, error) {
 	}
 	w.e.mu.RLock()
 	defer w.e.mu.RUnlock()
-	if !w.e.holdsLocked(w.set, w.fb, k) {
+	if !w.e.holdsLocked(w.set, k) {
 		return nil, false, nil
 	}
 	return clone(w.e.blocks[k]), true, nil
@@ -345,7 +323,7 @@ func (w *writer) Has(cid []byte) (bool, error) {
 	}
 	w.e.mu.RLock()
 	defer w.e.mu.RUnlock()
-	return w.e.holdsLocked(w.set, w.fb, string(cid)), nil
+	return w.e.holdsLocked(w.set, string(cid)), nil
 }
 
 func (w *writer) Put(cid, data []byte) error {

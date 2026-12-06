@@ -66,12 +66,12 @@ func eachEngine(t *testing.T, f func(t *testing.T, e *kernel.Engine)) {
 
 // eachStore: the in-memory store and Pebble in a temp dir (node handle "node").
 func eachStore(t *testing.T, f func(t *testing.T, s store.Engine)) {
-	t.Run("mem", func(t *testing.T) { f(t, mem.New("node")) })
+	t.Run("mem", func(t *testing.T) { f(t, mem.New()) })
 	t.Run("pebble", func(t *testing.T) { f(t, pebbleStore(t)) })
 }
 
 func pebbleStore(t testing.TB) *pebble.Engine {
-	p, err := pebble.Open(t.TempDir(), pebble.Options{Node: "node"})
+	p, err := pebble.Open(t.TempDir(), pebble.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

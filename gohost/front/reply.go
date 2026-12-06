@@ -61,7 +61,7 @@ type errorBody struct {
 	Description string `json:"description"`
 }
 
-// acceptedBody: 202 — committed (or recorded at the node), the answer not known here yet.
+// acceptedBody: 202 — committed, the answer not known here yet.
 type acceptedBody struct {
 	Status      string `json:"status"`
 	Description string `json:"description"`

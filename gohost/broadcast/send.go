@@ -1,74 +1,38 @@
 package broadcast
 
 import (
+	"context"
 	"fmt"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
-	"github.com/ipfs/go-cid"
-	mh "github.com/multiformats/go-multihash"
 
 	"github.com/shruggr/skein/gohost/host"
 )
 
-// bitcoinTx: the multicodec of a bitcoin-tx block (its CID's multihash is the txid's double SHA-256).
-const bitcoinTx = 0xb1
-
-// txCID: the bitcoin-tx CID of a txid (display hex, as the facts name it).
-func txCID(txid string) (cid.Cid, error) {
-	h, err := chainhash.NewHashFromHex(txid)
+// build: the queued transaction with the source transaction of every input the chain holds (so
+// go-sdk posts it in Extended Format: chain.Service.Tx), and its inputs' txids.
+func build(ctx context.Context, h *host.Host, txid string) (*transaction.Transaction, []string, error) {
+	id, err := chainhash.NewHashFromHex(txid)
 	if err != nil {
-		return cid.Undef, err
+		return nil, nil, err
 	}
-	m, err := mh.Encode(h[:], mh.DBL_SHA2_256)
-	if err != nil {
-		return cid.Undef, err
-	}
-	return cid.NewCidV1(bitcoinTx, m), nil
-}
-
-// raw: a transaction's bytes from the store, as the node holds them.
-func raw(h *host.Host, txid string) (*transaction.Transaction, error) {
-	c, err := txCID(txid)
-	if err != nil {
-		return nil, err
-	}
-	v, err := h.Store().View(h.Chain().Node())
-	if err != nil {
-		return nil, err
-	}
-	defer v.Close()
-	b, ok, err := v.Get(c.Bytes())
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("the node holds no transaction %s", txid)
-	}
-	return transaction.NewTransactionFromBytes(b)
-}
-
-// build: the queued transaction with every input's source transaction set from the node's blocks
-// (so go-sdk posts it in Extended Format), and its inputs' txids.
-func build(h *host.Host, txid string) (*transaction.Transaction, []string, error) {
-	tx, err := raw(h, txid)
+	tx, err := h.Chain().Tx(ctx, *id)
 	if err != nil {
 		return nil, nil, err
 	}
 	var parents []string
-	seen := map[string]*transaction.Transaction{}
+	seen := map[string]bool{}
 	for _, in := range tx.Inputs {
 		p := in.SourceTXID.String()
-		src, ok := seen[p]
-		if !ok {
-			if src, err = raw(h, p); err != nil {
-				return nil, nil, fmt.Errorf("the parent %s of %s: %w", p, txid, err)
-			}
-			seen[p] = src
+		if in.SourceTransaction == nil {
+			return nil, nil, fmt.Errorf("the parent %s of %s is not held", p, txid)
+		}
+		if !seen[p] {
+			seen[p] = true
 			parents = append(parents, p)
 		}
-		in.SourceTransaction = src
 	}
 	return tx, parents, nil
 }
@@ -131,7 +95,7 @@ func (s *Service) sendDue() time.Time {
 
 // post: one row posted through the Broadcaster (outside the lock).
 func (s *Service) post(h *host.Host, txid string) {
-	tx, parents, err := build(h, txid)
+	tx, parents, err := build(s.ctx, h, txid)
 	s.mu.Lock()
 	it := s.items[txid]
 	if it == nil || it.taken {

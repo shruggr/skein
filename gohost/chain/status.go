@@ -114,7 +114,7 @@ func (s *Service) say(t *txn, txid chainhash.Hash, fields map[string]any) error 
 	t.changed = append(t.changed, txid)
 	switch fields["status"] {
 	case "pending", "seen":
-		t.wantBroadcast(txid)
+		t.wantBroadcast(txid, t.facts[TxName(txid)].latest.Version)
 	}
 	return s.restateOutputs(t, txid)
 }

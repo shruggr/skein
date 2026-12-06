@@ -24,8 +24,8 @@ type Card struct {
 	Claimed bool `json:"claimed"`
 }
 
-// ErrNoCard: Options.Card's answer for a handle that is an instance here and has no card (the chain
-// node: the released host had no instance for its chain). Answered as no instance (404 ERR_NO_INSTANCE).
+// ErrNoCard: Options.Card's answer for a handle that is an instance here and has no card. Answered as
+// no instance (404 ERR_NO_INSTANCE).
 var ErrNoCard = errors.New("front: no instance card for this handle")
 
 // isCard: whether a request is the card's — a GET whose route (the path past `/@<handle>`, or the path

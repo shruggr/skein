@@ -8,7 +8,7 @@ import (
 	"github.com/shruggr/skein/gohost/store/storetest"
 )
 
-var engine = storetest.Engine{New: func(testing.TB) store.Engine { return mem.New(storetest.Node) }}
+var engine = storetest.Engine{New: func(testing.TB) store.Engine { return mem.New() }}
 
 func TestConformance(t *testing.T) { storetest.Run(t, engine) }
 

@@ -37,8 +37,9 @@ type Service struct {
 	c   Config
 	log *slog.Logger
 
-	mu   sync.Mutex // the service's own writes (headers, proofs, rejections), one at a time
-	seen seenTxids  // the txids validated lately (validate.go)
+	mu     sync.Mutex             // the service's own writes (headers, proofs, rejections), one at a time
+	seen   recent[chainhash.Hash] // the txids validated lately (validate.go)
+	handed recent[Handoff]        // the hand-offs made lately (after)
 
 	verifies atomic.Int64 // spv.Verify calls (tests)
 }
@@ -55,17 +56,26 @@ func New(c Config) (*Service, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Service{st: c.Store, net: c.Network, c: c, log: log}, nil
+	s := &Service{st: c.Store, net: c.Network, c: c, log: log}
+	s.seen.max, s.handed.max = SeenMax, HandedMax
+	return s, nil
 }
 
 // after: a save's names fired, its transactions handed to the broadcaster.
-func (s *Service) after(fired []string, bc []chainhash.Hash) {
+//
+// A hand-off is made once per (txid, version of its status fact): two instances committing the same
+// BEEF at once both write the same version (the idempotent restatement, txn.emit) and both saves
+// report it; the broadcaster is handed it once. A later version asking again (seen: reorged; pending
+// again: revived) is a new hand-off.
+func (s *Service) after(fired []string, bc []Handoff) {
 	if s.c.Fired != nil && len(fired) > 0 {
 		s.c.Fired(fired)
 	}
 	if s.c.Broadcast != nil {
-		for _, txid := range bc {
-			s.c.Broadcast(txid)
+		for _, h := range bc {
+			if s.handed.add(h) {
+				s.c.Broadcast(h.Txid)
+			}
 		}
 	}
 }
@@ -187,7 +197,7 @@ func (s *Service) Reject(_ context.Context, txid chainhash.Hash, reason string) 
 // Refill: on start, every held transaction whose latest status is pending or seen handed to the
 // broadcaster again (a save whose hand-off a crash cut short; plan B4.7). → how many.
 func (s *Service) Refill(context.Context) (int, error) {
-	var out []chainhash.Hash
+	var out []Handoff
 	err := s.read(func(t *txn) error {
 		rows, err := t.latestUnder(TxPrefix)
 		if err != nil {
@@ -200,7 +210,7 @@ func (s *Service) Refill(context.Context) (int, error) {
 				if err != nil {
 					return err
 				}
-				out = append(out, txid)
+				out = append(out, Handoff{txid, r.Version})
 			}
 		}
 		return nil

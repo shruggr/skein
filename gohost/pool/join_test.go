@@ -10,7 +10,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/ipfs/go-cid"
 
-	chain "github.com/shruggr/skein/gohost/chainsvc"
+	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store"
@@ -71,7 +71,8 @@ func statusOf(t testing.TB, svc *chain.Service, tx *transaction.Transaction) any
 // checked before the first committed, loses the chain's condition at its COMMIT (the store's
 // ErrRefused, the kernel's -3 → `again`): nothing of its batch is written, its BEEF block included;
 // its CHECK runs again inside the turn and refuses with the chain's reject naming the spender; the
-// chain holds nothing of it; a `failed` notice follows (I3). A transaction the chain already holds spent is
+// chain holds nothing of it; the kernel stays the writer (no `failed` notice: its save rolled back in
+// place). A transaction the chain already holds spent is
 // refused at the CHECK. The kernel reads the chain's fact through the one read (`events` with source
 // `chain`) on a view.
 func TestJoin(t *testing.T) {
@@ -119,7 +120,7 @@ func TestJoin(t *testing.T) {
 			if n := logLen(t, p, "ts"); n != n0+1 {
 				t.Fatalf("log %d, want %d", n, n0+1)
 			}
-			if got := len(rec.of("ts", "failed")); got != 1 {
+			if got := len(rec.of("ts", "failed")); got != 0 { // `again` rolled back in place: no emit was lost
 				t.Fatalf("%d failed notices", got)
 			}
 			// The whole batch dropped, blocks included; the chain holds nothing of b.

@@ -1,3 +1,9 @@
+//go:build step5
+
+// Not built: step 5 (design-agreed-2026-12-05): this app is not ported to the host's chain service yet (apptest.NotPorted).
+// These tests drove the app over the chain node, which is gone (plan-chain-slice-go.md G5); they come
+// back, ported or removed, with the app.
+
 package slice
 
 // The importer (agent-env plans/opns-overlay/plan-real-chain.md 3.3; build-real-chain-1.md 1b) end

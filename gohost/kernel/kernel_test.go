@@ -291,7 +291,7 @@ func TestProgramsAndTraps(t *testing.T) {
 	for i, e := range es {
 		t.Run(names[i], func(t *testing.T) {
 			k := newKernel(t, e)
-			s := mem.New("chain")
+			s := mem.New()
 			w, _ := s.Writer("a")
 			if err := k.Open(w, quiet); err != nil {
 				t.Fatal(err)
@@ -337,7 +337,7 @@ func TestProgramsAndTraps(t *testing.T) {
 func TestProgramInstancesClosed(t *testing.T) {
 	next := readFile(t, "kernel-zig/test/call/next.wasm")
 	eachEngine(t, func(t *testing.T, e *Engine) {
-		s := mem.New("chain")
+		s := mem.New()
 		var ks [2]*Kernel
 		var progs [2]cid.Cid
 		for i := range ks {
@@ -384,7 +384,7 @@ func (f failingStore) Get([]byte) ([]byte, bool, error) {
 // works.
 func TestStoreFaultKillsTheKernel(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
-		s := mem.New("chain")
+		s := mem.New()
 		k := newKernel(t, e)
 		w, _ := s.Writer("a")
 		if err := k.Open(w, quiet); err != nil {
@@ -445,7 +445,7 @@ func TestPeerRequests(t *testing.T) {
 func TestConcurrentKernels(t *testing.T) {
 	next := readFile(t, "kernel-zig/test/call/next.wasm")
 	eachEngine(t, func(t *testing.T, e *Engine) {
-		s := mem.New("chain")
+		s := mem.New()
 		const n = 8
 		ks := make([]*Kernel, n)
 		ps := make([]cid.Cid, n)

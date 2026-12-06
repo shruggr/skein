@@ -12,7 +12,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/ipfs/go-cid"
 
-	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
 )
@@ -119,22 +118,22 @@ func (e *env) has(h string, c cid.Cid) bool {
 
 // row: one row of the `events` op.
 type row struct {
-	place  chain.Place
+	place  pool.Place
 	record map[string]any
 }
 
-func placeOf(x any) (chain.Place, bool) {
+func placeOf(x any) (pool.Place, bool) {
 	m, ok := x.(map[string]any)
 	if !ok {
-		return chain.Place{}, false
+		return pool.Place{}, false
 	}
 	s, oks := m["s"].(int64)
 	i, oki := m["i"].(int64)
 	th, okt := m["thread"].(cid.Cid)
-	return chain.Place{S: s, I: i, Thread: th}, oks && oki && okt
+	return pool.Place{S: s, I: i, Thread: th}, oks && oki && okt
 }
 
-func less(a, b chain.Place) bool { return a.S < b.S || a.S == b.S && a.I < b.I }
+func less(a, b pool.Place) bool { return a.S < b.S || a.S == b.S && a.I < b.I }
 
 func (e *env) eventsOf(h string, q map[string]any) []row {
 	e.t.Helper()
@@ -168,80 +167,14 @@ func (e *env) fact(h, name string) *row {
 }
 
 // verdict: the overlay's latest verdict on tx in h ("" none), and its place.
-func (e *env) verdict(h string, tx *transaction.Transaction) (string, chain.Place) {
+func (e *env) verdict(h string, tx *transaction.Transaction) (string, pool.Place) {
 	e.t.Helper()
 	r := e.fact(h, "overlay/topic/tx/"+hexID(tx))
 	if r == nil {
-		return "", chain.Place{}
+		return "", pool.Place{}
 	}
 	v, _ := r.record["verdict"].(string)
 	return v, r.place
-}
-
-// delivered: h's marker for the overlay's callback (nil: nothing delivered).
-func (e *env) delivered(h string) *chain.Place {
-	e.t.Helper()
-	var p *chain.Place
-	e.view(h, func(c *pool.Call, ok func(kernel.Reply, error) any) {
-		if x, good := placeOf(ok(c.Op("delivered", map[string]any{"name": callback}))); good {
-			p = &x
-		}
-	})
-	return p
-}
-
-// addr: h's watcher address at the node.
-func addr(h string) string { return chain.WatchAddress(h, callback) }
-
-// nodeEvents: the node's events for h's watcher, oldest first.
-func (e *env) nodeEvents(h string) []row { return e.events(node, addr(h)) }
-
-// doors: the places of h's log entries that logged a node event, in log order.
-func (e *env) doors(h string) []chain.Place {
-	e.t.Helper()
-	var out []chain.Place
-	for _, x := range e.entriesAfter(h, -1) {
-		if x.name() == callback {
-			if p, ok := placeOf(x.door()["place"]); ok {
-				out = append(out, p)
-			}
-		}
-	}
-	return out
-}
-
-// settle: WaitLatest of h's address within d.
-func (e *env) settle(h string, d time.Duration) {
-	e.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), d)
-	defer cancel()
-	if _, err := e.h.Deliver().WaitLatest(ctx, addr(h)); err != nil {
-		e.t.Fatalf("%s: %v", addr(h), err)
-	}
-}
-
-// exactly: h's log holds every node event of its address once, in the node's order, and its
-// marker is the last (none: nothing delivered, no event).
-func (e *env) exactly(h string) {
-	e.t.Helper()
-	e.settle(h, 5*time.Minute)
-	want := e.nodeEvents(h)
-	got := e.doors(h)
-	if len(got) != len(want) {
-		e.t.Fatalf("%s: logged %d events, the node holds %d", h, len(got), len(want))
-	}
-	for i := range want {
-		if got[i] != want[i].place {
-			e.t.Fatalf("%s: event %d logged at %v, the node's is at %v", h, i, got[i], want[i].place)
-		}
-	}
-	m := e.delivered(h)
-	switch {
-	case len(want) == 0 && m != nil:
-		e.t.Fatalf("%s: a marker %v with no event", h, *m)
-	case len(want) > 0 && (m == nil || *m != want[len(want)-1].place):
-		e.t.Fatalf("%s: marker %v, the node's last %v", h, m, want[len(want)-1].place)
-	}
 }
 
 // quiet: no queue left in the pool.
@@ -260,18 +193,6 @@ func (e *env) payload(h string, x entry) map[string]any {
 	r, _ := e.getRec(h, c).(map[string]any)
 	p, _ := r["payload"].(map[string]any)
 	return p
-}
-
-// registers: the payloads of the node's register arrivals among es.
-func (e *env) registers(es []entry) []map[string]any {
-	e.t.Helper()
-	var out []map[string]any
-	for _, x := range es {
-		if p := e.payload(node, x); p != nil && p["path"] == "/chain/register" {
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 // ------------------------------------------------------------------ answers

@@ -6,13 +6,13 @@ package broadcast
 // taken by the broadcaster, or refused as invalid.
 //
 //   - taken: the broadcaster answered a post of it with success, or reported any status of it that is
-//     not a rejection (the stream, a reconcile's or a stream event's GetStatus, a Take), or the node
+//     not a rejection (the stream, a reconcile's or a stream event's GetStatus, a Take), or the chain
 //     states it `mined`;
-//   - refused: a rejection word (REJECTED, INVALID, MALFORMED: isRejection) taken for it, or the node
-//     states it `rejected`; Reason is the word (the node's fact's `reason`).
+//   - refused: a rejection word (REJECTED, INVALID, MALFORMED: isRejection) taken for it, or the chain
+//     states it `rejected`; Reason is the word (the chain's fact's `reason`).
 //
 // A failed post (busy, not final, the network) is neither: the row is posted again and the wait goes
-// on. What is known already answers at once: the row's outcome in this process, else the node's latest
+// on. What is known already answers at once: the row's outcome in this process, else the chain's latest
 // `chain/tx/<txid>` fact when it is `mined` or `rejected`. The hold is registered before that read, so
 // nothing between is missed. Holds are in memory only, keyed by txid; nothing times them out: the
 // caller's context ends a wait (its hold dropped, nothing kept), and Close ends every wait.
@@ -23,7 +23,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/shruggr/skein/gohost/pool"
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 )
 
 // Taken: the outcome of this host's broadcast of a transaction.
@@ -71,7 +71,7 @@ func (s *Service) WaitTaken(ctx context.Context, txid string) (Taken, error) {
 	s.mu.Unlock()
 	defer s.drop(txid, ho)
 
-	if out, ok, err := s.settled(ctx, txid); err != nil {
+	if out, ok, err := s.settled(txid); err != nil {
 		return Taken{}, err
 	} else if ok {
 		return out, nil
@@ -105,7 +105,7 @@ func (s *Service) drop(txid string, ho hold) {
 
 // releaseLocked: txid's outcome known: kept on its row (while it is queued) and given to every wait
 // held on it. A row's first outcome stays: a later status changes nothing (a refusal after a take
-// is the node's matter, not the requester's). Under s.mu.
+// is the chain's matter, not the requester's). Under s.mu.
 func (s *Service) releaseLocked(txid string, out Taken) {
 	if it := s.items[txid]; it != nil {
 		if it.outcome != nil {
@@ -130,40 +130,23 @@ func outcomeOf(word string) Taken {
 	return Taken{Taken: true}
 }
 
-// settled: the node's latest fact of txid, when it states the outcome (mined: taken; rejected: refused,
-// its reason).
-func (s *Service) settled(ctx context.Context, txid string) (Taken, bool, error) {
-	var out Taken
-	var ok bool
-	err := s.h.Pool().View(ctx, s.h.Chain().Node(), func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": FactPrefix + txid, "latest": true})
-		if err != nil {
-			return err
-		}
-		if r.Error != "" {
-			return fmt.Errorf("events: %s", r.Error)
-		}
-		v, err := r.Value()
-		if err != nil {
-			return err
-		}
-		list, _ := v.([]any)
-		if len(list) == 0 {
-			return nil
-		}
-		m, _ := list[len(list)-1].(map[string]any)
-		rec, _ := m["record"].(map[string]any)
-		switch st, _ := rec["status"].(string); st {
-		case "mined":
-			out, ok = Taken{Taken: true}, true
-		case "rejected":
-			why, _ := rec["reason"].(string)
-			out, ok = Taken{Reason: why}, true
-		}
-		return nil
-	})
-	if errors.Is(err, pool.ErrNoState) {
-		return Taken{}, false, nil
+// settled: the chain's latest status fact of txid, when it states the outcome (mined: taken;
+// rejected: refused, its reason).
+func (s *Service) settled(txid string) (Taken, bool, error) {
+	id, err := chainhash.NewHashFromHex(txid)
+	if err != nil {
+		return Taken{}, false, err
 	}
-	return out, ok, err
+	r, err := s.h.Chain().Status(s.ctx, *id)
+	if err != nil || r == nil {
+		return Taken{}, false, err
+	}
+	switch st, _ := r.Fields["status"].(string); st {
+	case "mined":
+		return Taken{Taken: true}, true, nil
+	case "rejected":
+		why, _ := r.Fields["reason"].(string)
+		return Taken{Reason: why}, true, nil
+	}
+	return Taken{}, false, nil
 }

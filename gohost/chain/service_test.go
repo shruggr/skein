@@ -41,9 +41,9 @@ func eachEngine(t *testing.T, f func(t *testing.T, e *env)) {
 		t.Run(name, func(t *testing.T) {
 			var st store.Engine
 			if name == "mem" {
-				st = mem.New("node")
+				st = mem.New()
 			} else {
-				p, err := pebble.Open(filepath.Join(t.TempDir(), "db"), pebble.Options{Node: "node"})
+				p, err := pebble.Open(filepath.Join(t.TempDir(), "db"), pebble.Options{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -433,7 +433,7 @@ func TestCommitRace(t *testing.T) {
 }
 
 // The same new transaction saved by two instances at once: both saves hold (an output already
-// claimed by this same transaction), one status fact.
+// claimed by this same transaction), one status fact, one hand-off to the broadcaster.
 func TestCommitSameTransactionRace(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *env) {
 		f := e.funded(1)
@@ -454,6 +454,14 @@ func TestCommitSameTransactionRace(t *testing.T) {
 		}
 		if v, _ := e.s.Versions(TxName(*s.TxID())); len(v) != 1 {
 			t.Fatalf("%d status versions", len(v))
+		}
+		e.s.Saved(p1)
+		e.s.Saved(p2)
+		e.mu.Lock()
+		n := len(e.bc)
+		e.mu.Unlock()
+		if n != 1 {
+			t.Fatalf("%d hand-offs", n)
 		}
 	})
 }

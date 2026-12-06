@@ -25,6 +25,7 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/front"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
 // rawAt: one HTTP/1.1 request written byte for byte (Host host, the headers hs and Content-Length
@@ -98,12 +99,12 @@ func sameAnswer(t testing.TB, what string, http, rec reply) {
 }
 
 // H1, H2: a record handed in answers as the same request over HTTP: a read, a READY commit, the
-// kernel's refusal, the host's 404, an instance named by host name, the `answered` wait, a hand-off
-// (with a node), and the text refusals; the two logged /ping records are the same record.
+// kernel's refusal, the host's 404, an instance named by host name, the `answered` wait, a submit to
+// the fixture app, and the text refusals; the two logged /ping records are the same record.
 func TestServeRecordSame(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		eachNode(t, func(t *testing.T, noNode bool) {
-			v := newEnv(t, b, opt{noNode: noNode, answerWait: 20 * time.Second})
+		{
+			v := newEnv(t, b, opt{answerWait: 20 * time.Second})
 			v.app("app", true)
 			cbor := map[string]string{"Content-Type": "application/cbor"}
 			for _, c := range []struct {
@@ -166,18 +167,24 @@ func TestServeRecordSame(t *testing.T) {
 				t.Fatalf("await: %s", handed)
 			}
 			sameAnswer(t, "await", overHTTP, handed)
-			if noNode {
-				return
+			// A submit to the fixture app (the chain's CHECK and the joined COMMIT): each with its own
+			// spend, both answered {txid}.
+			v.txstatus("ts")
+			f := v.chain.Fund(2)
+			v.headers(v.chain.Mine(f))
+			t1, t2 := v.chain.Spend(f, 0, 900, nil), v.chain.Spend(f, 1, 900, nil)
+			s1, s2 := chaintest.BEEF(t, t1), chaintest.BEEF(t, t2)
+			overHTTP = v.rawAt("POST", "/@ts/txstatus/submit", "example.com", nil, s1)
+			handed = v.handIn("example.com", front.Record{Method: "POST", Path: "/@ts/txstatus/submit", Headers: map[string]string{"content-length": fmt.Sprint(len(s2))}, Body: s2})
+			for i, x := range []struct {
+				r  reply
+				id string
+			}{{overHTTP, t1.TxID().String()}, {handed, t2.TxID().String()}} {
+				if m, err := dagcbor.Map(x.r.body); x.r.status != 200 || err != nil || m["txid"] != x.id {
+					t.Fatalf("submit %d: %s", i, x.r)
+				}
 			}
-			// A hand-off: each with its own spend; both answered by the row's answer read.
-			s1, s2 := v.spend(), v.spend()
-			overHTTP = v.rawAt("POST", "/@app/submit-no", "example.com", nil, s1)
-			handed = v.handIn("example.com", front.Record{Method: "POST", Path: "/@app/submit-no", Headers: map[string]string{"content-length": fmt.Sprint(len(s2))}, Body: s2})
-			if m, err := dagcbor.Map(handed.body); err != nil || m["read"] != "/read" {
-				t.Fatalf("submit-no: %s", handed)
-			}
-			sameAnswer(t, "hand-off", overHTTP, handed)
-		})
+		}
 	})
 }
 

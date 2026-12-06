@@ -1,16 +1,15 @@
 // Package front is the host's HTTP front: one request record per HTTP request, handed to the
 // kernel of the instance the path names, and the client answered from what the kernel's CHECK ends
-// in (kernel-zig/src/scheduler.zig:3141-3170): a refusal, a read's answer, READY (committed on the
-// instance's queue), or a hand-off to the chain service (the node's commit, the instance hearing its
-// own event, then the row's answer read).
+// in (kernel-zig/src/scheduler.zig): a refusal, a read's answer, or READY (committed on the
+// instance's queue).
 //
 // The host matches no route: the only rules here name the instance — a path starting `/@<handle>`,
 // else the host-name table, else the request's host name `<handle>.<…>`, else the default instance when
 // the host has one (InstanceOf) — and the
 // BRC-103 handshake,
 // `POST /.well-known/auth` at an instance (signed.go), and the instance card, `GET /.well-known/skein`
-// at an instance (card.go, the host's own read). Dispatch is the kernel's one layer, and a
-// hand-off carries the matched row. The host parses no body.
+// at an instance (card.go, the host's own read). Dispatch is the kernel's one layer. The host parses
+// no body.
 //
 // Signed requests (BRC-103/104, WP-H9, signed.go): the handshake is answered through the BRC-103/104
 // module (gohost/auth) and its session kept in go-sdk's session manager (auth.Sessions). A request
@@ -20,7 +19,7 @@
 //
 // Other carriers (H2, ServeRecord): a request record that did not come over HTTP (a host service's
 // `signed` request) goes through the same flow from its record on — the instance record, CHECK, the
-// refusal, read, READY or hand-off, the `answered` wait — and is answered as ServeHTTP answers before
+// refusal, read or READY, the `answered` wait — and is answered as ServeHTTP answers before
 // any BRC-104 signing. Its caller names the instance with InstanceOf.
 //
 // CORS (H2): every answer ServeHTTP writes carries the four `Access-Control-*: *` headers, and a
@@ -41,9 +40,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/auth"
-	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
-	"github.com/shruggr/skein/gohost/deliver"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
@@ -53,20 +50,17 @@ const (
 	// DefaultMaxBody: the largest request body taken. The body is copied into the kernel's memory
 	// several times per CHECK and the pool discards a kernel past 128 MiB.
 	DefaultMaxBody = 4 << 20
-	// DefaultAnswerWait: how long a request waits for its answer after the commit: the instance
-	// hearing the node's event (a submission), or a waiting thread's `answered` notice. Then 202.
+	// DefaultAnswerWait: how long a request waits for its answer after the commit: a waiting
+	// thread's `answered` notice. Then 202.
 	DefaultAnswerWait = 30 * time.Second
 	// DefaultRequestTimeout: the whole request, the waits for a turn and a slot included.
 	DefaultRequestTimeout = 60 * time.Second
 )
 
-// Options of a Front. Pool and Store are required. Chain and Deliver are both set on a host with a
-// chain node and both nil on a host with none (WP-H10): no ticket table is made, and a request whose
-// check asks the chain gets the kernel's refusal, as given.
+// Options of a Front. Pool and Store are required. The chain is the pool's (pool.Config.Chain): a
+// request whose check asks it is validated in its CHECK and joined in its COMMIT.
 type Options struct {
-	Pool    *pool.Pool
-	Chain   *chain.Service     // nil: this host has no chain node
-	Deliver *deliver.Deliverer // nil exactly when Chain is
+	Pool *pool.Pool
 	// Store: the instance records; only a handle with an i<handle> record is served (a set with a
 	// state and no record is a leftover, never an instance: WP-H5).
 	Store          store.Engine
@@ -321,7 +315,7 @@ func writeNoInstance(w http.ResponseWriter, h string) {
 // ServeRecord: one request record that did NOT come over HTTP (first: a host service's `signed`
 // request), through the same flow as an HTTP request after its record is built: the instance record
 // checked (404 ERR_NO_INSTANCE), the record's text checked (400 ERR_BAD_REQUEST), CHECK under
-// RequestTimeout, then the refusal, read, READY (COMMIT and the `answered` wait) or hand-off —
+// RequestTimeout, then the refusal, read or READY (COMMIT and the `answered` wait) —
 // answered into w exactly as ServeHTTP answers before any BRC-104 signing and without its CORS
 // headers. The answer is written UNSIGNED. A panic is recovered as ServeHTTP recovers it (500
 // ERR_HOST when nothing was written).
@@ -366,15 +360,11 @@ func (f *Front) ServeRecord(ctx context.Context, rw http.ResponseWriter, handle 
 // answer: the flow from a record on, for both carriers. ctx: the request's (RequestTimeout);
 // client: the carrier's own (done = the client is gone: nothing is written).
 func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h string, base int, rec map[string]any) {
-	ctx2, tk := ctx, (*chain.Tickets)(nil)
-	if f.o.Chain != nil {
-		ctx2, tk = f.o.Chain.Tickets(ctx)
-		defer tk.Drop()
-	}
 	var rep kernel.Reply
-	err := f.o.Pool.View(ctx2, h, func(c *pool.Call) error {
+	a := arrival(rec, base, time.Now())
+	err := f.o.Pool.View(ctx, h, func(c *pool.Call) error {
 		var err error
-		rep, err = c.Check(arrival(rec, base, time.Now()))
+		rep, err = c.Check(a)
 		return err
 	})
 	if err != nil {
@@ -397,14 +387,9 @@ func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h str
 	case fs["read"] != nil:
 		f.read(w, h, fs["read"])
 	case fs["ready"] != nil:
-		f.ready(ctx, client, w, h, fs["ready"])
-	case fs["handoff"] != nil && tk == nil:
-		// Cannot arise: with no chain service the kernel refuses every chain check before a pass.
-		f.defect(w, h, "the check's answer", errors.New("a hand-off, and this host has no chain service"))
-	case fs["handoff"] != nil:
-		f.handoff(ctx, client, w, h, rec, base, tk, fs["handoff"])
+		f.ready(ctx, client, w, h, a, rep)
 	default:
-		f.defect(w, h, "the check's answer", fmt.Errorf("neither refused, read, ready nor handoff"))
+		f.defect(w, h, "the check's answer", fmt.Errorf("neither refused, read nor ready"))
 	}
 }
 
@@ -461,15 +446,17 @@ func (f *Front) read(w http.ResponseWriter, h string, raw dagcbor.Raw) {
 	f.writeAnswer(w, ans)
 }
 
-// ready: COMMIT on the instance's queue; the committed answer, or the thread's `answered` notice.
-func (f *Front) ready(ctx, client context.Context, w http.ResponseWriter, h string, ready dagcbor.Raw) {
+// ready: COMMIT on the instance's queue (the CHECK's reads its conditions; on the kernel's `again`
+// the CHECK runs again in the turn and its answer is the truth: pool.Writer.Commit); the committed
+// answer, or the refusal of a rerun, or the thread's `answered` notice.
+func (f *Front) ready(ctx, client context.Context, w http.ResponseWriter, h string, a any, checked kernel.Reply) {
 	var c pool.Committed
 	var cerr error
 	var wk waitKey
 	var wch chan map[string]any
 	var entry, thread cid.Cid
 	err := f.o.Pool.Job(ctx, h, func(wr *pool.Writer) error {
-		c, cerr = wr.Commit(ready)
+		c, cerr = wr.Commit(a, checked)
 		if cerr != nil {
 			return cerr
 		}
@@ -496,8 +483,12 @@ func (f *Front) ready(ctx, client context.Context, w http.ResponseWriter, h stri
 		f.defect(w, h, "the commit's answer", err)
 		return
 	}
-	if fs["refused"] != nil {
+	switch {
+	case fs["refused"] != nil:
 		f.refused(w, h, fs["refused"])
+		return
+	case fs["read"] != nil: // a rerun's CHECK answered a read (the row's role changed under it)
+		f.read(w, h, fs["read"])
 		return
 	}
 	cm, ok := committedOf(c.Reply)
@@ -545,128 +536,4 @@ func committedOf(r kernel.Reply) (map[string]any, bool) {
 	}
 	cm, ok := m["committed"].(map[string]any)
 	return cm, ok
-}
-
-// handoff: the node commits the registrations (H6 HandOff); the instance hears its own event (H7
-// Wait / WaitLatest); then the row's answer read on a fresh view. Without an `answer` on the row, the
-// node's own registration answer, at once (WP-K4 Q4).
-func (f *Front) handoff(ctx, client context.Context, w http.ResponseWriter, h string, rec map[string]any, base int, tk *chain.Tickets, raw dagcbor.Raw) {
-	hm, err := dagcbor.Map(raw)
-	if err != nil {
-		f.defect(w, h, "the hand-off", err)
-		return
-	}
-	row, _ := hm["row"].(map[string]any)
-	callback, _ := row["callback"].(string)
-	answer, hasAnswer := row["answer"].(string)
-	regs, err := tk.HandOff(ctx, raw)
-	if regs == nil {
-		f.failed(w, client, h, "the chain node's commit", err)
-		return
-	}
-	if err != nil {
-		f.log.Warn("front: the node's job ran and closing its kernel failed", "handle", h, "error", err)
-	}
-	addr := chain.WatchAddress(h, callback)
-	wctx, wcancel := context.WithTimeout(ctx, f.o.AnswerWait)
-	defer wcancel()
-	defer context.AfterFunc(f.ws.stop, wcancel)()
-	var nodeAnswer map[string]any
-	for i, reg := range regs {
-		if reg.Err != nil {
-			f.failed(w, client, h, "the chain node's commit", reg.Err)
-			return
-		}
-		known := false
-		rep := reg.Committed.Reply
-		if rep.Error != "" {
-			f.defect(w, h, "the chain node's commit", errors.New(rep.Error))
-			return
-		}
-		fs, err := dagcbor.Fields(rep.OK)
-		if err != nil {
-			f.defect(w, h, "the chain node's commit", err)
-			return
-		}
-		if fs["refused"] != nil {
-			ref, err := dagcbor.Map(fs["refused"])
-			if err != nil {
-				f.defect(w, h, "the chain node's refusal", err)
-				return
-			}
-			if code, _ := ref["code"].(string); code != "ERR_KNOWN" || !hasAnswer {
-				writeRefusal(w, ref)
-				return
-			}
-			known = true
-		} else if cm, ok := committedOf(rep); ok && i == 0 {
-			nodeAnswer, _ = cm["answer"].(map[string]any)
-		}
-		if !hasAnswer {
-			continue
-		}
-		var res deliver.Result
-		if n := len(reg.Events); n > 0 && !known && reg.Events[n-1].Place != nil {
-			res, err = f.o.Deliver.Wait(wctx, reg.Events[n-1].Address, *reg.Events[n-1].Place)
-		} else {
-			res, err = f.o.Deliver.WaitLatest(wctx, addr)
-		}
-		if err != nil {
-			if client.Err() != nil {
-				return
-			}
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, deliver.ErrClosed) {
-				writeAccepted(w, "recorded at the chain node; "+h+" has not heard it yet: send it again for the answer", cid.Undef, cid.Undef)
-				return
-			}
-			f.log.Error("front: waiting for the instance to hear its event", "handle", h, "error", err)
-			writeError(w, http.StatusInternalServerError, "ERR_HOST", "recorded at the chain node; waiting for "+h+" to hear it failed")
-			return
-		}
-		switch res.Outcome {
-		case deliver.Delivered, deliver.Nothing:
-		case deliver.Refused:
-			f.log.Warn("front: the instance refused its own registration's event", "handle", h, "status", res.Status, "code", res.Code, "reason", res.Reason)
-		case deliver.Stopped:
-			writeError(w, http.StatusServiceUnavailable, "ERR_STOPPED", "recorded at the chain node; this instance's delivery is stopped: "+res.Reason)
-			return
-		}
-	}
-	if !hasAnswer {
-		if nodeAnswer != nil {
-			f.writeAnswer(w, nodeAnswer)
-			return
-		}
-		writeAccepted(w, "recorded at the chain node; its answer is not known", cid.Undef, cid.Undef)
-		return
-	}
-	// The answer read: the same record, the path the base + the row's answer, on a fresh view.
-	p := rec["payload"].(map[string]any)["path"].(string)
-	var rep kernel.Reply
-	err = f.o.Pool.View(ctx, h, func(c *pool.Call) error {
-		var err error
-		rep, err = c.Check(arrival(withPath(rec, p[:base]+answer), base, time.Now()))
-		return err
-	})
-	if err != nil {
-		f.failed(w, client, h, "the answer read", err)
-		return
-	}
-	if rep.Error != "" {
-		f.defect(w, h, "the answer read", errors.New(rep.Error))
-		return
-	}
-	fs, err := dagcbor.Fields(rep.OK)
-	if err != nil {
-		f.defect(w, h, "the answer read", err)
-		return
-	}
-	switch {
-	case fs["read"] != nil:
-		f.read(w, h, fs["read"])
-	case fs["refused"] != nil:
-		f.refused(w, h, fs["refused"])
-	default:
-		f.defect(w, h, "the answer read", errors.New("the row's answer is not a read row"))
-	}
 }

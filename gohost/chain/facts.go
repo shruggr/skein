@@ -1,7 +1,6 @@
-// Package chain (directory chainsvc until step G5 of plan-chain-slice-go.md, when the node's package
-// gohost/chain goes and this one takes its place) is the chain as a HOST SERVICE
-// (design-agreed-2026-12-05 section 1): headers, merkle proofs and transactions prove themselves; the
-// service checks each, writes the chain's state as facts in the store's chain area, and fires.
+// Package chain is the chain as a HOST SERVICE (design-agreed-2026-12-05 section 1): headers, merkle
+// proofs and transactions prove themselves; the service checks each, writes the chain's state as
+// facts in the store's chain area, and fires.
 //
 // THE FACTS (plan-chain-slice-answers.md "The chain's facts in the store"; names kept from skein-sdk
 // chain/src/facts.zig). Each is written in the kernel's events layout in the chain area:

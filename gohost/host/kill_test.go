@@ -14,27 +14,29 @@ import (
 	"testing"
 	"time"
 
-	"github.com/shruggr/skein/gohost/testsupport/apptest"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+
+	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
-// The child: a whole host on SKEIN_H8_CHILD (its home), headers from <home>/../headers, the
-// overlay `ov` made when absent, its address written to <home>/../addr; then it serves until killed.
+// The child: a whole host on SKEIN_H8_CHILD (its home), headers from <home>/../headers, the fixture
+// app's instance `ts` made when absent, its address written to <home>/../addr; then it serves until
+// killed.
 func TestKillChild(t *testing.T) {
 	home := os.Getenv("SKEIN_H8_CHILD")
 	if home == "" {
 		t.Skip("the child of TestKill")
 	}
 	dir := filepath.Dir(home)
-	h, err := Start(context.Background(), Config{Home: home, Listen: "127.0.0.1:0", NodeImage: os.Getenv("SKEIN_H8_NODE_IMAGE"), Kernels: 4, Log: quiet})
+	h, err := Start(context.Background(), Config{Home: home, Listen: "127.0.0.1:0", Kernels: 4, Log: quiet})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, _ := h.Maker().Get("ov"); !ok {
-		if _, err := h.Maker().Create(context.Background(), "ov", os.Getenv("SKEIN_H8_OVERLAY_IMAGE")); err != nil {
+	if _, ok, _ := h.Maker().Get("ts"); !ok {
+		if _, err := h.Maker().Create(context.Background(), "ts", os.Getenv("SKEIN_H8_IMAGE")); err != nil {
 			t.Fatal(err)
 		}
-		setUpDemo(t, h, "ov")
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "headers"))
 	if err != nil {
@@ -45,7 +47,7 @@ func TestKillChild(t *testing.T) {
 		r, _ := hex.DecodeString(l)
 		raws = append(raws, r)
 	}
-	if _, _, err := h.Chain().TakeHeaders(context.Background(), 1, raws); err != nil { // from height 1: known after the first round
+	if _, err := h.Chain().TakeHeaders(context.Background(), 1, raws); err != nil { // from height 1: known after the first round
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "addr.tmp"), []byte(h.Addr().String()), 0o600); err != nil {
@@ -55,15 +57,14 @@ func TestKillChild(t *testing.T) {
 	select {}
 }
 
-// Start after a kill at many points: a host process SIGKILLed at random moments while submissions
-// run, started again on the same home each time (real disk under /var/tmp). Every start completes;
-// at the end every node event of the overlay's watcher is logged exactly once, and every submission
-// that was answered with a STEAK (and every other one, sent again) is answered from the overlay.
+// Start after a kill at many points: a host process SIGKILLed at random moments while submissions to
+// the fixture app run, started again on the same home each time (real disk under /var/tmp). Every
+// start completes; at the end every submission (answered before or not) sent again is answered, the
+// chain holds each transaction once, and the follower records each one's status.
 func TestKill(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short")
 	}
-	chainDir, overlayDir := apptest.Chain(t), apptest.Overlay(t)
 	base := t.TempDir()
 	if runtime.GOOS == "linux" {
 		d, err := os.MkdirTemp("/var/tmp", "skein-h8-kill-")
@@ -79,11 +80,13 @@ func TestKill(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(base, "headers"), []byte(hex.EncodeToString(c.Mine(f))), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	toks := make([][]byte, 48)
+	txs := make([]*transaction.Transaction, 48)
+	toks := make([][]byte, len(txs))
 	for i := range toks {
-		toks[i] = chaintest.BEEF(t, c.Spend(f, uint32(i), 1, c.DemoLock()))
+		txs[i] = c.Spend(f, uint32(i), 900, nil)
+		toks[i] = chaintest.BEEF(t, txs[i])
 	}
-	nodeImg, ovImg := image(t, chainDir), image(t, overlayDir)
+	img := txstatusImage(t)
 	answered := map[int]bool{}
 	var mu sync.Mutex
 	next := 0
@@ -91,7 +94,7 @@ func TestKill(t *testing.T) {
 	for round := 0; round < 10; round++ {
 		os.Remove(filepath.Join(base, "addr"))
 		cmd := exec.Command(os.Args[0], "-test.run", "^TestKillChild$", "-test.count=1")
-		cmd.Env = append(os.Environ(), "SKEIN_H8_CHILD="+home, "SKEIN_H8_NODE_IMAGE="+nodeImg, "SKEIN_H8_OVERLAY_IMAGE="+ovImg)
+		cmd.Env = append(os.Environ(), "SKEIN_H8_CHILD="+home, "SKEIN_H8_IMAGE="+img)
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
@@ -115,8 +118,8 @@ func TestKill(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				r, err := v.do(context.Background(), "POST", "/@ov/overlay/submit", toks[i], nil)
-				if err == nil && r.status == 200 && has(r.body, `"outputsToAdmit":[0]`) {
+				r, err := v.do(context.Background(), "POST", "/@ts/txstatus/submit", toks[i], nil)
+				if err == nil && r.status == 200 {
 					mu.Lock()
 					answered[i] = true
 					mu.Unlock()
@@ -132,10 +135,15 @@ func TestKill(t *testing.T) {
 	// The end: the home started in-process.
 	v := newEnv(t, wazeroOnly(), opt{home: home})
 	for i := 0; i < next; i++ {
-		r := v.post("/@ov/overlay/submit", toks[i])
-		if r.status != 200 || !has(r.body, "tm_demo", `"outputsToAdmit":[0]`) {
-			t.Fatalf("token %d (answered before: %v): %s", i, answered[i], r)
+		r := v.post("/@ts/txstatus/submit", toks[i])
+		if r.status != 200 {
+			t.Fatalf("submission %d (answered before: %v): %s", i, answered[i], r)
 		}
 	}
-	v.exactly("ov", "overlay/chain", 30*time.Second)
+	for i := 0; i < next; i++ {
+		v.wantStatus("ts", *txs[i].TxID(), "pending")
+		if vs, err := v.h.Chain().Versions(chain.TxName(*txs[i].TxID())); err != nil || len(vs) != 1 {
+			t.Fatalf("submission %d: the chain's status fact has %d versions (%v)", i, len(vs), err)
+		}
+	}
 }

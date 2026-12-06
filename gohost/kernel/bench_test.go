@@ -54,7 +54,7 @@ func BenchmarkKernel(b *testing.B) {
 					})
 				})
 				b.Run(fmt.Sprintf("open-close/g=%d", g), func(b *testing.B) {
-					s := mem.New("chain")
+					s := mem.New()
 					par(b, g, func(i int) func() {
 						k, _ := opened(b, e, s, i, nil)
 						k.Close()
@@ -75,7 +75,7 @@ func BenchmarkKernel(b *testing.B) {
 					wasm     []byte
 				}{{"call-empty", "f", enginetest.EmptyModule()}, {"call-next", "pass", next}} {
 					b.Run(fmt.Sprintf("%s/g=%d", prog.name, g), func(b *testing.B) {
-						s := mem.New("chain")
+						s := mem.New()
 						par(b, g, func(i int) func() {
 							k, p := opened(b, e, s, i, prog.wasm)
 							v := map[string]any{"program": p, "fn": prog.fn, "arg": []byte{}, "now": 1}

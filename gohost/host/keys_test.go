@@ -42,7 +42,7 @@ func (w *wire) RoundTrip(r *http.Request) (*http.Response, error) {
 // that instance names.
 func TestKeys(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		v := newEnv(t, b, opt{noNode: true})
+		v := newEnv(t, b, opt{})
 		v.app("appa", true)
 		k, _ := ec.NewPrivateKey()
 		w, _ := wallet.NewCompletedProtoWallet(k)
@@ -129,10 +129,6 @@ func TestSharedKeyStart(t *testing.T) {
 			if err != nil || !r.PublicKey.IsEqual(k.PubKey()) {
 				t.Fatalf("%s: not the shared key (%v)", hd, err)
 			}
-		}
-		st, _ := keys.ProviderKey(k, StatusKeyID)
-		if !h.StatusKey().PubKey().IsEqual(st.PubKey()) {
-			t.Fatal("the status key is not the shared key's child")
 		}
 		stop(t, h)
 	}

@@ -36,22 +36,14 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// DefaultNode is the node's handle when Config.Node is empty.
-const DefaultNode = "chain"
-
 var (
 	// ErrExists: the handle already names an instance (it has an i<handle> record).
 	ErrExists = errors.New("boot: the instance exists")
 	// ErrNoInstance: the handle names no instance here (it has no i<handle> record): the host's stop
 	// and start of an instance (BUILD-host H5) answer it.
 	ErrNoInstance = errors.New("boot: no such instance")
-	// ErrNodeState: the chain node is never stopped (BUILD-host H5).
-	ErrNodeState = errors.New("boot: the chain node is not stopped or started")
 	// ErrCreating: another Create of the same handle is running in this process.
 	ErrCreating = errors.New("boot: the instance is being created")
-	// ErrNodeWithoutChain: the node's handle was given an image that installs no app chain (the
-	// kernel answered own_chain false); what it booted has been cleared.
-	ErrNodeWithoutChain = errors.New("boot: the node's image must install the chain app (the made instance has none); not made")
 	// ErrAskedAgain: the kernel answered a second need after every entry it named was given (a
 	// kernel defect guard; a need writes nothing).
 	ErrAskedAgain = errors.New("boot: the kernel asked again for install entries")
@@ -61,26 +53,23 @@ var (
 )
 
 // Config: what a Maker uses. Domain and Network are the install's settings, passed to the kernel as
-// given (Network "" is left out of the args); Node is the node's handle (the same setting the store
-// was opened with).
+// given (Network "" is left out of the args).
 type Config struct {
 	Pool    *pool.Pool
 	Store   store.Engine
 	Keys    *keys.Keys
 	Domain  string
 	Network string
-	Node    string // "" → DefaultNode
 	Log     *slog.Logger
 }
 
 // Instance: a made instance, as its i<handle> record (the kernel's answer) says.
 type Instance struct {
-	Handle   string
-	Entry    cid.Cid
-	Genesis  cid.Cid
-	Tree     cid.Cid
-	Apps     []string
-	OwnChain bool
+	Handle  string
+	Entry   cid.Cid
+	Genesis cid.Cid
+	Tree    cid.Cid
+	Apps    []string
 }
 
 // Maker makes instances. Safe for concurrent use.
@@ -93,17 +82,11 @@ type Maker struct {
 
 // New: a Maker. Pool, Store and Keys are required.
 func New(c Config) *Maker {
-	if c.Node == "" {
-		c.Node = DefaultNode
-	}
 	if c.Log == nil {
 		c.Log = slog.Default()
 	}
 	return &Maker{c: c, creating: map[string]struct{}{}}
 }
-
-// Node: the node's handle.
-func (m *Maker) Node() string { return m.c.Node }
 
 // claim: the handle is being created by this call; false if another call holds it.
 func (m *Maker) claim(h string) bool {
@@ -124,7 +107,7 @@ func (m *Maker) unclaim(h string) {
 
 // Create makes the instance handle from the image folder (an absolute path). An install entry the
 // kernel asks for is the folder the entry's text names, taken relative to the image folder (as is
-// when absolute). The answer is the made Instance, or: ErrExists, ErrCreating, ErrNodeWithoutChain,
+// when absolute). The answer is the made Instance, or: ErrExists, ErrCreating,
 // a *FolderError, the kernel's *kernel.Refusal as given (a rule's text, or "boot: <Error>" when a
 // save failed), or another error (the store, the keys, a dead kernel). Whatever the answer, a set
 // the attempt left with a `log` pointer and no record has been deleted again.
@@ -136,8 +119,7 @@ func (m *Maker) Create(ctx context.Context, handle, image string) (Instance, err
 // ({role: [identity key hex, …]}, each key added to the role's list when not in it already; the file
 // made when the image has none). The folder on disk is not written: the kernel is handed the changed
 // file in its place. The host uses it to grant its own service keys a role at the making of an
-// instance it makes itself (the node: `chain.status` to the host's status key; STATUS.md, 2026-11-14:
-// "A host MAY write the grant at creation"). Nil or empty grants: exactly Create.
+// instance it makes itself (STATUS.md, 2026-11-14: "A host MAY write the grant at creation"). Nil or empty grants: exactly Create.
 func (m *Maker) CreateGranting(ctx context.Context, handle, image string, grants map[string][]string) (Instance, error) {
 	if !filepath.IsAbs(image) {
 		return Instance{}, &FolderError{image, "the image folder must be an absolute path"}
@@ -159,9 +141,7 @@ func (m *Maker) CreateGranting(ctx context.Context, handle, image string, grants
 	if err == nil {
 		var in Instance
 		if in, err = decode(handle, ans); err == nil {
-			if handle == m.c.Node && !in.OwnChain {
-				err = fmt.Errorf("%w: %q", ErrNodeWithoutChain, handle)
-			} else if err = m.c.Store.PutRecords(store.KV{Key: store.InstanceKey(handle), Value: ans}); err == nil {
+			if err = m.c.Store.PutRecords(store.KV{Key: store.InstanceKey(handle), Value: ans}); err == nil {
 				return in, nil
 			}
 		}
@@ -385,9 +365,6 @@ func decode(handle string, b []byte) (Instance, error) {
 	}
 	if in.Tree, ok = v["tree"].(cid.Cid); !ok {
 		return bad("tree")
-	}
-	if in.OwnChain, ok = v["own_chain"].(bool); !ok {
-		return bad("own_chain")
 	}
 	apps, ok := v["apps"].([]any)
 	if !ok {

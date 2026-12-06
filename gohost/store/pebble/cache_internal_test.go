@@ -17,7 +17,7 @@ import (
 // cache: read once at the end, the size was then anywhere from 3 to 23 MiB.
 func TestCacheSize(t *testing.T) {
 	held := func(size int64) int64 {
-		e, err := Open(filepath.Join(t.TempDir(), "db"), Options{Node: "node", CacheSize: size})
+		e, err := Open(filepath.Join(t.TempDir(), "db"), Options{CacheSize: size})
 		if err != nil {
 			t.Fatal(err)
 		}

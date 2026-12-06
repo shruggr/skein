@@ -11,71 +11,37 @@ import (
 
 	pdb "github.com/cockroachdb/pebble/v2"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/keys"
-	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
 func wazeroOnly() enginetest.Backend { return enginetest.Backends()[0] }
 
-// START on homes: no node and no image → started node-less (WP-H10); with the image → the node
-// made; a second start keeps it (the image not used); a changed node setting with an image → the
-// node not made beside the instance that holds the chain app, the message naming it; the same with
-// no image → a node-less start with a Warn naming it; the released host's home → the same home:
-// started on its key, its files left alone; a home holding a key and no store → started on that
-// key; the store held by another host → refused.
+// START on homes: a new home → started, its chain service made (every host has it); the store held
+// by another host → refused; started again; the released host's home → the same home: started on its
+// key, its files left alone; a home holding a key and no store → started on that key.
 func TestStartHomes(t *testing.T) {
 	b := wazeroOnly()
-	chainImg := image(t, apptest.Chain(t))
 	home := filepath.Join(t.TempDir(), "home")
 	cfg := Config{Home: home, Runtime: b.New, Kernels: 2, Log: quiet}
 	h, err := Start(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, _ := h.Maker().Get("chain"); ok || h.Chain() != nil {
-		t.Fatal("a node with no node image")
-	}
-	stop(t, h)
-	cfg.NodeImage = chainImg
-	h, err = Start(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if in, ok, err := h.Maker().Get("chain"); err != nil || !ok || !in.OwnChain {
-		t.Fatalf("the node: %v %v %+v", ok, err, in)
+	if h.Chain() == nil || h.Follower() == nil {
+		t.Fatal("no chain service or follower")
 	}
 	// the store is held: a second host on the home is refused
 	if _, err := Start(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "another host") {
 		t.Fatalf("%v", err)
 	}
 	stop(t, h)
-	cfg.NodeImage = filepath.Join(t.TempDir(), "nothing-here") // not used: the home has its node
 	h, err = Start(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
-	}
-	stop(t, h)
-	other := cfg
-	other.Node = "node2"
-	other.NodeImage = chainImg
-	if _, err := Start(context.Background(), other); err == nil || !strings.Contains(err.Error(), `not making the node "node2"`) ||
-		!strings.Contains(err.Error(), "chain") || !strings.Contains(err.Error(), "-node") {
-		t.Fatalf("%v", err)
-	}
-	lb := &logBuf{}
-	other.NodeImage, other.Log = "", lb.logger()
-	h, err = Start(context.Background(), other)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if h.Chain() != nil || !strings.Contains(lb.String(), "level=WARN") || !strings.Contains(lb.String(), "holders=chain") {
-		t.Fatalf("%v\n%s", h.Chain(), lb)
-	}
-	if _, ok, _ := h.Maker().Get("node2"); ok {
-		t.Fatal("node2 was made")
 	}
 	stop(t, h)
 	// the released host's home (its files and no store/): the same home. The host starts in it, on
@@ -87,7 +53,7 @@ func TestStartHomes(t *testing.T) {
 	os.WriteFile(filepath.Join(old, "host.env"), []byte("SKEIN_NETWORK=test\n"), 0o600)
 	os.WriteFile(filepath.Join(old, keys.MasterKeyName), []byte(oldKey), 0o600)
 	rel := cfg
-	rel.Home, rel.NodeImage = old, ""
+	rel.Home = old
 	h, err = Start(context.Background(), rel)
 	if err != nil {
 		t.Fatalf("the released host's home: %v", err)
@@ -111,7 +77,7 @@ func TestStartHomes(t *testing.T) {
 	keyPath := filepath.Join(keyed, keys.MasterKeyName)
 	os.WriteFile(keyPath, []byte(brought), 0o600)
 	kc := cfg
-	kc.Home, kc.NodeImage = keyed, ""
+	kc.Home = keyed
 	h, err = Start(context.Background(), kc)
 	if err != nil {
 		t.Fatalf("a home with a key and no store: %v", err)
@@ -220,16 +186,16 @@ func TestRecoverFails(t *testing.T) {
 // The admin socket of a running host makes an instance (the shape cmd/skein create uses).
 func TestAdminCreate(t *testing.T) {
 	v := newEnv(t, wazeroOnly(), opt{})
-	img := image(t, apptest.Overlay(t))
-	r, err := adminPost(v.h.Socket(), "ov", img)
+	r, err := adminPost(v.h.Socket(), "ts", txstatusImage(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var in map[string]any
-	if err := json.Unmarshal(r, &in); err != nil || in["handle"] != "ov" {
+	if err := json.Unmarshal(r, &in); err != nil || in["handle"] != "ts" {
 		t.Fatalf("%s", r)
 	}
-	if r := v.get("/@ov/overlay/listTopicManagers"); r.status != 200 {
-		t.Fatal(r)
+	// the app answers its read row (it holds nothing of this txid: its own 404)
+	if m := v.statusOf("ts", chainhash.Hash{}); m["txid"] != (chainhash.Hash{}).String() {
+		t.Fatal(m)
 	}
 }

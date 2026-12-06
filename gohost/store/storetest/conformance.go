@@ -14,14 +14,11 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// Node is the node handle every suite engine is opened with.
-const Node = "node"
-
 // Engine describes the engine under test.
 type Engine struct {
-	// New: a fresh, empty engine (node handle Node).
+	// New: a fresh, empty engine.
 	New func(t testing.TB) store.Engine
-	// Persistent engines also give: a fresh directory, and an open of a directory (node Node).
+	// Persistent engines also give: a fresh directory, and an open of a directory.
 	Persistent bool
 	Dir        func(t testing.TB) string
 	OpenDir    func(dir string) (store.Engine, error)
@@ -258,27 +255,14 @@ func Run(t *testing.T, eng Engine) {
 			must(t, writer(t, e, set).Put(c, d))
 			return c, d
 		}
-		nc, nd := put(Node, "node's")
 		ac, ad := put("a", "a's")
 		bc, bd := put("b", "b's")
-		hc, _ := put("host/chain", "header") // plan-facts-index step 3: no set is read by every set
-		// A writer of an instance: its own only; not the node's, not another's.
+		// A writer and a view of a set: its own blocks only, never another set's.
 		wa := writer(t, e, "a")
-		wantGet(t, wa, ac, ad)
-		wantGet(t, wa, nc, nil)
-		wantGet(t, wa, bc, nil)
-		wantGet(t, wa, hc, nil)
-		// A view of an instance: its own, then the node's; not another's.
 		va := view(t, e, "a")
-		wantGet(t, va, ac, ad)
-		wantGet(t, va, nc, nd)
-		wantGet(t, va, bc, nil)
-		wantGet(t, va, hc, nil)
-		// The node's writer and view: its own only.
-		for _, s := range []store.Store{writer(t, e, Node), view(t, e, Node)} {
-			wantGet(t, s, nc, nd)
-			wantGet(t, s, ac, nil)
-			wantGet(t, s, hc, nil)
+		for _, s := range []store.Store{wa, va} {
+			wantGet(t, s, ac, ad)
+			wantGet(t, s, bc, nil)
 		}
 		// Putting another set's block makes it the set's own as well.
 		must(t, wa.Put(bc, bd))

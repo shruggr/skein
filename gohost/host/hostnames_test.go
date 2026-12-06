@@ -22,7 +22,7 @@ import (
 // names nothing, or names one host twice, is refused at start with nothing written.
 func TestHostNameTable(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		v := newEnv(t, b, opt{noNode: true, hostNames: map[string]string{"id.localhost": "app"}})
+		v := newEnv(t, b, opt{hostNames: map[string]string{"id.localhost": "app"}})
 		v.app("app", true)
 		byTable := v.rawAt("GET", "/read", "id.localhost", nil, nil)
 		byLabel := v.rawAt("GET", "/read", "app.localhost", nil, nil)
@@ -119,7 +119,7 @@ func corsReadable(t testing.TB, h http.Header, names ...string) {
 // read and a 404 carry the headers too.
 func TestCORSHost(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		v := newEnv(t, b, opt{noNode: true, hostNames: map[string]string{"id.localhost": "app"}})
+		v := newEnv(t, b, opt{hostNames: map[string]string{"id.localhost": "app"}})
 		v.app("app", true)
 		tip := v.tipOf("app")
 		pre := map[string]string{"Origin": "https://accounts.localhost", "Access-Control-Request-Method": "POST",

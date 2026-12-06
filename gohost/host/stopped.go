@@ -7,16 +7,15 @@ package host
 // woken, so it cannot be asked to start itself). It survives a restart.
 //
 // While stopped: the pool runs nothing on it (pool.Config.Stopped: no step, check or view; calls already
-// running finish); the front answers it as a handle that is no instance here; the node's events
-// addressed to it are held, not delivered and not dropped (deliver.Config.Stopped); the watch registrar
-// skips it (chain.WatchesConfig.Stopped); its start's Recover is not run. Every notice consumer is told
+// running finish); the front answers it as a handle that is no instance here; the follower does not
+// ping it (follow.Config.Stopped); its start's Recover is not run. Every notice consumer is told
 // through the one sink with a host notice (Op NoticeStopped / NoticeStarted, V nil), so a follower
-// outside the host (the peers service: it leaves the instance's topics) acts on it. The node itself is
-// never stopped. Nothing is deleted.
+// outside the host (the peers service: it leaves the instance's topics) acts on it. Nothing is
+// deleted.
 //
 // Start puts everything back: the record removed, the instance's Recover run when this process has not
-// run it, its held events delivered from its own marker in the node's order, its watch facts read again,
-// NoticeStarted sent.
+// run it, its subscriptions read again and each whose fact exists pinged once
+// (follow.Follower.InstanceStarted), NoticeStarted sent.
 
 import (
 	"context"
@@ -67,11 +66,8 @@ func (h *Host) setStopped(handle string, on bool) {
 	}
 }
 
-// stateCheck: handle is an instance here and not the node.
+// stateCheck: handle is an instance here.
 func (h *Host) stateCheck(handle string) error {
-	if handle == h.c.Node {
-		return fmt.Errorf("%w: %q", boot.ErrNodeState, handle)
-	}
 	if _, ok, err := h.st.Record(store.InstanceKey(handle)); err != nil {
 		return err
 	} else if !ok {
@@ -81,7 +77,7 @@ func (h *Host) stateCheck(handle string) error {
 }
 
 // StopInstance: handle stopped (see the file comment); stopping a stopped one changes nothing. An
-// unknown handle: boot.ErrNoInstance; the node: boot.ErrNodeState.
+// unknown handle: boot.ErrNoInstance.
 func (h *Host) StopInstance(ctx context.Context, handle string) error {
 	h.stateOp.Lock()
 	defer h.stateOp.Unlock()
@@ -101,7 +97,7 @@ func (h *Host) StopInstance(ctx context.Context, handle string) error {
 }
 
 // StartInstance: handle running again (see the file comment); starting a running one changes
-// nothing. An unknown handle: boot.ErrNoInstance; the node: boot.ErrNodeState. A Recover that fails
+// nothing. An unknown handle: boot.ErrNoInstance. A Recover that fails
 // leaves it stopped.
 func (h *Host) StartInstance(ctx context.Context, handle string) error {
 	h.stateOp.Lock()
@@ -124,16 +120,8 @@ func (h *Host) StartInstance(ctx context.Context, handle string) error {
 		h.setStopped(handle, true)
 		return fmt.Errorf("host: recording %s started: %w (it stays stopped)", handle, err)
 	}
-	if h.dl != nil {
-		if err := h.dl.Started(ctx, handle); err != nil {
-			h.log.Warn("host: the started instance's callbacks not read; the next pass wakes them", "handle", handle, "error", err)
-		}
-	}
-	if h.wt != nil {
-		h.wt.ReadWhole(handle)
-	}
-	if h.sb != nil {
-		h.sb.ReadWhole(handle)
+	if h.fl != nil {
+		h.fl.InstanceStarted(handle)
 	}
 	h.sink(handle, []pool.Notice{{Op: NoticeStarted}})
 	h.log.Info("host: an instance started", "handle", handle)

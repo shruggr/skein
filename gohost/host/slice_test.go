@@ -1,0 +1,176 @@
+package host
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+
+	"github.com/shruggr/skein/gohost/chain"
+	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
+)
+
+// THE CHAIN SLICE through the whole host (plan-chain-slice-go.md; design-agreed-2026-12-05): the
+// fixture app txstatus, every request over HTTP. A submit is validated by the chain in its CHECK and
+// joined in its COMMIT; the follower pings the subscription the handler stated; the chain's change
+// (mined) pings it again; the chain's broadcast reaches the host's broadcaster.
+func TestChainSlice(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{})
+		v.txstatus("ts")
+		f := v.chain.Fund(1)
+		v.headers(v.chain.Mine(f))
+		tx := v.chain.Spend(f, 0, 900, nil)
+		r := v.post("/@ts/txstatus/submit", chaintest.BEEF(t, tx))
+		if m, err := dagcbor.Map(r.body); r.status != 200 || err != nil || m["txid"] != tx.TxID().String() {
+			t.Fatalf("%s", r)
+		}
+		v.wantStatus("ts", *tx.TxID(), "pending")
+		if got := v.h.Follower().Following(store.ChainSource, chain.TxName(*tx.TxID())); len(got) != 1 {
+			t.Fatalf("following: %v", got)
+		}
+		if v.rec.count() != 1 {
+			t.Fatalf("%d broadcasts", v.rec.count())
+		}
+		v.headers(v.chain.Mine(tx))
+		if err := v.h.Chain().OfferProof(context.Background(), *tx.TxID(), tx.MerklePath.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		v.wantStatus("ts", *tx.TxID(), "mined")
+		// A spend of the same output now: the chain's refusal, as the kernel gave it.
+		wantErr(t, v.post("/@ts/txstatus/submit", chaintest.BEEF(t, v.chain.Spend(f, 0, 800, nil))), 409, "ERR_SPENT")
+	})
+}
+
+// race: each (instance, BEEF) submitted over HTTP at once, every CHECK made before any COMMIT (the
+// instances' turns held until all are waiting); the answers in order.
+func (v *env) race(subs ...[2]any) []reply {
+	v.t.Helper()
+	var releases []func()
+	seen := map[string]bool{}
+	for _, s := range subs {
+		if h := s[0].(string); !seen[h] {
+			seen[h] = true
+			releases = append(releases, hold(v.t, v, h))
+		}
+	}
+	got := make([]reply, len(subs))
+	var wg sync.WaitGroup
+	for i, s := range subs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got[i], _ = v.do(context.Background(), "POST", "/@"+s[0].(string)+"/txstatus/submit", s[1].([]byte), nil)
+		}()
+	}
+	time.Sleep(time.Second) // every CHECK made: each request waits for its instance's turn
+	for _, r := range releases {
+		r()
+	}
+	wg.Wait()
+	return got
+}
+
+// versions: how many versions of txid's status fact the chain holds.
+func (v *env) versions(txid chainhash.Hash) int {
+	v.t.Helper()
+	vs, err := v.h.Chain().Versions(chain.TxName(txid))
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	return len(vs)
+}
+
+func (v *env) broadcasts(txid chainhash.Hash) int {
+	v.rec.mu.Lock()
+	defer v.rec.mu.Unlock()
+	n := 0
+	for _, x := range v.rec.got {
+		if x == txid {
+			n++
+		}
+	}
+	return n
+}
+
+// Races through the host, each CHECK made before any COMMIT (design-agreed-2026-12-05 2b): two
+// different BEEFs spending one output → one written; the other's COMMIT is `again`, its CHECK again
+// refuses with the chain's reject naming the spender, and nothing of it is anywhere. One BEEF at two
+// instances → both written, the chain holds it once, one broadcast. Two BEEFs sharing a parent the
+// chain did not hold → both written, the parent held once.
+func TestChainRaces(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{})
+		v.txstatus("ts")
+		v.txstatus("tu")
+		f := v.chain.Fund(3)
+		v.headers(v.chain.Mine(f))
+
+		// Two spends of one output.
+		a, x := v.chain.Spend(f, 0, 900, nil), v.chain.Spend(f, 0, 800, nil)
+		got := v.race([2]any{"ts", chaintest.BEEF(t, a)}, [2]any{"tu", chaintest.BEEF(t, x)})
+		win, lose := 0, 1
+		if got[0].status != 200 {
+			win, lose = 1, 0
+		}
+		txs, hs := []*transaction.Transaction{a, x}, []string{"ts", "tu"}
+		if got[win].status != 200 {
+			t.Fatalf("no winner: %v", got)
+		}
+		wantErr(t, got[lose], 409, "ERR_SPENT")
+		if _, _, d := hostErr(t, got[lose]); !strings.Contains(d, txs[win].TxID().String()) {
+			t.Fatalf("the refusal does not name the spender: %s", got[lose])
+		}
+		if v.versions(*txs[lose].TxID()) != 0 || v.broadcasts(*txs[lose].TxID()) != 0 {
+			t.Fatal("the chain holds the loser")
+		}
+		if m := v.statusOf(hs[lose], *txs[lose].TxID()); m["submitted"] == true {
+			t.Fatalf("the loser's instance recorded it: %v", m)
+		}
+		lv, _ := v.h.Store().View(hs[lose])
+		if ok, _ := lv.Has(rawCID(chaintest.BEEF(t, txs[lose])).Bytes()); ok {
+			t.Fatal("the loser's BEEF block was written")
+		}
+		lv.Close()
+		v.wantStatus(hs[win], *txs[win].TxID(), "pending")
+
+		// One BEEF at two instances.
+		one := v.chain.Spend(f, 1, 900, nil)
+		bo := chaintest.BEEF(t, one)
+		for i, r := range v.race([2]any{"ts", bo}, [2]any{"tu", bo}) {
+			if r.status != 200 {
+				t.Fatalf("instance %d: %s", i, r)
+			}
+		}
+		if v.versions(*one.TxID()) != 1 || v.broadcasts(*one.TxID()) != 1 {
+			t.Fatalf("the chain holds it in %d versions, broadcast %d times", v.versions(*one.TxID()), v.broadcasts(*one.TxID()))
+		}
+		v.wantStatus("ts", *one.TxID(), "pending")
+		v.wantStatus("tu", *one.TxID(), "pending")
+
+		// Two BEEFs sharing a parent the chain did not hold.
+		p := v.chain.Spend(f, 2, 400, nil)
+		p.AddOutput(&transaction.TransactionOutput{Satoshis: 400, LockingScript: v.chain.Lock})
+		if err := p.Sign(); err != nil {
+			t.Fatal(err)
+		}
+		c1, c2 := v.chain.Spend(p, 0, 300, nil), v.chain.Spend(p, 1, 300, nil)
+		for i, r := range v.race([2]any{"ts", chaintest.BEEF(t, c1)}, [2]any{"tu", chaintest.BEEF(t, c2)}) {
+			if r.status != 200 {
+				t.Fatalf("child %d: %s", i, r)
+			}
+		}
+		if v.versions(*p.TxID()) != 1 || v.broadcasts(*p.TxID()) != 1 {
+			t.Fatalf("the parent: %d versions, %d broadcasts", v.versions(*p.TxID()), v.broadcasts(*p.TxID()))
+		}
+		v.wantStatus("ts", *c1.TxID(), "pending")
+		v.wantStatus("tu", *c2.TxID(), "pending")
+	})
+}

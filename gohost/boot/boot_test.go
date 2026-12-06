@@ -16,6 +16,7 @@ import (
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
 var bg = context.Background()
@@ -29,36 +30,36 @@ func refusal(t testing.TB, err error) string {
 	return ref.Text
 }
 
-// The node and an overlay, made from folders: the node's answer says own_chain, the overlay's not;
-// their rows; the record is the kernel's answer; a writer open needs no Recover.
-func TestNodeAndOverlay(t *testing.T) {
+// The chain fixture app and an overlay, made from folders: their apps and rows; the record is the
+// kernel's answer; a writer open needs no Recover.
+func TestTxstatusAndOverlay(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			sp := newSpy(s)
 			m, p, _ := newMaker(t, e, sp)
-			l := newLayout(t, "", "")
-			node, err := m.Create(bg, nodeHandle, l.node)
+			l := newLayout(t, "")
+			ts, err := m.Create(bg, tsHandle, l.ts)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !node.OwnChain || len(node.Apps) != 1 || node.Apps[0] != "chain" {
-				t.Fatalf("%+v", node)
+			if len(ts.Apps) != 1 || ts.Apps[0] != "txstatus" {
+				t.Fatalf("%+v", ts)
 			}
 			// one Writer for clearLeftover's look, one per skein_boot call: need, then made
-			if n := sp.count(sp.writers, nodeHandle); n != 3 {
-				t.Errorf("node: %d writers of the set", n)
+			if n := sp.count(sp.writers, tsHandle); n != 3 {
+				t.Errorf("ts: %d writers of the set", n)
 			}
-			if n := rows(t, p, nodeHandle); n != 8 {
-				t.Errorf("node: %d rows", n)
+			if n := rows(t, p, tsHandle); n != 8 {
+				t.Errorf("ts: %d rows", n)
 			}
 			ov, err := m.Create(bg, "ov1", l.ov)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if ov.OwnChain || len(ov.Apps) != 1 || ov.Apps[0] != "overlay" {
+			if len(ov.Apps) != 1 || ov.Apps[0] != "overlay" {
 				t.Fatalf("%+v", ov)
 			}
-			if n := rows(t, p, "ov1"); n != 23 {
+			if n := rows(t, p, "ov1"); n != 20 {
 				t.Errorf("overlay: %d rows", n)
 			}
 			// the record is the kernel's answer bytes as given
@@ -66,7 +67,7 @@ func TestNodeAndOverlay(t *testing.T) {
 			if err != nil || !ok {
 				t.Fatal(ok, err)
 			}
-			want := dagcbor.MustEncode(map[string]any{"entry": ov.Entry, "genesis": ov.Genesis, "tree": ov.Tree, "apps": []any{"overlay"}, "own_chain": false})
+			want := dagcbor.MustEncode(map[string]any{"entry": ov.Entry, "genesis": ov.Genesis, "tree": ov.Tree, "apps": []any{"overlay"}})
 			if !bytes.Equal(v, want) {
 				t.Errorf("record %x, want %x", v, want)
 			}
@@ -85,7 +86,7 @@ func TestNodeAndOverlay(t *testing.T) {
 			}
 			// nothing but h's own set was written: no scratch set exists any more
 			for set, n := range sp.puts {
-				if set != nodeHandle && set != "ov1" {
+				if set != tsHandle && set != "ov1" {
 					t.Errorf("%d puts into %q", n, set)
 				}
 			}
@@ -98,13 +99,15 @@ func TestInsideEntry(t *testing.T) {
 	s := newSpy(newMemStore())
 	m, p, _ := newMaker(t, firstEngine(t), s)
 	d := t.TempDir()
-	img := image(t, filepath.Join(d, "img"), "apps/chain")
-	copyDir(t, filepath.Join(root, "kernel-zig", "test", "boot", "chain"), filepath.Join(img, "apps", "chain"))
+	img := image(t, filepath.Join(d, "img"), "apps/txstatus")
+	for _, sub := range []string{"etc", "bin"} {
+		copyDir(t, filepath.Join(root, "kernel-zig", "test", "call", "txstatus", sub), filepath.Join(img, "apps", "txstatus", sub))
+	}
 	in, err := m.Create(bg, "inside", img)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !in.OwnChain {
+	if len(in.Apps) != 1 || in.Apps[0] != "txstatus" {
 		t.Fatalf("%+v", in)
 	}
 	if n := s.count(s.writers, "inside"); n != 2 {
@@ -120,11 +123,11 @@ func TestRefusals(t *testing.T) {
 	eachStore(t, func(t *testing.T, base store.Engine) {
 		s := newSpy(base)
 		m, _, _ := newMaker(t, firstEngine(t), s)
-		l := newLayout(t, "", "")
+		l := newLayout(t, "")
 
 		// an image with no etc/routes.json
 		noRoutes := filepath.Join(l.dir, "noroutes")
-		write(t, filepath.Join(noRoutes, "etc", "apps.json"), `{"install": ["../chain"]}`)
+		write(t, filepath.Join(noRoutes, "etc", "apps.json"), `{"install": ["../txstatus"]}`)
 		_, err := m.Create(bg, "a", noRoutes)
 		if txt := refusal(t, err); !strings.Contains(txt, "etc/routes.json") {
 			t.Errorf("%q", txt)
@@ -159,17 +162,17 @@ func TestRefusals(t *testing.T) {
 func TestHandlesRefusedByTheKernel(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		m, _, _ := newMaker(t, firstEngine(t), s)
-		l := newLayout(t, "", "")
+		l := newLayout(t, "")
 		// WP-K11: one or more of ASCII letters, digits, -, _ and . (w&x+y%=#: the escaping handle)
 		for _, h := range []string{"a b", "a\tb", "x/y", "boot/abc", "host/chain", "w&x+y%=#"} {
-			_, err := m.Create(bg, h, l.node)
+			_, err := m.Create(bg, h, l.ts)
 			want := `handle "` + strings.ReplaceAll(h, "\t", `\t`) + `": one or more of ASCII letters, digits, -, _ and .`
 			if txt := refusal(t, err); txt != want {
 				t.Errorf("%q: %q, want %q", h, txt, want)
 			}
 		}
 		// the store's own name rule answers first for an empty handle (M4)
-		if _, err := m.Create(bg, "", l.node); !errors.Is(err, store.ErrBadName) {
+		if _, err := m.Create(bg, "", l.ts); !errors.Is(err, store.ErrBadName) {
 			t.Errorf("empty handle: %v", err)
 		}
 	})
@@ -179,7 +182,7 @@ func TestHandlesRefusedByTheKernel(t *testing.T) {
 func TestExists(t *testing.T) {
 	s := newMemStore()
 	m, _, _ := newMaker(t, firstEngine(t), s)
-	l := newLayout(t, "", "")
+	l := newLayout(t, "")
 	in, err := m.Create(bg, "ov1", l.ov)
 	if err != nil {
 		t.Fatal(err)
@@ -198,7 +201,7 @@ func TestExists(t *testing.T) {
 func TestConcurrent(t *testing.T) {
 	s := newPebble(t)
 	m, _, _ := newMaker(t, firstEngine(t), s)
-	l := newLayout(t, "", "")
+	l := newLayout(t, "")
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	made, refused := 0, 0
@@ -241,7 +244,7 @@ func TestConcurrent(t *testing.T) {
 func TestLeftover(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		m, p, _ := newMaker(t, firstEngine(t), s)
-		l := newLayout(t, "", "")
+		l := newLayout(t, "")
 		// boot ov1 by hand, as a Create that died before its record
 		src := newSource()
 		img, err := src.walk(l.ov)
@@ -284,7 +287,7 @@ func TestFailedBoot(t *testing.T) {
 			h := "f" + string(rune('0'+n))
 			s.failCommit[h] = n
 			m, _, _ := newMaker(t, firstEngine(t), s)
-			l := newLayout(t, "", "")
+			l := newLayout(t, "")
 			_, err := m.Create(bg, h, l.ov)
 			if txt := refusal(t, err); !strings.HasPrefix(txt, "boot: ") {
 				t.Errorf("save %d: %q", n, txt)
@@ -299,45 +302,20 @@ func TestFailedBoot(t *testing.T) {
 	})
 }
 
-// The node's handle with an image that has no chain app: a host error; what was booted is cleared.
-func TestNodeWithoutChain(t *testing.T) {
-	s := newMemStore()
-	m, _, _ := newMaker(t, firstEngine(t), s)
-	l := newLayout(t, "", "")
-	_, err := m.Create(bg, m.Node(), l.ov)
-	if !errors.Is(err, ErrNodeWithoutChain) {
-		t.Fatal(err)
-	}
-	var ref *kernel.Refusal
-	if errors.As(err, &ref) {
-		t.Fatal("dressed as a kernel refusal")
-	}
-	if hasState(t, s, m.Node()) {
-		t.Error("the booted set was not cleared")
-	}
-	if _, ok, _ := s.Record(store.InstanceKey(m.Node())); ok {
-		t.Error("a record")
-	}
-	// the overlay image under any other handle is made
-	if _, err := m.Create(bg, "ov", l.ov); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // A missing entry folder, a symlink in a folder: refused by the host, nothing written.
 func TestFolderRefusals(t *testing.T) {
 	s := newSpy(newMemStore())
 	m, _, _ := newMaker(t, firstEngine(t), s)
-	l := newLayout(t, "", "")
+	l := newLayout(t, "")
 	img := image(t, filepath.Join(l.dir, "missing"), "../nothing")
 	var fe *FolderError
 	if _, err := m.Create(bg, "a", img); !errors.As(err, &fe) {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(l.chain, "etc", "app.json"), filepath.Join(l.node, "etc", "link.json")); err != nil {
+	if err := os.Symlink(filepath.Join(l.txstatus, "etc", "app.json"), filepath.Join(l.ts, "etc", "link.json")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Create(bg, "b", l.node); !errors.As(err, &fe) || !strings.Contains(fe.Why, "symbolic link") {
+	if _, err := m.Create(bg, "b", l.ts); !errors.As(err, &fe) || !strings.Contains(fe.Why, "symbolic link") {
 		t.Fatal(err)
 	}
 	if _, err := m.Create(bg, "c", "relative/image"); !errors.As(err, &fe) {
@@ -354,7 +332,7 @@ func TestFolderRefusals(t *testing.T) {
 func TestIgnoredNotStored(t *testing.T) {
 	s := newMemStore()
 	m, _, _ := newMaker(t, firstEngine(t), s)
-	l := newLayout(t, "", "")
+	l := newLayout(t, "")
 	write(t, filepath.Join(l.ov, "node_modules", "x", "big.js"), "ignored by the kernel")
 	write(t, filepath.Join(l.ov, ".git", "HEAD"), "skipped by the walk")
 	write(t, filepath.Join(l.ov, "README"), "kept")
@@ -373,7 +351,7 @@ func TestIgnoredNotStored(t *testing.T) {
 func TestIdentity(t *testing.T) {
 	s := newMemStore()
 	m, p, k := newMaker(t, firstEngine(t), s)
-	l := newLayout(t, "", "")
+	l := newLayout(t, "")
 	var ids [][]byte
 	for _, h := range []string{"ov1", "ov2"} {
 		in, err := m.Create(bg, h, l.ov)
@@ -408,9 +386,9 @@ func TestIdentity(t *testing.T) {
 func TestList(t *testing.T) {
 	s := newPebble(t)
 	m, _, _ := newMaker(t, firstEngine(t), s)
-	l := newLayout(t, "", "")
+	l := newLayout(t, "")
 	made := map[string]Instance{}
-	for _, c := range []struct{ h, img string }{{"ov2", l.ov}, {nodeHandle, l.node}, {"ov1", l.ov}} {
+	for _, c := range []struct{ h, img string }{{"ov2", l.ov}, {tsHandle, l.ts}, {"ov1", l.ov}} {
 		in, err := m.Create(bg, c.h, c.img)
 		if err != nil {
 			t.Fatal(err)
@@ -425,34 +403,29 @@ func TestList(t *testing.T) {
 	for _, in := range list {
 		names = append(names, in.Handle)
 		w := made[in.Handle]
-		if !in.Entry.Equals(w.Entry) || !in.Genesis.Equals(w.Genesis) || !in.Tree.Equals(w.Tree) || in.OwnChain != w.OwnChain || strings.Join(in.Apps, ",") != strings.Join(w.Apps, ",") {
+		if !in.Entry.Equals(w.Entry) || !in.Genesis.Equals(w.Genesis) || !in.Tree.Equals(w.Tree) || strings.Join(in.Apps, ",") != strings.Join(w.Apps, ",") {
 			t.Errorf("%+v, made %+v", in, w)
 		}
 	}
-	if strings.Join(names, " ") != "chain ov1 ov2" {
+	if strings.Join(names, " ") != "ov1 ov2 ts" {
 		t.Errorf("%v", names)
 	}
 }
 
-// The real app folders (clean copies: etc/ and bin/), named by SKEIN_CHAIN_DIR and SKEIN_OVERLAY_DIR.
+// The real overlay folder (a clean copy: etc/ and bin/), named by SKEIN_OVERLAY_DIR.
 func TestRealFolders(t *testing.T) {
-	chainDir, overlayDir := realDir(t, "SKEIN_CHAIN_DIR"), realDir(t, "SKEIN_OVERLAY_DIR")
+	apptest.SkipNotPorted(t)
+	overlayDir := realDir(t, "SKEIN_OVERLAY_DIR")
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		s := newPebble(t)
 		m, p, _ := newMaker(t, e, s)
-		l := newLayout(t, chainDir, overlayDir)
-		node, err := m.Create(bg, nodeHandle, l.node)
-		if err != nil {
-			t.Fatal(err)
-		}
+		l := newLayout(t, overlayDir)
 		ov, err := m.Create(bg, "ov1", l.ov)
 		if err != nil {
 			t.Fatal(err)
 		}
-		nr, or := rows(t, p, nodeHandle), rows(t, p, "ov1")
-		t.Logf("real folders: node %d rows (own_chain %v), overlay %d rows (own_chain %v)", nr, node.OwnChain, or, ov.OwnChain)
-		if !node.OwnChain || ov.OwnChain || nr != 10 || or != 23 { // 10: chain 0.15.0 adds /chain/watch (plan-facts-index step 5)
-			t.Fatalf("node %d rows %v, overlay %d rows %v", nr, node.OwnChain, or, ov.OwnChain)
+		if n := rows(t, p, "ov1"); n != 23 {
+			t.Fatalf("overlay %d rows %v", n, ov.Apps)
 		}
 	})
 }

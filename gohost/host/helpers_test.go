@@ -13,18 +13,17 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 
-	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/front"
@@ -33,6 +32,7 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
+	"github.com/shruggr/skein/gohost/testsupport/fixture"
 )
 
 // The repository root (gohost/host → ..).
@@ -79,15 +79,16 @@ func image(t testing.TB, app string) string {
 // recorder: a Broadcaster that keeps what it is handed (it never blocks).
 type recorder struct {
 	mu  sync.Mutex
-	got []chain.Broadcast
+	got []chainhash.Hash
 }
 
-func (r *recorder) Broadcast(b chain.Broadcast) error {
+func (r *recorder) Broadcast(txid chainhash.Hash) {
 	r.mu.Lock()
-	r.got = append(r.got, b)
+	r.got = append(r.got, txid)
 	r.mu.Unlock()
-	return nil
 }
+
+func (r *recorder) Changed([]string) {}
 
 func (r *recorder) count() int {
 	r.mu.Lock()
@@ -95,8 +96,7 @@ func (r *recorder) count() int {
 	return len(r.got)
 }
 
-// env: a started host in a temp home, its node made from images/default + the chain app (none
-// with opt.noNode).
+// env: a started host in a temp home.
 type env struct {
 	t     testing.TB
 	h     *Host
@@ -110,7 +110,6 @@ type opt struct {
 	answerWait time.Duration
 	home       string
 	listen     string
-	noNode     bool                                  // no node image: the host starts node-less (WP-H10)
 	log        *slog.Logger                          // nil → quiet
 	notices    func(handle string, ns []pool.Notice) // Config.Notices (H1)
 	hostNames  map[string]string                     // Config.HostNames (H2)
@@ -120,10 +119,6 @@ type opt struct {
 
 func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
 	t.Helper()
-	nodeImage := ""
-	if !o.noNode {
-		nodeImage = image(t, apptest.Chain(t))
-	}
 	home := o.home
 	if home == "" {
 		home = filepath.Join(t.TempDir(), "home")
@@ -137,7 +132,7 @@ func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
 	if log == nil {
 		log = quiet
 	}
-	v.cfg = Config{Home: home, Listen: listen, NodeImage: nodeImage, Runtime: b.New, Kernels: 4, Log: log,
+	v.cfg = Config{Home: home, Listen: listen, Runtime: b.New, Kernels: 4, Log: log,
 		Broadcaster: v.rec, AnswerWait: o.answerWait, Notices: o.notices, HostNames: o.hostNames, DefaultInstance: o.dflt, KeyFile: o.keyFile}
 	v.start()
 	t.Cleanup(func() { v.stop() })
@@ -241,10 +236,10 @@ func (v *env) get(path string) reply {
 	return r
 }
 
-// headers: TakeHeaders of raws on the host's chain service, following the node's tip.
+// headers: TakeHeaders of raws on the host's chain service, following its tip.
 func (v *env) headers(raws ...[]byte) {
 	v.t.Helper()
-	if _, _, err := v.h.Chain().TakeHeaders(context.Background(), 0, raws); err != nil {
+	if _, err := v.h.Chain().TakeHeaders(context.Background(), 0, raws); err != nil {
 		v.t.Fatal(err)
 	}
 }
@@ -257,22 +252,7 @@ var appRows = []any{
 	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/echo/", "prefix": true, "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"}, // WP-H11: any route under /echo/, answered with the route as the kernel gave it
 	map[string]any{"kind": "request", "path": "/await", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.awaitname"},
-	map[string]any{"kind": "request", "path": "/spend", "role": "anyone", "checks": []any{"next.main.pass"}, "recheck": "next.main.unspent", "handler": "next.main.handle"},
-	map[string]any{"kind": "event", "name": "next/svc", "service": "chain", "handler": "next.main.event"},
-	map[string]any{"kind": "event", "name": "next/no", "service": "chain", "checks": []any{"next.main.reject"}, "handler": "next.main.event"},
-	map[string]any{"kind": "request", "path": "/submit", "role": "anyone", "checks": []any{"chain.beef"}, "callback": "next/svc"},
-	map[string]any{"kind": "request", "path": "/submit-ans", "role": "anyone", "checks": []any{"chain.beef"}, "callback": "next/svc", "answer": "/read"},
-	map[string]any{"kind": "request", "path": "/submit-no", "role": "anyone", "checks": []any{"chain.beef"}, "callback": "next/no", "answer": "/read"},
-	// plan-facts-index step 5: the app's code emits next/watching/<the body> (next.wasm `handle`).
-	map[string]any{"kind": "request", "path": "/watch", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
-	// S1: the facts service (an instance granted it reads the facts of the instance the host wired to it).
-	map[string]any{"kind": "read", "path": "/facts", "role": "anyone", "handler": "next.main.factsevents"},
-	map[string]any{"kind": "request", "path": "/factscheck", "role": "anyone", "checks": []any{"next.main.factsevents"}, "handler": "next.main.handle"},
-	map[string]any{"kind": "request", "path": "/keep", "role": "anyone", "checks": []any{"next.main.factskeep"}, "handler": "next.main.handle"},
-	map[string]any{"kind": "request", "path": "/factsstep", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.factsstep"},
-	// S2: a submit fact (next.wasm /submitfact) and the ordinary submit row it names (/next/submit).
-	map[string]any{"kind": "request", "path": "/submitfact", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
-	map[string]any{"kind": "request", "path": "/next/submit", "role": "anyone", "checks": []any{"chain.beef"}, "callback": "next/svc", "answer": "/read"},
+	map[string]any{"kind": "request", "path": "/spend", "role": "anyone", "checks": []any{"next.main.unspent"}, "handler": "next.main.handle"},
 }
 
 func rawCID(b []byte) cid.Cid {
@@ -280,14 +260,9 @@ func rawCID(b []byte) cid.Cid {
 	return cid.NewCidV1(cid.Raw, h)
 }
 
-// app: an instance h of the test app (granted the chain service) made with the `append` op, then
-// Recover, and (record) its instance record — the shape deliver's tests use.
-func (v *env) app(h string, record bool) { v.appWith(h, record, []any{"chain"}) }
-
-// appGranted: an instance h of the test app (with its instance record) whose app holds services.
-func (v *env) appGranted(h string, services []any) { v.appWith(h, true, services) }
-
-func (v *env) appWith(h string, record bool, services []any) {
+// app: an instance h of the test app made with the `append` op, then Recover, and (record) its
+// instance record.
+func (v *env) app(h string, record bool) {
 	t := v.t
 	t.Helper()
 	wasm, err := os.ReadFile(filepath.Join(root, "kernel-zig", "test", "call", "next.wasm"))
@@ -301,7 +276,7 @@ func (v *env) appWith(h string, record bool, services []any) {
 		prog := put(map[string]any{"kind": "program", "name": "next", "app": "next", "code": map[string]any{"wasm": rawCID(wasm)}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
 		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
 		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "domain": "example.com", "routes": appRows,
-			"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": services}})
+			"heads": map[string]any{"next/app": app}})
 		ok(w.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}))
 		return nil
 	})
@@ -367,76 +342,6 @@ func spendOf(t testing.TB, v *env, f *transaction.Transaction, vout uint32) []by
 	return chaintest.BEEF(t, v.chain.Spend(f, vout, 900, nil))
 }
 
-// ------------------------------------------------------------------ what was delivered
-
-func placeOf(x any) (chain.Place, bool) {
-	m, ok := x.(map[string]any)
-	if !ok {
-		return chain.Place{}, false
-	}
-	s, oks := m["s"].(int64)
-	i, oki := m["i"].(int64)
-	th, okt := m["thread"].(cid.Cid)
-	return chain.Place{S: s, I: i, Thread: th}, oks && oki && okt
-}
-
-// doors: the places of h's log entries that logged a service event under name, in log order.
-func (v *env) doors(h, name string) []chain.Place {
-	v.t.Helper()
-	var out []chain.Place
-	if err := v.h.Pool().View(context.Background(), h, func(c *pool.Call) error {
-		tip := okv(v.t)(c.Op("tip", nil))
-		for tip != nil {
-			e := okv(v.t)(c.Op("get", tip.(cid.Cid))).(map[string]any)
-			if d, ok := e["door"].(map[string]any); ok && e["name"] == name {
-				if p, ok := placeOf(d["place"]); ok {
-					out = append(out, p)
-				}
-			}
-			tip = e["prev"]
-		}
-		return nil
-	}); err != nil {
-		v.t.Fatal(err)
-	}
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
-	return out
-}
-
-// nodeEvents: the node's events of addr (places), oldest first.
-func (v *env) nodeEvents(addr string) []chain.Place {
-	v.t.Helper()
-	var out []chain.Place
-	if err := v.h.Pool().View(context.Background(), "chain", func(c *pool.Call) error {
-		for _, x := range okv(v.t)(c.Op("events", map[string]any{"name": addr})).([]any) {
-			p, _ := placeOf(x.(map[string]any)["place"])
-			out = append(out, p)
-		}
-		return nil
-	}); err != nil {
-		v.t.Fatal(err)
-	}
-	return out
-}
-
-// exactly: within d, h's log holds every node event of its callback's address once, in the node's
-// order (after waiting for the newest to settle).
-func (v *env) exactly(h, callback string, d time.Duration) {
-	v.t.Helper()
-	addr := chain.WatchAddress(h, callback)
-	ctx, cancel := context.WithTimeout(context.Background(), d)
-	defer cancel()
-	if _, err := v.h.Deliver().WaitLatest(ctx, addr); err != nil {
-		v.t.Fatalf("%s: %v", addr, err)
-	}
-	got, want := v.doors(h, callback), v.nodeEvents(addr)
-	if len(want) == 0 || !reflect.DeepEqual(got, want) {
-		v.t.Fatalf("%s: logged %v, the node holds %v", addr, got, want)
-	}
-}
-
 // has: whether b holds every part (tests only).
 func has(b []byte, parts ...string) bool {
 	for _, p := range parts {
@@ -471,4 +376,108 @@ func adminPostBody(sock string, body map[string]any) ([]byte, error) {
 		err = fmt.Errorf("admin: %d %s", resp.StatusCode, b)
 	}
 	return b, err
+}
+
+// tipOf: h's log tip.
+func (v *env) tipOf(h string) any {
+	v.t.Helper()
+	var tip any
+	if err := v.h.Pool().View(context.Background(), h, func(c *pool.Call) error {
+		tip = okv(v.t)(c.Op("tip", nil))
+		return nil
+	}); err != nil {
+		v.t.Fatal(err)
+	}
+	return tip
+}
+
+// logBuf: a logger whose text lines the test reads.
+type logBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func (l *logBuf) logger() *slog.Logger { return slog.New(slog.NewTextHandler(l, nil)) }
+
+// ------------------------------------------------------------------ the fixture app txstatus
+
+// txstatusImage: images/default installing a clean copy (etc/, bin/) of the fixture app txstatus
+// (kernel-zig/test/call/txstatus).
+func txstatusImage(t testing.TB) string {
+	t.Helper()
+	app := filepath.Join(t.TempDir(), "txstatus")
+	for _, sub := range []string{"etc", "bin"} {
+		from := filepath.Join(fixture.Txstatus(), sub)
+		ents, err := os.ReadDir(from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(app, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range ents {
+			b, err := os.ReadFile(filepath.Join(from, e.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(app, sub, e.Name()), b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return image(t, app)
+}
+
+// txstatus: an instance h of the fixture app, made through the Maker.
+func (v *env) txstatus(h string) {
+	v.t.Helper()
+	if _, err := v.h.Maker().Create(context.Background(), h, txstatusImage(v.t)); err != nil {
+		v.t.Fatal(err)
+	}
+}
+
+// statusOf: what h recorded of txid (GET /txstatus/tx/<hex>): {txid, submitted, status, height}.
+func (v *env) statusOf(h string, txid chainhash.Hash) map[string]any {
+	v.t.Helper()
+	r := v.get("/@" + h + "/txstatus/tx/" + txid.String())
+	m, _ := dagcbor.Map(r.body)
+	return m
+}
+
+// wantStatus: within 10 s, h records txid with status want.
+func (v *env) wantStatus(h string, txid chainhash.Hash, want string) {
+	v.t.Helper()
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		got := v.statusOf(h, txid)
+		if got["status"] == want {
+			return
+		}
+		if time.Now().After(end) {
+			v.t.Fatalf("%s: %v, want status %q", h, got, want)
+		}
+	}
+}
+
+// placeOf: {s, i, thread} decoded.
+func placeOf(x any) (pool.Place, bool) {
+	m, ok := x.(map[string]any)
+	if !ok {
+		return pool.Place{}, false
+	}
+	s, oks := m["s"].(int64)
+	i, oki := m["i"].(int64)
+	th, okt := m["thread"].(cid.Cid)
+	return pool.Place{S: s, I: i, Thread: th}, oks && oki && okt
 }

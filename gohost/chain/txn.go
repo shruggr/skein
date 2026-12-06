@@ -29,7 +29,7 @@ type txn struct {
 	order   map[string]bool       // names in written
 
 	changed   []chainhash.Hash // transactions whose status changed, in order (settle)
-	broadcast []chainhash.Hash // transactions to hand to the broadcaster after the save, in order
+	broadcast []Handoff        // transactions to hand to the broadcaster after the save, in order
 	bcast     map[chainhash.Hash]bool
 }
 
@@ -60,11 +60,17 @@ func (t *txn) rely(name string) (*Record, error) {
 	return f.latest, nil
 }
 
-// wantBroadcast: the transaction is handed to the broadcaster after the save.
-func (t *txn) wantBroadcast(txid chainhash.Hash) {
+// Handoff: a transaction for the broadcaster, at the version of its status fact that asked for it.
+type Handoff struct {
+	Txid    chainhash.Hash
+	Version uint64
+}
+
+// wantBroadcast: the transaction is handed to the broadcaster after the save, at version.
+func (t *txn) wantBroadcast(txid chainhash.Hash, version uint64) {
 	if !t.bcast[txid] {
 		t.bcast[txid] = true
-		t.broadcast = append(t.broadcast, txid)
+		t.broadcast = append(t.broadcast, Handoff{txid, version})
 	}
 }
 

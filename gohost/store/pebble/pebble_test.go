@@ -18,7 +18,7 @@ import (
 )
 
 func openDir(dir string) (store.Engine, error) {
-	return pebble.Open(dir, pebble.Options{Node: storetest.Node})
+	return pebble.Open(dir, pebble.Options{})
 }
 
 var engine = storetest.Engine{
@@ -65,12 +65,6 @@ func TestSecondOpenRefused(t *testing.T) {
 	}
 }
 
-func TestNodeHandleRequired(t *testing.T) {
-	if _, err := pebble.Open(filepath.Join(t.TempDir(), "db"), pebble.Options{}); !errors.Is(err, store.ErrBadName) {
-		t.Fatalf("an open with no node handle: %v", err)
-	}
-}
-
 // walSyncs: Pebble's own errorfs wrapper, counting syncs of WAL files (and, when gate is set,
 // holding each one until gate is closed).
 type walSyncs struct {
@@ -95,7 +89,7 @@ func syncCounting(t *testing.T) (*pebble.Engine, *atomic.Int64, func()) {
 		}
 		return nil
 	}))
-	e, err := pebble.Open("db", pebble.Options{Node: storetest.Node, FS: fs})
+	e, err := pebble.Open("db", pebble.Options{FS: fs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +152,7 @@ func TestViewsNeverSeeAnUnsyncedMove(t *testing.T) {
 		}
 		return nil
 	}))
-	e, err := pebble.Open("db", pebble.Options{Node: storetest.Node, FS: fs})
+	e, err := pebble.Open("db", pebble.Options{FS: fs})
 	if err != nil {
 		t.Fatal(err)
 	}

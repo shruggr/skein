@@ -51,7 +51,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 
-	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/pool"
 )
@@ -182,7 +181,7 @@ func (s *Service) Notices(handle string, ns []pool.Notice) {
 		case host.NoticeStopped: // H5: off the network
 			w.regs = true
 		case "emit":
-			e, err := chain.DecodeEmit(n.V)
+			e, err := pool.DecodeEmit(n.V)
 			if err != nil {
 				continue
 			}

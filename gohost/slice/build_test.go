@@ -75,7 +75,7 @@ func (e *env) mine(tx *transaction.Transaction) []byte {
 // headers: TakeHeaders of raws on the host's chain service, following the node's tip.
 func (e *env) headers(raws ...[]byte) {
 	e.t.Helper()
-	if _, _, err := e.h.Chain().TakeHeaders(context.Background(), 0, raws); err != nil {
+	if _, err := e.h.Chain().TakeHeaders(context.Background(), 0, raws); err != nil {
 		e.t.Fatal(err)
 	}
 }
@@ -84,7 +84,7 @@ func (e *env) headers(raws ...[]byte) {
 // starts: plan-facts-index step 3, headers attach by height).
 func (e *env) headersFrom(from uint32, raws ...[]byte) {
 	e.t.Helper()
-	if _, _, err := e.h.Chain().TakeHeaders(context.Background(), from, raws); err != nil {
+	if _, err := e.h.Chain().TakeHeaders(context.Background(), from, raws); err != nil {
 		e.t.Fatal(err)
 	}
 }

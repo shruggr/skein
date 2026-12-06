@@ -1,8 +1,8 @@
 package slice
 
 // The header follower (agent-env plans/opns-overlay/plan-real-chain.md 2b, 2e; build-real-chain-1.md
-// 1a) end to end: the whole host as host.Start makes it, the real kernel and chain node, the overlay
-// demo app, and go-chaintracks' own client (`client.New`, as the binary uses it) reading a stand-in
+// 1a) end to end: the whole host as host.Start makes it, the real kernel, the host's chain service, the
+// chain slice's fixture app txstatus, and go-chaintracks' own client (`client.New`, as the binary uses it) reading a stand-in
 // chaintracks service over HTTP (testsupport/chaintest Tracks). Every header is made here (chaintest);
 // the host takes headers ONLY through the follower.
 //
@@ -50,7 +50,7 @@ func (e *env) level(tracks *chaintest.Tracks, d time.Duration) {
 		if err != nil {
 			e.t.Fatal(err)
 		}
-		if tip.Hash == want.Hash.String() && uint32(tip.Height) == want.Height {
+		if tip.Hash == want.Hash && tip.Height == want.Height {
 			return
 		}
 		if time.Now().After(end) {
@@ -63,13 +63,13 @@ func (e *env) level(tracks *chaintest.Tracks, d time.Duration) {
 // put: the chain builder's last header into tracks.
 func (e *env) put(tracks *chaintest.Tracks, raw []byte) { tracks.Put(e.c.Height(), raw) }
 
-// TestHeaderFollower: the follower and the node alone, no instance: a home fills from zero; a tip
-// event is followed; a tip whose event is lost is caught by the interval; a heavier branch from
-// below our tip is taken; a stop and a start resumes from the node's tip (only the new headers asked
+// TestHeaderFollower: the follower and the chain service alone, no instance: a home fills from zero;
+// a tip event is followed; a tip whose event is lost is caught by the interval; a heavier branch from
+// below our tip is taken; a stop and a start resumes from the chain's tip (only the new headers asked
 // for and taken).
 func TestHeaderFollower(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		e := newEnv(t, b, opts{})
+		e := newEnv(t, b, opts{app: tsApp})
 		tracks := chaintest.NewTracks(t)
 
 		// 1. From zero: 40 empty blocks, pages of 16 (three runs).
@@ -81,7 +81,7 @@ func TestHeaderFollower(t *testing.T) {
 			t.Fatal(err)
 		}
 		res, err := f.Fill(context.Background())
-		if err != nil || res.Taken != 40 || res.Runs != 3 || res.Tip.Height != 40 || res.Tip.Hash != tracks.TipHeader().Hash.String() {
+		if err != nil || res.Taken != 40 || res.Runs != 3 || res.Tip.Height != 40 || res.Tip.Hash != tracks.TipHeader().Hash {
 			t.Fatalf("the fill from zero: %+v %v", res, err)
 		}
 		select {
@@ -106,7 +106,7 @@ func TestHeaderFollower(t *testing.T) {
 		e.level(tracks, 30*time.Second)
 
 		// 4. A reorg: a heavier branch from below block forkAt (three empty blocks against our two),
-		// announced as a reorg; the node takes it.
+		// announced as a reorg; the chain takes it.
 		e.c.Fork(forkAt - 1)
 		for i := 0; i < 3; i++ {
 			e.put(tracks, e.c.Empty())
@@ -114,7 +114,7 @@ func TestHeaderFollower(t *testing.T) {
 		tracks.NotifyReorg(forkAt-1, 2)
 		e.level(tracks, 30*time.Second)
 
-		// 5. A stop and a start: the node's tip stands; a fill asks only for what is new.
+		// 5. A stop and a start: the chain's tip stands; a fill asks only for what is new.
 		f.Close()
 		e.stop()
 		e.start()
@@ -132,13 +132,13 @@ func TestHeaderFollower(t *testing.T) {
 	})
 }
 
-// TestHeaderFollowerWatcher: the same follower with an overlay instance watching: a transaction
-// proven on one branch is reverted when a heavier branch from below its block comes (the node's
-// `seen`, reason `reorged`, told to the watcher). Set aside with the other overlay tests.
+// TestHeaderFollowerWatcher: the same follower with an instance of the fixture app subscribed: a
+// transaction proven on one branch is reverted when a heavier branch from below its block comes (the
+// chain's `seen`, reason `reorged`; the instance's subscription pinged).
 func TestHeaderFollowerWatcher(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		e := newEnv(t, b, opts{})
-		e.overlays("ov0")
+		e := newEnv(t, b, opts{app: tsApp})
+		e.overlays("ts")
 		tracks := chaintest.NewTracks(t)
 
 		// 1. From zero: 40 empty blocks, pages of 16 (three runs), before any instance needs them.
@@ -150,7 +150,7 @@ func TestHeaderFollowerWatcher(t *testing.T) {
 			t.Fatal(err)
 		}
 		res, err := f.Fill(context.Background())
-		if err != nil || res.Taken != 40 || res.Runs != 3 || res.Tip.Height != 40 || res.Tip.Hash != tracks.TipHeader().Hash.String() {
+		if err != nil || res.Taken != 40 || res.Runs != 3 || res.Tip.Height != 40 || res.Tip.Hash != tracks.TipHeader().Hash {
 			t.Fatalf("the fill from zero: %+v %v", res, err)
 		}
 		select {
@@ -159,21 +159,20 @@ func TestHeaderFollowerWatcher(t *testing.T) {
 			t.Fatal("CaughtUp not closed after a fill that reached the source's tip")
 		}
 
-		// 2. Started: a funding and a token mined, each announced by a tip event; the token admitted.
+		// 2. Started: a funding and a transaction mined, each announced by a tip event; the transaction
+		// submitted (its BEEF proven), recorded mined.
 		f = e.follow(tracks, 16, time.Hour)
 		fund := e.c.Fund(2)
 		e.put(tracks, e.mine(fund))
 		tracks.Notify()
 		e.level(tracks, 30*time.Second)
-		tok := e.token(fund, 0)
+		tok := e.plain(fund, 0)
 		e.put(tracks, e.mine(tok))
 		tracks.Notify()
 		e.level(tracks, 30*time.Second)
 		tokHeight := e.c.Height()
-		if r := e.submit("ov0", e.beef(tok)); r.status != 200 {
-			t.Fatalf("the token mined at %d: %s", tokHeight, r)
-		}
-		e.settle("ov0", time.Minute)
+		e.send(tok)
+		e.waitRecorded(tok, "mined")
 
 		// 3. A tip whose event is lost (no Notify): the interval's fill takes it.
 		f.Close()
@@ -182,28 +181,19 @@ func TestHeaderFollowerWatcher(t *testing.T) {
 		e.level(tracks, 30*time.Second)
 
 		// 4. A reorg: a heavier branch from below the token's block (three empty blocks against our
-		// two), announced as a reorg; the holder takes it; the token is no longer mined at the node
-		// and its watcher hears it (`seen`, reason `reorged`).
+		// two), announced as a reorg; the chain takes it; the transaction is no longer mined there
+		// (`seen`, reason `reorged`) and the instance's subscription is pinged: its record says seen.
 		e.c.Fork(tokHeight - 1)
 		for i := 0; i < 3; i++ {
 			e.put(tracks, e.c.Empty())
 		}
 		tracks.NotifyReorg(tokHeight-1, 2)
 		e.level(tracks, 30*time.Second)
-		e.settle("ov0", time.Minute)
-		reorged := false
-		for _, ev := range e.nodeEvents("ov0") {
-			changes, _ := ev.record["changes"].([]any)
-			for _, ch := range changes {
-				cm, _ := ch.(map[string]any)
-				if cm["txid"] == hexID(tok) && cm["status"] == "seen" && cm["reason"] == "reorged" {
-					reorged = true
-				}
-			}
+		e.waitStatus(tok, "seen", 0)
+		if r := e.chainFact(tok); r["reason"] != "reorged" {
+			t.Fatalf("the reorg: %v", r)
 		}
-		if !reorged {
-			t.Fatal("the reorg: the token's watcher heard no `seen` / `reorged`")
-		}
+		e.waitRecorded(tok, "seen")
 
 		// 5. A stop and a start: the holder's tip stands; a fill asks only for what is new.
 		f.Close()
@@ -227,7 +217,7 @@ func TestHeaderFollowerWatcher(t *testing.T) {
 // network's): no run connects, ErrNoConnection, nothing taken, CaughtUp stays open.
 func TestHeaderFollowerOtherChain(t *testing.T) {
 	b := enginetest.Backends()[0]
-	e := newEnv(t, b, opts{})
+	e := newEnv(t, b, opts{app: tsApp})
 	tracks := chaintest.NewTracks(t)
 	// A header at height 1 that meets the regtest target but whose parent is not the genesis.
 	h := block.Header{Version: 1, Timestamp: 1296688602, Bits: 0x207fffff}
@@ -264,7 +254,7 @@ func TestHeadersMeasure(t *testing.T) {
 		t.Skip("SKEIN_HEADERS_MEASURE=N (headers) runs this measurement")
 	}
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		e := newEnv(t, b, opts{disk: true})
+		e := newEnv(t, b, opts{disk: true, app: tsApp})
 		tracks := chaintest.NewTracks(t)
 		made := time.Now()
 		for i := 0; i < n; i++ {
@@ -279,7 +269,7 @@ func TestHeadersMeasure(t *testing.T) {
 		start := time.Now()
 		res, err := f.Fill(context.Background())
 		took := time.Since(start)
-		if err != nil || res.Tip.Height != int64(n) {
+		if err != nil || res.Tip.Height != uint32(n) {
 			t.Fatalf("the fill: %+v %v", res, err)
 		}
 		e.stop() // the store's files settled (Pebble flushed and closed)

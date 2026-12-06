@@ -1,8 +1,7 @@
 // Command skein: the skein host as one program.
 //
-//	skein run [-home DIR] [-listen ADDR] [-node-image DIR] [-network N] [-headers URL] [flags]
-//	                                                                  serve (-node-image makes the chain node;
-//	                                                                  -headers follows a chaintracks service)
+//	skein run [-home DIR] [-listen ADDR] [-network N] [-headers URL] [flags]
+//	                                                                  serve (-headers follows a chaintracks service)
 //	skein create [-home DIR] <handle> <image>                         make an instance on the running host
 //	skein stop [-home DIR] <handle>                                   stop an instance on the running host
 //	skein start [-home DIR] <handle>                                  start a stopped instance again
@@ -140,7 +139,7 @@ func run(args []string, stderr io.Writer) int {
 			stopHost(h, log)
 			return 1
 		}
-		log.Info("broadcast: sending to "+r.Arc+", status from "+r.ArcEvents, "node", h.Chain().Node())
+		log.Info("broadcast: sending to " + r.Arc + ", status from " + r.ArcEvents)
 	}
 	if peers != nil {
 		if err := peers.Start(h); err != nil {

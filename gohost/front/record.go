@@ -221,17 +221,6 @@ func (r Record) text() *hostError {
 	return nil
 }
 
-// withPath: the record with another path (the answer read: the base + the row's answer path).
-func withPath(rec map[string]any, path string) map[string]any {
-	p := rec["payload"].(map[string]any)
-	q := make(map[string]any, len(p))
-	for k, v := range p {
-		q[k] = v
-	}
-	q["path"] = path
-	return map[string]any{"kind": "request", "payload": q}
-}
-
 // arrival: the CHECK arrival of a request (kernel-zig/src/scheduler.zig:624-633).
 func arrival(rec map[string]any, base int, now time.Time) map[string]any {
 	return map[string]any{"request": rec, "time": stamp(now), "base": int64(base)}

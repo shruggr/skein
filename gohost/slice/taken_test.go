@@ -44,31 +44,29 @@ func takenOf(t *testing.T, ch <-chan takenAnswer) takenAnswer {
 
 // H4: a wait on this host's broadcast of a transaction. Accepted by the (stand-in) Arc → taken;
 // refused as invalid → the refusal and its word; asked again once known → answered at once (from the
-// row, then from the node's fact); a broadcaster that never takes it and the caller gone → the wait
+// row, then from the chain's fact); a broadcaster that never takes it and the caller gone → the wait
 // ends with the caller's error and nothing is kept.
 func TestBroadcastTaken(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		e := prepare(t, b, opts{})
+		e := tsEnv(t, b)
 		a := arctest.New(t)
 		svc := e.broadcaster(a, bcOpts{})
 		e.start()
 		e.startBroadcast(svc)
-		e.overlays("ov1")
+		e.overlays("ts")
 		ctx := context.Background()
 		f := e.fund(4)
 
-		good := e.token(f, 0)
+		good := e.plain(f, 0)
 		ch := waitTaken(ctx, t, svc, good)
-		if r := e.submit("ov1", e.beef(good)); r.status != 200 {
-			t.Fatalf("submit: %s", r)
-		}
+		e.send(good)
 		if got := takenOf(t, ch); got.err != nil || !got.out.Taken {
 			t.Fatalf("accepted: %+v", got)
 		}
 		if out, err := svc.WaitTaken(ctx, hexID(good)); err != nil || !out.Taken {
 			t.Fatalf("asked again: %+v %v", out, err)
 		}
-		// Mined: the row is gone; the node's fact answers.
+		// Mined: the row is gone; the chain's fact answers.
 		e.headers(e.mine(good))
 		a.Mined(hexID(good), good.MerklePath.Bytes(), e.c.Height(), "")
 		e.waitStatus(good, "mined", 0)
@@ -77,12 +75,10 @@ func TestBroadcastTaken(t *testing.T) {
 			t.Fatalf("mined, asked again: %+v %v", out, err)
 		}
 
-		bad := e.token(f, 1)
+		bad := e.plain(f, 1)
 		a.Answer(hexID(bad), arctest.Invalid)
 		ch = waitTaken(ctx, t, svc, bad)
-		if r := e.submit("ov1", e.beef(bad)); r.status != 200 {
-			t.Fatalf("submit: %s", r)
-		}
+		e.send(bad)
 		if got := takenOf(t, ch); got.err != nil || got.out.Taken || got.out.Reason != "REJECTED" {
 			t.Fatalf("invalid: %+v", got)
 		}
@@ -93,13 +89,11 @@ func TestBroadcastTaken(t *testing.T) {
 		}
 
 		// Never taken (busy at every post): the caller's context ends the wait; nothing kept.
-		busy := e.token(f, 2)
+		busy := e.plain(f, 2)
 		a.Answer(hexID(busy), arctest.Busy)
 		cctx, cancel := context.WithCancel(ctx)
 		ch = waitTaken(cctx, t, svc, busy)
-		if r := e.submit("ov1", e.beef(busy)); r.status != 200 {
-			t.Fatalf("submit: %s", r)
-		}
+		e.send(busy)
 		eventually(t, time.Minute, "posted twice", func() bool { return len(postsOf(a, busy)) >= 2 })
 		select {
 		case got := <-ch:

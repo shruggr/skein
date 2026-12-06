@@ -5,8 +5,7 @@ package host
 // :2142-2151), put back. {handle, identity, origin, claimed}: identity the key the instance's wallet
 // answers as; origin the released rule (OriginOf); claimed whether the instance's grants, read as its
 // kernel holds them on a view (the kernel's head `grants`, kernel-zig/src/grants.zig:12-20), name a root
-// holder. No request reaches the kernel and nothing is logged. The chain node has no card (the released
-// host's chain was no instance): front.ErrNoCard, answered as no instance.
+// holder. No request reaches the kernel and nothing is logged.
 
 import (
 	"context"
@@ -36,11 +35,8 @@ const (
 )
 
 // Card: the instance card of handle (front.Options.Card). The caller has checked that handle is a
-// running instance here. The chain node: front.ErrNoCard.
+// running instance here.
 func (h *Host) Card(ctx context.Context, handle string) (front.Card, error) {
-	if handle == h.c.Node {
-		return front.Card{}, front.ErrNoCard
-	}
 	w, err := h.ks.Wallet(handle)
 	if err != nil {
 		return front.Card{}, fmt.Errorf("host: the wallet of %s: %w", handle, err)

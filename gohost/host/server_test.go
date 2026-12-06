@@ -13,7 +13,7 @@ import (
 // built by it (the same five limits, the front as its handler), for the default and a configured
 // request timeout.
 func TestServer(t *testing.T) {
-	v := newEnv(t, enginetest.Backends()[0], opt{noNode: true})
+	v := newEnv(t, enginetest.Backends()[0], opt{})
 	for _, c := range []struct {
 		timeout, want time.Duration
 	}{{0, front.DefaultRequestTimeout}, {7 * time.Second, 7 * time.Second}} {

@@ -68,13 +68,12 @@ func identityOf(t testing.TB, c front.Card) []byte {
 // kernel, door.zig:145). claimed: false for an instance made from an image with no grants; true after its
 // claim; true for one born granted root. origin: the released rule with no settings —
 // http://<handle>.localhost:<port>, a handle no host name can name at http://127.0.0.1:<port>/@<handle>;
-// the -host-name table not consulted. A missing or stopped instance, and the chain node (no instance in
-// the released host): 404 ERR_NO_INSTANCE. A POST at the path goes to the instance as before.
+// the -host-name table not consulted. A missing or stopped instance: 404 ERR_NO_INSTANCE. A POST at the path goes to the instance as before.
 func TestInstanceCard(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{dflt: "u", hostNames: map[string]string{"id.localhost": "g"}})
 		ctx := context.Background()
-		img := image(t, factsApp(t))
+		img := image(t, rootApp(t))
 		claimant := apptest.Root(t)
 		ck, err := claimant.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
 		if err != nil {
@@ -155,15 +154,10 @@ func TestInstanceCard(t *testing.T) {
 			t.Fatalf("GET a longer path: %s", r)
 		}
 
-		// No card: a missing instance, the chain node (path and host name), a stopped instance (path, host
-		// name, the default instance's address); started again: its card.
-		for _, at := range [][2]string{{bare, "/@nobody/.well-known/skein"}, {bare, "/@chain/.well-known/skein"}, {"chain.localhost:" + port, "/.well-known/skein"}} {
-			if _, r := v.cardOf(at[0], at[1]); !isErr(r, 404, "ERR_NO_INSTANCE") {
-				t.Fatalf("%s at %s: %s", at[1], at[0], r)
-			}
-		}
-		if _, r := v.cardOf(bare, "/@chain/.well-known/skein"); !has(r.body, "no instance chain here") {
-			t.Fatalf("the node: %s", r)
+		// No card: a missing instance, a stopped instance (path, host name, the default instance's
+		// address); started again: its card.
+		if _, r := v.cardOf(bare, "/@nobody/.well-known/skein"); !isErr(r, 404, "ERR_NO_INSTANCE") {
+			t.Fatalf("/@nobody: %s", r)
 		}
 		if err := v.h.StopInstance(ctx, "u"); err != nil {
 			t.Fatal(err)
@@ -208,7 +202,7 @@ func TestInstanceCardSharedKey(t *testing.T) {
 		}
 		v := newEnv(t, b, opt{keyFile: file})
 		ctx := context.Background()
-		img := image(t, factsApp(t))
+		img := image(t, rootApp(t))
 		claimant := apptest.Root(t)
 		one := hex.EncodeToString(k.PubKey().Compressed())
 		for _, h := range []string{"s1", "s2"} {
@@ -227,7 +221,7 @@ func TestInstanceCardSharedKey(t *testing.T) {
 			}
 		}
 		// key per instance: two instances, two keys
-		w := newEnv(t, b, opt{noNode: true})
+		w := newEnv(t, b, opt{})
 		for _, h := range []string{"p1", "p2"} {
 			if _, err := w.h.Maker().Create(ctx, h, img); err != nil {
 				t.Fatal(err)
@@ -262,4 +256,36 @@ func TestOriginOf(t *testing.T) {
 			t.Errorf("%q %q %v %s: %q, want %q", c.origin, c.instance, c.addr, c.handle, got, c.want)
 		}
 	}
+}
+
+// rootApp: an app folder of the test app `next` (kernel-zig/test/call/next.wasm) with a root row
+// (/next/root) and a read row.
+func rootApp(t testing.TB) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "next")
+	for _, sub := range []string{"etc", "bin"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wasm, err := os.ReadFile(filepath.Join(root, "kernel-zig", "test", "call", "next.wasm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bin", "next.wasm"), wasm, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	man := map[string]any{"kind": "app", "name": "next", "version": "0.1.0", "programs": map[string]any{"main": "bin/next.wasm"},
+		"routes": []any{
+			map[string]any{"kind": "read", "path": "/next/read", "role": "anyone", "handler": "next.main.read"},
+			map[string]any{"kind": "request", "path": "/next/root", "role": "root", "handler": "next.main.handle"},
+		}}
+	b, err := json.Marshal(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "etc", "app.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }

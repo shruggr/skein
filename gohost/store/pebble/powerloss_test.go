@@ -36,7 +36,7 @@ func TestPowerLoss(t *testing.T) {
 
 func powerLoss(t *testing.T, pct int) {
 	fs := vfs.NewCrashableMem()
-	e, err := pebble.Open("db", pebble.Options{Node: storetest.Node, FS: fs})
+	e, err := pebble.Open("db", pebble.Options{FS: fs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func powerLoss(t *testing.T, pct int) {
 		t.Fatal(err)
 	}
 	for ci, c := range clones {
-		ce, err := pebble.Open("db", pebble.Options{Node: storetest.Node, FS: c.fs})
+		ce, err := pebble.Open("db", pebble.Options{FS: c.fs})
 		if err != nil {
 			t.Fatalf("clone %d: open: %v", ci, err)
 		}

@@ -1,12 +1,14 @@
-// Package slice is the end-to-end proof of step 1 (step1-plan.md section C, wp/E1-plan.md): the
-// whole host as host.Start makes it (the binary's own wiring), the real kernel, the real chain and
-// overlay apps (SKEIN_CHAIN_DIR, SKEIN_OVERLAY_DIR), every request over real HTTP. Nothing here is a
-// fixture or a recorded answer: every transaction, BEEF, merkle path and header is made in the test
-// with go-sdk, and every answer is checked against what the test itself built. Test code only.
+// Package slice is the end-to-end proof of the host (step1-plan.md section C, wp/E1-plan.md; since
+// plan-chain-slice-go.md G5 on the host's chain service): the whole host as host.Start makes it (the
+// binary's own wiring), the real kernel, the apps (the chain slice's fixture app txstatus; messagebox
+// and onboard; the overlay, OpNS, AMM and 1Color skipped or not built until step 5 ports them:
+// apptest.NotPorted), every request over real HTTP. Every transaction, BEEF, merkle path and header is
+// made in the test with go-sdk, and every answer is checked against what the test itself built. Test
+// code only.
 //
-// Flags: SKEIN_E1_FULL=1 runs section C's counts (1,000 instances, 100 repetitions, the random
-// kill rounds); SKEIN_E1_MEASURE=1 with -bench BenchmarkE1 runs the measurements; SKEIN_E1_SEED
-// replays the random delays of a run; -short skips the child-process tests.
+// Flags (read by the tests not built until step 5): SKEIN_E1_FULL=1 runs section C's counts (1,000
+// instances, 100 repetitions, the random kill rounds); SKEIN_E1_SEED replays the random delays of a
+// run.
 package slice
 
 import (
@@ -27,9 +29,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
-	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/front"
@@ -43,12 +45,6 @@ import (
 var root = filepath.Join("..", "..")
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
-
-// The node's handle (host.Config.Node left empty → boot.DefaultNode).
-const node = "chain"
-
-// The overlay's callback event name (its manifest).
-const callback = "overlay/chain"
 
 // full: section C's counts (SKEIN_E1_FULL=1).
 func full() bool { return os.Getenv("SKEIN_E1_FULL") == "1" }
@@ -131,24 +127,25 @@ func image(t testing.TB, dir, app string) string {
 
 // ------------------------------------------------------------------ the recorder
 
-// stamped: a broadcast and when the node's turn handed it over (after the node's save).
+// stamped: a transaction handed to the broadcaster and when (after the chain's save).
 type stamped struct {
-	chain.Broadcast
-	At time.Time
+	Txid chainhash.Hash
+	At   time.Time
 }
 
-// recorder: a Broadcaster that keeps what it is handed, with the time (it never blocks).
+// recorder: a host.Broadcaster that keeps what it is handed, with the time (it never blocks).
 type recorder struct {
 	mu  sync.Mutex
 	got []stamped
 }
 
-func (r *recorder) Broadcast(b chain.Broadcast) error {
+func (r *recorder) Broadcast(txid chainhash.Hash) {
 	r.mu.Lock()
-	r.got = append(r.got, stamped{b, time.Now()})
+	r.got = append(r.got, stamped{txid, time.Now()})
 	r.mu.Unlock()
-	return nil
 }
+
+func (r *recorder) Changed([]string) {}
 
 func (r *recorder) all() []stamped {
 	r.mu.Lock()
@@ -208,7 +205,7 @@ func prepare(t testing.TB, b enginetest.Backend, o opts) *env {
 	if app == nil {
 		app = apptest.Overlay
 	}
-	chainApp, ovApp := apptest.Chain(t), app(t)
+	ovApp := app(t)
 	imgs := o.images
 	if imgs == "" {
 		imgs = t.TempDir()
@@ -224,7 +221,7 @@ func prepare(t testing.TB, b enginetest.Backend, o opts) *env {
 	e := &env{t: t, b: b, rec: &recorder{}, c: chaintest.New(t), tr: newTracker(), demo: o.app == nil, root: apptest.Root(t),
 		client:  &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 256}},
 		ovImage: image(t, filepath.Join(imgs, "ov"), ovApp)}
-	e.cfg = host.Config{Home: home, Listen: "127.0.0.1:0", NodeImage: image(t, filepath.Join(imgs, "node"), chainApp),
+	e.cfg = host.Config{Home: home, Listen: "127.0.0.1:0",
 		Runtime: b.New, Broadcaster: e.rec, Log: quiet, Kernels: o.kernels, AnswerWait: answerOf(o), RequestTimeout: o.wait, Cache: o.cache}
 	t.Cleanup(e.stop)
 	return e

@@ -1,5 +1,4 @@
-// Package apptest gives tests the real app folders a step-1 test boots (the chain app first), named
-// by an environment variable — never by a path of one machine. Unset: the test is SKIPPED with a
+// Package apptest gives tests the real app folders a test boots, named by an environment variable — never by a path of one machine. Unset: the test is SKIPPED with a
 // message naming the variable. Set but unusable: the test FAILS. The folder is copied clean (its
 // etc/ and bin/ only) into a temp dir, so nothing else of a working tree (sources, build caches,
 // .git) reaches a boot.
@@ -12,13 +11,15 @@ import (
 	"testing"
 )
 
-// ChainEnv: the variable naming a skein-chain folder (its etc/app.json and its built bin/chain.wasm).
-const ChainEnv = "SKEIN_CHAIN_DIR"
+// NotPorted: the ONE reason a test of an app that uses the chain is skipped on the chain slice: the
+// chain is the host's service now (gohost/chain; plans/skein-next/design-agreed-2026-12-05.md), and the
+// app (the overlay, OpNS, the AMM, 1Color) is not ported to it yet — step 5 of that design.
+const NotPorted = "step 5 (design-agreed-2026-12-05): this app is not ported to the host's chain service yet"
 
-// Chain: a clean copy of the chain app named by SKEIN_CHAIN_DIR.
-func Chain(t testing.TB) string {
+// SkipNotPorted: t skipped for NotPorted.
+func SkipNotPorted(t testing.TB) {
 	t.Helper()
-	return App(t, ChainEnv, "bin/chain.wasm")
+	t.Skip(NotPorted)
 }
 
 // App: a clean copy (etc/ and bin/) of the app folder named by env, in a temp dir; want: files the
@@ -78,9 +79,11 @@ func copyTree(from, to string) error {
 // OverlayEnv: the variable naming a skein-overlay folder (its etc/app.json and its built bin/*.wasm).
 const OverlayEnv = "SKEIN_OVERLAY_DIR"
 
-// Overlay: a clean copy of the overlay app named by SKEIN_OVERLAY_DIR.
+// Overlay: a clean copy of the overlay app named by SKEIN_OVERLAY_DIR. Not ported yet: the test is
+// skipped (NotPorted).
 func Overlay(t testing.TB) string {
 	t.Helper()
+	SkipNotPorted(t)
 	return App(t, OverlayEnv, "bin/overlay.wasm")
 }
 
@@ -88,8 +91,10 @@ func Overlay(t testing.TB) string {
 // src/fixtures/opns holds the mainnet transactions the OpNS tests use).
 const OpnsEnv = "SKEIN_OPNS_DIR"
 
-// OpNS: a clean copy of the OpNS app named by SKEIN_OPNS_DIR.
+// OpNS: a clean copy of the OpNS app named by SKEIN_OPNS_DIR. Not ported yet: the test is skipped
+// (NotPorted).
 func OpNS(t testing.TB) string {
 	t.Helper()
+	SkipNotPorted(t)
 	return App(t, OpnsEnv, "bin/overlay.wasm", "bin/opns-topic.wasm", "bin/opns-lookup.wasm")
 }

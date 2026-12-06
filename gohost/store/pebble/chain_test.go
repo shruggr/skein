@@ -71,7 +71,7 @@ func TestChainViewsNeverSeeAnUnsyncedWrite(t *testing.T) {
 		}
 		return nil
 	}))
-	e, err := pebble.Open("db", pebble.Options{Node: storetest.Node, FS: fs})
+	e, err := pebble.Open("db", pebble.Options{FS: fs})
 	if err != nil {
 		t.Fatal(err)
 	}

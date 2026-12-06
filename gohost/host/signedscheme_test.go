@@ -79,7 +79,7 @@ func withSig(t testing.TB, rec front.Record, f func(m map[string]any)) front.Rec
 //     same /ping sent over HTTP by go-sdk's authhttp with the same key (brc104), both naming it.
 func TestServeRecordSignedScheme(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		v := newEnv(t, b, opt{noNode: true})
+		v := newEnv(t, b, opt{})
 		v.app("app", true)
 		k, _ := ec.NewPrivateKey()
 		ping := front.Record{Method: "POST", Path: "/@app/ping", Headers: map[string]string{"content-type": "application/octet-stream"}, Body: []byte("hi")}

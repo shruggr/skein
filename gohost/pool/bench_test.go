@@ -144,7 +144,7 @@ func recoverAll(b *testing.B, p *Pool, n int) {
 
 func benchStore(b *testing.B, kind string) store.Engine {
 	if kind == "mem" {
-		return mem.New("node")
+		return mem.New()
 	}
 	return pebbleStore(b)
 }

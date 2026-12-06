@@ -5,7 +5,7 @@ import (
 	"context"
 	"testing"
 
-	chain "github.com/shruggr/skein/gohost/chainsvc"
+	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
@@ -193,13 +193,27 @@ func TestTheOneRead(t *testing.T) {
 	})
 }
 
+// againOf: the kind of a COMMIT's `again` answer ("" none).
+func againOf(t *testing.T, v any) string {
+	t.Helper()
+	m := asMap(t, v)
+	if m["again"] == nil {
+		return ""
+	}
+	k, _ := asMap(t, m["again"])["kind"].(string)
+	return k
+}
+
 // The fixture app txstatus (kernel-zig/test/call/txstatus) through the embedded kernel: a submit's
 // CHECK asks the chain (`chain` {op: "validate"}); its COMMIT names the BEEF block to the store
-// (chain_tx) and is written with the chain's part; a second spend of the same output, checked first,
-// is refused by the chain at its COMMIT (-3 → 409 ERR_CHAIN_REFUSED, nothing written, its BEEF block
-// included). The ping: the subscription the handler stated admits it, the kernel reads the chain's
-// fact and the route records it; the same version again is 409 ERR_NOT_NEWER; a fact not subscribed
-// to is 403 ERR_NOT_SUBSCRIBED; after a proof the next ping records `mined`.
+// (chain_tx) and is written with the chain's part. A second spend of an output, checked before
+// another instance's spend of it was written, loses the chain's condition at its COMMIT (-3 →
+// {again: {kind: "store"}}): nothing written, its BEEF block included, the kernel still the writer;
+// the CHECK again refuses with the chain's ERR_SPENT. A READY checked at a head that moved since is
+// {again: {kind: "head"}}, nothing written; checked again it commits. The ping: the subscription the
+// handler stated admits it, the kernel reads the chain's fact and the route records it; the same
+// version again is 409 ERR_NOT_NEWER; a fact not subscribed to is 403 ERR_NOT_SUBSCRIBED; after a
+// proof the next ping records `mined`.
 func TestSubmitAndPing(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		eachStore(t, func(t *testing.T, se store.Engine) {
@@ -209,24 +223,26 @@ func TestSubmitAndPing(t *testing.T) {
 				t.Fatal(err)
 			}
 			c := chaintest.New(t)
-			f := c.Fund(1)
+			f := c.Fund(3)
 			if _, err := svc.TakeHeaders(ctx, c.Height()+1, [][]byte{c.Mine(f)}); err != nil {
 				t.Fatal(err)
 			}
 			a, b := c.Spend(f, 0, 900, nil), c.Spend(f, 0, 800, nil)
-			ba, bb := chaintest.BEEF(t, a), chaintest.BEEF(t, b)
+			d, x := c.Spend(f, 1, 900, nil), c.Spend(f, 2, 900, nil)
+			ba, bb, bd, bx := chaintest.BEEF(t, a), chaintest.BEEF(t, b), chaintest.BEEF(t, d), chaintest.BEEF(t, x)
 			k := newKernel(t, e)
 			bootTxstatus(t, k, se, "ts")
+			bootTxstatus(t, k, se, "other")
 			peers := Peers{Notify: quiet.Notify, Source: sourcesOf(se), Chain: func(v []byte) ([]byte, error) { return svc.Answer(ctx, v) }}
-			open := func() *joinWriter {
-				w, _ := se.Writer("ts")
+			open := func(h string) *joinWriter {
+				w, _ := se.Writer(h)
 				j := &joinWriter{Store: w, svc: svc}
 				if err := k.Open(j, peers); err != nil {
 					t.Fatal(err)
 				}
 				return j
 			}
-			ready := func(arrival any) dagcbor.Raw {
+			check := func(arrival any) dagcbor.Raw {
 				t.Helper()
 				r, err := k.Check(arrival)
 				if err != nil {
@@ -238,31 +254,65 @@ func TestSubmitAndPing(t *testing.T) {
 				}
 				return fs["ready"]
 			}
-			j := open()
-			ra, rb := ready(post("/txstatus/submit", ba, 1)), ready(post("/txstatus/submit", bb, 2))
-			ca := asMap(t, ok(t)(k.Commit(ra)))
-			if ca["committed"] == nil || len(j.named) != 1 || !bytes.Equal(j.named[0], rawCID(ba).Bytes()) {
+			tipOf := func(h string) []byte {
+				v, _ := se.View(h)
+				defer v.Close()
+				p, _, _ := v.Pointer("log")
+				return p
+			}
+			// b checked on ts; a written by another instance first: b's COMMIT loses the chain's
+			// condition.
+			open("ts")
+			rb := check(post("/txstatus/submit", bb, 1))
+			k.Close()
+			j := open("other")
+			if ca := asMap(t, ok(t)(k.Commit(check(post("/txstatus/submit", ba, 2))))); ca["committed"] == nil || len(j.named) != 1 || !bytes.Equal(j.named[0], rawCID(ba).Bytes()) {
 				t.Fatalf("%v %x", ca, j.named)
 			}
-			tip := asCID(t, ok(t)(k.Tip()))
-			cb := asMap(t, asMap(t, ok(t)(k.Commit(rb)))["refused"])
-			if cb["status"] != int64(409) || cb["code"] != "ERR_CHAIN_REFUSED" {
-				t.Fatalf("%v", cb)
-			}
 			k.Close()
+			open("ts")
+			tip := tipOf("ts")
+			if kind := againOf(t, ok(t)(k.Commit(rb))); kind != "store" {
+				t.Fatalf("again %q", kind)
+			}
 			v, _ := se.View("ts")
-			if p, _, _ := v.Pointer("log"); !bytes.Equal(p, tip.Bytes()) {
-				t.Fatal("the refused commit moved the log")
+			if p, _, _ := v.Pointer("log"); !bytes.Equal(p, tip) {
+				t.Fatal("the lost commit moved the log")
 			}
 			if has, _ := v.Has(rawCID(bb).Bytes()); has {
-				t.Fatal("the refused commit's BEEF block was written")
+				t.Fatal("the lost commit's BEEF block was written")
 			}
 			v.Close()
+			if st, err := svc.Status(ctx, *b.TxID()); err != nil || st != nil {
+				t.Fatalf("the chain holds the loser: %+v %v", st, err)
+			}
+			// The same kernel, still the writer: the CHECK again is the chain's refusal naming a.
+			r, err := k.Check(post("/txstatus/submit", bb, 3))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ref := asMap(t, asMap(t, ok(t)(r, nil))["refused"]); ref["code"] != "ERR_SPENT" || !bytes.Contains([]byte(ref["reason"].(string)), []byte(a.TxID().String())) {
+				t.Fatalf("%v", ref)
+			}
+			// Two READYs at one head: the first written, the second `again` (head), nothing written;
+			// checked again, written.
+			rd, rx := check(post("/txstatus/submit", bd, 4)), check(post("/txstatus/submit", bx, 5))
+			if cd := asMap(t, ok(t)(k.Commit(rd))); cd["committed"] == nil {
+				t.Fatalf("%v", cd)
+			}
+			tip = tipOf("ts")
+			if kind := againOf(t, ok(t)(k.Commit(rx))); kind != "head" || !bytes.Equal(tipOf("ts"), tip) {
+				t.Fatalf("again %q", kind)
+			}
+			if cx := asMap(t, ok(t)(k.Commit(check(post("/txstatus/submit", bx, 6))))); cx["committed"] == nil {
+				t.Fatalf("%v", cx)
+			}
+			k.Close()
 
-			txa, txb := chain.TxName(*a.TxID()), chain.TxName(*b.TxID())
+			txd, txb := chain.TxName(*d.TxID()), chain.TxName(*b.TxID())
 			read := func(n int64) map[string]any {
 				t.Helper()
-				r := asMap(t, asMap(t, asMap(t, ok(t)(k.Check(get("/txstatus/tx/"+a.TxID().String(), n))))["read"])["answer"])
+				r := asMap(t, asMap(t, asMap(t, ok(t)(k.Check(get("/txstatus/tx/"+d.TxID().String(), n))))["read"])["answer"])
 				body, err := dagcbor.Decode(r["body"].([]byte))
 				if err != nil {
 					t.Fatal(err)
@@ -281,34 +331,34 @@ func TestSubmitAndPing(t *testing.T) {
 				}
 				out := asMap(t, ok(t)(k.Commit(fs["ready"])))
 				if out["committed"] == nil {
-					return asMap(t, out["refused"])
+					t.Fatalf("%v", out)
 				}
 				return nil
 			}
-			open()
-			if ref := commitPing(txa, 3); ref != nil {
+			open("ts")
+			if ref := commitPing(txd, 7); ref != nil {
 				t.Fatalf("%v", ref)
 			}
-			if got := read(4); got["submitted"] != true || got["status"] != "pending" {
+			if got := read(8); got["submitted"] != true || got["status"] != "pending" {
 				t.Fatalf("%v", got)
 			}
-			if ref := commitPing(txa, 5); ref == nil || ref["code"] != "ERR_NOT_NEWER" {
+			if ref := commitPing(txd, 9); ref == nil || ref["code"] != "ERR_NOT_NEWER" {
 				t.Fatalf("%v", ref)
 			}
-			if ref := commitPing(txb, 6); ref == nil || ref["code"] != "ERR_NOT_SUBSCRIBED" {
+			if ref := commitPing(txb, 10); ref == nil || ref["code"] != "ERR_NOT_SUBSCRIBED" {
 				t.Fatalf("%v", ref)
 			}
 			// Mined: the header, then the proof; the next ping records it.
-			if _, err := svc.TakeHeaders(ctx, c.Height()+1, [][]byte{c.Mine(a)}); err != nil {
+			if _, err := svc.TakeHeaders(ctx, c.Height()+1, [][]byte{c.Mine(d)}); err != nil {
 				t.Fatal(err)
 			}
-			if err := svc.OfferProof(ctx, *a.TxID(), a.MerklePath.Bytes()); err != nil {
+			if err := svc.OfferProof(ctx, *d.TxID(), d.MerklePath.Bytes()); err != nil {
 				t.Fatal(err)
 			}
-			if ref := commitPing(txa, 7); ref != nil {
+			if ref := commitPing(txd, 11); ref != nil {
 				t.Fatalf("%v", ref)
 			}
-			if got := read(8); got["status"] != "mined" || got["height"] != int64(c.Height()) {
+			if got := read(12); got["status"] != "mined" || got["height"] != int64(c.Height()) {
 				t.Fatalf("%v", got)
 			}
 			k.Close()

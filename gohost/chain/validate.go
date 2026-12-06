@@ -259,44 +259,52 @@ func (s *Service) verify(ctx context.Context, t *txn, b *transaction.Beef, c *ch
 // SeenMax: how many txids the cache of validated transactions holds (the oldest dropped first).
 const SeenMax = 1 << 16
 
-// seenTxids: the txids whose script and proof-structure work (spv.Verify) passed here lately, in
-// memory, bounded by SeenMax (design-agreed-2026-12-05 section 2b: "the chain could keep a cache of
-// txids it has recently validated"; a check runs again as an ordinary thing). Keyed by the txid alone:
-// a txid fixes the transaction's inputs, unlocking scripts and outputs, and the outputs it spends are
-// fixed by their own txids, so its scripts verify the same every time. Only that work is skipped on a
+// HandedMax: how many hand-offs to the broadcaster are remembered (the oldest dropped first).
+const HandedMax = 1 << 16
+
+// recent: a bounded set in memory, the oldest dropped first once it holds max keys. Two use it:
+// the txids validated lately (seen: SeenMax) and the hand-offs made lately (handed: HandedMax).
+//
+// seen (design-agreed-2026-12-05 section 2b: "the chain could keep a cache of txids it has recently
+// validated"; a check runs again as an ordinary thing) is keyed by the txid alone: a txid fixes the
+// transaction's inputs, unlocking scripts and outputs, and the outputs it spends are fixed by their
+// own txids, so its scripts verify the same every time. Only that work (spv.Verify) is skipped on a
 // hit: every state check (held and not rejected, unspent or this one's, each BUMP's root on our best
 // chain) runs every time.
-type seenTxids struct {
+type recent[K comparable] struct {
 	mu   sync.Mutex
-	set  map[chainhash.Hash]struct{}
-	ring []chainhash.Hash
+	max  int
+	set  map[K]struct{}
+	ring []K
 	next int
 }
 
-func (c *seenTxids) has(id chainhash.Hash) bool {
+func (c *recent[K]) has(k K) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, ok := c.set[id]
+	_, ok := c.set[k]
 	return ok
 }
 
-func (c *seenTxids) add(id chainhash.Hash) {
+// add: k into the set → whether it was not there.
+func (c *recent[K]) add(k K) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.set == nil {
-		c.set = map[chainhash.Hash]struct{}{}
+		c.set = map[K]struct{}{}
 	}
-	if _, ok := c.set[id]; ok {
-		return
+	if _, ok := c.set[k]; ok {
+		return false
 	}
-	if len(c.ring) < SeenMax {
-		c.ring = append(c.ring, id)
+	if len(c.ring) < c.max {
+		c.ring = append(c.ring, k)
 	} else {
 		delete(c.set, c.ring[c.next])
-		c.ring[c.next] = id
-		c.next = (c.next + 1) % SeenMax
+		c.ring[c.next] = k
+		c.next = (c.next + 1) % c.max
 	}
-	c.set[id] = struct{}{}
+	c.set[k] = struct{}{}
+	return true
 }
 
 // Validate: the CHECK (design-agreed-2026-12-05 section 2.1): the BEEF verified against the chain as
@@ -320,7 +328,7 @@ type Prepared struct {
 	Part      store.ChainPart
 	Subject   chainhash.Hash
 	Fired     []string
-	Broadcast []chainhash.Hash
+	Broadcast []Handoff
 }
 
 // Part: the chain part for a BEEF at the instance's COMMIT (design section 2.2), made from the chain

@@ -1,15 +1,9 @@
 // Package host is the whole server program as one Go value: it opens the store, the keys and the
-// kernel pool, wires the chain service, delivery, the watches and the HTTP front through ONE sink, makes the
-// chain node when it is given a node image on a home that has none, finishes what a stop left
-// half-done (Recover of every instance, the chain service's Start, delivery's Resume), then serves
-// the admin socket and HTTP. Stop undoes it in order. The binary (cmd/skein) and the end-to-end
-// tests drive this same code; nothing in it is a test operation.
-//
-// The chain node is optional (WP-H10). A home with no instance under the node's handle, started
-// with no node image, runs NODE-LESS: no chain service and no delivery are made, the pool answers
-// no chain (pool.Config.Chain nil), and a request whose check asks the chain gets the kernel's own
-// refusal for that, passed on as given. The node is added by a start with a node image; instances
-// made before it need nothing.
+// kernel pool, wires the chain service (gohost/chain: the chain is a host service, every host has
+// it), the one follower (gohost/follow) and the HTTP front through ONE sink, finishes what a stop left
+// half-done (Recover of every instance), then serves the admin socket and HTTP. Stop undoes it in
+// order. The binary (cmd/skein) and the end-to-end tests drive this same code; nothing in it is a test
+// operation.
 //
 // A product built on this host (H1) takes every notice through Config.Notices, after the stock
 // consumers, and uses the host's own keys (Keys).
@@ -17,7 +11,6 @@ package host
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -30,9 +23,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 
 	"github.com/shruggr/skein/gohost/admin"
@@ -40,10 +33,9 @@ import (
 	"github.com/shruggr/skein/gohost/authwasm"
 	"github.com/shruggr/skein/gohost/boot"
 	"github.com/shruggr/skein/gohost/chain"
-	"github.com/shruggr/skein/gohost/dagcbor"
-	"github.com/shruggr/skein/gohost/deliver"
 	"github.com/shruggr/skein/gohost/engine"
 	"github.com/shruggr/skein/gohost/engine/wazero"
+	"github.com/shruggr/skein/gohost/follow"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/kernelwasm"
@@ -96,11 +88,9 @@ type Config struct {
 	// made; the status key and every other service key derive from it as from a master. Refused when
 	// the home holds a master key (two modes: one home is one of them). "": the master key in the home
 	// (made when absent), a key derived per instance.
-	KeyFile   string
-	Listen    string // the HTTP address ("127.0.0.1:0" in tests); "" → no HTTP listener (use Front())
-	Node      string // the node's handle; "" → boot.DefaultNode
-	NodeImage string // the image the node is made from on a home that has none; "" → none is made (node-less)
-	Domain    string // passed into every genesis; "" → "localhost"
+	KeyFile string
+	Listen  string // the HTTP address ("127.0.0.1:0" in tests); "" → no HTTP listener (use Front())
+	Domain  string // passed into every genesis; "" → "localhost"
 	// Network: main, test or regtest — the home's, stored in <home>/network by its first start (see
 	// NetworkName). "": the home's stored network; a NEW home given none is regtest, and a home made
 	// before the file existed (a store and no file) is regtest, which every such home is. A value
@@ -122,11 +112,11 @@ type Config struct {
 	SessionIdle            time.Duration
 
 	Runtime     func() engine.Runtime // nil → wazero (mmap memory on linux)
-	Broadcaster chain.Broadcaster     // nil → each broadcast logged, sent nowhere (WP-H6)
+	Broadcaster Broadcaster           // nil → each broadcast logged, sent nowhere (WP-H6)
 	Log         *slog.Logger          // nil → slog.Default()
 
 	// Notices: a product's part of the pool's one sink (H1). Called with every notice of every
-	// handle (the node's, the header holder's, every app instance's) AFTER the stock consumers, on
+	// handle AFTER the stock consumers, on
 	// the frame's goroutine, inside the instance's turn for a writer: one instance's notices arrive
 	// in the kernel's order. Same contract as the stock consumers: it must not block, must not call
 	// the pool (nor the Front, nor anything that does), must not panic, and must not keep ns past the
@@ -176,9 +166,7 @@ type Host struct {
 	ses  *auth.Sessions
 	p    *pool.Pool
 	svc  *chain.Service
-	dl   *deliver.Deliverer
-	wt   *chain.Watches // plan-facts-index step 5: apps' watch facts registered with the node
-	sb   *Submits       // BUILD-pool-services S2: apps' submit facts submitted to their own rows
+	fl   *follow.Follower // the one follower: subscriptions pinged (gohost/follow)
 	m    *boot.Maker
 	fr   *front.Front
 	adm  *http.Server
@@ -187,10 +175,6 @@ type Host struct {
 
 	stopOnce sync.Once
 	stopErr  error
-
-	nodeLess bool // started with no chain node: svc and dl are nil
-
-	status *ec.PrivateKey // the host's status service key (keys.ProviderKey(master, StatusKeyID))
 
 	// H5: the stopped instances (stopped.go). stopMu guards stopped (read on every pool call);
 	// stateOp makes stops and starts one at a time; unrecovered: stopped at this start, Recover not
@@ -214,9 +198,6 @@ func Start(ctx context.Context, c Config) (*Host, error) {
 	}
 	if err := checkHostNames(c.HostNames); err != nil {
 		return nil, err
-	}
-	if c.Node == "" {
-		c.Node = boot.DefaultNode
 	}
 	if c.Domain == "" {
 		c.Domain = "localhost"
@@ -262,7 +243,7 @@ func (h *Host) start(ctx context.Context) error {
 	}
 	h.network = network
 	// 2. The store.
-	st, err := pebble.Open(filepath.Join(c.Home, StoreDir), pebble.Options{Node: c.Node, CacheSize: c.Cache})
+	st, err := pebble.Open(filepath.Join(c.Home, StoreDir), pebble.Options{CacheSize: c.Cache})
 	if err != nil {
 		return fmt.Errorf("host: could not open %s (is another host running on this home?): %w", filepath.Join(c.Home, StoreDir), err)
 	}
@@ -282,9 +263,6 @@ func (h *Host) start(ctx context.Context) error {
 		}
 		h.ks = keys.Master(root, 0)
 	}
-	if h.status, err = keys.ProviderKey(root, StatusKeyID); err != nil {
-		return fmt.Errorf("host: the status key: %w", err)
-	}
 	// 4. The kernel.
 	h.rt = c.Runtime()
 	if h.eng, err = kernel.NewEngine(h.rt, kernelwasm.Bytes()); err != nil {
@@ -294,123 +272,62 @@ func (h *Host) start(ctx context.Context) error {
 	if h.au, err = auth.New(h.rt, authwasm.Bytes(), h.ks.Answer); err != nil {
 		return err
 	}
-	// Whether this host has a chain node: its instance is there, or the node image makes it now.
 	handles, err := instances(st)
 	if err != nil {
 		return fmt.Errorf("host: listing the instances: %w", err)
 	}
-	hasNode := contains(handles, c.Node)
-	h.nodeLess = !hasNode && c.NodeImage == ""
-	var holders []string // instances other than the node that hold the chain app (own_chain)
-	if !hasNode && len(handles) > 0 {
-		if holders, err = chainHolders(st); err != nil {
-			return fmt.Errorf("host: reading the instance records: %w", err)
-		}
+	// 5. The chain service (every host has it), the pool, the maker, the follower, the front, through
+	// one sink. The chain's saves: their fact names to the follower (and the broadcaster, which drops
+	// what is settled), their transactions to the broadcaster.
+	bc := c.Broadcaster
+	if bc == nil {
+		bc = logBroadcaster{h.log}
 	}
-	// 5, 6. The pool, the chain service, delivery, the maker, the front, through one sink. With no
-	// node: no chain service, no delivery; the pool answers no chain and the sink is the front's.
-	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.Answer, Log: h.log, Stopped: h.Stopped,
-		Facts: h.answerFacts} // S1: the wired instance's facts (facts.go)
+	if h.svc, err = chain.New(chain.Config{Store: st, Network: chain.Network(h.network), Log: h.log,
+		Broadcast: bc.Broadcast,
+		Fired: func(names []string) {
+			if h.fl != nil {
+				h.fl.Changed(store.ChainSource, names)
+			}
+			bc.Changed(names)
+		}}); err != nil {
+		return err
+	}
 	hook := c.Notices // H1: a product's, after the stock consumers
 	h.tp = newTopics(h)
-	if h.nodeLess {
-		pc.Notices = func(handle string, ns []pool.Notice) {
-			h.fr.Notices(handle, ns)
-			h.tp.Notices(handle, ns)
+	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.Answer, Log: h.log, Stopped: h.Stopped,
+		Chain: h.svc,
+		Notices: func(handle string, ns []pool.Notice) {
+			if h.fl != nil {
+				h.fl.Notices(handle, ns) // a subscription stated; a fact a subscription follows changed
+			}
+			h.fr.Notices(handle, ns) // `answered` → the waiting request
+			h.tp.Notices(handle, ns) // a registration fact → the bare-host routes read again
 			if hook != nil {
 				hook(handle, ns)
 			}
-		}
-	} else {
-		pc.Chain = func(ctx context.Context, a *pool.Asker, v []byte) ([]byte, error) { return h.svc.Answer(ctx, a, v) }
-		pc.Notices = func(handle string, ns []pool.Notice) {
-			h.svc.Notices(handle, ns) // node only: broadcasts; the running registration's events
-			h.dl.Notices(handle, ns)  // node only: wake-ups; `failed` → a pass
-			h.wt.Notices(handle, ns)  // not the node: an app's watch fact → registered with the node
-			h.sb.Notices(handle, ns)  // not the node: an app's submit fact → submitted to its own row
-			h.fr.Notices(handle, ns)  // `answered` → the waiting request
-			h.tp.Notices(handle, ns)  // a registration fact → the bare-host routes read again
-			if hook != nil {
-				hook(handle, ns)
-			}
-		}
-	}
+		}}
 	h.sink = pc.Notices
 	if h.p, err = pool.New(pc); err != nil {
 		return err
 	}
 	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
-	fo := front.Options{Pool: h.p, Store: st, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
+	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Domain: c.Domain, Network: h.network, Log: h.log})
+	h.fr = front.New(front.Options{Pool: h.p, Store: st, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
 		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped, Route: h.tp.Route, Default: c.DefaultInstance,
-		Card: h.Card} // BUILD-host-3 (card.go)
-	if !h.nodeLess {
-		if h.svc, err = chain.New(h.p, chain.Config{Node: c.Node, Network: h.network, Broadcaster: c.Broadcaster, Log: h.log}); err != nil {
-			return err
-		}
-		if h.dl, err = deliver.New(deliver.Config{Pool: h.p, Store: st, Node: c.Node, Log: h.log, Stopped: h.Stopped}); err != nil {
-			return err
-		}
-		if h.wt, err = chain.NewWatches(h.svc, chain.WatchesConfig{Instances: h.watchInstances, Stopped: h.Stopped, Log: h.log}); err != nil {
-			return err
-		}
-		h.sb = newSubmits(h) // S2 (submits.go)
-		fo.Chain, fo.Deliver = h.svc, h.dl
+		Card: h.Card}) // BUILD-host-3 (card.go)
+	fl, err := follow.New(follow.Config{Pool: h.p, Instances: h.followInstances, Stopped: h.Stopped, Log: h.log})
+	if err != nil {
+		return err
 	}
-	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Domain: c.Domain, Network: h.network, Node: c.Node, Log: h.log})
-	h.fr = front.New(fo)
-	// 7. The node.
-	switch {
-	case hasNode:
-		if c.NodeImage != "" {
-			h.log.Info("host: the home has its node; the node image is not used", "node", c.Node)
-		}
-	case h.nodeLess:
-		if len(holders) > 0 {
-			h.log.Warn("host: no chain node named "+c.Node+", and instances here hold the chain app; if one of them is this home's node, start with -node <its handle>", "node", c.Node, "holders", strings.Join(holders, ", "))
-		}
-		h.log.Info("host: no chain node: requests that need the chain are refused (give -node-image <folder> at a start to make the node)", "node", c.Node)
-	default:
-		// The one check (WP-H10): a node is not made beside an instance that already holds the
-		// chain app, so a changed -node setting does not silently make a second node.
-		if len(holders) > 0 {
-			return fmt.Errorf("host: not making the node %q: the instance(s) %s here already hold the chain app; if one of them is this home's node, start with -node <its handle>", c.Node, strings.Join(holders, ", "))
-		}
-		img, err := filepath.Abs(c.NodeImage)
-		if err != nil {
-			return err
-		}
-		// The node made here grants the chain app's role `chain.status` ("the host's status service:
-		// posts a rejection (/chain/rejected); granted to its own key") to this host's status key.
-		in, err := h.m.CreateGranting(ctx, c.Node, img, map[string][]string{StatusRole: {hex.EncodeToString(h.status.PubKey().Compressed())}})
-		if err != nil {
-			return fmt.Errorf("host: making the node %q from %s: %w", c.Node, img, err)
-		}
-		h.log.Info("host: the node made", "node", c.Node, "image", img, "genesis", in.Genesis)
-	}
-	// 8. Recover: the node first, alone (unless just made: a boot counts as the start); then every
-	// other instance through Kernels workers.
-	if hasNode {
-		if err := h.p.Recover(ctx, c.Node); err != nil {
-			return fmt.Errorf("host: recovering the node %q: %w", c.Node, err)
-		}
-	}
+	// 8. Recover every instance through Kernels workers; then the follower reads every subscription
+	// (each whose fact exists is pinged once: what a stop lost is caught up).
 	if err := h.recoverAll(ctx, handles); err != nil {
 		return err
 	}
-	// 9, 10. Delivery resumed (a host with a node only; step 3: the node keeps its headers itself,
-	// so there is no header holder's record to tell it).
-	if !h.nodeLess {
-		if err := h.dl.Resume(ctx); err != nil {
-			return fmt.Errorf("host: resuming delivery: %w", err)
-		}
-		// plan-facts-index step 5: every instance's watch facts read; each the node lacks, sent.
-		if err := h.wt.Start(); err != nil {
-			return fmt.Errorf("host: starting the watches: %w", err)
-		}
-		// S2: every instance's submit facts read; each not done, submitted.
-		if err := h.sb.Start(); err != nil {
-			return fmt.Errorf("host: starting the submits: %w", err)
-		}
+	h.fl = fl
+	if err := h.fl.Start(); err != nil {
+		return fmt.Errorf("host: starting the follower: %w", err)
 	}
 	// 10b. The served names the bare-host routes go by (H2), read before the front listens.
 	if err := h.tp.start(handles); err != nil {
@@ -421,11 +338,7 @@ func (h *Host) start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("host: %w", err)
 	}
-	var ah http.Handler = admin.Handler(h.m, h)
-	if h.nodeLess {
-		ah = h.nodeLater(ah)
-	}
-	h.adm = &http.Server{Handler: ah, ErrorLog: slog.NewLogLogger(h.log.Handler(), slog.LevelWarn)}
+	h.adm = &http.Server{Handler: admin.Handler(h.m, h), ErrorLog: slog.NewLogLogger(h.log.Handler(), slog.LevelWarn)}
 	go h.adm.Serve(al)
 	// 12. HTTP.
 	if c.Listen != "" {
@@ -436,27 +349,12 @@ func (h *Host) start(ctx context.Context) error {
 		h.web = h.Server(h.fr)
 		h.addr = l.Addr()
 		go h.web.Serve(l)
-		h.log.Info("listening", "addr", h.addr.String(), "home", c.Home, "node", c.Node, "engine", h.eng.Name())
+		h.log.Info("listening", "addr", h.addr.String(), "home", c.Home, "engine", h.eng.Name())
 	}
 	return nil
 }
 
-// nodeLater: on a node-less host, the admin requests as given; once a create has made the node's
-// instance, one Info line: this running host does not use it; the next start does (WP-H10).
-func (h *Host) nodeLater(next http.Handler) http.Handler {
-	var told atomic.Bool
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(w, r)
-		if r.Method != http.MethodPost || told.Load() {
-			return
-		}
-		if _, ok, err := h.st.Record(store.InstanceKey(h.c.Node)); err == nil && ok && !told.Swap(true) {
-			h.log.Info("host: the node's instance was made; this host runs without a chain node until the next start, which wires the chain service and delivery", "node", h.c.Node)
-		}
-	})
-}
-
-// recoverAll: Recover of every handle but the node, through Kernels workers. Any failure: the host
+// recoverAll: Recover of every handle, through Kernels workers. Any failure: the host
 // does not start, every failed handle named (planner's ruling Q2).
 func (h *Host) recoverAll(ctx context.Context, handles []string) error {
 	work := make(chan string)
@@ -479,9 +377,6 @@ func (h *Host) recoverAll(ctx context.Context, handles []string) error {
 		}()
 	}
 	for _, hd := range handles {
-		if hd == h.c.Node {
-			continue
-		}
 		if h.Stopped(hd) { // H5: nothing runs on it; its start recovers it
 			h.unrecovered[hd] = true
 			continue
@@ -608,44 +503,26 @@ func checkHostNames(m map[string]string) error {
 	return nil
 }
 
-// chainHolders: the handles whose instance record says the instance holds the chain app
-// (`own_chain` true in the kernel's MADE answer, WP-H5). A record without that field (not made by
-// boot) holds none.
-func chainHolders(st store.Engine) ([]string, error) {
-	var out []string
-	err := st.ScanRecords([]byte{'i'}, func(k, v []byte) error {
-		m, err := dagcbor.Map(v)
-		if err != nil {
-			return fmt.Errorf("the record of %q: %w", k[1:], err)
-		}
-		if own, _ := m["own_chain"].(bool); own {
-			out = append(out, string(k[1:]))
-		}
-		return nil
-	})
-	return out, err
-}
-
-// instances: every handle with an instance record (the records' keys; no record is decoded).
-// watchInstances: the instances as chain.Watches reads them, from the instance records; a record that
+// followInstances: the instances as the follower reads them, from the instance records; a record that
 // is not an instance record of the maker's (it cannot be decoded) is left out.
-func (h *Host) watchInstances() ([]chain.WatchInstance, error) {
+func (h *Host) followInstances() ([]follow.Instance, error) {
 	handles, err := instances(h.st)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]chain.WatchInstance, 0, len(handles))
+	out := make([]follow.Instance, 0, len(handles))
 	for _, hd := range handles {
 		in, ok, err := h.m.Get(hd)
 		if err != nil || !ok {
-			h.log.Debug("host: an instance record not read for its watches", "handle", hd, "error", err)
+			h.log.Debug("host: an instance record not read for its subscriptions", "handle", hd, "error", err)
 			continue
 		}
-		out = append(out, chain.WatchInstance{Handle: in.Handle, Apps: in.Apps, OwnChain: in.OwnChain})
+		out = append(out, follow.Instance{Handle: in.Handle, Apps: in.Apps})
 	}
 	return out, nil
 }
 
+// instances: every handle with an instance record (the records' keys; no record is decoded).
 func instances(st store.Engine) ([]string, error) {
 	var out []string
 	err := st.ScanRecords([]byte{'i'}, func(k, _ []byte) error {
@@ -653,15 +530,6 @@ func instances(st store.Engine) ([]string, error) {
 		return nil
 	})
 	return out, err
-}
-
-func contains(xs []string, x string) bool {
-	for _, y := range xs {
-		if y == x {
-			return true
-		}
-	}
-	return false
 }
 
 // Stop: the STOP sequence. ctx is the grace: past it the HTTP and admin connections are closed;
@@ -691,7 +559,7 @@ func (h *Host) Stop(ctx context.Context) error {
 	return h.stopErr
 }
 
-// close: the watches, delivery, the pool, the kernel, the store, as far as they were opened.
+// close: the follower, the pool, the kernel, the store, as far as they were opened.
 func (h *Host) close() error {
 	var errs []error
 	if h.adm != nil {
@@ -700,17 +568,11 @@ func (h *Host) close() error {
 	if h.web != nil {
 		h.web.Close()
 	}
-	if h.sb != nil {
-		h.sb.Close()
-	}
-	if h.wt != nil {
-		h.wt.Close()
+	if h.fl != nil {
+		h.fl.Close()
 	}
 	if h.tp != nil {
 		h.tp.close()
-	}
-	if h.dl != nil {
-		errs = append(errs, h.dl.Close())
 	}
 	if h.p != nil {
 		errs = append(errs, h.p.Close())
@@ -732,20 +594,6 @@ func (h *Host) close() error {
 
 // Network: the home's network (main, test or regtest).
 func (h *Host) Network() string { return h.network }
-
-// StatusKeyID and StatusRole: the host's status service key is keys.ProviderKey(master,
-// StatusKeyID); a node this host makes grants it the chain app's role StatusRole, the one that may
-// post a rejection at /chain/rejected.
-const (
-	StatusKeyID = "status"
-	StatusRole  = "chain.status"
-)
-
-// StatusKey: the host's status service key — the key a rejection is attested by at the node's
-// /chain/rejected (a signed request; the kernel checks the signature and the role). A node made by
-// this host grants it StatusRole; a node made before that (or from elsewhere) may not, and then
-// the node refuses the attestation.
-func (h *Host) StatusKey() *ec.PrivateKey { return h.status }
 
 // Addr: the HTTP listener's address (nil when Config.Listen was "").
 func (h *Host) Addr() net.Addr { return h.addr }
@@ -769,22 +617,33 @@ func (h *Host) Server(handler http.Handler) *http.Server {
 // Front: the HTTP handler (for httptest).
 func (h *Host) Front() *front.Front { return h.fr }
 
-// Pool: the kernel pool (views of an instance, e.g. `delivered`, `events`).
+// Pool: the kernel pool (views of an instance, e.g. `events`).
 func (h *Host) Pool() *pool.Pool { return h.p }
 
-// Chain: the chain service (TakeHeaders, OfferProof: step 1 feeds headers and proofs through Go);
-// nil on a host started with no chain node.
+// Chain: the chain service (TakeHeaders, OfferProof, Reject, Status, Tx).
 func (h *Host) Chain() *chain.Service { return h.svc }
 
-// Deliver: delivery of the node's events (WaitLatest); nil on a host started with no chain node.
-func (h *Host) Deliver() *deliver.Deliverer { return h.dl }
+// Follower: the one follower (Following: who follows a fact).
+func (h *Host) Follower() *follow.Follower { return h.fl }
 
-// Watches: the apps' watch facts registered with the node (nil with no node).
-func (h *Host) Watches() *chain.Watches { return h.wt }
+// Broadcaster: what the host hands the chain's broadcasts to (Config.Broadcaster): Broadcast after
+// the save that made a transaction pending (or seen, or pending again), in order; Changed with the
+// names of the chain facts every save wrote (a transaction settled: mined or rejected). Both are
+// called after the save, on its goroutine (inside an instance's turn for an instance's commit): they
+// must not block, must not call the pool, must not panic.
+type Broadcaster interface {
+	Broadcast(txid chainhash.Hash)
+	Changed(names []string)
+}
 
-// Node: the handle of the install's chain node (Config.Node; on a node-less host the handle a node
-// would have).
-func (h *Host) Node() string { return h.c.Node }
+// logBroadcaster: no broadcaster: each broadcast logged, sent nowhere.
+type logBroadcaster struct{ log *slog.Logger }
+
+func (l logBroadcaster) Broadcast(txid chainhash.Hash) {
+	l.log.Info("host: a broadcast (no broadcaster: sent nowhere)", "txid", txid.String())
+}
+
+func (logBroadcaster) Changed([]string) {}
 
 // Maker: making instances in-process (the admin socket does the same).
 func (h *Host) Maker() *boot.Maker { return h.m }

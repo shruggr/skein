@@ -30,7 +30,7 @@ import (
 const NodeModulesEnv = "SKEIN_NODE_MODULES"
 
 // signedHost: the binary built, run on a fresh home at a fixed port (so a restart keeps the origin),
-// the node made, an overlay instance `ov`; ov's own origin http://ov.localhost:<port>.
+// an overlay instance `ov`; ov's own origin http://ov.localhost:<port>.
 type signedHost struct {
 	bin, home, port, origin string
 	p                       *proc
@@ -41,7 +41,7 @@ func startSigned(t *testing.T) *signedHost {
 	if runtime.GOOS == "windows" {
 		t.Skip("signals")
 	}
-	chainDir, overlayDir := apptest.Chain(t), apptest.Overlay(t)
+	overlayDir := apptest.Overlay(t)
 	s := &signedHost{bin: filepath.Join(t.TempDir(), "skein"), home: filepath.Join(t.TempDir(), "home")}
 	build := exec.Command("go", "build", "-o", s.bin, ".")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
@@ -55,7 +55,7 @@ func startSigned(t *testing.T) *signedHost {
 	_, s.port, _ = net.SplitHostPort(ln.Addr().String())
 	ln.Close()
 	s.origin = "http://ov.localhost:" + s.port
-	s.p = runHost(t, s.bin, "-home", s.home, "-listen", "127.0.0.1:"+s.port, "-node-image", image(t, chainDir))
+	s.p = runHost(t, s.bin, "-home", s.home, "-listen", "127.0.0.1:"+s.port)
 	t.Cleanup(func() { s.stop(t) })
 	if out, err := exec.Command(s.bin, "create", "-home", s.home, "ov", image(t, overlayDir)).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"ov"`) {
 		t.Fatalf("create: %v %s", err, out)

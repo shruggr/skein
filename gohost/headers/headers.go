@@ -1,10 +1,10 @@
 // Package headers is the host's header follower (agent-env plans/opns-overlay/plan-real-chain.md
-// 2b, 2e): it keeps the install's header holder level with a chaintracks service, so the node can
-// check a merkle proof at any height.
+// 2b, 2e): it keeps the chain service's headers (the "holder" below) level with a chaintracks
+// service, so the chain can check a merkle proof at any height.
 //
-// The source is trusted for nothing. It supplies raw 80-byte headers; the kernel's holder checks each
+// The source is trusted for nothing. It supplies raw 80-byte headers; the chain service checks each
 // one (its target, its work, its link back to the network's genesis) and takes the heavier branch
-// (gohost/chain TakeHeaders → skein-sdk chain module). The follower only decides WHICH headers to
+// (gohost/chain TakeHeaders). The follower only decides WHICH headers to
 // offer: from the holder's tip on, in pages, parents first; when a page does not connect
 // (chain.ErrUnconnected: the source's chain forked below our tip) it offers runs that start lower,
 // doubling the step back, so a competing branch reaches the holder from below the fork and the
@@ -27,14 +27,15 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-chaintracks/chaintracks"
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 
 	"github.com/shruggr/skein/gohost/chain"
 )
 
 // Defaults.
 const (
-	// DefaultPage: headers per GetHeaders call and per TakeHeaders run (one holder commit and one node
-	// commit each); the released host's page (2016, one difficulty period).
+	// DefaultPage: headers per GetHeaders call and per TakeHeaders run (one chain write
+	// each); the released host's page (2016, one difficulty period).
 	DefaultPage = 2016
 	// DefaultInterval: the fill without a wake-up.
 	DefaultInterval = 60 * time.Second
@@ -111,7 +112,7 @@ func (f *Follower) Fill(ctx context.Context) (Result, error) {
 	defer f.fill.Unlock()
 	res, err := f.fillOnce(ctx)
 	f.mu.Lock()
-	if res.Tip.Hash != "" || err == nil {
+	if !res.Tip.Hash.IsEqual(&chainhash.Hash{}) || err == nil {
 		f.tip = res.Tip
 	}
 	if err == nil && !f.isCaught {
@@ -136,7 +137,7 @@ func (f *Follower) fillOnce(ctx context.Context) (Result, error) {
 		res.Target = target.Height
 	}
 	back := 0 // pages below the holder's tip the run being offered starts (0: just above it)
-	from := uint32(tip.Height) + 1
+	from := tip.Height + 1
 	for {
 		if err := ctx.Err(); err != nil {
 			return res, err
@@ -149,7 +150,7 @@ func (f *Follower) fillOnce(ctx context.Context) (Result, error) {
 			return res, fmt.Errorf("headers: GetHeaders(%d, %d): %w", from, count, err)
 		}
 		if len(hs) == 0 {
-			if back == 0 && target != nil && target.Header != nil && int64(target.Height) == res.Tip.Height && target.Hash.String() != res.Tip.Hash {
+			if back == 0 && target != nil && target.Header != nil && target.Height == res.Tip.Height && !target.Hash.IsEqual(&res.Tip.Hash) {
 				// Nothing above our tip, and the source's tip at our height is another header:
 				// offer its branch from below (the holder takes it only if heavier).
 				back, from, err = f.stepBack(&res, back)
@@ -167,7 +168,7 @@ func (f *Follower) fillOnce(ctx context.Context) (Result, error) {
 			}
 			raws = append(raws, h.Header.Bytes())
 		}
-		got, _, err := f.c.Chain.TakeHeaders(ctx, from, raws)
+		got, err := f.c.Chain.TakeHeaders(ctx, from, raws)
 		res.Runs++
 		if errors.Is(err, chain.ErrUnconnected) {
 			// The run's first parent is not on our best chain: the source forked below it. Offer
@@ -181,14 +182,16 @@ func (f *Follower) fillOnce(ctx context.Context) (Result, error) {
 			return res, err
 		}
 		res.Taken += len(raws)
-		res.Tip = got
-		if back > 0 && !got.Moved {
+		if res.Tip, err = f.c.Chain.Tip(ctx); err != nil {
+			return res, err
+		}
+		if back > 0 && got.Added+got.Replaced == 0 {
 			// A run from below the fork that the holder did not take as heavier: our branch
 			// stands; the source's branch must carry more work first.
 			return res, nil
 		}
 		back = 0
-		from = uint32(got.Height) + 1
+		from = res.Tip.Height + 1
 		if len(hs) < int(count) {
 			return res, nil // a short page: the source has no more now
 		}
@@ -211,8 +214,8 @@ func (f *Follower) stepBack(res *Result, back int) (int, uint32, error) {
 		return back, 0, fmt.Errorf("%w (%d pages below the holder's tip %d %s)", ErrNoConnection, f.c.MaxBack, res.Tip.Height, res.Tip.Hash)
 	}
 	from := uint32(1)
-	if step := int64(back) * int64(f.c.Page); res.Tip.Height > step {
-		from = uint32(res.Tip.Height - step + 1)
+	if step := int64(back) * int64(f.c.Page); int64(res.Tip.Height) > step {
+		from = uint32(int64(res.Tip.Height) - step + 1)
 	}
 	return back, from, nil
 }

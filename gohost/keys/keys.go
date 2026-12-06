@@ -43,9 +43,8 @@ var (
 // providerProtocol: a host service's key is the master's child under it, key ID = the service's name.
 var providerProtocol = wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "skein provider"}
 
-// ProviderKey: the key of the host service named id ("status": the one that attests a rejection at
-// the node's /chain/rejected): the master's BRC-42 child [2, "skein provider"], key ID id,
-// counterparty self. A host keeping its master key keeps every service key.
+// ProviderKey: the key of the host service named id: the master's BRC-42 child [2, "skein provider"],
+// key ID id, counterparty self. A host keeping its master key keeps every service key.
 func ProviderKey(master *ec.PrivateKey, id string) (*ec.PrivateKey, error) {
 	return wallet.NewKeyDeriver(master).DerivePrivateKey(providerProtocol, id, self)
 }

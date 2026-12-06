@@ -297,10 +297,11 @@ func TestSigned(t *testing.T) {
 			t.Fatalf("a new client: %s", r)
 		}
 
-		// A hand-off (the node's commit, the event heard, the answer read — unsigned, `/read` takes
-		// anyone): the client accepts the signed answer.
-		if r := v.client().fetch(t, "POST", v.at("appa", "/submit-ans"), "application/octet-stream", v.spend()); r.status != 200 {
-			t.Fatalf("submit-ans: %s", r)
+		// A submit to the fixture app (the chain's CHECK, the joined COMMIT): the client accepts the
+		// signed answer.
+		v.txstatus("ts")
+		if r := v.client().fetch(t, "POST", v.at("ts", "/txstatus/submit"), "application/octet-stream", v.spend()); r.status != 200 {
+			t.Fatalf("submit: %s", r)
 		}
 
 		// The handshake by path: POST /@appa/.well-known/auth (a client that sets its own base).
@@ -314,21 +315,10 @@ func TestSigned(t *testing.T) {
 	})
 }
 
-// A node-less host (WP-H10) serves a signed read.
-func TestSignedNodeless(t *testing.T) {
-	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		v := newEnv(t, b, opt{noNode: true})
-		v.app("appa", true)
-		if r := v.client().fetch(t, "GET", v.at("appa", "/read"), "", nil); r.status != 200 {
-			t.Fatalf("read: %s", r)
-		}
-	})
-}
-
 // The instance a request names: `/@<handle>` first, else its host name's first label.
 func TestHostNames(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		v := newEnv(t, b, opt{noNode: true})
+		v := newEnv(t, b, opt{})
 		v.app("appa", true)
 		v.app("Up", true) // not a DNS label: by path only
 		get := func(host, path string) reply {

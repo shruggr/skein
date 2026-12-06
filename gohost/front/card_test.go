@@ -18,7 +18,7 @@ import (
 // ErrNoCard: 404 as no instance; Card's other errors: the front's failure answers. The JSON keys in the
 // released order. Not the card (Card not asked): another method, a longer or shorter route, no Card.
 func TestCard(t *testing.T) {
-	st := mem.New("chain")
+	st := mem.New()
 	for _, h := range []string{"a", "b", "chain", "dflt", "gone"} {
 		if err := st.PutRecords(store.KV{Key: store.InstanceKey(h), Value: dagcbor.MustEncode(map[string]any{})}); err != nil {
 			t.Fatal(err)

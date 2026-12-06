@@ -154,7 +154,7 @@ func TestDefaultInstance(t *testing.T) {
 func TestDefaultInstanceUnsetMissing(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		for _, dflt := range []string{"", "ghost"} {
-			v := newEnv(t, b, opt{noNode: true, dflt: dflt})
+			v := newEnv(t, b, opt{dflt: dflt})
 			v.app("app", true)
 			_, port, _ := net.SplitHostPort(v.h.Addr().String())
 			bare := "127.0.0.1:" + port

@@ -79,21 +79,19 @@ const (
 // Put asking whether b‖cid is stored, a gate falling back from a set's own member row.
 const BloomBitsPerKey = 10
 
-// Options: the install's node handle (the view gate reads it), a filesystem (nil: the disk;
+// Options: a filesystem (nil: the disk;
 // tests pass Pebble's crashable in-memory FS or its errorfs wrapper), and the size of Pebble's block
 // cache in bytes (0: Pebble's default, 8 MB, options.go CacheSize). The cache is filled as blocks are
 // read, so it takes at most CacheSize and only what reads filled (research F §4.4, §6: 8 MB held
 // almost nothing of a node's working set; 256 MB held it at ~15 MB).
 type Options struct {
-	Node      string
 	FS        vfs.FS
 	CacheSize int64
 }
 
 // Engine is one Pebble database.
 type Engine struct {
-	db   *pebble.DB
-	node string
+	db *pebble.DB
 
 	mu   sync.Mutex
 	sets map[string]*setState
@@ -122,9 +120,6 @@ func (quiet) Fatalf(f string, a ...any) { panic(fmt.Sprintf("pebble: "+f, a...))
 
 // Open opens (and makes) the database in dir.
 func Open(dir string, o Options) (*Engine, error) {
-	if err := store.CheckName(o.Node); err != nil {
-		return nil, fmt.Errorf("pebble %s: the node handle: %w", dir, err)
-	}
 	po := &pebble.Options{
 		FormatMajorVersion:          pebble.FormatNewest,
 		MemTableSize:                memTableSize,
@@ -142,7 +137,7 @@ func Open(dir string, o Options) (*Engine, error) {
 		db.Close()
 		return nil, fmt.Errorf("pebble %s: flush at open: %w", dir, err)
 	}
-	return &Engine{db: db, node: o.Node, sets: map[string]*setState{}, chainKeys: map[string]*keyLock{}}, nil
+	return &Engine{db: db, sets: map[string]*setState{}, chainKeys: map[string]*keyLock{}}, nil
 }
 
 func (e *Engine) Close() error { return e.db.Close() }
@@ -279,14 +274,6 @@ func keysUnder(r iterReader, p, lo, hi []byte, limit int, reverse bool) ([]store
 	return out, it.Error()
 }
 
-// fallbacks: the sets a store id reads after its own (store.go's table).
-func (e *Engine) fallbacks(set string, view bool) []string {
-	if view && set != e.node {
-		return []string{e.node}
-	}
-	return nil
-}
-
 func (e *Engine) state(set string) *setState {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -303,7 +290,7 @@ func (e *Engine) Writer(set string) (store.Store, error) {
 	if err := store.CheckName(set); err != nil {
 		return nil, err
 	}
-	return &writer{reader: reader{e: e, set: set, fb: e.fallbacks(set, false)}}, nil
+	return &writer{reader: reader{e: e, set: set}}, nil
 }
 
 // View: a view of set: its pointers and keys at one snapshot, taken at its first such read.
@@ -311,28 +298,17 @@ func (e *Engine) View(set string) (store.View, error) {
 	if err := store.CheckName(set); err != nil {
 		return nil, err
 	}
-	return &view{reader: reader{e: e, set: set, fb: e.fallbacks(set, true)}}, nil
+	return &view{reader: reader{e: e, set: set}}, nil
 }
 
 // reader: the gated block reads of one store id.
 type reader struct {
 	e   *Engine
 	set string
-	fb  []string
 }
 
 func (r *reader) holds(g getter, cid []byte) (bool, error) {
-	ok, err := has(g, memberKey(r.set, cid))
-	if ok || err != nil {
-		return ok, err
-	}
-	for _, f := range r.fb {
-		ok, err := has(g, memberKey(f, cid))
-		if ok || err != nil {
-			return ok, err
-		}
-	}
-	return false, nil
+	return has(g, memberKey(r.set, cid))
 }
 
 func (r *reader) get(g getter, cid []byte) ([]byte, bool, error) {

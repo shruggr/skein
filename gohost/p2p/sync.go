@@ -75,11 +75,9 @@ func (s *Service) compare(n *node, topic string, b Beat, from peer.ID) {
 		if !minedDiff && !tailDiff {
 			continue
 		}
-		var holder int64
-		if c := s.h.Chain(); c != nil {
-			if tip, err := c.Tip(s.ctx); err == nil {
-				holder = tip.Height
-			}
+		var holder uint32
+		if tip, err := s.h.Chain().Tip(s.ctx); err == nil {
+			holder = tip.Height
 		}
 		attempt := fmt.Sprintf("%x|%v|%d", b.Body, rec.place, holder)
 		key := x.handle + "\x00" + topic
@@ -103,7 +101,7 @@ func (s *Service) compare(n *node, topic string, b Beat, from peer.ID) {
 			}()
 			got := 0
 			if minedDiff && theirs.minedCount > 0 {
-				got += s.blockSync(n, x, from, holder)
+				got += s.blockSync(n, x, from, int64(holder))
 			}
 			if tailDiff {
 				got += s.tailSync(n, x, from)

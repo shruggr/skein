@@ -16,7 +16,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/pool"
 )
 
@@ -68,16 +67,13 @@ func (t *topics) Route(lookup bool, name string) (handles, apps []string) {
 
 // Notices: the table's part of the one sink: a wake-up only (never blocks, never calls the pool).
 func (t *topics) Notices(handle string, ns []pool.Notice) {
-	if handle == t.h.c.Node {
-		return
-	}
 	read := false
 	for _, n := range ns {
 		switch n.Op {
 		case "failed", NoticeStopped, NoticeStarted:
 			read = true
 		case "emit":
-			e, err := chain.DecodeEmit(n.V)
+			e, err := pool.DecodeEmit(n.V)
 			if err == nil && (strings.Contains(e.Address, topicRegistered) || strings.Contains(e.Address, lookupRegistered)) {
 				read = true
 			}
@@ -99,9 +95,6 @@ func (t *topics) Notices(handle string, ns []pool.Notice) {
 func (t *topics) start(handles []string) error {
 	var errs []error
 	for _, hd := range handles {
-		if hd == t.h.c.Node {
-			continue
-		}
 		if err := t.read(hd); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", hd, err))
 		}

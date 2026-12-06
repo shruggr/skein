@@ -129,7 +129,7 @@ func TestViewsWhileCommitting(t *testing.T) {
 // Jobs of one instance run strictly in the order they reached its queue, one at a time.
 func TestCommitsInOrder(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		p, _ := newPool(t, e, mem.New("node"), Config{Size: 8})
+		p, _ := newPool(t, e, mem.New(), Config{Size: 8})
 		makeInstance(t, p, "a")
 		const n = 50
 		readies := make([]pend, n)
@@ -180,7 +180,7 @@ func TestCommitsInOrder(t *testing.T) {
 // Jobs of different instances overlap in time.
 func TestInstancesOverlap(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		p, _ := newPool(t, e, mem.New("node"), Config{Size: 2})
+		p, _ := newPool(t, e, mem.New(), Config{Size: 2})
 		makeInstance(t, p, "a")
 		makeInstance(t, p, "b")
 		inA, inB := make(chan struct{}), make(chan struct{})
@@ -267,7 +267,7 @@ func TestPointerMovedRetry(t *testing.T) {
 // A pointer moved at every attempt: ErrNotAppended after exactly two; nothing of it in the log.
 func TestNotAppendedTwice(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		f := &faulty{Engine: mem.New("node")}
+		f := &faulty{Engine: mem.New()}
 		p, rec := newPool(t, e, f, Config{})
 		makeInstance(t, p, "a")
 		ready := check(t, p, "a", "/ping")
@@ -346,7 +346,7 @@ func TestFailedWriteWritesNothing(t *testing.T) {
 // instance's next job and view work; the one slot was freed.
 func TestKernelDies(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		f := &faulty{Engine: mem.New("node")}
+		f := &faulty{Engine: mem.New()}
 		p, _ := newPool(t, e, f, Config{Size: 1})
 		makeInstance(t, p, "a")
 		ready := check(t, p, "a", "/c")
@@ -391,7 +391,7 @@ func (brokenStore) View(string) (store.View, error)    { return nil, errDisk }
 // The store fails at the open: the error; the kernel goes back unopened (not discarded).
 func TestStoreFails(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		p, _ := newPool(t, e, brokenStore{mem.New("node")}, Config{Size: 1})
+		p, _ := newPool(t, e, brokenStore{mem.New()}, Config{Size: 1})
 		if err := p.Job(context.Background(), "a", func(*Writer) error { return nil }); !errors.Is(err, errDisk) {
 			t.Fatal(err)
 		}
@@ -407,7 +407,7 @@ func TestStoreFails(t *testing.T) {
 // Cancelled while queued, while waiting for a slot, between frames.
 func TestCancel(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		p, _ := newPool(t, e, mem.New("node"), Config{Size: 1})
+		p, _ := newPool(t, e, mem.New(), Config{Size: 1})
 		makeInstance(t, p, "a")
 		// Queued, then cancelled: never runs; the job behind it runs after the holder.
 		hold, held := make(chan struct{}), make(chan struct{})
@@ -459,7 +459,7 @@ func TestCancel(t *testing.T) {
 // The turn granted at the moment its waiter gives up is handed on, never lost.
 func TestGrantedWhileCancelling(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		p, _ := newPool(t, e, mem.New("node"), Config{})
+		p, _ := newPool(t, e, mem.New(), Config{})
 		for i := 0; i < 1000; i++ {
 			if err := p.acquire(context.Background(), "q"); err != nil { // the holder
 				t.Fatal(err)
@@ -496,7 +496,7 @@ func TestGrantedWhileCancelling(t *testing.T) {
 // an `answered` for a waiting thread comes in the job that woke it.
 func TestNoticesInOrder(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		p, rec := newPool(t, e, mem.New("node"), Config{Size: 4})
+		p, rec := newPool(t, e, mem.New(), Config{Size: 4})
 		makeInstance(t, p, "a")
 		var wg sync.WaitGroup
 		const g, n = 8, 10
@@ -548,7 +548,7 @@ func TestNoticesInOrder(t *testing.T) {
 // kernel that runs one program nested in another.
 func TestMemoryBound(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		s := mem.New("node")
+		s := mem.New()
 		p, _ := newPool(t, e, s, Config{Size: 1, MaxMemory: 20 << 20})
 		ps := makeInstance(t, p, "a")
 		call := func(p *Pool, prog cid.Cid, fn string, arg []byte) {
@@ -581,7 +581,7 @@ func TestMemoryBound(t *testing.T) {
 // Thousands of instances touched once each leave no queue, no goroutine, no kernel beyond the idle.
 func TestThousandsLeaveNothing(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		p, _ := newPool(t, e, mem.New("node"), Config{Size: 8})
+		p, _ := newPool(t, e, mem.New(), Config{Size: 8})
 		base := runtime.NumGoroutine()
 		const n, g = 2000, 32
 		var wg sync.WaitGroup
@@ -675,7 +675,7 @@ func TestRecover(t *testing.T) {
 // A panic in fn: raised to the caller; the kernel discarded; the instance's next job runs.
 func TestPanic(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		p, _ := newPool(t, e, mem.New("node"), Config{Size: 1})
+		p, _ := newPool(t, e, mem.New(), Config{Size: 1})
 		makeInstance(t, p, "a")
 		gone := p.Stats().Discarded
 		func() {
@@ -696,7 +696,7 @@ func TestPanic(t *testing.T) {
 // Close: waits for a running job, refuses new calls, discards the idle kernels.
 func TestClose(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		p, _ := newPool(t, e, mem.New("node"), Config{})
+		p, _ := newPool(t, e, mem.New(), Config{})
 		makeInstance(t, p, "a")
 		hold, held := make(chan struct{}), make(chan struct{})
 		ran := make(chan error)
@@ -729,7 +729,7 @@ func TestClose(t *testing.T) {
 // answers ErrDone.
 func TestMisuse(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		p, _ := newPool(t, e, mem.New("node"), Config{})
+		p, _ := newPool(t, e, mem.New(), Config{})
 		makeInstance(t, p, "a")
 		var kw *Writer
 		p.Job(context.Background(), "a", func(w *Writer) error {
@@ -756,7 +756,7 @@ func TestMisuse(t *testing.T) {
 // frame's own notices) or whose kernel died; never for a view, never for a frame that worked.
 func TestFailedNotice(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		f := &faulty{Engine: mem.New("node")}
+		f := &faulty{Engine: mem.New()}
 		p, rec := newPool(t, e, f, Config{})
 		makeInstance(t, p, "a")
 		failed := func() int { return len(rec.of("a", "failed")) }
@@ -880,7 +880,7 @@ func (v *countedView) Get(c []byte) ([]byte, bool, error) { v.n.Add(1); return v
 // depth): no open reads the whole log, no start reads every resting thread.
 func TestOpenReadsDoNotGrow(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		rc := &readCounter{Engine: mem.New("node")}
+		rc := &readCounter{Engine: mem.New()}
 		p, _ := newPool(t, e, rc, Config{Size: 1})
 		const h = "k9"
 		makeInstance(t, p, h)
@@ -933,7 +933,7 @@ func TestOpenReadsDoNotGrow(t *testing.T) {
 // map's depth): a page costs the page, not the name's history.
 func TestEventsPageReadsDoNotGrow(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		rc := &readCounter{Engine: mem.New("node")}
+		rc := &readCounter{Engine: mem.New()}
 		p, _ := newPool(t, e, rc, Config{Size: 1})
 		const h = "s2"
 		makeInstance(t, p, h)

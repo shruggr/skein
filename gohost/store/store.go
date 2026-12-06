@@ -6,17 +6,10 @@
 // fourteen skein_store imports (kernel-zig/src/web_store.zig); a Store is one store id those
 // imports reach.
 //
-// Store ids, and what each reads (in order) and writes:
-//
-//	Writer(h), h an instance   its open batch, h                        h's blocks and pointers
-//	Writer(node)               its open batch, node                     the node's
-//	Writer(other, e.g. scratch) its open batch, the set                 the set's
-//	View(h), h an instance     h, the node                              nothing (ErrReadOnly)
-//	View(node)                 node                                     nothing
-//
-// (plan-facts-index step 3: there is no header chain holder's set any more; the node keeps its
-// headers itself.)
-//
+// A store id (a Writer or a View of a set) reads the set's own blocks, pointers and keys only; a
+// writer writes the set's. Another set, or the chain area, is read through a view of its own
+// (Source).
+
 // Pointers are always the set's own. A writer's Pointer answers its open batch, else the set's
 // committed value.
 //

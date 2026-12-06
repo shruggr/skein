@@ -14,7 +14,6 @@ import (
 	"github.com/ipfs/go-cid"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 
-	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/pool"
@@ -33,7 +32,7 @@ const (
 // row: one row of an `events` answer.
 type row struct {
 	name   string
-	place  chain.Place
+	place  pool.Place
 	record map[string]any
 }
 
@@ -167,10 +166,10 @@ func (s *Service) nodeOfKeyLocked(k *ec.PrivateKey) (*node, error) {
 	return n, nil
 }
 
-// running (H6): whether handle is a running instance of the host other than the chain node: its
-// instance record is there and the host has not stopped it.
+// running (H6): whether handle is a running instance of the host: its instance record is there and
+// the host has not stopped it.
 func (s *Service) running(handle string) bool {
-	if handle == s.h.Node() || s.h.Stopped(handle) {
+	if s.h.Stopped(handle) {
 		return false
 	}
 	_, ok, err := s.h.Store().Record(store.InstanceKey(handle))
@@ -354,7 +353,7 @@ func (s *Service) announceAdmitted(handle string) {
 
 func (s *Service) announceApp(n *node, handle, app string) error {
 	st := s.h.Store()
-	var after *chain.Place
+	var after *pool.Place
 	if v, ok, err := st.Record(markerKey(handle, app)); err != nil {
 		return err
 	} else if ok {
@@ -425,20 +424,20 @@ func (s *Service) holds(ctx context.Context, handle, app, txid string) bool {
 	return st == http.StatusOK && strings.Contains(string(body), `"txid"`)
 }
 
-func placeValue(p chain.Place) map[string]any {
+func placeValue(p pool.Place) map[string]any {
 	return map[string]any{"s": p.S, "i": p.I, "thread": p.Thread}
 }
 
-func placeOf(v any) (chain.Place, bool) {
+func placeOf(v any) (pool.Place, bool) {
 	m, ok := v.(map[string]any)
 	if !ok {
-		return chain.Place{}, false
+		return pool.Place{}, false
 	}
 	si, oks := m["s"].(int64)
 	ii, oki := m["i"].(int64)
 	th, okt := m["thread"].(cid.Cid)
 	if !oks || !oki || !okt {
-		return chain.Place{}, false
+		return pool.Place{}, false
 	}
-	return chain.Place{S: si, I: ii, Thread: th}, true
+	return pool.Place{S: si, I: ii, Thread: th}, true
 }

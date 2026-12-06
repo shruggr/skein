@@ -83,13 +83,13 @@ func (c *call) frame(always bool, f func() (kernel.Reply, error)) (kernel.Reply,
 		}
 	}
 	r, err := f()
-	c.failed(r.Failed != nil || againOf(r) == "store", err)
+	c.failed(r.Failed != nil, err)
 	c.flush()
 	return r, err
 }
 
-// failed: after a WRITER frame that answered K2's `failed` or `again` for the store or whose kernel
-// died, one `failed` notice after that frame's own: the kernel may have discarded emits of saves
+// failed: after a WRITER frame that answered K2's `failed` or whose kernel died (an `again` is not
+// one: the kernel rolled its save back in place, its emits with it), one `failed` notice after that frame's own: the kernel may have discarded emits of saves
 // that did commit (kernel-zig/src/scheduler.zig kick: the whole outbox is dropped when a later save
 // of the same kick fails, and a dead kernel's outbox is gone), so a consumer must not rely on having
 // seen them: it reads again what it follows of the instance.
