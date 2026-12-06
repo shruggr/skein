@@ -1,7 +1,0 @@
-[
- {
-  "set": "a",
-  "m": 3,
-  "report": "{\"lines\":[\"runtime 1c7a7977 · log 0 processed · no wallet (replay)\",\"#0 genesis: main → flvwbl5i (system tree)\",\"#0 genesis: next/app → 5oymwiqm\",\"#0 genesis: a@localhost, 15 routes, 2 grants\",\"#1 request qh5dqkpm /@a/next/proven → next.main.handle 4d6dxne4\",\"4d6dxne4 next step 1 → finished · fuel 55040\",\"#2 request mtyzzphm /next/user from 9b2ffcac → next.main.handle pppwxfgi\",\"pppwxfgi next step 1 → finished · fuel 57177\",\"#3 request yubf52oe /@a/spend → next.main.handle jsokb7uq\",\"jsokb7uq next step 1 → finished · moved next/spent→uu7mxhdu · fuel 58979\"],\"state\":\"bafyreibwckwuz2qpjeaeoswdma77antr6fsjk4vx5yyizmzradqm32rmpu\",\"index\":{\"states\":8,\"commits\":8,\"nodes\":23,\"bytes\":11841,\"record\":\"bafyreihc4bs7tnb2o4tu5ykqtua4dzzsvzrff26se6v4iyoilkqbb7lar4\"}}\n"
- }
-]

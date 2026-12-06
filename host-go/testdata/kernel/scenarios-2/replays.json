@@ -1,7 +1,0 @@
-[
- {
-  "set": "a",
-  "m": 3,
-  "report": "{\"lines\":[\"runtime e5c6ea1f · log 0 processed · no wallet (replay)\",\"#0 genesis: main → sh7mnmjy (system tree)\",\"#0 genesis: next/app → 5oymwiqm\",\"#0 genesis: chain/app → 5bwfmqj4\",\"#0 genesis: a@localhost, 14 routes, 2 grants\",\"#1 chain stage → chain.record auzeal4a (1 envelope)\",\"auzeal4a chain step 1 → finished · moved chain/state→bu3qdpqy · fuel 35176\",\"#1 request iaboyfui /door1 from c07968e6 → next.main.handle 2zn4yhl4\",\"2zn4yhl4 next step 1 → finished · fuel 61692\",\"#2 chain stage → chain.record fc5y3ur4 (1 envelope)\",\"fc5y3ur4 chain step 1 → errored · fuel 37103 · record: this BEEF does not record (the stand-in's switch)\",\"runtime: #2 chain stage: record: this BEEF does not record (the stand-in's switch)\"],\"state\":\"bafyreicg5d5y5dqxiz364rv57orkintw2jutd3lc2dlff4sx6sqnvvrtju\",\"index\":{\"states\":6,\"commits\":6,\"nodes\":18,\"bytes\":9939,\"record\":\"bafyreiemgelnbriioroyesqfrpjwzds5s5b64hovkrszmszzcosfchedxu\"}}\n"
- }
-]
