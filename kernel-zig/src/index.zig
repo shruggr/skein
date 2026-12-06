@@ -7,7 +7,7 @@
 // are prefix-free in binary, so concatenations of them split unambiguously; strings are
 // uvarint-length-prefixed). The value is dag-cbor (null for the maps that only hold keys):
 //
-//   l log       n                          → entry CID           (log.ts entries by n)
+//   l log       n                          → entry CID           (the entries by n)
 //   u unique    request record CID         → entry CID           (skein next: a SIGNED request record's entry —
 //                                                                an identical signed request is admitted once)
 //   c chains    origin                     → {tip, seq, kind?}   (every chain's tip)
@@ -40,7 +40,7 @@
 //   m meta      "format"                   → 15                  (this index's format)
 //               "steps"                    → the greatest `ord`  (0.8.0: the instance's step number so far)
 //
-// Every map is a function of the log (the derivation is sqlite.ts's, key for key): two runtimes
+// Every map is a function of the log: two runtimes
 // that consumed the same log hold the same keys, and an index rebuilt from the log (`rebuild`)
 // holds the keys the one kept up to date entry by entry holds.
 //
@@ -89,8 +89,6 @@ pub const Backend = struct {
         /// pointer must not exist yet). A mismatch is refused with error.PointerMoved and nothing of the
         /// batch is written — at this call or at `commit`, as the backend compares.
         setPointer: *const fn (ctx: *anyopaque, name: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void,
-        /// #130: the bytes the backend holds (a file's pages in use); absent: it cannot say (0).
-        size: ?*const fn (ctx: *anyopaque) anyerror!u64 = null,
 
         // The index operations (plan-facts-index R-b): ordered keys of the store's own, beside its
         // blocks and pointers. Reads read the committed keys (a view: its snapshot); writes go into
@@ -105,17 +103,17 @@ pub const Backend = struct {
         keyDel: *const fn (ctx: *anyopaque, key: []const u8) anyerror!void,
         keyClear: *const fn (ctx: *anyopaque) anyerror!void,
 
-        /// The chain slice (I-14: optional; a backend without it serves no other source): a read-only
-        /// backend over another source — another instance by its handle, or `chain` — read with
+        /// The chain slice: a read-only backend over another source — another instance by its handle, or `chain` — read with
         /// get/has/keyGet/keyRange; null: no such source. Its keys are an index's (the events map,
         /// `v ‖ name ‖ 0 ‖ version` → the record's CID as dag-cbor); its blocks hold the records.
-        source: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?Backend = null,
-        /// The chain slice (I-14: optional; a backend without it names no transaction): names, on the
-        /// open batch, the transaction it commits to the chain (`beef`: the CID of the BEEF as one raw
+        /// A backend with no other source (a source's own) answers null.
+        source: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?Backend,
+        /// The chain slice: names, on the open batch, the transaction it commits to the chain (`beef`: the CID of the BEEF as one raw
         /// block in the same batch). Only a batch that moves `log` names one. The batch's commit then
         /// answers error.ConditionLost when a condition of it no longer holds (the chain's for this
         /// transaction, or the host's on another source's keys a check read): nothing written.
-        chainTx: ?*const fn (ctx: *anyopaque, beef: []const u8) anyerror!void = null,
+        /// A read-only backend refuses it (error.ReadOnly).
+        chainTx: *const fn (ctx: *anyopaque, beef: []const u8) anyerror!void,
     };
 };
 
@@ -180,11 +178,7 @@ pub const Map = enum(u8) {
 /// source and fact, the version taken; a request entry may name a transaction (door.tx).
 pub const FORMAT: i64 = 15;
 
-/// Whether a store's open logs its refusal (format_test.zig turns it off: the zig test runner fails
-/// a test that logs an error, and that test asserts the refusal itself).
-pub var log_refusals = true;
-
-/// Why a store written before format 14 is refused, one line (every backend says the same).
+/// Why a store written before format 14 is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written before format 14 (its index as trees under a `state` record): refused — this kernel keeps the index as keys beside the log and does not read the older format";
 
 /// The pointer naming the log's tip.
@@ -215,9 +209,6 @@ pub const Root = struct {
         return if (r.len == 0) null else r.buf[0..r.len];
     }
 };
-
-/// What a write has written so far: commits, and the keys put or deleted.
-pub const Stats = struct { commits: usize, keys: u64 };
 
 /// The index's own position: the last entry it holds (null: none) and its n, the entries processed
 /// (== the entries it holds, after every commit), the greatest step number.
@@ -258,7 +249,6 @@ pub const Index = struct {
     /// The chain slice: the transaction this write commits to the chain (its BEEF block's CID), named
     /// on the batch at the commit, before `log` moves; none: empty.
     chain_tx: Root = .{},
-    stats_: Stats = .{ .commits = 0, .keys = 0 },
 
     pub fn init(gpa: std.mem.Allocator, backend: Backend, read_only: bool) !*Index {
         const ix = try gpa.create(Index);
@@ -287,10 +277,6 @@ pub const Index = struct {
         for (ix.tail) |c| ix.gpa.free(c);
         if (ix.tail.len > 0) ix.gpa.free(ix.tail);
         ix.tail = &.{};
-    }
-
-    pub fn stats(ix: *Index) Stats {
-        return ix.stats_;
     }
 
     /// The `log` pointer as this index last saw it (the log's tip), or null.
@@ -412,10 +398,8 @@ pub const Index = struct {
         try ix.ensureBatch();
         if (ix.cleared) try b.vt.keyClear(b.ctx);
         var it = ix.overlay.iterator();
-        var n: u64 = 0;
         while (it.next()) |e| {
             if (e.value_ptr.*) |v| try b.vt.keyPut(b.ctx, e.key_ptr.*, v) else try b.vt.keyDel(b.ctx, e.key_ptr.*);
-            n += 1;
         }
         for (ix.signers.items) |x| try b.vt.setPointer(b.ctx, x[0], x[1], null);
         // The log's tip: the index's, unless the log holds entries beyond it (a rebuild under way:
@@ -425,16 +409,13 @@ pub const Index = struct {
         // a write that moves `log` to a new entry names one).
         if (ix.chain_tx.get()) |c| {
             if (to == null or optEq(to, ix.log_ptr.get())) return error.TxWithoutEntry;
-            const f = b.vt.chainTx orelse return error.NoChainTx;
-            try f(b.ctx, c);
+            try b.vt.chainTx(b.ctx, c);
         }
         if (to) |t| try b.vt.setPointer(b.ctx, POINTER, t, ix.log_ptr.get());
         ix.batch = false;
         try b.vt.commit(b.ctx);
         ix.log_ptr = Root.of(to);
         ix.committed = ix.pos;
-        ix.stats_.commits += 1;
-        ix.stats_.keys += n;
         ix.resetWrite();
     }
 
@@ -487,7 +468,6 @@ pub const Index = struct {
         try b.vt.commit(b.ctx);
         ix.pos = .{};
         ix.committed = ix.pos;
-        ix.stats_.commits += 1;
         ix.resetWrite();
     }
 
@@ -654,7 +634,7 @@ pub const Index = struct {
         return blk.cid;
     }
 
-    // ------------------------------------------------------------ derivation (sqlite.ts)
+    // ------------------------------------------------------------ derivation
 
     const EdgeRow = struct { to: []const u8, rel: []const u8, locator: ?Value };
 
@@ -1138,7 +1118,6 @@ pub const Index = struct {
         .commit = commitFn,
         .rollback = rollbackFn,
         .edges = edgesFn,
-        .size = sizeFn,
         .events = eventsFn,
         .sourceEvents = sourceEventsFn,
         .chainTx = chainTxFn,
@@ -1181,21 +1160,13 @@ pub const Index = struct {
         const ix = self(ctx);
         if (ix.read_only) return error.ReadOnly;
         if (ix.chain_tx.get() != null) return error.OneTxPerWrite; // I-5: one BEEF per commit
-        if (ix.backend.vt.chainTx == null) return error.NoChainTx;
         ix.chain_tx = Root.of(beef);
     }
 
     fn sourceEventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror!?[]storem.SourceRow {
         const ix = self(ctx);
-        const open = ix.backend.vt.source orelse return error.NoSources;
-        const b = (try open(ix.backend.ctx, a, q.source orelse return error.NoSource)) orelse return null;
+        const b = (try ix.backend.vt.source(ix.backend.ctx, a, q.source orelse return error.NoSource)) orelse return null;
         return try sourceRead(a, b, q);
-    }
-
-    fn sizeFn(ctx: *anyopaque) anyerror!u64 {
-        const ix = self(ctx);
-        const f = ix.backend.vt.size orelse return 0;
-        return f(ix.backend.ctx);
     }
 
     fn edgesFn(ctx: *anyopaque, a: std.mem.Allocator, to: []const u8, rel: ?[]const u8) anyerror![]storem.Edge {

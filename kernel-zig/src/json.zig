@@ -1,6 +1,6 @@
-// JavaScript's JSON as the TypeScript kernel writes it: JSON.stringify of a
-// string (error messages quote names with it), Number::toString, and RFC 8785
-// (JCS) canonical JSON over a dag-cbor value (envelope.ts `jcs`).
+// JavaScript's JSON as the kernel writes it: JSON.stringify of a string (error
+// messages quote names with it), Number::toString, and RFC 8785 (JCS)
+// canonical JSON over a dag-cbor value.
 const std = @import("std");
 const cbor = @import("cbor");
 

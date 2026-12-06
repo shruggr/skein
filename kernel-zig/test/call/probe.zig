@@ -1,5 +1,5 @@
 //! A probe for the kernel's `call` (#40), wasm32-wasi: kernel-zig/test/call/build.sh
-//! builds it into probe.wasm (committed; src/host/call.test.ts runs it).
+//! builds it into probe.wasm (committed; the Go host's tests run it).
 //!
 //! Called (input kind "call"), by `fn`:
 //!   echo      stdout = arg
@@ -103,7 +103,7 @@ pub fn main() u8 {
         // A subscription's handler: the event record names the probe's own CID.
         const ev = field(in, "event") orelse fail("step: no event");
         const rec = result(a, sk.get(ev.ptr, @intCast(ev.len), &buf, buf.len), &buf, "get event");
-        // #164: an event of kind "deploy" (a BEEF the door validated, equiv/event-beef.ts): head "probe" → the
+        // #164: an event of kind "deploy" (a BEEF the door validated): head "probe" → the
         // event record as the step reads it (the envelope where the bytes were).
         if (field(rec, "probe") == null) if (field(rec, "kind")) |k| if (std.mem.eql(u8, k, "deploy")) {
             if (sk.advance("probe", 5, ev.ptr, @intCast(ev.len)) < 0) fail("advance");

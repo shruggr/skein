@@ -8,7 +8,7 @@
 //   - a number written with no fraction and no exponent is an INTEGER, exact, within dag-cbor's
 //     range -2^64 … 2^64-1 (JavaScript rounded past 2^53); any other number is a float64, refused
 //     when it is not finite. The kernel's encoder writes an integral float of magnitude ≤ 2^53 as
-//     an integer (cbor.zig), so 1.0 and 1e2 are stored as 1 and 100, as the TypeScript did.
+//     an integer (cbor.zig), so 1.0 and 1e2 are stored as 1 and 100.
 //   - objects become maps (key order is irrelevant: dag-cbor sorts), arrays keep their order.
 // Unknown keys are not this file's business: each reader of a file decides (boot_manifest.zig).
 const std = @import("std");

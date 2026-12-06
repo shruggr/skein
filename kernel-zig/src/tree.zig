@@ -1,4 +1,4 @@
-// The filesystem as records (src/runtime/tree.ts): a blob is a git blob
+// The filesystem as records: a blob is a git blob
 // object, a tree a git tree object, each under CIDv1(git-raw, sha1 of the
 // whole object), so a tree's CID is its git id. Pure hashing and parsing.
 const std = @import("std");

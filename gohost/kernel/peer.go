@@ -31,7 +31,7 @@ func (k *Kernel) request(op string, v []byte) ([]byte, error) {
 	switch op {
 	case "wallet":
 		// The kernel sends the BRC-100 frame as a dag-cbor byte string and reads one back
-		// (web.zig pWallet); Peers.Wallet sees raw frames.
+		// (wasm.zig pWallet); Peers.Wallet sees raw frames.
 		if k.peers.Wallet == nil {
 			return nil, errors.New("this host answers no wallet")
 		}

@@ -5,9 +5,7 @@
 // out, or a refusal. It does no I/O: every blob comes through the caller's `Source` (WP-K6b binds
 // it to the `src` store), and nothing is written here. WP-K6b exposes it as `skein_boot`.
 //
-// The rules are the TypeScript loader's (src/host/boot.ts, genesis.ts, manifest.ts, plan.ts,
-// install.ts, src/dev/scan.ts) taken as the specification of behaviour, never of bytes; each is
-// named with the R-number of wp/K6a-plan.md and the TypeScript line it came from. The image's
+// Each rule is named with the R-number of wp/K6a-plan.md. The image's
 // files and the manifest are checked in boot_manifest.zig; JSON is read by boot_json.zig.
 const std = @import("std");
 const cbor = @import("cbor");
@@ -143,8 +141,8 @@ fn filesOf(a: Allocator, v: ?Value) !?[]const File {
 pub const Ignore = enum { image, app };
 
 /// The ignore rules (R5): a path is dropped when any of its segments is `.git` or `node_modules`
-/// (TS src/dev/scan.ts:23-26, checked at every level, :70-71), and for an app also `zig-out`,
-/// `.zig-cache` or `zig-pkg` (TS src/host/install.ts:43-46).
+/// (checked at every level), and for an app also `zig-out`,
+/// `.zig-cache` or `zig-pkg`.
 pub fn ignored(path: []const u8, rule: Ignore) bool {
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |s| {
@@ -169,7 +167,7 @@ pub fn pathProblem(path: []const u8) ?[]const u8 {
 
 pub const TreeOut = union(enum) { ok: struct { root: []const u8, trees: []const Block }, bad: []const u8 };
 
-/// The git trees of `files` (R4, R7; TS src/dev/scan.ts:64-90, KZ tree.zig hashTree): one tree
+/// The git trees of `files` (R4, R7, KZ tree.zig hashTree): one tree
 /// per directory, none for an empty one; `trees` lists each tree after the trees it names.
 pub fn buildTree(a: Allocator, files: []const File) !TreeOut {
     var out = std.array_list.Managed(Block).init(a);
@@ -233,7 +231,7 @@ const Ctx = struct {
         return cidm.format(c.a, cid);
     }
 
-    /// A blob's bytes, read through the source and checked (R6; TS boot.ts:124-140): present, a git
+    /// A blob's bytes, read through the source and checked (R6): present, a git
     /// blob object, hashing to its CID. Listed once in `blobs`.
     fn body(c: *Ctx, f: File, where: []const u8) Err![]const u8 {
         if (c.bodies.get(f.blob)) |b| return b;
@@ -268,7 +266,7 @@ fn find(files: []const File, path: []const u8) struct { file: ?File, dir: bool }
     return .{ .file = file, .dir = dir };
 }
 
-/// A JSON file of `files`, read (R10, R11; TS boot.ts:156-165), or null when absent.
+/// A JSON file of `files`, read (R10, R11), or null when absent.
 fn jsonAt(c: *Ctx, files: []const File, path: []const u8, where: []const u8) Err!?Value {
     const at = find(files, path);
     const f = at.file orelse {
@@ -335,15 +333,15 @@ fn run(c: *Ctx, in: Input) Err!Plan {
     // still opens and replays (log.isGenesis asks only that its handle be text).
     if (!isHandle(in.handle)) return c.no("handle {s}: one or more of ASCII letters, digits, -, _ and .", .{try q(a, in.handle)});
     if (std.mem.indexOfScalar(u8, in.domain, 0) != null) return c.no("domain: text with no NUL", .{});
-    if (in.network) |n| if (!isNetwork(n)) return c.no("network {s}: main, test or regtest", .{try q(a, n)}); // TS src/host/cli.ts:232-235
+    if (in.network) |n| if (!isNetwork(n)) return c.no("network {s}: main, test or regtest", .{try q(a, n)});
     if (in.time.sec < 0 or in.time.nsec < 0 or in.time.nsec >= 1_000_000_000) return c.no("time: [sec ≥ 0, 0 ≤ nsec < 10^9]", .{});
 
     // The image (R3-R12).
     const image = try keptFiles(c, in.image, .image, "image: ");
     for (image) |f| _ = try c.body(f, ""); // R6: every blob the instance holds is read and checked
-    if (find(image, "bin").file != null or find(image, "bin").dir) // R8 (TS boot.ts:167)
+    if (find(image, "bin").file != null or find(image, "bin").dir) // R8
         return c.no("bin/: gone (skein next): an image's programs come in its apps (etc/apps.json)", .{});
-    for ([_][]const u8{ "etc/dispatch.json", "etc/subscriptions.json", "etc/reads.json" }) |g| { // R9 (TS boot.ts:51, :168)
+    for ([_][]const u8{ "etc/dispatch.json", "etc/subscriptions.json", "etc/reads.json" }) |g| { // R9
         const at = find(image, g);
         if (at.file != null or at.dir) return c.no("{s}: the old form is gone (skein next) — name the rows in etc/routes.json ({{kind, path | name, role, checks?, handler}})", .{g});
     }
@@ -361,15 +359,13 @@ fn run(c: *Ctx, in: Input) Err!Plan {
         .bad => |b| return c.no("{s}", .{b}),
     };
 
-    // Grants and the claim (R19-R22; TS genesis.ts:125-129, :141, boot.ts:223-227).
+    // Grants and the claim (R19-R22).
     const roles = try resolveGrants(a, config.grants);
     const owned = for (roles) |r| {
         if (std.mem.eql(u8, r.role, grants.ROOT)) break r.keys.len > 0;
     } else false;
-    const has_claim = for (image_rows) |r| {
-        if (isClaimRow(r)) break true;
-    } else false;
-    if (!owned and !has_claim) return c.no("an image with no root at birth needs a claim row in etc/routes.json: {{\"kind\": \"request\", \"path\": \"/kernel/claim\", \"role\": \"user\", \"handler\": \"kernel.claim\"}}", .{});
+    // Root at birth: the image's claim row is dropped (no one may claim an owned instance). An
+    // image with neither root nor a claim row is booted as it is (design-agreed 2026-12-05, section 7).
     if (owned) {
         var kept = std.array_list.Managed(Value).init(a);
         for (image_rows) |r| if (!isClaimRow(r)) try kept.append(r);
@@ -402,7 +398,7 @@ fn run(c: *Ctx, in: Input) Err!Plan {
                 const rel = if (std.mem.eql(u8, key, ".")) f.path else if (f.path.len > key.len and std.mem.startsWith(u8, f.path, key) and f.path[key.len] == '/') f.path[key.len + 1 ..] else continue;
                 if (!ignored(rel, .app)) try sub.append(.{ .path = rel, .mode = f.mode, .blob = f.blob });
             }
-            if (sub.items.len == 0) return c.no("etc/apps.json: {s} is not a directory of the image", .{entry}); // R29 (TS boot.ts:274)
+            if (sub.items.len == 0) return c.no("etc/apps.json: {s} is not a directory of the image", .{entry}); // R29
             inside = sub.items;
         } else if (given == null) try need.append(entry); // R29 (A6; WP-K6b Q1: answered, not refused)
         try entries.append(.{ .entry = entry, .key = key, .given = given, .inside = inside });
@@ -438,7 +434,7 @@ fn run(c: *Ctx, in: Input) Err!Plan {
         for (apps.items[0..i]) |p| if (std.mem.eql(u8, p.checked.name, x.checked.name)) return c.no("app {s} installed twice (by {s} and {s})", .{ x.checked.name, p.entry, x.entry }); // R65
     }
     for (apps.items, 0..) |x, i| {
-        for (x.checked.requires) |r| { // R64 (TS plan.ts:211-218)
+        for (x.checked.requires) |r| { // R64
             const met = for (apps.items[0..i]) |p| {
                 if (p.checked.provided(r)) break true;
             } else false;
@@ -450,7 +446,7 @@ fn run(c: *Ctx, in: Input) Err!Plan {
             try rows.append(r); // R71
         }
     }
-    // Root's own rows (R73-R76; TS boot.ts:292-297, plan.ts:344-356).
+    // Root's own rows (R73-R76).
     const own = switch (try bm.checkRows(a, .{ .array = apps_json.routes }, "etc/apps.json: routes")) {
         .ok => |r| r,
         .bad => |b| return c.no("{s}", .{b}),
@@ -466,7 +462,7 @@ fn run(c: *Ctx, in: Input) Err!Plan {
         try rows.append(r);
     }
 
-    // The genesis (R80-R82; TS genesis.ts:140-154).
+    // The genesis (R80-R82).
     var g = cbor.MapBuilder.init(a);
     try g.put("kind", cbor.string("genesis"));
     try g.put("identity", .{ .bytes = in.identity });
@@ -482,7 +478,7 @@ fn run(c: *Ctx, in: Input) Err!Plan {
     if (gr.list.items.len > 0) try g.put("grants", gr.value());
     var calls = cbor.MapBuilder.init(a);
     var services = cbor.MapBuilder.init(a);
-    for (apps.items) |x| { // R70 (TS plan.ts:103-108, boot.ts:302-312)
+    for (apps.items) |x| { // R70
         if (x.checked.calls) |cs| {
             var by = cbor.MapBuilder.init(a);
             for (cs.map) |e| {
@@ -550,7 +546,7 @@ fn isNetwork(n: []const u8) bool {
     return false;
 }
 
-/// TS genesis.ts:122: the kernel's claim row.
+/// The kernel's claim row.
 fn isClaimRow(r: Value) bool {
     return std.mem.eql(u8, Value.str(r.get("handler")) orelse "", "kernel.claim");
 }
@@ -567,7 +563,7 @@ fn appIndex(apps: []const App, name: []const u8) ?usize {
     return null;
 }
 
-/// R19 (TS genesis.ts:125-129): per role its keys once each, in byte order.
+/// R19: per role its keys once each, in byte order.
 fn resolveGrants(a: Allocator, rk: []const bm.RoleKeys) ![]const bm.RoleKeys {
     var out = std.array_list.Managed(bm.RoleKeys).init(a);
     for (rk) |r| {
@@ -588,7 +584,7 @@ fn lessBytes(_: void, x: []const u8, y: []const u8) bool {
     return std.mem.order(u8, x, y) == .lt;
 }
 
-/// A list of names once each, in byte order (R70; J5: TS sorted in UTF-16 order).
+/// A list of names once each, in byte order (R70; J5).
 fn sortedSet(a: Allocator, names: []const []const u8) !Value {
     var xs = std.array_list.Managed([]const u8).init(a);
     for (names) |n| {
@@ -613,7 +609,7 @@ fn keyCheck(c: *Ctx, held: []const Value, r: Value, what: []const u8) Err!void {
     };
 }
 
-/// R67, R75 (TS plan.ts:150-157, :344-356; ruling Q1): a function reference names the row's own
+/// R67, R75 (ruling Q1): a function reference names the row's own
 /// app or an app installed by an earlier entry (`self` null: any app of the image: root's own rows).
 /// `chain.beef` is the chain service's check (the chain slice: the chain is the host's service, never
 /// an app), accepted only when the row's app asks `services: ["chain"]`; no other `chain.<fn>` is. A
@@ -641,7 +637,7 @@ fn refCheck(c: *Ctx, apps: []const App, self: ?usize, ref: []const u8, row: Valu
 }
 
 /// One app: its manifest checked, its programs' records and modules, its tree, its record
-/// (R33-R63, R66; TS plan.ts:39-57, :176-205, :222-228).
+/// (R33-R63, R66).
 fn readApp(c: *Ctx, entry: []const u8, files: []const File, where: []const u8) Err!App {
     const a = c.a;
     const mv = (try jsonAt(c, files, "etc/app.json", where)) orelse return c.no("{s}no etc/app.json (an app is a tree with a manifest: docs/APPS.md §2)", .{where}); // R34
@@ -664,12 +660,12 @@ fn readApp(c: *Ctx, entry: []const u8, files: []const File, where: []const u8) E
         var module: []const u8 = undefined;
         var module_bytes: []const u8 = undefined;
         switch (p.kind) {
-            .wasm => { // R59 (TS plan.ts:182-186; programs.ts:14-24)
+            .wasm => { // R59
                 if (!isWasm(bytes)) return c.no("{s}{s}: not a wasm module or component", .{ where, p.path });
                 module = try cidm.ofRaw(a, bytes);
                 module_bytes = bytes;
             },
-            .cid => { // R60 (TS plan.ts:187-195; ruling Q5)
+            .cid => { // R60 (ruling Q5)
                 const text = trimJs(bytes);
                 module = cidm.parse(a, text) catch return c.no("{s}{s}: not a CID: {s}", .{ where, p.path, try q(a, text) });
                 if (cidm.codecOf(module) != cidm.RAW) return c.no("{s}{s}: {s} is not a raw module CID", .{ where, p.path, text });
@@ -686,7 +682,7 @@ fn readApp(c: *Ctx, entry: []const u8, files: []const File, where: []const u8) E
         };
         var code = cbor.MapBuilder.init(a);
         try code.put("wasm", cbor.cidv(module));
-        var r = cbor.MapBuilder.init(a); // R63 (TS plan.ts:200; programs.ts:34-38)
+        var r = cbor.MapBuilder.init(a); // R63
         try r.put("kind", cbor.string("program"));
         try r.put("name", cbor.string(p.name));
         try r.put("code", code.value());
@@ -704,13 +700,13 @@ fn readApp(c: *Ctx, entry: []const u8, files: []const File, where: []const u8) E
     return .{ .entry = entry, .files = files, .checked = checked, .programs = programs.items, .tree = at.root, .record = try c.record(rec.value()) };
 }
 
-/// A wasm core module or component by its preamble (TS programs.ts:19-24).
+/// A wasm core module or component by its preamble.
 fn isWasm(b: []const u8) bool {
     if (b.len < 8 or !std.mem.eql(u8, b[0..4], "\x00asm")) return false;
     return std.mem.eql(u8, b[4..8], "\x01\x00\x00\x00") or std.mem.eql(u8, b[4..8], "\x0d\x00\x01\x00");
 }
 
-/// TS's String.prototype.trim (J14): JavaScript whitespace at both ends (heads.isJsSpace).
+/// Trimmed (J14): JavaScript whitespace at both ends (heads.isJsSpace).
 fn trimJs(s: []const u8) []const u8 {
     const isSpace = @import("heads.zig").isJsSpace;
     var start: usize = 0;

@@ -9,7 +9,7 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 )
 
-// Emit: the kernel's `emit` notice decoded (kernel-zig/src/web.zig pEmit): what a step emitted,
+// Emit: the kernel's `emit` notice decoded (kernel-zig/src/wasm.zig pEmit): what a step emitted,
 // handed over after the save that made it. Nothing inside Message or Body is read here.
 type Emit struct {
 	// Address: the event's name (a fact's name: `<app>/…`).

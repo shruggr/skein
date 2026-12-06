@@ -25,6 +25,7 @@
 const std = @import("std");
 const cbor = @import("cbor");
 const storem = @import("store.zig");
+const heads = @import("heads.zig");
 const Value = cbor.Value;
 const Store = storem.Store;
 
@@ -97,4 +98,14 @@ pub fn handlerOf(a: std.mem.Allocator, h: []const u8, app: []const u8, programs:
     if (func.len == 0 or role.len == 0) return .{ .bad = try std.fmt.allocPrint(a, "on: fn \"{s}\": want \"<role>.<fn>\", or \"<fn>\" for an app with one program", .{h}) };
     if (Value.cidOf(ps.get(role)) == null) return .{ .bad = try std.fmt.allocPrint(a, "on: \"{s}\" is not a program of app {s} (its record at {s}/app)", .{ role, app, app }) };
     return .{ .ok = .{ .role = role, .func = func } };
+}
+
+/// The app record's `programs` map (`<app>/app`), or null when the app has no record.
+pub fn programsOf(a: std.mem.Allocator, s: Store, app: []const u8) !?Value {
+    const head = try std.fmt.allocPrint(a, "{s}/app", .{app});
+    if (!heads.isHeadName(head)) return null;
+    const root = (try heads.headTree(a, s, head)) orelse return null;
+    const ar = s.getOpt(a, root) orelse return null;
+    if (!std.mem.eql(u8, Value.str(ar.get("kind")) orelse "", "app")) return null;
+    return ar.get("programs");
 }

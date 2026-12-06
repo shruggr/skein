@@ -1,9 +1,8 @@
-// The kernel compiled to wasm (issue #35): the root of `zig build web` (→
-// zig-out/web/skein-kernel.wasm). The same kernel as `skein-kernel host` — log, scheduler, index,
-// programs — with the engine and the store behind the JS shim (engine_v8.zig, web_store.zig): what
-// the Node host runs on a worker thread per instance (src/host/wasm-kernel.ts, wasm-worker.ts).
-// The ops `host.zig` takes as frames are exported here as functions; what the kernel asks and
-// tells the host it asks and tells the shim (`skein_peer`).
+// The kernel compiled to wasm (issue #35): the root of `zig build wasm` (→
+// zig-out/wasm/skein-kernel.wasm): the kernel the Go host embeds (gohost/kernelwasm) — log,
+// scheduler, index, programs — with the engine and the store the host's imports (engine_host.zig,
+// wasm_store.zig). Its ops are exported here as functions; what the kernel asks and tells the host
+// goes through `skein_peer`.
 //
 // Exports (pointers are into this module's memory; a result is left in the result buffer:
 // skein_result() / its length the call's return value; a failure returns -(length + 1) with its
@@ -12,11 +11,11 @@
 //   skein_alloc(n) → ptr · skein_free(ptr, n)       buffers for arguments
 //   skein_result() → ptr                            the last call's result bytes
 //   skein_args() → ptr                              16 × i64: a host call's arguments / result
-//   skein_open(store) → 0 | < 0                     a WRITER over the shim's store `store`, at its `log`
+//   skein_open(store) → 0 | < 0                     a WRITER over the host's store `store`, at its `log`
 //                                                   pointer (WP-K1: genesis and cursor read, started; no
 //                                                   resume — skein_start does that); a store in an older
 //                                                   format is refused, not read
-//   skein_open_view(store) → 0 | < 0                a VIEW: read only, over the shim's store `store` (a view
+//   skein_open_view(store) → 0 | < 0                a VIEW: read only, over the host's store `store` (a view
 //                                                   the host made: its reads at one snapshot); reads and
 //                                                   CHECK; an op that writes is refused "a view writes nothing"
 //   skein_close() → 0                               drop what is open (an instance or a view) without
@@ -38,9 +37,9 @@
 //                                                   identity, handle, domain, network?, time} → {entry,
 //                                                   genesis, tree, apps} | {need: [<entry>]};
 //                                                   nothing open before or after (session.zig boot)
-//   skein_host_call(instance, index, nargs, memlen) → 0 | 1   a program's import (engine_v8.zig)
+//   skein_host_call(instance, index, nargs, memlen) → 0 | 1   a program's import (engine_host.zig)
 //
-// Imports: `skein_engine` (engine_v8.zig), `skein_store` (web_store.zig; the chain slice: `source(name)`
+// Imports: `skein_engine` (engine_host.zig), `skein_store` (wasm_store.zig; the chain slice: `source(name)`
 // → a read-only store id over another instance or `chain`), and `skein_peer`:
 // request(op, v) → the answer (blocking: `wallet`, the signer; `chain`, the host's chain service —
 // v dag-cbor {op: "validate", beef: bytes} → {pass: {txid: bytes(32)}} | {reject: {status, code,
@@ -53,9 +52,9 @@ const logm = @import("log.zig");
 const runner = @import("runner.zig");
 const scheduler = @import("scheduler.zig");
 const storem = @import("store.zig");
-const engine_v8 = @import("engine_v8.zig");
+const engine_host = @import("engine_host.zig");
 const dispatchm = @import("dispatch.zig");
-const WebStore = @import("web_store.zig").WebStore;
+const WasmStore = @import("wasm_store.zig").WasmStore;
 const indexm = @import("index.zig");
 const session = @import("session.zig");
 const boot_rules = @import("boot_rules.zig");
@@ -130,17 +129,17 @@ export fn skein_result() [*]const u8 {
 }
 
 export fn skein_args() [*]i64 {
-    return &engine_v8.args;
+    return &engine_host.args;
 }
 
 export fn skein_host_call(inst: i32, index: u32, nargs: u32, mem_len: u32) i32 {
-    return engine_v8.hostCall(inst, index, nargs, mem_len);
+    return engine_host.hostCall(inst, index, nargs, mem_len);
 }
 
 // ------------------------------------------------------------------ the instance
 
 var the_runner: ?*runner.Runner = null;
-var ws: ?*WebStore = null;
+var ws: ?*WasmStore = null;
 /// What is open (WP-K1): a writer or a view over `ws`; its runtime is `sess.rt`.
 var sess: ?*session.Session = null;
 /// The last peer request's error text (owned when not empty).
@@ -161,7 +160,7 @@ fn fail(msg: []const u8) i32 {
 /// in an older format is refused and dropped unwritten.
 export fn skein_open(store: u32) i32 {
     if (sess != null) return fail("already open");
-    const s = WebStore.open(gpa, store, false) catch |err| return fail(@errorName(err));
+    const s = WasmStore.open(gpa, store, false) catch |err| return fail(@errorName(err));
     return begin(s, .writer, .{
         .ctx = @ptrCast(s),
         .wallet = pWallet,
@@ -173,18 +172,18 @@ export fn skein_open(store: u32) i32 {
     });
 }
 
-/// A view: read only, over the shim's store `store` (the host's view of the instance's set: its reads
+/// A view: read only, over the host's store `store` (the host's view of the instance's set: its reads
 /// at one snapshot). Its peers: the wallet (the brc104 and signed checks), the chain service (its
 /// `chain.beef` check) and say; nothing is emitted from a view.
 export fn skein_open_view(store: u32) i32 {
     if (sess != null) return fail("already open");
-    const s = WebStore.open(gpa, store, true) catch |err| return fail(@errorName(err));
+    const s = WasmStore.open(gpa, store, true) catch |err| return fail(@errorName(err));
     return begin(s, .view, .{ .ctx = @ptrCast(s), .wallet = pWallet, .say = pSay, .chain = pChain });
 }
 
 /// The session over `s`, or the refusal: on any failure `s` is dropped (never committed: a refused
 /// older-format store stays as it was) and nothing is open.
-fn begin(s: *WebStore, kind: session.Kind, peers: scheduler.Peers) i32 {
+fn begin(s: *WasmStore, kind: session.Kind, peers: scheduler.Peers) i32 {
     const r = getRunner() catch |err| {
         s.drop();
         return fail(@errorName(err));
@@ -260,7 +259,7 @@ fn pOnAnswer(_: *anyopaque, thread: []const u8, entry: []const u8) void {
     notifyValue("answered", scheduler.answeredValue(r, arena.allocator(), thread, entry) catch return);
 }
 
-/// An event for the host to carry out: host.zig's `emit` notice, the same shape.
+/// An event for the host to carry out: the `emit` notice.
 fn pEmit(_: *anyopaque, o: scheduler.Outgoing) void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -474,7 +473,7 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         try r.loadGenesis();
         if (r.genesis == null) return reply(a, null, "call: no genesis", null);
         const prog = Value.cidOf(v.get("program")) orelse return reply(a, null, "call: `program` is a program record's CID", null);
-        const now = Value.intOf(v.get("now")) orelse return reply(a, null, "call: the browser build wants `now` (ms)", null);
+        const now = Value.intOf(v.get("now")) orelse return reply(a, null, "call: `now` (ms) is required", null);
         const res = try r.call(a, prog, Value.str(v.get("fn")) orelse return error.BadRequest, Value.bytesOf(v.get("arg")) orelse "", Value.bytesOf(v.get("caller")), @intCast(now));
         var m = cbor.MapBuilder.init(a);
         try m.put("ok", .{ .bool = res.ok });
@@ -502,13 +501,13 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
 
 // ------------------------------------------------------------------ boot (WP-K6b)
 
-/// The files' source for skein_boot: the shim's store `id`, read by CID (no index over it, nothing
+/// The files' source for skein_boot: the host's store `id`, read by CID (no index over it, nothing
 /// written to it).
 const BootSource = struct {
     id: u32,
     fn get(ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) std.mem.Allocator.Error!?[]const u8 {
         const r: *BootSource = @ptrCast(@alignCast(ctx));
-        return WebStore.readBlock(r.id, a, cid);
+        return WasmStore.readBlock(r.id, a, cid);
     }
 };
 
@@ -524,7 +523,7 @@ export fn skein_boot(src: u32, dst: u32, args: [*]const u8, args_len: usize) i32
     const a = arena.allocator();
     const v = cbor.decode(a, args[0..args_len]) catch return fail("args malformed: not dag-cbor");
     const r = getRunner() catch |err| return bootFailed(a, err);
-    const d = WebStore.open(gpa, dst, false) catch |err| return bootFailed(a, err);
+    const d = WasmStore.open(gpa, dst, false) catch |err| return bootFailed(a, err);
     defer d.drop();
     var bs = BootSource{ .id = src };
     const out = session.boot(gpa, a, d.ix, r, .{

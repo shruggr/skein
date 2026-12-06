@@ -1,9 +1,9 @@
-// The native engine backend (engine.zig is the interface): wasmtime's C API.
+// The tests' engine backend (engine.zig is the interface): wasmtime's C API.
 // Compile a module, run its `_start` with every function import answered by
 // one host callback (by import index), and report how it ended. Fuel is
 // skein's own rule on every engine: each module is rewritten by wasm_fuel.zig
-// to count its own fuel in an exported global, here on wasmtime as under V8
-// in the browser build (engine_v8.zig); wasmtime's own counting is off.
+// to count its own fuel in an exported global, here on wasmtime as under the
+// host's engine (engine_host.zig); wasmtime's own counting is off.
 const std = @import("std");
 const envm = @import("env.zig");
 pub const c = @cImport(@cInclude("wasmtime.h"));

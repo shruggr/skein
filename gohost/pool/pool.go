@@ -46,7 +46,7 @@ var (
 )
 
 // Notice: what a kernel raised during a frame for the host to carry out: "emit" or "answered", the
-// dag-cbor value as the kernel sent it (web.zig pEmit, pOnAnswer). And one the pool adds itself:
+// dag-cbor value as the kernel sent it (wasm.zig pEmit, pOnAnswer). And one the pool adds itself:
 // "failed" (V nil), after the notices of a WRITER frame that answered K2's `failed` or whose kernel
 // died — emits of saves that did commit may have been discarded by the kernel, never handed over.
 type Notice struct {

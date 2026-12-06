@@ -1,9 +1,8 @@
-// The browser engine backend (engine.zig is the interface; issue #35): V8,
-// through the JS shim (kernel-zig/web/kernel.js). The kernel is itself a wasm
-// instance here, so it cannot run a program: it hands the shim the program's
-// bytes, rewritten to count its own fuel (wasm_fuel.zig), and the shim
-// compiles, instantiates and runs it with an import object whose every
-// function calls back into the kernel (`skein_host_call`, web.zig) — the same
+// The host's engine backend (engine.zig is the interface): the `skein_engine`
+// imports (the Go host: gohost/engine). The kernel is itself a wasm instance
+// here, so it cannot run a program: it hands the host the program's bytes,
+// rewritten to count its own fuel (wasm_fuel.zig), and the host compiles, instantiates and runs it with an import object whose every
+// function calls back into the kernel (`skein_host_call`, wasm.zig) — the same
 // host callback, by import index, as wasmtime's.
 //
 // Memory: a program's linear memory is not the kernel's. During a host call
@@ -23,7 +22,7 @@
 // are written back.
 //
 // Fuel: the instrumented module keeps wasmtime's counter in its exported
-// global; the shim reads and writes it (fuel_get/fuel_set), so the Meter here
+// global; the host reads and writes it (fuel_get/fuel_set), so the Meter here
 // is the wasmtime one over that counter, and the fuel is the same number.
 const std = @import("std");
 const iface = @import("engine.zig");
@@ -35,7 +34,7 @@ const Trap = iface.Trap;
 const Outcome = iface.Outcome;
 const UNMETERED = iface.UNMETERED;
 
-// The shim's engine (kernel-zig/web/kernel.js, `skein_engine`).
+// The host's engine (`skein_engine`).
 const shim = struct {
     /// Compile instrumented bytes; `desc` is one record per function import
     /// (result kind u8: 0 none, 1 i32, 2 i64; the index of its first
@@ -46,7 +45,7 @@ const shim = struct {
     extern "skein_engine" fn instantiate(module: i32) i32;
     /// Run it: the start function first when `has_start`, then the entry
     /// export. 0 returned; 1 the kernel aborted it; 3 out of fuel; 16 + t
-    /// trapped, t the trap's index in engine.zig `Trap` (the shim maps its
+    /// trapped, t the trap's index in engine.zig `Trap` (the host maps its
     /// engine's trap to it; the kernel writes the text, `Trap.text`); < 0
     /// another failure (take_error).
     extern "skein_engine" fn run(instance: i32, has_start: i32, entry: [*]const u8, entry_len: usize) i32;
@@ -81,12 +80,12 @@ pub const Module = struct {
     entry: ?[]const u8 = null,
     has_start: bool,
 
-    /// Instrument (fuel), then compile in the shim. On failure `err_msg` gets the reason.
+    /// Instrument (fuel), then compile in the host. On failure `err_msg` gets the reason.
     pub fn compile(eng: *Engine, alloc: std.mem.Allocator, bytes: []const u8, err_msg: *[]const u8) !*Module {
         _ = eng;
         const ins = wasm_fuel.instrument(alloc, bytes) catch |err| {
             err_msg.* = switch (err) {
-                error.Unsupported => "a wasm feature the browser build does not meter (exceptions, GC, typed function references, memory64, components)",
+                error.Unsupported => "a wasm feature the kernel does not meter (exceptions, GC, typed function references, memory64, components)",
                 error.Malformed => "malformed module",
                 error.OutOfMemory => "out of memory",
             };
@@ -313,14 +312,14 @@ pub fn touch(mem: []u8, start: usize, n: usize) void {
     while (s) |x| : (s = x.prev) {
         if (x.mirror.ptr == mem.ptr and x.mirror.len == mem.len) return x.fetch(start, n);
     }
-    @panic("engine_v8.touch: memory that is no live host call's mirror");
+    @panic("engine_host.touch: memory that is no live host call's mirror");
 }
 
-/// The arguments of the host call in progress, and its result (web.zig exports the address).
+/// The arguments of the host call in progress, and its result (wasm.zig exports the address).
 pub var args: [16]i64 = undefined;
 
-/// A program's import `index` was called (the shim's import function). 0: the
-/// result is in args[0]; 1: abort (the shim throws to unwind the program).
+/// A program's import `index` was called (the host's import function). 0: the
+/// result is in args[0]; 1: abort (the host unwinds the program).
 pub fn hostCall(inst: i32, index: u32, nargs: u32, mem_len: u32) i32 {
     var s = active;
     while (s) |x| : (s = x.prev) {

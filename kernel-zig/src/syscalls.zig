@@ -1,4 +1,4 @@
-// Time and randomness inside the machine (src/runtime/syscalls.ts): both
+// Time and randomness inside the machine: both
 // derive from the log entry a thread is being driven by, so replay reproduces
 // them. A thread's clock reads the entry's stamp plus the fuel the step has
 // burnt so far, 1 fuel unit = 1 ns (issue #38), and never the same value twice;
@@ -13,7 +13,7 @@ pub const Stamp = struct {
     pub fn ns(s: Stamp) i128 {
         return @as(i128, s.sec) * 1_000_000_000 + s.nsec;
     }
-    /// The `at` (ms) of records written while processing this entry (log.ts stampMs).
+    /// The `at` (ms) of records written while processing this entry.
     pub fn ms(s: Stamp) i64 {
         return s.sec * 1000 + @divFloor(s.nsec, 1_000_000);
     }
@@ -95,7 +95,7 @@ pub const Entropy = struct {
     }
 };
 
-/// splitmix32 (shell.ts prng): a run outside a thread.
+/// splitmix32: a run outside a thread.
 pub const SplitMix = struct {
     s: u32,
     pub fn fill(p: *SplitMix, out: []u8) void {

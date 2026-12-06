@@ -8,7 +8,7 @@ import (
 	"github.com/shruggr/skein/gohost/engine"
 )
 
-// The kernel's programs (skein_engine, engine_v8.zig): `compile` hands over the fuel-instrumented
+// The kernel's programs (skein_engine, engine_host.zig): `compile` hands over the fuel-instrumented
 // bytes (compiled once per content per Engine); `instantiate` makes an instance; `run` runs its start
 // function and entry; `release` closes it — after every run, so no program instance outlives its run.
 // A program's every function import is a trampoline into the kernel's skein_host_call.

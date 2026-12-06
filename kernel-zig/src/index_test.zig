@@ -1,5 +1,4 @@
-// index.zig over an in-memory backend: the maps follow chains as sqlite.ts's
-// tables did, commits write only new nodes, and an import (the rebuild path)
+// index.zig over an in-memory backend: the maps follow chains, commits write only new nodes, and an import (the rebuild path)
 // comes to the same state record as the incremental path.
 const std = @import("std");
 const cbor = @import("cbor");
@@ -95,7 +94,13 @@ const Mem = struct {
         }
         try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = noSource, .chainTx = noTx };
+    fn noSource(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
+        return null;
+    }
+    fn noTx(_: *anyopaque, _: []const u8) anyerror!void {
+        return error.ReadOnly;
+    }
     fn backend(m: *Mem) index.Backend {
         return .{ .ctx = m, .vt = &vt };
     }
@@ -406,7 +411,7 @@ fn emitting(a: std.mem.Allocator, at: i64, input: []const u8, emitted: []const [
     return m.value();
 }
 
-test "index: the event index (0.5.0) — facts by name and place; prefix, after, limit, latest; intentions and other apps' names apart; committed and reopened, the same" {
+test "index: the event index (0.5.0) — facts by name and place; prefix, after, limit, latest; names not under their app apart; committed and reopened, the same" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -424,7 +429,7 @@ test "index: the event index (0.5.0) — facts by name and place; prefix, after,
     const x1 = try putV(s, a, try evRec(a, "amm/pool/x", "amm", 1));
     const y1 = try putV(s, a, try evRec(a, "amm/pool/y", "amm", 1));
     const o1 = try putV(s, a, try evRec(a, "amm/output/o", "amm", 1));
-    const sub = try putV(s, a, try evRec(a, "subscribe", "amm", 1)); // an intention: not indexed
+    const sub = try putV(s, a, try evRec(a, "subscribe", "amm", 1)); // not under its app: not indexed
     const stray = try putV(s, a, try evRec(a, "chain/tx/z", "amm", 1)); // not under its app: not indexed
     const bare = try putV(s, a, try evRec(a, "amm/pool/x", null, 9)); // no app: not indexed
     const x2 = try putV(s, a, try evRec(a, "amm/pool/x", "amm", 2));
@@ -510,12 +515,12 @@ test "events (0.8.0): a step's own facts, read before its update, are exactly wh
     const x5 = try putV(s, a, try evRec(a, "amm/pool/x", "amm", 50));
     // Committed: t1 step 1 at entry 3 (step number 1); t2 steps 1, 2 at entry 3, step 3 at entry 5 (step numbers 2, 3, 4).
     _ = try s.chainAppend(a, t1, try emitting(a, 10, e3, &.{ x0, y0 }));
-    const nf = try putV(s, a, try evRec(a, "subscribe", "amm", 0)); // an intention: not indexed
+    const nf = try putV(s, a, try evRec(a, "subscribe", "amm", 0)); // not under its app: not indexed
     _ = try s.chainAppend(a, t2, try emitting(a, 11, e3, &.{nf}));
     _ = try s.chainAppend(a, t2, try emitting(a, 12, e3, &.{nf}));
     _ = try s.chainAppend(a, t2, try emitting(a, 13, e5, &.{ z5, x5 }));
 
-    // The running step: t1's step 2 at entry 5, the instance's step 5 — emitted p1 (x), an intention (not a fact), p2 (y), p3 (x).
+    // The running step: t1's step 2 at entry 5, the instance's step 5 — emitted p1 (x), a name not under its app (not a fact), p2 (y), p3 (x).
     const p1 = try putV(s, a, try evRec(a, "amm/pool/x", "amm", 1));
     const sub = try putV(s, a, try evRec(a, "subscribe", "amm", 1));
     const p2 = try putV(s, a, try evRec(a, "amm/pool/y", "amm", 2));

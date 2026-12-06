@@ -160,8 +160,8 @@ pub const CHAIN = "chain";
 /// The kernel services that may be granted.
 pub const services_known = [_][]const u8{ SIGNER, CHAIN };
 
-/// Whether `s` names a caller or callee: an app's name — the manifest's name grammar
-/// (src/host/manifest.ts NAME): [a-z0-9][a-z0-9._-]*. (Roles keep `isName`, with no dot: a role is
+/// Whether `s` names a caller or callee: an app's name — the manifest's name grammar:
+/// [a-z0-9][a-z0-9._-]*. (Roles keep `isName`, with no dot: a role is
 /// `<app>.<role>`.) The record keys a party whole; nothing splits it.
 pub fn isParty(s: []const u8) bool {
     return isAppName(s);

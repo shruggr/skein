@@ -8,7 +8,7 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// Reply: a frame answer, {ok} | {error, rejected?, failed?} (web.zig reply, replyFailed).
+// Reply: a frame answer, {ok} | {error, rejected?, failed?} (wasm.zig reply, replyFailed).
 type Reply struct {
 	// OK: the `ok` value as the kernel encoded it (null included); nil when Error is set.
 	OK dagcbor.Raw

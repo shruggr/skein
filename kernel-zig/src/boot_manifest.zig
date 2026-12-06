@@ -1,8 +1,6 @@
 // The checks of an image's files and of an app's manifest (WP-K6a; wp/K6a-plan.md section 1, the
 // rules R12-R58 and R62; wp/K6a-build.md for the rules as built). Pure: values in, values or a
-// refusal out. The TypeScript these rules were taken from (the specification of behaviour, not of
-// bytes) is named on each rule: src/host/genesis.ts, boot.ts, manifest.ts, plan.ts,
-// src/runtime/dispatch.ts and programs.ts. Where the kernel already has a rule in Zig it is used
+// refusal out. Where the kernel already has a rule in Zig it is used
 // here, one copy: the row rule (dispatch.problem), names, roles, call names and kernel services
 // (grants.zig), whitespace (heads.isJsSpace), keys (secp).
 const std = @import("std");
@@ -39,7 +37,7 @@ fn hasJsSpace(s: []const u8) bool {
 
 // A row follows the kernel's own row rule (dispatch.problem) and nothing stricter: the fields that
 // rule does not know are the handler's own settings, kept and carried to it unchanged
-// (dispatch.zig; TS manifest.ts:24). (Ruling 2026-12-01, correcting Q8: the strict unknown-field
+// (dispatch.zig). (Ruling 2026-12-01, correcting Q8: the strict unknown-field
 // rule is for etc/apps.json and a manifest's top level only.)
 
 /// A row's key: (path, prefix) for request and read rows, the name for event rows (dispatch.zig
@@ -60,7 +58,7 @@ pub const Key = struct {
     pub fn same(x: Key, y: Key) bool {
         return x.event == y.event and x.prefix == y.prefix and eql(x.text, y.text);
     }
-    /// As TypeScript's rowKey wrote it: "path <path>[ prefix]" or "event <name>".
+    /// "path <path>[ prefix]" or "event <name>".
     pub fn show(k: Key, a: Allocator) ![]u8 {
         if (k.event) return std.fmt.allocPrint(a, "event {s}", .{k.text});
         return std.fmt.allocPrint(a, "path {s}{s}", .{ k.text, if (k.prefix) " prefix" else "" });
@@ -70,8 +68,7 @@ pub const Key = struct {
 pub const Rows = union(enum) { ok: []const Value, bad: []const u8 };
 
 /// A list of rows as the kernel takes them (etc/routes.json, etc/apps.json `routes`): a list; each
-/// row passes the kernel's row rule (dispatch.problem); a key twice is refused (TS
-/// genesis.ts:106-119). Its other fields are the handler's settings, kept.
+/// row passes the kernel's row rule (dispatch.problem); a key twice is refused. Its other fields are the handler's settings, kept.
 pub fn checkRows(a: Allocator, v: Value, what: []const u8) !Rows {
     if (v != .array) return .{ .bad = try std.fmt.allocPrint(a, "{s}: not a list", .{what}) };
     for (v.array, 0..) |r, i| {
@@ -88,7 +85,7 @@ pub const RoleKeys = struct { role: []const u8, keys: []const []const u8 };
 pub const Config = struct { defaults: []const cbor.Entry, grants: []const RoleKeys };
 pub const ConfigOut = union(enum) { ok: Config, bad: []const u8 };
 
-/// TS genesis.ts:80-90: the config fields gone, refused with why.
+/// The config fields gone, refused with why.
 const config_gone = [_][2][]const u8{
     .{ "feeds", "gone (SPEC 8): an instance declares no header source; the host's one header intake sends every instance the chain pointer event" },
     .{ "jobs", "gone: no schedules" },
@@ -96,12 +93,12 @@ const config_gone = [_][2][]const u8{
     .{ "names", "gone (SPEC 3): no names" },
     .{ "collect", "gone" },
     .{ "owner", "gone: root is a grant (`grants: {root: [<key>]}`) or the claim's" },
-    .{ "libp2p", "gone (SPEC 8): gossip is the host's; an app's subscribe and beacon events say what the instance serves" },
+    .{ "libp2p", "gone (SPEC 8): gossip is the host's" },
     .{ "scopes", "gone (SPEC 3): an app writes only under its own name" },
     .{ "roles", "gone (SPEC 3): roles live on the rows" },
 };
 
-/// etc/config.json checked (TS genesis.ts:93-103). `null`: the file is absent.
+/// etc/config.json checked. `null`: the file is absent.
 pub fn checkConfig(a: Allocator, config: ?Value) !ConfigOut {
     const c = config orelse return .{ .ok = .{ .defaults = &.{}, .grants = &.{} } }; // R13 (:94)
     if (c != .map) return .{ .bad = "etc/config.json: not a map" }; // R14 (:95)
@@ -144,7 +141,7 @@ pub const apps_fields = [_][]const u8{ "install", "routes" };
 
 const apps_want = "etc/apps.json: want {install: [<directory, relative to the image> | {url: <tarball>, hash: <its tree's git id, 40 hex>}], routes?: [<root's own route>]}";
 
-/// etc/apps.json checked (TS boot.ts:114-115, :184-191). `null`: absent (R23).
+/// etc/apps.json checked. `null`: absent (R23).
 pub fn checkImageApps(a: Allocator, apps: ?Value) !AppsOut {
     const v = apps orelse return .{ .ok = .{ .install = &.{}, .routes = &.{} } };
     if (v != .map) return .{ .bad = apps_want };
@@ -171,8 +168,8 @@ fn isImageApp(x: Value) bool {
     return true;
 }
 
-/// An install entry's path, lexically normalised (TS boot.ts:113 `appKey`: Node's posix.normalize,
-/// a trailing "/" dropped; J16): "." and empty segments dropped, "x/.." folded. "" → ".".
+/// An install entry's path, lexically normalised (as a POSIX normalize, a trailing "/" dropped;
+/// J16): "." and empty segments dropped, "x/.." folded. "" → ".".
 pub fn normalise(a: Allocator, p: []const u8) ![]const u8 {
     var segs = std.array_list.Managed([]const u8).init(a);
     const abs = p.len > 0 and p[0] == '/';
@@ -231,11 +228,11 @@ pub const Checked = struct {
 
 pub const ManifestOut = union(enum) { ok: Checked, bad: []const u8 };
 
-/// TS manifest.ts:76: names no app may take.
+/// Names no app may take.
 pub const reserved_names = [_][]const u8{ "kernel", "grants", "main", "root", "user", "anyone", "routes", "dispatch" };
-/// The top-level fields an app manifest may name (Q8 strict; TS manifest.ts:44-59).
+/// The top-level fields an app manifest may name (Q8 strict).
 pub const manifest_fields = [_][]const u8{ "kind", "name", "version", "programs", "roles", "routes", "config", "provides", "requires", "calls", "services", "description" };
-/// TS manifest.ts:78-87: the fields gone, refused with why.
+/// The fields gone, refused with why.
 const manifest_gone = [_][2][]const u8{
     .{ "handler", "the form before #77 is gone: name routes" },
     .{ "boxes", "the form before #77 is gone: name routes" },
@@ -246,7 +243,7 @@ const manifest_gone = [_][2][]const u8{
     .{ "start", "gone (skein next): nothing is sent into an app's box at install" },
     .{ "stop", "gone (skein next): nothing is sent into an app's box at uninstall" },
 };
-/// TS manifest.ts:154-163: the fields a manifest row may not have.
+/// The fields a manifest row may not have.
 const row_gone = [_][2][]const u8{
     .{ "transport", "gone (skein next): a row has a kind (request, read, event), not a transport" },
     .{ "address", "gone (skein next): name `path` (request, read) or `name` (event)" },
@@ -257,10 +254,10 @@ const row_gone = [_][2][]const u8{
     .{ "sender", "gone: a row names its `role`" },
     .{ "app", "the app is its handler's" },
 };
-/// TS manifest.ts:93: a shape's type names.
+/// A shape's type names.
 const shape_types = [_][]const u8{ "string", "int", "ms", "bytes", "cid", "bool", "map", "any" };
 
-/// TS manifest.ts:91 SEMVER: ^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$
+/// SEMVER: ^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$
 pub fn isSemver(s: []const u8) bool {
     var i: usize = 0;
     for (0..3) |n| {
@@ -290,7 +287,7 @@ pub fn isSemver(s: []const u8) bool {
     return i == s.len;
 }
 
-/// TS manifest.ts:92 INTERFACE: ^[a-z0-9][a-z0-9._-]*/\d+$
+/// INTERFACE: ^[a-z0-9][a-z0-9._-]*/\d+$
 pub fn isInterface(s: []const u8) bool {
     const slash = std.mem.indexOfScalar(u8, s, '/') orelse return false;
     if (!grants.isParty(s[0..slash])) return false;
@@ -300,14 +297,14 @@ pub fn isInterface(s: []const u8) bool {
     return true;
 }
 
-/// A provides function name: ^[A-Za-z][A-Za-z0-9_]*$ (TS manifest.ts:258).
+/// A provides function name: ^[A-Za-z][A-Za-z0-9_]*$.
 fn isFunctionName(s: []const u8) bool {
     if (s.len == 0 or !std.ascii.isAlphabetic(s[0])) return false;
     for (s) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
     return true;
 }
 
-/// A program file `bin/<x>.wasm` | `bin/<x>.cid`, x of [A-Za-z0-9._-]+ (TS manifest.ts:221).
+/// A program file `bin/<x>.wasm` | `bin/<x>.cid`, x of [A-Za-z0-9._-]+.
 fn programFile(p: []const u8) ?struct { kind: ProgramKind, name: []const u8 } {
     if (!std.mem.startsWith(u8, p, "bin/")) return null;
     const rest = p["bin/".len..];
@@ -322,7 +319,7 @@ fn programFile(p: []const u8) ?struct { kind: ProgramKind, name: []const u8 } {
     return .{ .kind = kind, .name = name };
 }
 
-/// Why `shape` is not a shape (TS manifest.ts:103-111), or null.
+/// Why `shape` is not a shape, or null.
 pub fn shapeProblem(a: Allocator, shape: Value, at: []const u8) !?[]u8 {
     switch (shape) {
         .string => |s| return if (inList(&shape_types, s)) null else try std.fmt.allocPrint(a, "{s}: unknown type {s} (string, int, ms, bytes, cid, bool, map, any, [shape], {{key: shape}})", .{ at, try q(a, s) }),
@@ -338,7 +335,7 @@ pub fn shapeProblem(a: Allocator, shape: Value, at: []const u8) !?[]u8 {
     }
 }
 
-/// An event row's name under the app (TS manifest.ts:123-130, :183-185): `<app>` or `<app>/<rest>`,
+/// An event row's name under the app: `<app>` or `<app>/<rest>`,
 /// the rest's segments non-empty and not "." or ".." (J9: "<app>/" refused), no whitespace or
 /// control character.
 pub fn eventNameProblem(a: Allocator, app: []const u8, n: []const u8) !?[]u8 {
@@ -354,10 +351,9 @@ pub fn eventNameProblem(a: Allocator, app: []const u8, n: []const u8) !?[]u8 {
     return null;
 }
 
-/// A request or read row's path under the app (TS manifest.ts:113-121, :186-188): `/<app>` or under
+/// A request or read row's path under the app: `/<app>` or under
 /// `/<app>/`; after `/<app>` no backslash, NUL, `?`, `#`, whitespace, no %2e %2f %5c %00 (any
-/// case), no "." or ".." segment, no "//" (its plain form). (J10: TS's scheme test, unreachable
-/// here, is not carried.)
+/// case), no "." or ".." segment, no "//" (its plain form).
 pub fn appPathProblem(a: Allocator, app: []const u8, path: []const u8) !?[]u8 {
     const under = std.mem.startsWith(u8, path, "/") and std.mem.startsWith(u8, path[1..], app) and
         (path.len == app.len + 1 or path[app.len + 1] == '/');
@@ -381,7 +377,7 @@ pub fn appPathProblem(a: Allocator, app: []const u8, path: []const u8) !?[]u8 {
 }
 
 /// Whether `ref` ("<app>.<fn>" | "<app>.<role>.<fn>") names a program of this app when it is this
-/// app's (TS manifest.ts:170-176).
+/// app's.
 fn ownRefProblem(a: Allocator, app: []const u8, ref: []const u8, roles: []const Program) !?[]u8 {
     var parts = std.mem.splitScalar(u8, ref, '.');
     const first = parts.next().?;
@@ -404,7 +400,7 @@ pub fn refsOf(a: Allocator, r: Value) ![]const []const u8 {
     return out.items;
 }
 
-/// Why a manifest row is not one (TS manifest.ts:179-199), or null.
+/// Why a manifest row is not one, or null.
 fn routeProblem(a: Allocator, app: []const u8, r: Value, programs: []const Program, declared: []const []const u8) !?[]u8 {
     if (r != .map) return try a.dupe(u8, "not a map");
     for (row_gone) |g| if (r.get(g[0]) != null) return try std.fmt.allocPrint(a, "{s}: {s}", .{ g[0], g[1] });
@@ -420,7 +416,7 @@ fn routeProblem(a: Allocator, app: []const u8, r: Value, programs: []const Progr
         if (Value.str(r.get("role"))) |role| if (role.len > app.len and std.mem.startsWith(u8, role, app) and role[app.len] == '.' and !inList(declared, role[app.len + 1 ..]))
             return try std.fmt.allocPrint(a, "role {s}: not one of this app's declared roles ({s})", .{ role, if (declared.len == 0) "none" else try std.mem.join(a, ", ", declared) });
     }
-    // The handler, when the row names one, is this app's (TS :191). A row naming none is refused by
+    // The handler, when the row names one, is this app's. A row naming none is refused by
     // the kernel's row rule, checked next.
     if (r.get("handler")) |hv| {
         const h = Value.str(hv) orelse "";
@@ -433,8 +429,7 @@ fn routeProblem(a: Allocator, app: []const u8, r: Value, programs: []const Progr
     return null;
 }
 
-/// Check an app's manifest (TS manifest.ts:202-287). `files`: the app's file paths (TS: whether the
-/// tree has a file at a path).
+/// Check an app's manifest. `files`: the app's file paths.
 pub fn checkManifest(a: Allocator, v: Value, files: []const []const u8) !ManifestOut {
     var bad = std.array_list.Managed([]const u8).init(a);
     if (v != .map) return .{ .bad = "etc/app.json: not a JSON object" }; // R36
@@ -457,7 +452,7 @@ pub fn checkManifest(a: Allocator, v: Value, files: []const []const u8) !Manifes
         if (!gone and !inList(&manifest_fields, e.key)) try bad.append(try std.fmt.allocPrint(a, "{s}: not a field of an app manifest ({s})", .{ e.key, try std.mem.join(a, ", ", &manifest_fields) }));
     }
 
-    // programs (R42; TS :217-226)
+    // programs (R42)
     var programs = std.array_list.Managed(Program).init(a);
     const pv = v.get("programs");
     if (pv == null or pv.? != .map) {
@@ -476,7 +471,7 @@ pub fn checkManifest(a: Allocator, v: Value, files: []const []const u8) !Manifes
         try programs.append(.{ .role = e.key, .kind = f.kind, .path = p, .name = f.name });
     }
 
-    // roles (R43; TS :228-235)
+    // roles (R43)
     var declared = std.array_list.Managed([]const u8).init(a);
     if (v.get("roles")) |rv| {
         if (rv != .map) {
@@ -490,7 +485,7 @@ pub fn checkManifest(a: Allocator, v: Value, files: []const []const u8) !Manifes
         }
     }
 
-    // routes (R44-R51; TS :237-248)
+    // routes (R44-R51)
     var routes = std.array_list.Managed(Value).init(a);
     if (v.get("routes")) |rv| {
         if (rv != .array) {
@@ -512,7 +507,7 @@ pub fn checkManifest(a: Allocator, v: Value, files: []const []const u8) !Manifes
         }
     }
 
-    // provides, requires (R53, R54; TS :251-269)
+    // provides, requires (R53, R54)
     var provides = std.array_list.Managed(Value).init(a);
     if (v.get("provides")) |pl| {
         if (pl != .array) {
@@ -555,7 +550,7 @@ pub fn checkManifest(a: Allocator, v: Value, files: []const []const u8) !Manifes
         }
     }
 
-    // calls, services (R55, R56; TS :272-280)
+    // calls, services (R55, R56)
     const calls = v.get("calls");
     if (calls) |c| {
         if (c != .map) {
@@ -606,7 +601,7 @@ pub fn checkManifest(a: Allocator, v: Value, files: []const []const u8) !Manifes
 pub const Meta = struct { inputs: Value, services: Value, description: Value };
 pub const MetaOut = union(enum) { ok: Meta, bad: []const u8 };
 
-/// TS programs.ts:27: a handler program's inputs when bin/<name>.json gives none.
+/// A handler program's inputs when bin/<name>.json gives none.
 fn handlerInputs(a: Allocator) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("message", cbor.string("cid"));
@@ -616,8 +611,8 @@ fn handlerInputs(a: Allocator) !Value {
     return m.value();
 }
 
-/// A program's {inputs, services, description} from bin/<name>.json (`meta`, null when absent;
-/// TS programs.ts:34-38, plan.ts:197-198). J8: null is absent; a meta that is not a map, a
+/// A program's {inputs, services, description} from bin/<name>.json (`meta`, null when absent).
+/// J8: null is absent; a meta that is not a map, a
 /// `services` that is not a list of text, a `description` that is not text are refused (the
 /// kernel's program rule, programs.zig isProgram).
 pub fn programMeta(a: Allocator, meta: ?Value, name: []const u8, path: []const u8) !MetaOut {

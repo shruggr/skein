@@ -1,8 +1,7 @@
-// The store interface the kernel sees (src/runtime/store.ts): blocks, chains,
-// the input log, the live worklist. One implementation (index.zig): the index
-// as IPLD maps in the store and one state record (issue #30), over any
-// key→bytes backend with one named pointer — SQLite today
-// (sqlite_store.zig); a browser build brings its own backend. Everything
+// The store interface the kernel sees: blocks, chains, the input log, the
+// live worklist. One implementation (index.zig): the index as ordered keys
+// beside the log, over a key→bytes backend with named pointers — the host's
+// store (wasm_store.zig) in the wasm kernel, in memory in the tests. Everything
 // returned is allocated from the caller's allocator.
 const std = @import("std");
 const cbor = @import("cbor");
@@ -141,12 +140,10 @@ pub const VTable = struct {
     rollback: *const fn (ctx: *anyopaque) void,
     /// The edges into `to` (a binary CID), with `rel` only if given, in key order (from, seq, ord).
     edges: *const fn (ctx: *anyopaque, a: std.mem.Allocator, to: []const u8, rel: ?[]const u8) anyerror![]Edge,
-    /// #130: the bytes the store holds, as its backend measures them (0: it cannot say).
-    size: *const fn (ctx: *anyopaque) anyerror!u64,
     /// 0.5.0: the event index read (index.zig `events`), newest last.
     events: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror![]EventRow,
     /// The chain slice: the event index read of another source (`q.source`), in key order (name, then
-    /// version); null: no such source. error.NoSources: this backend serves none (I-14).
+    /// version); null: no such source.
     sourceEvents: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror!?[]SourceRow,
     /// The chain slice: names, on the write, the transaction it commits to the chain — `beef` the CID
     /// of the BEEF's bytes as one raw block put in the same write. The write's commit then lands with
@@ -262,9 +259,6 @@ pub const Store = struct {
     }
     pub fn edges(s: Store, a: std.mem.Allocator, to: []const u8, rel: ?[]const u8) ![]Edge {
         return s.vt.edges(s.ctx, a, to, rel);
-    }
-    pub fn size(s: Store) !u64 {
-        return s.vt.size(s.ctx);
     }
     pub fn events(s: Store, a: std.mem.Allocator, q: EventsQuery) ![]EventRow {
         return s.vt.events(s.ctx, a, q);

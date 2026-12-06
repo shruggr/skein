@@ -44,7 +44,7 @@ pub fn lessHeader(_: void, x: Header, y: Header) bool {
 }
 
 /// Whether a request signs this header (BRC-104, SimplifiedFetchTransport): x-bsv-* but x-bsv-auth*
-/// (the prefix without its dash, as @bsv/sdk and the Node host have it), content-type and
+/// (the prefix without its dash, as @bsv/sdk has it), content-type and
 /// authorization; the name compared lower-cased. The one list: the signature's payload
 /// (signedRequestHeaders) and the headers a request record keeps (log.zig keptRequest, WP-K10).
 pub fn isSignedHeader(name: []const u8) bool {

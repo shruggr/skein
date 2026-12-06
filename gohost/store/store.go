@@ -3,7 +3,7 @@
 // per instance, its handle) lists the blocks it holds, has named pointers — an instance's `log` (the
 // log's tip) and the signer's recorded answers (`signer/…`) — and ordered index keys. The kernel does
 // the storage work itself (its log entries are blocks; its index is the set's keys) over the
-// fourteen skein_store imports (kernel-zig/src/web_store.zig); a Store is one store id those
+// fourteen skein_store imports (kernel-zig/src/wasm_store.zig); a Store is one store id those
 // imports reach.
 //
 // A store id (a Writer or a View of a set) reads the set's own blocks, pointers and keys only; a
