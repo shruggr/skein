@@ -10,6 +10,8 @@
 //	m ‖ set ‖ 0x00 ‖ cid     → empty: the set holds the block
 //	p ‖ set ‖ 0x00 ‖ name    → the pointer's CID
 //	x ‖ set ‖ 0x00 ‖ key     → the set's index key's value (plan-facts-index R-d)
+//	c ‖ m ‖ cid              → empty: the chain area holds the block (plan-chain-slice-go.md A2)
+//	c ‖ x ‖ key              → the chain area's key's value
 //	any other first byte     → a host record (store.CheckRecordKey), e.g. i ‖ handle
 //
 // What is synced, and what Pebble guarantees (v2.1.7):
@@ -35,6 +37,14 @@
 // changes a key holds through its Sync), so a view never sees a write of its set whose Sync has not
 // returned (plan-facts-index R-b: the snapshot replaces the per-set durable pointer map).
 //
+// The chain area (plan-chain-slice-go.md A3-A6) is guarded the same way with its own locks, taken
+// in this order after the committing set's lock (if any): the area's RWMutex SHARED, held through
+// the Sync; then one lock per chain key the part names (conditions and puts), in key order. Two
+// writes naming one chain key meet at its lock, so the second compares against the first's value;
+// writes naming different keys do not wait on each other. A chain view takes the area's RWMutex
+// EXCLUSIVE only while it makes its Pebble snapshot, so no chain view holds a chain write whose Sync
+// has not returned. A batch carrying a chain part always takes the locked, synced path.
+//
 // Open: Pebble reads the MANIFEST and replays only the WALs not yet flushed (at most
 // MemTableStopWritesThreshold memtables of MemTableSize: about 8 MB here); no compaction is waited
 // for. Open then flushes the memtable (db.Flush: synced sstables, synced MANIFEST), so every value
@@ -46,6 +56,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -85,6 +96,15 @@ type Engine struct {
 
 	mu   sync.Mutex
 	sets map[string]*setState
+
+	chain     sync.RWMutex        // the chain area: shared by its writes through Sync, exclusive for a snapshot
+	chainKeys map[string]*keyLock // per chain key, while held or waited for (under mu)
+}
+
+// keyLock: one chain key's lock and how many hold or wait for it.
+type keyLock struct {
+	sync.Mutex
+	n int
 }
 
 // setState: one set's lock, held through a keyed or pointer-moving batch's compare and Sync commit,
@@ -121,7 +141,7 @@ func Open(dir string, o Options) (*Engine, error) {
 		db.Close()
 		return nil, fmt.Errorf("pebble %s: flush at open: %w", dir, err)
 	}
-	return &Engine{db: db, node: o.Node, sets: map[string]*setState{}}, nil
+	return &Engine{db: db, node: o.Node, sets: map[string]*setState{}, chainKeys: map[string]*keyLock{}}, nil
 }
 
 func (e *Engine) Close() error { return e.db.Close() }
@@ -145,6 +165,10 @@ func memberKey(set string, cid []byte) []byte { return key('m', []byte(set), sep
 func blockKey(cid []byte) []byte              { return key('b', cid) }
 func pointerKey(set, name string) []byte      { return key('p', []byte(set), sep, []byte(name)) }
 func indexKey(set string, k []byte) []byte    { return key('x', []byte(set), sep, k) }
+func chainMemberKey(cid []byte) []byte        { return key('c', []byte{'m'}, cid) }
+func chainKey(k []byte) []byte                { return key('c', []byte{'x'}, k) }
+
+var chainKeyPrefix = []byte{'c', 'x'}
 
 // succ: the least key after every key with prefix p.
 func succ(p []byte) []byte {
@@ -217,7 +241,11 @@ type iterReader interface {
 
 // keys: set's index keys in [lo, hi) (hi nil: to the set's end), at most limit (0: all).
 func keys(r iterReader, set string, lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
-	p := key('x', []byte(set), sep)
+	return keysUnder(r, key('x', []byte(set), sep), lo, hi, limit, reverse)
+}
+
+// keysUnder: the keys under prefix p in [p‖lo, p‖hi), p stripped.
+func keysUnder(r iterReader, p, lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
 	lower := append(append([]byte(nil), p...), lo...)
 	upper := succ(p)
 	if hi != nil {
@@ -407,8 +435,9 @@ type writer struct {
 	tx    *pebble.Batch
 	moves map[string]*move
 	order []string
-	bad   bool // a second SetPointer of a name did not expect the batch's own value
-	keyed bool // the batch changes index keys
+	bad   bool            // a second SetPointer of a name did not expect the batch's own value
+	keyed bool            // the batch changes index keys
+	chain store.ChainPart // the chain part (store.Chainer), checked and written at Commit
 }
 
 func (w *writer) g() getter {
@@ -496,7 +525,18 @@ func (w *writer) Rollback() error {
 	if w.tx != nil {
 		w.tx.Close()
 	}
-	w.tx, w.moves, w.order, w.bad, w.keyed = nil, nil, nil, false, false
+	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain = nil, nil, nil, false, false, store.ChainPart{}
+	return nil
+}
+
+// Chain: store.Chainer.
+func (w *writer) Chain(p store.ChainPart) error {
+	if w.tx == nil {
+		return store.ErrNoBatch
+	}
+	w.chain.Conds = append(w.chain.Conds, cloneConds(p.Conds)...)
+	w.chain.Puts = append(w.chain.Puts, cloneKVs(p.Puts)...)
+	w.chain.Blocks = append(w.chain.Blocks, cloneKVs(p.Blocks)...)
 	return nil
 }
 
@@ -526,16 +566,17 @@ func (w *writer) SetPointer(name string, cid, expected []byte) error {
 }
 
 func (w *writer) Commit() error {
-	t, moves, order, bad, keyed := w.tx, w.moves, w.order, w.bad, w.keyed
-	w.tx, w.moves, w.order, w.bad, w.keyed = nil, nil, nil, false, false
+	t, moves, order, bad, keyed, part := w.tx, w.moves, w.order, w.bad, w.keyed, w.chain
+	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain = nil, nil, nil, false, false, store.ChainPart{}
 	if t == nil {
 		return nil
 	}
 	defer t.Close()
-	if t.Empty() {
+	chained := !part.Empty()
+	if t.Empty() && !chained {
 		return nil
 	}
-	if len(order) == 0 && !keyed {
+	if len(order) == 0 && !keyed && !chained {
 		return t.Commit(pebble.NoSync)
 	}
 	s := w.e.state(w.set)
@@ -543,6 +584,9 @@ func (w *writer) Commit() error {
 	defer s.commit.Unlock()
 	if bad {
 		return store.ErrPointerMoved
+	}
+	if chained {
+		defer w.e.lockChain(part)()
 	}
 	for _, n := range order {
 		cur, ok, err := get(dbGetter{w.e.db}, pointerKey(w.set, n))
@@ -554,8 +598,218 @@ func (w *writer) Commit() error {
 			return store.ErrPointerMoved
 		}
 	}
+	if chained {
+		if err := w.e.addChain(t, part); err != nil {
+			return err
+		}
+	}
 	return t.Commit(pebble.Sync)
 }
+
+// lockChain takes the chain area's lock shared and every chain key's lock the part names, in key
+// order; the answer releases them (after the Sync).
+func (e *Engine) lockChain(p store.ChainPart) func() {
+	e.chain.RLock()
+	names := chainNames(p)
+	held := make([]*keyLock, len(names))
+	e.mu.Lock()
+	for i, k := range names {
+		l := e.chainKeys[k]
+		if l == nil {
+			l = &keyLock{}
+			e.chainKeys[k] = l
+		}
+		l.n++
+		held[i] = l
+	}
+	e.mu.Unlock()
+	for _, l := range held {
+		l.Lock()
+	}
+	return func() {
+		for _, l := range held {
+			l.Unlock()
+		}
+		e.mu.Lock()
+		for i, k := range names {
+			if held[i].n--; held[i].n == 0 {
+				delete(e.chainKeys, k)
+			}
+		}
+		e.mu.Unlock()
+		e.chain.RUnlock()
+	}
+}
+
+// chainNames: the chain keys a part names (its conditions' and its puts'), sorted, once each.
+func chainNames(p store.ChainPart) []string {
+	seen := map[string]struct{}{}
+	for _, c := range p.Conds {
+		seen[string(c.Key)] = struct{}{}
+	}
+	for _, kv := range p.Puts {
+		seen[string(kv.Key)] = struct{}{}
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// addChain: with the part's locks held, checks every condition against the committed chain keys
+// (*store.Refused at the first that fails) and puts the part into b.
+func (e *Engine) addChain(b *pebble.Batch, p store.ChainPart) error {
+	for _, c := range p.Conds {
+		cur, ok, err := get(dbGetter{e.db}, chainKey(c.Key))
+		if err != nil {
+			return err
+		}
+		if !c.Holds(cur, ok) {
+			return &store.Refused{Key: append([]byte(nil), c.Key...)}
+		}
+	}
+	for _, kv := range p.Blocks {
+		stored, err := has(dbGetter{e.db}, blockKey(kv.Key))
+		if err != nil {
+			return err
+		}
+		if !stored {
+			if err := b.Set(blockKey(kv.Key), kv.Value, nil); err != nil {
+				return err
+			}
+		}
+		if err := b.Set(chainMemberKey(kv.Key), nil, nil); err != nil {
+			return err
+		}
+	}
+	for _, kv := range p.Puts {
+		if err := b.Set(chainKey(kv.Key), kv.Value, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ChainCommit: store.Engine.
+func (e *Engine) ChainCommit(p store.ChainPart) error {
+	if p.Empty() {
+		return nil
+	}
+	p = store.ChainPart{Conds: cloneConds(p.Conds), Puts: cloneKVs(p.Puts), Blocks: cloneKVs(p.Blocks)}
+	defer e.lockChain(p)()
+	b := e.db.NewBatch()
+	defer b.Close()
+	if err := e.addChain(b, p); err != nil {
+		return err
+	}
+	return b.Commit(pebble.Sync)
+}
+
+func cloneConds(cs []store.Cond) []store.Cond {
+	out := make([]store.Cond, len(cs))
+	for i, c := range cs {
+		out[i] = store.Cond{Key: append([]byte(nil), c.Key...), Want: append([]byte(nil), c.Want...), Absent: c.Absent}
+	}
+	return out
+}
+
+func cloneKVs(kvs []store.KV) []store.KV {
+	out := make([]store.KV, len(kvs))
+	for i, kv := range kvs {
+		out[i] = store.KV{Key: append([]byte(nil), kv.Key...), Value: append([]byte{}, kv.Value...)}
+	}
+	return out
+}
+
+// ChainView: store.Engine.
+func (e *Engine) ChainView() (store.View, error) { return &chainView{e: e}, nil }
+
+// chainView: the chain area at one snapshot, taken at its first read with the area's lock held
+// exclusive; its keys and its block gate both read that snapshot.
+type chainView struct {
+	e *Engine
+
+	mu     sync.Mutex
+	snap   *pebble.Snapshot
+	closed bool
+}
+
+func (v *chainView) snapshot() (*pebble.Snapshot, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return nil, errClosed
+	}
+	if v.snap == nil {
+		v.e.chain.Lock()
+		v.snap = v.e.db.NewSnapshot()
+		v.e.chain.Unlock()
+	}
+	return v.snap, nil
+}
+
+func (v *chainView) Close() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.closed = true
+	if v.snap == nil {
+		return nil
+	}
+	err := v.snap.Close()
+	v.snap = nil
+	return err
+}
+
+func (v *chainView) Has(cid []byte) (bool, error) {
+	sn, err := v.snapshot()
+	if err != nil {
+		return false, err
+	}
+	return has(snapGetter{sn}, chainMemberKey(cid))
+}
+
+func (v *chainView) Get(cid []byte) ([]byte, bool, error) {
+	sn, err := v.snapshot()
+	if err != nil {
+		return nil, false, err
+	}
+	if ok, err := has(snapGetter{sn}, chainMemberKey(cid)); !ok || err != nil {
+		return nil, false, err
+	}
+	d, ok, err := get(snapGetter{sn}, blockKey(cid))
+	if err == nil && !ok {
+		return nil, false, fmt.Errorf("pebble: the chain area holds %x but no block is stored", cid)
+	}
+	return d, ok, err
+}
+
+func (v *chainView) Key(k []byte) ([]byte, bool, error) {
+	sn, err := v.snapshot()
+	if err != nil {
+		return nil, false, err
+	}
+	return get(snapGetter{sn}, chainKey(k))
+}
+
+func (v *chainView) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
+	sn, err := v.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	return keysUnder(sn, chainKeyPrefix, lo, hi, limit, reverse)
+}
+
+func (v *chainView) Pointer(string) ([]byte, bool, error)    { return nil, false, nil }
+func (v *chainView) Put([]byte, []byte) error                { return store.ErrReadOnly }
+func (v *chainView) Begin() error                            { return store.ErrReadOnly }
+func (v *chainView) Rollback() error                         { return nil }
+func (v *chainView) Commit() error                           { return store.ErrReadOnly }
+func (v *chainView) SetPointer(string, []byte, []byte) error { return store.ErrReadOnly }
+func (v *chainView) PutKey([]byte, []byte) error             { return store.ErrReadOnly }
+func (v *chainView) DeleteKey([]byte) error                  { return store.ErrReadOnly }
+func (v *chainView) ClearKeys() error                        { return store.ErrReadOnly }
 
 // Record: a host record's committed value.
 func (e *Engine) Record(k []byte) ([]byte, bool, error) {
@@ -649,7 +903,9 @@ func (e *Engine) DeleteSet(set string) error {
 }
 
 var (
-	_ store.Engine = (*Engine)(nil)
-	_ store.Store  = (*writer)(nil)
-	_ store.View   = (*view)(nil)
+	_ store.Engine  = (*Engine)(nil)
+	_ store.Store   = (*writer)(nil)
+	_ store.View    = (*view)(nil)
+	_ store.View    = (*chainView)(nil)
+	_ store.Chainer = (*writer)(nil)
 )

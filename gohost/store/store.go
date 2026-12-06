@@ -35,10 +35,26 @@
 // write whose sync has not returned (a crash could still lose it).
 //
 // Host records (instance records and the like) live in the same database under keys whose first
-// byte is none of the block, member, pointer and key tags.
+// byte is none of the block, member, pointer, key and chain tags.
+//
+// THE CHAIN AREA (plan-chain-slice-go.md A2-A7; design-agreed-2026-12-05 sections 2, 3): one more
+// space beside the sets, owned by the host's chain service. It holds blocks (its own membership) and
+// ordered keys, like a set, and no pointers. It is written only with a ChainPart: either added to a
+// set writer's open batch (Chainer.Chain: "commit these writes if these keys still hold these
+// values", the instance's entry and the chain part in ONE synced write) or on its own
+// (Engine.ChainCommit). A condition that no longer holds refuses the whole write with an error that
+// is ErrRefused (a *Refused naming the key); nothing of the batch, set or chain, is written. Commits
+// touching different chain keys do not wait on each other except through the sync. A chain view
+// (Engine.ChainView) reads one snapshot that never holds a chain write whose sync has not returned.
+//
+// Source (boundary item 1, plan-chain-slice-answers.md): a read-only view of another instance's
+// committed state (by handle) or of the chain area (the reserved name ChainSource).
 package store
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 var (
 	// ErrPointerMoved: a pointer the batch moves no longer holds its expected value; nothing of the
@@ -54,7 +70,71 @@ var (
 	ErrNotRecord = errors.New("store: not a host record key")
 	// ErrInstance: DeleteSet of a set that has a host record (InstanceKey(set)): an instance.
 	ErrInstance = errors.New("store: the set is an instance (it has a host record): not deleted")
+	// ErrRefused: a chain condition no longer holds; nothing of the batch was written (the kernel's
+	// commit import answers -3). The error is a *Refused naming the key.
+	ErrRefused = errors.New("store: refused by the chain")
 )
+
+// Refused: the chain condition that failed (errors.Is(err, ErrRefused)).
+type Refused struct {
+	Key []byte // the chain key whose value was not the one relied on
+}
+
+func (r *Refused) Error() string     { return fmt.Sprintf("store: refused by the chain at key %q", r.Key) }
+func (r *Refused) Is(err error) bool { return err == ErrRefused }
+
+// Cond: a chain key the write relies on. Absent with no Want: the key must not exist. Absent with a
+// Want: the key must not exist or must hold Want (design-agreed-2026-12-05 section 2: "unclaimed or
+// already claimed by this same transaction"; Want is then not empty). Not Absent: the key must hold
+// Want.
+type Cond struct {
+	Key    []byte
+	Want   []byte
+	Absent bool
+}
+
+// Holds: whether a key's committed value (ok: it exists) meets the condition.
+func (c Cond) Holds(cur []byte, ok bool) bool {
+	switch {
+	case !ok:
+		return c.Absent
+	case c.Absent && c.Want == nil:
+		return false
+	default:
+		return string(cur) == string(c.Want)
+	}
+}
+
+// ChainPart: what a write commits to the chain area: the conditions it relies on, the keys it puts
+// (Puts: chain keys and values) and the blocks it adds (Blocks: Key = the CID, Value = the bytes).
+type ChainPart struct {
+	Conds  []Cond
+	Puts   []KV
+	Blocks []KV
+}
+
+// Empty: no conditions, no puts, no blocks.
+func (p ChainPart) Empty() bool { return len(p.Conds) == 0 && len(p.Puts) == 0 && len(p.Blocks) == 0 }
+
+// Chainer is a set writer that can carry a chain part in its open batch.
+type Chainer interface {
+	// Chain adds p to the open batch (outside one: ErrNoBatch); called again, the parts add up. The
+	// batch's Commit then checks every condition, after its pointers, under the chain keys' locks,
+	// and writes the set's writes and the chain part in one synced write, or nothing (ErrRefused).
+	Chain(p ChainPart) error
+}
+
+// ChainSource: the reserved source name of the chain area.
+const ChainSource = "chain"
+
+// Source: a read-only view of a source's committed state: the chain area (name ChainSource) or the
+// set of that handle.
+func Source(e Engine, name string) (View, error) {
+	if name == ChainSource {
+		return e.ChainView()
+	}
+	return e.View(name)
+}
 
 // Store is one store id as the kernel's skein_store imports see it. A Store made by Writer is used
 // by one goroutine at a time; one made by View may be used by any number at once.
@@ -122,6 +202,12 @@ type Engine interface {
 	// a scratch set, or a set left by a failed boot or by a crash between a boot and the host
 	// writing the instance's record. A set with a host record is an instance: ErrInstance.
 	DeleteSet(set string) error
+	// ChainView: a read-only view of the chain area: its keys, and the blocks it holds. Its snapshot
+	// (taken at its first read) never holds a chain write whose sync has not returned. No pointers.
+	ChainView() (View, error)
+	// ChainCommit writes p to the chain area alone, in one synced write, if every condition holds;
+	// else ErrRefused (a *Refused) and nothing.
+	ChainCommit(p ChainPart) error
 	Close() error
 }
 
@@ -141,13 +227,14 @@ func CheckName(set string) error {
 	return nil
 }
 
-// CheckRecordKey: a host record key is not empty and does not start with 'b', 'm', 'p' or 'x'.
+// CheckRecordKey: a host record key is not empty and does not start with 'b', 'm', 'p', 'x' or 'c'
+// (the chain area).
 func CheckRecordKey(key []byte) error {
 	if len(key) == 0 {
 		return ErrNotRecord
 	}
 	switch key[0] {
-	case 'b', 'm', 'p', 'x':
+	case 'b', 'm', 'p', 'x', 'c':
 		return ErrNotRecord
 	}
 	return nil

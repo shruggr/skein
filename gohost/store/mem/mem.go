@@ -1,6 +1,8 @@
 // Package mem is the in-memory store engine for tests: the same contract as store/pebble (the
 // conformance suite in store/storetest runs on both). Blocks once, each set's members,
-// pointers and index keys, host records; one lock. Nothing is lost, so every committed pointer is durable.
+// pointers and index keys, the chain area's members and keys, host records; one lock. Nothing is
+// lost, so every committed pointer is durable. A chain part's conditions are checked under the one
+// lock, with the set's pointers.
 package mem
 
 import (
@@ -23,6 +25,9 @@ type Engine struct {
 	pointers map[string]map[string][]byte
 	keys     map[string]map[string][]byte
 	records  map[string][]byte
+
+	chainMembers map[string]struct{}
+	chainKeys    map[string][]byte
 }
 
 // New: an empty engine; node is the install's node handle (the view gate reads it).
@@ -37,6 +42,9 @@ func New(node string) *Engine {
 		pointers: map[string]map[string][]byte{},
 		keys:     map[string]map[string][]byte{},
 		records:  map[string][]byte{},
+
+		chainMembers: map[string]struct{}{},
+		chainKeys:    map[string][]byte{},
 	}
 }
 
@@ -297,6 +305,7 @@ type batch struct {
 	expected map[string][]byte
 	bad      bool
 	keyOps   []keyOp // in order
+	chain    store.ChainPart
 }
 
 // keyOp: a put (del false), a delete, or a clear of the set's keys.
@@ -417,6 +426,162 @@ func (w *writer) Begin() error {
 
 func (w *writer) Rollback() error { w.tx = nil; return nil }
 
+// Chain: store.Chainer.
+func (w *writer) Chain(p store.ChainPart) error {
+	if w.tx == nil {
+		return store.ErrNoBatch
+	}
+	c := cloneChain(p)
+	w.tx.chain.Conds = append(w.tx.chain.Conds, c.Conds...)
+	w.tx.chain.Puts = append(w.tx.chain.Puts, c.Puts...)
+	w.tx.chain.Blocks = append(w.tx.chain.Blocks, c.Blocks...)
+	return nil
+}
+
+func cloneChain(p store.ChainPart) store.ChainPart {
+	var out store.ChainPart
+	for _, c := range p.Conds {
+		out.Conds = append(out.Conds, store.Cond{Key: clone(c.Key), Want: clone(c.Want), Absent: c.Absent})
+	}
+	for _, kv := range p.Puts {
+		out.Puts = append(out.Puts, store.KV{Key: clone(kv.Key), Value: append([]byte{}, kv.Value...)})
+	}
+	for _, kv := range p.Blocks {
+		out.Blocks = append(out.Blocks, store.KV{Key: clone(kv.Key), Value: append([]byte{}, kv.Value...)})
+	}
+	return out
+}
+
+// checkChainLocked: with e.mu held, every condition against the chain keys.
+func (e *Engine) checkChainLocked(p store.ChainPart) error {
+	for _, c := range p.Conds {
+		cur, ok := e.chainKeys[string(c.Key)]
+		if !c.Holds(cur, ok) {
+			return &store.Refused{Key: clone(c.Key)}
+		}
+	}
+	return nil
+}
+
+// applyChainLocked: with e.mu held, the part's blocks and keys.
+func (e *Engine) applyChainLocked(p store.ChainPart) {
+	for _, kv := range p.Blocks {
+		k := string(kv.Key)
+		if _, ok := e.blocks[k]; !ok {
+			e.blocks[k] = clone(kv.Value)
+		}
+		e.chainMembers[k] = struct{}{}
+	}
+	for _, kv := range p.Puts {
+		e.chainKeys[string(kv.Key)] = append([]byte{}, kv.Value...)
+	}
+}
+
+// ChainCommit: store.Engine.
+func (e *Engine) ChainCommit(p store.ChainPart) error {
+	p = cloneChain(p)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.checkChainLocked(p); err != nil {
+		return err
+	}
+	e.applyChainLocked(p)
+	return nil
+}
+
+// ChainView: store.Engine.
+func (e *Engine) ChainView() (store.View, error) { return &chainView{e: e}, nil }
+
+// chainView: the chain area; its keys copied at its first read (the snapshot), its block gate read
+// under the lock (blocks and memberships are never removed).
+type chainView struct {
+	e *Engine
+
+	mu     sync.Mutex
+	taken  bool
+	closed bool
+	keys   map[string][]byte
+	member map[string]struct{}
+}
+
+func (v *chainView) snapshot() (map[string][]byte, map[string]struct{}, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return nil, nil, errClosed
+	}
+	if !v.taken {
+		v.e.mu.RLock()
+		v.keys = make(map[string][]byte, len(v.e.chainKeys))
+		for k, x := range v.e.chainKeys {
+			v.keys[k] = x // values are replaced, never changed in place
+		}
+		v.member = make(map[string]struct{}, len(v.e.chainMembers))
+		for k := range v.e.chainMembers {
+			v.member[k] = struct{}{}
+		}
+		v.e.mu.RUnlock()
+		v.taken = true
+	}
+	return v.keys, v.member, nil
+}
+
+func (v *chainView) Close() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.closed, v.keys, v.member = true, nil, nil
+	return nil
+}
+
+func (v *chainView) Has(cid []byte) (bool, error) {
+	_, m, err := v.snapshot()
+	if err != nil {
+		return false, err
+	}
+	_, ok := m[string(cid)]
+	return ok, nil
+}
+
+func (v *chainView) Get(cid []byte) ([]byte, bool, error) {
+	_, m, err := v.snapshot()
+	if err != nil {
+		return nil, false, err
+	}
+	if _, ok := m[string(cid)]; !ok {
+		return nil, false, nil
+	}
+	v.e.mu.RLock()
+	defer v.e.mu.RUnlock()
+	return clone(v.e.blocks[string(cid)]), true, nil
+}
+
+func (v *chainView) Key(k []byte) ([]byte, bool, error) {
+	ks, _, err := v.snapshot()
+	if err != nil {
+		return nil, false, err
+	}
+	x, ok := ks[string(k)]
+	return clone(x), ok, nil
+}
+
+func (v *chainView) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
+	ks, _, err := v.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	return keyRange(ks, lo, hi, limit, reverse), nil
+}
+
+func (v *chainView) Pointer(string) ([]byte, bool, error)    { return nil, false, nil }
+func (v *chainView) Put([]byte, []byte) error                { return store.ErrReadOnly }
+func (v *chainView) Begin() error                            { return store.ErrReadOnly }
+func (v *chainView) Rollback() error                         { return nil }
+func (v *chainView) Commit() error                           { return store.ErrReadOnly }
+func (v *chainView) SetPointer(string, []byte, []byte) error { return store.ErrReadOnly }
+func (v *chainView) PutKey([]byte, []byte) error             { return store.ErrReadOnly }
+func (v *chainView) DeleteKey([]byte) error                  { return store.ErrReadOnly }
+func (v *chainView) ClearKeys() error                        { return store.ErrReadOnly }
+
 func (w *writer) SetPointer(name string, cid, expected []byte) error {
 	if w.tx == nil {
 		return store.ErrNoBatch
@@ -454,6 +619,10 @@ func (w *writer) Commit() error {
 			return store.ErrPointerMoved
 		}
 	}
+	if err := w.e.checkChainLocked(t.chain); err != nil {
+		return err
+	}
+	w.e.applyChainLocked(t.chain)
 	w.applyBlocksLocked(t.blocks)
 	if len(t.keyOps) > 0 {
 		ks := w.e.keys[w.set]
@@ -487,7 +656,9 @@ func (w *writer) Commit() error {
 }
 
 var (
-	_ store.Engine = (*Engine)(nil)
-	_ store.Store  = (*writer)(nil)
-	_ store.View   = (*view)(nil)
+	_ store.Engine  = (*Engine)(nil)
+	_ store.Store   = (*writer)(nil)
+	_ store.View    = (*view)(nil)
+	_ store.View    = (*chainView)(nil)
+	_ store.Chainer = (*writer)(nil)
 )
