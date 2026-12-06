@@ -103,17 +103,17 @@ pub const Backend = struct {
         keyDel: *const fn (ctx: *anyopaque, key: []const u8) anyerror!void,
         keyClear: *const fn (ctx: *anyopaque) anyerror!void,
 
-        /// The chain slice (I-14: optional; a backend without it serves no other source): a read-only
-        /// backend over another source — another instance by its handle, or `chain` — read with
+        /// The chain slice: a read-only backend over another source — another instance by its handle, or `chain` — read with
         /// get/has/keyGet/keyRange; null: no such source. Its keys are an index's (the events map,
         /// `v ‖ name ‖ 0 ‖ version` → the record's CID as dag-cbor); its blocks hold the records.
-        source: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?Backend = null,
-        /// The chain slice (I-14: optional; a backend without it names no transaction): names, on the
-        /// open batch, the transaction it commits to the chain (`beef`: the CID of the BEEF as one raw
+        /// A backend with no other source (a source's own) answers null.
+        source: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?Backend,
+        /// The chain slice: names, on the open batch, the transaction it commits to the chain (`beef`: the CID of the BEEF as one raw
         /// block in the same batch). Only a batch that moves `log` names one. The batch's commit then
         /// answers error.ConditionLost when a condition of it no longer holds (the chain's for this
         /// transaction, or the host's on another source's keys a check read): nothing written.
-        chainTx: ?*const fn (ctx: *anyopaque, beef: []const u8) anyerror!void = null,
+        /// A read-only backend refuses it (error.ReadOnly).
+        chainTx: *const fn (ctx: *anyopaque, beef: []const u8) anyerror!void,
     };
 };
 
@@ -409,8 +409,7 @@ pub const Index = struct {
         // a write that moves `log` to a new entry names one).
         if (ix.chain_tx.get()) |c| {
             if (to == null or optEq(to, ix.log_ptr.get())) return error.TxWithoutEntry;
-            const f = b.vt.chainTx orelse return error.NoChainTx;
-            try f(b.ctx, c);
+            try b.vt.chainTx(b.ctx, c);
         }
         if (to) |t| try b.vt.setPointer(b.ctx, POINTER, t, ix.log_ptr.get());
         ix.batch = false;
@@ -1161,14 +1160,12 @@ pub const Index = struct {
         const ix = self(ctx);
         if (ix.read_only) return error.ReadOnly;
         if (ix.chain_tx.get() != null) return error.OneTxPerWrite; // I-5: one BEEF per commit
-        if (ix.backend.vt.chainTx == null) return error.NoChainTx;
         ix.chain_tx = Root.of(beef);
     }
 
     fn sourceEventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror!?[]storem.SourceRow {
         const ix = self(ctx);
-        const open = ix.backend.vt.source orelse return error.NoSources;
-        const b = (try open(ix.backend.ctx, a, q.source orelse return error.NoSource)) orelse return null;
+        const b = (try ix.backend.vt.source(ix.backend.ctx, a, q.source orelse return error.NoSource)) orelse return null;
         return try sourceRead(a, b, q);
     }
 

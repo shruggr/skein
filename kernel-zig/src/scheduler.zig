@@ -538,10 +538,7 @@ pub const Runtime = struct {
         const to = srec.get("route") orelse Value.null;
         if (to == .null) return not(a, "{s}: the subscription {s} is ended", .{ route, sub });
         if (!std.mem.eql(u8, Value.str(to) orelse "", route)) return not(a, "{s}: the subscription {s} names another route", .{ route, sub });
-        const rows = store.sourceEvents(a, .{ .source = p.source, .name = p.fact, .latest = true }) catch |err| switch (err) {
-            error.NoSources => return .{ .refused = refusal(500, "ERR_CHECK", "this host serves no other source") },
-            else => return err,
-        };
+        const rows = try store.sourceEvents(a, .{ .source = p.source, .name = p.fact, .latest = true });
         const got = rows orelse return .{ .refused = refusal(404, "ERR_NO_FACT", try std.fmt.allocPrint(a, "{s}: no source {s}", .{ route, p.source })) };
         if (got.len == 0) return .{ .refused = refusal(404, "ERR_NO_FACT", try std.fmt.allocPrint(a, "{s}: {s} holds no fact {s}", .{ route, p.source, p.fact })) };
         const f = got[got.len - 1];
@@ -2510,7 +2507,6 @@ pub const Runtime = struct {
         return program.eventsReadWith(a, store, q, pending) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.UnknownSource => imp.failFmt("events: source {s}: no such source", .{q.source.?}),
-            error.NoSources => imp.failWith("events: source: this host serves no other source"),
             else => imp.failFmt("events: {s}", .{@errorName(err)}),
         };
     }

@@ -150,7 +150,15 @@ pub const WebStore = struct {
         .keyPut = refusePutFn,
         .keyDel = refuseDelFn,
         .keyClear = refuseFn,
+        .source = noSourceFn,
+        .chainTx = refuseTxFn,
     };
+    fn noSourceFn(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
+        return null;
+    }
+    fn refuseTxFn(_: *anyopaque, _: []const u8) anyerror!void {
+        return error.ReadOnly;
+    }
     fn refuseFn(_: *anyopaque) anyerror!void {
         return error.ReadOnly;
     }

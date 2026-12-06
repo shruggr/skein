@@ -143,7 +143,7 @@ pub const VTable = struct {
     /// 0.5.0: the event index read (index.zig `events`), newest last.
     events: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror![]EventRow,
     /// The chain slice: the event index read of another source (`q.source`), in key order (name, then
-    /// version); null: no such source. error.NoSources: this backend serves none (I-14).
+    /// version); null: no such source.
     sourceEvents: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror!?[]SourceRow,
     /// The chain slice: names, on the write, the transaction it commits to the chain — `beef` the CID
     /// of the BEEF's bytes as one raw block put in the same write. The write's commit then lands with
