@@ -571,7 +571,7 @@ fn plainEntry(a: std.mem.Allocator, s: anytype, prev: *Value, n: *i64, body: []c
     return r.ok;
 }
 
-test "index (format 14): the one write — an entry and its processing land together, `log` names the tip; a commit with an entry unprocessed is refused, nothing written; a rollback drops the write" {
+test "index (format 16, design 2c): the two writes — an entry is saved alone, the cursor not moved, and a reopened writer finds it unprocessed; its processing is saved on its own, `log` unmoved; a rollback drops a write" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -583,12 +583,20 @@ test "index (format 14): the one write — an entry and its processing land toge
     var prev: Value = .null;
     var n: i64 = 0;
 
+    // Write 1: the entry alone — `log` moves to it, the cursor (0) written with it.
     const e0 = try plainEntry(a, s, &prev, &n, "zero");
+    try s.commit();
+    try std.testing.expectEqualSlices(u8, e0, mem.ptr().?);
+    {
+        const r = try index.Index.init(std.testing.allocator, mem.backend(), false);
+        defer r.deinit();
+        try std.testing.expect(try r.load());
+        try std.testing.expectEqual(@as(i64, 0), try r.store().cursorGet());
+        try std.testing.expectEqualSlices(u8, e0, (try r.store().logTip(a)).?);
+        try std.testing.expectEqual(@as(usize, 0), r.behind());
+    }
+    // Write 2: its processing, on its own; `log` stays.
     _ = try s.chainOpen(a, try thread(a, 1, "a"));
-    // Appended, not processed: refused; nothing of it is written (the overlay kept for the caller).
-    try std.testing.expectError(error.Unprocessed, s.commit());
-    try std.testing.expect(mem.ptr() == null);
-    try std.testing.expectEqualStrings("", try keyDump(a, mem.backend()));
     try s.cursorSet(1);
     try s.commit();
     try std.testing.expectEqualSlices(u8, e0, mem.ptr().?);
@@ -605,10 +613,11 @@ test "index (format 14): the one write — an entry and its processing land toge
     try std.testing.expectEqualSlices(u8, e0, mem.ptr().?);
     try std.testing.expectEqualStrings(at1, try keyDump(a, mem.backend()));
 
-    // Appended again (the same entry): it lands with its processing.
+    // Appended again (the same entry), saved; then processed.
     prev = .{ .cid = e0 };
     n = 1;
     const e1 = try plainEntry(a, s, &prev, &n, "one");
+    try s.commit();
     try s.cursorSet(2);
     try s.commit();
     try std.testing.expectEqualSlices(u8, e1, mem.ptr().?);
@@ -754,7 +763,7 @@ test "index (R-c4, ruling 3): the signer's answers are pointers of their own —
     try ix.rebuildStart();
     try std.testing.expectEqualSlices(u8, es[2], mem.ptr().?);
     try std.testing.expectEqualSlices(u8, ans, (try mem.backend().vt.pointer(&mem, a, name)).?);
-    try std.testing.expectEqualStrings("6d666f726d6174 = 0f\n", try keyDump(a, mem.backend()));
+    try std.testing.expectEqualStrings("6d666f726d6174 = 10\n", try keyDump(a, mem.backend()));
     try std.testing.expectEqual(@as(usize, 3), ix.behind());
     try std.testing.expect((try s.logTip(a)) == null);
     try std.testing.expectEqual(@as(i64, 0), try s.cursorGet());

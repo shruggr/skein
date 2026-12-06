@@ -88,13 +88,14 @@ func TestViewsWhileCommitting(t *testing.T) {
 						default:
 						}
 						err := p.View(context.Background(), "a", func(c *Call) error {
-							// One snapshot: the view's log and its index agree while the writer commits.
+							// One snapshot: the view's log and its index agree while the writer commits; the
+							// tip processed, or (between a COMMIT's two writes, design 2c) saved and not yet.
 							st := asMap(t, ok(t)(c.Op("state", nil)))
 							tip := ok(t)(c.Op("tip", nil)).(cid.Cid)
 							if !st["log"].(cid.Cid).Equals(tip) {
 								t.Errorf("a view's log %v, its index's tip %v", st["log"], tip)
 							}
-							if n := asMap(t, ok(t)(c.Op("get", tip)))["n"].(int64); st["cursor"] != n+1 {
+							if n := asMap(t, ok(t)(c.Op("get", tip)))["n"].(int64); st["cursor"] != n+1 && st["cursor"] != n {
 								t.Errorf("a view at entry %d with cursor %v", n, st["cursor"])
 							}
 							if r := asMap(t, ok(t)(c.Check(request("/r", nil)))); r["read"] == nil {
@@ -255,9 +256,9 @@ func TestPointerMovedRetry(t *testing.T) {
 			if committed(c) == nil || logLen(t, p, "a") != before+2 {
 				t.Fatalf("%+v, log %d → %d", c, before, logLen(t, p, "a"))
 			}
-			// The pool's first write was refused (the store's own compare), then its retry wrote once
-			// (format 14: an entry and its processing are one write).
-			if saves != 2 {
+			// The pool's first write 1 was refused (the store's own compare), then its retry wrote its
+			// entry (write 1) and its processing (write 2; format 16, design 2c).
+			if saves != 3 {
 				t.Fatalf("%d pointer-moving saves", saves)
 			}
 		})
@@ -295,7 +296,7 @@ func TestNotAppendedTwice(t *testing.T) {
 	})
 }
 
-// A COMMIT's one write fails (a store error): nothing of it written, ERR_NOT_APPENDED, and the pool's
+// A COMMIT's write 1 fails (a store error): nothing of it written, ERR_NOT_APPENDED, and the pool's
 // retry on a fresh writer commits it once (one entry, one emit). Failing twice: ErrNotAppended,
 // nothing written or emitted; the instance goes on.
 func TestFailedWriteWritesNothing(t *testing.T) {

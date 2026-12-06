@@ -518,6 +518,12 @@ func (f *Follower) ping(j job, first bool) (string, error) {
 			return errors.New("check answered neither refused nor ready")
 		}
 		cm, err := w.Commit(arrival, r)
+		if errors.Is(err, pool.ErrNotProcessed) {
+			// Design 2c: the ping IS recorded (its write 1: the version taken); its processing is
+			// the instance's next writer's. Delivered.
+			f.log.Warn("follow: a ping recorded, its processing left to the instance's next writer", "instance", j.handle, "error", err)
+			return nil
+		}
 		if err != nil {
 			return err
 		}

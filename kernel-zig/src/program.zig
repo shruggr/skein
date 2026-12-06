@@ -13,9 +13,11 @@
 //                                  ends without error. A message to a key: refused (skein next)
 //   launch(prog, len, args, len, out, cap) → n   a thread of `prog` on the record `args`, kicked
 //                                  off when the step ends (the launcher does not wait) → its origin
-//   await(x, len) → 0              x a thread's identity (a binary CID) or a fact's name (text):
-//                                  this thread resumes once — input `resolved` when the thread
-//                                  comes to rest, `event` when the fact lands; the step ends waiting
+//   await(x, len)                  x a thread's identity (a binary CID) or a fact's name (text):
+//                                  THE STEP ENDS AT THE CALL (it does not return; the program
+//                                  exits 0, what the step did so far kept) and this thread resumes
+//                                  once — input `resolved` when the thread comes to rest (at once
+//                                  when it is already), `event` when the fact lands. A refusal → -1
 //   call(prog, fn, arg, out, cap) → n   an in-VM call (#40): run a program as a function
 //                                  (input kind "call"), its stdout the result
 //   edges(to, len, rel, rel_len, out, cap) → n   (#42) the edges into `to` (a binary CID)
@@ -75,7 +77,8 @@ pub const Host = struct {
     keep: *const fn (imp: *Imports, c: []const u8) Err!void,
     launch: *const fn (imp: *Imports, prog: []const u8, args: []const u8) Err![]const u8,
     /// `await(x)` (skein next): x a thread's identity (a binary CID) or a fact's name (text): this
-    /// thread resumes once, when the thread comes to rest or the fact lands.
+    /// thread resumes once, when the thread comes to rest or the fact lands. Accepted, the step ends
+    /// at the call (Imports.call unwinds the program as `proc_exit(0)` does).
     awaitOn: *const fn (imp: *Imports, x: []const u8) Err!void,
     head: *const fn (imp: *Imports, name: []const u8) Err!?[]const u8,
     advance: *const fn (imp: *Imports, name: []const u8, tree: []const u8) Err!void,
@@ -413,9 +416,14 @@ pub const Imports = struct {
     }
 
     /// The dispatch for the program half of the skein namespace.
-    pub fn call(imp: *Imports, p: *wasi.Process, f: wasi.Fn, a: []const i64) wasi.Stop!i64 {
+    pub fn call(imp: *Imports, p: *wasi.Process, f: wasi.Fn, a: []const i64) (wasi.Stop || error{Exit})!i64 {
         const r = imp.dispatch(p, f, a) catch |err| switch (err) {
             error.Failed => return -1,
+            // An accepted `await`: the step ends here, as `proc_exit(0)` ends it.
+            error.Ended => {
+                p.exit_code = 0;
+                return error.Exit;
+            },
             error.Fatal => {
                 p.svc.state.fatal = imp.fatal;
                 return error.Fatal;
@@ -426,7 +434,7 @@ pub const Imports = struct {
         return r;
     }
 
-    fn dispatch(imp: *Imports, p: *wasi.Process, f: wasi.Fn, a: []const i64) (Err || error{RangeError})!i64 {
+    fn dispatch(imp: *Imports, p: *wasi.Process, f: wasi.Fn, a: []const i64) (Err || error{ RangeError, Ended })!i64 {
         const h = imp.host;
         switch (f) {
             .input => return imp.out(p, h.input(imp), a[0], a[1]),
@@ -443,7 +451,7 @@ pub const Imports = struct {
             .launch => return imp.out(p, try h.launch(imp, try imp.cidAt(p, a[0], a[1]), try imp.cidAt(p, a[2], a[3])), a[4], a[5]),
             .@"await" => {
                 try h.awaitOn(imp, try imp.alloc.dupe(u8, p.slice(a[0], a[1]) catch return error.OutOfMemory));
-                return 0;
+                return error.Ended;
             },
             .head => return imp.out(p, (try h.head(imp, try imp.strAt(p, a[0], a[1]))) orelse "", a[2], a[3]),
             .advance => {

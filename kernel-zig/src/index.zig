@@ -1,4 +1,4 @@
-// The kernel's index (issue #30; format 14, plan-facts-index R-c): what SQLite's
+// The kernel's index (issue #30; format 16, plan-facts-index R-c): what SQLite's
 // chains/updates/edges/entries tables were, as ORDERED KEYS the store keeps beside its blocks and
 // pointers — the index operations of the storage interface (Backend: keyGet, keyRange, keyPut,
 // keyDel, keyClear; each engine does them its own way). Each query shape the scheduler asks is its
@@ -37,20 +37,23 @@
 //                                                                on.zig — an `on` puts its update at the name
 //                                                                and its seq, an `off` deletes every key under
 //                                                                the name whose update names its app)
-//   m meta      "format"                   → 15                  (this index's format)
+//   m meta      "format"                   → 16                  (this index's format)
 //               "steps"                    → the greatest `ord`  (0.8.0: the instance's step number so far)
+//               "cursor"                   → the entries processed (format 16: an entry is saved
+//                                                                alone, then processed in a write of its own)
 //
 // Every map is a function of the log: two runtimes
 // that consumed the same log hold the same keys, and an index rebuilt from the log (`rebuild`)
 // holds the keys the one kept up to date entry by entry holds.
 //
-// THE ONE WRITE. The pointer `log` names the log's tip (the last entry's CID); there is no state
-// record. An entry, its processing (every step it drives, their records) and the index changes are
-// written together: the blocks go into the store's open batch as they are put (and are read back
-// from it), the index changes are held here (the overlay, below), and `commit` puts the overlay into
-// the batch, moves `log` "from the tip this writer loaded, only if still it", and commits — all or
-// nothing. `rollback` drops it all. So after every commit the cursor (entries processed) IS the log's
-// length: `commit` refuses to write an entry without its processing.
+// THE WRITES (format 16, design 2c). The pointer `log` names the log's tip (the last entry's CID);
+// there is no state record. An entry is saved ALONE (write 1: its blocks, its log keys, the
+// transaction it names), then processed — every step it drives, their records — in a write of its
+// own (write 2), which moves the stored cursor (`m‖cursor`, the entries processed) past it. Each
+// write: the blocks go into the store's open batch as they are put (and are read back from it), the
+// index changes are held here (the overlay, below), and `commit` puts the overlay into the batch, sets
+// `log` "from the tip this writer loaded, only if still it", and commits — all or nothing. `rollback`
+// drops it all. An entry saved and not processed (a write 2 cut off) is found again from the cursor.
 //
 // A step's own uncommitted changes are seen by its own reads: the overlay (key → value | deleted,
 // and a `cleared` mark) answers a point read first; a range read merges it over the store's rows.
@@ -176,7 +179,10 @@ pub const Map = enum(u8) {
 /// 15 = the chain slice (2026-12-05): no chain stage, no service events (`delivered` gone); every
 /// event entry is a ping naming what it read (door.read) and the `taken` map (tag `d`) keeps, per
 /// source and fact, the version taken; a request entry may name a transaction (door.tx).
-pub const FORMAT: i64 = 15;
+/// 16 = the handler is not part of the commit (design 2c, 2026-12-06): an entry is saved alone and
+/// processed in a write of its own; the entries processed are a stored key (`m‖cursor`), and an index
+/// may hold an entry not yet processed.
+pub const FORMAT: i64 = 16;
 
 /// Why a store written before format 14 is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written before format 14 (its index as trees under a `state` record): refused — this kernel keeps the index as keys beside the log and does not read the older format";
@@ -211,7 +217,7 @@ pub const Root = struct {
 };
 
 /// The index's own position: the last entry it holds (null: none) and its n, the entries processed
-/// (== the entries it holds, after every commit), the greatest step number.
+/// (the stored cursor: at most the entries it holds), the greatest step number.
 const Pos = struct {
     tip: Root = .{},
     tip_n: i64 = -1,
@@ -318,7 +324,8 @@ pub const Index = struct {
             p.tip_n = readBe64(last[0].key[1..9]);
             const v = cbor.decode(s, last[0].value) catch return error.BadIndex;
             p.tip = Root.of(Value.cidOf(v) orelse return error.BadIndex);
-            p.cursor = p.tip_n + 1;
+            p.cursor = (try ix.metaInt(s, "cursor")) orelse return error.BadIndex;
+            if (p.cursor < 0 or p.cursor > p.tip_n + 1) return error.BadIndex;
         }
         ix.log_ptr = Root.of(lp);
         ix.freeTail();
@@ -359,7 +366,7 @@ pub const Index = struct {
         ix.tail = try list.toOwnedSlice();
     }
 
-    // ------------------------------------------------------------ the one write
+    // ------------------------------------------------------------ the write
 
     fn ensureBatch(ix: *Index) !void {
         if (ix.batch) return;
@@ -371,13 +378,12 @@ pub const Index = struct {
         const p = ix.pos;
         const c = ix.committed;
         return ix.overlay.count() > 0 or ix.cleared or ix.signers.items.len > 0 or !optEq(p.tip.get(), c.tip.get()) or
-            p.steps != c.steps or p.tail_pos != c.tail_pos;
+            p.steps != c.steps or p.cursor != c.cursor or p.tail_pos != c.tail_pos;
     }
 
     /// The write: the overlay into the batch, the signer answers' pointers, `log` moved from the tip
-    /// this index loaded or last wrote (only if still it), committed. Refused (error.Unprocessed)
-    /// when an entry the index holds is not processed. On any error nothing is written: the caller
-    /// rolls back. Nothing changed: an open batch (blocks only) is committed as it is.
+    /// this index loaded or last wrote (only if still it), committed. On any error nothing is
+    /// written: the caller rolls back. Nothing changed: an open batch (blocks only) is committed as it is.
     pub fn commit(ix: *Index) !void {
         if (ix.read_only) return;
         if (!ix.changed()) {
@@ -392,8 +398,10 @@ pub const Index = struct {
         // WP-K2: another writer moved `log` since this index loaded or last wrote it: refused (the
         // move below compares again, in the batch; this names the cause before anything else).
         if (!optEq(try b.vt.pointer(b.ctx, ix.scratch(), POINTER), ix.log_ptr.get())) return error.PointerMoved;
-        if (ix.pos.cursor != ix.pos.tip_n + 1) return error.Unprocessed;
         if (ix.pos.steps != ix.committed.steps) try ix.metaPut("steps", ix.pos.steps);
+        // The entries processed (format 16): written when it moves, and with the first entry the
+        // keys take (a write 1 that leaves its entry unprocessed still names the cursor).
+        if (ix.pos.cursor != ix.committed.cursor or (ix.committed.tip_n < 0 and ix.pos.tip_n >= 0)) try ix.metaPut("cursor", ix.pos.cursor);
         if (ix.log_ptr.get() == null and ix.committed.tip.get() == null) try ix.metaPut("format", FORMAT);
         try ix.ensureBatch();
         if (ix.cleared) try b.vt.keyClear(b.ctx);
@@ -1255,7 +1263,7 @@ pub const Index = struct {
         return Value.cidOf(d.get("received")) orelse rc;
     }
 
-    /// The next entry, into the write (not saved here: the write's commit saves it with its processing).
+    /// The next entry, into the write (not saved here: the write's commit saves it — a COMMIT's write 1).
     fn logAppendFn(ctx: *anyopaque, a: std.mem.Allocator, entry: Value) anyerror!storem.AppendResult {
         const ix = self(ctx);
         if (ix.behind() > 0) return error.LogBehind; // the log's own entries first (a rebuild under way)

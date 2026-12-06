@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/ipfs/go-cid"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store"
 )
@@ -44,7 +45,24 @@ var (
 	// ErrNotAppended: a COMMIT failed with nothing of it in the log (K2 ERR_NOT_APPENDED), again on
 	// a fresh writer; the READY may be sent again.
 	ErrNotAppended = errors.New("pool: the commit was not appended")
+	// ErrNotProcessed: a COMMIT whose entry IS in the log (its write 1 saved) and whose processing
+	// (write 2) failed (K ERR_NOT_PROCESSED; design 2c): never committed again; the instance's next
+	// writer processes it (the next job's COMMIT kicks first; Recover at a start). *NotProcessed
+	// names the entry.
+	ErrNotProcessed = errors.New("pool: the commit is recorded and not yet processed")
 )
+
+// NotProcessed: an ErrNotProcessed naming the entry recorded.
+type NotProcessed struct {
+	Entry cid.Cid
+	Cause string
+}
+
+func (e *NotProcessed) Error() string {
+	return fmt.Sprintf("%v: entry %s: %s", ErrNotProcessed, e.Entry, e.Cause)
+}
+
+func (e *NotProcessed) Is(target error) bool { return target == ErrNotProcessed }
 
 // Notice: what a kernel raised during a frame for the host to carry out: "emit" or "answered", the
 // dag-cbor value as the kernel sent it (wasm.zig pEmit, pOnAnswer). And one the pool adds itself:

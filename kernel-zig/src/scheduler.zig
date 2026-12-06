@@ -10,19 +10,23 @@
 //                   A refusal is sent back and NOTHING is stored or logged; a read row's handler
 //                   answers as a read-only call; otherwise a READY package {row, principal?,
 //                   scheme?, request, blocks, head} — the blocks the checks named carried in it,
-//                   not written; `head` the instance's state the check read (its log head).
+//                   not written; `head` the instance's state the check read (its log head, its
+//                   step number and the entries processed).
 //   COMMIT(ready)   under the instance's one writer (the runtime is single-threaded; the host runs
 //                   it on the instance's worker): ONE condition on the instance's own state — the
 //                   head is still the check's (design 2b: no recheck), else `again`, nothing
-//                   written — then the blocks written, the entry appended with its `door`, its step
-//                   run to completion, and the one write: the entry and the handler's answer
-//                   returned. A condition the store's commit finds lost (the chain's for a named
-//                   transaction, the host's on what the check read of another source) is `again`
-//                   too, rolled back in place: the host checks the arrival again and commits again.
+//                   written — then WRITE 1: the blocks, the entry appended with its `door` (and the
+//                   transaction it names), saved ALONE (design 2c: nothing of the handler runs
+//                   before it). A condition the store's commit finds lost (the chain's for a named
+//                   transaction, the host's on what the check read of another source) is `again`:
+//                   the entry is not written, the host checks the arrival again and commits again.
+//                   Then, in the same turn, WRITE 2: the saved entry processed as scheduler work
+//                   (its row's handler, every step that sets off), saved on its own; the entry and
+//                   the handler's answer returned when its thread came to rest.
 //
 // The chain (the chain slice, design 2026-12-05): the chain is the host's service, never an app in an
 // instance. A submit is an ordinary row whose checks include `chain.beef` (the host's chain service
-// validating the BEEF); its COMMIT names the transaction in the one write. Every event row is a ping
+// validating the BEEF); its COMMIT names the transaction in write 1, with the entry. Every event row is a ping
 // route: the host's word only wakes it; the kernel's own check reads the fact from its source.
 //
 // A request entry runs its row's handler directly: a kernel operation (objects, head, route,
@@ -31,9 +35,9 @@
 // handler as a thread. The genesis seeds the route table and the grants.
 //
 // Later work is exactly three imports: `launch` (a thread kicked off; the launcher does not wait),
-// `await(x)` (x a fact's name, or a thread's identity: THIS thread resumes, once) and `on(name, fn)`
-// (a function of the app stepped on each fact of that name). A step's way out is `emit`: a
-// broadcast or a fact under the emitting app's name — handed to the host once the step is committed. Nothing outside
+// `await(x)` (x a fact's name, or a thread's identity: the step ends at the call; THIS thread resumes,
+// once) and `on(name, fn)` (a function of the app stepped on each fact of that name). A step's way
+// out is `emit`: a broadcast or a fact under the emitting app's name — handed to the host once the step is committed. Nothing outside
 // is asked mid-step but the signer, a recorded call served from the witness on replay.
 //
 // The kernel's tables: objects (the store), heads (heads.zig), the route table (dispatch.zig) and
@@ -257,6 +261,10 @@ pub const Runtime = struct {
     /// What the request entry being processed answered (COMMIT reads it once the step ran): a kernel
     /// operation's answer, or the request's thread (gpa-owned; replaced by the next).
     answered: ?Answered = null,
+    /// The entry the COMMIT under way saved (write 1) and is processing (write 2): its request's
+    /// answer is the COMMIT's own. A request entry processed by any other write (a leftover from a
+    /// failed write 2, at `start` or a later kick) answers its client through the outbox.
+    committing: ?[]const u8 = null,
 
     const Answered = struct { entry: []u8, thread: ?[]u8 = null, answer: ?Answer = null };
 
@@ -367,7 +375,8 @@ pub const Runtime = struct {
         // WP-K9: only the threads with no update yet — resume_ steps nothing else; reading every thread
         // that rests (errored ones never leave) made a start cost the instance's history.
         for (try rt.store.unstepped(a)) |t| rt.resume_(a, t) catch |err| rt.say("runtime: {s}", .{@errorName(err)});
-        // Saved by the kick that follows a start (its one write).
+        // Saved by the kick that follows a start, which then processes the entries saved and not
+        // yet processed (design 2c: a write 2 cut off), from the stored cursor.
     }
 
     /// A broadcast event (#65): {kind: "broadcast", tx: <cid>, beef?: bytes}.
@@ -687,20 +696,22 @@ pub const Runtime = struct {
         return .{ .ready = try readyValue(a, "event", arrival.get("time").?, rec, name, row, pkg, null, try headOf(a, store)) };
     }
 
-    /// The instance's state as `store` holds it (K-5, design 2b): its log head — the last entry the
-    /// index holds, processed (an index never commits an entry unprocessed) — and the last step it
-    /// recorded (a step made with no new entry, a thread resumed at a start, moves only this). Equal
+    /// The instance's state as `store` holds it (K-5, design 2b): its log head (the last entry the
+    /// index holds), the last step it recorded (a step made with no new entry, a thread resumed at a
+    /// start, moves only this) and the entries processed (design 2c: an entry is saved alone, then
+    /// processed in a write of its own; a check that read between the two loses the head). Equal
     /// heads: the same state of the instance, everything a check read of it.
-    pub const Head = struct { entry: ?[]const u8, steps: i64 };
+    pub const Head = struct { entry: ?[]const u8, steps: i64, processed: i64 };
 
     fn headOf(a: std.mem.Allocator, store: Store) !Head {
-        return .{ .entry = try store.logTip(a), .steps = try store.lastStep() };
+        return .{ .entry = try store.logTip(a), .steps = try store.lastStep(), .processed = try store.cursorGet() };
     }
 
     fn headValue(a: std.mem.Allocator, h: Head) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("entry", cbor.optCid(h.entry) orelse .null);
         try m.put("steps", cbor.int(h.steps));
+        try m.put("processed", cbor.int(h.processed));
         return m.value();
     }
 
@@ -711,11 +722,12 @@ pub const Runtime = struct {
         const e = x.get("entry") orelse return null;
         const entry: ?[]const u8 = if (e == .null) null else Value.cidOf(e) orelse return null;
         const steps = Value.intOf(x.get("steps")) orelse return null;
-        return .{ .entry = entry, .steps = @intCast(steps) };
+        const processed = Value.intOf(x.get("processed")) orelse return null;
+        return .{ .entry = entry, .steps = @intCast(steps), .processed = @intCast(processed) };
     }
 
     fn sameHead(x: Head, y: Head) bool {
-        if (x.steps != y.steps) return false;
+        if (x.steps != y.steps or x.processed != y.processed) return false;
         if (x.entry == null or y.entry == null) return x.entry == null and y.entry == null;
         return std.mem.eql(u8, x.entry.?, y.entry.?);
     }
@@ -724,7 +736,7 @@ pub const Runtime = struct {
     /// scheme?, base? (K2-3, absent when 0), checks, request? | event? (the package as the checks
     /// handed it back, when they rewrote it), blocks: [{cid, bytes?}], tx? (the chain slice: {beef:
     /// <the BEEF's raw block CID>, txid: bytes(32)}, what chain.beef validated), read? (a ping's:
-    /// {source, name, version, cid}), head: {entry: <the log head's CID | null>, steps} (the state the
+    /// {source, name, version, cid}), head: {entry: <the log head's CID | null>, steps, processed} (the state the
     /// check read: COMMIT's one condition on the instance), fuel}.
     fn readyValue(a: std.mem.Allocator, kind: []const u8, time: Value, rec: Value, name: ?[]const u8, row: dispatch.Row, pkg: Pkg, scheme: ?[]const u8, head: Head) !Value {
         var m = cbor.MapBuilder.init(a);
@@ -975,25 +987,28 @@ pub const Runtime = struct {
         /// written and the kernel goes on. `head`: the instance's state is not the one the check read
         /// (found before anything is written); `store`: the store's commit found a condition lost
         /// (-3: the chain's for the named transaction, or the host's on another source's keys the
-        /// check read), the write rolled back in place.
+        /// check read): write 1 dropped, nothing of the handler having run.
         again: Again,
-        /// WP-K2: a save failed (`err`: error.PointerMoved, or the store's error). `entry` null: nothing
-        /// of this COMMIT is in the log (the host may commit the same READY again on a fresh writer);
-        /// `entry` set: the entry IS appended (the log entry is the commit) and its step's effects are
-        /// not saved — the host must not commit it again; the next writer processes it as a leftover.
+        /// WP-K2: a save failed (`err`: error.PointerMoved, or the store's error), and this kernel
+        /// writes nothing more. `entry` null: write 1 failed, nothing of this COMMIT is in the log (the
+        /// host may commit the same READY again on a fresh writer); `entry` set: write 1 saved the
+        /// entry and its processing (write 2) failed — the host must never commit it again; the next
+        /// writer processes it (its first kick, or `start`).
         failed: Failed,
     };
 
-    pub const Failed = struct { err: anyerror };
+    pub const Failed = struct { err: anyerror, entry: ?[]const u8 = null };
     pub const Again = enum { head, store };
 
     /// COMMIT (SPEC 4): the READY package CHECK made, under the instance's one writer. Its one
     /// condition on the instance (K-5, design 2b): the head is still the one the check read, else
     /// `again` (nothing written) — that covers everything the check read of the instance (its row,
     /// its role's grants, a kernel operation's state, the unique map, a ping's subscription and taken
-    /// version). Then the blocks written, the entry appended with its `door`, its step run to
-    /// completion, the one write — the entry and the handler's answer returned; or `again` when the
-    /// store's commit finds a condition lost (rolled back in place). The host calls CHECK
+    /// version), the processing of every earlier entry included (the head's `processed`). Then
+    /// write 1: the blocks, the entry appended with its `door`, the transaction it names — saved
+    /// alone, or `again` when the store's commit finds a condition lost (nothing of it written).
+    /// Then write 2 (design 2c): the saved entry processed — its handler, every step it sets off —
+    /// and saved on its own; the entry and the handler's answer returned. The host calls CHECK
     /// then COMMIT; the READY package is the host's to carry
     /// between them (the host is the kernel's one driver, as it is for the genesis).
     pub fn commit(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
@@ -1016,7 +1031,7 @@ pub const Runtime = struct {
         if (try dispatch.problem(a, row_v)) |bad| return .{ .invalid = try std.fmt.allocPrint(a, "commit: row: {s}", .{bad}) };
         const row = dispatch.rowOf(row_v).?;
         for ([_][]const u8{ "service", "place", "chain" }) |k| if (ready.get(k)) |x| if (x != .null) return .{ .invalid = try std.fmt.allocPrint(a, "commit: {s}: a READY names none (the chain slice)", .{k}) };
-        const head = headOfValue(ready.get("head")) orelse return .{ .invalid = "commit: head: {entry: <cid> | null, steps} (the state the check read)" };
+        const head = headOfValue(ready.get("head")) orelse return .{ .invalid = "commit: head: {entry: <cid> | null, steps, processed} (the state the check read)" };
         if (is_request and !logm.isRequest(rec)) return .{ .invalid = "commit: the record is not a request record" };
         if (!is_request and rec != .map) return .{ .invalid = "commit: an event record is a map" };
         const name: ?[]const u8 = if (is_request) null else Value.str(ready.get("name")) orelse return .{ .invalid = "commit: an event names itself" };
@@ -1044,7 +1059,7 @@ pub const Runtime = struct {
             try blocks.append(cbor.cidv(c));
         };
         // The chain slice: the transaction chain.beef validated (READY.tx) — on a request row whose
-        // checks name chain.beef, its BEEF one raw block READY carries — named on the one write below.
+        // checks name chain.beef, its BEEF one raw block READY carries — named on write 1 below.
         const asks_chain = for (row.checks) |c| {
             if (std.mem.eql(u8, Value.str(c) orelse "", SERVICE_CHECK)) break true;
         } else false;
@@ -1077,8 +1092,8 @@ pub const Runtime = struct {
             rt.say("commit: {s}: the instance moved since the check: check again", .{row.key});
             return .{ .again = .head };
         }
-        // Written (one write, landing at the kick's commit below, or not at all): the blocks, the
-        // record as received, the package as handed back, the entry, its processing.
+        // Write 1 (saved below, alone, or not at all): the blocks, the package as handed back, the
+        // entry, the transaction it names.
         errdefer rt.store.rollback();
         var pit = pending.iterator();
         while (pit.next()) |e| if (!(try rt.store.has(e.key_ptr.*))) try rt.store.putBlock(e.key_ptr.*, e.value_ptr.*);
@@ -1117,27 +1132,32 @@ pub const Runtime = struct {
                 return .{ .refused = refusal(409, r.reason.text(), r.message) };
             },
         };
-        // The chain slice: the one write names the transaction; it lands with the chain's or not at all.
+        // The chain slice: write 1 names the transaction; it lands with the chain's or not at all.
         if (tx) |t| rt.store.chainTx(t.beef) catch |err| {
             rt.store.rollback();
             rt.failed = err;
             return .{ .failed = .{ .err = err } };
         };
-        // The step, to completion, before anything else is admitted; then the one write.
-        rt.clearAnswered();
-        rt.kick();
-        // WP-K2: the write refused or failed (or the entry's processing did not complete): rolled
-        // back — nothing of this COMMIT is in the log; nothing it emitted went out. K-5: a condition
-        // the store found lost (-3) is `again`, rolled back IN PLACE (save: the index's write dropped,
-        // the cursor read again, the outbox discarded; here: the answer dropped) — the kernel goes on.
+        // Write 1, the entry alone (design 2c: nothing of the handler has run). WP-K2: refused or
+        // failed — nothing of this COMMIT is in the log. K-5: a condition the store found lost (-3)
+        // is `again`: nothing was processed, so nothing but the append is undone (save: the
+        // index's write dropped) — the kernel goes on.
+        rt.save();
         if (rt.failed) |err| {
             if (err == error.ConditionLost) {
                 rt.failed = null;
-                rt.clearAnswered();
                 return .{ .again = .store };
             }
             return .{ .failed = .{ .err = err } };
         }
+        // Write 2, in the same turn (before the next arrival is committed): the saved entry
+        // processed as scheduler work — its handler's runnable steps — and saved on its own. A
+        // failure here leaves the entry in the log, unprocessed: the next writer processes it.
+        rt.clearAnswered();
+        rt.committing = entry;
+        rt.kick();
+        rt.committing = null;
+        if (rt.failed) |err| return .{ .failed = .{ .err = err, .entry = entry } };
         const done = rt.answered orelse return .{ .committed = .{ .entry = entry, .state = "none" } };
         defer rt.clearAnswered();
         if (!std.mem.eql(u8, done.entry, entry)) return .{ .committed = .{ .entry = entry, .state = "none" } };
@@ -1208,8 +1228,9 @@ pub const Runtime = struct {
         defer rt.draining = false;
         while (true) {
             rt.drain() catch |err| {
-                // An entry's processing did not complete: the write is not made — no entry lands
-                // without its processing.
+                // An entry's processing did not complete (a kernel failure, not a handler's error):
+                // its write is not made and this kernel writes nothing more; the entry stays in the
+                // log, unprocessed, and the next writer meets it again (its first kick, or `start`).
                 rt.say("runtime: {s}", .{rt.errText(err)});
                 rt.failed = err;
                 break;
@@ -1228,9 +1249,8 @@ pub const Runtime = struct {
         };
         if (rt.failed) |err| {
             rt.store.rollback();
-            rt.cursor = rt.store.cursorGet() catch rt.cursor;
             if (err == error.ConditionLost)
-                rt.say("runtime: the store found a condition of the write lost; nothing of it is written", .{})
+                rt.say("runtime: the store found a condition of the write lost; the entry is not written", .{})
             else
                 rt.say("runtime: the write failed: {s}; nothing of it is written; this kernel writes nothing more", .{@errorName(err)});
             rt.discardOutbox();
@@ -1827,21 +1847,24 @@ pub const Runtime = struct {
         if (awaiters.len == 0) return;
         const ct = (try rt.tipOf(a, child)) orelse return;
         if (!stateIs(ct, "finished") and !stateIs(ct, "errored")) return;
+        const ic = Value.cidOf(ct.get("input")) orelse return error.NotFound;
+        const driver = Ctx{ .cid = ic, .e = try rt.getOrNotFound(a, ic) };
+        for (awaiters) |t| try rt.resolve(a, t, child, ct, driver);
+    }
+
+    /// `t`, waiting on `child` (at rest: its tip `ct`), resumes with `resolved` [{thread, state,
+    /// result, error}], under `driver`.
+    fn resolve(rt: *Runtime, a: std.mem.Allocator, t: []const u8, child: []const u8, ct: Value, driver: Ctx) anyerror!void {
+        const tip = rt.tipOf(a, t) catch null orelse return;
+        if (!stateIs(tip, "waiting") or !cidIn(tip.get("awaits"), child)) return;
         var m = cbor.MapBuilder.init(a);
         try m.put("thread", cbor.cidv(child));
         try m.put("state", ct.get("state"));
         try m.put("result", ct.get("result"));
         try m.put("error", ct.get("error"));
-        const resolved = Value{ .array = try a.dupe(Value, &.{m.value()}) };
-        const ic = Value.cidOf(ct.get("input")) orelse return error.NotFound;
-        const driver = Ctx{ .cid = ic, .e = try rt.getOrNotFound(a, ic) };
-        for (awaiters) |t| {
-            const tip = rt.tipOf(a, t) catch null orelse continue;
-            if (!stateIs(tip, "waiting") or !cidIn(tip.get("awaits"), child)) continue;
-            rt.say("{s} → {s} (awaits the thread)", .{ short(a, child), short(a, t) });
-            rt.step_extra = .{ .key = "resolved", .value = resolved };
-            try rt.step(a, t, driver);
-        }
+        rt.say("{s} → {s} (awaits the thread)", .{ short(a, child), short(a, t) });
+        rt.step_extra = .{ .key = "resolved", .value = .{ .array = try a.dupe(Value, &.{m.value()}) } };
+        try rt.step(a, t, driver);
     }
 
     // ------------------------------------------------------------ program steps
@@ -1902,6 +1925,7 @@ pub const Runtime = struct {
         var after_emitted: []const []const u8 = &.{};
         var after_update: []const u8 = "";
         var after_rested = false;
+        var after_awaits: []const []const u8 = &.{};
         // The step's fuel: one budget for the whole step, read from the genesis at its start.
         var meter = engine.Meter.init(fuelPerStep(rt.genesis));
         // The signer calls the step made, kept even when it fails: an errored update lists them, so
@@ -1941,13 +1965,15 @@ pub const Runtime = struct {
             after_emitted = r.emitted;
             after_update = r.update;
             after_rested = r.rested;
+            after_awaits = r.awaits;
         }
         // A request's thread at rest after its COMMIT returned (it waited first): the host hears once
         // this write is saved (Q-T6: the outbox; a write rolled back answers no one).
         if (after_rested and !rt.stopped and !rt.replaying and rt.peers.on_answer != null) {
             const o = rt.store.getOpt(a, origin);
             if (o != null and rt.isRequestThread(a, o.?)) {
-                const answering = if (rt.answered) |x| x.thread != null and std.mem.eql(u8, x.thread.?, origin) else false;
+                const answering = if (rt.answered) |x| x.thread != null and std.mem.eql(u8, x.thread.?, origin) and
+                    rt.committing != null and std.mem.eql(u8, rt.committing.?, x.entry) else false;
                 if (!answering) try rt.handOverAnswered(origin, Value.cidOf(o.?.get("input")).?);
             }
         }
@@ -1956,6 +1982,12 @@ pub const Runtime = struct {
         // What it launched runs (the launcher does not wait for it).
         for (after_launched) |c| try rt.run(a, c);
         if (after_rested) try rt.rested(a, origin);
+        // Q-T4: it awaits a thread at rest already — resumed at once, in a fresh step under the same
+        // entry (the first such thread it names; a later await of another is answered the same way).
+        for (after_awaits) |c| if ((try rt.tipOf(a, c))) |ct| if (stateIs(ct, "finished") or stateIs(ct, "errored")) {
+            try rt.resolve(a, origin, c, ct, ctx);
+            break;
+        };
     }
 
     /// 0.8.0: a step's log line is a summary, bounded by construction: each list (emitted, launched,
@@ -1976,7 +2008,7 @@ pub const Runtime = struct {
         return k;
     }
 
-    const After = struct { launched: []const []const u8, emitted: []const []const u8 = &.{}, update: []const u8 = "", rested: bool };
+    const After = struct { launched: []const []const u8, emitted: []const []const u8 = &.{}, update: []const u8 = "", rested: bool, awaits: []const []const u8 = &.{} };
 
     /// 0.9.1: a step line's ` · 12.3 ms · fuel 1234567` — the wall-clock time since `t0` (when the
     /// host gave a clock) and the fuel the step used. Text for the line only.
@@ -2113,7 +2145,10 @@ pub const Runtime = struct {
         };
         const state: []const u8 = if (out.exit_code != 0) "errored" else if (st.awaits.items.len > 0 or rests.items.len > 0) "waiting" else "finished";
         const errored = std.mem.eql(u8, state, "errored");
-        for (st.children.items) |c| _ = try rt.store.chainOpen(a, c);
+        // Q-T5: an errored step's launches are dropped, as its emits, head moves and `on` calls are.
+        if (!errored) for (st.children.items) |c| {
+            _ = try rt.store.chainOpen(a, c);
+        };
         var head_updates = std.array_list.Managed([]const u8).init(a);
         if (!errored) for (st.moves.items) |m| try head_updates.append(try heads.advanceHead(a, rt.store, m[0], m[1], .{ .thread = origin, .input = ctx.cid, .at = at }));
         // 0.5.2: the subscriptions the step made, in order (on.zig).
@@ -2133,7 +2168,7 @@ pub const Runtime = struct {
         if (waiting and rests.items.len > 0) try u.put("restsOn", .{ .array = rests.items });
         try u.put("calls", try cbor.cidArray(a, st.calls.items));
         if (!errored) try u.put("emitted", try cbor.cidArray(a, st.emitted.items));
-        try u.put("launched", try cbor.cidArray(a, st.launched.items));
+        try u.put("launched", try cbor.cidArray(a, if (errored) &.{} else st.launched.items));
         try u.put("kept", try cbor.cidArray(a, st.kept.items));
         try u.put("heads", try cbor.cidArray(a, head_updates.items));
         var res = cbor.MapBuilder.init(a);
@@ -2162,7 +2197,7 @@ pub const Runtime = struct {
             try shortList(w, a, st.emitted.items);
         }
         if (st.kept.items.len > 0) try w.print(" · {d} kept", .{st.kept.items.len});
-        if (st.launched.items.len > 0) {
+        if (!errored and st.launched.items.len > 0) {
             try w.appendSlice(" · launched ");
             try shortList(w, a, st.launched.items);
         }
@@ -2183,7 +2218,7 @@ pub const Runtime = struct {
         if (errored) try w.print(" · {s}", .{err_text}) else if (err_text.len > 0) try w.print(" · stderr: {s}", .{err_text});
         rt.say("{s}", .{line.items});
 
-        return .{ .launched = st.launched.items, .emitted = if (errored) &.{} else st.emitted.items, .update = uc, .rested = !waiting };
+        return .{ .launched = if (errored) &.{} else st.launched.items, .emitted = if (errored) &.{} else st.emitted.items, .update = uc, .rested = !waiting, .awaits = if (waiting) st.awaits.items else &.{} };
     }
 
     // -------------------------------------------------- the program host (skein imports)
@@ -2246,14 +2281,16 @@ pub const Runtime = struct {
     }
     /// `await(x)` (SPEC 5): x a THREAD's identity (a binary CID naming a thread origin — one this
     /// step launched, or any other) or a fact's NAME (text: an event name). THIS
-    /// thread resumes, once: when the thread comes to rest for good (input `resolved`), or when a
-    /// fact of that name lands (input `event`). The step ends waiting.
+    /// thread resumes, once: when the thread comes to rest for good (input `resolved`; at once, in
+    /// a fresh step, when it is at rest already — Q-T4), or when a fact of that name lands (input
+    /// `event`). Accepted, the step ends at the call, waiting (Q-T3: program.zig unwinds it). Not in
+    /// an in-VM call: a callee cannot end its caller's step.
     fn hAwait(imp: *program.Imports, x: []const u8) program.Err!void {
         const st = stepOf(imp);
         const a = st.a;
+        if (st.depth > 0) return imp.failWith("await: not in an in-VM call (the step ends at `await`, and a callee cannot end its caller's step): await in the thread's own program");
         if (cidm.parts(x)) |_| {
             if (isThreadIn(st, x)) {
-                if (st.rt.threadAtRest(a, x)) return imp.failFmt("await: thread {s} has come to rest; read its state instead", .{fmtCid(a, x)});
                 for (st.awaits.items) |y| if (std.mem.eql(u8, x, y)) return;
                 return st.awaits.append(try a.dupe(u8, x));
             }
@@ -2561,12 +2598,6 @@ pub const Runtime = struct {
         rt.store.signerRecord(st.origin, st.n, i, rc) catch return imp.failWith("store error");
         try st.calls.append(rc);
         return result;
-    }
-
-    /// Whether `c` is a thread that has come to rest for good (finished or errored).
-    fn threadAtRest(rt: *Runtime, a: std.mem.Allocator, c: []const u8) bool {
-        const tip = (rt.tipOf(a, c) catch return false) orelse return false;
-        return stateIs(tip, "finished") or stateIs(tip, "errored");
     }
 
     // ------------------------------------------------------------ calls (#40)
@@ -3001,13 +3032,17 @@ pub fn commitOutValue(a: std.mem.Allocator, out: Runtime.CommitOut) !?Value {
     return m.value();
 }
 
-/// WP-K2: a failed write as the host frame's `failed` field: {code: "ERR_NOT_APPENDED"} — nothing of
-/// this COMMIT is in the log (an entry is written with its processing or not at all): the same READY
-/// may be committed again on a fresh writer. The frame's `error` is the error's name.
+/// WP-K2: a failed write as the host frame's `failed` field. {code: "ERR_NOT_APPENDED"}: nothing of
+/// this COMMIT is in the log — the same READY may be committed again on a fresh writer. {code:
+/// "ERR_NOT_PROCESSED", entry}: a COMMIT's entry IS saved (write 1) and its processing (write 2)
+/// failed — never committed again; the next writer processes it (design 2c). The frame's `error` is
+/// the error's name.
 pub const FAILED_NOT_APPENDED = "ERR_NOT_APPENDED";
-pub fn failedValue(a: std.mem.Allocator) !Value {
+pub const FAILED_NOT_PROCESSED = "ERR_NOT_PROCESSED";
+pub fn failedValue(a: std.mem.Allocator, entry: ?[]const u8) !Value {
     var m = cbor.MapBuilder.init(a);
-    try m.put("code", cbor.string(FAILED_NOT_APPENDED));
+    try m.put("code", cbor.string(if (entry != null) FAILED_NOT_PROCESSED else FAILED_NOT_APPENDED));
+    if (entry) |e| try m.put("entry", cbor.cidv(e));
     return m.value();
 }
 

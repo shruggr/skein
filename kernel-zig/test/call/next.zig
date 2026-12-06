@@ -59,6 +59,7 @@ const sk = struct {
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
     extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn call(prog: [*]const u8, prog_len: u32, func: [*]const u8, func_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
 };
 
 /// The step's own `events` read of next/ping (`latest` or every row): the rows' `v`, in order.
@@ -114,6 +115,13 @@ fn getValue(a: std.mem.Allocator, c: []const u8) Value {
 
 fn advance(name: []const u8, c: []const u8) void {
     if (sk.advance(name.ptr, @intCast(name.len), c.ptr, @intCast(c.len)) < 0) fail("advance");
+}
+
+/// The tree CID a head names (the test fails when it names none).
+fn headCid(a: std.mem.Allocator, name: []const u8) []u8 {
+    const n = sk.head(name.ptr, @intCast(name.len), &scratch, 0);
+    if (n <= 0) fail("head");
+    return result(a, n, "head");
 }
 
 fn hasHead(a: std.mem.Allocator, name: []const u8) bool {
@@ -203,6 +211,16 @@ pub fn main() u8 {
     const row = args.get("row") orelse Value.null;
     if (std.mem.eql(u8, func, "handle")) {
         const path = Value.str(args.get("path")) orelse "";
+        // Design 2c: a visible run count — a body "counted" says so on stderr (the step's line).
+        if (Value.bytesOf(args.get("body"))) |bd| if (std.mem.eql(u8, bd, "counted")) {
+            std.Io.File.stderr().writeStreamingAll(io(), "counted-run") catch {};
+        };
+        // Design 2c: a handler that fails (exit 1) after moving a head — its error is its own saved
+        // state; the head move is dropped with it.
+        if (std.mem.eql(u8, path, "/boom") or std.mem.eql(u8, path, "/submitboom")) {
+            advance("next/boomed", putValue(a, wrap(a, "boomed", cbor.string(path))));
+            fail("boom");
+        }
         if (std.mem.eql(u8, path, "/spend")) advance("next/spent", putValue(a, wrap(a, "spent", cbor.string(path))));
         if (std.mem.eql(u8, path, "/ping")) _ = result(a, sk.emit(blk: {
             const b = cbor.encode(a, wrap(a, "event", cbor.string("next/ping"))) catch fail("encode");
@@ -266,17 +284,92 @@ pub fn main() u8 {
     if (std.mem.eql(u8, func, "launch")) {
         if (in.get("resolved")) |rs| {
             const first = rs.array[0];
+            // T1: a child that exited 1 — `resolved` says errored, with the message.
+            if (std.mem.eql(u8, Value.str(first.get("state")) orelse "", "errored")) {
+                const em = first.get("error") orelse fail("no error");
+                answer(a, wrap(a, "errored", em.get("message") orelse Value.null));
+                return 0;
+            }
             const res = first.get("result") orelse fail("no result");
             answer(a, wrap(a, "resolved", .{ .bytes = Value.bytesOf(res.get("stdout")) orelse "" }));
             return 0;
         }
         const prog = Value.cidOf(row.get("prog")) orelse fail("the row names no prog");
-        const ac = putValue(a, wrap(a, "fn", cbor.string("child")));
+        const ac = putValue(a, wrap(a, "fn", cbor.string(if (row.get("failchild") != null) "failchild" else "child")));
         const child = result(a, sk.launch(prog.ptr, @intCast(prog.len), ac.ptr, @intCast(ac.len), &scratch, 0), "launch");
-        if (row.get("nowait") == null) if (sk.await(child.ptr, @intCast(child.len)) < 0) fail("await");
+        if (row.get("nowait") != null) {
+            answer(a, wrap(a, "launched", cbor.cidv(child)));
+            return 0;
+        }
+        // Q-T5: a launcher that fails after launching — its launch is dropped.
+        if (row.get("failafter") != null) fail("failafter");
+        // T1: a fact emitted before the await — kept with the step.
+        if (row.get("emitfirst") != null) {
+            const b = cbor.encode(a, wrap(a, "event", cbor.string("next/ping"))) catch fail("encode");
+            _ = result(a, sk.emit(b.ptr, @intCast(b.len), &scratch, 0), "emit");
+        }
+        // T1 (Q-T3): an accepted await ends the step here; nothing after it runs.
+        if (sk.await(child.ptr, @intCast(child.len)) < 0) fail("await");
+        advance("next/after-await", putValue(a, wrap(a, "after", cbor.cidv(child))));
         answer(a, wrap(a, "launched", cbor.cidv(child)));
         return 0;
     }
+    // T1 (Q-T4): await a thread named by the body (its CID's bytes) — at rest already: resumed at once.
+    if (std.mem.eql(u8, func, "awaitthread")) {
+        if (in.get("resolved")) |rs| {
+            const first = rs.array[0];
+            const res = first.get("result") orelse fail("no result");
+            answer(a, wrap(a, "resolved", .{ .bytes = Value.bytesOf(res.get("stdout")) orelse "" }));
+            return 0;
+        }
+        const t = Value.bytesOf(args.get("body")) orelse fail("no body");
+        if (sk.await(t.ptr, @intCast(t.len)) < 0) {
+            answer(a, wrap(a, "error", cbor.string(lastError())));
+            return 0;
+        }
+        fail("await returned");
+    }
+    // T1: launch two, await the first; resumed, await the second (at rest by then: at once); then
+    // answer both results, in order.
+    if (std.mem.eql(u8, func, "launch2")) {
+        const step = Value.intOf(in.get("step")) orelse fail("no step");
+        if (step == 1) {
+            const prog = Value.cidOf(row.get("prog")) orelse fail("the row names no prog");
+            const ac1 = putValue(a, wrap(a, "fn", cbor.string("child")));
+            const c1 = result(a, sk.launch(prog.ptr, @intCast(prog.len), ac1.ptr, @intCast(ac1.len), &scratch, 0), "launch");
+            const ac2 = putValue(a, wrap(a, "fn", cbor.string("child2")));
+            _ = result(a, sk.launch(prog.ptr, @intCast(prog.len), ac2.ptr, @intCast(ac2.len), &scratch, 0), "launch");
+            if (sk.await(c1.ptr, @intCast(c1.len)) < 0) fail("await");
+            fail("await returned");
+        }
+        const tip = getValue(a, Value.cidOf(in.get("tip")) orelse fail("no tip"));
+        const got = Value.bytesOf((in.get("resolved") orelse fail("no resolved")).array[0].get("result").?.get("stdout")) orelse "";
+        if (step == 2) {
+            const c2 = Value.cidOf(tip.get("launched").?.array[1]) orelse fail("no second");
+            advance("next/first", putValue(a, wrap(a, "got", .{ .bytes = got })));
+            if (sk.await(c2.ptr, @intCast(c2.len)) < 0) fail("await");
+            fail("await returned");
+        }
+        const first = getValue(a, headCid(a, "next/first"));
+        var m = cbor.MapBuilder.init(a);
+        m.put("first", first.get("got").?) catch fail("oom");
+        m.put("second", .{ .bytes = got }) catch fail("oom");
+        answer(a, m.value());
+        return 0;
+    }
+    // P-4: an await inside an in-VM call (the callee `awaitin`): refused; the caller answers what it got.
+    if (std.mem.eql(u8, func, "awaitcall")) {
+        const prog = Value.cidOf(row.get("prog")) orelse fail("the row names no prog");
+        const f = "awaitin";
+        const n = sk.call(prog.ptr, @intCast(prog.len), f.ptr, f.len, &scratch, 0, &scratch, 0);
+        answer(a, wrap(a, "called", .{ .bytes = result(a, n, "call") }));
+        return 0;
+    }
+    if (std.mem.eql(u8, func, "child2")) {
+        std.Io.File.stdout().writeStreamingAll(io(), "child2") catch {};
+        return 0;
+    }
+    if (std.mem.eql(u8, func, "failchild")) fail("failchild");
     if (std.mem.eql(u8, func, "child")) {
         std.Io.File.stdout().writeStreamingAll(io(), "child") catch {};
         return 0;
@@ -390,6 +483,9 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
             const c = putValue(a, items[items.len - 1].get("record") orelse Value.null);
             write(a, wrap(a, "pass", wrap(a, "blocks", .{ .array = a.dupe(Value, &.{cbor.cidv(c)}) catch fail("oom") })));
         }
+    } else if (std.mem.eql(u8, func, "awaitin")) {
+        const name = "next/ping";
+        if (sk.await(name.ptr, name.len) < 0) write(a, wrap(a, "refused", cbor.string(lastError()))) else write(a, wrap(a, "accepted", Value.null));
     } else if (std.mem.eql(u8, func, "fakepass")) {
         write(a, wrap(a, "pass", wrap(a, "txid", .{ .bytes = &([_]u8{7} ** 32) })));
     } else if (std.mem.eql(u8, func, "read")) {

@@ -44,13 +44,13 @@ var (
 
 // joined: a writer's store id as the kernel holds it. A batch that names a transaction (ChainTx)
 // is committed with the chain's part (Config.Chain.Join, from the BEEF block named, read from the
-// batch) or not at all: one write, and the chain's refusal is the store's (ErrRefused: the kernel's
-// -3; nothing of the batch written, its blocks included).
+// batch) or not at all: one write (a COMMIT's write 1), and the chain's refusal is the store's
+// (ErrRefused: the kernel's -3; nothing of the batch written, its blocks included).
 type joined struct {
 	store.Store
 	c     *call
 	tx    []byte        // the BEEF block's CID the open batch names
-	moved bool          // the open batch moves `log`
+	moved bool          // the open batch moves `log` to a new entry (a COMMIT's write 1)
 	reads []store.Range // the CHECK's reads of other sources: conditions of the write that moves `log`
 }
 
@@ -63,7 +63,9 @@ func (j *joined) SetPointer(name string, cid, expected []byte) error {
 	if err := j.Store.SetPointer(name, cid, expected); err != nil {
 		return err
 	}
-	if name == "log" {
+	// `log` set to the value it holds is no move: an entry's processing (write 2, design 2c), which
+	// names no transaction and takes none of the CHECK's reads.
+	if name == "log" && !bytes.Equal(cid, expected) {
 		j.moved = true
 	}
 	return nil
@@ -97,8 +99,8 @@ func (j *joined) ChainTx(cid []byte) error {
 	return nil
 }
 
-// Commit: the batch; when it moves `log`, with the CHECK's reads as conditions; with the chain's
-// part when it names a transaction.
+// Commit: the batch; when it moves `log` (a COMMIT's write 1: the entry alone), with the CHECK's
+// reads as conditions; with the chain's part when it names a transaction.
 func (j *joined) Commit() error {
 	tx, moved := j.tx, j.moved
 	j.reset()

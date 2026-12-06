@@ -362,10 +362,15 @@ export fn skein_state() i32 {
 /// WP-K2: a failed write's frame — `{error: <the error's name>, rejected: null, failed: {code:
 /// "ERR_NOT_APPENDED"}}` (scheduler.zig failedValue): nothing of it is written.
 fn replyFailed(a: std.mem.Allocator, err: anyerror) i32 {
+    return replyFailedAt(a, err, null);
+}
+
+/// A failed write; `entry` set: a COMMIT whose entry IS saved (write 1) and whose processing failed.
+fn replyFailedAt(a: std.mem.Allocator, err: anyerror, entry: ?[]const u8) i32 {
     var m = cbor.MapBuilder.init(a);
     m.put("error", cbor.string(@errorName(err))) catch return -1;
     m.put("rejected", .null) catch return -1;
-    m.put("failed", scheduler.failedValue(a) catch return -1) catch return -1;
+    m.put("failed", scheduler.failedValue(a, entry) catch return -1) catch return -1;
     return setValue(a, m.value());
 }
 
@@ -410,7 +415,7 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     if (r.failed) |err| for ([_][]const u8{ "append", "start", "drain", "rebuild" }) |w| {
         if (eq(u8, op, w)) return replyFailed(a, err);
     };
-    // Entry 0 appended and processed: one write (format 14), as boot makes it.
+    // Entry 0 appended and processed: one write, as boot makes it (a boot is not a request).
     if (eq(u8, op, "append")) return switch (r.appendGenesis(a, v) catch |err| {
         if (r.failed != null) return replyFailed(a, err);
         return err;
@@ -435,9 +440,10 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         return reply(a, null, out.invalid, null);
     }
     if (eq(u8, op, "commit")) {
-        // COMMIT (SPEC 4): the entry written and its step run to completion here — {committed} | {refused}.
+        // COMMIT (SPEC 4): the entry saved alone, then processed in a write of its own (design 2c) —
+        // {committed} | {refused} | {again}.
         const out = try r.commit(a, v);
-        if (out == .failed) return replyFailed(a, out.failed.err);
+        if (out == .failed) return replyFailedAt(a, out.failed.err, out.failed.entry);
         if (try scheduler.commitOutValue(a, out)) |x| return reply(a, x, null, null);
         return reply(a, null, out.invalid, null);
     }

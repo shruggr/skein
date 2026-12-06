@@ -18,7 +18,8 @@ import (
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
-// No recheck (design-agreed-2026-12-05 section 2b): a commit is one conditional write; when it loses
+// No recheck (design-agreed-2026-12-05 section 2b): a commit's write 1 (its entry) is one conditional
+// write; when it loses
 // (the kernel's `again`), the CHECK runs again on the same arrival inside the writer's turn, and its
 // answer is the truth.
 

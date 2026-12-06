@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ipfs/go-cid"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store"
@@ -90,7 +91,7 @@ func (c *call) frame(always bool, f func() (kernel.Reply, error)) (kernel.Reply,
 }
 
 // failed: after a WRITER frame that answered K2's `failed` or whose kernel died (an `again` is not
-// one: the kernel rolled its save back in place, its emits with it), one `failed` notice after that frame's own: the kernel may have discarded emits of saves
+// one: the kernel dropped its write 1, and nothing had run), one `failed` notice after that frame's own: the kernel may have discarded emits of saves
 // that did commit (kernel-zig/src/scheduler.zig kick: the whole outbox is dropped when a later save
 // of the same kick fails, and a dead kernel's outbox is gone), so a consumer must not rely on having
 // seen them: it reads again what it follows of the instance.
@@ -183,9 +184,10 @@ var ErrContended = fmt.Errorf("%w: the store kept changing under it", ErrNotAppe
 // kernel answers `again` (nothing written: the log head moved since the CHECK, or the store refused a
 // condition) the CHECK runs again on arrival HERE, inside this writer's turn, and its answer is the
 // truth: a refusal is what the caller gets; a READY is committed again — once for a moved head, at
-// most MaxReruns times for the store (then ErrContended). A COMMIT that fails writes nothing (format
-// 14: the entry and its processing are one write): ERR_NOT_APPENDED, and the same READY is committed
-// once more on a fresh writer; failing again: ErrNotAppended.
+// most MaxReruns times for the store (then ErrContended). A COMMIT saves its entry alone (write 1),
+// then processes it (write 2; format 16, design 2c). Write 1 failing writes nothing: ERR_NOT_APPENDED,
+// and the same READY is committed once more on a fresh writer; failing again: ErrNotAppended. Write 2
+// failing: the entry is recorded — a *NotProcessed, never committed again.
 func (w *Writer) Commit(arrival any, checked kernel.Reply) (Committed, error) {
 	c := w.c
 	ready, err := readyIn(checked)
@@ -226,6 +228,18 @@ func (w *Writer) Commit(arrival any, checked kernel.Reply) (Committed, error) {
 	}
 }
 
+// notProcessed: a COMMIT's ERR_NOT_PROCESSED as a *NotProcessed; nil for any other answer.
+func notProcessed(r kernel.Reply) *NotProcessed {
+	if r.Failed == nil || r.Failed.Code != kernel.FailedNotProcessed {
+		return nil
+	}
+	e, err := cid.Cast(r.Failed.Entry)
+	if err != nil {
+		return &NotProcessed{Cause: fmt.Sprintf("%s (the entry named is not a CID: %v)", r.Error, err)}
+	}
+	return &NotProcessed{Entry: e, Cause: r.Error}
+}
+
 // readyIn: the READY of a CHECK's answer; an error when it answered anything else.
 func readyIn(checked kernel.Reply) (dagcbor.Raw, error) {
 	if checked.Error != "" {
@@ -258,8 +272,8 @@ func againOf(r kernel.Reply) string {
 	return k
 }
 
-// commit: one COMMIT of ready, reads the write's conditions; ERR_NOT_APPENDED once more on a fresh
-// writer.
+// commit: one COMMIT of ready, reads the conditions of its write 1; ERR_NOT_APPENDED once more on a
+// fresh writer; ERR_NOT_PROCESSED (the entry recorded) a *NotProcessed, the writer made fresh.
 func (w *Writer) commit(ready dagcbor.Raw, reads []store.Range) (kernel.Reply, error) {
 	c := w.c
 	if c.reopen == nil {
@@ -274,6 +288,9 @@ func (w *Writer) commit(ready dagcbor.Raw, reads []store.Range) (kernel.Reply, e
 	if err != nil {
 		return kernel.Reply{}, err
 	}
+	if np := notProcessed(r); np != nil {
+		return kernel.Reply{}, errors.Join(np, c.fresh())
+	}
 	if r.Failed != nil && r.Failed.Code == kernel.FailedNotAppended {
 		first := r.Error
 		if err := c.ctx.Err(); err != nil {
@@ -285,6 +302,9 @@ func (w *Writer) commit(ready dagcbor.Raw, reads []store.Range) (kernel.Reply, e
 		}
 		if r, err = once(); err != nil {
 			return kernel.Reply{}, err
+		}
+		if np := notProcessed(r); np != nil {
+			return kernel.Reply{}, errors.Join(np, c.fresh())
 		}
 		if r.Failed != nil && r.Failed.Code == kernel.FailedNotAppended {
 			return kernel.Reply{}, errors.Join(fmt.Errorf("%w: %s, then %s", ErrNotAppended, first, r.Error), c.fresh())

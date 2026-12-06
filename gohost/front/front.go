@@ -378,6 +378,17 @@ func (f *Front) failed(w http.ResponseWriter, client context.Context, h, what st
 		writeError(w, http.StatusServiceUnavailable, "ERR_BUSY", "the host was too busy for this request; nothing was recorded")
 	case errors.Is(err, pool.ErrNotAppended):
 		writeError(w, http.StatusServiceUnavailable, "ERR_NOT_APPENDED", "nothing was recorded; send it again")
+	case errors.Is(err, pool.ErrNotProcessed):
+		// Design 2c: the request IS recorded (its write 1); its processing failed and the instance's
+		// next writer does it. Accepted, naming the entry; never "send it again".
+		f.log.Error("front: a recorded request was not processed", "handle", h, "during", what, "error", err)
+		var np *pool.NotProcessed
+		errors.As(err, &np)
+		var entry cid.Cid
+		if np != nil {
+			entry = np.Entry
+		}
+		writeAccepted(w, "recorded; its processing failed here and is finished by the instance's next writer", entry, cid.Undef)
 	case errors.Is(err, pool.ErrClosed):
 		writeError(w, http.StatusServiceUnavailable, "ERR_STOPPING", "the host is stopping")
 	case errors.Is(err, pool.ErrStopped): // stopped after known(): as known() answers a stopped one
