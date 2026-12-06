@@ -288,6 +288,22 @@ func (p *Pool) Boot(ctx context.Context, handle string, src store.Store, args []
 	return out, err
 }
 
+// Exclusive runs fn on handle's queue — after every job of handle queued before it, while none other
+// runs — with no kernel and whether or not the host has stopped handle: the host's removal of an
+// instance deletes its set there (design section 8). fn must not call the pool. A view running on the
+// handle reads its own snapshot and finishes.
+func (p *Pool) Exclusive(ctx context.Context, handle string, fn func() error) error {
+	if err := p.enter(); err != nil {
+		return err
+	}
+	defer p.running.Done()
+	if err := p.acquire(ctx, handle); err != nil {
+		return err
+	}
+	defer p.release(handle)
+	return fn()
+}
+
 // Rebuild: the instance's index rebuilt from its log on its queue (plan-facts-index R-c4: the kernel's
 // `rebuild` op — the keys cleared in one write, then every entry indexed and processed again, one
 // write each, with the signer's recorded answers and nothing emitted). Never run at open. A rebuild

@@ -85,10 +85,8 @@ func TestBinaryOnboard(t *testing.T) {
 	script := filepath.Join("testdata", "onboard.mjs")
 
 	// 1. The binary: the reads, the refusals, and A's registration answered 202 (no certifier runs).
-	p := runHost(t, bin, "-home", home, "-answer-wait", "2s")
-	if out, err := exec.Command(bin, "create", "-home", home, obHandle, img).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"accounts"`) {
-		t.Fatalf("create: %v %s", err, out)
-	}
+	p := runHost(t, bin, "-home", home, "-answer-wait", "2s", "-image", obHandle+"="+img)
+	hostCreate(t, p.addr, obHandle, obHandle)
 	_, port, _ := net.SplitHostPort(p.addr)
 	origin := "http://" + obHandle + ".localhost:" + port
 	out1 := obHarness(t, node, script, origin, modules, cfg("binary-1"))

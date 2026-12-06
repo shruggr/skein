@@ -4,7 +4,9 @@ package host
 // running that overlay topic. Not that we delete it, but it does not serve or wake or anything"). An
 // instance is running or stopped. The state is the HOST's record beside the instance record —
 // StoppedKey(handle), present while stopped — never a fact in the instance (a stopped instance is never
-// woken, so it cannot be asked to start itself). It survives a restart.
+// woken, so it cannot be asked to start itself). It survives a restart. In the stock host a stop and a
+// start are the host instance's facts (hosting.go), applied through these calls; a product stops its
+// instances from its own host instance's facts through the same calls.
 //
 // While stopped: the pool runs nothing on it (pool.Config.Stopped: no step, check or view; calls already
 // running finish); the front answers it as a handle that is no instance here; the follower does not
@@ -35,6 +37,9 @@ const (
 
 // stoppedTag: the host record of a stopped instance, 's' ‖ handle (dag-cbor {}).
 const stoppedTag = 's'
+
+// stoppedValue: the stopped record's value.
+var stoppedValue = dagcbor.MustEncode(map[string]any{})
 
 // StoppedKey: the host record that marks handle stopped.
 func StoppedKey(handle string) []byte { return append([]byte{stoppedTag}, handle...) }
@@ -77,8 +82,11 @@ func (h *Host) stateCheck(handle string) error {
 }
 
 // StopInstance: handle stopped (see the file comment); stopping a stopped one changes nothing. An
-// unknown handle: boot.ErrNoInstance.
+// unknown handle: boot.ErrNoInstance; the host instance: ErrHostInstance.
 func (h *Host) StopInstance(ctx context.Context, handle string) error {
+	if handle == h.hostHandle {
+		return fmt.Errorf("%w: %q", ErrHostInstance, handle)
+	}
 	h.stateOp.Lock()
 	defer h.stateOp.Unlock()
 	if err := h.stateCheck(handle); err != nil {
@@ -87,7 +95,7 @@ func (h *Host) StopInstance(ctx context.Context, handle string) error {
 	if h.Stopped(handle) {
 		return nil
 	}
-	if err := h.st.PutRecords(store.KV{Key: StoppedKey(handle), Value: dagcbor.MustEncode(map[string]any{})}); err != nil {
+	if err := h.st.PutRecords(store.KV{Key: StoppedKey(handle), Value: stoppedValue}); err != nil {
 		return fmt.Errorf("host: recording %s stopped: %w", handle, err)
 	}
 	h.setStopped(handle, true)

@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -115,6 +113,8 @@ type opt struct {
 	hostNames  map[string]string                     // Config.HostNames (H2)
 	dflt       string                                // Config.DefaultInstance (K3)
 	keyName    string                                // Config.KeyName (a shared host's one name)
+	images     map[string]string                     // Config.Images (the images a create may name)
+	hostInst   string                                // Config.HostInstance
 }
 
 func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
@@ -133,7 +133,8 @@ func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
 		log = quiet
 	}
 	v.cfg = Config{Home: home, Listen: listen, Runtime: b.New, Kernels: 4, Log: log,
-		Broadcaster: v.rec, AnswerWait: o.answerWait, Notices: o.notices, HostNames: o.hostNames, DefaultInstance: o.dflt, KeyName: o.keyName}
+		Broadcaster: v.rec, AnswerWait: o.answerWait, Notices: o.notices, HostNames: o.hostNames, DefaultInstance: o.dflt, KeyName: o.keyName,
+		Images: o.images, HostInstance: o.hostInst}
 	v.start()
 	t.Cleanup(func() { v.stop() })
 	return v
@@ -350,32 +351,6 @@ func has(b []byte, parts ...string) bool {
 		}
 	}
 	return true
-}
-
-// adminPost: POST /instances over the admin socket at sock (what cmd/skein create sends).
-func adminPost(sock, handle, image string) ([]byte, error) {
-	return adminPostBody(sock, map[string]any{"handle": handle, "image": image})
-}
-
-// adminPostBody: POST /instances with body (JSON) over the admin socket at sock.
-func adminPostBody(sock string, body map[string]any) ([]byte, error) {
-	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
-	}}}
-	req, err := json.Marshal(body)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.Post("http://skein/instances", "application/json", bytes.NewReader(req))
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
-	if err == nil && resp.StatusCode != http.StatusCreated {
-		err = fmt.Errorf("admin: %d %s", resp.StatusCode, b)
-	}
-	return b, err
 }
 
 // tipOf: h's log tip.

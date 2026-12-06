@@ -17,8 +17,10 @@ import (
 	"testing"
 	"time"
 
+	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
+	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
@@ -117,10 +119,12 @@ func (p *proc) wait(t *testing.T) int {
 	return p.cmd.ProcessState.ExitCode()
 }
 
-// The binary as a process: version; run on a fresh home; create an instance of
-// the chain slice's fixture app txstatus through the admin socket with `skein create` (a relative
-// image path); one HTTP request; a clean stop (exit 0, the socket gone); a new run on the home; two
-// signals (the next run starts); create with no host running.
+// The binary as a process: version; run on a fresh home (its first start boots the host instance);
+// an instance of the chain slice's fixture app txstatus made by a signed create to the host instance
+// (go-sdk's BRC-104 client, its first claimant; the image named as the run was given it, -image with a
+// relative folder); one HTTP request; stopped and started by signed requests (an unknown handle: 404);
+// a clean stop (exit 0, no socket in the home); `skein create` is no command; a new run on the home;
+// two signals (the next run starts).
 func TestBinary(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("signals")
@@ -138,16 +142,13 @@ func TestBinary(t *testing.T) {
 	t.Logf("version:\n%s", out)
 
 	home := filepath.Join(t.TempDir(), "home")
-	p := runHost(t, bin, "-home", home)
 	wd, _ := os.Getwd()
 	rel, err := filepath.Rel(wd, tsImage(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := exec.Command(bin, "create", "-home", home, "ov", rel)
-	if out, err := c.CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"ov"`) {
-		t.Fatalf("create: %v %s", err, out)
-	}
+	p := runHost(t, bin, "-home", home, "-image", "ts="+rel)
+	af := hostCreate(t, p.addr, "ov", "ts")
 	// The app's read row (it holds nothing of this txid: its own 404, naming the txid).
 	read := "/@ov/txstatus/tx/" + strings.Repeat("00", 32)
 	status := func() (int, string) {
@@ -162,33 +163,45 @@ func TestBinary(t *testing.T) {
 	if st, body := status(); st != 404 || !strings.Contains(body, strings.Repeat("00", 32)) {
 		t.Fatalf("%d %s", st, body)
 	}
-	// H5: `skein stop` and `skein start` over the admin socket; an unknown handle is an error.
-	if out, err := exec.Command(bin, "stop", "-home", home, "ov").CombinedOutput(); err != nil || !strings.Contains(string(out), `"stopped":true`) {
-		t.Fatalf("stop: %v %s", err, out)
+	// Stop and start as signed requests to the host instance; an unknown handle is 404.
+	until := func(what string, cond func() bool) {
+		for end := time.Now().Add(10 * time.Second); !cond(); time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("not within 10 s: %s", what)
+			}
+		}
 	}
-	if st, body := status(); st != 404 || !strings.Contains(body, "ERR_NO_INSTANCE") {
-		t.Fatalf("a stopped instance answered %d %s", st, body)
+	if st, body := hostReq(t, af, p.addr, "/host/stop", `{"handle":"ov"}`); st != 200 || !strings.Contains(body, `"stopped"`) {
+		t.Fatalf("stop: %d %s", st, body)
 	}
-	if out, err := exec.Command(bin, "stop", "-home", home, "nobody").CombinedOutput(); err == nil || !strings.Contains(string(out), "no such instance") {
-		t.Fatalf("stop of an unknown handle: %v %s", err, out)
+	until("ov stopped", func() bool { _, body := status(); return strings.Contains(body, "ERR_NO_INSTANCE") })
+	if st, body := hostReq(t, af, p.addr, "/host/stop", `{"handle":"nobody"}`); st != 404 || !strings.Contains(body, "ERR_NO_INSTANCE") {
+		t.Fatalf("stop of an unknown handle: %d %s", st, body)
 	}
-	if out, err := exec.Command(bin, "start", "-home", home, "ov").CombinedOutput(); err != nil || !strings.Contains(string(out), `"stopped":false`) {
-		t.Fatalf("start: %v %s", err, out)
+	if st, body := hostReq(t, af, p.addr, "/host/start", `{"handle":"ov"}`); st != 200 || !strings.Contains(body, `"running"`) {
+		t.Fatalf("start: %d %s", st, body)
 	}
-	if st, body := status(); st != 404 || !strings.Contains(body, strings.Repeat("00", 32)) {
-		t.Fatalf("a started instance answered %d %s", st, body)
-	}
+	until("ov started", func() bool {
+		st, body := status()
+		return st == 404 && strings.Contains(body, strings.Repeat("00", 32))
+	})
 	p.cmd.Process.Signal(syscall.SIGTERM)
 	if code := p.wait(t); code != 0 {
 		t.Fatalf("exit %d\n%s", code, p.log)
 	}
-	if _, err := os.Stat(filepath.Join(home, "host.sock")); err == nil {
-		t.Fatal("the socket is left")
+	if ents, err := os.ReadDir(home); err == nil {
+		for _, e := range ents {
+			if e.Type()&os.ModeSocket != 0 {
+				t.Fatalf("a socket in the home: %s", e.Name())
+			}
+		}
 	}
-	// create with no host running
-	c = exec.Command(bin, "create", "-home", home, "ov2", rel)
-	if out, err := c.CombinedOutput(); err == nil || !strings.Contains(string(out), "no host is running") {
-		t.Fatalf("create with no host: %v %s", err, out)
+	// the CLI's create, stop and start are gone (the host instance does those jobs)
+	for _, cmd := range []string{"create", "stop", "start"} {
+		c := exec.Command(bin, cmd, "-home", home, "ov2", rel)
+		if out, err := c.CombinedOutput(); c.ProcessState.ExitCode() != 2 || !strings.Contains(string(out), "unknown command") {
+			t.Fatalf("skein %s: %v %s", cmd, err, out)
+		}
 	}
 	// a new run on the home (the LOCK released). A request still sending its body holds the stop
 	// in its grace; a second signal then exits at once (1), the store not closed.
@@ -221,10 +234,10 @@ func TestBinary(t *testing.T) {
 }
 
 // The OpNS app (skein-opns, SKEIN_OPNS_DIR: unset → skipped, set but unusable → failed) through the
-// built binary: `skein run`, `skein create opns <the app's own image folder>`
-// (its image/: the default image's rows, apps.json installing ../zig-out/dist/opns, which `zig build
-// dist` writes), claimed and its topic and lookup registered over HTTP by go-sdk's BRC-104 client at
-// the host name opns.localhost (skein-opns 0.2.0 configures nothing: a topic is served only once root
+// built binary: `skein run -image opns=<the app's own image folder>` (its image/: the default image's
+// rows, apps.json installing ../zig-out/dist/opns, which `zig build dist` writes), created by a signed
+// request to the host instance and its topic and lookup registered over HTTP by the same go-sdk
+// BRC-104 client (its root) at the host name opns.localhost (skein-opns 0.2.0 configures nothing: a topic is served only once root
 // registers it), then its reads over HTTP by /@opns/… and by the host name opns.localhost. The binary
 // feeds its chain no headers (regtest), so the mined genesis is refused by the chain (400 ERR_BEEF)
 // and the mining frontier stays empty. Skipped until step 5 ports the app (apptest.NotPorted).
@@ -245,13 +258,10 @@ func TestBinaryOpNS(t *testing.T) {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
 	home := filepath.Join(t.TempDir(), "home")
-	p := runHost(t, bin, "-home", home)
-	c := exec.Command(bin, "create", "-home", home, "opns", img)
-	if out, err := c.CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"opns"`) {
-		t.Fatalf("create: %v %s", err, out)
-	}
+	p := runHost(t, bin, "-home", home, "-image", "opns="+img)
+	af := hostCreate(t, p.addr, "opns", "opns")
 	_, port, _ := net.SplitHostPort(p.addr)
-	setUpHTTP(t, p.addr, "http://opns.localhost:"+port, apptest.OpnsRegistrations)
+	setUpHTTP(t, af, "http://opns.localhost:"+port, apptest.OpnsRegistrations)
 	get := func(host, path string) (int, string) {
 		t.Helper()
 		req, _ := http.NewRequest("GET", "http://"+p.addr+path, nil)
@@ -320,4 +330,46 @@ func TestUnknownCommand(t *testing.T) {
 	if cli([]string{"nope"}, io.Discard, &b) != 2 || !strings.Contains(b.String(), "unknown command") {
 		t.Fatal(b.String())
 	}
+}
+
+// hostCreate: handle made on the running binary at addr through its host instance (design section 8):
+// go-sdk's BRC-104 client claims the host instance (a fresh home's: its first claimant is root) and
+// asks POST /host/create {handle, image} (image: a name the run was given with -image); then waited for
+// until the instance's card answers. The client (root of both) is returned.
+func hostCreate(t *testing.T, addr, handle, image string) *authhttp.AuthFetch {
+	t.Helper()
+	af, _ := goClient(addr)
+	_, port, _ := net.SplitHostPort(addr)
+	st, body, err := goFetch(t, af, "POST", "http://host.localhost:"+port+"/kernel/claim", &authhttp.SimplifiedFetchRequestOptions{
+		Headers: map[string]string{"content-type": "application/octet-stream"}, Body: dagcbor.MustEncode(map[string]any{})})
+	if err != nil || st != 200 {
+		t.Fatalf("the claim of the host instance: %d %s %v", st, body, err)
+	}
+	if st, body := hostReq(t, af, addr, "/host/create", fmt.Sprintf(`{"handle":%q,"image":%q}`, handle, image)); st != 200 {
+		t.Fatalf("create %s: %d %s", handle, st, body)
+	}
+	for end := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		resp, err := http.Get("http://" + addr + "/@" + handle + "/.well-known/skein")
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == 200 {
+				return af
+			}
+		}
+		if time.Now().After(end) {
+			t.Fatalf("%s not made within 30 s", handle)
+		}
+	}
+}
+
+// hostReq: a signed POST of body (JSON) to the host instance's path at the binary at addr.
+func hostReq(t *testing.T, af *authhttp.AuthFetch, addr, path, body string) (int, string) {
+	t.Helper()
+	_, port, _ := net.SplitHostPort(addr)
+	st, ans, err := goFetch(t, af, "POST", "http://host.localhost:"+port+path, &authhttp.SimplifiedFetchRequestOptions{
+		Headers: map[string]string{"content-type": "application/json"}, Body: []byte(body)})
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	return st, ans
 }

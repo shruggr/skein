@@ -34,7 +34,7 @@ func TestWalk(t *testing.T) {
 	os.MkdirAll(filepath.Join(dir, "empty", "deeper"), 0o755)
 
 	s := newSource()
-	l, err := s.walk(dir)
+	l, err := walkDir(s, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,27 +65,27 @@ func TestWalk(t *testing.T) {
 	// a symlinked root is followed
 	link := filepath.Join(d, "link")
 	os.Symlink(dir, link)
-	if l2, err := newSource().walk(link); err != nil || len(l2) != len(l) {
+	if l2, err := walkDir(newSource(), link); err != nil || len(l2) != len(l) {
 		t.Fatalf("%d %v", len(l2), err)
 	}
 	// a symlink inside, a fifo, a missing root, a file as root
 	var fe *FolderError
 	os.Symlink(filepath.Join(dir, "etc", "app.json"), filepath.Join(dir, "etc", "link"))
-	if _, err := newSource().walk(dir); !errors.As(err, &fe) {
+	if _, err := walkDir(newSource(), dir); !errors.As(err, &fe) {
 		t.Fatal(err)
 	}
 	os.Remove(filepath.Join(dir, "etc", "link"))
 	if err := syscall.Mkfifo(filepath.Join(dir, "fifo"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := newSource().walk(dir); !errors.As(err, &fe) || fe.Why != "not a regular file" {
+	if _, err := walkDir(newSource(), dir); !errors.As(err, &fe) || fe.Why != "not a regular file" {
 		t.Fatal(err)
 	}
 	os.Remove(filepath.Join(dir, "fifo"))
-	if _, err := newSource().walk(filepath.Join(d, "none")); !errors.As(err, &fe) {
+	if _, err := walkDir(newSource(), filepath.Join(d, "none")); !errors.As(err, &fe) {
 		t.Fatal(err)
 	}
-	if _, err := newSource().walk(filepath.Join(dir, "etc", "app.json")); !errors.As(err, &fe) || fe.Why != "not a directory" {
+	if _, err := walkDir(newSource(), filepath.Join(dir, "etc", "app.json")); !errors.As(err, &fe) || fe.Why != "not a directory" {
 		t.Fatal(err)
 	}
 }
@@ -95,7 +95,7 @@ func TestSource(t *testing.T) {
 	dir := t.TempDir()
 	write(t, filepath.Join(dir, "f"), "first")
 	s := newSource()
-	if _, err := s.walk(dir); err != nil {
+	if _, err := walkDir(s, dir); err != nil {
 		t.Fatal(err)
 	}
 	c := gitCID(t, []byte("first"))
@@ -127,4 +127,13 @@ func TestSource(t *testing.T) {
 	if _, _, err := s.Get(c.Bytes()); err == nil {
 		t.Error("a grown file was answered")
 	}
+}
+
+// walkDir: the walk of the folder dir on disk (an absolute path), as Folder gives it.
+func walkDir(s *source, dir string) ([]any, error) {
+	im, err := Folder(dir)
+	if err != nil {
+		return nil, err
+	}
+	return s.walk(im, im.Root)
 }

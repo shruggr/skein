@@ -21,8 +21,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"os"
-	"path/filepath"
+	"path"
 	"slices"
 	"sync"
 	"time"
@@ -105,25 +104,33 @@ func (m *Maker) unclaim(h string) {
 	m.mu.Unlock()
 }
 
-// Create makes the instance handle from the image folder (an absolute path). An install entry the
-// kernel asks for is the folder the entry's text names, taken relative to the image folder (as is
-// when absolute). The answer is the made Instance, or: ErrExists, ErrCreating,
-// a *FolderError, the kernel's *kernel.Refusal as given (a rule's text, or "boot: <Error>" when a
-// save failed), or another error (the store, the keys, a dead kernel). Whatever the answer, a set
-// the attempt left with a `log` pointer and no record has been deleted again.
+// Create makes the instance handle from the image folder (an absolute path): Make over Folder(image).
 func (m *Maker) Create(ctx context.Context, handle, image string) (Instance, error) {
 	return m.CreateGranting(ctx, handle, image, nil)
 }
 
-// CreateGranting: Create, with grants added to the image's etc/config.json as the kernel reads it
-// ({role: [identity key hex, …]}, each key added to the role's list when not in it already; the file
-// made when the image has none). The folder on disk is not written: the kernel is handed the changed
-// file in its place. The host uses it to grant its own service keys a role at the making of an
-// instance it makes itself (STATUS.md, 2026-11-14: "A host MAY write the grant at creation"). Nil or empty grants: exactly Create.
+// CreateGranting: Create, with grants (Make).
 func (m *Maker) CreateGranting(ctx context.Context, handle, image string, grants map[string][]string) (Instance, error) {
-	if !filepath.IsAbs(image) {
-		return Instance{}, &FolderError{image, "the image folder must be an absolute path"}
+	im, err := Folder(image)
+	if err != nil {
+		return Instance{}, err
 	}
+	return m.Make(ctx, handle, im, grants)
+}
+
+// Make makes the instance handle from the image im — the one boot path: a folder on disk is
+// Folder's, the stock host's own image is embedded (gohost/hostimage). An install entry the kernel
+// asks for is the folder the entry's text names, taken relative to the image folder (Image). grants
+// are added to the image's etc/config.json as the kernel reads it ({role: [identity key hex, …]},
+// each key added to the role's list when not in it already; the file made when the image has none);
+// the folder is not written: the kernel is handed the changed file in its place. The host grants
+// root this way to the key that signed a create of its host instance (design section 8; STATUS.md,
+// 2026-11-14: "A host MAY write the grant at creation"). The answer is the made Instance, or:
+// ErrExists, ErrCreating, a *FolderError, the kernel's *kernel.Refusal as given (a rule's text, or
+// "boot: <Error>" when a save failed), or another error (the store, the keys, a dead kernel).
+// Whatever the answer, a set the attempt left with a `log` pointer and no record has been deleted
+// again.
+func (m *Maker) Make(ctx context.Context, handle string, im Image, grants map[string][]string) (Instance, error) {
 	if !m.claim(handle) {
 		return Instance{}, fmt.Errorf("%w: %q", ErrCreating, handle)
 	}
@@ -137,7 +144,7 @@ func (m *Maker) CreateGranting(ctx context.Context, handle, image string, grants
 	if err := m.clearLeftover(handle); err != nil {
 		return Instance{}, err
 	}
-	ans, err := m.boot(ctx, handle, image, grants)
+	ans, err := m.boot(ctx, handle, im, grants)
 	if err == nil {
 		var in Instance
 		if in, err = decode(handle, ans); err == nil {
@@ -154,18 +161,18 @@ func (m *Maker) CreateGranting(ctx context.Context, handle, image string, grants
 
 // boot: walk the image, call skein_boot; on a need, walk the entries asked for and call once more.
 // Returns the kernel's MADE answer bytes.
-func (m *Maker) boot(ctx context.Context, handle, image string, grants map[string][]string) ([]byte, error) {
+func (m *Maker) boot(ctx context.Context, handle string, im Image, grants map[string][]string) ([]byte, error) {
 	identity, err := m.identity(ctx, handle)
 	if err != nil {
 		return nil, err
 	}
 	src := newSource()
-	files, err := src.walk(image)
+	files, err := src.walk(im, im.Root)
 	if err != nil {
 		return nil, err
 	}
 	if len(grants) > 0 {
-		if files, err = granted(src, image, files, grants); err != nil {
+		if files, err = granted(src, im, files, grants); err != nil {
 			return nil, err
 		}
 	}
@@ -202,7 +209,7 @@ func (m *Maker) boot(ctx context.Context, handle, image string, grants map[strin
 		}
 		apps := map[string]any{}
 		for _, e := range need {
-			l, err := src.walk(entryFolder(image, e))
+			l, err := src.walk(im, im.entry(e))
 			if err != nil {
 				return nil, err
 			}
@@ -217,10 +224,11 @@ const configPath = "etc/config.json"
 
 // granted: the walked image's file list with etc/config.json replaced by one whose `grants` carry
 // grants too (every other field as the image's file has it).
-func granted(src *source, image string, files []any, grants map[string][]string) ([]any, error) {
+func granted(src *source, im Image, files []any, grants map[string][]string) ([]any, error) {
 	conf := map[string]json.RawMessage{}
-	disk := filepath.Join(image, filepath.FromSlash(configPath))
-	if b, err := os.ReadFile(disk); err == nil {
+	p := path.Join(im.Root, configPath)
+	disk := im.show(p)
+	if b, err := fs.ReadFile(im.FS, p); err == nil {
 		if err := json.Unmarshal(b, &conf); err != nil {
 			return nil, &FolderError{disk, "not a JSON object: " + err.Error()}
 		}
@@ -286,14 +294,6 @@ func (m *Maker) identity(ctx context.Context, handle string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %w", ErrKey, err)
 	}
 	return r.PublicKey.Compressed(), nil
-}
-
-// entryFolder: the folder an install entry's text names — a filesystem act only.
-func entryFolder(image, e string) string {
-	if filepath.IsAbs(e) {
-		return filepath.Clean(e)
-	}
-	return filepath.Join(image, e)
 }
 
 // clearLeftover: a set with a `log` pointer and no i<handle> record is what a failed boot or a crash

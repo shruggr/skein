@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +10,6 @@ import (
 
 	pdb "github.com/cockroachdb/pebble/v2"
 
-	"github.com/bsv-blockchain/go-sdk/chainhash"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
@@ -125,8 +123,8 @@ func stop(t testing.TB, h *Host) {
 	}
 }
 
-// STOP with requests in flight: a request waiting for its thread's answer is answered 202 at once;
-// the admin socket is gone; a start on the home works and serves the instance.
+// STOP with requests in flight: a request waiting for its thread's answer is answered 202 at once; a
+// start on the home works and serves the instance.
 func TestStopInFlight(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{answerWait: time.Minute})
@@ -146,9 +144,6 @@ func TestStopInFlight(t *testing.T) {
 		}
 		if time.Since(start) > 5*time.Second {
 			t.Fatalf("the stop took %v", time.Since(start))
-		}
-		if _, err := os.Stat(filepath.Join(v.cfg.Home, SocketName)); err == nil {
-			t.Fatal("the admin socket is left")
 		}
 		v.start()
 		if r := v.post("/@app/ping", nil); r.status != 200 {
@@ -181,23 +176,6 @@ func TestRecoverFails(t *testing.T) {
 	_, err = Start(context.Background(), v.cfg)
 	if err == nil || !strings.Contains(err.Error(), "Recover failed for bad") || strings.Contains(err.Error(), "good") {
 		t.Fatalf("%v", err)
-	}
-}
-
-// The admin socket of a running host makes an instance (the shape cmd/skein create uses).
-func TestAdminCreate(t *testing.T) {
-	v := newEnv(t, wazeroOnly(), opt{})
-	r, err := adminPost(v.h.Socket(), "ts", txstatusImage(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var in map[string]any
-	if err := json.Unmarshal(r, &in); err != nil || in["handle"] != "ts" {
-		t.Fatalf("%s", r)
-	}
-	// the app answers its read row (it holds nothing of this txid: its own 404)
-	if m := v.statusOf("ts", chainhash.Hash{}); m["txid"] != (chainhash.Hash{}).String() {
-		t.Fatal(m)
 	}
 }
 

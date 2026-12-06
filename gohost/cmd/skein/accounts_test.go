@@ -73,16 +73,14 @@ func TestBinaryAccountsPage(t *testing.T) {
 	img := acImage(t, filepath.Join(t.TempDir(), "img"), filepath.Join("..", "..", ".."), app, append(routes, exact))
 	home := filepath.Join(t.TempDir(), "home")
 
-	p := runHost(t, bin, "-home", home)
+	p := runHost(t, bin, "-home", home, "-image", accountsHandle+"="+img)
 	defer func() {
 		p.cmd.Process.Signal(syscall.SIGTERM)
 		if code := p.wait(t); code != 0 {
 			t.Errorf("exit %d\n%s", code, p.log)
 		}
 	}()
-	if out, err := exec.Command(bin, "create", "-home", home, accountsHandle, img).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"accounts"`) {
-		t.Fatalf("create: %v %s", err, out)
-	}
+	hostCreate(t, p.addr, accountsHandle, accountsHandle)
 	_, port, _ := net.SplitHostPort(p.addr)
 	byName := "http://" + accountsHandle + ".localhost:" + port  // the instance by its host name
 	byPath := "http://127.0.0.1:" + port + "/@" + accountsHandle // the instance through /@<handle>

@@ -1,8 +1,8 @@
 // Package host is the whole server program as one Go value: it opens the store, the keys and the
 // kernel pool, wires the chain service (gohost/chain: the chain is a host service, every host has
-// it), the one follower (gohost/follow) and the HTTP front through ONE sink, finishes what a stop left
-// half-done (Recover of every instance), then serves the admin socket and HTTP. Stop undoes it in
-// order. The binary (cmd/skein) and the end-to-end tests drive this same code; nothing in it is a test
+// it), the one follower (gohost/follow) and the HTTP front through ONE sink, boots or recovers the
+// host instance and makes the hosting match its facts (hosting.go), finishes what a stop left
+// half-done (Recover of every other instance), then serves HTTP. Stop undoes it in order. The binary (cmd/skein) and the end-to-end tests drive this same code; nothing in it is a test
 // operation.
 //
 // A product built on this host (H1) takes every notice through Config.Notices, after the stock
@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -27,7 +28,6 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 
-	"github.com/shruggr/skein/gohost/admin"
 	"github.com/shruggr/skein/gohost/auth"
 	"github.com/shruggr/skein/gohost/authwasm"
 	"github.com/shruggr/skein/gohost/boot"
@@ -67,8 +67,7 @@ const DefaultCache = 128 << 20
 
 // The home's own files: what makes a folder this host's home.
 const (
-	StoreDir   = "store"     // the Pebble database
-	SocketName = "host.sock" // the admin socket (WP-H5)
+	StoreDir = "store" // the Pebble database
 	// the master key: keys.MasterKeyFile(home) → <home>/master.key (WP-H4), the host's only key
 )
 
@@ -81,7 +80,7 @@ const (
 
 // Config of a host. Home is required.
 type Config struct {
-	Home string // SKEIN_HOME: store/, master.key, host.sock
+	Home string // SKEIN_HOME: store/, master.key, network
 	// KeyName (design section 8, KEYS): the name every instance's key is derived from the home's
 	// master key by (keys.Master). "": each instance's own handle; a shared host (one identity for all
 	// its instances) names one. The host's setting: a request never names a key.
@@ -126,6 +125,16 @@ type Config struct {
 	// it is started again. Nil: none.
 	Notices func(handle string, ns []pool.Notice)
 
+	// HostInstance (design section 8): the host instance's handle; "" → DefaultHostInstance. A home's
+	// first start boots it; a home holding instances and none is refused (hosting.go).
+	HostInstance string
+	// HostImage: the folder (an absolute path) of the image the host instance is booted from in place
+	// of the one embedded in the binary (gohost/hostimage) — a product's own. "": the embedded one.
+	HostImage string
+	// Images: the images a create may name, by name → their folder (an absolute path). A create of
+	// the host instance names one; the request never carries an image. Nil: none.
+	Images map[string]string
+
 	// HostNames (H2): exact host names that name an instance ("id.1sat.app" → "accounts"), the
 	// front's table (front.Options.HostNames): a request at that host name, or a service asking
 	// Front().InstanceOf for it, reaches that instance; a `/@<handle>` path still names its own.
@@ -165,7 +174,6 @@ type Host struct {
 	fl   *follow.Follower // the one follower: subscriptions pinged (gohost/follow)
 	m    *boot.Maker
 	fr   *front.Front
-	adm  *http.Server
 	web  *http.Server
 	addr net.Addr
 
@@ -182,6 +190,12 @@ type Host struct {
 	sink        func(handle string, ns []pool.Notice) // the pool's one sink (stopped.go raises host notices on it)
 
 	network string // the home's (homeNetwork)
+
+	// The host instance (hosting.go): its handle; the loop that follows its facts after the start.
+	hostHandle    string
+	hostingWake   chan struct{}
+	hostingCancel context.CancelFunc
+	hostingDone   sync.WaitGroup
 }
 
 // Start: the START sequence (wp/H8-plan.md §2). On any failure everything it opened is closed again
@@ -205,7 +219,10 @@ func Start(ctx context.Context, c Config) (*Host, error) {
 	if c.Runtime == nil {
 		c.Runtime = func() engine.Runtime { return wazero.New(wazero.Options{}) }
 	}
-	h := &Host{c: c, log: c.Log}
+	if c.HostInstance == "" {
+		c.HostInstance = DefaultHostInstance
+	}
+	h := &Host{c: c, log: c.Log, hostHandle: c.HostInstance, hostingWake: make(chan struct{}, 1)}
 	if h.log == nil {
 		h.log = slog.Default()
 	}
@@ -283,7 +300,8 @@ func (h *Host) start(ctx context.Context) error {
 			if h.fl != nil {
 				h.fl.Notices(handle, ns) // a subscription stated; a fact a subscription follows changed
 			}
-			h.fr.Notices(handle, ns) // `answered` → the waiting request
+			h.fr.Notices(handle, ns)     // `answered` → the waiting request
+			h.hostingNotices(handle, ns) // the host instance's facts → the hosting loop
 			if hook != nil {
 				hook(handle, ns)
 			}
@@ -301,8 +319,18 @@ func (h *Host) start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// 8. Recover every instance through Kernels workers; then the follower reads every subscription
-	// (each whose fact exists is pinged once: what a stop lost is caught up).
+	// 7. The host instance (hosting.go): booted on a fresh home (a home with instances and none is
+	// refused), else recovered; its facts read whole and applied, before any other instance runs.
+	made, err := h.startHosting(ctx, handles)
+	if err != nil {
+		return err
+	}
+	if handles, err = instances(st); err != nil {
+		return fmt.Errorf("host: listing the instances: %w", err)
+	}
+	handles = slices.DeleteFunc(handles, func(hd string) bool { return made[hd] })
+	// 8. Recover every other instance through Kernels workers; then the follower reads every
+	// subscription (each whose fact exists is pinged once: what a stop left is caught up).
 	if err := h.recoverAll(ctx, handles); err != nil {
 		return err
 	}
@@ -310,13 +338,12 @@ func (h *Host) start(ctx context.Context) error {
 	if err := h.fl.Start(); err != nil {
 		return fmt.Errorf("host: starting the follower: %w", err)
 	}
-	// 11. The admin socket.
-	al, err := admin.Listen(filepath.Join(c.Home, SocketName))
-	if err != nil {
-		return fmt.Errorf("host: %w", err)
-	}
-	h.adm = &http.Server{Handler: admin.Handler(h.m, h), ErrorLog: slog.NewLogLogger(h.log.Handler(), slog.LevelWarn)}
-	go h.adm.Serve(al)
+	// 9. The host instance's facts followed from now on (its notices wake the loop).
+	hctx, cancel := context.WithCancel(context.Background())
+	h.hostingCancel = cancel
+	h.hostingDone.Add(1)
+	go h.hostingLoop(hctx)
+	wake(h.hostingWake) // what its notices said during the start
 	// 12. HTTP.
 	if c.Listen != "" {
 		l, err := net.Listen("tcp", c.Listen)
@@ -373,8 +400,8 @@ func (h *Host) recoverAll(ctx context.Context, handles []string) error {
 // holds: there is one home for the host, whichever version of it runs there. The store is made
 // beside what is there (the released skein host's host.db, store.sqlite and host.env are left
 // alone), and the master key file found there is the key: the key and the store have nothing to
-// do with each other. Group or other permission bits on the home: a warning (the admin socket's
-// only guard is its 0600 mode, set after bind).
+// do with each other. Group or other permission bits on the home: a warning (it holds the master
+// key).
 func checkHome(home string, log *slog.Logger) error {
 	if _, err := os.ReadDir(home); errors.Is(err, fs.ErrNotExist) {
 		return os.MkdirAll(home, 0o700)
@@ -486,8 +513,8 @@ func instances(st store.Engine) ([]string, error) {
 	return out, err
 }
 
-// Stop: the STOP sequence. ctx is the grace: past it the HTTP and admin connections are closed;
-// running kernel frames still finish. Safe to call more than once.
+// Stop: the STOP sequence. ctx is the grace: past it the HTTP connections are closed; running kernel
+// frames still finish. Safe to call more than once.
 func (h *Host) Stop(ctx context.Context) error {
 	h.stopOnce.Do(func() {
 		h.log.Info("host: stopping")
@@ -501,11 +528,6 @@ func (h *Host) Stop(ctx context.Context) error {
 				h.web.Close()
 			}
 		}
-		if h.adm != nil {
-			if err := h.adm.Shutdown(ctx); err != nil {
-				h.adm.Close()
-			}
-		}
 		errs = append(errs, h.close())
 		h.stopErr = errors.Join(errs...)
 		h.log.Info("host: stopped")
@@ -513,11 +535,12 @@ func (h *Host) Stop(ctx context.Context) error {
 	return h.stopErr
 }
 
-// close: the follower, the pool, the kernel, the store, as far as they were opened.
+// close: the hosting loop, the follower, the pool, the kernel, the store, as far as they were opened.
 func (h *Host) close() error {
 	var errs []error
-	if h.adm != nil {
-		h.adm.Close()
+	if h.hostingCancel != nil {
+		h.hostingCancel()
+		h.hostingDone.Wait()
 	}
 	if h.web != nil {
 		h.web.Close()
@@ -596,14 +619,12 @@ func (l logBroadcaster) Broadcast(txid chainhash.Hash) {
 
 func (logBroadcaster) Changed([]string) {}
 
-// Maker: making instances in-process (the admin socket does the same).
+// Maker: making instances in-process (the host's plumbing: the host instance's facts drive it in the
+// stock host; a product's own code drives it from its own host instance's facts).
 func (h *Host) Maker() *boot.Maker { return h.m }
 
 // Store: the store.
 func (h *Host) Store() store.Engine { return h.st }
-
-// Socket: the admin socket's path.
-func (h *Host) Socket() string { return filepath.Join(h.c.Home, SocketName) }
 
 // Sessions: the host's BRC-103 sessions (WP-H9; in memory, empty at every start).
 func (h *Host) Sessions() *auth.Sessions { return h.ses }

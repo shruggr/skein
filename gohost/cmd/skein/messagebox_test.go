@@ -2,7 +2,7 @@ package main
 
 // The messagebox app (skein-messagebox `next`, event-first; agent-env plans/accounts-next/wp/M1-plan.md,
 // MB2-plan.md) through the BUILT binary: `skein run` with a
-// 200 ms answer wait, `skein create accounts <an image installing skein-onboard and the messagebox>` (the
+// 200 ms answer wait, `accounts` made by a signed create to the host instance from an image installing skein-onboard and the messagebox (the
 // default image's rows; the onboard app from SKEIN_ONBOARD_DIR's zig-out/dist/onboard with its
 // config.onboard written for the test; the messagebox's zig-out/dist/messagebox) — a key is hosted once it
 // registered through the onboard app — then the clients as they are against
@@ -71,10 +71,8 @@ func TestBinaryMessagebox(t *testing.T) {
 	ln.Close()
 	home := filepath.Join(t.TempDir(), "home")
 	img := mbImage(t, mbOnboard(t), filepath.Join(appRoot, "zig-out", "dist", "messagebox"))
-	p := runHost(t, bin, "-home", home, "-listen", "127.0.0.1:"+port, "-answer-wait", "200ms")
-	if out, err := exec.Command(bin, "create", "-home", home, mbHandle, img).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"accounts"`) {
-		t.Fatalf("create: %v %s", err, out)
-	}
+	p := runHost(t, bin, "-home", home, "-listen", "127.0.0.1:"+port, "-answer-wait", "200ms", "-image", mbHandle+"="+img)
+	hostCreate(t, p.addr, mbHandle, mbHandle)
 	out := mbHarness(t, node, filepath.Join("testdata", "messagebox.mjs"), "http://"+mbHandle+".localhost:"+port, modules, oneSat)
 	p.cmd.Process.Signal(syscall.SIGTERM)
 	if code := p.wait(t); code != 0 {
@@ -374,10 +372,8 @@ func TestBinaryMessageboxAPI(t *testing.T) {
 	ln.Close()
 	home := filepath.Join(t.TempDir(), "home")
 	img := mbImage(t, mbOnboard(t), filepath.Join(appRoot, "zig-out", "dist", "messagebox"))
-	p := runHost(t, bin, "-home", home, "-listen", "127.0.0.1:"+port, "-answer-wait", "200ms")
-	if out, err := exec.Command(bin, "create", "-home", home, mbHandle, img).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"accounts"`) {
-		t.Fatalf("create: %v %s", err, out)
-	}
+	p := runHost(t, bin, "-home", home, "-listen", "127.0.0.1:"+port, "-answer-wait", "200ms", "-image", mbHandle+"="+img)
+	hostCreate(t, p.addr, mbHandle, mbHandle)
 	raw := mbHarnessRaw(t, node, filepath.Join("testdata", "messagebox-api.mjs"), "http://"+mbHandle+".localhost:"+port, modules, oneSat)
 	p.cmd.Process.Signal(syscall.SIGTERM)
 	if code := p.wait(t); code != 0 {

@@ -55,12 +55,9 @@ func startSigned(t *testing.T) *signedHost {
 	_, s.port, _ = net.SplitHostPort(ln.Addr().String())
 	ln.Close()
 	s.origin = "http://ov.localhost:" + s.port
-	s.p = runHost(t, s.bin, "-home", s.home, "-listen", "127.0.0.1:"+s.port)
+	s.p = runHost(t, s.bin, "-home", s.home, "-listen", "127.0.0.1:"+s.port, "-image", "ov="+image(t, overlayDir))
 	t.Cleanup(func() { s.stop(t) })
-	if out, err := exec.Command(s.bin, "create", "-home", s.home, "ov", image(t, overlayDir)).CombinedOutput(); err != nil || !strings.Contains(string(out), `"handle":"ov"`) {
-		t.Fatalf("create: %v %s", err, out)
-	}
-	setUpDemoHTTP(t, s.p.addr, s.origin)
+	setUpDemoHTTP(t, hostCreate(t, s.p.addr, "ov", "ov"), s.origin)
 	return s
 }
 
@@ -116,19 +113,18 @@ func (s *seen) counts() (int, int) {
 	return s.handshakes, s.unauthed
 }
 
-// setUpDemoHTTP: the demo overlay instance at origin (its host name, e.g. http://ov.localhost:<port>;
-// connections to addr) claimed by go-sdk's BRC-104 client and its demo topics and lookup registered
-// by that client, now root (skein-overlay 0.29.0 serves only what root registered).
-func setUpDemoHTTP(t *testing.T, addr, origin string) {
+// setUpDemoHTTP: the demo overlay instance at origin (its host name, e.g. http://ov.localhost:<port>)
+// gets its demo topics and lookup registered by af, its root (the key that signed its create;
+// skein-overlay 0.29.0 serves only what root registered).
+func setUpDemoHTTP(t *testing.T, af *authhttp.AuthFetch, origin string) {
 	t.Helper()
-	setUpHTTP(t, addr, origin, apptest.DemoRegistrations)
+	setUpHTTP(t, af, origin, apptest.DemoRegistrations)
 }
 
-// setUpHTTP: an overlay instance at origin (its host name; connections to addr) claimed by go-sdk's
-// BRC-104 client (`/kernel/claim`), then regs registered by that client, now root.
-func setUpHTTP(t *testing.T, addr, origin string, regs []apptest.Registration) {
+// setUpHTTP: regs registered at the overlay instance at origin (its host name) by af, its root (the
+// key that signed its create to the host instance).
+func setUpHTTP(t *testing.T, af *authhttp.AuthFetch, origin string, regs []apptest.Registration) {
 	t.Helper()
-	af, _ := goClient(addr)
 	post := func(path string, body map[string]any) {
 		b := dagcbor.MustEncode(body)
 		st, ans, err := goFetch(t, af, "POST", origin+path, &authhttp.SimplifiedFetchRequestOptions{
@@ -137,7 +133,6 @@ func setUpHTTP(t *testing.T, addr, origin string, regs []apptest.Registration) {
 			t.Fatalf("set-up %s: %d %s %v", path, st, ans, err)
 		}
 	}
-	post("/kernel/claim", map[string]any{})
 	for _, r := range regs {
 		post(r.Path, r.Body)
 	}

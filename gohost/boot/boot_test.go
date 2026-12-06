@@ -247,11 +247,11 @@ func TestLeftover(t *testing.T) {
 		l := newLayout(t, "")
 		// boot ov1 by hand, as a Create that died before its record
 		src := newSource()
-		img, err := src.walk(l.ov)
+		img, err := walkDir(src, l.ov)
 		if err != nil {
 			t.Fatal(err)
 		}
-		app, err := src.walk(l.overlay)
+		app, err := walkDir(src, l.overlay)
 		if err != nil {
 			t.Fatal(err)
 		}

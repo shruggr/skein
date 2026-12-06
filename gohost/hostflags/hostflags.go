@@ -63,6 +63,9 @@ type Run struct {
 	MaxPerInstance int
 	SessionIdle    time.Duration
 
+	HostInstance    string // -host-instance: the host instance's handle
+	HostImage       string // -host-image: the host instance's image folder in place of the embedded one
+	Images          Images // -image name=folder (repeatable): the images a create may name
 	HostNames       HostNames
 	DefaultInstance string
 	Origin          string // -origin: this host's own origin, written into the instance card (SKEIN_ROUTER_ORIGIN)
@@ -86,8 +89,8 @@ func DefaultHome(dir string) string {
 
 // Register: the shared flags on fs, the home defaulting to home.
 func Register(fs *flag.FlagSet, home string) *Run {
-	r := &Run{HostNames: HostNames{}}
-	fs.StringVar(&r.Home, "home", home, "the home: store/, master.key, network, host.sock (SKEIN_HOME)")
+	r := &Run{HostNames: HostNames{}, Images: Images{}}
+	fs.StringVar(&r.Home, "home", home, "the home: store/, master.key, network (SKEIN_HOME)")
 	fs.StringVar(&r.KeyName, "key-name", os.Getenv("SKEIN_KEY_NAME"), "the name every instance's key is derived from the home's master.key by: a shared host's one identity (SKEIN_KEY_NAME); none: each instance's own handle")
 	fs.StringVar(&r.Listen, "listen", "127.0.0.1:8080", "the HTTP address")
 	fs.StringVar(&r.Domain, "domain", "localhost", "the domain written into every new instance's genesis")
@@ -110,6 +113,9 @@ func Register(fs *flag.FlagSet, home string) *Run {
 	fs.IntVar(&r.MaxSessions, "max-sessions", auth.DefaultMaxSessions, "BRC-103 sessions kept over the host; past it the least recently used goes")
 	fs.IntVar(&r.MaxPerInstance, "max-sessions-per-instance", auth.DefaultMaxPerInstance, "BRC-103 sessions kept per instance")
 	fs.DurationVar(&r.SessionIdle, "session-idle", auth.DefaultSessionIdle, "a BRC-103 session not used for this long is forgotten")
+	fs.StringVar(&r.HostInstance, "host-instance", os.Getenv("SKEIN_HOST_INSTANCE"), "the host instance's handle: booted as the genesis of a new home; create, stop, start and remove are signed requests to it (SKEIN_HOST_INSTANCE); none: "+host.DefaultHostInstance)
+	fs.StringVar(&r.HostImage, "host-image", os.Getenv("SKEIN_HOST_IMAGE"), "the folder of the image the host instance is booted from (SKEIN_HOST_IMAGE); none: the stock host app's image, in this binary")
+	fs.Var(r.Images, "image", "`name=folder`: an image a create request to the host instance may name (repeatable)")
 	fs.Var(r.HostNames, "host-name", "`name=handle`: this exact host name names that instance (repeatable)")
 	fs.StringVar(&r.DefaultInstance, "default-instance", os.Getenv("SKEIN_DEFAULT_INSTANCE"), "the instance that serves a request whose path and host name name no instance (http://127.0.0.1:<port>/, a host name whose first label names no running instance), its path as sent (SKEIN_DEFAULT_INSTANCE); none: such a request names no instance")
 	fs.StringVar(&r.Origin, "origin", os.Getenv("SKEIN_ROUTER_ORIGIN"), "this host's own origin, {port} the -listen port: a path-only instance's origin (an instance card's origin) is <origin>/@<handle> (SKEIN_ROUTER_ORIGIN); none: "+host.DefaultOrigin)
@@ -152,10 +158,17 @@ func (r *Run) Logger(w io.Writer) (*slog.Logger, error) {
 // Config: the host.Config the flags give (Listen as given: a product serving its own listener sets
 // it to "" itself).
 func (r *Run) Config(log *slog.Logger) host.Config {
+	hostImage := r.HostImage
+	if hostImage != "" {
+		if abs, err := filepath.Abs(hostImage); err == nil {
+			hostImage = abs
+		}
+	}
 	return host.Config{Home: r.Home, KeyName: r.KeyName, Listen: r.Listen, Domain: r.Domain, Network: r.Network,
 		Kernels: r.Kernels, KernelMemory: r.KernelMemory, Cache: r.Cache, MaxBody: r.MaxBody,
 		AnswerWait: r.AnswerWait, RequestTimeout: r.RequestTimeout, Log: log,
 		MaxSessions: r.MaxSessions, MaxSessionsPerInstance: r.MaxPerInstance, SessionIdle: r.SessionIdle,
+		HostInstance: r.HostInstance, HostImage: hostImage, Images: r.Images,
 		HostNames: r.HostNames, DefaultInstance: r.DefaultInstance, Origin: r.Origin, InstanceOrigin: r.InstanceOrigin}
 }
 
@@ -234,5 +247,27 @@ func (f HostNames) Set(v string) error {
 		return fmt.Errorf("the host name %q is given twice", name)
 	}
 	f[name] = handle
+	return nil
+}
+
+// Images: -image name=folder, repeatable (host.Config.Images): a relative folder is made absolute
+// here.
+type Images map[string]string
+
+func (f Images) String() string { return "" }
+
+func (f Images) Set(v string) error {
+	name, dir, ok := strings.Cut(v, "=")
+	if !ok || name == "" || dir == "" {
+		return fmt.Errorf("want <name>=<folder>, got %q", v)
+	}
+	if _, dup := f[name]; dup {
+		return fmt.Errorf("the image %q is given twice", name)
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	f[name] = abs
 	return nil
 }
