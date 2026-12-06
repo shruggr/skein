@@ -596,3 +596,39 @@ func TestBroadcastAfterSaveAndRefill(t *testing.T) {
 		}
 	})
 }
+
+// Two different BEEFs carrying the same parent the chain does not hold yet, saved at once: both
+// written, the parent held once.
+func TestCommitSharedFreshParentRace(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		f := e.funded(1)
+		p := e.c.Spend(f, 0, 900, nil)
+		p.AddOutput(&transaction.TransactionOutput{Satoshis: 50, LockingScript: e.c.Lock})
+		if err := p.Sign(); err != nil {
+			t.Fatal(err)
+		}
+		c1, c2 := e.c.Spend(p, 0, 800, nil), e.c.Spend(p, 1, 40, nil)
+		p1, r1, err1 := e.s.Part(e.ctx, beefOf(t, c1))
+		p2, r2, err2 := e.s.Part(e.ctx, beefOf(t, c2))
+		if r1 != nil || r2 != nil || err1 != nil || err2 != nil {
+			t.Fatalf("parts: %v %v %v %v", r1, r2, err1, err2)
+		}
+		w1, w2 := e.entry("a"), e.entry("b")
+		w1.(store.Chainer).Chain(p1.Part)
+		w2.(store.Chainer).Chain(p2.Part)
+		if err := w1.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := w2.Commit(); err != nil {
+			t.Fatalf("the second BEEF with the same fresh parent: %v", err)
+		}
+		for _, x := range []*transaction.Transaction{p, c1, c2} {
+			if v, _ := e.s.Versions(TxName(*x.TxID())); len(v) != 1 {
+				t.Fatalf("%s: %d status versions", x.TxID(), len(v))
+			}
+		}
+		e.wantOutput(f, 0, "spent", p)
+		e.wantOutput(p, 0, "spent", c1)
+		e.wantOutput(p, 1, "spent", c2)
+	})
+}
