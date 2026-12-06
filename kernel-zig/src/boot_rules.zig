@@ -74,8 +74,6 @@ pub const Plan = struct {
     tree: []const u8,
     /// The installed apps' names, in install order.
     apps: []const []const u8,
-    /// An installed app is named `chain`: the instance has its own chain app.
-    own_chain: bool,
 };
 
 /// `need` (WP-K6b, ruling Q1): the image installs entries outside it whose files were not given in
@@ -436,10 +434,8 @@ fn run(c: *Ctx, in: Input) Err!Plan {
     // Installing each, against the instance as its genesis will stand (R64-R72).
     var rows = std.array_list.Managed(Value).init(a);
     try rows.appendSlice(image_rows);
-    var chain_app: ?usize = null;
     for (apps.items, 0..) |x, i| {
         for (apps.items[0..i]) |p| if (std.mem.eql(u8, p.checked.name, x.checked.name)) return c.no("app {s} installed twice (by {s} and {s})", .{ x.checked.name, p.entry, x.entry }); // R65
-        if (std.mem.eql(u8, x.checked.name, "chain")) chain_app = i;
     }
     for (apps.items, 0..) |x, i| {
         for (x.checked.requires) |r| { // R64 (TS plan.ts:211-218)
@@ -449,7 +445,7 @@ fn run(c: *Ctx, in: Input) Err!Plan {
             if (!met) return c.no("{s}: requires {s}: no installed app provides it", .{ x.checked.name, r });
         }
         for (x.checked.routes) |r| {
-            for (try bm.refsOf(a, r)) |ref| try refCheck(c, apps.items, i, chain_app, ref, r, x.checked.asks("chain")); // R67
+            for (try bm.refsOf(a, r)) |ref| try refCheck(c, apps.items, i, ref, r, x.checked.asks("chain")); // R67
             try keyCheck(c, rows.items, r, "row"); // R68
             try rows.append(r); // R71
         }
@@ -465,7 +461,7 @@ fn run(c: *Ctx, in: Input) Err!Plan {
         const owner: ?usize = if (dispatch.fnRef(h)) |f| appIndex(apps.items, f.app) else null;
         for (try bm.refsOf(a, r)) |ref| {
             if (std.mem.startsWith(u8, ref, "kernel.")) continue;
-            try refCheck(c, apps.items, null, chain_app, ref, r, if (owner) |o| apps.items[o].checked.asks("chain") else false);
+            try refCheck(c, apps.items, null, ref, r, if (owner) |o| apps.items[o].checked.asks("chain") else false);
         }
         try rows.append(r);
     }
@@ -533,7 +529,6 @@ fn run(c: *Ctx, in: Input) Err!Plan {
         .entry = e.value(),
         .tree = image_tree.root,
         .apps = names,
-        .own_chain = chain_app != null,
     };
 }
 
@@ -619,13 +614,18 @@ fn keyCheck(c: *Ctx, held: []const Value, r: Value, what: []const u8) Err!void {
 }
 
 /// R67, R75 (TS plan.ts:150-157, :344-356; ruling Q1): a function reference names the row's own
-/// app, an app installed by an earlier entry (`self` null: any app of the image: root's own rows),
-/// or the app `chain` wherever the image installs it; with no app `chain`, `chain.<fn>` is the
-/// chain service's, accepted only when the row's app asks `services: ["chain"]`. A role is an own
-/// key of the app's programs (J1); "<app>.<fn>" needs exactly one program.
-fn refCheck(c: *Ctx, apps: []const App, self: ?usize, chain_app: ?usize, ref: []const u8, row: Value, asks_chain: bool) Err!void {
+/// app or an app installed by an earlier entry (`self` null: any app of the image: root's own rows).
+/// `chain.beef` is the chain service's check (the chain slice: the chain is the host's service, never
+/// an app), accepted only when the row's app asks `services: ["chain"]`; no other `chain.<fn>` is. A
+/// role is an own key of the app's programs (J1); "<app>.<fn>" needs exactly one program.
+fn refCheck(c: *Ctx, apps: []const App, self: ?usize, ref: []const u8, row: Value, asks_chain: bool) Err!void {
     const f = dispatch.fnRef(ref) orelse return; // the row rule refused it already
     const key = try bm.Key.of(row).show(c.a);
+    if (std.mem.eql(u8, f.app, "chain")) {
+        if (!std.mem.eql(u8, f.func, "beef")) return c.no("row {s}: {s}: the chain service answers only chain.beef", .{ key, ref });
+        if (asks_chain) return;
+        return c.no("row {s}: {s}: the row's app does not ask the chain service (services: [\"chain\"])", .{ key, ref });
+    }
     var target: ?usize = null;
     if (self) |s| {
         if (std.mem.eql(u8, apps[s].checked.name, f.app)) return; // its own: checked with the manifest (R51)
@@ -633,9 +633,6 @@ fn refCheck(c: *Ctx, apps: []const App, self: ?usize, chain_app: ?usize, ref: []
             target = i;
         };
     } else target = appIndex(apps, f.app);
-    if (target == null and std.mem.eql(u8, f.app, "chain")) {
-        if (chain_app) |ci| target = ci else if (asks_chain) return else return c.no("row {s}: {s}: no app chain is installed, and the row's app does not ask the chain service (services: [\"chain\"])", .{ key, ref });
-    }
     const t = target orelse return c.no("row {s}: {s}: no app {s} is installed", .{ key, ref, f.app });
     const x = apps[t];
     if (std.mem.indexOfScalar(u8, f.func, '.')) |dot| {

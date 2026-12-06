@@ -29,14 +29,15 @@
 //                                                                then a 0) and its place (0.8.0): the step
 //                                                                number of the update listing it (its `ord`),
 //                                                                the record's index in `emitted`, the thread)
+//   d taken     source ‖ 0 ‖ fact          → {version, entry}    (the chain slice: per source and fact, the
+//                                                                version the last ping entry took — its
+//                                                                door.read — and that entry; a ping is
+//                                                                logged only for a newer version)
 //   o on        name ‖ 0 ‖ seq             → update CID          (0.5.2: the subscriptions the steps made,
 //                                                                on.zig — an `on` puts its update at the name
 //                                                                and its seq, an `off` deletes every key under
 //                                                                the name whose update names its app)
-//   d delivered name                       → {place, entry}      (WP-K4: per event name, the last service
-//                                                                event this instance logged — its place at
-//                                                                the service, {s, i, thread}, and its entry)
-//   m meta      "format"                   → 14                  (this index's format)
+//   m meta      "format"                   → 15                  (this index's format)
 //               "steps"                    → the greatest `ord`  (0.8.0: the instance's step number so far)
 //
 // Every map is a function of the log (the derivation is sqlite.ts's, key for key): two runtimes
@@ -103,6 +104,17 @@ pub const Backend = struct {
         keyPut: *const fn (ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void,
         keyDel: *const fn (ctx: *anyopaque, key: []const u8) anyerror!void,
         keyClear: *const fn (ctx: *anyopaque) anyerror!void,
+
+        /// The chain slice (I-14: optional; a backend without it serves no other source): a read-only
+        /// backend over another source — another instance by its handle, or `chain` — read with
+        /// get/has/keyGet/keyRange; null: no such source. Its keys are an index's (the events map,
+        /// `v ‖ name ‖ 0 ‖ version` → the record's CID as dag-cbor); its blocks hold the records.
+        source: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?Backend = null,
+        /// The chain slice (I-14: optional; a backend without it names no transaction): names, on the
+        /// open batch, the transaction it commits to the chain (`beef`: the CID of the BEEF as one raw
+        /// block in the same batch). Only a batch that moves `log` names one. The batch's commit then
+        /// answers error.RefusedByChain when the chain refuses it: nothing of the batch written.
+        chainTx: ?*const fn (ctx: *anyopaque, beef: []const u8) anyerror!void = null,
     };
 };
 
@@ -124,7 +136,7 @@ pub const Map = enum(u8) {
     heads,
     events,
     on,
-    delivered,
+    taken,
     meta,
 
     /// The map's tag: the first byte of each of its keys.
@@ -141,7 +153,7 @@ pub const Map = enum(u8) {
             .heads => 'h',
             .events => 'v',
             .on => 'o',
-            .delivered => 'd',
+            .taken => 'd',
             .meta => 'm',
         };
     }
@@ -162,7 +174,10 @@ pub const Map = enum(u8) {
 /// index trees; the pointer `log` names the log's tip; an entry is written with its processing in one
 /// write; the signer's answers are pointers of their own. A store written before format 14 (a `state`
 /// pointer) is refused: this kernel does not read it.
-pub const FORMAT: i64 = 14;
+/// 15 = the chain slice (2026-12-05): no chain stage, no service events (`delivered` gone); every
+/// event entry is a ping naming what it read (door.read) and the `taken` map (tag `d`) keeps, per
+/// source and fact, the version taken; a request entry may name a transaction (door.tx).
+pub const FORMAT: i64 = 15;
 
 /// Whether a store's open logs its refusal (format_test.zig turns it off: the zig test runner fails
 /// a test that logs an error, and that test asserts the refusal itself).
@@ -239,6 +254,9 @@ pub const Index = struct {
     tail: [][]u8 = &.{},
     /// The store holds a `state` pointer and no `log`: written before format 14 (refused, unread).
     old_format: bool = false,
+    /// The chain slice: the transaction this write commits to the chain (its BEEF block's CID), named
+    /// on the batch at the commit, before `log` moves; none: empty.
+    chain_tx: Root = .{},
     stats_: Stats = .{ .commits = 0, .keys = 0 },
 
     pub fn init(gpa: std.mem.Allocator, backend: Backend, read_only: bool) !*Index {
@@ -402,6 +420,13 @@ pub const Index = struct {
         // The log's tip: the index's, unless the log holds entries beyond it (a rebuild under way:
         // `log` stays where it is, still compared).
         const to: ?[]const u8 = if (ix.pos.tail_pos < ix.tail.len) ix.log_ptr.get() else ix.pos.tip.get();
+        // The chain slice: the transaction this write commits to the chain, named on the batch (only
+        // a write that moves `log` to a new entry names one).
+        if (ix.chain_tx.get()) |c| {
+            if (to == null or optEq(to, ix.log_ptr.get())) return error.TxWithoutEntry;
+            const f = b.vt.chainTx orelse return error.NoChainTx;
+            try f(b.ctx, c);
+        }
         if (to) |t| try b.vt.setPointer(b.ctx, POINTER, t, ix.log_ptr.get());
         ix.batch = false;
         try b.vt.commit(b.ctx);
@@ -422,6 +447,7 @@ pub const Index = struct {
     }
 
     fn resetWrite(ix: *Index) void {
+        ix.chain_tx = .{};
         ix.overlay.clearRetainingCapacity();
         ix.signers.clearRetainingCapacity();
         _ = ix.ov_arena.reset(.retain_capacity);
@@ -464,7 +490,7 @@ pub const Index = struct {
         ix.resetWrite();
     }
 
-    /// The next entry of the tail into the index (its log, unique and delivered keys), as an append
+    /// The next entry of the tail into the index (its log and unique keys), as an append
     /// would have put it; false when there is none. Its processing is the caller's, in this write.
     pub fn adoptTail(ix: *Index) !bool {
         if (ix.pos.tail_pos >= ix.tail.len) return false;
@@ -473,7 +499,7 @@ pub const Index = struct {
         const e = try ix.blockValue(s, c);
         const n = Value.intOf(e.get("n")) orelse return error.BadLog;
         if (n != ix.pos.tip_n + 1) return error.BadLog;
-        try ix.importEntry(@intCast(n), c, try ix.uniqueOf(s, e), deliveredOf(e));
+        try ix.importEntry(@intCast(n), c, try ix.uniqueOf(s, e), takenOf(e));
         ix.pos.tail_pos += 1;
         return true;
     }
@@ -1009,6 +1035,52 @@ pub const Index = struct {
         return out;
     }
 
+    /// The chain slice (the one read): the event index read of another source's backend `b`, over its
+    /// committed keys (no overlay: nothing of this write is the source's). A key is `v ‖ name ‖ 0 ‖
+    /// version`, the version any length ≥ 1 (I-2: opaque; this reads no place in it). One name and
+    /// `after_version`: from the least key above it; `latest`: one backward step; `limit`: the page.
+    /// In key order (name, then version); the record read through the source by its CID.
+    pub fn sourceRead(a: std.mem.Allocator, b: Backend, q: storem.EventsQuery) ![]storem.SourceRow {
+        const tag = [_]u8{Map.events.tag()};
+        const prefix = if (q.prefix) try cat(a, .{ &tag, q.name }) else try cat(a, .{ &tag, q.name, &[_]u8{0} });
+        const after = q.after_version;
+        const lo = if (!q.prefix and after != null) try cat(a, .{ prefix, after.?, &[_]u8{0} }) else prefix;
+        const hi = try successor(a, prefix);
+        const kvs = if (!q.prefix and q.latest)
+            try b.vt.keyRange(b.ctx, a, lo, hi, 1, true)
+        else if (!q.prefix and q.limit != null)
+            try b.vt.keyRange(b.ctx, a, lo, hi, q.limit.?, false)
+        else
+            try b.vt.keyRange(b.ctx, a, lo, hi, 0, false);
+        const Raw = struct { name: []const u8, version: []const u8, value: []const u8 };
+        var rows = std.array_list.Managed(Raw).init(a);
+        for (kvs) |kv| {
+            if (kv.key.len < 1 or kv.key[0] != tag[0]) return error.BadSource;
+            const key = kv.key[1..];
+            const z = std.mem.indexOfScalar(u8, key, 0) orelse return error.BadSource;
+            const r = Raw{ .name = key[0..z], .version = key[z + 1 ..], .value = kv.value };
+            if (r.version.len == 0) return error.BadSource;
+            if (after) |x| if (std.mem.order(u8, r.version, x) != .gt) continue;
+            if (q.latest and rows.items.len > 0 and std.mem.eql(u8, rows.items[rows.items.len - 1].name, r.name)) {
+                rows.items[rows.items.len - 1] = r;
+                continue;
+            }
+            try rows.append(r);
+        }
+        const n = if (q.limit) |l| @min(l, rows.items.len) else rows.items.len;
+        const out = try a.alloc(storem.SourceRow, n);
+        for (rows.items[0..n], out) |r, *o| {
+            const c = Value.cidOf(cbor.decode(a, r.value) catch return error.BadSource) orelse return error.BadSource;
+            o.* = .{
+                .name = try a.dupe(u8, r.name),
+                .version = try a.dupe(u8, r.version),
+                .cid = try a.dupe(u8, c),
+                .record = (try b.vt.get(b.ctx, a, c)) orelse return error.SourceRecordMissing,
+            };
+        }
+        return out;
+    }
+
     /// move(): the chain's tip is now `tip` (at `seq`); the maps that follow tips follow.
     fn move(ix: *Index, a: std.mem.Allocator, origin: []const u8, o: Value, old_tip: []const u8, tip: []const u8, seq: i64) !void {
         const kind = Value.str(o.get("kind"));
@@ -1021,41 +1093,19 @@ pub const Index = struct {
         } else if (isKind(o, "head")) try ix.moveHead(a, o, t);
     }
 
-    /// A log entry at n into the index (and the record it is unique by, if any; WP-K4: and the
-    /// service place it logged under its event name, if any): it is the index's tip.
-    fn importEntry(ix: *Index, n: i64, cid: []const u8, uniq: ?[]const u8, delivered: ?DeliveredOf) !void {
+    /// A log entry at n into the index (and the record it is unique by, if any): it is the index's tip.
+    fn importEntry(ix: *Index, n: i64, cid: []const u8, uniq: ?[]const u8, taken: ?TakenOf) !void {
         const a = ix.scratch();
         try ix.mapPut(.log, try cat(a, .{n}), .{ .cid = cid });
         if (uniq) |u| try ix.mapPut(.unique, u, .{ .cid = cid });
-        if (delivered) |d| try ix.mapPut(.delivered, d.name, try deliveredValue(a, d.place, cid));
+        if (taken) |t| {
+            var m = cbor.MapBuilder.init(a);
+            try m.put("version", .{ .bytes = t.version });
+            try m.put("entry", .{ .cid = cid });
+            try ix.mapPut(.taken, try t.key(a), m.value());
+        }
         ix.pos.tip = Root.of(cid);
         ix.pos.tip_n = n;
-    }
-
-    /// WP-K4: what an entry logs in the `delivered` map: an event entry whose door names `place`
-    /// (a service event, scheduler.zig COMMIT) — its name and that place.
-    pub const DeliveredOf = struct { name: []const u8, place: storem.Place };
-
-    pub fn deliveredOf(entry: Value) ?DeliveredOf {
-        if (Value.cidOf(entry.get("event")) == null) return null;
-        const name = Value.str(entry.get("name")) orelse return null;
-        const d = entry.get("door") orelse return null;
-        if (d != .map) return null;
-        const place = storem.placeOf(d.get("place")) orelse return null;
-        return .{ .name = name, .place = place };
-    }
-
-    fn deliveredValue(a: std.mem.Allocator, p: storem.Place, entry: []const u8) !Value {
-        var m = cbor.MapBuilder.init(a);
-        try m.put("place", try storem.placeValue(a, p));
-        try m.put("entry", .{ .cid = entry });
-        return m.value();
-    }
-
-    fn deliveredRead(v: Value) ?storem.Delivered {
-        const place = storem.placeOf(v.get("place")) orelse return null;
-        const e = Value.cidOf(v.get("entry")) orelse return null;
-        return .{ .place = place, .entry = @constCast(e) };
     }
 
     // ------------------------------------------------------------ the Store
@@ -1089,22 +1139,16 @@ pub const Index = struct {
         .edges = edgesFn,
         .size = sizeFn,
         .events = eventsFn,
+        .sourceEvents = sourceEventsFn,
+        .chainTx = chainTxFn,
+        .taken = takenFn,
         .subscribers = subscribersFn,
         .restingOn = restingOnFn,
         .lastStep = lastStepFn,
-        .delivered = deliveredFn,
         .adoptTail = adoptTailFn,
         .signerAnswer = signerAnswerFn,
         .signerRecord = signerRecordFn,
     };
-
-    /// WP-K4: the last service event logged under `name` (its place and entry), or null.
-    fn deliveredFn(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?storem.Delivered {
-        const ix = self(ctx);
-        const v = (try ix.mapGet(ix.scratch(), .delivered, name)) orelse return null;
-        const d = deliveredRead(v) orelse return error.BadIndex;
-        return .{ .place = .{ .s = d.place.s, .i = d.place.i, .thread = try a.dupe(u8, d.place.thread) }, .entry = try a.dupe(u8, d.entry) };
-    }
 
     fn lastStepFn(ctx: *anyopaque) anyerror!i64 {
         return self(ctx).pos.steps;
@@ -1130,6 +1174,21 @@ pub const Index = struct {
 
     fn eventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror![]storem.EventRow {
         return self(ctx).eventsRead(a, q);
+    }
+
+    fn chainTxFn(ctx: *anyopaque, beef: []const u8) anyerror!void {
+        const ix = self(ctx);
+        if (ix.read_only) return error.ReadOnly;
+        if (ix.chain_tx.get() != null) return error.OneTxPerWrite; // I-5: one BEEF per commit
+        if (ix.backend.vt.chainTx == null) return error.NoChainTx;
+        ix.chain_tx = Root.of(beef);
+    }
+
+    fn sourceEventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror!?[]storem.SourceRow {
+        const ix = self(ctx);
+        const open = ix.backend.vt.source orelse return error.NoSources;
+        const b = (try open(ix.backend.ctx, a, q.source orelse return error.NoSource)) orelse return null;
+        return try sourceRead(a, b, q);
     }
 
     fn sizeFn(ctx: *anyopaque) anyerror!u64 {
@@ -1250,15 +1309,48 @@ pub const Index = struct {
         if (!ok_prev or !ok_n or !ok_time) {
             return .{ .rejected = .{ .reason = .out_of_order, .message = try std.fmt.allocPrint(a, "log: entry #{d} does not extend the tip{s}", .{ n, if (ok_time) "" else " (stamped before it)" }) } };
         }
-        // WP-K4: a service event is logged once per place, in the service's order: at or below the
-        // last place logged under its name, refused here, nothing written (COMMIT tests it first).
-        const deliv = deliveredOf(entry);
-        if (deliv) |d| if (try ix.mapGet(ix.scratch(), .delivered, d.name)) |held| if (deliveredRead(held)) |h| if (d.place.order(h.place) != .gt) {
-            return .{ .rejected = .{ .reason = .already_delivered, .message = try std.fmt.allocPrint(a, "log: {s}: the service's event at {d}.{d} is at or below the last this instance logged ({d}.{d})", .{ d.name, d.place.s, d.place.i, h.place.s, h.place.i }) } };
+        // The chain slice: a ping is logged only for a version newer than the one taken (COMMIT
+        // tests it first); refused here, nothing written.
+        const tk = takenOf(entry);
+        if (tk) |t| if (try ix.takenRead(a, t.source, t.fact)) |held| if (std.mem.order(u8, t.version, held.version) != .gt) {
+            return .{ .rejected = .{ .reason = .already_taken, .message = try std.fmt.allocPrint(a, "log: {s} {s}: the version is not newer than the one this instance took", .{ t.source, t.fact }) } };
         };
         const cid = try ix.putValue(a, entry);
-        try ix.importEntry(@intCast(n), cid, uniq, deliv);
+        try ix.importEntry(@intCast(n), cid, uniq, tk);
         return .{ .ok = cid };
+    }
+
+    /// What a ping entry takes (its door.read): the source, the fact, the version.
+    const TakenOf = struct {
+        source: []const u8,
+        fact: []const u8,
+        version: []const u8,
+        fn key(t: TakenOf, a: std.mem.Allocator) ![]u8 {
+            return cat(a, .{ t.source, &[_]u8{0}, t.fact });
+        }
+    };
+
+    fn takenOf(entry: Value) ?TakenOf {
+        const r = (entry.get("door") orelse return null).get("read") orelse return null;
+        if (r != .map) return null;
+        return .{
+            .source = Value.str(r.get("source")) orelse return null,
+            .fact = Value.str(r.get("name")) orelse return null,
+            .version = Value.bytesOf(r.get("version")) orelse return null,
+        };
+    }
+
+    fn takenRead(ix: *Index, a: std.mem.Allocator, source: []const u8, fact: []const u8) !?storem.Taken {
+        const v = (try ix.mapGet(a, .taken, try cat(a, .{ source, &[_]u8{0}, fact }))) orelse return null;
+        return .{
+            .version = @constCast(Value.bytesOf(v.get("version")) orelse return error.BadIndex),
+            .entry = @constCast(Value.cidOf(v.get("entry")) orelse return error.BadIndex),
+        };
+    }
+
+    fn takenFn(ctx: *anyopaque, a: std.mem.Allocator, source: []const u8, fact: []const u8) anyerror!?storem.Taken {
+        const t = (try self(ctx).takenRead(self(ctx).scratch(), source, fact)) orelse return null;
+        return .{ .version = try a.dupe(u8, t.version), .entry = try a.dupe(u8, t.entry) };
     }
 
     fn stampNs(v: ?Value) i128 {

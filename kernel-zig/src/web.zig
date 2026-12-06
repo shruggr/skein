@@ -36,15 +36,15 @@
 //                                                   files' git blobs in store `src`, the new instance's store
 //                                                   `dst` (no `log` pointer); args dag-cbor {image, apps,
 //                                                   identity, handle, domain, network?, time} → {entry,
-//                                                   genesis, tree, apps, own_chain} | {need: [<entry>]};
+//                                                   genesis, tree, apps} | {need: [<entry>]};
 //                                                   nothing open before or after (session.zig boot)
 //   skein_host_call(instance, index, nargs, memlen) → 0 | 1   a program's import (engine_v8.zig)
 //
-// Imports: `skein_engine` (engine_v8.zig), `skein_store` (web_store.zig), and `skein_peer`:
-// request(op, v) → the answer (blocking: `wallet`, the signer; WP-K5 `chain`, the chain service —
-// v dag-cbor {op: "register", body, callback} | {op: "events", …query} → {rows}; `facts`, the facts
-// service — v the program's `events` query → {rows} of the instance the host wires to this one),
-// notify(op, v) (emit: an event for the host to
+// Imports: `skein_engine` (engine_v8.zig), `skein_store` (web_store.zig; the chain slice: `source(name)`
+// → a read-only store id over another instance or `chain`), and `skein_peer`:
+// request(op, v) → the answer (blocking: `wallet`, the signer; `chain`, the host's chain service —
+// v dag-cbor {op: "validate", beef: bytes} → {pass: {txid: bytes(32)}} | {reject: {status, code,
+// reason}}, or a failure text), notify(op, v) (emit: an event for the host to
 // carry out; answered: a request's thread came to rest after its commit; say), take.
 const std = @import("std");
 const cbor = @import("cbor");
@@ -170,17 +170,16 @@ export fn skein_open(store: u32) i32 {
         .say = pSay,
         .now_ns = pNow,
         .chain = pChain,
-        .facts = pFacts,
     });
 }
 
 /// A view: read only, over the shim's store `store` (the host's view of the instance's set: its reads
-/// at one snapshot). Its peers: the wallet (the brc104 and signed checks), the chain service (WP-K5),
-/// the facts service and say; nothing is emitted from a view.
+/// at one snapshot). Its peers: the wallet (the brc104 and signed checks), the chain service (its
+/// `chain.beef` check) and say; nothing is emitted from a view.
 export fn skein_open_view(store: u32) i32 {
     if (sess != null) return fail("already open");
     const s = WebStore.open(gpa, store, true) catch |err| return fail(@errorName(err));
-    return begin(s, .view, .{ .ctx = @ptrCast(s), .wallet = pWallet, .say = pSay, .chain = pChain, .facts = pFacts });
+    return begin(s, .view, .{ .ctx = @ptrCast(s), .wallet = pWallet, .say = pSay, .chain = pChain });
 }
 
 /// The session over `s`, or the refusal: on any failure `s` is dropped (never committed: a refused
@@ -242,20 +241,10 @@ fn pWallet(_: *anyopaque, a: std.mem.Allocator, fr: []const u8) anyerror![]u8 {
     return @constCast(Value.bytesOf(r) orelse return error.BadAnswer);
 }
 
-/// WP-K5: the chain service: the request's `v` is the dag-cbor map itself; a host failure's text is
-/// carried (the refusal or the import's error names it).
+/// The chain service: the request's `v` is the dag-cbor map itself ({op: "validate", beef}); a host
+/// failure's text is carried (the check's refusal names it).
 fn pChain(_: *anyopaque, a: std.mem.Allocator, req: Value) anyerror!scheduler.PeerAnswer {
     const v = request(a, "chain", req) catch |err| switch (err) {
-        error.PeerError => return .{ .failed = try a.dupe(u8, last_peer_error) },
-        else => return err,
-    };
-    return .{ .answer = v };
-}
-
-/// The facts service: the request's `v` is the program's `events` query itself; the host answers
-/// {rows: [...]} from the instance it wires to this one; a host failure's text is carried.
-fn pFacts(_: *anyopaque, a: std.mem.Allocator, query: Value) anyerror!scheduler.PeerAnswer {
-    const v = request(a, "facts", query) catch |err| switch (err) {
         error.PeerError => return .{ .failed = try a.dupe(u8, last_peer_error) },
         else => return err,
     };
@@ -440,7 +429,7 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     }
     if (eq(u8, op, "genesis")) return reply(a, logm.genesisOf(a, s) catch .null, null, null);
     if (eq(u8, op, "check")) {
-        // CHECK (SPEC 4): reads only, nothing written — {refused} | {ready} | {read} | WP-K5 {handoff}.
+        // CHECK (SPEC 4): reads only, nothing written — {refused} | {ready} | {read}.
         const out = try r.check(a, v);
         if (try scheduler.checkOutValue(a, out)) |x| return reply(a, x, null, null);
         return reply(a, null, out.invalid, null);
@@ -500,20 +489,13 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         return reply(a, m.value(), null, null);
     }
     if (eq(u8, op, "events")) {
-        // WP-K4: the event index read programs make (program.zig eventsRead), for the host: on a view of
-        // the chain node, the events a watcher has not logged yet (`after` its `delivered` place).
+        // The event index read programs make (program.zig eventsRead), for the host; with `source`,
+        // another instance's or the chain's (the chain slice: {name, version, cid, record} rows).
         const q = switch (program.eventsQueryOfValue(v)) {
             .ok => |x| x,
             .bad => |why| return reply(a, null, why, null),
         };
         return reply(a, try program.eventsValue(a, s, q), null, null);
-    }
-    if (eq(u8, op, "delivered")) {
-        // WP-K4: the watcher's marker — the place of the last service event this instance logged under
-        // event name `name`, or null (nothing delivered yet). On a view or a writer.
-        const name = Value.str(v.get("name")) orelse return reply(a, null, "delivered: want {name: <the event name>}", null);
-        const d = (try s.delivered(a, name)) orelse return reply(a, .null, null, null);
-        return reply(a, try storem.placeValue(a, d.place), null, null);
     }
     return reply(a, null, "unknown op", null);
 }
@@ -532,7 +514,7 @@ const BootSource = struct {
 
 /// skein_boot(src, dst, args, n): an instance made from a tree of files (step1-plan A6 as K6a built
 /// it; session.zig boot). Refused while anything is open; nothing is open after it. The answer:
-/// {entry, genesis, tree, apps, own_chain} (made) | {need: [<entry>]} (nothing written: give those
+/// {entry, genesis, tree, apps} (made) | {need: [<entry>]} (nothing written: give those
 /// entries' files and call again); < 0: a refusal (nothing written) or "boot: <error>" (a failure
 /// after writing began: the host deletes `dst`).
 export fn skein_boot(src: u32, dst: u32, args: [*]const u8, args_len: usize) i32 {

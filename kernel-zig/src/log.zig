@@ -11,13 +11,12 @@
 //            the tip's when it is behind. The genesis (n = 0, no prev) is the host's (`append`).
 //   door     what CHECK established, so a replay never needs the signer or a re-verification:
 //            {principal?: bytes(33), scheme?: text, base?: uint, row: <the matched row>, checks:
-//            [<names that ran>], blocks?: [<cids the checks stored>], chain?: [<envelope>],
-//            received?: <cid>, unique?: <cid>}. `unique` (WP-K12): a signed request's replay key, the
-//            CID of what its signature covers (door.zig replayKey). `chain` (absent when empty): what the chain app validated for this
-//            arrival — the envelopes its program answered in the checks, written by the kernel from
-//            the chain app's own answers only (the chain stage, scheduler.zig); opaque to the kernel,
-//            and processing the entry starts with the chain app's `record` over it. `blocks`: every
-//            block written for the entry (the stage's among them), no one's marker. `base`
+//            [<names that ran>], blocks?: [<cids the checks stored>], tx?: {beef: <cid>, txid:
+//            bytes(32)}, received?: <cid>, unique?: <cid>}. `unique` (WP-K12): a signed request's
+//            replay key, the CID of what its signature covers (door.zig replayKey). `blocks`: every
+//            block written for the entry. `tx` (the chain slice): what `chain.beef` validated — the
+//            BEEF's bytes as one raw block (among `blocks`) and the txid the host's chain service
+//            answered; the entry's write named it to the chain and landed with it. `base`
 //            (a request's; absent when 0): the bytes of the signed `path` before the route — the
 //            host names it with the arrival, the route is path[base..]. When a check handed the
 //            package back rewritten, the entry's `request` (or `event`) names the REWRITTEN record,

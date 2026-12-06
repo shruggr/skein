@@ -46,23 +46,9 @@
 //   off(name, len, fn, fn_len) → 0 (0.5.3) the calling app's one subscription of `fn` to
 //                                  `name` ends (the same two arguments as `on`; its others to
 //                                  `name` stay), when the step ends without error
-//   chain(frame, len, out, cap) → n   (WP-K5; overlay-facts step 1) the node's facts: dag-cbor
-//                                  {op: "events", name | prefix (under "chain/"), after?, limit?,
-//                                  latest?} → the rows `events` answers ([{name, place, cid,
-//                                  record}]) of the instance's own app `chain`, else of the
-//                                  install's node (the host's chain service). For an unlogged call
-//                                  only (a check at CHECK, a read, a kernel call): refused in a step
-//                                  and a recheck (a step reads only what its instance holds); never
-//                                  recorded. The calling app holds the `chain` service (grants.zig)
-//   facts(query, len, out, cap) → n  the facts of ANOTHER instance of the host — the one the host
-//                                  wires to this one (the kernel names none and sends none): the
-//                                  dag-cbor `events` query {name | prefix, after?, limit?, latest?}
-//                                  → the rows `events` answers ([{name, place, cid, record}]) of
-//                                  that instance's index, as the host's facts service answers it.
-//                                  Any names. For an unlogged call only (a check at CHECK, a read, a
-//                                  kernel call): refused in a step and a recheck (a step reads only
-//                                  what its instance holds); never recorded. The calling app holds
-//                                  the `facts` service (grants.zig)
+//   (the chain slice: the `chain` and `facts` imports are gone — `events` with a `source` reads
+//                                  another instance's or the chain's facts; a module importing them
+//                                  still links and a call answers 52, as for `deadline`)
 // putblock also takes bitcoin-tx / bitcoin-block (dbl-sha2-256) CIDs. The `deadline` and
 // `authfetch` imports are gone (skein next): a module importing them still links (wasi.zig `bind`:
 // an unknown name), and a call answers 52.
@@ -116,19 +102,7 @@ pub const Host = struct {
     on: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void = noOn,
     /// 0.5.3: end the calling app's one subscription of a function to a name (on.zig).
     off: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void = noOff,
-    /// WP-K5 (overlay-facts step 1): the node's facts, dag-cbor {op: "events", …query} → the rows.
-    chain: *const fn (imp: *Imports, frame: []const u8) Err![]const u8 = noChain,
-    /// The wired instance's facts, a dag-cbor `events` query → the rows.
-    facts: *const fn (imp: *Imports, query: []const u8) Err![]const u8 = noFacts,
 };
-
-fn noChain(imp: *Imports, _: []const u8) Err![]const u8 {
-    return imp.failWith("chain: this host has no chain service");
-}
-
-fn noFacts(imp: *Imports, _: []const u8) Err![]const u8 {
-    return imp.failWith("facts: this host has no facts service");
-}
 
 fn noCallAs(imp: *Imports, _: []const u8, _: []const u8, _: []const u8, _: []const u8) Err![]const u8 {
     return imp.failWith("callAs: this host makes no named calls");
@@ -146,7 +120,7 @@ fn noEvents(imp: *Imports, _: []const u8) Err![]const u8 {
     return imp.failWith("events: this host keeps no index");
 }
 
-pub const EVENTS_WANT = "events: want {name: <a name> | prefix: <a name prefix>, after?: {s, i, thread: <cid>}, limit?: <n > 0>, latest?: bool}";
+pub const EVENTS_WANT = "events: want {name: <a name> | prefix: <a name prefix>, after?: {s, i, thread: <cid>}, limit?: <n > 0>, latest?: bool, source?: <a handle | \"chain\">} (with a source, after: <a version: bytes>)";
 
 /// The read's query (0.5.0) from its dag-cbor, or why it is not one.
 pub fn eventsQueryOf(a: std.mem.Allocator, bytes: []const u8) !EventsQueryOf {
@@ -163,7 +137,17 @@ pub fn eventsQueryOfValue(q: Value) EventsQueryOf {
     const prefix = Value.str(q.get("prefix"));
     if ((name == null) == (prefix == null)) return .{ .bad = EVENTS_WANT };
     var out = storem.EventsQuery{ .name = name orelse prefix.?, .prefix = prefix != null };
-    if (q.get("after")) |x| if (x != .null) {
+    // The chain slice: `source`, one path segment (a handle, or `chain`); its `after` is a version.
+    if (q.get("source")) |x| if (x != .null) {
+        const src = Value.str(x) orelse return .{ .bad = EVENTS_WANT };
+        if (src.len == 0 or std.mem.indexOfScalar(u8, src, '/') != null) return .{ .bad = EVENTS_WANT };
+        out.source = src;
+    };
+    if (out.source != null) if (q.get("after")) |x| if (x != .null) {
+        out.after_version = Value.bytesOf(x) orelse return .{ .bad = EVENTS_WANT };
+        if (out.after_version.?.len == 0) return .{ .bad = EVENTS_WANT };
+    };
+    if (out.source == null) if (q.get("after")) |x| if (x != .null) {
         if (x != .map) return .{ .bad = EVENTS_WANT };
         const sn = Value.intOf(x.get("s")) orelse return .{ .bad = EVENTS_WANT };
         const i = Value.intOf(x.get("i")) orelse return .{ .bad = EVENTS_WANT };
@@ -305,7 +289,24 @@ pub fn eventsValue(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery)
     return eventsValueWith(a, s, q, null);
 }
 
+/// The chain slice (the one read): another source's rows as dag-cbor [{name, version: bytes, cid,
+/// record}], in key order (name, then version). error.UnknownSource: the host names no such source.
+pub fn sourceValue(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery) !Value {
+    const rows = (try s.sourceEvents(a, q)) orelse return error.UnknownSource;
+    const out = try a.alloc(Value, rows.len);
+    for (rows, out) |r, *o| {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("name", cbor.string(r.name));
+        try m.put("version", .{ .bytes = r.version });
+        try m.put("cid", .{ .cid = r.cid });
+        try m.put("record", cbor.decode(a, r.record) catch return error.BadSource);
+        o.* = m.value();
+    }
+    return .{ .array = out };
+}
+
 fn eventsValueWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, pending: ?Pending) !Value {
+    if (q.source != null) return sourceValue(a, s, q);
     const rows = try eventsRows(a, s, q, pending);
     const out = try a.alloc(Value, rows.len);
     for (rows, out) |r, *o| {
@@ -452,8 +453,6 @@ pub const Imports = struct {
                 return 0;
             },
             .wallet => return imp.out(p, try h.wallet(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
-            .chain => return imp.out(p, try h.chain(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
-            .facts => return imp.out(p, try h.facts(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
             .emit => return imp.out(p, try h.emit(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
             .call => {
                 const prog = try imp.alloc.dupe(u8, try imp.cidAt(p, a[0], a[1]));

@@ -14,9 +14,9 @@ pub const Rejected = enum {
     duplicate_envelope,
     duplicate_outcome,
     out_of_order,
-    /// WP-K4: a service event at or below the last place this instance logged for its name (the
-    /// `delivered` map, index.zig): an event is logged once.
-    already_delivered,
+    /// The chain slice: a ping whose fact's version is not newer than the one this instance took last
+    /// for that source and fact (the `taken` map, index.zig): a version is taken once, in order.
+    already_taken,
     pub fn text(r: Rejected) []const u8 {
         return switch (r) {
             .bad_signature => "bad-signature",
@@ -24,7 +24,7 @@ pub const Rejected = enum {
             .duplicate_envelope => "duplicate-envelope",
             .duplicate_outcome => "duplicate-outcome",
             .out_of_order => "out-of-order",
-            .already_delivered => "already-delivered",
+            .already_taken => "already-taken",
         };
     }
 };
@@ -77,7 +77,26 @@ pub fn placeValue(a: std.mem.Allocator, p: Place) !Value {
 /// A read of the event index (0.5.0): the events under `name` exactly, or (`prefix`) every name
 /// that starts with it; only those strictly after `after`; with `latest`, the last per name; at
 /// most `limit` (the first, in log order).
-pub const EventsQuery = struct { name: []const u8, prefix: bool = false, after: ?Place = null, limit: ?usize = null, latest: bool = false };
+///
+/// The chain slice (the one read): `source` names another source — another instance by its handle,
+/// or `chain` (one path segment) — read through that source's gate (I-4); its facts have no place but
+/// a version, opaque bytes (I-2: "newer" sorts after), and `after_version` stands for `after`.
+pub const EventsQuery = struct {
+    name: []const u8,
+    prefix: bool = false,
+    after: ?Place = null,
+    limit: ?usize = null,
+    latest: bool = false,
+    source: ?[]const u8 = null,
+    after_version: ?[]const u8 = null,
+};
+
+/// The chain slice: the version of a fact a ping took (opaque bytes), and the entry that took it.
+pub const Taken = struct { version: []u8, entry: []u8 };
+
+/// One fact of another source (the chain slice): its name, its version (opaque bytes, the key's
+/// tail after `name ‖ 0`), its record's CID and the record's bytes (read through the source).
+pub const SourceRow = struct { name: []u8, version: []u8, cid: []u8, record: []u8 };
 
 /// One indexed event: its name, its place, its record's CID.
 pub const EventRow = struct { name: []u8, place: Place, record: []u8 };
@@ -126,15 +145,22 @@ pub const VTable = struct {
     size: *const fn (ctx: *anyopaque) anyerror!u64,
     /// 0.5.0: the event index read (index.zig `events`), newest last.
     events: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror![]EventRow,
+    /// The chain slice: the event index read of another source (`q.source`), in key order (name, then
+    /// version); null: no such source. error.NoSources: this backend serves none (I-14).
+    sourceEvents: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror!?[]SourceRow,
+    /// The chain slice: names, on the write, the transaction it commits to the chain — `beef` the CID
+    /// of the BEEF's bytes as one raw block put in the same write. The write's commit then lands with
+    /// the chain's or not at all (error.RefusedByChain: refused by the chain, nothing written).
+    chainTx: *const fn (ctx: *anyopaque, beef: []const u8) anyerror!void,
+    /// The chain slice: the version of `fact` this instance last took from `source` (a ping entry's
+    /// door.read) and the entry that took it; null: none taken.
+    taken: *const fn (ctx: *anyopaque, a: std.mem.Allocator, source: []const u8, fact: []const u8) anyerror!?Taken,
     /// 0.5.2: the subscriptions to `name` exactly (index.zig `on`), in the order they were made.
     subscribers: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![]Subscriber,
     /// 0.5.4: the threads resting on event name `name` (index.zig `awaits`), in the order they began resting.
     restingOn: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![][]u8,
     /// 0.8.0: the greatest step number (`ord`) of any thread update so far; 0: none.
     lastStep: *const fn (ctx: *anyopaque) anyerror!i64,
-    /// WP-K4: the place of the last service event this instance logged under event name `name`, and
-    /// its entry (index.zig `delivered`); null: none yet.
-    delivered: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?Delivered,
     /// A rebuild under way (index.zig): the next entry the log holds beyond the index, into the
     /// write (its processing the caller's, in the same write); false: none.
     adoptTail: *const fn (ctx: *anyopaque) anyerror!bool,
@@ -143,9 +169,6 @@ pub const VTable = struct {
     /// A signer answer recorded by this write (kept outside the index: a replay cannot make it again).
     signerRecord: *const fn (ctx: *anyopaque, thread: []const u8, step: i64, i: usize, rec: []const u8) anyerror!void,
 };
-
-/// WP-K4: a service event logged: the service's place for it and the entry that logged it.
-pub const Delivered = struct { place: Place, entry: []u8 };
 
 pub const Store = struct {
     ctx: *anyopaque,
@@ -246,6 +269,15 @@ pub const Store = struct {
     pub fn events(s: Store, a: std.mem.Allocator, q: EventsQuery) ![]EventRow {
         return s.vt.events(s.ctx, a, q);
     }
+    pub fn sourceEvents(s: Store, a: std.mem.Allocator, q: EventsQuery) !?[]SourceRow {
+        return s.vt.sourceEvents(s.ctx, a, q);
+    }
+    pub fn chainTx(s: Store, beef: []const u8) !void {
+        return s.vt.chainTx(s.ctx, beef);
+    }
+    pub fn taken(s: Store, a: std.mem.Allocator, source: []const u8, fact: []const u8) !?Taken {
+        return s.vt.taken(s.ctx, a, source, fact);
+    }
     pub fn subscribers(s: Store, a: std.mem.Allocator, name: []const u8) ![]Subscriber {
         return s.vt.subscribers(s.ctx, a, name);
     }
@@ -254,8 +286,5 @@ pub const Store = struct {
     }
     pub fn restingOn(s: Store, a: std.mem.Allocator, name: []const u8) ![][]u8 {
         return s.vt.restingOn(s.ctx, a, name);
-    }
-    pub fn delivered(s: Store, a: std.mem.Allocator, name: []const u8) !?Delivered {
-        return s.vt.delivered(s.ctx, a, name);
     }
 };

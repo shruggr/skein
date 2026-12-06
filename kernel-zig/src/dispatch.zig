@@ -18,19 +18,11 @@
 //                                    the function the entry's step runs (an app's: "<app>.<role>.<fn>"
 //                                    or "<app>.<fn>" for an app with one program, as `on` names one),
 //                                    or a kernel operation (request rows only: objects, head, route,
-//                                    grant — role "root" — or claim — role "user"). WP-K4: absent only
-//                                    on a request row that names `callback` and at least one check:
-//                                    its checks hand the arrival to a service, nothing is written here
-//        callback?: "<event name>",  WP-K4, only a request row with no handler: the event row the
-//                                    service's answer comes back on (`/`-separated segments, none
-//                                    empty — the chain node's watcher grammar); at CHECK it must be an
-//                                    event row taking that service
-//        answer?: "<path>",          WP-K4, only a request row with no handler: the read row the host
-//                                    answers the submitter from, after the callback's commit
-//        service?: "chain",          WP-K4, request and event rows: the row takes ONLY arrivals the
-//                                    host flags as coming from that service, and a flagged arrival is
-//                                    taken only by a row naming its service (403 ERR_SERVICE)
+//                                    grant — role "root" — or claim — role "user"). Every row names one
 //        …}                          a handler's own settings, carried to it as `row`
+//
+// (The chain slice, 2026-12-05: `callback`, `answer` and `service` are no row fields any more — a
+// submit is an ordinary row with a handler, and every event row is a ping route: scheduler.zig.)
 //
 // A row's key is (`path`, `prefix`) for request and read rows together — one path takes one row —
 // and `name` for event rows. The table is one chain per instance: origin {kind: "dispatch"}, one
@@ -52,25 +44,6 @@ pub const Kind = enum { request, event, read };
 /// The kernel's operations a request row's handler may name (`kernel.<op>`).
 pub const kernel_ops = [_][]const u8{ "objects", "head", "route", "grant", "claim" };
 
-/// WP-K4: the kernel services whose arrivals a row may take (`service`): those that deliver into an
-/// instance. Not the grantable services (grants.services_known): the signer delivers nothing.
-pub const row_services = [_][]const u8{"chain"};
-
-pub fn isRowService(s: []const u8) bool {
-    for (row_services) |x| if (std.mem.eql(u8, x, s)) return true;
-    return false;
-}
-
-/// WP-K4: a `callback`: an event name of `/`-separated segments, none empty, no space or NUL (the
-/// chain node's watcher grammar, skein-chain `registered`: a callback that installs is never refused
-/// there as malformed).
-pub fn isCallbackName(s: []const u8) bool {
-    if (!isBox(s)) return false;
-    var it = std.mem.splitScalar(u8, s, '/');
-    while (it.next()) |seg| if (seg.len == 0) return false;
-    return true;
-}
-
 pub const Row = struct {
     kind: Kind,
     /// A request or read row's path, an event row's name.
@@ -81,39 +54,20 @@ pub const Row = struct {
     /// The checks, in order, as stored (each a text value; an empty list when it names none).
     checks: []const Value,
     recheck: ?[]const u8,
-    /// The handler as written: "<app>.<fn>" or "kernel.<op>"; WP-K4: null on a request row with no
-    /// handler (it names `callback`).
+    /// The handler as written: "<app>.<fn>" or "kernel.<op>" (every row names one).
     handler: ?[]const u8,
     /// The kernel operation, when the handler is `kernel.<op>`.
     op: ?[]const u8,
     /// The app whose function handles it, and that function ("<role>.<fn>" or "<fn>"); null for a kernel row.
     app: ?[]const u8,
     func: ?[]const u8,
-    /// WP-K4: a handler-less request row's callback event name and answer read path; the service a
-    /// request or event row takes arrivals from.
-    callback: ?[]const u8 = null,
-    answer: ?[]const u8 = null,
-    service: ?[]const u8 = null,
     /// The row as stored (every field, the handler's settings included).
     value: Value,
 
     pub fn isRead(r: Row) bool {
         return r.kind == .read;
     }
-
-    /// WP-K4: a request row with no handler: its CHECK hands the arrival to a service.
-    pub fn handlerLess(r: Row) bool {
-        return r.handler == null;
-    }
 };
-
-/// WP-K4: the event row a handler-less row's `callback` names, when it takes the chain service; null
-/// otherwise (A5: CHECK answers 500).
-pub fn callbackRow(rows: []const Row, r: Row) ?Row {
-    const cb = forName(rows, r.callback orelse return null) orelse return null;
-    const svc = cb.service orelse return null;
-    return if (std.mem.eql(u8, svc, "chain")) cb else null;
-}
 
 pub fn isKernelOp(op: []const u8) bool {
     for (kernel_ops) |x| if (std.mem.eql(u8, x, op)) return true;
@@ -175,6 +129,8 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
     const ks = Value.str(v.get("kind")) orelse return try a.dupe(u8, "kind: want request, event or read");
     const kind = std.meta.stringToEnum(Kind, ks) orelse return try std.fmt.allocPrint(a, "kind {s}: want request, event or read", .{try json.quoted(a, ks)});
     for ([_][]const u8{ "transport", "address", "filters", "filter", "program", "fn", "sender", "app" }) |k| if (v.get(k) != null) return try std.fmt.allocPrint(a, "{s}: a row has none (skein next: rows by kind, a handler \"<app>.<fn>\", checks)", .{k});
+    // The chain slice: no row hands its arrival on, and no row takes a service's arrivals.
+    for ([_][]const u8{ "callback", "answer", "service" }) |k| if (v.get(k) != null) return try std.fmt.allocPrint(a, "{s}: a row has none (a submit is a row with a handler; every event row is a ping route)", .{k});
     if (kind == .event) {
         const name = Value.str(v.get("name")) orelse return try a.dupe(u8, "name: an event row names the event it takes");
         if (!isBox(name)) return try std.fmt.allocPrint(a, "name {s}: empty, or has a space or NUL", .{try json.quoted(a, name)});
@@ -202,26 +158,6 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
         if (fnRef(name) == null) return try std.fmt.allocPrint(a, "recheck: {s} is not \"<app>.<fn>\"", .{try json.quoted(a, name)});
     };
     if (kind == .read and (n_checks > 0 or (v.get("recheck") != null and v.get("recheck").? != .null))) return try a.dupe(u8, "checks, recheck: a read row has none (a read writes nothing: its handler answers)");
-    // WP-K4: the service a row takes arrivals from.
-    if (v.get("service")) |sv| {
-        if (kind == .read) return try a.dupe(u8, "service: a read row has none (a service delivers arrivals that are logged)");
-        const name = Value.str(sv) orelse return try a.dupe(u8, "service: a kernel service that delivers arrivals (chain)");
-        if (!isRowService(name)) return try std.fmt.allocPrint(a, "service {s}: a kernel service that delivers arrivals (chain)", .{try json.quoted(a, name)});
-    }
-    // WP-K4: a request row with no handler names its callback and at least one check.
-    if (v.get("handler") == null) {
-        if (kind != .request) return try a.dupe(u8, "handler: \"<app>.<fn>\" or \"kernel.<op>\"");
-        const cb = v.get("callback") orelse return try a.dupe(u8, "callback: a request row with no handler names the event row its registration is heard on");
-        const cbn = Value.str(cb) orelse return try a.dupe(u8, "callback: an event name");
-        if (!isCallbackName(cbn)) return try std.fmt.allocPrint(a, "callback {s}: an event name of /-separated segments, none empty, no space or NUL", .{try json.quoted(a, cbn)});
-        if (n_checks == 0) return try a.dupe(u8, "checks: a request row with no handler names at least one check (its check hands the registration on)");
-        if (v.get("answer")) |an| {
-            const p = Value.str(an) orelse return try a.dupe(u8, "answer: the path of a read row");
-            if (!isBox(p)) return try std.fmt.allocPrint(a, "answer {s}: empty, or has a space or NUL", .{try json.quoted(a, p)});
-        }
-        return null;
-    }
-    if (v.get("callback") != null or v.get("answer") != null) return try a.dupe(u8, "callback, answer: only a request row with no handler names them");
     const h = Value.str(v.get("handler")) orelse return try a.dupe(u8, "handler: \"<app>.<fn>\" or \"kernel.<op>\"");
     if (std.mem.startsWith(u8, h, "kernel.")) {
         const op = h["kernel.".len..];
@@ -245,8 +181,7 @@ pub fn rowOf(v: Value) ?Row {
     if (v != .map) return null;
     const kind = std.meta.stringToEnum(Kind, Value.str(v.get("kind")) orelse return null) orelse return null;
     const key = (if (kind == .event) Value.str(v.get("name")) else Value.str(v.get("path"))) orelse return null;
-    // WP-K4: a request row with no handler is one when it names its callback.
-    const h: ?[]const u8 = if (v.get("handler") == null and kind == .request and Value.str(v.get("callback")) != null) null else Value.str(v.get("handler")) orelse return null;
+    const h: ?[]const u8 = Value.str(v.get("handler")) orelse return null;
     var op: ?[]const u8 = null;
     var app: ?[]const u8 = null;
     var func: ?[]const u8 = null;
@@ -272,9 +207,6 @@ pub fn rowOf(v: Value) ?Row {
         .op = op,
         .app = app,
         .func = func,
-        .callback = if (h == null) Value.str(v.get("callback")) else null,
-        .answer = if (h == null) Value.str(v.get("answer")) else null,
-        .service = if (kind == .read) null else Value.str(v.get("service")),
         .value = v,
     };
 }
@@ -473,79 +405,29 @@ test "rows: fold by key — a path takes one row, request or read; events by nam
     try std.testing.expect(fnRef("amm.a.b.c") == null);
 }
 
-test "rows (WP-K4): a request row with no handler names its callback and a check; callback and answer only there; service on request and event rows, a delivering service only" {
+test "rows (the chain slice): every row names a handler; callback, answer and service are no row fields" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const S = cbor.string;
-    const why = struct {
-        fn f(al: std.mem.Allocator, v: Value) !?[]u8 {
-            return problem(al, v);
-        }
-    }.f;
     const checks = try strs(a, &.{"x.c"});
-    // A handler-less request row: callback + a check (+ answer): a row; rowOf: no handler, its fields.
-    const hl = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/submit") }, .{ "role", S("anyone") }, .{ "checks", checks }, .{ "callback", S("x/heard") }, .{ "answer", S("/x/done") } });
-    try std.testing.expect((try why(a, hl)) == null);
-    const r = rowOf(hl).?;
-    try std.testing.expect(r.handlerLess());
-    try std.testing.expect(r.app == null and r.op == null and r.func == null);
-    try std.testing.expectEqualStrings("x/heard", r.callback.?);
-    try std.testing.expectEqualStrings("/x/done", r.answer.?);
-    // `answer` is optional.
-    try std.testing.expect((try why(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("user") }, .{ "checks", checks }, .{ "callback", S("x/heard") } }))) == null);
-    // Without checks, without callback: not a row (and rowOf none without callback).
-    try std.testing.expect((try why(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("user") }, .{ "callback", S("x/heard") } }))) != null);
-    const nocb = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("anyone") }, .{ "checks", checks } });
-    try std.testing.expectEqualStrings("callback: a request row with no handler names the event row its registration is heard on", (try why(a, nocb)).?);
-    try std.testing.expect(rowOf(nocb) == null);
-    // Read, event and kernel rows without a handler: not rows (today's text).
-    for ([_]Value{
-        try testRow(a, &.{ .{ "kind", S("read") }, .{ "path", S("/x/r") }, .{ "role", S("anyone") }, .{ "callback", S("x/heard") } }),
-        try testRow(a, &.{ .{ "kind", S("event") }, .{ "name", S("x/e") }, .{ "callback", S("x/heard") } }),
+    // The submit row: an ordinary row with checks (the chain's among them) and a handler.
+    const submit = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "x.admits", "chain.beef" }) }, .{ "handler", S("x.submitted") } });
+    try std.testing.expect((try problem(a, submit)) == null);
+    try std.testing.expectEqualStrings("submitted", rowOf(submit).?.func.?);
+    // No handler: no row, whatever else it names.
+    const nohandler = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("anyone") }, .{ "checks", checks } });
+    try std.testing.expectEqualStrings("handler: \"<app>.<fn>\" or \"kernel.<op>\"", (try problem(a, nohandler)).?);
+    try std.testing.expect(rowOf(nohandler) == null);
+    // callback, answer, service: refused on every kind of row, with or without a handler.
+    for ([_][]const u8{ "callback", "answer", "service" }) |k| for ([_]Value{
+        try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("anyone") }, .{ "checks", checks }, .{ k, S("x/heard") } }),
+        try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("user") }, .{ k, S("x/heard") }, .{ "handler", S("x.h") } }),
+        try testRow(a, &.{ .{ "kind", S("event") }, .{ "name", S("x/e") }, .{ k, S("chain") }, .{ "handler", S("x.h") } }),
+        try testRow(a, &.{ .{ "kind", S("read") }, .{ "path", S("/x/r") }, .{ "role", S("anyone") }, .{ k, S("/x/done") }, .{ "handler", S("x.h") } }),
     }) |v| {
-        try std.testing.expectEqualStrings("handler: \"<app>.<fn>\" or \"kernel.<op>\"", (try why(a, v)).?);
-        try std.testing.expect(rowOf(v) == null);
-    }
-    // callback / answer on a row with a handler, an event row, a read row: refused.
-    for ([_]Value{
-        try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("user") }, .{ "callback", S("x/heard") }, .{ "handler", S("x.h") } }),
-        try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("user") }, .{ "answer", S("/x/done") }, .{ "handler", S("x.h") } }),
-        try testRow(a, &.{ .{ "kind", S("event") }, .{ "name", S("x/e") }, .{ "callback", S("x/heard") }, .{ "handler", S("x.h") } }),
-        try testRow(a, &.{ .{ "kind", S("read") }, .{ "path", S("/x/r") }, .{ "role", S("anyone") }, .{ "answer", S("/x/done") }, .{ "handler", S("x.h") } }),
-        try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/k") }, .{ "role", S("root") }, .{ "callback", S("x/heard") }, .{ "handler", S("kernel.route") } }),
-    }) |v| try std.testing.expectEqualStrings("callback, answer: only a request row with no handler names them", (try why(a, v)).?);
-    // The callback grammar (the chain node's watcher grammar): `/`-separated segments, none empty.
-    for ([_][]const u8{ "x//heard", "/x", "x/", "x heard", "" }) |cb| {
-        try std.testing.expect((try why(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("user") }, .{ "checks", checks }, .{ "callback", S(cb) } }))) != null);
-    }
-    try std.testing.expect((try why(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("user") }, .{ "checks", checks }, .{ "callback", .{ .int = 1 } } }))) != null);
-    try std.testing.expect((try why(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("user") }, .{ "checks", checks }, .{ "callback", S("x/h") }, .{ "answer", S("a b") } }))) != null);
-    // service: request and event rows take it; read rows and an unknown or a non-delivering service do not.
-    const ev = try testRow(a, &.{ .{ "kind", S("event") }, .{ "name", S("x/heard") }, .{ "service", S("chain") }, .{ "handler", S("x.h") } });
-    try std.testing.expect((try why(a, ev)) == null);
-    try std.testing.expectEqualStrings("chain", rowOf(ev).?.service.?);
-    try std.testing.expect((try why(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/chain/register") }, .{ "role", S("anyone") }, .{ "service", S("chain") }, .{ "checks", try strs(a, &.{"chain.beef"}) }, .{ "handler", S("chain.register") } }))) == null);
-    try std.testing.expectEqualStrings("service: a read row has none (a service delivers arrivals that are logged)", (try why(a, try testRow(a, &.{ .{ "kind", S("read") }, .{ "path", S("/x/r") }, .{ "role", S("anyone") }, .{ "service", S("chain") }, .{ "handler", S("x.r") } }))).?);
-    for ([_]Value{ S("signer"), S("x"), .{ .int = 1 } }) |sv| {
-        try std.testing.expect((try why(a, try testRow(a, &.{ .{ "kind", S("event") }, .{ "name", S("x/heard") }, .{ "service", sv }, .{ "handler", S("x.h") } }))) != null);
-    }
-    // The match is unchanged: a handler-less row is found by its path like any row; callbackRow finds
-    // the event row only when it takes the chain service.
-    const plain_ev = try testRow(a, &.{ .{ "kind", S("event") }, .{ "name", S("x/plain") }, .{ "handler", S("x.h") } });
-    const hl2 = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/other") }, .{ "role", S("anyone") }, .{ "checks", checks }, .{ "callback", S("x/plain") } });
-    const up = struct {
-        fn f(al: std.mem.Allocator, rv: Value) !Value {
-            var m = cbor.MapBuilder.init(al);
-            try m.put("op", cbor.string("add"));
-            try m.put("row", rv);
-            return m.value();
-        }
-    }.f;
-    const rows = try fold(a, &.{ try up(a, hl), try up(a, ev), try up(a, plain_ev), try up(a, hl2) });
-    try std.testing.expectEqual(@as(usize, 4), rows.len);
-    const found = forPath(rows, "/x/submit").?;
-    try std.testing.expect(found.handlerLess());
-    try std.testing.expectEqualStrings("x/heard", callbackRow(rows, found).?.key);
-    try std.testing.expect(callbackRow(rows, forPath(rows, "/x/other").?) == null);
+        const why = (try problem(a, v)).?;
+        try std.testing.expect(std.mem.startsWith(u8, why, k));
+        try std.testing.expect(std.mem.endsWith(u8, why, "a row has none (a submit is a row with a handler; every event row is a ping route)"));
+    };
 }
