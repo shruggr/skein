@@ -3,7 +3,6 @@ package chain
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"sort"
 
@@ -260,7 +259,6 @@ func (s *Service) Validate(ctx context.Context, beef []byte) (chainhash.Hash, *R
 	if r != nil || err != nil {
 		return chainhash.Hash{}, r, err
 	}
-	s.remember(beef)
 	return c.subject, nil, nil
 }
 
@@ -278,15 +276,16 @@ type Prepared struct {
 // yet, parents first: its bytes; for each input, the output spent by it (unclaimed, or already
 // claimed by this same transaction) and the parent relied on (still held and not rejected); its
 // proof, and the header that proof relies on; its status (mined when its proof is our chain's, else
-// pending). A BEEF validated a moment ago (remembered) is not verified again; else it is verified in
-// full. Nothing is written: the caller adds Part to the batch, commits, and calls Saved.
+// pending). The chain's STATE only: no script or proof work is done again (the BEEF was validated by
+// the CHECK whose pass the instance's READY carries; plan-chain-slice-answers.md, the owner
+// 2026-12-06). Nothing is written: the caller adds Part to the batch, commits, and calls Saved.
 func (s *Service) Part(ctx context.Context, beef []byte) (*Prepared, *Refusal, error) {
 	t, err := newTxn(s.st)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer t.close()
-	c, r, err := s.check(ctx, t, beef, !s.remembered(beef))
+	c, r, err := s.check(ctx, t, beef, false)
 	if r != nil || err != nil {
 		return nil, r, err
 	}
@@ -393,32 +392,4 @@ func contains(hs []chainhash.Hash, h chainhash.Hash) bool {
 		}
 	}
 	return false
-}
-
-// The BEEFs validated a moment ago, by their hash (plan-chain-slice-answers.md I2: "Go may remember
-// recently validated BEEF CIDs in memory to skip the script work at commit"): at most rememberMax,
-// the oldest forgotten first.
-const rememberMax = 4096
-
-func (s *Service) remember(beef []byte) {
-	k := sha256.Sum256(beef)
-	s.rmu.Lock()
-	defer s.rmu.Unlock()
-	if _, ok := s.valid[k]; ok {
-		return
-	}
-	s.valid[k] = struct{}{}
-	s.validOrder = append(s.validOrder, k)
-	if len(s.validOrder) > rememberMax {
-		delete(s.valid, s.validOrder[0])
-		s.validOrder = s.validOrder[1:]
-	}
-}
-
-func (s *Service) remembered(beef []byte) bool {
-	k := sha256.Sum256(beef)
-	s.rmu.Lock()
-	defer s.rmu.Unlock()
-	_, ok := s.valid[k]
-	return ok
 }

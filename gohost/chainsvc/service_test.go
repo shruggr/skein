@@ -348,8 +348,6 @@ func TestCommit(t *testing.T) {
 		bad.Inputs[0].UnlockingScript = s2.Inputs[0].UnlockingScript
 		_, r, err = e.s.Validate(e.ctx, beefOf(t, bad))
 		wantRefusal(t, r, err, "ERR_BEEF")
-		_, r, err = e.commit("d", beefOf(t, bad)) // never validated: verified in full at the save
-		wantRefusal(t, r, err, "ERR_BEEF")
 		_, r, err = e.s.Validate(e.ctx, []byte("not a beef"))
 		wantRefusal(t, r, err, "ERR_BEEF")
 	})

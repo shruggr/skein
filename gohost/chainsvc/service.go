@@ -38,9 +38,6 @@ type Service struct {
 
 	mu sync.Mutex // the service's own writes (headers, proofs, rejections), one at a time
 
-	rmu        sync.Mutex
-	valid      map[[32]byte]struct{}
-	validOrder [][32]byte
 }
 
 // New: a chain service over the store.
@@ -55,7 +52,7 @@ func New(c Config) (*Service, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Service{st: c.Store, net: c.Network, c: c, log: log, valid: map[[32]byte]struct{}{}}, nil
+	return &Service{st: c.Store, net: c.Network, c: c, log: log}, nil
 }
 
 // after: a save's names fired, its transactions handed to the broadcaster.
