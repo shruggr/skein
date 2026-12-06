@@ -3260,6 +3260,103 @@ test "the fixture app txstatus: booted from its folder; a submit names its trans
     try testing.expectEqual(@as(usize, 1), svc.asked);
 }
 
+test "the fixture app txstatus: say on instance A; peek on instance B reads A's latest fact through the one read with a source, records it, and its read row answers it; A says again and the next peek records the newer version" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src = bt.Mem.init(a);
+    const app = br.AppFiles{ .entry = "../txstatus", .files = try bt.walkDir(a, &src, "test/call/txstatus", false) };
+    var img = try bt.image(a, &src, "{\"install\": [\"../txstatus\"]}");
+    var da = Mem.init(testing.allocator);
+    defer da.deinit();
+    var db = Mem.init(testing.allocator);
+    defer db.deinit();
+    try db.sources.put(testing.allocator, "a", da.backend());
+    var ka = try Kern.fresh();
+    var kb = try Kern.fresh();
+    _ = try booted(try bootInto(a, ka.run, &da, &src, try bootArgs(a, img.items(), &.{app}, null)));
+    _ = try booted(try bootInto(a, kb.run, &db, &src, try bootArgs(a, img.items(), &.{app}, null)));
+    var svc = TxChain{};
+    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
+    defer ka.close();
+    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
+    defer kb.close();
+    var n: i64 = 1;
+    const go = struct {
+        fn req(al: std.mem.Allocator, rt: *scheduler.Runtime, path: []const u8, body: Value, at: *i64) !scheduler.Runtime.CommitOut {
+            var m = cbor.MapBuilder.init(al);
+            try m.put("request", try plain(al, path, try cbor.encode(al, body)));
+            try m.put("time", try stamp(al, at.*));
+            at.* += 1;
+            const c = try rt.check(al, m.value());
+            if (c != .ready) {
+                if (c == .refused) std.debug.print("refused: {s}\n", .{c.refused.reason});
+                return error.NotReady;
+            }
+            return rt.commit(al, c.ready);
+        }
+        fn read(al: std.mem.Allocator, rt: *scheduler.Runtime, path: []const u8, at: *i64) !scheduler.Answer {
+            var m = cbor.MapBuilder.init(al);
+            try m.put("request", try plain(al, path, ""));
+            try m.put("time", try stamp(al, at.*));
+            at.* += 1;
+            return (try rt.check(al, m.value())).read.answer;
+        }
+        fn say(al: std.mem.Allocator, v: i64) !Value {
+            var m = cbor.MapBuilder.init(al);
+            try m.put("name", S("txstatus/said/x"));
+            try m.put("value", cbor.int(v));
+            return m.value();
+        }
+    };
+    var pb = cbor.MapBuilder.init(a);
+    try pb.put("source", S("a"));
+    try pb.put("name", S("txstatus/said/x"));
+    const peek = pb.value();
+    // Nothing said on A yet: B's peek is refused by its check, nothing written.
+    var m0 = cbor.MapBuilder.init(a);
+    try m0.put("request", try plain(a, "/txstatus/peek", try cbor.encode(a, peek)));
+    try m0.put("time", try stamp(a, 0));
+    const r0 = try kb.rt().check(a, m0.value());
+    try testing.expect(r0 == .refused);
+    try testing.expectEqualStrings("ERR_NO_FACT", r0.refused.code.?);
+    // A says x = 1.
+    const s1 = try go.req(a, ka.rt(), "/txstatus/say", try go.say(a, 1), &n);
+    try testing.expectEqual(@as(i128, 200), s1.committed.answer.?.status);
+    try testing.expectEqualStrings("txstatus/said/x", (try bodyOf(a, s1.committed.answer)).get("fact").?.string);
+    // B peeks A: recorded with A's version and record; the read row answers it.
+    const p1 = try go.req(a, kb.rt(), "/txstatus/peek", peek, &n);
+    try testing.expect(p1 == .committed);
+    try testing.expectEqual(@as(i128, 200), p1.committed.answer.?.status);
+    const v1 = (try bodyOf(a, p1.committed.answer)).get("version").?.bytes;
+    try testing.expectEqualStrings("txstatus/peeked/a/txstatus/said/x", (try bodyOf(a, p1.committed.answer)).get("fact").?.string);
+    const a1 = try go.read(a, kb.rt(), "/txstatus/peeked/a/txstatus/said/x", &n);
+    try testing.expectEqual(@as(i128, 200), a1.status);
+    const b1 = try cbor.decode(a, a1.body);
+    try testing.expectEqualStrings("a", b1.get("source").?.string);
+    try testing.expectEqualSlices(u8, v1, b1.get("version").?.bytes);
+    try testing.expectEqual(@as(i128, 1), b1.get("record").?.get("value").?.int);
+    // A says x = 2; B's next peek records the newer version.
+    _ = try go.req(a, ka.rt(), "/txstatus/say", try go.say(a, 2), &n);
+    _ = try go.req(a, kb.rt(), "/txstatus/peek", peek, &n);
+    const b2 = try cbor.decode(a, (try go.read(a, kb.rt(), "/txstatus/peeked/a/txstatus/said/x", &n)).body);
+    try testing.expectEqual(@as(i128, 2), b2.get("record").?.get("value").?.int);
+    try testing.expect(std.mem.order(u8, b2.get("version").?.bytes, v1) == .gt);
+    // A name not under txstatus/: 400, nothing emitted; an unknown source: refused at CHECK.
+    var bad = cbor.MapBuilder.init(a);
+    try bad.put("name", S("other/x"));
+    try testing.expectEqual(@as(i128, 400), (try go.req(a, ka.rt(), "/txstatus/say", bad.value(), &n)).committed.answer.?.status);
+    var pz = cbor.MapBuilder.init(a);
+    try pz.put("source", S("z"));
+    try pz.put("name", S("txstatus/said/x"));
+    var mz = cbor.MapBuilder.init(a);
+    try mz.put("request", try plain(a, "/txstatus/peek", try cbor.encode(a, pz.value())));
+    try mz.put("time", try stamp(a, n));
+    try testing.expectEqualStrings("ERR_NO_SOURCE", (try kb.rt().check(a, mz.value())).refused.code.?);
+    try testing.expectEqual(@as(i128, 404), (try go.read(a, kb.rt(), "/txstatus/peeked/a/none", &n)).status);
+    try testing.expectEqual(@as(usize, 0), svc.asked);
+}
+
 test "K-5 (was racing): a subscription ended between a ping's CHECK and its COMMIT moved the head — again; checked again, 403 ERR_NOT_SUBSCRIBED" {
     var r = try ReadWorld.init();
     defer r.deinit();
