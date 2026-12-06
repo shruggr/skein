@@ -48,7 +48,7 @@ const shim = struct {
     extern "skein_store" fn chain_tx(store: u32, cid: [*]const u8, cid_len: usize) i32;
 };
 
-pub const WebStore = struct {
+pub const WasmStore = struct {
     id: u32,
     alloc: std.mem.Allocator,
     ix: *index.Index,
@@ -56,8 +56,8 @@ pub const WebStore = struct {
 
     /// The host's store `id`, its index loaded at its `log` pointer if there is one (a view: read
     /// only, its reads at the host's snapshot).
-    pub fn open(alloc: std.mem.Allocator, id: u32, read_only: bool) !*WebStore {
-        const s = try alloc.create(WebStore);
+    pub fn open(alloc: std.mem.Allocator, id: u32, read_only: bool) !*WasmStore {
+        const s = try alloc.create(WasmStore);
         errdefer alloc.destroy(s);
         s.* = .{ .id = id, .alloc = alloc, .ix = undefined, .read_only = read_only };
         s.ix = try index.Index.init(alloc, s.backend(), read_only);
@@ -68,12 +68,12 @@ pub const WebStore = struct {
 
     /// WP-K1: freed WITHOUT a commit (skein_close, a refused open): nothing of an open write is
     /// written.
-    pub fn drop(s: *WebStore) void {
+    pub fn drop(s: *WasmStore) void {
         s.ix.deinit();
         s.alloc.destroy(s);
     }
 
-    pub fn store(s: *WebStore) storem.Store {
+    pub fn store(s: *WasmStore) storem.Store {
         return s.ix.store();
     }
 
@@ -86,7 +86,7 @@ pub const WebStore = struct {
         return b;
     }
 
-    pub fn backend(s: *WebStore) index.Backend {
+    pub fn backend(s: *WasmStore) index.Backend {
         return .{ .ctx = s, .vt = &vt };
     }
 
@@ -116,7 +116,7 @@ pub const WebStore = struct {
     fn sourceFn(_: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?index.Backend {
         const n = shim.source(name.ptr, name.len);
         if (n < 0) return null;
-        const s = try a.create(WebStore);
+        const s = try a.create(WasmStore);
         s.* = .{ .id = @intCast(n), .alloc = a, .ix = undefined, .read_only = true };
         return .{ .ctx = s, .vt = &source_vt };
     }
@@ -201,7 +201,7 @@ pub const WebStore = struct {
         if (shim.key_clear(self(ctx).id) < 0) return error.Store;
     }
 
-    fn self(ctx: *anyopaque) *WebStore {
+    fn self(ctx: *anyopaque) *WasmStore {
         return @ptrCast(@alignCast(ctx));
     }
 

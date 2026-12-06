@@ -1,7 +1,7 @@
 // The store interface the kernel sees: blocks, chains, the input log, the
 // live worklist. One implementation (index.zig): the index as ordered keys
 // beside the log, over a key→bytes backend with named pointers — the host's
-// store (web_store.zig) in the wasm kernel, in memory in the tests. Everything
+// store (wasm_store.zig) in the wasm kernel, in memory in the tests. Everything
 // returned is allocated from the caller's allocator.
 const std = @import("std");
 const cbor = @import("cbor");

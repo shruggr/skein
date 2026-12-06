@@ -30,7 +30,7 @@ kernel up to v0.9.1 and are history until they are rewritten.
 See plans/skein-next/build-K.md, "THE INTERFACE AS BUILT" (the planner's copy), and the source:
 src/log.zig (records, entries, genesis), src/dispatch.zig (rows), src/grants.zig (roles),
 src/door.zig (signature schemes), src/scheduler.zig (CHECK, COMMIT, the handler contract,
-`checkOutValue` / `commitOutValue`), src/web.zig (the frames), src/program.zig
+`checkOutValue` / `commitOutValue`), src/wasm.zig (the frames), src/program.zig
 (the import table).
 
 ## Build
@@ -55,8 +55,8 @@ commands with `mise exec --` or activate mise).
 
 ```
 cd kernel-zig
-zig build --release          # zig-out/web/skein-kernel.wasm and zig-out/auth/skein-auth.wasm (ReleaseSafe)
-zig build web --release      # the kernel alone; `zig build auth --release` the auth module alone
+zig build --release          # zig-out/wasm/skein-kernel.wasm and zig-out/auth/skein-auth.wasm (ReleaseSafe)
+zig build wasm --release      # the kernel alone; `zig build auth --release` the auth module alone
 zig build test               # unit tests, incl. the frozen vectors in test/fixtures.json
 ```
 
@@ -567,7 +567,7 @@ still open them.
 | `index.zig`, `mst.zig`, `dump.zig` | the index as ordered keys beside the log (format 15 since the chain slice — the `taken` map; format 14, plan-facts-index step 2: `tag ‖ map key`, the pointer `log`, no state record); the Merkle search tree; `skein-kernel dump` |
 | `log.zig`, `heads.zig`, `dispatch.zig`, `programs.zig`, `syscalls.zig` | `log.ts`, `records.ts`, `heads.ts`, the dispatch table (#77; `src/runtime/dispatch.ts` reads it), `programs.ts`, `syscalls.ts` |
 | `engine.zig`, `engine_wasmtime.zig` | the engine interface; wasmtime behind compile/run/one host callback; traps in classes every engine can report (`Trap`); the fuel meter (#5) |
-| `engine_v8.zig`, `web_store.zig`, `component_web.zig`, `web.zig`, `wasm_fuel.zig`, `web/` | the browser build (#35): V8 through the shim, the shim's stores, preview1 only, the exported ABI, fuel by instrumentation, the JS shim |
+| `engine_host.zig`, `wasm_store.zig`, `wasm.zig`, `wasm_fuel.zig` | the wasm kernel the Go host embeds: the host's engine, the host's stores, preview1 only, the exported ABI, fuel by instrumentation |
 | `wasi.zig`, `vfs.zig`, `tree.zig` | the WASI host and vfs (deleted); `tree.ts` |
 | `objects.zig` | none: the synthetic `.git/objects` (issue #2, docs/VM.md), loose-object framing over git-raw records |
 | `runner.zig`, `shell.zig`, `program.zig` | module cache and `runModule`; the shell; one program step and the `skein` imports (deleted) |

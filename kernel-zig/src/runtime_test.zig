@@ -1458,7 +1458,7 @@ test "skein next: a module importing the old deadline still links, and the call 
 // ---------------------------------------------------------------- WP-K1: a kernel opened, closed, opened again
 
 /// A kernel as a host pools it (WP-K1): a runner kept across opens, and at most one session over an
-/// index it made from a store backend (as web.zig's WebStore does).
+/// index it made from a store backend (as wasm.zig's WasmStore does).
 const Kern = struct {
     run: *runner.Runner,
     ix: ?*index.Index = null,

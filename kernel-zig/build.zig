@@ -2,7 +2,7 @@
 // builds it and the auth module (below); `zig build test` runs the unit tests natively (fixtures under
 // test/).
 //
-// The kernel: `zig build web --release` → zig-out/web/skein-kernel.wasm (src/web.zig): the engine and the
+// The kernel: `zig build wasm --release` → zig-out/wasm/skein-kernel.wasm (src/wasm.zig): the engine and the
 // store are the host's imports (`skein_engine`, `skein_store`). Without `--release` every build here is a
 // DEBUG build (Zig picks Debug when a preferred mode is set and --release is not given); `--release` is
 // ReleaseSafe. Everything that runs the wasm kernel runs the release build.
@@ -28,14 +28,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
 
-    const web_target = if (target.result.cpu.arch.isWasm()) target else b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
-    const web = webKernel(b, web_target, optimize, "web");
-    sdkImports(b, web.artifact.root_module, web_target, optimize);
-    b.step("web", "the wasm kernel the Go host embeds: zig-out/web/skein-kernel.wasm").dependOn(&web.step);
-    const auth = authModule(b, web_target, optimize);
-    sdkImports(b, auth.artifact.root_module, web_target, optimize);
+    const wasm_target = if (target.result.cpu.arch.isWasm()) target else b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    const kernel = wasmKernel(b, wasm_target, optimize, "wasm");
+    sdkImports(b, kernel.artifact.root_module, wasm_target, optimize);
+    b.step("wasm", "the wasm kernel the Go host embeds: zig-out/wasm/skein-kernel.wasm").dependOn(&kernel.step);
+    const auth = authModule(b, wasm_target, optimize);
+    sdkImports(b, auth.artifact.root_module, wasm_target, optimize);
     b.step("auth", "the BRC-103/104 library module (WP-Z1): zig-out/auth/skein-auth.wasm").dependOn(&auth.step);
-    b.getInstallStep().dependOn(&web.step);
+    b.getInstallStep().dependOn(&kernel.step);
     b.getInstallStep().dependOn(&auth.step);
     if (target.result.cpu.arch.isWasm()) return;
 
@@ -62,9 +62,9 @@ pub fn build(b: *std.Build) void {
 }
 
 /// The wasm kernel, installed under zig-out/<dir>.
-fn webKernel(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, dir: []const u8) *std.Build.Step.InstallArtifact {
+fn wasmKernel(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, dir: []const u8) *std.Build.Step.InstallArtifact {
     const mod = b.createModule(.{
-        .root_source_file = b.path("src/web.zig"),
+        .root_source_file = b.path("src/wasm.zig"),
         .target = target,
         .optimize = optimize,
         .single_threaded = true,

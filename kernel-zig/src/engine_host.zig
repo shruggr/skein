@@ -2,7 +2,7 @@
 // imports (the Go host: gohost/engine). The kernel is itself a wasm instance
 // here, so it cannot run a program: it hands the host the program's bytes,
 // rewritten to count its own fuel (wasm_fuel.zig), and the host compiles, instantiates and runs it with an import object whose every
-// function calls back into the kernel (`skein_host_call`, web.zig) — the same
+// function calls back into the kernel (`skein_host_call`, wasm.zig) — the same
 // host callback, by import index, as wasmtime's.
 //
 // Memory: a program's linear memory is not the kernel's. During a host call
@@ -312,10 +312,10 @@ pub fn touch(mem: []u8, start: usize, n: usize) void {
     while (s) |x| : (s = x.prev) {
         if (x.mirror.ptr == mem.ptr and x.mirror.len == mem.len) return x.fetch(start, n);
     }
-    @panic("engine_v8.touch: memory that is no live host call's mirror");
+    @panic("engine_host.touch: memory that is no live host call's mirror");
 }
 
-/// The arguments of the host call in progress, and its result (web.zig exports the address).
+/// The arguments of the host call in progress, and its result (wasm.zig exports the address).
 pub var args: [16]i64 = undefined;
 
 /// A program's import `index` was called (the host's import function). 0: the

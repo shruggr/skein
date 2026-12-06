@@ -4,13 +4,13 @@
 // A host loads it as its own wasm module; the Go host's loader is gohost/auth, its committed copy
 // gohost/authwasm.
 //
-// The kernel's conventions (web.zig):
+// The kernel's conventions (wasm.zig):
 //   exports  skein_alloc(n) → ptr · skein_free(ptr, n) · skein_result() → ptr
 //            skein_call(frame, n) → n: the answer's length in the result buffer (dag-cbor {ok} |
 //            {error}), or -(len + 1) when the answer could not be made
 //   imports  skein_peer.request(op, n, v, vn) → n | -(len + 1), its bytes via skein_peer.take — only
 //            `wallet`: v and the answer are dag-cbor byte strings holding a BRC-100 request frame and
-//            its result frame (web.zig pWallet); skein_peer.notify(op, n, v, vn) — `panic` only.
+//            its result frame (wasm.zig pWallet); skein_peer.notify(op, n, v, vn) — `panic` only.
 // Nothing is kept between calls but the result buffer.
 const std = @import("std");
 const cbor = @import("cbor");

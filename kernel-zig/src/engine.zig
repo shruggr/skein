@@ -4,15 +4,15 @@
 // One fuel rule on both backends: every module is rewritten by wasm_fuel.zig
 // to count its own fuel, and the Meter works over that counter.
 // Two backends, chosen by the target: the host's engine (the `skein_engine`
-// imports) when the kernel itself is compiled to wasm (engine_v8.zig), and
+// imports) when the kernel itself is compiled to wasm (engine_host.zig), and
 // wasmtime's C API natively, for the tests (engine_wasmtime.zig). Nothing
 // outside the backends sees either; the kernel uses only what is declared here.
 const std = @import("std");
 const builtin = @import("builtin");
 
 /// The kernel is itself a wasm module (the kernel the host embeds).
-pub const web = builtin.target.cpu.arch.isWasm();
-const impl = if (web) @import("engine_v8.zig") else @import("engine_wasmtime.zig");
+pub const in_wasm = builtin.target.cpu.arch.isWasm();
+const impl = if (in_wasm) @import("engine_host.zig") else @import("engine_wasmtime.zig");
 
 pub const Engine = impl.Engine;
 pub const Module = impl.Module;
@@ -24,9 +24,9 @@ pub const c = impl.c;
 /// accessors). Natively `mem` is the instance's own memory and this is
 /// nothing; under the host's engine the instance's memory is not the kernel's, and `mem` is
 /// a mirror whose pages are fetched on first touch and written back when the
-/// host call returns (engine_v8.zig).
+/// host call returns (engine_host.zig).
 pub inline fn touch(mem: []u8, start: usize, n: usize) void {
-    if (web) impl.touch(mem, start, n);
+    if (in_wasm) impl.touch(mem, start, n);
 }
 
 /// Fuel for a run outside any step (the shell test driver, the coreutils
