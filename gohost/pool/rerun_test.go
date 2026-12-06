@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/chain"
+	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
@@ -184,6 +186,83 @@ func TestRerunPing(t *testing.T) {
 				return nil
 			}); err != nil {
 				t.Fatal(err)
+			}
+		})
+	})
+}
+
+// latestOf: the latest event of name in h's index ({name, place, cid, record}).
+func latestOf(t testing.TB, p *Pool, h, name string) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := p.View(context.Background(), h, func(c *Call) error {
+		rows := ok(t)(c.Op("events", map[string]any{"name": name, "latest": true})).([]any)
+		if len(rows) != 1 {
+			t.Fatalf("%s at %s: %v", name, h, rows)
+		}
+		out = asMap(t, rows[0])
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// A CHECK that read ANOTHER instance's fact (the fixture app's /txstatus/peek: B reads A's fact
+// through the one read with a source): the read is a condition of B's commit. Nothing changed:
+// one CHECK, written. A said again between B's CHECK and B's COMMIT: B's commit loses the condition
+// (`again`, kind store), its CHECK runs again, and B's entry records the NEWER version.
+func TestRerunPeek(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			p, _ := newPool(t, e, s, Config{})
+			bootTxstatus(t, p, s, "a")
+			bootTxstatus(t, p, s, "b")
+			const name = "txstatus/said/x"
+			say := func(v int64) {
+				t.Helper()
+				r := request("/txstatus/say", dagcbor.MustEncode(map[string]any{"name": name, "value": v}))
+				if c, err := commitOn(t, p, "a", r, checkOn(t, p, "a", r)); err != nil || committed(c) == nil {
+					t.Fatalf("say %d: %+v %v", v, c, err)
+				}
+			}
+			peek := request("/txstatus/peek", dagcbor.MustEncode(map[string]any{"source": "a", "name": name}))
+			peeked := func() map[string]any { return latestOf(t, p, "b", "txstatus/peeked/a/"+name) }
+
+			// Nothing changed between the CHECK and the COMMIT: one CHECK, written.
+			say(1)
+			r := checkOn(t, p, "b", peek)
+			if len(r.Reads) == 0 {
+				t.Fatal("the peek's CHECK noted no read of a")
+			}
+			c, err := commitOn(t, p, "b", peek, r)
+			if err != nil || committed(c) == nil || c.Reruns != 0 {
+				t.Fatalf("%+v %v", c, err)
+			}
+			a1 := latestOf(t, p, "a", name)["cid"].(cid.Cid)
+			got := asMap(t, peeked()["record"])
+			v1, _ := got["version"].([]byte)
+			if asMap(t, got["record"])["value"] != int64(1) || !got["cid"].(cid.Cid).Equals(a1) || len(v1) == 0 {
+				t.Fatalf("plain: %v, a's latest %s", got, a1)
+			}
+
+			// A says again between B's CHECK and B's COMMIT.
+			peek2 := request("/txstatus/peek", dagcbor.MustEncode(map[string]any{"source": "a", "name": name}))
+			r = checkOn(t, p, "b", peek2)
+			say(2)
+			a2 := latestOf(t, p, "a", name)["cid"].(cid.Cid)
+			n := logLen(t, p, "b")
+			c, err = commitOn(t, p, "b", peek2, r)
+			if err != nil || committed(c) == nil || c.Reruns != 1 {
+				t.Fatalf("%+v %v", c, err)
+			}
+			if logLen(t, p, "b") != n+1 {
+				t.Fatal("not one entry")
+			}
+			got = asMap(t, peeked()["record"])
+			v2, _ := got["version"].([]byte)
+			if asMap(t, got["record"])["value"] != int64(2) || !got["cid"].(cid.Cid).Equals(a2) || bytes.Compare(v2, v1) <= 0 {
+				t.Fatalf("after the rerun: %v, a's newer %s (the first peek's version %x)", got, a2, v1)
 			}
 		})
 	})

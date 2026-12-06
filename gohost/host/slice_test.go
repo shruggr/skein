@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"sync"
@@ -172,5 +173,65 @@ func TestChainRaces(t *testing.T) {
 		}
 		v.wantStatus("ts", *c1.TxID(), "pending")
 		v.wantStatus("tu", *c2.TxID(), "pending")
+	})
+}
+
+// A CHECK that read ANOTHER instance's fact, through the whole host (the fixture app's /txstatus/say
+// on ta and /txstatus/peek on tb: tb's CHECK reads ta's fact through the one read with a source, a
+// condition of tb's commit). Nothing changed: answered, the newest recorded. ta says again between
+// tb's CHECK and tb's COMMIT (tb's turn held meanwhile): tb's commit loses the condition, its CHECK
+// runs again, and its entry records the NEWER version.
+func TestPeekRace(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{})
+		v.txstatus("ta")
+		v.txstatus("tb")
+		const name = "txstatus/said/x"
+		say := func(n int64) {
+			t.Helper()
+			if r := v.post("/@ta/txstatus/say", dagcbor.MustEncode(map[string]any{"name": name, "value": n})); r.status != 200 {
+				t.Fatalf("say %d: %s", n, r)
+			}
+		}
+		peekBody := dagcbor.MustEncode(map[string]any{"source": "ta", "name": name})
+		peeked := func() map[string]any {
+			t.Helper()
+			r := v.get("/@tb/txstatus/peeked/ta/" + name)
+			m, err := dagcbor.Map(r.body)
+			if r.status != 200 || err != nil {
+				t.Fatalf("peeked: %s", r)
+			}
+			return m
+		}
+		// Nothing changed between the CHECK and the COMMIT.
+		say(1)
+		r := v.post("/@tb/txstatus/peek", peekBody)
+		a1, err := dagcbor.Map(r.body)
+		if r.status != 200 || err != nil {
+			t.Fatalf("peek: %s", r)
+		}
+		m := peeked()
+		v1, _ := m["version"].([]byte)
+		if rec, _ := m["record"].(map[string]any); rec["value"] != int64(1) || !bytes.Equal(v1, a1["version"].([]byte)) {
+			t.Fatalf("plain: %v", m)
+		}
+
+		// ta says again between tb's CHECK and tb's COMMIT.
+		release := hold(t, v, "tb")
+		got := make(chan reply, 1)
+		go func() { r, _ := v.do(context.Background(), "POST", "/@tb/txstatus/peek", peekBody, nil); got <- r }()
+		time.Sleep(time.Second) // tb's CHECK made: the request waits for tb's turn
+		say(2)
+		release()
+		r = <-got
+		a2, err := dagcbor.Map(r.body)
+		if r.status != 200 || err != nil {
+			t.Fatalf("peek: %s", r)
+		}
+		m = peeked()
+		v2, _ := m["version"].([]byte)
+		if rec, _ := m["record"].(map[string]any); rec["value"] != int64(2) || !bytes.Equal(v2, a2["version"].([]byte)) || bytes.Compare(v2, v1) <= 0 {
+			t.Fatalf("after the rerun: %v (the first version %x)", m, v1)
+		}
 	})
 }
