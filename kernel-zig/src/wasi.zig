@@ -1,8 +1,6 @@
 // wasi_snapshot_preview1 over a Vfs, for one process (one wasm instance),
 // plus the `skein` imports the patched brush uses (cmd_exists, pipe, spawn)
-// and, for handler programs, the skein syscalls (program.zig). A port of the
-// TypeScript WASI host (deleted in #55); host-go/wasi.go was the first port and proved the
-// method. Nothing here touches the host: the filesystem is the tree, stdio are
+// and, for handler programs, the skein syscalls (program.zig). Nothing here touches the host: the filesystem is the tree, stdio are
 // in-memory pipes, clock/random/sleep/spawn come from the run.
 const std = @import("std");
 const engine = @import("engine.zig");
@@ -122,7 +120,7 @@ pub const Services = struct {
     spawn: ?*const fn (ctx: *anyopaque, parent: *Process, req: SpawnRequest) Stop!SpawnResult = null,
     exists: ?*const fn (ctx: *anyopaque, name: []const u8) bool = null,
     /// Read-only directories outside the tree, preopened at fd 4… under the
-    /// given absolute paths (host.ts `mounts`): a program's support files,
+    /// given absolute paths (`mounts`): a program's support files,
     /// e.g. python's stdlib zip. Per process: the shell passes a copy of its
     /// services with these set for the programs that have support.
     mounts: []const Mount = &.{},
@@ -292,7 +290,7 @@ pub const Process = struct {
         return d.node.?;
     }
 
-    // -------------------------------------------------- memory (bounds as V8's views have them)
+    // -------------------------------------------------- memory (bounds checked on every view)
 
     fn range(p: *Process, ptr: i64, n: usize) Stop![]u8 {
         const start: u64 = @as(u32, @truncate(@as(u64, @bitCast(ptr))));
@@ -719,7 +717,7 @@ pub const Process = struct {
         if (n.kind == .link) return E.LOOP;
         if (n.kind == .dir or n.kind == .module) {
             if (want_write) return E.ISDIR;
-            // TS: a module opened directly hands out the module node itself (reads fail with EIO).
+            // A module opened directly hands out the module node itself (reads fail with EIO).
             const d = try p.alloc.create(Desc);
             d.* = .{ .t = .dir, .node = n, .ino = n.ino };
             try p.setU32(out, @intCast(try p.add(d)));
@@ -727,7 +725,7 @@ pub const Process = struct {
         }
         if ((oflags & O_DIRECTORY) != 0) return E.NOTDIR;
         if (n.kind == .object and want_write) return E.ACCES; // a loose object is 0444, as git makes it
-        if (want_write and n.parent != null and n.parent.?.readonly) return E.ROFS; // a mount (host.ts)
+        if (want_write and n.parent != null and n.parent.?.readonly) return E.ROFS; // a mount
         _ = try v.content(n);
         if ((oflags & O_TRUNC) != 0 and n.data.?.len > 0) {
             n.data = n.data.?[0..0];
@@ -945,7 +943,7 @@ pub const Process = struct {
     }
 };
 
-/// Write a diagnostic to a descriptor if it is a pipe's write end (shell.ts writeTo).
+/// Write a diagnostic to a descriptor if it is a pipe's write end.
 pub fn writeTo(d: *Desc, s: []const u8) void {
     if (d.t == .pipe and d.wend) _ = d.pipe.?.write(s) catch {};
 }

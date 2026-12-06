@@ -1,5 +1,4 @@
-// index.zig over an in-memory backend: the maps follow chains as sqlite.ts's
-// tables did, commits write only new nodes, and an import (the rebuild path)
+// index.zig over an in-memory backend: the maps follow chains, commits write only new nodes, and an import (the rebuild path)
 // comes to the same state record as the incremental path.
 const std = @import("std");
 const cbor = @import("cbor");

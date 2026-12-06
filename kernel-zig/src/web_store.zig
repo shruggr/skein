@@ -1,10 +1,7 @@
-// The browser build's store backend (issue #35): the blocks, the pointers and
-// the index's ordered keys (plan-facts-index R-b) kept by the JS shim — over
-// IndexedDB for an instance, in memory for tests (kernel-zig/web/store.js). The
-// index (index.zig) is the same as over SQLite; only the backend differs, the
-// way sqlite_store.zig is the native one. Transactions are the shim's: begin
-// buffers, commit makes the batch durable (write-behind to IndexedDB, in
-// order), rollback drops it. Key reads read the committed keys.
+// The wasm kernel's store backend: the blocks, the pointers and the index's
+// ordered keys (plan-facts-index R-b) kept by the host (`skein_store`; the Go
+// host's store). Transactions are the host's: begin buffers, commit makes the
+// batch durable, rollback drops it. Key reads read the committed keys.
 const std = @import("std");
 const storem = @import("store.zig");
 const index = @import("index.zig");
@@ -57,8 +54,8 @@ pub const WebStore = struct {
     ix: *index.Index,
     read_only: bool,
 
-    /// The shim's store `id`, its index loaded at its `log` pointer if there is one (a view: read
-    /// only, its reads at the shim's snapshot).
+    /// The host's store `id`, its index loaded at its `log` pointer if there is one (a view: read
+    /// only, its reads at the host's snapshot).
     pub fn open(alloc: std.mem.Allocator, id: u32, read_only: bool) !*WebStore {
         const s = try alloc.create(WebStore);
         errdefer alloc.destroy(s);
@@ -69,20 +66,9 @@ pub const WebStore = struct {
         return s;
     }
 
-    /// Written before format 14 (a `state` pointer, no `log`): refused, not read.
-    pub fn predatesFuel(s: *WebStore) bool {
-        return s.ix.old_format;
-    }
-
     /// WP-K1: freed WITHOUT a commit (skein_close, a refused open): nothing of an open write is
     /// written.
     pub fn drop(s: *WebStore) void {
-        s.ix.deinit();
-        s.alloc.destroy(s);
-    }
-
-    /// Freed (skein_replay's stores; its writes were committed by its runtime).
-    pub fn close(s: *WebStore) void {
         s.ix.deinit();
         s.alloc.destroy(s);
     }
@@ -91,7 +77,7 @@ pub const WebStore = struct {
         return s.ix.store();
     }
 
-    /// A read of the shim's store `id` by CID (skein_boot's source: the files' blocks).
+    /// A read of the host's store `id` by CID (skein_boot's source: the files' blocks).
     pub fn readBlock(id: u32, a: std.mem.Allocator, cid: []const u8) !?[]u8 {
         const n = shim.get(id, cid.ptr, cid.len);
         if (n < 0) return null;
@@ -126,7 +112,7 @@ pub const WebStore = struct {
         if (shim.chain_tx(self(ctx).id, beef.ptr, beef.len) < 0) return error.Store;
     }
 
-    /// Another source's store (the chain slice): read only, by the shim's id; null: no such source.
+    /// Another source's store (the chain slice): read only, by the host's id; null: no such source.
     fn sourceFn(_: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?index.Backend {
         const n = shim.source(name.ptr, name.len);
         if (n < 0) return null;

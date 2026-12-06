@@ -1,6 +1,6 @@
 // Fuel by instrumentation (issue #35): a module rewritten so that it counts
 // its own fuel exactly as wasmtime's `consume_fuel` does, for an engine that
-// has none (V8). The count lives in a mutable i64 global the module exports
+// has none (the host's engine runs the module as given). The count lives in a mutable i64 global the module exports
 // (`__skein_fuel`), kept the way wasmtime keeps `VMStoreContext.fuel_consumed`:
 // minus the fuel left, out of fuel when it reaches 0 or more.
 //

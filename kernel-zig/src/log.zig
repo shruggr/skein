@@ -360,7 +360,7 @@ pub fn isGenesis(x: ?Value) bool {
 /// A signer call a step made (#67: the one recorded call): {kind:
 /// "oracle", thread, step, i, request: bytes (the BRC-100 wire frame),
 /// result: bytes (its answer)}. Replay serves `result` for the call at (thread,
-/// step, i) and never asks a wallet (records.ts isSignerCall). The kind
+/// step, i) and never asks a wallet. The kind
 /// keeps the signer's old name, `oracle`: it is part of the format.
 pub fn isSignerCall(x: ?Value) bool {
     const a = x orelse return false;
@@ -372,7 +372,7 @@ pub fn isSignerCall(x: ?Value) bool {
     return Value.bytesOf(a.get("result")) != null;
 }
 
-/// The genesis a log starts with (log.ts genesisOf).
+/// The genesis a log starts with.
 pub fn genesisOf(a: std.mem.Allocator, s: Store) !Value {
     // WP-K9: entry 0 by one lookup, never the whole log (an open paid a read of every log node).
     const first = (try s.logAt(a, 0)) orelse return error.EmptyLog;

@@ -6,8 +6,8 @@
 //
 // SKEIN_K6A_COMPARE=<dir>: the gated comparison run (wp/K6a-build.md): each sub-directory of <dir>
 // is an image, booted with its apps read from disk beside it; what the kernel would hold is printed
-// (rows, heads, app and program records, trees, grants, calls, services) for a diff against the
-// TypeScript loader's. Not part of the committed assertions.
+// (rows, heads, app and program records, trees, grants, calls, services) to read. Not part of the
+// committed assertions.
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");

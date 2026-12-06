@@ -1,5 +1,5 @@
 // The `skein` import namespace for handler programs and running one step of a
-// program (docs/VM.md; first ported from the TypeScript runtime, deleted in #55).
+// program (docs/VM.md).
 //
 // ABI: pointers and lengths are i32, CIDs binary. An import returning bytes
 // is f(…, out, cap) → n: n >= 0 is the full length, written only if n <= cap;

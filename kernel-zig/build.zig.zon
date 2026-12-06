@@ -4,8 +4,7 @@
     .minimum_zig_version = "0.16.0",
     .fingerprint = 0x60166c03cdab6314,
     .dependencies = .{
-        // The SDK (shruggr/skein-sdk, #75): the codecs, and natively the `chain` module (the
-        // host chain, #156; it brings bsvz). -Dwallet=false (sdkImports in build.zig).
+        // The SDK (shruggr/skein-sdk, #75): the codecs. -Dwallet=false (sdkImports in build.zig).
         // skein next (WP-S2): the local skein-sdk worktree (branch `next`), a path dependency for
         // this build, as the app repos' `next`; the URL+hash pin is restored at release time.
         .skein_sdk = .{ .path = "../../wt-skein-sdk-next" },

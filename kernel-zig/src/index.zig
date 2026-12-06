@@ -7,7 +7,7 @@
 // are prefix-free in binary, so concatenations of them split unambiguously; strings are
 // uvarint-length-prefixed). The value is dag-cbor (null for the maps that only hold keys):
 //
-//   l log       n                          → entry CID           (log.ts entries by n)
+//   l log       n                          → entry CID           (the entries by n)
 //   u unique    request record CID         → entry CID           (skein next: a SIGNED request record's entry —
 //                                                                an identical signed request is admitted once)
 //   c chains    origin                     → {tip, seq, kind?}   (every chain's tip)
@@ -40,7 +40,7 @@
 //   m meta      "format"                   → 15                  (this index's format)
 //               "steps"                    → the greatest `ord`  (0.8.0: the instance's step number so far)
 //
-// Every map is a function of the log (the derivation is sqlite.ts's, key for key): two runtimes
+// Every map is a function of the log: two runtimes
 // that consumed the same log hold the same keys, and an index rebuilt from the log (`rebuild`)
 // holds the keys the one kept up to date entry by entry holds.
 //
@@ -634,7 +634,7 @@ pub const Index = struct {
         return blk.cid;
     }
 
-    // ------------------------------------------------------------ derivation (sqlite.ts)
+    // ------------------------------------------------------------ derivation
 
     const EdgeRow = struct { to: []const u8, rel: []const u8, locator: ?Value };
 

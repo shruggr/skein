@@ -1,5 +1,5 @@
 // Fuel is skein's own rule (wasm_fuel.zig rewrites every module to count its
-// own fuel), on wasmtime as under V8. Its numbers are fixed here: a probe
+// own fuel), on wasmtime as under the host's engine. Its numbers are fixed here: a probe
 // module's fuel at every host call, at the end, and the exhaustion point for
 // every limit, recorded from the run that matched wasmtime v49's own fuel
 // (the comparison this test made before wasmtime's counting was turned off).

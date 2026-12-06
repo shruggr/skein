@@ -1,5 +1,5 @@
-// `zig build test`: the unit tests of every module, plus the fixtures the
-// TypeScript formats once made (test/fixtures.json: frozen data; its generator left with the TypeScript host).
+// `zig build test`: the unit tests of every module, plus frozen byte-compatibility vectors
+// (test/fixtures.json).
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -42,7 +42,7 @@ fn unhex(a: std.mem.Allocator, h: []const u8) ![]u8 {
     return out;
 }
 
-test "dag-cbor: every TS encoding round-trips to the same bytes and CID" {
+test "dag-cbor: every fixture encoding round-trips to the same bytes and CID" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -63,10 +63,7 @@ test "dag-cbor: every TS encoding round-trips to the same bytes and CID" {
     }
 }
 
-// The envelope vectors (fixtures.json `envelope`, format2.json `envelope` and
-// `tampered`) are checked by src/envelope-vectors.test.ts: the kernel has no
-// envelope module (the SDK's lib/message.zig verifies messages).
-test "anyone signatures and JCS as in TS" {
+test "anyone signatures and JCS as in the fixtures" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -104,7 +101,7 @@ test "entropy stream and the fixed CIDs" {
 
 /// A trap case: a module exporting f: () -> () with `body`, optional 1-page memory, optional
 /// 1-entry funcref table; `sig` puts a () -> i32 function in the table's entry 0 (for a signature
-/// mismatch). web/kernel.test.js builds the same modules (exporting `_start`) for the browser glue.
+/// mismatch).
 pub const TrapCase = struct { name: []const u8, body: []const u8, mem: bool = false, table: bool = false, sig: bool = false, want: @import("engine.zig").Trap };
 
 pub const trap_cases = [_]TrapCase{

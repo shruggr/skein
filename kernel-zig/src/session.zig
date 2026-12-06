@@ -1,6 +1,6 @@
 // WP-K1 (skein next, step 1): a kernel that can be opened, closed and opened again. The open, the view
 // and the close of an instance over an index the caller made from a store backend — web.zig binds it to
-// the shim's stores (skein_open, skein_open_view, skein_close); the kernel suite runs it natively over
+// the host's stores (skein_open, skein_open_view, skein_close); the kernel suite runs it natively over
 // an in-memory backend (runtime_test.zig).
 //
 // A WRITER is opened at the store's `log` pointer (index.zig): the genesis loaded, the cursor read, the

@@ -421,7 +421,7 @@ pub const Runtime = struct {
         rt.stopped = true;
     }
 
-    /// Free the runtime (#158: `skein-kernel host` frees an instance the host closes). Stopped first;
+    /// Free the runtime (the host closes an instance). Stopped first;
     /// what the outbox still held is dropped.
     pub fn deinit(rt: *Runtime) void {
         rt.stop();
@@ -966,8 +966,8 @@ pub const Runtime = struct {
     /// its role's grants, a kernel operation's state, the unique map, a ping's subscription and taken
     /// version). Then the blocks written, the entry appended with its `door`, its step run to
     /// completion, the one write — the entry and the handler's answer returned; or `again` when the
-    /// store's commit finds a condition lost (rolled back in place). The Node host calls CHECK
-    /// then COMMIT in order on the instance's worker; the READY package is the host's to carry
+    /// store's commit finds a condition lost (rolled back in place). The host calls CHECK
+    /// then COMMIT; the READY package is the host's to carry
     /// between them (the host is the kernel's one driver, as it is for the genesis).
     pub fn commit(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
         // A rebuild cut off: the log's own entries beyond the index are processed first (kick:
@@ -2717,7 +2717,7 @@ pub const Runtime = struct {
     /// clock, its random, its fuel.
     const CallState = struct {
         rt: *Runtime,
-        /// What the call reads: the runtime's store, or (#158) a view of it as committed.
+        /// What the call reads: the runtime's store, or a view of it as committed.
         store: Store,
         a: std.mem.Allocator,
         overlay: std.StringHashMap([]const u8),
@@ -2730,7 +2730,7 @@ pub const Runtime = struct {
         svc: ?*wasi.Services = null,
         host: ?*const program.Host = null,
         depth: u8 = 0,
-        /// What the call reads as its genesis (the runtime's, or #158's view's).
+        /// What the call reads as its genesis (the runtime's, or the view's).
         genesis: ?Value = null,
         /// The program running now (the call's, and under it each nested callee): who asks the signer
         /// and who makes a named call (call permissions).

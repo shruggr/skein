@@ -1686,7 +1686,7 @@ test "WP-K1: a view made at P while the writer commits past it — the view chec
     // The gate: a view refuses exactly the ops that write; a writer refuses none.
     for ([_][]const u8{ "commit", "start", "drain", "append", "put", "putblock", "rebuild" }) |op|
         try testing.expectEqualStrings(session.VIEW_WRITES_NOTHING, k.s.?.refusal(op).?);
-    for ([_][]const u8{ "check", "call", "tip", "get", "has", "head", "genesis", "routes", "state", "idle" }) |op|
+    for ([_][]const u8{ "check", "call", "tip", "get", "has", "head", "genesis", "routes", "state" }) |op|
         try testing.expect(k.s.?.refusal(op) == null);
     var w2 = Kern{ .run = x.run };
     try testing.expect((try w2.openWriter(x.mem.backend(), Kern.writerPeers(x))) == null);
