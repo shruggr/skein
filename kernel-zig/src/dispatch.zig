@@ -245,13 +245,20 @@ pub fn fold(a: std.mem.Allocator, updates: []const Value) ![]Row {
     return out.items;
 }
 
-/// The rows now; null if the chain was never opened (no genesis processed).
+/// The rows now; null if the chain was never opened (no genesis processed). One key read, the
+/// chain's tip (design 2b-2: what a check read of the route table is that key); the updates are
+/// blocks, found from the tip back by `prev` (never change).
 pub fn current(a: std.mem.Allocator, s: Store) !?[]Row {
     const o = try origin(a);
-    const ups = (try s.chainUpdates(a, o)) orelse return null;
-    const vals = try a.alloc(Value, ups.len);
-    for (ups, 0..) |c, i| vals[i] = (try s.get(a, c)) orelse return error.NotFound;
-    return try fold(a, vals);
+    var c = (try s.chainTip(a, o)) orelse return null;
+    var back = std.array_list.Managed(Value).init(a);
+    while (!std.mem.eql(u8, c, o)) {
+        const u = (try s.get(a, c)) orelse return error.NotFound;
+        try back.append(u);
+        c = @constCast(Value.cidOf(u.get("prev")) orelse return error.BadChain);
+    }
+    std.mem.reverse(Value, back.items);
+    return try fold(a, back.items);
 }
 
 /// The rows as a dag-cbor array (a program's input, the host's `routes` frame).

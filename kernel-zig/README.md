@@ -11,14 +11,16 @@ entries, records, CIDs, derived state and fuel on every replay.
 store, a route table with roles, and programs. An arrival earns its entry in one of two ways: its
 SENDER is proven (a signed request: `brc104` or `signed`, door.zig) or its CONTENT is proven (its
 row's checks: the chain service's `chain.beef`, a proof check). Two kernel calls: CHECK (reads only;
-signature, row, role gate, checks; a refusal writes nothing; a read row answers; READY names the
-instance's head it read: its log tip, step number and entries processed) and COMMIT (K-5, no
-recheck: one condition on the instance — its head is still the check's, else `again` — then, format
-16 (design 2c), WRITE 1: the blocks and the entry saved alone, with its transaction and conditions,
-nothing of the handler run; a condition the store's commit finds lost is `again` too, only the append
-undone; then WRITE 2 in the same turn: the entry processed as scheduler work, the handler's runnable
-steps run and saved on their own, the answer returned when the request's thread completes; a write 2
-that fails leaves the entry recorded and unprocessed — ERR_NOT_PROCESSED — for the next writer).
+signature, row, role gate, checks; a refusal writes nothing; a read row answers; else READY) and
+COMMIT (format 17, design 2c and 2b-2: WRITE 1, the blocks and the entry saved alone at the next slot,
+with its transaction, nothing of the handler run; its conditions are what the check read — the
+instance's own keys exactly as another source's or the chain's, noted by the host and read again by
+the store's commit — one lost is `again` (store: check again), the slot taken first by another
+writer is `again` (slot: the same READY placed again, no check), only the append undone; then WRITE 2
+in the same turn: the entry processed as scheduler work, the handler's runnable steps run and saved
+on their own, the processor's `cursor` moved only if still where this writer had it, the answer
+returned when the request's thread completes; a write 2 that fails leaves the entry recorded and
+unprocessed — ERR_NOT_PROCESSED — for the next writer).
 `await` ends the step at the call. The row's handler runs directly — an app's
 function (the request's thread) or a kernel operation (objects, head, route, grant, claim) that
 returns data. Later work: `launch` (no wait), `await(name | thread)`, `on(name, fn)`. Gone: the
@@ -568,7 +570,7 @@ still open them.
 | `store.zig`, `sqlite.zig`, `sqlite_store.zig` | the store interface; the SQLite file as blocks, pointers and the index keys (an older format refused, nothing of it read) |
 | `any_store.zig`, `migrate.zig` | either backend for serve and the tools (a SQLite file or a RocksDB set; an `lmdb:` spec refused); `skein-kernel migrate` (a file into a RocksDB set) |
 | `rocksdb_store.zig`, `host.zig` | the one-process kernel (#158): the RocksDB backend (a set of one database, its gate, a call's committed `View`); `skein-kernel host` (the I/O thread, the worker pool and run queue, the host-read socket) |
-| `index.zig`, `mst.zig`, `dump.zig` | the index as ordered keys beside the log (format 16, design 2c — the cursor stored, an entry saved before its processing; format 15 since the chain slice — the `taken` map; format 14, plan-facts-index step 2: `tag ‖ map key`, the pointer `log`, no state record); the Merkle search tree; `skein-kernel dump` |
+| `index.zig`, `mst.zig`, `dump.zig` | the index as ordered keys beside the log (format 17, design 2b-2 — the processor's position the guarded pointer `cursor`; format 16, design 2c — an entry saved before its processing; format 15 since the chain slice — the `taken` map; format 14, plan-facts-index step 2: `tag ‖ map key`, the pointer `log`, no state record); the Merkle search tree; `skein-kernel dump` |
 | `log.zig`, `heads.zig`, `dispatch.zig`, `programs.zig`, `syscalls.zig` | `log.ts`, `records.ts`, `heads.ts`, the dispatch table (#77; `src/runtime/dispatch.ts` reads it), `programs.ts`, `syscalls.ts` |
 | `engine.zig`, `engine_wasmtime.zig` | the engine interface; wasmtime behind compile/run/one host callback; traps in classes every engine can report (`Trap`); the fuel meter (#5) |
 | `engine_host.zig`, `wasm_store.zig`, `wasm.zig`, `wasm_fuel.zig` | the wasm kernel the Go host embeds: the host's engine, the host's stores, preview1 only, the exported ABI, fuel by instrumentation |

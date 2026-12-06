@@ -1,4 +1,4 @@
-// The kernel's index (issue #30; format 16, plan-facts-index R-c): what SQLite's
+// The kernel's index (issue #30; format 17, plan-facts-index R-c): what SQLite's
 // chains/updates/edges/entries tables were, as ORDERED KEYS the store keeps beside its blocks and
 // pointers — the index operations of the storage interface (Backend: keyGet, keyRange, keyPut,
 // keyDel, keyClear; each engine does them its own way). Each query shape the scheduler asks is its
@@ -37,23 +37,23 @@
 //                                                                on.zig — an `on` puts its update at the name
 //                                                                and its seq, an `off` deletes every key under
 //                                                                the name whose update names its app)
-//   m meta      "format"                   → 16                  (this index's format)
-//               "steps"                    → the greatest `ord`  (0.8.0: the instance's step number so far)
-//               "cursor"                   → the entries processed (format 16: an entry is saved
-//                                                                alone, then processed in a write of its own)
+//   m meta      "format"                   → 17                  (this index's format)
 //
 // Every map is a function of the log: two runtimes
 // that consumed the same log hold the same keys, and an index rebuilt from the log (`rebuild`)
 // holds the keys the one kept up to date entry by entry holds.
 //
-// THE WRITES (format 16, design 2c). The pointer `log` names the log's tip (the last entry's CID);
-// there is no state record. An entry is saved ALONE (write 1: its blocks, its log keys, the
-// transaction it names), then processed — every step it drives, their records — in a write of its
-// own (write 2), which moves the stored cursor (`m‖cursor`, the entries processed) past it. Each
-// write: the blocks go into the store's open batch as they are put (and are read back from it), the
-// index changes are held here (the overlay, below), and `commit` puts the overlay into the batch, sets
-// `log` "from the tip this writer loaded, only if still it", and commits — all or nothing. `rollback`
-// drops it all. An entry saved and not processed (a write 2 cut off) is found again from the cursor.
+// THE WRITES (format 17, design 2c and 2b-2). Two pointers: `log` names the log's tip (the last
+// entry's CID; there is no state record) and `cursor` the processor's position (the entries
+// processed and the instance's step number so far, the greatest `ord`, 0.8.0). An entry is saved
+// ALONE (write 1: its blocks, its log keys, the transaction it names), moving `log` — the slot; then
+// processed — every step it drives, their records — in a write of its own (write 2), moving
+// `cursor` past it. Each write: the blocks go into the store's open batch as they are put (and are
+// read back from it), the index changes are held here (the overlay, below), and `commit` puts the
+// overlay into the batch, moves each pointer it moves "from what this writer loaded or last wrote,
+// only if still it", and commits — all or nothing. `rollback` drops it all. A move refused (another
+// writer moved the pointer first) wrote nothing: `reload` takes in the stored position and the
+// writer goes on. An entry saved and not processed (a write 2 cut off) is found again from `cursor`.
 //
 // A step's own uncommitted changes are seen by its own reads: the overlay (key → value | deleted,
 // and a `cleared` mark) answers a point read first; a range read merges it over the store's rows.
@@ -182,13 +182,19 @@ pub const Map = enum(u8) {
 /// 16 = the handler is not part of the commit (design 2c, 2026-12-06): an entry is saved alone and
 /// processed in a write of its own; the entries processed are a stored key (`m‖cursor`), and an index
 /// may hold an entry not yet processed.
-pub const FORMAT: i64 = 16;
+/// 17 = one guard (design 2b-2, 2026-12-06): the processor's position — the entries processed and
+/// the step number — is the pointer `cursor`, moved "from what this writer loaded, only if still it"
+/// as `log` is; no `m‖cursor` or `m‖steps` key.
+pub const FORMAT: i64 = 17;
 
 /// Why a store written before format 14 is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written before format 14 (its index as trees under a `state` record): refused — this kernel keeps the index as keys beside the log and does not read the older format";
 
 /// The pointer naming the log's tip.
 pub const POINTER = "log";
+/// The pointer naming the processor's position (format 17): the entries processed and the step
+/// number, 16 bytes (`cursorValue`).
+pub const CURSOR = "cursor";
 /// The pointer a store before format 14 kept its state record under (its presence alone refuses the store).
 pub const OLD_POINTER = "state";
 /// A signer answer's pointer: `signer/<thread hex>/<step>/<call>`.
@@ -247,6 +253,8 @@ pub const Index = struct {
     committed: Pos = .{},
     /// The `log` pointer as loaded or last written (what the next commit expects it to be).
     log_ptr: Root = .{},
+    /// The store holds the `cursor` pointer (the processor's position, as `committed` has it).
+    cursor_held: bool = false,
     /// The entries the log holds beyond the index's own tip, in log order (gpa-owned): a rebuild
     /// not finished. Indexed and processed one write each (`adoptTail`).
     tail: [][]u8 = &.{},
@@ -297,11 +305,12 @@ pub const Index = struct {
 
     // ------------------------------------------------------------ open
 
-    /// Read the store's position: the `log` pointer, the format and step number (meta keys), the
-    /// index's own tip (its last log key). A store with a `state` pointer and no `log` was written
-    /// before format 14: `old_format`, nothing read (the caller refuses it). A writer finds the
-    /// entries the log holds beyond the index's tip (a rebuild cut off), from `log` back by `prev`.
-    /// true: the store has a log.
+    /// Read the store's position: the `log` pointer, the format (a meta key), the processor's position
+    /// (the `cursor` pointer: the entries processed and the step number), the index's own tip (its last
+    /// log key). A store with a `state` pointer and no `log` was written before format 14:
+    /// `old_format`, nothing read (the caller refuses it). A writer finds the entries the log holds
+    /// beyond the index's tip (a rebuild cut off), from `log` back by `prev`. Called again by `reload`
+    /// (a write refused because another writer moved a pointer first). true: the store has a log.
     pub fn load(ix: *Index) !bool {
         const s = ix.scratch();
         defer ix.resetScratch();
@@ -317,22 +326,52 @@ pub const Index = struct {
         };
         if (lp != null and fmt == null) return error.BadIndex;
         var p = Pos{};
-        p.steps = (try ix.metaInt(s, "steps")) orelse 0;
+        const cp = try ix.backend.vt.pointer(ix.backend.ctx, s, CURSOR);
+        if (cp) |c| {
+            const at = cursorOf(c) orelse return error.BadIndex;
+            p.cursor = at.cursor;
+            p.steps = at.steps;
+        } else if (lp != null) return error.BadIndex;
         const last = try ix.backend.vt.keyRange(ix.backend.ctx, s, &.{Map.log.tag()}, &.{Map.log.tag() + 1}, 1, true);
         if (last.len == 1) {
             if (last[0].key.len != 9) return error.BadIndex;
             p.tip_n = readBe64(last[0].key[1..9]);
             const v = cbor.decode(s, last[0].value) catch return error.BadIndex;
             p.tip = Root.of(Value.cidOf(v) orelse return error.BadIndex);
-            p.cursor = (try ix.metaInt(s, "cursor")) orelse return error.BadIndex;
-            if (p.cursor < 0 or p.cursor > p.tip_n + 1) return error.BadIndex;
         }
+        if (p.cursor < 0 or p.cursor > p.tip_n + 1) return error.BadIndex;
         ix.log_ptr = Root.of(lp);
+        ix.cursor_held = cp != null;
         ix.freeTail();
         if (lp != null and !ix.read_only and !optEq(p.tip.get(), lp)) try ix.findTail(s, lp.?, p);
         ix.pos = p;
         ix.committed = p;
         return lp != null;
+    }
+
+    /// The position as the store holds it again (design 2b-2: a write refused because another writer
+    /// moved `log` or `cursor` first wrote nothing): the write dropped, everything `load` reads read
+    /// again. The index goes on from there.
+    pub fn reload(ix: *Index) !void {
+        ix.rollback();
+        _ = try ix.load();
+    }
+
+    /// The `cursor` pointer's value: the entries processed, then the step number, each 8 bytes
+    /// big-endian.
+    fn cursorValue(p: Pos) [16]u8 {
+        var b: [16]u8 = undefined;
+        std.mem.writeInt(u64, b[0..8], @intCast(p.cursor), .big);
+        std.mem.writeInt(u64, b[8..16], @intCast(p.steps), .big);
+        return b;
+    }
+
+    fn cursorOf(b: []const u8) ?struct { cursor: i64, steps: i64 } {
+        if (b.len != 16) return null;
+        const c = std.mem.readInt(u64, b[0..8], .big);
+        const st = std.mem.readInt(u64, b[8..16], .big);
+        if (c > std.math.maxInt(i64) or st > std.math.maxInt(i64)) return null;
+        return .{ .cursor = @intCast(c), .steps = @intCast(st) };
     }
 
     fn metaInt(ix: *Index, a: std.mem.Allocator, name: []const u8) !?i64 {
@@ -381,9 +420,12 @@ pub const Index = struct {
             p.steps != c.steps or p.cursor != c.cursor or p.tail_pos != c.tail_pos;
     }
 
-    /// The write: the overlay into the batch, the signer answers' pointers, `log` moved from the tip
-    /// this index loaded or last wrote (only if still it), committed. On any error nothing is
-    /// written: the caller rolls back. Nothing changed: an open batch (blocks only) is committed as it is.
+    /// The write: the overlay into the batch; `log` moved from the tip this index loaded or last
+    /// wrote, only if still it (a write that saves an entry: the slot); `cursor` moved from the
+    /// position this index loaded or last wrote, only if still it (a write that processes: the
+    /// processor's guard); the signer answers' pointers; committed. On any error nothing is written:
+    /// the caller rolls back (error.PointerMoved: another writer moved `log` or `cursor` first —
+    /// `reload`, and go on). Nothing changed: an open batch (blocks only) is committed as it is.
     pub fn commit(ix: *Index) !void {
         if (ix.read_only) return;
         if (!ix.changed()) {
@@ -395,13 +437,6 @@ pub const Index = struct {
             return;
         }
         const b = ix.backend;
-        // WP-K2: another writer moved `log` since this index loaded or last wrote it: refused (the
-        // move below compares again, in the batch; this names the cause before anything else).
-        if (!optEq(try b.vt.pointer(b.ctx, ix.scratch(), POINTER), ix.log_ptr.get())) return error.PointerMoved;
-        if (ix.pos.steps != ix.committed.steps) try ix.metaPut("steps", ix.pos.steps);
-        // The entries processed (format 16): written when it moves, and with the first entry the
-        // keys take (a write 1 that leaves its entry unprocessed still names the cursor).
-        if (ix.pos.cursor != ix.committed.cursor or (ix.committed.tip_n < 0 and ix.pos.tip_n >= 0)) try ix.metaPut("cursor", ix.pos.cursor);
         if (ix.log_ptr.get() == null and ix.committed.tip.get() == null) try ix.metaPut("format", FORMAT);
         try ix.ensureBatch();
         if (ix.cleared) try b.vt.keyClear(b.ctx);
@@ -409,20 +444,29 @@ pub const Index = struct {
         while (it.next()) |e| {
             if (e.value_ptr.*) |v| try b.vt.keyPut(b.ctx, e.key_ptr.*, v) else try b.vt.keyDel(b.ctx, e.key_ptr.*);
         }
-        for (ix.signers.items) |x| try b.vt.setPointer(b.ctx, x[0], x[1], null);
         // The log's tip: the index's, unless the log holds entries beyond it (a rebuild under way:
-        // `log` stays where it is, still compared).
+        // `log` stays where it is).
         const to: ?[]const u8 = if (ix.pos.tail_pos < ix.tail.len) ix.log_ptr.get() else ix.pos.tip.get();
+        const moves = !optEq(to, ix.log_ptr.get());
         // The chain slice: the transaction this write commits to the chain, named on the batch (only
         // a write that moves `log` to a new entry names one).
         if (ix.chain_tx.get()) |c| {
-            if (to == null or optEq(to, ix.log_ptr.get())) return error.TxWithoutEntry;
+            if (!moves) return error.TxWithoutEntry;
             try b.vt.chainTx(b.ctx, c);
         }
-        if (to) |t| try b.vt.setPointer(b.ctx, POINTER, t, ix.log_ptr.get());
+        if (moves) try b.vt.setPointer(b.ctx, POINTER, to.?, ix.log_ptr.get());
+        // The processor's position (format 17): moved when it moves, and set with the first entry.
+        const at = ix.pos.cursor != ix.committed.cursor or ix.pos.steps != ix.committed.steps;
+        if (at or !ix.cursor_held) {
+            const now = cursorValue(ix.pos);
+            const was = cursorValue(ix.committed);
+            try b.vt.setPointer(b.ctx, CURSOR, &now, if (ix.cursor_held) &was else null);
+        }
+        for (ix.signers.items) |x| try b.vt.setPointer(b.ctx, x[0], x[1], null);
         ix.batch = false;
         try b.vt.commit(b.ctx);
         ix.log_ptr = Root.of(to);
+        ix.cursor_held = true;
         ix.committed = ix.pos;
         ix.resetWrite();
     }
@@ -453,8 +497,8 @@ pub const Index = struct {
         try ix.mapPut(.meta, name, cbor.int(n));
     }
 
-    /// REBUILD, the first write: every key cleared and the format written, `log` left where it is
-    /// (compared); the index then holds no entry, and the log's entries are its tail, from `log` back
+    /// REBUILD, the first write: every key cleared and the format written, `log` left where it is,
+    /// `cursor` back to none processed; the index then holds no entry, and the log's entries are its tail, from `log` back
     /// by `prev` — indexed and processed one write each by the runtime (scheduler.zig catchUp). Only
     /// on a store in this format with a log.
     pub fn rebuildStart(ix: *Index) !void {
@@ -471,9 +515,13 @@ pub const Index = struct {
         errdefer ix.rollback();
         try b.vt.keyClear(b.ctx);
         try b.vt.keyPut(b.ctx, try cat(s, .{ &[_]u8{Map.meta.tag()}, "format" }), try cbor.encode(s, cbor.int(FORMAT)));
-        try b.vt.setPointer(b.ctx, POINTER, lp, lp);
+        // The processor's position back to none processed, from the one loaded (its guard).
+        const none = cursorValue(.{});
+        const was = cursorValue(ix.committed);
+        try b.vt.setPointer(b.ctx, CURSOR, &none, if (ix.cursor_held) &was else null);
         ix.batch = false;
         try b.vt.commit(b.ctx);
+        ix.cursor_held = true;
         ix.pos = .{};
         ix.committed = ix.pos;
         ix.resetWrite();
@@ -1125,6 +1173,7 @@ pub const Index = struct {
         .cursorSet = cursorSetFn,
         .commit = commitFn,
         .rollback = rollbackFn,
+        .reload = reloadFn,
         .edges = edgesFn,
         .events = eventsFn,
         .sourceEvents = sourceEventsFn,
@@ -1349,7 +1398,9 @@ pub const Index = struct {
 
     fn logFromFn(ctx: *anyopaque, a: std.mem.Allocator, from: i64) anyerror![][]u8 {
         const ix = self(ctx);
-        const kvs = try ix.scan(ix.scratch(), .log, try cat(ix.scratch(), .{from}), null);
+        // Design 2b-2: up to this writer's tip — an entry another writer saved past it is that
+        // writer's (or, once this writer takes in the new position, a leftover it then sees).
+        const kvs = try ix.scan(ix.scratch(), .log, try cat(ix.scratch(), .{from}), try cat(ix.scratch(), .{ix.pos.tip_n + 1}));
         const out = try a.alloc([]u8, kvs.len);
         for (kvs, out) |kv, *o| o.* = try a.dupe(u8, kv.value.cid);
         return out;
@@ -1424,6 +1475,10 @@ pub const Index = struct {
 
     fn commitFn(ctx: *anyopaque) anyerror!void {
         return self(ctx).commit();
+    }
+
+    fn reloadFn(ctx: *anyopaque) anyerror!void {
+        return self(ctx).reload();
     }
 
     fn rollbackFn(ctx: *anyopaque) void {

@@ -18,8 +18,9 @@ const shim = struct {
     extern "skein_store" fn put(store: u32, cid: [*]const u8, cid_len: usize, bytes: [*]const u8, len: usize) i32;
     extern "skein_store" fn begin(store: u32) void;
     /// 0 written; -1 a store error; -2 (WP-K2) a pointer the batch moves no longer holds its expected
-    /// value; -3 (K-5) a condition of the write no longer holds — the chain's for the transaction the
-    /// batch names, or one the host attached for what the request's check read of another source —
+    /// value (`log`: the slot taken; `cursor`: another processor first — design 2b-2); -3 (K-5) a
+    /// condition of the write no longer holds — the chain's for the transaction the batch names, or one
+    /// the host attached for what the request's check read, of this instance or another source —
     /// nothing of the batch written (COMMIT answers `again`).
     extern "skein_store" fn commit(store: u32) i32;
     extern "skein_store" fn rollback(store: u32) void;
@@ -229,7 +230,7 @@ pub const WasmStore = struct {
         const r = shim.commit(self(ctx).id);
         if (r == -2) return error.PointerMoved;
         // K-5: a condition of the write lost — the chain's for its transaction, or the host's on
-        // what a check read of another source (one code): nothing of the batch written.
+        // what a check read of this instance or another source (one code): nothing of the batch written.
         if (r == -3) return error.ConditionLost;
         if (r < 0) return error.Store;
     }

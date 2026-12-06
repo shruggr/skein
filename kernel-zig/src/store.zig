@@ -132,12 +132,16 @@ pub const VTable = struct {
     cursorGet: *const fn (ctx: *anyopaque) anyerror!i64,
     /// Sets the cursor (an entry is processed); saved by the write's commit.
     cursorSet: *const fn (ctx: *anyopaque, n: i64) anyerror!void,
-    /// THE ONE WRITE (index.zig commit): the blocks, the entries, their processing and the index
-    /// changes since the last commit, all or nothing; refused (nothing written) when an entry is
-    /// not processed. On an error the caller rolls back.
+    /// THE WRITE (index.zig commit): the blocks, the entry saved or the entries processed and the
+    /// index changes since the last commit, all or nothing. error.PointerMoved: another writer moved
+    /// `log` (the slot) or `cursor` (the processor's position) first — nothing written; `reload`.
+    /// On an error the caller rolls back.
     commit: *const fn (ctx: *anyopaque) anyerror!void,
     /// Nothing of the write since the last commit is written.
     rollback: *const fn (ctx: *anyopaque) void,
+    /// Design 2b-2: the write dropped and the position the store holds taken in again (the `log`
+    /// tip, the processor's `cursor`): after a write another writer's move refused.
+    reload: *const fn (ctx: *anyopaque) anyerror!void,
     /// The edges into `to` (a binary CID), with `rel` only if given, in key order (from, seq, ord).
     edges: *const fn (ctx: *anyopaque, a: std.mem.Allocator, to: []const u8, rel: ?[]const u8) anyerror![]Edge,
     /// 0.5.0: the event index read (index.zig `events`), newest last.
@@ -247,6 +251,9 @@ pub const Store = struct {
     }
     pub fn rollback(s: Store) void {
         s.vt.rollback(s.ctx);
+    }
+    pub fn reload(s: Store) !void {
+        return s.vt.reload(s.ctx);
     }
     pub fn adoptTail(s: Store) !bool {
         return s.vt.adoptTail(s.ctx);
