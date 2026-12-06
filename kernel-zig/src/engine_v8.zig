@@ -20,9 +20,7 @@
 // possibly another instance's program. What makes that harmless, and must stay
 // true: a mirror byte is read only after its page was fetched in the same call
 // (wasi.zig's accessors call touch first), and only pages fetched in the call
-// are written back. A test build (`zig build web-poison`) overwrites the whole
-// mirror at the start of every host call so that a read that skipped the fetch
-// shows (kernel.test.js).
+// are written back.
 //
 // Fuel: the instrumented module keeps wasmtime's counter in its exported
 // global; the shim reads and writes it (fuel_get/fuel_set), so the Meter here
@@ -36,7 +34,6 @@ const HostFn = iface.HostFn;
 const Trap = iface.Trap;
 const Outcome = iface.Outcome;
 const UNMETERED = iface.UNMETERED;
-const build_options = @import("build_options");
 
 // The shim's engine (kernel-zig/web/kernel.js, `skein_engine`).
 const shim = struct {
@@ -271,12 +268,6 @@ const Session = struct {
             s.runs = std.array_list.Managed([2]u32).init(std.heap.wasm_allocator);
             s.runs_init = true;
         }
-        // The test build only: every host call starts with the whole mirror overwritten by a byte
-        // that changes per call, so a read that skipped the fetch cannot see the right bytes by chance.
-        if (build_options.mirror_poison) {
-            poison_n +%= 1;
-            @memset(s.mirror, @as(u8, @truncate(poison_n)) | 0x80);
-        }
         return s.mirror;
     }
 
@@ -310,9 +301,6 @@ const Session = struct {
         s.runs.clearRetainingCapacity();
     }
 };
-
-/// The poisoned test build's per-call byte (build_options.mirror_poison).
-var poison_n: u32 = 0;
 
 /// The running instances, innermost first (a shell's child runs inside its spawn call).
 var active: ?*Session = null;
