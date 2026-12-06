@@ -180,6 +180,12 @@ type progs struct{ next, probe cid.Cid }
 // makeInstance: genesis of instance h through the pool (a Job), then its start (Recover).
 func makeInstance(t testing.TB, p *Pool, h string) progs {
 	t.Helper()
+	return makeInstanceWith(t, p, h, rows)
+}
+
+// makeInstanceWith: makeInstance with the route table rows.
+func makeInstanceWith(t testing.TB, p *Pool, h string, rows []any) progs {
+	t.Helper()
 	var ps progs
 	next := readFile(t, "kernel-zig/test/call/next.wasm")
 	probe := readFile(t, "kernel-zig/test/call/probe.wasm")
@@ -420,6 +426,15 @@ func (s *faultyStore) Commit() error {
 		}
 	}
 	return s.Store.Commit()
+}
+
+// Hold and Chain: store.Conditional, passed on (a CHECK's reads are its commit's conditions).
+func (s *faultyStore) Hold(rs ...store.Range) error {
+	return s.Store.(store.Conditional).Hold(rs...)
+}
+
+func (s *faultyStore) Chain(p store.ChainPart) error {
+	return s.Store.(store.Conditional).Chain(p)
 }
 
 func (s *faultyStore) Get(c []byte) ([]byte, bool, error) {

@@ -19,14 +19,14 @@ type Reply struct {
 	Rejected string
 	// Failed: a save failed (WP-K2): the kernel answers this until it is closed.
 	Failed *Failed
-	// Reads: the reads of other sources (skein_store.source ids) this frame made, as the host
-	// served them (design-agreed-2026-12-05 section 2b): a CHECK's are the conditions of its
-	// request's commit.
+	// Reads: the key reads this frame made of other sources (skein_store.source ids) and, in a CHECK,
+	// of the instance's own keys (Peers.Self), as the host served them, each once
+	// (design-agreed-2026-12-05 sections 2b, 2b-2): a CHECK's are the conditions of its request's commit.
 	Reads []store.Range
 }
 
-// Failed (WP-K2): Code FailedNotAppended — nothing of the write is in the log: the same READY may be
-// committed again on a fresh writer. Code FailedNotProcessed (format 16, design 2c) — a COMMIT's
+// Failed (WP-K2): Code FailedNotAppended — nothing of the write is in the log and the kernel writes
+// nothing more: the same READY may be committed again on a fresh writer. Code FailedNotProcessed (format 16, design 2c) — a COMMIT's
 // entry IS in the log (write 1 saved it, Entry its CID) and its processing (write 2) failed: it is
 // recorded, never committed again; the next writer processes it.
 type Failed struct {

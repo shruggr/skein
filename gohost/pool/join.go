@@ -51,7 +51,7 @@ type joined struct {
 	c     *call
 	tx    []byte        // the BEEF block's CID the open batch names
 	moved bool          // the open batch moves `log` to a new entry (a COMMIT's write 1)
-	reads []store.Range // the CHECK's reads of other sources: conditions of the write that moves `log`
+	reads []store.Range // the CHECK's reads (the instance's own keys, other sources): conditions of the write that moves `log`
 }
 
 func (j *joined) reset() { j.tx, j.moved = nil, false }
@@ -63,8 +63,8 @@ func (j *joined) SetPointer(name string, cid, expected []byte) error {
 	if err := j.Store.SetPointer(name, cid, expected); err != nil {
 		return err
 	}
-	// `log` set to the value it holds is no move: an entry's processing (write 2, design 2c), which
-	// names no transaction and takes none of the CHECK's reads.
+	// Only a write that saves an entry moves `log` (write 1); an entry's processing (write 2, design
+	// 2c) moves `cursor`, names no transaction and takes none of the CHECK's reads.
 	if name == "log" && !bytes.Equal(cid, expected) {
 		j.moved = true
 	}

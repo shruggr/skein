@@ -42,8 +42,8 @@ var (
 	ErrDone = errors.New("pool: the call is over")
 	// ErrStopped: a call for an instance the host has STOPPED (Config.Stopped): nothing is run on it.
 	ErrStopped = errors.New("pool: the instance is stopped")
-	// ErrNotAppended: a COMMIT failed with nothing of it in the log (K2 ERR_NOT_APPENDED), again on
-	// a fresh writer; the READY may be sent again.
+	// ErrNotAppended: a COMMIT failed with nothing of it in the log (K2 ERR_NOT_APPENDED; the writer
+	// made fresh); the READY may be sent again.
 	ErrNotAppended = errors.New("pool: the commit was not appended")
 	// ErrNotProcessed: a COMMIT whose entry IS in the log (its write 1 saved) and whose processing
 	// (write 2) failed (K ERR_NOT_PROCESSED; design 2c): never committed again; the instance's next

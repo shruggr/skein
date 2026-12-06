@@ -18,10 +18,10 @@ import (
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
-// No recheck (design-agreed-2026-12-05 section 2b): a commit's write 1 (its entry) is one conditional
-// write; when it loses
-// (the kernel's `again`), the CHECK runs again on the same arrival inside the writer's turn, and its
-// answer is the truth.
+// No recheck (design-agreed-2026-12-05 sections 2b, 2b-2): a commit's write 1 (its entry) is one
+// conditional write, its conditions what the CHECK read; when one is lost (the kernel's `again`, kind
+// store), the CHECK runs again on the same arrival inside the writer's turn, and its answer is the
+// truth. Another commit landing between the check and the COMMIT is no condition.
 
 // checkOn: CHECK of arrival on a view of h; its answer (a READY).
 func checkOn(t testing.TB, p *Pool, h string, arrival any) kernel.Reply {
@@ -48,9 +48,9 @@ func commitOn(t testing.TB, p *Pool, h string, arrival any, checked kernel.Reply
 	return out, err
 }
 
-// The log head moved since the CHECK (another request committed first): exactly one rerun, then
-// written.
-func TestRerunHead(t *testing.T) {
+// The log moved since the CHECK (another request, reading other facts, committed first): no rerun
+// (design 2b-2: a moved slot alone does not rerun a check), written once after it.
+func TestNoRerunForAnotherCommit(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		s := mem.New()
 		p, _ := newPool(t, e, s, Config{})
@@ -60,7 +60,7 @@ func TestRerunHead(t *testing.T) {
 		commit(t, p, "a", "/ping")
 		n := logLen(t, p, "a")
 		c, err := commitOn(t, p, "a", a, r)
-		if err != nil || committed(c) == nil || c.Reruns != 1 {
+		if err != nil || committed(c) == nil || c.Reruns != 0 || c.Placed != 0 {
 			t.Fatalf("%+v %v", c, err)
 		}
 		if logLen(t, p, "a") != n+1 {
@@ -195,7 +195,8 @@ func TestRerunPing(t *testing.T) {
 // What a commit raised reaches the sink only after its save (Q-T6): a request waiting (/await) is
 // woken by a /ping whose save loses a condition (`again`, kind store) or fails (ERR_NOT_APPENDED);
 // no `answered` and no `emit` of the lost attempt reaches the sink. The commit that lands raises one
-// `answered` for the waiter and one `emit`; past the reruns' bound (ErrContended) none at all.
+// `answered` for the waiter and one `emit`; past the reruns' bound (ErrContended) or after a failed
+// save (ERR_NOT_APPENDED, no second attempt) none at all.
 func TestRerunAnswersAfterSave(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		for _, c := range []struct {
@@ -205,7 +206,7 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 			wantReruns int
 		}{
 			{"again-store-once", failNth("a", 1, 1, &store.Refused{Key: []byte("k")}), true, 1},
-			{"failed-save-once", failNth("a", 1, 1, errDisk), true, 0},
+			{"failed-save-once", failNth("a", 1, 1, errDisk), false, 0},
 			{"again-store-always", failNth("a", 1, 0, &store.Refused{Key: []byte("k")}), false, 0},
 		} {
 			t.Run(c.name, func(t *testing.T) {
@@ -228,7 +229,7 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 				ans := rec.of("a", "answered")
 				gotEmits := len(rec.of("a", "emit")) - emits
 				if !c.landed {
-					if !errors.Is(err, ErrContended) {
+					if !errors.Is(err, ErrNotAppended) {
 						t.Fatalf("%v", err)
 					}
 					if len(ans) != 0 || gotEmits != 0 {

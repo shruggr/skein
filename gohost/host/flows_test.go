@@ -120,9 +120,10 @@ func TestReadyTimeout(t *testing.T) {
 	})
 }
 
-// No recheck (design-agreed-2026-12-05 2b): two /spend checked on one state (the row's check
-// `unspent` reads next/spent); the first commits (next/spent), the second's COMMIT is `again` (the
-// head moved) and its CHECK again refuses 409, as the kernel gave it.
+// No recheck (design-agreed-2026-12-05 2b, 2b-2): two /spend checked on one state (the row's check
+// `unspent` reads next/spent, an own key the host notes); the first commits (next/spent), the
+// second's COMMIT is `again` (kind store: the key it read changed) and its CHECK again refuses 409, as
+// the kernel gave it.
 func TestSpendAgain(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})

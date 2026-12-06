@@ -36,6 +36,7 @@ func (c *call) peers() kernel.Peers {
 		ps.Chain = func(v []byte) ([]byte, error) { return p.cfg.Chain.Answer(c.ctx, v) }
 	}
 	ps.Source = p.source
+	ps.Self = c.handle
 	ps.Notify = func(op string, v []byte) {
 		switch op {
 		case "say":
@@ -165,14 +166,18 @@ type Committed struct {
 	// an invalid READY; after a rerun whose CHECK did not pass, that CHECK's answer ({ok: {refused:
 	// …}}: the truth at the new tip).
 	Reply kernel.Reply
-	// Reruns: how often the CHECK ran again on this writer (the kernel answered `again`).
+	// Reruns: how often the CHECK ran again on this writer (the kernel answered `again`, kind
+	// "store": a condition lost).
 	Reruns int
+	// Placed: how often the same READY was committed again without a CHECK (the kernel answered
+	// `again`, kind "slot": another writer took the slot first).
+	Placed int
 }
 
-// MaxReruns: how often a request whose commit lost a read of the store (the kernel's `again`, kind
-// "store": a chain condition or a read of another source changed, design-agreed-2026-12-05 section
-// 2b) is checked and committed again before the caller is told to send it again (ErrContended).
-// A moved log head is rerun once, apart from these: the turn is held, so it cannot move again.
+// MaxReruns: how often a request whose commit lost a condition (design-agreed-2026-12-05 section
+// 2b-2: the kernel's `again` — a key the CHECK read, of this instance, another source or the chain,
+// changed; or another writer took the slot first) is committed again before the caller is told to
+// send it again (ErrContended). One bound for every lost condition.
 const MaxReruns = 4
 
 // ErrContended: the reruns' bound was reached (MaxReruns): nothing was recorded; the caller may send
@@ -180,49 +185,51 @@ const MaxReruns = 4
 var ErrContended = fmt.Errorf("%w: the store kept changing under it", ErrNotAppended)
 
 // Commit: COMMIT of a CHECK's READY (checked: the CHECK's answer, on a view of the instance or on
-// this writer, which must be {ready}), its reads of other sources the write's conditions. When the
-// kernel answers `again` (nothing written: the log head moved since the CHECK, or the store refused a
-// condition) the CHECK runs again on arrival HERE, inside this writer's turn, and its answer is the
-// truth: a refusal is what the caller gets; a READY is committed again — once for a moved head, at
-// most MaxReruns times for the store (then ErrContended). A COMMIT saves its entry alone (write 1),
-// then processes it (write 2; format 16, design 2c). Write 1 failing writes nothing: ERR_NOT_APPENDED,
-// and the same READY is committed once more on a fresh writer; failing again: ErrNotAppended. Write 2
-// failing: the entry is recorded — a *NotProcessed, never committed again.
+// this writer, which must be {ready}), its reads — of the instance's own keys and of other sources —
+// the write's conditions. When the kernel answers `again` nothing was written: kind "store" (a
+// condition lost) — the CHECK runs again on arrival HERE, inside this writer's turn, and its answer
+// is the truth: a refusal is what the caller gets, a READY is committed; kind "slot" (another writer
+// saved an entry first; the kernel took in the new position) — the same READY is committed again,
+// no CHECK. Together at most MaxReruns times (then ErrContended). A COMMIT saves its entry alone
+// (write 1), then processes it (write 2; design 2c). Write 1 failing otherwise writes nothing:
+// ERR_NOT_APPENDED (ErrNotAppended; the writer made fresh). Write 2 failing: the entry is recorded —
+// a *NotProcessed, never committed again.
 func (w *Writer) Commit(arrival any, checked kernel.Reply) (Committed, error) {
-	c := w.c
 	ready, err := readyIn(checked)
 	if err != nil {
 		return Committed{}, err
 	}
 	reads := checked.Reads
-	heads, stores := 0, 0
+	var out Committed
 	for {
 		r, err := w.commit(ready, reads)
 		if err != nil {
 			return Committed{}, err
 		}
 		kind := againOf(r)
-		switch kind {
-		case "":
-			return Committed{Reply: r, Reruns: heads + stores}, nil
-		case "head":
-			if heads++; heads > 1 {
-				return Committed{}, fmt.Errorf("pool: the log head moved again inside the turn (%s)", c.handle)
-			}
-		default:
-			if stores++; stores > MaxReruns {
-				return Committed{}, ErrContended
-			}
+		if kind == "" {
+			out.Reply = r
+			return out, nil
 		}
+		if out.Reruns+out.Placed >= MaxReruns {
+			return Committed{}, ErrContended
+		}
+		if kind == "slot" {
+			out.Placed++
+			continue
+		}
+		out.Reruns++
 		ck, err := w.Check(arrival)
 		if err != nil {
 			return Committed{}, err
 		}
 		if ck.Error != "" {
-			return Committed{Reply: ck, Reruns: heads + stores}, nil
+			out.Reply = ck
+			return out, nil
 		}
 		if ready, err = readyIn(ck); err != nil {
-			return Committed{Reply: ck, Reruns: heads + stores}, nil // refused (or a read row): the truth
+			out.Reply = ck
+			return out, nil // refused (or a read row): the truth
 		}
 		reads = ck.Reads
 	}
@@ -272,19 +279,16 @@ func againOf(r kernel.Reply) string {
 	return k
 }
 
-// commit: one COMMIT of ready, reads the conditions of its write 1; ERR_NOT_APPENDED once more on a
-// fresh writer; ERR_NOT_PROCESSED (the entry recorded) a *NotProcessed, the writer made fresh.
+// commit: one COMMIT of ready, reads the conditions of its write 1; ERR_NOT_PROCESSED (the entry
+// recorded) a *NotProcessed, ERR_NOT_APPENDED an ErrNotAppended — the writer made fresh either way.
 func (w *Writer) commit(ready dagcbor.Raw, reads []store.Range) (kernel.Reply, error) {
 	c := w.c
 	if c.reopen == nil {
 		return kernel.Reply{}, errors.New("pool: Commit on a writer that cannot reopen")
 	}
-	once := func() (kernel.Reply, error) {
-		c.join.reads = reads
-		defer func() { c.join.reads = nil }()
-		return c.frame(false, func() (kernel.Reply, error) { return c.k.Commit(ready) })
-	}
-	r, err := once()
+	c.join.reads = reads
+	r, err := c.frame(false, func() (kernel.Reply, error) { return c.k.Commit(ready) })
+	c.join.reads = nil
 	if err != nil {
 		return kernel.Reply{}, err
 	}
@@ -292,23 +296,7 @@ func (w *Writer) commit(ready dagcbor.Raw, reads []store.Range) (kernel.Reply, e
 		return kernel.Reply{}, errors.Join(np, c.fresh())
 	}
 	if r.Failed != nil && r.Failed.Code == kernel.FailedNotAppended {
-		first := r.Error
-		if err := c.ctx.Err(); err != nil {
-			return kernel.Reply{}, errors.Join(fmt.Errorf("%w: %s", ErrNotAppended, first), c.fresh(), err)
-		}
-		c.p.log.Warn("pool: a commit was not appended; once more on a fresh writer", "handle", c.handle, "error", first)
-		if err := c.fresh(); err != nil {
-			return kernel.Reply{}, err
-		}
-		if r, err = once(); err != nil {
-			return kernel.Reply{}, err
-		}
-		if np := notProcessed(r); np != nil {
-			return kernel.Reply{}, errors.Join(np, c.fresh())
-		}
-		if r.Failed != nil && r.Failed.Code == kernel.FailedNotAppended {
-			return kernel.Reply{}, errors.Join(fmt.Errorf("%w: %s, then %s", ErrNotAppended, first, r.Error), c.fresh())
-		}
+		return kernel.Reply{}, errors.Join(fmt.Errorf("%w: %s", ErrNotAppended, r.Error), c.fresh())
 	}
 	if r.Failed != nil {
 		return kernel.Reply{}, errors.Join(fmt.Errorf("pool: a commit failed with %q: %s", r.Failed.Code, r.Error), c.fresh())

@@ -1,0 +1,544 @@
+package pool
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync/atomic"
+	"testing"
+
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/ipfs/go-cid"
+
+	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/kernel"
+	"github.com/shruggr/skein/gohost/signed"
+	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/store/mem"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
+)
+
+// One guard (design-agreed-2026-12-05 section 2b-2; plan-one-guard.md G1-G3): what a check read —
+// the instance's own keys, noted by the host as another source's are — is its commit's condition;
+// the `log` pointer is the slot; the stored cursor a guarded pointer. Different reads do not conflict.
+
+// guardRows: the test instance's rows and the kernel operations, roles and checks these tests need.
+var guardRows = append(append([]any{}, rows...),
+	map[string]any{"kind": "request", "path": "/claim", "role": "user", "handler": "kernel.claim"},
+	map[string]any{"kind": "request", "path": "/kernel/grant", "role": "root", "handler": "kernel.grant"},
+	map[string]any{"kind": "request", "path": "/kernel/route", "role": "root", "handler": "kernel.route"},
+	map[string]any{"kind": "request", "path": "/user", "role": "user", "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "path": "/user2", "role": "user", "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "path": "/admin", "role": "next.admin", "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "path": "/spend", "role": "anyone", "checks": []any{"next.main.unspent"}, "handler": "next.main.handle"},
+)
+
+// below: fn on a writer of h opened past h's commit queue. Test only: the host runs an instance's
+// jobs single file; this is how a test has two writers on one instance.
+func below(t testing.TB, p *Pool, h string, fn func(c *call, w *Writer)) {
+	t.Helper()
+	open := p.openWriter(h)
+	if err := p.with(context.Background(), h, true, open, func(c *call) error {
+		c.reopen = open
+		fn(c, &Writer{c})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// signedReq: a `signed` request arrival from k to the test instance (identity), as a host service
+// hands one in (gohost/signed).
+func signedReq(t testing.TB, k *ec.PrivateKey, path string, body []byte) map[string]any {
+	t.Helper()
+	w, err := wallet.NewCompletedProtoWallet(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body == nil {
+		body = []byte{}
+	}
+	payload := map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}
+	sig, err := signed.Signature(context.Background(), w, identity, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := clock.Add(1)
+	return map[string]any{"request": map[string]any{"kind": "request", "payload": payload, "signature": sig},
+		"time": []any{int64(1764547200) + n/1000000, (n % 1000000) * 1000}}
+}
+
+func newKey(t testing.TB) *ec.PrivateKey {
+	t.Helper()
+	k, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+// checkW: CHECK of arrival on the writer w; its answer (a READY).
+func checkW(t testing.TB, w *Writer, arrival any) kernel.Reply {
+	t.Helper()
+	r, err := w.Check(arrival)
+	readyOf(t, r, err)
+	return r
+}
+
+// commitW: COMMIT on w; committed, or the test fails.
+func commitW(t testing.TB, w *Writer, arrival any, r kernel.Reply) Committed {
+	t.Helper()
+	c, err := w.Commit(arrival, r)
+	if err != nil || committed(c) == nil {
+		t.Fatalf("%+v %v", c, err)
+	}
+	return c
+}
+
+// refusedOf: the {refused} of an answer, or nil.
+func refusedOf(c Committed) map[string]any {
+	v, err := c.Reply.Value()
+	if err != nil {
+		return nil
+	}
+	m, _ := v.(map[string]any)
+	x, _ := m["refused"].(map[string]any)
+	return x
+}
+
+// prevOf: the entry e's prev, read on a view of h.
+func prevOf(t testing.TB, p *Pool, h string, e any) cid.Cid {
+	t.Helper()
+	var out cid.Cid
+	if err := p.View(context.Background(), h, func(c *Call) error {
+		out = asMap(t, ok(t)(c.Op("get", e)))["prev"].(cid.Cid)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func tipOn(t testing.TB, p *Pool, h string) cid.Cid {
+	t.Helper()
+	var out cid.Cid
+	if err := p.View(context.Background(), h, func(c *Call) error {
+		out = ok(t)(c.Op("tip", nil)).(cid.Cid)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func entryOf(c Committed) cid.Cid { return committed(c)["entry"].(cid.Cid) }
+
+// commitSigned: the front's flow for a signed request: CHECK on a view, COMMIT in a job; the outcome.
+func commitSigned(t testing.TB, p *Pool, h string, arrival any) Committed {
+	t.Helper()
+	c, err := commitOn(t, p, h, arrival, checkOn(t, p, h, arrival))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// claimed: an instance of guardRows claimed by root (its first request).
+func claimed(t testing.TB, p *Pool, h string) *ec.PrivateKey {
+	t.Helper()
+	makeInstanceWith(t, p, h, guardRows)
+	root := newKey(t)
+	if c := commitSigned(t, p, h, signedReq(t, root, "/claim", nil)); committed(c) == nil {
+		t.Fatalf("the claim: %+v", c)
+	}
+	return root
+}
+
+// 2b-2: "two requests that read different facts never conflict". Two signed requests from two
+// keys, checked at one tip (each reads its own replay key), committed one after the other: both
+// written, ZERO reruns, nothing placed again.
+func TestGuardDifferentFactsNoRerun(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			p, _ := newPool(t, e, s, Config{})
+			claimed(t, p, "a")
+			x, y := signedReq(t, newKey(t), "/user", []byte("x")), signedReq(t, newKey(t), "/user", []byte("y"))
+			rx, ry := checkOn(t, p, "a", x), checkOn(t, p, "a", y)
+			if len(rx.Reads) == 0 {
+				t.Fatal("the check's own reads were not noted")
+			}
+			for _, a := range []struct {
+				arr any
+				r   kernel.Reply
+			}{{x, rx}, {y, ry}} {
+				c, err := commitOn(t, p, "a", a.arr, a.r)
+				if err != nil || committed(c) == nil || c.Reruns != 0 || c.Placed != 0 {
+					t.Fatalf("%+v %v", c, err)
+				}
+			}
+		})
+	})
+}
+
+// 2b-2: "two requests that read the same fact: the second's condition is lost; its check runs
+// again and sees the first's value". Two /spend checked together (the check reads next/spent): the
+// first written; the second reruns once and is refused by what it now reads (ERR_SPENT).
+func TestGuardSameFactReruns(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			p, _ := newPool(t, e, s, Config{})
+			makeInstanceWith(t, p, "a", guardRows)
+			x, y := request("/spend", nil), request("/spend", nil)
+			rx, ry := checkOn(t, p, "a", x), checkOn(t, p, "a", y)
+			if c, err := commitOn(t, p, "a", x, rx); err != nil || committed(c) == nil || c.Reruns != 0 {
+				t.Fatalf("%+v %v", c, err)
+			}
+			n := logLen(t, p, "a")
+			c, err := commitOn(t, p, "a", y, ry)
+			if err != nil || c.Reruns != 1 || c.Placed != 0 {
+				t.Fatalf("%+v %v", c, err)
+			}
+			if r := refusedOf(c); r == nil || r["code"] != "ERR_SPENT" {
+				t.Fatalf("%+v", c)
+			}
+			if logLen(t, p, "a") != n {
+				t.Fatal("the refused spend was written")
+			}
+		})
+	})
+}
+
+// 2b-2: a role removed between a check and its commit: the grants key the check read changed; the
+// rerun refuses (403); nothing written.
+func TestGuardRoleRemoved(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		p, _ := newPool(t, e, mem.New(), Config{})
+		root := claimed(t, p, "a")
+		admin := newKey(t)
+		grant := func(op string) {
+			body := dagcbor.MustEncode(map[string]any{"op": op, "role": "next.admin", "principal": admin.PubKey().Compressed()})
+			if c := commitSigned(t, p, "a", signedReq(t, root, "/kernel/grant", body)); committed(c) == nil {
+				t.Fatalf("grant %s: %+v", op, c)
+			}
+		}
+		grant("add")
+		arr := signedReq(t, admin, "/admin", nil)
+		r := checkOn(t, p, "a", arr)
+		grant("remove")
+		n := logLen(t, p, "a")
+		c, err := commitOn(t, p, "a", arr, r)
+		if err != nil || c.Reruns != 1 {
+			t.Fatalf("%+v %v", c, err)
+		}
+		if ref := refusedOf(c); ref == nil || ref["status"] != int64(403) {
+			t.Fatalf("%+v", c)
+		}
+		if logLen(t, p, "a") != n {
+			t.Fatal("written")
+		}
+	})
+}
+
+// 2b-2 and P7: a route changed between a check and its commit (the route table's chain tip key, read
+// once per check, moved): removed — the rerun finds no row (404); changed in place to role root —
+// the rerun's gate refuses (403). Nothing written.
+func TestGuardRouteChanged(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		p, _ := newPool(t, e, mem.New(), Config{})
+		root := claimed(t, p, "a")
+		route := func(op string, row map[string]any) {
+			body := dagcbor.MustEncode(map[string]any{"op": op, "row": row})
+			if c := commitSigned(t, p, "a", signedReq(t, root, "/kernel/route", body)); committed(c) == nil {
+				t.Fatalf("route %s: %+v", op, c)
+			}
+		}
+		for _, tc := range []struct {
+			path, op string
+			row      map[string]any
+			status   int64
+		}{
+			{"/user2", "remove", map[string]any{"kind": "request", "path": "/user2", "role": "user", "handler": "next.main.handle"}, 404},
+			{"/user", "add", map[string]any{"kind": "request", "path": "/user", "role": "root", "handler": "next.main.handle"}, 403},
+		} {
+			arr := signedReq(t, newKey(t), tc.path, nil)
+			r := checkOn(t, p, "a", arr)
+			route(tc.op, tc.row)
+			n := logLen(t, p, "a")
+			c, err := commitOn(t, p, "a", arr, r)
+			if err != nil || c.Reruns != 1 {
+				t.Fatalf("%s: %+v %v", tc.path, c, err)
+			}
+			if ref := refusedOf(c); ref == nil || ref["status"] != tc.status {
+				t.Fatalf("%s: %+v", tc.path, c)
+			}
+			if logLen(t, p, "a") != n {
+				t.Fatalf("%s: written", tc.path)
+			}
+		}
+	})
+}
+
+// 2b-2 and P5: two identical signed requests racing (both checked before either is written): one
+// admitted; the other is refused at its COMMIT by the log's own duplicate check (409
+// "duplicate-envelope"), which runs before the store reads the conditions again; nothing written.
+// Checked again, the kernel's ERR_REPLAYED.
+func TestGuardIdenticalSignedRacing(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			p, _ := newPool(t, e, s, Config{})
+			claimed(t, p, "a")
+			arr := signedReq(t, newKey(t), "/user", []byte("once"))
+			r1, r2 := checkOn(t, p, "a", arr), checkOn(t, p, "a", arr)
+			if c, err := commitOn(t, p, "a", arr, r1); err != nil || committed(c) == nil {
+				t.Fatalf("%+v %v", c, err)
+			}
+			n := logLen(t, p, "a")
+			c, err := commitOn(t, p, "a", arr, r2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := refusedOf(c)
+			if ref == nil || ref["status"] != int64(409) || ref["code"] != "duplicate-envelope" || c.Reruns != 0 {
+				t.Fatalf("%+v %v", c, ref)
+			}
+			if logLen(t, p, "a") != n {
+				t.Fatal("the duplicate was written")
+			}
+			var again kernel.Reply
+			if err := p.View(context.Background(), "a", func(v *Call) (err error) { again, err = v.Check(arr); return err }); err != nil {
+				t.Fatal(err)
+			}
+			if ref := asMap(t, asMap(t, ok(t)(again, nil))["refused"]); ref["code"] != "ERR_REPLAYED" {
+				t.Fatalf("%v", ref)
+			}
+		})
+	})
+}
+
+// 2b-2: two claims of an unclaimed instance checked together (each reads the grants — no root — and
+// the claim row): the first written (root granted, the claim row removed); the second's condition is
+// lost, its rerun refused (404: no claim row any more).
+func TestGuardSecondClaimRefused(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			p, _ := newPool(t, e, s, Config{})
+			makeInstanceWith(t, p, "a", guardRows)
+			x, y := signedReq(t, newKey(t), "/claim", nil), signedReq(t, newKey(t), "/claim", nil)
+			rx, ry := checkOn(t, p, "a", x), checkOn(t, p, "a", y)
+			if c, err := commitOn(t, p, "a", x, rx); err != nil || committed(c) == nil {
+				t.Fatalf("%+v %v", c, err)
+			}
+			n := logLen(t, p, "a")
+			c, err := commitOn(t, p, "a", y, ry)
+			if err != nil || c.Reruns != 1 {
+				t.Fatalf("reruns %d %v %v", c.Reruns, refusedOf(c), err)
+			}
+			// The first claim removed the claim row: the rerun finds none.
+			if ref := refusedOf(c); ref == nil || ref["status"] != int64(404) || ref["code"] != "ERR_NOT_FOUND" {
+				t.Fatalf("%v", refusedOf(c))
+			}
+			if logLen(t, p, "a") != n {
+				t.Fatal("the second claim was written")
+			}
+		})
+	})
+}
+
+// 2b-2 and G2/G3: two writers on one instance (below the pool's queue), each checking its request
+// on itself at the same slot: the first written; the second's write 1 finds the slot taken (`again`
+// slot: it takes in the new position) and is placed again without a check; both land, each handler
+// ran once (step lines: three commits, three times a plain commit's; one emit each), the log in commit order, the cursor at the log's end in
+// both writers and on a view; the first writer then goes on past the second.
+func TestGuardTwoWritersOneSlot(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			lines := &stepLines{}
+			p, rec := newPool(t, e, s, Config{Log: slog.New(lines)})
+			makeInstance(t, p, "a")
+			before := lines.count()
+			commit(t, p, "a", "/ping")
+			plain := lines.count() - before
+			n, tip := logLen(t, p, "a"), tipOn(t, p, "a")
+			emits := len(rec.of("a", "emit"))
+			cursor := func(w *Writer) int64 { return asMap(t, ok(t)(w.Op("state", nil)))["cursor"].(int64) }
+			var ea, eb, e3 cid.Cid
+			below(t, p, "a", func(_ *call, a *Writer) {
+				below(t, p, "a", func(_ *call, b *Writer) {
+					xa, xb := request("/ping", []byte("a")), request("/ping", []byte("b"))
+					ra, rb := checkW(t, a, xa), checkW(t, b, xb)
+					ca := commitW(t, a, xa, ra)
+					cb := commitW(t, b, xb, rb)
+					if ca.Placed != 0 || ca.Reruns != 0 || cb.Placed != 1 || cb.Reruns != 0 {
+						t.Fatalf("placed %d/%d reruns %d/%d", ca.Placed, cb.Placed, ca.Reruns, cb.Reruns)
+					}
+					ea, eb = entryOf(ca), entryOf(cb)
+					if cursor(a) != n+1 || cursor(b) != n+2 {
+						t.Fatalf("cursors %d, %d", cursor(a), cursor(b))
+					}
+					x3 := request("/ping", []byte("a3"))
+					c3 := commitW(t, a, x3, checkW(t, a, x3))
+					if c3.Placed != 1 {
+						t.Fatalf("%+v", c3)
+					}
+					e3 = entryOf(c3)
+					if cursor(a) != n+3 {
+						t.Fatalf("cursor %d", cursor(a))
+					}
+				})
+			})
+			if !prevOf(t, p, "a", ea).Equals(tip) || !prevOf(t, p, "a", eb).Equals(ea) || !prevOf(t, p, "a", e3).Equals(eb) {
+				t.Fatal("the log is not in commit order")
+			}
+			if logLen(t, p, "a") != n+3 || stateOf(t, p, "a")["cursor"] != n+3 {
+				t.Fatalf("log %d, %v", logLen(t, p, "a"), stateOf(t, p, "a"))
+			}
+			if got := len(rec.of("a", "emit")) - emits; got != 3 {
+				t.Fatalf("%d emits", got)
+			}
+			if got := lines.count() - before - plain; got != 3*plain {
+				t.Fatalf("%d step lines for three commits (one plain commit: %d)", got, plain)
+			}
+		})
+	})
+}
+
+// 2b-2: a writer stale across several foreign commits: one `again` slot takes them all in; its
+// entry lands after the last, its handler run once, no check again.
+func TestGuardStaleWriter(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			p, rec := newPool(t, e, s, Config{})
+			makeInstance(t, p, "a")
+			below(t, p, "a", func(_ *call, w *Writer) {
+				x := request("/ping", []byte("late"))
+				r := checkW(t, w, x)
+				for i := 0; i < 3; i++ {
+					commit(t, p, "a", "/c")
+				}
+				last, n, emits := tipOn(t, p, "a"), logLen(t, p, "a"), len(rec.of("a", "emit"))
+				c := commitW(t, w, x, r)
+				if c.Placed != 1 || c.Reruns != 0 {
+					t.Fatalf("placed %d reruns %d", c.Placed, c.Reruns)
+				}
+				if !prevOf(t, p, "a", entryOf(c)).Equals(last) || logLen(t, p, "a") != n+1 {
+					t.Fatal("not after the last foreign entry")
+				}
+				if len(rec.of("a", "emit")) != emits+1 || stateOf(t, p, "a")["cursor"] != n+1 {
+					t.Fatalf("%d emits, %v", len(rec.of("a", "emit"))-emits, stateOf(t, p, "a"))
+				}
+			})
+		})
+	})
+}
+
+// G3: two processors of one entry (saved, its processing failed): both writers open at the same
+// position; the first's start processes it (one write 2, one emit); the second's write is refused by
+// the cursor's guard: nothing written (the store's keys unchanged), no emit, no failed notice; it
+// took in the new position and goes on (its next commit lands at the next slot).
+func TestGuardTwoProcessors(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			f := &faulty{Engine: s}
+			p, rec := newPool(t, e, f, Config{})
+			makeInstance(t, p, "a")
+			ready := check(t, p, "a", "/ping")
+			f.set(failNth("a", 2, 1, errDisk), nil)
+			err := p.Job(context.Background(), "a", func(w *Writer) error { _, err := ready.in(w); return err })
+			f.set(nil, nil)
+			if !errors.Is(err, ErrNotProcessed) {
+				t.Fatal(err)
+			}
+			n := logLen(t, p, "a")
+			emits, fails := len(rec.of("a", "emit")), len(rec.of("a", "failed"))
+			var saves atomic.Int32
+			start := func(c *call) {
+				r, err := c.frame(false, c.k.Start)
+				if err != nil || r.Error != "" {
+					t.Fatalf("%v %q", err, r.Error)
+				}
+			}
+			below(t, p, "a", func(cb *call, _ *Writer) {
+				below(t, p, "a", func(cc *call, wc *Writer) {
+					start(cb)
+					if len(rec.of("a", "emit")) != emits+1 || stateOf(t, p, "a")["cursor"] != n {
+						t.Fatalf("the first processor: %d emits, %v", len(rec.of("a", "emit"))-emits, stateOf(t, p, "a"))
+					}
+					keys := dump(t, s, "a")
+					f.set(func(set string) error {
+						if set == "a" {
+							saves.Add(1)
+						}
+						return nil
+					}, nil)
+					start(cc)
+					f.set(nil, nil)
+					if saves.Load() != 1 || dump(t, s, "a") != keys {
+						t.Fatalf("the second processor: %d saves, keys changed %v", saves.Load(), dump(t, s, "a") != keys)
+					}
+					if len(rec.of("a", "emit")) != emits+1 || len(rec.of("a", "failed")) != fails {
+						t.Fatal("the second processor emitted or failed")
+					}
+					if st := asMap(t, ok(t)(wc.Op("state", nil))); st["cursor"] != n {
+						t.Fatalf("%v", st)
+					}
+					tip := tipOn(t, p, "a")
+					x := request("/c", nil)
+					c := commitW(t, wc, x, checkW(t, wc, x))
+					if c.Placed != 0 || !prevOf(t, p, "a", entryOf(c)).Equals(tip) {
+						t.Fatalf("%+v", c)
+					}
+				})
+			})
+			if logLen(t, p, "a") != n+1 || stateOf(t, p, "a")["cursor"] != n+1 {
+				t.Fatalf("log %d, %v", logLen(t, p, "a"), stateOf(t, p, "a"))
+			}
+		})
+	})
+}
+
+// countingChain: the chain service, its `chain` requests (a check's validate) counted.
+type countingChain struct {
+	Chain
+	asked atomic.Int32
+}
+
+func (c *countingChain) Answer(ctx context.Context, v []byte) ([]byte, error) {
+	c.asked.Add(1)
+	return c.Chain.Answer(ctx, v)
+}
+
+// 2b-2 and P6: a moved slot alone does NOT run the check again. Two submits of two transactions on
+// one instance, each checked on its own writer at the same slot (the chain asked twice); the second
+// written after the first, placed again — the chain not asked a third time; both on the chain.
+func TestGuardSlotNoCheck(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			svc, ch, fund := chainEnv(t, s, 2)
+			cc := &countingChain{Chain: svc}
+			p, _ := newPool(t, e, s, Config{Chain: cc})
+			bootTxstatus(t, p, s, "ts")
+			a, b := ch.Spend(fund, 0, 900, nil), ch.Spend(fund, 1, 900, nil)
+			xa, xb := request("/txstatus/submit", chaintest.BEEF(t, a)), request("/txstatus/submit", chaintest.BEEF(t, b))
+			below(t, p, "ts", func(_ *call, wb *Writer) {
+				rb := checkW(t, wb, xb)
+				below(t, p, "ts", func(_ *call, wa *Writer) {
+					if c := commitW(t, wa, xa, checkW(t, wa, xa)); c.Placed != 0 {
+						t.Fatalf("%+v", c)
+					}
+				})
+				asked := cc.asked.Load()
+				if asked != 2 {
+					t.Fatalf("the chain asked %d times by two checks", asked)
+				}
+				c := commitW(t, wb, xb, rb)
+				if c.Placed != 1 || c.Reruns != 0 || cc.asked.Load() != asked {
+					t.Fatalf("placed %d reruns %d; the chain asked %d times", c.Placed, c.Reruns, cc.asked.Load())
+				}
+			})
+			if statusOf(t, svc, a) == nil || statusOf(t, svc, b) == nil {
+				t.Fatal("not both on the chain")
+			}
+		})
+	})
+}

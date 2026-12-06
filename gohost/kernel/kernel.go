@@ -19,6 +19,11 @@ type Peers struct {
 	// in, {pass: {txid}} | {reject: {status, code, reason}} out, or an error whose text the kernel
 	// carries. Nil: "this host answers no chain".
 	Chain func(v []byte) ([]byte, error)
+	// Self: the instance's own name (its set, the handle): while a CHECK runs, its reads of the
+	// instance's own keys are noted as another source's are (Reply.Reads, Source = Self) — design
+	// 2b-2: what a check read of its own instance is a condition of its commit exactly as what it read
+	// of another. Empty: none noted.
+	Self string
 	// Source answers skein_store.source (the one read): a read-only view of the committed, synced
 	// state of another source, an instance by its handle or the chain (store.ChainSource); a nil
 	// view: no such source. The Kernel closes it when the export call that opened it returns (there
@@ -48,7 +53,7 @@ type Kernel struct {
 	inst engine.Instance
 
 	stores  [4]store.Store // by kernel store id (1..3); set by an open or Boot, cleared by Close
-	sources []store.View   // skein_store.source's, ids 4…; closed when the export call returns
+	sources []*noted       // skein_store.source's views, ids 4…; closed when the export call returns
 	reads   []store.Range  // the reads made through them in the frame running (Reply.Reads)
 	peers   Peers
 
@@ -119,7 +124,7 @@ func (k *Kernel) unbind() { k.release(); k.stores = [4]store.Store{}; k.peers = 
 // release: every source the kernel bound in the call just ended, closed.
 func (k *Kernel) release() {
 	for _, v := range k.sources {
-		v.Close()
+		v.Store.(store.View).Close()
 	}
 	k.sources = nil
 }

@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -253,38 +254,51 @@ func storeSource(k *Kernel, s []uint64) error {
 		set(s, -1)
 		return nil
 	}
-	k.sources = append(k.sources, &noted{View: v, k: k, name: string(name)})
+	k.sources = append(k.sources, &noted{Store: v, k: k, name: string(name)})
 	set(s, int32(len(k.stores)+len(k.sources)-1))
 	return nil
 }
 
-// noted: a source's view as the kernel reads it: every key read is noted on the Kernel (Reply.Reads)
-// with a digest of its answer — the host serves every read of another source, so the host notes it.
+// noted: a store as the kernel reads it, every key read noted on the Kernel (Reply.Reads) with a
+// digest of its answer (design-agreed-2026-12-05 section 2b-2: what a check read is a condition of
+// its commit, exactly the keys and ranges it read): another source's view (the host serves every read
+// of another source, so the host notes it), and the instance's own store while a CHECK runs (Check).
 // Blocks need nothing: they never change.
 type noted struct {
-	store.View
+	store.Store
 	k    *Kernel
 	name string
 }
 
 func (n *noted) Key(key []byte) ([]byte, bool, error) {
-	v, ok, err := n.View.Key(key)
+	v, ok, err := n.Store.Key(key)
 	if err == nil {
-		n.k.reads = append(n.k.reads, store.KeyRange(n.name, key, v, ok))
+		n.k.note(store.KeyRange(n.name, key, v, ok))
 	}
 	return v, ok, err
 }
 
 func (n *noted) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
-	rows, err := n.View.Keys(lo, hi, limit, reverse)
+	rows, err := n.Store.Keys(lo, hi, limit, reverse)
 	if err == nil {
 		r := store.Range{Source: n.name, Lo: append([]byte(nil), lo...), Limit: limit, Reverse: reverse, Digest: store.Digest(rows)}
 		if hi != nil {
 			r.Hi = append([]byte(nil), hi...)
 		}
-		n.k.reads = append(n.k.reads, r)
+		n.k.note(r)
 	}
 	return rows, err
+}
+
+// note: r among the frame's reads, once (a read made again with the same answer adds nothing).
+func (k *Kernel) note(r store.Range) {
+	for _, x := range k.reads {
+		if x.Source == r.Source && x.Limit == r.Limit && x.Reverse == r.Reverse && x.Digest == r.Digest &&
+			bytes.Equal(x.Lo, r.Lo) && bytes.Equal(x.Hi, r.Hi) && (x.Hi == nil) == (r.Hi == nil) {
+			return
+		}
+	}
+	k.reads = append(k.reads, r)
 }
 
 // ChainTxNamer: a writer that takes skein_store.chain_tx — the host's join (pool), which makes the

@@ -11,7 +11,15 @@ import (
 
 // Check: CHECK of an arrival (`check`): {refused} | {ready} | {read}. An arrival is a request
 // {request, time, base?} or a ping {name: <route>, event: {source, fact}, time}.
-func (k *Kernel) Check(arrival any) (Reply, error) { return k.Op("check", arrival) }
+func (k *Kernel) Check(arrival any) (Reply, error) {
+	// Design 2b-2: the CHECK's reads of the instance's own keys are noted (Reply.Reads) by the same
+	// wrapping as another source's, on a view and on a writer alike.
+	if own := k.stores[1]; own != nil && k.peers.Self != "" {
+		k.stores[1] = &noted{Store: own, k: k, name: k.peers.Self}
+		defer func() { k.stores[1] = own }()
+	}
+	return k.Op("check", arrival)
+}
 
 // Commit: COMMIT of the READY a check made, handed back as the kernel encoded it.
 func (k *Kernel) Commit(ready dagcbor.Raw) (Reply, error) { return k.Op("commit", ready) }

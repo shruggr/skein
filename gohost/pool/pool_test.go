@@ -209,8 +209,9 @@ func TestInstancesOverlap(t *testing.T) {
 }
 
 // A real pointer move between the pool's open and its save: the store answers ErrPointerMoved, the
-// same READY is committed once more on a fresh writer, after the other writer's entry.
-func TestPointerMovedRetry(t *testing.T) {
+// kernel takes in the new position and answers `again` slot, and the same READY is placed again on the
+// same writer (no CHECK again), after the other writer's entry (design 2b-2).
+func TestPointerMovedPlacedAgain(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			f := &faulty{Engine: s}
@@ -253,11 +254,11 @@ func TestPointerMovedRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.set(nil, nil)
-			if committed(c) == nil || logLen(t, p, "a") != before+2 {
+			if committed(c) == nil || c.Placed != 1 || c.Reruns != 0 || logLen(t, p, "a") != before+2 {
 				t.Fatalf("%+v, log %d → %d", c, before, logLen(t, p, "a"))
 			}
-			// The pool's first write 1 was refused (the store's own compare), then its retry wrote its
-			// entry (write 1) and its processing (write 2; format 16, design 2c).
+			// The pool's first write 1 was refused (the store's own compare), then placed again it wrote
+			// its entry (write 1) and its processing (write 2; design 2c).
 			if saves != 3 {
 				t.Fatalf("%d pointer-moving saves", saves)
 			}
@@ -265,8 +266,10 @@ func TestPointerMovedRetry(t *testing.T) {
 	})
 }
 
-// A pointer moved at every attempt: ErrNotAppended after exactly two; nothing of it in the log.
-func TestNotAppendedTwice(t *testing.T) {
+// `log` refused at every attempt (the store's ErrPointerMoved): the kernel answers `again` slot each
+// time, the same READY is placed again — MaxReruns times, then ErrContended (an ErrNotAppended);
+// nothing of it in the log, no failed notice (the kernel never failed); the instance goes on.
+func TestSlotLostEveryTime(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		f := &faulty{Engine: mem.New()}
 		p, rec := newPool(t, e, f, Config{})
@@ -286,19 +289,19 @@ func TestNotAppendedTwice(t *testing.T) {
 			return err
 		})
 		f.set(nil, nil)
-		if !errors.Is(err, ErrNotAppended) || refused.Load() != 2 {
+		if !errors.Is(err, ErrContended) || !errors.Is(err, ErrNotAppended) || refused.Load() != MaxReruns+1 {
 			t.Fatalf("%v; %d refused", err, refused.Load())
 		}
-		if logLen(t, p, "a") != before || len(rec.of("a", "emit")) != 0 {
-			t.Fatal("something of it was written or emitted")
+		if logLen(t, p, "a") != before || len(rec.of("a", "emit")) != 0 || len(rec.of("a", "failed")) != 0 {
+			t.Fatal("something of it was written, emitted or failed")
 		}
 		commit(t, p, "a", "/c") // the instance goes on
 	})
 }
 
-// A COMMIT's write 1 fails (a store error): nothing of it written, ERR_NOT_APPENDED, and the pool's
-// retry on a fresh writer commits it once (one entry, one emit). Failing twice: ErrNotAppended,
-// nothing written or emitted; the instance goes on.
+// A COMMIT's write 1 fails (a store error): nothing of it written or emitted, ERR_NOT_APPENDED
+// (ErrNotAppended; the writer made fresh, no second attempt); the instance goes on, the same READY
+// committed again lands once.
 func TestFailedWriteWritesNothing(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -317,8 +320,12 @@ func TestFailedWriteWritesNothing(t *testing.T) {
 			before := logLen(t, p, "a")
 			ready := check(t, p, "a", "/ping")
 			f.set(failNth("a", 1, 1, errDisk), nil)
-			c, err := job(ready)
+			_, err := job(ready)
 			f.set(nil, nil)
+			if !errors.Is(err, ErrNotAppended) || len(rec.of("a", "emit")) != 0 || logLen(t, p, "a") != before {
+				t.Fatalf("%v: %d emits, log %d", err, len(rec.of("a", "emit")), logLen(t, p, "a")-before)
+			}
+			c, err := job(ready)
 			if err != nil || committed(c) == nil {
 				t.Fatalf("%+v %v", c, err)
 			}
@@ -327,17 +334,6 @@ func TestFailedWriteWritesNothing(t *testing.T) {
 			}
 			if st := stateOf(t, p, "a"); st["cursor"] != before+1 {
 				t.Fatalf("%v", st)
-			}
-			ready = check(t, p, "a", "/ping")
-			f.set(failNth("a", 1, 2, errDisk), nil)
-			_, err = job(ready)
-			f.set(nil, nil)
-			if !errors.Is(err, ErrNotAppended) || len(rec.of("a", "emit")) != 1 || logLen(t, p, "a") != before+1 {
-				t.Fatalf("%v: %d emits, log %d", err, len(rec.of("a", "emit")), logLen(t, p, "a")-before)
-			}
-			commit(t, p, "a", "/c")
-			if logLen(t, p, "a") != before+2 {
-				t.Fatal("the instance did not go on")
 			}
 		})
 	})
@@ -772,37 +768,22 @@ func TestFailedNotice(t *testing.T) {
 		if failed() != 0 {
 			t.Fatal("a failed notice for a commit that worked")
 		}
-		// ERR_NOT_APPENDED twice: one per attempt.
+		// The slot lost (`again` slot, placed again until it lands): none — the kernel never failed.
 		ready := check(t, p, "a", "/ping")
-		f.set(func(set string) error {
-			if set == "a" {
-				return store.ErrPointerMoved
-			}
-			return nil
-		}, nil)
+		f.set(failNth("a", 1, 2, store.ErrPointerMoved), nil)
 		err := job(ready)
 		f.set(nil, nil)
-		if !errors.Is(err, ErrNotAppended) || failed() != 2 {
+		if err != nil || failed() != 0 {
 			t.Fatalf("%v; %d failed notices", err, failed())
 		}
-		// A store error on the write, once: one (the retry on a fresh writer works).
+		// A store error on the write (ERR_NOT_APPENDED): one.
 		ready = check(t, p, "a", "/ping")
 		f.set(failNth("a", 1, 1, errDisk), nil)
-		if err := job(ready); err != nil {
-			t.Fatal(err)
-		}
-		f.set(nil, nil)
-		if failed() != 3 {
-			t.Fatalf("%d failed notices", failed())
-		}
-		// Twice: one per attempt.
-		ready = check(t, p, "a", "/ping")
-		f.set(failNth("a", 1, 2, errDisk), nil)
 		if err := job(ready); !errors.Is(err, ErrNotAppended) {
 			t.Fatal(err)
 		}
 		f.set(nil, nil)
-		if failed() != 5 {
+		if failed() != 1 {
 			t.Fatalf("%d failed notices", failed())
 		}
 		// A kernel dying inside a COMMIT: one.
@@ -819,7 +800,7 @@ func TestFailedNotice(t *testing.T) {
 			_, err := ready.in(w)
 			return err
 		})
-		if !errors.Is(err, kernel.ErrDead) || failed() != 6 {
+		if !errors.Is(err, kernel.ErrDead) || failed() != 2 {
 			t.Fatalf("%v; %d failed notices", err, failed())
 		}
 		// A view whose kernel dies: none.
@@ -829,7 +810,7 @@ func TestFailedNotice(t *testing.T) {
 			_, err := c.Check(request("/r", nil))
 			return err
 		})
-		if !errors.Is(err, kernel.ErrDead) || failed() != 6 {
+		if !errors.Is(err, kernel.ErrDead) || failed() != 2 {
 			t.Fatalf("%v; %d failed notices", err, failed())
 		}
 		if n := rec.of("a", "failed")[0]; n.V != nil {
@@ -868,6 +849,11 @@ type countedStore struct {
 }
 
 func (s *countedStore) Get(c []byte) ([]byte, bool, error) { s.n.Add(1); return s.Store.Get(c) }
+
+// Hold and Chain: store.Conditional, passed on (a CHECK's reads are its commit's conditions).
+func (s *countedStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
+
+func (s *countedStore) Chain(p store.ChainPart) error { return s.Store.(store.Conditional).Chain(p) }
 
 type countedView struct {
 	store.View

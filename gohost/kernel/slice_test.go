@@ -209,8 +209,8 @@ func againOf(t *testing.T, v any) string {
 // (chain_tx) and is written with the chain's part. A second spend of an output, checked before
 // another instance's spend of it was written, loses the chain's condition at its COMMIT (-3 →
 // {again: {kind: "store"}}): nothing written, its BEEF block included, the kernel still the writer;
-// the CHECK again refuses with the chain's ERR_SPENT. A READY checked at a head that moved since is
-// {again: {kind: "head"}}, nothing written; checked again it commits. The ping: the subscription the
+// the CHECK again refuses with the chain's ERR_SPENT. Two READYs checked at one tip reading different
+// facts both commit (design 2b-2). The ping: the subscription the
 // handler stated admits it, the kernel reads the chain's fact and the route records it; the same
 // version again is 409 ERR_NOT_NEWER; a fact not subscribed to is 403 ERR_NOT_SUBSCRIBED; after a
 // proof the next ping records `mined`.
@@ -294,17 +294,14 @@ func TestSubmitAndPing(t *testing.T) {
 			if ref := asMap(t, asMap(t, ok(t)(r, nil))["refused"]); ref["code"] != "ERR_SPENT" || !bytes.Contains([]byte(ref["reason"].(string)), []byte(a.TxID().String())) {
 				t.Fatalf("%v", ref)
 			}
-			// Two READYs at one head: the first written, the second `again` (head), nothing written;
-			// checked again, written.
+			// Two READYs checked at one tip, reading different facts (two transactions): both written,
+			// neither sent back (design 2b-2: a commit between a check and its COMMIT is no condition).
 			rd, rx := check(post("/txstatus/submit", bd, 4)), check(post("/txstatus/submit", bx, 5))
 			if cd := asMap(t, ok(t)(k.Commit(rd))); cd["committed"] == nil {
 				t.Fatalf("%v", cd)
 			}
 			tip = tipOf("ts")
-			if kind := againOf(t, ok(t)(k.Commit(rx))); kind != "head" || !bytes.Equal(tipOf("ts"), tip) {
-				t.Fatalf("again %q", kind)
-			}
-			if cx := asMap(t, ok(t)(k.Commit(check(post("/txstatus/submit", bx, 6))))); cx["committed"] == nil {
+			if cx := asMap(t, ok(t)(k.Commit(rx))); cx["committed"] == nil || bytes.Equal(tipOf("ts"), tip) {
 				t.Fatalf("%v", cx)
 			}
 			k.Close()
