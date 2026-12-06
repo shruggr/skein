@@ -140,9 +140,8 @@ type Config struct {
 	// DefaultInstance (BUILD-host-2 K3; the released SKEIN_ROOT_INSTANCE): the instance that serves a
 	// request whose path and host name name no instance (front.Options.Default) — the bare origin
 	// (http://127.0.0.1:<port>/), and a host name that is not in HostNames and whose first label
-	// names no running instance — its path as sent. A bare-host POST /submit or /lookup goes by its
-	// topic first (H2) and reaches it only when no name maps. A stopped or missing default instance
-	// answers as any stopped or missing instance. "": none (exactly as before).
+	// names no running instance — its path as sent. A stopped or missing default instance answers as
+	// any stopped or missing instance. "": none (exactly as before).
 	DefaultInstance string
 
 	// Origin and InstanceOrigin (BUILD-host-3; the released SKEIN_ROUTER_ORIGIN and SKEIN_INSTANCE_ORIGIN,
@@ -185,8 +184,6 @@ type Host struct {
 	stateOp     sync.Mutex
 	unrecovered map[string]bool
 	sink        func(handle string, ns []pool.Notice) // the pool's one sink (stopped.go raises host notices on it)
-
-	tp *topics // H2: the served names a bare-host /submit and /lookup are routed by (topics.go)
 
 	network string // the home's (homeNetwork)
 }
@@ -295,7 +292,6 @@ func (h *Host) start(ctx context.Context) error {
 		return err
 	}
 	hook := c.Notices // H1: a product's, after the stock consumers
-	h.tp = newTopics(h)
 	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.Answer, Log: h.log, Stopped: h.Stopped,
 		Chain: h.svc,
 		Notices: func(handle string, ns []pool.Notice) {
@@ -303,7 +299,6 @@ func (h *Host) start(ctx context.Context) error {
 				h.fl.Notices(handle, ns) // a subscription stated; a fact a subscription follows changed
 			}
 			h.fr.Notices(handle, ns) // `answered` → the waiting request
-			h.tp.Notices(handle, ns) // a registration fact → the bare-host routes read again
 			if hook != nil {
 				hook(handle, ns)
 			}
@@ -315,7 +310,7 @@ func (h *Host) start(ctx context.Context) error {
 	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
 	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Domain: c.Domain, Network: h.network, Log: h.log})
 	h.fr = front.New(front.Options{Pool: h.p, Store: st, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
-		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped, Route: h.tp.Route, Default: c.DefaultInstance,
+		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped, Default: c.DefaultInstance,
 		Card: h.Card}) // BUILD-host-3 (card.go)
 	fl, err := follow.New(follow.Config{Pool: h.p, Instances: h.followInstances, Stopped: h.Stopped, Log: h.log})
 	if err != nil {
@@ -329,10 +324,6 @@ func (h *Host) start(ctx context.Context) error {
 	h.fl = fl
 	if err := h.fl.Start(); err != nil {
 		return fmt.Errorf("host: starting the follower: %w", err)
-	}
-	// 10b. The served names the bare-host routes go by (H2), read before the front listens.
-	if err := h.tp.start(handles); err != nil {
-		h.log.Warn("host: registrations not read for the bare-host routes (read again at the instance's next notice)", "error", err)
 	}
 	// 11. The admin socket.
 	al, err := admin.Listen(filepath.Join(c.Home, SocketName))
@@ -571,9 +562,6 @@ func (h *Host) close() error {
 	}
 	if h.fl != nil {
 		h.fl.Close()
-	}
-	if h.tp != nil {
-		h.tp.close()
 	}
 	if h.p != nil {
 		errs = append(errs, h.p.Close())

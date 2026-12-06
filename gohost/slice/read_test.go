@@ -2,7 +2,6 @@ package slice
 
 import (
 	"context"
-	"encoding/json"
 	"reflect"
 	"testing"
 	"time"
@@ -198,22 +197,4 @@ func (s steak) empty() bool {
 		}
 	}
 	return len(s) > 0
-}
-
-// output: one output of a lookup's output-list.
-type output struct {
-	Beef        []int `json:"beef"`
-	OutputIndex int   `json:"outputIndex"`
-}
-
-func lookupOf(t testing.TB, r reply) []output {
-	t.Helper()
-	var a struct {
-		Type    string   `json:"type"`
-		Outputs []output `json:"outputs"`
-	}
-	if r.status != 200 || json.Unmarshal(r.body, &a) != nil || a.Type != "output-list" {
-		t.Fatalf("want an output-list, got %s", r)
-	}
-	return a.Outputs
 }

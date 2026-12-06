@@ -81,14 +81,10 @@ type Options struct {
 	// answered a disabled row: no target, its 404), by path, host name and ServeRecord alike, and no
 	// check is run. Nil: none is stopped.
 	Stopped func(handle string) bool
-	// Route (BUILD-host H2, topics.go): which running instances serve a topic or lookup service, for a
-	// bare-host POST /submit or /lookup. Nil: no such routing (those requests name no instance).
-	Route Route
 	// Default (BUILD-host-2 K3; the released host's SKEIN_ROOT_INSTANCE, skein v0.9.1 router.ts:2055-2060):
 	// the instance a request is served by when its path and host name name no instance (defaultTakes),
-	// its path as sent (base 0). A bare-host POST /submit or /lookup goes by its names first (Route)
-	// and reaches Default only when no name maps. A stopped or missing Default answers as any stopped or
-	// missing instance (404 ERR_NO_INSTANCE). "": none (such a request names no instance).
+	// its path as sent (base 0). A stopped or missing Default answers as any stopped or missing
+	// instance (404 ERR_NO_INSTANCE). "": none (such a request names no instance).
 	Default string
 	// Card (BUILD-host-3, card.go): the instance card of a running instance, for a `GET` whose route is
 	// CardPath at the instance the request names (the same rules as for any request; a missing or
@@ -195,24 +191,17 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := pathOf(r)
-	h, base, ok := f.named(r.Host, path)
-	// K3: the default instance's when path and host name name no instance — after the topic routing.
-	dflt := f.defaultTakes(r.Host, path, h, base, ok)
-	// H2: a bare-host POST /submit or /lookup that names no running instance goes by its topic.
-	byTopic := f.o.Route != nil && r.Method == http.MethodPost && base == 0 && topicPath(path) && (!ok || !f.running(h))
-	if dflt && !byTopic {
-		h, base, ok = f.o.Default, 0, true
-	}
-	if !ok && !byTopic {
+	h, base, ok := f.InstanceOf(r.Host, path)
+	if !ok {
 		writeError(w, http.StatusNotFound, "ERR_NO_INSTANCE", "the request names no instance (/@<handle>/…, or the host name <handle>.<…>)")
 		return
 	}
-	if !byTopic && !f.known(w, h) {
+	if !f.known(w, h) {
 		return
 	}
 	// BUILD-host-3: the instance card, the host's own read (the released router answered it first,
 	// v0.9.1 router.ts:2035): no session gate, no kernel request, unsigned.
-	if !byTopic && f.o.Card != nil && isCard(r.Method, path, base) {
+	if f.o.Card != nil && isCard(r.Method, path, base) {
 		f.card(r.Context(), w, h)
 		return
 	}
@@ -220,7 +209,7 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 		writeHostError(w, errPathText)
 		return
 	}
-	if !byTopic && f.o.Auth != nil && r.Method == http.MethodPost && routeOf(path, base) == wellKnownAuth {
+	if f.o.Auth != nil && r.Method == http.MethodPost && routeOf(path, base) == wellKnownAuth {
 		f.handshake(w, r, h)
 		return
 	}
@@ -243,20 +232,6 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 		return // a read error: the client is gone
 	}
 	rec := Record{Method: r.Method, Path: path, Query: query, Headers: headers, Body: body}
-	if byTopic {
-		var app string
-		if h, app, ok = f.routeByTopic(w, path, headers, body, dflt); !ok {
-			return
-		}
-		if h == "" { // K3: no name maps: the default instance, the path as sent
-			h, base = f.o.Default, 0
-		} else {
-			rec.Path, base = "/"+app+path, 0
-		}
-		if !f.known(w, h) {
-			return
-		}
-	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), f.o.RequestTimeout)
 	defer cancel()

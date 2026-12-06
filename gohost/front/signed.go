@@ -24,7 +24,7 @@ const wellKnownAuth = "/.well-known/auth"
 //   - otherwise the host name's first label (hostHandle), base 0, the path as sent;
 //   - (BUILD-host-2 K3) when that names no instance — no `/@<handle>` path, no host name of the table,
 //     and no first label naming a running instance — the default instance (Options.Default), base 0, the
-//     path as sent (defaultTakes). The front serves a bare POST /submit or /lookup by its names first.
+//     path as sent (defaultTakes).
 //
 // host: the request's Host (with or without a port); path: the path as the client sent it. This is
 // the ONE way to name an instance: a service beside the front (a socket, a host service handing a
