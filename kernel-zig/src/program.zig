@@ -8,8 +8,7 @@
 //
 //   emit(msg, len, out, cap) → n   the one outbound primitive: an event, dag-cbor {event:
 //                                  "broadcast", tx: <cid>, beef?: bytes} | {event: <a name under
-//                                  the app's>, …fields} | a membership declaration (subscribe,
-//                                  beacon, liveness, …) → the record's CID (binary). Listed on the
+//                                  the app's>, …fields} → the record's CID (binary). Listed on the
 //                                  step's update (`emitted`) and handed to the host when the step
 //                                  ends without error. A message to a key: refused (skein next)
 //   launch(prog, len, args, len, out, cap) → n   a thread of `prog` on the record `args`, kicked

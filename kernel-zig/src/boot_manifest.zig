@@ -96,7 +96,7 @@ const config_gone = [_][2][]const u8{
     .{ "names", "gone (SPEC 3): no names" },
     .{ "collect", "gone" },
     .{ "owner", "gone: root is a grant (`grants: {root: [<key>]}`) or the claim's" },
-    .{ "libp2p", "gone (SPEC 8): gossip is the host's; an app's subscribe and beacon events say what the instance serves" },
+    .{ "libp2p", "gone (SPEC 8): gossip is the host's" },
     .{ "scopes", "gone (SPEC 3): an app writes only under its own name" },
     .{ "roles", "gone (SPEC 3): roles live on the rows" },
 };

@@ -33,8 +33,7 @@
 // Later work is exactly three imports: `launch` (a thread kicked off; the launcher does not wait),
 // `await(x)` (x a fact's name, or a thread's identity: THIS thread resumes, once) and `on(name, fn)`
 // (a function of the app stepped on each fact of that name). A step's way out is `emit`: a
-// broadcast, a fact under the emitting app's name, or one of the host's membership declarations
-// (subscribe, beacon, liveness) — handed to the host once the step is committed. Nothing outside
+// broadcast or a fact under the emitting app's name — handed to the host once the step is committed. Nothing outside
 // is asked mid-step but the signer, a recorded call served from the witness on replay.
 //
 // The kernel's tables: objects (the store), heads (heads.zig), the route table (dispatch.zig) and
@@ -57,7 +56,6 @@ const wasi = @import("wasi.zig");
 const engine = @import("engine.zig");
 const doorm = @import("door.zig");
 const grants = @import("grants.zig");
-const subsm = @import("subscriptions.zig");
 const onm = @import("on.zig");
 const bitcoin = @import("bitcoin.zig");
 const storem = @import("store.zig");
@@ -1696,7 +1694,7 @@ pub const Runtime = struct {
         if (subs.len == 0) return;
         for (subs) |sub| {
             if (rt.stopped) return;
-            const ps = try subsm.programsOf(a, rt.store, sub.app);
+            const ps = try onm.programsOf(a, rt.store, sub.app);
             const handler = if (ps) |x| if (x == .map) Value.cidOf(x.get(sub.role)) else null else null;
             const prog = handler orelse {
                 rt.say("event {s} {s}: app {s} names no program {s} now; nothing runs", .{ name, short(a, ev), sub.app, sub.role });
@@ -1843,7 +1841,7 @@ pub const Runtime = struct {
         /// The events the step emitted, in order: listed on its update, handed over when it ends without error.
         emitted: std.array_list.Managed([]const u8),
         /// 0.8.0: each CID in `emitted` → its index there (the first listing). The once-per-step
-        /// guard of a record that is not a fact (an intention, a broadcast); a fact is listed again
+        /// guard of a record that is not a fact (a broadcast); a fact is listed again
         /// when its name's latest in this step is another record (`listEvent`).
         emitted_at: std.StringHashMap(u32),
         /// 0.8.0: the facts among them (log.zig indexedName), in order, and by name — what the
@@ -2219,7 +2217,7 @@ pub const Runtime = struct {
         return c;
     }
     /// `await(x)` (SPEC 5): x a THREAD's identity (a binary CID naming a thread origin — one this
-    /// step launched, or any other) or a fact's NAME (text: an event name, no intention's). THIS
+    /// step launched, or any other) or a fact's NAME (text: an event name). THIS
     /// thread resumes, once: when the thread comes to rest for good (input `resolved`), or when a
     /// fact of that name lands (input `event`). The step ends waiting.
     fn hAwait(imp: *program.Imports, x: []const u8) program.Err!void {
@@ -2233,7 +2231,7 @@ pub const Runtime = struct {
             }
         } else |_| {}
         const name = cbor.utf8Fix(a, x) catch return error.OutOfMemory;
-        if (logm.isIntention(name) or !logm.isEventName(name)) return imp.failWith("await: want a thread's identity (a thread this instance runs or launched) or a fact's name (a slash path of segments: no empty segment, no space or NUL; no intention)");
+        if (!logm.isEventName(name)) return imp.failWith("await: want a thread's identity (a thread this instance runs or launched) or a fact's name (a slash path of segments: no empty segment, no space or NUL)");
         for (st.rests.items) |y| if (std.mem.eql(u8, y, name)) return;
         return st.rests.append(try a.dupe(u8, name));
     }
@@ -2340,9 +2338,7 @@ pub const Runtime = struct {
     }
 
     /// The `emit` import (#65, #119; SPEC 5): an event — {event: "broadcast", tx: <cid>, beef?:
-    /// bytes}, a fact {event: <a name under the emitting app's>, …fields}, or one of the host's
-    /// membership declarations (subscribe, unsubscribe, beacon, unbeacon, liveness, unliveness) →
-    /// the record's CID. Listed on the update and handed to the host once the step is committed;
+    /// bytes} or a fact {event: <a name under the emitting app's>, …fields} → the record's CID. Listed on the update and handed to the host once the step is committed;
     /// no signature, no signer call. A message to a key is out of this cut (SPEC 5): refused.
     fn hEmit(imp: *program.Imports, msg: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
@@ -2372,22 +2368,10 @@ pub const Runtime = struct {
     fn emitOther(st: *StepState, imp: *program.Imports, m: Value, name: []const u8) program.Err![]const u8 {
         const a = st.a;
         const app = try callingApp(st, imp);
-        // 0.5.0: a fact (any name but an intention's) is a slash path under the emitting app's own
-        // name — the event index's key (index.zig `events`), as a head is under its app's name.
-        if (!logm.isIntention(name)) {
-            if (!logm.isEventName(name)) return imp.failFmt("emit: event {s}: a name is a slash path of segments: no empty segment, no space or NUL", .{try json.quoted(a, name)});
-            if (app == null or !logm.underApp(name, app.?)) return imp.failFmt("emit: event {s}: an app emits under its own name", .{try json.quoted(a, name)});
-        }
-        // The host's membership declarations: their shapes checked as they are emitted.
-        if (std.mem.eql(u8, name, "subscribe") or std.mem.eql(u8, name, "unsubscribe")) {
-            if (subsm.subscribeProblem(a, name, m, app) catch return error.OutOfMemory) |why| return imp.failWith(why);
-        }
-        if (std.mem.eql(u8, name, "beacon") or std.mem.eql(u8, name, "unbeacon")) {
-            if (subsm.beaconProblem(a, name, m, app) catch return error.OutOfMemory) |why| return imp.failWith(why);
-        }
-        if (std.mem.eql(u8, name, "liveness") or std.mem.eql(u8, name, "unliveness")) {
-            if (subsm.livenessProblem(a, name, m, app) catch return error.OutOfMemory) |why| return imp.failWith(why);
-        }
+        // 0.5.0: a fact is a slash path under the emitting app's own name — the event index's key
+        // (index.zig `events`), as a head is under its app's name.
+        if (!logm.isEventName(name)) return imp.failFmt("emit: event {s}: a name is a slash path of segments: no empty segment, no space or NUL", .{try json.quoted(a, name)});
+        if (app == null or !logm.underApp(name, app.?)) return imp.failFmt("emit: event {s}: an app emits under its own name", .{try json.quoted(a, name)});
         const rec = logm.eventRecord(a, m, name, app) catch |err| switch (err) {
             error.Reserved => return imp.failWith("emit: an event's `kind` and `app` are the kernel's to set"),
             error.OutOfMemory => return error.OutOfMemory,
@@ -2395,8 +2379,8 @@ pub const Runtime = struct {
         return listEvent(st, imp, rec);
     }
 
-    /// Put an event record and list it on the update: a record that is not a fact (an intention, a
-    /// broadcast) once per step; a fact (log.zig indexedName) again whenever its name's latest fact in
+    /// Put an event record and list it on the update: a record that is not a fact (a broadcast) once
+    /// per step; a fact (log.zig indexedName) again whenever its name's latest fact in
     /// this step is another record — "a later fact of the same name replaces the earlier one", so a
     /// step emitting A, B, A under one name ends with A — and not again while it is the name's latest
     /// (A, A lists once).
@@ -2446,9 +2430,9 @@ pub const Runtime = struct {
     }
 
     /// 0.5.2: a fact's name a subscription may take: an event name (a slash path, no empty
-    /// segment, no space or NUL), no intention's.
+    /// segment, no space or NUL).
     fn onName(imp: *program.Imports, what: []const u8, name: []const u8) program.Err!void {
-        if (logm.isIntention(name) or !logm.isEventName(name)) return imp.failFmt("{s}: {s} is not a fact's name (a slash path of segments: no empty segment, no space or NUL; no intention)", .{ what, try json.quoted(stepOf(imp).a, name) });
+        if (!logm.isEventName(name)) return imp.failFmt("{s}: {s} is not a fact's name (a slash path of segments: no empty segment, no space or NUL)", .{ what, try json.quoted(stepOf(imp).a, name) });
     }
 
     /// `on(name, fn)` (SPEC 5): the calling app registers `fn` of one of its programs on the facts
@@ -2460,7 +2444,7 @@ pub const Runtime = struct {
         try onName(imp, "on", name);
         if (func.len == 0) return imp.failWith("on: name the function to run on each fact (`on(name, fn)`); to resume this thread on a fact, await its name");
         const app = (try callingApp(st, imp)) orelse return imp.failWith("on: the calling program is not installed (an app's program), so it has no subscriptions");
-        const ps = subsm.programsOf(a, st.rt.store, app) catch return imp.failWith("store error");
+        const ps = onm.programsOf(a, st.rt.store, app) catch return imp.failWith("store error");
         switch (onm.handlerOf(a, func, app, ps) catch return error.OutOfMemory) {
             .bad => |why| return imp.failWith(why),
             .ok => |h| try st.ons.append(.{ .op = .on, .name = try a.dupe(u8, name), .app = app, .role = h.role, .func = h.func }),
@@ -2474,7 +2458,7 @@ pub const Runtime = struct {
         const a = st.a;
         try onName(imp, "off", name);
         const app = (try callingApp(st, imp)) orelse return imp.failWith("off: the calling program is not installed (an app's program), so it has no subscriptions");
-        const ps = subsm.programsOf(a, st.rt.store, app) catch return imp.failWith("store error");
+        const ps = onm.programsOf(a, st.rt.store, app) catch return imp.failWith("store error");
         switch (onm.handlerOf(a, func, app, ps) catch return error.OutOfMemory) {
             .bad => |why| return imp.failWith(why),
             .ok => |h| try st.ons.append(.{ .op = .off, .name = try a.dupe(u8, name), .app = app, .role = h.role, .func = h.func }),

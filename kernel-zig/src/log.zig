@@ -87,17 +87,6 @@ pub fn eventRecord(a: std.mem.Allocator, emit: Value, name: []const u8, app: ?[]
     return rec.value();
 }
 
-/// The intentions (#119, #126, #138; skein next: membership only — no fetch, deadline, deliver,
-/// want): event names the host wires as declarations of its own — not facts. They are not under the name rule (an app emits them by
-/// these names) and not in the event index (index.zig `events`); everything else a program emits
-/// as {event: <name>} is a fact, indexed by name.
-pub const intentions = [_][]const u8{ "subscribe", "unsubscribe", "beacon", "unbeacon", "liveness", "unliveness" };
-
-pub fn isIntention(name: []const u8) bool {
-    for (intentions) |x| if (std.mem.eql(u8, x, name)) return true;
-    return false;
-}
-
 /// Whether `name` is an event name (0.5.0): a slash path of segments — not empty, no empty segment
 /// (no leading, trailing or doubled `/`), no space and no NUL.
 pub fn isEventName(name: []const u8) bool {
@@ -115,17 +104,16 @@ pub fn underApp(name: []const u8, app: []const u8) bool {
 }
 
 /// The name an indexed event record goes under (index.zig `events`), or null: a record {kind:
-/// "event", event: <name>, app: <app>} whose name is no intention and lies under its app.
+/// "event", event: <name>, app: <app>} whose name lies under its app.
 pub fn indexedName(m: Value) ?[]const u8 {
     if (!isEvent(m)) return null;
     const name = Value.str(m.get("event")).?;
-    if (isIntention(name)) return null;
     const app = Value.str(m.get("app")) orelse return null;
     if (!isEventName(name) or !underApp(name, app)) return null;
     return name;
 }
 
-test "event names (0.5.0): segments, the app's own first segment, intentions apart" {
+test "event names (0.5.0): segments, the app's own first segment" {
     try std.testing.expect(isEventName("amm/pool/abc"));
     try std.testing.expect(isEventName("amm"));
     try std.testing.expect(!isEventName(""));
@@ -137,7 +125,14 @@ test "event names (0.5.0): segments, the app's own first segment, intentions apa
     try std.testing.expect(underApp("amm", "amm"));
     try std.testing.expect(!underApp("ammx/pool", "amm"));
     try std.testing.expect(!underApp("pool", "amm"));
-    try std.testing.expect(isIntention("subscribe") and !isIntention("fetch") and !isIntention("deadline") and !isIntention("amm/subscribe"));
+    // A name not under its app is not indexed (what were intentions are names like any other).
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var sm = cbor.MapBuilder.init(arena.allocator());
+    try sm.put("kind", cbor.string("event"));
+    try sm.put("event", cbor.string("subscribe"));
+    try sm.put("app", cbor.string("amm"));
+    try std.testing.expect(indexedName(sm.value()) == null);
 }
 
 /// Whether a record is an emitted event of #119's kind ({kind: "event", event: <name>, …}).
@@ -152,28 +147,28 @@ test "eventRecord (#119): the name, the app when installed, the emit's fields; k
     defer arena.deinit();
     const a = arena.allocator();
     var m = cbor.MapBuilder.init(a);
-    try m.put("event", cbor.string("subscribe"));
+    try m.put("event", cbor.string("overlay/x"));
     try m.put("topic", cbor.string("tm_ab"));
     const emit = m.value();
-    const rec = try eventRecord(a, emit, "subscribe", "overlay");
+    const rec = try eventRecord(a, emit, "overlay/x", "overlay");
     try std.testing.expect(isEvent(rec));
     try std.testing.expectEqualStrings("event", Value.str(rec.get("kind")).?);
-    try std.testing.expectEqualStrings("subscribe", Value.str(rec.get("event")).?);
+    try std.testing.expectEqualStrings("overlay/x", Value.str(rec.get("event")).?);
     try std.testing.expectEqualStrings("overlay", Value.str(rec.get("app")).?);
     try std.testing.expectEqualStrings("tm_ab", Value.str(rec.get("topic")).?);
     // An uninstalled record's event: no app.
-    const bare = try eventRecord(a, emit, "subscribe", null);
+    const bare = try eventRecord(a, emit, "overlay/x", null);
     try std.testing.expect(bare.get("app") == null);
     // Same emit, same app: the same record (replay puts the same CID).
-    try std.testing.expectEqualSlices(u8, try cbor.cidOfValue(a, rec), try cbor.cidOfValue(a, try eventRecord(a, emit, "subscribe", "overlay")));
+    try std.testing.expectEqualSlices(u8, try cbor.cidOfValue(a, rec), try cbor.cidOfValue(a, try eventRecord(a, emit, "overlay/x", "overlay")));
     // A made-up name nobody wires is a record like any other.
     var n = cbor.MapBuilder.init(a);
     try n.put("event", cbor.string("made-up"));
     try std.testing.expect(isEvent(try eventRecord(a, n.value(), "made-up", null)));
     var f = cbor.MapBuilder.init(a);
-    try f.put("event", cbor.string("subscribe"));
+    try f.put("event", cbor.string("overlay/x"));
     try f.put("app", cbor.string("someone-else"));
-    try std.testing.expectError(error.Reserved, eventRecord(a, f.value(), "subscribe", "overlay"));
+    try std.testing.expectError(error.Reserved, eventRecord(a, f.value(), "overlay/x", "overlay"));
     var k = cbor.MapBuilder.init(a);
     try k.put("event", cbor.string("x"));
     try k.put("kind", cbor.string("mail"));
