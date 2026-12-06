@@ -470,7 +470,13 @@ pub const Runtime = struct {
         ran: std.array_list.Managed(Value),
         blocks: std.StringArrayHashMapUnmanaged(?[]const u8) = .empty,
         fuel: u64 = 0,
+        /// The chain slice: what `chain.beef` validated — the BEEF's raw block (in `blocks`) and the
+        /// txid the chain service answered. Only the kernel's chain check sets it.
+        tx: ?Tx = null,
     };
+
+    /// The transaction a COMMIT names (READY.tx, door.tx): its BEEF's raw block CID and its txid.
+    const Tx = struct { beef: []const u8, txid: []const u8 };
 
     /// The chain slice: an arrival names no `service`, `place` or `blocks` (WP-K4's service events are
     /// gone); one that does is the host's defect. Null: none named.
@@ -576,7 +582,9 @@ pub const Runtime = struct {
 
     /// The READY package (SPEC 4): {kind: "ready", arrival, time, record, name?, row, principal?,
     /// scheme?, base? (K2-3, absent when 0), checks, request? | event? (the package as the checks
-    /// handed it back, when they rewrote it), blocks: [{cid, bytes?}], snapshot: {grants, signer?}, fuel}.
+    /// handed it back, when they rewrote it), blocks: [{cid, bytes?}], tx? (the chain slice: {beef:
+    /// <the BEEF's raw block CID>, txid: bytes(32)}, what chain.beef validated), snapshot: {grants,
+    /// signer?}, fuel}.
     fn readyValue(a: std.mem.Allocator, kind: []const u8, time: Value, rec: Value, name: ?[]const u8, row: dispatch.Row, pkg: Pkg, signer_key: ?[]const u8, scheme: ?[]const u8, gtip: ?[]const u8) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("kind", cbor.string("ready"));
@@ -601,6 +609,7 @@ pub const Runtime = struct {
             bs[i] = b.value();
         }
         try m.put("blocks", .{ .array = bs });
+        if (pkg.tx) |t| try m.put("tx", try txValue(a, t));
         var snap = cbor.MapBuilder.init(a);
         try snap.put("grants", cbor.optCid(gtip) orelse .null);
         if (signer_key) |k| try snap.put("signer", .{ .bytes = k });
@@ -616,6 +625,7 @@ pub const Runtime = struct {
     /// {pass: {principal?, request?, blocks?}}. Null: passed on (`pkg` updated); else the refusal.
     fn runCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Value, name: []const u8, row: dispatch.Row, pkg: *Pkg, seed: []const u8, at: i64, recheck: bool) !?Refusal {
         if (!recheck) try pkg.ran.append(cbor.string(name));
+        if (std.mem.eql(u8, name, SERVICE_CHECK)) return rt.chainCheck(a, store, row, pkg, recheck);
         const what = if (recheck) "recheck" else "check";
         const f = (try resolveFn(a, store, name)) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: no such function (the app's record at <app>/app names no program for it)", .{ what, name }));
         const arg = try checkArg(a, row, pkg);
@@ -651,6 +661,63 @@ pub const Runtime = struct {
                 } else return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: block {s} is not one it put", .{ name, fmtCid(a, c) }));
             }
         };
+        return null;
+    }
+
+    /// {beef: <cid>, txid: bytes}.
+    fn txValue(a: std.mem.Allocator, t: Tx) !Value {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("beef", cbor.cidv(t.beef));
+        try m.put("txid", .{ .bytes = t.txid });
+        return m.value();
+    }
+
+    /// The chain slice: `chain.beef`, the host's chain service's one row check (I-7). The request's
+    /// body (as the package stands) is the BEEF; the service is asked {op: "validate", beef} and
+    /// answers {pass: {txid: bytes(32)}} | {reject: {status, code, reason}} (passed on exactly as
+    /// given) | a failure text. On a pass the kernel keeps the BEEF's bytes as one raw block (READY's
+    /// blocks, written with the entry) and the txid (READY.tx, door.tx): what a program answers is
+    /// never kept as a pass. Every wiring fault — a recheck, an event row, a second BEEF, the row's app
+    /// not holding the chain service, no service, a body not bytes, a failure, a malformed answer —
+    /// is 500 ERR_CHECK, nothing kept.
+    fn chainCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, row: dispatch.Row, pkg: *Pkg, recheck: bool) !?Refusal {
+        const no = struct {
+            fn f(al: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !Refusal {
+                return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(al, "check " ++ SERVICE_CHECK ++ ": " ++ fmt, args));
+            }
+        }.f;
+        if (recheck) return try no(a, "the chain service is asked once, at CHECK (it is no recheck)", .{});
+        if (row.kind != .request) return try no(a, "a request's body is the BEEF (no event row takes it)", .{});
+        if (pkg.tx != null) return try no(a, "one BEEF per commit", .{});
+        const app: ?[]const u8 = if (row.handler) |h| (if (dispatch.fnRef(h)) |f| f.app else null) else null;
+        if (app == null or !grants.holdsService(try grants.load(a, store), app.?, grants.CHAIN))
+            return try no(a, "the row's app ({s}) does not hold the chain service", .{app orelse "none"});
+        const ask = rt.peers.chain orelse return try no(a, "this host has no chain service", .{});
+        const payload: Value = pkg.record.get("payload") orelse .null;
+        const body = Value.bytesOf(payload.get("body")) orelse return try no(a, "the request's body is not bytes", .{});
+        var req = cbor.MapBuilder.init(a);
+        try req.put("op", cbor.string("validate"));
+        try req.put("beef", .{ .bytes = body });
+        const ans = ask(rt.peers.ctx, a, req.value()) catch |err| return try no(a, "the chain service: {s}", .{@errorName(err)});
+        const v = switch (ans) {
+            .failed => |t| return try no(a, "the chain service failed: {s}", .{t}),
+            .answer => |x| x,
+        };
+        const malformed = "the chain service answered neither {pass: {txid: bytes(32)}} nor {reject: {status, code, reason}}";
+        if (v != .map) return try no(a, "{s}", .{malformed});
+        if (v.get("reject")) |x| {
+            const st = Value.intOf(x.get("status")) orelse return try no(a, "{s}", .{malformed});
+            const code = Value.str(x.get("code")) orelse return try no(a, "{s}", .{malformed});
+            const reason = Value.str(x.get("reason")) orelse return try no(a, "{s}", .{malformed});
+            if (st < 400 or st > 599) return try no(a, "{s}", .{malformed});
+            return .{ .status = st, .code = code, .reason = reason };
+        }
+        const pass = v.get("pass") orelse return try no(a, "{s}", .{malformed});
+        const txid = Value.bytesOf(pass.get("txid")) orelse return try no(a, "{s}", .{malformed});
+        if (txid.len != 32) return try no(a, "{s}", .{malformed});
+        const c = try cidm.ofRaw(a, body);
+        if (!pkg.blocks.contains(c)) try pkg.blocks.put(a, c, try a.dupe(u8, body)) else pkg.blocks.getPtr(c).?.* = try a.dupe(u8, body);
+        pkg.tx = .{ .beef = c, .txid = try a.dupe(u8, txid) };
         return null;
     }
 
@@ -853,6 +920,21 @@ pub const Runtime = struct {
             } else if (!(try rt.store.has(c))) return .{ .invalid = try std.fmt.allocPrint(a, "commit: block {s} is named, not carried, and not in the store", .{fmtCid(a, c)}) };
             try blocks.append(cbor.cidv(c));
         };
+        // The chain slice: the transaction chain.beef validated (READY.tx) — on a request row whose
+        // checks name chain.beef, its BEEF one raw block READY carries — named on the one write below.
+        const asks_chain = for (row.checks) |c| {
+            if (std.mem.eql(u8, Value.str(c) orelse "", SERVICE_CHECK)) break true;
+        } else false;
+        var tx: ?Tx = null;
+        if (ready.get("tx")) |x| if (x != .null) {
+            if (!is_request or !asks_chain) return .{ .invalid = "commit: tx: only a request row whose checks name chain.beef names a transaction" };
+            const bc = Value.cidOf(x.get("beef")) orelse return .{ .invalid = "commit: tx: {beef: <cid>, txid: bytes(32)}" };
+            const txid = Value.bytesOf(x.get("txid")) orelse return .{ .invalid = "commit: tx: {beef: <cid>, txid: bytes(32)}" };
+            if (txid.len != 32 or cidm.codecOf(bc) != cidm.RAW) return .{ .invalid = "commit: tx: {beef: <a raw block's cid>, txid: bytes(32)}" };
+            if (!pending.contains(bc)) return .{ .invalid = "commit: tx: READY does not carry the BEEF's block" };
+            tx = .{ .beef = bc, .txid = txid };
+        };
+        if (asks_chain and tx == null) return .{ .invalid = "commit: the row's chain.beef passed, and READY names no tx" };
         var fuel: u64 = @intCast(std.math.clamp(Value.intOf(ready.get("fuel")) orelse 0, 0, std.math.maxInt(u64)));
         if (row.recheck) |rn| {
             var pkg = Pkg{ .record = handed orelse rec, .principal = principal, .ran = .init(a) };
@@ -884,6 +966,7 @@ pub const Runtime = struct {
         try d.put("row", row_v);
         try d.put("checks", ready.get("checks") orelse Value{ .array = &.{} });
         if (blocks.items.len > 0) try d.put("blocks", .{ .array = blocks.items });
+        if (tx) |t| try d.put("tx", try txValue(a, t));
         if (handed != null) try d.put("received", cbor.cidv(rc));
         // WP-K12: a signed request's replay key (index.zig uniqueOf prefers it).
         if (unique) |uk| try d.put("unique", cbor.cidv(uk));
@@ -905,12 +988,22 @@ pub const Runtime = struct {
                 return .{ .refused = refusal(409, r.reason.text(), r.message) };
             },
         };
+        // The chain slice: the one write names the transaction; it lands with the chain's or not at all.
+        if (tx) |t| rt.store.chainTx(t.beef) catch |err| {
+            rt.store.rollback();
+            rt.failed = err;
+            return .{ .failed = .{ .err = err } };
+        };
         // The step, to completion, before anything else is admitted; then the one write.
         rt.clearAnswered();
         rt.kick();
         // WP-K2: the write refused or failed (or the entry's processing did not complete): rolled
-        // back — nothing of this COMMIT is in the log; nothing it emitted went out.
-        if (rt.failed) |err| return .{ .failed = .{ .err = err } };
+        // back — nothing of this COMMIT is in the log; nothing it emitted went out. The chain slice
+        // (I-1 b): refused by the chain, the same — this kernel writes nothing more — answered 409.
+        if (rt.failed) |err| {
+            if (err == error.RefusedByChain) return .{ .refused = .{ .status = 409, .code = "ERR_CHAIN_REFUSED", .reason = "refused by the chain", .principal = principal } };
+            return .{ .failed = .{ .err = err } };
+        }
         const done = rt.answered orelse return .{ .committed = .{ .entry = entry, .state = "none" } };
         defer rt.clearAnswered();
         if (!std.mem.eql(u8, done.entry, entry)) return .{ .committed = .{ .entry = entry, .state = "none" } };

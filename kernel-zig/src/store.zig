@@ -141,6 +141,10 @@ pub const VTable = struct {
     /// The chain slice: the event index read of another source (`q.source`), in key order (name, then
     /// version); null: no such source. error.NoSources: this backend serves none (I-14).
     sourceEvents: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror!?[]SourceRow,
+    /// The chain slice: names, on the write, the transaction it commits to the chain — `beef` the CID
+    /// of the BEEF's bytes as one raw block put in the same write. The write's commit then lands with
+    /// the chain's or not at all (error.RefusedByChain: refused by the chain, nothing written).
+    chainTx: *const fn (ctx: *anyopaque, beef: []const u8) anyerror!void,
     /// 0.5.2: the subscriptions to `name` exactly (index.zig `on`), in the order they were made.
     subscribers: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![]Subscriber,
     /// 0.5.4: the threads resting on event name `name` (index.zig `awaits`), in the order they began resting.
@@ -257,6 +261,9 @@ pub const Store = struct {
     }
     pub fn sourceEvents(s: Store, a: std.mem.Allocator, q: EventsQuery) !?[]SourceRow {
         return s.vt.sourceEvents(s.ctx, a, q);
+    }
+    pub fn chainTx(s: Store, beef: []const u8) !void {
+        return s.vt.chainTx(s.ctx, beef);
     }
     pub fn subscribers(s: Store, a: std.mem.Allocator, name: []const u8) ![]Subscriber {
         return s.vt.subscribers(s.ctx, a, name);

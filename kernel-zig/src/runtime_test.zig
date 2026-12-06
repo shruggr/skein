@@ -41,6 +41,12 @@ const Mem = struct {
     /// The chain slice, test only: the other sources this store's host serves, by name (a handle,
     /// or `chain`): their backends, read through `source` (not owned).
     sources: std.StringHashMapUnmanaged(index.Backend) = .empty,
+    /// The chain slice, test only: the transactions named, each landed with its write's `log` move
+    /// (gpa-owned), the one the open write names, and whether the chain refuses the next named one
+    /// (refused at the move of `log`: the write refused, as the host's commit -3).
+    txs: std.ArrayListUnmanaged([]u8) = .empty,
+    tx_open: ?[]u8 = null,
+    chain_refuses: bool = false,
 
     fn init(gpa: std.mem.Allocator) Mem {
         return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa), .keys = test_keys.Keys.init(gpa), .ptrs = std.StringHashMap([]u8).init(gpa) };
@@ -66,6 +72,18 @@ const Mem = struct {
         for (m.moved.items) |x| m.gpa.free(x);
         m.moved.deinit(m.gpa);
         m.sources.deinit(m.gpa);
+        for (m.txs.items) |x| m.gpa.free(x);
+        m.txs.deinit(m.gpa);
+        if (m.tx_open) |x| m.gpa.free(x);
+    }
+    fn chainTx(ctx: *anyopaque, beef: []const u8) anyerror!void {
+        const m = self(ctx);
+        if (m.tx_open != null) return error.OneTxPerBatch;
+        m.tx_open = try m.gpa.dupe(u8, beef);
+    }
+    fn dropTx(m: *Mem) void {
+        if (m.tx_open) |x| m.gpa.free(x);
+        m.tx_open = null;
     }
     fn source(ctx: *anyopaque, _: std.mem.Allocator, name: []const u8) anyerror!?index.Backend {
         return self(ctx).sources.get(name);
@@ -105,6 +123,7 @@ const Mem = struct {
     }
     fn rollback(ctx: *anyopaque) void {
         self(ctx).keys.rollback();
+        self(ctx).dropTx();
     }
     fn keyGet(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
         self(ctx).rows += 1;
@@ -141,6 +160,15 @@ const Mem = struct {
                 m.refuse_at = null;
                 return m.refuse_with;
             };
+            if (m.tx_open) |t| {
+                if (m.chain_refuses) {
+                    m.chain_refuses = false;
+                    m.dropTx();
+                    return error.RefusedByChain;
+                }
+                try m.txs.append(m.gpa, t);
+                m.tx_open = null;
+            }
             try m.moved.append(m.gpa, try m.gpa.dupe(u8, cid));
         }
         if (m.ptrs.fetchRemove(name)) |old| {
@@ -149,7 +177,7 @@ const Mem = struct {
         }
         try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = source };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = source, .chainTx = chainTx };
     fn backend(m: *Mem) index.Backend {
         return .{ .ctx = m, .vt = &vt };
     }
@@ -1424,7 +1452,7 @@ const Kern = struct {
     }
 
     fn writerPeers(w: *World) scheduler.Peers {
-        return .{ .ctx = w, .wallet = World.wallet_, .on_answer = World.onAnswer, .say = World.say };
+        return .{ .ctx = w, .wallet = World.wallet_, .on_answer = World.onAnswer, .say = World.say, .chain = World.chain_ };
     }
     fn viewPeers(w: *World) scheduler.Peers {
         return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain = World.chain_ };
@@ -2724,4 +2752,203 @@ test "chain slice (K-2): a step and a recheck read only their own instance — e
     const o = try w.commit(c.ready);
     try testing.expect(o == .refused);
     try testing.expectEqualStrings("error events: source: a recheck reads only what its instance holds", o.refused.reason);
+}
+
+// ---------------------------------------------------------------- the chain slice: the commit that names a transaction (K-3)
+//
+// `chain.beef` asks the host's chain service {op: "validate", beef: <the request's body>}; on a pass
+// the kernel keeps the BEEF as one raw block and the txid (READY.tx, door.tx); COMMIT names the BEEF
+// on its one write (skein_store chain_tx), which lands with the chain's or not at all (409
+// ERR_CHAIN_REFUSED, I-1 b: this kernel writes nothing more).
+
+fn submitRows(a: std.mem.Allocator) ![]const Value {
+    var rs = std.array_list.Managed(Value).init(a);
+    try rs.appendSlice(try startRows(a));
+    try rs.appendSlice(&.{
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/fake") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.fakepass"}) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/twice") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "chain.beef" }) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/beefrecheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "recheck", S("chain.beef") }, .{ "handler", S("next.main.handle") } }),
+    });
+    return rs.items;
+}
+
+/// `next` asks the chain service (the genesis's `services: {next: ["chain"]}`) unless `granted` is false.
+fn submitWorld(granted: bool) !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var sv = cbor.MapBuilder.init(aa);
+    try sv.put("next", try strs(aa, &.{"chain"}));
+    return World.initFull(testing.allocator, try submitRows(aa), true, &.{}, if (granted) sv.value() else null);
+}
+
+fn expectCheckFault(c: scheduler.Runtime.CheckOut, text: []const u8) !void {
+    if (c != .refused) return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(i128, 500), c.refused.status);
+    try testing.expectEqualStrings("ERR_CHECK", c.refused.code.?);
+    testing.expect(std.mem.indexOf(u8, c.refused.reason, text) != null) catch |e| {
+        std.debug.print("reason: {s}\n", .{c.refused.reason});
+        return e;
+    };
+}
+
+test "chain slice (K-3): a submit — chain.beef asks the chain service to validate the body; READY.tx and the BEEF's raw block; COMMIT names it on the one write; door.tx and door.blocks; the handler ran; a commit without one names none" {
+    const w = try submitWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    const beef = "a BEEF's bytes (the service judges them)";
+    const c = try w.check(try plain(a, "/submit", beef));
+    try testing.expect(c == .ready);
+    // The service was asked exactly {op: "validate", beef}.
+    const q = try w.asked(0);
+    try testing.expectEqual(@as(usize, 2), q.map.len);
+    try testing.expectEqualStrings("validate", q.get("op").?.string);
+    try testing.expectEqualStrings(beef, Value.bytesOf(q.get("beef")).?);
+    const bc = try cidm.ofRaw(a, beef);
+    const tx = c.ready.get("tx").?;
+    try testing.expectEqualSlices(u8, bc, tx.get("beef").?.cid);
+    try testing.expectEqualSlices(u8, &([_]u8{1} ** 32), Value.bytesOf(tx.get("txid")).?);
+    const carried = for (c.ready.get("blocks").?.array) |b| {
+        if (std.mem.eql(u8, b.get("cid").?.cid, bc)) break Value.bytesOf(b.get("bytes")).?;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(beef, carried);
+    try testing.expect(!(try w.store().has(bc))); // CHECK writes nothing
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .committed);
+    try testing.expectEqual(@as(i128, 200), o.committed.answer.?.status);
+    const d = (try w.store().get(a, o.committed.entry)).?.get("door").?;
+    try testing.expectEqualSlices(u8, bc, d.get("tx").?.get("beef").?.cid);
+    try testing.expectEqualSlices(u8, &([_]u8{1} ** 32), Value.bytesOf(d.get("tx").?.get("txid")).?);
+    try testing.expect(hasCidIn(d.get("blocks").?.array, bc));
+    try testing.expectEqualStrings(beef, (try w.store().bytes(a, bc)).?);
+    // Named on the write that moved `log` to the entry, once.
+    try testing.expectEqual(@as(usize, 1), w.mem.txs.items.len);
+    try testing.expectEqualSlices(u8, bc, w.mem.txs.items[0]);
+    try testing.expectEqualSlices(u8, o.committed.entry, w.mem.ptr().?);
+    // A commit that validated nothing names nothing; a program's own claimed pass is never kept.
+    _ = try w.arrive(try plain(a, "/proven", "p"));
+    const f = try w.check(try plain(a, "/fake", "f"));
+    try testing.expect(f.ready.get("tx") == null);
+    _ = try w.commit(f.ready);
+    try testing.expectEqual(@as(usize, 1), w.mem.txs.items.len);
+    try testing.expectEqual(@as(usize, 1), w.chain_asked.items.len);
+    // COMMIT takes no tx a row does not ask for, and no READY of a chain.beef row without one.
+    const c2 = try w.check(try plain(a, "/submit", "another BEEF"));
+    try testing.expect((try w.commit(try withField(a, c2.ready, "tx", null))) == .invalid);
+    const p2 = try w.check(try plain(a, "/proven", "p2"));
+    try testing.expect((try w.commit(try withField(a, p2.ready, "tx", c2.ready.get("tx").?))) == .invalid);
+}
+
+fn hasCidIn(list: []const Value, c: []const u8) bool {
+    for (list) |x| if (Value.cidOf(x)) |y| if (std.mem.eql(u8, y, c)) return true;
+    return false;
+}
+
+/// `m` with `key` set to `v` (null: removed).
+fn withField(a: std.mem.Allocator, m: Value, key: []const u8, v: ?Value) !Value {
+    var b = cbor.MapBuilder.init(a);
+    for (m.map) |e| if (!std.mem.eql(u8, e.key, key)) try b.put(e.key, e.value);
+    if (v) |x| try b.put(key, x);
+    return b.value();
+}
+
+test "chain slice (K-3, I-1 b): refused by the chain — COMMIT answers 409 ERR_CHAIN_REFUSED; the log, the pointer and the keys as they were; nothing emitted; this kernel writes nothing more; a fresh writer commits the next request" {
+    const w = try submitWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    w.rt.peers.emit = World.emit_;
+    const tip = try a.dupe(u8, w.mem.ptr().?);
+    const keys = try keyDump(a, w.mem.backend());
+    const c = try w.check(try plain(a, "/submit", "a BEEF the chain refuses"));
+    w.mem.chain_refuses = true;
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .refused);
+    try testing.expectEqual(@as(i128, 409), o.refused.status);
+    try testing.expectEqualStrings("ERR_CHAIN_REFUSED", o.refused.code.?);
+    try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
+    try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
+    try testing.expectEqual(@as(usize, 0), w.mem.txs.items.len);
+    try testing.expectEqual(@as(usize, 0), w.emits);
+    try testing.expect(w.rt.failed != null);
+    // This kernel writes nothing more: the next COMMIT is the failure.
+    const p = try w.check(try plain(a, "/proven", "next"));
+    try testing.expect((try w.commit(p.ready)) == .failed);
+    // A fresh writer (the pool's next kernel): the next request commits; the refused one is not retried.
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    const o2 = try k.rt().commit(a, p.ready);
+    try testing.expect(o2 == .committed);
+    try testing.expectEqualSlices(u8, tip, Value.cidOf((try k.store().get(a, o2.committed.entry)).?.get("prev")).?);
+    const c3 = try k.rt().check(a, try w.arrival(try plain(a, "/submit", "a BEEF the chain takes"), 0));
+    const o3 = try k.rt().commit(a, c3.ready);
+    try testing.expect(o3 == .committed);
+    try testing.expectEqual(@as(usize, 1), w.mem.txs.items.len);
+}
+
+test "chain slice (K-3): the service's reject is the check's refusal exactly; every wiring fault is 500 ERR_CHECK with nothing kept or written — no grant, no service, a failure, malformed answers, two BEEFs, a recheck" {
+    const w = try submitWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    const tip = try a.dupe(u8, w.mem.ptr().?);
+    // The reject, as given.
+    var rj = cbor.MapBuilder.init(a);
+    try rj.put("status", cbor.int(400));
+    try rj.put("code", S("ERR_BEEF"));
+    try rj.put("reason", S("a source is missing"));
+    w.chain_reply = try row(a, &.{.{ "reject", rj.value() }});
+    const r = try w.check(try plain(a, "/submit", "x"));
+    try testing.expectEqual(@as(i128, 400), r.refused.status);
+    try testing.expectEqualStrings("ERR_BEEF", r.refused.code.?);
+    try testing.expectEqualStrings("a source is missing", r.refused.reason);
+    // Malformed answers.
+    for ([_]Value{
+        S("pass"),
+        try row(a, &.{.{ "other", cbor.int(1) }}),
+        try row(a, &.{.{ "pass", try row(a, &.{.{ "txid", .{ .bytes = "short" } }}) }}),
+        try row(a, &.{.{ "pass", try row(a, &.{.{ "envelope", cbor.int(1) }}) }}),
+        try row(a, &.{.{ "reject", try row(a, &.{ .{ "status", cbor.int(200) }, .{ "code", S("X") }, .{ "reason", S("r") } }) }}),
+        try row(a, &.{.{ "reject", try row(a, &.{.{ "status", cbor.int(400) }}) }}),
+    }) |bad| {
+        w.chain_reply = bad;
+        try expectCheckFault(try w.check(try plain(a, "/submit", "x")), "the chain service answered neither");
+    }
+    w.chain_reply = null;
+    // A failure; no service.
+    w.chain_fail = "the chain service is down";
+    try expectCheckFault(try w.check(try plain(a, "/submit", "x")), "the chain service failed: the chain service is down");
+    w.chain_fail = null;
+    const keep = w.rt.peers.chain;
+    w.rt.peers.chain = null;
+    try expectCheckFault(try w.check(try plain(a, "/submit", "x")), "this host has no chain service");
+    w.rt.peers.chain = keep;
+    // Two BEEFs in one arrival; chain.beef as a recheck.
+    try expectCheckFault(try w.check(try plain(a, "/twice", "x")), "one BEEF per commit");
+    const rc = try w.check(try plain(a, "/beefrecheck", "x"));
+    const ro = try w.commit(rc.ready);
+    try testing.expect(ro == .refused);
+    try testing.expectEqual(@as(i128, 500), ro.refused.status);
+    try testing.expect(std.mem.indexOf(u8, ro.refused.reason, "no recheck") != null);
+    try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
+    try testing.expectEqual(@as(usize, 0), w.mem.txs.items.len);
+    // No grant: the row's app does not hold the chain service; the service is not asked.
+    const u = try submitWorld(false);
+    defer u.deinit();
+    try expectCheckFault(try u.check(try plain(u.a(), "/submit", "x")), "the row's app (next) does not hold the chain service");
+    try testing.expectEqual(@as(usize, 0), u.chain_asked.items.len);
+}
+
+test "chain slice (K-3): a replay of a log with submit entries, and a rebuild in place, reproduce the same keys — the chain not asked, no transaction named" {
+    const w = try submitWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    _ = try w.arrive(try plain(a, "/submit", "beef one"));
+    _ = try w.arrive(try plain(a, "/proven", "between"));
+    _ = try w.arrive(try plain(a, "/submit", "beef two"));
+    const asked = w.chain_asked.items.len;
+    try testing.expectEqual(@as(usize, 2), w.mem.txs.items.len);
+    try w.expectReplayAndRebuildSame();
+    try testing.expectEqual(asked, w.chain_asked.items.len);
+    try testing.expectEqual(@as(usize, 2), w.mem.txs.items.len);
 }
