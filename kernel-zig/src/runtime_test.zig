@@ -3137,3 +3137,88 @@ test "chain slice (K-4): a replay of a log with submit and ping entries, and a r
     try testing.expectEqual(reads, r.chain.rows);
     try testing.expectEqualSlices(u8, try be8(a, 2), (try w.store().taken(a, "chain", "chain/tx/01")).?.version);
 }
+
+// ---------------------------------------------------------------- the chain slice's fixture app (test/call/txstatus)
+
+/// The host's chain service, stood in: every BEEF passes with the txid 32 × 0xab.
+const TxChain = struct {
+    asked: usize = 0,
+    fn chain(ctx: *anyopaque, al: std.mem.Allocator, req: Value) anyerror!scheduler.PeerAnswer {
+        const c: *TxChain = @ptrCast(@alignCast(ctx));
+        c.asked += 1;
+        if (!std.mem.eql(u8, Value.str(req.get("op")) orelse "", "validate")) return .{ .failed = "not validate" };
+        var t = cbor.MapBuilder.init(al);
+        try t.put("txid", .{ .bytes = try al.dupe(u8, &([_]u8{0xab} ** 32)) });
+        var m = cbor.MapBuilder.init(al);
+        try m.put("pass", t.value());
+        return .{ .answer = m.value() };
+    }
+};
+
+test "the fixture app txstatus: booted from its folder; a submit names its transaction and states the subscription; the ping records the chain's status; the read row answers it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var k = try Kern.fresh();
+    var src = bt.Mem.init(a);
+    var d = Mem.init(testing.allocator);
+    defer d.deinit();
+    var chain = Mem.init(testing.allocator);
+    defer chain.deinit();
+    try d.sources.put(testing.allocator, "chain", chain.backend());
+    const app = br.AppFiles{ .entry = "../txstatus", .files = try bt.walkDir(a, &src, "test/call/txstatus", false) };
+    var img = try bt.image(a, &src, "{\"install\": [\"../txstatus\"]}");
+    _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{app}, null)));
+    var svc = TxChain{};
+    try testing.expect((try k.openWriter(d.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
+    defer k.close();
+    const rt = k.rt();
+    try testing.expect(grants.holdsService(try grants.load(a, k.store()), "txstatus", grants.CHAIN));
+    const txid = "ab" ** 32;
+    const at = struct {
+        fn of(al: std.mem.Allocator, key: []const u8, v: Value, n: i64) !Value {
+            var m = cbor.MapBuilder.init(al);
+            try m.put(key, v);
+            try m.put("time", try stamp(al, n));
+            return m.value();
+        }
+    }.of;
+    // The submit: admits, then chain.beef; the handler answers the txid.
+    try testing.expectEqual(@as(i128, 400), (try rt.check(a, try at(a, "request", try plain(a, "/txstatus/submit", ""), 1))).refused.status);
+    const c = try rt.check(a, try at(a, "request", try plain(a, "/txstatus/submit", "the BEEF"), 2));
+    const o = try rt.commit(a, c.ready);
+    try testing.expect(o == .committed);
+    try testing.expectEqual(@as(i128, 200), o.committed.answer.?.status);
+    try testing.expectEqualStrings(txid, (try bodyOf(a, o.committed.answer)).get("txid").?.string);
+    try testing.expectEqual(@as(usize, 1), d.txs.items.len);
+    // Read before any status: submitted, no status.
+    const r0 = try rt.check(a, try at(a, "request", try plain(a, "/txstatus/tx/" ++ txid, ""), 3));
+    const b0 = try cbor.decode(a, r0.read.answer.body);
+    try testing.expect(b0.get("submitted").?.bool);
+    try testing.expect(b0.get("status").? == .null);
+    // The chain's fact for the transaction, version 1 (as the host writes it); the ping.
+    var rec = cbor.MapBuilder.init(a);
+    try rec.put("kind", S("event"));
+    try rec.put("event", S("chain/tx/" ++ txid));
+    try rec.put("app", S("chain"));
+    try rec.put("status", S("mined"));
+    try rec.put("height", cbor.int(800000));
+    _ = try chain.putFact(a, "chain/tx/" ++ txid, try be8(a, 1), rec.value());
+    var ping = cbor.MapBuilder.init(a);
+    try ping.put("source", S("chain"));
+    try ping.put("fact", S("chain/tx/" ++ txid));
+    var pa = cbor.MapBuilder.init(a);
+    try pa.put("name", S("txstatus/status"));
+    try pa.put("event", ping.value());
+    try pa.put("time", try stamp(a, 4));
+    const pc = try rt.check(a, pa.value());
+    try testing.expect(pc == .ready);
+    try testing.expect((try rt.commit(a, pc.ready)) == .committed);
+    // The read row answers what the ping recorded.
+    const r1 = try rt.check(a, try at(a, "request", try plain(a, "/txstatus/tx/" ++ txid, ""), 5));
+    const b1 = try cbor.decode(a, r1.read.answer.body);
+    try testing.expectEqualStrings("mined", b1.get("status").?.string);
+    try testing.expectEqual(@as(i128, 800000), b1.get("height").?.int);
+    try testing.expectEqual(@as(i128, 404), (try rt.check(a, try at(a, "request", try plain(a, "/txstatus/tx/00", ""), 6))).read.answer.status);
+    try testing.expectEqual(@as(usize, 1), svc.asked);
+}

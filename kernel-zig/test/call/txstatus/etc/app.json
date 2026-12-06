@@ -1,0 +1,33 @@
+{
+  "kind": "app",
+  "name": "txstatus",
+  "version": "0.1.0",
+  "programs": {
+    "txstatus": "bin/txstatus.wasm"
+  },
+  "services": ["chain"],
+  "requires": [],
+  "roles": {},
+  "routes": [
+    {
+      "kind": "request",
+      "path": "/txstatus/submit",
+      "role": "anyone",
+      "checks": ["txstatus.admits", "chain.beef"],
+      "handler": "txstatus.submitted"
+    },
+    {
+      "kind": "event",
+      "name": "txstatus/status",
+      "handler": "txstatus.status"
+    },
+    {
+      "kind": "read",
+      "path": "/txstatus/tx/",
+      "prefix": true,
+      "role": "anyone",
+      "handler": "txstatus.read"
+    }
+  ],
+  "description": "The chain slice's fixture app (kernel-zig/test/call/txstatus): a submit whose body is a BEEF, validated by the host's chain service (chain.beef); its handler records the transaction as the fact txstatus/tx/<txid> and states the subscription txstatus/subscription/chain/chain/tx/<txid> {route: txstatus/status}; the ping route txstatus/status records the status the chain's fact gave as txstatus/status/<txid>; the read row /txstatus/tx/<txid> answers what it recorded."
+}
