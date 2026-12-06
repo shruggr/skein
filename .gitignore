@@ -4,10 +4,8 @@ node_modules/
 *.db-*
 .build/
 .claude/worktrees/
-web/kernel/dist/
 programs/*/.zig-cache/
 programs/*/zig-out/
 programs/test/*/.zig-cache/
 programs/test/*/zig-out/
 zig-pkg/
-dist/
