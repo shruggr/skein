@@ -8,11 +8,11 @@
 //!   store       a check: puts {kind: "checked", n: 1}, hands the package on rewritten (payload.body
 //!               replaced by that record's CID) with the block named: {pass: {request, blocks: [cid]}}
 //!   principal   a check: passes a principal on (the 33-byte key in the payload body)
-//!   unspent     a recheck: refuses ("already spent") when the head next/spent is set, else passes
+//!   unspent     a check: refuses ("already spent") when the head next/spent is set, else passes
 //!   read        a read row's handler: {status: 200, body: dag-cbor {read: path}}
 //!   fakepass    a check claiming a chain pass of its own: {pass: {txid: <32 bytes>}} (never kept)
 //!   srcevents   the `events` import with the arg's `frame`, else the row's `frame` setting (default
-//!               {name: "next/ping", latest: true}; a `source` in it reads that source's facts): as a check or a recheck, a
+//!               {name: "next/ping", latest: true}; a `source` in it reads that source's facts): as a check, a
 //!               refusal saying what it saw — {reject: {status: 418, code: "ERR_SEEN", reason: "rows
 //!               <n> <last row's name | ->" | "error <the import's error>"}}; as a read or a plain
 //!               call, {status: 200, body: dag-cbor {rows} | {error}}

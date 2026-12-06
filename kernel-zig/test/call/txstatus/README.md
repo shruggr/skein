@@ -23,13 +23,13 @@ etc/app.json>, heads: {"txstatus/app": <app>}, services: {"txstatus": ["chain"]}
 
 The host must serve, for this instance: `skein_peer.request("chain", {op: "validate", beef})` →
 `{pass: {txid}}`; `skein_store.source("chain")` (the chain's facts, `v ‖ name ‖ 0 ‖ version`);
-`skein_store.chain_tx` and `commit` −3; and the follower that pings `txstatus/status` when the fact a
+`skein_store.chain_tx` and `commit` −3 (COMMIT's `again`); and the follower that pings `txstatus/status` when the fact a
 subscription names gets a new version.
 
 ## The rows and what each answers
 
 | row | what it does | answers |
 |---|---|---|
-| request `POST /txstatus/submit`, role anyone, checks `txstatus.admits`, `chain.beef`; handler `txstatus.submitted` | the body is the BEEF. `admits` refuses an empty body; `chain.beef` asks the chain service to validate it (the kernel keeps the BEEF block and `door.tx = {beef, txid}`; COMMIT names it to the chain). The handler emits the fact `txstatus/tx/<txid hex>` `{beef: <CID>}` and the subscription `txstatus/subscription/chain/chain/tx/<txid hex>` `{route: "txstatus/status"}` | `200` dag-cbor `{txid: <hex>}`; `400 ERR_EMPTY` (empty body); the chain service's reject as given; `409 ERR_CHAIN_REFUSED` when the chain refuses the commit |
+| request `POST /txstatus/submit`, role anyone, checks `txstatus.admits`, `chain.beef`; handler `txstatus.submitted` | the body is the BEEF. `admits` refuses an empty body; `chain.beef` asks the chain service to validate it (the kernel keeps the BEEF block and `door.tx = {beef, txid}`; COMMIT names it to the chain). The handler emits the fact `txstatus/tx/<txid hex>` `{beef: <CID>}` and the subscription `txstatus/subscription/chain/chain/tx/<txid hex>` `{route: "txstatus/status"}` | `200` dag-cbor `{txid: <hex>}`; `400 ERR_EMPTY` (empty body); the chain service's reject as given; COMMIT answers `{again: {kind: "store"}}` when the chain refuses the commit (−3): the host checks the arrival again |
 | event `txstatus/status`, handler `txstatus.status` (a ping route) | the host pings `{name: "txstatus/status", event: {source: "chain", fact: "chain/tx/<txid hex>"}}`; the kernel checks the subscription, reads the fact's newest version from the chain and hands the package `{source, name, version, cid, record}`; the handler emits `txstatus/status/<txid hex>` `{status, height, version, fact}` from the chain's record | no answer (an event); refused `403 ERR_NOT_SUBSCRIBED`, `404 ERR_NO_FACT`, `409 ERR_NOT_NEWER` by the kernel's own check |
 | read `GET /txstatus/tx/<txid hex>`, role anyone, handler `txstatus.read` | reads this instance's own latest `txstatus/tx/<txid>` and `txstatus/status/<txid>` | `200` dag-cbor `{txid, submitted: bool, status: text \| null, height: int \| null}`; `404` `{txid, error}` when it holds neither |

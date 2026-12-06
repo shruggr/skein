@@ -345,7 +345,7 @@ fn run(c: *Ctx, in: Input) Err!Plan {
         return c.no("bin/: gone (skein next): an image's programs come in its apps (etc/apps.json)", .{});
     for ([_][]const u8{ "etc/dispatch.json", "etc/subscriptions.json", "etc/reads.json" }) |g| { // R9 (TS boot.ts:51, :168)
         const at = find(image, g);
-        if (at.file != null or at.dir) return c.no("{s}: the old form is gone (skein next) — name the rows in etc/routes.json ({{kind, path | name, role, checks?, recheck?, handler}})", .{g});
+        if (at.file != null or at.dir) return c.no("{s}: the old form is gone (skein next) — name the rows in etc/routes.json ({{kind, path | name, role, checks?, handler}})", .{g});
     }
     const routes_v = (try jsonAt(c, image, "etc/routes.json", "")) orelse return c.no("etc/routes.json: missing (a system tree names its rows)", .{}); // R10
     var image_rows = switch (try bm.checkRows(a, routes_v, "etc/routes.json")) { // R12

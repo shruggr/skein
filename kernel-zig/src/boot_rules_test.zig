@@ -472,7 +472,8 @@ test "boot: install across apps — another app's function, twice installed, a k
         .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"y.p.ok\"], \"handler\": \"x.a\"}", "" },
         .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"y.ok\"], \"handler\": \"x.a\"}", "y.ok: app y has several programs" },
         .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"y.constructor.ok\"], \"handler\": \"x.a\"}", "app y has no program constructor" },
-        .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"recheck\": \"z.ok\", \"handler\": \"x.a\"}", "z.ok: no app z is installed" },
+        .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"z.ok\"], \"handler\": \"x.a\"}", "z.ok: no app z is installed" },
+        .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"x.ok\"], \"recheck\": \"x.ok\", \"handler\": \"x.a\"}", "recheck: a row has none" },
         .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"chain.beef\"], \"handler\": \"x.a\"}", "chain.beef: the row's app does not ask the chain service" },
     };
     for (cases) |cs| {

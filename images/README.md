@@ -15,7 +15,7 @@ complete image. One without it is merged over `default/` first (#152), so an app
 
 ```
 etc/routes.json    the starting rows, as the kernel takes them: {kind, path | name, role, checks?,
-                   recheck?, handler, …settings}
+                   handler, …settings}
 etc/config.json    optional: {defaults?, grants?: {<role>: [<identity key, hex>]}}
 etc/apps.json      optional: the apps installed at birth, and root's own rows
 ```

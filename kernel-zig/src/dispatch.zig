@@ -13,7 +13,6 @@
 //                                    or "<app>.<role>". An event row names none (an event has no
 //                                    principal)
 //        checks?: ["<app>.<fn>" …],  request and event rows: run in order before anything is written
-//        recheck?: "<app>.<fn>",     request and event rows: run at COMMIT, at the tip
 //        handler: "<app>.<fn>" | "kernel.<op>",
 //                                    the function the entry's step runs (an app's: "<app>.<role>.<fn>"
 //                                    or "<app>.<fn>" for an app with one program, as `on` names one),
@@ -53,7 +52,6 @@ pub const Row = struct {
     role: ?[]const u8,
     /// The checks, in order, as stored (each a text value; an empty list when it names none).
     checks: []const Value,
-    recheck: ?[]const u8,
     /// The handler as written: "<app>.<fn>" or "kernel.<op>" (every row names one).
     handler: ?[]const u8,
     /// The kernel operation, when the handler is `kernel.<op>`.
@@ -125,12 +123,14 @@ pub fn isBox(s: []const u8) bool {
 
 /// Why `v` is not a row (JSON.stringify quoting), or null if it is one.
 pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
-    if (v != .map) return try a.dupe(u8, "a row is a map {kind, path | name, role, checks?, recheck?, handler, …}");
+    if (v != .map) return try a.dupe(u8, "a row is a map {kind, path | name, role, checks?, handler, …}");
     const ks = Value.str(v.get("kind")) orelse return try a.dupe(u8, "kind: want request, event or read");
     const kind = std.meta.stringToEnum(Kind, ks) orelse return try std.fmt.allocPrint(a, "kind {s}: want request, event or read", .{try json.quoted(a, ks)});
     for ([_][]const u8{ "transport", "address", "filters", "filter", "program", "fn", "sender", "app" }) |k| if (v.get(k) != null) return try std.fmt.allocPrint(a, "{s}: a row has none (skein next: rows by kind, a handler \"<app>.<fn>\", checks)", .{k});
     // The chain slice: no row hands its arrival on, and no row takes a service's arrivals.
     for ([_][]const u8{ "callback", "answer", "service" }) |k| if (v.get(k) != null) return try std.fmt.allocPrint(a, "{s}: a row has none (a submit is a row with a handler; every event row is a ping route)", .{k});
+    // K-5 (design 2b): no recheck — a commit is one conditional write; what a recheck tested is a check.
+    if (v.get("recheck") != null) return try a.dupe(u8, "recheck: a row has none (no recheck: the commit's conditions cover what the checks read; name the function among the checks)");
     if (kind == .event) {
         const name = Value.str(v.get("name")) orelse return try a.dupe(u8, "name: an event row names the event it takes");
         if (!isBox(name)) return try std.fmt.allocPrint(a, "name {s}: empty, or has a space or NUL", .{try json.quoted(a, name)});
@@ -153,17 +153,13 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
         }
         n_checks = cs.array.len;
     };
-    if (v.get("recheck")) |r| if (r != .null) {
-        const name = Value.str(r) orelse return try a.dupe(u8, "recheck: \"<app>.<fn>\"");
-        if (fnRef(name) == null) return try std.fmt.allocPrint(a, "recheck: {s} is not \"<app>.<fn>\"", .{try json.quoted(a, name)});
-    };
-    if (kind == .read and (n_checks > 0 or (v.get("recheck") != null and v.get("recheck").? != .null))) return try a.dupe(u8, "checks, recheck: a read row has none (a read writes nothing: its handler answers)");
+    if (kind == .read and n_checks > 0) return try a.dupe(u8, "checks: a read row has none (a read writes nothing: its handler answers)");
     const h = Value.str(v.get("handler")) orelse return try a.dupe(u8, "handler: \"<app>.<fn>\" or \"kernel.<op>\"");
     if (std.mem.startsWith(u8, h, "kernel.")) {
         const op = h["kernel.".len..];
         if (!isKernelOp(op)) return try std.fmt.allocPrint(a, "handler {s}: a kernel operation is objects, head, route, grant or claim", .{try json.quoted(a, h)});
         if (kind != .request) return try a.dupe(u8, "handler: a kernel operation is a request row's");
-        if (n_checks > 0 or (v.get("recheck") != null and v.get("recheck").? != .null)) return try a.dupe(u8, "checks, recheck: a kernel row has none (its operation checks the request itself)");
+        if (n_checks > 0) return try a.dupe(u8, "checks: a kernel row has none (its operation checks the request itself)");
         const role = Value.str(v.get("role")).?;
         if (std.mem.eql(u8, op, "claim")) {
             if (!std.mem.eql(u8, role, grants.USER)) return try a.dupe(u8, "role: the claim's row names user (any proven sender)");
@@ -195,14 +191,12 @@ pub fn rowOf(v: Value) ?Row {
         }
     }
     const p = v.get("prefix");
-    const rc = v.get("recheck");
     return .{
         .kind = kind,
         .key = key,
         .prefix = kind != .event and p != null and p.? == .bool and p.?.bool,
         .role = if (kind == .event) null else Value.str(v.get("role")),
         .checks = checksOf(v),
-        .recheck = if (rc) |x| Value.str(x) else null,
         .handler = h,
         .op = op,
         .app = app,
@@ -338,7 +332,7 @@ test "rows: kinds, roles on every request and read row, anyone needs a check, ke
     }.f;
     // A signed request row; a content-proven one names its check; anyone with no check is refused.
     try std.testing.expect(try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/amm/admin") }, .{ "role", S("amm.admin") }, .{ "handler", S("amm.token.admin") } })));
-    try std.testing.expect(try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/overlay/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "overlay.admits" }) }, .{ "recheck", S("chain.unspent") }, .{ "handler", S("overlay.submit") } })));
+    try std.testing.expect(try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/overlay/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "overlay.admits" }) }, .{ "handler", S("overlay.submit") } })));
     try std.testing.expect(!try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/open") }, .{ "role", S("anyone") }, .{ "handler", S("x.y") } })));
     // A row without a role is refused: nothing is open by omission.
     try std.testing.expect(!try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x") }, .{ "handler", S("x.y") } })));
@@ -420,7 +414,7 @@ test "rows (the chain slice): every row names a handler; callback, answer and se
     try std.testing.expectEqualStrings("handler: \"<app>.<fn>\" or \"kernel.<op>\"", (try problem(a, nohandler)).?);
     try std.testing.expect(rowOf(nohandler) == null);
     // callback, answer, service: refused on every kind of row, with or without a handler.
-    for ([_][]const u8{ "callback", "answer", "service" }) |k| for ([_]Value{
+    for ([_][]const u8{ "callback", "answer", "service", "recheck" }) |k| for ([_]Value{
         try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("anyone") }, .{ "checks", checks }, .{ k, S("x/heard") } }),
         try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("user") }, .{ k, S("x/heard") }, .{ "handler", S("x.h") } }),
         try testRow(a, &.{ .{ "kind", S("event") }, .{ "name", S("x/e") }, .{ k, S("chain") }, .{ "handler", S("x.h") } }),
@@ -428,6 +422,6 @@ test "rows (the chain slice): every row names a handler; callback, answer and se
     }) |v| {
         const why = (try problem(a, v)).?;
         try std.testing.expect(std.mem.startsWith(u8, why, k));
-        try std.testing.expect(std.mem.endsWith(u8, why, "a row has none (a submit is a row with a handler; every event row is a ping route)"));
+        try std.testing.expect(std.mem.indexOf(u8, why, "a row has none") != null);
     };
 }

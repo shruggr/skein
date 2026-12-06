@@ -46,7 +46,9 @@ const Mem = struct {
     /// (refused at the move of `log`: the write refused, as the host's commit -3).
     txs: std.ArrayListUnmanaged([]u8) = .empty,
     tx_open: ?[]u8 = null,
-    chain_refuses: bool = false,
+    /// K-5: the next move of `log` is refused as a lost condition (the store's -3): nothing of the
+    /// write is written (a named transaction dropped).
+    condition_lost: bool = false,
 
     fn init(gpa: std.mem.Allocator) Mem {
         return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa), .keys = test_keys.Keys.init(gpa), .ptrs = std.StringHashMap([]u8).init(gpa) };
@@ -160,12 +162,12 @@ const Mem = struct {
                 m.refuse_at = null;
                 return m.refuse_with;
             };
+            if (m.condition_lost) {
+                m.condition_lost = false;
+                m.dropTx();
+                return error.ConditionLost;
+            }
             if (m.tx_open) |t| {
-                if (m.chain_refuses) {
-                    m.chain_refuses = false;
-                    m.dropTx();
-                    return error.RefusedByChain;
-                }
                 try m.txs.append(m.gpa, t);
                 m.tx_open = null;
             }
@@ -763,7 +765,7 @@ fn startRows(a: std.mem.Allocator) ![]const Value {
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/proven") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/refused") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "next.main.pass", "next.main.reject" }) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/stored") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.store"}) }, .{ "handler", S("next.main.handle") } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/spend") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "recheck", S("next.main.unspent") }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/spend") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.unspent"}) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/vouched") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.principal"}) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/read/") }, .{ "prefix", T }, .{ "role", S("anyone") }, .{ "handler", S("next.main.read") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/launch") }, .{ "role", S("user") }, .{ "handler", S("next.main.launch") } }),
@@ -937,28 +939,64 @@ test "skein next: the role gate on the row — anyone, user, root and <app>.<rol
 
 // ---------------------------------------------------------------- CHECK then COMMIT
 
-test "skein next: CHECK then COMMIT with a recheck that refuses — the second spend of two checked together writes nothing" {
-    const w = try world(true);
-    defer w.deinit();
-    const a = w.a();
-    const c1 = try w.check(try plain(a, "/spend", "one"));
-    const c2 = try w.check(try plain(a, "/spend", "two"));
-    try testing.expect(c1 == .ready and c2 == .ready);
-    const o1 = try w.commit(c1.ready);
-    try testing.expect(o1 == .committed);
-    try testing.expect((try w.head("next/spent")) != null);
-    const tip = try w.tip();
-    const o2 = try w.commit(c2.ready);
-    try testing.expect(o2 == .refused);
-    try testing.expectEqualStrings("already spent", o2.refused.reason);
-    try testing.expectEqualSlices(u8, tip, try w.tip());
+/// K-5: the instance's head as `w`'s store holds it (READY.head's form).
+fn headNow(w: *World) !Value {
+    var m = cbor.MapBuilder.init(w.a());
+    try m.put("entry", cbor.optCid(try w.store().logTip(w.a())) orelse .null);
+    try m.put("steps", cbor.int(try w.store().lastStep()));
+    return m.value();
 }
 
-test "skein next (KF2): COMMIT refuses a READY whose row changed or went since CHECK, nothing written" {
+/// K-5: COMMIT answered `again` of `kind`.
+fn expectAgain(o: scheduler.Runtime.CommitOut, kind: scheduler.Runtime.Again) !void {
+    if (o != .again) {
+        std.debug.print("not again: {s}\n", .{@tagName(o)});
+        if (o == .refused) std.debug.print("refused: {s}\n", .{o.refused.reason});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(kind, o.again);
+}
+
+test "K-5 (no recheck): READY names the head the check read; two spends checked together — the first commits, the second's COMMIT answers again (the head moved), nothing written, the kernel goes on; checked again it is refused by the check's own answer; a fresh CHECK then commits on the same kernel" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    const c = try w.check(try signedBy(a, kk().stranger, "/user", "", "kf2a"));
+    const a1 = try w.arrival(try plain(a, "/spend", "one"), 0);
+    const a2 = try w.arrival(try plain(a, "/spend", "two"), 0);
+    const c1 = try w.rt.check(a, a1);
+    const c2 = try w.rt.check(a, a2);
+    try testing.expect(c1 == .ready and c2 == .ready);
+    try testing.expectEqualSlices(u8, try cbor.encode(a, try headNow(w)), try cbor.encode(a, c1.ready.get("head").?));
+    try testing.expect(c1.ready.get("snapshot") == null);
+    try testing.expect((try w.commit(c1.ready)) == .committed);
+    try testing.expect((try w.head("next/spent")) != null);
+    const tip = try w.tip();
+    const keys = try keyDump(a, w.mem.backend());
+    try expectAgain(try w.commit(c2.ready), .head);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
+    try testing.expect(w.rt.failed == null);
+    const r2 = try w.rt.check(a, a2);
+    try testing.expect(r2 == .refused);
+    try testing.expectEqualStrings("already spent", r2.refused.reason);
+    // Any commit between a check and its COMMIT moves the head: again; the CHECK again, then it commits.
+    const p = try w.arrival(try plain(a, "/proven", "p"), 0);
+    const cp = try w.rt.check(a, p);
+    _ = try w.arrive(try plain(a, "/proven", "between"));
+    try expectAgain(try w.commit(cp.ready), .head);
+    const cp2 = try w.rt.check(a, p);
+    try testing.expect((try w.commit(cp2.ready)) == .committed);
+    // A READY without its head is malformed.
+    const cq = try w.check(try plain(a, "/proven", "q"));
+    try testing.expect((try w.commit(try withField(a, cq.ready, "head", null))) == .invalid);
+}
+
+test "K-5 (was KF2): a row removed or changed since CHECK moved the head — COMMIT answers again, nothing written; checked again: no row, or the new row's answer" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const arr = try w.arrival(try signedBy(a, kk().stranger, "/user", "", "kf2a"), 0);
+    const c = try w.rt.check(a, arr);
     try testing.expect(c == .ready);
     // Root removes the row between the check and the commit.
     var body = cbor.MapBuilder.init(a);
@@ -966,18 +1004,37 @@ test "skein next (KF2): COMMIT refuses a READY whose row changed or went since C
     try body.put("row", c.ready.get("row").?);
     _ = try w.arrive(try signedBy(a, kk().root, "/kernel/route", try cbor.encode(a, body.value()), "kf2b"));
     const tip = try w.tip();
-    const o = try w.commit(c.ready);
-    try testing.expect(o == .refused);
-    try testing.expectEqualStrings("ERR_ROUTE_CHANGED", o.refused.code.?);
+    try expectAgain(try w.commit(c.ready), .head);
     try testing.expectEqualSlices(u8, tip, try w.tip());
-    // Changed in place (same key, another row record): refused too.
-    const c2 = try w.check(try signedBy(a, kk().admin, "/admin", "", "kf2c"));
+    try testing.expectEqual(@as(i128, 404), (try w.rt.check(a, arr)).refused.status);
+    // Changed in place (same key, another row record): again; checked again, the new row's gate refuses.
+    const arr2 = try w.arrival(try signedBy(a, kk().admin, "/admin", "", "kf2c"), 0);
+    const c2 = try w.rt.check(a, arr2);
+    try testing.expect(c2 == .ready);
     var b2 = cbor.MapBuilder.init(a);
     try b2.put("op", S("add"));
     try b2.put("row", try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/admin") }, .{ "role", S("root") }, .{ "handler", S("next.main.handle") } }));
     _ = try w.arrive(try signedBy(a, kk().root, "/kernel/route", try cbor.encode(a, b2.value()), "kf2d"));
-    const o2 = try w.commit(c2.ready);
-    try testing.expect(o2 == .refused and std.mem.eql(u8, o2.refused.code.?, "ERR_ROUTE_CHANGED"));
+    try expectAgain(try w.commit(c2.ready), .head);
+    try testing.expectEqual(@as(i128, 403), (try w.rt.check(a, arr2)).refused.status);
+}
+
+test "K-5 (was the gate again at COMMIT): the grants changed since CHECK moved the head — again; checked again, the sender no longer holds the role" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const arr = try w.arrival(try signedBy(a, kk().admin, "/admin", "", "g1"), 0);
+    const c = try w.rt.check(a, arr);
+    try testing.expect(c == .ready);
+    var gr = cbor.MapBuilder.init(a);
+    try gr.put("op", S("remove"));
+    try gr.put("role", S("next.admin"));
+    try gr.put("principal", .{ .bytes = &kk().admin.public });
+    _ = try w.arrive(try signedBy(a, kk().root, "/kernel/grant", try cbor.encode(a, gr.value()), "g2"));
+    const tip = try w.tip();
+    try expectAgain(try w.commit(c.ready), .head);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqual(@as(i128, 403), (try w.rt.check(a, arr)).refused.status);
 }
 
 test "skein next (KF3): blocks a check names are carried in READY and written only at COMMIT; the entry names the package as handed back, the record as received is not stored" {
@@ -1060,7 +1117,7 @@ test "skein next: an event checked and committed; its row's handler runs (the ch
 
 // ---------------------------------------------------------------- replay
 
-test "skein next: an identical signed request is refused (the unique map), at CHECK and at COMMIT" {
+test "skein next: an identical signed request is refused (the unique map) at CHECK; one checked before the first committed is sent back at COMMIT (K-5: the head moved) and refused when checked again" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
@@ -1071,8 +1128,7 @@ test "skein next: an identical signed request is refused (the unique map), at CH
     const again = try w.check(rec);
     try testing.expect(again == .refused);
     try testing.expectEqual(@as(i128, 409), again.refused.status);
-    const late = try w.commit(early.ready);
-    try testing.expect(late == .refused);
+    try expectAgain(try w.commit(early.ready), .head);
     // A content-proven arrival may come again (its checks judge it).
     _ = try w.arrive(try plain(a, "/proven", "same"));
     _ = try w.arrive(try plain(a, "/proven", "same"));
@@ -1201,17 +1257,20 @@ test "skein next (K2-2): a kernel operation refused on the state at COMMIT — n
     defer w.deinit();
     const a = w.a();
     // Two claims checked on an unclaimed instance: both pass CHECK.
-    const c2 = try w.check(try signedBy(a, kk().admin, "/claim2", "", "cc2"));
+    const ar2 = try w.arrival(try signedBy(a, kk().admin, "/claim2", "", "cc2"), 0);
+    const c2 = try w.rt.check(a, ar2);
     try testing.expect(c2 == .ready);
     _ = try w.arrive(try signedBy(a, kk().stranger, "/claim", "", "cc1"));
-    // Root is held now: the second, its row unchanged, is refused at COMMIT, nothing written.
+    // Root is held now (K-5: the head moved): the second's COMMIT answers again, nothing written;
+    // checked again it is refused with the reason (400 ERR_KERNEL_OP).
     const tip = try w.tip();
-    const o = try w.commit(c2.ready);
+    try expectAgain(try w.commit(c2.ready), .head);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    const o = try w.rt.check(a, ar2);
     try testing.expect(o == .refused);
     try testing.expectEqual(@as(i128, 400), o.refused.status);
     try testing.expectEqualStrings("ERR_KERNEL_OP", o.refused.code.?);
     try testing.expect(std.mem.indexOf(u8, o.refused.reason, "root is held") != null);
-    try testing.expectEqualSlices(u8, tip, try w.tip());
     try testing.expect(!grants.holds(try grants.load(a, w.store()), grants.ROOT, &kk().admin.public));
     // objects with a root neither among its records nor in the store: refused at CHECK, its records NOT stored.
     var rs2 = std.array_list.Managed(Value).init(al);
@@ -2607,8 +2666,7 @@ test "skein next (WP-K12): a `signed` request is admitted once — its other-S c
 // `events` with a `source`: another instance (its handle) or `chain`, through the host's gate (here
 // the test Mem's `sources`). The chain's facts as the host writes them: `v ‖ name ‖ 0 ‖ version`, the
 // version an 8-byte big-endian counter per fact from 1; another instance's: its own index, the
-// version its place key. A check, a read and a kernel call read a source; a step and a recheck are
-// refused it.
+// version its place key. A check, a read and a kernel call read a source; a step is refused it.
 
 fn be8(a: std.mem.Allocator, n: u64) ![]u8 {
     const b = try a.alloc(u8, 8);
@@ -2640,7 +2698,6 @@ fn readRows(a: std.mem.Allocator) ![]const Value {
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srccheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.srcevents"}) }, .{ "handler", S("next.main.handle") }, .{ "frame", try query(a, &.{ .{ "source", S("chain") }, .{ "prefix", S("chain/") } }) } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srckeep") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.srckeep"}) }, .{ "handler", S("next.main.handle") }, .{ "frame", try query(a, &.{ .{ "source", S("peer") }, .{ "name", S("next/ping") }, .{ "latest", T } }) } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srcstep") }, .{ "role", S("user") }, .{ "handler", S("next.main.srcstep") }, .{ "frame", tip } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srcrecheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "recheck", S("next.main.srcevents") }, .{ "handler", S("next.main.handle") }, .{ "frame", tip } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/follow") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/heard") }, .{ "handler", S("next.main.event") } }),
         try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/heardno") }, .{ "checks", try strs(a, &.{"next.main.reject"}) }, .{ "handler", S("next.main.event") } }),
@@ -2740,7 +2797,7 @@ test "chain slice (K-2): events with source — the chain's facts and another in
     try testing.expectEqualSlices(u8, try cbor.encode(a, pr[0].get("record").?), (try w.store().bytes(a, kept)).?);
 }
 
-test "chain slice (K-2): a step and a recheck read only their own instance — events with a source refused there" {
+test "chain slice (K-2): a step reads only its own instance — events with a source refused there" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -2748,18 +2805,14 @@ test "chain slice (K-2): a step and a recheck read only their own instance — e
     _ = try r.chain.putFact(a, "chain/tip", try be8(a, 1), try chainRec(a, "chain/tip", &.{.{ "height", cbor.int(100) }}));
     const s = try w.arrive(try signedBy(a, kk().stranger, "/srcstep", "", "ss1"));
     try testing.expectEqualStrings("events: source: a step reads only what its instance holds", (try bodyOf(a, s.answer)).get("error").?.string);
-    const c = try w.check(try plain(a, "/srcrecheck", ""));
-    const o = try w.commit(c.ready);
-    try testing.expect(o == .refused);
-    try testing.expectEqualStrings("error events: source: a recheck reads only what its instance holds", o.refused.reason);
 }
 
 // ---------------------------------------------------------------- the chain slice: the commit that names a transaction (K-3)
 //
 // `chain.beef` asks the host's chain service {op: "validate", beef: <the request's body>}; on a pass
 // the kernel keeps the BEEF as one raw block and the txid (READY.tx, door.tx); COMMIT names the BEEF
-// on its one write (skein_store chain_tx), which lands with the chain's or not at all (409
-// ERR_CHAIN_REFUSED, I-1 b: this kernel writes nothing more).
+// on its one write (skein_store chain_tx), which lands with the chain's or not at all (K-5: -3 is
+// `again`, rolled back in place: the host checks the arrival again and commits again).
 
 fn submitRows(a: std.mem.Allocator) ![]const Value {
     var rs = std.array_list.Managed(Value).init(a);
@@ -2768,7 +2821,6 @@ fn submitRows(a: std.mem.Allocator) ![]const Value {
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/fake") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.fakepass"}) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/twice") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "chain.beef" }) }, .{ "handler", S("next.main.handle") } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/beefrecheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "recheck", S("chain.beef") }, .{ "handler", S("next.main.handle") } }),
     });
     return rs.items;
 }
@@ -2853,41 +2905,62 @@ fn withField(a: std.mem.Allocator, m: Value, key: []const u8, v: ?Value) !Value 
     return b.value();
 }
 
-test "chain slice (K-3, I-1 b): refused by the chain — COMMIT answers 409 ERR_CHAIN_REFUSED; the log, the pointer and the keys as they were; nothing emitted; this kernel writes nothing more; a fresh writer commits the next request" {
+test "K-5: a condition the store found lost (-3) — COMMIT answers again, rolled back in place: the log, the pointer and the keys as they were, nothing emitted, the kernel usable; the same arrival checked again commits on the same kernel, and its keys, tip and answer equal a fresh kernel's that never saw the send-back" {
     const w = try submitWorld(true);
     defer w.deinit();
+    const v = try submitWorld(true);
+    defer v.deinit();
     const a = w.a();
     w.rt.peers.emit = World.emit_;
+    v.rt.peers.emit = World.emit_;
+    // The chain service answers one txid for one BEEF, however often it is asked.
+    var t = cbor.MapBuilder.init(a);
+    try t.put("txid", .{ .bytes = &([_]u8{0xab} ** 32) });
+    const pass = try row(a, &.{.{ "pass", t.value() }});
+    w.chain_reply = pass;
+    v.chain_reply = pass;
     const tip = try a.dupe(u8, w.mem.ptr().?);
     const keys = try keyDump(a, w.mem.backend());
-    const c = try w.check(try plain(a, "/submit", "a BEEF the chain refuses"));
-    w.mem.chain_refuses = true;
-    const o = try w.commit(c.ready);
-    try testing.expect(o == .refused);
-    try testing.expectEqual(@as(i128, 409), o.refused.status);
-    try testing.expectEqualStrings("ERR_CHAIN_REFUSED", o.refused.code.?);
+    try testing.expectEqualStrings(keys, try keyDump(a, v.mem.backend()));
+    const arr = try w.arrival(try plain(a, "/submit", "a BEEF"), 0);
+    const c = try w.rt.check(a, arr);
+    w.mem.condition_lost = true;
+    try expectAgain(try w.commit(c.ready), .store);
     try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
     try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
     try testing.expectEqual(@as(usize, 0), w.mem.txs.items.len);
     try testing.expectEqual(@as(usize, 0), w.emits);
-    try testing.expect(w.rt.failed != null);
-    // This kernel writes nothing more: the next COMMIT is the failure.
-    const p = try w.check(try plain(a, "/proven", "next"));
-    try testing.expect((try w.commit(p.ready)) == .failed);
-    // A fresh writer (the pool's next kernel): the next request commits; the refused one is not retried.
-    var k = Kern{ .run = w.run };
-    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
-    defer k.close();
-    const o2 = try k.rt().commit(a, p.ready);
+    try testing.expect(w.rt.failed == null);
+    // The host checks the same arrival again and commits again, on the same kernel.
+    const c2 = try w.rt.check(a, arr);
+    const o2 = try w.commit(c2.ready);
     try testing.expect(o2 == .committed);
-    try testing.expectEqualSlices(u8, tip, Value.cidOf((try k.store().get(a, o2.committed.entry)).?.get("prev")).?);
-    const c3 = try k.rt().check(a, try w.arrival(try plain(a, "/submit", "a BEEF the chain takes"), 0));
-    const o3 = try k.rt().commit(a, c3.ready);
-    try testing.expect(o3 == .committed);
+    // A fresh kernel's world that never saw the send-back.
+    const cv = try v.rt.check(a, arr);
+    const ov = try v.commit(cv.ready);
+    try testing.expect(ov == .committed);
+    try testing.expectEqualSlices(u8, ov.committed.entry, o2.committed.entry);
+    try testing.expectEqualSlices(u8, v.mem.ptr().?, w.mem.ptr().?);
+    try testing.expectEqualStrings(try keyDump(a, v.mem.backend()), try keyDump(a, w.mem.backend()));
+    try testing.expectEqual(ov.committed.answer.?.status, o2.committed.answer.?.status);
+    try testing.expectEqualSlices(u8, ov.committed.answer.?.body, o2.committed.answer.?.body);
+    try testing.expectEqual(v.emits, w.emits);
     try testing.expectEqual(@as(usize, 1), w.mem.txs.items.len);
+    try testing.expectEqual(@as(usize, 1), v.mem.txs.items.len);
+    // And the next request on each: the same again.
+    const n = try w.arrival(try plain(a, "/proven", "next"), 0);
+    const nw = try w.commit((try w.rt.check(a, n)).ready);
+    const nv = try v.commit((try v.rt.check(a, n)).ready);
+    try testing.expectEqualSlices(u8, nv.committed.entry, nw.committed.entry);
+    try testing.expectEqualStrings(try keyDump(a, v.mem.backend()), try keyDump(a, w.mem.backend()));
+    // Other failures still end the writer: a pointer moved.
+    w.mem.refuse_at = w.mem.moved.items.len;
+    w.mem.refuse_with = error.PointerMoved;
+    try testing.expect((try w.commit((try w.rt.check(a, try w.arrival(try plain(a, "/proven", "x"), 0))).ready)) == .failed);
+    try testing.expect(w.rt.failed != null);
 }
 
-test "chain slice (K-3): the service's reject is the check's refusal exactly; every wiring fault is 500 ERR_CHECK with nothing kept or written — no grant, no service, a failure, malformed answers, two BEEFs, a recheck" {
+test "chain slice (K-3): the service's reject is the check's refusal exactly; every wiring fault is 500 ERR_CHECK with nothing kept or written — no grant, no service, a failure, malformed answers, two BEEFs" {
     const w = try submitWorld(true);
     defer w.deinit();
     const a = w.a();
@@ -2923,13 +2996,8 @@ test "chain slice (K-3): the service's reject is the check's refusal exactly; ev
     w.rt.peers.chain = null;
     try expectCheckFault(try w.check(try plain(a, "/submit", "x")), "this host has no chain service");
     w.rt.peers.chain = keep;
-    // Two BEEFs in one arrival; chain.beef as a recheck.
+    // Two BEEFs in one arrival.
     try expectCheckFault(try w.check(try plain(a, "/twice", "x")), "one BEEF per commit");
-    const rc = try w.check(try plain(a, "/beefrecheck", "x"));
-    const ro = try w.commit(rc.ready);
-    try testing.expect(ro == .refused);
-    try testing.expectEqual(@as(i128, 500), ro.refused.status);
-    try testing.expect(std.mem.indexOf(u8, ro.refused.reason, "no recheck") != null);
     try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
     try testing.expectEqual(@as(usize, 0), w.mem.txs.items.len);
     // No grant: the row's app does not hold the chain service; the service is not asked.
@@ -3006,7 +3074,7 @@ fn refusedAs(c: scheduler.Runtime.CheckOut, status: i128, code: []const u8) !voi
     try testing.expectEqualStrings(code, c.refused.code.?);
 }
 
-test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer committed with door.read, the record kept and the taken map in the same write; the same version again 409; a skipped version is fine; another route 403; an ended subscription 403" {
+test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer committed with door.read, the record kept and the taken map in the same write; the same version again 409; two raced: the second sent back (again) and then 409; a skipped version is fine; another route 403; an ended subscription 403" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -3048,13 +3116,15 @@ test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer com
     _ = try r.chain.putFact(a, tx, try be8(a, 2), try chainRec(a, tx, &.{.{ "status", S("seen") }}));
     _ = try r.chain.putFact(a, tx, try be8(a, 3), try chainRec(a, tx, &.{ .{ "status", S("mined") }, .{ "height", cbor.int(800000) } }));
     const ca = try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx));
-    const cb = try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx));
+    const pb = try pingArrival(w, "next/heard", "chain", tx);
+    const cb = try w.rt.check(a, pb);
     try testing.expect((try w.commit(ca.ready)) == .committed);
+    // K-5 (was ERR_NOT_NEWER at COMMIT): the first moved the head — the second's COMMIT answers again,
+    // nothing written; checked again it is 409 ERR_NOT_NEWER.
     const tip = try w.tip();
-    const ob = try w.commit(cb.ready);
-    try testing.expect(ob == .refused);
-    try testing.expectEqualStrings("ERR_NOT_NEWER", ob.refused.code.?);
+    try expectAgain(try w.commit(cb.ready), .head);
     try testing.expectEqualSlices(u8, tip, try w.tip());
+    try refusedAs(try w.rt.check(a, pb), 409, "ERR_NOT_NEWER");
     try testing.expectEqualSlices(u8, try be8(a, 3), (try w.store().taken(a, "chain", tx)).?.version);
     // Another route than the subscription names; an app check refusing after the kernel's passed.
     _ = try r.chain.putFact(a, tx, try be8(a, 4), try chainRec(a, tx, &.{.{ "status", S("mined") }}));
@@ -3221,4 +3291,23 @@ test "the fixture app txstatus: booted from its folder; a submit names its trans
     try testing.expectEqual(@as(i128, 800000), b1.get("height").?.int);
     try testing.expectEqual(@as(i128, 404), (try rt.check(a, try at(a, "request", try plain(a, "/txstatus/tx/00", ""), 6))).read.answer.status);
     try testing.expectEqual(@as(usize, 1), svc.asked);
+}
+
+test "K-5 (was racing): a subscription ended between a ping's CHECK and its COMMIT moved the head — again; checked again, 403 ERR_NOT_SUBSCRIBED" {
+    var r = try ReadWorld.init();
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    const tx = "chain/tx/ee";
+    try follow(w, "chain", tx, S("next/heard"), "e1");
+    _ = try r.chain.putFact(a, tx, try be8(a, 1), try chainRec(a, tx, &.{.{ "status", S("pending") }}));
+    const p = try pingArrival(w, "next/heard", "chain", tx);
+    const c = try w.rt.check(a, p);
+    try testing.expect(c == .ready);
+    try follow(w, "chain", tx, .null, "e2");
+    const tip = try w.tip();
+    try expectAgain(try w.commit(c.ready), .head);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expect((try w.store().taken(a, "chain", tx)) == null);
+    try refusedAs(try w.rt.check(a, p), 403, "ERR_NOT_SUBSCRIBED");
 }

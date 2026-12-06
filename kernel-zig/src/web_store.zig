@@ -21,8 +21,9 @@ const shim = struct {
     extern "skein_store" fn put(store: u32, cid: [*]const u8, cid_len: usize, bytes: [*]const u8, len: usize) i32;
     extern "skein_store" fn begin(store: u32) void;
     /// 0 written; -1 a store error; -2 (WP-K2) a pointer the batch moves no longer holds its expected
-    /// value; -3 (the chain slice) the chain refused the transaction the batch names: nothing of the
-    /// batch written.
+    /// value; -3 (K-5) a condition of the write no longer holds — the chain's for the transaction the
+    /// batch names, or one the host attached for what the request's check read of another source —
+    /// nothing of the batch written (COMMIT answers `again`).
     extern "skein_store" fn commit(store: u32) i32;
     extern "skein_store" fn rollback(store: u32) void;
     extern "skein_store" fn pointer_get(store: u32, name: [*]const u8, name_len: usize) i32;
@@ -233,7 +234,9 @@ pub const WebStore = struct {
     fn commitFn(ctx: *anyopaque) anyerror!void {
         const r = shim.commit(self(ctx).id);
         if (r == -2) return error.PointerMoved;
-        if (r == -3) return error.RefusedByChain;
+        // K-5: a condition of the write lost — the chain's for its transaction, or the host's on
+        // what a check read of another source (one code): nothing of the batch written.
+        if (r == -3) return error.ConditionLost;
         if (r < 0) return error.Store;
     }
     fn rollbackFn(ctx: *anyopaque) void {

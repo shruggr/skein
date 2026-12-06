@@ -150,7 +150,7 @@ pub const VTable = struct {
     sourceEvents: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror!?[]SourceRow,
     /// The chain slice: names, on the write, the transaction it commits to the chain — `beef` the CID
     /// of the BEEF's bytes as one raw block put in the same write. The write's commit then lands with
-    /// the chain's or not at all (error.RefusedByChain: refused by the chain, nothing written).
+    /// the chain's or not at all (error.ConditionLost: a condition of the write lost, nothing written).
     chainTx: *const fn (ctx: *anyopaque, beef: []const u8) anyerror!void,
     /// The chain slice: the version of `fact` this instance last took from `source` (a ping entry's
     /// door.read) and the entry that took it; null: none taken.
