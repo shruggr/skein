@@ -42,7 +42,8 @@
 //                                                   wallet; the same JSON report
 //   skein_host_call(instance, index, nargs, memlen) → 0 | 1   a program's import (engine_v8.zig)
 //
-// Imports: `skein_engine` (engine_v8.zig), `skein_store` (web_store.zig), and `skein_peer`:
+// Imports: `skein_engine` (engine_v8.zig), `skein_store` (web_store.zig; the chain slice: `source(name)`
+// → a read-only store id over another instance or `chain`), and `skein_peer`:
 // request(op, v) → the answer (blocking: `wallet`, the signer; `chain`, the host's chain service —
 // v dag-cbor {op: "validate", beef: bytes} → {pass: {txid: bytes(32)}} | {reject: {status, code,
 // reason}}, or a failure text), notify(op, v) (emit: an event for the host to
@@ -492,7 +493,8 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         return reply(a, m.value(), null, null);
     }
     if (eq(u8, op, "events")) {
-        // The event index read programs make (program.zig eventsRead), for the host.
+        // The event index read programs make (program.zig eventsRead), for the host; with `source`,
+        // another instance's or the chain's (the chain slice: {name, version, cid, record} rows).
         const q = switch (program.eventsQueryOfValue(v)) {
             .ok => |x| x,
             .bad => |why| return reply(a, null, why, null),

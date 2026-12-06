@@ -100,6 +100,12 @@ pub const Backend = struct {
         keyPut: *const fn (ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void,
         keyDel: *const fn (ctx: *anyopaque, key: []const u8) anyerror!void,
         keyClear: *const fn (ctx: *anyopaque) anyerror!void,
+
+        /// The chain slice (I-14: optional; a backend without it serves no other source): a read-only
+        /// backend over another source — another instance by its handle, or `chain` — read with
+        /// get/has/keyGet/keyRange; null: no such source. Its keys are an index's (the events map,
+        /// `v ‖ name ‖ 0 ‖ version` → the record's CID as dag-cbor); its blocks hold the records.
+        source: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?Backend = null,
     };
 };
 
@@ -1004,6 +1010,52 @@ pub const Index = struct {
         return out;
     }
 
+    /// The chain slice (the one read): the event index read of another source's backend `b`, over its
+    /// committed keys (no overlay: nothing of this write is the source's). A key is `v ‖ name ‖ 0 ‖
+    /// version`, the version any length ≥ 1 (I-2: opaque; this reads no place in it). One name and
+    /// `after_version`: from the least key above it; `latest`: one backward step; `limit`: the page.
+    /// In key order (name, then version); the record read through the source by its CID.
+    pub fn sourceRead(a: std.mem.Allocator, b: Backend, q: storem.EventsQuery) ![]storem.SourceRow {
+        const tag = [_]u8{Map.events.tag()};
+        const prefix = if (q.prefix) try cat(a, .{ &tag, q.name }) else try cat(a, .{ &tag, q.name, &[_]u8{0} });
+        const after = q.after_version;
+        const lo = if (!q.prefix and after != null) try cat(a, .{ prefix, after.?, &[_]u8{0} }) else prefix;
+        const hi = try successor(a, prefix);
+        const kvs = if (!q.prefix and q.latest)
+            try b.vt.keyRange(b.ctx, a, lo, hi, 1, true)
+        else if (!q.prefix and q.limit != null)
+            try b.vt.keyRange(b.ctx, a, lo, hi, q.limit.?, false)
+        else
+            try b.vt.keyRange(b.ctx, a, lo, hi, 0, false);
+        const Raw = struct { name: []const u8, version: []const u8, value: []const u8 };
+        var rows = std.array_list.Managed(Raw).init(a);
+        for (kvs) |kv| {
+            if (kv.key.len < 1 or kv.key[0] != tag[0]) return error.BadSource;
+            const key = kv.key[1..];
+            const z = std.mem.indexOfScalar(u8, key, 0) orelse return error.BadSource;
+            const r = Raw{ .name = key[0..z], .version = key[z + 1 ..], .value = kv.value };
+            if (r.version.len == 0) return error.BadSource;
+            if (after) |x| if (std.mem.order(u8, r.version, x) != .gt) continue;
+            if (q.latest and rows.items.len > 0 and std.mem.eql(u8, rows.items[rows.items.len - 1].name, r.name)) {
+                rows.items[rows.items.len - 1] = r;
+                continue;
+            }
+            try rows.append(r);
+        }
+        const n = if (q.limit) |l| @min(l, rows.items.len) else rows.items.len;
+        const out = try a.alloc(storem.SourceRow, n);
+        for (rows.items[0..n], out) |r, *o| {
+            const c = Value.cidOf(cbor.decode(a, r.value) catch return error.BadSource) orelse return error.BadSource;
+            o.* = .{
+                .name = try a.dupe(u8, r.name),
+                .version = try a.dupe(u8, r.version),
+                .cid = try a.dupe(u8, c),
+                .record = (try b.vt.get(b.ctx, a, c)) orelse return error.SourceRecordMissing,
+            };
+        }
+        return out;
+    }
+
     /// move(): the chain's tip is now `tip` (at `seq`); the maps that follow tips follow.
     fn move(ix: *Index, a: std.mem.Allocator, origin: []const u8, o: Value, old_tip: []const u8, tip: []const u8, seq: i64) !void {
         const kind = Value.str(o.get("kind"));
@@ -1056,6 +1108,7 @@ pub const Index = struct {
         .edges = edgesFn,
         .size = sizeFn,
         .events = eventsFn,
+        .sourceEvents = sourceEventsFn,
         .subscribers = subscribersFn,
         .restingOn = restingOnFn,
         .lastStep = lastStepFn,
@@ -1088,6 +1141,13 @@ pub const Index = struct {
 
     fn eventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror![]storem.EventRow {
         return self(ctx).eventsRead(a, q);
+    }
+
+    fn sourceEventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror!?[]storem.SourceRow {
+        const ix = self(ctx);
+        const open = ix.backend.vt.source orelse return error.NoSources;
+        const b = (try open(ix.backend.ctx, a, q.source orelse return error.NoSource)) orelse return null;
+        return try sourceRead(a, b, q);
     }
 
     fn sizeFn(ctx: *anyopaque) anyerror!u64 {

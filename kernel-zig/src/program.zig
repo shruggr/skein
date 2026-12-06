@@ -120,7 +120,7 @@ fn noEvents(imp: *Imports, _: []const u8) Err![]const u8 {
     return imp.failWith("events: this host keeps no index");
 }
 
-pub const EVENTS_WANT = "events: want {name: <a name> | prefix: <a name prefix>, after?: {s, i, thread: <cid>}, limit?: <n > 0>, latest?: bool}";
+pub const EVENTS_WANT = "events: want {name: <a name> | prefix: <a name prefix>, after?: {s, i, thread: <cid>}, limit?: <n > 0>, latest?: bool, source?: <a handle | \"chain\">} (with a source, after: <a version: bytes>)";
 
 /// The read's query (0.5.0) from its dag-cbor, or why it is not one.
 pub fn eventsQueryOf(a: std.mem.Allocator, bytes: []const u8) !EventsQueryOf {
@@ -137,7 +137,17 @@ pub fn eventsQueryOfValue(q: Value) EventsQueryOf {
     const prefix = Value.str(q.get("prefix"));
     if ((name == null) == (prefix == null)) return .{ .bad = EVENTS_WANT };
     var out = storem.EventsQuery{ .name = name orelse prefix.?, .prefix = prefix != null };
-    if (q.get("after")) |x| if (x != .null) {
+    // The chain slice: `source`, one path segment (a handle, or `chain`); its `after` is a version.
+    if (q.get("source")) |x| if (x != .null) {
+        const src = Value.str(x) orelse return .{ .bad = EVENTS_WANT };
+        if (src.len == 0 or std.mem.indexOfScalar(u8, src, '/') != null) return .{ .bad = EVENTS_WANT };
+        out.source = src;
+    };
+    if (out.source != null) if (q.get("after")) |x| if (x != .null) {
+        out.after_version = Value.bytesOf(x) orelse return .{ .bad = EVENTS_WANT };
+        if (out.after_version.?.len == 0) return .{ .bad = EVENTS_WANT };
+    };
+    if (out.source == null) if (q.get("after")) |x| if (x != .null) {
         if (x != .map) return .{ .bad = EVENTS_WANT };
         const sn = Value.intOf(x.get("s")) orelse return .{ .bad = EVENTS_WANT };
         const i = Value.intOf(x.get("i")) orelse return .{ .bad = EVENTS_WANT };
@@ -279,7 +289,24 @@ pub fn eventsValue(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery)
     return eventsValueWith(a, s, q, null);
 }
 
+/// The chain slice (the one read): another source's rows as dag-cbor [{name, version: bytes, cid,
+/// record}], in key order (name, then version). error.UnknownSource: the host names no such source.
+pub fn sourceValue(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery) !Value {
+    const rows = (try s.sourceEvents(a, q)) orelse return error.UnknownSource;
+    const out = try a.alloc(Value, rows.len);
+    for (rows, out) |r, *o| {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("name", cbor.string(r.name));
+        try m.put("version", .{ .bytes = r.version });
+        try m.put("cid", .{ .cid = r.cid });
+        try m.put("record", cbor.decode(a, r.record) catch return error.BadSource);
+        o.* = m.value();
+    }
+    return .{ .array = out };
+}
+
 fn eventsValueWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, pending: ?Pending) !Value {
+    if (q.source != null) return sourceValue(a, s, q);
     const rows = try eventsRows(a, s, q, pending);
     const out = try a.alloc(Value, rows.len);
     for (rows, out) |r, *o| {

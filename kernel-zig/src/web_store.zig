@@ -39,6 +39,10 @@ const shim = struct {
     extern "skein_store" fn key_put(store: u32, key: [*]const u8, key_len: usize, value: [*]const u8, value_len: usize) i32;
     extern "skein_store" fn key_del(store: u32, key: [*]const u8, key_len: usize) i32;
     extern "skein_store" fn key_clear(store: u32) i32;
+    /// The chain slice (the one read): a read-only store id over another source — another instance
+    /// by its handle, or `chain` (I-4: through that source's gate) — read with get, has, key_get,
+    /// key_range and take; < 0: no such source. No close: the host keeps it.
+    extern "skein_store" fn source(name: [*]const u8, name_len: usize) i32;
 };
 
 pub const WebStore = struct {
@@ -108,7 +112,47 @@ pub const WebStore = struct {
         .keyPut = keyPutFn,
         .keyDel = keyDelFn,
         .keyClear = keyClearFn,
+        .source = sourceFn,
     };
+
+    /// Another source's store (the chain slice): read only, by the shim's id; null: no such source.
+    fn sourceFn(_: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?index.Backend {
+        const n = shim.source(name.ptr, name.len);
+        if (n < 0) return null;
+        const s = try a.create(WebStore);
+        s.* = .{ .id = @intCast(n), .alloc = a, .ix = undefined, .read_only = true };
+        return .{ .ctx = s, .vt = &source_vt };
+    }
+
+    /// A source's backend: reads only (a write, a batch or a pointer move is refused; no source of its own).
+    const source_vt = index.Backend.VT{
+        .get = getFn,
+        .has = hasFn,
+        .put = putFn,
+        .begin = refuseFn,
+        .commit = refuseFn,
+        .rollback = noopFn,
+        .pointer = pointerFn,
+        .setPointer = refuseMoveFn,
+        .keyGet = keyGetFn,
+        .keyRange = keyRangeFn,
+        .keyPut = refusePutFn,
+        .keyDel = refuseDelFn,
+        .keyClear = refuseFn,
+    };
+    fn refuseFn(_: *anyopaque) anyerror!void {
+        return error.ReadOnly;
+    }
+    fn noopFn(_: *anyopaque) void {}
+    fn refuseMoveFn(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
+        return error.ReadOnly;
+    }
+    fn refusePutFn(_: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
+        return error.ReadOnly;
+    }
+    fn refuseDelFn(_: *anyopaque, _: []const u8) anyerror!void {
+        return error.ReadOnly;
+    }
 
     fn keyGetFn(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
         const n = shim.key_get(self(ctx).id, key.ptr, key.len);

@@ -2281,10 +2281,20 @@ pub const Runtime = struct {
     /// its in-VM callees, one `emitted`) emitted so far, at the places its update will give them.
     fn hEvents(imp: *program.Imports, query: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
+        if (try readsSource(imp, st.a, query)) return imp.failWith("events: source: a step reads only what its instance holds");
         const pending: ?program.Pending = .{ .s = st.ord, .thread = st.origin, .facts = st.facts.items, .by_name = &st.fact_names };
         return eventsAnswer(imp, st.a, st.rt.store, query, pending);
     }
 
+    /// Whether an `events` query names another source (the chain slice: a step and a recheck read
+    /// only this instance, I-12). A query that is not one is left to eventsAnswer's refusal.
+    fn readsSource(imp: *program.Imports, a: std.mem.Allocator, query: []const u8) program.Err!bool {
+        _ = imp;
+        return switch (program.eventsQueryOf(a, query) catch return error.OutOfMemory) {
+            .ok => |x| x.source != null,
+            .bad => false,
+        };
+    }
     fn eventsAnswer(imp: *program.Imports, a: std.mem.Allocator, store: Store, query: []const u8, pending: ?program.Pending) program.Err![]const u8 {
         const q = switch (program.eventsQueryOf(a, query) catch return error.OutOfMemory) {
             .ok => |x| x,
@@ -2292,6 +2302,8 @@ pub const Runtime = struct {
         };
         return program.eventsReadWith(a, store, q, pending) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
+            error.UnknownSource => imp.failFmt("events: source {s}: no such source", .{q.source.?}),
+            error.NoSources => imp.failWith("events: source: this host serves no other source"),
             else => imp.failFmt("events: {s}", .{@errorName(err)}),
         };
     }
@@ -2642,6 +2654,7 @@ pub const Runtime = struct {
     }
     fn cEvents(imp: *program.Imports, query: []const u8) program.Err![]const u8 {
         const cs = callOf(imp);
+        if (cs.recheck and try readsSource(imp, cs.a, query)) return imp.failWith("events: source: a recheck reads only what its instance holds");
         return eventsAnswer(imp, cs.a, cs.store, query, null);
     }
     fn cHead(imp: *program.Imports, name: []const u8) program.Err!?[]const u8 {

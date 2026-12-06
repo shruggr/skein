@@ -73,7 +73,23 @@ pub fn placeValue(a: std.mem.Allocator, p: Place) !Value {
 /// A read of the event index (0.5.0): the events under `name` exactly, or (`prefix`) every name
 /// that starts with it; only those strictly after `after`; with `latest`, the last per name; at
 /// most `limit` (the first, in log order).
-pub const EventsQuery = struct { name: []const u8, prefix: bool = false, after: ?Place = null, limit: ?usize = null, latest: bool = false };
+///
+/// The chain slice (the one read): `source` names another source — another instance by its handle,
+/// or `chain` (one path segment) — read through that source's gate (I-4); its facts have no place but
+/// a version, opaque bytes (I-2: "newer" sorts after), and `after_version` stands for `after`.
+pub const EventsQuery = struct {
+    name: []const u8,
+    prefix: bool = false,
+    after: ?Place = null,
+    limit: ?usize = null,
+    latest: bool = false,
+    source: ?[]const u8 = null,
+    after_version: ?[]const u8 = null,
+};
+
+/// One fact of another source (the chain slice): its name, its version (opaque bytes, the key's
+/// tail after `name ‖ 0`), its record's CID and the record's bytes (read through the source).
+pub const SourceRow = struct { name: []u8, version: []u8, cid: []u8, record: []u8 };
 
 /// One indexed event: its name, its place, its record's CID.
 pub const EventRow = struct { name: []u8, place: Place, record: []u8 };
@@ -122,6 +138,9 @@ pub const VTable = struct {
     size: *const fn (ctx: *anyopaque) anyerror!u64,
     /// 0.5.0: the event index read (index.zig `events`), newest last.
     events: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror![]EventRow,
+    /// The chain slice: the event index read of another source (`q.source`), in key order (name, then
+    /// version); null: no such source. error.NoSources: this backend serves none (I-14).
+    sourceEvents: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror!?[]SourceRow,
     /// 0.5.2: the subscriptions to `name` exactly (index.zig `on`), in the order they were made.
     subscribers: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![]Subscriber,
     /// 0.5.4: the threads resting on event name `name` (index.zig `awaits`), in the order they began resting.
@@ -235,6 +254,9 @@ pub const Store = struct {
     }
     pub fn events(s: Store, a: std.mem.Allocator, q: EventsQuery) ![]EventRow {
         return s.vt.events(s.ctx, a, q);
+    }
+    pub fn sourceEvents(s: Store, a: std.mem.Allocator, q: EventsQuery) !?[]SourceRow {
+        return s.vt.sourceEvents(s.ctx, a, q);
     }
     pub fn subscribers(s: Store, a: std.mem.Allocator, name: []const u8) ![]Subscriber {
         return s.vt.subscribers(s.ctx, a, name);

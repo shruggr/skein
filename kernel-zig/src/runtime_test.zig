@@ -38,6 +38,9 @@ const Mem = struct {
     gets: usize = 0,
     /// WP-K9, test only: every key row read (a keyGet's one, a keyRange's rows), counted.
     rows: usize = 0,
+    /// The chain slice, test only: the other sources this store's host serves, by name (a handle,
+    /// or `chain`): their backends, read through `source` (not owned).
+    sources: std.StringHashMapUnmanaged(index.Backend) = .empty,
 
     fn init(gpa: std.mem.Allocator) Mem {
         return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa), .keys = test_keys.Keys.init(gpa), .ptrs = std.StringHashMap([]u8).init(gpa) };
@@ -62,6 +65,21 @@ const Mem = struct {
         m.ptrs.deinit();
         for (m.moved.items) |x| m.gpa.free(x);
         m.moved.deinit(m.gpa);
+        m.sources.deinit(m.gpa);
+    }
+    fn source(ctx: *anyopaque, _: std.mem.Allocator, name: []const u8) anyerror!?index.Backend {
+        return self(ctx).sources.get(name);
+    }
+    /// The chain slice, test only: a fact of a source as the host writes it — the record's block and
+    /// the key `v ‖ name ‖ 0 ‖ version` → its CID (dag-cbor), committed at once. The record's CID.
+    fn putFact(m: *Mem, a: std.mem.Allocator, name: []const u8, version: []const u8, rec: Value) ![]u8 {
+        const b = try cbor.block(a, rec);
+        try put(m, b.cid, b.bytes);
+        const key = try std.mem.concat(a, u8, &.{ "v", name, &[_]u8{0}, version });
+        m.keys.begin();
+        try m.keys.put(key, try cbor.encode(a, cbor.cidv(b.cid)));
+        try m.keys.commit();
+        return b.cid;
     }
     fn self(ctx: *anyopaque) *Mem {
         return @ptrCast(@alignCast(ctx));
@@ -131,7 +149,7 @@ const Mem = struct {
         }
         try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = source };
     fn backend(m: *Mem) index.Backend {
         return .{ .ctx = m, .vt = &vt };
     }
@@ -2560,4 +2578,150 @@ test "skein next (WP-K12): a `signed` request is admitted once — its other-S c
     // … and is the same signed request: refused.
     const r = try w.check(flipped);
     try testing.expect(r == .refused and std.mem.eql(u8, r.refused.code.?, "ERR_REPLAYED"));
+}
+
+// ---------------------------------------------------------------- the chain slice: the one read (K-2)
+//
+// `events` with a `source`: another instance (its handle) or `chain`, through the host's gate (here
+// the test Mem's `sources`). The chain's facts as the host writes them: `v ‖ name ‖ 0 ‖ version`, the
+// version an 8-byte big-endian counter per fact from 1; another instance's: its own index, the
+// version its place key. A check, a read and a kernel call read a source; a step and a recheck are
+// refused it.
+
+fn be8(a: std.mem.Allocator, n: u64) ![]u8 {
+    const b = try a.alloc(u8, 8);
+    std.mem.writeInt(u64, b[0..8], n, .big);
+    return b;
+}
+
+/// A chain fact's record as the host writes it: {kind: "event", event: <name>, app: "chain", …}.
+fn chainRec(a: std.mem.Allocator, name: []const u8, fields: []const struct { []const u8, Value }) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("kind", S("event"));
+    try m.put("event", S(name));
+    try m.put("app", S("chain"));
+    for (fields) |f| try m.put(f[0], f[1]);
+    return m.value();
+}
+
+fn query(a: std.mem.Allocator, fields: []const struct { []const u8, Value }) !Value {
+    return row(a, fields);
+}
+
+fn readRows(a: std.mem.Allocator) ![]const Value {
+    var rs = std.array_list.Managed(Value).init(a);
+    try rs.appendSlice(try startRows(a));
+    const T = Value{ .bool = true };
+    const tip = try query(a, &.{ .{ "source", S("chain") }, .{ "name", S("chain/tip") }, .{ "latest", T } });
+    try rs.appendSlice(&.{
+        try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/srcread") }, .{ "role", S("anyone") }, .{ "handler", S("next.main.srcevents") }, .{ "frame", tip } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srccheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.srcevents"}) }, .{ "handler", S("next.main.handle") }, .{ "frame", try query(a, &.{ .{ "source", S("chain") }, .{ "prefix", S("chain/") } }) } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srckeep") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.srckeep"}) }, .{ "handler", S("next.main.handle") }, .{ "frame", try query(a, &.{ .{ "source", S("peer") }, .{ "name", S("next/ping") }, .{ "latest", T } }) } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srcstep") }, .{ "role", S("user") }, .{ "handler", S("next.main.srcstep") }, .{ "frame", tip } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srcrecheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "recheck", S("next.main.srcevents") }, .{ "handler", S("next.main.handle") }, .{ "frame", tip } }),
+    });
+    return rs.items;
+}
+
+/// A world reading two sources: `chain` (a Mem the test writes facts into) and `peer` (another world).
+const ReadWorld = struct {
+    w: *World,
+    peer: *World,
+    chain: *Mem,
+
+    fn init() !ReadWorld {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const w = try World.init(testing.allocator, try readRows(arena.allocator()), true);
+        const peer = try world(true);
+        const chain = try testing.allocator.create(Mem);
+        chain.* = Mem.init(testing.allocator);
+        try w.mem.sources.put(testing.allocator, "chain", chain.backend());
+        try w.mem.sources.put(testing.allocator, "peer", peer.mem.backend());
+        return .{ .w = w, .peer = peer, .chain = chain };
+    }
+    fn deinit(r: *ReadWorld) void {
+        r.w.deinit();
+        r.peer.deinit();
+        r.chain.deinit();
+        testing.allocator.destroy(r.chain);
+    }
+};
+
+/// A kernel call of `srcevents` with `q`: what it answered ({rows} | {error}).
+fn srcCall(w: *World, q: Value) !Value {
+    const a = w.a();
+    const cr = try w.rt.call(a, w.prog, "srcevents", try cbor.encode(a, try row(a, &.{.{ "frame", q }})), null, 1);
+    try testing.expect(cr.ok);
+    return cbor.decode(a, (scheduler.Answer.of(a, cr.result) orelse return error.NoAnswer).body);
+}
+
+test "chain slice (K-2): events with source — the chain's facts and another instance's in a check, a read and a kernel call; after a version; latest and limit; an unknown source answered; nothing recorded" {
+    var r = try ReadWorld.init();
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    // The chain's facts: chain/tip at versions 1 and 2 (8-byte counters), one tx.
+    const t1 = try r.chain.putFact(a, "chain/tip", try be8(a, 1), try chainRec(a, "chain/tip", &.{.{ "height", cbor.int(100) }}));
+    const t2 = try r.chain.putFact(a, "chain/tip", try be8(a, 2), try chainRec(a, "chain/tip", &.{.{ "height", cbor.int(101) }}));
+    _ = try r.chain.putFact(a, "chain/tx/ab", try be8(a, 1), try chainRec(a, "chain/tx/ab", &.{.{ "status", S("pending") }}));
+    const before = try w.tip();
+    // A kernel call: the whole name, in version order; each row {name, version, cid, record}.
+    const all = (try srcCall(w, try query(a, &.{ .{ "source", S("chain") }, .{ "name", S("chain/tip") } }))).get("rows").?.array;
+    try testing.expectEqual(@as(usize, 2), all.len);
+    try testing.expectEqualSlices(u8, t1, all[0].get("cid").?.cid);
+    try testing.expectEqualSlices(u8, try be8(a, 2), Value.bytesOf(all[1].get("version")).?);
+    try testing.expectEqual(@as(i128, 101), all[1].get("record").?.get("height").?.int);
+    try testing.expect(all[0].get("place") == null);
+    // latest; after a version; limit.
+    const latest = (try srcCall(w, try query(a, &.{ .{ "source", S("chain") }, .{ "name", S("chain/tip") }, .{ "latest", .{ .bool = true } } }))).get("rows").?.array;
+    try testing.expectEqual(@as(usize, 1), latest.len);
+    try testing.expectEqualSlices(u8, t2, latest[0].get("cid").?.cid);
+    const after = (try srcCall(w, try query(a, &.{ .{ "source", S("chain") }, .{ "name", S("chain/tip") }, .{ "after", .{ .bytes = try be8(a, 1) } } }))).get("rows").?.array;
+    try testing.expectEqual(@as(usize, 1), after.len);
+    try testing.expectEqualSlices(u8, t2, after[0].get("cid").?.cid);
+    const page = (try srcCall(w, try query(a, &.{ .{ "source", S("chain") }, .{ "name", S("chain/tip") }, .{ "limit", cbor.int(1) } }))).get("rows").?.array;
+    try testing.expectEqualSlices(u8, t1, page[0].get("cid").?.cid);
+    // A prefix spans names, in key order (name, then version).
+    const pre = (try srcCall(w, try query(a, &.{ .{ "source", S("chain") }, .{ "prefix", S("chain/") }, .{ "latest", .{ .bool = true } } }))).get("rows").?.array;
+    try testing.expectEqual(@as(usize, 2), pre.len);
+    try testing.expectEqualStrings("chain/tip", pre[0].get("name").?.string);
+    try testing.expectEqualStrings("chain/tx/ab", pre[1].get("name").?.string);
+    // A place is no source's `after`; an unknown source is answered.
+    try testing.expect((try srcCall(w, try query(a, &.{ .{ "source", S("chain") }, .{ "name", S("chain/tip") }, .{ "after", try query(a, &.{.{ "s", cbor.int(1) }}) } }))).get("error") != null);
+    try testing.expectEqualStrings("events: source nobody: no such source", (try srcCall(w, try query(a, &.{ .{ "source", S("nobody") }, .{ "name", S("x") } }))).get("error").?.string);
+    try testing.expect((try srcCall(w, try query(a, &.{ .{ "source", S("a/b") }, .{ "name", S("x") } }))).get("error") != null);
+    // A read row.
+    const rd = try w.check(try plain(a, "/srcread", ""));
+    const rows = (try cbor.decode(a, rd.read.answer.body)).get("rows").?.array;
+    try testing.expectEqual(@as(i128, 101), rows[0].get("record").?.get("height").?.int);
+    // A check: what it saw (its refusal names it).
+    const c = try w.check(try plain(a, "/srccheck", ""));
+    try testing.expectEqualStrings("rows 3 chain/tx/ab", c.refused.reason);
+    // Another instance: the peer's own facts, its place key the version; a check keeps what it read as
+    // its own block (named in pass.blocks, written with the entry).
+    try testing.expectEqualStrings("rows 0 -", (try w.check(try plain(a, "/srckeep", ""))).refused.reason);
+    _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "pp1"));
+    const pr = (try srcCall(w, try query(a, &.{ .{ "source", S("peer") }, .{ "name", S("next/ping") } }))).get("rows").?.array;
+    try testing.expectEqual(@as(usize, 1), pr.len);
+    try testing.expect(Value.bytesOf(pr[0].get("version")).?.len > 16); // s ‖ i ‖ thread
+    try testing.expectEqualSlices(u8, before, try w.tip());
+    const k = try w.arrive(try plain(a, "/srckeep", ""));
+    const d = (try w.store().get(a, k.entry)).?.get("door").?;
+    const kept = Value.cidOf(d.get("blocks").?.array[0]).?;
+    try testing.expectEqualSlices(u8, try cbor.encode(a, pr[0].get("record").?), (try w.store().bytes(a, kept)).?);
+}
+
+test "chain slice (K-2): a step and a recheck read only their own instance — events with a source refused there" {
+    var r = try ReadWorld.init();
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    _ = try r.chain.putFact(a, "chain/tip", try be8(a, 1), try chainRec(a, "chain/tip", &.{.{ "height", cbor.int(100) }}));
+    const s = try w.arrive(try signedBy(a, kk().stranger, "/srcstep", "", "ss1"));
+    try testing.expectEqualStrings("events: source: a step reads only what its instance holds", (try bodyOf(a, s.answer)).get("error").?.string);
+    const c = try w.check(try plain(a, "/srcrecheck", ""));
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .refused);
+    try testing.expectEqualStrings("error events: source: a recheck reads only what its instance holds", o.refused.reason);
 }

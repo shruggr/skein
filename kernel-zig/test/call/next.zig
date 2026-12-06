@@ -11,8 +11,8 @@
 //!   unspent     a recheck: refuses ("already spent") when the head next/spent is set, else passes
 //!   read        a read row's handler: {status: 200, body: dag-cbor {read: path}}
 //!   fakepass    a check claiming a chain pass of its own: {pass: {txid: <32 bytes>}} (never kept)
-//!   srcevents   the `events` import with the arg's `frame` (default {name: "next/ping", latest:
-//!               true}; a `source` in it reads that source's facts): as a check or a recheck, a
+//!   srcevents   the `events` import with the arg's `frame`, else the row's `frame` setting (default
+//!               {name: "next/ping", latest: true}; a `source` in it reads that source's facts): as a check or a recheck, a
 //!               refusal saying what it saw — {reject: {status: 418, code: "ERR_SEEN", reason: "rows
 //!               <n> <last row's name | ->" | "error <the import's error>"}}; as a read or a plain
 //!               call, {status: 200, body: dag-cbor {rows} | {error}}
@@ -37,7 +37,7 @@
 //!   deadline    calls the old `deadline` import: answers with what it returned (52: unknown)
 //!   emitkey     emits a message to a key: answers with the error
 //!   event       an event row's handler: advances next/event to the event record
-//!   srcstep     the `events` import from a step with the args' `frame` (default as srcevents):
+//!   srcstep     the `events` import from a step with the row's `frame` (default as srcevents):
 //!               answers {rows} | {error}
 const std = @import("std");
 const cbor = @import("cbor");
@@ -156,9 +156,10 @@ fn eventsWith(a: std.mem.Allocator, query: ?Value) Seen {
     return .{ .rows = cbor.decode(a, result(a, n, "events")) catch fail("decode") };
 }
 
+/// The query: the arg's `frame`, else its row's `frame` setting; null: the default.
 fn frameOf(arg: Value) ?Value {
     if (arg != .map) return null;
-    const f = arg.get("frame") orelse return null;
+    const f = arg.get("frame") orelse (if (arg.get("row")) |r| (if (r == .map) r.get("frame") else null) else null) orelse return null;
     return if (f == .map) f else null;
 }
 
