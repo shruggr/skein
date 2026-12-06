@@ -96,7 +96,10 @@ func newMaker(t testing.TB, e *kernel.Engine, s store.Engine) (*Maker, *pool.Poo
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { p.Close() })
-	k := keys.Master(masterKey, 0)
+	k, err := keys.Master(masterKey, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return New(Config{Pool: p, Store: s, Keys: k, Domain: "localhost", Network: "regtest"}), p, k
 }
 

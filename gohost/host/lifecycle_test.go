@@ -12,6 +12,7 @@ import (
 	pdb "github.com/cockroachdb/pebble/v2"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
@@ -103,7 +104,7 @@ func TestStartHomes(t *testing.T) {
 		}
 		return pk.PublicKey.ToDERHex()
 	}
-	if got, want := identity(h.Keys()), identity(keys.Master(mk, 0)); got != want {
+	if got, want := identity(h.Keys()), identity(mustKeys(t, mk)); got != want {
 		t.Fatalf("the host's keys are not the brought key's: an instance's identity %s, want %s", got, want)
 	}
 	stop(t, h)
@@ -198,4 +199,14 @@ func TestAdminCreate(t *testing.T) {
 	if m := v.statusOf("ts", chainhash.Hash{}); m["txid"] != (chainhash.Hash{}).String() {
 		t.Fatal(m)
 	}
+}
+
+// mustKeys: the keys a home's master key gives with no key name.
+func mustKeys(t testing.TB, mk *ec.PrivateKey) *keys.Keys {
+	t.Helper()
+	k, err := keys.Master(mk, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
 }

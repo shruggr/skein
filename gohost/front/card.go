@@ -15,7 +15,7 @@ const CardPath = "/.well-known/skein"
 type Card struct {
 	Handle string `json:"handle"`
 	// Identity: the instance's identity key, 33 bytes compressed, lower-case hex: the key its wallet
-	// answers as (in the shared-key mode the one key).
+	// answers as (under a shared key name, the name's one key).
 	Identity string `json:"identity"`
 	// Origin: the instance's origin as this host writes it (host.Host.OriginOf).
 	Origin string `json:"origin"`

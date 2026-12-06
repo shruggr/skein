@@ -42,7 +42,7 @@ func MasterKeyFile(dir string) (*ec.PrivateKey, error) {
 }
 
 // ReadKeyFile is the key in the file at path: exactly 64 hexadecimal digits, a trailing newline
-// allowed. Never made here (a one-key host is provisioned with its key).
+// allowed. Never made here (MasterKeyFile makes the home's).
 func ReadKeyFile(path string) (*ec.PrivateKey, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {

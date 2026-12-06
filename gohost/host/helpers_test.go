@@ -114,7 +114,7 @@ type opt struct {
 	notices    func(handle string, ns []pool.Notice) // Config.Notices (H1)
 	hostNames  map[string]string                     // Config.HostNames (H2)
 	dflt       string                                // Config.DefaultInstance (K3)
-	keyFile    string                                // Config.KeyFile (H1: the shared-key mode)
+	keyName    string                                // Config.KeyName (a shared host's one name)
 }
 
 func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
@@ -133,7 +133,7 @@ func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
 		log = quiet
 	}
 	v.cfg = Config{Home: home, Listen: listen, Runtime: b.New, Kernels: 4, Log: log,
-		Broadcaster: v.rec, AnswerWait: o.answerWait, Notices: o.notices, HostNames: o.hostNames, DefaultInstance: o.dflt, KeyFile: o.keyFile}
+		Broadcaster: v.rec, AnswerWait: o.answerWait, Notices: o.notices, HostNames: o.hostNames, DefaultInstance: o.dflt, KeyName: o.keyName}
 	v.start()
 	t.Cleanup(func() { v.stop() })
 	return v

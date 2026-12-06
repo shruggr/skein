@@ -176,7 +176,7 @@ func (s *Service) running(handle string) bool {
 	return err == nil && ok
 }
 
-// nodeOf: the node that carries handle now — in shared-key mode the host's one node for every running
+// nodeOf: the node that carries handle now — under a shared key name the host's one node for every running
 // instance (H6); else handle's own node, which it has once it serves a name.
 func (s *Service) nodeOf(handle string) *node {
 	s.mu.Lock()

@@ -38,7 +38,7 @@ import (
 // Run: the parsed flags.
 type Run struct {
 	Home      string
-	KeyFile   string // -key-file: the shared-key host mode's key (SKEIN_KEY_FILE); none: the home's master key
+	KeyName   string // -key-name: the name every instance's key is derived by (SKEIN_KEY_NAME); none: its handle
 	Listen    string
 	Domain    string
 	Network   string
@@ -88,7 +88,7 @@ func DefaultHome(dir string) string {
 func Register(fs *flag.FlagSet, home string) *Run {
 	r := &Run{HostNames: HostNames{}}
 	fs.StringVar(&r.Home, "home", home, "the home: store/, master.key, network, host.sock (SKEIN_HOME)")
-	fs.StringVar(&r.KeyFile, "key-file", os.Getenv("SKEIN_KEY_FILE"), "the shared-key host mode: every instance's key is the key in this file (64 hex digits; read, never made; refused on a home holding master.key) (SKEIN_KEY_FILE); none: a key per instance, derived from the home's master.key")
+	fs.StringVar(&r.KeyName, "key-name", os.Getenv("SKEIN_KEY_NAME"), "the name every instance's key is derived from the home's master.key by: a shared host's one identity (SKEIN_KEY_NAME); none: each instance's own handle")
 	fs.StringVar(&r.Listen, "listen", "127.0.0.1:8080", "the HTTP address")
 	fs.StringVar(&r.Domain, "domain", "localhost", "the domain written into every new instance's genesis")
 	fs.StringVar(&r.Network, "network", "", "main, test or regtest: written into a new home and checked on every later start (none: the home's own; a new home is then regtest)")
@@ -152,7 +152,7 @@ func (r *Run) Logger(w io.Writer) (*slog.Logger, error) {
 // Config: the host.Config the flags give (Listen as given: a product serving its own listener sets
 // it to "" itself).
 func (r *Run) Config(log *slog.Logger) host.Config {
-	return host.Config{Home: r.Home, KeyFile: r.KeyFile, Listen: r.Listen, Domain: r.Domain, Network: r.Network,
+	return host.Config{Home: r.Home, KeyName: r.KeyName, Listen: r.Listen, Domain: r.Domain, Network: r.Network,
 		Kernels: r.Kernels, KernelMemory: r.KernelMemory, Cache: r.Cache, MaxBody: r.MaxBody,
 		AnswerWait: r.AnswerWait, RequestTimeout: r.RequestTimeout, Log: log,
 		MaxSessions: r.MaxSessions, MaxSessionsPerInstance: r.MaxPerInstance, SessionIdle: r.SessionIdle,

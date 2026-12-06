@@ -61,7 +61,7 @@ func setup(t *testing.T) (m *boot.Maker, ts, ov string) {
 	}
 	t.Cleanup(func() { p.Close() })
 	k, _ := ec.NewPrivateKey()
-	m = boot.New(boot.Config{Pool: p, Store: s, Keys: keys.Master(k, 0), Domain: "localhost", Network: "regtest"})
+	m = boot.New(boot.Config{Pool: p, Store: s, Keys: func() *keys.Keys { ks, _ := keys.Master(k, "", 0); return ks }(), Domain: "localhost", Network: "regtest"})
 	d := t.TempDir()
 	for name, app := range map[string]string{"ts": "txstatus", "ov": "overlay"} {
 		copyDir(t, filepath.Join(root, "images", "default", "etc"), filepath.Join(d, name, "etc"))

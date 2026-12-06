@@ -34,7 +34,7 @@
 //     serves it answers the frame through its read row `/<app>/syncFrame` (a read of its state).
 //   - Every node serves the host's front for the instances it carries over libp2phttp (FrontProtocol,
 //     web.go), and Client gives product code an HTTP client to another node's front (H3). On a
-//     shared-key host the one node is made at Start and carries every running instance (H6).
+//     host with a shared key name (keys.Name) the one node is made at Start and carries every running instance (H6).
 //
 // Stored (host records): 'a' ‖ handle ‖ 0x00 ‖ app → the announcer's marker (dag-cbor {s, i, thread}).
 package p2p
@@ -115,7 +115,7 @@ type Service struct {
 	closed   bool
 	nodes    map[peer.ID]*node
 	byHandle map[string]*node
-	one      *node // shared-key mode (H6): the host's one node, made at Start; nil with a key per instance
+	one      *node // a shared key name (H6): the host's one node, made at Start; nil with a key per instance
 	served   map[string]served
 	pending  map[string]*fetching // handle ‖ txid → an announced transaction being fetched
 	syncing  map[string]bool      // handle ‖ topic → a sync with a peer under way (N3)
@@ -216,7 +216,7 @@ func (s *Service) Start(h *host.Host) error {
 		return errors.New("p2p: closed or started already")
 	}
 	s.h, s.network = h, h.Network()
-	if h.Keys().Shared() {
+	if h.Keys().Name() != "" {
 		// H6: the one node, up from the start, carries every running instance (web.go).
 		k, err := h.Keys().PeerKey("")
 		if err == nil {

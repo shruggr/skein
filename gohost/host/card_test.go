@@ -190,28 +190,23 @@ func mustIdentity(t testing.TB, h *Host, handle string) string {
 	return hex.EncodeToString(pk.PublicKey.Compressed())
 }
 
-// BUILD-host-3, the shared-key mode: every instance's card names the one key, and a signed request
-// addressed to it is what the kernel takes (the claim); a key-per-instance host names a different key
-// per instance (TestInstanceCard).
-func TestInstanceCardSharedKey(t *testing.T) {
+// BUILD-host-3 under a shared key name: every instance's card names the name's one key, and a signed
+// request addressed to it is what the kernel takes (the claim); with no key name every instance has its
+// own key (TestInstanceCard).
+func TestInstanceCardSharedName(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		k, _ := ec.NewPrivateKey()
-		file := filepath.Join(t.TempDir(), "one.key")
-		if err := os.WriteFile(file, []byte(k.Hex()+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		v := newEnv(t, b, opt{keyFile: file})
+		v := newEnv(t, b, opt{keyName: "exchange"})
 		ctx := context.Background()
 		img := image(t, rootApp(t))
 		claimant := apptest.Root(t)
-		one := hex.EncodeToString(k.PubKey().Compressed())
+		one := mustIdentity(t, v.h, "exchange")
 		for _, h := range []string{"s1", "s2"} {
 			if _, err := v.h.Maker().Create(ctx, h, img); err != nil {
 				t.Fatal(err)
 			}
 			c, r := v.cardOf(v.h.Addr().String(), "/@"+h+"/.well-known/skein")
 			if r.status != 200 || c.Identity != one || c.Claimed {
-				t.Fatalf("%s: %s (the one key %s)", h, r, one)
+				t.Fatalf("%s: %s (the name's key %s)", h, r, one)
 			}
 			if r := v.signedTo(claimant, h, identityOf(t, c), "/kernel/claim"); r.status != 200 {
 				t.Fatalf("%s: a claim addressed to the card's identity: %s", h, r)
@@ -220,7 +215,7 @@ func TestInstanceCardSharedKey(t *testing.T) {
 				t.Fatalf("%s after its claim: %s", h, r)
 			}
 		}
-		// key per instance: two instances, two keys
+		// no key name: two instances, two keys
 		w := newEnv(t, b, opt{})
 		for _, h := range []string{"p1", "p2"} {
 			if _, err := w.h.Maker().Create(ctx, h, img); err != nil {
@@ -230,7 +225,7 @@ func TestInstanceCardSharedKey(t *testing.T) {
 		c1, _ := w.cardOf(w.h.Addr().String(), "/@p1/.well-known/skein")
 		c2, _ := w.cardOf(w.h.Addr().String(), "/@p2/.well-known/skein")
 		if c1.Identity == "" || c1.Identity == c2.Identity || c1.Identity != mustIdentity(t, w.h, "p1") {
-			t.Fatalf("key per instance: %q %q", c1.Identity, c2.Identity)
+			t.Fatalf("no key name: %q %q", c1.Identity, c2.Identity)
 		}
 	})
 }

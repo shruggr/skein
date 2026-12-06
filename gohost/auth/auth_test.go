@@ -46,7 +46,10 @@ func each(t *testing.T, f func(t *testing.T, x *fixture)) {
 			rt := b.New()
 			t.Cleanup(func() { rt.Close() })
 			master, _ := ec.PrivateKeyFromHex(strings.Repeat("11", 32))
-			k := keys.Master(master, 0)
+			k, err := keys.Master(master, "", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
 			m, err := auth.New(rt, authwasm.Bytes(), k.Answer)
 			if err != nil {
 				t.Fatal(err)

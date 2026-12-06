@@ -1,11 +1,8 @@
 package host
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -67,69 +64,44 @@ func TestKeys(t *testing.T) {
 	})
 }
 
-// H1: the shared-key host mode's start. A key file is read and never made (missing: refused, nothing
-// made); a home holding a master key is refused with one (ErrKeyModes), its files untouched; a new
-// home started with one makes no master key, its instances' identity is the key, and a second start
-// with the same file is the same home.
-func TestSharedKeyStart(t *testing.T) {
+// Section 8, KEYS: one master key, each instance's key derived by a name, the host's setting. With a
+// key name every instance's identity is the master's child by that name, and a second start of the
+// home is the same identity; with none, each instance's is the child by its own handle.
+func TestKeyName(t *testing.T) {
 	ctx := context.Background()
-	k, _ := ec.NewPrivateKey()
-	file := filepath.Join(t.TempDir(), "one.key")
-	cfg := Config{Listen: "127.0.0.1:0", Runtime: enginetest.Backends()[0].New, Kernels: 2, Log: quiet}
-
-	// missing: refused, the home not made
-	c := cfg
-	c.Home, c.KeyFile = filepath.Join(t.TempDir(), "missing"), file
-	if h, err := Start(ctx, c); err == nil {
-		stop(t, h)
-		t.Fatal("a missing key file: started")
-	}
-	if _, err := os.Stat(file); err == nil {
-		t.Fatal("the key file was made")
-	}
-	if err := os.WriteFile(file, []byte(k.Hex()+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// a home with a master key: refused, nothing made beside it
-	mastered := filepath.Join(t.TempDir(), "mastered")
-	c.Home, c.KeyFile = mastered, ""
-	h, err := Start(ctx, c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stop(t, h)
-	before, _ := os.ReadFile(filepath.Join(mastered, keys.MasterKeyName))
-	c.KeyFile = file
-	if h, err := Start(ctx, c); !errors.Is(err, ErrKeyModes) {
-		if err == nil {
-			stop(t, h)
-		}
-		t.Fatalf("a key file on a home with a master key: %v", err)
-	} else if strings.Contains(err.Error(), k.Hex()) {
-		t.Fatal("the refusal names the key")
-	}
-	if after, _ := os.ReadFile(filepath.Join(mastered, keys.MasterKeyName)); !bytes.Equal(before, after) {
-		t.Fatal("the master key was touched")
-	}
-
-	// a new home: no master key; the identity is the key; a second start is the same home
-	c.Home = filepath.Join(t.TempDir(), "shared")
+	c := Config{Home: filepath.Join(t.TempDir(), "named"), KeyName: "exchange", Listen: "127.0.0.1:0", Runtime: enginetest.Backends()[0].New, Kernels: 2, Log: quiet}
+	var mk *ec.PrivateKey
 	for i := 0; i < 2; i++ {
 		h, err := Start(ctx, c)
 		if err != nil {
 			t.Fatalf("start %d: %v", i, err)
 		}
-		if _, err := os.Stat(filepath.Join(c.Home, keys.MasterKeyName)); err == nil {
-			t.Fatal("a master key was made")
+		if mk == nil {
+			if mk, err = keys.ReadKeyFile(filepath.Join(c.Home, keys.MasterKeyName)); err != nil {
+				t.Fatal(err)
+			}
 		}
+		want, _ := wallet.NewKeyDeriver(mk).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein instance"}, "exchange", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
 		for _, hd := range []string{"a", "b"} {
 			w, _ := h.Keys().Wallet(hd)
 			r, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
-			if err != nil || !r.PublicKey.IsEqual(k.PubKey()) {
-				t.Fatalf("%s: not the shared key (%v)", hd, err)
+			if err != nil || !r.PublicKey.IsEqual(want.PubKey()) {
+				t.Fatalf("start %d, %s: not the name's key (%v)", i, hd, err)
 			}
 		}
 		stop(t, h)
+	}
+	c.KeyName = ""
+	h, err := Start(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop(t, h)
+	for _, hd := range []string{"a", "b"} {
+		want, _ := wallet.NewKeyDeriver(mk).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein instance"}, hd, wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
+		w, _ := h.Keys().Wallet(hd)
+		if r, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, ""); err != nil || !r.PublicKey.IsEqual(want.PubKey()) {
+			t.Fatalf("no key name, %s: not the key by its handle (%v)", hd, err)
+		}
 	}
 }

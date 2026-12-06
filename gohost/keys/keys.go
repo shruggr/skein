@@ -6,12 +6,11 @@
 // the instance's key, keeps the built wallets in a bounded cache, and turns a go-sdk error into
 // go-sdk's own error frame.
 //
-// Key modes: a master key from which each instance's key is derived (skein's own convention:
-// BRC-42 child [2, "skein instance"], key ID = the instance's handle, counterparty self — the Node
-// host's src/host/signer.ts INSTANCE_PROTOCOL), or ONE key that every instance uses (the shared-key
-// host mode, the released host's one-key mode #160, signer.ts Signer.oneKey: every instance's
-// identity is that key; its peer key is the key's child `libp2p`, the same for every handle, so the
-// whole host is one libp2p node; providers derive from it as from a master).
+// One master key; every instance's key is derived from it by a NAME (design section 8, KEYS): the
+// master's BRC-42 child [2, "skein instance"], key ID the name, counterparty self (the Node host's
+// src/host/signer.ts INSTANCE_PROTOCOL). The name is the host's setting, never a request's: none
+// (the default) is each instance's own handle; a shared host (Open Exchange: one identity) gives all
+// its instances one name, so they all have the key that name derives. There is no other key mode.
 //
 // A host service's own key ([2, "skein provider"], key ID the service's name, counterparty self — the
 // released host's providers' and the onboard certifier's derivation) is ProviderKey.
@@ -49,12 +48,13 @@ func ProviderKey(master *ec.PrivateKey, id string) (*ec.PrivateKey, error) {
 	return wallet.NewKeyDeriver(master).DerivePrivateKey(providerProtocol, id, self)
 }
 
-// Keys is the host's keys in one of the two modes. Safe for concurrent use.
+// Keys is the host's keys: the master key and the derivation name. Safe for concurrent use.
 type Keys struct {
-	master *ec.PrivateKey // master mode: each instance's key is derived from it
-	one    *entry         // one-key mode: the one wallet
-	peer   *ec.PrivateKey // one-key mode: the one peer key (the key's child `libp2p`)
-	cache  *cache         // master mode: built wallets by handle
+	master *ec.PrivateKey
+	name   string // the shared name; "": each instance's own handle
+	shared *entry // a shared name's one wallet (nil: a wallet per handle, in the cache)
+	peer   *ec.PrivateKey
+	cache  *cache // built wallets by handle (no shared name)
 }
 
 // entry is one instance's wallet and go-sdk's wire processor over it.
@@ -71,16 +71,17 @@ func build(k *ec.PrivateKey) (*entry, error) {
 	return &entry{w: w, p: substrates.NewWalletWireProcessor(w)}, nil
 }
 
-// oneKeyWallet: the one-key host's wallet (signer.ts OneKeyWallet): go-sdk's wallet over the key,
-// whose getPublicKey for an instance's peer key by handle ([2, "skein instance"], `libp2p:<handle>`,
-// self) answers the one peer key, whatever the handle, so an app computes its own peer ID as in
-// master mode. Everything else is go-sdk's.
-type oneKeyWallet struct {
+// sharedWallet: a shared name's wallet (signer.ts OneKeyWallet, the released one-key mode's): go-sdk's
+// wallet over the name's key, whose getPublicKey for an instance's peer key by handle ([2, "skein
+// instance"], `libp2p:<handle>`, self) answers the one peer key, whatever the handle, so an app
+// computes its own peer ID (skein-amm's amm-p2p selfPeerId) as the one node runs it (gohost/p2p H6:
+// a shared host is one libp2p node). Everything else is go-sdk's.
+type sharedWallet struct {
 	*wallet.CompletedProtoWallet
 	peer *ec.PublicKey
 }
 
-func (w *oneKeyWallet) GetPublicKey(ctx context.Context, args wallet.GetPublicKeyArgs, originator string) (*wallet.GetPublicKeyResult, error) {
+func (w *sharedWallet) GetPublicKey(ctx context.Context, args wallet.GetPublicKeyArgs, originator string) (*wallet.GetPublicKeyResult, error) {
 	if peerLookup(args) {
 		return &wallet.GetPublicKeyResult{PublicKey: w.peer}, nil
 	}
@@ -101,39 +102,43 @@ func peerLookup(a wallet.GetPublicKeyArgs) bool {
 	return a.Counterparty.Type == wallet.CounterpartyUninitialized || a.Counterparty.Type == wallet.CounterpartyTypeSelf
 }
 
-// Master is the keys of a host whose instances each have their own key, derived from master.
-// cacheSize <= 0 means DefaultCacheSize.
-func Master(master *ec.PrivateKey, cacheSize int) *Keys {
+// Master is the keys derived from master by name: "" derives each instance's key by its own handle;
+// any other name derives every instance's key by that name (a shared host: one identity). An error
+// only for a name go-sdk refuses as a key ID (over 800 bytes). cacheSize <= 0 means DefaultCacheSize
+// (a shared name keeps one wallet and no cache).
+func Master(master *ec.PrivateKey, name string, cacheSize int) (*Keys, error) {
+	if name != "" {
+		k, err := wallet.NewKeyDeriver(master).DerivePrivateKey(instanceProtocol, name, self)
+		if err != nil {
+			return nil, err
+		}
+		w, err := wallet.NewCompletedProtoWallet(k)
+		if err != nil {
+			return nil, err
+		}
+		peer, err := wallet.NewKeyDeriver(k).DerivePrivateKey(instanceProtocol, sharedPeerID, self)
+		if err != nil {
+			return nil, err
+		}
+		sw := &sharedWallet{CompletedProtoWallet: w, peer: peer.PubKey()}
+		return &Keys{master: master, name: name, shared: &entry{w: sw, p: substrates.NewWalletWireProcessor(sw)}, peer: peer}, nil
+	}
 	if cacheSize <= 0 {
 		cacheSize = DefaultCacheSize
 	}
-	return &Keys{master: master, cache: newCache(cacheSize)}
+	return &Keys{master: master, cache: newCache(cacheSize)}, nil
 }
 
-// OneKey is the keys of a host whose every instance's key is key (the shared-key host mode).
-func OneKey(key *ec.PrivateKey) *Keys {
-	w, err := wallet.NewCompletedProtoWallet(key)
-	if err != nil {
-		panic(err) // NewCompletedProtoWallet fails only for an invalid argument kind, never for a key
-	}
-	peer, err := wallet.NewKeyDeriver(key).DerivePrivateKey(instanceProtocol, oneKeyPeerID, self)
-	if err != nil {
-		panic(err) // a fixed, valid protocol and key ID
-	}
-	ow := &oneKeyWallet{CompletedProtoWallet: w, peer: peer.PubKey()}
-	return &Keys{one: &entry{w: ow, p: substrates.NewWalletWireProcessor(ow)}, peer: peer}
-}
+// sharedPeerID: the key ID of a shared name's one peer key under the name's key (signer.ts peerKey's
+// one-key `libp2p`, the handle ignored).
+const sharedPeerID = "libp2p"
 
-// oneKeyPeerID: the key ID of a one-key host's peer key (signer.ts peerKey: `libp2p`, the handle
-// ignored).
-const oneKeyPeerID = "libp2p"
-
-// Shared: whether this is the shared-key host mode (one key for every instance).
-func (k *Keys) Shared() bool { return k.one != nil }
+// Name: the derivation name every instance's key uses; "": each instance's own handle.
+func (k *Keys) Name() string { return k.name }
 
 func (k *Keys) entry(handle string) (*entry, error) {
-	if k.one != nil {
-		return k.one, nil
+	if k.shared != nil {
+		return k.shared, nil
 	}
 	if e := k.cache.get(handle); e != nil {
 		return e, nil
@@ -149,14 +154,13 @@ func (k *Keys) entry(handle string) (*entry, error) {
 	return k.cache.put(handle, e), nil
 }
 
-// PeerKey: the instance's libp2p peer key, derived the way the instance's other keys are (the released
-// host's signer.ts peerKey; skein-amm's amm-p2p computes its own peer ID the same way): the instance
-// key's BRC-42 child [2, "skein instance"], key ID `libp2p:<handle>`, counterparty self — the key whose
-// public half the instance's own wallet answers for getPublicKey with those arguments. One-key mode:
-// the key's child [2, "skein instance"], key ID `libp2p`, self, for every handle (one node for the
-// whole host), which the one wallet answers for that same getPublicKey.
+// PeerKey: the instance's libp2p peer key, the key its own wallet answers for getPublicKey([2, "skein
+// instance"], `libp2p:<handle>`, self) (the released host's signer.ts peerKey; skein-amm's amm-p2p
+// computes its own peer ID the same way): by handle, the instance key's BRC-42 child under those
+// arguments; under a shared name, the name's key's child [2, "skein instance"] `libp2p`, self, for
+// every handle (one node for the whole host).
 func (k *Keys) PeerKey(handle string) (*ec.PrivateKey, error) {
-	if k.one != nil {
+	if k.shared != nil {
 		return k.peer, nil
 	}
 	ik, err := wallet.NewKeyDeriver(k.master).DerivePrivateKey(instanceProtocol, handle, self)

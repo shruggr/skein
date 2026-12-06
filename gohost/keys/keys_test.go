@@ -27,6 +27,16 @@ func key(t testing.TB, b string) *ec.PrivateKey {
 	return k
 }
 
+// mkKeys: Master, its error a test failure.
+func mkKeys(t testing.TB, m *ec.PrivateKey, name string, cacheSize int) *Keys {
+	t.Helper()
+	k, err := Master(m, name, cacheSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
 func unhex(t testing.TB, s string) []byte {
 	t.Helper()
 	b, err := hex.DecodeString(s)
@@ -76,7 +86,7 @@ func wantRefused(t *testing.T, name string, a []byte) {
 
 func TestMasterDerivation(t *testing.T) {
 	m := key(t, "11")
-	k := Master(m, 0)
+	k := mkKeys(t, m, "", 0)
 	for _, h := range []string{"ov", "tm"} {
 		want, err := wallet.NewKeyDeriver(m).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein instance"}, h, wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
 		if err != nil {
@@ -91,20 +101,36 @@ func TestMasterDerivation(t *testing.T) {
 	}
 }
 
-func TestOneKey(t *testing.T) {
-	one := key(t, "22")
-	k := OneKey(one)
+// Section 8, KEYS: a shared name gives every instance the master's child [2, "skein instance"] by
+// that name, whatever its handle; with no name each instance's key is the child by its own handle, so
+// the default is the shared name's key for the instance whose handle is that name.
+func TestSharedName(t *testing.T) {
+	m := key(t, "11")
+	k := mkKeys(t, m, "exchange", 0)
+	if k.Name() != "exchange" || mkKeys(t, m, "", 0).Name() != "" {
+		t.Fatal("Name")
+	}
+	want, err := wallet.NewKeyDeriver(m).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein instance"}, "exchange", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, h := range []string{"ov", "tm"} {
-		if got := identity(t, k, h); !bytes.Equal(got, one.PubKey().Compressed()) {
-			t.Fatalf("%s: identity %x, want the one key", h, got)
+		if got := identity(t, k, h); !bytes.Equal(got, want.PubKey().Compressed()) {
+			t.Fatalf("%s: identity %x, want the name's key", h, got)
 		}
+	}
+	if !bytes.Equal(identity(t, mkKeys(t, m, "", 0), "exchange"), want.PubKey().Compressed()) {
+		t.Fatal("the default (each handle) is not the same derivation")
+	}
+	if _, err := Master(m, strings.Repeat("x", 801), 0); err == nil {
+		t.Fatal("a name over 800 bytes: want go-sdk's refusal")
 	}
 }
 
 // All seven calls the kernel lets through (8, 11-16), through the wire both ways.
 func TestSevenCallsThroughTheWire(t *testing.T) {
 	ctx := context.Background()
-	k := Master(key(t, "11"), 0)
+	k := mkKeys(t, key(t, "11"), "", 0)
 	c := client(k, "ov")
 	args := wallet.EncryptionArgs{ProtocolID: wallet.Protocol{SecurityLevel: 2, Protocol: "x proto"}, KeyID: "k", Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeSelf}}
 
@@ -148,13 +174,20 @@ const (
 
 func TestKernelFrames(t *testing.T) {
 	ctx := context.Background()
-	inst := Master(key(t, "11"), 0)
-	cl := OneKey(key(t, "22"))
+	inst := mkKeys(t, key(t, "11"), "", 0)
+	cw, err := wallet.NewCompletedProtoWallet(key(t, "22"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := substrates.NewWalletWireProcessor(cw) // the client: go-sdk's wallet over key 22…22
 	if got := hex.EncodeToString(identity(t, inst, "ov")); got != "031b8e29200689205b534f6199b73b2dc35d45d9623f8b8b188ff17ab37196e630" {
 		t.Fatalf("the frames were made for another instance key: %s", got)
 	}
 	// The client signs the request; the answer meets the kernel's signatureOf (signer.zig): 0, then DER.
-	s := cl.Answer(ctx, "any", unhex(t, kernelCreateSignature))
+	s, err := cl.TransmitToWallet(ctx, unhex(t, kernelCreateSignature))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(s) < 9 || s[0] != 0 || s[1] != 0x30 {
 		t.Fatalf("createSignature: %x", s)
 	}
@@ -169,7 +202,7 @@ func TestKernelFrames(t *testing.T) {
 
 func TestRefusals(t *testing.T) {
 	ctx := context.Background()
-	k := Master(key(t, "11"), 0)
+	k := mkKeys(t, key(t, "11"), "", 0)
 	ok := unhex(t, "08000100ff00") // getPublicKey, the identity key
 	if a := k.Answer(ctx, "ov", ok); a[0] != 0 {
 		t.Fatalf("identity key: %x", a)
@@ -194,7 +227,7 @@ func TestRefusals(t *testing.T) {
 }
 
 func TestBadHandle(t *testing.T) {
-	k := Master(key(t, "11"), 0)
+	k := mkKeys(t, key(t, "11"), "", 0)
 	if _, err := k.Wallet(""); err == nil {
 		t.Fatal("handle \"\": want an error (a key ID is 1 to 800 characters)")
 	}
@@ -202,7 +235,7 @@ func TestBadHandle(t *testing.T) {
 }
 
 func TestCacheEviction(t *testing.T) {
-	k := Master(key(t, "11"), 2)
+	k := mkKeys(t, key(t, "11"), "", 2)
 	first := identity(t, k, "a")
 	identity(t, k, "b")
 	identity(t, k, "c")
@@ -222,11 +255,11 @@ func TestCacheEviction(t *testing.T) {
 
 func TestConcurrent(t *testing.T) {
 	ctx := context.Background()
-	k := Master(key(t, "11"), 4)
+	k := mkKeys(t, key(t, "11"), "", 4)
 	ids := map[string][]byte{}
 	for i := 0; i < 8; i++ {
 		h := fmt.Sprintf("h%d", i)
-		ids[h] = identity(t, Master(key(t, "11"), 0), h)
+		ids[h] = identity(t, mkKeys(t, key(t, "11"), "", 0), h)
 	}
 	var wg sync.WaitGroup
 	errs := make(chan error, 64)
@@ -321,7 +354,7 @@ func TestReadKeyFile(t *testing.T) {
 // <the service's name>, self.
 func TestPeerAndProviderKeys(t *testing.T) {
 	master, _ := ec.NewPrivateKey()
-	k := Master(master, 0)
+	k := mkKeys(t, master, "", 0)
 	ctx := context.Background()
 	for _, h := range []string{"ov", "tm"} {
 		pk, err := k.PeerKey(h)
@@ -354,17 +387,15 @@ func TestPeerAndProviderKeys(t *testing.T) {
 	}
 }
 
-// H1: the shared-key mode's peer key is the key's child [2, "skein instance"] `libp2p`, self, for every
-// handle (signer.ts peerKey); the one wallet — go-sdk's over the key, as Wallet gives it and as the
-// kernel's `wallet` request reaches it — answers getPublicKey([2, "skein instance"], "libp2p:<handle>",
-// self) with it, whatever the handle; every other getPublicKey is go-sdk's (the identity is the key;
-// another key ID, protocol or counterparty derives as usual).
-func TestOneKeyPeerKey(t *testing.T) {
-	one, _ := ec.NewPrivateKey()
-	k := OneKey(one)
-	if !k.Shared() || Master(one, 0).Shared() {
-		t.Fatal("Shared")
-	}
+// H1 under a shared name: the peer key is the name's key's child [2, "skein instance"] `libp2p`, self,
+// for every handle (signer.ts peerKey); the one wallet — go-sdk's over the name's key, as Wallet gives
+// it and as the kernel's `wallet` request reaches it — answers getPublicKey([2, "skein instance"],
+// "libp2p:<handle>", self) with it, whatever the handle; every other getPublicKey is go-sdk's (the
+// identity is the name's key; another key ID, protocol or counterparty derives as usual).
+func TestSharedNamePeerKey(t *testing.T) {
+	mk, _ := ec.NewPrivateKey()
+	k := mkKeys(t, mk, "exchange", 0)
+	one, _ := wallet.NewKeyDeriver(mk).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein instance"}, "exchange", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
 	ctx := context.Background()
 	want, _ := wallet.NewKeyDeriver(one).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein instance"}, "libp2p", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
 	peerArgs := func(h string, cp wallet.Counterparty) wallet.GetPublicKeyArgs {
@@ -399,7 +430,7 @@ func TestOneKeyPeerKey(t *testing.T) {
 			t.Fatalf("%s: the kernel's wallet request's peer lookup", h)
 		}
 		if id := identity(t, k, h); !bytes.Equal(id, one.PubKey().Compressed()) {
-			t.Fatalf("%s: the identity is not the one key", h)
+			t.Fatalf("%s: the identity is not the name's key", h)
 		}
 	}
 	// not a peer lookup: go-sdk's derivation (another counterparty; another key ID)
@@ -422,9 +453,9 @@ func TestOneKeyPeerKey(t *testing.T) {
 	if !bytes.Equal(r.PublicKey.Compressed(), d.Compressed()) {
 		t.Fatal("another key ID: not go-sdk's derivation")
 	}
-	// the master mode's peer keys are not the shared one
-	m, _ := Master(one, 0).PeerKey("ov")
+	// the peer keys by handle are not the shared one
+	m, _ := mkKeys(t, mk, "", 0).PeerKey("ov")
 	if bytes.Equal(m.Serialize(), want.Serialize()) {
-		t.Fatal("master mode: the shared peer key")
+		t.Fatal("by handle: the shared peer key")
 	}
 }

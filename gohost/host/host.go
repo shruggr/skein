@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
-	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 
 	"github.com/shruggr/skein/gohost/admin"
 	"github.com/shruggr/skein/gohost/auth"
@@ -70,8 +69,7 @@ const DefaultCache = 128 << 20
 const (
 	StoreDir   = "store"     // the Pebble database
 	SocketName = "host.sock" // the admin socket (WP-H5)
-	// the master key: keys.MasterKeyFile(home) → <home>/master.key (WP-H4); none in the shared-key
-	// mode (Config.KeyFile: the key is outside the home)
+	// the master key: keys.MasterKeyFile(home) → <home>/master.key (WP-H4), the host's only key
 )
 
 // HTTP server limits (constants, not settings).
@@ -84,12 +82,10 @@ const (
 // Config of a host. Home is required.
 type Config struct {
 	Home string // SKEIN_HOME: store/, master.key, host.sock
-	// KeyFile: the shared-key host mode (the released host's one-key mode, SKEIN_KEY_FILE): every
-	// instance's key is the key in this file (64 hexadecimal digits, keys.ReadKeyFile), read and never
-	// made; every service key (keys.ProviderKey) derives from it as from a master. Refused when
-	// the home holds a master key (two modes: one home is one of them). "": the master key in the home
-	// (made when absent), a key derived per instance.
-	KeyFile string
+	// KeyName (design section 8, KEYS): the name every instance's key is derived from the home's
+	// master key by (keys.Master). "": each instance's own handle; a shared host (one identity for all
+	// its instances) names one. The host's setting: a request never names a key.
+	KeyName string
 	Listen  string // the HTTP address ("127.0.0.1:0" in tests); "" → no HTTP listener (use Front())
 	Domain  string // passed into every genesis; "" → "localhost"
 	// Network: main, test or regtest — the home's, stored in <home>/network by its first start (see
@@ -226,14 +222,6 @@ func (h *Host) start(ctx context.Context) error {
 	if err := checkHome(c.Home, h.log); err != nil {
 		return err
 	}
-	// 1a. The shared-key mode's key, read before anything is made (WP-H4's master key otherwise, at 3).
-	var one *ec.PrivateKey
-	if c.KeyFile != "" {
-		var err error
-		if one, err = oneKey(c.Home, c.KeyFile); err != nil {
-			return err
-		}
-	}
 	// 1b. The home's network (stored by its first start).
 	network, err := homeNetwork(c.Home, c.Network)
 	if err != nil {
@@ -250,16 +238,13 @@ func (h *Host) start(ctx context.Context) error {
 	if err := h.loadStopped(); err != nil {
 		return fmt.Errorf("host: reading the stopped instances: %w", err)
 	}
-	// 3. The keys: the shared key (1a), else the home's master key. The service keys derive from
-	// either the same way.
-	root := one
-	if one != nil {
-		h.ks = keys.OneKey(one)
-	} else {
-		if root, err = keys.MasterKeyFile(c.Home); err != nil {
-			return fmt.Errorf("host: the master key: %w", err)
-		}
-		h.ks = keys.Master(root, 0)
+	// 3. The keys: the home's master key (made when absent), each instance's derived by the key name.
+	root, err := keys.MasterKeyFile(c.Home)
+	if err != nil {
+		return fmt.Errorf("host: the master key: %w", err)
+	}
+	if h.ks, err = keys.Master(root, c.KeyName, 0); err != nil {
+		return fmt.Errorf("host: the key name %q: %w", c.KeyName, err)
 	}
 	// 4. The kernel.
 	h.rt = c.Runtime()
@@ -382,29 +367,6 @@ func (h *Host) recoverAll(ctx context.Context, handles []string) error {
 		return fmt.Errorf("host: not started: Recover failed for %s: %w", strings.Join(failed, ", "), errors.Join(errs...))
 	}
 	return nil
-}
-
-// ErrKeyModes: a shared-key start (Config.KeyFile) on a home that holds a master key.
-var ErrKeyModes = errors.New("host: two key modes")
-
-// oneKey: the shared key in file, read and never made, refused when home holds a master key (the
-// released host's refusal of SKEIN_KEY_FILE beside the master key's settings: "two modes: set one").
-// No key material is in any error.
-func oneKey(home, file string) (*ec.PrivateKey, error) {
-	master := filepath.Join(home, keys.MasterKeyName)
-	if _, err := os.Lstat(master); err == nil {
-		return nil, fmt.Errorf("%w: a key file (one key for every instance) was given, and the home holds %s (a key derived per instance): a home is one of the two modes", ErrKeyModes, master)
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("host: %s: %w", master, err)
-	}
-	if _, err := os.Stat(file); errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("host: the key file %s: no such file (a shared-key host is provisioned with its key: it is never made here)", file)
-	}
-	k, err := keys.ReadKeyFile(file)
-	if err != nil {
-		return nil, fmt.Errorf("host: the key file: %w", err)
-	}
-	return k, nil
 }
 
 // checkHome: the home is made 0700 when absent. An existing home is used as it is, whatever it
