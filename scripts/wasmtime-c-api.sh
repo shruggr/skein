@@ -2,7 +2,7 @@
 # The wasmtime C API the kernel links (kernel-zig/build.zig, kernel-zig/README.md "Build"): the
 # release for this machine, unpacked where build.zig looks by default —
 # ~/.local/wasmtime-c-api/wasmtime-<version>-<arch>-<os>-c-api. Does nothing when it is there.
-# The CI workflow runs this too (.github/workflows/test.yml).
+# Only `zig build test` links it (the tests' engine); the wasm kernel needs none of it.
 #
 #   scripts/wasmtime-c-api.sh          # prints the directory
 set -euo pipefail

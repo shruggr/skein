@@ -226,67 +226,6 @@ test "liveness (#138): an installed app's; a topic, a window from a second to a 
     try std.testing.expect((try livenessProblem(a, "liveness", nt.value(), "amm")) != null);
 }
 
-test "liveness (#138): the fold — keyed by (app, topic), a liveness replaces the app's own window, an unliveness removes only its own; in log order" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const rec = struct {
-        fn f(al: std.mem.Allocator, ev: []const u8, app: []const u8, topic: []const u8, window: ?i64) !Value {
-            var m = cbor.MapBuilder.init(al);
-            try m.put("kind", cbor.string("event"));
-            try m.put("event", cbor.string(ev));
-            try m.put("app", cbor.string(app));
-            try m.put("topic", cbor.string(topic));
-            if (window) |w| try m.put("window", cbor.int(w));
-            return m.value();
-        }
-    }.f;
-    // Not liveness events: no app, a /protocol, a window out of range or missing, another event.
-    try std.testing.expect(livenessEventOf(try rec(a, "liveness", "", "t", 5000)) == null);
-    try std.testing.expect(livenessEventOf(try rec(a, "liveness", "x", "/p/1", 5000)) == null);
-    try std.testing.expect(livenessEventOf(try rec(a, "liveness", "x", "t", 10)) == null);
-    try std.testing.expect(livenessEventOf(try rec(a, "liveness", "x", "t", null)) == null);
-    try std.testing.expect(livenessEventOf(try rec(a, "beacon", "x", "t", 5000)) == null);
-    try std.testing.expect(livenessEventOf(try rec(a, "unliveness", "x", "t", null)) != null);
-
-    const ss = try @import("sqlite_store.zig").SqliteStore.open(std.testing.allocator, std.testing.io, ":memory:");
-    defer ss.close();
-    const s = ss.store();
-    var em = cbor.MapBuilder.init(a);
-    try em.put("kind", cbor.string("test-entry"));
-    try em.put("n", cbor.int(1));
-    const e1 = try s.put(a, em.value());
-    var em2 = cbor.MapBuilder.init(a);
-    try em2.put("kind", cbor.string("test-entry"));
-    try em2.put("n", cbor.int(2));
-    const e2 = try s.put(a, em2.value());
-    var tm = cbor.MapBuilder.init(a);
-    try tm.put("kind", cbor.string("thread"));
-    try tm.put("name", cbor.string("one"));
-    try tm.put("at", cbor.int(100));
-    const t1 = try s.chainOpen(a, tm.value());
-    const step = struct {
-        fn f(al: std.mem.Allocator, st: Store, t: []const u8, input: []const u8, at: i64, recs: []const Value) !void {
-            const cs = try al.alloc([]const u8, recs.len);
-            for (recs, cs) |r, *c| c.* = try st.put(al, r);
-            var m = cbor.MapBuilder.init(al);
-            try m.put("state", cbor.string("finished"));
-            try m.put("input", cbor.cidv(input));
-            try m.put("at", cbor.int(at));
-            try m.put("emitted", (try cbor.cidArray(al, cs)).?);
-            try m.put("ord", cbor.int(at)); // 0.8.0: the step number, here the step's time (they run in time order)
-            _ = try st.chainAppend(al, t, m.value());
-        }
-    }.f;
-    try step(a, s, t1, e1, 100, &.{ try rec(a, "liveness", "amm", "tm_a-live", 30_000), try rec(a, "liveness", "amm", "tm_b-live", 30_000), try rec(a, "liveness", "other", "tm_a-live", 5000) });
-    try step(a, s, t1, e2, 200, &.{ try rec(a, "liveness", "amm", "tm_a-live", 60_000), try rec(a, "unliveness", "amm", "tm_b-live", null), try rec(a, "unliveness", "amm", "tm_c-live", null) });
-    const lives = try livenessFold(a, s);
-    try std.testing.expectEqual(@as(usize, 2), lives.len);
-    try std.testing.expectEqual(@as(?i64, 60_000), windowOf(lives, "amm", "tm_a-live"));
-    try std.testing.expectEqual(@as(?i64, 5000), windowOf(lives, "other", "tm_a-live"));
-    try std.testing.expectEqual(@as(?i64, null), windowOf(lives, "amm", "tm_b-live"));
-}
-
 /// The app record's `programs` map (`<app>/app`), or null when the app has no record.
 pub fn programsOf(a: std.mem.Allocator, s: Store, app: []const u8) !?Value {
     const head = try std.fmt.allocPrint(a, "{s}/app", .{app});

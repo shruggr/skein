@@ -12,7 +12,8 @@ const scheduler = @import("scheduler.zig");
 const doorm = @import("door.zig");
 const grants = @import("grants.zig");
 const logm = @import("log.zig");
-const copylog = @import("copylog.zig");
+const tree = @import("tree.zig");
+const Store = @import("store.zig").Store;
 const authfetch = @import("authfetch.zig");
 const session = @import("session.zig");
 const dispatch = @import("dispatch.zig");
@@ -542,16 +543,10 @@ const World = struct {
         return w.ix.store();
     }
 
-    /// The log replayed into `into` (an empty Mem), as `skein-kernel replay` does (copylog.zig): the
-    /// modules first, then entry by entry, each processed in its own write; no wallet, the signer's
-    /// answers from this store.
+    /// The log replayed into `into` (an empty Mem) by `copyLog` (below): the modules first, then
+    /// entry by entry, each processed in its own write; no wallet, the signer's answers from this store.
     fn replayInto(w: *World, into: *Mem) !void {
-        return w.replayOnto(into.backend());
-    }
-
-    /// The same, onto any backend (an engine's store).
-    fn replayOnto(w: *World, b: index.Backend) !void {
-        const ix2 = try index.Index.init(testing.allocator, b, false);
+        const ix2 = try index.Index.init(testing.allocator, into.backend(), false);
         defer ix2.deinit();
         const rt2 = try scheduler.Runtime.init(testing.allocator, ix2.store(), w.run, .{ .ctx = w });
         defer rt2.deinit();
@@ -560,8 +555,7 @@ const World = struct {
         try rt2.start();
         var it = w.mem.blocks.iterator();
         while (it.next()) |e| if (cidm.codecOf(e.key_ptr.*) == cidm.RAW) try ix2.store().putBlock(e.key_ptr.*, e.value_ptr.*);
-        try copylog.copyLog(w.a(), w.store(), ix2.store(), .{ .ctx = rt2, .f = copylog.kickEach });
-        if (rt2.failed) |err| return err;
+        try copyLog(w.a(), w.store(), ix2.store(), rt2);
     }
 
     /// R-c4: this store's index rebuilt in place (session.zig rebuild's steps): the keys cleared in
@@ -1148,21 +1142,7 @@ test "skein next: a replay of the log, and a rebuild of the index in place (R-c4
     try w.expectReplayAndRebuildSame();
 }
 
-/// R-c4 on an engine's store: its index rebuilt in place (session.zig rebuild's steps, no wallet).
-fn rebuildOn(w: *World, b: index.Backend) !void {
-    const ix = try index.Index.init(testing.allocator, b, false);
-    defer ix.deinit();
-    try testing.expect(try ix.load());
-    try ix.rebuildStart();
-    const rt = try scheduler.Runtime.init(testing.allocator, ix.store(), w.run, .{ .ctx = w });
-    defer rt.deinit();
-    rt.started = true;
-    rt.catchUp();
-    if (rt.failed) |err| return err;
-    try testing.expectEqual(@as(usize, 0), ix.behind());
-}
-
-test "R-c4 (every engine): the log replayed into SQLite and into RocksDB holds the keys of the store built entry by entry; each rebuilt in place holds them again; a rebuild cut off after its clear is finished by the next writer's first kick" {
+test "R-c4: a rebuild cut off after its clear is finished by the next writer's first kick, one write per entry, without a signer" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
@@ -1173,45 +1153,26 @@ test "R-c4 (every engine): the log replayed into SQLite and into RocksDB holds t
     _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "e3"));
     const want = try keyDump(a, w.mem.backend());
     const calls = w.wallet.calls;
-    const base = if (std.c.getenv("TMPDIR")) |x| std.mem.span(x) else "/tmp";
-    const dir = try std.fmt.allocPrint(a, "{s}/skein-rebuild-engines-{d}", .{ base, std.c.getpid() });
-    std.Io.Dir.cwd().deleteTree(testing.io, dir) catch {};
-    try std.Io.Dir.cwd().createDirPath(testing.io, dir);
-    defer std.Io.Dir.cwd().deleteTree(testing.io, dir) catch {};
-    const SqliteStore = @import("sqlite_store.zig").SqliteStore;
-    const rocks = @import("rocksdb_store.zig");
+    var mem2 = Mem.init(testing.allocator);
+    defer mem2.deinit();
+    try w.replayInto(&mem2);
+    try testing.expectEqualStrings(want, try keyDump(a, mem2.backend()));
+    // Cut off after the clear: the keys hold the format alone; a writer's open finds the whole log
+    // behind, and its first kick takes it, one write per entry.
     {
-        const st = try SqliteStore.open(testing.allocator, testing.io, try std.fmt.allocPrint(a, "{s}/s.db", .{dir}));
-        defer st.close();
-        try w.replayOnto(st.backend());
-        try testing.expectEqualStrings(want, try keyDump(a, st.backend()));
-        try rebuildOn(w, st.backend());
-        try testing.expectEqualStrings(want, try keyDump(a, st.backend()));
+        const ix = try index.Index.init(testing.allocator, mem2.backend(), false);
+        defer ix.deinit();
+        _ = try ix.load();
+        try ix.rebuildStart();
     }
-    {
-        const st = try rocks.RocksStore.open(testing.allocator, testing.io, try std.fmt.allocPrint(a, "{s}/rocks", .{dir}), "t");
-        defer st.close();
-        try w.replayOnto(st.backend());
-        try testing.expectEqualStrings(want, try keyDump(a, st.backend()));
-        try rebuildOn(w, st.backend());
-        try testing.expectEqualStrings(want, try keyDump(a, st.backend()));
-        // Cut off after the clear: the keys hold the format alone; a writer's open finds the whole log
-        // behind, and its first kick takes it, one write per entry.
-        {
-            const ix = try index.Index.init(testing.allocator, st.backend(), false);
-            defer ix.deinit();
-            _ = try ix.load();
-            try ix.rebuildStart();
-        }
-        try testing.expect(!std.mem.eql(u8, want, try keyDump(a, st.backend())));
-        var k = Kern{ .run = w.run };
-        try testing.expect((try k.openWriter(st.backend(), .{ .ctx = w })) == null);
-        try testing.expect(k.ix.?.behind() > 0);
-        k.rt().kick();
-        try testing.expect(k.rt().failed == null);
-        k.close();
-        try testing.expectEqualStrings(want, try keyDump(a, st.backend()));
-    }
+    try testing.expect(!std.mem.eql(u8, want, try keyDump(a, mem2.backend())));
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(mem2.backend(), .{ .ctx = w })) == null);
+    try testing.expect(k.ix.?.behind() > 0);
+    k.rt().kick();
+    try testing.expect(k.rt().failed == null);
+    k.close();
+    try testing.expectEqualStrings(want, try keyDump(a, mem2.backend()));
     try testing.expectEqual(calls, w.wallet.calls); // the signer was never asked
 }
 
@@ -3310,4 +3271,74 @@ test "K-5 (was racing): a subscription ended between a ping's CHECK and its COMM
     try testing.expectEqualSlices(u8, tip, try w.tip());
     try testing.expect((try w.store().taken(a, "chain", tx)) == null);
     try refusedAs(try w.rt.check(a, p), 403, "ERR_NOT_SUBSCRIBED");
+}
+
+// ---------------------------------------------------------------- the replay (tests only)
+//
+// A log's entries exactly as written into another store, with the records they name, before a
+// runtime with no wallet processes the log again. A replay needs no signer and no re-verification:
+// each request and event entry carries its `door` (what CHECK established), so the records it names
+// and the blocks its checks stored are copied beside it, and the step runs from them. Entry by entry:
+// each appended, then `rt` processes it and makes the one write (index.zig), as the instance wrote it.
+fn copyLog(a: std.mem.Allocator, src: Store, dst: Store, rt: *scheduler.Runtime) !void {
+    const g = try logm.genesisOf(a, src);
+    // The system tree the genesis booted from (issue #4): pre-filled, not carried by any entry.
+    if (Value.cidOf(g.get("tree"))) |t| try copyTree(a, src, dst, t);
+    // #141: the records the genesis's heads name (an image's installed apps), pre-filled too: each
+    // record and every record it links (program records); git trees and raw modules as above.
+    if (g.get("heads")) |hs| if (hs == .map) for (hs.map) |h| if (Value.cidOf(h.value)) |c| try copyRecords(a, src, dst, c);
+    for (try src.logFrom(a, 0)) |c| {
+        const e = (try src.get(a, c)) orelse return error.NotFound;
+        if (!logm.isLogEntry(e)) return error.BadSignature; // not a format-13 entry
+        for ([_][]const u8{ "genesis", "event", "request" }) |k| if (Value.cidOf(e.get(k))) |x| {
+            const b = (try src.bytes(a, x)) orelse return error.NotFound;
+            try dst.putBlock(x, b);
+        };
+        // What CHECK established: the blocks the checks stored (the record the entry names is the
+        // package as they handed it back; the one as received, `door.received`, is not stored).
+        if (e.get("door")) |d| if (d == .map) {
+            if (d.get("blocks")) |bs| if (bs == .array) for (bs.array) |b| if (Value.cidOf(b)) |bc| {
+                const bytes = (try src.bytes(a, bc)) orelse return error.NotFound;
+                try dst.putBlock(bc, bytes);
+            };
+        };
+        switch (try dst.logAppend(a, e)) {
+            .ok => |got| if (!std.mem.eql(u8, got, c)) return error.CopiedToDifferentCid,
+            .rejected => return error.Rejected,
+        }
+        rt.kick();
+        if (rt.failed) |err| return err;
+    }
+}
+
+/// A dag-cbor record and every record it links, as the source holds them (git trees by copyTree;
+/// raw blocks — modules — are the caller's to copy whole before).
+fn copyRecords(a: std.mem.Allocator, src: Store, dst: Store, c: []const u8) anyerror!void {
+    const codec = cidm.codecOf(c);
+    if (codec == cidm.GIT_RAW) return copyTree(a, src, dst, c);
+    if (codec != cidm.DAG_CBOR or try dst.has(c)) return;
+    const b = (try src.bytes(a, c)) orelse return error.NotFound;
+    try dst.putBlock(c, b);
+    try copyLinks(a, src, dst, cbor.decode(a, b) catch return);
+}
+
+fn copyLinks(a: std.mem.Allocator, src: Store, dst: Store, v: Value) anyerror!void {
+    switch (v) {
+        .cid => |c| try copyRecords(a, src, dst, c),
+        .array => |xs| for (xs) |x| try copyLinks(a, src, dst, x),
+        .map => |es| for (es) |e| try copyLinks(a, src, dst, e.value),
+        else => {},
+    }
+}
+
+/// A git tree and everything under it (blobs, subtrees, gitlinked records the source holds).
+fn copyTree(a: std.mem.Allocator, src: Store, dst: Store, t: []const u8) !void {
+    if (try dst.has(t)) return;
+    const b = (try src.bytes(a, t)) orelse return error.NotFound;
+    try dst.putBlock(t, b);
+    for (try tree.parseTree(a, b)) |e| switch (e.mode) {
+        .dir => try copyTree(a, src, dst, e.cid),
+        .module => if (try src.bytes(a, e.cid)) |x| try dst.putBlock(e.cid, x),
+        else => if (!(try dst.has(e.cid))) try dst.putBlock(e.cid, (try src.bytes(a, e.cid)) orelse return error.NotFound),
+    };
 }

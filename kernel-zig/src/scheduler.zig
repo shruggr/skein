@@ -450,17 +450,10 @@ pub const Runtime = struct {
         invalid: []const u8,
     };
 
-    /// CHECK over the runtime's own state (the Node host: CHECK then COMMIT in order on the instance's worker).
+    /// CHECK over the runtime's own state.
     pub fn check(rt: *Runtime, a: std.mem.Allocator, arrival: Value) !CheckOut {
         try rt.loadGenesis();
         return rt.checkIn(a, rt.store, rt.genesis, arrival);
-    }
-
-    /// CHECK over `view`, a committed view of the instance's state (#158: `skein-kernel host` runs it
-    /// on any worker, beside the instance's step): nothing of the runtime's working state is read.
-    pub fn checkOver(rt: *Runtime, a: std.mem.Allocator, view: Store, arrival: Value) !CheckOut {
-        const g: ?Value = if ((try view.logTip(a)) != null) logm.genesisOf(a, view) catch null else null;
-        return rt.checkIn(a, view, g, arrival);
     }
 
     /// The package as the checks hand it on: the record (kind "request"), who it is from, what they
@@ -1250,9 +1243,8 @@ pub const Runtime = struct {
         }
     }
 
-    // Per thread (#158: `skein-kernel host` steps instances on a pool of workers): the message of
-    // the error the entry being processed on this thread failed with.
-    threadlocal var last_error: []const u8 = "";
+    // The message of the error the entry being processed failed with.
+    var last_error: []const u8 = "";
     fn errText(rt: *Runtime, err: anyerror) []const u8 {
         _ = rt;
         return if (last_error.len > 0) last_error else @errorName(err);
@@ -2669,13 +2661,6 @@ pub const Runtime = struct {
     pub fn call(rt: *Runtime, a: std.mem.Allocator, prog: []const u8, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64) !CallResult {
         try rt.loadGenesis();
         return (try rt.callIn(a, rt.store, rt.genesis, prog, func, arg, caller, now, .{})).result;
-    }
-
-    /// The same call (#40) over `view`, a store other than the runtime's (#158: `skein-kernel host`
-    /// runs a call on any worker against the state as committed).
-    pub fn callOver(rt: *Runtime, a: std.mem.Allocator, view: Store, prog: []const u8, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64) !CallResult {
-        const g: ?Value = if ((try view.logTip(a)) != null) logm.genesisOf(a, view) catch null else null;
-        return (try rt.callIn(a, view, g, prog, func, arg, caller, now, .{})).result;
     }
 
     /// How a call runs: a plain call; a check's (`seed`: the arrival record's CID — the

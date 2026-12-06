@@ -2,10 +2,10 @@
 
 The skein kernel in Zig: the block store, the input log, the index (IPLD maps in the store and one
 state record), the scheduler, the kernel's tables (objects, heads, the route table, the grants),
-the WASI preview1 imports and the `skein` imports. It runs wasm programs through wasmtime's C API
-natively (`skein-kernel host`, one process for every instance of a host, RocksDB) and builds for
-`wasm32-freestanding` (the wasm kernel the Node host loads on a worker per instance). The same log
-gives the same entries, records, CIDs, derived state and fuel on every replay.
+the WASI preview1 imports and the `skein` imports. It builds for `wasm32-freestanding`: the wasm
+kernel the Go host embeds (gohost/kernelwasm), its engine and store the host's imports. Its unit
+tests run natively, programs on wasmtime's C API, stores in memory. The same log gives the same
+entries, records, CIDs, derived state and fuel on every replay.
 
 **skein next (store format 12, 2026-11-13; plans/skein-next/SPEC.md).** An instance is a log, a
 store, a route table with roles, and programs. An arrival earns its entry in one of two ways: its
@@ -30,7 +30,7 @@ kernel up to v0.9.1 and are history until they are rewritten.
 See plans/skein-next/build-K.md, "THE INTERFACE AS BUILT" (the planner's copy), and the source:
 src/log.zig (records, entries, genesis), src/dispatch.zig (rows), src/grants.zig (roles),
 src/door.zig (signature schemes), src/scheduler.zig (CHECK, COMMIT, the handler contract,
-`checkOutValue` / `commitOutValue`), src/host.zig and src/web.zig (the frames), src/program.zig
+`checkOutValue` / `commitOutValue`), src/web.zig (the frames), src/program.zig
 (the import table).
 
 ## Build
@@ -38,36 +38,31 @@ src/door.zig (signature schemes), src/scheduler.zig (CHECK, COMMIT, the handler 
 Zig 0.16.0 is pinned by the repo's `mise.toml` (`mise install`, then prefix
 commands with `mise exec --` or activate mise).
 
-- **wasmtime**: the C API release, not vendored. `scripts/wasmtime-c-api.sh`
-  (from the repo root) downloads this machine's release (v49.0.1, x86_64 or
-  aarch64, Linux or macOS) into `~/.local/wasmtime-c-api/`, where `build.zig`
-  looks by default (`wasmtime-v49.0.1-<arch>-<os>-c-api`); `-Dwasmtime=<dir>`
-  or `$WASMTIME_C_API` name another directory. The static `libwasmtime.a` is
-  linked: the binary needs nothing of it at run time.
-- **SQLite**: the system `libsqlite3` (3.38 or later, for JSON1).
-- **RocksDB** (#158, the one-process kernel's store, `rocksdb_store.zig`): the
-  system `librocksdb` through its C API (`rocksdb/c.h`), linked as sqlite3 is
-  (`linkSystemLibrary("rocksdb")`). Built and tested here against 11.1.1
-  (Arch's `rocksdb`: `/usr/include/rocksdb/c.h`, `/usr/lib/librocksdb.so`). The
-  binary links the shared library, so it runs only where that same major
-  version is installed: **a host's binary is built on that host** (below).
-  The C functions used were chosen from those long in the C API (column
-  families, write batches, pinned gets, iterators with an upper bound, LRU
-  cache, bloom filter, `flush_wal`); not checked against 10.1.3's header. Not
-  in the browser build.
+- **wasmtime** (the tests' engine only): the C API release, not vendored.
+  `scripts/wasmtime-c-api.sh` (from the repo root) downloads this machine's
+  release (v49.0.1, x86_64 or aarch64, Linux or macOS) into
+  `~/.local/wasmtime-c-api/`, where `build.zig` looks by default
+  (`wasmtime-v49.0.1-<arch>-<os>-c-api`); `-Dwasmtime=<dir>` or
+  `$WASMTIME_C_API` name another directory. The static `libwasmtime.a` is
+  linked into the test binary.
 - **skein-sdk** (by tag URL and hash in `build.zig.zon`): the codecs (`cid`,
   `cbor`, `mst`, `secp`); no `chain` module (plan-facts-index step 3: the host
   chain's tracker is gone and the BEEF check is the chain app's), so bsvz is
   not fetched for the kernel. `-Dwallet=false`: the
   wallet module is never built. Zig fetches it on the first build into
   `kernel-zig/zig-pkg/` (git-ignored; nothing to set up or link: a clean clone
-  builds with the toolchain, the two system libraries and wasmtime).
+  builds with the toolchain, and its tests with wasmtime).
 
 ```
 cd kernel-zig
-zig build --release          # zig-out/bin/skein-kernel (ReleaseSafe)
-zig build test               # unit tests, incl. test/fixtures.json made by src/runtime's formats
+zig build --release          # zig-out/web/skein-kernel.wasm and zig-out/auth/skein-auth.wasm (ReleaseSafe)
+zig build web --release      # the kernel alone; `zig build auth --release` the auth module alone
+zig build test               # unit tests, incl. the frozen vectors in test/fixtures.json
 ```
+
+A build without `--release` is a DEBUG build (about 2.2× the size and slower); everything that runs
+the wasm kernel — the Go host's copy (`gohost/kernelwasm/update.sh`), the tests — runs the release
+build.
 
 wasmtime's compilation cache (`~/.cache/wasmtime`) is on: a cache of machine
 code for module bytes, not state. `SKEIN_WASMTIME_CACHE=0` turns it off.
