@@ -59,6 +59,7 @@ type world struct {
 	c       *chaintest.Chain
 	p       *pool.Pool
 	f       atomic.Pointer[Follower]
+	mu      sync.Mutex // ins: written by boot, read by the follower's loop
 	ins     []Instance
 	stopped sync.Map
 	pings   atomic.Int64
@@ -101,7 +102,11 @@ func (w *world) follower() *Follower {
 	if old := w.f.Load(); old != nil {
 		old.Close()
 	}
-	f, err := New(Config{Pool: w.p, Instances: func() ([]Instance, error) { return w.ins, nil },
+	f, err := New(Config{Pool: w.p, Instances: func() ([]Instance, error) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return append([]Instance(nil), w.ins...), nil
+	},
 		Stopped: func(h string) bool { _, ok := w.stopped.Load(h); return ok }})
 	if err != nil {
 		w.t.Fatal(err)
@@ -123,7 +128,9 @@ func (w *world) boot(h string) {
 	if _, err := w.p.Boot(w.ctx, h, src, fixture.TxstatusArgs(w.t, src, h)); err != nil {
 		w.t.Fatal(err)
 	}
+	w.mu.Lock()
 	w.ins = append(w.ins, Instance{Handle: h, Apps: []string{"txstatus"}})
+	w.mu.Unlock()
 }
 
 func (w *world) request(method, path string, body []byte) map[string]any {
