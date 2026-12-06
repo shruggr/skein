@@ -71,8 +71,9 @@ func (c *call) ready() error {
 	return c.ctx.Err()
 }
 
-// frame: one frame; its notices to the sink whatever it answered. always: run even if ctx is done
-// (housekeeping inside a turn already held).
+// frame: one frame; its notices to the sink whatever it answered (the kernel raised only what a
+// save made: Config.Notices). always: run even if ctx is done (housekeeping inside a turn already
+// held).
 func (c *call) frame(always bool, f func() (kernel.Reply, error)) (kernel.Reply, error) {
 	if c.done {
 		return kernel.Reply{}, ErrDone

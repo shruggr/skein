@@ -49,7 +49,7 @@ func TestTxstatusAndOverlay(t *testing.T) {
 			if n := sp.count(sp.writers, tsHandle); n != 3 {
 				t.Errorf("ts: %d writers of the set", n)
 			}
-			if n := rows(t, p, tsHandle); n != 11 { // the default image's 5 and txstatus's 6
+			if n := rows(t, p, tsHandle); n != 12 { // the default image's 5 and txstatus's 7
 				t.Errorf("ts: %d rows", n)
 			}
 			ov, err := m.Create(bg, "ov1", l.ov)
@@ -113,7 +113,7 @@ func TestInsideEntry(t *testing.T) {
 	if n := s.count(s.writers, "inside"); n != 2 {
 		t.Errorf("%d writers: want clearLeftover's and one skein_boot", n)
 	}
-	if n := rows(t, p, "inside"); n != 11 {
+	if n := rows(t, p, "inside"); n != 12 {
 		t.Errorf("%d rows", n)
 	}
 }

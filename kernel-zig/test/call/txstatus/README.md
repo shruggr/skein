@@ -4,7 +4,7 @@ The smallest app that proves the chain slice end to end: a submit whose BEEF the
 validates, a subscription to the transaction's chain fact, the ping that records its status, and a read
 of what it recorded. And a read of ANOTHER instance as a condition of the commit: `/txstatus/say`
 states a fact on one instance, `/txstatus/peek` on another reads it through the one read with a
-source, records it, and `/txstatus/peeked/…` reads it back. Source `txstatus.zig`, manifest `etc/app.json`, module `bin/txstatus.wasm`
+source, records it, and `/txstatus/peeked/…` reads it back. `/txstatus/await` waits for a fact of its own instance. Source `txstatus.zig`, manifest `etc/app.json`, module `bin/txstatus.wasm`
 (committed; `./build.sh` rebuilds it, as `../build-next.sh` builds `next.wasm`). The kernel's own test
 is `src/runtime_test.zig`, "the fixture app txstatus".
 
@@ -19,7 +19,7 @@ this folder as {path, mode, blob}>}` (the files' git blobs put in store `src` fi
 Or, as `gohost/host/helpers_test.go` boots a test app, by blocks: put `bin/txstatus.wasm` as a raw
 block; the program `{kind: "program", name: "txstatus", app: "txstatus", code: {wasm: <cid>}, inputs:
 {}, services: [], description}`; the app `{kind: "app", name: "txstatus", programs: {txstatus:
-<program>}}`; the genesis `{kind: "genesis", identity, handle, domain, routes: <the six rows of
+<program>}}`; the genesis `{kind: "genesis", identity, handle, domain, routes: <the seven rows of
 etc/app.json>, heads: {"txstatus/app": <app>}, services: {"txstatus": ["chain"]}}`; append entry 0
 `{kind: "log", prev: null, n: 0, time, genesis}`; then open and start the writer.
 
@@ -39,6 +39,7 @@ its place key, bytes).
 | read `GET /txstatus/tx/<txid hex>`, role anyone, handler `txstatus.read` | reads this instance's own latest `txstatus/tx/<txid>` and `txstatus/status/<txid>` | `200` dag-cbor `{txid, submitted: bool, status: text \| null, height: int \| null}`; `404` `{txid, error}` when it holds neither |
 | request `POST /txstatus/say`, role anyone, checks `txstatus.admits`; handler `txstatus.say` | the body dag-cbor `{name, value}`, `name` under `txstatus/`. The handler emits the fact `<name>` `{value}` | `200` dag-cbor `{fact: <name>}`; `400` `{error}` (a name not under `txstatus/`; nothing emitted); `400 ERR_EMPTY` (empty body) |
 | request `POST /txstatus/peek`, role anyone, checks `txstatus.peeks`; handler `txstatus.peeked` | the body dag-cbor `{source: <an instance handle>, name: <a fact name>}`. The check reads `events {source, name, latest: true}` (the one read with a source: the host notes it as a condition of the commit) and puts `{source, name, version, cid, record}` as this instance's block, named (`door.blocks`). The handler emits the fact `txstatus/peeked/<source>/<name>` with those five fields | `200` dag-cbor `{fact: "txstatus/peeked/<source>/<name>", version: <bytes>}`; refused at CHECK `404 ERR_NO_FACT` (the source holds no such fact), `404 ERR_NO_SOURCE` (the read failed: no such source; reason the import's error), `400 ERR_PEEK_BODY` |
+| request `POST /txstatus/await`, role anyone, checks `txstatus.admits`; handler `txstatus.awaited` | the body dag-cbor `{name}`, `name` under `txstatus/`. The handler awaits the fact `<name>` of this instance: the request waits (COMMIT answers `waiting`) and is answered by the kernel's `answered` notice once a later entry's step emits that fact and its write is saved | `200` dag-cbor `{fact: <name>, record: <the fact's record>}`; `400` `{error}` (a name not under `txstatus/`); `400 ERR_EMPTY` (empty body) |
 | read `GET /txstatus/peeked/<source>/<name>`, role anyone, handler `txstatus.peekedRead` | reads this instance's own latest `txstatus/peeked/<source>/<name>` | `200` dag-cbor `{source, name, version, cid, record}`; `404` `{error}` when it holds none |
 
 ## Driving the peek (Go)

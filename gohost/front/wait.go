@@ -11,9 +11,11 @@ import (
 )
 
 // The `answered` waiters: a request whose COMMIT returned with its thread still waiting waits for the
-// kernel's `answered` notice of that thread (kernel-zig/src/scheduler.zig:2008-2014, :3205-3215:
-// {entry, thread, state, answer?}), keyed by (instance, thread). A waiter is registered inside the
-// commit's job, before the instance's turn is handed on, so no later job's notice can come first.
+// kernel's `answered` notice of that thread (kernel-zig/src/scheduler.zig step, handOverAnswered,
+// answeredValue: {entry, thread, state, answer?}), keyed by (instance, thread). The kernel hands it
+// over only after the save that brought the thread to rest (its outbox), so a waiter is never
+// answered from a write rolled back. A waiter is registered inside the commit's job, before the
+// instance's turn is handed on, so no later job's notice can come first.
 
 type waitKey struct {
 	handle string

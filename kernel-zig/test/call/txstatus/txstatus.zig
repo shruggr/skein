@@ -3,7 +3,8 @@
 //! whose BEEF the host's chain service validates, a subscription to the transaction's chain fact, the
 //! ping that records its status, and a read of what it recorded. And, for a read of ANOTHER instance
 //! as a condition of the commit: a route that states a fact (say) and one whose check reads another
-//! instance's latest fact through the one read with a source (peek), recorded and read back. Written against the raw `skein`
+//! instance's latest fact through the one read with a source (peek), recorded and read back. And a
+//! request that waits for a fact of its own instance (await). Written against the raw `skein`
 //! imports and the SDK's dag-cbor codec only, as test/call/next.zig.
 //!
 //! As a call (input kind "call"), by `fn`:
@@ -36,6 +37,10 @@
 //!   peeked     the peek row's handler: the block its check named (door.blocks[0]) {source, name,
 //!              version, cid, record}; emits the fact txstatus/peeked/<source>/<name> {source, name,
 //!              version, cid, record}, answers {status: 200, body: dag-cbor {fact, version}}
+//!   awaited    the await row's handler: the body dag-cbor {name}, `name` under txstatus/ (else
+//!              {status: 400, body: {error}}); awaits the fact <name> of this instance (the request
+//!              waits); resumed when it lands, answers {status: 200, body: dag-cbor {fact: <name>,
+//!              record: <the fact's record>}}
 const std = @import("std");
 const cbor = @import("cbor");
 const Value = cbor.Value;
@@ -46,6 +51,7 @@ const sk = struct {
     extern "skein" fn put(data: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn emit(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn await(x: [*]const u8, len: u32) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
 };
@@ -191,6 +197,26 @@ pub fn main() u8 {
         var b = cbor.MapBuilder.init(a);
         b.put("fact", cbor.string(name)) catch fail("oom");
         answer(a, 200, b.value());
+        return 0;
+    }
+    if (std.mem.eql(u8, func, "awaited")) {
+        // Resumed: the fact landed (`event` {event: <its record's CID>, box: <the name>, place}).
+        if (in.get("event")) |ev| {
+            var b = cbor.MapBuilder.init(a);
+            b.put("fact", ev.get("box") orelse Value.null) catch fail("oom");
+            b.put("record", getValue(a, Value.cidOf(ev.get("event")) orelse fail("no event"))) catch fail("oom");
+            answer(a, 200, b.value());
+            return 0;
+        }
+        const body = cbor.decode(a, Value.bytesOf(args.get("body")) orelse "") catch Value.null;
+        const name = if (body == .map) Value.str(body.get("name")) orelse "" else "";
+        if (!std.mem.startsWith(u8, name, "txstatus/")) {
+            var e = cbor.MapBuilder.init(a);
+            e.put("error", cbor.string("await: the body is dag-cbor {name: <a name under txstatus/>}")) catch fail("oom");
+            answer(a, 400, e.value());
+            return 0;
+        }
+        if (sk.await(name.ptr, @intCast(name.len)) < 0) fail("await");
         return 0;
     }
     if (std.mem.eql(u8, func, "peeked")) {

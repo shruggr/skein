@@ -1334,6 +1334,61 @@ test "skein next: await on a fact's name — the thread resumes once when the fa
     try testing.expectEqual(@as(usize, 1), w.answered.items.len);
 }
 
+test "Q-T6: what a COMMIT raised leaves only after its save — a waiting request woken by an entry whose write loses a condition (-3, again store) or fails is not answered and nothing is emitted; again head runs nothing; the commit that lands answers it once, its emits with it" {
+    // again store: rolled back in place; the same arrival checked and committed again answers it once.
+    {
+        const w = try world(true);
+        defer w.deinit();
+        const a = w.a();
+        w.rt.peers.emit = World.emit_;
+        const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "q1"));
+        try testing.expectEqualStrings("waiting", c.state);
+        const arr = try w.arrival(try signedBy(a, kk().stranger, "/ping", "", "q2"), 0);
+        const ck = try w.rt.check(a, arr);
+        w.mem.condition_lost = true;
+        try expectAgain(try w.commit(ck.ready), .store);
+        try testing.expectEqual(@as(usize, 0), w.answered.items.len);
+        try testing.expectEqual(@as(usize, 0), w.emits);
+        try testing.expectEqualStrings("waiting", (try w.rt.answerOf(a, c.thread.?)).state);
+        const o = try w.commit((try w.rt.check(a, arr)).ready);
+        try testing.expect(o == .committed);
+        try testing.expectEqual(@as(usize, 1), w.answered.items.len);
+        try testing.expectEqualSlices(u8, c.thread.?, w.answered.items[0].thread);
+        try testing.expect(w.emits >= 1);
+    }
+    // again head: refused before anything is written; nothing runs, nothing is raised.
+    {
+        const w = try world(true);
+        defer w.deinit();
+        const a = w.a();
+        w.rt.peers.emit = World.emit_;
+        const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "q3"));
+        try testing.expectEqualStrings("waiting", c.state);
+        const ck = try w.check(try signedBy(a, kk().stranger, "/ping", "", "q4"));
+        _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "moves the head", "q5"));
+        const emits = w.emits;
+        try expectAgain(try w.commit(ck.ready), .head);
+        try testing.expectEqual(@as(usize, 0), w.answered.items.len);
+        try testing.expectEqual(emits, w.emits);
+    }
+    // A failed save (the store refuses the write): nothing answered, nothing emitted.
+    {
+        const w = try world(true);
+        defer w.deinit();
+        const a = w.a();
+        w.rt.peers.emit = World.emit_;
+        const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "q6"));
+        try testing.expectEqualStrings("waiting", c.state);
+        const ck = try w.check(try signedBy(a, kk().stranger, "/ping", "", "q7"));
+        w.mem.refuse_at = w.mem.moved.items.len;
+        w.mem.refuse_with = error.Store;
+        const o = try w.commit(ck.ready);
+        try testing.expect(o == .failed);
+        try testing.expectEqual(@as(usize, 0), w.answered.items.len);
+        try testing.expectEqual(@as(usize, 0), w.emits);
+    }
+}
+
 /// The `v` of a next/ping record (dag-cbor bytes or a decoded value).
 fn pingV(v: Value) []const u8 {
     return Value.str(v.get("v")) orelse "?";

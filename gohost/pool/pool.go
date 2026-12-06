@@ -73,8 +73,9 @@ type Config struct {
 	Chain Chain
 	// Notices: THE ONE PATH of every notice. Called after every frame that raised any, on the
 	// frame's goroutine, in the order the kernel raised them, whatever the frame answered (the
-	// kernel raises an emit only after its save, and an `answered` names an entry already in the
-	// log). For a writer it is called INSIDE the instance's turn, so one instance's notices reach it
+	// kernel raises an emit and an `answered` only after the save that made them, from its outbox:
+	// a COMMIT that answered `again` or `failed` raised none of its own). For a writer it is called
+	// INSIDE the instance's turn, so one instance's notices reach it
 	// in the kernel's order; a writer frame that failed a save or whose kernel died ends its notices
 	// with a "failed" one. It must not block and must not call the pool. Nil: dropped.
 	Notices func(handle string, ns []Notice)

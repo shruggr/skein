@@ -427,8 +427,8 @@ thread's origin; `rested()` steps its awaiters with `resolved`.
 `answer {entry, wait: ms}` → `{thread, state: "finished", answer: bytes}` |
 `{thread, state: "errored", error}` when the request's thread comes to rest
 for good — at once if it has; else the frame is parked, and the scheduler's
-`on_answer` (called the moment the thread's last update is written, before
-what its step routed runs) replies — or, `wait` ms on, `{thread?, state}` as
+`on_answer` (handed over from the outbox, with the emits, once the write that
+brought the thread to rest is saved; never for a write rolled back) replies — or, `wait` ms on, `{thread?, state}` as
 it stands (`waiting`, or `pending`: not processed yet). `serve`'s poll sleeps
 until the earliest parked bound. The host holds a synchronous client on it
 (`src/host/frontdoor.ts`).

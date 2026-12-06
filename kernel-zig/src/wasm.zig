@@ -251,7 +251,8 @@ fn pChain(_: *anyopaque, a: std.mem.Allocator, req: Value) anyerror!scheduler.Pe
 }
 
 
-/// A request's thread came to rest after its `commit` was answered: the `answered` notice.
+/// A request's thread came to rest after its `commit` was answered: the `answered` notice, raised
+/// from the outbox once the write that brought it to rest is saved (as `emit`).
 fn pOnAnswer(_: *anyopaque, thread: []const u8, entry: []const u8) void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();

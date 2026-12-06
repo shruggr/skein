@@ -191,6 +191,65 @@ func TestRerunPing(t *testing.T) {
 	})
 }
 
+// What a commit raised reaches the sink only after its save (Q-T6): a request waiting (/await) is
+// woken by a /ping whose save loses a condition (`again`, kind store) or fails (ERR_NOT_APPENDED);
+// no `answered` and no `emit` of the lost attempt reaches the sink. The commit that lands raises one
+// `answered` for the waiter and one `emit`; past the reruns' bound (ErrContended) none at all.
+func TestRerunAnswersAfterSave(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		for _, c := range []struct {
+			name       string
+			fail       func(string) error
+			landed     bool
+			wantReruns int
+		}{
+			{"again-store-once", failNth("a", 1, 1, &store.Refused{Key: []byte("k")}), true, 1},
+			{"failed-save-once", failNth("a", 1, 1, errDisk), true, 0},
+			{"again-store-always", failNth("a", 1, 0, &store.Refused{Key: []byte("k")}), false, 0},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				f := &faulty{Engine: mem.New()}
+				p, rec := newPool(t, e, f, Config{Size: 1})
+				makeInstance(t, p, "a")
+				w := committed(commit(t, p, "a", "/await"))
+				if w["state"] != "waiting" {
+					t.Fatalf("%v", w)
+				}
+				emits := len(rec.of("a", "emit"))
+				ping := check(t, p, "a", "/ping")
+				f.set(c.fail, nil)
+				var out Committed
+				err := p.Job(context.Background(), "a", func(wr *Writer) (err error) {
+					out, err = ping.in(wr)
+					return err
+				})
+				f.set(nil, nil)
+				ans := rec.of("a", "answered")
+				gotEmits := len(rec.of("a", "emit")) - emits
+				if !c.landed {
+					if !errors.Is(err, ErrContended) {
+						t.Fatalf("%v", err)
+					}
+					if len(ans) != 0 || gotEmits != 0 {
+						t.Fatalf("a commit never saved raised %d answered, %d emits", len(ans), gotEmits)
+					}
+					return
+				}
+				if err != nil || committed(out) == nil || out.Reruns != c.wantReruns {
+					t.Fatalf("%+v %v", out, err)
+				}
+				if len(ans) != 1 || gotEmits != 1 {
+					t.Fatalf("%d answered, %d emits: want one of each, from the commit that saved", len(ans), gotEmits)
+				}
+				m, _ := dagcbor.Map(ans[0].V)
+				if !m["thread"].(cid.Cid).Equals(w["thread"].(cid.Cid)) || m["state"] != "finished" {
+					t.Fatalf("%v", m)
+				}
+			})
+		}
+	})
+}
+
 // latestOf: the latest event of name in h's index ({name, place, cid, record}).
 func latestOf(t testing.TB, p *Pool, h, name string) map[string]any {
 	t.Helper()
