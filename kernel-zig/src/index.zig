@@ -29,11 +29,15 @@
 //                                                                then a 0) and its place (0.8.0): the step
 //                                                                number of the update listing it (its `ord`),
 //                                                                the record's index in `emitted`, the thread)
+//   d taken     source ‖ 0 ‖ fact          → {version, entry}    (the chain slice: per source and fact, the
+//                                                                version the last ping entry took — its
+//                                                                door.read — and that entry; a ping is
+//                                                                logged only for a newer version)
 //   o on        name ‖ 0 ‖ seq             → update CID          (0.5.2: the subscriptions the steps made,
 //                                                                on.zig — an `on` puts its update at the name
 //                                                                and its seq, an `off` deletes every key under
 //                                                                the name whose update names its app)
-//   m meta      "format"                   → 14                  (this index's format)
+//   m meta      "format"                   → 15                  (this index's format)
 //               "steps"                    → the greatest `ord`  (0.8.0: the instance's step number so far)
 //
 // Every map is a function of the log (the derivation is sqlite.ts's, key for key): two runtimes
@@ -132,6 +136,7 @@ pub const Map = enum(u8) {
     heads,
     events,
     on,
+    taken,
     meta,
 
     /// The map's tag: the first byte of each of its keys.
@@ -148,6 +153,7 @@ pub const Map = enum(u8) {
             .heads => 'h',
             .events => 'v',
             .on => 'o',
+            .taken => 'd',
             .meta => 'm',
         };
     }
@@ -168,7 +174,10 @@ pub const Map = enum(u8) {
 /// index trees; the pointer `log` names the log's tip; an entry is written with its processing in one
 /// write; the signer's answers are pointers of their own. A store written before format 14 (a `state`
 /// pointer) is refused: this kernel does not read it.
-pub const FORMAT: i64 = 14;
+/// 15 = the chain slice (2026-12-05): no chain stage, no service events (`delivered` gone); every
+/// event entry is a ping naming what it read (door.read) and the `taken` map (tag `d`) keeps, per
+/// source and fact, the version taken; a request entry may name a transaction (door.tx).
+pub const FORMAT: i64 = 15;
 
 /// Whether a store's open logs its refusal (format_test.zig turns it off: the zig test runner fails
 /// a test that logs an error, and that test asserts the refusal itself).
@@ -490,7 +499,7 @@ pub const Index = struct {
         const e = try ix.blockValue(s, c);
         const n = Value.intOf(e.get("n")) orelse return error.BadLog;
         if (n != ix.pos.tip_n + 1) return error.BadLog;
-        try ix.importEntry(@intCast(n), c, try ix.uniqueOf(s, e));
+        try ix.importEntry(@intCast(n), c, try ix.uniqueOf(s, e), takenOf(e));
         ix.pos.tail_pos += 1;
         return true;
     }
@@ -1085,10 +1094,16 @@ pub const Index = struct {
     }
 
     /// A log entry at n into the index (and the record it is unique by, if any): it is the index's tip.
-    fn importEntry(ix: *Index, n: i64, cid: []const u8, uniq: ?[]const u8) !void {
+    fn importEntry(ix: *Index, n: i64, cid: []const u8, uniq: ?[]const u8, taken: ?TakenOf) !void {
         const a = ix.scratch();
         try ix.mapPut(.log, try cat(a, .{n}), .{ .cid = cid });
         if (uniq) |u| try ix.mapPut(.unique, u, .{ .cid = cid });
+        if (taken) |t| {
+            var m = cbor.MapBuilder.init(a);
+            try m.put("version", .{ .bytes = t.version });
+            try m.put("entry", .{ .cid = cid });
+            try ix.mapPut(.taken, try t.key(a), m.value());
+        }
         ix.pos.tip = Root.of(cid);
         ix.pos.tip_n = n;
     }
@@ -1126,6 +1141,7 @@ pub const Index = struct {
         .events = eventsFn,
         .sourceEvents = sourceEventsFn,
         .chainTx = chainTxFn,
+        .taken = takenFn,
         .subscribers = subscribersFn,
         .restingOn = restingOnFn,
         .lastStep = lastStepFn,
@@ -1293,9 +1309,48 @@ pub const Index = struct {
         if (!ok_prev or !ok_n or !ok_time) {
             return .{ .rejected = .{ .reason = .out_of_order, .message = try std.fmt.allocPrint(a, "log: entry #{d} does not extend the tip{s}", .{ n, if (ok_time) "" else " (stamped before it)" }) } };
         }
+        // The chain slice: a ping is logged only for a version newer than the one taken (COMMIT
+        // tests it first); refused here, nothing written.
+        const tk = takenOf(entry);
+        if (tk) |t| if (try ix.takenRead(a, t.source, t.fact)) |held| if (std.mem.order(u8, t.version, held.version) != .gt) {
+            return .{ .rejected = .{ .reason = .already_taken, .message = try std.fmt.allocPrint(a, "log: {s} {s}: the version is not newer than the one this instance took", .{ t.source, t.fact }) } };
+        };
         const cid = try ix.putValue(a, entry);
-        try ix.importEntry(@intCast(n), cid, uniq);
+        try ix.importEntry(@intCast(n), cid, uniq, tk);
         return .{ .ok = cid };
+    }
+
+    /// What a ping entry takes (its door.read): the source, the fact, the version.
+    const TakenOf = struct {
+        source: []const u8,
+        fact: []const u8,
+        version: []const u8,
+        fn key(t: TakenOf, a: std.mem.Allocator) ![]u8 {
+            return cat(a, .{ t.source, &[_]u8{0}, t.fact });
+        }
+    };
+
+    fn takenOf(entry: Value) ?TakenOf {
+        const r = (entry.get("door") orelse return null).get("read") orelse return null;
+        if (r != .map) return null;
+        return .{
+            .source = Value.str(r.get("source")) orelse return null,
+            .fact = Value.str(r.get("name")) orelse return null,
+            .version = Value.bytesOf(r.get("version")) orelse return null,
+        };
+    }
+
+    fn takenRead(ix: *Index, a: std.mem.Allocator, source: []const u8, fact: []const u8) !?storem.Taken {
+        const v = (try ix.mapGet(a, .taken, try cat(a, .{ source, &[_]u8{0}, fact }))) orelse return null;
+        return .{
+            .version = @constCast(Value.bytesOf(v.get("version")) orelse return error.BadIndex),
+            .entry = @constCast(Value.cidOf(v.get("entry")) orelse return error.BadIndex),
+        };
+    }
+
+    fn takenFn(ctx: *anyopaque, a: std.mem.Allocator, source: []const u8, fact: []const u8) anyerror!?storem.Taken {
+        const t = (try self(ctx).takenRead(self(ctx).scratch(), source, fact)) orelse return null;
+        return .{ .version = try a.dupe(u8, t.version), .entry = try a.dupe(u8, t.entry) };
     }
 
     fn stampNs(v: ?Value) i128 {

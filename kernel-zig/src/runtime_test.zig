@@ -1038,30 +1038,24 @@ test "skein next: a read row answers from CHECK; nothing is written" {
     try testing.expectEqual(blocks, w.mem.blocks.count());
 }
 
-test "skein next: an event checked and committed; its row's handler runs" {
-    const w = try world(true);
-    defer w.deinit();
+test "skein next: an event checked and committed; its row's handler runs (the chain slice: every event arrival is a ping, its fact read by the kernel)" {
+    var r = try ReadWorld.init();
+    defer r.deinit();
+    const w = r.w;
     const a = w.a();
-    var ev = cbor.MapBuilder.init(a);
-    try ev.put("kind", S("chain"));
-    try ev.put("height", cbor.int(7));
-    var arr = cbor.MapBuilder.init(a);
-    try arr.put("event", ev.value());
-    try arr.put("name", S("next/ev"));
-    try arr.put("time", try stamp(a, 99));
-    const c = try w.rt.check(a, arr.value());
+    try follow(w, "chain", "chain/tip", S("next/ev"), "fe1");
+    _ = try r.chain.putFact(a, "chain/tip", try be8(a, 1), try chainRec(a, "chain/tip", &.{.{ "height", cbor.int(7) }}));
+    const c = try w.rt.check(a, try pingArrival(w, "next/ev", "chain", "chain/tip"));
     try testing.expect(c == .ready);
     const o = try w.commit(c.ready);
     try testing.expect(o == .committed);
     const e = (try w.store().get(a, o.committed.entry)).?;
     try testing.expectEqualStrings("next/ev", Value.str(e.get("name")).?);
     try testing.expectEqualSlices(u8, Value.cidOf(e.get("event")).?, (try w.head("next/event")).?);
+    const pkg = (try w.store().get(a, Value.cidOf(e.get("event")).?)).?;
+    try testing.expectEqual(@as(i128, 7), pkg.get("record").?.get("height").?.int);
     // An event with no row: refused, nothing written.
-    var arr2 = cbor.MapBuilder.init(a);
-    try arr2.put("event", ev.value());
-    try arr2.put("name", S("other"));
-    try arr2.put("time", try stamp(a, 100));
-    try testing.expect((try w.rt.check(a, arr2.value())) == .refused);
+    try testing.expect((try w.rt.check(a, try pingArrival(w, "other", "chain", "chain/tip"))) == .refused);
 }
 
 // ---------------------------------------------------------------- replay
@@ -2647,6 +2641,9 @@ fn readRows(a: std.mem.Allocator) ![]const Value {
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srckeep") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.srckeep"}) }, .{ "handler", S("next.main.handle") }, .{ "frame", try query(a, &.{ .{ "source", S("peer") }, .{ "name", S("next/ping") }, .{ "latest", T } }) } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srcstep") }, .{ "role", S("user") }, .{ "handler", S("next.main.srcstep") }, .{ "frame", tip } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srcrecheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "recheck", S("next.main.srcevents") }, .{ "handler", S("next.main.handle") }, .{ "frame", tip } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/follow") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/heard") }, .{ "handler", S("next.main.event") } }),
+        try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/heardno") }, .{ "checks", try strs(a, &.{"next.main.reject"}) }, .{ "handler", S("next.main.event") } }),
     });
     return rs.items;
 }
@@ -2661,6 +2658,9 @@ const ReadWorld = struct {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const w = try World.init(testing.allocator, try readRows(arena.allocator()), true);
+        return with(w);
+    }
+    fn with(w: *World) !ReadWorld {
         const peer = try world(true);
         const chain = try testing.allocator.create(Mem);
         chain.* = Mem.init(testing.allocator);
@@ -2951,4 +2951,189 @@ test "chain slice (K-3): a replay of a log with submit entries, and a rebuild in
     try w.expectReplayAndRebuildSame();
     try testing.expectEqual(asked, w.chain_asked.items.len);
     try testing.expectEqual(@as(usize, 2), w.mem.txs.items.len);
+}
+
+// ---------------------------------------------------------------- the chain slice: subscriptions and the ping (K-4)
+//
+// A subscription is a fact the app emits, `<app>/subscription/<source>/<fact>` {route}; the host's
+// word {name: <route>, event: {source, fact}} only wakes the route. The kernel's own check (before the
+// app's) reads the subscription, then the fact from its source, and takes it only when newer than the
+// version this instance took last (the `taken` map, written with the entry).
+
+/// The app `next` states (route a text) or ends (route null) a subscription, by a /follow request.
+fn follow(w: *World, source: []const u8, fact: []const u8, route: Value, nonce: []const u8) !void {
+    const a = w.a();
+    var b = cbor.MapBuilder.init(a);
+    try b.put("source", S(source));
+    try b.put("fact", S(fact));
+    try b.put("route", route);
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/follow", try cbor.encode(a, b.value()), nonce));
+}
+
+/// A ping: {name: <route>, event: {source, fact}, time}.
+fn pingArrival(w: *World, route: []const u8, source: []const u8, fact: []const u8) !Value {
+    const a = w.a();
+    var ev = cbor.MapBuilder.init(a);
+    try ev.put("source", S(source));
+    try ev.put("fact", S(fact));
+    var m = cbor.MapBuilder.init(a);
+    try m.put("event", ev.value());
+    try m.put("name", S(route));
+    try m.put("time", try stamp(a, w.n));
+    w.n += 1;
+    return m.value();
+}
+
+/// A ping checked and committed.
+fn land(w: *World, arrival: Value) !void {
+    const c = try w.rt.check(w.a(), arrival);
+    if (c != .ready) {
+        if (c == .refused) std.debug.print("refused: {d} {s}\n", .{ c.refused.status, c.refused.reason });
+        return error.NotReady;
+    }
+    if ((try w.commit(c.ready)) != .committed) return error.NotCommitted;
+}
+
+fn refusedAs(c: scheduler.Runtime.CheckOut, status: i128, code: []const u8) !void {
+    if (c != .refused) {
+        std.debug.print("not refused: {s}\n", .{@tagName(c)});
+        return error.TestUnexpectedResult;
+    }
+    testing.expectEqual(status, c.refused.status) catch |e| {
+        std.debug.print("refused {d} {s}: {s}\n", .{ c.refused.status, c.refused.code orelse "-", c.refused.reason });
+        return e;
+    };
+    try testing.expectEqualStrings(code, c.refused.code.?);
+}
+
+test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer committed with door.read, the record kept and the taken map in the same write; the same version again 409; a skipped version is fine; another route 403; an ended subscription 403" {
+    var r = try ReadWorld.init();
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    const tx = "chain/tx/ab";
+    try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx)), 403, "ERR_NOT_SUBSCRIBED");
+    try follow(w, "chain", tx, S("next/heard"), "f1");
+    try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx)), 404, "ERR_NO_FACT");
+    try follow(w, "nobody", tx, S("next/heard"), "f2");
+    try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "nobody", tx)), 404, "ERR_NO_FACT");
+    // Version 1: READY names what it read and carries the record; COMMIT writes it.
+    const r1 = try r.chain.putFact(a, tx, try be8(a, 1), try chainRec(a, tx, &.{.{ "status", S("pending") }}));
+    const c1 = try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx));
+    try testing.expect(c1 == .ready);
+    const rd = c1.ready.get("read").?;
+    try testing.expectEqualStrings("chain", rd.get("source").?.string);
+    try testing.expectEqualStrings(tx, rd.get("name").?.string);
+    try testing.expectEqualSlices(u8, try be8(a, 1), Value.bytesOf(rd.get("version")).?);
+    try testing.expectEqualSlices(u8, r1, rd.get("cid").?.cid);
+    try testing.expect(!(try w.store().has(r1)));
+    const o1 = try w.commit(c1.ready);
+    try testing.expect(o1 == .committed);
+    const e1 = (try w.store().get(a, o1.committed.entry)).?;
+    const d1 = e1.get("door").?;
+    try testing.expectEqualSlices(u8, try cbor.encode(a, rd), try cbor.encode(a, d1.get("read").?));
+    try testing.expect(hasCidIn(d1.get("blocks").?.array, r1));
+    try testing.expect(try w.store().has(r1));
+    const pkg = (try w.store().get(a, (try w.head("next/event")).?)).?;
+    try testing.expectEqualStrings("pending", pkg.get("record").?.get("status").?.string);
+    try testing.expectEqualSlices(u8, try be8(a, 1), Value.bytesOf(pkg.get("version")).?);
+    // door.received: the ping as it arrived.
+    try testing.expect(d1.get("received") != null);
+    const tk = (try w.store().taken(a, "chain", tx)).?;
+    try testing.expectEqualSlices(u8, try be8(a, 1), tk.version);
+    try testing.expectEqualSlices(u8, o1.committed.entry, tk.entry);
+    // The same version again: 409 at CHECK.
+    try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx)), 409, "ERR_NOT_NEWER");
+    // Versions 2 and 3 land; two pings checked together take 3; the second is refused at COMMIT.
+    _ = try r.chain.putFact(a, tx, try be8(a, 2), try chainRec(a, tx, &.{.{ "status", S("seen") }}));
+    _ = try r.chain.putFact(a, tx, try be8(a, 3), try chainRec(a, tx, &.{ .{ "status", S("mined") }, .{ "height", cbor.int(800000) } }));
+    const ca = try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx));
+    const cb = try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx));
+    try testing.expect((try w.commit(ca.ready)) == .committed);
+    const tip = try w.tip();
+    const ob = try w.commit(cb.ready);
+    try testing.expect(ob == .refused);
+    try testing.expectEqualStrings("ERR_NOT_NEWER", ob.refused.code.?);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqualSlices(u8, try be8(a, 3), (try w.store().taken(a, "chain", tx)).?.version);
+    // Another route than the subscription names; an app check refusing after the kernel's passed.
+    _ = try r.chain.putFact(a, tx, try be8(a, 4), try chainRec(a, tx, &.{.{ "status", S("mined") }}));
+    try refusedAs(try w.rt.check(a, try pingArrival(w, "next/ev", "chain", tx)), 403, "ERR_NOT_SUBSCRIBED");
+    try follow(w, "chain", tx, S("next/heardno"), "f3");
+    try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heardno", "chain", tx)), 418, "ERR_NO");
+    // Ended: a later version of the subscription with route null.
+    try follow(w, "chain", tx, .null, "f4");
+    try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heardno", "chain", tx)), 403, "ERR_NOT_SUBSCRIBED");
+    try testing.expectEqualSlices(u8, try be8(a, 3), (try w.store().taken(a, "chain", tx)).?.version);
+}
+
+test "chain slice (K-4): a ping from another instance — its fact's version is its place; taken the same way" {
+    var r = try ReadWorld.init();
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    try follow(w, "peer", "next/ping", S("next/heard"), "fp1");
+    _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "pq1"));
+    try land(w, try pingArrival(w, "next/heard", "peer", "next/ping"));
+    const v1 = (try w.store().taken(a, "peer", "next/ping")).?.version;
+    try testing.expect(v1.len > 16);
+    try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "peer", "next/ping")), 409, "ERR_NOT_NEWER");
+    _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "pq2"));
+    try land(w, try pingArrival(w, "next/heard", "peer", "next/ping"));
+    try testing.expect(std.mem.order(u8, (try w.store().taken(a, "peer", "next/ping")).?.version, v1) == .gt);
+}
+
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 15 written" {
+    var r = try ReadWorld.init();
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    const base = try pingArrival(w, "next/heard", "chain", "chain/tip");
+    for ([_][]const u8{ "service", "place", "blocks" }) |k| {
+        const c = try w.rt.check(a, try withField(a, base, k, S("x")));
+        try testing.expect(c == .invalid);
+    }
+    const old = try withField(a, base, "event", try row(a, &.{ .{ "kind", S("chain") }, .{ "height", cbor.int(7) } }));
+    try testing.expect((try w.rt.check(a, old)) == .invalid);
+    const extra = try withField(a, base, "event", try row(a, &.{ .{ "source", S("chain") }, .{ "fact", S("chain/tip") }, .{ "record", cbor.int(1) } }));
+    try testing.expect((try w.rt.check(a, extra)) == .invalid);
+    const seg = try withField(a, base, "event", try row(a, &.{ .{ "source", S("a/b") }, .{ "fact", S("chain/tip") } }));
+    try testing.expect((try w.rt.check(a, seg)) == .invalid);
+    // A READY of a ping without its read.
+    try follow(w, "chain", "chain/tip", S("next/heard"), "g1");
+    _ = try r.chain.putFact(a, "chain/tip", try be8(a, 1), try chainRec(a, "chain/tip", &.{.{ "height", cbor.int(1) }}));
+    const c = try w.rt.check(a, try pingArrival(w, "next/heard", "chain", "chain/tip"));
+    try testing.expect((try w.commit(try withField(a, c.ready, "read", null))) == .invalid);
+    // A row field of the old shapes is refused by the row rule.
+    try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
+    // The store's format.
+    const f = (try w.mem.keys.get(a, "mformat")).?;
+    try testing.expectEqual(@as(i128, 15), (try cbor.decode(a, f)).int);
+}
+
+test "chain slice (K-4): a replay of a log with submit and ping entries, and a rebuild in place, reproduce the same keys — the taken map with them; no source read, the chain not asked" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var rows = std.array_list.Managed(Value).init(aa);
+    try rows.appendSlice(try readRows(aa));
+    try rows.appendSlice((try submitRows(aa))[(try startRows(aa)).len..]);
+    var sv = cbor.MapBuilder.init(aa);
+    try sv.put("next", try strs(aa, &.{"chain"}));
+    var r = try ReadWorld.with(try World.initFull(testing.allocator, rows.items, true, &.{}, sv.value()));
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    _ = try w.arrive(try plain(a, "/submit", "a BEEF"));
+    try follow(w, "chain", "chain/tx/01", S("next/heard"), "h1");
+    _ = try r.chain.putFact(a, "chain/tx/01", try be8(a, 1), try chainRec(a, "chain/tx/01", &.{.{ "status", S("pending") }}));
+    try land(w, try pingArrival(w, "next/heard", "chain", "chain/tx/01"));
+    _ = try r.chain.putFact(a, "chain/tx/01", try be8(a, 2), try chainRec(a, "chain/tx/01", &.{.{ "status", S("mined") }}));
+    try land(w, try pingArrival(w, "next/heard", "chain", "chain/tx/01"));
+    const asked = w.chain_asked.items.len;
+    const reads = r.chain.rows;
+    try w.expectReplayAndRebuildSame();
+    try testing.expectEqual(asked, w.chain_asked.items.len);
+    try testing.expectEqual(reads, r.chain.rows);
+    try testing.expectEqualSlices(u8, try be8(a, 2), (try w.store().taken(a, "chain", "chain/tx/01")).?.version);
 }

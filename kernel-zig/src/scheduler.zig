@@ -473,10 +473,95 @@ pub const Runtime = struct {
         /// The chain slice: what `chain.beef` validated — the BEEF's raw block (in `blocks`) and the
         /// txid the chain service answered. Only the kernel's chain check sets it.
         tx: ?Tx = null,
+        /// The chain slice: what a ping read (only the kernel's own ping check sets it).
+        read: ?Read = null,
     };
 
     /// The transaction a COMMIT names (READY.tx, door.tx): its BEEF's raw block CID and its txid.
     const Tx = struct { beef: []const u8, txid: []const u8 };
+
+    /// What a ping read (READY.read, door.read): the source, the fact's name, its version (opaque
+    /// bytes, newer sorts after) and its record's CID.
+    const Read = struct { source: []const u8, name: []const u8, version: []const u8, cid: []const u8 };
+
+    fn readValue(a: std.mem.Allocator, r: Read) !Value {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("source", cbor.string(r.source));
+        try m.put("name", cbor.string(r.name));
+        try m.put("version", .{ .bytes = r.version });
+        try m.put("cid", cbor.cidv(r.cid));
+        return m.value();
+    }
+
+    fn readOf(v: Value) ?Read {
+        if (v != .map) return null;
+        return .{
+            .source = Value.str(v.get("source")) orelse return null,
+            .name = Value.str(v.get("name")) orelse return null,
+            .version = Value.bytesOf(v.get("version")) orelse return null,
+            .cid = Value.cidOf(v.get("cid")) orelse return null,
+        };
+    }
+
+    /// The chain slice (I-10): every event arrival is a ping — {source, fact}, nothing else: the
+    /// source one path segment (a handle, or `chain`), the fact a name. Null: malformed.
+    const Ping = struct { source: []const u8, fact: []const u8 };
+    fn pingOf(rec: Value) ?Ping {
+        if (rec != .map or rec.map.len != 2) return null;
+        const src = Value.str(rec.get("source")) orelse return null;
+        const fact = Value.str(rec.get("fact")) orelse return null;
+        if (src.len == 0 or std.mem.indexOfScalar(u8, src, '/') != null or !dispatch.isBox(src)) return null;
+        if (fact.len == 0 or !dispatch.isBox(fact)) return null;
+        return .{ .source = src, .fact = fact };
+    }
+
+    const PingOut = union(enum) { ok: Read, refused: Refusal };
+
+    /// The chain slice: the kernel's own check of a ping (I-11: before the app's checks; it cannot be
+    /// skipped). The host's word only wakes the route; the kernel reads the rest itself:
+    /// - this instance's latest `<app>/subscription/<source>/<fact>` (app: the route's handler's) names
+    ///   `route` = the arrival's name — else 403 ERR_NOT_SUBSCRIBED (none, ended with `route: null`, or
+    ///   another route);
+    /// - the fact's latest version, read from its source (`events` with `source`) — none, or no such
+    ///   source: 404 ERR_NO_FACT;
+    /// - newer than the version this instance took last (the `taken` map) — else 409 ERR_NOT_NEWER.
+    /// The package the app's checks and the handler get: {source, name, version, cid, record} (the
+    /// record inline); the record's block is kept with the entry (READY.blocks, door.blocks).
+    fn pingCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, row: dispatch.Row, route: []const u8, p: Ping, pkg: *Pkg) !PingOut {
+        _ = rt;
+        const app = (dispatch.fnRef(row.handler orelse "") orelse return .{ .refused = refusal(500, "ERR_CHECK", "the event row names no handler of an app") }).app;
+        const sub = try std.fmt.allocPrint(a, "{s}/subscription/{s}/{s}", .{ app, p.source, p.fact });
+        const subs = try store.events(a, .{ .name = sub, .latest = true });
+        const not = struct {
+            fn f(al: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !PingOut {
+                return .{ .refused = refusal(403, "ERR_NOT_SUBSCRIBED", try std.fmt.allocPrint(al, fmt, args)) };
+            }
+        }.f;
+        if (subs.len == 0) return not(a, "{s}: no subscription {s}", .{ route, sub });
+        const srec = (try store.get(a, subs[subs.len - 1].record)) orelse return error.NotFound;
+        const to = srec.get("route") orelse Value.null;
+        if (to == .null) return not(a, "{s}: the subscription {s} is ended", .{ route, sub });
+        if (!std.mem.eql(u8, Value.str(to) orelse "", route)) return not(a, "{s}: the subscription {s} names another route", .{ route, sub });
+        const rows = store.sourceEvents(a, .{ .source = p.source, .name = p.fact, .latest = true }) catch |err| switch (err) {
+            error.NoSources => return .{ .refused = refusal(500, "ERR_CHECK", "this host serves no other source") },
+            else => return err,
+        };
+        const got = rows orelse return .{ .refused = refusal(404, "ERR_NO_FACT", try std.fmt.allocPrint(a, "{s}: no source {s}", .{ route, p.source })) };
+        if (got.len == 0) return .{ .refused = refusal(404, "ERR_NO_FACT", try std.fmt.allocPrint(a, "{s}: {s} holds no fact {s}", .{ route, p.source, p.fact })) };
+        const f = got[got.len - 1];
+        if (try store.taken(a, p.source, p.fact)) |t| if (std.mem.order(u8, f.version, t.version) != .gt)
+            return .{ .refused = refusal(409, "ERR_NOT_NEWER", try std.fmt.allocPrint(a, "{s}: {s} {s}: no version newer than the one taken", .{ route, p.source, p.fact })) };
+        var m = cbor.MapBuilder.init(a);
+        try m.put("source", cbor.string(p.source));
+        try m.put("name", cbor.string(f.name));
+        try m.put("version", .{ .bytes = f.version });
+        try m.put("cid", cbor.cidv(f.cid));
+        try m.put("record", cbor.decode(a, f.record) catch return error.BadSource);
+        pkg.record = m.value();
+        if (!cidm.hashMatches(f.cid, f.record)) return error.BadSource;
+        try pkg.blocks.put(a, f.cid, f.record);
+        return .{ .ok = .{ .source = p.source, .name = f.name, .version = f.version, .cid = f.cid } };
+    }
 
     /// The chain slice: an arrival names no `service`, `place` or `blocks` (WP-K4's service events are
     /// gone); one that does is the host's defect. Null: none named.
@@ -558,12 +643,21 @@ pub const Runtime = struct {
             return .{ .ready = try readyValue(a, "request", arrival.get("time").?, rec, null, row, pkg, principal, scheme, try grantsTip(a, store)) };
         }
         const rec = arrival.get("event") orelse return .{ .invalid = "check: want {request, time} or {event, name, time}" };
-        if (rec != .map) return .{ .invalid = "check: an event record is a map" };
+        // The chain slice (I-10): every event arrival is a ping: {name: <the route>, event: {source, fact}, time}.
+        const ping = pingOf(rec) orelse return .{ .invalid = "check: an event arrival is a ping: {name: <the route>, event: {source: <a handle | \"chain\">, fact: <a name>}, time}" };
         const name = Value.str(arrival.get("name")) orelse return .{ .invalid = "check: an event names itself: {event, name, time}" };
         if (!dispatch.isBox(name)) return .{ .invalid = "check: an event's name is not empty and has no space or NUL" };
         const ec = try cbor.cidOfValue(a, rec);
         const row = dispatch.forName(rows, name) orelse return .{ .refused = refusal(404, "ERR_NOT_FOUND", try std.fmt.allocPrint(a, "no event row for {s}", .{name})) };
         var pkg = Pkg{ .record = rec, .ran = .init(a) };
+        const read = switch (try rt.pingCheck(a, store, row, name, ping, &pkg)) {
+            .ok => |r| r,
+            .refused => |x| {
+                rt.say("check: a ping {s} refused: {s}", .{ name, x.reason });
+                return .{ .refused = x };
+            },
+        };
+        pkg.read = read;
         for (row.checks) |c| {
             if (try rt.runCheck(a, store, g, c.string, row, &pkg, ec, at, false)) |no| {
                 var x = no;
@@ -583,8 +677,8 @@ pub const Runtime = struct {
     /// The READY package (SPEC 4): {kind: "ready", arrival, time, record, name?, row, principal?,
     /// scheme?, base? (K2-3, absent when 0), checks, request? | event? (the package as the checks
     /// handed it back, when they rewrote it), blocks: [{cid, bytes?}], tx? (the chain slice: {beef:
-    /// <the BEEF's raw block CID>, txid: bytes(32)}, what chain.beef validated), snapshot: {grants,
-    /// signer?}, fuel}.
+    /// <the BEEF's raw block CID>, txid: bytes(32)}, what chain.beef validated), read? (a ping's:
+    /// {source, name, version, cid}), snapshot: {grants, signer?}, fuel}.
     fn readyValue(a: std.mem.Allocator, kind: []const u8, time: Value, rec: Value, name: ?[]const u8, row: dispatch.Row, pkg: Pkg, signer_key: ?[]const u8, scheme: ?[]const u8, gtip: ?[]const u8) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("kind", cbor.string("ready"));
@@ -610,6 +704,7 @@ pub const Runtime = struct {
         }
         try m.put("blocks", .{ .array = bs });
         if (pkg.tx) |t| try m.put("tx", try txValue(a, t));
+        if (pkg.read) |r| try m.put("read", try readValue(a, r));
         var snap = cbor.MapBuilder.init(a);
         try snap.put("grants", cbor.optCid(gtip) orelse .null);
         if (signer_key) |k| try snap.put("signer", .{ .bytes = k });
@@ -935,6 +1030,23 @@ pub const Runtime = struct {
             tx = .{ .beef = bc, .txid = txid };
         };
         if (asks_chain and tx == null) return .{ .invalid = "commit: the row's chain.beef passed, and READY names no tx" };
+        // The chain slice: a ping names what it read (READY.read), its record's block carried; at the
+        // tip only the version is tested again — still newer than the one taken (I-13: no re-read).
+        var read: ?Read = null;
+        if (ready.get("read")) |x| if (x != .null) {
+            if (is_request) return .{ .invalid = "commit: read: only a ping names one" };
+            read = readOf(x) orelse return .{ .invalid = "commit: read: {source, name, version: bytes, cid}" };
+        };
+        if (!is_request) {
+            const r = read orelse return .{ .invalid = "commit: an event is a ping: READY names what it read" };
+            const p = pingOf(rec) orelse return .{ .invalid = "commit: an event record is a ping {source, fact}" };
+            if (!std.mem.eql(u8, p.source, r.source) or !std.mem.eql(u8, p.fact, r.name)) return .{ .invalid = "commit: read: not the ping's source and fact" };
+            if (!pending.contains(r.cid)) return .{ .invalid = "commit: read: READY does not carry the fact's record" };
+            if (try rt.store.taken(a, r.source, r.name)) |t| if (std.mem.order(u8, r.version, t.version) != .gt) {
+                rt.say("commit: {s} refused: {s} {s} is not newer than the version taken", .{ row.key, r.source, r.name });
+                return .{ .refused = refusal(409, "ERR_NOT_NEWER", try std.fmt.allocPrint(a, "{s}: {s} {s}: no version newer than the one taken", .{ name.?, r.source, r.name })) };
+            };
+        }
         var fuel: u64 = @intCast(std.math.clamp(Value.intOf(ready.get("fuel")) orelse 0, 0, std.math.maxInt(u64)));
         if (row.recheck) |rn| {
             var pkg = Pkg{ .record = handed orelse rec, .principal = principal, .ran = .init(a) };
@@ -967,6 +1079,7 @@ pub const Runtime = struct {
         try d.put("checks", ready.get("checks") orelse Value{ .array = &.{} });
         if (blocks.items.len > 0) try d.put("blocks", .{ .array = blocks.items });
         if (tx) |t| try d.put("tx", try txValue(a, t));
+        if (read) |r| try d.put("read", try readValue(a, r));
         if (handed != null) try d.put("received", cbor.cidv(rc));
         // WP-K12: a signed request's replay key (index.zig uniqueOf prefers it).
         if (unique) |uk| try d.put("unique", cbor.cidv(uk));

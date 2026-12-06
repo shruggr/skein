@@ -25,6 +25,8 @@
 //!               /pings emits, for each byte of the body, the fact next/ping {v: <that byte as text>}
 //!               (body "aba": A, B, A under one name in one step), then answers with the step's own
 //!               `events` read of next/ping: {seen: [v of every row], latest: v of the latest row}
+//!               path /follow (the chain slice): body dag-cbor {source, fact, route} → the fact
+//!               next/subscription/<source>/<fact> {route} (route null: the subscription ended);
 //!               path /submitfact (S2): body dag-cbor {name: <txid>/<rest…>, beef?: bytes} → the fact
 //!               next/submitting/<name> {beef} (no beef in the body: none in the fact);
 //!               answered as any other path, {path, body}
@@ -36,7 +38,7 @@
 //!   onping      advances next/pinged to the event record
 //!   deadline    calls the old `deadline` import: answers with what it returned (52: unknown)
 //!   emitkey     emits a message to a key: answers with the error
-//!   event       an event row's handler: advances next/event to the event record
+//!   event       an event row's handler (a ping route's): advances next/event to the package
 //!   srcstep     the `events` import from a step with the row's `frame` (default as srcevents):
 //!               answers {rows} | {error}
 const std = @import("std");
@@ -230,6 +232,18 @@ pub fn main() u8 {
             m.put("latest", if (last.len > 0) last[last.len - 1] else Value.null) catch fail("oom");
             answer(a, m.value());
             return 0;
+        }
+        // The chain slice: a subscription stated — body dag-cbor {source, fact, route} (route null: ended)
+        // → the fact next/subscription/<source>/<fact> {route}.
+        if (std.mem.eql(u8, path, "/follow")) {
+            const body = cbor.decode(a, Value.bytesOf(args.get("body")) orelse fail("/follow: no body")) catch fail("/follow: not dag-cbor");
+            const src = Value.str(body.get("source")) orelse fail("/follow: no source");
+            const fact = Value.str(body.get("fact")) orelse fail("/follow: no fact");
+            var ev = cbor.MapBuilder.init(a);
+            ev.put("event", cbor.string(std.mem.concat(a, u8, &.{ "next/subscription/", src, "/", fact }) catch fail("oom"))) catch fail("oom");
+            ev.put("route", body.get("route") orelse Value.null) catch fail("oom");
+            const b = cbor.encode(a, ev.value()) catch fail("encode");
+            _ = result(a, sk.emit(b.ptr, @intCast(b.len), &scratch, 0), "emit");
         }
         // S2 (BUILD-pool-services): a submit fact — body dag-cbor {name: <txid>/<rest…>, beef: bytes} →
         // the fact next/submitting/<name> {beef} (the host submits the beef to /next/<rest…> here).

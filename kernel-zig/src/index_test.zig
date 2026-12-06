@@ -749,7 +749,7 @@ test "index (R-c4, ruling 3): the signer's answers are pointers of their own —
     try ix.rebuildStart();
     try std.testing.expectEqualSlices(u8, es[2], mem.ptr().?);
     try std.testing.expectEqualSlices(u8, ans, (try mem.backend().vt.pointer(&mem, a, name)).?);
-    try std.testing.expectEqualStrings("6d666f726d6174 = 0e\n", try keyDump(a, mem.backend()));
+    try std.testing.expectEqualStrings("6d666f726d6174 = 0f\n", try keyDump(a, mem.backend()));
     try std.testing.expectEqual(@as(usize, 3), ix.behind());
     try std.testing.expect((try s.logTip(a)) == null);
     try std.testing.expectEqual(@as(i64, 0), try s.cursorGet());
@@ -787,24 +787,79 @@ test "index (R-c4, ruling 3): the signer's answers are pointers of their own —
     try std.testing.expectEqual(@as(usize, 0), v.behind());
 }
 
-fn appendService(a: std.mem.Allocator, s: anytype, prev: *Value, n: *i64, name: []const u8, ps: i64, pi: i64, thread_cid: []const u8) !@import("store.zig").AppendResult {
-    const ev = try putV(s, a, try evRec(a, "chain/watch/t/x", "chain", ps * 100 + pi));
+/// A ping entry (the chain slice): its door.read {source, name, version, cid}.
+fn appendPing(a: std.mem.Allocator, s: anytype, prev: *Value, n: *i64, source: []const u8, fact: []const u8, version: u64) !@import("store.zig").AppendResult {
+    const rec = try putV(s, a, try evRec(a, fact, "chain", @intCast(version)));
+    var vb: [8]u8 = undefined;
+    std.mem.writeInt(u64, &vb, version, .big);
+    var pkg = cbor.MapBuilder.init(a);
+    try pkg.put("source", cbor.string(source));
+    try pkg.put("fact", cbor.string(fact));
+    const ev = try putV(s, a, pkg.value());
     var e = cbor.MapBuilder.init(a);
     try e.put("kind", cbor.string("log"));
     try e.put("prev", prev.*);
     try e.put("n", cbor.int(n.*));
     try e.put("time", .{ .array = try a.dupe(Value, &.{ cbor.int(1), cbor.int(n.*) }) });
     try e.put("event", .{ .cid = ev });
-    try e.put("name", cbor.string(name));
+    try e.put("name", cbor.string("x/heard"));
+    var r = cbor.MapBuilder.init(a);
+    try r.put("source", cbor.string(source));
+    try r.put("name", cbor.string(fact));
+    try r.put("version", .{ .bytes = try a.dupe(u8, &vb) });
+    try r.put("cid", .{ .cid = rec });
     var d = cbor.MapBuilder.init(a);
-    try d.put("place", try storem.placeValue(a, .{ .s = ps, .i = pi, .thread = thread_cid }));
+    try d.put("read", r.value());
     try e.put("door", d.value());
-    const r = try s.logAppend(a, e.value());
-    if (r == .ok) {
-        prev.* = .{ .cid = r.ok };
+    const out = try s.logAppend(a, e.value());
+    if (out == .ok) {
+        prev.* = .{ .cid = out.ok };
         n.* += 1;
     }
-    return r;
+    return out;
+}
+
+test "index (the chain slice): the taken map — per source and fact, the version a ping took and its entry, written with the entry; the append refuses a version at or below it (already-taken), nothing written; read again after a reopen" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem.init(gpa);
+    defer mem.deinit();
+    const ix = try index.Index.init(gpa, mem.backend(), false);
+    defer ix.deinit();
+    const s = ix.store();
+    var prev: Value = .null;
+    var n: i64 = 0;
+    try std.testing.expect((try s.taken(a, "chain", "chain/tx/ab")) == null);
+    try std.testing.expect((try appendPing(a, s, &prev, &n, "chain", "chain/tx/ab", 5)) == .ok);
+    const t = (try s.taken(a, "chain", "chain/tx/ab")).?;
+    try std.testing.expectEqual(@as(u64, 5), std.mem.readInt(u64, t.version[0..8], .big));
+    try std.testing.expectEqualSlices(u8, prev.cid, t.entry);
+    try s.cursorSet(n);
+    try s.commit();
+    {
+        const ro = try index.Index.init(gpa, mem.backend(), true);
+        defer ro.deinit();
+        _ = try ro.load();
+        try std.testing.expectEqualSlices(u8, prev.cid, (try ro.store().taken(a, "chain", "chain/tx/ab")).?.entry);
+    }
+    // At or below: refused; nothing written.
+    for ([_]u64{ 4, 5 }) |v| {
+        const ptr = try a.dupe(u8, mem.ptr().?);
+        const r = try appendPing(a, s, &prev, &n, "chain", "chain/tx/ab", v);
+        try std.testing.expect(r == .rejected);
+        try std.testing.expectEqualStrings("already-taken", r.rejected.reason.text());
+        try std.testing.expectEqualSlices(u8, ptr, mem.ptr().?);
+        try std.testing.expectEqual(@as(usize, 1), (try ix.all(a, .log)).len);
+    }
+    // Above (a gap), another fact, another source: taken.
+    try std.testing.expect((try appendPing(a, s, &prev, &n, "chain", "chain/tx/ab", 9)) == .ok);
+    try std.testing.expect((try appendPing(a, s, &prev, &n, "chain", "chain/tx/cd", 1)) == .ok);
+    try std.testing.expect((try appendPing(a, s, &prev, &n, "peer", "chain/tx/ab", 1)) == .ok);
+    try std.testing.expectEqual(@as(u64, 9), std.mem.readInt(u64, (try s.taken(a, "chain", "chain/tx/ab")).?.version[0..8], .big));
+    // One value per source and fact.
+    try std.testing.expectEqual(@as(usize, 3), (try ix.all(a, .taken)).len);
 }
 
 test "index (WP-K4): the events read seeks to `after` for one name — the same rows as reading every event of the name, for every `after` and `limit`; paging gives each once" {
