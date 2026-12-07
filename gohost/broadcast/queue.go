@@ -2,41 +2,30 @@ package broadcast
 
 import (
 	"encoding/hex"
-	"fmt"
 	"strings"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 
 	"github.com/shruggr/skein/gohost/chain"
-	"github.com/shruggr/skein/gohost/dagcbor"
-	"github.com/shruggr/skein/gohost/store"
 )
 
-// The queue: one row per transaction the chain handed on (Broadcast) and has not settled. In memory,
-// and a host record per row ('q' ‖ txid hex → dag-cbor {since: ms}) written by the save loop: a stop
-// between the hand-off and that write loses nothing, since the chain hands every pending transaction
-// on again at Start (chain.Service.Refill).
-
-var rowTag = []byte{'q'}
-
-func rowKey(txid string) []byte { return append(append([]byte{}, rowTag...), txid...) }
+// The queue: one row per transaction the chain handed on (Broadcast) and has not settled, in memory
+// only (plan-host-cleanups.md follow-up C: the chain's facts are the list). At Start the chain hands
+// every pending or seen transaction on again (chain.Service.Refill); a row's `since` is when it was
+// handed on in this run.
 
 // Broadcast: host.Broadcaster — the chain made txid pending (or seen, or pending again), after the
-// save, in order (parents first). Queued in memory; its row written by the save loop. Never blocks.
+// save, in order (parents first). Queued in memory. Never blocks.
 func (s *Service) Broadcast(txid chainhash.Hash) {
-	t := txid.String()
 	s.mu.Lock()
-	if s.addLocked(t, time.Now()) {
-		s.dirty[t] = true
-	}
+	s.addLocked(txid.String(), time.Now())
 	s.mu.Unlock()
-	wake(s.saveWake)
 	wake(s.sendWake)
 }
 
 // Changed: host.Broadcaster — the names of the chain facts a save wrote. A transaction's status fact
-// changed: read by the save loop (mined or rejected settles its row and its waits). Never blocks.
+// changed: read by the settle loop (mined or rejected settles its row and its waits). Never blocks.
 func (s *Service) Changed(names []string) {
 	woke := false
 	s.mu.Lock()
@@ -48,57 +37,26 @@ func (s *Service) Changed(names []string) {
 	}
 	s.mu.Unlock()
 	if woke {
-		wake(s.saveWake)
+		wake(s.settleWake)
 	}
 }
 
 // FactPrefix: the chain's status facts, `chain/tx/<txid hex>` (chain.TxName).
 const FactPrefix = chain.App + "/tx/"
 
-// loadLocked: the rows, from the store; a row whose transaction the chain has settled (mined or
-// rejected) or does not hold is deleted. Under s.mu.
-func (s *Service) loadLocked() error {
-	st := s.h.Store()
-	var gone [][]byte
-	err := st.ScanRecords(rowTag, func(k, v []byte) error {
-		txid := string(k[len(rowTag):])
-		m, err := dagcbor.Map(v)
-		if err != nil {
-			return fmt.Errorf("the row of %s: %w", txid, err)
-		}
-		if _, ok, err := s.settled(txid); err != nil {
-			return err
-		} else if ok {
-			gone = append(gone, append([]byte(nil), k...))
-			return nil
-		}
-		ms, _ := m["since"].(int64)
-		s.addLocked(txid, time.UnixMilli(ms))
-		// A row from before the start is not posted until the start's reconcile has asked for it:
-		// the broadcaster may have it already (then it is not sent twice), or not (then it is posted).
-		s.items[txid].taken = true
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	return st.DeleteRecords(gone...)
-}
-
 // addLocked: a row in memory (none when there is one). Under s.mu.
-func (s *Service) addLocked(txid string, since time.Time) bool {
+func (s *Service) addLocked(txid string, since time.Time) {
 	if s.items[txid] != nil {
-		return false
+		return
 	}
 	s.items[txid] = &item{txid: txid, since: since}
 	s.order = append(s.order, txid)
-	return true
 }
 
 // dropLocked: a row out of memory. Under s.mu.
-func (s *Service) dropLocked(txid string) bool {
+func (s *Service) dropLocked(txid string) {
 	if s.items[txid] == nil {
-		return false
+		return
 	}
 	delete(s.items, txid)
 	if len(s.order) > 2*len(s.items)+64 {
@@ -110,27 +68,26 @@ func (s *Service) dropLocked(txid string) bool {
 		}
 		s.order = kept
 	}
-	return true
 }
 
-// saveLoop: the changed transactions read from the chain (a settled one released and dropped), then
-// the rows written or deleted.
-func (s *Service) saveLoop() {
+// settleLoop: the changed transactions read from the chain; a settled one (mined or rejected) released
+// and dropped.
+func (s *Service) settleLoop() {
 	defer s.wg.Done()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-s.saveWake:
+		case <-s.settleWake:
 		}
-		if err := s.save(); err != nil && s.ctx.Err() == nil {
-			s.log.Warn("broadcast: saving the queue", "error", err)
-			time.AfterFunc(s.c.Retry, func() { wake(s.saveWake) })
+		if err := s.settle(); err != nil && s.ctx.Err() == nil {
+			s.log.Warn("broadcast: reading the chain's statuses", "error", err)
+			time.AfterFunc(s.c.Retry, func() { wake(s.settleWake) })
 		}
 	}
 }
 
-func (s *Service) save() error {
+func (s *Service) settle() error {
 	s.mu.Lock()
 	changed := s.changed
 	s.changed = map[string]bool{}
@@ -150,42 +107,11 @@ func (s *Service) save() error {
 		}
 		s.mu.Lock()
 		s.releaseLocked(t, out)
-		if s.dropLocked(t) {
-			s.dirty[t] = true
-		}
+		s.dropLocked(t)
 		s.mu.Unlock()
 		wake(s.sendWake) // a parent settled: its children may go
 	}
-	s.mu.Lock()
-	var puts []store.KV
-	var dels [][]byte
-	for t := range s.dirty {
-		if it := s.items[t]; it != nil {
-			v, err := dagcbor.Encode(map[string]any{"since": it.since.UnixMilli()})
-			if err != nil {
-				s.mu.Unlock()
-				return err
-			}
-			puts = append(puts, store.KV{Key: rowKey(t), Value: v})
-		} else {
-			dels = append(dels, rowKey(t))
-		}
-	}
-	dirty := s.dirty
-	s.dirty = map[string]bool{}
-	s.mu.Unlock()
-	err := s.h.Store().DeleteRecords(dels...)
-	if err == nil {
-		err = s.h.Store().PutRecords(puts...)
-	}
-	if err != nil {
-		s.mu.Lock()
-		for t := range dirty {
-			s.dirty[t] = true
-		}
-		s.mu.Unlock()
-	}
-	return err
+	return nil
 }
 
 // validTxid: 64 lower-case hex digits.

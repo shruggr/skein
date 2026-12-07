@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -373,6 +375,7 @@ func TestBroadcastRestart(t *testing.T) {
 		if q := third.Queued(); len(q) != 1 || q[0] != hexID(tk) {
 			t.Fatalf("the queue after a restart: %v", q)
 		}
+		noQueueRecords(e)
 		time.Sleep(500 * time.Millisecond)
 		if n := len(postsOf(a, tk)); n != 1 {
 			t.Fatalf("posted %d times across the restarts", n)
@@ -385,29 +388,26 @@ func TestBroadcastRestart(t *testing.T) {
 	})
 }
 
-// F1 (BUILD-pool-services): the start's reconcile asks the status of a row whose first post is in
-// flight. Made to happen every time: the post of tk waits (at most a second) until the broadcaster has
-// been asked of tk and has answered "no record"; that answer is handed back to the service only once
-// the post has been taken. The row is posted once: a "no record" that may predate the post does not
-// send it again.
+// F1 (BUILD-pool-services): a reconcile asks the status of a row whose first post is in flight. Made
+// to happen every time: the post of tk waits (at most a second) until the broadcaster has been asked
+// of tk (the periodic reconcile, every 50 ms) and has answered "no record"; that answer is handed back
+// to the service only once the post has been taken. The row is posted once: a "no record" that may
+// predate the post does not send it again. (Follow-up C: the start's hand-over is asked before it is
+// posted, so the race is made by the periodic reconcile of a row queued after the start.)
 func TestBroadcastAskDuringPost(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := tsEnv(t, b)
 		a := arctest.New(t)
-		first := e.broadcaster(a, bcOpts{}) // never started: the chain records, nothing is sent
-		e.start()
-		e.overlays("ts")
-		f := e.fund(4)
-		tk := e.plain(f, 0)
-		e.send(tk)
-		first.Close()
-		e.stop()
-
-		r := &askRace{txid: hexID(tk), asked: make(chan struct{})}
-		second := e.broadcaster(a, bcOpts{wrap: r.wrap})
+		r := &askRace{asked: make(chan struct{})}
+		second := e.broadcaster(a, bcOpts{wrap: r.wrap, reconcile: 50 * time.Millisecond})
 		r.svc = second
 		e.start()
 		e.startBroadcast(second)
+		e.overlays("ts")
+		f := e.fund(4)
+		tk := e.plain(f, 0)
+		r.setTxid(hexID(tk))
+		e.send(tk)
 		eventually(t, time.Minute, "posted and taken", func() bool { return len(postsOf(a, tk)) >= 1 && a.StatusOf(hexID(tk)) != nil })
 		time.Sleep(500 * time.Millisecond)
 		if n := len(postsOf(a, tk)); n != 1 {
@@ -419,6 +419,7 @@ func TestBroadcastAskDuringPost(t *testing.T) {
 // askRace: the broadcaster and status source of a service, wrapped so that a status asked of txid
 // while its post is held answers "no record" after the post was taken.
 type askRace struct {
+	mu    sync.Mutex
 	txid  string
 	svc   *broadcast.Service
 	asked chan struct{}
@@ -432,6 +433,10 @@ func (r *askRace) wrap(c broadcast.Config) broadcast.Config {
 	c.Broadcaster, c.Status = raceBroadcaster{r}, raceStatus{r}
 	return c
 }
+
+func (r *askRace) setTxid(t string) { r.mu.Lock(); r.txid = t; r.mu.Unlock() }
+
+func (r *askRace) is(t string) bool { r.mu.Lock(); defer r.mu.Unlock(); return t == r.txid }
 
 func (r *askRace) wasAsked() bool {
 	select {
@@ -449,7 +454,7 @@ func (b raceBroadcaster) Broadcast(tx *transaction.Transaction) (*transaction.Br
 }
 
 func (b raceBroadcaster) BroadcastCtx(ctx context.Context, tx *transaction.Transaction) (*transaction.BroadcastSuccess, *transaction.BroadcastFailure) {
-	if tx.TxID().String() == b.r.txid {
+	if b.r.is(tx.TxID().String()) {
 		select {
 		case <-b.r.asked:
 		case <-time.After(time.Second):
@@ -462,7 +467,7 @@ type raceStatus struct{ r *askRace }
 
 func (s raceStatus) GetStatus(ctx context.Context, txid string) (*arcadeclient.TransactionStatus, error) {
 	st, err := s.r.s.GetStatus(ctx, txid)
-	if txid != s.r.txid || st != nil || err != nil {
+	if !s.r.is(txid) || st != nil || err != nil {
 		return st, err
 	}
 	first := false
@@ -473,6 +478,74 @@ func (s raceStatus) GetStatus(ctx context.Context, txid string) (*arcadeclient.T
 		s.r.svc.WaitTaken(wctx, txid) // the post held above is sent now and taken
 	}
 	return nil, nil
+}
+
+// noQueueRecords: the host store holds no 'q' record (the broadcaster's stored queue is gone,
+// plan-host-cleanups.md follow-up C).
+func noQueueRecords(e *env) {
+	e.t.Helper()
+	n := 0
+	if err := e.h.Store().ScanRecords([]byte{'q'}, func(k, v []byte) error { n++; return nil }); err != nil {
+		e.t.Fatal(err)
+	}
+	if n != 0 {
+		e.t.Fatalf("%d 'q' records in the host store", n)
+	}
+}
+
+// Follow-up C: the chain's facts are the list. Three transactions sent, one mined and settled; after a
+// restart against a broadcaster that lost them, the service holds exactly the chain's pending ones (the
+// start's hand-over), asks for them and posts them; no 'q' record is ever written.
+func TestBroadcastQueueFromChain(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		e := tsEnv(t, b)
+		a := arctest.New(t)
+		first := e.broadcaster(a, bcOpts{})
+		e.start()
+		e.startBroadcast(first)
+		e.overlays("ts")
+		f := e.fund(4)
+		txs := []*transaction.Transaction{e.plain(f, 0), e.plain(f, 1), e.plain(f, 2)}
+		for _, tx := range txs {
+			e.send(tx)
+		}
+		for _, tx := range txs {
+			eventually(t, time.Minute, "taken", func() bool { return a.StatusOf(hexID(tx)) != nil })
+		}
+		noQueueRecords(e)
+		e.headers(e.mine(txs[0]))
+		a.Mined(hexID(txs[0]), txs[0].MerklePath.Bytes(), e.c.Height(), "")
+		e.waitStatus(txs[0], "mined", int64(e.c.Height()))
+		eventually(t, time.Minute, "the mined one settled", func() bool { return len(first.Queued()) == 2 })
+		noQueueRecords(e)
+		first.Close()
+		e.stop()
+
+		lost := arctest.New(t) // a broadcaster with no record of them
+		second := e.broadcaster(lost, bcOpts{})
+		e.start()
+		e.startBroadcast(second)
+		var want []string
+		for _, tx := range txs[1:] {
+			if s, _ := e.status(tx); s != "pending" && s != "seen" {
+				t.Fatalf("%s: the chain says %q", hexID(tx), s)
+			}
+			want = append(want, hexID(tx))
+		}
+		got := second.Queued()
+		sort.Strings(got)
+		sort.Strings(want)
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("the queue after a restart: %v, want the chain's pending %v", got, want)
+		}
+		for _, tx := range txs[1:] {
+			eventually(t, time.Minute, "posted after the restart", func() bool { return len(postsOf(lost, tx)) == 1 })
+		}
+		if n := len(postsOf(lost, txs[0])); n != 0 {
+			t.Fatalf("the mined one posted %d times", n)
+		}
+		noQueueRecords(e)
+	})
 }
 
 // N1: a reorg turns a proven transaction back (the chain's `seen`, reason reorged); the chain hands it

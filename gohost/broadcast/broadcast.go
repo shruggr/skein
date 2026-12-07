@@ -4,11 +4,11 @@
 // certifier is: it decides nothing about a transaction. It is the host's Broadcaster
 // (host.Config.Broadcaster). Four parts, one Service:
 //
-//   - the QUEUE (queue.go): the chain hands every transaction it makes pending (or seen, or pending
-//     again) to Broadcast after the save, parents first: it gets a row. The chain's fact names of every
-//     save reach Changed: a transaction whose status fact became `mined` or `rejected` loses its row.
-//     A stop between a save and the row's write loses nothing: the chain hands every pending
-//     transaction on again at Start (chain.Service.Refill).
+//   - the QUEUE (queue.go), in memory only: the chain hands every transaction it makes pending (or
+//     seen, or pending again) to Broadcast after the save, parents first: it gets a row. The chain's
+//     fact names of every save reach Changed: a transaction whose status fact became `mined` or
+//     `rejected` loses its row. The chain's facts are the list: at Start the chain hands every pending
+//     or seen transaction on again (chain.Service.Refill), and a row's `since` is that hand-over's time.
 //   - the SENDER posts each queued transaction through go-sdk's transaction.Broadcaster (the setting;
 //     go-sdk's broadcaster.Arc first), in Extended Format built from the chain's own transactions
 //     (chain.Service.Tx), a row waiting while a parent of it is still queued and not taken. A failed
@@ -25,8 +25,8 @@
 // A product waits on the outcome of this host's broadcast of a transaction (taken, or refused as
 // invalid) with WaitTaken (taken.go).
 //
-// Stored (host records): 'q' ‖ txid hex → dag-cbor {since: ms} per queued transaction. Everything
-// else (retry state, taken, the waits) is in memory and rebuilt by the start's reconcile.
+// Stored: nothing (plan-host-cleanups.md follow-up C). The queue, the retry state, taken and the waits
+// are in memory, rebuilt from the chain's hand-over and the start's reconcile.
 package broadcast
 
 import (
@@ -75,7 +75,7 @@ type Config struct {
 
 	Retry        time.Duration // the first back-off after a failed post; 0 → DefaultRetry
 	MaxRetry     time.Duration // the longest back-off; 0 → DefaultMaxRetry
-	GiveUp       time.Duration // a row stops being posted this long after it was queued (until the next start or reconcile finds it untaken); 0 → DefaultGiveUp
+	GiveUp       time.Duration // a row stops being posted this long after it was queued in this run (until a reconcile finds it untaken); 0 → DefaultGiveUp
 	Tick         time.Duration // how often the reconcile's time is looked at; 0 → DefaultTick
 	Reconcile    time.Duration // how often queued rows are asked for; 0 → DefaultReconcile
 	ReconcileAge time.Duration // a periodic reconcile asks for rows queued at least this long; 0 → DefaultReconcileAge
@@ -85,7 +85,7 @@ type Config struct {
 // item: one queued transaction (a row), in memory.
 type item struct {
 	txid     string
-	since    time.Time // when it was queued (the row's)
+	since    time.Time // when it was handed on in this run
 	taken    bool      // the broadcaster has it (a post answered success, or it reported a status)
 	attempts int
 	next     time.Time     // a failed post's next try
@@ -104,16 +104,15 @@ type Service struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	saveWake chan struct{}
-	sendWake chan struct{}
+	settleWake chan struct{}
+	sendWake   chan struct{}
 
 	mu      sync.Mutex
 	h       *host.Host
 	closed  bool
 	items   map[string]*item
 	order   []string                     // queued txids in the order the chain handed them on (parents first)
-	dirty   map[string]bool              // rows to write or delete (the save loop)
-	changed map[string]bool              // txids whose status fact changed, not read yet (the save loop)
+	changed map[string]bool              // txids whose status fact changed, not read yet (the settle loop)
 	holds   map[string]map[hold]struct{} // the waits on a txid's outcome (taken.go)
 
 	// Test hooks (nil in use).
@@ -151,8 +150,8 @@ func New(c Config) (*Service, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{c: c, log: log, ctx: ctx, cancel: cancel,
-		saveWake: make(chan struct{}, 1), sendWake: make(chan struct{}, 1),
-		items: map[string]*item{}, dirty: map[string]bool{}, changed: map[string]bool{}}, nil
+		settleWake: make(chan struct{}, 1), sendWake: make(chan struct{}, 1),
+		items: map[string]*item{}, changed: map[string]bool{}}, nil
 }
 
 func wake(ch chan struct{}) {
@@ -162,49 +161,48 @@ func wake(ch chan struct{}) {
 	}
 }
 
-// Start: the service over h (started): the queue's rows read (a settled one dropped), the chain's
-// pending transactions handed on again (chain.Service.Refill), then the loops — the save loop, the
-// sender, the stream, the tick (the periodic reconcile) — and one reconcile of every row.
+// Start: the service over h (started): the chain's pending and seen transactions handed on again
+// (chain.Service.Refill), then the loops — the settle loop, the sender, the stream, the tick (the
+// periodic reconcile) — and one reconcile of every row. A row queued before the loops (the start's
+// hand-over) is not posted until that reconcile has asked for it: the broadcaster may have it already
+// (then it is not sent twice), or not (then it is posted).
 func (s *Service) Start(h *host.Host) error {
 	if h == nil {
 		return errors.New("broadcast: no host")
 	}
-	if err := s.start(h); err != nil {
-		return err
+	s.mu.Lock()
+	switch {
+	case s.closed:
+		s.mu.Unlock()
+		return errors.New("broadcast: closed")
+	case s.h != nil:
+		s.mu.Unlock()
+		return errors.New("broadcast: started already")
 	}
+	s.h = h
+	s.mu.Unlock()
 	n, err := h.Chain().Refill(s.ctx)
 	if err != nil {
 		return fmt.Errorf("broadcast: the chain's pending transactions: %w", err)
 	}
 	s.mu.Lock()
-	s.log.Info("broadcast: started", "queued", len(s.items), "pending at the chain", n)
-	s.mu.Unlock()
-	return nil
-}
-
-func (s *Service) start(h *host.Host) error {
-	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return errors.New("broadcast: closed")
 	}
-	if s.h != nil {
-		return errors.New("broadcast: started already")
+	for _, it := range s.items {
+		it.taken = true // asked by the start's reconcile first
 	}
-	s.h = h
-	if err := s.loadLocked(); err != nil {
-		s.h = nil
-		return fmt.Errorf("broadcast: reading the queue: %w", err)
-	}
+	s.log.Info("broadcast: started", "queued", len(s.items), "pending at the chain", n)
 	s.wg.Add(3)
-	go s.saveLoop()
+	go s.settleLoop()
 	go s.sendLoop()
 	go s.tickLoop()
 	if s.c.Events != nil {
 		s.wg.Add(1)
 		go s.streamLoop()
 	}
-	wake(s.saveWake)
+	wake(s.settleWake)
 	wake(s.sendWake)
 	return nil
 }
