@@ -147,9 +147,6 @@ func (e *Engine) DeleteSet(set string) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if _, ok := e.records[string(store.InstanceKey(set))]; ok {
-		return store.ErrInstance
-	}
 	delete(e.members, set)
 	delete(e.pointers, set)
 	delete(e.keys, set)

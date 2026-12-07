@@ -238,7 +238,7 @@ func RunConcurrent(t *testing.T, eng Engine) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				k := store.InstanceKey(fmt.Sprint("h", g))
+				k := RecordKey(fmt.Sprint("h", g))
 				if err := e.PutRecords(store.KV{Key: k, Value: []byte(fmt.Sprint(g))}); err != nil {
 					errs <- err
 					return
@@ -255,7 +255,7 @@ func RunConcurrent(t *testing.T, eng Engine) {
 			t.Fatal(err)
 		}
 		n := 0
-		must(t, e.ScanRecords([]byte{'i'}, func(k, v []byte) error { n++; return nil }))
+		must(t, e.ScanRecords([]byte{'r'}, func(k, v []byte) error { n++; return nil }))
 		if n != 32 {
 			t.Fatalf("%d records", n)
 		}

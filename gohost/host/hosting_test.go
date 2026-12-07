@@ -7,14 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
+	"github.com/shruggr/skein/gohost/boot"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 )
 
@@ -65,8 +68,41 @@ func (v *env) until(what string, cond func() bool) {
 }
 
 func (v *env) made(h string) bool {
-	_, ok, err := v.h.Maker().Get(h)
+	ok, err := v.h.Maker().Made(h)
 	return err == nil && ok
+}
+
+// logOf: h's `log` pointer as the store holds it (whether or not the host runs h): it moves with every
+// entry; an instance made again has another.
+func (v *env) logOf(h string) string {
+	v.t.Helper()
+	w, err := v.h.Store().Writer(h)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	p, _, err := w.Pointer("log")
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	return string(p)
+}
+
+// records: every host record of the home (each allowed first byte scanned).
+func (v *env) records() map[string]string {
+	v.t.Helper()
+	out := map[string]string{}
+	for b := 1; b < 256; b++ {
+		if store.CheckRecordKey([]byte{byte(b)}) != nil {
+			continue
+		}
+		if err := v.h.Store().ScanRecords([]byte{byte(b)}, func(k, val []byte) error {
+			out[string(k)] = string(val)
+			return nil
+		}); err != nil {
+			v.t.Fatal(err)
+		}
+	}
+	return out
 }
 
 // rebind: c (its key) on the restarted host's address.
@@ -104,14 +140,13 @@ func hostingEnv(t *testing.T, b enginetest.Backend, o opt) *env {
 
 // Section 8: "THE HOST INSTANCE is booted as the genesis from the host's configuration." A fresh home's
 // start boots it (the embedded image; the handle Config.HostInstance); a second start makes nothing
-// again (its genesis is the same); it is born unclaimed: the first claimant is root, a second claim is
-// refused.
+// again (its log as it was: recovered, not booted); it is born unclaimed: the first claimant is root, a
+// second claim is refused.
 func TestHostInstanceGenesis(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := hostingEnv(t, b, opt{hostInst: "admin"})
-		in, ok, err := v.h.Maker().Get("admin")
-		if err != nil || !ok {
-			t.Fatalf("no host instance: %v", err)
+		if !v.made("admin") || v.h.Stopped("admin") {
+			t.Fatal("no host instance")
 		}
 		if v.made("host") {
 			t.Fatal("the default handle was made too")
@@ -129,12 +164,12 @@ func TestHostInstanceGenesis(t *testing.T) {
 		if r := v.hostReq(second, "/host/create", `{"handle":"x","image":"ts"}`); r.status != 403 {
 			t.Fatalf("the second claimant creates: %s", r)
 		}
+		before := v.logOf("admin")
 		v.stop()
 		v.start()
 		first = v.rebind(first)
-		again, _, _ := v.h.Maker().Get("admin")
-		if again.Genesis != in.Genesis || again.Entry != in.Entry {
-			t.Fatal("the host instance was made again")
+		if v.logOf("admin") != before || v.h.Stopped("admin") {
+			t.Fatal("the host instance was made again, or does not run")
 		}
 		if r := v.hostReq(first, "/host/create", `{"handle":"x","image":"ts"}`); r.status != 200 {
 			t.Fatalf("root after the restart: %s", r)
@@ -202,14 +237,18 @@ func TestHostCreate(t *testing.T) {
 }
 
 // Section 8: stop and start as requests; "stopping keeps everything"; a restart makes nothing twice
-// and applies the stopped state again before anything runs. The host instance itself is not stopped
-// or removed (by request: 409; in process: ErrHostInstance).
+// and applies the stopped state again before anything runs: the host instance's facts are the list (no
+// host record is written by a create, a stop or a start; a stop the host made in process with no fact
+// does not survive the restart). The host instance itself is not stopped or removed (by request: 409;
+// in process: ErrHostInstance).
 func TestHostStopStart(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := hostingEnv(t, b, opt{})
+		recs := v.records()
 		root := v.rootClient()
 		v.create(root, "ts", "ts")
 		v.create(root, "tr", "ts")
+		v.create(root, "tq", "ts")
 		read := "/@ts/txstatus/tx/" + hex.EncodeToString(make([]byte, 32))
 		if r := v.hostReq(root, "/host/stop", `{"handle":"ts"}`); r.status != 200 {
 			t.Fatalf("stop: %s", r)
@@ -225,21 +264,29 @@ func TestHostStopStart(t *testing.T) {
 		if err := v.h.StopInstance(context.Background(), "host"); !errors.Is(err, ErrHostInstance) {
 			t.Fatalf("StopInstance of the host instance: %v", err)
 		}
+		if err := v.h.StopInstance(context.Background(), "tq"); err != nil { // in process: no fact
+			t.Fatal(err)
+		}
+		if l := v.listed(root, "/host/instances"); l["tq"]["state"] != "running" {
+			t.Fatalf("the list: %v", l)
+		}
+		if got := v.records(); fmt.Sprint(got) != fmt.Sprint(recs) {
+			t.Fatalf("host records written: %q, before %q", got, recs)
+		}
 		before := map[string]string{}
-		for _, h := range []string{"host", "ts", "tr"} {
-			in, _, _ := v.h.Maker().Get(h)
-			before[h] = in.Entry.String()
+		for _, h := range []string{"host", "ts", "tr", "tq"} {
+			before[h] = v.logOf(h)
 		}
 		v.stop()
 		v.start()
 		root = v.rebind(root)
 		for h, g := range before {
-			if in, _, _ := v.h.Maker().Get(h); in.Entry.String() != g {
+			if v.logOf(h) != g {
 				t.Fatalf("%s made again at the restart", h)
 			}
 		}
-		if !v.h.Stopped("ts") || v.h.Stopped("tr") {
-			t.Fatal("the stopped state after the restart")
+		if !v.h.Stopped("ts") || v.h.Stopped("tr") || v.h.Stopped("tq") {
+			t.Fatal("the running state after the restart is not the facts'")
 		}
 		wantErr(t, v.get(read), 404, "ERR_NO_INSTANCE")
 		if r := v.hostReq(root, "/host/start", `{"handle":"ts"}`); r.status != 200 {
@@ -251,6 +298,9 @@ func TestHostStopStart(t *testing.T) {
 		}
 		if l := v.listed(root, "/host/instances"); l["ts"]["state"] != "running" {
 			t.Fatalf("the list: %v", l)
+		}
+		if got := v.records(); fmt.Sprint(got) != fmt.Sprint(recs) {
+			t.Fatalf("host records written: %q, before %q", got, recs)
 		}
 	})
 }
@@ -309,7 +359,7 @@ func TestHostRemove(t *testing.T) {
 		}
 		say(3)
 		old := versionOf(peek())
-		ina, _, _ := v.h.Maker().Get("a")
+		ina := v.logOf("a")
 		if l := v.listed(root, "/host/roots/"+root.keyHex()); len(l) != 2 {
 			t.Fatalf("root of, before: %v", l)
 		}
@@ -330,9 +380,6 @@ func TestHostRemove(t *testing.T) {
 		if _, ok, _ := w.Pointer("log"); ok {
 			t.Fatal("the removed instance's set still has its log")
 		}
-		if _, ok, _ := v.h.Store().Record(store.InstanceKey("a")); ok {
-			t.Fatal("its record")
-		}
 		wantErr(t, v.get("/@a/txstatus/tx/"+hex.EncodeToString(make([]byte, 32))), 404, "ERR_NO_INSTANCE")
 		if r := peek(); r.status != 404 || !has(r.body, "ERR_NO_SOURCE") {
 			t.Fatalf("a reader of the removed instance: %s", r)
@@ -341,11 +388,10 @@ func TestHostRemove(t *testing.T) {
 
 		// the handle again: a new instance; its facts' versions start again
 		v.create(root, "a", "ts")
-		inb, _, _ := v.h.Maker().Get("a")
-		if inb.Entry == ina.Entry {
-			t.Fatal("the same first entry: not made again")
+		inb := v.logOf("a")
+		if inb == ina {
+			t.Fatal("the same log: not made again")
 		}
-		t.Logf("the genesis of a, made again: the same block as before the remove: %v", inb.Genesis == ina.Genesis)
 		say(1)
 		fresh := versionOf(peek())
 		t.Logf("txstatus/x of a: version %x before the remove, %x after it was created again", old, fresh)
@@ -356,30 +402,77 @@ func TestHostRemove(t *testing.T) {
 			t.Fatalf("the list: %v", l)
 		}
 		// a restart: the removed-then-made handle made nothing twice
+		inb = v.logOf("a")
 		v.stop()
 		v.start()
-		if in, _, _ := v.h.Maker().Get("a"); in.Entry != inb.Entry {
-			t.Fatal("made again at the restart")
+		if v.logOf("a") != inb || v.h.Stopped("a") {
+			t.Fatal("made again at the restart, or not run")
+		}
+
+		// a remove cut off before the set was deleted (its fact says removed, the set is there): the
+		// next start deletes it
+		root = v.rebind(root)
+		if r := v.hostReq(root, "/host/remove", `{"handle":"a"}`); r.status != 200 {
+			t.Fatalf("remove: %s", r)
+		}
+		v.until("a removed", func() bool { return !v.made("a") })
+		v.app("a", false) // the set made again by hand, as the cut remove left it
+		if !v.made("a") || !v.h.Stopped("a") {
+			t.Fatal("the leftover set")
+		}
+		v.stop()
+		v.start()
+		if v.made("a") || !v.h.Stopped("a") {
+			t.Fatal("the removed instance's set after the start")
+		}
+		if _, err := v.h.Maker().Create(context.Background(), "a", txstatusImage(t)); err != nil { // nothing a later make trips on
+			t.Fatal(err)
 		}
 	})
 }
 
-// P11: a home that holds instances and no host instance is refused at start (a home is replaced,
-// never converted); nothing is made in it.
-func TestRefusedHome(t *testing.T) {
+// "A product's host program decides what runs by its own logic": an instance a product made in process
+// (no host instance fact) runs now; after a restart it is made and does not run (404, nothing on the
+// pool) until the program starts it; a stop the program made stays across a restart; StartInstance and
+// StopInstance of a handle that is no instance: boot.ErrNoInstance.
+func TestProductInstances(t *testing.T) {
 	v := hostingEnv(t, wazeroOnly(), opt{})
-	v.txstatus("x")
-	v.stop()
-	c := v.cfg
-	c.HostInstance = "other"
-	if h, err := Start(context.Background(), c); !errors.Is(err, ErrNoHostInstance) {
-		if err == nil {
-			stop(t, h)
-		}
-		t.Fatalf("want ErrNoHostInstance, got %v", err)
+	read := "/@x/txstatus/tx/" + hex.EncodeToString(make([]byte, 32))
+	if _, err := v.h.Maker().Create(context.Background(), "x", txstatusImage(t)); err != nil { // the env does not start it again
+		t.Fatal(err)
 	}
-	v.start() // the home as it was
-	if v.made("other") {
-		t.Fatal("the refused start made its host instance")
+	if r := v.get(read); v.h.Stopped("x") || has(r.body, "ERR_NO_INSTANCE") {
+		t.Fatalf("a made instance does not run: %s", r)
+	}
+	if l := v.h.Instances(); len(l) != 2 || l[1].Handle != "x" || strings.Join(l[1].Apps, ",") != "txstatus" || l[0].Handle != "host" {
+		t.Fatalf("Instances: %+v", l)
+	}
+	v.stop()
+	v.start()
+	if !v.made("x") || !v.h.Stopped("x") {
+		t.Fatal("after a restart: made, not run")
+	}
+	wantErr(t, v.get(read), 404, "ERR_NO_INSTANCE")
+	if err := v.h.Pool().View(context.Background(), "x", func(*pool.Call) error { return nil }); !errors.Is(err, pool.ErrStopped) {
+		t.Fatalf("a view of an instance not started: %v", err)
+	}
+	if err := v.h.StartInstance(context.Background(), "x"); err != nil {
+		t.Fatal(err)
+	}
+	if r := v.get(read); r.status != 404 || !has(r.body, hex.EncodeToString(make([]byte, 32))) {
+		t.Fatalf("started: %s", r)
+	}
+	if err := v.h.StopInstance(context.Background(), "x"); err != nil {
+		t.Fatal(err)
+	}
+	v.stop()
+	v.start()
+	if !v.h.Stopped("x") {
+		t.Fatal("the stopped instance runs after a restart")
+	}
+	for _, f := range []func(context.Context, string) error{v.h.StartInstance, v.h.StopInstance} {
+		if err := f(context.Background(), "nobody"); !errors.Is(err, boot.ErrNoInstance) {
+			t.Fatalf("no instance: %v", err)
+		}
 	}
 }

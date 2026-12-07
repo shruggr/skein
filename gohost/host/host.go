@@ -20,7 +20,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -118,8 +117,8 @@ type Config struct {
 	// it is started again. Nil: none.
 	Notices func(handle string, ns []pool.Notice)
 
-	// HostInstance (design section 8): the host instance's handle; "" → DefaultHostInstance. A home's
-	// first start boots it; a home holding instances and none is refused (hosting.go).
+	// HostInstance (design section 8): the host instance's handle; "" → DefaultHostInstance. A start
+	// boots it when it is not made, else recovers it; it always runs (hosting.go).
 	HostInstance string
 	// HostImage: the folder (an absolute path) of the image the host instance is booted from in place
 	// of the one embedded in the binary (gohost/hostimage) — a product's own. "": the embedded one.
@@ -173,14 +172,14 @@ type Host struct {
 	stopOnce sync.Once
 	stopErr  error
 
-	// H5: the stopped instances (stopped.go). stopMu guards stopped (read on every pool call);
-	// stateOp makes stops and starts one at a time; unrecovered: stopped at this start, Recover not
-	// run yet (guarded by stateOp after the start).
-	stopMu      sync.RWMutex
-	stopped     map[string]bool
-	stateOp     sync.Mutex
-	unrecovered map[string]bool
-	sink        func(handle string, ns []pool.Notice) // the pool's one sink (stopped.go raises host notices on it)
+	// H5: the instances the host runs (stopped.go), each with its apps; started: booted or recovered in
+	// this process (no Recover again). runMu guards both (running is read on every pool call); stateOp
+	// makes stops and starts one at a time.
+	runMu   sync.RWMutex
+	running map[string][]string
+	started map[string]bool
+	stateOp sync.Mutex
+	sink    func(handle string, ns []pool.Notice) // the pool's one sink (stopped.go raises host notices on it)
 
 	// The host instance (hosting.go): its handle; the loop that follows its facts after the start.
 	hostHandle    string
@@ -213,7 +212,8 @@ func Start(ctx context.Context, c Config) (*Host, error) {
 	if c.HostInstance == "" {
 		c.HostInstance = DefaultHostInstance
 	}
-	h := &Host{c: c, log: c.Log, hostHandle: c.HostInstance, hostingWake: make(chan struct{}, 1)}
+	h := &Host{c: c, log: c.Log, hostHandle: c.HostInstance, hostingWake: make(chan struct{}, 1),
+		running: map[string][]string{}, started: map[string]bool{}}
 	if h.log == nil {
 		h.log = slog.Default()
 	}
@@ -254,10 +254,6 @@ func (h *Host) start(ctx context.Context) error {
 		}}); err != nil {
 		return err
 	}
-	// 2b. The stopped instances (H5), before anything runs on them.
-	if err := h.loadStopped(); err != nil {
-		return fmt.Errorf("host: reading the stopped instances: %w", err)
-	}
 	// 3. The keys: the home's master key (made when absent), each instance's derived by the key name.
 	root, err := keys.MasterKeyFile(c.Home)
 	if err != nil {
@@ -274,10 +270,6 @@ func (h *Host) start(ctx context.Context) error {
 	// WP-H9: the BRC-103/104 module on the same engine, its key work the instances' own keys.
 	if h.au, err = auth.New(h.rt, authwasm.Bytes(), h.ks.Answer); err != nil {
 		return err
-	}
-	handles, err := instances(st)
-	if err != nil {
-		return fmt.Errorf("host: listing the instances: %w", err)
 	}
 	// 5. The pool, the maker, the follower, the front, through one sink.
 	hook := c.Notices // H1: a product's, after the stock consumers
@@ -298,27 +290,20 @@ func (h *Host) start(ctx context.Context) error {
 		return err
 	}
 	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
-	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Log: h.log})
-	h.fr = front.New(front.Options{Pool: h.p, Store: st, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
+	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Log: h.log, Booted: h.booted})
+	h.fr = front.New(front.Options{Pool: h.p, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
 		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped, Default: c.DefaultInstance,
 		Card: h.Card}) // BUILD-host-3 (card.go)
-	fl, err := follow.New(follow.Config{Pool: h.p, Instances: h.followInstances, Stopped: h.Stopped, Log: h.log})
+	fl, err := follow.New(follow.Config{Pool: h.p, Instances: func() ([]follow.Instance, error) { return h.Instances(), nil },
+		Stopped: h.Stopped, Log: h.log})
 	if err != nil {
 		return err
 	}
-	// 7. The host instance (hosting.go): booted on a fresh home (a home with instances and none is
-	// refused), else recovered; its facts read whole and applied, before any other instance runs.
-	made, err := h.startHosting(ctx, handles)
-	if err != nil {
-		return err
-	}
-	if handles, err = instances(st); err != nil {
-		return fmt.Errorf("host: listing the instances: %w", err)
-	}
-	handles = slices.DeleteFunc(handles, func(hd string) bool { return made[hd] })
-	// 8. Recover every other instance through Kernels workers; then the follower reads every
-	// subscription (each whose fact exists is pinged once: what a stop left is caught up).
-	if err := h.recoverAll(ctx, handles); err != nil {
+	// 7. The host instance (hosting.go): booted on a fresh home, else recovered; its facts read whole and
+	// applied, before any other instance runs; 8. the instances they say run recovered through Kernels
+	// workers. Nothing else runs until the host program starts it (stopped.go). Then the follower reads
+	// every subscription (each whose fact exists is pinged once: what a stop left is caught up).
+	if err := h.startHosting(ctx); err != nil {
 		return err
 	}
 	h.fl = fl
@@ -345,7 +330,7 @@ func (h *Host) start(ctx context.Context) error {
 	return nil
 }
 
-// recoverAll: Recover of every handle, through Kernels workers. Any failure: the host
+// recoverAll: every handle run (its Recover, its apps), through Kernels workers. Any failure: the host
 // does not start, every failed handle named (planner's ruling Q2).
 func (h *Host) recoverAll(ctx context.Context, handles []string) error {
 	work := make(chan string)
@@ -358,7 +343,7 @@ func (h *Host) recoverAll(ctx context.Context, handles []string) error {
 		go func() {
 			defer wg.Done()
 			for hd := range work {
-				if err := h.p.Recover(ctx, hd); err != nil {
+				if err := h.run(ctx, hd); err != nil {
 					mu.Lock()
 					failed = append(failed, hd)
 					errs = append(errs, fmt.Errorf("%s: %w", hd, err))
@@ -368,10 +353,6 @@ func (h *Host) recoverAll(ctx context.Context, handles []string) error {
 		}()
 	}
 	for _, hd := range handles {
-		if h.Stopped(hd) { // H5: nothing runs on it; its start recovers it
-			h.unrecovered[hd] = true
-			continue
-		}
 		work <- hd
 	}
 	close(work)
@@ -435,35 +416,6 @@ func checkHostNames(m map[string]string) error {
 		seen[k] = name
 	}
 	return nil
-}
-
-// followInstances: the instances as the follower reads them, from the instance records; a record that
-// is not an instance record of the maker's (it cannot be decoded) is left out.
-func (h *Host) followInstances() ([]follow.Instance, error) {
-	handles, err := instances(h.st)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]follow.Instance, 0, len(handles))
-	for _, hd := range handles {
-		in, ok, err := h.m.Get(hd)
-		if err != nil || !ok {
-			h.log.Debug("host: an instance record not read for its subscriptions", "handle", hd, "error", err)
-			continue
-		}
-		out = append(out, follow.Instance{Handle: in.Handle, Apps: in.Apps})
-	}
-	return out, nil
-}
-
-// instances: every handle with an instance record (the records' keys; no record is decoded).
-func instances(st store.Engine) ([]string, error) {
-	var out []string
-	err := st.ScanRecords([]byte{'i'}, func(k, _ []byte) error {
-		out = append(out, string(k[1:]))
-		return nil
-	})
-	return out, err
 }
 
 // Stop: the STOP sequence. ctx is the grace: past it the HTTP connections are closed; running kernel

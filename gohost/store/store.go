@@ -27,8 +27,8 @@
 // key read and released by Close; blocks need none (they never change). The snapshot never holds a
 // write whose sync has not returned (a crash could still lose it).
 //
-// Host records (instance records and the like) live in the same database under keys whose first
-// byte is none of the block, member, pointer, key and chain tags.
+// Host records (the broadcaster's queue, a product's markers and the like) live in the same database
+// under keys whose first byte is none of the block, member, pointer, key and chain tags.
 //
 // THE CHAIN AREA (plan-chain-slice-go.md A2-A7; design-agreed-2026-12-05 sections 2, 3): one more
 // space beside the sets, owned by the host's chain service. It holds blocks (its own membership) and
@@ -63,8 +63,6 @@ var (
 	ErrBadName = errors.New("store: a set name is not empty and holds no 0x00 byte")
 	// ErrNotRecord: a host record key that is empty or starts with a block, member, pointer or key tag.
 	ErrNotRecord = errors.New("store: not a host record key")
-	// ErrInstance: DeleteSet of a set that has a host record (InstanceKey(set)): an instance.
-	ErrInstance = errors.New("store: the set is an instance (it has a host record): not deleted")
 	// ErrRefused: a condition no longer holds — a chain condition, or a read of another source
 	// (Range); nothing of the batch was written (the kernel's commit import answers -3). The error is
 	// a *Refused naming it.
@@ -248,9 +246,7 @@ type Engine interface {
 	// ScanRecords calls fn for every host record whose key starts with prefix, in key order.
 	ScanRecords(prefix []byte, fn func(key, value []byte) error) error
 	// DeleteSet removes the set's memberships, pointers and keys (block bytes stay: nothing collects
-	// unreferenced blocks in step 1). Allowed on any set WITHOUT a host record (InstanceKey(set)):
-	// a scratch set, or a set left by a failed boot or by a crash between a boot and the host
-	// writing the instance's record. A set with a host record is an instance: ErrInstance.
+	// unreferenced blocks in step 1): a scratch set, or a removed instance's.
 	DeleteSet(set string) error
 	// ChainView: a read-only view of the chain area: its keys, and the blocks it holds. Its snapshot
 	// (taken at its first read) never holds a chain write whose sync has not returned. No pointers.
@@ -260,9 +256,6 @@ type Engine interface {
 	ChainCommit(p ChainPart) error
 	Close() error
 }
-
-// InstanceKey: the key of an instance's record, 'i' ‖ handle.
-func InstanceKey(handle string) []byte { return append([]byte{'i'}, handle...) }
 
 // CheckName: a set name is not empty and holds no 0x00.
 func CheckName(set string) error {

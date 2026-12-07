@@ -54,6 +54,7 @@ func TestMessagebox(t *testing.T) {
 		if _, err := e.h.Maker().Create(context.Background(), mbHandle, img); err != nil {
 			t.Fatal(err)
 		}
+		e.madeHere(mbHandle)
 		_, port, err := net.SplitHostPort(strings.TrimPrefix(e.base, "http://"))
 		if err != nil {
 			t.Fatal(err)

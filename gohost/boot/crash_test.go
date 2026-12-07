@@ -5,8 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"testing"
-
-	"github.com/shruggr/skein/gohost/store"
 )
 
 // TestCrashChild is the child of TestCrash: it makes ov1 and exits the process (code 3) at the
@@ -27,8 +25,8 @@ func TestCrashChild(t *testing.T) {
 	t.Fatalf("the child was not stopped at %s: %v", point, err)
 }
 
-// A crash at each point of a creation: a start finds either no instance or a whole one; a set left
-// without a record is cleared by the next Create of its handle.
+// A crash at each point of a creation (the boot is ONE write): a start finds either no instance (nothing
+// a later Create trips on: it makes it) or a whole one (made: Recover runs it, a Create is refused).
 func TestCrash(t *testing.T) {
 	if os.Getenv("H5_CRASH") != "" {
 		t.Skip("in the child")
@@ -36,12 +34,10 @@ func TestCrash(t *testing.T) {
 	l := newLayout(t, "")
 	for _, c := range []struct {
 		point string
-		whole bool // a record is written: the instance exists after the crash
-		state bool // the set has a `log` pointer after the crash
+		made  bool // the set has a `log` pointer after the crash: a made instance
 	}{
-		{"put:ov1", false, false},     // the kernel writing the instance's blocks, before its one write
-		{"commit:ov1:1", false, true}, // after the one write (entry 0 and its processing), before the record
-		{"records", true, true},       // after the record
+		{"put:ov1", false},     // the kernel writing the instance's blocks, before its one write
+		{"commit:ov1:1", true}, // after the one write (entry 0 and its processing)
 	} {
 		t.Run(c.point, func(t *testing.T) {
 			dir := t.TempDir()
@@ -58,18 +54,11 @@ func TestCrash(t *testing.T) {
 			}
 			defer s.Close()
 			m, p, _ := newMaker(t, firstEngine(t), s)
-			list, err := m.List()
-			if err != nil {
-				t.Fatal(err)
+			if made, err := m.Made("ov1"); err != nil || made != c.made {
+				t.Fatalf("made %v %v", made, err)
 			}
-			if got := len(list) == 1; got != c.whole {
-				t.Fatalf("listed %d", len(list))
-			}
-			if got := hasState(t, s, "ov1"); got != c.state {
-				t.Fatalf("log pointer %v", got)
-			}
-			if c.whole {
-				// the host's start: Recover each recorded instance
+			if c.made {
+				// the host program starts it: its Recover
 				if err := p.Recover(bg, "ov1"); err != nil {
 					t.Fatal(err)
 				}
@@ -81,12 +70,8 @@ func TestCrash(t *testing.T) {
 				}
 				return
 			}
-			in, err := m.Create(bg, "ov1", l.ov)
-			if err != nil {
+			if _, err := m.Create(bg, "ov1", l.ov); err != nil {
 				t.Fatal(err)
-			}
-			if _, ok, _ := s.Record(store.InstanceKey("ov1")); !ok || in.Handle != "ov1" {
-				t.Fatal("not made")
 			}
 			if n := rows(t, p, "ov1"); n != 20 {
 				t.Errorf("%d rows", n)

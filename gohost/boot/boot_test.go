@@ -45,7 +45,7 @@ func TestTxstatusAndOverlay(t *testing.T) {
 			if len(ts.Apps) != 1 || ts.Apps[0] != "txstatus" {
 				t.Fatalf("%+v", ts)
 			}
-			// one Writer for clearLeftover's look, one per skein_boot call: need, then made
+			// one Writer for Made's look, one per skein_boot call: need, then made
 			if n := sp.count(sp.writers, tsHandle); n != 3 {
 				t.Errorf("ts: %d writers of the set", n)
 			}
@@ -62,14 +62,12 @@ func TestTxstatusAndOverlay(t *testing.T) {
 			if n := rows(t, p, "ov1"); n != 20 {
 				t.Errorf("overlay: %d rows", n)
 			}
-			// the record is the kernel's answer bytes as given
-			v, ok, err := s.Record(store.InstanceKey("ov1"))
-			if err != nil || !ok {
-				t.Fatal(ok, err)
+			// made: its set's `log` pointer; nothing of the host's written
+			if made, err := m.Made("ov1"); err != nil || !made {
+				t.Fatal(made, err)
 			}
-			want := dagcbor.MustEncode(map[string]any{"entry": ov.Entry, "genesis": ov.Genesis, "tree": ov.Tree, "apps": []any{"overlay"}})
-			if !bytes.Equal(v, want) {
-				t.Errorf("record %x, want %x", v, want)
+			if err := s.ScanRecords([]byte{'i'}, func(k, _ []byte) error { return errors.New("a host record " + string(k)) }); err != nil {
+				t.Error(err)
 			}
 			if err := p.Job(bg, "ov1", func(w *pool.Writer) error {
 				r, err := w.Op("state", nil)
@@ -111,14 +109,14 @@ func TestInsideEntry(t *testing.T) {
 		t.Fatalf("%+v", in)
 	}
 	if n := s.count(s.writers, "inside"); n != 2 {
-		t.Errorf("%d writers: want clearLeftover's and one skein_boot", n)
+		t.Errorf("%d writers: want Made's and one skein_boot", n)
 	}
 	if n := rows(t, p, "inside"); n != 12 {
 		t.Errorf("%d rows", n)
 	}
 }
 
-// Refusals by the kernel leave nothing: no record, no pointer, nothing put into the set.
+// Refusals by the kernel leave nothing: no pointer, nothing put into the set: not made.
 func TestRefusals(t *testing.T) {
 	eachStore(t, func(t *testing.T, base store.Engine) {
 		s := newSpy(base)
@@ -142,18 +140,12 @@ func TestRefusals(t *testing.T) {
 			t.Errorf("%q", txt)
 		}
 		for _, h := range []string{"a", "b"} {
-			if _, ok, _ := s.Record(store.InstanceKey(h)); ok {
-				t.Errorf("%s: a record", h)
-			}
-			if hasState(t, s, h) {
-				t.Errorf("%s: a log pointer", h)
+			if made, err := m.Made(h); err != nil || made {
+				t.Errorf("%s: made %v %v", h, made, err)
 			}
 			if n := s.count(s.puts, h); n != 0 {
 				t.Errorf("%s: %d puts", h, n)
 			}
-		}
-		if l, err := m.List(); err != nil || len(l) != 0 {
-			t.Fatal(l, err)
 		}
 	})
 }
@@ -178,21 +170,36 @@ func TestHandlesRefusedByTheKernel(t *testing.T) {
 	})
 }
 
-// A handle that is an instance is refused by the host; nothing changes.
+// A handle that is an instance (Made) is refused by the host; nothing changes.
 func TestExists(t *testing.T) {
 	s := newMemStore()
-	m, _, _ := newMaker(t, firstEngine(t), s)
+	m, p, _ := newMaker(t, firstEngine(t), s)
 	l := newLayout(t, "")
+	if made, err := m.Made("ov1"); err != nil || made {
+		t.Fatal(made, err)
+	}
 	in, err := m.Create(bg, "ov1", l.ov)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if made, err := m.Made("ov1"); err != nil || !made {
+		t.Fatal(made, err)
+	}
 	if _, err := m.Create(bg, "ov1", l.ov); !errors.Is(err, ErrExists) {
 		t.Fatal(err)
 	}
-	got, ok, err := m.Get("ov1")
-	if err != nil || !ok || !got.Genesis.Equals(in.Genesis) {
-		t.Fatal(got, ok, err)
+	var g any
+	if err := p.View(bg, "ov1", func(c *pool.Call) error {
+		r, err := c.Op("genesis", nil)
+		if err == nil {
+			g, err = r.Value()
+		}
+		return err
+	}); err != nil || g == nil {
+		t.Fatal(g, err)
+	}
+	if n := rows(t, p, "ov1"); n != 20 || in.Handle != "ov1" {
+		t.Errorf("%d rows", n)
 	}
 }
 
@@ -235,51 +242,15 @@ func TestConcurrent(t *testing.T) {
 	if made != 1 || refused != 15 {
 		t.Fatalf("made %d refused %d", made, refused)
 	}
-	if list, err := m.List(); err != nil || len(list) != 9 {
-		t.Fatal(len(list), err)
+	for _, h := range []string{"same", "ova", "ovb", "ovc", "ovd", "ove", "ovf", "ovg", "ovh"} {
+		if made, err := m.Made(h); err != nil || !made {
+			t.Fatal(h, made, err)
+		}
 	}
 }
 
-// A set a boot left with no record (a crash before the record) is deleted and booted again.
-func TestLeftover(t *testing.T) {
-	eachStore(t, func(t *testing.T, s store.Engine) {
-		m, p, _ := newMaker(t, firstEngine(t), s)
-		l := newLayout(t, "")
-		// boot ov1 by hand, as a Create that died before its record
-		src := newSource()
-		img, err := walkDir(src, l.ov)
-		if err != nil {
-			t.Fatal(err)
-		}
-		app, err := walkDir(src, l.overlay)
-		if err != nil {
-			t.Fatal(err)
-		}
-		id, _ := m.identity(bg, "ov1")
-		args := dagcbor.MustEncode(map[string]any{"image": img, "apps": map[string]any{"../overlay": app}, "identity": id, "handle": "ov1", "time": []any{int64(1), int64(0)}})
-		ans, err := p.Boot(bg, "ov1", src, args)
-		if err != nil {
-			t.Fatal(err)
-		}
-		old, _ := decode("ov1", ans)
-		if !hasState(t, s, "ov1") {
-			t.Fatal("no leftover")
-		}
-		if l, _ := m.List(); len(l) != 0 {
-			t.Fatal("a leftover is listed")
-		}
-		in, err := m.Create(bg, "ov1", l.ov)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if in.Entry.Equals(old.Entry) { // the leftover's entry 0 is at time [1, 0]
-			t.Error("the leftover was kept")
-		}
-	})
-}
-
-// A boot whose write fails (format 14: a boot is one write): the kernel's text as given; the set is
-// cleared; no record.
+// A boot whose write fails (format 14: a boot is one write): the kernel's text as given; nothing
+// written: not made.
 func TestFailedBoot(t *testing.T) {
 	eachStore(t, func(t *testing.T, base store.Engine) {
 		for _, n := range []int{1} {
@@ -294,9 +265,6 @@ func TestFailedBoot(t *testing.T) {
 			}
 			if hasState(t, s, h) {
 				t.Errorf("save %d: the set kept a log pointer", n)
-			}
-			if _, ok, _ := s.Record(store.InstanceKey(h)); ok {
-				t.Errorf("save %d: a record", n)
 			}
 		}
 	})
@@ -379,36 +347,6 @@ func TestIdentity(t *testing.T) {
 	}
 	if bytes.Equal(ids[0], ids[1]) {
 		t.Error("two handles, one identity")
-	}
-}
-
-// List: every instance, in handle byte order, as made.
-func TestList(t *testing.T) {
-	s := newPebble(t)
-	m, _, _ := newMaker(t, firstEngine(t), s)
-	l := newLayout(t, "")
-	made := map[string]Instance{}
-	for _, c := range []struct{ h, img string }{{"ov2", l.ov}, {tsHandle, l.ts}, {"ov1", l.ov}} {
-		in, err := m.Create(bg, c.h, c.img)
-		if err != nil {
-			t.Fatal(err)
-		}
-		made[c.h] = in
-	}
-	list, err := m.List()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	for _, in := range list {
-		names = append(names, in.Handle)
-		w := made[in.Handle]
-		if !in.Entry.Equals(w.Entry) || !in.Genesis.Equals(w.Genesis) || !in.Tree.Equals(w.Tree) || strings.Join(in.Apps, ",") != strings.Join(w.Apps, ",") {
-			t.Errorf("%+v, made %+v", in, w)
-		}
-	}
-	if strings.Join(names, " ") != "ov1 ov2 ts" {
-		t.Errorf("%v", names)
 	}
 }
 

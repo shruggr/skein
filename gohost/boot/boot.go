@@ -1,17 +1,17 @@
 // Package boot makes instances (step1-plan.md WP-H5, wp/H5-plan.md). Making an instance from app
 // folders is ONE kernel operation, skein_boot (wp/K6b-build.md): the kernel reads the image's files,
 // applies skein's install rules, writes the instance and answers what it made. The host only walks
-// the folders, hands the kernel their files (a read-only source over the disk), maps an install
-// entry the kernel asks for to a folder, writes its own record of the made instance, and clears a
-// set a failed boot or a crash left without a record.
+// the folders, hands the kernel their files (a read-only source over the disk) and maps an install
+// entry the kernel asks for to a folder.
 //
 // The host here reads no manifest and no etc/apps.json, decides nothing about which files count or
 // which entries are inside the image, and checks no rule about a handle, a network or a domain: the
 // kernel does all of that and its refusal is passed on as given.
 //
-// What a made instance leaves: the kernel's writes to the set named by the handle (its two saves),
-// then the host record i<handle> whose value is the kernel's answer bytes as given. A set without
-// that record is not an instance.
+// What a made instance leaves: the kernel's write to the set named by the handle, ONE write (rolled
+// back whole when the boot fails), its `log` pointer among it: a set with a `log` pointer is a made
+// instance (Made), and there is no half-made one. The host writes nothing of its own: which instances
+// run is the host's (the stock host's from its host instance's facts; a product's from its program).
 package boot
 
 import (
@@ -36,10 +36,10 @@ import (
 )
 
 var (
-	// ErrExists: the handle already names an instance (it has an i<handle> record).
+	// ErrExists: the handle already names an instance (its set has a `log` pointer: Made).
 	ErrExists = errors.New("boot: the instance exists")
-	// ErrNoInstance: the handle names no instance here (it has no i<handle> record): the host's stop
-	// and start of an instance (BUILD-host H5) answer it.
+	// ErrNoInstance: the handle names no instance here (not Made): the host's stop and start of an
+	// instance (BUILD-host H5) answer it.
 	ErrNoInstance = errors.New("boot: no such instance")
 	// ErrCreating: another Create of the same handle is running in this process.
 	ErrCreating = errors.New("boot: the instance is being created")
@@ -57,9 +57,12 @@ type Config struct {
 	Store store.Engine
 	Keys  *keys.Keys
 	Log   *slog.Logger
+	// Booted: told of every instance Make made, before Make returns (the host: it runs now). Nil:
+	// nothing told.
+	Booted func(Instance)
 }
 
-// Instance: a made instance, as its i<handle> record (the kernel's answer) says.
+// Instance: a made instance, as the kernel's answer to its boot says.
 type Instance struct {
 	Handle  string
 	Entry   cid.Cid
@@ -124,36 +127,41 @@ func (m *Maker) CreateGranting(ctx context.Context, handle, image string, grants
 // root this way to the key that signed a create of its host instance (design section 8; STATUS.md,
 // 2026-11-14: "A host MAY write the grant at creation"). The answer is the made Instance, or:
 // ErrExists, ErrCreating, a *FolderError, the kernel's *kernel.Refusal as given (a rule's text, or
-// "boot: <Error>" when a save failed), or another error (the store, the keys, a dead kernel).
-// Whatever the answer, a set the attempt left with a `log` pointer and no record has been deleted
-// again.
+// "boot: <Error>" when a save failed), or another error (the store, the keys, a dead kernel). A
+// refused or failed boot wrote nothing (the kernel's one write).
 func (m *Maker) Make(ctx context.Context, handle string, im Image, grants map[string][]string) (Instance, error) {
 	if !m.claim(handle) {
 		return Instance{}, fmt.Errorf("%w: %q", ErrCreating, handle)
 	}
 	defer m.unclaim(handle)
 
-	if _, ok, err := m.c.Store.Record(store.InstanceKey(handle)); err != nil {
+	if made, err := m.Made(handle); err != nil {
 		return Instance{}, err
-	} else if ok {
+	} else if made {
 		return Instance{}, fmt.Errorf("%w: %q", ErrExists, handle)
 	}
-	if err := m.clearLeftover(handle); err != nil {
+	ans, err := m.boot(ctx, handle, im, grants)
+	if err != nil {
 		return Instance{}, err
 	}
-	ans, err := m.boot(ctx, handle, im, grants)
-	if err == nil {
-		var in Instance
-		if in, err = decode(handle, ans); err == nil {
-			if err = m.c.Store.PutRecords(store.KV{Key: store.InstanceKey(handle), Value: ans}); err == nil {
-				return in, nil
-			}
-		}
+	in, err := decode(handle, ans)
+	if err != nil {
+		return Instance{}, err
 	}
-	if cerr := m.clearLeftover(handle); cerr != nil {
-		m.c.Log.Error("boot: clearing a set left without a record", "handle", handle, "err", cerr)
+	if m.c.Booted != nil {
+		m.c.Booted(in)
 	}
-	return Instance{}, err
+	return in, nil
+}
+
+// Made: whether handle is a made instance here (its set's `log` pointer, the boot's own).
+func (m *Maker) Made(handle string) (bool, error) {
+	w, err := m.c.Store.Writer(handle)
+	if err != nil {
+		return false, err
+	}
+	_, ok, err := w.Pointer("log")
+	return ok, err
 }
 
 // boot: walk the image, call skein_boot; on a need, walk the entries asked for and call once more.
@@ -289,24 +297,6 @@ func (m *Maker) identity(ctx context.Context, handle string) ([]byte, error) {
 	return r.PublicKey.Compressed(), nil
 }
 
-// clearLeftover: a set with a `log` pointer and no i<handle> record is what a failed boot or a crash
-// before the record left; it is not an instance and is deleted. Nothing else is ever deleted: a set
-// without a `log` pointer is not touched (the header holder's set, host/chain, keeps its record
-// under another pointer name).
-func (m *Maker) clearLeftover(handle string) error {
-	if _, ok, err := m.c.Store.Record(store.InstanceKey(handle)); err != nil || ok {
-		return err
-	}
-	w, err := m.c.Store.Writer(handle)
-	if err != nil {
-		return err
-	}
-	if _, ok, err := w.Pointer("log"); err != nil || !ok {
-		return err
-	}
-	return m.c.Store.DeleteSet(handle)
-}
-
 // needOf: the entries of a {need: [...]} answer; nil for any other answer.
 func needOf(ans []byte) ([]string, error) {
 	f, err := dagcbor.Fields(ans)
@@ -339,15 +329,15 @@ func needOf(ans []byte) ([]string, error) {
 	return out, nil
 }
 
-// decode: an i<handle> record (the kernel's MADE answer) as an Instance.
+// decode: the kernel's MADE answer as an Instance.
 func decode(handle string, b []byte) (Instance, error) {
 	v, err := dagcbor.Map(b)
 	if err != nil {
-		return Instance{}, fmt.Errorf("boot: the record of %q: %w", handle, err)
+		return Instance{}, fmt.Errorf("boot: the answer for %q: %w", handle, err)
 	}
 	in := Instance{Handle: handle}
 	bad := func(f string) (Instance, error) {
-		return Instance{}, fmt.Errorf("boot: the record of %q: %s", handle, f)
+		return Instance{}, fmt.Errorf("boot: the answer for %q: %s", handle, f)
 	}
 	var ok bool
 	if in.Entry, ok = v["entry"].(cid.Cid); !ok {
@@ -372,28 +362,4 @@ func decode(handle string, b []byte) (Instance, error) {
 		in.Apps = append(in.Apps, s)
 	}
 	return in, nil
-}
-
-// List: every instance (every i… record), in handle byte order.
-func (m *Maker) List() ([]Instance, error) {
-	var out []Instance
-	err := m.c.Store.ScanRecords([]byte{'i'}, func(k, v []byte) error {
-		in, err := decode(string(k[1:]), v)
-		if err != nil {
-			return err
-		}
-		out = append(out, in)
-		return nil
-	})
-	return out, err
-}
-
-// Get: the instance handle, if it is one.
-func (m *Maker) Get(handle string) (Instance, bool, error) {
-	v, ok, err := m.c.Store.Record(store.InstanceKey(handle))
-	if err != nil || !ok {
-		return Instance{}, false, err
-	}
-	in, err := decode(handle, v)
-	return in, err == nil, err
 }

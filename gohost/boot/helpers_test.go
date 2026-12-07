@@ -231,7 +231,7 @@ func hasState(t testing.TB, s store.Engine, h string) bool {
 }
 
 // spy: a store.Engine that counts what is written to each set, and can fail (or exit the process
-// at) a set's n-th pointer-moving commit, its first Put, or PutRecords.
+// at) a set's n-th pointer-moving commit, or its first Put.
 type spy struct {
 	store.Engine
 
@@ -241,7 +241,7 @@ type spy struct {
 	commits map[string]int
 
 	failCommit map[string]int // set → which pointer-moving commit fails (1-based)
-	exitAt     string         // "put:<set>" | "commit:<set>:<n>" | "records"
+	exitAt     string         // "put:<set>" | "commit:<set>:<n>"
 }
 
 func newSpy(e store.Engine) *spy {
@@ -263,14 +263,6 @@ func (s *spy) Writer(set string) (store.Store, error) {
 	s.writers[set]++
 	s.mu.Unlock()
 	return &spyStore{Store: w, s: s, set: set}, nil
-}
-
-func (s *spy) PutRecords(recs ...store.KV) error {
-	err := s.Engine.PutRecords(recs...)
-	if err == nil && s.exitAt == "records" {
-		os.Exit(3)
-	}
-	return err
 }
 
 type spyStore struct {

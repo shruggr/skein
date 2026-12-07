@@ -8,24 +8,25 @@ package host
 // of" are its reads. The host follows those facts and makes the hosting match them:
 //
 //   running   the instance made when it is not (from the configured image the fact names, Config.Images,
-//             born with root = the fact's root: the key that signed the create), started when stopped
-//   stopped   made when it is not, then stopped (stopped.go)
-//   removed   its set deleted (memberships, pointers, keys) and its records; the handle free. Block
-//             bytes stay (no collector).
+//             born with root = the fact's root: the key that signed the create), run (stopped.go)
+//   stopped   made when it is not; not run
+//   removed   not run; its set deleted (memberships, pointers, keys); the handle free. Block bytes
+//             stay (no collector).
 //
-// Every action is a function of the latest fact and what the store holds, so it is done at most once
-// and again only when undone: the start reads the facts WHOLE (after the host instance's Recover,
-// before any other instance's) and applies them; after the start, the host instance's emit and
-// `failed` notices on the pool's one sink wake a loop that reads them whole again and applies them. A
-// fact whose action a crash cut off is finished by the next start. A home holding instances and no
-// host instance is refused (a home is replaced, never converted). The host instance itself is never
-// stopped or removed (its app refuses the requests; the in-process calls refuse it too).
+// The facts are the list: the host keeps no record of its own (which instances run is in memory,
+// stopped.go). Every action is a function of the latest fact and whether the handle is made (its
+// set's `log` pointer: the boot's one write), so it is done at most once and again only when undone:
+// the start reads the facts WHOLE (after the host instance runs, before any other instance does) and
+// applies them; after the start, the host instance's emit and `failed` notices on the pool's one sink
+// wake a loop that reads them whole again and applies them. A fact whose action a crash cut off is
+// finished by the next start. The host instance itself always runs: a home without it has it booted
+// (from its image), one with it has it recovered; it is never stopped or removed (its app refuses the
+// requests; the in-process calls refuse it too).
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 
@@ -34,7 +35,6 @@ import (
 	"github.com/shruggr/skein/gohost/hostimage"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
-	"github.com/shruggr/skein/gohost/store"
 )
 
 // DefaultHostInstance: the host instance's handle when Config.HostInstance names none.
@@ -51,8 +51,6 @@ const (
 )
 
 var (
-	// ErrNoHostInstance: a home that holds instances and no host instance (Config.HostInstance).
-	ErrNoHostInstance = errors.New("host: the home holds instances and no host instance")
 	// ErrHostInstance: the host instance itself stopped or removed.
 	ErrHostInstance = errors.New("host: the host instance is not stopped or removed")
 	// ErrImage: a fact names an image this host is not configured with (Config.Images).
@@ -72,48 +70,42 @@ func (h *Host) hostImage() (boot.Image, error) {
 	return boot.Folder(h.c.HostImage)
 }
 
-// startHosting: the start's part (before every other instance is recovered): the host instance booted
-// on a fresh home (refused on a home with instances and none), else recovered; its facts read whole and
-// applied. made: the instances made here (they have had their start: no Recover).
-func (h *Host) startHosting(ctx context.Context, handles []string) (made map[string]bool, err error) {
+// startHosting: the start's part (before every other instance runs): the host instance booted when it
+// is not made, else run (its Recover); its facts read whole and applied; the instances they say run
+// recovered through Kernels workers (any failure: the host does not start).
+func (h *Host) startHosting(ctx context.Context) error {
 	hi := h.hostHandle
-	made = map[string]bool{}
-	if !slices.Contains(handles, hi) {
-		if len(handles) > 0 {
-			return nil, fmt.Errorf("%w %q (%d instances: %s): a home is replaced, never converted", ErrNoHostInstance, hi, len(handles), strings.Join(handles, ", "))
-		}
+	made, err := h.m.Made(hi)
+	if err != nil {
+		return fmt.Errorf("host: the host instance %q: %w", hi, err)
+	}
+	if !made {
 		im, err := h.hostImage()
 		if err != nil {
-			return nil, fmt.Errorf("host: the host instance's image: %w", err)
+			return fmt.Errorf("host: the host instance's image: %w", err)
 		}
 		if _, err := h.m.Make(ctx, hi, im, nil); err != nil {
-			return nil, fmt.Errorf("host: booting the host instance %q: %w", hi, err)
+			return fmt.Errorf("host: booting the host instance %q: %w", hi, err)
 		}
-		made[hi] = true
 		h.log.Info("host: the host instance booted", "handle", hi)
-	} else {
-		if h.Stopped(hi) {
-			return nil, fmt.Errorf("%w: %q is recorded stopped", ErrHostInstance, hi)
-		}
-		if err := h.p.Recover(ctx, hi); err != nil {
-			return nil, fmt.Errorf("host: not started: Recover failed for the host instance %s: %w", hi, err)
-		}
-		made[hi] = true // recovered: not again
+	} else if err := h.run(ctx, hi); err != nil {
+		return fmt.Errorf("host: not started: the host instance: %w", err)
 	}
 	facts, err := h.readFacts(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("host: reading the host instance's facts: %w", err)
+		return fmt.Errorf("host: reading the host instance's facts: %w", err)
 	}
+	var recover []string
 	for _, f := range facts {
-		ok, err := h.applyAtStart(ctx, f)
+		again, err := h.applyAtStart(ctx, f)
 		if err != nil {
 			h.log.Warn("host: a host instance fact not applied", "handle", f.handle, "state", f.state, "error", err)
 		}
-		if ok {
-			made[f.handle] = true
+		if again {
+			recover = append(recover, f.handle)
 		}
 	}
-	return made, nil
+	return h.recoverAll(ctx, recover)
 }
 
 // readFacts: the host instance's latest fact of every handle, in handle order.
@@ -154,12 +146,6 @@ func (h *Host) readFacts(ctx context.Context) ([]hostFact, error) {
 	return out, err
 }
 
-// exists: whether handle is an instance here (its record).
-func (h *Host) exists(handle string) (bool, error) {
-	_, ok, err := h.st.Record(store.InstanceKey(handle))
-	return ok, err
-}
-
 // makeFrom: the instance f names made from its configured image, born with root = f.root.
 func (h *Host) makeFrom(ctx context.Context, f hostFact) error {
 	dir, ok := h.c.Images[f.image]
@@ -173,8 +159,6 @@ func (h *Host) makeFrom(ctx context.Context, f hostFact) error {
 	if f.root == "" {
 		return fmt.Errorf("host: the fact of %q names no root", f.handle)
 	}
-	// A removed handle is kept stopped in memory (removeInstance); the making runs on the pool.
-	h.setStopped(f.handle, false)
 	if _, err := h.m.Make(ctx, f.handle, im, map[string][]string{"root": {f.root}}); err != nil {
 		return fmt.Errorf("host: making %q from the image %q: %w", f.handle, f.image, err)
 	}
@@ -182,69 +166,43 @@ func (h *Host) makeFrom(ctx context.Context, f hostFact) error {
 	return nil
 }
 
-// applyAtStart: f applied before the instances are recovered: the state records only (the recovery
-// follows); made: f's instance was made here.
-func (h *Host) applyAtStart(ctx context.Context, f hostFact) (made bool, err error) {
-	have, err := h.exists(f.handle)
-	if err != nil {
-		return false, err
-	}
+// applyAtStart: f applied before any instance but the host instance runs: made when it is not (a made
+// instance runs: not again when stopped); removed; recover: f says run a made instance that has not
+// had its start (recoverAll runs it).
+func (h *Host) applyAtStart(ctx context.Context, f hostFact) (recover bool, err error) {
 	switch f.state {
 	case StateRunning, StateStopped:
-		if !have {
+		made, err := h.m.Made(f.handle)
+		if err != nil {
+			return false, err
+		}
+		if !made {
 			if err := h.makeFrom(ctx, f); err != nil {
 				return false, err
 			}
-			made = true
+			if f.state == StateStopped {
+				h.setRunning(f.handle, false, nil) // booted: it has had its start
+			}
+			return false, nil
 		}
-		if err := h.recordStopped(f.handle, f.state == StateStopped); err != nil {
-			return made, err
-		}
-		if made && f.state == StateStopped {
-			delete(h.unrecovered, f.handle) // booted: it has had its start
-		}
-		return made, nil
+		return f.state == StateRunning, nil
 	case StateRemoved:
 		return false, h.removeInstance(ctx, f.handle)
 	}
 	return false, fmt.Errorf("host: the fact of %q gives the state %q", f.handle, f.state)
 }
 
-// recordStopped: the stopped record and the in-memory state set to on (the start's: no notice, no
-// Recover; recoverAll and the follower's start read what it leaves).
-func (h *Host) recordStopped(handle string, on bool) error {
-	if h.Stopped(handle) == on {
-		return nil
-	}
-	if on {
-		if err := h.st.PutRecords(store.KV{Key: StoppedKey(handle), Value: stoppedValue}); err != nil {
-			return err
-		}
-		h.setStopped(handle, true)
-		h.unrecovered[handle] = true
-		return nil
-	}
-	if err := h.st.DeleteRecords(StoppedKey(handle)); err != nil {
-		return err
-	}
-	h.setStopped(handle, false)
-	return nil
-}
-
 // apply: f applied to the running host.
 func (h *Host) apply(ctx context.Context, f hostFact) error {
-	have, err := h.exists(f.handle)
-	if err != nil {
-		return err
-	}
 	switch f.state {
 	case StateRunning, StateStopped:
-		if !have {
-			if err := h.makeFrom(ctx, f); err != nil {
+		made, err := h.m.Made(f.handle)
+		if err != nil {
+			return err
+		}
+		if !made {
+			if err := h.makeFrom(ctx, f); err != nil { // it runs (Booted)
 				return err
-			}
-			if h.fl != nil {
-				h.fl.InstanceStarted(f.handle) // a handle made again: what the follower held of it read again
 			}
 		}
 		if f.state == StateStopped {
@@ -336,40 +294,32 @@ func (h *Host) hostingPass(ctx context.Context) bool {
 	return ok
 }
 
-// removeInstance: handle's set deleted (its memberships, pointers and keys) and its host records, on
-// its queue, after every job queued before it; its handle free. Block bytes stay. Kept stopped in
-// memory until it is made again (nothing runs on it, the front answers it as no instance, the follower
-// does not ping it); NoticeStopped raised when it was running. A handle that is no instance here and
-// has no set: nothing.
+// removeInstance: handle not run, its set deleted (its memberships, pointers and keys) on its queue,
+// after every job queued before it; its handle free. Block bytes stay. NoticeStopped raised when it was
+// running. A handle that is no instance here: nothing.
 func (h *Host) removeInstance(ctx context.Context, handle string) error {
 	if handle == h.hostHandle {
 		return fmt.Errorf("%w: %q", ErrHostInstance, handle)
 	}
 	h.stateOp.Lock()
 	defer h.stateOp.Unlock()
-	have, err := h.exists(handle)
-	if err != nil {
-		return err
-	}
-	running := have && !h.Stopped(handle)
-	h.setStopped(handle, true)
-	err = h.p.Exclusive(ctx, handle, func() error {
-		if err := h.st.DeleteRecords(store.InstanceKey(handle), StoppedKey(handle)); err != nil {
+	running := !h.Stopped(handle)
+	h.setRunning(handle, false, nil)
+	h.runMu.Lock()
+	delete(h.started, handle)
+	h.runMu.Unlock()
+	have := false
+	err := h.p.Exclusive(ctx, handle, func() error {
+		made, err := h.m.Made(handle)
+		if err != nil || !made {
 			return err
 		}
-		w, err := h.st.Writer(handle)
-		if err != nil {
-			return err
-		}
-		if _, ok, err := w.Pointer("log"); err != nil || !ok {
-			return err
-		}
+		have = true
 		return h.st.DeleteSet(handle)
 	})
 	if err != nil {
 		return fmt.Errorf("host: removing %s: %w", handle, err)
 	}
-	delete(h.unrecovered, handle)
 	if running {
 		h.sink(handle, []pool.Notice{{Op: NoticeStopped}})
 	}

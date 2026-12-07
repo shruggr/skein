@@ -138,6 +138,10 @@ type env struct {
 	// 0.29.0 serves nothing unregistered).
 	demo bool
 	root *wallet.CompletedProtoWallet
+	// made: the instances this env made: as a product's program it starts them at each start (after a
+	// restart nothing runs until the program starts it).
+	mu   sync.Mutex
+	made []string
 }
 
 func newEnv(t testing.TB, b enginetest.Backend, o opts) *env {
@@ -168,7 +172,7 @@ func prepare(t testing.TB, b enginetest.Backend, o opts) *env {
 	return e
 }
 
-// start: host.Start on the env's home and Config.
+// start: host.Start on the env's home and Config, then the instances the env made started.
 func (e *env) start() {
 	e.t.Helper()
 	h, err := host.Start(context.Background(), e.cfg)
@@ -177,6 +181,21 @@ func (e *env) start() {
 	}
 	e.h = h
 	e.base = "http://" + h.Addr().String()
+	e.mu.Lock()
+	made := append([]string(nil), e.made...)
+	e.mu.Unlock()
+	for _, hd := range made {
+		if err := h.StartInstance(context.Background(), hd); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+// madeHere: hd is one of the env's instances (started at each start).
+func (e *env) madeHere(hd string) {
+	e.mu.Lock()
+	e.made = append(e.made, hd)
+	e.mu.Unlock()
 }
 
 // stop: host.Stop (a grace of 30 s); a no-op when stopped.
@@ -206,7 +225,7 @@ func (e *env) overlays(handles ...string) {
 			for hd := range work {
 				if _, err := e.h.Maker().Create(context.Background(), hd, e.ovImage); err != nil {
 					errs <- fmt.Errorf("%s: %w", hd, err)
-				} else if e.demo {
+				} else if e.madeHere(hd); e.demo {
 					if err := e.setUp(hd); err != nil {
 						errs <- err
 					}

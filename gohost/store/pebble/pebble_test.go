@@ -125,7 +125,7 @@ func TestSyncWhenAPointerMoves(t *testing.T) {
 		return w.Commit()
 	}, true)
 	step("PutRecords", func() error {
-		return e.PutRecords(store.KV{Key: store.InstanceKey("a"), Value: []byte("x")})
+		return e.PutRecords(store.KV{Key: storetest.RecordKey("a"), Value: []byte("x")})
 	}, true)
 	step("a refused move", func() error {
 		w.Begin()

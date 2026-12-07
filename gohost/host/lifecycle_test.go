@@ -152,12 +152,13 @@ func TestStopInFlight(t *testing.T) {
 	})
 }
 
-// Recover failing for one instance at start (its log's tip block removed while the host was
-// stopped): the host does not start, and says which instance.
+// Recover failing at start for an instance the host instance's facts say runs (its log's tip block
+// removed while the host was stopped): the host does not start, and says which instance.
 func TestRecoverFails(t *testing.T) {
-	v := newEnv(t, wazeroOnly(), opt{})
-	v.app("good", true)
-	v.app("bad", true)
+	v := hostingEnv(t, wazeroOnly(), opt{})
+	root := v.rootClient()
+	v.create(root, "good", "ts")
+	v.create(root, "bad", "ts")
 	v.stop()
 	db, err := pdb.Open(filepath.Join(v.cfg.Home, StoreDir), &pdb.Options{})
 	if err != nil {

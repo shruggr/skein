@@ -18,9 +18,9 @@
 // after that gate is signed through the module; every refusal before it is not.
 //
 // Other carriers (H2, ServeRecord): a request record that did not come over HTTP (a host service's
-// `signed` request) goes through the same flow from its record on — the instance record, CHECK, the
-// refusal, read or READY, the wait for the thread's fact — and is answered as ServeHTTP answers before
-// any BRC-104 signing. Its caller names the instance with InstanceOf.
+// `signed` request) goes through the same flow from its record on — whether the host runs the
+// instance, CHECK, the refusal, read or READY, the wait for the thread's fact — and is answered as
+// ServeHTTP answers before any BRC-104 signing. Its caller names the instance with InstanceOf.
 //
 // CORS (H2): every answer ServeHTTP writes carries the four `Access-Control-*: *` headers, and a
 // browser's preflight (OPTIONS with Access-Control-Request-Method) is answered 204 here, before
@@ -43,7 +43,6 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
-	"github.com/shruggr/skein/gohost/store"
 )
 
 const (
@@ -57,13 +56,10 @@ const (
 	DefaultRequestTimeout = 60 * time.Second
 )
 
-// Options of a Front. Pool and Store are required. The chain is the pool's (pool.Config.Chain): a
+// Options of a Front. Pool and Stopped are required. The chain is the pool's (pool.Config.Chain): a
 // request whose check asks it is validated in its CHECK and joined in its COMMIT.
 type Options struct {
-	Pool *pool.Pool
-	// Store: the instance records; only a handle with an i<handle> record is served (a set with a
-	// state and no record is a leftover, never an instance: WP-H5).
-	Store          store.Engine
+	Pool           *pool.Pool
 	MaxBody        int64         // 0 → DefaultMaxBody
 	AnswerWait     time.Duration // 0 → DefaultAnswerWait
 	RequestTimeout time.Duration // 0 → DefaultRequestTimeout
@@ -76,10 +72,10 @@ type Options struct {
 	// consulted by InstanceOf after a `/@<handle>` path and before the first-label rule; names are
 	// compared as HostKey gives them. Nil: none.
 	HostNames map[string]string
-	// Stopped (BUILD-host H5): whether the host has stopped the instance. A stopped instance is
-	// answered exactly as a handle that is no instance here (404 ERR_NO_INSTANCE, as the released host
-	// answered a disabled row: no target, its 404), by path, host name and ServeRecord alike, and no
-	// check is run. Nil: none is stopped.
+	// Stopped (BUILD-host H5): whether the host does not run the instance — stopped, or no instance
+	// here at all (the host's own knowledge: Host.Stopped). Such a handle is answered as no instance
+	// here (404 ERR_NO_INSTANCE, as the released host answered a disabled row: no target, its 404), by
+	// path, host name and ServeRecord alike, and no check is run.
 	Stopped func(handle string) bool
 	// Default (BUILD-host-2 K3; the released host's SKEIN_ROOT_INSTANCE, skein v0.9.1 router.ts:2055-2060):
 	// the instance a request is served by when its path and host name name no instance (defaultTakes),
@@ -253,33 +249,17 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 	f.answer(ctx, r.Context(), w, h, base, rec.value())
 }
 
-// known: whether h is an instance here (its i<handle> record) and not stopped; if not, answered
-// (404, or 500 when the records cannot be read).
+// known: whether the host runs h (Options.Stopped); if not, answered 404.
 func (f *Front) known(w http.ResponseWriter, h string) bool {
-	if f.o.Stopped != nil && f.o.Stopped(h) {
-		writeNoInstance(w, h)
-		return false
-	}
-	if _, ok, err := f.o.Store.Record(store.InstanceKey(h)); err != nil {
-		f.log.Error("front: reading an instance record", "handle", h, "error", err)
-		writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host could not read its instance records")
-		return false
-	} else if !ok {
+	if !f.running(h) {
 		writeNoInstance(w, h)
 		return false
 	}
 	return true
 }
 
-// running: whether h is an instance here and not stopped (nothing answered; a record that cannot be
-// read: not).
-func (f *Front) running(h string) bool {
-	if f.o.Stopped != nil && f.o.Stopped(h) {
-		return false
-	}
-	_, ok, err := f.o.Store.Record(store.InstanceKey(h))
-	return err == nil && ok
-}
+// running: whether the host runs h (nothing answered).
+func (f *Front) running(h string) bool { return !f.o.Stopped(h) }
 
 // writeNoInstance: the answer for a handle that is no instance here (or a stopped one).
 func writeNoInstance(w http.ResponseWriter, h string) {
@@ -287,8 +267,8 @@ func writeNoInstance(w http.ResponseWriter, h string) {
 }
 
 // ServeRecord: one request record that did NOT come over HTTP (first: a host service's `signed`
-// request), through the same flow as an HTTP request after its record is built: the instance record
-// checked (404 ERR_NO_INSTANCE), the record's text checked (400 ERR_BAD_REQUEST), CHECK under
+// request), through the same flow as an HTTP request after its record is built: whether the host runs
+// the instance checked (404 ERR_NO_INSTANCE), the record's text checked (400 ERR_BAD_REQUEST), CHECK under
 // RequestTimeout, then the refusal, read or READY (COMMIT and the wait for the thread's fact) —
 // answered into w exactly as ServeHTTP answers before any BRC-104 signing and without its CORS
 // headers. The answer is written UNSIGNED. A panic is recovered as ServeHTTP recovers it (500

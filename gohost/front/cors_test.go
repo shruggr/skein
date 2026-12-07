@@ -17,8 +17,8 @@ func wantCORS(t testing.TB, h http.Header) {
 }
 
 // H2: a browser's preflight is answered 204 by the front with the CORS headers and goes no further:
-// this Front has no store, so anything past the preflight would panic (500). An OPTIONS that is not
-// a preflight goes on as before (here: to the store, 500).
+// this Front has no Stopped, so anything past the preflight would panic (500). An OPTIONS that is not
+// a preflight goes on as before (here: to the instance lookup, 500).
 func TestCORSPreflight(t *testing.T) {
 	f := newTestFront()
 	for _, c := range []struct{ target, host string }{{"/@ov/x", "example.com"}, {"/.well-known/auth", "id.localhost"}} {

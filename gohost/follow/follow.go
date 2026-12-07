@@ -44,7 +44,7 @@ type Instance struct {
 // Config of a Follower. Pool and Instances are required.
 type Config struct {
 	Pool *pool.Pool
-	// Instances: the install's instances (the host's instance records).
+	// Instances: the instances the host runs, with their apps (host.Host.Instances).
 	Instances func() ([]Instance, error)
 	// Stopped: whether the host has stopped an instance (it is not pinged). Nil: none is.
 	Stopped func(handle string) bool

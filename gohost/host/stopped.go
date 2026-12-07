@@ -1,32 +1,33 @@
 package host
 
-// A STOPPED instance (BUILD-host H5; the owner, 2026-12-04: "A disabled token means we are no longer
-// running that overlay topic. Not that we delete it, but it does not serve or wake or anything"). An
-// instance is running or stopped. The state is the HOST's record beside the instance record —
-// StoppedKey(handle), present while stopped — never a fact in the instance (a stopped instance is never
-// woken, so it cannot be asked to start itself). It survives a restart. In the stock host a stop and a
-// start are the host instance's facts (hosting.go), applied through these calls; a product stops its
-// instances from its own host instance's facts through the same calls.
+// RUNNING and STOPPED instances (BUILD-host H5; the owner, 2026-12-04: "A disabled token means we are no
+// longer running that overlay topic. Not that we delete it, but it does not serve or wake or anything").
+// The host knows IN MEMORY which instances it runs; nothing of it is stored (plan-host-cleanups.md stage
+// 2: the host instance's facts are the list). The host instance always runs. Every other instance runs
+// once the host program starts it: the stock host from its host instance's facts (hosting.go: at the
+// start, before anything else runs, then on each wake); a product's program by its own logic, with
+// Make (a made instance runs), StartInstance and StopInstance. After a restart nothing runs but what the
+// host program starts again (no scan of the store).
 //
-// While stopped: the pool runs nothing on it (pool.Config.Stopped: no step, check or view; calls already
-// running finish); the front answers it as a handle that is no instance here; the follower does not
-// ping it (follow.Config.Stopped); its start's Recover is not run. Every notice consumer is told
-// through the one sink with a host notice (Op NoticeStopped / NoticeStarted, V nil), so a follower
-// outside the host (the peers service: it leaves the instance's topics) acts on it. Nothing is
-// deleted.
+// While not running (stopped, or never started in this process): the pool runs nothing on it
+// (pool.Config.Stopped: no step, check or view; calls already running finish); the front answers it as
+// a handle that is no instance here; the follower does not ping it (follow.Config.Stopped). Every
+// notice consumer is told of a stop and a start through the one sink with a host notice (Op
+// NoticeStopped / NoticeStarted, V nil), so a follower outside the host acts on it. Nothing is deleted.
 //
-// Start puts everything back: the record removed, the instance's Recover run when this process has not
-// run it, its subscriptions read again and each whose fact exists pinged once
-// (follow.Follower.InstanceStarted), NoticeStarted sent.
+// A start runs the instance's Recover when this process has not booted or recovered it, reads its apps
+// from its genesis (the heads `<app>/app`, one per installed app), reads its subscriptions again and
+// pings each whose fact exists (follow.Follower.InstanceStarted), and sends NoticeStarted.
 
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/shruggr/skein/gohost/boot"
-	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/follow"
 	"github.com/shruggr/skein/gohost/pool"
-	"github.com/shruggr/skein/gohost/store"
 )
 
 // The host notices a stop and a start raise through Config.Notices (V nil), after the change.
@@ -35,53 +36,118 @@ const (
 	NoticeStarted = "started"
 )
 
-// stoppedTag: the host record of a stopped instance, 's' ‖ handle (dag-cbor {}).
-const stoppedTag = 's'
-
-// stoppedValue: the stopped record's value.
-var stoppedValue = dagcbor.MustEncode(map[string]any{})
-
-// StoppedKey: the host record that marks handle stopped.
-func StoppedKey(handle string) []byte { return append([]byte{stoppedTag}, handle...) }
-
-// loadStopped: the stopped handles from their records (the start, before the pool is made).
-func (h *Host) loadStopped() error {
-	h.stopped = map[string]bool{}
-	h.unrecovered = map[string]bool{}
-	return h.st.ScanRecords([]byte{stoppedTag}, func(k, _ []byte) error {
-		h.stopped[string(k[1:])] = true
-		return nil
-	})
-}
-
-// Stopped: whether the host has stopped the instance handle. Cheap; safe from any goroutine.
+// Stopped: whether the host does not run the instance handle now — stopped, or not started in this
+// process, or no instance at all. Cheap; safe from any goroutine.
 func (h *Host) Stopped(handle string) bool {
-	h.stopMu.RLock()
-	defer h.stopMu.RUnlock()
-	return h.stopped[handle]
+	h.runMu.RLock()
+	defer h.runMu.RUnlock()
+	_, ok := h.running[handle]
+	return !ok
 }
 
-func (h *Host) setStopped(handle string, on bool) {
-	h.stopMu.Lock()
-	defer h.stopMu.Unlock()
+// Instances: the instances the host runs now, each with its apps, in handle order.
+func (h *Host) Instances() []follow.Instance {
+	h.runMu.RLock()
+	defer h.runMu.RUnlock()
+	out := make([]follow.Instance, 0, len(h.running))
+	for hd, apps := range h.running {
+		out = append(out, follow.Instance{Handle: hd, Apps: apps})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Handle < out[j].Handle })
+	return out
+}
+
+// setRunning: handle run with apps (on), or not run (off).
+func (h *Host) setRunning(handle string, on bool, apps []string) {
+	h.runMu.Lock()
+	defer h.runMu.Unlock()
 	if on {
-		h.stopped[handle] = true
+		h.running[handle] = apps
 	} else {
-		delete(h.stopped, handle)
+		delete(h.running, handle)
 	}
 }
 
-// stateCheck: handle is an instance here.
+// booted: the Maker made in (boot.Config.Booted): it runs now, with the apps of its boot, and has had
+// its start in this process; the follower reads its subscriptions.
+func (h *Host) booted(in boot.Instance) {
+	h.runMu.Lock()
+	h.running[in.Handle] = in.Apps
+	h.started[in.Handle] = true
+	h.runMu.Unlock()
+	if h.fl != nil {
+		h.fl.InstanceStarted(in.Handle)
+	}
+}
+
+// run: handle running: its Recover when this process has not had its start, its apps read from its
+// genesis. A failure leaves it not running.
+func (h *Host) run(ctx context.Context, handle string) error {
+	h.runMu.Lock()
+	started := h.started[handle]
+	h.runMu.Unlock()
+	h.setRunning(handle, true, nil) // the pool runs nothing on a handle not running
+	if !started {
+		if err := h.p.Recover(ctx, handle); err != nil {
+			h.setRunning(handle, false, nil)
+			return fmt.Errorf("recovering %s: %w", handle, err)
+		}
+		h.runMu.Lock()
+		h.started[handle] = true
+		h.runMu.Unlock()
+	}
+	apps, err := h.appsOf(ctx, handle)
+	if err != nil {
+		h.setRunning(handle, false, nil)
+		return fmt.Errorf("reading the apps of %s: %w", handle, err)
+	}
+	h.setRunning(handle, true, apps)
+	return nil
+}
+
+// appsOf: the apps installed in handle, from its genesis's heads (`<app>/app`, one per installed app:
+// the same set the boot answered), sorted.
+func (h *Host) appsOf(ctx context.Context, handle string) ([]string, error) {
+	var apps []string
+	err := h.p.View(ctx, handle, func(c *pool.Call) error {
+		r, err := c.Op("genesis", nil)
+		if err != nil {
+			return err
+		}
+		if r.Error != "" {
+			return fmt.Errorf("genesis: %s", r.Error)
+		}
+		v, err := r.Value()
+		if err != nil {
+			return err
+		}
+		g, _ := v.(map[string]any)
+		heads, ok := g["heads"].(map[string]any)
+		if !ok {
+			return fmt.Errorf("genesis: no heads")
+		}
+		for k := range heads {
+			if app, ok := strings.CutSuffix(k, "/app"); ok {
+				apps = append(apps, app)
+			}
+		}
+		return nil
+	})
+	sort.Strings(apps)
+	return apps, err
+}
+
+// stateCheck: handle is an instance here (made: boot.Maker.Made).
 func (h *Host) stateCheck(handle string) error {
-	if _, ok, err := h.st.Record(store.InstanceKey(handle)); err != nil {
+	if made, err := h.m.Made(handle); err != nil {
 		return err
-	} else if !ok {
+	} else if !made {
 		return fmt.Errorf("%w: %q", boot.ErrNoInstance, handle)
 	}
 	return nil
 }
 
-// StopInstance: handle stopped (see the file comment); stopping a stopped one changes nothing. An
+// StopInstance: handle not run (see the file comment); stopping one not running changes nothing. An
 // unknown handle: boot.ErrNoInstance; the host instance: ErrHostInstance.
 func (h *Host) StopInstance(ctx context.Context, handle string) error {
 	if handle == h.hostHandle {
@@ -95,18 +161,14 @@ func (h *Host) StopInstance(ctx context.Context, handle string) error {
 	if h.Stopped(handle) {
 		return nil
 	}
-	if err := h.st.PutRecords(store.KV{Key: StoppedKey(handle), Value: stoppedValue}); err != nil {
-		return fmt.Errorf("host: recording %s stopped: %w", handle, err)
-	}
-	h.setStopped(handle, true)
+	h.setRunning(handle, false, nil)
 	h.sink(handle, []pool.Notice{{Op: NoticeStopped}})
 	h.log.Info("host: an instance stopped", "handle", handle)
 	return nil
 }
 
-// StartInstance: handle running again (see the file comment); starting a running one changes
-// nothing. An unknown handle: boot.ErrNoInstance. A Recover that fails
-// leaves it stopped.
+// StartInstance: handle run (see the file comment); starting a running one changes nothing. An unknown
+// handle: boot.ErrNoInstance. A Recover that fails leaves it stopped.
 func (h *Host) StartInstance(ctx context.Context, handle string) error {
 	h.stateOp.Lock()
 	defer h.stateOp.Unlock()
@@ -116,17 +178,8 @@ func (h *Host) StartInstance(ctx context.Context, handle string) error {
 	if !h.Stopped(handle) {
 		return nil
 	}
-	h.setStopped(handle, false)
-	if h.unrecovered[handle] {
-		if err := h.p.Recover(ctx, handle); err != nil {
-			h.setStopped(handle, true)
-			return fmt.Errorf("host: recovering %s: %w (it stays stopped)", handle, err)
-		}
-		delete(h.unrecovered, handle)
-	}
-	if err := h.st.DeleteRecords(StoppedKey(handle)); err != nil {
-		h.setStopped(handle, true)
-		return fmt.Errorf("host: recording %s started: %w (it stays stopped)", handle, err)
+	if err := h.run(ctx, handle); err != nil {
+		return fmt.Errorf("host: %w (it stays stopped)", err)
 	}
 	if h.fl != nil {
 		h.fl.InstanceStarted(handle)

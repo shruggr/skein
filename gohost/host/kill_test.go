@@ -21,7 +21,7 @@ import (
 )
 
 // The child: a whole host on SKEIN_H8_CHILD (its home), headers from <home>/../headers, the fixture
-// app's instance `ts` made when absent, its address written to <home>/../addr; then it serves until
+// app's instance `ts` made when absent and started when made (its program's own logic), its address written to <home>/../addr; then it serves until
 // killed.
 func TestKillChild(t *testing.T) {
 	home := os.Getenv("SKEIN_H8_CHILD")
@@ -33,10 +33,14 @@ func TestKillChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, _ := h.Maker().Get("ts"); !ok {
-		if _, err := h.Maker().Create(context.Background(), "ts", os.Getenv("SKEIN_H8_IMAGE")); err != nil {
+	if made, err := h.Maker().Made("ts"); err != nil {
+		t.Fatal(err)
+	} else if made {
+		if err := h.StartInstance(context.Background(), "ts"); err != nil {
 			t.Fatal(err)
 		}
+	} else if _, err := h.Maker().Create(context.Background(), "ts", os.Getenv("SKEIN_H8_IMAGE")); err != nil {
+		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "headers"))
 	if err != nil {
@@ -132,8 +136,11 @@ func TestKill(t *testing.T) {
 		wg.Wait()
 	}
 	t.Logf("%d of %d submissions answered before a kill", len(answered), next)
-	// The end: the home started in-process.
+	// The end: the home started in-process, ts started as the child's program starts it.
 	v := newEnv(t, wazeroOnly(), opt{home: home})
+	if err := v.h.StartInstance(context.Background(), "ts"); err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < next; i++ {
 		r := v.post("/@ts/txstatus/submit", toks[i])
 		if r.status != 200 {

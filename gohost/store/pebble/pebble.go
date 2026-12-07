@@ -929,8 +929,7 @@ func (e *Engine) ScanRecords(prefix []byte, fn func(k, v []byte) error) error {
 	return it.Error()
 }
 
-// DeleteSet: the set's member, pointer and key rows, in one synced write (block bytes stay); refused
-// for a set with a host record (an instance).
+// DeleteSet: the set's member, pointer and key rows, in one synced write (block bytes stay).
 func (e *Engine) DeleteSet(set string) error {
 	if err := store.CheckName(set); err != nil {
 		return err
@@ -938,11 +937,6 @@ func (e *Engine) DeleteSet(set string) error {
 	s := e.state(set)
 	s.commit.Lock()
 	defer s.commit.Unlock()
-	if ok, err := has(dbGetter{e.db}, store.InstanceKey(set)); err != nil {
-		return err
-	} else if ok {
-		return store.ErrInstance
-	}
 	b := e.db.NewBatch()
 	defer b.Close()
 	for _, tag := range []byte{'m', 'p', 'x'} {

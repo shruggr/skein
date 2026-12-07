@@ -219,7 +219,7 @@ func TestSignedRefusedFirst(t *testing.T) {
 
 // A panic in the request path is answered 500 and logged; the next request is served.
 func TestPanicRecovered(t *testing.T) {
-	f := newTestFront() // no store: the instance lookup panics
+	f := newTestFront() // no Stopped: the instance lookup panics
 	for i := 0; i < 2; i++ {
 		w := httptest.NewRecorder()
 		f.ServeHTTP(w, httptest.NewRequest("GET", "/@ov/x", nil))
@@ -252,7 +252,7 @@ func TestNoPathRefused(t *testing.T) {
 // WP-H11: the panic log line names the path as sent.
 func TestPanicLogPath(t *testing.T) {
 	var buf bytes.Buffer
-	f := New(Options{Log: slog.New(slog.NewJSONHandler(&buf, nil))}) // no store: the instance lookup panics
+	f := New(Options{Log: slog.New(slog.NewJSONHandler(&buf, nil))}) // no Stopped: the instance lookup panics
 	w := httptest.NewRecorder()
 	f.ServeHTTP(w, httptest.NewRequest("GET", "/@ov/x|y^?q", nil))
 	var line struct{ Msg, Path string }

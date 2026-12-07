@@ -30,8 +30,8 @@ const wellKnownAuth = "/.well-known/auth"
 // the ONE way to name an instance: a service beside the front (a socket, a host service handing a
 // record in through ServeRecord) calls it on the host's Front (host.Host.Front().InstanceOf), so it
 // sees the same table. An instance at its own origin is the reference's (docs/MESSAGES.md,
-// docs/ARCH.md). Whether the handle is an instance here is NOT tested (its i<handle> record:
-// ServeHTTP and ServeRecord test it).
+// docs/ARCH.md). Whether the host runs the handle is NOT tested (Options.Stopped: ServeHTTP and
+// ServeRecord test it).
 func (f *Front) InstanceOf(host, path string) (handle string, base int, ok bool) {
 	h, base, ok := f.named(host, path)
 	if f.defaultTakes(host, path, h, base, ok) {

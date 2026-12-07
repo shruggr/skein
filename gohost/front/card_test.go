@@ -6,10 +6,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/shruggr/skein/gohost/dagcbor"
-	"github.com/shruggr/skein/gohost/store"
-	"github.com/shruggr/skein/gohost/store/mem"
 )
 
 // BUILD-host-3: the instance card is the front's own answer to a GET whose route is CardPath, at the
@@ -18,12 +14,8 @@ import (
 // Card's errors: the front's failure answers. The JSON keys in the released order. Not the card (Card
 // not asked): another method, a longer or shorter route, no Card.
 func TestCard(t *testing.T) {
-	st := mem.New()
-	for _, h := range []string{"a", "b", "dflt", "gone"} {
-		if err := st.PutRecords(store.KV{Key: store.InstanceKey(h), Value: dagcbor.MustEncode(map[string]any{})}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	here := map[string]bool{"a": true, "b": true, "dflt": true, "gone": true} // the instances the host runs
+	notRun := func(h string) bool { return !here[h] }
 	var asked []string
 	card := func(_ context.Context, h string) (Card, error) {
 		asked = append(asked, h)
@@ -32,7 +24,7 @@ func TestCard(t *testing.T) {
 		}
 		return Card{Handle: h, Identity: "02ab", Origin: "http://" + h + ".localhost:1", Claimed: h == "b"}, nil
 	}
-	f := New(Options{Store: st, Log: quietLog(), Card: card, HostNames: map[string]string{"id.example": "b"}, Default: "dflt"})
+	f := New(Options{Stopped: notRun, Log: quietLog(), Card: card, HostNames: map[string]string{"id.example": "b"}, Default: "dflt"})
 	do := func(f *Front, method, host, target string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, target, nil)
 		r.Host = host
@@ -61,7 +53,7 @@ func TestCard(t *testing.T) {
 		}
 	}
 	// No card: missing, stopped (Card never asked), a failure.
-	stopped := New(Options{Store: st, Log: quietLog(), Card: card, Stopped: func(h string) bool { return h == "a" }})
+	stopped := New(Options{Log: quietLog(), Card: card, Stopped: func(h string) bool { return h == "a" || notRun(h) }})
 	for _, c := range []struct {
 		f      *Front
 		target string
@@ -98,7 +90,7 @@ func TestCard(t *testing.T) {
 	}
 	// No Card: the path is the instance's as any other.
 	asked = nil
-	plain := New(Options{Store: st, Log: quietLog()})
+	plain := New(Options{Stopped: notRun, Log: quietLog()})
 	if w := do(plain, "GET", "127.0.0.1:1", "/@a/.well-known/skein"); len(asked) != 0 || strings.Contains(w.Body.String(), `"identity"`) {
 		t.Errorf("no Card: %d %s", w.Code, w.Body)
 	}

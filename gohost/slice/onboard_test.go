@@ -62,6 +62,7 @@ func TestOnboard(t *testing.T) {
 		if _, err := e.h.Maker().Create(context.Background(), obHandle, img); err != nil {
 			t.Fatal(err)
 		}
+		e.madeHere(obHandle)
 		cert.h = e.h
 		cert.hold, cert.holdFor = "eve", 3*time.Second
 		stop := cert.start()

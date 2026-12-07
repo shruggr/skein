@@ -27,7 +27,6 @@ import (
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
-	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 	"github.com/shruggr/skein/gohost/testsupport/fixture"
@@ -102,6 +101,9 @@ type env struct {
 	rec   *recorder
 	chain *chaintest.Chain
 	base  string
+	// started: the instances this env made and started: as a product's program it starts them again at
+	// each start (after a restart nothing runs until the program starts it).
+	started []string
 }
 
 type opt struct {
@@ -148,6 +150,11 @@ func (v *env) start() {
 	}
 	v.h = h
 	v.base = "http://" + h.Addr().String()
+	for _, hd := range v.started {
+		if err := h.StartInstance(context.Background(), hd); err != nil {
+			v.t.Fatal(err)
+		}
+	}
 }
 
 func (v *env) stop() {
@@ -168,6 +175,7 @@ func (v *env) overlay(h string) {
 	if _, err := v.h.Maker().Create(context.Background(), h, image(v.t, apptest.Overlay(v.t))); err != nil {
 		v.t.Fatal(err)
 	}
+	v.started = append(v.started, h)
 	setUpDemo(v.t, v.h, h)
 }
 
@@ -261,9 +269,9 @@ func rawCID(b []byte) cid.Cid {
 	return cid.NewCidV1(cid.Raw, h)
 }
 
-// app: an instance h of the test app made with the `append` op, then Recover, and (record) its
-// instance record.
-func (v *env) app(h string, record bool) {
+// app: an instance h of the test app made by hand with the `append` op (run while it is written, as a
+// boot's Booted does), then (start) started as a host program starts it (StartInstance: its Recover).
+func (v *env) app(h string, start bool) {
 	t := v.t
 	t.Helper()
 	wasm, err := os.ReadFile(filepath.Join(root, "kernel-zig", "test", "call", "next.wasm"))
@@ -271,6 +279,7 @@ func (v *env) app(h string, record bool) {
 		t.Fatal(err)
 	}
 	ok := okv(t)
+	v.h.setRunning(h, true, nil)
 	err = v.h.Pool().Job(context.Background(), h, func(w *pool.Writer) error {
 		put := func(x any) cid.Cid { return ok(w.Op("put", x)).(cid.Cid) }
 		ok(w.Op("putblock", map[string]any{"cid": rawCID(wasm), "bytes": wasm}))
@@ -284,13 +293,12 @@ func (v *env) app(h string, record bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := v.h.Pool().Recover(context.Background(), h); err != nil {
-		t.Fatal(err)
-	}
-	if record {
-		if err := v.h.Store().PutRecords(store.KV{Key: store.InstanceKey(h), Value: dagcbor.MustEncode(map[string]any{"test": true})}); err != nil {
+	v.h.setRunning(h, false, nil)
+	if start {
+		if err := v.h.StartInstance(context.Background(), h); err != nil {
 			t.Fatal(err)
 		}
+		v.started = append(v.started, h)
 	}
 }
 
@@ -421,6 +429,7 @@ func (v *env) txstatus(h string) {
 	if _, err := v.h.Maker().Create(context.Background(), h, txstatusImage(v.t)); err != nil {
 		v.t.Fatal(err)
 	}
+	v.started = append(v.started, h)
 }
 
 // statusOf: what h recorded of txid (GET /txstatus/tx/<hex>): {txid, submitted, status, height}.

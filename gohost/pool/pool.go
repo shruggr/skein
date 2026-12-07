@@ -99,10 +99,11 @@ type Config struct {
 	Notices func(handle string, ns []Notice)
 	// Log: `say` lines (Debug), a view's notice and discards (Warn). Nil: slog.Default().
 	Log *slog.Logger
-	// Stopped: whether the host has stopped the instance handle (BUILD-host H5: the host's record, not
-	// the instance's). A top-level call for a stopped handle — View, Job, Recover, Rebuild, Boot — runs
-	// nothing and answers ErrStopped; calls already running finish. Called on every top-level call:
-	// it must be cheap and must not call the pool. Nil: none is stopped.
+	// Stopped: whether the host does not run the instance handle (BUILD-host H5: the host's own
+	// knowledge, not the instance's). A top-level call for such a handle — View, Job, Recover,
+	// Rebuild — runs nothing and answers ErrStopped; calls already running finish. Boot does not ask
+	// it (the set it writes is not an instance yet). Called on every such call: it must be cheap and
+	// must not call the pool. Nil: none is stopped.
 	Stopped func(handle string) bool
 }
 
@@ -268,6 +269,9 @@ func (p *Pool) View(ctx context.Context, handle string, fn func(c *Call) error) 
 		return err
 	}
 	defer p.freeSlot()
+	if p.stopped(handle) {
+		return ErrStopped
+	}
 	return p.with(ctx, handle, false, p.openView(handle), func(c *call) error { return fn(&Call{c}) })
 }
 
@@ -276,7 +280,7 @@ func (p *Pool) View(ctx context.Context, handle string, fn func(c *Call) error) 
 // the pool: finish a view, then commit.
 func (p *Pool) Job(ctx context.Context, handle string, fn func(w *Writer) error) error {
 	open := p.openWriter(handle)
-	return p.job(ctx, handle, handle, open, func(c *call) error {
+	return p.job(ctx, handle, true, open, func(c *call) error {
 		c.reopen = open
 		return fn(&Writer{c})
 	})
@@ -285,11 +289,12 @@ func (p *Pool) Job(ctx context.Context, handle string, fn func(w *Writer) error)
 // Boot: skein_boot into handle's set (it must be empty), on handle's queue. src holds the files as
 // git blob objects; args the dag-cbor arguments (A6). The answer's dag-cbor ({entry, genesis, tree,
 // apps} | {need}); a rule's refusal is a *kernel.Refusal. A booted instance has had its
-// start: no Recover for it in this process.
+// start: no Recover for it in this process. Config.Stopped is not asked: it is of made instances,
+// and the set Boot writes is empty (the kernel refuses any other).
 func (p *Pool) Boot(ctx context.Context, handle string, src store.Store, args []byte) ([]byte, error) {
 	var out []byte
 	none := func(*call) error { return nil }
-	err := p.job(ctx, handle, handle, none, func(c *call) error {
+	err := p.job(ctx, handle, false, none, func(c *call) error {
 		dst, err := p.cfg.Store.Writer(handle)
 		if err != nil {
 			return err
@@ -327,7 +332,7 @@ func (p *Pool) Exclusive(ctx context.Context, handle string, fn func() error) er
 // write each, with the signer's recorded answers and nothing emitted). Never run at open. A rebuild
 // cut off is finished by the next writer's first kick.
 func (p *Pool) Rebuild(ctx context.Context, handle string) error {
-	return p.job(ctx, handle, handle, p.openWriter(handle), func(c *call) error {
+	return p.job(ctx, handle, true, p.openWriter(handle), func(c *call) error {
 		r, err := c.frame(false, func() (kernel.Reply, error) { return c.k.Op("rebuild", nil) })
 		if err != nil {
 			return err
@@ -343,7 +348,7 @@ func (p *Pool) Rebuild(ctx context.Context, handle string) error {
 // else is served (the host's start calls it for every instance). Resting threads whose
 // first step never ended are resumed and leftover entries processed; their notices go to the sink.
 func (p *Pool) Recover(ctx context.Context, handle string) error {
-	return p.job(ctx, handle, handle, p.openWriter(handle), func(c *call) error {
+	return p.job(ctx, handle, true, p.openWriter(handle), func(c *call) error {
 		r, err := c.frame(false, c.k.Start)
 		if err != nil {
 			return err
@@ -355,22 +360,30 @@ func (p *Pool) Recover(ctx context.Context, handle string) error {
 	})
 }
 
-func (p *Pool) job(ctx context.Context, key, handle string, open, body func(*call) error) error {
+// job: body on handle's commit queue, on a kernel opened by open; stoppable: refused (ErrStopped)
+// when the host has stopped handle (Config.Stopped), asked once the turn is had.
+func (p *Pool) job(ctx context.Context, handle string, stoppable bool, open, body func(*call) error) error {
 	if err := p.enter(); err != nil {
 		return err
 	}
 	defer p.running.Done()
-	if err := p.acquire(ctx, key); err != nil {
+	if err := p.acquire(ctx, handle); err != nil {
 		return err
 	}
-	defer p.release(key)
+	defer p.release(handle)
 	// The turn first, then a slot: a job never sits on a slot while waiting for its turn.
 	if err := p.takeSlot(ctx); err != nil {
 		return err
 	}
 	defer p.freeSlot()
+	if stoppable && p.stopped(handle) {
+		return ErrStopped
+	}
 	return p.with(ctx, handle, true, open, body)
 }
+
+// stopped: whether the host has stopped handle (Config.Stopped).
+func (p *Pool) stopped(handle string) bool { return p.cfg.Stopped != nil && p.cfg.Stopped(handle) }
 
 func (p *Pool) openView(handle string) func(*call) error {
 	return func(c *call) error {
@@ -402,9 +415,6 @@ func (p *Pool) openWriter(handle string) func(*call) error {
 // with: borrow, open, body, close, give back. A panic in body discards the kernel (it may be
 // mid-call) and is raised again after everything is released.
 func (p *Pool) with(ctx context.Context, handle string, writer bool, open, body func(*call) error) (err error) {
-	if p.cfg.Stopped != nil && p.cfg.Stopped(handle) {
-		return ErrStopped
-	}
 	k, err := p.borrow()
 	if err != nil {
 		return err

@@ -37,12 +37,13 @@ func wantErr(t testing.TB, r reply, status int, code string) {
 	}
 }
 
-// The host's own answers: a path that names no instance, a leftover set, a signed request.
+// The host's own answers: a path that names no instance, a made instance the host was not told to run,
+// a signed request.
 func TestHostAnswers(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
 		v.app("app", true)
-		v.app("leftover", false) // a set with a state and no instance record
+		v.app("leftover", false) // made, not started: the host does not run it
 		wantErr(t, v.get("/nothing"), 404, "ERR_NO_INSTANCE")
 		wantErr(t, v.get("/@"), 404, "ERR_NO_INSTANCE")
 		wantErr(t, v.get("/@nobody/x"), 404, "ERR_NO_INSTANCE")

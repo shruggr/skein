@@ -26,6 +26,9 @@ type Engine struct {
 
 func blk(s string) ([]byte, []byte) { b := []byte(s); return RawCID(b), b }
 
+// RecordKey: a sample host record key, 'r' ‖ s.
+func RecordKey(s string) []byte { return append([]byte{'r'}, s...) }
+
 func must(t testing.TB, err error) {
 	t.Helper()
 	if err != nil {
@@ -360,24 +363,24 @@ func Run(t *testing.T, eng Engine) {
 		e := eng.New(t)
 		defer e.Close()
 		must(t, e.PutRecords(
-			store.KV{Key: store.InstanceKey("ov2"), Value: []byte("two")},
-			store.KV{Key: store.InstanceKey("ov1"), Value: []byte("one")},
+			store.KV{Key: RecordKey("ov2"), Value: []byte("two")},
+			store.KV{Key: RecordKey("ov1"), Value: []byte("one")},
 			store.KV{Key: []byte("W"), Value: []byte("floor")},
 		))
-		v, ok, err := e.Record(store.InstanceKey("ov1"))
+		v, ok, err := e.Record(RecordKey("ov1"))
 		must(t, err)
 		if !ok || string(v) != "one" {
 			t.Fatalf("Record: %q %v", v, ok)
 		}
-		if _, ok, _ := e.Record(store.InstanceKey("ov3")); ok {
+		if _, ok, _ := e.Record(RecordKey("ov3")); ok {
 			t.Fatal("an absent record is present")
 		}
 		var got []string
-		must(t, e.ScanRecords([]byte{'i'}, func(k, v []byte) error {
+		must(t, e.ScanRecords([]byte{'r'}, func(k, v []byte) error {
 			got = append(got, string(k)+"="+string(v))
 			return nil
 		}))
-		if fmt.Sprint(got) != "[iov1=one iov2=two]" {
+		if fmt.Sprint(got) != "[rov1=one rov2=two]" {
 			t.Fatalf("ScanRecords: %v", got)
 		}
 		for _, k := range [][]byte{nil, {'b'}, {'m', 1}, {'p', 'x'}, {'x', 'a'}} {
@@ -392,26 +395,26 @@ func Run(t *testing.T, eng Engine) {
 			}
 		}
 		// A refused key leaves the others of its call unwritten.
-		if err := e.PutRecords(store.KV{Key: store.InstanceKey("ov9"), Value: nil}, store.KV{Key: []byte("bad")}); err == nil {
+		if err := e.PutRecords(store.KV{Key: RecordKey("ov9"), Value: nil}, store.KV{Key: []byte("bad")}); err == nil {
 			t.Fatal("a call with a block key was written")
 		}
-		if _, ok, _ := e.Record(store.InstanceKey("ov9")); ok {
+		if _, ok, _ := e.Record(RecordKey("ov9")); ok {
 			t.Fatal("part of a refused PutRecords was written")
 		}
 		// DeleteRecords: the records go; an absent key is nothing; a refused key deletes nothing.
-		must(t, e.DeleteRecords(store.InstanceKey("ov2"), []byte("W"), store.InstanceKey("ov8")))
-		if _, ok, _ := e.Record(store.InstanceKey("ov2")); ok {
+		must(t, e.DeleteRecords(RecordKey("ov2"), []byte("W"), RecordKey("ov8")))
+		if _, ok, _ := e.Record(RecordKey("ov2")); ok {
 			t.Fatal("a deleted record is present")
 		}
-		if err := e.DeleteRecords(store.InstanceKey("ov1"), []byte("bad")); !errors.Is(err, store.ErrNotRecord) {
+		if err := e.DeleteRecords(RecordKey("ov1"), []byte("bad")); !errors.Is(err, store.ErrNotRecord) {
 			t.Fatalf("DeleteRecords with a block key: %v", err)
 		}
 		got = nil
-		must(t, e.ScanRecords([]byte{'i'}, func(k, v []byte) error {
+		must(t, e.ScanRecords([]byte{'r'}, func(k, v []byte) error {
 			got = append(got, string(k)+"="+string(v))
 			return nil
 		}))
-		if fmt.Sprint(got) != "[iov1=one]" {
+		if fmt.Sprint(got) != "[rov1=one]" {
 			t.Fatalf("ScanRecords after DeleteRecords: %v", got)
 		}
 	})
@@ -435,31 +438,6 @@ func Run(t *testing.T, eng Engine) {
 		wantViewPtr(t, e, "boot/x", nil) // a deleted set's view has no log
 		wantGet(t, a, c, d)
 		must(t, move(s, Pointer, p, nil)) // the set may be made again
-	})
-
-	t.Run("delete a set without a host record (a failed boot); refused for an instance", func(t *testing.T) {
-		e := eng.New(t)
-		defer e.Close()
-		// A set a boot left with blocks and a `log` pointer, and no host record: deleted, booted again.
-		left := writer(t, e, "ov1")
-		c, d := blk("genesis")
-		must(t, move(left, Pointer, c, nil, d))
-		must(t, e.DeleteSet("ov1"))
-		wantGet(t, left, c, nil)
-		wantPtr(t, left, Pointer, nil)
-		must(t, move(left, Pointer, c, nil, d))
-		// Once the host wrote its record, the set is an instance: refused, nothing removed.
-		must(t, e.PutRecords(store.KV{Key: store.InstanceKey("ov1"), Value: []byte("rec")}))
-		if err := e.DeleteSet("ov1"); !errors.Is(err, store.ErrInstance) {
-			t.Fatalf("DeleteSet of an instance: %v, want ErrInstance", err)
-		}
-		wantGet(t, left, c, d)
-		wantPtr(t, left, Pointer, c)
-		wantViewPtr(t, e, "ov1", c) // a refused DeleteSet changed nothing
-		// Another set's record does not protect this one.
-		must(t, writer(t, e, "ov2").Put(c, d))
-		must(t, e.DeleteSet("ov2"))
-		wantGet(t, writer(t, e, "ov2"), c, nil)
 	})
 
 	t.Run("keys: written only in a batch, read as committed, in order, bounded, reversed, limited", func(t *testing.T) {
@@ -646,7 +624,7 @@ func Run(t *testing.T, eng Engine) {
 		must(t, a.Begin())
 		must(t, a.Put(c2, d2))
 		must(t, a.SetPointer(Pointer, p2, p1))
-		must(t, e.PutRecords(store.KV{Key: store.InstanceKey("a"), Value: []byte("rec")}))
+		must(t, e.PutRecords(store.KV{Key: RecordKey("a"), Value: []byte("rec")}))
 		must(t, e.Close())
 		e, err = eng.OpenDir(dir)
 		must(t, err)
@@ -655,7 +633,7 @@ func Run(t *testing.T, eng Engine) {
 		wantGet(t, v, c1, d1)
 		wantGet(t, v, c2, nil)
 		wantPtr(t, v, Pointer, p1)
-		if r, ok, _ := e.Record(store.InstanceKey("a")); !ok || string(r) != "rec" {
+		if r, ok, _ := e.Record(RecordKey("a")); !ok || string(r) != "rec" {
 			t.Fatal("the record after reopen")
 		}
 		must(t, move(writer(t, e, "a"), Pointer, p2, p1)) // the compare after reopen

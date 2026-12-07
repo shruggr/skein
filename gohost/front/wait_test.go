@@ -108,7 +108,7 @@ func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { p.Close() })
-	f = New(Options{Pool: p, Store: s, AnswerWait: 20 * time.Second, Log: quietLog()})
+	f = New(Options{Pool: p, Stopped: func(h string) bool { return h != "a" }, AnswerWait: 20 * time.Second, Log: quietLog()})
 	wasm, err := os.ReadFile(filepath.Join("..", "..", "kernel-zig", "test", "call", "next.wasm"))
 	if err != nil {
 		t.Fatal(err)
@@ -140,9 +140,6 @@ func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing) {
 		t.Fatal(err)
 	}
 	if err := p.Recover(context.Background(), "a"); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.PutRecords(store.KV{Key: store.InstanceKey("a"), Value: dagcbor.MustEncode(map[string]any{"test": true})}); err != nil {
 		t.Fatal(err)
 	}
 	return f, s

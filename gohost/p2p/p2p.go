@@ -28,7 +28,6 @@ import (
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/shruggr/skein/gohost/host"
-	"github.com/shruggr/skein/gohost/store"
 )
 
 // Config of a Service. Listen is required (none: no libp2p, do not make a Service).
@@ -166,15 +165,8 @@ func (s *Service) nodeOfKeyLocked(k *ec.PrivateKey) (*Node, error) {
 	return n, nil
 }
 
-// running (H6): whether handle is a running instance of the host: its instance record is there and
-// the host has not stopped it.
-func (s *Service) running(handle string) bool {
-	if s.h.Stopped(handle) {
-		return false
-	}
-	_, ok, err := s.h.Store().Record(store.InstanceKey(handle))
-	return err == nil && ok
-}
+// running (H6): whether the host runs handle (host.Host.Stopped).
+func (s *Service) running(handle string) bool { return !s.h.Stopped(handle) }
 
 // NodeOf: the node that carries handle now — under a shared key name the host's one node for every
 // running instance (H6); else handle's own node, which it has once something asked for it (NodeFor).

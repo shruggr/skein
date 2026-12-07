@@ -58,7 +58,7 @@ func TestRecordValue(t *testing.T) {
 	}
 }
 
-// H1: ServeRecord recovers a panic as ServeHTTP does (this Front has no store: the lookup panics).
+// H1: ServeRecord recovers a panic as ServeHTTP does (this Front has no Stopped: the lookup panics).
 func TestServeRecordPanic(t *testing.T) {
 	f := newTestFront()
 	for i := 0; i < 2; i++ {
