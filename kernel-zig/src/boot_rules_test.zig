@@ -329,6 +329,7 @@ test "boot: the manifest's refusals (R36-R58)" {
         .{ "{\"kind\": \"lib\", \"name\": \"x\", \"version\": \"1.0.0\", \"programs\": {}}", "kind: want \"app\"" },
         .{ "{\"kind\": \"app\", \"name\": \"X\", \"version\": \"1.0.0\", \"programs\": {}}", "name: \"X\" is not a name" },
         .{ "{\"kind\": \"app\", \"name\": \"grants\", \"version\": \"1.0.0\", \"programs\": {}}", "name: grants is the kernel's" },
+        .{ "{\"kind\": \"app\", \"name\": \"kernel\", \"version\": \"1.0.0\", \"programs\": {}}", "name: kernel is the kernel's" }, // design 2d: its facts are the kernel's
         .{ "{\"kind\": \"app\", \"name\": \"x\", \"version\": \"1.0\", \"programs\": {}}", "version: not semver" },
         .{ "{\"kind\": \"app\", \"name\": \"x\", \"version\": \"1.0.0-\", \"programs\": {}}", "version: not semver" },
         .{ "{\"kind\": \"app\", \"name\": \"x\", \"version\": \"1.0.0\"}", "programs: want" },

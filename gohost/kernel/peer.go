@@ -55,7 +55,7 @@ func (k *Kernel) request(op string, v []byte) ([]byte, error) {
 	return nil, fmt.Errorf("this host answers no %s", op)
 }
 
-// skein_peer.notify(op, n, v, vn): emit, answered (dag-cbor), say, panic (text). After `panic` the
+// skein_peer.notify(op, n, v, vn): emit (dag-cbor), say, panic (text). After `panic` the
 // kernel traps: the Kernel is dead.
 func peerNotify(k *Kernel, s []uint64) error {
 	op, err := k.memCopy(arg(s, 0), arg(s, 1))

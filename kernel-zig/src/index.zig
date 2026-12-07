@@ -1,4 +1,4 @@
-// The kernel's index (issue #30; format 19, plan-facts-index R-c): what SQLite's
+// The kernel's index (issue #30; format 20, plan-facts-index R-c): what SQLite's
 // chains/updates/entries tables were, as ORDERED KEYS the store keeps beside its blocks and
 // pointers — the index operations of the storage interface (Backend: keyGet, keyRange, keyPut,
 // keyDel, keyClear; each engine does them its own way). Each query shape the scheduler asks is its
@@ -23,7 +23,11 @@
 //                                                                step emitted, keyed by its name (raw bytes,
 //                                                                then a 0) and its place (0.8.0): the step
 //                                                                number of the update listing it (its `ord`),
-//                                                                the record's index in `emitted`, the thread)
+//                                                                the record's index in `emitted`, the thread;
+//                                                                design 2d: and the kernel's own fact
+//                                                                kernel/thread/<origin> of a thread's update
+//                                                                that finished or errored, its index the one
+//                                                                after the update's `emitted`)
 //   d taken     source ‖ 0 ‖ fact          → {version, entry}    (the chain slice: per source and fact, the
 //                                                                version the last ping entry took — its
 //                                                                door.read — and that entry; a ping is
@@ -32,7 +36,7 @@
 //                                                                on.zig — an `on` puts its update at the name
 //                                                                and its seq, an `off` deletes every key under
 //                                                                the name whose update names its app)
-//   m meta      "format"                   → 18                  (this index's format)
+//   m meta      "format"                   → 20                  (this index's format)
 //
 // Every map is a function of the log: two runtimes
 // that consumed the same log hold the same keys, and an index rebuilt from the log (`rebuild`)
@@ -182,7 +186,10 @@ pub const Map = enum(u8) {
 /// and a call's `self` is {handle, identity}. A store made before has a genesis naming its domain.
 /// 19 = no relationship table (David, 2026-12-07): the `edges` map (tag `e`) and the `edges` import
 /// are gone — who spends an output is the chain service's fact. A store made before holds `e` keys.
-pub const FORMAT: i64 = 19;
+/// 20 = a thread finishing is a fact (design 2d, David, 2026-12-07): a thread's update that finished
+/// or errored states `kernel/thread/<the thread>` in the event index (its record {state, update}, at
+/// the update's step number, after its own facts). A store made before lacks those keys.
+pub const FORMAT: i64 = 20;
 
 /// Why a store written before format 14 is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written before format 14 (its index as trees under a `state` record): refused — this kernel keeps the index as keys beside the log and does not read the older format";
@@ -784,10 +791,12 @@ pub const Index = struct {
         return true;
     }
 
-    /// One update of a chain, recorded (not yet the tip).
-    fn recordUpdate(ix: *Index, a: std.mem.Allocator, origin: []const u8, seq: i64, cid: []const u8, u: Value) !void {
+    /// One update of a chain (of `kind`), recorded (not yet the tip).
+    fn recordUpdate(ix: *Index, a: std.mem.Allocator, origin: []const u8, kind: ?[]const u8, seq: i64, cid: []const u8, u: Value) !void {
         try ix.mapPut(.updates, try cat(a, .{ origin, seq }), .{ .cid = cid });
         try ix.writeEvents(a, origin, u);
+        // Design 2d: a thread's update that finished or errored states the kernel's fact.
+        if (kind != null and std.mem.eql(u8, kind.?, "thread")) try ix.writeThreadFact(a, origin, cid, u);
         // 0.8.0: the instance's step number so far.
         const o = ordOf(u);
         if (o > ix.pos.steps) ix.pos.steps = o;
@@ -845,6 +854,15 @@ pub const Index = struct {
             const name = logm.indexedName(rec) orelse continue;
             try ix.mapPut(.events, try eventKey(a, name, .{ .s = o, .i = @intCast(i), .thread = origin }), .{ .cid = c });
         }
+    }
+
+    /// Design 2d: a thread finishing is a fact — the update `cid` of thread `origin`, when it
+    /// finished or errored, states `kernel/thread/<origin>` (log.zig threadFact): its record put, its
+    /// key at its place, in the write that holds the update (a function of the log, as `resting`).
+    fn writeThreadFact(ix: *Index, a: std.mem.Allocator, origin: []const u8, cid: []const u8, u: Value) !void {
+        const f = (try logm.threadFact(a, origin, cid, u)) orelse return;
+        const rc = try ix.putValue(a, f.record);
+        try ix.mapPut(.events, try eventKey(a, f.name, f.place), .{ .cid = rc });
     }
 
     /// A place as the event index orders it: s ‖ i ‖ thread (numbers as every map's; the thread last,
@@ -1118,7 +1136,7 @@ pub const Index = struct {
         try m.put("seq", .{ .int = seq });
         const update = m.value();
         const cid = try ix.putValue(a, update);
-        try ix.recordUpdate(s, origin, seq, cid, update);
+        try ix.recordUpdate(s, origin, Value.str(row.get("kind")), seq, cid, update);
         try ix.move(s, origin, try ix.blockValue(s, origin), tip, cid, seq);
         return cid;
     }

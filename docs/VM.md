@@ -1253,6 +1253,22 @@ latest?: bool}` · `events: the query is not dag-cbor`. The host reads the same
 map from the store, no step (docs/MESSAGES.md "The event index (0.5.0)":
 `GET /events/<name path>`).
 
+**A thread finishing is a fact (design 2d, format 20).** When a thread's
+update says `finished` or `errored`, the index states beside it the
+kernel's own fact `kernel/thread/<the thread's origin, base32>`: the record
+`{kind: "event", event: <that name>, app: "kernel", state, update: <the
+update's CID>}` — the outcome and a pointer to the update, never the body
+(the response is in the update, read by CID). Its place is the update's:
+`s` its step number, `i` the length of its `emitted` (after the step's own
+facts), `thread` the origin. It is not listed in the update's `emitted` (the
+record names the update), so the index derives it from the update, the live
+path and a rebuild alike. No app emits under `kernel/` (an app emits under
+its own name; `kernel` is a reserved name, and root's `head` operation
+refuses `<reserved>/app`). The host is handed it after the save as every
+fact is (the front door's wait for a paused request); it does not step the
+instance's own `on` subscriptions or `await(<name>)`. Another instance reads
+it by source like any fact.
+
 ### Subscriptions (0.5.2, 0.5.3)
 
 A program subscribes its app to a fact's name, and ends that, with two calls

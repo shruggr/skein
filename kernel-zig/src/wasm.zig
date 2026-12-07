@@ -44,7 +44,8 @@
 // request(op, v) → the answer (blocking: `wallet`, the signer; `chain`, the host's chain service —
 // v dag-cbor {op: "validate", beef: bytes} → {pass: {txid: bytes(32)}} | {reject: {status, code,
 // reason}}, or a failure text), notify(op, v) (emit: an event for the host to
-// carry out; answered: a request's thread came to rest after its commit; say), take.
+// carry out — a fact a step stated, or the kernel's `kernel/thread/<id>` of a thread that finished
+// (design 2d); say), take.
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -165,7 +166,6 @@ export fn skein_open(store: u32) i32 {
         .ctx = @ptrCast(s),
         .wallet = pWallet,
         .emit = pEmit,
-        .on_answer = pOnAnswer,
         .say = pSay,
         .now_ns = pNow,
         .chain = pChain,
@@ -250,15 +250,6 @@ fn pChain(_: *anyopaque, a: std.mem.Allocator, req: Value) anyerror!scheduler.Pe
     return .{ .answer = v };
 }
 
-
-/// A request's thread came to rest after its `commit` was answered: the `answered` notice, raised
-/// from the outbox once the write that brought it to rest is saved (as `emit`).
-fn pOnAnswer(_: *anyopaque, thread: []const u8, entry: []const u8) void {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const r = (sess orelse return).rt;
-    notifyValue("answered", scheduler.answeredValue(r, arena.allocator(), thread, entry) catch return);
-}
 
 /// An event for the host to carry out: the `emit` notice.
 fn pEmit(_: *anyopaque, o: scheduler.Outgoing) void {
@@ -494,6 +485,14 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         try m.put("cursor", cbor.int(try s.cursorGet()));
         return reply(a, m.value(), null, null);
     }
+    if (eq(u8, op, "answer")) {
+        // Design 2d: the response of a thread (its CID; the id `kernel/thread/<id>` names) —
+        // {state, answer?}: the handler's answer once it finished, a 500 with its error once it
+        // errored (scheduler.zig answerOf); none while it waits. For the host serving its request.
+        const t = Value.cidOf(v) orelse return error.BadRequest;
+        if ((try s.chainTip(a, t)) == null) return reply(a, null, "answer: no such thread", null);
+        return reply(a, try scheduler.answerValue(r, a, t), null, null);
+    }
     if (eq(u8, op, "events")) {
         // The event index read programs make (program.zig eventsRead), for the host; with `source`,
         // another instance's or the chain's (the chain slice: {name, version, cid, record} rows).
@@ -537,7 +536,6 @@ export fn skein_boot(src: u32, dst: u32, args: [*]const u8, args_len: usize) i32
         .ctx = @ptrCast(d),
         .wallet = pWallet,
         .emit = pEmit,
-        .on_answer = pOnAnswer,
         .say = pSay,
         .now_ns = pNow,
     }, .{ .ctx = &bs, .getFn = BootSource.get }, v) catch |err| return bootFailed(a, err);

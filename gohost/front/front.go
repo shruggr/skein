@@ -19,7 +19,7 @@
 //
 // Other carriers (H2, ServeRecord): a request record that did not come over HTTP (a host service's
 // `signed` request) goes through the same flow from its record on — the instance record, CHECK, the
-// refusal, read or READY, the `answered` wait — and is answered as ServeHTTP answers before
+// refusal, read or READY, the wait for the thread's fact — and is answered as ServeHTTP answers before
 // any BRC-104 signing. Its caller names the instance with InstanceOf.
 //
 // CORS (H2): every answer ServeHTTP writes carries the four `Access-Control-*: *` headers, and a
@@ -51,7 +51,7 @@ const (
 	// several times per CHECK and the pool discards a kernel past 128 MiB.
 	DefaultMaxBody = 4 << 20
 	// DefaultAnswerWait: how long a request waits for its answer after the commit: a waiting
-	// thread's `answered` notice. Then 202.
+	// thread's fact `kernel/thread/<thread>` (design 2d). Then 202.
 	DefaultAnswerWait = 30 * time.Second
 	// DefaultRequestTimeout: the whole request, the waits for a turn and a slot included.
 	DefaultRequestTimeout = 60 * time.Second
@@ -289,7 +289,7 @@ func writeNoInstance(w http.ResponseWriter, h string) {
 // ServeRecord: one request record that did NOT come over HTTP (first: a host service's `signed`
 // request), through the same flow as an HTTP request after its record is built: the instance record
 // checked (404 ERR_NO_INSTANCE), the record's text checked (400 ERR_BAD_REQUEST), CHECK under
-// RequestTimeout, then the refusal, read or READY (COMMIT and the `answered` wait) —
+// RequestTimeout, then the refusal, read or READY (COMMIT and the wait for the thread's fact) —
 // answered into w exactly as ServeHTTP answers before any BRC-104 signing and without its CORS
 // headers. The answer is written UNSIGNED. A panic is recovered as ServeHTTP recovers it (500
 // ERR_HOST when nothing was written).
@@ -433,27 +433,14 @@ func (f *Front) read(w http.ResponseWriter, h string, raw dagcbor.Raw) {
 
 // ready: COMMIT on the instance's queue (the CHECK's reads its conditions; on the kernel's `again`
 // the CHECK runs again in the turn and its answer is the truth: pool.Writer.Commit); the committed
-// answer, or the refusal of a rerun, or the thread's `answered` notice.
+// answer, or the refusal of a rerun, or (a thread still waiting) the response its fact says it has
+// (await).
 func (f *Front) ready(ctx, client context.Context, w http.ResponseWriter, h string, a any, checked kernel.Reply) {
 	var c pool.Committed
-	var cerr error
-	var wk waitKey
-	var wch chan map[string]any
-	var entry, thread cid.Cid
 	err := f.o.Pool.Job(ctx, h, func(wr *pool.Writer) error {
-		c, cerr = wr.Commit(a, checked)
-		if cerr != nil {
-			return cerr
-		}
-		// A thread still waiting: its waiter, before the turn is handed on.
-		if cm, ok := committedOf(c.Reply); ok {
-			entry, _ = cm["entry"].(cid.Cid)
-			if t, ok := cm["thread"].(cid.Cid); ok && cm["answer"] == nil {
-				thread = t
-				wk, wch = f.ws.add(h, t)
-			}
-		}
-		return nil
+		var err error
+		c, err = wr.Commit(a, checked)
+		return err
 	})
 	if err != nil {
 		f.failed(w, client, h, "the commit", err)
@@ -485,29 +472,13 @@ func (f *Front) ready(ctx, client context.Context, w http.ResponseWriter, h stri
 		f.writeAnswer(w, ans)
 		return
 	}
-	if wch == nil {
+	entry, _ := cm["entry"].(cid.Cid)
+	thread, ok := cm["thread"].(cid.Cid)
+	if !ok {
 		writeAccepted(w, "committed; it has no answer", entry, cid.Undef)
 		return
 	}
-	defer f.ws.remove(wk, wch)
-	timer := time.NewTimer(f.o.AnswerWait)
-	defer timer.Stop()
-	select {
-	case v := <-wch:
-		if ans, ok := v["answer"].(map[string]any); ok {
-			f.writeAnswer(w, ans)
-			return
-		}
-		writeAccepted(w, "committed; its thread came to rest with no answer", entry, thread)
-	case <-timer.C:
-		writeAccepted(w, "committed; its answer is not known yet", entry, thread)
-	case <-f.ws.stop.Done():
-		writeAccepted(w, "committed; its answer is not known yet (the host is stopping)", entry, thread)
-	case <-ctx.Done():
-		if client.Err() == nil {
-			writeAccepted(w, "committed; its answer is not known yet", entry, thread)
-		}
-	}
+	f.await(ctx, client, w, h, entry, thread)
 }
 
 // committedOf: the `committed` map of a COMMIT's answer.

@@ -38,6 +38,8 @@
 //!   onping      advances next/pinged to the event record
 //!   deadline    calls the old `deadline` import: answers with what it returned (52: unknown)
 //!   emitkey     emits a message to a key: answers with the error
+//!   emitname    emits a fact named by the body (design 2d: one not under the app is refused; a
+//!               body ending "+app" also asks for app "kernel"): answers {error} or {emitted}
 //!   event       an event row's handler (a ping route's): advances next/event to the package
 //!   srcstep     the `events` import from a step with the row's `frame` (default as srcevents):
 //!               answers {rows} | {error}
@@ -407,6 +409,22 @@ pub fn main() u8 {
         m.put("to", .{ .bytes = &([_]u8{2} ++ [_]u8{7} ** 32) }) catch fail("oom");
         m.put("box", cbor.string("x")) catch fail("oom");
         m.put("body", .{ .bytes = cbor.encode(a, wrap(a, "x", cbor.int(1))) catch fail("encode") }) catch fail("oom");
+        const b = cbor.encode(a, m.value()) catch fail("encode");
+        const n = sk.emit(b.ptr, @intCast(b.len), &scratch, 0);
+        answer(a, wrap(a, if (n < 0) "error" else "emitted", cbor.string(if (n < 0) lastError() else "")));
+        return 0;
+    }
+    // Design 2d: emits a fact named by the body (text), with `app` and `kind` asked for when the body
+    // says `+app`: answers with the error, or "emitted".
+    if (std.mem.eql(u8, func, "emitname")) {
+        const body = Value.bytesOf(args.get("body")) orelse fail("emitname: no body");
+        const forged = std.mem.endsWith(u8, body, "+app");
+        var m = cbor.MapBuilder.init(a);
+        m.put("event", cbor.string(if (forged) body[0 .. body.len - 4] else body)) catch fail("oom");
+        if (forged) {
+            m.put("app", cbor.string("kernel")) catch fail("oom");
+            m.put("kind", cbor.string("event")) catch fail("oom");
+        }
         const b = cbor.encode(a, m.value()) catch fail("encode");
         const n = sk.emit(b.ptr, @intCast(b.len), &scratch, 0);
         answer(a, wrap(a, if (n < 0) "error" else "emitted", cbor.string(if (n < 0) lastError() else "")));

@@ -261,26 +261,46 @@ func TestPanicLogPath(t *testing.T) {
 	}
 }
 
-// The `answered` part of the sink: the waiter of (handle, thread) gets the value once; another
-// handle's or an unknown thread's notice is dropped; nothing blocks; Stopping ends the waits.
+// The front's part of the sink (design 2d): an `emit` of a thread's fact `kernel/thread/<thread>`
+// wakes the waiter of (handle, that name) once; another handle's, another thread's, an app's fact
+// and a notice that is no emit do not; nothing blocks; Stopping ends the waits.
 func TestNotices(t *testing.T) {
 	f := newTestFront()
 	th := testCID()
 	k, ch := f.ws.add("a", th)
 	defer f.ws.remove(k, ch)
+	emit := func(h, name string, thread cid.Cid) pool.Notice {
+		return pool.Notice{Op: "emit", V: dagcbor.MustEncode(map[string]any{
+			"message":   map[string]any{"kind": "event", "event": name, "app": "kernel", "state": "finished", "update": thread},
+			"body":      []byte{},
+			"transport": "event",
+			"address":   name,
+			"place":     map[string]any{"s": int64(3), "i": int64(0), "thread": thread},
+		})}
+	}
 	note := func(h string, thread cid.Cid) {
-		f.Notices(h, []pool.Notice{{Op: "emit", V: []byte{0}}, {Op: "answered", V: dagcbor.MustEncode(map[string]any{
-			"entry": thread, "thread": thread, "state": "finished", "answer": map[string]any{"status": int64(200), "body": []byte("x")}})}})
+		f.Notices(h, []pool.Notice{{Op: "emit", V: []byte{0}}, {Op: "failed"}, emit(h, "next/kernel/thread/"+thread.String(), thread), emit(h, threadFact(thread), thread)})
+	}
+	woken := func() bool {
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
 	}
 	note("b", th)
 	note("a", testCIDOf("other"))
-	if len(ch) != 0 || f.Waiting() != 1 {
+	if woken() || f.Waiting() != 1 {
 		t.Fatal("a notice of another handle or thread reached the waiter")
 	}
 	note("a", th)
-	note("a", th) // again: no waiter, dropped, nothing blocks
-	if v := <-ch; v["state"] != "finished" || f.Waiting() != 0 {
-		t.Fatalf("%v", v)
+	note("a", th) // again: no waiter, nothing, nothing blocks
+	if !woken() || f.Waiting() != 0 {
+		t.Fatal("the thread's fact did not wake its waiter")
+	}
+	if threadFact(th) != "kernel/thread/"+th.String() || !strings.HasPrefix(th.String(), "b") {
+		t.Fatalf("the fact's name: %s", threadFact(th))
 	}
 	f.Stopping()
 	select {

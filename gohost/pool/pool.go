@@ -64,10 +64,11 @@ func (e *NotProcessed) Error() string {
 
 func (e *NotProcessed) Is(target error) bool { return target == ErrNotProcessed }
 
-// Notice: what a kernel raised during a frame for the host to carry out: "emit" or "answered", the
-// dag-cbor value as the kernel sent it (wasm.zig pEmit, pOnAnswer). And one the pool adds itself:
-// "failed" (V nil), after the notices of a WRITER frame that answered K2's `failed` or whose kernel
-// died — emits of saves that did commit may have been discarded by the kernel, never handed over.
+// Notice: what a kernel raised during a frame for the host to carry out: "emit", the dag-cbor value
+// as the kernel sent it (wasm.zig pEmit; a thread's fact `kernel/thread/<thread>` among them, design
+// 2d). And one the pool adds itself: "failed" (V nil), after the notices of a WRITER frame that
+// answered K2's `failed` or whose kernel died — emits of saves that did commit may have been
+// discarded by the kernel, never handed over.
 type Notice struct {
 	Op string
 	V  []byte
@@ -91,10 +92,9 @@ type Config struct {
 	Chain Chain
 	// Notices: THE ONE PATH of every notice. Called after every frame that raised any, on the
 	// frame's goroutine, in the order the kernel raised them, whatever the frame answered (the
-	// kernel raises an emit and an `answered` only after the save that made them, from its outbox:
-	// a COMMIT that answered `again` or `failed` raised none of its own). For a writer it is called
-	// INSIDE the instance's turn, so one instance's notices reach it
-	// in the kernel's order; a writer frame that failed a save or whose kernel died ends its notices
+	// kernel raises an emit, a thread's fact among them, only after the save that made it, from its
+	// outbox: a COMMIT that answered `again` or `failed` raised none of its own). For a writer it is
+	// called INSIDE the instance's turn, so one instance's notices reach it in the kernel's order; a writer frame that failed a save or whose kernel died ends its notices
 	// with a "failed" one. It must not block and must not call the pool. Nil: dropped.
 	Notices func(handle string, ns []Notice)
 	// Log: `say` lines (Debug), a view's notice and discards (Warn). Nil: slog.Default().

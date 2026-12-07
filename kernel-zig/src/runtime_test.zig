@@ -370,8 +370,6 @@ const Wallet = struct {
 
 // ---------------------------------------------------------------- the instance
 
-const Answered = struct { thread: []u8, entry: []u8 };
-
 const World = struct {
     gpa: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -381,7 +379,6 @@ const World = struct {
     rt: *scheduler.Runtime,
     wallet: Wallet = .{},
     prog: []const u8 = "",
-    answered: std.array_list.Managed(Answered),
     lines: std.array_list.Managed([]u8),
     n: i64 = 1,
     /// WP-K2: emit notices counted (a test sets `rt.peers.emit = World.emit_`).
@@ -400,9 +397,22 @@ const World = struct {
         return w.arena.allocator();
     }
 
-    fn onAnswer(ctx: *anyopaque, thread: []const u8, entry: []const u8) void {
-        const w: *World = @ptrCast(@alignCast(ctx));
-        w.answered.append(.{ .thread = w.a().dupe(u8, thread) catch return, .entry = w.a().dupe(u8, entry) catch return }) catch {};
+    /// Design 2d: the notices of threads' facts (`kernel/thread/…`) the host was handed, from the
+    /// `from`th notice on.
+    fn threadFactNotices(w: *World, from: usize) ![]scheduler.Outgoing {
+        var out: std.ArrayListUnmanaged(scheduler.Outgoing) = .empty;
+        for (w.notices.items[from..]) |o| if (std.mem.startsWith(u8, o.address, logm.THREAD_FACTS)) try out.append(w.a(), o);
+        return out.items;
+    }
+
+    /// Design 2d: the notices of `thread`'s fact `kernel/thread/<thread>` the host was handed.
+    fn threadFacts(w: *World, thread: []const u8) !usize {
+        const name = try std.mem.concat(w.a(), u8, &.{ logm.THREAD_FACTS, try cidm.format(w.a(), thread) });
+        var n: usize = 0;
+        for (w.notices.items) |o| if (std.mem.eql(u8, o.address, name)) {
+            n += 1;
+        };
+        return n;
     }
     fn emit_(ctx: *anyopaque, o: scheduler.Outgoing) void {
         const w: *World = @ptrCast(@alignCast(ctx));
@@ -457,7 +467,7 @@ const World = struct {
     /// The same, with the genesis's kernel services (`services: {<app>: [<service>]}`).
     fn initFull(gpa: std.mem.Allocator, rows: []const Value, with_root: bool, apps: []const []const u8, services: ?Value) !*World {
         const w = try gpa.create(World);
-        w.* = .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa), .mem = Mem.init(gpa), .ix = undefined, .run = undefined, .rt = undefined, .answered = .init(gpa), .lines = .init(gpa) };
+        w.* = .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa), .mem = Mem.init(gpa), .ix = undefined, .run = undefined, .rt = undefined, .lines = .init(gpa) };
         w.ix = try index.Index.init(gpa, w.mem.backend(), false);
         w.run = try sharedRunner();
         const s = w.ix.store();
@@ -532,7 +542,7 @@ const World = struct {
         if (services) |sv| try g.put("services", sv);
         try testing.expect(logm.isGenesis(g.value()));
         const gc = try s.put(a_, g.value());
-        w.rt = try scheduler.Runtime.init(gpa, s, w.run, .{ .ctx = w, .wallet = wallet_, .on_answer = onAnswer, .say = say, .chain = chain_ });
+        w.rt = try scheduler.Runtime.init(gpa, s, w.run, .{ .ctx = w, .wallet = wallet_, .say = say, .chain = chain_ });
         var e = cbor.MapBuilder.init(a_);
         try e.put("kind", cbor.string("log"));
         try e.put("prev", .null);
@@ -549,7 +559,6 @@ const World = struct {
         w.rt.deinit();
         w.ix.deinit();
         w.mem.deinit();
-        w.answered.deinit();
         w.lines.deinit();
         w.arena.deinit();
         w.gpa.destroy(w);
@@ -1255,10 +1264,11 @@ test "skein next: await on a thread — the launcher awaits the thread it launch
     try testing.expectEqualStrings("child", Value.bytesOf((try bodyOf(a, c.answer)).get("resolved")).?);
 }
 
-test "skein next: await on a fact's name — the thread resumes once when the fact lands; the host is told (answered)" {
+test "skein next: await on a fact's name — the thread resumes once when the fact lands; the host hears its thread's fact (design 2d)" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
+    w.rt.peers.emit = World.emit_;
     const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "w1"));
     try testing.expectEqualStrings("waiting", c.state);
     try testing.expect(c.answer == null);
@@ -1266,15 +1276,13 @@ test "skein next: await on a fact's name — the thread resumes once when the fa
     const r = try w.rt.answerOf(a, c.thread.?);
     try testing.expectEqualStrings("finished", r.state);
     try testing.expectEqualStrings("next/ping", Value.str((try bodyOf(a, r.answer)).get("woke")).?);
-    try testing.expectEqual(@as(usize, 1), w.answered.items.len);
-    try testing.expectEqualSlices(u8, c.thread.?, w.answered.items[0].thread);
-    try testing.expectEqualSlices(u8, c.entry, w.answered.items[0].entry);
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(c.thread.?));
     // Once: a second fact wakes nothing more.
     _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "w3"));
-    try testing.expectEqual(@as(usize, 1), w.answered.items.len);
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(c.thread.?));
 }
 
-test "Q-T6: what a COMMIT raised leaves only after its save — a waiting request woken by an entry whose write loses a condition (-3, again store) or fails is not answered and nothing is emitted; the commit that lands answers it once, its emits with it" {
+test "Q-T6: what a COMMIT raised leaves only after its save — a waiting request woken by an entry whose write loses a condition (-3, again store) or fails: its thread's fact is not handed over and nothing is emitted; the commit that lands hands it over once, its emits with it" {
     // again store: rolled back in place; the same arrival checked and committed again answers it once.
     {
         const w = try world(true);
@@ -1287,14 +1295,13 @@ test "Q-T6: what a COMMIT raised leaves only after its save — a waiting reques
         const ck = try w.rt.check(a, arr);
         w.mem.condition_lost = true;
         try expectAgain(try w.commit(ck.ready), .store);
-        try testing.expectEqual(@as(usize, 0), w.answered.items.len);
+        try testing.expectEqual(@as(usize, 0), try w.threadFacts(c.thread.?));
         try testing.expectEqual(@as(usize, 0), w.emits);
         try testing.expectEqualStrings("waiting", (try w.rt.answerOf(a, c.thread.?)).state);
         const o = try w.commit((try w.rt.check(a, arr)).ready);
         try testing.expect(o == .committed);
-        try testing.expectEqual(@as(usize, 1), w.answered.items.len);
-        try testing.expectEqualSlices(u8, c.thread.?, w.answered.items[0].thread);
-        try testing.expect(w.emits >= 1);
+        try testing.expectEqual(@as(usize, 1), try w.threadFacts(c.thread.?));
+        try testing.expect(w.emits >= 2);
     }
     // A failed save (the store refuses the write): nothing answered, nothing emitted.
     {
@@ -1309,7 +1316,7 @@ test "Q-T6: what a COMMIT raised leaves only after its save — a waiting reques
         w.mem.refuse_with = error.Store;
         const o = try w.commit(ck.ready);
         try testing.expect(o == .failed);
-        try testing.expectEqual(@as(usize, 0), w.answered.items.len);
+        try testing.expectEqual(@as(usize, 0), try w.threadFacts(c.thread.?));
         try testing.expectEqual(@as(usize, 0), w.emits);
     }
 }
@@ -1388,7 +1395,7 @@ test "B1: a fact emitted again in one step is listed again when its name's lates
     const r = try w.rt.answerOf(a, waiting.thread.?);
     try testing.expectEqualStrings("finished", r.state);
     try testing.expectEqualStrings("next/ping", Value.str((try bodyOf(a, r.answer)).get("woke")).?);
-    try testing.expectEqual(@as(usize, 1), w.answered.items.len);
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(waiting.thread.?));
 
     // A, A in one step: listed once (the name's latest in the step is that record).
     const c2 = try w.arrive(try signedBy(a, kk().stranger, "/pings", "bb", "b4"));
@@ -1452,7 +1459,7 @@ const Kern = struct {
     }
 
     fn writerPeers(w: *World) scheduler.Peers {
-        return .{ .ctx = w, .wallet = World.wallet_, .on_answer = World.onAnswer, .say = World.say, .chain = World.chain_ };
+        return .{ .ctx = w, .wallet = World.wallet_, .emit = World.emit_, .say = World.say, .chain = World.chain_ };
     }
     fn viewPeers(w: *World) scheduler.Peers {
         return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain = World.chain_ };
@@ -1759,7 +1766,7 @@ test "design 2b-2 (G2): a COMMIT on a writer another writer moved past (its entr
     try testing.expect(w.rt.failed == null);
     try testing.expectEqualSlices(u8, theirs, Value.cidOf((try w.store().get(a, o.committed.entry)).?.get("prev")).?);
     try testing.expectEqualSlices(u8, o.committed.entry, w.mem.ptr().?);
-    try testing.expectEqual(emits + 1, w.emits);
+    try testing.expectEqual(emits + 2, w.emits); // its step's fact, then its thread's (design 2d)
     const at = try atPointer(a, &w.mem);
     const tn = Value.intOf((try w.store().get(a, at.tip)).?.get("n")).?;
     try testing.expectEqual(@as(i64, @intCast(tn + 1)), at.cursor);
@@ -1966,7 +1973,7 @@ test "design 2c (T0) — nothing of the handler runs before the entry's save: a 
     try testing.expect(w.rt.failed != null);
 }
 
-test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transaction (write 1); a failure of its processing (write 2) leaves it saved and unprocessed: ERR_NOT_PROCESSED naming the entry, the writer stopped, nothing answered; the next writer's start processes it ONCE (not twice), the client's answer handed to the host then; its keys equal a kernel's that never stopped, and a replay's and a rebuild's (one process path)" {
+test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transaction (write 1); a failure of its processing (write 2) leaves it saved and unprocessed: ERR_NOT_PROCESSED naming the entry, the writer stopped, nothing answered; the next writer's start processes it ONCE (not twice), its thread's fact (design 2d) handed to the host then; its keys equal a kernel's that never stopped, and a replay's and a rebuild's (one process path)" {
     const w = try submitWorld(true);
     defer w.deinit();
     const v = try submitWorld(true);
@@ -2000,7 +2007,8 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
     try testing.expectEqual(before.cursor, at.cursor);
     // The handler ran in write 2, which failed: nothing of it saved, answered or emitted.
     try testing.expectEqual(@as(usize, 1), runs(w));
-    try testing.expectEqual(@as(usize, 0), w.answered.items.len);
+    const facts0 = w.notices.items.len;
+    try testing.expectEqual(@as(usize, 0), (try w.threadFactNotices(0)).len);
     // O-7: this writer is stopped — a later COMMIT answers the failure, writing nothing; nothing skips the entry.
     try testing.expect(w.rt.failed != null);
     const later = try w.commit((try w.rt.check(a, try w.arrival(try plain(a, "/proven", "later"), 0))).ready);
@@ -2020,20 +2028,22 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
     try testing.expectEqual(@as(usize, 2), runs(w));
     try testing.expectEqual(before.cursor + 1, (try atPointer(a, &w.mem)).cursor);
     try testing.expectEqualSlices(u8, entry, w.mem.ptr().?);
-    // The request's thread finished; the host is told (the client answered when its thread completes).
-    try testing.expectEqual(@as(usize, 1), w.answered.items.len);
-    try testing.expectEqualSlices(u8, entry, w.answered.items[0].entry);
+    // The request's thread finished: its fact (design 2d) handed to the host, once.
+    const facts = try w.threadFactNotices(facts0);
+    try testing.expectEqual(@as(usize, 1), facts.len);
+    const thread = facts[0].place.?.thread;
+    try testing.expectEqualSlices(u8, entry, Value.cidOf((try w.store().get(a, thread)).?.get("input")).?);
     {
         var k = Kern{ .run = w.run };
         try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
         defer k.close();
-        try testing.expectEqualStrings("finished", (try k.rt().answerOf(a, w.answered.items[0].thread)).state);
+        try testing.expectEqualStrings("finished", (try k.rt().answerOf(a, thread)).state);
         // A start again: nothing left, nothing run twice.
         try k.rt().start();
         k.rt().kick();
     }
     try testing.expectEqual(@as(usize, 2), runs(w));
-    try testing.expectEqual(@as(usize, 1), w.answered.items.len);
+    try testing.expectEqual(@as(usize, 1), (try w.threadFactNotices(facts0)).len);
     // The same arrival on a kernel that never stopped: the same entry, the same keys and pointers.
     const ov = try v.commit((try v.rt.check(a, arr)).ready);
     try testing.expect(ov == .committed);
@@ -2074,25 +2084,26 @@ test "design 2c (T0) — a handler's error is its own saved state: the entry and
     try testing.expectEqual(@as(i64, @intCast(n + 1)), (try atPointer(a, &w.mem)).cursor);
 }
 
-test "design 2c (T0) — a request returns to its client when its thread completes: at once (the COMMIT's own answer, for a handler and for a launcher whose child finishes in the same turn: the handler's runnable steps run right after write 1), and after a pause (COMMIT waiting, no answer; answered to the host when a later entry's processing is saved)" {
+test "design 2c (T0) — a request returns to its client when its thread completes: at once (the COMMIT's own answer, for a handler and for a launcher whose child finishes in the same turn: the handler's runnable steps run right after write 1), and after a pause (COMMIT waiting, no answer; its thread's fact, design 2d, handed to the host when a later entry's processing is saved)" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
+    w.rt.peers.emit = World.emit_;
     const now = try w.arrive(try signedBy(a, kk().stranger, "/user", "now", "ra1"));
     try testing.expectEqualStrings("finished", now.state);
     try testing.expectEqual(@as(i128, 200), now.answer.?.status);
     const l = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "ra2"));
     try testing.expectEqualStrings("finished", l.state);
     try testing.expectEqualStrings("child", Value.bytesOf((try bodyOf(a, l.answer)).get("resolved")).?);
-    try testing.expectEqual(@as(usize, 0), w.answered.items.len); // the COMMIT answered both itself
+    // The COMMIT answered both itself; their threads' facts are stated all the same (design 2d).
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(now.thread.?));
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(l.thread.?));
     const p = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "ra3"));
     try testing.expectEqualStrings("waiting", p.state);
     try testing.expect(p.answer == null);
-    try testing.expectEqual(@as(usize, 0), w.answered.items.len);
+    try testing.expectEqual(@as(usize, 0), try w.threadFacts(p.thread.?));
     _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "ra4"));
-    try testing.expectEqual(@as(usize, 1), w.answered.items.len);
-    try testing.expectEqualSlices(u8, p.thread.?, w.answered.items[0].thread);
-    try testing.expectEqualSlices(u8, p.entry, w.answered.items[0].entry);
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(p.thread.?));
     try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, p.thread.?)).state);
 }
 
@@ -3398,7 +3409,7 @@ test "chain slice (K-4): a ping from another instance — its fact's version is 
     try testing.expect(std.mem.order(u8, (try w.store().taken(a, "peer", "next/ping")).?.version, v1) == .gt);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 19 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 20 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -3423,7 +3434,7 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 19), (try cbor.decode(a, f)).int);
+    try testing.expectEqual(@as(i128, 20), (try cbor.decode(a, f)).int);
 }
 
 test "chain slice (K-4): a replay of a log with submit and ping entries, and a rebuild in place, reproduce the same keys — the taken map with them; no source read, the chain not asked" {
@@ -3633,6 +3644,376 @@ test "the fixture app txstatus: say on instance A; peek on instance B reads A's 
     try testing.expectEqualStrings("ERR_NO_SOURCE", (try kb.rt().check(a, mz.value())).refused.code.?);
     try testing.expectEqual(@as(i128, 404), (try go.read(a, kb.rt(), "/txstatus/peeked/a/none", &n)).status);
     try testing.expectEqual(@as(usize, 0), svc.asked);
+}
+
+/// Design 2d, test only: what a store holds — its index keys, by map tag, and its blocks — so a
+/// test can count what one request added.
+const Held = struct {
+    tags: [256]usize = [_]usize{0} ** 256,
+    blocks: usize = 0,
+    fn of(m: *Mem) Held {
+        var h = Held{ .blocks = m.blocks.count() };
+        var it = m.keys.committed.keyIterator();
+        while (it.next()) |k| if (k.len > 0) {
+            h.tags[k.*[0]] += 1;
+        };
+        return h;
+    }
+    /// The keys added since `before`, per tag, as "c+1 l+1 …", and the blocks added.
+    fn added(after: Held, al: std.mem.Allocator, before: Held) ![]const u8 {
+        var out = std.array_list.Managed(u8).init(al);
+        for (after.tags, before.tags, 0..) |x, y, t| if (x != y) try out.print("{c}{s}{d} ", .{ @as(u8, @intCast(t)), if (x > y) "+" else "-", if (x > y) x - y else y - x });
+        try out.print("· blocks +{d}", .{after.blocks - before.blocks});
+        return out.items;
+    }
+};
+
+/// Design 2d: a request to the txstatus fixture on a writer — CHECK, then COMMIT.
+const TxReq = struct {
+    fn req(al: std.mem.Allocator, rt: *scheduler.Runtime, path: []const u8, body: Value, at: *i64) !scheduler.Runtime.CommitOut {
+        var m = cbor.MapBuilder.init(al);
+        try m.put("request", try plain(al, path, try cbor.encode(al, body)));
+        try m.put("time", try stamp(al, at.*));
+        at.* += 1;
+        const c = try rt.check(al, m.value());
+        if (c != .ready) return error.NotReady;
+        return rt.commit(al, c.ready);
+    }
+    fn named(al: std.mem.Allocator, name: []const u8, v: ?i64) !Value {
+        var m = cbor.MapBuilder.init(al);
+        try m.put("name", S(name));
+        if (v) |x| try m.put("value", cbor.int(x));
+        return m.value();
+    }
+};
+
+/// Design 2d, test only: the peers of a txstatus kernel — the chain stand-in and the emit notices.
+const TxPeers = struct {
+    chain: TxChain = .{},
+    al: std.mem.Allocator,
+    notes: std.ArrayListUnmanaged(scheduler.Outgoing) = .empty,
+    fn peers(t: *TxPeers) scheduler.Peers {
+        return .{ .ctx = t, .chain = chainFn, .emit = emitFn };
+    }
+    fn chainFn(ctx: *anyopaque, al: std.mem.Allocator, req: Value) anyerror!scheduler.PeerAnswer {
+        const t: *TxPeers = @ptrCast(@alignCast(ctx));
+        return TxChain.chain(&t.chain, al, req);
+    }
+    fn emitFn(ctx: *anyopaque, o: scheduler.Outgoing) void {
+        const t: *TxPeers = @ptrCast(@alignCast(ctx));
+        const kept: scheduler.Outgoing = .{
+            .message = t.al.dupe(u8, o.message) catch return,
+            .body = "",
+            .transport = "",
+            .address = t.al.dupe(u8, o.address) catch return,
+            .place = if (o.place) |q| .{ .s = q.s, .i = q.i, .thread = t.al.dupe(u8, q.thread) catch return } else null,
+        };
+        t.notes.append(t.al, kept) catch {};
+    }
+};
+
+/// Design 2d: `kernel/thread/<thread>`.
+fn threadFactName(a: std.mem.Allocator, thread: []const u8) ![]const u8 {
+    return std.mem.concat(a, u8, &.{ logm.THREAD_FACTS, try cidm.format(a, thread) });
+}
+
+test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/thread/<its thread> under the kernel's name in the write that holds the thread's last update: the outcome and a pointer to that update, never the body; at the step number, after the step's own fact; handed to the host after the save, after the step's own; one key and one block more per finished thread" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src = bt.Mem.init(a);
+    const app = br.AppFiles{ .entry = "../txstatus", .files = try bt.walkDir(a, &src, "test/call/txstatus", false) };
+    var img = try bt.image(a, &src, "{\"install\": [\"../txstatus\"]}");
+    var d = Mem.init(testing.allocator);
+    defer d.deinit();
+    var k = try Kern.fresh();
+    _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{app})));
+    var tp = TxPeers{ .al = a };
+    try testing.expect((try k.openWriter(d.backend(), tp.peers())) == null);
+    defer k.close();
+    // The genesis is no thread: no fact of the kernel's.
+    try testing.expectEqual(@as(usize, 0), (try k.store().events(a, .{ .name = logm.THREAD_FACTS, .prefix = true })).len);
+    var n: i64 = 1;
+    _ = try TxReq.req(a, k.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/warm", 0), &n);
+    const h0 = Held.of(&d);
+    const commits = d.commits;
+    const notes0 = tp.notes.items.len;
+    const s = try TxReq.req(a, k.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/x", 1), &n);
+    // COMMIT's reply keeps the answer of a thread that came to rest inside it (P3).
+    try testing.expectEqual(@as(i128, 200), s.committed.answer.?.status);
+    const t = s.committed.thread.?;
+    // The fact: one key, in write 2 (the write that holds the thread's last update; write 1 holds the entry alone).
+    try testing.expectEqual(commits + 2, d.commits);
+    const name = try threadFactName(a, t);
+    const rows = try k.store().events(a, .{ .name = name });
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    const last = (try k.store().chainTip(a, t)).?;
+    const upd = (try k.store().get(a, last)).?;
+    try testing.expectEqual(@as(i64, @intCast(Value.intOf(upd.get("ord")).?)), rows[0].place.s);
+    try testing.expectEqual(@as(i64, 1), rows[0].place.i); // after the step's own fact (emitted[0])
+    try testing.expectEqualSlices(u8, t, rows[0].place.thread);
+    const rec = (try k.store().get(a, rows[0].record)).?;
+    try testing.expectEqual(@as(usize, 5), rec.map.len);
+    try testing.expectEqualStrings("event", Value.str(rec.get("kind")).?);
+    try testing.expectEqualStrings(name, Value.str(rec.get("event")).?);
+    try testing.expectEqualStrings("kernel", Value.str(rec.get("app")).?);
+    try testing.expectEqualStrings("finished", Value.str(rec.get("state")).?);
+    try testing.expectEqualSlices(u8, last, Value.cidOf(rec.get("update")).?);
+    // Not the body: the response is in the update (its stdout), not in the fact's record.
+    const stdout = Value.bytesOf(upd.get("result").?.get("stdout")).?;
+    try testing.expect(stdout.len > 0);
+    try testing.expect(std.mem.indexOf(u8, (try k.store().bytes(a, rows[0].record)).?, stdout) == null);
+    // The response of the thread from it (the host's `answer` op): the handler's answer.
+    const av = try scheduler.answerValue(k.rt(), a, t);
+    try testing.expectEqualStrings("finished", Value.str(av.get("state")).?);
+    try testing.expectEqual(@as(i128, 200), av.get("answer").?.get("status").?.int);
+    // Handed to the host after the save: the step's own fact, then the thread's, at their places.
+    const notes = tp.notes.items[notes0..];
+    try testing.expectEqual(@as(usize, 2), notes.len);
+    try testing.expectEqualStrings("txstatus/said/x", notes[0].address);
+    try testing.expectEqualStrings(name, notes[1].address);
+    try testing.expectEqual(@as(i64, 1), notes[1].place.?.i);
+    try testing.expectEqualSlices(u8, t, notes[1].place.?.thread);
+    try testing.expectEqualSlices(u8, try cbor.encode(a, rec), notes[1].message);
+    // What one say adds: before 2d c, l, p, t, v and 5 blocks; now one `v` key and one block more.
+    const h1 = Held.of(&d);
+    try testing.expectEqualStrings("c+1 l+1 p+1 t+1 v+2 · blocks +6", try h1.added(a, h0));
+    // A thread that waits states nothing; when it finishes (woken in another request's write), it does.
+    const w = try TxReq.req(a, k.rt(), "/txstatus/await", try TxReq.named(a, "txstatus/said/y", null), &n);
+    try testing.expectEqualStrings("waiting", w.committed.state);
+    try testing.expect(w.committed.answer == null);
+    const h2 = Held.of(&d);
+    try testing.expectEqualStrings("a+1 c+1 l+1 p+1 r+1 t+1 · blocks +4", try h2.added(a, h1));
+    try testing.expectEqual(@as(usize, 0), (try k.store().events(a, .{ .name = try threadFactName(a, w.committed.thread.?) })).len);
+    const notes1 = tp.notes.items.len;
+    const y = try TxReq.req(a, k.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/y", 2), &n);
+    const h3 = Held.of(&d);
+    try testing.expectEqualStrings("a-1 c+1 l+1 p+2 r-1 t+1 v+3 · blocks +8", try h3.added(a, h2));
+    try testing.expectEqual(@as(usize, 1), (try k.store().events(a, .{ .name = try threadFactName(a, w.committed.thread.?) })).len);
+    var heard: usize = 0;
+    for (tp.notes.items[notes1..]) |o| {
+        if (std.mem.eql(u8, o.address, try threadFactName(a, w.committed.thread.?))) heard += 1;
+        if (std.mem.eql(u8, o.address, try threadFactName(a, y.committed.thread.?))) heard += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), heard);
+    const aw = try scheduler.answerValue(k.rt(), a, w.committed.thread.?);
+    try testing.expectEqual(@as(i128, 200), aw.get("answer").?.get("status").?.int);
+}
+
+test "design 2d: another instance reads kernel/thread/<a thread of A> by source — the outcome and the pointer; not the body, and not the update it points to" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src = bt.Mem.init(a);
+    const app = br.AppFiles{ .entry = "../txstatus", .files = try bt.walkDir(a, &src, "test/call/txstatus", false) };
+    var img = try bt.image(a, &src, "{\"install\": [\"../txstatus\"]}");
+    var da = Mem.init(testing.allocator);
+    defer da.deinit();
+    var db = Mem.init(testing.allocator);
+    defer db.deinit();
+    try db.sources.put(testing.allocator, "a", da.backend());
+    var ka = try Kern.fresh();
+    var kb = try Kern.fresh();
+    _ = try booted(try bootInto(a, ka.run, &da, &src, try bootArgs(a, img.items(), &.{app})));
+    _ = try booted(try bootInto(a, kb.run, &db, &src, try bootArgs(a, img.items(), &.{app})));
+    var svc = TxChain{};
+    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
+    defer ka.close();
+    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
+    defer kb.close();
+    var n: i64 = 1;
+    const s = try TxReq.req(a, ka.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/x", 1), &n);
+    const t = s.committed.thread.?;
+    const name = try threadFactName(a, t);
+    const update = (try ka.store().chainTip(a, t)).?;
+    // B's check reads A's fact by source (the one read), records it, and its read row answers it.
+    var pb = cbor.MapBuilder.init(a);
+    try pb.put("source", S("a"));
+    try pb.put("name", S(name));
+    const p = try TxReq.req(a, kb.rt(), "/txstatus/peek", pb.value(), &n);
+    try testing.expectEqual(@as(i128, 200), p.committed.answer.?.status);
+    var rq = cbor.MapBuilder.init(a);
+    try rq.put("request", try plain(a, try std.mem.concat(a, u8, &.{ "/txstatus/peeked/a/", name }), ""));
+    try rq.put("time", try stamp(a, n));
+    const r = (try kb.rt().check(a, rq.value())).read.answer;
+    try testing.expectEqual(@as(i128, 200), r.status);
+    const got = (try cbor.decode(a, r.body)).get("record").?;
+    try testing.expectEqualStrings("finished", Value.str(got.get("state")).?);
+    try testing.expectEqualSlices(u8, update, Value.cidOf(got.get("update")).?);
+    try testing.expectEqual(@as(usize, 5), got.map.len);
+    // The body is A's update's, which B neither got nor can read.
+    const stdout = Value.bytesOf((try ka.store().get(a, update)).?.get("result").?.get("stdout")).?;
+    try testing.expect(std.mem.indexOf(u8, r.body, stdout) == null);
+    try testing.expect(!db.blocks.contains(update));
+    try testing.expect((try kb.store().get(a, update)) == null);
+}
+
+test "design 2d: every thread that finishes or fails states its fact — a launched child and its launcher, a ping's thread, an `on` reaction, a handler that exits 1 and one whose step fails in the kernel (out of fuel); a kernel operation and the genesis are no thread and state none" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    {
+        const w = try world(true);
+        defer w.deinit();
+        const a = w.a();
+        w.rt.peers.emit = World.emit_;
+        try testing.expectEqual(@as(usize, 0), (try w.store().events(a, .{ .name = logm.THREAD_FACTS, .prefix = true })).len);
+        // A launched child (not awaited) and its launcher.
+        const l = try w.arrive(try signedBy(a, kk().stranger, "/launch-nowait", "", "d1"));
+        const child = Value.cidOf((try bodyOf(a, l.answer)).get("launched")).?;
+        try testing.expectEqual(@as(usize, 1), try w.threadFacts(l.thread.?));
+        try testing.expectEqual(@as(usize, 1), try w.threadFacts(child));
+        // An `on` reaction: /pings with a subscription — the request's thread and the reaction's.
+        _ = try w.arrive(try signedBy(a, kk().stranger, "/on", "", "d2"));
+        const n0 = w.notices.items.len;
+        const pg = try w.arrive(try signedBy(a, kk().stranger, "/pings", "a", "d3"));
+        const facts = try w.threadFactNotices(n0);
+        try testing.expectEqual(@as(usize, 2), facts.len);
+        var reaction: ?[]const u8 = null;
+        for (facts) |f| if (!std.mem.eql(u8, f.place.?.thread, pg.thread.?)) {
+            reaction = f.place.?.thread;
+        };
+        const ro = (try w.store().get(a, reaction.?)).?;
+        try testing.expectEqualStrings("onping", Value.str(ro.get("args").?.get("fn")).?);
+        // A kernel operation: no thread, no fact.
+        const n1 = w.notices.items.len;
+        var body = cbor.MapBuilder.init(a);
+        try body.put("op", S("add"));
+        try body.put("row", try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/added") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }));
+        const ko = try w.arrive(try signedBy(a, kk().root, "/kernel/route", try cbor.encode(a, body.value()), "d4"));
+        try testing.expectEqualStrings("kernel", ko.state);
+        try testing.expectEqual(@as(usize, 0), (try w.threadFactNotices(n1)).len);
+        // A handler that exits 1: errored; the client's error through its fact (the `answer` op).
+        const b = try w.arrive(try signedBy(a, kk().stranger, "/user", "", "d5"));
+        _ = b;
+        var rs = std.array_list.Managed(Value).init(a);
+        try rs.appendSlice(try startRows(a));
+        try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/boom") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }));
+        const x = try World.init(testing.allocator, rs.items, true);
+        defer x.deinit();
+        x.rt.peers.emit = World.emit_;
+        const bo = try x.arrive(try signedBy(a, kk().stranger, "/boom", "", "d6"));
+        try testing.expectEqualStrings("errored", bo.state);
+        const bn = try x.threadFactNotices(0);
+        try testing.expectEqual(@as(usize, 1), bn.len);
+        const brec = try cbor.decode(a, bn[0].message);
+        try testing.expectEqualStrings("errored", Value.str(brec.get("state")).?);
+        const bu = (try x.store().get(a, Value.cidOf(brec.get("update")).?)).?;
+        try testing.expectEqualStrings("errored", Value.str(bu.get("state")).?);
+        const bv = try scheduler.answerValue(x.rt, a, bo.thread.?);
+        try testing.expectEqual(@as(i128, 500), bv.get("answer").?.get("status").?.int);
+        try testing.expect(std.mem.indexOf(u8, bv.get("answer").?.get("body").?.bytes, "boom") != null);
+        // The facts are the log's: a replay and a rebuild state the same.
+        try w.expectReplayAndRebuildSame();
+        try x.expectReplayAndRebuildSame();
+        // A step that fails in the kernel (out of fuel: the scheduler's own errored update).
+        var g = cbor.MapBuilder.init(a);
+        for (x.rt.genesis.?.map) |e| if (!std.mem.eql(u8, e.key, "defaults")) try g.put(e.key, e.value);
+        var df = cbor.MapBuilder.init(a);
+        try df.put("fuelPerStep", S("1000"));
+        try g.put("defaults", df.value());
+        const kept = x.rt.genesis;
+        x.rt.genesis = g.value();
+        const fo = try x.arrive(try signedBy(a, kk().stranger, "/user", "", "d7"));
+        x.rt.genesis = kept;
+        try testing.expectEqualStrings("errored", fo.state);
+        const fu = try tipRec(x.store(), a, fo.thread.?);
+        try testing.expectEqualStrings("cant-do", Value.str(fu.get("error").?.get("kind")).?);
+        try testing.expectEqual(@as(usize, 1), try x.threadFacts(fo.thread.?));
+        const frows = try x.store().events(a, .{ .name = try threadFactName(a, fo.thread.?) });
+        const frec = (try x.store().get(a, frows[0].record)).?;
+        try testing.expectEqualStrings("errored", Value.str(frec.get("state")).?);
+        try testing.expectEqualSlices(u8, (try x.store().chainTip(a, fo.thread.?)).?, Value.cidOf(frec.get("update")).?);
+        try testing.expectEqual(@as(i64, 0), frows[0].place.i);
+    }
+    // A ping's thread (an event entry's handler).
+    {
+        var r = try ReadWorld.init();
+        defer r.deinit();
+        const w = r.w;
+        const a = w.a();
+        w.rt.peers.emit = World.emit_;
+        try follow(w, "chain", "chain/tip", S("next/ev"), "d8");
+        _ = try r.chain.putFact(a, "chain/tip", try be8(a, 1), try chainRec(a, "chain/tip", &.{.{ "height", cbor.int(7) }}));
+        const n0 = w.notices.items.len;
+        const c = try w.rt.check(a, try pingArrival(w, "next/ev", "chain", "chain/tip"));
+        const o = try w.commit(c.ready);
+        const facts = try w.threadFactNotices(n0);
+        try testing.expectEqual(@as(usize, 1), facts.len);
+        const to = (try w.store().get(a, facts[0].place.?.thread)).?;
+        try testing.expectEqualSlices(u8, o.committed.entry, Value.cidOf(to.get("input")).?);
+        try testing.expectEqualStrings("event", Value.str(to.get("args").?.get("fn")).?);
+    }
+}
+
+test "design 2d: an app cannot state a fact under kernel/ — its emit of kernel/thread/<a real thread> is refused (an app emits under its own name), with or without `app: kernel` asked for; its own name with `app` asked for is refused too; nothing stated, the host told nothing of the kernel's" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var rs = std.array_list.Managed(Value).init(arena.allocator());
+    try rs.appendSlice(try startRows(arena.allocator()));
+    try rs.append(try row(arena.allocator(), &.{ .{ "kind", S("request") }, .{ "path", S("/emitname") }, .{ "role", S("user") }, .{ "handler", S("next.main.emitname") } }));
+    const w = try World.init(testing.allocator, rs.items, true);
+    defer w.deinit();
+    const a = w.a();
+    w.rt.peers.emit = World.emit_;
+    const real = try w.arrive(try signedBy(a, kk().stranger, "/user", "", "f0"));
+    const forged = try threadFactName(a, real.thread.?);
+    const n0 = w.notices.items.len;
+    for ([_][]const u8{ forged, try std.mem.concat(a, u8, &.{ forged, "+app" }), "kernel/thread/x", "next/said+app" }, 0..) |body, i| {
+        const c = try w.arrive(try signedBy(a, kk().stranger, "/emitname", body, try std.fmt.allocPrint(a, "f{d}", .{i + 1})));
+        const b = try bodyOf(a, c.answer);
+        const err = Value.str(b.get("error")) orelse return error.NotRefused;
+        try testing.expect(std.mem.indexOf(u8, err, "an app emits under its own name") != null or std.mem.indexOf(u8, err, "are the kernel's to set") != null);
+    }
+    // The real thread's fact, once (its own); none from the app, under any name.
+    try testing.expectEqual(@as(usize, 1), (try w.store().events(a, .{ .name = forged })).len);
+    try testing.expectEqual(@as(usize, 0), (try w.store().events(a, .{ .name = "kernel/thread/x" })).len);
+    for (w.notices.items[n0..]) |o| if (std.mem.startsWith(u8, o.address, logm.THREAD_FACTS)) {
+        const rec = try cbor.decode(a, o.message);
+        try testing.expectEqualStrings("kernel", Value.str(rec.get("app")).?);
+        try testing.expect(rec.get("update") != null);
+        try testing.expect(!std.mem.eql(u8, o.address, forged));
+    };
+}
+
+test "design 2d (O1): no app takes a reserved name at runtime either — root's `head` setting `kernel/app` (or `grants/app`, `main/app`) is refused at CHECK, nothing written; root's other heads, `kernel/…` included, as before" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var rs = std.array_list.Managed(Value).init(arena.allocator());
+    try rs.appendSlice(try startRows(arena.allocator()));
+    try rs.append(try row(arena.allocator(), &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/head") }, .{ "role", S("root") }, .{ "handler", S("kernel.head") } }));
+    const w = try World.init(testing.allocator, rs.items, true);
+    defer w.deinit();
+    const a = w.a();
+    // An app record named kernel whose program is the test program, as root would install it.
+    var ps = cbor.MapBuilder.init(a);
+    try ps.put("main", cbor.cidv(w.prog));
+    var ar = cbor.MapBuilder.init(a);
+    try ar.put("kind", S("app"));
+    try ar.put("name", S("kernel"));
+    try ar.put("programs", ps.value());
+    const ac = try w.store().put(a, ar.value());
+    try w.store().commit();
+    const tip = try w.tip();
+    for ([_][]const u8{ "kernel/app", "grants/app", "main/app" }, 0..) |hn, i| {
+        var body = cbor.MapBuilder.init(a);
+        try body.put("name", S(hn));
+        try body.put("tree", cbor.cidv(ac));
+        const r = try w.check(try signedBy(a, kk().root, "/kernel/head", try cbor.encode(a, body.value()), try std.fmt.allocPrint(a, "o{d}", .{i})));
+        try testing.expect(r == .refused);
+        try testing.expectEqualStrings("ERR_KERNEL_OP", r.refused.code.?);
+        try testing.expect(std.mem.indexOf(u8, r.refused.reason, "is the kernel's") != null);
+    }
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expect((try w.head("kernel/app")) == null);
+    // Nothing wider: `kernel/notes` and `next/app` are root's to set, as before.
+    for ([_][]const u8{ "kernel/notes", "next/other" }, 0..) |hn, i| {
+        var body = cbor.MapBuilder.init(a);
+        try body.put("name", S(hn));
+        try body.put("tree", cbor.cidv(ac));
+        const c = try w.arrive(try signedBy(a, kk().root, "/kernel/head", try cbor.encode(a, body.value()), try std.fmt.allocPrint(a, "p{d}", .{i})));
+        try testing.expectEqualStrings("kernel", c.state);
+        try testing.expectEqualSlices(u8, ac, (try w.head(hn)).?);
+    }
 }
 
 // ---------------------------------------------------------------- the replay (tests only)

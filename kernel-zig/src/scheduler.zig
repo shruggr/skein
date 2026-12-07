@@ -63,6 +63,7 @@ const engine = @import("engine.zig");
 const doorm = @import("door.zig");
 const grants = @import("grants.zig");
 const onm = @import("on.zig");
+const bm = @import("boot_manifest.zig");
 const storem = @import("store.zig");
 const Store = @import("store.zig").Store;
 const Rejected = @import("store.zig").Rejected;
@@ -138,14 +139,6 @@ pub const Witness = struct {
 pub const Outgoing = struct { message: []const u8, body: []const u8, transport: []const u8, address: []const u8, place: ?Place = null };
 pub const Place = @import("store.zig").Place;
 
-/// What the outbox holds until the save that made it (Q-T6): an event for `Peers.emit`, or a
-/// request's thread that came to rest for `Peers.on_answer` (gpa-owned copies). A save that fails
-/// or loses a condition drops it all: nothing a rolled-back write raised leaves the kernel.
-const Out = union(enum) {
-    event: Outgoing,
-    answered: struct { thread: []u8, entry: []u8 },
-};
-
 /// The peers the runtime calls out to (all optional; replay has none but the witness).
 pub const Peers = struct {
     ctx: *anyopaque,
@@ -155,11 +148,6 @@ pub const Peers = struct {
     /// An event for the host to carry out, handed over once the step that emitted it is committed.
     /// Nothing comes back here. Absent (replay): nothing goes out.
     emit: ?*const fn (ctx: *anyopaque, out: Outgoing) void = null,
-    /// A request's thread came to rest for good — finished or errored — after its COMMIT returned
-    /// (it waited on something first): its answer is on its last update (answerOf). Handed over, as
-    /// an emit, once the write that brought it to rest is committed (Q-T6); never for a write rolled
-    /// back. The host that still holds the client's connection answers it now.
-    on_answer: ?*const fn (ctx: *anyopaque, thread: []const u8, entry: []const u8) void = null,
     say: ?*const fn (ctx: *anyopaque, line: []const u8) void = null,
     /// 0.9.1: a monotonic clock (ns), read around a step only for the duration on its log line —
     /// never into an update, a record, an event, the in-step clock or anything a replay reads.
@@ -261,16 +249,13 @@ pub const Runtime = struct {
     /// A field for the next program step's input: `event` (a fact a thread awaited by name) or
     /// `resolved` (the thread a thread awaited came to rest). Set by the waker, taken by stepBody.
     step_extra: ?cbor.Entry = null,
-    /// Events for the host to carry out and requests' threads at rest (Out), handed over after the
-    /// next commit.
-    outbox: std.array_list.Managed(Out),
+    /// Events for the host to carry out (gpa-owned copies), handed over after the next commit
+    /// (Q-T6). A save that fails or loses a condition drops them all: nothing a rolled-back write
+    /// raised leaves the kernel.
+    outbox: std.array_list.Managed(Outgoing),
     /// What the request entry being processed answered (COMMIT reads it once the step ran): a kernel
     /// operation's answer, or the request's thread (gpa-owned; replaced by the next).
     answered: ?Answered = null,
-    /// The entry the COMMIT under way saved (write 1) and is processing (write 2): its request's
-    /// answer is the COMMIT's own. A request entry processed by any other write (a leftover from a
-    /// failed write 2, at `start` or a later kick) answers its client through the outbox.
-    committing: ?[]const u8 = null,
 
     const Answered = struct { entry: []u8, thread: ?[]u8 = null, answer: ?Answer = null };
 
@@ -300,7 +285,7 @@ pub const Runtime = struct {
             .peers = peers,
             .life = std.heap.ArenaAllocator.init(gpa),
             .stepping = std.StringHashMap(void).init(gpa),
-            .outbox = std.array_list.Managed(Out).init(gpa),
+            .outbox = std.array_list.Managed(Outgoing).init(gpa),
         };
         rt.has_wallet = peers.wallet != null;
         return rt;
@@ -417,54 +402,44 @@ pub const Runtime = struct {
         const broadcast = isBroadcast(m);
         const tx: []const u8 = if (broadcast) (try rt.store.bytes(a, Value.cidOf(m.get("tx")).?)) orelse return else "";
         const name = if (broadcast) "broadcast" else Value.str(m.get("event")) orelse return;
-        try rt.outbox.append(.{ .event = .{
+        try rt.outbox.append(.{
             .message = try rt.gpa.dupe(u8, bytes),
             .body = try rt.gpa.dupe(u8, tx),
             .transport = try rt.gpa.dupe(u8, "event"),
             .address = try rt.gpa.dupe(u8, name),
             .place = if (place) |p| .{ .s = p.s, .i = p.i, .thread = try rt.gpa.dupe(u8, p.thread) } else null,
-        } });
+        });
     }
 
-    /// Queue the `answered` notice of a request's thread that came to rest (Q-T6: handed over with
-    /// the emits, after the save).
-    fn handOverAnswered(rt: *Runtime, thread: []const u8, entry: []const u8) !void {
-        const t = try rt.gpa.dupe(u8, thread);
-        errdefer rt.gpa.free(t);
-        try rt.outbox.append(.{ .answered = .{ .thread = t, .entry = try rt.gpa.dupe(u8, entry) } });
+    /// Design 2d: a thread finishing is a fact — the fact the index stated for the thread's last
+    /// update `uc` (log.zig threadFact: finished or errored) handed to the host as every fact is,
+    /// after the save that holds it. Not delivered to the instance's own `on` or `await(<name>)`.
+    fn handOverThreadFact(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, uc: []const u8) !void {
+        const u = try rt.getOrNotFound(a, uc);
+        const f = (try logm.threadFact(a, origin, uc, u)) orelse return;
+        try rt.handOverEvent(a, try cbor.cidOfValue(a, f.record), f.record, f.place);
     }
 
-    fn freeOut(rt: *Runtime, o: Out) void {
-        switch (o) {
-            .event => |e| {
-                rt.gpa.free(e.message);
-                rt.gpa.free(e.body);
-                rt.gpa.free(e.transport);
-                rt.gpa.free(e.address);
-                if (e.place) |p| rt.gpa.free(p.thread);
-            },
-            .answered => |x| {
-                rt.gpa.free(x.thread);
-                rt.gpa.free(x.entry);
-            },
-        }
+    fn freeOut(rt: *Runtime, e: Outgoing) void {
+        rt.gpa.free(e.message);
+        rt.gpa.free(e.body);
+        rt.gpa.free(e.transport);
+        rt.gpa.free(e.address);
+        if (e.place) |p| rt.gpa.free(p.thread);
     }
 
     /// What is in the outbox goes to the host, in the order it was raised: after a commit, so
-    /// nothing leaves before the step that emitted it or brought a request to rest is durable.
+    /// nothing leaves before the step that emitted it is durable.
     fn flushOutbox(rt: *Runtime) void {
         const items = rt.outbox.toOwnedSlice() catch return;
         defer rt.gpa.free(items);
         for (items) |o| {
-            if (!rt.stopped) switch (o) {
-                .event => |e| if (rt.peers.emit) |f| f(rt.peers.ctx, e),
-                .answered => |x| if (rt.peers.on_answer) |f| f(rt.peers.ctx, x.thread, x.entry),
-            };
+            if (!rt.stopped) if (rt.peers.emit) |f| f(rt.peers.ctx, o);
             rt.freeOut(o);
         }
     }
 
-    /// WP-K2: what is in the outbox is dropped, nothing emitted or answered (a save failed or lost a
+    /// WP-K2: what is in the outbox is dropped, nothing emitted (a save failed or lost a
     /// condition: the steps that raised it are not durable).
     fn discardOutbox(rt: *Runtime) void {
         const items = rt.outbox.toOwnedSlice() catch return;
@@ -955,8 +930,9 @@ pub const Runtime = struct {
     pub const CommitOut = union(enum) {
         committed: struct {
             entry: []const u8,
-            /// The handler's answer, when its step came to rest (or a kernel operation's); null: its
-            /// thread waits (on_answer tells the host when it rests), or an event (no answer).
+            /// The handler's answer, when its thread came to rest in this call (or a kernel
+            /// operation's); null: its thread waits (its fact `kernel/thread/<thread>` tells the host
+            /// when it rests, design 2d), or an event (no answer).
             answer: ?Answer = null,
             thread: ?[]const u8 = null,
             /// The thread's state after its step: finished | errored | waiting; "kernel" for a kernel
@@ -1131,9 +1107,7 @@ pub const Runtime = struct {
         // processed as scheduler work — its handler's runnable steps — and saved on its own. A
         // failure here leaves the entry in the log, unprocessed: the next writer processes it.
         rt.clearAnswered();
-        rt.committing = entry;
         rt.kick();
-        rt.committing = null;
         if (rt.failed) |err| return .{ .failed = .{ .err = err, .entry = entry } };
         const done = rt.answered orelse return .{ .committed = .{ .entry = entry, .state = "none" } };
         defer rt.clearAnswered();
@@ -1454,17 +1428,6 @@ pub const Runtime = struct {
         try rt.run(a, t);
     }
 
-    /// Whether a thread is a request's (processRequest's origin: args name the request's package,
-    /// launched by the request record its entry names).
-    fn isRequestThread(rt: *Runtime, a: std.mem.Allocator, o: Value) bool {
-        const args = o.get("args") orelse return false;
-        if (args != .map or Value.cidOf(args.get("request")) == null or args.get("method") == null) return false;
-        const by = Value.cidOf(o.get("launchedBy")) orelse return false;
-        const ic = Value.cidOf(o.get("input")) orelse return false;
-        const e = rt.store.getOpt(a, ic) orelse return false;
-        return std.mem.eql(u8, Value.cidOf(e.get("request")) orelse return false, by);
-    }
-
     pub const RequestAnswer = struct { state: []const u8, answer: ?Answer = null };
 
     /// A request thread's state and, at rest for good, its answer: the last update's stdout (the
@@ -1606,6 +1569,10 @@ pub const Runtime = struct {
             const tree = Value.cidOf(body.get("tree")) orelse Value.cidOf(body.get("root")) orelse return try std.fmt.allocPrint(a, "want {{name, tree}}", .{});
             if (!heads.isHeadName(name)) return try std.fmt.allocPrint(a, "bad head name {s}", .{try json.quoted(a, name)});
             if (std.mem.eql(u8, name, grants.HEAD)) return try std.fmt.allocPrint(a, "the head {s} is the kernel's own (the grants; the `grant` operation changes them)", .{grants.HEAD});
+            // R38 where root installs an app at runtime, as the image build does: no app takes a
+            // reserved name (`kernel`'s facts are the kernel's own, design 2d).
+            if (std.mem.endsWith(u8, name, "/app")) for (bm.reserved_names) |r| if (std.mem.eql(u8, name[0 .. name.len - 4], r))
+                return try std.fmt.allocPrint(a, "the head {s}: {s} is the kernel's (no app takes a reserved name)", .{ name, r });
             if (!(try store.has(tree))) return try std.fmt.allocPrint(a, "tree {s} is not in the store", .{fmtCid(a, tree)});
             return null;
         }
@@ -1976,7 +1943,7 @@ pub const Runtime = struct {
                 try em.put("kind", cbor.string(if (exhausted) "cant-do" else "blew-up"));
                 try em.put("message", cbor.string(msg));
                 try m.put("error", em.value());
-                _ = rt.store.chainAppend(a, origin, m.value()) catch {};
+                after_update = rt.store.chainAppend(a, origin, m.value()) catch "";
                 after_rested = true;
                 break :blk;
             };
@@ -1986,18 +1953,11 @@ pub const Runtime = struct {
             after_rested = r.rested;
             after_awaits = r.awaits;
         }
-        // A request's thread at rest after its COMMIT returned (it waited first): the host hears once
-        // this write is saved (Q-T6: the outbox; a write rolled back answers no one).
-        if (after_rested and !rt.stopped and !rt.replaying and rt.peers.on_answer != null) {
-            const o = rt.store.getOpt(a, origin);
-            if (o != null and rt.isRequestThread(a, o.?)) {
-                const answering = if (rt.answered) |x| x.thread != null and std.mem.eql(u8, x.thread.?, origin) and
-                    rt.committing != null and std.mem.eql(u8, rt.committing.?, x.entry) else false;
-                if (!answering) try rt.handOverAnswered(origin, Value.cidOf(o.?.get("input")).?);
-            }
-        }
         // What the step emitted goes out.
         if (after_emitted.len > 0 and !rt.stopped) try rt.deliver(a, ctx, origin, after_update, after_emitted);
+        // Design 2d: the thread finished or errored — its fact (stated by the index with the update)
+        // goes out after the step's own, once this write is saved.
+        if (after_rested and after_update.len > 0 and !rt.stopped) try rt.handOverThreadFact(a, origin, after_update);
         // What it launched runs (the launcher does not wait for it).
         for (after_launched) |c| try rt.run(a, c);
         if (after_rested) try rt.rested(a, origin);
@@ -3053,13 +3013,12 @@ pub fn failedValue(a: std.mem.Allocator, entry: ?[]const u8) !Value {
     return m.value();
 }
 
-/// What the host is told when a request's thread comes to rest after its COMMIT returned (the
-/// `answered` notice): {entry, thread, state, answer?}.
-pub fn answeredValue(rt: *Runtime, a: std.mem.Allocator, thread: []const u8, entry: []const u8) !Value {
+/// Design 2d: the response of a thread (the host's `answer` op, on a view): {state, answer?} —
+/// `answer` the handler's {status, type?, headers?, body} once it finished, a 500 with its error
+/// once it errored (answerOf); none while it waits.
+pub fn answerValue(rt: *Runtime, a: std.mem.Allocator, thread: []const u8) !Value {
     const r = try rt.answerOf(a, thread);
     var m = cbor.MapBuilder.init(a);
-    try m.put("entry", cbor.cidv(entry));
-    try m.put("thread", cbor.cidv(thread));
     try m.put("state", cbor.string(r.state));
     if (r.answer) |ans| try m.put("answer", try ans.value(a));
     return m.value();

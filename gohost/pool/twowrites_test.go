@@ -10,6 +10,7 @@ import (
 
 	"github.com/ipfs/go-cid"
 
+	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
@@ -79,7 +80,7 @@ func TestTwoWritesRerunRunsHandlerOnce(t *testing.T) {
 // A failure after write 1 (write 2, the entry's processing) is not "not appended": the entry is
 // recorded; the COMMIT answers *NotProcessed naming it and is never committed again; nothing is
 // answered yet. The instance's next job processes it first (its COMMIT kicks), once: the request's
-// `answered` notice is raised then.
+// thread's fact (design 2d) is raised then.
 func TestTwoWritesNotProcessed(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -107,7 +108,7 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 			if lg, _ := st["log"].(cid.Cid); !lg.Equals(np.Entry) || st["cursor"] != n {
 				t.Fatalf("processed already: %v", st)
 			}
-			if len(rec.of("a", "answered")) != 0 || len(rec.of("a", "failed")) != 1 {
+			if len(rec.facts("a")) != 0 || len(rec.of("a", "failed")) != 1 {
 				t.Fatalf("%v", rec.of("a", ""))
 			}
 			// The next job: its COMMIT processes the leftover first, then its own entry.
@@ -118,8 +119,24 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 			if st := stateOf(t, p, "a"); st["cursor"] != n+2 {
 				t.Fatalf("%v", st)
 			}
-			if got := len(rec.of("a", "answered")); got != 1 {
-				t.Fatalf("%d answered notices", got)
+			// The leftover's thread and the next request's each finished: two facts, the leftover's
+			// first, its thread's input the entry the COMMIT named.
+			fs := rec.facts("a")
+			if len(fs) != 2 {
+				t.Fatalf("%d facts of threads", len(fs))
+			}
+			var th map[string]any
+			if err := p.View(context.Background(), "a", func(c *Call) error {
+				r, err := c.Op("get", fs[0].Place.Thread)
+				if err == nil {
+					th, err = dagcbor.Map(r.OK)
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if in, _ := th["input"].(cid.Cid); !in.Equals(np.Entry) {
+				t.Fatalf("the first fact's thread: %v", th)
 			}
 		})
 	})

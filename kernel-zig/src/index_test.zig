@@ -276,9 +276,11 @@ fn entry(a: std.mem.Allocator, s: anytype, n: i64) ![]u8 {
     return putV(s, a, m.value());
 }
 
+/// A step's update that emitted `emitted` and waits on (a thread that goes on stepping: one that
+/// finished would also state the kernel's own fact, design 2d — tested on its own below).
 fn emitting(a: std.mem.Allocator, at: i64, input: []const u8, emitted: []const []const u8) !Value {
     var m = cbor.MapBuilder.init(a);
-    try m.put("state", cbor.string("finished"));
+    try m.put("state", cbor.string("waiting"));
     try m.put("at", cbor.int(at));
     try m.put("input", cbor.cidv(input));
     try m.put("emitted", (try cbor.cidArray(a, emitted)).?);
@@ -639,7 +641,7 @@ test "index (R-c4, ruling 3): the signer's answers are pointers of their own —
     try ix.rebuildStart();
     try std.testing.expectEqualSlices(u8, es[2], mem.ptr().?);
     try std.testing.expectEqualSlices(u8, ans, (try mem.backend().vt.pointer(&mem, a, name)).?);
-    try std.testing.expectEqualStrings("6d666f726d6174 = 13\n", try keyDump(a, mem.backend()));
+    try std.testing.expectEqualStrings("6d666f726d6174 = 14\n", try keyDump(a, mem.backend()));
     try std.testing.expectEqual(@as(usize, 3), ix.behind());
     try std.testing.expect((try s.logTip(a)) == null);
     try std.testing.expectEqual(@as(i64, 0), try s.cursorGet());

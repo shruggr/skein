@@ -50,10 +50,25 @@ func TestFlows(t *testing.T) {
 			if logLen(t, p, "a") != before+1 {
 				t.Fatal("one entry")
 			}
-			// An emit reaches the sink, in the commit's job.
-			commit(t, p, "a", "/ping")
-			if len(rec.of("a", "emit")) != 1 {
+			// An emit reaches the sink, in the commit's job; and each finished thread's fact (design 2d):
+			// /c's and /ping's, the outcome and the update, the response read with the `answer` op.
+			pc := committed(commit(t, p, "a", "/ping"))
+			if len(rec.emits("a")) != 1 || len(rec.facts("a")) != 2 {
 				t.Fatalf("%v", rec.of("a", ""))
+			}
+			pf, k := factOf(rec.facts("a"), pc["thread"].(cid.Cid))
+			fm, _ := dagcbor.Map(pf.Message)
+			if _, isCid := fm["update"].(cid.Cid); k != 1 || fm["state"] != "finished" || fm["app"] != "kernel" || !isCid || len(fm) != 5 {
+				t.Fatalf("%d %v", k, fm)
+			}
+			if err := p.View(context.Background(), "a", func(c *Call) error {
+				r := asMap(t, ok(t)(c.Op("answer", pc["thread"])))
+				if r["state"] != "finished" || asMap(t, r["answer"])["status"] != asMap(t, pc["answer"])["status"] {
+					t.Fatalf("%v", r)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 			// A view of a set with no state.
 			if err := p.View(context.Background(), "nobody", func(*Call) error { return nil }); !errors.Is(err, ErrNoState) {
@@ -292,7 +307,7 @@ func TestSlotLostEveryTime(t *testing.T) {
 		if !errors.Is(err, ErrContended) || !errors.Is(err, ErrNotAppended) || refused.Load() != MaxReruns+1 {
 			t.Fatalf("%v; %d refused", err, refused.Load())
 		}
-		if logLen(t, p, "a") != before || len(rec.of("a", "emit")) != 0 || len(rec.of("a", "failed")) != 0 {
+		if logLen(t, p, "a") != before || len(rec.emits("a")) != 0 || len(rec.of("a", "failed")) != 0 {
 			t.Fatal("something of it was written, emitted or failed")
 		}
 		commit(t, p, "a", "/c") // the instance goes on
@@ -322,14 +337,14 @@ func TestFailedWriteWritesNothing(t *testing.T) {
 			f.set(failNth("a", 1, 1, errDisk), nil)
 			_, err := job(ready)
 			f.set(nil, nil)
-			if !errors.Is(err, ErrNotAppended) || len(rec.of("a", "emit")) != 0 || logLen(t, p, "a") != before {
-				t.Fatalf("%v: %d emits, log %d", err, len(rec.of("a", "emit")), logLen(t, p, "a")-before)
+			if !errors.Is(err, ErrNotAppended) || len(rec.emits("a")) != 0 || logLen(t, p, "a") != before {
+				t.Fatalf("%v: %d emits, log %d", err, len(rec.emits("a")), logLen(t, p, "a")-before)
 			}
 			c, err := job(ready)
 			if err != nil || committed(c) == nil {
 				t.Fatalf("%+v %v", c, err)
 			}
-			if len(rec.of("a", "emit")) != 1 || logLen(t, p, "a") != before+1 {
+			if len(rec.emits("a")) != 1 || logLen(t, p, "a") != before+1 {
 				t.Fatal("not committed once")
 			}
 			if st := stateOf(t, p, "a"); st["cursor"] != before+1 {
@@ -490,7 +505,8 @@ func TestGrantedWhileCancelling(t *testing.T) {
 }
 
 // The sink sees every notice of one instance in the kernel's order, with jobs from many goroutines;
-// an `answered` for a waiting thread comes in the job that woke it.
+// each /ping's own fact, then its thread's (design 2d: at the same step, after its own); a waiting
+// thread's fact comes in the job that woke it.
 func TestNoticesInOrder(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		p, rec := newPool(t, e, mem.New(), Config{Size: 4})
@@ -508,8 +524,8 @@ func TestNoticesInOrder(t *testing.T) {
 		}
 		wg.Wait()
 		emits := rec.of("a", "emit")
-		if len(emits) != g*n {
-			t.Fatalf("%d emits", len(emits))
+		if len(emits) != 2*g*n || len(rec.facts("a")) != g*n {
+			t.Fatalf("%d emits, %d facts of threads", len(emits), len(rec.facts("a")))
 		}
 		last := int64(-1)
 		for _, x := range emits {
@@ -529,14 +545,12 @@ func TestNoticesInOrder(t *testing.T) {
 		if w["state"] != "waiting" {
 			t.Fatalf("%v", w)
 		}
-		commit(t, p, "a", "/ping")
-		ans := rec.of("a", "answered")
-		if len(ans) != 1 {
-			t.Fatalf("%d answered", len(ans))
+		if _, k := factOf(rec.facts("a"), w["thread"].(cid.Cid)); k != 0 {
+			t.Fatal("a waiting thread's fact")
 		}
-		m, _ := dagcbor.Map(ans[0].V)
-		if !m["thread"].(cid.Cid).Equals(w["thread"].(cid.Cid)) {
-			t.Fatalf("%v", m)
+		commit(t, p, "a", "/ping")
+		if _, k := factOf(rec.facts("a"), w["thread"].(cid.Cid)); k != 1 {
+			t.Fatalf("%d facts of the woken thread", k)
 		}
 	})
 }
@@ -618,7 +632,7 @@ func TestRebuild(t *testing.T) {
 			commit(t, p, "a", "/c")
 		}
 		want := dump(t, s, "a")
-		emits := len(rec.of("a", "emit"))
+		emits := len(rec.emits("a"))
 		st := stateOf(t, p, "a")
 		if err := p.Rebuild(context.Background(), "a"); err != nil {
 			t.Fatal(err)
@@ -626,7 +640,7 @@ func TestRebuild(t *testing.T) {
 		if got := dump(t, s, "a"); got != want {
 			t.Fatalf("rebuilt:\n%s\nbuilt commit by commit:\n%s", got, want)
 		}
-		if len(rec.of("a", "emit")) != emits {
+		if len(rec.emits("a")) != emits {
 			t.Fatal("a rebuild emitted")
 		}
 		if got := stateOf(t, p, "a"); !got["log"].(cid.Cid).Equals(st["log"].(cid.Cid)) || got["cursor"] != st["cursor"] {
@@ -663,7 +677,7 @@ func TestRecover(t *testing.T) {
 		if got := dump(t, s, "a"); got != want {
 			t.Fatalf("recovered:\n%s\nbefore:\n%s", got, want)
 		}
-		if len(rec.of("a", "emit")) != 0 {
+		if len(rec.emits("a")) != 0 {
 			t.Fatal("the catch-up emitted")
 		}
 	})

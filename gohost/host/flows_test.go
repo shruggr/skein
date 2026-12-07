@@ -59,7 +59,8 @@ func TestHostAnswers(t *testing.T) {
 }
 
 // A read row's answer, as the kernel gave it (status, type, body); a READY's committed answer; a
-// waiting thread answered later by the `answered` notice; the same with no answer in time (202).
+// waiting thread answered later, once its fact `kernel/thread/<thread>` is handed over (design 2d);
+// the same with no answer in time (202).
 func TestReadAndReady(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{answerWait: 20 * time.Second})
@@ -78,7 +79,7 @@ func TestReadAndReady(t *testing.T) {
 		if m, err := dagcbor.Map(r.body); err != nil || m["path"] != "/ping" || !bytes.Equal(m["body"].([]byte), []byte("hi")) {
 			t.Fatalf("%v %v", m, err)
 		}
-		// /await rests until /ping; its client is answered by `answered`.
+		// /await rests until /ping; its client is answered once its thread's fact is handed over.
 		got := make(chan reply, 1)
 		go func() { r, _ := v.do(context.Background(), "POST", "/@app/await", nil, nil); got <- r }()
 		time.Sleep(500 * time.Millisecond)
@@ -113,7 +114,7 @@ func TestReadyTimeout(t *testing.T) {
 		if v.h.Front().Waiting() != 0 {
 			t.Fatalf("a waiter left: %d", v.h.Front().Waiting())
 		}
-		// the late `answered` finds no waiter; the host goes on
+		// the late fact finds no waiter; the host goes on
 		if r := v.post("/@app/ping", nil); r.status != 200 {
 			t.Fatal(r)
 		}

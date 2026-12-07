@@ -360,7 +360,7 @@ func TestGuardTwoWritersOneSlot(t *testing.T) {
 			commit(t, p, "a", "/ping")
 			plain := lines.count() - before
 			n, tip := logLen(t, p, "a"), tipOn(t, p, "a")
-			emits := len(rec.of("a", "emit"))
+			emits := len(rec.emits("a"))
 			cursor := func(w *Writer) int64 { return asMap(t, ok(t)(w.Op("state", nil)))["cursor"].(int64) }
 			var ea, eb, e3 cid.Cid
 			below(t, p, "a", func(_ *call, a *Writer) {
@@ -393,7 +393,7 @@ func TestGuardTwoWritersOneSlot(t *testing.T) {
 			if logLen(t, p, "a") != n+3 || stateOf(t, p, "a")["cursor"] != n+3 {
 				t.Fatalf("log %d, %v", logLen(t, p, "a"), stateOf(t, p, "a"))
 			}
-			if got := len(rec.of("a", "emit")) - emits; got != 3 {
+			if got := len(rec.emits("a")) - emits; got != 3 {
 				t.Fatalf("%d emits", got)
 			}
 			if got := lines.count() - before - plain; got != 3*plain {
@@ -416,7 +416,7 @@ func TestGuardStaleWriter(t *testing.T) {
 				for i := 0; i < 3; i++ {
 					commit(t, p, "a", "/c")
 				}
-				last, n, emits := tipOn(t, p, "a"), logLen(t, p, "a"), len(rec.of("a", "emit"))
+				last, n, emits := tipOn(t, p, "a"), logLen(t, p, "a"), len(rec.emits("a"))
 				c := commitW(t, w, x, r)
 				if c.Placed != 1 || c.Reruns != 0 {
 					t.Fatalf("placed %d reruns %d", c.Placed, c.Reruns)
@@ -424,8 +424,8 @@ func TestGuardStaleWriter(t *testing.T) {
 				if !prevOf(t, p, "a", entryOf(c)).Equals(last) || logLen(t, p, "a") != n+1 {
 					t.Fatal("not after the last foreign entry")
 				}
-				if len(rec.of("a", "emit")) != emits+1 || stateOf(t, p, "a")["cursor"] != n+1 {
-					t.Fatalf("%d emits, %v", len(rec.of("a", "emit"))-emits, stateOf(t, p, "a"))
+				if len(rec.emits("a")) != emits+1 || stateOf(t, p, "a")["cursor"] != n+1 {
+					t.Fatalf("%d emits, %v", len(rec.emits("a"))-emits, stateOf(t, p, "a"))
 				}
 			})
 		})
@@ -450,7 +450,7 @@ func TestGuardTwoProcessors(t *testing.T) {
 				t.Fatal(err)
 			}
 			n := logLen(t, p, "a")
-			emits, fails := len(rec.of("a", "emit")), len(rec.of("a", "failed"))
+			emits, fails := len(rec.emits("a")), len(rec.of("a", "failed"))
 			var saves atomic.Int32
 			start := func(c *call) {
 				r, err := c.frame(false, c.k.Start)
@@ -461,8 +461,8 @@ func TestGuardTwoProcessors(t *testing.T) {
 			below(t, p, "a", func(cb *call, _ *Writer) {
 				below(t, p, "a", func(cc *call, wc *Writer) {
 					start(cb)
-					if len(rec.of("a", "emit")) != emits+1 || stateOf(t, p, "a")["cursor"] != n {
-						t.Fatalf("the first processor: %d emits, %v", len(rec.of("a", "emit"))-emits, stateOf(t, p, "a"))
+					if len(rec.emits("a")) != emits+1 || stateOf(t, p, "a")["cursor"] != n {
+						t.Fatalf("the first processor: %d emits, %v", len(rec.emits("a"))-emits, stateOf(t, p, "a"))
 					}
 					keys := dump(t, s, "a")
 					f.set(func(set string) error {
@@ -476,7 +476,7 @@ func TestGuardTwoProcessors(t *testing.T) {
 					if saves.Load() != 1 || dump(t, s, "a") != keys {
 						t.Fatalf("the second processor: %d saves, keys changed %v", saves.Load(), dump(t, s, "a") != keys)
 					}
-					if len(rec.of("a", "emit")) != emits+1 || len(rec.of("a", "failed")) != fails {
+					if len(rec.emits("a")) != emits+1 || len(rec.of("a", "failed")) != fails {
 						t.Fatal("the second processor emitted or failed")
 					}
 					if st := asMap(t, ok(t)(wc.Op("state", nil))); st["cursor"] != n {

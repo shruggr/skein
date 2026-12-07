@@ -99,8 +99,8 @@ func sameAnswer(t testing.TB, what string, http, rec reply) {
 }
 
 // H1, H2: a record handed in answers as the same request over HTTP: a read, a READY commit, the
-// kernel's refusal, the host's 404, an instance named by host name, the `answered` wait, a submit to
-// the fixture app, and the text refusals; the two logged /ping records are the same record.
+// kernel's refusal, the host's 404, an instance named by host name, the wait for a thread's fact, a
+// submit to the fixture app, and the text refusals; the two logged /ping records are the same record.
 func TestServeRecordSame(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		{
@@ -140,7 +140,7 @@ func TestServeRecordSame(t *testing.T) {
 			if len(pings) != 2 || !bytes.Equal(dagcbor.MustEncode(pings[0]), dagcbor.MustEncode(pings[1])) {
 				t.Fatalf("the logged /ping records: %v", pings)
 			}
-			// The `answered` wait: /await rests until a /ping; once over HTTP, once handed in.
+			// The wait for the thread's fact: /await rests until a /ping; once over HTTP, once handed in.
 			await := func(send func() reply) reply {
 				got := make(chan reply, 1)
 				go func() { got <- send() }()

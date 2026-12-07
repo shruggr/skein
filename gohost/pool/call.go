@@ -41,7 +41,7 @@ func (c *call) peers() kernel.Peers {
 		switch op {
 		case "say":
 			p.log.Debug(string(v), "handle", c.handle)
-		case "emit", "answered":
+		case "emit":
 			c.notes = append(c.notes, Notice{Op: op, V: v})
 		default:
 			p.log.Warn("pool: a notice of an unknown kind", "handle", c.handle, "op", op)

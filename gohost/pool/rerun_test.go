@@ -194,9 +194,9 @@ func TestRerunPing(t *testing.T) {
 
 // What a commit raised reaches the sink only after its save (Q-T6): a request waiting (/await) is
 // woken by a /ping whose save loses a condition (`again`, kind store) or fails (ERR_NOT_APPENDED);
-// no `answered` and no `emit` of the lost attempt reaches the sink. The commit that lands raises one
-// `answered` for the waiter and one `emit`; past the reruns' bound (ErrContended) or after a failed
-// save (ERR_NOT_APPENDED, no second attempt) none at all.
+// no thread's fact and no `emit` of the lost attempt reaches the sink. The commit that lands raises
+// the waiter's thread's fact (design 2d), the /ping's own, and one app `emit`; past the reruns'
+// bound (ErrContended) or after a failed save (ERR_NOT_APPENDED, no second attempt) none at all.
 func TestRerunAnswersAfterSave(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		for _, c := range []struct {
@@ -217,7 +217,7 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 				if w["state"] != "waiting" {
 					t.Fatalf("%v", w)
 				}
-				emits := len(rec.of("a", "emit"))
+				emits, facts := len(rec.emits("a")), len(rec.facts("a"))
 				ping := check(t, p, "a", "/ping")
 				f.set(c.fail, nil)
 				var out Committed
@@ -226,25 +226,26 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 					return err
 				})
 				f.set(nil, nil)
-				ans := rec.of("a", "answered")
-				gotEmits := len(rec.of("a", "emit")) - emits
+				fs := rec.facts("a")[facts:]
+				gotEmits := len(rec.emits("a")) - emits
 				if !c.landed {
 					if !errors.Is(err, ErrNotAppended) {
 						t.Fatalf("%v", err)
 					}
-					if len(ans) != 0 || gotEmits != 0 {
-						t.Fatalf("a commit never saved raised %d answered, %d emits", len(ans), gotEmits)
+					if len(fs) != 0 || gotEmits != 0 {
+						t.Fatalf("a commit never saved raised %d facts of threads, %d emits", len(fs), gotEmits)
 					}
 					return
 				}
 				if err != nil || committed(out) == nil || out.Reruns != c.wantReruns {
 					t.Fatalf("%+v %v", out, err)
 				}
-				if len(ans) != 1 || gotEmits != 1 {
-					t.Fatalf("%d answered, %d emits: want one of each, from the commit that saved", len(ans), gotEmits)
+				wf, n := factOf(fs, w["thread"].(cid.Cid))
+				if len(fs) != 2 || n != 1 || gotEmits != 1 {
+					t.Fatalf("%d facts of threads (the waiter's %d), %d emits: want the waiter's and the ping's, one emit, from the commit that saved", len(fs), n, gotEmits)
 				}
-				m, _ := dagcbor.Map(ans[0].V)
-				if !m["thread"].(cid.Cid).Equals(w["thread"].(cid.Cid)) || m["state"] != "finished" {
+				m, _ := dagcbor.Map(wf.Message)
+				if m["state"] != "finished" || m["app"] != "kernel" {
 					t.Fatalf("%v", m)
 				}
 			})

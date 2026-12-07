@@ -10,10 +10,12 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
@@ -268,6 +270,64 @@ func TestBlock0BySource(t *testing.T) {
 		b1 := peek(1)
 		if b1["hash"] == b0["hash"] {
 			t.Fatalf("header 1: %v", b1)
+		}
+	})
+}
+
+// Design 2d through the whole host: a thread finishing is a fact another instance reads by source.
+// ta's /txstatus/say finishes; tb's /txstatus/peek reads ta's kernel/thread/<that thread> through the
+// one read with a source and records it: the outcome and the pointer to ta's update — not the body
+// (the say's answer names its fact; the record does not), and tb holds no copy of the update.
+func TestPeekThreadFact(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{})
+		v.txstatus("ta")
+		v.txstatus("tb")
+		const said = "txstatus/said/thread-fact"
+		if r := v.post("/@ta/txstatus/say", dagcbor.MustEncode(map[string]any{"name": said, "value": int64(7)})); r.status != 200 || !bytes.Contains(r.body, []byte(said)) {
+			t.Fatalf("say: %s", r)
+		}
+		var name string
+		var update cid.Cid
+		if err := v.h.Pool().View(context.Background(), "ta", func(c *pool.Call) error {
+			r, err := c.Op("events", map[string]any{"prefix": "kernel/thread/"})
+			if err != nil || r.Error != "" {
+				t.Fatalf("events: %v %s", err, r.Error)
+			}
+			rows, _ := dagcbor.Decode(r.OK)
+			last := rows.([]any)[len(rows.([]any))-1].(map[string]any)
+			name = last["name"].(string)
+			update = last["record"].(map[string]any)["update"].(cid.Cid)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if r := v.post("/@tb/txstatus/peek", dagcbor.MustEncode(map[string]any{"source": "ta", "name": name})); r.status != 200 {
+			t.Fatalf("peek: %s", r)
+		}
+		r := v.get("/@tb/txstatus/peeked/ta/" + name)
+		m, err := dagcbor.Map(r.body)
+		if r.status != 200 || err != nil {
+			t.Fatalf("peeked: %s", r)
+		}
+		rec, _ := m["record"].(map[string]any)
+		if u, _ := rec["update"].(cid.Cid); rec["state"] != "finished" || rec["app"] != "kernel" || rec["event"] != name || !u.Equals(update) || len(rec) != 5 {
+			t.Fatalf("the fact tb read: %v", rec)
+		}
+		if bytes.Contains(r.body, []byte(said)) {
+			t.Fatal("the fact carries the body")
+		}
+		if err := v.h.Pool().View(context.Background(), "tb", func(c *pool.Call) error {
+			r, err := c.Op("has", update)
+			if err != nil || r.Error != "" {
+				t.Fatalf("has: %v %s", err, r.Error)
+			}
+			if has, _ := dagcbor.Decode(r.OK); has != false {
+				t.Fatal("tb holds ta's update")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 	})
 }

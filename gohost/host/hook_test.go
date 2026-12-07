@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
@@ -106,10 +108,10 @@ func TestHookEmitOrder(t *testing.T) {
 	})
 }
 
-// H1: the stock sinks behave as before, with and without a hook: the `answered` wait (the front's
-// sink); a submit's subscription pinged (the follower's sink). With a hook: it saw the `answered`
-// notice AFTER the front had taken its waiter (Waiting() 0 inside the hook), and the subscription's
-// emit.
+// H1: the stock sinks behave as before, with and without a hook: the wait for a thread's fact (the
+// front's sink, design 2d); a submit's subscription pinged (the follower's sink). With a hook: it saw
+// the threads' facts (the waiting request's and the /ping's) AFTER the front had taken its waiter
+// (Waiting() 0 inside the hook), and the subscription's emit.
 func TestHookStockSinks(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		{
@@ -141,9 +143,14 @@ func TestHookStockSinks(t *testing.T) {
 						t.Fatal("the awaiting request was not answered")
 					}
 					if withHook {
-						ans := rec.notes("app", "answered", "")
-						if len(ans) != 1 || ans[0].waiting != 0 {
-							t.Fatalf("the hook's answered notices: %+v", ans)
+						var facts []hookNote
+						for _, n := range rec.notes("app", "emit", "") {
+							if strings.HasPrefix(n.emit.Address, front.ThreadFacts) {
+								facts = append(facts, n)
+							}
+						}
+						if len(facts) != 2 || facts[0].waiting != 0 || facts[1].waiting != 0 {
+							t.Fatalf("the hook's facts of threads: %+v", facts)
 						}
 					} else if len(rec.got) != 0 {
 						t.Fatal("a hook not set was called")

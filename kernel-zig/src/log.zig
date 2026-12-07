@@ -114,6 +114,36 @@ pub fn indexedName(m: Value) ?[]const u8 {
     return name;
 }
 
+/// The kernel's own name (design 2d): its facts are stated under it, as `/kernel/claim` is its own
+/// route. No app takes it (boot_manifest.zig reserved_names; the `head` operation, scheduler.zig).
+pub const KERNEL = "kernel";
+/// Design 2d: the facts of threads that finished: `kernel/thread/<the thread's id>`.
+pub const THREAD_FACTS = "kernel/thread/";
+
+/// Design 2d: a thread finishing is a fact. The fact a thread's update states when it finished or
+/// errored — `update` (its CID `uc`) the thread's last: its name `kernel/thread/<origin, base32>`,
+/// its record {kind: "event", event: <the name>, app: "kernel", state, update: <uc>} (the outcome
+/// and a pointer to the thread's saved result, never the response body), its place: the update's
+/// step number (`ord`), the index after the update's own `emitted` (its facts come first), the
+/// thread. Null for any other update (one still waiting, or with no step number). The index states
+/// it (index.zig recordUpdate) and the scheduler hands the same fact to the host (scheduler.zig step).
+pub const ThreadFact = struct { name: []const u8, record: Value, place: @import("store.zig").Place };
+pub fn threadFact(a: std.mem.Allocator, origin: []const u8, uc: []const u8, u: Value) !?ThreadFact {
+    const state = Value.str(u.get("state")) orelse return null;
+    if (!std.mem.eql(u8, state, "finished") and !std.mem.eql(u8, state, "errored")) return null;
+    const ord = Value.intOf(u.get("ord")) orelse return null;
+    if (ord <= 0) return null;
+    const emitted: usize = if (u.get("emitted")) |e| (if (e == .array) e.array.len else 0) else 0;
+    const name = try std.mem.concat(a, u8, &.{ THREAD_FACTS, try cidm.format(a, origin) });
+    var rec = cbor.MapBuilder.init(a);
+    try rec.put("kind", cbor.string("event"));
+    try rec.put("event", cbor.string(name));
+    try rec.put("app", cbor.string(KERNEL));
+    try rec.put("state", cbor.string(state));
+    try rec.put("update", cbor.cidv(uc));
+    return .{ .name = name, .record = rec.value(), .place = .{ .s = @intCast(ord), .i = @intCast(emitted), .thread = origin } };
+}
+
 test "event names (0.5.0): segments, the app's own first segment" {
     try std.testing.expect(isEventName("amm/pool/abc"));
     try std.testing.expect(isEventName("amm"));

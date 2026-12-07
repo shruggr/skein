@@ -106,6 +106,41 @@ func (r *recorder) of(h, op string) []Notice {
 	return out
 }
 
+// emits: h's `emit` notices of the app's own facts (every emit but the threads' facts, design 2d).
+func (r *recorder) emits(h string) []Notice {
+	var out []Notice
+	for _, n := range r.of(h, "emit") {
+		if e, err := DecodeEmit(n.V); err != nil || !strings.HasPrefix(e.Address, "kernel/thread/") {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// facts: h's `emit` notices of threads' facts `kernel/thread/<thread>` (design 2d), decoded, in order.
+func (r *recorder) facts(h string) []Emit {
+	var out []Emit
+	for _, n := range r.of(h, "emit") {
+		if e, err := DecodeEmit(n.V); err == nil && strings.HasPrefix(e.Address, "kernel/thread/") {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// factOf: the one fact of `thread` among fs (its name and its place's thread agree), and how many.
+func factOf(fs []Emit, thread cid.Cid) (Emit, int) {
+	var got Emit
+	n := 0
+	for _, e := range fs {
+		if e.Address == "kernel/thread/"+thread.String() && e.Place != nil && e.Place.Thread.Equals(thread) {
+			got = e
+			n++
+		}
+	}
+	return got, n
+}
+
 // newPool: a Pool closed at the end of the test; its sink a recorder.
 func newPool(t testing.TB, e *kernel.Engine, s store.Engine, c Config) (*Pool, *recorder) {
 	t.Helper()

@@ -1,0 +1,300 @@
+package front
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ipfs/go-cid"
+	mh "github.com/multiformats/go-multihash"
+
+	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/kernel"
+	"github.com/shruggr/skein/gohost/kernelwasm"
+	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/store/mem"
+)
+
+// Design 2d, the front's wait over a real pool: an instance "a" of the kernel's test program
+// (kernel-zig/test/call/next.wasm), its sink the front's.
+
+var waitRows = []any{
+	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "path": "/await", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.awaitname"},
+	map[string]any{"kind": "request", "path": "/boom", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
+}
+
+// failing: a store whose writers' pointer-moving commits fail while `fail` is above 0 and the
+// `skip` before them have passed (each failure counts `fail` down).
+type failing struct {
+	store.Engine
+	mu         sync.Mutex
+	skip, fail int
+}
+
+func (e *failing) Writer(set string) (store.Store, error) {
+	w, err := e.Engine.Writer(set)
+	if err != nil {
+		return nil, err
+	}
+	return &failingStore{Store: w, e: e}, nil
+}
+
+type failingStore struct {
+	store.Store
+	e      *failing
+	moving bool
+}
+
+func (s *failingStore) Begin() error { s.moving = false; return s.Store.Begin() }
+
+func (s *failingStore) SetPointer(name string, c, expected []byte) error {
+	s.moving = true
+	return s.Store.SetPointer(name, c, expected)
+}
+
+func (s *failingStore) Commit() error {
+	if s.moving {
+		s.moving = false
+		s.e.mu.Lock()
+		fail := false
+		if s.e.skip > 0 {
+			s.e.skip--
+		} else if s.e.fail > 0 {
+			s.e.fail--
+			fail = true
+		}
+		s.e.mu.Unlock()
+		if fail {
+			s.Store.Rollback()
+			return errors.New("disk on fire")
+		}
+	}
+	return s.Store.Commit()
+}
+
+func (s *failingStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
+
+func (s *failingStore) Chain(p store.ChainPart) error {
+	return s.Store.(store.Conditional).Chain(p)
+}
+
+// waitFront: a Front over a pool of b's engine with instance "a"; its sink the front's Notices.
+func waitFront(t *testing.T, b enginetest.Backend) *Front {
+	f, _ := waitFrontOn(t, b)
+	return f
+}
+
+// waitFrontOn: the same, with its store (one that fails on demand).
+func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing) {
+	t.Helper()
+	e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &failing{Engine: mem.New()}
+	var f *Front
+	p, err := pool.New(pool.Config{Engine: e, Store: s, Size: 2, Notices: func(h string, ns []pool.Notice) { f.Notices(h, ns) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	f = New(Options{Pool: p, Store: s, AnswerWait: 20 * time.Second, Log: quietLog()})
+	wasm, err := os.ReadFile(filepath.Join("..", "..", "kernel-zig", "test", "call", "next.wasm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _ := mh.Sum(wasm, mh.SHA2_256, -1)
+	code := cid.NewCidV1(cid.Raw, h)
+	identity, _ := hex.DecodeString("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+	err = p.Job(context.Background(), "a", func(w *pool.Writer) error {
+		put := func(v any) cid.Cid {
+			r, err := w.Op("put", v)
+			if err != nil || r.Error != "" {
+				t.Fatalf("put: %v %s", err, r.Error)
+			}
+			c, _ := dagcbor.Decode(r.OK)
+			return c.(cid.Cid)
+		}
+		if r, err := w.Op("putblock", map[string]any{"cid": code, "bytes": wasm}); err != nil || r.Error != "" {
+			t.Fatalf("putblock: %v %s", err, r.Error)
+		}
+		prog := put(map[string]any{"kind": "program", "name": "next", "app": "next", "code": map[string]any{"wasm": code}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
+		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
+		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": "a", "routes": waitRows, "heads": map[string]any{"next/app": app}})
+		if r, err := w.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}); err != nil || r.Error != "" {
+			t.Fatalf("append: %v %s", err, r.Error)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Recover(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutRecords(store.KV{Key: store.InstanceKey("a"), Value: dagcbor.MustEncode(map[string]any{"test": true})}); err != nil {
+		t.Fatal(err)
+	}
+	return f, s
+}
+
+// commitOnly: CHECK and COMMIT of a request to path, as the front makes them, without the front's
+// wait: the committed map.
+func commitOnly(t *testing.T, f *Front, path string) map[string]any {
+	t.Helper()
+	a := arrival(Record{Method: "POST", Path: path}.value(), 0, time.Now())
+	var checked kernel.Reply
+	if err := f.o.Pool.View(context.Background(), "a", func(c *pool.Call) (err error) {
+		checked, err = c.Check(a)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var c pool.Committed
+	if err := f.o.Pool.Job(context.Background(), "a", func(w *pool.Writer) (err error) {
+		c, err = w.Commit(a, checked)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cm, ok := committedOf(c.Reply)
+	if !ok {
+		t.Fatalf("not committed: %s", c.Reply.Error)
+	}
+	return cm
+}
+
+// serve: a request to path through the whole front flow (CHECK, COMMIT, the wait).
+func serve(f *Front, path string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	ctx := context.Background()
+	f.answer(ctx, ctx, w, "a", 0, Record{Method: "POST", Path: path}.value())
+	return w
+}
+
+// Design 2d (P6): a request that must wait registers, then reads its thread's fact (latest by name),
+// then waits. A waiter registered AFTER the fact was saved (its notice gone by with no waiter) still
+// answers, at once, from the fact: the thread's response by the kernel's `answer` op. One that waits
+// is woken by the fact's notice. A failed thread's client gets its error through the fact (500).
+func TestWaitThreadFact(t *testing.T) {
+	for _, b := range enginetest.Backends() {
+		t.Run(b.Name, func(t *testing.T) {
+			f := waitFront(t, b)
+			ctx := context.Background()
+			// Committed waiting; then woken and finished by a /ping (its fact saved, handed over with
+			// no waiter); only then the waiter.
+			cm := commitOnly(t, f, "/await")
+			thread, _ := cm["thread"].(cid.Cid)
+			entry, _ := cm["entry"].(cid.Cid)
+			if cm["state"] != "waiting" || !thread.Defined() {
+				t.Fatalf("%v", cm)
+			}
+			if w := serve(f, "/ping"); w.Code != 200 {
+				t.Fatalf("/ping: %d %s", w.Code, w.Body)
+			}
+			if f.Waiting() != 0 {
+				t.Fatal("a waiter before any wait")
+			}
+			w := httptest.NewRecorder()
+			start := time.Now()
+			f.await(ctx, ctx, w, "a", entry, thread)
+			if w.Code != 200 || time.Since(start) > 5*time.Second || f.Waiting() != 0 {
+				t.Fatalf("the late waiter: %d %s after %v", w.Code, w.Body, time.Since(start))
+			}
+			if m, err := dagcbor.Map(w.Body.Bytes()); err != nil || m["woke"] == nil {
+				t.Fatalf("%v %v", m, err)
+			}
+			// A waiter registered first: woken by the fact's notice when a /ping finishes its thread.
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() { done <- serve(f, "/await") }()
+			deadline := time.Now().Add(10 * time.Second)
+			for f.Waiting() == 0 && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if f.Waiting() != 1 {
+				t.Fatal("the request is not waiting")
+			}
+			if w := serve(f, "/ping"); w.Code != 200 {
+				t.Fatalf("/ping: %d %s", w.Code, w.Body)
+			}
+			select {
+			case w := <-done:
+				if m, err := dagcbor.Map(w.Body.Bytes()); w.Code != 200 || err != nil || m["woke"] == nil {
+					t.Fatalf("%d %v %v", w.Code, m, err)
+				}
+			case <-time.After(15 * time.Second):
+				t.Fatal("the waiting request was not answered")
+			}
+			// A failed thread (the handler exits 1): its fact says errored; the client's error is the
+			// fact's thread's response (500, the error's text), read as any waiter reads it.
+			bm := commitOnly(t, f, "/boom")
+			bt, _ := bm["thread"].(cid.Cid)
+			be, _ := bm["entry"].(cid.Cid)
+			w = httptest.NewRecorder()
+			f.await(ctx, ctx, w, "a", be, bt)
+			if w.Code != 500 {
+				t.Fatalf("the failed thread's client: %d %s", w.Code, w.Body)
+			}
+			var fact map[string]any
+			if err := f.o.Pool.View(ctx, "a", func(c *pool.Call) error {
+				r, err := c.Op("events", map[string]any{"name": threadFact(bt), "latest": true})
+				if err != nil || r.Error != "" {
+					return errors.Join(err, errors.New(r.Error))
+				}
+				rows, _ := dagcbor.Decode(r.OK)
+				fact = rows.([]any)[0].(map[string]any)["record"].(map[string]any)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := fact["update"].(cid.Cid); fact["state"] != "errored" || fact["app"] != "kernel" || !ok || len(fact) != 5 {
+				t.Fatalf("the failed thread's fact: %v", fact)
+			}
+		})
+	}
+}
+
+// The not-processed case (design 2c) is unchanged by 2d: a COMMIT whose entry was saved (write 1)
+// and whose processing failed (write 2) answers 202 naming the entry; the next request's COMMIT
+// processes it first, and its thread's fact is stated then (no client waits on it).
+func TestWaitNotProcessed(t *testing.T) {
+	for _, b := range enginetest.Backends() {
+		t.Run(b.Name, func(t *testing.T) {
+			f, s := waitFrontOn(t, b)
+			s.mu.Lock()
+			s.skip, s.fail = 1, 1 // write 1 passes; write 2 fails
+			s.mu.Unlock()
+			w := serve(f, "/ping")
+			var acc struct{ Status, Entry, Thread string }
+			if err := json.Unmarshal(w.Body.Bytes(), &acc); err != nil || w.Code != 202 || acc.Status != "accepted" || acc.Entry == "" || acc.Thread != "" {
+				t.Fatalf("%d %s", w.Code, w.Body)
+			}
+			if w := serve(f, "/ping"); w.Code != 200 {
+				t.Fatalf("the next request: %d %s", w.Code, w.Body)
+			}
+			if err := f.o.Pool.View(context.Background(), "a", func(c *pool.Call) error {
+				r, err := c.Op("events", map[string]any{"prefix": ThreadFacts})
+				if err != nil || r.Error != "" {
+					t.Fatalf("events: %v %s", err, r.Error)
+				}
+				rows, _ := dagcbor.Decode(r.OK)
+				if n := len(rows.([]any)); n != 2 {
+					t.Fatalf("%d facts of threads: want the leftover's and the next request's", n)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
