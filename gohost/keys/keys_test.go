@@ -382,15 +382,15 @@ func TestReadKeyFile(t *testing.T) {
 	}
 }
 
-// Stage 4: with no name the host's node key is the master's child [2, "skein instance"] `libp2p`, self
-// (one for the host, not per instance). A host service's key (ProviderKey) is the master's child [2,
-// "skein provider"] <the service's name>, self.
+// Follow-up A: with no name the host's node key is the master's host service key `libp2p` (ProviderKey:
+// [2, "skein provider"] `libp2p`, self), one for the host. A host service's key (ProviderKey) is the
+// master's child [2, "skein provider"] <the service's name>, self.
 func TestNodeAndProviderKeys(t *testing.T) {
 	master, _ := ec.NewPrivateKey()
 	k := mkKeys(t, master, "", 0)
-	want, _ := wallet.NewKeyDeriver(master).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein instance"}, "libp2p", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
+	want, _ := wallet.NewKeyDeriver(master).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein provider"}, "libp2p", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
 	if !bytes.Equal(k.NodeKey().Serialize(), want.Serialize()) {
-		t.Fatal("the node key is not the master's child `libp2p`")
+		t.Fatal("the node key is not the master's provider key `libp2p`")
 	}
 	if again := mkKeys(t, master, "", 0); !bytes.Equal(again.NodeKey().Serialize(), want.Serialize()) {
 		t.Fatal("the node key differs for the same master key")
@@ -405,8 +405,8 @@ func TestNodeAndProviderKeys(t *testing.T) {
 	}
 }
 
-// Under a shared name the host's node key is the name's key's child [2, "skein instance"] `libp2p`, self
-// (signer.ts peerKey's one-key mode); the one wallet — go-sdk's over the name's key, as Wallet gives
+// Under a shared name the host's node key is the name's key's host service key `libp2p` ([2, "skein
+// provider"] `libp2p`, self); the one wallet — go-sdk's over the name's key, as Wallet gives
 // it and as the kernel's `wallet` request reaches it — answers getPublicKey([2, "skein instance"],
 // "libp2p:<handle>", self) with it, whatever the handle; every other getPublicKey is go-sdk's (the
 // identity is the name's key; another key ID, protocol or counterparty derives as usual).
@@ -415,7 +415,7 @@ func TestSharedNamePeerKey(t *testing.T) {
 	k := mkKeys(t, mk, "exchange", 0)
 	one, _ := wallet.NewKeyDeriver(mk).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein instance"}, "exchange", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
 	ctx := context.Background()
-	want, _ := wallet.NewKeyDeriver(one).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein instance"}, "libp2p", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
+	want, _ := wallet.NewKeyDeriver(one).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein provider"}, "libp2p", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
 	peerArgs := func(h string, cp wallet.Counterparty) wallet.GetPublicKeyArgs {
 		return wallet.GetPublicKeyArgs{EncryptionArgs: wallet.EncryptionArgs{
 			ProtocolID: wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "skein instance"},
@@ -423,7 +423,7 @@ func TestSharedNamePeerKey(t *testing.T) {
 	}
 	self := wallet.Counterparty{Type: wallet.CounterpartyTypeSelf}
 	if !bytes.Equal(k.NodeKey().Serialize(), want.Serialize()) {
-		t.Fatal("the node key is not the name's key's child `libp2p`")
+		t.Fatal("the node key is not the name's key's provider key `libp2p`")
 	}
 	for _, h := range []string{"ov", "tm"} {
 		w, _ := k.Wallet(h)
@@ -467,8 +467,30 @@ func TestSharedNamePeerKey(t *testing.T) {
 	if !bytes.Equal(r.PublicKey.Compressed(), d.Compressed()) {
 		t.Fatal("another key ID: not go-sdk's derivation")
 	}
-	// with no name: the master's child, not the name's
+	// with no name: the master's, not the name's
 	if bytes.Equal(mkKeys(t, mk, "", 0).NodeKey().Serialize(), want.Serialize()) {
 		t.Fatal("no name: the name's node key")
+	}
+}
+
+// Follow-up A: the node key is no instance's identity key, with and without a name, for any handle —
+// `libp2p` (the handle whose identity the earlier rule gave the node), the name itself and others; and
+// a Keys of the same master key and name gives the same node key (the same peer ID after a restart).
+func TestNodeKeyIsNoIdentity(t *testing.T) {
+	mk, _ := ec.NewPrivateKey()
+	for _, name := range []string{"", "exchange", "libp2p"} {
+		k := mkKeys(t, mk, name, 0)
+		node := k.NodeKey().PubKey().Compressed()
+		for _, h := range []string{"libp2p", "exchange", "ov", "a", "libp2p:ov"} {
+			if bytes.Equal(identity(t, k, h), node) {
+				t.Fatalf("name %q: the node key is %q's identity key", name, h)
+			}
+			if bytes.Equal(identity(t, mkKeys(t, mk, "", 0), h), node) {
+				t.Fatalf("name %q: the node key is %q's identity key on a host with no name", name, h)
+			}
+		}
+		if !bytes.Equal(mkKeys(t, mk, name, 0).NodeKey().Serialize(), k.NodeKey().Serialize()) {
+			t.Fatalf("name %q: another node key from the same keys", name)
+		}
 	}
 }

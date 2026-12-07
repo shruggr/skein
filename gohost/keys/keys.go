@@ -15,9 +15,10 @@
 // A host service's own key ([2, "skein provider"], key ID the service's name, counterparty self — the
 // released host's providers' and the onboard certifier's derivation) is ProviderKey.
 //
-// The host's libp2p node key (gohost/p2p: one node per host) is NodeKey: the host's key's child [2,
-// "skein instance"], key ID `libp2p`, counterparty self — the host's key being the name's key when a
-// name is set, else the master key (plan-host-cleanups.md stage 4).
+// The host's libp2p node key (gohost/p2p: one node per host) is NodeKey: a host service's key, the
+// ProviderKey derivation ([2, "skein provider"], key ID `libp2p`, counterparty self) applied to the
+// host's key — the name's key when a name is set, else the master key (plan-host-cleanups.md stage 4 and
+// follow-up A). Under another protocol than the instances' keys, it is no instance's identity key.
 //
 // Not here: BRC-103/104
 // handshakes and sessions, reading settings, the dag-cbor wrap of the kernel's `wallet` request
@@ -138,11 +139,8 @@ func Master(master *ec.PrivateKey, name string, cacheSize int) (*Keys, error) {
 	return &Keys{master: master, cache: newCache(cacheSize), node: node}, nil
 }
 
-// nodeKey: the node key under the host's key hk: its child [2, "skein instance"], key ID `libp2p`, self
-// (the released signer.ts peerKey's one-key `libp2p`).
-func nodeKey(hk *ec.PrivateKey) (*ec.PrivateKey, error) {
-	return wallet.NewKeyDeriver(hk).DerivePrivateKey(instanceProtocol, "libp2p", self)
-}
+// nodeKey: the node key under the host's key hk: the host service `libp2p`'s key (ProviderKey).
+func nodeKey(hk *ec.PrivateKey) (*ec.PrivateKey, error) { return ProviderKey(hk, "libp2p") }
 
 // Name: the derivation name every instance's key uses; "": each instance's own handle.
 func (k *Keys) Name() string { return k.name }
@@ -165,8 +163,8 @@ func (k *Keys) entry(handle string) (*entry, error) {
 	return k.cache.put(handle, e), nil
 }
 
-// NodeKey: the key of the host's one libp2p node: the host's key's child [2, "skein instance"], key ID
-// `libp2p`, self — the host's key being the name's key when a name is set, else the master key.
+// NodeKey: the key of the host's one libp2p node (its peer ID): ProviderKey(the host's key, "libp2p") —
+// the host's key being the name's key when a name is set, else the master key.
 func (k *Keys) NodeKey() *ec.PrivateKey { return k.node }
 
 // Wallet is the instance's wallet (go-sdk's): its identity key is the instance's key.
