@@ -564,7 +564,7 @@ still open them.
 | `addressbook.zig` | the address book (#70, #77): the head `peers`, lookup by key, the genesis's seed, the kernel's `peers` operation (`write`) |
 | `authfetch.zig` | BRC-104's SimplifiedFetchTransport framing (the payloads a request and a response sign), which the door checks; the in-step client it was (#126) is gone (#157) |
 | `beef.zig`, `door.zig`, `door_test.zig` | the door (#121): BEEF's pattern table, decoder and encoder, the BUMP's nodes and root; the row filters (`beef`) over a package, against `chain/state`'s headers; `restore` |
-| `signer.zig` | the kernel's own BRC-100 frames (#70, #126): `createSignature` (an emitted message), `createHmac` and `verifySignature` (the door's BRC-104 checks), the answer |
+| `signer.zig` | the kernel's own BRC-100 frames (#70, #126): `getPublicKey` for a sender's derived key (the door's BRC-104 check: the wallet derives the key, the door verifies the signature itself) and for the identity key, `createSignature` (the auth module's handshake and reply), the answers |
 
 ## What is not the same, or not here
 

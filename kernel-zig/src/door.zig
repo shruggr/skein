@@ -15,7 +15,8 @@ const Value = cbor.Value;
 /// A refusal at the check: the status the host answers with, a code, why. Nothing is written.
 pub const Reject = struct { status: i64, code: ?[]const u8 = null, reason: []const u8 };
 
-/// The signer, as the check asks it (not recorded: the entry's `door` is what the log keeps).
+/// The signer, as the check asks it — for a key only, never a verdict (not recorded: the entry's
+/// `door` is what the log keeps).
 pub const Signer = struct {
     ctx: *anyopaque,
     call: *const fn (ctx: *anyopaque, a: std.mem.Allocator, frame: []const u8) anyerror![]u8,
@@ -37,7 +38,7 @@ fn refused(status: i64, code: []const u8, reason: []const u8) Verified {
 /// A request record's signature checked (log.zig isRequest; the record has one): `brc104` — a wallet
 /// over HTTP, the host's one handshake — or `signed` — a host service, or the host's root key,
 /// handing a request in. `identity` is this instance's key; `w` the instance's signer (brc104 needs
-/// it: the server nonce and the signature are this instance's to check).
+/// it for one thing: the sender's key as derived for this instance; the signature is checked here).
 pub fn verify(a: std.mem.Allocator, w: ?Signer, identity: []const u8, rec: Value) !Verified {
     const sig = rec.get("signature").?;
     const payload = rec.get("payload").?;
@@ -52,10 +53,15 @@ pub fn verify(a: std.mem.Allocator, w: ?Signer, identity: []const u8, rec: Value
 /// names a live session of this instance for this `identityKey` and its `nonce` was not used on that
 /// session before. It gathered the request's x-bsv-auth-* headers into the signature:
 /// {identityKey: bytes(33), nonce, yourNonce, requestId (base64 of 32 bytes), signature: bytes,
-/// version}. Checked here through the signer, nothing stored: the signature verifies for
-/// `identityKey` under [2, "auth message signature"], key "<nonce> <yourNonce>", over BRC-104's
-/// request serialization of the payload. Any non-empty `yourNonce` text is taken (WP-K7): the session
-/// is the host's, who sent it and what was signed is the kernel's.
+/// version}. Checked HERE, nothing stored: the wallet is asked only for `identityKey`'s child key
+/// under [2, "auth message signature"], key "<nonce> <yourNonce>", counterparty `identityKey`,
+/// forSelf false (getPublicKey: the derivation needs this instance's private key) — never whether
+/// the signature is good. The kernel verifies the signature with that key over BRC-104's request
+/// serialization of the payload (secp.verify: ECDSA over sha256, as the `signed` scheme's). The DER
+/// is read strictly, the `signed` scheme's rule: excess zero padding or bytes after the sequence are
+/// refused, though a BER reader (go-sdk's) would take them; high S is taken. Any non-empty
+/// `yourNonce` text is taken (WP-K7): the session is the host's, who sent it and what was signed is
+/// the kernel's.
 fn brc104(a: std.mem.Allocator, w: ?Signer, sig: Value, payload: Value) !Verified {
     const MALFORMED = "ERR_AUTH_MALFORMED";
     const peer = Value.bytesOf(sig.get("identityKey")) orelse return refused(400, MALFORMED, "brc104: identityKey: want 33 bytes");
@@ -73,14 +79,17 @@ fn brc104(a: std.mem.Allocator, w: ?Signer, sig: Value, payload: Value) !Verifie
     const body = Value.bytesOf(payload.get("body")) orelse "";
     const bytes = try authfetch.requestPayload(a, rid, Value.str(payload.get("method")).?, Value.str(payload.get("path")).?, Value.str(payload.get("query")).?, try authfetch.headerList(a, payload.get("headers")), body);
     const sk = try std.fmt.allocPrint(a, "{s} {s}", .{ nonce, your });
-    const res = sg.call(sg.ctx, a, try signer.verifySignatureFrame(a, authfetch.AUTH_PROTOCOL, sk, .{ .other = peer }, bytes, der)) catch return refused(401, "ERR_AUTH_FAILED", "brc104: the request's signature does not verify");
-    if (res.len == 0 or res[0] != 0) return refused(401, "ERR_AUTH_FAILED", "brc104: the request's signature does not verify");
+    const FAILED = "ERR_AUTH_FAILED";
+    const ans = sg.call(sg.ctx, a, try signer.publicKeyFrame(a, authfetch.AUTH_PROTOCOL, sk, .{ .other = peer }, false)) catch return refused(401, FAILED, "brc104: the wallet derived no key for the sender");
+    const key = signer.publicKeyOf(ans) orelse return refused(401, FAILED, "brc104: the wallet derived no key for the sender");
+    const point = std.crypto.ecc.Secp256k1.fromSec1(key) catch return refused(401, FAILED, "brc104: the wallet derived no key for the sender");
+    if (!secp.verify(point, bytes, der)) return refused(401, FAILED, "brc104: the request's signature does not verify");
     return .{ .ok = .{ .principal = peer, .scheme = BRC104 } };
 }
 
 /// WP-K12: a signed request's replay key — the CID of what its signature covers, not of the record.
 /// The record holds parts no signature covers (a `content-type`'s parameters, the brc104 `version`
-/// text, the signature's own bytes, which a high-S or BER re-encoding changes and still verifies), so
+/// text, the signature's own bytes, which a high-S re-encoding changes and still verifies), so
 /// keying on the record's CID admits a copy of one signed request once per variant. Keyed on what is
 /// signed, a request signed once is admitted once:
 ///   brc104  dag-cbor {scheme: "brc104", identityKey: bytes(33), keyID: "<nonce> <yourNonce>",

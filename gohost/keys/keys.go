@@ -1,7 +1,7 @@
 // Package keys is the host's key work (step1-plan.md WP-H4, wp/H4-plan.md). The kernel holds no
-// keys: when its check verifies a signed request, or an app's step needs something signed with the
-// instance's key, it hands the host a request in the BRC-100 wallet wire format and gets the answer
-// frame back. Here that wallet is go-sdk's, over the instance's key; go-sdk does all of the key
+// keys: when its check needs a BRC-104 sender's key as derived for the instance (it verifies the
+// signature itself), or an app's step needs something signed with the instance's key, it hands the
+// host a request in the BRC-100 wallet wire format and gets the answer frame back. Here that wallet is go-sdk's, over the instance's key; go-sdk does all of the key
 // work (frame parsing, argument rules, the operation, the answer frame). This package only picks
 // the instance's key, keeps the built wallets in a bounded cache, and turns a go-sdk error into
 // go-sdk's own error frame.

@@ -267,10 +267,12 @@ fn reply(a: std.mem.Allocator, w: Wallet, v: Value) !Out {
 
 const testing = std.testing;
 
-/// A test wallet: getPublicKey answers KEY, createSignature answers SIG; every frame kept.
+/// A test wallet: getPublicKey answers KEY for the identity and `derived` for a derived key,
+/// createSignature answers SIG; every frame kept. verifySignature is no call anyone here makes.
 const TestWallet = struct {
     frames: std.array_list.Managed([]const u8),
     fail_sig: bool = false,
+    derived: ?[33]u8 = null,
     const KEY = [_]u8{2} ++ [_]u8{0x11} ** 32;
     const SIG = [_]u8{ 0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02 };
 
@@ -280,12 +282,12 @@ const TestWallet = struct {
     fn callFn(ctx: *anyopaque, a: std.mem.Allocator, frame: []const u8) anyerror![]u8 {
         const t: *TestWallet = @ptrCast(@alignCast(ctx));
         try t.frames.append(try a.dupe(u8, frame));
+        if (frame[0] == 8 and frame.len > 2 and frame[2] == 0) return a.dupe(u8, &([_]u8{0} ++ (t.derived orelse return error.NoKey)));
         if (frame[0] == 8) return a.dupe(u8, &([_]u8{0} ++ KEY));
         if (frame[0] == 15) {
             if (t.fail_sig) return a.dupe(u8, &([_]u8{ 1, 7 } ++ "no key!".* ++ [_]u8{0}));
             return a.dupe(u8, &([_]u8{0} ++ SIG));
         }
-        if (frame[0] == 16) return a.dupe(u8, &.{0}); // door.verify's frame (the round trip)
         return error.Unexpected;
     }
 };
@@ -409,13 +411,25 @@ test "auth (WP-Z1): request — the record's brc104 signature from the headers, 
     try testing.expectEqualSlices(u8, &.{ 0x30, 6, 2, 1, 1, 2, 1, 2 }, Value.bytesOf(sig.get("signature")).?);
     try testing.expectEqual(@as(usize, 7), sig.map.len);
     try testing.expectEqual(@as(usize, 0), tw.frames.items.len); // no key work
-    // The kernel's door takes the record as it is: the principal is the client.
+    // The kernel's door takes the record as it is: the principal is the client. The signature is a
+    // real one over the kernel's own payload, by a key the wallet answers as the client's child key
+    // (item 98: the door asks the wallet for that key and checks the signature itself).
+    var rid: [32]u8 = undefined;
+    @memset(&rid, 7);
+    const pl = try authfetch.requestPayload(a, &rid, "POST", "/x", "", &.{.{ .name = "content-type", .value = "application/cbor" }}, "b");
+    const E = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256;
+    const kp = try E.KeyPair.fromSecretKey(try E.SecretKey.fromBytes([_]u8{0x33} ** 32));
+    tw.derived = kp.public_key.toCompressedSec1();
+    var der_buf: [E.Signature.der_encoded_length_max]u8 = undefined;
+    const der = (try kp.sign(pl, null)).toDer(&der_buf);
+    var sm = cbor.MapBuilder.init(a);
+    for (sig.map) |e| try sm.put(e.key, if (std.mem.eql(u8, e.key, "signature")) Value{ .bytes = der } else e.value);
     var hm = cbor.MapBuilder.init(a);
     try hm.put("content-type", cbor.string("application/cbor"));
     const rec = try map(a, .{
         .{ "kind", cbor.string("request") },
         .{ "payload", try map(a, .{ .{ "method", cbor.string("POST") }, .{ "path", cbor.string("/x") }, .{ "query", cbor.string("") }, .{ "headers", hm.value() }, .{ "body", Value{ .bytes = "b" } } }) },
-        .{ "signature", sig },
+        .{ "signature", sm.value() },
     });
     switch (try door.verify(a, tw.wallet(), &TestWallet.KEY, rec)) {
         .ok => |x| {
@@ -427,14 +441,16 @@ test "auth (WP-Z1): request — the record's brc104 signature from the headers, 
             return error.Refused;
         },
     }
-    // The verifySignature frame the door sent is over the kernel's own payload, key ID "<nonce> <yourNonce>".
-    const vs = tw.frames.items[tw.frames.items.len - 1];
-    try testing.expectEqual(@as(u8, 16), vs[0]);
-    var rid: [32]u8 = undefined;
-    @memset(&rid, 7);
-    const pl = try authfetch.requestPayload(a, &rid, "POST", "/x", "", &.{.{ .name = "content-type", .value = "application/cbor" }}, "b");
-    try testing.expect(std.mem.indexOf(u8, vs, pl) != null);
-    try testing.expect(std.mem.indexOf(u8, vs, try std.fmt.allocPrint(a, "client-nonce {s}", .{your})) != null);
+    // The one frame the door sent: getPublicKey for the client's child key, key ID "<nonce>
+    // <yourNonce>", forSelf false — no verdict asked.
+    try testing.expectEqual(@as(usize, 1), tw.frames.items.len);
+    try testing.expectEqualSlices(u8, try signer.publicKeyFrame(a, "auth message signature", "client-nonce " ++ your, .{ .other = &CLIENT }, false), tw.frames.items[0]);
+    // The same record with the signature over other bytes: refused, whatever the wallet answers.
+    const other = (try kp.sign("other bytes", null)).toDer(&der_buf);
+    var sm2 = cbor.MapBuilder.init(a);
+    for (sig.map) |e| try sm2.put(e.key, if (std.mem.eql(u8, e.key, "signature")) Value{ .bytes = other } else e.value);
+    const bad = try map(a, .{ .{ "kind", cbor.string("request") }, .{ "payload", rec.get("payload").? }, .{ "signature", sm2.value() } });
+    try testing.expect((try door.verify(a, tw.wallet(), &TestWallet.KEY, bad)) == .refused);
 }
 
 test "auth (WP-Z1): request refusals — 400 ERR_AUTH_MALFORMED, nothing gathered" {

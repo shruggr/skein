@@ -15,6 +15,7 @@ const logm = @import("log.zig");
 const tree = @import("tree.zig");
 const Store = @import("store.zig").Store;
 const authfetch = @import("authfetch.zig");
+const signer = @import("signer.zig");
 const session = @import("session.zig");
 const dispatch = @import("dispatch.zig");
 const Value = cbor.Value;
@@ -329,6 +330,41 @@ const Key = struct {
         @memcpy(buf[0..d.len], d);
         return buf[0..d.len];
     }
+
+    /// BRC-42 with a counterparty `other` (a key): HMAC(invoice "2-<protocol>-<keyID>", the shared
+    /// point — `other` times this key's secret — compressed), as a scalar. Either side gets the same:
+    /// the shared point is the same.
+    fn tweakWith(k: Key, other: []const u8, protocol: []const u8, key_id: []const u8) ![32]u8 {
+        var inv: [256]u8 = undefined;
+        const invoice = try std.fmt.bufPrint(&inv, "2-{s}-{s}", .{ protocol, key_id });
+        const shared = (try (try Secp.fromSec1(other)).mul(k.secret, .big)).toCompressedSec1();
+        var h: [32]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&h, invoice, &shared);
+        var wide: [48]u8 = [_]u8{0} ** 48;
+        @memcpy(wide[16..], &h);
+        return Secp.scalar.reduce48(wide, .big);
+    }
+
+    /// A signature by this key's BRC-42 child for counterparty `other` (createSignature, counterparty
+    /// other — a BRC-104 client signing to an instance): the child's secret is the key's plus tweakWith.
+    fn signFor(k: Key, buf: []u8, other: []const u8, protocol: []const u8, key_id: []const u8, data: []const u8) ![]u8 {
+        const child = try Secp.scalar.add(k.secret, try k.tweakWith(other, protocol, key_id), .big);
+        const E = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256;
+        const kp = try E.KeyPair.fromSecretKey(try E.SecretKey.fromBytes(child));
+        const sig = try kp.sign(data, null);
+        var der: [E.Signature.der_encoded_length_max]u8 = undefined;
+        const d = sig.toDer(&der);
+        @memcpy(buf[0..d.len], d);
+        return buf[0..d.len];
+    }
+
+    /// `other`'s BRC-42 child public key as this key derives it (getPublicKey, counterparty other,
+    /// forSelf false — what the instance's wallet answers the brc104 scheme): `other` plus G times
+    /// tweakWith. The public half of `other`'s signFor toward this key.
+    fn childOf(k: Key, other: []const u8, protocol: []const u8, key_id: []const u8) ![33]u8 {
+        const t = try k.tweakWith(other, protocol, key_id);
+        return (try Secp.fromSec1(other)).add(try Secp.basePoint.mul(t, .big)).toCompressedSec1();
+    }
 };
 
 /// The test's keys, made at run time (a point multiplication is too much for comptime).
@@ -341,30 +377,57 @@ fn kk() *const Keys {
 
 // ---------------------------------------------------------------- the test signer (brc104)
 
-/// The instance's wallet as the brc104 scheme asks it: verifySignature (16) passes for the signature
-/// "GOOD" over a payload naming the right key id (WP-K7: the kernel asks nothing of the server nonce).
-/// Every call is counted (a replay asks none).
+/// The instance's wallet as the brc104 scheme asks it (item 98): getPublicKey (8) for the sender's
+/// child key — the frame read field by field, and answered with the real BRC-42 derivation by the
+/// instance's key (Key.childOf); a key ID not naming the client's nonce is refused (WP-K7: the kernel
+/// asks nothing of the server nonce). verifySignature (16) is a call the kernel must never make: it
+/// is refused, or, with `yes_to_verify`, answered "valid" whatever it asks. Every call is counted and
+/// its code kept (a replay asks none).
 const Wallet = struct {
     calls: usize = 0,
-    /// KF1: when set, a signature verifies only over a payload holding this path (as the client signed it).
-    want_path: ?[]const u8 = null,
-    /// WP-K10: when set, a signature verifies only over exactly this payload (the bytes the client signed).
-    want_payload: ?[]const u8 = null,
-    last_key_id: [128]u8 = undefined,
-    last_key_len: usize = 0,
+    codes: [256]u8 = undefined,
+    n_codes: usize = 0,
+    /// A wallet that would answer "valid" to any verifySignature: the kernel must not rely on it.
+    yes_to_verify: bool = false,
+    /// The last getPublicKey frame.
+    last: [512]u8 = undefined,
+    last_len: usize = 0,
+
+    fn sent(w: *const Wallet) []const u8 {
+        return w.codes[0..w.n_codes];
+    }
 
     fn call(ctx: *anyopaque, a: std.mem.Allocator, frame: []const u8) anyerror![]u8 {
         const w: *Wallet = @ptrCast(@alignCast(ctx));
         w.calls += 1;
         if (frame.len == 0) return error.Bad;
-        if (frame[0] == 16) {
-            if (std.mem.indexOf(u8, frame, "GOOD") == null) return error.SignatureNotValid;
-            if (std.mem.indexOf(u8, frame, "client-nonce ") == null) return error.WrongKeyId;
-            if (w.want_path) |p| if (std.mem.indexOf(u8, frame, p) == null) return error.SignatureNotValid;
-            if (w.want_payload) |p| if (std.mem.indexOf(u8, frame, p) == null) return error.SignatureNotValid;
-            return a.dupe(u8, &.{0});
+        if (w.n_codes < w.codes.len) {
+            w.codes[w.n_codes] = frame[0];
+            w.n_codes += 1;
         }
-        return error.Unexpected;
+        if (frame[0] == 16 and w.yes_to_verify) return a.dupe(u8, &.{0});
+        if (frame[0] != 8) return error.Unexpected;
+        if (frame.len <= w.last.len) {
+            @memcpy(w.last[0..frame.len], frame);
+            w.last_len = frame.len;
+        }
+        // 8, an empty originator, identityKey false, level 2, protocol, key ID (one-byte lengths
+        // here), the 33-byte counterparty, privileged false, no reason, forSelf, seekPermission.
+        if (frame.len < 6 or frame[1] != 0 or frame[2] != 0 or frame[3] != 2) return error.BadFrame;
+        var at: usize = 4;
+        const pl = frame[at];
+        const protocol = frame[at + 1 .. at + 1 + pl];
+        at += 1 + pl;
+        const kl = frame[at];
+        const key_id = frame[at + 1 .. at + 1 + kl];
+        at += 1 + kl;
+        if (frame.len != at + 33 + 4) return error.BadFrame;
+        const other = frame[at .. at + 33];
+        if (!std.mem.eql(u8, frame[at + 33 ..], &.{ 0, 0xff, 0, 0 })) return error.BadFrame; // forSelf false
+        if (!std.mem.eql(u8, protocol, authfetch.AUTH_PROTOCOL)) return error.WrongProtocol;
+        if (!std.mem.startsWith(u8, key_id, "client-nonce ")) return error.WrongKeyId;
+        const k = try kk().instance.childOf(other, protocol, key_id);
+        return a.dupe(u8, &([_]u8{0} ++ k));
     }
 };
 
@@ -751,8 +814,10 @@ fn signedOver(a: std.mem.Allocator, k: Key, p: Value, nonce: []const u8) !Value 
     return m.value();
 }
 
-/// A brc104 request from `k` as the host gathers it: x-bsv-auth-* into the signature.
-fn brc104By(a: std.mem.Allocator, k: Key, path: []const u8, your: []const u8, sig: []const u8) !Value {
+/// A brc104 request from `k` as the host gathers it: x-bsv-auth-* into the signature. `good`: signed
+/// by `k` as a stock client signs it (brc104Signed); else signed by `k` over other bytes (it does
+/// not verify).
+fn brc104By(a: std.mem.Allocator, k: Key, path: []const u8, your: []const u8, good: bool) !Value {
     var s = cbor.MapBuilder.init(a);
     try s.put("scheme", cbor.string("brc104"));
     try s.put("version", cbor.string("0.1"));
@@ -760,12 +825,35 @@ fn brc104By(a: std.mem.Allocator, k: Key, path: []const u8, your: []const u8, si
     try s.put("nonce", cbor.string("client-nonce"));
     try s.put("yourNonce", cbor.string(your));
     try s.put("requestId", cbor.string("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="));
-    try s.put("signature", .{ .bytes = sig });
+    try s.put("signature", .{ .bytes = "" });
     var m = cbor.MapBuilder.init(a);
     try m.put("kind", cbor.string("request"));
     try m.put("payload", try payload(a, path, ""));
     try m.put("signature", s.value());
-    return m.value();
+    return if (good) brc104Signed(a, m.value(), k) else brc104SignedOver(a, m.value(), k, "other bytes");
+}
+
+/// What a brc104 record's signature covers: BRC-104's request payload of the record's payload.
+fn brc104Bytes(a: std.mem.Allocator, rec: Value) ![]u8 {
+    const p = rec.get("payload").?;
+    var rid: [32]u8 = undefined;
+    try std.base64.standard.Decoder.decode(&rid, Value.str(rec.get("signature").?.get("requestId")).?);
+    return authfetch.requestPayload(a, &rid, Value.str(p.get("method")).?, Value.str(p.get("path")).?, Value.str(p.get("query")).?, try authfetch.headerList(a, p.get("headers")), Value.bytesOf(p.get("body")) orelse "");
+}
+
+/// The record with its brc104 signature made by `k` over what it carries now, as a stock client
+/// signs: `k`'s BRC-42 child toward the instance, [2, "auth message signature"], key ID "<nonce>
+/// <yourNonce>" (the record's identityKey stays as it is: signing by another key forges it).
+fn brc104Signed(a: std.mem.Allocator, rec: Value, k: Key) !Value {
+    return brc104SignedOver(a, rec, k, try brc104Bytes(a, rec));
+}
+
+fn brc104SignedOver(a: std.mem.Allocator, rec: Value, k: Key, data: []const u8) !Value {
+    const sig = rec.get("signature").?;
+    const key_id = try std.fmt.allocPrint(a, "{s} {s}", .{ Value.str(sig.get("nonce")).?, Value.str(sig.get("yourNonce")).? });
+    var buf: [80]u8 = undefined;
+    const der = try k.signFor(&buf, &kk().instance.public, authfetch.AUTH_PROTOCOL, key_id, data);
+    return withSig(a, rec, "signature", .{ .bytes = try a.dupe(u8, der) });
 }
 
 fn bodyOf(a: std.mem.Allocator, ans: ?scheduler.Answer) !Value {
@@ -842,26 +930,89 @@ test "skein next: a signed request (signed scheme) is admitted, its sender the p
     try testing.expectEqualSlices(u8, c.entry, try w.tip());
 }
 
-test "skein next (WP-K7): a brc104 request — the signature checked through the signer; any yourNonce text taken (the session is the host's)" {
+test "skein next (WP-K7, item 98): a brc104 request — the signer derives the sender's key, the kernel checks the signature; any yourNonce text taken (the session is the host's)" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    const c = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", "GOOD"));
+    const c = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
     try testing.expectEqualStrings("finished", c.state);
     const e = (try w.store().get(a, c.entry)).?;
     try testing.expectEqualStrings("brc104", Value.str(e.get("door").?.get("scheme")).?);
     try testing.expectEqualSlices(u8, &kk().admin.public, Value.bytesOf(e.get("door").?.get("principal")).?);
-    try testing.expectEqual(@as(usize, 1), w.wallet.calls); // verifySignature only
+    try testing.expectEqual(@as(usize, 1), w.wallet.calls); // getPublicKey only
+    try testing.expectEqualSlices(u8, &.{8}, w.wallet.sent());
     // A yourNonce no host ever made: ADMITTED when the signature verifies (the host's gate decides
     // whether a session is live; the kernel decides who sent it and what was signed).
-    const made_up = try w.arrive(try brc104By(a, kk().admin, "/admin", "made-up-nonce", "GOOD"));
+    const made_up = try w.arrive(try brc104By(a, kk().admin, "/admin", "made-up-nonce", true));
     try testing.expectEqualStrings("finished", made_up.state);
     const tip = try w.tip();
     // A signature that does not verify: 401 (a fresh nonce pair: a bad copy of an admitted request is
     // its replay first, WP-K12).
-    const r2 = try w.check(try brc104By(a, kk().admin, "/admin", "server-nonce-3", "BAD!"));
+    const r2 = try w.check(try brc104By(a, kk().admin, "/admin", "server-nonce-3", false));
     try testing.expect(r2 == .refused and r2.refused.status == 401);
     try testing.expectEqualSlices(u8, tip, try w.tip());
+}
+
+fn expectAuthFailed(r: scheduler.Runtime.CheckOut) !void {
+    try testing.expect(r == .refused);
+    try testing.expectEqual(@as(i128, 401), r.refused.status);
+    try testing.expectEqualStrings("ERR_AUTH_FAILED", r.refused.code.?);
+}
+
+test "item 98: the kernel checks a brc104 signature itself — a wallet that would answer \"valid\" is never asked; a bad signature is 401" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    w.wallet.yes_to_verify = true;
+    const tip = try w.tip();
+    // The sender's own child key, over other bytes.
+    try expectAuthFailed(try w.check(try brc104By(a, kk().admin, "/admin", "nonce-a", false)));
+    // The right bytes, signed by another key's child: the record names admin, the stranger signed.
+    try expectAuthFailed(try w.check(try brc104Signed(a, try brc104By(a, kk().admin, "/admin", "nonce-b", true), kk().stranger)));
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    // The wallet was asked for the sender's key, and nothing else.
+    try testing.expectEqualSlices(u8, &.{ 8, 8 }, w.wallet.sent());
+    // Signed as the client signs: admitted.
+    const c = try w.arrive(try brc104By(a, kk().admin, "/admin", "nonce-c", true));
+    try testing.expectEqualStrings("finished", c.state);
+    try testing.expectEqualSlices(u8, &.{ 8, 8, 8 }, w.wallet.sent());
+}
+
+test "item 98: the one frame the kernel sends for a brc104 request is getPublicKey for the sender's child key (forSelf false); verifySignature is never sent" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
+    const want = try signer.publicKeyFrame(a, "auth message signature", "client-nonce server-nonce", .{ .other = &kk().admin.public }, false);
+    try testing.expectEqualSlices(u8, want, w.wallet.last[0..w.wallet.last_len]);
+    // 8, an empty originator, identityKey false, level 2, the protocol (22 bytes) …
+    try testing.expectEqualSlices(u8, &.{ 8, 0, 0, 2, 22 }, want[0..5]);
+    // … the client's key, privileged false, no reason, forSelf false, seekPermission false.
+    try testing.expectEqualSlices(u8, &(kk().admin.public ++ [_]u8{ 0, 0xff, 0, 0 }), want[want.len - 37 ..]);
+    // Refused, admitted at a base, signed by another: getPublicKey every time, nothing else.
+    try expectAuthFailed(try w.check(try brc104By(a, kk().admin, "/admin", "server-nonce-x", false)));
+    _ = try w.arriveAt(try brc104By(a, kk().admin, "/@t/admin", "server-nonce-y", true), 3);
+    _ = try w.arrive(try brc104By(a, kk().stranger, "/user", "server-nonce-z", true));
+    try testing.expectEqualSlices(u8, &.{ 8, 8, 8, 8 }, w.wallet.sent());
+}
+
+test "item 98: a brc104 signature is read as strict DER, the `signed` scheme's rule — excess zero padding or a trailing byte is 401, though a BER reader takes them" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const good = try brc104By(a, kk().admin, "/admin", "server-nonce", true);
+    const der = Value.bytesOf(good.get("signature").?.get("signature")).?;
+    // 30 L 02 rl r 02 sl s → 30 L+1 02 rl+1 00 r 02 sl s: r with one zero byte too many.
+    const rl = der[3];
+    const padded = try std.mem.concat(a, u8, &.{ &.{ 0x30, der[1] + 1, 0x02, rl + 1, 0x00 }, der[4..] });
+    const trailing = try std.mem.concat(a, u8, &.{ der, &.{0} });
+    const tip = try w.tip();
+    try expectAuthFailed(try w.check(try withSig(a, good, "signature", .{ .bytes = padded })));
+    try expectAuthFailed(try w.check(try withSig(a, good, "signature", .{ .bytes = trailing })));
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    // The signature as the client made it: admitted.
+    const c = try w.arrive(good);
+    try testing.expectEqualStrings("finished", c.state);
 }
 
 test "skein next: a content-proven arrival — no signature, a row naming anyone and a check; the check's principal handed on" {
@@ -886,8 +1037,8 @@ test "skein next (K2-3): the host names where the route starts — brc104 over /
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    w.wallet.want_path = "/@t/admin";
-    const c = try w.arriveAt(try brc104By(a, kk().admin, "/@t/admin", "server-nonce", "GOOD"), 3);
+    const signed_at = try brc104By(a, kk().admin, "/@t/admin", "server-nonce", true);
+    const c = try w.arriveAt(signed_at, 3);
     try testing.expectEqualStrings("finished", c.state);
     // The handler sees the route.
     try testing.expectEqualStrings("/admin", Value.str((try bodyOf(a, c.answer)).get("path")).?);
@@ -897,19 +1048,18 @@ test "skein next (K2-3): the host names where the route starts — brc104 over /
     // The record keeps the path as signed.
     try testing.expectEqualStrings("/@t/admin", Value.str((try w.store().get(a, Value.cidOf(e.get("request")).?)).?.get("payload").?.get("path")).?);
     // The signature is over the signed path: a request whose payload path differs does not verify.
-    const bad = try w.check(try brc104By(a, kk().admin, "/admin", "server-nonce", "GOOD"));
+    const bad = try w.check(try withSig(a, try brc104By(a, kk().admin, "/admin", "server-nonce", true), "signature", signed_at.get("signature").?.get("signature").?));
     try testing.expect(bad == .refused and bad.refused.status == 401);
-    w.wallet.want_path = null;
     // Base 0 over /@t/admin: the route is the whole path — no row (the kernel strips nothing).
     const whole = try w.check(try plain(a, "/@t/admin", ""));
     try testing.expect(whole == .refused and whole.refused.status == 404);
     // A bad base is the host's defect: inside a segment, or past the end.
     const tip = try w.tip();
-    try testing.expect((try w.checkAt(try brc104By(a, kk().admin, "/@t/admin", "server-nonce", "GOOD"), 2)) == .invalid);
-    try testing.expect((try w.checkAt(try brc104By(a, kk().admin, "/@t/admin", "server-nonce", "GOOD"), 10)) == .invalid);
+    try testing.expect((try w.checkAt(try brc104By(a, kk().admin, "/@t/admin", "server-nonce", true), 2)) == .invalid);
+    try testing.expect((try w.checkAt(try brc104By(a, kk().admin, "/@t/admin", "server-nonce", true), 10)) == .invalid);
     try testing.expectEqualSlices(u8, tip, try w.tip());
     // Base 0, the bare route: matches; door.base omitted.
-    const b0 = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", "GOOD"));
+    const b0 = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
     try testing.expect((try w.store().get(a, b0.entry)).?.get("door").?.get("base") == null);
     // The whole path as the base (`/@t` and nothing after): the route "/".
     try testing.expect((try w.checkAt(try plain(a, "/@t", "x"), 3)) == .refused); // no row "/" here: 404, not invalid
@@ -1091,7 +1241,7 @@ test "skein next: a replay of the log, and a rebuild of the index in place (R-c4
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", "GOOD"));
+    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
     _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", "r1"));
     _ = try w.arrive(try plain(a, "/stored", "raw"));
     _ = try w.arrive(try signedBy(a, kk().stranger, "/stored", "raw2", "r3"));
@@ -1105,7 +1255,7 @@ test "R-c4: a rebuild cut off after its clear is finished by the next writer's f
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", "GOOD"));
+    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
     _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", "e1"));
     _ = try w.arrive(try plain(a, "/stored", "raw"));
     _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "e2"));
@@ -2872,14 +3022,15 @@ test "skein next (WP-K10): a brc104 request with unsigned headers verifies over 
     var hs: [k10_kept.len]authfetch.Header = undefined;
     for (k10_kept, 0..) |x, i| hs[i] = .{ .name = x[0], .value = x[1] };
     const signed_bytes = try authfetch.requestPayload(a, &rid, "POST", "/admin", "", &hs, "");
-    const base = try brc104By(a, kk().admin, "/admin", "server-nonce", "GOOD");
-    // The test signer verifies only over another payload: refused (the payload is what is checked).
-    w.wallet.want_payload = try authfetch.requestPayload(a, &rid, "POST", "/admin", "", &.{.{ .name = "x-bsv-topic", .value = "U" }}, "");
-    const no = try w.check(try withHeaders(a, base, &k10_extras));
+    const bare = try withHeaders(a, try brc104By(a, kk().admin, "/admin", "server-nonce", true), &k10_extras);
+    // Signed over another payload: refused (the payload is what is checked).
+    const no = try w.check(try brc104SignedOver(a, bare, kk().admin, try authfetch.requestPayload(a, &rid, "POST", "/admin", "", &.{.{ .name = "x-bsv-topic", .value = "U" }}, "")));
     try testing.expect(no == .refused and no.refused.status == 401);
-    // Over the signed headers: admitted, its principal the client; logged with the kept headers only.
-    w.wallet.want_payload = signed_bytes;
-    const c = try w.arrive(try withHeaders(a, base, &k10_extras));
+    // Signed as a client signs it — over the signed headers alone: admitted, its principal the
+    // client; logged with the kept headers only.
+    const base = try brc104Signed(a, bare, kk().admin);
+    try testing.expectEqualSlices(u8, signed_bytes, try brc104Bytes(a, base));
+    const c = try w.arrive(base);
     try testing.expectEqualStrings("finished", c.state);
     const e = (try w.store().get(a, c.entry)).?;
     try testing.expectEqualSlices(u8, &kk().admin.public, Value.bytesOf(e.get("door").?.get("principal")).?);
@@ -2936,7 +3087,7 @@ test "skein next (WP-K12): one brc104 request is admitted once — a content-typ
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    const base = try withHeaders(a, try brc104By(a, kk().admin, "/admin", "server-nonce", "GOOD"), &.{.{ "content-type", "application/cbor" }});
+    const base = try brc104Signed(a, try withHeaders(a, try brc104By(a, kk().admin, "/admin", "server-nonce", true), &.{.{ "content-type", "application/cbor" }}), kk().admin);
     const first = try w.arrive(base);
     try testing.expectEqualStrings("finished", first.state);
     // The entry's door names the replay key: the CID of what the signature covers.
@@ -2944,16 +3095,19 @@ test "skein next (WP-K12): one brc104 request is admitted once — a content-typ
     try testing.expectEqualSlices(u8, (try doorm.replayKey(a, base)).?, Value.cidOf(e.get("door").?.get("unique")).?);
     const copies = [_]Value{
         try withHeaders(a, base, &.{.{ "content-type", "application/cbor; charset=x" }}), // the signature covers the media type only
-        try withSig(a, base, "signature", .{ .bytes = "GOOD, re-encoded" }), // the test signer verifies it, as go-sdk does a high-S or BER copy
+        try withSig(a, base, "signature", .{ .bytes = try otherS(a, Value.bytesOf(base.get("signature").?.get("signature")).?) }), // the other-S copy: it verifies (below)
         try withSig(a, base, "version", cbor.string("0.1x")), // no signature covers `version`
     };
+    // The other-S copy verifies (the kernel's secp takes either S) …
+    try testing.expect((try doorm.verify(a, .{ .ctx = &w.wallet, .call = Wallet.call }, &kk().instance.public, copies[1])) == .ok);
+    // … and every copy is the same signed request: refused.
     for (copies) |c| {
         try testing.expect(!std.mem.eql(u8, try cbor.cidOfValue(a, c), try cbor.cidOfValue(a, base))); // another record
         const r = try w.check(c);
         try testing.expect(r == .refused and std.mem.eql(u8, r.refused.code.?, "ERR_REPLAYED"));
     }
     // Another nonce pair is another signed request: admitted.
-    const other = try w.arrive(try withHeaders(a, try brc104By(a, kk().admin, "/admin", "server-nonce-2", "GOOD"), &.{.{ "content-type", "application/cbor" }}));
+    const other = try w.arrive(try brc104Signed(a, try withHeaders(a, try brc104By(a, kk().admin, "/admin", "server-nonce-2", true), &.{.{ "content-type", "application/cbor" }}), kk().admin));
     try testing.expectEqualStrings("finished", other.state);
 }
 

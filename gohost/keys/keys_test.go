@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	hash "github.com/bsv-blockchain/go-sdk/primitives/hash"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/bsv-blockchain/go-sdk/wallet/serializer"
 	"github.com/bsv-blockchain/go-sdk/wallet/substrates"
@@ -165,11 +166,11 @@ func TestSevenCallsThroughTheWire(t *testing.T) {
 
 // The kernel's own request frames (kernel-zig/src/signer.zig), made by testdata/kernelframes.zig (the
 // command is at its top) with the instance "ov" under master 11…11 and a client whose one key is 22…22:
-// the door's BRC-104 checks (kernel-zig/src/door.zig brc104) answered by the instance's wallet.
+// the client's request signature, and the door's one question for a BRC-104 request (kernel-zig/src/door.zig
+// brc104): the client's key as derived for the instance, which the kernel then checks the signature with.
 const (
-	kernelCreateSignature     = "0f00021661757468206d657373616765207369676e6174757265056e31206e32031b8e29200689205b534f6199b73b2dc35d45d9623f8b8b188ff17ab37196e63000ff01137468652072657175657374207061796c6f616400"
-	kernelVerifySignatureGood = "1000021661757468206d657373616765207369676e6174757265056e31206e3202466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f2700ffff473045022100a120193200f1cda8ca180d7968692ceb53c05eafd8aeaa3c7de637ec50fc7fd902207403089ae6d6ec22dcd95198d527611bcb98c5afab0f9087604010ff27bc7abb01137468652072657175657374207061796c6f616400"
-	kernelVerifySignatureBad  = "1000021661757468206d657373616765207369676e6174757265056e31206e3202466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f2700ffff473045022100a120193200f1cda8ca180d7968692ceb53c05eafd8aeaa3c7de637ec50fc7fd902207403089ae6d6ec22dcd95198d527611bcb98c5afab0f9087604010ff27bc7abb01137468652072657175657374207061796c6f614400"
+	kernelCreateSignature = "0f00021661757468206d657373616765207369676e6174757265056e31206e32031b8e29200689205b534f6199b73b2dc35d45d9623f8b8b188ff17ab37196e63000ff01137468652072657175657374207061796c6f616400"
+	kernelPublicKey       = "080000021661757468206d657373616765207369676e6174757265056e31206e3202466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f2700ff0000"
 )
 
 func TestKernelFrames(t *testing.T) {
@@ -180,7 +181,8 @@ func TestKernelFrames(t *testing.T) {
 		t.Fatal(err)
 	}
 	cl := substrates.NewWalletWireProcessor(cw) // the client: go-sdk's wallet over key 22…22
-	if got := hex.EncodeToString(identity(t, inst, "ov")); got != "031b8e29200689205b534f6199b73b2dc35d45d9623f8b8b188ff17ab37196e630" {
+	id := identity(t, inst, "ov")
+	if got := hex.EncodeToString(id); got != "031b8e29200689205b534f6199b73b2dc35d45d9623f8b8b188ff17ab37196e630" {
 		t.Fatalf("the frames were made for another instance key: %s", got)
 	}
 	// The client signs the request; the answer meets the kernel's signatureOf (signer.zig): 0, then DER.
@@ -191,13 +193,45 @@ func TestKernelFrames(t *testing.T) {
 	if len(s) < 9 || s[0] != 0 || s[1] != 0x30 {
 		t.Fatalf("createSignature: %x", s)
 	}
-	if !strings.Contains(kernelVerifySignatureGood, hex.EncodeToString(s[1:])) {
-		t.Fatalf("the signature is not the one the frames were made with: %x", s[1:])
+	// The kernel asks the instance's wallet for the client's derived key: 0, then the 33-byte key
+	// (signer.zig publicKeyOf) …
+	a := inst.Answer(ctx, "ov", unhex(t, kernelPublicKey))
+	if len(a) != 34 || a[0] != 0 {
+		t.Fatalf("getPublicKey: %x", a)
 	}
-	if a := inst.Answer(ctx, "ov", unhex(t, kernelVerifySignatureGood)); !bytes.Equal(a, []byte{0}) {
-		t.Fatalf("verifySignature good: %x", a)
+	// … which is the key the client signed with: its own child toward the instance (forSelf true) …
+	ip, err := ec.PublicKeyFromBytes(id)
+	if err != nil {
+		t.Fatal(err)
 	}
-	wantRefused(t, "verifySignature bad", inst.Answer(ctx, "ov", unhex(t, kernelVerifySignatureBad)))
+	forSelf := true
+	own, err := cw.GetPublicKey(ctx, wallet.GetPublicKeyArgs{EncryptionArgs: wallet.EncryptionArgs{
+		ProtocolID:   wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "auth message signature"},
+		KeyID:        "n1 n2",
+		Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: ip},
+	}, ForSelf: &forSelf}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(a[1:], own.PublicKey.Compressed()) {
+		t.Fatalf("the instance derived %x; the client signs with %x", a[1:], own.PublicKey.Compressed())
+	}
+	// … so the signature verifies with it over the data and over nothing else (what the kernel's
+	// secp.verify does: ECDSA over sha256).
+	pk, err := ec.PublicKeyFromBytes(a[1:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := ec.ParseDERSignature(s[1:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sig.Verify(hash.Sha256([]byte("the request payload")), pk) {
+		t.Fatal("the client's signature does not verify with the derived key")
+	}
+	if sig.Verify(hash.Sha256([]byte("the request payloaD")), pk) {
+		t.Fatal("the signature verifies over other data")
+	}
 }
 
 func TestRefusals(t *testing.T) {

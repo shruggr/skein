@@ -147,7 +147,7 @@ pub const Place = @import("store.zig").Place;
 pub const Peers = struct {
     ctx: *anyopaque,
     /// A BRC-100 wire frame to the instance wallet → its result frame (a step's signer calls, and
-    /// the brc104 scheme's checks at CHECK).
+    /// at CHECK the brc104 scheme's one key lookup: the sender's derived key; the kernel verifies).
     wallet: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, frame: []const u8) anyerror![]u8 = null,
     /// An event for the host to carry out, handed over once the step that emitted it is committed.
     /// Nothing comes back here. Absent (replay): nothing goes out.
