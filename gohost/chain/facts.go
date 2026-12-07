@@ -26,7 +26,7 @@
 //
 //	s ‖ txid (32, internal order) ‖ vout (4, big-endian) ‖ spender txid (32) → empty
 //
-// (every held transaction spending an output: the old chain app read the kernel's `spends` edges).
+// (every held transaction spending an output).
 package chain
 
 import (
