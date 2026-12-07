@@ -15,7 +15,8 @@
 // its instances one name, so they all have the key that name derives. There is no other key mode.
 //
 // A host service's own key ([2, "skein provider"], key ID the service's name, counterparty self — the
-// released host's providers' and the onboard certifier's derivation) is ProviderKey.
+// released host's providers' derivation) is ProviderKey. No host service issues an instance's
+// certificates: those are the instance's own, signed with its identity key.
 //
 // The host's libp2p node key (gohost/p2p: one node per host) is NodeKey: a host service's key, the
 // ProviderKey derivation ([2, "skein provider"], key ID `libp2p`, counterparty self) applied to the

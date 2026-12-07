@@ -395,11 +395,11 @@ func TestNodeAndProviderKeys(t *testing.T) {
 	if again := mkKeys(t, master, "", 0); !bytes.Equal(again.NodeKey().Serialize(), want.Serialize()) {
 		t.Fatal("the node key differs for the same master key")
 	}
-	st, err := ProviderKey(master, "certifier")
+	st, err := ProviderKey(master, "status")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sw, _ := wallet.NewKeyDeriver(master).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein provider"}, "certifier", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
+	sw, _ := wallet.NewKeyDeriver(master).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein provider"}, "status", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
 	if !bytes.Equal(st.Serialize(), sw.Serialize()) {
 		t.Fatal("the service key")
 	}
