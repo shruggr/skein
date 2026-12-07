@@ -151,7 +151,7 @@ func TestHostInstanceGenesis(t *testing.T) {
 		if v.made("host") {
 			t.Fatal("the default handle was made too")
 		}
-		if c, r := v.cardOf(v.h.Addr().String(), "/@admin/.well-known/skein"); r.status != 200 || c.Claimed {
+		if _, r := v.cardOf(v.h.Addr().String(), "/@admin/.well-known/skein"); r.status != 200 {
 			t.Fatalf("the host instance's card: %s", r)
 		}
 		first, second := v.client(), v.client()
@@ -199,7 +199,7 @@ func TestHostCreate(t *testing.T) {
 		if m := v.statusOf("ts", [32]byte{}); m["txid"] == nil {
 			t.Fatalf("the made instance does not answer: %v", m)
 		}
-		if c, r := v.cardOf(v.h.Addr().String(), "/@ts/.well-known/skein"); r.status != 200 || !c.Claimed {
+		if _, r := v.cardOf(v.h.Addr().String(), "/@ts/.well-known/skein"); r.status != 200 {
 			t.Fatalf("the made instance's card: %s", r)
 		}
 		route := dagcbor.MustEncode(map[string]any{"op": "remove", "row": map[string]any{"kind": "request", "path": "/none", "role": "root", "handler": "kernel.head"}})
@@ -323,8 +323,8 @@ func TestHostCreateFinishedAtStart(t *testing.T) {
 	if !v.made("ts") {
 		t.Fatal("the next start did not make it")
 	}
-	if c, r := v.cardOf(v.h.Addr().String(), "/@ts/.well-known/skein"); r.status != 200 || !c.Claimed {
-		t.Fatalf("its card: %s", r)
+	if r := v.claimAt(v.client(), "ts"); r.status == 200 { // made with root = the creator's key
+		t.Fatalf("a claim of it was taken: %s", r)
 	}
 }
 

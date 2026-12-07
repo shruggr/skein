@@ -2,10 +2,9 @@ package host
 
 // The instance card (BUILD-host-3): `GET /.well-known/skein` at an instance's origin, answered by the
 // front (front/card.go) from Host.Card — the released host's card (skein v0.9.1 src/host/router.ts:2033-2035,
-// :2142-2151), put back. {handle, identity, origin, claimed}: identity the key the instance's wallet
-// answers as; origin the released rule (OriginOf); claimed whether the instance's grants, read as its
-// kernel holds them on a view (the kernel's head `grants`, kernel-zig/src/grants.zig:12-20), name a root
-// holder. No request reaches the kernel and nothing is logged.
+// :2142-2151), put back. {handle, identity, origin}: identity the key the instance's wallet answers as;
+// origin the released rule (OriginOf). Nothing reaches the kernel and nothing is logged. Whether an
+// instance is claimed is the claim route's to answer (a second claim is refused).
 
 import (
 	"context"
@@ -16,11 +15,8 @@ import (
 	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/wallet"
-	"github.com/ipfs/go-cid"
 
-	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/front"
-	"github.com/shruggr/skein/gohost/pool"
 )
 
 const (
@@ -30,8 +26,6 @@ const (
 	// DefaultInstanceOrigin: an instance's origin template when Config.InstanceOrigin is "" (the released
 	// SKEIN_INSTANCE_ORIGIN's default, router.ts:688).
 	DefaultInstanceOrigin = "http://{handle}.localhost:{port}"
-	// grantsHead: the kernel's head of an instance's grants (grants.zig HEAD).
-	grantsHead = "grants"
 )
 
 // Card: the instance card of handle (front.Options.Card). The caller has checked that handle is a
@@ -45,56 +39,7 @@ func (h *Host) Card(ctx context.Context, handle string) (front.Card, error) {
 	if err != nil {
 		return front.Card{}, fmt.Errorf("host: the identity key of %s: %w", handle, err)
 	}
-	claimed, err := h.claimed(ctx, handle)
-	if err != nil {
-		return front.Card{}, err
-	}
-	return front.Card{Handle: handle, Identity: hex.EncodeToString(pk.PublicKey.Compressed()), Origin: h.OriginOf(handle), Claimed: claimed}, nil
-}
-
-// claimed: whether handle's grants name at least one root holder — its kernel's head `grants`, the
-// record {kind: "grants", roles: {<role>: [bytes(33) …]}} (grants.zig:53-59 load, :75-78 hasRoot), read
-// on a view. No head (no grant ever made): false.
-func (h *Host) claimed(ctx context.Context, handle string) (bool, error) {
-	held := false
-	err := h.p.View(ctx, handle, func(c *pool.Call) error {
-		r, err := c.Op("head", grantsHead)
-		if err != nil {
-			return err
-		}
-		if r.Error != "" {
-			return fmt.Errorf("host: the head %s of %s: %s", grantsHead, handle, r.Error)
-		}
-		v, err := dagcbor.Decode(r.OK)
-		if err != nil {
-			return err
-		}
-		if v == nil {
-			return nil
-		}
-		at, ok := v.(cid.Cid)
-		if !ok {
-			return fmt.Errorf("host: the head %s of %s is not a link", grantsHead, handle)
-		}
-		if r, err = c.Op("get", at); err != nil {
-			return err
-		}
-		if r.Error != "" {
-			return fmt.Errorf("host: the grants of %s: %s", handle, r.Error)
-		}
-		rec, err := dagcbor.Map(r.OK)
-		if err != nil {
-			return fmt.Errorf("host: the grants of %s: %w", handle, err)
-		}
-		if rec["kind"] != "grants" {
-			return nil // grants.load: not a grants record, none
-		}
-		roles, _ := rec["roles"].(map[string]any)
-		list, _ := roles["root"].([]any)
-		held = len(list) > 0
-		return nil
-	})
-	return held, err
+	return front.Card{Handle: handle, Identity: hex.EncodeToString(pk.PublicKey.Compressed()), Origin: h.OriginOf(handle)}, nil
 }
 
 // OriginOf: an instance's origin, the released rule (skein v0.9.1 router.ts:685-689): a handle that

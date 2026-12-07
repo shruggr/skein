@@ -62,11 +62,12 @@ func identityOf(t testing.TB, c front.Card) []byte {
 
 // BUILD-host-3: the instance card, `GET /.well-known/skein` at an instance's origin — `/@<handle>/`, its
 // host name, an exact -host-name, the default instance's address — answered by the host, unsigned, no
-// request reaching the kernel (the log does not move): {handle, identity, origin, claimed}, as the released
-// host answered it (skein v0.9.1 router.ts:2142-2151). identity is the key a signed request to the instance
-// is checked against (a request addressed to it is taken; one addressed to another key refused by the
-// kernel, door.zig:145). claimed: false for an instance made from an image with no grants; true after its
-// claim; true for one born granted root. origin: the released rule with no settings —
+// request reaching the kernel (the log does not move): {handle, identity, origin} — the released host's
+// card (skein v0.9.1 router.ts:2142-2151) without `claimed`: whether an instance is claimed is the claim
+// route's answer (the first claim taken, a second refused; one born granted root refuses the first).
+// identity is the key a signed request to the instance is checked against (a request addressed to it is
+// taken; one addressed to another key refused by the kernel, door.zig:145). origin: the released rule
+// with no settings —
 // http://<handle>.localhost:<port>, a handle no host name can name at http://127.0.0.1:<port>/@<handle>;
 // the -host-name table not consulted. A missing or stopped instance: 404 ERR_NO_INSTANCE. A POST at the path goes to the instance as before.
 func TestInstanceCard(t *testing.T) {
@@ -95,7 +96,7 @@ func TestInstanceCard(t *testing.T) {
 		if own.status != 200 || own.header.Get("Content-Type") != "application/json" || own.header.Get("x-bsv-auth-signature") != "" {
 			t.Fatalf("/@u/.well-known/skein: %s %v", own, own.header)
 		}
-		want := `{"handle":"u","identity":"` + mustIdentity(t, v.h, "u") + `","origin":"http://u.localhost:` + port + `","claimed":false}`
+		want := `{"handle":"u","identity":"` + mustIdentity(t, v.h, "u") + `","origin":"http://u.localhost:` + port + `"}`
 		if string(own.body) != want {
 			t.Fatalf("u's card %s, want %s", own.body, want)
 		}
@@ -104,30 +105,34 @@ func TestInstanceCard(t *testing.T) {
 				t.Fatalf("%s at %s: %s (u's own: %s)", at[1], at[0], r, own)
 			}
 		}
-		// -host-name: g's card, its origin the template's (the table is not consulted); born granted root: claimed.
+		// -host-name: g's card, its origin the template's (the table is not consulted); born granted root: a
+		// claim is refused.
 		gc, r := v.cardOf("id.localhost:"+port, "/.well-known/skein")
-		if r.status != 200 || gc.Handle != "g" || gc.Origin != "http://g.localhost:"+port || !gc.Claimed {
+		if r.status != 200 || gc.Handle != "g" || gc.Origin != "http://g.localhost:"+port {
 			t.Fatalf("g at id.localhost: %s", r)
 		}
+		if r := v.signedTo(claimant, "g", identityOf(t, gc), "/kernel/claim"); r.status == 200 {
+			t.Fatalf("a claim of g, born granted root, was taken: %s", r)
+		}
 		// A handle no host name can name: its origin is /@<handle> on the host's own.
-		if ac, r := v.cardOf(bare, "/@a_1/.well-known/skein"); r.status != 200 || ac.Origin != "http://127.0.0.1:"+port+"/@a_1" || ac.Claimed {
+		if ac, r := v.cardOf(bare, "/@a_1/.well-known/skein"); r.status != 200 || ac.Origin != "http://127.0.0.1:"+port+"/@a_1" {
 			t.Fatalf("a_1: %s", r)
 		}
 
 		// identity: the key the kernel checks a signed request against. Addressed to another key: refused
-		// (the kernel's 401); addressed to the card's identity: the claim is taken, and claimed turns true.
+		// (the kernel's 401); addressed to the card's identity: the claim is taken, and a second refused.
 		cc, _ := v.cardOf(bare, "/@c/.well-known/skein")
 		other, _ := ec.NewPrivateKey()
 		if r := v.signedTo(claimant, "c", other.PubKey().Compressed(), "/kernel/claim"); r.status != 401 || !has(r.body, "addressed to another key") {
 			t.Fatalf("a claim addressed to another key: %s", r)
 		}
-		if c2, _ := v.cardOf(bare, "/@c/.well-known/skein"); c2.Claimed {
-			t.Fatal("claimed after a refused claim")
-		}
 		if r := v.signedTo(claimant, "c", identityOf(t, cc), "/kernel/claim"); r.status != 200 {
 			t.Fatalf("a claim addressed to the card's identity: %s", r)
 		}
-		if c2, r := v.cardOf(bare, "/@c/.well-known/skein"); !c2.Claimed || c2.Identity != cc.Identity {
+		if r := v.signedTo(claimant, "c", identityOf(t, cc), "/kernel/claim"); r.status == 200 {
+			t.Fatalf("a second claim was taken: %s", r)
+		}
+		if c2, r := v.cardOf(bare, "/@c/.well-known/skein"); c2.Identity != cc.Identity {
 			t.Fatalf("after the claim: %s", r)
 		}
 		// The claimant's root request is taken (the claim wrote root): the same key, through the card's identity.
@@ -205,14 +210,14 @@ func TestInstanceCardSharedName(t *testing.T) {
 				t.Fatal(err)
 			}
 			c, r := v.cardOf(v.h.Addr().String(), "/@"+h+"/.well-known/skein")
-			if r.status != 200 || c.Identity != one || c.Claimed {
+			if r.status != 200 || c.Identity != one {
 				t.Fatalf("%s: %s (the name's key %s)", h, r, one)
 			}
 			if r := v.signedTo(claimant, h, identityOf(t, c), "/kernel/claim"); r.status != 200 {
 				t.Fatalf("%s: a claim addressed to the card's identity: %s", h, r)
 			}
-			if c, r := v.cardOf(v.h.Addr().String(), "/@"+h+"/.well-known/skein"); !c.Claimed {
-				t.Fatalf("%s after its claim: %s", h, r)
+			if r := v.signedTo(claimant, h, identityOf(t, c), "/kernel/claim"); r.status == 200 {
+				t.Fatalf("%s: a second claim was taken: %s", h, r)
 			}
 		}
 		// no key name: two instances, two keys

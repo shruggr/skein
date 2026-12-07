@@ -19,8 +19,6 @@ type Card struct {
 	Identity string `json:"identity"`
 	// Origin: the instance's origin as this host writes it (host.Host.OriginOf).
 	Origin string `json:"origin"`
-	// Claimed: whether the instance's grants, as its kernel holds them, name at least one root holder.
-	Claimed bool `json:"claimed"`
 }
 
 // isCard: whether a request is the card's — a GET whose route (the path past `/@<handle>`, or the path

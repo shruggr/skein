@@ -22,7 +22,7 @@ func TestCard(t *testing.T) {
 		if h == "gone" {
 			return Card{}, errors.New("a store failure")
 		}
-		return Card{Handle: h, Identity: "02ab", Origin: "http://" + h + ".localhost:1", Claimed: h == "b"}, nil
+		return Card{Handle: h, Identity: "02ab", Origin: "http://" + h + ".localhost:1"}, nil
 	}
 	f := New(Options{Stopped: notRun, Log: quietLog(), Card: card, HostNames: map[string]string{"id.example": "b"}, Default: "dflt"})
 	do := func(f *Front, method, host, target string) *httptest.ResponseRecorder {
@@ -44,7 +44,7 @@ func TestCard(t *testing.T) {
 	} {
 		asked = nil
 		w := do(f, "GET", c.host, c.target)
-		want := `{"handle":"` + c.handle + `","identity":"02ab","origin":"http://` + c.handle + `.localhost:1","claimed":` + map[bool]string{true: "true", false: "false"}[c.handle == "b"] + `}`
+		want := `{"handle":"` + c.handle + `","identity":"02ab","origin":"http://` + c.handle + `.localhost:1"}`
 		if w.Code != 200 || w.Body.String() != want || w.Header().Get("Content-Type") != "application/json" || w.Header().Get("Access-Control-Allow-Origin") != "*" {
 			t.Errorf("%s %s: %d %s %v", c.host, c.target, w.Code, w.Body, w.Header())
 		}
