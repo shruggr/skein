@@ -15,6 +15,10 @@
 // A host service's own key ([2, "skein provider"], key ID the service's name, counterparty self — the
 // released host's providers' and the onboard certifier's derivation) is ProviderKey.
 //
+// The host's libp2p node key (gohost/p2p: one node per host) is NodeKey: the host's key's child [2,
+// "skein instance"], key ID `libp2p`, counterparty self — the host's key being the name's key when a
+// name is set, else the master key (plan-host-cleanups.md stage 4).
+//
 // Not here: BRC-103/104
 // handshakes and sessions, reading settings, the dag-cbor wrap of the kernel's `wallet` request
 // (the engine's import), and any gate on the call code (the kernel's `wallet_calls` is the gate).
@@ -53,7 +57,7 @@ type Keys struct {
 	master *ec.PrivateKey
 	name   string // the shared name; "": each instance's own handle
 	shared *entry // a shared name's one wallet (nil: a wallet per handle, in the cache)
-	peer   *ec.PrivateKey
+	node   *ec.PrivateKey
 	cache  *cache // built wallets by handle (no shared name)
 }
 
@@ -73,9 +77,10 @@ func build(k *ec.PrivateKey) (*entry, error) {
 
 // sharedWallet: a shared name's wallet (signer.ts OneKeyWallet, the released one-key mode's): go-sdk's
 // wallet over the name's key, whose getPublicKey for an instance's peer key by handle ([2, "skein
-// instance"], `libp2p:<handle>`, self) answers the one peer key, whatever the handle, so an app
-// computes its own peer ID (skein-amm's amm-p2p selfPeerId) as the one node runs it (gohost/p2p H6:
-// a shared host is one libp2p node). Everything else is go-sdk's.
+// instance"], `libp2p:<handle>`, self) answers the host's node key (NodeKey), whatever the handle, so an
+// app computes its own peer ID (skein-amm's amm-p2p selfPeerId) as the host's node runs it. Everything
+// else is go-sdk's. With no name an instance's wallet is go-sdk's alone: its answer for that lookup is
+// not the node's key.
 type sharedWallet struct {
 	*wallet.CompletedProtoWallet
 	peer *ec.PublicKey
@@ -116,22 +121,28 @@ func Master(master *ec.PrivateKey, name string, cacheSize int) (*Keys, error) {
 		if err != nil {
 			return nil, err
 		}
-		peer, err := wallet.NewKeyDeriver(k).DerivePrivateKey(instanceProtocol, sharedPeerID, self)
+		node, err := nodeKey(k)
 		if err != nil {
 			return nil, err
 		}
-		sw := &sharedWallet{CompletedProtoWallet: w, peer: peer.PubKey()}
-		return &Keys{master: master, name: name, shared: &entry{w: sw, p: substrates.NewWalletWireProcessor(sw)}, peer: peer}, nil
+		sw := &sharedWallet{CompletedProtoWallet: w, peer: node.PubKey()}
+		return &Keys{master: master, name: name, shared: &entry{w: sw, p: substrates.NewWalletWireProcessor(sw)}, node: node}, nil
 	}
 	if cacheSize <= 0 {
 		cacheSize = DefaultCacheSize
 	}
-	return &Keys{master: master, cache: newCache(cacheSize)}, nil
+	node, err := nodeKey(master)
+	if err != nil {
+		return nil, err
+	}
+	return &Keys{master: master, cache: newCache(cacheSize), node: node}, nil
 }
 
-// sharedPeerID: the key ID of a shared name's one peer key under the name's key (signer.ts peerKey's
-// one-key `libp2p`, the handle ignored).
-const sharedPeerID = "libp2p"
+// nodeKey: the node key under the host's key hk: its child [2, "skein instance"], key ID `libp2p`, self
+// (the released signer.ts peerKey's one-key `libp2p`).
+func nodeKey(hk *ec.PrivateKey) (*ec.PrivateKey, error) {
+	return wallet.NewKeyDeriver(hk).DerivePrivateKey(instanceProtocol, "libp2p", self)
+}
 
 // Name: the derivation name every instance's key uses; "": each instance's own handle.
 func (k *Keys) Name() string { return k.name }
@@ -154,21 +165,9 @@ func (k *Keys) entry(handle string) (*entry, error) {
 	return k.cache.put(handle, e), nil
 }
 
-// PeerKey: the instance's libp2p peer key, the key its own wallet answers for getPublicKey([2, "skein
-// instance"], `libp2p:<handle>`, self) (the released host's signer.ts peerKey; skein-amm's amm-p2p
-// computes its own peer ID the same way): by handle, the instance key's BRC-42 child under those
-// arguments; under a shared name, the name's key's child [2, "skein instance"] `libp2p`, self, for
-// every handle (one node for the whole host).
-func (k *Keys) PeerKey(handle string) (*ec.PrivateKey, error) {
-	if k.shared != nil {
-		return k.peer, nil
-	}
-	ik, err := wallet.NewKeyDeriver(k.master).DerivePrivateKey(instanceProtocol, handle, self)
-	if err != nil {
-		return nil, err
-	}
-	return wallet.NewKeyDeriver(ik).DerivePrivateKey(instanceProtocol, "libp2p:"+handle, self)
-}
+// NodeKey: the key of the host's one libp2p node: the host's key's child [2, "skein instance"], key ID
+// `libp2p`, self — the host's key being the name's key when a name is set, else the master key.
+func (k *Keys) NodeKey() *ec.PrivateKey { return k.node }
 
 // Wallet is the instance's wallet (go-sdk's): its identity key is the instance's key.
 func (k *Keys) Wallet(handle string) (wallet.Interface, error) {

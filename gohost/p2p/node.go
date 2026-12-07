@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"regexp"
 	"sync"
 	"time"
 
@@ -25,11 +24,9 @@ import (
 	ma "github.com/multiformats/go-multiaddr"
 )
 
-// Node: one libp2p host for one peer key (the released host's nodes by key, P2PHost.nodes): the
-// instances whose peer key it is, its GossipSub, its channels, its libp2phttp server and client.
+// Node: the host's libp2p host: its GossipSub, its channels, its libp2phttp server and client.
 type Node struct {
 	s   *Service
-	key []byte // the peer key, serialized (nodes are kept by key)
 	h   host.Host
 	ps  *pubsub.PubSub
 	web *libp2phttp.Host
@@ -37,8 +34,6 @@ type Node struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
-
-	handles map[string]bool // the instances whose node it is (NodeFor), under s.mu
 
 	mu       sync.Mutex
 	channels map[string]*channel
@@ -52,20 +47,7 @@ type channel struct {
 	users  int
 }
 
-var portRe = regexp.MustCompile(`/tcp/[0-9]+`)
-
-// anyPort: the addresses with every TCP port the OS's (`/tcp/0`): a further node in this process
-// listens on the same interfaces (the released host's fallback for a taken default port, applied to
-// every node after the first: one port cannot carry two keys).
-func anyPort(addrs []string) []string {
-	out := make([]string, len(addrs))
-	for i, a := range addrs {
-		out[i] = portRe.ReplaceAllString(a, "/tcp/0")
-	}
-	return out
-}
-
-// newNode: a node for the peer key k, listening on listen.
+// newNode: the node for the key k, listening on listen.
 func (s *Service) newNode(k *ec.PrivateKey, listen []string) (*Node, error) {
 	pk, err := crypto.UnmarshalSecp256k1PrivateKey(k.Serialize())
 	if err != nil {
@@ -84,7 +66,7 @@ func (s *Service) newNode(k *ec.PrivateKey, listen []string) (*Node, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
-	n := &Node{s: s, h: h, ctx: ctx, cancel: cancel, handles: map[string]bool{}, channels: map[string]*channel{}}
+	n := &Node{s: s, h: h, ctx: ctx, cancel: cancel, channels: map[string]*channel{}}
 	if n.ps, err = pubsub.NewGossipSub(ctx, h, pubsub.WithMessageSignaturePolicy(pubsub.StrictSign)); err != nil {
 		n.close()
 		return nil, err
@@ -157,6 +139,9 @@ func (n *Node) ID() peer.ID { return n.h.ID() }
 
 // Addrs: the node's listen addresses.
 func (n *Node) Addrs() []ma.Multiaddr { return n.h.Addrs() }
+
+// Connect: the node dialled to ai.
+func (n *Node) Connect(ctx context.Context, ai peer.AddrInfo) error { return n.h.Connect(ctx, ai) }
 
 // Join: the node on the GossipSub topic name (one more user); its messages from other peers read by
 // read, after validate (registered for the topic). With the DHT on, the name is advertised and its

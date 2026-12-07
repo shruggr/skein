@@ -46,8 +46,8 @@ type Run struct {
 	ArcEvents string // -arc-events: the broadcaster's status stream (GET /events)
 	ArcToken  string // -arc-token: the callback token; "" → the home's arc.token, made once
 
-	P2PListen    Strings // -p2p-listen (repeatable): the first libp2p node's addresses; none: no libp2p
-	P2PBootstrap Strings // -p2p-bootstrap (repeatable): peers every node dials
+	P2PListen    Strings // -p2p-listen (repeatable): the host's libp2p node's addresses; none: no libp2p
+	P2PBootstrap Strings // -p2p-bootstrap (repeatable): peers the node dials
 	P2PDHT       string  // -p2p-dht: off, client, server, auto
 
 	Kernels        int
@@ -95,9 +95,9 @@ func Register(fs *flag.FlagSet, home string) *Run {
 	fs.StringVar(&r.Arc, "arc", "", "the broadcaster (an ARC/Arcade API: POST /tx, GET /tx/<txid>) every transaction the chain holds unproven is sent to, through go-sdk's ARC client; none: broadcasts are sent nowhere (needs -arc-events)")
 	fs.StringVar(&r.ArcEvents, "arc-events", "", "the broadcaster's status stream (Arcade's /events; its SSE listener), read with 1sat-stack's arcadeclient (needs -arc)")
 	fs.StringVar(&r.ArcToken, "arc-token", "", "the callback token the broadcaster scopes its stream by; none: <home>/arc.token, made once")
-	fs.Var(&r.P2PListen, "p2p-listen", "a multiaddr the first libp2p node listens on (repeatable; every further node in this process: the same interfaces, OS-chosen ports; a node is made when product code asks for an instance's, and at start under -key-name: the host's one node); none: no libp2p, the host as before")
-	fs.Var(&r.P2PBootstrap, "p2p-bootstrap", "a peer every node dials, a multiaddr ending /p2p/<peer ID> (repeatable)")
-	fs.StringVar(&r.P2PDHT, "p2p-dht", "off", "the kad-DHT of every node: off, client, server or auto (its protocol per network: /skein/kad/<network>/1.0.0)")
+	fs.Var(&r.P2PListen, "p2p-listen", "a multiaddr the host's libp2p node listens on (repeatable; one node per host, made at start, carrying every running instance); none: no libp2p, the host as before")
+	fs.Var(&r.P2PBootstrap, "p2p-bootstrap", "a peer the host's node dials, a multiaddr ending /p2p/<peer ID> (repeatable)")
+	fs.StringVar(&r.P2PDHT, "p2p-dht", "off", "the kad-DHT of the host's node: off, client, server or auto (its protocol per network: /skein/kad/<network>/1.0.0)")
 	fs.IntVar(&r.Kernels, "kernels", runtime.GOMAXPROCS(0), "kernels running at once (the pool's size)")
 	fs.IntVar(&r.KernelMemory, "kernel-memory", pool.DefaultMaxMemory, "bytes of wasm memory past which a kernel is not reused")
 	fs.Int64Var(&r.Cache, "cache", host.DefaultCache, "bytes of the store's block cache")

@@ -4,17 +4,15 @@ package p2p
 // is, no protocol of our own around it). Every node serves the host's front, for the instances it
 // carries, as the libp2phttp protocol FrontProtocol at FrontPath: an ordinary HTTP request whose path
 // names the instance, `/@<handle>/…`, answered by the front exactly as over the host's own listener
-// (the same flow, signed requests and refusals included). A handle the node does not carry, or a path
-// that names none: 404 ERR_NO_INSTANCE (a stopped instance is the front's own 404). Product code sends
-// such requests with Client: an http.Client from one of its instances' node to another node's front.
-//
-// Which instances a node carries (H6): with a key per instance, those whose node it is (NodeFor: product
-// code asked for it). On a host with a shared key name (keys.Name) the host's ONE node, made at Start,
-// carries every running instance of the host — not a stopped one — from the start, and as instances are
-// made, stopped and started: it is read from the host at each request, nothing is kept.
+// (the same flow, signed requests and refusals included). The host's node carries every running instance
+// of the host — not a stopped one — as the HTTP listener does: read from the host at each request,
+// nothing is kept. A handle the host does not run, or a path that names none: 404 ERR_NO_INSTANCE.
+// Product code sends such requests with Client: an http.Client from the host's node to another node's
+// front.
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -40,10 +38,10 @@ func (n *Node) front(w http.ResponseWriter, r *http.Request) {
 	}
 	h, base, ok := n.s.h.Front().InstanceOf("", path) // the path's handle only: no host name names one here
 	ok = ok && base > 0
-	if !ok || !n.carries(h) {
+	if !ok || !n.s.running(h) {
 		what := "the request names no instance (/@<handle>/…)"
 		if ok {
-			what = fmt.Sprintf("no instance %s on this node", h)
+			what = fmt.Sprintf("no instance %s on this host", h)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
@@ -55,28 +53,15 @@ func (n *Node) front(w http.ResponseWriter, r *http.Request) {
 	n.s.h.Front().ServeHTTP(w, r2)
 }
 
-// carries: whether h is one of the node's instances — under a shared key name every running instance of
-// the host on its one node (H6); else the instances whose node it is (NodeFor).
-func (n *Node) carries(h string) bool {
-	n.s.mu.Lock()
-	one, mine := n.s.one, n.handles[h]
-	n.s.mu.Unlock()
-	if one != nil {
-		return n == one && n.s.running(h)
-	}
-	return mine
-}
-
-// Client: an HTTP client from handle's node to the front of the node server (its peer ID, and its
+// Client: an HTTP client from the host's node to the front of the node server (its peer ID, and its
 // addresses when this node knows none) over libp2phttp: a request's path names the instance there,
 // `/@<handle>/…` (FrontPath is put before it). The first client to a server reads its protocols
-// (libp2phttp's well-known document). Errors: handle has no node (under a shared key name: handle is not a
-// running instance here); the server cannot be reached or serves no FrontProtocol. A request's own
-// context bounds it.
-func (s *Service) Client(handle string, server peer.AddrInfo) (*http.Client, error) {
-	n := s.NodeOf(handle)
+// (libp2phttp's well-known document). Errors: not started or closed; the server cannot be reached or
+// serves no FrontProtocol. A request's own context bounds it.
+func (s *Service) Client(server peer.AddrInfo) (*http.Client, error) {
+	n := s.Node()
 	if n == nil {
-		return nil, fmt.Errorf("p2p: %s has no node", handle)
+		return nil, errors.New("p2p: not started, or closed")
 	}
 	c, err := n.NamespacedClient(FrontProtocol, server)
 	if err != nil {
