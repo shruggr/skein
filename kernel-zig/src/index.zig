@@ -61,9 +61,8 @@
 // A step's own uncommitted changes are seen by its own reads: the overlay (key → value | deleted,
 // and a `cleared` mark) answers a point read first; a range read merges it over the store's rows.
 //
-// The signer's recorded answers are not index (a replay cannot make them again): each is a pointer
-// of its own, `signer/<thread hex>/<step>/<call>` → the {kind: "oracle"} record, set in the write of
-// the step that made the call, never cleared. A replay or a rebuild serves them from there.
+// Key work leaves nothing outside the log (format 22): a signing thread's answer is a log entry of
+// its own, so a replay or a rebuild processes it as any entry. No pointer but `log` and `cursor`.
 //
 // REBUILD (`rebuildStart`, then the runtime's ordinary catch-up): one write clears the keys (and
 // writes `m‖format`), leaving `log` where it is; then the entries the log holds beyond the index's
@@ -197,7 +196,12 @@ pub const Map = enum(u8) {
 /// that came through the route table states `kernel/request/<its route's address>` {entry} when it is
 /// processed, at a step number of its own (the entry's CID for the thread); the answerer's origin
 /// carries `answers: <the entry>`. A store made before lacks those keys and numbers its steps otherwise.
-pub const FORMAT: i64 = 21;
+/// 22 = key work is a launched thread (design 6, David, 2026-12-07): no recorded signer answers (no
+/// `oracle` records, no `signer/` pointers, no update `calls`); a signing thread's origin carries
+/// `sign: <the frame>`, its request is the fact `kernel/sign/<the thread>` {thread}, and its answer
+/// is an entry at the kernel row `/kernel/sign` (door.sign: verified | failed | host). A store made
+/// before holds signer pointers and its steps' answers outside the log.
+pub const FORMAT: i64 = 22;
 
 /// Why a store written before format 14 is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written before format 14 (its index as trees under a `state` record): refused — this kernel keeps the index as keys beside the log and does not read the older format";
@@ -209,13 +213,6 @@ pub const POINTER = "log";
 pub const CURSOR = "cursor";
 /// The pointer a store before format 14 kept its state record under (its presence alone refuses the store).
 pub const OLD_POINTER = "state";
-/// A signer answer's pointer: `signer/<thread hex>/<step>/<call>`.
-pub const SIGNER_PREFIX = "signer/";
-
-pub fn signerName(a: std.mem.Allocator, thread: []const u8, step: i64, i: usize) ![]u8 {
-    return std.fmt.allocPrint(a, SIGNER_PREFIX ++ "{x}/{d}/{d}", .{ thread, step, i });
-}
-
 /// A CID held by value.
 pub const Root = struct {
     buf: [64]u8 = undefined,
@@ -257,8 +254,6 @@ pub const Index = struct {
     ov_arena: std.heap.ArenaAllocator,
     /// The write cleared every key first (a rebuild).
     cleared: bool = false,
-    /// The signer answers the write records (pointer name → record CID, in `ov_arena`).
-    signers: std.ArrayListUnmanaged([2][]const u8) = .empty,
     /// The store's batch is open (opened at the write's first block or at its commit).
     batch: bool = false,
     pos: Pos = .{},
@@ -293,7 +288,6 @@ pub const Index = struct {
         if (ix.batch) ix.backend.vt.rollback(ix.backend.ctx);
         ix.freeTail();
         ix.overlay.deinit(ix.gpa);
-        ix.signers.deinit(ix.gpa);
         ix.ov_arena.deinit();
         ix.arena.deinit();
         ix.gpa.destroy(ix);
@@ -428,14 +422,14 @@ pub const Index = struct {
     fn changed(ix: *Index) bool {
         const p = ix.pos;
         const c = ix.committed;
-        return ix.overlay.count() > 0 or ix.cleared or ix.signers.items.len > 0 or !optEq(p.tip.get(), c.tip.get()) or
+        return ix.overlay.count() > 0 or ix.cleared or !optEq(p.tip.get(), c.tip.get()) or
             p.steps != c.steps or p.cursor != c.cursor or p.tail_pos != c.tail_pos;
     }
 
     /// The write: the overlay into the batch; `log` moved from the tip this index loaded or last
     /// wrote, only if still it (a write that saves an entry: the slot); `cursor` moved from the
     /// position this index loaded or last wrote, only if still it (a write that processes: the
-    /// processor's guard); the signer answers' pointers; committed. On any error nothing is written:
+    /// processor's guard); committed. On any error nothing is written:
     /// the caller rolls back (error.PointerMoved: another writer moved `log` or `cursor` first —
     /// `reload`, and go on). Nothing changed: an open batch (blocks only) is committed as it is.
     pub fn commit(ix: *Index) !void {
@@ -474,7 +468,6 @@ pub const Index = struct {
             const was = cursorValue(ix.committed);
             try b.vt.setPointer(b.ctx, CURSOR, &now, if (ix.cursor_held) &was else null);
         }
-        for (ix.signers.items) |x| try b.vt.setPointer(b.ctx, x[0], x[1], null);
         ix.batch = false;
         try b.vt.commit(b.ctx);
         ix.log_ptr = Root.of(to);
@@ -495,7 +488,6 @@ pub const Index = struct {
     fn resetWrite(ix: *Index) void {
         ix.chain_tx = .{};
         ix.overlay.clearRetainingCapacity();
-        ix.signers.clearRetainingCapacity();
         _ = ix.ov_arena.reset(.retain_capacity);
         ix.cleared = false;
         ix.resetScratch();
@@ -551,23 +543,6 @@ pub const Index = struct {
         try ix.importEntry(@intCast(n), c, try ix.uniqueOf(s, e), takenOf(e));
         ix.pos.tail_pos += 1;
         return true;
-    }
-
-    /// A signer answer recorded in this write (its pointer set at the commit), unless the store
-    /// holds it already.
-    fn signerRecord(ix: *Index, thread: []const u8, step: i64, i: usize, rec: []const u8) !void {
-        const a = ix.ov_arena.allocator();
-        const name = try signerName(a, thread, step, i);
-        if (try ix.signerFind(ix.scratch(), name)) |held| {
-            if (std.mem.eql(u8, held, rec)) return;
-            return error.SignerDiverged;
-        }
-        try ix.signers.append(ix.gpa, .{ name, try a.dupe(u8, rec) });
-    }
-
-    fn signerFind(ix: *Index, a: std.mem.Allocator, name: []const u8) !?[]u8 {
-        for (ix.signers.items) |x| if (std.mem.eql(u8, x[0], name)) return try a.dupe(u8, x[1]);
-        return ix.backend.vt.pointer(ix.backend.ctx, a, name);
     }
 
     // ------------------------------------------------------------ keys
@@ -1055,8 +1030,6 @@ pub const Index = struct {
         .lastStep = lastStepFn,
         .stateFact = stateFactFn,
         .adoptTail = adoptTailFn,
-        .signerAnswer = signerAnswerFn,
-        .signerRecord = signerRecordFn,
     };
 
     fn lastStepFn(ctx: *anyopaque) anyerror!i64 {
@@ -1368,16 +1341,6 @@ pub const Index = struct {
 
     fn adoptTailFn(ctx: *anyopaque) anyerror!bool {
         return self(ctx).adoptTail();
-    }
-
-    /// The signer's recorded answer for (thread, step, call): this write's, else the store's pointer.
-    fn signerAnswerFn(ctx: *anyopaque, a: std.mem.Allocator, thread: []const u8, step: i64, i: usize) anyerror!?[]u8 {
-        const ix = self(ctx);
-        return ix.signerFind(a, try signerName(ix.scratch(), thread, step, i));
-    }
-
-    fn signerRecordFn(ctx: *anyopaque, thread: []const u8, step: i64, i: usize, rec: []const u8) anyerror!void {
-        return self(ctx).signerRecord(thread, step, i, rec);
     }
 
     // ------------------------------------------------------------ reading it all (dump)

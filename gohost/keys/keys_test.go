@@ -494,3 +494,23 @@ func TestNodeKeyIsNoIdentity(t *testing.T) {
 		}
 	}
 }
+
+// Q-P6: the kernel's direct key function answers getPublicKey (8) and nothing else; the same frame
+// through Answer is answered alike.
+func TestPublicKeyOnly(t *testing.T) {
+	ctx := context.Background()
+	k := mkKeys(t, key(t, "11"), "", 0)
+	id := identity(t, k, "ov")
+	frame := append([]byte{8, 0, 1}, 0xff, 0xff, 0) // identityKey: privileged none, no reason, seekPermission false
+	ans := k.PublicKey(ctx, "ov", frame)
+	if len(ans) != 34 || ans[0] != 0 || !bytes.Equal(ans[1:], id) {
+		t.Fatalf("getPublicKey: %x", ans)
+	}
+	if !bytes.Equal(ans, k.Answer(ctx, "ov", frame)) {
+		t.Fatal("PublicKey and Answer differ on getPublicKey")
+	}
+	for _, code := range []byte{11, 12, 13, 14, 15, 16} {
+		wantRefused(t, fmt.Sprintf("call %d", code), k.PublicKey(ctx, "ov", []byte{code, 0}))
+	}
+	wantRefused(t, "an empty frame", k.PublicKey(ctx, "ov", nil))
+}

@@ -30,8 +30,8 @@ func peerRequest(k *Kernel, s []uint64) error {
 func (k *Kernel) request(op string, v []byte) ([]byte, error) {
 	switch op {
 	case "wallet":
-		// The kernel sends the BRC-100 frame as a dag-cbor byte string and reads one back
-		// (wasm.zig pWallet); Peers.Wallet sees raw frames.
+		// The kernel's door, for a brc104 request: the BRC-100 getPublicKey frame as a dag-cbor
+		// byte string, one read back (wasm.zig pWallet); Peers.Wallet sees raw frames.
 		if k.peers.Wallet == nil {
 			return nil, errors.New("this host answers no wallet")
 		}

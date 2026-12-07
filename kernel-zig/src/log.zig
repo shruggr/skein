@@ -172,6 +172,32 @@ pub fn requestFact(a: std.mem.Allocator, name: []const u8, entry: []const u8) !V
     return rec.value();
 }
 
+/// Design 6 (key work is a launched thread): the facts of signing threads: `kernel/sign/<the
+/// signing thread's id>`.
+pub const SIGN_FACTS = "kernel/sign/";
+
+/// A signing thread's fact — the kernel's request for the host to answer one key operation: its
+/// name `kernel/sign/<the thread, base32>`, its record {kind: "event", event: <the name>, app:
+/// "kernel", thread: <the thread's origin>} — a pointer to the origin (its `sign` frame), never the
+/// frame. Stated when the thread is opened (scheduler.zig signOut), at a step number of its own.
+pub fn signFact(a: std.mem.Allocator, thread: []const u8) !struct { name: []const u8, record: Value } {
+    const name = try std.mem.concat(a, u8, &.{ SIGN_FACTS, try cidm.format(a, thread) });
+    var rec = cbor.MapBuilder.init(a);
+    try rec.put("kind", cbor.string("event"));
+    try rec.put("event", cbor.string(name));
+    try rec.put("app", cbor.string(KERNEL));
+    try rec.put("thread", cbor.cidv(thread));
+    return .{ .name = name, .record = rec.value() };
+}
+
+/// A signing thread's origin (design 6): {kind: "thread", sign: <a BRC-100 request frame>,
+/// launchedBy, input, at, nonce} — no program runs for it; the host's answer ends it.
+pub fn isSignOrigin(o: Value) bool {
+    if (o != .map) return false;
+    if (!std.mem.eql(u8, Value.str(o.get("kind")) orelse "", "thread")) return false;
+    return Value.bytesOf(o.get("sign")) != null and o.get("program") == null;
+}
+
 test "design 2e: a request fact's name is kernel/request/ and the route's address, one leading `/` dropped; no fact's name: null" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -429,21 +455,6 @@ pub fn isGenesis(x: ?Value) bool {
         }
     }
     return true;
-}
-
-/// A signer call a step made (#67: the one recorded call): {kind:
-/// "oracle", thread, step, i, request: bytes (the BRC-100 wire frame),
-/// result: bytes (its answer)}. Replay serves `result` for the call at (thread,
-/// step, i) and never asks a wallet. The kind
-/// keeps the signer's old name, `oracle`: it is part of the format.
-pub fn isSignerCall(x: ?Value) bool {
-    const a = x orelse return false;
-    if (a != .map) return false;
-    if (!std.mem.eql(u8, Value.str(a.get("kind")) orelse return false, "oracle")) return false;
-    if (Value.cidOf(a.get("thread")) == null) return false;
-    if (!Value.isNumber(a.get("step")) or !Value.isNumber(a.get("i"))) return false;
-    if (Value.bytesOf(a.get("request")) == null) return false;
-    return Value.bytesOf(a.get("result")) != null;
 }
 
 /// The genesis a log starts with.

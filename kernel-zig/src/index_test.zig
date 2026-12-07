@@ -605,7 +605,7 @@ test "index: a write's own reads — the overlay over the store's keys: a put, a
     try std.testing.expectEqual(@as(usize, 5), (try s.threads(a)).len);
 }
 
-test "index (R-c4, ruling 3): the signer's answers are pointers of their own — seen by the write that records them, set at its commit, never cleared by a rebuild; rebuildStart clears the keys in one write, `log` kept, the whole log the tail; a writer opened midway finds what is left" {
+test "index (R-c4, ruling 3; format 22: no pointer but `log` and `cursor`): rebuildStart clears the keys in one write, `log` kept, the whole log the tail; a writer opened midway finds what is left" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -617,31 +617,18 @@ test "index (R-c4, ruling 3): the signer's answers are pointers of their own —
     var prev: Value = .null;
     var n: i64 = 0;
     var es: [3][]const u8 = undefined;
-    const ans = try putV(s, a, cbor.string("an oracle record"));
-    const t = try putV(s, a, cbor.string("a thread"));
     for (&es, 0..) |*e, i| {
         e.* = try plainEntry(a, s, &prev, &n, if (i == 0) "e0" else if (i == 1) "e1" else "e2");
         _ = try s.chainOpen(a, try thread(a, @intCast(i), "x"));
-        if (i == 1) {
-            try s.signerRecord(t, 4, 0, ans);
-            try std.testing.expectEqualSlices(u8, ans, (try s.signerAnswer(a, t, 4, 0)).?);
-            try std.testing.expect((try mem.backend().vt.pointer(&mem, a, try index.signerName(a, t, 4, 0))) == null);
-            // The same answer again: nothing more; another for the same call: refused.
-            try s.signerRecord(t, 4, 0, ans);
-            try std.testing.expectError(error.SignerDiverged, s.signerRecord(t, 4, 0, es[0]));
-        }
         try s.cursorSet(n);
         try s.commit();
     }
-    const name = try index.signerName(a, t, 4, 0);
-    try std.testing.expectEqualSlices(u8, ans, (try mem.backend().vt.pointer(&mem, a, name)).?);
     const full = try keyDump(a, mem.backend());
 
-    // The rebuild's first write: the keys cleared but `m‖format`; `log` and the signer's answer kept.
+    // The rebuild's first write: the keys cleared but `m‖format`; `log` kept.
     try ix.rebuildStart();
     try std.testing.expectEqualSlices(u8, es[2], mem.ptr().?);
-    try std.testing.expectEqualSlices(u8, ans, (try mem.backend().vt.pointer(&mem, a, name)).?);
-    try std.testing.expectEqualStrings("6d666f726d6174 = 15\n", try keyDump(a, mem.backend()));
+    try std.testing.expectEqualStrings("6d666f726d6174 = 16\n", try keyDump(a, mem.backend()));
     try std.testing.expectEqual(@as(usize, 3), ix.behind());
     try std.testing.expect((try s.logTip(a)) == null);
     try std.testing.expectEqual(@as(i64, 0), try s.cursorGet());

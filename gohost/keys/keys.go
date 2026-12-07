@@ -1,7 +1,9 @@
 // Package keys is the host's key work (step1-plan.md WP-H4, wp/H4-plan.md). The kernel holds no
 // keys: when its check needs a BRC-104 sender's key as derived for the instance (it verifies the
-// signature itself), or an app's step needs something signed with the instance's key, it hands the
-// host a request in the BRC-100 wallet wire format and gets the answer frame back. Here that wallet is go-sdk's, over the instance's key; go-sdk does all of the key
+// signature itself) it asks the host directly (PublicKey: getPublicKey only); when an app's step
+// needs key work it launches a signing thread (design 6) whose request the host's answerer reads
+// and answers (Answer) as a signed hand-in. Either way the request is a BRC-100 wallet wire frame
+// and the answer its result frame. Here that wallet is go-sdk's, over the instance's key; go-sdk does all of the key
 // work (frame parsing, argument rules, the operation, the answer frame). This package only picks
 // the instance's key, keeps the built wallets in a bounded cache, and turns a go-sdk error into
 // go-sdk's own error frame.
@@ -24,7 +26,7 @@
 //
 // Not here: BRC-103/104
 // handshakes and sessions, reading settings, the dag-cbor wrap of the kernel's `wallet` request
-// (the engine's import), and any gate on the call code (the kernel's `wallet_calls` is the gate).
+// (the engine's import), and the gate on a program's call codes (the kernel's `sign_calls`).
 package keys
 
 import (
@@ -195,9 +197,10 @@ func (k *Keys) Wallet(handle string) (wallet.Interface, error) {
 	return e.w, nil
 }
 
-// Answer answers one kernel `wallet` request for the instance: a BRC-100 request frame in, the
-// BRC-100 result frame out. It never fails: an error (go-sdk's, or the instance's key) is answered
-// with go-sdk's error frame, code 1 — the kernel reads only whether the first byte is zero.
+// Answer answers one BRC-100 request frame for the instance with its result frame: a signing
+// thread's request (design 6, the host's answerer) and the BRC-103/104 module's own key work. It
+// never fails: an error (go-sdk's, or the instance's key) is answered with go-sdk's error frame,
+// code 1.
 func (k *Keys) Answer(ctx context.Context, handle string, frame []byte) []byte {
 	e, err := k.entry(handle)
 	if err == nil {
@@ -207,4 +210,15 @@ func (k *Keys) Answer(ctx context.Context, handle string, frame []byte) []byte {
 		}
 	}
 	return serializer.WriteResultFrame(nil, &wallet.Error{Code: 1, Message: err.Error()})
+}
+
+// PublicKey answers the kernel's one direct key question (Q-P6): its door's, for a brc104 request —
+// the sender's key as derived for the instance (getPublicKey, call 8; kernel-zig door.zig brc104,
+// which verifies the signature itself). Any other call is answered with an error frame: a
+// program's key work is a signing thread, answered through the kernel's log (Answer).
+func (k *Keys) PublicKey(ctx context.Context, handle string, frame []byte) []byte {
+	if len(frame) == 0 || frame[0] != 8 {
+		return serializer.WriteResultFrame(nil, &wallet.Error{Code: 1, Message: "keys: the kernel's direct key question is getPublicKey only (a program's key work is a signing thread)"})
+	}
+	return k.Answer(ctx, handle, frame)
 }

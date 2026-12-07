@@ -41,7 +41,8 @@
 //
 // Imports: `skein_engine` (engine_host.zig), `skein_store` (wasm_store.zig; the chain slice: `source(name)`
 // → a read-only store id over another instance or `chain`), and `skein_peer`:
-// request(op, v) → the answer (blocking: `wallet`, the signer; `chain`, the host's chain service —
+// request(op, v) → the answer (blocking: `wallet`, the door's getPublicKey for a brc104 request (a
+// program's key work is a signing thread, answered through the log); `chain`, the host's chain service —
 // v dag-cbor {op: "validate", beef: bytes} → {pass: {txid: bytes(32)}} | {reject: {status, code,
 // reason}}, or a failure text), notify(op, v) (emit: an event for the host to
 // carry out — a fact a step stated, or the kernel's `kernel/thread/<id>` of a thread that finished
@@ -173,7 +174,7 @@ export fn skein_open(store: u32) i32 {
 }
 
 /// A view: read only, over the host's store `store` (the host's view of the instance's set: its reads
-/// at one snapshot). Its peers: the wallet (the brc104 and signed checks), the chain service (its
+/// at one snapshot). Its peers: the wallet (the brc104 check's getPublicKey), the chain service (its
 /// `chain.beef` check) and say; nothing is emitted from a view.
 export fn skein_open_view(store: u32) i32 {
     if (sess != null) return fail("already open");

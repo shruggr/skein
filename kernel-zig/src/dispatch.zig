@@ -17,7 +17,7 @@
 //                                    the function the entry's step runs (an app's: "<app>.<role>.<fn>"
 //                                    or "<app>.<fn>" for an app with one program, as `on` names one),
 //                                    or a kernel operation (request rows only: objects, head, route,
-//                                    grant — role "root" — or claim — role "user"). Every row names one
+//                                    grant — role "root" — or claim, sign — role "user"). Every row names one
 //        …}                          a handler's own settings, carried to it as `row`
 //
 // (The chain slice, 2026-12-05: `callback`, `answer` and `service` are no row fields any more — a
@@ -45,7 +45,8 @@ const Value = cbor.Value;
 pub const Kind = enum { request, event, read };
 
 /// The kernel's operations a request row's handler may name (`kernel.<op>`).
-pub const kernel_ops = [_][]const u8{ "objects", "head", "route", "grant", "claim" };
+/// `sign` (design 6): the host's answer to a signing thread (scheduler.zig signCheck, signAnswer).
+pub const kernel_ops = [_][]const u8{ "objects", "head", "route", "grant", "claim", "sign" };
 
 pub const Row = struct {
     kind: Kind,
@@ -161,12 +162,15 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
     const h = Value.str(v.get("handler")) orelse return try a.dupe(u8, "handler: \"<app>.<fn>\" or \"kernel.<op>\"");
     if (std.mem.startsWith(u8, h, "kernel.")) {
         const op = h["kernel.".len..];
-        if (!isKernelOp(op)) return try std.fmt.allocPrint(a, "handler {s}: a kernel operation is objects, head, route, grant or claim", .{try json.quoted(a, h)});
+        if (!isKernelOp(op)) return try std.fmt.allocPrint(a, "handler {s}: a kernel operation is objects, head, route, grant, claim or sign", .{try json.quoted(a, h)});
         if (kind != .request) return try a.dupe(u8, "handler: a kernel operation is a request row's");
         if (n_checks > 0) return try a.dupe(u8, "checks: a kernel row has none (its operation checks the request itself)");
         const role = Value.str(v.get("role")).?;
         if (std.mem.eql(u8, op, "claim")) {
             if (!std.mem.eql(u8, role, grants.USER)) return try a.dupe(u8, "role: the claim's row names user (any proven sender)");
+        } else if (std.mem.eql(u8, op, "sign")) {
+            // Design 6: the instance's own key signs the answer; the kernel checks that sender itself.
+            if (!std.mem.eql(u8, role, grants.USER)) return try a.dupe(u8, "role: the sign row names user (the kernel checks the sender is the instance's own key)");
         } else if (!std.mem.eql(u8, role, grants.ROOT)) return try std.fmt.allocPrint(a, "role: kernel.{s} is gated by root", .{op});
     } else if (fnRef(h) == null) return try std.fmt.allocPrint(a, "handler {s}: \"<app>.<fn>\" or \"kernel.<op>\"", .{try json.quoted(a, h)});
     if (kind == .request) {

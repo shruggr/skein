@@ -7,7 +7,7 @@
         // The SDK (shruggr/skein-sdk, #75): the codecs. -Dwallet=false (sdkImports in build.zig).
         // skein next (WP-S2): the local skein-sdk worktree (branch `next`), a path dependency for
         // this build, as the app repos' `next`; the URL+hash pin is restored at release time.
-        .skein_sdk = .{ .path = "../../wt-skein-sdk-next" },
+        .skein_sdk = .{ .path = "../../wt-skein-sdk-sign" },
     },
     .paths = .{
         "build.zig",

@@ -180,6 +180,7 @@ type Host struct {
 	started map[string]bool
 	stateOp sync.Mutex
 	sink    func(handle string, ns []pool.Notice) // the pool's one sink (stopped.go raises host notices on it)
+	sg      *signer                               // the signing answerer (sign.go)
 
 	// The host instance (hosting.go): its handle; the loop that follows its facts after the start.
 	hostHandle    string
@@ -213,7 +214,7 @@ func Start(ctx context.Context, c Config) (*Host, error) {
 		c.HostInstance = DefaultHostInstance
 	}
 	h := &Host{c: c, log: c.Log, hostHandle: c.HostInstance, hostingWake: make(chan struct{}, 1),
-		running: map[string][]string{}, started: map[string]bool{}}
+		running: map[string][]string{}, started: map[string]bool{}, sg: newSigner()}
 	if h.log == nil {
 		h.log = slog.Default()
 	}
@@ -273,13 +274,14 @@ func (h *Host) start(ctx context.Context) error {
 	}
 	// 5. The pool, the maker, the follower, the front, through one sink.
 	hook := c.Notices // H1: a product's, after the stock consumers
-	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.Answer, Log: h.log, Stopped: h.Stopped,
+	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.PublicKey, Log: h.log, Stopped: h.Stopped,
 		Chain: h.svc,
 		Notices: func(handle string, ns []pool.Notice) {
 			if h.fl != nil {
 				h.fl.Notices(handle, ns) // a subscription stated; a fact a subscription follows changed
 			}
 			h.fr.Notices(handle, ns)     // a thread finished (`kernel/thread/…`) → the waiting request
+			h.signNotices(handle, ns)    // a signing thread launched (`kernel/sign/…`) → its answer, off this path
 			h.hostingNotices(handle, ns) // the host instance's facts → the hosting loop
 			if hook != nil {
 				hook(handle, ns)
@@ -440,9 +442,11 @@ func (h *Host) Stop(ctx context.Context) error {
 	return h.stopErr
 }
 
-// close: the hosting loop, the follower, the pool, the kernel, the store, as far as they were opened.
+// close: the signing answers, the hosting loop, the follower, the pool, the kernel, the store, as far as
+// they were opened.
 func (h *Host) close() error {
 	var errs []error
+	h.stopSigning() // after the HTTP grace (a request in it may await a signing thread), before the pool
 	if h.hostingCancel != nil {
 		h.hostingCancel()
 		h.hostingDone.Wait()

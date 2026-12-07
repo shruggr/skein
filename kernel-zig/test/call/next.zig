@@ -18,6 +18,10 @@
 //!               call, {status: 200, body: dag-cbor {rows} | {error}}
 //!   srckeep     a check: srcevents' read; no row → the same refusal; else the last row's record put
 //!               as this instance's own block and named: {pass: {blocks: [<its CID>]}}
+//!   signin      design 6: sign(<arg's frame, else the request's body>) from an in-VM call — from a
+//!               step, stdout the signing thread's identity; from a check, {reject: {status: 418,
+//!               code: "ERR_SIGN", reason: <the import's error>}}; from a read, {status: 200, body:
+//!               dag-cbor {error}}
 //! As a step (input kind "step"), by `args.fn`:
 //!   handle      {status: 200, type: "application/cbor", body: dag-cbor {path, caller?, body?}};
 //!               path /spend advances next/spent; path /ping emits the fact next/ping; path /watch
@@ -43,6 +47,11 @@
 //!   event       an event row's handler (a ping route's): advances next/event to the package
 //!   srcstep     the `events` import from a step with the row's `frame` (default as srcevents):
 //!               answers {rows} | {error}
+//!   sign        design 6: sign(<the request's body: a BRC-100 request frame>) — with the row's
+//!               `incall`, through an in-VM call of this program's `signin` — → the signing thread;
+//!               refused: answers {error}; with the row's `nowait`, answers {thread}; else awaits it
+//!               and, resumed, answers the `resolved` entry {thread, state, result, error}
+//!   oldwallet   calls the old `wallet` import: answers with what it returned (52: no such import)
 const std = @import("std");
 const cbor = @import("cbor");
 const Value = cbor.Value;
@@ -62,6 +71,8 @@ const sk = struct {
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
     extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn call(prog: [*]const u8, prog_len: u32, func: [*]const u8, func_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn sign(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn wallet(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
 };
 
 /// The step's own `events` read of next/ping (`latest` or every row): the rows' `v`, in order.
@@ -438,6 +449,43 @@ pub fn main() u8 {
         answer(a, seenValue(a, eventsWith(a, frameOf(args))));
         return 0;
     }
+    if (std.mem.eql(u8, func, "sign")) {
+        if (in.get("resolved")) |rs| {
+            answer(a, rs.array[0]);
+            return 0;
+        }
+        const frame = Value.bytesOf(args.get("body")) orelse fail("sign: no body");
+        var t: []u8 = undefined;
+        if (row.get("incall") != null) {
+            const prog = Value.cidOf(row.get("prog")) orelse fail("the row names no prog");
+            const f = "signin";
+            const arg = cbor.encode(a, wrap(a, "frame", .{ .bytes = frame })) catch fail("encode");
+            const n = sk.call(prog.ptr, @intCast(prog.len), f.ptr, f.len, arg.ptr, @intCast(arg.len), &scratch, 0);
+            if (n < 0) {
+                answer(a, wrap(a, "error", cbor.string(lastError())));
+                return 0;
+            }
+            t = result(a, n, "call");
+        } else {
+            const n = sk.sign(frame.ptr, @intCast(frame.len), &scratch, 0);
+            if (n < 0) {
+                answer(a, wrap(a, "error", cbor.string(lastError())));
+                return 0;
+            }
+            t = result(a, n, "sign");
+        }
+        if (row.get("nowait") != null) {
+            answer(a, wrap(a, "thread", cbor.cidv(t)));
+            return 0;
+        }
+        if (sk.await(t.ptr, @intCast(t.len)) < 0) fail("await");
+        fail("await returned");
+    }
+    if (std.mem.eql(u8, func, "oldwallet")) {
+        const f = [_]u8{ 8, 0, 1, 0, 0xff, 0 };
+        answer(a, wrap(a, "wallet", cbor.int(sk.wallet(&f, f.len, &scratch, 0))));
+        return 0;
+    }
     fail("no such fn");
 }
 
@@ -504,6 +552,26 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
     } else if (std.mem.eql(u8, func, "awaitin")) {
         const name = "next/ping";
         if (sk.await(name.ptr, name.len) < 0) write(a, wrap(a, "refused", cbor.string(lastError()))) else write(a, wrap(a, "accepted", Value.null));
+    } else if (std.mem.eql(u8, func, "signin")) {
+        const frame = Value.bytesOf(arg.get("frame")) orelse Value.bytesOf(arg.get("body")) orelse "";
+        const n = sk.sign(frame.ptr, @intCast(frame.len), &scratch, 0);
+        if (n >= 0) {
+            std.Io.File.stdout().writeStreamingAll(io(), result(a, n, "sign")) catch {};
+            return 0;
+        }
+        const why = a.dupe(u8, lastError()) catch fail("oom");
+        if (in.get("check") != null) {
+            var r = cbor.MapBuilder.init(a);
+            r.put("status", cbor.int(418)) catch fail("oom");
+            r.put("code", cbor.string("ERR_SIGN")) catch fail("oom");
+            r.put("reason", cbor.string(why)) catch fail("oom");
+            write(a, wrap(a, "reject", r.value()));
+        } else {
+            var m = cbor.MapBuilder.init(a);
+            m.put("status", cbor.int(200)) catch fail("oom");
+            m.put("body", .{ .bytes = cbor.encode(a, wrap(a, "error", cbor.string(why))) catch fail("encode") }) catch fail("oom");
+            write(a, m.value());
+        }
     } else if (std.mem.eql(u8, func, "fakepass")) {
         write(a, wrap(a, "pass", wrap(a, "txid", .{ .bytes = &([_]u8{7} ** 32) })));
     } else if (std.mem.eql(u8, func, "read")) {

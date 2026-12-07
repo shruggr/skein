@@ -164,10 +164,6 @@ pub const VTable = struct {
     /// A rebuild under way (index.zig): the next entry the log holds beyond the index, into the
     /// write (its processing the caller's, in the same write); false: none.
     adoptTail: *const fn (ctx: *anyopaque) anyerror!bool,
-    /// The signer's recorded answer for (thread, step, call): its {kind: "oracle"} record's CID, or null.
-    signerAnswer: *const fn (ctx: *anyopaque, a: std.mem.Allocator, thread: []const u8, step: i64, i: usize) anyerror!?[]u8,
-    /// A signer answer recorded by this write (kept outside the index: a replay cannot make it again).
-    signerRecord: *const fn (ctx: *anyopaque, thread: []const u8, step: i64, i: usize, rec: []const u8) anyerror!void,
 };
 
 pub const Store = struct {
@@ -256,12 +252,6 @@ pub const Store = struct {
     }
     pub fn adoptTail(s: Store) !bool {
         return s.vt.adoptTail(s.ctx);
-    }
-    pub fn signerAnswer(s: Store, a: std.mem.Allocator, thread: []const u8, step: i64, i: usize) !?[]u8 {
-        return s.vt.signerAnswer(s.ctx, a, thread, step, i);
-    }
-    pub fn signerRecord(s: Store, thread: []const u8, step: i64, i: usize, rec: []const u8) !void {
-        return s.vt.signerRecord(s.ctx, thread, step, i, rec);
     }
     pub fn events(s: Store, a: std.mem.Allocator, q: EventsQuery) ![]EventRow {
         return s.vt.events(s.ctx, a, q);

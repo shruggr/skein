@@ -18,6 +18,7 @@ const authfetch = @import("authfetch.zig");
 const signer = @import("signer.zig");
 const session = @import("session.zig");
 const dispatch = @import("dispatch.zig");
+const brc100 = @import("brc100");
 const Value = cbor.Value;
 const Secp = std.crypto.ecc.Secp256k1;
 
@@ -632,14 +633,13 @@ const World = struct {
     }
 
     /// The log replayed into `into` (an empty Mem) by `copyLog` (below): the modules first, then
-    /// entry by entry, each processed in its own write; no wallet, the signer's answers from this store.
+    /// entry by entry, each processed in its own write; no wallet, nothing asked of a host (design
+    /// 6: a signing thread's answer is an entry of the log).
     fn replayInto(w: *World, into: *Mem) !void {
         const ix2 = try index.Index.init(testing.allocator, into.backend(), false);
         defer ix2.deinit();
         const rt2 = try scheduler.Runtime.init(testing.allocator, ix2.store(), w.run, .{ .ctx = w });
         defer rt2.deinit();
-        rt2.witness = try scheduler.Witness.from(testing.allocator, w.store());
-        defer rt2.witness.?.deinit();
         try rt2.start();
         var it = w.mem.blocks.iterator();
         while (it.next()) |e| if (cidm.codecOf(e.key_ptr.*) == cidm.RAW) try ix2.store().putBlock(e.key_ptr.*, e.value_ptr.*);
@@ -2509,7 +2509,7 @@ test "K6b-1 skein_boot: the default image alone, and the overlay — booted, ope
     k.close();
 }
 
-test "K6b-2 skein_boot: signer + wallet + swap with a root row — rows, programs, calls, services" {
+test "K6b-2 skein_boot: signer + wallet + swap with a root row and the /kernel/sign row — rows, programs, calls, services" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2521,7 +2521,8 @@ test "K6b-2 skein_boot: signer + wallet + swap with a root row — rows, program
     const apps = [_]br.AppFiles{ try bt.entry(a, &src, "signer"), try bt.entry(a, &src, "wallet"), try bt.entry(a, &src, "swap") };
     var swap = try bt.image(a, &src,
         \\{"install": ["../signer", "../wallet", "../swap"],
-        \\ "routes": [{"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "amm.config.serve", "root": "www", "index": "index.html"}]}
+        \\ "routes": [{"kind": "request", "path": "/kernel/sign", "role": "user", "handler": "kernel.sign"},
+        \\            {"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "amm.config.serve", "root": "www", "index": "index.html"}]}
     );
     const x2 = try booted(try bootInto(a, k.run, &d2, &src, try bootArgs(a, swap.items(), &apps)));
     try expectWriterAt(a, &k, &d2, x2);
@@ -2533,6 +2534,9 @@ test "K6b-2 skein_boot: signer + wallet + swap with a root row — rows, program
     const rows = (try dispatch.current(a, k.store())).?;
     const last = rows[rows.len - 1].value;
     try testing.expectEqualStrings("www", Value.str(last.get("root")).?);
+    // Q-P2 (design 6): an image installing the signer app carries the answer row /kernel/sign (an app's
+    // own rows cannot name a kernel handler).
+    try testing.expectEqualStrings("kernel.sign", Value.str(rows[rows.len - 2].value.get("handler")).?);
     try testing.expectEqualStrings("index.html", Value.str(last.get("index")).?);
     k.close();
 }
@@ -3566,7 +3570,7 @@ test "chain slice (K-4): a ping from another instance — its fact's version is 
     try testing.expect(std.mem.order(u8, (try w.store().taken(a, "peer", "next/ping")).?.version, v1) == .gt);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 21 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 22 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -3591,7 +3595,7 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 21), (try cbor.decode(a, f)).int);
+    try testing.expectEqual(@as(i128, 22), (try cbor.decode(a, f)).int);
 }
 
 test "chain slice (K-4): a replay of a log with submit and ping entries, and a rebuild in place, reproduce the same keys — the taken map with them; no source read, the chain not asked" {
@@ -4580,3 +4584,432 @@ test "design 2e: exactly once across replay and rebuild — the request facts, t
     try testing.expectEqual(@as(usize, 2), (try factsNamed(w, "kernel/request/ping")).len);
     try testing.expectEqual(@as(usize, 3), (try factsNamed(w, "listen/heard")).len);
 }
+
+// ---------------------------------------------------------------- design 6: key work is a launched thread
+//
+// The tests below are named by the guarantee each proves (plan-signing-thread.md, H). The test
+// program `next` holds the kernel service `signer` here and calls `sign` itself (the signer app's
+// place: its purpose check is the signer app's, skein-signer); the host is played by the test,
+// which answers with the instance's own key.
+
+const SIGN_PROTOCOL = "certificate signature";
+const SIGNED_DATA = "the certificate's bytes";
+
+fn signRows(a: std.mem.Allocator, answer_row: bool) ![]const Value {
+    const T = Value{ .bool = true };
+    var rs = std.array_list.Managed(Value).init(a);
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/sign") }, .{ "role", S("user") }, .{ "handler", S("next.main.sign") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/sign-nowait") }, .{ "role", S("user") }, .{ "handler", S("next.main.sign") }, .{ "nowait", T } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/sign-incall") }, .{ "role", S("user") }, .{ "handler", S("next.main.sign") }, .{ "incall", T } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/oldwallet") }, .{ "role", S("user") }, .{ "handler", S("next.main.oldwallet") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/signcheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.signin"}) }, .{ "handler", S("next.main.handle") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/signread") }, .{ "role", S("anyone") }, .{ "handler", S("next.main.signin") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/route") }, .{ "role", S("root") }, .{ "handler", S("kernel.route") } }));
+    if (answer_row) try rs.append(try signAnswerRow(a));
+    return rs.items;
+}
+
+/// The kernel row the host's answers come in at (design 6): `/kernel/sign`, role user (the kernel
+/// checks the sender is the instance's own key).
+fn signAnswerRow(a: std.mem.Allocator) !Value {
+    return row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/sign") }, .{ "role", S("user") }, .{ "handler", S("kernel.sign") } });
+}
+
+/// `service`: the app `next` holds the kernel service `signer`; `answer_row`: the image carries
+/// `/kernel/sign`.
+fn signWorld(service: bool, answer_row: bool) !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sv: ?Value = if (service) try row(a, &.{.{ "next", try strs(a, &.{grants.SIGNER}) }}) else null;
+    return World.initFull(testing.allocator, try signRows(a, answer_row), true, &.{}, sv);
+}
+
+fn sigFrame(a: std.mem.Allocator) ![]u8 {
+    return brc100.encode(a, .{ .op = .create_signature, .level = 2, .protocol = SIGN_PROTOCOL, .key_id = "k1", .counterparty = .anyone, .data = SIGNED_DATA });
+}
+
+fn encFrame(a: std.mem.Allocator) ![]u8 {
+    return brc100.encode(a, .{ .op = .encrypt, .level = 2, .protocol = "certificate field encryption", .key_id = "f1", .counterparty = .{ .key = kk().stranger.public }, .data = "a field" });
+}
+
+/// The instance's wallet's answer to sigFrame over `data` (the right data: SIGNED_DATA).
+fn sigAnswer(a: std.mem.Allocator, data: []const u8) ![]u8 {
+    var buf: [80]u8 = undefined;
+    return brc100.okFrame(a, try kk().instance.signAnyone(&buf, SIGN_PROTOCOL, "k1", data));
+}
+
+/// The host's hand-in of `frame` for the signing thread `thread`, signed by `by` (the instance: its
+/// own key) under the `signed` scheme: POST /kernel/sign {thread, frame}.
+fn handIn(a: std.mem.Allocator, by: Key, thread: []const u8, frame: []const u8, nonce: []const u8) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("thread", cbor.cidv(thread));
+    try m.put("frame", .{ .bytes = frame });
+    return signedBy(a, by, "/kernel/sign", try cbor.encode(a, m.value()), nonce);
+}
+
+fn tipValue(w: *World, t: []const u8) !Value {
+    return (try w.store().get(w.a(), (try w.store().chainTip(w.a(), t)).?)).?;
+}
+
+const SignAsk = struct { t: []const u8, s: []const u8, entry: []const u8 };
+
+/// A request at `path` whose handler signs `frame` and awaits the signing thread: the request's
+/// thread, waiting, and the signing thread it awaits.
+fn askSign(w: *World, path: []const u8, frame: []const u8, nonce: []const u8) !SignAsk {
+    const c = try w.arrive(try signedBy(w.a(), kk().stranger, path, frame, nonce));
+    try testing.expectEqualStrings("waiting", c.state);
+    const t = c.thread.?;
+    const tip = try tipValue(w, t);
+    return .{ .t = t, .s = Value.cidOf(tip.get("awaits").?.array[0]).?, .entry = c.entry };
+}
+
+/// The notices of `kernel/sign/<s>` the host was handed.
+fn signNotices(w: *World, s: []const u8) ![]scheduler.Outgoing {
+    const name = try std.mem.concat(w.a(), u8, &.{ logm.SIGN_FACTS, try cidm.format(w.a(), s) });
+    var out: std.ArrayListUnmanaged(scheduler.Outgoing) = .empty;
+    for (w.notices.items) |o| if (std.mem.eql(u8, o.address, name)) try out.append(w.a(), o);
+    return out.items;
+}
+
+/// The answer of the request thread `t` (its last update's stdout), decoded.
+fn threadAnswer(w: *World, t: []const u8) !Value {
+    const r = try w.rt.answerOf(w.a(), t);
+    return bodyOf(w.a(), r.answer);
+}
+
+test "design 6, S1 \"key work is a launched thread\": a step's `sign` returns the identity of a thread, no answer; the step awaits it and ends waiting; the thread's origin carries the frame and no program; its request, the fact kernel/sign/<it> {thread} (a pointer, not the frame), reaches the host after the save; the old `wallet` import is not bound" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    w.rt.peers.emit = World.emit_;
+    const frame = try sigFrame(a);
+    const before = w.notices.items.len;
+    const x = try askSign(w, "/sign", frame, "s1");
+    // The origin: {kind: thread, sign: <the frame>, launchedBy: the request's thread, input, at, nonce}.
+    const o = (try w.store().get(a, x.s)).?;
+    try testing.expect(logm.isSignOrigin(o));
+    try testing.expectEqualSlices(u8, frame, Value.bytesOf(o.get("sign")).?);
+    try testing.expect(o.get("program") == null);
+    try testing.expectEqualSlices(u8, x.t, Value.cidOf(o.get("launchedBy")).?);
+    // Waiting: no update, in the unstepped range; the launcher waits on it.
+    try testing.expectEqualSlices(u8, x.s, (try w.store().chainTip(a, x.s)).?);
+    var found = false;
+    for (try w.store().unstepped(a)) |u| if (std.mem.eql(u8, u, x.s)) {
+        found = true;
+    };
+    try testing.expect(found);
+    // Its request went to the host once, after the save: {kind: event, event, app: kernel, thread}.
+    const ns = try signNotices(w, x.s);
+    try testing.expectEqual(@as(usize, 1), ns.len);
+    try testing.expect(w.notices.items.len > before);
+    const rec = try cbor.decode(a, ns[0].message);
+    try testing.expectEqualStrings("kernel", Value.str(rec.get("app")).?);
+    try testing.expectEqualSlices(u8, x.s, Value.cidOf(rec.get("thread")).?);
+    try testing.expect(rec.get("frame") == null);
+    try testing.expectEqual(@as(usize, 1), (try factsNamed(w, try std.mem.concat(a, u8, &.{ logm.SIGN_FACTS, try cidm.format(a, x.s) }))).len);
+    // The old import: not bound (an unknown import answers 52, ENOSYS); the host was asked nothing.
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/oldwallet", "", "s1w"));
+    try testing.expectEqual(@as(i128, 52), Value.intOf((try bodyOf(a, c.answer)).get("wallet")).?);
+    try testing.expectEqual(@as(usize, 0), w.wallet.calls);
+}
+
+test "design 6, S1: an in-VM callee's `sign` (the signer app's place) launches for the step that called it; the step awaits it as its own" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    const x = try askSign(w, "/sign-incall", try sigFrame(a), "s1c");
+    const o = (try w.store().get(a, x.s)).?;
+    try testing.expect(logm.isSignOrigin(o));
+    try testing.expectEqualSlices(u8, x.t, Value.cidOf(o.get("launchedBy")).?);
+    const c = try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "s1ca"));
+    try testing.expectEqualStrings("kernel", c.state);
+    try testing.expectEqualStrings("finished", Value.str((try tipValue(w, x.t)).get("state")).?);
+}
+
+test "design 6, S3 \"what the kernel can check, it checks\": a createSignature under counterparty anyone, signed by the instance's key, verifies against it — the entry's door says verified, the signing thread ends finished with {frame, check}, kernel/thread/<it> is stated, and the launcher resumes in the same write with `resolved`" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    w.rt.peers.emit = World.emit_;
+    const x = try askSign(w, "/sign", try sigFrame(a), "s3");
+    const ans = try sigAnswer(a, SIGNED_DATA);
+    const c = try w.arrive(try handIn(a, kk().instance, x.s, ans, "s3a"));
+    try testing.expectEqualStrings("kernel", c.state);
+    const done = (try bodyOf(a, c.answer)).get("done").?;
+    try testing.expectEqualSlices(u8, x.s, Value.cidOf(done.get("thread")).?);
+    try testing.expectEqualStrings("finished", Value.str(done.get("state")).?);
+    // The verdict in the entry's door.
+    const e = (try w.store().get(a, c.entry)).?;
+    try testing.expectEqualStrings("verified", Value.str(e.get("door").?.get("sign")).?);
+    // The signing thread's one update.
+    const st = try tipValue(w, x.s);
+    try testing.expectEqualStrings("finished", Value.str(st.get("state")).?);
+    try testing.expectEqualSlices(u8, ans, Value.bytesOf(st.get("result").?.get("frame")).?);
+    try testing.expectEqualStrings("verified", Value.str(st.get("result").?.get("check")).?);
+    try testing.expectEqualSlices(u8, c.entry, Value.cidOf(st.get("input")).?);
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(x.s));
+    // The launcher resumed in this write: finished, answering the `resolved` entry.
+    try testing.expectEqualStrings("finished", Value.str((try tipValue(w, x.t)).get("state")).?);
+    try testing.expectEqualSlices(u8, c.entry, Value.cidOf((try tipValue(w, x.t)).get("input")).?);
+    const r = try threadAnswer(w, x.t);
+    try testing.expectEqualSlices(u8, x.s, Value.cidOf(r.get("thread")).?);
+    try testing.expectEqualStrings("finished", Value.str(r.get("state")).?);
+    try testing.expectEqualSlices(u8, ans, Value.bytesOf(r.get("result").?.get("frame")).?);
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(x.t));
+    // A getPublicKey under counterparty anyone (computed by the SDK, but asked here): checked as well.
+    const pk = try brc100.encode(a, .{ .op = .get_public_key, .level = 2, .protocol = SIGN_PROTOCOL, .key_id = "k1", .counterparty = .anyone, .for_self = true });
+    const y = try askSign(w, "/sign", pk, "s3k");
+    const want = (try secp.anyoneKey(&kk().instance.public, "2-certificate signature-k1")).toCompressedSec1();
+    const ck = try w.arrive(try handIn(a, kk().instance, y.s, try brc100.okFrame(a, &want), "s3ka"));
+    try testing.expectEqualStrings("verified", Value.str((try w.store().get(a, ck.entry)).?.get("door").?.get("sign")).?);
+    try testing.expectEqualStrings("finished", Value.str((try tipValue(w, y.s)).get("state")).?);
+}
+
+test "design 6 (never stated good on a failed verify): a returned signature that does not verify against the instance's key is admitted, its door says failed; the signing thread ends errored; the launcher resumes with the error; no fact states it finished" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    const x = try askSign(w, "/sign", try sigFrame(a), "s7");
+    const c = try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, "other bytes"), "s7a"));
+    try testing.expectEqualStrings("failed", Value.str((try w.store().get(a, c.entry)).?.get("door").?.get("sign")).?);
+    const st = try tipValue(w, x.s);
+    try testing.expectEqualStrings("errored", Value.str(st.get("state")).?);
+    try testing.expectEqualStrings("the answer does not verify against the instance's key", Value.str(st.get("error").?.get("message")).?);
+    const r = try threadAnswer(w, x.t);
+    try testing.expectEqualStrings("errored", Value.str(r.get("state")).?);
+    try testing.expectEqualStrings("the answer does not verify against the instance's key", Value.str(r.get("error").?.get("message")).?);
+    const fact = try factsNamed(w, try std.mem.concat(a, u8, &.{ logm.THREAD_FACTS, try cidm.format(a, x.s) }));
+    try testing.expectEqual(@as(usize, 1), fact.len);
+    try testing.expectEqualStrings("errored", Value.str((try w.store().get(a, fact[0].record)).?.get("state")).?);
+    // The same for a key that is not the instance's anyone child.
+    const pk = try brc100.encode(a, .{ .op = .get_public_key, .level = 2, .protocol = SIGN_PROTOCOL, .key_id = "k1", .counterparty = .anyone, .for_self = true });
+    const y = try askSign(w, "/sign", pk, "s7k");
+    const ck = try w.arrive(try handIn(a, kk().instance, y.s, try brc100.okFrame(a, &kk().stranger.public), "s7ka"));
+    try testing.expectEqualStrings("failed", Value.str((try w.store().get(a, ck.entry)).?.get("door").?.get("sign")).?);
+    try testing.expectEqualStrings("errored", Value.str((try tipValue(w, y.s)).get("state")).?);
+}
+
+test "design 6, S3 \"an answer the kernel cannot check is recorded as the host's answer\": encrypt under another party — the door says host, the signing thread ends finished with the host's frame; the wallet's own error ends it errored with the wallet's message" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    const x = try askSign(w, "/sign", try encFrame(a), "s6");
+    const ans = try brc100.okFrame(a, "the ciphertext");
+    const c = try w.arrive(try handIn(a, kk().instance, x.s, ans, "s6a"));
+    try testing.expectEqualStrings("host", Value.str((try w.store().get(a, c.entry)).?.get("door").?.get("sign")).?);
+    const st = try tipValue(w, x.s);
+    try testing.expectEqualStrings("finished", Value.str(st.get("state")).?);
+    try testing.expectEqualStrings("host", Value.str(st.get("result").?.get("check")).?);
+    try testing.expectEqualSlices(u8, ans, Value.bytesOf((try threadAnswer(w, x.t)).get("result").?.get("frame")).?);
+    // A signature under counterparty self (Q-O2): served, recorded as the host's answer.
+    const self_sig = try brc100.encode(a, .{ .op = .create_signature, .level = 2, .protocol = SIGN_PROTOCOL, .key_id = "k1", .counterparty = .self, .data = SIGNED_DATA });
+    const z = try askSign(w, "/sign", self_sig, "s6s");
+    const cz = try w.arrive(try handIn(a, kk().instance, z.s, try sigAnswer(a, "anything"), "s6sa"));
+    try testing.expectEqualStrings("host", Value.str((try w.store().get(a, cz.entry)).?.get("door").?.get("sign")).?);
+    try testing.expectEqualStrings("finished", Value.str((try tipValue(w, z.s)).get("state")).?);
+    // The wallet's error frame.
+    const y = try askSign(w, "/sign", try encFrame(a), "s6e");
+    const ce = try w.arrive(try handIn(a, kk().instance, y.s, try brc100.errorFrame(a, 1, "no such key"), "s6ea"));
+    try testing.expectEqualStrings("host", Value.str((try w.store().get(a, ce.entry)).?.get("door").?.get("sign")).?);
+    const ey = try tipValue(w, y.s);
+    try testing.expectEqualStrings("errored", Value.str(ey.get("state")).?);
+    try testing.expectEqualStrings("no such key", Value.str(ey.get("error").?.get("message")).?);
+    try testing.expectEqualStrings("no such key", Value.str((try threadAnswer(w, y.t)).get("error").?.get("message")).?);
+}
+
+test "design 6, S3 \"the answer is checked before it is written\": an answer not signed by the instance's own key, for a thread that is no signing thread, a malformed frame, or a second answer for one thread is refused at CHECK, nothing written" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    const x = try askSign(w, "/sign", try sigFrame(a), "s8");
+    const good = try sigAnswer(a, SIGNED_DATA);
+    const tip0 = try w.tip();
+    const Case = struct { rec: Value, status: i128, code: []const u8 };
+    const cases = [_]Case{
+        // Signed by another key: not the key holder the request went to.
+        .{ .rec = try handIn(a, kk().stranger, x.s, good, "r1"), .status = 403, .code = "ERR_FORBIDDEN" },
+        // Unsigned: the row is role user (a proven sender).
+        .{ .rec = try plain(a, "/kernel/sign", "x"), .status = 401, .code = "ERR_UNAUTHORIZED" },
+        // A thread that is not a signing thread (the launcher itself).
+        .{ .rec = try handIn(a, kk().instance, x.t, good, "r2"), .status = 400, .code = "ERR_KERNEL_OP" },
+        // A frame that is no result of createSignature (a 33-byte key).
+        .{ .rec = try handIn(a, kk().instance, x.s, try brc100.okFrame(a, &kk().instance.public), "r3"), .status = 400, .code = "ERR_KERNEL_OP" },
+        // No frame.
+        .{ .rec = try signedBy(a, kk().instance, "/kernel/sign", try cbor.encode(a, try row(a, &.{.{ "thread", cbor.cidv(x.s) }})), "r4"), .status = 400, .code = "ERR_KERNEL_OP" },
+    };
+    for (cases) |cs| {
+        const r = try w.check(cs.rec);
+        try testing.expect(r == .refused);
+        try testing.expectEqual(cs.status, r.refused.status);
+        try testing.expectEqualStrings(cs.code, r.refused.code.?);
+        try testing.expectEqualSlices(u8, tip0, try w.tip());
+    }
+    try testing.expectEqualSlices(u8, x.s, (try w.store().chainTip(a, x.s)).?);
+    // The good answer, then a second for the same thread: refused (it waits no more).
+    _ = try w.arrive(try handIn(a, kk().instance, x.s, good, "r5"));
+    const tip1 = try w.tip();
+    const r = try w.check(try handIn(a, kk().instance, x.s, good, "r6"));
+    try testing.expect(r == .refused);
+    try testing.expectEqual(@as(i128, 409), r.refused.status);
+    try testing.expectEqualStrings("ERR_NOT_WAITING", r.refused.code.?);
+    try testing.expectEqualSlices(u8, tip1, try w.tip());
+    // A READY for a sign row without its verdict, or with one outside verified | failed | host: invalid.
+    const y = try askSign(w, "/sign", try sigFrame(a), "s8b");
+    const ok = try w.check(try handIn(a, kk().instance, y.s, good, "r7"));
+    var no = cbor.MapBuilder.init(a);
+    for (ok.ready.map) |e| if (!std.mem.eql(u8, e.key, "sign")) try no.put(e.key, e.value);
+    try testing.expect((try w.commit(no.value())) == .invalid);
+    try no.put("sign", S("trusted"));
+    try testing.expect((try w.commit(no.value())) == .invalid);
+}
+
+test "design 6, S3 \"external events come through routes\": without the row /kernel/sign the answer is refused and the thread waits; root adds the row, the answer is admitted and states kernel/request/kernel/sign" {
+    const w = try signWorld(true, false);
+    defer w.deinit();
+    const a = w.a();
+    const x = try askSign(w, "/sign", try sigFrame(a), "s9");
+    const ans = try sigAnswer(a, SIGNED_DATA);
+    const r = try w.check(try handIn(a, kk().instance, x.s, ans, "s9a"));
+    try testing.expect(r == .refused);
+    try testing.expectEqual(@as(i128, 404), r.refused.status);
+    try testing.expectEqualSlices(u8, x.s, (try w.store().chainTip(a, x.s)).?);
+    var body = cbor.MapBuilder.init(a);
+    try body.put("op", S("add"));
+    try body.put("row", try signAnswerRow(a));
+    _ = try w.arrive(try signedBy(a, kk().root, "/kernel/route", try cbor.encode(a, body.value()), "s9r"));
+    _ = try w.arrive(try handIn(a, kk().instance, x.s, ans, "s9b"));
+    try testing.expectEqualStrings("finished", Value.str((try tipValue(w, x.s)).get("state")).?);
+    try testing.expectEqual(@as(usize, 1), (try factsNamed(w, "kernel/request/kernel/sign")).len);
+}
+
+test "design 6, S2 \"only the key operations are served\": `sign` takes 8 (a derived key), 11, 12, 13, 15; it refuses 14 and 16 (a verdict is the program's own), the identity key (the input's self.identity), an unknown call and a frame that does not decode" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    const other = kk().stranger.public;
+    const served = [_]brc100.Request{
+        .{ .op = .get_public_key, .level = 2, .protocol = "p", .key_id = "k", .counterparty = .{ .key = other }, .for_self = false },
+        .{ .op = .encrypt, .level = 2, .protocol = "p", .key_id = "k", .counterparty = .self, .data = "d" },
+        .{ .op = .decrypt, .level = 2, .protocol = "p", .key_id = "k", .counterparty = .{ .key = other }, .data = "d" },
+        .{ .op = .create_hmac, .level = 2, .protocol = "p", .key_id = "k", .counterparty = .self, .data = "d" },
+        .{ .op = .create_signature, .level = 1, .protocol = "amm pool", .key_id = "a_0", .counterparty = .anyone, .hash = [_]u8{9} ** 32 },
+    };
+    var nonce: [16]u8 = undefined;
+    for (served, 0..) |q, i| {
+        const c = try w.arrive(try signedBy(a, kk().stranger, "/sign-nowait", try brc100.encode(a, q), try std.fmt.bufPrint(&nonce, "s2s{d}", .{i})));
+        const b = try bodyOf(a, c.answer);
+        try testing.expect(logm.isSignOrigin((try w.store().get(a, Value.cidOf(b.get("thread")) orelse return error.NotLaunched)).?));
+    }
+    const Refused = struct { frame: []const u8, why: []const u8 };
+    const refused = [_]Refused{
+        .{ .frame = try brc100.encode(a, .{ .op = .verify_hmac, .level = 2, .protocol = "p", .key_id = "k", .counterparty = .self, .hmac = [_]u8{1} ** 32, .data = "d" }), .why = "sign: call 14 is not served" },
+        .{ .frame = try brc100.encode(a, .{ .op = .verify_signature, .level = 2, .protocol = "p", .key_id = "k", .counterparty = .self, .for_self = true, .signature = "\x30\x06abcd", .data = "d" }), .why = "sign: call 16 is not served" },
+        .{ .frame = &.{ 8, 0, 1, 0, 0xff, 0 }, .why = "sign: the identity key is the input's self.identity" },
+        .{ .frame = &.{ 9, 0 }, .why = "sign: call 9 is not a key operation" },
+        .{ .frame = &.{ 15, 0, 2 }, .why = "sign: the frame is not a BRC-100 request frame" },
+    };
+    for (refused, 0..) |r, i| {
+        const c = try w.arrive(try signedBy(a, kk().stranger, "/sign-nowait", r.frame, try std.fmt.bufPrint(&nonce, "s2r{d}", .{i})));
+        const e = Value.str((try bodyOf(a, c.answer)).get("error")) orelse return error.NotRefused;
+        try testing.expect(std.mem.indexOf(u8, e, r.why) != null);
+    }
+}
+
+test "design 6, S4 \"the signer service gates key work\": a program whose app does not hold the kernel service `signer` calling `sign` is refused; nothing is launched" {
+    const w = try signWorld(false, true);
+    defer w.deinit();
+    const a = w.a();
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/sign-nowait", try sigFrame(a), "s12"));
+    try testing.expectEqualStrings("sign: next does not hold the signer service", Value.str((try bodyOf(a, c.answer)).get("error")).?);
+    try testing.expectEqual(@as(usize, 0), (try w.store().unstepped(a)).len);
+}
+
+test "design 6 (E, kind 3) \"no key work in a check or a read\": `sign` from an app's check or a read row's call is refused (a kernel call launches nothing); the check refuses with it, the read answers it" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    const tip0 = try w.tip();
+    const r = try w.check(try plain(a, "/signcheck", try sigFrame(a)));
+    try testing.expect(r == .refused);
+    try testing.expect(std.mem.indexOf(u8, r.refused.reason, "sign: not in a check or a read") != null);
+    const rd = try w.check(try plain(a, "/signread", try sigFrame(a)));
+    try testing.expect(rd == .read);
+    const e = Value.str((try cbor.decode(a, rd.read.answer.body)).get("error")).?;
+    try testing.expect(std.mem.indexOf(u8, e, "sign: not in a check or a read") != null);
+    try testing.expectEqualSlices(u8, tip0, try w.tip());
+}
+
+test "design 6, S1 \"a replay needs no host\": the log with signing threads (verified, the host's, errored) replayed into a fresh store and rebuilt in place gives the same keys and pointers — `log` and `cursor` only, no signer pointer — and nothing is asked of a host" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    const x = try askSign(w, "/sign", try sigFrame(a), "s2r1");
+    _ = try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "s2r1a"));
+    const y = try askSign(w, "/sign", try encFrame(a), "s2r2");
+    _ = try w.arrive(try handIn(a, kk().instance, y.s, try brc100.okFrame(a, "ct"), "s2r2a"));
+    const z = try askSign(w, "/sign", try sigFrame(a), "s2r3");
+    _ = try w.arrive(try handIn(a, kk().instance, z.s, try sigAnswer(a, "wrong"), "s2r3a"));
+    // One still waiting.
+    _ = try askSign(w, "/sign", try sigFrame(a), "s2r4");
+    try testing.expectEqualStrings("cursor = ", (try ptrDump(a, &w.mem))[0..9]);
+    var names: usize = 0;
+    var it = w.mem.ptrs.iterator();
+    while (it.next()) |_| names += 1;
+    try testing.expectEqual(@as(usize, 2), names); // `cursor` and `log`
+    try w.expectReplayAndRebuildSame();
+    try testing.expectEqual(@as(usize, 0), w.wallet.calls);
+}
+
+test "design 6, S5/S6 \"no timeout\": at a start a signing thread still waiting has its request handed to the host again — nothing written, the thread and its launcher still waiting — and is answered after; start's reads do not grow with the instance's signing history (the WP-K9 bound)" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    const none = try startReads(w);
+    // A history of answered signing threads.
+    var nonce: [16]u8 = undefined;
+    for (0..30) |i| {
+        const x = try askSign(w, "/sign", try sigFrame(a), try std.fmt.bufPrint(&nonce, "h{d}", .{i}));
+        _ = try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), try std.fmt.bufPrint(&nonce, "ha{d}", .{i})));
+    }
+    try testing.expectEqual(@as(usize, 0), (try w.store().unstepped(a)).len);
+    try testing.expect(try startReads(w) <= none + 4);
+    // One left waiting, then a restart: a fresh writer over the same store.
+    const x = try askSign(w, "/sign", try sigFrame(a), "s14");
+    const tip0 = try w.tip();
+    const was = (try signNotices(w, x.s)).len;
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    try k.rt().start();
+    k.rt().kick();
+    try testing.expectEqual(was + 1, (try signNotices(w, x.s)).len);
+    try testing.expectEqualSlices(u8, tip0, (try k.store().logTip(a)).?);
+    try testing.expectEqualSlices(u8, x.s, (try k.store().chainTip(a, x.s)).?);
+    try testing.expectEqualStrings("waiting", Value.str((try k.store().get(a, (try k.store().chainTip(a, x.t)).?)).?.get("state")).?);
+    // Answered through the restarted writer.
+    const ck = try k.rt().check(a, try arrivalAt(a, try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "s14a"), 900));
+    try testing.expect(ck == .ready);
+    const out = try k.rt().commit(a, ck.ready);
+    try testing.expect(out == .committed);
+    try testing.expectEqualStrings("finished", Value.str((try k.store().get(a, (try k.store().chainTip(a, x.t)).?)).?.get("state")).?);
+}
+
+test "design 6 (guard) \"no code path makes the old in-step call\": the scheduler asks the host's key function in one place only, the door's brc104 lookup; no recorded answer, witness or `wallet` import is left" {
+    const a = testing.allocator;
+    const src = try std.Io.Dir.cwd().readFileAlloc(testing.io, "src/scheduler.zig", a, .limited(1 << 24));
+    defer a.free(src);
+    var n: usize = 0;
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    while (lines.next()) |l| if (std.mem.indexOf(u8, l, "peers.wallet") != null) {
+        n += 1;
+        try testing.expect(std.mem.indexOf(u8, l, "doorm.Signer") != null);
+    };
+    try testing.expectEqual(@as(usize, 1), n);
+    for ([_][]const u8{ "hWallet", "cWallet", "signerCall", "Witness", "\"oracle\"", ".wallet = " }) |gone| try testing.expect(std.mem.indexOf(u8, src, gone) == null);
+    const prog = try std.Io.Dir.cwd().readFileAlloc(testing.io, "src/wasi.zig", a, .limited(1 << 22));
+    defer a.free(prog);
+    try testing.expect(std.mem.indexOf(u8, prog, "    wallet,") == null);
+    try testing.expect(std.meta.stringToEnum(@import("wasi.zig").Fn, "wallet") == null);
+}
+

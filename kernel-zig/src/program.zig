@@ -58,7 +58,7 @@ const storem = @import("store.zig");
 const Value = cbor.Value;
 
 /// Host answers. Failed: the message is in `imp.last_error` (set with imp.failWith).
-/// Fatal: ends the run (a diverged replay, a missing witness).
+/// Fatal: ends the run (out of fuel).
 pub const Err = error{ Failed, Fatal, OutOfMemory };
 
 pub const Host = struct {
@@ -75,7 +75,10 @@ pub const Host = struct {
     awaitOn: *const fn (imp: *Imports, x: []const u8) Err!void,
     head: *const fn (imp: *Imports, name: []const u8) Err!?[]const u8,
     advance: *const fn (imp: *Imports, name: []const u8, tree: []const u8) Err!void,
-    wallet: *const fn (imp: *Imports, frame: []const u8) Err![]const u8,
+    /// `sign(frame)` (design 6: key work is a launched thread): a BRC-100 request frame → the
+    /// identity of the signing thread the kernel opens for it when the step ends. No answer in the
+    /// step: the launcher awaits the thread. Bound in a step and its in-VM callees only.
+    sign: *const fn (imp: *Imports, frame: []const u8) Err![]const u8,
     /// Emit an event: dag-cbor {event: <name>, …} → its record's CID.
     emit: *const fn (imp: *Imports, message: []const u8) Err![]const u8,
     /// An in-VM call (#40): run `prog` (a program record) as a function — its
@@ -402,7 +405,7 @@ pub const Imports = struct {
                 try h.advance(imp, name, try imp.cidAt(p, a[2], a[3]));
                 return 0;
             },
-            .wallet => return imp.out(p, try h.wallet(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
+            .sign => return imp.out(p, try h.sign(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
             .emit => return imp.out(p, try h.emit(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
             .call => {
                 const prog = try imp.alloc.dupe(u8, try imp.cidAt(p, a[0], a[1]));

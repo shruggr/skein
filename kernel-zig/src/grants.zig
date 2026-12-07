@@ -152,7 +152,7 @@ pub fn apply(a: std.mem.Allocator, s: Store, op: []const u8, role: []const u8, k
 pub const ANY = "*";
 /// How long a call's name may be (bytes).
 pub const MAX_NAME = 256;
-/// The raw signer import (the `wallet` import), granted as a kernel service.
+/// The `sign` import (design 6: key work as a signing thread), granted as a kernel service.
 pub const SIGNER = "signer";
 /// The chain service: the row check `chain.beef` (scheduler.zig), the host's chain service validating a
 /// BEEF. A read of another source's facts needs no grant (the chain slice: any facts can be read).

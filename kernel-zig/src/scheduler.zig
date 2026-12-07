@@ -34,7 +34,7 @@
 // Design 2e: an admitted entry (a request, or an event: a subscription delivery) is a fact,
 // `kernel/request/<its route's address>`, stated when it is processed. Its route's handler is the
 // one subscriber marked as the answerer, launched through the one launching path (`launchFor`)
-// before the fact's other subscribers: a kernel operation (objects, head, route, grant, claim: done
+// before the fact's other subscribers: a kernel operation (objects, head, route, grant, claim, sign: done
 // here, its answer data) or an app's function as a thread of its own (the request's thread, its
 // origin marked `answers: <the entry>`), whose last update's stdout is the answer. Every fact —
 // an app's, an admitted entry's, a finished thread's — steps its subscriptions and its awaiting
@@ -44,7 +44,10 @@
 // `await(x)` (x a fact's name, or a thread's identity: the step ends at the call; THIS thread resumes,
 // once) and `on(name, fn)` (a function of the app stepped on each fact of that name). A step's way
 // out is `emit`: a broadcast or a fact under the emitting app's name — handed to the host once the step is committed. Nothing outside
-// is asked mid-step but the signer, a recorded call served from the witness on replay.
+// is asked mid-step. Key work (design 6) is a launched thread: `sign(frame)` opens a signing thread
+// whose request is the kernel's fact `kernel/sign/<the thread>`; the host's answer comes in as an
+// entry at the kernel row `/kernel/sign`, checked by the kernel (signed by the instance's own key,
+// for a thread still waiting, a signature it can verify verified), and ends the thread.
 //
 // The kernel's tables: objects (the store), heads (heads.zig), the route table (dispatch.zig) and
 // the grants (grants.zig, the head `grants`). No program import reaches a table: a step advances a
@@ -71,6 +74,7 @@ const bm = @import("boot_manifest.zig");
 const storem = @import("store.zig");
 const Store = @import("store.zig").Store;
 const Rejected = @import("store.zig").Rejected;
+const brc100 = @import("brc100");
 const Value = cbor.Value;
 
 /// Fuel per step when the genesis's `defaults` do not set `fuelPerStep` (issue #5):
@@ -106,33 +110,16 @@ pub const SERVICE_CHECK = "chain.beef";
 /// A call's result (its stdout) may be this big: a listing, a page of the log.
 const CALL_OUTPUT_LIMIT = 64 << 20;
 
-/// BRC-100 wire call codes a program may make: key derivation and crypto only.
-const wallet_calls = [_]u8{ 8, 11, 12, 13, 14, 15, 16 };
+/// Design 6: the key operations a signing thread does (BRC-100 call codes): getPublicKey (a
+/// derived key), encrypt, decrypt, createHmac, createSignature. verifyHmac (14) and verifySignature
+/// (16) ask the host for a verdict: not served (a program compares an HMAC, or verifies with secp).
+const sign_calls = [_]brc100.Op{ .get_public_key, .encrypt, .decrypt, .create_hmac, .create_signature };
 
-/// The signer's answers by (thread, step, i) in another store (a replay's source): what a replay
-/// serves instead of a wallet. Each is the source's pointer of its own (index.zig signerName), not
-/// index: a replay cannot make it again.
-pub const Witness = struct {
-    gpa: std.mem.Allocator,
-    store: Store,
-
-    pub fn from(gpa: std.mem.Allocator, s: Store) !*Witness {
-        const w = try gpa.create(Witness);
-        w.* = .{ .gpa = gpa, .store = s };
-        return w;
-    }
-
-    pub fn deinit(w: *Witness) void {
-        w.gpa.destroy(w);
-    }
-
-    fn find(w: *Witness, a: std.mem.Allocator, thread: []const u8, step: i64, i: usize) !?Value {
-        const c = (try w.store.signerAnswer(a, thread, step, i)) orelse return null;
-        const v = w.store.getOpt(a, c) orelse return null;
-        if (!logm.isSignerCall(v)) return null;
-        return v;
-    }
-};
+/// The verdicts a `/kernel/sign` entry's door records (signCheck): `verified` — the kernel checked
+/// the answer against the instance's key (a signature or a key under counterparty anyone);
+/// `failed` — it checked it and it is not the instance's; `host` — an answer it cannot check (the
+/// derivation needs the private key, or the wallet's error), recorded as the host's answer.
+const sign_verdicts = [_][]const u8{ "verified", "failed", "host" };
 
 /// What the host carries out (#65, #119): an event a step emitted — `transport` "event",
 /// `address` its name (`broadcast`, or the record's `event`), `message` the record's dag-cbor,
@@ -143,11 +130,12 @@ pub const Witness = struct {
 pub const Outgoing = struct { message: []const u8, body: []const u8, transport: []const u8, address: []const u8, place: ?Place = null };
 pub const Place = @import("store.zig").Place;
 
-/// The peers the runtime calls out to (all optional; replay has none but the witness).
+/// The peers the runtime calls out to (all optional; a replay has none).
 pub const Peers = struct {
     ctx: *anyopaque,
-    /// A BRC-100 wire frame to the instance wallet → its result frame (a step's signer calls, and
-    /// at CHECK the brc104 scheme's one key lookup: the sender's derived key; the kernel verifies).
+    /// A BRC-100 wire frame to the instance wallet → its result frame: at CHECK the brc104 scheme's
+    /// one key lookup (the sender's derived key; the kernel verifies the signature itself), and
+    /// nothing else (key work of a program is a signing thread, design 6).
     wallet: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, frame: []const u8) anyerror![]u8 = null,
     /// An event for the host to carry out, handed over once the step that emitted it is committed.
     /// Nothing comes back here. Absent (replay): nothing goes out.
@@ -224,8 +212,6 @@ pub const Runtime = struct {
     store: Store,
     runner: *runner.Runner,
     peers: Peers,
-    witness: ?*Witness = null,
-    has_wallet: bool = false,
 
     life: std.heap.ArenaAllocator,
     genesis: ?Value = null,
@@ -245,8 +231,7 @@ pub const Runtime = struct {
     /// and COMMIT (and the host's start, drain and append) answer it until the kernel is closed.
     failed: ?anyerror = null,
     /// Catching up (a rebuild under way, index.zig): the entries are the log's own, processed once
-    /// already — no wallet is asked (the signer's recorded answers only), nothing they emit or answer
-    /// goes out again.
+    /// already — nothing they emit or answer goes out again.
     replaying: bool = false,
 
     stepping: std.StringHashMap(void),
@@ -291,7 +276,6 @@ pub const Runtime = struct {
             .stepping = std.StringHashMap(void).init(gpa),
             .outbox = std.array_list.Managed(Outgoing).init(gpa),
         };
-        rt.has_wallet = peers.wallet != null;
         return rt;
     }
 
@@ -366,7 +350,7 @@ pub const Runtime = struct {
         if (rt.failed) |err| return err;
         try rt.loadGenesis();
         if (rt.cursor > 0 and (try rt.store.chainTip(a, try dispatch.origin(a))) == null) return error.PredatesDispatch;
-        rt.say("runtime {s} · log {d} processed{s}", .{ shortKey(rt.identity()), rt.cursor, if (rt.has_wallet) "" else " · no wallet (replay)" });
+        rt.say("runtime {s} · log {d} processed", .{ shortKey(rt.identity()), rt.cursor });
         rt.resuming = true;
         rt.resumeUnstepped();
         // Saved by the kick that follows a start, which then processes the entries saved and not
@@ -375,7 +359,8 @@ pub const Runtime = struct {
 
     /// WP-K9: only the threads with no update yet — resume_ steps nothing else; reading every thread
     /// that rests (errored ones never leave) made a start cost the instance's history. Into the
-    /// write the next kick saves (`resuming` until it is saved).
+    /// write the next kick saves (`resuming` until it is saved). Design 6: a signing thread waiting
+    /// for its answer is among them — its request handed to the host again (resume_).
     fn resumeUnstepped(rt: *Runtime) void {
         var arena = std.heap.ArenaAllocator.init(rt.gpa);
         defer arena.deinit();
@@ -506,6 +491,8 @@ pub const Runtime = struct {
         tx: ?Tx = null,
         /// The chain slice: what a ping read (only the kernel's own ping check sets it).
         read: ?Read = null,
+        /// Design 6: a `/kernel/sign` answer's verdict (signCheck): verified | failed | host.
+        sign: ?[]const u8 = null,
     };
 
     /// The transaction a COMMIT names (READY.tx, door.tx): its BEEF's raw block CID and its txid.
@@ -656,10 +643,18 @@ pub const Runtime = struct {
             }
             if (row.isRead()) return rt.readRow(a, store, g, row, rec, principal, base, at);
             // A kernel operation is checked before its entry (its row has no checks): refused here,
-            // nothing written.
-            if (row.op) |op| if (try kernelOpProblem(a, store, op, rec.get("payload").?, principal, row)) |why|
-                return .{ .refused = .{ .status = 400, .code = "ERR_KERNEL_OP", .reason = why, .principal = principal } };
-            var pkg = Pkg{ .record = rec, .principal = principal, .base = base, .ran = .init(a) };
+            // nothing written. Design 6: a signing thread's answer — its verdict carried in READY.
+            var verdict: ?[]const u8 = null;
+            if (row.op) |op| {
+                if (std.mem.eql(u8, op, "sign")) {
+                    switch (try signCheck(a, store, identity_key, rec.get("payload").?, principal)) {
+                        .refused => |x| return .{ .refused = .{ .status = x.status, .code = x.code, .reason = x.reason, .principal = principal } },
+                        .verdict => |v| verdict = v,
+                    }
+                } else if (try kernelOpProblem(a, store, op, rec.get("payload").?, principal, row)) |why|
+                    return .{ .refused = .{ .status = 400, .code = "ERR_KERNEL_OP", .reason = why, .principal = principal } };
+            }
+            var pkg = Pkg{ .record = rec, .principal = principal, .base = base, .ran = .init(a), .sign = verdict };
             for (row.checks) |c| {
                 if (try rt.runCheck(a, store, g, rows, c.string, row, &pkg, rc, at)) |no| {
                     var x = no;
@@ -701,7 +696,8 @@ pub const Runtime = struct {
     /// scheme?, base? (K2-3, absent when 0), checks, request? | event? (the package as the checks
     /// handed it back, when they rewrote it), blocks: [{cid, bytes?}], tx? (the chain slice: {beef:
     /// <the BEEF's raw block CID>, txid: bytes(32)}, what chain.beef validated), read? (a ping's:
-    /// {source, name, version, cid}), fuel}. What the check read of the instance is not in it: the
+    /// {source, name, version, cid}), sign? (design 6: a `/kernel/sign` answer's verdict), fuel}. What
+    /// the check read of the instance is not in it: the
     /// host notes those reads and the store reads them again at write 1 (design 2b-2).
     fn readyValue(a: std.mem.Allocator, kind: []const u8, time: Value, rec: Value, name: ?[]const u8, row: dispatch.Row, pkg: Pkg, scheme: ?[]const u8) !Value {
         var m = cbor.MapBuilder.init(a);
@@ -729,6 +725,7 @@ pub const Runtime = struct {
         try m.put("blocks", .{ .array = bs });
         if (pkg.tx) |t| try m.put("tx", try txValue(a, t));
         if (pkg.read) |r| try m.put("read", try readValue(a, r));
+        if (pkg.sign) |v| try m.put("sign", cbor.string(v));
         try m.put("fuel", cbor.int(pkg.fuel));
         return m.value();
     }
@@ -1044,6 +1041,17 @@ pub const Runtime = struct {
             if (is_request) return .{ .invalid = "commit: read: only a ping names one" };
             read = readOf(x) orelse return .{ .invalid = "commit: read: {source, name, version: bytes, cid}" };
         };
+        // Design 6: a `/kernel/sign` answer's verdict (CHECK's signCheck), recorded in its door.
+        const is_sign = if (row.op) |op| std.mem.eql(u8, op, "sign") else false;
+        var verdict: ?[]const u8 = null;
+        if (ready.get("sign")) |x| if (x != .null) {
+            const v = Value.str(x) orelse return .{ .invalid = "commit: sign: verified | failed | host" };
+            if (!is_sign) return .{ .invalid = "commit: sign: only the answer to a signing thread (the row /kernel/sign) names one" };
+            verdict = for (sign_verdicts) |k| {
+                if (std.mem.eql(u8, k, v)) break k;
+            } else return .{ .invalid = "commit: sign: verified | failed | host" };
+        };
+        if (is_sign and verdict == null) return .{ .invalid = "commit: the answer to a signing thread: READY names its verdict (sign)" };
         if (!is_request) {
             const r = read orelse return .{ .invalid = "commit: an event is a ping: READY names what it read" };
             const p = pingOf(rec) orelse return .{ .invalid = "commit: an event record is a ping {source, fact}" };
@@ -1069,6 +1077,7 @@ pub const Runtime = struct {
         if (blocks.items.len > 0) try d.put("blocks", .{ .array = blocks.items });
         if (tx) |t| try d.put("tx", try txValue(a, t));
         if (read) |r| try d.put("read", try readValue(a, r));
+        if (verdict) |v| try d.put("sign", cbor.string(v));
         if (handed != null) try d.put("received", cbor.cidv(rc));
         // WP-K12: a signed request's replay key (index.zig uniqueOf prefers it).
         if (unique) |uk| try d.put("unique", cbor.cidv(uk));
@@ -1259,8 +1268,8 @@ pub const Runtime = struct {
     }
 
     /// A rebuild under way (index.zig): each entry the log holds beyond the index, indexed and
-    /// processed, one write each — the log's own entries, processed once already: no wallet, nothing
-    /// emitted or answered again.
+    /// processed, one write each — the log's own entries, processed once already: nothing emitted or
+    /// answered again.
     pub fn catchUp(rt: *Runtime) void {
         if (rt.failed != null or rt.stopped) return;
         rt.replaying = true;
@@ -1407,6 +1416,11 @@ pub const Runtime = struct {
         const fact = try rt.requestFact(a, ctx, row);
         if (row.op) |op| {
             const by = heads.By{ .thread = null, .input = ctx.cid, .at = at };
+            if (std.mem.eql(u8, op, "sign")) {
+                try rt.setAnswered(ctx.cid, null, try rt.signAnswer(a, ctx, payload, Value.str(d.get("sign")) orelse "host", at));
+                _ = try rt.launchFor(a, ctx, fact, null);
+                return;
+            }
             try rt.setAnswered(ctx.cid, null, try rt.kernelOp(a, op, payload, principal, row, by));
             _ = try rt.launchFor(a, ctx, fact, null);
             return;
@@ -1519,6 +1533,8 @@ pub const Runtime = struct {
     ///   claim     {handle?, domain?} → {done: {root: <the claimant>}}: in one step, root granted to
     ///             the sender, the claim's own row removed, the head `claim` → {claimant, handle?,
     ///             domain?}. Refused when root is held already.
+    ///   sign      {thread, frame} → {done: {thread, state}} (design 6): the host's answer to a
+    ///             signing thread ends it (signCheck at CHECK, signAnswer here).
     fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, row: dispatch.Row, by: heads.By) !Answer {
         const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
         const done = if (std.mem.eql(u8, op, "claim"))
@@ -1700,6 +1716,139 @@ pub const Runtime = struct {
         return out.value();
     }
 
+    // ------------------------------------------------------------ signing threads (design 6)
+
+    pub const SignCheck = union(enum) { refused: Refusal, verdict: []const u8 };
+
+    /// Design 6: the CHECK of the host's answer to a signing thread — `POST /kernel/sign`, body
+    /// dag-cbor {thread: <the signing thread>, frame: <its BRC-100 result frame>}. State lookups and
+    /// signature checks only (design 2b-2: each read a condition of the entry's write 1):
+    ///   1. the answer is signed by the instance's own key (the key holder the request went to,
+    ///      design 6's reply rule: the proven sender is that key) — else 403;
+    ///   2. `thread` is a signing thread (an origin with `sign`) still waiting (no update) — else
+    ///      409 ERR_NOT_WAITING (a second answer), 400 (no signing thread);
+    ///   3. the frame is a result frame of the thread's call (its shape), or the wallet's error — else 400;
+    ///   4. what the kernel can establish, the verdict: a signature or a key under counterparty
+    ///      anyone checked against the instance's key (BRC-42 anyone, no private key) — `verified` or
+    ///      `failed` (admitted all the same: the thread then ends errored, never stated good); any
+    ///      other answer (a derivation with self or another party, encrypt, decrypt, an HMAC, the
+    ///      wallet's error) — `host`, recorded as the host's answer.
+    pub fn signCheck(a: std.mem.Allocator, store: Store, key: []const u8, payload: Value, principal: ?[]const u8) !SignCheck {
+        const no = struct {
+            fn f(al: std.mem.Allocator, status: i128, code: []const u8, comptime fmt: []const u8, args: anytype) !SignCheck {
+                return .{ .refused = refusal(status, code, try std.fmt.allocPrint(al, "sign: " ++ fmt, args)) };
+            }
+        }.f;
+        const sender = principal orelse return no(a, 401, "ERR_UNAUTHORIZED", "the answer names no proven sender (the instance signs it)", .{});
+        if (!std.mem.eql(u8, sender, key)) return no(a, 403, "ERR_FORBIDDEN", "the answer is not signed by the instance's own key (the key holder the request went to)", .{});
+        const body = (try kernelOpBodyOf(a, payload)) orelse return no(a, 400, "ERR_KERNEL_OP", "the body is not dag-cbor", .{});
+        if (body != .map) return no(a, 400, "ERR_KERNEL_OP", "want {{thread, frame}}", .{});
+        const thread = Value.cidOf(body.get("thread")) orelse return no(a, 400, "ERR_KERNEL_OP", "want {{thread: <the signing thread>, frame: bytes}}", .{});
+        const frame = Value.bytesOf(body.get("frame")) orelse return no(a, 400, "ERR_KERNEL_OP", "want {{thread: <the signing thread>, frame: bytes}}", .{});
+        const o = store.getOpt(a, thread) orelse return no(a, 400, "ERR_KERNEL_OP", "{s} is no signing thread of this instance", .{fmtCid(a, thread)});
+        if (!logm.isSignOrigin(o)) return no(a, 400, "ERR_KERNEL_OP", "{s} is no signing thread of this instance", .{fmtCid(a, thread)});
+        const tip = (try store.chainTip(a, thread)) orelse return no(a, 400, "ERR_KERNEL_OP", "{s} is no signing thread of this instance", .{fmtCid(a, thread)});
+        if (!std.mem.eql(u8, tip, thread)) return no(a, 409, "ERR_NOT_WAITING", "the signing thread {s} has its answer already", .{fmtCid(a, thread)});
+        const q = brc100.decode(Value.bytesOf(o.get("sign")).?) catch return no(a, 400, "ERR_KERNEL_OP", "the signing thread's request does not decode", .{});
+        const got = switch (brc100.result(frame)) {
+            .failed => return .{ .verdict = "host" },
+            .ok => |b| b,
+        };
+        if (!brc100.resultShape(q.op, got)) return no(a, 400, "ERR_KERNEL_OP", "the frame is not a result of call {d} (its shape)", .{@intFromEnum(q.op)});
+        if (q.op != .create_signature and q.op != .get_public_key) return .{ .verdict = "host" };
+        if (key.len != 33) return .{ .verdict = "host" };
+        if (brc100.party(q.op, q.counterparty, key[0..33].*) != .anyone) return .{ .verdict = "host" };
+        const inv = try brc100.invoice(a, q);
+        if (q.op == .get_public_key) {
+            const want = if (q.for_self orelse false) secp.anyoneKey(key, inv) catch return .{ .verdict = "failed" } else secp.anyoneOtherKey(key, inv) catch return .{ .verdict = "failed" };
+            return .{ .verdict = if (std.mem.eql(u8, &want.toCompressedSec1(), got)) "verified" else "failed" };
+        }
+        const child = secp.anyoneKey(key, inv) catch return .{ .verdict = "failed" };
+        const ok = if (q.hash) |h| secp.verifyDigest(child, h, got) else secp.verify(child, q.data orelse "", got);
+        return .{ .verdict = if (ok) "verified" else "failed" };
+    }
+
+    /// Design 6: the host's answer, admitted (signCheck at CHECK, over this state), ends the signing
+    /// thread: its one update — `finished` with {frame, check: <the verdict>}, or `errored` when the
+    /// kernel found the answer is not the instance's (`failed`) or the wallet answered its error —
+    /// at the instance's next step number, under this entry. Its fact `kernel/thread/<it>` is stated
+    /// with it; every thread awaiting it resumes (`resolved`). → {done: {thread, state}}.
+    fn signAnswer(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, payload: Value, verdict: []const u8, at: i64) !Answer {
+        const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
+        const s = Value.cidOf(body.get("thread")) orelse return error.Cbor;
+        const frame = Value.bytesOf(body.get("frame")) orelse return error.Cbor;
+        var out = cbor.MapBuilder.init(a);
+        try out.put("thread", cbor.cidv(s));
+        // CHECK found it waiting and COMMIT's conditions kept that; an update already there is not
+        // overwritten (nothing more is done: the thread has its one answer).
+        if (try rt.tipOf(a, s)) |t| {
+            try out.put("state", t.get("state") orelse .null);
+            return doneAnswer(a, out.value());
+        }
+        const wallet_error: ?[]const u8 = switch (brc100.result(frame)) {
+            .failed => |m| m,
+            .ok => null,
+        };
+        const failed = std.mem.eql(u8, verdict, "failed");
+        const state: []const u8 = if (failed or wallet_error != null) "errored" else "finished";
+        var u = cbor.MapBuilder.init(a);
+        try u.put("state", cbor.string(state));
+        try u.put("step", cbor.int(1));
+        try u.put("ord", cbor.int((try rt.store.lastStep()) + 1));
+        try u.put("input", cbor.cidv(ctx.cid));
+        try u.put("at", cbor.int(at));
+        var res = cbor.MapBuilder.init(a);
+        try res.put("frame", .{ .bytes = frame });
+        try res.put("check", cbor.string(verdict));
+        try u.put("result", res.value());
+        if (!std.mem.eql(u8, state, "finished")) {
+            var em = cbor.MapBuilder.init(a);
+            try em.put("kind", cbor.string("cant-do"));
+            try em.put("message", cbor.string(wallet_error orelse "the answer does not verify against the instance's key"));
+            try u.put("error", em.value());
+        }
+        const uc = try rt.store.chainAppend(a, s, u.value());
+        rt.say("{s} signing → {s} ({s})", .{ short(a, s), state, verdict });
+        try rt.threadFactOut(a, ctx, s, uc);
+        try rt.rested(a, s);
+        try out.put("state", cbor.string(state));
+        return doneAnswer(a, out.value());
+    }
+
+    fn doneAnswer(a: std.mem.Allocator, done: Value) !Answer {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("done", done);
+        return .{ .status = 200, .type = "application/cbor", .body = try cbor.encode(a, m.value()) };
+    }
+
+    /// Design 6: a signing thread opened (the step that launched it ended) — no program runs. Its
+    /// request for the host is stated: the fact `kernel/sign/<the thread>` {thread} (log.zig
+    /// signFact: a pointer to the origin, whose `sign` is the frame), at a step number of its own,
+    /// handed to the host after the save and set going through the one launching path as any fact.
+    /// It waits with no update (the `unstepped` range) until its answer's entry ends it (signAnswer).
+    fn signOut(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, ctx: Ctx) !void {
+        if ((try rt.tipOf(a, origin)) != null) return;
+        const f = try logm.signFact(a, origin);
+        const place = Place{ .s = (try rt.store.lastStep()) + 1, .i = 0, .thread = origin };
+        const c = try rt.store.stateFact(a, f.name, f.record, place);
+        try rt.handOverEvent(a, c, f.record, place);
+        rt.say("{s} signing: asked ({s})", .{ short(a, origin), f.name });
+        _ = try rt.launchFor(a, ctx, .{ .cid = c, .name = f.name, .place = place }, null);
+    }
+
+    /// Design 6: a signing thread still waiting at a start — its request handed to the host again
+    /// (the fact as stated; nothing written, nothing stepped). No timeout and no count: the host
+    /// answers it again, and a second answer is refused at CHECK.
+    fn signAgain(rt: *Runtime, a: std.mem.Allocator, origin: []const u8) !void {
+        const f = try logm.signFact(a, origin);
+        const rows = try rt.store.events(a, .{ .name = f.name, .latest = true });
+        if (rows.len == 0) return;
+        const r = rows[rows.len - 1];
+        const rec = (try rt.store.get(a, r.record)) orelse return;
+        try rt.handOverEvent(a, r.record, rec, r.place);
+        rt.say("{s} signing: asked again (waiting at start)", .{short(a, origin)});
+    }
+
     // ------------------------------------------------------------ facts (0.5.2: on; await on a name)
 
     /// The events a step emitted go out (#65, #119), in order: each handed to the host after the
@@ -1847,11 +1996,14 @@ pub const Runtime = struct {
         return code.get("wasm") != null;
     }
 
-    /// Start a thread that has no updates yet: its first step, under the entry it was launched by.
+    /// Start a thread that has no updates yet: its first step, under the entry it was launched by;
+    /// a signing thread's request stated (design 6, signOut).
     fn run(rt: *Runtime, a: std.mem.Allocator, origin: []const u8) anyerror!void {
         const o = try rt.getOrNotFound(a, origin);
         const input = Value.cidOf(o.get("input")).?;
-        try rt.step(a, origin, .{ .cid = input, .e = try rt.getOrNotFound(a, input) });
+        const ctx = Ctx{ .cid = input, .e = try rt.getOrNotFound(a, input) };
+        if (logm.isSignOrigin(o)) return rt.signOut(a, origin, ctx);
+        try rt.step(a, origin, ctx);
     }
 
     /// A thread the last process left with no update (launched, its first step never ended): stepped
@@ -1859,6 +2011,7 @@ pub const Runtime = struct {
     fn resume_(rt: *Runtime, a: std.mem.Allocator, origin: []const u8) !void {
         const o = try rt.getOrNotFound(a, origin);
         if ((try rt.tipOf(a, origin)) != null) return;
+        if (logm.isSignOrigin(o)) return rt.signAgain(a, origin);
         const p = rt.programOf(a, o) catch return;
         rt.say("{s} {s}: stepping (interrupted before its first step ended)", .{ short(a, origin), Value.str(p.get("name")).? });
         try rt.run(a, origin);
@@ -1903,7 +2056,7 @@ pub const Runtime = struct {
         input: []const u8,
         clock: syscalls.ThreadClock = .{},
         random: syscalls.Entropy,
-        calls: *std.array_list.Managed([]const u8),
+        /// The threads this step launched (a program's, `launch`; a signing thread, `sign`), in order.
         launched: std.array_list.Managed([]const u8),
         kept: std.array_list.Managed([]const u8),
         /// The threads this step awaits (`await(<thread>)`), in order, once each.
@@ -1952,9 +2105,6 @@ pub const Runtime = struct {
         var after_awaits: []const []const u8 = &.{};
         // The step's fuel: one budget for the whole step, read from the genesis at its start.
         var meter = engine.Meter.init(fuelPerStep(rt.genesis));
-        // The signer calls the step made, kept even when it fails: an errored update lists them, so
-        // a replay has their answers.
-        var calls = std.array_list.Managed([]const u8).init(a);
         blk: {
             defer {
                 _ = rt.stepping.remove(key);
@@ -1962,12 +2112,10 @@ pub const Runtime = struct {
             }
             // 0.9.1: the step's wall-clock start, for its log line only.
             const t0: ?u64 = if (rt.peers.now_ns) |f| f(rt.peers.ctx) else null;
-            const r = rt.stepBody(a, origin, ctx, &meter, &calls, t0) catch |err| {
+            const r = rt.stepBody(a, origin, ctx, &meter, t0) catch |err| {
                 const exhausted = err == error.FuelExhausted;
-                const msg = if (exhausted) runner.FUEL_EXHAUSTED else if (err == error.Failed or err == error.Fatal or err == error.Diverged or err == error.NoWitness) last_error else @errorName(err);
-                const label = if (err == error.Diverged) "DIVERGED" else if (err == error.NoWitness) "cannot run" else "failed";
-                rt.say("{s} step {s}{s}: {s}", .{ short(a, origin), label, try rt.timing(a, t0, &meter), msg });
-                if (err == error.Diverged or err == error.NoWitness) return;
+                const msg = if (exhausted) runner.FUEL_EXHAUSTED else if (err == error.Failed or err == error.Fatal) last_error else @errorName(err);
+                rt.say("{s} step failed{s}: {s}", .{ short(a, origin), try rt.timing(a, t0, &meter), msg });
                 var m = cbor.MapBuilder.init(a);
                 try m.put("state", cbor.string("errored"));
                 try m.put("input", cbor.cidv(ctx.cid));
@@ -1975,7 +2123,6 @@ pub const Runtime = struct {
                 // 0.8.0: the instance's next step number, as any thread update the scheduler appends.
                 try m.put("ord", cbor.int((try rt.store.lastStep()) + 1));
                 try m.put("fuel", cbor.int(meter.used()));
-                if (calls.items.len > 0) try m.put("calls", try cbor.cidArray(a, calls.items));
                 var em = cbor.MapBuilder.init(a);
                 // Out of fuel is stable (the same step burns the same fuel again): can't-do, never retried.
                 try em.put("kind", cbor.string(if (exhausted) "cant-do" else "blew-up"));
@@ -2039,7 +2186,7 @@ pub const Runtime = struct {
         return std.fmt.allocPrint(a, " · fuel {d}", .{meter.used()});
     }
 
-    fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, ctx: Ctx, meter: *engine.Meter, calls: *std.array_list.Managed([]const u8), t0: ?u64) anyerror!After {
+    fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, ctx: Ctx, meter: *engine.Meter, t0: ?u64) anyerror!After {
         const o = try rt.getOrNotFound(a, origin);
         const prog = try rt.programOf(a, o);
         if (!hasWasm(prog)) return rt.failf(a, "not a wasm program", .{});
@@ -2077,7 +2224,6 @@ pub const Runtime = struct {
             .at = at,
             .input = try cbor.encode(a, input.value()),
             .random = syscalls.Entropy.seeded("", ctx.cid, origin),
-            .calls = calls,
             .launched = .init(a),
             .kept = .init(a),
             .awaits = .init(a),
@@ -2115,7 +2261,7 @@ pub const Runtime = struct {
             .awaitOn = hAwait,
             .head = hHead,
             .advance = hAdvance,
-            .wallet = hWallet,
+            .sign = hSign,
             .emit = hEmit,
             .call = hCall,
             .callAs = hCallAs,
@@ -2133,8 +2279,6 @@ pub const Runtime = struct {
                 const f = rs.fatal orelse wasi.Fatal{ .message = "fatal" };
                 last_error = f.message;
                 return switch (f.kind) {
-                    .diverged => error.Diverged,
-                    .no_witness => error.NoWitness,
                     .fuel => error.FuelExhausted,
                     .plain => error.Failed,
                 };
@@ -2182,7 +2326,6 @@ pub const Runtime = struct {
         try u.put("fuel", cbor.int(meter.used()));
         if (waiting) try u.put("awaits", try cbor.cidArray(a, st.awaits.items));
         if (waiting and rests.items.len > 0) try u.put("restsOn", .{ .array = rests.items });
-        try u.put("calls", try cbor.cidArray(a, st.calls.items));
         if (!errored) try u.put("emitted", try cbor.cidArray(a, st.emitted.items));
         try u.put("launched", try cbor.cidArray(a, if (errored) &.{} else st.launched.items));
         try u.put("kept", try cbor.cidArray(a, st.kept.items));
@@ -2207,7 +2350,6 @@ pub const Runtime = struct {
         var line = std.array_list.Managed(u8).init(a);
         const w = &line;
         try w.print("{s} {s} step {d} → {s}", .{ short(a, origin), name, n, state });
-        if (st.calls.items.len > 0) try w.print(" · {d} signer", .{st.calls.items.len});
         if (!errored and st.emitted.items.len > 0) {
             try w.appendSlice(" · emitted ");
             try shortList(w, a, st.emitted.items);
@@ -2373,13 +2515,13 @@ pub const Runtime = struct {
         return Value.str(record.get("app"));
     }
 
-    /// Why the program running now (`me`) may not use the raw signer — the `signer` kernel service
-    /// (grants.zig) — or null when it may.
+    /// Why the program running now (`me`) may not launch key work (`sign`) — the `signer` kernel
+    /// service (grants.zig) — or null when it may.
     fn signerProblem(a: std.mem.Allocator, store: Store, me: *Running) !?[]const u8 {
         if (me.install == null) me.install = try installedIn(a, store, me.cid, me.record);
-        const party = partyOf(me.record, me.install.?) orelse return try std.fmt.allocPrint(a, "wallet: {s} (a program record no app lists) does not hold the signer service", .{fmtCid(a, me.cid)});
+        const party = partyOf(me.record, me.install.?) orelse return try std.fmt.allocPrint(a, "sign: {s} (a program record no app lists) does not hold the signer service", .{fmtCid(a, me.cid)});
         if (grants.holdsService(try grants.load(a, store), party, grants.SIGNER)) return null;
-        return try std.fmt.allocPrint(a, "wallet: {s} does not hold the signer service", .{party});
+        return try std.fmt.allocPrint(a, "sign: {s} does not hold the signer service", .{party});
     }
 
     /// Why `caller` (the program running now) may not call `prog` (`callee`, its record) under
@@ -2406,16 +2548,43 @@ pub const Runtime = struct {
         return name.len > app.len and std.mem.startsWith(u8, name, app) and name[app.len] == '/';
     }
 
-    fn hWallet(imp: *program.Imports, frame: []const u8) program.Err![]const u8 {
-        const st = stepOf(imp);
-        var allowed = false;
-        if (frame.len > 0) for (wallet_calls) |w| if (w == frame[0]) {
-            allowed = true;
+    /// Why `frame` is not a request a signing thread does, or null (design 6): a BRC-100 request
+    /// frame that decodes, of a served call (sign_calls), not the identity key (the input's
+    /// `self.identity`: no key work).
+    fn signFrameProblem(a: std.mem.Allocator, frame: []const u8) !?[]const u8 {
+        const q = brc100.decode(frame) catch |err| return switch (err) {
+            error.UnknownCall => try std.fmt.allocPrint(a, "sign: call {s} is not a key operation (8, 11, 12, 13, 15)", .{if (frame.len > 0) try std.fmt.allocPrint(a, "{d}", .{frame[0]}) else "undefined"}),
+            error.BadFrame => "sign: the frame is not a BRC-100 request frame",
         };
-        if (!allowed) return imp.failFmt("wallet: call {s} is not allowed to programs", .{if (frame.len > 0) try std.fmt.allocPrint(st.a, "{d}", .{frame[0]}) else "undefined"});
-        // Call permissions: the raw signer is the `signer` kernel service's, held by the program running now's app.
-        if (signerProblem(st.a, st.rt.store, &st.progs.items[st.progs.items.len - 1]) catch return imp.failWith("store error")) |why| return imp.failWith(why);
-        return signerCall(st, imp, frame);
+        for (sign_calls) |op| {
+            if (op == q.op) break;
+        } else return try std.fmt.allocPrint(a, "sign: call {d} is not served (a verdict is the program's own: compare the HMAC, verify with secp)", .{@intFromEnum(q.op)});
+        if (q.op == .get_public_key and q.identity) return "sign: the identity key is the input's self.identity (no key work)";
+        return null;
+    }
+
+    /// `sign(frame)` (design 6): key work is a launched thread. A BRC-100 request frame (8, 11, 12,
+    /// 13, 15), from a program holding the `signer` service (the signer app) → the identity of the
+    /// signing thread opened for it when this step ends: an origin {kind: "thread", sign: <the
+    /// frame>, launchedBy, input, at, nonce} — `sign` in place of a program, so no program runs. No
+    /// answer in the step; the launcher awaits the thread. In an in-VM callee as in the thread's own
+    /// program (one step, one list of launches).
+    fn hSign(imp: *program.Imports, frame: []const u8) program.Err![]const u8 {
+        const st = stepOf(imp);
+        const a = st.a;
+        if (try signFrameProblem(a, frame)) |why| return imp.failWith(why);
+        if (signerProblem(a, st.rt.store, &st.progs.items[st.progs.items.len - 1]) catch return imp.failWith("store error")) |why| return imp.failWith(why);
+        var child = cbor.MapBuilder.init(a);
+        try child.put("kind", cbor.string("thread"));
+        try child.put("sign", .{ .bytes = try a.dupe(u8, frame) });
+        try child.put("launchedBy", cbor.cidv(st.origin));
+        try child.put("input", cbor.cidv(st.entry));
+        try child.put("at", cbor.int(st.at));
+        try child.put("nonce", cbor.string(try std.fmt.allocPrint(a, "{d}.{d}", .{ st.n, st.launched.items.len })));
+        const c = cbor.cidOfValue(a, child.value()) catch return imp.failWith("the frame is not IPLD");
+        try st.children.append(child.value());
+        try st.launched.append(c);
+        return c;
     }
 
     /// The `emit` import (#65, #119; SPEC 5): an event — {event: "broadcast", tx: <cid>, beef?:
@@ -2568,50 +2737,11 @@ pub const Runtime = struct {
         };
     }
 
-    /// A signer call's answer, recorded (#67: the one call a step makes out mid-step): the
-    /// witness's on replay (a differing request is a divergence), else the wallet's. The record:
-    /// {kind: "oracle", thread, step, i, request, result}.
-    fn signerCall(st: *StepState, imp: *program.Imports, frame: []const u8) program.Err![]const u8 {
-        const rt = st.rt;
-        const a = st.a;
-        const i = st.calls.items.len;
-        var result: []const u8 = undefined;
-        // Recorded already (a rebuild, or a replay's source): served from there, never asked again.
-        const own: ?Value = if (rt.store.signerAnswer(a, st.origin, st.n, i) catch null) |c| rt.store.getOpt(a, c) else null;
-        const w: ?Value = own orelse if (rt.witness) |wi| (wi.find(a, st.origin, st.n, i) catch null) else null;
-        if (w) |x| {
-            if (!std.mem.eql(u8, Value.bytesOf(x.get("request")) orelse "", frame)) {
-                return imp.fatalWith(.diverged, try std.fmt.allocPrint(a, "{s} step {d} call {d}: the request differs from the recorded one", .{ short(a, st.origin), st.n, i }));
-            }
-            result = Value.bytesOf(x.get("result")).?;
-        } else if (rt.has_wallet and !rt.replaying) {
-            // The router gone mid-call is the environment failing, not the step: nothing is
-            // recorded, and the thread runs again at the next hydration (#33).
-            result = rt.peers.wallet.?(rt.peers.ctx, a, frame) catch |err| return if (err == error.PeerGone)
-                imp.fatalWith(.no_witness, try std.fmt.allocPrint(a, "{s} step {d} call {d} (signer): the router is gone", .{ short(a, st.origin), st.n, i }))
-            else
-                imp.failFmt("{s}", .{@errorName(err)});
-        } else {
-            return imp.fatalWith(.no_witness, try std.fmt.allocPrint(a, "{s} step {d} call {d} (signer): no wallet and no recorded answer", .{ short(a, st.origin), st.n, i }));
-        }
-        var rec = cbor.MapBuilder.init(a);
-        try rec.put("kind", cbor.string("oracle"));
-        try rec.put("thread", cbor.cidv(st.origin));
-        try rec.put("step", cbor.int(st.n));
-        try rec.put("i", cbor.int(i));
-        try rec.put("request", .{ .bytes = frame });
-        try rec.put("result", .{ .bytes = result });
-        const rc = rt.store.put(a, rec.value()) catch return imp.failWith("store error");
-        // The answer kept outside the index (a pointer of its own, set with this write).
-        rt.store.signerRecord(st.origin, st.n, i, rc) catch return imp.failWith("store error");
-        try st.calls.append(rc);
-        return result;
-    }
-
     // ------------------------------------------------------------ calls (#40)
 
-    /// An in-VM call from a step: the callee runs as part of the step — its recorded calls, kept
-    /// records, launches and head moves are the step's, on the step's fuel and clock — with its own input.
+    /// An in-VM call from a step: the callee runs as part of the step — its kept records, launches
+    /// (signing threads included) and head moves are the step's, on the step's fuel and clock — with
+    /// its own input.
     fn hCall(imp: *program.Imports, prog: []const u8, func: []const u8, arg: []const u8) program.Err![]const u8 {
         return stepCall(imp, prog, func, null, arg);
     }
@@ -2666,7 +2796,7 @@ pub const Runtime = struct {
 
     fn runCallee(imp: *program.Imports, a: std.mem.Allocator, rt: *Runtime, c: Callee, func: []const u8, host: *const program.Host, svc: *wasi.Services) program.Err![]const u8 {
         const out = program.runProgramLimit(a, rt.runner, c.mod, c.name, host, svc, CALL_OUTPUT_LIMIT) catch |err| switch (err) {
-            // Diverged, no witness, out of fuel: the callee's fatal is its caller's.
+            // Out of fuel: the callee's fatal is its caller's.
             error.Fatal => {
                 imp.fatal = svc.state.fatal;
                 return error.Fatal;
@@ -2702,9 +2832,8 @@ pub const Runtime = struct {
     /// The kernel's `call` (#40): run `prog`'s entry as a function over the current state and return
     /// what it wrote to stdout. No entry, no writes: `put` keeps records in memory for the call only;
     /// heads, the store and the log are read as they stand (plus the entries admitted and not yet
-    /// processed, `pending`, and the committed state record, `state`). The signer (`wallet`) is
-    /// answered by the host and not recorded, so a call is not deterministic and nothing replays
-    /// it. Fuel is limited by `callFuelLimit` and reported.
+    /// processed, `pending`, and the committed state record, `state`). It launches nothing: no
+    /// key work (`sign` is refused). Fuel is limited by `callFuelLimit` and reported.
     pub fn call(rt: *Runtime, a: std.mem.Allocator, prog: []const u8, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64) !CallResult {
         try rt.loadGenesis();
         return (try rt.callIn(a, rt.store, rt.genesis, prog, func, arg, caller, now, .{})).result;
@@ -2805,8 +2934,8 @@ pub const Runtime = struct {
         depth: u8 = 0,
         /// What the call reads as its genesis (the runtime's, or the view's).
         genesis: ?Value = null,
-        /// The program running now (the call's, and under it each nested callee): who asks the signer
-        /// and who makes a named call (call permissions).
+        /// The program running now (the call's, and under it each nested callee): who makes a named
+        /// call (call permissions).
         progs: std.array_list.Managed(Running),
         /// Every block put in this call's world, in order.
         put_log: std.array_list.Managed([]const u8),
@@ -2823,7 +2952,7 @@ pub const Runtime = struct {
         .awaitOn = cAwait,
         .head = cHead,
         .advance = cAdvance,
-        .wallet = cWallet,
+        .sign = cSign,
         .emit = cEmit,
         .call = cCall,
         .callAs = cCallAs,
@@ -2901,17 +3030,10 @@ pub const Runtime = struct {
         if (!heads.isHeadName(name)) return imp.failFmt("head: bad name {s}", .{try json.quoted(cs.a, name)});
         return heads.headTree(cs.a, cs.store, name) catch imp.failWith("store error");
     }
-    /// The signer, answered by the host and not recorded (a call is never replayed).
-    fn cWallet(imp: *program.Imports, frame: []const u8) program.Err![]const u8 {
-        const cs = callOf(imp);
-        var allowed = false;
-        if (frame.len > 0) for (wallet_calls) |w| if (w == frame[0]) {
-            allowed = true;
-        };
-        if (!allowed) return imp.failFmt("wallet: call {s} is not allowed to programs", .{if (frame.len > 0) try std.fmt.allocPrint(cs.a, "{d}", .{frame[0]}) else "undefined"});
-        if (signerProblem(cs.a, cs.store, &cs.progs.items[cs.progs.items.len - 1]) catch return imp.failWith("store error")) |why| return imp.failWith(why);
-        const f = cs.rt.peers.wallet orelse return imp.failWith("wallet: this host has no signer");
-        return f(cs.rt.peers.ctx, cs.a, frame) catch |err| imp.failFmt("wallet: {s}", .{@errorName(err)});
+    /// Design 6: a kernel call (a check, a read) does no key work — a signing thread is launched by
+    /// a step, and a call launches nothing. A check verifies with the SDK's secp code in its app.
+    fn cSign(imp: *program.Imports, _: []const u8) program.Err![]const u8 {
+        return imp.failWith("sign: not in a check or a read (key work is a signing thread, launched by a step)");
     }
     /// A call within a call: the same world (records put, fuel, clock), its own fn and arg.
     fn cCall(imp: *program.Imports, prog: []const u8, func: []const u8, arg: []const u8) program.Err![]const u8 {

@@ -139,7 +139,7 @@ pub const Stop = error{
 
 pub const Fatal = struct {
     /// fuel: the step's budget ran out (issue #5), recorded as `fuel exhausted`.
-    kind: enum { plain, diverged, no_witness, fuel } = .plain,
+    kind: enum { plain, fuel } = .plain,
     message: []const u8,
 };
 
@@ -208,7 +208,7 @@ pub const Fn = enum {
     @"await",
     head,
     advance,
-    wallet,
+    sign,
     emit,
     call,
     callAs,
