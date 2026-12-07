@@ -31,6 +31,7 @@ import (
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/headers"
 	"github.com/shruggr/skein/gohost/host"
+	"github.com/shruggr/skein/gohost/keys"
 	"github.com/shruggr/skein/gohost/p2p"
 	"github.com/shruggr/skein/gohost/pool"
 )
@@ -44,7 +45,7 @@ type Run struct {
 	Headers   string
 	Arc       string // -arc: the broadcaster's API (POST /tx, GET /tx/<txid>)
 	ArcEvents string // -arc-events: the broadcaster's status stream (GET /events)
-	ArcToken  string // -arc-token: the callback token; "" → the home's arc.token, made once
+	ArcToken  string // -arc-token: the callback token; "" → derived from the host's key (broadcast.Token)
 
 	P2PListen    Strings // -p2p-listen (repeatable): the host's libp2p node's addresses; none: no libp2p
 	P2PBootstrap Strings // -p2p-bootstrap (repeatable): peers the node dials
@@ -94,7 +95,7 @@ func Register(fs *flag.FlagSet, home string) *Run {
 	fs.StringVar(&r.Headers, "headers", "", "a chaintracks service the header follower reads raw headers from (go-chaintracks' client: the URL under which /v2/... is served, e.g. http://127.0.0.1:3014/chaintracks); none: no header follower")
 	fs.StringVar(&r.Arc, "arc", "", "the broadcaster (an ARC/Arcade API: POST /tx, GET /tx/<txid>) every transaction the chain holds unproven is sent to, through go-sdk's ARC client; none: broadcasts are sent nowhere (needs -arc-events)")
 	fs.StringVar(&r.ArcEvents, "arc-events", "", "the broadcaster's status stream (Arcade's /events; its SSE listener), read with 1sat-stack's arcadeclient (needs -arc)")
-	fs.StringVar(&r.ArcToken, "arc-token", "", "the callback token the broadcaster scopes its stream by; none: <home>/arc.token, made once")
+	fs.StringVar(&r.ArcToken, "arc-token", "", "the callback token the broadcaster scopes its stream by; none: derived from the host's key")
 	fs.Var(&r.P2PListen, "p2p-listen", "a multiaddr the host's libp2p node listens on (repeatable; one node per host, made at start, carrying every running instance); none: no libp2p, the host as before")
 	fs.Var(&r.P2PBootstrap, "p2p-bootstrap", "a peer the host's node dials, a multiaddr ending /p2p/<peer ID> (repeatable)")
 	fs.StringVar(&r.P2PDHT, "p2p-dht", "off", "the kad-DHT of the host's node: off, client, server or auto (its protocol per network: /skein/kad/<network>/1.0.0)")
@@ -192,7 +193,7 @@ func (r *Run) Broadcast(log *slog.Logger) (*broadcast.Service, error) {
 	if r.Arc == "" {
 		return nil, nil
 	}
-	token, err := broadcast.Token(r.Home, r.ArcToken)
+	token, err := r.arcToken()
 	if err != nil {
 		return nil, err
 	}
@@ -202,6 +203,26 @@ func (r *Run) Broadcast(log *slog.Logger) (*broadcast.Service, error) {
 	return broadcast.New(broadcast.Config{Broadcaster: arc,
 		Status: arcadeclient.New(api, token, nil, log),
 		Events: arcadeclient.New(strings.TrimRight(r.ArcEvents, "/"), token, nil, log), Log: log})
+}
+
+// arcToken: -arc-token when given; else the token derived from the host's key (broadcast.Token: the
+// home's master key, made when absent as the host makes it, and -key-name).
+func (r *Run) arcToken() (string, error) {
+	if r.ArcToken != "" {
+		return r.ArcToken, nil
+	}
+	if err := os.MkdirAll(r.Home, 0o700); err != nil {
+		return "", err
+	}
+	root, err := keys.MasterKeyFile(r.Home)
+	if err != nil {
+		return "", fmt.Errorf("the master key: %w", err)
+	}
+	ks, err := keys.Master(root, r.KeyName, 1)
+	if err != nil {
+		return "", fmt.Errorf("the key name %q: %w", r.KeyName, err)
+	}
+	return broadcast.Token(context.Background(), ks)
 }
 
 // P2P: the libp2p service over -p2p-listen (nil, nil without it: no libp2p). Start it on the started

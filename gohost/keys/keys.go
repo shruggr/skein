@@ -18,7 +18,9 @@
 // The host's libp2p node key (gohost/p2p: one node per host) is NodeKey: a host service's key, the
 // ProviderKey derivation ([2, "skein provider"], key ID `libp2p`, counterparty self) applied to the
 // host's key — the name's key when a name is set, else the master key (plan-host-cleanups.md stage 4 and
-// follow-up A). Under another protocol than the instances' keys, it is no instance's identity key.
+// follow-up A). Under another protocol than the instances' keys, it is no instance's identity key. A
+// host service's secret (the broadcaster's callback token, follow-up D) is ServiceHMAC: go-sdk's wallet
+// HMAC under the same host's key and provider protocol.
 //
 // Not here: BRC-103/104
 // handshakes and sessions, reading settings, the dag-cbor wrap of the kernel's `wallet` request
@@ -56,8 +58,9 @@ func ProviderKey(master *ec.PrivateKey, id string) (*ec.PrivateKey, error) {
 // Keys is the host's keys: the master key and the derivation name. Safe for concurrent use.
 type Keys struct {
 	master *ec.PrivateKey
-	name   string // the shared name; "": each instance's own handle
-	shared *entry // a shared name's one wallet (nil: a wallet per handle, in the cache)
+	name   string         // the shared name; "": each instance's own handle
+	shared *entry         // a shared name's one wallet (nil: a wallet per handle, in the cache)
+	host   *ec.PrivateKey // the host's key: the name's key when a name is set, else the master key
 	node   *ec.PrivateKey
 	cache  *cache // built wallets by handle (no shared name)
 }
@@ -127,7 +130,7 @@ func Master(master *ec.PrivateKey, name string, cacheSize int) (*Keys, error) {
 			return nil, err
 		}
 		sw := &sharedWallet{CompletedProtoWallet: w, peer: node.PubKey()}
-		return &Keys{master: master, name: name, shared: &entry{w: sw, p: substrates.NewWalletWireProcessor(sw)}, node: node}, nil
+		return &Keys{master: master, name: name, shared: &entry{w: sw, p: substrates.NewWalletWireProcessor(sw)}, host: k, node: node}, nil
 	}
 	if cacheSize <= 0 {
 		cacheSize = DefaultCacheSize
@@ -136,7 +139,7 @@ func Master(master *ec.PrivateKey, name string, cacheSize int) (*Keys, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Keys{master: master, cache: newCache(cacheSize), node: node}, nil
+	return &Keys{master: master, cache: newCache(cacheSize), host: master, node: node}, nil
 }
 
 // nodeKey: the node key under the host's key hk: the host service `libp2p`'s key (ProviderKey).
@@ -166,6 +169,22 @@ func (k *Keys) entry(handle string) (*entry, error) {
 // NodeKey: the key of the host's one libp2p node (its peer ID): ProviderKey(the host's key, "libp2p") —
 // the host's key being the name's key when a name is set, else the master key.
 func (k *Keys) NodeKey() *ec.PrivateKey { return k.node }
+
+// ServiceHMAC: the host service id's secret over data: go-sdk's wallet HMAC under the host's key (the
+// name's key when a name is set, else the master key), protocol [2, "skein provider"], key ID id,
+// counterparty self.
+func (k *Keys) ServiceHMAC(ctx context.Context, id string, data []byte) ([32]byte, error) {
+	w, err := wallet.NewCompletedProtoWallet(k.host)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	r, err := w.CreateHMAC(ctx, wallet.CreateHMACArgs{EncryptionArgs: wallet.EncryptionArgs{
+		ProtocolID: providerProtocol, KeyID: id, Counterparty: self}, Data: data}, "")
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return r.HMAC, nil
+}
 
 // Wallet is the instance's wallet (go-sdk's): its identity key is the instance's key.
 func (k *Keys) Wallet(handle string) (wallet.Interface, error) {

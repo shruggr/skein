@@ -1,6 +1,9 @@
 package hostflags
 
 import (
+	"bytes"
+	"context"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"io"
@@ -10,8 +13,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bsv-blockchain/go-sdk/wallet"
+
 	"github.com/shruggr/skein/gohost/broadcast"
 	"github.com/shruggr/skein/gohost/chain"
+	"github.com/shruggr/skein/gohost/keys"
 )
 
 // H2: -host-name name=handle, repeatable.
@@ -108,19 +114,102 @@ func TestArcFlags(t *testing.T) {
 	if svc == nil || err != nil {
 		t.Fatalf("-arc: %v %v", svc, err)
 	}
-	b, err := os.ReadFile(filepath.Join(home, broadcast.TokenName))
-	if err != nil || len(strings.TrimSpace(string(b))) != 64 {
-		t.Fatalf("the token file: %q %v", b, err)
+	// Follow-up D: no token file; the home holds what the host writes (its master key), nothing else.
+	ents, err := os.ReadDir(home)
+	if err != nil || len(ents) != 1 || ents[0].Name() != keys.MasterKeyName {
+		t.Fatalf("the home after -arc: %v %v", ents, err)
 	}
-	if st, _ := os.Stat(filepath.Join(home, broadcast.TokenName)); st.Mode().Perm() != 0o600 {
-		t.Fatalf("the token file's mode: %v", st.Mode())
+	tok, err := r.arcToken()
+	if err != nil || len(tok) != 64 {
+		t.Fatalf("the derived token: %d hex digits, %v", len(tok), err)
 	}
-	again, err := broadcast.Token(home, "")
-	if err != nil || again != strings.TrimSpace(string(b)) {
-		t.Fatalf("the token read again: %q %v", again, err)
+	// The flag overrides: the token given, no key read.
+	other := filepath.Join(t.TempDir(), "other")
+	g, err := parse(other, "-arc", "http://a/", "-arc-events", "http://e", "-arc-token", "given")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got, _ := broadcast.Token(home, "given"); got != "given" {
-		t.Fatalf("the flag's token: %q", got)
+	if got, err := g.arcToken(); err != nil || got != "given" {
+		t.Fatalf("the flag's token not used (%v)", err)
+	}
+	if _, err := os.Stat(other); err == nil {
+		t.Fatal("-arc-token made the home")
+	}
+}
+
+// Follow-up D: the callback token is derived from the host's key (broadcast.Token): the same after a
+// restart (the same master key file, the same key name), different for another master key and for
+// another key name, and equal to no other derived key's bytes. The token is never printed.
+func TestArcTokenDerived(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	tokenOf := func(home, name string) string {
+		t.Helper()
+		fl := flag.NewFlagSet("run", flag.ContinueOnError)
+		fl.SetOutput(io.Discard)
+		r := Register(fl, home)
+		args := []string{"-network", "regtest", "-arc", "http://a/", "-arc-events", "http://e"}
+		if name != "" {
+			args = append(args, "-key-name", name)
+		}
+		if err := fl.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		tok, err := r.arcToken()
+		if err != nil || len(tok) != 64 {
+			t.Fatalf("a derived token: %d hex digits, %v", len(tok), err)
+		}
+		return tok
+	}
+	one := tokenOf(home, "")
+	if tokenOf(home, "") != one {
+		t.Fatal("the token changed over a restart")
+	}
+	if tokenOf(filepath.Join(t.TempDir(), "two"), "") == one {
+		t.Fatal("two master keys, one token")
+	}
+	named := tokenOf(home, "exchange")
+	if named == one || tokenOf(home, "exchange") != named {
+		t.Fatal("a key name: the same token as none, or not stable")
+	}
+	mk, err := keys.MasterKeyFile(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"", "exchange"} {
+		ks, err := keys.Master(mk, name, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok, err := broadcast.Token(context.Background(), ks)
+		if err != nil || (tok != one && tok != named) {
+			t.Fatalf("broadcast.Token is not the flags' (%v)", err)
+		}
+		var others [][]byte
+		others = append(others, mk.Serialize(), ks.NodeKey().Serialize(), ks.NodeKey().PubKey().Compressed())
+		for _, id := range []string{broadcast.TokenKeyID, "libp2p", "certifier"} {
+			pk, err := keys.ProviderKey(mk, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			others = append(others, pk.Serialize(), pk.PubKey().Compressed())
+		}
+		for _, h := range []string{"exchange", "ov", "libp2p"} {
+			w, err := ks.Wallet(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := w.GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			others = append(others, r.PublicKey.Compressed(), r.PublicKey.Compressed()[1:])
+		}
+		raw, _ := hex.DecodeString(tok)
+		for i, o := range others {
+			if bytes.Equal(raw, o) || strings.Contains(hex.EncodeToString(o), tok) {
+				t.Fatalf("name %q: the token equals derived key %d's bytes", name, i)
+			}
+		}
 	}
 }
 
