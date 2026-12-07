@@ -132,7 +132,7 @@ func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
 	if log == nil {
 		log = quiet
 	}
-	v.cfg = Config{Home: home, Listen: listen, Runtime: b.New, Kernels: 4, Log: log,
+	v.cfg = Config{Home: home, Network: Regtest, Listen: listen, Runtime: b.New, Kernels: 4, Log: log,
 		Broadcaster: v.rec, AnswerWait: o.answerWait, Notices: o.notices, HostNames: o.hostNames, DefaultInstance: o.dflt, KeyName: o.keyName,
 		Images: o.images, HostInstance: o.hostInst}
 	v.start()

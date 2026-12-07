@@ -29,7 +29,7 @@ func TestKillChild(t *testing.T) {
 		t.Skip("the child of TestKill")
 	}
 	dir := filepath.Dir(home)
-	h, err := Start(context.Background(), Config{Home: home, Listen: "127.0.0.1:0", Kernels: 4, Log: quiet})
+	h, err := Start(context.Background(), Config{Home: home, Network: Regtest, Listen: "127.0.0.1:0", Kernels: 4, Log: quiet})
 	if err != nil {
 		t.Fatal(err)
 	}

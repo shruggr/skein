@@ -55,7 +55,7 @@ func startSigned(t *testing.T) *signedHost {
 	_, s.port, _ = net.SplitHostPort(ln.Addr().String())
 	ln.Close()
 	s.origin = "http://ov.localhost:" + s.port
-	s.p = runHost(t, s.bin, "-home", s.home, "-listen", "127.0.0.1:"+s.port, "-image", "ov="+image(t, overlayDir))
+	s.p = runHost(t, s.bin, "-home", s.home, "-network", "regtest", "-listen", "127.0.0.1:"+s.port, "-image", "ov="+image(t, overlayDir))
 	t.Cleanup(func() { s.stop(t) })
 	setUpDemoHTTP(t, hostCreate(t, s.p.addr, "ov", "ov"), s.origin)
 	return s

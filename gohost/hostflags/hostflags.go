@@ -40,7 +40,6 @@ type Run struct {
 	Home      string
 	KeyName   string // -key-name: the name every instance's key is derived by (SKEIN_KEY_NAME); none: its handle
 	Listen    string
-	Domain    string
 	Network   string
 	Headers   string
 	Arc       string // -arc: the broadcaster's API (POST /tx, GET /tx/<txid>)
@@ -90,11 +89,10 @@ func DefaultHome(dir string) string {
 // Register: the shared flags on fs, the home defaulting to home.
 func Register(fs *flag.FlagSet, home string) *Run {
 	r := &Run{HostNames: HostNames{}, Images: Images{}}
-	fs.StringVar(&r.Home, "home", home, "the home: store/, master.key, network (SKEIN_HOME)")
+	fs.StringVar(&r.Home, "home", home, "the home: store/, master.key (SKEIN_HOME)")
 	fs.StringVar(&r.KeyName, "key-name", os.Getenv("SKEIN_KEY_NAME"), "the name every instance's key is derived from the home's master.key by: a shared host's one identity (SKEIN_KEY_NAME); none: each instance's own handle")
 	fs.StringVar(&r.Listen, "listen", "127.0.0.1:8080", "the HTTP address")
-	fs.StringVar(&r.Domain, "domain", "localhost", "the host's domain (no instance's genesis names it)")
-	fs.StringVar(&r.Network, "network", "", "main, test or regtest: written into a new home and checked on every later start (none: the home's own; a new home is then regtest)")
+	fs.StringVar(&r.Network, "network", "", "main, test or regtest: required for a new home, whose chain's block 0 it is; on a home with a chain none or that chain's (another is refused)")
 	fs.StringVar(&r.Headers, "headers", "", "a chaintracks service the header follower reads raw headers from (go-chaintracks' client: the URL under which /v2/... is served, e.g. http://127.0.0.1:3014/chaintracks); none: no header follower")
 	fs.StringVar(&r.Arc, "arc", "", "the broadcaster (an ARC/Arcade API: POST /tx, GET /tx/<txid>) every transaction the chain holds unproven is sent to, through go-sdk's ARC client; none: broadcasts are sent nowhere (needs -arc-events)")
 	fs.StringVar(&r.ArcEvents, "arc-events", "", "the broadcaster's status stream (Arcade's /events; its SSE listener), read with 1sat-stack's arcadeclient (needs -arc)")
@@ -124,10 +122,11 @@ func Register(fs *flag.FlagSet, home string) *Run {
 	return r
 }
 
-// Check: the values the flag package cannot check itself (the network's word).
+// Check: the values the flag package cannot check itself (the network: its word, and named for a new
+// home, host.CheckNetwork, before anything is made in the home).
 func (r *Run) Check() error {
-	if r.Network != "" && !host.ValidNetwork(r.Network) {
-		return fmt.Errorf("-network %q: want main, test or regtest", r.Network)
+	if err := host.CheckNetwork(r.Home, r.Network); err != nil {
+		return fmt.Errorf("-network: %w", err)
 	}
 	if (r.Arc == "") != (r.ArcEvents == "") {
 		return errors.New("-arc and -arc-events go together (the broadcaster's API and its status stream)")
@@ -164,7 +163,7 @@ func (r *Run) Config(log *slog.Logger) host.Config {
 			hostImage = abs
 		}
 	}
-	return host.Config{Home: r.Home, KeyName: r.KeyName, Listen: r.Listen, Domain: r.Domain, Network: r.Network,
+	return host.Config{Home: r.Home, KeyName: r.KeyName, Listen: r.Listen, Network: r.Network,
 		Kernels: r.Kernels, KernelMemory: r.KernelMemory, Cache: r.Cache, MaxBody: r.MaxBody,
 		AnswerWait: r.AnswerWait, RequestTimeout: r.RequestTimeout, Log: log,
 		MaxSessions: r.MaxSessions, MaxSessionsPerInstance: r.MaxPerInstance, SessionIdle: r.SessionIdle,

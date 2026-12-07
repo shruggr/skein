@@ -236,6 +236,42 @@ func TestPeekRace(t *testing.T) {
 	})
 }
 
+// The chain's own block 0 (David, 2026-12-07) is read by an instance's CHECK as any header is: the
+// fixture app's peek reads `chain/header/0000000000` from the source chain, the fact a new home's chain
+// stated; then header 1, taken after it, the same way.
+func TestBlock0BySource(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{})
+		v.txstatus("ta")
+		peek := func(height uint32) map[string]any {
+			t.Helper()
+			name := chain.HeaderName(height)
+			if r := v.post("/@ta/txstatus/peek", dagcbor.MustEncode(map[string]any{"source": store.ChainSource, "name": name})); r.status != 200 {
+				t.Fatalf("peek %s: %s", name, r)
+			}
+			r := v.get("/@ta/txstatus/peeked/" + store.ChainSource + "/" + name)
+			m, err := dagcbor.Map(r.body)
+			if r.status != 200 || err != nil {
+				t.Fatalf("peeked %s: %s", name, r)
+			}
+			rec, _ := m["record"].(map[string]any)
+			if rec["event"] != name || rec["height"] != int64(height) {
+				t.Fatalf("peeked %s: %v", name, m)
+			}
+			return rec
+		}
+		b0 := peek(0)
+		if b0["hash"] != "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206" {
+			t.Fatalf("block 0: %v", b0)
+		}
+		v.headers(v.chain.Empty())
+		b1 := peek(1)
+		if b1["hash"] == b0["hash"] {
+			t.Fatalf("header 1: %v", b1)
+		}
+	})
+}
+
 // Q-T6 over HTTP: a client waits on tb (/txstatus/await) for the fact tb's peek records. The peek's
 // first COMMIT wakes it and then loses its condition (ta said again: `again`, kind store), rolled
 // back; the rerun records the NEWER version. The waiting client is answered once, from the commit

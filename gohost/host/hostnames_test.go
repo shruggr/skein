@@ -57,7 +57,7 @@ func TestHostNameTable(t *testing.T) {
 	})
 	for _, names := range []map[string]string{{"": "app"}, {"id.localhost": ""}, {"Id.Localhost": "a", "id.localhost.:8080": "b"}} {
 		home := filepath.Join(t.TempDir(), "home")
-		if h, err := Start(context.Background(), Config{Home: home, HostNames: names, Log: quiet}); err == nil {
+		if h, err := Start(context.Background(), Config{Home: home, Network: Regtest, HostNames: names, Log: quiet}); err == nil {
 			h.Stop(context.Background())
 			t.Fatalf("%v: started", names)
 		}

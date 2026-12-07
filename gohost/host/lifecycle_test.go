@@ -25,7 +25,7 @@ func wazeroOnly() enginetest.Backend { return enginetest.Backends()[0] }
 func TestStartHomes(t *testing.T) {
 	b := wazeroOnly()
 	home := filepath.Join(t.TempDir(), "home")
-	cfg := Config{Home: home, Runtime: b.New, Kernels: 2, Log: quiet}
+	cfg := Config{Home: home, Network: Regtest, Runtime: b.New, Kernels: 2, Log: quiet}
 	h, err := Start(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)

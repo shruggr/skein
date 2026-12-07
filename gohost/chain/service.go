@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/bsv-blockchain/go-sdk/block"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
@@ -18,7 +19,9 @@ import (
 type Config struct {
 	// Store: the install's store; the service writes its chain area.
 	Store store.Engine
-	// Network: main, test or regtest.
+	// Network: main, test or regtest — the network a NEW chain is made for (New writes its block 0).
+	// "": the store must hold a chain already. A chain holds its own block 0, and that block says its
+	// network: a Network given that is not it is refused (ErrNetwork).
 	Network Network
 	// Broadcast: the hand-off of a transaction to the broadcaster, called after the save that made
 	// it pending (or seen: reorged; or pending again: revived), in order; never for what was not
@@ -33,7 +36,7 @@ type Config struct {
 // Service: the chain service.
 type Service struct {
 	st  store.Engine
-	net Network
+	net Network // the network the stored block 0 names
 	c   Config
 	log *slog.Logger
 
@@ -44,22 +47,73 @@ type Service struct {
 	verifies atomic.Int64 // spv.Verify calls (tests)
 }
 
-// New: a chain service over the store.
+// ErrNetwork: no chain in the store and no network named to make one, a network that is not main,
+// test or regtest, or a network named that is not the one the stored block 0 says.
+var ErrNetwork = errors.New("chain: the network")
+
+// New: a chain service over the store. The chain's network is the one its stored block 0 names. A
+// store holding no block 0 is a new chain: block 0 of Config.Network is written as the chain's first
+// header — its block, the header fact at height 0 (HeaderName(0)) as every header's, and the tip at
+// it — in one of the service's own writes.
 func New(c Config) (*Service, error) {
 	if c.Store == nil {
 		return nil, errors.New("chain: Config.Store is required")
 	}
-	if _, err := c.Network.genesis(); err != nil {
-		return nil, err
+	if c.Network != "" {
+		if _, err := c.Network.genesis(); err != nil {
+			return nil, fmt.Errorf("%w: %q is not main, test or regtest", ErrNetwork, c.Network)
+		}
 	}
 	log := c.Log
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	s := &Service{st: c.Store, net: c.Network, c: c, log: log}
+	s := &Service{st: c.Store, c: c, log: log}
 	s.seen.max, s.handed.max = SeenMax, HandedMax
+	var held *block.Header
+	if err := s.read(func(t *txn) (err error) {
+		held, _, err = t.rawAt(0)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	if held == nil {
+		if c.Network == "" {
+			return nil, fmt.Errorf("%w: the store holds no chain and no network is named to make one (main, test or regtest)", ErrNetwork)
+		}
+		g, _ := c.Network.genesis()
+		if err := s.write(func(t *txn) error { return putBlock0(t, g) }); err != nil {
+			return nil, fmt.Errorf("chain: writing block 0: %w", err)
+		}
+		held = g
+	}
+	n, ok := networkOf(held.Bytes())
+	if !ok {
+		return nil, fmt.Errorf("%w: the stored block 0 %s is no network's genesis (main, test or regtest)", ErrNetwork, held.Hash())
+	}
+	if c.Network != "" && c.Network != n {
+		return nil, fmt.Errorf("%w: the chain is %s (its block 0); %s was named (a chain is one network for good)", ErrNetwork, n, c.Network)
+	}
+	s.net = n
 	return s, nil
 }
+
+// putBlock0: a new chain's block 0, stated as every header is (addHeaders), and the tip at it.
+func putBlock0(t *txn, g *block.Header) error {
+	hash := g.Hash()
+	c := HeaderCID(hash)
+	t.putBlock(c, g.Bytes())
+	if _, err := t.emit(HeaderName(0), map[string]any{
+		"height": uint64(0), "hash": hash.String(), "header": c, "root": g.MerkleRoot.String(),
+	}); err != nil {
+		return err
+	}
+	_, err := t.emit(TipName, map[string]any{"height": uint64(0), "hash": hash.String()})
+	return err
+}
+
+// Network: the chain's network, the one its stored block 0 names.
+func (s *Service) Network() Network { return s.net }
 
 // after: a save's names fired, its transactions handed to the broadcaster.
 //
@@ -124,7 +178,7 @@ func (s *Service) read(f func(t *txn) error) error {
 }
 
 // TakeHeaders: a run of raw headers from the header source, parents first, the first at height from
-// (0: following our tip, or the genesis itself). ErrUnconnected: it does not attach to our best
+// (0: following our tip, or block 0 itself, known). ErrUnconnected: it does not attach to our best
 // chain (the follower steps back); ErrHeader: a bad header. A run no heavier than what it would
 // replace is ignored.
 func (s *Service) TakeHeaders(_ context.Context, from uint32, raws [][]byte) (HeadersResult, error) {
@@ -136,7 +190,7 @@ func (s *Service) TakeHeaders(_ context.Context, from uint32, raws [][]byte) (He
 	return res, err
 }
 
-// Tip: our best chain's tip (Height 0 and the genesis's hash before any header is taken).
+// Tip: our best chain's tip (block 0 on a chain that has taken no header after it).
 func (s *Service) Tip(context.Context) (Tip, error) {
 	var tp Tip
 	err := s.read(func(t *txn) error {
@@ -145,11 +199,7 @@ func (s *Service) Tip(context.Context) (Tip, error) {
 			return err
 		}
 		if !ok {
-			g, err := s.net.genesis()
-			if err != nil {
-				return err
-			}
-			x = Tip{Height: 0, Hash: g.Hash()}
+			return ErrNoChain
 		}
 		tp = x
 		return nil

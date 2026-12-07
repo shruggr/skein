@@ -53,7 +53,7 @@ func (s *Service) beefProves(t *txn, b *transaction.Beef, id chainhash.Hash) (bo
 	if err != nil {
 		return false, nil
 	}
-	ours, ok, err := t.rootAt(s.net, mp.BlockHeight)
+	ours, ok, err := t.rootAt(mp.BlockHeight)
 	return ok && ours.IsEqual(root), err
 }
 
@@ -231,7 +231,7 @@ func (s *Service) verify(ctx context.Context, t *txn, b *transaction.Beef, c *ch
 		}
 		return nil, nil
 	}
-	ct := spv.WithActivationHeights(tracker{t: t, n: s.net}, s.net.heights())
+	ct := spv.WithActivationHeights(tracker{t: t}, s.net.heights())
 	for i, id := range c.ids {
 		if s.seen.has(id) {
 			continue // its script work passed already; its state is checked by check, as every time

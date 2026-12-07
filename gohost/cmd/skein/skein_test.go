@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -119,7 +120,8 @@ func (p *proc) wait(t *testing.T) int {
 	return p.cmd.ProcessState.ExitCode()
 }
 
-// The binary as a process: version; run on a fresh home (its first start boots the host instance);
+// The binary as a process: version; a fresh home with no -network refused; run on a fresh home
+// (-network regtest; its first start boots the host instance);
 // an instance of the chain slice's fixture app txstatus made by a signed create to the host instance
 // (go-sdk's BRC-104 client, its first claimant; the image named as the run was given it, -image with a
 // relative folder); one HTTP request; stopped and started by signed requests (an unknown handle: 404);
@@ -142,12 +144,19 @@ func TestBinary(t *testing.T) {
 	t.Logf("version:\n%s", out)
 
 	home := filepath.Join(t.TempDir(), "home")
+	// A new home naming no network: refused (exit 1), nothing made.
+	if out, err := exec.Command(bin, "run", "-home", home, "-listen", "127.0.0.1:0").CombinedOutput(); err == nil || !strings.Contains(string(out), "name its network") {
+		t.Fatalf("a new home with no -network: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the refused run made the home: %v", err)
+	}
 	wd, _ := os.Getwd()
 	rel, err := filepath.Rel(wd, tsImage(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := runHost(t, bin, "-home", home, "-image", "ts="+rel)
+	p := runHost(t, bin, "-home", home, "-network", "regtest", "-image", "ts="+rel)
 	af := hostCreate(t, p.addr, "ov", "ts")
 	// The app's read row (it holds nothing of this txid: its own 404, naming the txid).
 	read := "/@ov/txstatus/tx/" + strings.Repeat("00", 32)
@@ -258,7 +267,7 @@ func TestBinaryOpNS(t *testing.T) {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
 	home := filepath.Join(t.TempDir(), "home")
-	p := runHost(t, bin, "-home", home, "-image", "opns="+img)
+	p := runHost(t, bin, "-home", home, "-network", "regtest", "-image", "opns="+img)
 	af := hostCreate(t, p.addr, "opns", "opns")
 	_, port, _ := net.SplitHostPort(p.addr)
 	setUpHTTP(t, af, "http://opns.localhost:"+port, apptest.OpnsRegistrations)

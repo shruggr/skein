@@ -162,7 +162,7 @@ func prepare(t testing.TB, b enginetest.Backend, o opts) *env {
 	e := &env{t: t, b: b, rec: &recorder{}, c: chaintest.New(t), tr: newTracker(), demo: o.app == nil, root: apptest.Root(t),
 		client:  &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 256}},
 		ovImage: image(t, filepath.Join(t.TempDir(), "ov"), ovApp)}
-	e.cfg = host.Config{Home: home, Listen: "127.0.0.1:0",
+	e.cfg = host.Config{Home: home, Network: host.Regtest, Listen: "127.0.0.1:0",
 		Runtime: b.New, Broadcaster: e.rec, Log: quiet, AnswerWait: o.answer}
 	t.Cleanup(e.stop)
 	return e

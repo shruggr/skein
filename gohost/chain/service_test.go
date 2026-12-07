@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bsv-blockchain/go-sdk/block"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/ipfs/go-cid"
@@ -250,15 +251,16 @@ func TestFactLayout(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer v.Close()
+		// The tip's versions: 1 at block 0 (New), 2 at the run's last header.
 		k := append(append([]byte{'v'}, TipName...), 0)
 		rows, err := v.Keys(k, succ(k), 0, false)
-		if err != nil || len(rows) != 1 {
+		if err != nil || len(rows) != 2 {
 			t.Fatalf("the tip's versions: %d %v", len(rows), err)
 		}
-		if want := binary.BigEndian.AppendUint64(append([]byte(nil), k...), 1); !bytes.Equal(rows[0].Key, want) {
-			t.Fatalf("the tip's key %x, want %x", rows[0].Key, want)
+		if want := binary.BigEndian.AppendUint64(append([]byte(nil), k...), 2); !bytes.Equal(rows[1].Key, want) {
+			t.Fatalf("the tip's key %x, want %x", rows[1].Key, want)
 		}
-		c, err := dagcbor.Decode(rows[0].Value)
+		c, err := dagcbor.Decode(rows[1].Value)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -272,11 +274,126 @@ func TestFactLayout(t *testing.T) {
 		}
 		e.headers(0, e.c.Empty())
 		vs, err := e.s.Versions(TipName)
-		if err != nil || len(vs) != 2 || vs[0].Version != 1 || vs[1].Version != 2 {
+		if err != nil || len(vs) != 3 || vs[0].Version != 1 || vs[2].Version != 3 {
 			t.Fatalf("versions %v %v", vs, err)
 		}
-		if h, _ := vs[1].uint("height"); h != 3 {
-			t.Fatalf("the latest tip %v", vs[1].Fields)
+		if h, _ := vs[0].uint("height"); h != 0 {
+			t.Fatalf("the first tip %v", vs[0].Fields)
+		}
+		if h, _ := vs[2].uint("height"); h != 3 {
+			t.Fatalf("the latest tip %v", vs[2].Fields)
+		}
+	})
+}
+
+// The chain holds its own block 0 (David, 2026-12-07): a new chain is made for a named network, its
+// block 0 stated as every header (HeaderName(0)) and the tip at it; from then on the stored block 0
+// says the network; another network named is refused and writes nothing; a store with no chain and
+// no network named is refused and writes nothing.
+func TestBlock0(t *testing.T) {
+	want := map[Network]string{
+		Main:    "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+		Test:    "000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943",
+		Regtest: "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206",
+	}
+	keys := func(st store.Engine) int {
+		v, err := st.ChainView()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.Close()
+		rows, err := v.Keys(nil, []byte{0xff}, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(rows)
+	}
+	for _, n := range []Network{Main, Test, Regtest} {
+		t.Run(string(n), func(t *testing.T) {
+			st := mem.New()
+			defer st.Close()
+			if _, err := New(Config{Store: st}); !errors.Is(err, ErrNetwork) {
+				t.Fatalf("no chain, no network: %v", err)
+			}
+			if _, err := New(Config{Store: st, Network: "mainnet"}); !errors.Is(err, ErrNetwork) {
+				t.Fatalf("not a network: %v", err)
+			}
+			if k := keys(st); k != 0 {
+				t.Fatalf("a refused New wrote %d keys", k)
+			}
+			var fired []string
+			s, err := New(Config{Store: st, Network: n, Fired: func(ns []string) { fired = append(fired, ns...) }})
+			if err != nil || s.Network() != n {
+				t.Fatalf("New: %v %v", s, err)
+			}
+			if fmt.Sprint(fired) != fmt.Sprint([]string{HeaderName(0), TipName}) {
+				t.Fatalf("fired %v", fired)
+			}
+			if HeaderName(0) != "chain/header/0000000000" {
+				t.Fatal(HeaderName(0))
+			}
+			r, err := s.Latest(HeaderName(0))
+			if err != nil || r == nil || r.text("hash") != want[n] || r.Version != 1 {
+				t.Fatalf("block 0's fact: %v %v", r, err)
+			}
+			if h, _ := r.uint("height"); h != 0 {
+				t.Fatalf("block 0's height %v", r.Fields)
+			}
+			raw, ok, err := func() (b []byte, ok bool, err error) {
+				v, err := st.ChainView()
+				if err != nil {
+					return nil, false, err
+				}
+				defer v.Close()
+				return v.Get(r.Fields["header"].(cid.Cid).Bytes())
+			}()
+			g, _ := n.genesis()
+			if err != nil || !ok || !bytes.Equal(raw, g.Bytes()) {
+				t.Fatalf("block 0's block: %v %v", ok, err)
+			}
+			tp, err := s.Tip(context.Background())
+			if err != nil || tp.Height != 0 || tp.Hash.String() != want[n] {
+				t.Fatalf("a fresh chain's tip %+v %v", tp, err)
+			}
+			before := keys(st)
+			// Opened again: none named → the stored one; the same named → it; another → refused.
+			if s2, err := New(Config{Store: st}); err != nil || s2.Network() != n {
+				t.Fatalf("again with none: %v", err)
+			}
+			if _, err := New(Config{Store: st, Network: n}); err != nil {
+				t.Fatalf("again with %s: %v", n, err)
+			}
+			for _, o := range []Network{Main, Test, Regtest} {
+				if o == n {
+					continue
+				}
+				if _, err := New(Config{Store: st, Network: o}); !errors.Is(err, ErrNetwork) {
+					t.Fatalf("a %s chain opened for %s: %v", n, o, err)
+				}
+			}
+			if k := keys(st); k != before {
+				t.Fatalf("the opens wrote: %d keys, were %d", k, before)
+			}
+			// Block 0 itself offered again is known; the run after it attaches.
+			if r, err := s.TakeHeaders(context.Background(), 0, [][]byte{g.Bytes()}); err != nil || r.Known != 1 || r.Added != 0 {
+				t.Fatalf("block 0 again: %+v %v", r, err)
+			}
+		})
+	}
+	// Headers 1.. attach to the stored block 0 (regtest: the test chain's).
+	eachEngine(t, func(t *testing.T, e *env) {
+		g, _ := Regtest.genesis()
+		h1, h2 := e.c.Empty(), e.c.Empty()
+		if r := e.headers(0, g.Bytes(), h1, h2); r.Known != 1 || r.Added != 2 || r.Tip != 2 {
+			t.Fatalf("block 0 and a run after it %+v", r)
+		}
+		f, err := e.s.Latest(HeaderName(1))
+		if err != nil || f == nil {
+			t.Fatalf("header 1: %v", err)
+		}
+		hd, _ := block.NewHeaderFromBytes(h1)
+		if !hd.PrevHash.IsEqual(ptr(g.Hash())) {
+			t.Fatal("header 1 does not name block 0")
 		}
 	})
 }

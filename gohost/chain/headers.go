@@ -14,7 +14,8 @@ import (
 	"github.com/ipfs/go-cid"
 )
 
-// Network: a chain's network, by its genesis header (skein-sdk chain/src/chain.zig Network).
+// Network: a chain's network, by its genesis header (skein-sdk chain/src/chain.zig Network). A chain
+// holds its own block 0 (New); these names only make a new chain's block 0 and name a stored one.
 type Network string
 
 const (
@@ -27,6 +28,16 @@ var genesisHex = map[Network]string{
 	Main:    "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1dac2b7c",
 	Test:    "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4adae5494dffff001d1aa4ae18",
 	Regtest: "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4adae5494dffff7f2002000000",
+}
+
+// networkOf: the network whose genesis header raw is; ok false: none of the three.
+func networkOf(raw []byte) (Network, bool) {
+	for n := range genesisHex {
+		if g, err := n.genesis(); err == nil && bytes.Equal(g.Bytes(), raw) {
+			return n, true
+		}
+	}
+	return "", false
 }
 
 // genesis: the network's genesis header.
@@ -58,9 +69,11 @@ var (
 	// ErrHeader: a header that is malformed, has no usable target, fails its proof of work, or does
 	// not link to the one before it in the run.
 	ErrHeader = errors.New("chain: a bad header")
+	// ErrNoChain: the store holds no block 0 (New writes it on a new chain; a defect after New).
+	ErrNoChain = errors.New("chain: no block 0")
 )
 
-// Tip: the best chain's tip (Height 0, Hash the genesis's: nothing taken yet).
+// Tip: the best chain's tip (Height 0, Hash block 0's: nothing taken after it yet).
 type Tip struct {
 	Height uint32
 	Hash   chainhash.Hash
@@ -112,15 +125,8 @@ func (t *txn) header(height uint32) (*HeaderFact, error) {
 	return t.headerAny(height)
 }
 
-// hashAt: our best chain's hash at a height (0: the genesis).
-func (t *txn) hashAt(n Network, height uint32) (chainhash.Hash, bool, error) {
-	if height == 0 {
-		g, err := n.genesis()
-		if err != nil {
-			return chainhash.Hash{}, false, err
-		}
-		return g.Hash(), true, nil
-	}
+// hashAt: our best chain's hash at a height (0: the chain's own block 0).
+func (t *txn) hashAt(height uint32) (chainhash.Hash, bool, error) {
 	f, err := t.header(height)
 	if err != nil || f == nil {
 		return chainhash.Hash{}, false, err
@@ -129,14 +135,7 @@ func (t *txn) hashAt(n Network, height uint32) (chainhash.Hash, bool, error) {
 }
 
 // rootAt: our best chain's merkle root at a height.
-func (t *txn) rootAt(n Network, height uint32) (chainhash.Hash, bool, error) {
-	if height == 0 {
-		g, err := n.genesis()
-		if err != nil {
-			return chainhash.Hash{}, false, err
-		}
-		return g.MerkleRoot, true, nil
-	}
+func (t *txn) rootAt(height uint32) (chainhash.Hash, bool, error) {
 	f, err := t.header(height)
 	if err != nil || f == nil {
 		return chainhash.Hash{}, false, err
@@ -145,11 +144,7 @@ func (t *txn) rootAt(n Network, height uint32) (chainhash.Hash, bool, error) {
 }
 
 // rawAt: our best chain's raw header at a height.
-func (t *txn) rawAt(n Network, height uint32) (*block.Header, bool, error) {
-	if height == 0 {
-		g, err := n.genesis()
-		return g, err == nil, err
-	}
+func (t *txn) rawAt(height uint32) (*block.Header, bool, error) {
 	f, err := t.header(height)
 	if err != nil || f == nil {
 		return nil, false, err
@@ -166,11 +161,10 @@ func (t *txn) rawAt(n Network, height uint32) (*block.Header, bool, error) {
 // height when our best chain's header there has it; the current height is our tip's.
 type tracker struct {
 	t *txn
-	n Network
 }
 
 func (k tracker) IsValidRootForHeight(_ context.Context, root *chainhash.Hash, height uint32) (bool, error) {
-	ours, ok, err := k.t.rootAt(k.n, height)
+	ours, ok, err := k.t.rootAt(height)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -195,9 +189,12 @@ type HeadersResult struct {
 // is mined.
 func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult, error) {
 	var res HeadersResult
-	held, hasTip, err := t.tip()
+	held, ok, err := t.tip()
 	if err != nil {
 		return res, err
+	}
+	if !ok {
+		return res, ErrNoChain
 	}
 	oldTip := held.Height
 	res.Tip = oldTip
@@ -218,9 +215,12 @@ func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult,
 		}
 		hs[i] = h
 	}
-	g, err := s.net.genesis()
+	g, ok, err := t.rawAt(0)
 	if err != nil {
 		return res, err
+	}
+	if !ok {
+		return res, ErrNoChain
 	}
 	run, at0 := hs, from
 	if bytes.Equal(raws[0], g.Bytes()) {
@@ -238,7 +238,7 @@ func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult,
 	if at0 == 0 || at0 > oldTip+1 {
 		return res, ErrUnconnected
 	}
-	parent, ok, err := t.hashAt(s.net, at0-1)
+	parent, ok, err := t.hashAt(at0 - 1)
 	if err != nil {
 		return res, err
 	}
@@ -247,7 +247,7 @@ func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult,
 	}
 	i := 0
 	for ; i < len(run); i++ {
-		have, ok, err := t.hashAt(s.net, at0+uint32(i))
+		have, ok, err := t.hashAt(at0 + uint32(i))
 		if err != nil {
 			return res, err
 		}
@@ -265,35 +265,31 @@ func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult,
 		newWork = addWork(newWork, h.Bits)
 	}
 	oldWork := new(big.Int)
-	if hasTip {
-		for h := start; h <= oldTip; h++ {
-			hd, ok, err := t.rawAt(s.net, h)
-			if err != nil {
-				return res, err
-			}
-			if !ok {
-				break
-			}
-			oldWork = addWork(oldWork, hd.Bits)
+	for h := start; h <= oldTip; h++ {
+		hd, ok, err := t.rawAt(h)
+		if err != nil {
+			return res, err
 		}
+		if !ok {
+			break
+		}
+		oldWork = addWork(oldWork, hd.Bits)
 	}
 	if newWork.Cmp(oldWork) <= 0 {
 		res.Ignored = len(run) - i
 		return res, nil
 	}
-	if hasTip {
-		for h := start; h <= oldTip; h++ {
-			old, err := t.headerAny(h)
-			if err != nil {
-				return res, err
-			}
-			if old == nil {
-				continue
-			}
-			res.Replaced++
-			if err := s.revert(t, old); err != nil {
-				return res, err
-			}
+	for h := start; h <= oldTip; h++ {
+		old, err := t.headerAny(h)
+		if err != nil {
+			return res, err
+		}
+		if old == nil {
+			continue
+		}
+		res.Replaced++
+		if err := s.revert(t, old); err != nil {
+			return res, err
 		}
 	}
 	taken := run[i:]

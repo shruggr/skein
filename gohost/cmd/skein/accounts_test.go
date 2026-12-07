@@ -73,7 +73,7 @@ func TestBinaryAccountsPage(t *testing.T) {
 	img := acImage(t, filepath.Join(t.TempDir(), "img"), filepath.Join("..", "..", ".."), app, append(routes, exact))
 	home := filepath.Join(t.TempDir(), "home")
 
-	p := runHost(t, bin, "-home", home, "-image", accountsHandle+"="+img)
+	p := runHost(t, bin, "-home", home, "-network", "regtest", "-image", accountsHandle+"="+img)
 	defer func() {
 		p.cmd.Process.Signal(syscall.SIGTERM)
 		if code := p.wait(t); code != 0 {

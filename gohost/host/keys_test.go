@@ -69,7 +69,7 @@ func TestKeys(t *testing.T) {
 // home is the same identity; with none, each instance's is the child by its own handle.
 func TestKeyName(t *testing.T) {
 	ctx := context.Background()
-	c := Config{Home: filepath.Join(t.TempDir(), "named"), KeyName: "exchange", Listen: "127.0.0.1:0", Runtime: enginetest.Backends()[0].New, Kernels: 2, Log: quiet}
+	c := Config{Home: filepath.Join(t.TempDir(), "named"), Network: Regtest, KeyName: "exchange", Listen: "127.0.0.1:0", Runtime: enginetest.Backends()[0].New, Kernels: 2, Log: quiet}
 	var mk *ec.PrivateKey
 	for i := 0; i < 2; i++ {
 		h, err := Start(ctx, c)

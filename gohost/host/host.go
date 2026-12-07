@@ -44,22 +44,15 @@ import (
 	"github.com/shruggr/skein/gohost/store/pebble"
 )
 
-// The networks a home can be for: the chain service's, its block-0 header the anchor of the headers
-// it holds. No instance's genesis names it (an app that needs the network reads the chain's block-0
-// header fact).
+// The networks a new home can be made for (Config.Network): the chain service writes that network's
+// block 0 as the chain's first header, and from then on the chain's own block 0 says the home's
+// network (chain.New). Nothing else records it. No instance's genesis names it (an app that needs the
+// network reads the chain's block-0 header fact).
 const (
 	Main    = "main"
 	Test    = "test"
 	Regtest = "regtest"
 )
-
-// NetworkName: the home's network file, `<home>/network` (one word and a newline, mode 0600). It is
-// written once, by the first start of a home, and never changed: the chain service's headers are that
-// network's.
-const NetworkName = "network"
-
-// ErrNetwork: a start whose Config.Network is not the home's, or names no network.
-var ErrNetwork = errors.New("host: the network")
 
 // DefaultCache: Pebble's block cache (research F §4.4, §6, measured on the chain node's working set
 // before G5: Pebble's 8 MB held almost nothing of it; 256 MB gave 95 % hits and a registration −30 %
@@ -81,17 +74,16 @@ const (
 
 // Config of a host. Home is required.
 type Config struct {
-	Home string // SKEIN_HOME: store/, master.key, network
+	Home string // SKEIN_HOME: store/, master.key
 	// KeyName (design section 8, KEYS): the name every instance's key is derived from the home's
 	// master key by (keys.Master). "": each instance's own handle; a shared host (one identity for all
 	// its instances) names one. The host's setting: a request never names a key.
 	KeyName string
 	Listen  string // the HTTP address ("127.0.0.1:0" in tests); "" → no HTTP listener (use Front())
-	Domain  string // the host's domain; "" → "localhost". No instance's genesis names it
-	// Network: main, test or regtest — the home's, stored in <home>/network by its first start (see
-	// NetworkName). "": the home's stored network; a NEW home given none is regtest, and a home made
-	// before the file existed (a store and no file) is regtest, which every such home is. A value
-	// that is not the stored one: the start is refused (ErrNetwork), nothing opened.
+	// Network: main, test or regtest. A NEW home must name it (none: the start is refused,
+	// chain.ErrNetwork, and nothing is made): its chain's block 0 is that network's. On a home with
+	// a chain: "" runs on the chain's network; another than the chain's block 0 is refused
+	// (chain.ErrNetwork), nothing written.
 	Network string
 
 	Kernels      int   // the pool's Size; 0 → GOMAXPROCS
@@ -190,8 +182,6 @@ type Host struct {
 	unrecovered map[string]bool
 	sink        func(handle string, ns []pool.Notice) // the pool's one sink (stopped.go raises host notices on it)
 
-	network string // the home's (homeNetwork)
-
 	// The host instance (hosting.go): its handle; the loop that follows its facts after the start.
 	hostHandle    string
 	hostingWake   chan struct{}
@@ -208,8 +198,8 @@ func Start(ctx context.Context, c Config) (*Host, error) {
 	if err := checkHostNames(c.HostNames); err != nil {
 		return nil, err
 	}
-	if c.Domain == "" {
-		c.Domain = "localhost"
+	if err := CheckNetwork(c.Home, c.Network); err != nil {
+		return nil, err
 	}
 	if c.Kernels <= 0 {
 		c.Kernels = runtime.GOMAXPROCS(0)
@@ -240,18 +230,30 @@ func (h *Host) start(ctx context.Context) error {
 	if err := checkHome(c.Home, h.log); err != nil {
 		return err
 	}
-	// 1b. The home's network (stored by its first start).
-	network, err := homeNetwork(c.Home, c.Network)
-	if err != nil {
-		return err
-	}
-	h.network = network
 	// 2. The store.
 	st, err := pebble.Open(filepath.Join(c.Home, StoreDir), pebble.Options{CacheSize: c.Cache})
 	if err != nil {
 		return fmt.Errorf("host: could not open %s (is another host running on this home?): %w", filepath.Join(c.Home, StoreDir), err)
 	}
 	h.st = st
+	// 2a. The chain service (every host has it), first: its stored block 0 says the home's network
+	// (a new chain's is written now, of Config.Network); a refusal here has written nothing. The
+	// chain's saves: their fact names to the follower (and the broadcaster, which drops what is
+	// settled), their transactions to the broadcaster.
+	bc := c.Broadcaster
+	if bc == nil {
+		bc = logBroadcaster{h.log}
+	}
+	if h.svc, err = chain.New(chain.Config{Store: st, Network: chain.Network(c.Network), Log: h.log,
+		Broadcast: bc.Broadcast,
+		Fired: func(names []string) {
+			if h.fl != nil {
+				h.fl.Changed(store.ChainSource, names)
+			}
+			bc.Changed(names)
+		}}); err != nil {
+		return err
+	}
 	// 2b. The stopped instances (H5), before anything runs on them.
 	if err := h.loadStopped(); err != nil {
 		return fmt.Errorf("host: reading the stopped instances: %w", err)
@@ -277,23 +279,7 @@ func (h *Host) start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("host: listing the instances: %w", err)
 	}
-	// 5. The chain service (every host has it), the pool, the maker, the follower, the front, through
-	// one sink. The chain's saves: their fact names to the follower (and the broadcaster, which drops
-	// what is settled), their transactions to the broadcaster.
-	bc := c.Broadcaster
-	if bc == nil {
-		bc = logBroadcaster{h.log}
-	}
-	if h.svc, err = chain.New(chain.Config{Store: st, Network: chain.Network(h.network), Log: h.log,
-		Broadcast: bc.Broadcast,
-		Fired: func(names []string) {
-			if h.fl != nil {
-				h.fl.Changed(store.ChainSource, names)
-			}
-			bc.Changed(names)
-		}}); err != nil {
-		return err
-	}
+	// 5. The pool, the maker, the follower, the front, through one sink.
 	hook := c.Notices // H1: a product's, after the stock consumers
 	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.Answer, Log: h.log, Stopped: h.Stopped,
 		Chain: h.svc,
@@ -418,54 +404,20 @@ func checkHome(home string, log *slog.Logger) error {
 // ValidNetwork: whether n is one of main, test, regtest.
 func ValidNetwork(n string) bool { return n == Main || n == Test || n == Regtest }
 
-// HomeNetwork: the network stored in home's network file; ok false when the home has none (a new
-// home, or one made before the file existed). A file that names no network is an error.
-func HomeNetwork(home string) (network string, ok bool, err error) {
-	b, err := os.ReadFile(filepath.Join(home, NetworkName))
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", false, nil
-	} else if err != nil {
-		return "", false, fmt.Errorf("%w: %v", ErrNetwork, err)
+// CheckNetwork: what Start refuses before it makes anything (chain.ErrNetwork): a network that is not
+// main, test or regtest; none named for a new home (no store yet). Whether a network named fits a
+// home with a chain is the chain's (chain.New, at Start). A binary calls it before it makes anything
+// in the home itself (hostflags.Run.Check).
+func CheckNetwork(home, network string) error {
+	if network != "" && !ValidNetwork(network) {
+		return fmt.Errorf("%w: %q is not main, test or regtest", chain.ErrNetwork, network)
 	}
-	n := strings.TrimSpace(string(b))
-	if !ValidNetwork(n) {
-		return "", false, fmt.Errorf("%w: %s names %q, not main, test or regtest", ErrNetwork, filepath.Join(home, NetworkName), n)
-	}
-	return n, true, nil
-}
-
-// homeNetwork: the home's network. Stored: it, and a different want is refused. Not stored: want
-// ("" → regtest), written to the file — on a new home, and on a home made before the file existed
-// (it has a store), which is regtest whatever is wanted (a different want is refused, nothing
-// written).
-func homeNetwork(home, want string) (string, error) {
-	if want != "" && !ValidNetwork(want) {
-		return "", fmt.Errorf("%w: %q is not main, test or regtest", ErrNetwork, want)
-	}
-	stored, ok, err := HomeNetwork(home)
-	if err != nil {
-		return "", err
-	}
-	if ok {
-		if want != "" && want != stored {
-			return "", fmt.Errorf("%w: the home %s is for %s; started for %s (a home is one network for good)", ErrNetwork, home, stored, want)
+	if network == "" {
+		if _, err := os.Stat(filepath.Join(home, StoreDir)); errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: the home %s is new: name its network (main, test or regtest)", chain.ErrNetwork, home)
 		}
-		return stored, nil
 	}
-	n := want
-	if _, err := os.Stat(filepath.Join(home, StoreDir)); err == nil {
-		// A home made before the network file: regtest, the only network such a home could be.
-		if want != "" && want != Regtest {
-			return "", fmt.Errorf("%w: the home %s was made before homes stored their network, so it is regtest; started for %s", ErrNetwork, home, want)
-		}
-		n = Regtest
-	} else if n == "" {
-		n = Regtest
-	}
-	if err := os.WriteFile(filepath.Join(home, NetworkName), []byte(n+"\n"), 0o600); err != nil {
-		return "", fmt.Errorf("%w: writing %s: %v", ErrNetwork, filepath.Join(home, NetworkName), err)
-	}
-	return n, nil
+	return nil
 }
 
 // checkHostNames: every host name and handle non-empty, and no two names the same host
@@ -567,8 +519,8 @@ func (h *Host) close() error {
 	return errors.Join(errs...)
 }
 
-// Network: the home's network (main, test or regtest).
-func (h *Host) Network() string { return h.network }
+// Network: the home's network (main, test or regtest): the one its chain's block 0 names.
+func (h *Host) Network() string { return string(h.svc.Network()) }
 
 // Addr: the HTTP listener's address (nil when Config.Listen was "").
 func (h *Host) Addr() net.Addr { return h.addr }

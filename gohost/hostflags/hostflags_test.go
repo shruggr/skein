@@ -1,6 +1,7 @@
 package hostflags
 
 import (
+	"errors"
 	"flag"
 	"io"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/shruggr/skein/gohost/broadcast"
+	"github.com/shruggr/skein/gohost/chain"
 )
 
 // H2: -host-name name=handle, repeatable.
@@ -37,6 +39,40 @@ func TestHostNameFlag(t *testing.T) {
 	}
 }
 
+// -network: a new home must name it (host.CheckNetwork, before anything is made in the home); its word
+// is main, test or regtest; a home with a store may name none.
+func TestNetworkFlag(t *testing.T) {
+	check := func(home string, args ...string) error {
+		fl := flag.NewFlagSet("run", flag.ContinueOnError)
+		fl.SetOutput(io.Discard)
+		r := Register(fl, home)
+		if err := fl.Parse(args); err != nil {
+			return err
+		}
+		return r.Check()
+	}
+	home := filepath.Join(t.TempDir(), "home")
+	for _, args := range [][]string{nil, {"-network", "mainnet"}} {
+		if err := check(home, args...); !errors.Is(err, chain.ErrNetwork) {
+			t.Errorf("%v on a new home: %v", args, err)
+		}
+	}
+	if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the check made the home: %v", err)
+	}
+	for _, n := range []string{"main", "test", "regtest"} {
+		if err := check(home, "-network", n); err != nil {
+			t.Errorf("%s: %v", n, err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(home, "store"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(home); err != nil {
+		t.Errorf("a home with a store, no -network: %v", err)
+	}
+}
+
 // N1: -arc and -arc-events go together; none: no broadcast service (the host as before); given: the
 // service, its callback token made once into the home and read from then on, or the flag's.
 func TestArcFlags(t *testing.T) {
@@ -44,7 +80,7 @@ func TestArcFlags(t *testing.T) {
 		fl := flag.NewFlagSet("run", flag.ContinueOnError)
 		fl.SetOutput(io.Discard)
 		r := Register(fl, home)
-		if err := fl.Parse(args); err != nil {
+		if err := fl.Parse(append([]string{"-network", "regtest"}, args...)); err != nil {
 			return nil, err
 		}
 		return r, r.Check()
@@ -96,7 +132,7 @@ func TestP2PFlags(t *testing.T) {
 		fl := flag.NewFlagSet("run", flag.ContinueOnError)
 		fl.SetOutput(io.Discard)
 		r := Register(fl, t.TempDir())
-		if err := fl.Parse(args); err != nil {
+		if err := fl.Parse(append([]string{"-network", "regtest"}, args...)); err != nil {
 			return nil, err
 		}
 		return r, r.Check()
@@ -137,7 +173,7 @@ func TestDefaultInstanceFlag(t *testing.T) {
 		fl := flag.NewFlagSet("run", flag.ContinueOnError)
 		fl.SetOutput(io.Discard)
 		r := Register(fl, t.TempDir())
-		if err := fl.Parse(args); err != nil {
+		if err := fl.Parse(append([]string{"-network", "regtest"}, args...)); err != nil {
 			t.Fatal(err)
 		}
 		return r.Config(slog.New(slog.NewTextHandler(io.Discard, nil))).DefaultInstance
@@ -165,7 +201,7 @@ func TestOriginFlags(t *testing.T) {
 		fl := flag.NewFlagSet("run", flag.ContinueOnError)
 		fl.SetOutput(io.Discard)
 		r := Register(fl, t.TempDir())
-		if err := fl.Parse(args); err != nil {
+		if err := fl.Parse(append([]string{"-network", "regtest"}, args...)); err != nil {
 			t.Fatal(err)
 		}
 		c := r.Config(slog.New(slog.NewTextHandler(io.Discard, nil)))

@@ -5,10 +5,11 @@
 //	skein version                                                     what this binary is
 //
 // The run flags are gohost/hostflags (shared with every product binary). SKEIN_HOME names the home
-// (store/, master.key, network); -home overrides it; the default is ~/.skein. Instances are made,
-// stopped, started and removed by signed requests to the host instance (design section 8: POST
-// /@host/host/create {handle, image}, …, with a wallet: `1sat authfetch`), which a new home's first
-// start boots; its first claimant is its root.
+// (store/, master.key); -home overrides it; the default is ~/.skein. A new home's first start names
+// its network (-network: its chain's block 0; none is refused). Instances are made, stopped, started
+// and removed by signed requests to the host instance (design section 8: POST /@host/host/create
+// {handle, image}, …, with a wallet: `1sat authfetch`), which a new home's first start boots; its
+// first claimant is its root.
 package main
 
 import (

@@ -70,7 +70,7 @@ func (s *Service) provenAt(t *txn, txid chainhash.Hash) (*provenAt, error) {
 		if !ok {
 			return nil, fmt.Errorf("chain: a bad record %s", r.Name)
 		}
-		ours, ok, err := t.rootAt(s.net, uint32(h))
+		ours, ok, err := t.rootAt(uint32(h))
 		if err != nil {
 			return nil, err
 		}
@@ -428,7 +428,7 @@ func (s *Service) putProof(t *txn, txid chainhash.Hash, mp *transaction.MerklePa
 			return err
 		}
 	}
-	ours, ok, err := t.rootAt(s.net, mp.BlockHeight)
+	ours, ok, err := t.rootAt(mp.BlockHeight)
 	if err != nil || !ok || !ours.IsEqual(root) {
 		return err
 	}

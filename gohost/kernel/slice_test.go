@@ -147,12 +147,13 @@ func TestTheOneRead(t *testing.T) {
 					t.Fatalf("%v, want %+v", m, r)
 				}
 			}
+			// The tip: block 0's (the chain's own, New), then one per header taken.
 			want, err := svc.Versions(chain.TipName)
-			if err != nil || len(want) != 3 {
+			if err != nil || len(want) != 4 {
 				t.Fatalf("%d %v", len(want), err)
 			}
 			all := rows(map[string]any{"source": "chain", "name": chain.TipName})
-			if len(all) != 3 {
+			if len(all) != 4 {
 				t.Fatalf("%v", all)
 			}
 			for i := range all {
@@ -162,17 +163,18 @@ func TestTheOneRead(t *testing.T) {
 			if len(latest) != 1 {
 				t.Fatalf("%v", latest)
 			}
-			same(latest[0], want[2])
+			same(latest[0], want[3])
 			after := rows(map[string]any{"source": "chain", "name": chain.TipName, "after": asMap(t, all[0])["version"]})
-			if len(after) != 2 {
+			if len(after) != 3 {
 				t.Fatalf("after: %v", after)
 			}
+			// Block 0 (chain/header/0000000000) and the three after it, read as any header is.
 			heads := rows(map[string]any{"source": "chain", "prefix": "chain/header/"})
-			if len(heads) != 3 {
+			if len(heads) != 4 {
 				t.Fatalf("%v", heads)
 			}
 			for i, h := range heads {
-				r, err := svc.Latest(chain.HeaderName(uint32(i + 1)))
+				r, err := svc.Latest(chain.HeaderName(uint32(i)))
 				if err != nil {
 					t.Fatal(err)
 				}
