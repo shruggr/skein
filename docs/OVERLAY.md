@@ -152,8 +152,7 @@ ov1 (this host): 6 messages sent
 ```
 
 `--config` is merged over the manifest's `config`; on mainnet leave it out
-(`config.chain.network` defaults to the genesis's `walletNetwork`, else
-`main`). `--dry-run` prints the prompt and the messages and sends
+(`config.chain.network` defaults to `main`; no genesis names a network). `--dry-run` prints the prompt and the messages and sends
 nothing.
 
 ```

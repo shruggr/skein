@@ -232,8 +232,10 @@ The image's genesis is written by `skein-host add <h> --image <spec>`:
   through the ORDFS app, which is not built yet.
 
 The host brings only its own facts to an image's genesis: the instance's
-identity, handle and domain, its providers in the address book, where its
-domain resolves, its defaults. There is no `root`, no root holder's
+identity and handle, its providers in the address book, its defaults. The
+host's domain and network are not among them (no genesis names a domain or
+a network; an app that needs the network reads the chain's block-0 header
+fact). There is no `root`, no root holder's
 mailbox, no inference peer and no names. A tree whose genesis would name no
 root must carry a claim route (the loader refuses it otherwise), and
 `$owner` anywhere in it is refused (#143). The host skein is the one image
@@ -396,11 +398,9 @@ forms before #77 and #115, are refused: they spoke of senders, #143.)
   instance's behaviour comes from its tree. The one exception is an explicit
   dev override, `SKEIN_FUEL_PER_STEP`: it wins over the tree, and the host
   logs a warning when it replaces a value the tree set. The host's network
-  (`SKEIN_NETWORK`: `main`, `test` or `regtest`, default `main`) is one of
-  the host's fill-ins, `defaults.walletNetwork` in every genesis it makes
-  (a network fact, not a host fact); the chain app takes its network from
-  it, so `SKEIN_HEADERS_URL` must feed that network's headers or the chain
-  app refuses them.
+  is not one of them: no genesis names it (no `defaults.walletNetwork`); it
+  is the chain service's, and an app that needs it reads the chain's
+  block-0 header fact.
 - `peers` and `names`, when the tree omits them, are the host's (as in code
   genesis). `collect` defaults to `["completions"]`.
 - The genesis gains `tree: <root>`. It is a git-raw CID, checked by

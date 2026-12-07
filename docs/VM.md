@@ -695,7 +695,7 @@ function over the current state and return a value. It writes nothing.
 - **The ABI** is the program's ordinary entry (`_start`, or `wasi:cli/run`
   for a component), so it is the same for preview1 modules and components.
   `input()` returns `{kind: "call", fn, arg: bytes, as?: <a named call's name>, caller?, now, self:
-  {handle, domain, identity}, programs, peers, defaults, names,
+  {handle, identity}, programs, peers, defaults, names,
   dispatch: [<route>], pending: [entry CIDs
   admitted and not yet processed], state: <the committed state record>}`
   (#143: no `owner`, no `reads`; a filter's call has `filter: true` and no
