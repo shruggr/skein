@@ -287,7 +287,7 @@ func (h *Host) start(ctx context.Context) error {
 			if h.fl != nil {
 				h.fl.Notices(handle, ns) // a subscription stated; a fact a subscription follows changed
 			}
-			h.fr.Notices(handle, ns)     // `answered` → the waiting request
+			h.fr.Notices(handle, ns)     // a thread finished (`kernel/thread/…`) → the waiting request
 			h.hostingNotices(handle, ns) // the host instance's facts → the hosting loop
 			if hook != nil {
 				hook(handle, ns)
