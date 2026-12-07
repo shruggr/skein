@@ -17,7 +17,7 @@ import (
 // A paused request waits for its thread's fact (design 2d: a thread finishing is a fact). The
 // kernel states `kernel/thread/<thread>` {state, update} under its own name in the write that holds
 // the thread's last update, and hands it over as every fact is, only after that write is saved
-// (kernel-zig/src/log.zig threadFact, scheduler.zig handOverThreadFact), so a waiter is never woken
+// (kernel-zig/src/log.zig threadFact, scheduler.zig launchFor), so a waiter is never woken
 // by a write rolled back. The waiter is registered, then the fact is read (latest by name): a fact
 // saved before the waiter was registered is found by the read, one saved after wakes the waiter.
 // The response is the kernel's (the `answer` op, scheduler.zig answerOf); the host decodes no
