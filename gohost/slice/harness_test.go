@@ -303,12 +303,6 @@ func (e *env) get(path string) reply {
 	return r
 }
 
-// submit: POST /@h/overlay/submit with the BEEF.
-func (e *env) submit(h string, beef []byte) reply {
-	e.t.Helper()
-	return e.post("/@"+h+"/overlay/submit", beef)
-}
-
 // ------------------------------------------------------------------ holding a turn
 
 // held: a commit turn held by a pool Job that runs until release is called (a commit as long as

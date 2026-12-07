@@ -46,11 +46,9 @@ type Run struct {
 	ArcEvents string // -arc-events: the broadcaster's status stream (GET /events)
 	ArcToken  string // -arc-token: the callback token; "" → the home's arc.token, made once
 
-	P2PListen    Strings       // -p2p-listen (repeatable): the first libp2p node's addresses; none: no libp2p
-	P2PBootstrap Strings       // -p2p-bootstrap (repeatable): peers every node dials
-	P2PDHT       string        // -p2p-dht: off, client, server, auto
-	P2PAnnounce  time.Duration // -p2p-announce: the state's interval
-	P2PWindow    time.Duration // -p2p-live-window: a beat counts this long
+	P2PListen    Strings // -p2p-listen (repeatable): the first libp2p node's addresses; none: no libp2p
+	P2PBootstrap Strings // -p2p-bootstrap (repeatable): peers every node dials
+	P2PDHT       string  // -p2p-dht: off, client, server, auto
 
 	Kernels        int
 	KernelMemory   int
@@ -97,11 +95,9 @@ func Register(fs *flag.FlagSet, home string) *Run {
 	fs.StringVar(&r.Arc, "arc", "", "the broadcaster (an ARC/Arcade API: POST /tx, GET /tx/<txid>) every transaction the chain holds unproven is sent to, through go-sdk's ARC client; none: broadcasts are sent nowhere (needs -arc-events)")
 	fs.StringVar(&r.ArcEvents, "arc-events", "", "the broadcaster's status stream (Arcade's /events; its SSE listener), read with 1sat-stack's arcadeclient (needs -arc)")
 	fs.StringVar(&r.ArcToken, "arc-token", "", "the callback token the broadcaster scopes its stream by; none: <home>/arc.token, made once")
-	fs.Var(&r.P2PListen, "p2p-listen", "a multiaddr the libp2p node of an instance serving a topic listens on (repeatable; every further node in this process: the same interfaces, OS-chosen ports); none: no libp2p, the host as before")
+	fs.Var(&r.P2PListen, "p2p-listen", "a multiaddr the first libp2p node listens on (repeatable; every further node in this process: the same interfaces, OS-chosen ports; a node is made when product code asks for an instance's, and at start under -key-name: the host's one node); none: no libp2p, the host as before")
 	fs.Var(&r.P2PBootstrap, "p2p-bootstrap", "a peer every node dials, a multiaddr ending /p2p/<peer ID> (repeatable)")
 	fs.StringVar(&r.P2PDHT, "p2p-dht", "off", "the kad-DHT of every node: off, client, server or auto (its protocol per network: /skein/kad/<network>/1.0.0)")
-	fs.DurationVar(&r.P2PAnnounce, "p2p-announce", p2p.DefaultAnnounce, "how often each served topic's state is announced on <topic>-live")
-	fs.DurationVar(&r.P2PWindow, "p2p-live-window", p2p.DefaultWindow, "how long a peer's beat counts in the liveness table")
 	fs.IntVar(&r.Kernels, "kernels", runtime.GOMAXPROCS(0), "kernels running at once (the pool's size)")
 	fs.IntVar(&r.KernelMemory, "kernel-memory", pool.DefaultMaxMemory, "bytes of wasm memory past which a kernel is not reused")
 	fs.Int64Var(&r.Cache, "cache", host.DefaultCache, "bytes of the store's block cache")
@@ -208,15 +204,13 @@ func (r *Run) Broadcast(log *slog.Logger) (*broadcast.Service, error) {
 		Events: arcadeclient.New(strings.TrimRight(r.ArcEvents, "/"), token, nil, log), Log: log})
 }
 
-// P2P: the peers service over -p2p-listen (nil, nil without it: no libp2p). Make it before
-// host.Start and give its Notices to host.Config.Notices (beside a product's own); Start it on the
-// started host; Close it before the host's Stop.
+// P2P: the libp2p service over -p2p-listen (nil, nil without it: no libp2p). Start it on the started
+// host; Close it before the host's Stop.
 func (r *Run) P2P(log *slog.Logger) (*p2p.Service, error) {
 	if len(r.P2PListen) == 0 {
 		return nil, nil
 	}
-	return p2p.New(p2p.Config{Listen: r.P2PListen, Bootstrap: r.P2PBootstrap, DHT: r.P2PDHT,
-		Announce: r.P2PAnnounce, Window: r.P2PWindow, Log: log})
+	return p2p.New(p2p.Config{Listen: r.P2PListen, Bootstrap: r.P2PBootstrap, DHT: r.P2PDHT, Log: log})
 }
 
 // Strings: a repeatable flag's values.

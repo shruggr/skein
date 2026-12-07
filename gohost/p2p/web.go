@@ -8,11 +8,10 @@ package p2p
 // that names none: 404 ERR_NO_INSTANCE (a stopped instance is the front's own 404). Product code sends
 // such requests with Client: an http.Client from one of its instances' node to another node's front.
 //
-// Which instances a node carries (H6): with a key per instance, those that serve a topic or lookup on it
-// (an instance that serves nothing has no node). On a host with a shared key name (keys.Name) the host's ONE node,
-// made at Start, carries every running instance of the host — not a stopped one —
-// from the start, and as instances are made, stopped and started: it is read from the host's records
-// at each request, nothing is kept.
+// Which instances a node carries (H6): with a key per instance, those whose node it is (NodeFor: product
+// code asked for it). On a host with a shared key name (keys.Name) the host's ONE node, made at Start,
+// carries every running instance of the host — not a stopped one — from the start, and as instances are
+// made, stopped and started: it is read from the host at each request, nothing is kept.
 
 import (
 	"encoding/json"
@@ -32,7 +31,7 @@ const (
 )
 
 // front: the node's FrontProtocol handler (libp2phttp has stripped FrontPath from the URL's path).
-func (n *node) front(w http.ResponseWriter, r *http.Request) {
+func (n *Node) front(w http.ResponseWriter, r *http.Request) {
 	// The request as the client sent (and signed) it: the front reads the path from RequestURI.
 	uri := strings.TrimPrefix(r.RequestURI, strings.TrimSuffix(FrontPath, "/"))
 	path := uri
@@ -57,8 +56,8 @@ func (n *node) front(w http.ResponseWriter, r *http.Request) {
 }
 
 // carries: whether h is one of the node's instances — under a shared key name every running instance of
-// the host on its one node (H6); else the instances that serve a name on it.
-func (n *node) carries(h string) bool {
+// the host on its one node (H6); else the instances whose node it is (NodeFor).
+func (n *Node) carries(h string) bool {
 	n.s.mu.Lock()
 	one, mine := n.s.one, n.handles[h]
 	n.s.mu.Unlock()
@@ -75,11 +74,11 @@ func (n *node) carries(h string) bool {
 // running instance here); the server cannot be reached or serves no FrontProtocol. A request's own
 // context bounds it.
 func (s *Service) Client(handle string, server peer.AddrInfo) (*http.Client, error) {
-	n := s.nodeOf(handle)
+	n := s.NodeOf(handle)
 	if n == nil {
 		return nil, fmt.Errorf("p2p: %s has no node", handle)
 	}
-	c, err := n.web.NamespacedClient(FrontProtocol, server)
+	c, err := n.NamespacedClient(FrontProtocol, server)
 	if err != nil {
 		return nil, fmt.Errorf("p2p: the front of %s: %w", server.ID, err)
 	}

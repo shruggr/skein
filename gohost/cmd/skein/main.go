@@ -110,9 +110,6 @@ func run(args []string, stderr io.Writer) int {
 	if bc != nil {
 		cfg.Broadcaster = bc
 	}
-	if peers != nil {
-		cfg.Notices = peers.Notices
-	}
 	h, err := host.Start(ctx, cfg)
 	close(starting)
 	if err != nil {

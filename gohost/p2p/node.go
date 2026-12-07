@@ -2,11 +2,9 @@ package p2p
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 
@@ -24,20 +22,12 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	ma "github.com/multiformats/go-multiaddr"
 )
 
-// SyncProtocol and SyncPath: the libp2phttp protocol a node answers a peer's sync frame on, and its
-// path. One frame per request (POST, header X-Topics: <topic>, body one dag-cbor frame); the answer
-// one frame (skein-overlay's read row `/<app>/syncFrame`).
-const (
-	SyncProtocol = protocol.ID("/skein/sync/1")
-	SyncPath     = "/skein/sync/"
-)
-
-// node: one libp2p host for one peer key (the released host's nodes by key, P2PHost.nodes): the
-// instances whose peer key it is, its GossipSub, its channels, its libp2phttp server and client, the
-// liveness table of its `-live` channels.
-type node struct {
+// Node: one libp2p host for one peer key (the released host's nodes by key, P2PHost.nodes): the
+// instances whose peer key it is, its GossipSub, its channels, its libp2phttp server and client.
+type Node struct {
 	s   *Service
 	key []byte // the peer key, serialized (nodes are kept by key)
 	h   host.Host
@@ -48,25 +38,18 @@ type node struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	handles map[string]bool // the instances whose node it is (NodeFor), under s.mu
+
 	mu       sync.Mutex
-	handles  map[string]bool
 	channels map[string]*channel
-	live     map[string]map[string]liveBeat // channel → sender hex → its latest beat
 }
 
-// channel: one joined GossipSub topic of a node, and who on the node is on it.
+// channel: one joined GossipSub topic of a node, and how many on the node are on it.
 type channel struct {
 	t      *pubsub.Topic
 	sub    *pubsub.Subscription
 	cancel context.CancelFunc
 	users  int
-}
-
-// liveBeat: a beat kept in the liveness table.
-type liveBeat struct {
-	Beat
-	From peer.ID
-	Seen time.Time
 }
 
 var portRe = regexp.MustCompile(`/tcp/[0-9]+`)
@@ -83,7 +66,7 @@ func anyPort(addrs []string) []string {
 }
 
 // newNode: a node for the peer key k, listening on listen.
-func (s *Service) newNode(k *ec.PrivateKey, listen []string) (*node, error) {
+func (s *Service) newNode(k *ec.PrivateKey, listen []string) (*Node, error) {
 	pk, err := crypto.UnmarshalSecp256k1PrivateKey(k.Serialize())
 	if err != nil {
 		return nil, err
@@ -101,7 +84,7 @@ func (s *Service) newNode(k *ec.PrivateKey, listen []string) (*node, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
-	n := &node{s: s, h: h, ctx: ctx, cancel: cancel, handles: map[string]bool{}, channels: map[string]*channel{}, live: map[string]map[string]liveBeat{}}
+	n := &Node{s: s, h: h, ctx: ctx, cancel: cancel, handles: map[string]bool{}, channels: map[string]*channel{}}
 	if n.ps, err = pubsub.NewGossipSub(ctx, h, pubsub.WithMessageSignaturePolicy(pubsub.StrictSign)); err != nil {
 		n.close()
 		return nil, err
@@ -114,7 +97,6 @@ func (s *Service) newNode(k *ec.PrivateKey, listen []string) (*node, error) {
 		}
 	}
 	n.web = &libp2phttp.Host{StreamHost: h, ServeMux: http.NewServeMux()}
-	n.web.SetHTTPHandlerAtPath(SyncProtocol, SyncPath, http.HandlerFunc(n.answer))
 	n.web.SetHTTPHandlerAtPath(FrontProtocol, FrontPath, http.HandlerFunc(n.front)) // H3, web.go
 	go n.web.Serve()
 	for _, b := range s.c.Bootstrap {
@@ -151,7 +133,7 @@ func dhtMode(m string) (dht.ModeOpt, bool) {
 	return 0, false
 }
 
-func (n *node) close() {
+func (n *Node) close() {
 	n.cancel()
 	n.mu.Lock()
 	for name, ch := range n.channels {
@@ -170,9 +152,16 @@ func (n *node) close() {
 	n.h.Close() // GossipSub stops with the node's context
 }
 
-// join: the node on the GossipSub topic name (one more user); its messages read by read. With the
-// DHT on, the name is advertised and its providers dialled.
-func (n *node) join(name string, validate pubsub.ValidatorEx, read func(*pubsub.Message)) error {
+// ID: the node's peer ID.
+func (n *Node) ID() peer.ID { return n.h.ID() }
+
+// Addrs: the node's listen addresses.
+func (n *Node) Addrs() []ma.Multiaddr { return n.h.Addrs() }
+
+// Join: the node on the GossipSub topic name (one more user); its messages from other peers read by
+// read, after validate (registered for the topic). With the DHT on, the name is advertised and its
+// providers dialled. A topic joined already: one more user, validate and read of the first kept.
+func (n *Node) Join(name string, validate pubsub.ValidatorEx, read func(*pubsub.Message)) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if ch := n.channels[name]; ch != nil {
@@ -214,7 +203,7 @@ func (n *node) join(name string, validate pubsub.ValidatorEx, read func(*pubsub.
 }
 
 // rendezvous: the name advertised on the DHT and its providers dialled (go-libp2p's RoutingDiscovery).
-func (n *node) rendezvous(ctx context.Context, name string) {
+func (n *Node) rendezvous(ctx context.Context, name string) {
 	disc := drouting.NewRoutingDiscovery(n.dht)
 	dutil.Advertise(ctx, disc, name)
 	for ctx.Err() == nil {
@@ -233,8 +222,8 @@ func (n *node) rendezvous(ctx context.Context, name string) {
 	}
 }
 
-// leave: one user less on name; the last leaves it.
-func (n *node) leave(name string) {
+// Leave: one user less on name; the last leaves it.
+func (n *Node) Leave(name string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	ch := n.channels[name]
@@ -249,11 +238,10 @@ func (n *node) leave(name string) {
 	ch.t.Close()
 	n.ps.UnregisterTopicValidator(name)
 	delete(n.channels, name)
-	delete(n.live, name)
 }
 
-// publish: data on a joined topic.
-func (n *node) publish(ctx context.Context, name string, data []byte) error {
+// Publish: data on a joined topic.
+func (n *Node) Publish(ctx context.Context, name string, data []byte) error {
 	n.mu.Lock()
 	ch := n.channels[name]
 	n.mu.Unlock()
@@ -263,60 +251,29 @@ func (n *node) publish(ctx context.Context, name string, data []byte) error {
 	return ch.t.Publish(ctx, data)
 }
 
-// keep: a beat in the liveness table (the latest per sender).
-func (n *node) keep(channel string, b Beat, from peer.ID) {
+// Topics: the GossipSub topics the node is on.
+func (n *Node) Topics() []string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	m := n.live[channel]
-	if m == nil {
-		m = map[string]liveBeat{}
-		n.live[channel] = m
-	}
-	key := fmt.Sprintf("%x", b.Sender)
-	if old, ok := m[key]; ok && old.At > b.At {
-		return
-	}
-	m[key] = liveBeat{Beat: b, From: from, Seen: time.Now()}
-}
-
-// liveOn: the beats on channel within the window, the stale ones dropped.
-func (n *node) liveOn(channel string, window time.Duration) []Live {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	var out []Live
-	for k, b := range n.live[channel] {
-		if time.Since(b.Seen) > window {
-			delete(n.live[channel], k)
-			continue
-		}
-		out = append(out, Live{Sender: b.Sender, Peer: b.From, Body: b.Body, At: time.UnixMilli(b.At), Seen: b.Seen})
+	out := make([]string, 0, len(n.channels))
+	for name := range n.channels {
+		out = append(out, name)
 	}
 	return out
 }
 
-// validateBeat: a `-live` message whose frame does not verify is rejected (the released host's
-// liveness tool: a bad beat rejected to GossipSub).
-func validateBeat(channel string) pubsub.ValidatorEx {
-	return func(ctx context.Context, _ peer.ID, m *pubsub.Message) pubsub.ValidationResult {
-		if _, err := readBeat(ctx, channel, m.Data); err != nil {
-			return pubsub.ValidationReject
-		}
-		return pubsub.ValidationAccept
-	}
+// TopicPeers: the peers the node knows on the GossipSub topic name.
+func (n *Node) TopicPeers(name string) []peer.ID { return n.ps.ListPeers(name) }
+
+// Handle: the libp2phttp protocol p answered on the node at path by handler (go-libp2p's
+// SetHTTPHandlerAtPath: the path is stripped before handler sees the request).
+func (n *Node) Handle(p protocol.ID, path string, handler http.Handler) {
+	n.web.SetHTTPHandlerAtPath(p, path, handler)
 }
 
-// validateAdmit: a message on `<topic>` that is not an `admit` naming topic is rejected.
-func validateAdmit(topic string) pubsub.ValidatorEx {
-	return func(_ context.Context, _ peer.ID, m *pubsub.Message) pubsub.ValidationResult {
-		if _, err := readAdmit(topic, m.Data); err != nil {
-			return pubsub.ValidationReject
-		}
-		return pubsub.ValidationAccept
-	}
-}
-
-var errNoServer = errors.New("p2p: no instance on this node serves the topic")
-
-func trimLive(channel string) (string, bool) {
-	return strings.CutSuffix(channel, LiveSuffix)
+// NamespacedClient: an HTTP client from the node to protocol p of the node server (go-libp2p's
+// NamespacedClient: its addresses when this node knows none; the first client to a server reads its
+// protocols).
+func (n *Node) NamespacedClient(p protocol.ID, server peer.AddrInfo) (http.Client, error) {
+	return n.web.NamespacedClient(p, server)
 }

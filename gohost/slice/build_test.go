@@ -107,12 +107,6 @@ func (o *outs) take() (*transaction.Transaction, uint32) {
 	return o.f, o.next - 1
 }
 
-// token: a tm_demo token spending f:vout (900 sat; output 0 carries tm_demo's marker, so it is
-// also a tm_chain_demo root).
-func (e *env) token(f *transaction.Transaction, vout uint32) *transaction.Transaction {
-	return e.c.Spend(f, vout, 900, e.c.DemoLock())
-}
-
 // plain: a p2pkh spend of f:vout (no token: every served topic takes nothing).
 func (e *env) plain(f *transaction.Transaction, vout uint32) *transaction.Transaction {
 	return e.c.Spend(f, vout, 900, nil)

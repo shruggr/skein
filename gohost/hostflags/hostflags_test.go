@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/shruggr/skein/gohost/broadcast"
 	"github.com/shruggr/skein/gohost/chain"
@@ -126,7 +125,7 @@ func TestArcFlags(t *testing.T) {
 }
 
 // N2: -p2p-listen (repeatable) makes the peers service; none: no service; -p2p-dht's words;
-// -p2p-bootstrap needs -p2p-listen; the announce and window defaults are 120 s and 300 s.
+// -p2p-bootstrap needs -p2p-listen; -p2p-dht is off by default.
 func TestP2PFlags(t *testing.T) {
 	parse := func(args ...string) (*Run, error) {
 		fl := flag.NewFlagSet("run", flag.ContinueOnError)
@@ -142,8 +141,8 @@ func TestP2PFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.P2PAnnounce != 120*time.Second || r.P2PWindow != 300*time.Second || r.P2PDHT != "off" {
-		t.Fatalf("defaults: %v %v %q", r.P2PAnnounce, r.P2PWindow, r.P2PDHT)
+	if r.P2PDHT != "off" {
+		t.Fatalf("defaults: %q", r.P2PDHT)
 	}
 	if svc, err := r.P2P(log); svc != nil || err != nil {
 		t.Fatalf("no -p2p-listen: %v %v", svc, err)

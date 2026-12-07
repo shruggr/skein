@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/kernel"
@@ -138,27 +137,6 @@ func (e *env) eventsOf(h string, q map[string]any) []row {
 
 // events: every event of name in h's index, oldest first.
 func (e *env) events(h, name string) []row { return e.eventsOf(h, map[string]any{"name": name}) }
-
-// fact: the latest event of name in h's index (nil: none).
-func (e *env) fact(h, name string) *row {
-	e.t.Helper()
-	rs := e.eventsOf(h, map[string]any{"name": name, "latest": true})
-	if len(rs) == 0 {
-		return nil
-	}
-	return &rs[len(rs)-1]
-}
-
-// verdict: the overlay's latest verdict on tx in h ("" none), and its place.
-func (e *env) verdict(h string, tx *transaction.Transaction) (string, pool.Place) {
-	e.t.Helper()
-	r := e.fact(h, "overlay/topic/tx/"+hexID(tx))
-	if r == nil {
-		return "", pool.Place{}
-	}
-	v, _ := r.record["verdict"].(string)
-	return v, r.place
-}
 
 // quiet: no queue left in the pool.
 func (e *env) quiet() {
