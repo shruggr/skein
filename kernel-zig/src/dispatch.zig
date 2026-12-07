@@ -23,6 +23,10 @@
 // (The chain slice, 2026-12-05: `callback`, `answer` and `service` are no row fields any more — a
 // submit is an ordinary row with a handler, and every event row is a ping route: scheduler.zig.)
 //
+// Design 2e: an admitted entry is the fact `kernel/request/<its row's key>` (log.zig requestFactName),
+// stated when it is processed; the row's handler is that fact's answerer, launched before the fact's
+// subscribers (scheduler.zig launchFor). The key fields and the two lookups are as they were.
+//
 // A row's key is (`path`, `prefix`) for request and read rows together — one path takes one row —
 // and `name` for event rows. The table is one chain per instance: origin {kind: "dispatch"}, one
 // update per change {op: "add" | "remove", row, thread?, input, at}; the rows are the updates folded

@@ -1,4 +1,4 @@
-// The kernel's index (issue #30; format 20, plan-facts-index R-c): what SQLite's
+// The kernel's index (issue #30; format 21, plan-facts-index R-c): what SQLite's
 // chains/updates/entries tables were, as ORDERED KEYS the store keeps beside its blocks and
 // pointers — the index operations of the storage interface (Backend: keyGet, keyRange, keyPut,
 // keyDel, keyClear; each engine does them its own way). Each query shape the scheduler asks is its
@@ -27,7 +27,11 @@
 //                                                                design 2d: and the kernel's own fact
 //                                                                kernel/thread/<origin> of a thread's update
 //                                                                that finished or errored, its index the one
-//                                                                after the update's `emitted`)
+//                                                                after the update's `emitted`; design 2e:
+//                                                                and kernel/request/<address> of an admitted
+//                                                                entry, stated when it is processed at a step
+//                                                                number of its own, index 0, the entry's CID
+//                                                                for the thread: stateFact)
 //   d taken     source ‖ 0 ‖ fact          → {version, entry}    (the chain slice: per source and fact, the
 //                                                                version the last ping entry took — its
 //                                                                door.read — and that entry; a ping is
@@ -36,7 +40,7 @@
 //                                                                on.zig — an `on` puts its update at the name
 //                                                                and its seq, an `off` deletes every key under
 //                                                                the name whose update names its app)
-//   m meta      "format"                   → 20                  (this index's format)
+//   m meta      "format"                   → 21                  (this index's format)
 //
 // Every map is a function of the log: two runtimes
 // that consumed the same log hold the same keys, and an index rebuilt from the log (`rebuild`)
@@ -189,7 +193,11 @@ pub const Map = enum(u8) {
 /// 20 = a thread finishing is a fact (design 2d, David, 2026-12-07): a thread's update that finished
 /// or errored states `kernel/thread/<the thread>` in the event index (its record {state, update}, at
 /// the update's step number, after its own facts). A store made before lacks those keys.
-pub const FORMAT: i64 = 20;
+/// 21 = an admitted request is a kernel fact (design 2e, David, 2026-12-07): every admitted entry
+/// that came through the route table states `kernel/request/<its route's address>` {entry} when it is
+/// processed, at a step number of its own (the entry's CID for the thread); the answerer's origin
+/// carries `answers: <the entry>`. A store made before lacks those keys and numbers its steps otherwise.
+pub const FORMAT: i64 = 21;
 
 /// Why a store written before format 14 is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written before format 14 (its index as trees under a `state` record): refused — this kernel keeps the index as keys beside the log and does not read the older format";
@@ -1045,6 +1053,7 @@ pub const Index = struct {
         .subscribers = subscribersFn,
         .restingOn = restingOnFn,
         .lastStep = lastStepFn,
+        .stateFact = stateFactFn,
         .adoptTail = adoptTailFn,
         .signerAnswer = signerAnswerFn,
         .signerRecord = signerRecordFn,
@@ -1052,6 +1061,19 @@ pub const Index = struct {
 
     fn lastStepFn(ctx: *anyopaque) anyerror!i64 {
         return self(ctx).pos.steps;
+    }
+
+    /// Design 2e: a fact the kernel states with no thread update listing it (an admitted entry's,
+    /// log.zig requestFact): its record put, its key `v ‖ name ‖ 0 ‖ place`, and the instance's step
+    /// number moved to `place.s` (the place takes a step number of its own, as an update's `ord` does).
+    fn stateFactFn(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, record: Value, place: storem.Place) anyerror![]u8 {
+        const ix = self(ctx);
+        if (ix.read_only) return error.ReadOnly;
+        const s = ix.scratch();
+        const rc = try ix.putValue(s, record);
+        try ix.mapPut(.events, try eventKey(s, name, place), .{ .cid = rc });
+        if (place.s > ix.pos.steps) ix.pos.steps = place.s;
+        return a.dupe(u8, rc);
     }
 
     /// 0.5.4: the threads resting on event name `name` (the waits index), in the order they began

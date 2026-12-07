@@ -153,8 +153,14 @@ pub const VTable = struct {
     subscribers: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![]Subscriber,
     /// 0.5.4: the threads resting on event name `name` (index.zig `awaits`), in the order they began resting.
     restingOn: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![][]u8,
-    /// 0.8.0: the greatest step number (`ord`) of any thread update so far; 0: none.
+    /// 0.8.0: the greatest step number (`ord`) of any thread update so far, or of a fact stated
+    /// with `stateFact` (design 2e); 0: none.
     lastStep: *const fn (ctx: *anyopaque) anyerror!i64,
+    /// Design 2e: a fact the kernel states with no thread update listing it (an admitted entry's,
+    /// when the entry is processed: log.zig requestFact) — its record put, its key in the event
+    /// index at `place` (whose step number `place.s` the instance's step number then is), in the
+    /// open write. The record's CID.
+    stateFact: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, record: Value, place: Place) anyerror![]u8,
     /// A rebuild under way (index.zig): the next entry the log holds beyond the index, into the
     /// write (its processing the caller's, in the same write); false: none.
     adoptTail: *const fn (ctx: *anyopaque) anyerror!bool,
@@ -277,5 +283,8 @@ pub const Store = struct {
     }
     pub fn restingOn(s: Store, a: std.mem.Allocator, name: []const u8) ![][]u8 {
         return s.vt.restingOn(s.ctx, a, name);
+    }
+    pub fn stateFact(s: Store, a: std.mem.Allocator, name: []const u8, record: Value, place: Place) ![]u8 {
+        return s.vt.stateFact(s.ctx, a, name, record, place);
     }
 };

@@ -641,7 +641,7 @@ test "index (R-c4, ruling 3): the signer's answers are pointers of their own —
     try ix.rebuildStart();
     try std.testing.expectEqualSlices(u8, es[2], mem.ptr().?);
     try std.testing.expectEqualSlices(u8, ans, (try mem.backend().vt.pointer(&mem, a, name)).?);
-    try std.testing.expectEqualStrings("6d666f726d6174 = 14\n", try keyDump(a, mem.backend()));
+    try std.testing.expectEqualStrings("6d666f726d6174 = 15\n", try keyDump(a, mem.backend()));
     try std.testing.expectEqual(@as(usize, 3), ix.behind());
     try std.testing.expect((try s.logTip(a)) == null);
     try std.testing.expectEqual(@as(i64, 0), try s.cursorGet());

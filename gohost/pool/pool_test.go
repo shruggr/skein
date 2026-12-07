@@ -523,8 +523,9 @@ func TestNoticesInOrder(t *testing.T) {
 			}()
 		}
 		wg.Wait()
+		// Per /ping: its request's fact (design 2e), its step's fact, its thread's fact (design 2d).
 		emits := rec.of("a", "emit")
-		if len(emits) != 2*g*n || len(rec.facts("a")) != g*n {
+		if len(emits) != 3*g*n || len(rec.facts("a")) != g*n {
 			t.Fatalf("%d emits, %d facts of threads", len(emits), len(rec.facts("a")))
 		}
 		last := int64(-1)

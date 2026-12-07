@@ -144,6 +144,48 @@ pub fn threadFact(a: std.mem.Allocator, origin: []const u8, uc: []const u8, u: V
     return .{ .name = name, .record = rec.value(), .place = .{ .s = @intCast(ord), .i = @intCast(emitted), .thread = origin } };
 }
 
+/// Design 2e: the facts of admitted entries: `kernel/request/<the route's address>`.
+pub const REQUEST_FACTS = "kernel/request/";
+
+/// Design 2e: an admitted entry is a fact named by its route's address — a request or read row's
+/// `path`, an event row's `name` (dispatch.zig Row.key) — after `kernel/request/`, one leading `/`
+/// of the address dropped (a path begins with one): `/txstatus/say` → `kernel/request/txstatus/say`,
+/// the event row `txstatus/status` → `kernel/request/txstatus/status`. A prefix row is named by its
+/// key, as any row. Null when the result is no fact's name (an address `/`, one ending in `/`, or
+/// holding `//`: isEventName).
+pub fn requestFactName(a: std.mem.Allocator, address: []const u8) !?[]u8 {
+    const rest = if (std.mem.startsWith(u8, address, "/")) address[1..] else address;
+    const name = try std.mem.concat(a, u8, &.{ REQUEST_FACTS, rest });
+    if (!isEventName(name)) return null;
+    return name;
+}
+
+/// Design 2e: the record of an admitted entry's fact — {kind: "event", event: <the name>, app:
+/// "kernel", entry: <the entry's CID>}: the pointer to the entry (its door, its package), never the
+/// request's body. The scheduler states it when the entry is processed (scheduler.zig requestFact).
+pub fn requestFact(a: std.mem.Allocator, name: []const u8, entry: []const u8) !Value {
+    var rec = cbor.MapBuilder.init(a);
+    try rec.put("kind", cbor.string("event"));
+    try rec.put("event", cbor.string(name));
+    try rec.put("app", cbor.string(KERNEL));
+    try rec.put("entry", cbor.cidv(entry));
+    return rec.value();
+}
+
+test "design 2e: a request fact's name is kernel/request/ and the route's address, one leading `/` dropped; no fact's name: null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("kernel/request/txstatus/say", (try requestFactName(a, "/txstatus/say")).?);
+    try std.testing.expectEqualStrings("kernel/request/kernel/claim", (try requestFactName(a, "/kernel/claim")).?);
+    try std.testing.expectEqualStrings("kernel/request/txstatus/status", (try requestFactName(a, "txstatus/status")).?);
+    try std.testing.expectEqualStrings("kernel/request/.well-known/x", (try requestFactName(a, "/.well-known/x")).?);
+    for ([_][]const u8{ "/", "/site/deep/", "/a//b", "//a" }) |x| try std.testing.expect((try requestFactName(a, x)) == null);
+    const r = try requestFact(a, "kernel/request/x", "entrycid");
+    try std.testing.expectEqualStrings("kernel/request/x", indexedName(r).?);
+    try std.testing.expectEqual(@as(usize, 4), r.map.len);
+}
+
 test "event names (0.5.0): segments, the app's own first segment" {
     try std.testing.expect(isEventName("amm/pool/abc"));
     try std.testing.expect(isEventName("amm"));

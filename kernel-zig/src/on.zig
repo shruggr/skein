@@ -16,7 +16,8 @@
 // — and the index's `on` map (index.zig: name ‖ 0 ‖ the update's seq → the update) is that chain
 // applied in order: an `on` puts its update at its key, an `off` deletes the key under the name
 // whose update names the same app, role and fn. So the subscriptions to a name, in key order, are in the order they
-// were made. A fact (log.zig indexedName) steps each, the scheduler's `deliverFact`.
+// were made. A fact (log.zig indexedName; the kernel's own `kernel/request/…` and `kernel/thread/…` too,
+// design 2e) steps each, the scheduler's one launching path `launchFor`.
 //
 // skein next: `on` always names a function (an empty one is refused); a thread that wants to
 // resume on a fact awaits its name (scheduler `hAwait`, `wakeAwaiting`): no update of this chain;

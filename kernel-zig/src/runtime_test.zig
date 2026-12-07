@@ -1291,12 +1291,14 @@ test "Q-T6: what a COMMIT raised leaves only after its save — a waiting reques
         w.rt.peers.emit = World.emit_;
         const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "q1"));
         try testing.expectEqualStrings("waiting", c.state);
+        // Design 2e: what the waiting request's own processing raised (its request fact) is out.
+        const e0 = w.emits;
         const arr = try w.arrival(try signedBy(a, kk().stranger, "/ping", "", "q2"), 0);
         const ck = try w.rt.check(a, arr);
         w.mem.condition_lost = true;
         try expectAgain(try w.commit(ck.ready), .store);
         try testing.expectEqual(@as(usize, 0), try w.threadFacts(c.thread.?));
-        try testing.expectEqual(@as(usize, 0), w.emits);
+        try testing.expectEqual(e0, w.emits);
         try testing.expectEqualStrings("waiting", (try w.rt.answerOf(a, c.thread.?)).state);
         const o = try w.commit((try w.rt.check(a, arr)).ready);
         try testing.expect(o == .committed);
@@ -1311,13 +1313,14 @@ test "Q-T6: what a COMMIT raised leaves only after its save — a waiting reques
         w.rt.peers.emit = World.emit_;
         const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "q6"));
         try testing.expectEqualStrings("waiting", c.state);
+        const e0 = w.emits;
         const ck = try w.check(try signedBy(a, kk().stranger, "/ping", "", "q7"));
         w.mem.refuse_at = w.mem.moved.items.len;
         w.mem.refuse_with = error.Store;
         const o = try w.commit(ck.ready);
         try testing.expect(o == .failed);
         try testing.expectEqual(@as(usize, 0), try w.threadFacts(c.thread.?));
-        try testing.expectEqual(@as(usize, 0), w.emits);
+        try testing.expectEqual(e0, w.emits);
     }
 }
 
@@ -1766,7 +1769,7 @@ test "design 2b-2 (G2): a COMMIT on a writer another writer moved past (its entr
     try testing.expect(w.rt.failed == null);
     try testing.expectEqualSlices(u8, theirs, Value.cidOf((try w.store().get(a, o.committed.entry)).?.get("prev")).?);
     try testing.expectEqualSlices(u8, o.committed.entry, w.mem.ptr().?);
-    try testing.expectEqual(emits + 2, w.emits); // its step's fact, then its thread's (design 2d)
+    try testing.expectEqual(emits + 3, w.emits); // its request's fact (design 2e), its step's fact, then its thread's (design 2d)
     const at = try atPointer(a, &w.mem);
     const tn = Value.intOf((try w.store().get(a, at.tip)).?.get("n")).?;
     try testing.expectEqual(@as(i64, @intCast(tn + 1)), at.cursor);
@@ -3409,7 +3412,7 @@ test "chain slice (K-4): a ping from another instance — its fact's version is 
     try testing.expect(std.mem.order(u8, (try w.store().taken(a, "peer", "next/ping")).?.version, v1) == .gt);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 20 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 21 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -3434,7 +3437,7 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 20), (try cbor.decode(a, f)).int);
+    try testing.expectEqual(@as(i128, 21), (try cbor.decode(a, f)).int);
 }
 
 test "chain slice (K-4): a replay of a log with submit and ping entries, and a rebuild in place, reproduce the same keys — the taken map with them; no source read, the chain not asked" {
@@ -3767,28 +3770,31 @@ test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/th
     const av = try scheduler.answerValue(k.rt(), a, t);
     try testing.expectEqualStrings("finished", Value.str(av.get("state")).?);
     try testing.expectEqual(@as(i128, 200), av.get("answer").?.get("status").?.int);
-    // Handed to the host after the save: the step's own fact, then the thread's, at their places.
+    // Handed to the host after the save: the request's fact (design 2e) first, then the step's own
+    // fact, then the thread's, at their places.
     const notes = tp.notes.items[notes0..];
-    try testing.expectEqual(@as(usize, 2), notes.len);
-    try testing.expectEqualStrings("txstatus/said/x", notes[0].address);
-    try testing.expectEqualStrings(name, notes[1].address);
-    try testing.expectEqual(@as(i64, 1), notes[1].place.?.i);
-    try testing.expectEqualSlices(u8, t, notes[1].place.?.thread);
-    try testing.expectEqualSlices(u8, try cbor.encode(a, rec), notes[1].message);
-    // What one say adds: before 2d c, l, p, t, v and 5 blocks; now one `v` key and one block more.
+    try testing.expectEqual(@as(usize, 3), notes.len);
+    try testing.expectEqualStrings("kernel/request/txstatus/say", notes[0].address);
+    try testing.expectEqualStrings("txstatus/said/x", notes[1].address);
+    try testing.expectEqualStrings(name, notes[2].address);
+    try testing.expectEqual(@as(i64, 1), notes[2].place.?.i);
+    try testing.expectEqualSlices(u8, t, notes[2].place.?.thread);
+    try testing.expectEqualSlices(u8, try cbor.encode(a, rec), notes[2].message);
+    // What one say adds: before 2d c, l, p, t, v and 5 blocks; 2d one `v` key and one block more;
+    // design 2e one more of each (the request's fact).
     const h1 = Held.of(&d);
-    try testing.expectEqualStrings("c+1 l+1 p+1 t+1 v+2 · blocks +6", try h1.added(a, h0));
+    try testing.expectEqualStrings("c+1 l+1 p+1 t+1 v+3 · blocks +7", try h1.added(a, h0));
     // A thread that waits states nothing; when it finishes (woken in another request's write), it does.
     const w = try TxReq.req(a, k.rt(), "/txstatus/await", try TxReq.named(a, "txstatus/said/y", null), &n);
     try testing.expectEqualStrings("waiting", w.committed.state);
     try testing.expect(w.committed.answer == null);
     const h2 = Held.of(&d);
-    try testing.expectEqualStrings("a+1 c+1 l+1 p+1 r+1 t+1 · blocks +4", try h2.added(a, h1));
+    try testing.expectEqualStrings("a+1 c+1 l+1 p+1 r+1 t+1 v+1 · blocks +5", try h2.added(a, h1));
     try testing.expectEqual(@as(usize, 0), (try k.store().events(a, .{ .name = try threadFactName(a, w.committed.thread.?) })).len);
     const notes1 = tp.notes.items.len;
     const y = try TxReq.req(a, k.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/y", 2), &n);
     const h3 = Held.of(&d);
-    try testing.expectEqualStrings("a-1 c+1 l+1 p+2 r-1 t+1 v+3 · blocks +8", try h3.added(a, h2));
+    try testing.expectEqualStrings("a-1 c+1 l+1 p+2 r-1 t+1 v+4 · blocks +9", try h3.added(a, h2));
     try testing.expectEqual(@as(usize, 1), (try k.store().events(a, .{ .name = try threadFactName(a, w.committed.thread.?) })).len);
     var heard: usize = 0;
     for (tp.notes.items[notes1..]) |o| {
@@ -4084,4 +4090,339 @@ fn copyTree(a: std.mem.Allocator, src: Store, dst: Store, t: []const u8) !void {
         .module => if (try src.bytes(a, e.cid)) |x| try dst.putBlock(e.cid, x),
         else => if (!(try dst.has(e.cid))) try dst.putBlock(e.cid, (try src.bytes(a, e.cid)) orelse return error.NotFound),
     };
+}
+
+// ---------------------------------------------------------------- design 2e: an admitted request is a fact
+
+/// Design 2e: a world with the second test app `listen` installed beside `next`, its rows
+/// /listen/on, /listen/await and /listen/onfail (any proven sender), and `extra` rows.
+fn listenWorld(with_root: bool, extra: []const Value) !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(al);
+    try rs.appendSlice(try startRows(al));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/listen/on") }, .{ "role", S("user") }, .{ "handler", S("listen.on") } }));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/listen/await") }, .{ "role", S("user") }, .{ "handler", S("listen.await") } }));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/listen/onfail") }, .{ "role", S("user") }, .{ "handler", S("listen.onfail") } }));
+    try rs.appendSlice(extra);
+    const w = try World.initWith(testing.allocator, rs.items, with_root, &.{"listen"});
+    w.rt.peers.emit = World.emit_;
+    return w;
+}
+
+/// The facts stated under `name` (exactly).
+fn factsNamed(w: *World, name: []const u8) ![]const @import("store.zig").EventRow {
+    return w.store().events(w.a(), .{ .name = name });
+}
+
+/// The app `listen` subscribes its `heard` to `name` (a /listen/on request).
+fn listenOn(w: *World, name: []const u8, nonce: []const u8) !void {
+    const c = try w.arrive(try signedBy(w.a(), kk().stranger, "/listen/on", name, nonce));
+    try testing.expectEqualStrings(name, Value.str((try bodyOf(w.a(), c.answer)).get("on")).?);
+}
+
+test "design 2e: an admitted request states kernel/request/<its route's address> once, when processed — not in write 1 (a write 2 that fails states nothing), stated by the start that processes it; at a step of its own before its handler's, the entry for the thread; the record names the entry and nothing of the body" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    w.rt.peers.emit = World.emit_;
+    const arr = try w.arrival(try signedBy(a, kk().stranger, "/ping", "the body", "r1"), 0);
+    const c = try w.rt.check(a, arr);
+    try testing.expect(c == .ready);
+    // CHECK states nothing.
+    try testing.expectEqual(@as(usize, 0), (try factsNamed(w, "kernel/request/ping")).len);
+    w.mem.refuse_processing = error.Disk;
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .failed);
+    const entry = try a.dupe(u8, o.failed.entry.?);
+    // Write 1 holds the entry; the fact is in write 2, which failed: nothing stated, nothing handed over.
+    try testing.expectEqualSlices(u8, entry, w.mem.ptr().?);
+    try testing.expectEqual(@as(usize, 0), (try factsNamed(w, "kernel/request/ping")).len);
+    for (w.notices.items) |n| try testing.expect(!std.mem.startsWith(u8, n.address, "kernel/request/"));
+    // The next writer's start processes the entry: the fact stated, once.
+    const n0 = w.notices.items.len;
+    {
+        var k = Kern{ .run = w.run };
+        try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+        defer k.close();
+        try k.rt().start();
+        k.rt().kick();
+        try testing.expect(k.rt().failed == null);
+    }
+    const rows = try factsNamed(w, "kernel/request/ping");
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualSlices(u8, entry, rows[0].place.thread);
+    try testing.expectEqual(@as(i64, 0), rows[0].place.i);
+    const rec = (try w.store().get(a, rows[0].record)).?;
+    try testing.expectEqual(@as(usize, 4), rec.map.len);
+    try testing.expectEqualStrings("event", Value.str(rec.get("kind")).?);
+    try testing.expectEqualStrings("kernel/request/ping", Value.str(rec.get("event")).?);
+    try testing.expectEqualStrings("kernel", Value.str(rec.get("app")).?);
+    try testing.expectEqualSlices(u8, entry, Value.cidOf(rec.get("entry")).?);
+    try testing.expect(std.mem.indexOf(u8, (try w.store().bytes(a, rows[0].record)).?, "the body") == null);
+    // Its step is its own, before the handler's first step; the handler's thread is launched by
+    // the package and marked as answering the entry.
+    const notes = w.notices.items[n0..];
+    try testing.expectEqualStrings("kernel/request/ping", notes[0].address);
+    const thread = (try w.threadFactNotices(n0))[0].place.?.thread;
+    const origin = (try w.store().get(a, thread)).?;
+    try testing.expectEqualSlices(u8, entry, Value.cidOf(origin.get("answers")).?);
+    try testing.expectEqualSlices(u8, entry, Value.cidOf(origin.get("input")).?);
+    const first = try firstUpdate(w, thread);
+    try testing.expectEqual(rows[0].place.s + 1, @as(i64, @intCast(Value.intOf(first.get("ord")).?)));
+    // A start again: nothing stated twice.
+    {
+        var k = Kern{ .run = w.run };
+        try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+        defer k.close();
+        try k.rt().start();
+        k.rt().kick();
+    }
+    try testing.expectEqual(@as(usize, 1), (try factsNamed(w, "kernel/request/ping")).len);
+}
+
+/// The last update of a thread (one that came to rest in one step: its only one).
+fn firstUpdate(w: *World, thread: []const u8) !Value {
+    const a = w.a();
+    return (try w.store().get(a, (try w.store().chainTip(a, thread)).?)).?;
+}
+
+test "design 2e: a second app's `on` of kernel/request/<address> runs as a reaction, after the answerer — launched by the fact, no `answers` mark; its own answer is not the client's" {
+    const w = try listenWorld(true, &.{});
+    defer w.deinit();
+    const a = w.a();
+    try listenOn(w, "kernel/request/ping", "s1");
+    const n0 = w.notices.items.len;
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "s2"));
+    // The client's answer is the route's handler's (next), not the reaction's (299).
+    try testing.expectEqualStrings("finished", c.state);
+    try testing.expectEqual(@as(i128, 200), c.answer.?.status);
+    const req = (try factsNamed(w, "kernel/request/ping"))[0];
+    const heard = try factsNamed(w, "listen/heard");
+    try testing.expectEqual(@as(usize, 1), heard.len);
+    const hr = (try w.store().get(a, heard[0].record)).?;
+    try testing.expectEqualStrings("kernel/request/ping", Value.str(hr.get("box")).?);
+    try testing.expectEqualSlices(u8, req.record, Value.cidOf(hr.get("fact")).?);
+    try testing.expectEqualSlices(u8, c.entry, Value.cidOf(hr.get("entry")).?);
+    const reaction = heard[0].place.thread;
+    const ro = (try w.store().get(a, reaction)).?;
+    try testing.expectEqualSlices(u8, req.record, Value.cidOf(ro.get("launchedBy")).?);
+    try testing.expect(ro.get("answers") == null);
+    try testing.expectEqualStrings("heard", Value.str(ro.get("args").?.get("fn")).?);
+    try testing.expect(ro.get("args").?.get("place") != null);
+    try testing.expectEqual(@as(i128, 299), (try scheduler.answerValue(w.rt, a, reaction)).get("answer").?.get("status").?.int);
+    const ao = (try w.store().get(a, c.thread.?)).?;
+    try testing.expectEqualSlices(u8, c.entry, Value.cidOf(ao.get("answers")).?);
+    // The answerer first: its step's fact (next/ping) is handed over before the reaction's.
+    var at_ping: ?usize = null;
+    var at_heard: ?usize = null;
+    for (w.notices.items[n0..], 0..) |o, i| {
+        if (at_ping == null and std.mem.eql(u8, o.address, "next/ping")) at_ping = i;
+        if (at_heard == null and std.mem.eql(u8, o.address, "listen/heard")) at_heard = i;
+    }
+    try testing.expect(at_ping.? < at_heard.?);
+    try testing.expect(Value.intOf((try firstUpdate(w, c.thread.?)).get("ord")).? < Value.intOf((try firstUpdate(w, reaction)).get("ord")).?);
+    // A reaction that fails leaves the client's answer alone.
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/listen/onfail", "kernel/request/user", "s3"));
+    const u = try w.arrive(try signedBy(a, kk().stranger, "/user", "", "s4"));
+    try testing.expectEqualStrings("finished", u.state);
+    try testing.expectEqual(@as(i128, 200), u.answer.?.status);
+    try testing.expectEqual(@as(usize, 1), (try factsNamed(w, "kernel/request/user")).len);
+    try w.expectReplayAndRebuildSame();
+}
+
+test "design 2e: the route's handler's thread is the request's thread across a restart — the `answers` mark is in the record: a waiting request's thread, after a rebuild, is woken and answers; its origin names the entry" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    w.rt.peers.emit = World.emit_;
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "x1"));
+    try testing.expectEqualStrings("waiting", c.state);
+    try w.rebuild();
+    const o = (try w.store().get(a, c.thread.?)).?;
+    try testing.expectEqualSlices(u8, c.entry, Value.cidOf(o.get("answers")).?);
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "x2"));
+    const r = try w.rt.answerOf(a, c.thread.?);
+    try testing.expectEqualStrings("finished", r.state);
+    try testing.expectEqualStrings("next/ping", Value.str((try bodyOf(a, r.answer)).get("woke")).?);
+    try w.expectReplayAndRebuildSame();
+}
+
+test "design 2e: a request to a kernel operation states its fact — an app's reaction to kernel/request/kernel/claim runs; the claim's answer is the kernel's" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const claim = try row(arena.allocator(), &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/claim") }, .{ "role", S("user") }, .{ "handler", S("kernel.claim") } });
+    const w = try listenWorld(false, &.{claim});
+    defer w.deinit();
+    const a = w.a();
+    try listenOn(w, "kernel/request/kernel/claim", "k1");
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/kernel/claim", "", "k2"));
+    try testing.expectEqualStrings("kernel", c.state);
+    try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf((try bodyOf(a, c.answer)).get("done").?.get("root")).?);
+    const rows = try factsNamed(w, "kernel/request/kernel/claim");
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualSlices(u8, c.entry, rows[0].place.thread);
+    const heard = try factsNamed(w, "listen/heard");
+    try testing.expectEqual(@as(usize, 1), heard.len);
+    try testing.expectEqualStrings("kernel/request/kernel/claim", Value.str((try w.store().get(a, heard[0].record)).?.get("box")).?);
+    try w.expectReplayAndRebuildSame();
+}
+
+test "design 2e: a subscription delivery states its fact — kernel/request/<the event row's name>, the delivered entry named; the event row and a request row of the same address (both held by the route table) state the same name, told apart by the entry the record points to" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(al);
+    try rs.appendSlice(try readRows(al));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/next/ev") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }));
+    var r = try ReadWorld.with(try World.init(testing.allocator, rs.items, true));
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    w.rt.peers.emit = World.emit_;
+    try follow(w, "chain", "chain/tip", S("next/ev"), "fe1");
+    _ = try r.chain.putFact(a, "chain/tip", try be8(a, 1), try chainRec(a, "chain/tip", &.{.{ "height", cbor.int(7) }}));
+    const c = try w.rt.check(a, try pingArrival(w, "next/ev", "chain", "chain/tip"));
+    try testing.expect(c == .ready);
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .committed);
+    var rows = try factsNamed(w, "kernel/request/next/ev");
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    const ev_entry = o.committed.entry;
+    try testing.expectEqualSlices(u8, ev_entry, Value.cidOf((try w.store().get(a, rows[0].record)).?.get("entry")).?);
+    // The request row /next/ev: the same fact name.
+    const q = try w.arrive(try signedBy(a, kk().stranger, "/next/ev", "", "fe2"));
+    rows = try factsNamed(w, "kernel/request/next/ev");
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    var kinds: [2][]const u8 = undefined;
+    for (rows, 0..) |x, i| {
+        const e = (try w.store().get(a, Value.cidOf((try w.store().get(a, x.record)).?.get("entry")).?)).?;
+        kinds[i] = if (e.get("request") != null) "request" else if (e.get("event") != null and e.get("name") != null) "event" else "?";
+        if (std.mem.eql(u8, kinds[i], "request")) try testing.expectEqualSlices(u8, q.entry, x.place.thread);
+        if (std.mem.eql(u8, kinds[i], "event")) try testing.expectEqualSlices(u8, ev_entry, x.place.thread);
+    }
+    try testing.expect(!std.mem.eql(u8, kinds[0], kinds[1]));
+    try testing.expect(!std.mem.eql(u8, kinds[0], "?") and !std.mem.eql(u8, kinds[1], "?"));
+}
+
+test "design 2e: a refused request states nothing — refused at CHECK (a check rejects; no row), and a duplicate refused at COMMIT" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    w.rt.peers.emit = World.emit_;
+    const all: @import("store.zig").EventsQuery = .{ .name = logm.REQUEST_FACTS, .prefix = true };
+    const n0 = (try w.store().events(a, all)).len;
+    try testing.expect((try w.check(try plain(a, "/refused", "x"))) == .refused);
+    try testing.expect((try w.check(try signedBy(a, kk().stranger, "/nowhere", "", "z1"))) == .refused);
+    const rec = try signedBy(a, kk().stranger, "/ping", "", "z2");
+    const c1 = try w.check(rec);
+    const c2 = try w.check(rec);
+    try testing.expect((try w.commit(c1.ready)) == .committed);
+    const n1 = (try w.store().events(a, all)).len;
+    try testing.expectEqual(n0 + 1, n1);
+    try testing.expect((try w.commit(c2.ready)) != .committed);
+    try testing.expectEqual(n1, (try w.store().events(a, all)).len);
+}
+
+test "design 2e: an entry whose handler is not in its app states its fact — reactions run; the client gets today's 500" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ghost = try row(arena.allocator(), &.{ .{ "kind", S("request") }, .{ "path", S("/ghost") }, .{ "role", S("user") }, .{ "handler", S("ghost.run") } });
+    const w = try listenWorld(true, &.{ghost});
+    defer w.deinit();
+    const a = w.a();
+    try listenOn(w, "kernel/request/ghost", "g1");
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/ghost", "", "g2"));
+    try testing.expectEqual(@as(i128, 500), c.answer.?.status);
+    try testing.expect(c.thread == null);
+    try testing.expectEqual(@as(usize, 1), (try factsNamed(w, "kernel/request/ghost")).len);
+    try testing.expectEqual(@as(usize, 1), (try factsNamed(w, "listen/heard")).len);
+    try w.expectReplayAndRebuildSame();
+}
+
+test "design 2e: await(name) on a kernel/thread/… name resumes — an app waits on another thread's finishing fact and is woken when it lands, once" {
+    const w = try listenWorld(true, &.{});
+    defer w.deinit();
+    const a = w.a();
+    const t2 = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "a1"));
+    try testing.expectEqualStrings("waiting", t2.state);
+    const name = try threadFactName(a, t2.thread.?);
+    const l = try w.arrive(try signedBy(a, kk().stranger, "/listen/await", name, "a2"));
+    try testing.expectEqualStrings("waiting", l.state);
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "a3"));
+    try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, t2.thread.?)).state);
+    const r = try w.rt.answerOf(a, l.thread.?);
+    try testing.expectEqualStrings("finished", r.state);
+    const b = try bodyOf(a, r.answer);
+    try testing.expectEqualStrings(name, Value.str(b.get("woke")).?);
+    try testing.expectEqualStrings("finished", Value.str(b.get("event").?.get("state")).?);
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(l.thread.?));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "a4"));
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(l.thread.?));
+    try w.expectReplayAndRebuildSame();
+}
+
+test "design 2e: another instance reads kernel/request/<a route of A> by source — the record and the pointer; not the body, and not the entry it points to" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src = bt.Mem.init(a);
+    const app = br.AppFiles{ .entry = "../txstatus", .files = try bt.walkDir(a, &src, "test/call/txstatus", false) };
+    var img = try bt.image(a, &src, "{\"install\": [\"../txstatus\"]}");
+    var da = Mem.init(testing.allocator);
+    defer da.deinit();
+    var db = Mem.init(testing.allocator);
+    defer db.deinit();
+    try db.sources.put(testing.allocator, "a", da.backend());
+    var ka = try Kern.fresh();
+    var kb = try Kern.fresh();
+    _ = try booted(try bootInto(a, ka.run, &da, &src, try bootArgs(a, img.items(), &.{app})));
+    _ = try booted(try bootInto(a, kb.run, &db, &src, try bootArgs(a, img.items(), &.{app})));
+    var svc = TxChain{};
+    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
+    defer ka.close();
+    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
+    defer kb.close();
+    var n: i64 = 1;
+    const s = try TxReq.req(a, ka.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/secret", 4242), &n);
+    const entry = s.committed.entry;
+    const name = "kernel/request/txstatus/say";
+    var pb = cbor.MapBuilder.init(a);
+    try pb.put("source", S("a"));
+    try pb.put("name", S(name));
+    const p = try TxReq.req(a, kb.rt(), "/txstatus/peek", pb.value(), &n);
+    try testing.expectEqual(@as(i128, 200), p.committed.answer.?.status);
+    var rq = cbor.MapBuilder.init(a);
+    try rq.put("request", try plain(a, try std.mem.concat(a, u8, &.{ "/txstatus/peeked/a/", name }), ""));
+    try rq.put("time", try stamp(a, n));
+    const r = (try kb.rt().check(a, rq.value())).read.answer;
+    try testing.expectEqual(@as(i128, 200), r.status);
+    const got = (try cbor.decode(a, r.body)).get("record").?;
+    try testing.expectEqual(@as(usize, 4), got.map.len);
+    try testing.expectEqualStrings(name, Value.str(got.get("event")).?);
+    try testing.expectEqualStrings("kernel", Value.str(got.get("app")).?);
+    try testing.expectEqualSlices(u8, entry, Value.cidOf(got.get("entry")).?);
+    // Not the body (the request's name and value), and not the entry: B neither got nor can read it.
+    try testing.expect(std.mem.indexOf(u8, r.body, "txstatus/said/secret") == null);
+    try testing.expect(!db.blocks.contains(entry));
+    try testing.expect((try kb.store().get(a, entry)) == null);
+}
+
+test "design 2e: exactly once across replay and rebuild — the request facts, the reactions to them and to kernel/thread/… facts, the same keys and pointers" {
+    const w = try listenWorld(true, &.{});
+    defer w.deinit();
+    const a = w.a();
+    try listenOn(w, "kernel/request/ping", "o1");
+    const p1 = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "o2"));
+    try listenOn(w, try threadFactName(a, p1.thread.?), "o3");
+    const aw = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "o4"));
+    try listenOn(w, try threadFactName(a, aw.thread.?), "o5");
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "o6"));
+    try testing.expectEqual(@as(usize, 2), (try factsNamed(w, "kernel/request/ping")).len);
+    // Two reactions to the pings' request facts, one to the woken thread's finishing.
+    try testing.expectEqual(@as(usize, 3), (try factsNamed(w, "listen/heard")).len);
+    try w.expectReplayAndRebuildSame();
+    try testing.expectEqual(@as(usize, 2), (try factsNamed(w, "kernel/request/ping")).len);
+    try testing.expectEqual(@as(usize, 3), (try factsNamed(w, "listen/heard")).len);
 }

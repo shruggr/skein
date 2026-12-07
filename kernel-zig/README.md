@@ -414,6 +414,10 @@ it stands (`waiting`, or `pending`: not processed yet). `serve`'s poll sleeps
 until the earliest parked bound. The host holds a synchronous client on it
 (`src/host/frontdoor.ts`).
 
+Design 2e: every admitted entry is also a fact, `kernel/request/<its route's address>` {entry}, stated
+when it is processed; the thread that answers is its route's handler's (origin `answers: <the entry>`),
+and an app's `on` of the name runs as a reaction with no claim on the answer (docs/VM.md).
+
 ### Calls (issue #40)
 
 `call {program: <CID or a genesis program's name>, fn, arg: bytes, caller?,

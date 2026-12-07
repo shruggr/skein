@@ -106,11 +106,12 @@ func (r *recorder) of(h, op string) []Notice {
 	return out
 }
 
-// emits: h's `emit` notices of the app's own facts (every emit but the threads' facts, design 2d).
+// emits: h's `emit` notices of the app's own facts (every emit but the kernel's: the threads' facts,
+// design 2d, and the admitted requests' facts `kernel/request/…`, design 2e).
 func (r *recorder) emits(h string) []Notice {
 	var out []Notice
 	for _, n := range r.of(h, "emit") {
-		if e, err := DecodeEmit(n.V); err != nil || !strings.HasPrefix(e.Address, "kernel/thread/") {
+		if e, err := DecodeEmit(n.V); err != nil || !strings.HasPrefix(e.Address, "kernel/") {
 			out = append(out, n)
 		}
 	}

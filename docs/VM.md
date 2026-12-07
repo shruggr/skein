@@ -1265,9 +1265,29 @@ record names the update), so the index derives it from the update, the live
 path and a rebuild alike. No app emits under `kernel/` (an app emits under
 its own name; `kernel` is a reserved name, and root's `head` operation
 refuses `<reserved>/app`). The host is handed it after the save as every
-fact is (the front door's wait for a paused request); it does not step the
-instance's own `on` subscriptions or `await(<name>)`. Another instance reads
-it by source like any fact.
+fact is (the front door's wait for a paused request); like any fact it steps
+the instance's own `on` subscriptions and `await(<name>)` (design 2e).
+Another instance reads it by source like any fact.
+
+**An admitted request is a fact (design 2e, format 21).** Every admitted
+entry that came through the route table — a client's request to an app's
+route, a request to a kernel operation, and a subscription delivery (an event
+entry) — states the kernel's fact `kernel/request/<the route's address>` (the
+row's key: a request or read row's path, its one leading `/` dropped, or an
+event row's name) when the entry is processed, before anything of it runs:
+the record `{kind: "event", event: <that name>, app: "kernel", entry: <the
+entry's CID>}`, a pointer, never the body. Its place is a step of its own
+(the next step number), `i` 0, `thread` the entry's CID. A refused request is
+no entry and states nothing; an address that makes no fact's name (`/`, a
+trailing or doubled `/`) states nothing (a line is said). The route's handler
+is the fact's one answerer: launched first through the one launching path,
+its thread's origin marked `answers: <the entry>`, its args as before; then
+every `on` subscription to the fact's name runs as a reaction (args `{event,
+box, fn, place}`, launched by the fact's record, no claim on the answer), then
+every thread awaiting the name. An event row and a request row of the same
+address (`x/y` and `/x/y`, both held by the table) state the same name; the
+entry the record points to tells them apart (a request entry carries
+`request`, an event entry `name` and `event`).
 
 ### Subscriptions (0.5.2, 0.5.3)
 
