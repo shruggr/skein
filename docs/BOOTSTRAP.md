@@ -541,8 +541,8 @@ There are three ways to install an app.
 
   The management page (shruggr/skein-site, #92) does this: it sends the
   clone as a message to box `git` and reads the answer from the thread that
-  message launched (the explorer's `/explore/edges/<message>?rel=launched-by`,
-  then `/explore/thread/<origin>` until it rests), plans in the browser with
+  message launched (the explorer's `/explore/thread/<origin>` until it
+  rests), plans in the browser with
   the same code (src/host/plan.ts), and shows the prompt.
   kernel-zig/equiv/git-clone.ts drives both steps against a repository served
   by `git http-backend`; kernel-zig/equiv/site.ts does it from the page.

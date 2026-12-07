@@ -63,7 +63,6 @@ const engine = @import("engine.zig");
 const doorm = @import("door.zig");
 const grants = @import("grants.zig");
 const onm = @import("on.zig");
-const bitcoin = @import("bitcoin.zig");
 const storem = @import("store.zig");
 const Store = @import("store.zig").Store;
 const Rejected = @import("store.zig").Rejected;
@@ -2121,7 +2120,6 @@ pub const Runtime = struct {
             .emit = hEmit,
             .call = hCall,
             .callAs = hCallAs,
-            .edges = hEdges,
             .events = hEvents,
             .on = hOn,
             .off = hOff,
@@ -2495,14 +2493,6 @@ pub const Runtime = struct {
         try st.emitted.append(c);
     }
 
-    /// The edges into a record (#42): the index, plus the links of the bitcoin blocks this step kept so far.
-    fn hEdges(imp: *program.Imports, to: []const u8, rel: ?[]const u8) program.Err![]const u8 {
-        const st = stepOf(imp);
-        return program.edgesRead(st.a, st.rt.store, to, rel, st.kept.items) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => imp.failFmt("edges: {s}", .{@errorName(err)}),
-        };
-    }
     const OnCall = struct { op: onm.Op, name: []const u8, app: []const u8, role: []const u8 = "", func: []const u8 = "" };
 
     /// 0.5.2: the app of the program running now (the thread's, or an in-VM callee's) when its
@@ -2838,7 +2828,6 @@ pub const Runtime = struct {
         .emit = cEmit,
         .call = cCall,
         .callAs = cCallAs,
-        .edges = cEdges,
         .events = cEvents,
         .on = cOn,
         .off = cOff,
@@ -2897,14 +2886,6 @@ pub const Runtime = struct {
     /// A kernel call sends nothing: only a step emits.
     fn cEmit(imp: *program.Imports, _: []const u8) program.Err![]const u8 {
         return imp.failWith("emit: a kernel call sends nothing (emit from a step)");
-    }
-    /// The edges into a record (#42), as the index holds them (a call keeps nothing).
-    fn cEdges(imp: *program.Imports, to: []const u8, rel: ?[]const u8) program.Err![]const u8 {
-        const cs = callOf(imp);
-        return program.edgesRead(cs.a, cs.store, to, rel, &.{}) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => imp.failFmt("edges: {s}", .{@errorName(err)}),
-        };
     }
     fn cOn(imp: *program.Imports, _: []const u8, _: []const u8) program.Err!void {
         return readOnly(imp, "on");

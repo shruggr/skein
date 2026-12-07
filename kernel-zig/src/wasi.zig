@@ -212,7 +212,6 @@ pub const Fn = enum {
     emit,
     call,
     callAs,
-    edges,
     events,
     on,
     off,

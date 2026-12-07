@@ -1,5 +1,5 @@
-// The kernel's index (issue #30; format 18, plan-facts-index R-c): what SQLite's
-// chains/updates/edges/entries tables were, as ORDERED KEYS the store keeps beside its blocks and
+// The kernel's index (issue #30; format 19, plan-facts-index R-c): what SQLite's
+// chains/updates/entries tables were, as ORDERED KEYS the store keeps beside its blocks and
 // pointers — the index operations of the storage interface (Backend: keyGet, keyRange, keyPut,
 // keyDel, keyClear; each engine does them its own way). Each query shape the scheduler asks is its
 // own map, a one-byte tag before the map's key, so that the question is a lookup, a range or a
@@ -18,11 +18,6 @@
 //   a awaits    thread ‖ at ‖ origin       → null                (skein next: threads awaiting a thread, `awaits`;
 //               name ‖ 0 ‖ s ‖ origin                            and threads awaiting a fact's name, `restsOn`,
 //                                                                s the step number of the update that began the wait)
-//   e edges     to ‖ from ‖ seq ‖ ord      → [rel, locator?]     (pointers out of chains, by target;
-//                                                                an update's own, then its kept records' `refs`;
-//                                                                and a kept bitcoin transaction's inputs, from the
-//                                                                block at seq 0 (#42, bitcoin.zig): `spends`
-//                                                                (locator = vout); headers and merkle nodes: none)
 //   h heads     name                       → tree CID            (named heads)
 //   v events    name ‖ 0 ‖ s ‖ i ‖ thread  → record CID          (0.5.0: the event index — every fact a
 //                                                                step emitted, keyed by its name (raw bytes,
@@ -70,7 +65,6 @@ const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
 const storem = @import("store.zig");
-const bitcoin = @import("bitcoin.zig");
 const logm = @import("log.zig");
 const onm = @import("on.zig");
 const Value = cbor.Value;
@@ -134,7 +128,6 @@ pub const Map = enum(u8) {
     threads,
     resting,
     awaits,
-    edges,
     heads,
     events,
     on,
@@ -151,7 +144,6 @@ pub const Map = enum(u8) {
             .threads => 't',
             .resting => 'r',
             .awaits => 'a',
-            .edges => 'e',
             .heads => 'h',
             .events => 'v',
             .on => 'o',
@@ -188,7 +180,9 @@ pub const Map = enum(u8) {
 /// 18 = the host's domain and network leave the genesis (David, 2026-12-07): a genesis names no
 /// `domain` (refused, log.zig gone_fields) and no `defaults.walletNetwork` from the host; a step's
 /// and a call's `self` is {handle, identity}. A store made before has a genesis naming its domain.
-pub const FORMAT: i64 = 18;
+/// 19 = no relationship table (David, 2026-12-07): the `edges` map (tag `e`) and the `edges` import
+/// are gone — who spends an output is the chain service's fact. A store made before holds `e` keys.
+pub const FORMAT: i64 = 19;
 
 /// Why a store written before format 14 is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written before format 14 (its index as trees under a `state` record): refused — this kernel keeps the index as keys beside the log and does not read the older format";
@@ -695,154 +689,6 @@ pub const Index = struct {
 
     // ------------------------------------------------------------ derivation
 
-    const EdgeRow = struct { to: []const u8, rel: []const u8, locator: ?Value };
-
-    fn edge(a: std.mem.Allocator, out: *std.array_list.Managed(EdgeRow), to: ?Value, rel: []const u8, locator: ?Value) !void {
-        const t = to orelse return;
-        const loc: ?Value = if (locator) |l| (if (l == .string) l else null) else null;
-        switch (t) {
-            .cid => |c| try out.append(.{ .to = try cidm.format(a, c), .rel = rel, .locator = loc }),
-            .string => |x| try out.append(.{ .to = x, .rel = rel, .locator = loc }),
-            else => {},
-        }
-    }
-
-    fn originEdges(a: std.mem.Allocator, b: Value) ![]EdgeRow {
-        var out = std.array_list.Managed(EdgeRow).init(a);
-        if (b.get("refs")) |refs| if (refs == .array) {
-            for (refs.array) |r| {
-                if (r != .map) continue;
-                const rel = Value.str(r.get("rel")) orelse continue;
-                try edge(a, &out, r.get("to"), rel, r.get("locator"));
-            }
-        };
-        try edge(a, &out, b.get("launchedBy"), "launched-by", null);
-        return out.items;
-    }
-
-    fn updateEdges(a: std.mem.Allocator, u: Value) ![]EdgeRow {
-        var out = std.array_list.Managed(EdgeRow).init(a);
-        const rest: ?Value = if (u.get("rest")) |r| (if (r == .map) r else null) else null;
-        const ws = [_]?Value{ u.get("waitingOn"), if (rest) |r| r.get("waitingOn") else null };
-        for (ws) |w| if (w) |x| if (x == .array) {
-            for (x.array) |t| try edge(a, &out, t, "depends-on", null);
-        };
-        try edge(a, &out, u.get("resolution"), "resolves", null);
-        if (u.get("emit")) |e| if (e == .map) {
-            if (Value.str(e.get("type"))) |ty| if (std.mem.eql(u8, ty, "launched")) try edge(a, &out, e.get("thread"), "launched", null);
-        };
-        return out.items;
-    }
-
-    /// The update's edges, then those its kept records declare: a kept record
-    /// with `refs: [{to, rel, locator?}]` (the shape an origin's refs have)
-    /// gives an edge from the thread at this seq with the record's own `rel`
-    /// — how a program says what a record it keeps stands on (#37: `spends`,
-    /// `admits`, `derives-from` propagate a rejection; `mentions` does not).
-    /// A kept block that is not a dag-cbor map (a transaction, a tree) has none.
-    fn updateEdgesWithKept(ix: *Index, a: std.mem.Allocator, u: Value) ![]EdgeRow {
-        var out = std.array_list.Managed(EdgeRow).init(a);
-        try out.appendSlice(try updateEdges(a, u));
-        const kept = u.get("kept") orelse return out.items;
-        if (kept != .array) return out.items;
-        for (kept.array) |k| {
-            const c = Value.cidOf(k) orelse continue;
-            const bytes = (try ix.backend.vt.get(ix.backend.ctx, a, c)) orelse continue;
-            const r = cbor.decode(a, bytes) catch continue;
-            if (r != .map) continue;
-            const refs = r.get("refs") orelse continue;
-            if (refs != .array) continue;
-            for (refs.array) |x| {
-                if (x != .map) continue;
-                const rel = Value.str(x.get("rel")) orelse continue;
-                try edge(a, &out, x.get("to"), rel, x.get("locator"));
-            }
-        }
-        return out.items;
-    }
-
-    fn writeEdges(ix: *Index, a: std.mem.Allocator, from: []const u8, seq: i64, edges: []const EdgeRow) !void {
-        for (edges, 0..) |e, i| {
-            var k = std.array_list.Managed(u8).init(a);
-            try strKey(&k, e.to);
-            try k.appendSlice(from);
-            try be64(&k, seq);
-            try be64(&k, @intCast(i));
-            // INSERT OR IGNORE: the first row at (from, seq, ord) stays.
-            if (try ix.mapGet(a, .edges, k.items) != null) continue;
-            const v = try a.alloc(Value, 2);
-            v[0] = cbor.string(e.rel);
-            v[1] = e.locator orelse .null;
-            try ix.mapPut(.edges, k.items, .{ .array = v });
-        }
-    }
-
-    /// The edges of a kept bitcoin block (#42, bitcoin.zig `edgesOf`: a
-    /// transaction's inputs only) as edge rows: from the block itself at seq 0
-    /// (like an origin's own), so a block kept again, by any thread, adds
-    /// nothing. A header, a merkle node, not a bitcoin block, or malformed: none.
-    pub fn bitcoinEdges(a: std.mem.Allocator, c: []const u8, bytes: []const u8) ![]EdgeRow {
-        const ls = try bitcoin.edgesOf(a, c, bytes);
-        const out = try a.alloc(EdgeRow, ls.len);
-        for (ls, out) |l, *r| r.* = .{
-            .to = try cidm.format(a, l.to),
-            .rel = l.rel,
-            .locator = if (l.locator) |n| cbor.int(n) else null,
-        };
-        return out;
-    }
-
-    /// The edges of the bitcoin blocks an update keeps (`kept`).
-    fn writeKeptBitcoin(ix: *Index, a: std.mem.Allocator, u: Value) !void {
-        const kept = u.get("kept") orelse return;
-        if (kept != .array) return;
-        for (kept.array) |k| {
-            const c = Value.cidOf(k) orelse continue;
-            if (!bitcoin.isBitcoin(c)) continue;
-            const bytes = (try ix.backend.vt.get(ix.backend.ctx, a, c)) orelse continue;
-            try ix.writeEdges(a, c, 0, try bitcoinEdges(a, c, bytes));
-        }
-    }
-
-    /// The length of the binary CID at the front of `b` (binary CIDs are prefix-free).
-    fn cidLen(b: []const u8) ?usize {
-        if (b.len >= 34 and b[0] == 0x12 and b[1] == 0x20) return 34;
-        var pos: usize = 0;
-        for (0..3) |_| _ = cidm.readUvarint(b, &pos) catch return null;
-        const n = cidm.readUvarint(b, &pos) catch return null;
-        if (n > b.len - pos) return null;
-        return pos + @as(usize, @intCast(n));
-    }
-
-    /// The edges into `to` (binary), `rel` only if given, in key order.
-    pub fn edgesTo(ix: *Index, a: std.mem.Allocator, to: []const u8, rel: ?[]const u8) ![]storem.Edge {
-        const s = ix.scratch();
-        var prefix = std.array_list.Managed(u8).init(s);
-        try strKey(&prefix, try cidm.format(s, to));
-        var out = std.array_list.Managed(storem.Edge).init(a);
-        for (try ix.scanPrefix(s, .edges, prefix.items)) |kv| {
-            const rest = kv.key[prefix.items.len..];
-            const n = cidLen(rest) orelse return error.BadIndex;
-            if (rest.len != n + 16 or kv.value != .array or kv.value.array.len != 2) return error.BadIndex;
-            const r = Value.str(kv.value.array[0]) orelse return error.BadIndex;
-            if (rel) |want| if (!std.mem.eql(u8, want, r)) continue;
-            const loc = kv.value.array[1];
-            try out.append(.{
-                .from = try a.dupe(u8, rest[0..n]),
-                .seq = readBe64(rest[n..][0..8]),
-                .ord = readBe64(rest[n + 8 ..][0..8]),
-                .rel = try a.dupe(u8, r),
-                .locator = switch (loc) {
-                    .null => null,
-                    .int => loc,
-                    .string => |x| .{ .string = try a.dupe(u8, x) },
-                    else => return error.BadIndex,
-                },
-            });
-        }
-        return out.items;
-    }
-
     fn readBe64(b: *const [8]u8) i64 {
         return @bitCast(std.mem.readInt(u64, b, .big) ^ (1 << 63));
     }
@@ -927,11 +773,10 @@ pub const Index = struct {
         return m.value();
     }
 
-    /// register(): the chain at its origin, its origin's edges. false if already there.
+    /// register(): the chain at its origin. false if already there.
     fn register(ix: *Index, a: std.mem.Allocator, cid: []const u8, o: Value) !bool {
         if (try ix.mapGet(a, .chains, cid) != null) return false;
         try ix.mapPut(.chains, cid, try chainValue(a, cid, 0, Value.str(o.get("kind"))));
-        try ix.writeEdges(a, cid, 0, try originEdges(a, o));
         if (isKind(o, "thread")) {
             try ix.mapPut(.threads, try cat(a, .{ numOf(o.get("at")), cid }), .null);
             try ix.moveThread(a, cid, o, true, null, null);
@@ -942,8 +787,6 @@ pub const Index = struct {
     /// One update of a chain, recorded (not yet the tip).
     fn recordUpdate(ix: *Index, a: std.mem.Allocator, origin: []const u8, seq: i64, cid: []const u8, u: Value) !void {
         try ix.mapPut(.updates, try cat(a, .{ origin, seq }), .{ .cid = cid });
-        try ix.writeEdges(a, origin, seq, try ix.updateEdgesWithKept(a, u));
-        try ix.writeKeptBitcoin(a, u);
         try ix.writeEvents(a, origin, u);
         // 0.8.0: the instance's step number so far.
         const o = ordOf(u);
@@ -1177,7 +1020,6 @@ pub const Index = struct {
         .commit = commitFn,
         .rollback = rollbackFn,
         .reload = reloadFn,
-        .edges = edgesFn,
         .events = eventsFn,
         .sourceEvents = sourceEventsFn,
         .chainTx = chainTxFn,
@@ -1227,10 +1069,6 @@ pub const Index = struct {
         const ix = self(ctx);
         const b = (try ix.backend.vt.source(ix.backend.ctx, a, q.source orelse return error.NoSource)) orelse return null;
         return try sourceRead(a, b, q);
-    }
-
-    fn edgesFn(ctx: *anyopaque, a: std.mem.Allocator, to: []const u8, rel: ?[]const u8) anyerror![]storem.Edge {
-        return self(ctx).edgesTo(a, to, rel);
     }
 
     fn self(ctx: *anyopaque) *Index {

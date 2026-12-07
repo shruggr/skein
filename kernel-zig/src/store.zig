@@ -30,11 +30,6 @@ pub const Rejected = enum {
 
 pub const AppendResult = union(enum) { ok: []u8, rejected: struct { reason: Rejected, message: []u8 } };
 
-/// One edge into a record (the `edges` map, index.zig): who points at it —
-/// a chain at an update (`seq`), or a kept bitcoin block (its own CID, seq 0,
-/// #42) — the link's position there (`ord`), its rel and locator.
-pub const Edge = struct { from: []u8, seq: i64, ord: i64, rel: []u8, locator: ?Value };
-
 /// An event's place (0.8.0): the instance's step number of the update that lists it (`s`: every
 /// thread update the scheduler appends takes the next one, its `ord`), the record's index in that
 /// update's `emitted` (`i`) — the order, `s` then `i` — and the thread's origin (binary CID), which
@@ -142,8 +137,6 @@ pub const VTable = struct {
     /// Design 2b-2: the write dropped and the position the store holds taken in again (the `log`
     /// tip, the processor's `cursor`): after a write another writer's move refused.
     reload: *const fn (ctx: *anyopaque) anyerror!void,
-    /// The edges into `to` (a binary CID), with `rel` only if given, in key order (from, seq, ord).
-    edges: *const fn (ctx: *anyopaque, a: std.mem.Allocator, to: []const u8, rel: ?[]const u8) anyerror![]Edge,
     /// 0.5.0: the event index read (index.zig `events`), newest last.
     events: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror![]EventRow,
     /// The chain slice: the event index read of another source (`q.source`), in key order (name, then
@@ -263,9 +256,6 @@ pub const Store = struct {
     }
     pub fn signerRecord(s: Store, thread: []const u8, step: i64, i: usize, rec: []const u8) !void {
         return s.vt.signerRecord(s.ctx, thread, step, i, rec);
-    }
-    pub fn edges(s: Store, a: std.mem.Allocator, to: []const u8, rel: ?[]const u8) ![]Edge {
-        return s.vt.edges(s.ctx, a, to, rel);
     }
     pub fn events(s: Store, a: std.mem.Allocator, q: EventsQuery) ![]EventRow {
         return s.vt.events(s.ctx, a, q);

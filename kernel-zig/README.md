@@ -152,40 +152,15 @@ any printed mid-step time.
 
 What this kernel adds for the chain app (shruggr/skein-chain), which since #79 holds the chain state every other app reads (docs/CHAIN.md).
 
-- **Bitcoin codecs** (`cid.zig`, `bitcoin.zig`, #42): `putblock` accepts
+- **Bitcoin codecs** (`cid.zig`, #42): `putblock` accepts
   `bitcoin-tx` (0xb1) and `bitcoin-block` (0xb0, 80 bytes) with
   `dbl-sha2-256` (0x56), raw bytes, hash-checked, so a transaction's CID is
   its txid, a header's its block hash and a merkle node's its merkle hash
   (the digest in internal byte order); `get` returns the bytes as stored.
-  The kernel **decodes them the IPLD way** (after IPLD's bitcoin codecs,
-  bitcoind's field names): a header → `{version, previousblockhash → link,
-  merkleroot → link, time, bits, nonce}`; a transaction → `{version, vin:
-  [{txid → link, vout, script, sequence} | {coinbase, sequence}], vout:
-  [{value, script}], locktime}`; **exactly 64 bytes under `bitcoin-tx` is a
-  merkle node** `[left → link, right → link]` (IPLD's convention; a 64-byte
-  transaction is malformed by convention, so the length decides). The
-  header's merkle root names the root node, each node its two children
-  (nodes, or at the bottom transactions), so a block's transaction tree is a
-  DAG in the store — sparse, holding only the paths of the transactions held
-  (docs/CHAIN.md "Proofs"). (The unregistered 0xb3 `bitcoin-merkle` of
-  #29 is gone.)
-- **Edges from kept bitcoin transactions** (`index.zig`, `bitcoin.zig`
-  `edgesOf`, #42): a transaction a step keeps adds its inputs to the `edges`
-  map, from the block itself at seq 0 — each input `spends` (locator = its
-  vout, an integer). Kept headers and merkle nodes add **no edges** (decided
-  2026-09-30: nothing asks the reverse questions; a proof reads down from
-  the root); their forward links (`bitcoin.zig` `links`) stay what the
-  explorer and packets follow. Keep is the trigger, not `putblock`: the map
-  stays a function of the chains, and a block kept again (by any thread)
-  adds nothing.
-- **`edges(to, to_len, rel, rel_len, out, cap)`** (WIT `edges: func(to:
-  cid, rel: option<string>) -> result<list<u8>, string>`): the edges into
-  `to`, `rel` only if given, as dag-cbor `[{from, seq, rel, locator}]` in key
-  order (from, seq, ord) — who spent txid:vout is the `spends` edges into
-  the transaction's CID with that locator. A read: the index (a function of
-  the log) plus the inputs of the bitcoin transactions the step kept so far
-  (the edges its update will add); a kernel `call` reads the index only. The
-  wallet's `spenders` map folded into it.
+  The kernel decodes none of them: the IPLD decode (`bitcoin.zig`), the
+  `edges` map it filled from kept transactions' inputs and the `edges`
+  import are gone (FORMAT 19); who spends an output is the chain service's
+  fact. (The unregistered 0xb3 `bitcoin-merkle` of #29 is gone.)
 - **Plain entries** (`log.zig`, `scheduler.zig` `processEvent`):
   `{kind: "log", n, prev, time, box, event}`, the `event` kind of the
   entry encoding (genesis | mail | event+box | request+transport; none
@@ -301,7 +276,7 @@ docs/BOOTSTRAP.md). The kernel adds only this:
 The store is a key→bytes map: SQLite's `blocks` table and a `pointers` table
 with one row, `state` → the CID of the **state record**
 `{kind: "skein-state", log: <log tip>|null, cursor, heads: <root>|null, index: {<map>: <root>|null}}`.
-What SQLite's `chains`/`updates`/`edges`/`entries`/`meta` held is now
+What SQLite's `chains`/`updates`/`entries`/`meta` held is now
 **Merkle search trees** (`mst.zig`) whose nodes are blocks beside every
 other record, one per query shape (`index.zig`):
 
@@ -315,7 +290,6 @@ other record, one per query shape (`index.zig`):
 | `resting` | ord ‖ origin (0.8.0: the tip's step number) | threads not finished, in resume order |
 | `sleepers` | until ‖ origin | waiting threads by deadline |
 | `awaits` | record ‖ at ‖ origin | the threads awaiting a reply to a message they sent, or a subject (a prefix) |
-| `edges` | to ‖ from ‖ seq ‖ ord → [rel, locator] | what points at a record (a prefix) |
 | `heads` | name → tree | `head` |
 
 Keys: numbers 8-byte big-endian with the sign bit flipped; binary CIDs
@@ -570,7 +544,7 @@ still open them.
 | `store.zig`, `sqlite.zig`, `sqlite_store.zig` | the store interface; the SQLite file as blocks, pointers and the index keys (an older format refused, nothing of it read) |
 | `any_store.zig`, `migrate.zig` | either backend for serve and the tools (a SQLite file or a RocksDB set; an `lmdb:` spec refused); `skein-kernel migrate` (a file into a RocksDB set) |
 | `rocksdb_store.zig`, `host.zig` | the one-process kernel (#158): the RocksDB backend (a set of one database, its gate, a call's committed `View`); `skein-kernel host` (the I/O thread, the worker pool and run queue, the host-read socket) |
-| `index.zig`, `mst.zig`, `dump.zig` | the index as ordered keys beside the log (format 18 — the genesis names no `domain`, the host's domain and network being no instance's facts; format 17, design 2b-2 — the processor's position the guarded pointer `cursor`; format 16, design 2c — an entry saved before its processing; format 15 since the chain slice — the `taken` map; format 14, plan-facts-index step 2: `tag ‖ map key`, the pointer `log`, no state record); the Merkle search tree; `skein-kernel dump` |
+| `index.zig`, `mst.zig`, `dump.zig` | the index as ordered keys beside the log (format 19 — no relationship table, no `edges` map; format 18 — the genesis names no `domain`, the host's domain and network being no instance's facts; format 17, design 2b-2 — the processor's position the guarded pointer `cursor`; format 16, design 2c — an entry saved before its processing; format 15 since the chain slice — the `taken` map; format 14, plan-facts-index step 2: `tag ‖ map key`, the pointer `log`, no state record); the Merkle search tree; `skein-kernel dump` |
 | `log.zig`, `heads.zig`, `dispatch.zig`, `programs.zig`, `syscalls.zig` | `log.ts`, `records.ts`, `heads.ts`, the dispatch table (#77; `src/runtime/dispatch.ts` reads it), `programs.ts`, `syscalls.ts` |
 | `engine.zig`, `engine_wasmtime.zig` | the engine interface; wasmtime behind compile/run/one host callback; traps in classes every engine can report (`Trap`); the fuel meter (#5) |
 | `engine_host.zig`, `wasm_store.zig`, `wasm.zig`, `wasm_fuel.zig` | the wasm kernel the Go host embeds: the host's engine, the host's stores, preview1 only, the exported ABI, fuel by instrumentation |

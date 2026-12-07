@@ -16,8 +16,8 @@ and never writes them. What the chain state stores:
 
 A merkle node is 64 bytes, left hash ‖ right hash, and its hash is the
 dbl-sha256 of those bytes; as a 64-byte `bitcoin-tx` block (dbl-sha2-256;
-IPLD's convention, #42: the kernel decodes it as `[left, right]`,
-kernel-zig/src/bitcoin.zig) **its CID is its merkle hash**. The header's merkle
+IPLD's convention, #42: a node is `[left, right]`) **its CID is its merkle
+hash**. The header's merkle
 root names the root node; each node names its two children — nodes, or at the
 bottom transactions (bitcoin-tx CIDs: the txids). The tree is **sparse**: we
 hold only the nodes on the paths to the transactions held; the other children are
@@ -66,7 +66,4 @@ proven, abandonment at `abandonMs`, or something it spends rejected —
 `input-rejected`). A reorg turns a proven transaction back to unproven. Every status is a
 fact the chain app emits (`chain/tx/<txid>`, the latest wins), and every
 reader computes settlement from the chain state at read time: nothing a
-reader keeps is rewritten on a rejection. A record that stands on a
-transaction names it in its `refs` (`{to: <tx CID>, rel}`); the kernel
-makes those edges (docs/VM.md, "Edges"), and the relation kind decides
-whether a rejection propagates.
+reader keeps is rewritten on a rejection.

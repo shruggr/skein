@@ -20,15 +20,6 @@
 //                                  when it is already), `event` when the fact lands. A refusal → -1
 //   call(prog, fn, arg, out, cap) → n   an in-VM call (#40): run a program as a function
 //                                  (input kind "call"), its stdout the result
-//   edges(to, len, rel, rel_len, out, cap) → n   (#42) the edges into `to` (a binary CID)
-//                                  from the kernel's index, `rel` only if rel_len > 0:
-//                                  dag-cbor [{from, seq, rel, locator}] in key order
-//                                  (from, seq, ord) — who spent txid:vout is `spends`
-//                                  into the tx's CID with locator = vout. A read: a pure
-//                                  function of the log, plus the inputs of the bitcoin
-//                                  transactions this step kept so far (exactly the edges
-//                                  its update will add); other kept records' refs appear
-//                                  from the next step on.
 //   events(q, len, out, cap) → n   (0.5.0) the event index (index.zig `events`): dag-cbor
 //                                  {name: <a name> | prefix: <a name prefix>, after?: {s,
 //                                  i, thread: <cid>}, limit?, latest?: bool} → dag-cbor
@@ -50,6 +41,9 @@
 //   (the chain slice: the `chain` and `facts` imports are gone — `events` with a `source` reads
 //                                  another instance's or the chain's facts; a module importing them
 //                                  still links and a call answers 52, as for `deadline`)
+//   (no relationship table, FORMAT 19: the `edges` import is gone — who spends an output is the
+//                                  chain service's fact; a module importing it still links and a
+//                                  call answers 52)
 // putblock also takes bitcoin-tx / bitcoin-block (dbl-sha2-256) CIDs. The `deadline` and
 // `authfetch` imports are gone (skein next): a module importing them still links (wasi.zig `bind`:
 // an unknown name), and a call answers 52.
@@ -61,7 +55,6 @@ const runner = @import("runner.zig");
 const vfsm = @import("vfs.zig");
 const tree = @import("tree.zig");
 const storem = @import("store.zig");
-const bitcoin = @import("bitcoin.zig");
 const Value = cbor.Value;
 
 /// Host answers. Failed: the message is in `imp.last_error` (set with imp.failWith).
@@ -96,8 +89,6 @@ pub const Host = struct {
     /// head's `calls`, grants.zig), and hands the callee the name as `as` in its input; otherwise the
     /// call fails (an error to the caller; the callee does not run).
     callAs: *const fn (imp: *Imports, prog: []const u8, func: []const u8, name: []const u8, arg: []const u8) Err![]const u8 = noCallAs,
-    /// The edges into `to` (#42): dag-cbor [{from, seq, rel, locator}] (edgesRead).
-    edges: *const fn (imp: *Imports, to: []const u8, rel: ?[]const u8) Err![]const u8 = noEdges,
     /// 0.5.0: the event index read: dag-cbor query → dag-cbor rows (eventsRead).
     events: *const fn (imp: *Imports, query: []const u8) Err![]const u8 = noEvents,
     /// 0.5.2: subscribe a function of the calling app to a fact's name (on.zig).
@@ -327,54 +318,6 @@ fn eventsValueWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery,
     return .{ .array = out };
 }
 
-fn noEdges(imp: *Imports, _: []const u8, _: ?[]const u8) Err![]const u8 {
-    return imp.failWith("edges: this host keeps no index");
-}
-
-/// The answer of `edges` (#42): the index's edges into `to` (with `rel`
-/// only, if given), plus those of the bitcoin blocks in `kept` (the step's
-/// keeps so far, not yet in the index: from the block at seq 0, as the
-/// update will write them), without duplicates, in key order (from, seq,
-/// ord), as dag-cbor [{from, seq, rel, locator}].
-pub fn edgesRead(a: std.mem.Allocator, s: storem.Store, to: []const u8, rel: ?[]const u8, kept: []const []const u8) ![]u8 {
-    var rows = std.array_list.Managed(storem.Edge).init(a);
-    try rows.appendSlice(try s.edges(a, to, rel));
-    for (kept, 0..) |k, i| {
-        if (!bitcoin.isBitcoin(k)) continue;
-        var dup = false;
-        for (kept[0..i]) |x| dup = dup or std.mem.eql(u8, x, k);
-        if (dup) continue;
-        const b = (try s.bytes(a, k)) orelse continue;
-        for (try bitcoin.edgesOf(a, k, b), 0..) |l, ord| {
-            if (!std.mem.eql(u8, l.to, to)) continue;
-            if (rel) |want| if (!std.mem.eql(u8, want, l.rel)) continue;
-            var have = false;
-            for (rows.items) |r| have = have or (r.seq == 0 and r.ord == @as(i64, @intCast(ord)) and std.mem.eql(u8, r.from, k));
-            if (have) continue;
-            try rows.append(.{ .from = try a.dupe(u8, k), .seq = 0, .ord = @intCast(ord), .rel = try a.dupe(u8, l.rel), .locator = if (l.locator) |n| cbor.int(n) else null });
-        }
-    }
-    std.mem.sort(storem.Edge, rows.items, {}, struct {
-        fn lt(_: void, x: storem.Edge, y: storem.Edge) bool {
-            return switch (std.mem.order(u8, x.from, y.from)) {
-                .lt => true,
-                .gt => false,
-                .eq => x.seq < y.seq or (x.seq == y.seq and x.ord < y.ord),
-            };
-        }
-    }.lt);
-    const out = try a.alloc(Value, rows.items.len);
-    for (rows.items, out) |r, *o| {
-        var m = cbor.MapBuilder.init(a);
-        try m.put("from", .{ .cid = r.from });
-        try m.put("seq", cbor.int(r.seq));
-        try m.put("rel", cbor.string(r.rel));
-        try m.put("locator", r.locator orelse .null);
-        o.* = m.value();
-    }
-    return cbor.encode(a, .{ .array = out });
-}
-
 pub const Imports = struct {
     host: *const Host,
     alloc: std.mem.Allocator,
@@ -473,11 +416,6 @@ pub const Imports = struct {
                 const name = try imp.alloc.dupe(u8, p.slice(a[4], a[5]) catch return error.OutOfMemory);
                 const arg = try imp.alloc.dupe(u8, p.slice(a[6], a[7]) catch return error.OutOfMemory);
                 return imp.out(p, try h.callAs(imp, prog, func, name, arg), a[8], a[9]);
-            },
-            .edges => {
-                const to = try imp.alloc.dupe(u8, try imp.cidAt(p, a[0], a[1]));
-                const rel: ?[]const u8 = if (a[3] > 0) try imp.strAt(p, a[2], a[3]) else null;
-                return imp.out(p, try h.edges(imp, to, rel), a[4], a[5]);
             },
             .events => return imp.out(p, try h.events(imp, try imp.alloc.dupe(u8, p.slice(a[0], a[1]) catch return error.OutOfMemory)), a[2], a[3]),
             .on => {

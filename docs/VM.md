@@ -1147,9 +1147,8 @@ each other only by messages.
 Inputs (the message log), the records programs append (threads, nodes,
 emissions), and trees at the points something references them. Blocks are
 not only dag-cbor: git objects (`git-raw`), wasm modules (`raw`), and bitcoin
-data under their own hashes (dbl-sha2-256), decoded the IPLD way (#42,
-`kernel-zig/src/bitcoin.zig`, after IPLD's bitcoin codecs, with bitcoind's
-field names) — typed nodes with links:
+data under their own hashes (dbl-sha2-256), read the IPLD way (#42, after
+IPLD's bitcoin codecs, with bitcoind's field names) — typed nodes with links:
 
 | codec | bytes | node |
 |---|---|---|
@@ -1157,8 +1156,9 @@ field names) — typed nodes with links:
 | `bitcoin-tx` (0xb1), CID = txid | a transaction | `{version, vin: [{txid → link(bitcoin-tx), vout, script, sequence} \| {coinbase, sequence}], vout: [{value, script}], locktime}` |
 | `bitcoin-tx` (0xb1), CID = merkle hash | exactly 64 bytes, left ‖ right | a merkle node `[left → link, right → link]` |
 
-`putblock` takes the raw bytes and checks their hash; the decode is how the
-kernel reads them. The 64-byte case is IPLD's convention: a merkle node
+`putblock` takes the raw bytes and checks their hash; the kernel decodes
+none of them (FORMAT 19: no relationship table, nothing it derives from a
+block's bytes). The 64-byte case is IPLD's convention: a merkle node
 lives under `bitcoin-tx` (the tree's leaves are transactions), told apart by
 its length. A 64-byte transaction would be ambiguous; it is malformed by
 consensus-adjacent convention (Core refuses them, CVE-2017-12842), so 64
@@ -1186,7 +1186,7 @@ range or a prefix: `log` (n → entry), `unique` (message CID, or a libp2p `p2p`
 (at ‖ origin), `resting` (0.8.0: the tip's step number ‖ origin), `sleepers`
 (until ‖ origin), `awaits` (record ‖ at ‖ origin; and, 0.5.4, name ‖ 0 ‖ s ‖
 origin for a thread resting on an event name, `s` the step number that began
-the rest), `edges` (target ‖ from ‖ seq ‖ ord → rel), `heads` (name → tree),
+the rest), `heads` (name → tree),
 `events` (0.5.0, below: name ‖ 0 ‖ s ‖ i ‖ thread → a fact's record), `on` (0.5.2, below "Subscriptions": name ‖ 0 ‖ seq → the
 subscription's update).
 
@@ -1325,74 +1325,15 @@ The entries live in the waits index, `awaits`: name ‖ 0 ‖ s ‖ origin, besi
 delivery is: a kernel stopped mid-wake commits nothing of the entry and wakes
 each once from the cursor. Replay steps the same threads.
 
-### Edges and their relation kinds
+### No relationship table
 
-The `edges` map is who points at what: target ‖ from ‖ seq ‖ ord →
-`[rel, locator?]`, from a chain (a thread or node) at an update, or from a
-kept bitcoin transaction (seq 0). The kernel
-derives them (index.zig, as sqlite.ts did) from:
-
-| source | rel |
-|---|---|
-| an origin's `refs: [{to, rel, locator?}]` | the ref's own |
-| an origin's `launchedBy` | `launched-by` |
-| an update's `waitingOn` | `depends-on` |
-| an update's `resolution` | `resolves` |
-| an update's `emit` of type `launched` | `launched` |
-| each record the step **kept** (`keep`) with `refs: [{to, rel, locator?}]` (#37) | the ref's own |
-| each **bitcoin transaction** the step kept (#42): its inputs, from the block itself at seq 0 | `spends` (an input, locator = the vout) |
-
-**Only transaction inputs are edges** (#42, decided 2026-09-30). A kept
-header or merkle node contributes none: they stay records with forward links
-(a header's `previousblockhash` and `merkleroot`, a node's two children, as
-decoded), but nothing asks the reverse questions ("which header follows",
-"which node has this child"), and at chain scale they would cost ~200 bytes
-per header and ~4 KB per proven transaction for nothing. A proof is read
-downward from the block's root (docs/CHAIN.md "Proofs").
-
-A kept transaction's edges are keyed `to ‖ block CID ‖ 0 ‖ ord`, like an
-origin's own: they do not depend on which thread kept it or when, so a
-block kept again adds nothing. The trigger is **keep**, not `putblock`: a
-bare put leaves no trace in the chains, and the edges map is a function of
-the chains (a rebuild from the log comes to the same root). The wallet keeps
-every bitcoin block it holds (headers, transactions, merkle nodes), so "who
-spent txid:vout" is a prefix scan on the transaction's CID and a locator
-filter — its `spends` edges replaced the wallet's `spenders` map (one entry
-per input of every held transaction, as before). The explorer walks the
-graph by forward links, not edges: header → merkle root → nodes →
-transactions → what they spend (as do packets, src/host/packet.ts).
-
-Programs read the edges with the **`edges`** call: `edges(to, rel?)` →
-dag-cbor `[{from, seq, rel, locator}]` in key order (from, seq, ord). It is a
-read, answered from the index (a pure function of the log) plus the links
-of the bitcoin blocks the step kept so far — exactly the edges its update
-will add; other kept records' `refs` appear from the next step. A kernel
-`call` reads the index only.
-
-The kept-record `refs` are how a program says what a record it keeps stands on, with the
-**relation kind** that decides whether a transaction's rejection (#37,
-docs/CHAIN.md "Settlement") matters to it:
-
-| rel | meaning | propagates a rejection |
-|---|---|---|
-| `spends` | consumes an output of the target transaction | yes |
-| `admits` | an overlay admitted an output of it (#36, docs/OVERLAY.md) | yes |
-| `derives-from` | built on it (an action, a draft, a record computed from it) | yes |
-| `mentions` | merely names it (a message, a turn, a wallet result) | no |
-
-Propagation happens in **derived state**, never in threads: the wallet
-recomputes its maps from the records that remain (a transaction's spenders
-through its `spends` edges; its own `dependents` map carries the other
-kinds, for records no thread keeps), and an overlay's admitted outputs will be
-recomputed the same way (#36: a rejected transaction's admittances vanish,
-a rejected spend frees what it consumed; docs/OVERLAY.md). A **thread** whose history took the
-transaction as input is never replayed — the log never un-happens anything.
-The rejection reaches it as a new input: a `status` entry for the
-transaction's CID goes to the thread awaiting that subject, which continues
-from where it stands (the fork-and-continue of #12, naming a different
-parent); what it believed before stays as its history. For a thread that
-only `mentions` the transaction nothing happens: settlement is state to
-read, not an event to deliver — the thread reads it the next time it acts.
+There is no `edges` map and no `edges` call (FORMAT 19): the kernel keeps no
+index of what points at what. Who spends an output is the chain service's
+fact `chain/output/<txid>.<vout>` (`gohost/chain/facts.go`), read with
+`events` and a `source`. A record's own fields that name other records
+(an origin's `launchedBy`, a kept record's `refs`) stay what they are,
+fields of that record; `keep` lists a block on the step's update and
+derives nothing from it.
 
 ## Checkpoints
 

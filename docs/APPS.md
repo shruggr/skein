@@ -415,8 +415,7 @@ messages: none of it is the host's (#124).
   may list it to install at birth (docs/BOOTSTRAP.md "Apps at birth").
 - **Every other app by hash.** The page sends `{fn: "git.clone", args: {url,
   hash}}` to box `git` and reads the answer from the thread that message
-  launched: `/explore/edges/<message>?rel=launched-by` names it,
-  `/explore/thread/<origin>` is read until its last update is `finished` or
+  launched: `/explore/thread/<origin>` is read until its last update is `finished` or
   `errored`, and the result's stdout is the answer `{tree, app}`. The page
   then runs step 2 above in the browser and compares its record with `app`.
 - **Uninstall** and the address book (a `peers` message per change) the

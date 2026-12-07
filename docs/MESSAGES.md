@@ -377,8 +377,7 @@ as a call, default 10^10), not `fuelPerStep`; a thread it launches steps on
 The **default routes**: the skein's own mail (`/sendMessage` → the mail
 program; a messagebox for other keys is the messagebox app's, under
 `/messagebox/`, "The messagebox", below) and the explorer (`/explore…`, read op `explore`: the log, threads, a thread,
-a head, a record, what points at a record (`/explore/edges/<cid>?rel=`, #92),
-as DAG-JSON; `programs/frontdoor/explore.zig`). The management site (an
+a head, a record, as DAG-JSON; `programs/frontdoor/explore.zig`). The management site (an
 app, shruggr/skein-site: `/site/`, and `/` by the owner's row, #125; not in
 the default image) reads a skein through these routes (docs/APPS.md §3,
 "The management page"); each read is a request entry, nothing else written.
