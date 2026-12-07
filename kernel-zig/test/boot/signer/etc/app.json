@@ -10,13 +10,13 @@
     {
       "interface": "signer/1",
       "functions": {
-        "wallet": {
+        "sign": {
           "writes": false,
           "args": {
             "frame": "bytes"
           },
           "answer": {
-            "frame?": "bytes",
+            "thread?": "cid",
             "error?": "string"
           }
         }
@@ -24,5 +24,5 @@
     }
   ],
   "requires": [],
-  "description": "Who may sign what in this skein. Holds the kernel service `signer` (the raw signer import) and serves it to other apps' NAMED in-VM calls (fn wallet, {frame: <BRC-100 request frame, calls 8 and 11-16>} → {frame: <result frame>} | {error}). Level 0 is open; level 1 is served under `1/<protocol>`; level 2 under `2/<protocol>/<counterparty: self | anyone | 66-hex key>`; a caller approved for any name calls under `*`. The identity key needs no name. Privileged requests are refused. Nothing prompts. Only the kernel's checked name (the call input's `as`) counts."
+  "description": "Who may sign what in this skein. Holds the kernel service `signer` (the kernel's `sign` import: key work is a signing thread the host answers) and serves it to other apps' NAMED in-VM calls (fn sign, {frame: <BRC-100 request frame: 8, 11, 12, 13, 15>} → {thread: <the signing thread, launched for the calling step>} | {error}). A name is the purpose, level + protocol: level 0 is open; level 1 is served under `1/<protocol>`, level 2 under `2/<protocol>` (the other party is not part of the name); a caller approved for any name calls under `*`. The identity key needs no name. Privileged requests are refused. A check or a read launches nothing. Nothing prompts. Only the kernel's checked name (the call input's `as`) counts."
 }

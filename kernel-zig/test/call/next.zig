@@ -51,6 +51,11 @@
 //!               `incall`, through an in-VM call of this program's `signin` — → the signing thread;
 //!               refused: answers {error}; with the row's `nowait`, answers {thread}; else awaits it
 //!               and, resumed, answers the `resolved` entry {thread, state, result, error}
+//!   signvia     design 6 through the signer app (head signer/app, its program `signer`): the named
+//!               in-VM call fn sign {frame: <the body>} under the row's `purpose` (none: unnamed) →
+//!               the app's answer: {error} answered as is; {thread} answered (row `nowait`) or
+//!               awaited and, resumed, the `resolved` entry answered; a kernel refusal of the call
+//!               answers {error}
 //!   oldwallet   calls the old `wallet` import: answers with what it returned (52: no such import)
 const std = @import("std");
 const cbor = @import("cbor");
@@ -71,6 +76,7 @@ const sk = struct {
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
     extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn call(prog: [*]const u8, prog_len: u32, func: [*]const u8, func_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn callAs(prog: [*]const u8, prog_len: u32, func: [*]const u8, func_len: u32, name: [*]const u8, name_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn sign(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn wallet(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
 };
@@ -476,6 +482,36 @@ pub fn main() u8 {
         }
         if (row.get("nowait") != null) {
             answer(a, wrap(a, "thread", cbor.cidv(t)));
+            return 0;
+        }
+        if (sk.await(t.ptr, @intCast(t.len)) < 0) fail("await");
+        fail("await returned");
+    }
+    if (std.mem.eql(u8, func, "signvia")) {
+        if (in.get("resolved")) |rs| {
+            answer(a, rs.array[0]);
+            return 0;
+        }
+        const frame = Value.bytesOf(args.get("body")) orelse fail("signvia: no body");
+        const app = getValue(a, headCid(a, "signer/app"));
+        const prog = Value.cidOf((app.get("programs") orelse fail("signvia: no programs")).get("signer")) orelse fail("signvia: no signer program");
+        const f = "sign";
+        const arg = cbor.encode(a, wrap(a, "frame", .{ .bytes = frame })) catch fail("encode");
+        const n = if (Value.str(row.get("purpose"))) |nm|
+            sk.callAs(prog.ptr, @intCast(prog.len), f.ptr, f.len, nm.ptr, @intCast(nm.len), arg.ptr, @intCast(arg.len), &scratch, 0)
+        else
+            sk.call(prog.ptr, @intCast(prog.len), f.ptr, f.len, arg.ptr, @intCast(arg.len), &scratch, 0);
+        if (n < 0) {
+            answer(a, wrap(a, "error", cbor.string(lastError())));
+            return 0;
+        }
+        const out = cbor.decode(a, result(a, n, "signvia")) catch fail("signvia: the answer is not dag-cbor");
+        const t = Value.cidOf(out.get("thread")) orelse {
+            answer(a, out);
+            return 0;
+        };
+        if (row.get("nowait") != null) {
+            answer(a, out);
             return 0;
         }
         if (sk.await(t.ptr, @intCast(t.len)) < 0) fail("await");

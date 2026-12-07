@@ -530,6 +530,14 @@ const World = struct {
 
     /// The same, with the genesis's kernel services (`services: {<app>: [<service>]}`).
     fn initFull(gpa: std.mem.Allocator, rows: []const Value, with_root: bool, apps: []const []const u8, services: ?Value) !*World {
+        return initExtra(gpa, rows, with_root, apps, services, .{});
+    }
+
+    /// More of the genesis: its `calls` approvals, and the real signer app (test/boot/signer, the
+    /// skein-signer build) installed at head `signer/app`, its program `signer`.
+    const Extra = struct { calls: ?Value = null, signer_app: bool = false };
+
+    fn initExtra(gpa: std.mem.Allocator, rows: []const Value, with_root: bool, apps: []const []const u8, services: ?Value, extra: Extra) !*World {
         const w = try gpa.create(World);
         w.* = .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa), .mem = Mem.init(gpa), .ix = undefined, .run = undefined, .rt = undefined, .lines = .init(gpa) };
         w.ix = try index.Index.init(gpa, w.mem.backend(), false);
@@ -583,6 +591,28 @@ const World = struct {
             try ar.put("programs", pm.value());
             try hs.put(try std.fmt.allocPrint(a_, "{s}/app", .{name}), cbor.cidv(try s.put(a_, ar.value())));
         }
+        if (extra.signer_app) {
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, "test/boot/signer/bin/signer.wasm", a_, .limited(1 << 22));
+            const bc = try cidm.ofRaw(a_, bytes);
+            try s.putBlock(bc, bytes);
+            var cd = cbor.MapBuilder.init(a_);
+            try cd.put("wasm", cbor.cidv(bc));
+            var pr = cbor.MapBuilder.init(a_);
+            try pr.put("kind", cbor.string("program"));
+            try pr.put("name", cbor.string("signer"));
+            try pr.put("app", cbor.string("signer"));
+            try pr.put("code", cd.value());
+            try pr.put("inputs", .{ .map = &.{} });
+            try pr.put("services", .{ .array = try a_.dupe(Value, &.{cbor.string(grants.SIGNER)}) });
+            try pr.put("description", cbor.string("the signer app (skein-signer)"));
+            var pm = cbor.MapBuilder.init(a_);
+            try pm.put("signer", cbor.cidv(try s.put(a_, pr.value())));
+            var ar = cbor.MapBuilder.init(a_);
+            try ar.put("kind", cbor.string("app"));
+            try ar.put("name", cbor.string("signer"));
+            try ar.put("programs", pm.value());
+            try hs.put("signer/app", cbor.cidv(try s.put(a_, ar.value())));
+        }
         // The rows, each carrying the program's CID as a handler setting (`prog`: what `launch` runs).
         const rs = try a_.alloc(Value, rows.len);
         for (rows, rs) |r, *o| {
@@ -604,6 +634,7 @@ const World = struct {
         }
         try g.put("heads", hs.value());
         if (services) |sv| try g.put("services", sv);
+        if (extra.calls) |cs| try g.put("calls", cs);
         try testing.expect(logm.isGenesis(g.value()));
         const gc = try s.put(a_, g.value());
         w.rt = try scheduler.Runtime.init(gpa, s, w.run, .{ .ctx = w, .wallet = wallet_, .say = say, .chain = chain_ });
@@ -5013,3 +5044,72 @@ test "design 6 (guard) \"no code path makes the old in-step call\": the schedule
     try testing.expect(std.meta.stringToEnum(@import("wasi.zig").Fn, "wallet") == null);
 }
 
+// ---- through the real signer app (test/boot/signer: the skein-signer build), named in-VM calls
+
+/// A world whose app `next` is approved for the signer app's names `names` (genesis `calls`), the
+/// signer app holding the kernel service `signer`; rows /signvia-<i> calling it under `purposes[i]`
+/// (nowait), and /kernel/sign.
+fn signerWorld(names: []const []const u8, purposes: []const []const u8) !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(a);
+    for (purposes, 0..) |p, i| try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S(try std.fmt.allocPrint(a, "/signvia-{d}", .{i})) }, .{ "role", S("user") }, .{ "handler", S("next.main.signvia") }, .{ "purpose", S(p) }, .{ "nowait", .{ .bool = true } } }));
+    try rs.append(try signAnswerRow(a));
+    const sv = try row(a, &.{.{ "signer", try strs(a, &.{grants.SIGNER}) }});
+    const calls = try row(a, &.{.{ "next", try row(a, &.{.{ "signer", try strs(a, names) }}) }});
+    return World.initExtra(testing.allocator, rs.items, true, &.{}, sv, .{ .calls = calls, .signer_app = true });
+}
+
+/// POST /signvia-<i> with frame: the answer's body.
+fn signVia(w: *World, i: usize, frame: []const u8, nonce: []const u8) !Value {
+    const c = try w.arrive(try signedBy(w.a(), kk().stranger, try std.fmt.allocPrint(w.a(), "/signvia-{d}", .{i}), frame, nonce));
+    return bodyOf(w.a(), c.answer);
+}
+
+fn encTo(a: std.mem.Allocator, to: [33]u8) ![]u8 {
+    return brc100.encode(a, .{ .op = .encrypt, .level = 2, .protocol = "certificate field encryption", .key_id = "f1", .counterparty = .{ .key = to }, .data = "a field" });
+}
+
+test "design 6, S4 \"an app not approved for the purpose is refused before the signer app runs\": the kernel refuses a named call under a name root did not approve; the signer app refuses a frame whose purpose is not the name's; nothing is launched; the approved purpose launches a signing thread for the calling step" {
+    const w = try signerWorld(&.{"2/certificate signature"}, &.{ "2/certificate field encryption", "2/certificate signature" });
+    defer w.deinit();
+    const a = w.a();
+    // Not approved: the kernel's named-call check (before the signer app runs).
+    const r0 = try signVia(w, 0, try encTo(a, kk().stranger.public), "p0");
+    const e0 = Value.str(r0.get("error")) orelse return error.NotRefused;
+    try testing.expect(std.mem.indexOf(u8, e0, "2/certificate field encryption") != null);
+    // Approved name, a frame of another purpose: the signer app's own refusal.
+    const r1 = try signVia(w, 1, try encTo(a, kk().stranger.public), "p1");
+    try testing.expectEqualStrings("called as \"2/certificate signature\": this request needs \"2/certificate field encryption\"", Value.str(r1.get("error")).?);
+    try testing.expectEqual(@as(usize, 0), (try w.store().unstepped(a)).len);
+    // The approved purpose: launched; the signing thread is the calling step's.
+    const r2 = try signVia(w, 1, try sigFrame(a), "p2");
+    const s = Value.cidOf(r2.get("thread")) orelse return error.NotLaunched;
+    const o = (try w.store().get(a, s)).?;
+    try testing.expect(logm.isSignOrigin(o));
+    const t = Value.cidOf(o.get("launchedBy")).?;
+    try testing.expectEqualStrings("finished", Value.str((try tipValue(w, t)).get("state")).?); // nowait: it answered
+    try testing.expectEqual(@as(usize, 1), (try w.store().unstepped(a)).len);
+    // Answered by the instance's key: finished, verified.
+    const c = try w.arrive(try handIn(a, kk().instance, s, try sigAnswer(a, SIGNED_DATA), "p2a"));
+    try testing.expectEqualStrings("verified", Value.str((try w.store().get(a, c.entry)).?.get("door").?.get("sign")).?);
+    try testing.expectEqualStrings("finished", Value.str((try tipValue(w, s)).get("state")).?);
+}
+
+test "design 6, S4 \"names are level + protocol; the other party is not checked\": one approved 2/certificate field encryption serves two different registrants" {
+    const w = try signerWorld(&.{"2/certificate field encryption"}, &.{"2/certificate field encryption"});
+    defer w.deinit();
+    const a = w.a();
+    var seen: [2][]const u8 = undefined;
+    for ([_][33]u8{ kk().stranger.public, kk().admin.public }, 0..) |to, i| {
+        var nonce: [8]u8 = undefined;
+        const r = try signVia(w, 0, try encTo(a, to), try std.fmt.bufPrint(&nonce, "r{d}", .{i}));
+        const s = Value.cidOf(r.get("thread")) orelse return error.NotLaunched;
+        const q = try brc100.decode(Value.bytesOf((try w.store().get(a, s)).?.get("sign")).?);
+        try testing.expectEqualSlices(u8, &to, &q.counterparty.key);
+        seen[i] = s;
+    }
+    try testing.expect(!std.mem.eql(u8, seen[0], seen[1]));
+    try testing.expectEqual(@as(usize, 2), (try w.store().unstepped(a)).len);
+}
