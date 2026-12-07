@@ -93,7 +93,7 @@ func Register(fs *flag.FlagSet, home string) *Run {
 	fs.StringVar(&r.Home, "home", home, "the home: store/, master.key, network (SKEIN_HOME)")
 	fs.StringVar(&r.KeyName, "key-name", os.Getenv("SKEIN_KEY_NAME"), "the name every instance's key is derived from the home's master.key by: a shared host's one identity (SKEIN_KEY_NAME); none: each instance's own handle")
 	fs.StringVar(&r.Listen, "listen", "127.0.0.1:8080", "the HTTP address")
-	fs.StringVar(&r.Domain, "domain", "localhost", "the domain written into every new instance's genesis")
+	fs.StringVar(&r.Domain, "domain", "localhost", "the host's domain (no instance's genesis names it)")
 	fs.StringVar(&r.Network, "network", "", "main, test or regtest: written into a new home and checked on every later start (none: the home's own; a new home is then regtest)")
 	fs.StringVar(&r.Headers, "headers", "", "a chaintracks service the header follower reads raw headers from (go-chaintracks' client: the URL under which /v2/... is served, e.g. http://127.0.0.1:3014/chaintracks); none: no header follower")
 	fs.StringVar(&r.Arc, "arc", "", "the broadcaster (an ARC/Arcade API: POST /tx, GET /tx/<txid>) every transaction the chain holds unproven is sent to, through go-sdk's ARC client; none: broadcasts are sent nowhere (needs -arc-events)")

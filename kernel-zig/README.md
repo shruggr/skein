@@ -444,7 +444,7 @@ until the earliest parked bound. The host holds a synchronous client on it
 `call {program: <CID or a genesis program's name>, fn, arg: bytes, caller?,
 now?}` → `{ok, result | error, fuel}` runs a program as a function over the
 current state (`scheduler.zig` `call`): its normal entry, with `input()` =
-`{kind: "call", fn, arg, caller?, now, self: {handle, domain, identity},
+`{kind: "call", fn, arg, caller?, now, self: {handle, identity},
 owner, programs, peers, defaults, names, reads (a genesis before #115), dispatch,
 pending, state}`; the result is its stdout, a non-zero exit the error (the
 last stderr line). Since #68 no request is a call: calls are host-side
@@ -570,7 +570,7 @@ still open them.
 | `store.zig`, `sqlite.zig`, `sqlite_store.zig` | the store interface; the SQLite file as blocks, pointers and the index keys (an older format refused, nothing of it read) |
 | `any_store.zig`, `migrate.zig` | either backend for serve and the tools (a SQLite file or a RocksDB set; an `lmdb:` spec refused); `skein-kernel migrate` (a file into a RocksDB set) |
 | `rocksdb_store.zig`, `host.zig` | the one-process kernel (#158): the RocksDB backend (a set of one database, its gate, a call's committed `View`); `skein-kernel host` (the I/O thread, the worker pool and run queue, the host-read socket) |
-| `index.zig`, `mst.zig`, `dump.zig` | the index as ordered keys beside the log (format 17, design 2b-2 — the processor's position the guarded pointer `cursor`; format 16, design 2c — an entry saved before its processing; format 15 since the chain slice — the `taken` map; format 14, plan-facts-index step 2: `tag ‖ map key`, the pointer `log`, no state record); the Merkle search tree; `skein-kernel dump` |
+| `index.zig`, `mst.zig`, `dump.zig` | the index as ordered keys beside the log (format 18 — the genesis names no `domain`, the host's domain and network being no instance's facts; format 17, design 2b-2 — the processor's position the guarded pointer `cursor`; format 16, design 2c — an entry saved before its processing; format 15 since the chain slice — the `taken` map; format 14, plan-facts-index step 2: `tag ‖ map key`, the pointer `log`, no state record); the Merkle search tree; `skein-kernel dump` |
 | `log.zig`, `heads.zig`, `dispatch.zig`, `programs.zig`, `syscalls.zig` | `log.ts`, `records.ts`, `heads.ts`, the dispatch table (#77; `src/runtime/dispatch.ts` reads it), `programs.ts`, `syscalls.ts` |
 | `engine.zig`, `engine_wasmtime.zig` | the engine interface; wasmtime behind compile/run/one host callback; traps in classes every engine can report (`Trap`); the fuel meter (#5) |
 | `engine_host.zig`, `wasm_store.zig`, `wasm.zig`, `wasm_fuel.zig` | the wasm kernel the Go host embeds: the host's engine, the host's stores, preview1 only, the exported ABI, fuel by instrumentation |

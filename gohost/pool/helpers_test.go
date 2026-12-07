@@ -198,7 +198,7 @@ func makeInstanceWith(t testing.TB, p *Pool, h string, rows []any) progs {
 		ps.next = program("next", next)
 		ps.probe = program("probe", probe)
 		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": ps.next}})
-		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "domain": "example.com", "routes": rows,
+		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "routes": rows,
 			"heads": map[string]any{"next/app": app}})
 		ok(t)(w.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}))
 		return nil

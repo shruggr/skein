@@ -34,10 +34,6 @@ pub const Input = struct {
     apps: []const AppFiles,
     identity: []const u8,
     handle: []const u8,
-    domain: []const u8,
-    /// Which chain this instance lives on (main | test | regtest), or null: written as the genesis
-    /// default `walletNetwork`, over the image's own (ruling Q3, 2026-12-01).
-    network: ?[]const u8 = null,
     time: syscalls.Stamp,
 };
 
@@ -83,13 +79,13 @@ pub const Outcome = union(enum) { ok: Plan, refused: []const u8, need: []const [
 
 pub const InputOut = union(enum) { ok: Input, bad: []const u8 };
 
-const args_want = "args malformed: want {image: [{path, mode, blob}], apps: {<entry>: [{path, mode, blob}]}, identity: bytes(33), handle: text, domain: text, network?: text, time: [sec, nsec]}";
+const args_want = "args malformed: want {image: [{path, mode, blob}], apps: {<entry>: [{path, mode, blob}]}, identity: bytes(33), handle: text, time: [sec, nsec]}";
 
 /// The operation's arguments as dag-cbor (R1, R2): their shape only; `plan` checks the values.
 pub fn inputOf(a: Allocator, v: Value) !InputOut {
     if (v != .map) return .{ .bad = args_want };
     for (v.map) |e| {
-        const known = for ([_][]const u8{ "image", "apps", "identity", "handle", "domain", "network", "time" }) |k| {
+        const known = for ([_][]const u8{ "image", "apps", "identity", "handle", "time" }) |k| {
             if (std.mem.eql(u8, k, e.key)) break true;
         } else false;
         if (!known) return .{ .bad = try std.fmt.allocPrint(a, "args malformed: {s}: not an argument", .{e.key}) };
@@ -101,9 +97,6 @@ pub fn inputOf(a: Allocator, v: Value) !InputOut {
     for (av.map) |e| try apps.append(.{ .entry = e.key, .files = (try filesOf(a, e.value)) orelse return .{ .bad = try std.fmt.allocPrint(a, "{s} (apps.{s})", .{ args_want, e.key }) } });
     const identity = Value.bytesOf(v.get("identity")) orelse return .{ .bad = args_want };
     const handle = Value.str(v.get("handle")) orelse return .{ .bad = args_want };
-    const domain = Value.str(v.get("domain")) orelse return .{ .bad = args_want };
-    var network: ?[]const u8 = null;
-    if (v.get("network")) |n| network = Value.str(n) orelse return .{ .bad = args_want };
     const t = v.get("time") orelse return .{ .bad = args_want };
     if (t != .array or t.array.len != 2) return .{ .bad = args_want };
     const sec = Value.intOf(t.array[0]) orelse return .{ .bad = args_want };
@@ -114,8 +107,6 @@ pub fn inputOf(a: Allocator, v: Value) !InputOut {
         .apps = apps.items,
         .identity = identity,
         .handle = handle,
-        .domain = domain,
-        .network = network,
         .time = .{ .sec = @intCast(sec), .nsec = @intCast(nsec) },
     } };
 }
@@ -332,8 +323,6 @@ fn run(c: *Ctx, in: Input) Err!Plan {
     // (here, skein_boot); a genesis already written is not checked again, so an instance that exists
     // still opens and replays (log.isGenesis asks only that its handle be text).
     if (!isHandle(in.handle)) return c.no("handle {s}: one or more of ASCII letters, digits, -, _ and .", .{try q(a, in.handle)});
-    if (std.mem.indexOfScalar(u8, in.domain, 0) != null) return c.no("domain: text with no NUL", .{});
-    if (in.network) |n| if (!isNetwork(n)) return c.no("network {s}: main, test or regtest", .{try q(a, n)});
     if (in.time.sec < 0 or in.time.nsec < 0 or in.time.nsec >= 1_000_000_000) return c.no("time: [sec ≥ 0, 0 ≤ nsec < 10^9]", .{});
 
     // The image (R3-R12).
@@ -467,7 +456,6 @@ fn run(c: *Ctx, in: Input) Err!Plan {
     try g.put("kind", cbor.string("genesis"));
     try g.put("identity", .{ .bytes = in.identity });
     try g.put("handle", cbor.string(in.handle));
-    try g.put("domain", cbor.string(in.domain));
     try g.put("routes", .{ .array = rows.items });
     var gr = cbor.MapBuilder.init(a);
     for (roles) |r| if (r.keys.len > 0) {
@@ -492,10 +480,9 @@ fn run(c: *Ctx, in: Input) Err!Plan {
     }
     if (calls.list.items.len > 0) try g.put("calls", calls.value());
     if (services.list.items.len > 0) try g.put("services", services.value());
-    // R81 (rulings Q3, Q4): the image's config defaults, the network over them; nothing else.
+    // R81: the image's config defaults; nothing else.
     var defaults = cbor.MapBuilder.init(a);
     for (config.defaults) |e| try defaults.put(e.key, e.value);
-    if (in.network) |n| try defaults.put("walletNetwork", cbor.string(n));
     if (defaults.list.items.len > 0) try g.put("defaults", defaults.value());
     try g.put("tree", cbor.cidv(image_tree.root));
     var hs = cbor.MapBuilder.init(a);
@@ -539,11 +526,6 @@ fn isHandle(h: []const u8) bool {
     if (h.len == 0) return false;
     for (h) |b| if (!(std.ascii.isAlphanumeric(b) or b == '-' or b == '_' or b == '.')) return false;
     return true;
-}
-
-fn isNetwork(n: []const u8) bool {
-    for ([_][]const u8{ "main", "test", "regtest" }) |x| if (std.mem.eql(u8, x, n)) return true;
-    return false;
 }
 
 /// The kernel's claim row.

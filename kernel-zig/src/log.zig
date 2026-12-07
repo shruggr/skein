@@ -47,15 +47,16 @@
 //            (index.zig uniqueOf: door.received, else the entry's record).
 //   event    any map: the host's own fact (the chain pointer {kind: "chain", root, height}, a merkle
 //            proof, a deploy BEEF), routed by its `name` to an event row.
-//   genesis  {kind: "genesis", identity: bytes(33), handle, domain, routes: [<row>],
+//   genesis  {kind: "genesis", identity: bytes(33), handle, routes: [<row>],
 //             grants?: {<role>: [bytes(33)]}, calls?, services?, defaults?: {<name>: text},
 //             tree?: <git tree>, heads?: {<head name>: <record cid>}}
 //            `routes` (dispatch.zig) seed the route table and `grants` the head `grants`
 //            (grants.zig), in that order, when the genesis is processed; then `tree` → head `main`,
 //            then each of `heads` (an image's installed apps, `<app>/app`). Who builds the image
-//            decides what the starting table holds. Gone (refused): owner, root, roles, programs,
-//            middleware, scopes, peers, addressBook, names, collect, dispatch, feeds,
-//            resolveOrigin, ownerMessagebox (and the older host, attest, jobs, subscriptions, reads).
+//            decides what the starting table holds. Gone (refused): domain (format 18: the host's
+//            domain and network are no instance's facts), owner, root, roles, programs, middleware,
+//            scopes, peers, addressBook, names, collect, dispatch, feeds, resolveOrigin,
+//            ownerMessagebox (and the older host, attest, jobs, subscriptions, reads).
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -289,17 +290,18 @@ fn isCidMap(v: ?Value) bool {
     return true;
 }
 
-/// The genesis fields gone in format 12 (and before): a genesis naming one is refused.
-const gone_fields = [_][]const u8{ "owner", "root", "roles", "programs", "middleware", "scopes", "peers", "addressBook", "names", "collect", "dispatch", "feeds", "resolveOrigin", "ownerMessagebox", "host", "attest", "jobs", "subscriptions", "reads" };
+/// The genesis fields gone (`domain` in format 18, the rest in format 12 and before): a genesis
+/// naming one is refused.
+const gone_fields = [_][]const u8{ "domain", "owner", "root", "roles", "programs", "middleware", "scopes", "peers", "addressBook", "names", "collect", "dispatch", "feeds", "resolveOrigin", "ownerMessagebox", "host", "attest", "jobs", "subscriptions", "reads" };
 
-/// The genesis record (format 12).
+/// The genesis record (format 18).
 pub fn isGenesis(x: ?Value) bool {
     const g = x orelse return false;
     if (g != .map) return false;
     if (!std.mem.eql(u8, Value.str(g.get("kind")) orelse return false, "genesis")) return false;
     if (!secp.isKey(Value.bytesOf(g.get("identity")) orelse return false)) return false;
     for (gone_fields) |k| if (g.get(k) != null) return false;
-    if (Value.str(g.get("handle")) == null or Value.str(g.get("domain")) == null) return false;
+    if (Value.str(g.get("handle")) == null) return false;
     const rows = g.get("routes") orelse return false;
     if (rows != .array) return false;
     var scratch: [4096]u8 = undefined;

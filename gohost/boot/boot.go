@@ -51,15 +51,12 @@ var (
 	ErrKey = errors.New("boot: the instance key")
 )
 
-// Config: what a Maker uses. Domain and Network are the install's settings, passed to the kernel as
-// given (Network "" is left out of the args).
+// Config: what a Maker uses.
 type Config struct {
-	Pool    *pool.Pool
-	Store   store.Engine
-	Keys    *keys.Keys
-	Domain  string
-	Network string
-	Log     *slog.Logger
+	Pool  *pool.Pool
+	Store store.Engine
+	Keys  *keys.Keys
+	Log   *slog.Logger
 }
 
 // Instance: a made instance, as its i<handle> record (the kernel's answer) says.
@@ -182,11 +179,7 @@ func (m *Maker) boot(ctx context.Context, handle string, im Image, grants map[st
 		"apps":     map[string]any{},
 		"identity": identity,
 		"handle":   handle,
-		"domain":   m.c.Domain,
 		"time":     []any{now.Unix(), int64(now.Nanosecond())},
-	}
-	if m.c.Network != "" {
-		args["network"] = m.c.Network
 	}
 	for call := 0; ; call++ {
 		b, err := dagcbor.Encode(args)

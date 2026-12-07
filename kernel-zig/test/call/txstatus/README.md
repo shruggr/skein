@@ -19,7 +19,7 @@ this folder as {path, mode, blob}>}` (the files' git blobs put in store `src` fi
 Or, as `gohost/host/helpers_test.go` boots a test app, by blocks: put `bin/txstatus.wasm` as a raw
 block; the program `{kind: "program", name: "txstatus", app: "txstatus", code: {wasm: <cid>}, inputs:
 {}, services: [], description}`; the app `{kind: "app", name: "txstatus", programs: {txstatus:
-<program>}}`; the genesis `{kind: "genesis", identity, handle, domain, routes: <the seven rows of
+<program>}}`; the genesis `{kind: "genesis", identity, handle, routes: <the seven rows of
 etc/app.json>, heads: {"txstatus/app": <app>}, services: {"txstatus": ["chain"]}}`; append entry 0
 `{kind: "log", prev: null, n: 0, time, genesis}`; then open and start the writer.
 

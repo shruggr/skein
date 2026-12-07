@@ -276,7 +276,7 @@ func (v *env) app(h string, record bool) {
 		ok(w.Op("putblock", map[string]any{"cid": rawCID(wasm), "bytes": wasm}))
 		prog := put(map[string]any{"kind": "program", "name": "next", "app": "next", "code": map[string]any{"wasm": rawCID(wasm)}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
 		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
-		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "domain": "example.com", "routes": appRows,
+		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "routes": appRows,
 			"heads": map[string]any{"next/app": app}})
 		ok(w.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}))
 		return nil

@@ -100,7 +100,7 @@ func newMaker(t testing.TB, e *kernel.Engine, s store.Engine) (*Maker, *pool.Poo
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(Config{Pool: p, Store: s, Keys: k, Domain: "localhost", Network: "regtest"}), p, k
+	return New(Config{Pool: p, Store: s, Keys: k}), p, k
 }
 
 // copyDir: a plain copy of the regular files under from into to.

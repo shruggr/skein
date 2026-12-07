@@ -521,7 +521,6 @@ const World = struct {
         try g.put("kind", cbor.string("genesis"));
         try g.put("identity", .{ .bytes = &kk().instance.public });
         try g.put("handle", cbor.string("t"));
-        try g.put("domain", cbor.string("localhost"));
         try g.put("routes", .{ .array = rs });
         if (with_root) {
             var gs = cbor.MapBuilder.init(a_);
@@ -2233,7 +2232,7 @@ fn filesValue(a: std.mem.Allocator, files: []const br.File) !Value {
     return .{ .array = out };
 }
 
-fn bootArgs(a: std.mem.Allocator, image: []const br.File, apps: []const br.AppFiles, network: ?[]const u8) !Value {
+fn bootArgs(a: std.mem.Allocator, image: []const br.File, apps: []const br.AppFiles) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("image", try filesValue(a, image));
     var am = cbor.MapBuilder.init(a);
@@ -2241,8 +2240,6 @@ fn bootArgs(a: std.mem.Allocator, image: []const br.File, apps: []const br.AppFi
     try m.put("apps", am.value());
     try m.put("identity", .{ .bytes = &bt.identity });
     try m.put("handle", cbor.string("a"));
-    try m.put("domain", cbor.string("localhost"));
-    if (network) |n| try m.put("network", cbor.string(n));
     const t = try a.alloc(Value, 2);
     t[0] = cbor.int(BOOT_TIME[0]);
     t[1] = cbor.int(BOOT_TIME[1]);
@@ -2309,7 +2306,7 @@ test "K6b-1 skein_boot: the default image alone, and the overlay — booted, ope
     var d1 = Mem.init(testing.allocator);
     defer d1.deinit();
     var img = try bt.image(a, &src, null);
-    const x1 = try booted(try bootInto(a, k.run, &d1, &src, try bootArgs(a, img.items(), &.{}, null)));
+    const x1 = try booted(try bootInto(a, k.run, &d1, &src, try bootArgs(a, img.items(), &.{})));
     try testing.expectEqual(@as(usize, 0), x1.apps.len);
     try testing.expectEqualStrings("d626899d22cf53741fbf0b2a937d5bc82d57d96d", try std.fmt.allocPrint(a, "{x}", .{@import("tree.zig").gitDigest(x1.tree).?}));
     try testing.expectEqual(@as(usize, 1), d1.moved.items.len); // one write: entry 0 and its processing
@@ -2326,7 +2323,7 @@ test "K6b-1 skein_boot: the default image alone, and the overlay — booted, ope
     defer d2.deinit();
     var ov = try bt.image(a, &src, "{\"install\": [\"../overlay\"]}");
     const overlay = try bt.entry(a, &src, "overlay");
-    const x2 = try booted(try bootInto(a, k.run, &d2, &src, try bootArgs(a, ov.items(), &.{overlay}, "regtest")));
+    const x2 = try booted(try bootInto(a, k.run, &d2, &src, try bootArgs(a, ov.items(), &.{overlay})));
     try testing.expectEqual(@as(usize, 1), x2.apps.len);
     try testing.expectEqualStrings("overlay", x2.apps[0]);
     try expectWriterAt(a, &k, &d2, x2);
@@ -2344,7 +2341,7 @@ test "K6b-1 skein_boot: the default image alone, and the overlay — booted, ope
     try testing.expect(try k.store().has(rec.get("tree").?.cid));
     try testing.expect(grants.holdsService(try grants.load(a, k.store()), "overlay", grants.CHAIN));
     const g2 = try logm.genesisOf(a, k.store());
-    try testing.expectEqualStrings("regtest", Value.str(g2.get("defaults").?.get("walletNetwork")).?);
+    for ([_][]const u8{ "domain", "defaults" }) |x| try testing.expect(g2.get(x) == null); // the host's domain and network are no instance's facts
     k.close();
 }
 
@@ -2362,7 +2359,7 @@ test "K6b-2 skein_boot: signer + wallet + swap with a root row — rows, program
         \\{"install": ["../signer", "../wallet", "../swap"],
         \\ "routes": [{"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "amm.config.serve", "root": "www", "index": "index.html"}]}
     );
-    const x2 = try booted(try bootInto(a, k.run, &d2, &src, try bootArgs(a, swap.items(), &apps, null)));
+    const x2 = try booted(try bootInto(a, k.run, &d2, &src, try bootArgs(a, swap.items(), &apps)));
     try expectWriterAt(a, &k, &d2, x2);
     const grec = try grants.load(a, k.store());
     try testing.expect(grants.mayCall(grec, "amm", "signer", "*"));
@@ -2386,7 +2383,7 @@ test "K6b-3 skein_boot: grants at birth (no claim row); a view at the booted sta
     const k2 = "02" ++ "aa" ** 32;
     var img = try bt.image(a, &src, null);
     try img.set("etc/config.json", "{\"grants\": {\"root\": [\"" ++ k1 ++ "\", \"" ++ k2 ++ "\"]}}");
-    const args = try bootArgs(a, img.items(), &.{}, "test");
+    const args = try bootArgs(a, img.items(), &.{});
 
     var d1 = Mem.init(testing.allocator);
     defer d1.deinit();
@@ -2429,7 +2426,7 @@ test "K6b-4 skein_boot: exactly the blocks the instance uses go into dst; the so
     const dotgit_blob = img.items()[img.items().len - 1].blob;
     const stray = try src.blob(a, "a block the host put that no file names");
     const chain = try bt.entry(a, &src, "signer");
-    const in: br.Input = .{ .image = img.items(), .apps = &.{chain}, .identity = &bt.identity, .handle = "a", .domain = "localhost", .time = .{ .sec = BOOT_TIME[0], .nsec = BOOT_TIME[1] } };
+    const in: br.Input = .{ .image = img.items(), .apps = &.{chain}, .identity = &bt.identity, .handle = "a", .time = .{ .sec = BOOT_TIME[0], .nsec = BOOT_TIME[1] } };
     const p = switch (try br.plan(a, in, src.source())) {
         .ok => |x| x,
         else => return error.TestUnexpectedResult,
@@ -2438,7 +2435,7 @@ test "K6b-4 skein_boot: exactly the blocks the instance uses go into dst; the so
 
     var d = Mem.init(testing.allocator);
     defer d.deinit();
-    _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{chain}, null)));
+    _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{chain})));
     for (p.blobs) |c| try testing.expect(d.blocks.contains(c));
     for (p.blocks) |b| try testing.expectEqualSlices(u8, b.bytes, d.blocks.get(b.cid).?);
     for ([_][]const u8{ ignored_blob, dotgit_blob, stray }) |c| try testing.expect(!d.blocks.contains(c));
@@ -2472,24 +2469,24 @@ test "K6b-5 skein_boot: every refusal and a need leave dst without a block or a 
     // A blob the source does not hold.
     var missing = try bt.image(a, &src, null);
     try missing.list.append(.{ .path = "nowhere", .mode = .file, .blob = (try @import("tree.zig").hashBlob(a, "never put")).cid });
-    try cases.append(.{ .args = try bootArgs(a, missing.items(), &.{}, null), .want = "blob" });
+    try cases.append(.{ .args = try bootArgs(a, missing.items(), &.{}), .want = "blob" });
     // No etc/routes.json; a gone form.
     var none = bt.Files.init(a, &src);
     try none.add("SOUL.md", "x");
-    try cases.append(.{ .args = try bootArgs(a, none.items(), &.{}, null), .want = "etc/routes.json: missing" });
+    try cases.append(.{ .args = try bootArgs(a, none.items(), &.{}), .want = "etc/routes.json: missing" });
     var gone = try bt.image(a, &src, null);
     try gone.add("etc/dispatch.json", "[]");
-    try cases.append(.{ .args = try bootArgs(a, gone.items(), &.{}, null), .want = "etc/dispatch.json: the old form is gone" });
+    try cases.append(.{ .args = try bootArgs(a, gone.items(), &.{}), .want = "etc/dispatch.json: the old form is gone" });
     // An unmet requires (the swap app without the wallet).
     var before = try bt.image(a, &src, "{\"install\": [\"../swap\"]}");
-    try cases.append(.{ .args = try bootArgs(a, before.items(), &.{try bt.entry(a, &src, "swap")}, null), .want = "requires wallet/1" });
+    try cases.append(.{ .args = try bootArgs(a, before.items(), &.{try bt.entry(a, &src, "swap")}), .want = "requires wallet/1" });
     // An inside entry given in apps.
     var inside = try bt.image(a, &src, "{\"install\": [\"apps/x\"]}");
     try inside.addAll(try bt.app(a, &src, "{}", &.{}));
     for (inside.list.items[inside.list.items.len - 1 ..]) |*f| f.path = "apps/x/etc/app.json";
-    try cases.append(.{ .args = try bootArgs(a, inside.items(), &.{.{ .entry = "apps/x", .files = chain.files }}, null), .want = "is inside the image" });
+    try cases.append(.{ .args = try bootArgs(a, inside.items(), &.{.{ .entry = "apps/x", .files = chain.files }}), .want = "is inside the image" });
     // A bad identity.
-    const good = try bootArgs(a, img.items(), &.{ chain, overlay }, null);
+    const good = try bootArgs(a, img.items(), &.{ chain, overlay });
     const es = try a.dupe(cbor.Entry, good.map);
     for (es) |*e| if (std.mem.eql(u8, e.key, "identity")) {
         e.value = .{ .bytes = &([_]u8{0x04} ** 33) };
@@ -2508,7 +2505,7 @@ test "K6b-5 skein_boot: every refusal and a need leave dst without a block or a 
     // A need: nothing written; given the files, the same call makes the instance.
     var d = Mem.init(testing.allocator);
     defer d.deinit();
-    switch (try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{chain}, null))) {
+    switch (try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{chain}))) {
         .need => |n| {
             try testing.expectEqual(@as(usize, 1), n.len);
             try testing.expectEqualStrings("../overlay", n[0]);
@@ -2517,12 +2514,12 @@ test "K6b-5 skein_boot: every refusal and a need leave dst without a block or a 
     }
     try testing.expect(d.ptr() == null);
     try testing.expectEqual(@as(u32, 0), d.blocks.count());
-    _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{ chain, overlay }, null)));
+    _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{ chain, overlay })));
 
     // dst holds an instance: refused, its pointer and blocks unchanged.
     const ptr = try a.dupe(u8, d.ptr().?);
     const count = d.blocks.count();
-    switch (try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{ chain, overlay }, null))) {
+    switch (try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{ chain, overlay }))) {
         .refused => |why| try testing.expectEqualStrings(session.DST_NOT_EMPTY, why),
         else => return error.TestUnexpectedResult,
     }
@@ -2537,7 +2534,7 @@ test "K6b-6 skein_boot (WP-K2, format 14): its one write refused fails the boot 
     const k = try Kern.fresh();
     var src = bt.Mem.init(a);
     var img = try bt.image(a, &src, null);
-    const args = try bootArgs(a, img.items(), &.{}, null);
+    const args = try bootArgs(a, img.items(), &.{});
 
     var d1 = Mem.init(testing.allocator);
     defer d1.deinit();
@@ -3401,7 +3398,7 @@ test "chain slice (K-4): a ping from another instance — its fact's version is 
     try testing.expect(std.mem.order(u8, (try w.store().taken(a, "peer", "next/ping")).?.version, v1) == .gt);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 17 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 18 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -3426,7 +3423,7 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 17), (try cbor.decode(a, f)).int);
+    try testing.expectEqual(@as(i128, 18), (try cbor.decode(a, f)).int);
 }
 
 test "chain slice (K-4): a replay of a log with submit and ping entries, and a rebuild in place, reproduce the same keys — the taken map with them; no source read, the chain not asked" {
@@ -3486,7 +3483,7 @@ test "the fixture app txstatus: booted from its folder; a submit names its trans
     try d.sources.put(testing.allocator, "chain", chain.backend());
     const app = br.AppFiles{ .entry = "../txstatus", .files = try bt.walkDir(a, &src, "test/call/txstatus", false) };
     var img = try bt.image(a, &src, "{\"install\": [\"../txstatus\"]}");
-    _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{app}, null)));
+    _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{app})));
     var svc = TxChain{};
     try testing.expect((try k.openWriter(d.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
     defer k.close();
@@ -3555,8 +3552,8 @@ test "the fixture app txstatus: say on instance A; peek on instance B reads A's 
     try db.sources.put(testing.allocator, "a", da.backend());
     var ka = try Kern.fresh();
     var kb = try Kern.fresh();
-    _ = try booted(try bootInto(a, ka.run, &da, &src, try bootArgs(a, img.items(), &.{app}, null)));
-    _ = try booted(try bootInto(a, kb.run, &db, &src, try bootArgs(a, img.items(), &.{app}, null)));
+    _ = try booted(try bootInto(a, ka.run, &da, &src, try bootArgs(a, img.items(), &.{app})));
+    _ = try booted(try bootInto(a, kb.run, &db, &src, try bootArgs(a, img.items(), &.{app})));
     var svc = TxChain{};
     try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
     defer ka.close();

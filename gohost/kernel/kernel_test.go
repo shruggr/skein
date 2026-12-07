@@ -173,7 +173,7 @@ func TestPointerMoved(t *testing.T) {
 			if err := k.Open(w, quiet); err != nil {
 				t.Fatal(err)
 			}
-			g := asCID(t, ok(t)(k.Op("put", map[string]any{"kind": "genesis", "identity": identity, "handle": "a", "domain": "example.com", "routes": []any{row}})))
+			g := asCID(t, ok(t)(k.Op("put", map[string]any{"kind": "genesis", "identity": identity, "handle": "a", "routes": []any{row}})))
 			other, _ := se.Writer("a")
 			other.Begin()
 			other.SetPointer("log", g.Bytes(), nil)

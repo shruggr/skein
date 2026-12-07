@@ -74,7 +74,7 @@ func walk(t testing.TB, src store.Store, dir string) []any {
 }
 
 func bootArgs(image []any, apps map[string]any, handle string) []byte {
-	return dagcbor.MustEncode(map[string]any{"image": image, "apps": apps, "identity": identity, "handle": handle, "domain": "localhost", "network": "regtest", "time": []any{1764547200, 0}})
+	return dagcbor.MustEncode(map[string]any{"image": image, "apps": apps, "identity": identity, "handle": handle, "time": []any{1764547200, 0}})
 }
 
 // Boot through the pool, on the handle's queue: the default image with the fixture app txstatus

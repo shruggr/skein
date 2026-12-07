@@ -34,7 +34,7 @@
 //   skein_boot(src, dst, args, n) → n | < 0         WP-K6b: an instance made from a tree of files (A6): the
 //                                                   files' git blobs in store `src`, the new instance's store
 //                                                   `dst` (no `log` pointer); args dag-cbor {image, apps,
-//                                                   identity, handle, domain, network?, time} → {entry,
+//                                                   identity, handle, time} → {entry,
 //                                                   genesis, tree, apps} | {need: [<entry>]};
 //                                                   nothing open before or after (session.zig boot)
 //   skein_host_call(instance, index, nargs, memlen) → 0 | 1   a program's import (engine_host.zig)

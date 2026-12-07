@@ -92,5 +92,5 @@ func TxstatusArgs(t testing.TB, src store.Store, handle string) []byte {
 	img := Files(t, src, filepath.Join(Root(), "images", "default"))
 	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": blob(t, src, []byte(`{"install": ["../txstatus"]}`))})
 	apps := map[string]any{"../txstatus": Files(t, src, Txstatus())}
-	return dagcbor.MustEncode(map[string]any{"image": img, "apps": apps, "identity": Identity, "handle": handle, "domain": "localhost", "network": "regtest", "time": []any{1764547200, 0}})
+	return dagcbor.MustEncode(map[string]any{"image": img, "apps": apps, "identity": Identity, "handle": handle, "time": []any{1764547200, 0}})
 }

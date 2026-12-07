@@ -136,7 +136,7 @@ func cborCID(v any) cid.Cid {
 // genesis: a minimal instance (no apps beyond what `extra` puts) written through k (open on it).
 func genesis(t testing.TB, k *Kernel, handle string, routes []any, extra map[string]any) cid.Cid {
 	t.Helper()
-	g := map[string]any{"kind": "genesis", "identity": identity, "handle": handle, "domain": "example.com", "routes": routes}
+	g := map[string]any{"kind": "genesis", "identity": identity, "handle": handle, "routes": routes}
 	for key, v := range extra {
 		g[key] = v
 	}
@@ -234,5 +234,5 @@ func image(t testing.TB, src store.Store, appsJSON string) []any {
 }
 
 func bootArgs(image []any, apps map[string]any, handle string) []byte {
-	return dagcbor.MustEncode(map[string]any{"image": image, "apps": apps, "identity": identity, "handle": handle, "domain": "localhost", "network": "regtest", "time": []any{1764547200, 0}})
+	return dagcbor.MustEncode(map[string]any{"image": image, "apps": apps, "identity": identity, "handle": handle, "time": []any{1764547200, 0}})
 }

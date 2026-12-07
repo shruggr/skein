@@ -1396,7 +1396,7 @@ pub const Runtime = struct {
             if (g.get("services")) |sv| if (sv == .map) for (sv.map) |se| if (se.value == .array) for (se.value.array) |x| if (Value.str(x)) |svc| {
                 _ = try grants.applyService(a, rt.store, "add", se.key, svc, by);
             };
-            rt.say("#{d} genesis: {s}@{s}, {d} routes, {d} grant{s}{s}", .{ n, Value.str(g.get("handle")).?, Value.str(g.get("domain")).?, rows.len, granted, if (granted == 1) "" else "s", if (grants.hasRoot(try grants.load(a, rt.store))) "" else " (no root)" });
+            rt.say("#{d} genesis: {s}, {d} routes, {d} grant{s}{s}", .{ n, Value.str(g.get("handle")).?, rows.len, granted, if (granted == 1) "" else "s", if (grants.hasRoot(try grants.load(a, rt.store))) "" else " (no root)" });
             return;
         }
         const d = e.get("door").?;
@@ -2062,7 +2062,6 @@ pub const Runtime = struct {
         try input.put("at", cbor.int(at));
         var self = cbor.MapBuilder.init(a);
         try self.put("handle", g.get("handle"));
-        try self.put("domain", g.get("domain"));
         try self.put("identity", g.get("identity"));
         try input.put("self", self.value());
         try input.put("args", o.get("args"));
@@ -2701,7 +2700,6 @@ pub const Runtime = struct {
         try m.put("now", cbor.int(now));
         var self = cbor.MapBuilder.init(a);
         try self.put("handle", g.get("handle"));
-        try self.put("domain", g.get("domain"));
         try self.put("identity", g.get("identity"));
         try m.put("self", self.value());
         try m.put("defaults", g.get("defaults"));

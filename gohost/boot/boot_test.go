@@ -256,7 +256,7 @@ func TestLeftover(t *testing.T) {
 			t.Fatal(err)
 		}
 		id, _ := m.identity(bg, "ov1")
-		args := dagcbor.MustEncode(map[string]any{"image": img, "apps": map[string]any{"../overlay": app}, "identity": id, "handle": "ov1", "domain": "x", "time": []any{int64(1), int64(0)}})
+		args := dagcbor.MustEncode(map[string]any{"image": img, "apps": map[string]any{"../overlay": app}, "identity": id, "handle": "ov1", "time": []any{int64(1), int64(0)}})
 		ans, err := p.Boot(bg, "ov1", src, args)
 		if err != nil {
 			t.Fatal(err)
@@ -272,7 +272,7 @@ func TestLeftover(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if in.Genesis.Equals(old.Genesis) {
+		if in.Entry.Equals(old.Entry) { // the leftover's entry 0 is at time [1, 0]
 			t.Error("the leftover was kept")
 		}
 	})

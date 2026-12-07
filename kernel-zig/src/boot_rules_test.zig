@@ -99,8 +99,8 @@ pub fn walkDir(a: Allocator, mem: *Mem, dir_path: []const u8, skip_build: bool) 
 
 pub const identity = [_]u8{0x02} ++ [_]u8{0x11} ** 32;
 
-fn boot(a: Allocator, mem: *Mem, img_files: []const br.File, apps: []const br.AppFiles, network: ?[]const u8) !br.Outcome {
-    return br.plan(a, .{ .image = img_files, .apps = apps, .identity = &identity, .handle = "a", .domain = "localhost", .network = network, .time = .{ .sec = 1764547200, .nsec = 5 } }, mem.source());
+fn boot(a: Allocator, mem: *Mem, img_files: []const br.File, apps: []const br.AppFiles) !br.Outcome {
+    return br.plan(a, .{ .image = img_files, .apps = apps, .identity = &identity, .handle = "a", .time = .{ .sec = 1764547200, .nsec = 5 } }, mem.source());
 }
 
 fn ok(out: br.Outcome) !br.Plan {
@@ -193,7 +193,7 @@ test "boot: the default image alone — its git tree, the five kernel rows, no a
     const a = arena.allocator();
     var mem = Mem.init(a);
     var img = try image(a, &mem, null);
-    const p = try ok(try boot(a, &mem, img.items(), &.{}, null));
+    const p = try ok(try boot(a, &mem, img.items(), &.{}));
     // git rev-parse ec76a87:images/default (the image is unchanged since).
     try testing.expectEqualStrings("d626899d22cf53741fbf0b2a937d5bc82d57d96d", try hexCid(a, p.tree));
     try expectKeys(a, p, &kernel_rows);
@@ -206,11 +206,14 @@ test "boot: the default image alone — its git tree, the five kernel rows, no a
     try testing.expectEqual(@as(usize, 0), p.apps.len);
     try testing.expectEqual(@as(usize, 3), p.blobs.len);
     // Deterministic: the same inputs, the same genesis.
-    const p2 = try ok(try boot(a, &mem, img.items(), &.{}, null));
+    const p2 = try ok(try boot(a, &mem, img.items(), &.{}));
     try testing.expectEqualSlices(u8, p.genesis_cid, p2.genesis_cid);
-    // The network names the wallet network (R81).
-    const pr = try ok(try boot(a, &mem, img.items(), &.{}, "regtest"));
-    try testing.expectEqualStrings("regtest", Value.str(pr.genesis.get("defaults").?.get("walletNetwork")).?);
+    // The host's domain and network are no instance's facts (FORMAT 18).
+    for ([_][]const u8{ "domain", "network" }) |k| try testing.expect(p.genesis.get(k) == null);
+    var named = cbor.MapBuilder.init(a);
+    for (p.genesis.map) |e| try named.put(e.key, e.value);
+    try named.put("domain", cbor.string("localhost"));
+    try testing.expect(!logm.isGenesis(named.value())); // a genesis naming a domain is refused
 }
 
 test "boot: the overlay as it is today — alone, asking the chain service (the chain slice: no app chain) (R64, R67)" {
@@ -220,7 +223,7 @@ test "boot: the overlay as it is today — alone, asking the chain service (the 
     var mem = Mem.init(a);
     const overlay = try entry(a, &mem, "overlay");
     var img = try image(a, &mem, "{\"install\": [\"../overlay\"]}");
-    const p = try ok(try boot(a, &mem, img.items(), &.{overlay}, null));
+    const p = try ok(try boot(a, &mem, img.items(), &.{overlay}));
     const keys = try keysOf(a, p);
     try testing.expectEqual(@as(usize, 5 + 15), keys.len);
     try testing.expectEqualStrings("path /overlay/submit", keys[5]);
@@ -244,7 +247,7 @@ test "boot: calls and services — signer, wallet and the swap app with a root r
         \\{"install": ["../signer", "../wallet", "../swap"],
         \\ "routes": [{"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "amm.config.serve"}]}
     );
-    const p = try ok(try boot(a, &mem, img.items(), &apps, null));
+    const p = try ok(try boot(a, &mem, img.items(), &apps));
     try expectNames(&.{ "signer", "wallet", "amm" }, p.apps);
     const calls = p.genesis.get("calls").?;
     try testing.expectEqualStrings("*", calls.get("amm").?.get("signer").?.array[0].string);
@@ -259,7 +262,7 @@ test "boot: calls and services — signer, wallet and the swap app with a root r
         \\{"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "amm.config.serve", "root": "www", "index": "index.html"}
     ;
     var with = try image(a, &mem, "{\"install\": [\"../signer\", \"../wallet\", \"../swap\"], \"routes\": [" ++ swap_row ++ "]}");
-    const pw = try ok(try boot(a, &mem, with.items(), &apps, null));
+    const pw = try ok(try boot(a, &mem, with.items(), &apps));
     const rows = pw.genesis.get("routes").?.array;
     const last = rows[rows.len - 1];
     try testing.expectEqualStrings("www", Value.str(last.get("root")).?);
@@ -270,9 +273,9 @@ test "boot: calls and services — signer, wallet and the swap app with a root r
     var none = try image(a, &mem,
         \\{"install": ["../signer"], "routes": [{"kind": "read", "path": "/x", "role": "anyone", "handler": "amm.config.serve"}]}
     );
-    try refused(try boot(a, &mem, none.items(), apps[0..1], null), "row path /x: amm.config.serve: no app amm is installed");
+    try refused(try boot(a, &mem, none.items(), apps[0..1]), "row path /x: amm.config.serve: no app amm is installed");
     var short = try image(a, &mem, "{\"install\": [\"../signer\", \"../swap\"]}");
-    try refused(try boot(a, &mem, short.items(), &.{ apps[0], apps[2] }, null), "amm: requires wallet/1");
+    try refused(try boot(a, &mem, short.items(), &.{ apps[0], apps[2] }), "amm: requires wallet/1");
 }
 
 // ---------------------------------------------------------------- an app made in memory
@@ -293,7 +296,7 @@ const one_app =
 /// The default image installing one app `../x` with `manifest`.
 fn bootOne(a: Allocator, mem: *Mem, manifest: []const u8, bins: []const []const u8) !br.Outcome {
     var img = try image(a, mem, "{\"install\": [\"../x\"]}");
-    return boot(a, mem, img.items(), &.{.{ .entry = "../x", .files = try app(a, mem, manifest, bins) }}, null);
+    return boot(a, mem, img.items(), &.{.{ .entry = "../x", .files = try app(a, mem, manifest, bins) }});
 }
 
 fn manifestWith(a: Allocator, extra: []const u8) ![]const u8 {
@@ -401,7 +404,7 @@ test "boot: an image's own rows keep their handler settings (R12; ruling 2026-12
     try img.set("etc/routes.json",
         \\[{"kind": "request", "path": "/kernel/claim", "role": "user", "handler": "kernel.claim", "note": "kept"}]
     );
-    const p = try ok(try boot(a, &mem, img.items(), &.{}, null));
+    const p = try ok(try boot(a, &mem, img.items(), &.{}));
     try testing.expectEqualStrings("kept", Value.str(p.genesis.get("routes").?.array[0].get("note")).?);
 }
 
@@ -419,9 +422,9 @@ test "boot: program records — .wasm checked, .cid supplied through the source,
     try f.add("bin/main.cid", try std.fmt.allocPrint(a, "  {s}\n", .{try cidm.format(a, raw)}));
     try f.add("bin/main.json", "{\"services\": [\"signer\"], \"description\": \"d\", \"inputs\": null, \"other\": 1}");
     const x = br.AppFiles{ .entry = "../x", .files = f.items() };
-    try refused(try boot(a, &mem, img.items(), &.{x}, null), "module " ++ "b");
+    try refused(try boot(a, &mem, img.items(), &.{x}), "module " ++ "b");
     try mem.map.put(raw, module);
-    const p = try ok(try boot(a, &mem, img.items(), &.{x}, null));
+    const p = try ok(try boot(a, &mem, img.items(), &.{x}));
     const rec = try recordOf(a, p, p.genesis.get("heads").?.get("x/app").?.cid);
     const prog = try recordOf(a, p, rec.get("programs").?.get("main").?.cid);
     try testing.expectEqualSlices(u8, raw, prog.get("code").?.get("wasm").?.cid);
@@ -441,18 +444,18 @@ test "boot: program records — .wasm checked, .cid supplied through the source,
         var g = Files.init(a, &mem);
         try g.addAll(f.items());
         try g.set(b[0], b[1]);
-        try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = g.items() }}, null), b[2]);
+        try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = g.items() }}), b[2]);
     }
     const wrong = try cidm.ofRaw(a, "other");
     try mem.map.put(wrong, module);
     var g = Files.init(a, &mem);
     try g.addAll(f.items());
     try g.set("bin/main.cid", try cidm.format(a, wrong));
-    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = g.items() }}, null), "the block does not hash to it");
+    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = g.items() }}), "the block does not hash to it");
     var w = Files.init(a, &mem);
     try w.add("etc/app.json", one_app);
     try w.add("bin/main.wasm", "\x00asm\x02\x00\x00\x00");
-    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = w.items() }}, null), "bin/main.wasm: not a wasm module or component");
+    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = w.items() }}), "bin/main.wasm: not a wasm module or component");
 }
 
 test "boot: install across apps — another app's function, twice installed, a key taken, the chain service (R64-R68; Q1)" {
@@ -479,13 +482,13 @@ test "boot: install across apps — another app's function, twice installed, a k
     for (cases) |cs| {
         var img = try image(a, &mem, both);
         const x = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xm.m(a, cs[0]), &.{"bin/main.wasm"}) };
-        const out = try boot(a, &mem, img.items(), &.{ y, x }, null);
+        const out = try boot(a, &mem, img.items(), &.{ y, x });
         if (cs[1].len == 0) _ = try ok(out) else try refused(out, cs[1]);
     }
     // Only an earlier app's function: y after x.
     var after = try image(a, &mem, "{\"install\": [\"../x\", \"../y\"]}");
     const x1 = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xm.m(a, cases[0][0]), &.{"bin/main.wasm"}) };
-    try refused(try boot(a, &mem, after.items(), &.{ x1, y }, null), "y.p.ok: no app y is installed");
+    try refused(try boot(a, &mem, after.items(), &.{ x1, y }), "y.p.ok: no app y is installed");
     // The chain slice: `chain.beef` is the chain service's, for an app asking it; no other chain.<fn>.
     const xs = struct {
         fn m(al: Allocator, check: []const u8) ![]const u8 {
@@ -494,12 +497,12 @@ test "boot: install across apps — another app's function, twice installed, a k
     };
     var cimg = try image(a, &mem, "{\"install\": [\"../x\"]}");
     const xc = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xs.m(a, "chain.beef"), &.{"bin/main.wasm"}) };
-    _ = try ok(try boot(a, &mem, cimg.items(), &.{xc}, null));
+    _ = try ok(try boot(a, &mem, cimg.items(), &.{xc}));
     const xp = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xs.m(a, "chain.proof"), &.{"bin/main.wasm"}) };
-    try refused(try boot(a, &mem, cimg.items(), &.{xp}, null), "chain.proof: the chain service answers only chain.beef");
+    try refused(try boot(a, &mem, cimg.items(), &.{xp}), "chain.proof: the chain service answers only chain.beef");
     // The same name twice (R65; J11).
     var twice = try image(a, &mem, "{\"install\": [\"../y\", \"../y2\"]}");
-    try refused(try boot(a, &mem, twice.items(), &.{ y, .{ .entry = "../y2", .files = y.files } }, null), "app y installed twice (by ../y and ../y2)");
+    try refused(try boot(a, &mem, twice.items(), &.{ y, .{ .entry = "../y2", .files = y.files } }), "app y installed twice (by ../y and ../y2)");
     // A key an earlier row holds: an image row at the app's key (R68; J12), identical or not.
     var held = try image(a, &mem, "{\"install\": [\"../x\"]}");
     try held.set("etc/routes.json",
@@ -507,12 +510,12 @@ test "boot: install across apps — another app's function, twice installed, a k
         \\ {"kind": "request", "path": "/x/a", "role": "user", "handler": "x.a"}]
     );
     const xa = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xm.m(a, "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"handler\": \"x.a\"}"), &.{"bin/main.wasm"}) };
-    try refused(try boot(a, &mem, held.items(), &.{xa}, null), "row path /x/a: app x has it");
+    try refused(try boot(a, &mem, held.items(), &.{xa}), "row path /x/a: app x has it");
     // Root's own row at an app's key; twice in its own list.
     var own = try image(a, &mem, "{\"install\": [\"../x\"], \"routes\": [{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"handler\": \"x.b\"}]}");
-    try refused(try boot(a, &mem, own.items(), &.{xa}, null), "etc/apps.json: routes: path /x/a: app x has it");
+    try refused(try boot(a, &mem, own.items(), &.{xa}), "etc/apps.json: routes: path /x/a: app x has it");
     var own2 = try image(a, &mem, "{\"install\": [\"../x\"], \"routes\": [{\"kind\": \"read\", \"path\": \"/p\", \"role\": \"user\", \"handler\": \"x.b\"}, {\"kind\": \"read\", \"path\": \"/p\", \"role\": \"user\", \"handler\": \"x.c\"}]}");
-    try refused(try boot(a, &mem, own2.items(), &.{xa}, null), "etc/apps.json: routes[1]: path /p twice");
+    try refused(try boot(a, &mem, own2.items(), &.{xa}), "etc/apps.json: routes[1]: path /p twice");
 }
 
 test "boot: the image's refusals (R8-R30)" {
@@ -554,7 +557,7 @@ test "boot: the image's refusals (R8-R30)" {
     for (cases) |cs| {
         var img = try image(a, &mem, "{\"install\": [\"../x\"]}");
         try img.set(cs.path, cs.bytes);
-        refused(try boot(a, &mem, img.items(), &.{x}, null), cs.want) catch |e| {
+        refused(try boot(a, &mem, img.items(), &.{x}), cs.want) catch |e| {
             std.debug.print("case: {s} = {s}\n", .{ cs.path, cs.bytes });
             return e;
         };
@@ -562,16 +565,16 @@ test "boot: the image's refusals (R8-R30)" {
     // No etc/routes.json at all; one that is a directory.
     var none = Files.init(a, &mem);
     try none.add("SOUL.md", "x");
-    try refused(try boot(a, &mem, none.items(), &.{}, null), "etc/routes.json: missing");
+    try refused(try boot(a, &mem, none.items(), &.{}), "etc/routes.json: missing");
     try none.add("etc/routes.json/x", "[]");
-    try refused(try boot(a, &mem, none.items(), &.{}, null), "etc/routes.json: not a file");
+    try refused(try boot(a, &mem, none.items(), &.{}), "etc/routes.json: not a file");
     // An app with no manifest; a manifest that is not JSON; a duplicate key.
     var img = try image(a, &mem, "{\"install\": [\"../x\"]}");
-    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = try app(a, &mem, "", &.{}) }}, null), "../x: etc/app.json: not JSON");
+    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = try app(a, &mem, "", &.{}) }}), "../x: etc/app.json: not JSON");
     var nf = Files.init(a, &mem);
     try nf.add("README", "x");
-    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = nf.items() }}, null), "../x: no etc/app.json");
-    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = try app(a, &mem, "{\"kind\": \"app\", \"kind\": \"app\"}", &.{}) }}, null), "a key twice");
+    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = nf.items() }}), "../x: no etc/app.json");
+    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = try app(a, &mem, "{\"kind\": \"app\", \"kind\": \"app\"}", &.{}) }}), "a key twice");
 }
 
 test "boot: the files — paths, modes, twice, a file and a directory, missing and bad blobs, the ignore rules (R2-R7)" {
@@ -586,43 +589,43 @@ test "boot: the files — paths, modes, twice, a file and a directory, missing a
     for (bad_paths) |bp| {
         var img = try image(a, &mem, null);
         try img.add(bp[0], "x");
-        try refused(try boot(a, &mem, img.items(), &.{}, null), bp[1]);
+        try refused(try boot(a, &mem, img.items(), &.{}), bp[1]);
     }
     var twice = try image(a, &mem, null);
     try twice.add("SOUL.md", "x");
     try twice.add("SOUL.md", "y");
-    try refused(try boot(a, &mem, twice.items(), &.{}, null), "image: SOUL.md: twice");
+    try refused(try boot(a, &mem, twice.items(), &.{}), "image: SOUL.md: twice");
     var clash = try image(a, &mem, null);
     try clash.add("docs", "x");
     try clash.add("docs/a", "y");
-    try refused(try boot(a, &mem, clash.items(), &.{}, null), "image: docs: a file and a directory");
+    try refused(try boot(a, &mem, clash.items(), &.{}), "image: docs: a file and a directory");
     var link = try image(a, &mem, null);
     try link.list.append(.{ .path = "l", .mode = .link, .blob = link.list.items[0].blob });
-    try refused(try boot(a, &mem, link.items(), &.{}, null), "mode 120000 is not a file's");
+    try refused(try boot(a, &mem, link.items(), &.{}), "mode 120000 is not a file's");
     // A blob the source lacks; bytes that do not hash to the CID; a tree where a blob is named.
     var miss = try image(a, &mem, null);
     try miss.list.append(.{ .path = "gone", .mode = .file, .blob = (try tree.hashBlob(a, "never put")).cid });
-    try refused(try boot(a, &mem, miss.items(), &.{}, null), "gone: blob b");
+    try refused(try boot(a, &mem, miss.items(), &.{}), "gone: blob b");
     var liar = try image(a, &mem, null);
     const lc = (try tree.hashBlob(a, "true")).cid;
     try mem.map.put(lc, "blob 5\x00false");
     try liar.list.append(.{ .path = "liar", .mode = .file, .blob = lc });
-    try refused(try boot(a, &mem, liar.items(), &.{}, null), "liar: the block does not hash to");
+    try refused(try boot(a, &mem, liar.items(), &.{}), "liar: the block does not hash to");
     var notblob = try image(a, &mem, null);
     const t = try tree.hashTree(a, &.{});
     try mem.map.put(t.cid, t.object);
     try notblob.list.append(.{ .path = "t", .mode = .file, .blob = t.cid });
-    try refused(try boot(a, &mem, notblob.items(), &.{}, null), "is not a git blob");
+    try refused(try boot(a, &mem, notblob.items(), &.{}), "is not a git blob");
     // The ignore rules: the image drops .git and node_modules; an app also zig-out, .zig-cache, zig-pkg.
     var plain = try image(a, &mem, null);
-    const p0 = try ok(try boot(a, &mem, plain.items(), &.{}, null));
+    const p0 = try ok(try boot(a, &mem, plain.items(), &.{}));
     var noisy = try image(a, &mem, null);
     try noisy.add("node_modules/a/b.js", "x");
     try noisy.add("sub/.git/HEAD", "x");
-    const p1 = try ok(try boot(a, &mem, noisy.items(), &.{}, null));
+    const p1 = try ok(try boot(a, &mem, noisy.items(), &.{}));
     try testing.expectEqualSlices(u8, p0.tree, p1.tree);
     try noisy.add("zig-out/x", "x");
-    try testing.expect(!std.mem.eql(u8, p0.tree, (try ok(try boot(a, &mem, noisy.items(), &.{}, null))).tree));
+    try testing.expect(!std.mem.eql(u8, p0.tree, (try ok(try boot(a, &mem, noisy.items(), &.{}))).tree));
     var xa = Files.init(a, &mem);
     try xa.addAll(try app(a, &mem, one_app, &.{"bin/main.wasm"}));
     var xb = Files.init(a, &mem);
@@ -631,8 +634,8 @@ test "boot: the files — paths, modes, twice, a file and a directory, missing a
     try xb.add("src/.zig-cache/o", "x");
     try xb.add("zig-pkg", "a file named zig-pkg");
     var img = try image(a, &mem, "{\"install\": [\"../x\"]}");
-    const ra = try ok(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = xa.items() }}, null));
-    const rb = try ok(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = xb.items() }}, null));
+    const ra = try ok(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = xa.items() }}));
+    const rb = try ok(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = xb.items() }}));
     try testing.expectEqualSlices(u8, ra.genesis_cid, rb.genesis_cid);
     try testing.expect(br.ignored("a/zig-out/b", .app) and !br.ignored("a/zig-out/b", .image) and br.ignored("node_modules", .image) and !br.ignored("git/x", .app));
 }
@@ -646,7 +649,7 @@ test "boot: an entry inside the image is read from the image, the app rule on it
     try img.add("apps/x/etc/app.json", one_app);
     try img.add("apps/x/bin/main.wasm", "\x00asm\x01\x00\x00\x00");
     try img.add("apps/x/zig-out/junk", "x");
-    const p = try ok(try boot(a, &mem, img.items(), &.{}, null));
+    const p = try ok(try boot(a, &mem, img.items(), &.{}));
     try testing.expectEqualStrings("x", p.apps[0]);
     // The app's tree is the subtree without zig-out; the image's keeps it.
     const xa = try app(a, &mem, one_app, &.{"bin/main.wasm"});
@@ -657,7 +660,7 @@ test "boot: an entry inside the image is read from the image, the app rule on it
     const rec = try recordOf(a, p, p.genesis.get("heads").?.get("x/app").?.cid);
     try testing.expectEqualSlices(u8, want, rec.get("tree").?.cid);
     // Its files given in `apps` as well: refused.
-    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "./apps/x/", .files = xa }}, null), "apps: ./apps/x/ is inside the image");
+    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "./apps/x/", .files = xa }}), "apps: ./apps/x/ is inside the image");
 }
 
 test "boot: outside entries with no files are answered as still needed, in the image's order, before any app is read (WP-K6b Q1)" {
@@ -678,17 +681,17 @@ test "boot: outside entries with no files are answered as still needed, in the i
         }
     }.f;
     // None given: both outside entries, exactly as written, in order; the inside one is not named.
-    try want_need(try boot(a, &mem, img.items(), &.{}, null), &.{ "../signer", "../overlay" });
+    try want_need(try boot(a, &mem, img.items(), &.{}), &.{ "../signer", "../overlay" });
     // One given: the other.
-    try want_need(try boot(a, &mem, img.items(), &.{chain}, null), &.{"../overlay"});
+    try want_need(try boot(a, &mem, img.items(), &.{chain}), &.{"../overlay"});
     // All given: the apps are read (the inside one's manifest refused now).
-    try refused(try boot(a, &mem, img.items(), &.{ chain, overlay }, null), "apps/x: etc/app.json: not JSON");
+    try refused(try boot(a, &mem, img.items(), &.{ chain, overlay }), "apps/x: etc/app.json: not JSON");
     // An entry given that the image does not list is refused, needed or not.
-    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../w", .files = chain.files }}, null), "args malformed: apps: ../w is not an entry");
+    try refused(try boot(a, &mem, img.items(), &.{.{ .entry = "../w", .files = chain.files }}), "args malformed: apps: ../w is not an entry");
     // The image's own refusals come first (no etc/routes.json: refused, not a need).
     var bare = Files.init(a, &mem);
     try bare.add("etc/apps.json", "{\"install\": [\"../signer\"]}");
-    try refused(try boot(a, &mem, bare.items(), &.{}, null), "etc/routes.json: missing");
+    try refused(try boot(a, &mem, bare.items(), &.{}), "etc/routes.json: missing");
 }
 
 test "boot: grants at birth and the claim row; the instance's facts (R18-R22, R77-R79; Q3, Q7)" {
@@ -699,8 +702,8 @@ test "boot: grants at birth and the claim row; the instance's facts (R18-R22, R7
     const k1 = "03" ++ "bb" ** 32;
     const k2 = "02" ++ "aa" ** 32;
     var img = try image(a, &mem, null);
-    try img.set("etc/config.json", "{\"defaults\": {\"fuelPerStep\": \"5\", \"walletNetwork\": \"main\"}, \"grants\": {\"root\": [\"" ++ k1 ++ "\", \"" ++ k2 ++ "\", \"" ++ k1 ++ "\"], \"x.y\": []}}");
-    const p = try ok(try boot(a, &mem, img.items(), &.{}, "test"));
+    try img.set("etc/config.json", "{\"defaults\": {\"fuelPerStep\": \"5\", \"greeting\": \"hi\"}, \"grants\": {\"root\": [\"" ++ k1 ++ "\", \"" ++ k2 ++ "\", \"" ++ k1 ++ "\"], \"x.y\": []}}");
+    const p = try ok(try boot(a, &mem, img.items(), &.{}));
     const root = p.genesis.get("grants").?.get("root").?.array;
     try testing.expectEqual(@as(usize, 2), root.len);
     try testing.expectEqual(@as(u8, 0x02), root[0].bytes[0]);
@@ -709,39 +712,37 @@ test "boot: grants at birth and the claim row; the instance's facts (R18-R22, R7
     // No root at birth and no claim row: booted as it is — its rows exactly, no root.
     var nc = try image(a, &mem, null);
     try nc.set("etc/routes.json", "[{\"kind\": \"request\", \"path\": \"/kernel/head\", \"role\": \"root\", \"handler\": \"kernel.head\"}]");
-    const q = try ok(try boot(a, &mem, nc.items(), &.{}, null));
+    const q = try ok(try boot(a, &mem, nc.items(), &.{}));
     const nrows = q.genesis.get("routes").?.array;
     try testing.expectEqual(@as(usize, 1), nrows.len);
     try testing.expectEqualStrings("kernel.head", Value.str(nrows[0].get("handler")).?);
     const ng = q.genesis.get("grants");
     try testing.expect(ng == null or ng.? == .null or ng.?.get("root") == null);
-    try testing.expectEqualStrings("test", Value.str(p.genesis.get("defaults").?.get("walletNetwork")).?); // the argument wins
+    try testing.expectEqualStrings("hi", Value.str(p.genesis.get("defaults").?.get("greeting")).?);
     try testing.expectEqualStrings("5", Value.str(p.genesis.get("defaults").?.get("fuelPerStep")).?);
     const plain = try image(a, &mem, null);
-    const facts = [_]struct { id: []const u8, handle: []const u8, domain: []const u8, network: ?[]const u8, want: []const u8 }{
-        .{ .id = &([_]u8{0x04} ++ [_]u8{1} ** 32), .handle = "a", .domain = "", .network = null, .want = "identity: not a public key" },
-        .{ .id = &identity, .handle = "", .domain = "", .network = null, .want = "handle \"\": one or more of" },
-        .{ .id = &identity, .handle = "a/b", .domain = "", .network = null, .want = "one or more of ASCII letters, digits, -, _ and ." },
-        .{ .id = &identity, .handle = "a\x00", .domain = "", .network = null, .want = "one or more of ASCII letters, digits, -, _ and ." },
+    const facts = [_]struct { id: []const u8, handle: []const u8, want: []const u8 }{
+        .{ .id = &([_]u8{0x04} ++ [_]u8{1} ** 32), .handle = "a", .want = "identity: not a public key" },
+        .{ .id = &identity, .handle = "", .want = "handle \"\": one or more of" },
+        .{ .id = &identity, .handle = "a/b", .want = "one or more of ASCII letters, digits, -, _ and ." },
+        .{ .id = &identity, .handle = "a\x00", .want = "one or more of ASCII letters, digits, -, _ and ." },
         // WP-K5 (ruling Q5): white space refused; WP-K11: every other character but [A-Za-z0-9._-] too.
-        .{ .id = &identity, .handle = "a b", .domain = "", .network = null, .want = "one or more of ASCII letters, digits, -, _ and ." },
-        .{ .id = &identity, .handle = "a\tb", .domain = "", .network = null, .want = "one or more of ASCII letters, digits, -, _ and ." },
-        .{ .id = &identity, .handle = "a\n", .domain = "", .network = null, .want = "one or more of ASCII letters, digits, -, _ and ." },
-        .{ .id = &identity, .handle = "a", .domain = "x\x00", .network = null, .want = "domain: text with no NUL" },
-        .{ .id = &identity, .handle = "a", .domain = "", .network = "mainnet", .want = "network \"mainnet\": main, test or regtest" },
+        .{ .id = &identity, .handle = "a b", .want = "one or more of ASCII letters, digits, -, _ and ." },
+        .{ .id = &identity, .handle = "a\tb", .want = "one or more of ASCII letters, digits, -, _ and ." },
+        .{ .id = &identity, .handle = "a\n", .want = "one or more of ASCII letters, digits, -, _ and ." },
     };
-    for (facts) |f| try refused(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = f.id, .handle = f.handle, .domain = f.domain, .network = f.network, .time = .{ .sec = 1, .nsec = 0 } }, mem.source()), f.want);
+    for (facts) |f| try refused(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = f.id, .handle = f.handle, .time = .{ .sec = 1, .nsec = 0 } }, mem.source()), f.want);
     // WP-K11: a handle is one or more of ASCII letters, digits, -, _ and . (the set, its edges included).
     for ([_][]const u8{ "a&b", "a+b", "a%b", "a=b", "a#b", "a?b", "a:b", "a@b", "a~b", "a!b", "\u{fc}", "a\x7f", "a\\b", "a\"b" }) |h|
-        try refused(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = h, .domain = "", .time = .{ .sec = 1, .nsec = 0 } }, mem.source()), "one or more of ASCII letters, digits, -, _ and .");
-    switch (try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = "a&b", .domain = "", .time = .{ .sec = 1, .nsec = 0 } }, mem.source())) {
+        try refused(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = h, .time = .{ .sec = 1, .nsec = 0 } }, mem.source()), "one or more of ASCII letters, digits, -, _ and .");
+    switch (try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = "a&b", .time = .{ .sec = 1, .nsec = 0 } }, mem.source())) {
         .refused => |r| try testing.expectEqualStrings("handle \"a&b\": one or more of ASCII letters, digits, -, _ and .", r),
         else => return error.TestUnexpectedResult,
     }
     for ([_][]const u8{ "Az09-_.", ".", "..", "-a", "_", "A", "a" }) |h|
-        _ = try ok(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = h, .domain = "", .time = .{ .sec = 1, .nsec = 0 } }, mem.source()));
-    try refused(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = "a", .domain = "", .time = .{ .sec = 1, .nsec = 1_000_000_000 } }, mem.source()), "time:");
-    _ = try ok(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = "a", .domain = "", .time = .{ .sec = 0, .nsec = 0 } }, mem.source()));
+        _ = try ok(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = h, .time = .{ .sec = 1, .nsec = 0 } }, mem.source()));
+    try refused(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = "a", .time = .{ .sec = 1, .nsec = 1_000_000_000 } }, mem.source()), "time:");
+    _ = try ok(try br.plan(a, .{ .image = plain.list.items, .apps = &.{}, .identity = &identity, .handle = "a", .time = .{ .sec = 0, .nsec = 0 } }, mem.source()));
 }
 
 test "boot: the arguments as dag-cbor (R1, R2)" {
@@ -762,8 +763,6 @@ test "boot: the arguments as dag-cbor (R1, R2)" {
     try m.put("apps", apps.value());
     try m.put("identity", .{ .bytes = &identity });
     try m.put("handle", cbor.string("h"));
-    try m.put("domain", cbor.string("d"));
-    try m.put("network", cbor.string("regtest"));
     const t = try a.dupe(Value, &.{ cbor.int(10), cbor.int(20) });
     try m.put("time", .{ .array = t });
     const in = switch (try br.inputOf(a, m.value())) {
@@ -775,7 +774,6 @@ test "boot: the arguments as dag-cbor (R1, R2)" {
     };
     try testing.expectEqual(tree.Mode.exec, in.image[0].mode);
     try testing.expectEqualStrings("../x", in.apps[0].entry);
-    try testing.expectEqualStrings("regtest", in.network.?);
     try testing.expectEqual(@as(i64, 20), in.time.nsec);
     const Bad = struct { key: []const u8, value: Value, want: []const u8 };
     var bm2 = cbor.MapBuilder.init(a);
@@ -792,7 +790,8 @@ test "boot: the arguments as dag-cbor (R1, R2)" {
         .{ .key = "image", .value = .{ .array = try a.dupe(Value, &.{bm2.value()}) }, .want = "(image)" },
         .{ .key = "image", .value = .{ .array = try a.dupe(Value, &.{bm3.value()}) }, .want = "(image)" },
         .{ .key = "identity", .value = cbor.string("02"), .want = "args malformed" },
-        .{ .key = "network", .value = cbor.int(1), .want = "args malformed" },
+        .{ .key = "domain", .value = cbor.string("d"), .want = "domain: not an argument" },
+        .{ .key = "network", .value = cbor.string("regtest"), .want = "network: not an argument" },
         .{ .key = "time", .value = .{ .array = try a.dupe(Value, &.{ cbor.int(1), cbor.int(1_000_000_000) }) }, .want = "time is" },
     };
     for (bads) |b| {
@@ -843,7 +842,7 @@ test "boot: SKEIN_K6A_COMPARE — print what the kernel would hold for each imag
                 try apps.append(.{ .entry = s, .files = try walkDir(a, &mem, try std.fs.path.join(a, &.{ img_path, s }), true) });
             }
         }
-        const p = switch (try boot(a, &mem, img, apps.items, "regtest")) {
+        const p = switch (try boot(a, &mem, img, apps.items)) {
             .ok => |p| p,
             .refused => |r| {
                 try out.print("case {s}\nrefused {s}\n", .{ name, r });

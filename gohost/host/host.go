@@ -44,8 +44,9 @@ import (
 	"github.com/shruggr/skein/gohost/store/pebble"
 )
 
-// The networks a home can be for: the header holder's genesis anchor and every genesis's
-// `defaults.walletNetwork` (kernel-zig boot_rules.zig: main, test or regtest).
+// The networks a home can be for: the chain service's, its block-0 header the anchor of the headers
+// it holds. No instance's genesis names it (an app that needs the network reads the chain's block-0
+// header fact).
 const (
 	Main    = "main"
 	Test    = "test"
@@ -53,8 +54,8 @@ const (
 )
 
 // NetworkName: the home's network file, `<home>/network` (one word and a newline, mode 0600). It is
-// written once, by the first start of a home, and never changed: the holder's record and every
-// genesis made on the home name that network.
+// written once, by the first start of a home, and never changed: the chain service's headers are that
+// network's.
 const NetworkName = "network"
 
 // ErrNetwork: a start whose Config.Network is not the home's, or names no network.
@@ -86,7 +87,7 @@ type Config struct {
 	// its instances) names one. The host's setting: a request never names a key.
 	KeyName string
 	Listen  string // the HTTP address ("127.0.0.1:0" in tests); "" → no HTTP listener (use Front())
-	Domain  string // passed into every genesis; "" → "localhost"
+	Domain  string // the host's domain; "" → "localhost". No instance's genesis names it
 	// Network: main, test or regtest — the home's, stored in <home>/network by its first start (see
 	// NetworkName). "": the home's stored network; a NEW home given none is regtest, and a home made
 	// before the file existed (a store and no file) is regtest, which every such home is. A value
@@ -311,7 +312,7 @@ func (h *Host) start(ctx context.Context) error {
 		return err
 	}
 	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
-	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Domain: c.Domain, Network: h.network, Log: h.log})
+	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Log: h.log})
 	h.fr = front.New(front.Options{Pool: h.p, Store: st, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
 		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped, Default: c.DefaultInstance,
 		Card: h.Card}) // BUILD-host-3 (card.go)

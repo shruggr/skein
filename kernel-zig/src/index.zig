@@ -1,4 +1,4 @@
-// The kernel's index (issue #30; format 17, plan-facts-index R-c): what SQLite's
+// The kernel's index (issue #30; format 18, plan-facts-index R-c): what SQLite's
 // chains/updates/edges/entries tables were, as ORDERED KEYS the store keeps beside its blocks and
 // pointers — the index operations of the storage interface (Backend: keyGet, keyRange, keyPut,
 // keyDel, keyClear; each engine does them its own way). Each query shape the scheduler asks is its
@@ -37,7 +37,7 @@
 //                                                                on.zig — an `on` puts its update at the name
 //                                                                and its seq, an `off` deletes every key under
 //                                                                the name whose update names its app)
-//   m meta      "format"                   → 17                  (this index's format)
+//   m meta      "format"                   → 18                  (this index's format)
 //
 // Every map is a function of the log: two runtimes
 // that consumed the same log hold the same keys, and an index rebuilt from the log (`rebuild`)
@@ -185,7 +185,10 @@ pub const Map = enum(u8) {
 /// 17 = one guard (design 2b-2, 2026-12-06): the processor's position — the entries processed and
 /// the step number — is the pointer `cursor`, moved "from what this writer loaded, only if still it"
 /// as `log` is; no `m‖cursor` or `m‖steps` key.
-pub const FORMAT: i64 = 17;
+/// 18 = the host's domain and network leave the genesis (David, 2026-12-07): a genesis names no
+/// `domain` (refused, log.zig gone_fields) and no `defaults.walletNetwork` from the host; a step's
+/// and a call's `self` is {handle, identity}. A store made before has a genesis naming its domain.
+pub const FORMAT: i64 = 18;
 
 /// Why a store written before format 14 is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written before format 14 (its index as trees under a `state` record): refused — this kernel keeps the index as keys beside the log and does not read the older format";
