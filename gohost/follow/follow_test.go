@@ -3,6 +3,7 @@ package follow
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -64,6 +65,8 @@ type world struct {
 	stopped sync.Map
 	pings   atomic.Int64
 	clock   atomic.Int64
+	plog    sync.Mutex // pinged: written by the queues' goroutines
+	pinged  []string   // "<handle> <fact> <code>" of each ping the host ran, in the order run
 }
 
 func newWorld(t *testing.T, s store.Engine) *world {
@@ -77,7 +80,7 @@ func newWorld(t *testing.T, s store.Engine) *world {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.p, err = pool.New(pool.Config{Engine: engine(t), Store: s, Chain: w.svc,
+	w.p, err = pool.New(pool.Config{Engine: engine(t), Store: s, Chain: w.svc, Size: 4, // a blocked job takes one slot
 		Stopped: func(h string) bool { _, ok := w.stopped.Load(h); return ok },
 		Notices: func(h string, ns []pool.Notice) {
 			if f := w.f.Load(); f != nil {
@@ -111,7 +114,14 @@ func (w *world) follower() *Follower {
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	f.onPing = func(string, string, fact, string, error) { w.pings.Add(1) }
+	f.onPing = func(h, _ string, at fact, code string, err error) {
+		if err == nil {
+			w.plog.Lock()
+			w.pinged = append(w.pinged, h+" "+at.name+" "+code)
+			w.plog.Unlock()
+		}
+		w.pings.Add(1)
+	}
 	w.f.Store(f)
 	if err := f.Start(); err != nil {
 		w.t.Fatal(err)
@@ -221,7 +231,7 @@ func (w *world) quiet() {
 	for last := int64(-1); ; time.Sleep(50 * time.Millisecond) {
 		f := w.f.Load()
 		f.mu.Lock()
-		busy := len(f.pending) > 0 || f.all || len(f.reread) > 0
+		busy := len(f.queues) > 0 && !allIdle(f)
 		f.mu.Unlock()
 		n := w.pings.Load()
 		if !busy && n == last {
@@ -229,6 +239,25 @@ func (w *world) quiet() {
 		}
 		last = n
 	}
+}
+
+// allIdle: no queue has work or a running goroutine (under f.mu).
+func allIdle(f *Follower) bool {
+	for _, q := range f.queues {
+		if !q.idle() || q.running {
+			return false
+		}
+	}
+	return true
+}
+
+// waiting: the pings waiting in all queues (under f.mu).
+func waiting(f *Follower) int {
+	n := 0
+	for _, q := range f.queues {
+		n += len(q.order)
+	}
+	return n
 }
 
 func (w *world) mine(tx *transaction.Transaction) {
@@ -307,22 +336,22 @@ func TestTable(t *testing.T) {
 	if got := f.Following("y", "app/fact/1"); len(got) != 1 || got[0] != "x app/on" {
 		t.Fatalf("%v", got)
 	}
-	if len(f.pending) != 1 {
-		t.Fatalf("a new subscription is not pinged once: %v", f.pending)
+	if waiting(f) != 1 {
+		t.Fatalf("a new subscription is not pinged once: %v", f.queues)
 	}
 	f.Notices("x", []pool.Notice{emit("app/subscription/y/app/fact/1", "app/other")})
 	if got := f.Following("y", "app/fact/1"); len(got) != 1 || got[0] != "x app/other" {
 		t.Fatalf("%v", got)
 	}
-	f.pending = map[job]bool{}
+	f.queues = map[string]*queue{}
 	f.Notices("y", []pool.Notice{emit("app/fact/1", nil), emit("app/fact/2", nil)})
-	if len(f.pending) != 1 {
-		t.Fatalf("a change: %v", f.pending)
+	if waiting(f) != 1 {
+		t.Fatalf("a change: %v", f.queues)
 	}
-	f.pending = map[job]bool{}
+	f.queues = map[string]*queue{}
 	f.Notices("y", []pool.Notice{{Op: "failed"}})
-	if len(f.pending) != 1 {
-		t.Fatalf("a failed notice: %v", f.pending)
+	if waiting(f) != 1 || !f.queues["y"].reread {
+		t.Fatalf("a failed notice: %v", f.queues)
 	}
 	f.Notices("x", []pool.Notice{emit("app/subscription/y/app/fact/1", nil)})
 	if got := f.Following("y", "app/fact/1"); len(got) != 0 {
@@ -333,4 +362,148 @@ func TestTable(t *testing.T) {
 			t.Fatalf("%q parsed", bad)
 		}
 	}
+}
+
+// hold: h's writer turn held (a job on h that waits) until the returned release is called: a ping to h
+// blocks behind it. It returns once the hold has h's turn.
+func (w *world) hold(h string) (release func()) {
+	w.t.Helper()
+	in, out := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- w.p.Job(w.ctx, h, func(*pool.Writer) error { close(in); <-out; return nil })
+	}()
+	select {
+	case <-in:
+	case err := <-done:
+		w.t.Fatalf("hold %s: %v", h, err)
+	}
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			close(out)
+			if err := <-done; err != nil {
+				w.t.Errorf("hold %s: %v", h, err)
+			}
+		})
+	}
+	w.t.Cleanup(release)
+	return release
+}
+
+// pingsOf: the pings the host ran to h, in order ("<fact> <code>").
+func (w *world) pingsOf(h string) []string {
+	w.plog.Lock()
+	defer w.plog.Unlock()
+	var out []string
+	for _, p := range w.pinged {
+		if strings.HasPrefix(p, h+" ") {
+			out = append(out, strings.TrimPrefix(p, h+" "))
+		}
+	}
+	return out
+}
+
+// Follow-up B: each instance has its own queue. x's delivery blocks (its writer turn held): y's
+// delivery of the same change is handed in and recorded while x's waits; x's pings, marked while it
+// is blocked, are handed in one at a time in the order they were marked once it is free.
+func TestQueuePerInstance(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		f := w.c.Fund(5)
+		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(f)}); err != nil {
+			t.Fatal(err)
+		}
+		w.boot("x")
+		w.boot("y")
+		var txs []*transaction.Transaction
+		for i := 0; i < 4; i++ {
+			txs = append(txs, w.c.Spend(f, uint32(i), 900, nil))
+		}
+		ty := w.c.Spend(f, 4, 900, nil)
+		for _, tx := range txs {
+			w.submit("x", tx)
+			w.wantStatus("x", tx, "pending")
+		}
+		w.submit("y", ty)
+		w.wantStatus("y", ty, "pending")
+		w.quiet()
+		before := len(w.pingsOf("x"))
+
+		release := w.hold("x")
+		// x's first change, then y's: y's is delivered while x's is blocked.
+		w.mine(txs[0])
+		w.mine(ty)
+		w.wantStatus("y", ty, "mined")
+		// x's others, one block each, while x is still blocked: marked in this order.
+		for _, tx := range txs[1:] {
+			w.mine(tx)
+		}
+		if got := w.pingsOf("x"); len(got) != before {
+			t.Fatalf("x was pinged while its turn was held: %v", got[before:])
+		}
+		release()
+		for _, tx := range txs {
+			w.wantStatus("x", tx, "mined")
+		}
+		w.quiet()
+		got := w.pingsOf("x")[before:]
+		var want []string
+		for _, tx := range txs {
+			want = append(want, chain.TxName(*tx.TxID())+" ")
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("x's pings in order %v, want %v", got, want)
+		}
+	})
+}
+
+// Follow-up B: a stopped instance's queue ends: x stopped while its delivery is blocked and more wait —
+// none is delivered (the blocked one is refused by the pool as stopped, the others dropped), its queue
+// is gone; its start reads it again and delivers.
+func TestQueueEndsAtStop(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		f := w.c.Fund(3)
+		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(f)}); err != nil {
+			t.Fatal(err)
+		}
+		w.boot("x")
+		var txs []*transaction.Transaction
+		for i := 0; i < 3; i++ {
+			tx := w.c.Spend(f, uint32(i), 900, nil)
+			txs = append(txs, tx)
+			w.submit("x", tx)
+			w.wantStatus("x", tx, "pending")
+		}
+		w.quiet()
+		before := len(w.pingsOf("x"))
+		release := w.hold("x")
+		for _, tx := range txs {
+			w.mine(tx)
+		}
+		w.stopped.Store("x", true)
+		release()
+		w.quiet()
+		fl := w.f.Load()
+		fl.mu.Lock()
+		_, has := fl.queues["x"]
+		fl.mu.Unlock()
+		if has {
+			t.Fatal("the stopped instance's queue did not end")
+		}
+		if got := w.pingsOf("x"); len(got) != before {
+			t.Fatalf("delivered to a stopped instance: %v", got[before:])
+		}
+		w.stopped.Delete("x")
+		for _, tx := range txs {
+			if got := w.status("x", tx); got["status"] != "pending" {
+				t.Fatalf("a stopped instance was pinged: %v", got)
+			}
+		}
+		fl.InstanceStarted("x")
+		for _, tx := range txs {
+			w.wantStatus("x", tx, "mined")
+		}
+	})
 }

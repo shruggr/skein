@@ -16,6 +16,11 @@
 // fired names (Changed). A subscription read at the start or at an instance's start, or newly stated,
 // whose fact already exists at its source is pinged once. While a ping waits, more changes of the same
 // fact only mark it again: one ping runs. A stopped instance is not pinged; its start reads it again.
+//
+// EACH INSTANCE HAS ITS OWN QUEUE (plan-host-cleanups.md follow-up B): the pings to one instance are
+// handed in one at a time, in the order they were first marked; pings to different instances never wait
+// on each other. A queue is worked by its own goroutine while it has work; a stopped or removed instance's
+// queue ends (its pings dropped), and its start makes a clean one that reads its subscriptions again.
 package follow
 
 import (
@@ -70,12 +75,25 @@ type fact struct{ source, name string }
 
 type sub struct{ handle, route string }
 
-// job: one ping to run (pending maps it to first: run only when the fact exists at its source — a
+// job: one ping to run (a queue maps it to first: run only when the fact exists at its source — a
 // subscription read or newly stated, not a change).
 type job struct {
 	handle, route string
 	at            fact
 }
+
+// queue: one instance's waiting pings, in the order first marked, each once (first: as job), and whether
+// its subscriptions are read again; running: its goroutine is working it.
+type queue struct {
+	order   []job
+	first   map[job]bool
+	reread  bool
+	running bool
+}
+
+func newQueue() *queue { return &queue{first: map[job]bool{}} }
+
+func (q *queue) idle() bool { return !q.reread && len(q.order) == 0 }
 
 // Follower: see the package comment. Safe for concurrent use.
 type Follower struct {
@@ -85,7 +103,6 @@ type Follower struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
-	wakeCh chan struct{}
 
 	mu      sync.Mutex
 	started bool
@@ -93,9 +110,7 @@ type Follower struct {
 	table   map[fact]map[sub]bool        // who follows each fact
 	subs    map[string]map[string]fact   // handle → subscription fact name → the fact it names
 	routes  map[string]map[string]string // handle → subscription fact name → its route
-	pending map[job]bool                 // the pings to run; true: first (only if the fact exists)
-	reread  map[string]bool              // instances whose subscriptions are read again
-	all     bool                         // every instance read (the start)
+	queues  map[string]*queue            // handle → its waiting pings and reads
 
 	// Test hook (nil in use): after each ping, its outcome code ("" committed, "-" skipped: no fact).
 	onPing func(handle, route string, at fact, code string, err error)
@@ -111,13 +126,13 @@ func New(c Config) (*Follower, error) {
 		log = slog.Default()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Follower{c: c, log: log, ctx: ctx, cancel: cancel, wakeCh: make(chan struct{}, 1),
+	return &Follower{c: c, log: log, ctx: ctx, cancel: cancel,
 		table: map[fact]map[sub]bool{}, subs: map[string]map[string]fact{}, routes: map[string]map[string]string{},
-		pending: map[job]bool{}, reread: map[string]bool{}}, nil
+		queues: map[string]*queue{}}, nil
 }
 
-// Start: every instance's subscriptions read (by the loop) and each whose fact exists pinged once;
-// then the loop goes on with the changes.
+// Start: every running instance's subscriptions read (each by its queue) and each whose fact exists
+// pinged once; the queues kept before it worked; then each queue goes on with its changes.
 func (f *Follower) Start() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -127,14 +142,16 @@ func (f *Follower) Start() error {
 	if f.started {
 		return errors.New("follow: started already")
 	}
-	f.started, f.all = true, true
+	f.started = true
+	for h := range f.queues {
+		f.kickLocked(h)
+	}
 	f.wg.Add(1)
-	go f.loop()
-	wakeUp(f.wakeCh)
+	go f.readAll()
 	return nil
 }
 
-// Close: the loop stopped and waited for. Call it before the pool's Close.
+// Close: every queue's goroutine stopped and waited for. Call it before the pool's Close.
 func (f *Follower) Close() {
 	f.mu.Lock()
 	if f.closed {
@@ -147,6 +164,49 @@ func (f *Follower) Close() {
 	f.wg.Wait()
 }
 
+// queueLocked: handle's queue, made when none.
+func (f *Follower) queueLocked(handle string) *queue {
+	q := f.queues[handle]
+	if q == nil {
+		q = newQueue()
+		f.queues[handle] = q
+	}
+	return q
+}
+
+// markLocked: j waiting in its instance's queue. A change (first false) marks a waiting ping as a change;
+// a read or new subscription (first true) leaves a waiting ping as it is.
+func (f *Follower) markLocked(j job, first bool) {
+	q := f.queueLocked(j.handle)
+	if was, waiting := q.first[j]; waiting {
+		if !first && was {
+			q.first[j] = false
+		}
+	} else {
+		q.first[j] = first
+		q.order = append(q.order, j)
+	}
+	f.kickLocked(j.handle)
+}
+
+// rereadLocked: handle's subscriptions read again by its queue.
+func (f *Follower) rereadLocked(handle string) {
+	f.queueLocked(handle).reread = true
+	f.kickLocked(handle)
+}
+
+// kickLocked: handle's queue worked by its goroutine (one started when none runs; none before Start or
+// after Close).
+func (f *Follower) kickLocked(handle string) {
+	q := f.queues[handle]
+	if q == nil || q.running || q.idle() || !f.started || f.closed {
+		return
+	}
+	q.running = true
+	f.wg.Add(1)
+	go f.work(handle, q)
+}
+
 // Notices: the follower's part of the pool's one sink. An emit of a subscription fact updates the
 // table (a new one, whose fact exists, is pinged once); an emit of any fact pings its followers; a
 // `failed` notice reads the instance's subscriptions again and pings every follower of its facts
@@ -157,17 +217,15 @@ func (f *Follower) Notices(handle string, ns []pool.Notice) {
 	if f.closed {
 		return
 	}
-	woke := false
 	for _, n := range ns {
 		switch n.Op {
 		case "failed":
-			f.reread[handle] = true
+			f.rereadLocked(handle)
 			for at, ss := range f.table {
 				if at.source == handle {
 					f.changedLocked(at, ss)
 				}
 			}
-			woke = true
 		case "emit":
 			e, err := pool.DecodeEmit(n.V)
 			if err != nil {
@@ -181,11 +239,7 @@ func (f *Follower) Notices(handle string, ns []pool.Notice) {
 			if ss := f.table[at]; len(ss) > 0 {
 				f.changedLocked(at, ss)
 			}
-			woke = true
 		}
-	}
-	if woke && f.started {
-		wakeUp(f.wakeCh)
 	}
 }
 
@@ -197,16 +251,11 @@ func (f *Follower) Changed(source string, names []string) {
 	if f.closed {
 		return
 	}
-	woke := false
 	for _, n := range names {
 		at := fact{source: source, name: n}
 		if ss := f.table[at]; len(ss) > 0 {
 			f.changedLocked(at, ss)
-			woke = true
 		}
-	}
-	if woke && f.started {
-		wakeUp(f.wakeCh)
 	}
 }
 
@@ -218,10 +267,7 @@ func (f *Follower) InstanceStarted(handle string) {
 	if f.closed {
 		return
 	}
-	f.reread[handle] = true
-	if f.started {
-		wakeUp(f.wakeCh)
-	}
+	f.rereadLocked(handle)
 }
 
 // Following: the (handle, route) pairs following source's fact now, sorted (tests, diagnostics).
@@ -239,8 +285,7 @@ func (f *Follower) Following(source, name string) []string {
 // changedLocked: a change of at: a ping of each follower (a waiting one is only marked again).
 func (f *Follower) changedLocked(at fact, ss map[sub]bool) {
 	for s := range ss {
-		j := job{handle: s.handle, route: s.route, at: at}
-		f.pending[j] = false // a change: the fact exists
+		f.markLocked(job{handle: s.handle, route: s.route, at: at}, false) // a change: the fact exists
 	}
 }
 
@@ -271,10 +316,7 @@ func (f *Follower) stateLocked(handle, name string, s Subscription, route string
 	}
 	f.routes[handle][name], f.subs[handle][name] = route, at
 	if first {
-		j := job{handle: handle, route: route, at: at}
-		if _, waiting := f.pending[j]; !waiting {
-			f.pending[j] = true
-		}
+		f.markLocked(job{handle: handle, route: route, at: at}, true)
 	}
 }
 
@@ -290,10 +332,7 @@ func (f *Follower) replaceLocked(handle string, read map[string]string) {
 		s, _ := Parse(name)
 		f.stateLocked(handle, name, s, route, false)
 		if route != "" {
-			j := job{handle: handle, route: route, at: fact{s.Source, s.Fact}}
-			if _, waiting := f.pending[j]; !waiting {
-				f.pending[j] = true
-			}
+			f.markLocked(job{handle: handle, route: route, at: fact{s.Source, s.Fact}}, true)
 		}
 	}
 }
@@ -308,33 +347,26 @@ func routeOf(rec dagcbor.Raw) (string, error) {
 	return r, nil
 }
 
-func wakeUp(ch chan struct{}) {
-	select {
-	case ch <- struct{}{}:
-	default:
-	}
-}
-
 func (f *Follower) stopped(handle string) bool { return f.c.Stopped != nil && f.c.Stopped(handle) }
 
-func (f *Follower) loop() {
+// readAll (the start): every running instance's queue told to read its subscriptions; the instances
+// asked again after a back-off while they cannot be listed.
+func (f *Follower) readAll() {
 	defer f.wg.Done()
-	failures := 0
-	for {
-		select {
-		case <-f.ctx.Done():
-			return
-		case <-f.wakeCh:
-		}
-		if f.pass() {
-			failures = 0
-			continue
-		}
-		if err := Pause(f.ctx, failures); err != nil {
+	for failures := 0; ; failures++ {
+		ins, err := f.c.Instances()
+		if err == nil {
+			f.mu.Lock()
+			for _, in := range ins {
+				f.rereadLocked(in.Handle)
+			}
+			f.mu.Unlock()
 			return
 		}
-		failures++
-		wakeUp(f.wakeCh)
+		f.log.Warn("follow: listing the instances; again later", "error", err)
+		if Pause(f.ctx, failures) != nil {
+			return
+		}
 	}
 }
 
@@ -355,34 +387,64 @@ func Pause(ctx context.Context, n int) error {
 	}
 }
 
-// pass: the reads asked for, then every ping waiting. → false when something must be tried again (it
-// is kept).
-func (f *Follower) pass() bool {
-	f.mu.Lock()
-	all, reread := f.all, f.reread
-	f.all, f.reread = false, map[string]bool{}
-	f.mu.Unlock()
-	ok := true
-	if all || len(reread) > 0 {
-		if err := f.readWhole(all, reread); err != nil {
-			if f.ctx.Err() == nil {
-				f.log.Warn("follow: reading the instances' subscriptions; again later", "error", err)
+// work: handle's queue q, pass after pass, until it is idle (the goroutine ends; the next mark starts
+// another), the instance is stopped (the queue ends, its pings dropped: its start reads it again), or the
+// follower closes. A pass: the read asked for, then every ping waiting, in order, one at a time; a ping
+// the host could not run is kept (after the pass's others) and the queue backs off.
+func (f *Follower) work(handle string, q *queue) {
+	defer f.wg.Done()
+	failures := 0
+	for {
+		if f.ctx.Err() != nil {
+			return
+		}
+		stopped := f.stopped(handle)
+		f.mu.Lock()
+		if stopped || q.idle() {
+			q.running = false
+			if stopped && f.queues[handle] == q {
+				delete(f.queues, handle)
 			}
+			f.mu.Unlock()
+			return
+		}
+		reread, order, first := q.reread, q.order, q.first
+		q.reread, q.order, q.first = false, nil, map[job]bool{}
+		f.mu.Unlock()
+		if f.pass(handle, reread, order, first) {
+			failures = 0
+			continue
+		}
+		if Pause(f.ctx, failures) != nil {
+			return
+		}
+		failures++
+	}
+}
+
+// pass: handle's subscriptions read (reread), then the pings in order. → false when something must be
+// tried again (it is kept in the queue).
+func (f *Follower) pass(handle string, reread bool, order []job, first map[job]bool) bool {
+	ok := true
+	if reread {
+		if err := f.readOne(handle); err != nil {
+			if f.ctx.Err() == nil {
+				f.log.Warn("follow: reading an instance's subscriptions; again later", "instance", handle, "error", err)
+			}
+			f.mu.Lock()
+			f.queueLocked(handle).reread = true
+			f.mu.Unlock()
 			ok = false
 		}
 	}
-	f.mu.Lock()
-	jobs := f.pending
-	f.pending = map[job]bool{}
-	f.mu.Unlock()
-	for j, first := range jobs {
+	for _, j := range order {
 		if f.ctx.Err() != nil {
 			return true
 		}
-		if f.stopped(j.handle) {
-			continue // its start reads it again
+		if f.stopped(handle) {
+			return true // the queue ends at the top of work; its start reads it again
 		}
-		code, err := f.ping(j, first)
+		code, err := f.ping(j, first[j])
 		if f.onPing != nil {
 			f.onPing(j.handle, j.route, j.at, code, err)
 		}
@@ -391,8 +453,10 @@ func (f *Follower) pass() bool {
 				f.log.Warn("follow: a ping not run; again later", "instance", j.handle, "route", j.route, "source", j.at.source, "fact", j.at.name, "error", err)
 			}
 			f.mu.Lock()
-			if _, waiting := f.pending[j]; !waiting {
-				f.pending[j] = first
+			q := f.queueLocked(handle)
+			if _, waiting := q.first[j]; !waiting {
+				q.first[j] = first[j]
+				q.order = append(q.order, j)
 			}
 			f.mu.Unlock()
 			ok = false
@@ -401,31 +465,22 @@ func (f *Follower) pass() bool {
 	return ok
 }
 
-// readWhole: every instance (all) or those named, every app of each, its subscription facts read
-// on a view of it; the table's entries of each instance read replaced by what was read.
-func (f *Follower) readWhole(all bool, handles map[string]bool) error {
+// readOne: handle's subscription facts, every app of it, read on a view of it; the table's entries of
+// handle replaced by what was read. Not run by the host (stopped, removed): nothing.
+func (f *Follower) readOne(handle string) error {
 	ins, err := f.c.Instances()
 	if err != nil {
-		f.mu.Lock()
-		f.all = f.all || all
-		for h := range handles {
-			f.reread[h] = true
-		}
-		f.mu.Unlock()
 		return err
 	}
-	var first error
 	for _, in := range ins {
-		if (!all && !handles[in.Handle]) || f.stopped(in.Handle) {
+		if in.Handle != handle {
 			continue
 		}
 		read := map[string]string{}
-		var ierr error
 		for _, app := range in.Apps {
 			rows, err := f.events(in.Handle, map[string]any{"prefix": app + "/" + Word + "/", "latest": true})
 			if err != nil {
-				ierr = err
-				break
+				return err
 			}
 			for _, r := range rows {
 				m, _ := r.(map[string]any)
@@ -439,17 +494,11 @@ func (f *Follower) readWhole(all bool, handles map[string]bool) error {
 			}
 		}
 		f.mu.Lock()
-		if ierr != nil {
-			f.reread[in.Handle] = true
-			if first == nil {
-				first = fmt.Errorf("%s: %w", in.Handle, ierr)
-			}
-		} else {
-			f.replaceLocked(in.Handle, read)
-		}
+		f.replaceLocked(in.Handle, read)
 		f.mu.Unlock()
+		return nil
 	}
-	return first
+	return nil
 }
 
 // events: handle's `events` answer for q, on a view of it (no state: nothing).
