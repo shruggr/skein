@@ -18,9 +18,18 @@ import (
 // Reads see the part's own writes. Every fact it writes is conditioned on what the snapshot held: the
 // version read is still the latest (its key still holds that record, the next version is absent), so
 // the store refuses the part if any fact it changes was changed since.
+//
+// A txn of the service's own write (guard: Service.write) also relies on EVERY read it decides from
+// (design-agreed-2026-12-05 section 2b): each fact it reads is pinned as rely pins it, and each range it
+// scans (latestUnder, spenders) is held as a read of the chain area (reads, given to ChainCommit). An
+// instance's commit races it on the same keys; whichever lands first, the other is refused and made
+// again from a fresh read.
 type txn struct {
 	v    store.View
 	part store.ChainPart
+
+	guard bool          // the service's own write: every read is a condition
+	reads []store.Range // the ranges of the chain area it scanned (guard)
 
 	facts   map[string]*factState // the facts read or written, by name
 	blocks  map[string][]byte     // blocks put (by CID bytes)
@@ -50,6 +59,12 @@ func (t *txn) rely(name string) (*Record, error) {
 	if err != nil {
 		return nil, err
 	}
+	t.pin(name, f)
+	return f.latest, nil
+}
+
+// pin: the part relies on the fact's base version (read, not yet written) still being the latest.
+func (t *txn) pin(name string, f *factState) {
 	if !f.pinned && f.wrote == 0 {
 		f.pinned = true
 		if f.base > 0 {
@@ -57,7 +72,13 @@ func (t *txn) rely(name string) (*Record, error) {
 		}
 		t.part.Conds = append(t.part.Conds, store.Cond{Key: FactKey(name, f.base+1), Absent: true})
 	}
-	return f.latest, nil
+}
+
+// scanned: a range of the chain area read (as answered: rows), held when the txn guards its reads.
+func (t *txn) scanned(lo, hi []byte, rows []store.KV) {
+	if t.guard {
+		t.reads = append(t.reads, store.Range{Source: store.ChainSource, Lo: lo, Hi: hi, Digest: store.Digest(rows)})
+	}
 }
 
 // Handoff: a transaction for the broadcaster, at the version of its status fact that asked for it.
@@ -140,6 +161,9 @@ func (t *txn) state(name string) (*factState, error) {
 		f.base, f.baseCID, f.latest = ver, rows[0].Value, r
 	}
 	t.facts[name] = f
+	if t.guard {
+		t.pin(name, f)
+	}
 	return f, nil
 }
 
@@ -159,6 +183,7 @@ func (t *txn) latestUnder(prefix string) ([]*Record, error) {
 	if err != nil {
 		return nil, err
 	}
+	t.scanned(p, succ(p), rows)
 	names := map[string]bool{}
 	for _, r := range rows {
 		n, _, err := parseFactKey(r.Key)
@@ -256,6 +281,7 @@ func (t *txn) spenders(p []byte) ([]chainhash.Hash, error) {
 	if err != nil {
 		return nil, err
 	}
+	t.scanned(full, succ(full), rows)
 	seen := map[chainhash.Hash]bool{}
 	var out []chainhash.Hash
 	add := func(k []byte) {

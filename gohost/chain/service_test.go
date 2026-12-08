@@ -710,6 +710,47 @@ func TestReorg(t *testing.T) {
 	})
 }
 
+
+// hooked: an engine whose next chain write alone (the service's own: Engine.ChainCommit) first runs
+// before: what lands between that write's read and its commit.
+type hooked struct {
+	store.Engine
+	before func()
+}
+
+func (h *hooked) ChainCommit(p store.ChainPart, reads ...store.Range) error {
+	if f := h.before; f != nil {
+		h.before = nil
+		f()
+	}
+	return h.Engine.ChainCommit(p, reads...)
+}
+
+// A reorg reverts what was mined under a header it replaces even when that transaction's commit lands
+// between the reorg's read and its write: the reorg is refused (it read the proofs under the old root
+// and the transaction's status) and made again from a fresh read, which sees the commit.
+func TestReorgRevertsCommitLandedDuringIt(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		h := &hooked{Engine: e.st}
+		e.st = h
+		e.s = e.service()
+		f := e.funded(2)
+		base := e.c.Height()
+		g := e.c.Spend(f, 1, 900, nil)
+		e.headers(base+1, e.c.Mine(g))
+		h.before = func() { e.mustCommit("a", beefOf(t, g)) } // g proven by its BEEF at base+1: mined
+		e.c.Fork(base)
+		if r := e.headers(base+1, e.c.Empty(), e.c.Empty(), e.c.Empty()); r.Replaced != 1 || r.Tip != base+3 {
+			t.Fatalf("reorg %+v", r)
+		}
+		if h.before != nil {
+			t.Fatal("the commit did not land during the reorg")
+		}
+		if rs := e.wantStatus(g, "seen"); rs.text("reason") != "reorged" {
+			t.Fatalf("g %v", rs.Fields)
+		}
+	})
+}
 // Only a successful save is fired and broadcast; on start the pending and seen are handed over again.
 func TestBroadcastAfterSaveAndRefill(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *env) {
