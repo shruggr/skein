@@ -216,6 +216,8 @@ func TestHostCreate(t *testing.T) {
 		wantErr(t, v.hostReq(root, "/host/create", `{"handle":"ts","image":"ts"}`), 409, "ERR_HANDLE_TAKEN")
 		wantErr(t, v.hostReq(root, "/host/create", `{"handle":"ts2"}`), 400, "ERR_INVALID_REQUEST")
 		wantErr(t, v.hostReq(root, "/host/create", `{"handle":"host","image":"ts"}`), 409, "ERR_HOST_INSTANCE")
+		// `chain` is the chain's own records as a source (store.ChainSource): no instance takes it.
+		wantErr(t, v.hostReq(root, "/host/create", `{"handle":"chain","image":"ts"}`), 409, "ERR_HANDLE_RESERVED")
 
 		// a wider create role: root routes the row to host.creator and grants it
 		wide := dagcbor.MustEncode(map[string]any{"op": "add", "row": map[string]any{"kind": "request", "path": "/host/create", "role": "host.creator", "checks": []any{"host.creatable"}, "handler": "host.create"}})
