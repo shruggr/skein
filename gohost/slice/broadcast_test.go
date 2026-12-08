@@ -527,7 +527,7 @@ func TestBroadcastQueueFromChain(t *testing.T) {
 		e.startBroadcast(second)
 		var want []string
 		for _, tx := range txs[1:] {
-			if s, _ := e.status(tx); s != "pending" && s != "seen" {
+			if s, _ := e.status(tx); s != "pending" {
 				t.Fatalf("%s: the chain says %q", hexID(tx), s)
 			}
 			want = append(want, hexID(tx))
@@ -548,7 +548,7 @@ func TestBroadcastQueueFromChain(t *testing.T) {
 	})
 }
 
-// N1: a reorg turns a proven transaction back (the chain's `seen`, reason reorged); the chain hands it
+// N1: a reorg turns a proven transaction back (the chain's `pending`, reason reorged: `seen` goes); the chain hands it
 // on again and the host posts it; the broadcaster's re-anchored MINED proves it again from the new
 // block.
 func TestBroadcastReorg(t *testing.T) {
@@ -573,7 +573,7 @@ func TestBroadcastReorg(t *testing.T) {
 		h2b := e.c.Empty()
 		h3b := e.c.Mine(tk)
 		e.headersFrom(2, h2b, h3b)
-		e.waitStatus(tk, "seen", 0)
+		e.waitStatus(tk, "pending", 0)
 		if r := e.chainFact(tk); r["reason"] != "reorged" {
 			t.Fatalf("the reorged fact: %v", r)
 		}

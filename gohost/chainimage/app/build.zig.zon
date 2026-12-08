@@ -1,0 +1,18 @@
+.{
+    .name = .skein_feedback_app,
+    .version = "0.1.0",
+    .fingerprint = 0x36137e9b4b9797b7,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        // skein next: the local skein-sdk worktree (branch `next`), a path dependency as the
+        // kernel's (kernel-zig/build.zig.zon); a URL+hash pin when it is released.
+        .skein_sdk = .{ .path = "../../../../wt-skein-sdk-chainmod" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "etc",
+        "bin",
+    },
+}

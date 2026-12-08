@@ -1,46 +1,32 @@
-// Package chain is the chain as a HOST SERVICE (design-agreed-2026-12-05 section 1): headers, merkle
-// proofs and transactions prove themselves; the service checks each, writes the chain's state as
-// facts in the store's chain area, and fires.
+// Package chain is the host's half of the chain (plan-chain-module.md, design-agreed-2026-12-05 as
+// revised 2026-12-08): the chain's checking and stating is the chain module in the kernel (the SDK's
+// chain/src/module.zig); the host keeps the headers in memory, answers the module's reads, turns what
+// the module decided into the store's conditions and commits it, redoes a refused write, fires the
+// names written and hands transactions to the broadcaster.
 //
-// A header write states only header facts and the tip; what it means for transactions (back from mined,
-// or mined) is its follow-on, the service's next write. Between the two an instance may read a status
-// the follow-on is about to change; that change is a new version of the fact, which wakes it again, and
-// its handler brings its data in line (design section 4: a status is never final).
-//
-// THE FACTS (plan-chain-slice-answers.md "The chain's facts in the store"; names kept from skein-sdk
-// chain/src/facts.zig). Each is written in the kernel's events layout in the chain area:
+// THE CHAIN AREA (the store's `c‖x` keys and `c‖m` members). The module makes every fact and record;
+// the host commits them in the kernel's events layout:
 //
 //	v ‖ name ‖ 0x00 ‖ version → the record's CID (DAG-CBOR, tag 42: the kernel's map value)
 //
 // version: an 8-byte big-endian counter per fact, from 1; every version kept; the latest is the
-// greatest. The record is a DAG-CBOR block {kind: "event", event: <name>, app: "chain", …fields}:
+// greatest. The facts are the module's (chain/src/facts.zig, plan 5.3.1): chain/header/<h>,
+// chain/tip, chain/tx/<txid>, chain/output/<txid>.<vout>, chain/spend/<txid>.<vout>/<spender>,
+// chain/proof/<root>/<txid>, chain/proven/<txid>/<root>. The host reads a few by name: the headers
+// and the tip (memory's load), a transaction's status (Status, Refill).
 //
-//	chain/header/<height, 10 digits>  {height, hash, header: <bitcoin-block CID>, root}; or {height}:
-//	                                   our best chain has no header there (above the tip of a
-//	                                   heavier, shorter branch taken)
-//	chain/tip                         {height, hash}
-//	chain/tx/<txid>                   {status: pending | seen | mined | rejected, height? (mined),
-//	                                   reason? (seen: reorged; rejected), by? (rejected)}
-//	chain/output/<txid>.<vout>        {state: spent | rolledBack, spentBy}
-//	chain/proof/<root>/<txid>         {offset, depth, path: <raw CID of the BUMP>}
-//	chain/proven/<txid>/<root>        {height}: the path's own claim of its block's height (read by
-//	                                   the service itself: where a transaction is proven)
+// One more key space, the follow-on's owed notes (plan Q-C1): a header write puts
 //
-// Hashes are hex in display order. Blocks the chain area holds: each transaction (bitcoin-tx CID,
-// its txid), each header (bitcoin-block CID, its hash), each BUMP (raw CID) and each record.
+//	o ‖ "follow" ‖ 0x00 ‖ <the tip fact's new version, 8 bytes> → dag-cbor {replaced, taken: [{height, root}]}
 //
-// One more key space of the service's own, never read by the kernel: the spends index
-//
-//	s ‖ txid (32, internal order) ‖ vout (4, big-endian) ‖ spender txid (32) → empty
-//
-// (every held transaction spending an output).
+// and the follow-on's write deletes it, conditioned on it still holding that value. A start runs the
+// follow-on of every note left (a stop between the two writes).
 package chain
 
 import (
-	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -48,47 +34,31 @@ import (
 	mh "github.com/multiformats/go-multihash"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/store"
 )
 
 // App: the name the chain's facts are under.
 const App = "chain"
 
-// Fact names.
-func TxName(txid chainhash.Hash) string { return App + "/tx/" + txid.String() }
-func OutputName(txid chainhash.Hash, vout uint32) string {
-	return App + "/output/" + txid.String() + "." + strconv.FormatUint(uint64(vout), 10)
-}
-func HeaderName(height uint32) string { return fmt.Sprintf("%s/header/%010d", App, height) }
+// TxPrefix: every transaction's status fact.
+const TxPrefix = App + "/tx/"
 
 // TipName: the tip fact.
 const TipName = App + "/tip"
 
-func ProofPrefix(root chainhash.Hash) string { return App + "/proof/" + root.String() + "/" }
-func ProofName(root, txid chainhash.Hash) string {
-	return ProofPrefix(root) + txid.String()
-}
-func ProvenPrefix(txid chainhash.Hash) string { return App + "/proven/" + txid.String() + "/" }
-func ProvenName(txid, root chainhash.Hash) string {
-	return ProvenPrefix(txid) + root.String()
-}
+// HeaderPrefix: every header fact.
+const HeaderPrefix = App + "/header/"
 
-// TxPrefix: every transaction's status fact.
-const TxPrefix = App + "/tx/"
+// TxName: a transaction's status fact.
+func TxName(txid chainhash.Hash) string { return TxPrefix + txid.String() }
 
-// tailHash: the hash a name ends with (…/<64 hex>).
-func tailHash(name string) (chainhash.Hash, error) {
-	i := strings.LastIndexByte(name, '/')
-	h, err := chainhash.NewHashFromHex(name[i+1:])
-	if err != nil {
-		return chainhash.Hash{}, fmt.Errorf("chain: the name %q ends with no hash: %w", name, err)
-	}
-	return *h, nil
-}
+// HeaderName: the header fact at a height.
+func HeaderName(height uint32) string { return fmt.Sprintf("%s%010d", HeaderPrefix, height) }
 
 // The key layout.
 const (
 	tagEvents = 'v'
-	tagSpends = 's'
+	tagOwed   = 'o'
 )
 
 // FactKey: the chain area key of a fact's version.
@@ -117,18 +87,28 @@ func parseFactKey(k []byte) (string, uint64, error) {
 	return string(k[1 : len(k)-9]), binary.BigEndian.Uint64(k[len(k)-8:]), nil
 }
 
-// outpoint: an output's 36 bytes (txid in internal order, vout big-endian).
-func outpoint(txid chainhash.Hash, vout uint32) []byte {
-	return binary.BigEndian.AppendUint32(append([]byte(nil), txid[:]...), vout)
+// owedPrefix: every follow-on note.
+var owedPrefix = []byte{tagOwed, 'f', 'o', 'l', 'l', 'o', 'w', 0}
+
+// owedKey: the follow-on note a header write that moved the tip fact to version v leaves.
+func owedKey(v uint64) []byte {
+	return binary.BigEndian.AppendUint64(append([]byte(nil), owedPrefix...), v)
 }
 
-func spendKey(txid chainhash.Hash, vout uint32, spender chainhash.Hash) []byte {
-	k := append([]byte{tagSpends}, outpoint(txid, vout)...)
-	return append(k, spender[:]...)
+// succ: the least key after every key with prefix p.
+func succ(p []byte) []byte {
+	out := append([]byte(nil), p...)
+	for i := len(out) - 1; i >= 0; i-- {
+		if out[i] < 0xff {
+			out[i]++
+			return out[:i+1]
+		}
+	}
+	return nil
 }
 
 // The CIDs (skein-sdk chain/src/store.zig hashCid: CIDv1, bitcoin-block 0xb0 or bitcoin-tx 0xb1,
-// the multihash dbl-sha2-256 of the hash).
+// the multihash dbl-sha2-256 of the hash; a merkle node is bitcoin-tx under its hash).
 const (
 	codecBitcoinBlock = 0xb0
 	codecBitcoinTx    = 0xb1
@@ -148,18 +128,8 @@ func TxCID(txid chainhash.Hash) cid.Cid { return hashCID(codecBitcoinTx, txid) }
 // HeaderCID: the bitcoin-block CID of a header.
 func HeaderCID(hash chainhash.Hash) cid.Cid { return hashCID(codecBitcoinBlock, hash) }
 
-var (
-	dagPrefix = cid.Prefix{Version: 1, Codec: cid.DagCBOR, MhType: mh.SHA2_256, MhLength: -1}
-	rawPrefix = cid.Prefix{Version: 1, Codec: cid.Raw, MhType: mh.SHA2_256, MhLength: -1}
-)
-
-func sumCID(p cid.Prefix, data []byte) cid.Cid {
-	c, err := p.Sum(data)
-	if err != nil {
-		panic(err)
-	}
-	return c
-}
+// NodeCID: the CID of a merkle node (and of a block's root node) under its hash.
+func NodeCID(hash chainhash.Hash) cid.Cid { return hashCID(codecBitcoinTx, hash) }
 
 // Record: one version of a fact as read: its version, its record's CID and its fields (the kernel's
 // own kind, event and app included).
@@ -170,12 +140,14 @@ type Record struct {
 	Fields  map[string]any
 }
 
-func (r Record) text(k string) string {
+// Text: a text field ("" when absent or not text).
+func (r Record) Text(k string) string {
 	s, _ := r.Fields[k].(string)
 	return s
 }
 
-func (r Record) uint(k string) (uint64, bool) {
+// Uint: an unsigned field.
+func (r Record) Uint(k string) (uint64, bool) {
 	switch n := r.Fields[k].(type) {
 	case int64:
 		if n >= 0 {
@@ -187,39 +159,93 @@ func (r Record) uint(k string) (uint64, bool) {
 	return 0, false
 }
 
-func (r Record) hash(k string) (chainhash.Hash, bool) {
-	h, err := chainhash.NewHashFromHex(r.text(k))
+// Link: a link field.
+func (r Record) Link(k string) (cid.Cid, bool) {
+	c, ok := r.Fields[k].(cid.Cid)
+	return c, ok
+}
+
+// ErrBadArea: the chain area holds what the module never writes (a fact value not a link, a
+// record not held or not a map).
+var ErrBadArea = errors.New("chain: the chain area")
+
+// readRecord: version ver of name, its value val (the record's CID as dag-cbor), read through v.
+func readRecord(v store.View, name string, ver uint64, val []byte) (*Record, []byte, error) {
+	x, err := dagcbor.Decode(val)
 	if err != nil {
-		return chainhash.Hash{}, false
+		return nil, nil, fmt.Errorf("%w: %s version %d: %v", ErrBadArea, name, ver, err)
 	}
-	return *h, true
-}
-
-// record: a fact's record block and CID.
-func record(name string, fields map[string]any) (cid.Cid, []byte) {
-	m := map[string]any{"kind": "event", "event": name, "app": App}
-	for k, v := range fields {
-		m[k] = v
+	c, ok := x.(cid.Cid)
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: %s version %d is not a link", ErrBadArea, name, ver)
 	}
-	b := dagcbor.MustEncode(m)
-	return sumCID(dagPrefix, b), b
+	b, ok, err := v.Get(c.Bytes())
+	if err != nil {
+		return nil, nil, err
+	}
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: the record of %s version %d is not held", ErrBadArea, name, ver)
+	}
+	m, err := dagcbor.Map(b)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: the record of %s version %d: %v", ErrBadArea, name, ver, err)
+	}
+	return &Record{Name: name, Version: ver, CID: c, Fields: m}, b, nil
 }
 
-// same: two records say the same (every field but the kernel's own: kind, event, app).
-func same(a map[string]any, fields map[string]any) bool {
-	_, b := record("", fields)
-	_, x := record("", strip(a))
-	return bytes.Equal(b, x)
+// latestOf: a fact's latest version through v (nil: none), with its record's bytes.
+func latestOf(v store.View, name string) (*Record, []byte, error) {
+	p := factPrefix(name, true)
+	rows, err := v.Keys(p, succ(p), 1, true)
+	if err != nil || len(rows) == 0 {
+		return nil, nil, err
+	}
+	n, ver, err := parseFactKey(rows[0].Key)
+	if err != nil {
+		return nil, nil, err
+	}
+	return readRecord(v, n, ver, rows[0].Value)
 }
 
-func strip(m map[string]any) map[string]any {
-	out := map[string]any{}
-	for k, v := range m {
-		switch k {
-		case "kind", "event", "app":
-		default:
-			out[k] = v
+// fact: one fact's latest version as read for the module (its record's bytes kept).
+type fact struct {
+	r   *Record
+	rec []byte
+}
+
+// underOf: every fact's latest version under a name prefix through v, in name order.
+func underOf(v store.View, prefix string) ([]fact, error) {
+	p := factPrefix(prefix, false)
+	rows, err := v.Keys(p, succ(p), 0, false)
+	if err != nil {
+		return nil, err
+	}
+	var out []fact
+	for i, row := range rows {
+		name, ver, err := parseFactKey(row.Key)
+		if err != nil {
+			return nil, err
 		}
+		if i+1 < len(rows) {
+			if next, _, err := parseFactKey(rows[i+1].Key); err == nil && next == name {
+				continue // the latest is the last of its name
+			}
+		}
+		r, b, err := readRecord(v, name, ver, row.Value)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, fact{r, b})
 	}
-	return out
+	return out, nil
+}
+
+// tailHash: the hash a name ends with (…/<64 hex>).
+func tailHash(name string) (chainhash.Hash, error) {
+	i := strings.LastIndexByte(name, '/')
+	h, err := chainhash.NewHashFromHex(name[i+1:])
+	if err != nil {
+		return chainhash.Hash{}, fmt.Errorf("chain: the name %q ends with no hash: %w", name, err)
+	}
+	return *h, nil
 }

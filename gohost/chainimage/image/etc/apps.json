@@ -1,0 +1,6 @@
+{
+  "install": ["../app"],
+  "routes": [
+    { "kind": "request", "path": "/reject", "role": "feedback.status", "checks": ["chain.reject"], "handler": "feedback.reject" }
+  ]
+}

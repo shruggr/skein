@@ -46,11 +46,11 @@ func (k *Kernel) request(op string, v []byte) ([]byte, error) {
 		}
 		return dagcbor.Encode(ans)
 	case "chain":
-		// The chain slice: {op: "validate", beef} in, {pass} | {reject} out, as they are.
+		// The chain module's reads (Peers.Chain), over the export's one chain view.
 		if k.peers.Chain == nil {
 			return nil, errors.New("this host answers no chain")
 		}
-		return k.peers.Chain(v)
+		return k.peers.Chain(k.chainView, v)
 	}
 	return nil, fmt.Errorf("this host answers no %s", op)
 }

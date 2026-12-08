@@ -179,18 +179,19 @@ func TestHeaderFollowerWatcher(t *testing.T) {
 
 		// 4. A reorg: a heavier branch from below the token's block (three empty blocks against our
 		// two), announced as a reorg; the chain takes it; the transaction is no longer mined there
-		// (`seen`, reason `reorged`) and the instance's subscription is pinged: its record says seen.
+		// (`pending`, reason `reorged`: plan-chain-module 5.3.1, `seen` goes) and the instance's
+		// subscription is pinged: its record says pending.
 		e.c.Fork(tokHeight - 1)
 		for i := 0; i < 3; i++ {
 			e.put(tracks, e.c.Empty())
 		}
 		tracks.NotifyReorg(tokHeight-1, 2)
 		e.level(tracks, 30*time.Second)
-		e.waitStatus(tok, "seen", 0)
+		e.waitStatus(tok, "pending", 0)
 		if r := e.chainFact(tok); r["reason"] != "reorged" {
 			t.Fatalf("the reorg: %v", r)
 		}
-		e.waitRecorded(tok, "seen")
+		e.waitRecorded(tok, "pending")
 
 		// 5. A stop and a start: the holder's tip stands; a fill asks only for what is new.
 		f.Close()

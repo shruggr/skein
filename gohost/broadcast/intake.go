@@ -3,8 +3,10 @@ package broadcast
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -47,8 +49,8 @@ func isRejection(w string) bool { return w == "REJECTED" || w == "INVALID" || w 
 func isMined(w string) bool { return w == "MINED" || w == "IMMUTABLE" }
 
 // Take: the one intake of a status. A merkle path is offered to the chain as a proof, once (the chain
-// records it under the root it proves, its header there or not); a rejection word is the chain's
-// Reject (the broadcaster's word: the one thing the chain takes on someone's word, in-process). Every
+// records it under the root it proves, its header there or not); a rejection word is a signed
+// request to the chain instance with the broadcaster's own key (reject). Every
 // other status changes nothing (it marks the transaction taken by the broadcaster). Any status releases
 // the waits on the transaction (taken.go): a rejection word as refused, any other as taken. The error:
 // the chain could not be asked (the status is not lost: the next reconcile asks again).
@@ -92,20 +94,33 @@ func (s *Service) offer(ctx context.Context, txid chainhash.Hash, path []byte, h
 	return nil
 }
 
-// reject: the broadcaster's rejection word to the chain (chain.Service.Reject: never a proven
-// transaction or one with a proven descendant; its spenders follow). A transaction the chain does not
-// hold → logged.
+// reject: the broadcaster's rejection word to the chain: a signed request to the chain instance
+// (host.Host.Reject, signed with the broadcaster's own key), whose check and COMMIT are the chain
+// module's (never a proven transaction or one with a proven descendant; its spenders follow). A
+// transaction the chain does not hold (404) or a proven one (409) → logged.
 func (s *Service) reject(ctx context.Context, txid chainhash.Hash, word string) error {
-	did, err := s.h.Chain().Reject(ctx, txid, word)
+	status, body, err := s.h.Reject(ctx, txid, word)
+	var code string
+	if err == nil && status != http.StatusOK {
+		var e struct{ Code, Description string }
+		json.Unmarshal(body, &e)
+		code = e.Code
+		switch {
+		case status == http.StatusNotFound && code == "ERR_UNKNOWN", status == http.StatusConflict && code == "ERR_PROVEN":
+		default:
+			err = fmt.Errorf("the chain instance answered %d: %s", status, body)
+		}
+	}
+	did := err == nil && status == http.StatusOK
 	if s.onReject != nil {
 		s.onReject(txid.String(), did, err)
 	}
 	switch {
-	case errors.Is(err, chain.ErrUnknown):
-		s.log.Warn("broadcast: the broadcaster rejected a transaction the chain does not hold", "txid", txid.String(), "txStatus", word)
-		return nil
 	case err != nil:
 		return fmt.Errorf("broadcast: rejecting %s: %w", txid, err)
+	case code == "ERR_UNKNOWN":
+		s.log.Warn("broadcast: the broadcaster rejected a transaction the chain does not hold", "txid", txid.String(), "txStatus", word)
+		return nil
 	}
 	s.log.Info("broadcast: rejected at the chain", "txid", txid.String(), "txStatus", word, "rejected", did)
 	return nil

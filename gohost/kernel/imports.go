@@ -37,7 +37,7 @@ func imports() []engine.HostDef {
 		def("skein_store", "key_del", i32s(3), i32s(1), keyDel),
 		def("skein_store", "key_clear", i32s(1), i32s(1), keyClear),
 		def("skein_store", "source", i32s(2), i32s(1), storeSource),
-		def("skein_store", "chain_tx", i32s(3), i32s(1), chainTx),
+		def("skein_store", "chain_part", i32s(3), i32s(1), chainPart),
 		def("skein_engine", "compile", i32s(4), i32s(1), engCompile),
 		def("skein_engine", "instantiate", i32s(1), i32s(1), engInstantiate),
 		def("skein_engine", "run", i32s(4), i32s(1), engRun),
@@ -301,29 +301,29 @@ func (k *Kernel) note(r store.Range) {
 	k.reads = append(k.reads, r)
 }
 
-// ChainTxNamer: a writer that takes skein_store.chain_tx — the host's join (pool), which makes the
-// chain's part of the batch at its Commit from the BEEF block named.
-type ChainTxNamer interface {
-	ChainTx(cid []byte) error
+// ChainPartTaker: a writer that takes skein_store.chain_part — the host's join (pool), which turns
+// the chain module's part into the store's conditions and commits it with the batch.
+type ChainPartTaker interface {
+	ChainPart(part []byte) error
 }
 
-// chain_tx: the transaction the open batch commits to the chain, named by its BEEF block's CID: 0,
-// or -1 (a store that joins no chain, a second name, no batch).
-func chainTx(k *Kernel, s []uint64) error {
+// chain_part: the chain module's part of the open batch (its recording at a COMMIT, dag-cbor): 0, or
+// -1 (a store that joins no chain, a second part, no batch).
+func chainPart(k *Kernel, s []uint64) error {
 	st, err := k.store(arg(s, 0))
 	if err != nil {
 		return err
 	}
-	c, err := k.memCopy(arg(s, 1), arg(s, 2))
+	b, err := k.memCopy(arg(s, 1), arg(s, 2))
 	if err != nil {
 		return err
 	}
-	n, ok := st.(ChainTxNamer)
+	n, ok := st.(ChainPartTaker)
 	if !ok {
 		set(s, -1)
 		return nil
 	}
-	answer(s, n.ChainTx(c))
+	answer(s, n.ChainPart(b))
 	return nil
 }
 

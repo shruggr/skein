@@ -1,0 +1,805 @@
+package chain_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/ipfs/go-cid"
+	mh "github.com/multiformats/go-multihash"
+
+	"github.com/shruggr/skein/gohost/chain"
+	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/kernel"
+	"github.com/shruggr/skein/gohost/kernelwasm"
+	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/store/mem"
+	"github.com/shruggr/skein/gohost/store/pebble"
+	"github.com/shruggr/skein/gohost/testsupport/chaintest"
+)
+
+// The chain service run as the host runs it: the chain module in pooled kernels (pool.Pool.Chain),
+// its reads answered by the service, an instance's commit the fixture app txstatus's submit — CHECK
+// (chain.beef) on a view, then COMMIT in a job, its chain part joined to the instance's entry (the
+// pool's join). Every test runs on each engine and on both stores.
+
+// The repository root (gohost/chain → ..).
+var root = filepath.Join("..", "..")
+
+// The secp256k1 generator, compressed: a valid identity key (as kernel.test.js).
+var identity, _ = hex.DecodeString("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+
+var (
+	enginesOnce sync.Once
+	engines     []*kernel.Engine
+	engineNames []string
+	enginesErr  error
+)
+
+func allEngines(t testing.TB) ([]*kernel.Engine, []string) {
+	enginesOnce.Do(func() {
+		for _, b := range enginetest.Backends() {
+			e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes())
+			if err != nil {
+				enginesErr = fmt.Errorf("%s: %w", b.Name, err)
+				return
+			}
+			engines = append(engines, e)
+			engineNames = append(engineNames, b.Name)
+		}
+	})
+	if enginesErr != nil {
+		t.Fatal(enginesErr)
+	}
+	return engines, engineNames
+}
+
+func eachEngine(t *testing.T, f func(t *testing.T, eng *kernel.Engine)) {
+	es, names := allEngines(t)
+	for i, eng := range es {
+		t.Run(names[i], func(t *testing.T) { f(t, eng) })
+	}
+}
+
+func memStore(t testing.TB) store.Engine {
+	s := mem.New()
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func pebbleStore(t testing.TB, dir string) *pebble.Engine {
+	p, err := pebble.Open(dir, pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// eachEnv: f on a fresh env for each engine and each store (in memory; Pebble in a temp dir).
+func eachEnv(t *testing.T, f func(t *testing.T, e *env)) {
+	eachEngine(t, func(t *testing.T, eng *kernel.Engine) {
+		t.Run("mem", func(t *testing.T) { f(t, newEnv(t, eng, memStore(t))) })
+		t.Run("pebble", func(t *testing.T) {
+			p := pebbleStore(t, filepath.Join(t.TempDir(), "db"))
+			t.Cleanup(func() { p.Close() })
+			f(t, newEnv(t, eng, p))
+		})
+	})
+}
+
+// ------------------------------------------------------------------ the store, hooked
+
+// hooked: the install's store with hooks: on an instance's save (a commit moving its `log`), on the
+// chain area's own writes (Engine.ChainCommit: the service's header writes, follow-ons, proofs), and
+// a count of the chain views' reads of header facts, the tip and header blocks.
+type hooked struct {
+	store.Engine
+	mu sync.Mutex
+	// onSave: called before a Commit of set that moves its `log` (an entry's write, with its chain
+	// part); a non-nil error is that Commit's answer, nothing written.
+	onSave func(set string) error
+	// The n-th ChainCommit from now first runs before; then, with err, returns it instead of writing
+	// (land: after writing); then, when it wrote and succeeded, runs after.
+	n             int
+	before, after func()
+	err           error
+	land          bool
+	chainCommits  int
+	// counting: the chain views count their reads of header facts, the tip and header blocks.
+	counting bool
+	reads    []string
+}
+
+var errHooked = errors.New("hooked: the write failed")
+
+func (h *hooked) at(n int, before func(), err error) {
+	h.mu.Lock()
+	h.n, h.before, h.after, h.err, h.land = n, before, nil, err, false
+	h.mu.Unlock()
+}
+
+func (h *hooked) setAfter(f func()) { h.mu.Lock(); h.after = f; h.mu.Unlock() }
+func (h *hooked) setLand()          { h.mu.Lock(); h.land = true; h.mu.Unlock() }
+
+func (h *hooked) setSave(f func(set string) error) { h.mu.Lock(); h.onSave = f; h.mu.Unlock() }
+
+// saveOnce: before the first save of set from now, f runs (once).
+func (h *hooked) saveOnce(set string, f func()) {
+	var once sync.Once
+	h.setSave(func(s string) error {
+		if s == set {
+			once.Do(f)
+		}
+		return nil
+	})
+}
+
+func (h *hooked) commits() int { h.mu.Lock(); defer h.mu.Unlock(); return h.chainCommits }
+
+func (h *hooked) ChainCommit(p store.ChainPart) error {
+	h.mu.Lock()
+	h.chainCommits++
+	fire := false
+	if h.n > 0 {
+		h.n--
+		fire = h.n == 0
+	}
+	before, after, err, land := h.before, h.after, h.err, h.land
+	h.mu.Unlock()
+	if !fire {
+		return h.Engine.ChainCommit(p)
+	}
+	if before != nil {
+		before()
+	}
+	if err != nil && !land {
+		return err
+	}
+	if e := h.Engine.ChainCommit(p); e != nil {
+		return e
+	}
+	if err != nil {
+		return err
+	}
+	if after != nil {
+		after()
+	}
+	return nil
+}
+
+func (h *hooked) Writer(set string) (store.Store, error) {
+	w, err := h.Engine.Writer(set)
+	if err != nil {
+		return nil, err
+	}
+	return &hookedStore{Store: w, h: h, set: set}, nil
+}
+
+func (h *hooked) ChainView() (store.View, error) {
+	v, err := h.Engine.ChainView()
+	if err != nil {
+		return nil, err
+	}
+	return &countingView{View: v, h: h}, nil
+}
+
+func (h *hooked) count(what string) {
+	h.mu.Lock()
+	if h.counting {
+		h.reads = append(h.reads, what)
+	}
+	h.mu.Unlock()
+}
+
+// countReads: from now, the chain views' reads of header facts, the tip and header blocks are noted.
+func (h *hooked) countReads() { h.mu.Lock(); h.counting, h.reads = true, nil; h.mu.Unlock() }
+
+func (h *hooked) counted() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.reads...)
+}
+
+type hookedStore struct {
+	store.Store
+	h      *hooked
+	set    string
+	moving bool
+}
+
+func (s *hookedStore) Begin() error { s.moving = false; return s.Store.Begin() }
+
+func (s *hookedStore) Rollback() error { s.moving = false; return s.Store.Rollback() }
+
+func (s *hookedStore) SetPointer(name string, c, expected []byte) error {
+	if name == "log" && !bytes.Equal(c, expected) {
+		s.moving = true
+	}
+	return s.Store.SetPointer(name, c, expected)
+}
+
+func (s *hookedStore) Commit() error {
+	if s.moving {
+		s.moving = false
+		s.h.mu.Lock()
+		save := s.h.onSave
+		s.h.mu.Unlock()
+		if save != nil {
+			if err := save(s.set); err != nil {
+				s.Store.Rollback()
+				return err
+			}
+		}
+	}
+	return s.Store.Commit()
+}
+
+// Hold and Chain: store.Conditional, passed on.
+func (s *hookedStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
+
+func (s *hookedStore) Chain(p store.ChainPart) error { return s.Store.(store.Conditional).Chain(p) }
+
+type countingView struct {
+	store.View
+	h *hooked
+}
+
+var headerKeys = [][]byte{
+	append([]byte{'v'}, chain.HeaderPrefix...),
+	append(append([]byte{'v'}, chain.TipName...), 0),
+}
+
+func (v *countingView) note(what string, k []byte) {
+	for _, p := range headerKeys {
+		if bytes.HasPrefix(k, p) {
+			v.h.count(what + " " + string(k))
+		}
+	}
+}
+
+func (v *countingView) Get(k []byte) ([]byte, bool, error) {
+	if c, err := cid.Cast(k); err == nil && c.Prefix().Codec == chain.CodecBitcoinBlock {
+		v.h.count("header block " + c.String())
+	}
+	return v.View.Get(k)
+}
+
+func (v *countingView) Key(k []byte) ([]byte, bool, error) {
+	v.note("key", k)
+	return v.View.Key(k)
+}
+
+func (v *countingView) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
+	v.note("keys", lo)
+	return v.View.Keys(lo, hi, limit, reverse)
+}
+
+// ------------------------------------------------------------------ the pool's chain, swappable
+
+// swap: the pool's Chain — the service now running (a restart makes a new one over the same store),
+// and what the module asked and decided: the `verified` txids it reported and each part's writes.
+type swap struct {
+	mu       sync.Mutex
+	s        *chain.Service
+	verified []chainhash.Hash
+	asked    []chainhash.Hash // `validated` asked
+	parts    [][]string       // each COMMIT's part: the names it writes
+}
+
+func (w *swap) set(s *chain.Service) { w.mu.Lock(); w.s = s; w.mu.Unlock() }
+
+func (w *swap) svc() *chain.Service { w.mu.Lock(); defer w.mu.Unlock(); return w.s }
+
+func (w *swap) Read(view func() (store.View, error), v []byte) ([]byte, error) {
+	if m, err := dagcbor.Map(v); err == nil {
+		w.mu.Lock()
+		switch m["op"] {
+		case "verified":
+			for _, x := range m["txids"].([]any) {
+				w.verified = append(w.verified, chainhash.Hash(x.([]byte)))
+			}
+		case "validated":
+			w.asked = append(w.asked, chainhash.Hash(m["txid"].([]byte)))
+		}
+		w.mu.Unlock()
+	}
+	return w.svc().Read(view, v)
+}
+
+func (w *swap) Part(b []byte) (store.ChainPart, func(), error) {
+	if m, err := dagcbor.Map(b); err == nil {
+		var names []string
+		ws, _ := m["writes"].([]any)
+		for _, x := range ws {
+			n, _ := x.(map[string]any)["name"].(string)
+			names = append(names, n)
+		}
+		w.mu.Lock()
+		w.parts = append(w.parts, names)
+		w.mu.Unlock()
+	}
+	return w.svc().Part(b)
+}
+
+// noted: what the module reported since the last reset, and reset.
+func (w *swap) noted() (verified, asked []chainhash.Hash, parts [][]string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	verified, asked, parts = w.verified, w.asked, w.parts
+	w.verified, w.asked, w.parts = nil, nil, nil
+	return
+}
+
+// ------------------------------------------------------------------ the env
+
+// env: the hooked store over a fresh store, a pool over it (the chain module in its kernels), the
+// chain service (regtest) started, a regtest chain made in the test, what was fired and handed to
+// the broadcaster.
+type env struct {
+	t   *testing.T
+	ctx context.Context
+	eng *kernel.Engine
+
+	base store.Engine
+	st   *hooked
+	p    *pool.Pool
+	sw   *swap
+	s    *chain.Service
+	c    *chaintest.Chain
+
+	mu     sync.Mutex
+	bc     []chainhash.Hash
+	fired  []string
+	booted map[string]bool
+}
+
+func newEnv(t *testing.T, eng *kernel.Engine, base store.Engine) *env {
+	e := &env{t: t, ctx: context.Background(), eng: eng, c: chaintest.New(t), booted: map[string]bool{}}
+	e.open(base)
+	return e
+}
+
+// open: the hooked store over base, a pool over it, the service started.
+func (e *env) open(base store.Engine) {
+	e.t.Helper()
+	e.openPool(base)
+	e.s = e.service()
+}
+
+// openPool: the hooked store over base and a pool over it; no service yet.
+func (e *env) openPool(base store.Engine) {
+	e.t.Helper()
+	e.base, e.st, e.sw = base, &hooked{Engine: base}, &swap{}
+	p, err := pool.New(pool.Config{Engine: e.eng, Store: e.st, Chain: e.sw, Size: 8})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { p.Close() })
+	e.p = p
+}
+
+// service: a new chain service over the store (as at a start), recording into e, started.
+func (e *env) service() *chain.Service {
+	e.t.Helper()
+	s, err := e.start(chain.Config{Store: e.st, Network: chain.Regtest,
+		Broadcast: func(h chainhash.Hash) { e.mu.Lock(); e.bc = append(e.bc, h); e.mu.Unlock() },
+		Fired:     func(n []string) { e.mu.Lock(); e.fired = append(e.fired, n...); e.mu.Unlock() }})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return s
+}
+
+// start: a service of c made the pool's chain and started.
+func (e *env) start(c chain.Config) (*chain.Service, error) {
+	s, err := chain.New(c)
+	if err != nil {
+		return nil, err
+	}
+	e.sw.set(s)
+	return s, s.Start(e.ctx, e.p.Chain)
+}
+
+func (e *env) broadcasts() []chainhash.Hash {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]chainhash.Hash(nil), e.bc...)
+}
+
+func (e *env) firedNames() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.fired...)
+}
+
+func (e *env) headers(from uint32, raws ...[]byte) chain.HeadersResult {
+	e.t.Helper()
+	r, err := e.s.TakeHeaders(e.ctx, from, raws)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return r
+}
+
+// funded: a funding transaction of n outputs, mined in the next block, the header taken.
+func (e *env) funded(n int) *transaction.Transaction {
+	e.t.Helper()
+	f := e.c.Fund(n)
+	e.headers(e.c.Height()+1, e.c.Mine(f))
+	return f
+}
+
+func (e *env) status(tx *transaction.Transaction) string {
+	e.t.Helper()
+	r, err := e.s.Status(e.ctx, *tx.TxID())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if r == nil {
+		return ""
+	}
+	return r.Text("status")
+}
+
+func (e *env) wantStatus(tx *transaction.Transaction, want string) *chain.Record {
+	e.t.Helper()
+	r, err := e.s.Status(e.ctx, *tx.TxID())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	got := ""
+	if r != nil {
+		got = r.Text("status")
+	}
+	if got != want {
+		e.t.Fatalf("%s: status %q, want %q (%v)", tx.TxID(), got, want, r)
+	}
+	return r
+}
+
+// wantReorged: tx back to pending, reason reorged (the old chain's "seen").
+func (e *env) wantReorged(tx *transaction.Transaction) {
+	e.t.Helper()
+	if r := e.wantStatus(tx, "pending"); r.Text("reason") != "reorged" {
+		e.t.Fatalf("%s: %v, want pending, reorged", tx.TxID(), r.Fields)
+	}
+}
+
+func outputName(tx *transaction.Transaction, vout uint32) string {
+	return fmt.Sprintf("chain/output/%s.%d", tx.TxID(), vout)
+}
+
+func (e *env) wantOutput(src *transaction.Transaction, vout uint32, state string, by *transaction.Transaction) {
+	e.t.Helper()
+	r, err := e.s.Latest(outputName(src, vout))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if r == nil || r.Text("state") != state {
+		e.t.Fatalf("output %s.%d: %v, want %s by %s", src.TxID(), vout, r, state, by.TxID())
+	}
+	if l, ok := r.Link("spentBy"); !ok || !l.Equals(chain.TxCID(*by.TxID())) {
+		e.t.Fatalf("output %s.%d: spent by %v, want %s", src.TxID(), vout, r.Fields["spentBy"], by.TxID())
+	}
+}
+
+// holds: the chain area holds tx's bytes.
+func (e *env) holds(tx *transaction.Transaction) bool {
+	e.t.Helper()
+	v, err := e.base.ChainView()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer v.Close()
+	ok, err := v.Has(chain.TxCID(*tx.TxID()).Bytes())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return ok
+}
+
+// chainKeys: every key of the chain area, with its value, as text.
+func (e *env) chainKeys() string {
+	e.t.Helper()
+	v, err := e.base.ChainView()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer v.Close()
+	rows, err := v.Keys(nil, nil, 0, false)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var b bytes.Buffer
+	for _, r := range rows {
+		fmt.Fprintf(&b, "%x=%x\n", r.Key, r.Value)
+	}
+	return b.String()
+}
+
+// ------------------------------------------------------------------ the instances
+
+func gitBlob(t testing.TB, src store.Store, b []byte) cid.Cid {
+	t.Helper()
+	obj := append([]byte(fmt.Sprintf("blob %d\x00", len(b))), b...)
+	sum := sha1.Sum(obj)
+	h, err := mh.Encode(sum[:], mh.SHA1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := cid.NewCidV1(cid.GitRaw, h)
+	if err := src.Put(c.Bytes(), obj); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// walk: every regular file under dir (`.git` skipped) as {path, mode, blob}, put into src.
+func walk(t testing.TB, src store.Store, dir string) []any {
+	t.Helper()
+	var paths []string
+	err := filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if info.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		paths = append(paths, p)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(paths)
+	var out []any
+	for _, p := range paths {
+		info, _ := os.Stat(p)
+		rel, _ := filepath.Rel(dir, p)
+		mode := "100644"
+		if info.Mode()&0o100 != 0 {
+			mode = "100755"
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, map[string]any{"path": filepath.ToSlash(rel), "mode": mode, "blob": gitBlob(t, src, b)})
+	}
+	return out
+}
+
+func bootArgs(image []any, apps map[string]any, handle string) []byte {
+	return dagcbor.MustEncode(map[string]any{"image": image, "apps": apps, "identity": identity, "handle": handle, "time": []any{1764547200, 0}})
+}
+
+// boot: instance h made (once) from the default image with the fixture app txstatus installed
+// (kernel-zig/test/call/txstatus).
+func (e *env) boot(h string) {
+	e.t.Helper()
+	if e.booted[h] {
+		return
+	}
+	src, err := e.st.Writer("boot/" + h)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	img := walk(e.t, src, filepath.Join(root, "images", "default"))
+	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(e.t, src, []byte(`{"install": ["../txstatus"]}`))})
+	app := walk(e.t, src, filepath.Join(root, "kernel-zig", "test", "call", "txstatus"))
+	ans, err := e.p.Boot(e.ctx, h, src, bootArgs(img, map[string]any{"../txstatus": app}, h))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if m, _ := dagcbor.Map(ans); m["entry"] == nil {
+		e.t.Fatalf("not made: %v", m)
+	}
+	e.booted[h] = true
+}
+
+var clock atomic.Int64
+
+// submit: the submit's arrival (unsigned; a time that moves forward), the BEEF its body.
+func submit(beef []byte) map[string]any {
+	n := clock.Add(1)
+	return map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": "/txstatus/submit", "query": "", "headers": map[string]any{}, "body": beef}},
+		"time": []any{int64(1764547200) + n/1000000, (n % 1000000) * 1000}}
+}
+
+// checked: a CHECK's arrival and answer.
+type checked struct {
+	arrival any
+	reply   kernel.Reply
+}
+
+// check: the submit of beef CHECKed on a view of instance h (booted first).
+func (e *env) check(h string, beef []byte) checked {
+	e.t.Helper()
+	e.boot(h)
+	x := checked{arrival: submit(beef)}
+	if err := e.p.View(e.ctx, h, func(c *pool.Call) (err error) {
+		x.reply, err = c.Check(x.arrival)
+		return err
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+	if x.reply.Error != "" {
+		e.t.Fatalf("CHECK at %s: %s", h, x.reply.Error)
+	}
+	return x
+}
+
+// commitChecked: its COMMIT in a job of h.
+func (e *env) commitChecked(h string, x checked) (pool.Committed, error) {
+	var out pool.Committed
+	err := e.p.Job(e.ctx, h, func(w *pool.Writer) (err error) {
+		out, err = w.Commit(x.arrival, x.reply)
+		return err
+	})
+	return out, err
+}
+
+// answerOf: an answer's {committed} and {refused}.
+func answerOf(r kernel.Reply) (committed, refused map[string]any) {
+	v, err := r.Value()
+	if err != nil {
+		return nil, nil
+	}
+	m, _ := v.(map[string]any)
+	committed, _ = m["committed"].(map[string]any)
+	refused, _ = m["refused"].(map[string]any)
+	return
+}
+
+// result: what a submit came to.
+type result struct {
+	c       pool.Committed
+	refused map[string]any // the CHECK's refusal, or the COMMIT's (the module at COMMIT, or a rerun's CHECK)
+}
+
+func (r result) code() string { s, _ := r.refused["code"].(string); return s }
+
+// commit: the front's flow at instance h — CHECK on a view, then COMMIT in a job when it passed.
+func (e *env) commit(h string, beef []byte) (result, error) {
+	e.t.Helper()
+	x := e.check(h, beef)
+	if _, ref := answerOf(x.reply); ref != nil {
+		return result{c: pool.Committed{Reply: x.reply}, refused: ref}, nil
+	}
+	return e.commitOf(h, x)
+}
+
+// commitOf: the COMMIT of a CHECK made earlier.
+func (e *env) commitOf(h string, x checked) (result, error) {
+	e.t.Helper()
+	c, err := e.commitChecked(h, x)
+	if err != nil {
+		return result{}, err
+	}
+	_, ref := answerOf(c.Reply)
+	return result{c: c, refused: ref}, nil
+}
+
+// wantCommitted: r is a committed submit of tx (200, the txid answered).
+func wantCommitted(t testing.TB, r result, tx *transaction.Transaction) {
+	t.Helper()
+	com, _ := answerOf(r.c.Reply)
+	if r.refused != nil || com == nil {
+		t.Fatalf("not committed: %v (%d reruns)", r.refused, r.c.Reruns)
+	}
+	ans, _ := com["answer"].(map[string]any)
+	if ans["status"] != int64(200) {
+		t.Fatalf("the answer %v", ans)
+	}
+	body, err := dagcbor.Map(ans["body"].([]byte))
+	if err != nil || body["txid"] != tx.TxID().String() {
+		t.Fatalf("the answer's body %v %v", body, err)
+	}
+}
+
+func (e *env) mustCommit(h string, beef []byte, tx *transaction.Transaction) result {
+	e.t.Helper()
+	r, err := e.commit(h, beef)
+	if err != nil {
+		e.t.Fatalf("commit at %s: %v", h, err)
+	}
+	wantCommitted(e.t, r, tx)
+	return r
+}
+
+func wantRefusal(t testing.TB, r result, err error, code string) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.code() != code {
+		t.Fatalf("refusal %v, want %s", r.refused, code)
+	}
+}
+
+// logLen: instance h's log tip's n + 1 (0: no instance).
+func (e *env) logLen(h string) int64 {
+	e.t.Helper()
+	if !e.booted[h] {
+		return 0
+	}
+	var n int64
+	if err := e.p.View(e.ctx, h, func(c *pool.Call) error {
+		r, err := c.Op("tip", nil)
+		if err != nil {
+			return err
+		}
+		tip, err := r.Value()
+		if err != nil {
+			return err
+		}
+		r, err = c.Op("get", tip)
+		if err != nil {
+			return err
+		}
+		x, err := r.Value()
+		if err != nil {
+			return err
+		}
+		n = x.(map[string]any)["n"].(int64) + 1
+		return nil
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+	return n
+}
+
+func beefOf(t testing.TB, tx *transaction.Transaction) []byte { return chaintest.BEEF(t, tx) }
+
+// txidOnly: tx's Atomic BEEF with each of the named transactions by txid alone.
+func txidOnly(t testing.TB, tx *transaction.Transaction, held ...*transaction.Transaction) []byte {
+	t.Helper()
+	b, err := transaction.NewBeefFromTransaction(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range held {
+		b.MakeTxidOnly(h.TxID())
+	}
+	out, err := b.AtomicBytes(tx.TxID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func sameIDs(t testing.TB, what string, got []chainhash.Hash, want ...*transaction.Transaction) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: %v, want %d", what, got, len(want))
+	}
+	for i := range got {
+		if !got[i].IsEqual(want[i].TxID()) {
+			t.Fatalf("%s[%d]: %s, want %s", what, i, got[i], want[i].TxID())
+		}
+	}
+}
+
+// memEqualsStore: the chain the store holds, loaded as at start, is the service's memory.
+func memEqualsStore(t testing.TB, e *env) {
+	t.Helper()
+	if err := chain.MemEqualsStore(e.s); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -134,6 +134,32 @@ func runChain(t *testing.T, eng Engine) {
 		wantViewPtr(t, e, "a", tip)
 	})
 
+	t.Run("chain: a part deletes a key under a condition on it, alone or with an entry", func(t *testing.T) {
+		e := eng.New(t)
+		defer e.Close()
+		must(t, e.ChainCommit(store.ChainPart{Puts: []store.KV{kv("note/1", "owed"), kv("note/2", "owed")}}))
+		// The condition fails: nothing deleted.
+		err := e.ChainCommit(store.ChainPart{Conds: []store.Cond{holds("note/1", "other")}, Dels: [][]byte{[]byte("note/1")}})
+		wantRefused(t, err, "note/1")
+		wantChainKey(t, e, "note/1", []byte("owed"))
+		must(t, e.ChainCommit(store.ChainPart{Conds: []store.Cond{holds("note/1", "owed")}, Puts: []store.KV{kv("fact", "f")}, Dels: [][]byte{[]byte("note/1")}}))
+		wantChainKey(t, e, "note/1", nil)
+		wantChainKey(t, e, "fact", []byte("f"))
+		// A deleted key is absent for the next condition; a delete of an absent key is nothing.
+		must(t, e.ChainCommit(store.ChainPart{Conds: []store.Cond{absent("note/1")}, Dels: [][]byte{[]byte("note/1")}}))
+		w := writer(t, e, "a")
+		_, err = entry(t, w, nil, nil, "entry with a delete", store.ChainPart{Conds: []store.Cond{holds("note/2", "owed")}, Dels: [][]byte{[]byte("note/2")}})
+		must(t, err)
+		wantChainKey(t, e, "note/2", nil)
+		v := chainView(t, e)
+		defer v.Close()
+		rows, err := v.Keys([]byte("note/"), []byte("note0"), 0, false)
+		must(t, err)
+		if len(rows) != 0 {
+			t.Fatalf("notes left: %q", rows)
+		}
+	})
+
 	t.Run("chain: a batch with only a chain part, and Chain outside a batch", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()

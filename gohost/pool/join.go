@@ -8,9 +8,9 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// The chain slice's two host halves of the kernel's store (plan-chain-slice-answers.md, boundary
-// 1-3): the one read (skein_store.source) and the commit that names a transaction
-// (skein_store.chain_tx, commit -3).
+// The kernel store's two chain halves on the host: the one read of another source
+// (skein_store.source) and the commit carrying the chain module's part (skein_store.chain_part,
+// commit -3).
 
 // source: Peers.Source — a view of the committed, synced state of the chain (store.ChainSource) or
 // of an instance by its handle; nil when no instance has that handle (no `log`).
@@ -29,32 +29,30 @@ func (p *Pool) source(name string) (store.View, error) {
 	return v, nil
 }
 
-// Errors of a batch that names a transaction (the commit answers -1: a fault, not the chain's word).
+// Errors of a batch that carries a chain part (the commit answers -1: a fault, not the chain's word).
 var (
-	// ErrNoChain: a batch names a transaction on a pool with no chain service.
-	ErrNoChain = errors.New("pool: this host has no chain service")
-	// ErrTxNotLogged: a batch names a transaction and does not move `log` (the chain's part goes only
+	// ErrNoChain: a batch carries a chain part on a pool with no chain.
+	ErrNoChain = errors.New("pool: this host has no chain")
+	// ErrTxNotLogged: a batch carries a chain part and does not move log (the chain's part goes only
 	// with the write of an entry).
-	ErrTxNotLogged = errors.New("pool: a batch names a transaction and does not move log")
-	// ErrTxNamed: a second transaction named on one batch.
-	ErrTxNamed = errors.New("pool: a batch names one transaction")
-	// ErrNoBeef: the BEEF block a batch names is not in it.
-	ErrNoBeef = errors.New("pool: the BEEF block the batch names is not there")
+	ErrTxNotLogged = errors.New("pool: a batch carries a chain part and does not move log")
+	// ErrPartNamed: a second chain part on one batch.
+	ErrPartNamed = errors.New("pool: a batch carries one chain part")
 )
 
-// joined: a writer's store id as the kernel holds it. A batch that names a transaction (ChainTx)
-// is committed with the chain's part (Config.Chain.Join, from the BEEF block named, read from the
-// batch) or not at all: one write (a COMMIT's write 1), and the chain's refusal is the store's
-// (ErrRefused: the kernel's -3; nothing of the batch written, its blocks included).
+// joined: a writer's store id as the kernel holds it. A batch that carries the chain module's part
+// (skein_store.chain_part) is committed with it — the part turned into the store's conditions
+// (Config.Chain.Part) — or not at all: one write (a COMMIT's write 1), and a lost condition is the
+// store's (ErrRefused: the kernel's -3; nothing of the batch written, its blocks included).
 type joined struct {
 	store.Store
 	c     *call
-	tx    []byte        // the BEEF block's CID the open batch names
+	part  []byte        // the chain part the open batch carries
 	moved bool          // the open batch moves `log` to a new entry (a COMMIT's write 1)
 	reads []store.Range // the CHECK's reads (the instance's own keys, other sources): conditions of the write that moves `log`
 }
 
-func (j *joined) reset() { j.tx, j.moved = nil, false }
+func (j *joined) reset() { j.part, j.moved = nil, false }
 
 func (j *joined) Begin() error    { j.reset(); return j.Store.Begin() }
 func (j *joined) Rollback() error { j.reset(); return j.Store.Rollback() }
@@ -64,7 +62,7 @@ func (j *joined) SetPointer(name string, cid, expected []byte) error {
 		return err
 	}
 	// Only a write that saves an entry moves `log` (write 1); an entry's processing (write 2, design
-	// 2c) moves `cursor`, names no transaction and takes none of the CHECK's reads.
+	// 2c) moves `cursor`, carries no chain part and takes none of the CHECK's reads.
 	if name == "log" && !bytes.Equal(cid, expected) {
 		j.moved = true
 	}
@@ -90,19 +88,20 @@ func (j *joined) Chain(p store.ChainPart) error {
 	return c.Chain(p)
 }
 
-// ChainTx: kernel.ChainTxNamer — the transaction the open batch commits to the chain.
-func (j *joined) ChainTx(cid []byte) error {
-	if j.tx != nil && !bytes.Equal(j.tx, cid) {
-		return ErrTxNamed
+// ChainPart: kernel.ChainPartTaker — the chain module's part of the open batch.
+func (j *joined) ChainPart(b []byte) error {
+	if j.part != nil {
+		return ErrPartNamed
 	}
-	j.tx = append([]byte(nil), cid...)
+	j.part = append([]byte(nil), b...)
 	return nil
 }
 
 // Commit: the batch; when it moves `log` (a COMMIT's write 1: the entry alone), with the CHECK's
-// reads as conditions; with the chain's part when it names a transaction.
+// reads as conditions; with the chain's part, as the store's conditions, when it carries one; then,
+// once synced, the part's names fired and its transactions handed on.
 func (j *joined) Commit() error {
-	tx, moved := j.tx, j.moved
+	part, moved := j.part, j.moved
 	j.reset()
 	drop := func(err error) error {
 		j.Store.Rollback()
@@ -114,7 +113,7 @@ func (j *joined) Commit() error {
 		}
 		j.reads = nil
 	}
-	if tx == nil {
+	if part == nil {
 		return j.Store.Commit()
 	}
 	ch := j.c.p.cfg.Chain
@@ -124,18 +123,11 @@ func (j *joined) Commit() error {
 	case !moved:
 		return drop(ErrTxNotLogged)
 	}
-	beef, ok, err := j.Store.Get(tx)
+	cp, saved, err := ch.Part(part)
 	if err != nil {
 		return drop(err)
 	}
-	if !ok {
-		return drop(ErrNoBeef)
-	}
-	part, saved, err := ch.Join(j.c.ctx, beef)
-	if err != nil {
-		return drop(err)
-	}
-	if err := j.Chain(part); err != nil {
+	if err := j.Chain(cp); err != nil {
 		return drop(err)
 	}
 	if err := j.Store.Commit(); err != nil {

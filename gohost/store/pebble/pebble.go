@@ -536,6 +536,7 @@ func (w *writer) Chain(p store.ChainPart) error {
 	}
 	w.chain.Conds = append(w.chain.Conds, cloneConds(p.Conds)...)
 	w.chain.Puts = append(w.chain.Puts, cloneKVs(p.Puts)...)
+	w.chain.Dels = append(w.chain.Dels, cloneKeys(p.Dels)...)
 	w.chain.Blocks = append(w.chain.Blocks, cloneKVs(p.Blocks)...)
 	return nil
 }
@@ -702,6 +703,9 @@ func chainNames(p store.ChainPart) []string {
 	for _, kv := range p.Puts {
 		seen[string(kv.Key)] = struct{}{}
 	}
+	for _, k := range p.Dels {
+		seen[string(k)] = struct{}{}
+	}
 	out := make([]string, 0, len(seen))
 	for k := range seen {
 		out = append(out, k)
@@ -741,6 +745,11 @@ func (e *Engine) addChain(b *pebble.Batch, p store.ChainPart) error {
 			return err
 		}
 	}
+	for _, k := range p.Dels {
+		if err := b.Delete(chainKey(k), nil); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -749,7 +758,7 @@ func (e *Engine) ChainCommit(p store.ChainPart) error {
 	if p.Empty() {
 		return nil
 	}
-	p = store.ChainPart{Conds: cloneConds(p.Conds), Puts: cloneKVs(p.Puts), Blocks: cloneKVs(p.Blocks)}
+	p = store.ChainPart{Conds: cloneConds(p.Conds), Puts: cloneKVs(p.Puts), Dels: cloneKeys(p.Dels), Blocks: cloneKVs(p.Blocks)}
 	defer e.lockChain(p, false)()
 	b := e.db.NewBatch()
 	defer b.Close()
@@ -763,6 +772,14 @@ func cloneConds(cs []store.Cond) []store.Cond {
 	out := make([]store.Cond, len(cs))
 	for i, c := range cs {
 		out[i] = store.Cond{Key: append([]byte(nil), c.Key...), Want: append([]byte(nil), c.Want...), Absent: c.Absent}
+	}
+	return out
+}
+
+func cloneKeys(ks [][]byte) [][]byte {
+	out := make([][]byte, len(ks))
+	for i, k := range ks {
+		out[i] = append([]byte(nil), k...)
 	}
 	return out
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ipfs/go-cid"
@@ -104,23 +105,34 @@ func TestRerunBound(t *testing.T) {
 }
 
 // Two different BEEFs spending one output, each checked on its own instance before either is
-// written: the first written; the second's COMMIT loses the chain's condition (`again`, kind store),
-// its CHECK again refuses with the chain's reject naming the spender, nothing of it anywhere.
+// written; the second's COMMIT records it with the module (the output unspent as it reads) and, before
+// its write lands, the first is written: the second's write loses the chain's condition (`again`, kind
+// store), its CHECK again refuses with the module's ERR_SPENT naming the spender, nothing of it
+// anywhere.
 func TestRerunStore(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
-			svc, c, f := chainEnv(t, s, 1)
-			p, _ := newPool(t, e, s, Config{Chain: svc})
-			bootTxstatus(t, p, s, "ts")
-			bootTxstatus(t, p, s, "tu")
+			fs := &faulty{Engine: s}
+			svc, p, _, c, f := chainEnv(t, e, fs, 1, nil, Config{Size: 4})
+			bootTxstatus(t, p, fs, "ts")
+			bootTxstatus(t, p, fs, "tu")
 			a, b := c.Spend(f, 0, 900, nil), c.Spend(f, 0, 800, nil)
 			aa, ab := request("/txstatus/submit", chaintest.BEEF(t, a)), request("/txstatus/submit", chaintest.BEEF(t, b))
 			ra, rb := checkOn(t, p, "ts", aa), checkOn(t, p, "tu", ab)
-			if ca, err := commitOn(t, p, "ts", aa, ra); err != nil || committed(ca) == nil || ca.Reruns != 0 {
-				t.Fatalf("%+v %v", ca, err)
-			}
 			n := logLen(t, p, "tu")
+			var once sync.Once
+			fs.set(func(set string) error {
+				if set == "tu" {
+					once.Do(func() {
+						if ca, err := commitOn(t, p, "ts", aa, ra); err != nil || committed(ca) == nil || ca.Reruns != 0 {
+							t.Errorf("%+v %v", ca, err)
+						}
+					})
+				}
+				return nil
+			}, nil)
 			cb, err := commitOn(t, p, "tu", ab, rb)
+			fs.set(nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -128,13 +140,13 @@ func TestRerunStore(t *testing.T) {
 			if cb.Reruns != 1 || ref["code"] != "ERR_SPENT" || !strings.Contains(ref["reason"].(string), a.TxID().String()) {
 				t.Fatalf("%d reruns: %v", cb.Reruns, ref)
 			}
-			if logLen(t, p, "tu") != n || statusOf(t, svc, b) != nil {
-				t.Fatal("the loser was written")
+			if logLen(t, p, "tu") != n || statusOf(t, svc, b) != nil || statusOf(t, svc, a) != "pending" {
+				t.Fatal("the loser was written, or the winner not")
 			}
 			v, _ := s.View("tu")
 			defer v.Close()
-			if ok, _ := v.Has(rawCID(chaintest.BEEF(t, b)).Bytes()); ok {
-				t.Fatal("the loser's BEEF block was written")
+			if ok, _ := v.Has(chain.TxCID(*b.TxID()).Bytes()); ok {
+				t.Fatal("the loser's transaction was written")
 			}
 		})
 	})
@@ -147,8 +159,7 @@ func TestRerunPing(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			ctx := context.Background()
-			svc, c, f := chainEnv(t, s, 1)
-			p, _ := newPool(t, e, s, Config{Chain: svc})
+			svc, p, _, c, f := chainEnv(t, e, s, 1, nil, Config{})
 			bootTxstatus(t, p, s, "ts")
 			tx := c.Spend(f, 0, 900, nil)
 			sub := request("/txstatus/submit", chaintest.BEEF(t, tx))

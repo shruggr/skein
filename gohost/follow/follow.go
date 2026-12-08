@@ -6,9 +6,11 @@
 // (<source>: an instance's handle, or `chain`; the rest the fact's full name; `route: null` in a later
 // version ends it). When the fact gets a new version at its source, the follower PINGS the route: the
 // arrival {name: <route>, event: {source, fact}, time} through the instance's CHECK and COMMIT. The
-// kernel checks the subscription, reads the fact itself from its source and refuses a version not
-// newer than the one it took (ERR_NOT_NEWER), so nothing the follower says is trusted and a ping too
-// many costs one check.
+// kernel checks the subscription, reads the fact itself from its source and takes ONE version: the
+// latest when it took none, else the next after the one it took (refusing with ERR_NOT_NEWER when
+// there is none), so nothing the follower says is trusted and a ping too many costs one check. The
+// follower pings the route again in the same job until ERR_NOT_NEWER: every version is delivered, in
+// order.
 //
 // The table (source, fact) → (instance, route) is in memory only: filled at Start by reading every
 // instance's apps' `<app>/subscription/` facts (the `events` op on a view), kept current from the emit
@@ -545,9 +547,48 @@ func (f *Follower) ping(j job, first bool) (string, error) {
 			return "-", nil
 		}
 	}
+	// One ping takes ONE version: the latest when the instance took none, else the next after the one
+	// it took (plan-chain-module Q-E, G8). The route is pinged again, in the same job, until the
+	// kernel answers that no version is newer (ERR_NOT_NEWER) or refuses it otherwise: every version
+	// the fact has is delivered, in order, each its own entry.
+	// → "" when at least one version was taken and the last answer was ERR_NOT_NEWER.
+	var code string
+	taken := false
+	err := f.c.Pool.Job(f.ctx, j.handle, func(w *pool.Writer) error {
+		for {
+			c, more, err := f.deliverOne(w, j)
+			if err != nil {
+				return err
+			}
+			if c != "" {
+				code = c
+				if c == "ERR_NOT_NEWER" && taken {
+					code = ""
+				}
+				return nil
+			}
+			taken = true
+			if !more {
+				return nil
+			}
+		}
+	})
+	switch code {
+	case "", "ERR_NOT_NEWER", "ERR_NOT_SUBSCRIBED", "ERR_NO_FACT":
+	default:
+		f.log.Warn("follow: a ping refused by the instance", "instance", j.handle, "route", j.route, "source", j.at.source, "fact", j.at.name, "code", code)
+	}
+	return code, err
+}
+
+// deliverOne: one ping of j's route on w: its CHECK and COMMIT. → the refusal's code ("" when the
+// version was taken), and false when this writer can ask nothing more (the ping recorded, its
+// processing left to the instance's next writer).
+func (f *Follower) deliverOne(w *pool.Writer, j job) (string, bool, error) {
 	arrival := map[string]any{"name": j.route, "event": map[string]any{"source": j.at.source, "fact": j.at.name}, "time": stamp(time.Now())}
 	var code string
-	err := f.c.Pool.Job(f.ctx, j.handle, func(w *pool.Writer) error {
+	more := true
+	err := func() error {
 		r, err := w.Check(arrival)
 		if err != nil {
 			return err
@@ -571,6 +612,7 @@ func (f *Follower) ping(j job, first bool) (string, error) {
 			// Design 2c: the ping IS recorded (its write 1: the version taken); its processing is
 			// the instance's next writer's. Delivered.
 			f.log.Warn("follow: a ping recorded, its processing left to the instance's next writer", "instance", j.handle, "error", err)
+			more = false
 			return nil
 		}
 		if err != nil {
@@ -587,13 +629,8 @@ func (f *Follower) ping(j job, first bool) (string, error) {
 			code = refusalCode(ref)
 		}
 		return nil
-	})
-	switch code {
-	case "", "ERR_NOT_NEWER", "ERR_NOT_SUBSCRIBED", "ERR_NO_FACT":
-	default:
-		f.log.Warn("follow: a ping refused by the instance", "instance", j.handle, "route", j.route, "source", j.at.source, "fact", j.at.name, "code", code)
-	}
-	return code, err
+	}()
+	return code, more, err
 }
 
 func refusalCode(raw dagcbor.Raw) string {

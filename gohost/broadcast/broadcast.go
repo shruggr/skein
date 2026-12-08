@@ -8,15 +8,15 @@
 //     seen, or pending again) to Broadcast after the save, parents first: it gets a row. The chain's
 //     fact names of every save reach Changed: a transaction whose status fact became `mined` or
 //     `rejected` loses its row. The chain's facts are the list: at Start the chain hands every pending
-//     or seen transaction on again (chain.Service.Refill), and a row's `since` is that hand-over's time.
+//     transaction on again (chain.Service.Refill), and a row's `since` is that hand-over's time.
 //   - the SENDER posts each queued transaction through go-sdk's transaction.Broadcaster (the setting;
 //     go-sdk's broadcaster.Arc first), in Extended Format built from the chain's own transactions
 //     (chain.Service.Tx), a row waiting while a parent of it is still queued and not taken. A failed
 //     post is retried with back-off; it is never a rejection.
 //   - the INTAKE takes one status at a time (Take: txid, status word, optional merkle path): a path
 //     (MINED / IMMUTABLE) is offered to the chain as a proof (chain.Service.OfferProof); a rejection
-//     word (REJECTED, INVALID, MALFORMED) is the chain's Reject, in-process (the broadcaster's word:
-//     plan-chain-slice-answers.md I7). Arcade's stream (arcadeclient Subscribe, then GetStatus for a
+//     word (REJECTED, INVALID, MALFORMED) a signed request to the chain instance, with the
+//     broadcaster's own key (host.Host.Reject; plan-chain-module.md 5.4). Arcade's stream (arcadeclient Subscribe, then GetStatus for a
 //     terminal status) feeds it now; web callbacks can feed the same Take later.
 //   - the RECONCILE asks the status of every queued transaction (arcadeclient GetStatus) at start and
 //     periodically, so a status the stream lost is taken, and a transaction Arcade never got is posted

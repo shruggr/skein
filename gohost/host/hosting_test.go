@@ -444,7 +444,9 @@ func TestProductInstances(t *testing.T) {
 	if r := v.get(read); v.h.Stopped("x") || has(r.body, "ERR_NO_INSTANCE") {
 		t.Fatalf("a made instance does not run: %s", r)
 	}
-	if l := v.h.Instances(); len(l) != 2 || l[1].Handle != "x" || strings.Join(l[1].Apps, ",") != "txstatus" || l[0].Handle != "host" {
+	// The host's own instances (the host instance, and the chain instance the stock host makes at its
+	// first start: plan-chain-module Q-I) and the one made.
+	if l := v.h.Instances(); len(l) != 3 || l[2].Handle != "x" || strings.Join(l[2].Apps, ",") != "txstatus" || l[1].Handle != "host" || l[0].Handle != ChainInstance || strings.Join(l[0].Apps, ",") != "feedback" {
 		t.Fatalf("Instances: %+v", l)
 	}
 	v.stop()

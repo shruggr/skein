@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/ipfs/go-cid"
 
+	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/signed"
@@ -497,26 +498,28 @@ func TestGuardTwoProcessors(t *testing.T) {
 	})
 }
 
-// countingChain: the chain service, its `chain` requests (a check's validate) counted.
+// countingChain: the chain service, the checks that passed chain.beef counted (each tells the host
+// its passes once: the module's `verified` read).
 type countingChain struct {
 	Chain
 	asked atomic.Int32
 }
 
-func (c *countingChain) Answer(ctx context.Context, v []byte) ([]byte, error) {
-	c.asked.Add(1)
-	return c.Chain.Answer(ctx, v)
+func (c *countingChain) Read(view func() (store.View, error), v []byte) ([]byte, error) {
+	if m, err := dagcbor.Map(v); err == nil && m["op"] == "verified" {
+		c.asked.Add(1)
+	}
+	return c.Chain.Read(view, v)
 }
 
 // 2b-2 and P6: a moved slot alone does NOT run the check again. Two submits of two transactions on
-// one instance, each checked on its own writer at the same slot (the chain asked twice); the second
-// written after the first, placed again — the chain not asked a third time; both on the chain.
+// one instance, each checked on its own writer at the same slot (two checks ran chain.beef); the
+// second written after the first, placed again — no third check; both on the chain.
 func TestGuardSlotNoCheck(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
-			svc, ch, fund := chainEnv(t, s, 2)
-			cc := &countingChain{Chain: svc}
-			p, _ := newPool(t, e, s, Config{Chain: cc})
+			var cc *countingChain
+			svc, p, _, ch, fund := chainEnv(t, e, s, 2, func(svc *chain.Service) Chain { cc = &countingChain{Chain: svc}; return cc }, Config{})
 			bootTxstatus(t, p, s, "ts")
 			a, b := ch.Spend(fund, 0, 900, nil), ch.Spend(fund, 1, 900, nil)
 			xa, xb := request("/txstatus/submit", chaintest.BEEF(t, a)), request("/txstatus/submit", chaintest.BEEF(t, b))

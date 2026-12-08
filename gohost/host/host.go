@@ -237,10 +237,10 @@ func (h *Host) start(ctx context.Context) error {
 		return fmt.Errorf("host: could not open %s (is another host running on this home?): %w", filepath.Join(c.Home, StoreDir), err)
 	}
 	h.st = st
-	// 2a. The chain service (every host has it), first: its stored block 0 says the home's network
-	// (a new chain's is written now, of Config.Network); a refusal here has written nothing. The
-	// chain's saves: their fact names to the follower (and the broadcaster, which drops what is
-	// settled), their transactions to the broadcaster.
+	// 2a. The chain service (every host has it): its memory loaded from the store's chain; its
+	// stored block 0 is read (or a new chain's written, of Config.Network) once the pool reaches the
+	// module (5a). The chain's saves: their fact names to the follower (and the broadcaster, which
+	// drops what is settled), their transactions to the broadcaster.
 	bc := c.Broadcaster
 	if bc == nil {
 		bc = logBroadcaster{h.log}
@@ -291,6 +291,12 @@ func (h *Host) start(ctx context.Context) error {
 	if h.p, err = pool.New(pc); err != nil {
 		return err
 	}
+	// 5a. The chain module reached (a pooled kernel's skein_chain): a new chain's block 0 written, a
+	// stored chain's network compared with Config.Network (refused: nothing else is written), and the
+	// follow-on of every owed note a stop left written (plan-chain-module.md 5.2.8).
+	if err := h.svc.Start(ctx, h.p.Chain); err != nil {
+		return err
+	}
 	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
 	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Log: h.log, Booted: h.booted})
 	h.fr = front.New(front.Options{Pool: h.p, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
@@ -306,6 +312,10 @@ func (h *Host) start(ctx context.Context) error {
 	// workers. Nothing else runs until the host program starts it (stopped.go). Then the follower reads
 	// every subscription (each whose fact exists is pinged once: what a stop left is caught up).
 	if err := h.startHosting(ctx); err != nil {
+		return err
+	}
+	// 8a. The chain instance (chaininst.go): booted on a fresh home, else run.
+	if err := h.startChainInstance(ctx); err != nil {
 		return err
 	}
 	h.fl = fl

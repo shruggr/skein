@@ -1,41 +1,22 @@
-package chain
+package chain_test
 
 import (
-	"bytes"
 	"errors"
 	"path/filepath"
-	"reflect"
-	"sync"
 	"testing"
 
-	"github.com/ipfs/go-cid"
-
+	"github.com/shruggr/skein/gohost/chain"
+	"github.com/shruggr/skein/gohost/kernel"
+	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
-	"github.com/shruggr/skein/gohost/store/pebble"
 )
 
-// memEqualsStore: the chain the store holds, loaded as at start, is the service's memory: every
-// height's header (hash, root, time, bits, the version of its fact), the tip and its version.
-func memEqualsStore(t *testing.T, e *env) {
-	t.Helper()
-	m, err := load(e.st)
-	if err != nil || m == nil {
-		t.Fatalf("load: %v %v", m, err)
-	}
-	live := e.s.mem
-	live.mu.RLock()
-	defer live.mu.RUnlock()
-	if !reflect.DeepEqual(m.hs, live.hs) || m.tip != live.tip || m.tipV != live.tipV {
-		t.Fatalf("memory (%d heights, tip %d#%d) is not the store's (%d heights, tip %d#%d)",
-			len(live.hs), live.tip, live.tipV, len(m.hs), m.tip, m.tipV)
-	}
-}
-
 func TestMemoryEqualsStoreAtStart(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *env) {
+	eachEnv(t, func(t *testing.T, e *env) {
 		memEqualsStore(t, e) // a new chain: block 0 alone
-		if len(e.s.mem.hs) != 1 || e.s.mem.hs[0].version != 1 || e.s.Tip().Height != 0 {
-			t.Fatalf("a new chain's memory: %d heights, tip %+v", len(e.s.mem.hs), e.s.Tip())
+		m := chain.Mem(e.s)
+		if v, h := m.At(0); m.Heights() != 1 || v != 1 || !h || e.s.Tip().Height != 0 {
+			t.Fatalf("a new chain's memory: %d heights, tip %+v", m.Heights(), e.s.Tip())
 		}
 		e.headers(1, e.c.Empty(), e.c.Empty(), e.c.Empty())
 		e.s = e.service() // started again over a store holding headers
@@ -47,7 +28,7 @@ func TestMemoryEqualsStoreAtStart(t *testing.T) {
 }
 
 func TestMemoryEqualsStoreAfterRun(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *env) {
+	eachEnv(t, func(t *testing.T, e *env) {
 		e.headers(1, e.c.Empty(), e.c.Empty())
 		memEqualsStore(t, e)
 		e.headers(0, e.c.Empty(), e.c.Empty(), e.c.Empty())
@@ -71,7 +52,7 @@ func TestMemoryEqualsStoreAfterRun(t *testing.T) {
 // version saying "no header" at every height above its tip, which memory holds, and a header later
 // taken at such a height is the next version as usual.
 func TestMemoryEqualsStoreAfterReorg(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *env) {
+	eachEnv(t, func(t *testing.T, e *env) {
 		e.headers(1, e.c.Empty(), e.c.Empty(), e.c.Empty(), e.c.Empty())
 		e.c.Fork(2)
 		if r := e.headers(3, e.c.Empty(), e.c.Empty(), e.c.Empty()); r.Replaced != 2 || r.Tip != 5 {
@@ -84,12 +65,19 @@ func TestMemoryEqualsStoreAfterReorg(t *testing.T) {
 		}
 		memEqualsStore(t, e)
 		for h := uint32(4); h <= 5; h++ {
-			r, err := e.s.Latest(HeaderName(h))
-			if _, ok := e.s.mem.at(h); ok || err != nil || r == nil || len(strip(r.Fields)) != 1 {
-				t.Fatalf("the fact at %d: %v %v", h, r, err)
+			r, err := e.s.Latest(chain.HeaderName(h))
+			if err != nil || r == nil {
+				t.Fatalf("the fact at %d: %v", h, err)
+			}
+			n, ok := r.Uint("height")
+			if !ok || n != uint64(h) || r.Fields["hash"] != nil || r.Fields["header"] != nil || len(r.Fields) != 4 { // kind, event, app, height
+				t.Fatalf("the fact at %d: %v", h, r.Fields)
+			}
+			if _, header := chain.Mem(e.s).At(h); header {
+				t.Fatalf("memory holds a header at %d", h)
 			}
 		}
-		if v := e.s.mem.hs[5].version; v != 2 { // the longer branch's header, then "no header"
+		if v, _ := chain.Mem(e.s).At(5); v != 2 { // the longer branch's header, then "no header"
 			t.Fatalf("the fact at 5 is at version %d", v)
 		}
 		e.s = e.service() // the load reads "no header" above the tip
@@ -97,7 +85,7 @@ func TestMemoryEqualsStoreAfterReorg(t *testing.T) {
 		if r := e.headers(4, e.c.Empty(), e.c.Empty()); r.Added != 2 || r.Tip != 5 {
 			t.Fatalf("headers above the old facts %+v", r)
 		}
-		if v := e.s.mem.hs[5].version; v != 3 {
+		if v, _ := chain.Mem(e.s).At(5); v != 3 {
 			t.Fatalf("the fact at 5 is at version %d", v)
 		}
 		memEqualsStore(t, e)
@@ -107,10 +95,9 @@ func TestMemoryEqualsStoreAfterReorg(t *testing.T) {
 // A header write the store refuses (memory and the store apart: only the service writes those facts)
 // changes nothing: memory still equals the store, and the next write is taken.
 func TestMemoryUnchangedWhenWriteRefused(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *env) {
-		h := hookedEnv(t, e)
+	eachEnv(t, func(t *testing.T, e *env) {
 		e.headers(1, e.c.Empty())
-		h.at(1, nil, store.ErrRefused)
+		e.st.at(1, nil, store.ErrRefused)
 		raw := e.c.Empty()
 		if _, err := e.s.TakeHeaders(e.ctx, 2, [][]byte{raw}); !errors.Is(err, store.ErrRefused) {
 			t.Fatalf("a refused header write: %v", err)
@@ -127,168 +114,114 @@ func TestMemoryUnchangedWhenWriteRefused(t *testing.T) {
 // stale: the next write reloads it from the store, and the follow-on of the write that landed is
 // written (a transaction mined under the header it replaced goes back).
 func TestMemoryReloadedAfterWriteError(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *env) {
-		h := hookedEnv(t, e)
+	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(1)
 		base := e.c.Height()
 		g := e.c.Spend(f, 0, 900, nil)
 		e.headers(base+1, e.c.Mine(g))
-		e.mustCommit("a", beefOf(t, g))
+		e.mustCommit("a", beefOf(t, g), g)
 		e.c.Fork(base)
-		h.at(1, nil, errHooked)
-		h.land = true
+		e.st.at(1, nil, errHooked)
+		e.st.setLand()
 		if _, err := e.s.TakeHeaders(e.ctx, base+1, [][]byte{e.c.Empty(), e.c.Empty()}); !errors.Is(err, errHooked) {
 			t.Fatalf("the reorg: %v", err)
 		}
-		if !e.s.mem.stale || e.s.Tip().Height != base+1 {
-			t.Fatalf("memory: stale %v, tip %+v", e.s.mem.stale, e.s.Tip())
+		if !chain.Stale(e.s) || e.s.Tip().Height != base+1 {
+			t.Fatalf("memory: stale %v, tip %+v", chain.Stale(e.s), e.s.Tip())
 		}
 		e.headers(base+3, e.c.Empty())
 		memEqualsStore(t, e)
 		if e.s.Tip().Height != base+3 {
 			t.Fatalf("tip %+v", e.s.Tip())
 		}
-		if rs := e.wantStatus(g, "seen"); rs.text("reason") != "reorged" {
-			t.Fatalf("g %v", rs.Fields)
-		}
+		e.wantReorged(g)
 	})
 }
 
 func TestMemoryEqualsStoreAfterRestart(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "db")
-	p, err := pebble.Open(dir, pebble.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := newEnv(t, p)
-	e.headers(1, e.c.Empty(), e.c.Empty(), e.c.Empty())
-	e.c.Fork(1)
-	e.headers(2, e.c.Harder(0x1f7fffff)) // a fact above the tip, at 3
-	before := e.s.mem.hs
-	if err := p.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if p, err = pebble.Open(dir, pebble.Options{}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { p.Close() })
-	e.st = p
-	e.s = e.service()
-	if !reflect.DeepEqual(before, e.s.mem.hs) || e.s.Tip().Height != 2 {
-		t.Fatalf("memory after a restart: tip %+v", e.s.Tip())
-	}
-	memEqualsStore(t, e)
-	if r := e.headers(3, e.c.Empty()); r.Added != 1 || r.Tip != 3 {
-		t.Fatalf("%+v", r)
-	}
-	memEqualsStore(t, e)
-}
-
-// counting: an engine counting its chain views' reads of header facts, the tip, and header blocks.
-type counting struct {
-	store.Engine
-	mu    sync.Mutex
-	reads []string
-}
-
-func (c *counting) ChainView() (store.View, error) {
-	v, err := c.Engine.ChainView()
-	return &countingView{View: v, c: c}, err
-}
-
-type countingView struct {
-	store.View
-	c *counting
-}
-
-var headerKeys = [][]byte{factPrefix(App+"/header/", false), factPrefix(TipName, true)}
-
-func (v *countingView) count(what string, k []byte) {
-	for _, p := range headerKeys {
-		if bytes.HasPrefix(k, p) {
-			v.c.mu.Lock()
-			v.c.reads = append(v.c.reads, what+" "+string(k))
-			v.c.mu.Unlock()
+	eachEngine(t, func(t *testing.T, eng *kernel.Engine) {
+		dir := filepath.Join(t.TempDir(), "db")
+		p := pebbleStore(t, dir)
+		e := newEnv(t, eng, p)
+		e.headers(1, e.c.Empty(), e.c.Empty(), e.c.Empty())
+		e.c.Fork(1)
+		e.headers(2, e.c.Harder(0x1f7fffff)) // a fact above the tip, at 3
+		before := chain.Mem(e.s)
+		e.p.Close()
+		if err := p.Close(); err != nil {
+			t.Fatal(err)
 		}
-	}
-}
-
-func (v *countingView) Get(k []byte) ([]byte, bool, error) {
-	if c, err := cid.Cast(k); err == nil && c.Prefix().Codec == codecBitcoinBlock {
-		v.c.mu.Lock()
-		v.c.reads = append(v.c.reads, "header block "+c.String())
-		v.c.mu.Unlock()
-	}
-	return v.View.Get(k)
-}
-
-func (v *countingView) Key(k []byte) ([]byte, bool, error) {
-	v.count("key", k)
-	return v.View.Key(k)
-}
-
-func (v *countingView) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
-	v.count("keys", lo)
-	return v.View.Keys(lo, hi, limit, reverse)
+		p = pebbleStore(t, dir)
+		t.Cleanup(func() { p.Close() })
+		e.open(p)
+		if !before.Equal(chain.Mem(e.s)) || e.s.Tip().Height != 2 {
+			t.Fatalf("memory after a restart: tip %+v", e.s.Tip())
+		}
+		memEqualsStore(t, e)
+		if r := e.headers(3, e.c.Empty()); r.Added != 1 || r.Tip != 3 {
+			t.Fatalf("%+v", r)
+		}
+		memEqualsStore(t, e)
+	})
 }
 
 // After the load, the service reads no header fact, no tip and no header block from the store: header
-// runs, a reorg, the tip, checks and parts decide from memory.
+// runs, a reorg, the tip, the module's checks and parts decide from memory.
 func TestHeaderPathReadsNoHeaderFacts(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *env) {
-		c := &counting{Engine: e.st}
-		e.st = c
+	eachEnv(t, func(t *testing.T, e *env) {
+		e.boot("a")
+		e.boot("b")
+		e.st.countReads()
 		e.s = e.service()
-		if len(c.reads) == 0 {
+		if len(e.st.counted()) == 0 {
 			t.Fatal("the load read no header fact: the count sees nothing")
 		}
-		c.reads = nil
+		e.st.countReads()
 		f := e.funded(2)
 		base := e.c.Height()
 		g := e.c.Spend(f, 0, 900, nil)
 		e.headers(base+1, e.c.Mine(g), e.c.Empty())
-		e.mustCommit("a", beefOf(t, g))
+		e.mustCommit("a", beefOf(t, g), g)
 		e.c.Fork(base)
 		e.headers(base+1, e.c.Empty(), e.c.Empty(), e.c.Empty())
 		_ = e.s.Tip()
-		if _, r, err := e.s.Validate(e.ctx, beefOf(t, e.c.Spend(f, 1, 900, nil))); r != nil || err != nil {
-			t.Fatal(r, err)
+		x := e.check("b", beefOf(t, e.c.Spend(f, 1, 900, nil)))
+		if _, ref := answerOf(x.reply); ref != nil {
+			t.Fatal(ref)
 		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if len(c.reads) != 0 {
-			t.Fatalf("%d reads of header facts: %v", len(c.reads), c.reads)
+		if reads := e.st.counted(); len(reads) != 0 {
+			t.Fatalf("%d reads of header facts: %v", len(reads), reads)
 		}
 	})
 }
 
 // A part made while memory lags the store (a header write has landed; memory not yet moved) relies on
-// the header version memory held: its save is refused.
+// the header version memory held: its save is refused — and made again while memory still lags,
+// refused again, until the bound (pool.ErrContended); nothing of it written.
 func TestPartWhileMemoryLagsRefused(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *env) {
-		h := hookedEnv(t, e)
+	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(1)
 		base := e.c.Height()
 		g := e.c.Spend(f, 0, 900, nil)
 		e.headers(base+1, e.c.Mine(g))
-		var saved error
-		h.at(1, nil, nil)
-		h.after = func() { // the header write has landed; memory has not moved
-			pg, r, err := e.s.Part(e.ctx, beefOf(t, g))
-			if r != nil || err != nil {
-				t.Error(r, err)
-				return
-			}
-			w := e.entry("a")
-			w.(store.Conditional).Chain(pg.Part)
-			saved = w.Commit()
-		}
+		e.boot("a")
+		n := e.logLen("a")
+		var err error
+		ran := false
+		e.st.at(1, nil, nil)
+		e.st.setAfter(func() { // the header write has landed; memory has not moved
+			ran = true
+			_, err = e.commit("a", beefOf(t, g))
+		})
 		e.c.Fork(base)
 		e.headers(base+1, e.c.Empty(), e.c.Empty())
-		if !errors.Is(saved, store.ErrRefused) {
-			t.Fatalf("a part made while memory lagged: %v", saved)
+		if !ran || !errors.Is(err, pool.ErrContended) {
+			t.Fatalf("a part made while memory lagged: ran %v, %v", ran, err)
 		}
 		e.wantStatus(g, "")
+		if e.logLen("a") != n {
+			t.Fatal("written")
+		}
 		memEqualsStore(t, e)
 	})
 }

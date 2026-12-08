@@ -33,7 +33,7 @@ func (c *call) peers() kernel.Peers {
 		ps.Wallet = func(frame []byte) ([]byte, error) { return p.cfg.Wallet(c.ctx, c.handle, frame), nil }
 	}
 	if p.cfg.Chain != nil {
-		ps.Chain = func(v []byte) ([]byte, error) { return p.cfg.Chain.Answer(c.ctx, v) }
+		ps.Chain = p.cfg.Chain.Read
 	}
 	ps.Source = p.source
 	ps.Self = c.handle

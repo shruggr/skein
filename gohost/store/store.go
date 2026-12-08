@@ -106,15 +106,20 @@ func (c Cond) Holds(cur []byte, ok bool) bool {
 }
 
 // ChainPart: what a write commits to the chain area: the conditions it relies on, the keys it puts
-// (Puts: chain keys and values) and the blocks it adds (Blocks: Key = the CID, Value = the bytes).
+// (Puts: chain keys and values), the keys it deletes (Dels: the chain's owed follow-on notes,
+// plan-chain-module.md Q-C1; a delete of an absent key is nothing) and the blocks it adds (Blocks:
+// Key = the CID, Value = the bytes).
 type ChainPart struct {
 	Conds  []Cond
 	Puts   []KV
+	Dels   [][]byte
 	Blocks []KV
 }
 
-// Empty: no conditions, no puts, no blocks.
-func (p ChainPart) Empty() bool { return len(p.Conds) == 0 && len(p.Puts) == 0 && len(p.Blocks) == 0 }
+// Empty: no conditions, no puts, no deletes, no blocks.
+func (p ChainPart) Empty() bool {
+	return len(p.Conds) == 0 && len(p.Puts) == 0 && len(p.Dels) == 0 && len(p.Blocks) == 0
+}
 
 // Range: a read of another source a write relies on (design-agreed-2026-12-05 section 2b: "commit
 // these writes if what the check read is unchanged"): Keys(Lo, Hi, Limit, Reverse) of Source — a

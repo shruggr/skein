@@ -1,0 +1,13 @@
+{
+  "kind": "app",
+  "name": "feedback",
+  "version": "0.1.0",
+  "programs": {
+    "feedback": "bin/feedback.wasm"
+  },
+  "services": ["chain"],
+  "roles": {
+    "status": "tells the chain a transaction was rejected (POST /reject: the broadcaster's rejections)"
+  },
+  "description": "The chain instance's app (plan-chain-module.md 5.4). The instance's one row, POST /reject (the image's own row: etc/apps.json), role feedback.status, check chain.reject, body JSON {txid, reason}, signed: the chain module records chain/tx/<txid> rejected, linking this signed request, at the COMMIT (the entry and the chain's part in one write). The handler answers what was recorded; it states no fact of its own."
+}

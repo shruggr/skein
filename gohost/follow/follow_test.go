@@ -2,6 +2,8 @@ package follow
 
 import (
 	"context"
+	"encoding/binary"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -96,6 +98,9 @@ func newWorld(t *testing.T, s store.Engine) *world {
 		}
 		w.p.Close()
 	})
+	if err := w.svc.Start(w.ctx, w.p.Chain); err != nil {
+		t.Fatal(err)
+	}
 	w.follower()
 	return w
 }
@@ -504,6 +509,77 @@ func TestQueueEndsAtStop(t *testing.T) {
 		fl.InstanceStarted("x")
 		for _, tx := range txs {
 			w.wantStatus("x", tx, "mined")
+		}
+	})
+}
+
+// G8 (plan-chain-module Q-E): every version of a followed fact is delivered, in order. The first
+// delivery takes the latest version (pending); while the instance is stopped the fact moves twice
+// (mined, then reorged out); started, it takes the version after the one it took, then the next, each
+// its own entry, and nothing is skipped or taken twice.
+func TestDeliveryTakesEveryVersionInOrder(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		f := w.c.Fund(1)
+		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(f)}); err != nil {
+			t.Fatal(err)
+		}
+		w.boot("ts")
+		a := w.c.Spend(f, 0, 900, nil)
+		w.submit("ts", a)
+		w.wantStatus("ts", a, "pending")
+		w.quiet()
+
+		w.stopped.Store("ts", true)
+		fork := w.c.Height()
+		w.mine(a) // version 2: mined
+		w.c.Fork(fork)
+		if _, err := w.svc.TakeHeaders(w.ctx, fork+1, [][]byte{w.c.Empty(), w.c.Empty()}); err != nil {
+			t.Fatal(err)
+		}
+		w.quiet()
+		name := chain.TxName(*a.TxID())
+		vs, err := w.svc.Versions(name)
+		if err != nil || len(vs) != 3 {
+			t.Fatalf("the chain's versions of a: %d %v", len(vs), err)
+		}
+		if vs[1].Text("status") != "mined" || vs[2].Text("status") == "mined" {
+			t.Fatalf("versions: %q %q", vs[1].Text("status"), vs[2].Text("status"))
+		}
+		w.stopped.Delete("ts")
+		n := w.logLen("ts")
+		w.f.Load().InstanceStarted("ts")
+		w.wantStatus("ts", a, vs[2].Text("status"))
+		w.quiet()
+
+		// The instance's status fact, every version: the chain's versions 1, 2, 3 in order, each with
+		// its status; two new entries.
+		var rows []any
+		if err := w.p.View(w.ctx, "ts", func(c *pool.Call) error {
+			r, err := c.Op("events", map[string]any{"name": "txstatus/status/" + a.TxID().String()})
+			if err != nil {
+				return err
+			}
+			if r.Error != "" {
+				return fmt.Errorf("%s", r.Error)
+			}
+			v, err := dagcbor.Decode(r.OK)
+			rows, _ = v.([]any)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 3 {
+			t.Fatalf("%d versions recorded: %v", len(rows), rows)
+		}
+		for i, row := range rows {
+			rec, _ := row.(map[string]any)["record"].(map[string]any)
+			if v, _ := rec["version"].([]byte); len(v) != 8 || binary.BigEndian.Uint64(v) != uint64(i+1) || vs[i].Version != uint64(i+1) || rec["status"] != vs[i].Text("status") {
+				t.Fatalf("recorded %d: %v, want version %d %q", i, rec, i+1, vs[i].Text("status"))
+			}
+		}
+		if got := w.logLen("ts"); got != n+2 {
+			t.Fatalf("log %d → %d, want two entries", n, got)
 		}
 	})
 }

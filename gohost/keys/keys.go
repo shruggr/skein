@@ -189,6 +189,17 @@ func (k *Keys) ServiceHMAC(ctx context.Context, id string, data []byte) ([32]byt
 	return r.HMAC, nil
 }
 
+// ServiceWallet: the wallet (go-sdk's) of the host service named id: its identity key is
+// ProviderKey(the host's key, id) — the host's key being the name's key when a name is set, else the
+// master key, as NodeKey's. The broadcaster signs its rejections with ServiceWallet("broadcast").
+func (k *Keys) ServiceWallet(id string) (wallet.Interface, error) {
+	sk, err := ProviderKey(k.host, id)
+	if err != nil {
+		return nil, err
+	}
+	return wallet.NewCompletedProtoWallet(sk)
+}
+
 // Wallet is the instance's wallet (go-sdk's): its identity key is the instance's key.
 func (k *Keys) Wallet(handle string) (wallet.Interface, error) {
 	e, err := k.entry(handle)
