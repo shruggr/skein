@@ -436,14 +436,14 @@ func (s *Service) Versions(name string) ([]*Record, error) {
 		return nil, err
 	}
 	defer v.Close()
-	p := factPrefix(name, true)
+	p := store.FactPrefix(name, true)
 	rows, err := v.Keys(p, succ(p), 0, false)
 	if err != nil {
 		return nil, err
 	}
 	var out []*Record
 	for _, row := range rows {
-		_, ver, err := parseFactKey(row.Key)
+		_, ver, err := store.ParseFactKey(row.Key)
 		if err != nil {
 			return nil, err
 		}

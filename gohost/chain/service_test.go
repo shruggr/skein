@@ -45,7 +45,7 @@ func TestFactLayout(t *testing.T) {
 			t.Fatalf("the tip's versions: %d %v", len(rows), err)
 		}
 		want := binary.BigEndian.AppendUint64(append([]byte(nil), k...), 2)
-		if !bytes.Equal(rows[1].Key, want) || !bytes.Equal(chain.FactKey(chain.TipName, 2), want) {
+		if !bytes.Equal(rows[1].Key, want) || !bytes.Equal(store.FactKey(chain.TipName, 2), want) {
 			t.Fatalf("the tip's key %x, want %x", rows[1].Key, want)
 		}
 		record := func(val []byte) (cid.Cid, map[string]any) {
@@ -73,7 +73,7 @@ func TestFactLayout(t *testing.T) {
 		if chain.HeaderName(2) != "chain/header/0000000002" {
 			t.Fatal(chain.HeaderName(2))
 		}
-		val, ok, err := v.Key(chain.FactKey(chain.HeaderName(2), 1))
+		val, ok, err := v.Key(store.FactKey(chain.HeaderName(2), 1))
 		if err != nil || !ok {
 			t.Fatalf("the header fact at 2: %v %v", ok, err)
 		}
@@ -408,7 +408,7 @@ func TestModuleReadsAreNotChainRanges(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		k := chain.FactKey("chain/test/x", 1)
+		k := store.FactKey("chain/test/x", 1)
 		if err := e.st.ChainCommit(store.ChainPart{Conds: []store.Cond{{Key: k, Absent: true}}, Puts: []store.KV{{Key: k, Value: dagcbor.MustEncode(c)}}, Blocks: []store.KV{{Key: c.Bytes(), Value: rec}}}); err != nil {
 			t.Fatal(err)
 		}

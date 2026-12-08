@@ -30,20 +30,25 @@
 //     oldest first. So what survives a crash is always every write up to some point: a prefix.
 //
 // Hence a pointer is never durable without every block written before it — the blocks its log
-// reaches. And because Pebble shows a commit to readers before its fsync ("waiting for the WAL sync
-// after ratcheting the visible sequence number allows another goroutine to read committed data
-// before the WAL has synced", commit.go), a view reads its pointers and its keys from a Pebble
-// snapshot taken while holding the set's commit lock (which every batch that moves a pointer or
-// changes a key holds through its Sync), so a view never sees a write of its set whose Sync has not
-// returned (plan-facts-index R-b: the snapshot replaces the per-set durable pointer map).
+// reaches. A failed WAL write or sync is sticky: every later sync gets the error and nothing more is
+// written (record/log_writer.go), so no write lands on top of a write that was lost.
 //
-// The chain area (plan-chain-slice-go.md A3-A6) is guarded the same way with its own locks, taken
-// in this order after the committing set's lock (if any): the area's RWMutex SHARED, held through
-// the Sync; then one lock per chain key the part names (conditions and puts), in key order. Two
-// writes naming one chain key meet at its lock, so the second compares against the first's value;
-// writes naming different keys do not wait on each other. A chain view takes the area's RWMutex
-// EXCLUSIVE only while it makes its Pebble snapshot, so no chain view holds a chain write whose Sync
-// has not returned. A batch carrying a chain part always takes the locked, synced path.
+// Reads read the database as it is: a view (a set's, or the chain area's) takes a Pebble snapshot at
+// its first read with no lock. Pebble shows a commit to readers before its fsync ("waiting for the
+// WAL sync after ratcheting the visible sequence number allows another goroutine to read committed
+// data before the WAL has synced", commit.go); a view may see such a write (plan-chain-instance.md
+// 7.1: "We read the database, not the disk").
+//
+// HOLDS (plan-chain-instance.md section 8; store.go's FACTS). A batch that moves a pointer, changes a
+// key, carries a chain part or relies on a read takes, in this order: (1) its own set's commit lock
+// (only that set's writers and DeleteSet take it: the pointer compare-and-move and the own reads'
+// compare with no other writer of the set between); (2) one RWMutex per fact it touches, sorted by
+// the fact's key prefix, each once — exclusive for a fact it writes (a set key `v‖name‖0…` it puts
+// or deletes; a chain key its part puts or deletes), shared for one it only relied on (a Range of
+// another source inside one fact; a chain condition it does not write); a chain key that is no fact
+// (an owed note) is its own unit. It compares, writes, Syncs, and only then lets go: no write of a
+// fact it compared lands between its compare and its write. A ChainCommit takes (2) only. A batch
+// carrying a chain part always takes this synced path.
 //
 // Open: Pebble reads the MANIFEST and replays only the WALs not yet flushed (at most
 // MemTableStopWritesThreshold memtables of MemTableSize: about 8 MB here); no compaction is waited
@@ -56,7 +61,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"sort"
 	"sync"
 
@@ -93,21 +97,20 @@ type Options struct {
 type Engine struct {
 	db *pebble.DB
 
-	mu   sync.Mutex
-	sets map[string]*setState
-
-	chain     sync.RWMutex        // the chain area: shared by its writes through Sync, exclusive for a snapshot
-	chainKeys map[string]*keyLock // per chain key, while held or waited for (under mu)
+	mu    sync.Mutex
+	sets  map[string]*setState
+	units map[string]*unitLock // per fact held or waited for (under mu), by its key prefix
 }
 
-// keyLock: one chain key's lock and how many hold or wait for it.
-type keyLock struct {
-	sync.Mutex
+// unitLock: one fact's hold (exclusive: a write of it; shared: a reliance on it) and how many hold
+// or wait for it.
+type unitLock struct {
+	sync.RWMutex
 	n int
 }
 
-// setState: one set's lock, held through a keyed or pointer-moving batch's compare and Sync commit,
-// and by a view taking its snapshot.
+// setState: one set's lock, held by a writer of that set through a keyed or pointer-moving batch's
+// compare and Sync commit, and by DeleteSet.
 type setState struct {
 	commit sync.Mutex
 }
@@ -137,7 +140,7 @@ func Open(dir string, o Options) (*Engine, error) {
 		db.Close()
 		return nil, fmt.Errorf("pebble %s: flush at open: %w", dir, err)
 	}
-	return &Engine{db: db, sets: map[string]*setState{}, chainKeys: map[string]*keyLock{}}, nil
+	return &Engine{db: db, sets: map[string]*setState{}, units: map[string]*unitLock{}}, nil
 }
 
 func (e *Engine) Close() error { return e.db.Close() }
@@ -323,8 +326,8 @@ func (r *reader) get(g getter, cid []byte) ([]byte, bool, error) {
 	return v, ok, err
 }
 
-// view: a read-only store id; its pointers and its keys from one snapshot taken at the first such
-// read, under the set's commit lock.
+// view: a read-only store id; its pointers and its keys from one snapshot of the database as it is,
+// taken at the first such read (no lock).
 type view struct {
 	reader
 
@@ -342,10 +345,7 @@ func (v *view) snapshot() (*pebble.Snapshot, error) {
 		return nil, errClosed
 	}
 	if v.snap == nil {
-		s := v.e.state(v.set)
-		s.commit.Lock()
 		v.snap = v.e.db.NewSnapshot()
-		s.commit.Unlock()
 	}
 	return v.snap, nil
 }
@@ -415,7 +415,18 @@ type writer struct {
 	bad   bool            // a second SetPointer of a name did not expect the batch's own value
 	keyed bool            // the batch changes index keys
 	chain store.ChainPart // the chain part (store.Conditional), checked and written at Commit
-	reads []store.Range   // the reads of other sources relied on (store.Conditional), checked at Commit
+	reads []store.Range   // the reads relied on (store.Conditional), checked at Commit
+	facts map[string]bool // the set's facts the batch writes (by key prefix): held exclusive at Commit
+}
+
+// wrote: the batch writes key k of the set; a fact's key marks the fact held exclusive at Commit.
+func (w *writer) wrote(k []byte) {
+	if name, ok := store.FactName(k); ok {
+		if w.facts == nil {
+			w.facts = map[string]bool{}
+		}
+		w.facts[setFactUnit(w.set, name)] = true
+	}
 }
 
 func (w *writer) g() getter {
@@ -473,6 +484,7 @@ func (w *writer) PutKey(k, v []byte) error {
 		return store.ErrNoBatch
 	}
 	w.keyed = true
+	w.wrote(k)
 	return w.tx.Set(indexKey(w.set, k), v, nil)
 }
 
@@ -481,6 +493,7 @@ func (w *writer) DeleteKey(k []byte) error {
 		return store.ErrNoBatch
 	}
 	w.keyed = true
+	w.wrote(k)
 	return w.tx.Delete(indexKey(w.set, k), nil)
 }
 
@@ -503,7 +516,7 @@ func (w *writer) Rollback() error {
 	if w.tx != nil {
 		w.tx.Close()
 	}
-	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads = nil, nil, nil, false, false, store.ChainPart{}, nil
+	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts = nil, nil, nil, false, false, store.ChainPart{}, nil, nil
 	return nil
 }
 
@@ -567,8 +580,8 @@ func (w *writer) SetPointer(name string, cid, expected []byte) error {
 }
 
 func (w *writer) Commit() error {
-	t, moves, order, bad, keyed, part, holds := w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads
-	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads = nil, nil, nil, false, false, store.ChainPart{}, nil
+	t, moves, order, bad, keyed, part, holds, facts := w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts
+	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts = nil, nil, nil, false, false, store.ChainPart{}, nil, nil
 	if t == nil {
 		return nil
 	}
@@ -580,12 +593,16 @@ func (w *writer) Commit() error {
 	if len(order) == 0 && !keyed && !chained && len(holds) == 0 {
 		return t.Commit(pebble.NoSync)
 	}
-	defer w.e.lockSets(w.set, holds)()
+	units, err := unitsOf(part, holds, facts)
+	if err != nil {
+		return err
+	}
+	s := w.e.state(w.set)
+	s.commit.Lock()
+	defer s.commit.Unlock()
+	defer w.e.lockUnits(units)()
 	if bad {
 		return store.ErrPointerMoved
-	}
-	if chained || chainRead(holds) {
-		defer w.e.lockChain(part, chainRead(holds))()
 	}
 	for _, n := range order {
 		cur, ok, err := get(dbGetter{w.e.db}, pointerKey(w.set, n))
@@ -600,15 +617,21 @@ func (w *writer) Commit() error {
 	for _, r := range holds {
 		var rows []store.KV
 		var err error
-		if r.Source == store.ChainSource {
+		switch {
+		case r.Own:
+			rows, err = keys(w.e.db, w.set, r.Lo, r.Hi, r.Limit, r.Reverse)
+		case r.Source == store.ChainSource:
 			rows, err = keysUnder(w.e.db, chainKeyPrefix, r.Lo, r.Hi, r.Limit, r.Reverse)
-		} else {
+		default:
 			rows, err = keys(w.e.db, r.Source, r.Lo, r.Hi, r.Limit, r.Reverse)
 		}
 		if err != nil {
 			return err
 		}
 		if store.Digest(rows) != r.Digest {
+			if r.Own {
+				return &store.Refused{Own: true, Key: clone(r.Lo)}
+			}
 			return &store.Refused{Source: r.Source, Key: clone(r.Lo)}
 		}
 	}
@@ -620,101 +643,110 @@ func (w *writer) Commit() error {
 	return t.Commit(pebble.Sync)
 }
 
-// chainRead: whether a read relied on is of the chain area.
-func chainRead(holds []store.Range) bool {
+// unit: one fact's hold (its lock name: the Pebble key prefix of the fact's keys) and its mode.
+type unit struct {
+	name string
+	excl bool
+}
+
+// setFactUnit, chainUnit: the lock names. A set's fact `x‖set‖0‖v‖name‖0`; a chain fact
+// `c‖x‖v‖name‖0`; a chain key that is no fact (an owed note): its whole key. Distinct by
+// construction (a set may be called `chain`).
+func setFactUnit(set, name string) string { return string(indexKey(set, store.FactPrefix(name, true))) }
+
+func chainUnit(k []byte) string {
+	if name, ok := store.FactName(k); ok {
+		return string(chainKey(store.FactPrefix(name, true)))
+	}
+	return string(chainKey(k))
+}
+
+// unitsOf: a commit's holds, sorted by name, each once: exclusive for each fact it writes (the set's
+// facts its batch writes; a chain key its part puts or deletes), shared for each it only relied on (a
+// chain condition it does not write; a Range of another source inside one fact). An own read takes
+// none (the set's commit lock holds it); a Range of another source not inside one fact:
+// store.ErrNotOneFact.
+func unitsOf(p store.ChainPart, holds []store.Range, facts map[string]bool) ([]unit, error) {
+	mode := map[string]bool{}
+	for n := range facts {
+		mode[n] = true
+	}
+	for _, kv := range p.Puts {
+		mode[chainUnit(kv.Key)] = true
+	}
+	for _, k := range p.Dels {
+		mode[chainUnit(k)] = true
+	}
+	for _, c := range p.Conds {
+		if n := chainUnit(c.Key); !mode[n] {
+			mode[n] = false
+		}
+	}
 	for _, r := range holds {
+		if r.Own {
+			continue
+		}
+		name, ok := store.FactOf(r)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s from %q", store.ErrNotOneFact, r.Source, r.Lo)
+		}
+		n := setFactUnit(r.Source, name)
 		if r.Source == store.ChainSource {
-			return true
+			n = string(chainKey(store.FactPrefix(name, true)))
+		}
+		if !mode[n] {
+			mode[n] = false
 		}
 	}
-	return false
+	out := make([]unit, 0, len(mode))
+	for n, x := range mode {
+		out = append(out, unit{n, x})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	return out, nil
 }
 
-// lockSets takes the commit lock of set and of every set a read names, sorted by name, each once
-// (two writers that read each other's sets take them in the same order: no deadlock); the answer
-// releases them.
-func (e *Engine) lockSets(set string, holds []store.Range) func() {
-	names := []string{set}
-	for _, r := range holds {
-		if r.Source != store.ChainSource && !slices.Contains(names, r.Source) {
-			names = append(names, r.Source)
-		}
-	}
-	sort.Strings(names)
-	held := make([]*setState, len(names))
-	for i, n := range names {
-		held[i] = e.state(n)
-		held[i].commit.Lock()
-	}
-	return func() {
-		for i := len(held) - 1; i >= 0; i-- {
-			held[i].commit.Unlock()
-		}
-	}
-}
-
-// lockChain takes the chain area's lock — exclusive when the write relies on a read of the chain's
-// keys (a range: no other chain write may land between its check and this write's sync), else
-// shared with every chain key's lock the part names, in key order; the answer releases them (after
+// lockUnits takes every hold in us, in order (exclusive or shared); the answer releases them (after
 // the Sync).
-func (e *Engine) lockChain(p store.ChainPart, exclusive bool) func() {
-	if exclusive {
-		e.chain.Lock()
-		return e.chain.Unlock
-	}
-	e.chain.RLock()
-	names := chainNames(p)
-	held := make([]*keyLock, len(names))
+func (e *Engine) lockUnits(us []unit) func() {
+	held := make([]*unitLock, len(us))
 	e.mu.Lock()
-	for i, k := range names {
-		l := e.chainKeys[k]
+	for i, u := range us {
+		l := e.units[u.name]
 		if l == nil {
-			l = &keyLock{}
-			e.chainKeys[k] = l
+			l = &unitLock{}
+			e.units[u.name] = l
 		}
 		l.n++
 		held[i] = l
 	}
 	e.mu.Unlock()
-	for _, l := range held {
-		l.Lock()
+	for i, l := range held {
+		if us[i].excl {
+			l.Lock()
+		} else {
+			l.RLock()
+		}
 	}
 	return func() {
-		for _, l := range held {
-			l.Unlock()
+		for i, l := range held {
+			if us[i].excl {
+				l.Unlock()
+			} else {
+				l.RUnlock()
+			}
 		}
 		e.mu.Lock()
-		for i, k := range names {
+		for i, u := range us {
 			if held[i].n--; held[i].n == 0 {
-				delete(e.chainKeys, k)
+				delete(e.units, u.name)
 			}
 		}
 		e.mu.Unlock()
-		e.chain.RUnlock()
 	}
 }
 
-// chainNames: the chain keys a part names (its conditions' and its puts'), sorted, once each.
-func chainNames(p store.ChainPart) []string {
-	seen := map[string]struct{}{}
-	for _, c := range p.Conds {
-		seen[string(c.Key)] = struct{}{}
-	}
-	for _, kv := range p.Puts {
-		seen[string(kv.Key)] = struct{}{}
-	}
-	for _, k := range p.Dels {
-		seen[string(k)] = struct{}{}
-	}
-	out := make([]string, 0, len(seen))
-	for k := range seen {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-// addChain: with the part's locks held, checks every condition against the committed chain keys
+// addChain: with the part's holds taken, checks every condition against the committed chain keys
 // (*store.Refused at the first that fails) and puts the part into b.
 func (e *Engine) addChain(b *pebble.Batch, p store.ChainPart) error {
 	for _, c := range p.Conds {
@@ -759,7 +791,11 @@ func (e *Engine) ChainCommit(p store.ChainPart) error {
 		return nil
 	}
 	p = store.ChainPart{Conds: cloneConds(p.Conds), Puts: cloneKVs(p.Puts), Dels: cloneKeys(p.Dels), Blocks: cloneKVs(p.Blocks)}
-	defer e.lockChain(p, false)()
+	units, err := unitsOf(p, nil, nil)
+	if err != nil {
+		return err
+	}
+	defer e.lockUnits(units)()
 	b := e.db.NewBatch()
 	defer b.Close()
 	if err := e.addChain(b, p); err != nil {
@@ -795,8 +831,8 @@ func cloneKVs(kvs []store.KV) []store.KV {
 // ChainView: store.Engine.
 func (e *Engine) ChainView() (store.View, error) { return &chainView{e: e}, nil }
 
-// chainView: the chain area at one snapshot, taken at its first read with the area's lock held
-// exclusive; its keys and its block gate both read that snapshot.
+// chainView: the chain area at one snapshot of the database as it is, taken at its first read
+// (no lock); its keys and its block gate both read that snapshot.
 type chainView struct {
 	e *Engine
 
@@ -812,9 +848,7 @@ func (v *chainView) snapshot() (*pebble.Snapshot, error) {
 		return nil, errClosed
 	}
 	if v.snap == nil {
-		v.e.chain.Lock()
 		v.snap = v.e.db.NewSnapshot()
-		v.e.chain.Unlock()
 	}
 	return v.snap, nil
 }

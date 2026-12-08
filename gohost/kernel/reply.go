@@ -19,9 +19,10 @@ type Reply struct {
 	Rejected string
 	// Failed: a save failed (WP-K2): the kernel answers this until it is closed.
 	Failed *Failed
-	// Reads: the key reads this frame made of other sources (skein_store.source ids) and, in a CHECK,
-	// of the instance's own keys (Peers.Self), as the host served them, each once
-	// (design-agreed-2026-12-05 sections 2b, 2b-2): a CHECK's are the conditions of its request's commit.
+	// Reads: the key reads this frame made of other sources (skein_store.source ids; a read across
+	// more than one fact of another source is not one) and, in a CHECK, of the instance's own keys
+	// (Range.Own), as the host served them, each once (design-agreed-2026-12-05 sections 2b, 2b-2): a
+	// CHECK's are the conditions of its request's commit.
 	Reads []store.Range
 }
 

@@ -144,10 +144,10 @@ func link(c cid.Cid) []byte { return dagcbor.MustEncode(c) }
 
 // chainPart: the part as the store's conditions (plan-chain-module.md 5.2.7; the old txn.rely and
 // txn.emit): a fact write (name, base b, record c), the first of its name in the part — the base
-// still the latest (FactKey(name, b) holds the record read, when b > 0; FactKey(name, b+1) absent or
+// still the latest (store.FactKey(name, b) holds the record read, when b > 0; store.FactKey(name, b+1) absent or
 // already this very record: the same write made twice, an idempotent restatement); a further write of
-// the same name — its key absent; a reliance (name, v, c) — FactKey(name, v) holds c (v > 0) and
-// FactKey(name, v+1) is absent. The blocks once each. Nothing else is a condition. The names it
+// the same name — its key absent; a reliance (name, v, c) — store.FactKey(name, v) holds c (v > 0) and
+// store.FactKey(name, v+1) is absent. The blocks once each. Nothing else is a condition. The names it
 // writes, for Fired.
 func (p *part) chainPart() (store.ChainPart, []string) {
 	var out store.ChainPart
@@ -155,16 +155,16 @@ func (p *part) chainPart() (store.ChainPart, []string) {
 	seen := map[string]uint64{} // name → the next version a further write of it takes
 	for _, w := range p.writes {
 		if next, ok := seen[w.name]; ok {
-			k := FactKey(w.name, next)
+			k := store.FactKey(w.name, next)
 			out.Conds = append(out.Conds, store.Cond{Key: k, Absent: true})
 			out.Puts = append(out.Puts, store.KV{Key: k, Value: link(w.cid)})
 			seen[w.name] = next + 1
 			continue
 		}
 		if w.base > 0 {
-			out.Conds = append(out.Conds, store.Cond{Key: FactKey(w.name, w.base), Want: link(*w.was)})
+			out.Conds = append(out.Conds, store.Cond{Key: store.FactKey(w.name, w.base), Want: link(*w.was)})
 		}
-		k := FactKey(w.name, w.base+1)
+		k := store.FactKey(w.name, w.base+1)
 		out.Conds = append(out.Conds, store.Cond{Key: k, Absent: true, Want: link(w.cid)})
 		out.Puts = append(out.Puts, store.KV{Key: k, Value: link(w.cid)})
 		seen[w.name] = w.base + 2
@@ -172,9 +172,9 @@ func (p *part) chainPart() (store.ChainPart, []string) {
 	}
 	for _, r := range p.relied {
 		if r.version > 0 {
-			out.Conds = append(out.Conds, store.Cond{Key: FactKey(r.name, r.version), Want: link(*r.cid)})
+			out.Conds = append(out.Conds, store.Cond{Key: store.FactKey(r.name, r.version), Want: link(*r.cid)})
 		}
-		out.Conds = append(out.Conds, store.Cond{Key: FactKey(r.name, r.version+1), Absent: true})
+		out.Conds = append(out.Conds, store.Cond{Key: store.FactKey(r.name, r.version+1), Absent: true})
 	}
 	done := map[string]bool{}
 	for _, b := range p.blocks {

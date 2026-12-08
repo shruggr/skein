@@ -55,37 +55,10 @@ func TxName(txid chainhash.Hash) string { return TxPrefix + txid.String() }
 // HeaderName: the header fact at a height.
 func HeaderName(height uint32) string { return fmt.Sprintf("%s%010d", HeaderPrefix, height) }
 
-// The key layout.
-const (
-	tagEvents = 'v'
-	tagOwed   = 'o'
-)
-
-// FactKey: the chain area key of a fact's version.
-func FactKey(name string, version uint64) []byte {
-	k := make([]byte, 0, 1+len(name)+1+8)
-	k = append(k, tagEvents)
-	k = append(k, name...)
-	k = append(k, 0)
-	return binary.BigEndian.AppendUint64(k, version)
-}
-
-// factPrefix: the keys of every version of one fact (exact) or of every fact a prefix starts.
-func factPrefix(name string, exact bool) []byte {
-	k := append([]byte{tagEvents}, name...)
-	if exact {
-		k = append(k, 0)
-	}
-	return k
-}
-
-// parseFactKey: a fact key's name and version.
-func parseFactKey(k []byte) (string, uint64, error) {
-	if len(k) < 1+1+8 || k[0] != tagEvents || k[len(k)-9] != 0 {
-		return "", 0, fmt.Errorf("chain: not a fact key: %x", k)
-	}
-	return string(k[1 : len(k)-9]), binary.BigEndian.Uint64(k[len(k)-8:]), nil
-}
+// The key layout: a fact's keys are the store's (store.FactKey, store.FactPrefix,
+// store.ParseFactKey: one parser for a set's facts and the chain's); the owed notes' tag is the
+// chain's own.
+const tagOwed = 'o'
 
 // owedPrefix: every follow-on note.
 var owedPrefix = []byte{tagOwed, 'f', 'o', 'l', 'l', 'o', 'w', 0}
@@ -195,12 +168,12 @@ func readRecord(v store.View, name string, ver uint64, val []byte) (*Record, []b
 
 // latestOf: a fact's latest version through v (nil: none), with its record's bytes.
 func latestOf(v store.View, name string) (*Record, []byte, error) {
-	p := factPrefix(name, true)
+	p := store.FactPrefix(name, true)
 	rows, err := v.Keys(p, succ(p), 1, true)
 	if err != nil || len(rows) == 0 {
 		return nil, nil, err
 	}
-	n, ver, err := parseFactKey(rows[0].Key)
+	n, ver, err := store.ParseFactKey(rows[0].Key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -215,19 +188,19 @@ type fact struct {
 
 // underOf: every fact's latest version under a name prefix through v, in name order.
 func underOf(v store.View, prefix string) ([]fact, error) {
-	p := factPrefix(prefix, false)
+	p := store.FactPrefix(prefix, false)
 	rows, err := v.Keys(p, succ(p), 0, false)
 	if err != nil {
 		return nil, err
 	}
 	var out []fact
 	for i, row := range rows {
-		name, ver, err := parseFactKey(row.Key)
+		name, ver, err := store.ParseFactKey(row.Key)
 		if err != nil {
 			return nil, err
 		}
 		if i+1 < len(rows) {
-			if next, _, err := parseFactKey(rows[i+1].Key); err == nil && next == name {
+			if next, _, err := store.ParseFactKey(rows[i+1].Key); err == nil && next == name {
 				continue // the latest is the last of its name
 			}
 		}

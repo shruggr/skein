@@ -119,7 +119,7 @@ func load(st store.Engine) (*memory, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := factPrefix(HeaderPrefix, false)
+	p := store.FactPrefix(HeaderPrefix, false)
 	rows, err := v.Keys(p, succ(p), 0, false)
 	if err != nil {
 		return nil, err
@@ -141,7 +141,7 @@ func load(st store.Engine) (*memory, error) {
 	}
 	var facts []latest
 	for _, r := range rows {
-		name, ver, err := parseFactKey(r.Key)
+		name, ver, err := store.ParseFactKey(r.Key)
 		if err != nil {
 			return nil, err
 		}

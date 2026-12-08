@@ -24,8 +24,9 @@
 // never a block, a membership or a pointer.
 //
 // A view reads its pointers and keys from one snapshot of the engine, taken at its first pointer or
-// key read and released by Close; blocks need none (they never change). The snapshot never holds a
-// write whose sync has not returned (a crash could still lose it).
+// key read and released by Close; blocks need none (they never change). It reads the database as it
+// is: a write it sees may not be synced yet. A write whose sync fails fails every later write (the
+// engine's log is one, in order), so nothing is ever written on top of a write that was lost.
 //
 // Host records (the broadcaster's queue, a product's markers and the like) live in the same database
 // under keys whose first byte is none of the block, member, pointer, key and chain tags.
@@ -36,15 +37,25 @@
 // set writer's open batch (Conditional.Chain: "commit these writes if these keys still hold these
 // values", the instance's entry and the chain part in ONE synced write) or on its own
 // (Engine.ChainCommit). A condition that no longer holds refuses the whole write with an error that
-// is ErrRefused (a *Refused naming the key); nothing of the batch, set or chain, is written. Commits
-// touching different chain keys do not wait on each other except through the sync. A chain view
-// (Engine.ChainView) reads one snapshot that never holds a chain write whose sync has not returned.
+// is ErrRefused (a *Refused naming the key); nothing of the batch, set or chain, is written. A chain
+// view (Engine.ChainView) reads one snapshot of the database as it is, as a set's view does.
+//
+// FACTS (the kernel's events layout, kernel-zig/src/index.zig Map.events): a key
+// `v ‖ name ‖ 0x00 ‖ version` is a version of the fact `name`, in a set's keys and in the chain
+// area's alike; a fact's keys are only ever added (a version is never changed or deleted, but by a
+// whole set's ClearKeys or DeleteSet). A commit's HOLDS are per fact (plan-chain-instance.md
+// section 8): exclusive on each fact it writes (its batch's keys, its chain part's puts and
+// deletes), shared on each fact it only relied on (a Range of another source inside one fact, a
+// chain condition it does not write), from its compare through its synced write. So no other write
+// of a fact it compared lands between its compare and its write, and nothing wider than the facts
+// is held: not the chain, not another instance.
 //
 // Source (boundary item 1, plan-chain-slice-answers.md): a read-only view of another instance's
 // committed state (by handle) or of the chain area (the reserved name ChainSource).
 package store
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -67,15 +78,22 @@ var (
 	// (Range); nothing of the batch was written (the kernel's commit import answers -3). The error is
 	// a *Refused naming it.
 	ErrRefused = errors.New("store: refused by the chain")
+	// ErrNotOneFact: a commit holds a read of another source (a set, or the chain area) that is not
+	// inside one fact (FactOf): there is no fact to hold it by. A caller's fault; nothing written.
+	ErrNotOneFact = errors.New("store: a held read of another source is not of one fact")
 )
 
 // Refused: the chain condition that failed (errors.Is(err, ErrRefused)).
 type Refused struct {
-	Source string // "" a chain condition; else the Range's source (a set, or ChainSource)
+	Source string // "" a chain condition, or (Own) the writer's own read; else the Range's source (a set, or ChainSource)
+	Own    bool   // a read of the writer's own set (Range.Own)
 	Key    []byte // the chain key whose value was not the one relied on; a Range: its Lo
 }
 
 func (r *Refused) Error() string {
+	if r.Own {
+		return fmt.Sprintf("store: a read of the writer's own keys from %q changed", r.Key)
+	}
 	if r.Source != "" {
 		return fmt.Sprintf("store: a read of %s from %q changed", r.Source, r.Key)
 	}
@@ -121,12 +139,15 @@ func (p ChainPart) Empty() bool {
 	return len(p.Conds) == 0 && len(p.Puts) == 0 && len(p.Dels) == 0 && len(p.Blocks) == 0
 }
 
-// Range: a read of another source a write relies on (design-agreed-2026-12-05 section 2b: "commit
-// these writes if what the check read is unchanged"): Keys(Lo, Hi, Limit, Reverse) of Source — a
-// set's name, or ChainSource for the chain area's keys — answered rows whose Digest is Digest. At the
-// commit the same Keys are read again from the committed state; a different digest refuses the
-// write (ErrRefused). A single key's read (Key) is the range [k, k‖0x00) with Limit 1.
+// Range: a read a write relies on (design-agreed-2026-12-05 section 2b: "commit these writes if what
+// the check read is unchanged"): Keys(Lo, Hi, Limit, Reverse) — of the writer's own set (Own), of
+// another set (Source: its name) or of the chain area (Source: ChainSource) — answered rows whose
+// Digest is Digest. At the commit the same Keys are read again from the committed state; a different
+// digest refuses the write (ErrRefused). A single key's read (Key) is the range [k, k‖0x00) with
+// Limit 1. A read of another source must lie inside one fact (FactOf; else ErrNotOneFact): it is held
+// by that fact. An own read may be of any keys: the writer's own set lock holds it.
 type Range struct {
+	Own     bool // a read of the writer's own set (Source empty)
 	Source  string
 	Lo, Hi  []byte // Hi nil: no upper bound
 	Limit   int    // 0: all
@@ -163,13 +184,12 @@ func KeyRange(source string, k []byte, v []byte, ok bool) Range {
 	return r
 }
 
-// Conditional is a set writer whose open batch can carry conditions: the chain's part and reads of
-// other sources. Its Commit takes, in this order, the commit lock of the writer's set and of every
-// set a Range names (sorted by name, each once: two writers that read each other's sets take them in
-// the same order), then the chain area's lock — exclusive when a Range names the chain, else shared
-// with the lock of each chain key the part names (sorted) — checks its pointers, then every Range
-// (read again from the committed state), then every chain condition, and writes the set's writes and
-// the chain part in one synced write, or nothing (ErrPointerMoved, or ErrRefused).
+// Conditional is a set writer whose open batch can carry conditions: the chain's part and reads (its
+// own, of other sources). Its Commit takes the commit lock of the writer's own set, then its holds
+// (the package comment's FACTS: one per fact, sorted, each once), checks its pointers, then every
+// Range (read again from the committed state), then every chain condition, and writes the set's
+// writes and the chain part in one synced write, or nothing (ErrPointerMoved, ErrRefused or
+// ErrNotOneFact).
 type Conditional interface {
 	// Chain adds p to the open batch (outside one: ErrNoBatch); called again, the parts add up.
 	Chain(p ChainPart) error
@@ -253,8 +273,8 @@ type Engine interface {
 	// DeleteSet removes the set's memberships, pointers and keys (block bytes stay: nothing collects
 	// unreferenced blocks in step 1): a scratch set, or a removed instance's.
 	DeleteSet(set string) error
-	// ChainView: a read-only view of the chain area: its keys, and the blocks it holds. Its snapshot
-	// (taken at its first read) never holds a chain write whose sync has not returned. No pointers.
+	// ChainView: a read-only view of the chain area: its keys, and the blocks it holds, at one
+	// snapshot of the database as it is (taken at its first read). No pointers.
 	ChainView() (View, error)
 	// ChainCommit writes p to the chain area alone, in one synced write, if every condition holds;
 	// else ErrRefused (a *Refused) and nothing.
@@ -286,4 +306,61 @@ func CheckRecordKey(key []byte) error {
 		return ErrNotRecord
 	}
 	return nil
+}
+
+// The facts' key layout (the package comment's FACTS; kernel-zig/src/index.zig Map.events): one
+// parser for a set's keys and the chain area's.
+const factTag = 'v'
+
+// FactKey: the key of version `version` (8 bytes, big-endian: the chain's counter) of fact name.
+func FactKey(name string, version uint64) []byte {
+	k := make([]byte, 0, 1+len(name)+1+8)
+	k = append(k, factTag)
+	k = append(k, name...)
+	k = append(k, 0)
+	return binary.BigEndian.AppendUint64(k, version)
+}
+
+// FactPrefix: the keys of every version of one fact (exact) or of every fact a prefix starts.
+func FactPrefix(name string, exact bool) []byte {
+	k := append([]byte{factTag}, name...)
+	if exact {
+		k = append(k, 0)
+	}
+	return k
+}
+
+// ParseFactKey: a chain fact key's name and its 8-byte version.
+func ParseFactKey(k []byte) (string, uint64, error) {
+	if len(k) < 1+1+8 || k[0] != factTag || k[len(k)-9] != 0 {
+		return "", 0, fmt.Errorf("store: not a fact key: %x", k)
+	}
+	return string(k[1 : len(k)-9]), binary.BigEndian.Uint64(k[len(k)-8:]), nil
+}
+
+// FactName: the fact a key is a version of (a name holds no 0x00 byte; the version may), or false.
+func FactName(k []byte) (string, bool) {
+	if len(k) < 3 || k[0] != factTag {
+		return "", false
+	}
+	z := bytes.IndexByte(k[1:], 0)
+	if z <= 0 {
+		return "", false
+	}
+	return string(k[1 : 1+z]), true
+}
+
+// FactOf: the one fact a read lies inside — its Lo inside the fact's keys `v‖name‖0…`, and its Hi
+// inside them too or their end `v‖name‖1` — or false (a read across facts, or unbounded).
+func FactOf(r Range) (string, bool) {
+	name, ok := FactName(r.Lo)
+	if !ok || r.Hi == nil {
+		return "", false
+	}
+	p := FactPrefix(name, true)
+	end := append(FactPrefix(name, false), 1)
+	if bytes.HasPrefix(r.Hi, p) || bytes.Equal(r.Hi, end) {
+		return name, true
+	}
+	return "", false
 }

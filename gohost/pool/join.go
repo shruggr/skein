@@ -12,7 +12,7 @@ import (
 // (skein_store.source) and the commit carrying the chain module's part (skein_store.chain_part,
 // commit -3).
 
-// source: Peers.Source — a view of the committed, synced state of the chain (store.ChainSource) or
+// source: Peers.Source — a view of the committed state of the chain (store.ChainSource) or
 // of an instance by its handle; nil when no instance has that handle (no `log`).
 func (p *Pool) source(name string) (store.View, error) {
 	v, err := store.Source(p.cfg.Store, name)

@@ -35,6 +35,12 @@ func putChainKeys(t testing.TB, e store.Engine, kvs ...string) {
 	must(t, e.ChainCommit(p))
 }
 
+// fk: the key of version ver (any text) of fact name (store.FactKey's layout: v ‖ name ‖ 0 ‖ ver).
+func fk(name, ver string) string { return "v" + name + "\x00" + ver }
+
+// fact: the bounds of every version of fact name ([v‖name‖0, v‖name‖1)).
+func fact(name string) (string, string) { return "v" + name + "\x00", "v" + name + "\x01" }
+
 // read: the range as a view of source answers it now (the read a check makes and the host notes).
 func read(t testing.TB, e store.Engine, source, lo, hi string, limit int, reverse bool) store.Range {
 	t.Helper()
@@ -48,6 +54,27 @@ func read(t testing.TB, e store.Engine, source, lo, hi string, limit int, revers
 	rows, err := v.Keys([]byte(lo), h, limit, reverse)
 	must(t, err)
 	return store.Range{Source: source, Lo: []byte(lo), Hi: h, Limit: limit, Reverse: reverse, Digest: store.Digest(rows)}
+}
+
+// readFact: every version of fact name of source (limit 0), the first (limit 1) or the latest
+// (limit 1, reverse), as a check reads it by name.
+func readFact(t testing.TB, e store.Engine, source, name string, limit int, reverse bool) store.Range {
+	lo, hi := fact(name)
+	return read(t, e, source, lo, hi, limit, reverse)
+}
+
+// own: the range as the writer's own committed keys answer it now, filed as its own (Range.Own).
+func own(t testing.TB, e store.Engine, set, lo, hi string) store.Range {
+	t.Helper()
+	v := view(t, e, set) // the set itself, whatever its name (store.Source("chain") is the chain area)
+	defer v.Close()
+	var h []byte
+	if hi != "" {
+		h = []byte(hi)
+	}
+	rows, err := v.Keys([]byte(lo), h, 0, false)
+	must(t, err)
+	return store.Range{Own: true, Lo: []byte(lo), Hi: h, Digest: store.Digest(rows)}
 }
 
 // relying: a set batch moving the stream pointer, holding rs; the commit's answer.
@@ -64,19 +91,27 @@ func relying(t testing.TB, w store.Store, expected []byte, body string, rs ...st
 func wantReadRefused(t testing.TB, err error, source string) {
 	t.Helper()
 	var r *store.Refused
-	if !errors.Is(err, store.ErrRefused) || !errors.As(err, &r) || r.Source != source {
+	if !errors.Is(err, store.ErrRefused) || !errors.As(err, &r) || r.Own || r.Source != source {
 		t.Fatalf("commit: %v, want refused: a read of %s changed", err, source)
 	}
 }
 
+func wantOwnRefused(t testing.TB, err error) {
+	t.Helper()
+	var r *store.Refused
+	if !errors.Is(err, store.ErrRefused) || !errors.As(err, &r) || !r.Own || r.Source != "" {
+		t.Fatalf("commit: %v, want refused: a read of the writer's own keys changed", err)
+	}
+}
+
 func runReads(t *testing.T, eng Engine) {
-	t.Run("reads: unchanged reads of another set and of the chain: written", func(t *testing.T) {
+	t.Run("reads: unchanged reads of another set's facts and of the chain's: written", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
-		putKeys(t, e, "b", "f/1", "one", "f/2", "two", "g/1", "other")
-		putChainKeys(t, e, "tx/1", "pending")
-		rs := []store.Range{read(t, e, "b", "f/", "f0", 0, false), read(t, e, "b", "f/", "f0", 1, true),
-			read(t, e, store.ChainSource, "tx/1", "tx/1\x00", 1, false), read(t, e, "b", "h/", "", 0, false)}
+		putKeys(t, e, "b", fk("f", "1"), "one", fk("f", "2"), "two", fk("g", "1"), "other")
+		putChainKeys(t, e, fk("tx/1", "1"), "pending")
+		rs := []store.Range{readFact(t, e, "b", "f", 0, false), readFact(t, e, "b", "f", 1, true),
+			readFact(t, e, store.ChainSource, "tx/1", 1, false), readFact(t, e, "b", "h", 0, false)}
 		tip, err := relying(t, writer(t, e, "a"), nil, "a one", rs...)
 		must(t, err)
 		wantViewPtr(t, e, "a", tip)
@@ -84,9 +119,9 @@ func runReads(t *testing.T, eng Engine) {
 	t.Run("reads: a changed read of another set refuses the whole write; nothing of it written", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
-		putKeys(t, e, "b", "f/1", "one")
-		r := read(t, e, "b", "f/", "f0", 0, false)
-		putKeys(t, e, "b", "f/1", "ONE")
+		putKeys(t, e, "b", fk("f", "1"), "one")
+		r := readFact(t, e, "b", "f", 0, false)
+		putKeys(t, e, "b", fk("f", "1"), "ONE")
 		c, err := relying(t, writer(t, e, "a"), nil, "a one", r)
 		wantReadRefused(t, err, "b")
 		wantViewPtr(t, e, "a", nil)
@@ -96,48 +131,61 @@ func runReads(t *testing.T, eng Engine) {
 			t.Fatal("a refused write's block is in the set")
 		}
 	})
-	t.Run("reads: a new key inside the range refuses; outside it, past a limit, or in another set, does not", func(t *testing.T) {
+	t.Run("reads: a new version inside the fact read refuses; another fact, a later version past a limit, or another set, does not", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
-		putKeys(t, e, "b", "f/1", "one", "f/2", "two")
-		latest := read(t, e, "b", "f/", "f0", 1, true) // the latest under f/ (as `latest`)
-		first := read(t, e, "b", "f/", "f0", 1, false)
-		all := read(t, e, "b", "f/", "f0", 0, false)
-		putKeys(t, e, "b", "g/1", "x", "f/0", "zero") // f/0 sorts before f/1: first and all change
-		putKeys(t, e, "c", "f/3", "three")
+		putKeys(t, e, "b", fk("f", "1"), "one", fk("f", "2"), "two")
+		latest := readFact(t, e, "b", "f", 1, true) // the latest of f (as `latest`)
+		first := readFact(t, e, "b", "f", 1, false)
+		all := readFact(t, e, "b", "f", 0, false)
+		putKeys(t, e, "b", fk("g", "1"), "x", fk("f", "0"), "zero") // f's 0 sorts before 1: first and all change
+		putKeys(t, e, "c", fk("f", "3"), "three")
 		tip, err := relying(t, writer(t, e, "a"), nil, "a one", latest)
 		must(t, err)
 		_, err = relying(t, writer(t, e, "a"), tip, "a two", first)
 		wantReadRefused(t, err, "b")
 		_, err = relying(t, writer(t, e, "a"), tip, "a two", all)
 		wantReadRefused(t, err, "b")
-		putKeys(t, e, "b", "f/9", "nine")
+		putKeys(t, e, "b", fk("f", "9"), "nine")
 		_, err = relying(t, writer(t, e, "a"), tip, "a two", latest)
 		wantReadRefused(t, err, "b")
 	})
-	t.Run("reads: a key read absent, then put: refused; a chain read changed: refused", func(t *testing.T) {
+	t.Run("reads: a fact key read absent, then put: refused; a chain fact read changed: refused", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		v := view(t, e, "b")
-		k, ok, err := v.Key([]byte("name/x"))
+		k, ok, err := v.Key([]byte(fk("name/x", "1")))
 		must(t, err)
 		v.Close()
-		none := store.KeyRange("b", []byte("name/x"), k, ok)
-		putKeys(t, e, "b", "name/x", "taken")
+		none := store.KeyRange("b", []byte(fk("name/x", "1")), k, ok)
+		putKeys(t, e, "b", fk("name/x", "1"), "taken")
 		_, err = relying(t, writer(t, e, "a"), nil, "a one", none)
 		wantReadRefused(t, err, "b")
-		putChainKeys(t, e, "tx/1", "pending")
-		r := read(t, e, store.ChainSource, "tx/", "tx0", 0, false)
-		putChainKeys(t, e, "tx/1", "mined")
+		putChainKeys(t, e, fk("tx/1", "1"), "pending")
+		r := readFact(t, e, store.ChainSource, "tx/1", 0, false)
+		putChainKeys(t, e, fk("tx/1", "1"), "mined")
 		_, err = relying(t, writer(t, e, "a"), nil, "a one", r)
 		wantReadRefused(t, err, store.ChainSource)
 		wantViewPtr(t, e, "a", nil)
 	})
-	t.Run("reads: a read of the writer's own set is of its committed keys", func(t *testing.T) {
+	t.Run("reads: a held read of another source across facts is not held: ErrNotOneFact, nothing written", func(t *testing.T) {
+		e := eng.New(t)
+		defer e.Close()
+		putKeys(t, e, "b", fk("f", "1"), "one", fk("g", "1"), "two")
+		putChainKeys(t, e, fk("tx/1", "1"), "pending")
+		for _, r := range []store.Range{read(t, e, "b", "v", "w", 0, false), read(t, e, "b", "", "", 0, false),
+			read(t, e, store.ChainSource, "vtx/", "vtx0", 0, false), read(t, e, "b", fk("f", "1"), fk("g", "1"), 0, false)} {
+			if _, err := relying(t, writer(t, e, "a"), nil, "a one", r); !errors.Is(err, store.ErrNotOneFact) || errors.Is(err, store.ErrRefused) {
+				t.Fatalf("%q..%q of %s: %v, want ErrNotOneFact", r.Lo, r.Hi, r.Source, err)
+			}
+		}
+		wantViewPtr(t, e, "a", nil)
+	})
+	t.Run("reads: an own read is of the writer's committed keys, any width; changed: refused (Refused.Own)", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		putKeys(t, e, "a", "k", "1")
-		r := read(t, e, "a", "k", "k\x00", 1, false)
+		r := own(t, e, "a", "", "")
 		w := writer(t, e, "a")
 		c, d := blk("a one")
 		must(t, w.Begin())
@@ -146,16 +194,35 @@ func runReads(t *testing.T, eng Engine) {
 		must(t, w.SetPointer(Pointer, c, nil))
 		must(t, chainer(t, w).Hold(r))
 		must(t, w.Commit())
+		stale := own(t, e, "a", "k", "k\x00")
+		putKeys(t, e, "a", "k", "3")
+		_, err := relying(t, writer(t, e, "a"), c, "a two", stale)
+		wantOwnRefused(t, err)
+	})
+	t.Run("reads: an own read of a set named chain is of its own keys, never the chain area's", func(t *testing.T) {
+		e := eng.New(t)
+		defer e.Close()
+		putKeys(t, e, store.ChainSource, fk("x", "1"), "own")
+		putChainKeys(t, e, fk("x", "1"), "chain's")
+		r := own(t, e, store.ChainSource, fk("x", "1"), fk("x", "1")+"\x00")
+		putChainKeys(t, e, fk("x", "2"), "chain's next")
+		tip, err := relying(t, writer(t, e, store.ChainSource), nil, "chain one", r) // the chain moved: not its read
+		must(t, err)
+		absent := own(t, e, store.ChainSource, fk("y", "1"), fk("y", "1")+"\x00")
+		putKeys(t, e, store.ChainSource, fk("y", "1"), "own, new")
+		_, err = relying(t, writer(t, e, store.ChainSource), tip, "chain two", absent)
+		wantOwnRefused(t, err)
 	})
 	t.Run("reads: Hold outside a batch is ErrNoBatch; a rollback drops the reads", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		w := writer(t, e, "a")
-		if err := chainer(t, w).Hold(read(t, e, "b", "", "", 0, false)); !errors.Is(err, store.ErrNoBatch) {
+		if err := chainer(t, w).Hold(readFact(t, e, "b", "f", 0, false)); !errors.Is(err, store.ErrNoBatch) {
 			t.Fatal(err)
 		}
-		putKeys(t, e, "b", "x", "1")
-		stale := store.Range{Source: "b", Digest: store.Digest(nil)}
+		lo, hi := fact("f")
+		stale := store.Range{Source: "b", Lo: []byte(lo), Hi: []byte(hi), Digest: store.Digest(nil)}
+		putKeys(t, e, "b", fk("f", "1"), "1")
 		must(t, w.Begin())
 		must(t, chainer(t, w).Hold(stale))
 		must(t, w.Rollback())
@@ -164,18 +231,19 @@ func runReads(t *testing.T, eng Engine) {
 	})
 }
 
-// runReadsConcurrent: instances that read each other's sets and commit at once never deadlock, and
-// every write that went through relied on what was there: N instances each read the counter of the
-// next one and write their own; any write whose read changed is refused.
+// runReadsConcurrent: instances that read each other's facts and commit at once never deadlock, and
+// every write that went through relied on what was there: N instances each read the latest of the
+// next one's fact `c` and every version of the previous one's, and write a new version of their own;
+// any write whose read changed is refused.
 func runReadsConcurrent(t *testing.T, eng Engine) {
-	t.Run("reads: instances reading each other's sets commit at once without deadlock", func(t *testing.T) {
+	t.Run("reads: instances reading each other's facts commit at once without deadlock", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		const n, rounds = 4, 30
 		sets := make([]string, n)
 		for i := range sets {
 			sets[i] = fmt.Sprint("s", i)
-			putKeys(t, e, sets[i], "c", "0")
+			putKeys(t, e, sets[i], fk("c", "000"), "0")
 		}
 		tips := make([][]byte, n)
 		var wrote, refused atomic.Int64
@@ -190,11 +258,11 @@ func runReadsConcurrent(t *testing.T, eng Engine) {
 					return
 				}
 				for r := 0; r < rounds; r++ {
-					rs := []store.Range{read(t, e, sets[(i+1)%n], "c", "c\x00", 1, false), read(t, e, sets[(i+n-1)%n], "c", "", 0, false)}
+					rs := []store.Range{readFact(t, e, sets[(i+1)%n], "c", 1, true), readFact(t, e, sets[(i+n-1)%n], "c", 0, false)}
 					c, d := blk(fmt.Sprint(sets[i], " ", r))
 					w.Begin()
 					w.Put(c, d)
-					w.PutKey([]byte("c"), []byte(fmt.Sprint(r+1)))
+					w.PutKey([]byte(fk("c", fmt.Sprintf("%03d", r+1))), []byte(fmt.Sprint(r+1)))
 					w.SetPointer(Pointer, c, tips[i])
 					w.(store.Conditional).Hold(rs...)
 					switch err := w.Commit(); {

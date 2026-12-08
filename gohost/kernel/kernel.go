@@ -21,12 +21,7 @@ type Peers struct {
 	// Kernel at the first read that asks for it (through Source(store.ChainSource)) and closed when
 	// the export returns. Nil: "this host answers no chain".
 	Chain func(view func() (store.View, error), v []byte) ([]byte, error)
-	// Self: the instance's own name (its set, the handle): while a CHECK runs, its reads of the
-	// instance's own keys are noted as another source's are (Reply.Reads, Source = Self) — design
-	// 2b-2: what a check read of its own instance is a condition of its commit exactly as what it read
-	// of another. Empty: none noted.
-	Self string
-	// Source answers skein_store.source (the one read): a read-only view of the committed, synced
+	// Source answers skein_store.source (the one read): a read-only view of the committed
 	// state of another source, an instance by its handle or the chain (store.ChainSource); a nil
 	// view: no such source. The Kernel closes it when the export call that opened it returns (there
 	// is no close import). Nil: no source.

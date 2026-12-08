@@ -8,6 +8,7 @@ package mem
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -430,14 +431,29 @@ func (w *writer) Hold(rs ...store.Range) error {
 	return nil
 }
 
-// checkReadsLocked: with e.mu held, every read relied on, read again from the committed keys.
-func (e *Engine) checkReadsLocked(rs []store.Range) error {
+// checkReadsLocked: with e.mu held, every read relied on by a writer of set, read again from the
+// committed keys: its own (Own), another set's or the chain area's. A read of another source not
+// inside one fact: store.ErrNotOneFact (as the Pebble engine: no fact to hold it by).
+func (e *Engine) checkReadsLocked(set string, rs []store.Range) error {
+	for _, r := range rs {
+		if !r.Own {
+			if _, ok := store.FactOf(r); !ok {
+				return fmt.Errorf("%w: %s from %q", store.ErrNotOneFact, r.Source, r.Lo)
+			}
+		}
+	}
 	for _, r := range rs {
 		m := e.keys[r.Source]
-		if r.Source == store.ChainSource {
+		switch {
+		case r.Own:
+			m = e.keys[set]
+		case r.Source == store.ChainSource:
 			m = e.chainKeys
 		}
 		if store.Digest(keyRange(m, r.Lo, r.Hi, r.Limit, r.Reverse)) != r.Digest {
+			if r.Own {
+				return &store.Refused{Own: true, Key: clone(r.Lo)}
+			}
 			return &store.Refused{Source: r.Source, Key: clone(r.Lo)}
 		}
 	}
@@ -631,7 +647,7 @@ func (w *writer) Commit() error {
 			return store.ErrPointerMoved
 		}
 	}
-	if err := w.e.checkReadsLocked(t.reads); err != nil {
+	if err := w.e.checkReadsLocked(w.set, t.reads); err != nil {
 		return err
 	}
 	if err := w.e.checkChainLocked(t.chain); err != nil {

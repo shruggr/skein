@@ -1,13 +1,11 @@
 package pebble_test
 
 import (
-	"bytes"
 	"errors"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/cockroachdb/pebble/v2/vfs/errorfs"
@@ -135,79 +133,4 @@ func TestSyncWhenAPointerMoves(t *testing.T) {
 		}
 		return nil
 	}, false)
-}
-
-// The snapshot under the commit lock (plan-facts-index R-b): while the WAL sync of a pointer move is
-// held, Pebble already shows the new value to plain reads, but a view whose snapshot was taken before
-// stays at the previous value, and a view's first read waits for the Sync and then reads the new one:
-// no view sees a write whose Sync has not returned.
-func TestViewsNeverSeeAnUnsyncedMove(t *testing.T) {
-	hold := make(chan struct{})
-	entered := make(chan struct{}, 64)
-	var holding atomic.Bool
-	fs := errorfs.Wrap(vfs.NewMem(), errorfs.InjectorFunc(func(op errorfs.Op) error {
-		if isWALSync(op) && holding.Load() {
-			entered <- struct{}{}
-			<-hold
-		}
-		return nil
-	}))
-	e, err := pebble.Open("db", pebble.Options{FS: fs})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
-	w, _ := e.Writer("a")
-	s1, s2 := []byte("tip one"), []byte("tip two")
-	c1, c2 := storetest.RawCID(s1), storetest.RawCID(s2)
-	w.Begin()
-	w.Put(c1, s1)
-	w.SetPointer(storetest.Pointer, c1, nil)
-	if err := w.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	before, _ := e.View("a")
-	defer before.Close()
-	if p, _ := storetest.At(before); !bytes.Equal(p, c1) { // its snapshot taken now
-		t.Fatalf("a view before the move reads %x, want %x", p, c1)
-	}
-	holding.Store(true)
-	done := make(chan error, 1)
-	go func() {
-		w.Begin()
-		w.Put(c2, s2)
-		w.SetPointer(storetest.Pointer, c2, c1)
-		done <- w.Commit()
-	}()
-	<-entered // the move's WAL sync is in progress and held
-	other, _ := e.Writer("a")
-	seen := false
-	for i := 0; i < 1000 && !seen; i++ { // Pebble shows the new value to plain reads before the fsync
-		p, _, _ := other.Pointer(storetest.Pointer)
-		seen = bytes.Equal(p, c2)
-	}
-	t.Logf("a plain read saw the new pointer before its fsync: %v", seen)
-	if p, _ := storetest.At(before); !bytes.Equal(p, c1) {
-		t.Fatalf("a view whose snapshot came before the move reads %x, want %x", p, c1)
-	}
-	during, _ := e.View("a")
-	defer during.Close()
-	read := make(chan []byte, 1)
-	go func() { p, _ := storetest.At(during); read <- p }()
-	select {
-	case p := <-read:
-		t.Fatalf("a view's first read returned %x while the move's sync was held", p)
-	case <-time.After(100 * time.Millisecond):
-	}
-	holding.Store(false)
-	close(hold)
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	if p := <-read; !bytes.Equal(p, c2) {
-		t.Fatalf("the view's first read, after the sync, is %x, want %x", p, c2)
-	}
-	if p, _ := storetest.At(before); !bytes.Equal(p, c1) {
-		t.Fatalf("after the sync the earlier view reads %x, want %x (its snapshot)", p, c1)
-	}
 }

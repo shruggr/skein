@@ -36,7 +36,6 @@ func (c *call) peers() kernel.Peers {
 		ps.Chain = p.cfg.Chain.Read
 	}
 	ps.Source = p.source
-	ps.Self = c.handle
 	ps.Notify = func(op string, v []byte) {
 		switch op {
 		case "say":
