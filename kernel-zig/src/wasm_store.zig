@@ -43,10 +43,10 @@ const shim = struct {
     /// by its handle, or `chain` (I-4: through that source's gate) — read with get, has, key_get,
     /// key_range and take; < 0: no such source. No close: the host keeps it.
     extern "skein_store" fn source(name: [*]const u8, name_len: usize) i32;
-    /// The chain slice: names, on the open batch, the transaction it commits to the chain (the CID of
-    /// the BEEF's bytes as one raw block put in the same batch). 0, or < 0 refused. The host refuses
-    /// (commit -1) a batch naming one that does not move `log`.
-    extern "skein_store" fn chain_tx(store: u32, cid: [*]const u8, cid_len: usize) i32;
+    /// The chain module's part of the open batch (dag-cbor, chain_peer.zig): its fact writes become
+    /// the store's conditions and puts in the chain area, committed with the batch. 0, or < 0 refused.
+    /// The host refuses (commit -1) a batch carrying one that does not move `log`.
+    extern "skein_store" fn chain_part(store: u32, part: [*]const u8, part_len: usize) i32;
 };
 
 pub const WasmStore = struct {
@@ -106,11 +106,11 @@ pub const WasmStore = struct {
         .keyDel = keyDelFn,
         .keyClear = keyClearFn,
         .source = sourceFn,
-        .chainTx = chainTxFn,
+        .chainPart = chainPartFn,
     };
 
-    fn chainTxFn(ctx: *anyopaque, beef: []const u8) anyerror!void {
-        if (shim.chain_tx(self(ctx).id, beef.ptr, beef.len) < 0) return error.Store;
+    fn chainPartFn(ctx: *anyopaque, part: []const u8) anyerror!void {
+        if (shim.chain_part(self(ctx).id, part.ptr, part.len) < 0) return error.Store;
     }
 
     /// Another source's store (the chain slice): read only, by the host's id; null: no such source.
@@ -138,12 +138,12 @@ pub const WasmStore = struct {
         .keyDel = refuseDelFn,
         .keyClear = refuseFn,
         .source = noSourceFn,
-        .chainTx = refuseTxFn,
+        .chainPart = refusePartFn,
     };
     fn noSourceFn(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;
     }
-    fn refuseTxFn(_: *anyopaque, _: []const u8) anyerror!void {
+    fn refusePartFn(_: *anyopaque, _: []const u8) anyerror!void {
         return error.ReadOnly;
     }
     fn refuseFn(_: *anyopaque) anyerror!void {

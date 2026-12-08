@@ -288,7 +288,11 @@ pub fn eventsValue(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery)
 /// The chain slice (the one read): another source's rows as dag-cbor [{name, version: bytes, cid,
 /// record}], in key order (name, then version). error.UnknownSource: the host names no such source.
 pub fn sourceValue(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery) !Value {
-    const rows = (try s.sourceEvents(a, q)) orelse return error.UnknownSource;
+    return sourceRowsValue(a, (try s.sourceEvents(a, q)) orelse return error.UnknownSource);
+}
+
+/// Another source's rows as that answer's value.
+pub fn sourceRowsValue(a: std.mem.Allocator, rows: []const storem.SourceRow) !Value {
     const out = try a.alloc(Value, rows.len);
     for (rows, out) |r, *o| {
         var m = cbor.MapBuilder.init(a);

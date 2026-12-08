@@ -19,6 +19,8 @@ const signer = @import("signer.zig");
 const session = @import("session.zig");
 const dispatch = @import("dispatch.zig");
 const brc100 = @import("brc100");
+const chain_peer = @import("chain_peer.zig");
+const chainlib = @import("chain");
 const Value = cbor.Value;
 const curve = bsvz.primitives.ec;
 const PW = bsvz.wallet.proto_wallet.ProtoWallet;
@@ -45,11 +47,11 @@ const Mem = struct {
     /// The chain slice, test only: the other sources this store's host serves, by name (a handle,
     /// or `chain`): their backends, read through `source` (not owned).
     sources: std.StringHashMapUnmanaged(index.Backend) = .empty,
-    /// The chain slice, test only: the transactions named, each landed with its write's `log` move
-    /// (gpa-owned), the one the open write names, and whether the chain refuses the next named one
-    /// (refused at the move of `log`: the write refused, as the host's commit -3).
-    txs: std.ArrayListUnmanaged([]u8) = .empty,
-    tx_open: ?[]u8 = null,
+    /// The chain, test only: the chain parts handed over (skein_store.chain_part: the module's
+    /// recording at a COMMIT, dag-cbor), each landed with its write's `log` move (gpa-owned), and the
+    /// one the open write carries.
+    parts: std.ArrayListUnmanaged([]u8) = .empty,
+    part_open: ?[]u8 = null,
     /// K-5: the next move of `log` is refused as a lost condition (the store's -3): nothing of the
     /// write is written (a named transaction dropped).
     condition_lost: bool = false,
@@ -83,18 +85,18 @@ const Mem = struct {
         for (m.moved.items) |x| m.gpa.free(x);
         m.moved.deinit(m.gpa);
         m.sources.deinit(m.gpa);
-        for (m.txs.items) |x| m.gpa.free(x);
-        m.txs.deinit(m.gpa);
-        if (m.tx_open) |x| m.gpa.free(x);
+        for (m.parts.items) |x| m.gpa.free(x);
+        m.parts.deinit(m.gpa);
+        if (m.part_open) |x| m.gpa.free(x);
     }
-    fn chainTx(ctx: *anyopaque, beef: []const u8) anyerror!void {
+    fn chainPart(ctx: *anyopaque, part: []const u8) anyerror!void {
         const m = self(ctx);
-        if (m.tx_open != null) return error.OneTxPerBatch;
-        m.tx_open = try m.gpa.dupe(u8, beef);
+        if (m.part_open != null) return error.OnePartPerBatch;
+        m.part_open = try m.gpa.dupe(u8, part);
     }
     fn dropTx(m: *Mem) void {
-        if (m.tx_open) |x| m.gpa.free(x);
-        m.tx_open = null;
+        if (m.part_open) |x| m.gpa.free(x);
+        m.part_open = null;
     }
     fn source(ctx: *anyopaque, _: std.mem.Allocator, name: []const u8) anyerror!?index.Backend {
         return self(ctx).sources.get(name);
@@ -182,9 +184,9 @@ const Mem = struct {
                 m.dropTx();
                 return error.ConditionLost;
             }
-            if (m.tx_open) |t| {
-                try m.txs.append(m.gpa, t);
-                m.tx_open = null;
+            if (m.part_open) |t| {
+                try m.parts.append(m.gpa, t);
+                m.part_open = null;
             }
             try m.moved.append(m.gpa, try m.gpa.dupe(u8, cid));
         }
@@ -194,7 +196,7 @@ const Mem = struct {
         }
         try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = source, .chainTx = chainTx };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = source, .chainPart = chainPart };
     fn backend(m: *Mem) index.Backend {
         return .{ .ctx = m, .vt = &vt };
     }
@@ -264,7 +266,7 @@ const Snap = struct {
     fn setPointer(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
         return error.ReadOnly;
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = begin, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = begin, .source = noSource, .chainTx = noTx };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = begin, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = begin, .source = noSource, .chainPart = noTx };
     fn noSource(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;
     }
@@ -401,6 +403,144 @@ const Wallet = struct {
     }
 };
 
+// ---------------------------------------------------------------- the host's half of the chain, stood in
+
+/// The host's answers to the chain module's reads (Peers.chain; kernel-zig/src/chain_peer.zig), over
+/// a chain of one block above block 0: height 1 holds the funding transaction `fund` alone (its
+/// merkle root is its txid), the tip. The chain area holds no fact: every transaction is new. Each
+/// request is kept (`asked`); `fail` answers every read with that failure text, `reply` with those
+/// bytes. `beef(i)` is a BEEF of `fund` (proven by its BUMP at height 1) and a spend of its output i
+/// (an empty unlocking script verifies: `<tag> OP_DROP OP_TRUE`), each i its own transaction.
+const ChainHost = struct {
+    arena: std.heap.ArenaAllocator,
+    asked: std.ArrayListUnmanaged([]const u8) = .empty,
+    fail: ?[]const u8 = null,
+    reply: ?[]const u8 = null,
+    validated: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
+    fund: []const u8 = "",
+    fund_txid: [32]u8 = undefined,
+
+    const CV = chain_peer.cv.Value;
+    const CE = chain_peer.cv.Entry;
+    const OUTS = 16;
+    const HASH1 = [_]u8{0x11} ** 32;
+
+    fn init(gpa: std.mem.Allocator) !ChainHost {
+        var c: ChainHost = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
+        const a = c.arena.allocator();
+        var outs: [OUTS]u64 = undefined;
+        @memset(&outs, 10_000);
+        c.fund = try txRaw(a, &.{[_]u8{0xf0} ** 32}, &.{0}, &outs, 0xf0);
+        c.fund_txid = chainlib.beef.txidOf(c.fund);
+        return c;
+    }
+    fn deinit(c: *ChainHost) void {
+        c.arena.deinit();
+    }
+    fn al(c: *ChainHost) std.mem.Allocator {
+        return c.arena.allocator();
+    }
+
+    /// A transaction: inputs (txid, vout) with empty unlocking scripts, outputs of `sats` each locked
+    /// by `<tag> OP_DROP OP_TRUE`, lock time 0.
+    fn txRaw(a: std.mem.Allocator, txids: []const [32]u8, vouts: []const u32, sats: []const u64, tag: u8) ![]const u8 {
+        var o: std.ArrayList(u8) = .empty;
+        try o.appendSlice(a, &.{ 1, 0, 0, 0, @intCast(txids.len) });
+        for (txids, vouts) |t, v| {
+            try o.appendSlice(a, &t);
+            try o.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, v)));
+            try o.appendSlice(a, &.{ 0, 0xff, 0xff, 0xff, 0xff });
+        }
+        try o.append(a, @intCast(sats.len));
+        for (sats) |x| {
+            try o.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u64, x)));
+            try o.appendSlice(a, &.{ 4, 1, tag, 0x75, 0x51 });
+        }
+        try o.appendSlice(a, &.{ 0, 0, 0, 0 });
+        return o.items;
+    }
+
+    /// The spend of the funding output i (tag 0x40 + i), its txid (internal order).
+    fn spend(c: *ChainHost, i: u32) ![]const u8 {
+        return txRaw(c.al(), &.{c.fund_txid}, &.{i}, &.{1_000}, @intCast(0x40 + i));
+    }
+
+    /// A BEEF (V1) of `fund` with its BUMP and the spend of output i.
+    fn beef(c: *ChainHost, i: u32) ![]const u8 {
+        const a = c.al();
+        const PE = std.meta.Elem(std.meta.Elem(@FieldType(bsvz.spv.MerklePath, "path")));
+        const lv = try a.dupe(PE, &.{.{ .offset = 0, .hash = .{ .bytes = c.fund_txid }, .txid = true }});
+        const bumps = try a.dupe(bsvz.spv.MerklePath, &.{.{ .block_height = 1, .path = try a.dupe([]PE, &.{lv}) }});
+        const sp = try c.spend(i);
+        const entries = try a.dupe(chainlib.beef.Entry, &.{
+            .{ .txid = c.fund_txid, .format = .raw_with_bump, .bump = 0, .raw = c.fund },
+            .{ .txid = chainlib.beef.txidOf(sp), .format = .raw, .raw = sp },
+        });
+        return chainlib.beef.serialize(a, .{ .version = chainlib.beef.V1, .bumps = bumps, .entries = entries });
+    }
+
+    /// The spend of output i's txid in display order (as the chain's facts name it).
+    fn txidHex(c: *ChainHost, i: u32) ![]const u8 {
+        var t = chainlib.beef.txidOf(try c.spend(i));
+        std.mem.reverse(u8, &t);
+        return std.fmt.allocPrint(c.al(), "{x}", .{&t});
+    }
+
+    /// A read's answer.
+    fn answer(c: *ChainHost, a: std.mem.Allocator, req: []const u8) !chain_peer.Answer {
+        try c.asked.append(c.al(), try c.al().dupe(u8, req));
+        if (c.fail) |t| return .{ .failed = t };
+        if (c.reply) |r| return .{ .answer = r };
+        const q = chain_peer.cv.decode(a, req) catch return .{ .failed = "not dag-cbor" };
+        const op = q.getText("op") orelse "";
+        const v: CV = if (std.mem.eql(u8, op, "header")) blk: {
+            const ht = q.get("height") orelse return .{ .failed = "no height" };
+            if (ht != .uint or ht.uint > 1) break :blk .null;
+            // Block 0 is regtest's genesis (its hash names the network); block 1 holds `fund` alone.
+            const g = chainlib.chain.Network.regtest.genesis();
+            const g_hash = chainlib.header.hash(&g);
+            const g_root = (try chainlib.header.Header.parse(&g)).merkle_root;
+            const h = try a.dupe(CE, &.{
+                .{ .key = "hash", .value = .{ .bytes = try a.dupe(u8, if (ht.uint == 0) &g_hash else &HASH1) } },
+                .{ .key = "root", .value = .{ .bytes = try a.dupe(u8, if (ht.uint == 0) &g_root else &c.fund_txid) } },
+                .{ .key = "time", .value = .{ .uint = if (ht.uint == 0) 1296688602 else 1_700_000_000 } },
+                .{ .key = "bits", .value = .{ .uint = 0x207fffff } },
+            });
+            const hc = chain_peer.cv.cidOf(if (ht.uint == 0) "chain/header/0000000000 version 1" else "chain/header/0000000001 version 1");
+            break :blk .{ .map = try a.dupe(CE, &.{ .{ .key = "version", .value = .{ .uint = 1 } }, .{ .key = "cid", .value = .{ .cid = try a.dupe(u8, &hc) } }, .{ .key = "header", .value = .{ .map = h } } }) };
+        } else if (std.mem.eql(u8, op, "tip")) blk: {
+            const tc = chain_peer.cv.cidOf("chain/tip version 1");
+            break :blk .{ .map = try a.dupe(CE, &.{ .{ .key = "height", .value = .{ .uint = 1 } }, .{ .key = "hash", .value = .{ .bytes = &HASH1 } }, .{ .key = "version", .value = .{ .uint = 1 } }, .{ .key = "cid", .value = .{ .cid = try a.dupe(u8, &tc) } } }) };
+        } else if (std.mem.eql(u8, op, "latest") or std.mem.eql(u8, op, "get"))
+            .null
+        else if (std.mem.eql(u8, op, "under"))
+            .{ .array = &.{} }
+        else if (std.mem.eql(u8, op, "validated"))
+            .{ .boolean = c.validated.contains((q.getBytes("txid") orelse return .{ .failed = "no txid" })[0..32].*) }
+        else if (std.mem.eql(u8, op, "verified")) blk: {
+            const ts = q.get("txids") orelse return .{ .failed = "no txids" };
+            for (ts.array) |t| try c.validated.put(c.al(), t.bytes[0..32].*, {});
+            break :blk .null;
+        } else return .{ .failed = "no such read" };
+        return .{ .answer = try chain_peer.cv.encode(a, v) };
+    }
+
+    /// Peers.chain over a *ChainHost ctx.
+    fn call(ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!chain_peer.Answer {
+        const c: *ChainHost = @ptrCast(@alignCast(ctx));
+        return c.answer(a, req);
+    }
+
+    /// The part a COMMIT handed over, decoded: the names it writes.
+    fn writes(a: std.mem.Allocator, part: []const u8) ![]const []const u8 {
+        const v = try chain_peer.cv.decode(a, part);
+        var out: std.ArrayList([]const u8) = .empty;
+        const ws = v.get("writes") orelse return error.NoWrites;
+        for (ws.array) |w| try out.append(a, w.getText("name").?);
+        return out.items;
+    }
+};
+
 // ---------------------------------------------------------------- the instance
 
 const World = struct {
@@ -418,13 +558,8 @@ const World = struct {
     emits: usize = 0,
     /// B1: the emit notices themselves, in order (their message, address and place).
     notices: std.ArrayListUnmanaged(scheduler.Outgoing) = .empty,
-    /// The stand-in for the host's chain service (`Peers.chain`, chain_): every request it was asked
-    /// (dag-cbor), and what it answers — `chain_fail` a failure text; `chain_reply` as given; else
-    /// {pass: {txid: 32 × the request's number}}.
-    chain_asked: std.ArrayListUnmanaged([]const u8) = .empty,
-    chain_fail: ?[]const u8 = null,
-    chain_reply: ?Value = null,
-    chain_n: u8 = 0,
+    /// The stand-in for the host's half of the chain (`Peers.chain`: the module's reads; ChainHost).
+    chain: ChainHost,
 
     fn a(w: *World) std.mem.Allocator {
         return w.arena.allocator();
@@ -453,7 +588,6 @@ const World = struct {
         const al = w.a();
         const kept: scheduler.Outgoing = .{
             .message = al.dupe(u8, o.message) catch return,
-            .body = al.dupe(u8, o.body) catch return,
             .transport = al.dupe(u8, o.transport) catch return,
             .address = al.dupe(u8, o.address) catch return,
             .place = if (o.place) |p| .{ .s = p.s, .i = p.i, .thread = al.dupe(u8, p.thread) catch return } else null,
@@ -468,21 +602,17 @@ const World = struct {
         const w: *World = @ptrCast(@alignCast(ctx));
         return Wallet.call(&w.wallet, al, frame);
     }
-    fn chain_(ctx: *anyopaque, al: std.mem.Allocator, req: Value) anyerror!scheduler.PeerAnswer {
+    fn chain_(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!chain_peer.Answer {
         const w: *World = @ptrCast(@alignCast(ctx));
-        try w.chain_asked.append(w.a(), try cbor.encode(w.a(), req));
-        if (w.chain_fail) |t| return .{ .failed = t };
-        if (w.chain_reply) |v| return .{ .answer = v };
-        w.chain_n += 1;
-        var t = cbor.MapBuilder.init(al);
-        try t.put("txid", .{ .bytes = try al.dupe(u8, &([_]u8{w.chain_n} ** 32)) });
-        var m = cbor.MapBuilder.init(al);
-        try m.put("pass", t.value());
-        return .{ .answer = m.value() };
+        return w.chain.answer(al, req);
     }
-    /// The i-th request the chain service was asked, decoded.
+    /// The i-th read the chain module asked, decoded.
     fn asked(w: *World, i: usize) !Value {
-        return cbor.decode(w.a(), w.chain_asked.items[i]);
+        return cbor.decode(w.a(), w.chain.asked.items[i]);
+    }
+    /// A BEEF that passes (ChainHost.beef): the spend of the funding output i.
+    fn beef(w: *World, i: u32) ![]const u8 {
+        return w.chain.beef(i);
     }
 
     /// A world over its own store; `rows` the genesis's starting rows (each given its settings),
@@ -508,7 +638,7 @@ const World = struct {
 
     fn initExtra(gpa: std.mem.Allocator, rows: []const Value, with_root: bool, apps: []const []const u8, services: ?Value, extra: Extra) !*World {
         const w = try gpa.create(World);
-        w.* = .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa), .mem = Mem.init(gpa), .ix = undefined, .run = undefined, .rt = undefined, .lines = .init(gpa) };
+        w.* = .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa), .mem = Mem.init(gpa), .ix = undefined, .run = undefined, .rt = undefined, .lines = .init(gpa), .chain = try ChainHost.init(gpa) };
         w.ix = try index.Index.init(gpa, w.mem.backend(), false);
         w.run = try sharedRunner();
         const s = w.ix.store();
@@ -624,6 +754,7 @@ const World = struct {
         w.ix.deinit();
         w.mem.deinit();
         w.lines.deinit();
+        w.chain.deinit();
         w.arena.deinit();
         w.gpa.destroy(w);
     }
@@ -2089,25 +2220,28 @@ test "design 2c (T0) — nothing of the handler runs before the entry's save: a 
     w.rt.peers.emit = World.emit_;
     const tip = try a.dupe(u8, w.mem.ptr().?);
     const keys = try keyDump(a, w.mem.backend());
-    const arr = try w.arrival(try plain(a, "/submit", "counted"), 0);
+    const arr = try w.arrival(try plain(a, "/submitcounted", try w.beef(0)), 0);
     const c = try w.rt.check(a, arr);
     try testing.expect(c == .ready);
+    const asked1 = w.chain.asked.items.len;
     w.mem.condition_lost = true;
     try expectAgain(try w.commit(c.ready), .store);
     try testing.expectEqual(@as(usize, 0), runs(w));
     try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
     try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
-    try testing.expectEqual(@as(usize, 0), w.mem.txs.items.len);
+    try testing.expectEqual(@as(usize, 0), w.mem.parts.items.len);
     try testing.expectEqual(@as(usize, 0), w.emits);
     try testing.expect(w.rt.failed == null);
-    // Only the check runs again (the chain service asked a second time); the commit lands; the handler runs once.
+    // Only the check runs again (the chain's reads asked again); the commit lands; the handler runs once.
+    const asked2 = w.chain.asked.items.len;
+    try testing.expect(asked2 > asked1);
     const c2 = try w.rt.check(a, arr);
-    try testing.expectEqual(@as(usize, 2), w.chain_asked.items.len);
+    try testing.expect(w.chain.asked.items.len > asked2);
     const o = try w.commit(c2.ready);
     try testing.expect(o == .committed);
     try testing.expectEqualStrings("finished", o.committed.state);
     try testing.expectEqual(@as(usize, 1), runs(w));
-    try testing.expectEqual(@as(usize, 1), w.mem.txs.items.len);
+    try testing.expectEqual(@as(usize, 1), w.mem.parts.items.len);
     // Write 1's slot taken first (`log` moved): again slot, nothing written, nothing run, the kernel
     // goes on; the same READY placed again lands (design 2b-2).
     const cx = try w.rt.check(a, try w.arrival(try plain(a, "/proven", "x"), 0));
@@ -2132,12 +2266,7 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
     const a = w.a();
     w.rt.peers.emit = World.emit_;
     v.rt.peers.emit = World.emit_;
-    var t = cbor.MapBuilder.init(a);
-    try t.put("txid", .{ .bytes = &([_]u8{0xab} ** 32) });
-    const pass = try row(a, &.{.{ "pass", t.value() }});
-    w.chain_reply = pass;
-    v.chain_reply = pass;
-    const arr = try w.arrival(try plain(a, "/submit", "counted"), 0);
+    const arr = try w.arrival(try plain(a, "/submitcounted", try w.beef(0)), 0);
     const c = try w.rt.check(a, arr);
     const before = try atPointer(a, &w.mem);
     w.mem.refuse_processing = error.Disk;
@@ -2151,7 +2280,7 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
     // Write 1 holds: `log` at the entry, its transaction named with it, its door as checked; the
     // cursor not past it (unprocessed).
     try testing.expectEqualSlices(u8, entry, w.mem.ptr().?);
-    try testing.expectEqual(@as(usize, 1), w.mem.txs.items.len);
+    try testing.expectEqual(@as(usize, 1), w.mem.parts.items.len);
     try testing.expect((try w.store().get(a, entry)).?.get("door").?.get("tx") != null);
     const at = try atPointer(a, &w.mem);
     try testing.expectEqualSlices(u8, entry, at.tip);
@@ -2219,13 +2348,13 @@ test "design 2c (T0) — a handler's error is its own saved state: the entry and
     defer w.deinit();
     const a = w.a();
     const commits = w.mem.commits;
-    const o = try w.arrive(try plain(a, "/submitboom", "a BEEF"));
+    const o = try w.arrive(try plain(a, "/submitboom", try w.beef(0)));
     try testing.expectEqualStrings("errored", o.state);
     try testing.expectEqual(@as(i128, 500), o.answer.?.status);
     try testing.expectEqual(commits + 2, w.mem.commits);
     // The entry and its transaction stay.
     try testing.expectEqualSlices(u8, o.entry, w.mem.ptr().?);
-    try testing.expectEqual(@as(usize, 1), w.mem.txs.items.len);
+    try testing.expectEqual(@as(usize, 1), w.mem.parts.items.len);
     try testing.expect((try w.store().get(a, o.entry)).?.get("door").?.get("tx") != null);
     // The thread's state, saved: errored; what it did dropped.
     const tip = try tipRec(w.store(), a, o.thread.?);
@@ -3272,12 +3401,14 @@ test "chain slice (K-2): a step reads only its own instance — events with a so
     try testing.expectEqualStrings("events: source: a step reads only what its instance holds", (try bodyOf(a, s.answer)).get("error").?.string);
 }
 
-// ---------------------------------------------------------------- the chain slice: the commit that names a transaction (K-3)
+// ---------------------------------------------------------------- the chain module's checks and the commit's chain part (K-3)
 //
-// `chain.beef` asks the host's chain service {op: "validate", beef: <the request's body>}; on a pass
-// the kernel keeps the BEEF as one raw block and the txid (READY.tx, door.tx); COMMIT names the BEEF
-// on its one write (skein_store chain_tx), which lands with the chain's or not at all (K-5: -3 is
-// `again`, rolled back in place: the host checks the arrival again and commits again).
+// `chain.beef` runs the chain module in the kernel over the host's reads (Peers.chain; ChainHost
+// stands in): on a pass the BEEF is taken apart into blocks READY carries and its pointer record
+// names it (READY.tx, door.tx); COMMIT records it with the module (recordBeef) and hands the part on
+// its one write (skein_store chain_part), which lands with the chain's conditions or not at all (K-5:
+// -3 is `again`, rolled back in place: the host checks the arrival again and commits again).
+// `chain.reject` is the module's rejectCheck over the same reads.
 
 fn submitRows(a: std.mem.Allocator) ![]const Value {
     var rs = std.array_list.Managed(Value).init(a);
@@ -3286,6 +3417,8 @@ fn submitRows(a: std.mem.Allocator) ![]const Value {
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/fake") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.fakepass"}) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/twice") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "chain.beef" }) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/reject") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"chain.reject"}) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submitcounted") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }),
     });
     return rs.items;
 }
@@ -3310,48 +3443,68 @@ fn expectCheckFault(c: scheduler.Runtime.CheckOut, text: []const u8) !void {
     };
 }
 
-test "chain slice (K-3): a submit — chain.beef asks the chain service to validate the body; READY.tx and the BEEF's raw block; COMMIT names it on the one write; door.tx and door.blocks; the handler ran; a commit without one names none" {
+fn carriedIn(ready: Value, c: []const u8) ?[]const u8 {
+    for (ready.get("blocks").?.array) |b| if (std.mem.eql(u8, b.get("cid").?.cid, c)) return Value.bytesOf(b.get("bytes"));
+    return null;
+}
+
+test "chain module (K-3): a submit — chain.beef runs the module over the host's reads; READY.tx names the BEEF's pointer record (dag-cbor) and the txid; the BEEF taken apart into blocks READY carries; COMMIT hands the chain part on the one write; door.tx, door.blocks, door.relied; the handler ran; a commit without one hands none" {
     const w = try submitWorld(true);
     defer w.deinit();
     const a = w.a();
-    const beef = "a BEEF's bytes (the service judges them)";
-    const c = try w.check(try plain(a, "/submit", beef));
+    const c = try w.check(try plain(a, "/submit", try w.beef(0)));
     try testing.expect(c == .ready);
-    // The service was asked exactly {op: "validate", beef}.
-    const q = try w.asked(0);
-    try testing.expectEqual(@as(usize, 2), q.map.len);
-    try testing.expectEqualStrings("validate", q.get("op").?.string);
-    try testing.expectEqualStrings(beef, Value.bytesOf(q.get("beef")).?);
-    const bc = try cidm.ofRaw(a, beef);
+    // The module read the header its BUMP names through the host.
+    var header_read = false;
+    for (0..w.chain.asked.items.len) |i| {
+        const q = try w.asked(i);
+        if (std.mem.eql(u8, Value.str(q.get("op")).?, "header") and Value.intOf(q.get("height")).? == 1) header_read = true;
+    }
+    try testing.expect(header_read);
     const tx = c.ready.get("tx").?;
-    try testing.expectEqualSlices(u8, bc, tx.get("beef").?.cid);
-    try testing.expectEqualSlices(u8, &([_]u8{1} ** 32), Value.bytesOf(tx.get("txid")).?);
-    const carried = for (c.ready.get("blocks").?.array) |b| {
-        if (std.mem.eql(u8, b.get("cid").?.cid, bc)) break Value.bytesOf(b.get("bytes")).?;
-    } else return error.TestUnexpectedResult;
-    try testing.expectEqualStrings(beef, carried);
-    try testing.expect(!(try w.store().has(bc))); // CHECK writes nothing
+    const ptr = tx.get("beef").?.cid;
+    try testing.expectEqual(cidm.DAG_CBOR, cidm.codecOf(ptr));
+    const hex = try w.chain.txidHex(0);
+    try testing.expectEqualStrings(hex, &std.fmt.bytesToHex(Value.bytesOf(tx.get("txid")).?[0..32].*, .lower));
+    // The pointer record and the spend's own bytes (under its bitcoin-tx CID) are carried.
+    try testing.expect(carriedIn(c.ready, ptr) != null);
+    const sp = try w.chain.spend(0);
+    const spc = chainlib.store.hashCid(.tx, chainlib.beef.txidOf(sp));
+    try testing.expectEqualSlices(u8, sp, carriedIn(c.ready, &spc).?);
+    try testing.expect(!(try w.store().has(ptr))); // CHECK writes nothing
+    // The scripts the check ran are the host's validated set now (Q-F).
+    try testing.expect(w.chain.validated.contains(chainlib.beef.txidOf(sp)));
     const o = try w.commit(c.ready);
     try testing.expect(o == .committed);
     try testing.expectEqual(@as(i128, 200), o.committed.answer.?.status);
     const d = (try w.store().get(a, o.committed.entry)).?.get("door").?;
-    try testing.expectEqualSlices(u8, bc, d.get("tx").?.get("beef").?.cid);
-    try testing.expectEqualSlices(u8, &([_]u8{1} ** 32), Value.bytesOf(d.get("tx").?.get("txid")).?);
-    try testing.expect(hasCidIn(d.get("blocks").?.array, bc));
-    try testing.expectEqualStrings(beef, (try w.store().bytes(a, bc)).?);
-    // Named on the write that moved `log` to the entry, once.
-    try testing.expectEqual(@as(usize, 1), w.mem.txs.items.len);
-    try testing.expectEqualSlices(u8, bc, w.mem.txs.items[0]);
+    try testing.expectEqualSlices(u8, ptr, d.get("tx").?.get("beef").?.cid);
+    try testing.expectEqualSlices(u8, Value.bytesOf(tx.get("txid")).?, Value.bytesOf(d.get("tx").?.get("txid")).?);
+    try testing.expect(hasCidIn(d.get("blocks").?.array, ptr));
+    try testing.expect(try w.store().has(ptr));
+    // door.relied: the chain recording's reliances on facts that hold (the header at the BUMP's height).
+    const relied = d.get("relied").?.array;
+    const on_header = for (relied) |r| {
+        if (std.mem.eql(u8, Value.str(r.get("source")).?, "chain") and std.mem.eql(u8, Value.str(r.get("name")).?, "chain/header/0000000001")) break true;
+    } else false;
+    try testing.expect(on_header);
+    // The part, handed on the write that moved `log` to the entry, once: the status fact among its writes.
+    try testing.expectEqual(@as(usize, 1), w.mem.parts.items.len);
     try testing.expectEqualSlices(u8, o.committed.entry, w.mem.ptr().?);
-    // A commit that validated nothing names nothing; a program's own claimed pass is never kept.
+    const names = try ChainHost.writes(a, w.mem.parts.items[0]);
+    const status = try std.mem.concat(a, u8, &.{ "chain/tx/", hex });
+    const writes_status = for (names) |n| {
+        if (std.mem.eql(u8, n, status)) break true;
+    } else false;
+    try testing.expect(writes_status);
+    // A commit that proved nothing hands nothing; a program's own claimed pass is never kept.
     _ = try w.arrive(try plain(a, "/proven", "p"));
     const f = try w.check(try plain(a, "/fake", "f"));
     try testing.expect(f.ready.get("tx") == null);
     _ = try w.commit(f.ready);
-    try testing.expectEqual(@as(usize, 1), w.mem.txs.items.len);
-    try testing.expectEqual(@as(usize, 1), w.chain_asked.items.len);
+    try testing.expectEqual(@as(usize, 1), w.mem.parts.items.len);
     // COMMIT takes no tx a row does not ask for, and no READY of a chain.beef row without one.
-    const c2 = try w.check(try plain(a, "/submit", "another BEEF"));
+    const c2 = try w.check(try plain(a, "/submit", try w.beef(1)));
     try testing.expect((try w.commit(try withField(a, c2.ready, "tx", null))) == .invalid);
     const p2 = try w.check(try plain(a, "/proven", "p2"));
     try testing.expect((try w.commit(try withField(a, p2.ready, "tx", c2.ready.get("tx").?))) == .invalid);
@@ -3370,65 +3523,61 @@ fn withField(a: std.mem.Allocator, m: Value, key: []const u8, v: ?Value) !Value 
     return b.value();
 }
 
-test "chain slice (K-3): the service's reject is the check's refusal exactly; every wiring fault is 500 ERR_CHECK with nothing kept or written — no grant, no service, a failure, malformed answers, two BEEFs" {
+test "chain module (K-3): the module's refusal is the check's refusal exactly (chain.beef and chain.reject); every wiring fault is 500 ERR_CHECK with nothing kept or written — no grant, no chain, a failed read, malformed answers, two BEEFs" {
     const w = try submitWorld(true);
     defer w.deinit();
     const a = w.a();
     const tip = try a.dupe(u8, w.mem.ptr().?);
-    // The reject, as given.
-    var rj = cbor.MapBuilder.init(a);
-    try rj.put("status", cbor.int(400));
-    try rj.put("code", S("ERR_BEEF"));
-    try rj.put("reason", S("a source is missing"));
-    w.chain_reply = try row(a, &.{.{ "reject", rj.value() }});
+    // The module's refusals, as given.
     const r = try w.check(try plain(a, "/submit", "x"));
     try testing.expectEqual(@as(i128, 400), r.refused.status);
     try testing.expectEqualStrings("ERR_BEEF", r.refused.code.?);
-    try testing.expectEqualStrings("a source is missing", r.refused.reason);
-    // Malformed answers.
-    for ([_]Value{
-        S("pass"),
-        try row(a, &.{.{ "other", cbor.int(1) }}),
-        try row(a, &.{.{ "pass", try row(a, &.{.{ "txid", .{ .bytes = "short" } }}) }}),
-        try row(a, &.{.{ "pass", try row(a, &.{.{ "envelope", cbor.int(1) }}) }}),
-        try row(a, &.{.{ "reject", try row(a, &.{ .{ "status", cbor.int(200) }, .{ "code", S("X") }, .{ "reason", S("r") } }) }}),
-        try row(a, &.{.{ "reject", try row(a, &.{.{ "status", cbor.int(400) }}) }}),
-    }) |bad| {
-        w.chain_reply = bad;
-        try expectCheckFault(try w.check(try plain(a, "/submit", "x")), "the chain service answered neither");
+    try testing.expectEqualStrings(chainlib.module.NOT_A_BEEF_BODY, r.refused.reason);
+    const body = try std.fmt.allocPrint(a, "{{\"txid\":\"{s}\",\"reason\":\"REJECTED\"}}", .{try w.chain.txidHex(3)});
+    const rj = try w.check(try plain(a, "/reject", body));
+    try testing.expectEqual(@as(i128, 404), rj.refused.status);
+    try testing.expectEqualStrings("ERR_UNKNOWN", rj.refused.code.?);
+    const rb = try w.check(try plain(a, "/reject", "x"));
+    try testing.expectEqual(@as(i128, 400), rb.refused.status);
+    try testing.expectEqualStrings("ERR_BAD_REQUEST", rb.refused.code.?);
+    // Malformed answers to the reads.
+    for ([_][]const u8{ "\xff", try chain_peer.cv.encode(a, .{ .text = "x" }), try chain_peer.cv.encode(a, .{ .map = &.{} }) }) |bad| {
+        w.chain.reply = bad;
+        try expectCheckFault(try w.check(try plain(a, "/submit", try w.beef(0))), "check chain.beef: the chain: BadAnswer");
     }
-    w.chain_reply = null;
-    // A failure; no service.
-    w.chain_fail = "the chain service is down";
-    try expectCheckFault(try w.check(try plain(a, "/submit", "x")), "the chain service failed: the chain service is down");
-    w.chain_fail = null;
+    w.chain.reply = null;
+    // A failed read; no chain.
+    w.chain.fail = "the chain is down";
+    try expectCheckFault(try w.check(try plain(a, "/submit", try w.beef(0))), "check chain.beef: the chain: the chain is down");
+    try expectCheckFault(try w.check(try plain(a, "/reject", body)), "check chain.reject: the chain: the chain is down");
+    w.chain.fail = null;
     const keep = w.rt.peers.chain;
     w.rt.peers.chain = null;
-    try expectCheckFault(try w.check(try plain(a, "/submit", "x")), "this host has no chain service");
+    try expectCheckFault(try w.check(try plain(a, "/submit", try w.beef(0))), "this host has no chain");
     w.rt.peers.chain = keep;
     // Two BEEFs in one arrival.
-    try expectCheckFault(try w.check(try plain(a, "/twice", "x")), "one BEEF per commit");
+    try expectCheckFault(try w.check(try plain(a, "/twice", try w.beef(0))), "one BEEF per commit");
     try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
-    try testing.expectEqual(@as(usize, 0), w.mem.txs.items.len);
-    // No grant: the row's app does not hold the chain service; the service is not asked.
+    try testing.expectEqual(@as(usize, 0), w.mem.parts.items.len);
+    // No grant: the row's app does not hold the chain service; the chain is not read.
     const u = try submitWorld(false);
     defer u.deinit();
-    try expectCheckFault(try u.check(try plain(u.a(), "/submit", "x")), "the row's app (next) does not hold the chain service");
-    try testing.expectEqual(@as(usize, 0), u.chain_asked.items.len);
+    try expectCheckFault(try u.check(try plain(u.a(), "/submit", try u.beef(0))), "the row's app (next) does not hold the chain service");
+    try testing.expectEqual(@as(usize, 0), u.chain.asked.items.len);
 }
 
-test "chain slice (K-3): a replay of a log with submit entries, and a rebuild in place, reproduce the same keys — the chain not asked, no transaction named" {
+test "chain module (K-3): a replay of a log with submit entries, and a rebuild in place, reproduce the same keys — the chain not read, no part handed" {
     const w = try submitWorld(true);
     defer w.deinit();
     const a = w.a();
-    _ = try w.arrive(try plain(a, "/submit", "beef one"));
+    _ = try w.arrive(try plain(a, "/submit", try w.beef(0)));
     _ = try w.arrive(try plain(a, "/proven", "between"));
-    _ = try w.arrive(try plain(a, "/submit", "beef two"));
-    const asked = w.chain_asked.items.len;
-    try testing.expectEqual(@as(usize, 2), w.mem.txs.items.len);
+    _ = try w.arrive(try plain(a, "/submit", try w.beef(1)));
+    const asked = w.chain.asked.items.len;
+    try testing.expectEqual(@as(usize, 2), w.mem.parts.items.len);
     try w.expectReplayAndRebuildSame();
-    try testing.expectEqual(asked, w.chain_asked.items.len);
-    try testing.expectEqual(@as(usize, 2), w.mem.txs.items.len);
+    try testing.expectEqual(asked, w.chain.asked.items.len);
+    try testing.expectEqual(@as(usize, 2), w.mem.parts.items.len);
 }
 
 // ---------------------------------------------------------------- the chain slice: subscriptions and the ping (K-4)
@@ -3522,20 +3671,27 @@ test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer com
     try testing.expectEqualSlices(u8, o1.committed.entry, tk.entry);
     // The same version again: 409 at CHECK.
     try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx)), 409, "ERR_NOT_NEWER");
-    // Versions 2 and 3 land; two pings checked together take 3; the second is refused at COMMIT.
+    // Versions 2 and 3 land; two pings checked together both take 2 (after the first delivery,
+    // every version after the one taken, in order: plan-chain-module Q-E, G8); the second is refused
+    // at COMMIT.
     _ = try r.chain.putFact(a, tx, try be8(a, 2), try chainRec(a, tx, &.{.{ "status", S("seen") }}));
     _ = try r.chain.putFact(a, tx, try be8(a, 3), try chainRec(a, tx, &.{ .{ "status", S("mined") }, .{ "height", cbor.int(800000) } }));
     const ca = try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx));
     const pb = try pingArrival(w, "next/heard", "chain", tx);
     const cb = try w.rt.check(a, pb);
+    try testing.expectEqualSlices(u8, try be8(a, 2), Value.bytesOf(ca.ready.get("read").?.get("version")).?);
     try testing.expect((try w.commit(ca.ready)) == .committed);
-    // The first took version 3: the second's COMMIT is refused by the log append (the taken map),
-    // nothing written; checked again it is 409 ERR_NOT_NEWER.
+    // The first took version 2: the second's COMMIT is refused by the log append (the taken map),
+    // nothing written; checked again it takes version 3, and then it is 409 ERR_NOT_NEWER.
     const tip = try w.tip();
     const late = try w.commit(cb.ready);
     try testing.expect(late == .refused);
     try testing.expectEqualStrings("already-taken", late.refused.code.?);
     try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqualSlices(u8, try be8(a, 2), (try w.store().taken(a, "chain", tx)).?.version);
+    const c3 = try w.rt.check(a, pb);
+    try testing.expectEqualSlices(u8, try be8(a, 3), Value.bytesOf(c3.ready.get("read").?.get("version")).?);
+    try testing.expect((try w.commit(c3.ready)) == .committed);
     try refusedAs(try w.rt.check(a, pb), 409, "ERR_NOT_NEWER");
     try testing.expectEqualSlices(u8, try be8(a, 3), (try w.store().taken(a, "chain", tx)).?.version);
     // Another route than the subscription names; an app check refusing after the kernel's passed.
@@ -3565,7 +3721,7 @@ test "chain slice (K-4): a ping from another instance — its fact's version is 
     try testing.expect(std.mem.order(u8, (try w.store().taken(a, "peer", "next/ping")).?.version, v1) == .gt);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 22 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 23 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -3590,7 +3746,15 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 22), (try cbor.decode(a, f)).int);
+    try testing.expectEqual(@as(i128, 23), (try cbor.decode(a, f)).int);
+    // A store of format 22 (before the chain module: the BEEF a raw block, no door.relied) is
+    // refused, nothing read of it (plan-chain-module Q-H: no migration).
+    w.mem.keys.begin();
+    try w.mem.keys.put("mformat", try cbor.encode(a, cbor.int(22)));
+    try w.mem.keys.commit();
+    var k = Kern{ .run = w.run };
+    try testing.expectEqualStrings(index.OLD_FORMAT_REFUSAL, (try k.openWriter(w.mem.backend(), .{ .ctx = &w.mem })).?);
+    try testing.expect(k.s == null);
 }
 
 test "chain slice (K-4): a replay of a log with submit and ping entries, and a rebuild in place, reproduce the same keys — the taken map with them; no source read, the chain not asked" {
@@ -3606,36 +3770,21 @@ test "chain slice (K-4): a replay of a log with submit and ping entries, and a r
     defer r.deinit();
     const w = r.w;
     const a = w.a();
-    _ = try w.arrive(try plain(a, "/submit", "a BEEF"));
+    _ = try w.arrive(try plain(a, "/submit", try w.beef(0)));
     try follow(w, "chain", "chain/tx/01", S("next/heard"), "h1");
     _ = try r.chain.putFact(a, "chain/tx/01", try be8(a, 1), try chainRec(a, "chain/tx/01", &.{.{ "status", S("pending") }}));
     try land(w, try pingArrival(w, "next/heard", "chain", "chain/tx/01"));
     _ = try r.chain.putFact(a, "chain/tx/01", try be8(a, 2), try chainRec(a, "chain/tx/01", &.{.{ "status", S("mined") }}));
     try land(w, try pingArrival(w, "next/heard", "chain", "chain/tx/01"));
-    const asked = w.chain_asked.items.len;
+    const asked = w.chain.asked.items.len;
     const reads = r.chain.rows;
     try w.expectReplayAndRebuildSame();
-    try testing.expectEqual(asked, w.chain_asked.items.len);
+    try testing.expectEqual(asked, w.chain.asked.items.len);
     try testing.expectEqual(reads, r.chain.rows);
     try testing.expectEqualSlices(u8, try be8(a, 2), (try w.store().taken(a, "chain", "chain/tx/01")).?.version);
 }
 
 // ---------------------------------------------------------------- the chain slice's fixture app (test/call/txstatus)
-
-/// The host's chain service, stood in: every BEEF passes with the txid 32 × 0xab.
-const TxChain = struct {
-    asked: usize = 0,
-    fn chain(ctx: *anyopaque, al: std.mem.Allocator, req: Value) anyerror!scheduler.PeerAnswer {
-        const c: *TxChain = @ptrCast(@alignCast(ctx));
-        c.asked += 1;
-        if (!std.mem.eql(u8, Value.str(req.get("op")) orelse "", "validate")) return .{ .failed = "not validate" };
-        var t = cbor.MapBuilder.init(al);
-        try t.put("txid", .{ .bytes = try al.dupe(u8, &([_]u8{0xab} ** 32)) });
-        var m = cbor.MapBuilder.init(al);
-        try m.put("pass", t.value());
-        return .{ .answer = m.value() };
-    }
-};
 
 test "the fixture app txstatus: booted from its folder; a submit names its transaction and states the subscription; the ping records the chain's status; the read row answers it" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3651,12 +3800,13 @@ test "the fixture app txstatus: booted from its folder; a submit names its trans
     const app = br.AppFiles{ .entry = "../txstatus", .files = try bt.walkDir(a, &src, "test/call/txstatus", false) };
     var img = try bt.image(a, &src, "{\"install\": [\"../txstatus\"]}");
     _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{app})));
-    var svc = TxChain{};
-    try testing.expect((try k.openWriter(d.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
+    var svc = try ChainHost.init(testing.allocator);
+    defer svc.deinit();
+    try testing.expect((try k.openWriter(d.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
     defer k.close();
     const rt = k.rt();
     try testing.expect(grants.holdsService(try grants.load(a, k.store()), "txstatus", grants.CHAIN));
-    const txid = "ab" ** 32;
+    const txid = try svc.txidHex(0);
     const at = struct {
         fn of(al: std.mem.Allocator, key: []const u8, v: Value, n: i64) !Value {
             var m = cbor.MapBuilder.init(al);
@@ -3667,28 +3817,32 @@ test "the fixture app txstatus: booted from its folder; a submit names its trans
     }.of;
     // The submit: admits, then chain.beef; the handler answers the txid.
     try testing.expectEqual(@as(i128, 400), (try rt.check(a, try at(a, "request", try plain(a, "/txstatus/submit", ""), 1))).refused.status);
-    const c = try rt.check(a, try at(a, "request", try plain(a, "/txstatus/submit", "the BEEF"), 2));
+    const c = try rt.check(a, try at(a, "request", try plain(a, "/txstatus/submit", try svc.beef(0)), 2));
     const o = try rt.commit(a, c.ready);
     try testing.expect(o == .committed);
     try testing.expectEqual(@as(i128, 200), o.committed.answer.?.status);
     try testing.expectEqualStrings(txid, (try bodyOf(a, o.committed.answer)).get("txid").?.string);
-    try testing.expectEqual(@as(usize, 1), d.txs.items.len);
+    try testing.expectEqual(@as(usize, 1), d.parts.items.len);
+    // The chain was read by the check and the COMMIT, and by nothing after.
+    const asked = svc.asked.items.len;
+    try testing.expect(asked > 0);
+    const txname = try std.mem.concat(a, u8, &.{ "chain/tx/", txid });
     // Read before any status: submitted, no status.
-    const r0 = try rt.check(a, try at(a, "request", try plain(a, "/txstatus/tx/" ++ txid, ""), 3));
+    const r0 = try rt.check(a, try at(a, "request", try plain(a, try std.mem.concat(a, u8, &.{ "/txstatus/tx/", txid }), ""), 3));
     const b0 = try cbor.decode(a, r0.read.answer.body);
     try testing.expect(b0.get("submitted").?.bool);
     try testing.expect(b0.get("status").? == .null);
     // The chain's fact for the transaction, version 1 (as the host writes it); the ping.
     var rec = cbor.MapBuilder.init(a);
     try rec.put("kind", S("event"));
-    try rec.put("event", S("chain/tx/" ++ txid));
+    try rec.put("event", S(txname));
     try rec.put("app", S("chain"));
     try rec.put("status", S("mined"));
     try rec.put("height", cbor.int(800000));
-    _ = try chain.putFact(a, "chain/tx/" ++ txid, try be8(a, 1), rec.value());
+    _ = try chain.putFact(a, txname, try be8(a, 1), rec.value());
     var ping = cbor.MapBuilder.init(a);
     try ping.put("source", S("chain"));
-    try ping.put("fact", S("chain/tx/" ++ txid));
+    try ping.put("fact", S(txname));
     var pa = cbor.MapBuilder.init(a);
     try pa.put("name", S("txstatus/status"));
     try pa.put("event", ping.value());
@@ -3697,12 +3851,12 @@ test "the fixture app txstatus: booted from its folder; a submit names its trans
     try testing.expect(pc == .ready);
     try testing.expect((try rt.commit(a, pc.ready)) == .committed);
     // The read row answers what the ping recorded.
-    const r1 = try rt.check(a, try at(a, "request", try plain(a, "/txstatus/tx/" ++ txid, ""), 5));
+    const r1 = try rt.check(a, try at(a, "request", try plain(a, try std.mem.concat(a, u8, &.{ "/txstatus/tx/", txid }), ""), 5));
     const b1 = try cbor.decode(a, r1.read.answer.body);
     try testing.expectEqualStrings("mined", b1.get("status").?.string);
     try testing.expectEqual(@as(i128, 800000), b1.get("height").?.int);
     try testing.expectEqual(@as(i128, 404), (try rt.check(a, try at(a, "request", try plain(a, "/txstatus/tx/00", ""), 6))).read.answer.status);
-    try testing.expectEqual(@as(usize, 1), svc.asked);
+    try testing.expectEqual(asked, svc.asked.items.len);
 }
 
 test "the fixture app txstatus: say on instance A; peek on instance B reads A's latest fact through the one read with a source, records it, and its read row answers it; A says again and the next peek records the newer version" {
@@ -3721,10 +3875,11 @@ test "the fixture app txstatus: say on instance A; peek on instance B reads A's 
     var kb = try Kern.fresh();
     _ = try booted(try bootInto(a, ka.run, &da, &src, try bootArgs(a, img.items(), &.{app})));
     _ = try booted(try bootInto(a, kb.run, &db, &src, try bootArgs(a, img.items(), &.{app})));
-    var svc = TxChain{};
-    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
+    var svc = try ChainHost.init(testing.allocator);
+    defer svc.deinit();
+    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
     defer ka.close();
-    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
+    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
     defer kb.close();
     var n: i64 = 1;
     const go = struct {
@@ -3775,6 +3930,15 @@ test "the fixture app txstatus: say on instance A; peek on instance B reads A's 
     try testing.expectEqual(@as(i128, 200), p1.committed.answer.?.status);
     const v1 = (try bodyOf(a, p1.committed.answer)).get("version").?.bytes;
     try testing.expectEqualStrings("txstatus/peeked/a/txstatus/said/x", (try bodyOf(a, p1.committed.answer)).get("fact").?.string);
+    // door.relied (plan-chain-module 5.3.5, Q-D): the fact row the check read of A — its source,
+    // name, version and record CID; the entry's own reads are not in it.
+    const rl = (try kb.store().get(a, p1.committed.entry)).?.get("door").?.get("relied").?.array;
+    try testing.expectEqual(@as(usize, 1), rl.len);
+    try testing.expectEqualStrings("a", Value.str(rl[0].get("source")).?);
+    try testing.expectEqualStrings("txstatus/said/x", Value.str(rl[0].get("name")).?);
+    try testing.expectEqualSlices(u8, v1, Value.bytesOf(rl[0].get("version")).?);
+    const said = (try ka.store().events(a, .{ .name = "txstatus/said/x", .latest = true }))[0];
+    try testing.expectEqualSlices(u8, said.record, rl[0].get("cid").?.cid);
     const a1 = try go.read(a, kb.rt(), "/txstatus/peeked/a/txstatus/said/x", &n);
     try testing.expectEqual(@as(i128, 200), a1.status);
     const b1 = try cbor.decode(a, a1.body);
@@ -3799,7 +3963,7 @@ test "the fixture app txstatus: say on instance A; peek on instance B reads A's 
     try mz.put("time", try stamp(a, n));
     try testing.expectEqualStrings("ERR_NO_SOURCE", (try kb.rt().check(a, mz.value())).refused.code.?);
     try testing.expectEqual(@as(i128, 404), (try go.read(a, kb.rt(), "/txstatus/peeked/a/none", &n)).status);
-    try testing.expectEqual(@as(usize, 0), svc.asked);
+    try testing.expectEqual(@as(usize, 0), svc.asked.items.len);
 }
 
 /// Design 2d, test only: what a store holds — its index keys, by map tag, and its blocks — so a
@@ -3845,21 +4009,20 @@ const TxReq = struct {
 
 /// Design 2d, test only: the peers of a txstatus kernel — the chain stand-in and the emit notices.
 const TxPeers = struct {
-    chain: TxChain = .{},
+    chain: ChainHost,
     al: std.mem.Allocator,
     notes: std.ArrayListUnmanaged(scheduler.Outgoing) = .empty,
     fn peers(t: *TxPeers) scheduler.Peers {
         return .{ .ctx = t, .chain = chainFn, .emit = emitFn };
     }
-    fn chainFn(ctx: *anyopaque, al: std.mem.Allocator, req: Value) anyerror!scheduler.PeerAnswer {
+    fn chainFn(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!chain_peer.Answer {
         const t: *TxPeers = @ptrCast(@alignCast(ctx));
-        return TxChain.chain(&t.chain, al, req);
+        return t.chain.answer(al, req);
     }
     fn emitFn(ctx: *anyopaque, o: scheduler.Outgoing) void {
         const t: *TxPeers = @ptrCast(@alignCast(ctx));
         const kept: scheduler.Outgoing = .{
             .message = t.al.dupe(u8, o.message) catch return,
-            .body = "",
             .transport = "",
             .address = t.al.dupe(u8, o.address) catch return,
             .place = if (o.place) |q| .{ .s = q.s, .i = q.i, .thread = t.al.dupe(u8, q.thread) catch return } else null,
@@ -3884,7 +4047,8 @@ test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/th
     defer d.deinit();
     var k = try Kern.fresh();
     _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{app})));
-    var tp = TxPeers{ .al = a };
+    var tp = TxPeers{ .al = a, .chain = try ChainHost.init(testing.allocator) };
+    defer tp.chain.deinit();
     try testing.expect((try k.openWriter(d.backend(), tp.peers())) == null);
     defer k.close();
     // The genesis is no thread: no fact of the kernel's.
@@ -3975,10 +4139,11 @@ test "design 2d: another instance reads kernel/thread/<a thread of A> by source 
     var kb = try Kern.fresh();
     _ = try booted(try bootInto(a, ka.run, &da, &src, try bootArgs(a, img.items(), &.{app})));
     _ = try booted(try bootInto(a, kb.run, &db, &src, try bootArgs(a, img.items(), &.{app})));
-    var svc = TxChain{};
-    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
+    var svc = try ChainHost.init(testing.allocator);
+    defer svc.deinit();
+    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
     defer ka.close();
-    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
+    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
     defer kb.close();
     var n: i64 = 1;
     const s = try TxReq.req(a, ka.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/x", 1), &n);
@@ -4532,10 +4697,11 @@ test "design 2e: another instance reads kernel/request/<a route of A> by source 
     var kb = try Kern.fresh();
     _ = try booted(try bootInto(a, ka.run, &da, &src, try bootArgs(a, img.items(), &.{app})));
     _ = try booted(try bootInto(a, kb.run, &db, &src, try bootArgs(a, img.items(), &.{app})));
-    var svc = TxChain{};
-    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
+    var svc = try ChainHost.init(testing.allocator);
+    defer svc.deinit();
+    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
     defer ka.close();
-    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain = TxChain.chain })) == null);
+    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
     defer kb.close();
     var n: i64 = 1;
     const s = try TxReq.req(a, ka.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/secret", 4242), &n);

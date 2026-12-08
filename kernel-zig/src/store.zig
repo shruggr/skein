@@ -142,10 +142,10 @@ pub const VTable = struct {
     /// The chain slice: the event index read of another source (`q.source`), in key order (name, then
     /// version); null: no such source.
     sourceEvents: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror!?[]SourceRow,
-    /// The chain slice: names, on the write, the transaction it commits to the chain — `beef` the CID
-    /// of the BEEF's bytes as one raw block put in the same write. The write's commit then lands with
-    /// the chain's or not at all (error.ConditionLost: a condition of the write lost, nothing written).
-    chainTx: *const fn (ctx: *anyopaque, beef: []const u8) anyerror!void,
+    /// The chain module's part of the write (dag-cbor: its fact writes, blocks, reliances). The
+    /// write's commit then lands with the chain's or not at all (error.ConditionLost: a condition of
+    /// the write lost, nothing written).
+    chainPart: *const fn (ctx: *anyopaque, part: []const u8) anyerror!void,
     /// The chain slice: the version of `fact` this instance last took from `source` (a ping entry's
     /// door.read) and the entry that took it; null: none taken.
     taken: *const fn (ctx: *anyopaque, a: std.mem.Allocator, source: []const u8, fact: []const u8) anyerror!?Taken,
@@ -259,8 +259,8 @@ pub const Store = struct {
     pub fn sourceEvents(s: Store, a: std.mem.Allocator, q: EventsQuery) !?[]SourceRow {
         return s.vt.sourceEvents(s.ctx, a, q);
     }
-    pub fn chainTx(s: Store, beef: []const u8) !void {
-        return s.vt.chainTx(s.ctx, beef);
+    pub fn chainPart(s: Store, part: []const u8) !void {
+        return s.vt.chainPart(s.ctx, part);
     }
     pub fn taken(s: Store, a: std.mem.Allocator, source: []const u8, fact: []const u8) !?Taken {
         return s.vt.taken(s.ctx, a, source, fact);

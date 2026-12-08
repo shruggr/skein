@@ -490,7 +490,7 @@ test "boot: install across apps — another app's function, twice installed, a k
     var after = try image(a, &mem, "{\"install\": [\"../x\", \"../y\"]}");
     const x1 = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xm.m(a, cases[0][0]), &.{"bin/main.wasm"}) };
     try refused(try boot(a, &mem, after.items(), &.{ x1, y }), "y.p.ok: no app y is installed");
-    // The chain slice: `chain.beef` is the chain service's, for an app asking it; no other chain.<fn>.
+    // The chain module's checks, `chain.beef` and `chain.reject`, for an app asking the chain service; no other chain.<fn>.
     const xs = struct {
         fn m(al: Allocator, check: []const u8) ![]const u8 {
             return std.fmt.allocPrint(al, "{{\"kind\": \"app\", \"name\": \"x\", \"version\": \"1.0.0\", \"programs\": {{\"main\": \"bin/main.wasm\"}}, \"services\": [\"chain\"], \"routes\": [{{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"{s}\"], \"handler\": \"x.a\"}}]}}", .{check});
@@ -499,8 +499,10 @@ test "boot: install across apps — another app's function, twice installed, a k
     var cimg = try image(a, &mem, "{\"install\": [\"../x\"]}");
     const xc = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xs.m(a, "chain.beef"), &.{"bin/main.wasm"}) };
     _ = try ok(try boot(a, &mem, cimg.items(), &.{xc}));
+    const xr = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xs.m(a, "chain.reject"), &.{"bin/main.wasm"}) };
+    _ = try ok(try boot(a, &mem, cimg.items(), &.{xr}));
     const xp = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xs.m(a, "chain.proof"), &.{"bin/main.wasm"}) };
-    try refused(try boot(a, &mem, cimg.items(), &.{xp}), "chain.proof: the chain service answers only chain.beef");
+    try refused(try boot(a, &mem, cimg.items(), &.{xp}), "chain.proof: the chain's checks are chain.beef and chain.reject");
     // The same name twice (R65; J11).
     var twice = try image(a, &mem, "{\"install\": [\"../y\", \"../y2\"]}");
     try refused(try boot(a, &mem, twice.items(), &.{ y, .{ .entry = "../y2", .files = y.files } }), "app y installed twice (by ../y and ../y2)");

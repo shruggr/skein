@@ -230,10 +230,12 @@ pub fn main() u8 {
     const row = args.get("row") orelse Value.null;
     if (std.mem.eql(u8, func, "handle")) {
         const path = Value.str(args.get("path")) orelse "";
-        // Design 2c: a visible run count — a body "counted" says so on stderr (the step's line).
-        if (Value.bytesOf(args.get("body"))) |bd| if (std.mem.eql(u8, bd, "counted")) {
+        // Design 2c: a visible run count — a body "counted", or the path /submitcounted (its body a
+        // BEEF chain.beef takes), says so on stderr (the step's line).
+        const counted_body = if (Value.bytesOf(args.get("body"))) |bd| std.mem.eql(u8, bd, "counted") else false;
+        if (counted_body or std.mem.eql(u8, path, "/submitcounted")) {
             std.Io.File.stderr().writeStreamingAll(io(), "counted-run") catch {};
-        };
+        }
         // Design 2c: a handler that fails (exit 1) after moving a head — its error is its own saved
         // state; the head move is dropped with it.
         if (std.mem.eql(u8, path, "/boom") or std.mem.eql(u8, path, "/submitboom")) {

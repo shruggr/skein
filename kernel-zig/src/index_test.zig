@@ -94,7 +94,7 @@ const Mem = struct {
         }
         try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = noSource, .chainTx = noTx };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = noSource, .chainPart = noTx };
     fn noSource(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;
     }
@@ -605,7 +605,7 @@ test "index: a write's own reads — the overlay over the store's keys: a put, a
     try std.testing.expectEqual(@as(usize, 5), (try s.threads(a)).len);
 }
 
-test "index (R-c4, ruling 3; format 22: no pointer but `log` and `cursor`): rebuildStart clears the keys in one write, `log` kept, the whole log the tail; a writer opened midway finds what is left" {
+test "index (R-c4, ruling 3; format 23: no pointer but `log` and `cursor`): rebuildStart clears the keys in one write, `log` kept, the whole log the tail; a writer opened midway finds what is left" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -628,7 +628,7 @@ test "index (R-c4, ruling 3; format 22: no pointer but `log` and `cursor`): rebu
     // The rebuild's first write: the keys cleared but `m‖format`; `log` kept.
     try ix.rebuildStart();
     try std.testing.expectEqualSlices(u8, es[2], mem.ptr().?);
-    try std.testing.expectEqualStrings("6d666f726d6174 = 16\n", try keyDump(a, mem.backend()));
+    try std.testing.expectEqualStrings("6d666f726d6174 = 17\n", try keyDump(a, mem.backend()));
     try std.testing.expectEqual(@as(usize, 3), ix.behind());
     try std.testing.expect((try s.logTip(a)) == null);
     try std.testing.expectEqual(@as(i64, 0), try s.cursorGet());

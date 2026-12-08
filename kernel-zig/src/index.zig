@@ -112,12 +112,12 @@ pub const Backend = struct {
         /// `v ‖ name ‖ 0 ‖ version` → the record's CID as dag-cbor); its blocks hold the records.
         /// A backend with no other source (a source's own) answers null.
         source: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?Backend,
-        /// The chain slice: names, on the open batch, the transaction it commits to the chain (`beef`: the CID of the BEEF as one raw
-        /// block in the same batch). Only a batch that moves `log` names one. The batch's commit then
-        /// answers error.ConditionLost when a condition of it no longer holds (the chain's for this
-        /// transaction, or the host's on another source's keys a check read): nothing written.
-        /// A read-only backend refuses it (error.ReadOnly).
-        chainTx: *const fn (ctx: *anyopaque, beef: []const u8) anyerror!void,
+        /// The chain module's part of the open batch (plan-chain-module.md 5.2.4-5: its fact writes, the
+        /// blocks, what it relied on; dag-cbor, chain_peer.zig), committed with it into the chain area.
+        /// Only a batch that moves `log` carries one. The batch's commit then answers
+        /// error.ConditionLost when a condition of it no longer holds (the chain's, or the host's on
+        /// another source's keys a check read): nothing written. A read-only backend refuses it.
+        chainPart: *const fn (ctx: *anyopaque, part: []const u8) anyerror!void,
     };
 };
 
@@ -201,7 +201,13 @@ pub const Map = enum(u8) {
 /// `sign: <the frame>`, its request is the fact `kernel/sign/<the thread>` {thread}, and its answer
 /// is an entry at the kernel row `/kernel/sign` (door.sign: verified | failed | host). A store made
 /// before holds signer pointers and its steps' answers outside the log.
-pub const FORMAT: i64 = 22;
+/// 23 = the chain module (plan-chain-module.md 5.3.5, David, 2026-12-08): a BEEF is taken apart —
+/// `door.tx` = {beef: <its pointer record's CID (dag-cbor)>, txid}, its transactions, merkle nodes and
+/// pointer record blocks of the entry, no raw block; a ping takes the version AFTER the one taken
+/// (`door.read`), every version in order; `door.relied` [{source, name, version, cid}] names every
+/// fact the decision stood on (the chain recording's reliances, the fact rows a check read of
+/// another source). A store made before names raw BEEF blocks and records no reliances.
+pub const FORMAT: i64 = 23;
 
 /// Why a store written before format 14 is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written before format 14 (its index as trees under a `state` record): refused — this kernel keeps the index as keys beside the log and does not read the older format";
@@ -267,9 +273,9 @@ pub const Index = struct {
     tail: [][]u8 = &.{},
     /// The store holds a `state` pointer and no `log`: written before format 14 (refused, unread).
     old_format: bool = false,
-    /// The chain slice: the transaction this write commits to the chain (its BEEF block's CID), named
-    /// on the batch at the commit, before `log` moves; none: empty.
-    chain_tx: Root = .{},
+    /// The chain module's part of this write (dag-cbor, in ov_arena), handed to the batch at the
+    /// commit, before `log` moves; null: none.
+    chain_part: ?[]const u8 = null,
 
     pub fn init(gpa: std.mem.Allocator, backend: Backend, read_only: bool) !*Index {
         const ix = try gpa.create(Index);
@@ -454,11 +460,11 @@ pub const Index = struct {
         // `log` stays where it is).
         const to: ?[]const u8 = if (ix.pos.tail_pos < ix.tail.len) ix.log_ptr.get() else ix.pos.tip.get();
         const moves = !optEq(to, ix.log_ptr.get());
-        // The chain slice: the transaction this write commits to the chain, named on the batch (only
-        // a write that moves `log` to a new entry names one).
-        if (ix.chain_tx.get()) |c| {
-            if (!moves) return error.TxWithoutEntry;
-            try b.vt.chainTx(b.ctx, c);
+        // The chain module's part of this write, handed to the batch (only a write that moves `log`
+        // to a new entry carries one).
+        if (ix.chain_part) |p| {
+            if (!moves) return error.PartWithoutEntry;
+            try b.vt.chainPart(b.ctx, p);
         }
         if (moves) try b.vt.setPointer(b.ctx, POINTER, to.?, ix.log_ptr.get());
         // The processor's position (format 17): moved when it moves, and set with the first entry.
@@ -486,7 +492,7 @@ pub const Index = struct {
     }
 
     fn resetWrite(ix: *Index) void {
-        ix.chain_tx = .{};
+        ix.chain_part = null;
         ix.overlay.clearRetainingCapacity();
         _ = ix.ov_arena.reset(.retain_capacity);
         ix.cleared = false;
@@ -1023,7 +1029,7 @@ pub const Index = struct {
         .reload = reloadFn,
         .events = eventsFn,
         .sourceEvents = sourceEventsFn,
-        .chainTx = chainTxFn,
+        .chainPart = chainPartFn,
         .taken = takenFn,
         .subscribers = subscribersFn,
         .restingOn = restingOnFn,
@@ -1071,11 +1077,11 @@ pub const Index = struct {
         return self(ctx).eventsRead(a, q);
     }
 
-    fn chainTxFn(ctx: *anyopaque, beef: []const u8) anyerror!void {
+    fn chainPartFn(ctx: *anyopaque, part: []const u8) anyerror!void {
         const ix = self(ctx);
         if (ix.read_only) return error.ReadOnly;
-        if (ix.chain_tx.get() != null) return error.OneTxPerWrite; // I-5: one BEEF per commit
-        ix.chain_tx = Root.of(beef);
+        if (ix.chain_part != null) return error.OnePartPerWrite;
+        ix.chain_part = try ix.ov_arena.allocator().dupe(u8, part);
     }
 
     fn sourceEventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror!?[]storem.SourceRow {
