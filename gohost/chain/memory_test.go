@@ -67,9 +67,9 @@ func TestMemoryEqualsStoreAfterRun(t *testing.T) {
 	})
 }
 
-// A heavier branch replaces memory's entries from where it forks; a shorter heavier one leaves the
-// facts above its tip in memory, marked above the tip, and a header later taken at such a height
-// conditions on their version and is taken.
+// A heavier branch replaces memory's entries from where it forks; a shorter heavier one writes a new
+// version saying "no header" at every height above its tip, which memory holds, and a header later
+// taken at such a height is the next version as usual.
 func TestMemoryEqualsStoreAfterReorg(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *env) {
 		e.headers(1, e.c.Empty(), e.c.Empty(), e.c.Empty(), e.c.Empty())
@@ -83,14 +83,22 @@ func TestMemoryEqualsStoreAfterReorg(t *testing.T) {
 			t.Fatalf("a shorter heavier branch %+v", r)
 		}
 		memEqualsStore(t, e)
-		if _, ok, best := e.s.mem.at(5); !ok || best {
-			t.Fatalf("the fact at 5: held %v, on our best chain %v", ok, best)
+		for h := uint32(4); h <= 5; h++ {
+			r, err := e.s.Latest(HeaderName(h))
+			if _, ok := e.s.mem.at(h); ok || err != nil || r == nil || len(strip(r.Fields)) != 1 {
+				t.Fatalf("the fact at %d: %v %v", h, r, err)
+			}
 		}
+		if v := e.s.mem.hs[5].version; v != 2 { // the longer branch's header, then "no header"
+			t.Fatalf("the fact at 5 is at version %d", v)
+		}
+		e.s = e.service() // the load reads "no header" above the tip
+		memEqualsStore(t, e)
 		if r := e.headers(4, e.c.Empty(), e.c.Empty()); r.Added != 2 || r.Tip != 5 {
 			t.Fatalf("headers above the old facts %+v", r)
 		}
-		if e.s.mem.hs[5].version != 2 { // first by the longer branch, then by this one
-			t.Fatalf("the fact at 5 is at version %d", e.s.mem.hs[5].version)
+		if v := e.s.mem.hs[5].version; v != 3 {
+			t.Fatalf("the fact at 5 is at version %d", v)
 		}
 		memEqualsStore(t, e)
 	})

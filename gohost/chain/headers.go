@@ -68,7 +68,7 @@ func (r rule) checkTargets(m *memory, start uint32, run []*block.Header) (int, u
 	first := max(start, r.daaFrom)
 	w := newWindow(first-daaWindow-3, int(end-first)+daaWindow+3)
 	for h := w.lo; h < start; h++ {
-		e, _, _ := m.at(h)
+		e, _ := m.at(h)
 		w.add(e.time, e.bits)
 	}
 	for j, hd := range run {
@@ -134,29 +134,21 @@ type Tip struct {
 }
 
 // rootAt: our best chain's merkle root at a height, from memory. In a part (relyHeaders) the decision
-// made from it — proven or not proven there — relies on the facts it compared: that height's header
-// fact and the tip (a heavier branch can be shorter: the tip can fall below a height whose fact stays),
-// each at the version memory held when the txn first read it, so the decision and the condition are
-// one read.
+// made from it — proven or not proven there — relies on that height's header fact alone, at the version
+// memory held when the txn first read it, so the decision and the condition are one read. The fact
+// changes whenever our best chain's answer there does (a header taken, or "no header" when a shorter
+// branch is taken: noHeaderFields); the tip moving above it does not disturb it.
 func (t *txn) rootAt(height uint32) (chainhash.Hash, bool, error) {
 	if !t.relyHeaders {
-		e, ok, best := t.mem.at(height)
-		return e.root, ok && best, nil
-	}
-	tr, err := t.rely(TipName)
-	if err != nil {
-		return chainhash.Hash{}, false, err
+		e, ok := t.mem.at(height)
+		return e.root, ok, nil
 	}
 	r, err := t.rely(HeaderName(height))
 	if err != nil || r == nil {
 		return chainhash.Hash{}, false, err
 	}
-	tip, _ := tr.uint("height")
 	root, ok := r.hash("root")
-	if !ok {
-		return chainhash.Hash{}, false, fmt.Errorf("chain: a bad header record at %d", height)
-	}
-	return root, uint64(height) <= tip, nil
+	return root, ok, nil // no root: our chain has no header there
 }
 
 // tracker: go-sdk's chaintracker.ChainTracker over our best chain: a merkle root is valid for a height
@@ -216,8 +208,8 @@ func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult,
 		hs[i] = h
 	}
 	hashAt := func(height uint32) (chainhash.Hash, bool) {
-		e, ok, best := m.at(height)
-		return e.hash, ok && best
+		e, ok := m.at(height)
+		return e.hash, ok
 	}
 	run, at0 := hs, from
 	if g, _ := hashAt(0); hs[0].Hash() == g {
@@ -260,7 +252,7 @@ func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult,
 	}
 	oldWork := new(big.Int)
 	for h := start; h <= oldTip; h++ {
-		e, _, _ := m.at(h)
+		e, _ := m.at(h)
 		oldWork = addWork(oldWork, e.bits)
 		res.Replaced++
 		fo.replaced = append(fo.replaced, e.root)
@@ -270,7 +262,7 @@ func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult,
 		res.Ignored = len(run) - i
 		return res, fo, w, nil
 	}
-	w = taken{start: start, hs: run[i:]}
+	w = taken{start: start, upto: oldTip, hs: run[i:]}
 	for j, h := range w.hs {
 		height := start + uint32(j)
 		hash := h.Hash()
@@ -282,6 +274,11 @@ func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult,
 	}
 	res.Added = len(w.hs)
 	res.Tip = start + uint32(len(w.hs)) - 1
+	for h := res.Tip + 1; h <= oldTip; h++ { // a shorter branch: our chain has no header there now
+		if _, err := t.emit(HeaderName(h), noHeaderFields(h)); err != nil {
+			return res, fo, w, err
+		}
+	}
 	if _, err := t.emit(TipName, tipFields(Tip{Height: res.Tip, Hash: w.hs[len(w.hs)-1].Hash()})); err != nil {
 		return res, fo, w, err
 	}

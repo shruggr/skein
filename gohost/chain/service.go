@@ -86,13 +86,13 @@ func New(c Config) (*Service, error) {
 		g, _ := c.Network.genesis()
 		s.mem = &memory{}
 		s.mu.Lock()
-		err := s.headerWrite(func(t *txn) (taken, uint32, error) { return taken{0, []*block.Header{g}}, 0, putBlock0(t, g) })
+		err := s.headerWrite(func(t *txn) (taken, uint32, error) { return taken{hs: []*block.Header{g}}, 0, putBlock0(t, g) })
 		s.mu.Unlock()
 		if err != nil {
 			return nil, fmt.Errorf("chain: writing block 0: %w", err)
 		}
 	}
-	b0, _, _ := s.mem.at(0)
+	b0, _ := s.mem.at(0)
 	n, ok := networkOf(b0.hash)
 	if !ok {
 		return nil, fmt.Errorf("%w: the stored block 0 %s is no network's genesis (main, test or regtest)", ErrNetwork, b0.hash)

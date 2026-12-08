@@ -15,7 +15,9 @@
 // version: an 8-byte big-endian counter per fact, from 1; every version kept; the latest is the
 // greatest. The record is a DAG-CBOR block {kind: "event", event: <name>, app: "chain", …fields}:
 //
-//	chain/header/<height, 10 digits>  {height, hash, header: <bitcoin-block CID>, root}
+//	chain/header/<height, 10 digits>  {height, hash, header: <bitcoin-block CID>, root}; or {height}:
+//	                                   our best chain has no header there (above the tip of a
+//	                                   heavier, shorter branch taken)
 //	chain/tip                         {height, hash}
 //	chain/tx/<txid>                   {status: pending | seen | mined | rejected, height? (mined),
 //	                                   reason? (seen: reorged; rejected), by? (rejected)}

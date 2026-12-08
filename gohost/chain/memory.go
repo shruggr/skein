@@ -28,8 +28,9 @@ type held struct {
 	version    uint64 // the version of chain/header/<height> in the store
 }
 
-// memory: every height that has a header fact (0 … the highest; those above the tip are facts our
-// best chain no longer has: a heavier branch can be shorter), and the tip.
+// memory: every height that has a header fact (0 … the highest), and the tip. A height above the tip
+// (a heavier branch can be shorter) holds only the version of its fact, which says our best chain has
+// no header there (noHeaderFields).
 type memory struct {
 	mu    sync.RWMutex
 	hs    []held
@@ -38,14 +39,24 @@ type memory struct {
 	stale bool   // a header write's outcome is unknown: reloaded before the next (Service.mu)
 }
 
-// at: the header at a height, if a fact is held there, and whether it is on our best chain.
-func (m *memory) at(height uint32) (held, bool, bool) {
+// at: our best chain's header at a height, if it has one.
+func (m *memory) at(height uint32) (held, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if int(height) >= len(m.hs) || m.hs[height].version == 0 {
-		return held{}, false, false
+	if len(m.hs) == 0 || height > m.tip {
+		return held{}, false
 	}
-	return m.hs[height], true, height <= m.tip
+	return m.hs[height], true
+}
+
+// version: the version of chain/header/<height> (0: no fact), whatever it says.
+func (m *memory) version(height uint32) uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if int(height) >= len(m.hs) {
+		return 0
+	}
+	return m.hs[height].version
 }
 
 // tipNow: our best chain's tip, and the version of its fact (0: a new chain, no tip yet).
@@ -62,6 +73,11 @@ func (m *memory) tipNow() (Tip, uint64) {
 func headerFields(height uint32, hash, root chainhash.Hash) map[string]any {
 	return map[string]any{"height": uint64(height), "hash": hash.String(), "header": HeaderCID(hash), "root": root.String()}
 }
+
+// noHeaderFields: the fields of chain/header/<height> when our best chain has no header there (the
+// height is above the tip of a heavier, shorter branch we took): the height alone. A reliance on the
+// fact refuses a decision made from the header it replaced.
+func noHeaderFields(height uint32) map[string]any { return map[string]any{"height": uint64(height)} }
 
 func tipFields(tp Tip) map[string]any {
 	return map[string]any{"height": uint64(tp.Height), "hash": tp.Hash.String()}
@@ -97,11 +113,13 @@ func headerHeight(name string) (uint32, bool) {
 // seedHeader: chain/header/<height> as memory holds it (a txn reads it once: the first read is kept).
 func (t *txn) seedHeader(height uint32) error {
 	name := HeaderName(height)
-	h, ok, _ := t.mem.at(height)
-	if !ok {
-		return t.seed(name, 0, nil)
+	if h, ok := t.mem.at(height); ok {
+		return t.seed(name, h.version, headerFields(height, h.hash, h.root))
 	}
-	return t.seed(name, h.version, headerFields(height, h.hash, h.root))
+	if v := t.mem.version(height); v > 0 {
+		return t.seed(name, v, noHeaderFields(height))
+	}
+	return t.seed(name, 0, nil)
 }
 
 // seedTip: chain/tip as memory holds it.
@@ -110,10 +128,11 @@ func (t *txn) seedTip() error {
 	return t.seed(TipName, v, tipFields(tp))
 }
 
-// taken: what a header write states: headers from height start on (none: no header), and the tip.
+// taken: what a header write states: headers from height start on (none: no header), "no header"
+// for every height after them up to upto (a shorter branch than ours), and the tip.
 type taken struct {
-	start uint32
-	hs    []*block.Header
+	start, upto uint32
+	hs          []*block.Header
 }
 
 // apply: a header write that has landed, into memory: each header it stated, at the version the
@@ -131,13 +150,18 @@ func (m *memory) apply(t *txn, w taken, tip uint32) {
 			m.hs = append(m.hs, e)
 		}
 	}
+	for height := w.start + uint32(len(w.hs)); height <= w.upto; height++ {
+		f := t.facts[HeaderName(height)]
+		m.hs[height] = held{version: f.base + f.wrote}
+	}
 	f := t.facts[TipName]
 	m.tip, m.tipV = tip, f.base+f.wrote
 }
 
 // load: the chain the store holds, walked down from its tip: each header block by its hash, its hash
 // computed again, each fact chain/header/<height> proven to be that header (its record rebuilt and
-// compared), linked to block 0; heights above the tip read from their records. nil: no chain yet.
+// compared), linked to block 0; each fact above the tip proven to say "no header" (noHeaderFields).
+// nil: no chain yet.
 func load(st store.Engine) (*memory, error) {
 	t, err := newTxn(st, nil)
 	if err != nil {
@@ -216,19 +240,11 @@ func load(st store.Engine) (*memory, error) {
 		if facts[h].ver == 0 {
 			return nil, fmt.Errorf("chain: no header fact at %d, below the highest", h)
 		}
-		r, err := t.readRecord(HeaderName(uint32(h)), facts[h].ver, facts[h].val)
-		if err != nil {
-			return nil, err
+		c, _ := record(HeaderName(uint32(h)), noHeaderFields(uint32(h)))
+		if !bytes.Equal(dagcbor.MustEncode(c), facts[h].val) {
+			return nil, fmt.Errorf("chain: the header fact at %d, above the tip, does not say our chain has no header there", h)
 		}
-		c, ok := r.Fields["header"].(cid.Cid)
-		if !ok {
-			return nil, fmt.Errorf("chain: a bad header record at %d", h)
-		}
-		hd, err := header(c, h)
-		if err != nil {
-			return nil, err
-		}
-		m.hs[h] = held{hash: hd.Hash(), root: hd.MerkleRoot, time: hd.Timestamp, bits: hd.Bits, version: facts[h].ver}
+		m.hs[h] = held{version: facts[h].ver}
 	}
 	return m, nil
 }

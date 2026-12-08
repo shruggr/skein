@@ -335,10 +335,11 @@ type Prepared struct {
 // as it stands now (plan-chain-slice-answers.md I2): every transaction it carries that is not held
 // yet, parents first: its bytes; for each input, the output spent by it (unclaimed, or already
 // claimed by this same transaction) and the parent relied on (still held and not rejected); its
-// proof; its status (mined when its proof is our chain's, else pending). Every header it compared a
-// root with — a proof found ours or not ours — and the tip are relied on (rootAt), at the versions
-// memory held: the save lands only while each is still the one read, so no save marks a transaction
-// from a header the chain has since replaced or taken. The chain's STATE only: no script or proof work is done again (the BEEF was validated by
+// proof; its status (mined when its proof is our chain's, else pending). The header fact at every
+// height it compared a root with — a proof found ours or not ours — is relied on (rootAt), at the
+// version memory held: the save lands only while each is still the one read, so no save marks a
+// transaction from a header the chain has since replaced, taken or dropped; nothing is conditional on
+// the tip. The chain's STATE only: no script or proof work is done again (the BEEF was validated by
 // the CHECK whose pass the instance's READY carries; plan-chain-slice-answers.md, the owner
 // 2026-12-06). Nothing is written: the caller adds Part to the batch, commits, and calls Saved.
 func (s *Service) Part(ctx context.Context, beef []byte) (*Prepared, *Refusal, error) {

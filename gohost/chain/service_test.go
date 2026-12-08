@@ -940,6 +940,86 @@ func TestOwedFollowOnIsWritten(t *testing.T) {
 	}
 }
 
+// A commit that relied on a lower header is not disturbed by new blocks on the tip: nothing it relies
+// on is the tip.
+func TestNewBlockDoesNotRefuseInFlightCommit(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		f := e.funded(4)
+		e.mustCommit("a", beefOf(t, f))
+		refused := 0
+		for i := range 4 {
+			g := e.c.Spend(f, uint32(i), 900, nil)
+			if i%2 == 0 {
+				e.headers(e.c.Height()+1, e.c.Mine(g)) // proven under a header we hold: mined
+			}
+			pg, r, err := e.s.Part(e.ctx, beefOf(t, g))
+			if r != nil || err != nil {
+				t.Fatal(r, err)
+			}
+			e.headers(e.c.Height()+1, e.c.Empty(), e.c.Empty()) // new blocks on the tip meanwhile
+			w := e.entry(fmt.Sprint("p", i))                    // an instance of its own: only the chain can refuse it
+			w.(store.Conditional).Chain(pg.Part)
+			if err := w.Commit(); errors.Is(err, store.ErrRefused) {
+				refused++
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if i%2 == 0 {
+				e.wantStatus(g, "mined")
+			} else {
+				e.wantStatus(g, "pending")
+			}
+		}
+		if refused != 0 {
+			t.Fatalf("%d of 4 in-flight commits refused by new blocks on the tip", refused)
+		}
+	})
+}
+
+// A heavier but shorter branch leaves our chain with no header above its tip: a commit that relied on
+// a header there is refused, a transaction mined there is put back by the follow-on, memory equals the
+// store (and after a restart), and the chain grows back over those heights.
+func TestShorterBranchDropsHeadersAboveItsTip(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		f := e.funded(2)
+		e.mustCommit("a", beefOf(t, f))
+		base := e.c.Height()
+		g, k := e.c.Spend(f, 0, 900, nil), e.c.Spend(f, 1, 900, nil)
+		e.headers(base+1, e.c.Empty(), e.c.Empty(), e.c.MineTogether(g, k)) // g and k at base+3
+		e.mustCommit("a", beefOf(t, g))
+		e.wantStatus(g, "mined")
+		pk, r, err := e.s.Part(e.ctx, beefOf(t, k)) // in flight: k mined at base+3
+		if r != nil || err != nil {
+			t.Fatal(r, err)
+		}
+		e.c.Fork(base + 1)
+		if r := e.headers(base+2, e.c.Harder(0x1f7fffff)); r.Replaced != 2 || r.Tip != base+2 {
+			t.Fatalf("a heavier, shorter branch %+v", r)
+		}
+		w := e.entry("b")
+		w.(store.Conditional).Chain(pk.Part)
+		if err := w.Commit(); !errors.Is(err, store.ErrRefused) {
+			t.Fatalf("a commit relying on the header above the new tip: %v", err)
+		}
+		e.wantStatus(k, "")
+		if rs := e.wantStatus(g, "seen"); rs.text("reason") != "reorged" {
+			t.Fatalf("g %v", rs.Fields)
+		}
+		memEqualsStore(t, e)
+		e.s = e.service()
+		memEqualsStore(t, e)
+		if r := e.headers(base+3, e.c.Empty(), e.c.Empty()); r.Added != 2 || r.Tip != base+4 {
+			t.Fatalf("growing back %+v", r)
+		}
+		if v := e.s.mem.hs[base+3].version; v != 3 { // the header, "no header", the header
+			t.Fatalf("the fact at base+3 is at version %d", v)
+		}
+		memEqualsStore(t, e)
+		e.mustCommit("b", beefOf(t, k)) // its proof is not our chain's: pending
+		e.wantStatus(k, "pending")
+	})
+}
+
 // Only a successful save is fired and broadcast; on start the pending and seen are handed over again.
 func TestBroadcastAfterSaveAndRefill(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *env) {
