@@ -219,6 +219,7 @@ func (w *Writer) Commit(arrival any, checked kernel.Reply) (Committed, error) {
 			continue
 		}
 		out.Reruns++
+		w.c.p.reruns.Add(1)
 		ck, err := w.Check(arrival)
 		if err != nil {
 			return Committed{}, err

@@ -124,6 +124,7 @@ type Stats struct {
 	Made      int // kernels made
 	Discarded int // kernels discarded
 	Queues    int // handles with a job running or waiting
+	Reruns    int // CHECKs run again inside a commit because a condition was lost (Committed.Reruns, summed; read by the measured run)
 }
 
 // Pool: see the package comment. Safe for concurrent use.
@@ -140,6 +141,7 @@ type Pool struct {
 	running sync.WaitGroup
 
 	live, made, discarded atomic.Int64
+	reruns                atomic.Int64 // Stats.Reruns
 }
 
 // New: a pool over c.Engine and c.Store. Nothing is made until a call needs it.
@@ -182,7 +184,7 @@ func (p *Pool) Stats() Stats {
 	p.mu.Lock()
 	idle, queues := len(p.idle), len(p.queues)
 	p.mu.Unlock()
-	return Stats{Live: int(p.live.Load()), Idle: idle, Made: int(p.made.Load()), Discarded: int(p.discarded.Load()), Queues: queues}
+	return Stats{Live: int(p.live.Load()), Idle: idle, Made: int(p.made.Load()), Discarded: int(p.discarded.Load()), Queues: queues, Reruns: int(p.reruns.Load())}
 }
 
 // enter: a top-level call starts (counted for Close).
