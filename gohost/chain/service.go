@@ -41,6 +41,7 @@ type Service struct {
 	log *slog.Logger
 
 	mu     sync.Mutex             // the service's own writes (headers, proofs, rejections), one at a time
+	mem    *memory                // the verified chain (memory.go)
 	owed   owed                   // the follow-on of header writes that landed, not yet written (mu)
 	seen   recent[chainhash.Hash] // the txids validated lately (validate.go)
 	handed recent[Handoff]        // the hand-offs made lately (after)
@@ -71,29 +72,29 @@ func New(c Config) (*Service, error) {
 	}
 	s := &Service{st: c.Store, c: c, log: log}
 	s.seen.max, s.handed.max = SeenMax, HandedMax
-	var held *block.Header
-	if err := s.read(func(t *txn) (err error) {
-		held, _, err = t.rawAt(0)
-		return err
-	}); err != nil {
-		return nil, err
+	m, err := load(s.st)
+	if err != nil {
+		return nil, fmt.Errorf("chain: loading the chain: %w", err)
 	}
-	if held == nil {
+	if m != nil {
+		s.mem = m
+	} else {
 		if c.Network == "" {
 			return nil, fmt.Errorf("%w: the store holds no chain and no network is named to make one (main, test or regtest)", ErrNetwork)
 		}
 		g, _ := c.Network.genesis()
+		s.mem = &memory{}
 		s.mu.Lock()
-		err := s.headerWrite(func(t *txn) error { return putBlock0(t, g) })
+		err := s.headerWrite(func(t *txn) (taken, uint32, error) { return taken{0, []*block.Header{g}}, 0, putBlock0(t, g) })
 		s.mu.Unlock()
 		if err != nil {
 			return nil, fmt.Errorf("chain: writing block 0: %w", err)
 		}
-		held = g
 	}
-	n, ok := networkOf(held.Bytes())
+	b0, _, _ := s.mem.at(0)
+	n, ok := networkOf(b0.hash)
 	if !ok {
-		return nil, fmt.Errorf("%w: the stored block 0 %s is no network's genesis (main, test or regtest)", ErrNetwork, held.Hash())
+		return nil, fmt.Errorf("%w: the stored block 0 %s is no network's genesis (main, test or regtest)", ErrNetwork, b0.hash)
 	}
 	if c.Network != "" && c.Network != n {
 		return nil, fmt.Errorf("%w: the chain is %s (its block 0); %s was named (a chain is one network for good)", ErrNetwork, n, c.Network)
@@ -110,14 +111,11 @@ func New(c Config) (*Service, error) {
 // putBlock0: a new chain's block 0, stated as every header is (addHeaders), and the tip at it.
 func putBlock0(t *txn, g *block.Header) error {
 	hash := g.Hash()
-	c := HeaderCID(hash)
-	t.putBlock(c, g.Bytes())
-	if _, err := t.emit(HeaderName(0), map[string]any{
-		"height": uint64(0), "hash": hash.String(), "header": c, "root": g.MerkleRoot.String(),
-	}); err != nil {
+	t.putBlock(HeaderCID(hash), g.Bytes())
+	if _, err := t.emit(HeaderName(0), headerFields(0, hash, g.MerkleRoot)); err != nil {
 		return err
 	}
-	_, err := t.emit(TipName, map[string]any{"height": uint64(0), "hash": hash.String()})
+	_, err := t.emit(TipName, tipFields(Tip{Height: 0, Hash: hash}))
 	return err
 }
 
@@ -158,8 +156,11 @@ func (s *Service) write(f func(t *txn) error) error {
 }
 
 func (s *Service) writeLocked(f func(t *txn) error) error {
+	if err := s.fresh(); err != nil {
+		return err
+	}
 	for i := 0; ; i++ {
-		t, err := newTxn(s.st)
+		t, err := newTxn(s.st, s.mem)
 		if err != nil {
 			return err
 		}
@@ -183,7 +184,7 @@ func (s *Service) writeLocked(f func(t *txn) error) error {
 
 // read: f over one fresh read.
 func (s *Service) read(f func(t *txn) error) error {
-	t, err := newTxn(s.st)
+	t, err := newTxn(s.st, s.mem)
 	if err != nil {
 		return err
 	}
@@ -191,21 +192,34 @@ func (s *Service) read(f func(t *txn) error) error {
 	return f(t)
 }
 
-// headerWrite: a header write: header facts and the tip only, written once under their conditions
-// (only the service writes them: no instance's save refuses it), then fired. With mu held.
-func (s *Service) headerWrite(f func(t *txn) error) error {
-	t, err := newTxn(s.st)
-	if err != nil {
-		return err
-	}
-	defer t.close()
-	if err := f(t); err != nil {
+// headerWrite: a header write, made from memory alone (no read of the store): header facts and the tip
+// only, written once under their conditions (seeded from memory), then applied to memory and fired.
+// Only the service writes those facts, so no instance's save refuses it: a refusal means memory and the
+// store are apart, and any error leaves the outcome unknown; either way memory is stale and reloaded
+// from the store before the service's next write (fresh). With mu held.
+func (s *Service) headerWrite(f func(t *txn) (taken, uint32, error)) error {
+	t := memTxn(s.mem)
+	w, tip, err := f(t)
+	if err != nil || len(t.part.Puts) == 0 {
 		return err
 	}
 	if err := s.st.ChainCommit(t.part); err != nil {
+		s.mem.stale = true
 		return err
 	}
+	s.mem.apply(t, w, tip)
 	s.after(t.written, nil)
+	return nil
+}
+
+// fresh: memory reloaded from the store if a header write left it stale. With mu held.
+func (s *Service) fresh() error {
+	if !s.mem.stale {
+		return nil
+	}
+	if err := s.mem.reload(s.st); err != nil {
+		return fmt.Errorf("chain: reloading the chain after a header write that failed: %w", err)
+	}
 	return nil
 }
 
@@ -231,35 +245,31 @@ func (s *Service) TakeHeaders(_ context.Context, from uint32, raws [][]byte) (He
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var res HeadersResult
+	if err := s.fresh(); err != nil {
+		return res, err
+	}
 	if err := s.settleOwed(); err != nil {
 		return res, err
 	}
 	var fo owed
-	if err := s.headerWrite(func(t *txn) (err error) {
-		res, fo, err = s.addHeaders(t, from, raws)
-		return err
-	}); err != nil {
+	err := s.headerWrite(func(t *txn) (w taken, tip uint32, err error) {
+		res, fo, w, err = s.addHeaders(t, from, raws)
+		return w, res.Tip, err
+	})
+	if err != nil {
+		if s.mem.stale {
+			s.owed.add(fo) // the write's outcome is unknown: its follow-on is owed (it changes nothing if not)
+		}
 		return res, err
 	}
 	s.owed.add(fo)
 	return res, s.settleOwed()
 }
 
-// Tip: our best chain's tip (block 0 on a chain that has taken no header after it).
-func (s *Service) Tip(context.Context) (Tip, error) {
-	var tp Tip
-	err := s.read(func(t *txn) error {
-		x, ok, err := t.tip()
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return ErrNoChain
-		}
-		tp = x
-		return nil
-	})
-	return tp, err
+// Tip: our best chain's tip (block 0 on a chain that has taken no header after it), from memory.
+func (s *Service) Tip() Tip {
+	tp, _ := s.mem.tipNow()
+	return tp
 }
 
 // OfferProof: a merkle path (BRC-74) for a transaction we hold (from the broadcaster, or other

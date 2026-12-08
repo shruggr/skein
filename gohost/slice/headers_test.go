@@ -46,10 +46,7 @@ func (e *env) level(tracks *chaintest.Tracks, d time.Duration) {
 	want := tracks.TipHeader()
 	end := time.Now().Add(d)
 	for {
-		tip, err := e.h.Chain().Tip(context.Background())
-		if err != nil {
-			e.t.Fatal(err)
-		}
+		tip := e.h.Chain().Tip()
 		if tip.Hash == want.Hash && tip.Height == want.Height {
 			return
 		}

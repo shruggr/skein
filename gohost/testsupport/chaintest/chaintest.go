@@ -104,6 +104,15 @@ func (c *Chain) Empty() []byte {
 	return c.header(r)
 }
 
+// Harder: the next header, over a block with no transaction of ours, at bits (a target below
+// regtest's: more work than one Empty).
+func (c *Chain) Harder(bits uint32) []byte {
+	c.height++
+	var r chainhash.Hash
+	rand.Read(r[:])
+	return c.headerBits(r, bits)
+}
+
 // Fork: the next header made links to the header at height h (a competing branch from there).
 func (c *Chain) Fork(h uint32) {
 	c.t.Helper()
@@ -114,10 +123,11 @@ func (c *Chain) Fork(h uint32) {
 	c.prev, c.height = hash, h
 }
 
-var target = new(big.Int).Lsh(big.NewInt(0x7fffff), 8*(0x20-3))
+func (c *Chain) header(root chainhash.Hash) []byte { return c.headerBits(root, 0x207fffff) }
 
-func (c *Chain) header(root chainhash.Hash) []byte {
-	h := block.Header{Version: 1, PrevHash: c.prev, MerkleRoot: root, Timestamp: 1296688602 + 600*c.height, Bits: 0x207fffff}
+func (c *Chain) headerBits(root chainhash.Hash, bits uint32) []byte {
+	h := block.Header{Version: 1, PrevHash: c.prev, MerkleRoot: root, Timestamp: 1296688602 + 600*c.height, Bits: bits}
+	target := new(big.Int).Lsh(big.NewInt(int64(bits&0x7fffff)), 8*(uint(bits>>24)-3))
 	for {
 		hash := h.Hash()
 		n, _ := new(big.Int).SetString(hash.String(), 16)

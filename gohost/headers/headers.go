@@ -125,10 +125,7 @@ func (f *Follower) Fill(ctx context.Context) (Result, error) {
 
 func (f *Follower) fillOnce(ctx context.Context) (Result, error) {
 	var res Result
-	tip, err := f.c.Chain.Tip(ctx)
-	if err != nil {
-		return res, err
-	}
+	tip := f.c.Chain.Tip()
 	res.Tip = tip
 	// The source's tip: a hint only (the client answers its stream's last tip while subscribed).
 	// The fill asks for headers above the holder's tip until the source has none.
@@ -182,9 +179,7 @@ func (f *Follower) fillOnce(ctx context.Context) (Result, error) {
 			return res, err
 		}
 		res.Taken += len(raws)
-		if res.Tip, err = f.c.Chain.Tip(ctx); err != nil {
-			return res, err
-		}
+		res.Tip = f.c.Chain.Tip()
 		if back > 0 && got.Added+got.Replaced == 0 {
 			// A run from below the fork that the holder did not take as heavier: our branch
 			// stands; the source's branch must carry more work first.

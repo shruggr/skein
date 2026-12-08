@@ -2,7 +2,6 @@ package chain
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -19,7 +18,8 @@ import (
 // version read is still the latest (its key still holds that record, the next version is absent), so
 // the store refuses the part if any fact it changes was changed since.
 type txn struct {
-	v    store.View
+	v    store.View // nil: a header write's txn (it reads memory alone)
+	mem  *memory    // the chain held in memory: header facts and the tip are seeded from it, never read
 	part store.ChainPart
 
 	// relyHeaders: an instance's part: every header it compares a root with is relied on (rootAt).
@@ -77,16 +77,30 @@ func (t *txn) wantBroadcast(txid chainhash.Hash, version uint64) {
 	}
 }
 
-func newTxn(e store.Engine) (*txn, error) {
+// newTxn: a txn over one fresh read of the chain area, its header facts and tip from m (nil: read from
+// the store: the load's own txn).
+func newTxn(e store.Engine, m *memory) (*txn, error) {
 	v, err := e.ChainView()
 	if err != nil {
 		return nil, err
 	}
-	return &txn{v: v, facts: map[string]*factState{}, blocks: map[string][]byte{}, spends: map[string]struct{}{},
-		order: map[string]bool{}, bcast: map[chainhash.Hash]bool{}}, nil
+	t := memTxn(m)
+	t.v = v
+	return t, nil
 }
 
-func (t *txn) close() { t.v.Close() }
+// memTxn: a header write's txn: no read of the store; its facts are header facts and the tip, seeded
+// from m.
+func memTxn(m *memory) *txn {
+	return &txn{mem: m, facts: map[string]*factState{}, blocks: map[string][]byte{}, spends: map[string]struct{}{},
+		order: map[string]bool{}, bcast: map[chainhash.Hash]bool{}}
+}
+
+func (t *txn) close() {
+	if t.v != nil {
+		t.v.Close()
+	}
+}
 
 // readRecord: the record a fact key's value names.
 func (t *txn) readRecord(name string, version uint64, val []byte) (*Record, error) {
@@ -124,6 +138,23 @@ func (t *txn) get(c cid.Cid) ([]byte, bool, error) {
 func (t *txn) state(name string) (*factState, error) {
 	if f := t.facts[name]; f != nil {
 		return f, nil
+	}
+	if t.mem != nil {
+		var err error
+		seeded := true
+		if name == TipName {
+			err = t.seedTip()
+		} else if h, ok := headerHeight(name); ok {
+			err = t.seedHeader(h)
+		} else {
+			seeded = false
+		}
+		if seeded {
+			return t.facts[name], err
+		}
+	}
+	if t.v == nil {
+		return nil, fmt.Errorf("chain: a header write reads no other fact (%s)", name)
 	}
 	p := factPrefix(name, true)
 	rows, err := t.v.Keys(p, succ(p), 1, true)
@@ -292,6 +323,3 @@ func succ(p []byte) []byte {
 	}
 	return nil
 }
-
-// errRetry: the part was refused because the chain moved under it; made again from a fresh read.
-var errRetry = errors.New("chain: the chain moved; read again")

@@ -26,9 +26,7 @@ func startStop(t *testing.T, c Config) (network, block0 string, tip chain.Tip, e
 		t.Fatalf("block 0's fact: %v %v", r, err)
 	}
 	block0, _ = r.Fields["hash"].(string)
-	if tip, err = h.Chain().Tip(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	tip = h.Chain().Tip()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := h.Stop(ctx); err != nil {

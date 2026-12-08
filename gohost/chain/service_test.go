@@ -352,9 +352,8 @@ func TestBlock0(t *testing.T) {
 			if err != nil || !ok || !bytes.Equal(raw, g.Bytes()) {
 				t.Fatalf("block 0's block: %v %v", ok, err)
 			}
-			tp, err := s.Tip(context.Background())
-			if err != nil || tp.Height != 0 || tp.Hash.String() != want[n] {
-				t.Fatalf("a fresh chain's tip %+v %v", tp, err)
+			if tp := s.Tip(); tp.Height != 0 || tp.Hash.String() != want[n] {
+				t.Fatalf("a fresh chain's tip %+v", tp)
 			}
 			before := keys(st)
 			// Opened again: none named → the stored one; the same named → it; another → refused.
@@ -429,9 +428,8 @@ func TestHeaders(t *testing.T) {
 		if r := e.headers(2, f2, f3, f4); r.Added != 3 || r.Replaced != 2 || r.Tip != 4 {
 			t.Fatalf("a heavier branch %+v", r)
 		}
-		tp, err := e.s.Tip(e.ctx)
-		if err != nil || tp.Height != 4 {
-			t.Fatalf("tip %+v %v", tp, err)
+		if tp := e.s.Tip(); tp.Height != 4 {
+			t.Fatalf("tip %+v", tp)
 		}
 	})
 }
@@ -799,30 +797,45 @@ func TestPartBeforeHeaderNeverLeavesProvenPending(t *testing.T) {
 }
 
 // hooked: an engine whose n-th chain write alone (the service's own: Engine.ChainCommit) from now
-// first runs before; fail: that write then fails (not a refusal: its outcome unknown) instead.
+// first runs before; then, with err, returns it instead of writing (land: after writing); then, when
+// it wrote and succeeded, runs after.
 type hooked struct {
 	store.Engine
-	n      int
-	before func()
-	fail   bool
+	n             int
+	before, after func()
+	err           error
+	land          bool
 }
 
 var errHooked = errors.New("hooked: the write failed")
 
-func (h *hooked) at(n int, before func(), fail bool) { h.n, h.before, h.fail = n, before, fail }
+func (h *hooked) at(n int, before func(), err error) {
+	h.n, h.before, h.after, h.err, h.land = n, before, nil, err, false
+}
 
 func (h *hooked) ChainCommit(p store.ChainPart) error {
-	if h.n > 0 {
-		if h.n--; h.n == 0 {
-			if h.before != nil {
-				h.before()
-			}
-			if h.fail {
-				return errHooked
-			}
-		}
+	if h.n == 0 {
+		return h.Engine.ChainCommit(p)
 	}
-	return h.Engine.ChainCommit(p)
+	if h.n--; h.n > 0 {
+		return h.Engine.ChainCommit(p)
+	}
+	if h.before != nil {
+		h.before()
+	}
+	if h.err != nil && !h.land {
+		return h.err
+	}
+	if err := h.Engine.ChainCommit(p); err != nil {
+		return err
+	}
+	if h.err != nil {
+		return h.err
+	}
+	if h.after != nil {
+		h.after()
+	}
+	return nil
 }
 
 func hookedEnv(t *testing.T, e *env) *hooked {
@@ -855,7 +868,7 @@ func TestReorgRevertsCommitLandedDuringIt(t *testing.T) {
 					w := e.entry("a")
 					w.(store.Conditional).Chain(pg.Part)
 					saved = w.Commit()
-				}, false)
+				}, nil)
 				e.c.Fork(base)
 				if r := e.headers(base+1, e.c.Empty(), e.c.Empty(), e.c.Empty()); r.Replaced != 1 || r.Tip != base+3 {
 					t.Fatalf("reorg %+v", r)
@@ -904,11 +917,11 @@ func TestOwedFollowOnIsWritten(t *testing.T) {
 				}
 				e.wantStatus(g, "mined")
 				e.wantStatus(k, "pending")
-				h.at(2, nil, true) // the follow-on's write fails
+				h.at(2, nil, errHooked) // the follow-on's write fails
 				if _, err := e.s.TakeHeaders(e.ctx, base+1, [][]byte{forkRaw, e.c.Empty()}); !errors.Is(err, errHooked) {
 					t.Fatalf("the reorg: %v", err)
 				}
-				if tp, _ := e.s.Tip(e.ctx); tp.Height != base+2 {
+				if tp := e.s.Tip(); tp.Height != base+2 {
 					t.Fatalf("the headers were not taken: %+v", tp)
 				}
 				e.wantStatus(g, "mined") // owed
