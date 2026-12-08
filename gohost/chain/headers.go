@@ -189,73 +189,73 @@ type HeadersResult struct {
 }
 
 // addHeaders: a run of raw headers, parents first, the first at height from (0: following our tip),
-// stated as facts (skein-sdk state.zig addHeaders, chain.zig check): for each height it replaces,
-// every held transaction mined under the replaced header is `seen`, reason `reorged`; each header
-// taken, then the tip; then every held transaction proven under a new header's root at that height
-// is mined.
-func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult, error) {
+// stated as facts (skein-sdk state.zig addHeaders, chain.zig check): each header taken, then the tip.
+// Only header facts and the tip: no transaction or proof fact is read or written (their follow-on is
+// followOn, after this write has landed). → what the follow-on owes: the headers replaced and taken.
+func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult, owed, error) {
 	var res HeadersResult
+	var fo owed
 	held, ok, err := t.tip()
 	if err != nil {
-		return res, err
+		return res, fo, err
 	}
 	if !ok {
-		return res, ErrNoChain
+		return res, fo, ErrNoChain
 	}
 	oldTip := held.Height
 	res.Tip = oldTip
 	if len(raws) == 0 {
-		return res, nil
+		return res, fo, nil
 	}
 	hs := make([]*block.Header, len(raws))
 	for i, r := range raws {
 		h, err := block.NewHeaderFromBytes(r)
 		if err != nil || len(r) != 80 {
-			return res, fmt.Errorf("%w: %d: malformed", ErrHeader, i)
+			return res, fo, fmt.Errorf("%w: %d: malformed", ErrHeader, i)
 		}
 		if !powOK(h.Hash(), h.Bits) {
-			return res, fmt.Errorf("%w: %d: its target or proof of work", ErrHeader, i)
+			return res, fo, fmt.Errorf("%w: %d: its target or proof of work", ErrHeader, i)
 		}
 		if i > 0 && !h.PrevHash.IsEqual(ptr(hs[i-1].Hash())) {
-			return res, fmt.Errorf("%w: %d does not link to the one before", ErrHeader, i)
+			return res, fo, fmt.Errorf("%w: %d does not link to the one before", ErrHeader, i)
 		}
 		hs[i] = h
 	}
 	g, ok, err := t.rawAt(0)
 	if err != nil {
-		return res, err
+		return res, fo, err
 	}
 	if !ok {
-		return res, ErrNoChain
+		return res, fo, ErrNoChain
 	}
 	run, at0 := hs, from
 	if bytes.Equal(raws[0], g.Bytes()) {
 		if from != 0 {
-			return res, ErrUnconnected
+			return res, fo, ErrUnconnected
 		}
 		res.Known++
 		run, at0 = hs[1:], 1
 		if len(run) == 0 {
-			return res, nil
+			return res, fo, nil
 		}
 	} else if from == 0 {
 		at0 = oldTip + 1
 	}
 	if at0 == 0 || at0 > oldTip+1 {
-		return res, ErrUnconnected
+		return res, fo, ErrUnconnected
 	}
 	parent, ok, err := t.hashAt(at0 - 1)
 	if err != nil {
-		return res, err
+		return res, fo, err
 	}
 	if !ok || !run[0].PrevHash.IsEqual(&parent) {
-		return res, ErrUnconnected
+		return res, fo, ErrUnconnected
 	}
 	i := 0
 	for ; i < len(run); i++ {
 		have, ok, err := t.hashAt(at0 + uint32(i))
 		if err != nil {
-			return res, err
+			return res, fo, err
 		}
 		if !ok || !have.IsEqual(ptr(run[i].Hash())) {
 			break
@@ -263,7 +263,7 @@ func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult,
 		res.Known++
 	}
 	if i == len(run) {
-		return res, nil
+		return res, fo, nil
 	}
 	start := at0 + uint32(i)
 	newWork := new(big.Int)
@@ -274,7 +274,7 @@ func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult,
 	for h := start; h <= oldTip; h++ {
 		hd, ok, err := t.rawAt(h)
 		if err != nil {
-			return res, err
+			return res, fo, err
 		}
 		if !ok {
 			break
@@ -283,20 +283,18 @@ func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult,
 	}
 	if newWork.Cmp(oldWork) <= 0 {
 		res.Ignored = len(run) - i
-		return res, nil
+		return res, fo, nil
 	}
 	for h := start; h <= oldTip; h++ {
 		old, err := t.headerAny(h)
 		if err != nil {
-			return res, err
+			return res, fo, err
 		}
 		if old == nil {
 			continue
 		}
 		res.Replaced++
-		if err := s.revert(t, old); err != nil {
-			return res, err
-		}
+		fo.replaced = append(fo.replaced, old.Root)
 	}
 	taken := run[i:]
 	for j, h := range taken {
@@ -307,72 +305,112 @@ func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult,
 		if _, err := t.emit(HeaderName(height), map[string]any{
 			"height": uint64(height), "hash": hash.String(), "header": c, "root": h.MerkleRoot.String(),
 		}); err != nil {
-			return res, err
+			return res, fo, err
 		}
+		fo.taken = append(fo.taken, h.MerkleRoot)
 	}
 	res.Added = len(taken)
 	res.Tip = start + uint32(len(taken)) - 1
 	last := taken[len(taken)-1].Hash()
 	if _, err := t.emit(TipName, map[string]any{"height": uint64(res.Tip), "hash": last.String()}); err != nil {
-		return res, err
+		return res, fo, err
 	}
-	for j, h := range taken {
-		height := start + uint32(j)
-		proofs, err := t.latestUnder(ProofPrefix(h.MerkleRoot))
-		if err != nil {
-			return res, err
-		}
-		for _, p := range proofs {
-			txid, err := tailHash(p.Name)
-			if err != nil {
-				return res, err
-			}
-			if held, err := s.holds(t, txid); err != nil {
-				return res, err
-			} else if !held {
-				continue
-			}
-			pv, err := t.latest(ProvenName(txid, h.MerkleRoot))
-			if err != nil {
-				return res, err
-			}
-			if pv == nil {
-				continue
-			}
-			if ph, _ := pv.uint("height"); ph != uint64(height) {
-				continue
-			}
-			if err := s.mine(t, txid, height); err != nil {
-				return res, err
-			}
-		}
-	}
-	return res, nil
+	return res, fo, nil
 }
 
-// revert: a header our best chain no longer has: every held transaction whose latest status is mined
-// at its height under its root is `seen`, reason `reorged` (its broadcast asked for again).
-func (s *Service) revert(t *txn, old *HeaderFact) error {
-	proofs, err := t.latestUnder(ProofPrefix(old.Root))
+// owed: the follow-on of header writes that have landed: the roots of the headers our best chain no
+// longer has, and of the headers it took.
+type owed struct {
+	replaced, taken []chainhash.Hash
+}
+
+func (o *owed) add(x owed) {
+	o.replaced = append(o.replaced, x.replaced...)
+	o.taken = append(o.taken, x.taken...)
+}
+
+func (o owed) empty() bool { return len(o.replaced) == 0 && len(o.taken) == 0 }
+
+// followOn: what header writes that have landed mean for the transactions (the owner, 2026-12-07: "The
+// reorg is only about the block headers. The follow-on effects are what would cause transactions to
+// change"): each transaction proven under a replaced header's root goes back if our chain no longer
+// proves it where it was mined (back); then each held transaction proven under a taken header's root
+// is mined (forward). Its reads are not conditions: every save that marks a transaction mined relies on
+// its header's fact (Part, rootAt), so none lands after the header write, and those that landed before
+// it are in this read. It writes transaction and output facts, which instances' saves also write: a
+// refusal is made again from a fresh read (write).
+func (s *Service) followOn(t *txn, o owed) error {
+	for _, half := range []struct {
+		roots []chainhash.Hash
+		f     func(*txn, chainhash.Hash) error
+	}{{o.replaced, s.back}, {o.taken, s.forward}} {
+		for _, root := range half.roots {
+			proofs, err := t.latestUnder(ProofPrefix(root))
+			if err != nil {
+				return err
+			}
+			for _, p := range proofs {
+				txid, err := tailHash(p.Name)
+				if err != nil {
+					return err
+				}
+				if err := half.f(t, txid); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// back: a held transaction whose latest status is mined at a height where our best chain no longer
+// proves it is `seen`, reason `reorged` (its broadcast asked for again).
+func (s *Service) back(t *txn, txid chainhash.Hash) error {
+	last, err := t.latest(TxName(txid))
+	if err != nil || last == nil || last.text("status") != "mined" {
+		return err
+	}
+	h, _ := last.uint("height")
+	p, err := s.provenAt(t, txid)
+	if err != nil || p != nil && uint64(p.height) == h {
+		return err
+	}
+	return s.say(t, txid, map[string]any{"status": "seen", "reason": "reorged"})
+}
+
+// forward: a held transaction our best chain proves, not yet mined where it proves it, is mined there.
+func (s *Service) forward(t *txn, txid chainhash.Hash) error {
+	last, err := t.latest(TxName(txid))
+	if err != nil || last == nil {
+		return err
+	}
+	p, err := s.provenAt(t, txid)
+	if err != nil || p == nil {
+		return err
+	}
+	if h, _ := last.uint("height"); last.text("status") == "mined" && h == uint64(p.height) {
+		return nil
+	}
+	return s.mine(t, txid, p.height)
+}
+
+// align: the start's pass (the follow-on a stop between a header write and its follow-on left owed):
+// every held transaction's status brought in line with our best chain by the follow-on's own two
+// halves — back, then forward.
+func (s *Service) align(t *txn) error {
+	rows, err := t.latestUnder(TxPrefix)
 	if err != nil {
 		return err
 	}
-	for _, p := range proofs {
-		txid, err := tailHash(p.Name)
+	for _, r := range rows {
+		txid, err := tailHash(r.Name)
 		if err != nil {
 			return err
 		}
-		last, err := t.latest(TxName(txid))
-		if err != nil {
+		if err := s.back(t, txid); err != nil {
 			return err
 		}
-		if last == nil || last.text("status") != "mined" {
-			continue
-		}
-		if h, _ := last.uint("height"); h != uint64(old.Height) {
-			continue
-		}
-		if err := s.say(t, txid, map[string]any{"status": "seen", "reason": "reorged"}); err != nil {
+		if err := s.forward(t, txid); err != nil {
 			return err
 		}
 	}

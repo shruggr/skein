@@ -41,6 +41,7 @@ type Service struct {
 	log *slog.Logger
 
 	mu     sync.Mutex             // the service's own writes (headers, proofs, rejections), one at a time
+	owed   owed                   // the follow-on of header writes that landed, not yet written (mu)
 	seen   recent[chainhash.Hash] // the txids validated lately (validate.go)
 	handed recent[Handoff]        // the hand-offs made lately (after)
 
@@ -82,7 +83,10 @@ func New(c Config) (*Service, error) {
 			return nil, fmt.Errorf("%w: the store holds no chain and no network is named to make one (main, test or regtest)", ErrNetwork)
 		}
 		g, _ := c.Network.genesis()
-		if err := s.write(func(t *txn) error { return putBlock0(t, g) }); err != nil {
+		s.mu.Lock()
+		err := s.headerWrite(func(t *txn) error { return putBlock0(t, g) })
+		s.mu.Unlock()
+		if err != nil {
 			return nil, fmt.Errorf("chain: writing block 0: %w", err)
 		}
 		held = g
@@ -95,6 +99,11 @@ func New(c Config) (*Service, error) {
 		return nil, fmt.Errorf("%w: the chain is %s (its block 0); %s was named (a chain is one network for good)", ErrNetwork, n, c.Network)
 	}
 	s.net = n
+	// The start's pass: a stop between a header write and its follow-on left it owed; every held
+	// transaction's status is brought in line with our best chain.
+	if err := s.write(s.align); err != nil {
+		return nil, fmt.Errorf("chain: bringing the transactions in line with the chain: %w", err)
+	}
 	return s, nil
 }
 
@@ -138,12 +147,17 @@ func (s *Service) after(fired []string, bc []Handoff) {
 // changed a key it read (the commits of instances race it; its own writes are one at a time).
 const retries = 16
 
-// write: one of the service's own writes: f over a fresh read, the cascade settled, the part written
-// alone (Engine.ChainCommit) under its conditions, then fired and handed on; made again from a fresh
-// read when the chain moved under it.
+// write: one of the service's own writes of transaction facts (a proof, a rejection, a follow-on): f
+// over a fresh read, the cascade settled, the part written alone (Engine.ChainCommit) under its
+// conditions, then fired and handed on; made again from a fresh read when an instance's save changed a
+// fact it writes.
 func (s *Service) write(f func(t *txn) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.writeLocked(f)
+}
+
+func (s *Service) writeLocked(f func(t *txn) error) error {
 	for i := 0; ; i++ {
 		t, err := newTxn(s.st)
 		if err != nil {
@@ -177,17 +191,58 @@ func (s *Service) read(f func(t *txn) error) error {
 	return f(t)
 }
 
+// headerWrite: a header write: header facts and the tip only, written once under their conditions
+// (only the service writes them: no instance's save refuses it), then fired. With mu held.
+func (s *Service) headerWrite(f func(t *txn) error) error {
+	t, err := newTxn(s.st)
+	if err != nil {
+		return err
+	}
+	defer t.close()
+	if err := f(t); err != nil {
+		return err
+	}
+	if err := s.st.ChainCommit(t.part); err != nil {
+		return err
+	}
+	s.after(t.written, nil)
+	return nil
+}
+
+// settleOwed: the owed follow-on written (with mu held); kept owed if it fails.
+func (s *Service) settleOwed() error {
+	if s.owed.empty() {
+		return nil
+	}
+	o := s.owed
+	if err := s.writeLocked(func(t *txn) error { return s.followOn(t, o) }); err != nil {
+		return fmt.Errorf("chain: the follow-on of headers taken is owed: %w", err)
+	}
+	s.owed = owed{}
+	return nil
+}
+
 // TakeHeaders: a run of raw headers from the header source, parents first, the first at height from
 // (0: following our tip, or block 0 itself, known). ErrUnconnected: it does not attach to our best
 // chain (the follower steps back); ErrHeader: a bad header. A run no heavier than what it would
-// replace is ignored.
+// replace is ignored. First the follow-on still owed, then the header write, then its follow-on (a
+// failed follow-on stays owed: run before the next header write, and at the next start by New).
 func (s *Service) TakeHeaders(_ context.Context, from uint32, raws [][]byte) (HeadersResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var res HeadersResult
-	err := s.write(func(t *txn) (err error) {
-		res, err = s.addHeaders(t, from, raws)
+	if err := s.settleOwed(); err != nil {
+		return res, err
+	}
+	var fo owed
+	if err := s.headerWrite(func(t *txn) (err error) {
+		res, fo, err = s.addHeaders(t, from, raws)
 		return err
-	})
-	return res, err
+	}); err != nil {
+		return res, err
+	}
+	s.owed.add(fo)
+	return res, s.settleOwed()
 }
 
 // Tip: our best chain's tip (block 0 on a chain that has taken no header after it).

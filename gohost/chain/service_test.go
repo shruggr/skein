@@ -798,6 +798,135 @@ func TestPartBeforeHeaderNeverLeavesProvenPending(t *testing.T) {
 	}
 }
 
+// hooked: an engine whose n-th chain write alone (the service's own: Engine.ChainCommit) from now
+// first runs before; fail: that write then fails (not a refusal: its outcome unknown) instead.
+type hooked struct {
+	store.Engine
+	n      int
+	before func()
+	fail   bool
+}
+
+var errHooked = errors.New("hooked: the write failed")
+
+func (h *hooked) at(n int, before func(), fail bool) { h.n, h.before, h.fail = n, before, fail }
+
+func (h *hooked) ChainCommit(p store.ChainPart) error {
+	if h.n > 0 {
+		if h.n--; h.n == 0 {
+			if h.before != nil {
+				h.before()
+			}
+			if h.fail {
+				return errHooked
+			}
+		}
+	}
+	return h.Engine.ChainCommit(p)
+}
+
+func hookedEnv(t *testing.T, e *env) *hooked {
+	h := &hooked{Engine: e.st}
+	e.st = h
+	e.s = e.service()
+	return h
+}
+
+// The reorg's guarantee: a header write states only headers; a save that marks a transaction mined
+// relies on its header, so it lands either before the header write — and the follow-on sends it back —
+// or not at all (refused after the header write, before the follow-on).
+func TestReorgRevertsCommitLandedDuringIt(t *testing.T) {
+	for _, n := range []int{1, 2} { // before the header write; between it and the follow-on
+		t.Run(fmt.Sprintf("before write %d", n), func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, e *env) {
+				h := hookedEnv(t, e)
+				f := e.funded(2)
+				base := e.c.Height()
+				g := e.c.Spend(f, 1, 900, nil)
+				e.headers(base+1, e.c.Mine(g))
+				pg, r, err := e.s.Part(e.ctx, beefOf(t, g)) // g proven by its BEEF at base+1: mined
+				if r != nil || err != nil {
+					t.Fatal(r, err)
+				}
+				var saved error
+				ran := false
+				h.at(n, func() {
+					ran = true
+					w := e.entry("a")
+					w.(store.Conditional).Chain(pg.Part)
+					saved = w.Commit()
+				}, false)
+				e.c.Fork(base)
+				if r := e.headers(base+1, e.c.Empty(), e.c.Empty(), e.c.Empty()); r.Replaced != 1 || r.Tip != base+3 {
+					t.Fatalf("reorg %+v", r)
+				}
+				if !ran {
+					t.Fatal("the save did not run during the reorg")
+				}
+				if n == 1 {
+					if saved != nil {
+						t.Fatalf("a save before the header write: %v", saved)
+					}
+					if rs := e.wantStatus(g, "seen"); rs.text("reason") != "reorged" {
+						t.Fatalf("g %v", rs.Fields)
+					}
+				} else {
+					if !errors.Is(saved, store.ErrRefused) {
+						t.Fatalf("a save after the header write: %v, want refused", saved)
+					}
+					e.wantStatus(g, "")
+				}
+			})
+		})
+	}
+}
+
+// A follow-on that fails (the header write landed) stays owed: in this process it is written before the
+// next header write; a stop there leaves it to the next start, whose pass brings every held
+// transaction in line — mined under a replaced header: back; proven under a taken one: mined.
+func TestOwedFollowOnIsWritten(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart %v", restart), func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, e *env) {
+				h := hookedEnv(t, e)
+				f := e.funded(2)
+				e.mustCommit("a", beefOf(t, f))
+				base := e.c.Height()
+				g := e.c.Spend(f, 0, 900, nil)
+				k := e.c.Spend(f, 1, 900, nil)
+				e.headers(base+1, e.c.Mine(g))
+				e.mustCommit("a", beefOf(t, g)) // g mined at base+1
+				e.mustCommit("a", txidOnly(t, k, f))
+				e.c.Fork(base)
+				forkRaw := e.c.Mine(k)
+				if err := e.s.OfferProof(e.ctx, *k.TxID(), k.MerklePath.Bytes()); err != nil {
+					t.Fatal(err) // k's proof held under the fork's root at base+1, not ours yet
+				}
+				e.wantStatus(g, "mined")
+				e.wantStatus(k, "pending")
+				h.at(2, nil, true) // the follow-on's write fails
+				if _, err := e.s.TakeHeaders(e.ctx, base+1, [][]byte{forkRaw, e.c.Empty()}); !errors.Is(err, errHooked) {
+					t.Fatalf("the reorg: %v", err)
+				}
+				if tp, _ := e.s.Tip(e.ctx); tp.Height != base+2 {
+					t.Fatalf("the headers were not taken: %+v", tp)
+				}
+				e.wantStatus(g, "mined") // owed
+				e.wantStatus(k, "pending")
+				if restart {
+					e.s = e.service()
+				} else {
+					e.headers(base+3, e.c.Empty())
+				}
+				if rs := e.wantStatus(g, "seen"); rs.text("reason") != "reorged" {
+					t.Fatalf("g %v", rs.Fields)
+				}
+				e.wantStatus(k, "mined")
+			})
+		})
+	}
+}
+
 // Only a successful save is fired and broadcast; on start the pending and seen are handed over again.
 func TestBroadcastAfterSaveAndRefill(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *env) {

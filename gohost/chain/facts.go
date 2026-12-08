@@ -2,6 +2,11 @@
 // proofs and transactions prove themselves; the service checks each, writes the chain's state as
 // facts in the store's chain area, and fires.
 //
+// A header write states only header facts and the tip; what it means for transactions (back from mined,
+// or mined) is its follow-on, the service's next write. Between the two an instance may read a status
+// the follow-on is about to change; that change is a new version of the fact, which wakes it again, and
+// its handler brings its data in line (design section 4: a status is never final).
+//
 // THE FACTS (plan-chain-slice-answers.md "The chain's facts in the store"; names kept from skein-sdk
 // chain/src/facts.zig). Each is written in the kernel's events layout in the chain area:
 //
