@@ -7,8 +7,9 @@
 //
 // 1. The recipients the clients use are HOSTED: each registers a handle through the skein-onboard app
 //    installed in the same instance (a signed POST /onboard/register, the key's own signature under
-//    [2, "skein register"]; no certifier runs, so each answers 202 once the answer wait ends — all at
-//    once). The onboard app's fact onboard/key/<hex> is what the messagebox's `hosted` reads.
+//    [2, "skein register"]; all at once): each answers 200 with its handle certificate, which the
+//    instance issues in the registration (onboard 0.8.0). The onboard app's fact onboard/key/<hex> is
+//    what the messagebox's `hosted` reads.
 // 2. The stock client, once from the node_modules given and, with a 1sat-sdk checkout, once more from
 //    its packages/actions install: A sends 2 to B's `inbox` and 1 to B's `box two`; B lists both; B
 //    acknowledges the older inbox message and the box-two one in ONE request; B lists both again (the
@@ -61,7 +62,13 @@ const c = PrivateKey.fromRandom()
 const d = PrivateKey.fromRandom()
 const e = PrivateKey.fromRandom()
 
-/** Each key registers its handle through the onboard app (all at once): 202 each, no certifier runs. */
+/** Each key registers its handle through the onboard app (all at once): 200 each, its certificate. */
+function registered (status, text, key, handle) {
+  if (status !== 200) return false
+  const v = JSON.parse(text)
+  return v.handle === handle && v.identityKey === keyHex(key) && v.certificate?.subject === keyHex(key) && typeof v.keyringForSubject === 'object'
+}
+
 async function register (list) {
   await Promise.all(list.map(async ({ key, handle }) => {
     const w = new ProtoWallet(key)
@@ -74,7 +81,7 @@ async function register (list) {
       body: JSON.stringify({ username: handle, identityKey: keyHex(key), signature: Utils.toHex(signature) })
     })
     const text = await r.text()
-    expect(r.status === 202 && JSON.parse(text).status === 'accepted', `register ${handle}: ${r.status} ${text}`)
+    expect(registered(r.status, text, key, handle), `register ${handle}: ${r.status} ${text}`)
   }))
 }
 

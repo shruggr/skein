@@ -7,7 +7,7 @@
 //        @ipld/dag-cbor, multiformats> [<a 1sat-sdk checkout>]
 //
 // 1. The hosted keys register their handles through the skein-onboard app installed in the same
-//    instance (as testdata/messagebox.mjs does: 202 each, all at once).
+//    instance (as testdata/messagebox.mjs does: all at once, 200 each with its certificate).
 // 2. Per stock-client install (the node_modules given; with a 1sat-sdk checkout also its
 //    packages/actions install), with the client's own calls:
 //    paging — A sends 7 to B's `paged`; B lists them in pages of 2; one page with maxPages 1 throws
@@ -73,7 +73,8 @@ const c = PrivateKey.fromRandom() // never hosted
 const d = PrivateKey.fromRandom()
 const e = PrivateKey.fromRandom()
 
-// 1. The hosted keys register through onboard (all at once): 202 each, no certifier runs.
+// 1. The hosted keys register through onboard (all at once): 200 each, its certificate issued by the
+//    instance in the registration (onboard 0.8.0).
 {
   const list = people.flatMap((p, i) => [{ key: p.b, handle: `b${i}` }, { key: p.f, handle: `f${i}` }])
   if (oneSat) list.push({ key: e, handle: 'e0' })
@@ -88,7 +89,8 @@ const e = PrivateKey.fromRandom()
       body: JSON.stringify({ username: handle, identityKey: keyHex(key), signature: Utils.toHex(signature) })
     })
     const text = await r.text()
-    expect(r.status === 202 && JSON.parse(text).status === 'accepted', `register ${handle}: ${r.status} ${text}`)
+    const v = r.status === 200 ? JSON.parse(text) : {}
+    expect(v.handle === handle && v.identityKey === keyHex(key) && v.certificate?.subject === keyHex(key) && typeof v.keyringForSubject === 'object', `register ${handle}: ${r.status} ${text}`)
   }))
 }
 

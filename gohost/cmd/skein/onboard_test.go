@@ -1,30 +1,30 @@
 package main
 
-// The onboard app (skein-onboard `next`, event-first; agent-env plans/accounts-next/wp/ON1-plan.md
-// section 7.3) on the BUILT `skein` binary, as TestBinaryMessagebox runs the messagebox. The stock
-// binary runs no certifier and no HTTP path takes a `signed` record, so the registration's answer over
-// the binary is a 202 (the thread still waits, -answer-wait 2s); the binary is then stopped, its home
-// opened in process, and this test plays the host's certifier there (the same code as gohost/slice
-// TestOnboard's: go-sdk's BRC-52 issuing, the `signed` record handed in through Front.ServeRecord);
-// the binary started again answers resolve with the
-// certificate, a profile, search.
+// The onboard app (skein-onboard `next`, event-first; onboard 0.8.0: the instance is the certifier,
+// agent-env plans/accounts-next/plan-one-key.md) on the BUILT `skein` binary, as TestBinaryMessagebox
+// runs the messagebox. The image installs onboard and the signer app with onboard's own image rows (the
+// /kernel/sign row among them; apptest.Services). The registration issues the certificate in its own
+// handler, AS THE INSTANCE: its key work is four signing threads through the signer app, answered by the
+// binary's host with the instance's key; the answer is the holder's copy (200). The manifest's key is
+// the instance's identity key (its card's `identity`). The binary is then stopped and its home opened in
+// process: the binding, the key's fact, the certificate fact (its certifier the instance's key, verified
+// with go-sdk), the four signing threads, and no issue queue or hand-in fact. The binary started again on
+// the same home answers resolve with that certificate, a profile, search.
 //
 // SKEIN_ONBOARD_DIR: a skein-onboard folder with zig-out/dist/onboard (zig build dist) and
-// image/etc/apps.json. SKEIN_NODE_MODULES: a node_modules holding @bsv/sdk and @ipld/dag-cbor. Each
-// unset: SKIPPED; set but unusable: FAILED.
+// image/etc/apps.json. SKEIN_SIGNER_DIR: a skein-signer folder (etc/app.json, bin/signer.wasm).
+// SKEIN_NODE_MODULES: a node_modules holding @bsv/sdk and @ipld/dag-cbor. Each unset: SKIPPED; set but
+// unusable: FAILED.
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,29 +40,22 @@ import (
 	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/ipfs/go-cid"
 
-	"github.com/shruggr/skein/gohost/dagcbor"
-	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
-const (
-	onboardEnv = "SKEIN_ONBOARD_DIR"
-	obHandle   = "accounts"
-)
+const obHandle = "accounts"
+
+// obConfig: config.onboard for the test deployment.
+var obConfig = map[string]any{"domain": "localhost", "origin": "http://accounts.localhost",
+	"messagebox": "http://accounts.localhost/messagebox", "name": "test host"}
 
 func TestBinaryOnboard(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("signals")
 	}
-	apptest.App(t, onboardEnv, "bin/onboard.wasm") // the variable named and the app's files there, or skip / fail
-	appRoot := os.Getenv(onboardEnv)
-	dist := filepath.Join(appRoot, "zig-out", "dist", "onboard")
-	if _, err := os.Stat(filepath.Join(dist, "etc", "app.json")); err != nil {
-		t.Fatalf("%s=%s: no zig-out/dist/onboard (run zig build dist there): %v", onboardEnv, appRoot, err)
-	}
-	routes := obRootRoutes(t, appRoot)
+	img := apptest.Services(t, filepath.Join(t.TempDir(), "img"), obConfig) // the variables named and the apps there, or skip / fail
 	node, modules := obClients(t)
 	bin := filepath.Join(t.TempDir(), "skein")
 	build := exec.Command("go", "build", "-o", bin, ".")
@@ -70,46 +63,43 @@ func TestBinaryOnboard(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
-	app := filepath.Join(t.TempDir(), "onboard")
-	if err := os.CopyFS(app, os.DirFS(dist)); err != nil {
-		t.Fatal(err)
-	}
-	obConfigure(t, app)
-	cert := newObCertifier(t)
-	img := obImage(t, filepath.Join(t.TempDir(), "img"), filepath.Join("..", "..", ".."), app, routes, cert.hex)
 	home := filepath.Join(t.TempDir(), "home")
 	a, _ := ec.NewPrivateKey()
-	cfg := func(mode string) map[string]any {
-		return map[string]any{"mode": mode, "certifier": cert.hex, "a": a.Hex()}
-	}
 	script := filepath.Join("testdata", "onboard.mjs")
 
-	// 1. The binary: the reads, the refusals, and A's registration answered 202 (no certifier runs).
-	p := runHost(t, bin, "-home", home, "-network", "regtest", "-answer-wait", "2s", "-image", obHandle+"="+img)
+	// 1. The binary: the reads, the refusals, and A's registration answered 200 with its certificate,
+	// issued by the instance.
+	p := runHost(t, bin, "-home", home, "-network", "regtest", "-image", obHandle+"="+img)
 	hostCreate(t, p.addr, obHandle, obHandle)
+	identity := cardIdentity(t, p.addr, obHandle)
+	cfg := func(mode string) map[string]any {
+		return map[string]any{"mode": mode, "identity": identity, "a": a.Hex()}
+	}
 	_, port, _ := net.SplitHostPort(p.addr)
-	origin := "http://" + obHandle + ".localhost:" + port
-	out1 := obHarness(t, node, script, origin, modules, cfg("binary-1"))
+	out1 := obHarness(t, node, script, "http://"+obHandle+".localhost:"+port, modules, cfg("binary-1"))
 	t.Logf("binary-1: %+v", out1)
 	p.cmd.Process.Signal(syscall.SIGTERM)
 	if code := p.wait(t); code != 0 {
 		t.Fatalf("exit %d\n%s", code, p.log)
 	}
+	if len(out1.Alice) != 1 {
+		t.Fatalf("binary-1 answered %d serials for alice, want 1", len(out1.Alice))
+	}
 
-	// 2. The home in process: the facts the registration left; the certificate handed in.
+	// 2. The home in process: the facts the registration stated, in its own steps.
 	h, err := host.Start(context.Background(), host.Config{Home: home, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := func(name string) []obRow {
+	q := func(query map[string]any) []obRow {
 		var rows []obRow
 		err := h.Pool().View(context.Background(), obHandle, func(c *pool.Call) error {
-			r, err := c.Op("events", map[string]any{"name": name})
+			r, err := c.Op("events", query)
 			if err != nil {
 				return err
 			}
 			if r.Error != "" {
-				t.Fatalf("events %s: %s", name, r.Error)
+				t.Fatalf("events %v: %s", query, r.Error)
 			}
 			v, err := r.Value()
 			if err != nil {
@@ -123,17 +113,19 @@ func TestBinaryOnboard(t *testing.T) {
 		}
 		return rows
 	}
-	for name, want := range map[string]int{"onboard/handle/alice": 1, "onboard/key/" + out1.A: 1, "onboard/issue": 1, "onboard/certificate/alice": 0, "onboard/certified": 0, "onboard/handle/id": 0} {
-		if got := len(q(name)); got != want {
+	n := func(name string) []obRow { return q(map[string]any{"name": name}) }
+	for name, want := range map[string]int{"onboard/handle/alice": 1, "onboard/key/" + out1.A: 1, "onboard/certificate/alice": 1,
+		"onboard/issue": 0, "onboard/certified": 0, "onboard/handle/id": 0} {
+		if got := len(n(name)); got != want {
 			t.Fatalf("after the binary: %s: %d facts, want %d", name, got, want)
 		}
 	}
-	cert.h = h
-	if n, err := cert.pass(context.Background()); err != nil || n != 1 {
-		t.Fatalf("the certifier in process: %d handed in, %v", n, err)
+	if got := len(q(map[string]any{"prefix": "kernel/sign/"})); got != 4 {
+		t.Fatalf("after the binary: %d signing threads, want 4 (one certificate)", got)
 	}
-	if c := q("onboard/certificate/alice"); len(c) != 1 || len(q("onboard/certified")) != 1 {
-		t.Fatalf("after the certifier: %d certificate facts", len(c))
+	obIssued(t, n("onboard/handle/alice")[0], n("onboard/certificate/alice")[0], identity, out1.A)
+	if s := n("onboard/handle/alice")[0].rec["serialNumber"]; s != out1.Alice[0] {
+		t.Fatalf("the binding's serial %v, answered %s", s, out1.Alice[0])
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	if err := h.Stop(ctx); err != nil {
@@ -150,117 +142,28 @@ func TestBinaryOnboard(t *testing.T) {
 	if code := p2.wait(t); code != 0 {
 		t.Fatalf("exit %d\n%s", code, p2.log)
 	}
-	if out2.Resolved != q0Serial(t, home) {
-		t.Fatalf("resolve served serial %s, not the issue's", out2.Resolved)
+	if out2.Resolved != out1.Alice[0] {
+		t.Fatalf("resolve served serial %s, not the one issued %s", out2.Resolved, out1.Alice[0])
 	}
 }
 
-// q0Serial: the one binding's serial in the home (opened read-only in process).
-func q0Serial(t *testing.T, home string) string {
+// cardIdentity: the instance's identity key (hex), its card's `identity` (GET /@<handle>/.well-known/skein).
+func cardIdentity(t *testing.T, addr, handle string) string {
 	t.Helper()
-	h, err := host.Start(context.Background(), host.Config{Home: home, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	resp, err := http.Get("http://" + addr + "/@" + handle + "/.well-known/skein")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := h.Stop(ctx); err != nil {
-			t.Errorf("stop: %v", err)
-		}
-	}()
-	var s string
-	err = h.Pool().View(context.Background(), obHandle, func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": "onboard/handle/alice", "latest": true})
-		if err != nil {
-			return err
-		}
-		v, err := r.Value()
-		if err != nil {
-			return err
-		}
-		rows := obRows(t, v)
-		if len(rows) != 1 {
-			return fmt.Errorf("%d rows", len(rows))
-		}
-		s, _ = rows[0].rec["serialNumber"].(string)
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
+	defer resp.Body.Close()
+	var card struct{ Identity string }
+	if err := json.NewDecoder(resp.Body).Decode(&card); err != nil || resp.StatusCode != 200 || !identityHex.MatchString(card.Identity) {
+		t.Fatalf("the card of %s: %d %v %+v", handle, resp.StatusCode, err, card)
 	}
-	return s
+	return card.Identity
 }
 
-// ------------------------------------------------------------------ the image and the clients
+// ------------------------------------------------------------------ the clients
 // (a copy of gohost/slice/onboard_test.go's: package main cannot import slice's test code)
-
-// obRootRoutes: the root rows of the app folder's own image (image/etc/apps.json `routes`).
-func obRootRoutes(t testing.TB, dir string) []any {
-	t.Helper()
-	b, err := os.ReadFile(filepath.Join(dir, "image", "etc", "apps.json"))
-	if err != nil {
-		t.Fatalf("%s=%s: image/etc/apps.json: %v", onboardEnv, dir, err)
-	}
-	var v struct{ Routes []any }
-	if err := json.Unmarshal(b, &v); err != nil || len(v.Routes) == 0 {
-		t.Fatalf("%s=%s: image/etc/apps.json has no routes (%v)", onboardEnv, dir, err)
-	}
-	return v.Routes
-}
-
-// obConfigure: the app copy's config.onboard for the test deployment (next has no install config).
-func obConfigure(t testing.TB, app string) {
-	t.Helper()
-	p := filepath.Join(app, "etc", "app.json")
-	b, err := os.ReadFile(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var m map[string]any
-	if err := json.Unmarshal(b, &m); err != nil {
-		t.Fatal(err)
-	}
-	m["config"] = map[string]any{"onboard": map[string]any{"domain": "localhost", "origin": "http://accounts.localhost",
-		"messagebox": "http://accounts.localhost/messagebox", "name": "test host"}}
-	if b, err = json.MarshalIndent(m, "", "  "); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(p, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(p, b, 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// obImage: skein's default rows, the certifier's grant, the app installed with its root rows.
-func obImage(t testing.TB, dir, skeinRoot, app string, routes []any, certifier string) string {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.ReadFile(filepath.Join(skeinRoot, "images", "default", "etc", "routes.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	abs, err := filepath.Abs(app)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg, _ := json.Marshal(map[string]any{"grants": map[string]any{"onboard.certifier": []string{certifier}}})
-	apps, _ := json.Marshal(map[string]any{"install": []string{abs}, "routes": routes})
-	for f, v := range map[string][]byte{"routes.json": b, "config.json": cfg, "apps.json": apps} {
-		if err := os.WriteFile(filepath.Join(dir, "etc", f), v, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	abs, err = filepath.Abs(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return abs
-}
 
 // obClients: node and SKEIN_NODE_MODULES — or skip / fail.
 func obClients(t *testing.T) (node, modules string) {
@@ -285,7 +188,7 @@ type obOut struct {
 	Mode, A, B, C, D, E string
 	Alice               []string
 	Carol, Eve          string
-	Resolved, Thread    string
+	Resolved            string
 	Unsigned            int
 	Race                []struct{ Handle, Winner string }
 }
@@ -309,6 +212,9 @@ func obHarness(t testing.TB, node, script, origin, modules string, cfg map[strin
 	}
 	return out
 }
+
+// ------------------------------------------------------------------ the event index
+// (a copy of gohost/slice/onboard_test.go's)
 
 type obRow struct {
 	name   string
@@ -336,143 +242,73 @@ func obRows(t testing.TB, v any) []obRow {
 	return out
 }
 
-// ------------------------------------------------------------------ the certifier, played by the test
-// (a copy of gohost/slice/onboard_test.go's; see there: the `signed` record handed in through
-// Front.ServeRecord.)
-
-const obHandleType = "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8="
-
-type obCertifier struct {
-	w      *wallet.CompletedProtoWallet
-	pub    *ec.PublicKey
-	hex    string
-	h      *host.Host
-	marker map[string]any
-}
-
-func newObCertifier(t testing.TB) *obCertifier {
+// obIssued: a certificate fact as the app states it, against its binding: the same handle, subject and
+// serial; the fact names the binding; both copies (the resolver's, the holder's) verify with go-sdk,
+// their certifier the instance's identity key and their subject the registrant; the resolver's fields
+// are the plaintext handle and domain.
+func obIssued(t testing.TB, binding, cert obRow, identity, subject string) {
 	t.Helper()
-	k, err := ec.NewPrivateKey()
+	b, c := binding.rec, cert.rec
+	if c["binding"] != binding.cidv || c["serialNumber"] != b["serialNumber"] || c["handle"] != b["handle"] || hex.EncodeToString(c["subject"].([]byte)) != subject {
+		t.Fatalf("certificate fact %s: %v; the binding %s: %v", cert.cid, c, binding.cid, b)
+	}
+	holder, _ := c["holder"].(map[string]any)
+	if holder["keyringForSubject"] == nil {
+		t.Fatalf("certificate fact %s: no keyring for the subject: %v", cert.cid, c)
+	}
+	for name, v := range map[string]any{"the resolver's copy": c["certificate"], "the holder's copy": holder["certificate"]} {
+		x := obCertificate(t, v)
+		if err := x.Verify(context.Background()); err != nil {
+			t.Fatalf("certificate fact %s: go-sdk: %s does not verify: %v", cert.cid, name, err)
+		}
+		if got := hex.EncodeToString(x.Certifier.Compressed()); got != identity {
+			t.Fatalf("certificate fact %s: %s: certifier %s, the instance's identity %s", cert.cid, name, got, identity)
+		}
+		if got := hex.EncodeToString(x.Subject.Compressed()); got != subject || string(x.SerialNumber) != b["serialNumber"] {
+			t.Fatalf("certificate fact %s: %s: subject %s serial %s", cert.cid, name, got, x.SerialNumber)
+		}
+		if name == "the resolver's copy" {
+			for k, want := range map[wallet.CertificateFieldNameUnder50Bytes]any{"handle": b["handle"], "domain": b["domain"]} {
+				if got, err := base64.StdEncoding.DecodeString(string(x.Fields[k])); err != nil || string(got) != want {
+					t.Fatalf("certificate fact %s: the resolver's %s %q %v, want %v", cert.cid, k, got, err, want)
+				}
+			}
+		}
+	}
+}
+
+// obCertificate: a certificate as the app keeps it ({type, serialNumber, subject, certifier,
+// revocationOutpoint, fields, signature}; the keys and the signature hex) as go-sdk's.
+func obCertificate(t testing.TB, v any) *certificates.Certificate {
+	t.Helper()
+	m, _ := v.(map[string]any)
+	str := func(k string) string {
+		s, ok := m[k].(string)
+		if !ok {
+			t.Fatalf("certificate: no %s in %v", k, m)
+		}
+		return s
+	}
+	subject, err := ec.PublicKeyFromString(str("subject"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := wallet.NewCompletedProtoWallet(k)
+	certifier, err := ec.PublicKeyFromString(str("certifier"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &obCertifier{w: w, pub: k.PubKey(), hex: hex.EncodeToString(k.PubKey().Compressed())}
-}
-
-// pass: every issue after the marker certified, in order; how many.
-func (c *obCertifier) pass(ctx context.Context) (int, error) {
-	q := map[string]any{"name": "onboard/issue", "limit": 16}
-	if c.marker != nil {
-		q["after"] = c.marker
-	}
-	var rows []any
-	err := c.h.Pool().View(ctx, obHandle, func(call *pool.Call) error {
-		r, err := call.Op("events", q)
-		if err != nil {
-			return err
-		}
-		if r.Error != "" {
-			return fmt.Errorf("events: %s", r.Error)
-		}
-		v, err := r.Value()
-		if err != nil {
-			return err
-		}
-		rows, _ = v.([]any)
-		return nil
-	})
+	out, err := transaction.OutpointFromString(str("revocationOutpoint"))
 	if err != nil {
-		return 0, err
+		t.Fatal(err)
 	}
-	n := 0
-	for _, x := range rows {
-		row := x.(map[string]any)
-		if err := c.certify(ctx, row); err != nil {
-			return n, fmt.Errorf("issue %v: %w", row["cid"], err)
-		}
-		c.marker = row["place"].(map[string]any)
-		n++
-	}
-	return n, nil
-}
-
-func obCertMap(x *certificates.Certificate) map[string]any {
-	fs := map[string]any{}
-	for k, v := range x.Fields {
-		fs[string(k)] = string(v)
-	}
-	return map[string]any{"type": string(x.Type), "serialNumber": string(x.SerialNumber), "subject": hex.EncodeToString(x.Subject.Compressed()),
-		"certifier": hex.EncodeToString(x.Certifier.Compressed()), "revocationOutpoint": x.RevocationOutpoint.String(), "fields": fs,
-		"signature": hex.EncodeToString(x.Signature)}
-}
-
-func (c *obCertifier) certify(ctx context.Context, row map[string]any) error {
-	rec := row["record"].(map[string]any)
-	handle, domain, serial := rec["handle"].(string), rec["domain"].(string), rec["serialNumber"].(string)
-	subject, err := ec.PublicKeyFromBytes(rec["subject"].([]byte))
+	sig, err := hex.DecodeString(str("signature"))
 	if err != nil {
-		return err
+		t.Fatal(err)
 	}
-	b64 := base64.StdEncoding.EncodeToString
-	plain := certificates.NewCertificate(obHandleType, wallet.StringBase64(serial), *subject, *c.pub, &transaction.Outpoint{},
-		map[wallet.CertificateFieldNameUnder50Bytes]wallet.StringBase64{"handle": wallet.StringBase64(b64([]byte(handle))), "domain": wallet.StringBase64(b64([]byte(domain)))}, nil)
-	if err := plain.Sign(ctx, c.w); err != nil {
-		return err
+	fields := map[wallet.CertificateFieldNameUnder50Bytes]wallet.StringBase64{}
+	fs, _ := m["fields"].(map[string]any)
+	for k, x := range fs {
+		fields[wallet.CertificateFieldNameUnder50Bytes(k)] = wallet.StringBase64(x.(string))
 	}
-	holder, err := certificates.IssueCertificateForSubject(ctx, c.w, wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: subject},
-		map[string]string{"handle": handle, "domain": domain}, obHandleType, func(string) (*transaction.Outpoint, error) { return &transaction.Outpoint{}, nil }, serial)
-	if err != nil {
-		return err
-	}
-	ring := map[string]any{}
-	for k, v := range holder.MasterKeyring {
-		ring[string(k)] = string(v)
-	}
-	body, err := dagcbor.Encode(map[string]any{"issue": row["cid"].(cid.Cid), "place": row["place"], "certificate": obCertMap(plain),
-		"holder": map[string]any{"certificate": obCertMap(&holder.Certificate), "keyringForSubject": ring}})
-	if err != nil {
-		return err
-	}
-	iw, err := c.h.Keys().Wallet(obHandle)
-	if err != nil {
-		return err
-	}
-	id, err := iw.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
-	if err != nil {
-		return err
-	}
-	return c.handIn(ctx, "/onboard/certified", body, id.PublicKey.Compressed())
-}
-
-func (c *obCertifier) handIn(ctx context.Context, path string, body, recipient []byte) error {
-	rec := front.Record{Method: "POST", Path: path, Headers: map[string]string{"content-type": "application/cbor"}, Body: body}
-	nonce := make([]byte, 32)
-	if _, err := rand.Read(nonce); err != nil {
-		return err
-	}
-	sender := c.pub.Compressed()
-	pre, err := dagcbor.Encode(map[string]any{"sender": sender, "recipient": recipient, "nonce": nonce, "payload": rec.Payload()})
-	if err != nil {
-		return err
-	}
-	sig, err := c.w.CreateSignature(ctx, wallet.CreateSignatureArgs{EncryptionArgs: wallet.EncryptionArgs{
-		ProtocolID: wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "metanet handles envelope"},
-		KeyID:      "send", Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeAnyone}}, Data: pre}, "")
-	if err != nil {
-		return err
-	}
-	if rec.Signature, err = dagcbor.Encode(map[string]any{"scheme": "signed", "sender": sender, "recipient": recipient,
-		"nonce": nonce, "signature": sig.Signature.Serialize()}); err != nil {
-		return err
-	}
-	w := httptest.NewRecorder()
-	c.h.Front().ServeRecord(ctx, w, obHandle, 0, rec)
-	if w.Code != http.StatusOK {
-		return fmt.Errorf("ServeRecord: %d %s", w.Code, w.Body.String())
-	}
-	return nil
+	return certificates.NewCertificate(wallet.StringBase64(str("type")), wallet.StringBase64(str("serialNumber")), *subject, *certifier, out, fields, sig)
 }

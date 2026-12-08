@@ -1,20 +1,23 @@
-// The onboard app (skein-onboard `next`, event-first) against a host, through @bsv/sdk as it is: the
-// page's own calls (AC src/host.ts: the manifest, search, resolve; register and profile over AuthFetch)
-// and the page's checks of a registration's certificate (AC src/wallet.ts: its type, subject and
-// certifier; the signature verifies; the holder's fields decrypt with the keyring). Used by gohost/slice
-// TestOnboard and cmd/skein TestBinaryOnboard. The certifier is the Go test's (it holds `eve` a while).
+// The onboard app (skein-onboard `next`, event-first; onboard 0.8.0: the instance is the certifier)
+// against a host, through @bsv/sdk as it is: the page's own calls (AC src/host.ts: the manifest, search,
+// resolve; register and profile over AuthFetch) and the page's checks of a registration's certificate
+// (AC src/wallet.ts: its type, subject and certifier; the signature verifies; the holder's fields decrypt
+// with the keyring). Used by gohost/slice TestOnboard and cmd/skein TestBinaryOnboard. The certifier is
+// the instance's own identity key, which the manifest names; the Go test gives it (its card's identity).
 //
 // Usage: node onboard.mjs <instance origin> <node_modules with @bsv/sdk and @ipld/dag-cbor> <JSON:
-//        {mode: "full" | "binary-1" | "binary-2", certifier: <hex>, a: <A's private key hex>}>
+//        {mode: "full" | "binary-1" | "binary-2", identity: <the instance's identity key, hex>,
+//         a: <A's private key hex>}>
 //
 //   full      1 manifest · 2 search (availability) · 3 A registers alice → 200, the page's checks ·
 //             4 refusals (taken, a second handle, reserved, a bad signature, another key, unsigned) ·
 //             5 A registers alice again → 200, a new serial; twice at once → two 200s, two serials ·
-//             6 five races (carol: C and D) → one 200, one 409 each · 7 E registers eve (held by the
-//             certifier): resolve 503, then 200 · 8 A's profile, served by resolve; refusals ·
-//             9 resolve and search
-//   binary-1  1, 2, a resolve 404, 4's refusals that need no handle, then A registers alice → 202
-//   binary-2  (after the certificate was handed in, in process) resolve alice → 200 and the page's
+//             6 five races (carol: C and D) → one 200, one 409 each · 7 E registers eve (the Go test
+//             holds the instance's commit turn a while once eve's binding is stated): resolve 503, then
+//             200 · 8 A's profile, served by resolve; refusals · 9 resolve and search
+//   binary-1  1, 2, a resolve 404, 4's refusals that need no handle, then A registers alice → 200 and
+//             the page's checks
+//   binary-2  (the binary started again on the same home) 1, then resolve alice → 200 and the page's
 //             checks on its copy; A's profile; search; B registers alice → 409
 // Prints one JSON line for the Go test. Any expectation not met: the error on stderr, exit 1. No
 // network call but to the origin given.
@@ -113,7 +116,7 @@ const out = { mode: cfg.mode, a: A.hex, b: B.hex, c: C.hex, d: D.hex, e: E.hex }
   expect(r.status === 200, `manifest: ${r.status} ${JSON.stringify(r.body)}`)
   const m = r.body.metanet
   manifestKey = m.trust.publicKey
-  expect(manifestKey === cfg.certifier, `manifest: publicKey ${manifestKey}, want ${cfg.certifier}`)
+  expect(manifestKey === cfg.identity, `manifest: publicKey ${manifestKey}, want the instance's identity key ${cfg.identity}`)
   expect(m.handles.version === '1.0' && m.handles.resolve.endsWith('/.well-known/metanet-handles/resolve') && m.handles.search.endsWith('/.well-known/metanet-handles/search'), `manifest: ${JSON.stringify(m)}`)
 }
 
@@ -140,8 +143,8 @@ if (cfg.mode === 'full' || cfg.mode === 'binary-1') {
 
 if (cfg.mode === 'binary-1') {
   const r = await register(A, 'alice')
-  expect(r.status === 202 && r.body?.status === 'accepted' && r.body?.thread, `A registers alice with no certifier: want 202 accepted, got ${r.status} ${JSON.stringify(r.body)}`)
-  out.thread = r.body.thread
+  expect(r.status === 200, `A registers alice: ${r.status} ${JSON.stringify(r.body)}`)
+  out.alice = [await pageChecks(A, 'alice', r.body)]
 }
 
 if (cfg.mode === 'full') {
@@ -176,7 +179,8 @@ if (cfg.mode === 'full') {
     out.race.push({ handle: name, winner: won[0].body.identityKey })
   }
   out.carol = out.race[0].winner
-  // 7. eve, held by the certifier: resolve answers 503 until the certificate is in.
+  // 7. eve: the Go test holds the instance's commit turn a while once eve's binding is stated, so the
+  //    certificate is not stated yet: resolve answers 503 until it is.
   {
     const pending = register(E, 'eve')
     let seen = 404

@@ -6,7 +6,10 @@ package main
 // (`/`, prefix, root www) and, for this test, one exact row. The page and the files below it with
 // their content types, the fixed /account/status unsigned and signed (@bsv/sdk AuthFetch, as
 // released Yours fetches it), a missing path, the relative 301 under a host name and under
-// /@<handle>, the app's own row /accounts, the exact row, HEAD and another method.
+// /@<handle>, the app's own row /accounts, the exact row, HEAD and another method. The one file not
+// served as it is: /manifest.json, answered as the page's file with `metanet.trust.publicKey` set to the
+// instance's own identity key (its card's `identity`; accounts 0.8.0, plan-one-key: nothing key-derived
+// at image assembly), the file otherwise unchanged; its ETag the file's blob.
 //
 // SKEIN_ACCOUNTS_DIR: a 1sat-accounts folder with zig-out/dist/accounts (bun run build, then zig
 // build dist) and image/etc/apps.json. SKEIN_NODE_MODULES: a node_modules holding @bsv/sdk (and
@@ -26,6 +29,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strings"
@@ -70,7 +74,7 @@ func TestBinaryAccountsPage(t *testing.T) {
 	}
 	// The test's own exact row: one file at one path (files.serve's exact-row case).
 	exact := map[string]any{"kind": "read", "path": "/status.json", "role": "anyone", "handler": "accounts.get", "root": "www/account/status"}
-	img := acImage(t, filepath.Join(t.TempDir(), "img"), filepath.Join("..", "..", ".."), app, append(routes, exact))
+	img := apptest.Image(t, filepath.Join(t.TempDir(), "img"), append(routes, exact), app)
 	home := filepath.Join(t.TempDir(), "home")
 
 	p := runHost(t, bin, "-home", home, "-network", "regtest", "-image", accountsHandle+"="+img)
@@ -81,6 +85,7 @@ func TestBinaryAccountsPage(t *testing.T) {
 		}
 	}()
 	hostCreate(t, p.addr, accountsHandle, accountsHandle)
+	identity := cardIdentity(t, p.addr, accountsHandle)
 	_, port, _ := net.SplitHostPort(p.addr)
 	byName := "http://" + accountsHandle + ".localhost:" + port  // the instance by its host name
 	byPath := "http://127.0.0.1:" + port + "/@" + accountsHandle // the instance through /@<handle>
@@ -124,6 +129,16 @@ func TestBinaryAccountsPage(t *testing.T) {
 		}
 		return answer{r.StatusCode, r.Header, b}
 	}
+	// fileHeaders: a file's answer's headers — its ETag the blob's CID of the file, no-cache, any origin.
+	fileHeaders := func(u string, a answer, want []byte) {
+		t.Helper()
+		if et := a.h.Get("Etag"); et != `"`+gitBlobCID(want)+`"` {
+			t.Fatalf("GET %s: ETag %s, want the blob's CID %s", u, et, gitBlobCID(want))
+		}
+		if a.h.Get("Cache-Control") != "no-cache" || a.h.Get("Access-Control-Allow-Origin") != "*" {
+			t.Fatalf("GET %s: Cache-Control %q, Access-Control-Allow-Origin %q", u, a.h.Get("Cache-Control"), a.h.Get("Access-Control-Allow-Origin"))
+		}
+	}
 	serves := func(u, name, ctype string) answer {
 		t.Helper()
 		a := do("GET", u, nil)
@@ -131,12 +146,7 @@ func TestBinaryAccountsPage(t *testing.T) {
 		if a.status != 200 || a.h.Get("Content-Type") != ctype || !bytes.Equal(a.body, want) {
 			t.Fatalf("GET %s: %d %q, %d bytes; want 200 %q, the %d bytes of www/%s", u, a.status, a.h.Get("Content-Type"), len(a.body), ctype, len(want), name)
 		}
-		if et := a.h.Get("Etag"); et != `"`+gitBlobCID(want)+`"` {
-			t.Fatalf("GET %s: ETag %s, want the blob's CID %s", u, et, gitBlobCID(want))
-		}
-		if a.h.Get("Cache-Control") != "no-cache" || a.h.Get("Access-Control-Allow-Origin") != "*" {
-			t.Fatalf("GET %s: Cache-Control %q, Access-Control-Allow-Origin %q", u, a.h.Get("Cache-Control"), a.h.Get("Access-Control-Allow-Origin"))
-		}
+		fileHeaders(u, a, want)
 		return a
 	}
 	const html, css, js, jsonType, octet = "text/html; charset=utf-8", "text/css; charset=utf-8", "text/javascript; charset=utf-8", "application/json", "application/octet-stream"
@@ -145,7 +155,39 @@ func TestBinaryAccountsPage(t *testing.T) {
 	index := serves(byName+"/", "index.html", html)
 	serves(byName+"/style.css", "style.css", css)
 	appJS := serves(byName+"/app.js", "app.js", js)
-	serves(byName+"/manifest.json", "manifest.json", jsonType)
+	// The manifest: the page's file with exactly metanet.trust.publicKey set to the instance's identity.
+	{
+		u := byName + "/manifest.json"
+		a := do("GET", u, nil)
+		want := file("manifest.json")
+		if a.status != 200 || a.h.Get("Content-Type") != jsonType {
+			t.Fatalf("GET %s: %d %q; want 200 %q", u, a.status, a.h.Get("Content-Type"), jsonType)
+		}
+		fileHeaders(u, a, want)
+		var got, filled map[string]any
+		if err := json.Unmarshal(a.body, &got); err != nil {
+			t.Fatalf("GET %s: not JSON: %v\n%s", u, err, a.body)
+		}
+		if err := json.Unmarshal(want, &filled); err != nil {
+			t.Fatalf("www/manifest.json: %v", err)
+		}
+		mt, _ := filled["metanet"].(map[string]any)
+		if mt == nil {
+			mt = map[string]any{}
+			filled["metanet"] = mt
+		}
+		trust, _ := mt["trust"].(map[string]any)
+		if trust == nil {
+			trust = map[string]any{}
+			mt["trust"] = trust
+		}
+		trust["publicKey"] = identity
+		if !reflect.DeepEqual(got, filled) {
+			g, _ := json.Marshal(got)
+			f, _ := json.Marshal(filled)
+			t.Fatalf("GET %s: %s\nwant www/manifest.json with metanet.trust.publicKey the instance's identity %s:\n%s", u, g, identity, f)
+		}
+	}
 
 	// 2. /account/status unsigned: the fixed file, JSON.
 	st := serves(byName+"/account/status", "account/status", octet)
@@ -270,35 +312,6 @@ func acRootRoutes(t testing.TB, dir string) []any {
 		t.Fatalf("%s=%s: image/etc/apps.json has no routes (%v)", accountsEnv, dir, err)
 	}
 	return v.Routes
-}
-
-// acImage: skein's default rows and config, the app installed with the given root rows.
-func acImage(t testing.TB, dir, skeinRoot, app string, routes []any) string {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, f := range []string{"routes.json", "config.json"} {
-		b, err := os.ReadFile(filepath.Join(skeinRoot, "images", "default", "etc", f))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "etc", f), b, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	abs, err := filepath.Abs(app)
-	if err != nil {
-		t.Fatal(err)
-	}
-	apps, _ := json.Marshal(map[string]any{"install": []string{abs}, "routes": routes})
-	if err := os.WriteFile(filepath.Join(dir, "etc", "apps.json"), apps, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if abs, err = filepath.Abs(dir); err != nil {
-		t.Fatal(err)
-	}
-	return abs
 }
 
 type acSigned struct {
