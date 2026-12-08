@@ -761,7 +761,7 @@ func TestPartBeforeHeaderNeverLeavesProvenPending(t *testing.T) {
 				base := e.c.Height()
 				s, g := e.c.Spend(f, 0, 900, nil), e.c.Spend(f, 1, 900, nil)
 				beefS, beefG := txidOnly(t, s, f), txidOnly(t, g, f) // no proofs in them
-				raw := e.c.MineTogether(s, g)                       // not taken yet
+				raw := e.c.MineTogether(s, g)                        // not taken yet
 				e.mustCommit("a", beefS)
 				if err := e.s.OfferProof(e.ctx, *s.TxID(), s.MerklePath.Bytes()); err != nil {
 					t.Fatal(err) // s's path names g: g's proof is held under a root not ours yet

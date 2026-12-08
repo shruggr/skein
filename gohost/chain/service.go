@@ -35,10 +35,11 @@ type Config struct {
 
 // Service: the chain service.
 type Service struct {
-	st  store.Engine
-	net Network // the network the stored block 0 names
-	c   Config
-	log *slog.Logger
+	st   store.Engine
+	net  Network // the network the stored block 0 names
+	rule rule    // its header rule
+	c    Config
+	log  *slog.Logger
 
 	mu     sync.Mutex             // the service's own writes (headers, proofs, rejections), one at a time
 	mem    *memory                // the verified chain (memory.go)
@@ -99,7 +100,7 @@ func New(c Config) (*Service, error) {
 	if c.Network != "" && c.Network != n {
 		return nil, fmt.Errorf("%w: the chain is %s (its block 0); %s was named (a chain is one network for good)", ErrNetwork, n, c.Network)
 	}
-	s.net = n
+	s.net, s.rule = n, rules[n]
 	// The start's pass: a stop between a header write and its follow-on left it owed; every held
 	// transaction's status is brought in line with our best chain.
 	if err := s.write(s.align); err != nil {

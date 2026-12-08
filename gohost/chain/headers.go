@@ -28,6 +28,60 @@ var genesisHex = map[Network]string{
 	Regtest: "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4adae5494dffff7f2002000000",
 }
 
+// rule: a network's header rule (bitcoin-sv v1.2.3 src/chainparams.cpp): its pow limit bounds every
+// header's target on every network (CheckProofOfWork); the DAA (pow.cpp GetNextCashWorkRequired) is
+// enforced from daaFrom (0: not enforced). Below daaFrom a header is taken only in a branch heavier
+// than ours from the fork, so the rule of the earlier eras (the 2016-block retarget, the EDA) is not
+// built (plan-chain-headers.md B1).
+type rule struct {
+	powLimit *big.Int
+	daaFrom  uint32
+}
+
+func powLimit(hex string) *big.Int {
+	n, _ := new(big.Int).SetString(hex, 16)
+	return n
+}
+
+var rules = map[Network]rule{
+	// powLimit chainparams.cpp:1047-1048; daaHeight 504031 (:1068): the DAA alone from the next height.
+	Main: {powLimit: powLimit("00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"), daaFrom: 504032},
+	// Not enforced on testnet and regtest (the owner: "for mainnet"). Testnet's 20-minute rule
+	// (pow.cpp:264-271) makes a minimum-difficulty header valid whenever its own time is 20 minutes
+	// past its parent's, and header times are not checked here, so enforcing would not stop an easy
+	// header on our tip. Regtest does not retarget (fPowNoRetargeting).
+	// powLimit chainparams.cpp:1343-1344 (daaHeight 1188697, :1364, unused).
+	Test: {powLimit: powLimit("00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff")},
+	// powLimit chainparams.cpp:1471-1472.
+	Regtest: {powLimit: powLimit("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")},
+}
+
+// checkTargets: every header of a run taken at height start on, from the rule's daaFrom, carries the
+// bits the DAA asks of it, judged on its own ancestry: the run below it, then our best chain below
+// start (memory: the run attaches there). → the index in the run of the first that does not, and the
+// bits asked of it.
+func (r rule) checkTargets(m *memory, start uint32, run []*block.Header) (int, uint32, bool) {
+	end := start + uint32(len(run)) - 1
+	if r.daaFrom == 0 || end < r.daaFrom {
+		return 0, 0, true
+	}
+	first := max(start, r.daaFrom)
+	w := newWindow(first-daaWindow-3, int(end-first)+daaWindow+3)
+	for h := w.lo; h < start; h++ {
+		e, _, _ := m.at(h)
+		w.add(e.time, e.bits)
+	}
+	for j, hd := range run {
+		if h := start + uint32(j); h >= first {
+			if want := w.required(h, r.powLimit); hd.Bits != want {
+				return j, want, false
+			}
+		}
+		w.add(hd.Timestamp, hd.Bits)
+	}
+	return 0, 0, true
+}
+
 // networkOf: the network whose genesis header hash is; ok false: none of the three.
 func networkOf(hash chainhash.Hash) (Network, bool) {
 	for n := range genesisHex {
@@ -64,8 +118,9 @@ func (n Network) heights() scriptflag.ActivationHeights {
 var (
 	// ErrUnconnected: the run does not attach to our best chain where it says (the follower steps back).
 	ErrUnconnected = errors.New("chain: the run does not connect to our best chain")
-	// ErrHeader: a header that is malformed, has no usable target, fails its proof of work, or does
-	// not link to the one before it in the run.
+	// ErrHeader: a header that is malformed, has no usable target (above the network's pow limit),
+	// fails its proof of work, does not link to the one before it in the run, or does not carry the
+	// target the difficulty rule asks of it.
 	ErrHeader = errors.New("chain: a bad header")
 	// ErrNoChain: the store holds header facts and no tip, or a header write found memory and the
 	// store apart and the store holds no chain on reloading (a defect).
@@ -152,7 +207,7 @@ func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult,
 		if err != nil || len(r) != 80 {
 			return res, fo, w, fmt.Errorf("%w: %d: malformed", ErrHeader, i)
 		}
-		if !powOK(h.Hash(), h.Bits) {
+		if !powOK(h.Hash(), h.Bits, s.rule.powLimit) {
 			return res, fo, w, fmt.Errorf("%w: %d: its target or proof of work", ErrHeader, i)
 		}
 		if i > 0 && !h.PrevHash.IsEqual(ptr(hs[i-1].Hash())) {
@@ -194,6 +249,11 @@ func (s *Service) addHeaders(t *txn, from uint32, raws [][]byte) (HeadersResult,
 		return res, fo, w, nil
 	}
 	start := at0 + uint32(i)
+	if j, want, ok := s.rule.checkTargets(m, start, run[i:]); !ok {
+		k := len(hs) - len(run) + i + j
+		return res, fo, w, fmt.Errorf("%w: %d: its target %08x is not the one the chain requires at height %d (%08x)",
+			ErrHeader, k, hs[k].Bits, start+uint32(j), want)
+	}
 	newWork := new(big.Int)
 	for _, h := range run[i:] {
 		newWork = addWork(newWork, h.Bits)
