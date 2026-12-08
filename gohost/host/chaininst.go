@@ -11,7 +11,7 @@ package host
 // claims it is root — the host instance's root and claim exactly. The one difference: the make grants
 // feedback.status to the broadcaster's own service key (keys.Keys.ServiceWallet(BroadcastKeyID): the
 // provider derivation, key ID `broadcast`). Root grants the role to other keys with /kernel/grant. A
-// later start runs it (its Recover). Made by hand from the same image (skein create), it is the same
+// later start runs it (its Recover). Made by hand from the same image, it is the same
 // instance; the role is then root's to grant.
 
 import (
