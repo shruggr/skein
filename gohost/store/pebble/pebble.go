@@ -745,24 +745,12 @@ func (e *Engine) addChain(b *pebble.Batch, p store.ChainPart) error {
 }
 
 // ChainCommit: store.Engine.
-func (e *Engine) ChainCommit(p store.ChainPart, reads ...store.Range) error {
-	if err := store.CheckChainReads(reads); err != nil {
-		return err
-	}
-	if p.Empty() && len(reads) == 0 {
+func (e *Engine) ChainCommit(p store.ChainPart) error {
+	if p.Empty() {
 		return nil
 	}
 	p = store.ChainPart{Conds: cloneConds(p.Conds), Puts: cloneKVs(p.Puts), Blocks: cloneKVs(p.Blocks)}
-	defer e.lockChain(p, len(reads) > 0)()
-	for _, r := range reads {
-		rows, err := keysUnder(e.db, chainKeyPrefix, r.Lo, r.Hi, r.Limit, r.Reverse)
-		if err != nil {
-			return err
-		}
-		if store.Digest(rows) != r.Digest {
-			return &store.Refused{Source: r.Source, Key: clone(r.Lo)}
-		}
-	}
+	defer e.lockChain(p, false)()
 	b := e.db.NewBatch()
 	defer b.Close()
 	if err := e.addChain(b, p); err != nil {

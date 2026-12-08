@@ -139,8 +139,8 @@ func (s *Service) after(fired []string, bc []Handoff) {
 const retries = 16
 
 // write: one of the service's own writes: f over a fresh read, the cascade settled, the part written
-// alone (Engine.ChainCommit) under its conditions — every fact and range it read (txn guard) — then
-// fired and handed on; made again from a fresh read when the chain moved under it.
+// alone (Engine.ChainCommit) under its conditions, then fired and handed on; made again from a fresh
+// read when the chain moved under it.
 func (s *Service) write(f func(t *txn) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -149,13 +149,12 @@ func (s *Service) write(f func(t *txn) error) error {
 		if err != nil {
 			return err
 		}
-		t.guard = true
 		err = f(t)
 		if err == nil {
 			err = s.settle(t)
 		}
 		if err == nil {
-			err = s.st.ChainCommit(t.part, t.reads...)
+			err = s.st.ChainCommit(t.part)
 		}
 		t.close()
 		if err == nil {

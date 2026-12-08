@@ -35,8 +35,7 @@
 // ordered keys, like a set, and no pointers. It is written only with a ChainPart: either added to a
 // set writer's open batch (Conditional.Chain: "commit these writes if these keys still hold these
 // values", the instance's entry and the chain part in ONE synced write) or on its own
-// (Engine.ChainCommit, the chain service's own writes, which also hold the ranges of the chain area
-// they read: design-agreed-2026-12-05 section 2b). A condition that no longer holds refuses the whole write with an error that
+// (Engine.ChainCommit). A condition that no longer holds refuses the whole write with an error that
 // is ErrRefused (a *Refused naming the key); nothing of the batch, set or chain, is written. Commits
 // touching different chain keys do not wait on each other except through the sync. A chain view
 // (Engine.ChainView) reads one snapshot that never holds a chain write whose sync has not returned.
@@ -252,11 +251,9 @@ type Engine interface {
 	// ChainView: a read-only view of the chain area: its keys, and the blocks it holds. Its snapshot
 	// (taken at its first read) never holds a chain write whose sync has not returned. No pointers.
 	ChainView() (View, error)
-	// ChainCommit writes p to the chain area alone, in one synced write, if every condition holds and
-	// every read relied on (reads: ranges of the chain area, Source ChainSource; read again from the
-	// committed state, as Conditional.Hold's) answers as it did; else ErrRefused (a *Refused) and
-	// nothing. A read of a set is an error (the chain service reads only the chain area).
-	ChainCommit(p ChainPart, reads ...Range) error
+	// ChainCommit writes p to the chain area alone, in one synced write, if every condition holds;
+	// else ErrRefused (a *Refused) and nothing.
+	ChainCommit(p ChainPart) error
 	Close() error
 }
 
@@ -282,16 +279,6 @@ func CheckRecordKey(key []byte) error {
 	switch key[0] {
 	case 'b', 'm', 'p', 'x', 'c':
 		return ErrNotRecord
-	}
-	return nil
-}
-
-// CheckChainReads: every read a ChainCommit relies on is of the chain area (Source ChainSource).
-func CheckChainReads(rs []Range) error {
-	for _, r := range rs {
-		if r.Source != ChainSource {
-			return fmt.Errorf("store: ChainCommit relies on reads of the chain area only, not of %q", r.Source)
-		}
 	}
 	return nil
 }

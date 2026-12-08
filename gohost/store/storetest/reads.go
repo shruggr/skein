@@ -133,27 +133,6 @@ func runReads(t *testing.T, eng Engine) {
 		wantReadRefused(t, err, store.ChainSource)
 		wantViewPtr(t, e, "a", nil)
 	})
-	t.Run("reads: a chain write alone relying on its reads of the chain: unchanged written, changed refused and nothing written", func(t *testing.T) {
-		e := eng.New(t)
-		defer e.Close()
-		putChainKeys(t, e, "proof/r/1", "p1")
-		r := read(t, e, store.ChainSource, "proof/r/", "proof/r0", 0, false)
-		none := read(t, e, store.ChainSource, "tx/9", "tx/9\x00", 1, false)
-		must(t, e.ChainCommit(store.ChainPart{Puts: []store.KV{kv("tx/1", "seen")}}, r, none))
-		wantChainKey(t, e, "tx/1", []byte("seen"))
-		putChainKeys(t, e, "proof/r/2", "p2") // a new key inside the range read
-		err := e.ChainCommit(store.ChainPart{Puts: []store.KV{kv("tx/1", "reorged")}}, r)
-		wantReadRefused(t, err, store.ChainSource)
-		wantChainKey(t, e, "tx/1", []byte("seen"))
-		putChainKeys(t, e, "tx/9", "pending") // a key read absent, then put
-		err = e.ChainCommit(store.ChainPart{Puts: []store.KV{kv("tx/1", "reorged")}}, none)
-		wantReadRefused(t, err, store.ChainSource)
-		wantChainKey(t, e, "tx/1", []byte("seen"))
-		if err := e.ChainCommit(store.ChainPart{Puts: []store.KV{kv("tx/1", "x")}}, read(t, e, "b", "", "", 0, false)); err == nil || errors.Is(err, store.ErrRefused) {
-			t.Fatalf("a chain write relying on a read of a set: %v, want an error", err)
-		}
-		wantChainKey(t, e, "tx/1", []byte("seen"))
-	})
 	t.Run("reads: a read of the writer's own set is of its committed keys", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()

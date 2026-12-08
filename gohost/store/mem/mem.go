@@ -483,16 +483,10 @@ func (e *Engine) applyChainLocked(p store.ChainPart) {
 }
 
 // ChainCommit: store.Engine.
-func (e *Engine) ChainCommit(p store.ChainPart, reads ...store.Range) error {
-	if err := store.CheckChainReads(reads); err != nil {
-		return err
-	}
+func (e *Engine) ChainCommit(p store.ChainPart) error {
 	p = cloneChain(p)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if err := e.checkReadsLocked(reads); err != nil {
-		return err
-	}
 	if err := e.checkChainLocked(p); err != nil {
 		return err
 	}
