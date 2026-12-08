@@ -288,7 +288,11 @@ func (n *noted) rangeOf(r store.Range) store.Range {
 func (n *noted) Key(key []byte) ([]byte, bool, error) {
 	v, ok, err := n.Store.Key(key)
 	if err == nil {
-		n.k.note(n.rangeOf(store.KeyRange("", key, v, ok)))
+		// The same rule as Keys: of another source only a fact's key is held.
+		r := n.rangeOf(store.KeyRange("", key, v, ok))
+		if _, one := store.FactOf(r); r.Own || one {
+			n.k.note(r)
+		}
 	}
 	return v, ok, err
 }

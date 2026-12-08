@@ -84,6 +84,23 @@ func TestPrefixReadOfAnotherSourceIsNotNoted(t *testing.T) {
 		t.Fatalf("a check that read only prefixes of other sources: %v", err)
 	}
 
+	// A Key read of another source that is no fact's key: not noted either (the same rule), so its
+	// commit is not turned away as a read the store cannot hold.
+	stray := check(func(b, ch, _ store.Store) {
+		if _, _, err := b.Key([]byte("l")); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ch.Key([]byte("o\x00note")); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if len(stray) != 0 {
+		t.Fatalf("a Key read of no fact, of another source, noted: %+v", stray)
+	}
+	if err := commit(stray); err != nil {
+		t.Fatalf("a check that read no fact's key of another source: %v", err)
+	}
+
 	// A by-name read (every version of one fact; the latest by Key): noted, and refused when the fact
 	// moves.
 	byName := check(func(b, ch, _ store.Store) {
