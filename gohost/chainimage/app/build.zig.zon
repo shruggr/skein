@@ -6,7 +6,7 @@
     .dependencies = .{
         // skein next: the local skein-sdk worktree (branch `next`), a path dependency as the
         // kernel's (kernel-zig/build.zig.zon); a URL+hash pin when it is released.
-        .skein_sdk = .{ .path = "../../../../wt-skein-sdk-chainmod" },
+        .skein_sdk = .{ .path = "../../../../wt-skein-sdk-next" },
     },
     .paths = .{
         "build.zig",
