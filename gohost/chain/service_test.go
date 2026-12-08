@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
@@ -706,6 +707,45 @@ func TestReorg(t *testing.T) {
 		w.(store.Conditional).Chain(pg.Part)
 		if err := w.Commit(); !errors.Is(err, store.ErrRefused) {
 			t.Fatalf("a save relying on a replaced header: %v", err)
+		}
+	})
+}
+
+// A save that marks a transaction mined relies on its header still being on our best chain even when
+// the chain held its proof already (another transaction's path named it): a part made before that header
+// is replaced is refused.
+func TestCommitMinedOnHeldProofReliesOnItsHeader(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *env) {
+		f := e.funded(2)
+		base := e.c.Height()
+		s, g := e.c.Spend(f, 0, 900, nil), e.c.Spend(f, 1, 900, nil)
+		e.headers(base+1, e.c.MineTogether(s, g))
+		e.mustCommit("a", beefOf(t, s)) // s's path names g too: g's proof is held, g is not
+		if err := e.s.read(func(tx *txn) error {
+			p, err := e.s.provenAt(tx, *g.TxID())
+			if err == nil && p == nil {
+				err = errors.New("g's proof is not held")
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pg, r, err := e.s.Part(e.ctx, beefOf(t, g))
+		if r != nil || err != nil {
+			t.Fatal(r, err)
+		}
+		if !slices.Contains(pg.Fired, TxName(*g.TxID())) {
+			t.Fatalf("g's part names %v", pg.Fired)
+		}
+		e.c.Fork(base)
+		e.headers(base+1, e.c.Empty(), e.c.Empty())
+		w := e.entry("b")
+		w.(store.Conditional).Chain(pg.Part)
+		if err := w.Commit(); !errors.Is(err, store.ErrRefused) {
+			t.Fatalf("a save marking g mined under a replaced header: %v", err)
+		}
+		if st := e.status(g); st != "" {
+			t.Fatalf("g: %q", st)
 		}
 	})
 }

@@ -72,6 +72,30 @@ func (c *Chain) Mine(tx *transaction.Transaction) []byte {
 	return c.header(*root)
 }
 
+// MineTogether: the next header, over a block holding two transactions at offsets 0 and 1 (one
+// level-0 path names both leaves); each one's merkle path is set to that path.
+func (c *Chain) MineTogether(txs ...*transaction.Transaction) []byte {
+	c.t.Helper()
+	if len(txs) != 2 {
+		c.t.Fatal("chaintest: MineTogether makes a block of two transactions")
+	}
+	c.height++
+	yes := true
+	var level []*transaction.PathElement
+	for i, tx := range txs {
+		level = append(level, &transaction.PathElement{Offset: uint64(i), Hash: tx.TxID(), Txid: &yes})
+	}
+	mp := transaction.NewMerklePath(c.height, [][]*transaction.PathElement{level})
+	root, err := mp.ComputeRoot(txs[0].TxID())
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	for _, tx := range txs {
+		tx.MerklePath = mp
+	}
+	return c.header(*root)
+}
+
 // Empty: the next header, over a block with no transaction of ours.
 func (c *Chain) Empty() []byte {
 	c.height++

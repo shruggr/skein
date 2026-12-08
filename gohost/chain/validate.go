@@ -388,6 +388,11 @@ func (s *Service) Part(ctx context.Context, beef []byte) (*Prepared, *Refusal, e
 			return nil, nil, err
 		}
 		if p != nil {
+			// Mined under our header at its height: the save relies on that header still being on our
+			// best chain, whether this part wrote the proof or the chain held it already.
+			if _, err := t.rely(HeaderName(p.height)); err != nil {
+				return nil, nil, err
+			}
 			err = s.mine(t, id, p.height)
 		} else {
 			err = s.say(t, id, map[string]any{"status": "pending"})
