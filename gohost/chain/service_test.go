@@ -750,6 +750,54 @@ func TestCommitMinedOnHeldProofReliesOnItsHeader(t *testing.T) {
 	})
 }
 
+// A part made while a transaction's held proof is under a root that is not ours yet says pending, and
+// relies on the header at that height being still absent: whichever lands first, the transaction ends
+// mined once that header is ours — the part first: the header's follow-on mines it; the header first:
+// the part is refused, and made again it says mined.
+func TestPartBeforeHeaderNeverLeavesProvenPending(t *testing.T) {
+	for _, partFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("part first %v", partFirst), func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, e *env) {
+				f := e.funded(2)
+				e.mustCommit("a", beefOf(t, f))
+				base := e.c.Height()
+				s, g := e.c.Spend(f, 0, 900, nil), e.c.Spend(f, 1, 900, nil)
+				beefS, beefG := txidOnly(t, s, f), txidOnly(t, g, f) // no proofs in them
+				raw := e.c.MineTogether(s, g)                       // not taken yet
+				e.mustCommit("a", beefS)
+				if err := e.s.OfferProof(e.ctx, *s.TxID(), s.MerklePath.Bytes()); err != nil {
+					t.Fatal(err) // s's path names g: g's proof is held under a root not ours yet
+				}
+				pg, r, err := e.s.Part(e.ctx, beefG)
+				if r != nil || err != nil {
+					t.Fatal(r, err)
+				}
+				save := func() error {
+					w := e.entry("b")
+					w.(store.Conditional).Chain(pg.Part)
+					return w.Commit()
+				}
+				if partFirst {
+					if err := save(); err != nil {
+						t.Fatal(err)
+					}
+					e.wantStatus(g, "pending")
+					e.headers(base+1, raw)
+				} else {
+					e.headers(base+1, raw)
+					if err := save(); !errors.Is(err, store.ErrRefused) {
+						t.Fatalf("a part relying on an absent header, saved after it was taken: %v", err)
+					}
+					e.wantStatus(g, "")
+					e.mustCommit("b", beefG)
+				}
+				e.wantStatus(g, "mined")
+				e.wantStatus(s, "mined")
+			})
+		})
+	}
+}
+
 // Only a successful save is fired and broadcast; on start the pending and seen are handed over again.
 func TestBroadcastAfterSaveAndRefill(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *env) {

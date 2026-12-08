@@ -22,6 +22,9 @@ type txn struct {
 	v    store.View
 	part store.ChainPart
 
+	// relyHeaders: an instance's part: every header it compares a root with is relied on (rootAt).
+	relyHeaders bool
+
 	facts   map[string]*factState // the facts read or written, by name
 	blocks  map[string][]byte     // blocks put (by CID bytes)
 	spends  map[string]struct{}   // spends index keys put

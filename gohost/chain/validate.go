@@ -335,8 +335,10 @@ type Prepared struct {
 // as it stands now (plan-chain-slice-answers.md I2): every transaction it carries that is not held
 // yet, parents first: its bytes; for each input, the output spent by it (unclaimed, or already
 // claimed by this same transaction) and the parent relied on (still held and not rejected); its
-// proof, and the header that proof relies on; its status (mined when its proof is our chain's, else
-// pending). The chain's STATE only: no script or proof work is done again (the BEEF was validated by
+// proof; its status (mined when its proof is our chain's, else pending). Every header it compared a
+// root with — a proof found ours or not ours — is relied on (rootAt): the save lands only while each is
+// still the one read, so no save marks a transaction from a header the chain has since replaced or
+// taken. The chain's STATE only: no script or proof work is done again (the BEEF was validated by
 // the CHECK whose pass the instance's READY carries; plan-chain-slice-answers.md, the owner
 // 2026-12-06). Nothing is written: the caller adds Part to the batch, commits, and calls Saved.
 func (s *Service) Part(ctx context.Context, beef []byte) (*Prepared, *Refusal, error) {
@@ -345,6 +347,7 @@ func (s *Service) Part(ctx context.Context, beef []byte) (*Prepared, *Refusal, e
 		return nil, nil, err
 	}
 	defer t.close()
+	t.relyHeaders = true // every decision made from a header relies on it (proven and not proven)
 	c, r, err := s.check(ctx, t, beef, false)
 	if r != nil || err != nil {
 		return nil, r, err
@@ -366,7 +369,7 @@ func (s *Service) Part(ctx context.Context, beef []byte) (*Prepared, *Refusal, e
 		}
 	}
 	// Each proof it carries of a transaction we hold no proof of yet (a fresh one, or a held one: a
-	// proof overrides a rejection), and the header it relies on.
+	// proof overrides a rejection).
 	for _, id := range sortedIDs(c.proven) {
 		if p, err := s.provenAt(t, id); err != nil {
 			return nil, nil, err
@@ -374,9 +377,6 @@ func (s *Service) Part(ctx context.Context, beef []byte) (*Prepared, *Refusal, e
 			continue
 		}
 		mp := c.beef.FindBumpByHash(&id)
-		if _, err := t.rely(HeaderName(mp.BlockHeight)); err != nil {
-			return nil, nil, err
-		}
 		if err := s.putProof(t, id, mp); err != nil {
 			return nil, refuse(400, "ERR_BEEF", "the path of %s: %v", id, err), nil
 		}
@@ -388,11 +388,6 @@ func (s *Service) Part(ctx context.Context, beef []byte) (*Prepared, *Refusal, e
 			return nil, nil, err
 		}
 		if p != nil {
-			// Mined under our header at its height: the save relies on that header still being on our
-			// best chain, whether this part wrote the proof or the chain held it already.
-			if _, err := t.rely(HeaderName(p.height)); err != nil {
-				return nil, nil, err
-			}
 			err = s.mine(t, id, p.height)
 		} else {
 			err = s.say(t, id, map[string]any{"status": "pending"})

@@ -134,8 +134,14 @@ func (t *txn) hashAt(height uint32) (chainhash.Hash, bool, error) {
 	return f.Hash, true, nil
 }
 
-// rootAt: our best chain's merkle root at a height.
+// rootAt: our best chain's merkle root at a height. In a part (relyHeaders) the decision made from it —
+// proven or not proven there — relies on that height's header fact still being the one read.
 func (t *txn) rootAt(height uint32) (chainhash.Hash, bool, error) {
+	if t.relyHeaders {
+		if _, err := t.rely(HeaderName(height)); err != nil {
+			return chainhash.Hash{}, false, err
+		}
+	}
 	f, err := t.header(height)
 	if err != nil || f == nil {
 		return chainhash.Hash{}, false, err
