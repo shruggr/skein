@@ -12,6 +12,7 @@ import (
 	"time"
 
 	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/shruggr/skein/gohost/boot"
@@ -477,4 +478,57 @@ func TestProductInstances(t *testing.T) {
 			t.Fatalf("no instance: %v", err)
 		}
 	}
+}
+
+// THE CHAIN INSTANCE (plan-chain-module 5.4, Q-I): a fresh home's start makes it as it makes the host
+// instance — from its embedded image (gohost/chainimage), under the handle ChainInstance (never the
+// chain area's source name), running, its app `feedback` — born UNCLAIMED (the image's claim row: the
+// first claimant is root, a second claim refused), with feedback.status granted to the broadcaster's
+// own service key: the host's Reject (signed with that key) reaches the chain's check (404
+// ERR_UNKNOWN for a transaction it does not hold); the same request signed by a key without the role is
+// refused before it. A second start makes nothing again (its log as it was) and runs it.
+func TestChainInstanceGenesis(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := hostingEnv(t, b, opt{})
+		if ChainInstance == store.ChainSource {
+			t.Fatal("the chain instance's handle is the chain area's source name")
+		}
+		if !v.made(ChainInstance) || v.h.Stopped(ChainInstance) {
+			t.Fatal("no chain instance")
+		}
+		var apps []string
+		for _, in := range v.h.Instances() {
+			if in.Handle == ChainInstance {
+				apps = in.Apps
+			}
+		}
+		if strings.Join(apps, ",") != "feedback" {
+			t.Fatalf("the chain instance's apps: %v", apps)
+		}
+		st, body, err := v.h.Reject(context.Background(), chainhash.Hash{1}, "REJECTED")
+		if err != nil || st != 404 || !has(body, "ERR_UNKNOWN") {
+			t.Fatalf("the broadcaster's rejection of a transaction not held: %d %s %v", st, body, err)
+		}
+		other := v.client()
+		r := other.fetch(t, "POST", v.at(ChainInstance, RejectPath), "application/json", []byte(`{"txid":"`+chainhash.Hash{1}.String()+`","reason":"REJECTED"}`))
+		if r.status != 403 {
+			t.Fatalf("a rejection by a key without the role: %s", r)
+		}
+		first, second := v.client(), v.client()
+		if r := v.claimAt(first, ChainInstance); r.status != 200 {
+			t.Fatalf("the first claim: %s", r)
+		}
+		if r := v.claimAt(second, ChainInstance); r.status == 200 {
+			t.Fatalf("a second claim was taken: %s", r)
+		}
+		before := v.logOf(ChainInstance)
+		v.stop()
+		v.start()
+		if v.logOf(ChainInstance) != before || v.h.Stopped(ChainInstance) {
+			t.Fatal("the chain instance was made again, or does not run")
+		}
+		if st, body, err := v.h.Reject(context.Background(), chainhash.Hash{1}, "REJECTED"); err != nil || st != 404 {
+			t.Fatalf("after the restart: %d %s %v", st, body, err)
+		}
+	})
 }
