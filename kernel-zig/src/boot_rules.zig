@@ -10,7 +10,6 @@
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
-const secp = @import("secp");
 const tree = @import("tree.zig");
 const dispatch = @import("dispatch.zig");
 const grants = @import("grants.zig");
@@ -318,7 +317,7 @@ pub fn plan(a: Allocator, in: Input, src: Source) !Outcome {
 fn run(c: *Ctx, in: Input) Err!Plan {
     const a = c.a;
     // The instance's facts (R77-R79; rulings Q3, Q7).
-    if (!secp.isKey(in.identity)) return c.no("identity: not a public key (33 bytes, 02 or 03 first)", .{});
+    if (!logm.isKey(in.identity)) return c.no("identity: not a public key (33 bytes, 02 or 03 first)", .{});
     // WP-K11 (David, 2026-12-01): the handle rule (isHandle). It applies where an instance is made
     // (here, skein_boot); a genesis already written is not checked again, so an instance that exists
     // still opens and replays (log.isGenesis asks only that its handle be text).

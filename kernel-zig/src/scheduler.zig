@@ -57,8 +57,8 @@ const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
 const json = @import("json.zig");
-const secp = @import("secp");
 const logm = @import("log.zig");
+const bsvz = @import("bsvz");
 const heads = @import("heads.zig");
 const dispatch = @import("dispatch.zig");
 const programs = @import("programs.zig");
@@ -112,7 +112,8 @@ const CALL_OUTPUT_LIMIT = 64 << 20;
 
 /// Design 6: the key operations a signing thread does (BRC-100 call codes): getPublicKey (a
 /// derived key), encrypt, decrypt, createHmac, createSignature. verifyHmac (14) and verifySignature
-/// (16) ask the host for a verdict: not served (a program compares an HMAC, or verifies with secp).
+/// (16) ask the host for a verdict: not served (a program's verdicts are its own: bsvz's
+/// ProtoWallet verifies, through the SDK's signer).
 const sign_calls = [_]brc100.Op{ .get_public_key, .encrypt, .decrypt, .create_hmac, .create_signature };
 
 /// The verdicts a `/kernel/sign` entry's door records (signCheck): `verified` — the kernel checked
@@ -753,7 +754,7 @@ pub const Runtime = struct {
         if (pass != .map) return null;
         if (pass.get("principal")) |p| if (p != .null) {
             const k = Value.bytesOf(p) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: a principal is a key (33 bytes)", .{name}));
-            if (!secp.isKey(k)) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: a principal is a key (33 bytes)", .{name}));
+            if (!logm.isKey(k)) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: a principal is a key (33 bytes)", .{name}));
             pkg.principal = k;
         };
         if (pass.get("request")) |q| if (q != .null) {
@@ -1565,7 +1566,7 @@ pub const Runtime = struct {
         if (std.mem.eql(u8, op, "claim")) {
             const sender = principal orelse return "no proven sender";
             if (body != .map) return "the body is not a map";
-            if (!secp.isKey(sender)) return "the sender is not an identity key: the claimant is the claim's sender";
+            if (!logm.isKey(sender)) return "the sender is not an identity key: the claimant is the claim's sender";
             if (grants.hasRoot(try grants.load(a, store))) return "root is held already: this instance is claimed";
             return null;
         }
@@ -1758,14 +1759,15 @@ pub const Runtime = struct {
         if (q.op != .create_signature and q.op != .get_public_key) return .{ .verdict = "host" };
         if (key.len != 33) return .{ .verdict = "host" };
         if (brc100.party(q.op, q.counterparty, key[0..33].*) != .anyone) return .{ .verdict = "host" };
-        const inv = try brc100.invoice(a, q);
+        const anyone = bsvz.wallet.proto_wallet.ProtoWallet.anyone();
+        const instance: bsvz.primitives.key_deriver.Counterparty = .{ .type_ = .other, .public_key = bsvz.primitives.ec.PublicKey.fromSec1(key) catch return .{ .verdict = "failed" } };
+        const protocol: bsvz.primitives.key_deriver.Protocol = .{ .security_level = q.level, .name = q.protocol };
         if (q.op == .get_public_key) {
-            const want = if (q.for_self orelse false) secp.anyoneKey(key, inv) catch return .{ .verdict = "failed" } else secp.anyoneOtherKey(key, inv) catch return .{ .verdict = "failed" };
+            const want = anyone.getPublicKey(a, .{ .protocol = protocol, .key_id = q.key_id, .counterparty = instance, .for_self = !(q.for_self orelse false) }) catch |e| return if (e == error.OutOfMemory) e else .{ .verdict = "failed" };
             return .{ .verdict = if (std.mem.eql(u8, &want.toCompressedSec1(), got)) "verified" else "failed" };
         }
-        const child = secp.anyoneKey(key, inv) catch return .{ .verdict = "failed" };
-        const ok = if (q.hash) |h| secp.verifyDigest(child, h, got) else secp.verify(child, q.data orelse "", got);
-        return .{ .verdict = if (ok) "verified" else "failed" };
+        anyone.verifySignature(a, .{ .protocol = protocol, .key_id = q.key_id, .counterparty = instance, .data = if (q.hash == null) (q.data orelse "") else null, .hash_to_directly_verify = q.hash, .signature = got }) catch |e| return if (e == error.OutOfMemory) e else .{ .verdict = "failed" };
+        return .{ .verdict = "verified" };
     }
 
     /// Design 6: the host's answer, admitted (signCheck at CHECK, over this state), ends the signing
@@ -2558,7 +2560,7 @@ pub const Runtime = struct {
         };
         for (sign_calls) |op| {
             if (op == q.op) break;
-        } else return try std.fmt.allocPrint(a, "sign: call {d} is not served (a verdict is the program's own: compare the HMAC, verify with secp)", .{@intFromEnum(q.op)});
+        } else return try std.fmt.allocPrint(a, "sign: call {d} is not served (a verdict is the program's own: verifyHmac, verifySignature)", .{@intFromEnum(q.op)});
         if (q.op == .get_public_key and q.identity) return "sign: the identity key is the input's self.identity (no key work)";
         return null;
     }
@@ -3031,7 +3033,7 @@ pub const Runtime = struct {
         return heads.headTree(cs.a, cs.store, name) catch imp.failWith("store error");
     }
     /// Design 6: a kernel call (a check, a read) does no key work — a signing thread is launched by
-    /// a step, and a call launches nothing. A check verifies with the SDK's secp code in its app.
+    /// a step, and a call launches nothing. A check verifies with bsvz's ProtoWallet in its app.
     fn cSign(imp: *program.Imports, _: []const u8) program.Err![]const u8 {
         return imp.failWith("sign: not in a check or a read (key work is a signing thread, launched by a step)");
     }

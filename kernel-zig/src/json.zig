@@ -6,26 +6,14 @@ const cbor = @import("cbor");
 
 const Out = std.array_list.Managed(u8);
 
-/// JSON.stringify(s) for a well-formed string.
+/// JSON.stringify(s): Zig std's JSON string encoder (byte for byte JavaScript's for every string,
+/// UTF-8 or not: control characters as \b \f \n \r \t or \u00xx, `"` and `\` escaped, every other
+/// byte as it is). Not `std.json.Stringify.valueAlloc`: it writes invalid UTF-8 as a number array.
 pub fn quote(out: *Out, s: []const u8) !void {
-    try out.append('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try out.appendSlice("\\\""),
-            '\\' => try out.appendSlice("\\\\"),
-            0x08 => try out.appendSlice("\\b"),
-            0x0c => try out.appendSlice("\\f"),
-            '\n' => try out.appendSlice("\\n"),
-            '\r' => try out.appendSlice("\\r"),
-            '\t' => try out.appendSlice("\\t"),
-            0...0x07, 0x0b, 0x0e...0x1f => {
-                const hex = "0123456789abcdef";
-                try out.appendSlice(&.{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 15] });
-            },
-            else => try out.append(c),
-        }
-    }
-    try out.append('"');
+    var w: std.Io.Writer.Allocating = .init(out.allocator);
+    defer w.deinit();
+    std.json.Stringify.encodeJsonString(s, .{}, &w.writer) catch return error.OutOfMemory;
+    try out.appendSlice(w.written());
 }
 
 pub fn quoted(alloc: std.mem.Allocator, s: []const u8) ![]u8 {

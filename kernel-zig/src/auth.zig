@@ -33,6 +33,7 @@ const cbor = @import("cbor");
 const authfetch = @import("authfetch.zig");
 const signer = @import("signer.zig");
 const door = @import("door.zig");
+const bsvz = @import("bsvz");
 const json = @import("json.zig");
 const Value = cbor.Value;
 
@@ -78,29 +79,33 @@ pub fn call(a: std.mem.Allocator, w: Wallet, frame: []const u8) !Out {
 
 // ---------------------------------------------------------------- the wallet
 
-const Asked = union(enum) { ok: []const u8, err: []const u8 };
+fn walletOf(a: std.mem.Allocator, w: Wallet, failure: *?[]const u8) signer.Wallet {
+    return .{ .key_ops = .{ .a = a, .signer = w, .failure = failure } };
+}
 
-fn ask(a: std.mem.Allocator, w: Wallet, frame: []const u8) Asked {
-    const ans = w.call(w.ctx, a, frame) catch |e| return .{ .err = @errorName(e) };
-    if (signer.errorOf(ans)) |msg| return .{ .err = msg };
-    return .{ .ok = ans };
+fn failureText(e: anyerror, failure: ?[]const u8) []const u8 {
+    return failure orelse @errorName(e);
 }
 
 /// The instance's identity key (getPublicKey, identityKey true).
 fn identity(a: std.mem.Allocator, w: Wallet, op: []const u8) !union(enum) { ok: []const u8, err: []const u8 } {
-    return switch (ask(a, w, signer.identityKeyFrame())) {
-        .err => |m| .{ .err = try std.fmt.allocPrint(a, "{s}: the wallet's identity key: {s}", .{ op, m }) },
-        .ok => |f| if (signer.publicKeyOf(f)) |k| .{ .ok = k } else .{ .err = try std.fmt.allocPrint(a, "{s}: the wallet's identity key: not a 33-byte key", .{op}) },
+    var failure: ?[]const u8 = null;
+    const k = walletOf(a, w, &failure).getPublicKey(a, .{ .identity_key = true }) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        return .{ .err = try std.fmt.allocPrint(a, "{s}: the wallet's identity key: {s}", .{ op, failureText(e, failure) }) };
     };
+    return .{ .ok = try a.dupe(u8, &k.toCompressedSec1()) };
 }
 
 /// createSignature under [2, "auth message signature"], counterparty the client.
 fn sign(a: std.mem.Allocator, w: Wallet, op: []const u8, key_id: []const u8, client: []const u8, data: []const u8) !union(enum) { ok: []const u8, err: []const u8 } {
-    const fr = try signer.createSignatureFrame(a, authfetch.AUTH_PROTOCOL, key_id, .{ .other = client }, data);
-    return switch (ask(a, w, fr)) {
-        .err => |m| .{ .err = try std.fmt.allocPrint(a, "{s}: the wallet's signature: {s}", .{ op, m }) },
-        .ok => |f| if (signer.signatureOf(f)) |s| .{ .ok = s } else .{ .err = try std.fmt.allocPrint(a, "{s}: the wallet's signature: not a DER signature", .{op}) },
+    var failure: ?[]const u8 = null;
+    const ck = bsvz.primitives.ec.PublicKey.fromSec1(client) catch return .{ .err = try std.fmt.allocPrint(a, "{s}: the client's key is not a key", .{op}) };
+    const s = walletOf(a, w, &failure).createSignature(a, .{ .protocol = .{ .security_level = 2, .name = authfetch.AUTH_PROTOCOL }, .key_id = key_id, .counterparty = .{ .type_ = .other, .public_key = ck }, .data = data }) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        return .{ .err = try std.fmt.allocPrint(a, "{s}: the wallet's signature: {s}", .{ op, failureText(e, failure) }) };
     };
+    return .{ .ok = try a.dupe(u8, s.asSlice()) };
 }
 
 fn b64(a: std.mem.Allocator, bytes: []const u8) ![]u8 {
@@ -273,7 +278,7 @@ const TestWallet = struct {
     frames: std.array_list.Managed([]const u8),
     fail_sig: bool = false,
     derived: ?[33]u8 = null,
-    const KEY = [_]u8{2} ++ [_]u8{0x11} ** 32;
+    const KEY = hexT("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
     const SIG = [_]u8{ 0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02 };
 
     fn wallet(t: *TestWallet) Wallet {
@@ -305,8 +310,22 @@ fn map(a: std.mem.Allocator, kvs: anytype) !Value {
     return m.value();
 }
 
-const CLIENT_HEX = "02" ++ "22" ** 32;
-const CLIENT = [_]u8{2} ++ [_]u8{0x22} ** 32;
+const CLIENT_HEX = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+const CLIENT = hexT(CLIENT_HEX);
+const brc100 = @import("brc100");
+const AUTH: bsvz.primitives.key_deriver.Protocol = .{ .security_level = 2, .name = authfetch.AUTH_PROTOCOL };
+/// The frames the module asks the wallet for, built as the SDK's brc100 builds them.
+fn signFrame(a: std.mem.Allocator, key_id: []const u8, data: []const u8) ![]u8 {
+    return brc100.encode(a, brc100.signDigest(AUTH, key_id, .{ .type_ = .other, .public_key = try bsvz.primitives.ec.PublicKey.fromSec1(&CLIENT) }, bsvz.crypto.hash.sha256(data).bytes));
+}
+fn keyFrame(a: std.mem.Allocator, key_id: []const u8) ![]u8 {
+    return brc100.encode(a, brc100.derivePublicKey(AUTH, key_id, .{ .type_ = .other, .public_key = try bsvz.primitives.ec.PublicKey.fromSec1(&CLIENT) }, false));
+}
+fn hexT(comptime h: []const u8) [h.len / 2]u8 {
+    var o: [h.len / 2]u8 = undefined;
+    _ = std.fmt.hexToBytes(&o, h) catch unreachable;
+    return o;
+}
 const THEIRS = "q83vEjRWeJA="; // 8 bytes: ab cd ef 12 34 56 78 90
 const RANDOM = [_]u8{0x5a} ** 48; // a handshake's
 const RANDOM32 = [_]u8{0x5a} ** 32; // a reply's
@@ -328,12 +347,12 @@ test "auth (WP-Z1): handshake — the initialResponse, signed over theirs ‖ ou
     try testing.expectEqual(@as(usize, 2), tw.frames.items.len);
     try testing.expectEqualSlices(u8, &.{ 8, 0, 1, 0, 0xff, 0 }, tw.frames.items[0]);
     const want_data = [_]u8{ 0xab, 0xcd, 0xef, 0x12, 0x34, 0x56, 0x78, 0x90 } ++ RANDOM;
-    try testing.expectEqualSlices(u8, try signer.createSignatureFrame(a, "auth message signature", THEIRS ++ " " ++ ours, .{ .other = &CLIENT }, &want_data), tw.frames.items[1]);
+    try testing.expectEqualSlices(u8, try signFrame(a, THEIRS ++ " " ++ ours, &want_data), tw.frames.items[1]);
     // The answer.
     const ans = ok.get("answer").?;
     try testing.expectEqual(@as(i128, 200), Value.intOf(ans.get("status")).?);
     try testing.expectEqualStrings("application/json", Value.str(ans.get("type")).?);
-    const want_json = "{\"version\":\"0.1\",\"messageType\":\"initialResponse\",\"identityKey\":\"02" ++ "11" ** 32 ++ "\",\"initialNonce\":\"" ++ ours ++ "\",\"yourNonce\":\"" ++ THEIRS ++ "\",\"requestedCertificates\":{\"certifiers\":[],\"types\":{}},\"signature\":[48,6,2,1,1,2,1,2]}";
+    const want_json = "{\"version\":\"0.1\",\"messageType\":\"initialResponse\",\"identityKey\":\"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" ++ "\",\"initialNonce\":\"" ++ ours ++ "\",\"yourNonce\":\"" ++ THEIRS ++ "\",\"requestedCertificates\":{\"certifiers\":[],\"types\":{}},\"signature\":[48,6,2,1,1,2,1,2]}";
     try testing.expectEqualStrings(want_json, Value.bytesOf(ans.get("body")).?);
     // The session the host keeps.
     const s = ok.get("session").?;
@@ -417,11 +436,13 @@ test "auth (WP-Z1): request — the record's brc104 signature from the headers, 
     var rid: [32]u8 = undefined;
     @memset(&rid, 7);
     const pl = try authfetch.requestPayload(a, &rid, "POST", "/x", "", &.{.{ .name = "content-type", .value = "application/cbor" }}, "b");
-    const E = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256;
-    const kp = try E.KeyPair.fromSecretKey(try E.SecretKey.fromBytes([_]u8{0x33} ** 32));
-    tw.derived = kp.public_key.toCompressedSec1();
-    var der_buf: [E.Signature.der_encoded_length_max]u8 = undefined;
-    const der = (try kp.sign(pl, null)).toDer(&der_buf);
+    // The client: bsvz's ProtoWallet over its key; its child key toward the instance is what the
+    // wallet answers.
+    const client = bsvz.wallet.proto_wallet.ProtoWallet.init(try bsvz.primitives.ec.PrivateKey.fromBytes([_]u8{0x33} ** 32));
+    const to_instance: bsvz.primitives.key_deriver.Counterparty = .{ .type_ = .other, .public_key = try bsvz.primitives.ec.PublicKey.fromSec1(&TestWallet.KEY) };
+    const key_id = "client-nonce " ++ your;
+    tw.derived = (try client.getPublicKey(a, .{ .protocol = AUTH, .key_id = key_id, .counterparty = to_instance, .for_self = true })).toCompressedSec1();
+    const der = (try client.createSignature(a, .{ .protocol = AUTH, .key_id = key_id, .counterparty = to_instance, .data = pl })).asSlice();
     var sm = cbor.MapBuilder.init(a);
     for (sig.map) |e| try sm.put(e.key, if (std.mem.eql(u8, e.key, "signature")) Value{ .bytes = der } else e.value);
     var hm = cbor.MapBuilder.init(a);
@@ -444,13 +465,24 @@ test "auth (WP-Z1): request — the record's brc104 signature from the headers, 
     // The one frame the door sent: getPublicKey for the client's child key, key ID "<nonce>
     // <yourNonce>", forSelf false — no verdict asked.
     try testing.expectEqual(@as(usize, 1), tw.frames.items.len);
-    try testing.expectEqualSlices(u8, try signer.publicKeyFrame(a, "auth message signature", "client-nonce " ++ your, .{ .other = &CLIENT }, false), tw.frames.items[0]);
+    try testing.expectEqualSlices(u8, try keyFrame(a, "client-nonce " ++ your), tw.frames.items[0]);
     // The same record with the signature over other bytes: refused, whatever the wallet answers.
-    const other = (try kp.sign("other bytes", null)).toDer(&der_buf);
+    const other = (try client.createSignature(a, .{ .protocol = AUTH, .key_id = key_id, .counterparty = to_instance, .data = "other bytes" })).asSlice();
     var sm2 = cbor.MapBuilder.init(a);
     for (sig.map) |e| try sm2.put(e.key, if (std.mem.eql(u8, e.key, "signature")) Value{ .bytes = other } else e.value);
     const bad = try map(a, .{ .{ "kind", cbor.string("request") }, .{ "payload", rec.get("payload").? }, .{ "signature", sm2.value() } });
     try testing.expect((try door.verify(a, tw.wallet(), &TestWallet.KEY, bad)) == .refused);
+    // An identityKey of a key's shape that is no curve point (02 11…11): no key derives for it, 401,
+    // and the wallet is not asked.
+    const off: [33]u8 = .{0x02} ++ .{0x11} ** 32;
+    var sm3 = cbor.MapBuilder.init(a);
+    for (sig.map) |e| try sm3.put(e.key, if (std.mem.eql(u8, e.key, "signature")) Value{ .bytes = der } else if (std.mem.eql(u8, e.key, "identityKey")) Value{ .bytes = &off } else e.value);
+    const asked = tw.frames.items.len;
+    switch (try door.verify(a, tw.wallet(), &TestWallet.KEY, try map(a, .{ .{ "kind", cbor.string("request") }, .{ "payload", rec.get("payload").? }, .{ "signature", sm3.value() } }))) {
+        .refused => |r| try testing.expectEqual(@as(i64, 401), r.status),
+        .ok => return error.Admitted,
+    }
+    try testing.expectEqual(asked, tw.frames.items.len);
 }
 
 test "auth (WP-Z1): request refusals — 400 ERR_AUTH_MALFORMED, nothing gathered" {
@@ -502,11 +534,11 @@ test "auth (WP-Z1): reply — signed over the kernel's reply framing, key ID \"<
     @memset(&rid, 7);
     const want_payload = &rid ++ [_]u8{ 200, 2, 7 } ++ "x-bsv-a".* ++ [_]u8{1} ++ "1".* ++ [_]u8{7} ++ "x-bsv-b".* ++ [_]u8{1} ++ "2".* ++ [_]u8{2} ++ "hi".*;
     try testing.expectEqual(@as(usize, 2), tw.frames.items.len);
-    try testing.expectEqualSlices(u8, try signer.createSignatureFrame(a, "auth message signature", nonce ++ " " ++ THEIRS, .{ .other = &CLIENT }, want_payload), tw.frames.items[1]);
+    try testing.expectEqualSlices(u8, try signFrame(a, nonce ++ " " ++ THEIRS, want_payload), tw.frames.items[1]);
     const h = out.ok.get("headers").?;
     try testing.expectEqual(@as(usize, 6), h.map.len);
     try testing.expectEqualStrings("0.1", Value.str(h.get("x-bsv-auth-version")).?);
-    try testing.expectEqualStrings("02" ++ "11" ** 32, Value.str(h.get("x-bsv-auth-identity-key")).?);
+    try testing.expectEqualStrings("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798", Value.str(h.get("x-bsv-auth-identity-key")).?);
     try testing.expectEqualStrings(nonce, Value.str(h.get("x-bsv-auth-nonce")).?);
     try testing.expectEqualStrings(THEIRS, Value.str(h.get("x-bsv-auth-your-nonce")).?);
     try testing.expectEqualStrings(rid_text, Value.str(h.get("x-bsv-auth-request-id")).?);

@@ -161,7 +161,7 @@ pub fn factOf(a: Allocator, ask: Ask, state: []const u8, rec: ?Value, signer: []
     try m.put("state", cbor.string(state));
     if (ask.image.len > 0) {
         try m.put("image", cbor.string(ask.image));
-        try m.put("root", cbor.string(try sk.hex(a, signer)));
+        try m.put("root", cbor.string(try std.fmt.allocPrint(a, "{x}", .{signer})));
     } else {
         const r = rec.?;
         try m.put("image", r.get("image") orelse Value.null);

@@ -20,7 +20,7 @@
 // principal} on a root row.
 const std = @import("std");
 const cbor = @import("cbor");
-const secp = @import("secp");
+const logm = @import("log.zig");
 const heads = @import("heads.zig");
 const Store = @import("store.zig").Store;
 const Value = cbor.Value;
@@ -305,12 +305,12 @@ pub fn gate(rec: ?Value, role: []const u8, principal: ?[]const u8) Verdict {
 /// A key given as bytes or hex (a JSON-era client's), if it is an identity key.
 pub fn keyOf(a: std.mem.Allocator, v: ?Value) ?[]const u8 {
     const x = v orelse return null;
-    if (Value.bytesOf(x)) |b| return if (secp.isKey(b)) b else null;
+    if (Value.bytesOf(x)) |b| return if (logm.isKey(b)) b else null;
     const s = Value.str(x) orelse return null;
     if (s.len != 66) return null;
     const out = a.alloc(u8, 33) catch return null;
     _ = std.fmt.hexToBytes(out, s) catch return null;
-    return if (secp.isKey(out)) out else null;
+    return if (logm.isKey(out)) out else null;
 }
 
 test "grants: add and remove keep keys in order and drop an emptied role" {

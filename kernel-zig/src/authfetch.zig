@@ -2,6 +2,7 @@
 // which the brc104 scheme checks (door.zig). The name is historical (the in-step authfetch is gone).
 const std = @import("std");
 const cbor = @import("cbor");
+const bsvz = @import("bsvz");
 const Value = cbor.Value;
 
 pub const AUTH_PROTOCOL = "auth message signature";
@@ -12,25 +13,10 @@ pub const Header = struct { name: []const u8, value: []const u8 };
 
 // ---------------------------------------------------------------- the HTTP framing (SimplifiedFetchTransport)
 
+/// A Bitcoin varint (bsvz's).
 fn varint(w: *std.array_list.Managed(u8), v: u64) !void {
-    if (v < 0xfd) {
-        try w.append(@intCast(v));
-    } else if (v <= 0xffff) {
-        try w.append(0xfd);
-        var b: [2]u8 = undefined;
-        std.mem.writeInt(u16, &b, @intCast(v), .little);
-        try w.appendSlice(&b);
-    } else if (v <= 0xffff_ffff) {
-        try w.append(0xfe);
-        var b: [4]u8 = undefined;
-        std.mem.writeInt(u32, &b, @intCast(v), .little);
-        try w.appendSlice(&b);
-    } else {
-        try w.append(0xff);
-        var b: [8]u8 = undefined;
-        std.mem.writeInt(u64, &b, v, .little);
-        try w.appendSlice(&b);
-    }
+    var b: [9]u8 = undefined;
+    try w.appendSlice(b[0 .. bsvz.primitives.varint.VarInt.encodeInto(&b, v) catch unreachable]);
 }
 
 fn writeField(w: *std.array_list.Managed(u8), s: []const u8) !void {

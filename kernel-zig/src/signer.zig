@@ -1,109 +1,46 @@
-// The kernel's own BRC-100 wire frames to the signer: the brc104 scheme's one question (door.zig:
-// the sender's key as derived for this instance — the wallet derives it, the kernel checks the
-// signature itself) and what the BRC-103/104 module (auth.zig) asks. The same framing as a
-// program's (the SDK's keyParams): the call code, an empty originator, then the call's arguments
-// (security level, protocol, key ID, counterparty, privileged false, …); the answer frame is
-// 0 ‖ payload on success.
+// The kernel's own key questions to the instance's signer, answered at once (door.zig brc104, the
+// BRC-103/104 module auth.zig): bsvz's ProtoWallet over the signer — its methods as bsvz writes
+// them; each key operation one BRC-100 frame (skein-sdk brc100) asked of the host.
 const std = @import("std");
+const bsvz = @import("bsvz");
+const brc100 = @import("brc100");
+const ec = bsvz.primitives.ec;
+const kd = bsvz.primitives.key_deriver;
 
-pub const Counterparty = union(enum) { self, anyone, other: []const u8 };
+/// The instance's signer: a BRC-100 request frame in, its result frame out.
+pub const Signer = struct {
+    ctx: *anyopaque,
+    call: *const fn (ctx: *anyopaque, a: std.mem.Allocator, frame: []const u8) anyerror![]u8,
+};
 
-fn varint(a: std.mem.Allocator, out: *std.array_list.Managed(u8), v: u64) !void {
-    _ = a;
-    if (v < 0xfd) {
-        try out.append(@intCast(v));
-    } else if (v <= 0xffff) {
-        try out.append(0xfd);
-        var b: [2]u8 = undefined;
-        std.mem.writeInt(u16, &b, @intCast(v), .little);
-        try out.appendSlice(&b);
-    } else if (v <= 0xffff_ffff) {
-        try out.append(0xfe);
-        var b: [4]u8 = undefined;
-        std.mem.writeInt(u32, &b, @intCast(v), .little);
-        try out.appendSlice(&b);
-    } else {
-        try out.append(0xff);
-        var b: [8]u8 = undefined;
-        std.mem.writeInt(u64, &b, v, .little);
-        try out.appendSlice(&b);
+pub const HostKeyOps = struct {
+    a: std.mem.Allocator,
+    signer: Signer,
+    /// The wallet's message when it answered an error.
+    failure: *?[]const u8,
+
+    fn ask(self: HostKeyOps, q: brc100.Request) ![]const u8 {
+        const ans = try self.signer.call(self.signer.ctx, self.a, try brc100.encode(self.a, q));
+        return switch (brc100.result(ans)) {
+            .ok => |b| b,
+            .failed => |m| {
+                self.failure.* = m;
+                return error.WalletError;
+            },
+        };
     }
-}
-
-/// The key parameters: security level 2, protocol, key ID, counterparty, privileged false, no
-/// privileged reason (after the call and an empty originator, and getPublicKey's identityKey flag).
-fn keyParams(a: std.mem.Allocator, f: *std.array_list.Managed(u8), protocol: []const u8, key_id: []const u8, cp: Counterparty) !void {
-    try f.append(2); // security level 2
-    try varint(a, f, protocol.len);
-    try f.appendSlice(protocol);
-    try varint(a, f, key_id.len);
-    try f.appendSlice(key_id);
-    switch (cp) {
-        .self => try f.append(11),
-        .anyone => try f.append(12),
-        .other => |k| try f.appendSlice(k),
+    pub fn identityKey(self: HostKeyOps) !ec.PublicKey {
+        return brc100.publicKeyOf(try self.ask(brc100.identity_key));
     }
-    try f.append(0); // privileged: false
-    try f.append(0xff); // privilegedReason: none
-}
+    pub fn derivePublicKey(self: HostKeyOps, a: std.mem.Allocator, protocol: kd.Protocol, key_id: []const u8, cp: kd.Counterparty, for_self: bool) !ec.PublicKey {
+        _ = a;
+        return brc100.publicKeyOf(try self.ask(brc100.derivePublicKey(protocol, key_id, cp, for_self)));
+    }
+    pub fn signDigest(self: HostKeyOps, a: std.mem.Allocator, protocol: kd.Protocol, key_id: []const u8, cp: kd.Counterparty, digest: [32]u8) !brc100.DerSignature {
+        _ = a;
+        return brc100.signatureOf(try self.ask(brc100.signDigest(protocol, key_id, cp, digest)));
+    }
+};
 
-/// getPublicKey (call 8) for a derived key at security level 2: identityKey false, the key
-/// parameters, forSelf as given, seekPermission false. The brc104 scheme asks it with the request's
-/// sender as the counterparty and forSelf false: the sender's child key for this instance (BRC-42),
-/// which needs this instance's private key — the wallet's one part of the check. The answer frame is
-/// 0 ‖ the 33-byte key (publicKeyOf).
-pub fn publicKeyFrame(a: std.mem.Allocator, protocol: []const u8, key_id: []const u8, cp: Counterparty, for_self: bool) ![]u8 {
-    var f = std.array_list.Managed(u8).init(a);
-    try f.appendSlice(&.{ 8, 0, 0 }); // the call, an empty originator, identityKey false
-    try keyParams(a, &f, protocol, key_id, cp);
-    try f.append(@intFromBool(for_self)); // forSelf
-    try f.append(0); // seekPermission: false
-    return f.toOwnedSlice();
-}
+pub const Wallet = brc100.ProtoWalletWith(HostKeyOps);
 
-/// createSignature (call 15) at security level 2 over `data` (the signer hashes it with sha256).
-pub fn createSignatureFrame(a: std.mem.Allocator, protocol: []const u8, key_id: []const u8, cp: Counterparty, data: []const u8) ![]u8 {
-    var f = std.array_list.Managed(u8).init(a);
-    try f.appendSlice(&.{ 15, 0 }); // the call, an empty originator
-    try keyParams(a, &f, protocol, key_id, cp);
-    try f.append(1); // data follows
-    try varint(a, &f, data.len);
-    try f.appendSlice(data);
-    try f.append(0); // seekPermission: false
-    return f.toOwnedSlice();
-}
-
-/// getPublicKey (call 8) for the identity key: the call, an empty originator, identityKey true,
-/// privileged false, no privileged reason, seekPermission false. The answer frame is 0 ‖ the
-/// 33-byte key.
-pub fn identityKeyFrame() []const u8 {
-    return &.{ 8, 0, 1, 0, 0xff, 0 };
-}
-
-/// A getPublicKey answer's 33-byte key, or null for a wallet error or another shape.
-pub fn publicKeyOf(frame: []const u8) ?[]const u8 {
-    if (frame.len != 34 or frame[0] != 0 or (frame[1] != 2 and frame[1] != 3)) return null;
-    return frame[1..];
-}
-
-/// A wallet error frame's message (code ≠ 0 ‖ varint length ‖ text ‖ …), or null when the frame
-/// is not an error.
-pub fn errorOf(frame: []const u8) ?[]const u8 {
-    if (frame.len == 0) return "an empty answer";
-    if (frame[0] == 0) return null;
-    if (frame.len < 2) return "an error with no message";
-    var n: u64 = frame[1];
-    var at: usize = 2;
-    if (frame[1] == 0xfd and frame.len >= 4) {
-        n = std.mem.readInt(u16, frame[2..4], .little);
-        at = 4;
-    } else if (frame[1] >= 0xfd) return "an error with no message";
-    if (at + n > frame.len) return frame[at..];
-    return frame[at .. at + @as(usize, @intCast(n))];
-}
-
-/// A createSignature answer's DER signature, or null for a wallet error.
-pub fn signatureOf(frame: []const u8) ?[]const u8 {
-    if (frame.len < 9 or frame[0] != 0 or frame[1] != 0x30) return null;
-    return frame[1..];
-}

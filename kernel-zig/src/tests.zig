@@ -4,14 +4,14 @@ const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
 const json = @import("json.zig");
-const secp = @import("secp");
+const bsvz = @import("bsvz");
 const syscalls = @import("syscalls.zig");
 
 test {
     _ = cbor;
     _ = cidm;
     _ = json;
-    _ = secp;
+    _ = bsvz;
     _ = syscalls;
     _ = @import("tree.zig");
     _ = @import("index_test.zig");
@@ -69,7 +69,8 @@ test "anyone signatures and JCS as in the fixtures" {
     const f = try fixtures(a);
     for (f.object.get("signatures").?.array.items) |s| {
         const o = s.object;
-        const ok = secp.verifyAnyone(o.get("identity").?.string, @intCast(o.get("level").?.integer), o.get("name").?.string, o.get("keyId").?.string, try unhex(a, o.get("data").?.string), try unhex(a, o.get("sig").?.string));
+        const id = try bsvz.primitives.ec.PublicKey.fromHex(o.get("identity").?.string);
+        const ok = if (bsvz.wallet.proto_wallet.ProtoWallet.anyone().verifySignature(a, .{ .protocol = .{ .security_level = @intCast(o.get("level").?.integer), .name = o.get("name").?.string }, .key_id = o.get("keyId").?.string, .counterparty = .{ .type_ = .other, .public_key = id }, .data = try unhex(a, o.get("data").?.string), .signature = try unhex(a, o.get("sig").?.string) })) true else |_| false;
         try std.testing.expectEqual(o.get("ok").?.bool, ok);
     }
     for (f.object.get("jcs").?.array.items) |c| {

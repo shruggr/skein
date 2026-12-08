@@ -4,7 +4,7 @@
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
-const secp = @import("secp");
+const bsvz = @import("bsvz");
 const index = @import("index.zig");
 const test_keys = @import("test_keys.zig");
 const runner = @import("runner.zig");
@@ -20,7 +20,8 @@ const session = @import("session.zig");
 const dispatch = @import("dispatch.zig");
 const brc100 = @import("brc100");
 const Value = cbor.Value;
-const Secp = std.crypto.ecc.Secp256k1;
+const curve = bsvz.primitives.ec;
+const PW = bsvz.wallet.proto_wallet.ProtoWallet;
 
 const testing = std.testing;
 
@@ -307,64 +308,32 @@ const Key = struct {
         var s = [_]u8{0} ** 32;
         s[31] = seed;
         s[0] = 0x11;
-        const p = Secp.basePoint.mul(s, .big) catch unreachable;
-        return .{ .secret = s, .public = p.toCompressedSec1() };
+        return .{ .secret = s, .public = ((curve.PrivateKey.fromBytes(s) catch unreachable).publicKey() catch unreachable).toCompressedSec1() };
     }
 
-    /// A signature by this key's BRC-42 "anyone" child for [level, protocol], keyID (BRC-169's
-    /// message signing): the child's secret is the key's plus HMAC(invoice, the shared point — the
-    /// key itself, the counterparty's secret being 1).
-    fn signAnyone(k: Key, buf: []u8, protocol: []const u8, key_id: []const u8, data: []const u8) ![]u8 {
-        var inv: [256]u8 = undefined;
-        const invoice = try std.fmt.bufPrint(&inv, "2-{s}-{s}", .{ protocol, key_id });
-        var h: [32]u8 = undefined;
-        std.crypto.auth.hmac.sha2.HmacSha256.create(&h, invoice, &k.public);
-        var wide: [48]u8 = [_]u8{0} ** 48;
-        @memcpy(wide[16..], &h);
-        const t = Secp.scalar.reduce48(wide, .big);
-        const child = try Secp.scalar.add(k.secret, t, .big);
-        const E = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256;
-        const kp = try E.KeyPair.fromSecretKey(try E.SecretKey.fromBytes(child));
-        const sig = try kp.sign(data, null);
-        var der: [E.Signature.der_encoded_length_max]u8 = undefined;
-        const d = sig.toDer(&der);
-        @memcpy(buf[0..d.len], d);
-        return buf[0..d.len];
+    /// The key's wallet: bsvz's ProtoWallet over it (go-sdk's and ts-sdk's ProtoWallet).
+    fn wallet(k: Key) PW {
+        return PW.init(curve.PrivateKey.fromBytes(k.secret) catch unreachable);
     }
 
-    /// BRC-42 with a counterparty `other` (a key): HMAC(invoice "2-<protocol>-<keyID>", the shared
-    /// point — `other` times this key's secret — compressed), as a scalar. Either side gets the same:
-    /// the shared point is the same.
-    fn tweakWith(k: Key, other: []const u8, protocol: []const u8, key_id: []const u8) ![32]u8 {
-        var inv: [256]u8 = undefined;
-        const invoice = try std.fmt.bufPrint(&inv, "2-{s}-{s}", .{ protocol, key_id });
-        const shared = (try (try Secp.fromSec1(other)).mul(k.secret, .big)).toCompressedSec1();
-        var h: [32]u8 = undefined;
-        std.crypto.auth.hmac.sha2.HmacSha256.create(&h, invoice, &shared);
-        var wide: [48]u8 = [_]u8{0} ** 48;
-        @memcpy(wide[16..], &h);
-        return Secp.scalar.reduce48(wide, .big);
+    /// createSignature [2, protocol], keyID, counterparty anyone (BRC-169's message signing).
+    fn signAnyone(k: Key, a: std.mem.Allocator, protocol: []const u8, key_id: []const u8, data: []const u8) ![]u8 {
+        const sig = try k.wallet().createSignature(a, .{ .protocol = .{ .security_level = 2, .name = protocol }, .key_id = key_id, .data = data });
+        return a.dupe(u8, sig.asSlice());
     }
 
-    /// A signature by this key's BRC-42 child for counterparty `other` (createSignature, counterparty
-    /// other — a BRC-104 client signing to an instance): the child's secret is the key's plus tweakWith.
-    fn signFor(k: Key, buf: []u8, other: []const u8, protocol: []const u8, key_id: []const u8, data: []const u8) ![]u8 {
-        const child = try Secp.scalar.add(k.secret, try k.tweakWith(other, protocol, key_id), .big);
-        const E = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256;
-        const kp = try E.KeyPair.fromSecretKey(try E.SecretKey.fromBytes(child));
-        const sig = try kp.sign(data, null);
-        var der: [E.Signature.der_encoded_length_max]u8 = undefined;
-        const d = sig.toDer(&der);
-        @memcpy(buf[0..d.len], d);
-        return buf[0..d.len];
+    /// createSignature [2, protocol], keyID, counterparty `other` (a BRC-104 client signing to an
+    /// instance).
+    fn signFor(k: Key, a: std.mem.Allocator, other: []const u8, protocol: []const u8, key_id: []const u8, data: []const u8) ![]u8 {
+        const sig = try k.wallet().createSignature(a, .{ .protocol = .{ .security_level = 2, .name = protocol }, .key_id = key_id, .counterparty = .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(other) }, .data = data });
+        return a.dupe(u8, sig.asSlice());
     }
 
-    /// `other`'s BRC-42 child public key as this key derives it (getPublicKey, counterparty other,
-    /// forSelf false — what the instance's wallet answers the brc104 scheme): `other` plus G times
-    /// tweakWith. The public half of `other`'s signFor toward this key.
-    fn childOf(k: Key, other: []const u8, protocol: []const u8, key_id: []const u8) ![33]u8 {
-        const t = try k.tweakWith(other, protocol, key_id);
-        return (try Secp.fromSec1(other)).add(try Secp.basePoint.mul(t, .big)).toCompressedSec1();
+    /// getPublicKey [2, protocol], keyID, counterparty `other`, forSelf false: `other`'s child key as
+    /// this key derives it (what the instance's wallet answers the brc104 scheme). The public half of
+    /// `other`'s signFor toward this key.
+    fn childOf(k: Key, a: std.mem.Allocator, other: []const u8, protocol: []const u8, key_id: []const u8) ![33]u8 {
+        return (try k.wallet().getPublicKey(a, .{ .protocol = .{ .security_level = 2, .name = protocol }, .key_id = key_id, .counterparty = .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(other) } })).toCompressedSec1();
     }
 };
 
@@ -379,8 +348,8 @@ fn kk() *const Keys {
 // ---------------------------------------------------------------- the test signer (brc104)
 
 /// The instance's wallet as the brc104 scheme asks it (item 98): getPublicKey (8) for the sender's
-/// child key — the frame read field by field, and answered with the real BRC-42 derivation by the
-/// instance's key (Key.childOf); a key ID not naming the client's nonce is refused (WP-K7: the kernel
+/// child key — the frame read field by field, and answered with the derivation by the instance's
+/// key (Key.childOf, bsvz's ProtoWallet); a key ID not naming the client's nonce is refused (WP-K7: the kernel
 /// asks nothing of the server nonce). verifySignature (16) is a call the kernel must never make: it
 /// is refused, or, with `yes_to_verify`, answered "valid" whatever it asks. Every call is counted and
 /// its code kept (a replay asks none).
@@ -427,7 +396,7 @@ const Wallet = struct {
         if (!std.mem.eql(u8, frame[at + 33 ..], &.{ 0, 0xff, 0, 0 })) return error.BadFrame; // forSelf false
         if (!std.mem.eql(u8, protocol, authfetch.AUTH_PROTOCOL)) return error.WrongProtocol;
         if (!std.mem.startsWith(u8, key_id, "client-nonce ")) return error.WrongKeyId;
-        const k = try kk().instance.childOf(other, protocol, key_id);
+        const k = try kk().instance.childOf(a, other, protocol, key_id);
         return a.dupe(u8, &([_]u8{0} ++ k));
     }
 };
@@ -830,8 +799,7 @@ fn signedBy(a: std.mem.Allocator, k: Key, path: []const u8, body: []const u8, no
 /// A request signed by `k` under the `signed` scheme over the payload `p` as it is.
 fn signedOver(a: std.mem.Allocator, k: Key, p: Value, nonce: []const u8) !Value {
     const pre = try doorm.signedPreimage(a, &k.public, &kk().instance.public, nonce, p);
-    const sigbuf = try a.alloc(u8, 80);
-    const der = try k.signAnyone(sigbuf, logm.MESSAGE_PROTOCOL, logm.MESSAGE_KEY_ID, pre);
+    const der = try k.signAnyone(a, logm.MESSAGE_PROTOCOL, logm.MESSAGE_KEY_ID, pre);
     var sig = cbor.MapBuilder.init(a);
     try sig.put("scheme", cbor.string("signed"));
     try sig.put("sender", .{ .bytes = try a.dupe(u8, &k.public) });
@@ -882,9 +850,8 @@ fn brc104Signed(a: std.mem.Allocator, rec: Value, k: Key) !Value {
 fn brc104SignedOver(a: std.mem.Allocator, rec: Value, k: Key, data: []const u8) !Value {
     const sig = rec.get("signature").?;
     const key_id = try std.fmt.allocPrint(a, "{s} {s}", .{ Value.str(sig.get("nonce")).?, Value.str(sig.get("yourNonce")).? });
-    var buf: [80]u8 = undefined;
-    const der = try k.signFor(&buf, &kk().instance.public, authfetch.AUTH_PROTOCOL, key_id, data);
-    return withSig(a, rec, "signature", .{ .bytes = try a.dupe(u8, der) });
+    const der = try k.signFor(a, &kk().instance.public, authfetch.AUTH_PROTOCOL, key_id, data);
+    return withSig(a, rec, "signature", .{ .bytes = der });
 }
 
 fn bodyOf(a: std.mem.Allocator, ans: ?scheduler.Answer) !Value {
@@ -1014,7 +981,7 @@ test "item 98: the one frame the kernel sends for a brc104 request is getPublicK
     defer w.deinit();
     const a = w.a();
     _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
-    const want = try signer.publicKeyFrame(a, "auth message signature", "client-nonce server-nonce", .{ .other = &kk().admin.public }, false);
+    const want = try brc100.encode(a, brc100.derivePublicKey(.{ .security_level = 2, .name = authfetch.AUTH_PROTOCOL }, "client-nonce server-nonce", .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(&kk().admin.public) }, false));
     try testing.expectEqualSlices(u8, want, w.wallet.last[0..w.wallet.last_len]);
     // 8, an empty originator, identityKey false, level 2, the protocol (22 bytes) …
     try testing.expectEqualSlices(u8, &.{ 8, 0, 0, 2, 22 }, want[0..5]);
@@ -3108,14 +3075,11 @@ fn withSig(a: std.mem.Allocator, rec: Value, key: []const u8, v: Value) !Value {
 
 /// The same ECDSA signature with its other S (n − s): DER of (r, n − s). Both verify.
 fn otherS(a: std.mem.Allocator, der: []const u8) ![]u8 {
-    const E = std.crypto.sign.ecdsa.EcdsaSecp256k1Sha256;
-    const sig = try E.Signature.fromDer(der);
-    const n: u256 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
-    const s = std.mem.readInt(u256, &sig.s, .big);
-    var flipped = sig;
-    std.mem.writeInt(u256, &flipped.s, n - s, .big);
-    var buf: [E.Signature.der_encoded_length_max]u8 = undefined;
-    return a.dupe(u8, flipped.toDer(&buf));
+    var sig = try bsvz.primitives.ecdsa.Signature.fromDer(der);
+    const n = std.mem.readInt(u256, &curve.Secp256k1.params().n, .big);
+    std.mem.writeInt(u256, &sig.s, n - std.mem.readInt(u256, &sig.s, .big), .big);
+    var buf: [bsvz.crypto.signature.max_der_signature_len]u8 = undefined;
+    return a.dupe(u8, sig.toDer(&buf));
 }
 
 test "skein next (WP-K12): one brc104 request is admitted once — a content-type parameter copy, a re-encoded signature, a version copy are each 409; two honest requests that differ in their nonce pair are both admitted" {
@@ -3133,7 +3097,7 @@ test "skein next (WP-K12): one brc104 request is admitted once — a content-typ
         try withSig(a, base, "signature", .{ .bytes = try otherS(a, Value.bytesOf(base.get("signature").?.get("signature")).?) }), // the other-S copy: it verifies (below)
         try withSig(a, base, "version", cbor.string("0.1x")), // no signature covers `version`
     };
-    // The other-S copy verifies (the kernel's secp takes either S) …
+    // The other-S copy verifies (bsvz's verifySignature takes either S) …
     try testing.expect((try doorm.verify(a, .{ .ctx = &w.wallet, .call = Wallet.call }, &kk().instance.public, copies[1])) == .ok);
     // … and every copy is the same signed request: refused.
     for (copies) |c| {
@@ -3155,7 +3119,7 @@ test "skein next (WP-K12): a `signed` request is admitted once — its other-S c
     try testing.expectEqualStrings("finished", c.state);
     const flipped = try withSig(a, rec, "signature", .{ .bytes = try otherS(a, Value.bytesOf(rec.get("signature").?.get("signature")).?) });
     try testing.expect(!std.mem.eql(u8, try cbor.cidOfValue(a, flipped), try cbor.cidOfValue(a, rec)));
-    // The copy verifies (the kernel's secp takes either S) …
+    // The copy verifies (bsvz's verifySignature takes either S) …
     try testing.expect((try doorm.verify(a, null, &kk().instance.public, flipped)) == .ok);
     // … and is the same signed request: refused.
     const r = try w.check(flipped);
@@ -4666,8 +4630,7 @@ fn encFrame(a: std.mem.Allocator) ![]u8 {
 
 /// The instance's wallet's answer to sigFrame over `data` (the right data: SIGNED_DATA).
 fn sigAnswer(a: std.mem.Allocator, data: []const u8) ![]u8 {
-    var buf: [80]u8 = undefined;
-    return brc100.okFrame(a, try kk().instance.signAnyone(&buf, SIGN_PROTOCOL, "k1", data));
+    return brc100.okFrame(a, try kk().instance.signAnyone(a, SIGN_PROTOCOL, "k1", data));
 }
 
 /// The host's hand-in of `frame` for the signing thread `thread`, signed by `by` (the instance: its
@@ -4791,10 +4754,27 @@ test "design 6, S3 \"what the kernel can check, it checks\": a createSignature u
     // A getPublicKey under counterparty anyone (computed by the SDK, but asked here): checked as well.
     const pk = try brc100.encode(a, .{ .op = .get_public_key, .level = 2, .protocol = SIGN_PROTOCOL, .key_id = "k1", .counterparty = .anyone, .for_self = true });
     const y = try askSign(w, "/sign", pk, "s3k");
-    const want = (try secp.anyoneKey(&kk().instance.public, "2-certificate signature-k1")).toCompressedSec1();
+    const want = (try PW.anyone().getPublicKey(a, .{ .protocol = .{ .security_level = 2, .name = SIGN_PROTOCOL }, .key_id = "k1", .counterparty = .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(&kk().instance.public) }, .for_self = false })).toCompressedSec1();
     const ck = try w.arrive(try handIn(a, kk().instance, y.s, try brc100.okFrame(a, &want), "s3ka"));
     try testing.expectEqualStrings("verified", Value.str((try w.store().get(a, ck.entry)).?.get("door").?.get("sign")).?);
     try testing.expectEqualStrings("finished", Value.str((try tipValue(w, y.s)).get("state")).?);
+}
+
+test "design 6, signCheck reads the protocol as BRC-43 does: a capitalized, padded protocol is the derivation's and verifies; a protocol BRC-43 refuses is failed" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    // " Certificate Signature" derives under "certificate signature" (what the host's go-sdk wallet does).
+    const capital = try brc100.encode(a, .{ .op = .create_signature, .level = 2, .protocol = " Certificate Signature", .key_id = "k1", .counterparty = .anyone, .data = SIGNED_DATA });
+    const x = try askSign(w, "/sign", capital, "bc1");
+    const c = try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "bc1a"));
+    try testing.expectEqualStrings("verified", Value.str((try w.store().get(a, c.entry)).?.get("door").?.get("sign")).?);
+    // "abcd" is under BRC-43's five characters: no key derives under it; an answer is failed.
+    const short = try brc100.encode(a, .{ .op = .create_signature, .level = 2, .protocol = "abcd", .key_id = "k1", .counterparty = .anyone, .data = SIGNED_DATA });
+    const y = try askSign(w, "/sign", short, "bc2");
+    const d = try w.arrive(try handIn(a, kk().instance, y.s, try sigAnswer(a, SIGNED_DATA), "bc2a"));
+    try testing.expectEqualStrings("failed", Value.str((try w.store().get(a, d.entry)).?.get("door").?.get("sign")).?);
+    try testing.expectEqualStrings("errored", Value.str((try tipValue(w, y.s)).get("state")).?);
 }
 
 test "design 6 (never stated good on a failed verify): a returned signature that does not verify against the instance's key is admitted, its door says failed; the signing thread ends errored; the launcher resumes with the error; no fact states it finished" {

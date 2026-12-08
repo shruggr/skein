@@ -60,7 +60,6 @@
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
-const secp = @import("secp");
 const syscalls = @import("syscalls.zig");
 const grants = @import("grants.zig");
 const dispatch = @import("dispatch.zig");
@@ -397,7 +396,7 @@ pub fn isGenesis(x: ?Value) bool {
     const g = x orelse return false;
     if (g != .map) return false;
     if (!std.mem.eql(u8, Value.str(g.get("kind")) orelse return false, "genesis")) return false;
-    if (!secp.isKey(Value.bytesOf(g.get("identity")) orelse return false)) return false;
+    if (!isKey(Value.bytesOf(g.get("identity")) orelse return false)) return false;
     for (gone_fields) |k| if (g.get(k) != null) return false;
     if (Value.str(g.get("handle")) == null) return false;
     const rows = g.get("routes") orelse return false;
@@ -414,7 +413,7 @@ pub fn isGenesis(x: ?Value) bool {
         if (gs != .map) return false;
         for (gs.map) |e| {
             if (!grants.isGrantable(e.key) or e.value != .array) return false;
-            for (e.value.array) |k| if (!secp.isKey(Value.bytesOf(k) orelse return false)) return false;
+            for (e.value.array) |k| if (!isKey(Value.bytesOf(k) orelse return false)) return false;
         }
     }
     // Call permissions (grants.zig): {<caller>: {<callee>: [<name> …] | "*"}} and {<caller>: [<service> …]},
@@ -526,4 +525,9 @@ test "keptRequest (WP-K10): only the signed headers, names lower-cased, values a
     // Two DROPPED names alike: no matter, both gone.
     const dropped = try k10Record(a, &.{ .{ "Cookie", "a" }, .{ "cookie", "b" } }, null);
     try std.testing.expectEqual(@as(usize, 0), (try keptRequest(a, dropped)).ok.get("payload").?.get("headers").?.map.len);
+}
+
+/// A compressed secp256k1 key as format-2 records hold it (#33): 33 bytes, 02 or 03 first.
+pub fn isKey(b: []const u8) bool {
+    return b.len == 33 and (b[0] == 2 or b[0] == 3);
 }

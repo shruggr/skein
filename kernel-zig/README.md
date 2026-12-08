@@ -52,10 +52,11 @@ commands with `mise exec --` or activate mise).
   `$WASMTIME_C_API` name another directory. The static `libwasmtime.a` is
   linked into the test binary.
 - **skein-sdk** (by tag URL and hash in `build.zig.zon`): the codecs (`cid`,
-  `cbor`, `mst`, `secp`); no `chain` module (plan-facts-index step 3: the host
-  chain's tracker is gone and the BEEF check is the chain app's), so bsvz is
-  not fetched for the kernel. `-Dwallet=false`: the
-  wallet module is never built. Zig fetches it on the first build into
+  `cbor`, `mst`), the BRC-100 frames (`brc100`) and bsvz (the SDK's pin: keys,
+  signatures and the BRC-100 ProtoWallet the door, the auth module and the
+  signing check verify with); no `chain` module (plan-facts-index step 3: the
+  host chain's tracker is gone and the BEEF check is the chain app's).
+  `-Dwallet=false`: the wallet module is never built. Zig fetches it on the first build into
   `kernel-zig/zig-pkg/` (git-ignored; nothing to set up or link: a clean clone
   builds with the toolchain, and its tests with wasmtime).
 
@@ -545,7 +546,6 @@ still open them.
 |---|---|
 | `cbor.zig`, `cid.zig` | dag-cbor as @ipld/dag-cbor + cborg do it; CIDs (`cid.ts`) |
 | `json.zig` | JSON.stringify quoting, Number::toString, RFC 8785 (`envelope.ts jcs`) |
-| `secp.zig` | BRC-42 "anyone" keys, ECDSA verify as @bsv/sdk (`identity.ts`) |
 | `store.zig`, `sqlite.zig`, `sqlite_store.zig` | the store interface; the SQLite file as blocks, pointers and the index keys (an older format refused, nothing of it read) |
 | `any_store.zig`, `migrate.zig` | either backend for serve and the tools (a SQLite file or a RocksDB set; an `lmdb:` spec refused); `skein-kernel migrate` (a file into a RocksDB set) |
 | `rocksdb_store.zig`, `host.zig` | the one-process kernel (#158): the RocksDB backend (a set of one database, its gate, a call's committed `View`); `skein-kernel host` (the I/O thread, the worker pool and run queue, the host-read socket) |
@@ -564,7 +564,7 @@ still open them.
 | `addressbook.zig` | the address book (#70, #77): the head `peers`, lookup by key, the genesis's seed, the kernel's `peers` operation (`write`) |
 | `authfetch.zig` | BRC-104's SimplifiedFetchTransport framing (the payloads a request and a response sign), which the door checks; the in-step client it was (#126) is gone (#157) |
 | `beef.zig`, `door.zig`, `door_test.zig` | the door (#121): BEEF's pattern table, decoder and encoder, the BUMP's nodes and root; the row filters (`beef`) over a package, against `chain/state`'s headers; `restore` |
-| `signer.zig` | the kernel's own BRC-100 frames (#70, #126): `getPublicKey` for a sender's derived key (the door's BRC-104 check: the wallet derives the key, the door verifies the signature itself) and for the identity key, `createSignature` (the auth module's handshake and reply), the answers |
+| `signer.zig` | the kernel's own key questions (#70, #126): bsvz's ProtoWallet over the instance's signer (`HostKeyOps`: the identity key, a derived key, a signature over a digest, each one SDK `brc100` frame answered at once). The door's BRC-104 check asks only the sender's derived key and verifies the signature itself (`verifySignature`); the auth module's handshake and reply sign with `createSignature` |
 
 ## What is not the same, or not here
 

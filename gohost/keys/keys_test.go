@@ -169,7 +169,7 @@ func TestSevenCallsThroughTheWire(t *testing.T) {
 // the client's request signature, and the door's one question for a BRC-104 request (kernel-zig/src/door.zig
 // brc104): the client's key as derived for the instance, which the kernel then checks the signature with.
 const (
-	kernelCreateSignature = "0f00021661757468206d657373616765207369676e6174757265056e31206e32031b8e29200689205b534f6199b73b2dc35d45d9623f8b8b188ff17ab37196e63000ff01137468652072657175657374207061796c6f616400"
+	kernelCreateSignature = "0f00021661757468206d657373616765207369676e6174757265056e31206e32031b8e29200689205b534f6199b73b2dc35d45d9623f8b8b188ff17ab37196e63000ff0222d1c696c15f988becf75c07aff5e8cf135c90822d2dd2796eb05861c2441ef300"
 	kernelPublicKey       = "080000021661757468206d657373616765207369676e6174757265056e31206e3202466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f2700ff0000"
 )
 
@@ -185,7 +185,7 @@ func TestKernelFrames(t *testing.T) {
 	if got := hex.EncodeToString(id); got != "031b8e29200689205b534f6199b73b2dc35d45d9623f8b8b188ff17ab37196e630" {
 		t.Fatalf("the frames were made for another instance key: %s", got)
 	}
-	// The client signs the request; the answer meets the kernel's signatureOf (signer.zig): 0, then DER.
+	// The client signs the request's digest; the answer meets the SDK's brc100.signatureOf: 0, then DER.
 	s, err := cl.TransmitToWallet(ctx, unhex(t, kernelCreateSignature))
 	if err != nil {
 		t.Fatal(err)
@@ -194,7 +194,7 @@ func TestKernelFrames(t *testing.T) {
 		t.Fatalf("createSignature: %x", s)
 	}
 	// The kernel asks the instance's wallet for the client's derived key: 0, then the 33-byte key
-	// (signer.zig publicKeyOf) …
+	// (brc100.publicKeyOf) …
 	a := inst.Answer(ctx, "ov", unhex(t, kernelPublicKey))
 	if len(a) != 34 || a[0] != 0 {
 		t.Fatalf("getPublicKey: %x", a)
@@ -217,7 +217,7 @@ func TestKernelFrames(t *testing.T) {
 		t.Fatalf("the instance derived %x; the client signs with %x", a[1:], own.PublicKey.Compressed())
 	}
 	// … so the signature verifies with it over the data and over nothing else (what the kernel's
-	// secp.verify does: ECDSA over sha256).
+	// bsvz verifySignature does: ECDSA over sha256).
 	pk, err := ec.PublicKeyFromBytes(a[1:])
 	if err != nil {
 		t.Fatal(err)

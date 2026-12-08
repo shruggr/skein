@@ -7,7 +7,8 @@ const std = @import("std");
 const cbor = @import("cbor");
 const authfetch = @import("authfetch.zig");
 const signer = @import("signer.zig");
-const secp = @import("secp");
+const bsvz = @import("bsvz");
+const logm = @import("log.zig");
 const Value = cbor.Value;
 
 // ---------------------------------------------------------------- the signature schemes (SPEC 2)
@@ -17,10 +18,7 @@ pub const Reject = struct { status: i64, code: ?[]const u8 = null, reason: []con
 
 /// The signer, as the check asks it — for a key only, never a verdict (not recorded: the entry's
 /// `door` is what the log keeps).
-pub const Signer = struct {
-    ctx: *anyopaque,
-    call: *const fn (ctx: *anyopaque, a: std.mem.Allocator, frame: []const u8) anyerror![]u8,
-};
+pub const Signer = signer.Signer;
 
 /// What a request's signature came to: its sender (the principal) under a scheme, or a refusal.
 pub const Verified = union(enum) {
@@ -57,15 +55,18 @@ pub fn verify(a: std.mem.Allocator, w: ?Signer, identity: []const u8, rec: Value
 /// under [2, "auth message signature"], key "<nonce> <yourNonce>", counterparty `identityKey`,
 /// forSelf false (getPublicKey: the derivation needs this instance's private key) — never whether
 /// the signature is good. The kernel verifies the signature with that key over BRC-104's request
-/// serialization of the payload (secp.verify: ECDSA over sha256, as the `signed` scheme's). The DER
-/// is read strictly, the `signed` scheme's rule: excess zero padding or bytes after the sequence are
-/// refused, though a BER reader (go-sdk's) would take them; high S is taken. Any non-empty
+/// serialization of the payload: bsvz's ProtoWallet over the signer (signer.zig), its
+/// verifySignature (ECDSA over sha256, as the `signed` scheme's; the protocol and key ID by BRC-43,
+/// refused before the wallet is asked when BRC-43 refuses them). The DER is read by Zig std's reader
+/// (through bsvz), the `signed` scheme's rule: bytes after the sequence and a 33-byte integer's pad
+/// are refused, though a BER reader (go-sdk's) would take them; high S is taken. An `identityKey`
+/// that is no curve point derives no key (401). Any non-empty
 /// `yourNonce` text is taken (WP-K7): the session is the host's, who sent it and what was signed is
 /// the kernel's.
 fn brc104(a: std.mem.Allocator, w: ?Signer, sig: Value, payload: Value) !Verified {
     const MALFORMED = "ERR_AUTH_MALFORMED";
     const peer = Value.bytesOf(sig.get("identityKey")) orelse return refused(400, MALFORMED, "brc104: identityKey: want 33 bytes");
-    if (!secp.isKey(peer)) return refused(400, MALFORMED, "brc104: identityKey is not a key");
+    if (!logm.isKey(peer)) return refused(400, MALFORMED, "brc104: identityKey is not a key");
     const nonce = Value.str(sig.get("nonce")) orelse return refused(400, MALFORMED, "brc104: no nonce");
     const your = Value.str(sig.get("yourNonce")) orelse return refused(400, MALFORMED, "brc104: no yourNonce");
     const rid_text = Value.str(sig.get("requestId")) orelse return refused(400, MALFORMED, "brc104: no requestId");
@@ -80,10 +81,16 @@ fn brc104(a: std.mem.Allocator, w: ?Signer, sig: Value, payload: Value) !Verifie
     const bytes = try authfetch.requestPayload(a, rid, Value.str(payload.get("method")).?, Value.str(payload.get("path")).?, Value.str(payload.get("query")).?, try authfetch.headerList(a, payload.get("headers")), body);
     const sk = try std.fmt.allocPrint(a, "{s} {s}", .{ nonce, your });
     const FAILED = "ERR_AUTH_FAILED";
-    const ans = sg.call(sg.ctx, a, try signer.publicKeyFrame(a, authfetch.AUTH_PROTOCOL, sk, .{ .other = peer }, false)) catch return refused(401, FAILED, "brc104: the wallet derived no key for the sender");
-    const key = signer.publicKeyOf(ans) orelse return refused(401, FAILED, "brc104: the wallet derived no key for the sender");
-    const point = std.crypto.ecc.Secp256k1.fromSec1(key) catch return refused(401, FAILED, "brc104: the wallet derived no key for the sender");
-    if (!secp.verify(point, bytes, der)) return refused(401, FAILED, "brc104: the request's signature does not verify");
+    var failure: ?[]const u8 = null;
+    const pw = signer.Wallet{ .key_ops = .{ .a = a, .signer = sg, .failure = &failure } };
+    // A key of the record's shape that is no curve point: no key derives for it (401, as the host's
+    // wallet answers it).
+    const peer_key = bsvz.primitives.ec.PublicKey.fromSec1(peer) catch return refused(401, FAILED, "brc104: the wallet derived no key for the sender");
+    pw.verifySignature(a, .{ .protocol = .{ .security_level = 2, .name = authfetch.AUTH_PROTOCOL }, .key_id = sk, .counterparty = .{ .type_ = .other, .public_key = peer_key }, .for_self = false, .data = bytes, .signature = der }) catch |e| return switch (e) {
+        error.OutOfMemory => e,
+        error.InvalidSignature, error.InvalidEncoding => refused(401, FAILED, "brc104: the request's signature does not verify"),
+        else => refused(401, FAILED, "brc104: the wallet derived no key for the sender"),
+    };
     return .{ .ok = .{ .principal = peer, .scheme = BRC104 } };
 }
 
@@ -144,13 +151,14 @@ pub fn signedPreimage(a: std.mem.Allocator, sender: []const u8, recipient: []con
 fn signed(a: std.mem.Allocator, identity: []const u8, sig: Value, payload: Value) !Verified {
     const MALFORMED = "ERR_AUTH_MALFORMED";
     const sender = Value.bytesOf(sig.get("sender")) orelse return refused(400, MALFORMED, "signed: sender: want 33 bytes");
-    if (!secp.isKey(sender)) return refused(400, MALFORMED, "signed: sender is not a key");
+    if (!logm.isKey(sender)) return refused(400, MALFORMED, "signed: sender is not a key");
     const recipient = Value.bytesOf(sig.get("recipient")) orelse return refused(400, MALFORMED, "signed: recipient: want 33 bytes");
     const nonce = Value.bytesOf(sig.get("nonce")) orelse return refused(400, MALFORMED, "signed: nonce: want bytes");
     const der = Value.bytesOf(sig.get("signature")) orelse return refused(400, MALFORMED, "signed: no signature");
     if (!std.mem.eql(u8, recipient, identity)) return refused(401, "ERR_AUTH_FAILED", "signed: the request is addressed to another key");
     const pre = try signedPreimage(a, sender, recipient, nonce, payload);
-    if (!secp.verifyAnyoneKey(sender, 2, MESSAGE_PROTOCOL, MESSAGE_KEY_ID, pre, der)) return refused(401, "ERR_AUTH_FAILED", "signed: the signature does not verify");
+    const sender_key = bsvz.primitives.ec.PublicKey.fromSec1(sender) catch return refused(401, "ERR_AUTH_FAILED", "signed: the signature does not verify");
+    bsvz.wallet.proto_wallet.ProtoWallet.anyone().verifySignature(a, .{ .protocol = .{ .security_level = 2, .name = MESSAGE_PROTOCOL }, .key_id = MESSAGE_KEY_ID, .counterparty = .{ .type_ = .other, .public_key = sender_key }, .data = pre, .signature = der }) catch |e| return if (e == error.OutOfMemory) e else refused(401, "ERR_AUTH_FAILED", "signed: the signature does not verify");
     return .{ .ok = .{ .principal = sender, .scheme = SIGNED } };
 }
 

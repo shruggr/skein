@@ -2,10 +2,9 @@
 // rules R12-R58 and R62; wp/K6a-build.md for the rules as built). Pure: values in, values or a
 // refusal out. Where the kernel already has a rule in Zig it is used
 // here, one copy: the row rule (dispatch.problem), names, roles, call names and kernel services
-// (grants.zig), whitespace (heads.isJsSpace), keys (secp).
+// (grants.zig), whitespace (heads.isJsSpace); an identity key's hex shape is `isIdentity` below.
 const std = @import("std");
 const cbor = @import("cbor");
-const secp = @import("secp");
 const dispatch = @import("dispatch.zig");
 const grants = @import("grants.zig");
 const heads = @import("heads.zig");
@@ -121,7 +120,7 @@ pub fn checkConfig(a: Allocator, config: ?Value) !ConfigOut {
             var keys = std.array_list.Managed([]const u8).init(a);
             for (e.value.array) |k| {
                 const hex = Value.str(k) orelse return .{ .bad = want };
-                if (!secp.isIdentity(hex)) return .{ .bad = want };
+                if (!isIdentity(hex)) return .{ .bad = want };
                 const b = try a.alloc(u8, 33);
                 _ = std.fmt.hexToBytes(b, hex) catch return .{ .bad = want };
                 try keys.append(b);
@@ -630,4 +629,11 @@ pub fn programMeta(a: Allocator, meta: ?Value, name: []const u8, path: []const u
 fn nonNull(v: ?Value) ?Value {
     const x = v orelse return null;
     return if (x == .null) null else x;
+}
+
+/// A compressed key in lower-case hex (records.ts isIdentity: /^0[23][0-9a-f]{64}$/).
+fn isIdentity(s: []const u8) bool {
+    if (s.len != 66 or s[0] != '0' or (s[1] != '2' and s[1] != '3')) return false;
+    for (s[2..]) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
+    return true;
 }
