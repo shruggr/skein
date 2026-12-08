@@ -22,7 +22,7 @@ on their own, the processor's `cursor` moved only if still where this writer had
 returned when the request's thread completes; a write 2 that fails leaves the entry recorded and
 unprocessed — ERR_NOT_PROCESSED — for the next writer).
 `await` ends the step at the call. The row's handler runs directly — an app's
-function (the request's thread) or a kernel operation (objects, head, route, grant, claim) that
+function (the request's thread) or a kernel operation (objects, head, route, grant, claim, sign; reject only in the chain instance) that
 returns data. Later work: `launch` (no wait), `await(name | thread)`, `on(name, fn)`. Gone: the
 `serve` mode, mail and the address book, the front door / mail / resolve programs, middleware,
 `kernel.brc104` sessions, `kernel.beef` (now the chain app's, skein-sdk chain/door), `deadline`,

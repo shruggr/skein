@@ -177,7 +177,7 @@ export fn skein_open(store: u32) i32 {
 
 /// A view: read only, over the host's store `store` (the host's view of the instance's set: its reads
 /// at one snapshot). Its peers: the wallet (the brc104 check's getPublicKey), the chain's reads (its
-/// `chain.beef` and `chain.reject` checks) and say; nothing is emitted from a view.
+/// `chain.beef` check and `kernel.reject`) and say; nothing is emitted from a view.
 export fn skein_open_view(store: u32) i32 {
     if (sess != null) return fail("already open");
     const s = WasmStore.open(gpa, store, true) catch |err| return fail(@errorName(err));

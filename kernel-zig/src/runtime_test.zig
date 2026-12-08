@@ -634,7 +634,7 @@ const World = struct {
 
     /// More of the genesis: its `calls` approvals, and the real signer app (test/boot/signer, the
     /// skein-signer build) installed at head `signer/app`, its program `signer`.
-    const Extra = struct { calls: ?Value = null, signer_app: bool = false };
+    const Extra = struct { calls: ?Value = null, signer_app: bool = false, handle: []const u8 = "t" };
 
     fn initExtra(gpa: std.mem.Allocator, rows: []const Value, with_root: bool, apps: []const []const u8, services: ?Value, extra: Extra) !*World {
         const w = try gpa.create(World);
@@ -723,7 +723,7 @@ const World = struct {
         var g = cbor.MapBuilder.init(a_);
         try g.put("kind", cbor.string("genesis"));
         try g.put("identity", .{ .bytes = &kk().instance.public });
-        try g.put("handle", cbor.string("t"));
+        try g.put("handle", cbor.string(extra.handle));
         try g.put("routes", .{ .array = rs });
         if (with_root) {
             var gs = cbor.MapBuilder.init(a_);
@@ -3408,7 +3408,7 @@ test "chain slice (K-2): a step reads only its own instance — events with a so
 // names it (READY.tx, door.tx); COMMIT records it with the module (recordBeef) and hands the part on
 // its one write (skein_store chain_part), which lands with the chain's conditions or not at all (K-5:
 // -3 is `again`, rolled back in place: the host checks the arrival again and commits again).
-// `chain.reject` is the module's rejectCheck over the same reads.
+// A rejection is the kernel operation `reject` (its test: "chain instance (B)" below).
 
 fn submitRows(a: std.mem.Allocator) ![]const Value {
     var rs = std.array_list.Managed(Value).init(a);
@@ -3417,7 +3417,6 @@ fn submitRows(a: std.mem.Allocator) ![]const Value {
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/fake") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.fakepass"}) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/twice") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "chain.beef" }) }, .{ "handler", S("next.main.handle") } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/reject") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"chain.reject"}) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submitcounted") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }),
     });
     return rs.items;
@@ -3523,7 +3522,7 @@ fn withField(a: std.mem.Allocator, m: Value, key: []const u8, v: ?Value) !Value 
     return b.value();
 }
 
-test "chain module (K-3): the module's refusal is the check's refusal exactly (chain.beef and chain.reject); every wiring fault is 500 ERR_CHECK with nothing kept or written — no grant, no chain, a failed read, malformed answers, two BEEFs" {
+test "chain module (K-3): the module's refusal is the check's refusal exactly (chain.beef); every wiring fault is 500 ERR_CHECK with nothing kept or written — no grant, no chain, a failed read, malformed answers, two BEEFs" {
     const w = try submitWorld(true);
     defer w.deinit();
     const a = w.a();
@@ -3533,13 +3532,6 @@ test "chain module (K-3): the module's refusal is the check's refusal exactly (c
     try testing.expectEqual(@as(i128, 400), r.refused.status);
     try testing.expectEqualStrings("ERR_BEEF", r.refused.code.?);
     try testing.expectEqualStrings(chainlib.module.NOT_A_BEEF_BODY, r.refused.reason);
-    const body = try std.fmt.allocPrint(a, "{{\"txid\":\"{s}\",\"reason\":\"REJECTED\"}}", .{try w.chain.txidHex(3)});
-    const rj = try w.check(try plain(a, "/reject", body));
-    try testing.expectEqual(@as(i128, 404), rj.refused.status);
-    try testing.expectEqualStrings("ERR_UNKNOWN", rj.refused.code.?);
-    const rb = try w.check(try plain(a, "/reject", "x"));
-    try testing.expectEqual(@as(i128, 400), rb.refused.status);
-    try testing.expectEqualStrings("ERR_BAD_REQUEST", rb.refused.code.?);
     // Malformed answers to the reads.
     for ([_][]const u8{ "\xff", try chain_peer.cv.encode(a, .{ .text = "x" }), try chain_peer.cv.encode(a, .{ .map = &.{} }) }) |bad| {
         w.chain.reply = bad;
@@ -3549,7 +3541,6 @@ test "chain module (K-3): the module's refusal is the check's refusal exactly (c
     // A failed read; no chain.
     w.chain.fail = "the chain is down";
     try expectCheckFault(try w.check(try plain(a, "/submit", try w.beef(0))), "check chain.beef: the chain: the chain is down");
-    try expectCheckFault(try w.check(try plain(a, "/reject", body)), "check chain.reject: the chain: the chain is down");
     w.chain.fail = null;
     const keep = w.rt.peers.chain;
     w.rt.peers.chain = null;
@@ -3564,6 +3555,101 @@ test "chain module (K-3): the module's refusal is the check's refusal exactly (c
     defer u.deinit();
     try expectCheckFault(try u.check(try plain(u.a(), "/submit", try u.beef(0))), "the row's app (next) does not hold the chain service");
     try testing.expectEqual(@as(usize, 0), u.chain.asked.items.len);
+}
+
+// ---------------------------------------------------------------- the chain instance (B): kernel.reject
+//
+// plan-chain-instance.md section 11: a rejection is the kernel operation `reject`, honoured only in
+// the instance whose genesis handle is `chain` — one rule (scheduler.zig rejectHere), asked at CHECK
+// and again at COMMIT where the recording is made. No refusal at boot, none at `kernel.route`; the row
+// names whatever role it is given. Elsewhere the row is refused when called: 403 ERR_FORBIDDEN.
+
+fn rejectRow(a: std.mem.Allocator) !Value {
+    return row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/reject") }, .{ "role", S("next.admin") }, .{ "handler", S("kernel.reject") } });
+}
+
+/// An instance of handle `handle` with the reject row among its genesis rows (its boot takes it).
+fn rejectWorld(handle: []const u8) !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(aa);
+    try rs.appendSlice(try startRows(aa));
+    try rs.append(try rejectRow(aa));
+    return World.initExtra(testing.allocator, rs.items, true, &.{}, null, .{ .handle = handle });
+}
+
+/// The rejection's body, dag-cbor {txid, reason}.
+fn rejectBodyOf(a: std.mem.Allocator, txid: []const u8, reason: []const u8) ![]const u8 {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("txid", S(txid));
+    try m.put("reason", S(reason));
+    return cbor.encode(a, m.value());
+}
+
+test "chain instance (B): kernel.reject is honoured only where the genesis handle is chain — at CHECK and again at COMMIT; elsewhere 403 ERR_FORBIDDEN, nothing written; no refusal at boot or kernel.route; in the chain instance the module's refusal is the operation's" {
+    // Another instance: its boot took the row, and kernel.route adds it (any role): no refusal there.
+    const w = try rejectWorld("t");
+    defer w.deinit();
+    const a = w.a();
+    var add = cbor.MapBuilder.init(a);
+    try add.put("op", S("add"));
+    try add.put("row", try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/reject2") }, .{ "role", S("root") }, .{ "handler", S("kernel.reject") } }));
+    const ro = try w.arrive(try signedBy(a, kk().root, "/kernel/route", try cbor.encode(a, add.value()), "rj0"));
+    try testing.expectEqual(@as(i128, 200), ro.answer.?.status);
+    // Called: refused at CHECK, 403 ERR_FORBIDDEN, the chain not asked, nothing written.
+    const body = try rejectBodyOf(a, try w.chain.txidHex(3), "REJECTED");
+    const tip = try w.tip();
+    for ([_]struct { []const u8, Key }{ .{ "/kernel/reject", kk().admin }, .{ "/kernel/reject2", kk().root } }) |c| {
+        const r = try w.check(try signedBy(a, c[1], c[0], body, try std.fmt.allocPrint(a, "rj{s}", .{c[0]})));
+        try testing.expect(r == .refused);
+        try testing.expectEqual(@as(i128, 403), r.refused.status);
+        try testing.expectEqualStrings("ERR_FORBIDDEN", r.refused.code.?);
+    }
+    try testing.expectEqual(@as(usize, 0), w.chain.asked.items.len);
+    // At COMMIT again: a READY naming the reject row (whatever led to it) is refused the same way.
+    const ok_check = try w.check(try signedBy(a, kk().admin, "/admin", "", "rj1"));
+    const forged = try withField(a, ok_check.ready, "row", try rejectRow(a));
+    const co = try w.commit(forged);
+    try testing.expect(co == .refused);
+    try testing.expectEqual(@as(i128, 403), co.refused.status);
+    try testing.expectEqualStrings("ERR_FORBIDDEN", co.refused.code.?);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqual(@as(usize, 0), w.mem.parts.items.len);
+    try testing.expectEqual(@as(usize, 0), w.chain.asked.items.len);
+
+    // The chain instance: past the rule, the module decides — not held: 404 ERR_UNKNOWN, as given.
+    const c = try rejectWorld(dispatch.CHAIN_INSTANCE);
+    defer c.deinit();
+    const ca = c.a();
+    const cbody = try rejectBodyOf(ca, try c.chain.txidHex(3), "REJECTED");
+    const rj = try c.check(try signedBy(ca, kk().admin, "/kernel/reject", cbody, "cr1"));
+    try testing.expectEqual(@as(i128, 404), rj.refused.status);
+    try testing.expectEqualStrings("ERR_UNKNOWN", rj.refused.code.?);
+    try testing.expect(c.chain.asked.items.len > 0);
+    // At COMMIT the rule passes and the recording runs: its refusal is the COMMIT's, nothing written.
+    const cok = try c.check(try signedBy(ca, kk().admin, "/admin", "", "cr2"));
+    const cco = try c.commit(try withField(ca, try withField(ca, cok.ready, "row", try rejectRow(ca)), "record", try signedBy(ca, kk().admin, "/kernel/reject", cbody, "cr3")));
+    try testing.expect(cco == .refused);
+    try testing.expectEqual(@as(i128, 404), cco.refused.status);
+    try testing.expectEqual(@as(usize, 0), c.mem.parts.items.len);
+    // A body that is not {txid, reason} dag-cbor: 400 ERR_BAD_REQUEST; the role gates it first.
+    const rb = try c.check(try signedBy(ca, kk().admin, "/kernel/reject", "x", "cr4"));
+    try testing.expectEqual(@as(i128, 400), rb.refused.status);
+    try testing.expectEqualStrings("ERR_BAD_REQUEST", rb.refused.code.?);
+    const rs = try c.check(try signedBy(ca, kk().stranger, "/kernel/reject", cbody, "cr5"));
+    try testing.expectEqual(@as(i128, 403), rs.refused.status);
+    // A failed read, no chain: 500 ERR_CHAIN.
+    c.chain.fail = "the chain is down";
+    const rf = try c.check(try signedBy(ca, kk().admin, "/kernel/reject", cbody, "cr6"));
+    try testing.expectEqual(@as(i128, 500), rf.refused.status);
+    try testing.expectEqualStrings("ERR_CHAIN", rf.refused.code.?);
+    c.chain.fail = null;
+    const keep = c.rt.peers.chain;
+    c.rt.peers.chain = null;
+    const rn = try c.check(try signedBy(ca, kk().admin, "/kernel/reject", cbody, "cr7"));
+    try testing.expectEqualStrings("ERR_CHAIN", rn.refused.code.?);
+    c.rt.peers.chain = keep;
 }
 
 test "chain module (K-3): a replay of a log with submit entries, and a rebuild in place, reproduce the same keys — the chain not read, no part handed" {
@@ -3721,7 +3807,7 @@ test "chain slice (K-4): a ping from another instance — its fact's version is 
     try testing.expect(std.mem.order(u8, (try w.store().taken(a, "peer", "next/ping")).?.version, v1) == .gt);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 23 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 24 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -3746,7 +3832,7 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 23), (try cbor.decode(a, f)).int);
+    try testing.expectEqual(@as(i128, 24), (try cbor.decode(a, f)).int);
     // A store of format 22 (before the chain module: the BEEF a raw block, no door.relied) is
     // refused, nothing read of it (plan-chain-module Q-H: no migration).
     w.mem.keys.begin();

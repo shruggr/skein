@@ -106,7 +106,8 @@ func (h *Host) run(ctx context.Context, handle string) error {
 }
 
 // appsOf: the apps installed in handle, from its genesis's heads (`<app>/app`, one per installed app:
-// the same set the boot answered), sorted.
+// the same set the boot answered), sorted. A genesis with no heads installed none (the boot writes no
+// `heads` then: kernel-zig/src/boot_rules.zig; the chain instance's image has no apps).
 func (h *Host) appsOf(ctx context.Context, handle string) ([]string, error) {
 	var apps []string
 	err := h.p.View(ctx, handle, func(c *pool.Call) error {
@@ -121,11 +122,11 @@ func (h *Host) appsOf(ctx context.Context, handle string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		g, _ := v.(map[string]any)
-		heads, ok := g["heads"].(map[string]any)
+		g, ok := v.(map[string]any)
 		if !ok {
-			return fmt.Errorf("genesis: no heads")
+			return fmt.Errorf("genesis: not a map")
 		}
+		heads, _ := g["heads"].(map[string]any)
 		for k := range heads {
 			if app, ok := strings.CutSuffix(k, "/app"); ok {
 				apps = append(apps, app)

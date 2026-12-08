@@ -37,6 +37,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 )
 
 // Word: the second segment of a subscription fact's name.
@@ -212,19 +213,23 @@ func (f *Follower) kickLocked(handle string) {
 // Notices: the follower's part of the pool's one sink. An emit of a subscription fact updates the
 // table (a new one, whose fact exists, is pinged once); an emit of any fact pings its followers; a
 // `failed` notice reads the instance's subscriptions again and pings every follower of its facts
-// (the kernel may have dropped emits). Never blocks, never calls the pool.
+// (the kernel may have dropped emits). The chain instance's own facts (handle `chain`) are nobody's
+// source: the source `chain` is the chain's records (Changed), so its emits and its `failed` ping no
+// follower (its subscriptions, as a subscriber, are kept as any instance's). Never blocks, never calls
+// the pool.
 func (f *Follower) Notices(handle string, ns []pool.Notice) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
 		return
 	}
+	source := handle != store.ChainSource // its facts are a source others follow
 	for _, n := range ns {
 		switch n.Op {
 		case "failed":
 			f.rereadLocked(handle)
 			for at, ss := range f.table {
-				if at.source == handle {
+				if source && at.source == handle {
 					f.changedLocked(at, ss)
 				}
 			}
@@ -238,7 +243,7 @@ func (f *Follower) Notices(handle string, ns []pool.Notice) {
 				f.stateLocked(handle, e.Address, s, route, true)
 			}
 			at := fact{source: handle, name: e.Address}
-			if ss := f.table[at]; len(ss) > 0 {
+			if ss := f.table[at]; source && len(ss) > 0 {
 				f.changedLocked(at, ss)
 			}
 		}

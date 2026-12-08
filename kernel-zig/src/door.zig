@@ -1,8 +1,8 @@
 // What the kernel checks before an entry is written (skein next, SPEC.md sections 2 and 4): a
 // request's signature, by scheme (`verify`: brc104, signed). The scheduler's CHECK calls it, then
-// matches the row, gates it and runs the row's checks (scheduler.zig). The chain's checks
-// (`chain.beef`, `chain.reject`) are the SDK's chain module, linked into the kernel (scheduler.zig
-// chainCheck); none of them is here.
+// matches the row, gates it and runs the row's checks (scheduler.zig). The chain's check
+// (`chain.beef`) and the rejection (`kernel.reject`) are the SDK's chain module, linked into the
+// kernel (scheduler.zig chainCheck, rejectCheck); none of them is here.
 const std = @import("std");
 const cbor = @import("cbor");
 const authfetch = @import("authfetch.zig");

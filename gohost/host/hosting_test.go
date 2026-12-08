@@ -216,7 +216,7 @@ func TestHostCreate(t *testing.T) {
 		wantErr(t, v.hostReq(root, "/host/create", `{"handle":"ts","image":"ts"}`), 409, "ERR_HANDLE_TAKEN")
 		wantErr(t, v.hostReq(root, "/host/create", `{"handle":"ts2"}`), 400, "ERR_INVALID_REQUEST")
 		wantErr(t, v.hostReq(root, "/host/create", `{"handle":"host","image":"ts"}`), 409, "ERR_HOST_INSTANCE")
-		// `chain` is the chain's own records as a source (store.ChainSource): no instance takes it.
+		// `chain` is the chain instance's handle: the host makes it, no create takes it.
 		wantErr(t, v.hostReq(root, "/host/create", `{"handle":"chain","image":"ts"}`), 409, "ERR_HANDLE_RESERVED")
 
 		// a wider create role: root routes the row to host.creator and grants it
@@ -449,7 +449,7 @@ func TestProductInstances(t *testing.T) {
 	}
 	// The host's own instances (the host instance, and the chain instance the stock host makes at its
 	// first start: plan-chain-module Q-I) and the one made.
-	if l := v.h.Instances(); len(l) != 3 || l[2].Handle != "x" || strings.Join(l[2].Apps, ",") != "txstatus" || l[1].Handle != "host" || l[0].Handle != ChainInstance || strings.Join(l[0].Apps, ",") != "feedback" {
+	if l := v.h.Instances(); len(l) != 3 || l[2].Handle != "x" || strings.Join(l[2].Apps, ",") != "txstatus" || l[1].Handle != "host" || l[0].Handle != ChainInstance || len(l[0].Apps) != 0 {
 		t.Fatalf("Instances: %+v", l)
 	}
 	v.stop()
@@ -482,40 +482,39 @@ func TestProductInstances(t *testing.T) {
 	}
 }
 
-// THE CHAIN INSTANCE (plan-chain-module 5.4, Q-I): a fresh home's start makes it as it makes the host
-// instance — from its embedded image (gohost/chainimage), under the handle ChainInstance (never the
-// chain area's source name), running, its app `feedback` — born UNCLAIMED (the image's claim row: the
-// first claimant is root, a second claim refused), with feedback.status granted to the broadcaster's
-// own service key: the host's Reject (signed with that key) reaches the chain's check (404
-// ERR_UNKNOWN for a transaction it does not hold); the same request signed by a key without the role is
-// refused before it. A second start makes nothing again (its log as it was) and runs it.
+// THE CHAIN INSTANCE (plan-chain-instance.md section 11): a fresh home's start makes it as it makes
+// the host instance — from its embedded image (gohost/chainimage), under the handle `chain`
+// (ChainInstance, the name the kernel honours kernel.reject in), running, no apps — born UNCLAIMED
+// (the image's claim row: the first claimant is root, a second claim refused), with chain.status
+// granted to the broadcaster's own service key: the host's Reject (POST /kernel/reject, dag-cbor,
+// signed with that key) reaches the chain's check (404 ERR_UNKNOWN for a transaction it does not
+// hold); the same request signed by a key without the role is refused before it; the host app's stop
+// does not reach it. A second start makes nothing again (its log as it was) and runs it.
 func TestChainInstanceGenesis(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := hostingEnv(t, b, opt{})
-		if ChainInstance == store.ChainSource {
-			t.Fatal("the chain instance's handle is the chain area's source name")
+		if ChainInstance != "chain" || store.ChainSource != "chain" {
+			t.Fatalf("the chain instance's handle: %q", ChainInstance)
 		}
 		if !v.made(ChainInstance) || v.h.Stopped(ChainInstance) {
 			t.Fatal("no chain instance")
 		}
-		var apps []string
 		for _, in := range v.h.Instances() {
-			if in.Handle == ChainInstance {
-				apps = in.Apps
+			if in.Handle == ChainInstance && len(in.Apps) != 0 {
+				t.Fatalf("the chain instance's apps: %v", in.Apps)
 			}
-		}
-		if strings.Join(apps, ",") != "feedback" {
-			t.Fatalf("the chain instance's apps: %v", apps)
 		}
 		st, body, err := v.h.Reject(context.Background(), chainhash.Hash{1}, "REJECTED")
 		if err != nil || st != 404 || !has(body, "ERR_UNKNOWN") {
 			t.Fatalf("the broadcaster's rejection of a transaction not held: %d %s %v", st, body, err)
 		}
 		other := v.client()
-		r := other.fetch(t, "POST", v.at(ChainInstance, RejectPath), "application/json", []byte(`{"txid":"`+chainhash.Hash{1}.String()+`","reason":"REJECTED"}`))
+		rb := dagcbor.MustEncode(map[string]any{"txid": chainhash.Hash{1}.String(), "reason": "REJECTED"})
+		r := other.fetch(t, "POST", v.at(ChainInstance, RejectPath), "application/cbor", rb)
 		if r.status != 403 {
 			t.Fatalf("a rejection by a key without the role: %s", r)
 		}
+		wantErr(t, v.hostReq(v.rootClient(), "/host/stop", `{"handle":"chain"}`), 404, "ERR_NO_INSTANCE")
 		first, second := v.client(), v.client()
 		if r := v.claimAt(first, ChainInstance); r.status != 200 {
 			t.Fatalf("the first claim: %s", r)

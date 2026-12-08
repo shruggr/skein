@@ -1,23 +1,23 @@
 package host
 
-// THE CHAIN INSTANCE (plan-chain-module.md 5.4, Q-I). An ordinary instance, handle `feedback` (never
-// `chain`: that is the reserved source name of the chain area, store.ChainSource), its app
-// `feedback` (gohost/chainimage), its one row POST /reject (role feedback.status, check chain.reject):
-// a rejection is a signed request to it, and its COMMIT records chain/tx/<txid> rejected — the chain
-// module's part in the write that saves the entry, the request's record the statement it links.
+// THE CHAIN INSTANCE (plan-chain-instance.md section 11). An ordinary instance whose handle is
+// `chain` (store.ChainSource names the chain's own records as a source; the instance's own log is
+// nobody's source): the kernel honours its row POST /kernel/reject (handler kernel.reject, role
+// chain.status, gohost/chainimage) only in the instance of that handle. A rejection is a signed request
+// to it; its COMMIT records chain/tx/<txid> rejected — the chain module's part in the write that saves
+// the entry, the request's record the statement it links.
 //
 // The stock host makes it at a home's first start the way it makes the host instance (hosting.go):
 // from its embedded image, which carries the claim row and no root, so it is born UNCLAIMED and whoever
 // claims it is root — the host instance's root and claim exactly. The one difference: the make grants
-// feedback.status to the broadcaster's own service key (keys.Keys.ServiceWallet(BroadcastKeyID): the
+// chain.status to the broadcaster's own service key (keys.Keys.ServiceWallet(BroadcastKeyID): the
 // provider derivation, key ID `broadcast`). Root grants the role to other keys with /kernel/grant. A
-// later start runs it (its Recover). Made by hand from the same image, it is the same
-// instance; the role is then root's to grant.
+// later start runs it (its Recover). Made by hand from the same image, it is the same instance; the
+// role is then root's to grant. The host app's create refuses the handle `chain`: the host makes it.
 
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -26,20 +26,23 @@ import (
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/shruggr/skein/gohost/chainimage"
+	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/signed"
+	"github.com/shruggr/skein/gohost/store"
 )
 
 const (
-	// ChainInstance: the handle the host makes the chain instance under (not store.ChainSource: a
-	// source named `chain` is the chain area). Every use of the instance names it by this.
-	ChainInstance = "feedback"
+	// ChainInstance: the handle the host makes the chain instance under, the one the kernel honours
+	// kernel.reject in (the same name as store.ChainSource, the chain's records as a source). Every
+	// use of the instance names it by this.
+	ChainInstance = store.ChainSource
 	// BroadcastKeyID: the key ID of the broadcaster's own service key (keys.ProviderKey).
 	BroadcastKeyID = "broadcast"
-	// RejectPath: the chain instance's rejection row.
-	RejectPath = "/reject"
+	// RejectPath: the chain instance's rejection row (kernel.reject).
+	RejectPath = "/kernel/reject"
 	// RejectRole: the role its row names, granted to the broadcaster's key at the make.
-	RejectRole = "feedback.status"
+	RejectRole = "chain.status"
 )
 
 // BroadcastKey: the broadcaster's own service key's identity (33 bytes, compressed).
@@ -55,8 +58,8 @@ func (h *Host) BroadcastKey(ctx context.Context) ([]byte, error) {
 	return id.PublicKey.Compressed(), nil
 }
 
-// startChainInstance: the chain instance made when it is not (unclaimed, feedback.status granted to
-// the broadcaster's key), else run.
+// startChainInstance: the chain instance made when it is not (unclaimed, chain.status granted to the
+// broadcaster's key), else run.
 func (h *Host) startChainInstance(ctx context.Context) error {
 	made, err := h.m.Made(ChainInstance)
 	if err != nil {
@@ -80,8 +83,8 @@ func (h *Host) startChainInstance(ctx context.Context) error {
 }
 
 // Reject: the broadcaster's rejection of txid (its status word, reason) to the chain instance: the
-// request POST /reject {txid, reason}, signed with the broadcaster's own key, handed in as any signed
-// request (the kernel checks the signature and the role). → the HTTP status and body of its answer:
+// request POST /kernel/reject, dag-cbor {txid, reason}, signed with the broadcaster's own key, handed
+// in as any signed request (the kernel checks the signature and the role). → the HTTP status and body of its answer:
 // 200 recorded; 404 ERR_UNKNOWN not held; 409 ERR_PROVEN it or a descendant is proven.
 func (h *Host) Reject(ctx context.Context, txid chainhash.Hash, reason string) (int, []byte, error) {
 	w, err := h.ks.ServiceWallet(BroadcastKeyID)
@@ -96,11 +99,11 @@ func (h *Host) Reject(ctx context.Context, txid chainhash.Hash, reason string) (
 	if err != nil {
 		return 0, nil, fmt.Errorf("the chain instance's identity key: %w", err)
 	}
-	body, err := json.Marshal(map[string]string{"txid": txid.String(), "reason": reason})
+	body, err := dagcbor.Encode(map[string]any{"txid": txid.String(), "reason": reason})
 	if err != nil {
 		return 0, nil, err
 	}
-	rec := front.Record{Method: http.MethodPost, Path: RejectPath, Headers: map[string]string{"content-type": "application/json"}, Body: body}
+	rec := front.Record{Method: http.MethodPost, Path: RejectPath, Headers: map[string]string{"content-type": "application/cbor"}, Body: body}
 	if rec.Signature, err = signed.Signature(ctx, w, id.PublicKey.Compressed(), rec.Payload()); err != nil {
 		return 0, nil, fmt.Errorf("signing the rejection: %w", err)
 	}

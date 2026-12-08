@@ -592,15 +592,15 @@ fn keyCheck(c: *Ctx, held: []const Value, r: Value, what: []const u8) Err!void {
 
 /// R67, R75 (ruling Q1): a function reference names the row's own
 /// app or an app installed by an earlier entry (`self` null: any app of the image: root's own rows).
-/// `chain.beef` and `chain.reject` are the chain module's built-in checks (plan-chain-module.md 5.1
-/// D69: the chain is never an app), accepted only when the row's app asks `services: ["chain"]`; no
-/// other `chain.<fn>` is. A
+/// `chain.beef` is the chain module's built-in check (plan-chain-module.md 5.1 D69: the chain is never
+/// an app), accepted only when the row's app asks `services: ["chain"]`; no other `chain.<fn>` is (a
+/// rejection is the kernel operation `reject`). A
 /// role is an own key of the app's programs (J1); "<app>.<fn>" needs exactly one program.
 fn refCheck(c: *Ctx, apps: []const App, self: ?usize, ref: []const u8, row: Value, asks_chain: bool) Err!void {
     const f = dispatch.fnRef(ref) orelse return; // the row rule refused it already
     const key = try bm.Key.of(row).show(c.a);
     if (std.mem.eql(u8, f.app, "chain")) {
-        if (!std.mem.eql(u8, f.func, "beef") and !std.mem.eql(u8, f.func, "reject")) return c.no("row {s}: {s}: the chain's checks are chain.beef and chain.reject", .{ key, ref });
+        if (!std.mem.eql(u8, f.func, "beef")) return c.no("row {s}: {s}: the chain's check is chain.beef", .{ key, ref });
         if (asks_chain) return;
         return c.no("row {s}: {s}: the row's app does not ask the chain service (services: [\"chain\"])", .{ key, ref });
     }

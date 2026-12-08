@@ -29,13 +29,13 @@
 // The chain (plan-chain-module.md): never an app in an instance. Its checking and stating is the SDK's
 // chain module, linked in: a submit is an ordinary row whose checks include `chain.beef` (the BEEF
 // proven at CHECK); its COMMIT records it — the chain's part carried by write 1, with the entry. A
-// rejection is a row whose checks include `chain.reject` (the chain instance's). Every event row is
+// rejection is the kernel operation `reject`, honoured only in the chain instance (handle `chain`). Every event row is
 // a ping route: the host's word only wakes it; the kernel's own check reads the fact from its source.
 //
 // Design 2e: an admitted entry (a request, or an event: a subscription delivery) is a fact,
 // `kernel/request/<its route's address>`, stated when it is processed. Its route's handler is the
 // one subscriber marked as the answerer, launched through the one launching path (`launchFor`)
-// before the fact's other subscribers: a kernel operation (objects, head, route, grant, claim, sign: done
+// before the fact's other subscribers: a kernel operation (objects, head, route, grant, claim, sign, reject: done
 // here, its answer data) or an app's function as a thread of its own (the request's thread, its
 // origin marked `answers: <the entry>`), whose last update's stdout is the answer. Every fact —
 // an app's, an admitted entry's, a finished thread's — steps its subscriptions and its awaiting
@@ -108,11 +108,10 @@ pub fn callFuelLimit(g: ?Value) u64 {
 /// How deep in-VM calls may nest.
 const MAX_CALL_DEPTH = 8;
 
-/// The chain module's built-in checks (plan-chain-module.md 5.1 D69): `chain.beef`, a request whose
-/// whole body is a BEEF (the module's transaction check, in the kernel); `chain.reject`, the chain
-/// instance's rejection of a held transaction (a signed request, body {txid, reason}).
+/// The chain module's built-in check (plan-chain-module.md 5.1 D69): `chain.beef`, a request whose
+/// whole body is a BEEF (the module's transaction check, in the kernel). A rejection is the kernel
+/// operation `reject` (plan-chain-instance.md section 11: rejectHere, rejectCheck).
 pub const BEEF_CHECK = "chain.beef";
-pub const REJECT_CHECK = "chain.reject";
 /// A call's result (its stdout) may be this big: a listing, a page of the log.
 const CALL_OUTPUT_LIMIT = 64 << 20;
 
@@ -658,6 +657,8 @@ pub const Runtime = struct {
                         .refused => |x| return .{ .refused = .{ .status = x.status, .code = x.code, .reason = x.reason, .principal = principal } },
                         .verdict => |v| verdict = v,
                     }
+                } else if (std.mem.eql(u8, op, "reject")) {
+                    if (try rt.rejectCheck(a, g, rec.get("payload").?)) |x| return .{ .refused = .{ .status = x.status, .code = x.code, .reason = x.reason, .principal = principal } };
                 } else if (try kernelOpProblem(a, store, op, rec.get("payload").?, principal, row)) |why|
                     return .{ .refused = .{ .status = 400, .code = "ERR_KERNEL_OP", .reason = why, .principal = principal } };
             }
@@ -746,7 +747,7 @@ pub const Runtime = struct {
     /// {pass: {principal?, request?, blocks?}}. Null: passed on (`pkg` updated); else the refusal.
     fn runCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Value, rows: []const dispatch.Row, name: []const u8, row: dispatch.Row, pkg: *Pkg, seed: []const u8, at: i64) !?Refusal {
         try pkg.ran.append(cbor.string(name));
-        if (std.mem.eql(u8, name, BEEF_CHECK) or std.mem.eql(u8, name, REJECT_CHECK)) return rt.chainCheck(a, store, row, pkg, name);
+        if (std.mem.eql(u8, name, BEEF_CHECK)) return rt.chainCheck(a, store, row, pkg, name);
         const what = "check";
         const f = (try resolveFn(a, store, name)) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: no such function (the app's record at <app>/app names no program for it)", .{ what, name }));
         const arg = try checkArg(a, row, pkg);
@@ -805,15 +806,15 @@ pub const Runtime = struct {
     };
 
     /// The chain's recording at a COMMIT: the BEEF's (`tx`, module.recordBeef) or the rejection's
-    /// (module.rejectRecord: the statement is the request record as received, `rc`, with its
-    /// signature).
+    /// (`kernel.reject`, module.rejectRecord: the statement is the request record as received, `rc`,
+    /// with its signature).
     fn chainRecord(rt: *Runtime, a: std.mem.Allocator, r: chainlib.read.Reader, bs: *PendingBlocks, tx: ?Tx, rec: Value, rc: []const u8) !chainlib.module.PartOut {
         _ = rt;
         if (tx) |t| return switch (try chainlib.module.recordBeef(a, r, t.beef, bs.blocks())) {
             .refused => |x| .{ .refused = x },
             .ok => |x| .{ .ok = x.part },
         };
-        const body = switch (try rejectBody(a, rec)) {
+        const body = switch (try rejectBody(a, rec.get("payload").?)) {
             .bad => |why| return .{ .refused = .{ .status = 400, .code = "ERR_BAD_REQUEST", .reason = why } },
             .ok => |b| b,
         };
@@ -828,19 +829,16 @@ pub const Runtime = struct {
         return m.value();
     }
 
-    /// The chain module's built-in checks (plan-chain-module.md 5.2.3, 5.2.5), run in the kernel over
-    /// the chain's reads (chain_peer.zig); a check writes nothing, and nothing it read is a condition
-    /// (the recording at COMMIT is the decision).
-    /// - `chain.beef`: the request's whole body is a BEEF, proven (module.check). Passed: the body is
-    ///   replaced by the BEEF's envelope (KF3: the record as received is not stored, door.received
-    ///   keeps its hash), the BEEF's blocks (its transactions, the nodes its BUMPs reveal, its pointer
-    ///   record) go with the entry (READY.blocks), and READY.tx names the pointer record and the
-    ///   subject; the transactions whose scripts passed are told to the host (its validated set).
-    /// - `chain.reject`: the body {txid: <hex>, reason}; refused when the transaction is not held, or
-    ///   it or a descendant is proven on our chain (module.rejectCheck).
-    /// The chain's refusal is passed on as it is. Every wiring fault — an event row, a second BEEF,
-    /// the row's app not holding the chain service, no chain, a read that failed — is 500 ERR_CHECK,
-    /// nothing kept.
+    /// The chain module's built-in check (plan-chain-module.md 5.2.3), run in the kernel over the
+    /// chain's reads (chain_peer.zig); a check writes nothing, and nothing it read is a condition (the
+    /// recording at COMMIT is the decision). `chain.beef`: the request's whole body is a BEEF, proven
+    /// (module.check). Passed: the body is replaced by the BEEF's envelope (KF3: the record as received
+    /// is not stored, door.received keeps its hash), the BEEF's blocks (its transactions, the nodes its
+    /// BUMPs reveal, its pointer record) go with the entry (READY.blocks), and READY.tx names the
+    /// pointer record and the subject; the transactions whose scripts passed are told to the host (its
+    /// validated set). The chain's refusal is passed on as it is. Every wiring fault — an event row, a
+    /// second BEEF, the row's app not holding the chain service, no chain, a read that failed — is 500
+    /// ERR_CHECK, nothing kept.
     fn chainCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, row: dispatch.Row, pkg: *Pkg, name: []const u8) !?Refusal {
         const no = struct {
             fn f(al: std.mem.Allocator, check_name: []const u8, comptime fmt: []const u8, args: anytype) !Refusal {
@@ -854,15 +852,6 @@ pub const Runtime = struct {
         const ask = rt.peers.chain orelse return try no(a, name, "this host has no chain", .{});
         var reads = chain_peer.Reads{ .ask = .{ .ctx = rt.peers.ctx, .call = ask } };
         const r = reads.reader();
-        if (std.mem.eql(u8, name, REJECT_CHECK)) {
-            const body = try rejectBody(a, pkg.record);
-            const why = switch (body) {
-                .bad => |x| return refusal(400, "ERR_BAD_REQUEST", x),
-                .ok => |b| chainlib.module.rejectCheck(a, r, b.txid) catch |err| return try no(a, name, "the chain: {s}", .{reads.failed orelse @errorName(err)}),
-            };
-            if (why) |x| return .{ .status = x.status, .code = x.code, .reason = x.reason };
-            return null;
-        }
         if (pkg.tx != null) return try no(a, name, "one BEEF per commit", .{});
         const out = chainlib.module.check(a, r, try toChain(a, pkg.record)) catch |err| return try no(a, name, "the chain: {s}", .{reads.failed orelse @errorName(err)});
         if (out.refused) |x| return .{ .status = x.status, .code = x.code, .reason = x.reason };
@@ -884,22 +873,47 @@ pub const Runtime = struct {
         return cbor.decode(a, try chain_peer.cv.encode(a, v)) catch error.BadValue;
     }
 
-    /// The body of a rejection (`chain.reject`): JSON {txid: <64 hex, display order>, reason: <text>}.
-    const RejectBody = union(enum) { ok: struct { txid: [32]u8, reason: []const u8 }, bad: []const u8 };
-    fn rejectBody(a: std.mem.Allocator, rec: Value) !RejectBody {
-        const want = "chain.reject: the body is JSON {\"txid\": <64 hex>, \"reason\": <text>}";
-        const payload: Value = rec.get("payload") orelse return .{ .bad = want };
-        const body = Value.bytesOf(payload.get("body")) orelse return .{ .bad = want };
-        const B = struct { txid: []const u8, reason: []const u8 };
-        const b = std.json.parseFromSliceLeaky(B, a, body, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .bad = want },
+    /// THE REJECTION (`kernel.reject`, plan-chain-instance.md section 11): a request at a kernel row,
+    /// honoured only in the chain instance, the one whose genesis handle is `chain`
+    /// (dispatch.CHAIN_INSTANCE); in any other instance it is refused when called. rejectHere is that
+    /// one rule, asked at CHECK (rejectCheck) and again at COMMIT where the recording is made, so the
+    /// guarantee stands at the write whatever led to it. No refusal at boot or at `kernel.route`.
+    fn rejectHere(g: Value) ?Refusal {
+        if (std.mem.eql(u8, Value.str(g.get("handle")) orelse "", dispatch.CHAIN_INSTANCE)) return null;
+        return refusal(403, "ERR_FORBIDDEN", "kernel.reject: only the chain instance (handle chain) records a rejection");
+    }
+
+    /// CHECK of a rejection: rejectHere; the body (rejectBody); then the chain module's rejectCheck
+    /// over the chain's reads — refused when the transaction is not held (404 ERR_UNKNOWN), or it or
+    /// a descendant is proven on our chain (409 ERR_PROVEN), passed on as it is. No chain, or a read
+    /// that failed: 500 ERR_CHAIN. Nothing written.
+    fn rejectCheck(rt: *Runtime, a: std.mem.Allocator, g: Value, payload: Value) !?Refusal {
+        if (rejectHere(g)) |x| return x;
+        const b = switch (try rejectBody(a, payload)) {
+            .bad => |why| return refusal(400, "ERR_BAD_REQUEST", why),
+            .ok => |b| b,
         };
-        if (b.txid.len != 64 or b.reason.len == 0) return .{ .bad = want };
+        const ask = rt.peers.chain orelse return refusal(500, "ERR_CHAIN", "kernel.reject: this host has no chain");
+        var reads = chain_peer.Reads{ .ask = .{ .ctx = rt.peers.ctx, .call = ask } };
+        const why = chainlib.module.rejectCheck(a, reads.reader(), b.txid) catch |err|
+            return refusal(500, "ERR_CHAIN", try std.fmt.allocPrint(a, "kernel.reject: the chain: {s}", .{reads.failed orelse @errorName(err)}));
+        if (why) |x| return refusal(x.status, x.code, x.reason);
+        return null;
+    }
+
+    /// The body of a rejection, dag-cbor as every kernel operation's: {txid: <64 hex, display
+    /// order>, reason: <text>}.
+    const RejectBody = union(enum) { ok: struct { txid: [32]u8, txid_hex: []const u8, reason: []const u8 }, bad: []const u8 };
+    fn rejectBody(a: std.mem.Allocator, payload: Value) !RejectBody {
+        const want = "kernel.reject: the body is dag-cbor {txid: <64 hex>, reason: <text>}";
+        const body = (try kernelOpBodyOf(a, payload)) orelse return .{ .bad = want };
+        const txid = Value.str(body.get("txid")) orelse return .{ .bad = want };
+        const reason = Value.str(body.get("reason")) orelse return .{ .bad = want };
+        if (txid.len != 64 or reason.len == 0) return .{ .bad = want };
         var t: [32]u8 = undefined;
-        _ = std.fmt.hexToBytes(&t, b.txid) catch return .{ .bad = want };
+        _ = std.fmt.hexToBytes(&t, txid) catch return .{ .bad = want };
         std.mem.reverse(u8, &t);
-        return .{ .ok = .{ .txid = t, .reason = b.reason } };
+        return .{ .ok = .{ .txid = t, .txid_hex = txid, .reason = reason } };
     }
 
     /// What a check is called with (input kind "call", `check: true`; arg dag-cbor): a request's
@@ -1090,8 +1104,8 @@ pub const Runtime = struct {
             try blocks.append(cbor.cidv(c));
         };
         // The chain: the transaction chain.beef proved (READY.tx) — on a request row whose checks
-        // name chain.beef, its pointer record a block READY carries — recorded below; a rejection on
-        // a request row whose checks name chain.reject, recorded from its body.
+        // name chain.beef, its pointer record a block READY carries — recorded below; a rejection at
+        // a `kernel.reject` row, recorded from its body (rejectHere asked again first).
         const names = struct {
             fn f(r: dispatch.Row, which: []const u8) bool {
                 return for (r.checks) |c| {
@@ -1100,7 +1114,7 @@ pub const Runtime = struct {
             }
         }.f;
         const asks_beef = names(row, BEEF_CHECK);
-        const asks_reject = names(row, REJECT_CHECK);
+        const asks_reject = if (row.op) |op| std.mem.eql(u8, op, "reject") else false;
         var tx: ?Tx = null;
         if (ready.get("tx")) |x| if (x != .null) {
             if (!is_request or !asks_beef) return .{ .invalid = "commit: tx: only a request row whose checks name chain.beef names a transaction" };
@@ -1111,7 +1125,6 @@ pub const Runtime = struct {
             tx = .{ .beef = bc, .txid = txid };
         };
         if (asks_beef and tx == null) return .{ .invalid = "commit: the row's chain.beef passed, and READY names no tx" };
-        if (asks_beef and asks_reject) return .{ .invalid = "commit: a row names chain.beef or chain.reject, not both" };
         // door.relied (5.3.5): the fact rows the checks read of other sources (READY.relied), then the
         // chain recording's reliances.
         var relied = std.array_list.Managed(Value).init(a);
@@ -1150,6 +1163,7 @@ pub const Runtime = struct {
         // part write 1 carries into the chain area (its conditions the store's), what it relied on
         // into door.relied. The chain's refusal is this COMMIT's: nothing written.
         var part: ?[]const u8 = null;
+        if (asks_reject) if (rejectHere(rt.genesis.?)) |x| return .{ .refused = x };
         if (tx != null or asks_reject) {
             const ask = rt.peers.chain orelse return .{ .refused = refusal(500, "ERR_CHAIN", "commit: this host has no chain") };
             var reads = chain_peer.Reads{ .ask = .{ .ctx = rt.peers.ctx, .call = ask } };
@@ -1645,15 +1659,32 @@ pub const Runtime = struct {
     ///             domain?}. Refused when root is held already.
     ///   sign      {thread, frame} → {done: {thread, state}} (design 6): the host's answer to a
     ///             signing thread ends it (signCheck at CHECK, signAnswer here).
+    ///   reject    {txid, reason} → {done: {txid, reason}}: a rejection of a held transaction, only in
+    ///             the chain instance (rejectHere, rejectCheck at CHECK); its recording, the chain's
+    ///             part, went on the entry's own write at COMMIT: the step writes nothing more.
     fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, row: dispatch.Row, by: heads.By) !Answer {
         const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
         const done = if (std.mem.eql(u8, op, "claim"))
             try rt.claim(a, row, principal.?, body, by)
+        else if (std.mem.eql(u8, op, "reject"))
+            try rejectDone(a, payload)
         else
             try rt.kernelOpApply(a, op, body, by);
         var m = cbor.MapBuilder.init(a);
         try m.put("done", done);
         return .{ .status = 200, .type = "application/cbor", .body = try cbor.encode(a, m.value()) };
+    }
+
+    /// A rejection's answer, {txid, reason} (its body, checked at CHECK).
+    fn rejectDone(a: std.mem.Allocator, payload: Value) !Value {
+        const b = switch (try rejectBody(a, payload)) {
+            .bad => return error.Cbor,
+            .ok => |b| b,
+        };
+        var m = cbor.MapBuilder.init(a);
+        try m.put("txid", cbor.string(b.txid_hex));
+        try m.put("reason", cbor.string(b.reason));
+        return m.value();
     }
 
     /// A kernel operation's body: the payload's body, dag-cbor (empty: {}); null when it is not.

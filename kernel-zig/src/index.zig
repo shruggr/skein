@@ -207,7 +207,11 @@ pub const Map = enum(u8) {
 /// (`door.read`), every version in order; `door.relied` [{source, name, version, cid}] names every
 /// fact the decision stood on (the chain recording's reliances, the fact rows a check read of
 /// another source). A store made before names raw BEEF blocks and records no reliances.
-pub const FORMAT: i64 = 23;
+/// 24 = the chain instance (plan-chain-instance.md section 11, David, 2026-12-08): a rejection is an
+/// entry at the chain instance's (handle `chain`) kernel row `/kernel/reject` (`kernel.reject`: no
+/// checks; `door.relied` the recording's reliances), honoured only there. A store made before holds the
+/// app `feedback` and rows naming the check `chain.reject`.
+pub const FORMAT: i64 = 24;
 
 /// Why a store written before format 14 is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written before format 14 (its index as trees under a `state` record): refused — this kernel keeps the index as keys beside the log and does not read the older format";

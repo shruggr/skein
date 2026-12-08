@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -20,20 +19,21 @@ import (
 	"github.com/shruggr/skein/gohost/signed"
 )
 
-// The chain instance's handle (as the host makes it: host.ChainInstance) and its rejection row.
+// The chain instance's handle (as the host makes it: host.ChainInstance) and its rejection row
+// (kernel.reject).
 const (
-	feedback   = "feedback"
-	rejectPath = "/reject"
+	chainInstance = "chain"
+	rejectPath    = "/kernel/reject"
 )
 
-// bootFeedback: the chain instance made (once) from gohost/chainimage — its image's own rows and the
-// app `feedback` — with feedback.status granted to k (as the host grants it to the broadcaster's key).
-func (e *env) bootFeedback(k *ec.PrivateKey) {
+// bootChainInstance: the chain instance made (once) from gohost/chainimage — its image's own rows, no
+// apps — with chain.status granted to k (as the host grants it to the broadcaster's key).
+func (e *env) bootChainInstance(k *ec.PrivateKey) {
 	e.t.Helper()
-	if e.booted[feedback] {
+	if e.booted[chainInstance] {
 		return
 	}
-	src, err := e.st.Writer("boot/" + feedback)
+	src, err := e.st.Writer("boot/" + chainInstance)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -44,38 +44,31 @@ func (e *env) bootFeedback(k *ec.PrivateKey) {
 			img = append(img, f)
 		}
 	}
-	conf, _ := json.Marshal(map[string]any{"grants": map[string][]string{"feedback.status": {hex.EncodeToString(k.PubKey().Compressed())}}})
+	conf, _ := json.Marshal(map[string]any{"grants": map[string][]string{"chain.status": {hex.EncodeToString(k.PubKey().Compressed())}}})
 	img = append(img, map[string]any{"path": "etc/config.json", "mode": "100644", "blob": gitBlob(e.t, src, conf)})
-	var app []any
-	for _, p := range []string{"etc/app.json", "bin/feedback.wasm"} {
-		b, err := os.ReadFile(filepath.Join(dir, "app", p))
-		if err != nil {
-			e.t.Fatal(err)
-		}
-		app = append(app, map[string]any{"path": p, "mode": "100644", "blob": gitBlob(e.t, src, b)})
-	}
-	ans, err := e.p.Boot(e.ctx, feedback, src, bootArgs(img, map[string]any{"../app": app}, feedback))
+	ans, err := e.p.Boot(e.ctx, chainInstance, src, bootArgs(img, map[string]any{}, chainInstance))
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	if m, _ := dagcbor.Map(ans); m["entry"] == nil {
 		e.t.Fatalf("not made: %v", m)
 	}
-	e.booted[feedback] = true
+	e.booted[chainInstance] = true
 }
 
-// reject: the broadcaster's rejection of txid as the host sends it (host.Host.Reject): POST /reject
-// {txid, reason}, JSON, signed by k to the chain instance; its CHECK on a view, its COMMIT in a job.
-// → the answer's status and body (the CHECK's refusal, or the COMMIT's answer), and the COMMIT.
+// reject: the broadcaster's rejection of txid as the host sends it (host.Host.Reject): POST
+// /kernel/reject, dag-cbor {txid, reason}, signed by k to the chain instance; its CHECK on a view, its
+// COMMIT in a job. → the answer's status and body (the CHECK's refusal, or the COMMIT's answer: the
+// kernel operation's `done`), and the COMMIT.
 func (e *env) reject(k *ec.PrivateKey, txid chainhash.Hash, reason string) (int64, map[string]any, pool.Committed) {
 	e.t.Helper()
-	e.bootFeedback(k)
+	e.bootChainInstance(k)
 	w, err := wallet.NewCompletedProtoWallet(k)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	body, _ := json.Marshal(map[string]string{"txid": txid.String(), "reason": reason})
-	payload := map[string]any{"method": "POST", "path": rejectPath, "query": "", "headers": map[string]any{"content-type": "application/json"}, "body": body}
+	body := dagcbor.MustEncode(map[string]any{"txid": txid.String(), "reason": reason})
+	payload := map[string]any{"method": "POST", "path": rejectPath, "query": "", "headers": map[string]any{"content-type": "application/cbor"}, "body": body}
 	sig, err := signed.Signature(e.ctx, w, identity, payload)
 	if err != nil {
 		e.t.Fatal(err)
@@ -84,7 +77,7 @@ func (e *env) reject(k *ec.PrivateKey, txid chainhash.Hash, reason string) (int6
 	arrival := map[string]any{"request": map[string]any{"kind": "request", "payload": payload, "signature": sig},
 		"time": []any{int64(1764547200) + n/1000000, (n % 1000000) * 1000}}
 	var r kernel.Reply
-	if err := e.p.View(e.ctx, feedback, func(c *pool.Call) (err error) { r, err = c.Check(arrival); return err }); err != nil {
+	if err := e.p.View(e.ctx, chainInstance, func(c *pool.Call) (err error) { r, err = c.Check(arrival); return err }); err != nil {
 		e.t.Fatal(err)
 	}
 	if r.Error != "" {
@@ -94,7 +87,7 @@ func (e *env) reject(k *ec.PrivateKey, txid chainhash.Hash, reason string) (int6
 		st, _ := ref["status"].(int64)
 		return st, ref, pool.Committed{Reply: r}
 	}
-	c, err := e.commitChecked(feedback, checked{arrival: arrival, reply: r})
+	c, err := e.commitChecked(chainInstance, checked{arrival: arrival, reply: r})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -107,7 +100,8 @@ func (e *env) reject(k *ec.PrivateKey, txid chainhash.Hash, reason string) (int6
 	st, _ := ans["status"].(int64)
 	var out map[string]any
 	if b, ok := ans["body"].([]byte); ok {
-		json.Unmarshal(b, &out)
+		m, _ := dagcbor.Map(b)
+		out, _ = m["done"].(map[string]any)
 	}
 	return st, out, c
 }
@@ -149,7 +143,7 @@ func TestRejectAndProof(t *testing.T) {
 		e.mustCommit("a", beefOf(t, g), g)
 		gc := e.c.Spend(g, 0, 800, nil)
 		e.boot("z")
-		e.bootFeedback(k)
+		e.bootChainInstance(k)
 		e.st.saveOnce("z", func() {
 			if st, body, _ := e.reject(k, *g.TxID(), "REJECTED"); st != 200 {
 				t.Errorf("reject g: %d %v", st, body)
@@ -173,7 +167,7 @@ func TestRejectAndProof(t *testing.T) {
 		// The rejection and its cascade.
 		before := len(e.broadcasts())
 		st, body, _ := e.reject(k, *s.TxID(), "REJECTED")
-		if st != 200 || body["txid"] != s.TxID().String() || body["reason"] != "REJECTED" || body["rejected"] != true {
+		if st != 200 || body["txid"] != s.TxID().String() || body["reason"] != "REJECTED" {
 			t.Fatalf("reject s: %d %v", st, body)
 		}
 		rs := e.wantStatus(s, "rejected")
@@ -185,7 +179,7 @@ func TestRejectAndProof(t *testing.T) {
 		if !ok {
 			t.Fatalf("s: no statement: %v", rs.Fields)
 		}
-		v, err := e.st.View(feedback)
+		v, err := e.st.View(chainInstance)
 		if err != nil {
 			t.Fatal(err)
 		}

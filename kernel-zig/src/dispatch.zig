@@ -46,7 +46,14 @@ pub const Kind = enum { request, event, read };
 
 /// The kernel's operations a request row's handler may name (`kernel.<op>`).
 /// `sign` (design 6): the host's answer to a signing thread (scheduler.zig signCheck, signAnswer).
-pub const kernel_ops = [_][]const u8{ "objects", "head", "route", "grant", "claim", "sign" };
+/// `reject` (plan-chain-instance.md section 11): a rejection of a held transaction, honoured only in
+/// the chain instance (the genesis handle CHAIN_INSTANCE; scheduler.zig rejectHere); its row names
+/// whatever role its image or root gives it.
+pub const kernel_ops = [_][]const u8{ "objects", "head", "route", "grant", "claim", "sign", "reject" };
+
+/// The handle of the one instance that honours `kernel.reject` (and the name of the chain's own
+/// source): elsewhere a reject row is refused when called (403 ERR_FORBIDDEN).
+pub const CHAIN_INSTANCE = "chain";
 
 pub const Row = struct {
     kind: Kind,
@@ -162,7 +169,7 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
     const h = Value.str(v.get("handler")) orelse return try a.dupe(u8, "handler: \"<app>.<fn>\" or \"kernel.<op>\"");
     if (std.mem.startsWith(u8, h, "kernel.")) {
         const op = h["kernel.".len..];
-        if (!isKernelOp(op)) return try std.fmt.allocPrint(a, "handler {s}: a kernel operation is objects, head, route, grant, claim or sign", .{try json.quoted(a, h)});
+        if (!isKernelOp(op)) return try std.fmt.allocPrint(a, "handler {s}: a kernel operation is objects, head, route, grant, claim, sign or reject", .{try json.quoted(a, h)});
         if (kind != .request) return try a.dupe(u8, "handler: a kernel operation is a request row's");
         if (n_checks > 0) return try a.dupe(u8, "checks: a kernel row has none (its operation checks the request itself)");
         const role = Value.str(v.get("role")).?;
@@ -171,6 +178,9 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
         } else if (std.mem.eql(u8, op, "sign")) {
             // Design 6: the instance's own key signs the answer; the kernel checks that sender itself.
             if (!std.mem.eql(u8, role, grants.USER)) return try a.dupe(u8, "role: the sign row names user (the kernel checks the sender is the instance's own key)");
+        } else if (std.mem.eql(u8, op, "reject")) {
+            // The rejection's row names any role its image or root gives it (the chain image's:
+            // chain.status); the kernel honours it only in the chain instance (at CHECK and COMMIT).
         } else if (!std.mem.eql(u8, role, grants.ROOT)) return try std.fmt.allocPrint(a, "role: kernel.{s} is gated by root", .{op});
     } else if (fnRef(h) == null) return try std.fmt.allocPrint(a, "handler {s}: \"<app>.<fn>\" or \"kernel.<op>\"", .{try json.quoted(a, h)});
     if (kind == .request) {

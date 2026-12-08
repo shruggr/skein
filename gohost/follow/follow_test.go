@@ -369,6 +369,40 @@ func TestTable(t *testing.T) {
 	}
 }
 
+// The chain instance (handle `chain`) is nobody's source (plan-chain-instance.md section 11, Q-P4):
+// the source `chain` is the chain's records, so its own emits and its `failed` notice ping no follower
+// of a chain fact; the chain's saves (Changed) still do.
+func TestChainInstanceIsNoSource(t *testing.T) {
+	f, err := New(Config{Pool: &pool.Pool{}, Instances: func() ([]Instance, error) { return nil, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	emit := func(name string) pool.Notice {
+		return pool.Notice{Op: "emit", V: dagcbor.MustEncode(map[string]any{"address": name, "message": map[string]any{"kind": "event", "event": name}, "transport": "fact"})}
+	}
+	f.Notices("x", []pool.Notice{{Op: "emit", V: dagcbor.MustEncode(map[string]any{"address": "app/subscription/chain/chain/tx/1", "message": map[string]any{"kind": "event", "route": "app/on"}, "transport": "fact"})}})
+	if got := f.Following(store.ChainSource, "chain/tx/1"); len(got) != 1 || got[0] != "x app/on" {
+		t.Fatalf("%v", got)
+	}
+	f.queues = map[string]*queue{}
+	f.Notices(store.ChainSource, []pool.Notice{emit("chain/tx/1")})
+	if q := f.queues["x"]; q != nil && len(q.order) > 0 {
+		t.Fatalf("the chain instance's emit pinged a follower of the chain's fact: %v", q.order)
+	}
+	f.Notices(store.ChainSource, []pool.Notice{{Op: "failed"}})
+	if q := f.queues["x"]; q != nil && len(q.order) > 0 {
+		t.Fatalf("the chain instance's failed notice pinged a follower of the chain's fact: %v", q.order)
+	}
+	if q := f.queues[store.ChainSource]; q == nil || !q.reread {
+		t.Fatal("the chain instance's failed notice did not read its own subscriptions again")
+	}
+	f.queues = map[string]*queue{}
+	f.Changed(store.ChainSource, []string{"chain/tx/1"})
+	if q := f.queues["x"]; q == nil || len(q.order) != 1 {
+		t.Fatalf("the chain's save did not ping its follower: %v", f.queues)
+	}
+}
+
 // hold: h's writer turn held (a job on h that waits) until the returned release is called: a ping to h
 // blocks behind it. It returns once the hold has h's turn.
 func (w *world) hold(h string) (release func()) {
