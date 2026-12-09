@@ -22,6 +22,9 @@
 //!               step, stdout the signing thread's identity; from a check, {reject: {status: 418,
 //!               code: "ERR_SIGN", reason: <the import's error>}}; from a read, {status: 200, body:
 //!               dag-cbor {error}}
+//!   srvin       plan-host-events 9: srv(arg's service, path, record) from an in-VM call — from a
+//!               step, stdout "stated"; from a check, {reject: {status: 418, code: "ERR_SRV",
+//!               reason: <the import's error>}}; from a read, {status: 200, body: dag-cbor {error}}
 //! As a step (input kind "step"), by `args.fn`:
 //!   handle      {status: 200, type: "application/cbor", body: dag-cbor {path, caller?, body?}};
 //!               path /spend advances next/spent; path /ping emits the fact next/ping; path /watch
@@ -29,8 +32,9 @@
 //!               /pings emits, for each byte of the body, the fact next/ping {v: <that byte as text>}
 //!               (body "aba": A, B, A under one name in one step), then answers with the step's own
 //!               `events` read of next/ping: {seen: [v of every row], latest: v of the latest row}
-//!               path /follow (the chain slice): body dag-cbor {source, fact, route} → the fact
-//!               next/subscription/<source>/<fact> {route} (route null: the subscription ended);
+//!               path /follow (plan-host-events 9): body dag-cbor {source, fact, route, end?} → the
+//!               service request srv("sub", "<source>/<fact>", {route, end?}) — the kernel's fact
+//!               kernel/srv/sub/<source>/<fact> (end true: that route's subscription ended);
 //!               path /submitfact (S2): body dag-cbor {name: <txid>/<rest…>, beef?: bytes} → the fact
 //!               next/submitting/<name> {beef} (no beef in the body: none in the fact);
 //!               answered as any other path, {path, body}
@@ -57,6 +61,9 @@
 //!               awaited and, resumed, the `resolved` entry answered; a kernel refusal of the call
 //!               answers {error}
 //!   oldwallet   calls the old `wallet` import: answers with what it returned (52: no such import)
+//!   srvstep     plan-host-events 9: srv(<the body, dag-cbor {service, path, record}>) — with the
+//!               row's `incall`, through an in-VM call of this program's `srvin` — answers {stated:
+//!               true} or {error}
 const std = @import("std");
 const cbor = @import("cbor");
 const Value = cbor.Value;
@@ -78,6 +85,7 @@ const sk = struct {
     extern "skein" fn call(prog: [*]const u8, prog_len: u32, func: [*]const u8, func_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn callAs(prog: [*]const u8, prog_len: u32, func: [*]const u8, func_len: u32, name: [*]const u8, name_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn sign(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn srv(service: [*]const u8, service_len: u32, path: [*]const u8, path_len: u32, rec: [*]const u8, rec_len: u32) i32;
     extern "skein" fn wallet(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
 };
 
@@ -92,6 +100,14 @@ fn pingsSeen(a: std.mem.Allocator, latest: bool) []Value {
     const out = a.alloc(Value, rows.array.len) catch fail("oom");
     for (rows.array, out) |r, *o| o.* = (r.get("record") orelse fail("events: no record")).get("v") orelse Value.null;
     return out;
+}
+
+/// srv(q.service, q.path, q.record as dag-cbor): what the import returned.
+fn srvOf(a: std.mem.Allocator, q: Value) i32 {
+    const service = Value.str(q.get("service")) orelse "";
+    const path = Value.str(q.get("path")) orelse "";
+    const r = cbor.encode(a, q.get("record") orelse Value.null) catch fail("encode");
+    return sk.srv(service.ptr, @intCast(service.len), path.ptr, @intCast(path.len), r.ptr, @intCast(r.len));
 }
 
 fn io() std.Io {
@@ -272,17 +288,18 @@ pub fn main() u8 {
             answer(a, m.value());
             return 0;
         }
-        // The chain slice: a subscription stated — body dag-cbor {source, fact, route} (route null: ended)
-        // → the fact next/subscription/<source>/<fact> {route}.
+        // plan-host-events 9: a subscription stated — body dag-cbor {source, fact, route, end?} → the
+        // service request srv("sub", "<source>/<fact>", {route, end?}).
         if (std.mem.eql(u8, path, "/follow")) {
             const body = cbor.decode(a, Value.bytesOf(args.get("body")) orelse fail("/follow: no body")) catch fail("/follow: not dag-cbor");
             const src = Value.str(body.get("source")) orelse fail("/follow: no source");
             const fact = Value.str(body.get("fact")) orelse fail("/follow: no fact");
-            var ev = cbor.MapBuilder.init(a);
-            ev.put("event", cbor.string(std.mem.concat(a, u8, &.{ "next/subscription/", src, "/", fact }) catch fail("oom"))) catch fail("oom");
-            ev.put("route", body.get("route") orelse Value.null) catch fail("oom");
-            const b = cbor.encode(a, ev.value()) catch fail("encode");
-            _ = result(a, sk.emit(b.ptr, @intCast(b.len), &scratch, 0), "emit");
+            var rq = cbor.MapBuilder.init(a);
+            rq.put("route", body.get("route") orelse fail("/follow: no route")) catch fail("oom");
+            if (body.get("end")) |e| rq.put("end", e) catch fail("oom");
+            const r = cbor.encode(a, rq.value()) catch fail("encode");
+            const sp = std.mem.concat(a, u8, &.{ src, "/", fact }) catch fail("oom");
+            if (sk.srv("sub", 3, sp.ptr, @intCast(sp.len), r.ptr, @intCast(r.len)) < 0) fail("srv");
         }
         // S2 (BUILD-pool-services): a submit fact — body dag-cbor {name: <txid>/<rest…>, beef: bytes} →
         // the fact next/submitting/<name> {beef} (the host submits the beef to /next/<rest…> here).
@@ -489,6 +506,26 @@ pub fn main() u8 {
         if (sk.await(t.ptr, @intCast(t.len)) < 0) fail("await");
         fail("await returned");
     }
+    if (std.mem.eql(u8, func, "srvstep")) {
+        const body = Value.bytesOf(args.get("body")) orelse fail("srvstep: no body");
+        if (row.get("incall") != null) {
+            const prog = Value.cidOf(row.get("prog")) orelse fail("the row names no prog");
+            const f = "srvin";
+            const n = sk.call(prog.ptr, @intCast(prog.len), f.ptr, f.len, body.ptr, @intCast(body.len), &scratch, 0);
+            if (n < 0) {
+                answer(a, wrap(a, "error", cbor.string(lastError())));
+                return 0;
+            }
+        } else {
+            const q = cbor.decode(a, body) catch fail("srvstep: not dag-cbor");
+            if (srvOf(a, q) < 0) {
+                answer(a, wrap(a, "error", cbor.string(lastError())));
+                return 0;
+            }
+        }
+        answer(a, wrap(a, "stated", .{ .bool = true }));
+        return 0;
+    }
     if (std.mem.eql(u8, func, "signvia")) {
         if (in.get("resolved")) |rs| {
             answer(a, rs.array[0]);
@@ -602,6 +639,24 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
             var r = cbor.MapBuilder.init(a);
             r.put("status", cbor.int(418)) catch fail("oom");
             r.put("code", cbor.string("ERR_SIGN")) catch fail("oom");
+            r.put("reason", cbor.string(why)) catch fail("oom");
+            write(a, wrap(a, "reject", r.value()));
+        } else {
+            var m = cbor.MapBuilder.init(a);
+            m.put("status", cbor.int(200)) catch fail("oom");
+            m.put("body", .{ .bytes = cbor.encode(a, wrap(a, "error", cbor.string(why))) catch fail("encode") }) catch fail("oom");
+            write(a, m.value());
+        }
+    } else if (std.mem.eql(u8, func, "srvin")) {
+        if (srvOf(a, arg) >= 0) {
+            std.Io.File.stdout().writeStreamingAll(io(), "stated") catch {};
+            return 0;
+        }
+        const why = a.dupe(u8, lastError()) catch fail("oom");
+        if (in.get("check") != null) {
+            var r = cbor.MapBuilder.init(a);
+            r.put("status", cbor.int(418)) catch fail("oom");
+            r.put("code", cbor.string("ERR_SRV")) catch fail("oom");
             r.put("reason", cbor.string(why)) catch fail("oom");
             write(a, wrap(a, "reject", r.value()));
         } else {

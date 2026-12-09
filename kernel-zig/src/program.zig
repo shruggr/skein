@@ -6,11 +6,17 @@
 // the result is held for take(out, cap). n < 0 is an error; error(out, cap)
 // returns its message.
 //
-//   emit(msg, len, out, cap) → n   the one outbound primitive: an event, dag-cbor {event:
-//                                  "broadcast", tx: <cid>, beef?: bytes} | {event: <a name under
-//                                  the app's>, …fields} → the record's CID (binary). Listed on the
-//                                  step's update (`emitted`) and handed to the host when the step
-//                                  ends without error. A message to a key: refused (skein next)
+//   emit(msg, len, out, cap) → n   a fact: dag-cbor {event: <a name under the app's>, …fields} →
+//                                  the record's CID (binary). Listed on the step's update
+//                                  (`emitted`), it lands with the step's write when the step ends
+//                                  without error. A message to a key: refused (skein next)
+//   srv(service, len, path, len, rec, len) → 0   a service request (plan-host-events.md section 9):
+//                                  the kernel states `kernel/srv/<service>/<path>` under its own
+//                                  name, {kind: "event", event, app: "kernel", from: <the calling
+//                                  app>, request: <rec, dag-cbor>}, listed on the step's update as
+//                                  an emitted fact is. No permission check, no answer, no thread.
+//                                  The service is one name segment; the path is not empty. A step
+//                                  and its in-VM callees only; a check, a read or a kernel call: -1
 //   launch(prog, len, args, len, out, cap) → n   a thread of `prog` on the record `args`, kicked
 //                                  off when the step ends (the launcher does not wait) → its origin
 //   await(x, len)                  x a thread's identity (a binary CID) or a fact's name (text):
@@ -81,6 +87,10 @@ pub const Host = struct {
     sign: *const fn (imp: *Imports, frame: []const u8) Err![]const u8,
     /// Emit an event: dag-cbor {event: <name>, …} → its record's CID.
     emit: *const fn (imp: *Imports, message: []const u8) Err![]const u8,
+    /// A service request (plan-host-events.md section 9): the kernel states `kernel/srv/<service>/<path>`
+    /// {from: <the calling app>, request: <the record, dag-cbor>}. No answer. Bound in a step and its
+    /// in-VM callees only.
+    srv: *const fn (imp: *Imports, service: []const u8, path: []const u8, record: []const u8) Err!void,
     /// An in-VM call (#40): run `prog` (a program record) as a function — its
     /// entry with `input()` = {kind: "call", fn, arg, …} — and return what it
     /// wrote to stdout. From a step it is part of the step (its recorded calls,
@@ -411,6 +421,12 @@ pub const Imports = struct {
             },
             .sign => return imp.out(p, try h.sign(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
             .emit => return imp.out(p, try h.emit(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
+            .srv => {
+                const service = try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1]));
+                const path = try imp.alloc.dupe(u8, try imp.strAt(p, a[2], a[3]));
+                try h.srv(imp, service, path, try imp.alloc.dupe(u8, p.slice(a[4], a[5]) catch return error.OutOfMemory));
+                return 0;
+            },
             .call => {
                 const prog = try imp.alloc.dupe(u8, try imp.cidAt(p, a[0], a[1]));
                 const func = try imp.strAt(p, a[2], a[3]);

@@ -193,6 +193,85 @@ pub fn signFact(a: std.mem.Allocator, thread: []const u8) !struct { name: []cons
     return .{ .name = name, .record = rec.value() };
 }
 
+/// Service requests (plan-host-events.md section 9): `kernel/srv/<service>/<path>`, stated by the
+/// kernel for a step's `srv` call (scheduler.zig hSrv). Signing is not one: its facts stay
+/// `kernel/sign/`.
+pub const SRV_FACTS = "kernel/srv/";
+
+pub const SrvFact = union(enum) { ok: struct { name: []const u8, record: Value }, bad: []const u8 };
+
+/// A service request's fact: its name `kernel/srv/<service>/<path>`, its record {kind: "event",
+/// event: <the name>, app: "kernel", from: <the calling app>, request: <the record the app passed>}
+/// — `from` the kernel's to set, the app's own record nested under `request`. `bad`: why the shape is
+/// refused — the service not one name segment (empty, or holding `/`), the path empty, either
+/// holding a NUL, or the name no fact's name (isEventName: an empty segment, a space).
+pub fn srvFact(a: std.mem.Allocator, service: []const u8, path: []const u8, from: []const u8, request: Value) !SrvFact {
+    if (service.len == 0 or std.mem.indexOfScalar(u8, service, '/') != null) return .{ .bad = "srv: the service is one name segment: not empty, no `/`" };
+    if (path.len == 0) return .{ .bad = "srv: the request path is not empty" };
+    if (std.mem.indexOfScalar(u8, service, 0) != null or std.mem.indexOfScalar(u8, path, 0) != null) return .{ .bad = "srv: the service and the request path hold no NUL" };
+    const name = try std.mem.concat(a, u8, &.{ SRV_FACTS, service, "/", path });
+    if (!isEventName(name)) return .{ .bad = try std.fmt.allocPrint(a, "srv: {s} is not a fact's name (a slash path of segments: no empty segment, no space or NUL)", .{name}) };
+    var rec = cbor.MapBuilder.init(a);
+    try rec.put("kind", cbor.string("event"));
+    try rec.put("event", cbor.string(name));
+    try rec.put("app", cbor.string(KERNEL));
+    try rec.put("from", cbor.string(from));
+    try rec.put("request", request);
+    return .{ .ok = .{ .name = name, .record = rec.value() } };
+}
+
+/// The subscription service (plan-host-events.md section 9): its statements are the service
+/// requests `kernel/srv/sub/<source>/<fact>` — no app and no instance in the name. Each statement is
+/// a subscription of its own, naming its route ({route}), or the end of one ({route, end: true});
+/// the newest does not replace the older. Two apps following one fact are two statements under the
+/// one name.
+pub const SUB_SERVICE = "sub";
+
+/// `kernel/srv/sub/<source>/<fact>`.
+pub fn subFactName(a: std.mem.Allocator, source: []const u8, fact: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ SRV_FACTS, SUB_SERVICE, "/", source, "/", fact });
+}
+
+/// One subscription statement: the app that made it, the route it names, whether it ends it.
+pub const Sub = struct { from: []const u8, route: []const u8, end: bool };
+
+/// A subscription statement as its record holds it ({from, request: {route, end?}}), or null when the
+/// record is not one (no `from`, no route text, `end` not true when present).
+pub fn subOf(rec: Value) ?Sub {
+    if (!std.mem.eql(u8, Value.str(rec.get("app")) orelse "", KERNEL)) return null;
+    const from = Value.str(rec.get("from")) orelse return null;
+    const req = rec.get("request") orelse return null;
+    if (req != .map) return null;
+    const route = Value.str(req.get("route")) orelse return null;
+    const end = if (req.get("end")) |e| switch (e) {
+        .bool => |b| b,
+        .null => false,
+        else => return null,
+    } else false;
+    return .{ .from = from, .route = route, .end = end };
+}
+
+test "plan-host-events 9: a service request's fact — kernel/srv/<service>/<path> under the kernel's name, the calling app in `from`, the app's record under `request`; the shape refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r = cbor.MapBuilder.init(a);
+    try r.put("route", cbor.string("txstatus/status"));
+    const f = (try srvFact(a, "sub", "chain/chain/tx/ab", "txstatus", r.value())).ok;
+    try std.testing.expectEqualStrings("kernel/srv/sub/chain/chain/tx/ab", f.name);
+    try std.testing.expectEqualStrings(f.name, indexedName(f.record).?);
+    try std.testing.expectEqualStrings(f.name, try subFactName(a, "chain", "chain/tx/ab"));
+    try std.testing.expectEqual(@as(usize, 5), f.record.map.len);
+    const s = subOf(f.record).?;
+    try std.testing.expectEqualStrings("txstatus", s.from);
+    try std.testing.expectEqualStrings("txstatus/status", s.route);
+    try std.testing.expect(!s.end);
+    try r.put("end", .{ .bool = true });
+    try std.testing.expect(subOf((try srvFact(a, "sub", "x/y", "txstatus", r.value())).ok.record).?.end);
+    for ([_][2][]const u8{ .{ "", "x" }, .{ "a/b", "x" }, .{ "sub", "" }, .{ "s\x00", "x" }, .{ "sub", "x\x00y" }, .{ "sub", "x//y" }, .{ "sub", "x y" }, .{ "sub", "x/" } }) |c|
+        try std.testing.expect(try srvFact(a, c[0], c[1], "app", .null) == .bad);
+}
+
 /// A signing thread's origin (design 6): {kind: "thread", sign: <a BRC-100 request frame>,
 /// launchedBy, input, at, nonce} — no program runs for it; the host's answer ends it.
 pub fn isSignOrigin(o: Value) bool {

@@ -31,11 +31,15 @@
 //                                                                and kernel/request/<address> of an admitted
 //                                                                entry, stated when it is processed at a step
 //                                                                number of its own, index 0, the entry's CID
-//                                                                for the thread: stateFact)
-//   d taken     source ‖ 0 ‖ fact          → {version, entry}    (the chain slice: per source and fact, the
-//                                                                version the last ping entry took — its
-//                                                                door.read — and that entry; a ping is
-//                                                                logged only for a newer version)
+//                                                                for the thread: stateFact; format 25: and
+//                                                                kernel/srv/<service>/<path> of a step's
+//                                                                service request, listed in its `emitted`)
+//   d taken     source ‖ 0 ‖ fact ‖ 0 ‖ route  → {version, entry} (the chain slice: per source, fact and
+//                                                                event route (format 25), the version the
+//                                                                last ping entry at that route took — its
+//                                                                door.read, its name — and that entry; a
+//                                                                ping is logged only for a version newer
+//                                                                than its route took)
 //   o on        name ‖ 0 ‖ seq             → update CID          (0.5.2: the subscriptions the steps made,
 //                                                                on.zig — an `on` puts its update at the name
 //                                                                and its seq, an `off` deletes every key under
@@ -211,7 +215,12 @@ pub const Map = enum(u8) {
 /// entry at the chain instance's (handle `chain`) kernel row `/kernel/reject` (`kernel.reject`: no
 /// checks; `door.relied` the recording's reliances), honoured only there. A store made before holds the
 /// app `feedback` and rows naming the check `chain.reject`.
-pub const FORMAT: i64 = 24;
+/// 25 = host events (plan-host-events.md section 9, David, 2026-12-08): a step's service request is
+/// the kernel's fact `kernel/srv/<service>/<path>` {from, request}, listed on its update; a
+/// subscription is the request `kernel/srv/sub/<source>/<fact>` {route} (each statement one of its
+/// own; {route, end: true} ends it), and the `taken` map is keyed per route (`source ‖ 0 ‖ fact ‖ 0 ‖
+/// route`). A store made before holds `<app>/subscription/` facts and `taken` keys per source and fact.
+pub const FORMAT: i64 = 25;
 
 /// Why a store written before format 14 is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written before format 14 (its index as trees under a `state` record): refused — this kernel keeps the index as keys beside the log and does not read the older format";
@@ -1202,26 +1211,33 @@ pub const Index = struct {
         if (!ok_prev or !ok_n or !ok_time) {
             return .{ .rejected = .{ .reason = .out_of_order, .message = try std.fmt.allocPrint(a, "log: entry #{d} does not extend the tip{s}", .{ n, if (ok_time) "" else " (stamped before it)" }) } };
         }
-        // The chain slice: a ping is logged only for a version newer than the one taken (COMMIT
-        // tests it first); refused here, nothing written.
+        // The chain slice: a ping is logged only for a version newer than the one its route took
+        // (COMMIT tests it first); refused here, nothing written.
         const tk = takenOf(entry);
-        if (tk) |t| if (try ix.takenRead(a, t.source, t.fact)) |held| if (std.mem.order(u8, t.version, held.version) != .gt) {
-            return .{ .rejected = .{ .reason = .already_taken, .message = try std.fmt.allocPrint(a, "log: {s} {s}: the version is not newer than the one this instance took", .{ t.source, t.fact }) } };
+        if (tk) |t| if (try ix.takenRead(a, t.source, t.fact, t.route)) |held| if (std.mem.order(u8, t.version, held.version) != .gt) {
+            return .{ .rejected = .{ .reason = .already_taken, .message = try std.fmt.allocPrint(a, "log: {s} {s}: the version is not newer than the one the route {s} took", .{ t.source, t.fact, t.route }) } };
         };
         const cid = try ix.putValue(a, entry);
         try ix.importEntry(@intCast(n), cid, uniq, tk);
         return .{ .ok = cid };
     }
 
-    /// What a ping entry takes (its door.read): the source, the fact, the version.
+    /// What a ping entry takes (its door.read, at the route its `name` is): the source, the fact,
+    /// the version, the route.
     const TakenOf = struct {
         source: []const u8,
         fact: []const u8,
         version: []const u8,
+        route: []const u8,
         fn key(t: TakenOf, a: std.mem.Allocator) ![]u8 {
-            return cat(a, .{ t.source, &[_]u8{0}, t.fact });
+            return takenKey(a, t.source, t.fact, t.route);
         }
     };
+
+    /// The `taken` map's key (format 25): `source ‖ 0 ‖ fact ‖ 0 ‖ route`.
+    fn takenKey(a: std.mem.Allocator, source: []const u8, fact: []const u8, route: []const u8) ![]u8 {
+        return cat(a, .{ source, &[_]u8{0}, fact, &[_]u8{0}, route });
+    }
 
     fn takenOf(entry: Value) ?TakenOf {
         const r = (entry.get("door") orelse return null).get("read") orelse return null;
@@ -1230,19 +1246,20 @@ pub const Index = struct {
             .source = Value.str(r.get("source")) orelse return null,
             .fact = Value.str(r.get("name")) orelse return null,
             .version = Value.bytesOf(r.get("version")) orelse return null,
+            .route = Value.str(entry.get("name")) orelse return null,
         };
     }
 
-    fn takenRead(ix: *Index, a: std.mem.Allocator, source: []const u8, fact: []const u8) !?storem.Taken {
-        const v = (try ix.mapGet(a, .taken, try cat(a, .{ source, &[_]u8{0}, fact }))) orelse return null;
+    fn takenRead(ix: *Index, a: std.mem.Allocator, source: []const u8, fact: []const u8, route: []const u8) !?storem.Taken {
+        const v = (try ix.mapGet(a, .taken, try takenKey(a, source, fact, route))) orelse return null;
         return .{
             .version = @constCast(Value.bytesOf(v.get("version")) orelse return error.BadIndex),
             .entry = @constCast(Value.cidOf(v.get("entry")) orelse return error.BadIndex),
         };
     }
 
-    fn takenFn(ctx: *anyopaque, a: std.mem.Allocator, source: []const u8, fact: []const u8) anyerror!?storem.Taken {
-        const t = (try self(ctx).takenRead(self(ctx).scratch(), source, fact)) orelse return null;
+    fn takenFn(ctx: *anyopaque, a: std.mem.Allocator, source: []const u8, fact: []const u8, route: []const u8) anyerror!?storem.Taken {
+        const t = (try self(ctx).takenRead(self(ctx).scratch(), source, fact, route)) orelse return null;
         return .{ .version = try a.dupe(u8, t.version), .entry = try a.dupe(u8, t.entry) };
     }
 

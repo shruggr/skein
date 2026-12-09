@@ -12,6 +12,8 @@
 //!            entry: <the fact record's `entry`, when it names one>}, and writes an answer of its own
 //!            on stdout ({status: 299, body "the reaction's"}) — which is never a client's
 //!   fails    a reaction that fails (exit 1)
+//!   follow   plan-host-events 9: body dag-cbor {source, fact, route, end?} → the service request
+//!            srv("sub", "<source>/<fact>", {route, end?}): answers {stated: true} or {error}
 const std = @import("std");
 const cbor = @import("cbor");
 const Value = cbor.Value;
@@ -22,6 +24,7 @@ const sk = struct {
     extern "skein" fn await(x: [*]const u8, len: u32) i32;
     extern "skein" fn emit(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
+    extern "skein" fn srv(service: [*]const u8, service_len: u32, path: [*]const u8, path_len: u32, rec: [*]const u8, rec_len: u32) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
 };
@@ -126,5 +129,21 @@ pub fn main() u8 {
         return 0;
     }
     if (std.mem.eql(u8, func, "fails")) fail("a reaction that fails");
+    if (std.mem.eql(u8, func, "follow")) {
+        const body = cbor.decode(a, Value.bytesOf(args.get("body")) orelse fail("follow: no body")) catch fail("follow: not dag-cbor");
+        const src = Value.str(body.get("source")) orelse fail("follow: no source");
+        const fact = Value.str(body.get("fact")) orelse fail("follow: no fact");
+        var rq = cbor.MapBuilder.init(a);
+        rq.put("route", body.get("route") orelse fail("follow: no route")) catch fail("oom");
+        if (body.get("end")) |e| rq.put("end", e) catch fail("oom");
+        const r = cbor.encode(a, rq.value()) catch fail("encode");
+        const sp = std.mem.concat(a, u8, &.{ src, "/", fact }) catch fail("oom");
+        if (sk.srv("sub", 3, sp.ptr, @intCast(sp.len), r.ptr, @intCast(r.len)) < 0) {
+            answer(a, 200, wrap(a, "error", cbor.string(lastError())));
+            return 0;
+        }
+        answer(a, 200, wrap(a, "stated", .{ .bool = true }));
+        return 0;
+    }
     fail("no such fn");
 }
