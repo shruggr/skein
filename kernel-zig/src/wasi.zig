@@ -215,6 +215,7 @@ pub const Fn = enum {
     events,
     on,
     off,
+    srv,
     take,
     @"error",
 };

@@ -26,8 +26,9 @@
 //! As a step (input kind "step"), by `args.fn`:
 //!   submitted  the submit row's handler: reads its entry's door.tx {beef, txid} (what the kernel kept
 //!              of chain.beef), emits the fact txstatus/tx/<txid hex> {beef: <the BEEF block's CID>},
-//!              states the subscription txstatus/subscription/chain/chain/tx/<txid hex> {route:
-//!              "txstatus/status"}, answers {status: 200, body: dag-cbor {txid: <hex>}}
+//!              states the subscription — the service request srv("sub", "chain/chain/tx/<txid
+//!              hex>", {route: "txstatus/status"}), the kernel's fact kernel/srv/sub/chain/chain/tx/
+//!              <txid hex> — answers {status: 200, body: dag-cbor {txid: <hex>}}
 //!   status     the event row txstatus/status (a ping route): the package {source, name, version,
 //!              cid, record} the kernel read from the chain; emits the fact txstatus/status/<txid
 //!              hex> {status: record.status, height: record.height, version, fact: <the record's CID>}
@@ -50,6 +51,7 @@ const sk = struct {
     extern "skein" fn get(cid: [*]const u8, cid_len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn put(data: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn emit(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn srv(service: [*]const u8, service_len: u32, path: [*]const u8, path_len: u32, rec: [*]const u8, rec_len: u32) i32;
     extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn await(x: [*]const u8, len: u32) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
@@ -158,9 +160,10 @@ pub fn main() u8 {
         f.put("beef", tx.get("beef") orelse Value.null) catch fail("oom");
         emit(a, f.value());
         var s = cbor.MapBuilder.init(a);
-        s.put("event", cbor.string(std.mem.concat(a, u8, &.{ "txstatus/subscription/chain/chain/tx/", txid }) catch fail("oom"))) catch fail("oom");
         s.put("route", cbor.string(ROUTE)) catch fail("oom");
-        emit(a, s.value());
+        const sb = cbor.encode(a, s.value()) catch fail("encode");
+        const sp = std.mem.concat(a, u8, &.{ "chain/chain/tx/", txid }) catch fail("oom");
+        if (sk.srv("sub", 3, sp.ptr, @intCast(sp.len), sb.ptr, @intCast(sb.len)) < 0) fail("srv");
         var b = cbor.MapBuilder.init(a);
         b.put("txid", cbor.string(txid)) catch fail("oom");
         answer(a, 200, b.value());

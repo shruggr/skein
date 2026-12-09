@@ -43,9 +43,14 @@
 //
 // Later work is exactly three imports: `launch` (a thread kicked off; the launcher does not wait),
 // `await(x)` (x a fact's name, or a thread's identity: the step ends at the call; THIS thread resumes,
-// once) and `on(name, fn)` (a function of the app stepped on each fact of that name). A step's way
-// out is `emit`: a fact under the emitting app's name — handed to the host once the step is committed. Nothing outside
-// is asked mid-step. Key work (design 6) is a launched thread: `sign(frame)` opens a signing thread
+// once) and `on(name, fn)` (a function of the app stepped on each fact of that name). A step states
+// facts: `emit`, a fact under the emitting app's name, and `srv(service, path, record)`, a service
+// request the kernel states under its own name, `kernel/srv/<service>/<path>` (srvFact: no permission
+// check, no answer, no thread). Both are listed on the step's update and land with its write; the
+// kernel hands nothing to the host — the host's store indexes what a write saves (plan-host-events.md
+// section 9). Nothing outside is asked mid-step. A subscription is the service request `sub`:
+// `kernel/srv/sub/<source>/<fact>` {route}, each statement one subscription of its own (pingCheck).
+// Key work (design 6) is a launched thread: `sign(frame)` opens a signing thread
 // whose request is the kernel's fact `kernel/sign/<the thread>`; the host's answer comes in as an
 // entry at the kernel row `/kernel/sign`, checked by the kernel (signed by the instance's own key,
 // for a thread still waiting, a signature it can verify verified), and ends the thread.
@@ -127,12 +132,6 @@ const sign_calls = [_]brc100.Op{ .get_public_key, .encrypt, .decrypt, .create_hm
 /// derivation needs the private key, or the wallet's error), recorded as the host's answer.
 const sign_verdicts = [_][]const u8{ "verified", "failed", "host" };
 
-/// What the host carries out (#65, #119): an event a step emitted — `transport` "event",
-/// `address` its name (the record's `event`), `message` the record's dag-cbor. `place` (#148; 0.8.0): its
-/// place — the instance's step number of the update listing it (`s`), the record's index in that
-/// update's `emitted` (`i`), the thread's origin — carried beside the record, never in it. No
-/// message to a key goes out (SPEC 5: out of this cut).
-pub const Outgoing = struct { message: []const u8, transport: []const u8, address: []const u8, place: ?Place = null };
 pub const Place = @import("store.zig").Place;
 
 /// The peers the runtime calls out to (all optional; a replay has none).
@@ -142,9 +141,6 @@ pub const Peers = struct {
     /// one key lookup (the sender's derived key; the kernel verifies the signature itself), and
     /// nothing else (key work of a program is a signing thread, design 6).
     wallet: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, frame: []const u8) anyerror![]u8 = null,
-    /// An event for the host to carry out, handed over once the step that emitted it is committed.
-    /// Nothing comes back here. Absent (replay): nothing goes out.
-    emit: ?*const fn (ctx: *anyopaque, out: Outgoing) void = null,
     say: ?*const fn (ctx: *anyopaque, line: []const u8) void = null,
     /// 0.9.1: a monotonic clock (ns), read around a step only for the duration on its log line —
     /// never into an update, a record, an event, the in-step clock or anything a replay reads.
@@ -232,18 +228,11 @@ pub const Runtime = struct {
     /// (nothing of it written); from then on this runtime writes nothing more — `kick` does nothing,
     /// and COMMIT (and the host's start, drain and append) answer it until the kernel is closed.
     failed: ?anyerror = null,
-    /// Catching up (a rebuild under way, index.zig): the entries are the log's own, processed once
-    /// already — nothing they emit or answer goes out again.
-    replaying: bool = false,
 
     stepping: std.StringHashMap(void),
     /// A field for the next program step's input: `event` (a fact a thread awaited by name) or
     /// `resolved` (the thread a thread awaited came to rest). Set by the waker, taken by stepBody.
     step_extra: ?cbor.Entry = null,
-    /// Events for the host to carry out (gpa-owned copies), handed over after the next commit
-    /// (Q-T6). A save that fails or loses a condition drops them all: nothing a rolled-back write
-    /// raised leaves the kernel.
-    outbox: std.array_list.Managed(Outgoing),
     /// What the request entry being processed answered (COMMIT reads it once the step ran): a kernel
     /// operation's answer, or the request's thread (gpa-owned; replaced by the next).
     answered: ?Answered = null,
@@ -276,7 +265,6 @@ pub const Runtime = struct {
             .peers = peers,
             .life = std.heap.ArenaAllocator.init(gpa),
             .stepping = std.StringHashMap(void).init(gpa),
-            .outbox = std.array_list.Managed(Outgoing).init(gpa),
         };
         return rt;
     }
@@ -362,7 +350,7 @@ pub const Runtime = struct {
     /// WP-K9: only the threads with no update yet — resume_ steps nothing else; reading every thread
     /// that rests (errored ones never leave) made a start cost the instance's history. Into the
     /// write the next kick saves (`resuming` until it is saved). Design 6: a signing thread waiting
-    /// for its answer is among them — its request handed to the host again (resume_).
+    /// for its answer is among them — it goes on waiting (resume_).
     fn resumeUnstepped(rt: *Runtime) void {
         var arena = std.heap.ArenaAllocator.init(rt.gpa);
         defer arena.deinit();
@@ -376,70 +364,25 @@ pub const Runtime = struct {
 
     const isEvent = logm.isEvent;
 
-    /// Queue an event for the host (#65, #119): transport "event", address the record's `event`;
-    /// `message` the record's dag-cbor. `place`: the record's place in the log (`deliver`: its own
-    /// position in the update that listed it).
-    fn handOverEvent(rt: *Runtime, a: std.mem.Allocator, c: []const u8, m: Value, place: ?Place) !void {
-        if (rt.peers.emit == null) return;
-        const bytes = (try rt.store.bytes(a, c)) orelse return;
-        const name = Value.str(m.get("event")) orelse return;
-        try rt.outbox.append(.{
-            .message = try rt.gpa.dupe(u8, bytes),
-            .transport = try rt.gpa.dupe(u8, "event"),
-            .address = try rt.gpa.dupe(u8, name),
-            .place = if (place) |p| .{ .s = p.s, .i = p.i, .thread = try rt.gpa.dupe(u8, p.thread) } else null,
-        });
-    }
-
     /// Design 2d: a thread finishing is a fact — the fact the index stated for the thread's last
-    /// update `uc` (log.zig threadFact: finished or errored) handed to the host as every fact is,
-    /// after the save that holds it; design 2e: and set going through the one launching path as any
-    /// fact (launchFor: the instance's `on` and `await(<name>)`), under the entry `ctx`.
+    /// update `uc` (log.zig threadFact: finished or errored); design 2e: set going through the one
+    /// launching path as any fact (launchFor: the instance's `on` and `await(<name>)`), under the
+    /// entry `ctx`.
     fn threadFactOut(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, origin: []const u8, uc: []const u8) !void {
         const u = try rt.getOrNotFound(a, uc);
         const f = (try logm.threadFact(a, origin, uc, u)) orelse return;
         const c = try cbor.cidOfValue(a, f.record);
-        try rt.handOverEvent(a, c, f.record, f.place);
         _ = try rt.launchFor(a, ctx, .{ .cid = c, .name = f.name, .place = f.place }, null);
-    }
-
-    fn freeOut(rt: *Runtime, e: Outgoing) void {
-        rt.gpa.free(e.message);
-        rt.gpa.free(e.transport);
-        rt.gpa.free(e.address);
-        if (e.place) |p| rt.gpa.free(p.thread);
-    }
-
-    /// What is in the outbox goes to the host, in the order it was raised: after a commit, so
-    /// nothing leaves before the step that emitted it is durable.
-    fn flushOutbox(rt: *Runtime) void {
-        const items = rt.outbox.toOwnedSlice() catch return;
-        defer rt.gpa.free(items);
-        for (items) |o| {
-            if (!rt.stopped) if (rt.peers.emit) |f| f(rt.peers.ctx, o);
-            rt.freeOut(o);
-        }
-    }
-
-    /// WP-K2: what is in the outbox is dropped, nothing emitted (a save failed or lost a
-    /// condition: the steps that raised it are not durable).
-    fn discardOutbox(rt: *Runtime) void {
-        const items = rt.outbox.toOwnedSlice() catch return;
-        defer rt.gpa.free(items);
-        for (items) |o| rt.freeOut(o);
     }
 
     pub fn stop(rt: *Runtime) void {
         rt.stopped = true;
     }
 
-    /// Free the runtime (the host closes an instance). Stopped first;
-    /// what the outbox still held is dropped.
+    /// Free the runtime (the host closes an instance). Stopped first.
     pub fn deinit(rt: *Runtime) void {
         rt.stop();
-        rt.flushOutbox();
         rt.clearAnswered();
-        rt.outbox.deinit();
         rt.stepping.deinit();
         rt.life.deinit();
         rt.gpa.destroy(rt);
@@ -537,31 +480,35 @@ pub const Runtime = struct {
 
     /// The chain slice: the kernel's own check of a ping (I-11: before the app's checks; it cannot be
     /// skipped). The host's word only wakes the route; the kernel reads the rest itself:
-    /// - this instance's latest `<app>/subscription/<source>/<fact>` (app: the route's handler's) names
-    ///   `route` = the arrival's name — else 403 ERR_NOT_SUBSCRIBED (none, ended with `route: null`, or
-    ///   another route);
+    /// - the subscription: every statement in this instance under `kernel/srv/sub/<source>/<fact>`
+    ///   (log.zig subFactName; each statement a subscription of its own, never "the latest replaces
+    ///   the older"). Of those made by the app of the route's handler (`from`), the latest that names
+    ///   `route` = the arrival's name is a live one (log.zig subOf) — else 403 ERR_NOT_SUBSCRIBED
+    ///   (none, or that one ends the route);
     /// - the version it delivers, read from its source (`events` with `source`): the version AFTER the
-    ///   one this instance took last (the `taken` map), so every version is taken, in order, each its
-    ///   own entry (plan-chain-module 5.1 D73); with none taken, the fact's latest (Q-E) — none, or no
-    ///   such source: 404 ERR_NO_FACT; no version after the one taken: 409 ERR_NOT_NEWER.
+    ///   one this route took last (the `taken` map, per source, fact and route), so every version is
+    ///   taken by each route, in order, each its own entry (plan-chain-module 5.1 D73); with none
+    ///   taken, the fact's latest (Q-E) — none, or no such source: 404 ERR_NO_FACT; no version after
+    ///   the one taken: 409 ERR_NOT_NEWER.
     /// The package the app's checks and the handler get: {source, name, version, cid, record} (the
     /// record inline); the record's block is kept with the entry (READY.blocks, door.blocks).
     fn pingCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, row: dispatch.Row, route: []const u8, p: Ping, pkg: *Pkg) !PingOut {
         _ = rt;
         const app = (dispatch.fnRef(row.handler orelse "") orelse return .{ .refused = refusal(500, "ERR_CHECK", "the event row names no handler of an app") }).app;
-        const sub = try std.fmt.allocPrint(a, "{s}/subscription/{s}/{s}", .{ app, p.source, p.fact });
-        const subs = try store.events(a, .{ .name = sub, .latest = true });
+        const sub = try logm.subFactName(a, p.source, p.fact);
+        var live: ?bool = null;
+        for (try store.events(a, .{ .name = sub })) |r| {
+            const s = logm.subOf((try store.get(a, r.record)) orelse return error.NotFound) orelse continue;
+            if (std.mem.eql(u8, s.from, app) and std.mem.eql(u8, s.route, route)) live = !s.end;
+        }
         const not = struct {
             fn f(al: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !PingOut {
                 return .{ .refused = refusal(403, "ERR_NOT_SUBSCRIBED", try std.fmt.allocPrint(al, fmt, args)) };
             }
         }.f;
-        if (subs.len == 0) return not(a, "{s}: no subscription {s}", .{ route, sub });
-        const srec = (try store.get(a, subs[subs.len - 1].record)) orelse return error.NotFound;
-        const to = srec.get("route") orelse Value.null;
-        if (to == .null) return not(a, "{s}: the subscription {s} is ended", .{ route, sub });
-        if (!std.mem.eql(u8, Value.str(to) orelse "", route)) return not(a, "{s}: the subscription {s} names another route", .{ route, sub });
-        const taken = try store.taken(a, p.source, p.fact);
+        if (live == null) return not(a, "{s}: no subscription {s} of {s} names it", .{ route, sub, app });
+        if (!live.?) return not(a, "{s}: the subscription {s} of {s} is ended", .{ route, sub, app });
+        const taken = try store.taken(a, p.source, p.fact, route);
         const rows = if (taken) |t|
             try store.sourceEvents(a, .{ .source = p.source, .name = p.fact, .after_version = t.version, .limit = 1 })
         else
@@ -1351,9 +1298,8 @@ pub const Runtime = struct {
         }
     }
 
-    /// The write's end: committed, the outbox handed over; or (a failure, kept in `failed`, a
-    /// condition lost, or a pointer another writer moved first) rolled back, nothing emitted or
-    /// answered.
+    /// The write's end: committed; or (a failure, kept in `failed`, a condition lost, or a pointer
+    /// another writer moved first) rolled back, nothing of it stated or answered.
     fn save(rt: *Runtime) void {
         if (rt.failed == null) rt.store.commit() catch |err| {
             rt.failed = err;
@@ -1366,10 +1312,7 @@ pub const Runtime = struct {
                 rt.say("runtime: another writer moved the instance's position first; nothing of this write is written", .{})
             else
                 rt.say("runtime: the write failed: {s}; nothing of it is written; this kernel writes nothing more", .{@errorName(err)});
-            rt.discardOutbox();
-            return;
         }
-        if (rt.replaying) rt.discardOutbox() else rt.flushOutbox();
     }
 
     /// Design 2b-2: after `save`, a write refused because another writer moved `log` or `cursor`
@@ -1392,12 +1335,10 @@ pub const Runtime = struct {
     }
 
     /// A rebuild under way (index.zig): each entry the log holds beyond the index, indexed and
-    /// processed, one write each — the log's own entries, processed once already: nothing emitted or
-    /// answered again.
+    /// processed, one write each — the log's own entries, processed once already: they state again
+    /// exactly the facts they stated, and nothing is answered.
     pub fn catchUp(rt: *Runtime) void {
         if (rt.failed != null or rt.stopped) return;
-        rt.replaying = true;
-        defer rt.replaying = false;
         while (true) {
             const more = rt.store.adoptTail() catch |err| {
                 rt.failed = err;
@@ -1610,8 +1551,8 @@ pub const Runtime = struct {
     /// requestFactName: the row's key, a request or read row's path, an event row's name), its record
     /// {kind: "event", event, app: "kernel", entry} stated when the entry is processed, before
     /// anything of it runs, at a step number of its own (the next), index 0, the entry's CID for the
-    /// thread (store.zig stateFact). Handed to the host after the save as every fact is. Null (a
-    /// line said, nothing stated) when the address makes no fact's name.
+    /// thread (store.zig stateFact). Null (a line said, nothing stated) when the address makes no
+    /// fact's name.
     fn requestFact(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, row: dispatch.Row) !?Fact {
         const name = (try logm.requestFactName(a, row.key)) orelse {
             rt.say("{s}: the route's address {s} makes no fact's name; no fact stated", .{ short(a, ctx.cid), row.key });
@@ -1620,7 +1561,6 @@ pub const Runtime = struct {
         const place = Place{ .s = (try rt.store.lastStep()) + 1, .i = 0, .thread = ctx.cid };
         const rec = try logm.requestFact(a, name, ctx.cid);
         const c = try rt.store.stateFact(a, name, rec, place);
-        try rt.handOverEvent(a, c, rec, place);
         return .{ .cid = c, .name = name, .place = place };
     }
 
@@ -1966,38 +1906,24 @@ pub const Runtime = struct {
     /// Design 6: a signing thread opened (the step that launched it ended) — no program runs. Its
     /// request for the host is stated: the fact `kernel/sign/<the thread>` {thread} (log.zig
     /// signFact: a pointer to the origin, whose `sign` is the frame), at a step number of its own,
-    /// handed to the host after the save and set going through the one launching path as any fact.
-    /// It waits with no update (the `unstepped` range) until its answer's entry ends it (signAnswer).
+    /// and set going through the one launching path as any fact. It waits with no update (the
+    /// `unstepped` range) until its answer's entry ends it (signAnswer).
     fn signOut(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, ctx: Ctx) !void {
         if ((try rt.tipOf(a, origin)) != null) return;
         const f = try logm.signFact(a, origin);
         const place = Place{ .s = (try rt.store.lastStep()) + 1, .i = 0, .thread = origin };
         const c = try rt.store.stateFact(a, f.name, f.record, place);
-        try rt.handOverEvent(a, c, f.record, place);
         rt.say("{s} signing: asked ({s})", .{ short(a, origin), f.name });
         _ = try rt.launchFor(a, ctx, .{ .cid = c, .name = f.name, .place = place }, null);
     }
 
-    /// Design 6: a signing thread still waiting at a start — its request handed to the host again
-    /// (the fact as stated; nothing written, nothing stepped). No timeout and no count: the host
-    /// answers it again, and a second answer is refused at CHECK.
-    fn signAgain(rt: *Runtime, a: std.mem.Allocator, origin: []const u8) !void {
-        const f = try logm.signFact(a, origin);
-        const rows = try rt.store.events(a, .{ .name = f.name, .latest = true });
-        if (rows.len == 0) return;
-        const r = rows[rows.len - 1];
-        const rec = (try rt.store.get(a, r.record)) orelse return;
-        try rt.handOverEvent(a, r.record, rec, r.place);
-        rt.say("{s} signing: asked again (waiting at start)", .{short(a, origin)});
-    }
-
     // ------------------------------------------------------------ facts (0.5.2: on; await on a name)
 
-    /// The events a step emitted go out (#65, #119), in order: each handed to the host after the
-    /// commit, and each fact (log.zig indexedName) set going through the one launching path
+    /// The facts a step stated (its `emitted`: what it emitted, and the service requests it made,
+    /// `srv`), in order: each fact (log.zig indexedName) set going through the one launching path
     /// (launchFor: every subscription to its name, then every thread awaiting it). A function of the
-    /// update and the state, so replay steps the same threads (and hands nothing over: it has no
-    /// host). Each event's place is in `update`, the step's own update, never the thread's tip: #148,
+    /// update and the state, so replay steps the same threads. Nothing is handed to the host: its
+    /// store indexes what the write saves. Each event's place is in `update`, the step's own update, never the thread's tip: #148,
     /// 0.8.0, the update's step number (`ord`) and the event's OWN position in its `emitted` —
     /// `emitted` here is that list, whole and in order (`stepBody` lists `st.emitted` on the update and
     /// returns the same slice), so a record listed twice in one step (a fact emitted again,
@@ -2009,7 +1935,6 @@ pub const Runtime = struct {
             if (rt.stopped) return;
             const m = rt.store.getOpt(a, mc) orelse continue;
             const place: ?Place = if (ord) |o| .{ .s = @intCast(o), .i = @intCast(k), .thread = thread } else null;
-            try rt.handOverEvent(a, mc, m, place);
             if (logm.indexedName(m)) |name| if (place) |p| {
                 _ = try rt.launchFor(a, ctx, .{ .cid = mc, .name = name, .place = p }, null);
             };
@@ -2149,11 +2074,12 @@ pub const Runtime = struct {
     }
 
     /// A thread the last process left with no update (launched, its first step never ended): stepped
-    /// now. A waiting thread waits for what it awaits.
+    /// now. A waiting thread waits for what it awaits; a signing thread (design 6) for its answer —
+    /// its request is a saved fact, `kernel/sign/<the thread>`, which the host's store indexed.
     fn resume_(rt: *Runtime, a: std.mem.Allocator, origin: []const u8) !void {
         const o = try rt.getOrNotFound(a, origin);
         if ((try rt.tipOf(a, origin)) != null) return;
-        if (logm.isSignOrigin(o)) return rt.signAgain(a, origin);
+        if (logm.isSignOrigin(o)) return;
         const p = rt.programOf(a, o) catch return;
         rt.say("{s} {s}: stepping (interrupted before its first step ended)", .{ short(a, origin), Value.str(p.get("name")).? });
         try rt.run(a, origin);
@@ -2207,7 +2133,7 @@ pub const Runtime = struct {
         children: std.array_list.Managed(Value),
         /// The program running now (the thread's, and under it each in-VM callee): its write scope.
         progs: std.array_list.Managed(Running),
-        /// The events the step emitted, in order: listed on its update, handed over when it ends without error.
+        /// The facts the step stated (`emit`, `srv`), in order: listed on its update when it ends without error.
         emitted: std.array_list.Managed([]const u8),
         /// 0.8.0: each CID in `emitted` → its index there (the first listing). The once-per-step
         /// guard of a record that is not a fact; a fact is listed again
@@ -2280,11 +2206,11 @@ pub const Runtime = struct {
             after_rested = r.rested;
             after_awaits = r.awaits;
         }
-        // What the step emitted goes out.
+        // What the step stated is set going (its `on` and `await(<name>)`).
         if (after_emitted.len > 0 and !rt.stopped) try rt.deliver(a, ctx, origin, after_update, after_emitted);
-        // Design 2d: the thread finished or errored — its fact (stated by the index with the update)
-        // goes out after the step's own, once this write is saved; design 2e: and steps the
-        // instance's `on` and `await(<name>)` of it, as any fact.
+        // Design 2d: the thread finished or errored — its fact (stated by the index with the update,
+        // after the step's own); design 2e: it steps the instance's `on` and `await(<name>)` of it,
+        // as any fact.
         if (after_rested and after_update.len > 0 and !rt.stopped) try rt.threadFactOut(a, ctx, origin, after_update);
         // What it launched runs (the launcher does not wait for it).
         for (after_launched) |c| try rt.run(a, c);
@@ -2405,6 +2331,7 @@ pub const Runtime = struct {
             .advance = hAdvance,
             .sign = hSign,
             .emit = hEmit,
+            .srv = hSrv,
             .call = hCall,
             .callAs = hCallAs,
             .events = hEvents,
@@ -2730,8 +2657,8 @@ pub const Runtime = struct {
     }
 
     /// The `emit` import (#65, #119; SPEC 5): a fact {event: <a name under the emitting app's>,
-    /// …fields} → the record's CID. Listed on the update and handed to the host once the step is committed;
-    /// no signature, no signer call. A message to a key is out of this cut (SPEC 5): refused.
+    /// …fields} → the record's CID. Listed on the update, it lands with the step's write; no
+    /// signature, no signer call. A message to a key is out of this cut (SPEC 5): refused.
     fn hEmit(imp: *program.Imports, msg: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
         const m = cbor.decode(st.a, msg) catch return imp.failWith("emit: the message is not dag-cbor");
@@ -2762,6 +2689,27 @@ pub const Runtime = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
         return listEvent(st, imp, rec);
+    }
+
+    /// The `srv` import (plan-host-events.md section 9): a service request. The kernel states the fact
+    /// `kernel/srv/<service>/<path>` under its own name (log.zig srvFact): {kind: "event", event: <the
+    /// name>, app: "kernel", from: <the calling app>, request: <the record passed>} — `from` the app of
+    /// the program running now (the thread's, or an in-VM callee's), never set by the caller. Listed
+    /// on the update like an emitted fact, so a replay and a rebuild derive it from the log as they
+    /// derive emitted facts; its place in the instance's log is its version. No permission check: any
+    /// installed app may ask any service, and the kernel knows no list of services. No answer, no
+    /// thread. Only the shape is refused: the service one name segment, not empty; the path not
+    /// empty; neither with a NUL; the name a fact's name (log.zig isEventName); the record dag-cbor.
+    fn hSrv(imp: *program.Imports, service: []const u8, path: []const u8, record: []const u8) program.Err!void {
+        const st = stepOf(imp);
+        const a = st.a;
+        const app = (try callingApp(st, imp)) orelse return imp.failWith("srv: the calling program is not installed (an app's program), so it makes no service request");
+        const req = cbor.decode(a, record) catch return imp.failWith("srv: the record is not dag-cbor");
+        const f = switch (try logm.srvFact(a, service, path, app, req)) {
+            .ok => |x| x,
+            .bad => |why| return imp.failWith(why),
+        };
+        _ = try listEvent(st, imp, f.record);
     }
 
     /// Put an event record and list it on the update: a record that is not a fact once
@@ -3093,6 +3041,7 @@ pub const Runtime = struct {
         .advance = cAdvance,
         .sign = cSign,
         .emit = cEmit,
+        .srv = cSrv,
         .call = cCall,
         .callAs = cCallAs,
         .events = cEvents,
@@ -3153,6 +3102,10 @@ pub const Runtime = struct {
     /// A kernel call sends nothing: only a step emits.
     fn cEmit(imp: *program.Imports, _: []const u8) program.Err![]const u8 {
         return imp.failWith("emit: a kernel call sends nothing (emit from a step)");
+    }
+    /// A kernel call states nothing: a service request is made by a step.
+    fn cSrv(imp: *program.Imports, _: []const u8, _: []const u8, _: []const u8) program.Err!void {
+        return imp.failWith("srv: not in a check or a read (a service request is made by a step)");
     }
     fn cOn(imp: *program.Imports, _: []const u8, _: []const u8) program.Err!void {
         return readOnly(imp, "on");

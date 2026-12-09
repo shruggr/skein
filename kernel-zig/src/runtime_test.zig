@@ -14,6 +14,7 @@ const grants = @import("grants.zig");
 const logm = @import("log.zig");
 const tree = @import("tree.zig");
 const Store = @import("store.zig").Store;
+const storem = @import("store.zig");
 const authfetch = @import("authfetch.zig");
 const signer = @import("signer.zig");
 const session = @import("session.zig");
@@ -554,10 +555,6 @@ const World = struct {
     prog: []const u8 = "",
     lines: std.array_list.Managed([]u8),
     n: i64 = 1,
-    /// WP-K2: emit notices counted (a test sets `rt.peers.emit = World.emit_`).
-    emits: usize = 0,
-    /// B1: the emit notices themselves, in order (their message, address and place).
-    notices: std.ArrayListUnmanaged(scheduler.Outgoing) = .empty,
     /// The stand-in for the host's half of the chain (`Peers.chain`: the module's reads; ChainHost).
     chain: ChainHost,
 
@@ -565,34 +562,38 @@ const World = struct {
         return w.arena.allocator();
     }
 
-    /// Design 2d: the notices of threads' facts (`kernel/thread/…`) the host was handed, from the
-    /// `from`th notice on.
-    fn threadFactNotices(w: *World, from: usize) ![]scheduler.Outgoing {
-        var out: std.ArrayListUnmanaged(scheduler.Outgoing) = .empty;
-        for (w.notices.items[from..]) |o| if (std.mem.startsWith(u8, o.address, logm.THREAD_FACTS)) try out.append(w.a(), o);
+    // plan-host-events.md section 9: the kernel hands no fact to the host — the host's store indexes
+    // what a write saves. What the instance stated is read from its event index.
+
+    /// The instance's step number now: every fact stated later has a greater place `s`.
+    fn mark(w: *World) !i64 {
+        return w.store().lastStep();
+    }
+
+    /// Every fact the instance stated after the step number `since` (`mark`), in place order — the
+    /// order it stated them.
+    fn stated(w: *World, since: i64) ![]storem.EventRow {
+        var out: std.ArrayListUnmanaged(storem.EventRow) = .empty;
+        for (try w.store().events(w.a(), .{ .name = "", .prefix = true })) |r| if (r.place.s > since) try out.append(w.a(), r);
         return out.items;
     }
 
-    /// Design 2d: the notices of `thread`'s fact `kernel/thread/<thread>` the host was handed.
+    /// How many facts the instance holds stated.
+    fn facts(w: *World) !usize {
+        return (try w.stated(0)).len;
+    }
+
+    /// Design 2d: threads' facts (`kernel/thread/…`) stated after the step number `since`.
+    fn threadFactsSince(w: *World, since: i64) ![]storem.EventRow {
+        var out: std.ArrayListUnmanaged(storem.EventRow) = .empty;
+        for (try w.stated(since)) |r| if (std.mem.startsWith(u8, r.name, logm.THREAD_FACTS)) try out.append(w.a(), r);
+        return out.items;
+    }
+
+    /// Design 2d: how many times `thread`'s fact `kernel/thread/<thread>` is stated.
     fn threadFacts(w: *World, thread: []const u8) !usize {
         const name = try std.mem.concat(w.a(), u8, &.{ logm.THREAD_FACTS, try cidm.format(w.a(), thread) });
-        var n: usize = 0;
-        for (w.notices.items) |o| if (std.mem.eql(u8, o.address, name)) {
-            n += 1;
-        };
-        return n;
-    }
-    fn emit_(ctx: *anyopaque, o: scheduler.Outgoing) void {
-        const w: *World = @ptrCast(@alignCast(ctx));
-        w.emits += 1;
-        const al = w.a();
-        const kept: scheduler.Outgoing = .{
-            .message = al.dupe(u8, o.message) catch return,
-            .transport = al.dupe(u8, o.transport) catch return,
-            .address = al.dupe(u8, o.address) catch return,
-            .place = if (o.place) |p| .{ .s = p.s, .i = p.i, .thread = al.dupe(u8, p.thread) catch return } else null,
-        };
-        w.notices.append(al, kept) catch {};
+        return (try w.store().events(w.a(), .{ .name = name })).len;
     }
     fn say(ctx: *anyopaque, line: []const u8) void {
         const w: *World = @ptrCast(@alignCast(ctx));
@@ -1327,7 +1328,7 @@ test "skein next: an event checked and committed; its row's handler runs (the ch
     defer r.deinit();
     const w = r.w;
     const a = w.a();
-    try follow(w, "chain", "chain/tip", S("next/ev"), "fe1");
+    try follow(w, "chain", "chain/tip", "next/ev", "fe1");
     _ = try r.chain.putFact(a, "chain/tip", try be8(a, 1), try chainRec(a, "chain/tip", &.{.{ "height", cbor.int(7) }}));
     const c = try w.rt.check(a, try pingArrival(w, "next/ev", "chain", "chain/tip"));
     try testing.expect(c == .ready);
@@ -1543,11 +1544,10 @@ test "skein next: await on a thread — the launcher awaits the thread it launch
     try testing.expectEqualStrings("child", Value.bytesOf((try bodyOf(a, c.answer)).get("resolved")).?);
 }
 
-test "skein next: await on a fact's name — the thread resumes once when the fact lands; the host hears its thread's fact (design 2d)" {
+test "skein next: await on a fact's name — the thread resumes once when the fact lands; its thread's fact is stated (design 2d)" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
     const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "w1"));
     try testing.expectEqualStrings("waiting", c.state);
     try testing.expect(c.answer == null);
@@ -1561,45 +1561,43 @@ test "skein next: await on a fact's name — the thread resumes once when the fa
     try testing.expectEqual(@as(usize, 1), try w.threadFacts(c.thread.?));
 }
 
-test "Q-T6: what a COMMIT raised leaves only after its save — a waiting request woken by an entry whose write loses a condition (-3, again store) or fails: its thread's fact is not handed over and nothing is emitted; the commit that lands hands it over once, its emits with it" {
+test "Q-T6: what a COMMIT stated lands only with its save — a waiting request woken by an entry whose write loses a condition (-3, again store) or fails: its thread's fact is not stated and no fact is; the commit that lands states it once, the step's facts with it" {
     // again store: rolled back in place; the same arrival checked and committed again answers it once.
     {
         const w = try world(true);
         defer w.deinit();
         const a = w.a();
-        w.rt.peers.emit = World.emit_;
         const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "q1"));
         try testing.expectEqualStrings("waiting", c.state);
-        // Design 2e: what the waiting request's own processing raised (its request fact) is out.
-        const e0 = w.emits;
+        // Design 2e: what the waiting request's own processing stated (its request fact) is saved.
+        const e0 = try w.facts();
         const arr = try w.arrival(try signedBy(a, kk().stranger, "/ping", "", "q2"), 0);
         const ck = try w.rt.check(a, arr);
         w.mem.condition_lost = true;
         try expectAgain(try w.commit(ck.ready), .store);
         try testing.expectEqual(@as(usize, 0), try w.threadFacts(c.thread.?));
-        try testing.expectEqual(e0, w.emits);
+        try testing.expectEqual(e0, try w.facts());
         try testing.expectEqualStrings("waiting", (try w.rt.answerOf(a, c.thread.?)).state);
         const o = try w.commit((try w.rt.check(a, arr)).ready);
         try testing.expect(o == .committed);
         try testing.expectEqual(@as(usize, 1), try w.threadFacts(c.thread.?));
-        try testing.expect(w.emits >= 2);
+        try testing.expect(try w.facts() >= e0 + 2);
     }
-    // A failed save (the store refuses the write): nothing answered, nothing emitted.
+    // A failed save (the store refuses the write): nothing answered, nothing stated.
     {
         const w = try world(true);
         defer w.deinit();
         const a = w.a();
-        w.rt.peers.emit = World.emit_;
         const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "q6"));
         try testing.expectEqualStrings("waiting", c.state);
-        const e0 = w.emits;
+        const e0 = try w.facts();
         const ck = try w.check(try signedBy(a, kk().stranger, "/ping", "", "q7"));
         w.mem.refuse_at = w.mem.moved.items.len;
         w.mem.refuse_with = error.Store;
         const o = try w.commit(ck.ready);
         try testing.expect(o == .failed);
         try testing.expectEqual(@as(usize, 0), try w.threadFacts(c.thread.?));
-        try testing.expectEqual(e0, w.emits);
+        try testing.expectEqual(e0, try w.facts());
     }
 }
 
@@ -1615,17 +1613,15 @@ fn vsOf(a: std.mem.Allocator, xs: []const Value) ![]const u8 {
     return out.items;
 }
 
-test "B1: a fact emitted again in one step is listed again when its name's latest differs — A, B, A ends with A in the step's own read, the index, a replay and a rebuild; the host's notices carry three places in order; A, A lists once" {
+test "B1: a fact emitted again in one step is listed again when its name's latest differs — A, B, A ends with A in the step's own read, the index (three places in order), a replay and a rebuild; A, A lists once" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
     // A subscription to the name, and a thread awaiting it.
     _ = try w.arrive(try signedBy(a, kk().stranger, "/on", "", "b1"));
     const waiting = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "b2"));
     try testing.expectEqualStrings("waiting", waiting.state);
     const lines0 = w.lines.items.len;
-    const n0 = w.notices.items.len;
 
     // A, B, A in one step: the step's own read sees three rows, the latest A.
     const c = try w.arrive(try signedBy(a, kk().stranger, "/pings", "aba", "b3"));
@@ -1654,17 +1650,6 @@ test "B1: a fact emitted again in one step is listed again when its name's lates
     try testing.expectEqual(@as(usize, 1), last.len);
     try testing.expectEqual(@as(i64, 2), last[0].place.i);
     try testing.expectEqualStrings("a", pingV((try s.get(a, last[0].record)).?));
-
-    // The host's notices: three next/ping events, places strictly increasing, the third A.
-    var notes: std.ArrayListUnmanaged(scheduler.Outgoing) = .empty;
-    for (w.notices.items[n0..]) |o| if (std.mem.eql(u8, o.address, "next/ping")) try notes.append(a, o);
-    try testing.expectEqual(@as(usize, 3), notes.items.len);
-    for (notes.items, 0..) |o, i| {
-        const p = o.place.?;
-        try testing.expectEqual(all[0].place.s, p.s);
-        try testing.expectEqual(@as(i64, @intCast(i)), p.i);
-        try testing.expectEqualStrings(if (i == 1) "b" else "a", pingV(try cbor.decode(a, o.message)));
-    }
 
     // The subscription: stepped once per listing, three times, in order — its head ends at A's record.
     var ran: usize = 0;
@@ -1741,7 +1726,7 @@ const Kern = struct {
     }
 
     fn writerPeers(w: *World) scheduler.Peers {
-        return .{ .ctx = w, .wallet = World.wallet_, .emit = World.emit_, .say = World.say, .chain = World.chain_ };
+        return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain = World.chain_ };
     }
     fn viewPeers(w: *World) scheduler.Peers {
         return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain = World.chain_ };
@@ -2027,28 +2012,27 @@ fn otherWriterMoves(a: std.mem.Allocator, m: *Mem) ![]u8 {
     return a.dupe(u8, m.ptr().?);
 }
 
-test "design 2b-2 (G2): a COMMIT on a writer another writer moved past (its entry saved and processed) — this writer processes only up to its own tip, so nothing of the other's runs here; write 1 finds the slot taken: again slot, nothing written, nothing emitted, the position taken in; the same READY placed again lands after the other's entry, processed once; the kernel goes on" {
+test "design 2b-2 (G2): a COMMIT on a writer another writer moved past (its entry saved and processed) — this writer processes only up to its own tip, so nothing of the other's runs here; write 1 finds the slot taken: again slot, nothing written, nothing stated, the position taken in; the same READY placed again lands after the other's entry, processed once; the kernel goes on" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
     const c = try w.check(try signedBy(a, kk().stranger, "/ping", "", "k2e1")); // its step emits a fact
     try testing.expect(c == .ready);
     const theirs = try otherWriterMoves(a, &w.mem);
     const moves = w.mem.moved.items.len;
     const keys = try keyDump(a, w.mem.backend());
-    const emits = w.emits;
+    const facts = try w.facts();
     try expectAgain(try w.commit(c.ready), .slot);
     try testing.expect(w.rt.failed == null);
     try testing.expectEqual(moves, w.mem.moved.items.len);
     try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
-    try testing.expectEqual(emits, w.emits);
+    try testing.expectEqual(facts, try w.facts());
     const o = try w.commit(c.ready);
     try testing.expect(o == .committed);
     try testing.expect(w.rt.failed == null);
     try testing.expectEqualSlices(u8, theirs, Value.cidOf((try w.store().get(a, o.committed.entry)).?.get("prev")).?);
     try testing.expectEqualSlices(u8, o.committed.entry, w.mem.ptr().?);
-    try testing.expectEqual(emits + 3, w.emits); // its request's fact (design 2e), its step's fact, then its thread's (design 2d)
+    try testing.expectEqual(facts + 3, try w.facts()); // its request's fact (design 2e), its step's fact, then its thread's (design 2d)
     const at = try atPointer(a, &w.mem);
     const tn = Value.intOf((try w.store().get(a, at.tip)).?.get("n")).?;
     try testing.expectEqual(@as(i64, @intCast(tn + 1)), at.cursor);
@@ -2130,13 +2114,13 @@ test "WP-K2: a store failure at the entry save ends the writer — nothing of it
     try testing.expect(x.mem.keys.batch == null); // the write's keys dropped
 }
 
-test "WP-K2: a COMMIT whose write 1 is refused writes nothing — no entry, no processing, nothing emitted; a fresh writer's COMMIT of the same READY lands the entry, then its processing" {
+test "WP-K2: a COMMIT whose write 1 is refused writes nothing — no entry, no processing, nothing stated; a fresh writer's COMMIT of the same READY lands the entry, then its processing" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
     const tip = try a.dupe(u8, w.mem.ptr().?);
     const keys = try keyDump(a, w.mem.backend());
+    const facts = try w.facts();
     const c = try w.check(try signedBy(a, kk().stranger, "/ping", "", "k2p1"));
     const moves = w.mem.moved.items.len;
     w.mem.refuse_at = moves;
@@ -2147,19 +2131,17 @@ test "WP-K2: a COMMIT whose write 1 is refused writes nothing — no entry, no p
     try testing.expectEqual(moves, w.mem.moved.items.len);
     try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
     try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
-    try testing.expectEqual(@as(usize, 0), w.emits);
+    try testing.expectEqual(facts, try w.facts());
 
-    // A fresh writer: the same READY commits — the entry saved, then processed (its fact emitted then).
+    // A fresh writer: the same READY commits — the entry saved, then processed (its facts stated then).
     var k = Kern{ .run = w.run };
-    var peers = Kern.writerPeers(w);
-    peers.emit = World.emit_;
-    try testing.expect((try k.openWriter(w.mem.backend(), peers)) == null);
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
     defer k.close();
     const o3 = try k.rt().commit(a, c.ready);
     try testing.expect(o3 == .committed);
     try testing.expectEqualSlices(u8, tip, Value.cidOf((try k.store().get(a, o3.committed.entry)).?.get("prev")).?);
     try testing.expectEqualSlices(u8, o3.committed.entry, w.mem.ptr().?);
-    try testing.expect(w.emits >= 1);
+    try testing.expect((try k.store().events(a, .{ .name = "", .prefix = true })).len > facts);
     try testing.expectEqual(moves + 1, w.mem.moved.items.len);
 }
 
@@ -2213,13 +2195,13 @@ fn rowsWith(a: std.mem.Allocator, more: []const Value) ![]const Value {
     return rs.items;
 }
 
-test "design 2c (T0) — nothing of the handler runs before the entry's save: a COMMIT whose write 1 loses a condition (-3) answers again store with the handler run ZERO times, nothing written, named or emitted; a lost condition reruns only the check, and the commit that lands runs the handler ONCE" {
+test "design 2c (T0) — nothing of the handler runs before the entry's save: a COMMIT whose write 1 loses a condition (-3) answers again store with the handler run ZERO times, nothing written, named or stated; a lost condition reruns only the check, and the commit that lands runs the handler ONCE" {
     const w = try submitWorld(true);
     defer w.deinit();
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
     const tip = try a.dupe(u8, w.mem.ptr().?);
     const keys = try keyDump(a, w.mem.backend());
+    const facts = try w.facts();
     const arr = try w.arrival(try plain(a, "/submitcounted", try w.beef(0)), 0);
     const c = try w.rt.check(a, arr);
     try testing.expect(c == .ready);
@@ -2230,7 +2212,7 @@ test "design 2c (T0) — nothing of the handler runs before the entry's save: a 
     try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
     try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
     try testing.expectEqual(@as(usize, 0), w.mem.parts.items.len);
-    try testing.expectEqual(@as(usize, 0), w.emits);
+    try testing.expectEqual(facts, try w.facts());
     try testing.expect(w.rt.failed == null);
     // Only the check runs again (the chain's reads asked again); the commit lands; the handler runs once.
     const asked2 = w.chain.asked.items.len;
@@ -2258,14 +2240,12 @@ test "design 2c (T0) — nothing of the handler runs before the entry's save: a 
     try testing.expect(w.rt.failed != null);
 }
 
-test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transaction (write 1); a failure of its processing (write 2) leaves it saved and unprocessed: ERR_NOT_PROCESSED naming the entry, the writer stopped, nothing answered; the next writer's start processes it ONCE (not twice), its thread's fact (design 2d) handed to the host then; its keys equal a kernel's that never stopped, and a replay's and a rebuild's (one process path)" {
+test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transaction (write 1); a failure of its processing (write 2) leaves it saved and unprocessed: ERR_NOT_PROCESSED naming the entry, the writer stopped, nothing answered; the next writer's start processes it ONCE (not twice), its thread's fact (design 2d) stated then; its keys equal a kernel's that never stopped, and a replay's and a rebuild's (one process path)" {
     const w = try submitWorld(true);
     defer w.deinit();
     const v = try submitWorld(true);
     defer v.deinit();
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
-    v.rt.peers.emit = World.emit_;
     const arr = try w.arrival(try plain(a, "/submitcounted", try w.beef(0)), 0);
     const c = try w.rt.check(a, arr);
     const before = try atPointer(a, &w.mem);
@@ -2285,10 +2265,10 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
     const at = try atPointer(a, &w.mem);
     try testing.expectEqualSlices(u8, entry, at.tip);
     try testing.expectEqual(before.cursor, at.cursor);
-    // The handler ran in write 2, which failed: nothing of it saved, answered or emitted.
+    // The handler ran in write 2, which failed: nothing of it saved, answered or stated.
     try testing.expectEqual(@as(usize, 1), runs(w));
-    const facts0 = w.notices.items.len;
-    try testing.expectEqual(@as(usize, 0), (try w.threadFactNotices(0)).len);
+    const facts0 = try w.mark();
+    try testing.expectEqual(@as(usize, 0), (try w.threadFactsSince(0)).len);
     // O-7: this writer is stopped — a later COMMIT answers the failure, writing nothing; nothing skips the entry.
     try testing.expect(w.rt.failed != null);
     const later = try w.commit((try w.rt.check(a, try w.arrival(try plain(a, "/proven", "later"), 0))).ready);
@@ -2308,10 +2288,10 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
     try testing.expectEqual(@as(usize, 2), runs(w));
     try testing.expectEqual(before.cursor + 1, (try atPointer(a, &w.mem)).cursor);
     try testing.expectEqualSlices(u8, entry, w.mem.ptr().?);
-    // The request's thread finished: its fact (design 2d) handed to the host, once.
-    const facts = try w.threadFactNotices(facts0);
+    // The request's thread finished: its fact (design 2d) stated, once.
+    const facts = try w.threadFactsSince(facts0);
     try testing.expectEqual(@as(usize, 1), facts.len);
-    const thread = facts[0].place.?.thread;
+    const thread = facts[0].place.thread;
     try testing.expectEqualSlices(u8, entry, Value.cidOf((try w.store().get(a, thread)).?.get("input")).?);
     {
         var k = Kern{ .run = w.run };
@@ -2323,7 +2303,7 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
         k.rt().kick();
     }
     try testing.expectEqual(@as(usize, 2), runs(w));
-    try testing.expectEqual(@as(usize, 1), (try w.threadFactNotices(facts0)).len);
+    try testing.expectEqual(@as(usize, 1), (try w.threadFactsSince(facts0)).len);
     // The same arrival on a kernel that never stopped: the same entry, the same keys and pointers.
     const ov = try v.commit((try v.rt.check(a, arr)).ready);
     try testing.expect(ov == .committed);
@@ -2364,11 +2344,10 @@ test "design 2c (T0) — a handler's error is its own saved state: the entry and
     try testing.expectEqual(@as(i64, @intCast(n + 1)), (try atPointer(a, &w.mem)).cursor);
 }
 
-test "design 2c (T0) — a request returns to its client when its thread completes: at once (the COMMIT's own answer, for a handler and for a launcher whose child finishes in the same turn: the handler's runnable steps run right after write 1), and after a pause (COMMIT waiting, no answer; its thread's fact, design 2d, handed to the host when a later entry's processing is saved)" {
+test "design 2c (T0) — a request returns to its client when its thread completes: at once (the COMMIT's own answer, for a handler and for a launcher whose child finishes in the same turn: the handler's runnable steps run right after write 1), and after a pause (COMMIT waiting, no answer; its thread's fact, design 2d, stated when a later entry's processing is saved)" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
     const now = try w.arrive(try signedBy(a, kk().stranger, "/user", "now", "ra1"));
     try testing.expectEqualStrings("finished", now.state);
     try testing.expectEqual(@as(i128, 200), now.answer.?.status);
@@ -2440,7 +2419,6 @@ test "T1 (G4, Q-T3): await ends the step at the call — what the program does a
     const w = try threadWorld();
     defer w.deinit();
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
     const c = try w.arrive(try signedBy(a, kk().stranger, "/launch-emit", "", "g4"));
     try testing.expectEqualStrings("finished", c.state);
     const u = try updatesOf(w.store(), a, c.thread.?);
@@ -2448,7 +2426,13 @@ test "T1 (G4, Q-T3): await ends the step at the call — what the program does a
     try testing.expectEqualStrings("waiting", Value.str(u[0].get("state")).?);
     try testing.expectEqual(@as(usize, 1), u[0].get("launched").?.array.len);
     try testing.expectEqual(@as(usize, 1), u[0].get("emitted").?.array.len);
-    try testing.expect(w.emits >= 1);
+    // The fact it emitted before the await is stated.
+    const ec = Value.cidOf(u[0].get("emitted").?.array[0]).?;
+    var stated = false;
+    for (try w.stated(0)) |r| if (std.mem.eql(u8, r.record, ec)) {
+        stated = true;
+    };
+    try testing.expect(stated);
     // The head the fixture moves after `await` (and its answer there) never happened.
     try testing.expect((try w.head("next/after-await")) == null);
     try testing.expect((try bodyOf(a, c.answer)).get("launched") == null);
@@ -3668,19 +3652,27 @@ test "chain module (K-3): a replay of a log with submit entries, and a rebuild i
 
 // ---------------------------------------------------------------- the chain slice: subscriptions and the ping (K-4)
 //
-// A subscription is a fact the app emits, `<app>/subscription/<source>/<fact>` {route}; the host's
-// word {name: <route>, event: {source, fact}} only wakes the route. The kernel's own check (before the
-// app's) reads the subscription, then the fact from its source, and takes it only when newer than the
-// version this instance took last (the `taken` map, written with the entry).
+// A subscription is a service request (plan-host-events.md section 9): the app calls `srv("sub",
+// "<source>/<fact>", {route})` and the kernel states `kernel/srv/sub/<source>/<fact>` {from: <the app>,
+// request: {route}} — each statement one subscription of its own; {route, end: true} ends that route's.
+// The host's word {name: <route>, event: {source, fact}} only wakes the route. The kernel's own check
+// (before the app's) reads the statements, then the fact from its source, and takes it only when newer
+// than the version that route took last (the `taken` map, per route, written with the entry).
 
-/// The app `next` states (route a text) or ends (route null) a subscription, by a /follow request.
-fn follow(w: *World, source: []const u8, fact: []const u8, route: Value, nonce: []const u8) !void {
+/// The app `next` states a subscription (or, `end`, ends its route's) by a /follow request.
+fn followAs(w: *World, source: []const u8, fact: []const u8, route: []const u8, end: bool, nonce: []const u8) !void {
     const a = w.a();
     var b = cbor.MapBuilder.init(a);
     try b.put("source", S(source));
     try b.put("fact", S(fact));
-    try b.put("route", route);
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/follow", try cbor.encode(a, b.value()), nonce));
+    try b.put("route", S(route));
+    if (end) try b.put("end", .{ .bool = true });
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/follow", try cbor.encode(a, b.value()), nonce));
+    try testing.expectEqualStrings("finished", c.state);
+}
+
+fn follow(w: *World, source: []const u8, fact: []const u8, route: []const u8, nonce: []const u8) !void {
+    return followAs(w, source, fact, route, false, nonce);
 }
 
 /// A ping: {name: <route>, event: {source, fact}, time}.
@@ -3726,9 +3718,9 @@ test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer com
     const a = w.a();
     const tx = "chain/tx/ab";
     try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx)), 403, "ERR_NOT_SUBSCRIBED");
-    try follow(w, "chain", tx, S("next/heard"), "f1");
+    try follow(w, "chain", tx, "next/heard", "f1");
     try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx)), 404, "ERR_NO_FACT");
-    try follow(w, "nobody", tx, S("next/heard"), "f2");
+    try follow(w, "nobody", tx, "next/heard", "f2");
     try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "nobody", tx)), 404, "ERR_NO_FACT");
     // Version 1: READY names what it read and carries the record; COMMIT writes it.
     const r1 = try r.chain.putFact(a, tx, try be8(a, 1), try chainRec(a, tx, &.{.{ "status", S("pending") }}));
@@ -3752,7 +3744,7 @@ test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer com
     try testing.expectEqualSlices(u8, try be8(a, 1), Value.bytesOf(pkg.get("version")).?);
     // door.received: the ping as it arrived.
     try testing.expect(d1.get("received") != null);
-    const tk = (try w.store().taken(a, "chain", tx)).?;
+    const tk = (try w.store().taken(a, "chain", tx, "next/heard")).?;
     try testing.expectEqualSlices(u8, try be8(a, 1), tk.version);
     try testing.expectEqualSlices(u8, o1.committed.entry, tk.entry);
     // The same version again: 409 at CHECK.
@@ -3774,21 +3766,21 @@ test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer com
     try testing.expect(late == .refused);
     try testing.expectEqualStrings("already-taken", late.refused.code.?);
     try testing.expectEqualSlices(u8, tip, try w.tip());
-    try testing.expectEqualSlices(u8, try be8(a, 2), (try w.store().taken(a, "chain", tx)).?.version);
+    try testing.expectEqualSlices(u8, try be8(a, 2), (try w.store().taken(a, "chain", tx, "next/heard")).?.version);
     const c3 = try w.rt.check(a, pb);
     try testing.expectEqualSlices(u8, try be8(a, 3), Value.bytesOf(c3.ready.get("read").?.get("version")).?);
     try testing.expect((try w.commit(c3.ready)) == .committed);
     try refusedAs(try w.rt.check(a, pb), 409, "ERR_NOT_NEWER");
-    try testing.expectEqualSlices(u8, try be8(a, 3), (try w.store().taken(a, "chain", tx)).?.version);
+    try testing.expectEqualSlices(u8, try be8(a, 3), (try w.store().taken(a, "chain", tx, "next/heard")).?.version);
     // Another route than the subscription names; an app check refusing after the kernel's passed.
     _ = try r.chain.putFact(a, tx, try be8(a, 4), try chainRec(a, tx, &.{.{ "status", S("mined") }}));
     try refusedAs(try w.rt.check(a, try pingArrival(w, "next/ev", "chain", tx)), 403, "ERR_NOT_SUBSCRIBED");
-    try follow(w, "chain", tx, S("next/heardno"), "f3");
+    try follow(w, "chain", tx, "next/heardno", "f3");
     try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heardno", "chain", tx)), 418, "ERR_NO");
-    // Ended: a later version of the subscription with route null.
-    try follow(w, "chain", tx, .null, "f4");
+    // Ended: a later statement that ends the route.
+    try followAs(w, "chain", tx, "next/heardno", true, "f4");
     try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heardno", "chain", tx)), 403, "ERR_NOT_SUBSCRIBED");
-    try testing.expectEqualSlices(u8, try be8(a, 3), (try w.store().taken(a, "chain", tx)).?.version);
+    try testing.expectEqualSlices(u8, try be8(a, 3), (try w.store().taken(a, "chain", tx, "next/heard")).?.version);
 }
 
 test "chain slice (K-4): a ping from another instance — its fact's version is its place; taken the same way" {
@@ -3796,18 +3788,18 @@ test "chain slice (K-4): a ping from another instance — its fact's version is 
     defer r.deinit();
     const w = r.w;
     const a = w.a();
-    try follow(w, "peer", "next/ping", S("next/heard"), "fp1");
+    try follow(w, "peer", "next/ping", "next/heard", "fp1");
     _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "pq1"));
     try land(w, try pingArrival(w, "next/heard", "peer", "next/ping"));
-    const v1 = (try w.store().taken(a, "peer", "next/ping")).?.version;
+    const v1 = (try w.store().taken(a, "peer", "next/ping", "next/heard")).?.version;
     try testing.expect(v1.len > 16);
     try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "peer", "next/ping")), 409, "ERR_NOT_NEWER");
     _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "pq2"));
     try land(w, try pingArrival(w, "next/heard", "peer", "next/ping"));
-    try testing.expect(std.mem.order(u8, (try w.store().taken(a, "peer", "next/ping")).?.version, v1) == .gt);
+    try testing.expect(std.mem.order(u8, (try w.store().taken(a, "peer", "next/ping", "next/heard")).?.version, v1) == .gt);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 24 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 25 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -3824,7 +3816,7 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     const seg = try withField(a, base, "event", try row(a, &.{ .{ "source", S("a/b") }, .{ "fact", S("chain/tip") } }));
     try testing.expect((try w.rt.check(a, seg)) == .invalid);
     // A READY of a ping without its read.
-    try follow(w, "chain", "chain/tip", S("next/heard"), "g1");
+    try follow(w, "chain", "chain/tip", "next/heard", "g1");
     _ = try r.chain.putFact(a, "chain/tip", try be8(a, 1), try chainRec(a, "chain/tip", &.{.{ "height", cbor.int(1) }}));
     const c = try w.rt.check(a, try pingArrival(w, "next/heard", "chain", "chain/tip"));
     try testing.expect((try w.commit(try withField(a, c.ready, "read", null))) == .invalid);
@@ -3832,7 +3824,7 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 24), (try cbor.decode(a, f)).int);
+    try testing.expectEqual(@as(i128, 25), (try cbor.decode(a, f)).int);
     // A store of format 22 (before the chain module: the BEEF a raw block, no door.relied) is
     // refused, nothing read of it (plan-chain-module Q-H: no migration).
     w.mem.keys.begin();
@@ -3857,7 +3849,7 @@ test "chain slice (K-4): a replay of a log with submit and ping entries, and a r
     const w = r.w;
     const a = w.a();
     _ = try w.arrive(try plain(a, "/submit", try w.beef(0)));
-    try follow(w, "chain", "chain/tx/01", S("next/heard"), "h1");
+    try follow(w, "chain", "chain/tx/01", "next/heard", "h1");
     _ = try r.chain.putFact(a, "chain/tx/01", try be8(a, 1), try chainRec(a, "chain/tx/01", &.{.{ "status", S("pending") }}));
     try land(w, try pingArrival(w, "next/heard", "chain", "chain/tx/01"));
     _ = try r.chain.putFact(a, "chain/tx/01", try be8(a, 2), try chainRec(a, "chain/tx/01", &.{.{ "status", S("mined") }}));
@@ -3867,7 +3859,207 @@ test "chain slice (K-4): a replay of a log with submit and ping entries, and a r
     try w.expectReplayAndRebuildSame();
     try testing.expectEqual(asked, w.chain.asked.items.len);
     try testing.expectEqual(reads, r.chain.rows);
-    try testing.expectEqualSlices(u8, try be8(a, 2), (try w.store().taken(a, "chain", "chain/tx/01")).?.version);
+    try testing.expectEqualSlices(u8, try be8(a, 2), (try w.store().taken(a, "chain", "chain/tx/01", "next/heard")).?.version);
+}
+
+// ---------------------------------------------------------------- plan-host-events.md section 9: the general service call
+//
+// `srv(service, path, record)`: the kernel states `kernel/srv/<service>/<path>` under its own name,
+// {kind: "event", event, app: "kernel", from: <the calling app>, request: <the record>}, listed on the
+// step's update as an emitted fact is. No permission check, no answer, no thread. A subscription is
+// the request `sub`; each statement is one of its own, per route.
+
+fn srvRows(a: std.mem.Allocator) ![]const Value {
+    const T = Value{ .bool = true };
+    var rs = std.array_list.Managed(Value).init(a);
+    try rs.appendSlice(try readRows(a));
+    try rs.appendSlice(&.{
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srv") }, .{ "role", S("user") }, .{ "handler", S("next.main.srvstep") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srvcall") }, .{ "role", S("user") }, .{ "handler", S("next.main.srvstep") }, .{ "incall", T } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srvcheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.srvin"}) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/srvread") }, .{ "role", S("anyone") }, .{ "handler", S("next.main.srvin") } }),
+        // The second app, `listen`: it states subscriptions of its own and takes deliveries at its route.
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/listen-follow") }, .{ "role", S("user") }, .{ "handler", S("listen.listen.follow") } }),
+        try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("listen/heard") }, .{ "handler", S("listen.listen.heard") } }),
+    });
+    return rs.items;
+}
+
+/// A world with `next` and `listen` installed, reading the sources `chain` and `peer`.
+fn srvWorld() !ReadWorld {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    return ReadWorld.with(try World.initWith(testing.allocator, try srvRows(arena.allocator()), true, &.{"listen"}));
+}
+
+/// A srv request body {service, path, record}.
+fn srvBody(a: std.mem.Allocator, service: []const u8, path: []const u8, record: Value) ![]const u8 {
+    return cbor.encode(a, try row(a, &.{ .{ "service", S(service) }, .{ "path", S(path) }, .{ "record", record } }));
+}
+
+/// The app `listen` states a subscription (or, `end`, ends its route's) by its own request.
+fn listenFollow(w: *World, source: []const u8, fact: []const u8, route: []const u8, end: bool, nonce: []const u8) !void {
+    const a = w.a();
+    var b = cbor.MapBuilder.init(a);
+    try b.put("source", S(source));
+    try b.put("fact", S(fact));
+    try b.put("route", S(route));
+    if (end) try b.put("end", .{ .bool = true });
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/listen-follow", try cbor.encode(a, b.value()), nonce));
+    try testing.expect((try bodyOf(a, c.answer)).get("stated") != null);
+}
+
+/// The versions (8-byte counters) a route took from `source`'s `fact`, in log order (each entry's door.read).
+fn takenBy(w: *World, route: []const u8, source: []const u8, fact: []const u8) ![]const u64 {
+    const a = w.a();
+    var out: std.ArrayListUnmanaged(u64) = .empty;
+    for (try w.store().logFrom(a, 0)) |ec| {
+        const e = (try w.store().get(a, ec)).?;
+        if (!std.mem.eql(u8, Value.str(e.get("name")) orelse "", route)) continue;
+        const rd = (e.get("door") orelse continue).get("read") orelse continue;
+        if (!std.mem.eql(u8, rd.get("source").?.string, source) or !std.mem.eql(u8, rd.get("name").?.string, fact)) continue;
+        try out.append(a, std.mem.readInt(u64, Value.bytesOf(rd.get("version")).?[0..8], .big));
+    }
+    return out.items;
+}
+
+test "plan-host-events 9: the general service call — a step (and its in-VM callee) states kernel/srv/<service>/<path> under the kernel's name, the calling app in `from`, the record as passed, listed on its update; no permission check; the shape refused; refused in a check, a read row and a kernel call; a replay and a rebuild derive the same" {
+    var r = try srvWorld();
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    const name = "kernel/srv/mail/box/abc";
+    // From the step: any service, no grant asked.
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/srv", try srvBody(a, "mail", "box/abc", try row(a, &.{.{ "x", cbor.int(1) }})), "sv1"));
+    try testing.expectEqualStrings("finished", c.state);
+    try testing.expect((try bodyOf(a, c.answer)).get("stated") != null);
+    const rows1 = try w.store().events(a, .{ .name = name });
+    try testing.expectEqual(@as(usize, 1), rows1.len);
+    const rec = (try w.store().get(a, rows1[0].record)).?;
+    try testing.expectEqual(@as(usize, 5), rec.map.len);
+    try testing.expectEqualStrings("event", rec.get("kind").?.string);
+    try testing.expectEqualStrings(name, rec.get("event").?.string);
+    try testing.expectEqualStrings("kernel", rec.get("app").?.string);
+    try testing.expectEqualStrings("next", rec.get("from").?.string);
+    try testing.expectEqual(@as(i128, 1), rec.get("request").?.get("x").?.int);
+    // Listed on the step's update, at its place: the update's step number, its index there.
+    const u = try tipRec(w.store(), a, c.thread.?);
+    const em = u.get("emitted").?.array;
+    try testing.expectEqual(@as(usize, 1), em.len);
+    try testing.expectEqualSlices(u8, rows1[0].record, Value.cidOf(em[0]).?);
+    try testing.expectEqual(Value.intOf(u.get("ord")).?, rows1[0].place.s);
+    try testing.expectEqual(@as(i64, 0), rows1[0].place.i);
+    // From an in-VM callee: the callee's app in `from`; a second statement under the name, kept beside the first.
+    const cc = try w.arrive(try signedBy(a, kk().stranger, "/srvcall", try srvBody(a, "mail", "box/abc", try row(a, &.{.{ "x", cbor.int(2) }})), "sv2"));
+    try testing.expect((try bodyOf(a, cc.answer)).get("stated") != null);
+    const rows2 = try w.store().events(a, .{ .name = name });
+    try testing.expectEqual(@as(usize, 2), rows2.len);
+    const rec2 = (try w.store().get(a, rows2[1].record)).?;
+    try testing.expectEqualStrings("next", rec2.get("from").?.string);
+    try testing.expectEqual(@as(i128, 2), rec2.get("request").?.get("x").?.int);
+    // The shape: the service one name segment, the path not empty, a fact's name; nothing stated.
+    const facts = try w.facts();
+    for ([_][2][]const u8{ .{ "", "x" }, .{ "a/b", "x" }, .{ "mail", "" }, .{ "mail", "x//y" }, .{ "mail", "x y" } }, 0..) |bad, i| {
+        const b = try w.arrive(try signedBy(a, kk().stranger, "/srv", try srvBody(a, bad[0], bad[1], .null), try std.fmt.allocPrint(a, "svb{d}", .{i})));
+        try testing.expect(std.mem.startsWith(u8, Value.str((try bodyOf(a, b.answer)).get("error")).?, "srv: "));
+    }
+    // (each refused request still states its own kernel/request/ and kernel/thread/ facts)
+    try testing.expectEqual(@as(usize, 2), (try w.store().events(a, .{ .name = "kernel/srv/", .prefix = true })).len);
+    try testing.expect(try w.facts() > facts);
+    // Not in a check, a read row or a kernel call.
+    const tip0 = try w.tip();
+    const ck = try w.check(try plain(a, "/srvcheck", ""));
+    try testing.expect(ck == .refused);
+    try testing.expect(std.mem.indexOf(u8, ck.refused.reason, "srv: not in a check or a read") != null);
+    const rd = try w.check(try plain(a, "/srvread", ""));
+    try testing.expect(rd == .read);
+    try testing.expect(std.mem.indexOf(u8, Value.str((try cbor.decode(a, rd.read.answer.body)).get("error")).?, "srv: not in a check or a read") != null);
+    const kc = try w.rt.call(a, w.prog, "srvin", try srvBody(a, "mail", "box/abc", .null), null, 1);
+    try testing.expect(kc.ok);
+    try testing.expect(std.mem.indexOf(u8, (scheduler.Answer.of(a, kc.result) orelse return error.NoAnswer).body, "srv: not in a check or a read") != null);
+    try testing.expectEqualSlices(u8, tip0, try w.tip());
+    try testing.expectEqual(@as(usize, 2), (try w.store().events(a, .{ .name = "kernel/srv/", .prefix = true })).len);
+    // A replay and a rebuild derive the kernel/srv/ facts from the log, at the same places.
+    try w.expectReplayAndRebuildSame();
+    var mem2 = Mem.init(testing.allocator);
+    defer mem2.deinit();
+    try w.replayInto(&mem2);
+    const ix2 = try index.Index.init(testing.allocator, mem2.backend(), false);
+    defer ix2.deinit();
+    try testing.expect(try ix2.load());
+    const again = try ix2.store().events(a, .{ .name = name });
+    try testing.expectEqual(@as(usize, 2), again.len);
+    for (again, rows2) |x, y| {
+        try testing.expectEqualSlices(u8, y.record, x.record);
+        try testing.expect(x.place.order(y.place) == .eq);
+    }
+}
+
+test "plan-host-events 9: two apps follow one fact — two statements under kernel/srv/sub/<source>/<fact>, both live; each route takes each version once, in order; a repeat to one route is ERR_NOT_NEWER while the other still takes it; ending one route leaves the other live; a route nobody stated is ERR_NOT_SUBSCRIBED; a rebuild reproduces the statements and the per-route marks" {
+    var r = try srvWorld();
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    const tx = "chain/tx/ab";
+    const sub = "kernel/srv/sub/chain/chain/tx/ab";
+    // Nobody stated either route.
+    try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx)), 403, "ERR_NOT_SUBSCRIBED");
+    try refusedAs(try w.rt.check(a, try pingArrival(w, "listen/heard", "chain", tx)), 403, "ERR_NOT_SUBSCRIBED");
+    // `next` and `listen` each state a subscription: two statements under the one name, no app in it.
+    try follow(w, "chain", tx, "next/heard", "t1");
+    try listenFollow(w, "chain", tx, "listen/heard", false, "t2");
+    const stmts = try w.store().events(a, .{ .name = sub });
+    try testing.expectEqual(@as(usize, 2), stmts.len);
+    try testing.expectEqualStrings("next", (try w.store().get(a, stmts[0].record)).?.get("from").?.string);
+    try testing.expectEqualStrings("listen", (try w.store().get(a, stmts[1].record)).?.get("from").?.string);
+    try testing.expectEqualStrings("listen/heard", (try w.store().get(a, stmts[1].record)).?.get("request").?.get("route").?.string);
+    // A route no statement names is not subscribed.
+    try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heardno", "chain", tx)), 403, "ERR_NOT_SUBSCRIBED");
+    // Version 1: each route takes it (a route's first delivery is the latest version); then version
+    // 2: `next`'s route takes it, each delivery its own entry.
+    _ = try r.chain.putFact(a, tx, try be8(a, 1), try chainRec(a, tx, &.{.{ "status", S("pending") }}));
+    try land(w, try pingArrival(w, "next/heard", "chain", tx));
+    try land(w, try pingArrival(w, "listen/heard", "chain", tx));
+    _ = try r.chain.putFact(a, tx, try be8(a, 2), try chainRec(a, tx, &.{.{ "status", S("mined") }}));
+    try land(w, try pingArrival(w, "next/heard", "chain", tx));
+    // A repeat to `next`'s route: nothing after the one it took; `listen`'s still takes 2.
+    try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx)), 409, "ERR_NOT_NEWER");
+    try land(w, try pingArrival(w, "listen/heard", "chain", tx));
+    try refusedAs(try w.rt.check(a, try pingArrival(w, "listen/heard", "chain", tx)), 409, "ERR_NOT_NEWER");
+    try testing.expectEqualSlices(u64, &.{ 1, 2 }, try takenBy(w, "next/heard", "chain", tx));
+    try testing.expectEqualSlices(u64, &.{ 1, 2 }, try takenBy(w, "listen/heard", "chain", tx));
+    try testing.expectEqualSlices(u8, try be8(a, 2), (try w.store().taken(a, "chain", tx, "next/heard")).?.version);
+    try testing.expectEqualSlices(u8, try be8(a, 2), (try w.store().taken(a, "chain", tx, "listen/heard")).?.version);
+    // Each handler ran on each delivery: listen's reaction emitted listen/heard twice.
+    try testing.expectEqual(@as(usize, 2), (try factsNamed(w, "listen/heard")).len);
+    // `next` ends its route: a third statement; listen's stays live and takes version 3.
+    try followAs(w, "chain", tx, "next/heard", true, "t3");
+    try testing.expectEqual(@as(usize, 3), (try w.store().events(a, .{ .name = sub })).len);
+    _ = try r.chain.putFact(a, tx, try be8(a, 3), try chainRec(a, tx, &.{.{ "status", S("final") }}));
+    try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx)), 403, "ERR_NOT_SUBSCRIBED");
+    try land(w, try pingArrival(w, "listen/heard", "chain", tx));
+    try testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, try takenBy(w, "listen/heard", "chain", tx));
+    // Stated again, `next`'s route is live again and goes on after the version it took.
+    try follow(w, "chain", tx, "next/heard", "t4");
+    try land(w, try pingArrival(w, "next/heard", "chain", tx));
+    try testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, try takenBy(w, "next/heard", "chain", tx));
+    // A route is followed by the app owning its handler (the ownership rule kept): `next` ending
+    // listen's route ends nothing — listen's statement stays the one that counts, and it takes 4.
+    try followAs(w, "chain", tx, "listen/heard", true, "t5");
+    _ = try r.chain.putFact(a, tx, try be8(a, 4), try chainRec(a, tx, &.{.{ "status", S("deep") }}));
+    try land(w, try pingArrival(w, "listen/heard", "chain", tx));
+    try testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4 }, try takenBy(w, "listen/heard", "chain", tx));
+    // A replay of the log and a rebuild in place: the same keys — the statements and the per-route marks.
+    try w.expectReplayAndRebuildSame();
+    var mem2 = Mem.init(testing.allocator);
+    defer mem2.deinit();
+    try w.replayInto(&mem2);
+    const ix2 = try index.Index.init(testing.allocator, mem2.backend(), false);
+    defer ix2.deinit();
+    try testing.expect(try ix2.load());
+    try testing.expectEqual(@as(usize, 5), (try ix2.store().events(a, .{ .name = sub })).len);
+    try testing.expectEqualSlices(u8, try be8(a, 3), (try ix2.store().taken(a, "chain", tx, "next/heard")).?.version);
+    try testing.expectEqualSlices(u8, try be8(a, 4), (try ix2.store().taken(a, "chain", tx, "listen/heard")).?.version);
 }
 
 // ---------------------------------------------------------------- the chain slice's fixture app (test/call/txstatus)
@@ -3909,6 +4101,13 @@ test "the fixture app txstatus: booted from its folder; a submit names its trans
     try testing.expectEqual(@as(i128, 200), o.committed.answer.?.status);
     try testing.expectEqualStrings(txid, (try bodyOf(a, o.committed.answer)).get("txid").?.string);
     try testing.expectEqual(@as(usize, 1), d.parts.items.len);
+    // The subscription the submit stated: the kernel's fact kernel/srv/sub/chain/chain/tx/<txid>,
+    // from txstatus, naming its route.
+    const subs = try k.store().events(a, .{ .name = try std.mem.concat(a, u8, &.{ "kernel/srv/sub/chain/chain/tx/", txid }) });
+    try testing.expectEqual(@as(usize, 1), subs.len);
+    const sr = (try k.store().get(a, subs[0].record)).?;
+    try testing.expectEqualStrings("txstatus", sr.get("from").?.string);
+    try testing.expectEqualStrings("txstatus/status", sr.get("request").?.get("route").?.string);
     // The chain was read by the check and the COMMIT, and by nothing after.
     const asked = svc.asked.items.len;
     try testing.expect(asked > 0);
@@ -4093,36 +4292,33 @@ const TxReq = struct {
     }
 };
 
-/// Design 2d, test only: the peers of a txstatus kernel — the chain stand-in and the emit notices.
+/// Design 2d, test only: the peers of a txstatus kernel — the chain stand-in.
 const TxPeers = struct {
     chain: ChainHost,
     al: std.mem.Allocator,
-    notes: std.ArrayListUnmanaged(scheduler.Outgoing) = .empty,
     fn peers(t: *TxPeers) scheduler.Peers {
-        return .{ .ctx = t, .chain = chainFn, .emit = emitFn };
+        return .{ .ctx = t, .chain = chainFn };
     }
     fn chainFn(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!chain_peer.Answer {
         const t: *TxPeers = @ptrCast(@alignCast(ctx));
         return t.chain.answer(al, req);
     }
-    fn emitFn(ctx: *anyopaque, o: scheduler.Outgoing) void {
-        const t: *TxPeers = @ptrCast(@alignCast(ctx));
-        const kept: scheduler.Outgoing = .{
-            .message = t.al.dupe(u8, o.message) catch return,
-            .transport = "",
-            .address = t.al.dupe(u8, o.address) catch return,
-            .place = if (o.place) |q| .{ .s = q.s, .i = q.i, .thread = t.al.dupe(u8, q.thread) catch return } else null,
-        };
-        t.notes.append(t.al, kept) catch {};
-    }
 };
+
+/// plan-host-events.md section 9: every fact `s` holds stated after the step number `since`, in
+/// place order (the order they were stated) — what the host's store indexes of the writes.
+fn statedSince(a: std.mem.Allocator, s: storem.Store, since: i64) ![]storem.EventRow {
+    var out: std.ArrayListUnmanaged(storem.EventRow) = .empty;
+    for (try s.events(a, .{ .name = "", .prefix = true })) |r| if (r.place.s > since) try out.append(a, r);
+    return out.items;
+}
 
 /// Design 2d: `kernel/thread/<thread>`.
 fn threadFactName(a: std.mem.Allocator, thread: []const u8) ![]const u8 {
     return std.mem.concat(a, u8, &.{ logm.THREAD_FACTS, try cidm.format(a, thread) });
 }
 
-test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/thread/<its thread> under the kernel's name in the write that holds the thread's last update: the outcome and a pointer to that update, never the body; at the step number, after the step's own fact; handed to the host after the save, after the step's own; one key and one block more per finished thread" {
+test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/thread/<its thread> under the kernel's name in the write that holds the thread's last update: the outcome and a pointer to that update, never the body; at the step number, after the step's own fact; one key and one block more per finished thread" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -4143,7 +4339,7 @@ test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/th
     _ = try TxReq.req(a, k.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/warm", 0), &n);
     const h0 = Held.of(&d);
     const commits = d.commits;
-    const notes0 = tp.notes.items.len;
+    const mark0 = try k.store().lastStep();
     const s = try TxReq.req(a, k.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/x", 1), &n);
     // COMMIT's reply keeps the answer of a thread that came to rest inside it (P3).
     try testing.expectEqual(@as(i128, 200), s.committed.answer.?.status);
@@ -4173,16 +4369,16 @@ test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/th
     const av = try scheduler.answerValue(k.rt(), a, t);
     try testing.expectEqualStrings("finished", Value.str(av.get("state")).?);
     try testing.expectEqual(@as(i128, 200), av.get("answer").?.get("status").?.int);
-    // Handed to the host after the save: the request's fact (design 2e) first, then the step's own
-    // fact, then the thread's, at their places.
-    const notes = tp.notes.items[notes0..];
+    // Stated in this order: the request's fact (design 2e) first, then the step's own fact, then the
+    // thread's, at their places.
+    const notes = try statedSince(a, k.store(), mark0);
     try testing.expectEqual(@as(usize, 3), notes.len);
-    try testing.expectEqualStrings("kernel/request/txstatus/say", notes[0].address);
-    try testing.expectEqualStrings("txstatus/said/x", notes[1].address);
-    try testing.expectEqualStrings(name, notes[2].address);
-    try testing.expectEqual(@as(i64, 1), notes[2].place.?.i);
-    try testing.expectEqualSlices(u8, t, notes[2].place.?.thread);
-    try testing.expectEqualSlices(u8, try cbor.encode(a, rec), notes[2].message);
+    try testing.expectEqualStrings("kernel/request/txstatus/say", notes[0].name);
+    try testing.expectEqualStrings("txstatus/said/x", notes[1].name);
+    try testing.expectEqualStrings(name, notes[2].name);
+    try testing.expectEqual(@as(i64, 1), notes[2].place.i);
+    try testing.expectEqualSlices(u8, t, notes[2].place.thread);
+    try testing.expectEqualSlices(u8, try cbor.encode(a, rec), (try k.store().bytes(a, notes[2].record)).?);
     // What one say adds: before 2d c, l, p, t, v and 5 blocks; 2d one `v` key and one block more;
     // design 2e one more of each (the request's fact).
     const h1 = Held.of(&d);
@@ -4194,15 +4390,15 @@ test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/th
     const h2 = Held.of(&d);
     try testing.expectEqualStrings("a+1 c+1 l+1 p+1 r+1 t+1 v+1 · blocks +5", try h2.added(a, h1));
     try testing.expectEqual(@as(usize, 0), (try k.store().events(a, .{ .name = try threadFactName(a, w.committed.thread.?) })).len);
-    const notes1 = tp.notes.items.len;
+    const mark1 = try k.store().lastStep();
     const y = try TxReq.req(a, k.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/y", 2), &n);
     const h3 = Held.of(&d);
     try testing.expectEqualStrings("a-1 c+1 l+1 p+2 r-1 t+1 v+4 · blocks +9", try h3.added(a, h2));
     try testing.expectEqual(@as(usize, 1), (try k.store().events(a, .{ .name = try threadFactName(a, w.committed.thread.?) })).len);
     var heard: usize = 0;
-    for (tp.notes.items[notes1..]) |o| {
-        if (std.mem.eql(u8, o.address, try threadFactName(a, w.committed.thread.?))) heard += 1;
-        if (std.mem.eql(u8, o.address, try threadFactName(a, y.committed.thread.?))) heard += 1;
+    for (try statedSince(a, k.store(), mark1)) |o| {
+        if (std.mem.eql(u8, o.name, try threadFactName(a, w.committed.thread.?))) heard += 1;
+        if (std.mem.eql(u8, o.name, try threadFactName(a, y.committed.thread.?))) heard += 1;
     }
     try testing.expectEqual(@as(usize, 2), heard);
     const aw = try scheduler.answerValue(k.rt(), a, w.committed.thread.?);
@@ -4265,7 +4461,6 @@ test "design 2d: every thread that finishes or fails states its fact — a launc
         const w = try world(true);
         defer w.deinit();
         const a = w.a();
-        w.rt.peers.emit = World.emit_;
         try testing.expectEqual(@as(usize, 0), (try w.store().events(a, .{ .name = logm.THREAD_FACTS, .prefix = true })).len);
         // A launched child (not awaited) and its launcher.
         const l = try w.arrive(try signedBy(a, kk().stranger, "/launch-nowait", "", "d1"));
@@ -4274,24 +4469,24 @@ test "design 2d: every thread that finishes or fails states its fact — a launc
         try testing.expectEqual(@as(usize, 1), try w.threadFacts(child));
         // An `on` reaction: /pings with a subscription — the request's thread and the reaction's.
         _ = try w.arrive(try signedBy(a, kk().stranger, "/on", "", "d2"));
-        const n0 = w.notices.items.len;
+        const n0 = try w.mark();
         const pg = try w.arrive(try signedBy(a, kk().stranger, "/pings", "a", "d3"));
-        const facts = try w.threadFactNotices(n0);
+        const facts = try w.threadFactsSince(n0);
         try testing.expectEqual(@as(usize, 2), facts.len);
         var reaction: ?[]const u8 = null;
-        for (facts) |f| if (!std.mem.eql(u8, f.place.?.thread, pg.thread.?)) {
-            reaction = f.place.?.thread;
+        for (facts) |f| if (!std.mem.eql(u8, f.place.thread, pg.thread.?)) {
+            reaction = f.place.thread;
         };
         const ro = (try w.store().get(a, reaction.?)).?;
         try testing.expectEqualStrings("onping", Value.str(ro.get("args").?.get("fn")).?);
         // A kernel operation: no thread, no fact.
-        const n1 = w.notices.items.len;
+        const n1 = try w.mark();
         var body = cbor.MapBuilder.init(a);
         try body.put("op", S("add"));
         try body.put("row", try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/added") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }));
         const ko = try w.arrive(try signedBy(a, kk().root, "/kernel/route", try cbor.encode(a, body.value()), "d4"));
         try testing.expectEqualStrings("kernel", ko.state);
-        try testing.expectEqual(@as(usize, 0), (try w.threadFactNotices(n1)).len);
+        try testing.expectEqual(@as(usize, 0), (try w.threadFactsSince(n1)).len);
         // A handler that exits 1: errored; the client's error through its fact (the `answer` op).
         const b = try w.arrive(try signedBy(a, kk().stranger, "/user", "", "d5"));
         _ = b;
@@ -4300,12 +4495,11 @@ test "design 2d: every thread that finishes or fails states its fact — a launc
         try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/boom") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }));
         const x = try World.init(testing.allocator, rs.items, true);
         defer x.deinit();
-        x.rt.peers.emit = World.emit_;
         const bo = try x.arrive(try signedBy(a, kk().stranger, "/boom", "", "d6"));
         try testing.expectEqualStrings("errored", bo.state);
-        const bn = try x.threadFactNotices(0);
+        const bn = try x.threadFactsSince(0);
         try testing.expectEqual(@as(usize, 1), bn.len);
-        const brec = try cbor.decode(a, bn[0].message);
+        const brec = (try x.store().get(a, bn[0].record)).?;
         try testing.expectEqualStrings("errored", Value.str(brec.get("state")).?);
         const bu = (try x.store().get(a, Value.cidOf(brec.get("update")).?)).?;
         try testing.expectEqualStrings("errored", Value.str(bu.get("state")).?);
@@ -4341,21 +4535,20 @@ test "design 2d: every thread that finishes or fails states its fact — a launc
         defer r.deinit();
         const w = r.w;
         const a = w.a();
-        w.rt.peers.emit = World.emit_;
-        try follow(w, "chain", "chain/tip", S("next/ev"), "d8");
+        try follow(w, "chain", "chain/tip", "next/ev", "d8");
         _ = try r.chain.putFact(a, "chain/tip", try be8(a, 1), try chainRec(a, "chain/tip", &.{.{ "height", cbor.int(7) }}));
-        const n0 = w.notices.items.len;
+        const n0 = try w.mark();
         const c = try w.rt.check(a, try pingArrival(w, "next/ev", "chain", "chain/tip"));
         const o = try w.commit(c.ready);
-        const facts = try w.threadFactNotices(n0);
+        const facts = try w.threadFactsSince(n0);
         try testing.expectEqual(@as(usize, 1), facts.len);
-        const to = (try w.store().get(a, facts[0].place.?.thread)).?;
+        const to = (try w.store().get(a, facts[0].place.thread)).?;
         try testing.expectEqualSlices(u8, o.committed.entry, Value.cidOf(to.get("input")).?);
         try testing.expectEqualStrings("event", Value.str(to.get("args").?.get("fn")).?);
     }
 }
 
-test "design 2d: an app cannot state a fact under kernel/ — its emit of kernel/thread/<a real thread> is refused (an app emits under its own name), with or without `app: kernel` asked for; its own name with `app` asked for is refused too; nothing stated, the host told nothing of the kernel's" {
+test "design 2d: an app cannot state a fact under kernel/ — its emit of kernel/thread/<a real thread> is refused (an app emits under its own name), with or without `app: kernel` asked for; its own name with `app` asked for is refused too; nothing stated, and of the kernel's only its own thread facts" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var rs = std.array_list.Managed(Value).init(arena.allocator());
@@ -4364,10 +4557,9 @@ test "design 2d: an app cannot state a fact under kernel/ — its emit of kernel
     const w = try World.init(testing.allocator, rs.items, true);
     defer w.deinit();
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
     const real = try w.arrive(try signedBy(a, kk().stranger, "/user", "", "f0"));
     const forged = try threadFactName(a, real.thread.?);
-    const n0 = w.notices.items.len;
+    const n0 = try w.mark();
     for ([_][]const u8{ forged, try std.mem.concat(a, u8, &.{ forged, "+app" }), "kernel/thread/x", "next/said+app" }, 0..) |body, i| {
         const c = try w.arrive(try signedBy(a, kk().stranger, "/emitname", body, try std.fmt.allocPrint(a, "f{d}", .{i + 1})));
         const b = try bodyOf(a, c.answer);
@@ -4377,12 +4569,12 @@ test "design 2d: an app cannot state a fact under kernel/ — its emit of kernel
     // The real thread's fact, once (its own); none from the app, under any name.
     try testing.expectEqual(@as(usize, 1), (try w.store().events(a, .{ .name = forged })).len);
     try testing.expectEqual(@as(usize, 0), (try w.store().events(a, .{ .name = "kernel/thread/x" })).len);
-    for (w.notices.items[n0..]) |o| if (std.mem.startsWith(u8, o.address, logm.THREAD_FACTS)) {
-        const rec = try cbor.decode(a, o.message);
+    for (try w.threadFactsSince(n0)) |o| {
+        const rec = (try w.store().get(a, o.record)).?;
         try testing.expectEqualStrings("kernel", Value.str(rec.get("app")).?);
         try testing.expect(rec.get("update") != null);
-        try testing.expect(!std.mem.eql(u8, o.address, forged));
-    };
+        try testing.expect(!std.mem.eql(u8, o.name, forged));
+    }
 }
 
 test "design 2d (O1): no app takes a reserved name at runtime either — root's `head` setting `kernel/app` (or `grants/app`, `main/app`) is refused at CHECK, nothing written; root's other heads, `kernel/…` included, as before" {
@@ -4511,7 +4703,6 @@ fn listenWorld(with_root: bool, extra: []const Value) !*World {
     try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/listen/onfail") }, .{ "role", S("user") }, .{ "handler", S("listen.onfail") } }));
     try rs.appendSlice(extra);
     const w = try World.initWith(testing.allocator, rs.items, with_root, &.{"listen"});
-    w.rt.peers.emit = World.emit_;
     return w;
 }
 
@@ -4530,7 +4721,6 @@ test "design 2e: an admitted request states kernel/request/<its route's address>
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
     const arr = try w.arrival(try signedBy(a, kk().stranger, "/ping", "the body", "r1"), 0);
     const c = try w.rt.check(a, arr);
     try testing.expect(c == .ready);
@@ -4540,12 +4730,11 @@ test "design 2e: an admitted request states kernel/request/<its route's address>
     const o = try w.commit(c.ready);
     try testing.expect(o == .failed);
     const entry = try a.dupe(u8, o.failed.entry.?);
-    // Write 1 holds the entry; the fact is in write 2, which failed: nothing stated, nothing handed over.
+    // Write 1 holds the entry; the fact is in write 2, which failed: nothing stated.
     try testing.expectEqualSlices(u8, entry, w.mem.ptr().?);
     try testing.expectEqual(@as(usize, 0), (try factsNamed(w, "kernel/request/ping")).len);
-    for (w.notices.items) |n| try testing.expect(!std.mem.startsWith(u8, n.address, "kernel/request/"));
     // The next writer's start processes the entry: the fact stated, once.
-    const n0 = w.notices.items.len;
+    const n0 = try w.mark();
     {
         var k = Kern{ .run = w.run };
         try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
@@ -4567,9 +4756,9 @@ test "design 2e: an admitted request states kernel/request/<its route's address>
     try testing.expect(std.mem.indexOf(u8, (try w.store().bytes(a, rows[0].record)).?, "the body") == null);
     // Its step is its own, before the handler's first step; the handler's thread is launched by
     // the package and marked as answering the entry.
-    const notes = w.notices.items[n0..];
-    try testing.expectEqualStrings("kernel/request/ping", notes[0].address);
-    const thread = (try w.threadFactNotices(n0))[0].place.?.thread;
+    const notes = try w.stated(n0);
+    try testing.expectEqualStrings("kernel/request/ping", notes[0].name);
+    const thread = (try w.threadFactsSince(n0))[0].place.thread;
     const origin = (try w.store().get(a, thread)).?;
     try testing.expectEqualSlices(u8, entry, Value.cidOf(origin.get("answers")).?);
     try testing.expectEqualSlices(u8, entry, Value.cidOf(origin.get("input")).?);
@@ -4597,7 +4786,7 @@ test "design 2e: a second app's `on` of kernel/request/<address> runs as a react
     defer w.deinit();
     const a = w.a();
     try listenOn(w, "kernel/request/ping", "s1");
-    const n0 = w.notices.items.len;
+    const n0 = try w.mark();
     const c = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "s2"));
     // The client's answer is the route's handler's (next), not the reaction's (299).
     try testing.expectEqualStrings("finished", c.state);
@@ -4618,12 +4807,12 @@ test "design 2e: a second app's `on` of kernel/request/<address> runs as a react
     try testing.expectEqual(@as(i128, 299), (try scheduler.answerValue(w.rt, a, reaction)).get("answer").?.get("status").?.int);
     const ao = (try w.store().get(a, c.thread.?)).?;
     try testing.expectEqualSlices(u8, c.entry, Value.cidOf(ao.get("answers")).?);
-    // The answerer first: its step's fact (next/ping) is handed over before the reaction's.
+    // The answerer first: its step's fact (next/ping) is stated before the reaction's.
     var at_ping: ?usize = null;
     var at_heard: ?usize = null;
-    for (w.notices.items[n0..], 0..) |o, i| {
-        if (at_ping == null and std.mem.eql(u8, o.address, "next/ping")) at_ping = i;
-        if (at_heard == null and std.mem.eql(u8, o.address, "listen/heard")) at_heard = i;
+    for (try w.stated(n0), 0..) |o, i| {
+        if (at_ping == null and std.mem.eql(u8, o.name, "next/ping")) at_ping = i;
+        if (at_heard == null and std.mem.eql(u8, o.name, "listen/heard")) at_heard = i;
     }
     try testing.expect(at_ping.? < at_heard.?);
     try testing.expect(Value.intOf((try firstUpdate(w, c.thread.?)).get("ord")).? < Value.intOf((try firstUpdate(w, reaction)).get("ord")).?);
@@ -4640,7 +4829,6 @@ test "design 2e: the route's handler's thread is the request's thread across a r
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
     const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "x1"));
     try testing.expectEqualStrings("waiting", c.state);
     try w.rebuild();
@@ -4684,8 +4872,7 @@ test "design 2e: a subscription delivery states its fact — kernel/request/<the
     defer r.deinit();
     const w = r.w;
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
-    try follow(w, "chain", "chain/tip", S("next/ev"), "fe1");
+    try follow(w, "chain", "chain/tip", "next/ev", "fe1");
     _ = try r.chain.putFact(a, "chain/tip", try be8(a, 1), try chainRec(a, "chain/tip", &.{.{ "height", cbor.int(7) }}));
     const c = try w.rt.check(a, try pingArrival(w, "next/ev", "chain", "chain/tip"));
     try testing.expect(c == .ready);
@@ -4714,7 +4901,6 @@ test "design 2e: a refused request states nothing — refused at CHECK (a check 
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
     const all: @import("store.zig").EventsQuery = .{ .name = logm.REQUEST_FACTS, .prefix = true };
     const n0 = (try w.store().events(a, all)).len;
     try testing.expect((try w.check(try plain(a, "/refused", "x"))) == .refused);
@@ -4910,12 +5096,10 @@ fn askSign(w: *World, path: []const u8, frame: []const u8, nonce: []const u8) !S
     return .{ .t = t, .s = Value.cidOf(tip.get("awaits").?.array[0]).?, .entry = c.entry };
 }
 
-/// The notices of `kernel/sign/<s>` the host was handed.
-fn signNotices(w: *World, s: []const u8) ![]scheduler.Outgoing {
+/// The statements of `kernel/sign/<s>` (the signing thread's request, as the host's store indexes it).
+fn signFacts(w: *World, s: []const u8) ![]storem.EventRow {
     const name = try std.mem.concat(w.a(), u8, &.{ logm.SIGN_FACTS, try cidm.format(w.a(), s) });
-    var out: std.ArrayListUnmanaged(scheduler.Outgoing) = .empty;
-    for (w.notices.items) |o| if (std.mem.eql(u8, o.address, name)) try out.append(w.a(), o);
-    return out.items;
+    return w.store().events(w.a(), .{ .name = name });
 }
 
 /// The answer of the request thread `t` (its last update's stdout), decoded.
@@ -4924,13 +5108,11 @@ fn threadAnswer(w: *World, t: []const u8) !Value {
     return bodyOf(w.a(), r.answer);
 }
 
-test "design 6, S1 \"key work is a launched thread\": a step's `sign` returns the identity of a thread, no answer; the step awaits it and ends waiting; the thread's origin carries the frame and no program; its request, the fact kernel/sign/<it> {thread} (a pointer, not the frame), reaches the host after the save; the old `wallet` import is not bound" {
+test "design 6, S1 \"key work is a launched thread\": a step's `sign` returns the identity of a thread, no answer; the step awaits it and ends waiting; the thread's origin carries the frame and no program; its request, the fact kernel/sign/<it> {thread} (a pointer, not the frame), is stated with the save; the old `wallet` import is not bound" {
     const w = try signWorld(true, true);
     defer w.deinit();
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
     const frame = try sigFrame(a);
-    const before = w.notices.items.len;
     const x = try askSign(w, "/sign", frame, "s1");
     // The origin: {kind: thread, sign: <the frame>, launchedBy: the request's thread, input, at, nonce}.
     const o = (try w.store().get(a, x.s)).?;
@@ -4945,15 +5127,14 @@ test "design 6, S1 \"key work is a launched thread\": a step's `sign` returns th
         found = true;
     };
     try testing.expect(found);
-    // Its request went to the host once, after the save: {kind: event, event, app: kernel, thread}.
-    const ns = try signNotices(w, x.s);
+    // Its request stated once, with the save: {kind: event, event, app: kernel, thread}.
+    const ns = try signFacts(w, x.s);
     try testing.expectEqual(@as(usize, 1), ns.len);
-    try testing.expect(w.notices.items.len > before);
-    const rec = try cbor.decode(a, ns[0].message);
+    const rec = (try w.store().get(a, ns[0].record)).?;
+    try testing.expectEqual(@as(usize, 4), rec.map.len);
     try testing.expectEqualStrings("kernel", Value.str(rec.get("app")).?);
     try testing.expectEqualSlices(u8, x.s, Value.cidOf(rec.get("thread")).?);
     try testing.expect(rec.get("frame") == null);
-    try testing.expectEqual(@as(usize, 1), (try factsNamed(w, try std.mem.concat(a, u8, &.{ logm.SIGN_FACTS, try cidm.format(a, x.s) }))).len);
     // The old import: not bound (an unknown import answers 52, ENOSYS); the host was asked nothing.
     const c = try w.arrive(try signedBy(a, kk().stranger, "/oldwallet", "", "s1w"));
     try testing.expectEqual(@as(i128, 52), Value.intOf((try bodyOf(a, c.answer)).get("wallet")).?);
@@ -4977,7 +5158,6 @@ test "design 6, S3 \"what the kernel can check, it checks\": a createSignature u
     const w = try signWorld(true, true);
     defer w.deinit();
     const a = w.a();
-    w.rt.peers.emit = World.emit_;
     const x = try askSign(w, "/sign", try sigFrame(a), "s3");
     const ans = try sigAnswer(a, SIGNED_DATA);
     const c = try w.arrive(try handIn(a, kk().instance, x.s, ans, "s3a"));
@@ -5224,7 +5404,7 @@ test "design 6, S1 \"a replay needs no host\": the log with signing threads (ver
     try testing.expectEqual(@as(usize, 0), w.wallet.calls);
 }
 
-test "design 6, S5/S6 \"no timeout\": at a start a signing thread still waiting has its request handed to the host again — nothing written, the thread and its launcher still waiting — and is answered after; start's reads do not grow with the instance's signing history (the WP-K9 bound)" {
+test "design 6, S5/S6 \"no timeout\": at a start a signing thread still waiting goes on waiting — nothing written, its request the fact stated once (the host's store holds it), the thread and its launcher still waiting — and is answered after; start's reads do not grow with the instance's signing history (the WP-K9 bound)" {
     const w = try signWorld(true, true);
     defer w.deinit();
     const a = w.a();
@@ -5240,13 +5420,13 @@ test "design 6, S5/S6 \"no timeout\": at a start a signing thread still waiting 
     // One left waiting, then a restart: a fresh writer over the same store.
     const x = try askSign(w, "/sign", try sigFrame(a), "s14");
     const tip0 = try w.tip();
-    const was = (try signNotices(w, x.s)).len;
+    try testing.expectEqual(@as(usize, 1), (try signFacts(w, x.s)).len);
     var k = Kern{ .run = w.run };
     try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
     defer k.close();
     try k.rt().start();
     k.rt().kick();
-    try testing.expectEqual(was + 1, (try signNotices(w, x.s)).len);
+    try testing.expectEqual(@as(usize, 1), (try signFacts(w, x.s)).len);
     try testing.expectEqualSlices(u8, tip0, (try k.store().logTip(a)).?);
     try testing.expectEqualSlices(u8, x.s, (try k.store().chainTip(a, x.s)).?);
     try testing.expectEqualStrings("waiting", Value.str((try k.store().get(a, (try k.store().chainTip(a, x.t)).?)).?.get("state")).?);

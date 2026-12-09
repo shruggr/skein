@@ -41,7 +41,7 @@ pub const Session = struct {
         return null;
     }
 
-    /// Free the runtime (stopped: its outbox dropped, nothing emitted). Nothing is written.
+    /// Free the runtime (stopped). Nothing is written.
     pub fn close(s: *Session) void {
         s.rt.deinit();
         s.gpa.destroy(s);

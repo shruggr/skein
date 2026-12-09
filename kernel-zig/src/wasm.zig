@@ -45,9 +45,9 @@
 // → a read-only store id over another instance or `chain`), and `skein_peer`:
 // request(op, v) → the answer (blocking: `wallet`, the door's getPublicKey for a brc104 request (a
 // program's key work is a signing thread, answered through the log); `chain`, the chain module's reads
-// (chain_peer.zig: header, tip, latest, under, get, validated, verified), or a failure text), notify(op, v) (emit: an event for the host to
-// carry out — a fact a step stated, or the kernel's `kernel/thread/<id>` of a thread that finished
-// (design 2d); say), take.
+// (chain_peer.zig: header, tip, latest, under, get, validated, verified), or a failure text), notify(op, v)
+// (`say`: a log line; `panic`: the kernel's last words), take. The kernel hands no fact to the host:
+// the host's store indexes what a write saves (plan-host-events.md section 9).
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -96,13 +96,6 @@ fn panicFn(msg: []const u8, _: ?usize) noreturn {
 
 fn say(line: []const u8) void {
     peer.notify("say", 3, line.ptr, line.len);
-}
-
-fn notifyValue(op: []const u8, v: Value) void {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const b = cbor.encode(arena.allocator(), v) catch return;
-    peer.notify(op.ptr, op.len, b.ptr, b.len);
 }
 
 // ------------------------------------------------------------------ buffers
@@ -168,7 +161,6 @@ export fn skein_open(store: u32) i32 {
     return begin(s, .writer, .{
         .ctx = @ptrCast(s),
         .wallet = pWallet,
-        .emit = pEmit,
         .say = pSay,
         .now_ns = pNow,
         .chain = pChain,
@@ -177,7 +169,7 @@ export fn skein_open(store: u32) i32 {
 
 /// A view: read only, over the host's store `store` (the host's view of the instance's set: its reads
 /// at one snapshot). Its peers: the wallet (the brc104 check's getPublicKey), the chain's reads (its
-/// `chain.beef` check and `kernel.reject`) and say; nothing is emitted from a view.
+/// `chain.beef` check and `kernel.reject`) and say.
 export fn skein_open_view(store: u32) i32 {
     if (sess != null) return fail("already open");
     const s = WasmStore.open(gpa, store, true) catch |err| return fail(@errorName(err));
@@ -252,26 +244,6 @@ fn pChain(_: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!chain_p
     if (len > 0) peer.take(out.ptr);
     if (n < 0) return .{ .failed = out };
     return .{ .answer = out };
-}
-
-/// An event for the host to carry out: the `emit` notice.
-fn pEmit(_: *anyopaque, o: scheduler.Outgoing) void {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var m = cbor.MapBuilder.init(a);
-    m.put("message", cbor.decode(a, o.message) catch return) catch return;
-    m.put("transport", cbor.string(o.transport)) catch return;
-    m.put("address", cbor.string(o.address)) catch return;
-    // #148: an event's place in the log, beside the record: {s, i, thread} (0.8.0).
-    if (o.place) |pl| {
-        var at = cbor.MapBuilder.init(a);
-        at.put("s", cbor.int(pl.s)) catch return;
-        at.put("i", cbor.int(pl.i)) catch return;
-        at.put("thread", cbor.cidv(pl.thread)) catch return;
-        m.put("place", at.value()) catch return;
-    }
-    notifyValue("emit", m.value());
 }
 
 /// 0.9.1: the monotonic clock for a step line's duration (never recorded).
@@ -537,7 +509,6 @@ export fn skein_boot(src: u32, dst: u32, args: [*]const u8, args_len: usize) i32
     const out = session.boot(gpa, a, d.ix, r, .{
         .ctx = @ptrCast(d),
         .wallet = pWallet,
-        .emit = pEmit,
         .say = pSay,
         .now_ns = pNow,
     }, .{ .ctx = &bs, .getFn = BootSource.get }, v) catch |err| return bootFailed(a, err);

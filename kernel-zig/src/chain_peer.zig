@@ -25,8 +25,8 @@
 //   network {} → {ok: {network: "main" | "test" | "regtest" | null}} (the chain's, its block 0's;
 //       null: no chain yet)
 // A part (module.Part, also what COMMIT hands the host as `skein_store.chain_part`):
-//   {writes: [{name, base, was?, cid}], relied: [{name, version, cid?}], blocks: [{cid, bytes}],
-//    broadcast: [{txid, version}]}
+//   {writes: [{name, base, was?, cid}], relied: [{name, version, cid?}], blocks: [{cid, bytes}]}
+//   (no hand-off list: the broadcaster reads each pending status fact, plan-host-events.md section 9)
 const std = @import("std");
 const chainlib = @import("chain");
 
@@ -167,13 +167,10 @@ pub fn partValue(a: Allocator, p: module.Part) !V {
     }
     const bs = try a.alloc(V, p.blocks.len);
     for (p.blocks, bs) |b, *o| o.* = .{ .map = try a.dupe(E, &.{ .{ .key = "cid", .value = .{ .cid = b.cid } }, .{ .key = "bytes", .value = .{ .bytes = b.bytes } } }) };
-    const hs = try a.alloc(V, p.broadcast.len);
-    for (p.broadcast, hs) |h, *o| o.* = .{ .map = try a.dupe(E, &.{ .{ .key = "txid", .value = .{ .bytes = try a.dupe(u8, &h.txid) } }, .{ .key = "version", .value = .{ .uint = h.version } } }) };
     return .{ .map = try a.dupe(E, &.{
         .{ .key = "writes", .value = .{ .array = ws } },
         .{ .key = "relied", .value = .{ .array = rs } },
         .{ .key = "blocks", .value = .{ .array = bs } },
-        .{ .key = "broadcast", .value = .{ .array = hs } },
     }) };
 }
 

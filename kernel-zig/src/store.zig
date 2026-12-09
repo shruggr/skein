@@ -13,8 +13,8 @@ pub const Rejected = enum {
     duplicate_envelope,
     duplicate_outcome,
     out_of_order,
-    /// The chain slice: a ping whose fact's version is not newer than the one this instance took last
-    /// for that source and fact (the `taken` map, index.zig): a version is taken once, in order.
+    /// The chain slice: a ping whose fact's version is not newer than the one its route took last
+    /// for that source and fact (the `taken` map, index.zig): a version is taken once per route, in order.
     already_taken,
     pub fn text(r: Rejected) []const u8 {
         return switch (r) {
@@ -85,7 +85,8 @@ pub const EventsQuery = struct {
     after_version: ?[]const u8 = null,
 };
 
-/// The chain slice: the version of a fact a ping took (opaque bytes), and the entry that took it.
+/// The chain slice: the version of a fact a ping took for its route (opaque bytes), and the entry
+/// that took it.
 pub const Taken = struct { version: []u8, entry: []u8 };
 
 /// One fact of another source (the chain slice): its name, its version (opaque bytes, the key's
@@ -146,9 +147,10 @@ pub const VTable = struct {
     /// write's commit then lands with the chain's or not at all (error.ConditionLost: a condition of
     /// the write lost, nothing written).
     chainPart: *const fn (ctx: *anyopaque, part: []const u8) anyerror!void,
-    /// The chain slice: the version of `fact` this instance last took from `source` (a ping entry's
-    /// door.read) and the entry that took it; null: none taken.
-    taken: *const fn (ctx: *anyopaque, a: std.mem.Allocator, source: []const u8, fact: []const u8) anyerror!?Taken,
+    /// The chain slice: the version of `fact` from `source` this instance last took at the event
+    /// route `route` (a ping entry's door.read and its name) and the entry that took it; null: none
+    /// taken there (plan-host-events.md section 9: the mark is per route).
+    taken: *const fn (ctx: *anyopaque, a: std.mem.Allocator, source: []const u8, fact: []const u8, route: []const u8) anyerror!?Taken,
     /// 0.5.2: the subscriptions to `name` exactly (index.zig `on`), in the order they were made.
     subscribers: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![]Subscriber,
     /// 0.5.4: the threads resting on event name `name` (index.zig `awaits`), in the order they began resting.
@@ -262,8 +264,8 @@ pub const Store = struct {
     pub fn chainPart(s: Store, part: []const u8) !void {
         return s.vt.chainPart(s.ctx, part);
     }
-    pub fn taken(s: Store, a: std.mem.Allocator, source: []const u8, fact: []const u8) !?Taken {
-        return s.vt.taken(s.ctx, a, source, fact);
+    pub fn taken(s: Store, a: std.mem.Allocator, source: []const u8, fact: []const u8, route: []const u8) !?Taken {
+        return s.vt.taken(s.ctx, a, source, fact, route);
     }
     pub fn subscribers(s: Store, a: std.mem.Allocator, name: []const u8) ![]Subscriber {
         return s.vt.subscribers(s.ctx, a, name);
