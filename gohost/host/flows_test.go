@@ -183,15 +183,15 @@ func TestOverlaySubmit(t *testing.T) {
 			t.Fatalf("%s", r)
 		}
 		t.Logf("STEAK %s", r.body)
-		if v.rec.count() != 1 {
-			t.Fatalf("broadcasts %d", v.rec.count())
+		if v.recorded() != 1 {
+			t.Fatalf("broadcasts %d", v.recorded())
 		}
 		again := v.post("/@ov/overlay/submit", token)
 		if again.status != 200 || !bytes.Equal(again.body, r.body) {
 			t.Fatalf("repeat %s", again)
 		}
-		if v.rec.count() != 1 {
-			t.Fatalf("the repeat broadcast: %d", v.rec.count())
+		if v.recorded() != 1 {
+			t.Fatalf("the repeat broadcast: %d", v.recorded())
 		}
 		other := tokenOf(t, v, f, 0, 2) // the same output, spent again
 		wantErr(t, v.post("/@ov/overlay/submit", other), 409, "ERR_SPENT")
@@ -280,8 +280,8 @@ func TestConcurrent(t *testing.T) {
 		for i, tx := range txs {
 			v.wantStatus(names[i%apps], *tx.TxID(), "pending")
 		}
-		if v.rec.count() != len(txs) {
-			t.Fatalf("%d broadcasts, want %d", v.rec.count(), len(txs))
+		if v.recorded() != len(txs) {
+			t.Fatalf("%d broadcasts, want %d", v.recorded(), len(txs))
 		}
 	})
 }

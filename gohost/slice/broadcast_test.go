@@ -19,6 +19,7 @@ import (
 	"github.com/shruggr/skein/gohost/broadcast"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/tell"
 	"github.com/shruggr/skein/gohost/testsupport/arctest"
 	"github.com/shruggr/skein/gohost/testsupport/fixture"
 )
@@ -26,9 +27,10 @@ import (
 // The host's network side, step N1 (plans/skein-next/plan-host-network.md A, D), on the chain service
 // (plan-chain-slice-go.md G5): broadcast and proofs on one host, against a stand-in Arcade
 // (testsupport/arctest) over httptest, on regtest, with the chain slice's fixture app txstatus (its
-// submit validated and joined by the chain; its subscription pinged by the follower). go-sdk's ARC
-// client posts; 1sat-stack's arcadeclient reads the status and the stream; the chain hands the
-// broadcast service what it made pending, and the service gives the chain proofs and rejections.
+// submit validated and joined by the chain; its subscription delivered by the follower). go-sdk's ARC
+// client posts; 1sat-stack's arcadeclient reads the status and the stream; the host's tool tells the
+// broadcast service the chain's status facts saved (pending: sent), and the service gives the chain
+// proofs and rejections.
 
 const arcToken = "test-callback-token"
 
@@ -38,8 +40,9 @@ type bcOpts struct {
 	wrap      func(broadcast.Config) broadcast.Config // nil: the config as made
 }
 
-// broadcaster: a broadcast.Service over the stand-in, given to the env's Config (start the host,
-// then Start it). Closed at the test's end, before the host stops.
+// broadcaster: a broadcast.Service over the stand-in, its Service given to the env's Config in place
+// of any given before (start the host, then Start it). Closed at the test's end, before the host
+// stops.
 func (e *env) broadcaster(a *arctest.Arcade, o bcOpts) *broadcast.Service {
 	e.t.Helper()
 	tok := arcToken
@@ -63,7 +66,13 @@ func (e *env) broadcaster(a *arctest.Arcade, o bcOpts) *broadcast.Service {
 		e.t.Fatal(err)
 	}
 	e.t.Cleanup(svc.Close) // before the host's stop (cleanups run last first)
-	e.cfg.Broadcaster = svc
+	var svs []tell.Service // the env's Services, a broadcaster given before replaced (a restart)
+	for _, x := range e.cfg.Services {
+		if x.Name != broadcast.Name {
+			svs = append(svs, x)
+		}
+	}
+	e.cfg.Services = append(svs, svc.Service())
 	return svc
 }
 
@@ -340,9 +349,10 @@ func TestBroadcastRejected(t *testing.T) {
 	})
 }
 
-// N1: a stop between the chain's record and the send loses nothing (the next start's Refill hands
-// every pending transaction on again); a restart sends nothing twice (the start's reconcile finds it
-// taken); MINED after the restart is still taken.
+// N1 (plan-host-events.md 5.5): a stop between the chain's record and the send loses nothing (the
+// pending transaction is in the broadcaster's own list, written before its save was marked done; the
+// next start reads that list, not every transaction the chain holds); a restart sends nothing twice
+// (the start's reconcile finds it taken); MINED after the restart is still taken.
 func TestBroadcastRestart(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := tsEnv(t, b)

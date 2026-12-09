@@ -17,9 +17,10 @@ package host
 // The kernel checks the answer (its CHECK: a signature or key under counterparty anyone verified
 // against the instance's key, anything else recorded as the host's answer), ends S, and resumes the
 // thread that awaits it in the same write. A told save is DONE when the kernel answered each of its
-// hand-ins (200; 409 ERR_NOT_WAITING: answered before — a repeat; any other refusal, logged), or the
-// instance does not run and the work is kept for its start (tell.Work.Skip), or it is no instance
-// (dropped). A host error is tried again after a back-off. So a waiting signing thread is answered:
+// hand-ins (200; 409 ERR_NOT_WAITING: answered before — a repeat), or the instance does not run and the
+// work is kept for its start (tell.Work.Skip), or it is no instance (dropped). Anything else — a host
+// error, any other answer to the hand-in (an image with no /kernel/sign row: 404) — is logged and tried
+// again after a back-off: nothing times out. So a waiting signing thread is answered:
 // its fact's save stays below the service's progress until answered or kept, and a crash, a stop or
 // an instance stopped and started again tells it again (the kernel asks nothing again itself).
 
@@ -209,8 +210,8 @@ func (h *Host) stopSigning() {
 }
 
 // answerSign: steps 2-4 for the signing thread `thread` of handle. nil: the kernel answered the
-// hand-in (200, 409 ERR_NOT_WAITING, or another refusal, logged); pool.ErrStopped: the instance does
-// not run; any other error: the host's (try again).
+// hand-in (200, 409 ERR_NOT_WAITING); pool.ErrStopped: the instance does not run; any other error: not
+// answered (try again).
 func (h *Host) answerSign(ctx context.Context, handle string, thread cid.Cid) error {
 	if h.Stopped(handle) {
 		return pool.ErrStopped
@@ -271,11 +272,8 @@ func (h *Host) answerSign(ctx context.Context, handle string, thread cid.Cid) er
 		return nil
 	case h.Stopped(handle):
 		return pool.ErrStopped // stopped while it was handed in (the front answered it as no instance)
-	case rw.code >= 400 && rw.code < 500:
-		h.log.Error("host: a signing answer refused by the kernel", "handle", handle, "thread", thread, "status", rw.code, "body", string(rw.body))
-		return nil
 	}
-	return fmt.Errorf("the kernel answered %d: %s", rw.code, rw.body)
+	return fmt.Errorf("a signing thread was not answered: the hand-in got %d: %s", rw.code, rw.body)
 }
 
 // notSigningErr: the thread a signing fact names is no signing thread (its origin carries no `sign`

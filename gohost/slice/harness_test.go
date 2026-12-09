@@ -21,7 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
@@ -85,34 +84,6 @@ func image(t testing.TB, dir, app string) string {
 	return dir
 }
 
-// ------------------------------------------------------------------ the recorder
-
-// stamped: a transaction handed to the broadcaster and when (after the chain's save).
-type stamped struct {
-	Txid chainhash.Hash
-	At   time.Time
-}
-
-// recorder: a host.Broadcaster that keeps what it is handed, with the time (it never blocks).
-type recorder struct {
-	mu  sync.Mutex
-	got []stamped
-}
-
-func (r *recorder) Broadcast(txid chainhash.Hash) {
-	r.mu.Lock()
-	r.got = append(r.got, stamped{txid, time.Now()})
-	r.mu.Unlock()
-}
-
-func (r *recorder) Changed([]string) {}
-
-func (r *recorder) count() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.got)
-}
-
 // ------------------------------------------------------------------ the env
 
 type opts struct {
@@ -127,7 +98,6 @@ type env struct {
 	b       enginetest.Backend
 	cfg     host.Config
 	h       *host.Host
-	rec     *recorder
 	c       *chaintest.Chain
 	tr      *tracker
 	base    string
@@ -163,11 +133,11 @@ func prepare(t testing.TB, b enginetest.Backend, o opts) *env {
 	if o.disk {
 		home = filepath.Join(diskDir(t), "home")
 	}
-	e := &env{t: t, b: b, rec: &recorder{}, c: chaintest.New(t), tr: newTracker(), demo: o.app == nil, root: apptest.Root(t),
+	e := &env{t: t, b: b, c: chaintest.New(t), tr: newTracker(), demo: o.app == nil, root: apptest.Root(t),
 		client:  &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 256}},
 		ovImage: image(t, filepath.Join(t.TempDir(), "ov"), ovApp)}
 	e.cfg = host.Config{Home: home, Network: host.Regtest, Listen: "127.0.0.1:0",
-		Runtime: b.New, Broadcaster: e.rec, Log: quiet, AnswerWait: o.answer}
+		Runtime: b.New, Log: quiet, AnswerWait: o.answer}
 	t.Cleanup(e.stop)
 	return e
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/follow"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
@@ -22,8 +23,9 @@ import (
 
 // THE CHAIN SLICE through the whole host (plan-chain-slice-go.md; design-agreed-2026-12-05): the
 // fixture app txstatus, every request over HTTP. A submit is validated by the chain in its CHECK and
-// joined in its COMMIT; the follower pings the subscription the handler stated; the chain's change
-// (mined) pings it again; the chain's broadcast reaches the host's broadcaster.
+// joined in its COMMIT; the follower delivers the subscription the handler stated; the chain's change
+// (mined) is delivered again; the pending transaction reaches a service on the chain's facts (as the
+// broadcaster).
 func TestChainSlice(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
@@ -36,11 +38,11 @@ func TestChainSlice(t *testing.T) {
 			t.Fatalf("%s", r)
 		}
 		v.wantStatus("ts", *tx.TxID(), "pending")
-		if got := v.h.Follower().Following(store.ChainSource, chain.TxName(*tx.TxID())); len(got) != 1 {
-			t.Fatalf("following: %v", got)
+		if got, err := v.h.Store().Holders(follow.SubFacts + store.ChainSource + "/" + chain.TxName(*tx.TxID())); err != nil || len(got) != 1 || got[0] != "ts" {
+			t.Fatalf("following: %v %v", got, err)
 		}
-		if v.rec.count() != 1 {
-			t.Fatalf("%d broadcasts", v.rec.count())
+		if v.recorded() != 1 {
+			t.Fatalf("%d broadcasts", v.recorded())
 		}
 		v.headers(v.chain.Mine(tx))
 		if err := v.h.Chain().OfferProof(context.Background(), *tx.TxID(), tx.MerklePath.Bytes()); err != nil {
@@ -92,6 +94,7 @@ func (v *env) versions(txid chainhash.Hash) int {
 }
 
 func (v *env) broadcasts(txid chainhash.Hash) int {
+	v.recorded()
 	v.rec.mu.Lock()
 	defer v.rec.mu.Unlock()
 	n := 0

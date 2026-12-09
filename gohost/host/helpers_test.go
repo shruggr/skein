@@ -22,11 +22,13 @@ import (
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 
+	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/tell"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 	"github.com/shruggr/skein/gohost/testsupport/fixture"
@@ -73,24 +75,56 @@ func image(t testing.TB, app string) string {
 	return dir
 }
 
-// recorder: a Broadcaster that keeps what it is handed (it never blocks).
+// recorder: a durable service on the chain's transaction facts (as the broadcaster): it keeps each
+// transaction whose status is saved pending, once per version (never blocks).
 type recorder struct {
-	mu  sync.Mutex
-	got []chainhash.Hash
+	mu   sync.Mutex
+	got  []chainhash.Hash
+	seen map[string]bool
 }
 
-func (r *recorder) Broadcast(txid chainhash.Hash) {
-	r.mu.Lock()
-	r.got = append(r.got, txid)
-	r.mu.Unlock()
+func (r *recorder) service() tell.Service {
+	return tell.Service{Name: "recorder", Durable: true, Patterns: []tell.Pattern{{Chain: true, Prefix: chain.App + "/tx/"}},
+		Handle: func(w *tell.Work) {
+			for _, f := range w.Facts {
+				rec, err := w.Record(f)
+				if err != nil || rec["status"] != "pending" {
+					continue
+				}
+				h, err := chainhash.NewHashFromHex(strings.TrimPrefix(f.Name, chain.App+"/tx/"))
+				if err != nil {
+					continue
+				}
+				r.mu.Lock()
+				if k := f.Name + "\x00" + string(f.Version); !r.seen[k] {
+					r.seen[k] = true
+					r.got = append(r.got, *h)
+				}
+				r.mu.Unlock()
+			}
+			w.Done()
+		}}
 }
-
-func (r *recorder) Changed([]string) {}
 
 func (r *recorder) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.got)
+}
+
+// recorded: what the recorder kept once it handled every save made so far (its progress at the
+// store's Low() as it was at the call).
+func (v *env) recorded() int {
+	v.t.Helper()
+	low := v.h.Store().Low()
+	deadline := time.Now().Add(10 * time.Second)
+	for v.h.Tool().Progress("recorder") < low {
+		if time.Now().After(deadline) {
+			v.t.Fatalf("the recorder's progress %d below %d", v.h.Tool().Progress("recorder"), low)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return v.rec.count()
 }
 
 // env: a started host in a temp home.
@@ -110,13 +144,13 @@ type opt struct {
 	answerWait time.Duration
 	home       string
 	listen     string
-	log        *slog.Logger                          // nil → quiet
-	notices    func(handle string, ns []pool.Notice) // Config.Notices (H1)
-	hostNames  map[string]string                     // Config.HostNames (H2)
-	dflt       string                                // Config.DefaultInstance (K3)
-	keyName    string                                // Config.KeyName (a shared host's one name)
-	images     map[string]string                     // Config.Images (the images a create may name)
-	hostInst   string                                // Config.HostInstance
+	log        *slog.Logger      // nil → quiet
+	services   []tell.Service    // Config.Services (a product's)
+	hostNames  map[string]string // Config.HostNames (H2)
+	dflt       string            // Config.DefaultInstance (K3)
+	keyName    string            // Config.KeyName (a shared host's one name)
+	images     map[string]string // Config.Images (the images a create may name)
+	hostInst   string            // Config.HostInstance
 }
 
 func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
@@ -129,13 +163,13 @@ func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
 	if listen == "" {
 		listen = "127.0.0.1:0"
 	}
-	v := &env{t: t, rec: &recorder{}, chain: chaintest.New(t)}
+	v := &env{t: t, rec: &recorder{seen: map[string]bool{}}, chain: chaintest.New(t)}
 	log := o.log
 	if log == nil {
 		log = quiet
 	}
 	v.cfg = Config{Home: home, Network: Regtest, Listen: listen, Runtime: b.New, Kernels: 4, Log: log,
-		Broadcaster: v.rec, AnswerWait: o.answerWait, Notices: o.notices, HostNames: o.hostNames, DefaultInstance: o.dflt, KeyName: o.keyName,
+		Services: append([]tell.Service{v.rec.service()}, o.services...), AnswerWait: o.answerWait, HostNames: o.hostNames, DefaultInstance: o.dflt, KeyName: o.keyName,
 		Images: o.images, HostInstance: o.hostInst}
 	v.start()
 	t.Cleanup(func() { v.stop() })
@@ -454,14 +488,20 @@ func (v *env) wantStatus(h string, txid chainhash.Hash, want string) {
 	}
 }
 
+// place: a fact's place in an instance's event index.
+type place struct {
+	s, i   int64
+	thread cid.Cid
+}
+
 // placeOf: {s, i, thread} decoded.
-func placeOf(x any) (pool.Place, bool) {
+func placeOf(x any) (place, bool) {
 	m, ok := x.(map[string]any)
 	if !ok {
-		return pool.Place{}, false
+		return place{}, false
 	}
 	s, oks := m["s"].(int64)
 	i, oki := m["i"].(int64)
 	th, okt := m["thread"].(cid.Cid)
-	return pool.Place{S: s, I: i, Thread: th}, oks && oki && okt
+	return place{s, i, th}, oks && oki && okt
 }

@@ -102,19 +102,25 @@ func (e *env) has(h string, c cid.Cid) bool {
 
 // row: one row of the `events` op.
 type row struct {
-	place  pool.Place
+	place  place
 	record map[string]any
 }
 
-func placeOf(x any) (pool.Place, bool) {
+// place: a fact's place in an instance's event index.
+type place struct {
+	s, i   int64
+	thread cid.Cid
+}
+
+func placeOf(x any) (place, bool) {
 	m, ok := x.(map[string]any)
 	if !ok {
-		return pool.Place{}, false
+		return place{}, false
 	}
 	s, oks := m["s"].(int64)
 	i, oki := m["i"].(int64)
 	th, okt := m["thread"].(cid.Cid)
-	return pool.Place{S: s, I: i, Thread: th}, oks && oki && okt
+	return place{s, i, th}, oks && oki && okt
 }
 
 func (e *env) eventsOf(h string, q map[string]any) []row {

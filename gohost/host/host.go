@@ -158,7 +158,7 @@ type Host struct {
 	ses  *auth.Sessions
 	p    *pool.Pool
 	svc  *chain.Service
-	tool *tell.Tool        // the store's report of every save, and the services it tells (gohost/tell)
+	tool *tell.Tool       // the store's report of every save, and the services it tells (gohost/tell)
 	fl   *follow.Follower // the delivery service (gohost/follow)
 	m    *boot.Maker
 	fr   *front.Front

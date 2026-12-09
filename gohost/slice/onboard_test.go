@@ -41,6 +41,7 @@ import (
 	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/tell"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
@@ -61,7 +62,7 @@ func TestOnboard(t *testing.T) {
 		// eve's certificate held back: once eve's binding is stated, the instance's commit turn is
 		// held 3 s, so its signing threads' answers (each a commit) wait and no certificate is stated.
 		eve := &obHold{handle: obHandle, fact: "onboard/handle/eve", for_: 3 * time.Second}
-		e.cfg.Notices = eve.notices
+		e.cfg.Services = append(e.cfg.Services, eve.service())
 		e.start()
 		eve.h.Store(e.h)
 		img := apptest.Services(t, filepath.Join(t.TempDir(), "img"), obConfig)
@@ -103,9 +104,9 @@ func TestOnboard(t *testing.T) {
 	})
 }
 
-// obHold: once fact is emitted on handle (the first time), handle's commit turn held for for_ (a pool
-// Job, after any queued before it), and while held the fact's certificate checked not stated. The
-// Notices hook only starts it (it must not block or call the pool).
+// obHold: once fact is saved on handle (the first time), handle's commit turn held for for_ (a pool
+// Job, after any queued before it), and while held the fact's certificate checked not stated. Its live
+// service (host.Config.Services) only starts it.
 type obHold struct {
 	handle, fact string
 	for_         time.Duration
@@ -117,22 +118,18 @@ type obHold struct {
 	held         bool
 }
 
-func (o *obHold) notices(handle string, ns []pool.Notice) {
-	if handle != o.handle {
-		return
-	}
-	for _, n := range ns {
-		if n.Op != "emit" {
-			continue
+func (o *obHold) service() tell.Service {
+	return tell.Service{Name: "obhold", Patterns: []tell.Pattern{{Source: o.handle, Prefix: o.fact}}, Handle: func(w *tell.Work) {
+		for _, f := range w.Facts {
+			if f.Name == o.fact {
+				o.once.Do(func() {
+					o.wg.Add(1)
+					go o.hold()
+				})
+			}
 		}
-		if e, err := pool.DecodeEmit(n.V); err != nil || e.Address != o.fact {
-			continue
-		}
-		o.once.Do(func() {
-			o.wg.Add(1)
-			go o.hold()
-		})
-	}
+		w.Done()
+	}}
 }
 
 func (o *obHold) hold() {
@@ -198,7 +195,7 @@ func (o *obHold) wait() error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.err == nil && !o.held {
-		return errors.New(o.fact + " was never emitted: nothing was held")
+		return errors.New(o.fact + " was never saved: nothing was held")
 	}
 	return o.err
 }

@@ -1,9 +1,12 @@
 package follow
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -12,6 +15,8 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/ipfs/go-cid"
+	mh "github.com/multiformats/go-multihash"
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
@@ -22,6 +27,7 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/store/pebble"
+	"github.com/shruggr/skein/gohost/tell"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 	"github.com/shruggr/skein/gohost/testsupport/fixture"
 )
@@ -52,86 +58,105 @@ func eachStore(t *testing.T, f func(t *testing.T, s store.Engine)) {
 	})
 }
 
-// world: a pool over s with the chain service, its sink and the chain's fired names to a follower
-// (replaceable: a restart), instances of txstatus.
+// world: a pool over s (through a store that fails on demand) with the chain service; the store's
+// saves told to the follower by a tell.Tool (both replaceable: a restart); instances of txstatus.
 type world struct {
 	t       *testing.T
 	ctx     context.Context
-	s       store.Engine
+	s       *failing
 	svc     *chain.Service
 	c       *chaintest.Chain
 	p       *pool.Pool
 	f       atomic.Pointer[Follower]
-	mu      sync.Mutex // ins: written by boot, read by the follower's loop
-	ins     []Instance
+	tl      atomic.Pointer[tell.Tool]
 	stopped sync.Map
 	pings   atomic.Int64
 	clock   atomic.Int64
 	plog    sync.Mutex // pinged: written by the queues' goroutines
 	pinged  []string   // "<handle> <fact> <code>" of each ping the host ran, in the order run
+	errs    []error    // each delivery's host error, in order
+	rmu     sync.Mutex
+	reads   map[string]int // the follower's store reads, by what (the current follower's)
 }
 
 func newWorld(t *testing.T, s store.Engine) *world {
-	w := &world{t: t, ctx: context.Background(), s: s, c: chaintest.New(t)}
+	w := &world{t: t, ctx: context.Background(), s: &failing{Engine: s}, c: chaintest.New(t)}
 	var err error
-	w.svc, err = chain.New(chain.Config{Store: s, Network: chain.Regtest, Fired: func(names []string) {
-		if f := w.f.Load(); f != nil {
-			f.Changed(store.ChainSource, names)
-		}
-	}})
+	w.svc, err = chain.New(chain.Config{Store: w.s, Network: chain.Regtest})
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.p, err = pool.New(pool.Config{Engine: engine(t), Store: s, Chain: w.svc, Size: 4, // a blocked job takes one slot
-		Stopped: func(h string) bool { _, ok := w.stopped.Load(h); return ok },
-		Notices: func(h string, ns []pool.Notice) {
-			if f := w.f.Load(); f != nil {
-				f.Notices(h, ns)
-			}
-		}})
+	w.p, err = pool.New(pool.Config{Engine: engine(t), Store: w.s, Chain: w.svc, Size: 4, // a blocked job takes one slot
+		Stopped: w.isStopped})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if f := w.f.Load(); f != nil {
-			f.Close()
-		}
+		w.close()
 		w.p.Close()
 	})
+	w.follower()
 	if err := w.svc.Start(w.ctx, w.p.Chain); err != nil {
 		t.Fatal(err)
 	}
-	w.follower()
 	return w
 }
 
-// follower: a new follower (the old one closed), started.
-func (w *world) follower() *Follower {
-	if old := w.f.Load(); old != nil {
-		old.Close()
+func (w *world) isStopped(h string) bool { _, ok := w.stopped.Load(h); return ok }
+
+// close: the follower, then the tool, closed (as the host's stop).
+func (w *world) close() {
+	if f := w.f.Load(); f != nil {
+		f.Close()
 	}
-	f, err := New(Config{Pool: w.p, Instances: func() ([]Instance, error) {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		return append([]Instance(nil), w.ins...), nil
-	},
-		Stopped: func(h string) bool { _, ok := w.stopped.Load(h); return ok }})
+	if tl := w.tl.Load(); tl != nil {
+		tl.Close()
+	}
+}
+
+// follower: a new follower and tool (the old ones closed: a restart), started.
+func (w *world) follower() *Follower {
+	w.close()
+	f, err := New(Config{Pool: w.p, Store: w.s})
 	if err != nil {
 		w.t.Fatal(err)
 	}
 	f.onPing = func(h, _ string, at fact, code string, err error) {
+		w.plog.Lock()
 		if err == nil {
-			w.plog.Lock()
 			w.pinged = append(w.pinged, h+" "+at.name+" "+code)
-			w.plog.Unlock()
+		} else {
+			w.errs = append(w.errs, err)
 		}
+		w.plog.Unlock()
 		w.pings.Add(1)
 	}
+	w.rmu.Lock()
+	w.reads = map[string]int{}
+	w.rmu.Unlock()
+	f.onRead = func(what string) { w.rmu.Lock(); w.reads[what]++; w.rmu.Unlock() }
+	tl, err := tell.New(tell.Config{Store: w.s, Stopped: w.isStopped}, f.Service())
+	if err != nil {
+		w.t.Fatal(err)
+	}
 	w.f.Store(f)
-	if err := f.Start(); err != nil {
+	w.tl.Store(tl)
+	if err := tl.Start(); err != nil {
 		w.t.Fatal(err)
 	}
 	return f
+}
+
+// stop: h stopped (the pool refuses its jobs; the tool told).
+func (w *world) stop(h string) { w.stopped.Store(h, true); w.tl.Load().Stopped(h) }
+
+// start: h started (the tool feeds what was kept for it).
+func (w *world) start(h string) { w.stopped.Delete(h); w.tl.Load().Started(h) }
+
+func (w *world) read(what string) int {
+	w.rmu.Lock()
+	defer w.rmu.Unlock()
+	return w.reads[what]
 }
 
 func (w *world) boot(h string) {
@@ -143,9 +168,6 @@ func (w *world) boot(h string) {
 	if _, err := w.p.Boot(w.ctx, h, src, fixture.TxstatusArgs(w.t, src, h)); err != nil {
 		w.t.Fatal(err)
 	}
-	w.mu.Lock()
-	w.ins = append(w.ins, Instance{Handle: h, Apps: []string{"txstatus"}})
-	w.mu.Unlock()
 }
 
 func (w *world) request(method, path string, body []byte) map[string]any {
@@ -157,7 +179,13 @@ func (w *world) request(method, path string, body []byte) map[string]any {
 // submit: tx's BEEF through h's submit row (CHECK on a view, COMMIT in a job).
 func (w *world) submit(h string, tx *transaction.Transaction) {
 	w.t.Helper()
-	a := w.request("POST", "/txstatus/submit", chaintest.BEEF(w.t, tx))
+	w.commit(h, "/txstatus/submit", chaintest.BEEF(w.t, tx))
+}
+
+// commit: a request to path with body through h (CHECK on a view, COMMIT in a job), committed.
+func (w *world) commit(h, path string, body []byte) {
+	w.t.Helper()
+	a := w.request("POST", path, body)
 	var r kernel.Reply
 	if err := w.p.View(w.ctx, h, func(c *pool.Call) (err error) { r, err = c.Check(a); return err }); err != nil {
 		w.t.Fatal(err)
@@ -230,17 +258,22 @@ func (w *world) logLen(h string) int64 {
 	return n
 }
 
-// quiet: the follower has nothing waiting and made no ping for a moment.
+// quiet: the follower has nothing waiting, made no ping for a moment, and its progress is the
+// store's Low() (every save handled).
 func (w *world) quiet() {
 	w.t.Helper()
+	end := time.Now().Add(20 * time.Second)
 	for last := int64(-1); ; time.Sleep(50 * time.Millisecond) {
 		f := w.f.Load()
 		f.mu.Lock()
 		busy := len(f.queues) > 0 && !allIdle(f)
 		f.mu.Unlock()
 		n := w.pings.Load()
-		if !busy && n == last {
+		if !busy && n == last && w.tl.Load().Progress(Name) == w.s.Low() {
 			return
+		}
+		if time.Now().After(end) {
+			w.t.Fatalf("not quiet: busy %v, progress %d, Low %d", busy, w.tl.Load().Progress(Name), w.s.Low())
 		}
 		last = n
 	}
@@ -276,10 +309,10 @@ func (w *world) mine(tx *transaction.Transaction) {
 }
 
 // The one follower end to end with the fixture app: a submit's handler states a subscription to its
-// transaction's chain fact, which exists already (the submit wrote it): pinged once, the status
-// `pending` recorded. The chain's change (mined) pings it again. A restart reads the subscriptions
-// and pings each once: refused as not newer, nothing logged. A stopped instance is not pinged; its
-// start reads it again and pings.
+// transaction's chain fact, which exists already (the submit wrote it): the statement is delivered
+// once to its route, the status `pending` recorded. The chain's change (mined) is delivered. A restart
+// reads nothing: every save was handled, the progress is Low(). A stopped instance is not pinged; its
+// start delivers what it was owed.
 func TestFollow(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
@@ -291,115 +324,136 @@ func TestFollow(t *testing.T) {
 		a := w.c.Spend(f, 0, 900, nil)
 		w.submit("ts", a)
 		w.wantStatus("ts", a, "pending")
-		if got := w.f.Load().Following(store.ChainSource, chain.TxName(*a.TxID())); len(got) != 1 || got[0] != "ts txstatus/status" {
-			t.Fatalf("%v", got)
+		if hs, err := s.Holders(SubFacts + store.ChainSource + "/" + chain.TxName(*a.TxID())); err != nil || len(hs) != 1 || hs[0] != "ts" {
+			t.Fatalf("holders %v %v", hs, err)
 		}
 		w.mine(a)
 		w.wantStatus("ts", a, "mined")
 		w.quiet()
 
-		// A restart: every subscription read, each pinged once; nothing newer: nothing logged.
+		// A restart: nothing told, nothing read, nothing logged.
 		n := w.logLen("ts")
 		before := w.pings.Load()
 		w.follower()
 		w.quiet()
-		if w.pings.Load() == before || w.logLen("ts") != n {
-			t.Fatalf("pings %d → %d, log %d → %d", before, w.pings.Load(), n, w.logLen("ts"))
-		}
-		if got := w.f.Load().Following(store.ChainSource, chain.TxName(*a.TxID())); len(got) != 1 {
-			t.Fatalf("after the restart: %v", got)
+		if w.pings.Load() != before || w.logLen("ts") != n || w.read("holders") != 0 || w.read("statements") != 0 {
+			t.Fatalf("pings %d → %d, log %d → %d, reads %v", before, w.pings.Load(), n, w.logLen("ts"), w.reads)
 		}
 
-		// Stopped: not pinged; started: read again and pinged.
+		// Stopped: not pinged; started: delivered.
 		b := w.c.Spend(f, 1, 900, nil)
 		w.submit("ts", b)
 		w.wantStatus("ts", b, "pending")
 		w.quiet()
-		w.stopped.Store("ts", true)
+		w.stop("ts")
 		w.mine(b)
 		w.quiet()
 		w.stopped.Delete("ts")
 		if got := w.status("ts", b); got["status"] != "pending" {
 			t.Fatalf("a stopped instance was pinged: %v", got)
 		}
-		w.f.Load().InstanceStarted("ts")
+		w.start("ts")
 		w.wantStatus("ts", b, "mined")
 	})
 }
 
-// The table from notices alone: a subscription stated, re-stated with another route, ended
-// (`route: null`); a `failed` notice of the source pings every follower of its facts.
-func TestTable(t *testing.T) {
-	f, err := New(Config{Pool: &pool.Pool{}, Instances: func() ([]Instance, error) { return nil, nil }})
+// A statement under a name: folded per (from, route), the latest of each deciding; another app's
+// statement of the same route keeps it live; ended routes are not delivered. The statement's own
+// fact names its subject.
+func TestRoutesFold(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		f, err := New(Config{Pool: &pool.Pool{}, Store: s})
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := SubFacts + "y/app/fact/1"
+		stmt := func(from, route string, end bool) map[string]any {
+			rq := map[string]any{"route": route}
+			if end {
+				rq["end"] = true
+			}
+			return map[string]any{"kind": "event", "event": name, "app": "kernel", "from": from, "request": rq}
+		}
+		state(t, s, "x", name,
+			stmt("a", "a/on", false), stmt("b", "a/on", false), stmt("a", "a/other", false),
+			stmt("a", "a/on", true), stmt("b", "b/gone", false), stmt("b", "b/gone", true),
+			map[string]any{"app": "next", "from": "a", "request": map[string]any{"route": "x/not"}}) // not the kernel's
+		got, err := f.routes("x", name)
+		if err != nil || fmt.Sprint(got) != "[a/on a/other]" {
+			t.Fatalf("%v %v", got, err)
+		}
+		if at, ok := subject(name); !ok || at != (fact{"y", "app/fact/1"}) {
+			t.Fatalf("%v %v", at, ok)
+		}
+		for _, bad := range []string{SubFacts + "y", SubFacts + "/f", SubFacts + "y/"} {
+			if _, ok := subject(bad); ok {
+				t.Fatalf("%q", bad)
+			}
+		}
+		if _, ok := subOf(map[string]any{"app": "kernel", "from": "a", "request": map[string]any{"route": "r", "end": "yes"}}); ok {
+			t.Fatal("an end that is no bool")
+		}
+	})
+}
+
+// state: set h's statements under name, in order (each a version; its record a block of the batch).
+func state(t *testing.T, s store.Engine, h, name string, recs ...map[string]any) {
+	t.Helper()
+	w, err := s.Writer(h)
 	if err != nil {
 		t.Fatal(err)
 	}
-	emit := func(name string, route any) pool.Notice {
-		return pool.Notice{Op: "emit", V: dagcbor.MustEncode(map[string]any{"address": name, "message": map[string]any{"kind": "event", "event": name, "route": route}, "transport": "fact"})}
+	if err := w.Begin(); err != nil {
+		t.Fatal(err)
 	}
-	f.Notices("x", []pool.Notice{emit("app/subscription/y/app/fact/1", "app/on")})
-	if got := f.Following("y", "app/fact/1"); len(got) != 1 || got[0] != "x app/on" {
-		t.Fatalf("%v", got)
-	}
-	if waiting(f) != 1 {
-		t.Fatalf("a new subscription is not pinged once: %v", f.queues)
-	}
-	f.Notices("x", []pool.Notice{emit("app/subscription/y/app/fact/1", "app/other")})
-	if got := f.Following("y", "app/fact/1"); len(got) != 1 || got[0] != "x app/other" {
-		t.Fatalf("%v", got)
-	}
-	f.queues = map[string]*queue{}
-	f.Notices("y", []pool.Notice{emit("app/fact/1", nil), emit("app/fact/2", nil)})
-	if waiting(f) != 1 {
-		t.Fatalf("a change: %v", f.queues)
-	}
-	f.queues = map[string]*queue{}
-	f.Notices("y", []pool.Notice{{Op: "failed"}})
-	if waiting(f) != 1 || !f.queues["y"].reread {
-		t.Fatalf("a failed notice: %v", f.queues)
-	}
-	f.Notices("x", []pool.Notice{emit("app/subscription/y/app/fact/1", nil)})
-	if got := f.Following("y", "app/fact/1"); len(got) != 0 {
-		t.Fatalf("ended: %v", got)
-	}
-	for _, bad := range []string{"app/subscription/y", "app/subscription//f", "/subscription/y/f", "app/subs/y/f"} {
-		if _, ok := Parse(bad); ok {
-			t.Fatalf("%q parsed", bad)
+	for i, r := range recs {
+		b := dagcbor.MustEncode(r)
+		hs, _ := mh.Sum(b, mh.SHA2_256, -1)
+		c := cid.NewCidV1(cid.DagCBOR, hs)
+		if err := w.Put(c.Bytes(), b); err != nil {
+			t.Fatal(err)
 		}
+		v := binary.BigEndian.AppendUint64(nil, uint64(i+1))
+		if err := w.PutKey(append(store.FactPrefix(name, true), v...), dagcbor.MustEncode(c)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tip := []byte("tip of " + h)
+	hs, _ := mh.Sum(tip, mh.SHA2_256, -1)
+	tc := cid.NewCidV1(cid.Raw, hs)
+	if err := w.Put(tc.Bytes(), tip); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SetPointer("log", tc.Bytes(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Commit(); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// The chain instance (handle `chain`) is nobody's source (plan-chain-instance.md section 11, Q-P4):
-// the source `chain` is the chain's records, so its own emits and its `failed` notice ping no follower
-// of a chain fact; the chain's saves (Changed) still do.
+// The chain instance (handle `chain`) is nobody's source (plan-chain-instance.md section 11, Q-P4;
+// plan-host-events 6g): the source `chain` is the chain area's facts, so a fact of the set `chain`
+// asks for no delivery; the chain area's fact of the same name does.
 func TestChainInstanceIsNoSource(t *testing.T) {
-	f, err := New(Config{Pool: &pool.Pool{}, Instances: func() ([]Instance, error) { return nil, nil }})
+	s := mem.New()
+	f, err := New(Config{Pool: &pool.Pool{}, Store: s})
 	if err != nil {
 		t.Fatal(err)
 	}
-	emit := func(name string) pool.Notice {
-		return pool.Notice{Op: "emit", V: dagcbor.MustEncode(map[string]any{"address": name, "message": map[string]any{"kind": "event", "event": name}, "transport": "fact"})}
+	state(t, s, "x", SubFacts+"chain/chain/tx/1", map[string]any{"app": "kernel", "from": "app", "request": map[string]any{"route": "app/on"}})
+	ts, err := f.targets(&tell.Work{Facts: []store.Fact{{Source: store.ChainSource, Name: "chain/tx/1"}}})
+	if err != nil || len(ts) != 0 {
+		t.Fatalf("the chain instance's fact: %v %v", ts, err)
 	}
-	f.Notices("x", []pool.Notice{{Op: "emit", V: dagcbor.MustEncode(map[string]any{"address": "app/subscription/chain/chain/tx/1", "message": map[string]any{"kind": "event", "route": "app/on"}, "transport": "fact"})}})
-	if got := f.Following(store.ChainSource, "chain/tx/1"); len(got) != 1 || got[0] != "x app/on" {
-		t.Fatalf("%v", got)
+	ts, err = f.targets(&tell.Work{Facts: []store.Fact{{Chain: true, Source: store.ChainSource, Name: "chain/tx/1"}}})
+	if err != nil || len(ts) != 1 || ts[0] != (target{"x", job{"app/on", fact{store.ChainSource, "chain/tx/1"}}}) {
+		t.Fatalf("the chain area's fact: %v %v", ts, err)
 	}
-	f.queues = map[string]*queue{}
-	f.Notices(store.ChainSource, []pool.Notice{emit("chain/tx/1")})
-	if q := f.queues["x"]; q != nil && len(q.order) > 0 {
-		t.Fatalf("the chain instance's emit pinged a follower of the chain's fact: %v", q.order)
-	}
-	f.Notices(store.ChainSource, []pool.Notice{{Op: "failed"}})
-	if q := f.queues["x"]; q != nil && len(q.order) > 0 {
-		t.Fatalf("the chain instance's failed notice pinged a follower of the chain's fact: %v", q.order)
-	}
-	if q := f.queues[store.ChainSource]; q == nil || !q.reread {
-		t.Fatal("the chain instance's failed notice did not read its own subscriptions again")
-	}
-	f.queues = map[string]*queue{}
-	f.Changed(store.ChainSource, []string{"chain/tx/1"})
-	if q := f.queues["x"]; q == nil || len(q.order) != 1 {
-		t.Fatalf("the chain's save did not ping its follower: %v", f.queues)
+	// For another instance: none of x's.
+	ts, err = f.targets(&tell.Work{For: "y", Facts: []store.Fact{{Chain: true, Source: store.ChainSource, Name: "chain/tx/1"}}})
+	if err != nil || len(ts) != 0 {
+		t.Fatalf("for y: %v %v", ts, err)
 	}
 }
 
@@ -498,8 +552,8 @@ func TestQueuePerInstance(t *testing.T) {
 }
 
 // Follow-up B: a stopped instance's queue ends: x stopped while its delivery is blocked and more wait —
-// none is delivered (the blocked one is refused by the pool as stopped, the others dropped), its queue
-// is gone; its start reads it again and delivers.
+// none is delivered (each refused by the pool as stopped and kept for x's start), its queue is gone; its
+// start delivers them.
 func TestQueueEndsAtStop(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
@@ -521,7 +575,7 @@ func TestQueueEndsAtStop(t *testing.T) {
 		for _, tx := range txs {
 			w.mine(tx)
 		}
-		w.stopped.Store("x", true)
+		w.stop("x")
 		release()
 		w.quiet()
 		fl := w.f.Load()
@@ -540,7 +594,7 @@ func TestQueueEndsAtStop(t *testing.T) {
 				t.Fatalf("a stopped instance was pinged: %v", got)
 			}
 		}
-		fl.InstanceStarted("x")
+		w.start("x")
 		for _, tx := range txs {
 			w.wantStatus("x", tx, "mined")
 		}
@@ -550,7 +604,8 @@ func TestQueueEndsAtStop(t *testing.T) {
 // G8 (plan-chain-module Q-E): every version of a followed fact is delivered, in order. The first
 // delivery takes the latest version (pending); while the instance is stopped the fact moves twice
 // (mined, then reorged out); started, it takes the version after the one it took, then the next, each
-// its own entry, and nothing is skipped or taken twice.
+// its own entry, and nothing is skipped or taken twice: a stopped subscriber gets every owed version,
+// in order.
 func TestDeliveryTakesEveryVersionInOrder(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
@@ -564,7 +619,7 @@ func TestDeliveryTakesEveryVersionInOrder(t *testing.T) {
 		w.wantStatus("ts", a, "pending")
 		w.quiet()
 
-		w.stopped.Store("ts", true)
+		w.stop("ts")
 		fork := w.c.Height()
 		w.mine(a) // version 2: mined
 		w.c.Fork(fork)
@@ -582,7 +637,7 @@ func TestDeliveryTakesEveryVersionInOrder(t *testing.T) {
 		}
 		w.stopped.Delete("ts")
 		n := w.logLen("ts")
-		w.f.Load().InstanceStarted("ts")
+		w.start("ts")
 		w.wantStatus("ts", a, vs[2].Text("status"))
 		w.quiet()
 
@@ -616,4 +671,380 @@ func TestDeliveryTakesEveryVersionInOrder(t *testing.T) {
 			t.Fatalf("log %d → %d, want two entries", n, got)
 		}
 	})
+}
+
+// ------------------------------------------------------------------ plan-host-events.md stage 3
+
+// failing: a store whose writers' pointer-moving commits of one set fail while armed: `skip` of them
+// pass first, then `fail` fail (a COMMIT's write 1 records the entry, its write 2 the processing).
+type failing struct {
+	store.Engine
+	mu         sync.Mutex
+	set        string
+	skip, fail int
+}
+
+func (e *failing) arm(set string, skip, fail int) {
+	e.mu.Lock()
+	e.set, e.skip, e.fail = set, skip, fail
+	e.mu.Unlock()
+}
+
+func (e *failing) Writer(set string) (store.Store, error) {
+	w, err := e.Engine.Writer(set)
+	if err != nil {
+		return nil, err
+	}
+	return &failingStore{Store: w, e: e, set: set}, nil
+}
+
+type failingStore struct {
+	store.Store
+	e      *failing
+	set    string
+	moving bool
+}
+
+func (s *failingStore) Begin() error { s.moving = false; return s.Store.Begin() }
+
+func (s *failingStore) SetPointer(name string, c, expected []byte) error {
+	s.moving = true
+	return s.Store.SetPointer(name, c, expected)
+}
+
+func (s *failingStore) Commit() error {
+	if s.moving {
+		s.moving = false
+		s.e.mu.Lock()
+		fail := false
+		if s.e.set == s.set {
+			if s.e.skip > 0 {
+				s.e.skip--
+			} else if s.e.fail > 0 {
+				s.e.fail--
+				fail = true
+			}
+		}
+		s.e.mu.Unlock()
+		if fail {
+			s.Store.Rollback()
+			return errors.New("disk on fire")
+		}
+	}
+	return s.Store.Commit()
+}
+
+func (s *failingStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
+
+func (s *failingStore) Chain(p store.ChainPart) error { return s.Store.(store.Conditional).Chain(p) }
+
+// takenBy: the versions route took of (source, name) in h's log, oldest first (each entry named the
+// route, its door.read the version it took).
+func (w *world) takenBy(h, route, source, name string) [][]byte {
+	w.t.Helper()
+	v, err := w.s.View(h)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	defer v.Close()
+	at, ok, err := v.Pointer("log")
+	if err != nil || !ok {
+		w.t.Fatalf("%s's log: %v %v", h, ok, err)
+	}
+	var out [][]byte
+	for at != nil {
+		b, ok, err := v.Get(at)
+		if err != nil || !ok {
+			w.t.Fatalf("an entry of %s: %v %v", h, ok, err)
+		}
+		e, err := dagcbor.Map(b)
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		if e["name"] == route {
+			door, _ := e["door"].(map[string]any)
+			rd, _ := door["read"].(map[string]any)
+			if rd["source"] == source && rd["name"] == name {
+				ver, _ := rd["version"].([]byte)
+				out = append([][]byte{ver}, out...)
+			}
+		}
+		prev, _ := e["prev"].(cid.Cid)
+		if !prev.Defined() {
+			break
+		}
+		at = prev.Bytes()
+	}
+	return out
+}
+
+// wantVersions: route took of (source, name) exactly the fact's versions, each once, in order.
+func (w *world) wantVersions(h, route, source, name string, n int) {
+	w.t.Helper()
+	got := w.takenBy(h, route, source, name)
+	if len(got) != n {
+		w.t.Fatalf("%s took %d versions of %s/%s, want %d", route, len(got), source, name, n)
+	}
+	for i := 1; i < len(got); i++ {
+		if bytes.Compare(got[i-1], got[i]) >= 0 {
+			w.t.Fatalf("%s took %x after %x", route, got[i], got[i-1])
+		}
+	}
+}
+
+// A crash after a save: the delivery it asks for has not ended (the instance's turn held) when the
+// follower and the tool go; the progress stays below that save. The next start reads the save index
+// from the progress only — the store reads it makes are those the saves since then ask for (one
+// Holders per fact saved from the progress on, the delivery's own included), none per subscription
+// held — and delivers it.
+func TestCrashResumesWithoutPerSubscriptionWork(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		const n = 8
+		f := w.c.Fund(n)
+		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(f)}); err != nil {
+			t.Fatal(err)
+		}
+		w.boot("ts")
+		var txs []*transaction.Transaction
+		for i := 0; i < n; i++ {
+			tx := w.c.Spend(f, uint32(i), 900, nil)
+			txs = append(txs, tx)
+			w.submit("ts", tx)
+		}
+		for _, tx := range txs {
+			w.wantStatus("ts", tx, "pending")
+		}
+		w.quiet()
+		release := w.hold("ts")
+		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(txs[0])}); err != nil {
+			t.Fatal(err)
+		}
+		mined := w.s.Low() // the proof's save: the transaction's fact mined
+		if err := w.svc.OfferProof(w.ctx, *txs[0].TxID(), txs[0].MerklePath.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, "the delivery queued", func() bool {
+			fl := w.f.Load()
+			fl.mu.Lock()
+			defer fl.mu.Unlock()
+			return waiting(fl) > 0 || len(fl.queues) > 0
+		})
+		w.close() // the crash: the delivery never ended
+		release()
+		progress := w.tl.Load().Progress(Name)
+		if progress > mined {
+			t.Fatalf("the progress %d passed the save %d whose delivery did not end", progress, mined)
+		}
+		w.follower()
+		w.wantStatus("ts", txs[0], "mined")
+		w.quiet()
+		// Every fact saved since the progress: the mined save's, and the delivery's own entry's.
+		facts := 0
+		if err := s.Saves(progress, func(sv store.Save) error {
+			for _, fa := range sv.Facts {
+				if fa.Chain || fa.Source != store.ChainSource {
+					facts++
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := w.read("holders"); got != facts {
+			t.Fatalf("the start made %d Holders reads, want %d (one per fact saved since the progress)", got, facts)
+		}
+		if got := w.read("statements"); got > facts {
+			t.Fatalf("the start read the statements %d times for %d facts", got, facts)
+		}
+		for _, tx := range txs[1:] {
+			if got := w.status("ts", tx); got["status"] != "pending" {
+				t.Fatalf("%v", got)
+			}
+		}
+	})
+}
+
+// next.wasm and listen.wasm (kernel-zig/test/call): one instance of both apps.
+var twoRows = []any{
+	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "path": "/follow", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "path": "/listen-follow", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "listen.listen.follow"},
+	map[string]any{"kind": "event", "name": "next/heard", "handler": "next.main.event"},
+	map[string]any{"kind": "event", "name": "listen/heard", "handler": "listen.listen.heard"},
+}
+
+// bootTwo: an instance h of the apps next and listen, made by hand with the `append` op, recovered.
+func (w *world) bootTwo(h string) {
+	t := w.t
+	t.Helper()
+	code := func(name string) ([]byte, cid.Cid) {
+		b, err := os.ReadFile(filepath.Join(fixture.Root(), "kernel-zig", "test", "call", name+".wasm"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs, _ := mh.Sum(b, mh.SHA2_256, -1)
+		return b, cid.NewCidV1(cid.Raw, hs)
+	}
+	err := w.p.Job(w.ctx, h, func(wr *pool.Writer) error {
+		put := func(v any) cid.Cid {
+			r, err := wr.Op("put", v)
+			if err != nil || r.Error != "" {
+				t.Fatalf("put: %v %s", err, r.Error)
+			}
+			c, _ := dagcbor.Decode(r.OK)
+			return c.(cid.Cid)
+		}
+		heads := map[string]any{}
+		for _, a := range []struct{ app, prog string }{{"next", "main"}, {"listen", "listen"}} {
+			b, c := code(a.app)
+			if r, err := wr.Op("putblock", map[string]any{"cid": c, "bytes": b}); err != nil || r.Error != "" {
+				t.Fatalf("putblock: %v %s", err, r.Error)
+			}
+			prog := put(map[string]any{"kind": "program", "name": a.app, "app": a.app, "code": map[string]any{"wasm": c}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
+			heads[a.app+"/app"] = put(map[string]any{"kind": "app", "name": a.app, "programs": map[string]any{a.prog: prog}})
+		}
+		g := put(map[string]any{"kind": "genesis", "identity": fixture.Identity, "handle": h, "routes": twoRows, "heads": heads})
+		if r, err := wr.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}); err != nil || r.Error != "" {
+			t.Fatalf("append: %v %s", err, r.Error)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.p.Recover(w.ctx, h); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Two apps of one instance follow one fact, each with its own route: each statement is delivered to
+// its route once; each later version reaches each route once, in order (the kernel's taken mark per
+// route), however the saves are told.
+func TestTwoAppsEachTakeEveryVersionOnce(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		w.bootTwo("two")
+		w.commit("two", "/ping", nil) // next/ping version 1
+		follow := func(path, route string) {
+			w.commit("two", path, dagcbor.MustEncode(map[string]any{"source": "two", "fact": "next/ping", "route": route}))
+		}
+		follow("/follow", "next/heard")
+		follow("/listen-follow", "listen/heard")
+		w.quiet()
+		w.wantVersions("two", "next/heard", "two", "next/ping", 1)
+		w.wantVersions("two", "listen/heard", "two", "next/ping", 1)
+		for i := 0; i < 3; i++ {
+			w.commit("two", "/ping", nil)
+		}
+		w.quiet()
+		w.wantVersions("two", "next/heard", "two", "next/ping", 4)
+		w.wantVersions("two", "listen/heard", "two", "next/ping", 4)
+		// A repeat: every save told again from the start of the index (the progress set back), each
+		// delivery refused as not newer; nothing more taken.
+		n := w.logLen("two")
+		w.close()
+		if err := s.PutRecords(store.KV{Key: []byte("h" + Name + "\x00p"), Value: binary.BigEndian.AppendUint64(nil, 0)}); err != nil {
+			t.Fatal(err)
+		}
+		w.follower()
+		w.quiet()
+		if w.logLen("two") != n {
+			t.Fatalf("a repeat logged %d entries", w.logLen("two")-n)
+		}
+		w.wantVersions("two", "next/heard", "two", "next/ping", 4)
+		w.wantVersions("two", "listen/heard", "two", "next/ping", 4)
+	})
+}
+
+// A delivery whose COMMIT recorded its entry but whose processing failed (ErrNotProcessed) is not
+// ended: it is tried again; a newer version saved meanwhile is delivered too. Both versions are taken,
+// in order, each once.
+func TestNotProcessedThenNewer(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		f := w.c.Fund(1)
+		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(f)}); err != nil {
+			t.Fatal(err)
+		}
+		w.boot("ts")
+		a := w.c.Spend(f, 0, 900, nil)
+		w.submit("ts", a)
+		w.wantStatus("ts", a, "pending")
+		w.quiet()
+		name := chain.TxName(*a.TxID())
+		w.s.arm("ts", 1, 1) // the next COMMIT's write 1 lands, its write 2 fails
+		fork := w.c.Height()
+		w.mine(a) // version 2
+		eventually(t, "ErrNotProcessed", func() bool {
+			w.plog.Lock()
+			defer w.plog.Unlock()
+			for _, err := range w.errs {
+				if errors.Is(err, pool.ErrNotProcessed) {
+					return true
+				}
+			}
+			return false
+		})
+		w.c.Fork(fork) // version 3: reorged out
+		if _, err := w.svc.TakeHeaders(w.ctx, fork+1, [][]byte{w.c.Empty(), w.c.Empty()}); err != nil {
+			t.Fatal(err)
+		}
+		w.quiet()
+		vs, err := w.svc.Versions(name)
+		if err != nil || len(vs) != 3 {
+			t.Fatalf("%d %v", len(vs), err)
+		}
+		w.wantStatus("ts", a, vs[2].Text("status"))
+		w.wantVersions("ts", "txstatus/status", store.ChainSource, name, 3)
+	})
+}
+
+// A removed instance's work is dropped: its subscription stays in the index (name keys are
+// permanent), but a save of its fact asks for a delivery to a handle that is no instance: nothing is
+// kept for it and the progress moves on.
+func TestRemovedHandleDropped(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		f := w.c.Fund(1)
+		if _, err := w.svc.TakeHeaders(w.ctx, w.c.Height()+1, [][]byte{w.c.Mine(f)}); err != nil {
+			t.Fatal(err)
+		}
+		w.boot("ts")
+		a := w.c.Spend(f, 0, 900, nil)
+		w.submit("ts", a)
+		w.wantStatus("ts", a, "pending")
+		w.quiet()
+		w.stop("ts")
+		if err := s.DeleteSet("ts"); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.tl.Load().Removed("ts"); err != nil {
+			t.Fatal(err)
+		}
+		before := len(w.pingsOf("ts"))
+		w.mine(a)
+		w.quiet()
+		if got := len(w.pingsOf("ts")); got != before {
+			t.Fatal("delivered to a removed instance")
+		}
+		kept := 0
+		if err := s.ScanRecords([]byte("h"+Name+"\x00s"), func(k, v []byte) error { kept++; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if kept != 0 {
+			t.Fatalf("%d numbers kept for a removed instance", kept)
+		}
+	})
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	end := time.Now().Add(20 * time.Second)
+	for !ok() {
+		if time.Now().After(end) {
+			t.Fatalf("not %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }

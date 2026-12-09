@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -211,34 +212,64 @@ func (v *env) answerOf(h string, th cid.Cid) map[string]any {
 	return out
 }
 
-// design 6, S5/S6 "no timeout; a restart asks again": a signing thread whose answer was not taken (the
-// image had no /kernel/sign row: the hand-in refused 404) stays waiting, and so does the request that
-// awaits it — nothing times out. Root adds the row; nothing asks again until the host's next start, whose
-// Recover hands the thread's request over again (kernel: signAgain, no write); the answerer answers it,
-// the signing thread ends finished and the request's thread with it.
+// sgRoute: a signing app whose image has no /kernel/sign row (the hand-in refused 404) and a root
+// that may add it; its identity, the root, and a request's signing thread left waiting.
+func (v *env) sgNoRow(t *testing.T) (id []byte, root *ec.PrivateKey, th cid.Cid) {
+	root, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []any{signRows[0], map[string]any{"kind": "request", "path": "/kernel/route", "role": "root", "handler": "kernel.route"}}
+	id = v.signAppWith("sg", rows, map[string]any{"root": []any{root.PubKey().Compressed()}})
+	r := v.signedPost("sg", id, "/sign", sigFrame([]byte("d")))
+	if r.status != http.StatusAccepted {
+		t.Fatalf("POST /sign: %s", r)
+	}
+	var acc struct{ Thread string }
+	if err := json.Unmarshal(r.body, &acc); err != nil {
+		t.Fatal(err)
+	}
+	if th, err = cid.Decode(acc.Thread); err != nil {
+		t.Fatal(err)
+	}
+	return id, root, th
+}
+
+// wantSignFinished: the request's thread th finished with the signing thread's verified outcome.
+func (v *env) wantSignFinished(t *testing.T, th cid.Cid) {
+	until(t, "the request's thread finished", func() bool { return v.answerOf("sg", th)["state"] == "finished" })
+	ans, _ := v.answerOf("sg", th)["answer"].(map[string]any)
+	x, err := dagcbor.Map(ans["body"].([]byte))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if x["state"] != "finished" || x["result"].(map[string]any)["check"] != "verified" {
+		t.Fatalf("the signing thread's outcome: %v", x)
+	}
+}
+
+// design 6, S5/S6 "no timeout; a restart asks again" (plan-host-events.md 5.3): a signing thread whose
+// answer was not taken (the image had no /kernel/sign row: the hand-in refused 404) stays waiting, and
+// so does the request that awaits it — nothing times out, and its save stays below the signing
+// service's progress. A restart tells it again (refused again). Root adds the row: the answerer's next
+// try answers it, the signing thread ends finished and the request's thread with it.
 func TestSignThreadAskedAgainAtAStart(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		logs := &logBuf{}
 		v := newEnv(t, b, opt{answerWait: 300 * time.Millisecond, log: logs.logger()})
-		root, err := ec.NewPrivateKey()
-		if err != nil {
-			t.Fatal(err)
+		id, root, th := v.sgNoRow(t)
+		refused := func() int { return strings.Count(logs.String(), "the hand-in got 404") }
+		until(t, "the answerer's hand-in refused", func() bool { return refused() > 0 })
+		if a := v.answerOf("sg", th); a["state"] != "waiting" {
+			t.Fatalf("the request's thread: %v", a)
 		}
-		rows := []any{signRows[0], map[string]any{"kind": "request", "path": "/kernel/route", "role": "root", "handler": "kernel.route"}}
-		id := v.signAppWith("sg", rows, map[string]any{"root": []any{root.PubKey().Compressed()}})
-		r := v.signedPost("sg", id, "/sign", sigFrame([]byte("d")))
-		if r.status != http.StatusAccepted {
-			t.Fatalf("POST /sign: %s", r)
+		if p, low := v.h.Tool().Progress("sign"), v.h.Store().Low(); p >= low {
+			t.Fatalf("the signing service's progress %d at Low() %d: an unanswered thread was done", p, low)
 		}
-		var acc struct{ Thread string }
-		if err := json.Unmarshal(r.body, &acc); err != nil {
-			t.Fatal(err)
-		}
-		th, err := cid.Decode(acc.Thread)
-		if err != nil {
-			t.Fatal(err)
-		}
-		until(t, "the answerer's hand-in refused", func() bool { return has([]byte(logs.String()), "a signing thread was not answered", "404") })
+		v.stop()
+		n := refused()
+		v.start()
+		until(t, "the restart's hand-in refused", func() bool { return refused() > n })
 		if a := v.answerOf("sg", th); a["state"] != "waiting" {
 			t.Fatalf("the request's thread: %v", a)
 		}
@@ -246,21 +277,42 @@ func TestSignThreadAskedAgainAtAStart(t *testing.T) {
 		if r := v.signedPostBy(root, "sg", id, "/kernel/route", add); r.status != http.StatusOK {
 			t.Fatalf("adding the row: %s", r)
 		}
-		time.Sleep(200 * time.Millisecond)
-		if a := v.answerOf("sg", th); a["state"] != "waiting" {
-			t.Fatalf("answered without a start: %v", a)
+		v.wantSignFinished(t, th)
+	})
+}
+
+// plan-host-events.md 5.3: a signing thread of an instance stopped before it was answered is kept for
+// the instance's start (one number kept, no row per thread) and answered at that start, in the same
+// process.
+func TestSignThreadOfAStoppedInstance(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		logs := &logBuf{}
+		v := newEnv(t, b, opt{answerWait: 300 * time.Millisecond, log: logs.logger()})
+		id, root, th := v.sgNoRow(t)
+		refused := func() int { return strings.Count(logs.String(), "the hand-in got 404") }
+		until(t, "the answerer backing off", func() bool { return refused() >= 4 }) // the next try ≥ 1.6 s away
+		add := dagcbor.MustEncode(map[string]any{"op": "add", "row": signRows[1]})
+		if r := v.signedPostBy(root, "sg", id, "/kernel/route", add); r.status != http.StatusOK {
+			t.Fatalf("adding the row: %s", r)
 		}
-		v.stop()
-		v.start()
-		until(t, "the request's thread finished", func() bool { return v.answerOf("sg", th)["state"] == "finished" })
-		ans, _ := v.answerOf("sg", th)["answer"].(map[string]any)
-		x, err := dagcbor.Map(ans["body"].([]byte))
-		if err != nil {
+		if err := v.h.StopInstance(context.Background(), "sg"); err != nil {
 			t.Fatal(err)
 		}
-		if x["state"] != "finished" || x["result"].(map[string]any)["check"] != "verified" {
-			t.Fatalf("the signing thread's outcome: %v", x)
+		kept := func() bool {
+			_, ok, err := v.h.Store().Record([]byte("hsign\x00ssg"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ok
 		}
+		until(t, "the thread kept for the instance's start", kept)
+		low := v.h.Store().Low()
+		until(t, "the signing service's progress past the thread", func() bool { return v.h.Tool().Progress("sign") >= low })
+		if err := v.h.StartInstance(context.Background(), "sg"); err != nil {
+			t.Fatal(err)
+		}
+		v.wantSignFinished(t, th)
+		until(t, "the kept number let go", func() bool { return !kept() })
 	})
 }
 

@@ -30,8 +30,8 @@ func TestStartHomes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h.Chain() == nil || h.Follower() == nil {
-		t.Fatal("no chain service or follower")
+	if h.Chain() == nil || h.Tool() == nil {
+		t.Fatal("no chain service or tool")
 	}
 	// the store is held: a second host on the home is refused
 	if _, err := Start(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "another host") {

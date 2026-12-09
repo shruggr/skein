@@ -104,12 +104,12 @@ type Service struct {
 
 	sendWake chan struct{}
 
-	mu      sync.Mutex
-	h       *host.Host
-	closed  bool
-	items   map[string]*item
-	order   []string                     // queued txids in the order told (parents first inside one save)
-	holds   map[string]map[hold]struct{} // the waits on a txid's outcome (taken.go)
+	mu     sync.Mutex
+	h      *host.Host
+	closed bool
+	items  map[string]*item
+	order  []string                     // queued txids in the order told (parents first inside one save)
+	holds  map[string]map[hold]struct{} // the waits on a txid's outcome (taken.go)
 
 	// Test hooks (nil in use).
 	onPost   func(txid string, ok bool, code string)
