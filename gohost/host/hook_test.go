@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -181,15 +182,28 @@ func TestStockServices(t *testing.T) {
 	})
 }
 
-// plan-host-events.md 6h-1: a rebuild puts every fact of an instance again, and the store reports
-// each again: every stock service is told a repeat, and a repeat is harmless — the follower's
-// deliveries are refused as not newer (nothing logged), the signing answerer's hand-in is refused as
-// answered before (409: done), the front's wake finds no waiter. Each durable service's progress
-// reaches Low(); nothing is logged as not done.
-func TestRepeatIsHarmless(t *testing.T) {
+// counter: a product's durable service told every instance's facts (any handle, every name) and
+// every chain fact: it counts the Works it is told.
+type counter struct{ works atomic.Int64 }
+
+func (c *counter) service() tell.Service {
+	return tell.Service{Name: "counter", Durable: true, Patterns: []tell.Pattern{{}, {Chain: true}}, Handle: func(w *tell.Work) {
+		c.works.Add(1)
+		w.Done()
+	}}
+}
+
+// plan-host-events.md section 11: a rebuild of an instance tells no service anything. Its writes are a
+// replay: the store numbers and reports none of them (its facts were told when first saved). A
+// durable service told every instance fact and every chain fact is told no Work while a signing
+// instance and a following one are rebuilt; their facts read the same before and after; the stored
+// progress of every durable service does not move back; their logs do not move, nothing is logged as
+// a warning, and the transaction's status stays.
+func TestRebuildTellsNothing(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		logs := &logBuf{}
-		v := newEnv(t, b, opt{answerWait: 20 * time.Second, log: logs.logger()})
+		count := &counter{}
+		v := newEnv(t, b, opt{answerWait: 20 * time.Second, log: logs.logger(), services: []tell.Service{count.service()}})
 		id := v.signApp("sg")
 		if r := v.signedPost("sg", id, "/sign", sigFrame([]byte("d"))); r.status != 200 {
 			t.Fatalf("POST /sign: %s", r)
@@ -207,13 +221,45 @@ func TestRepeatIsHarmless(t *testing.T) {
 			t.Fatal(err)
 		}
 		v.wantStatus("ts", *tx.TxID(), "mined")
+		durable := []string{follow.Name, "sign", "recorder", "counter"}
 		settled := func() {
 			low := v.h.Store().Low()
-			for _, s := range []string{follow.Name, "sign", "recorder"} {
+			for _, s := range durable {
 				until(t, s+"'s progress at Low()", func() bool { return v.h.Tool().Progress(s) >= low })
 			}
 		}
-		settled()
+		// stored: each durable service's progress as the tool stored it (gohost/tell's record
+		// `h ‖ name ‖ 0 ‖ 'p'`).
+		stored := func() map[string]uint64 {
+			out := map[string]uint64{}
+			for _, s := range durable {
+				val, ok, err := v.h.Store().Record(append(append([]byte{'h'}, s...), 0, 'p'))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ok {
+					out[s] = binary.BigEndian.Uint64(val)
+				}
+			}
+			return out
+		}
+		// facts: every fact key of h and its value, as committed.
+		facts := func(h string) string {
+			w, err := v.h.Store().View(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+			rows, err := w.Keys(store.FactPrefix("", false), []byte{'w'}, 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out strings.Builder
+			for _, r := range rows {
+				fmt.Fprintf(&out, "%x=%x\n", r.Key, r.Value)
+			}
+			return out.String()
+		}
 		cursor := func(h string) any {
 			var c any
 			if err := v.h.Pool().View(context.Background(), h, func(cl *pool.Call) error {
@@ -224,7 +270,14 @@ func TestRepeatIsHarmless(t *testing.T) {
 			}
 			return c
 		}
+		settled()
+		told := count.works.Load()
+		if told == 0 {
+			t.Fatal("the counting service was told nothing before the rebuild")
+		}
+		progress := stored()
 		before := map[string]any{"sg": cursor("sg"), "ts": cursor("ts")}
+		factsBefore := map[string]string{"sg": facts("sg"), "ts": facts("ts")}
 		warned := strings.Count(logs.String(), "level=WARN")
 		for _, h := range []string{"sg", "ts"} {
 			if err := v.h.Pool().Rebuild(context.Background(), h); err != nil {
@@ -233,13 +286,24 @@ func TestRepeatIsHarmless(t *testing.T) {
 		}
 		settled()
 		time.Sleep(200 * time.Millisecond)
+		if n := count.works.Load() - told; n != 0 {
+			t.Fatalf("a rebuild told the counting service %d Works", n)
+		}
 		for h, c := range before {
 			if got := cursor(h); got != c {
-				t.Fatalf("%s's log moved after a repeat: %v → %v", h, c, got)
+				t.Fatalf("%s's log moved after a rebuild: %v → %v", h, c, got)
+			}
+			if got := facts(h); got != factsBefore[h] {
+				t.Fatalf("%s's facts after a rebuild:\n%s\nbefore:\n%s", h, got, factsBefore[h])
+			}
+		}
+		for s, p := range stored() {
+			if p < progress[s] {
+				t.Fatalf("%s's stored progress moved back: %d → %d", s, progress[s], p)
 			}
 		}
 		if n := strings.Count(logs.String(), "level=WARN"); n != warned {
-			t.Fatalf("a repeat logged warnings:\n%s", logs.String())
+			t.Fatalf("a rebuild logged warnings:\n%s", logs.String())
 		}
 		v.wantStatus("ts", *tx.TxID(), "mined")
 	})
