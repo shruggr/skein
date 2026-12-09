@@ -144,11 +144,13 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 
 // O-7: a processing failure at kernel level stops that writer, and the entry is found again at the
 // next start: here every write 2 fails, so Recover (the host's start of the instance) fails too — the
-// host then does not start (host.go recoverAll). Once the store writes again, Recover processes it.
+// host then does not start (host.go recoverAll). Once the store writes again, Recover processes it,
+// and its facts, stated now for the first time, are reported (no replay: plan-host-events.md
+// section 11).
 func TestTwoWritesNotProcessedAtStart(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		f := &faulty{Engine: mem.New()}
-		p, _ := newPool(t, e, f, Config{})
+		p, rec := newPool(t, e, f, Config{})
 		makeInstance(t, p, "a")
 		ready := check(t, p, "a", "/ping")
 		n := logLen(t, p, "a")
@@ -169,11 +171,18 @@ func TestTwoWritesNotProcessedAtStart(t *testing.T) {
 		if st := stateOf(t, p, "a"); st["cursor"] != n || logLen(t, p, "a") != n+1 {
 			t.Fatalf("skipped or lost: %v", st)
 		}
+		emits := len(rec.emits("a"))
+		if len(rec.facts("a")) != 0 {
+			t.Fatalf("%v", rec.of("a"))
+		}
 		if err := p.Recover(context.Background(), "a"); err != nil {
 			t.Fatal(err)
 		}
 		if st := stateOf(t, p, "a"); st["cursor"] != n+1 {
 			t.Fatalf("%v", st)
+		}
+		if len(rec.facts("a")) != 1 || len(rec.emits("a")) <= emits {
+			t.Fatalf("the entry's facts not reported: %v", rec.of("a"))
 		}
 	})
 }

@@ -166,6 +166,9 @@ pub const VTable = struct {
     /// A rebuild under way (index.zig): the next entry the log holds beyond the index, into the
     /// write (its processing the caller's, in the same write); false: none.
     adoptTail: *const fn (ctx: *anyopaque) anyerror!bool,
+    /// The open write is a rebuild's (scheduler.zig catchUp): its commit marks it a replay to the
+    /// store (index.zig Backend.replay: no number, nothing reported).
+    replay: *const fn (ctx: *anyopaque) void,
 };
 
 pub const Store = struct {
@@ -254,6 +257,9 @@ pub const Store = struct {
     }
     pub fn adoptTail(s: Store) !bool {
         return s.vt.adoptTail(s.ctx);
+    }
+    pub fn replay(s: Store) void {
+        s.vt.replay(s.ctx);
     }
     pub fn events(s: Store, a: std.mem.Allocator, q: EventsQuery) ![]EventRow {
         return s.vt.events(s.ctx, a, q);

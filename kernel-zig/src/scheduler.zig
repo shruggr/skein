@@ -228,6 +228,9 @@ pub const Runtime = struct {
     /// (nothing of it written); from then on this runtime writes nothing more — `kick` does nothing,
     /// and COMMIT (and the host's start, drain and append) answer it until the kernel is closed.
     failed: ?anyerror = null,
+    /// Catching up (a rebuild under way, index.zig): the entries are the log's own, processed once
+    /// already — each write is marked a replay to the store (plan-host-events.md section 11).
+    replaying: bool = false,
 
     stepping: std.StringHashMap(void),
     /// A field for the next program step's input: `event` (a fact a thread awaited by name) or
@@ -1298,9 +1301,11 @@ pub const Runtime = struct {
         }
     }
 
-    /// The write's end: committed; or (a failure, kept in `failed`, a condition lost, or a pointer
-    /// another writer moved first) rolled back, nothing of it stated or answered.
+    /// The write's end: committed (a rebuild's marked a replay); or (a failure, kept in `failed`, a
+    /// condition lost, or a pointer another writer moved first) rolled back, nothing of it stated or
+    /// answered.
     fn save(rt: *Runtime) void {
+        if (rt.replaying) rt.store.replay();
         if (rt.failed == null) rt.store.commit() catch |err| {
             rt.failed = err;
         };
@@ -1336,9 +1341,14 @@ pub const Runtime = struct {
 
     /// A rebuild under way (index.zig): each entry the log holds beyond the index, indexed and
     /// processed, one write each — the log's own entries, processed once already: they state again
-    /// exactly the facts they stated, and nothing is answered.
+    /// exactly the facts they stated, and nothing is answered. Each write is a replay (`replaying`):
+    /// the store numbers and reports none of it (plan-host-events.md section 11). An entry saved
+    /// and not yet processed (a write 2 cut off) is no replay: it is in the index, so not here, and
+    /// the kick's ordinary drain processes it.
     pub fn catchUp(rt: *Runtime) void {
         if (rt.failed != null or rt.stopped) return;
+        rt.replaying = true;
+        defer rt.replaying = false;
         while (true) {
             const more = rt.store.adoptTail() catch |err| {
                 rt.failed = err;

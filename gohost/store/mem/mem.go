@@ -5,7 +5,7 @@
 // lock, with the set's pointers. The save index (store.go's THE SAVE INDEX) is kept under the same
 // lock: a save takes its number, and its entries and name keys are added, in the critical section
 // that applies it; it is reported after the lock is let go, then its number leaves flight. Nothing
-// here fails after the checks, so every number taken is reported.
+// here fails after the checks, so every number taken is reported. A replay (store.go) takes none.
 package mem
 
 import (
@@ -258,6 +258,7 @@ func (v *view) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) 
 func (v *view) PutKey([]byte, []byte) error { return store.ErrReadOnly }
 func (v *view) DeleteKey([]byte) error      { return store.ErrReadOnly }
 func (v *view) ClearKeys() error            { return store.ErrReadOnly }
+func (v *view) Replay() error               { return store.ErrReadOnly }
 
 func (v *view) Get(cid []byte) ([]byte, bool, error) {
 	k := string(cid)
@@ -300,6 +301,7 @@ type batch struct {
 	keyOps   []keyOp // in order
 	chain    store.ChainPart
 	reads    []store.Range
+	replay   bool // a replay (Replay): no save of it is counted
 }
 
 // keyOp: a put (del false), a delete, or a clear of the set's keys.
@@ -418,6 +420,15 @@ func (w *writer) Begin() error {
 }
 
 func (w *writer) Rollback() error { w.tx = nil; return nil }
+
+// Replay: store.Store.
+func (w *writer) Replay() error {
+	if w.tx == nil {
+		return store.ErrNoBatch
+	}
+	w.tx.replay = true
+	return nil
+}
 
 // Chain: store.Conditional.
 func (w *writer) Chain(p store.ChainPart) error {
@@ -628,6 +639,7 @@ func (v *chainView) SetPointer(string, []byte, []byte) error { return store.ErrR
 func (v *chainView) PutKey([]byte, []byte) error             { return store.ErrReadOnly }
 func (v *chainView) DeleteKey([]byte) error                  { return store.ErrReadOnly }
 func (v *chainView) ClearKeys() error                        { return store.ErrReadOnly }
+func (v *chainView) Replay() error                           { return store.ErrReadOnly }
 
 func (w *writer) SetPointer(name string, cid, expected []byte) error {
 	if w.tx == nil {
@@ -682,7 +694,10 @@ func (w *writer) commitLocked(t *batch) (*saved, error) {
 	if err := w.e.checkChainLocked(t.chain); err != nil {
 		return nil, err
 	}
-	s := w.e.saveLocked(factsOf(w.set, t.keyOps, t.chain.Puts))
+	var s *saved
+	if !t.replay { // a replay: no save of it counted
+		s = w.e.saveLocked(factsOf(w.set, t.keyOps, t.chain.Puts))
+	}
 	w.e.applyChainLocked(t.chain)
 	w.applyBlocksLocked(t.blocks)
 	if len(t.keyOps) > 0 {

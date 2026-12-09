@@ -3,7 +3,7 @@
 // per instance, its handle) lists the blocks it holds, has named pointers — an instance's `log` (the
 // log's tip) and the signer's recorded answers (`signer/…`) — and ordered index keys. The kernel does
 // the storage work itself (its log entries are blocks; its index is the set's keys) over the
-// fourteen skein_store imports (kernel-zig/src/wasm_store.zig); a Store is one store id those
+// seventeen skein_store imports (kernel-zig/src/wasm_store.zig); a Store is one store id those
 // imports reach.
 //
 // A store id (a Writer or a View of a set) reads the set's own blocks, pointers and keys only; a
@@ -63,6 +63,13 @@
 // SrvPrefix, a NAME KEY naming the set (Holders). Entries and name keys are permanent: nothing
 // deletes them, DeleteSet leaves them. Numbers start at 1; an open continues after the highest
 // stored. Taking a number is a short lock on the counter: no save waits on another save's write.
+//
+// A REPLAY (plan-host-events.md section 11) is no save: a set writer's batch the kernel marked with
+// Replay, a write of a rebuild of the set's index from its log (the clearing write, and each entry
+// indexed and processed again). Its facts were saved, numbered and reported when first written, and
+// their entries and name keys are permanent. It is committed as any batch (its pointer compares,
+// read compares and per-fact holds the same) and takes no number, writes no entry and no name key,
+// is not reported and leaves Low as it is.
 //
 // A number is IN FLIGHT from its taking until its save is decided: written and then reported
 // (OnSave), or failed (nothing reported; a failed write fails every later write, so nothing is
@@ -251,6 +258,9 @@ type Store interface {
 	// Commit writes the whole batch or nothing: nil; ErrPointerMoved; another error. Synced when a
 	// pointer moves or a key changes, unsynced otherwise. No batch, or an empty one: nil.
 	Commit() error
+	// Replay marks the open batch a replay (the package comment's THE SAVE INDEX): its Commit counts
+	// no save of it. Outside a batch: ErrNoBatch; a view: ErrReadOnly. Begin and Rollback unmark.
+	Replay() error
 
 	// Key: the set's index key k as committed (a view: at its snapshot); never the open batch.
 	Key(k []byte) (v []byte, ok bool, err error)

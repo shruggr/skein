@@ -72,6 +72,9 @@
 // writes `m‖format`), leaving `log` where it is; then the entries the log holds beyond the index's
 // own tip (found from `log` back by `prev`: blocks, not index) are indexed and processed one write
 // each. An open that finds the index behind `log` (a rebuild cut off) carries on the same way.
+// Every write of a rebuild (the clearing one and each entry's) is marked a REPLAY to the store
+// (Backend.replay): its entries were saved and numbered when first written, so the store numbers,
+// indexes and reports none of it again (plan-host-events.md section 11).
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -122,6 +125,11 @@ pub const Backend = struct {
         /// error.ConditionLost when a condition of it no longer holds (the chain's, or the host's on
         /// another source's keys a check read): nothing written. A read-only backend refuses it.
         chainPart: *const fn (ctx: *anyopaque, part: []const u8) anyerror!void,
+        /// The open batch marked a REPLAY (plan-host-events.md section 11): a write of a rebuild
+        /// (its clearing write, and each entry it indexes and processes again), which states nothing
+        /// new. The store commits it as any batch and counts no save of it: no number, no save index
+        /// entry, no name key, nothing reported. Outside a batch, or a read-only backend: refused.
+        replay: *const fn (ctx: *anyopaque) anyerror!void,
     };
 };
 
@@ -289,6 +297,9 @@ pub const Index = struct {
     /// The chain module's part of this write (dag-cbor, in ov_arena), handed to the batch at the
     /// commit, before `log` moves; null: none.
     chain_part: ?[]const u8 = null,
+    /// This write is a rebuild's (the runtime's catch-up: scheduler.zig `replaying`): its batch is
+    /// marked a replay at the commit.
+    replay: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, backend: Backend, read_only: bool) !*Index {
         const ix = try gpa.create(Index);
@@ -456,6 +467,7 @@ pub const Index = struct {
         if (!ix.changed()) {
             if (ix.batch) {
                 ix.batch = false;
+                if (ix.replay) try ix.backend.vt.replay(ix.backend.ctx);
                 try ix.backend.vt.commit(ix.backend.ctx);
             }
             ix.resetWrite();
@@ -487,6 +499,7 @@ pub const Index = struct {
             const was = cursorValue(ix.committed);
             try b.vt.setPointer(b.ctx, CURSOR, &now, if (ix.cursor_held) &was else null);
         }
+        if (ix.replay) try b.vt.replay(b.ctx);
         ix.batch = false;
         try b.vt.commit(b.ctx);
         ix.log_ptr = Root.of(to);
@@ -506,6 +519,7 @@ pub const Index = struct {
 
     fn resetWrite(ix: *Index) void {
         ix.chain_part = null;
+        ix.replay = false;
         ix.overlay.clearRetainingCapacity();
         _ = ix.ov_arena.reset(.retain_capacity);
         ix.cleared = false;
@@ -522,8 +536,9 @@ pub const Index = struct {
 
     /// REBUILD, the first write: every key cleared and the format written, `log` left where it is,
     /// `cursor` back to none processed; the index then holds no entry, and the log's entries are its tail, from `log` back
-    /// by `prev` — indexed and processed one write each by the runtime (scheduler.zig catchUp). Only
-    /// on a store in this format with a log.
+    /// by `prev` — indexed and processed one write each by the runtime (scheduler.zig catchUp). The
+    /// write is marked a replay (Backend.replay), as each of the catch-up's. Only on a store in this
+    /// format with a log.
     pub fn rebuildStart(ix: *Index) !void {
         if (ix.read_only) return error.ReadOnly;
         const lp = ix.log_ptr.get() orelse return error.NoLog;
@@ -542,6 +557,7 @@ pub const Index = struct {
         const none = cursorValue(.{});
         const was = cursorValue(ix.committed);
         try b.vt.setPointer(b.ctx, CURSOR, &none, if (ix.cursor_held) &was else null);
+        try b.vt.replay(b.ctx);
         ix.batch = false;
         try b.vt.commit(b.ctx);
         ix.cursor_held = true;
@@ -1049,6 +1065,7 @@ pub const Index = struct {
         .lastStep = lastStepFn,
         .stateFact = stateFactFn,
         .adoptTail = adoptTailFn,
+        .replay = replayFn,
     };
 
     fn lastStepFn(ctx: *anyopaque) anyerror!i64 {
@@ -1368,6 +1385,10 @@ pub const Index = struct {
 
     fn adoptTailFn(ctx: *anyopaque) anyerror!bool {
         return self(ctx).adoptTail();
+    }
+
+    fn replayFn(ctx: *anyopaque) void {
+        self(ctx).replay = true;
     }
 
     // ------------------------------------------------------------ reading it all (dump)

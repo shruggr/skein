@@ -47,6 +47,12 @@ const shim = struct {
     /// the store's conditions and puts in the chain area, committed with the batch. 0, or < 0 refused.
     /// The host refuses (commit -1) a batch carrying one that does not move `log`.
     extern "skein_store" fn chain_part(store: u32, part: [*]const u8, part_len: usize) i32;
+    /// The open batch marked a replay (plan-host-events.md section 11): a write of a rebuild (its
+    /// clearing write; each entry it indexes and processes again; one finished by the next writer).
+    /// Called before its commit, which then writes it as any batch, its compares and holds the same,
+    /// but counts no save of it: no number, no save index entry, no name key, nothing reported. An
+    /// ordinary write is never marked. 0, or < 0 (no batch, or a read-only store).
+    extern "skein_store" fn replay(store: u32) i32;
 };
 
 pub const WasmStore = struct {
@@ -107,7 +113,12 @@ pub const WasmStore = struct {
         .keyClear = keyClearFn,
         .source = sourceFn,
         .chainPart = chainPartFn,
+        .replay = replayFn,
     };
+
+    fn replayFn(ctx: *anyopaque) anyerror!void {
+        if (shim.replay(self(ctx).id) < 0) return error.Store;
+    }
 
     fn chainPartFn(ctx: *anyopaque, part: []const u8) anyerror!void {
         if (shim.chain_part(self(ctx).id, part.ptr, part.len) < 0) return error.Store;
@@ -139,6 +150,7 @@ pub const WasmStore = struct {
         .keyClear = refuseFn,
         .source = noSourceFn,
         .chainPart = refusePartFn,
+        .replay = refuseFn,
     };
     fn noSourceFn(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;

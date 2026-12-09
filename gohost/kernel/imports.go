@@ -12,7 +12,7 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// THE TABLE of the kernel's 30 imports (kernel-zig/src/wasm_store.zig `shim`, engine_host.zig `shim`,
+// THE TABLE of the kernel's 31 imports (kernel-zig/src/wasm_store.zig `shim`, engine_host.zig `shim`,
 // wasm.zig `peer`): defined once per Engine. An import is added or changed here, and only here;
 // NewEngine refuses a kernel whose import list differs.
 //
@@ -38,6 +38,7 @@ func imports() []engine.HostDef {
 		def("skein_store", "key_clear", i32s(1), i32s(1), keyClear),
 		def("skein_store", "source", i32s(2), i32s(1), storeSource),
 		def("skein_store", "chain_part", i32s(3), i32s(1), chainPart),
+		def("skein_store", "replay", i32s(1), i32s(1), storeReplay),
 		def("skein_engine", "compile", i32s(4), i32s(1), engCompile),
 		def("skein_engine", "instantiate", i32s(1), i32s(1), engInstantiate),
 		def("skein_engine", "run", i32s(4), i32s(1), engRun),
@@ -509,6 +510,17 @@ func keyClear(k *Kernel, s []uint64) error {
 		return err
 	}
 	answer(s, st.ClearKeys())
+	return nil
+}
+
+// replay (plan-host-events.md section 11): the open batch is a rebuild's write, marked so before
+// its commit; the writer counts no save of it (store.Store Replay). 0, or -1 (no batch, a view).
+func storeReplay(k *Kernel, s []uint64) error {
+	st, err := k.store(arg(s, 0))
+	if err != nil {
+		return err
+	}
+	answer(s, st.Replay())
 	return nil
 }
 

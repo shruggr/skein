@@ -333,9 +333,10 @@ func (p *Pool) Exclusive(ctx context.Context, handle string, fn func() error) er
 
 // Rebuild: the instance's index rebuilt from its log on its queue (plan-facts-index R-c4: the kernel's
 // `rebuild` op — the keys cleared in one write, then every entry indexed and processed again, one
-// write each, with the signer's recorded answers; its saves are reported again as any save,
-// plan-host-events.md 6h-1). Never run at open. A rebuild
-// cut off is finished by the next writer's first kick.
+// write each, with the signer's recorded answers). Every one of its writes is a replay
+// (skein_store.replay, plan-host-events.md section 11): the store numbers and reports none of it,
+// so no service is told anything again. Never run at open. A rebuild cut off is finished by the
+// next writer's first kick, its writes replays too.
 func (p *Pool) Rebuild(ctx context.Context, handle string) error {
 	return p.job(ctx, handle, true, p.openWriter(handle), func(c *call) error {
 		r, err := c.frame(false, func() (kernel.Reply, error) { return c.k.Op("rebuild", nil) })

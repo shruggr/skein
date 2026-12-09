@@ -240,6 +240,7 @@ func Run(t *testing.T, eng Engine) {
 			"PutKey":     v.PutKey([]byte("k"), d),
 			"DeleteKey":  v.DeleteKey([]byte("k")),
 			"ClearKeys":  v.ClearKeys(),
+			"Replay":     v.Replay(),
 		} {
 			if !errors.Is(err, store.ErrReadOnly) {
 				t.Fatalf("a view's %s: %v, want ErrReadOnly", name, err)

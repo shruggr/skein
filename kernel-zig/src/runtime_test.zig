@@ -61,6 +61,10 @@ const Mem = struct {
     refuse_processing: ?anyerror = null,
     /// Design 2c, test only: the writes committed, counted.
     commits: usize = 0,
+    /// Plan-host-events.md section 11, test only: the open batch is marked a replay
+    /// (skein_store.replay), and the writes committed so marked, counted.
+    replay_open: bool = false,
+    replays: usize = 0,
 
     fn init(gpa: std.mem.Allocator) Mem {
         return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa), .keys = test_keys.Keys.init(gpa), .ptrs = std.StringHashMap([]u8).init(gpa) };
@@ -131,14 +135,23 @@ const Mem = struct {
     }
     fn begin(ctx: *anyopaque) anyerror!void {
         self(ctx).keys.begin();
+        self(ctx).replay_open = false;
     }
     fn commit(ctx: *anyopaque) anyerror!void {
-        try self(ctx).keys.commit();
-        self(ctx).commits += 1;
+        const m = self(ctx);
+        const marked = m.replay_open;
+        m.replay_open = false;
+        try m.keys.commit();
+        m.commits += 1;
+        if (marked) m.replays += 1;
     }
     fn rollback(ctx: *anyopaque) void {
         self(ctx).keys.rollback();
+        self(ctx).replay_open = false;
         self(ctx).dropTx();
+    }
+    fn replay(ctx: *anyopaque) anyerror!void {
+        self(ctx).replay_open = true;
     }
     fn keyGet(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
         self(ctx).rows += 1;
@@ -197,7 +210,7 @@ const Mem = struct {
         }
         try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = source, .chainPart = chainPart };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = source, .chainPart = chainPart, .replay = replay };
     fn backend(m: *Mem) index.Backend {
         return .{ .ctx = m, .vt = &vt };
     }
@@ -267,7 +280,7 @@ const Snap = struct {
     fn setPointer(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
         return error.ReadOnly;
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = begin, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = begin, .source = noSource, .chainPart = noTx };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = begin, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = begin, .source = noSource, .chainPart = noTx, .replay = begin };
     fn noSource(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;
     }
@@ -1413,6 +1426,86 @@ test "R-c4: a rebuild cut off after its clear is finished by the next writer's f
     k.close();
     try testing.expectEqualStrings(want, try keyDump(a, mem2.backend()));
     try testing.expectEqual(calls, w.wallet.calls); // the signer was never asked
+}
+
+test "plan-host-events 11: a rebuild marks every one of its writes a replay — the clearing write and one per entry; no ordinary write, before it or after it, is marked" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", "m1"));
+    _ = try w.arrive(try plain(a, "/stored", "raw"));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "m2"));
+    try testing.expect(w.mem.commits > 0);
+    try testing.expectEqual(@as(usize, 0), w.mem.replays);
+    const entries: usize = @intCast(try w.store().cursorGet());
+    const commits = w.mem.commits;
+    try w.rebuild();
+    try testing.expectEqual(entries + 1, w.mem.commits - commits);
+    try testing.expectEqual(entries + 1, w.mem.replays);
+    _ = try w.arrive(try plain(a, "/stored", "after"));
+    try testing.expect(w.mem.commits - commits > entries + 1);
+    try testing.expectEqual(entries + 1, w.mem.replays);
+}
+
+test "plan-host-events 11: a rebuild cut off after its clear and finished by the next writer's start marks each of its writes a replay; a log copied entry by entry into a fresh store is written unmarked" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", "m3"));
+    _ = try w.arrive(try plain(a, "/stored", "raw"));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "m4"));
+    const want = try keyDump(a, w.mem.backend());
+    const entries: usize = @intCast(try w.store().cursorGet());
+    var mem2 = Mem.init(testing.allocator);
+    defer mem2.deinit();
+    try w.replayInto(&mem2);
+    try testing.expectEqual(@as(usize, 0), mem2.replays);
+    {
+        const ix = try index.Index.init(testing.allocator, mem2.backend(), false);
+        defer ix.deinit();
+        _ = try ix.load();
+        try ix.rebuildStart();
+    }
+    try testing.expectEqual(@as(usize, 1), mem2.replays);
+    const commits = mem2.commits;
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(mem2.backend(), .{ .ctx = w })) == null);
+    try testing.expectEqual(entries, k.ix.?.behind());
+    try k.rt().start();
+    try testing.expectEqual(entries, mem2.commits - commits);
+    try testing.expectEqual(entries + 1, mem2.replays);
+    k.rt().kick();
+    try testing.expect(k.rt().failed == null);
+    k.close();
+    try testing.expectEqual(entries + 1, mem2.replays);
+    try testing.expectEqualStrings(want, try keyDump(a, mem2.backend()));
+}
+
+test "plan-host-events 11: an entry saved and processed only after a restart (its write 2 cut off) is no replay — the start's kick processes it in an ordinary write, unmarked" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    _ = try w.arrive(try plain(a, "/stored", "raw"));
+    const c = try w.rt.check(a, try w.arrival(try plain(a, "/stored", "cut"), 0));
+    const cursor = (try atPointer(a, &w.mem)).cursor;
+    w.mem.refuse_processing = error.Disk;
+    try testing.expect((try w.commit(c.ready)) == .failed);
+    try testing.expectEqual(cursor, (try atPointer(a, &w.mem)).cursor);
+    const commits = w.mem.commits;
+    {
+        var k = Kern{ .run = w.run };
+        try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+        defer k.close();
+        try testing.expectEqual(@as(usize, 0), k.ix.?.behind());
+        try k.rt().start();
+        k.rt().kick();
+        try testing.expect(k.rt().failed == null);
+    }
+    try testing.expectEqual(cursor + 1, (try atPointer(a, &w.mem)).cursor);
+    try testing.expect(w.mem.commits > commits);
+    try testing.expectEqual(@as(usize, 0), w.mem.replays);
 }
 
 // ---------------------------------------------------------------- kernel operations, claim

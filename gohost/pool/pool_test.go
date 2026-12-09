@@ -631,8 +631,8 @@ func TestThousandsLeaveNothing(t *testing.T) {
 }
 
 // Rebuild (plan-facts-index R-c4) on Pebble through the pool: an instance built commit by commit and
-// the same instance after Rebuild hold the same keys and pointers; every fact is put, and reported,
-// again (plan-host-events.md 6h-1: a repeat, which every service handles).
+// the same instance after Rebuild hold the same keys and pointers; nothing is reported again (its
+// writes are a replay, plan-host-events.md section 11).
 func TestRebuild(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		s := pebbleStore(t)
@@ -643,7 +643,7 @@ func TestRebuild(t *testing.T) {
 			commit(t, p, "a", "/c")
 		}
 		want := dump(t, s, "a")
-		emits := len(rec.emits("a"))
+		reported := len(rec.of("a"))
 		st := stateOf(t, p, "a")
 		if err := p.Rebuild(context.Background(), "a"); err != nil {
 			t.Fatal(err)
@@ -651,8 +651,8 @@ func TestRebuild(t *testing.T) {
 		if got := dump(t, s, "a"); got != want {
 			t.Fatalf("rebuilt:\n%s\nbuilt commit by commit:\n%s", got, want)
 		}
-		if got := len(rec.emits("a")) - emits; got != emits {
-			t.Fatalf("a rebuild reported %d app facts again, want %d", got, emits)
+		if got := len(rec.of("a")) - reported; got != 0 {
+			t.Fatalf("a rebuild reported %d facts again", got)
 		}
 		if got := stateOf(t, p, "a"); !got["log"].(cid.Cid).Equals(st["log"].(cid.Cid)) || got["cursor"] != st["cursor"] {
 			t.Fatalf("%v, want %v", got, st)
@@ -662,8 +662,8 @@ func TestRebuild(t *testing.T) {
 }
 
 // Recover: a rebuild cut off after its clear (its next write fails) is finished by a new pool's
-// Recover (the start's catch-up): the same keys as before the rebuild; its facts reported again (a
-// repeat, plan-host-events.md 6h-1).
+// Recover (the start's catch-up): the same keys as before the rebuild; nothing reported, by the
+// rebuild or by its catch-up (a replay, plan-host-events.md section 11).
 func TestRecover(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		s := pebbleStore(t)
@@ -672,7 +672,7 @@ func TestRecover(t *testing.T) {
 		makeInstance(t, p, "a")
 		commit(t, p, "a", "/ping")
 		commit(t, p, "a", "/c")
-		want, emits := dump(t, s, "a"), len(rec1.emits("a"))
+		want, reported := dump(t, s, "a"), len(rec1.of("a"))
 		f.set(failNth("a", 2, 1, errDisk), nil) // the clear's write lands; the first entry's fails
 		if err := p.Rebuild(context.Background(), "a"); err == nil {
 			t.Fatal("the rebuild did not fail")
@@ -680,6 +680,9 @@ func TestRecover(t *testing.T) {
 		f.set(nil, nil)
 		if dump(t, s, "a") == want {
 			t.Fatal("nothing was cleared")
+		}
+		if got := len(rec1.of("a")) - reported; got != 0 {
+			t.Fatalf("the rebuild reported %d facts", got)
 		}
 		p.Close()
 		p2, rec := newPool(t, e, s, Config{})
@@ -689,8 +692,8 @@ func TestRecover(t *testing.T) {
 		if got := dump(t, s, "a"); got != want {
 			t.Fatalf("recovered:\n%s\nbefore:\n%s", got, want)
 		}
-		if got := len(rec.emits("a")); got != emits {
-			t.Fatalf("the catch-up reported %d app facts, want %d again", got, emits)
+		if got := len(rec.of("a")); got != 0 {
+			t.Fatalf("the catch-up reported %d facts", got)
 		}
 	})
 }

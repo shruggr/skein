@@ -52,8 +52,9 @@ pub const Opened = union(enum) { ok: *Session, refused: []const u8 };
 
 /// R-c4: the writer's index rebuilt from its log — never run at an open. One write clears the keys
 /// (index.zig rebuildStart: `log` stays where it is); then a fresh runtime (the same peers) takes the
-/// log's entries one write each (scheduler.zig catchUp: nothing asked of the host, nothing
-/// emitted). Cut off midway, the next writer's first kick carries on. On an error the
+/// log's entries one write each (scheduler.zig catchUp: nothing asked of the host). Every one of its
+/// writes is a replay (skein_store.replay): the store numbers and reports none of it
+/// (plan-host-events.md section 11). Cut off midway, the next writer's first kick carries on. On an error the
 /// runtime's `failed` says it (a failed write: nothing of it written).
 pub fn rebuild(s: *Session) !void {
     if (s.kind != .writer) return error.ReadOnly;
