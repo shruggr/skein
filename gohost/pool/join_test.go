@@ -81,7 +81,7 @@ func statusOf(t testing.TB, svc *chain.Service, tx *transaction.Transaction) any
 // spend of the same output, checked before the first committed, loses the chain's condition at its
 // COMMIT: the module's recording there reads the chain as it stands and refuses it with ERR_SPENT
 // naming the spender; nothing of its batch is written, its transaction's blocks included; the chain
-// holds nothing of it; the kernel stays the writer (no `failed` notice). A transaction the chain already holds spent is
+// holds nothing of it; the kernel stays the writer. A transaction the chain already holds spent is
 // refused at the CHECK. The kernel reads the chain's fact through the one read (`events` with source
 // `chain`) on a view.
 func TestJoin(t *testing.T) {

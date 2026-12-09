@@ -187,9 +187,9 @@ func serve(f *Front, path string) *httptest.ResponseRecorder {
 }
 
 // Design 2d (P6): a request that must wait registers, then reads its thread's fact (latest by name),
-// then waits. A waiter registered AFTER the fact was saved (its notice gone by with no waiter) still
+// then waits. A waiter registered AFTER the fact was saved (told to the front's service with no waiter) still
 // answers, at once, from the fact: the thread's response by the kernel's `answer` op. One that waits
-// is woken by the fact's notice. A failed thread's client gets its error through the fact (500).
+// is woken when the fact's save is told. A failed thread's client gets its error through the fact (500).
 func TestWaitThreadFact(t *testing.T) {
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
@@ -218,7 +218,7 @@ func TestWaitThreadFact(t *testing.T) {
 			if m, err := dagcbor.Map(w.Body.Bytes()); err != nil || m["woke"] == nil {
 				t.Fatalf("%v %v", m, err)
 			}
-			// A waiter registered first: woken by the fact's notice when a /ping finishes its thread.
+			// A waiter registered first: woken when the fact's save is told, when a /ping finishes its thread.
 			done := make(chan *httptest.ResponseRecorder, 1)
 			go func() { done <- serve(f, "/await") }()
 			deadline := time.Now().Add(10 * time.Second)

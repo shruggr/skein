@@ -19,6 +19,7 @@ import (
 	"github.com/shruggr/skein/gohost/broadcast"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/tell"
 	"github.com/shruggr/skein/gohost/testsupport/arctest"
 	"github.com/shruggr/skein/gohost/testsupport/fixture"
@@ -395,6 +396,25 @@ func TestBroadcastRestart(t *testing.T) {
 		e.waitStatus(tk, "mined", int64(e.c.Height()))
 		e.waitRecorded(tk, "mined")
 		eventually(t, time.Minute, "the queue empty", func() bool { return len(third.Queued()) == 0 })
+		eventually(t, time.Minute, "the list empty", func() bool { return len(listed(e)) == 0 })
+
+		// A repeat (plan 6h-1): the service's progress set back to the index's start, every chain save
+		// told again at the next start — pending, then mined: nothing posted again, the list and the
+		// queue empty once its catch-up is done.
+		if err := e.h.Store().PutRecords(store.KV{Key: []byte("h" + broadcast.Name + "\x00p"), Value: make([]byte, 8)}); err != nil {
+			t.Fatal(err)
+		}
+		third.Close()
+		e.stop()
+		fourth := e.broadcaster(a, bcOpts{})
+		e.start()
+		low := e.h.Store().Low()
+		eventually(t, time.Minute, "the catch-up done", func() bool { return e.h.Tool().Progress(broadcast.Name) >= low })
+		e.startBroadcast(fourth)
+		time.Sleep(500 * time.Millisecond)
+		if n := len(postsOf(a, tk)); n != 1 || len(fourth.Queued()) != 0 || len(listed(e)) != 0 {
+			t.Fatalf("after a repeat: posted %d times, queued %v, listed %v", n, fourth.Queued(), listed(e))
+		}
 	})
 }
 
@@ -492,6 +512,16 @@ func (s raceStatus) GetStatus(ctx context.Context, txid string) (*arcadeclient.T
 
 // noQueueRecords: the host store holds no 'q' record (the broadcaster's stored queue is gone,
 // plan-host-cleanups.md follow-up C).
+// listed: the broadcaster's own list (its rows' txids, in key order).
+func listed(e *env) []string {
+	e.t.Helper()
+	var out []string
+	if err := e.h.Tool().List(broadcast.Name).Scan(func(k, _ []byte) error { out = append(out, string(k)); return nil }); err != nil {
+		e.t.Fatal(err)
+	}
+	return out
+}
+
 func noQueueRecords(e *env) {
 	e.t.Helper()
 	n := 0
@@ -503,9 +533,10 @@ func noQueueRecords(e *env) {
 	}
 }
 
-// Follow-up C: the chain's facts are the list. Three transactions sent, one mined and settled; after a
-// restart against a broadcaster that lost them, the service holds exactly the chain's pending ones (the
-// start's hand-over), asks for them and posts them; no 'q' record is ever written.
+// Follow-up C and plan-host-events.md 5.5: three transactions sent, one mined and settled; the
+// service's own list (host records, tell.List) holds exactly the two pending ones; after a restart
+// against a broadcaster that lost them, the service holds exactly those (read from its list, not from
+// every transaction the chain holds), asks for them and posts them; no 'q' record is ever written.
 func TestBroadcastQueueFromChain(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := tsEnv(t, b)
@@ -527,6 +558,7 @@ func TestBroadcastQueueFromChain(t *testing.T) {
 		a.Mined(hexID(txs[0]), txs[0].MerklePath.Bytes(), e.c.Height(), "")
 		e.waitStatus(txs[0], "mined", int64(e.c.Height()))
 		eventually(t, time.Minute, "the mined one settled", func() bool { return len(first.Queued()) == 2 })
+		eventually(t, time.Minute, "the list holds the two pending", func() bool { return len(listed(e)) == 2 })
 		noQueueRecords(e)
 		first.Close()
 		e.stop()
@@ -548,6 +580,9 @@ func TestBroadcastQueueFromChain(t *testing.T) {
 		if strings.Join(got, ",") != strings.Join(want, ",") {
 			t.Fatalf("the queue after a restart: %v, want the chain's pending %v", got, want)
 		}
+		if l := listed(e); strings.Join(l, ",") != strings.Join(want, ",") {
+			t.Fatalf("the list after a restart: %v, want %v", l, want)
+		}
 		for _, tx := range txs[1:] {
 			eventually(t, time.Minute, "posted after the restart", func() bool { return len(postsOf(lost, tx)) == 1 })
 		}
@@ -558,8 +593,8 @@ func TestBroadcastQueueFromChain(t *testing.T) {
 	})
 }
 
-// N1: a reorg turns a proven transaction back (the chain's `pending`, reason reorged: `seen` goes); the chain hands it
-// on again and the host posts it; the broadcaster's re-anchored MINED proves it again from the new
+// N1: a reorg turns a proven transaction back (the chain's `pending`, reason reorged: `seen` goes); the
+// broadcaster is told it pending again and posts it; the broadcaster's re-anchored MINED proves it again from the new
 // block.
 func TestBroadcastReorg(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {

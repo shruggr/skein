@@ -294,8 +294,8 @@ func writeNoInstance(w http.ResponseWriter, h string) {
 // Whatever the caller did, this entry never reads rec.Signature: the kernel's check verifies it and
 // refuses a signed request admitted once (its replay map), and the row's role decides who may call.
 //
-// Also the caller's: bounding the body (MaxBody is the HTTP body's), and not calling this from a
-// notice consumer (it calls the pool) or after the host's Stop began (the store closes).
+// Also the caller's: bounding the body (MaxBody is the HTTP body's), and not calling this from inside
+// an instance's job (it calls the pool) or after the host's Stop began (the store closes).
 func (f *Front) ServeRecord(ctx context.Context, rw http.ResponseWriter, handle string, base int, rec Record) {
 	w := &tracked{ResponseWriter: rw}
 	defer f.recovered(w, rec.Path)

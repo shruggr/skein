@@ -435,7 +435,7 @@ func TestGuardStaleWriter(t *testing.T) {
 
 // G3: two processors of one entry (saved, its processing failed): both writers open at the same
 // position; the first's start processes it (one write 2, one emit); the second's write is refused by
-// the cursor's guard: nothing written (the store's keys unchanged), no emit, no failed notice; it
+// the cursor's guard: nothing written (the store's keys unchanged), no fact reported; it
 // took in the new position and goes on (its next commit lands at the next slot).
 func TestGuardTwoProcessors(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {

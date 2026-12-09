@@ -121,14 +121,14 @@ var signArgs = wallet.EncryptionArgs{
 	KeyID:      "k1", Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeAnyone}}
 
 // design 6, S1 + S3 end to end, "the host answers a signing thread with the instance's own key, off the
-// notice path": a request whose step signs (createSignature, counterparty anyone) and awaits the signing
-// thread is answered — the kernel's fact `kernel/sign/<S>` reached the host's answerer, which read S's
+// notice path" (now: off the tool's goroutine): a request whose step signs (createSignature,
+// counterparty anyone) and awaits the signing thread is answered — the kernel's fact `kernel/sign/<S>` reached the host's answerer, which read S's
 // frame, answered it with the instance's wallet and handed the answer in as a `signed` POST /kernel/sign
 // from the instance's key; the kernel verified it (check: verified), ended S finished and resumed the
 // request's thread, whose answer is S's outcome. The signature verifies (go-sdk) as the instance's under
-// counterparty anyone. The hand-in is not made from the notice consumer: the sink runs inside the
-// instance's turn (pool.Config.Notices), and a hand-in from there would wait on that same turn's queue
-// for ever — this answer arriving at all, under -race, is the proof.
+// counterparty anyone. The hand-in is made off the tool's goroutine (one per thread in flight), so the
+// service is never held by a hand-in waiting on the instance's turn — this answer arriving at all,
+// under -race, is the proof.
 func TestSignThreadAnsweredByTheHost(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{answerWait: 20 * time.Second})

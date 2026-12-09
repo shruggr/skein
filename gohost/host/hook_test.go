@@ -180,3 +180,67 @@ func TestStockServices(t *testing.T) {
 		}
 	})
 }
+
+// plan-host-events.md 6h-1: a rebuild puts every fact of an instance again, and the store reports
+// each again: every stock service is told a repeat, and a repeat is harmless — the follower's
+// deliveries are refused as not newer (nothing logged), the signing answerer's hand-in is refused as
+// answered before (409: done), the front's wake finds no waiter. Each durable service's progress
+// reaches Low(); nothing is logged as not done.
+func TestRepeatIsHarmless(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		logs := &logBuf{}
+		v := newEnv(t, b, opt{answerWait: 20 * time.Second, log: logs.logger()})
+		id := v.signApp("sg")
+		if r := v.signedPost("sg", id, "/sign", sigFrame([]byte("d"))); r.status != 200 {
+			t.Fatalf("POST /sign: %s", r)
+		}
+		v.txstatus("ts")
+		f := v.chain.Fund(1)
+		v.headers(v.chain.Mine(f))
+		tx := v.chain.Spend(f, 0, 900, nil)
+		if r := v.post("/@ts/txstatus/submit", chaintest.BEEF(t, tx)); r.status != 200 {
+			t.Fatalf("submit: %s", r)
+		}
+		v.wantStatus("ts", *tx.TxID(), "pending")
+		v.headers(v.chain.Mine(tx))
+		if err := v.h.Chain().OfferProof(context.Background(), *tx.TxID(), tx.MerklePath.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		v.wantStatus("ts", *tx.TxID(), "mined")
+		settled := func() {
+			low := v.h.Store().Low()
+			for _, s := range []string{follow.Name, "sign", "recorder"} {
+				until(t, s+"'s progress at Low()", func() bool { return v.h.Tool().Progress(s) >= low })
+			}
+		}
+		settled()
+		cursor := func(h string) any {
+			var c any
+			if err := v.h.Pool().View(context.Background(), h, func(cl *pool.Call) error {
+				c = okv(t)(cl.Op("state", nil)).(map[string]any)["cursor"]
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return c
+		}
+		before := map[string]any{"sg": cursor("sg"), "ts": cursor("ts")}
+		warned := strings.Count(logs.String(), "level=WARN")
+		for _, h := range []string{"sg", "ts"} {
+			if err := v.h.Pool().Rebuild(context.Background(), h); err != nil {
+				t.Fatal(err)
+			}
+		}
+		settled()
+		time.Sleep(200 * time.Millisecond)
+		for h, c := range before {
+			if got := cursor(h); got != c {
+				t.Fatalf("%s's log moved after a repeat: %v → %v", h, c, got)
+			}
+		}
+		if n := strings.Count(logs.String(), "level=WARN"); n != warned {
+			t.Fatalf("a repeat logged warnings:\n%s", logs.String())
+		}
+		v.wantStatus("ts", *tx.TxID(), "mined")
+	})
+}

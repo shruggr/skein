@@ -83,7 +83,7 @@ type Config struct {
 // item: one queued transaction (a row), in memory.
 type item struct {
 	txid     string
-	since    time.Time // when it was handed on in this run
+	since    time.Time // when it was told or read from the list in this run
 	taken    bool      // the broadcaster has it (a post answered success, or it reported a status)
 	attempts int
 	next     time.Time     // a failed post's next try

@@ -88,7 +88,8 @@ func (v *env) logOf(h string) string {
 	return string(p)
 }
 
-// records: every host record of the home (each allowed first byte scanned).
+// records: every host record of the home (each allowed first byte scanned) but the services'
+// progress.
 func (v *env) records() map[string]string {
 	v.t.Helper()
 	out := map[string]string{}
@@ -97,6 +98,9 @@ func (v *env) records() map[string]string {
 			continue
 		}
 		if err := v.h.Store().ScanRecords([]byte{byte(b)}, func(k, val []byte) error {
+			if k[0] == 'h' && bytes.HasSuffix(k, []byte{0, 'p'}) {
+				return nil // a service's progress (gohost/tell): moves with every save
+			}
 			out[string(k)] = string(val)
 			return nil
 		}); err != nil {

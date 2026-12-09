@@ -284,7 +284,7 @@ func TestPointerMovedPlacedAgain(t *testing.T) {
 
 // `log` refused at every attempt (the store's ErrPointerMoved): the kernel answers `again` slot each
 // time, the same READY is placed again — MaxReruns times, then ErrContended (an ErrNotAppended);
-// nothing of it in the log, no failed notice (the kernel never failed); the instance goes on.
+// nothing of it in the log, nothing reported (the kernel never failed); the instance goes on.
 func TestSlotLostEveryTime(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		f := &faulty{Engine: mem.New()}
