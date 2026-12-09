@@ -170,6 +170,17 @@ func eventually(t *testing.T, what string, ok func() bool) {
 	}
 }
 
+// stored: the progress the tool stored for the service (0: none).
+func stored(t *testing.T, st store.Engine, service string) uint64 {
+	t.Helper()
+	v, ok, err := st.Record(recordKey(service, 'p', nil))
+	must(t, err)
+	if !ok {
+		return 0
+	}
+	return binary.BigEndian.Uint64(v)
+}
+
 func newTool(t *testing.T, c Config, svs ...Service) *Tool {
 	t.Helper()
 	tl, err := New(c, svs...)
@@ -235,8 +246,8 @@ func TestToldAndProgress(t *testing.T) {
 		ws[1].Done()
 		ws[1].Done() // a second Done: nothing
 		time.Sleep(20 * time.Millisecond)
-		if p := tl.Progress("d"); p > n1 {
-			t.Fatalf("d's progress %d passed %d, told and not done", p, n1)
+		if p, sp := tl.Progress("d"), stored(t, st, "d"); p > n1 || sp > n1 {
+			t.Fatalf("d's progress %d (stored %d) passed %d, told and not done", p, sp, n1)
 		}
 		ws[0].Done()
 		eventually(t, "d's progress at Low()", func() bool { return tl.Progress("d") == st.Low() })
@@ -277,8 +288,8 @@ func TestStartFromProgress(t *testing.T) {
 		s.save("a", "x/after") // told and done? held: not done either
 		eventually(t, "told", func() bool { return len(d.all()) == 7 })
 		must(t, tl.Close())
-		if p := tl.Progress("d"); p != held {
-			t.Fatalf("progress %d at the close, want %d (the first not done)", p, held)
+		if p, sp := tl.Progress("d"), stored(t, st, "d"); p != held || sp != held {
+			t.Fatalf("progress %d (stored %d) at the close, want %d (the first not done)", p, sp, held)
 		}
 		between := s.save("a", "x/between") // no tool: told at the next start
 		st.mu.Lock()

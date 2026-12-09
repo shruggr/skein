@@ -747,13 +747,17 @@ func (t *Tool) Close() error {
 	return t.flush()
 }
 
-// Progress: the service's stored progress (tests, diagnostics): every save below it is handled.
+// Progress: a durable service's progress now (tests, diagnostics): every save below it is handled; 0
+// for a live service or none. What is stored may be lower: a write is made on a report, a Done and at
+// Close, and the store's Low() moves past a save's number only after its report, so the progress
+// stored after the last save's Done may stay one save behind until the next write (a crash then
+// tells that save again).
 func (t *Tool) Progress(service string) uint64 {
 	for _, s := range t.services {
-		if s.Name == service {
+		if s.Name == service && s.Durable {
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			return s.stored
+			return s.progressLocked()
 		}
 	}
 	return 0
