@@ -1,31 +1,33 @@
 package host
 
-// THE SIGNING ANSWERER (plan-signing-thread.md, design 6: key work is a launched thread). A program's
-// `sign` launches a signing thread S whose origin carries the BRC-100 request frame; the kernel states
-// the fact `kernel/sign/<S>` {kind: event, event, app: kernel, thread: S} — a POINTER, not the frame —
-// in the write that launched S, and hands it over only after that write is saved (again at each start
-// while S still waits: kernel-zig scheduler.zig signAgain). The host's one job:
+// THE SIGNING ANSWERER (plan-signing-thread.md, design 6: key work is a launched thread;
+// plan-host-events.md 5.3 and 9.3). A program's `sign` launches a signing thread S whose origin
+// carries the BRC-100 request frame; the kernel states the fact `kernel/sign/<S>` {kind: event, event,
+// app: kernel, thread: S} — a POINTER, not the frame — in the write that launched S. The answerer is a
+// DURABLE service of the host's tool (gohost/tell): told every save of a `kernel/sign/` fact of any
+// instance, it
 //
-//  1. on the emit notice `kernel/sign/…` (the pool's one sink, inside the instance's turn), start the
-//     answer OFF the notice path (a goroutine: the sink must not block or call the pool);
-//  2. read S's origin on a view (`get`), its `sign` frame;
-//  3. answer it with the instance's own wallet (keys.Keys.Answer: go-sdk, the instance's key);
-//  4. hand the answer in as a `signed` request: POST /kernel/sign, application/cbor {thread: S, frame},
+//  1. starts the answer OFF the tool's goroutine (one per (instance, thread) in flight);
+//  2. reads S's origin on a view (`get`), its `sign` frame;
+//  3. answers it with the instance's own wallet (keys.Keys.Answer: go-sdk, the instance's key);
+//  4. hands the answer in as a `signed` request: POST /kernel/sign, application/cbor {thread: S, frame},
 //     from the instance's own identity key to itself (Q-O1: the kernel checks the principal is the
 //     instance), through Front.ServeRecord, as any host service hands a request in.
 //
 // The kernel checks the answer (its CHECK: a signature or key under counterparty anyone verified
 // against the instance's key, anything else recorded as the host's answer), ends S, and resumes the
-// thread that awaits it in the same write. Nothing here is a source of truth: a lost answer (a stop,
-// a crash) is asked again at the next start; a second answer for one thread is refused by the kernel
-// (409 ERR_NOT_WAITING, its check's read of S's chain tip a condition of the commit).
+// thread that awaits it in the same write. A told save is DONE when the kernel answered each of its
+// hand-ins (200; 409 ERR_NOT_WAITING: answered before — a repeat; any other refusal, logged), or the
+// instance does not run and the work is kept for its start (tell.Work.Skip), or it is no instance
+// (dropped). A host error is tried again after a back-off. So a waiting signing thread is answered:
+// its fact's save stays below the service's progress until answered or kept, and a crash, a stop or
+// an instance stopped and started again tells it again (the kernel asks nothing again itself).
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"sync"
 
 	"github.com/bsv-blockchain/go-sdk/wallet"
@@ -35,6 +37,7 @@ import (
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/signed"
+	"github.com/shruggr/skein/gohost/tell"
 )
 
 // SignFacts: the names of the kernel's signing-thread facts, `kernel/sign/<thread, base32>`.
@@ -43,11 +46,13 @@ const SignFacts = "kernel/sign/"
 // SignPath: the kernel row a signing thread's answer comes in at (role user; handler kernel.sign).
 const SignPath = "/kernel/sign"
 
-// signer: the answerer's in-flight answers, by instance and thread, and its stop.
+// signer: the answerer's in-flight answers, by instance and thread (each with the told saves waiting
+// on it), the told saves' answers not ended, and its stop.
 type signer struct {
 	mu       sync.Mutex
 	stopping bool
-	flying   map[signKey]bool
+	flying   map[signKey][]*tell.Work
+	owed     map[*tell.Work]int
 	wg       sync.WaitGroup
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -60,52 +65,138 @@ type signKey struct {
 
 func newSigner() *signer {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &signer{flying: map[signKey]bool{}, ctx: ctx, cancel: cancel}
+	return &signer{flying: map[signKey][]*tell.Work{}, owed: map[*tell.Work]int{}, ctx: ctx, cancel: cancel}
 }
 
-// signNotices: the sink's part — each `kernel/sign/…` emit starts its answer off the notice path. One
-// answer per (instance, thread) in flight; none once the host's stop began.
-func (h *Host) signNotices(handle string, ns []pool.Notice) {
-	for _, n := range ns {
-		if n.Op != "emit" {
+// signService: the answerer as a durable service of the tool: every instance's `kernel/sign/` facts.
+func (h *Host) signService() tell.Service {
+	return tell.Service{Name: "sign", Durable: true, Handle: h.signTold,
+		Patterns: []tell.Pattern{{Prefix: SignFacts}}}
+}
+
+// signTold: the tool's handler: each signing fact of w (of w.For only, at an instance's start) read
+// and its answer started, w waiting on it (one answer per (instance, thread) in flight: a repeat waits
+// on the one flying); w done at once when it asks none. Nothing once the host's stop began.
+func (h *Host) signTold(w *tell.Work) {
+	s := h.sg
+	var ks []signKey
+	for failures := 0; ; failures++ {
+		var err error
+		if ks, err = h.signKeys(w); err == nil {
+			break
+		}
+		if s.ctx.Err() != nil {
+			return
+		}
+		h.log.Warn("host: a told save's signing facts not read; again later", "save", w.Number, "error", err)
+		if tell.Pause(s.ctx, failures) != nil {
+			return
+		}
+	}
+	if len(ks) == 0 {
+		w.Done()
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping {
+		return
+	}
+	for _, k := range ks {
+		ws, flying := s.flying[k]
+		s.flying[k] = append(ws, w)
+		s.owed[w]++
+		if flying {
 			continue
 		}
-		e, err := pool.DecodeEmit(n.V)
-		if err != nil || !strings.HasPrefix(e.Address, SignFacts) {
-			continue
-		}
-		rec, err := dagcbor.Map(e.Message)
-		thread, ok := rec["thread"].(cid.Cid)
-		if err != nil || !ok {
-			h.log.Error("host: a signing fact names no thread", "handle", handle, "fact", e.Address)
-			continue
-		}
-		k := signKey{handle, thread}
-		s := h.sg
-		s.mu.Lock()
-		if s.stopping || s.flying[k] {
-			s.mu.Unlock()
-			continue
-		}
-		s.flying[k] = true
 		s.wg.Add(1)
-		s.mu.Unlock()
-		go func() {
-			defer func() {
-				s.mu.Lock()
-				delete(s.flying, k)
-				s.mu.Unlock()
-				s.wg.Done()
-			}()
-			if err := h.answerSign(s.ctx, handle, thread); err != nil && s.ctx.Err() == nil {
-				h.log.Warn("host: a signing thread was not answered (asked again at the next start)", "handle", handle, "thread", thread, "error", err)
-			}
-		}()
+		go h.signLoop(k)
 	}
 }
 
+// signKeys: the (instance, thread) of each signing fact of w (of w.For only); a fact of an instance
+// gone, or naming no thread (logged), none.
+func (h *Host) signKeys(w *tell.Work) ([]signKey, error) {
+	var ks []signKey
+	for _, f := range w.Facts {
+		if w.For != "" && f.Source != w.For {
+			continue
+		}
+		rec, err := w.Record(f)
+		if err != nil {
+			return nil, err
+		}
+		if rec == nil {
+			continue // its instance is gone
+		}
+		thread, ok := rec["thread"].(cid.Cid)
+		if !ok {
+			h.log.Error("host: a signing fact names no thread", "handle", f.Source, "fact", f.Name)
+			continue
+		}
+		ks = append(ks, signKey{f.Source, thread})
+	}
+	return ks, nil
+}
+
+// signLoop: k's answer, again after a back-off while the host could not hand it in; then the told
+// saves waiting on it told it ended.
+func (h *Host) signLoop(k signKey) {
+	s := h.sg
+	defer s.wg.Done()
+	for failures := 0; ; failures++ {
+		err := h.answerSign(s.ctx, k.handle, k.thread)
+		if errors.Is(err, pool.ErrStopped) {
+			if h.signSkip(k) {
+				break
+			}
+		} else if err == nil {
+			break
+		} else if s.ctx.Err() == nil {
+			h.log.Warn("host: a signing thread not answered; again later", "handle", k.handle, "thread", k.thread, "error", err)
+		}
+		if tell.Pause(s.ctx, failures) != nil {
+			return // the host stops: the next start tells it again
+		}
+	}
+	var done []*tell.Work
+	s.mu.Lock()
+	for _, w := range s.flying[k] {
+		if s.owed[w]--; s.owed[w] <= 0 {
+			delete(s.owed, w)
+			done = append(done, w)
+		}
+	}
+	delete(s.flying, k)
+	s.mu.Unlock()
+	for _, w := range done {
+		w.Done()
+	}
+}
+
+// signSkip: k's instance does not run: every told save waiting on k keeps it for the instance's start
+// (or drops it: no instance). false: it runs again, or a record failed.
+func (h *Host) signSkip(k signKey) bool {
+	s := h.sg
+	s.mu.Lock()
+	ws := append([]*tell.Work(nil), s.flying[k]...)
+	s.mu.Unlock()
+	for _, w := range ws {
+		kept, err := w.Skip(k.handle)
+		if err != nil {
+			h.log.Warn("host: keeping a signing thread for its instance's start; again later", "handle", k.handle, "error", err)
+			return false
+		}
+		if !kept {
+			return false
+		}
+	}
+	return true
+}
+
 // stopSigning: no answer starts from now; those in flight are cancelled and waited for (before the
-// pool and the store close). Their threads still wait: the next start asks again.
+// tool, the pool and the store close). Their threads still wait, below the service's progress: the
+// next start tells them again.
 func (h *Host) stopSigning() {
 	if h.sg == nil {
 		return
@@ -117,8 +208,13 @@ func (h *Host) stopSigning() {
 	h.sg.wg.Wait()
 }
 
-// answerSign: steps 2-4 for the signing thread `thread` of handle.
+// answerSign: steps 2-4 for the signing thread `thread` of handle. nil: the kernel answered the
+// hand-in (200, 409 ERR_NOT_WAITING, or another refusal, logged); pool.ErrStopped: the instance does
+// not run; any other error: the host's (try again).
 func (h *Host) answerSign(ctx context.Context, handle string, thread cid.Cid) error {
+	if h.Stopped(handle) {
+		return pool.ErrStopped
+	}
 	var frame []byte
 	err := h.p.View(ctx, handle, func(c *pool.Call) error {
 		r, err := c.Op("get", thread)
@@ -135,11 +231,19 @@ func (h *Host) answerSign(ctx context.Context, handle string, thread cid.Cid) er
 		o, _ := v.(map[string]any)
 		f, ok := o["sign"].([]byte)
 		if !ok || o["kind"] != "thread" {
-			return errors.New("the thread is no signing thread (its origin carries no `sign` frame)")
+			return &notSigningErr{}
 		}
 		frame = f
 		return nil
 	})
+	if errors.Is(err, pool.ErrStopped) {
+		return err
+	}
+	var notSigning *notSigningErr
+	if errors.As(err, &notSigning) {
+		h.log.Error("host: a signing fact's thread is no signing thread", "handle", handle, "thread", thread, "error", err)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("reading the thread's origin: %w", err)
 	}
@@ -162,10 +266,24 @@ func (h *Host) answerSign(ctx context.Context, handle string, thread cid.Cid) er
 	}
 	rw := &answerWriter{header: http.Header{}}
 	h.fr.ServeRecord(ctx, rw, handle, 0, rec)
-	if rw.code != http.StatusOK {
-		return fmt.Errorf("the kernel answered %d: %s", rw.code, rw.body)
+	switch {
+	case rw.code == http.StatusOK, rw.code == http.StatusConflict: // 409 ERR_NOT_WAITING: answered before
+		return nil
+	case h.Stopped(handle):
+		return pool.ErrStopped // stopped while it was handed in (the front answered it as no instance)
+	case rw.code >= 400 && rw.code < 500:
+		h.log.Error("host: a signing answer refused by the kernel", "handle", handle, "thread", thread, "status", rw.code, "body", string(rw.body))
+		return nil
 	}
-	return nil
+	return fmt.Errorf("the kernel answered %d: %s", rw.code, rw.body)
+}
+
+// notSigningErr: the thread a signing fact names is no signing thread (its origin carries no `sign`
+// frame): the kernel's defect, not tried again.
+type notSigningErr struct{}
+
+func (*notSigningErr) Error() string {
+	return "the thread is no signing thread (its origin carries no `sign` frame)"
 }
 
 // answerWriter: the hand-in's response, kept (status and body, for the log).

@@ -1,14 +1,12 @@
 // Package broadcast is the host's service that gets every transaction the chain holds unproven
 // PROVEN (plans/skein-next/plan-host-network.md A, step N1; the owner, 2026-12-03: "The hosts job is
 // to get unproven transactions proven"). It is a host-side service beside the front, as the onboard
-// certifier is: it decides nothing about a transaction. It is the host's Broadcaster
-// (host.Config.Broadcaster). Four parts, one Service:
+// certifier is: it decides nothing about a transaction. It is a durable service of the host's tool
+// (Service, given to host.Config.Services). Four parts, one Service:
 //
-//   - the QUEUE (queue.go), in memory only: the chain hands every transaction it makes pending (or
-//     seen, or pending again) to Broadcast after the save, parents first: it gets a row. The chain's
-//     fact names of every save reach Changed: a transaction whose status fact became `mined` or
-//     `rejected` loses its row. The chain's facts are the list: at Start the chain hands every pending
-//     transaction on again (chain.Service.Refill), and a row's `since` is that hand-over's time.
+//   - the QUEUE (queue.go): told every save of a transaction's status fact, a pending one gets a row
+//     (in memory and in the service's own list in host records), a mined, rejected or lost one loses
+//     it. At Start the list is read; a row's `since` is when it was told or read in this run.
 //   - the SENDER posts each queued transaction through go-sdk's transaction.Broadcaster (the setting;
 //     go-sdk's broadcaster.Arc first), in Extended Format built from the chain's own transactions
 //     (chain.Service.Tx), a row waiting while a parent of it is still queued and not taken. A failed
@@ -25,8 +23,8 @@
 // A product waits on the outcome of this host's broadcast of a transaction (taken, or refused as
 // invalid) with WaitTaken (taken.go).
 //
-// Stored: nothing (plan-host-cleanups.md follow-up C). The queue, the retry state, taken and the waits
-// are in memory, rebuilt from the chain's hand-over and the start's reconcile.
+// Stored: the unsettled transactions (the list) and the service's progress (gohost/tell). The retry
+// state, taken and the waits are in memory, rebuilt from the list and the start's reconcile.
 package broadcast
 
 import (
@@ -104,15 +102,13 @@ type Service struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	settleWake chan struct{}
-	sendWake   chan struct{}
+	sendWake chan struct{}
 
 	mu      sync.Mutex
 	h       *host.Host
 	closed  bool
 	items   map[string]*item
-	order   []string                     // queued txids in the order the chain handed them on (parents first)
-	changed map[string]bool              // txids whose status fact changed, not read yet (the settle loop)
+	order   []string                     // queued txids in the order told (parents first inside one save)
 	holds   map[string]map[hold]struct{} // the waits on a txid's outcome (taken.go)
 
 	// Test hooks (nil in use).
@@ -120,8 +116,8 @@ type Service struct {
 	onReject func(txid string, rejected bool, err error)
 }
 
-// New: a Service that does nothing until Start; it is the host's Broadcaster (give it to
-// host.Config.Broadcaster before host.Start). A hand-off before Start is kept and acted on at Start.
+// New: a Service that sends nothing until Start; give its Service to host.Config.Services before
+// host.Start. What it is told before Start is kept and acted on at Start.
 func New(c Config) (*Service, error) {
 	if c.Broadcaster == nil || c.Status == nil {
 		return nil, errors.New("broadcast: Config.Broadcaster and Config.Status are required")
@@ -150,8 +146,7 @@ func New(c Config) (*Service, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{c: c, log: log, ctx: ctx, cancel: cancel,
-		settleWake: make(chan struct{}, 1), sendWake: make(chan struct{}, 1),
-		items: map[string]*item{}, changed: map[string]bool{}}, nil
+		sendWake: make(chan struct{}, 1), items: map[string]*item{}}, nil
 }
 
 func wake(ch chan struct{}) {
@@ -161,11 +156,11 @@ func wake(ch chan struct{}) {
 	}
 }
 
-// Start: the service over h (started): the chain's pending and seen transactions handed on again
-// (chain.Service.Refill), then the loops — the settle loop, the sender, the stream, the tick (the
-// periodic reconcile) — and one reconcile of every row. A row queued before the loops (the start's
-// hand-over) is not posted until that reconcile has asked for it: the broadcaster may have it already
-// (then it is not sent twice), or not (then it is posted).
+// Start: the service over h (started, with this Service among its services): its list read (each
+// row in memory), then the loops — the sender, the stream, the tick (the periodic reconcile) — and one
+// reconcile of every row. A row queued before the loops (the list, and what was told during the
+// host's start) is not posted until that reconcile has asked for it: the broadcaster may have it
+// already (then it is not sent twice), or not (then it is posted).
 func (s *Service) Start(h *host.Host) error {
 	if h == nil {
 		return errors.New("broadcast: no host")
@@ -180,29 +175,29 @@ func (s *Service) Start(h *host.Host) error {
 		return errors.New("broadcast: started already")
 	}
 	s.h = h
-	s.mu.Unlock()
-	n, err := h.Chain().Refill(s.ctx)
+	n := 0
+	err := h.Tool().List(Name).Scan(func(k, _ []byte) error {
+		n++
+		s.addLocked(string(k), time.Now())
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("broadcast: the chain's pending transactions: %w", err)
+		s.h = nil
+		s.mu.Unlock()
+		return fmt.Errorf("broadcast: its list of unsettled transactions: %w", err)
 	}
-	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return errors.New("broadcast: closed")
-	}
 	for _, it := range s.items {
 		it.taken = true // asked by the start's reconcile first
 	}
-	s.log.Info("broadcast: started", "queued", len(s.items), "pending at the chain", n)
-	s.wg.Add(3)
-	go s.settleLoop()
+	s.log.Info("broadcast: started", "queued", len(s.items), "listed", n)
+	s.wg.Add(2)
 	go s.sendLoop()
 	go s.tickLoop()
 	if s.c.Events != nil {
 		s.wg.Add(1)
 		go s.streamLoop()
 	}
-	wake(s.settleWake)
 	wake(s.sendWake)
 	return nil
 }

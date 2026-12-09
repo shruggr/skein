@@ -19,13 +19,13 @@ type call struct {
 	k      *kernel.Kernel
 	writer bool
 	view   store.View // the store view a view call's kernel reads (closed after it)
-	notes  []Notice
 	done   bool
 	reopen func(*call) error // a writer's open, for a fresh writer after a failed save
 	join   *joined           // a writer's store id (openWriter)
 }
 
-// peers: what the kernel reaches while this call runs. The Notify closure only collects.
+// peers: what the kernel reaches while this call runs. Notify: `say` logged (`panic` kills the
+// kernel, kernel.peerNotify); the kernel hands the host no fact (the store reports every save).
 func (c *call) peers() kernel.Peers {
 	p := c.p
 	var ps kernel.Peers
@@ -40,28 +40,11 @@ func (c *call) peers() kernel.Peers {
 		switch op {
 		case "say":
 			p.log.Debug(string(v), "handle", c.handle)
-		case "emit":
-			c.notes = append(c.notes, Notice{Op: op, V: v})
 		default:
 			p.log.Warn("pool: a notice of an unknown kind", "handle", c.handle, "op", op)
 		}
 	}
 	return ps
-}
-
-// flush: the notices of the frame just ended, to the sink.
-func (c *call) flush() {
-	if len(c.notes) == 0 {
-		return
-	}
-	ns := c.notes
-	c.notes = nil
-	if !c.writer {
-		c.p.log.Warn("pool: a view raised notices", "handle", c.handle, "count", len(ns))
-	}
-	if c.p.cfg.Notices != nil {
-		c.p.cfg.Notices(c.handle, ns)
-	}
 }
 
 // ready: the call may start a frame.
@@ -72,9 +55,7 @@ func (c *call) ready() error {
 	return c.ctx.Err()
 }
 
-// frame: one frame; its notices to the sink whatever it answered (the kernel raised only what a
-// save made: Config.Notices). always: run even if ctx is done (housekeeping inside a turn already
-// held).
+// frame: one frame. always: run even if ctx is done (housekeeping inside a turn already held).
 func (c *call) frame(always bool, f func() (kernel.Reply, error)) (kernel.Reply, error) {
 	if c.done {
 		return kernel.Reply{}, ErrDone
@@ -84,21 +65,7 @@ func (c *call) frame(always bool, f func() (kernel.Reply, error)) (kernel.Reply,
 			return kernel.Reply{}, err
 		}
 	}
-	r, err := f()
-	c.failed(r.Failed != nil, err)
-	c.flush()
-	return r, err
-}
-
-// failed: after a WRITER frame that answered K2's `failed` or whose kernel died (an `again` is not
-// one: the kernel dropped its write 1, and nothing had run), one `failed` notice after that frame's own: the kernel may have discarded emits of saves
-// that did commit (kernel-zig/src/scheduler.zig kick: the whole outbox is dropped when a later save
-// of the same kick fails, and a dead kernel's outbox is gone), so a consumer must not rely on having
-// seen them: it reads again what it follows of the instance.
-func (c *call) failed(answered bool, err error) {
-	if c.writer && (answered || errors.Is(err, kernel.ErrDead)) {
-		c.notes = append(c.notes, Notice{Op: "failed"})
-	}
+	return f()
 }
 
 // fresh: close this kernel and open a fresh writer (a new store id) on it — or on another kernel

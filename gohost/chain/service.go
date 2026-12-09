@@ -50,14 +50,7 @@ type Config struct {
 	// 0). "": the store must hold a chain already. A chain holds its own block 0, and that block says
 	// its network: a Network given that is not it is refused (ErrNetwork).
 	Network Network
-	// Broadcast: the hand-off of a transaction to the broadcaster, called after the save that made
-	// its status pending (new, revived, or back after a reorg), once per (txid, status version);
-	// never for what was not saved. nil: none.
-	Broadcast func(txid chainhash.Hash)
-	// Fired: the names of the facts a save wrote, called after its sync (the one follower's input).
-	// nil: none.
-	Fired func(names []string)
-	Log   *slog.Logger
+	Log     *slog.Logger
 }
 
 // Service: the host's half of the chain (the package comment).
@@ -71,7 +64,6 @@ type Service struct {
 	mu  sync.Mutex // the header writes and memory's apply, one at a time (plan 5.1 C45)
 	mem *memory
 
-	handed    recent[Handoff]        // the hand-offs made lately (after)
 	validated recent[chainhash.Hash] // the txids whose scripts this host's module passed lately (Q-F)
 }
 
@@ -90,7 +82,7 @@ func New(c Config) (*Service, error) {
 		log = slog.New(slog.DiscardHandler)
 	}
 	s := &Service{st: c.Store, c: c, log: log}
-	s.handed.max, s.validated.max = HandedMax, SeenMax
+	s.validated.max = SeenMax
 	m, err := load(s.st)
 	if err != nil {
 		return nil, fmt.Errorf("chain: loading the chain: %w", err)
@@ -147,46 +139,29 @@ func (s *Service) Tip() Tip {
 	return tp
 }
 
-// after: a save's names fired, its transactions handed to the broadcaster once per (txid, version
-// of its status fact): two instances committing the same BEEF at once both write the same version
-// (the idempotent restatement) and both saves report it; the broadcaster is handed it once.
-func (s *Service) after(fired []string, bc []Handoff) {
-	if s.c.Fired != nil && len(fired) > 0 {
-		s.c.Fired(fired)
-	}
-	if s.c.Broadcast != nil {
-		for _, h := range bc {
-			if s.handed.add(h) {
-				s.c.Broadcast(h.Txid)
-			}
-		}
-	}
-}
-
 // retries: how often one of the host's own chain writes (a proof, a follow-on) is made again — the
 // module called again from a fresh read — when a commit changed a fact it relied on.
 const retries = 16
 
 // Part: an instance's COMMIT's chain part (skein_store.chain_part: the module's recording, dag-cbor)
-// as the store's conditions, and what to call once the write carrying it is synced (its names fired,
-// its transactions handed on). The pool's join adds it to the instance's batch.
-func (s *Service) Part(b []byte) (store.ChainPart, func(), error) {
+// as the store's conditions. The pool's join adds it to the instance's batch; what it saves the store
+// reports (store.Engine.OnSave), as every save.
+func (s *Service) Part(b []byte) (store.ChainPart, error) {
 	x, err := dagcbor.Decode(b)
 	if err != nil {
-		return store.ChainPart{}, nil, bad("a commit's part", err)
+		return store.ChainPart{}, bad("a commit's part", err)
 	}
 	p, err := partOf(x)
 	if err != nil {
-		return store.ChainPart{}, nil, err
+		return store.ChainPart{}, err
 	}
-	cp, names := p.chainPart()
-	return cp, func() { s.after(names, p.broadcast) }, nil
+	return p.chainPart(), nil
 }
 
 // write: one of the host's own writes made from a public method (a proof, a follow-on): the method
 // over the chain as it stands, its part committed alone (Engine.ChainCommit) under its conditions
-// plus extra; on store.ErrRefused the method is called again (retries); fired and handed on. → the
-// module's refusal, if any.
+// plus extra; on store.ErrRefused the method is called again (retries). → the module's refusal, if
+// any.
 func (s *Service) write(ctx context.Context, op string, v map[string]any, extra func(*store.ChainPart)) (*Refusal, error) {
 	for i := 0; ; i++ {
 		ok, r, err := call(ctx, s.mod, op, v)
@@ -197,13 +172,12 @@ func (s *Service) write(ctx context.Context, op string, v map[string]any, extra 
 		if err != nil {
 			return nil, err
 		}
-		cp, names := p.chainPart()
+		cp := p.chainPart()
 		if extra != nil {
 			extra(&cp)
 		}
 		err = s.st.ChainCommit(cp)
 		if err == nil {
-			s.after(names, p.broadcast)
 			return nil, nil
 		}
 		if !errors.Is(err, store.ErrRefused) || i == retries {
@@ -217,7 +191,7 @@ func (s *Service) write(ctx context.Context, op string, v map[string]any, extra 
 // chain (the follower steps back); ErrHeader: a bad header. A run no heavier than what it would
 // replace is ignored. The sequence (plan 5.2.1, 5.2.6): every follow-on still owed first; the module's
 // header method over memory; its header facts and tip committed with the follow-on's owed note in
-// one write; memory applied; the names fired; the module's follow-on committed with the note's delete
+// one write; memory applied; the module's follow-on committed with the note's delete
 // (a failed follow-on stays owed: written before the next header write, and at the next start).
 func (s *Service) TakeHeaders(ctx context.Context, from uint32, raws [][]byte) (HeadersResult, error) {
 	s.mu.Lock()
@@ -251,7 +225,7 @@ func (s *Service) takeLocked(ctx context.Context, v map[string]any) (HeadersResu
 	if len(a.part.writes) == 0 {
 		return a.result, nil // nothing taken
 	}
-	cp, names := a.part.chainPart()
+	cp := a.part.chainPart()
 	var key, note []byte
 	if !a.owed.empty() {
 		tv := uint64(0)
@@ -272,7 +246,6 @@ func (s *Service) takeLocked(ctx context.Context, v map[string]any) (HeadersResu
 		return a.result, err
 	}
 	s.mem.apply(a)
-	s.after(names, nil)
 	if key == nil {
 		return a.result, nil
 	}
@@ -384,33 +357,6 @@ func (s *Service) OfferProof(ctx context.Context, txid chainhash.Hash, path []by
 		return fmt.Errorf("%w: %s", ErrProof, r.Reason)
 	}
 	return nil
-}
-
-// Refill: on start, every held transaction whose latest status is pending handed to the broadcaster
-// again (a save whose hand-off a crash cut short; plan B4.7). → how many.
-func (s *Service) Refill(context.Context) (int, error) {
-	v, err := s.st.ChainView()
-	if err != nil {
-		return 0, err
-	}
-	fs, err := underOf(v, TxPrefix)
-	v.Close()
-	if err != nil {
-		return 0, err
-	}
-	var out []Handoff
-	for _, f := range fs {
-		if f.r.Text("status") != "pending" {
-			continue
-		}
-		txid, err := tailHash(f.r.Name)
-		if err != nil {
-			return 0, err
-		}
-		out = append(out, Handoff{txid, f.r.Version})
-	}
-	s.after(nil, out)
-	return len(out), nil
 }
 
 // Status: a held transaction's latest status fact (nil: not held).

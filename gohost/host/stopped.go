@@ -11,13 +11,13 @@ package host
 //
 // While not running (stopped, or never started in this process): the pool runs nothing on it
 // (pool.Config.Stopped: no step, check or view; calls already running finish); the front answers it as
-// a handle that is no instance here; the follower does not ping it (follow.Config.Stopped). Every
-// notice consumer is told of a stop and a start through the one sink with a host notice (Op
-// NoticeStopped / NoticeStarted, V nil), so a follower outside the host acts on it. Nothing is deleted.
+// a handle that is no instance here; a durable service keeps the work it owes it for its start
+// (tell.Work.Skip). Every service is told of a stop and a start by a Go call (tell.Service.Instance,
+// through tell.Tool.Stopped and Started). Nothing is deleted.
 //
 // A start runs the instance's Recover when this process has not booted or recovered it, reads its apps
-// from its genesis (the heads `<app>/app`, one per installed app), reads its subscriptions again and
-// pings each whose fact exists (follow.Follower.InstanceStarted), and sends NoticeStarted.
+// from its genesis (the heads `<app>/app`, one per installed app), and tells the tool (tell.Tool.Started):
+// each durable service owed work for it is fed the saves since the first it skipped for it.
 
 import (
 	"context"
@@ -26,15 +26,14 @@ import (
 	"strings"
 
 	"github.com/shruggr/skein/gohost/boot"
-	"github.com/shruggr/skein/gohost/follow"
 	"github.com/shruggr/skein/gohost/pool"
 )
 
-// The host notices a stop and a start raise through Config.Notices (V nil), after the change.
-const (
-	NoticeStopped = "stopped"
-	NoticeStarted = "started"
-)
+// Instance: an instance the host runs: its handle and its apps.
+type Instance struct {
+	Handle string
+	Apps   []string
+}
 
 // Stopped: whether the host does not run the instance handle now — stopped, or not started in this
 // process, or no instance at all. Cheap; safe from any goroutine.
@@ -46,12 +45,12 @@ func (h *Host) Stopped(handle string) bool {
 }
 
 // Instances: the instances the host runs now, each with its apps, in handle order.
-func (h *Host) Instances() []follow.Instance {
+func (h *Host) Instances() []Instance {
 	h.runMu.RLock()
 	defer h.runMu.RUnlock()
-	out := make([]follow.Instance, 0, len(h.running))
+	out := make([]Instance, 0, len(h.running))
 	for hd, apps := range h.running {
-		out = append(out, follow.Instance{Handle: hd, Apps: apps})
+		out = append(out, Instance{Handle: hd, Apps: apps})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Handle < out[j].Handle })
 	return out
@@ -69,15 +68,13 @@ func (h *Host) setRunning(handle string, on bool, apps []string) {
 }
 
 // booted: the Maker made in (boot.Config.Booted): it runs now, with the apps of its boot, and has had
-// its start in this process; the follower reads its subscriptions.
+// its start in this process. (A new instance is owed nothing: what its boot saved is told as every
+// save.)
 func (h *Host) booted(in boot.Instance) {
 	h.runMu.Lock()
 	h.running[in.Handle] = in.Apps
 	h.started[in.Handle] = true
 	h.runMu.Unlock()
-	if h.fl != nil {
-		h.fl.InstanceStarted(in.Handle)
-	}
 }
 
 // run: handle running: its Recover when this process has not had its start, its apps read from its
@@ -163,7 +160,7 @@ func (h *Host) StopInstance(ctx context.Context, handle string) error {
 		return nil
 	}
 	h.setRunning(handle, false, nil)
-	h.sink(handle, []pool.Notice{{Op: NoticeStopped}})
+	h.tool.Stopped(handle)
 	h.log.Info("host: an instance stopped", "handle", handle)
 	return nil
 }
@@ -182,10 +179,7 @@ func (h *Host) StartInstance(ctx context.Context, handle string) error {
 	if err := h.run(ctx, handle); err != nil {
 		return fmt.Errorf("host: %w (it stays stopped)", err)
 	}
-	if h.fl != nil {
-		h.fl.InstanceStarted(handle)
-	}
-	h.sink(handle, []pool.Notice{{Op: NoticeStarted}})
+	h.tool.Started(handle)
 	h.log.Info("host: an instance started", "handle", handle)
 	return nil
 }

@@ -5,40 +5,90 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bsv-blockchain/go-sdk/chainhash"
-
 	"github.com/shruggr/skein/gohost/chain"
+	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/tell"
 )
 
-// The queue: one row per transaction the chain handed on (Broadcast) and has not settled, in memory
-// only (plan-host-cleanups.md follow-up C: the chain's facts are the list). At Start the chain hands
-// every pending or seen transaction on again (chain.Service.Refill); a row's `since` is when it was
-// handed on in this run.
+// The queue: one row per transaction the chain made pending and has not settled (mined, rejected or
+// lost), in memory and in the service's own list in host records (tell.List: the txid; written before
+// the save that told it is marked done, removed when it settles). The service is a durable service of
+// the host's tool (plan-host-events.md 5.5): told every save of a `chain/tx/<txid>` fact, it reads the
+// told version's record — pending: a row (and a send); mined, rejected or lost: the row settled and
+// its waits released. A start reads the list, then the tool tells the saves since the service's
+// progress: no start reads every transaction the chain holds. A repeat finds the row there (keyed by
+// txid). Rows are kept in the order told: inside one save the chain writes parents first (the save's
+// entries keep put order, plan 6e); across saves no order is promised.
 
-// Broadcast: host.Broadcaster — the chain made txid pending (or seen, or pending again), after the
-// save, in order (parents first). Queued in memory. Never blocks.
-func (s *Service) Broadcast(txid chainhash.Hash) {
-	s.mu.Lock()
-	s.addLocked(txid.String(), time.Now())
-	s.mu.Unlock()
-	wake(s.sendWake)
+// Name: the broadcaster's service name (its progress and list in the tool).
+const Name = "broadcast"
+
+// Service: the broadcaster as the host's tool takes it (host.Config.Services): durable, the chain
+// area's `chain/tx/` facts.
+func (s *Service) Service() tell.Service {
+	return tell.Service{Name: Name, Durable: true, Handle: s.told,
+		Patterns: []tell.Pattern{{Chain: true, Prefix: FactPrefix}}}
 }
 
-// Changed: host.Broadcaster — the names of the chain facts a save wrote. A transaction's status fact
-// changed: read by the settle loop (mined or rejected settles its row and its waits). Never blocks.
-func (s *Service) Changed(names []string) {
-	woke := false
-	s.mu.Lock()
-	for _, n := range names {
-		if t, ok := strings.CutPrefix(n, FactPrefix); ok && validTxid(t) {
-			s.changed[t] = true
-			woke = true
+// told: the tool's handler: every status fact of w taken (take), then w done; a store error tried
+// again after a back-off.
+func (s *Service) told(w *tell.Work) {
+	for failures := 0; ; failures++ {
+		err := s.take(w)
+		if err == nil {
+			w.Done()
+			return
+		}
+		if s.ctx.Err() != nil {
+			return
+		}
+		s.log.Warn("broadcast: a chain save not taken; again later", "save", w.Number, "error", err)
+		if tell.Pause(s.ctx, failures) != nil {
+			return
 		}
 	}
-	s.mu.Unlock()
-	if woke {
-		wake(s.settleWake)
+}
+
+// take: each status fact of w in order: its told version's record read; pending → its row (stored,
+// then in memory); mined, rejected or lost → its row settled (removed, its waits released).
+func (s *Service) take(w *tell.Work) error {
+	sent, settled := false, false
+	for _, f := range w.Facts {
+		t, ok := strings.CutPrefix(f.Name, FactPrefix)
+		if !ok || !validTxid(t) {
+			continue
+		}
+		rec, err := w.Record(f)
+		if err != nil {
+			return err
+		}
+		st, _ := rec["status"].(string)
+		switch st {
+		case "pending":
+			s.mu.Lock()
+			if err := w.List().Put(store.KV{Key: []byte(t)}); err != nil {
+				s.mu.Unlock()
+				return err
+			}
+			s.addLocked(t, time.Now())
+			s.mu.Unlock()
+			sent = true
+		case "mined", "rejected", "lost":
+			s.mu.Lock()
+			if err := w.List().Delete([]byte(t)); err != nil {
+				s.mu.Unlock()
+				return err
+			}
+			s.releaseLocked(t, outcomeOfRecord(rec))
+			s.dropLocked(t)
+			s.mu.Unlock()
+			settled = true
+		}
 	}
+	if sent || settled {
+		wake(s.sendWake) // a new row, or a parent settled: its children may go
+	}
+	return nil
 }
 
 // FactPrefix: the chain's status facts, `chain/tx/<txid hex>` (chain.TxName).
@@ -68,50 +118,6 @@ func (s *Service) dropLocked(txid string) {
 		}
 		s.order = kept
 	}
-}
-
-// settleLoop: the changed transactions read from the chain; a settled one (mined or rejected) released
-// and dropped.
-func (s *Service) settleLoop() {
-	defer s.wg.Done()
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-s.settleWake:
-		}
-		if err := s.settle(); err != nil && s.ctx.Err() == nil {
-			s.log.Warn("broadcast: reading the chain's statuses", "error", err)
-			time.AfterFunc(s.c.Retry, func() { wake(s.settleWake) })
-		}
-	}
-}
-
-func (s *Service) settle() error {
-	s.mu.Lock()
-	changed := s.changed
-	s.changed = map[string]bool{}
-	s.mu.Unlock()
-	for t := range changed {
-		out, ok, err := s.settled(t)
-		if err != nil {
-			s.mu.Lock()
-			for t := range changed {
-				s.changed[t] = true
-			}
-			s.mu.Unlock()
-			return err
-		}
-		if !ok {
-			continue
-		}
-		s.mu.Lock()
-		s.releaseLocked(t, out)
-		s.dropLocked(t)
-		s.mu.Unlock()
-		wake(s.sendWake) // a parent settled: its children may go
-	}
-	return nil
 }
 
 // validTxid: 64 lower-case hex digits.

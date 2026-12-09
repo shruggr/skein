@@ -98,8 +98,8 @@ func (j *joined) ChainPart(b []byte) error {
 }
 
 // Commit: the batch; when it moves `log` (a COMMIT's write 1: the entry alone), with the CHECK's
-// reads as conditions; with the chain's part, as the store's conditions, when it carries one; then,
-// once synced, the part's names fired and its transactions handed on.
+// reads as conditions; with the chain's part, as the store's conditions, when it carries one. What it
+// saved, the chain's facts among them, the store reports (store.Engine.OnSave).
 func (j *joined) Commit() error {
 	part, moved := j.part, j.moved
 	j.reset()
@@ -123,16 +123,12 @@ func (j *joined) Commit() error {
 	case !moved:
 		return drop(ErrTxNotLogged)
 	}
-	cp, saved, err := ch.Part(part)
+	cp, err := ch.Part(part)
 	if err != nil {
 		return drop(err)
 	}
 	if err := j.Chain(cp); err != nil {
 		return drop(err)
 	}
-	if err := j.Store.Commit(); err != nil {
-		return err
-	}
-	saved()
-	return nil
+	return j.Store.Commit()
 }

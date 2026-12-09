@@ -159,7 +159,4 @@ func (r *recent[K]) has(k K) bool {
 // SeenMax: the txids whose scripts this host's module passed lately (the validated set) it keeps.
 const SeenMax = 1 << 16
 
-// HandedMax: the hand-offs it remembers (one per (txid, status version)).
-const HandedMax = 1 << 16
-
 var _ = chainhash.Hash{}

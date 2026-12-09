@@ -184,8 +184,8 @@ func (r *Run) StartHeaders(ctx context.Context, h *host.Host, log *slog.Logger) 
 }
 
 // Broadcast: the broadcaster and status intake over -arc and -arc-events (nil, nil when -arc is not
-// given: the host then logs each broadcast as sent nowhere). Make it before host.Start and give it to
-// host.Config.Broadcaster; Start it on the started host; Close it before the host's Stop. go-sdk's
+// given: no transaction is sent anywhere). Make it before host.Start and give its Service to
+// host.Config.Services; Start it on the started host; Close it before the host's Stop. go-sdk's
 // ARC client posts (with the callback token and full status updates); two arcadeclient clients read
 // the status (GET /tx on -arc) and the stream (/events on -arc-events). No API key: arcadeclient
 // sends none.

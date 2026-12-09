@@ -26,7 +26,7 @@ type Peers struct {
 	// view: no such source. The Kernel closes it when the export call that opened it returns (there
 	// is no close import). Nil: no source.
 	Source func(name string) (store.View, error)
-	// Notify: emit (dag-cbor), say and panic (text).
+	// Notify: say and panic (text). The kernel hands the host no fact: the store reports every save.
 	Notify func(op string, v []byte)
 }
 

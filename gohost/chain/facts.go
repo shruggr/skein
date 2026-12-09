@@ -1,8 +1,9 @@
 // Package chain is the host's half of the chain (plan-chain-module.md, design-agreed-2026-12-05 as
 // revised 2026-12-08): the chain's checking and stating is the chain module in the kernel (the SDK's
 // chain/src/module.zig); the host keeps the headers in memory, answers the module's reads, turns what
-// the module decided into the store's conditions and commits it, redoes a refused write, fires the
-// names written and hands transactions to the broadcaster.
+// the module decided into the store's conditions and commits it, and redoes a refused write. What it
+// writes the store reports as every save (store.Engine.OnSave): the host's services take it from
+// there (gohost/tell; the broadcaster: gohost/broadcast).
 //
 // THE CHAIN AREA (the store's `c‖x` keys and `c‖m` members). The module makes every fact and record;
 // the host commits them in the kernel's events layout:
@@ -13,7 +14,7 @@
 // greatest. The facts are the module's (chain/src/facts.zig, plan 5.3.1): chain/header/<h>,
 // chain/tip, chain/tx/<txid>, chain/output/<txid>.<vout>, chain/spend/<txid>.<vout>/<spender>,
 // chain/proof/<root>/<txid>, chain/proven/<txid>/<root>. The host reads a few by name: the headers
-// and the tip (memory's load), a transaction's status (Status, Refill).
+// and the tip (memory's load), a transaction's status (Status).
 //
 // One more key space, the follow-on's owed notes (plan Q-C1): a header write puts
 //
@@ -27,7 +28,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/ipfs/go-cid"
@@ -211,14 +211,4 @@ func underOf(v store.View, prefix string) ([]fact, error) {
 		out = append(out, fact{r, b})
 	}
 	return out, nil
-}
-
-// tailHash: the hash a name ends with (…/<64 hex>).
-func tailHash(name string) (chainhash.Hash, error) {
-	i := strings.LastIndexByte(name, '/')
-	h, err := chainhash.NewHashFromHex(name[i+1:])
-	if err != nil {
-		return chainhash.Hash{}, fmt.Errorf("chain: the name %q ends with no hash: %w", name, err)
-	}
-	return *h, nil
 }

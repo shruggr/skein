@@ -9,7 +9,8 @@ package broadcast
 //     not a rejection (the stream, a reconcile's or a stream event's GetStatus, a Take), or the chain
 //     states it `mined`;
 //   - refused: a rejection word (REJECTED, INVALID, MALFORMED: isRejection) taken for it, or the chain
-//     states it `rejected`; Reason is the word (the chain's fact's `reason`).
+//     states it `rejected` or `lost`; Reason is the word (the chain's fact's `reason`; `lost` when a
+//     lost one names none).
 //
 // A failed post (busy, not final, the network) is neither: the row is posted again and the wait goes
 // on. What is known already answers at once: the row's outcome in this process, else the chain's latest
@@ -130,8 +131,7 @@ func outcomeOf(word string) Taken {
 	return Taken{Taken: true}
 }
 
-// settled: the chain's latest status fact of txid, when it states the outcome (mined: taken;
-// rejected: refused, its reason).
+// settled: the chain's latest status fact of txid, when it states the outcome (outcomeOfRecord).
 func (s *Service) settled(txid string) (Taken, bool, error) {
 	id, err := chainhash.NewHashFromHex(txid)
 	if err != nil {
@@ -142,11 +142,22 @@ func (s *Service) settled(txid string) (Taken, bool, error) {
 		return Taken{}, false, err
 	}
 	switch st, _ := r.Fields["status"].(string); st {
-	case "mined":
-		return Taken{Taken: true}, true, nil
-	case "rejected":
-		why, _ := r.Fields["reason"].(string)
-		return Taken{Reason: why}, true, nil
+	case "mined", "rejected", "lost":
+		return outcomeOfRecord(r.Fields), true, nil
 	}
 	return Taken{}, false, nil
+}
+
+// outcomeOfRecord: a settled status record's outcome: mined → taken; rejected or lost → refused, its
+// reason (lost with none: "lost").
+func outcomeOfRecord(rec map[string]any) Taken {
+	st, _ := rec["status"].(string)
+	if st == "mined" {
+		return Taken{Taken: true}
+	}
+	why, _ := rec["reason"].(string)
+	if why == "" && st == "lost" {
+		why = "lost"
+	}
+	return Taken{Reason: why}
 }

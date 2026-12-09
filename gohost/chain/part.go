@@ -18,10 +18,9 @@ type Module func(ctx context.Context, frame []byte) ([]byte, error)
 
 // What the module decided (module.Part), as it comes over the wire.
 type part struct {
-	writes    []write
-	relied    []reliance
-	blocks    []store.KV
-	broadcast []Handoff
+	writes []write
+	relied []reliance
+	blocks []store.KV
 }
 
 // write: a new version of name over base (the latest version the module read: 0 none; was its
@@ -38,13 +37,6 @@ type reliance struct {
 	name    string
 	version uint64
 	cid     *cid.Cid
-}
-
-// Handoff: a transaction to hand to the broadcaster once the write that made its status is saved,
-// and that status fact's version (a hand-off is made once per (txid, version)).
-type Handoff struct {
-	Txid    chainhash.Hash
-	Version uint64
 }
 
 // ErrAnswer: the module answered what it never answers (the host's or the kernel's defect).
@@ -127,15 +119,6 @@ func partOf(x any) (*part, error) {
 		}
 		p.blocks = append(p.blocks, store.KV{Key: c.Bytes(), Value: bs})
 	}
-	for _, h := range asList(m["broadcast"]) {
-		f, _ := h.(map[string]any)
-		t, ok1 := asHash(f["txid"])
-		v, ok2 := asUint(f["version"])
-		if !ok1 || !ok2 {
-			return nil, bad("a hand-off", h)
-		}
-		p.broadcast = append(p.broadcast, Handoff{t, v})
-	}
 	return p, nil
 }
 
@@ -147,11 +130,9 @@ func link(c cid.Cid) []byte { return dagcbor.MustEncode(c) }
 // still the latest (store.FactKey(name, b) holds the record read, when b > 0; store.FactKey(name, b+1) absent or
 // already this very record: the same write made twice, an idempotent restatement); a further write of
 // the same name — its key absent; a reliance (name, v, c) — store.FactKey(name, v) holds c (v > 0) and
-// store.FactKey(name, v+1) is absent. The blocks once each. Nothing else is a condition. The names it
-// writes, for Fired.
-func (p *part) chainPart() (store.ChainPart, []string) {
+// store.FactKey(name, v+1) is absent. The blocks once each. Nothing else is a condition.
+func (p *part) chainPart() store.ChainPart {
 	var out store.ChainPart
-	var names []string
 	seen := map[string]uint64{} // name → the next version a further write of it takes
 	for _, w := range p.writes {
 		if next, ok := seen[w.name]; ok {
@@ -168,7 +149,6 @@ func (p *part) chainPart() (store.ChainPart, []string) {
 		out.Conds = append(out.Conds, store.Cond{Key: k, Absent: true, Want: link(w.cid)})
 		out.Puts = append(out.Puts, store.KV{Key: k, Value: link(w.cid)})
 		seen[w.name] = w.base + 2
-		names = append(names, w.name)
 	}
 	for _, r := range p.relied {
 		if r.version > 0 {
@@ -183,7 +163,7 @@ func (p *part) chainPart() (store.ChainPart, []string) {
 			out.Blocks = append(out.Blocks, b)
 		}
 	}
-	return out, names
+	return out
 }
 
 // The module's public methods' answers.

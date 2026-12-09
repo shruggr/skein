@@ -1,12 +1,15 @@
 // Package host is the whole server program as one Go value: it opens the store, the keys and the
 // kernel pool, wires the chain service (gohost/chain: the chain is a host service, every host has
-// it), the one follower (gohost/follow) and the HTTP front through ONE sink, boots or recovers the
-// host instance and makes the hosting match its facts (hosting.go), finishes what a stop left
-// half-done (Recover of every other instance), then serves HTTP. Stop undoes it in order. The binary (cmd/skein) and the end-to-end tests drive this same code; nothing in it is a test
-// operation.
+// it), takes the store's report of every save with the host's tool (gohost/tell) and its services —
+// the delivery service (gohost/follow), the front's waiting requests, the signing answerer
+// (sign.go), the hosting (hosting.go) and a product's own (Config.Services) — boots or recovers the
+// host instance and makes the hosting match its facts, finishes what a stop left half-done (Recover
+// of every other instance), starts the tool (each durable service resumes from its progress), then
+// serves HTTP. Stop undoes it in order. The binary (cmd/skein) and the end-to-end tests drive this
+// same code; nothing in it is a test operation.
 //
-// A product built on this host (H1) takes every notice through Config.Notices, after the stock
-// consumers, and uses the host's own keys (Keys).
+// A product built on this host (H1) registers its services with the tool (Config.Services) and uses
+// the host's own keys (Keys).
 package host
 
 import (
@@ -25,8 +28,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bsv-blockchain/go-sdk/chainhash"
-
 	"github.com/shruggr/skein/gohost/auth"
 	"github.com/shruggr/skein/gohost/authwasm"
 	"github.com/shruggr/skein/gohost/boot"
@@ -41,6 +42,7 @@ import (
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/pebble"
+	"github.com/shruggr/skein/gohost/tell"
 )
 
 // The networks a new home can be made for (Config.Network): the chain service writes that network's
@@ -99,23 +101,16 @@ type Config struct {
 	MaxSessionsPerInstance int
 	SessionIdle            time.Duration
 
-	Runtime     func() engine.Runtime // nil → wazero (mmap memory on linux)
-	Broadcaster Broadcaster           // nil → each broadcast logged, sent nowhere (WP-H6)
-	Log         *slog.Logger          // nil → slog.Default()
+	Runtime func() engine.Runtime // nil → wazero (mmap memory on linux)
+	Log     *slog.Logger          // nil → slog.Default()
 
-	// Notices: a product's part of the pool's one sink (H1). Called with every notice of every
-	// handle AFTER the stock consumers, on
-	// the frame's goroutine, inside the instance's turn for a writer: one instance's notices arrive
-	// in the kernel's order. Same contract as the stock consumers: it must not block, must not call
-	// the pool (nor the Front, nor anything that does), must not panic, and must not keep ns past the
-	// call (each Notice's V is its own copy and may be kept). Use it as a wake-up only and read the
-	// instance's event index (`events`) from your own marker; on a `failed` notice for a handle, read
-	// again every name you follow on that handle (the kernel may have dropped emits of saves that did
-	// commit, pool.Notice). Notices raised by the start's Recover reach it before Start returns. The
-	// host raises two of its own on the same sink, V nil, on the caller's goroutine of StopInstance and
-	// StartInstance (BUILD-host H5): NoticeStopped after an instance is stopped, NoticeStarted after
-	// it is started again. Nil: none.
-	Notices func(handle string, ns []pool.Notice)
+	// Services: a product's services (H1; plan-host-events.md 6h-4), taken by the host's tool beside the
+	// host's own (gohost/tell: each names its patterns, is durable or live, and has a handler run on its
+	// own goroutine; a durable one resumes from its progress at the next start). Their Instance is
+	// called after StopInstance stopped an instance and after StartInstance started one (BUILD-host
+	// H5), on the caller's goroutine. The broadcaster is one (gohost/broadcast; none: no transaction is
+	// sent anywhere). Names must differ from the host's own: follow, front, sign, hosting.
+	Services []tell.Service
 
 	// HostInstance (design section 8): the host instance's handle; "" → DefaultHostInstance. A start
 	// boots it when it is not made, else recovers it; it always runs (hosting.go).
@@ -163,7 +158,8 @@ type Host struct {
 	ses  *auth.Sessions
 	p    *pool.Pool
 	svc  *chain.Service
-	fl   *follow.Follower // the one follower: subscriptions pinged (gohost/follow)
+	tool *tell.Tool        // the store's report of every save, and the services it tells (gohost/tell)
+	fl   *follow.Follower // the delivery service (gohost/follow)
 	m    *boot.Maker
 	fr   *front.Front
 	web  *http.Server
@@ -179,12 +175,14 @@ type Host struct {
 	running map[string][]string
 	started map[string]bool
 	stateOp sync.Mutex
-	sink    func(handle string, ns []pool.Notice) // the pool's one sink (stopped.go raises host notices on it)
-	sg      *signer                               // the signing answerer (sign.go)
+	sg      *signer // the signing answerer (sign.go)
 
-	// The host instance (hosting.go): its handle; the loop that follows its facts after the start.
+	// The host instance (hosting.go): its handle; the loop that applies its facts told after the
+	// start, by handle.
 	hostHandle    string
 	hostingWake   chan struct{}
+	hostingMu     sync.Mutex
+	hostingTold   map[string]bool // the handles whose latest fact is to be applied
 	hostingCancel context.CancelFunc
 	hostingDone   sync.WaitGroup
 }
@@ -213,7 +211,7 @@ func Start(ctx context.Context, c Config) (*Host, error) {
 	if c.HostInstance == "" {
 		c.HostInstance = DefaultHostInstance
 	}
-	h := &Host{c: c, log: c.Log, hostHandle: c.HostInstance, hostingWake: make(chan struct{}, 1),
+	h := &Host{c: c, log: c.Log, hostHandle: c.HostInstance, hostingWake: make(chan struct{}, 1), hostingTold: map[string]bool{},
 		running: map[string][]string{}, started: map[string]bool{}, sg: newSigner()}
 	if h.log == nil {
 		h.log = slog.Default()
@@ -239,20 +237,8 @@ func (h *Host) start(ctx context.Context) error {
 	h.st = st
 	// 2a. The chain service (every host has it): its memory loaded from the store's chain; its
 	// stored block 0 is read (or a new chain's written, of Config.Network) once the pool reaches the
-	// module (5a). The chain's saves: their fact names to the follower (and the broadcaster, which
-	// drops what is settled), their transactions to the broadcaster.
-	bc := c.Broadcaster
-	if bc == nil {
-		bc = logBroadcaster{h.log}
-	}
-	if h.svc, err = chain.New(chain.Config{Store: st, Network: chain.Network(c.Network), Log: h.log,
-		Broadcast: bc.Broadcast,
-		Fired: func(names []string) {
-			if h.fl != nil {
-				h.fl.Changed(store.ChainSource, names)
-			}
-			bc.Changed(names)
-		}}); err != nil {
+	// module (5b).
+	if h.svc, err = chain.New(chain.Config{Store: st, Network: chain.Network(c.Network), Log: h.log}); err != nil {
 		return err
 	}
 	// 3. The keys: the home's master key (made when absent), each instance's derived by the key name.
@@ -272,45 +258,35 @@ func (h *Host) start(ctx context.Context) error {
 	if h.au, err = auth.New(h.rt, authwasm.Bytes(), h.ks.Answer); err != nil {
 		return err
 	}
-	// 5. The pool, the maker, the follower, the front, through one sink.
-	hook := c.Notices // H1: a product's, after the stock consumers
+	// 5. The pool, the front, the delivery service.
 	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.PublicKey, Log: h.log, Stopped: h.Stopped,
-		Chain: h.svc,
-		Notices: func(handle string, ns []pool.Notice) {
-			if h.fl != nil {
-				h.fl.Notices(handle, ns) // a subscription stated; a fact a subscription follows changed
-			}
-			h.fr.Notices(handle, ns)     // a thread finished (`kernel/thread/…`) → the waiting request
-			h.signNotices(handle, ns)    // a signing thread launched (`kernel/sign/…`) → its answer, off this path
-			h.hostingNotices(handle, ns) // the host instance's facts → the hosting loop
-			if hook != nil {
-				hook(handle, ns)
-			}
-		}}
-	h.sink = pc.Notices
+		Chain: h.svc}
 	if h.p, err = pool.New(pc); err != nil {
 		return err
 	}
-	// 5a. The chain module reached (a pooled kernel's skein_chain): a new chain's block 0 written, a
+	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
+	h.fr = front.New(front.Options{Pool: h.p, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
+		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped, Default: c.DefaultInstance,
+		Card: h.Card}) // BUILD-host-3 (card.go)
+	if h.fl, err = follow.New(follow.Config{Pool: h.p, Store: st, Log: h.log}); err != nil {
+		return err
+	}
+	// 5a. The tool (gohost/tell) takes the store's report before the process's first save (the chain's
+	// block 0, a boot, a Recover), with every service: the host's own, then the product's.
+	services := append([]tell.Service{h.fl.Service(), h.fr.Service(), h.signService(), h.hostingService()}, c.Services...)
+	if h.tool, err = tell.New(tell.Config{Store: st, Stopped: h.Stopped, Log: h.log}, services...); err != nil {
+		return err
+	}
+	// 5b. The chain module reached (a pooled kernel's skein_chain): a new chain's block 0 written, a
 	// stored chain's network compared with Config.Network (refused: nothing else is written), and the
 	// follow-on of every owed note a stop left written (plan-chain-module.md 5.2.8).
 	if err := h.svc.Start(ctx, h.p.Chain); err != nil {
 		return err
 	}
-	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
 	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Log: h.log, Booted: h.booted})
-	h.fr = front.New(front.Options{Pool: h.p, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
-		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped, Default: c.DefaultInstance,
-		Card: h.Card}) // BUILD-host-3 (card.go)
-	fl, err := follow.New(follow.Config{Pool: h.p, Instances: func() ([]follow.Instance, error) { return h.Instances(), nil },
-		Stopped: h.Stopped, Log: h.log})
-	if err != nil {
-		return err
-	}
 	// 7. The host instance (hosting.go): booted on a fresh home, else recovered; its facts read whole and
 	// applied, before any other instance runs; 8. the instances they say run recovered through Kernels
-	// workers. Nothing else runs until the host program starts it (stopped.go). Then the follower reads
-	// every subscription (each whose fact exists is pinged once: what a stop left is caught up).
+	// workers. Nothing else runs until the host program starts it (stopped.go).
 	if err := h.startHosting(ctx); err != nil {
 		return err
 	}
@@ -318,16 +294,16 @@ func (h *Host) start(ctx context.Context) error {
 	if err := h.startChainInstance(ctx); err != nil {
 		return err
 	}
-	h.fl = fl
-	if err := h.fl.Start(); err != nil {
-		return fmt.Errorf("host: starting the follower: %w", err)
-	}
-	// 9. The host instance's facts followed from now on (its notices wake the loop).
+	// 9. The host instance's facts told from now on (each handle's latest applied), and the tool
+	// started: each durable service told the saves since its progress (what a stop or a crash left is
+	// caught up), then what was saved during this start, then each save as it is reported.
 	hctx, cancel := context.WithCancel(context.Background())
 	h.hostingCancel = cancel
 	h.hostingDone.Add(1)
 	go h.hostingLoop(hctx)
-	wake(h.hostingWake) // what its notices said during the start
+	if err := h.tool.Start(); err != nil {
+		return fmt.Errorf("host: starting the services: %w", err)
+	}
 	// 12. HTTP.
 	if c.Listen != "" {
 		l, err := net.Listen("tcp", c.Listen)
@@ -452,8 +428,8 @@ func (h *Host) Stop(ctx context.Context) error {
 	return h.stopErr
 }
 
-// close: the signing answers, the hosting loop, the follower, the pool, the kernel, the store, as far as
-// they were opened.
+// close: the signing answers, the hosting loop, the delivery service, the tool (each durable
+// service's progress stored), the pool, the kernel, the store, as far as they were opened.
 func (h *Host) close() error {
 	var errs []error
 	h.stopSigning() // after the HTTP grace (a request in it may await a signing thread), before the pool
@@ -466,6 +442,9 @@ func (h *Host) close() error {
 	}
 	if h.fl != nil {
 		h.fl.Close()
+	}
+	if h.tool != nil {
+		errs = append(errs, h.tool.Close())
 	}
 	if h.p != nil {
 		errs = append(errs, h.p.Close())
@@ -516,27 +495,9 @@ func (h *Host) Pool() *pool.Pool { return h.p }
 // Chain: the chain service (TakeHeaders, OfferProof, Reject, Status, Tx).
 func (h *Host) Chain() *chain.Service { return h.svc }
 
-// Follower: the one follower (Following: who follows a fact).
-func (h *Host) Follower() *follow.Follower { return h.fl }
-
-// Broadcaster: what the host hands the chain's broadcasts to (Config.Broadcaster): Broadcast after
-// the save that made a transaction pending (or seen, or pending again), in order; Changed with the
-// names of the chain facts every save wrote (a transaction settled: mined or rejected). Both are
-// called after the save, on its goroutine (inside an instance's turn for an instance's commit): they
-// must not block, must not call the pool, must not panic.
-type Broadcaster interface {
-	Broadcast(txid chainhash.Hash)
-	Changed(names []string)
-}
-
-// logBroadcaster: no broadcaster: each broadcast logged, sent nowhere.
-type logBroadcaster struct{ log *slog.Logger }
-
-func (l logBroadcaster) Broadcast(txid chainhash.Hash) {
-	l.log.Info("host: a broadcast (no broadcaster: sent nowhere)", "txid", txid.String())
-}
-
-func (logBroadcaster) Changed([]string) {}
+// Tool: the host's tool (gohost/tell): a service's own list (Tool.List), a fact's record, a durable
+// service's progress.
+func (h *Host) Tool() *tell.Tool { return h.tool }
 
 // Maker: making instances in-process (the host's plumbing: the host instance's facts drive it in the
 // stock host; a product's own code drives it from its own host instance's facts).

@@ -108,7 +108,7 @@ func run(args []string, stderr io.Writer) int {
 	}
 	cfg := r.Config(log)
 	if bc != nil {
-		cfg.Broadcaster = bc
+		cfg.Services = append(cfg.Services, bc.Service())
 	}
 	h, err := host.Start(ctx, cfg)
 	close(starting)

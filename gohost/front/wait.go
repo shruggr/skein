@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -12,11 +11,12 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/tell"
 )
 
 // A paused request waits for its thread's fact (design 2d: a thread finishing is a fact). The
 // kernel states `kernel/thread/<thread>` {state, update} under its own name in the write that holds
-// the thread's last update, and hands it over as every fact is, only after that write is saved
+// the thread's last update; the store tells it (Service) only after that write is saved
 // (kernel-zig/src/log.zig threadFact, scheduler.zig launchFor), so a waiter is never woken
 // by a write rolled back. The waiter is registered, then the fact is read (latest by name): a fact
 // saved before the waiter was registered is found by the read, one saved after wakes the waiter.
@@ -47,7 +47,7 @@ func newWaiters() *waiters {
 }
 
 // add: a waiter for the fact of (handle, thread); its channel is closed once when the fact is
-// handed over.
+// told.
 func (ws *waiters) add(handle string, thread cid.Cid) (waitKey, chan struct{}) {
 	k := waitKey{handle, threadFact(thread)}
 	ch := make(chan struct{})
@@ -72,28 +72,25 @@ func (ws *waiters) len() int {
 	return len(ws.m)
 }
 
-// Notices: the front's part of the one sink. An `emit` of a thread's fact (`kernel/thread/…`) →
-// the waiter of (handle, that name), if any, woken (its channel closed, removed from the map first);
-// no waiter (a restart, a timed-out request, a thread nobody waits on): nothing. Every other notice
-// is not the front's. Never blocks; never calls the pool.
-func (f *Front) Notices(handle string, ns []pool.Notice) {
-	for _, n := range ns {
-		if n.Op != "emit" {
-			continue
+// Service: the front's waiting requests as a live service of the host's tool (plan-host-events.md
+// 5.2): told a thread's fact (`kernel/thread/…` of any instance) after its save, the waiter of
+// (handle, that name), if any, woken (its channel closed, removed from the map first); no waiter (a
+// restart, a timed-out request, a thread nobody waits on): nothing. No progress: no waiter outlives
+// the process.
+func (f *Front) Service() tell.Service {
+	return tell.Service{Name: "front", Patterns: []tell.Pattern{{Prefix: ThreadFacts}}, Handle: func(w *tell.Work) {
+		for _, fa := range w.Facts {
+			k := waitKey{fa.Source, fa.Name}
+			f.ws.mu.Lock()
+			ch := f.ws.m[k]
+			delete(f.ws.m, k)
+			f.ws.mu.Unlock()
+			if ch != nil {
+				close(ch)
+			}
 		}
-		e, err := pool.DecodeEmit(n.V)
-		if err != nil || !strings.HasPrefix(e.Address, ThreadFacts) {
-			continue
-		}
-		k := waitKey{handle, e.Address}
-		f.ws.mu.Lock()
-		ch := f.ws.m[k]
-		delete(f.ws.m, k)
-		f.ws.mu.Unlock()
-		if ch != nil {
-			close(ch)
-		}
-	}
+		w.Done()
+	}}
 }
 
 // Waiting: how many requests wait for their thread's fact now.
@@ -117,7 +114,7 @@ func (f *Front) await(ctx, client context.Context, w http.ResponseWriter, h stri
 	select {
 	case <-ch:
 		if !f.answered(ctx, client, w, h, entry, thread) {
-			f.defect(w, h, "the thread's fact", errors.New("handed over, not read"))
+			f.defect(w, h, "the thread's fact", errors.New("told, not read"))
 		}
 	case <-timer.C:
 		writeAccepted(w, "committed; its answer is not known yet", entry, thread)

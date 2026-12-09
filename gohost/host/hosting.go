@@ -17,9 +17,9 @@ package host
 // stopped.go). Every action is a function of the latest fact and whether the handle is made (its
 // set's `log` pointer: the boot's one write), so it is done at most once and again only when undone:
 // the start reads the facts WHOLE (after the host instance runs, before any other instance does) and
-// applies them; after the start, the host instance's emit and `failed` notices on the pool's one sink
-// wake a loop that reads them whole again and applies them. A fact whose action a crash cut off is
-// finished by the next start. The host instance itself always runs: a home without it has it booted
+// applies them; after the start, the hosting is a live service of the host's tool (gohost/tell, plan
+// 5.4): told a save of the host instance's `host/instance/<handle>` fact, a loop applies that handle's
+// latest fact. A fact whose action a crash cut off is finished by the next start. The host instance itself always runs: a home without it has it booted
 // (from its image), one with it has it recovered; it is never stopped or removed (its app refuses the
 // requests; the in-process calls refuse it too).
 
@@ -31,10 +31,10 @@ import (
 	"strings"
 
 	"github.com/shruggr/skein/gohost/boot"
-	"github.com/shruggr/skein/gohost/follow"
 	"github.com/shruggr/skein/gohost/hostimage"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/tell"
 )
 
 // DefaultHostInstance: the host instance's handle when Config.HostInstance names none.
@@ -108,11 +108,27 @@ func (h *Host) startHosting(ctx context.Context) error {
 	return h.recoverAll(ctx, recover)
 }
 
-// readFacts: the host instance's latest fact of every handle, in handle order.
+// readFacts: the host instance's latest fact of every handle, in handle order (the start's whole
+// read).
 func (h *Host) readFacts(ctx context.Context) ([]hostFact, error) {
+	return h.hostFacts(ctx, map[string]any{"prefix": InstanceFacts, "latest": true})
+}
+
+// readFact: the host instance's latest fact of handle; false: none.
+func (h *Host) readFact(ctx context.Context, handle string) (hostFact, bool, error) {
+	fs, err := h.hostFacts(ctx, map[string]any{"name": InstanceFacts + handle, "latest": true})
+	if err != nil || len(fs) == 0 {
+		return hostFact{}, false, err
+	}
+	return fs[0], true, nil
+}
+
+// hostFacts: the host instance's `events` answer for q, as facts (the host instance's own handle and
+// an empty one left out), in handle order.
+func (h *Host) hostFacts(ctx context.Context, q map[string]any) ([]hostFact, error) {
 	var out []hostFact
 	err := h.p.View(ctx, h.hostHandle, func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"prefix": InstanceFacts, "latest": true})
+		r, err := c.Op("events", q)
 		if err != nil {
 			return err
 		}
@@ -215,25 +231,21 @@ func (h *Host) apply(ctx context.Context, f hostFact) error {
 	return fmt.Errorf("host: the fact of %q gives the state %q", f.handle, f.state)
 }
 
-// hostingNotices: the host's part of the pool's one sink: an emit of the host instance's fact, or its
-// `failed`, wakes the loop. Never blocks, never calls the pool.
-func (h *Host) hostingNotices(handle string, ns []pool.Notice) {
-	if handle != h.hostHandle {
-		return
-	}
-	for _, n := range ns {
-		if n.Op == "failed" {
+// hostingService: the hosting as a live service of the tool: the host instance's `host/instance/`
+// facts; each told handle queued for the loop (hostingLoop), which applies its latest fact.
+func (h *Host) hostingService() tell.Service {
+	return tell.Service{Name: "hosting", Patterns: []tell.Pattern{{Source: h.hostHandle, Prefix: InstanceFacts}},
+		Handle: func(w *tell.Work) {
+			h.hostingMu.Lock()
+			for _, f := range w.Facts {
+				if hd := strings.TrimPrefix(f.Name, InstanceFacts); hd != "" && hd != h.hostHandle {
+					h.hostingTold[hd] = true
+				}
+			}
+			h.hostingMu.Unlock()
 			wake(h.hostingWake)
-			return
-		}
-		if n.Op != "emit" {
-			continue
-		}
-		if e, err := pool.DecodeEmit(n.V); err == nil && strings.HasPrefix(e.Address, InstanceFacts) {
-			wake(h.hostingWake)
-			return
-		}
-	}
+			w.Done()
+		}}
 }
 
 func wake(ch chan struct{}) {
@@ -243,8 +255,8 @@ func wake(ch chan struct{}) {
 	}
 }
 
-// hostingLoop: on each wake, the facts read whole and applied; a pass that failed is tried again after
-// the follower's back-off.
+// hostingLoop: on each wake, every handle told applied (its latest fact); a pass that failed is tried
+// again after a back-off (tell.Pause).
 func (h *Host) hostingLoop(ctx context.Context) {
 	defer h.hostingDone.Done()
 	failures := 0
@@ -258,7 +270,7 @@ func (h *Host) hostingLoop(ctx context.Context) {
 			failures = 0
 			continue
 		}
-		if follow.Pause(ctx, failures) != nil {
+		if tell.Pause(ctx, failures) != nil {
 			return
 		}
 		failures++
@@ -266,28 +278,51 @@ func (h *Host) hostingLoop(ctx context.Context) {
 	}
 }
 
-// hostingPass: one whole read, every fact applied; false when the read failed or an action failed for
-// a reason that may pass (an image this host is not configured with, or the kernel's refusal of the
-// boot, is logged and not tried again until a later fact or the next start).
+// hostingPass: every handle told, its latest fact read and applied; false when a read failed or an
+// action failed for a reason that may pass (the handle is kept for the next pass; an image this host
+// is not configured with, or the kernel's refusal of the boot, is logged and not tried again until a
+// later fact or the next start).
 func (h *Host) hostingPass(ctx context.Context) bool {
-	facts, err := h.readFacts(ctx)
-	if err != nil {
-		if ctx.Err() == nil {
-			h.log.Warn("host: reading the host instance's facts; again later", "error", err)
-		}
-		return false
+	h.hostingMu.Lock()
+	told := h.hostingTold
+	h.hostingTold = map[string]bool{}
+	h.hostingMu.Unlock()
+	handles := make([]string, 0, len(told))
+	for hd := range told {
+		handles = append(handles, hd)
 	}
+	sort.Strings(handles)
 	ok := true
-	for _, f := range facts {
+	again := func(hd string) {
+		h.hostingMu.Lock()
+		h.hostingTold[hd] = true
+		h.hostingMu.Unlock()
+		ok = false
+	}
+	for i, hd := range handles {
 		if ctx.Err() != nil {
+			for _, rest := range handles[i:] {
+				again(rest)
+			}
 			return true
+		}
+		f, found, err := h.readFact(ctx, hd)
+		if err != nil {
+			if ctx.Err() == nil {
+				h.log.Warn("host: reading a host instance fact; again later", "handle", hd, "error", err)
+			}
+			again(hd)
+			continue
+		}
+		if !found {
+			continue
 		}
 		if err := h.apply(ctx, f); err != nil {
 			h.log.Warn("host: a host instance fact not applied", "handle", f.handle, "state", f.state, "error", err)
 			var fe *boot.FolderError
 			var kr *kernel.Refusal
 			if !errors.As(err, &fe) && !errors.As(err, &kr) && !errors.Is(err, ErrImage) {
-				ok = false
+				again(hd)
 			}
 		}
 	}
@@ -295,8 +330,9 @@ func (h *Host) hostingPass(ctx context.Context) bool {
 }
 
 // removeInstance: handle not run, its set deleted (its memberships, pointers and keys) on its queue,
-// after every job queued before it; its handle free. Block bytes stay. NoticeStopped raised when it was
-// running. A handle that is no instance here: nothing.
+// after every job queued before it; its handle free. Block bytes stay. The services told it stopped
+// when it was running, and what they kept for it dropped (tell.Tool.Removed). A handle that is no
+// instance here: nothing.
 func (h *Host) removeInstance(ctx context.Context, handle string) error {
 	if handle == h.hostHandle {
 		return fmt.Errorf("%w: %q", ErrHostInstance, handle)
@@ -321,7 +357,10 @@ func (h *Host) removeInstance(ctx context.Context, handle string) error {
 		return fmt.Errorf("host: removing %s: %w", handle, err)
 	}
 	if running {
-		h.sink(handle, []pool.Notice{{Op: NoticeStopped}})
+		h.tool.Stopped(handle)
+	}
+	if err := h.tool.Removed(handle); err != nil {
+		h.log.Warn("host: what the services kept for a removed instance not dropped (dropped when next skipped or at the next start)", "handle", handle, "error", err)
 	}
 	if have {
 		h.log.Info("host: an instance removed", "handle", handle)

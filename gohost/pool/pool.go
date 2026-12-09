@@ -64,16 +64,6 @@ func (e *NotProcessed) Error() string {
 
 func (e *NotProcessed) Is(target error) bool { return target == ErrNotProcessed }
 
-// Notice: what a kernel raised during a frame for the host to carry out: "emit", the dag-cbor value
-// as the kernel sent it (wasm.zig pEmit; a thread's fact `kernel/thread/<thread>` among them, design
-// 2d). And one the pool adds itself: "failed" (V nil), after the notices of a WRITER frame that
-// answered K2's `failed` or whose kernel died — emits of saves that did commit may have been
-// discarded by the kernel, never handed over.
-type Notice struct {
-	Op string
-	V  []byte
-}
-
 // Config of a Pool. Engine and Store are required.
 type Config struct {
 	Engine *kernel.Engine
@@ -90,14 +80,7 @@ type Config struct {
 	// request), and the conversion of a COMMIT's chain part (skein_store.chain_part). Nil: "this host
 	// answers no chain", and a batch carrying a chain part is not written.
 	Chain Chain
-	// Notices: THE ONE PATH of every notice. Called after every frame that raised any, on the
-	// frame's goroutine, in the order the kernel raised them, whatever the frame answered (the
-	// kernel raises an emit, a thread's fact among them, only after the save that made it, from its
-	// outbox: a COMMIT that answered `again` or `failed` raised none of its own). For a writer it is
-	// called INSIDE the instance's turn, so one instance's notices reach it in the kernel's order; a writer frame that failed a save or whose kernel died ends its notices
-	// with a "failed" one. It must not block and must not call the pool. Nil: dropped.
-	Notices func(handle string, ns []Notice)
-	// Log: `say` lines (Debug), a view's notice and discards (Warn). Nil: slog.Default().
+	// Log: `say` lines (Debug), discards (Warn). Nil: slog.Default().
 	Log *slog.Logger
 	// Stopped: whether the host does not run the instance handle (BUILD-host H5: the host's own
 	// knowledge, not the instance's). A top-level call for such a handle — View, Job, Recover,
@@ -112,9 +95,8 @@ type Chain interface {
 	// Read: one of the chain module's reads (kernel.Peers.Chain), on the requesting kernel's
 	// goroutine while it waits, over the export's one chain view (view). It must not call the pool.
 	Read(view func() (store.View, error), v []byte) ([]byte, error)
-	// Part: a COMMIT's chain part (the module's recording, dag-cbor) as the store's conditions, and
-	// what to call once the write carrying it is synced (saved).
-	Part(b []byte) (part store.ChainPart, saved func(), err error)
+	// Part: a COMMIT's chain part (the module's recording, dag-cbor) as the store's conditions.
+	Part(b []byte) (store.ChainPart, error)
 }
 
 // Stats: the pool's counters now.
@@ -303,8 +285,6 @@ func (p *Pool) Boot(ctx context.Context, handle string, src store.Store, args []
 			return err
 		}
 		b, err := c.k.Boot(src, dst, args, c.peers())
-		c.failed(false, err)
-		c.flush()
 		out = b
 		return err
 	})
@@ -353,7 +333,8 @@ func (p *Pool) Exclusive(ctx context.Context, handle string, fn func() error) er
 
 // Rebuild: the instance's index rebuilt from its log on its queue (plan-facts-index R-c4: the kernel's
 // `rebuild` op — the keys cleared in one write, then every entry indexed and processed again, one
-// write each, with the signer's recorded answers and nothing emitted). Never run at open. A rebuild
+// write each, with the signer's recorded answers; its saves are reported again as any save,
+// plan-host-events.md 6h-1). Never run at open. A rebuild
 // cut off is finished by the next writer's first kick.
 func (p *Pool) Rebuild(ctx context.Context, handle string) error {
 	return p.job(ctx, handle, true, p.openWriter(handle), func(c *call) error {
@@ -370,7 +351,7 @@ func (p *Pool) Rebuild(ctx context.Context, handle string) error {
 
 // Recover: skein_start for handle on its queue — once per instance per process, before anything
 // else is served (the host's start calls it for every instance). Resting threads whose
-// first step never ended are resumed and leftover entries processed; their notices go to the sink.
+// first step never ended are resumed and leftover entries processed.
 func (p *Pool) Recover(ctx context.Context, handle string) error {
 	return p.job(ctx, handle, true, p.openWriter(handle), func(c *call) error {
 		r, err := c.frame(false, c.k.Start)
