@@ -2,7 +2,10 @@
 // conformance suite in store/storetest runs on both). Blocks once, each set's members,
 // pointers and index keys, the chain area's members and keys, host records; one lock. Nothing is
 // lost, so every committed pointer is durable. A chain part's conditions are checked under the one
-// lock, with the set's pointers.
+// lock, with the set's pointers. The save index (store.go's THE SAVE INDEX) is kept under the same
+// lock: a save takes its number, and its entries and name keys are added, in the critical section
+// that applies it; it is reported after the lock is let go, then its number leaves flight. Nothing
+// here fails after the checks, so every number taken is reported.
 package mem
 
 import (
@@ -13,6 +16,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ipfs/go-cid"
+
+	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/store"
 )
 
@@ -27,6 +33,12 @@ type Engine struct {
 
 	chainMembers map[string]struct{}
 	chainKeys    map[string][]byte
+
+	next    uint64                         // the number the next save takes
+	flight  map[uint64]struct{}            // numbers taken and not yet decided
+	report  func(store.Save)               // OnSave's
+	saves   []store.Save                   // the entries, in number order (Record cid.Undef)
+	holders map[string]map[string]struct{} // the name keys: name → sets
 }
 
 // New: an empty engine.
@@ -40,6 +52,10 @@ func New() *Engine {
 
 		chainMembers: map[string]struct{}{},
 		chainKeys:    map[string][]byte{},
+
+		next:    1,
+		flight:  map[uint64]struct{}{},
+		holders: map[string]map[string]struct{}{},
 	}
 }
 
@@ -509,11 +525,14 @@ func (e *Engine) applyChainLocked(p store.ChainPart) {
 func (e *Engine) ChainCommit(p store.ChainPart) error {
 	p = cloneChain(p)
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if err := e.checkChainLocked(p); err != nil {
+		e.mu.Unlock()
 		return err
 	}
+	s := e.saveLocked(factsOf("", nil, p.Puts))
 	e.applyChainLocked(p)
+	e.mu.Unlock()
+	e.told(s)
 	return nil
 }
 
@@ -636,23 +655,34 @@ func (w *writer) Commit() error {
 		return nil
 	}
 	w.e.mu.Lock()
-	defer w.e.mu.Unlock()
+	s, err := w.commitLocked(t)
+	w.e.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	w.e.told(s)
+	return nil
+}
+
+// commitLocked: with e.mu held, t checked and applied; its save (nil: it put no fact).
+func (w *writer) commitLocked(t *batch) (*saved, error) {
 	if t.bad {
-		return store.ErrPointerMoved
+		return nil, store.ErrPointerMoved
 	}
 	for _, n := range t.order {
 		cur, ok := w.e.pointers[w.set][n]
 		exp := t.expected[n]
 		if (exp == nil) == ok || (ok && !bytes.Equal(cur, exp)) {
-			return store.ErrPointerMoved
+			return nil, store.ErrPointerMoved
 		}
 	}
 	if err := w.e.checkReadsLocked(w.set, t.reads); err != nil {
-		return err
+		return nil, err
 	}
 	if err := w.e.checkChainLocked(t.chain); err != nil {
-		return err
+		return nil, err
 	}
+	s := w.e.saveLocked(factsOf(w.set, t.keyOps, t.chain.Puts))
 	w.e.applyChainLocked(t.chain)
 	w.applyBlocksLocked(t.blocks)
 	if len(t.keyOps) > 0 {
@@ -683,7 +713,171 @@ func (w *writer) Commit() error {
 			p[n] = clone(t.pointers[n])
 		}
 	}
+	return s, nil
+}
+
+// saved: a save taken under e.mu, to report once the lock is let go.
+type saved struct {
+	save   store.Save // Record set
+	report func(store.Save)
+}
+
+// fact: a save's fact and its key's value (the record's link, for the report).
+type fact struct {
+	store.Fact
+	value []byte
+}
+
+// factsOf: a save's facts in put order: the set's fact keys its key operations leave put (a put
+// keeps the place of its first put, the last value wins; a delete or a clear drops what was put
+// before it), then the chain part's puts that are fact keys (an owed note is none).
+func factsOf(set string, ops []keyOp, chain []store.KV) []fact {
+	var puts []store.KV
+	at := map[string]int{}
+	for _, op := range ops {
+		switch {
+		case op.clear:
+			puts, at = nil, map[string]int{}
+		case op.del:
+			if i, ok := at[string(op.k)]; ok {
+				puts[i].Key = nil
+				delete(at, string(op.k))
+			}
+		default:
+			if _, ok := store.FactName(op.k); !ok {
+				continue
+			}
+			if i, ok := at[string(op.k)]; ok {
+				puts[i].Value = op.v
+				continue
+			}
+			at[string(op.k)] = len(puts)
+			puts = append(puts, store.KV{Key: op.k, Value: op.v})
+		}
+	}
+	var out []fact
+	add := func(isChain bool, source string, kv store.KV) {
+		name, ok := store.FactName(kv.Key)
+		if !ok {
+			return
+		}
+		out = append(out, fact{store.Fact{Chain: isChain, Source: source, Name: name, Version: clone(kv.Key[1+len(name)+1:])}, kv.Value})
+	}
+	for _, kv := range puts {
+		if kv.Key != nil {
+			add(false, set, kv)
+		}
+	}
+	for _, kv := range chain {
+		add(true, store.ChainSource, kv)
+	}
+	return out
+}
+
+// saveLocked: with e.mu held and every check passed, a save of facts: its number taken (in flight),
+// its entries and name keys added. nil: no fact, no save.
+func (e *Engine) saveLocked(facts []fact) *saved {
+	if len(facts) == 0 {
+		return nil
+	}
+	n := e.next
+	e.next++
+	e.flight[n] = struct{}{}
+	entry := store.Save{Number: n, Facts: make([]store.Fact, len(facts))}
+	s := &saved{save: store.Save{Number: n, Facts: make([]store.Fact, len(facts))}, report: e.report}
+	for i, f := range facts {
+		entry.Facts[i] = f.Fact
+		s.save.Facts[i] = f.Fact
+		s.save.Facts[i].Version = clone(f.Version)
+		s.save.Facts[i].Record = recordOf(f.value)
+		if !f.Chain && strings.HasPrefix(f.Name, store.SrvPrefix) {
+			m := e.holders[f.Name]
+			if m == nil {
+				m = map[string]struct{}{}
+				e.holders[f.Name] = m
+			}
+			m[f.Source] = struct{}{}
+		}
+	}
+	e.saves = append(e.saves, entry)
+	return s
+}
+
+// recordOf: a fact key's value as the record's CID (a dag-cbor link), or cid.Undef.
+func recordOf(v []byte) cid.Cid {
+	if x, err := dagcbor.Decode(v); err == nil {
+		if c, ok := x.(cid.Cid); ok {
+			return c
+		}
+	}
+	return cid.Undef
+}
+
+// told: s reported (if a report function was set), then its number out of flight.
+func (e *Engine) told(s *saved) {
+	if s == nil {
+		return
+	}
+	if s.report != nil {
+		s.report(s.save)
+	}
+	e.mu.Lock()
+	delete(e.flight, s.save.Number)
+	e.mu.Unlock()
+}
+
+// OnSave: store.Engine.
+func (e *Engine) OnSave(fn func(store.Save)) {
+	e.mu.Lock()
+	e.report = fn
+	e.mu.Unlock()
+}
+
+// Low: store.Engine.
+func (e *Engine) Low() uint64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	low := e.next
+	for n := range e.flight {
+		if n < low {
+			low = n
+		}
+	}
+	return low
+}
+
+// Saves: store.Engine.
+func (e *Engine) Saves(from uint64, fn func(store.Save) error) error {
+	e.mu.RLock()
+	i := sort.Search(len(e.saves), func(i int) bool { return e.saves[i].Number >= from })
+	out := make([]store.Save, 0, len(e.saves)-i)
+	for _, s := range e.saves[i:] {
+		c := store.Save{Number: s.Number, Facts: make([]store.Fact, len(s.Facts))}
+		for j, f := range s.Facts {
+			c.Facts[j] = f
+			c.Facts[j].Version = clone(f.Version)
+		}
+		out = append(out, c)
+	}
+	e.mu.RUnlock()
+	for _, s := range out {
+		if err := fn(s); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// Holders: store.Engine.
+func (e *Engine) Holders(name string) ([]string, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	var out []string
+	for set := range e.holders[name] {
+		out = append(out, set)
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 var (

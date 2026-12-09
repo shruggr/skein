@@ -29,7 +29,7 @@
 // engine's log is one, in order), so nothing is ever written on top of a write that was lost.
 //
 // Host records (the broadcaster's queue, a product's markers and the like) live in the same database
-// under keys whose first byte is none of the block, member, pointer, key and chain tags.
+// under keys whose first byte is none of the block, member, pointer, key, chain and save index tags.
 //
 // THE CHAIN AREA (plan-chain-slice-go.md A2-A7; design-agreed-2026-12-05 sections 2, 3): one more
 // space beside the sets, owned by the host's chain service. It holds blocks (its own membership) and
@@ -52,6 +52,23 @@
 //
 // Source (boundary item 1, plan-chain-slice-answers.md): a read-only view of another instance's
 // committed state (by handle) or of the chain area (the reserved name ChainSource).
+//
+// THE SAVE INDEX (plan-host-events.md sections 2 and 9). A SAVE is a set writer's Commit or a
+// ChainCommit that puts at least one fact version. It takes ONE number from the engine's counter,
+// after its holds are taken and its compares and chain conditions have passed, before its batch is
+// written; a refused save, and a commit that puts no fact, takes none. In the same batch as its facts
+// it writes one ENTRY per fact version it puts — the set's fact keys in put order, then its chain
+// part's fact keys in order; nothing for a delete, a put the same batch deleted or cleared again, or
+// a key that is no fact's (the chain's owed notes) — and, for each set fact whose name starts with
+// SrvPrefix, a NAME KEY naming the set (Holders). Entries and name keys are permanent: nothing
+// deletes them, DeleteSet leaves them. Numbers start at 1; an open continues after the highest
+// stored. Taking a number is a short lock on the counter: no save waits on another save's write.
+//
+// A number is IN FLIGHT from its taking until its save is decided: written and then reported
+// (OnSave), or failed (nothing reported; a failed write fails every later write, so nothing is
+// written after it). Low is the lowest number in flight, or the next number when none is: every
+// number below it is decided. A reader of the index reads the database as it is and may see a save
+// still in flight; what is decided is only what lies below Low.
 package store
 
 import (
@@ -60,6 +77,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+
+	"github.com/ipfs/go-cid"
 )
 
 var (
@@ -72,7 +91,8 @@ var (
 	ErrNoBatch = errors.New("store: no batch is open")
 	// ErrBadName: a set name that is empty or holds a 0x00 byte.
 	ErrBadName = errors.New("store: a set name is not empty and holds no 0x00 byte")
-	// ErrNotRecord: a host record key that is empty or starts with a block, member, pointer or key tag.
+	// ErrNotRecord: a host record key that is empty or starts with a block, member, pointer, key,
+	// chain or save index tag.
 	ErrNotRecord = errors.New("store: not a host record key")
 	// ErrRefused: a condition no longer holds — a chain condition, or a read of another source
 	// (Range); nothing of the batch was written (the kernel's commit import answers -3). The error is
@@ -280,6 +300,47 @@ type Engine interface {
 	// else ErrRefused (a *Refused) and nothing.
 	ChainCommit(p ChainPart) error
 	Close() error
+
+	// The save index (the package comment's THE SAVE INDEX).
+
+	// OnSave sets the report: fn is called once for every save that took a number, on the
+	// committing goroutine, after its batch is written and before its number leaves flight, with
+	// the save's number and its facts in order (Record set). Set it before the first write; nil:
+	// nothing is called. fn must not block (the Pebble engine calls it while the save still holds
+	// its facts). Reports of different saves may come in any order.
+	OnSave(fn func(Save))
+	// Low: the lowest number in flight, or the next number when none is. Every number below it is
+	// decided: saved and reported, or failed.
+	Low() uint64
+	// Saves calls fn for each save in the index whose number is from or more, in number order, its
+	// facts in put order (Record cid.Undef: an entry names the fact key, not its value); an error
+	// from fn ends the scan and is returned. It reads the database as it is: a save at or above Low
+	// may be there and is not decided yet.
+	Saves(from uint64, fn func(Save) error) error
+	// Holders: every set holding a name key for exactly name (a set that put a fact of that name,
+	// SrvPrefix names only), in key order; none: nil.
+	Holders(name string) ([]string, error)
+}
+
+// SrvPrefix: the names of the requests made through the kernel's general service call
+// (plan-host-events.md 9.2, `kernel/srv/<service>/<path>`). A set fact under it gets a name key.
+const SrvPrefix = "kernel/srv/"
+
+// Fact: one entry of the save index, a fact version a save put.
+type Fact struct {
+	Chain   bool   // a chain fact (Source is ChainSource); else a set's fact (Source is the set)
+	Source  string // the set's handle, or ChainSource
+	Name    string
+	Version []byte // the version bytes of its key `v ‖ name ‖ 0x00 ‖ version`
+	// Record: in a report, the record the fact key points at (its value, a dag-cbor link; cid.Undef
+	// when the value is no link). Saves leaves it cid.Undef.
+	Record cid.Cid
+}
+
+// Save: one save's number and its facts, in put order.
+type Save struct {
+	Number uint64
+	Facts  []Fact
 }
 
 // CheckName: a set name is not empty and holds no 0x00.
@@ -295,14 +356,14 @@ func CheckName(set string) error {
 	return nil
 }
 
-// CheckRecordKey: a host record key is not empty and does not start with 'b', 'm', 'p', 'x' or 'c'
-// (the chain area).
+// CheckRecordKey: a host record key is not empty and does not start with 'b', 'm', 'p', 'x', 'c'
+// (the chain area), 'n' or 'w' (the save index's entries and name keys).
 func CheckRecordKey(key []byte) error {
 	if len(key) == 0 {
 		return ErrNotRecord
 	}
 	switch key[0] {
-	case 'b', 'm', 'p', 'x', 'c':
+	case 'b', 'm', 'p', 'x', 'c', 'n', 'w':
 		return ErrNotRecord
 	}
 	return nil

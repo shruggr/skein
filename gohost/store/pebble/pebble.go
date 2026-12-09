@@ -12,6 +12,10 @@
 //	x ‖ set ‖ 0x00 ‖ key     → the set's index key's value (plan-facts-index R-d)
 //	c ‖ m ‖ cid              → empty: the chain area holds the block (plan-chain-slice-go.md A2)
 //	c ‖ x ‖ key              → the chain area's key's value
+//	n ‖ be64(number) ‖ be32(k) → entry k of save number (store.go's THE SAVE INDEX): dag-cbor
+//	                           {a: "x" (a set's fact) | "c" (a chain fact), s: source, f: name, v: version},
+//	                           s, f and v byte strings
+//	w ‖ name ‖ 0x00 ‖ set    → empty: set put a fact named name (a store.SrvPrefix name)
 //	any other first byte     → a host record (store.CheckRecordKey), e.g. i ‖ handle
 //
 // What is synced, and what Pebble guarantees (v2.1.7):
@@ -50,6 +54,13 @@
 // fact it compared lands between its compare and its write. A ChainCommit takes (2) only. A batch
 // carrying a chain part always takes this synced path.
 //
+// THE SAVE INDEX (store.go). The counter, its in-flight numbers and the report function live in the
+// Engine under seq, a lock held only to take a number, to let one leave flight, or to read Low: never
+// across a write. A save takes its number with its holds taken and every compare passed, puts its
+// entries and name keys into its own batch, commits it (synced), then, on success, reports it and
+// only then lets the number leave flight; on a failed commit the number leaves flight unreported.
+// Open continues the counter after the last entry's number (the last `n` key: one seek).
+//
 // Open: Pebble reads the MANIFEST and replays only the WALs not yet flushed (at most
 // MemTableStopWritesThreshold memtables of MemTableSize: about 8 MB here); no compaction is waited
 // for. Open then flushes the memtable (db.Flush: synced sstables, synced MANIFEST), so every value
@@ -58,16 +69,20 @@ package pebble
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/bloom"
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/ipfs/go-cid"
 
+	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/store"
 )
 
@@ -100,6 +115,12 @@ type Engine struct {
 	mu    sync.Mutex
 	sets  map[string]*setState
 	units map[string]*unitLock // per fact held or waited for (under mu), by its key prefix
+
+	// The save index's counter (the package comment's THE SAVE INDEX), under seq.
+	seq    sync.Mutex
+	next   uint64              // the number the next save takes
+	flight map[uint64]struct{} // numbers taken and not yet decided
+	report func(store.Save)    // OnSave's
 }
 
 // unitLock: one fact's hold (exclusive: a write of it; shared: a reliance on it) and how many hold
@@ -140,7 +161,12 @@ func Open(dir string, o Options) (*Engine, error) {
 		db.Close()
 		return nil, fmt.Errorf("pebble %s: flush at open: %w", dir, err)
 	}
-	return &Engine{db: db, sets: map[string]*setState{}, units: map[string]*unitLock{}}, nil
+	next, err := nextSave(db)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("pebble %s: the save index at open: %w", dir, err)
+	}
+	return &Engine{db: db, sets: map[string]*setState{}, units: map[string]*unitLock{}, next: next, flight: map[uint64]struct{}{}}, nil
 }
 
 func (e *Engine) Close() error { return e.db.Close() }
@@ -168,6 +194,20 @@ func chainMemberKey(cid []byte) []byte        { return key('c', []byte{'m'}, cid
 func chainKey(k []byte) []byte                { return key('c', []byte{'x'}, k) }
 
 var chainKeyPrefix = []byte{'c', 'x'}
+
+// The save index's keys (the package comment).
+const (
+	saveTag   = 'n'
+	nameTag   = 'w'
+	saveKeyLn = 1 + 8 + 4
+)
+
+func saveKey(n uint64, k uint32) []byte {
+	b := binary.BigEndian.AppendUint64([]byte{saveTag}, n)
+	return binary.BigEndian.AppendUint32(b, k)
+}
+
+func nameKey(name, set string) []byte { return key(nameTag, []byte(name), sep, []byte(set)) }
 
 // succ: the least key after every key with prefix p.
 func succ(p []byte) []byte {
@@ -417,6 +457,32 @@ type writer struct {
 	chain store.ChainPart // the chain part (store.Conditional), checked and written at Commit
 	reads []store.Range   // the reads relied on (store.Conditional), checked at Commit
 	facts map[string]bool // the set's facts the batch writes (by key prefix): held exclusive at Commit
+	puts  []store.KV      // the fact keys the batch puts, in put order (the save index); Key nil: deleted again
+	putAt map[string]int  // a fact key in puts → its place
+}
+
+// putFact: the batch puts key k; a fact's key keeps the place of its first put (the last value wins).
+func (w *writer) putFact(k, v []byte) {
+	if _, ok := store.FactName(k); !ok {
+		return
+	}
+	if i, ok := w.putAt[string(k)]; ok {
+		w.puts[i].Value = clone(v)
+		return
+	}
+	if w.putAt == nil {
+		w.putAt = map[string]int{}
+	}
+	w.putAt[string(k)] = len(w.puts)
+	w.puts = append(w.puts, store.KV{Key: clone(k), Value: clone(v)})
+}
+
+// dropFact: the batch deletes key k: a put of it earlier in the batch is no fact put.
+func (w *writer) dropFact(k []byte) {
+	if i, ok := w.putAt[string(k)]; ok {
+		w.puts[i].Key = nil
+		delete(w.putAt, string(k))
+	}
 }
 
 // wrote: the batch writes key k of the set; a fact's key marks the fact held exclusive at Commit.
@@ -485,6 +551,7 @@ func (w *writer) PutKey(k, v []byte) error {
 	}
 	w.keyed = true
 	w.wrote(k)
+	w.putFact(k, v)
 	return w.tx.Set(indexKey(w.set, k), v, nil)
 }
 
@@ -494,6 +561,7 @@ func (w *writer) DeleteKey(k []byte) error {
 	}
 	w.keyed = true
 	w.wrote(k)
+	w.dropFact(k)
 	return w.tx.Delete(indexKey(w.set, k), nil)
 }
 
@@ -502,6 +570,7 @@ func (w *writer) ClearKeys() error {
 		return store.ErrNoBatch
 	}
 	w.keyed = true
+	w.puts, w.putAt = nil, nil
 	p := key('x', []byte(w.set), sep)
 	return w.tx.DeleteRange(p, succ(p), nil)
 }
@@ -517,6 +586,7 @@ func (w *writer) Rollback() error {
 		w.tx.Close()
 	}
 	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts = nil, nil, nil, false, false, store.ChainPart{}, nil, nil
+	w.puts, w.putAt = nil, nil
 	return nil
 }
 
@@ -580,8 +650,9 @@ func (w *writer) SetPointer(name string, cid, expected []byte) error {
 }
 
 func (w *writer) Commit() error {
-	t, moves, order, bad, keyed, part, holds, facts := w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts
+	t, moves, order, bad, keyed, part, holds, facts, puts := w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts, w.puts
 	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts = nil, nil, nil, false, false, store.ChainPart{}, nil, nil
+	w.puts, w.putAt = nil, nil
 	if t == nil {
 		return nil
 	}
@@ -640,7 +711,7 @@ func (w *writer) Commit() error {
 			return err
 		}
 	}
-	return t.Commit(pebble.Sync)
+	return w.e.save(t, factsOf(w.set, puts, part.Puts))
 }
 
 // unit: one fact's hold (its lock name: the Pebble key prefix of the fact's keys) and its mode.
@@ -801,7 +872,7 @@ func (e *Engine) ChainCommit(p store.ChainPart) error {
 	if err := e.addChain(b, p); err != nil {
 		return err
 	}
-	return b.Commit(pebble.Sync)
+	return e.save(b, factsOf("", nil, p.Puts))
 }
 
 func cloneConds(cs []store.Cond) []store.Cond {
@@ -980,7 +1051,8 @@ func (e *Engine) ScanRecords(prefix []byte, fn func(k, v []byte) error) error {
 	return it.Error()
 }
 
-// DeleteSet: the set's member, pointer and key rows, in one synced write (block bytes stay).
+// DeleteSet: the set's member, pointer and key rows, in one synced write (block bytes stay; the
+// save index's entries and name keys stay: they are permanent).
 func (e *Engine) DeleteSet(set string) error {
 	if err := store.CheckName(set); err != nil {
 		return err
@@ -997,6 +1069,219 @@ func (e *Engine) DeleteSet(set string) error {
 		}
 	}
 	return b.Commit(pebble.Sync)
+}
+
+// fact: a save's fact and its key's value (the record's link, for the report).
+type fact struct {
+	store.Fact
+	value []byte
+}
+
+// factsOf: a save's facts in put order: the set's fact keys (puts; none deleted again), then the
+// chain part's puts that are fact keys (an owed note is none).
+func factsOf(set string, puts, chain []store.KV) []fact {
+	var out []fact
+	add := func(isChain bool, source string, kv store.KV) {
+		name, ok := store.FactName(kv.Key)
+		if !ok {
+			return
+		}
+		out = append(out, fact{store.Fact{Chain: isChain, Source: source, Name: name, Version: clone(kv.Key[1+len(name)+1:])}, kv.Value})
+	}
+	for _, kv := range puts {
+		if kv.Key != nil {
+			add(false, set, kv)
+		}
+	}
+	for _, kv := range chain {
+		add(true, store.ChainSource, kv)
+	}
+	return out
+}
+
+// save: b, with its holds taken and every compare passed, written (synced). With facts it is a
+// save: it takes a number, its entries and name keys go into b, and once b is written it is
+// reported, then its number leaves flight; a failed write's number leaves flight unreported.
+func (e *Engine) save(b *pebble.Batch, facts []fact) error {
+	if len(facts) == 0 {
+		return b.Commit(pebble.Sync)
+	}
+	n, report := e.take()
+	err := index(b, n, facts)
+	if err == nil {
+		err = b.Commit(pebble.Sync)
+	}
+	if err == nil && report != nil {
+		report(saveOf(n, facts))
+	}
+	e.decided(n)
+	return err
+}
+
+// index: save n's entries, and its name keys, into b.
+func index(b *pebble.Batch, n uint64, facts []fact) error {
+	for k, f := range facts {
+		area := "x"
+		if f.Chain {
+			area = "c"
+		}
+		v, err := dagcbor.Encode(map[string]any{"a": area, "s": []byte(f.Source), "f": []byte(f.Name), "v": f.Version})
+		if err != nil {
+			return err
+		}
+		if err := b.Set(saveKey(n, uint32(k)), v, nil); err != nil {
+			return err
+		}
+		if !f.Chain && strings.HasPrefix(f.Name, store.SrvPrefix) {
+			if err := b.Set(nameKey(f.Name, f.Source), nil, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// saveOf: the report of save n: its facts in order, each with the record its key points at.
+func saveOf(n uint64, facts []fact) store.Save {
+	s := store.Save{Number: n, Facts: make([]store.Fact, len(facts))}
+	for i, f := range facts {
+		s.Facts[i] = f.Fact
+		s.Facts[i].Record = recordOf(f.value)
+	}
+	return s
+}
+
+// recordOf: a fact key's value as the record's CID (a dag-cbor link), or cid.Undef.
+func recordOf(v []byte) cid.Cid {
+	if x, err := dagcbor.Decode(v); err == nil {
+		if c, ok := x.(cid.Cid); ok {
+			return c
+		}
+	}
+	return cid.Undef
+}
+
+// take: the next number, now in flight, and the report function.
+func (e *Engine) take() (uint64, func(store.Save)) {
+	e.seq.Lock()
+	defer e.seq.Unlock()
+	n := e.next
+	e.next++
+	e.flight[n] = struct{}{}
+	return n, e.report
+}
+
+// decided: number n leaves flight.
+func (e *Engine) decided(n uint64) {
+	e.seq.Lock()
+	delete(e.flight, n)
+	e.seq.Unlock()
+}
+
+// OnSave: store.Engine.
+func (e *Engine) OnSave(fn func(store.Save)) {
+	e.seq.Lock()
+	e.report = fn
+	e.seq.Unlock()
+}
+
+// Low: store.Engine.
+func (e *Engine) Low() uint64 {
+	e.seq.Lock()
+	defer e.seq.Unlock()
+	low := e.next
+	for n := range e.flight {
+		if n < low {
+			low = n
+		}
+	}
+	return low
+}
+
+// nextSave: the number after the last entry's (1: none).
+func nextSave(db *pebble.DB) (uint64, error) {
+	it, err := db.NewIter(&pebble.IterOptions{LowerBound: []byte{saveTag}, UpperBound: []byte{saveTag + 1}})
+	if err != nil {
+		return 0, err
+	}
+	defer it.Close()
+	if !it.Last() {
+		return 1, it.Error()
+	}
+	k := it.Key()
+	if len(k) != saveKeyLn {
+		return 0, fmt.Errorf("pebble: not a save index key: %x", k)
+	}
+	return binary.BigEndian.Uint64(k[1:9]) + 1, nil
+}
+
+// Saves: store.Engine.
+func (e *Engine) Saves(from uint64, fn func(store.Save) error) error {
+	it, err := e.db.NewIter(&pebble.IterOptions{LowerBound: saveKey(from, 0), UpperBound: []byte{saveTag + 1}})
+	if err != nil {
+		return err
+	}
+	defer it.Close()
+	var cur *store.Save
+	for ok := it.First(); ok; ok = it.Next() {
+		k := it.Key()
+		if len(k) != saveKeyLn {
+			return fmt.Errorf("pebble: not a save index key: %x", k)
+		}
+		f, err := parseEntry(it.Value())
+		if err != nil {
+			return fmt.Errorf("pebble: save index entry %x: %w", k, err)
+		}
+		n := binary.BigEndian.Uint64(k[1:9])
+		if cur != nil && cur.Number != n {
+			if err := fn(*cur); err != nil {
+				return err
+			}
+			cur = nil
+		}
+		if cur == nil {
+			cur = &store.Save{Number: n}
+		}
+		cur.Facts = append(cur.Facts, f)
+	}
+	if err := it.Error(); err != nil {
+		return err
+	}
+	if cur != nil {
+		return fn(*cur)
+	}
+	return nil
+}
+
+// parseEntry: an entry's value (index's).
+func parseEntry(v []byte) (store.Fact, error) {
+	m, err := dagcbor.Map(v)
+	if err != nil {
+		return store.Fact{}, err
+	}
+	a, _ := m["a"].(string)
+	s, sok := m["s"].([]byte)
+	f, fok := m["f"].([]byte)
+	ver, vok := m["v"].([]byte)
+	if (a != "x" && a != "c") || !sok || !fok || !vok || len(m) != 4 {
+		return store.Fact{}, errors.New("not {a, s, f, v}")
+	}
+	return store.Fact{Chain: a == "c", Source: string(s), Name: string(f), Version: ver}, nil
+}
+
+// Holders: store.Engine.
+func (e *Engine) Holders(name string) ([]string, error) {
+	p := key(nameTag, []byte(name), sep)
+	it, err := e.db.NewIter(&pebble.IterOptions{LowerBound: p, UpperBound: succ(p)})
+	if err != nil {
+		return nil, err
+	}
+	defer it.Close()
+	var out []string
+	for ok := it.First(); ok; ok = it.Next() {
+		out = append(out, string(it.Key()[len(p):]))
+	}
+	return out, it.Error()
 }
 
 var (
