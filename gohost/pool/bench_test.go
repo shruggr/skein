@@ -111,7 +111,7 @@ func BenchmarkRecover(b *testing.B) {
 							p.Job(context.Background(), h, func(w *Writer) error { _, err := ready.in(w); return err })
 							f.set(nil, nil)
 						}
-						before := len(rec.of("", ""))
+						before := len(rec.of(""))
 						b.StartTimer()
 						recoverAll(b, p, n)
 						b.StopTimer()

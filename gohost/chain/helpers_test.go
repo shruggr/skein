@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -319,7 +320,7 @@ func (w *swap) Read(view func() (store.View, error), v []byte) ([]byte, error) {
 	return w.svc().Read(view, v)
 }
 
-func (w *swap) Part(b []byte) (store.ChainPart, func(), error) {
+func (w *swap) Part(b []byte) (store.ChainPart, error) {
 	if m, err := dagcbor.Map(b); err == nil {
 		var names []string
 		ws, _ := m["writes"].([]any)
@@ -346,8 +347,8 @@ func (w *swap) noted() (verified, asked []chainhash.Hash, parts [][]string) {
 // ------------------------------------------------------------------ the env
 
 // env: the hooked store over a fresh store, a pool over it (the chain module in its kernels), the
-// chain service (regtest) started, a regtest chain made in the test, what was fired and handed to
-// the broadcaster.
+// chain service (regtest) started, a regtest chain made in the test, the chain facts the store
+// reported saved (store.Engine.OnSave: what the host's services are told).
 type env struct {
 	t   *testing.T
 	ctx context.Context
@@ -361,8 +362,7 @@ type env struct {
 	c    *chaintest.Chain
 
 	mu     sync.Mutex
-	bc     []chainhash.Hash
-	fired  []string
+	saved  []store.Fact // the chain facts reported, in order
 	booted map[string]bool
 }
 
@@ -383,6 +383,15 @@ func (e *env) open(base store.Engine) {
 func (e *env) openPool(base store.Engine) {
 	e.t.Helper()
 	e.base, e.st, e.sw = base, &hooked{Engine: base}, &swap{}
+	base.OnSave(func(s store.Save) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for _, f := range s.Facts {
+			if f.Chain {
+				e.saved = append(e.saved, f)
+			}
+		}
+	})
 	p, err := pool.New(pool.Config{Engine: e.eng, Store: e.st, Chain: e.sw, Size: 8})
 	if err != nil {
 		e.t.Fatal(err)
@@ -394,9 +403,7 @@ func (e *env) openPool(base store.Engine) {
 // service: a new chain service over the store (as at a start), recording into e, started.
 func (e *env) service() *chain.Service {
 	e.t.Helper()
-	s, err := e.start(chain.Config{Store: e.st, Network: chain.Regtest,
-		Broadcast: func(h chainhash.Hash) { e.mu.Lock(); e.bc = append(e.bc, h); e.mu.Unlock() },
-		Fired:     func(n []string) { e.mu.Lock(); e.fired = append(e.fired, n...); e.mu.Unlock() }})
+	s, err := e.start(chain.Config{Store: e.st, Network: chain.Regtest})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -413,16 +420,55 @@ func (e *env) start(c chain.Config) (*chain.Service, error) {
 	return s, s.Start(e.ctx, e.p.Chain)
 }
 
+// broadcasts: the transactions whose status the store reported saved pending, once per (txid,
+// version), in order: what the broadcaster is told to send (gohost/broadcast).
 func (e *env) broadcasts() []chainhash.Hash {
+	e.t.Helper()
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	return append([]chainhash.Hash(nil), e.bc...)
+	saved := append([]store.Fact(nil), e.saved...)
+	e.mu.Unlock()
+	v, err := e.base.ChainView()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer v.Close()
+	var out []chainhash.Hash
+	seen := map[string]bool{}
+	for _, f := range saved {
+		t, ok := strings.CutPrefix(f.Name, chain.App+"/tx/")
+		if !ok || seen[f.Name+"\x00"+string(f.Version)] {
+			continue
+		}
+		seen[f.Name+"\x00"+string(f.Version)] = true
+		b, ok, err := v.Get(f.Record.Bytes())
+		if err != nil || !ok {
+			e.t.Fatalf("the record of %s: %v %v", f.Name, ok, err)
+		}
+		rec, err := dagcbor.Map(b)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		if rec["status"] != "pending" {
+			continue
+		}
+		h, err := chainhash.NewHashFromHex(t)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		out = append(out, *h)
+	}
+	return out
 }
 
+// firedNames: the names of the chain facts the store reported saved, in order.
 func (e *env) firedNames() []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return append([]string(nil), e.fired...)
+	var out []string
+	for _, f := range e.saved {
+		out = append(out, f.Name)
+	}
+	return out
 }
 
 func (e *env) headers(from uint32, raws ...[]byte) chain.HeadersResult {

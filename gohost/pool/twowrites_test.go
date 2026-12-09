@@ -108,8 +108,8 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 			if lg, _ := st["log"].(cid.Cid); !lg.Equals(np.Entry) || st["cursor"] != n {
 				t.Fatalf("processed already: %v", st)
 			}
-			if len(rec.facts("a")) != 0 || len(rec.of("a", "failed")) != 1 {
-				t.Fatalf("%v", rec.of("a", ""))
+			if len(rec.facts("a")) != 0 {
+				t.Fatalf("%v", rec.of("a"))
 			}
 			// The next job: its COMMIT processes the leftover first, then its own entry.
 			commit(t, p, "a", "/c")
@@ -127,7 +127,7 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 			}
 			var th map[string]any
 			if err := p.View(context.Background(), "a", func(c *Call) error {
-				r, err := c.Op("get", fs[0].Place.Thread)
+				r, err := c.Op("get", placeThread(fs[0]))
 				if err == nil {
 					th, err = dagcbor.Map(r.OK)
 				}

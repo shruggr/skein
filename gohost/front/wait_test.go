@@ -22,10 +22,11 @@ import (
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
+	"github.com/shruggr/skein/gohost/tell"
 )
 
 // Design 2d, the front's wait over a real pool: an instance "a" of the kernel's test program
-// (kernel-zig/test/call/next.wasm), its sink the front's.
+// (kernel-zig/test/call/next.wasm), its saves told to the front's Service.
 
 var waitRows = []any{
 	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
@@ -88,7 +89,8 @@ func (s *failingStore) Chain(p store.ChainPart) error {
 	return s.Store.(store.Conditional).Chain(p)
 }
 
-// waitFront: a Front over a pool of b's engine with instance "a"; its sink the front's Notices.
+// waitFront: a Front over a pool of b's engine with instance "a"; the store's saves told to the
+// front's Service by a tell.Tool (as the host does).
 func waitFront(t *testing.T, b enginetest.Backend) *Front {
 	f, _ := waitFrontOn(t, b)
 	return f
@@ -102,13 +104,18 @@ func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing) {
 		t.Fatal(err)
 	}
 	s := &failing{Engine: mem.New()}
-	var f *Front
-	p, err := pool.New(pool.Config{Engine: e, Store: s, Size: 2, Notices: func(h string, ns []pool.Notice) { f.Notices(h, ns) }})
+	p, err := pool.New(pool.Config{Engine: e, Store: s, Size: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { p.Close() })
-	f = New(Options{Pool: p, Stopped: func(h string) bool { return h != "a" }, AnswerWait: 20 * time.Second, Log: quietLog()})
+	f := New(Options{Pool: p, Stopped: func(h string) bool { return h != "a" }, AnswerWait: 20 * time.Second, Log: quietLog()})
+	tl, err := tell.New(tell.Config{Store: s, Log: quietLog()}, f.Service())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tl.Start()
+	t.Cleanup(func() { tl.Close() })
 	wasm, err := os.ReadFile(filepath.Join("..", "..", "kernel-zig", "test", "call", "next.wasm"))
 	if err != nil {
 		t.Fatal(err)
@@ -293,5 +300,48 @@ func TestWaitNotProcessed(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// The front's Service (plan-host-events.md B-2, live on `kernel/thread/`): a thread's fact wakes the
+// waiter of (handle, that name); the waiter of another thread, and another handle's waiter of the same
+// name, are not woken; Stopping ends the waits.
+func TestService(t *testing.T) {
+	b := enginetest.Backends()[0]
+	f := waitFront(t, b)
+	if sv := f.Service(); sv.Durable || len(sv.Patterns) != 1 || sv.Patterns[0] != (tell.Pattern{Prefix: ThreadFacts}) {
+		t.Fatalf("%+v", sv)
+	}
+	cm := commitOnly(t, f, "/await")
+	th, _ := cm["thread"].(cid.Cid)
+	if cm["state"] != "waiting" || !th.Defined() {
+		t.Fatalf("%v", cm)
+	}
+	k, ch := f.ws.add("a", th)
+	defer f.ws.remove(k, ch)
+	ko, cho := f.ws.add("b", th) // another handle's waiter of the same name
+	defer f.ws.remove(ko, cho)
+	kt, cht := f.ws.add("a", testCID()) // a waiter of a thread with no fact
+	defer f.ws.remove(kt, cht)
+	woken := func(ch chan struct{}) bool {
+		select {
+		case <-ch:
+			return true
+		case <-time.After(200 * time.Millisecond):
+			return false
+		}
+	}
+	commitOnly(t, f, "/ping") // wakes /await: its thread's fact, and the /ping's own
+	if !woken(ch) || woken(cho) || woken(cht) || f.Waiting() != 2 {
+		t.Fatal("the thread's fact did not wake its waiter alone")
+	}
+	if threadFact(th) != ThreadFacts+th.String() {
+		t.Fatalf("the fact's name: %s", threadFact(th))
+	}
+	f.Stopping()
+	select {
+	case <-f.ws.stop.Done():
+	default:
+		t.Fatal("Stopping did not end the waits")
 	}
 }

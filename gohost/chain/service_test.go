@@ -143,13 +143,12 @@ func TestBlock0(t *testing.T) {
 				if k := keys(st); k != 0 {
 					t.Fatalf("a refused New wrote %d keys", k)
 				}
-				var fired []string
-				s, err := e.start(chain.Config{Store: st, Network: n, Fired: func(ns []string) { fired = append(fired, ns...) }})
+				s, err := e.start(chain.Config{Store: st, Network: n})
 				if err != nil || s.Network() != n {
 					t.Fatalf("New and Start: %v %v", s, err)
 				}
-				if fmt.Sprint(fired) != fmt.Sprint([]string{chain.HeaderName(0), chain.TipName}) {
-					t.Fatalf("fired %v", fired)
+				if fired := e.firedNames(); fmt.Sprint(fired) != fmt.Sprint([]string{chain.HeaderName(0), chain.TipName}) {
+					t.Fatalf("reported %v", fired)
 				}
 				if chain.HeaderName(0) != "chain/header/0000000000" {
 					t.Fatal(chain.HeaderName(0))
@@ -999,8 +998,10 @@ func TestShorterBranchDropsHeadersAboveItsTip(t *testing.T) {
 	})
 }
 
-// Only a successful save is fired and broadcast; on start the pending are handed over again.
-func TestBroadcastAfterSaveAndRefill(t *testing.T) {
+// Only a successful save is reported (the store's report: what the broadcaster and the followers are
+// told): a failed save of a transaction reports nothing of it; the same transaction saved reports its
+// pending status.
+func TestReportedOnlyAfterSave(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(2)
 		s := e.c.Spend(f, 0, 900, nil)
@@ -1017,26 +1018,10 @@ func TestBroadcastAfterSaveAndRefill(t *testing.T) {
 			t.Fatalf("a save that failed: %v", err)
 		}
 		if len(e.broadcasts()) != 0 || e.status(s) != "" || slices.Contains(e.firedNames(), chain.TxName(*s.TxID())) {
-			t.Fatal("an unsaved transaction was broadcast, fired or written")
+			t.Fatal("an unsaved transaction was reported or written")
 		}
 		e.mustCommit("a", beefOf(t, s), s)
-		s2 := e.c.Spend(f, 1, 900, nil)
-		e.mustCommit("a", beefOf(t, s2), s2)
-		var mu sync.Mutex
-		var got []chainhash.Hash
-		s3, err := e.start(chain.Config{Store: e.st, Broadcast: func(h chainhash.Hash) { mu.Lock(); got = append(got, h); mu.Unlock() }})
-		if err != nil {
-			t.Fatal(err)
-		}
-		n, err := s3.Refill(e.ctx)
-		if err != nil || n != 2 {
-			t.Fatalf("refill: %d %v", n, err)
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		if len(got) != 2 {
-			t.Fatalf("refilled %v", got)
-		}
+		sameIDs(t, "reported pending", e.broadcasts(), s)
 	})
 }
 

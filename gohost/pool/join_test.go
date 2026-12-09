@@ -88,7 +88,7 @@ func TestJoin(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			ctx := context.Background()
-			svc, p, rec, c, f := chainEnv(t, e, s, 1, nil, Config{})
+			svc, p, _, c, f := chainEnv(t, e, s, 1, nil, Config{})
 			bootTxstatus(t, p, s, "ts")
 			a, b := c.Spend(f, 0, 900, nil), c.Spend(f, 0, 800, nil)
 			ba, bb := chaintest.BEEF(t, a), chaintest.BEEF(t, b)
@@ -128,9 +128,6 @@ func TestJoin(t *testing.T) {
 			}
 			if n := logLen(t, p, "ts"); n != n0+1 {
 				t.Fatalf("log %d, want %d", n, n0+1)
-			}
-			if got := len(rec.of("ts", "failed")); got != 0 { // `again` rolled back in place: no emit was lost
-				t.Fatalf("%d failed notices", got)
 			}
 			// The whole batch dropped, blocks included; the chain holds nothing of b.
 			v, err := s.View("ts")

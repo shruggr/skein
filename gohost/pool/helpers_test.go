@@ -79,77 +79,121 @@ func pebbleStore(t testing.TB) *pebble.Engine {
 	return p
 }
 
-// recorder: a sink that appends.
+// recorder: the store's report of every save (store.Engine.OnSave): each instance's facts, in the
+// order saved (what the host's services are told, gohost/tell).
 type recorder struct {
-	mu  sync.Mutex
-	got map[string][]Notice
+	st   store.Engine
+	mu   sync.Mutex
+	got  map[string][]store.Fact
+	each map[string][][]store.Fact // the same, save by save
 }
 
-func (r *recorder) sink(h string, ns []Notice) {
+func (r *recorder) report(s store.Save) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.got == nil {
-		r.got = map[string][]Notice{}
+		r.got, r.each = map[string][]store.Fact{}, map[string][][]store.Fact{}
 	}
-	r.got[h] = append(r.got[h], ns...)
+	mine := map[string][]store.Fact{}
+	for _, f := range s.Facts {
+		if !f.Chain {
+			r.got[f.Source] = append(r.got[f.Source], f)
+			mine[f.Source] = append(mine[f.Source], f)
+		}
+	}
+	for h, fs := range mine {
+		r.each[h] = append(r.each[h], fs)
+	}
 }
 
-func (r *recorder) of(h, op string) []Notice {
+// saves: h's facts, save by save, in the order reported.
+func (r *recorder) saves(h string) [][]store.Fact {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var out []Notice
-	for _, n := range r.got[h] {
-		if op == "" || n.Op == op {
-			out = append(out, n)
+	return append([][]store.Fact(nil), r.each[h]...)
+}
+
+// of: h's facts saved.
+func (r *recorder) of(h string) []store.Fact {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]store.Fact(nil), r.got[h]...)
+}
+
+// emits: h's facts of the app's own (every fact but the kernel's: the threads' facts, design 2d, and
+// the admitted requests' facts `kernel/request/…`, design 2e).
+func (r *recorder) emits(h string) []store.Fact {
+	var out []store.Fact
+	for _, f := range r.of(h) {
+		if !strings.HasPrefix(f.Name, "kernel/") {
+			out = append(out, f)
 		}
 	}
 	return out
 }
 
-// emits: h's `emit` notices of the app's own facts (every emit but the kernel's: the threads' facts,
-// design 2d, and the admitted requests' facts `kernel/request/…`, design 2e).
-func (r *recorder) emits(h string) []Notice {
-	var out []Notice
-	for _, n := range r.of(h, "emit") {
-		if e, err := DecodeEmit(n.V); err != nil || !strings.HasPrefix(e.Address, "kernel/") {
-			out = append(out, n)
+// facts: h's threads' facts `kernel/thread/<thread>` (design 2d), in order.
+func (r *recorder) facts(h string) []store.Fact {
+	var out []store.Fact
+	for _, f := range r.of(h) {
+		if strings.HasPrefix(f.Name, "kernel/thread/") {
+			out = append(out, f)
 		}
 	}
 	return out
 }
 
-// facts: h's `emit` notices of threads' facts `kernel/thread/<thread>` (design 2d), decoded, in order.
-func (r *recorder) facts(h string) []Emit {
-	var out []Emit
-	for _, n := range r.of(h, "emit") {
-		if e, err := DecodeEmit(n.V); err == nil && strings.HasPrefix(e.Address, "kernel/thread/") {
-			out = append(out, e)
-		}
+// record: the record of h's fact f, read from the store.
+func (r *recorder) record(t testing.TB, h string, f store.Fact) map[string]any {
+	t.Helper()
+	v, err := r.st.View(h)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return out
+	defer v.Close()
+	b, ok, err := v.Get(f.Record.Bytes())
+	if err != nil || !ok {
+		t.Fatalf("the record of %s: %v %v", f.Name, ok, err)
+	}
+	m, err := dagcbor.Map(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// placeThread: the thread of a fact's version (its place s ‖ i ‖ thread: 8 + 8 bytes, then the
+// thread's CID; kernel-zig/src/index.zig events).
+func placeThread(f store.Fact) cid.Cid {
+	if len(f.Version) <= 16 {
+		return cid.Undef
+	}
+	c, err := cid.Cast(f.Version[16:])
+	if err != nil {
+		return cid.Undef
+	}
+	return c
 }
 
 // factOf: the one fact of `thread` among fs (its name and its place's thread agree), and how many.
-func factOf(fs []Emit, thread cid.Cid) (Emit, int) {
-	var got Emit
+func factOf(fs []store.Fact, thread cid.Cid) (store.Fact, int) {
+	var got store.Fact
 	n := 0
-	for _, e := range fs {
-		if e.Address == "kernel/thread/"+thread.String() && e.Place != nil && e.Place.Thread.Equals(thread) {
-			got = e
+	for _, f := range fs {
+		if f.Name == "kernel/thread/"+thread.String() && placeThread(f).Equals(thread) {
+			got = f
 			n++
 		}
 	}
 	return got, n
 }
 
-// newPool: a Pool closed at the end of the test; its sink a recorder.
+// newPool: a Pool closed at the end of the test; the store's report to a recorder.
 func newPool(t testing.TB, e *kernel.Engine, s store.Engine, c Config) (*Pool, *recorder) {
 	t.Helper()
-	rec := &recorder{}
+	rec := &recorder{st: s}
+	s.OnSave(rec.report)
 	c.Engine, c.Store = e, s
-	if c.Notices == nil {
-		c.Notices = rec.sink
-	}
 	p, err := New(c)
 	if err != nil {
 		t.Fatal(err)

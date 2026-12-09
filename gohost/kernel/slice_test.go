@@ -53,7 +53,7 @@ func (j *joinWriter) Commit() error {
 	if part == nil {
 		return j.Store.Commit()
 	}
-	cp, saved, err := j.svc.Part(part)
+	cp, err := j.svc.Part(part)
 	if err != nil {
 		j.Store.Rollback()
 		return err
@@ -62,11 +62,7 @@ func (j *joinWriter) Commit() error {
 	if j.before != nil {
 		j.before()
 	}
-	if err := j.Store.Commit(); err != nil {
-		return err
-	}
-	saved()
-	return nil
+	return j.Store.Commit()
 }
 
 // chainOn: a chain service on se (regtest), its module the embedded kernel's skein_chain on a kernel

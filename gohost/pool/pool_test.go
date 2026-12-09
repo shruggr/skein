@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,7 +13,6 @@ import (
 
 	"github.com/ipfs/go-cid"
 
-	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
@@ -50,14 +50,15 @@ func TestFlows(t *testing.T) {
 			if logLen(t, p, "a") != before+1 {
 				t.Fatal("one entry")
 			}
-			// An emit reaches the sink, in the commit's job; and each finished thread's fact (design 2d):
-			// /c's and /ping's, the outcome and the update, the response read with the `answer` op.
+			// An app's fact is saved and reported, in the commit's job; and each finished thread's fact
+			// (design 2d): /c's and /ping's, the outcome and the update, the response read with the
+			// `answer` op.
 			pc := committed(commit(t, p, "a", "/ping"))
 			if len(rec.emits("a")) != 1 || len(rec.facts("a")) != 2 {
-				t.Fatalf("%v", rec.of("a", ""))
+				t.Fatalf("%v", rec.of("a"))
 			}
 			pf, k := factOf(rec.facts("a"), pc["thread"].(cid.Cid))
-			fm, _ := dagcbor.Map(pf.Message)
+			fm := rec.record(t, "a", pf)
 			if _, isCid := fm["update"].(cid.Cid); k != 1 || fm["state"] != "finished" || fm["app"] != "kernel" || !isCid || len(fm) != 5 {
 				t.Fatalf("%d %v", k, fm)
 			}
@@ -307,8 +308,8 @@ func TestSlotLostEveryTime(t *testing.T) {
 		if !errors.Is(err, ErrContended) || !errors.Is(err, ErrNotAppended) || refused.Load() != MaxReruns+1 {
 			t.Fatalf("%v; %d refused", err, refused.Load())
 		}
-		if logLen(t, p, "a") != before || len(rec.emits("a")) != 0 || len(rec.of("a", "failed")) != 0 {
-			t.Fatal("something of it was written, emitted or failed")
+		if logLen(t, p, "a") != before || len(rec.emits("a")) != 0 {
+			t.Fatal("something of it was written or reported")
 		}
 		commit(t, p, "a", "/c") // the instance goes on
 	})
@@ -504,13 +505,14 @@ func TestGrantedWhileCancelling(t *testing.T) {
 	})
 }
 
-// The sink sees every notice of one instance in the kernel's order, with jobs from many goroutines;
+// The store reports every fact of one instance in the kernel's order, with jobs from many goroutines;
 // each /ping's own fact, then its thread's (design 2d: at the same step, after its own); a waiting
 // thread's fact comes in the job that woke it.
-func TestNoticesInOrder(t *testing.T) {
+func TestSavesInOrder(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		p, rec := newPool(t, e, mem.New(), Config{Size: 4})
 		makeInstance(t, p, "a")
+		before := len(rec.of("a"))
 		var wg sync.WaitGroup
 		const g, n = 8, 10
 		for i := 0; i < g; i++ {
@@ -524,22 +526,29 @@ func TestNoticesInOrder(t *testing.T) {
 		}
 		wg.Wait()
 		// Per /ping: its request's fact (design 2e), its step's fact, its thread's fact (design 2d).
-		emits := rec.of("a", "emit")
-		if len(emits) != 3*g*n || len(rec.facts("a")) != g*n {
-			t.Fatalf("%d emits, %d facts of threads", len(emits), len(rec.facts("a")))
+		facts := rec.of("a")[before:]
+		if len(facts) != 3*g*n || len(rec.facts("a")) != g*n {
+			t.Fatalf("%d facts, %d facts of threads", len(facts), len(rec.facts("a")))
 		}
-		last := int64(-1)
-		for _, x := range emits {
-			m, err := dagcbor.Map(x.V)
-			if err != nil {
-				t.Fatal(err)
+		// Saves in order: every place (the step number and index, index.zig events) of a save after
+		// every place of the save before (inside one save the kernel puts its keys in no set order,
+		// plan-host-events.md 6e).
+		var last []byte
+		for _, sv := range rec.saves("a") {
+			var lo, hi []byte
+			for _, f := range sv {
+				at := f.Version[:16]
+				if lo == nil || bytes.Compare(at, lo) < 0 {
+					lo = at
+				}
+				if hi == nil || bytes.Compare(at, hi) > 0 {
+					hi = at
+				}
 			}
-			pl := asMap(t, m["place"])
-			at := pl["s"].(int64)*1000 + pl["i"].(int64)
-			if at <= last {
-				t.Fatalf("out of order: %v after %d", pl, last)
+			if last != nil && bytes.Compare(lo, last) <= 0 {
+				t.Fatalf("out of order: a save from %x after one to %x", lo, last)
 			}
-			last = at
+			last = hi
 		}
 		// answered: a thread that waits, woken by a later /ping.
 		w := committed(commit(t, p, "a", "/await"))
@@ -622,7 +631,8 @@ func TestThousandsLeaveNothing(t *testing.T) {
 }
 
 // Rebuild (plan-facts-index R-c4) on Pebble through the pool: an instance built commit by commit and
-// the same instance after Rebuild hold the same keys and pointers; nothing is emitted again.
+// the same instance after Rebuild hold the same keys and pointers; every fact is put, and reported,
+// again (plan-host-events.md 6h-1: a repeat, which every service handles).
 func TestRebuild(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		s := pebbleStore(t)
@@ -641,8 +651,8 @@ func TestRebuild(t *testing.T) {
 		if got := dump(t, s, "a"); got != want {
 			t.Fatalf("rebuilt:\n%s\nbuilt commit by commit:\n%s", got, want)
 		}
-		if len(rec.emits("a")) != emits {
-			t.Fatal("a rebuild emitted")
+		if got := len(rec.emits("a")) - emits; got != emits {
+			t.Fatalf("a rebuild reported %d app facts again, want %d", got, emits)
 		}
 		if got := stateOf(t, p, "a"); !got["log"].(cid.Cid).Equals(st["log"].(cid.Cid)) || got["cursor"] != st["cursor"] {
 			t.Fatalf("%v, want %v", got, st)
@@ -652,16 +662,17 @@ func TestRebuild(t *testing.T) {
 }
 
 // Recover: a rebuild cut off after its clear (its next write fails) is finished by a new pool's
-// Recover (the start's catch-up): the same keys as before the rebuild; nothing emitted.
+// Recover (the start's catch-up): the same keys as before the rebuild; its facts reported again (a
+// repeat, plan-host-events.md 6h-1).
 func TestRecover(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		s := pebbleStore(t)
 		f := &faulty{Engine: s}
-		p, _ := newPool(t, e, f, Config{})
+		p, rec1 := newPool(t, e, f, Config{})
 		makeInstance(t, p, "a")
 		commit(t, p, "a", "/ping")
 		commit(t, p, "a", "/c")
-		want := dump(t, s, "a")
+		want, emits := dump(t, s, "a"), len(rec1.emits("a"))
 		f.set(failNth("a", 2, 1, errDisk), nil) // the clear's write lands; the first entry's fails
 		if err := p.Rebuild(context.Background(), "a"); err == nil {
 			t.Fatal("the rebuild did not fail")
@@ -678,8 +689,8 @@ func TestRecover(t *testing.T) {
 		if got := dump(t, s, "a"); got != want {
 			t.Fatalf("recovered:\n%s\nbefore:\n%s", got, want)
 		}
-		if len(rec.emits("a")) != 0 {
-			t.Fatal("the catch-up emitted")
+		if got := len(rec.emits("a")); got != emits {
+			t.Fatalf("the catch-up reported %d app facts, want %d again", got, emits)
 		}
 	})
 }
@@ -760,76 +771,6 @@ func TestMisuse(t *testing.T) {
 		p.View(context.Background(), "a", func(c *Call) error { kc = c; return nil })
 		if _, err := kc.Op("tip", nil); !errors.Is(err, ErrDone) {
 			t.Fatal(err)
-		}
-	})
-}
-
-// The `failed` notice: after a WRITER frame that answered K2's `failed` (one per attempt, after that
-// frame's own notices) or whose kernel died; never for a view, never for a frame that worked.
-func TestFailedNotice(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		f := &faulty{Engine: mem.New()}
-		p, rec := newPool(t, e, f, Config{})
-		makeInstance(t, p, "a")
-		failed := func() int { return len(rec.of("a", "failed")) }
-		job := func(ready pend) error {
-			return p.Job(context.Background(), "a", func(w *Writer) error {
-				_, err := ready.in(w)
-				return err
-			})
-		}
-		// A frame that works: none.
-		commit(t, p, "a", "/ping")
-		if failed() != 0 {
-			t.Fatal("a failed notice for a commit that worked")
-		}
-		// The slot lost (`again` slot, placed again until it lands): none — the kernel never failed.
-		ready := check(t, p, "a", "/ping")
-		f.set(failNth("a", 1, 2, store.ErrPointerMoved), nil)
-		err := job(ready)
-		f.set(nil, nil)
-		if err != nil || failed() != 0 {
-			t.Fatalf("%v; %d failed notices", err, failed())
-		}
-		// A store error on the write (ERR_NOT_APPENDED): one.
-		ready = check(t, p, "a", "/ping")
-		f.set(failNth("a", 1, 1, errDisk), nil)
-		if err := job(ready); !errors.Is(err, ErrNotAppended) {
-			t.Fatal(err)
-		}
-		f.set(nil, nil)
-		if failed() != 1 {
-			t.Fatalf("%d failed notices", failed())
-		}
-		// A kernel dying inside a COMMIT: one.
-		ready = check(t, p, "a", "/c")
-		die := func(set string) error {
-			if set == "a" {
-				return errDisk
-			}
-			return nil
-		}
-		err = p.Job(context.Background(), "a", func(w *Writer) error {
-			f.set(nil, die)
-			defer f.set(nil, nil)
-			_, err := ready.in(w)
-			return err
-		})
-		if !errors.Is(err, kernel.ErrDead) || failed() != 2 {
-			t.Fatalf("%v; %d failed notices", err, failed())
-		}
-		// A view whose kernel dies: none.
-		err = p.View(context.Background(), "a", func(c *Call) error {
-			f.set(nil, die)
-			defer f.set(nil, nil)
-			_, err := c.Check(request("/r", nil))
-			return err
-		})
-		if !errors.Is(err, kernel.ErrDead) || failed() != 2 {
-			t.Fatalf("%v; %d failed notices", err, failed())
-		}
-		if n := rec.of("a", "failed")[0]; n.V != nil {
-			t.Fatalf("a failed notice carries %x", n.V)
 		}
 	})
 }

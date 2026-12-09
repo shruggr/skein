@@ -76,7 +76,7 @@ func TestNoRerunForAnotherCommit(t *testing.T) {
 func TestRerunBound(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		f := &faulty{Engine: mem.New()}
-		p, rec := newPool(t, e, f, Config{Size: 1})
+		p, _ := newPool(t, e, f, Config{Size: 1})
 		makeInstance(t, p, "a")
 		a := request("/ping", nil)
 		r := checkOn(t, p, "a", a)
@@ -96,9 +96,6 @@ func TestRerunBound(t *testing.T) {
 		}
 		if logLen(t, p, "a") != n {
 			t.Fatal("a lost commit was written")
-		}
-		if got := len(rec.of("a", "failed")); got != 0 {
-			t.Fatalf("%d failed notices", got)
 		}
 		commit(t, p, "a", "/ping")
 	})
@@ -203,11 +200,11 @@ func TestRerunPing(t *testing.T) {
 	})
 }
 
-// What a commit raised reaches the sink only after its save (Q-T6): a request waiting (/await) is
-// woken by a /ping whose save loses a condition (`again`, kind store) or fails (ERR_NOT_APPENDED);
-// no thread's fact and no `emit` of the lost attempt reaches the sink. The commit that lands raises
-// the waiter's thread's fact (design 2d), the /ping's own, and one app `emit`; past the reruns'
-// bound (ErrContended) or after a failed save (ERR_NOT_APPENDED, no second attempt) none at all.
+// What a commit states is reported only after its save (Q-T6): a request waiting (/await) is woken
+// by a /ping whose save loses a condition (`again`, kind store) or fails (ERR_NOT_APPENDED); no
+// thread's fact and no app fact of the lost attempt is reported. The commit that lands reports the
+// waiter's thread's fact (design 2d), the /ping's own, and one app fact; past the reruns' bound
+// (ErrContended) or after a failed save (ERR_NOT_APPENDED, no second attempt) none at all.
 func TestRerunAnswersAfterSave(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		for _, c := range []struct {
@@ -244,7 +241,7 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 						t.Fatalf("%v", err)
 					}
 					if len(fs) != 0 || gotEmits != 0 {
-						t.Fatalf("a commit never saved raised %d facts of threads, %d emits", len(fs), gotEmits)
+						t.Fatalf("a commit never saved reported %d facts of threads, %d app facts", len(fs), gotEmits)
 					}
 					return
 				}
@@ -253,9 +250,9 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 				}
 				wf, n := factOf(fs, w["thread"].(cid.Cid))
 				if len(fs) != 2 || n != 1 || gotEmits != 1 {
-					t.Fatalf("%d facts of threads (the waiter's %d), %d emits: want the waiter's and the ping's, one emit, from the commit that saved", len(fs), n, gotEmits)
+					t.Fatalf("%d facts of threads (the waiter's %d), %d app facts: want the waiter's and the ping's, one app fact, from the commit that saved", len(fs), n, gotEmits)
 				}
-				m, _ := dagcbor.Map(wf.Message)
+				m := rec.record(t, "a", wf)
 				if m["state"] != "finished" || m["app"] != "kernel" {
 					t.Fatalf("%v", m)
 				}
