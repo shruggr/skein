@@ -44,8 +44,9 @@
 //                       signature: bytes} — BRC-169's message signing ([2, "metanet handles
 //                       envelope"], key "send", counterparty anyone) over dag-cbor {sender,
 //                       recipient, nonce, payload}; `recipient` is this instance
-//            A signed request is admitted once (WP-K12): the `unique` map keys it by what its
-//            signature covers (door.zig replayKey; the entry's door.unique), so any copy of it —
+//            A signed request is admitted once (WP-K12): its commit step states
+//            `kernel/unique/<what its signature covers>` (door.zig replayKey; the entry's
+//            door.unique), so any copy of it —
 //            another content-type parameter, version text or signature encoding — is refused at
 //            CHECK and at COMMIT. An entry logged before WP-K12 keeps its record's CID as its key
 //            (index.zig uniqueOf: door.received, else the entry's record).
@@ -74,7 +75,7 @@ const Value = cbor.Value;
 
 /// Runtime stage B (objects): a fact's content — the map a step states, {event: <name>, …fields},
 /// without `event`: the fields as they are, stored under their own hash. The name is not in it: it
-/// is in the update's list item {name, value: <link>} and in the index key, so one content under
+/// is in the step record's `stated` item {name, value: <link>} and in the index key, so one content under
 /// many names is one block. Nothing in it is the kernel's (no `kind`, no `app`): a field of any name
 /// is the app's own.
 pub fn contentOf(a: std.mem.Allocator, fact: Value) !Value {
@@ -86,7 +87,7 @@ pub fn contentOf(a: std.mem.Allocator, fact: Value) !Value {
     return rec.value();
 }
 
-/// Runtime stage B (objects): one item of a step's list of what it stated (its update's `emitted`),
+/// Runtime stage B (objects): one item of a step's list of what it stated (its step record's `stated`),
 /// {name, value: <the content's link>} — a list, in step order: a name may repeat, an item's version
 /// is the step's tick and its position (its index + 1: 0 is the step's own statement). The index keys
 /// a fact by the item's name and links the item's value.
@@ -99,7 +100,7 @@ pub fn itemValue(a: std.mem.Allocator, it: Item) !Value {
     return m.value();
 }
 
-/// An item as the update holds it, or null when it is not one.
+/// An item as the step record holds it, or null when it is not one.
 pub fn itemOf(v: Value) ?Item {
     if (v != .map) return null;
     return .{ .name = Value.str(v.get("name")) orelse return null, .value = Value.cidOf(v.get("value")) orelse return null };

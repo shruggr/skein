@@ -415,15 +415,13 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         return reply(a, null, out.invalid, null);
     }
     if (eq(u8, op, "start")) {
-        // Once per instance per host process: the log's entries beyond the latest step's committed and
-        // processed (a rebuild cut off), then what the latest step leaves due run (WP-K1: the writer
-        // open does neither).
+        // Once per instance per host process (scheduler.zig start): the log's entries beyond the
+        // latest step's committed and processed (a rebuild cut off) and what the latest step leaves
+        // due run, till nothing is due (WP-K1: the writer open does neither).
         r.start() catch |err| {
             if (r.failed != null) return replyFailed(a, err);
             return err;
         };
-        r.kick();
-        if (r.failed) |err| return replyFailed(a, err);
         return reply(a, .null, null, null);
     }
     if (eq(u8, op, "drain")) {
@@ -434,7 +432,7 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     if (eq(u8, op, "rebuild")) {
         // R-c4: the index rebuilt from the log (the writer's; a store in this format with a log):
         // the keys cleared in one write, then the log's entries from `log` back by `prev`, two
-        // writes each (scheduler.zig catchUp).
+        // writes each (scheduler.zig kick), till nothing is due.
         session.rebuild(se) catch |err| {
             if (se.rt.failed != null) return replyFailed(a, err);
             return err;

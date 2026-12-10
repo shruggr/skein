@@ -8,8 +8,8 @@
 //
 //   state(rec, len, out, cap) → n  (runtime stage B; was `emit`) a fact: dag-cbor {event: <a name
 //                                  under the app's>, …fields}. Its content — the map without
-//                                  `event` — is stored under its own hash; listed on the step's
-//                                  update (`emitted`, {name, value: <its link>}), it lands with the
+//                                  `event` — is stored under its own hash; listed in the step
+//                                  record (`stated`, {name, value: <its link>}), it lands with the
 //                                  step's write when the step ends without error. → the content's
 //                                  ID (its CID). A message to a key: refused (skein next). A step
 //                                  and its in-VM callees only
@@ -47,8 +47,8 @@
 //                                  `after`, the last per name with `latest`, the first `limit`. A
 //                                  read: a pure function of the log up to this step, plus the facts
 //                                  this step stated so far — its in-VM callees' too — at the versions
-//                                  its update will give them: exactly what the index answers once
-//                                  the update is written. With `source` (a check's or a read's):
+//                                  its step record will give them: exactly what the index answers once
+//                                  the step is written. With `source` (a check's or a read's):
 //                                  that source's rows [{name, version, cid, record}]
 //   read(path, len, out, cap) → n  (runtime stage B) a file's bytes by path: the first part names a
 //                                  head (the longest head name that is the path's first two
@@ -198,11 +198,11 @@ pub fn eventsQueryOfValue(q: Value) EventsQueryOf {
 }
 
 /// 0.8.0: a fact the running step stated, not yet in the index: its name, its position in the step
-/// (`i`: its index in the step's `emitted` + 1; 0 is the step's own statement), its content's CID.
+/// (`i`: its index in the step's `stated` + 1; 0 is the step's own statement), its content's CID.
 pub const PendingFact = struct { name: []const u8, i: i64, record: []const u8 };
 
-/// 0.8.0: the facts the running step emitted so far, at the versions its update will give them —
-/// the step's number `tick` (its update's `ord`), their `i` — each listed once (one per CID, in `i`
+/// 0.8.0: the facts the running step stated so far, at the versions its step record will give them —
+/// the step's tick, their `i` — each listed once (one per CID, in `i`
 /// order); `by_name`: name → indices into `facts`, in `i` order.
 pub const Pending = struct {
     tick: i64,

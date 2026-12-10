@@ -1,6 +1,5 @@
-// The kernel's index (issue #30; format 27, plan-facts-index R-c): what SQLite's
-// chains/updates/entries tables were, as ORDERED KEYS the store keeps beside its blocks and
-// pointers — the index operations of the storage interface (Backend: keyGet, keyRange, keyPut,
+// The kernel's index (issue #30; format 27, plan-facts-index R-c): ORDERED KEYS the store keeps
+// beside its blocks and pointers — the index operations of the storage interface (Backend: keyGet, keyRange, keyPut,
 // keyDel, keyClear; each engine does them its own way). Each query shape the scheduler asks is its
 // own map, a one-byte tag before the map's key, so that the question is a lookup, a range or a
 // prefix (numbers are 8-byte big-endian with the sign bit flipped, so they order as numbers; CIDs
@@ -46,8 +45,8 @@
 // `rollback` drops it all. A write refused (another writer stepped, or took the slot, first) wrote
 // nothing: `reload` takes in the stored position and the writer goes on.
 //
-// A step's own uncommitted changes are seen by its own reads: the overlay (key → value | deleted,
-// and a `cleared` mark) answers a point read first; a range read merges it over the store's rows.
+// A step's own uncommitted changes are seen by its own reads: the overlay (key → value | deleted)
+// answers a point read first; a range read merges it over the store's rows.
 //
 // REBUILD (`rebuildStart`, then the runtime's catch-up): one write clears the keys (and writes
 // `m‖format`), leaving `log` where it is; then the log's entries, found from `log` back by `prev`
@@ -161,75 +160,12 @@ pub const Map = enum(u8) {
     }
 };
 
-/// The store format this kernel writes (see the header): 2 = unsigned entries, keys as bytes (#33);
-/// 3 = messages as `mail` records, no envelopes, emits or outcomes (#40);
-/// 4 = recorded `http`/`libp2p` calls carry the host's attestation, the genesis its `attest` key (#62);
-/// 5 = every package a transport carries in is a `request` entry, the middleware stepped on it; sessions
-/// are records (head `sessions`); a message or event a middleware routes is unique by the `unique` map (#68);
-/// 6 = one outbound primitive, `emit` (#70, #67): a step's update lists the signed messages it emitted
-/// (`emitted`), no recorded `http`/`libp2p` calls and no attestations; the signer's answers are `oracle`
-/// records; the address book (head `peers`) names each recipient's transport; the genesis names no `attest` key;
-/// 7 = broadcast out is an event (#65); 8 = the kernel's four tables (#77); 9 = routes, filters, roles (#143);
-/// 10 = the BEEF envelope beside the pointer record (#146); 11 = the instance's step number (0.8.0);
-/// 12 = skein next (2026-11-13); 13 = skein next K2 and the chain stage (2026-11-30), WP-K4's `delivered`;
-/// 14 = the index as ordered keys beside the log (plan-facts-index, 2026-12-04): no state record and no
-/// index trees; the pointer `log` names the log's tip; an entry is written with its processing in one
-/// write; the signer's answers are pointers of their own. A store written before format 14 (a `state`
-/// pointer) is refused: this kernel does not read it.
-/// 15 = the chain slice (2026-12-05): no chain stage, no service events (`delivered` gone); every
-/// event entry is a ping naming what it read (door.read) and the `taken` map (tag `d`) keeps, per
-/// source and fact, the version taken; a request entry may name a transaction (door.tx).
-/// 16 = the handler is not part of the commit (design 2c, 2026-12-06): an entry is saved alone and
-/// processed in a write of its own; the entries processed are a stored key (`m‖cursor`), and an index
-/// may hold an entry not yet processed.
-/// 17 = one guard (design 2b-2, 2026-12-06): the processor's position — the entries processed and
-/// the step number — is the pointer `cursor`, moved "from what this writer loaded, only if still it"
-/// as `log` is; no `m‖cursor` or `m‖steps` key.
-/// 18 = the host's domain and network leave the genesis (David, 2026-12-07): a genesis names no
-/// `domain` (refused, log.zig gone_fields) and no `defaults.walletNetwork` from the host; a step's
-/// and a call's `self` is {handle, identity}. A store made before has a genesis naming its domain.
-/// 19 = no relationship table (David, 2026-12-07): the `edges` map (tag `e`) and the `edges` import
-/// are gone — who spends an output is the chain service's fact. A store made before holds `e` keys.
-/// 20 = a thread finishing is a fact (design 2d, David, 2026-12-07): a thread's update that finished
-/// or errored states `kernel/thread/<the thread>` in the event index (its record {state, update}, at
-/// the update's step number, after its own facts). A store made before lacks those keys.
-/// 21 = an admitted request is a kernel fact (design 2e, David, 2026-12-07): every admitted entry
-/// that came through the route table states `kernel/request/<its route's address>` {entry} when it is
-/// processed, at a step number of its own (the entry's CID for the thread); the answerer's origin
-/// carries `answers: <the entry>`. A store made before lacks those keys and numbers its steps otherwise.
-/// 22 = key work is a launched thread (design 6, David, 2026-12-07): no recorded signer answers (no
-/// `oracle` records, no `signer/` pointers, no update `calls`); a signing thread's origin carries
-/// `sign: <the frame>`, its request is the fact `kernel/sign/<the thread>` {thread}, and its answer
-/// is an entry at the kernel row `/kernel/sign` (door.sign: verified | failed | host). A store made
-/// before holds signer pointers and its steps' answers outside the log.
-/// 23 = the chain module (plan-chain-module.md 5.3.5, David, 2026-12-08): a BEEF is taken apart —
-/// `door.tx` = {beef: <its pointer record's CID (dag-cbor)>, txid}, its transactions, merkle nodes and
-/// pointer record blocks of the entry, no raw block; a ping takes the version AFTER the one taken
-/// (`door.read`), every version in order; `door.relied` [{source, name, version, cid}] names every
-/// fact the decision stood on (the chain recording's reliances, the fact rows a check read of
-/// another source). A store made before names raw BEEF blocks and records no reliances.
-/// 24 = the chain instance (plan-chain-instance.md section 11, David, 2026-12-08): a rejection is an
-/// entry at the chain instance's (handle `chain`) kernel row `/kernel/reject` (`kernel.reject`: no
-/// checks; `door.relied` the recording's reliances), honoured only there. A store made before holds the
-/// app `feedback` and rows naming the check `chain.reject`.
-/// 25 = host events (plan-host-events.md section 9, David, 2026-12-08): a step's service request is
-/// the kernel's fact `kernel/srv/<service>/<path>` {from, request}, listed on its update; a
-/// subscription is the request `kernel/srv/sub/<source>/<fact>` {route} (each statement one of its
-/// own; {route, end: true} ends it), and the `taken` map is keyed per route (`source ‖ 0 ‖ fact ‖ 0 ‖
-/// route`). A store made before holds `<app>/subscription/` facts and `taken` keys per source and fact.
-/// 26 = the step model (runtime stage A, 2026-12-10): a thread is fields plus a class's methods; its
-/// origin names `class` and `arrival` (no `args`), its update `method`, `end` ({done} | {wait,
-/// method} | {failed}), `fields` and `stderr` (no `result`, `error`, `awaits`, `restsOn` or `kept`);
-/// the awaits keys come from a waiting tip's `end.wait`, and none rest on a fact's name; a door names
-/// `passed`. A store made before holds threads of the older shape.
-/// 27 = no hashes in an app's view (runtime stage B, 2026-12-10): a `kernel/thread/<id>` fact's
-/// record has no `update`, a `kernel/request/<route>` fact's no `entry`; an app's files are git trees
-/// at heads `<app>/<head>` it writes by path (no record-valued app heads); a fact's key ends in its
-/// version, `tick ‖ i` (stage S1: no thread; position 0 the step's own statement, its facts 1, 2, …).
-/// A store made before holds facts of the older shape. Stage S2 (2026-12-10), the format kept: every
-/// step stated under `kernel/step` and `kernel/thread/<T>` (the clock: no `cursor` pointer); the
-/// commit a step (`kernel/request`, `kernel/unique`, `kernel/taken` its statements); waits stated
-/// (`kernel/await/<S>`); no thread chains and no `l`, `u`, `p`, `t`, `r`, `a`, `d` maps; no entry `n`.
+/// The store format this kernel writes (see the header): the maps `c`, `h`, `v`, `o`, `m`; every
+/// step stated under `kernel/step` and `kernel/thread/<T>` at its version (tick, 0), its statements
+/// at (tick, 1, 2, …) — the commit step's `kernel/request`, `kernel/unique`, `kernel/taken`, a wait's
+/// `kernel/await/<S>`; `c` the tips of the head, dispatch and `on` chains only; an app's files git
+/// trees at heads `<app>/<head>`; the one pointer `log`. A store in any other format is refused
+/// (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
 pub const FORMAT: i64 = 27;
 
 /// Why a store in another format than FORMAT is refused (one written before format 14 included), one line.
@@ -275,8 +211,6 @@ pub const Index = struct {
     /// and values in `ov_arena`.
     overlay: std.StringHashMapUnmanaged(?[]u8) = .empty,
     ov_arena: std.heap.ArenaAllocator,
-    /// The write cleared every key first (a rebuild).
-    cleared: bool = false,
     /// The store's batch is open (opened at the write's first block or at its commit).
     batch: bool = false,
     pos: Pos = .{},
@@ -403,7 +337,7 @@ pub const Index = struct {
     fn changed(ix: *Index) bool {
         const p = ix.pos;
         const c = ix.committed;
-        return ix.overlay.count() > 0 or ix.cleared or !optEq(p.tip.get(), c.tip.get()) or p.tick != c.tick;
+        return ix.overlay.count() > 0 or !optEq(p.tip.get(), c.tip.get()) or p.tick != c.tick;
     }
 
     /// The write: the overlay into the batch; the one guard held (holdGuard) — by every write, one
@@ -418,7 +352,6 @@ pub const Index = struct {
         const s = ix.scratch();
         if (ix.changed() and ix.log_ptr.get() == null and ix.committed.tip.get() == null) try ix.metaPut("format", FORMAT);
         try ix.ensureBatch();
-        if (ix.cleared) try b.vt.keyClear(b.ctx);
         var it = ix.overlay.iterator();
         while (it.next()) |e| {
             if (e.value_ptr.*) |v| try b.vt.keyPut(b.ctx, e.key_ptr.*, v) else try b.vt.keyDel(b.ctx, e.key_ptr.*);
@@ -455,7 +388,6 @@ pub const Index = struct {
         ix.replay = false;
         ix.overlay.clearRetainingCapacity();
         _ = ix.ov_arena.reset(.retain_capacity);
-        ix.cleared = false;
         ix.resetScratch();
     }
 
@@ -470,7 +402,7 @@ pub const Index = struct {
     /// REBUILD, the first write: every key cleared and the format written, `log` left where it is (its
     /// guard the latest step loaded); the index then holds no step, and the log's entries are
     /// committed and processed again by the runtime from `log` back by `prev` (scheduler.zig
-    /// catchUp). The write is marked a replay (Backend.replay), as each of the catch-up's. Only on a
+    /// kick). The write is marked a replay (Backend.replay), as each of the catch-up's. Only on a
     /// store in this format with a log.
     pub fn rebuildStart(ix: *Index) !void {
         if (ix.read_only) return error.ReadOnly;
@@ -531,7 +463,6 @@ pub const Index = struct {
     fn mapGet(ix: *Index, a: std.mem.Allocator, m: Map, key: []const u8) !?Value {
         const k = try fullKey(a, m, key);
         if (ix.overlay.get(k)) |ov| return if (ov) |b| try cbor.decode(a, b) else null;
-        if (ix.cleared) return null;
         const b = (try ix.backend.vt.keyGet(ix.backend.ctx, a, k)) orelse return null;
         return try cbor.decode(a, b);
     }
@@ -576,7 +507,7 @@ pub const Index = struct {
             try mine.put(e.key_ptr.*, e.value_ptr.*);
             if (e.value_ptr.* == null) dels += 1;
         };
-        const rows: []KV = if (ix.cleared) &.{} else try ix.backend.vt.keyRange(ix.backend.ctx, a, flo, fhi, if (limit) |l| l + dels else 0, reverse);
+        const rows: []KV = try ix.backend.vt.keyRange(ix.backend.ctx, a, flo, fhi, if (limit) |l| l + dels else 0, reverse);
         var out = std.array_list.Managed(KV).init(a);
         for (rows) |r| if (!mine.contains(r.key)) try out.append(r);
         var mi = mine.iterator();

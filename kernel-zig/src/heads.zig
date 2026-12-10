@@ -52,7 +52,9 @@ pub fn ownerOf(name: []const u8) []const u8 {
     return name[0 .. std.mem.indexOfScalar(u8, name, '/') orelse name.len];
 }
 
-/// `thread` null: moved by the genesis (a system tree, issue #4) or by a kernel operation (#77), not by a thread.
+/// Who moved it: the thread whose step did (a kernel command's and the genesis's step included) and
+/// the entry it ran under. `thread` null: the dispatch table's updates by a kernel command's step
+/// (scheduler.zig `route`, `claim`) name none.
 pub const By = struct { thread: ?[]const u8, input: []const u8, at: i64 };
 
 pub fn advanceHead(a: std.mem.Allocator, s: Store, name: []const u8, tree: []const u8, by: By) ![]const u8 {

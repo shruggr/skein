@@ -154,7 +154,7 @@ pub const Peers = struct {
     wallet: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, frame: []const u8) anyerror![]u8 = null,
     say: ?*const fn (ctx: *anyopaque, line: []const u8) void = null,
     /// 0.9.1: a monotonic clock (ns), read around a step only for the duration on its log line —
-    /// never into an update, a record, an event, the in-step clock or anything a replay reads.
+    /// never into a step record, a record, an event, the in-step clock or anything a replay reads.
     now_ns: ?*const fn (ctx: *anyopaque) u64 = null,
     /// The chain module's reads (chain_peer.zig): a dag-cbor request → the host's answer, or its
     /// failure text. Absent: this host has no chain.
@@ -238,9 +238,9 @@ pub const Runtime = struct {
     /// (nothing of it written); from then on this runtime writes nothing more — `kick` does nothing,
     /// and COMMIT (and the host's start, drain and append) answer it until the kernel is closed.
     failed: ?anyerror = null,
-    /// Catching up (a rebuild under way, index.zig): the entries are the log's own, committed and
-    /// processed once already — each write is marked a replay to the store (plan-host-events.md
-    /// section 11).
+    /// Catching up (kick found the log ahead of its steps: a rebuild under way, index.zig): the
+    /// entries are the log's own, committed and processed once already — each write is marked a
+    /// replay to the store (plan-host-events.md section 11).
     replaying: bool = false,
 
     stepping: std.StringHashMap(void),
@@ -357,16 +357,17 @@ pub const Runtime = struct {
         rt.genesis = try logm.genesisOf(rt.life.allocator(), rt.store);
     }
 
-    /// Start-up (plan 2.9): the log's entries beyond the latest step's (a rebuild cut off) committed
-    /// and processed; then the caller kick()s — what the latest step leaves due runs.
+    /// Start-up (plan 2.9): kick — the log's entries beyond the latest step's (a rebuild cut off)
+    /// committed and processed, what the latest step leaves due run — and then nothing is due
+    /// (settled: asserted, error.Due).
     pub fn start(rt: *Runtime) !void {
         var arena = std.heap.ArenaAllocator.init(rt.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         try rt.loadGenesis(); // (none yet if the index has no step: the genesis's step sets it)
         rt.started = true;
-        rt.catchUp();
-        if (rt.failed) |err| return err;
+        rt.kick();
+        try rt.settled(a);
         try rt.loadGenesis();
         if (try rt.genesisDone(a)) if ((try rt.store.chainTip(a, try dispatch.origin(a))) == null) return error.PredatesDispatch;
         const tick: i64 = if (try rt.store.latestStep(a)) |l| l.tick else 0;
@@ -499,7 +500,7 @@ pub const Runtime = struct {
     ///   `route` = the arrival's name is a live one (log.zig subOf) — else 403 ERR_NOT_SUBSCRIBED
     ///   (none, or that one ends the route);
     /// - the version it delivers, read from its source (`events` with `source`): the version AFTER the
-    ///   one this route took last (the `taken` map, per source, fact and route), so every version is
+    ///   one this route took last (its latest `kernel/taken/<source>/<fact>/<route>`), so every version is
     ///   taken by each route, in order, each its own entry (plan-chain-module 5.1 D73); with none
     ///   taken, the fact's latest (Q-E) — none, or no such source: 404 ERR_NO_FACT; no version after
     ///   the one taken: 409 ERR_NOT_NEWER.
@@ -596,7 +597,7 @@ pub const Runtime = struct {
             var scheme: ?[]const u8 = null;
             if (logm.isSigned(rec)) {
                 // WP-K12: a signed request admitted already — keyed on what its signature covers
-                // (door.zig replayKey), so a re-encoded copy is the same request: refused (the `unique` map).
+                // (door.zig replayKey), so a re-encoded copy is the same request: refused (its `kernel/unique/<key>`).
                 const uk = (try doorm.replayKey(a, rec)) orelse rc;
                 if (try latestFact(a, store, try logm.uniqueFactName(a, uk))) |_| return .{ .refused = refusal(409, "ERR_REPLAYED", "this signed request is admitted already (a request signed once is admitted once)") };
                 const w: ?doorm.Signer = if (rt.peers.wallet) |f| .{ .ctx = rt.peers.ctx, .call = f } else null;
@@ -1040,18 +1041,13 @@ pub const Runtime = struct {
     /// saved on its own; the entry and, for the thread it opened, that thread's answer returned. The host calls CHECK then COMMIT; the READY package is the host's to carry
     /// between them (the host is the kernel's one driver, as it is for the genesis).
     pub fn commit(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
-        // A rebuild cut off: the log's own entries beyond the latest step's are processed first
-        // (kick: catchUp), before anything is appended behind them.
         if (rt.failed) |err| return .{ .failed = .{ .err = err } };
-        // What is due runs first (base 2.2 step 3), then nothing is: the commit asserts it, and a
-        // breach fails (never built around).
-        rt.kick();
+        // What is due runs first (base 2.2 step 3) — the log's own entries beyond the latest step's
+        // (a rebuild cut off) committed and processed, what the latest step leaves due run — then
+        // nothing is: the commit asserts it (settled), and a breach fails (never built around).
         // WP-K2: a leftover's write failed: nothing of this COMMIT is in the log.
-        if (rt.failed) |err| return .{ .failed = .{ .err = err } };
-        if (try rt.dueStep(a)) |_| {
-            rt.failed = error.Due;
-            return .{ .failed = .{ .err = error.Due } };
-        }
+        rt.kick();
+        rt.settled(a) catch |err| return .{ .failed = .{ .err = err } };
         try rt.loadGenesis();
         if (rt.genesis == null) return .{ .invalid = "commit: no genesis" };
         if (ready != .map or !std.mem.eql(u8, Value.str(ready.get("kind")) orelse "", "ready")) return .{ .invalid = "commit: want the READY package CHECK made ({kind: \"ready\", …})" };
@@ -1318,7 +1314,7 @@ pub const Runtime = struct {
     /// program), or, an answer to a waiting thread (the `sign` row), that thread's next step. It
     /// states `kernel/request/<route>`, `kernel/unique/<hex>` (a signed request) and
     /// `kernel/taken/…` (a ping), and ends "continue, wait for nothing", naming the handler's method
-    /// (`start`, `kernel.<op>`, `kernel.genesis`, or the waiting end's). Also a rebuild's (catchUp),
+    /// (`start`, `kernel.<op>`, `kernel.genesis`, or the waiting end's). Also a rebuild's (kick),
     /// from the entry alone. The thread it opened, or null (an answer: it opened none).
     fn commitStep(rt: *Runtime, a: std.mem.Allocator, entry: []const u8, e: Value) !?[]const u8 {
         const at = logm.stampOf(e.get("time")).?.ms();
@@ -1414,18 +1410,61 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ the loop
 
-    /// Write 2 (design 2c): what the latest step leaves due runs — the thread its "continue now" end
-    /// names, every step that sets off — saved on its own; a write the guard refused (another writer
-    /// stepped first) is dropped, the position taken in again, and what is then due runs. First the
-    /// log's entries beyond the latest step's (a rebuild cut off: catchUp).
+    /// What is due runs, until nothing is (nothingDue): one loop. Each round, what the latest step
+    /// leaves due runs (write 2: processDue — the thread its "continue now" end names, every step
+    /// that sets off, saved on its own); else, the log holding entries beyond the latest step's
+    /// entry (a rebuild cut off), the next of them is committed (write 1: its commit step). A
+    /// write the guard refused (another writer stepped first) is dropped, the position taken in
+    /// again, and the loop goes round. It ends when nothing is due, or stopped, or failed. A kick
+    /// that finds the log ahead of its steps is a catch-up: the log's own entries, committed and
+    /// processed once already, so each of its writes from then on is a replay (`replaying`: the
+    /// store numbers and reports none of it, plan-host-events.md section 11) and nothing is
+    /// answered.
     pub fn kick(rt: *Runtime) void {
         if (!rt.started or rt.stopped or rt.failed != null or rt.draining) return;
-        rt.catchUp();
+        defer rt.replaying = false;
         while (rt.failed == null and !rt.stopped) {
-            if (!rt.processDue()) return;
-            if (rt.lostGuard()) continue;
-            return;
+            var arena = std.heap.ArenaAllocator.init(rt.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            // The genesis, once a step is there (the position taken in may hold its step now).
+            rt.loadGenesis() catch |err| {
+                rt.failed = err;
+                return;
+            };
+            const entries = rt.behind(a) catch |err| {
+                rt.failed = err;
+                return;
+            };
+            if (entries.len > 0) rt.replaying = true;
+            if (!rt.processDue()) {
+                if (rt.failed != null) return;
+                if (entries.len == 0) return; // nothing is due
+                const e = rt.getOrNotFound(a, entries[0]) catch |err| {
+                    rt.failed = err;
+                    return;
+                };
+                if (rt.commitStep(a, entries[0], e)) |_| {} else |err| rt.failed = err;
+                rt.save();
+            }
+            if (rt.failed != null and !rt.lostGuard()) return;
         }
+    }
+
+    /// Nothing is due: (a) the latest step's entry (`in`) is the log's tip — no log and no step:
+    /// nothing either (behind) — and (b) the latest step does not end "continue now" (dueStep).
+    fn nothingDue(rt: *Runtime, a: std.mem.Allocator) !bool {
+        if ((try rt.behind(a)).len > 0) return false;
+        return (try rt.dueStep(a)) == null;
+    }
+
+    /// After a kick: its failure, or nothing due — asserted (error.Due on a breach, kept: this
+    /// kernel writes nothing more).
+    fn settled(rt: *Runtime, a: std.mem.Allocator) !void {
+        if (rt.failed) |err| return err;
+        if (try rt.nothingDue(a)) return;
+        rt.failed = error.Due;
+        return error.Due;
     }
 
     /// One write 2: false when nothing is due (no write made).
@@ -1505,46 +1544,6 @@ pub const Runtime = struct {
             return false;
         };
         return true;
-    }
-
-    /// Start-up and rebuild (plan 2.9, 2.10): each entry the log holds after the latest step's (its
-    /// `in`) — found from `log` back by `prev` — committed (its commit step) and processed again,
-    /// each its own two writes: the log's own entries, committed and processed once already, so they
-    /// state again exactly what they stated, and nothing is answered. Each write is a replay
-    /// (`replaying`): the store numbers and reports none of it (plan-host-events.md section 11).
-    pub fn catchUp(rt: *Runtime) void {
-        if (rt.failed != null or rt.stopped) return;
-        var arena = std.heap.ArenaAllocator.init(rt.gpa);
-        defer arena.deinit();
-        const entries = rt.behind(arena.allocator()) catch |err| {
-            rt.failed = err;
-            return;
-        };
-        if (entries.len == 0) return;
-        rt.replaying = true;
-        defer rt.replaying = false;
-        for (entries) |c| {
-            if (rt.stopped) return;
-            var ea = std.heap.ArenaAllocator.init(rt.gpa);
-            defer ea.deinit();
-            const a = ea.allocator();
-            const e = rt.getOrNotFound(a, c) catch |err| {
-                rt.failed = err;
-                return;
-            };
-            if (rt.commitStep(a, c, e)) |_| {} else |err| rt.failed = err;
-            rt.save();
-            if (rt.failed != null) {
-                // Another writer carried the rebuild on first: its position taken in.
-                _ = rt.lostGuard();
-                return;
-            }
-            _ = rt.processDue();
-            if (rt.failed != null) {
-                _ = rt.lostGuard();
-                return;
-            }
-        }
     }
 
     /// The log's entries after the latest step's entry, from `log` back by `prev`, in log order
@@ -2981,7 +2980,7 @@ pub const Runtime = struct {
 
     /// The `state` import (runtime stage B; was `emit`, #65, #119; SPEC 5): a fact {event: <a name
     /// under the stating app's>, …fields}. Its content — the map without `event` (log.zig contentOf)
-    /// — is stored under its own hash; listed on the update as {name, value: <its link>}, it lands
+    /// — is stored under its own hash; listed in the step record's `stated` as {name, value: <its link>}, it lands
     /// with the step's write; no signature, no signer call. It answers the content's ID (R3: "ID in,
     /// ID back"). A message to a key is out of this cut (SPEC 5): refused.
     fn hState(imp: *program.Imports, msg: []const u8) program.Err![]const u8 {
@@ -3027,7 +3026,7 @@ pub const Runtime = struct {
     /// `kernel/srv/<service>/<path>` under its own name (log.zig srvFact): its content {from: <the
     /// calling app>, request: <the record passed>} — `from` the app of
     /// the program running now (the thread's, or an in-VM callee's), never set by the caller. Listed
-    /// on the update like a stated fact, so a replay and a rebuild derive it from the log as they
+    /// in the step record's `stated` like a stated fact, so a replay and a rebuild derive it from the log as they
     /// derive stated facts; its version is the step's tick and its position. No permission check: any
     /// installed app may ask any service, and the kernel knows no list of services. No answer, no
     /// thread. Only the shape is refused: the service one name segment, not empty; the path not
@@ -3052,11 +3051,11 @@ pub const Runtime = struct {
         return listFact(st, name, c);
     }
 
-    /// List the content `c` under `name` on the update: again whenever the name's latest fact in
+    /// List the content `c` under `name` in the step's `stated`: again whenever the name's latest fact in
     /// this step is another content — "a later fact of the same name replaces the earlier one", so a
     /// step stating A, B, A under one name ends with A — and not again while it is the name's latest
     /// (A, A lists once). Each name its own: one content under two names is listed under both. The
-    /// step's own `facts` reads see it (0.8.0, at the version its update gives it). `c`.
+    /// step's own `facts` reads see it (0.8.0, at the version its step record gives it). `c`.
     fn listFact(st: *StepState, name: []const u8, c: []const u8) program.Err![]const u8 {
         const g = try st.fact_names.getOrPut(name);
         if (!g.found_existing) g.value_ptr.* = .empty;
@@ -3117,7 +3116,7 @@ pub const Runtime = struct {
 
     /// The `facts` import (runtime stage B; was `events`): the fact index read (program.zig
     /// eventsRead); 0.8.0: with the facts this step (and its in-VM callees, one list) stated so
-    /// far, at the versions its update will give them. Each row's `id` is handed to the step (R3).
+    /// far, at the versions its step record will give them. Each row's `id` is handed to the step (R3).
     fn hFacts(imp: *program.Imports, query: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
         const a = st.a;

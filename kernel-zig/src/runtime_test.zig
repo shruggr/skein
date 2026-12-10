@@ -19,6 +19,7 @@ const authfetch = @import("authfetch.zig");
 const signer = @import("signer.zig");
 const session = @import("session.zig");
 const dispatch = @import("dispatch.zig");
+const heads = @import("heads.zig");
 const brc100 = @import("brc100");
 const chain_peer = @import("chain_peer.zig");
 const chainlib = @import("chain");
@@ -59,6 +60,9 @@ const Mem = struct {
     /// Design 2c, test only: the next write that moves no pointer (an entry's processing, write 2) is
     /// refused with this error.
     refuse_processing: ?anyerror = null,
+    /// Test only: the write that would be committed when `commits` reaches this count is refused
+    /// (error.Disk): its writer stops there (WP-K2).
+    refuse_after: ?usize = null,
     /// This batch moved `log`.
     moved_log: bool = false,
     /// Design 2c, test only: the writes committed, counted.
@@ -150,6 +154,11 @@ const Mem = struct {
             m.refuse_processing = null;
             m.keys.rollback();
             return e;
+        };
+        if (m.refuse_after) |n| if (m.commits == n) {
+            m.refuse_after = null;
+            m.keys.rollback();
+            return error.Disk;
         };
         try m.keys.commit();
         m.commits += 1;
@@ -838,9 +847,7 @@ const World = struct {
         const rt2 = try scheduler.Runtime.init(w.gpa, w.store(), w.run, w.rt.peers);
         w.rt.deinit();
         w.rt = rt2;
-        rt2.started = true;
-        rt2.catchUp();
-        if (rt2.failed) |err| return err;
+        try rt2.start();
         try testing.expectEqual(calls, w.wallet.calls);
         try expectCaughtUp(w.a(), w.store());
     }
@@ -1579,6 +1586,110 @@ test "R-c4: a rebuild cut off after its clear is finished by the next writer's f
     k.close();
     try testing.expectEqualStrings(want, try keyDump(a, mem2.backend()));
     try testing.expectEqual(calls, w.wallet.calls); // the signer was never asked
+}
+
+/// A world with a few entries, a READY made for one more, and then the rebuild's clear (index.zig
+/// rebuildStart): the log is ahead of its steps (none).
+fn clearedWorld(tag: []const u8) !struct { w: *World, ready: Value, entries: usize, commits: usize } {
+    const w = try world(true);
+    errdefer w.deinit();
+    const a = w.a();
+    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", try std.fmt.allocPrint(a, "{s}1", .{tag})));
+    _ = try w.arrive(try plain(a, "/passed", "raw"));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", try std.fmt.allocPrint(a, "{s}2", .{tag})));
+    const c = try w.rt.check(a, try w.arrival(try plain(a, "/passed", "late"), 0));
+    const entries = try logLen(a, w.store());
+    {
+        const ix = try index.Index.init(testing.allocator, w.mem.backend(), false);
+        defer ix.deinit();
+        _ = try ix.load();
+        try ix.rebuildStart();
+    }
+    return .{ .w = w, .ready = c.ready, .entries = entries, .commits = w.mem.commits };
+}
+
+test "stage S2 follow-up: a rebuild carried on by two writers — A's catch-up write loses the guard to B, which stopped midway (two entries stepped); A's COMMIT first finishes the rebuild, then appends; the keys equal a clean replay's and a rebuild's" {
+    const x = try clearedWorld("rb");
+    const w = x.w;
+    defer w.deinit();
+    const a = w.a();
+    // A and B open at the same position: no step, the whole log behind.
+    var ka = Kern{ .run = w.run };
+    try testing.expect((try ka.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    var kb = Kern{ .run = w.run };
+    try testing.expect((try kb.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    // B carries the rebuild on: two entries, each committed and processed (four writes); its fifth
+    // write fails and B stops.
+    w.mem.refuse_after = w.mem.commits + 4;
+    try testing.expectError(error.Disk, kb.rt().start());
+    kb.close();
+    try testing.expectEqual(x.commits + 4, w.mem.commits);
+    try testing.expect(!(try dueNow(a, w.store())));
+    // A (its position loaded before B's writes) COMMITs: its first catch-up write is refused by
+    // the guard; it takes B's position in and goes on, every entry behind caught up, before its own
+    // entry is appended.
+    const lost0 = lostLines(w);
+    const out = try ka.rt().commit(a, x.ready);
+    try testing.expect(out == .committed);
+    try testing.expect(lostLines(w) > lost0);
+    try testing.expectEqual(x.entries + 1, try logLen(a, ka.store()));
+    try expectCaughtUp(a, ka.store());
+    try testing.expect(!(try dueNow(a, ka.store())));
+    ka.close();
+    try w.rt.store.reload();
+    try expectStepInvariant(a, w.store());
+    try w.expectReplayAndRebuildSame();
+}
+
+test "stage S2 follow-up: a COMMIT on a writer whose log is ahead of its steps appends nothing before they are caught up — a stopped writer (its kick runs nothing) fails error.Due, nothing written; a running one commits and processes every entry behind first, its own entry's commit step after all of theirs" {
+    const x = try clearedWorld("ah");
+    const w = x.w;
+    defer w.deinit();
+    const a = w.a();
+    {
+        var k = Kern{ .run = w.run };
+        try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+        defer k.close();
+        k.rt().stop();
+        const out = try k.rt().commit(a, x.ready);
+        try testing.expect(out == .failed and out.failed.err == error.Due and out.failed.entry == null);
+        try testing.expectEqual(x.commits, w.mem.commits);
+        try testing.expectEqual(x.entries, try logLen(a, k.store()));
+        try testing.expect((try k.store().latestStep(a)) == null);
+    }
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    const out = try k.rt().commit(a, x.ready);
+    try testing.expect(out == .committed);
+    const s = k.store();
+    // Every entry behind has its steps (its commit step, its processing) before the new entry's
+    // first step (its commit step).
+    var seen = std.StringHashMap(void).init(a);
+    var reached = false;
+    for (try s.events(a, .{ .name = logm.STEP_FACT })) |r| {
+        const in = Value.cidOf((try s.get(a, r.record)).?.get("in")).?;
+        if (std.mem.eql(u8, in, out.committed.entry)) {
+            reached = true;
+            break;
+        }
+        try seen.put(in, {});
+    }
+    try testing.expect(reached);
+    try testing.expectEqual(x.entries, seen.count());
+    try expectCaughtUp(a, s);
+    try expectStepInvariant(a, s);
+}
+
+/// The lines saying a write was refused by the one guard (a condition lost: another writer stepped
+/// first).
+fn lostLines(w: *World) usize {
+    var n: usize = 0;
+    for (w.lines.items) |l| if (std.mem.indexOf(u8, l, "condition of the write lost") != null) {
+        n += 1;
+    };
+    return n;
 }
 
 test "plan-host-events 11: a rebuild marks every one of its writes a replay — the clearing write and two per entry (its commit step, its processing); no ordinary write, before it or after it, is marked" {
@@ -3077,6 +3188,12 @@ test "T1 (G4, Q-T3): a wait is the step's output — the step's emits and launch
     // The wait names the launched thread; the head `resumed` moves is moved by the second step only.
     try testing.expectEqualSlices(u8, Value.cidOf(u[0].get("launched").?.array[0]).?, Value.cidOf(u[0].get("end").?.get("continue").?.get("wait").?.array[0]).?);
     try testing.expectEqualStrings("resumed", Value.str(u[0].get("end").?.get("continue").?.get("method")).?);
+    // The head's move names who made it: the thread and the entry of the second step (G4: the
+    // attribution a head update carries, {thread, input}).
+    const hu = (try w.store().get(a, (try w.store().chainTip(a, try heads.headOrigin(a, "next/after-await"))).?)).?;
+    try testing.expectEqualSlices(u8, c.thread.?, Value.cidOf(hu.get("thread")).?);
+    try testing.expectEqualSlices(u8, Value.cidOf(u[1].get("in")).?, Value.cidOf(hu.get("input")).?);
+    try testing.expectEqualStrings("next", Value.str(hu.get("owner")).?);
     var after = cbor.MapBuilder.init(a);
     try after.put("after", S("resumed"));
     try testing.expectEqualSlices(u8, try cbor.encode(a, after.value()), (try w.fileAt("next/after-await/v")).?);

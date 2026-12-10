@@ -125,12 +125,9 @@ pub const VTable = struct {
     /// write's commit then lands with the chain's or not at all (error.ConditionLost: a condition of
     /// the write lost, nothing written).
     chainPart: *const fn (ctx: *anyopaque, part: []const u8) anyerror!void,
-    /// The chain slice: the version of `fact` from `source` this instance last took at the event
-    /// route `route` (a ping entry's door.read and its name) and the entry that took it; null: none
-    /// taken there (plan-host-events.md section 9: the mark is per route).
     /// 0.5.2: the subscriptions to `name` exactly (index.zig `on`), in the order they were made.
     subscribers: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![]Subscriber,
-    /// The open write is a rebuild's (scheduler.zig catchUp): its commit marks it a replay to the
+    /// The open write is a rebuild's (scheduler.zig kick): its commit marks it a replay to the
     /// store (index.zig Backend.replay: no number, nothing reported).
     replay: *const fn (ctx: *anyopaque) void,
 };

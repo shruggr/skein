@@ -1,7 +1,7 @@
 # kernel-zig
 
-The skein kernel in Zig: the block store, the input log, the index (IPLD maps in the store and one
-state record), the scheduler, the kernel's tables (objects, heads, the route table, the grants),
+The skein kernel in Zig: the block store, the input log, the index (ordered keys beside the
+blocks), the scheduler, the kernel's tables (objects, heads, the route table, the grants),
 the WASI preview1 imports and the `skein` imports. It builds for `wasm32-freestanding`: the wasm
 kernel the Go host embeds (gohost/kernelwasm), its engine and store the host's imports. Its unit
 tests run natively, programs on wasmtime's C API, stores in memory. The same log gives the same
@@ -12,15 +12,26 @@ store, a route table with roles, and programs. An arrival earns its entry in one
 SENDER is proven (a signed request: `brc104` or `signed`, door.zig) or its CONTENT is proven (its
 row's checks: the chain service's `chain.beef`, a proof check). Two kernel calls: CHECK (reads only;
 signature, row, role gate, checks; a refusal writes nothing; a read row answers; else READY) and
-COMMIT (format 17, design 2c and 2b-2: WRITE 1, the blocks and the entry saved alone at the next slot,
-with its transaction, nothing of the handler run; its conditions are what the check read — the
-instance's own keys exactly as another source's or the chain's, noted by the host and read again by
-the store's commit — one lost is `again` (store: check again), the slot taken first by another
-writer is `again` (slot: the same READY placed again, no check), only the append undone; then WRITE 2
-in the same turn: the entry processed as scheduler work, the handler's runnable steps run and saved
-on their own, the processor's `cursor` moved only if still where this writer had it, the answer
-returned when the request's thread completes; a write 2 that fails leaves the entry recorded and
-unprocessed — ERR_NOT_PROCESSED — for the next writer).
+COMMIT (design 2c and 2b-2). Every step is a fact: its record `{thread, in, at, vars_in?, method,
+stated: [{name, value}], launched, vars?, end, fuel, stderr?}` is stated under `kernel/step` and
+`kernel/thread/<its thread>` at its version (tick, 0), what it stated at (tick, 1), (tick, 2), …;
+the tick is the latest `kernel/step`'s + 1. An end is `{done: <link>}`, `{failed: <link to {kind,
+message}>}`, or `{continue: {wait: [threads], method}}` — `wait: []` is "continue now", and `from:
+"door"` waits for an answer from outside. COMMIT first runs what is due (the log's entries beyond
+the latest step's entry, a rebuild cut off, and a latest step that ends "continue now"), and appends
+only when nothing is. Then WRITE 1: the blocks and the entry saved alone at the next slot, with its
+transaction and its COMMIT STEP (method `kernel.commit`: it states `kernel/request/<route>`, a
+signed request's `kernel/unique/<key>`, a ping's `kernel/taken/<source>/<fact>/<route>`, and ends
+"continue now" naming the handler's method — or, an answer to a waiting thread, that thread's next
+step); its conditions are what the check read — the instance's own keys exactly as another source's
+or the chain's, noted by the host and read again by the store's commit — one lost is `again`
+(store: check again), the slot taken first by another writer is `again` (slot: the same READY
+placed again, no check). Then WRITE 2 in the same turn: what the commit step left due runs — the
+handler's step, every step that sets off — saved on its own; the answer returned when the thread the
+entry opened has one. Every write holds THE ONE GUARD: the latest `kernel/step` it loaded is still
+the latest; a write refused by it wrote nothing, and the writer takes the stored position in and
+goes on. A write 2 that fails leaves the entry recorded and its processing due — ERR_NOT_PROCESSED —
+for the next writer.
 The row's handler runs directly — an app's
 class (the request's thread) or a kernel operation (objects, head, route, grant, claim, sign; reject only in the chain instance) that
 returns data. THE STEP MODEL (format 26): a thread is a kernel-held object of a CLASS, fields and
@@ -186,15 +197,17 @@ imports in `program.zig`):
   else the call fails and says why. One content under many names is one block. `facts(query)` (was
   `events`) answers rows `{name, version: {tick, i}, record, id}`, no `cid` (`id` the content's; a `source`
   lookup's rows are unchanged, with no `id`). The index entry `v ‖ name ‖ 0 ‖ tick ‖ i` links
-  the content (stage S1: a fact's version is the instance's step number that stated it and its
-  position in that step — 0 the step's own statement, `kernel/thread/<id>`, `kernel/request/…`,
-  `kernel/sign/…`; 1, 2, … what the step stated — no thread; `after` takes a version; the step's
-  random is seeded by the entry, the thread and the tick, a launched thread's nonce is
-  `<tick>.<k>`; an update holds no `step` count). A step's update lists what it stated in `emitted` as items `{name, value: <content
-  link>}` in order (a name may repeat; the version's `i` is the position + 1; a name is listed again only when its
-  latest in the step differs). The kernel's facts: `kernel/thread/<id>` `{state}`,
-  `kernel/request/<address>` `{}`, `kernel/sign/<id>` `{thread}`, `kernel/srv/<service>/<path>`
-  `{from, request}`. Checks and read handlers are handed no `id`.
+  the content: a fact's version is the tick of the step that stated it and its position in that
+  step — 0 the step's own record (under `kernel/step` and `kernel/thread/<id>`); 1, 2, … what the
+  step stated, in order; `after` takes a version; the step's random is seeded by the entry, the
+  thread and the tick, a launched thread's nonce is `<tick>.<k>`. A step record lists what it
+  stated in `stated` as items `{name, value: <content link>}` in order (a name may repeat; the
+  version's `i` is the position + 1; a name is listed again only when its latest in the step
+  differs). The kernel's facts: `kernel/step` and `kernel/thread/<id>` (the step record),
+  `kernel/request/<address>` `{}`, `kernel/unique/<key, hex>` (a link to the entry),
+  `kernel/taken/<source>/<fact, hex>/<route, hex>` (a link to the ping's read), `kernel/await/<S>`
+  (a link to the opening of a thread that waits on S), `kernel/sign/<id>` `{thread}`,
+  `kernel/srv/<service>/<path>` `{from, request}`. Checks and read handlers are handed no `id`.
 - **Gone**: `get`, `put`, `putblock`, `head`, `advance`, `emit`, `events`. A program importing one
   still links (as any unknown `skein` import) and the call answers 52. The callee input has no `step`;
   the plain call has no `pending` (no write cache: nothing is put).
@@ -214,7 +227,7 @@ What this kernel adds for the chain app (shruggr/skein-chain), which since #79 h
   import are gone (FORMAT 19); who spends an output is the chain service's
   fact. (The unregistered 0xb3 `bitcoin-merkle` of #29 is gone.)
 - **Plain entries** (`log.zig`, `scheduler.zig` `processEvent`):
-  `{kind: "log", n, prev, time, box, event}`, the `event` kind of the
+  `{kind: "log", prev, time, box, event}`, the `event` kind of the
   entry encoding (genesis | mail | event+box | request+transport; none
   signed). The host admits one per event from its wiring (a header from a
   feed, a proof from the broadcaster; `admitEvent` in src/host/router.ts), with the record
@@ -235,9 +248,9 @@ What this kernel adds for the chain app (shruggr/skein-chain), which since #79 h
   "metanet handles envelope"]`, key `send`, counterparty anyone, over the
   record without `signature`; a recorded call, `signer.zig`): replay serves
   that call when the log holds it for that very record (`oldEnvelope`) —
-  read, never written. `nonce` is sha256(thread ‖ step ‖ index)[0..16]. The update
-  (`{state, step, ord, input, at, fuel, method, end, fields?, emitted?, launched, heads, stderr}`)
-  lists it in `emitted` only if the step did not error, and it goes out only then: a `mailbox`
+  read, never written. `nonce` is sha256(thread ‖ step ‖ index)[0..16]. The step
+  record (`{thread, in, at, method, stated, launched, end, fuel, …}`)
+  lists it in `stated` only if the step did not error, and it goes out only then: a `mailbox`
   recipient's by a delivery thread the kernel launches (the messagebox program, args `{message,
   transport: "mailbox"}`), a `local` or `libp2p` recipient's handed to the host after
   commit (the serve notice `emit {message, body, transport, address}`). No thread waits on a
@@ -322,73 +335,35 @@ docs/BOOTSTRAP.md). The kernel adds only this:
 
 ## The index (issue #30)
 
-The store is a key→bytes map of blocks, two pointers — `log` (the log's tip) and `cursor` (the
-processor's position and the instance's step number) — and ordered index keys, one map per query
-shape, a one-byte tag before each key (`index.zig`, its header is the authority; format 26):
+The store is a key→bytes map of blocks, one pointer — `log` (the log's tip; each entry names its
+`prev`) — and ordered index keys, one map per query shape, a one-byte tag before each key
+(`index.zig`, its header is the authority; format 27):
 
 | map | key → value | answers |
 |---|---|---|
-| `log` | n → entry | `logFrom(n)` (a range), genesis |
-| `unique` | a signed request record's CID → entry | duplicate admission |
-| `chains` | origin → {tip, seq, kind?} | `chainTip`, `chainAppend` |
-| `updates` | origin ‖ seq → update | `chainUpdates` (a prefix) |
-| `threads` | at ‖ origin | every thread (the witness) |
-| `resting` | ord ‖ origin | threads not finished, in the order of their tips' step numbers |
-| `awaits` | thread ‖ at ‖ origin | a waiting thread under each thread its tip's wait (`end.wait`) names |
-| `heads` | name → tree | `head` |
-| `events` | name ‖ 0 ‖ tick ‖ i → record | the facts, by name and version |
-| `taken` | source ‖ 0 ‖ fact ‖ 0 ‖ route → {version, entry} | the chain slice's pings |
-| `on` | name ‖ 0 ‖ seq → update | the `on` subscriptions |
-| `meta` | "format" → the format | the index's format |
+| `chains` (`c`) | origin → {tip, seq, kind?} | the tips of the head, dispatch and `on` chains (threads are no chains: their steps are facts) |
+| `heads` (`h`) | name → tree | `head` |
+| `events` (`v`) | name ‖ 0 ‖ tick ‖ i → content | the facts, by name and version: every step (`kernel/step`, `kernel/thread/<T>`), and every statement — `kernel/request`, `kernel/unique`, `kernel/taken`, `kernel/await`, `kernel/sign`, `kernel/srv`, an app's |
+| `on` (`o`) | name ‖ 0 ‖ seq → update | the `on` subscriptions |
+| `meta` (`m`) | "format" → the format | the index's format |
 
-Keys: numbers 8-byte big-endian with the sign bit flipped; binary CIDs
-(prefix-free, so concatenations split); strings uvarint-length-prefixed. A
-node is the dag-cbor array `[left, [[key, value, right]…]]` (CIDv1,
-dag-cbor, sha2-256, as every record). A key's level is the leading zero
-5-bit groups of sha2-256(key), so nodes hold ~32 keys. The tree is
-**canonical** — one tree per set of pairs, whatever the insertion or
-deletion order (unit-tested with shuffled puts and interleaved deletes) —
-so a map's root is a function of its contents and the state record is a
-function of the log. The derivation is `sqlite.ts`'s, key for key.
+A thread's state is its latest `kernel/thread/<T>`; the instance's clock is the latest
+`kernel/step`'s tick; nothing takes a tick without a step.
 
-**Commits.** Changes go to a working state; new nodes wait in memory. At each
-log append the log maps' nodes and a state record are written (the entry is
-durable before the provider hears back; the other maps as last committed);
-after each processed entry, and at the end of `start` and of a drain,
-every map's new nodes, the cursor and the state record are written in one
-transaction and the pointer moves. Only the nodes the new roots reach are
-written (intermediate versions within an entry are dropped). A crash loses
-at most the unprocessed entry's derived changes, which reprocessing
-recomputes (same CIDs).
+Keys: numbers 8-byte big-endian with the sign bit flipped; binary CIDs (prefix-free, so
+concatenations split); strings uvarint-length-prefixed. The keys are a function of the log: a
+replay and a rebuild hold the same keys as the index kept up to date entry by entry.
 
-**Per-entry cost** (measured over every replay in the suite): 2.5–7.5 new
-index nodes per log entry (0.6–4.2 KiB), plus two state records (~0.5 KiB
-each: one at admission, one after processing). A put writes at most the
-nodes on one root-to-leaf path: log₃₂(n)+1 levels, ~5 at 2M keys. Replay
-time is unchanged within noise (e.g. the generated `run` store: 1.36 s
-before, 1.21–1.35 s after; `kurt/runtime.db.pre-replies` 0.57 s → 0.59–0.62
-s): the wasm runs dominate.
+**Commits.** Each write is one batch: its blocks, its index keys, the hold of the one guard (the
+latest `kernel/step` it loaded), and — write 1 only — the move of `log`, all or nothing. Write 1
+saves the entry with its commit step; write 2 saves what that left due. A crash between them leaves
+the commit step's processing due, which the next writer runs (same CIDs). A kick works until nothing
+is due: the latest step's entry is the log's tip and the latest step does not end "continue now".
 
-**Older stores.** A file in the format before #30 (this kernel's before #30,
-or the deleted TS runtime's) has no state record: it is imported from its tables —
-the log from `entries`, each chain from its origin and `updates`, the cursor
-from `meta` — through the same derivation, so the import and the
-incremental path reach the same state CID (the suite checks it on every
-replay). Opened for writing, the state record is written and the old tables
-are renamed `legacy_*`; opened read only (a replay's source, `dump`), the
-import stays in memory. A store whose old index is stale is refused (nothing
-rebuilds it any more: `skein-dev rebuild` went with the TS runtime, #55).
-
-**From TypeScript** (`src/runtime/index-store.ts`): a read-only `Store` over
-the maps (the pointer re-read on every call, so it follows a live kernel),
-used by the explorer and `skein-dev` (`rebuild` is refused on such a store:
-the kernel keeps its index); and `buildIndex`, the same maps built
-canonically in TypeScript — equiv checks it reaches the kernel's state CID,
-and that every explorer page renders the same over the TS and the Zig
-replays' files. The wallet (the SDK's `wallet`, #29) uses `mst.zig` as the SDK module `mst`
-of its own for its index maps (inside the VM). **Not yet:** pruning old
-spine nodes and state records; a cache bound (decoded nodes are dropped at
-every commit).
+**Older stores.** A store in any other format than this kernel's is refused; nothing is imported
+or migrated. **Rebuild**: one write clears the keys (leaving `log`), then the log's entries, from
+`log` back by `prev`, are committed and processed again, two writes each, each marked a replay;
+cut off midway, the next writer's first kick carries on.
 
 ### Headers (plan-facts-index step 3)
 
@@ -414,8 +389,7 @@ package as received and no filter runs); then the row's `filter`
 `mailFilter`). The entry written is the admission, `door: {verified?,
 filter?, beefs?, bodies?}` and the package as the door hands it back, or a
 refusal, `refused: {stage: "middleware" | "filter", reason, status,
-code?}`, which runs nothing (`processRequest`); `answer` answers a refusal
-at once (`{state: "refused", refused}`). The front door's step trusts
+code?}`, which runs nothing (`processRequest`). The front door's step trusts
 `door.verified` and verifies only an entry written before the door.
 
 The `beef` filter (`door.zig`, `beef.zig`): every byte string in the
@@ -443,30 +417,26 @@ A request entry (`{request: <record>, transport}`, `log.zig`) launches the
 transport's middleware as the request's thread (`scheduler.zig`
 `processRequest`, `middlewareOf`: the genesis's `middleware[transport]`,
 else its front door for `http`, `libp2p` and `local`), origin `{kind: "thread",
-program, class, arrival: {request: <link>} | {firing: {name, value: <link>}}, version? (an `on` thread's: the stating statement's
-`{tick, i}`), answers?, input: <entry>, at, nonce?}` — so `requestThread(entry)` finds it again. Its steps run on
+program?, class?, arrival: {request: <link>} | {firing: {name, value: <link>}}, version? (an `on` thread's: the stating statement's
+`{tick, i}`), answers?, input: <entry>, at, nonce?}` (a kernel command's and the genesis's: no
+program; a signing thread's: `sign` in its place). Its steps run on
 `callFuelLimit`, read `match` — the dispatch row the kernel matched for the request (#115, `putMatch`:
 http by `route` and the claimed `x-bsv-auth-identity-key`, exact then longest prefix; libp2p by topic or
 protocol (exact) and the peer's key, else, for a topic no row is at, the app's subscription, #119), or for http `refused` (`path` | `session` | `sender`) — (and, first,
 `seen`; a genesis before #115, which carries `reads`, also `dispatch` and `reads`), and what their
-stdout lists in `admit` is routed after the step (`routeAdmits`; a message
-or `p2p` event once: `markUnique`, the `unique` map). A step waits on threads by its output
+stdout lists in `admit` is routed after the step (`routeAdmits`). A step waits on threads by its output
 (`{wait: [thread CIDs], method}`); when every one is at rest the method runs on a `continuation`
 arrival with their outcomes, in the wait's order.
 
-`answer {entry, wait: ms}` → `{thread, state: "finished", answer: bytes}` |
-`{thread, state: "errored", error}` when the request's thread comes to rest
-for good — at once if it has; else the frame is parked, and the thread's fact
-`kernel/thread/<thread>` (design 2d: stated in the write that holds the thread's last update; the
-host's store reports it with that write's other facts once the write is saved, plan-host-events.md
-section 9; never for a write rolled back, nor again for a rebuild's write, a replay) wakes it,
-the response read with the `answer` op — or, `wait` ms on, `{thread?, state}` as
-it stands (`waiting`, or `pending`: not processed yet). `serve`'s poll sleeps
-until the earliest parked bound. The host holds a synchronous client on it
-(`src/host/frontdoor.ts`).
+`answer <thread>` → `{answer?}`: once the thread's latest step ended, its answer — done: the
+handler's `{status, type?, headers?, body}` (a kernel command's answer); failed: a 500 with its
+error — none while it has not. The host's front holds a waiting request: each step of the thread is
+stated under `kernel/thread/<thread>` in the write that holds it, and the host's store reports it
+once the write is saved (plan-host-events.md section 9; never for a write rolled back, nor for a
+replay); the front reads the answer again at each, until its wait ends (then 202).
 
 Design 2e: every admitted entry is also a fact, `kernel/request/<its route's address>`, stated
-when it is processed (its content is `{}`: no hash; at position 0 of a step number of its own); the thread that answers is its route's handler's (origin `answers: <the entry>`),
+by its commit step (its content is `{}`: no hash); the thread that answers is its route's handler's (origin `answers: <the entry>`),
 and an app's `on` of the name runs as a reaction with no claim on the answer (docs/VM.md).
 
 ### Calls (issue #40)
@@ -602,7 +572,7 @@ still open them.
 | `store.zig`, `sqlite.zig`, `sqlite_store.zig` | the store interface; the SQLite file as blocks, pointers and the index keys (an older format refused, nothing of it read) |
 | `any_store.zig`, `migrate.zig` | either backend for serve and the tools (a SQLite file or a RocksDB set; an `lmdb:` spec refused); `skein-kernel migrate` (a file into a RocksDB set) |
 | `rocksdb_store.zig`, `host.zig` | the one-process kernel (#158): the RocksDB backend (a set of one database, its gate, a call's committed `View`); `skein-kernel host` (the I/O thread, the worker pool and run queue, the host-read socket) |
-| `index.zig`, `mst.zig`, `dump.zig` | the index as ordered keys beside the log (format 25, plan-host-events.md section 9 — a step's service request the kernel's fact `kernel/srv/<service>/<path>`, a subscription the request `kernel/srv/sub/<source>/<fact>`, the `taken` map keyed per route `source ‖ 0 ‖ fact ‖ 0 ‖ route`; format 19 — no relationship table, no `edges` map; format 18 — the genesis names no `domain`, the host's domain and network being no instance's facts; format 17, design 2b-2 — the processor's position the guarded pointer `cursor`; format 16, design 2c — an entry saved before its processing; format 15 since the chain slice — the `taken` map; format 14, plan-facts-index step 2: `tag ‖ map key`, the pointer `log`, no state record); the Merkle search tree; `skein-kernel dump` |
+| `index.zig` | the index as ordered keys beside the log (format 27: the maps `c`, `h`, `v`, `o`, `m`; every step a fact under `kernel/step` and `kernel/thread/<T>`; the one pointer `log`; the one guard, the latest `kernel/step`) |
 | `log.zig`, `heads.zig`, `dispatch.zig`, `programs.zig`, `syscalls.zig` | `log.ts`, `records.ts`, `heads.ts`, the dispatch table (#77; `src/runtime/dispatch.ts` reads it), `programs.ts`, `syscalls.ts` |
 | `engine.zig`, `engine_wasmtime.zig` | the engine interface; wasmtime behind compile/run/one host callback; traps in classes every engine can report (`Trap`); the fuel meter (#5) |
 | `engine_host.zig`, `wasm_store.zig`, `wasm.zig`, `wasm_fuel.zig` | the wasm kernel the Go host embeds: the host's engine, the host's stores, preview1 only, the exported ABI, fuel by instrumentation |
