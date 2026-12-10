@@ -4,7 +4,7 @@ package host
 // embedded in the binary, gohost/hostimage, or Config.HostImage): its image carries the claim row, so
 // it is born unclaimed and whoever claims it is root. Create, stop, start and remove are signed
 // requests to it; its host app states ONE fact per handle, `host/instance/<handle>` {handle, state:
-// running | stopped | removed, image, root, at, request}; list and "which instances is this key root
+// running | stopped | removed, image, root, at}; list and "which instances is this key root
 // of" are its reads. The host follows those facts and makes the hosting match them:
 //
 //   running   the instance made when it is not (from the configured image the fact names, Config.Images,
