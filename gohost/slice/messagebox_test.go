@@ -155,12 +155,11 @@ func mbHarness(t *testing.T, node, script, origin, modules, oneSat string) mbOut
 // ------------------------------------------------------------------ the event index
 
 type mbRow struct {
-	name   string
-	s, i   int64
-	thread cid.Cid
-	at     string // the place, "<s>.<i>" (rows carry no cid since format 27)
-	id     string // the in fact's messageId (E2)
-	rec    map[string]any
+	name    string
+	tick, i int64
+	at      string // the version, "<tick>.<i>" (rows carry no cid since format 27)
+	id      string // the in fact's messageId (E2)
+	rec     map[string]any
 }
 
 func mbRows(t testing.TB, v any) []mbRow {
@@ -172,11 +171,11 @@ func mbRows(t testing.TB, v any) []mbRow {
 	var out []mbRow
 	for _, x := range xs {
 		m := x.(map[string]any)
-		p := m["place"].(map[string]any)
+		p := m["version"].(map[string]any)
 		rec, _ := m["record"].(map[string]any)
 		id, _ := rec["messageId"].(string)
-		s, i := p["s"].(int64), p["i"].(int64)
-		out = append(out, mbRow{name: m["name"].(string), s: s, i: i, thread: p["thread"].(cid.Cid), at: fmt.Sprintf("%d.%d", s, i), id: id, rec: rec})
+		tick, i := p["tick"].(int64), p["i"].(int64)
+		out = append(out, mbRow{name: m["name"].(string), tick: tick, i: i, at: fmt.Sprintf("%d.%d", tick, i), id: id, rec: rec})
 	}
 	return out
 }
@@ -197,7 +196,7 @@ func cidStrings(t testing.TB, v any) []string {
 
 func same(a, b []string) bool { return strings.Join(a, ",") == strings.Join(b, ",") }
 
-// mbAck: the one ack fact of a box, its floor the place of `at`, `acked` exactly ids, `above` empty.
+// mbAck: the one ack fact of a box, its floor the version of `at`, `acked` exactly ids, `above` empty.
 func mbAck(t testing.TB, q func(map[string]any) []mbRow, keyHex, box string, at mbRow, ids []string) mbRow {
 	t.Helper()
 	acks := q(map[string]any{"name": mbName("ack", keyHex, box)})
@@ -206,8 +205,8 @@ func mbAck(t testing.TB, q func(map[string]any) []mbRow, keyHex, box string, at 
 	}
 	r := acks[0].rec
 	f, ok := r["floor"].(map[string]any)
-	if !ok || f["s"] != at.s || f["i"] != at.i || f["thread"] != at.thread {
-		t.Fatalf("%s: floor %v, want the place of %s (%d, %d)", box, r["floor"], at.at, at.s, at.i)
+	if !ok || len(f) != 2 || f["tick"] != at.tick || f["i"] != at.i {
+		t.Fatalf("%s: floor %v, want the version of %s (%d, %d)", box, r["floor"], at.at, at.tick, at.i)
 	}
 	if got := cidStrings(t, r["acked"]); !same(got, ids) {
 		t.Fatalf("%s: acked %v, want %v", box, got, ids)
@@ -255,8 +254,8 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 		}
 		a1 := mbAck(t, q, r.B, "inbox", inbox[0], r.Inbox[:1])
 		a2 := mbAck(t, q, r.B, "box two", two[0], r.BoxTwo)
-		if a1.s != a2.s || a1.i == a2.i {
-			t.Fatalf("%s: the two ack facts are not one request's (one step): (%d, %d) (%d, %d)", r.Install, a1.s, a1.i, a2.s, a2.i)
+		if a1.tick != a2.tick || a1.i == a2.i {
+			t.Fatalf("%s: the two ack facts are not one request's (one step): (%d, %d) (%d, %d)", r.Install, a1.tick, a1.i, a2.tick, a2.i)
 		}
 		// Hosted = the onboard app's key fact: B's and K's (K's after its refusal), one message to K.
 		if !strings.Contains(r.Late, "HTTP 403 (ERR_ACCOUNT_REQUIRED)") {
@@ -265,8 +264,8 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 		mbHostedFact(t, q, r.B, 1)
 		k := mbHostedFact(t, q, r.K, 1)
 		toK := q(map[string]any{"name": mbName("in", r.K, "inbox")})
-		if len(toK) != 1 || toK[0].s <= k.s {
-			t.Fatalf("%s: K's in facts %v (its key fact at s %d)", r.Install, toK, k.s)
+		if len(toK) != 1 || toK[0].tick <= k.tick {
+			t.Fatalf("%s: K's in facts %v (its key fact at tick %d)", r.Install, toK, k.tick)
 		}
 		facts += 5 + 1
 	}

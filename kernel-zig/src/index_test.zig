@@ -305,7 +305,7 @@ fn emitting(a: std.mem.Allocator, at: i64, input: []const u8, emitted: []const l
     return m.value();
 }
 
-test "index: the event index (0.5.0) — facts by name and place; prefix, after, limit, latest; committed and reopened, the same" {
+test "index: the event index (0.5.0) — facts by name and version; prefix, after, limit, latest; committed and reopened, the same" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -335,13 +335,15 @@ test "index: the event index (0.5.0) — facts by name and place; prefix, after,
     try std.testing.expectEqual(@as(usize, 2), x.len);
     try std.testing.expectEqualSlices(u8, x1, x[0].record);
     try std.testing.expectEqualSlices(u8, x2, x[1].record);
-    try std.testing.expectEqual(@as(i64, 1), x[0].place.s);
-    try std.testing.expectEqual(@as(i64, 0), x[0].place.i);
-    try std.testing.expectEqualSlices(u8, t1, x[0].place.thread);
-    try std.testing.expectEqual(@as(i64, 3), x[1].place.s);
+    // Stage S1: the version is the tick and the position (1: the step's first statement; 0 is the
+    // step's own); no thread.
+    try std.testing.expectEqual(@as(i64, 1), x[0].version.tick);
+    try std.testing.expectEqual(@as(i64, 1), x[0].version.i);
+    try std.testing.expectEqual(@as(i64, 3), x[1].version.tick);
+    try std.testing.expectEqual(@as(i64, 1), x[1].version.i);
     // An exact name is not a prefix: amm/pool/x does not take amm/pool/xy (none here) nor amm/pool.
     try std.testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "amm/pool" })).len);
-    // A prefix: every name it starts, newest last (by place, not by name).
+    // A prefix: every name it starts, newest last (by version, not by name).
     const pool = try s.events(a, .{ .name = "amm/pool/", .prefix = true });
     try std.testing.expectEqual(@as(usize, 3), pool.len);
     try std.testing.expectEqualSlices(u8, x1, pool[0].record);
@@ -359,14 +361,14 @@ test "index: the event index (0.5.0) — facts by name and place; prefix, after,
     const latest = try s.events(a, .{ .name = "amm/", .prefix = true, .latest = true });
     try std.testing.expectEqual(@as(usize, 3), latest.len);
     try std.testing.expectEqualSlices(u8, x2, latest[2].record);
-    // after: strictly after a place; limit: the first n.
-    const after = try s.events(a, .{ .name = "amm/pool/", .prefix = true, .after = pool[0].place });
+    // after: strictly after a version; limit: the first n.
+    const after = try s.events(a, .{ .name = "amm/pool/", .prefix = true, .after = pool[0].version });
     try std.testing.expectEqual(@as(usize, 2), after.len);
     try std.testing.expectEqualSlices(u8, y1, after[0].record);
-    const one = try s.events(a, .{ .name = "amm/pool/", .prefix = true, .after = pool[0].place, .limit = 1 });
+    const one = try s.events(a, .{ .name = "amm/pool/", .prefix = true, .after = pool[0].version, .limit = 1 });
     try std.testing.expectEqual(@as(usize, 1), one.len);
     try std.testing.expectEqualSlices(u8, y1, one[0].record);
-    try std.testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "amm/pool/", .prefix = true, .after = pool[2].place })).len);
+    try std.testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "amm/pool/", .prefix = true, .after = pool[2].version })).len);
 
     // Committed and reopened: the same answers.
     try s.commit();
@@ -375,7 +377,7 @@ test "index: the event index (0.5.0) — facts by name and place; prefix, after,
     _ = try ix2.load();
     try sameRows(all, try ix2.store().events(a, .{ .name = "", .prefix = true }));
     try sameRows(latest, try ix2.store().events(a, .{ .name = "amm/", .prefix = true, .latest = true }));
-    try sameRows(one, try ix2.store().events(a, .{ .name = "amm/pool/", .prefix = true, .after = pool[0].place, .limit = 1 }));
+    try sameRows(one, try ix2.store().events(a, .{ .name = "amm/pool/", .prefix = true, .after = pool[0].version, .limit = 1 }));
 }
 
 fn sameRows(want: []const storem.EventRow, got: []const storem.EventRow) !void {
@@ -383,7 +385,7 @@ fn sameRows(want: []const storem.EventRow, got: []const storem.EventRow) !void {
     for (want, got) |w, g| {
         try std.testing.expectEqualStrings(w.name, g.name);
         try std.testing.expectEqualSlices(u8, w.record, g.record);
-        try std.testing.expectEqual(std.math.Order.eq, program.placeOrder(w.place, g.place));
+        try std.testing.expectEqual(std.math.Order.eq, program.versionOrder(w.version, g.version));
     }
 }
 
@@ -417,20 +419,21 @@ test "events (0.8.0): a step's own facts, read before its update, are exactly wh
     const p2 = try putV(s, a, try evRec(a, "y", 2));
     const p3 = try putV(s, a, try evRec(a, "x", 3));
     const facts = [_]program.PendingFact{
-        .{ .name = "amm/pool/x", .i = 0, .record = p1 },
-        .{ .name = "amm/pool/y", .i = 1, .record = p2 },
-        .{ .name = "amm/pool/x", .i = 2, .record = p3 },
+        .{ .name = "amm/pool/x", .i = 1, .record = p1 },
+        .{ .name = "amm/pool/y", .i = 2, .record = p2 },
+        .{ .name = "amm/pool/x", .i = 3, .record = p3 },
     };
     var by = std.StringHashMap(std.ArrayListUnmanaged(u32)).init(a);
     try by.put("amm/pool/x", .{ .items = @constCast(&[_]u32{ 0, 2 }), .capacity = 2 });
     try by.put("amm/pool/y", .{ .items = @constCast(&[_]u32{1}), .capacity = 1 });
-    const pd = program.Pending{ .s = 5, .thread = t1, .facts = &facts, .by_name = &by };
-    const pd_scan = program.Pending{ .s = 5, .thread = t1, .facts = &facts };
+    const pd = program.Pending{ .tick = 5, .facts = &facts, .by_name = &by };
+    const pd_scan = program.Pending{ .tick = 5, .facts = &facts };
 
     const committed_x = try s.events(a, .{ .name = "amm/pool/x" });
-    const mid = storem.Place{ .s = 5, .i = 0, .thread = t1 };
+    // Position 0 of the running step: after every committed fact, before the step's own.
+    const mid = storem.Version{ .tick = 5, .i = 0 };
     var qs = std.array_list.Managed(storem.EventsQuery).init(a);
-    for ([_]bool{ false, true }) |latest| for ([_]?usize{ null, 1, 2, 3 }) |limit| for ([_]?storem.Place{ null, committed_x[0].place, mid }) |after| {
+    for ([_]bool{ false, true }) |latest| for ([_]?usize{ null, 1, 2, 3 }) |limit| for ([_]?storem.Version{ null, committed_x[0].version, mid }) |after| {
         try qs.append(.{ .name = "amm/pool/x", .latest = latest, .limit = limit, .after = after });
         try qs.append(.{ .name = "amm/pool/y", .latest = latest, .limit = limit, .after = after });
         try qs.append(.{ .name = "amm/pool/", .prefix = true, .latest = latest, .limit = limit, .after = after });
@@ -446,10 +449,10 @@ test "events (0.8.0): a step's own facts, read before its update, are exactly wh
     try std.testing.expectEqual(@as(usize, 4), before[0].len);
     try std.testing.expectEqualSlices(u8, x5, before[0][1].record);
     try std.testing.expectEqualSlices(u8, p3, before[0][3].record);
-    try std.testing.expectEqual(@as(i64, 2), before[0][3].place.i);
-    try std.testing.expectEqual(@as(i64, 5), before[0][3].place.s);
+    try std.testing.expectEqual(@as(i64, 3), before[0][3].version.i);
+    try std.testing.expectEqual(@as(i64, 5), before[0][3].version.tick);
 
-    // The update is written: the index now holds them at the same places, and answers the same.
+    // The update is written: the index now holds them at the same versions, and answers the same.
     _ = try s.chainAppend(a, t1, try emitting(a, 14, e5, &.{ item("amm/pool/x", p1), item("amm/pool/y", p2), item("amm/pool/x", p3) }));
     for (qs.items, before) |q, b| try sameRows(try s.events(a, q), b);
     // Nothing pending: exactly the index.
@@ -794,11 +797,11 @@ test "index (WP-K4): the events read seeks to `after` for one name — the same 
         try std.testing.expect(every.len > 0);
         var cut: usize = 0;
         while (cut <= every.len) : (cut += 1) {
-            const after: ?storem.Place = if (cut == 0) null else every[cut - 1].place;
+            const after: ?storem.Version = if (cut == 0) null else every[cut - 1].version;
             for ([_]?usize{ null, 1, 2, 5 }) |limit| {
                 // The reference: every event of the name, those strictly after `after`, the first `limit`.
                 var want = std.array_list.Managed(storem.EventRow).init(a);
-                for (every) |r| if (after == null or r.place.order(after.?) == .gt) try want.append(r);
+                for (every) |r| if (after == null or r.version.order(after.?) == .gt) try want.append(r);
                 const n = if (limit) |l| @min(l, want.items.len) else want.items.len;
                 try sameRows(want.items[0..n], try s.events(a, .{ .name = name, .after = after, .limit = limit }));
                 // latest with after: the last after it, if any.
@@ -808,20 +811,20 @@ test "index (WP-K4): the events read seeks to `after` for one name — the same 
         }
         // Paging by 2 from nothing: every event exactly once, in order.
         var got = std.array_list.Managed(storem.EventRow).init(a);
-        var after: ?storem.Place = null;
+        var after: ?storem.Version = null;
         while (true) {
             const page = try s.events(a, .{ .name = name, .after = after, .limit = 2 });
             if (page.len == 0) break;
             try got.appendSlice(page);
-            after = page[page.len - 1].place;
+            after = page[page.len - 1].version;
         }
         try sameRows(every, got.items);
     }
-    // An `after` that is no event's place (between two): the same as the reference.
+    // An `after` that is no event's version (between two): the same as the reference.
     const every = try s.events(a, .{ .name = "chain/watch/a/cb" });
-    const mid = storem.Place{ .s = every[2].place.s, .i = every[2].place.i + 1, .thread = every[2].place.thread };
+    const mid = storem.Version{ .tick = every[2].version.tick, .i = every[2].version.i + 1 };
     var want = std.array_list.Managed(storem.EventRow).init(a);
-    for (every) |r| if (r.place.order(mid) == .gt) try want.append(r);
+    for (every) |r| if (r.version.order(mid) == .gt) try want.append(r);
     try sameRows(want.items, try s.events(a, .{ .name = "chain/watch/a/cb", .after = mid }));
 }
 

@@ -18,8 +18,9 @@ import (
 
 // Design 2c (format 16): a COMMIT saves its entry alone (write 1), then processes it (write 2).
 
-// stepLines: a pool log that counts the kernel's step lines (`say`, at Debug): how often a
-// handler ran, whether or not its write was saved.
+// stepLines: a pool log that counts the kernel's step lines (`say`, at Debug; each, ended or
+// failed, carries the step's fuel: " · fuel <n>", scheduler.zig timing): how often a handler ran,
+// whether or not its write was saved.
 type stepLines struct {
 	mu sync.Mutex
 	n  int
@@ -27,7 +28,7 @@ type stepLines struct {
 
 func (h *stepLines) Enabled(context.Context, slog.Level) bool { return true }
 func (h *stepLines) Handle(_ context.Context, r slog.Record) error {
-	if strings.Contains(r.Message, " step ") {
+	if strings.Contains(r.Message, " · fuel ") {
 		h.mu.Lock()
 		h.n++
 		h.mu.Unlock()
@@ -127,7 +128,7 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 			}
 			var th map[string]any
 			if err := p.View(context.Background(), "a", func(c *Call) error {
-				r, err := c.Op("get", placeThread(fs[0]))
+				r, err := c.Op("get", threadOfFact(fs[0]))
 				if err == nil {
 					th, err = dagcbor.Map(r.OK)
 				}

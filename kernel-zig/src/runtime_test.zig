@@ -578,16 +578,16 @@ const World = struct {
     // plan-host-events.md section 9: the kernel hands no fact to the host — the host's store indexes
     // what a write saves. What the instance stated is read from its event index.
 
-    /// The instance's step number now: every fact stated later has a greater place `s`.
+    /// The instance's step number now: every fact stated later has a greater version `tick`.
     fn mark(w: *World) !i64 {
         return w.store().lastStep();
     }
 
-    /// Every fact the instance stated after the step number `since` (`mark`), in place order — the
+    /// Every fact the instance stated after the step number `since` (`mark`), in version order — the
     /// order it stated them.
     fn stated(w: *World, since: i64) ![]storem.EventRow {
         var out: std.ArrayListUnmanaged(storem.EventRow) = .empty;
-        for (try w.store().events(w.a(), .{ .name = "", .prefix = true })) |r| if (r.place.s > since) try out.append(w.a(), r);
+        for (try w.store().events(w.a(), .{ .name = "", .prefix = true })) |r| if (r.version.tick > since) try out.append(w.a(), r);
         return out.items;
     }
 
@@ -1760,7 +1760,7 @@ fn vsOf(a: std.mem.Allocator, xs: []const Value) ![]const u8 {
     return out.items;
 }
 
-test "B1: a fact emitted again in one step is listed again when its name's latest differs — A, B, A ends with A in the step's own read, the index (three places in order), a replay and a rebuild; A, A lists once (P4: with a stateId step)" {
+test "B1: a fact emitted again in one step is listed again when its name's latest differs — A, B, A ends with A in the step's own read, the index (three versions in order), a replay and a rebuild; A, A lists once (P4: with a stateId step)" {
     const w = try objWorld();
     defer w.deinit();
     const a = w.a();
@@ -1783,18 +1783,18 @@ test "B1: a fact emitted again in one step is listed again when its name's lates
     try testing.expectEqualSlices(u8, itemValue(em[0]), itemValue(em[2]));
     try testing.expect(!std.mem.eql(u8, itemValue(em[0]), itemValue(em[1])));
 
-    // The index after the commit: three rows, places (s, 0), (s, 1), (s, 2); the latest A.
+    // The index after the commit: three rows, versions (tick, 1), (tick, 2), (tick, 3); the latest A.
     const s = w.store();
     const all = try s.events(a, .{ .name = "next/ping" });
     try testing.expectEqual(@as(usize, 3), all.len);
     for (all, 0..) |r, i| {
-        try testing.expectEqual(all[0].place.s, r.place.s);
-        try testing.expectEqual(@as(i64, @intCast(i)), r.place.i);
+        try testing.expectEqual(all[0].version.tick, r.version.tick);
+        try testing.expectEqual(@as(i64, @intCast(i + 1)), r.version.i);
         try testing.expectEqualStrings(if (i == 1) "b" else "a", pingV(try s.get(a, r.record) orelse return error.NotFound));
     }
     const last = try s.events(a, .{ .name = "next/ping", .latest = true });
     try testing.expectEqual(@as(usize, 1), last.len);
-    try testing.expectEqual(@as(i64, 2), last[0].place.i);
+    try testing.expectEqual(@as(i64, 3), last[0].version.i);
     try testing.expectEqualStrings("a", pingV((try s.get(a, last[0].record)).?));
 
     // The subscription: stepped once per listing, three times, in order — its file ends as A's record.
@@ -1829,7 +1829,7 @@ test "B1: a fact emitted again in one step is listed again when its name's lates
     const all2 = try ix2.store().events(a, .{ .name = "next/ping" });
     try testing.expectEqual(@as(usize, 4), all2.len);
     try testing.expectEqualStrings("a", pingV((try ix2.store().get(a, all2[2].record)).?));
-    try testing.expectEqual(@as(i64, 2), all2[2].place.i);
+    try testing.expectEqual(@as(i64, 3), all2[2].version.i);
 }
 
 // ---------------------------------------------------------------- runtime stage B (objects): proofs P1-P5
@@ -2002,7 +2002,8 @@ test "runtime stage B (objects, P5): stateId of an ID not handed to the step is 
     const opened = try w.store().events(a, .{ .name = "next/opened" });
     try testing.expectEqual(@as(usize, 1), opened.len);
     try testing.expectEqualSlices(u8, Value.cidOf((try w.store().get(a, k.entry)).?.get("request")).?, opened[0].record);
-    try testing.expectEqualSlices(u8, k.thread.?, opened[0].place.thread);
+    // Stage S1: a version names no thread; the thread whose update has that tick stated it.
+    try testing.expectEqualSlices(u8, k.thread.?, (try threadAt(w.store(), a, opened[0].version.tick)).?);
 }
 
 test "skein next: on(name, fn) runs the app's function on each fact; on with no fn is refused" {
@@ -2609,7 +2610,7 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
     // The request's thread finished: its fact (design 2d) stated, once.
     const facts = try w.threadFactsSince(facts0);
     try testing.expectEqual(@as(usize, 1), facts.len);
-    const thread = facts[0].place.thread;
+    const thread = try threadOfFact(a, facts[0]);
     try testing.expectEqualSlices(u8, entry, Value.cidOf((try w.store().get(a, thread)).?.get("input")).?);
     {
         var k = Kern{ .run = w.run };
@@ -2860,7 +2861,7 @@ test "N1: a wait on two launched threads — the method runs once, when both are
     try testing.expect(Value.intOf(second[0].get("ord")).? < Value.intOf(first[0].get("ord")).?);
 }
 
-test "D15: the same record stated by two threads under one entry fires a subscriber twice — each `on` thread's origin names the place of the statement that fired it; its firing is {name, value: <link>} (objects: no copy, no launchedBy)" {
+test "D15: the same record stated by two threads under one entry fires a subscriber twice — each `on` thread's origin names the version of the statement that fired it; its firing is {name, value: <link>} (objects: no copy, no launchedBy)" {
     const w = try threadWorld();
     defer w.deinit();
     const a = w.a();
@@ -2871,9 +2872,10 @@ test "D15: the same record stated by two threads under one entry fires a subscri
     const stated = try w.store().events(a, .{ .name = "next/ping" });
     try testing.expectEqual(@as(usize, 2), stated.len);
     try testing.expectEqualSlices(u8, stated[0].record, stated[1].record);
-    try testing.expect(!std.mem.eql(u8, stated[0].place.thread, stated[1].place.thread));
+    // Two threads' statements: two steps, two ticks.
+    try testing.expect(stated[0].version.tick != stated[1].version.tick);
     var fired: usize = 0;
-    var threads_seen: [2][]const u8 = undefined;
+    var ticks_seen: [2]i128 = undefined;
     for (try w.store().threads(a)) |t| {
         var old = false;
         for (before) |b| {
@@ -2887,12 +2889,15 @@ test "D15: the same record stated by two threads under one entry fires a subscri
         try testing.expectEqual(@as(usize, 2), f.map.len);
         try testing.expectEqualStrings("next/ping", Value.str(f.get("name")).?);
         try testing.expectEqualSlices(u8, stated[0].record, Value.cidOf(f.get("value")).?);
-        threads_seen[fired] = Value.cidOf(o.get("place").?.get("thread")).?;
+        const v = o.get("version").?;
+        try testing.expectEqual(@as(usize, 2), v.map.len);
+        try testing.expect(o.get("place") == null);
+        ticks_seen[fired] = Value.intOf(v.get("tick")).?;
         try testing.expectEqualStrings("finished", Value.str((try tipValue(w, t)).get("state")).?);
         fired += 1;
     }
     try testing.expectEqual(@as(usize, 2), fired);
-    try testing.expect(!std.mem.eql(u8, threads_seen[0], threads_seen[1]));
+    try testing.expect(ticks_seen[0] != ticks_seen[1]);
     try w.expectReplayAndRebuildSame();
 }
 
@@ -3443,11 +3448,11 @@ test "WP-K9: events latest on one name reads the name's last key only — the sa
     try testing.expect(latest_reads * 2 < w.mem.rows - g1); // a whole read of the name reads its every key
     try testing.expectEqual(@as(usize, 1), last.len);
     try testing.expectEqualSlices(u8, all[299].record, last[0].record);
-    try testing.expectEqual(all[299].place.s, last[0].place.s);
-    // after a place before the last: the last; after the last itself: none.
-    const mid = try s.events(a, .{ .name = "next/ping", .latest = true, .after = all[150].place });
+    try testing.expectEqual(all[299].version.tick, last[0].version.tick);
+    // after a version before the last: the last; after the last itself: none.
+    const mid = try s.events(a, .{ .name = "next/ping", .latest = true, .after = all[150].version });
     try testing.expectEqualSlices(u8, all[299].record, mid[0].record);
-    try testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "next/ping", .latest = true, .after = all[299].place })).len);
+    try testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "next/ping", .latest = true, .after = all[299].version })).len);
     // a name with none, and a name that is a prefix of another (no NUL in names: next/pin ≠ next/ping).
     try testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "next/pin", .latest = true })).len);
 }
@@ -3478,11 +3483,11 @@ test "WP-S2: events with limit on one name read the page, not the name — the f
     try testing.expectEqual(@as(usize, 5), page.len);
     for (page, all[0..5]) |x, y| try testing.expectEqualSlices(u8, y.record, x.record);
     // past `after`: the next page; past the end: the rest; past the last: none.
-    const next = try s.events(a, .{ .name = "next/ping", .limit = 5, .after = all[99].place });
+    const next = try s.events(a, .{ .name = "next/ping", .limit = 5, .after = all[99].version });
     for (next, all[100..105]) |x, y| try testing.expectEqualSlices(u8, y.record, x.record);
     try testing.expectEqual(@as(usize, 5), next.len);
-    try testing.expectEqual(@as(usize, 2), (try s.events(a, .{ .name = "next/ping", .limit = 5, .after = all[297].place })).len);
-    try testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "next/ping", .limit = 5, .after = all[299].place })).len);
+    try testing.expectEqual(@as(usize, 2), (try s.events(a, .{ .name = "next/ping", .limit = 5, .after = all[297].version })).len);
+    try testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "next/ping", .limit = 5, .after = all[299].version })).len);
     try testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "next/pin", .limit = 5 })).len);
 }
 
@@ -3510,14 +3515,14 @@ test "WP-S2: events — every after × limit × latest over one name, and the pr
             .prefix = by_prefix,
             .latest = latest,
             .limit = lim,
-            .after = if (af) |x| all[x].place else null,
+            .after = if (af) |x| all[x].version else null,
         });
         try testing.expectEqual(want.len, got.len);
         for (got, want) |x, y| {
             try testing.expectEqualSlices(u8, y.record, x.record);
             try testing.expectEqualStrings(y.name, x.name);
-            try testing.expectEqual(y.place.s, x.place.s);
-            try testing.expectEqual(y.place.i, x.place.i);
+            try testing.expectEqual(y.version.tick, x.version.tick);
+            try testing.expectEqual(y.version.i, x.version.i);
         }
     };
 }
@@ -3716,7 +3721,7 @@ test "skein next (WP-K12): a `signed` request is admitted once — its other-S c
 // `events` with a `source`: another instance (its handle) or `chain`, through the host's gate (here
 // the test Mem's `sources`). The chain's facts as the host writes them: `v ‖ name ‖ 0 ‖ version`, the
 // version an 8-byte big-endian counter per fact from 1; another instance's: its own index, the
-// version its place key. A check, a read and a kernel call read a source; a step is refused it.
+// version its own key tail, tick ‖ i (stage S1: 16 bytes). A check, a read and a kernel call read a source; a step is refused it.
 
 fn be8(a: std.mem.Allocator, n: u64) ![]u8 {
     const b = try a.alloc(u8, 8);
@@ -3821,8 +3826,8 @@ test "chain slice (K-2): events with source — the chain's facts and another in
     try testing.expectEqual(@as(usize, 2), pre.len);
     try testing.expectEqualStrings("chain/tip", pre[0].get("name").?.string);
     try testing.expectEqualStrings("chain/tx/ab", pre[1].get("name").?.string);
-    // A place is no source's `after`; an unknown source is answered.
-    try testing.expect((try srcCall(w, try query(a, &.{ .{ "source", S("chain") }, .{ "name", S("chain/tip") }, .{ "after", try query(a, &.{.{ "s", cbor.int(1) }}) } }))).get("error") != null);
+    // An own version ({tick, i}) is no source's `after`; an unknown source is answered.
+    try testing.expect((try srcCall(w, try query(a, &.{ .{ "source", S("chain") }, .{ "name", S("chain/tip") }, .{ "after", try query(a, &.{ .{ "tick", cbor.int(1) }, .{ "i", cbor.int(0) } }) } }))).get("error") != null);
     try testing.expectEqualStrings("facts: source nobody: no such source", (try srcCall(w, try query(a, &.{ .{ "source", S("nobody") }, .{ "name", S("x") } }))).get("error").?.string);
     try testing.expect((try srcCall(w, try query(a, &.{ .{ "source", S("a/b") }, .{ "name", S("x") } }))).get("error") != null);
     // A read row.
@@ -3832,11 +3837,11 @@ test "chain slice (K-2): events with source — the chain's facts and another in
     // A check: what it saw (its refusal names it).
     const c = try w.check(try plain(a, "/srccheck", ""));
     try testing.expectEqualStrings("rows 3 chain/tx/ab", c.refused.reason);
-    // Another instance: the peer's own facts, its place key the version.
+    // Another instance: the peer's own facts, its own key tail (tick ‖ i) the version.
     _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "pp1"));
     const pr = (try srcCall(w, try query(a, &.{ .{ "source", S("peer") }, .{ "name", S("next/ping") } }))).get("rows").?.array;
     try testing.expectEqual(@as(usize, 1), pr.len);
-    try testing.expect(Value.bytesOf(pr[0].get("version")).?.len > 16); // s ‖ i ‖ thread
+    try testing.expectEqual(@as(usize, 16), Value.bytesOf(pr[0].get("version")).?.len); // tick ‖ i
     try testing.expectEqualSlices(u8, before, try w.tip());
 }
 
@@ -4248,7 +4253,7 @@ test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer com
     try testing.expectEqualSlices(u8, try be8(a, 3), (try w.store().taken(a, "chain", tx, "next/heard")).?.version);
 }
 
-test "chain slice (K-4): a ping from another instance — its fact's version is its place; taken the same way" {
+test "chain slice (K-4): a ping from another instance — its fact's version is its own key tail (tick ‖ i); taken the same way" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -4257,7 +4262,7 @@ test "chain slice (K-4): a ping from another instance — its fact's version is 
     _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "pq1"));
     try land(w, try pingArrival(w, "next/heard", "peer", "next/ping"));
     const v1 = (try w.store().taken(a, "peer", "next/ping", "next/heard")).?.version;
-    try testing.expect(v1.len > 16);
+    try testing.expectEqual(@as(usize, 16), v1.len);
     try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "peer", "next/ping")), 409, "ERR_NOT_NEWER");
     _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "pq2"));
     try land(w, try pingArrival(w, "next/heard", "peer", "next/ping"));
@@ -4409,14 +4414,14 @@ test "plan-host-events 9: the general service call — a step (and its in-VM cal
     try testing.expectEqualStrings(name, rows1[0].name);
     try testing.expectEqualStrings("next", rec.get("from").?.string);
     try testing.expectEqual(@as(i128, 1), rec.get("request").?.get("x").?.int);
-    // Listed on the step's update, at its place: the update's step number, its index there.
+    // Listed on the step's update, at its version: the update's step number, its position there (its index + 1).
     const u = try tipRec(w.store(), a, c.thread.?);
     const em = u.get("emitted").?.array;
     try testing.expectEqual(@as(usize, 1), em.len);
     try testing.expectEqualSlices(u8, rows1[0].record, itemValue(em[0]));
     try testing.expectEqualStrings(name, Value.str(em[0].get("name")).?);
-    try testing.expectEqual(Value.intOf(u.get("ord")).?, rows1[0].place.s);
-    try testing.expectEqual(@as(i64, 0), rows1[0].place.i);
+    try testing.expectEqual(Value.intOf(u.get("ord")).?, rows1[0].version.tick);
+    try testing.expectEqual(@as(i64, 1), rows1[0].version.i);
     // From an in-VM callee: the callee's app in `from`; a second statement under the name, kept beside the first.
     const cc = try w.arrive(try signedBy(a, kk().stranger, "/srvcall", try srvBody(a, "mail", "box/abc", try row(a, &.{.{ "x", cbor.int(2) }})), "sv2"));
     try testing.expect((try bodyOf(a, cc.answer)).get("stated") != null);
@@ -4447,7 +4452,7 @@ test "plan-host-events 9: the general service call — a step (and its in-VM cal
     try testing.expect(std.mem.indexOf(u8, (scheduler.Answer.of(a, kc.result) orelse return error.NoAnswer).body, "srv: not in a check or a read") != null);
     try testing.expectEqualSlices(u8, tip0, try w.tip());
     try testing.expectEqual(@as(usize, 2), (try w.store().events(a, .{ .name = "kernel/srv/", .prefix = true })).len);
-    // A replay and a rebuild derive the kernel/srv/ facts from the log, at the same places.
+    // A replay and a rebuild derive the kernel/srv/ facts from the log, at the same versions.
     try w.expectReplayAndRebuildSame();
     var mem2 = Mem.init(testing.allocator);
     defer mem2.deinit();
@@ -4459,7 +4464,7 @@ test "plan-host-events 9: the general service call — a step (and its in-VM cal
     try testing.expectEqual(@as(usize, 2), again.len);
     for (again, rows2) |x, y| {
         try testing.expectEqualSlices(u8, y.record, x.record);
-        try testing.expect(x.place.order(y.place) == .eq);
+        try testing.expect(x.version.order(y.version) == .eq);
     }
 }
 
@@ -4774,10 +4779,10 @@ const TxPeers = struct {
 };
 
 /// plan-host-events.md section 9: every fact `s` holds stated after the step number `since`, in
-/// place order (the order they were stated) — what the host's store indexes of the writes.
+/// version order (the order they were stated) — what the host's store indexes of the writes.
 fn statedSince(a: std.mem.Allocator, s: storem.Store, since: i64) ![]storem.EventRow {
     var out: std.ArrayListUnmanaged(storem.EventRow) = .empty;
-    for (try s.events(a, .{ .name = "", .prefix = true })) |r| if (r.place.s > since) try out.append(a, r);
+    for (try s.events(a, .{ .name = "", .prefix = true })) |r| if (r.version.tick > since) try out.append(a, r);
     return out.items;
 }
 
@@ -4786,7 +4791,7 @@ fn threadFactName(a: std.mem.Allocator, thread: []const u8) ![]const u8 {
     return std.mem.concat(a, u8, &.{ logm.THREAD_FACTS, try cidm.format(a, thread) });
 }
 
-test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/thread/<its thread> under the kernel's name in the write that holds the thread's last update: the outcome, no hash (format 27: no pointer to the update; the tip is the thread's), never the body; at the step number, after the step's own fact; one key more per finished thread (objects: its content {state} one block for all)" {
+test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/thread/<its thread> under the kernel's name in the write that holds the thread's last update: the outcome, no hash (format 27: no pointer to the update; the tip is the thread's), never the body; at the step number, position 0 (before the step's own fact: stage S1); one key more per finished thread (objects: its content {state} one block for all)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -4819,9 +4824,9 @@ test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/th
     try testing.expectEqual(@as(usize, 1), rows.len);
     const last = (try k.store().chainTip(a, t)).?;
     const upd = (try k.store().get(a, last)).?;
-    try testing.expectEqual(@as(i64, @intCast(Value.intOf(upd.get("ord")).?)), rows[0].place.s);
-    try testing.expectEqual(@as(i64, 1), rows[0].place.i); // after the step's own fact (emitted[0])
-    try testing.expectEqualSlices(u8, t, rows[0].place.thread);
+    try testing.expectEqual(@as(i64, @intCast(Value.intOf(upd.get("ord")).?)), rows[0].version.tick);
+    try testing.expectEqual(@as(i64, 0), rows[0].version.i); // the step's own statement; its fact (emitted[0]) is 1
+    try testing.expectEqualSlices(u8, t, try threadOfFact(a, rows[0]));
     const rec = (try k.store().get(a, rows[0].record)).?;
     // Runtime stage B (objects): the content {state}, the name the row's; no hash (format 27); the
     // update is the thread's tip (`last`).
@@ -4838,16 +4843,18 @@ test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/th
     const av = try scheduler.answerValue(k.rt(), a, t);
     try testing.expectEqualStrings("finished", Value.str(av.get("state")).?);
     try testing.expectEqual(@as(i128, 200), av.get("answer").?.get("status").?.int);
-    // Stated in this order: the request's fact (design 2e) first, then the step's own fact, then the
-    // thread's, at their places.
+    // In version order: the request's fact (design 2e) at its own tick, then the thread's step — its
+    // own statement (the thread's fact, position 0), then the fact it stated (position 1).
     const notes = try statedSince(a, k.store(), mark0);
     try testing.expectEqual(@as(usize, 3), notes.len);
     try testing.expectEqualStrings("kernel/request/txstatus/say", notes[0].name);
-    try testing.expectEqualStrings("txstatus/said/x", notes[1].name);
-    try testing.expectEqualStrings(name, notes[2].name);
-    try testing.expectEqual(@as(i64, 1), notes[2].place.i);
-    try testing.expectEqualSlices(u8, t, notes[2].place.thread);
-    try testing.expectEqualSlices(u8, try cbor.encode(a, rec), (try k.store().bytes(a, notes[2].record)).?);
+    try testing.expectEqualStrings(name, notes[1].name);
+    try testing.expectEqualStrings("txstatus/said/x", notes[2].name);
+    try testing.expectEqual(@as(i64, 0), notes[1].version.i);
+    try testing.expectEqual(@as(i64, 1), notes[2].version.i);
+    try testing.expectEqual(notes[1].version.tick, notes[2].version.tick);
+    try testing.expectEqualSlices(u8, t, try threadOfFact(a, notes[1]));
+    try testing.expectEqualSlices(u8, try cbor.encode(a, rec), (try k.store().bytes(a, notes[1].record)).?);
     // What one say adds: before 2d c, l, p, t, v and 5 blocks; 2d one `v` key; design 2e one more key
     // (the request's fact). Runtime stage B (objects): a content holds no name, so the thread's fact
     // {state: finished} and the request's {} are the warm-up say's blocks — no new block for either.
@@ -4925,9 +4932,10 @@ test "design 2d: every thread that finishes or fails states its fact — a launc
         const facts = try w.threadFactsSince(n0);
         try testing.expectEqual(@as(usize, 2), facts.len);
         var reaction: ?[]const u8 = null;
-        for (facts) |f| if (!std.mem.eql(u8, f.place.thread, pg.thread.?)) {
-            reaction = f.place.thread;
-        };
+        for (facts) |f| {
+            const ft = try threadOfFact(a, f);
+            if (!std.mem.eql(u8, ft, pg.thread.?)) reaction = ft;
+        }
         const ro = (try w.store().get(a, reaction.?)).?;
         try testing.expectEqualStrings("onping", Value.str(ro.get("class")).?);
         // A kernel operation: no thread, no fact.
@@ -4980,7 +4988,7 @@ test "design 2d: every thread that finishes or fails states its fact — a launc
         try testing.expectEqualStrings("errored", Value.str(frec.get("state")).?);
         try testing.expect(frec.get("update") == null);
         try testing.expectEqualStrings("errored", Value.str(fu.get("state")).?);
-        try testing.expectEqual(@as(i64, 0), frows[0].place.i);
+        try testing.expectEqual(@as(i64, 0), frows[0].version.i);
     }
     // A ping's thread (an event entry's handler).
     {
@@ -4995,7 +5003,7 @@ test "design 2d: every thread that finishes or fails states its fact — a launc
         const o = try w.commit(c.ready);
         const facts = try w.threadFactsSince(n0);
         try testing.expectEqual(@as(usize, 1), facts.len);
-        const to = (try w.store().get(a, facts[0].place.thread)).?;
+        const to = (try w.store().get(a, try threadOfFact(a, facts[0]))).?;
         try testing.expectEqualSlices(u8, o.committed.entry, Value.cidOf(to.get("input")).?);
         try testing.expectEqualStrings("event", Value.str(to.get("class")).?);
     }
@@ -5207,10 +5215,10 @@ test "design 2e: an admitted request states kernel/request/<its route's address>
     }
     const rows = try factsNamed(w, "kernel/request/ping");
     try testing.expectEqual(@as(usize, 1), rows.len);
-    try testing.expectEqualSlices(u8, entry, rows[0].place.thread);
-    try testing.expectEqual(@as(i64, 0), rows[0].place.i);
+    try testing.expectEqual(@as(i64, 0), rows[0].version.i);
     const rec = (try w.store().get(a, rows[0].record)).?;
-    // {} (E1: no `entry`; the place's thread names it; runtime stage B, objects: the name is the row's).
+    // {} (E1: no `entry`; runtime stage B, objects: the name is the row's; stage S1: its version
+    // names no entry — the answering thread's first step, the next tick, names it as its input).
     try testing.expectEqual(@as(usize, 0), rec.map.len);
     try testing.expectEqualStrings("kernel/request/ping", rows[0].name);
     try testing.expect(std.mem.indexOf(u8, (try w.store().bytes(a, rows[0].record)).?, "the body") == null);
@@ -5218,12 +5226,12 @@ test "design 2e: an admitted request states kernel/request/<its route's address>
     // and is marked as answering the entry.
     const notes = try w.stated(n0);
     try testing.expectEqualStrings("kernel/request/ping", notes[0].name);
-    const thread = (try w.threadFactsSince(n0))[0].place.thread;
+    const thread = try threadOfFact(a, (try w.threadFactsSince(n0))[0]);
     const origin = (try w.store().get(a, thread)).?;
     try testing.expectEqualSlices(u8, entry, Value.cidOf(origin.get("answers")).?);
     try testing.expectEqualSlices(u8, entry, Value.cidOf(origin.get("input")).?);
     const first = try firstUpdate(w, thread);
-    try testing.expectEqual(rows[0].place.s + 1, @as(i64, @intCast(Value.intOf(first.get("ord")).?)));
+    try testing.expectEqual(rows[0].version.tick + 1, @as(i64, @intCast(Value.intOf(first.get("ord")).?)));
     // A start again: nothing stated twice.
     {
         var k = Kern{ .run = w.run };
@@ -5241,6 +5249,27 @@ fn firstUpdate(w: *World, thread: []const u8) !Value {
     return (try w.store().get(a, (try w.store().chainTip(a, thread)).?)).?;
 }
 
+/// The step number of a thread's first update.
+fn firstOrd(w: *World, thread: []const u8) !i64 {
+    const us = try updatesOf(w.store(), w.a(), thread);
+    return @intCast(Value.intOf(us[0].get("ord")).?);
+}
+
+/// Stage S1: the thread a `kernel/thread/<T>` fact names — by its name (a version names no thread).
+fn threadOfFact(a: std.mem.Allocator, r: storem.EventRow) ![]const u8 {
+    if (!std.mem.startsWith(u8, r.name, logm.THREAD_FACTS)) return error.NotAThreadFact;
+    return cidm.parse(a, r.name[logm.THREAD_FACTS.len..]);
+}
+
+/// Stage S1: the thread whose update has the step number `tick` — a test's walk over every thread's
+/// updates (a version names no thread); null: none.
+fn threadAt(s: storem.Store, a: std.mem.Allocator, tick: i64) !?[]const u8 {
+    for (try s.threads(a)) |t| for (try updatesOf(s, a, t)) |u| {
+        if ((Value.intOf(u.get("ord")) orelse 0) == tick) return t;
+    };
+    return null;
+}
+
 test "design 2e: a second app's `on` of kernel/request/<address> runs as a reaction, after the answerer — launched by the fact, no `answers` mark; its own answer is not the client's" {
     const w = try listenWorld(true, &.{});
     defer w.deinit();
@@ -5256,11 +5285,12 @@ test "design 2e: a second app's `on` of kernel/request/<address> runs as a react
     try testing.expectEqual(@as(usize, 1), heard.len);
     const hr = (try w.store().get(a, heard[0].record)).?;
     try testing.expectEqualStrings("kernel/request/ping", Value.str(hr.get("box")).?);
-    // The firing carried the fact's record inline (no CID, no place, M5).
+    // The firing carried the fact's record inline (no CID, no version, M5).
     try testing.expectEqualSlices(u8, (try w.store().bytes(a, req.record)).?, try cbor.encode(a, hr.get("record").?));
     try testing.expect(hr.get("record").?.get("entry") == null);
-    try testing.expectEqualSlices(u8, c.entry, req.place.thread);
-    const reaction = heard[0].place.thread;
+    // Stage S1: the request's fact is at the tick before the answering thread's first step.
+    try testing.expectEqual(req.version.tick + 1, @as(i64, @intCast(Value.intOf((try firstUpdate(w, c.thread.?)).get("ord")).?)));
+    const reaction = (try threadAt(w.store(), a, heard[0].version.tick)).?;
     const ro = (try w.store().get(a, reaction)).?;
     // Runtime stage B (objects): the reaction's opening record links the fact's content (no
     // launchedBy, no passed); the arrival handed to it holds no passed (an `on`) and the content's id.
@@ -5321,14 +5351,14 @@ test "design 2e: a request to a kernel operation states its fact — an app's re
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf((try bodyOf(a, c.answer)).get("done").?.get("root")).?);
     const rows = try factsNamed(w, "kernel/request/kernel/claim");
     try testing.expectEqual(@as(usize, 1), rows.len);
-    try testing.expectEqualSlices(u8, c.entry, rows[0].place.thread);
+    try testing.expectEqual(@as(i64, 0), rows[0].version.i);
     const heard = try factsNamed(w, "listen/heard");
     try testing.expectEqual(@as(usize, 1), heard.len);
     try testing.expectEqualStrings("kernel/request/kernel/claim", Value.str((try w.store().get(a, heard[0].record)).?.get("box")).?);
     try w.expectReplayAndRebuildSame();
 }
 
-test "design 2e: a subscription delivery states its fact — kernel/request/<the event row's name>, the delivered entry its place's thread; the event row and a request row of the same address (both held by the route table) state the same name and the same record (E1), told apart by their places" {
+test "design 2e: a subscription delivery states its fact — kernel/request/<the event row's name> at the tick before its handler's first step; the event row and a request row of the same address (both held by the route table) state the same name and the same record (E1), told apart by their versions" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const al = arena.allocator();
@@ -5347,24 +5377,19 @@ test "design 2e: a subscription delivery states its fact — kernel/request/<the
     try testing.expect(o == .committed);
     var rows = try factsNamed(w, "kernel/request/next/ev");
     try testing.expectEqual(@as(usize, 1), rows.len);
-    const ev_entry = o.committed.entry;
-    try testing.expectEqualSlices(u8, ev_entry, rows[0].place.thread);
+    // The delivered entry's handler steps first at the next tick, on that entry.
+    const ev_thread = (try threadAt(w.store(), a, rows[0].version.tick + 1)).?;
+    try testing.expectEqualSlices(u8, o.committed.entry, Value.cidOf((try w.store().get(a, ev_thread)).?.get("input")).?);
     // The request row /next/ev: the same fact name.
     const q = try w.arrive(try signedBy(a, kk().stranger, "/next/ev", "", "fe2"));
     rows = try factsNamed(w, "kernel/request/next/ev");
     try testing.expectEqual(@as(usize, 2), rows.len);
-    // One identical record stated twice under one name (E1): two rows, two places, the same record.
+    // One identical record stated twice under one name (E1): two rows, two versions, the same record.
     try testing.expectEqualSlices(u8, rows[0].record, rows[1].record);
-    try testing.expect(rows[0].place.s < rows[1].place.s);
-    var kinds: [2][]const u8 = undefined;
-    for (rows, 0..) |x, i| {
-        const e = (try w.store().get(a, x.place.thread)).?;
-        kinds[i] = if (e.get("request") != null) "request" else if (e.get("event") != null and e.get("name") != null) "event" else "?";
-        if (std.mem.eql(u8, kinds[i], "request")) try testing.expectEqualSlices(u8, q.entry, x.place.thread);
-        if (std.mem.eql(u8, kinds[i], "event")) try testing.expectEqualSlices(u8, ev_entry, x.place.thread);
-    }
-    try testing.expect(!std.mem.eql(u8, kinds[0], kinds[1]));
-    try testing.expect(!std.mem.eql(u8, kinds[0], "?") and !std.mem.eql(u8, kinds[1], "?"));
+    try testing.expect(rows[0].version.tick < rows[1].version.tick);
+    // Each at the tick before its handler's first step: the ping's thread, then the request's.
+    try testing.expectEqual(rows[0].version.tick + 1, try firstOrd(w, ev_thread));
+    try testing.expectEqual(rows[1].version.tick + 1, try firstOrd(w, q.thread.?));
 }
 
 test "design 2e: a refused request states nothing — refused at CHECK (a check rejects; no row), and a duplicate refused at COMMIT" {
@@ -5607,7 +5632,7 @@ test "runtime stage B (7.3.4): a read of <app>/app/etc/app.json gives the instal
     try testing.expect(std.mem.indexOf(u8, err, "claim is not a file tree") != null);
 }
 
-test "runtime stage B (7.3.5): a `facts` lookup in a step sees the step's own earlier fact with its place; rows are {name, place, record, id}, no `cid` (objects: `id` the content's)" {
+test "runtime stage B (7.3.5): a `facts` lookup in a step sees the step's own earlier fact with its version; rows are {name, version: {tick, i}, record, id}, no `cid`, no `place` (objects: `id` the content's)" {
     const w = try filesWorld(false);
     defer w.deinit();
     const a = w.a();
@@ -5619,12 +5644,15 @@ test "runtime stage B (7.3.5): a `facts` lookup in a step sees the step's own ea
     try testing.expect(rows[0].get("cid") == null);
     try testing.expectEqualStrings("next/ping", Value.str(rows[0].get("name")).?);
     try testing.expectEqualStrings("s", Value.str(rows[0].get("record").?.get("v")).?);
-    const pl = rows[0].get("place").?;
-    // The place the index gives the same fact once committed.
+    try testing.expect(rows[0].get("place") == null);
+    const pl = rows[0].get("version").?;
+    try testing.expectEqual(@as(usize, 2), pl.map.len);
+    // The version the index gives the same fact once committed.
     const ix = (try w.store().events(a, .{ .name = "next/ping" }))[0];
     try testing.expectEqualSlices(u8, ix.record, Value.cidOf(rows[0].get("id")).?);
-    try testing.expectEqual(ix.place.s, @as(i64, @intCast(Value.intOf(pl.get("s")).?)));
-    try testing.expectEqual(ix.place.i, @as(i64, @intCast(Value.intOf(pl.get("i")).?)));
+    try testing.expectEqual(ix.version.tick, @as(i64, @intCast(Value.intOf(pl.get("tick")).?)));
+    try testing.expectEqual(ix.version.i, @as(i64, @intCast(Value.intOf(pl.get("i")).?)));
+    try testing.expectEqual(@as(i64, 1), ix.version.i);
 }
 
 test "runtime stage B (7.3.6): no import opens a block by its hash — get, put, putblock, head, advance, emit and events answer 52 (unknown, as any import the kernel does not know); `state` answers the ID (objects, R3: its length, 36, asked with no room)" {

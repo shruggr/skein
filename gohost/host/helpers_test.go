@@ -487,20 +487,19 @@ func (v *env) wantStatus(h string, txid chainhash.Hash, want string) {
 	}
 }
 
-// place: a fact's place in an instance's event index.
-type place struct {
-	s, i   int64
-	thread cid.Cid
+// version: a fact's version in an instance's event index — the step number that stated it and its
+// position in that step.
+type version struct {
+	tick, i int64
 }
 
-// placeOf: {s, i, thread} decoded.
-func placeOf(x any) (place, bool) {
+// versionOf: {tick, i} decoded (exactly those two).
+func versionOf(x any) (version, bool) {
 	m, ok := x.(map[string]any)
-	if !ok {
-		return place{}, false
+	if !ok || len(m) != 2 {
+		return version{}, false
 	}
-	s, oks := m["s"].(int64)
+	tick, okt := m["tick"].(int64)
 	i, oki := m["i"].(int64)
-	th, okt := m["thread"].(cid.Cid)
-	return place{s, i, th}, oks && oki && okt
+	return version{tick, i}, okt && oki
 }

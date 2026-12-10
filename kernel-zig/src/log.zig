@@ -87,8 +87,9 @@ pub fn contentOf(a: std.mem.Allocator, fact: Value) !Value {
 }
 
 /// Runtime stage B (objects): one item of a step's list of what it stated (its update's `emitted`),
-/// {name, value: <the content's link>} — a list, in step order: a name may repeat, an item's place is
-/// its position. The index keys a fact by the item's name and links the item's value.
+/// {name, value: <the content's link>} — a list, in step order: a name may repeat, an item's version
+/// is the step's tick and its position (its index + 1: 0 is the step's own statement). The index keys
+/// a fact by the item's name and links the item's value.
 pub const Item = struct { name: []const u8, value: []const u8 };
 
 pub fn itemValue(a: std.mem.Allocator, it: Item) !Value {
@@ -129,21 +130,20 @@ pub const THREAD_FACTS = "kernel/thread/";
 /// Design 2d: a thread finishing is a fact. The fact a thread's update states when it finished or
 /// errored — the thread's last update `u`: its name `kernel/thread/<origin, base32>`, its content
 /// {state} (the outcome; runtime stage B: no hash of the update — the tip is read by the thread, the
-/// host's `answer` op; one block per outcome, shared by every thread), its place: the update's
-/// step number (`ord`), the index after the update's own `emitted` (its facts come first), the
-/// thread. Null for any other update (one still waiting, or with no step number). The index states
-/// it (index.zig recordUpdate) and the scheduler hands the same fact to the host (scheduler.zig step).
-pub const ThreadFact = struct { name: []const u8, record: Value, place: @import("store.zig").Place };
+/// host's `answer` op; one block per outcome, shared by every thread), its version: the update's
+/// step number (`ord`), position 0 (the step's own statement; its facts are 1, 2, …). Null for any
+/// other update (one still waiting, or with no step number). The index states it (index.zig
+/// recordUpdate) and the scheduler sets it going (scheduler.zig threadFactOut).
+pub const ThreadFact = struct { name: []const u8, record: Value, version: @import("store.zig").Version };
 pub fn threadFact(a: std.mem.Allocator, origin: []const u8, u: Value) !?ThreadFact {
     const state = Value.str(u.get("state")) orelse return null;
     if (!std.mem.eql(u8, state, "finished") and !std.mem.eql(u8, state, "errored")) return null;
     const ord = Value.intOf(u.get("ord")) orelse return null;
     if (ord <= 0) return null;
-    const emitted: usize = if (u.get("emitted")) |e| (if (e == .array) e.array.len else 0) else 0;
     const name = try std.mem.concat(a, u8, &.{ THREAD_FACTS, try cidm.format(a, origin) });
     var rec = cbor.MapBuilder.init(a);
     try rec.put("state", cbor.string(state));
-    return .{ .name = name, .record = rec.value(), .place = .{ .s = @intCast(ord), .i = @intCast(emitted), .thread = origin } };
+    return .{ .name = name, .record = rec.value(), .version = .{ .tick = @intCast(ord), .i = 0 } };
 }
 
 /// Design 2e: the facts of admitted entries: `kernel/request/<the route's address>`.
@@ -165,7 +165,7 @@ pub fn requestFactName(a: std.mem.Allocator, address: []const u8) !?[]u8 {
 /// Design 2e: the content of an admitted entry's fact — {} (runtime stage B, E1: no hash of the
 /// entry; never the request's body; objects: the name is the index key's, so the content is the one
 /// empty map, one block shared by every such fact). Every admitted entry at a route states it under
-/// the route's name, each at its own place. The scheduler states it when the entry is processed
+/// the route's name, each at its own version. The scheduler states it when the entry is processed
 /// (scheduler.zig requestFact).
 pub fn requestFact() Value {
     return .{ .map = &.{} };

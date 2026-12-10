@@ -505,7 +505,7 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
             if (q.get("beef")) |bf| ev.put("beef", bf) catch fail("oom");
             _ = state(a, ev.value());
         }
-        // Runtime stage B: the step's own fact read back as `facts` gives it: {name, place, record}.
+        // Runtime stage B: the step's own fact read back as `facts` gives it: {name, version, record, id}.
         if (eql(u8, path, "/stated")) {
             var ev = cbor.MapBuilder.init(a);
             ev.put("event", cbor.string("next/ping")) catch fail("oom");

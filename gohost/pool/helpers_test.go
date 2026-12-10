@@ -162,25 +162,22 @@ func (r *recorder) record(t testing.TB, h string, f store.Fact) map[string]any {
 	return m
 }
 
-// placeThread: the thread of a fact's version (its place s ‖ i ‖ thread: 8 + 8 bytes, then the
-// thread's CID; kernel-zig/src/index.zig events).
-func placeThread(f store.Fact) cid.Cid {
-	if len(f.Version) <= 16 {
-		return cid.Undef
-	}
-	c, err := cid.Cast(f.Version[16:])
-	if err != nil {
+// threadOfFact: the thread a `kernel/thread/<T>` fact names, by its name (a fact's version, tick ‖
+// i, names no thread: kernel-zig/src/index.zig events).
+func threadOfFact(f store.Fact) cid.Cid {
+	c, err := cid.Decode(strings.TrimPrefix(f.Name, "kernel/thread/"))
+	if err != nil || !strings.HasPrefix(f.Name, "kernel/thread/") {
 		return cid.Undef
 	}
 	return c
 }
 
-// factOf: the one fact of `thread` among fs (its name and its place's thread agree), and how many.
+// factOf: the one fact of `thread` among fs (its name names it), and how many.
 func factOf(fs []store.Fact, thread cid.Cid) (store.Fact, int) {
 	var got store.Fact
 	n := 0
 	for _, f := range fs {
-		if f.Name == "kernel/thread/"+thread.String() && placeThread(f).Equals(thread) {
+		if f.Name == "kernel/thread/"+thread.String() {
 			got = f
 			n++
 		}

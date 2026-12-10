@@ -530,14 +530,14 @@ func TestSavesInOrder(t *testing.T) {
 		if len(facts) != 3*g*n || len(rec.facts("a")) != g*n {
 			t.Fatalf("%d facts, %d facts of threads", len(facts), len(rec.facts("a")))
 		}
-		// Saves in order: every place (the step number and index, index.zig events) of a save after
-		// every place of the save before (inside one save the kernel puts its keys in no set order,
+		// Saves in order: every version (the step number and position, tick ‖ i, index.zig events) of
+		// a save after every version of the save before (inside one save the kernel puts its keys in no set order,
 		// plan-host-events.md 6e).
 		var last []byte
 		for _, sv := range rec.saves("a") {
 			var lo, hi []byte
 			for _, f := range sv {
-				at := f.Version[:16]
+				at := f.Version
 				if lo == nil || bytes.Compare(at, lo) < 0 {
 					lo = at
 				}
@@ -919,7 +919,7 @@ func TestEventsPageReadsDoNotGrow(t *testing.T) {
 			if len(page) != 1 {
 				t.Fatalf("a page of %d", len(page))
 			}
-			next, pa := cold(map[string]any{"name": "next/ping", "limit": 1, "after": asMap(t, page[0])["place"]})
+			next, pa := cold(map[string]any{"name": "next/ping", "limit": 1, "after": asMap(t, page[0])["version"]})
 			if len(next) != 1 {
 				t.Fatalf("past after: %d", len(next))
 			}

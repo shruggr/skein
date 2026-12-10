@@ -31,7 +31,7 @@ every thread it names is at rest, with their outcomes in the wait's order (`cont
 [{value} | {failed: {kind, message}}]}`); `launch(class, value)` starts a thread whose `start` runs
 on `{launched: {value}}` once the launching step lands; `on(name, class)` starts the class on each
 later fact of that name (`{firing: {name, record, passed: [], id}}`; the thread's origin carries the
-stating statement's place). The opening record holds links, not copies: a request thread's
+stating statement's version `{tick, i}`). The opening record holds links, not copies: a request thread's
 `arrival: {request: <link to the entry's request package>}`, a firing's `{firing: {name, value:
 <link to the fact's content>}}`, no `passed`, no `launchedBy`; the kernel builds the arrival a step
 is handed when the step runs (the package's payload; `sender` and `passed` from the entry's door;
@@ -184,10 +184,14 @@ imports in `program.zig`):
   thread's opening arrival link, the `id` of the step's request or firing, the `id` of every row a
   `facts` lookup of this step answered (its in-VM callees' included), or what this step stated —
   else the call fails and says why. One content under many names is one block. `facts(query)` (was
-  `events`) answers rows `{name, place, record, id}`, no `cid` (`id` the content's; a `source`
-  lookup's rows are unchanged, with no `id`). The index entry `v ‖ name ‖ 0 ‖ s ‖ i ‖ thread` links
-  the content. A step's update lists what it stated in `emitted` as items `{name, value: <content
-  link>}` in order (a name may repeat; the place is the position; a name is listed again only when its
+  `events`) answers rows `{name, version: {tick, i}, record, id}`, no `cid` (`id` the content's; a `source`
+  lookup's rows are unchanged, with no `id`). The index entry `v ‖ name ‖ 0 ‖ tick ‖ i` links
+  the content (stage S1: a fact's version is the instance's step number that stated it and its
+  position in that step — 0 the step's own statement, `kernel/thread/<id>`, `kernel/request/…`,
+  `kernel/sign/…`; 1, 2, … what the step stated — no thread; `after` takes a version; the step's
+  random is seeded by the entry, the thread and the tick, a launched thread's nonce is
+  `<tick>.<k>`; an update holds no `step` count). A step's update lists what it stated in `emitted` as items `{name, value: <content
+  link>}` in order (a name may repeat; the version's `i` is the position + 1; a name is listed again only when its
   latest in the step differs). The kernel's facts: `kernel/thread/<id>` `{state}`,
   `kernel/request/<address>` `{}`, `kernel/sign/<id>` `{thread}`, `kernel/srv/<service>/<path>`
   `{from, request}`. Checks and read handlers are handed no `id`.
@@ -332,7 +336,7 @@ shape, a one-byte tag before each key (`index.zig`, its header is the authority;
 | `resting` | ord ‖ origin | threads not finished, in the order of their tips' step numbers |
 | `awaits` | thread ‖ at ‖ origin | a waiting thread under each thread its tip's wait (`end.wait`) names |
 | `heads` | name → tree | `head` |
-| `events` | name ‖ 0 ‖ s ‖ i ‖ thread → record | the facts, by name and place |
+| `events` | name ‖ 0 ‖ tick ‖ i → record | the facts, by name and version |
 | `taken` | source ‖ 0 ‖ fact ‖ 0 ‖ route → {version, entry} | the chain slice's pings |
 | `on` | name ‖ 0 ‖ seq → update | the `on` subscriptions |
 | `meta` | "format" → the format | the index's format |
@@ -439,8 +443,8 @@ A request entry (`{request: <record>, transport}`, `log.zig`) launches the
 transport's middleware as the request's thread (`scheduler.zig`
 `processRequest`, `middlewareOf`: the genesis's `middleware[transport]`,
 else its front door for `http`, `libp2p` and `local`), origin `{kind: "thread",
-program, class, arrival: {request: <link>} | {firing: {name, value: <link>}}, place? (an `on` thread's: the stating statement's
-`{s, i, thread}`), answers?, input: <entry>, at, nonce?}` — so `requestThread(entry)` finds it again. Its steps run on
+program, class, arrival: {request: <link>} | {firing: {name, value: <link>}}, version? (an `on` thread's: the stating statement's
+`{tick, i}`), answers?, input: <entry>, at, nonce?}` — so `requestThread(entry)` finds it again. Its steps run on
 `callFuelLimit`, read `match` — the dispatch row the kernel matched for the request (#115, `putMatch`:
 http by `route` and the claimed `x-bsv-auth-identity-key`, exact then longest prefix; libp2p by topic or
 protocol (exact) and the peer's key, else, for a topic no row is at, the app's subscription, #119), or for http `refused` (`path` | `session` | `sender`) — (and, first,
@@ -462,7 +466,7 @@ until the earliest parked bound. The host holds a synchronous client on it
 (`src/host/frontdoor.ts`).
 
 Design 2e: every admitted entry is also a fact, `kernel/request/<its route's address>`, stated
-when it is processed (its content is `{}`: no hash; the entry is the place's thread); the thread that answers is its route's handler's (origin `answers: <the entry>`),
+when it is processed (its content is `{}`: no hash; at position 0 of a step number of its own); the thread that answers is its route's handler's (origin `answers: <the entry>`),
 and an app's `on` of the name runs as a reaction with no claim on the answer (docs/VM.md).
 
 ### Calls (issue #40)

@@ -102,25 +102,24 @@ func (e *env) has(h string, c cid.Cid) bool {
 
 // row: one row of the `events` op.
 type row struct {
-	place  place
-	record map[string]any
+	version version
+	record  map[string]any
 }
 
-// place: a fact's place in an instance's event index.
-type place struct {
-	s, i   int64
-	thread cid.Cid
+// version: a fact's version in an instance's event index — the step number that stated it and its
+// position in that step.
+type version struct {
+	tick, i int64
 }
 
-func placeOf(x any) (place, bool) {
+func versionOf(x any) (version, bool) {
 	m, ok := x.(map[string]any)
-	if !ok {
-		return place{}, false
+	if !ok || len(m) != 2 {
+		return version{}, false
 	}
-	s, oks := m["s"].(int64)
+	tick, okt := m["tick"].(int64)
 	i, oki := m["i"].(int64)
-	th, okt := m["thread"].(cid.Cid)
-	return place{s, i, th}, oks && oki && okt
+	return version{tick, i}, okt && oki
 }
 
 func (e *env) eventsOf(h string, q map[string]any) []row {
@@ -133,7 +132,7 @@ func (e *env) eventsOf(h string, q map[string]any) []row {
 		}
 		for _, x := range v.([]any) {
 			m := x.(map[string]any)
-			p, _ := placeOf(m["place"])
+			p, _ := versionOf(m["version"])
 			rec, _ := m["record"].(map[string]any)
 			out = append(out, row{p, rec})
 		}

@@ -39,7 +39,6 @@ import (
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/wallet"
-	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/pool"
@@ -218,11 +217,10 @@ func obHarness(t testing.TB, node, script, origin, modules string, cfg map[strin
 // (a copy of gohost/slice/onboard_test.go's)
 
 type obRow struct {
-	name   string
-	s, i   int64
-	thread cid.Cid
-	at     string // the place, "<s>.<i>" (rows carry no cid since format 27)
-	rec    map[string]any
+	name    string
+	tick, i int64
+	at      string // the version, "<tick>.<i>" (rows carry no cid since format 27)
+	rec     map[string]any
 }
 
 func obRows(t testing.TB, v any) []obRow {
@@ -234,10 +232,10 @@ func obRows(t testing.TB, v any) []obRow {
 	var out []obRow
 	for _, x := range xs {
 		m := x.(map[string]any)
-		p := m["place"].(map[string]any)
+		p := m["version"].(map[string]any)
 		rec, _ := m["record"].(map[string]any)
-		s, i := p["s"].(int64), p["i"].(int64)
-		out = append(out, obRow{name: m["name"].(string), s: s, i: i, thread: p["thread"].(cid.Cid), at: fmt.Sprintf("%d.%d", s, i), rec: rec})
+		tick, i := p["tick"].(int64), p["i"].(int64)
+		out = append(out, obRow{name: m["name"].(string), tick: tick, i: i, at: fmt.Sprintf("%d.%d", tick, i), rec: rec})
 	}
 	return out
 }

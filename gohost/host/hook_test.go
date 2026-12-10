@@ -56,7 +56,7 @@ func (r *hookRec) facts(handle, prefix string) []store.Fact {
 
 // A product's service (Config.Services) is told an app instance's facts in commit order — 30 commits
 // of /ping (the fact next/ping) from 10 goroutines: the facts told are the instance's event index,
-// place by place, in the index's order, strictly ascending.
+// version by version, in the index's order, strictly ascending.
 func TestServiceToldInOrder(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		rec := &hookRec{}
@@ -92,10 +92,10 @@ func TestServiceToldInOrder(t *testing.T) {
 			t.Fatalf("the service was told %d facts, the index holds %d; want 30", len(got), len(index))
 		}
 		for i, x := range index {
-			p, ok := placeOf(x.(map[string]any)["place"])
+			p, ok := versionOf(x.(map[string]any)["version"])
 			f := got[i]
-			if !ok || len(f.Version) < 16 || ordered(f.Version) != p.s || ordered(f.Version[8:]) != p.i {
-				t.Fatalf("fact %d: told %x, the index's place %+v", i, f.Version, p)
+			if !ok || len(f.Version) != 16 || ordered(f.Version) != p.tick || ordered(f.Version[8:]) != p.i {
+				t.Fatalf("fact %d: told %x, the index's version %+v", i, f.Version, p)
 			}
 			if i > 0 && bytes.Compare(f.Version[:8], got[i-1].Version[:8]) <= 0 {
 				t.Fatalf("fact %d: %x after %x", i, f.Version, got[i-1].Version)

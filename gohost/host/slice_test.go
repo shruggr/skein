@@ -300,8 +300,8 @@ func TestPeekThreadFact(t *testing.T) {
 			rows, _ := dagcbor.Decode(r.OK)
 			last := rows.([]any)[len(rows.([]any))-1].(map[string]any)
 			name = last["name"].(string)
-			if _, named := last["cid"]; named || last["id"] == nil || len(last) != 4 {
-				t.Fatalf("an own row is {name, place, record, id}: %v", last)
+			if _, named := last["cid"]; named || last["id"] == nil || last["version"] == nil || len(last) != 4 {
+				t.Fatalf("an own row is {name, version, record, id}: %v", last)
 			}
 			var err2 error
 			if thread, err2 = cid.Decode(strings.TrimPrefix(name, "kernel/thread/")); err2 != nil {

@@ -39,14 +39,14 @@
 //                                  permissions: the grants' `calls`)
 //   facts(q, len, out, cap) → n    (runtime stage B; was `events`) the fact index (index.zig
 //                                  `events`): dag-cbor {name: <a name> | prefix: <a name prefix>,
-//                                  after?: {s, i, thread: <thread id>}, limit?, latest?: bool} →
-//                                  dag-cbor [{name, place: {s, i, thread}, record, id}] (`record`
+//                                  after?: {tick, i}, limit?, latest?: bool} →
+//                                  dag-cbor [{name, version: {tick, i}, record, id}] (`record`
 //                                  the content, `id` its ID) newest last (by
-//                                  the instance's step number `s`, then `i`): the facts stated under
+//                                  the instance's step number `tick`, then `i`): the facts stated under
 //                                  that name (or every name the prefix starts), strictly after
 //                                  `after`, the last per name with `latest`, the first `limit`. A
 //                                  read: a pure function of the log up to this step, plus the facts
-//                                  this step stated so far — its in-VM callees' too — at the places
+//                                  this step stated so far — its in-VM callees' too — at the versions
 //                                  its update will give them: exactly what the index answers once
 //                                  the update is written. With `source` (a check's or a read's):
 //                                  that source's rows [{name, version, cid, record}]
@@ -151,7 +151,7 @@ fn noFacts(imp: *Imports, _: []const u8) Err![]const u8 {
     return imp.failWith("facts: this host keeps no index");
 }
 
-pub const EVENTS_WANT = "facts: want {name: <a name> | prefix: <a name prefix>, after?: {s, i, thread: <cid>}, limit?: <n > 0>, latest?: bool, source?: <a handle | \"chain\">} (with a source, after: <a version: bytes>)";
+pub const EVENTS_WANT = "facts: want {name: <a name> | prefix: <a name prefix>, after?: {tick, i}, limit?: <n > 0>, latest?: bool, source?: <a handle | \"chain\">} (with a source, after: <a version: bytes>)";
 
 /// The read's query (0.5.0) from its dag-cbor, or why it is not one.
 pub fn eventsQueryOf(a: std.mem.Allocator, bytes: []const u8) !EventsQueryOf {
@@ -180,10 +180,9 @@ pub fn eventsQueryOfValue(q: Value) EventsQueryOf {
     };
     if (out.source == null) if (q.get("after")) |x| if (x != .null) {
         if (x != .map) return .{ .bad = EVENTS_WANT };
-        const sn = Value.intOf(x.get("s")) orelse return .{ .bad = EVENTS_WANT };
+        const tick = Value.intOf(x.get("tick")) orelse return .{ .bad = EVENTS_WANT };
         const i = Value.intOf(x.get("i")) orelse return .{ .bad = EVENTS_WANT };
-        const t = Value.cidOf(x.get("thread")) orelse return .{ .bad = EVENTS_WANT };
-        out.after = .{ .s = @intCast(std.math.clamp(sn, std.math.minInt(i64), std.math.maxInt(i64))), .i = @intCast(std.math.clamp(i, std.math.minInt(i64), std.math.maxInt(i64))), .thread = t };
+        out.after = .{ .tick = @intCast(std.math.clamp(tick, std.math.minInt(i64), std.math.maxInt(i64))), .i = @intCast(std.math.clamp(i, std.math.minInt(i64), std.math.maxInt(i64))) };
     };
     if (q.get("limit")) |x| if (x != .null) {
         const l = Value.intOf(x) orelse return .{ .bad = EVENTS_WANT };
@@ -198,44 +197,42 @@ pub fn eventsQueryOfValue(q: Value) EventsQueryOf {
     return .{ .ok = out };
 }
 
-/// 0.8.0: a fact the running step stated, not yet in the index: its name, its index in the step's
-/// `emitted` (`i`), its content's CID.
+/// 0.8.0: a fact the running step stated, not yet in the index: its name, its position in the step
+/// (`i`: its index in the step's `emitted` + 1; 0 is the step's own statement), its content's CID.
 pub const PendingFact = struct { name: []const u8, i: i64, record: []const u8 };
 
-/// 0.8.0: the facts the running step emitted so far, at the place its update will give them —
-/// the step's number `s` (its update's `ord`), their `i`, the thread — each listed once (one per
-/// CID, in `i` order); `by_name`: name → indices into `facts`, in `i` order.
+/// 0.8.0: the facts the running step emitted so far, at the versions its update will give them —
+/// the step's number `tick` (its update's `ord`), their `i` — each listed once (one per CID, in `i`
+/// order); `by_name`: name → indices into `facts`, in `i` order.
 pub const Pending = struct {
-    s: i64,
-    thread: []const u8,
+    tick: i64,
     facts: []const PendingFact,
     by_name: ?*const std.StringHashMap(std.ArrayListUnmanaged(u32)) = null,
 };
 
-/// The order of the event index (index.zig placeKey: s ‖ i ‖ thread; the thread breaks no tie a
-/// real place has — (s, i) is one fact's).
-pub fn placeOrder(x: storem.Place, y: storem.Place) std.math.Order {
+/// The order of the event index (index.zig versionKey: tick ‖ i).
+pub fn versionOrder(x: storem.Version, y: storem.Version) std.math.Order {
     return x.order(y);
 }
 
 /// 0.8.0: the event index read as it will stand once the running step's update is written: the
-/// index's rows and the step's own pending facts, one ordering (the place), `after`, `latest`
-/// (the last per name by place) and `limit` (the first, after the merge) applied to both alike.
+/// index's rows and the step's own pending facts, one ordering (the version), `after`, `latest`
+/// (the last per name by version) and `limit` (the first, after the merge) applied to both alike.
 /// No pending fact matching: exactly the index's answer.
 pub fn eventsRows(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, pending: ?Pending) ![]storem.EventRow {
     const pd = pending orelse return s.events(a, q);
-    // The step's own facts the query takes, in `i` order (so in place order: `s` is one).
+    // The step's own facts the query takes, in `i` order (so in version order: `tick` is one).
     var mine = std.array_list.Managed(storem.EventRow).init(a);
     const take = struct {
         fn f(out: *std.array_list.Managed(storem.EventRow), p: Pending, qq: storem.EventsQuery, x: PendingFact) !void {
-            const place = storem.Place{ .s = p.s, .i = x.i, .thread = p.thread };
-            if (qq.after) |af| if (placeOrder(place, af) != .gt) return;
-            try out.append(.{ .name = @constCast(x.name), .place = place, .record = @constCast(x.record) });
+            const version = storem.Version{ .tick = p.tick, .i = x.i };
+            if (qq.after) |af| if (versionOrder(version, af) != .gt) return;
+            try out.append(.{ .name = @constCast(x.name), .version = version, .record = @constCast(x.record) });
         }
     }.f;
     if (pd.by_name) |by| {
         // By name: one lookup (a name) or each name the prefix starts; with `latest` only a name's
-        // last (the greatest place of the name's own: if it is not after `after`, none is).
+        // last (the greatest version of the name's own: if it is not after `after`, none is).
         const one = struct {
             fn f(out: *std.array_list.Managed(storem.EventRow), p: Pending, qq: storem.EventsQuery, ixs: []const u32) !void {
                 if (ixs.len == 0) return;
@@ -248,10 +245,10 @@ pub fn eventsRows(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, 
         } else {
             var it = by.iterator();
             while (it.next()) |e| if (std.mem.startsWith(u8, e.key_ptr.*, q.name)) try one(&mine, pd, q, e.value_ptr.items);
-            // The map's order is not the place's: by `i`.
+            // The map's order is not the version's: by `i`.
             std.mem.sort(storem.EventRow, mine.items, {}, struct {
                 fn lt(_: void, x: storem.EventRow, y: storem.EventRow) bool {
-                    return x.place.i < y.place.i;
+                    return x.version.i < y.version.i;
                 }
             }.lt);
         }
@@ -273,11 +270,11 @@ pub fn eventsRows(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, 
     const committed = try s.events(a, cq);
     var all = std.array_list.Managed(storem.EventRow).init(a);
     try all.ensureTotalCapacity(committed.len + mine.items.len);
-    // Both lists are in place order; merge them.
+    // Both lists are in version order; merge them.
     var ci: usize = 0;
     var pi: usize = 0;
     while (ci < committed.len or pi < mine.items.len) {
-        if (pi >= mine.items.len or (ci < committed.len and placeOrder(committed[ci].place, mine.items[pi].place) == .lt)) {
+        if (pi >= mine.items.len or (ci < committed.len and versionOrder(committed[ci].version, mine.items[pi].version) == .lt)) {
             all.appendAssumeCapacity(committed[ci]);
             ci += 1;
         } else {
@@ -287,7 +284,7 @@ pub fn eventsRows(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, 
     }
     var rows = all.items;
     if (q.latest) {
-        // The last per name: walk from the newest, keep each name's first, then back in place order.
+        // The last per name: walk from the newest, keep each name's first, then back in version order.
         var seen = std.StringHashMap(void).init(a);
         var keep = std.array_list.Managed(storem.EventRow).init(a);
         var k = rows.len;
@@ -305,7 +302,7 @@ pub fn eventsRows(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, 
 }
 
 /// The answer of `facts` (and the host's `events` op): the index's rows for the query, each with
-/// its content, as dag-cbor [{name, place: {s, i, thread}, record, id}] (runtime stage B: `record`
+/// its content, as dag-cbor [{name, version: {tick, i}, record, id}] (runtime stage B: `record`
 /// the content as stored, `id` its ID — the link the index holds; objects, R3); 0.8.0: in a step,
 /// with the step's own facts so far (`pending`, eventsRows).
 pub fn eventsRead(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery) ![]u8 {
@@ -346,13 +343,9 @@ pub fn eventsValueWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQu
     const rows = try eventsRows(a, s, q, pending);
     const out = try a.alloc(Value, rows.len);
     for (rows, out) |r, *o| {
-        var p = cbor.MapBuilder.init(a);
-        try p.put("s", cbor.int(r.place.s));
-        try p.put("i", cbor.int(r.place.i));
-        try p.put("thread", .{ .cid = r.place.thread });
         var m = cbor.MapBuilder.init(a);
         try m.put("name", cbor.string(r.name));
-        try m.put("place", p.value());
+        try m.put("version", try storem.versionValue(a, r.version));
         const b = (try s.bytes(a, r.record)) orelse return error.NotFound;
         try m.put("record", try cbor.decode(a, b));
         try m.put("id", .{ .cid = r.record });

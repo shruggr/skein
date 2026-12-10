@@ -30,41 +30,28 @@ pub const Rejected = enum {
 
 pub const AppendResult = union(enum) { ok: []u8, rejected: struct { reason: Rejected, message: []u8 } };
 
-/// An event's place (0.8.0): the instance's step number of the update that lists it (`s`: every
-/// thread update the scheduler appends takes the next one, its `ord`), the record's index in that
-/// update's `emitted` (`i`) — the order, `s` then `i` — and the thread's origin (binary CID), which
-/// orders nothing: it finds the update. The stream's id `<s>.<i>.<thread>`.
-pub const Place = struct {
-    s: i64,
+/// A fact's version (stage S1): the instance's step number that stated it (`tick`: every thread
+/// update the scheduler appends takes the next one, its `ord`; so does a fact the kernel states
+/// with `stateFact`) and the statement's position in that step (`i`: 0 the step's own statement —
+/// the kernel's `kernel/thread/<T>`, `kernel/request/…`, `kernel/sign/…` — then 1, 2, … the facts
+/// the step stated, in the order stated). The order, `tick` then `i`; the event index's key tail.
+pub const Version = struct {
+    tick: i64,
     i: i64,
-    thread: []const u8,
 
-    /// The order of places: `s`, then `i`, then the thread's bytes (which never decide: one update
-    /// has one step number). The event index's key order (index.zig eventKey) and `after`'s.
-    pub fn order(x: Place, y: Place) std.math.Order {
-        if (x.s != y.s) return std.math.order(x.s, y.s);
-        if (x.i != y.i) return std.math.order(x.i, y.i);
-        return std.mem.order(u8, x.thread, y.thread);
+    /// The order of versions: `tick`, then `i`. The event index's key order (index.zig eventKey)
+    /// and `after`'s.
+    pub fn order(x: Version, y: Version) std.math.Order {
+        if (x.tick != y.tick) return std.math.order(x.tick, y.tick);
+        return std.math.order(x.i, y.i);
     }
 };
 
-/// WP-K4: a place as records and frames write it, {s, i, thread: <cid>} (`s` ≥ 1, `i` ≥ 0); null
-/// when it is not one.
-pub fn placeOf(v: ?Value) ?Place {
-    const p = v orelse return null;
-    if (p != .map) return null;
-    const sn = Value.intOf(p.get("s")) orelse return null;
-    const i = Value.intOf(p.get("i")) orelse return null;
-    const t = Value.cidOf(p.get("thread")) orelse return null;
-    if (sn < 1 or sn > std.math.maxInt(i64) or i < 0 or i > std.math.maxInt(i64)) return null;
-    return .{ .s = @intCast(sn), .i = @intCast(i), .thread = t };
-}
-
-pub fn placeValue(a: std.mem.Allocator, p: Place) !Value {
+/// A version as rows and records hand it: {tick, i}.
+pub fn versionValue(a: std.mem.Allocator, v: Version) !Value {
     var m = cbor.MapBuilder.init(a);
-    try m.put("s", cbor.int(p.s));
-    try m.put("i", cbor.int(p.i));
-    try m.put("thread", .{ .cid = p.thread });
+    try m.put("tick", cbor.int(v.tick));
+    try m.put("i", cbor.int(v.i));
     return m.value();
 }
 
@@ -73,12 +60,12 @@ pub fn placeValue(a: std.mem.Allocator, p: Place) !Value {
 /// most `limit` (the first, in log order).
 ///
 /// The chain slice (the one read): `source` names another source — another instance by its handle,
-/// or `chain` (one path segment) — read through that source's gate (I-4); its facts have no place but
-/// a version, opaque bytes (I-2: "newer" sorts after), and `after_version` stands for `after`.
+/// or `chain` (one path segment) — read through that source's gate (I-4); its facts' versions are
+/// opaque bytes (I-2: "newer" sorts after), and `after_version` stands for `after`.
 pub const EventsQuery = struct {
     name: []const u8,
     prefix: bool = false,
-    after: ?Place = null,
+    after: ?Version = null,
     limit: ?usize = null,
     latest: bool = false,
     source: ?[]const u8 = null,
@@ -93,8 +80,8 @@ pub const Taken = struct { version: []u8, entry: []u8 };
 /// tail after `name ‖ 0`), its record's CID and the record's bytes (read through the source).
 pub const SourceRow = struct { name: []u8, version: []u8, cid: []u8, record: []u8 };
 
-/// One indexed event: its name, its place, its record's CID.
-pub const EventRow = struct { name: []u8, place: Place, record: []u8 };
+/// One indexed event: its name, its version, its record's CID.
+pub const EventRow = struct { name: []u8, version: Version, record: []u8 };
 
 /// One subscription to a name (0.5.2, the `on` map: on.zig): the app, its program's role and the
 /// function, and the seq of the {kind: "on"} chain's update that made it — the order they were made.
@@ -158,9 +145,9 @@ pub const VTable = struct {
     lastStep: *const fn (ctx: *anyopaque) anyerror!i64,
     /// Design 2e: a fact the kernel states with no thread update listing it (an admitted entry's,
     /// when the entry is processed: log.zig requestFact) — its record put, its key in the event
-    /// index at `place` (whose step number `place.s` the instance's step number then is), in the
-    /// open write. The record's CID.
-    stateFact: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, record: Value, place: Place) anyerror![]u8,
+    /// index at `version` (whose step number `version.tick` the instance's step number then is), in
+    /// the open write. The record's CID.
+    stateFact: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, record: Value, version: Version) anyerror![]u8,
     /// A rebuild under way (index.zig): the next entry the log holds beyond the index, into the
     /// write (its processing the caller's, in the same write); false: none.
     adoptTail: *const fn (ctx: *anyopaque) anyerror!bool,
@@ -277,7 +264,7 @@ pub const Store = struct {
     pub fn lastStep(s: Store) !i64 {
         return s.vt.lastStep(s.ctx);
     }
-    pub fn stateFact(s: Store, a: std.mem.Allocator, name: []const u8, record: Value, place: Place) ![]u8 {
-        return s.vt.stateFact(s.ctx, a, name, record, place);
+    pub fn stateFact(s: Store, a: std.mem.Allocator, name: []const u8, record: Value, version: Version) ![]u8 {
+        return s.vt.stateFact(s.ctx, a, name, record, version);
     }
 };

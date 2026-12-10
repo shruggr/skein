@@ -18,25 +18,27 @@
 //   a awaits    thread ‖ at ‖ origin       → null                (the step model: a waiting thread under each
 //                                                                thread its tip's wait names, `end.wait`)
 //   h heads     name                       → tree CID            (named heads)
-//   v events    name ‖ 0 ‖ s ‖ i ‖ thread  → content CID         (0.5.0: the event index — every fact a
+//   v events    name ‖ 0 ‖ tick ‖ i        → content CID         (0.5.0: the event index — every fact a
 //                                                                step stated, keyed by its name (raw bytes,
-//                                                                then a 0) and its place (0.8.0): the step
-//                                                                number of the update listing it (its `ord`),
-//                                                                the item's index in `emitted`, the thread;
+//                                                                then a 0) and its version (stage S1): the
+//                                                                step number of the update listing it (its
+//                                                                `ord`, the tick), its position in the step
+//                                                                (1, 2, … the items of `emitted` in order;
+//                                                                0 the step's own statement); no thread;
 //                                                                runtime stage B, objects: the value links the
 //                                                                fact's content, the name the item's, so one
 //                                                                content under many names is one block;
 //                                                                design 2d: and the kernel's own fact
 //                                                                kernel/thread/<origin> of a thread's update
-//                                                                that finished or errored, its index the one
-//                                                                after the update's `emitted`; design 2e:
-//                                                                and kernel/request/<address> of an admitted
+//                                                                that finished or errored, at position 0 of
+//                                                                its tick; design 2e: and
+//                                                                kernel/request/<address> of an admitted
 //                                                                entry, stated when it is processed at a step
-//                                                                number of its own, index 0, the entry's CID
-//                                                                for the thread (format 27: the record holds
-//                                                                no hash): stateFact; format 25: and
-//                                                                kernel/srv/<service>/<path> of a step's
-//                                                                service request, listed in its `emitted`)
+//                                                                number of its own, position 0 (format 27:
+//                                                                the record holds no hash): stateFact;
+//                                                                format 25: and kernel/srv/<service>/<path>
+//                                                                of a step's service request, listed in its
+//                                                                `emitted`)
 //   d taken     source ‖ 0 ‖ fact ‖ 0 ‖ route  → {version, entry} (the chain slice: per source, fact and
 //                                                                event route (format 25), the version the
 //                                                                last ping entry at that route took — its
@@ -238,8 +240,9 @@ pub const Map = enum(u8) {
 /// `passed`. A store made before holds threads of the older shape.
 /// 27 = no hashes in an app's view (runtime stage B, 2026-12-10): a `kernel/thread/<id>` fact's
 /// record has no `update`, a `kernel/request/<route>` fact's no `entry`; an app's files are git trees
-/// at heads `<app>/<head>` it writes by path (no record-valued app heads). A store made before holds
-/// facts of the older shape.
+/// at heads `<app>/<head>` it writes by path (no record-valued app heads); a fact's key ends in its
+/// version, `tick ‖ i` (stage S1: no thread; position 0 the step's own statement, its facts 1, 2, …).
+/// A store made before holds facts of the older shape.
 pub const FORMAT: i64 = 27;
 
 /// Why a store in another format than FORMAT is refused (one written before format 14 included), one line.
@@ -817,7 +820,7 @@ pub const Index = struct {
     /// One update of a chain (of `kind`), recorded (not yet the tip).
     fn recordUpdate(ix: *Index, a: std.mem.Allocator, origin: []const u8, kind: ?[]const u8, seq: i64, cid: []const u8, u: Value) !void {
         try ix.mapPut(.updates, try cat(a, .{ origin, seq }), .{ .cid = cid });
-        try ix.writeEvents(a, origin, u);
+        try ix.writeEvents(a, u);
         // Design 2d: a thread's update that finished or errored states the kernel's fact.
         if (kind != null and std.mem.eql(u8, kind.?, "thread")) try ix.writeThreadFact(a, origin, u);
         // 0.8.0: the instance's step number so far.
@@ -862,51 +865,51 @@ pub const Index = struct {
         return out.items;
     }
 
-    /// 0.5.0: the facts an update lists in `emitted` into the event index, each at its place
-    /// (0.8.0): the update's step number (`ord`), its index, the thread. Runtime stage B (objects): an
-    /// item is {name, value: <the content's link>} — the name and the link taken from the item, no
-    /// block read. An update with no `ord` (no thread's run) places nothing.
-    fn writeEvents(ix: *Index, a: std.mem.Allocator, origin: []const u8, u: Value) !void {
+    /// 0.5.0: the facts an update lists in `emitted` into the event index, each at its version
+    /// (stage S1): the update's step number (`ord`), its position (the item's index + 1: position 0
+    /// is the step's own statement). Runtime stage B (objects): an item is {name, value: <the
+    /// content's link>} — the name and the link taken from the item, no block read. An update with
+    /// no `ord` (no thread's run) states nothing.
+    fn writeEvents(ix: *Index, a: std.mem.Allocator, u: Value) !void {
         const emitted = u.get("emitted") orelse return;
         if (emitted != .array or emitted.array.len == 0) return;
         const o = ordOf(u);
         if (o == 0) return;
         for (emitted.array, 0..) |x, i| {
             const it = logm.itemOf(x) orelse continue;
-            try ix.mapPut(.events, try eventKey(a, it.name, .{ .s = o, .i = @intCast(i), .thread = origin }), .{ .cid = it.value });
+            try ix.mapPut(.events, try eventKey(a, it.name, .{ .tick = o, .i = @intCast(i + 1) }), .{ .cid = it.value });
         }
     }
 
     /// Design 2d: a thread finishing is a fact — the update `u` of thread `origin`, when it
     /// finished or errored, states `kernel/thread/<origin>` (log.zig threadFact): its record put, its
-    /// key at its place, in the write that holds the update (a function of the log, as `resting`).
+    /// key at its version, in the write that holds the update (a function of the log, as `resting`).
     fn writeThreadFact(ix: *Index, a: std.mem.Allocator, origin: []const u8, u: Value) !void {
         const f = (try logm.threadFact(a, origin, u)) orelse return;
         const rc = try ix.putValue(a, f.record);
-        try ix.mapPut(.events, try eventKey(a, f.name, f.place), .{ .cid = rc });
+        try ix.mapPut(.events, try eventKey(a, f.name, f.version), .{ .cid = rc });
     }
 
-    /// A place as the event index orders it: s ‖ i ‖ thread (numbers as every map's; the thread last,
-    /// ordering nothing: (s, i) is one fact's).
-    pub fn placeKey(a: std.mem.Allocator, p: storem.Place) ![]u8 {
-        return cat(a, .{ p.s, p.i, p.thread });
+    /// A version as the event index orders it: tick ‖ i (numbers as every map's).
+    pub fn versionKey(a: std.mem.Allocator, v: storem.Version) ![]u8 {
+        return cat(a, .{ v.tick, v.i });
     }
 
-    /// An event index key: the name, a 0, the place.
-    pub fn eventKey(a: std.mem.Allocator, name: []const u8, p: storem.Place) ![]u8 {
-        return cat(a, .{ name, &[_]u8{0}, try placeKey(a, p) });
+    /// An event index key: the name, a 0, the version.
+    pub fn eventKey(a: std.mem.Allocator, name: []const u8, v: storem.Version) ![]u8 {
+        return cat(a, .{ name, &[_]u8{0}, try versionKey(a, v) });
     }
 
-    const PlacedRow = struct { name: []const u8, place_key: []const u8, place: storem.Place, record: []const u8 };
+    const VersionedRow = struct { name: []const u8, version_key: []const u8, version: storem.Version, record: []const u8 };
 
-    fn parseEventKey(key: []const u8, v: Value) !PlacedRow {
+    fn parseEventKey(key: []const u8, v: Value) !VersionedRow {
         const z = std.mem.indexOfScalar(u8, key, 0) orelse return error.BadIndex;
         const rest = key[z + 1 ..];
-        if (rest.len <= 16) return error.BadIndex;
+        if (rest.len != 16) return error.BadIndex;
         return .{
             .name = key[0..z],
-            .place_key = rest,
-            .place = .{ .s = readBe64(rest[0..8]), .i = readBe64(rest[8..16]), .thread = rest[16..] },
+            .version_key = rest,
+            .version = .{ .tick = readBe64(rest[0..8]), .i = readBe64(rest[8..16]) },
             .record = Value.cidOf(v) orelse return error.BadIndex,
         };
     }
@@ -917,10 +920,10 @@ pub const Index = struct {
     pub fn eventsRead(ix: *Index, a: std.mem.Allocator, q: storem.EventsQuery) ![]storem.EventRow {
         const s = ix.scratch();
         const prefix = if (q.prefix) q.name else try cat(s, .{ q.name, &[_]u8{0} });
-        const after: ?[]const u8 = if (q.after) |p| try placeKey(s, p) else null;
-        var rows = std.array_list.Managed(PlacedRow).init(s);
+        const after: ?[]const u8 = if (q.after) |v| try versionKey(s, v) else null;
+        var rows = std.array_list.Managed(VersionedRow).init(s);
         // WP-K4: one name and `after`: the read starts just past `after` (the least key above
-        // name ‖ 0 ‖ place(after) is that key ‖ 0) instead of reading every event of the name — the
+        // name ‖ 0 ‖ version(after) is that key ‖ 0) instead of reading every event of the name — the
         // same rows, a cost that follows what comes after it. A prefix spans names: read whole.
         const lo = if (!q.prefix and after != null) try cat(s, .{ prefix, after.?, &[_]u8{0} }) else prefix;
         const hi = try successor(s, prefix);
@@ -934,24 +937,24 @@ pub const Index = struct {
             try ix.range(s, .events, lo, hi, null, false);
         for (kvs) |kv| {
             const r = try parseEventKey(kv.key, kv.value);
-            if (after) |x| if (std.mem.order(u8, r.place_key, x) != .gt) continue;
-            // The keys come by name, then place: the last of a name replaces the one before.
+            if (after) |x| if (std.mem.order(u8, r.version_key, x) != .gt) continue;
+            // The keys come by name, then version: the last of a name replaces the one before.
             if (q.latest and rows.items.len > 0 and std.mem.eql(u8, rows.items[rows.items.len - 1].name, r.name)) {
                 rows.items[rows.items.len - 1] = r;
                 continue;
             }
             try rows.append(r);
         }
-        std.mem.sort(PlacedRow, rows.items, {}, struct {
-            fn lt(_: void, x: PlacedRow, y: PlacedRow) bool {
-                return std.mem.order(u8, x.place_key, y.place_key) == .lt;
+        std.mem.sort(VersionedRow, rows.items, {}, struct {
+            fn lt(_: void, x: VersionedRow, y: VersionedRow) bool {
+                return std.mem.order(u8, x.version_key, y.version_key) == .lt;
             }
         }.lt);
         const n = if (q.limit) |l| @min(l, rows.items.len) else rows.items.len;
         const out = try a.alloc(storem.EventRow, n);
         for (rows.items[0..n], out) |r, *o| o.* = .{
             .name = try a.dupe(u8, r.name),
-            .place = .{ .s = r.place.s, .i = r.place.i, .thread = try a.dupe(u8, r.place.thread) },
+            .version = r.version,
             .record = try a.dupe(u8, r.record),
         };
         return out;
@@ -959,7 +962,7 @@ pub const Index = struct {
 
     /// The chain slice (the one read): the event index read of another source's backend `b`, over its
     /// committed keys (no overlay: nothing of this write is the source's). A key is `v ‖ name ‖ 0 ‖
-    /// version`, the version any length ≥ 1 (I-2: opaque; this reads no place in it). One name and
+    /// version`, the version any length ≥ 1 (I-2: opaque; this reads no tick in it). One name and
     /// `after_version`: from the least key above it; `latest`: one backward step; `limit`: the page.
     /// In key order (name, then version); the record read through the source by its CID.
     pub fn sourceRead(a: std.mem.Allocator, b: Backend, q: storem.EventsQuery) ![]storem.SourceRow {
@@ -1075,15 +1078,16 @@ pub const Index = struct {
     }
 
     /// Design 2e: a fact the kernel states with no thread update listing it (an admitted entry's,
-    /// log.zig requestFact): its record put, its key `v ‖ name ‖ 0 ‖ place`, and the instance's step
-    /// number moved to `place.s` (the place takes a step number of its own, as an update's `ord` does).
-    fn stateFactFn(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, record: Value, place: storem.Place) anyerror![]u8 {
+    /// log.zig requestFact): its record put, its key `v ‖ name ‖ 0 ‖ version`, and the instance's
+    /// step number moved to `version.tick` (the version takes a step number of its own, as an
+    /// update's `ord` does).
+    fn stateFactFn(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, record: Value, version: storem.Version) anyerror![]u8 {
         const ix = self(ctx);
         if (ix.read_only) return error.ReadOnly;
         const s = ix.scratch();
         const rc = try ix.putValue(s, record);
-        try ix.mapPut(.events, try eventKey(s, name, place), .{ .cid = rc });
-        if (place.s > ix.pos.steps) ix.pos.steps = place.s;
+        try ix.mapPut(.events, try eventKey(s, name, version), .{ .cid = rc });
+        if (version.tick > ix.pos.steps) ix.pos.steps = version.tick;
         return a.dupe(u8, rc);
     }
 
