@@ -6,9 +6,9 @@
 // are prefix-free in binary, so concatenations of them split unambiguously; strings are
 // uvarint-length-prefixed). The value is dag-cbor (null for the maps that only hold keys):
 //
-//   c chains    origin                     → {tip, seq}          (the tip of each of the head and
-//                                                                dispatch chains; threads are no chains:
-//                                                                their steps are facts)
+//   c chains    origin                     → {tip, seq}          (the tip of each head chain; threads
+//                                                                and the route table are no chains:
+//                                                                their steps and rows are facts)
 //   h heads     name                       → tree CID            (named heads)
 //   v events    name ‖ 0 ‖ tick ‖ i        → content CID         (the facts: every statement, keyed by
 //                                                                its name (raw bytes, then a 0) and its
@@ -156,7 +156,7 @@ pub const Map = enum(u8) {
 /// The store format this kernel writes (see the header): the maps `c`, `h`, `v`, `m`; every
 /// step stated under `kernel/step` and `kernel/thread/<T>` at its version (tick, 0), its statements
 /// at (tick, 1, 2, …) — the commit step's `kernel/request`, `kernel/unique`, `kernel/taken`, a wait's
-/// `kernel/await/<S>`; `c` the tips of the head and dispatch chains only; an app's files git
+/// `kernel/await/<S>`; `c` the tips of the head chains only; an app's files git
 /// trees at heads `<app>/<head>`; the one pointer `log`. A store in any other format is refused
 /// (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
 pub const FORMAT: i64 = 27;

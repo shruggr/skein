@@ -24,21 +24,24 @@
 // submit is an ordinary row with a handler, and every event row is a ping route: scheduler.zig.)
 //
 // Design 2e: an admitted entry is the fact `kernel/request/<its row's key>` (log.zig requestFactName),
-// stated when it is processed; the row's handler is that fact's answerer, launched before the fact's
-// subscribers (scheduler.zig launchFor). The key fields and the two lookups are as they were.
+// stated by its commit step; the row's handler is its thread's next step (scheduler.zig commitStep).
 //
 // A row's key is (`path`, `prefix`) for request and read rows together — one path takes one row —
-// and `name` for event rows. The table is one chain per instance: origin {kind: "dispatch"}, one
-// update per change {op: "add" | "remove", row, thread?, input, at}; the rows are the updates folded
-// in order. `add` replaces the row with that key in place (nothing written when it is the same),
-// else appends; `remove` deletes it (nothing written when there is none). The genesis's `routes`
-// are written as the chain's first updates (no `thread`); afterwards only the kernel's `route`
-// operation changes it (and the claim removes its own row). No program import reaches it.
+// and `name` for event rows. Stage S5: the table is facts a kernel step states, one name per key
+// (log.zig routeFactName) — `kernel/route/path/<path, hex>`, `kernel/route/prefix/<path, hex>`,
+// `kernel/route/event/<name, hex>` — its content the row itself, or `{removed: <the row removed>}`.
+// A change is stated only when it changes the name's latest statement (`set`): an add of the row the
+// name holds already, a remove of a name holding none, state nothing. The table is every statement under `kernel/route/`, in version order, folded by name
+// (`current`): a row replaces its name's row in place, else comes last; a removal deletes it. The
+// genesis's step states its `routes`; afterwards only the kernel's `route` operation states rows (and
+// the claim removes its own row). No program import states under `kernel/`.
 const std = @import("std");
 const cbor = @import("cbor");
 const json = @import("json.zig");
 const heads = @import("heads.zig");
 const grants = @import("grants.zig");
+const logm = @import("log.zig");
+const program = @import("program.zig");
 const Store = @import("store.zig").Store;
 const Value = cbor.Value;
 
@@ -112,20 +115,6 @@ fn isNamePart(s: []const u8) bool {
 /// Whether `s` names a role a row may name: anyone, user, root, or <app>.<role>.
 pub fn isRowRole(s: []const u8) bool {
     return std.mem.eql(u8, s, grants.ANYONE) or std.mem.eql(u8, s, grants.USER) or grants.isGrantable(s);
-}
-
-fn originValue(a: std.mem.Allocator) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("kind", cbor.string("dispatch"));
-    return m.value();
-}
-
-pub fn origin(a: std.mem.Allocator) ![]u8 {
-    return cbor.cidOfValue(a, try originValue(a));
-}
-
-pub fn open(a: std.mem.Allocator, s: Store) ![]u8 {
-    return s.chainOpen(a, try originValue(a));
 }
 
 /// A name or path: not empty, no space or NUL.
@@ -231,52 +220,47 @@ fn checksOf(v: Value) []const Value {
     return cs.array;
 }
 
-/// The same key: request and read rows by (path, prefix), event rows by name.
-pub fn sameKey(x: Row, y: Row) bool {
-    if ((x.kind == .event) != (y.kind == .event)) return false;
-    return std.mem.eql(u8, x.key, y.key) and x.prefix == y.prefix;
+/// One statement of the route table as `fold` takes it: its name and its content.
+pub const Statement = struct { name: []const u8, content: Value };
+
+/// Whether `v` is a removal's content, {removed: <the row removed>}.
+fn isRemoval(v: Value) bool {
+    return v == .map and v.map.len == 1 and Value.cidOf(v.get("removed")) != null;
 }
 
-fn sameRow(a: std.mem.Allocator, x: Row, y: Row) bool {
-    const bx = cbor.encode(a, x.value) catch return false;
-    const by = cbor.encode(a, y.value) catch return false;
-    return std.mem.eql(u8, bx, by);
-}
-
-/// The rows after `updates` (each {op, row, …}), in table order.
-pub fn fold(a: std.mem.Allocator, updates: []const Value) ![]Row {
+/// The rows after `statements` (every statement under `kernel/route/`, in version order), in table
+/// order: a row replaces the row of its name in place, else comes last; a removal deletes it.
+/// error.BadIndex: a content that is neither (only the kernel states there).
+pub fn fold(a: std.mem.Allocator, statements: []const Statement) ![]Row {
+    var names = std.array_list.Managed([]const u8).init(a);
     var out = std.array_list.Managed(Row).init(a);
-    for (updates) |u| {
-        const op = Value.str(u.get("op")) orelse continue;
-        const r = rowOf(u.get("row") orelse continue) orelse continue;
-        var idx: ?usize = null;
-        for (out.items, 0..) |x, i| if (sameKey(x, r)) {
-            idx = i;
-            break;
-        };
-        if (std.mem.eql(u8, op, "add")) {
-            if (idx) |i| out.items[i] = r else try out.append(r);
-        } else if (std.mem.eql(u8, op, "remove")) {
-            if (idx) |i| _ = out.orderedRemove(i);
-        }
+    for (statements) |st| {
+        const at: ?usize = for (names.items, 0..) |n, i| {
+            if (std.mem.eql(u8, n, st.name)) break i;
+        } else null;
+        if (rowOf(st.content)) |r| {
+            if (at) |i| out.items[i] = r else {
+                try names.append(st.name);
+                try out.append(r);
+            }
+        } else if (isRemoval(st.content)) {
+            if (at) |i| {
+                _ = names.orderedRemove(i);
+                _ = out.orderedRemove(i);
+            }
+        } else return error.BadIndex;
     }
     return out.items;
 }
 
-/// The rows now; null if the chain was never opened (no genesis processed). One key read, the
-/// chain's tip (design 2b-2: what a check read of the route table is that key); the updates are
-/// blocks, found from the tip back by `prev` (never change).
-pub fn current(a: std.mem.Allocator, s: Store) !?[]Row {
-    const o = try origin(a);
-    var c = (try s.chainTip(a, o)) orelse return null;
-    var back = std.array_list.Managed(Value).init(a);
-    while (!std.mem.eql(u8, c, o)) {
-        const u = (try s.get(a, c)) orelse return error.NotFound;
-        try back.append(u);
-        c = @constCast(Value.cidOf(u.get("prev")) orelse return error.BadChain);
-    }
-    std.mem.reverse(Value, back.items);
-    return try fold(a, back.items);
+/// The rows now: every statement under `kernel/route/` (in a step, its own first: `pending`), in
+/// version order, folded (`fold`). What a check reads of the route table is that range: a statement
+/// under it between a check and its commit fails the commit's condition (design 2b-2).
+pub fn current(a: std.mem.Allocator, s: Store, pending: ?program.Pending) ![]Row {
+    const rows = try program.eventsRows(a, s, .{ .name = logm.ROUTE_FACTS, .prefix = true }, pending);
+    const sts = try a.alloc(Statement, rows.len);
+    for (rows, sts) |r, *x| x.* = .{ .name = r.name, .content = (try s.get(a, r.record)) orelse return error.NotFound };
+    return fold(a, sts);
 }
 
 /// The rows as a dag-cbor array (a program's input, the host's `routes` frame).
@@ -286,36 +270,43 @@ pub fn valueOf(a: std.mem.Allocator, rows: []const Row) !Value {
     return .{ .array = out };
 }
 
-pub const By = struct { thread: ?[]const u8, input: []const u8, at: i64 };
+/// A name's latest statement (the step's own first: `pending`): its content's CID and whether it
+/// states a row (else a removal); null: none.
+const Latest = struct { cid: []const u8, row: bool };
 
-/// Whether a change changes the table (reads only). `v` is the row (for a remove, its key fields
-/// suffice: kind, path | name, prefix — the rest must still make a row).
-pub fn changes(a: std.mem.Allocator, s: Store, op: []const u8, v: Value) !bool {
-    const now = (try current(a, s)) orelse &.{};
+fn latestOf(a: std.mem.Allocator, s: Store, pending: ?program.Pending, name: []const u8) !?Latest {
+    const rows = try program.eventsRows(a, s, .{ .name = name, .latest = true }, pending);
+    if (rows.len == 0) return null;
+    const c = rows[rows.len - 1].record;
+    const v = (try s.get(a, c)) orelse return error.NotFound;
+    if (rowOf(v) != null) return .{ .cid = c, .row = true };
+    if (isRemoval(v)) return .{ .cid = c, .row = false };
+    return error.BadIndex;
+}
+
+/// A change by a kernel step: `op` "add" (the row `v`, added or replacing the row of its key) or
+/// "remove" (the row of `v`'s key — its kind, path | name, prefix name it), stated in the step's
+/// `said` when it changes what the name's latest statement (the step's own first) says: an add of the
+/// row the name holds already, and a remove of a name holding none, state nothing. A removal's content
+/// links the row it removes. Whether it changed.
+pub fn set(a: std.mem.Allocator, s: Store, said: *program.Said, tick: i64, op: []const u8, v: Value) !bool {
     const r = rowOf(v) orelse return error.BadRow;
     const add = std.mem.eql(u8, op, "add");
     if (!add and !std.mem.eql(u8, op, "remove")) return error.BadRow;
-    var listed: ?Row = null;
-    for (now) |x| if (sameKey(x, r)) {
-        listed = x;
-    };
+    const name = try logm.routeFactName(a, r);
+    const now = try latestOf(a, s, said.pending(tick), name);
     if (add) {
-        if (listed) |x| if (sameRow(a, x, r)) return false;
-    } else if (listed == null) return false;
-    return true;
-}
-
-/// Apply a change; the update written, or null when it changes nothing (`changes`).
-pub fn apply(a: std.mem.Allocator, s: Store, op: []const u8, v: Value, by: By) !?[]u8 {
-    if (!try changes(a, s, op, v)) return null;
-    const o = try open(a, s);
+        const c = try cbor.cidOfValue(a, v);
+        if (now) |x| if (x.row and std.mem.eql(u8, x.cid, c)) return false;
+        _ = try said.list(name, try s.put(a, v));
+        return true;
+    }
+    const x = now orelse return false;
+    if (!x.row) return false;
     var m = cbor.MapBuilder.init(a);
-    try m.put("op", cbor.string(op));
-    try m.put("row", v);
-    try m.put("thread", cbor.optCid(by.thread));
-    try m.put("input", cbor.cidv(by.input));
-    try m.put("at", cbor.int(by.at));
-    return try s.chainAppend(a, o, m.value());
+    try m.put("removed", cbor.cidv(x.cid));
+    _ = try said.list(name, try s.put(a, m.value()));
+    return true;
 }
 
 // ---------------------------------------------------------------- the match
@@ -386,26 +377,28 @@ test "rows: kinds, roles on every request and read row, anyone needs a check, ke
     try std.testing.expect(!try ok(a, try testRow(a, &.{ .{ "transport", S("http") }, .{ "address", S("/x") }, .{ "role", S("user") }, .{ "handler", S("x.y") } })));
 }
 
-test "rows: fold by key — a path takes one row, request or read; events by name; the match exact first, then the longest prefix" {
+test "rows: fold by name — a path takes one row, request or read; events by name; a removal deletes; the match exact first, then the longest prefix; the names" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const S = cbor.string;
     const up = struct {
-        fn f(al: std.mem.Allocator, op: []const u8, r: Value) !Value {
-            var m = cbor.MapBuilder.init(al);
-            try m.put("op", cbor.string(op));
-            try m.put("row", r);
-            return m.value();
+        fn add(al: std.mem.Allocator, r: Value) !Statement {
+            return .{ .name = try logm.routeFactName(al, rowOf(r).?), .content = r };
         }
-    }.f;
+        fn remove(al: std.mem.Allocator, r: Value) !Statement {
+            var m = cbor.MapBuilder.init(al);
+            try m.put("removed", cbor.cidv(try cbor.cidOfValue(al, r)));
+            return .{ .name = try logm.routeFactName(al, rowOf(r).?), .content = m.value() };
+        }
+    };
     const req = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/site/x") }, .{ "role", S("user") }, .{ "handler", S("site.x") }, .{ "id", S("exact") } });
     const read = try testRow(a, &.{ .{ "kind", S("read") }, .{ "path", S("/site/") }, .{ "prefix", .{ .bool = true } }, .{ "role", S("anyone") }, .{ "handler", S("site.get") }, .{ "id", S("read") } });
     const deeper = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/site/deep/") }, .{ "prefix", .{ .bool = true } }, .{ "role", S("root") }, .{ "handler", S("site.put") }, .{ "id", S("deeper") } });
     const ev = try testRow(a, &.{ .{ "kind", S("event") }, .{ "name", S("/site/x") }, .{ "handler", S("site.ev") }, .{ "id", S("event") } });
     // A read row at the request row's path replaces it (one path, one row).
     const read_x = try testRow(a, &.{ .{ "kind", S("read") }, .{ "path", S("/site/x") }, .{ "role", S("anyone") }, .{ "handler", S("site.x") }, .{ "id", S("read-x") } });
-    const rows = try fold(a, &.{ try up(a, "add", req), try up(a, "add", read), try up(a, "add", deeper), try up(a, "add", ev) });
+    const rows = try fold(a, &.{ try up.add(a, req), try up.add(a, read), try up.add(a, deeper), try up.add(a, ev) });
     try std.testing.expectEqual(@as(usize, 4), rows.len);
     try std.testing.expectEqualStrings("exact", Value.str(forPath(rows, "/site/x").?.value.get("id")).?);
     try std.testing.expectEqualStrings("read", Value.str(forPath(rows, "/site/y").?.value.get("id")).?);
@@ -414,9 +407,17 @@ test "rows: fold by key — a path takes one row, request or read; events by nam
     // An event row is never a request's, a request row never an event's.
     try std.testing.expectEqualStrings("event", Value.str(forName(rows, "/site/x").?.value.get("id")).?);
     try std.testing.expect(forName(rows, "/site/y") == null);
-    const rows2 = try fold(a, &.{ try up(a, "add", req), try up(a, "add", read_x), try up(a, "add", ev), try up(a, "remove", read) });
+    const rows2 = try fold(a, &.{ try up.add(a, req), try up.add(a, read_x), try up.add(a, ev), try up.remove(a, read) });
     try std.testing.expectEqual(@as(usize, 2), rows2.len);
     try std.testing.expect(forPath(rows2, "/site/x").?.isRead());
+    // The read row replaced the request row in its place (first); the event row after it.
+    try std.testing.expect(rows2[0].isRead() and rows2[1].kind == .event);
+    // A content neither a row nor a removal: error.BadIndex.
+    try std.testing.expectError(error.BadIndex, fold(a, &.{.{ .name = "kernel/route/path/2f", .content = .{ .map = &.{} } }}));
+    // The names: the key hex, under its family.
+    try std.testing.expectEqualStrings("kernel/route/path/2f736974652f78", try logm.routeFactName(a, rowOf(req).?));
+    try std.testing.expectEqualStrings("kernel/route/prefix/2f736974652f", try logm.routeFactName(a, rowOf(read).?));
+    try std.testing.expectEqualStrings("kernel/route/event/2f736974652f78", try logm.routeFactName(a, rowOf(ev).?));
     // The handler split: app and function; a kernel row's operation.
     const r = rowOf(deeper).?;
     try std.testing.expectEqualStrings("site", r.app.?);

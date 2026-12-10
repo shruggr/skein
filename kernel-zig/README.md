@@ -1,8 +1,8 @@
 # kernel-zig
 
 The skein kernel in Zig: the block store, the input log, the index (ordered keys beside the
-blocks), the scheduler, the kernel's tables (objects, heads, the route table) and its facts (the
-grants and the claim among them), the WASI preview1 imports and the `skein` imports. It builds for `wasm32-freestanding`: the wasm
+blocks), the scheduler, the kernel's tables (objects, heads) and its facts (the
+grants, the claim and the route table among them), the WASI preview1 imports and the `skein` imports. It builds for `wasm32-freestanding`: the wasm
 kernel the Go host embeds (gohost/kernelwasm), its engine and store the host's imports. Its unit
 tests run natively, programs on wasmtime's C API, stores in memory. The same log gives the same
 entries, records, CIDs, derived state and fuel on every replay.
@@ -36,8 +36,7 @@ The row's handler runs directly — an app's
 class (the request's thread) or a kernel operation (objects, head, route, grant, claim, sign; reject only in the chain instance) that
 returns data. A kernel step (`kernel.<op>`, `kernel.genesis`, `kernel.commit`, `kernel.sign`) lists
 what it states as an app step does (`program.Said`) and reads it first; what can fail comes first —
-its reads, its statements, its answer and its end — and its direct writes last: a head moved, then
-route rows (stage S4). THE STEP MODEL (format 26): a thread is a kernel-held object of a CLASS, fields and
+its reads, its statements, its answer and its end — and its direct writes last: a head moved. THE STEP MODEL (format 26): a thread is a kernel-held object of a CLASS, fields and
 methods; a STEP is one method run over ONE arrival — input `{kind: "step", class, method, fields?,
 arrival: {at, request | firing | launched | continuation}, self: {handle, identity}}`, output
 `{fields: bytes, next: {done: value} | {wait: [thread CIDs], method}}`. A wait's method runs once
@@ -127,7 +126,7 @@ replayed like any other field.
   against the chain.
 - **The field**: every update that ends a step (`finished`, `errored`,
   `waiting`) has `fuel` (an integer); `running` updates have none, nor do
-  heads and dispatch chains. A step that failed before running wasm
+  head chains. A step that failed before running wasm
   records `fuel: 0`.
 - **The limit**: `fuelPerStep` in the genesis's `defaults` (a decimal
   string, as every default is; `src/runtime/log.ts` `DEFAULTS` gives
@@ -220,9 +219,15 @@ imports in `program.zig`):
   `kernel/service/<caller>/<service>` — stated by the genesis's step, the claim's and `grant`'s, each
   only when it changes what is held (`grant` answers `changed`); who holds what is each name's latest
   statement. The claim's step states `kernel/grant/root/<the sender, hex>`, then `kernel/claim` (a
-  link to the claim's entry: its sender is the claimant, its request's body the handle and domain);
-  there is no grants record and no head `grants` or `claim` (the names stay refused as heads). Checks
-  and read handlers are handed no `id`.
+  link to the claim's entry: its sender is the claimant, its request's body the handle and domain),
+  then its own row's removal; there is no grants record and no head `grants` or `claim` (the names
+  stay refused as heads). (Stage S5) the route table, one name per row's key —
+  `kernel/route/path/<path, hex>` (a request or read row, not a prefix), `kernel/route/prefix/<path,
+  hex>`, `kernel/route/event/<name, hex>` — its content the row's own block or `{removed: <link to the row removed>}`; stated by the genesis's step (its
+  `routes`, in order), `route`'s and the claim's, each only when it changes the name's latest
+  statement (`route` answers `changed`). The table is every statement under `kernel/route/` in
+  version order, folded by name: a row replaces its name's row in place, else comes last; a removal
+  deletes it. Checks and read handlers are handed no `id`.
 - **Gone**: `get`, `put`, `putblock`, `head`, `advance`, `emit`, `events`. A program importing one
   still links (as any unknown `skein` import) and the call answers 52. The callee input has no `step`;
   the plain call has no `pending` (no write cache: nothing is put).
@@ -315,12 +320,12 @@ docs/BOOTSTRAP.md). The kernel adds only this:
 
 - **genesis `tree?`** (`log.zig`): a git-raw CID, the system tree the loader
   pre-filled. Processing the genesis (`scheduler.zig`) sets the head `main` to
-  it. The head update has no `thread` (`heads.By.thread` is optional), and the
+  it. The head update names the genesis's thread, and the
   genesis is refused if the tree is not in the store.
 - **genesis `heads?`** (#141, `log.zig`): `{<head name>: <record CID>}`, the
   heads of an image's installed apps (`<app>/app`, `reads`), their records
-  pre-filled by the loader. Processing the genesis advances each, after the
-  dispatch rows and `main`, with no `thread`; refused if a record is not in
+  pre-filled by the loader. Processing the genesis advances each, after
+  `main`, under the genesis's thread; refused if a record is not in
   the store, and a genesis naming `main`, `claim` or `grants` there is
   malformed. No format bump: a genesis without it reads as before.
 - **genesis `owner?`** (#89, `log.zig`): an image names no owner. Its
@@ -357,7 +362,7 @@ The store is a key→bytes map of blocks, one pointer — `log` (the log's tip; 
 
 | map | key → value | answers |
 |---|---|---|
-| `chains` (`c`) | origin → {tip, seq} | the tips of the head and dispatch chains (threads are no chains: their steps are facts) |
+| `chains` (`c`) | origin → {tip, seq} | the tips of the head chains (threads and the route table are no chains: their steps and rows are facts) |
 | `heads` (`h`) | name → tree | `head` |
 | `events` (`v`) | name ‖ 0 ‖ tick ‖ i → content | the facts, by name and version: every step (`kernel/step`, `kernel/thread/<T>`), and every statement — `kernel/request`, `kernel/unique`, `kernel/taken`, `kernel/await`, `kernel/sign`, `kernel/srv`, `kernel/on`, an app's |
 | `meta` (`m`) | "format" → the format | the index's format |

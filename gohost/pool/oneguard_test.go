@@ -242,8 +242,8 @@ func TestGuardRoleRemoved(t *testing.T) {
 	})
 }
 
-// 2b-2 and P7: a route changed between a check and its commit (the route table's chain tip key, read
-// once per check, moved): removed — the rerun finds no row (404); changed in place to role root —
+// 2b-2 and P7: a route changed between a check and its commit (a statement under `kernel/route/`,
+// the range the check read once, came in): removed — the rerun finds no row (404); changed in place to role root —
 // the rerun's gate refuses (403). Nothing written.
 func TestGuardRouteChanged(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {

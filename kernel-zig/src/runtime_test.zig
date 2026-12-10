@@ -1961,7 +1961,8 @@ test "skein next: claim — root to the claimant's key and the claim row removed
     const al = arena.allocator();
     var rs = std.array_list.Managed(Value).init(al);
     try rs.appendSlice(try startRows(al));
-    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/claim") }, .{ "role", S("user") }, .{ "handler", S("kernel.claim") } }));
+    const claim_row = try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/claim") }, .{ "role", S("user") }, .{ "handler", S("kernel.claim") } });
+    try rs.append(claim_row);
     const w = try World.init(testing.allocator, rs.items, false);
     defer w.deinit();
     const a = w.a();
@@ -1970,10 +1971,14 @@ test "skein next: claim — root to the claimant's key and the claim row removed
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf((try bodyOf(a, c.answer)).get("done").?.get("root")).?);
     try testing.expect(try grants.holds(a, w.store(), null, grants.ROOT, &kk().stranger.public));
     // Stage S4: the claim's step stated `kernel/grant/root/<the claimant, hex>` {held: true}, then
-    // `kernel/claim` → the claim's entry — and moved no head `claim`.
+    // `kernel/claim` → the claim's entry — and moved no head `claim`; stage S5: then its row's
+    // removal, {removed: <the row>}.
     const last = (try scheduler.Runtime.lastStepIn(a, w.store(), c.thread.?)).?;
     const st = last.rec.get("stated").?.array;
-    try testing.expectEqual(@as(usize, 2), st.len);
+    try testing.expectEqual(@as(usize, 3), st.len);
+    try testing.expectEqualStrings(try logm.routeFactName(a, dispatch.rowOf(claim_row).?), logm.itemOf(st[2]).?.name);
+    const removed = (try w.store().get(a, logm.itemOf(st[2]).?.value)).?;
+    try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, claim_row), Value.cidOf(removed.get("removed")).?);
     const gname = try logm.grantFactName(a, grants.ROOT, &kk().stranger.public);
     try testing.expectEqualStrings(gname, logm.itemOf(st[0]).?.name);
     try testing.expectEqual(true, (try w.store().get(a, logm.itemOf(st[0]).?.value)).?.get("held").?.bool);
@@ -2071,7 +2076,8 @@ test "stage S4: the genesis's step states its grants (role order, keys as listed
     const last = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?;
     try testing.expectEqualStrings("kernel.genesis", Value.str(last.rec.get("method")).?);
     const st = last.rec.get("stated").?.array;
-    try testing.expectEqual(@as(usize, 2), st.len);
+    // Its grants, then (stage S5) its routes.
+    try testing.expectEqual(2 + (try startRows(a)).len, st.len);
     try testing.expectEqualStrings(try logm.grantFactName(a, "root", &kk().root.public), logm.itemOf(st[0]).?.name);
     try testing.expectEqualStrings(try logm.grantFactName(a, "next.admin", &kk().admin.public), logm.itemOf(st[1]).?.name);
     try testing.expect(try grants.hasRoot(a, w.store(), null));
@@ -2091,7 +2097,7 @@ test "stage S4 (F): a genesis whose tree, or a head's record, is not in the stor
         try testing.expectEqualStrings("kernel.genesis", Value.str(last.rec.get("method")).?);
         try testing.expectEqual(scheduler.Runtime.EndKind.failed, scheduler.Runtime.endKind(last.rec));
         try testing.expectEqual(@as(usize, 0), last.rec.get("stated").?.array.len);
-        try testing.expect((try dispatch.current(a, w.store())) == null); // the route table never opened
+        try testing.expectEqual(@as(usize, 0), (try dispatch.current(a, w.store(), null)).len); // no route stated
         try testing.expect((try w.head("next/app")) == null);
         try testing.expect((try w.head("main")) == null);
         // Only the steps themselves are stated.
@@ -2370,10 +2376,15 @@ test "runtime stage B (objects, P1): one content under many names — {x: 1} sta
         try testing.expectEqualStrings(n, Value.str(x.get("name")).?);
         try testing.expectEqualSlices(u8, id, itemValue(x));
     }
-    // No block of the store is a fused fact (kind event, or an `event` name in it).
+    // No block of the store is a fused fact (kind event, or an `event` name in it). (Stage S5: a
+    // route row's block — an event row's kind is `event` — is the content of its `kernel/route/…`
+    // statement, no fact.)
+    var route_rows: std.StringHashMapUnmanaged(void) = .empty;
+    for (try w.stated(0)) |r| if (std.mem.startsWith(u8, r.name, logm.ROUTE_FACTS)) try route_rows.put(a, r.record, {});
     var it = w.mem.blocks.iterator();
     while (it.next()) |e| {
         if (cidm.codecOf(e.key_ptr.*) == cidm.RAW) continue;
+        if (route_rows.contains(e.key_ptr.*)) continue;
         const v = cbor.decode(a, e.value_ptr.*) catch continue;
         if (v != .map) continue;
         try testing.expect(!std.mem.eql(u8, Value.str(v.get("kind")) orelse "", "event"));
@@ -2749,8 +2760,8 @@ test "WP-K1: a view made at P while the writer commits past it — the view chec
     try testing.expectEqual(@as(i128, 409), (try x.rt.check(a, again)).refused.status);
     try testing.expect((try v.check(a, again)) == .ready);
     // The view's routes are P's: equal to the other view's at P, and without /added.
-    const rows_v = (try dispatch.current(a, k.store())).?;
-    try testing.expectEqualSlices(u8, try cbor.encode(a, try dispatch.valueOf(a, (try dispatch.current(a, f.store())).?)), try cbor.encode(a, try dispatch.valueOf(a, rows_v)));
+    const rows_v = try dispatch.current(a, k.store(), null);
+    try testing.expectEqualSlices(u8, try cbor.encode(a, try dispatch.valueOf(a, try dispatch.current(a, f.store(), null))), try cbor.encode(a, try dispatch.valueOf(a, rows_v)));
     try testing.expect(dispatch.forPath(rows_v, "/added") == null);
     // A call on the view runs at P; its input names no state (format 14: there is no state record).
     const res = try v.call(a, try appProg(x, "probe"), "input", "", null, 1_800_000_000_000);
@@ -3653,7 +3664,7 @@ fn expectRefusedEmpty(b: session.Booted, want: []const u8, dst: *const Mem) !voi
 
 /// The booted instance, opened as a writer: its route keys, in order.
 fn routeKeys(a: std.mem.Allocator, k: *Kern) ![]const []const u8 {
-    const rows = (try dispatch.current(a, k.store())) orelse &.{};
+    const rows = try dispatch.current(a, k.store(), null);
     const out = try a.alloc([]const u8, rows.len);
     for (rows, out) |x, *o| o.* = try std.fmt.allocPrint(a, "{s} {s}", .{ @tagName(x.kind), x.key });
     return out;
@@ -3747,7 +3758,7 @@ test "K6b-2 skein_boot: signer + wallet + swap with a root row and the /kernel/s
     // Stage S4: each a fact of its own: `kernel/call/<caller>/<callee>/<name, hex>`, `kernel/service/<caller>/<service>`.
     try testing.expectEqual(@as(usize, 1), (try k.store().events(a, .{ .name = "kernel/call/amm/signer/2a", .latest = true })).len);
     try testing.expectEqual(@as(usize, 1), (try k.store().events(a, .{ .name = "kernel/service/amm/chain", .latest = true })).len);
-    const rows = (try dispatch.current(a, k.store())).?;
+    const rows = try dispatch.current(a, k.store(), null);
     const last = rows[rows.len - 1].value;
     try testing.expectEqualStrings("www", Value.str(last.get("root")).?);
     // Q-P2 (design 6): an image installing the signer app carries the answer row /kernel/sign (an app's
@@ -7373,7 +7384,7 @@ test "subscriptions: on, off, on of one subscription in one step ends on and fir
 /// The route table as code is handed it (callContext `routes`, the `routes` op's `rows`): its rows, in order.
 fn tableOf(w: *World) ![]const Value {
     const a = w.a();
-    const rows = (try dispatch.current(a, w.store())) orelse &.{};
+    const rows = try dispatch.current(a, w.store(), null);
     return (try dispatch.valueOf(a, rows)).array;
 }
 
@@ -7492,4 +7503,105 @@ test "the route table: what a request matches — the exact path before a prefix
     try testing.expect(try routeBy(w, "remove", short, "m16"));
     try testing.expect((try matched(w, "/m/y", "m17")) == null);
     try w.expectReplayAndRebuildSame();
+}
+
+// ---------------------------------------------------------------- stage S5: the route table as facts
+
+/// Root's `route` command: finished; its `changed` and what its step stated.
+fn routeStated(w: *World, op: []const u8, r: Value, nonce: []const u8) !struct { changed: bool, stated: []const Value } {
+    const a = w.a();
+    var m = cbor.MapBuilder.init(a);
+    try m.put("op", S(op));
+    try m.put("row", r);
+    const c = try w.arrive(try signedBy(a, kk().root, "/kernel/route", try cbor.encode(a, m.value()), nonce));
+    try testing.expectEqualStrings("finished", c.state);
+    const last = (try scheduler.Runtime.lastStepIn(a, w.store(), c.thread.?)).?;
+    return .{ .changed = (try bodyOf(a, c.answer)).get("done").?.get("changed").?.bool, .stated = last.rec.get("stated").?.array };
+}
+
+test "stage S5: a route change is a fact its kernel step states — `kernel/route/path|prefix|event/<hex>`, the row's own block or {removed: <the row>}; only on change; the genesis's step states its routes in order" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const T = Value{ .bool = true };
+    // The genesis's step: its grants, then each of its routes, in order, the row's block its content.
+    const first = (try w.store().firstStep(a)).?;
+    const t = Value.cidOf((try w.store().get(a, first)).?.get("thread")).?;
+    const g = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?.rec.get("stated").?.array;
+    const start = try startRows(a);
+    try testing.expectEqual(2 + start.len, g.len);
+    for (start, g[2..]) |r, it| {
+        try testing.expectEqualStrings(try logm.routeFactName(a, dispatch.rowOf(r).?), logm.itemOf(it).?.name);
+        try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, r), logm.itemOf(it).?.value);
+    }
+    // The three families; the path or name hex (a `/`, empty segments).
+    const req = try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/s5//a") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } });
+    const pre = try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/s5/") }, .{ "prefix", T }, .{ "role", S("anyone") }, .{ "handler", S("next.main.read") } });
+    const ev = try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("s5/ev") }, .{ "handler", S("next.main.event") } });
+    for ([_]struct { Value, []const u8 }{
+        .{ req, "kernel/route/path/2f73352f2f61" },
+        .{ pre, "kernel/route/prefix/2f73352f" },
+        .{ ev, "kernel/route/event/73352f6576" },
+    }) |x| {
+        const o = try routeStated(w, "add", x[0], x[1][x[1].len - 4 ..]);
+        try testing.expect(o.changed);
+        try testing.expectEqual(@as(usize, 1), o.stated.len);
+        try testing.expectEqualStrings(x[1], logm.itemOf(o.stated[0]).?.name);
+        try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, x[0]), logm.itemOf(o.stated[0]).?.value);
+    }
+    // The same row again: nothing stated.
+    const same = try routeStated(w, "add", req, "same");
+    try testing.expect(!same.changed);
+    try testing.expectEqual(@as(usize, 0), same.stated.len);
+    // Replaced: the new row's block.
+    const req2 = try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/s5//a") }, .{ "role", S("root") }, .{ "handler", S("next.main.handle") } });
+    const rep = try routeStated(w, "add", req2, "rep");
+    try testing.expect(rep.changed);
+    try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, req2), logm.itemOf(rep.stated[0]).?.value);
+    // Removed (named by its key; the row given need not be the one held): {removed: <the row held>}, nothing else.
+    const rm = try routeStated(w, "remove", req, "rm");
+    try testing.expect(rm.changed);
+    try testing.expectEqualStrings("kernel/route/path/2f73352f2f61", logm.itemOf(rm.stated[0]).?.name);
+    const removed = (try w.store().get(a, logm.itemOf(rm.stated[0]).?.value)).?;
+    try testing.expectEqual(@as(usize, 1), removed.map.len);
+    try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, req2), Value.cidOf(removed.get("removed")).?);
+    // Removed again, and a key never held: nothing stated.
+    const rm2 = try routeStated(w, "remove", req, "rm2");
+    try testing.expect(!rm2.changed);
+    try testing.expectEqual(@as(usize, 0), rm2.stated.len);
+    const rm3 = try routeStated(w, "remove", try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("s5/none") }, .{ "handler", S("next.main.event") } }), "rm3");
+    try testing.expectEqual(@as(usize, 0), rm3.stated.len);
+    // The name's history: row, row, removal.
+    try testing.expectEqual(@as(usize, 3), (try w.store().events(a, .{ .name = "kernel/route/path/2f73352f2f61" })).len);
+    try w.expectReplayAndRebuildSame();
+}
+
+test "stage S5 (F): a kernel.route step that fails after its statement states nothing — the table as it was" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const r = try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/s5/f") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } });
+    const before = try tableOf(w);
+    // The put after the row's block refused: the step fails.
+    w.mem.refuse_put_after = try cbor.cidOfValue(a, r);
+    var m = cbor.MapBuilder.init(a);
+    try m.put("op", S("add"));
+    try m.put("row", r);
+    const c = try w.arrive(try signedBy(a, kk().root, "/kernel/route", try cbor.encode(a, m.value()), "f1"));
+    try testing.expectEqualStrings("errored", c.state);
+    try testing.expectEqual(@as(usize, 0), (try w.store().events(a, .{ .name = try logm.routeFactName(a, dispatch.rowOf(r).?) })).len);
+    try expectTable(a, before, try tableOf(w));
+    try testing.expect((try w.check(try signedBy(a, kk().stranger, "/s5/f", "", "f2"))) == .refused);
+}
+
+test "stage S5 (H): a subscription to a route's name hears its change" {
+    const w = try subWorld(&.{});
+    defer w.deinit();
+    const a = w.a();
+    const r = try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/s5/h") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } });
+    const name = try logm.routeFactName(a, dispatch.rowOf(r).?);
+    try listenOn(w, name, "h1");
+    const n = try w.mark();
+    try testing.expect((try routeStated(w, "add", r, "h2")).changed);
+    try expectClasses(&.{"heard"}, try reactionsTo(w, n, name));
 }

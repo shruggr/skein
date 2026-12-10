@@ -359,11 +359,9 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         return reply(a, cbor.cidv(c), null, null);
     }
     if (eq(u8, op, "routes")) {
-        // The route table as it stands: {tip, rows}.
-        const rows = (try dispatchm.current(a, s)) orelse &.{};
+        // The route table as it stands: {rows}.
         var m = cbor.MapBuilder.init(a);
-        try m.put("tip", cbor.optCid(try s.chainTip(a, try dispatchm.origin(a))) orelse .null);
-        try m.put("rows", try dispatchm.valueOf(a, rows));
+        try m.put("rows", try dispatchm.valueOf(a, try dispatchm.current(a, s, null)));
         return reply(a, m.value(), null, null);
     }
     if (eq(u8, op, "tip")) return reply(a, cbor.optCid(try s.logTip(a)) orelse .null, null, null);

@@ -42,7 +42,7 @@
 // the one path (`launchFor`). An entry's handler is its thread's next step after the commit step: a
 // kernel command's `kernel.<op>` (objects, head, route, grant, claim, reject: its answer the done
 // value) or an app's class, whose done value is the answer. The genesis's thread states the
-// starting grants and seeds the route table (`kernel.genesis`).
+// starting grants and the starting route table (`kernel.genesis`).
 //
 // The step model (skein next, stage A): a thread is a kernel-held object, its FIELDS plus the METHODS
 // of its class. A step is one run of one method over the fields and ONE arrival — the request, a
@@ -64,9 +64,9 @@
 // checked by the kernel (signed by the instance's own key, for a thread still waiting, a signature
 // it can verify verified), whose commit step is the thread's next; its `kernel.sign.end` ends it.
 //
-// The kernel's tables: objects (the store), heads (heads.zig) and the route table (dispatch.zig);
-// the grants are facts kernel steps state (grants.zig, stage S4). No program import reaches a table
-// or states a grant: a step advances a head only in its write scope (an app's `<app>/…`), and
+// The kernel's tables: objects (the store) and heads (heads.zig); the grants (grants.zig, stage S4)
+// and the route table (dispatch.zig, stage S5) are facts kernel steps state. No program import
+// reaches a table or states a grant or a route: a step advances a head only in its write scope (an app's `<app>/…`), and
 // everything else is a request at a kernel row, taken by the kernel itself.
 const std = @import("std");
 const chain_peer = @import("chain_peer.zig");
@@ -368,7 +368,6 @@ pub const Runtime = struct {
         rt.kick();
         try rt.settled(a);
         try rt.loadGenesis();
-        if (try rt.genesisDone(a)) if ((try rt.store.chainTip(a, try dispatch.origin(a))) == null) return error.PredatesDispatch;
         const tick: i64 = if (try rt.store.latestStep(a)) |l| l.tick else 0;
         rt.say("runtime {s} · {d} steps", .{ shortKey(rt.identity()), tick });
     }
@@ -571,7 +570,7 @@ pub const Runtime = struct {
         if (logm.stampOf(arrival.get("time")) == null) return .{ .invalid = "check: the arrival's stamp, `time: [sec, nsec]`, the host's clock at arrival" };
         const at = logm.stampOf(arrival.get("time")).?.ms();
         if (retiredField(arrival)) |why| return .{ .invalid = why };
-        const rows = (try dispatch.current(a, store)) orelse &.{};
+        const rows = try dispatch.current(a, store, null);
         const identity_key = Value.bytesOf(g.get("identity")).?;
         if (arrival.get("request")) |received| {
             if (arrival.get("event") != null) return .{ .invalid = "check: a request or an event, not both" };
@@ -1629,26 +1628,26 @@ pub const Runtime = struct {
     /// thread; its step `kernel.<op>` performs it under the entry and ends done with the answer: the
     /// state is the one CHECK checked, so it refuses nothing. What can fail comes first — the reads,
     /// the step's statements (a grant, the claim: `said`), the answer (kernelOp) and its end — and
-    /// the direct writes last (kernelOpWrite: a head moved, then a route row). The body is the
+    /// the direct writes last (kernelOpWrite: a head moved). The body is the
     /// payload's body, dag-cbor. The row's role gated the sender already (root; the claim: user).
     ///   objects   {records: [{cid, bytes}], root?} → {done: {stored, main?}}: each block stored
     ///             under its CID (hash-checked); `root` becomes `main` if the instance has none
     ///             (`root` one of the records, or in the store)
     ///   head      {name, tree | root} → {done: {name, tree}}: the head advanced to the record
-    ///   route     {op: "add" | "remove", row} → {done: {op, changed}}: the route table changed
-    ///             (dispatch.zig); a claim row is refused while root is held
+    ///   route     {op: "add" | "remove", row} → {done: {op, changed}}: the row stated when it
+    ///             changes (dispatch.zig: `kernel/route/…`); a claim row is refused while root is held
     ///   grant     {op, role, principal} | {op, calls: {caller, callee, name}} | {op, service:
     ///             {caller, service}} → {done: {changed}}: the grant stated when it changes
     ///             (grants.zig: `kernel/grant/…`, `kernel/call/…`, `kernel/service/…`)
     ///   claim     {handle?, domain?} → {done: {root: <the claimant>}}: in one step, root granted to
     ///             the sender (`kernel/grant/root/<key, hex>`), `kernel/claim` → the claim's entry,
-    ///             the claim's own row removed. Refused when root is held already.
+    ///             the claim's own row's removal stated. Refused when root is held already.
     ///   reject    {txid, reason} → {done: {txid, reason}}: a rejection of a held transaction, only in
     ///             the chain instance (rejectHere, rejectCheck at CHECK); its recording, the chain's
     ///             part, went on the entry's own write at COMMIT: the step writes nothing more.
-    fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, entry: []const u8, said: *program.Said, tick: i64) !Value {
+    fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, entry: []const u8, row: dispatch.Row, said: *program.Said, tick: i64) !Value {
         const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
-        if (std.mem.eql(u8, op, "claim")) return rt.claim(a, principal.?, entry, said, tick);
+        if (std.mem.eql(u8, op, "claim")) return rt.claim(a, principal.?, entry, row, said, tick);
         if (std.mem.eql(u8, op, "reject")) return rejectDone(a, payload);
         return rt.kernelOpDone(a, op, body, said, tick);
     }
@@ -1789,7 +1788,7 @@ pub const Runtime = struct {
             const what = Value.str(body.get("op")).?;
             const row = body.get("row").?;
             const r = dispatch.rowOf(row).?;
-            const changed = try dispatch.changes(a, rt.store, what, row);
+            const changed = try dispatch.set(a, rt.store, said, tick, what, row);
             rt.say("kernel route: {s} {s} {s}{s} → {s}{s}", .{ what, @tagName(r.kind), r.key, if (r.prefix) "*" else "", r.handler orelse "(no handler)", if (changed) "" else " (no change)" });
             try out.put("op", cbor.string(what));
             try out.put("changed", .{ .bool = changed });
@@ -1826,29 +1825,24 @@ pub const Runtime = struct {
 
     /// A kernel operation's direct writes, the step body's last act (its statements and its end are
     /// built): `objects` — `main` moved to `root` (when its answer names `main`); `head` — the head
-    /// moved; `route` — the row added or removed (when its answer says it changes); `claim` — its own
-    /// row removed. The others write nothing here.
-    fn kernelOpWrite(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, row: dispatch.Row, done: Value, by: heads.By) !void {
-        const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
-        const rby = dispatch.By{ .thread = null, .input = by.input, .at = by.at };
+    /// moved. The others write nothing here.
+    fn kernelOpWrite(rt: *Runtime, a: std.mem.Allocator, op: []const u8, done: Value, by: heads.By) !void {
         if (std.mem.eql(u8, op, "objects")) {
             if (Value.cidOf(done.get("main"))) |t| _ = try heads.advanceHead(a, rt.store, "main", t, by);
         } else if (std.mem.eql(u8, op, "head")) {
             _ = try heads.advanceHead(a, rt.store, Value.str(done.get("name")).?, Value.cidOf(done.get("tree")).?, by);
-        } else if (std.mem.eql(u8, op, "route")) {
-            if (done.get("changed").?.bool) _ = try dispatch.apply(a, rt.store, Value.str(body.get("op")).?, body.get("row").?, rby);
-        } else if (std.mem.eql(u8, op, "claim")) {
-            _ = try dispatch.apply(a, rt.store, "remove", row.value, rby);
         }
     }
 
     /// The claim (#89, #127, #143): root to the sender, the claim's row removed, in one step
     /// (kernelOpProblem passed it at CHECK, over this state). Stated: `kernel/grant/root/<the
-    /// sender, hex>` {held: true}, then `kernel/claim` → the claim's entry (its sender the claimant,
-    /// its request's body the handle and domain it names). The row's removal is kernelOpWrite's.
-    fn claim(rt: *Runtime, a: std.mem.Allocator, sender: []const u8, entry: []const u8, said: *program.Said, tick: i64) !Value {
+    /// sender, hex>` {held: true}, `kernel/claim` → the claim's entry (its sender the claimant, its
+    /// request's body the handle and domain it names), then the claim's own row's removal
+    /// (`kernel/route/…`, dispatch.set).
+    fn claim(rt: *Runtime, a: std.mem.Allocator, sender: []const u8, entry: []const u8, row: dispatch.Row, said: *program.Said, tick: i64) !Value {
         _ = try grants.set(a, rt.store, said, tick, try logm.grantFactName(a, grants.ROOT, sender), true);
         _ = try said.list(logm.CLAIM_FACT, entry);
+        _ = try dispatch.set(a, rt.store, said, tick, "remove", row.value);
         rt.say("kernel claim: root {s}; the claim row removed", .{shortKey(sender)});
         var out = cbor.MapBuilder.init(a);
         try out.put("root", .{ .bytes = sender });
@@ -1955,10 +1949,10 @@ pub const Runtime = struct {
 
     /// A kernel step (method `kernel.<act>`: no program, fuel 0), under the entry `ctx`, at `tick`.
     /// It lists what it states in its `said` (program.Said, as an app step does) and reads it first;
-    /// what can fail comes first, its direct writes (a head moved, then route rows) last:
-    ///   kernel.genesis   the genesis entry's: the starting grants, call permissions and kernel
-    ///                    services stated; the system tree, the image's heads and the route table's
-    ///                    seed written — ends done;
+    /// what can fail comes first, its direct writes (a head moved) last:
+    ///   kernel.genesis   the genesis entry's: the starting grants, call permissions, kernel
+    ///                    services and route table stated; the system tree and the image's heads
+    ///                    written — ends done;
     ///   kernel.<op>      a kernel command's (objects, head, route, grant, claim, reject): kernelOp
     ///                    then kernelOpWrite — ends done with its answer, {status, type, body};
     ///   kernel.sign      a signing thread's first: its request stated, `kernel/sign/<it>` — ends
@@ -2006,9 +2000,9 @@ pub const Runtime = struct {
         if (!std.mem.startsWith(u8, method, "kernel.")) return error.NoSuchOperation;
         const op = method["kernel.".len..];
         const row = dispatch.rowOf(door.get("row") orelse .null) orelse return error.BadEntry;
-        const done = try rt.kernelOp(a, op, payload, Value.bytesOf(door.get("principal")), ctx.cid, &said, tick);
+        const done = try rt.kernelOp(a, op, payload, Value.bytesOf(door.get("principal")), ctx.cid, row, &said, tick);
         const end = try rt.doneEnd(a, try (try kernelAnswer(a, done)).value(a));
-        try rt.kernelOpWrite(a, op, payload, row, done, by);
+        try rt.kernelOpWrite(a, op, done, by);
         return .{ .stated = try saidItems(a, &said, &.{}, thread), .end = end };
     }
 
@@ -2025,8 +2019,8 @@ pub const Runtime = struct {
 
     /// The genesis's step (kernel.genesis), what can fail first: the record read and checked, the
     /// system tree and an image's installed apps (`<app>/app`, the app records) found in the store,
-    /// and the starting grants, call permissions and kernel services stated (`said`). Nothing else
-    /// written (genesisWrite, after the step's end). The genesis.
+    /// and the starting grants, call permissions, kernel services and route table stated (`said`).
+    /// Nothing else written (genesisWrite, after the step's end). The genesis.
     fn genesisStates(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, said: *program.Said, tick: i64) !Value {
         const gc = Value.cidOf(ctx.e.get("genesis")) orelse return error.BadEntry;
         const bytes = (try rt.store.bytes(rt.life.allocator(), gc)) orelse return error.NotFound;
@@ -2057,13 +2051,15 @@ pub const Runtime = struct {
         if (g.get("services")) |sv| if (sv == .map) for (sv.map) |se| if (se.value == .array) for (se.value.array) |x| if (Value.str(x)) |svc| {
             _ = try grants.set(a, rt.store, said, tick, try logm.serviceFactName(a, se.key, svc), true);
         };
+        // The starting route table (dispatch.zig: `kernel/route/…`), each row in order.
         const rows = g.get("routes").?.array;
+        for (rows) |r| _ = try dispatch.set(a, rt.store, said, tick, "add", r);
         rt.say("genesis: {s}, {d} routes, {d} grant{s}{s}", .{ Value.str(g.get("handle")).?, rows.len, granted, if (granted == 1) "" else "s", if (try grants.hasRoot(a, rt.store, said.pending(tick))) "" else " (no root)" });
         return g;
     }
 
-    /// The genesis's direct writes, its step body's last act: `main` → the system tree, each of
-    /// `heads`, then the route table opened and seeded with `routes`.
+    /// The genesis's direct writes, its step body's last act: `main` → the system tree, then each of
+    /// `heads`.
     fn genesisWrite(rt: *Runtime, a: std.mem.Allocator, g: Value, by: heads.By) !void {
         if (Value.cidOf(g.get("tree"))) |tree| {
             _ = try heads.advanceHead(a, rt.store, "main", tree, by);
@@ -2074,8 +2070,6 @@ pub const Runtime = struct {
             _ = try heads.advanceHead(a, rt.store, h.key, root, by);
             rt.say("genesis: {s} → {s}", .{ h.key, short(a, root) });
         };
-        _ = try dispatch.open(a, rt.store);
-        for (g.get("routes").?.array) |r| _ = try dispatch.apply(a, rt.store, "add", r, .{ .thread = by.thread, .input = by.input, .at = by.at });
     }
 
     // ------------------------------------------------------------ facts heard (0.5.2: on)
@@ -3193,7 +3187,7 @@ pub const Runtime = struct {
         // #77: the callee's writes are the step's, in the callee's own write scope.
         try st.progs.append(.{ .record = loaded.record, .cid = f.program });
         defer _ = st.progs.pop();
-        var ctx = callContext(a, st.rt.store, st.rt.genesis, f.func, arg, st.origin, st.at, null) catch |err| return imp.failFmt("call: {s}", .{@errorName(err)});
+        var ctx = callContext(a, st.rt.store, st.rt.genesis, f.func, arg, st.origin, st.at, null, st.said.pending(st.tick)) catch |err| return imp.failFmt("call: {s}", .{@errorName(err)});
         // Call permissions: the checked name, written by the kernel only (a nameless call has none).
         if (name) |n| try ctx.put("as", cbor.string(n));
         const saved = st.input;
@@ -3240,8 +3234,9 @@ pub const Runtime = struct {
     }
 
     /// The input a called program reads (`kind: "call"`): what it is asked, by whom, and the
-    /// instance it runs in — the genesis's facts and the route table as it stands.
-    fn callContext(a: std.mem.Allocator, store: Store, genesis: ?Value, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64, routes: ?[]const dispatch.Row) !cbor.MapBuilder {
+    /// instance it runs in — the genesis's facts and the route table as it stands (`routes`, the one a
+    /// check read; else read here, in a step with its own statements first: `pending`).
+    fn callContext(a: std.mem.Allocator, store: Store, genesis: ?Value, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64, routes: ?[]const dispatch.Row, pending: ?program.Pending) !cbor.MapBuilder {
         const g = genesis orelse return error.NoGenesis;
         var m = cbor.MapBuilder.init(a);
         try m.put("kind", cbor.string("call"));
@@ -3254,7 +3249,7 @@ pub const Runtime = struct {
         try self.put("identity", g.get("identity"));
         try m.put("self", self.value());
         try m.put("defaults", g.get("defaults"));
-        const rows = routes orelse (try dispatch.current(a, store)) orelse &.{};
+        const rows = routes orelse try dispatch.current(a, store, pending);
         try m.put("routes", try dispatch.valueOf(a, rows));
         return m;
     }
@@ -3310,7 +3305,7 @@ pub const Runtime = struct {
         }
         cs.clock.drive(@as(i128, now) * 1_000_000);
         cs.clock.meter = &meter;
-        var ctx = try callContext(a, store, genesis, func, arg, caller, now, mode.routes);
+        var ctx = try callContext(a, store, genesis, func, arg, caller, now, mode.routes, null);
         if (mode.seed != null) {
             try ctx.put("check", .{ .bool = true });
         } else if (mode.read) {

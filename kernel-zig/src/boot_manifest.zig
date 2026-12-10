@@ -39,8 +39,8 @@ fn hasJsSpace(s: []const u8) bool {
 // (dispatch.zig). (Ruling 2026-12-01, correcting Q8: the strict unknown-field
 // rule is for etc/apps.json and a manifest's top level only.)
 
-/// A row's key: (path, prefix) for request and read rows, the name for event rows (dispatch.zig
-/// sameKey). Read from a row the kernel's rule passed.
+/// A row's key: (path, prefix) for request and read rows, the name for event rows (dispatch.zig,
+/// log.zig routeFactName). Read from a row the kernel's rule passed.
 pub const Key = struct {
     event: bool,
     text: []const u8,

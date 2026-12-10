@@ -56,9 +56,9 @@
 //             grants?: {<role>: [bytes(33)]}, calls?, services?, defaults?: {<name>: text},
 //             tree?: <git tree>, heads?: {<head name>: <record cid>}}
 //            When the genesis is processed its step states `grants`, `calls` and `services`
-//            (grants.zig: `kernel/grant/…`, `kernel/call/…`, `kernel/service/…`); then `tree` → head
-//            `main`, each of `heads` (an image's installed apps, `<app>/app`), and `routes`
-//            (dispatch.zig) seed the route table. Who builds the image
+//            (grants.zig: `kernel/grant/…`, `kernel/call/…`, `kernel/service/…`) and each of `routes`
+//            (dispatch.zig: `kernel/route/…`, the starting route table); then `tree` → head `main`
+//            and each of `heads` (an image's installed apps, `<app>/app`). Who builds the image
 //            decides what the starting table holds. Gone (refused): domain (format 18: the host's
 //            domain and network are no instance's facts), owner, root, roles, programs, middleware,
 //            scopes, peers, addressBook, names, collect, dispatch, feeds, resolveOrigin,
@@ -208,6 +208,18 @@ pub fn onFactsOf(a: std.mem.Allocator, name: []const u8) ![]u8 {
 /// `kernel/on/<fact name, hex>/<app, hex>/<role, hex>/<fn, hex>`.
 pub fn onFactName(a: std.mem.Allocator, name: []const u8, app: []const u8, role: []const u8, func: []const u8) ![]u8 {
     return std.mem.concat(a, u8, &.{ try onFactsOf(a, name), try hexOf(a, app), "/", try hexOf(a, role), "/", try hexOf(a, func) });
+}
+
+/// Stage S5: the route table is facts a kernel step states (dispatch.zig), one name per row's key —
+/// `kernel/route/path/<path, hex>` (a request or read row, not a prefix), `kernel/route/prefix/<path,
+/// hex>` (a prefix row), `kernel/route/event/<name, hex>` (an event row) — its content the row itself,
+/// or `{removed: <the row removed>}`. The path or name hex: it may hold a `/` and empty segments.
+pub const ROUTE_FACTS = "kernel/route/";
+
+/// The name of `r`'s key.
+pub fn routeFactName(a: std.mem.Allocator, r: dispatch.Row) ![]u8 {
+    const family: []const u8 = if (r.kind == .event) "event/" else if (r.prefix) "prefix/" else "path/";
+    return std.mem.concat(a, u8, &.{ ROUTE_FACTS, family, try hexOf(a, r.key) });
 }
 
 fn hexOf(a: std.mem.Allocator, b: []const u8) ![]u8 {

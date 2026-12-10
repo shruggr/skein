@@ -53,9 +53,8 @@ pub fn ownerOf(name: []const u8) []const u8 {
 }
 
 /// Who moved it: the thread whose step did (a kernel command's and the genesis's step included) and
-/// the entry it ran under. `thread` null: the dispatch table's updates by a kernel command's step
-/// (scheduler.zig `route`, `claim`) name none.
-pub const By = struct { thread: ?[]const u8, input: []const u8, at: i64 };
+/// the entry it ran under.
+pub const By = struct { thread: []const u8, input: []const u8, at: i64 };
 
 pub fn advanceHead(a: std.mem.Allocator, s: Store, name: []const u8, tree: []const u8, by: By) ![]const u8 {
     const origin = try s.chainOpen(a, try originValue(a, name));
@@ -67,7 +66,7 @@ pub fn advanceHead(a: std.mem.Allocator, s: Store, name: []const u8, tree: []con
     var m = cbor.MapBuilder.init(a);
     try m.put("tree", cbor.cidv(tree));
     try m.put("owner", cbor.string(ownerOf(name)));
-    try m.put("thread", cbor.optCid(by.thread));
+    try m.put("thread", cbor.cidv(by.thread));
     try m.put("input", cbor.cidv(by.input));
     try m.put("at", cbor.int(by.at));
     return s.chainAppend(a, origin, m.value());
