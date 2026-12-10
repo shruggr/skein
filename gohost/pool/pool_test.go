@@ -51,15 +51,15 @@ func TestFlows(t *testing.T) {
 				t.Fatal("one entry")
 			}
 			// An app's fact is saved and reported, in the commit's job; and each finished thread's fact
-			// (design 2d): /c's and /ping's, the outcome (no hash since format 27), the response read
-			// with the `answer` op.
+			// (design 2d): /c's and /ping's, the outcome (no hash since format 27; runtime stage B, objects:
+			// the content {state}), the response read with the `answer` op.
 			pc := committed(commit(t, p, "a", "/ping"))
 			if len(rec.emits("a")) != 1 || len(rec.facts("a")) != 2 {
 				t.Fatalf("%v", rec.of("a"))
 			}
 			pf, k := factOf(rec.facts("a"), pc["thread"].(cid.Cid))
 			fm := rec.record(t, "a", pf)
-			if _, named := fm["update"]; k != 1 || fm["state"] != "finished" || fm["app"] != "kernel" || named || len(fm) != 4 {
+			if _, named := fm["update"]; k != 1 || fm["state"] != "finished" || named || len(fm) != 1 {
 				t.Fatalf("%d %v", k, fm)
 			}
 			if err := p.View(context.Background(), "a", func(c *Call) error {

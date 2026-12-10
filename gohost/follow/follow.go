@@ -283,11 +283,9 @@ type sub struct {
 	end         bool
 }
 
-// subOf: a statement's record {app: kernel, from, request: {route, end?}}; false when it is not one.
+// subOf: a statement's content {from, request: {route, end?}} (the name, under kernel/, is the
+// kernel's alone to state); false when it is not one.
 func subOf(rec map[string]any) (sub, bool) {
-	if rec["app"] != "kernel" {
-		return sub{}, false
-	}
 	from, ok := rec["from"].(string)
 	req, rok := rec["request"].(map[string]any)
 	if !ok || !rok {

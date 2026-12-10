@@ -226,7 +226,7 @@ fn step(s: *sk.Step, op: Op, req: sk.Request, at: i64) !Value {
     try body.put("handle", cbor.string(ask.handle));
     if (state) |st| {
         const signer = (req.sender orelse return sk.report("host: the request names no sender")).key;
-        try s.state(try factOf(a, ask, st, rec, &signer, at));
+        _ = try s.state(try factOf(a, ask, st, rec, &signer, at));
         try body.put("state", cbor.string(st));
     } else {
         try body.put("state", rec.?.get("state") orelse Value.null);

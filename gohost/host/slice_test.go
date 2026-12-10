@@ -300,8 +300,8 @@ func TestPeekThreadFact(t *testing.T) {
 			rows, _ := dagcbor.Decode(r.OK)
 			last := rows.([]any)[len(rows.([]any))-1].(map[string]any)
 			name = last["name"].(string)
-			if _, named := last["cid"]; named || len(last) != 3 {
-				t.Fatalf("an own row is {name, place, record}: %v", last)
+			if _, named := last["cid"]; named || last["id"] == nil || len(last) != 4 {
+				t.Fatalf("an own row is {name, place, record, id}: %v", last)
 			}
 			var err2 error
 			if thread, err2 = cid.Decode(strings.TrimPrefix(name, "kernel/thread/")); err2 != nil {
@@ -325,7 +325,7 @@ func TestPeekThreadFact(t *testing.T) {
 			t.Fatalf("peeked: %s", r)
 		}
 		rec, _ := m["record"].(map[string]any)
-		if _, named := rec["update"]; rec["state"] != "finished" || rec["app"] != "kernel" || rec["event"] != name || named || len(rec) != 4 {
+		if _, named := rec["update"]; rec["state"] != "finished" || named || len(rec) != 1 {
 			t.Fatalf("the fact tb read: %v", rec)
 		}
 		if bytes.Contains(r.body, []byte(said)) {

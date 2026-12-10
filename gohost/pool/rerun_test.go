@@ -248,7 +248,7 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 					t.Fatalf("%d facts of threads (the waiter's %d, the signing thread's %d), %d app facts: want the waiter's and the signing thread's, no app fact, from the commit that saved", len(fs), n, ns, gotEmits)
 				}
 				m := rec.record(t, "a", wf)
-				if m["state"] != "finished" || m["app"] != "kernel" {
+				if m["state"] != "finished" || len(m) != 1 {
 					t.Fatalf("%v", m)
 				}
 			})
@@ -258,15 +258,19 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 
 // latestOf: the latest event of name in h's index ({name, place, cid, record}).
 // ownRecordCID: the CID of an instance's own fact row's record (dag-cbor, sha2-256): the row names
-// none since format 27 (a source row still does: what the peek records).
+// no `cid` since format 27 (a source row still does: what the peek records); since runtime stage B
+// (objects) its `id` is that CID.
 func ownRecordCID(t testing.TB, row map[string]any) cid.Cid {
 	t.Helper()
-	if _, named := row["cid"]; named || len(row) != 3 {
-		t.Fatalf("an own row is {name, place, record}: %v", row)
+	if _, named := row["cid"]; named || len(row) != 4 {
+		t.Fatalf("an own row is {name, place, record, id}: %v", row)
 	}
 	c, err := cid.V1Builder{Codec: cid.DagCBOR, MhType: 0x12}.Sum(dagcbor.MustEncode(row["record"]))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if id, _ := row["id"].(cid.Cid); !id.Equals(c) {
+		t.Fatalf("an own row's id is its record's CID: %v", row)
 	}
 	return c
 }

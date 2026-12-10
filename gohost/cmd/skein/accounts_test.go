@@ -18,10 +18,10 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -35,9 +35,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-
-	"github.com/ipfs/go-cid"
-	mh "github.com/multiformats/go-multihash"
 
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
@@ -129,11 +126,13 @@ func TestBinaryAccountsPage(t *testing.T) {
 		}
 		return answer{r.StatusCode, r.Header, b}
 	}
-	// fileHeaders: a file's answer's headers — its ETag the blob's CID of the file, no-cache, any origin.
+	// fileHeaders: a file's answer's headers — its ETag the SHA-256 of the file's bytes, hex, quoted
+	// (skein-sdk lib/files.zig), no-cache, any origin.
 	fileHeaders := func(u string, a answer, want []byte) {
 		t.Helper()
-		if et := a.h.Get("Etag"); et != `"`+gitBlobCID(want)+`"` {
-			t.Fatalf("GET %s: ETag %s, want the blob's CID %s", u, et, gitBlobCID(want))
+		sum := sha256.Sum256(want)
+		if et, wet := a.h.Get("Etag"), `"`+hex.EncodeToString(sum[:])+`"`; et != wet {
+			t.Fatalf("GET %s: ETag %s, want %s", u, et, wet)
 		}
 		if a.h.Get("Cache-Control") != "no-cache" || a.h.Get("Access-Control-Allow-Origin") != "*" {
 			t.Fatalf("GET %s: Cache-Control %q, Access-Control-Allow-Origin %q", u, a.h.Get("Cache-Control"), a.h.Get("Access-Control-Allow-Origin"))
@@ -290,15 +289,6 @@ func TestBinaryAccountsPage(t *testing.T) {
 }
 
 var identityHex = regexp.MustCompile(`^0[23][0-9a-f]{64}$`)
-
-// gitBlobCID: the CID files.serve's ETag names — git-raw, sha1 of the git blob object.
-func gitBlobCID(b []byte) string {
-	h := sha1.New()
-	fmt.Fprintf(h, "blob %d\x00", len(b))
-	h.Write(b)
-	m, _ := mh.Encode(h.Sum(nil), mh.SHA1)
-	return cid.NewCidV1(cid.GitRaw, m).String()
-}
 
 // acRootRoutes: the root rows of the app folder's own image (image/etc/apps.json `routes`).
 func acRootRoutes(t testing.TB, dir string) []any {

@@ -482,7 +482,8 @@ func mbHostedFact(t testing.TB, q func(map[string]any) []mbRow, keyHex string, w
 		return mbRow{}
 	}
 	r := rows[len(rows)-1]
-	if b, _ := r.rec["subject"].([]byte); hex.EncodeToString(b) != keyHex || r.rec["app"] != "onboard" {
+	// The onboard app's by its name (runtime stage B, objects: a content holds no `app`).
+	if b, _ := r.rec["subject"].([]byte); hex.EncodeToString(b) != keyHex || !strings.HasPrefix(r.name, "onboard/") {
 		t.Fatalf("onboard/key/%s: %v", keyHex, r.rec)
 	}
 	return r

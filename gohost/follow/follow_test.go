@@ -372,12 +372,11 @@ func TestRoutesFold(t *testing.T) {
 			if end {
 				rq["end"] = true
 			}
-			return map[string]any{"kind": "event", "event": name, "app": "kernel", "from": from, "request": rq}
+			return map[string]any{"from": from, "request": rq} // the content (runtime stage B, objects)
 		}
 		state(t, s, "x", name,
 			stmt("a", "a/on", false), stmt("b", "a/on", false), stmt("a", "a/other", false),
-			stmt("a", "a/on", true), stmt("b", "b/gone", false), stmt("b", "b/gone", true),
-			map[string]any{"app": "next", "from": "a", "request": map[string]any{"route": "x/not"}}) // not the kernel's
+			stmt("a", "a/on", true), stmt("b", "b/gone", false), stmt("b", "b/gone", true))
 		got, err := f.routes("x", name)
 		if err != nil || fmt.Sprint(got) != "[a/on a/other]" {
 			t.Fatalf("%v %v", got, err)
@@ -390,7 +389,7 @@ func TestRoutesFold(t *testing.T) {
 				t.Fatalf("%q", bad)
 			}
 		}
-		if _, ok := subOf(map[string]any{"app": "kernel", "from": "a", "request": map[string]any{"route": "r", "end": "yes"}}); ok {
+		if _, ok := subOf(map[string]any{"from": "a", "request": map[string]any{"route": "r", "end": "yes"}}); ok {
 			t.Fatal("an end that is no bool")
 		}
 	})
@@ -441,7 +440,7 @@ func TestChainInstanceIsNoSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state(t, s, "x", SubFacts+"chain/chain/tx/1", map[string]any{"app": "kernel", "from": "app", "request": map[string]any{"route": "app/on"}})
+	state(t, s, "x", SubFacts+"chain/chain/tx/1", map[string]any{"from": "app", "request": map[string]any{"route": "app/on"}})
 	ts, err := f.targets(&tell.Work{Facts: []store.Fact{{Source: store.ChainSource, Name: "chain/tx/1"}}})
 	if err != nil || len(ts) != 0 {
 		t.Fatalf("the chain instance's fact: %v %v", ts, err)
