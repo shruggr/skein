@@ -1,8 +1,8 @@
 # kernel-zig
 
 The skein kernel in Zig: the block store, the input log, the index (ordered keys beside the
-blocks), the scheduler, the kernel's tables (objects, heads, the route table, the grants),
-the WASI preview1 imports and the `skein` imports. It builds for `wasm32-freestanding`: the wasm
+blocks), the scheduler, the kernel's tables (objects, heads, the route table) and its facts (the
+grants and the claim among them), the WASI preview1 imports and the `skein` imports. It builds for `wasm32-freestanding`: the wasm
 kernel the Go host embeds (gohost/kernelwasm), its engine and store the host's imports. Its unit
 tests run natively, programs on wasmtime's C API, stores in memory. The same log gives the same
 entries, records, CIDs, derived state and fuel on every replay.
@@ -34,7 +34,10 @@ goes on. A write 2 that fails leaves the entry recorded and its processing due �
 for the next writer.
 The row's handler runs directly — an app's
 class (the request's thread) or a kernel operation (objects, head, route, grant, claim, sign; reject only in the chain instance) that
-returns data. THE STEP MODEL (format 26): a thread is a kernel-held object of a CLASS, fields and
+returns data. A kernel step (`kernel.<op>`, `kernel.genesis`, `kernel.commit`, `kernel.sign`) lists
+what it states as an app step does (`program.Said`) and reads it first; what can fail comes first —
+its reads, its statements, its answer and its end — and its direct writes last: a head moved, then
+route rows (stage S4). THE STEP MODEL (format 26): a thread is a kernel-held object of a CLASS, fields and
 methods; a STEP is one method run over ONE arrival — input `{kind: "step", class, method, fields?,
 arrival: {at, request | firing | launched | continuation}, self: {handle, identity}}`, output
 `{fields: bytes, next: {done: value} | {wait: [thread CIDs], method}}`. A wait's method runs once
@@ -207,7 +210,15 @@ imports in `program.zig`):
   `kernel/request/<address>` `{}`, `kernel/unique/<key, hex>` (a link to the entry),
   `kernel/taken/<source>/<fact, hex>/<route, hex>` (a link to the ping's read), `kernel/await/<S>`
   (a link to the opening of a thread that waits on S), `kernel/sign/<id>` `{thread}`,
-  `kernel/srv/<service>/<path>` `{from, request}`. Checks and read handlers are handed no `id`.
+  `kernel/srv/<service>/<path>` `{from, request}`, and (stage S4) the grants, `{held: bool}` each —
+  `kernel/grant/<role>/<key, hex>` (the key holds the role), `kernel/call/<caller>/<callee>/<name,
+  hex>` (the caller may call the callee under the name; `*`, hex `2a`: any name) and
+  `kernel/service/<caller>/<service>` — stated by the genesis's step, the claim's and `grant`'s, each
+  only when it changes what is held (`grant` answers `changed`); who holds what is each name's latest
+  statement. The claim's step states `kernel/grant/root/<the sender, hex>`, then `kernel/claim` (a
+  link to the claim's entry: its sender is the claimant, its request's body the handle and domain);
+  there is no grants record and no head `grants` or `claim` (the names stay refused as heads). Checks
+  and read handlers are handed no `id`.
 - **Gone**: `get`, `put`, `putblock`, `head`, `advance`, `emit`, `events`. A program importing one
   still links (as any unknown `skein` import) and the call answers 52. The callee input has no `step`;
   the plain call has no `pending` (no write cache: nothing is put).

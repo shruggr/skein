@@ -73,6 +73,9 @@ const Mem = struct {
     replays: usize = 0,
     /// Test only: `commits` as the latest write not marked a replay left it (0: none yet).
     ordinary_last: usize = 0,
+    /// Stage S4, test only: the put that follows a put of this block is refused (error.Disk), once.
+    refuse_put_after: ?[]const u8 = null,
+    refuse_put_armed: bool = false,
 
     fn init(gpa: std.mem.Allocator) Mem {
         return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa), .keys = test_keys.Keys.init(gpa), .ptrs = std.StringHashMap([]u8).init(gpa) };
@@ -138,6 +141,14 @@ const Mem = struct {
     }
     fn put(ctx: *anyopaque, cid: []const u8, bytes: []const u8) anyerror!void {
         const m = self(ctx);
+        if (m.refuse_put_armed) {
+            m.refuse_put_armed = false;
+            m.refuse_put_after = null;
+            return error.Disk;
+        }
+        if (m.refuse_put_after) |c| if (std.mem.eql(u8, c, cid)) {
+            m.refuse_put_armed = true;
+        };
         if (m.blocks.contains(cid)) return;
         try m.blocks.put(try m.gpa.dupe(u8, cid), try m.gpa.dupe(u8, bytes));
     }
@@ -676,7 +687,10 @@ const World = struct {
     /// More of the genesis: its `calls` approvals, and the real signer app (test/boot/signer, the
     /// skein-signer build) installed at head `signer/app`, its program `signer`; `twin`: the test
     /// program installed again as the app so named (its program `main`, the same code), files and all.
-    const Extra = struct { calls: ?Value = null, signer_app: bool = false, handle: []const u8 = "t", twin: ?[]const u8 = null };
+    const Extra = struct { calls: ?Value = null, signer_app: bool = false, handle: []const u8 = "t", twin: ?[]const u8 = null, absent: Absent = .none };
+
+    /// Stage S4, test only: the genesis names a system tree, or a head's record, that is not in the store.
+    const Absent = enum { none, tree, head };
 
     /// Runtime stage B: an app's files as an install leaves them (boot_rules.zig: the record's
     /// `tree`), here only etc/app.json = `manifest(name)`.
@@ -794,6 +808,11 @@ const World = struct {
             try gs.put("root", .{ .array = try a_.dupe(Value, &.{.{ .bytes = &kk().root.public }}) });
             try gs.put("next.admin", .{ .array = try a_.dupe(Value, &.{.{ .bytes = &kk().admin.public }}) });
             try g.put("grants", gs.value());
+        }
+        switch (extra.absent) {
+            .none => {},
+            .tree => try g.put("tree", cbor.cidv((try tree.hashTree(a_, &.{})).cid)),
+            .head => try hs.put("next/absent", cbor.cidv((try cbor.block(a_, cbor.string("never stored"))).cid)),
         }
         try g.put("heads", hs.value());
         if (services) |sv| try g.put("services", sv);
@@ -1902,7 +1921,7 @@ test "skein next (K2-2): a kernel operation refused on the state at COMMIT — n
     try testing.expectEqual(@as(i128, 400), o.refused.status);
     try testing.expectEqualStrings("ERR_KERNEL_OP", o.refused.code.?);
     try testing.expect(std.mem.indexOf(u8, o.refused.reason, "root is held") != null);
-    try testing.expect(!grants.holds(try grants.load(a, w.store()), grants.ROOT, &kk().admin.public));
+    try testing.expect(!try grants.holds(a, w.store(), null, grants.ROOT, &kk().admin.public));
     // objects with a root neither among its records nor in the store: refused at CHECK, its records NOT stored.
     var rs2 = std.array_list.Managed(Value).init(al);
     try rs2.appendSlice(try startRows(al));
@@ -1945,15 +1964,176 @@ test "skein next: claim — root to the claimant's key and the claim row removed
     const w = try World.init(testing.allocator, rs.items, false);
     defer w.deinit();
     const a = w.a();
-    try testing.expect(!grants.hasRoot(try grants.load(a, w.store())));
+    try testing.expect(!try grants.hasRoot(a, w.store(), null));
     const c = try w.arrive(try signedBy(a, kk().stranger, "/claim", "", "c1"));
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf((try bodyOf(a, c.answer)).get("done").?.get("root")).?);
-    try testing.expect(grants.holds(try grants.load(a, w.store()), grants.ROOT, &kk().stranger.public));
+    try testing.expect(try grants.holds(a, w.store(), null, grants.ROOT, &kk().stranger.public));
+    // Stage S4: the claim's step stated `kernel/grant/root/<the claimant, hex>` {held: true}, then
+    // `kernel/claim` → the claim's entry — and moved no head `claim`.
+    const last = (try scheduler.Runtime.lastStepIn(a, w.store(), c.thread.?)).?;
+    const st = last.rec.get("stated").?.array;
+    try testing.expectEqual(@as(usize, 2), st.len);
+    const gname = try logm.grantFactName(a, grants.ROOT, &kk().stranger.public);
+    try testing.expectEqualStrings(gname, logm.itemOf(st[0]).?.name);
+    try testing.expectEqual(true, (try w.store().get(a, logm.itemOf(st[0]).?.value)).?.get("held").?.bool);
+    try testing.expectEqualStrings(logm.CLAIM_FACT, logm.itemOf(st[1]).?.name);
+    try testing.expectEqualSlices(u8, c.entry, logm.itemOf(st[1]).?.value);
+    const cl = try w.store().events(a, .{ .name = logm.CLAIM_FACT, .latest = true });
+    try testing.expectEqual(@as(usize, 1), cl.len);
+    try testing.expectEqualSlices(u8, c.entry, cl[0].record);
+    try testing.expect((try w.head("claim")) == null);
+    try testing.expect((try w.head("grants")) == null);
     // The row is gone: a second claim finds none.
     const again = try w.check(try signedBy(a, kk().root, "/claim", "", "c2"));
     try testing.expect(again == .refused and again.refused.status == 404);
     // The claimant holds root: a root row passes it.
     _ = try w.arrive(try signedBy(a, kk().stranger, "/root", "", "c3"));
+}
+
+test "stage S4: a grant is a fact its kernel step states — {held}, only when it changes (`changed`), roles, calls and services alike" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const Grant = struct {
+        fn send(ww: *World, body: Value, nonce: []const u8) !struct { changed: bool, stated: []const Value } {
+            const al = ww.a();
+            const c = try ww.arrive(try signedBy(al, kk().root, "/kernel/grant", try cbor.encode(al, body), nonce));
+            try testing.expectEqualStrings("finished", c.state);
+            const last = (try scheduler.Runtime.lastStepIn(al, ww.store(), c.thread.?)).?;
+            return .{ .changed = (try bodyOf(al, c.answer)).get("done").?.get("changed").?.bool, .stated = last.rec.get("stated").?.array };
+        }
+        fn role(al: std.mem.Allocator, op: []const u8) !Value {
+            var m = cbor.MapBuilder.init(al);
+            try m.put("op", S(op));
+            try m.put("role", S("next.admin"));
+            try m.put("principal", .{ .bytes = &kk().stranger.public });
+            return m.value();
+        }
+    };
+    const name = try logm.grantFactName(a, "next.admin", &kk().stranger.public);
+    try testing.expect(!try grants.holds(a, w.store(), null, "next.admin", &kk().stranger.public));
+    // Added: one statement {held: true}; the role's row passes the key.
+    const g1 = try Grant.send(w, try Grant.role(a, "add"), "g1");
+    try testing.expect(g1.changed);
+    try testing.expectEqual(@as(usize, 1), g1.stated.len);
+    try testing.expectEqualStrings(name, logm.itemOf(g1.stated[0]).?.name);
+    const held = (try w.store().get(a, logm.itemOf(g1.stated[0]).?.value)).?;
+    try testing.expectEqual(@as(usize, 1), held.map.len);
+    try testing.expectEqual(true, held.get("held").?.bool);
+    try testing.expect(try grants.holds(a, w.store(), null, "next.admin", &kk().stranger.public));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/admin", "", "g1a"));
+    // Added again: no change, nothing stated.
+    const g2 = try Grant.send(w, try Grant.role(a, "add"), "g2");
+    try testing.expect(!g2.changed);
+    try testing.expectEqual(@as(usize, 0), g2.stated.len);
+    // Removed: {held: false}; the row refuses the key.
+    const g3 = try Grant.send(w, try Grant.role(a, "remove"), "g3");
+    try testing.expect(g3.changed);
+    try testing.expectEqual(false, (try w.store().get(a, logm.itemOf(g3.stated[0]).?.value)).?.get("held").?.bool);
+    try testing.expect(!try grants.holds(a, w.store(), null, "next.admin", &kk().stranger.public));
+    try testing.expect((try w.check(try signedBy(a, kk().stranger, "/admin", "", "g3a"))) == .refused);
+    try testing.expectEqual(@as(usize, 2), (try w.store().events(a, .{ .name = name })).len);
+    // A call permission: its name hex; "*" any name.
+    var cl = cbor.MapBuilder.init(a);
+    try cl.put("caller", S("next"));
+    try cl.put("callee", S("other"));
+    try cl.put("name", S("1/x y"));
+    var cb = cbor.MapBuilder.init(a);
+    try cb.put("op", S("add"));
+    try cb.put("calls", cl.value());
+    const g4 = try Grant.send(w, cb.value(), "g4");
+    try testing.expect(g4.changed);
+    try testing.expectEqualStrings("kernel/call/next/other/312f782079", logm.itemOf(g4.stated[0]).?.name);
+    try testing.expect(try grants.mayCall(a, w.store(), null, "next", "other", "1/x y"));
+    try testing.expect(!try grants.mayCall(a, w.store(), null, "next", "other", "1/x"));
+    // A kernel service.
+    var sv = cbor.MapBuilder.init(a);
+    try sv.put("caller", S("next"));
+    try sv.put("service", S("signer"));
+    var sb = cbor.MapBuilder.init(a);
+    try sb.put("op", S("add"));
+    try sb.put("service", sv.value());
+    const g5 = try Grant.send(w, sb.value(), "g5");
+    try testing.expect(g5.changed);
+    try testing.expectEqualStrings("kernel/service/next/signer", logm.itemOf(g5.stated[0]).?.name);
+    try testing.expect(try grants.holdsService(a, w.store(), null, "next", "signer"));
+    // No grants record and no head `grants`.
+    try testing.expect((try w.head("grants")) == null);
+}
+
+test "stage S4: the genesis's step states its grants (role order, keys as listed); no head `grants`" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const first = (try w.store().firstStep(a)).?;
+    const t = Value.cidOf((try w.store().get(a, first)).?.get("thread")).?;
+    const last = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?;
+    try testing.expectEqualStrings("kernel.genesis", Value.str(last.rec.get("method")).?);
+    const st = last.rec.get("stated").?.array;
+    try testing.expectEqual(@as(usize, 2), st.len);
+    try testing.expectEqualStrings(try logm.grantFactName(a, "root", &kk().root.public), logm.itemOf(st[0]).?.name);
+    try testing.expectEqualStrings(try logm.grantFactName(a, "next.admin", &kk().admin.public), logm.itemOf(st[1]).?.name);
+    try testing.expect(try grants.hasRoot(a, w.store(), null));
+    try testing.expect((try w.head("grants")) == null);
+}
+
+test "stage S4 (F): a genesis whose tree, or a head's record, is not in the store ends failed — no route row, no head moved, nothing stated" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]World.Absent{ .tree, .head }) |absent| {
+        const w = try World.initExtra(testing.allocator, try startRows(arena.allocator()), true, &.{}, null, .{ .absent = absent });
+        defer w.deinit();
+        const a = w.a();
+        const first = (try w.store().firstStep(a)).?;
+        const t = Value.cidOf((try w.store().get(a, first)).?.get("thread")).?;
+        const last = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?;
+        try testing.expectEqualStrings("kernel.genesis", Value.str(last.rec.get("method")).?);
+        try testing.expectEqual(scheduler.Runtime.EndKind.failed, scheduler.Runtime.endKind(last.rec));
+        try testing.expectEqual(@as(usize, 0), last.rec.get("stated").?.array.len);
+        try testing.expect((try dispatch.current(a, w.store())) == null); // the route table never opened
+        try testing.expect((try w.head("next/app")) == null);
+        try testing.expect((try w.head("main")) == null);
+        // Only the steps themselves are stated.
+        for (try w.stated(0)) |r| try testing.expect(std.mem.eql(u8, r.name, logm.STEP_FACT) or std.mem.startsWith(u8, r.name, logm.THREAD_FACTS));
+        try testing.expect(!try grants.hasRoot(a, w.store(), null));
+    }
+}
+
+test "stage S4 (F): a kernel.grant or kernel.claim step that fails after its statement lands no grant, no claim, no route change" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(al);
+    try rs.appendSlice(try startRows(al));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/claim") }, .{ "role", S("user") }, .{ "handler", S("kernel.claim") } }));
+    const w = try World.init(testing.allocator, rs.items, false);
+    defer w.deinit();
+    const a = w.a();
+    var hm = cbor.MapBuilder.init(a);
+    try hm.put("held", .{ .bool = true });
+    const held_true = (try cbor.block(a, hm.value())).cid;
+    // The claim: the put after its {held: true} (its answer's) refused — the step fails.
+    w.mem.refuse_put_after = held_true;
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/claim", "", "fc1"));
+    try testing.expectEqualStrings("errored", c.state);
+    try testing.expect(!try grants.hasRoot(a, w.store(), null));
+    try testing.expectEqual(@as(usize, 0), (try w.store().events(a, .{ .name = logm.CLAIM_FACT })).len);
+    try testing.expectEqual(@as(usize, 0), (try w.store().events(a, .{ .name = logm.GRANT_FACTS, .prefix = true })).len);
+    // Its row is still there: the claim is checked again, and lands.
+    try testing.expect((try w.check(try signedBy(a, kk().stranger, "/claim", "", "fc2"))) == .ready);
+    const ok = try w.arrive(try signedBy(a, kk().stranger, "/claim", "", "fc3"));
+    try testing.expectEqualStrings("finished", ok.state);
+    try testing.expect(try grants.holds(a, w.store(), null, grants.ROOT, &kk().stranger.public));
+    // A grant by the new root: the put after its {held: true} refused — the step fails, nothing held.
+    var g = cbor.MapBuilder.init(a);
+    try g.put("op", S("add"));
+    try g.put("role", S("next.admin"));
+    try g.put("principal", .{ .bytes = &kk().admin.public });
+    w.mem.refuse_put_after = held_true;
+    const f = try w.arrive(try signedBy(a, kk().stranger, "/kernel/grant", try cbor.encode(a, g.value()), "fg1"));
+    try testing.expectEqualStrings("errored", f.state);
+    try testing.expect(!try grants.holds(a, w.store(), null, "next.admin", &kk().admin.public));
+    try testing.expectEqual(@as(usize, 0), (try w.store().events(a, .{ .name = try logm.grantFactName(a, "next.admin", &kk().admin.public) })).len);
 }
 
 // ---------------------------------------------------------------- later work: launch, wait, on
@@ -3508,7 +3688,7 @@ test "K6b-1 skein_boot: the default image alone, and the overlay — booted, ope
     const got1 = try routeKeys(a, &k);
     try testing.expectEqual(want1.len, got1.len);
     for (want1, got1) |w, g| try testing.expectEqualStrings(w, g);
-    try testing.expect(!grants.hasRoot(try grants.load(a, k.store())));
+    try testing.expect(!try grants.hasRoot(a, k.store(), null));
     k.close();
 
     // The overlay alone (the chain slice: it asks the host's chain service; no app chain), regtest.
@@ -3532,7 +3712,7 @@ test "K6b-1 skein_boot: the default image alone, and the overlay — booted, ope
         try testing.expect(try k.store().has(pr.get("code").?.get("wasm").?.cid));
     }
     try testing.expect(try k.store().has(rec.get("tree").?.cid));
-    try testing.expect(grants.holdsService(try grants.load(a, k.store()), "overlay", grants.CHAIN));
+    try testing.expect(try grants.holdsService(a, k.store(), null, "overlay", grants.CHAIN));
     const g2 = try logm.genesisOf(a, k.store());
     for ([_][]const u8{ "domain", "defaults" }) |x| try testing.expect(g2.get(x) == null); // the host's domain and network are no instance's facts
     k.close();
@@ -3555,11 +3735,17 @@ test "K6b-2 skein_boot: signer + wallet + swap with a root row and the /kernel/s
     );
     const x2 = try booted(try bootInto(a, k.run, &d2, &src, try bootArgs(a, swap.items(), &apps)));
     try expectWriterAt(a, &k, &d2, x2);
-    const grec = try grants.load(a, k.store());
-    try testing.expect(grants.mayCall(grec, "amm", "signer", "*"));
-    try testing.expect(grants.mayCall(grec, "amm", "wallet", "bsv"));
-    try testing.expect(grants.holdsService(grec, "signer", "signer"));
-    try testing.expect(grants.holdsService(grec, "amm", "chain"));
+    try testing.expect(try grants.mayCall(a, k.store(), null, "amm", "signer", "*"));
+    try testing.expect(try grants.mayCall(a, k.store(), null, "amm", "signer", "any name at all")); // "*": any
+    try testing.expect(try grants.mayCall(a, k.store(), null, "amm", "wallet", "bsv"));
+    try testing.expect(!try grants.mayCall(a, k.store(), null, "amm", "wallet", "bs"));
+    try testing.expect(!try grants.mayCall(a, k.store(), null, "wallet", "amm", "bsv"));
+    try testing.expect(try grants.holdsService(a, k.store(), null, "signer", "signer"));
+    try testing.expect(try grants.holdsService(a, k.store(), null, "amm", "chain"));
+    try testing.expect(!try grants.holdsService(a, k.store(), null, "wallet", "signer"));
+    // Stage S4: each a fact of its own: `kernel/call/<caller>/<callee>/<name, hex>`, `kernel/service/<caller>/<service>`.
+    try testing.expectEqual(@as(usize, 1), (try k.store().events(a, .{ .name = "kernel/call/amm/signer/2a", .latest = true })).len);
+    try testing.expectEqual(@as(usize, 1), (try k.store().events(a, .{ .name = "kernel/service/amm/chain", .latest = true })).len);
     const rows = (try dispatch.current(a, k.store())).?;
     const last = rows[rows.len - 1].value;
     try testing.expectEqualStrings("www", Value.str(last.get("root")).?);
@@ -3586,9 +3772,12 @@ test "K6b-3 skein_boot: grants at birth (no claim row); a view at the booted sta
     defer d1.deinit();
     const x1 = try booted(try bootInto(a, k.run, &d1, &src, args));
     try expectWriterAt(a, &k, &d1, x1);
-    const root = grants.holders(try grants.load(a, k.store()), "root");
+    // Stage S4: two statements `kernel/grant/root/<key, hex>`, in the index's name order (byte order).
+    const root = try k.store().events(a, .{ .name = "kernel/grant/root/", .prefix = true, .latest = true });
     try testing.expectEqual(@as(usize, 2), root.len);
-    try testing.expectEqual(@as(u8, 0x02), root[0].bytes[0]); // byte order
+    try testing.expectEqualStrings("kernel/grant/root/" ++ k2, root[0].name);
+    try testing.expectEqualStrings("kernel/grant/root/" ++ k1, root[1].name);
+    try testing.expect(try grants.hasRoot(a, k.store(), null));
     const keys = try routeKeys(a, &k);
     try testing.expectEqual(@as(usize, 4), keys.len);
     for (keys) |key| try testing.expect(!std.mem.eql(u8, key, "request /kernel/claim"));
@@ -4985,7 +5174,7 @@ test "the fixture app txstatus: booted from its folder; a submit names its trans
     try testing.expect((try k.openWriter(d.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
     defer k.close();
     const rt = k.rt();
-    try testing.expect(grants.holdsService(try grants.load(a, k.store()), "txstatus", grants.CHAIN));
+    try testing.expect(try grants.holdsService(a, k.store(), null, "txstatus", grants.CHAIN));
     const txid = try svc.txidHex(0);
     const at = struct {
         fn of(al: std.mem.Allocator, key: []const u8, v: Value, n: i64) !Value {
@@ -5926,6 +6115,7 @@ fn filesWorld(claimable: bool) !*World {
     try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/oldimports") }, .{ "role", S("user") }, .{ "handler", S("next.main.oldimports") } }));
     try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/callref") }, .{ "role", S("user") }, .{ "handler", S("next.main.callref") } }));
     if (claimable) try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/claim") }, .{ "role", S("user") }, .{ "handler", S("kernel.claim") } }));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/head") }, .{ "role", S("root") }, .{ "handler", S("kernel.head") } }));
     return World.initExtra(testing.allocator, rs.items, !claimable, &.{}, null, .{ .twin = "other" });
 }
 
@@ -6035,8 +6225,8 @@ test "runtime stage B (7.3.3): a write outside the writing app's name is refused
     try testing.expect(!std.mem.eql(u8, tip0, try w.tip())); // the requests were logged; no head moved
 }
 
-test "runtime stage B (7.3.4): a read of <app>/app/etc/app.json gives the install's manifest bytes; a read under a head whose value is a record (`claim`) fails \"not a file tree\"" {
-    const w = try filesWorld(true);
+test "runtime stage B (7.3.4): a read of <app>/app/etc/app.json gives the install's manifest bytes; a read under a head whose value is a record fails \"not a file tree\"" {
+    const w = try filesWorld(false);
     defer w.deinit();
     const a = w.a();
     const want = try World.manifest(a, "next");
@@ -6045,12 +6235,19 @@ test "runtime stage B (7.3.4): a read of <app>/app/etc/app.json gives the instal
     const ls = (try filesOp(w, "/files-list", "next/app", null, "fm2")).get("entries").?.array;
     try testing.expectEqual(@as(usize, 1), ls.len);
     try testing.expectEqualStrings("etc", Value.str(ls[0].get("name")).?);
-    // The claim leaves the head `claim` holding a record.
-    const c = try w.arrive(try signedBy(a, kk().stranger, "/kernel/claim", "", "fm3"));
+    // Root's `head` operation sets the head `rec` to a record (not a tree, not an app's install).
+    var rv = cbor.MapBuilder.init(a);
+    try rv.put("note", S("a record"));
+    const blk = try cbor.block(a, rv.value());
+    try Mem.put(@ptrCast(&w.mem), blk.cid, blk.bytes);
+    var hb = cbor.MapBuilder.init(a);
+    try hb.put("name", S("rec"));
+    try hb.put("tree", cbor.cidv(blk.cid));
+    const c = try w.arrive(try signedBy(a, kk().root, "/kernel/head", try cbor.encode(a, hb.value()), "fm3"));
     try testing.expectEqualStrings("finished", c.state);
-    try testing.expect((try w.head(scheduler.Runtime.CLAIM_HEAD)) != null);
-    const err = try filesErr(try filesOp(w, "/files-read", "claim/x", null, "fm4"));
-    try testing.expect(std.mem.indexOf(u8, err, "claim is not a file tree") != null);
+    try testing.expectEqualSlices(u8, blk.cid, (try w.head("rec")).?);
+    const err = try filesErr(try filesOp(w, "/files-read", "rec/x", null, "fm4"));
+    try testing.expect(std.mem.indexOf(u8, err, "rec is not a file tree") != null);
 }
 
 test "runtime stage B (7.3.5): a `facts` lookup in a step sees the step's own earlier fact with its version; rows are {name, version: {tick, i}, record, id}, no `cid`, no `place` (objects: `id` the content's)" {

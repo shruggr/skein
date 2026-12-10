@@ -288,9 +288,9 @@ pub fn valueOf(a: std.mem.Allocator, rows: []const Row) !Value {
 
 pub const By = struct { thread: ?[]const u8, input: []const u8, at: i64 };
 
-/// Apply a change; the update written, or null when it changes nothing. `v` is the row (for a
-/// remove, its key fields suffice: kind, path | name, prefix — the rest must still make a row).
-pub fn apply(a: std.mem.Allocator, s: Store, op: []const u8, v: Value, by: By) !?[]u8 {
+/// Whether a change changes the table (reads only). `v` is the row (for a remove, its key fields
+/// suffice: kind, path | name, prefix — the rest must still make a row).
+pub fn changes(a: std.mem.Allocator, s: Store, op: []const u8, v: Value) !bool {
     const now = (try current(a, s)) orelse &.{};
     const r = rowOf(v) orelse return error.BadRow;
     const add = std.mem.eql(u8, op, "add");
@@ -300,8 +300,14 @@ pub fn apply(a: std.mem.Allocator, s: Store, op: []const u8, v: Value, by: By) !
         listed = x;
     };
     if (add) {
-        if (listed) |x| if (sameRow(a, x, r)) return null;
-    } else if (listed == null) return null;
+        if (listed) |x| if (sameRow(a, x, r)) return false;
+    } else if (listed == null) return false;
+    return true;
+}
+
+/// Apply a change; the update written, or null when it changes nothing (`changes`).
+pub fn apply(a: std.mem.Allocator, s: Store, op: []const u8, v: Value, by: By) !?[]u8 {
+    if (!try changes(a, s, op, v)) return null;
     const o = try open(a, s);
     var m = cbor.MapBuilder.init(a);
     try m.put("op", cbor.string(op));

@@ -210,6 +210,41 @@ pub const Pending = struct {
     by_name: ?*const std.StringHashMap(std.ArrayListUnmanaged(u32)) = null,
 };
 
+/// Stage S4: what a running step stated so far — an app step's (`state`, `stateId`, `srv`, its
+/// in-VM callees' included: one list) and a kernel step's (a grant, the claim, a signing thread's
+/// request) alike, in order — each {name, its position in the step (index + 1), its content's CID}:
+/// its record's `stated` when it ends without error, and what the step's own reads see beside the
+/// index (`pending`, eventsRows). `by_name`: name → indices into `facts`, in order.
+pub const Said = struct {
+    a: std.mem.Allocator,
+    facts: std.array_list.Managed(PendingFact),
+    by_name: std.StringHashMap(std.ArrayListUnmanaged(u32)),
+
+    pub fn init(a: std.mem.Allocator) Said {
+        return .{ .a = a, .facts = .init(a), .by_name = .init(a) };
+    }
+
+    /// List the content `c` under `name`: again whenever the name's latest statement in this step is
+    /// another content — "a later fact of the same name replaces the earlier one", so a step stating
+    /// A, B, A under one name ends with A — and not again while it is the name's latest (A, A lists
+    /// once). Each name its own: one content under two names is listed under both. `c`.
+    pub fn list(s: *Said, name: []const u8, c: []const u8) error{OutOfMemory}![]const u8 {
+        const g = try s.by_name.getOrPut(name);
+        if (!g.found_existing) g.value_ptr.* = .empty;
+        const ixs = g.value_ptr.items;
+        if (ixs.len > 0 and std.mem.eql(u8, s.facts.items[ixs[ixs.len - 1]].record, c)) return c;
+        const k: u32 = @intCast(s.facts.items.len);
+        try s.facts.append(.{ .name = name, .i = k + 1, .record = c });
+        try g.value_ptr.append(s.a, k);
+        return c;
+    }
+
+    /// The statements so far as the step's reads see them, at the step's `tick`.
+    pub fn pending(s: *const Said, tick: i64) Pending {
+        return .{ .tick = tick, .facts = s.facts.items, .by_name = &s.by_name };
+    }
+};
+
 /// The order of the event index (index.zig versionKey: tick ‖ i).
 pub fn versionOrder(x: storem.Version, y: storem.Version) std.math.Order {
     return x.order(y);

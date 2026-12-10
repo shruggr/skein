@@ -55,9 +55,10 @@
 //   genesis  {kind: "genesis", identity: bytes(33), handle, routes: [<row>],
 //             grants?: {<role>: [bytes(33)]}, calls?, services?, defaults?: {<name>: text},
 //             tree?: <git tree>, heads?: {<head name>: <record cid>}}
-//            `routes` (dispatch.zig) seed the route table and `grants` the head `grants`
-//            (grants.zig), in that order, when the genesis is processed; then `tree` → head `main`,
-//            then each of `heads` (an image's installed apps, `<app>/app`). Who builds the image
+//            When the genesis is processed its step states `grants`, `calls` and `services`
+//            (grants.zig: `kernel/grant/…`, `kernel/call/…`, `kernel/service/…`); then `tree` → head
+//            `main`, each of `heads` (an image's installed apps, `<app>/app`), and `routes`
+//            (dispatch.zig) seed the route table. Who builds the image
 //            decides what the starting table holds. Gone (refused): domain (format 18: the host's
 //            domain and network are no instance's facts), owner, root, roles, programs, middleware,
 //            scopes, peers, addressBook, names, collect, dispatch, feeds, resolveOrigin,
@@ -159,6 +160,39 @@ pub const TAKEN_FACTS = "kernel/taken/";
 pub fn takenFactName(a: std.mem.Allocator, source: []const u8, fact: []const u8, route: []const u8) ![]u8 {
     return std.mem.concat(a, u8, &.{ TAKEN_FACTS, source, "/", try hexOf(a, fact), "/", try hexOf(a, route) });
 }
+
+/// Stage S4: the grants are facts a kernel step states (grants.zig), each content {held: bool}:
+/// `kernel/grant/<role>/<key, hex>` — the key holds the role; `kernel/call/<caller>/<callee>/<name,
+/// hex>` — the caller may call the callee under the name ("*", hex `2a`: any name);
+/// `kernel/service/<caller>/<service>` — the caller holds the kernel service. A role, a caller, a
+/// callee and a service are restricted names (grants.isGrantable, isParty, isService): as they are.
+pub const GRANT_FACTS = "kernel/grant/";
+pub const CALL_FACTS = "kernel/call/";
+pub const SERVICE_FACTS = "kernel/service/";
+
+/// `kernel/grant/<role>/` (the names of every key's grant of `role`).
+pub fn grantFactsOf(a: std.mem.Allocator, role: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ GRANT_FACTS, role, "/" });
+}
+
+/// `kernel/grant/<role>/<key, hex>`.
+pub fn grantFactName(a: std.mem.Allocator, role: []const u8, key: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ GRANT_FACTS, role, "/", try hexOf(a, key) });
+}
+
+/// `kernel/call/<caller>/<callee>/<name, hex>`.
+pub fn callFactName(a: std.mem.Allocator, caller: []const u8, callee: []const u8, name: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ CALL_FACTS, caller, "/", callee, "/", try hexOf(a, name) });
+}
+
+/// `kernel/service/<caller>/<service>`.
+pub fn serviceFactName(a: std.mem.Allocator, caller: []const u8, service: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ SERVICE_FACTS, caller, "/", service });
+}
+
+/// Stage S4: the claim's kernel step states `kernel/claim` → a link to the claim's entry (its
+/// sender, the claimant, is the entry's `door.principal`; its body, the request's).
+pub const CLAIM_FACT = "kernel/claim";
 
 fn hexOf(a: std.mem.Allocator, b: []const u8) ![]u8 {
     const out = try a.alloc(u8, b.len * 2);
@@ -487,7 +521,7 @@ pub fn isGenesis(x: ?Value) bool {
         }
     }
     // Call permissions (grants.zig): {<caller>: {<callee>: [<name> …] | "*"}} and {<caller>: [<service> …]},
-    // written into the grants head when the genesis is processed.
+    // stated by the genesis's step when the genesis is processed.
     if (g.get("calls")) |cs| {
         if (cs != .map) return false;
         for (cs.map) |byc| {
@@ -515,7 +549,7 @@ pub fn isGenesis(x: ?Value) bool {
     }
     if (g.get("tree")) |t| if (Value.cidOf(t) == null or cidm.codecOf(Value.cidOf(t).?) != cidm.GIT_RAW) return false;
     // An image's installed apps (#141): {<head name>: <record CID>}, each head advanced when the genesis is
-    // processed. Not `main` (the tree's), `claim` (the claim's) or `grants` (the kernel's own).
+    // processed. Not `main` (the tree's), `claim` or `grants` (names the kernel keeps).
     if (g.get("heads")) |hs| {
         if (!isCidMap(hs)) return false;
         for (hs.map) |e| {

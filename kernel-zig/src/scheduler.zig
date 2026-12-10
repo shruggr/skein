@@ -41,8 +41,8 @@
 // `kernel/sign/<it>`) at positions 1, 2, …. Every statement, alike, steps its subscriptions through
 // the one path (`launchFor`). An entry's handler is its thread's next step after the commit step: a
 // kernel command's `kernel.<op>` (objects, head, route, grant, claim, reject: its answer the done
-// value) or an app's class, whose done value is the answer. The genesis's thread seeds the route
-// table and the grants (`kernel.genesis`).
+// value) or an app's class, whose done value is the answer. The genesis's thread states the
+// starting grants and seeds the route table (`kernel.genesis`).
 //
 // The step model (skein next, stage A): a thread is a kernel-held object, its FIELDS plus the METHODS
 // of its class. A step is one run of one method over the fields and ONE arrival — the request, a
@@ -64,10 +64,10 @@
 // checked by the kernel (signed by the instance's own key, for a thread still waiting, a signature
 // it can verify verified), whose commit step is the thread's next; its `kernel.sign.end` ends it.
 //
-// The kernel's tables: objects (the store), heads (heads.zig), the route table (dispatch.zig) and
-// the grants (grants.zig, the head `grants`). No program import reaches a table: a step advances a
-// head only in its write scope (an app's `<app>/…`), and everything else is a request at a kernel
-// row, taken by the kernel itself.
+// The kernel's tables: objects (the store), heads (heads.zig) and the route table (dispatch.zig);
+// the grants are facts kernel steps state (grants.zig, stage S4). No program import reaches a table
+// or states a grant: a step advances a head only in its write scope (an app's `<app>/…`), and
+// everything else is a request at a kernel row, taken by the kernel itself.
 const std = @import("std");
 const chain_peer = @import("chain_peer.zig");
 const chainlib = @import("chain");
@@ -572,7 +572,6 @@ pub const Runtime = struct {
         const at = logm.stampOf(arrival.get("time")).?.ms();
         if (retiredField(arrival)) |why| return .{ .invalid = why };
         const rows = (try dispatch.current(a, store)) orelse &.{};
-        const gr = try grants.load(a, store);
         const identity_key = Value.bytesOf(g.get("identity")).?;
         if (arrival.get("request")) |received| {
             if (arrival.get("event") != null) return .{ .invalid = "check: a request or an event, not both" };
@@ -610,7 +609,7 @@ pub const Runtime = struct {
             }
             const path = routeOf(signed_path, base).?;
             const row = dispatch.forPath(rows, path) orelse return .{ .refused = .{ .status = 404, .code = "ERR_NOT_FOUND", .reason = "no row for this path", .principal = principal } };
-            switch (grants.gate(gr, row.role.?, principal)) {
+            switch (try grants.gate(a, store, row.role.?, principal)) {
                 .pass => {},
                 .no_principal => return .{ .refused = .{ .status = 401, .code = "ERR_UNAUTHORIZED", .reason = try std.fmt.allocPrint(a, "{s} names role {s}: the request names no proven sender (sign it)", .{ row.key, row.role.? }) } },
                 .not_granted => return .{ .refused = .{ .status = 403, .code = "ERR_FORBIDDEN", .reason = try std.fmt.allocPrint(a, "{s} names role {s}, which the sender does not hold", .{ row.key, row.role.? }), .principal = principal } },
@@ -800,7 +799,7 @@ pub const Runtime = struct {
         }.f;
         if (row.kind != .request) return try no(a, name, "a request row's (no event row takes it)", .{});
         const app: ?[]const u8 = if (row.handler) |h| (if (dispatch.fnRef(h)) |f| f.app else null) else null;
-        if (app == null or !grants.holdsService(try grants.load(a, store), app.?, grants.CHAIN))
+        if (app == null or !try grants.holdsService(a, store, null, app.?, grants.CHAIN))
             return try no(a, name, "the row's app ({s}) does not hold the chain service", .{app orelse "none"});
         const ask = rt.peers.chain orelse return try no(a, name, "this host has no chain", .{});
         var reads = chain_peer.Reads{ .ask = .{ .ctx = rt.peers.ctx, .call = ask } };
@@ -1317,7 +1316,7 @@ pub const Runtime = struct {
     /// from the entry alone. The thread it opened, or null (an answer: it opened none).
     fn commitStep(rt: *Runtime, a: std.mem.Allocator, entry: []const u8, e: Value) !?[]const u8 {
         const at = logm.stampOf(e.get("time")).?.ms();
-        var stated = std.array_list.Managed(Value).init(a);
+        var said = program.Said.init(a);
         var method: []const u8 = "start";
         var waiting: ?[]const u8 = null;
         var vars: ?Value = null;
@@ -1328,14 +1327,14 @@ pub const Runtime = struct {
         } else {
             if (row) |r| {
                 if (try logm.requestFactName(a, r.key)) |n| {
-                    try stated.append(try logm.itemValue(a, .{ .name = n, .value = try rt.store.put(a, logm.requestFact()) }));
+                    _ = try said.list(n, try rt.store.put(a, logm.requestFact()));
                 } else rt.say("{s}: the route's address {s} makes no fact's name; no fact stated", .{ short(a, entry), r.key });
             }
-            if (uniqueOf(e)) |u| try stated.append(try logm.itemValue(a, .{ .name = try logm.uniqueFactName(a, u), .value = entry }));
+            if (uniqueOf(e)) |u| _ = try said.list(try logm.uniqueFactName(a, u), entry);
             if (Value.cidOf(door.get("read"))) |rc| {
                 const r = readOf(try rt.getOrNotFound(a, rc)) orelse return error.BadEntry;
                 const route = Value.str(e.get("name")) orelse return error.BadEntry;
-                try stated.append(try logm.itemValue(a, .{ .name = try logm.takenFactName(a, r.source, r.name, route), .value = rc }));
+                _ = try said.list(try logm.takenFactName(a, r.source, r.name, route), rc);
             }
             if (row) |r| if (r.op) |op| {
                 if (std.mem.eql(u8, op, "sign")) {
@@ -1386,7 +1385,7 @@ pub const Runtime = struct {
         try rec.put("at", cbor.int(at));
         if (vars) |v| try rec.put("vars_in", v);
         try rec.put("method", cbor.string("kernel.commit"));
-        try rec.put("stated", .{ .array = stated.items });
+        try rec.put("stated", .{ .array = try saidItems(a, &said, &.{}, thread) });
         try rec.put("launched", .{ .array = &.{} });
         if (vars) |v| try rec.put("vars", v);
         try rec.put("end", end.value());
@@ -1624,13 +1623,14 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ the kernel's operations (SPEC 3)
 
-    /// A request at a kernel row: the kernel itself performs the table write and RETURNS DATA. It is
-    /// checked before its entry exists — at CHECK (kernelOpProblem; COMMIT's conditions keep the
-    /// state the same): a refusal is 400 ERR_KERNEL_OP with the reason, nothing written. The entry
-    /// opens a thread; its step `kernel.<op>` applies it (the chain updates name that thread) under
-    /// the entry and ends done with the answer: the state is the one CHECK checked, so the apply
-    /// refuses nothing. The body is the payload's body, dag-cbor. The row's role gated the sender
-    /// already (root; the claim: user).
+    /// A request at a kernel row: the kernel itself performs it and RETURNS DATA. It is checked
+    /// before its entry exists — at CHECK (kernelOpProblem; COMMIT's conditions keep the state the
+    /// same): a refusal is 400 ERR_KERNEL_OP with the reason, nothing written. The entry opens a
+    /// thread; its step `kernel.<op>` performs it under the entry and ends done with the answer: the
+    /// state is the one CHECK checked, so it refuses nothing. What can fail comes first — the reads,
+    /// the step's statements (a grant, the claim: `said`), the answer (kernelOp) and its end — and
+    /// the direct writes last (kernelOpWrite: a head moved, then a route row). The body is the
+    /// payload's body, dag-cbor. The row's role gated the sender already (root; the claim: user).
     ///   objects   {records: [{cid, bytes}], root?} → {done: {stored, main?}}: each block stored
     ///             under its CID (hash-checked); `root` becomes `main` if the instance has none
     ///             (`root` one of the records, or in the store)
@@ -1638,21 +1638,23 @@ pub const Runtime = struct {
     ///   route     {op: "add" | "remove", row} → {done: {op, changed}}: the route table changed
     ///             (dispatch.zig); a claim row is refused while root is held
     ///   grant     {op, role, principal} | {op, calls: {caller, callee, name}} | {op, service:
-    ///             {caller, service}} → {done: {changed}}: the grants (grants.zig)
+    ///             {caller, service}} → {done: {changed}}: the grant stated when it changes
+    ///             (grants.zig: `kernel/grant/…`, `kernel/call/…`, `kernel/service/…`)
     ///   claim     {handle?, domain?} → {done: {root: <the claimant>}}: in one step, root granted to
-    ///             the sender, the claim's own row removed, the head `claim` → {claimant, handle?,
-    ///             domain?}. Refused when root is held already.
+    ///             the sender (`kernel/grant/root/<key, hex>`), `kernel/claim` → the claim's entry,
+    ///             the claim's own row removed. Refused when root is held already.
     ///   reject    {txid, reason} → {done: {txid, reason}}: a rejection of a held transaction, only in
     ///             the chain instance (rejectHere, rejectCheck at CHECK); its recording, the chain's
     ///             part, went on the entry's own write at COMMIT: the step writes nothing more.
-    fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, row: dispatch.Row, by: heads.By) !Answer {
+    fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, entry: []const u8, said: *program.Said, tick: i64) !Value {
         const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
-        const done = if (std.mem.eql(u8, op, "claim"))
-            try rt.claim(a, row, principal.?, body, by)
-        else if (std.mem.eql(u8, op, "reject"))
-            try rejectDone(a, payload)
-        else
-            try rt.kernelOpApply(a, op, body, by);
+        if (std.mem.eql(u8, op, "claim")) return rt.claim(a, principal.?, entry, said, tick);
+        if (std.mem.eql(u8, op, "reject")) return rejectDone(a, payload);
+        return rt.kernelOpDone(a, op, body, said, tick);
+    }
+
+    /// An answer's done value as the request thread's: {status, type, body: {done: <value>}}.
+    fn kernelAnswer(a: std.mem.Allocator, done: Value) !Answer {
         var m = cbor.MapBuilder.init(a);
         try m.put("done", done);
         return .{ .status = 200, .type = "application/cbor", .body = try cbor.encode(a, m.value()) };
@@ -1690,7 +1692,7 @@ pub const Runtime = struct {
             const sender = principal orelse return "no proven sender";
             if (body != .map) return "the body is not a map";
             if (!logm.isKey(sender)) return "the sender is not an identity key: the claimant is the claim's sender";
-            if (grants.hasRoot(try grants.load(a, store))) return "root is held already: this instance is claimed";
+            if (try grants.hasRoot(a, store, null)) return "root is held already: this instance is claimed";
             return null;
         }
         if (body != .map) return "the body is not a map";
@@ -1717,7 +1719,7 @@ pub const Runtime = struct {
             const name = Value.str(body.get("name")) orelse return try std.fmt.allocPrint(a, "want {{name, tree}}", .{});
             const tree = Value.cidOf(body.get("tree")) orelse Value.cidOf(body.get("root")) orelse return try std.fmt.allocPrint(a, "want {{name, tree}}", .{});
             if (!heads.isHeadName(name)) return try std.fmt.allocPrint(a, "bad head name {s}", .{try json.quoted(a, name)});
-            if (std.mem.eql(u8, name, grants.HEAD)) return try std.fmt.allocPrint(a, "the head {s} is the kernel's own (the grants; the `grant` operation changes them)", .{grants.HEAD});
+            if (std.mem.eql(u8, name, "grants")) return try std.fmt.allocPrint(a, "the head {s} is the kernel's own (the grants; the `grant` operation changes them)", .{"grants"});
             // R38 where root installs an app at runtime, as the image build does: no app takes a
             // reserved name (`kernel`'s facts are the kernel's own, design 2d).
             if (std.mem.endsWith(u8, name, "/app")) for (bm.reserved_names) |r| if (std.mem.eql(u8, name[0 .. name.len - 4], r))
@@ -1731,7 +1733,7 @@ pub const Runtime = struct {
             const r = body.get("row") orelse return try std.fmt.allocPrint(a, "want {{op: add|remove, row}}", .{});
             if (try dispatch.problem(a, r)) |bad| return try std.fmt.allocPrint(a, "row: {s}", .{bad});
             const rr = dispatch.rowOf(r).?;
-            if (std.mem.eql(u8, what, "add") and rr.op != null and std.mem.eql(u8, rr.op.?, "claim") and grants.hasRoot(try grants.load(a, store))) return "a claim row: root is held already (the claim grants root to a claimant of an unclaimed instance)";
+            if (std.mem.eql(u8, what, "add") and rr.op != null and std.mem.eql(u8, rr.op.?, "claim") and try grants.hasRoot(a, store, null)) return "a claim row: root is held already (the claim grants root to a claimant of an unclaimed instance)";
             return null;
         }
         if (std.mem.eql(u8, op, "grant")) {
@@ -1759,8 +1761,10 @@ pub const Runtime = struct {
         return "no such operation";
     }
 
-    /// A kernel operation applied (kernelOpProblem passed it at CHECK, over this state).
-    fn kernelOpApply(rt: *Runtime, a: std.mem.Allocator, op: []const u8, body: Value, by: heads.By) !Value {
+    /// A kernel operation's answer (kernelOpProblem passed it at CHECK, over this state): what it
+    /// reads, the blocks it stores (`objects`: content no fact names until a head does) and what the
+    /// step states (`grant`); nothing else written (kernelOpWrite, after the step's end).
+    fn kernelOpDone(rt: *Runtime, a: std.mem.Allocator, op: []const u8, body: Value, said: *program.Said, tick: i64) !Value {
         var out = cbor.MapBuilder.init(a);
         if (std.mem.eql(u8, op, "objects")) {
             const records = body.get("records").?;
@@ -1768,7 +1772,6 @@ pub const Runtime = struct {
             rt.say("kernel objects: {d} record{s} stored", .{ records.array.len, if (records.array.len == 1) "" else "s" });
             try out.put("stored", cbor.int(records.array.len));
             if (body.get("root")) |x| if (Value.cidOf(x)) |t| if ((try rt.store.headTree(a, "main")) == null) {
-                _ = try heads.advanceHead(a, rt.store, "main", t, by);
                 rt.say("kernel objects: main → {s}", .{short(a, t)});
                 try out.put("main", cbor.cidv(t));
             };
@@ -1777,7 +1780,6 @@ pub const Runtime = struct {
         if (std.mem.eql(u8, op, "head")) {
             const name = Value.str(body.get("name")).?;
             const tree = Value.cidOf(body.get("tree")) orelse Value.cidOf(body.get("root")).?;
-            _ = try heads.advanceHead(a, rt.store, name, tree, by);
             rt.say("kernel head: {s} → {s} (owner {s})", .{ name, short(a, tree), heads.ownerOf(name) });
             try out.put("name", cbor.string(name));
             try out.put("tree", cbor.cidv(tree));
@@ -1787,53 +1789,66 @@ pub const Runtime = struct {
             const what = Value.str(body.get("op")).?;
             const row = body.get("row").?;
             const r = dispatch.rowOf(row).?;
-            const c = try dispatch.apply(a, rt.store, what, row, .{ .thread = null, .input = by.input, .at = by.at });
-            rt.say("kernel route: {s} {s} {s}{s} → {s}{s}", .{ what, @tagName(r.kind), r.key, if (r.prefix) "*" else "", r.handler orelse "(no handler)", if (c == null) " (no change)" else "" });
+            const changed = try dispatch.changes(a, rt.store, what, row);
+            rt.say("kernel route: {s} {s} {s}{s} → {s}{s}", .{ what, @tagName(r.kind), r.key, if (r.prefix) "*" else "", r.handler orelse "(no handler)", if (changed) "" else " (no change)" });
             try out.put("op", cbor.string(what));
-            try out.put("changed", .{ .bool = c != null });
+            try out.put("changed", .{ .bool = changed });
             return out.value();
         }
         if (std.mem.eql(u8, op, "grant")) {
             const what = Value.str(body.get("op")).?;
-            var moved = false;
+            const held = std.mem.eql(u8, what, "add");
+            var changed = false;
             if (body.get("calls")) |c| {
                 // Call permissions: who may call whom under which name.
                 const caller = Value.str(c.get("caller")).?;
                 const callee = Value.str(c.get("callee")).?;
                 const name = Value.str(c.get("name")).?;
-                moved = try grants.applyCalls(a, rt.store, what, caller, callee, name, by);
-                rt.say("kernel grant: {s} calls {s} → {s} as {s}{s}", .{ what, caller, callee, try json.quoted(a, name), if (moved) "" else " (no change)" });
+                changed = try grants.set(a, rt.store, said, tick, try logm.callFactName(a, caller, callee, name), held);
+                rt.say("kernel grant: {s} calls {s} → {s} as {s}{s}", .{ what, caller, callee, try json.quoted(a, name), if (changed) "" else " (no change)" });
             } else if (body.get("service")) |c| {
                 // A kernel service (the raw signer: "signer").
                 const caller = Value.str(c.get("caller")).?;
                 const service = Value.str(c.get("service")).?;
-                moved = try grants.applyService(a, rt.store, what, caller, service, by);
-                rt.say("kernel grant: {s} service {s} to {s}{s}", .{ what, service, caller, if (moved) "" else " (no change)" });
+                changed = try grants.set(a, rt.store, said, tick, try logm.serviceFactName(a, caller, service), held);
+                rt.say("kernel grant: {s} service {s} to {s}{s}", .{ what, service, caller, if (changed) "" else " (no change)" });
             } else {
                 const role = Value.str(body.get("role")).?;
                 const key = grants.keyOf(a, body.get("principal")).?;
-                moved = try grants.apply(a, rt.store, what, role, key, by);
-                rt.say("kernel grant: {s} {s} {s}{s}", .{ what, role, shortKey(key), if (moved) "" else " (no change)" });
+                changed = try grants.set(a, rt.store, said, tick, try logm.grantFactName(a, role, key), held);
+                rt.say("kernel grant: {s} {s} {s}{s}", .{ what, role, shortKey(key), if (changed) "" else " (no change)" });
             }
-            try out.put("changed", .{ .bool = moved });
+            try out.put("changed", .{ .bool = changed });
             return out.value();
         }
         return error.NoSuchOperation;
     }
 
-    /// The head the claim leaves (#89): its root is {claimant: the claim's sender, handle?, domain?}.
-    pub const CLAIM_HEAD = "claim";
+    /// A kernel operation's direct writes, the step body's last act (its statements and its end are
+    /// built): `objects` — `main` moved to `root` (when its answer names `main`); `head` — the head
+    /// moved; `route` — the row added or removed (when its answer says it changes); `claim` — its own
+    /// row removed. The others write nothing here.
+    fn kernelOpWrite(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, row: dispatch.Row, done: Value, by: heads.By) !void {
+        const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
+        const rby = dispatch.By{ .thread = null, .input = by.input, .at = by.at };
+        if (std.mem.eql(u8, op, "objects")) {
+            if (Value.cidOf(done.get("main"))) |t| _ = try heads.advanceHead(a, rt.store, "main", t, by);
+        } else if (std.mem.eql(u8, op, "head")) {
+            _ = try heads.advanceHead(a, rt.store, Value.str(done.get("name")).?, Value.cidOf(done.get("tree")).?, by);
+        } else if (std.mem.eql(u8, op, "route")) {
+            if (done.get("changed").?.bool) _ = try dispatch.apply(a, rt.store, Value.str(body.get("op")).?, body.get("row").?, rby);
+        } else if (std.mem.eql(u8, op, "claim")) {
+            _ = try dispatch.apply(a, rt.store, "remove", row.value, rby);
+        }
+    }
 
     /// The claim (#89, #127, #143): root to the sender, the claim's row removed, in one step
-    /// (kernelOpProblem passed it at CHECK, over this state).
-    fn claim(rt: *Runtime, a: std.mem.Allocator, row: dispatch.Row, sender: []const u8, body: Value, by: heads.By) !Value {
-        var claimed = cbor.MapBuilder.init(a);
-        try claimed.put("claimant", .{ .bytes = sender });
-        if (Value.str(body.get("handle"))) |x| try claimed.put("handle", cbor.string(x));
-        if (Value.str(body.get("domain"))) |x| try claimed.put("domain", cbor.string(x));
-        _ = try grants.apply(a, rt.store, "add", grants.ROOT, sender, by);
-        _ = try dispatch.apply(a, rt.store, "remove", row.value, .{ .thread = null, .input = by.input, .at = by.at });
-        _ = try heads.advanceHead(a, rt.store, CLAIM_HEAD, try rt.store.put(a, claimed.value()), by);
+    /// (kernelOpProblem passed it at CHECK, over this state). Stated: `kernel/grant/root/<the
+    /// sender, hex>` {held: true}, then `kernel/claim` → the claim's entry (its sender the claimant,
+    /// its request's body the handle and domain it names). The row's removal is kernelOpWrite's.
+    fn claim(rt: *Runtime, a: std.mem.Allocator, sender: []const u8, entry: []const u8, said: *program.Said, tick: i64) !Value {
+        _ = try grants.set(a, rt.store, said, tick, try logm.grantFactName(a, grants.ROOT, sender), true);
+        _ = try said.list(logm.CLAIM_FACT, entry);
         rt.say("kernel claim: root {s}; the claim row removed", .{shortKey(sender)});
         var out = cbor.MapBuilder.init(a);
         try out.put("root", .{ .bytes = sender });
@@ -1938,29 +1953,34 @@ pub const Runtime = struct {
         return end.value();
     }
 
-    /// A kernel step (method `kernel.<act>`: no program, fuel 0), under the entry `ctx`:
-    ///   kernel.genesis   the genesis entry's: the route table seeded, the system tree, the image's
-    ///                    heads, the starting grants — ends done;
+    /// A kernel step (method `kernel.<act>`: no program, fuel 0), under the entry `ctx`, at `tick`.
+    /// It lists what it states in its `said` (program.Said, as an app step does) and reads it first;
+    /// what can fail comes first, its direct writes (a head moved, then route rows) last:
+    ///   kernel.genesis   the genesis entry's: the starting grants, call permissions and kernel
+    ///                    services stated; the system tree, the image's heads and the route table's
+    ///                    seed written — ends done;
     ///   kernel.<op>      a kernel command's (objects, head, route, grant, claim, reject): kernelOp
-    ///                    applied — ends done with its answer, {status, type, body};
+    ///                    then kernelOpWrite — ends done with its answer, {status, type, body};
     ///   kernel.sign      a signing thread's first: its request stated, `kernel/sign/<it>` — ends
     ///                    waiting for the answer from outside (`from: "door"`, then kernel.sign.end);
     ///   kernel.sign.end  the host's answer (the entry, admitted by signCheck) read — ends done with
     ///                    {frame, check: <the verdict>}, or failed (cant-do) when the kernel found
     ///                    the answer is not the instance's or the wallet answered its error.
-    fn kernelStep(rt: *Runtime, a: std.mem.Allocator, thread: []const u8, method: []const u8, ctx: Ctx) !Ran {
+    fn kernelStep(rt: *Runtime, a: std.mem.Allocator, thread: []const u8, method: []const u8, ctx: Ctx, tick: i64) !Ran {
         const at = logm.stampOf(ctx.e.get("time")).?.ms();
         const by = heads.By{ .thread = thread, .input = ctx.cid, .at = at };
+        var said = program.Said.init(a);
         if (std.mem.eql(u8, method, "kernel.genesis")) {
-            try rt.genesisApply(a, ctx, by);
-            return .{ .end = try rt.doneEnd(a, logm.requestFact()) };
+            const g = try rt.genesisStates(a, ctx, &said, tick);
+            const end = try rt.doneEnd(a, logm.requestFact());
+            try rt.genesisWrite(a, g, by);
+            return .{ .stated = try saidItems(a, &said, &.{}, thread), .end = end };
         }
         if (std.mem.eql(u8, method, "kernel.sign")) {
             const f = try logm.signFact(a, thread);
-            const items = try a.alloc(Value, 1);
-            items[0] = try logm.itemValue(a, .{ .name = f.name, .value = try rt.store.put(a, f.record) });
+            _ = try said.list(f.name, try rt.store.put(a, f.record));
             rt.say("{s} signing: asked ({s})", .{ short(a, thread), f.name });
-            return .{ .stated = items, .end = try continueEnd(a, &.{}, "kernel.sign.end", "door") };
+            return .{ .stated = try saidItems(a, &said, &.{}, thread), .end = try continueEnd(a, &.{}, "kernel.sign.end", "door") };
         }
         const door = ctx.e.get("door") orelse return error.BadEntry;
         const pkg = try rt.getOrNotFound(a, Value.cidOf(ctx.e.get("request")) orelse return error.BadEntry);
@@ -1986,51 +2006,76 @@ pub const Runtime = struct {
         if (!std.mem.startsWith(u8, method, "kernel.")) return error.NoSuchOperation;
         const op = method["kernel.".len..];
         const row = dispatch.rowOf(door.get("row") orelse .null) orelse return error.BadEntry;
-        const ans = try rt.kernelOp(a, op, payload, Value.bytesOf(door.get("principal")), row, by);
-        return .{ .end = try rt.doneEnd(a, try ans.value(a)) };
+        const done = try rt.kernelOp(a, op, payload, Value.bytesOf(door.get("principal")), ctx.cid, &said, tick);
+        const end = try rt.doneEnd(a, try (try kernelAnswer(a, done)).value(a));
+        try rt.kernelOpWrite(a, op, payload, row, done, by);
+        return .{ .stated = try saidItems(a, &said, &.{}, thread), .end = end };
     }
 
-    /// The genesis applied (kernel.genesis): the route table's seed, the system tree, an image's
-    /// installed apps (`<app>/app`), the starting grants, call permissions and kernel services.
-    fn genesisApply(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, by: heads.By) !void {
+    /// A step's `stated` (its record's): what it stated (`said`), in order, then one
+    /// `kernel/await/<S>` for each thread its wait names, in the wait's order (the value: the
+    /// waiting thread's opening, `origin`).
+    fn saidItems(a: std.mem.Allocator, said: *const program.Said, waits: []const []const u8, origin: []const u8) ![]Value {
+        const fs = said.facts.items;
+        const items = try a.alloc(Value, fs.len + waits.len);
+        for (fs, 0..) |f, i| items[i] = try logm.itemValue(a, .{ .name = f.name, .value = f.record });
+        for (waits, 0..) |s, i| items[fs.len + i] = try logm.itemValue(a, .{ .name = try logm.awaitFactName(a, s), .value = origin });
+        return items;
+    }
+
+    /// The genesis's step (kernel.genesis), what can fail first: the record read and checked, the
+    /// system tree and an image's installed apps (`<app>/app`, the app records) found in the store,
+    /// and the starting grants, call permissions and kernel services stated (`said`). Nothing else
+    /// written (genesisWrite, after the step's end). The genesis.
+    fn genesisStates(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, said: *program.Said, tick: i64) !Value {
         const gc = Value.cidOf(ctx.e.get("genesis")) orelse return error.BadEntry;
         const bytes = (try rt.store.bytes(rt.life.allocator(), gc)) orelse return error.NotFound;
         const g = cbor.decode(rt.life.allocator(), bytes) catch return error.Cbor;
         if (!logm.isGenesis(g)) return rt.failf(a, "the genesis record is malformed", .{});
         rt.genesis = g;
-        _ = try dispatch.open(a, rt.store);
-        const rows = g.get("routes").?.array;
-        for (rows) |r| _ = try dispatch.apply(a, rt.store, "add", r, .{ .thread = by.thread, .input = by.input, .at = by.at });
         // A system tree (issue #4): the loader pre-filled its objects; `main` starts there.
-        if (Value.cidOf(g.get("tree"))) |tree| {
-            if (!(try rt.store.has(tree))) return rt.failf(a, "the genesis tree {s} is not in the store", .{fmtCid(a, tree)});
-            _ = try heads.advanceHead(a, rt.store, "main", tree, by);
-            rt.say("genesis: main → {s} (system tree)", .{short(a, tree)});
-        }
+        if (Value.cidOf(g.get("tree"))) |tree| if (!(try rt.store.has(tree)))
+            return rt.failf(a, "the genesis tree {s} is not in the store", .{fmtCid(a, tree)});
         // #141: an image's installed apps — `<app>/app` (the app record) — their records pre-filled by the loader.
         if (g.get("heads")) |hs| for (hs.map) |h| {
             const root = Value.cidOf(h.value).?;
             if (!(try rt.store.has(root))) return rt.failf(a, "the genesis head {s}'s record {s} is not in the store", .{ h.key, fmtCid(a, root) });
-            _ = try heads.advanceHead(a, rt.store, h.key, root, by);
-            rt.say("genesis: {s} → {s}", .{ h.key, short(a, root) });
         };
         // The starting grants (who builds the image decides what they hold).
         var granted: usize = 0;
         if (g.get("grants")) |gs| for (gs.map) |e2| for (e2.value.array) |k| {
-            if (try grants.apply(a, rt.store, "add", e2.key, Value.bytesOf(k).?, by)) granted += 1;
+            if (try grants.set(a, rt.store, said, tick, try logm.grantFactName(a, e2.key, Value.bytesOf(k).?), true)) granted += 1;
         };
-        // Call permissions (grants.zig): the genesis's approvals and kernel services, written at birth like any grant.
+        // Call permissions (grants.zig): the genesis's approvals and kernel services, stated at birth like any grant.
         if (g.get("calls")) |cs| if (cs == .map) for (cs.map) |byc| if (byc.value == .map) for (byc.value.map) |byt| {
             if (Value.str(byt.value)) |nm| {
-                _ = try grants.applyCalls(a, rt.store, "add", byc.key, byt.key, nm, by);
+                _ = try grants.set(a, rt.store, said, tick, try logm.callFactName(a, byc.key, byt.key, nm), true);
             } else if (byt.value == .array) for (byt.value.array) |x| if (Value.str(x)) |nm| {
-                _ = try grants.applyCalls(a, rt.store, "add", byc.key, byt.key, nm, by);
+                _ = try grants.set(a, rt.store, said, tick, try logm.callFactName(a, byc.key, byt.key, nm), true);
             };
         };
         if (g.get("services")) |sv| if (sv == .map) for (sv.map) |se| if (se.value == .array) for (se.value.array) |x| if (Value.str(x)) |svc| {
-            _ = try grants.applyService(a, rt.store, "add", se.key, svc, by);
+            _ = try grants.set(a, rt.store, said, tick, try logm.serviceFactName(a, se.key, svc), true);
         };
-        rt.say("genesis: {s}, {d} routes, {d} grant{s}{s}", .{ Value.str(g.get("handle")).?, rows.len, granted, if (granted == 1) "" else "s", if (grants.hasRoot(try grants.load(a, rt.store))) "" else " (no root)" });
+        const rows = g.get("routes").?.array;
+        rt.say("genesis: {s}, {d} routes, {d} grant{s}{s}", .{ Value.str(g.get("handle")).?, rows.len, granted, if (granted == 1) "" else "s", if (try grants.hasRoot(a, rt.store, said.pending(tick))) "" else " (no root)" });
+        return g;
+    }
+
+    /// The genesis's direct writes, its step body's last act: `main` → the system tree, each of
+    /// `heads`, then the route table opened and seeded with `routes`.
+    fn genesisWrite(rt: *Runtime, a: std.mem.Allocator, g: Value, by: heads.By) !void {
+        if (Value.cidOf(g.get("tree"))) |tree| {
+            _ = try heads.advanceHead(a, rt.store, "main", tree, by);
+            rt.say("genesis: main → {s} (system tree)", .{short(a, tree)});
+        }
+        if (g.get("heads")) |hs| for (hs.map) |h| {
+            const root = Value.cidOf(h.value).?;
+            _ = try heads.advanceHead(a, rt.store, h.key, root, by);
+            rt.say("genesis: {s} → {s}", .{ h.key, short(a, root) });
+        };
+        _ = try dispatch.open(a, rt.store);
+        for (g.get("routes").?.array) |r| _ = try dispatch.apply(a, rt.store, "add", r, .{ .thread = by.thread, .input = by.input, .at = by.at });
     }
 
     // ------------------------------------------------------------ facts heard (0.5.2: on)
@@ -2249,13 +2294,10 @@ pub const Runtime = struct {
         children: std.array_list.Managed(Value),
         /// The program running now (the thread's, and under it each in-VM callee): its write scope.
         progs: std.array_list.Managed(Running),
-        /// The facts the step stated (`state`, `stateId`, `srv`), in order — each {name, its position
-        /// in the step (index + 1), its content's CID}: its record's `stated` when it ends without
-        /// error, and what the step's `facts` reads see beside the index (program.zig eventsRows).
-        /// A name's fact is listed again when its latest in this step is another content (`listFact`).
-        facts: std.array_list.Managed(program.PendingFact),
-        /// The same by name: name → indices into `facts`, in order.
-        fact_names: std.StringHashMap(std.ArrayListUnmanaged(u32)),
+        /// The facts the step stated (`state`, `stateId`, `srv`), in order (program.Said): its
+        /// record's `stated` when it ends without error, and what the step's `facts` reads see
+        /// beside the index (program.zig eventsRows).
+        said: program.Said,
         /// Runtime stage B (objects, R3): the IDs handed into this step — the thread's opening
         /// arrival link (a request's package, a firing's value), every `facts` row's id (in-VM callees
         /// included: one StepState), and every content this step itself stated. `stateId` takes these
@@ -2312,7 +2354,7 @@ pub const Runtime = struct {
             const t0: ?u64 = if (rt.peers.now_ns) |f| f(rt.peers.ctx) else null;
             last_error = "";
             const body = if (std.mem.startsWith(u8, method, "kernel."))
-                rt.kernelStep(a, t, method, ctx)
+                rt.kernelStep(a, t, method, ctx, tick)
             else
                 rt.stepBody(a, t, method, vars_in, ctx, cont, tick, &meter, t0);
             ran = body catch |err| blk: {
@@ -2463,8 +2505,7 @@ pub const Runtime = struct {
             .moves = .init(a),
             .children = .init(a),
             .progs = .init(a),
-            .facts = .init(a),
-            .fact_names = .init(a),
+            .said = .init(a),
             .handed = .init(a),
             .tick = tick,
             .ons = .init(a),
@@ -2579,10 +2620,7 @@ pub const Runtime = struct {
             // Its statements: the facts it stated, in order, then one `kernel/await/<S>` for each
             // thread its wait names, in the wait's order (the value: this thread's opening).
             const waits: []const []const u8 = if (waiting) end_out.wait.threads else &.{};
-            const items = try a.alloc(Value, st.facts.items.len + waits.len);
-            for (st.facts.items, 0..) |f, i| items[i] = try logm.itemValue(a, .{ .name = f.name, .value = f.record });
-            for (waits, 0..) |s, i| items[st.facts.items.len + i] = try logm.itemValue(a, .{ .name = try logm.awaitFactName(a, s), .value = origin });
-            ran.stated = items;
+            ran.stated = try saidItems(a, &st.said, waits, origin);
             ran.launched = st.launched.items;
             switch (end_out) {
                 .done => |d| {
@@ -2602,10 +2640,10 @@ pub const Runtime = struct {
         var line = std.array_list.Managed(u8).init(a);
         const w = &line;
         try w.print("{s} {s} {s}.{s} → {s}", .{ short(a, origin), name, class, method, state });
-        if (!errored and st.facts.items.len > 0) {
+        if (!errored and st.said.facts.items.len > 0) {
             try w.appendSlice(" · stated ");
-            const cs = try a.alloc([]const u8, st.facts.items.len);
-            for (st.facts.items, cs) |f, *c| c.* = f.record;
+            const cs = try a.alloc([]const u8, st.said.facts.items.len);
+            for (st.said.facts.items, cs) |f, *c| c.* = f.record;
             try shortList(w, a, cs);
         }
         if (!errored and st.launched.items.len > 0) {
@@ -2719,7 +2757,7 @@ pub const Runtime = struct {
     }
 
     /// The tree a head's value is the root of: a git tree itself, or an app's install record (kind
-    /// "app") its `tree`; null: neither (a record-valued head such as `claim` or `grants`).
+    /// "app") its `tree`; null: neither (a head set to another record).
     fn treeOfHead(a: std.mem.Allocator, store: Store, v: []const u8) ?[]const u8 {
         if (treem.gitDigest(v) != null) return v;
         const r = store.getOpt(a, v) orelse return null;
@@ -2936,7 +2974,7 @@ pub const Runtime = struct {
     fn signerProblem(a: std.mem.Allocator, store: Store, me: *Running) !?[]const u8 {
         if (me.install == null) me.install = try installedIn(a, store, me.cid, me.record);
         const party = partyOf(me.record, me.install.?) orelse return try std.fmt.allocPrint(a, "sign: {s} (a program record no app lists) does not hold the signer service", .{fmtCid(a, me.cid)});
-        if (grants.holdsService(try grants.load(a, store), party, grants.SIGNER)) return null;
+        if (try grants.holdsService(a, store, null, party, grants.SIGNER)) return null;
         return try std.fmt.allocPrint(a, "sign: {s} does not hold the signer service", .{party});
     }
 
@@ -2948,7 +2986,7 @@ pub const Runtime = struct {
         if (caller.install == null) caller.install = try installedIn(a, store, caller.cid, caller.record);
         const from = partyOf(caller.record, caller.install.?) orelse return try a.dupe(u8, "callAs: a named call needs an installed caller (this program record was put by a step)");
         const to = partyOf(callee, try installedIn(a, store, prog, callee)) orelse return try std.fmt.allocPrint(a, "callAs: {s} is no installed app's program", .{fmtCid(a, prog)});
-        if (grants.mayCall(try grants.load(a, store), from, to, name)) return null;
+        if (try grants.mayCall(a, store, null, from, to, name)) return null;
         return try std.fmt.allocPrint(a, "callAs: {s} is not approved to call {s} as {s}", .{ from, to, try json.quoted(a, name) });
     }
 
@@ -3019,7 +3057,7 @@ pub const Runtime = struct {
         const a = st.a;
         try factName(st, imp, "stateId", name);
         if (!st.handed.contains(id)) return imp.failFmt("stateId: the ID {s} was not handed to this step (an ID is taken when this step was handed it: its thread's opening arrival, a `facts` row's id, what it stated)", .{fmtCid(a, id)});
-        _ = try listFact(st, try a.dupe(u8, name), try a.dupe(u8, id));
+        _ = try st.said.list(try a.dupe(u8, name), try a.dupe(u8, id));
     }
 
     /// Why `name` is no fact the program running now may state (`what`: the import), as an import
@@ -3060,23 +3098,7 @@ pub const Runtime = struct {
     fn listContent(st: *StepState, imp: *program.Imports, name: []const u8, content: Value) program.Err![]const u8 {
         const c = st.rt.store.put(st.a, content) catch return imp.failWith("state: the fact is not IPLD, or a store error");
         try st.handed.put(c, {});
-        return listFact(st, name, c);
-    }
-
-    /// List the content `c` under `name` in the step's `stated`: again whenever the name's latest fact in
-    /// this step is another content — "a later fact of the same name replaces the earlier one", so a
-    /// step stating A, B, A under one name ends with A — and not again while it is the name's latest
-    /// (A, A lists once). Each name its own: one content under two names is listed under both. The
-    /// step's own `facts` reads see it (0.8.0, at the version its step record gives it). `c`.
-    fn listFact(st: *StepState, name: []const u8, c: []const u8) program.Err![]const u8 {
-        const g = try st.fact_names.getOrPut(name);
-        if (!g.found_existing) g.value_ptr.* = .empty;
-        const ixs = g.value_ptr.items;
-        if (ixs.len > 0 and std.mem.eql(u8, st.facts.items[ixs[ixs.len - 1]].record, c)) return c;
-        const k: u32 = @intCast(st.facts.items.len);
-        try st.facts.append(.{ .name = name, .i = k + 1, .record = c });
-        try g.value_ptr.append(st.a, k);
-        return c;
+        return st.said.list(name, c);
     }
 
     const OnCall = struct { op: onm.Op, name: []const u8, app: []const u8, role: []const u8 = "", func: []const u8 = "" };
@@ -3137,7 +3159,7 @@ pub const Runtime = struct {
             .bad => |why| return imp.failWith(why),
         };
         if (q.source != null) return imp.failWith("facts: source: a step reads only what its instance holds");
-        const pending: program.Pending = .{ .tick = st.tick, .facts = st.facts.items, .by_name = &st.fact_names };
+        const pending = st.said.pending(st.tick);
         const rows = program.eventsValueWith(a, st.rt.store, q, pending) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
         for (rows.array) |r| if (Value.cidOf(r.get("id"))) |c| try st.handed.put(c, {});
         return cbor.encode(a, rows) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
