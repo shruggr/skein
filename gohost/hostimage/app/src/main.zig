@@ -5,21 +5,24 @@
 //!
 //! The rows (etc/app.json), every one role root (root can change a row's role and grant it):
 //!
-//!   POST /host/create     check host.creatable  → step create   body {handle, image}
-//!   POST /host/stop       check host.stoppable  → step stop     body {handle}
-//!   POST /host/start      check host.startable  → step start    body {handle}
-//!   POST /host/remove     check host.removable  → step remove   body {handle}
+//!   POST /host/create     check host.creatable  → class create   body {handle, image}
+//!   POST /host/stop       check host.stoppable  → class stop     body {handle}
+//!   POST /host/start      check host.startable  → class start    body {handle}
+//!   POST /host/remove     check host.removable  → class remove   body {handle}
 //!   GET  /host/instances  read host.instances
 //!   GET  /host/roots/<k>  read host.roots       (k: an identity key, hex)
 //!
+//! A program of the step model (sk.program): each request's thread is one of four classes, one
+//! method `start`, no fields, done with its answer in one step.
+//!
 //! ONE fact per handle, `host/instance/<handle>`, its latest record the instance's state:
 //!
-//!   {handle, state: "running" | "stopped" | "removed", image, root, at, request}
+//!   {handle, state: "running" | "stopped" | "removed", image, root, at}
 //!
 //! `image` the name of one of the host's configured images the create named, `root` the key that
 //! signed the create (lower-case hex: the made instance is born with that root), `at` the instance's
-//! clock, `request` the request's CID. Stop, start and remove carry image and root on. A removed
-//! handle is free: a create of it states the fact again.
+//! clock (the arrival's time). Stop, start and remove carry image and root on. A removed handle is
+//! free: a create of it states the fact again.
 //!
 //! Refused (nothing written): a body not of that shape, a handle the kernel's boot would refuse, the
 //! host instance's own handle, a create of the handle `chain` (the handle is the chain instance's:
@@ -29,7 +32,6 @@
 const std = @import("std");
 const cbor = @import("cbor");
 const sk = @import("sk");
-const check = @import("check");
 const dagjson = @import("dagjson");
 
 const Value = cbor.Value;
@@ -50,59 +52,30 @@ pub const RUNNING = "running";
 pub const STOPPED = "stopped";
 pub const REMOVED = "removed";
 
-pub fn main() u8 {
-    return sk.main(NAME, run);
-}
-
-fn run(a: Allocator) !void {
-    const in = try sk.input(a);
-    const f = route(in) orelse return sk.report("host: no such function for this input");
-    switch (f) {
-        .create, .stop, .start, .remove => return step(a, in, f),
-        .creatable, .stoppable, .startable, .removable => return sk.answer(a, try checkOp(a, in, f)),
-        .instances => return sk.answer(a, try instances(a)),
-        .roots => return sk.answer(a, try roots(a, try callArg(a, in))),
-    }
-}
-
-fn callArg(a: Allocator, in: Value) !Value {
-    return cbor.decode(a, Value.bytesOf(in.get("arg")) orelse "") catch sk.report("the argument is not dag-cbor");
-}
-
-// ---------------------------------------------------------------- routing
-
-pub const Fn = enum { create, stop, start, remove, creatable, stoppable, startable, removable, instances, roots };
-
 pub const Op = enum { create, stop, start, remove };
 
-fn opOf(f: Fn) Op {
-    return switch (f) {
-        .create, .creatable => .create,
-        .stop, .stoppable => .stop,
-        .start, .startable => .start,
-        .remove, .removable => .remove,
-        else => unreachable,
-    };
-}
+/// A request's class holds no fields: it is done in its one step.
+pub const None = struct {};
 
-/// Which function an input is, only the way the kernel runs it. Null: anything else.
-pub fn route(in: Value) ?Fn {
-    const kind = Value.str(in.get("kind")) orelse return null;
-    if (eql(u8, kind, "step")) {
-        const args = in.get("args") orelse return null;
-        const f = Value.str(args.get("fn")) orelse return null;
-        inline for (.{ Fn.create, Fn.stop, Fn.start, Fn.remove }) |x| if (eql(u8, f, @tagName(x))) return x;
-        return null;
-    }
-    if (eql(u8, kind, "call")) {
-        const f = Value.str(in.get("fn")) orelse return null;
-        if (check.isCheck(in)) {
-            inline for (.{ Fn.creatable, Fn.stoppable, Fn.startable, Fn.removable }) |x| if (eql(u8, f, @tagName(x))) return x;
-            return null;
-        }
-        inline for (.{ Fn.instances, Fn.roots }) |x| if (eql(u8, f, @tagName(x))) return x;
-    }
-    return null;
+/// The program: the four classes, their four checks, the two reads.
+pub const spec = .{
+    .classes = .{
+        .create = sk.Class(None, .{ .start = classOf(.create) }),
+        .stop = sk.Class(None, .{ .start = classOf(.stop) }),
+        .start = sk.Class(None, .{ .start = classOf(.start) }),
+        .remove = sk.Class(None, .{ .start = classOf(.remove) }),
+    },
+    .checks = .{
+        .creatable = checkOf(.create),
+        .stoppable = checkOf(.stop),
+        .startable = checkOf(.start),
+        .removable = checkOf(.remove),
+    },
+    .reads = .{ .instances = instances, .roots = roots },
+};
+
+pub fn main() u8 {
+    return sk.program(spec);
 }
 
 // ---------------------------------------------------------------- the decision (pure)
@@ -158,9 +131,9 @@ pub fn decide(op: Op, ask: Ask, self: []const u8, rec: ?Value) Decision {
     };
 }
 
-/// The fact op states: {event, handle, state, image, root, at, request}. A create's image and root
-/// are its own (root: the signer, hex); the others carry the latest record's on.
-pub fn factOf(a: Allocator, ask: Ask, state: []const u8, rec: ?Value, signer: []const u8, when: i128, request: []const u8) !Value {
+/// The fact op states: {event, handle, state, image, root, at}. A create's image and root are its
+/// own (root: the signer, hex); the others carry the latest record's on.
+pub fn factOf(a: Allocator, ask: Ask, state: []const u8, rec: ?Value, signer: []const u8, when: i128) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("event", cbor.string(try std.mem.concat(a, u8, &.{ PREFIX, ask.handle })));
     try m.put("handle", cbor.string(ask.handle));
@@ -174,7 +147,6 @@ pub fn factOf(a: Allocator, ask: Ask, state: []const u8, rec: ?Value, signer: []
         try m.put("root", r.get("root") orelse Value.null);
     }
     try m.put("at", cbor.int(when));
-    try m.put("request", cbor.cidv(request));
     return m.value();
 }
 
@@ -201,53 +173,62 @@ fn all(a: Allocator) ![]const Value {
     return out.items;
 }
 
-fn selfHandle(in: Value) []const u8 {
-    const s = in.get("self") orelse return "";
-    return Value.str(s.get("handle")) orelse "";
+// ---------------------------------------------------------------- the checks
+
+/// The check of op: a POST whose body asks what decide allows over the committed view.
+fn checkOf(comptime op: Op) fn (*sk.Check, sk.CheckInput) anyerror!sk.Verdict {
+    return struct {
+        fn f(c: *sk.Check, in: sk.CheckInput) anyerror!sk.Verdict {
+            if (!eql(u8, in.method, "POST")) return .{ .refuse = .{ .status = 405, .code = "ERR_METHOD", .reason = "POST" } };
+            const ask = switch (parse(c.a, op, in.body)) {
+                .ok => |x| x,
+                .fail => |r| return .{ .refuse = .{ .status = r.status, .code = r.code, .reason = r.reason } },
+            };
+            return switch (decide(op, ask, c.self.handle, try latest(c.a, ask.handle))) {
+                .state => .{ .pass = null },
+                .refused => |r| .{ .refuse = .{ .status = r.status, .code = r.code, .reason = r.reason } },
+            };
+        }
+    }.f;
 }
 
-// ---------------------------------------------------------------- the check
+// ---------------------------------------------------------------- the classes
 
-fn checkOp(a: Allocator, in: Value, f: Fn) !Value {
-    const op = opOf(f);
-    const arg = try callArg(a, in);
-    if (!eql(u8, Value.str(arg.get("method")) orelse "", "POST")) return check.reject(a, 405, "ERR_METHOD", "POST");
-    const ask = switch (parse(a, op, Value.bytesOf(arg.get("body")) orelse "")) {
-        .ok => |x| x,
-        .fail => |r| return check.reject(a, r.status, r.code, r.reason),
-    };
-    return switch (decide(op, ask, selfHandle(in), try latest(a, ask.handle))) {
-        .state => check.pass(a, .{}),
-        .refused => |r| check.reject(a, r.status, r.code, r.reason),
-    };
+/// The class of op: its one method, `start`, over the request — the fact it states, done with the answer.
+fn classOf(comptime op: Op) fn (*None, sk.Arrival, *sk.Step) anyerror!sk.Next {
+    return struct {
+        fn f(_: *None, arr: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
+            const req = switch (arr.kind) {
+                .request => |r| r,
+                else => return sk.report("host: a request's class starts on a request"),
+            };
+            return s.done(try step(s.a, op, req, arr.at, s.self.handle));
+        }
+    }.f;
 }
 
-// ---------------------------------------------------------------- the step
-
-fn step(a: Allocator, in: Value, f: Fn) !void {
-    const op = opOf(f);
-    const args = in.get("args") orelse return sk.report("no args");
-    const request = Value.cidOf(args.get("request")) orelse return sk.report("the step names no request");
-    const ask = switch (parse(a, op, Value.bytesOf(args.get("body")) orelse "")) {
+/// op on the request: the answer, the fact stated when the state changes.
+fn step(a: Allocator, op: Op, req: sk.Request, at: i64, self: []const u8) !Value {
+    const ask = switch (parse(a, op, req.body)) {
         .ok => |x| x,
-        .fail => |r| return sk.answer(a, try errorAnswer(a, r)),
+        .fail => |r| return errorAnswer(a, r),
     };
     const rec = try latest(a, ask.handle);
-    const state = switch (decide(op, ask, selfHandle(in), rec)) {
+    const state = switch (decide(op, ask, self, rec)) {
         .state => |s| s,
         // The check passed over the committed view; the tip moved (another request of the handle).
-        .refused => |r| return sk.answer(a, try errorAnswer(a, r)),
+        .refused => |r| return errorAnswer(a, r),
     };
     var body = cbor.MapBuilder.init(a);
     try body.put("handle", cbor.string(ask.handle));
     if (state) |s| {
-        const signer = Value.bytesOf(args.get("caller")) orelse return sk.report("the step names no caller");
-        _ = try sk.emitEvent(a, try factOf(a, ask, s, rec, signer, Value.intOf(in.get("at")) orelse 0, request));
+        const signer = (req.sender orelse return sk.report("host: the request names no sender")).key;
+        _ = try sk.emitEvent(a, try factOf(a, ask, s, rec, &signer, at));
         try body.put("state", cbor.string(s));
     } else {
         try body.put("state", rec.?.get("state") orelse Value.null);
     }
-    return sk.answer(a, try jsonAnswer(a, 200, body.value()));
+    return jsonAnswer(a, 200, body.value());
 }
 
 // ---------------------------------------------------------------- the reads
@@ -275,14 +256,16 @@ pub fn pick(a: Allocator, recs: []const Value, key: ?[]const u8) ![]Value {
     return out.items;
 }
 
-fn instances(a: Allocator) !Value {
+fn instances(r: *sk.Read, _: sk.Request) anyerror!Value {
+    const a = r.a;
     var m = cbor.MapBuilder.init(a);
     try m.put("instances", .{ .array = try pick(a, try all(a), null) });
     return jsonAnswer(a, 200, m.value());
 }
 
-fn roots(a: Allocator, arg: Value) !Value {
-    const path = Value.str(arg.get("path")) orelse "";
+fn roots(r: *sk.Read, req: sk.Request) anyerror!Value {
+    const a = r.a;
+    const path = req.path;
     const key = if (std.mem.startsWith(u8, path, ROOTS_PATH)) path[ROOTS_PATH.len..] else "";
     if (key.len != 66 or sk.unhex(a, key) == null) return errorAnswer(a, .{ .status = 400, .code = "ERR_INVALID_REQUEST", .reason = "GET /host/roots/<identity key, 66 hex digits>" });
     var m = cbor.MapBuilder.init(a);
@@ -379,13 +362,13 @@ test "factOf: a create's root is the signer; a stop carries image and root on" {
     defer arena.deinit();
     const a = arena.allocator();
     const signer = [_]u8{0x02} ++ [_]u8{0xab} ** 32;
-    const req = [_]u8{ 0x01, 0x71, 0x12, 0x20 } ++ [_]u8{0} ** 32;
-    const c = try factOf(a, .{ .handle = "ts", .image = "txstatus" }, RUNNING, null, &signer, 5, &req);
+    const c = try factOf(a, .{ .handle = "ts", .image = "txstatus" }, RUNNING, null, &signer, 5);
     try testing.expectEqualStrings("host/instance/ts", Value.str(c.get("event")).?);
     try testing.expectEqualStrings("02" ++ "ab" ** 32, Value.str(c.get("root")).?);
     try testing.expectEqualStrings("txstatus", Value.str(c.get("image")).?);
     const other = [_]u8{0x03} ++ [_]u8{0xcd} ** 32;
-    const s = try factOf(a, .{ .handle = "ts" }, STOPPED, try mkRec(a, RUNNING, "02" ++ "ab" ** 32), &other, 6, &req);
+    const s = try factOf(a, .{ .handle = "ts" }, STOPPED, try mkRec(a, RUNNING, "02" ++ "ab" ** 32), &other, 6);
+    try testing.expect(s.get("request") == null);
     try testing.expectEqualStrings("02" ++ "ab" ** 32, Value.str(s.get("root")).?);
     try testing.expectEqualStrings(STOPPED, Value.str(s.get("state")).?);
 }
@@ -406,5 +389,6 @@ test "the manifest names the six rows and every function" {
     const text = @import("app_json").text;
     for ([_][]const u8{ "/host/create", "/host/stop", "/host/start", "/host/remove", "/host/instances", "/host/roots/" }) |p|
         try testing.expect(std.mem.indexOf(u8, text, p) != null);
-    inline for (@typeInfo(Fn).@"enum".fields) |f| try testing.expect(std.mem.indexOf(u8, text, "\"host." ++ f.name ++ "\"") != null);
+    inline for (.{ spec.classes, spec.checks, spec.reads }) |group|
+        inline for (@typeInfo(@TypeOf(group)).@"struct".fields) |f| try testing.expect(std.mem.indexOf(u8, text, "\"host." ++ f.name ++ "\"") != null);
 }

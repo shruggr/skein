@@ -1,5 +1,5 @@
 // The stock host's host-instance app (gohost/hostimage: its image, embedded in the binary). Zig
-// 0.16.0, wasm32-wasi, over the SDK (`cbor`, `sk`, `check`, `dagjson`), as every app.
+// 0.16.0, wasm32-wasi, over the SDK (`cbor`, `sk`, `dagjson`), as every app.
 //
 //   zig build        → zig-out/bin/host.wasm
 //   zig build bin    the same, written to bin/host.wasm (the app tree's module; committed, embedded)
@@ -42,7 +42,6 @@ fn module(b: *std.Build, t: std.Build.ResolvedTarget, o: std.builtin.OptimizeMod
         .imports = &.{
             .{ .name = "cbor", .module = sdk.module("cbor") },
             .{ .name = "sk", .module = sdk.module("sk") },
-            .{ .name = "check", .module = sdk.module("check") },
             .{ .name = "dagjson", .module = sdk.module("dagjson") },
         },
     });
