@@ -7,6 +7,7 @@ const index = @import("index.zig");
 const test_keys = @import("test_keys.zig");
 const program = @import("program.zig");
 const storem = @import("store.zig");
+const logm = @import("log.zig");
 const Value = cbor.Value;
 
 const Mem = struct {
@@ -261,13 +262,18 @@ test "index (skein next): a signed request record is admitted once — keyed on 
     try std.testing.expect((try appendRequest(a, s, &prev, &n, plain.cid, rd.value())) == .rejected);
 }
 
-fn evRec(a: std.mem.Allocator, name: []const u8, app: ?[]const u8, v: i64) !Value {
+/// A fact's content (runtime stage B, objects: the stated fields, no name in it): {of, v} — the
+/// test's own fields (`of` keeps two facts' contents apart).
+fn evRec(a: std.mem.Allocator, of: []const u8, v: i64) !Value {
     var m = cbor.MapBuilder.init(a);
-    try m.put("kind", cbor.string("event"));
-    try m.put("event", cbor.string(name));
-    if (app) |x| try m.put("app", cbor.string(x));
+    try m.put("of", cbor.string(of));
     try m.put("v", cbor.int(v));
     return m.value();
+}
+
+/// A list item of a step's update: {name, value: <the content's link>}.
+fn item(name: []const u8, c: []const u8) logm.Item {
+    return .{ .name = name, .value = c };
 }
 
 fn putV(s: anytype, a: std.mem.Allocator, v: Value) ![]u8 {
@@ -283,20 +289,23 @@ fn entry(a: std.mem.Allocator, s: anytype, n: i64) ![]u8 {
     return putV(s, a, m.value());
 }
 
-/// A step's update that emitted `emitted` and waits on (a thread that goes on stepping: one that
-/// finished would also state the kernel's own fact, design 2d — tested on its own below).
-fn emitting(a: std.mem.Allocator, at: i64, input: []const u8, emitted: []const []const u8) !Value {
+/// A step's update that stated `emitted` (its list items) and waits on (a thread that goes on
+/// stepping: one that finished would also state the kernel's own fact, design 2d — tested on its own
+/// below).
+fn emitting(a: std.mem.Allocator, at: i64, input: []const u8, emitted: []const logm.Item) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("state", cbor.string("waiting"));
     try m.put("at", cbor.int(at));
     try m.put("input", cbor.cidv(input));
-    try m.put("emitted", (try cbor.cidArray(a, emitted)).?);
+    const items = try a.alloc(Value, emitted.len);
+    for (emitted, items) |x, *o| o.* = try logm.itemValue(a, x);
+    try m.put("emitted", .{ .array = items });
     // 0.8.0: the instance's step number — here the step's time less 9 (the tests' steps run at 10, 11, …).
     try m.put("ord", cbor.int(at - 9));
     return m.value();
 }
 
-test "index: the event index (0.5.0) — facts by name and place; prefix, after, limit, latest; names not under their app apart; committed and reopened, the same" {
+test "index: the event index (0.5.0) — facts by name and place; prefix, after, limit, latest; committed and reopened, the same" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -311,16 +320,15 @@ test "index: the event index (0.5.0) — facts by name and place; prefix, after,
     const t2 = try s.chainOpen(a, try thread(a, 2, "b"));
     const e3 = try entry(a, s, 3);
     const e4 = try entry(a, s, 4);
-    const x1 = try putV(s, a, try evRec(a, "amm/pool/x", "amm", 1));
-    const y1 = try putV(s, a, try evRec(a, "amm/pool/y", "amm", 1));
-    const o1 = try putV(s, a, try evRec(a, "amm/output/o", "amm", 1));
-    const sub = try putV(s, a, try evRec(a, "subscribe", "amm", 1)); // not under its app: not indexed
-    const stray = try putV(s, a, try evRec(a, "chain/tx/z", "amm", 1)); // not under its app: not indexed
-    const bare = try putV(s, a, try evRec(a, "amm/pool/x", null, 9)); // no app: not indexed
-    const x2 = try putV(s, a, try evRec(a, "amm/pool/x", "amm", 2));
-    _ = try s.chainAppend(a, t1, try emitting(a, 10, e3, &.{ x1, sub, y1, stray, bare }));
-    _ = try s.chainAppend(a, t2, try emitting(a, 11, e3, &.{o1}));
-    _ = try s.chainAppend(a, t1, try emitting(a, 12, e4, &.{x2}));
+    const x1 = try putV(s, a, try evRec(a, "x", 1));
+    const y1 = try putV(s, a, try evRec(a, "y", 1));
+    const o1 = try putV(s, a, try evRec(a, "o", 1));
+    const x2 = try putV(s, a, try evRec(a, "x", 2));
+    // Runtime stage B (objects): every item is a fact, its name the item's (whether a name is the
+    // stating app's own is the kernel's check when it is stated: scheduler.zig factName).
+    _ = try s.chainAppend(a, t1, try emitting(a, 10, e3, &.{ item("amm/pool/x", x1), item("amm/pool/y", y1) }));
+    _ = try s.chainAppend(a, t2, try emitting(a, 11, e3, &.{item("amm/output/o", o1)}));
+    _ = try s.chainAppend(a, t1, try emitting(a, 12, e4, &.{item("amm/pool/x", x2)}));
     try std.testing.expectEqual(@as(usize, 4), (try ix.all(a, .events)).len);
 
     const x = try s.events(a, .{ .name = "amm/pool/x" });
@@ -394,26 +402,24 @@ test "events (0.8.0): a step's own facts, read before its update, are exactly wh
     const t2 = try s.chainOpen(a, try thread(a, 2, "b"));
     const e3 = try entry(a, s, 3);
     const e5 = try entry(a, s, 5);
-    const x0 = try putV(s, a, try evRec(a, "amm/pool/x", "amm", 0));
-    const y0 = try putV(s, a, try evRec(a, "amm/pool/y", "amm", 0));
-    const z5 = try putV(s, a, try evRec(a, "amm/pool/z", "amm", 5));
-    const x5 = try putV(s, a, try evRec(a, "amm/pool/x", "amm", 50));
+    const x0 = try putV(s, a, try evRec(a, "x", 0));
+    const y0 = try putV(s, a, try evRec(a, "y", 0));
+    const z5 = try putV(s, a, try evRec(a, "z", 5));
+    const x5 = try putV(s, a, try evRec(a, "x", 50));
     // Committed: t1 step 1 at entry 3 (step number 1); t2 steps 1, 2 at entry 3, step 3 at entry 5 (step numbers 2, 3, 4).
-    _ = try s.chainAppend(a, t1, try emitting(a, 10, e3, &.{ x0, y0 }));
-    const nf = try putV(s, a, try evRec(a, "subscribe", "amm", 0)); // not under its app: not indexed
-    _ = try s.chainAppend(a, t2, try emitting(a, 11, e3, &.{nf}));
-    _ = try s.chainAppend(a, t2, try emitting(a, 12, e3, &.{nf}));
-    _ = try s.chainAppend(a, t2, try emitting(a, 13, e5, &.{ z5, x5 }));
+    _ = try s.chainAppend(a, t1, try emitting(a, 10, e3, &.{ item("amm/pool/x", x0), item("amm/pool/y", y0) }));
+    _ = try s.chainAppend(a, t2, try emitting(a, 11, e3, &.{}));
+    _ = try s.chainAppend(a, t2, try emitting(a, 12, e3, &.{}));
+    _ = try s.chainAppend(a, t2, try emitting(a, 13, e5, &.{ item("amm/pool/z", z5), item("amm/pool/x", x5) }));
 
-    // The running step: t1's step 2 at entry 5, the instance's step 5 — emitted p1 (x), a name not under its app (not a fact), p2 (y), p3 (x).
-    const p1 = try putV(s, a, try evRec(a, "amm/pool/x", "amm", 1));
-    const sub = try putV(s, a, try evRec(a, "subscribe", "amm", 1));
-    const p2 = try putV(s, a, try evRec(a, "amm/pool/y", "amm", 2));
-    const p3 = try putV(s, a, try evRec(a, "amm/pool/x", "amm", 3));
+    // The running step: t1's step 2 at entry 5, the instance's step 5 — stated p1 (x), p2 (y), p3 (x).
+    const p1 = try putV(s, a, try evRec(a, "x", 1));
+    const p2 = try putV(s, a, try evRec(a, "y", 2));
+    const p3 = try putV(s, a, try evRec(a, "x", 3));
     const facts = [_]program.PendingFact{
         .{ .name = "amm/pool/x", .i = 0, .record = p1 },
-        .{ .name = "amm/pool/y", .i = 2, .record = p2 },
-        .{ .name = "amm/pool/x", .i = 3, .record = p3 },
+        .{ .name = "amm/pool/y", .i = 1, .record = p2 },
+        .{ .name = "amm/pool/x", .i = 2, .record = p3 },
     };
     var by = std.StringHashMap(std.ArrayListUnmanaged(u32)).init(a);
     try by.put("amm/pool/x", .{ .items = @constCast(&[_]u32{ 0, 2 }), .capacity = 2 });
@@ -440,11 +446,11 @@ test "events (0.8.0): a step's own facts, read before its update, are exactly wh
     try std.testing.expectEqual(@as(usize, 4), before[0].len);
     try std.testing.expectEqualSlices(u8, x5, before[0][1].record);
     try std.testing.expectEqualSlices(u8, p3, before[0][3].record);
-    try std.testing.expectEqual(@as(i64, 3), before[0][3].place.i);
+    try std.testing.expectEqual(@as(i64, 2), before[0][3].place.i);
     try std.testing.expectEqual(@as(i64, 5), before[0][3].place.s);
 
     // The update is written: the index now holds them at the same places, and answers the same.
-    _ = try s.chainAppend(a, t1, try emitting(a, 14, e5, &.{ p1, sub, p2, p3 }));
+    _ = try s.chainAppend(a, t1, try emitting(a, 14, e5, &.{ item("amm/pool/x", p1), item("amm/pool/y", p2), item("amm/pool/x", p3) }));
     for (qs.items, before) |q, b| try sameRows(try s.events(a, q), b);
     // Nothing pending: exactly the index.
     try sameRows(try s.events(a, .{ .name = "", .prefix = true }), try program.eventsRows(a, s, .{ .name = "", .prefix = true }, null));
@@ -676,7 +682,7 @@ test "index (R-c4, ruling 3; format 24: no pointer but `log` and `cursor`): rebu
 /// A ping entry (the chain slice) at the event route `route` (its name): its door.read {source,
 /// name, version, cid}.
 fn appendPing(a: std.mem.Allocator, s: anytype, prev: *Value, n: *i64, route: []const u8, source: []const u8, fact: []const u8, version: u64) !@import("store.zig").AppendResult {
-    const rec = try putV(s, a, try evRec(a, fact, "chain", @intCast(version)));
+    const rec = try putV(s, a, try evRec(a, fact, @intCast(version)));
     var vb: [8]u8 = undefined;
     std.mem.writeInt(u64, &vb, version, .big);
     var pkg = cbor.MapBuilder.init(a);
@@ -776,11 +782,11 @@ test "index (WP-K4): the events read seeks to `after` for one name — the same 
     // Two names interleaved over 12 steps (several facts in some steps), and a name that extends one.
     var step: i64 = 10;
     while (step < 22) : (step += 1) {
-        var list = std.array_list.Managed([]const u8).init(a);
-        try list.append(try putV(s, a, try evRec(a, "chain/watch/a/cb", "chain", step)));
-        if (@mod(step, 3) == 0) try list.append(try putV(s, a, try evRec(a, "chain/watch/b/cb", "chain", step)));
-        if (@mod(step, 4) == 0) try list.append(try putV(s, a, try evRec(a, "chain/watch/a/cb", "chain", step + 100)));
-        if (@mod(step, 5) == 0) try list.append(try putV(s, a, try evRec(a, "chain/watch/a/cbx", "chain", step)));
+        var list = std.array_list.Managed(logm.Item).init(a);
+        try list.append(item("chain/watch/a/cb", try putV(s, a, try evRec(a, "a", step))));
+        if (@mod(step, 3) == 0) try list.append(item("chain/watch/b/cb", try putV(s, a, try evRec(a, "b", step))));
+        if (@mod(step, 4) == 0) try list.append(item("chain/watch/a/cb", try putV(s, a, try evRec(a, "a", step + 100))));
+        if (@mod(step, 5) == 0) try list.append(item("chain/watch/a/cbx", try putV(s, a, try evRec(a, "ax", step))));
         _ = try s.chainAppend(a, if (@mod(step, 2) == 0) t1 else t2, try emitting(a, step, e, list.items));
     }
     for ([_][]const u8{ "chain/watch/a/cb", "chain/watch/b/cb", "chain/watch/a/cbx" }) |name| {

@@ -30,8 +30,12 @@ arrival: {at, request | firing | launched | continuation}, self: {handle, identi
 every thread it names is at rest, with their outcomes in the wait's order (`continuation: {outcomes:
 [{value} | {failed: {kind, message}}]}`); `launch(class, value)` starts a thread whose `start` runs
 on `{launched: {value}}` once the launching step lands; `on(name, class)` starts the class on each
-later fact of that name (`{firing: {name, record, passed: []}}`; the thread's origin carries the
-stating statement's place). A request is held only by a thread answered from outside: a signing
+later fact of that name (`{firing: {name, record, passed: [], id}}`; the thread's origin carries the
+stating statement's place). The opening record holds links, not copies: a request thread's
+`arrival: {request: <link to the entry's request package>}`, a firing's `{firing: {name, value:
+<link to the fact's content>}}`, no `passed`, no `launchedBy`; the kernel builds the arrival a step
+is handed when the step runs (the package's payload; `sender` and `passed` from the entry's door;
+`id` the link) — the same as the copy it replaces, plus `id`. A request is held only by a thread answered from outside: a signing
 thread (`sign`). A step that exits non-zero is `failed` (the last stderr line), a trap `blew-up`,
 fuel run out `cant-do`; a failed step lands nothing. Gone: `await`, `keep`, `resolved`, the
 `serve` mode, mail and the address book, the front door / mail / resolve programs, middleware,
@@ -172,9 +176,21 @@ imports in `program.zig`):
   parts; never `<app>/app`), folders made as needed; it lands with the step (`StepState.moves`, the
   update's `heads`), and the step and its in-VM callees read it at once (`scheduler.zig` "files").
   A failing step's writes are dropped with it. A kernel call (a check, a read) writes nothing.
-- **Facts**: `state(msg)` (was `emit`) answers 0 or -1, no CID; `facts(query)` (was `events`) answers
-  rows `{name, place, record}`, no `cid` (a `source` lookup's rows are unchanged). `kernel/thread/<id>`
-  is `{kind, event, app, state}`, no `update`.
+- **Facts** (runtime stage B, objects): a fact is a name and a content. `state(msg, len, out, cap)`
+  (was `emit`) takes the map `{event: <name>, …}`; its content is the map without `event` (no `kind`,
+  no `app`: those are plain fields of the content when stated), stored under its own hash, and the
+  call answers that content's ID (its CID). `stateId(name, len, id, len)` lists an ID under a name
+  with nothing put and nothing hashed; the ID is taken only if it was handed into this step — its
+  thread's opening arrival link, the `id` of the step's request or firing, the `id` of every row a
+  `facts` lookup of this step answered (its in-VM callees' included), or what this step stated —
+  else the call fails and says why. One content under many names is one block. `facts(query)` (was
+  `events`) answers rows `{name, place, record, id}`, no `cid` (`id` the content's; a `source`
+  lookup's rows are unchanged, with no `id`). The index entry `v ‖ name ‖ 0 ‖ s ‖ i ‖ thread` links
+  the content. A step's update lists what it stated in `emitted` as items `{name, value: <content
+  link>}` in order (a name may repeat; the place is the position; a name is listed again only when its
+  latest in the step differs). The kernel's facts: `kernel/thread/<id>` `{state}`,
+  `kernel/request/<address>` `{}`, `kernel/sign/<id>` `{thread}`, `kernel/srv/<service>/<path>`
+  `{from, request}`. Checks and read handlers are handed no `id`.
 - **Gone**: `get`, `put`, `putblock`, `head`, `advance`, `emit`, `events`. A program importing one
   still links (as any unknown `skein` import) and the call answers 52. The callee input has no `step`;
   the plain call has no `pending` (no write cache: nothing is put).
@@ -423,7 +439,7 @@ A request entry (`{request: <record>, transport}`, `log.zig`) launches the
 transport's middleware as the request's thread (`scheduler.zig`
 `processRequest`, `middlewareOf`: the genesis's `middleware[transport]`,
 else its front door for `http`, `libp2p` and `local`), origin `{kind: "thread",
-program, class, arrival, launchedBy: <record>, place? (an `on` thread's: the stating statement's
+program, class, arrival: {request: <link>} | {firing: {name, value: <link>}}, place? (an `on` thread's: the stating statement's
 `{s, i, thread}`), answers?, input: <entry>, at, nonce?}` — so `requestThread(entry)` finds it again. Its steps run on
 `callFuelLimit`, read `match` — the dispatch row the kernel matched for the request (#115, `putMatch`:
 http by `route` and the claimed `x-bsv-auth-identity-key`, exact then longest prefix; libp2p by topic or
@@ -446,8 +462,7 @@ until the earliest parked bound. The host holds a synchronous client on it
 (`src/host/frontdoor.ts`).
 
 Design 2e: every admitted entry is also a fact, `kernel/request/<its route's address>`, stated
-when it is processed (since format 27 its record is `{kind, event, app}`: no hash; the entry is the
-place's thread); the thread that answers is its route's handler's (origin `answers: <the entry>`),
+when it is processed (its content is `{}`: no hash; the entry is the place's thread); the thread that answers is its route's handler's (origin `answers: <the entry>`),
 and an app's `on` of the name runs as a reaction with no claim on the answer (docs/VM.md).
 
 ### Calls (issue #40)

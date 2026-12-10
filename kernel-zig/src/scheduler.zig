@@ -374,8 +374,6 @@ pub const Runtime = struct {
         for (list) |t| rt.resume_(a, t) catch |err| rt.say("runtime: {s}", .{@errorName(err)});
     }
 
-    const isEvent = logm.isEvent;
-
     /// Design 2d: a thread finishing is a fact — the fact the index stated for the thread's last
     /// update `uc` (log.zig threadFact: finished or errored); design 2e: set going through the one
     /// launching path as any fact (launchFor: the instance's `on` and `await(<name>)`), under the
@@ -1505,7 +1503,7 @@ pub const Runtime = struct {
             return;
         };
         if (Value.cidOf(e.get("request"))) |rc| return rt.processRequest(a, n, .{ .cid = entry, .e = e }, rc, d, row, at);
-        if (Value.cidOf(e.get("event"))) |ev| return rt.processEvent(a, n, .{ .cid = entry, .e = e }, ev, d, row, at);
+        if (Value.cidOf(e.get("event"))) |ev| return rt.processEvent(a, n, .{ .cid = entry, .e = e }, ev, row, at);
     }
 
     // ------------------------------------------------------------ requests and events
@@ -1513,9 +1511,10 @@ pub const Runtime = struct {
     /// A request entry (SPEC 5; design 2e). Its fact `kernel/request/<the route's address>` is
     /// stated (requestFact), then the one launching path (launchFor) steps the route's handler — the
     /// answerer: a kernel operation done here (no thread; its answer data), or a class of an app as
-    /// the request's thread, its arrival {request: {method, path, query, headers, body, sender?,
-    /// passed}} (the package as the checks handed it back, else as received), launched by the
-    /// package — then every subscription to the fact. A handler naming no program of its app now
+    /// the request's thread, its opening record holding a LINK to the entry's package (the package
+    /// as the checks handed it back, else as received: the entry's `request`), {request: <link>} —
+    /// the request is put together when the step runs (stepBody: openingArrival) — then every
+    /// subscription to the fact. A handler naming no program of its app now
     /// (or a row naming none, a crafted log) answers 500; the fact is stated and its subscriptions
     /// react all the same.
     fn processRequest(rt: *Runtime, a: std.mem.Allocator, n: i128, ctx: Ctx, rc: []const u8, d: Value, row: dispatch.Row, at: i64) !void {
@@ -1543,13 +1542,9 @@ pub const Runtime = struct {
             _ = try rt.launchFor(a, ctx, fact, null);
             return;
         };
-        var req = cbor.MapBuilder.init(a);
-        try putPayload(&req, payload, @intCast(std.math.clamp(Value.intOf(d.get("base")) orelse 0, 0, std.math.maxInt(u32))));
-        try req.put("sender", try senderValue(a, principal, Value.str(d.get("scheme"))));
-        try req.put("passed", d.get("passed") orelse Value{ .array = &.{} });
         var arrival = cbor.MapBuilder.init(a);
-        try arrival.put("request", req.value());
-        const t = try rt.launchFor(a, ctx, fact, .{ .handler = handler, .arrival = arrival.value(), .launched_by = pc, .what = what });
+        try arrival.put("request", cbor.cidv(pc));
+        const t = try rt.launchFor(a, ctx, fact, .{ .handler = handler, .arrival = arrival.value(), .what = what });
         if (t) |x| return rt.setAnswered(ctx.cid, x, null);
         try rt.setAnswered(ctx.cid, null, try errAnswer(a, 500, try std.fmt.allocPrint(a, "{s}: no such function", .{handler})));
     }
@@ -1576,11 +1571,11 @@ pub const Runtime = struct {
 
     /// An event entry (SPEC 4; design 2e: a subscription delivery). Its fact `kernel/request/<the
     /// row's name>` is stated (requestFact), then the one launching path (launchFor) steps the row's
-    /// handler — the answerer, as a thread, its arrival {firing: {name: <the event's name>, record:
-    /// <the record at the entry (as the checks handed it back, else as received)>, passed}}, launched
-    /// by the record — then every subscription to the fact. No client waits on it: COMMIT names no
-    /// thread for it.
-    fn processEvent(rt: *Runtime, a: std.mem.Allocator, n: i128, ctx: Ctx, ev: []const u8, d: Value, row: dispatch.Row, at: i64) !void {
+    /// handler — the answerer, as a thread, its opening record {firing: {name: <the event's name>,
+    /// value: <a link to the record at the entry (as the checks handed it back, else as
+    /// received)>}} (the firing put together when the step runs: openingArrival) — then every
+    /// subscription to the fact. No client waits on it: COMMIT names no thread for it.
+    fn processEvent(rt: *Runtime, a: std.mem.Allocator, n: i128, ctx: Ctx, ev: []const u8, row: dispatch.Row, at: i64) !void {
         const name = Value.str(ctx.e.get("name")).?;
         _ = at;
         const rc = ev;
@@ -1588,19 +1583,15 @@ pub const Runtime = struct {
         const kind = if (rec) |r| Value.str(r.get("kind")) orelse "?" else "?";
         const what = try std.fmt.allocPrint(a, "#{d} {s} {s} in {s}", .{ n, kind, short(a, rc), name });
         const fact = try rt.requestFact(a, ctx, row);
-        var firing = cbor.MapBuilder.init(a);
-        try firing.put("name", cbor.string(name));
-        try firing.put("record", rec orelse .null);
-        try firing.put("passed", d.get("passed") orelse Value{ .array = &.{} });
         var arrival = cbor.MapBuilder.init(a);
-        try arrival.put("firing", firing.value());
+        try arrival.put("firing", try firingLink(a, name, rc));
         // An event row always names an app's handler (dispatch.problem).
-        _ = try rt.launchFor(a, ctx, fact, .{ .handler = row.handler.?, .arrival = arrival.value(), .launched_by = ev, .what = what });
+        _ = try rt.launchFor(a, ctx, fact, .{ .handler = row.handler.?, .arrival = arrival.value(), .what = what });
     }
 
     /// Design 2e: an admitted entry is a fact — `kernel/request/<the route's address>` (log.zig
-    /// requestFactName: the row's key, a request or read row's path, an event row's name), its record
-    /// {kind: "event", event, app: "kernel"} (E1: no hash) stated when the entry is processed, before
+    /// requestFactName: the row's key, a request or read row's path, an event row's name), its content
+    /// {} (E1: no hash; objects: one block for all) stated when the entry is processed, before
     /// anything of it runs, at a step number of its own (the next), index 0, the entry's CID for the
     /// thread (store.zig stateFact). Null (a line said, nothing stated) when the address makes no
     /// fact's name.
@@ -1610,8 +1601,7 @@ pub const Runtime = struct {
             return null;
         };
         const place = Place{ .s = (try rt.store.lastStep()) + 1, .i = 0, .thread = ctx.cid };
-        const rec = try logm.requestFact(a, name);
-        const c = try rt.store.stateFact(a, name, rec, place);
+        const c = try rt.store.stateFact(a, name, logm.requestFact(), place);
         return .{ .cid = c, .name = name, .place = place };
     }
 
@@ -1974,49 +1964,46 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ facts (0.5.2: on)
 
-    /// The facts a step stated (its `emitted`: what it emitted, and the service requests it made,
-    /// `srv`), in order: each fact (log.zig indexedName) set going through the one launching path
-    /// (launchFor: every subscription to its name). A function of the
-    /// update and the state, so replay steps the same threads. Nothing is handed to the host: its
-    /// store indexes what the write saves. Each event's place is in `update`, the step's own update, never the thread's tip: #148,
-    /// 0.8.0, the update's step number (`ord`) and the event's OWN position in its `emitted` —
-    /// `emitted` here is that list, whole and in order (`stepBody` lists `st.emitted` on the update and
-    /// returns the same slice), so a record listed twice in one step (a fact emitted again,
-    /// `listEvent`) has two places. No place when the update is no thread run's (no `ord`, or `ord <= 0`).
-    fn deliver(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, thread: []const u8, update: []const u8, emitted: []const []const u8) !void {
+    /// The facts a step stated (its `emitted`: what it stated, and the service requests it made,
+    /// `srv`), in order: each set going through the one launching path (launchFor: every
+    /// subscription to its name), its name and content link from the list item (no block read). A
+    /// function of the update and the state, so replay steps the same threads. Nothing is handed to
+    /// the host: its store indexes what the write saves. Each fact's place is in `update`, the step's
+    /// own update, never the thread's tip: #148, 0.8.0, the update's step number (`ord`) and the
+    /// item's OWN position in its `emitted` — `emitted` here is that list, whole and in order
+    /// (`stepBody` lists `st.facts` on the update and returns the same slice), so a content listed
+    /// twice in one step (a fact stated again, `listFact`) has two places. No place when the update
+    /// is no thread run's (no `ord`, or `ord <= 0`).
+    fn deliver(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, thread: []const u8, update: []const u8, emitted: []const program.PendingFact) !void {
         const u = try rt.getOrNotFound(a, update);
-        const ord: ?i128 = if (Value.intOf(u.get("ord"))) |o| (if (o > 0) o else null) else null;
-        for (emitted, 0..) |mc, k| {
+        const ord: i128 = if (Value.intOf(u.get("ord"))) |o| (if (o > 0) o else return) else return;
+        for (emitted, 0..) |f, k| {
             if (rt.stopped) return;
-            const m = rt.store.getOpt(a, mc) orelse continue;
-            const place: ?Place = if (ord) |o| .{ .s = @intCast(o), .i = @intCast(k), .thread = thread } else null;
-            if (logm.indexedName(m)) |name| if (place) |p| {
-                _ = try rt.launchFor(a, ctx, .{ .cid = mc, .name = name, .place = p }, null);
-            };
+            _ = try rt.launchFor(a, ctx, .{ .cid = f.record, .name = f.name, .place = .{ .s = @intCast(ord), .i = @intCast(k), .thread = thread } }, null);
         }
     }
 
-    /// Design 2e: a fact stated in the instance — an app's (a step's emit), or the kernel's (an
-    /// admitted entry's `kernel/request/…`, a thread's `kernel/thread/…`): its record's CID, its name,
-    /// its place.
+    /// Design 2e: a fact stated in the instance — an app's (a step's `state`), or the kernel's (an
+    /// admitted entry's `kernel/request/…`, a thread's `kernel/thread/…`): its content's CID, its
+    /// name, its place.
     const Fact = struct { cid: []const u8, name: []const u8, place: Place };
 
     /// Design 2e: an admitted entry's answerer — its route's handler ("<app>.<class>"), the arrival
-    /// its thread starts on, without `at` (a request's {request}; a delivery's {firing}), the record
-    /// it is launched by (the package, the delivered record), and the entry's line text.
-    const Answerer = struct { handler: []const u8, arrival: Value, launched_by: []const u8, what: []const u8 };
+    /// its opening record holds, without `at` (a request's {request: <link>}; a delivery's {firing:
+    /// {name, value: <link>}}), and the entry's line text.
+    const Answerer = struct { handler: []const u8, arrival: Value, what: []const u8 };
 
     /// Design 2e: THE launching path. Under the entry `ctx`, in this order: the answerer, when there
     /// is one (an admitted entry's route's handler: its thread is the entry's thread, its origin
     /// marked `answers: <the entry>`, saved with it), then — when a fact was stated — every
     /// subscription to the fact's name (an `on` a step made, on.zig: a class started on {firing:
-    /// {name, record, passed: []}}) in the order they were made, each a reaction with no claim on the
+    /// {name, value: <the content's link>}}) in the order they were made, each a reaction with no claim on the
     /// answer. The answerer's thread, or null (none; or its handler names no program of its app now:
     /// nothing runs for it).
     fn launchFor(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, fact: ?Fact, answerer: ?Answerer) !?[]const u8 {
         var answered: ?[]const u8 = null;
         if (answerer) |x| if (try resolveFn(a, rt.store, x.handler)) |f| {
-            const t = try rt.launchOne(a, ctx, f.program, f.func, x.arrival, x.launched_by, null, ctx.cid);
+            const t = try rt.launchOne(a, ctx, f.program, f.func, x.arrival, null, ctx.cid);
             rt.say("{s} → {s} {s}", .{ x.what, x.handler, short(a, t) });
             answered = t;
         } else rt.say("{s}: {s} names no program of its app now; recorded, no answerer", .{ x.what, x.handler });
@@ -2028,31 +2015,27 @@ pub const Runtime = struct {
                 rt.say("event {s} {s}: app {s} names no program {s} now; nothing runs", .{ f.name, short(a, f.cid), sub.app, sub.role });
                 continue;
             };
-            var firing = cbor.MapBuilder.init(a);
-            try firing.put("name", cbor.string(f.name));
-            try firing.put("record", rt.store.getOpt(a, f.cid) orelse .null);
-            try firing.put("passed", .{ .array = &.{} });
             var arrival = cbor.MapBuilder.init(a);
-            try arrival.put("firing", firing.value());
+            try arrival.put("firing", try firingLink(a, f.name, f.cid));
             // D15: the origin names the place of the statement that fired it — two listings of one
-            // record under one entry (by one thread or two) are two threads.
-            const t = try rt.launchOne(a, ctx, prog, sub.func, arrival.value(), f.cid, try placeValue(a, f.place), null);
+            // content under one entry (by one thread or two) are two threads.
+            const t = try rt.launchOne(a, ctx, prog, sub.func, arrival.value(), try placeValue(a, f.place), null);
             rt.say("event {s} {s} → {s}.{s} {s}", .{ f.name, short(a, f.cid), sub.app, sub.func, short(a, t) });
         }
         return answered;
     }
 
-    /// A thread of `prog`'s class `class` on `arrival` (without `at`: its first step's is the
-    /// entry's time), launched by `launched_by` (`place`: a firing's, the statement that fired it)
-    /// under the entry `ctx` (`answers`: the entry it answers, the answerer's mark), opened and stepped — unless it has stepped already (the same
-    /// origin met again: a redo of a dropped write). Its origin's CID.
-    fn launchOne(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, prog: []const u8, class: []const u8, arrival: Value, launched_by: []const u8, place: ?Value, answers: ?[]const u8) ![]const u8 {
+    /// A thread of `prog`'s class `class` on `arrival` (links, without `at`: its first step's is the
+    /// entry's time; runtime stage B, objects: no `launchedBy` — the arrival's link names what it
+    /// was started on) (`place`: a firing's, the statement that fired it) under the entry `ctx`
+    /// (`answers`: the entry it answers, the answerer's mark), opened and stepped — unless it has
+    /// stepped already (the same origin met again: a redo of a dropped write). Its origin's CID.
+    fn launchOne(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, prog: []const u8, class: []const u8, arrival: Value, place: ?Value, answers: ?[]const u8) ![]const u8 {
         var origin = cbor.MapBuilder.init(a);
         try origin.put("kind", cbor.string("thread"));
         try origin.put("program", cbor.cidv(prog));
         try origin.put("class", cbor.string(class));
         try origin.put("arrival", arrival);
-        try origin.put("launchedBy", cbor.cidv(launched_by));
         if (place) |p| try origin.put("place", p);
         if (answers) |e| try origin.put("answers", cbor.cidv(e));
         try origin.put("input", cbor.cidv(ctx.cid));
@@ -2061,6 +2044,65 @@ pub const Runtime = struct {
         if (try rt.store.chainTip(a, t)) |tip| if (!std.mem.eql(u8, tip, t)) return t;
         try rt.run(a, t);
         return t;
+    }
+
+    /// Runtime stage B (objects): a firing as a thread's opening record holds it, {name, value:
+    /// <a link to the fired content (an app's fact) or record (an event entry's)>}.
+    fn firingLink(a: std.mem.Allocator, name: []const u8, value: []const u8) !Value {
+        var f = cbor.MapBuilder.init(a);
+        try f.put("name", cbor.string(name));
+        try f.put("value", cbor.cidv(value));
+        return f.value();
+    }
+
+    /// Runtime stage B (objects): the arrival a thread's first step runs on, put together from the
+    /// links its opening record holds (the record itself holds no copy):
+    ///   {request: <the entry's package>} → {request: {method, path, query, headers, body, sender?,
+    ///     passed, id}} — the payload's fields with the path rebased by the input entry's door.base,
+    ///     the sender from that door's principal and scheme, `passed` from its door.passed, `id` the
+    ///     package's link;
+    ///   {firing: {name, value}} → {firing: {name, record, passed, id}} — the record read by the
+    ///     link, `passed` the input entry's door.passed when the thread answers it (an event row's
+    ///     handler) else [], `id` the link.
+    /// Any other (a launched value) as it is.
+    fn openingArrival(rt: *Runtime, a: std.mem.Allocator, o: Value) !Value {
+        const arr = o.get("arrival") orelse return .null;
+        if (arr != .map or arr.map.len != 1) return arr;
+        const k = arr.map[0];
+        const is_request = std.mem.eql(u8, k.key, "request");
+        if (!is_request and !std.mem.eql(u8, k.key, "firing")) return arr;
+        const input = Value.cidOf(o.get("input")) orelse return rt.failf(a, "the thread's origin names no input entry", .{});
+        const door = (try rt.getOrNotFound(a, input)).get("door") orelse @as(Value, .null);
+        const no_passed = Value{ .array = &.{} };
+        var m = cbor.MapBuilder.init(a);
+        if (is_request) {
+            const pc = Value.cidOf(k.value) orelse return rt.failf(a, "the thread's arrival names no request package", .{});
+            const pkg = try rt.getOrNotFound(a, pc);
+            try putPayload(&m, pkg.get("payload") orelse .null, @intCast(std.math.clamp(Value.intOf(door.get("base")) orelse 0, 0, std.math.maxInt(u32))));
+            try m.put("sender", try senderValue(a, Value.bytesOf(door.get("principal")), Value.str(door.get("scheme"))));
+            try m.put("passed", door.get("passed") orelse no_passed);
+            try m.put("id", cbor.cidv(pc));
+        } else {
+            const fv = k.value;
+            const name = Value.str(fv.get("name")) orelse return rt.failf(a, "the thread's firing names no name", .{});
+            const vc = Value.cidOf(fv.get("value")) orelse return rt.failf(a, "the thread's firing names no value", .{});
+            try m.put("name", cbor.string(name));
+            try m.put("record", rt.store.getOpt(a, vc) orelse .null);
+            try m.put("passed", if (o.get("answers") != null) door.get("passed") orelse no_passed else no_passed);
+            try m.put("id", cbor.cidv(vc));
+        }
+        var out = cbor.MapBuilder.init(a);
+        try out.put(k.key, m.value());
+        return out.value();
+    }
+
+    /// Runtime stage B (objects, R3): the link the thread's opening record holds to what it was
+    /// started on (a request's package, a firing's value), or null (a launched or signing thread).
+    fn openingLink(o: Value) ?[]const u8 {
+        const arr = o.get("arrival") orelse return null;
+        if (Value.cidOf(arr.get("request"))) |c| return c;
+        const f = arr.get("firing") orelse return null;
+        return Value.cidOf(f.get("value"));
     }
 
     fn placeValue(a: std.mem.Allocator, place: Place) !Value {
@@ -2184,16 +2226,19 @@ pub const Runtime = struct {
         children: std.array_list.Managed(Value),
         /// The program running now (the thread's, and under it each in-VM callee): its write scope.
         progs: std.array_list.Managed(Running),
-        /// The facts the step stated (`emit`, `srv`), in order: listed on its update when it ends without error.
-        emitted: std.array_list.Managed([]const u8),
-        /// 0.8.0: each CID in `emitted` → its index there (the first listing). The once-per-step
-        /// guard of a record that is not a fact; a fact is listed again
-        /// when its name's latest in this step is another record (`listEvent`).
-        emitted_at: std.StringHashMap(u32),
-        /// 0.8.0: the facts among them (log.zig indexedName), in order, and by name — what the
-        /// step's `events` reads see beside the index (program.zig eventsRows).
+        /// The facts the step stated (`state`, `stateId`, `srv`), in order — each {name, its index,
+        /// its content's CID}: listed on its update (`emitted`, items {name, value}) when it ends
+        /// without error, and what the step's `facts` reads see beside the index (program.zig
+        /// eventsRows). A name's fact is listed again when its latest in this step is another
+        /// content (`listFact`).
         facts: std.array_list.Managed(program.PendingFact),
+        /// The same by name: name → indices into `facts`, in order.
         fact_names: std.StringHashMap(std.ArrayListUnmanaged(u32)),
+        /// Runtime stage B (objects, R3): the IDs handed into this step — the thread's opening
+        /// arrival link (a request's package, a firing's value), every `facts` row's id (in-VM callees
+        /// included: one StepState), and every content this step itself stated. `stateId` takes these
+        /// only. Built from what the step was handed: no index, no store lookup.
+        handed: std.StringHashMap(void),
         /// 0.8.0: the instance's step number this step's update takes (its facts' place `s`).
         ord: i64,
         /// 0.5.2: the `on` / `off` calls the step made, in order (on.zig): kept when it ends without error.
@@ -2217,7 +2262,7 @@ pub const Runtime = struct {
         const key = try rt.gpa.dupe(u8, origin);
         try rt.stepping.put(key, {});
         var after_launched: []const []const u8 = &.{};
-        var after_emitted: []const []const u8 = &.{};
+        var after_emitted: []const program.PendingFact = &.{};
         var after_update: []const u8 = "";
         var after_rested = false;
         var after_waiting = false;
@@ -2292,7 +2337,7 @@ pub const Runtime = struct {
         return k;
     }
 
-    const After = struct { launched: []const []const u8, emitted: []const []const u8 = &.{}, update: []const u8 = "", rested: bool, waiting: bool = false };
+    const After = struct { launched: []const []const u8, emitted: []const program.PendingFact = &.{}, update: []const u8 = "", rested: bool, waiting: bool = false };
 
     /// 0.9.1: a step line's ` · 12.3 ms · fuel 1234567` — the wall-clock time since `t0` (when the
     /// host gave a clock) and the fuel the step used. Text for the line only.
@@ -2353,7 +2398,9 @@ pub const Runtime = struct {
         var arrival = cbor.MapBuilder.init(a);
         try arrival.put("at", cbor.int(at));
         const first = std.mem.eql(u8, tip_cid, origin);
-        const kind = if (first) o.get("arrival") orelse @as(Value, .null) else cont orelse return rt.failf(a, "a waiting thread continues only on its continuation", .{});
+        // Runtime stage B (objects): the first step's arrival is put together from the links the
+        // opening record holds (openingArrival).
+        const kind = if (first) try rt.openingArrival(a, o) else cont orelse return rt.failf(a, "a waiting thread continues only on its continuation", .{});
         if (kind != .map or kind.map.len != 1) return rt.failf(a, "the thread's arrival is not one of request, firing, launched, continuation", .{});
         try arrival.put(kind.map[0].key, kind.map[0].value);
         if (!first) {
@@ -2391,13 +2438,14 @@ pub const Runtime = struct {
             .moves = .init(a),
             .children = .init(a),
             .progs = .init(a),
-            .emitted = .init(a),
-            .emitted_at = .init(a),
             .facts = .init(a),
             .fact_names = .init(a),
+            .handed = .init(a),
             .ord = ord,
             .ons = .init(a),
         };
+        // R3: the thread's own opening arrival link is taken on every step of it.
+        if (openingLink(o)) |c| try st.handed.put(c, {});
         try st.progs.append(.{ .record = prog, .cid = Value.cidOf(o.get("program")).? });
         st.clock.drive(time.ns());
         st.clock.meter = meter; // the in-step clock runs on the step's fuel (issue #38)
@@ -2416,6 +2464,7 @@ pub const Runtime = struct {
             .launch = hLaunch,
             .sign = hSign,
             .state = hState,
+            .stateId = hStateId,
             .srv = hSrv,
             .call = hCall,
             .callAs = hCallAs,
@@ -2528,7 +2577,11 @@ pub const Runtime = struct {
         try u.put("method", cbor.string(method));
         try u.put("end", end.value());
         if (fields_out) |f| try u.put("fields", .{ .bytes = f });
-        if (!errored) try u.put("emitted", try cbor.cidArray(a, st.emitted.items));
+        if (!errored) {
+            const items = try a.alloc(Value, st.facts.items.len);
+            for (st.facts.items, items) |f, *x| x.* = try logm.itemValue(a, .{ .name = f.name, .value = f.record });
+            try u.put("emitted", .{ .array = items });
+        }
         try u.put("launched", try cbor.cidArray(a, if (errored) &.{} else st.launched.items));
         try u.put("heads", try cbor.cidArray(a, head_updates.items));
         try u.put("stderr", .{ .bytes = out.stderr });
@@ -2538,9 +2591,11 @@ pub const Runtime = struct {
         var line = std.array_list.Managed(u8).init(a);
         const w = &line;
         try w.print("{s} {s} {s}.{s} step {d} → {s}", .{ short(a, origin), name, class, method, n, state });
-        if (!errored and st.emitted.items.len > 0) {
-            try w.appendSlice(" · emitted ");
-            try shortList(w, a, st.emitted.items);
+        if (!errored and st.facts.items.len > 0) {
+            try w.appendSlice(" · stated ");
+            const cs = try a.alloc([]const u8, st.facts.items.len);
+            for (st.facts.items, cs) |f, *c| c.* = f.record;
+            try shortList(w, a, cs);
         }
         if (!errored and st.launched.items.len > 0) {
             try w.appendSlice(" · launched ");
@@ -2565,7 +2620,7 @@ pub const Runtime = struct {
         } else if (err_text.len > 0) try w.print(" · stderr: {s}", .{err_text});
         rt.say("{s}", .{line.items});
 
-        return .{ .launched = if (errored) &.{} else st.launched.items, .emitted = if (errored) &.{} else st.emitted.items, .update = uc, .rested = !waiting, .waiting = waiting };
+        return .{ .launched = if (errored) &.{} else st.launched.items, .emitted = if (errored) &.{} else st.facts.items, .update = uc, .rested = !waiting, .waiting = waiting };
     }
 
     // -------------------------------------------------- the program host (skein imports)
@@ -2928,47 +2983,55 @@ pub const Runtime = struct {
     }
 
     /// The `state` import (runtime stage B; was `emit`, #65, #119; SPEC 5): a fact {event: <a name
-    /// under the stating app's>, …fields}. Listed on the update, it lands with the step's write; no
-    /// signature, no signer call; nothing comes back (no hash of it). A message to a key is out of
-    /// this cut (SPEC 5): refused.
-    fn hState(imp: *program.Imports, msg: []const u8) program.Err!void {
+    /// under the stating app's>, …fields}. Its content — the map without `event` (log.zig contentOf)
+    /// — is stored under its own hash; listed on the update as {name, value: <its link>}, it lands
+    /// with the step's write; no signature, no signer call. It answers the content's ID (R3: "ID in,
+    /// ID back"). A message to a key is out of this cut (SPEC 5): refused.
+    fn hState(imp: *program.Imports, msg: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
-        const m = cbor.decode(st.a, msg) catch return imp.failWith("state: the fact is not dag-cbor");
+        const a = st.a;
+        const m = cbor.decode(a, msg) catch return imp.failWith("state: the fact is not dag-cbor");
         if (m != .map) return imp.failWith("state: want {event: <name>, …fields}");
         const ev = m.get("event") orelse {
             if (m.get("to") != null) return imp.failWith("state: a message to a key is out of this cut (skein next: state a fact under the app's name, or call in-VM)");
             return imp.failWith("state: want {event: <name>, …fields}");
         };
-        _ = try emitEvent(st, imp, m, ev);
-    }
-
-    fn emitEvent(st: *StepState, imp: *program.Imports, m: Value, ev: Value) program.Err![]const u8 {
-        const a = st.a;
         const name = Value.str(ev) orelse return imp.failWith("state: `event` is a name");
-        if (!dispatch.isBox(name)) return imp.failFmt("state: event {s}: a name is not empty and has no space or NUL", .{try json.quoted(a, name)});
-        return emitOther(st, imp, m, name);
+        try factName(st, imp, "state", name);
+        return listContent(st, imp, name, try logm.contentOf(a, m));
     }
 
-    fn emitOther(st: *StepState, imp: *program.Imports, m: Value, name: []const u8) program.Err![]const u8 {
+    /// The `stateId` import (runtime stage B, objects, R3): the fact `name` (under the stating app's
+    /// name, as `state`'s) whose content is the one `id` names — listed as {name, value: id}: nothing
+    /// put, nothing hashed again. The ID is taken only when it was handed into this step (its
+    /// thread's opening arrival link, a `facts` row's id, what the step itself stated:
+    /// StepState.handed); any other is refused, naming it.
+    fn hStateId(imp: *program.Imports, name: []const u8, id: []const u8) program.Err!void {
+        const st = stepOf(imp);
         const a = st.a;
+        try factName(st, imp, "stateId", name);
+        if (!st.handed.contains(id)) return imp.failFmt("stateId: the ID {s} was not handed to this step (an ID is taken when this step was handed it: its thread's opening arrival, a `facts` row's id, what it stated)", .{fmtCid(a, id)});
+        _ = try listFact(st, try a.dupe(u8, name), try a.dupe(u8, id));
+    }
+
+    /// Why `name` is no fact the program running now may state (`what`: the import), as an import
+    /// error: a name not empty with no space or NUL, a slash path of segments (0.5.0), under the
+    /// stating app's own name — the event index's key (index.zig `events`), as a head is under its
+    /// app's name.
+    fn factName(st: *StepState, imp: *program.Imports, comptime what: []const u8, name: []const u8) program.Err!void {
+        const a = st.a;
+        if (!dispatch.isBox(name)) return imp.failFmt(what ++ ": event {s}: a name is not empty and has no space or NUL", .{try json.quoted(a, name)});
         const app = try callingApp(st, imp);
-        // 0.5.0: a fact is a slash path under the emitting app's own name — the event index's key
-        // (index.zig `events`), as a head is under its app's name.
-        if (!logm.isEventName(name)) return imp.failFmt("state: event {s}: a name is a slash path of segments: no empty segment, no space or NUL", .{try json.quoted(a, name)});
-        if (app == null or !logm.underApp(name, app.?)) return imp.failFmt("state: event {s}: an app states facts under its own name", .{try json.quoted(a, name)});
-        const rec = logm.eventRecord(a, m, name, app) catch |err| switch (err) {
-            error.Reserved => return imp.failWith("state: a fact's `kind` and `app` are the kernel's to set"),
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        return listEvent(st, imp, rec);
+        if (!logm.isEventName(name)) return imp.failFmt(what ++ ": event {s}: a name is a slash path of segments: no empty segment, no space or NUL", .{try json.quoted(a, name)});
+        if (app == null or !logm.underApp(name, app.?)) return imp.failFmt(what ++ ": event {s}: an app states facts under its own name", .{try json.quoted(a, name)});
     }
 
     /// The `srv` import (plan-host-events.md section 9): a service request. The kernel states the fact
-    /// `kernel/srv/<service>/<path>` under its own name (log.zig srvFact): {kind: "event", event: <the
-    /// name>, app: "kernel", from: <the calling app>, request: <the record passed>} — `from` the app of
+    /// `kernel/srv/<service>/<path>` under its own name (log.zig srvFact): its content {from: <the
+    /// calling app>, request: <the record passed>} — `from` the app of
     /// the program running now (the thread's, or an in-VM callee's), never set by the caller. Listed
-    /// on the update like an emitted fact, so a replay and a rebuild derive it from the log as they
-    /// derive emitted facts; its place in the instance's log is its version. No permission check: any
+    /// on the update like a stated fact, so a replay and a rebuild derive it from the log as they
+    /// derive stated facts; its place in the instance's log is its version. No permission check: any
     /// installed app may ask any service, and the kernel knows no list of services. No answer, no
     /// thread. Only the shape is refused: the service one name segment, not empty; the path not
     /// empty; neither with a NUL; the name a fact's name (log.zig isEventName); the record dag-cbor.
@@ -2981,39 +3044,31 @@ pub const Runtime = struct {
             .ok => |x| x,
             .bad => |why| return imp.failWith(why),
         };
-        _ = try listEvent(st, imp, f.record);
+        _ = try listContent(st, imp, f.name, f.record);
     }
 
-    /// Put an event record and list it on the update: a record that is not a fact once
-    /// per step; a fact (log.zig indexedName) again whenever its name's latest fact in
-    /// this step is another record — "a later fact of the same name replaces the earlier one", so a
-    /// step emitting A, B, A under one name ends with A — and not again while it is the name's latest
-    /// (A, A lists once).
-    fn listEvent(st: *StepState, imp: *program.Imports, rec: Value) program.Err![]const u8 {
-        const c = st.rt.store.put(st.a, rec) catch return imp.failWith("state: the fact is not IPLD, or a store error");
-        const fact_name = logm.indexedName(rec);
-        if (st.emitted_at.contains(c)) {
-            const name = fact_name orelse return c;
-            const ixs = st.fact_names.get(name) orelse return c;
-            if (ixs.items.len == 0 or std.mem.eql(u8, st.facts.items[ixs.items[ixs.items.len - 1]].record, c)) return c;
-        }
-        try appendEmitted(st, c);
-        // 0.8.0: a fact (as index.zig writeEvents takes it) is seen by the step's own `events` reads.
-        if (fact_name) |name| {
-            const k: u32 = @intCast(st.facts.items.len);
-            try st.facts.append(.{ .name = name, .i = @intCast(st.emitted.items.len - 1), .record = c });
-            const g = try st.fact_names.getOrPut(name);
-            if (!g.found_existing) g.value_ptr.* = .empty;
-            try g.value_ptr.append(st.a, k);
-        }
+    /// Put a fact's content (its block, under its own hash) and list it under `name`: its CID,
+    /// handed to the step from then on (R3: what it stated).
+    fn listContent(st: *StepState, imp: *program.Imports, name: []const u8, content: Value) program.Err![]const u8 {
+        const c = st.rt.store.put(st.a, content) catch return imp.failWith("state: the fact is not IPLD, or a store error");
+        try st.handed.put(c, {});
+        return listFact(st, name, c);
+    }
+
+    /// List the content `c` under `name` on the update: again whenever the name's latest fact in
+    /// this step is another content — "a later fact of the same name replaces the earlier one", so a
+    /// step stating A, B, A under one name ends with A — and not again while it is the name's latest
+    /// (A, A lists once). Each name its own: one content under two names is listed under both. The
+    /// step's own `facts` reads see it (0.8.0, at the place its update gives it). `c`.
+    fn listFact(st: *StepState, name: []const u8, c: []const u8) program.Err![]const u8 {
+        const g = try st.fact_names.getOrPut(name);
+        if (!g.found_existing) g.value_ptr.* = .empty;
+        const ixs = g.value_ptr.items;
+        if (ixs.len > 0 and std.mem.eql(u8, st.facts.items[ixs[ixs.len - 1]].record, c)) return c;
+        const k: u32 = @intCast(st.facts.items.len);
+        try st.facts.append(.{ .name = name, .i = k, .record = c });
+        try g.value_ptr.append(st.a, k);
         return c;
-    }
-
-    /// Append `c` to the step's `emitted`, its first index kept in `emitted_at`.
-    fn appendEmitted(st: *StepState, c: []const u8) !void {
-        const g = try st.emitted_at.getOrPut(c);
-        if (!g.found_existing) g.value_ptr.* = @intCast(st.emitted.items.len);
-        try st.emitted.append(c);
     }
 
     const OnCall = struct { op: onm.Op, name: []const u8, app: []const u8, role: []const u8 = "", func: []const u8 = "" };
@@ -3064,24 +3119,22 @@ pub const Runtime = struct {
     }
 
     /// The `facts` import (runtime stage B; was `events`): the fact index read (program.zig
-    /// eventsRead); 0.8.0: with the facts this step (and its in-VM callees, one `emitted`) stated so
-    /// far, at the places its update will give them.
+    /// eventsRead); 0.8.0: with the facts this step (and its in-VM callees, one list) stated so
+    /// far, at the places its update will give them. Each row's `id` is handed to the step (R3).
     fn hFacts(imp: *program.Imports, query: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
-        if (try readsSource(imp, st.a, query)) return imp.failWith("facts: source: a step reads only what its instance holds");
-        const pending: ?program.Pending = .{ .s = st.ord, .thread = st.origin, .facts = st.facts.items, .by_name = &st.fact_names };
-        return eventsAnswer(imp, st.a, st.rt.store, query, pending);
+        const a = st.a;
+        const q = switch (program.eventsQueryOf(a, query) catch return error.OutOfMemory) {
+            .ok => |x| x,
+            .bad => |why| return imp.failWith(why),
+        };
+        if (q.source != null) return imp.failWith("facts: source: a step reads only what its instance holds");
+        const pending: program.Pending = .{ .s = st.ord, .thread = st.origin, .facts = st.facts.items, .by_name = &st.fact_names };
+        const rows = program.eventsValueWith(a, st.rt.store, q, pending) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
+        for (rows.array) |r| if (Value.cidOf(r.get("id"))) |c| try st.handed.put(c, {});
+        return cbor.encode(a, rows) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
     }
 
-    /// Whether a `facts` query names another source (the chain slice: a step reads only this
-    /// instance). A query that is not one is left to eventsAnswer's refusal.
-    fn readsSource(imp: *program.Imports, a: std.mem.Allocator, query: []const u8) program.Err!bool {
-        _ = imp;
-        return switch (program.eventsQueryOf(a, query) catch return error.OutOfMemory) {
-            .ok => |x| x.source != null,
-            .bad => false,
-        };
-    }
     fn eventsAnswer(imp: *program.Imports, a: std.mem.Allocator, store: Store, query: []const u8, pending: ?program.Pending) program.Err![]const u8 {
         const q = switch (program.eventsQueryOf(a, query) catch return error.OutOfMemory) {
             .ok => |x| x,
@@ -3294,6 +3347,7 @@ pub const Runtime = struct {
         .launch = cLaunch,
         .sign = cSign,
         .state = cState,
+        .stateId = cStateId,
         .srv = cSrv,
         .call = cCall,
         .callAs = cCallAs,
@@ -3334,8 +3388,11 @@ pub const Runtime = struct {
         return readOnly(imp, "remove");
     }
     /// A kernel call states nothing: only a step states facts.
-    fn cState(imp: *program.Imports, _: []const u8) program.Err!void {
+    fn cState(imp: *program.Imports, _: []const u8) program.Err![]const u8 {
         return imp.failWith("state: a kernel call states nothing (state from a step)");
+    }
+    fn cStateId(imp: *program.Imports, _: []const u8, _: []const u8) program.Err!void {
+        return imp.failWith("stateId: a kernel call states nothing (state from a step)");
     }
     /// A kernel call states nothing: a service request is made by a step.
     fn cSrv(imp: *program.Imports, _: []const u8, _: []const u8, _: []const u8) program.Err!void {

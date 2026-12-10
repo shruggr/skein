@@ -72,23 +72,36 @@ const doorm = @import("door.zig");
 const Store = @import("store.zig").Store;
 const Value = cbor.Value;
 
-/// An event a program emits (#119), other than `broadcast`: {event: <name>,
-/// …fields} → the record {kind: "event", event: <name>, app?: <app>, …fields}
-/// — the emit's other fields as they are; `app` the emitting program's app
-/// when its record is installed (the scheduler's installedAs), else none.
-/// `kind` and `app` are the kernel's: an emit naming either is refused.
-pub fn eventRecord(a: std.mem.Allocator, emit: Value, name: []const u8, app: ?[]const u8) error{ Reserved, OutOfMemory }!Value {
-    if (emit.get("kind") != null or emit.get("app") != null) return error.Reserved;
+/// Runtime stage B (objects): a fact's content — the map a step states, {event: <name>, …fields},
+/// without `event`: the fields as they are, stored under their own hash. The name is not in it: it
+/// is in the update's list item {name, value: <link>} and in the index key, so one content under
+/// many names is one block. Nothing in it is the kernel's (no `kind`, no `app`): a field of any name
+/// is the app's own.
+pub fn contentOf(a: std.mem.Allocator, fact: Value) !Value {
     var rec = cbor.MapBuilder.init(a);
-    try rec.put("kind", cbor.string("event"));
-    try rec.put("event", cbor.string(name));
-    if (app) |x| try rec.put("app", cbor.string(x));
-    if (emit == .map) for (emit.map) |e| {
-        const k = e.key;
-        if (std.mem.eql(u8, k, "event")) continue;
-        try rec.put(k, e.value);
+    if (fact == .map) for (fact.map) |e| {
+        if (std.mem.eql(u8, e.key, "event")) continue;
+        try rec.put(e.key, e.value);
     };
     return rec.value();
+}
+
+/// Runtime stage B (objects): one item of a step's list of what it stated (its update's `emitted`),
+/// {name, value: <the content's link>} — a list, in step order: a name may repeat, an item's place is
+/// its position. The index keys a fact by the item's name and links the item's value.
+pub const Item = struct { name: []const u8, value: []const u8 };
+
+pub fn itemValue(a: std.mem.Allocator, it: Item) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("name", cbor.string(it.name));
+    try m.put("value", cbor.cidv(it.value));
+    return m.value();
+}
+
+/// An item as the update holds it, or null when it is not one.
+pub fn itemOf(v: Value) ?Item {
+    if (v != .map) return null;
+    return .{ .name = Value.str(v.get("name")) orelse return null, .value = Value.cidOf(v.get("value")) orelse return null };
 }
 
 /// Whether `name` is an event name (0.5.0): a slash path of segments — not empty, no empty segment
@@ -107,16 +120,6 @@ pub fn underApp(name: []const u8, app: []const u8) bool {
     return std.mem.eql(u8, name[0..end], app);
 }
 
-/// The name an indexed event record goes under (index.zig `events`), or null: a record {kind:
-/// "event", event: <name>, app: <app>} whose name lies under its app.
-pub fn indexedName(m: Value) ?[]const u8 {
-    if (!isEvent(m)) return null;
-    const name = Value.str(m.get("event")).?;
-    const app = Value.str(m.get("app")) orelse return null;
-    if (!isEventName(name) or !underApp(name, app)) return null;
-    return name;
-}
-
 /// The kernel's own name (design 2d): its facts are stated under it, as `/kernel/claim` is its own
 /// route. No app takes it (boot_manifest.zig reserved_names; the `head` operation, scheduler.zig).
 pub const KERNEL = "kernel";
@@ -124,9 +127,9 @@ pub const KERNEL = "kernel";
 pub const THREAD_FACTS = "kernel/thread/";
 
 /// Design 2d: a thread finishing is a fact. The fact a thread's update states when it finished or
-/// errored — the thread's last update `u`: its name `kernel/thread/<origin, base32>`, its record
-/// {kind: "event", event: <the name>, app: "kernel", state} (the outcome; runtime stage B: no hash
-/// of the update — the tip is read by the thread, the host's `answer` op), its place: the update's
+/// errored — the thread's last update `u`: its name `kernel/thread/<origin, base32>`, its content
+/// {state} (the outcome; runtime stage B: no hash of the update — the tip is read by the thread, the
+/// host's `answer` op; one block per outcome, shared by every thread), its place: the update's
 /// step number (`ord`), the index after the update's own `emitted` (its facts come first), the
 /// thread. Null for any other update (one still waiting, or with no step number). The index states
 /// it (index.zig recordUpdate) and the scheduler hands the same fact to the host (scheduler.zig step).
@@ -139,9 +142,6 @@ pub fn threadFact(a: std.mem.Allocator, origin: []const u8, u: Value) !?ThreadFa
     const emitted: usize = if (u.get("emitted")) |e| (if (e == .array) e.array.len else 0) else 0;
     const name = try std.mem.concat(a, u8, &.{ THREAD_FACTS, try cidm.format(a, origin) });
     var rec = cbor.MapBuilder.init(a);
-    try rec.put("kind", cbor.string("event"));
-    try rec.put("event", cbor.string(name));
-    try rec.put("app", cbor.string(KERNEL));
     try rec.put("state", cbor.string(state));
     return .{ .name = name, .record = rec.value(), .place = .{ .s = @intCast(ord), .i = @intCast(emitted), .thread = origin } };
 }
@@ -162,16 +162,13 @@ pub fn requestFactName(a: std.mem.Allocator, address: []const u8) !?[]u8 {
     return name;
 }
 
-/// Design 2e: the record of an admitted entry's fact — {kind: "event", event: <the name>, app:
-/// "kernel"} (runtime stage B, E1: no hash of the entry; never the request's body). Every admitted
-/// entry at a route states the same record under the same name, each at its own place. The
-/// scheduler states it when the entry is processed (scheduler.zig requestFact).
-pub fn requestFact(a: std.mem.Allocator, name: []const u8) !Value {
-    var rec = cbor.MapBuilder.init(a);
-    try rec.put("kind", cbor.string("event"));
-    try rec.put("event", cbor.string(name));
-    try rec.put("app", cbor.string(KERNEL));
-    return rec.value();
+/// Design 2e: the content of an admitted entry's fact — {} (runtime stage B, E1: no hash of the
+/// entry; never the request's body; objects: the name is the index key's, so the content is the one
+/// empty map, one block shared by every such fact). Every admitted entry at a route states it under
+/// the route's name, each at its own place. The scheduler states it when the entry is processed
+/// (scheduler.zig requestFact).
+pub fn requestFact() Value {
+    return .{ .map = &.{} };
 }
 
 /// Design 6 (key work is a launched thread): the facts of signing threads: `kernel/sign/<the
@@ -179,15 +176,11 @@ pub fn requestFact(a: std.mem.Allocator, name: []const u8) !Value {
 pub const SIGN_FACTS = "kernel/sign/";
 
 /// A signing thread's fact — the kernel's request for the host to answer one key operation: its
-/// name `kernel/sign/<the thread, base32>`, its record {kind: "event", event: <the name>, app:
-/// "kernel", thread: <the thread's origin>} — a pointer to the origin (its `sign` frame), never the
-/// frame. Stated when the thread is opened (scheduler.zig signOut), at a step number of its own.
+/// name `kernel/sign/<the thread, base32>`, its content {thread: <the thread's origin>} — a link to
+/// the origin (its `sign` frame), never the frame. Stated when the thread is opened (scheduler.zig signOut), at a step number of its own.
 pub fn signFact(a: std.mem.Allocator, thread: []const u8) !struct { name: []const u8, record: Value } {
     const name = try std.mem.concat(a, u8, &.{ SIGN_FACTS, try cidm.format(a, thread) });
     var rec = cbor.MapBuilder.init(a);
-    try rec.put("kind", cbor.string("event"));
-    try rec.put("event", cbor.string(name));
-    try rec.put("app", cbor.string(KERNEL));
     try rec.put("thread", cbor.cidv(thread));
     return .{ .name = name, .record = rec.value() };
 }
@@ -199,9 +192,8 @@ pub const SRV_FACTS = "kernel/srv/";
 
 pub const SrvFact = union(enum) { ok: struct { name: []const u8, record: Value }, bad: []const u8 };
 
-/// A service request's fact: its name `kernel/srv/<service>/<path>`, its record {kind: "event",
-/// event: <the name>, app: "kernel", from: <the calling app>, request: <the record the app passed>}
-/// — `from` the kernel's to set, the app's own record nested under `request`. `bad`: why the shape is
+/// A service request's fact: its name `kernel/srv/<service>/<path>`, its content {from: <the calling
+/// app>, request: <the record the app passed>} — `from` the kernel's to set, the app's own record nested under `request`. `bad`: why the shape is
 /// refused — the service not one name segment (empty, or holding `/`), the path empty, either
 /// holding a NUL, or the name no fact's name (isEventName: an empty segment, a space).
 pub fn srvFact(a: std.mem.Allocator, service: []const u8, path: []const u8, from: []const u8, request: Value) !SrvFact {
@@ -211,9 +203,6 @@ pub fn srvFact(a: std.mem.Allocator, service: []const u8, path: []const u8, from
     const name = try std.mem.concat(a, u8, &.{ SRV_FACTS, service, "/", path });
     if (!isEventName(name)) return .{ .bad = try std.fmt.allocPrint(a, "srv: {s} is not a fact's name (a slash path of segments: no empty segment, no space or NUL)", .{name}) };
     var rec = cbor.MapBuilder.init(a);
-    try rec.put("kind", cbor.string("event"));
-    try rec.put("event", cbor.string(name));
-    try rec.put("app", cbor.string(KERNEL));
     try rec.put("from", cbor.string(from));
     try rec.put("request", request);
     return .{ .ok = .{ .name = name, .record = rec.value() } };
@@ -234,10 +223,10 @@ pub fn subFactName(a: std.mem.Allocator, source: []const u8, fact: []const u8) !
 /// One subscription statement: the app that made it, the route it names, whether it ends it.
 pub const Sub = struct { from: []const u8, route: []const u8, end: bool };
 
-/// A subscription statement as its record holds it ({from, request: {route, end?}}), or null when the
-/// record is not one (no `from`, no route text, `end` not true when present).
+/// A subscription statement as its content holds it ({from, request: {route, end?}}), or null when
+/// the content is not one (no `from`, no route text, `end` not true when present). Only the kernel
+/// states a fact under `kernel/` (underApp), so a row under the subscription's name is the kernel's.
 pub fn subOf(rec: Value) ?Sub {
-    if (!std.mem.eql(u8, Value.str(rec.get("app")) orelse "", KERNEL)) return null;
     const from = Value.str(rec.get("from")) orelse return null;
     const req = rec.get("request") orelse return null;
     if (req != .map) return null;
@@ -258,9 +247,10 @@ test "plan-host-events 9: a service request's fact — kernel/srv/<service>/<pat
     try r.put("route", cbor.string("txstatus/status"));
     const f = (try srvFact(a, "sub", "chain/chain/tx/ab", "txstatus", r.value())).ok;
     try std.testing.expectEqualStrings("kernel/srv/sub/chain/chain/tx/ab", f.name);
-    try std.testing.expectEqualStrings(f.name, indexedName(f.record).?);
     try std.testing.expectEqualStrings(f.name, try subFactName(a, "chain", "chain/tx/ab"));
-    try std.testing.expectEqual(@as(usize, 5), f.record.map.len);
+    // Runtime stage B (objects): the content {from, request}; the name is not in it.
+    try std.testing.expectEqual(@as(usize, 2), f.record.map.len);
+    try std.testing.expect(f.record.get("event") == null and f.record.get("kind") == null and f.record.get("app") == null);
     const s = subOf(f.record).?;
     try std.testing.expectEqualStrings("txstatus", s.from);
     try std.testing.expectEqualStrings("txstatus/status", s.route);
@@ -288,11 +278,9 @@ test "design 2e: a request fact's name is kernel/request/ and the route's addres
     try std.testing.expectEqualStrings("kernel/request/txstatus/status", (try requestFactName(a, "txstatus/status")).?);
     try std.testing.expectEqualStrings("kernel/request/.well-known/x", (try requestFactName(a, "/.well-known/x")).?);
     for ([_][]const u8{ "/", "/site/deep/", "/a//b", "//a" }) |x| try std.testing.expect((try requestFactName(a, x)) == null);
-    const r = try requestFact(a, "kernel/request/x");
-    try std.testing.expectEqualStrings("kernel/request/x", indexedName(r).?);
-    // {kind, event, app}: no entry hash (runtime stage B, E1).
-    try std.testing.expectEqual(@as(usize, 3), r.map.len);
-    try std.testing.expect(r.get("entry") == null);
+    // {}: no entry hash (runtime stage B, E1), no name (objects: the name is the index key's).
+    const r = requestFact();
+    try std.testing.expectEqual(@as(usize, 0), r.map.len);
 }
 
 test "event names (0.5.0): segments, the app's own first segment" {
@@ -307,57 +295,33 @@ test "event names (0.5.0): segments, the app's own first segment" {
     try std.testing.expect(underApp("amm", "amm"));
     try std.testing.expect(!underApp("ammx/pool", "amm"));
     try std.testing.expect(!underApp("pool", "amm"));
-    // A name not under its app is not indexed (what were intentions are names like any other).
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var sm = cbor.MapBuilder.init(arena.allocator());
-    try sm.put("kind", cbor.string("event"));
-    try sm.put("event", cbor.string("subscribe"));
-    try sm.put("app", cbor.string("amm"));
-    try std.testing.expect(indexedName(sm.value()) == null);
 }
 
-/// Whether a record is an emitted event of #119's kind ({kind: "event", event: <name>, …}).
-pub fn isEvent(m: Value) bool {
-    if (m != .map) return false;
-    if (!std.mem.eql(u8, Value.str(m.get("kind")) orelse "", "event")) return false;
-    return Value.str(m.get("event")) != null;
-}
-
-test "eventRecord (#119): the name, the app when installed, the emit's fields; kind and app are the kernel's" {
+test "contentOf (runtime stage B, objects): the stated map without `event`, the fields as they are; nothing of the kernel's in it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m = cbor.MapBuilder.init(a);
     try m.put("event", cbor.string("overlay/x"));
     try m.put("topic", cbor.string("tm_ab"));
-    const emit = m.value();
-    const rec = try eventRecord(a, emit, "overlay/x", "overlay");
-    try std.testing.expect(isEvent(rec));
-    try std.testing.expectEqualStrings("event", Value.str(rec.get("kind")).?);
-    try std.testing.expectEqualStrings("overlay/x", Value.str(rec.get("event")).?);
-    try std.testing.expectEqualStrings("overlay", Value.str(rec.get("app")).?);
+    const rec = try contentOf(a, m.value());
+    try std.testing.expectEqual(@as(usize, 1), rec.map.len);
     try std.testing.expectEqualStrings("tm_ab", Value.str(rec.get("topic")).?);
-    // An uninstalled record's event: no app.
-    const bare = try eventRecord(a, emit, "overlay/x", null);
-    try std.testing.expect(bare.get("app") == null);
-    // Same emit, same app: the same record (replay puts the same CID).
-    try std.testing.expectEqualSlices(u8, try cbor.cidOfValue(a, rec), try cbor.cidOfValue(a, try eventRecord(a, emit, "overlay/x", "overlay")));
-    // A made-up name nobody wires is a record like any other.
+    // The same fields under another name: the same content (one block).
     var n = cbor.MapBuilder.init(a);
-    try n.put("event", cbor.string("made-up"));
-    try std.testing.expect(isEvent(try eventRecord(a, n.value(), "made-up", null)));
-    var f = cbor.MapBuilder.init(a);
-    try f.put("event", cbor.string("overlay/x"));
-    try f.put("app", cbor.string("someone-else"));
-    try std.testing.expectError(error.Reserved, eventRecord(a, f.value(), "overlay/x", "overlay"));
-    var k = cbor.MapBuilder.init(a);
-    try k.put("event", cbor.string("x"));
-    try k.put("kind", cbor.string("mail"));
-    try std.testing.expectError(error.Reserved, eventRecord(a, k.value(), "x", null));
-    var b = cbor.MapBuilder.init(a);
-    try b.put("kind", cbor.string("broadcast"));
-    try std.testing.expect(!isEvent(b.value()));
+    try n.put("topic", cbor.string("tm_ab"));
+    try n.put("event", cbor.string("overlay/y"));
+    try std.testing.expectEqualSlices(u8, try cbor.cidOfValue(a, rec), try cbor.cidOfValue(a, try contentOf(a, n.value())));
+    // `kind` and `app` are plain fields of the app's.
+    try n.put("kind", cbor.string("mail"));
+    try n.put("app", cbor.string("someone-else"));
+    const k = try contentOf(a, n.value());
+    try std.testing.expectEqual(@as(usize, 3), k.map.len);
+    try std.testing.expectEqualStrings("mail", Value.str(k.get("kind")).?);
+    // Only `event`: the empty map.
+    var e = cbor.MapBuilder.init(a);
+    try e.put("event", cbor.string("x"));
+    try std.testing.expectEqual(@as(usize, 0), (try contentOf(a, e.value())).map.len);
 }
 
 pub fn stampOf(v: ?Value) ?syscalls.Stamp {

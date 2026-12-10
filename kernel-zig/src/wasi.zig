@@ -203,6 +203,7 @@ pub const Fn = enum {
     launch,
     sign,
     state,
+    stateId,
     call,
     callAs,
     facts,

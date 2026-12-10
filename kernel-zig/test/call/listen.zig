@@ -7,8 +7,9 @@
 //! `class` (each has one method, `start`):
 //!   on       on(<the body as text>, "heard"): answers {on: <the name>} or {error}
 //!   onfail   on(<the body as text>, "fails"): answers {on: <the name>} or {error}
-//!   heard    a reaction (its arrival a firing {name, record, passed}): states listen/heard {box:
-//!            <the firing's name>, record: <its record>}, and is done with an answer of its own
+//!   heard    a reaction (its arrival a firing {name, record, passed, id}): states listen/heard
+//!            {box: <the firing's name>, record: <its record>, passed, id}, and is done with an
+//!            answer of its own
 //!            ({status: 299, body "the reaction's"}) — which is never a client's
 //!   fails    a reaction that fails (exit 1)
 //!   follow   plan-host-events 9: body dag-cbor {source, fact, route, end?} → the service request
@@ -19,7 +20,7 @@ const Value = cbor.Value;
 
 const sk = struct {
     extern "skein" fn input(out: [*]u8, cap: u32) i32;
-    extern "skein" fn state(msg: [*]const u8, len: u32) i32;
+    extern "skein" fn state(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     extern "skein" fn srv(service: [*]const u8, service_len: u32, path: [*]const u8, path_len: u32, rec: [*]const u8, rec_len: u32) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
@@ -109,8 +110,10 @@ pub fn main() u8 {
         m.put("event", cbor.string("listen/heard")) catch fail("oom");
         m.put("box", firing.get("name") orelse Value.null) catch fail("oom");
         m.put("record", rec) catch fail("oom");
+        m.put("passed", firing.get("passed") orelse fail("no passed")) catch fail("oom");
+        m.put("id", firing.get("id") orelse fail("no id")) catch fail("oom");
         const b = cbor.encode(a, m.value()) catch fail("encode");
-        if (sk.state(b.ptr, @intCast(b.len)) < 0) fail("state");
+        if (sk.state(b.ptr, @intCast(b.len), &scratch, 0) < 0) fail("state");
         answer(a, 299, cbor.string("the reaction's"));
         return 0;
     }

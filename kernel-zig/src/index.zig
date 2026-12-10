@@ -1,4 +1,4 @@
-// The kernel's index (issue #30; format 21, plan-facts-index R-c): what SQLite's
+// The kernel's index (issue #30; format 27, plan-facts-index R-c): what SQLite's
 // chains/updates/entries tables were, as ORDERED KEYS the store keeps beside its blocks and
 // pointers — the index operations of the storage interface (Backend: keyGet, keyRange, keyPut,
 // keyDel, keyClear; each engine does them its own way). Each query shape the scheduler asks is its
@@ -18,11 +18,14 @@
 //   a awaits    thread ‖ at ‖ origin       → null                (the step model: a waiting thread under each
 //                                                                thread its tip's wait names, `end.wait`)
 //   h heads     name                       → tree CID            (named heads)
-//   v events    name ‖ 0 ‖ s ‖ i ‖ thread  → record CID          (0.5.0: the event index — every fact a
-//                                                                step emitted, keyed by its name (raw bytes,
+//   v events    name ‖ 0 ‖ s ‖ i ‖ thread  → content CID         (0.5.0: the event index — every fact a
+//                                                                step stated, keyed by its name (raw bytes,
 //                                                                then a 0) and its place (0.8.0): the step
 //                                                                number of the update listing it (its `ord`),
-//                                                                the record's index in `emitted`, the thread;
+//                                                                the item's index in `emitted`, the thread;
+//                                                                runtime stage B, objects: the value links the
+//                                                                fact's content, the name the item's, so one
+//                                                                content under many names is one block;
 //                                                                design 2d: and the kernel's own fact
 //                                                                kernel/thread/<origin> of a thread's update
 //                                                                that finished or errored, its index the one
@@ -44,7 +47,7 @@
 //                                                                on.zig — an `on` puts its update at the name
 //                                                                and its seq, an `off` deletes every key under
 //                                                                the name whose update names its app)
-//   m meta      "format"                   → 21                  (this index's format)
+//   m meta      "format"                   → 27                  (this index's format)
 //
 // Every map is a function of the log: two runtimes
 // that consumed the same log hold the same keys, and an index rebuilt from the log (`rebuild`)
@@ -859,20 +862,18 @@ pub const Index = struct {
         return out.items;
     }
 
-    /// 0.5.0: the facts an update lists in `emitted` (log.zig indexedName) into the event index,
-    /// each at its place (0.8.0): the update's step number (`ord`), its index, the thread. An update
-    /// with no `ord` (no thread's run) places nothing.
+    /// 0.5.0: the facts an update lists in `emitted` into the event index, each at its place
+    /// (0.8.0): the update's step number (`ord`), its index, the thread. Runtime stage B (objects): an
+    /// item is {name, value: <the content's link>} — the name and the link taken from the item, no
+    /// block read. An update with no `ord` (no thread's run) places nothing.
     fn writeEvents(ix: *Index, a: std.mem.Allocator, origin: []const u8, u: Value) !void {
         const emitted = u.get("emitted") orelse return;
         if (emitted != .array or emitted.array.len == 0) return;
         const o = ordOf(u);
         if (o == 0) return;
         for (emitted.array, 0..) |x, i| {
-            const c = Value.cidOf(x) orelse continue;
-            const bytes = (try ix.backend.vt.get(ix.backend.ctx, a, c)) orelse continue;
-            const rec = cbor.decode(a, bytes) catch continue;
-            const name = logm.indexedName(rec) orelse continue;
-            try ix.mapPut(.events, try eventKey(a, name, .{ .s = o, .i = @intCast(i), .thread = origin }), .{ .cid = c });
+            const it = logm.itemOf(x) orelse continue;
+            try ix.mapPut(.events, try eventKey(a, it.name, .{ .s = o, .i = @intCast(i), .thread = origin }), .{ .cid = it.value });
         }
     }
 

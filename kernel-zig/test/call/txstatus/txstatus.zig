@@ -46,7 +46,7 @@ const Value = cbor.Value;
 
 const sk = struct {
     extern "skein" fn input(out: [*]u8, cap: u32) i32;
-    extern "skein" fn state(msg: [*]const u8, len: u32) i32;
+    extern "skein" fn state(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn srv(service: [*]const u8, service_len: u32, path: [*]const u8, path_len: u32, rec: [*]const u8, rec_len: u32) i32;
     extern "skein" fn facts(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
@@ -97,7 +97,7 @@ fn reject(a: std.mem.Allocator, status: i64, code: []const u8, reason: []const u
 
 fn state(a: std.mem.Allocator, v: Value) void {
     const b = cbor.encode(a, v) catch fail("encode");
-    if (sk.state(b.ptr, @intCast(b.len)) < 0) fail("state");
+    if (sk.state(b.ptr, @intCast(b.len), &scratch, 0) < 0) fail("state");
 }
 
 /// This instance's latest fact `name`, or null.

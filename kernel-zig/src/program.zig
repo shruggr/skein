@@ -6,15 +6,23 @@
 // the result is held for take(out, cap). n < 0 is an error; error(out, cap)
 // returns its message.
 //
-//   state(rec, len) → 0            (runtime stage B; was `emit`) a fact: dag-cbor {event: <a name
-//                                  under the app's>, …fields}. Listed on the step's update
-//                                  (`emitted`), it lands with the step's write when the step ends
-//                                  without error. Nothing comes back: no hash of it. A message to a
-//                                  key: refused (skein next). A step and its in-VM callees only
+//   state(rec, len, out, cap) → n  (runtime stage B; was `emit`) a fact: dag-cbor {event: <a name
+//                                  under the app's>, …fields}. Its content — the map without
+//                                  `event` — is stored under its own hash; listed on the step's
+//                                  update (`emitted`, {name, value: <its link>}), it lands with the
+//                                  step's write when the step ends without error. → the content's
+//                                  ID (its CID). A message to a key: refused (skein next). A step
+//                                  and its in-VM callees only
+//   stateId(name, len, id, len) → 0   (runtime stage B, objects) the fact `name` (under the app's
+//                                  name) whose content is the one `id` names: listed {name, value:
+//                                  id}, nothing put. The ID must have been handed into this step —
+//                                  its thread's opening arrival (`id` of a request or a firing), a
+//                                  `facts` row's `id`, what the step stated — else -1. A step and its
+//                                  in-VM callees only
 //   srv(service, len, path, len, rec, len) → 0   a service request (plan-host-events.md section 9):
 //                                  the kernel states `kernel/srv/<service>/<path>` under its own
-//                                  name, {kind: "event", event, app: "kernel", from: <the calling
-//                                  app>, request: <rec, dag-cbor>}, listed on the step's update as
+//                                  name, its content {from: <the calling app>, request: <rec,
+//                                  dag-cbor>}, listed on the step's update as
 //                                  a stated fact is. No permission check, no answer, no thread.
 //                                  The service is one name segment; the path is not empty. A step
 //                                  and its in-VM callees only; a check, a read or a kernel call: -1
@@ -32,7 +40,8 @@
 //   facts(q, len, out, cap) → n    (runtime stage B; was `events`) the fact index (index.zig
 //                                  `events`): dag-cbor {name: <a name> | prefix: <a name prefix>,
 //                                  after?: {s, i, thread: <thread id>}, limit?, latest?: bool} →
-//                                  dag-cbor [{name, place: {s, i, thread}, record}] newest last (by
+//                                  dag-cbor [{name, place: {s, i, thread}, record, id}] (`record`
+//                                  the content, `id` its ID) newest last (by
 //                                  the instance's step number `s`, then `i`): the facts stated under
 //                                  that name (or every name the prefix starts), strictly after
 //                                  `after`, the last per name with `latest`, the first `limit`. A
@@ -87,8 +96,11 @@ pub const Host = struct {
     /// identity of the signing thread the kernel opens for it when the step ends. No answer in the
     /// step: the launcher waits on the thread. Bound in a step and its in-VM callees only.
     sign: *const fn (imp: *Imports, frame: []const u8) Err![]const u8,
-    /// State a fact: dag-cbor {event: <name>, …}. Nothing comes back.
-    state: *const fn (imp: *Imports, message: []const u8) Err!void,
+    /// State a fact: dag-cbor {event: <name>, …} → its content's ID (CID).
+    state: *const fn (imp: *Imports, message: []const u8) Err![]const u8,
+    /// Runtime stage B (objects): state the fact `name` whose content `id` names (an ID handed into
+    /// the step): listed, nothing put.
+    stateId: *const fn (imp: *Imports, name: []const u8, id: []const u8) Err!void = noStateId,
     /// A service request (plan-host-events.md section 9): the kernel states `kernel/srv/<service>/<path>`
     /// {from: <the calling app>, request: <the record, dag-cbor>}. No answer. Bound in a step and its
     /// in-VM callees only.
@@ -118,6 +130,10 @@ pub const Host = struct {
     /// 0.5.3: end the calling app's one subscription of a function to a name (on.zig).
     off: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void = noOff,
 };
+
+fn noStateId(imp: *Imports, _: []const u8, _: []const u8) Err!void {
+    return imp.failWith("stateId: this host states nothing");
+}
 
 fn noCallAs(imp: *Imports, _: []const u8, _: []const u8, _: []const u8) Err![]const u8 {
     return imp.failWith("callAs: this host makes no named calls");
@@ -182,8 +198,8 @@ pub fn eventsQueryOfValue(q: Value) EventsQueryOf {
     return .{ .ok = out };
 }
 
-/// 0.8.0: a fact the running step emitted, not yet in the index: its name (log.zig indexedName)
-/// and its index in the step's `emitted` (`i`), the record's CID.
+/// 0.8.0: a fact the running step stated, not yet in the index: its name, its index in the step's
+/// `emitted` (`i`), its content's CID.
 pub const PendingFact = struct { name: []const u8, i: i64, record: []const u8 };
 
 /// 0.8.0: the facts the running step emitted so far, at the place its update will give them —
@@ -289,8 +305,9 @@ pub fn eventsRows(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, 
 }
 
 /// The answer of `facts` (and the host's `events` op): the index's rows for the query, each with
-/// its record, as dag-cbor [{name, place: {s, i, thread}, record}] (runtime stage B: no record
-/// hash); 0.8.0: in a step, with the step's own facts so far (`pending`, eventsRows).
+/// its content, as dag-cbor [{name, place: {s, i, thread}, record, id}] (runtime stage B: `record`
+/// the content as stored, `id` its ID — the link the index holds; objects, R3); 0.8.0: in a step,
+/// with the step's own facts so far (`pending`, eventsRows).
 pub fn eventsRead(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery) ![]u8 {
     return eventsReadWith(a, s, q, null);
 }
@@ -324,7 +341,7 @@ pub fn sourceRowsValue(a: std.mem.Allocator, rows: []const storem.SourceRow) !Va
     return .{ .array = out };
 }
 
-fn eventsValueWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, pending: ?Pending) !Value {
+pub fn eventsValueWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, pending: ?Pending) !Value {
     if (q.source != null) return sourceValue(a, s, q);
     const rows = try eventsRows(a, s, q, pending);
     const out = try a.alloc(Value, rows.len);
@@ -338,6 +355,7 @@ fn eventsValueWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery,
         try m.put("place", p.value());
         const b = (try s.bytes(a, r.record)) orelse return error.NotFound;
         try m.put("record", try cbor.decode(a, b));
+        try m.put("id", .{ .cid = r.record });
         o.* = m.value();
     }
     return .{ .array = out };
@@ -400,8 +418,10 @@ pub const Imports = struct {
                 return imp.out(p, try h.launch(imp, class, try imp.alloc.dupe(u8, p.slice(a[2], a[3]) catch return error.OutOfMemory)), a[4], a[5]);
             },
             .sign => return imp.out(p, try h.sign(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
-            .state => {
-                try h.state(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory);
+            .state => return imp.out(p, try h.state(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
+            .stateId => {
+                const name = try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1]));
+                try h.stateId(imp, name, try imp.alloc.dupe(u8, p.slice(a[2], a[3]) catch return error.OutOfMemory));
                 return 0;
             },
             .srv => {
