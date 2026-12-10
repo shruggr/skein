@@ -1240,14 +1240,18 @@ test "skein next: a signed request (signed scheme) is admitted, its sender the p
     const b = try bodyOf(a, c.answer);
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(b.get("caller")).?);
     try testing.expectEqualStrings("/user", Value.str(b.get("path")).?);
-    // The entry: {request, door: {principal, scheme, row, checks}}, after the tip.
+    // The entry: {request, door: {principal, scheme, row, checks}}, after the tip; `row` a link to
+    // the row's block, the one its `kernel/route/…` statement links.
     const e = (try w.store().get(a, c.entry)).?;
     try testing.expect(logm.isLogEntry(e));
     try testing.expectEqualSlices(u8, before, Value.cidOf(e.get("prev")).?);
     const d = e.get("door").?;
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(d.get("principal")).?);
     try testing.expectEqualStrings("signed", Value.str(d.get("scheme")).?);
-    try testing.expectEqualStrings("/user", Value.str(d.get("row").?.get("path")).?);
+    const row_c = Value.cidOf(d.get("row")).?;
+    try testing.expectEqualStrings("/user", Value.str((try w.store().get(a, row_c)).?.get("path")).?);
+    const rn = try logm.routeFactName(a, dispatch.rowOf((try w.store().get(a, row_c)).?).?);
+    try testing.expectEqualSlices(u8, row_c, (try w.store().events(a, .{ .name = rn, .latest = true }))[0].record);
     // A bad signature: refused, nothing written.
     const good = try signedBy(a, kk().stranger, "/user", "hi", "n2");
     var tm = cbor.MapBuilder.init(a);
@@ -1383,7 +1387,7 @@ test "skein next (K2-3): the host names where the route starts — brc104 over /
     // The handler sees the route.
     try testing.expectEqualStrings("/admin", Value.str((try bodyOf(a, c.answer)).get("path")).?);
     const e = (try w.store().get(a, c.entry)).?;
-    try testing.expectEqualStrings("/admin", Value.str(e.get("door").?.get("row").?.get("path")).?);
+    try testing.expectEqualStrings("/admin", Value.str((try w.store().get(a, Value.cidOf(e.get("door").?.get("row")).?)).?.get("path")).?);
     try testing.expectEqual(@as(i128, 3), Value.intOf(e.get("door").?.get("base")).?);
     // The record keeps the path as signed.
     try testing.expectEqualStrings("/@t/admin", Value.str((try w.store().get(a, Value.cidOf(e.get("request")).?)).?.get("payload").?.get("path")).?);

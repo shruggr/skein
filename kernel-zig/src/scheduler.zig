@@ -1186,7 +1186,8 @@ pub const Runtime = struct {
         if (principal) |p| try d.put("principal", .{ .bytes = p });
         try d.put("scheme", ready.get("scheme"));
         if (base > 0) try d.put("base", cbor.int(base));
-        try d.put("row", row_v);
+        // The row as matched, a link to its block (the block its `kernel/route/…` statement links).
+        try d.put("row", cbor.cidv(try rt.store.put(a, row_v)));
         try d.put("checks", ready.get("checks") orelse Value{ .array = &.{} });
         try d.put("passed", passed);
         if (blocks.items.len > 0) try d.put("blocks", .{ .array = blocks.items });
@@ -1320,7 +1321,7 @@ pub const Runtime = struct {
         var waiting: ?[]const u8 = null;
         var vars: ?Value = null;
         const door = e.get("door") orelse @as(Value, .null);
-        const row: ?dispatch.Row = if (door.get("row")) |r| dispatch.rowOf(r) else null;
+        const row = try rt.doorRow(a, door);
         if (e.get("genesis") != null) {
             method = "kernel.genesis";
         } else {
@@ -1999,7 +2000,7 @@ pub const Runtime = struct {
         }
         if (!std.mem.startsWith(u8, method, "kernel.")) return error.NoSuchOperation;
         const op = method["kernel.".len..];
-        const row = dispatch.rowOf(door.get("row") orelse .null) orelse return error.BadEntry;
+        const row = (try rt.doorRow(a, door)) orelse return error.BadEntry;
         const done = try rt.kernelOp(a, op, payload, Value.bytesOf(door.get("principal")), ctx.cid, row, &said, tick);
         const end = try rt.doneEnd(a, try (try kernelAnswer(a, done)).value(a));
         try rt.kernelOpWrite(a, op, done, by);
@@ -2199,12 +2200,18 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ threads
 
+    /// The row an entry's `door` links (`door.row`, a link to the row's block), or null: none.
+    fn doorRow(rt: *Runtime, a: std.mem.Allocator, door: Value) !?dispatch.Row {
+        const c = Value.cidOf(door.get("row")) orelse return null;
+        return dispatch.rowOf(try rt.getOrNotFound(a, c));
+    }
+
     /// The program an opening names; an opening that names none (a row whose handler named no
     /// program of its app when its entry was committed) fails its handler step with today's words.
     fn programOf(rt: *Runtime, a: std.mem.Allocator, o: Value) !Value {
         const pc = Value.cidOf(o.get("program")) orelse {
             const e = rt.store.getOpt(a, Value.cidOf(o.get("answers")) orelse "") orelse return rt.failf(a, "the thread's opening names no program", .{});
-            const row = dispatch.rowOf((e.get("door") orelse @as(Value, .null)).get("row") orelse .null);
+            const row = try rt.doorRow(a, e.get("door") orelse .null);
             const h = (if (row) |r| r.handler else null) orelse return rt.failf(a, "the row has no handler", .{});
             return rt.failf(a, "{s}: no such function", .{h});
         };

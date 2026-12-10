@@ -36,6 +36,7 @@ import (
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/host"
@@ -87,7 +88,15 @@ func TestOnboard(t *testing.T) {
 		// another key, unsigned, each race's loser).
 		regs := 0
 		for _, x := range e.entriesAfter(obHandle, -1) {
-			if row, _ := x.door()["row"].(map[string]any); row["path"] == "/account/register" {
+			link, isLink := x.door()["row"].(cid.Cid) // a link to the row's block
+			if !isLink {
+				continue
+			}
+			var row map[string]any
+			e.view(obHandle, func(c *pool.Call, ok func(kernel.Reply, error) any) {
+				row, _ = ok(c.Op("get", link)).(map[string]any)
+			})
+			if row["path"] == "/account/register" {
 				regs++
 			}
 		}

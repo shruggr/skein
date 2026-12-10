@@ -29,7 +29,8 @@
 // A row's key is (`path`, `prefix`) for request and read rows together — one path takes one row —
 // and `name` for event rows. Stage S5: the table is facts a kernel step states, one name per key
 // (log.zig routeFactName) — `kernel/route/path/<path, hex>`, `kernel/route/prefix/<path, hex>`,
-// `kernel/route/event/<name, hex>` — its content the row itself, or `{removed: <the row removed>}`.
+// `kernel/route/event/<name, hex>` — its content the row itself (an entry's `door.row` links the
+// same block), or `{removed: <the row removed>}`.
 // A change is stated only when it changes the name's latest statement (`set`): an add of the row the
 // name holds already, a remove of a name holding none, state nothing. The table is every statement under `kernel/route/`, in version order, folded by name
 // (`current`): a row replaces its name's row in place, else comes last; a removal deletes it. The

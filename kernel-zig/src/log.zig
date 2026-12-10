@@ -10,7 +10,8 @@
 //            and its stamp (`time`), COMMIT assigns `prev` from its tip and raises `time` to the tip's
 //            when it is behind. The genesis (no prev) is the host's (`append`).
 //   door     what CHECK established, so a replay never needs the signer or a re-verification:
-//            {principal?: bytes(33), scheme?: text, base?: uint, row: <the matched row>, checks:
+//            {principal?: bytes(33), scheme?: text, base?: uint, row: <link to the matched row's
+//            block, the block its `kernel/route/…` statement links>, checks:
 //            [<names that ran>], blocks?: [<cids the checks stored>], tx?: {beef: <cid>, txid:
 //            bytes(32)}, read?: {source, name, version: bytes, cid}, relied?: [{source, name,
 //            version: bytes, cid}], received?: <cid>, unique?: <cid>}. `unique` (WP-K12): a signed request's
