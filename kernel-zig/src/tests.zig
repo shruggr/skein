@@ -27,6 +27,7 @@ test {
     _ = @import("authfetch.zig");
     _ = @import("auth.zig");
     _ = @import("grants.zig");
+    _ = @import("on.zig");
     _ = @import("boot_rules.zig");
 }
 

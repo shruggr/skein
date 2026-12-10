@@ -20,6 +20,7 @@ const signer = @import("signer.zig");
 const session = @import("session.zig");
 const dispatch = @import("dispatch.zig");
 const heads = @import("heads.zig");
+const onm = @import("on.zig");
 const brc100 = @import("brc100");
 const chain_peer = @import("chain_peer.zig");
 const chainlib = @import("chain");
@@ -7042,5 +7043,60 @@ test "subscriptions: a step that subscribes and then fails subscribes nothing" {
     const n = try w.mark();
     _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "b2"));
     try expectClasses(&.{}, try reactionsTo(w, n, "next/ping"));
+    try w.expectReplayAndRebuildSame();
+}
+
+/// A step's `on` / `off` (a /listen/<path> request with `name` as its body): its step's `stated`.
+fn onStated(w: *World, path: []const u8, name: []const u8, nonce: []const u8) ![]const Value {
+    const c = try w.arrive(try signedBy(w.a(), kk().stranger, path, name, nonce));
+    try testing.expectEqualStrings("finished", c.state);
+    return (try lastOf(w.store(), w.a(), c.thread.?)).get("stated").?.array;
+}
+
+test "stage S6: a subscription is a fact the step stated — kernel/on/<hex>/<hex app>/<hex role>/<hex fn> {on}, in its `stated`, only when it changes; a failed step states none; heard like any statement" {
+    const w = try subWorld(&.{ "off", "onbad" });
+    defer w.deinit();
+    const a = w.a();
+    const name = try logm.onFactName(a, "next/ping", "listen", "listen", "heard");
+    try testing.expectEqualStrings("kernel/on/6e6578742f70696e67/6c697374656e/6c697374656e/6865617264", name);
+    // on: one statement {on: true}, at the step's tick, position 1.
+    const st1 = try onStated(w, "/listen/on", "next/ping", "s1");
+    try testing.expectEqual(@as(usize, 1), st1.len);
+    try testing.expectEqualStrings(name, logm.itemOf(st1[0]).?.name);
+    try testing.expectEqual(true, (try w.store().get(a, logm.itemOf(st1[0]).?.value)).?.get("on").?.bool);
+    var rows = try factsNamed(w, name);
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqual(@as(i64, 1), rows[0].version.i);
+    // A repeat `on`: nothing stated.
+    try testing.expectEqual(@as(usize, 0), (try onStated(w, "/listen/on", "next/ping", "s2")).len);
+    // off: {on: false}.
+    const st3 = try onStated(w, "/listen/off", "next/ping", "s3");
+    try testing.expectEqual(@as(usize, 1), st3.len);
+    try testing.expectEqual(false, (try w.store().get(a, logm.itemOf(st3[0]).?.value)).?.get("on").?.bool);
+    // An `off` of none: nothing stated.
+    try testing.expectEqual(@as(usize, 0), (try onStated(w, "/listen/off", "next/ping", "s4")).len);
+    // on again: a newer statement.
+    try testing.expectEqual(@as(usize, 1), (try onStated(w, "/listen/on", "next/ping", "s5")).len);
+    rows = try factsNamed(w, name);
+    try testing.expectEqual(@as(usize, 3), rows.len);
+    try testing.expect(rows[1].version.order(rows[2].version) == .lt);
+    try testing.expectEqual(@as(usize, 1), (try onm.subscribers(a, w.store(), "next/ping")).len);
+    // A step that subscribes and then fails states none.
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/listen/onbad", "next/other", "s6"));
+    try testing.expectEqual(@as(usize, 0), (try factsNamed(w, try logm.onFactName(a, "next/other", "listen", "listen", "heard"))).len);
+    try testing.expectEqual(@as(usize, 0), (try onm.subscribers(a, w.store(), "next/other")).len);
+    // Heard like any statement: `listen` hears next's subscription being made.
+    const nexts = try logm.onFactName(a, "next/ping", "next", "main", "onping");
+    try listenOn(w, nexts, "s7");
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/on", "", "s8"));
+    const heard = try factsNamed(w, "listen/heard");
+    try testing.expectEqual(@as(usize, 1), heard.len);
+    try testing.expectEqualStrings(nexts, Value.str((try w.store().get(a, heard[0].record)).?.get("box")).?);
+    const subs = try onm.subscribers(a, w.store(), "next/ping");
+    try testing.expectEqual(@as(usize, 2), subs.len);
+    try testing.expectEqualStrings("listen", subs[0].app);
+    try testing.expectEqualStrings("next", subs[1].app);
+    try testing.expectEqualStrings("main", subs[1].role);
+    try testing.expectEqualStrings("onping", subs[1].func);
     try w.expectReplayAndRebuildSame();
 }

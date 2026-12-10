@@ -580,15 +580,10 @@ test "index (stage S2, the one guard): every write holds the latest `kernel/step
     try std.testing.expectEqualSlices(u8, e0, fresh2.ptr().?);
 }
 
-/// An `on` chain's update: `op` ("on" | "off") of app `app`'s fn `func` for `name`.
-fn onUpd(a: std.mem.Allocator, at: i64, op: []const u8, name: []const u8, func: []const u8) !Value {
+/// A head chain's update leaving the head naming no tree.
+fn headNone(a: std.mem.Allocator, at: i64) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("at", cbor.int(at));
-    try m.put("op", cbor.string(op));
-    try m.put("name", cbor.string(name));
-    try m.put("app", cbor.string("x"));
-    try m.put("role", cbor.string("user"));
-    try m.put("fn", cbor.string(func));
     return m.value();
 }
 
@@ -601,26 +596,23 @@ test "index: a write's own reads — the overlay over the store's keys: a put, a
     const ix = try index.Index.init(std.testing.allocator, mem.backend(), false);
     defer ix.deinit();
     const s = ix.store();
-    // Five steps committed, each stating x/a; two subscriptions to x/a.
+    // Five steps committed, each stating x/a; two heads naming trees.
     const t = try putV(s, a, try thread(a, 1, "t"));
     const e = try entry(a, s, 1);
     var vs: [6][]u8 = undefined;
     for (&vs, 0..) |*v, i| v.* = try putV(s, a, try evRec(a, "a", @intCast(i)));
     for (vs[0..5]) |v| _ = try step(a, s, t, e, &.{item("x/a", v)});
-    var o = cbor.MapBuilder.init(a);
-    try o.put("kind", cbor.string("on"));
-    const on = try s.chainOpen(a, o.value());
-    _ = try s.chainAppend(a, on, try onUpd(a, 1, "on", "x/a", "f1"));
-    _ = try s.chainAppend(a, on, try onUpd(a, 2, "on", "x/a", "f2"));
+    const h1 = try s.chainOpen(a, try headOrigin(a, "x/h1"));
+    const h2 = try s.chainOpen(a, try headOrigin(a, "x/h2"));
+    _ = try s.chainAppend(a, h1, try headUpd(a, 1, vs[0]));
+    _ = try s.chainAppend(a, h2, try headUpd(a, 2, vs[1]));
     try s.commit();
-    // This write: a sixth step (keys put); f1's subscription ended (a key deleted), f3's made.
+    // This write: a sixth step (keys put); x/h1 left naming none (a key deleted), x/h2 moved.
     _ = try step(a, s, t, e, &.{item("x/a", vs[5])});
-    _ = try s.chainAppend(a, on, try onUpd(a, 3, "off", "x/a", "f1"));
-    _ = try s.chainAppend(a, on, try onUpd(a, 4, "on", "x/a", "f3"));
-    const subs = try s.subscribers(a, "x/a");
-    try std.testing.expectEqual(@as(usize, 2), subs.len);
-    try std.testing.expectEqualStrings("f2", subs[0].func);
-    try std.testing.expectEqualStrings("f3", subs[1].func);
+    _ = try s.chainAppend(a, h1, try headNone(a, 3));
+    _ = try s.chainAppend(a, h2, try headUpd(a, 4, vs[2]));
+    try std.testing.expect((try s.headTree(a, "x/h1")) == null);
+    try std.testing.expectEqualSlices(u8, vs[2], (try s.headTree(a, "x/h2")).?);
     // The latest (a reverse read) is the write's; a limit and `after` read over both.
     try std.testing.expectEqualSlices(u8, vs[5], (try s.events(a, .{ .name = "x/a", .latest = true }))[0].record);
     const all = try s.events(a, .{ .name = "x/a" });
@@ -632,10 +624,8 @@ test "index: a write's own reads — the overlay over the store's keys: a put, a
     s.rollback();
     try std.testing.expectEqual(@as(usize, 5), (try s.events(a, .{ .name = "x/a" })).len);
     try std.testing.expectEqualSlices(u8, vs[4], (try s.events(a, .{ .name = "x/a", .latest = true }))[0].record);
-    const back = try s.subscribers(a, "x/a");
-    try std.testing.expectEqual(@as(usize, 2), back.len);
-    try std.testing.expectEqualStrings("f1", back[0].func);
-    try std.testing.expectEqualStrings("f2", back[1].func);
+    try std.testing.expectEqualSlices(u8, vs[0], (try s.headTree(a, "x/h1")).?);
+    try std.testing.expectEqualSlices(u8, vs[1], (try s.headTree(a, "x/h2")).?);
 }
 
 test "index (stage S2): rebuildStart clears the keys in one write, `log` kept, no step held; the entries' steps stated again, each write its own, come to the same keys; a writer opened midway finds the latest step" {

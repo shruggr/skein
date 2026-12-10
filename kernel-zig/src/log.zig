@@ -194,6 +194,22 @@ pub fn serviceFactName(a: std.mem.Allocator, caller: []const u8, service: []cons
 /// sender, the claimant, is the entry's `door.principal`; its body, the request's).
 pub const CLAIM_FACT = "kernel/claim";
 
+/// A subscription (on.zig) is a fact the step that called `on` / `off` stated:
+/// `kernel/on/<fact name, hex>/<app, hex>/<role, hex>/<fn, hex>`, its content {on: bool}. Every
+/// part hex: each may hold a `/` (a fact name is a slash path; an app is what a head name allows;
+/// a role and a fn any bytes), and the name is read back into its parts.
+pub const ON_FACTS = "kernel/on/";
+
+/// `kernel/on/<fact name, hex>/` (the names of every subscription to the fact name).
+pub fn onFactsOf(a: std.mem.Allocator, name: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ ON_FACTS, try hexOf(a, name), "/" });
+}
+
+/// `kernel/on/<fact name, hex>/<app, hex>/<role, hex>/<fn, hex>`.
+pub fn onFactName(a: std.mem.Allocator, name: []const u8, app: []const u8, role: []const u8, func: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ try onFactsOf(a, name), try hexOf(a, app), "/", try hexOf(a, role), "/", try hexOf(a, func) });
+}
+
 fn hexOf(a: std.mem.Allocator, b: []const u8) ![]u8 {
     const out = try a.alloc(u8, b.len * 2);
     const digits = "0123456789abcdef";

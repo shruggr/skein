@@ -7,17 +7,18 @@
 //                   same two arguments as `on`); its other subscriptions to `name` stay
 //
 // No manifest entry, no permission, no filters, no prefix, no history: a subscription hears the
-// facts that land after it exists. Kernel state, replayable: one chain, origin {kind: "on"}, whose
-// updates are the calls as the steps made them —
+// facts that land after it exists. A subscription is a fact the step that made the call stated (in
+// its `said`, landing with it; a step that fails states none):
 //
-//   {op: "on", name, app, role, fn, thread, input, at}
-//   {op: "off", name, app, role, fn, thread, input, at}
+//   kernel/on/<the fact name, hex>/<app, hex>/<role, hex>/<fn, hex>    {on: true} | {on: false}
 //
-// — and the index's `on` map (index.zig: name ‖ 0 ‖ the update's seq → the update) is that chain
-// applied in order: an `on` puts its update at its key, an `off` deletes the key under the name
-// whose update names the same app, role and fn. So the subscriptions to a name, in key order, are in the order they
-// were made. A fact (log.zig indexedName; the kernel's own `kernel/request/…` and `kernel/thread/…` too,
-// design 2e) steps each, the scheduler's one launching path `launchFor`.
+// (log.zig onFactName) — stated only when it changes the subscription: an `on` the app already has
+// (that name's latest statement, the step's own first, is {on: true}) or an `off` of one it does not
+// have states nothing. The subscriptions to a name are one lookup: the names under
+// `kernel/on/<the fact name, hex>/`, each name's latest statement, those {on: true}, in the order of
+// those statements' versions — the order they were made (a repeat `on` keeps its place; `off` then
+// `on` comes last). A fact (the kernel's own `kernel/…` too, design 2e) steps each, the scheduler's one
+// launching path `launchFor`.
 //
 // The step model: `on` always names a class (an empty one is refused); no thread rests on a
 // fact's name.
@@ -25,58 +26,61 @@ const std = @import("std");
 const cbor = @import("cbor");
 const storem = @import("store.zig");
 const heads = @import("heads.zig");
+const logm = @import("log.zig");
+const program = @import("program.zig");
 const Value = cbor.Value;
 const Store = storem.Store;
 
-pub const KIND = "on";
+/// One subscription: the app, its program's role and the function (a class).
+pub const Sub = struct { app: []const u8, role: []const u8, func: []const u8 };
 
-pub const Op = enum { on, off };
-
-/// One subscription as the `on` map holds it (the update its key names).
-pub const Sub = struct { name: []const u8, app: []const u8, role: []const u8, func: []const u8, seq: i64 };
-
-fn originValue(a: std.mem.Allocator) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("kind", cbor.string(KIND));
-    return m.value();
-}
-
-pub fn origin(a: std.mem.Allocator) ![]u8 {
-    return cbor.cidOfValue(a, try originValue(a));
-}
-
-/// A subscription from its update ({op: "on", name, app, role, fn}), or null.
-pub fn subOf(u: Value, seq: i64) ?Sub {
-    if (!std.mem.eql(u8, Value.str(u.get("op")) orelse "", "on")) return null;
-    return .{
-        .name = Value.str(u.get("name")) orelse return null,
-        .app = Value.str(u.get("app")) orelse return null,
-        .role = Value.str(u.get("role")) orelse return null,
-        .func = Value.str(u.get("fn")) orelse return null,
-        .seq = seq,
+/// Whether a subscription's statement says it is on.
+fn isOn(a: std.mem.Allocator, s: Store, c: []const u8) !bool {
+    const v = (try s.get(a, c)) orelse return error.NotFound;
+    return switch (v.get("on") orelse return error.BadIndex) {
+        .bool => |b| b,
+        else => error.BadIndex,
     };
 }
 
-pub const By = struct { thread: ?[]const u8, input: []const u8, at: i64 };
+/// A subscription's name, after `kernel/on/<the fact name, hex>/`, read back into its parts.
+fn subOf(a: std.mem.Allocator, tail: []const u8) !Sub {
+    var parts: [3][]u8 = undefined;
+    var it = std.mem.splitScalar(u8, tail, '/');
+    for (&parts) |*p| {
+        const h = it.next() orelse return error.BadIndex;
+        if (h.len % 2 != 0) return error.BadIndex;
+        p.* = try a.alloc(u8, h.len / 2);
+        _ = std.fmt.hexToBytes(p.*, h) catch return error.BadIndex;
+    }
+    if (it.next() != null) return error.BadIndex;
+    return .{ .app = parts[0], .role = parts[1], .func = parts[2] };
+}
 
-/// Apply one call; the update written, or null when it changes nothing (an `on` the app already
-/// has — same name, role and fn — or an `off` of a subscription the app does not have).
-pub fn apply(a: std.mem.Allocator, s: Store, op: Op, name: []const u8, app: []const u8, role: []const u8, func: []const u8, by: By) !?[]u8 {
-    const now = try s.subscribers(a, name);
-    var has = false;
-    for (now) |x| has = has or (std.mem.eql(u8, x.app, app) and std.mem.eql(u8, x.role, role) and std.mem.eql(u8, x.func, func));
-    if (has == (op == .on)) return null;
-    const o = try s.chainOpen(a, try originValue(a));
+/// The subscriptions to `name` exactly: each name under `kernel/on/<name, hex>/` whose latest
+/// statement is {on: true}, in the order of those statements' versions.
+pub fn subscribers(a: std.mem.Allocator, s: Store, name: []const u8) ![]Sub {
+    const prefix = try logm.onFactsOf(a, name);
+    var out = std.array_list.Managed(Sub).init(a);
+    for (try s.events(a, .{ .name = prefix, .prefix = true, .latest = true })) |r| {
+        if (!try isOn(a, s, r.record)) continue;
+        try out.append(try subOf(a, r.name[prefix.len..]));
+    }
+    return out.items;
+}
+
+/// An `on` (`on` true) or `off` of the app's `fn` (of its program `role`) for `name`, by a step:
+/// stated {on} in the step's `said` when that changes what the subscription's latest statement (the
+/// step's own first; none: off) says. Whether it changed.
+pub fn set(a: std.mem.Allocator, s: Store, said: *program.Said, tick: i64, name: []const u8, app: []const u8, role: []const u8, func: []const u8, on: bool) !bool {
+    const n = try logm.onFactName(a, name, app, role, func);
+    const rows = try program.eventsRows(a, s, .{ .name = n, .latest = true }, said.pending(tick));
+    const now = if (rows.len == 0) false else try isOn(a, s, rows[rows.len - 1].record);
+    if (now == on) return false;
     var m = cbor.MapBuilder.init(a);
-    try m.put("op", cbor.string(@tagName(op)));
-    try m.put("name", cbor.string(name));
-    try m.put("app", cbor.string(app));
-    try m.put("role", cbor.string(role));
-    try m.put("fn", cbor.string(func));
-    try m.put("thread", cbor.optCid(by.thread));
-    try m.put("input", cbor.cidv(by.input));
-    try m.put("at", cbor.int(by.at));
-    return try s.chainAppend(a, o, m.value());
+    try m.put("on", .{ .bool = on });
+    _ = try said.list(n, try s.put(a, m.value()));
+    return true;
 }
 
 /// The class a call names — "<role>.<class>", or "<class>" when the app's record names one
@@ -108,4 +112,25 @@ pub fn programsOf(a: std.mem.Allocator, s: Store, app: []const u8) !?Value {
     const ar = s.getOpt(a, root) orelse return null;
     if (!std.mem.eql(u8, Value.str(ar.get("kind")) orelse "", "app")) return null;
     return ar.get("programs");
+}
+
+test "a subscription's name: every part hex, read back whole — a `/`, a dot, a space or a NUL in a part, an empty app; a name not of the shape is error.BadIndex" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings(
+        "kernel/on/6e6578742f70696e67/6c697374656e/6c697374656e/6865617264",
+        try logm.onFactName(a, "next/ping", "listen", "listen", "heard"),
+    );
+    const prefix = try logm.onFactsOf(a, "a/b");
+    try std.testing.expectEqualStrings("kernel/on/612f62/", prefix);
+    const n = try logm.onFactName(a, "a/b", "", "r/o.l e", "f\x00n/x");
+    try std.testing.expect(std.mem.startsWith(u8, n, prefix));
+    try std.testing.expectEqualStrings("kernel/on/612f62//722f6f2e6c2065/66006e2f78", n);
+    const sub = try subOf(a, n[prefix.len..]);
+    try std.testing.expectEqualStrings("", sub.app);
+    try std.testing.expectEqualStrings("r/o.l e", sub.role);
+    try std.testing.expectEqualStrings("f\x00n/x", sub.func);
+    for ([_][]const u8{ "6162/6364", "6162/6364/6566/6768", "616/6364/6566", "zz/6364/6566" }) |bad|
+        try std.testing.expectError(error.BadIndex, subOf(a, bad));
 }

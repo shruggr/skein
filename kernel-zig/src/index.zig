@@ -6,9 +6,9 @@
 // are prefix-free in binary, so concatenations of them split unambiguously; strings are
 // uvarint-length-prefixed). The value is dag-cbor (null for the maps that only hold keys):
 //
-//   c chains    origin                     → {tip, seq, kind?}   (the tip of each of the head,
-//                                                                dispatch and `on` chains; threads are no
-//                                                                chains: their steps are facts)
+//   c chains    origin                     → {tip, seq}          (the tip of each of the head and
+//                                                                dispatch chains; threads are no chains:
+//                                                                their steps are facts)
 //   h heads     name                       → tree CID            (named heads)
 //   v events    name ‖ 0 ‖ tick ‖ i        → content CID         (the facts: every statement, keyed by
 //                                                                its name (raw bytes, then a 0) and its
@@ -20,10 +20,6 @@
 //                                                                `stated`, in order); the value links the
 //                                                                content, so one content under many names
 //                                                                is one block)
-//   o on        name ‖ 0 ‖ seq             → update CID          (0.5.2: the subscriptions the steps made,
-//                                                                on.zig — an `on` puts its update at the name
-//                                                                and its seq, an `off` deletes every key under
-//                                                                the name whose update names its app)
 //   m meta      "format"                   → 27                  (this index's format)
 //
 // Every map is a function of the log: two runtimes
@@ -59,7 +55,6 @@ const std = @import("std");
 const cbor = @import("cbor");
 const storem = @import("store.zig");
 const logm = @import("log.zig");
-const onm = @import("on.zig");
 const Value = cbor.Value;
 
 /// What the index needs of a store: blocks by CID, named pointers, and ordered keys.
@@ -145,7 +140,6 @@ pub const Map = enum(u8) {
     chains,
     heads,
     events,
-    on,
     meta,
 
     /// The map's tag: the first byte of each of its keys.
@@ -154,16 +148,15 @@ pub const Map = enum(u8) {
             .chains => 'c',
             .heads => 'h',
             .events => 'v',
-            .on => 'o',
             .meta => 'm',
         };
     }
 };
 
-/// The store format this kernel writes (see the header): the maps `c`, `h`, `v`, `o`, `m`; every
+/// The store format this kernel writes (see the header): the maps `c`, `h`, `v`, `m`; every
 /// step stated under `kernel/step` and `kernel/thread/<T>` at its version (tick, 0), its statements
 /// at (tick, 1, 2, …) — the commit step's `kernel/request`, `kernel/unique`, `kernel/taken`, a wait's
-/// `kernel/await/<S>`; `c` the tips of the head, dispatch and `on` chains only; an app's files git
+/// `kernel/await/<S>`; `c` the tips of the head and dispatch chains only; an app's files git
 /// trees at heads `<app>/<head>`; the one pointer `log`. A store in any other format is refused
 /// (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
 pub const FORMAT: i64 = 27;
@@ -571,55 +564,18 @@ pub const Index = struct {
         if (Value.cidOf(tip.get("tree"))) |t| try ix.mapPut(.heads, k, .{ .cid = t }) else try ix.mapDel(.heads, k);
     }
 
-    fn chainValue(a: std.mem.Allocator, tip: []const u8, seq: i64, kind: ?[]const u8) !Value {
+    fn chainValue(a: std.mem.Allocator, tip: []const u8, seq: i64) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("tip", .{ .cid = tip });
         try m.put("seq", cbor.int(seq));
-        try m.put("kind", cbor.optStr(kind));
         return m.value();
     }
 
     /// register(): the chain at its origin. false if already there.
-    fn register(ix: *Index, a: std.mem.Allocator, cid: []const u8, o: Value) !bool {
+    fn register(ix: *Index, a: std.mem.Allocator, cid: []const u8) !bool {
         if (try ix.mapGet(a, .chains, cid) != null) return false;
-        try ix.mapPut(.chains, cid, try chainValue(a, cid, 0, Value.str(o.get("kind"))));
+        try ix.mapPut(.chains, cid, try chainValue(a, cid, 0));
         return true;
-    }
-
-    /// 0.5.2: an update of the {kind: "on"} chain into the `on` map (on.zig): an `on` at
-    /// name ‖ 0 ‖ seq, an `off` (0.5.3) deleting the name's key whose update names the same app,
-    /// role and fn.
-    fn writeOn(ix: *Index, a: std.mem.Allocator, origin: []const u8, seq: i64, cid: []const u8, u: Value) !void {
-        const row = (try ix.mapGet(a, .chains, origin)) orelse return;
-        if (!std.mem.eql(u8, Value.str(row.get("kind")) orelse "", onm.KIND)) return;
-        const name = Value.str(u.get("name")) orelse return;
-        const app = Value.str(u.get("app")) orelse return;
-        const op = Value.str(u.get("op")) orelse return;
-        if (std.mem.eql(u8, op, "on")) return ix.mapPut(.on, try cat(a, .{ name, &[_]u8{0}, seq }), .{ .cid = cid });
-        if (!std.mem.eql(u8, op, "off")) return;
-        const role = Value.str(u.get("role")) orelse return;
-        const func = Value.str(u.get("fn")) orelse return;
-        for (try ix.scanPrefix(a, .on, try cat(a, .{ name, &[_]u8{0} }))) |kv| {
-            const uc = Value.cidOf(kv.value) orelse continue;
-            const was = try ix.blockValue(a, uc);
-            if (std.mem.eql(u8, Value.str(was.get("app")) orelse "", app) and
-                std.mem.eql(u8, Value.str(was.get("role")) orelse "", role) and
-                std.mem.eql(u8, Value.str(was.get("fn")) orelse "", func)) try ix.mapDel(.on, kv.key);
-        }
-    }
-
-    /// 0.5.2: the subscriptions to `name` exactly, in key order (the order they were made).
-    pub fn subscribersOf(ix: *Index, a: std.mem.Allocator, name: []const u8) ![]storem.Subscriber {
-        const s = ix.scratch();
-        const prefix = try cat(s, .{ name, &[_]u8{0} });
-        var out = std.array_list.Managed(storem.Subscriber).init(a);
-        for (try ix.scanPrefix(s, .on, prefix)) |kv| {
-            if (kv.key.len != prefix.len + 8) continue;
-            const uc = Value.cidOf(kv.value) orelse return error.BadIndex;
-            const sub = onm.subOf(try ix.blockValue(s, uc), readBe64(kv.key[prefix.len..][0..8])) orelse return error.BadIndex;
-            try out.append(.{ .app = try a.dupe(u8, sub.app), .role = try a.dupe(u8, sub.role), .func = try a.dupe(u8, sub.func), .seq = sub.seq });
-        }
-        return out.items;
     }
 
     /// A version as the event index orders it: tick ‖ i (numbers as every map's).
@@ -740,8 +696,7 @@ pub const Index = struct {
 
     /// move(): the chain's tip is now `tip` (at `seq`); the maps that follow tips follow.
     fn move(ix: *Index, a: std.mem.Allocator, origin: []const u8, o: Value, old_tip: []const u8, tip: []const u8, seq: i64) !void {
-        const kind = Value.str(o.get("kind"));
-        try ix.mapPut(.chains, origin, try chainValue(a, tip, seq, kind));
+        try ix.mapPut(.chains, origin, try chainValue(a, tip, seq));
         if (std.mem.eql(u8, old_tip, tip)) return;
         if (isKind(o, "head")) try ix.moveHead(a, o, try ix.blockValue(a, tip));
     }
@@ -771,7 +726,6 @@ pub const Index = struct {
         .events = eventsFn,
         .sourceEvents = sourceEventsFn,
         .chainPart = chainPartFn,
-        .subscribers = subscribersFn,
         .replay = replayFn,
     };
 
@@ -814,10 +768,6 @@ pub const Index = struct {
         const rows = try ix.range(s, .events, prefix, try successor(s, prefix), 1, false);
         if (rows.len == 0) return null;
         return try a.dupe(u8, Value.cidOf(rows[0].value) orelse return error.BadIndex);
-    }
-
-    fn subscribersFn(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![]storem.Subscriber {
-        return self(ctx).subscribersOf(a, name);
     }
 
     fn eventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror![]storem.EventRow {
@@ -866,7 +816,7 @@ pub const Index = struct {
     fn chainOpenFn(ctx: *anyopaque, a: std.mem.Allocator, origin: Value) anyerror![]u8 {
         const ix = self(ctx);
         const cid = try ix.putValue(a, origin);
-        _ = try ix.register(ix.scratch(), cid, origin);
+        _ = try ix.register(ix.scratch(), cid);
         return cid;
     }
 
@@ -884,7 +834,6 @@ pub const Index = struct {
         try m.put("seq", .{ .int = seq });
         const update = m.value();
         const cid = try ix.putValue(a, update);
-        try ix.writeOn(s, origin, seq, cid, update);
         try ix.move(s, origin, try ix.blockValue(s, origin), tip, cid, seq);
         return cid;
     }

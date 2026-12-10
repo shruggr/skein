@@ -2105,7 +2105,7 @@ pub const Runtime = struct {
     /// started on {firing: {name, value: <the content's link>}}), in the order they were made, under
     /// the entry `ctx`.
     fn launchFor(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, f: Fact) !void {
-        for (try rt.store.subscribers(a, f.name)) |sub| {
+        for (try onm.subscribers(a, rt.store, f.name)) |sub| {
             if (rt.stopped) return;
             const ps = try onm.programsOf(a, rt.store, sub.app);
             const prog = (if (ps) |x| if (x == .map) Value.cidOf(x.get(sub.role)) else null else null) orelse {
@@ -2305,8 +2305,6 @@ pub const Runtime = struct {
         handed: std.StringHashMap(void),
         /// The step's tick (its statements' version `tick`).
         tick: i64,
-        /// 0.5.2: the `on` / `off` calls the step made, in order (on.zig): kept when it ends without error.
-        ons: std.array_list.Managed(OnCall),
         /// For in-VM calls (#40): the step's host and services, and how deep the calls nest.
         host: ?*const program.Host = null,
         svc: ?*wasi.Services = null,
@@ -2508,7 +2506,6 @@ pub const Runtime = struct {
             .said = .init(a),
             .handed = .init(a),
             .tick = tick,
-            .ons = .init(a),
         };
         // R3: the thread's own opening arrival link is taken on every step of it.
         if (openingLink(o)) |c| try st.handed.put(c, {});
@@ -2600,16 +2597,12 @@ pub const Runtime = struct {
         }
         const errored = failure != null;
         const waiting = !errored and end_out == .wait;
-        // Q-T5: a failed step lands nothing — its launches, statements, head moves and `on` calls dropped.
+        // Q-T5: a failed step lands nothing — its launches, statements (its subscriptions among them) and head moves dropped.
         if (!errored) for (st.children.items) |c| {
             _ = try rt.store.put(a, c);
         };
         if (!errored) for (st.moves.items) |m| {
             _ = try heads.advanceHead(a, rt.store, m[0], m[1], .{ .thread = origin, .input = ctx.cid, .at = at });
-        };
-        // 0.5.2: the subscriptions the step made, in order (on.zig).
-        if (!errored) for (st.ons.items) |c| {
-            _ = try onm.apply(a, rt.store, c.op, c.name, c.app, c.role, c.func, .{ .thread = origin, .input = ctx.cid, .at = at });
         };
 
         var ran = Ran{ .end = .null, .fuel = meter.used() };
@@ -3101,8 +3094,6 @@ pub const Runtime = struct {
         return st.said.list(name, c);
     }
 
-    const OnCall = struct { op: onm.Op, name: []const u8, app: []const u8, role: []const u8 = "", func: []const u8 = "" };
-
     /// 0.5.2: the app of the program running now (the thread's, or an in-VM callee's) when its
     /// record is installed, else null.
     fn callingApp(st: *StepState, imp: *program.Imports) program.Err!?[]const u8 {
@@ -3130,7 +3121,7 @@ pub const Runtime = struct {
         const ps = onm.programsOf(a, st.rt.store, app) catch return imp.failWith("store error");
         switch (onm.handlerOf(a, func, app, ps) catch return error.OutOfMemory) {
             .bad => |why| return imp.failFmt("on: {s}", .{why}),
-            .ok => |h| try st.ons.append(.{ .op = .on, .name = try a.dupe(u8, name), .app = app, .role = h.role, .func = h.func }),
+            .ok => |h| _ = onm.set(a, st.rt.store, &st.said, st.tick, name, app, h.role, h.func, true) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failWith("store error"),
         }
     }
 
@@ -3144,7 +3135,7 @@ pub const Runtime = struct {
         const ps = onm.programsOf(a, st.rt.store, app) catch return imp.failWith("store error");
         switch (onm.handlerOf(a, func, app, ps) catch return error.OutOfMemory) {
             .bad => |why| return imp.failFmt("off: {s}", .{why}),
-            .ok => |h| try st.ons.append(.{ .op = .off, .name = try a.dupe(u8, name), .app = app, .role = h.role, .func = h.func }),
+            .ok => |h| _ = onm.set(a, st.rt.store, &st.said, st.tick, name, app, h.role, h.func, false) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failWith("store error"),
         }
     }
 

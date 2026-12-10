@@ -45,7 +45,11 @@ every thread it names is at rest, with their outcomes in the wait's order (`cont
 [{value} | {failed: {kind, message}}]}`); `launch(class, value)` starts a thread whose `start` runs
 on `{launched: {value}}` once the launching step lands; `on(name, class)` starts the class on each
 later fact of that name (`{firing: {name, record, passed: [], id}}`; the thread's origin carries the
-stating statement's version `{tick, i}`). The opening record holds links, not copies: a request thread's
+stating statement's version `{tick, i}`). A subscription is a fact the step that called `on` / `off`
+stated: `kernel/on/<fact name, hex>/<app, hex>/<role, hex>/<fn, hex>`, content `{on: true}` or
+`{on: false}`, stated only when it changes the subscription (an `on` already on, an `off` not on,
+states nothing); the subscriptions to a name are the names under `kernel/on/<fact name, hex>/` whose
+latest statement is `{on: true}`, firing in the order of those statements' versions. The opening record holds links, not copies: a request thread's
 `arrival: {request: <link to the entry's request package>}`, a firing's `{firing: {name, value:
 <link to the fact's content>}}`, no `passed`, no `launchedBy`; the kernel builds the arrival a step
 is handed when the step runs (the package's payload; `sender` and `passed` from the entry's door;
@@ -352,10 +356,9 @@ The store is a key→bytes map of blocks, one pointer — `log` (the log's tip; 
 
 | map | key → value | answers |
 |---|---|---|
-| `chains` (`c`) | origin → {tip, seq, kind?} | the tips of the head, dispatch and `on` chains (threads are no chains: their steps are facts) |
+| `chains` (`c`) | origin → {tip, seq} | the tips of the head and dispatch chains (threads are no chains: their steps are facts) |
 | `heads` (`h`) | name → tree | `head` |
-| `events` (`v`) | name ‖ 0 ‖ tick ‖ i → content | the facts, by name and version: every step (`kernel/step`, `kernel/thread/<T>`), and every statement — `kernel/request`, `kernel/unique`, `kernel/taken`, `kernel/await`, `kernel/sign`, `kernel/srv`, an app's |
-| `on` (`o`) | name ‖ 0 ‖ seq → update | the `on` subscriptions |
+| `events` (`v`) | name ‖ 0 ‖ tick ‖ i → content | the facts, by name and version: every step (`kernel/step`, `kernel/thread/<T>`), and every statement — `kernel/request`, `kernel/unique`, `kernel/taken`, `kernel/await`, `kernel/sign`, `kernel/srv`, `kernel/on`, an app's |
 | `meta` (`m`) | "format" → the format | the index's format |
 
 A thread's state is its latest `kernel/thread/<T>`; the instance's clock is the latest
@@ -587,7 +590,7 @@ still open them.
 | `store.zig`, `sqlite.zig`, `sqlite_store.zig` | the store interface; the SQLite file as blocks, pointers and the index keys (an older format refused, nothing of it read) |
 | `any_store.zig`, `migrate.zig` | either backend for serve and the tools (a SQLite file or a RocksDB set; an `lmdb:` spec refused); `skein-kernel migrate` (a file into a RocksDB set) |
 | `rocksdb_store.zig`, `host.zig` | the one-process kernel (#158): the RocksDB backend (a set of one database, its gate, a call's committed `View`); `skein-kernel host` (the I/O thread, the worker pool and run queue, the host-read socket) |
-| `index.zig` | the index as ordered keys beside the log (format 27: the maps `c`, `h`, `v`, `o`, `m`; every step a fact under `kernel/step` and `kernel/thread/<T>`; the one pointer `log`; the one guard, the latest `kernel/step`) |
+| `index.zig` | the index as ordered keys beside the log (format 27: the maps `c`, `h`, `v`, `m`; every step a fact under `kernel/step` and `kernel/thread/<T>`; the one pointer `log`; the one guard, the latest `kernel/step`) |
 | `log.zig`, `heads.zig`, `dispatch.zig`, `programs.zig`, `syscalls.zig` | `log.ts`, `records.ts`, `heads.ts`, the dispatch table (#77; `src/runtime/dispatch.ts` reads it), `programs.ts`, `syscalls.ts` |
 | `engine.zig`, `engine_wasmtime.zig` | the engine interface; wasmtime behind compile/run/one host callback; traps in classes every engine can report (`Trap`); the fuel meter (#5) |
 | `engine_host.zig`, `wasm_store.zig`, `wasm.zig`, `wasm_fuel.zig` | the wasm kernel the Go host embeds: the host's engine, the host's stores, preview1 only, the exported ABI, fuel by instrumentation |
