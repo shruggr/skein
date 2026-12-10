@@ -89,14 +89,18 @@ const Mem = struct {
         const now = m.ptrs.get(name);
         const same = if (now == null or expected == null) now == null and expected == null else std.mem.eql(u8, now.?, expected.?);
         if (!same) return error.PointerMoved;
+        try m.keys.checkHolds();
         if (m.ptrs.fetchRemove(name)) |old| {
             m.gpa.free(old.key);
             m.gpa.free(old.value);
         }
         try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = noSource, .chainPart = noTx, .replay = noReplay };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = noSource, .chainPart = noTx, .replay = noReplay, .hold = hold };
     fn noReplay(_: *anyopaque) anyerror!void {}
+    fn hold(ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, digest: [32]u8) anyerror!void {
+        return self(ctx).keys.hold(lo, hi, limit, reverse, digest);
+    }
     fn noSource(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;
     }

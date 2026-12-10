@@ -53,6 +53,12 @@ const shim = struct {
     /// but counts no save of it: no number, no save index entry, no name key, nothing reported. An
     /// ordinary write is never marked. 0, or < 0 (no batch, or a read-only store).
     extern "skein_store" fn replay(store: u32) i32;
+    /// A read of the store's own keys the open batch relies on: the keys in [lo, hi) (hi_len 0: no
+    /// upper bound), in key order or reverse (reverse 1), at most `limit` (0: all), answered rows
+    /// whose digest (index.rowsDigest, 32 bytes at `digest`) the commit compares with the same read
+    /// of the committed keys; another answer refuses the commit (-3). 0, or < 0 (no batch, or a
+    /// read-only store).
+    extern "skein_store" fn hold(store: u32, lo: [*]const u8, lo_len: usize, hi: [*]const u8, hi_len: usize, limit: u32, reverse: u32, digest: [*]const u8) i32;
 };
 
 pub const WasmStore = struct {
@@ -114,10 +120,16 @@ pub const WasmStore = struct {
         .source = sourceFn,
         .chainPart = chainPartFn,
         .replay = replayFn,
+        .hold = holdFn,
     };
 
     fn replayFn(ctx: *anyopaque) anyerror!void {
         if (shim.replay(self(ctx).id) < 0) return error.Store;
+    }
+
+    fn holdFn(ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, digest: [32]u8) anyerror!void {
+        const h: []const u8 = hi orelse "";
+        if (shim.hold(self(ctx).id, lo.ptr, lo.len, h.ptr, h.len, @intCast(@min(limit, std.math.maxInt(u32))), @intFromBool(reverse), &digest) < 0) return error.Store;
     }
 
     fn chainPartFn(ctx: *anyopaque, part: []const u8) anyerror!void {
@@ -151,7 +163,11 @@ pub const WasmStore = struct {
         .source = noSourceFn,
         .chainPart = refusePartFn,
         .replay = refuseFn,
+        .hold = refuseHoldFn,
     };
+    fn refuseHoldFn(_: *anyopaque, _: []const u8, _: ?[]const u8, _: usize, _: bool, _: [32]u8) anyerror!void {
+        return error.ReadOnly;
+    }
     fn noSourceFn(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;
     }

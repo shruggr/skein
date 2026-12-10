@@ -10,6 +10,11 @@ pub const Keys = struct {
     /// The open batch: key → value, or null for a delete (gpa-owned); `cleared`: a clear came first.
     batch: ?std.StringHashMap(?[]u8) = null,
     cleared: bool = false,
+    /// The open batch's held reads (Backend.VT.hold; gpa-owned bounds): compared with the committed
+    /// keys at the commit (and by a backend at its pointer moves, `checkHolds`).
+    holds: std.ArrayListUnmanaged(Hold) = .empty,
+
+    const Hold = struct { lo: []u8, hi: ?[]u8, limit: usize, reverse: bool, digest: [32]u8 };
 
     pub fn init(gpa: std.mem.Allocator) Keys {
         return .{ .gpa = gpa, .committed = std.StringHashMap([]u8).init(gpa) };
@@ -41,6 +46,27 @@ pub const Keys = struct {
         }
         k.batch = null;
         k.cleared = false;
+        for (k.holds.items) |h| {
+            k.gpa.free(h.lo);
+            if (h.hi) |x| k.gpa.free(x);
+        }
+        k.holds.clearAndFree(k.gpa);
+    }
+
+    /// A read the open batch relies on (Backend.VT.hold).
+    pub fn hold(k: *Keys, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, digest: [32]u8) !void {
+        _ = try k.open();
+        try k.holds.append(k.gpa, .{ .lo = try k.gpa.dupe(u8, lo), .hi = if (hi) |x| try k.gpa.dupe(u8, x) else null, .limit = limit, .reverse = reverse, .digest = digest });
+    }
+
+    /// Every held read answers as it did: else error.ConditionLost.
+    pub fn checkHolds(k: *Keys) !void {
+        var arena = std.heap.ArenaAllocator.init(k.gpa);
+        defer arena.deinit();
+        for (k.holds.items) |h| {
+            const rows = try k.range(arena.allocator(), h.lo, h.hi, h.limit, h.reverse);
+            if (!std.mem.eql(u8, &index.rowsDigest(rows), &h.digest)) return error.ConditionLost;
+        }
     }
 
     pub fn begin(k: *Keys) void {
@@ -54,6 +80,10 @@ pub const Keys = struct {
 
     pub fn commit(k: *Keys) !void {
         const b = k.batch orelse return;
+        k.checkHolds() catch |err| {
+            k.dropBatch();
+            return err;
+        };
         if (k.cleared) freeAll(k.gpa, &k.committed);
         var it = b.iterator();
         while (it.next()) |e| {

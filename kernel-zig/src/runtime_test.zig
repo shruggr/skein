@@ -183,6 +183,8 @@ const Mem = struct {
         const now = m.ptrs.get(name);
         const same = if (now == null or expected == null) now == null and expected == null else std.mem.eql(u8, now.?, expected.?);
         if (!same) return error.PointerMoved;
+        // A held read is compared at the move too: a move lands here at once.
+        try m.keys.checkHolds();
         const is_log = std.mem.eql(u8, name, index.POINTER);
         if (std.mem.eql(u8, name, index.CURSOR) and expected != null) if (m.refuse_processing) |e| {
             m.refuse_processing = null;
@@ -210,7 +212,10 @@ const Mem = struct {
         }
         try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = source, .chainPart = chainPart, .replay = replay };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = source, .chainPart = chainPart, .replay = replay, .hold = hold };
+    fn hold(ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, digest: [32]u8) anyerror!void {
+        return self(ctx).keys.hold(lo, hi, limit, reverse, digest);
+    }
     fn backend(m: *Mem) index.Backend {
         return .{ .ctx = m, .vt = &vt };
     }
@@ -280,7 +285,10 @@ const Snap = struct {
     fn setPointer(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
         return error.ReadOnly;
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = begin, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = begin, .source = noSource, .chainPart = noTx, .replay = begin };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = begin, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = begin, .source = noSource, .chainPart = noTx, .replay = begin, .hold = noHold };
+    fn noHold(_: *anyopaque, _: []const u8, _: ?[]const u8, _: usize, _: bool, _: [32]u8) anyerror!void {
+        return error.ReadOnly;
+    }
     fn noSource(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;
     }

@@ -12,7 +12,7 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// THE TABLE of the kernel's 31 imports (kernel-zig/src/wasm_store.zig `shim`, engine_host.zig `shim`,
+// THE TABLE of the kernel's 32 imports (kernel-zig/src/wasm_store.zig `shim`, engine_host.zig `shim`,
 // wasm.zig `peer`): defined once per Engine. An import is added or changed here, and only here;
 // NewEngine refuses a kernel whose import list differs.
 //
@@ -39,6 +39,7 @@ func imports() []engine.HostDef {
 		def("skein_store", "source", i32s(2), i32s(1), storeSource),
 		def("skein_store", "chain_part", i32s(3), i32s(1), chainPart),
 		def("skein_store", "replay", i32s(1), i32s(1), storeReplay),
+		def("skein_store", "hold", i32s(8), i32s(1), storeHold),
 		def("skein_engine", "compile", i32s(4), i32s(1), engCompile),
 		def("skein_engine", "instantiate", i32s(1), i32s(1), engInstantiate),
 		def("skein_engine", "run", i32s(4), i32s(1), engRun),
@@ -521,6 +522,41 @@ func storeReplay(k *Kernel, s []uint64) error {
 		return err
 	}
 	answer(s, st.Replay())
+	return nil
+}
+
+// hold: a read of the instance's own keys the open batch relies on — the keys in [lo, hi) (hi_len 0:
+// no upper bound), at most limit (0: all), in key order or reverse, answered rows whose digest
+// (store.Digest) is the 32 bytes at digest — held on the writer as an own Range (store.Conditional):
+// its commit reads the same keys again and is refused (-3) when they answer otherwise. 0, or -1 (no
+// batch, a view, a store that holds no conditions).
+func storeHold(k *Kernel, s []uint64) error {
+	st, err := k.store(arg(s, 0))
+	if err != nil {
+		return err
+	}
+	lo, err := k.memCopy(arg(s, 1), arg(s, 2))
+	if err != nil {
+		return err
+	}
+	var hi []byte
+	if arg(s, 4) > 0 {
+		if hi, err = k.memCopy(arg(s, 3), arg(s, 4)); err != nil {
+			return err
+		}
+	}
+	d, err := k.memCopy(arg(s, 7), 32)
+	if err != nil {
+		return err
+	}
+	c, ok := st.(store.Conditional)
+	if !ok {
+		set(s, -1)
+		return nil
+	}
+	r := store.Range{Own: true, Lo: lo, Hi: hi, Limit: int(arg(s, 5)), Reverse: arg(s, 6) != 0}
+	copy(r.Digest[:], d)
+	answer(s, c.Hold(r))
 	return nil
 }
 
