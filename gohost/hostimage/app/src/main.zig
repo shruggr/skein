@@ -152,24 +152,26 @@ pub fn factOf(a: Allocator, ask: Ask, state: []const u8, rec: ?Value, signer: []
 
 // ---------------------------------------------------------------- facts
 
-/// The latest record of `host/instance/<handle>`, or null.
-fn latest(a: Allocator, handle: []const u8) !?Value {
+/// The latest record of `host/instance/<handle>`, or null (`c` a context: a check or a step).
+fn latest(c: anytype, handle: []const u8) !?Value {
+    const a = c.a;
     var q = cbor.MapBuilder.init(a);
     try q.put("name", cbor.string(try std.mem.concat(a, u8, &.{ PREFIX, handle })));
     try q.put("latest", .{ .bool = true });
-    const rows = try sk.events(a, q.value());
+    const rows = try c.facts(q.value());
     if (rows != .array or rows.array.len == 0) return null;
     return rows.array[rows.array.len - 1].get("record");
 }
 
-/// Every handle's latest record.
-fn all(a: Allocator) ![]const Value {
+/// Every handle's latest record (`r` a read's context).
+fn all(r: *sk.Read) ![]const Value {
+    const a = r.a;
     var q = cbor.MapBuilder.init(a);
     try q.put("prefix", cbor.string(PREFIX));
     try q.put("latest", .{ .bool = true });
-    const rows = try sk.events(a, q.value());
+    const rows = try r.facts(q.value());
     var out: std.ArrayList(Value) = .empty;
-    if (rows == .array) for (rows.array) |r| if (r.get("record")) |rec| try out.append(a, rec);
+    if (rows == .array) for (rows.array) |row| if (row.get("record")) |rec| try out.append(a, rec);
     return out.items;
 }
 
@@ -184,7 +186,7 @@ fn checkOf(comptime op: Op) fn (*sk.Check, sk.CheckInput) anyerror!sk.Verdict {
                 .ok => |x| x,
                 .fail => |r| return .{ .refuse = .{ .status = r.status, .code = r.code, .reason = r.reason } },
             };
-            return switch (decide(op, ask, c.self.handle, try latest(c.a, ask.handle))) {
+            return switch (decide(op, ask, c.self.handle, try latest(c, ask.handle))) {
                 .state => .{ .pass = null },
                 .refused => |r| .{ .refuse = .{ .status = r.status, .code = r.code, .reason = r.reason } },
             };
@@ -202,29 +204,30 @@ fn classOf(comptime op: Op) fn (*None, sk.Arrival, *sk.Step) anyerror!sk.Next {
                 .request => |r| r,
                 else => return sk.report("host: a request's class starts on a request"),
             };
-            return s.done(try step(s.a, op, req, arr.at, s.self.handle));
+            return s.done(try step(s, op, req, arr.at));
         }
     }.f;
 }
 
 /// op on the request: the answer, the fact stated when the state changes.
-fn step(a: Allocator, op: Op, req: sk.Request, at: i64, self: []const u8) !Value {
+fn step(s: *sk.Step, op: Op, req: sk.Request, at: i64) !Value {
+    const a = s.a;
     const ask = switch (parse(a, op, req.body)) {
         .ok => |x| x,
         .fail => |r| return errorAnswer(a, r),
     };
-    const rec = try latest(a, ask.handle);
-    const state = switch (decide(op, ask, self, rec)) {
-        .state => |s| s,
+    const rec = try latest(s, ask.handle);
+    const state = switch (decide(op, ask, s.self.handle, rec)) {
+        .state => |x| x,
         // The check passed over the committed view; the tip moved (another request of the handle).
         .refused => |r| return errorAnswer(a, r),
     };
     var body = cbor.MapBuilder.init(a);
     try body.put("handle", cbor.string(ask.handle));
-    if (state) |s| {
+    if (state) |st| {
         const signer = (req.sender orelse return sk.report("host: the request names no sender")).key;
-        _ = try sk.emitEvent(a, try factOf(a, ask, s, rec, &signer, at));
-        try body.put("state", cbor.string(s));
+        try s.state(try factOf(a, ask, st, rec, &signer, at));
+        try body.put("state", cbor.string(st));
     } else {
         try body.put("state", rec.?.get("state") orelse Value.null);
     }
@@ -259,7 +262,7 @@ pub fn pick(a: Allocator, recs: []const Value, key: ?[]const u8) ![]Value {
 fn instances(r: *sk.Read, _: sk.Request) anyerror!Value {
     const a = r.a;
     var m = cbor.MapBuilder.init(a);
-    try m.put("instances", .{ .array = try pick(a, try all(a), null) });
+    try m.put("instances", .{ .array = try pick(a, try all(r), null) });
     return jsonAnswer(a, 200, m.value());
 }
 
@@ -270,7 +273,7 @@ fn roots(r: *sk.Read, req: sk.Request) anyerror!Value {
     if (key.len != 66 or sk.unhex(a, key) == null) return errorAnswer(a, .{ .status = 400, .code = "ERR_INVALID_REQUEST", .reason = "GET /host/roots/<identity key, 66 hex digits>" });
     var m = cbor.MapBuilder.init(a);
     try m.put("key", cbor.string(key));
-    try m.put("instances", .{ .array = try pick(a, try all(a), key) });
+    try m.put("instances", .{ .array = try pick(a, try all(r), key) });
     return jsonAnswer(a, 200, m.value());
 }
 

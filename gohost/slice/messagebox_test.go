@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -157,7 +158,8 @@ type mbRow struct {
 	name   string
 	s, i   int64
 	thread cid.Cid
-	cid    string
+	at     string // the place, "<s>.<i>" (rows carry no cid since format 27)
+	id     string // the in fact's messageId (E2)
 	rec    map[string]any
 }
 
@@ -171,9 +173,10 @@ func mbRows(t testing.TB, v any) []mbRow {
 	for _, x := range xs {
 		m := x.(map[string]any)
 		p := m["place"].(map[string]any)
-		c := m["cid"].(cid.Cid)
 		rec, _ := m["record"].(map[string]any)
-		out = append(out, mbRow{name: m["name"].(string), s: p["s"].(int64), i: p["i"].(int64), thread: p["thread"].(cid.Cid), cid: c.String(), rec: rec})
+		id, _ := rec["messageId"].(string)
+		s, i := p["s"].(int64), p["i"].(int64)
+		out = append(out, mbRow{name: m["name"].(string), s: s, i: i, thread: p["thread"].(cid.Cid), at: fmt.Sprintf("%d.%d", s, i), id: id, rec: rec})
 	}
 	return out
 }
@@ -204,7 +207,7 @@ func mbAck(t testing.TB, q func(map[string]any) []mbRow, keyHex, box string, at 
 	r := acks[0].rec
 	f, ok := r["floor"].(map[string]any)
 	if !ok || f["s"] != at.s || f["i"] != at.i || f["thread"] != at.thread {
-		t.Fatalf("%s: floor %v, want the place of %s (%d, %d)", box, r["floor"], at.cid, at.s, at.i)
+		t.Fatalf("%s: floor %v, want the place of %s (%d, %d)", box, r["floor"], at.at, at.s, at.i)
 	}
 	if got := cidStrings(t, r["acked"]); !same(got, ids) {
 		t.Fatalf("%s: acked %v, want %v", box, got, ids)
@@ -242,12 +245,12 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 		if len(inbox) != 2 || len(two) != 1 {
 			t.Fatalf("%s: %d inbox and %d box-two in facts, want 2 and 1", r.Install, len(inbox), len(two))
 		}
-		if !same([]string{inbox[0].cid, inbox[1].cid}, r.Inbox) || two[0].cid != r.BoxTwo[0] {
+		if !same([]string{inbox[0].id, inbox[1].id}, r.Inbox) || two[0].id != r.BoxTwo[0] {
 			t.Fatalf("%s: the in facts %v %v are not the ids listed %v %v", r.Install, inbox, two, r.Inbox, r.BoxTwo)
 		}
 		for _, x := range append(inbox, two...) {
 			if x.rec["sender"] == nil || hex.EncodeToString(x.rec["sender"].([]byte)) != r.A || x.rec["json"] != true {
-				t.Fatalf("%s: in fact %s: %v", r.Install, x.cid, x.rec)
+				t.Fatalf("%s: in fact %s: %v", r.Install, x.at, x.rec)
 			}
 		}
 		a1 := mbAck(t, q, r.B, "inbox", inbox[0], r.Inbox[:1])
@@ -283,7 +286,7 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 			t.Fatalf("relay: a send to an unhosted key: %q", r.Unhosted)
 		}
 		in := q(map[string]any{"name": mbName("in", r.E, "transaction-delivery")})
-		if len(in) != 1 || in[0].cid != r.MessageID || hex.EncodeToString(in[0].rec["sender"].([]byte)) != r.D || in[0].rec["json"] != nil {
+		if len(in) != 1 || in[0].id != r.MessageID || hex.EncodeToString(in[0].rec["sender"].([]byte)) != r.D || in[0].rec["json"] != nil {
 			t.Fatalf("relay: in facts %v, want one, %s from %s", in, r.MessageID, r.D)
 		}
 		mbAck(t, q, r.E, "transaction-delivery", in[0], []string{r.MessageID})

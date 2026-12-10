@@ -245,7 +245,8 @@ func asMap(t testing.TB, v any) map[string]any {
 
 // ------------------------------------------------------------------ the test instance
 
-// The rows every test instance has (kernel-zig/test/call/next.wasm as the app "next").
+// The rows every test instance has (kernel-zig/test/call/next.wasm as the app "next"; probe.wasm
+// as the app "probe", its functions reached by reference "probe.<fn>").
 var rows = []any{
 	map[string]any{"kind": "request", "path": "/kernel/head", "role": "root", "handler": "kernel.head"},
 	map[string]any{"kind": "request", "path": "/c", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
@@ -270,15 +271,16 @@ func makeInstanceWith(t testing.TB, p *Pool, h string, rows []any) progs {
 	probe := readFile(t, "kernel-zig/test/call/probe.wasm")
 	err := p.Job(context.Background(), h, func(w *Writer) error {
 		put := func(v any) cid.Cid { return ok(t)(w.Op("put", v)).(cid.Cid) }
-		program := func(name string, wasm []byte) cid.Cid {
+		program := func(name, app string, wasm []byte) cid.Cid {
 			ok(t)(w.Op("putblock", map[string]any{"cid": rawCID(wasm), "bytes": wasm}))
-			return put(map[string]any{"kind": "program", "name": name, "app": "next", "code": map[string]any{"wasm": rawCID(wasm)}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
+			return put(map[string]any{"kind": "program", "name": name, "app": app, "code": map[string]any{"wasm": rawCID(wasm)}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
 		}
-		ps.next = program("next", next)
-		ps.probe = program("probe", probe)
+		ps.next = program("next", "next", next)
+		ps.probe = program("probe", "probe", probe)
 		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": ps.next}})
+		probeApp := put(map[string]any{"kind": "app", "name": "probe", "programs": map[string]any{"probe": ps.probe}})
 		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "routes": rows,
-			"heads": map[string]any{"next/app": app}})
+			"heads": map[string]any{"next/app": app, "probe/app": probeApp}})
 		ok(t)(w.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}))
 		return nil
 	})

@@ -355,7 +355,8 @@ func TestWaitThreadFact(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if _, ok := fact["update"].(cid.Cid); fact["state"] != "errored" || fact["app"] != "kernel" || !ok || len(fact) != 5 {
+			// {kind, event, app, state}: no hash since format 27 (the update is the thread's tip).
+			if _, named := fact["update"]; fact["state"] != "errored" || fact["app"] != "kernel" || named || len(fact) != 4 {
 				t.Fatalf("the failed thread's fact: %v", fact)
 			}
 		})

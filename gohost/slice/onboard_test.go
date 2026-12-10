@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -215,11 +216,11 @@ func obCheckFull(t testing.TB, out obOut, identity string, q func(map[string]any
 	for _, r := range alice {
 		s, _ := r.rec["serialNumber"].(string)
 		if !answered[s] {
-			t.Fatalf("binding %s: serial %q was not answered (%v)", r.cid, s, out.Alice)
+			t.Fatalf("binding %s: serial %q was not answered (%v)", r.at, s, out.Alice)
 		}
 		obSerial(t, r)
 		if hex.EncodeToString(r.rec["subject"].([]byte)) != out.A || r.rec["domain"] != "localhost" || !strings.HasSuffix(r.rec["messagebox"].(string), "/messagebox") {
-			t.Fatalf("binding %s: %v", r.cid, r.rec)
+			t.Fatalf("binding %s: %v", r.at, r.rec)
 		}
 	}
 	if k := n("onboard/key/" + out.A); len(k) != 1 || k[0].rec["handle"] != "alice" {
@@ -255,12 +256,12 @@ func obCheckFull(t testing.TB, out obOut, identity string, q func(map[string]any
 		handle, _ := c.rec["handle"].(string)
 		var binding *obRow
 		for _, b := range n("onboard/handle/" + handle) {
-			if b.cidv == c.rec["binding"] {
+			if b.rec["serialNumber"] == c.rec["serialNumber"] {
 				binding = &b
 			}
 		}
 		if binding == nil {
-			t.Fatalf("certificate fact %s names binding %v, which is not a fact of its handle", c.cid, c.rec["binding"])
+			t.Fatalf("certificate fact %s: serial %v is no binding of its handle", c.at, c.rec["serialNumber"])
 		}
 		obIssued(t, *binding, c, identity, hex.EncodeToString(binding.rec["subject"].([]byte)))
 	}
@@ -274,11 +275,11 @@ func obCheckFull(t testing.TB, out obOut, identity string, q func(map[string]any
 func obSerial(t testing.TB, r obRow) {
 	t.Helper()
 	if _, ok := r.rec["request"]; ok {
-		t.Fatalf("binding %s names a request: %v", r.cid, r.rec)
+		t.Fatalf("binding %s names a request: %v", r.at, r.rec)
 	}
 	s, _ := r.rec["serialNumber"].(string)
 	if b, err := base64.StdEncoding.DecodeString(s); err != nil || len(b) != 32 {
-		t.Fatalf("binding %s: serial %q is not 32 bytes base64 (%v)", r.cid, s, err)
+		t.Fatalf("binding %s: serial %q is not 32 bytes base64 (%v)", r.at, s, err)
 	}
 }
 
@@ -338,8 +339,7 @@ type obRow struct {
 	name   string
 	s, i   int64
 	thread cid.Cid
-	cid    string
-	cidv   cid.Cid
+	at     string // the place, "<s>.<i>" (rows carry no cid since format 27)
 	rec    map[string]any
 }
 
@@ -353,43 +353,43 @@ func obRows(t testing.TB, v any) []obRow {
 	for _, x := range xs {
 		m := x.(map[string]any)
 		p := m["place"].(map[string]any)
-		c := m["cid"].(cid.Cid)
 		rec, _ := m["record"].(map[string]any)
-		out = append(out, obRow{name: m["name"].(string), s: p["s"].(int64), i: p["i"].(int64), thread: p["thread"].(cid.Cid), cid: c.String(), cidv: c, rec: rec})
+		s, i := p["s"].(int64), p["i"].(int64)
+		out = append(out, obRow{name: m["name"].(string), s: s, i: i, thread: p["thread"].(cid.Cid), at: fmt.Sprintf("%d.%d", s, i), rec: rec})
 	}
 	return out
 }
 
 // obIssued: a certificate fact as the app states it, against its binding: the same handle, subject and
-// serial; the fact names the binding; both copies (the resolver's, the holder's) verify with go-sdk,
+// serial (the serial links them; the fact names no binding, E9); both copies (the resolver's, the holder's) verify with go-sdk,
 // their certifier the instance's identity key and their subject the registrant; the resolver's fields
 // are the plaintext handle and domain. (cmd/skein/onboard_test.go has a copy: package main cannot
 // import this package's test code.)
 func obIssued(t testing.TB, binding, cert obRow, identity, subject string) {
 	t.Helper()
 	b, c := binding.rec, cert.rec
-	if c["binding"] != binding.cidv || c["serialNumber"] != b["serialNumber"] || c["handle"] != b["handle"] || hex.EncodeToString(c["subject"].([]byte)) != subject {
-		t.Fatalf("certificate fact %s: %v; the binding %s: %v", cert.cid, c, binding.cid, b)
+	if _, named := c["binding"]; named || c["serialNumber"] != b["serialNumber"] || c["handle"] != b["handle"] || hex.EncodeToString(c["subject"].([]byte)) != subject {
+		t.Fatalf("certificate fact %s: %v; the binding %s: %v", cert.at, c, binding.at, b)
 	}
 	holder, _ := c["holder"].(map[string]any)
 	if holder["keyringForSubject"] == nil {
-		t.Fatalf("certificate fact %s: no keyring for the subject: %v", cert.cid, c)
+		t.Fatalf("certificate fact %s: no keyring for the subject: %v", cert.at, c)
 	}
 	for name, v := range map[string]any{"the resolver's copy": c["certificate"], "the holder's copy": holder["certificate"]} {
 		x := obCertificate(t, v)
 		if err := x.Verify(context.Background()); err != nil {
-			t.Fatalf("certificate fact %s: go-sdk: %s does not verify: %v", cert.cid, name, err)
+			t.Fatalf("certificate fact %s: go-sdk: %s does not verify: %v", cert.at, name, err)
 		}
 		if got := hex.EncodeToString(x.Certifier.Compressed()); got != identity {
-			t.Fatalf("certificate fact %s: %s: certifier %s, the instance's identity %s", cert.cid, name, got, identity)
+			t.Fatalf("certificate fact %s: %s: certifier %s, the instance's identity %s", cert.at, name, got, identity)
 		}
 		if got := hex.EncodeToString(x.Subject.Compressed()); got != subject || string(x.SerialNumber) != b["serialNumber"] {
-			t.Fatalf("certificate fact %s: %s: subject %s serial %s", cert.cid, name, got, x.SerialNumber)
+			t.Fatalf("certificate fact %s: %s: subject %s serial %s", cert.at, name, got, x.SerialNumber)
 		}
 		if name == "the resolver's copy" {
 			for k, want := range map[wallet.CertificateFieldNameUnder50Bytes]any{"handle": b["handle"], "domain": b["domain"]} {
 				if got, err := base64.StdEncoding.DecodeString(string(x.Fields[k])); err != nil || string(got) != want {
-					t.Fatalf("certificate fact %s: the resolver's %s %q %v, want %v", cert.cid, k, got, err, want)
+					t.Fatalf("certificate fact %s: the resolver's %s %q %v, want %v", cert.at, k, got, err, want)
 				}
 			}
 		}

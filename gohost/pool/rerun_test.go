@@ -257,6 +257,20 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 }
 
 // latestOf: the latest event of name in h's index ({name, place, cid, record}).
+// ownRecordCID: the CID of an instance's own fact row's record (dag-cbor, sha2-256): the row names
+// none since format 27 (a source row still does: what the peek records).
+func ownRecordCID(t testing.TB, row map[string]any) cid.Cid {
+	t.Helper()
+	if _, named := row["cid"]; named || len(row) != 3 {
+		t.Fatalf("an own row is {name, place, record}: %v", row)
+	}
+	c, err := cid.V1Builder{Codec: cid.DagCBOR, MhType: 0x12}.Sum(dagcbor.MustEncode(row["record"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
 func latestOf(t testing.TB, p *Pool, h, name string) map[string]any {
 	t.Helper()
 	var out map[string]any
@@ -304,7 +318,7 @@ func TestRerunPeek(t *testing.T) {
 			if err != nil || committed(c) == nil || c.Reruns != 0 {
 				t.Fatalf("%+v %v", c, err)
 			}
-			a1 := latestOf(t, p, "a", name)["cid"].(cid.Cid)
+			a1 := ownRecordCID(t, latestOf(t, p, "a", name))
 			got := asMap(t, peeked()["record"])
 			v1, _ := got["version"].([]byte)
 			if asMap(t, got["record"])["value"] != int64(1) || !got["cid"].(cid.Cid).Equals(a1) || len(v1) == 0 {
@@ -315,7 +329,7 @@ func TestRerunPeek(t *testing.T) {
 			peek2 := request("/txstatus/peek", dagcbor.MustEncode(map[string]any{"source": "a", "name": name}))
 			r = checkOn(t, p, "b", peek2)
 			say(2)
-			a2 := latestOf(t, p, "a", name)["cid"].(cid.Cid)
+			a2 := ownRecordCID(t, latestOf(t, p, "a", name))
 			n := logLen(t, p, "b")
 			c, err = commitOn(t, p, "b", peek2, r)
 			if err != nil || committed(c) == nil || c.Reruns != 1 {
