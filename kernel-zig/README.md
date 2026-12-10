@@ -7,7 +7,7 @@ kernel the Go host embeds (gohost/kernelwasm), its engine and store the host's i
 tests run natively, programs on wasmtime's C API, stores in memory. The same log gives the same
 entries, records, CIDs, derived state and fuel on every replay.
 
-**skein next (store format 12, 2026-11-13; plans/skein-next/SPEC.md).** An instance is a log, a
+**skein next (store format 26, the step model, 2026-12-10; plans/skein-next/SPEC.md).** An instance is a log, a
 store, a route table with roles, and programs. An arrival earns its entry in one of two ways: its
 SENDER is proven (a signed request: `brc104` or `signed`, door.zig) or its CONTENT is proven (its
 row's checks: the chain service's `chain.beef`, a proof check). Two kernel calls: CHECK (reads only;
@@ -21,9 +21,19 @@ in the same turn: the entry processed as scheduler work, the handler's runnable 
 on their own, the processor's `cursor` moved only if still where this writer had it, the answer
 returned when the request's thread completes; a write 2 that fails leaves the entry recorded and
 unprocessed — ERR_NOT_PROCESSED — for the next writer).
-`await` ends the step at the call. The row's handler runs directly — an app's
-function (the request's thread) or a kernel operation (objects, head, route, grant, claim, sign; reject only in the chain instance) that
-returns data. Later work: `launch` (no wait), `await(name | thread)`, `on(name, fn)`. Gone: the
+The row's handler runs directly — an app's
+class (the request's thread) or a kernel operation (objects, head, route, grant, claim, sign; reject only in the chain instance) that
+returns data. THE STEP MODEL (format 26): a thread is a kernel-held object of a CLASS, fields and
+methods; a STEP is one method run over ONE arrival — input `{kind: "step", class, method, fields?,
+arrival: {at, request | firing | launched | continuation}, self: {handle, identity}}`, output
+`{fields: bytes, next: {done: value} | {wait: [thread CIDs], method}}`. A wait's method runs once
+every thread it names is at rest, with their outcomes in the wait's order (`continuation: {outcomes:
+[{value} | {failed: {kind, message}}]}`); `launch(class, value)` starts a thread whose `start` runs
+on `{launched: {value}}` once the launching step lands; `on(name, class)` starts the class on each
+later fact of that name (`{firing: {name, record, passed: []}}`; the thread's origin carries the
+stating statement's place). A request is held only by a thread answered from outside: a signing
+thread (`sign`). A step that exits non-zero is `failed` (the last stderr line), a trap `blew-up`,
+fuel run out `cant-do`; a failed step lands nothing. Gone: `await`, `keep`, `resolved`, the
 `serve` mode, mail and the address book, the front door / mail / resolve programs, middleware,
 `kernel.brc104` sessions, `kernel.beef` (now the chain app's, skein-sdk chain/door), `deadline`,
 `authfetch`, the shell and component runners (extras/ at the repo root). The interface as built —
@@ -169,12 +179,10 @@ What this kernel adds for the chain app (shruggr/skein-chain), which since #79 h
   feed, a proof from the broadcaster; `admitEvent` in src/host/router.ts), with the record
   `event` names already put. Statuses are not events: they are signed
   messages from the status provider.
-  Processing: the thread whose tip awaits the record's `subject` (a CID; a
-  transaction's is its txid) steps with `input.event = {event, box,
-  subject}`; else the first `mailbox` dispatch row from anyone on the
+  Processing: the first `mailbox` dispatch row from anyone on the
   entry's box launches its program with `args = {event, box}`.
-- **`await` on a record**: besides a message the step emitted, a step may
-  await any record in the store — the subject of a plain entry to come.
+- **No wait on a record** (format 26): a step waits only on threads (`{wait:
+  [thread CIDs], method}`); a record to come reaches a class as a firing of its fact.
 - **`emit(msg, len, out, cap)`** (#70, #67): a dag-cbor `{to: bytes(33),
   box, body: bytes, subject?: <cid>}` → the CID of the message record
   `{kind: "mail", op: "put", sender, recipient, box, body: <cid>, subject?,
@@ -186,14 +194,13 @@ What this kernel adds for the chain app (shruggr/skein-chain), which since #79 h
   "metanet handles envelope"]`, key `send`, counterparty anyone, over the
   record without `signature`; a recorded call, `signer.zig`): replay serves
   that call when the log holds it for that very record (`oldEnvelope`) —
-  read, never written. `nonce` is sha256(thread ‖ step ‖ index)[0..16]. The update lists it in `emitted`; it goes out only
-  if the step did not error: a `mailbox` recipient's by a delivery thread
-  the kernel launches (the messagebox program, args `{message, transport:
-  "mailbox"}`), a `local` or `libp2p` recipient's handed to the host after
-  commit (the serve notice `emit {message, body, transport, address}`). At
-  start the kernel offers again what a waiting thread still awaits. A
-  delivery thread that errors steps the awaiting thread with `undelivered:
-  {message, error}`. Refused in a kernel `call`. docs/VM.md ("emit") and
+  read, never written. `nonce` is sha256(thread ‖ step ‖ index)[0..16]. The update
+  (`{state, step, ord, input, at, fuel, method, end, fields?, emitted?, launched, heads, stderr}`)
+  lists it in `emitted` only if the step did not error, and it goes out only then: a `mailbox`
+  recipient's by a delivery thread the kernel launches (the messagebox program, args `{message,
+  transport: "mailbox"}`), a `local` or `libp2p` recipient's handed to the host after
+  commit (the serve notice `emit {message, body, transport, address}`). No thread waits on a
+  message (format 26: a step waits only on threads). Refused in a kernel `call`. docs/VM.md ("emit") and
   docs/MESSAGES.md ("Outbound") have the contract.
   **An event** instead (#65, #119; `emitEvent`): `{event: "broadcast", tx,
   beef?}` → `{kind: "broadcast", tx, beef?}` (re-offered at a start while
@@ -274,24 +281,24 @@ docs/BOOTSTRAP.md). The kernel adds only this:
 
 ## The index (issue #30)
 
-The store is a key→bytes map: SQLite's `blocks` table and a `pointers` table
-with one row, `state` → the CID of the **state record**
-`{kind: "skein-state", log: <log tip>|null, cursor, heads: <root>|null, index: {<map>: <root>|null}}`.
-What SQLite's `chains`/`updates`/`entries`/`meta` held is now
-**Merkle search trees** (`mst.zig`) whose nodes are blocks beside every
-other record, one per query shape (`index.zig`):
+The store is a key→bytes map of blocks, two pointers — `log` (the log's tip) and `cursor` (the
+processor's position and the instance's step number) — and ordered index keys, one map per query
+shape, a one-byte tag before each key (`index.zig`, its header is the authority; format 26):
 
 | map | key → value | answers |
 |---|---|---|
 | `log` | n → entry | `logFrom(n)` (a range), genesis |
-| `unique` | message (its mail record's CID), or a libp2p `p2p` event record's CID (#42/#51: a redelivery is refused) → entry | `byEnvelope` (the name kept), duplicate admission |
-| `chains` | origin → {tip, seq, kind} | `chainTip`, `chainAppend` |
+| `unique` | a signed request record's CID → entry | duplicate admission |
+| `chains` | origin → {tip, seq, kind?} | `chainTip`, `chainAppend` |
 | `updates` | origin ‖ seq → update | `chainUpdates` (a prefix) |
 | `threads` | at ‖ origin | every thread (the witness) |
-| `resting` | ord ‖ origin (0.8.0: the tip's step number) | threads not finished, in resume order |
-| `sleepers` | until ‖ origin | waiting threads by deadline |
-| `awaits` | record ‖ at ‖ origin | the threads awaiting a reply to a message they sent, or a subject (a prefix) |
+| `resting` | ord ‖ origin | threads not finished, in the order of their tips' step numbers |
+| `awaits` | thread ‖ at ‖ origin | a waiting thread under each thread its tip's wait (`end.wait`) names |
 | `heads` | name → tree | `head` |
+| `events` | name ‖ 0 ‖ s ‖ i ‖ thread → record | the facts, by name and place |
+| `taken` | source ‖ 0 ‖ fact ‖ 0 ‖ route → {version, entry} | the chain slice's pings |
+| `on` | name ‖ 0 ‖ seq → update | the `on` subscriptions |
+| `meta` | "format" → the format | the index's format |
 
 Keys: numbers 8-byte big-endian with the sign bit flipped; binary CIDs
 (prefix-free, so concatenations split); strings uvarint-length-prefixed. A
@@ -395,15 +402,16 @@ A request entry (`{request: <record>, transport}`, `log.zig`) launches the
 transport's middleware as the request's thread (`scheduler.zig`
 `processRequest`, `middlewareOf`: the genesis's `middleware[transport]`,
 else its front door for `http`, `libp2p` and `local`), origin `{kind: "thread",
-program, args: {request, transport}, launchedBy: <record>, input: <entry>,
-at}` — so `requestThread(entry)` finds it again. Its steps run on
+program, class, arrival, launchedBy: <record>, place? (an `on` thread's: the stating statement's
+`{s, i, thread}`), answers?, input: <entry>, at, nonce?}` — so `requestThread(entry)` finds it again. Its steps run on
 `callFuelLimit`, read `match` — the dispatch row the kernel matched for the request (#115, `putMatch`:
 http by `route` and the claimed `x-bsv-auth-identity-key`, exact then longest prefix; libp2p by topic or
 protocol (exact) and the peer's key, else, for a topic no row is at, the app's subscription, #119), or for http `refused` (`path` | `session` | `sender`) — (and, first,
 `seen`; a genesis before #115, which carries `reads`, also `dispatch` and `reads`), and what their
 stdout lists in `admit` is routed after the step (`routeAdmits`; a message
-or `p2p` event once: `markUnique`, the `unique` map). A step may `await` a
-thread's origin; `rested()` steps its awaiters with `resolved`.
+or `p2p` event once: `markUnique`, the `unique` map). A step waits on threads by its output
+(`{wait: [thread CIDs], method}`); when every one is at rest the method runs on a `continuation`
+arrival with their outcomes, in the wait's order.
 
 `answer {entry, wait: ms}` → `{thread, state: "finished", answer: bytes}` |
 `{thread, state: "errored", error}` when the request's thread comes to rest
@@ -425,15 +433,16 @@ and an app's `on` of the name runs as a reaction with no claim on the answer (do
 `call {program: <CID or a genesis program's name>, fn, arg: bytes, caller?,
 now?}` → `{ok, result | error, fuel}` runs a program as a function over the
 current state (`scheduler.zig` `call`): its normal entry, with `input()` =
-`{kind: "call", fn, arg, caller?, now, self: {handle, identity},
-owner, programs, peers, defaults, names, reads (a genesis before #115), dispatch,
-pending, state}`; the result is its stdout, a non-zero exit the error (the
+`{kind: "call", fn, arg, caller?, now, self: {handle, identity}, …}` (a check's: `check: true`, its
+arg `{row, method, path, query, headers, body, sender?}` or `{row, firing}`, answering `{pass: v |
+null}` or `{refuse: {status, code?, reason}}`; a read's: `read: true`, its arg `{method, path, query,
+headers, body, sender?, passed: [], row}`); the result is its stdout, a non-zero exit the error (the
 last stderr line). Since #68 no request is a call: calls are host-side
 reads (the front door's fn `read`, the answer of a route that reads live
 state, after its request's thread; the broadcaster's questions later, #65).
 No entry and no writes: `put`/`putblock` go to the call's write cache,
-dropped with it, `keep`/`launch`/`await`/`advance`/
-`emit`/`deadline`/`authfetch` are refused (a call sends nothing), `wallet`
+dropped with it, `launch`/`sign`/`advance`/`emit`/`srv`/`on`/`off` are refused (a call sends nothing;
+`deadline` and `authfetch` are gone), `wallet`
 is answered by the host and not recorded, random is real. Fuel is limited by
 `defaults.callFuelLimit` (default 10^10) and reported. The `call` import
 (preview1 `call(prog, prog_len, fn, fn_len, arg, arg_len, out, cap)`, WIT
