@@ -269,12 +269,12 @@ func obCheckFull(t testing.TB, out obOut, identity string, q func(map[string]any
 	}
 }
 
-// obSerial: a binding's serial is 32 bytes (drawn from its first step's randomness), base64, and the
-// binding names the request it was stated for.
+// obSerial: a binding's serial is 32 bytes (drawn from its start's randomness), base64; the binding
+// names no request (the log ties each fact to the entry that stated it).
 func obSerial(t testing.TB, r obRow) {
 	t.Helper()
-	if _, ok := r.rec["request"].(cid.Cid); !ok {
-		t.Fatalf("binding %s: no request: %v", r.cid, r.rec)
+	if _, ok := r.rec["request"]; ok {
+		t.Fatalf("binding %s names a request: %v", r.cid, r.rec)
 	}
 	s, _ := r.rec["serialNumber"].(string)
 	if b, err := base64.StdEncoding.DecodeString(s); err != nil || len(b) != 32 {

@@ -598,13 +598,13 @@ func mbAPICheck(t testing.TB, out mbAPIOut, oneSat bool, q func(map[string]any) 
 		}
 		facts += 5 + 2
 
-		// The batch: one step's two in facts (the same request, places i 0 and 1), then B's alone.
+		// The batch: one step's two in facts (the same thread and step, places i 0 and 1), then B's alone.
 		bNews := q(map[string]any{"name": mbName("in", r.B, "news")})
 		fNews := q(map[string]any{"name": mbName("in", r.F, "news")})
 		if len(bNews) != 2 || len(fNews) != 1 {
 			t.Fatalf("%s: news in facts: B %d, F %d (want 2, 1)", r.Install, len(bNews), len(fNews))
 		}
-		if bNews[0].s != fNews[0].s || bNews[0].i != 0 || fNews[0].i != 1 || bNews[0].rec["request"] != fNews[0].rec["request"] || sender(fNews[0]) != r.A {
+		if bNews[0].s != fNews[0].s || bNews[0].i != 0 || fNews[0].i != 1 || !bNews[0].thread.Equals(fNews[0].thread) || sender(fNews[0]) != r.A {
 			t.Fatalf("%s: the batch's facts are not one step's: %v %v", r.Install, bNews[0], fNews[0])
 		}
 		if bNews[0].rec["body"] != fNews[0].rec["body"] {
