@@ -647,8 +647,26 @@ const World = struct {
     }
 
     /// More of the genesis: its `calls` approvals, and the real signer app (test/boot/signer, the
-    /// skein-signer build) installed at head `signer/app`, its program `signer`.
-    const Extra = struct { calls: ?Value = null, signer_app: bool = false, handle: []const u8 = "t" };
+    /// skein-signer build) installed at head `signer/app`, its program `signer`; `twin`: the test
+    /// program installed again as the app so named (its program `main`, the same code), files and all.
+    const Extra = struct { calls: ?Value = null, signer_app: bool = false, handle: []const u8 = "t", twin: ?[]const u8 = null };
+
+    /// Runtime stage B: an app's files as an install leaves them (boot_rules.zig: the record's
+    /// `tree`), here only etc/app.json = `manifest(name)`.
+    fn appTree(s: Store, a_: std.mem.Allocator, name: []const u8) ![]u8 {
+        const blob = try tree.hashBlob(a_, try manifest(a_, name));
+        try s.putBlock(blob.cid, blob.object);
+        const etc = try tree.hashTree(a_, &.{.{ .mode = .file, .name = "app.json", .cid = blob.cid }});
+        try s.putBlock(etc.cid, etc.object);
+        const root = try tree.hashTree(a_, &.{.{ .mode = .dir, .name = "etc", .cid = etc.cid }});
+        try s.putBlock(root.cid, root.object);
+        return root.cid;
+    }
+
+    /// The test apps' etc/app.json.
+    fn manifest(a_: std.mem.Allocator, name: []const u8) ![]u8 {
+        return std.fmt.allocPrint(a_, "{{\"name\": \"{s}\", \"config\": {{\"greeting\": \"hello from {s}\"}}}}\n", .{ name, name });
+    }
 
     fn initExtra(gpa: std.mem.Allocator, rows: []const Value, with_root: bool, apps: []const []const u8, services: ?Value, extra: Extra) !*World {
         const w = try gpa.create(World);
@@ -678,9 +696,22 @@ const World = struct {
         try app.put("kind", cbor.string("app"));
         try app.put("name", cbor.string("next"));
         try app.put("programs", ps.value());
+        try app.put("tree", cbor.cidv(try appTree(s, a_, "next")));
         const ac = try s.put(a_, app.value());
         var hs = cbor.MapBuilder.init(a_);
         try hs.put("next/app", cbor.cidv(ac));
+        if (extra.twin) |name| {
+            var pr = cbor.MapBuilder.init(a_);
+            for (p.value().map) |e| try pr.put(e.key, if (std.mem.eql(u8, e.key, "name") or std.mem.eql(u8, e.key, "app")) cbor.string(name) else e.value);
+            var pm = cbor.MapBuilder.init(a_);
+            try pm.put("main", cbor.cidv(try s.put(a_, pr.value())));
+            var ar = cbor.MapBuilder.init(a_);
+            try ar.put("kind", cbor.string("app"));
+            try ar.put("name", cbor.string(name));
+            try ar.put("programs", pm.value());
+            try ar.put("tree", cbor.cidv(try appTree(s, a_, name)));
+            try hs.put(try std.fmt.allocPrint(a_, "{s}/app", .{name}), cbor.cidv(try s.put(a_, ar.value())));
+        }
         for (apps) |name| {
             const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fmt.allocPrint(a_, "test/call/{s}.wasm", .{name}), a_, .limited(1 << 22));
             const bc = try cidm.ofRaw(a_, bytes);
@@ -883,6 +914,25 @@ const World = struct {
 
     fn head(w: *World, name: []const u8) !?[]u8 {
         return w.store().headTree(w.a(), name);
+    }
+
+    /// Runtime stage B: the file at `path` as the kernel reads it (its `read`, through a kernel
+    /// call of the test program's `readfile`, over the committed store); null: there is none.
+    fn fileAt(w: *World, path: []const u8) !?[]const u8 {
+        const a_ = w.a();
+        var m = cbor.MapBuilder.init(a_);
+        try m.put("path", cbor.string(path));
+        const res = try w.rt.call(a_, w.prog, "readfile", try cbor.encode(a_, m.value()), null, 1_800_000_000_000);
+        if (!res.ok) {
+            std.debug.print("fileAt {s}: {s}\n", .{ path, res.err });
+            return error.CallFailed;
+        }
+        const v = try cbor.decode(a_, res.result);
+        if (Value.bytesOf(v.get("data"))) |d| return d;
+        const e = Value.str(v.get("error")) orelse return error.CallFailed;
+        if (std.mem.startsWith(u8, e, "not found")) return null;
+        std.debug.print("fileAt {s}: {s}\n", .{ path, e });
+        return error.CallFailed;
     }
 };
 
@@ -1332,7 +1382,8 @@ test "skein next: an event checked and committed; its row's handler runs (the ch
     try testing.expect(o == .committed);
     const e = (try w.store().get(a, o.committed.entry)).?;
     try testing.expectEqualStrings("next/ev", Value.str(e.get("name")).?);
-    try testing.expectEqualSlices(u8, Value.cidOf(e.get("event")).?, (try w.head("next/event")).?);
+    // The handler wrote the firing's record (dag-cbor) to next/event/v: the package the entry names.
+    try testing.expectEqualSlices(u8, (try w.store().bytes(a, Value.cidOf(e.get("event")).?)).?, (try w.fileAt("next/event/v")).?);
     const pkg = (try w.store().get(a, Value.cidOf(e.get("event")).?)).?;
     try testing.expectEqual(@as(i128, 7), pkg.get("record").?.get("height").?.int);
     // An event with no row: refused, nothing written.
@@ -1720,13 +1771,13 @@ test "B1: a fact emitted again in one step is listed again when its name's lates
     try testing.expectEqual(@as(i64, 2), last[0].place.i);
     try testing.expectEqualStrings("a", pingV((try s.get(a, last[0].record)).?));
 
-    // The subscription: stepped once per listing, three times, in order — its head ends at A's record.
+    // The subscription: stepped once per listing, three times, in order — its file ends as A's record.
     var ran: usize = 0;
     for (w.lines.items[lines0..]) |l| {
         if (std.mem.indexOf(u8, l, "event next/ping") != null and std.mem.indexOf(u8, l, "next.onping") != null) ran += 1;
     }
     try testing.expectEqual(@as(usize, 3), ran);
-    try testing.expectEqualSlices(u8, Value.cidOf(em[2]).?, (try w.head("next/pinged")).?);
+    try testing.expectEqualSlices(u8, (try s.bytes(a, Value.cidOf(em[2]).?)).?, (try w.fileAt("next/pinged/v")).?);
 
     // A, A in one step: listed once (the name's latest in the step is that record).
     const c2 = try w.arrive(try signedBy(a, kk().stranger, "/pings", "bb", "b4"));
@@ -1756,9 +1807,9 @@ test "skein next: on(name, fn) runs the app's function on each fact; on with no 
     defer w.deinit();
     const a = w.a();
     _ = try w.arrive(try signedBy(a, kk().stranger, "/on", "", "o1"));
-    try testing.expect((try w.head("next/pinged")) == null);
+    try testing.expect((try w.fileAt("next/pinged/v")) == null);
     _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "o2"));
-    try testing.expect((try w.head("next/pinged")) != null);
+    try testing.expect((try w.fileAt("next/pinged/v")) != null);
     const r = try w.arrive(try signedBy(a, kk().stranger, "/on-nofn", "", "o3"));
     try testing.expect(std.mem.indexOf(u8, Value.str((try bodyOf(a, r.answer)).get("error")).?, "name the class") != null);
 }
@@ -2404,6 +2455,7 @@ test "design 2c (T0) — a handler's error is its own saved state: the entry and
     const tip = try tipRec(w.store(), a, o.thread.?);
     try testing.expectEqualStrings("errored", Value.str(tip.get("state")).?);
     try testing.expect((try w.head("next/boomed")) == null);
+    try testing.expect((try w.fileAt("next/boomed/v")) == null);
     const n = Value.intOf((try w.store().get(a, o.entry)).?.get("n")).?;
     try testing.expectEqual(@as(i64, @intCast(n + 1)), (try atPointer(a, &w.mem)).cursor);
 }
@@ -2512,6 +2564,7 @@ test "N3: a step that fails after emitting, moving a head and launching lands no
     try testing.expectEqual(threads + 2, (try w.store().threads(a)).len);
     try testing.expectEqual(pings0, (try w.store().events(a, .{ .name = "next/ping" })).len);
     try testing.expect((try w.head("next/failmid")) == null);
+    try testing.expect((try w.fileAt("next/failmid/v")) == null);
     try testing.expectEqual(@as(usize, 1), try w.threadFacts(mid));
 }
 
@@ -2557,7 +2610,9 @@ test "T1 (G4, Q-T3): a wait is the step's output — the step's emits and launch
     try testing.expectEqualStrings("resumed", Value.str(u[0].get("end").?.get("method")).?);
     if (u[0].get("heads")) |h| try testing.expectEqual(@as(usize, 0), h.array.len);
     try testing.expectEqual(@as(usize, 1), u[1].get("heads").?.array.len);
-    try testing.expect((try w.head("next/after-await")) != null);
+    var after = cbor.MapBuilder.init(a);
+    try after.put("after", S("resumed"));
+    try testing.expectEqualSlices(u8, try cbor.encode(a, after.value()), (try w.fileAt("next/after-await/v")).?);
     try testing.expectEqualStrings("child", Value.bytesOf((try bodyOf(a, c.answer)).get("resolved")).?);
 }
 
@@ -3554,7 +3609,7 @@ test "chain slice (K-2): events with source — the chain's facts and another in
     try testing.expectEqualStrings("chain/tx/ab", pre[1].get("name").?.string);
     // A place is no source's `after`; an unknown source is answered.
     try testing.expect((try srcCall(w, try query(a, &.{ .{ "source", S("chain") }, .{ "name", S("chain/tip") }, .{ "after", try query(a, &.{.{ "s", cbor.int(1) }}) } }))).get("error") != null);
-    try testing.expectEqualStrings("events: source nobody: no such source", (try srcCall(w, try query(a, &.{ .{ "source", S("nobody") }, .{ "name", S("x") } }))).get("error").?.string);
+    try testing.expectEqualStrings("facts: source nobody: no such source", (try srcCall(w, try query(a, &.{ .{ "source", S("nobody") }, .{ "name", S("x") } }))).get("error").?.string);
     try testing.expect((try srcCall(w, try query(a, &.{ .{ "source", S("a/b") }, .{ "name", S("x") } }))).get("error") != null);
     // A read row.
     const rd = try w.check(try plain(a, "/srcread", ""));
@@ -3578,7 +3633,7 @@ test "chain slice (K-2): a step reads only its own instance — events with a so
     const a = w.a();
     _ = try r.chain.putFact(a, "chain/tip", try be8(a, 1), try chainRec(a, "chain/tip", &.{.{ "height", cbor.int(100) }}));
     const s = try w.arrive(try signedBy(a, kk().stranger, "/srcstep", "", "ss1"));
-    try testing.expectEqualStrings("events: source: a step reads only what its instance holds", (try bodyOf(a, s.answer)).get("error").?.string);
+    try testing.expectEqualStrings("facts: source: a step reads only what its instance holds", (try bodyOf(a, s.answer)).get("error").?.string);
 }
 
 // ---------------------------------------------------------------- the chain module's checks and the commit's chain part (K-3)
@@ -3935,7 +3990,7 @@ test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer com
     try testing.expectEqualSlices(u8, try cbor.encode(a, rd), try cbor.encode(a, d1.get("read").?));
     try testing.expect(hasCidIn(d1.get("blocks").?.array, r1));
     try testing.expect(try w.store().has(r1));
-    const pkg = (try w.store().get(a, (try w.head("next/event")).?)).?;
+    const pkg = try cbor.decode(a, (try w.fileAt("next/event/v")).?);
     try testing.expectEqualStrings("pending", pkg.get("record").?.get("status").?.string);
     try testing.expectEqualSlices(u8, try be8(a, 1), Value.bytesOf(pkg.get("version")).?);
     // door.received: the ping as it arrived.
@@ -3995,7 +4050,7 @@ test "chain slice (K-4): a ping from another instance — its fact's version is 
     try testing.expect(std.mem.order(u8, (try w.store().taken(a, "peer", "next/ping", "next/heard")).?.version, v1) == .gt);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 26 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 27 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -4020,11 +4075,11 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 26), (try cbor.decode(a, f)).int);
-    // A store of an older format — 25 (before the step model: threads of `args`, `awaits`,
-    // `result`), 22 (before the chain module: the BEEF a raw block, no door.relied) — is refused,
-    // nothing read of it (no migration).
-    for ([_]i64{ 25, 22 }) |older| {
+    try testing.expectEqual(@as(i128, 27), (try cbor.decode(a, f)).int);
+    // A store of an older format — 26 (before runtime stage B: kernel facts holding hashes), 25
+    // (before the step model: threads of `args`, `awaits`, `result`), 22 (before the chain module:
+    // the BEEF a raw block, no door.relied) — is refused, nothing read of it (no migration).
+    for ([_]i64{ 26, 25, 22 }) |older| {
         w.mem.keys.begin();
         try w.mem.keys.put("mformat", try cbor.encode(a, cbor.int(older)));
         try w.mem.keys.commit();
@@ -4517,7 +4572,7 @@ fn threadFactName(a: std.mem.Allocator, thread: []const u8) ![]const u8 {
     return std.mem.concat(a, u8, &.{ logm.THREAD_FACTS, try cidm.format(a, thread) });
 }
 
-test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/thread/<its thread> under the kernel's name in the write that holds the thread's last update: the outcome and a pointer to that update, never the body; at the step number, after the step's own fact; one key and one block more per finished thread" {
+test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/thread/<its thread> under the kernel's name in the write that holds the thread's last update: the outcome, no hash (format 27: no pointer to the update; the tip is the thread's), never the body; at the step number, after the step's own fact; one key and one block more per finished thread" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -4554,12 +4609,14 @@ test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/th
     try testing.expectEqual(@as(i64, 1), rows[0].place.i); // after the step's own fact (emitted[0])
     try testing.expectEqualSlices(u8, t, rows[0].place.thread);
     const rec = (try k.store().get(a, rows[0].record)).?;
-    try testing.expectEqual(@as(usize, 5), rec.map.len);
+    // {kind, event, app, state}: no hash (format 27); the update is the thread's tip (`last`).
+    try testing.expectEqual(@as(usize, 4), rec.map.len);
     try testing.expectEqualStrings("event", Value.str(rec.get("kind")).?);
     try testing.expectEqualStrings(name, Value.str(rec.get("event")).?);
     try testing.expectEqualStrings("kernel", Value.str(rec.get("app")).?);
     try testing.expectEqualStrings("finished", Value.str(rec.get("state")).?);
-    try testing.expectEqualSlices(u8, last, Value.cidOf(rec.get("update")).?);
+    try testing.expect(rec.get("update") == null);
+    try testing.expectEqualStrings("finished", Value.str(upd.get("state")).?);
     // Not the body: the response is in the update (its end.done), not in the fact's record.
     const stdout = Value.bytesOf(upd.get("end").?.get("done").?.get("body")).?;
     try testing.expect(stdout.len > 0);
@@ -4579,12 +4636,13 @@ test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/th
     try testing.expectEqualSlices(u8, t, notes[2].place.thread);
     try testing.expectEqualSlices(u8, try cbor.encode(a, rec), (try k.store().bytes(a, notes[2].record)).?);
     // What one say adds: before 2d c, l, p, t, v and 5 blocks; 2d one `v` key and one block more;
-    // design 2e one more of each (the request's fact).
+    // design 2e one more key (the request's fact). Its record holds no hash since format 27 (E1):
+    // the same record as the warm-up say's, so no new block.
     const h1 = Held.of(&d);
-    try testing.expectEqualStrings("c+1 l+1 p+1 t+1 v+3 · blocks +7", try h1.added(a, h0));
+    try testing.expectEqualStrings("c+1 l+1 p+1 t+1 v+3 · blocks +6", try h1.added(a, h0));
 }
 
-test "design 2d: another instance reads kernel/thread/<a thread of A> by source — the outcome and the pointer; not the body, and not the update it points to" {
+test "design 2d: another instance reads kernel/thread/<a thread of A> by source — the outcome, no hash; not the body, and not the update" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -4624,8 +4682,8 @@ test "design 2d: another instance reads kernel/thread/<a thread of A> by source 
     try testing.expectEqual(@as(i128, 200), r.status);
     const got = (try cbor.decode(a, r.body)).get("record").?;
     try testing.expectEqualStrings("finished", Value.str(got.get("state")).?);
-    try testing.expectEqualSlices(u8, update, Value.cidOf(got.get("update")).?);
-    try testing.expectEqual(@as(usize, 5), got.map.len);
+    try testing.expect(got.get("update") == null);
+    try testing.expectEqual(@as(usize, 4), got.map.len);
     // The body is A's update's, which B neither got nor can read.
     const stdout = Value.bytesOf((try ka.store().get(a, update)).?.get("end").?.get("done").?.get("body")).?;
     try testing.expect(std.mem.indexOf(u8, r.body, stdout) == null);
@@ -4680,7 +4738,8 @@ test "design 2d: every thread that finishes or fails states its fact — a launc
         try testing.expectEqual(@as(usize, 1), bn.len);
         const brec = (try x.store().get(a, bn[0].record)).?;
         try testing.expectEqualStrings("errored", Value.str(brec.get("state")).?);
-        const bu = (try x.store().get(a, Value.cidOf(brec.get("update")).?)).?;
+        try testing.expect(brec.get("update") == null);
+        const bu = try tipRec(x.store(), a, bo.thread.?);
         try testing.expectEqualStrings("errored", Value.str(bu.get("state")).?);
         const bv = try scheduler.answerValue(x.rt, a, bo.thread.?);
         try testing.expectEqual(@as(i128, 500), bv.get("answer").?.get("status").?.int);
@@ -4705,7 +4764,8 @@ test "design 2d: every thread that finishes or fails states its fact — a launc
         const frows = try x.store().events(a, .{ .name = try threadFactName(a, fo.thread.?) });
         const frec = (try x.store().get(a, frows[0].record)).?;
         try testing.expectEqualStrings("errored", Value.str(frec.get("state")).?);
-        try testing.expectEqualSlices(u8, (try x.store().chainTip(a, fo.thread.?)).?, Value.cidOf(frec.get("update")).?);
+        try testing.expect(frec.get("update") == null);
+        try testing.expectEqualStrings("errored", Value.str(fu.get("state")).?);
         try testing.expectEqual(@as(i64, 0), frows[0].place.i);
     }
     // A ping's thread (an event entry's handler).
@@ -4727,7 +4787,7 @@ test "design 2d: every thread that finishes or fails states its fact — a launc
     }
 }
 
-test "design 2d: an app cannot state a fact under kernel/ — its emit of kernel/thread/<a real thread> is refused (an app emits under its own name), with or without `app: kernel` asked for; its own name with `app` asked for is refused too; nothing stated, and of the kernel's only its own thread facts" {
+test "design 2d: an app cannot state a fact under kernel/ — its `state` of kernel/thread/<a real thread> is refused (an app states facts under its own name), with or without `app: kernel` asked for; its own name with `app` asked for is refused too; nothing stated, and of the kernel's only its own thread facts" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var rs = std.array_list.Managed(Value).init(arena.allocator());
@@ -4743,7 +4803,7 @@ test "design 2d: an app cannot state a fact under kernel/ — its emit of kernel
         const c = try w.arrive(try signedBy(a, kk().stranger, "/emitname", body, try std.fmt.allocPrint(a, "f{d}", .{i + 1})));
         const b = try bodyOf(a, c.answer);
         const err = Value.str(b.get("error")) orelse return error.NotRefused;
-        try testing.expect(std.mem.indexOf(u8, err, "an app emits under its own name") != null or std.mem.indexOf(u8, err, "are the kernel's to set") != null);
+        try testing.expect(std.mem.indexOf(u8, err, "an app states facts under its own name") != null or std.mem.indexOf(u8, err, "are the kernel's to set") != null);
     }
     // The real thread's fact, once (its own); none from the app, under any name.
     try testing.expectEqual(@as(usize, 1), (try w.store().events(a, .{ .name = forged })).len);
@@ -4751,7 +4811,7 @@ test "design 2d: an app cannot state a fact under kernel/ — its emit of kernel
     for (try w.threadFactsSince(n0)) |o| {
         const rec = (try w.store().get(a, o.record)).?;
         try testing.expectEqualStrings("kernel", Value.str(rec.get("app")).?);
-        try testing.expect(rec.get("update") != null);
+        try testing.expect(rec.get("state") != null);
         try testing.expect(!std.mem.eql(u8, o.name, forged));
     }
 }
@@ -4895,7 +4955,7 @@ fn listenOn(w: *World, name: []const u8, nonce: []const u8) !void {
     try testing.expectEqualStrings(name, Value.str((try bodyOf(w.a(), c.answer)).get("on")).?);
 }
 
-test "design 2e: an admitted request states kernel/request/<its route's address> once, when processed — not in write 1 (a write 2 that fails states nothing), stated by the start that processes it; at a step of its own before its handler's, the entry for the thread; the record names the entry and nothing of the body" {
+test "design 2e: an admitted request states kernel/request/<its route's address> once, when processed — not in write 1 (a write 2 that fails states nothing), stated by the start that processes it; at a step of its own before its handler's, the entry for the thread; the record holds no hash (E1) and nothing of the body" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
@@ -4926,11 +4986,12 @@ test "design 2e: an admitted request states kernel/request/<its route's address>
     try testing.expectEqualSlices(u8, entry, rows[0].place.thread);
     try testing.expectEqual(@as(i64, 0), rows[0].place.i);
     const rec = (try w.store().get(a, rows[0].record)).?;
-    try testing.expectEqual(@as(usize, 4), rec.map.len);
+    // {kind, event, app} (E1: no `entry`; the place's thread names it).
+    try testing.expectEqual(@as(usize, 3), rec.map.len);
     try testing.expectEqualStrings("event", Value.str(rec.get("kind")).?);
     try testing.expectEqualStrings("kernel/request/ping", Value.str(rec.get("event")).?);
     try testing.expectEqualStrings("kernel", Value.str(rec.get("app")).?);
-    try testing.expectEqualSlices(u8, entry, Value.cidOf(rec.get("entry")).?);
+    try testing.expect(rec.get("entry") == null);
     try testing.expect(std.mem.indexOf(u8, (try w.store().bytes(a, rows[0].record)).?, "the body") == null);
     // Its step is its own, before the handler's first step; the handler's thread is launched by
     // the package and marked as answering the entry.
@@ -4976,7 +5037,8 @@ test "design 2e: a second app's `on` of kernel/request/<address> runs as a react
     try testing.expectEqualStrings("kernel/request/ping", Value.str(hr.get("box")).?);
     // The firing carried the fact's record inline (no CID, no place, M5).
     try testing.expectEqualSlices(u8, (try w.store().bytes(a, req.record)).?, try cbor.encode(a, hr.get("record").?));
-    try testing.expectEqualSlices(u8, c.entry, Value.cidOf(hr.get("entry")).?);
+    try testing.expect(hr.get("record").?.get("entry") == null);
+    try testing.expectEqualSlices(u8, c.entry, req.place.thread);
     const reaction = heard[0].place.thread;
     const ro = (try w.store().get(a, reaction)).?;
     try testing.expectEqualSlices(u8, req.record, Value.cidOf(ro.get("launchedBy")).?);
@@ -5040,7 +5102,7 @@ test "design 2e: a request to a kernel operation states its fact — an app's re
     try w.expectReplayAndRebuildSame();
 }
 
-test "design 2e: a subscription delivery states its fact — kernel/request/<the event row's name>, the delivered entry named; the event row and a request row of the same address (both held by the route table) state the same name, told apart by the entry the record points to" {
+test "design 2e: a subscription delivery states its fact — kernel/request/<the event row's name>, the delivered entry its place's thread; the event row and a request row of the same address (both held by the route table) state the same name and the same record (E1), told apart by their places" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const al = arena.allocator();
@@ -5060,14 +5122,17 @@ test "design 2e: a subscription delivery states its fact — kernel/request/<the
     var rows = try factsNamed(w, "kernel/request/next/ev");
     try testing.expectEqual(@as(usize, 1), rows.len);
     const ev_entry = o.committed.entry;
-    try testing.expectEqualSlices(u8, ev_entry, Value.cidOf((try w.store().get(a, rows[0].record)).?.get("entry")).?);
+    try testing.expectEqualSlices(u8, ev_entry, rows[0].place.thread);
     // The request row /next/ev: the same fact name.
     const q = try w.arrive(try signedBy(a, kk().stranger, "/next/ev", "", "fe2"));
     rows = try factsNamed(w, "kernel/request/next/ev");
     try testing.expectEqual(@as(usize, 2), rows.len);
+    // One identical record stated twice under one name (E1): two rows, two places, the same record.
+    try testing.expectEqualSlices(u8, rows[0].record, rows[1].record);
+    try testing.expect(rows[0].place.s < rows[1].place.s);
     var kinds: [2][]const u8 = undefined;
     for (rows, 0..) |x, i| {
-        const e = (try w.store().get(a, Value.cidOf((try w.store().get(a, x.record)).?.get("entry")).?)).?;
+        const e = (try w.store().get(a, x.place.thread)).?;
         kinds[i] = if (e.get("request") != null) "request" else if (e.get("event") != null and e.get("name") != null) "event" else "?";
         if (std.mem.eql(u8, kinds[i], "request")) try testing.expectEqualSlices(u8, q.entry, x.place.thread);
         if (std.mem.eql(u8, kinds[i], "event")) try testing.expectEqualSlices(u8, ev_entry, x.place.thread);
@@ -5110,7 +5175,7 @@ test "design 2e: an entry whose handler is not in its app states its fact — re
     try w.expectReplayAndRebuildSame();
 }
 
-test "design 2e: another instance reads kernel/request/<a route of A> by source — the record and the pointer; not the body, and not the entry it points to" {
+test "design 2e: another instance reads kernel/request/<a route of A> by source — the record, no hash (E1); not the body, and not the entry" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -5147,10 +5212,10 @@ test "design 2e: another instance reads kernel/request/<a route of A> by source 
     const r = (try kb.rt().check(a, rq.value())).read.answer;
     try testing.expectEqual(@as(i128, 200), r.status);
     const got = (try cbor.decode(a, r.body)).get("record").?;
-    try testing.expectEqual(@as(usize, 4), got.map.len);
+    try testing.expectEqual(@as(usize, 3), got.map.len);
     try testing.expectEqualStrings(name, Value.str(got.get("event")).?);
     try testing.expectEqualStrings("kernel", Value.str(got.get("app")).?);
-    try testing.expectEqualSlices(u8, entry, Value.cidOf(got.get("entry")).?);
+    try testing.expect(got.get("entry") == null);
     // Not the body (the request's name and value), and not the entry: B neither got nor can read it.
     try testing.expect(std.mem.indexOf(u8, r.body, "txstatus/said/secret") == null);
     try testing.expect(!db.blocks.contains(entry));
@@ -5171,6 +5236,203 @@ test "design 2e: exactly once across replay and rebuild — the request facts an
     try w.expectReplayAndRebuildSame();
     try testing.expectEqual(@as(usize, 2), (try factsNamed(w, "kernel/request/ping")).len);
     try testing.expectEqual(@as(usize, 2), (try factsNamed(w, "listen/heard")).len);
+}
+
+// ---------------------------------------------------------------- runtime stage B: files by path
+
+/// A world whose rows reach the test program's `files` (next's own routes and, for the twin app
+/// `other`, /other/files-read), `stated`, `oldimports` and `callref`; root held unless `claimable`.
+fn filesWorld(claimable: bool) !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(al);
+    try rs.appendSlice(try startRows(al));
+    for ([_][]const u8{ "write", "writefail", "callwrite", "read", "list", "remove" }) |op|
+        try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S(try std.fmt.allocPrint(al, "/files-{s}", .{op})) }, .{ "role", S("user") }, .{ "handler", S("next.main.files") } }));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/other/files-read") }, .{ "role", S("user") }, .{ "handler", S("other.main.files") } }));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/other/files-write") }, .{ "role", S("user") }, .{ "handler", S("other.main.files") } }));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/stated") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/oldimports") }, .{ "role", S("user") }, .{ "handler", S("next.main.oldimports") } }));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/callref") }, .{ "role", S("user") }, .{ "handler", S("next.main.callref") } }));
+    if (claimable) try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/claim") }, .{ "role", S("user") }, .{ "handler", S("kernel.claim") } }));
+    return World.initExtra(testing.allocator, rs.items, !claimable, &.{}, null, .{ .twin = "other" });
+}
+
+/// POST `path` with the body {path: `file`, data?}: the answer's body.
+fn filesOp(w: *World, path: []const u8, file: []const u8, data: ?[]const u8, nonce: []const u8) !Value {
+    const a = w.a();
+    var m = cbor.MapBuilder.init(a);
+    try m.put("path", S(file));
+    if (data) |d| try m.put("data", .{ .bytes = d });
+    const c = try w.arrive(try signedBy(a, kk().stranger, path, try cbor.encode(a, m.value()), nonce));
+    try testing.expectEqualStrings("finished", c.state);
+    return bodyOf(a, c.answer);
+}
+
+/// The error a files op answered (the test fails when it answered none).
+fn filesErr(v: Value) ![]const u8 {
+    return Value.str(v.get("error")) orelse error.NotRefused;
+}
+
+test "runtime stage B (7.3.1, 7.3.8): a file written in a step is read back in the same step and by its in-VM callee, by the kernel's read after the commit, and by another app in a later entry; a callee's write is the step's; list and remove; a replay and a rebuild give the same heads, files and facts" {
+    const w = try filesWorld(false);
+    defer w.deinit();
+    try testing.expect((try w.head("next/docs")) == null);
+    const wr = try filesOp(w, "/files-write", "next/docs/a/v", "hello", "fw1");
+    try testing.expectEqualStrings("hello", Value.bytesOf(wr.get("back")).?);
+    try testing.expectEqualStrings("hello", Value.bytesOf(wr.get("callee").?.get("data")).?);
+    // The head is `<app>/<second part>`, a git tree; the rest the file's path in it.
+    const docs = (try w.head("next/docs")).?;
+    try testing.expect(tree.gitDigest(docs) != null);
+    try testing.expectEqualStrings("hello", (try w.fileAt("next/docs/a/v")).?);
+    // Another app reads it in a later entry (reads are global; writes are the app's own).
+    const other = try filesOp(w, "/other/files-read", "next/docs/a/v", null, "fw2");
+    try testing.expectEqualStrings("hello", Value.bytesOf(other.get("data")).?);
+    // An in-VM callee's write lands with the calling step.
+    const cw = try filesOp(w, "/files-callwrite", "next/docs/b/v", "by callee", "fw3");
+    try testing.expectEqualStrings("by callee", Value.bytesOf(cw.get("back")).?);
+    try testing.expectEqualStrings("by callee", (try w.fileAt("next/docs/b/v")).?);
+    // list: {name, kind, size}, sorted by name; a folder's size 0.
+    const ls = (try filesOp(w, "/files-list", "next/docs", null, "fw4")).get("entries").?.array;
+    try testing.expectEqual(@as(usize, 2), ls.len);
+    try testing.expectEqualStrings("a", Value.str(ls[0].get("name")).?);
+    try testing.expectEqualStrings("dir", Value.str(ls[0].get("kind")).?);
+    try testing.expectEqual(@as(i128, 0), ls[0].get("size").?.int);
+    try testing.expectEqualStrings("b", Value.str(ls[1].get("name")).?);
+    const lf = (try filesOp(w, "/files-list", "next/docs/a", null, "fw5")).get("entries").?.array;
+    try testing.expectEqual(@as(usize, 1), lf.len);
+    try testing.expectEqualStrings("v", Value.str(lf[0].get("name")).?);
+    try testing.expectEqualStrings("file", Value.str(lf[0].get("kind")).?);
+    try testing.expectEqual(@as(i128, 5), lf[0].get("size").?.int);
+    // remove: the file goes; a missing one and a folder are refused.
+    try testing.expect((try filesOp(w, "/files-remove", "next/docs/b/v", null, "fw6")).get("removed").?.bool);
+    try testing.expect((try w.fileAt("next/docs/b/v")) == null);
+    try testing.expect(std.mem.startsWith(u8, try filesErr(try filesOp(w, "/files-remove", "next/docs/b/v", null, "fw7")), "not found"));
+    try testing.expect(std.mem.indexOf(u8, try filesErr(try filesOp(w, "/files-remove", "next/docs/a", null, "fw8")), "is a directory") != null);
+    // A read of what is not there: "not found".
+    try testing.expect(std.mem.startsWith(u8, try filesErr(try filesOp(w, "/files-read", "next/docs/zz", null, "fw9")), "not found"));
+    try testing.expect(std.mem.startsWith(u8, try filesErr(try filesOp(w, "/files-read", "nowhere/x", null, "fw10")), "not found"));
+    // 7.3.8: the log rebuilds to the same keys (heads, facts) and pointers; the files read the same.
+    const docs_now = (try w.head("next/docs")).?;
+    try testing.expect(!std.mem.eql(u8, docs, docs_now)); // b/v removed: the folder b stays, empty
+    try w.expectReplayAndRebuildSame();
+    try testing.expectEqualSlices(u8, docs_now, (try w.head("next/docs")).?);
+    try testing.expectEqualStrings("hello", (try w.fileAt("next/docs/a/v")).?);
+    try testing.expect((try w.fileAt("next/docs/b/v")) == null);
+}
+
+test "runtime stage B (7.3.2): a step that writes a file and then fails leaves the head unmoved; the next read finds no file" {
+    const w = try filesWorld(false);
+    defer w.deinit();
+    const a = w.a();
+    _ = try filesOp(w, "/files-write", "next/docs/a/v", "kept", "ff1");
+    const before = (try w.head("next/docs")).?;
+    var m = cbor.MapBuilder.init(a);
+    try m.put("path", S("next/docs/c/v"));
+    try m.put("data", .{ .bytes = "lost" });
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/files-writefail", try cbor.encode(a, m.value()), "ff2"));
+    try testing.expectEqualStrings("errored", c.state);
+    try testing.expectEqualSlices(u8, before, (try w.head("next/docs")).?);
+    try testing.expect((try w.fileAt("next/docs/c/v")) == null);
+    try testing.expect(std.mem.startsWith(u8, try filesErr(try filesOp(w, "/files-read", "next/docs/c/v", null, "ff3")), "not found"));
+    try testing.expectEqualStrings("kept", (try w.fileAt("next/docs/a/v")).?);
+}
+
+test "runtime stage B (7.3.3): a write outside the writing app's name is refused, as are a write to `grants`, to `<app>/app` (E7, unsettled), a path of fewer than three parts and a part `..`; nothing moves" {
+    const w = try filesWorld(false);
+    defer w.deinit();
+    const tip0 = try w.tip();
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "other/docs/v", "outside next's own name" },
+        .{ "grants/x/v", "outside next's own name" },
+        .{ "next/app/etc/app.json", "next/app is the app's install" },
+        .{ "next/v", "a path is <app>/<head>/<file path" },
+        .{ "next/docs/../v", "each part of a path is a name" },
+    };
+    for (cases, 0..) |cs, i| {
+        const err = try filesErr(try filesOp(w, "/files-write", cs[0], "x", try std.fmt.allocPrint(w.a(), "fr{d}", .{i})));
+        if (std.mem.indexOf(u8, err, cs[1]) == null) {
+            std.debug.print("{s}: {s}\n", .{ cs[0], err });
+            return error.WrongRefusal;
+        }
+    }
+    // The other app writes under its own name only: next's files are not its.
+    try testing.expect(std.mem.indexOf(u8, try filesErr(try filesOp(w, "/other/files-write", "next/docs/v", "x", "fr9")), "outside other's own name") != null);
+    try testing.expect((try w.head("next/docs")) == null);
+    try testing.expect((try w.head("other/docs")) == null);
+    try testing.expect((try w.head("next/v")) == null);
+    try testing.expect(!std.mem.eql(u8, tip0, try w.tip())); // the requests were logged; no head moved
+}
+
+test "runtime stage B (7.3.4): a read of <app>/app/etc/app.json gives the install's manifest bytes; a read under a head whose value is a record (`claim`) fails \"not a file tree\"" {
+    const w = try filesWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    const want = try World.manifest(a, "next");
+    try testing.expectEqualStrings(want, Value.bytesOf((try filesOp(w, "/files-read", "next/app/etc/app.json", null, "fm1")).get("data")).?);
+    try testing.expectEqualStrings(try World.manifest(a, "other"), (try w.fileAt("other/app/etc/app.json")).?);
+    const ls = (try filesOp(w, "/files-list", "next/app", null, "fm2")).get("entries").?.array;
+    try testing.expectEqual(@as(usize, 1), ls.len);
+    try testing.expectEqualStrings("etc", Value.str(ls[0].get("name")).?);
+    // The claim leaves the head `claim` holding a record.
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/kernel/claim", "", "fm3"));
+    try testing.expectEqualStrings("kernel", c.state);
+    try testing.expect((try w.head(scheduler.Runtime.CLAIM_HEAD)) != null);
+    const err = try filesErr(try filesOp(w, "/files-read", "claim/x", null, "fm4"));
+    try testing.expect(std.mem.indexOf(u8, err, "claim is not a file tree") != null);
+}
+
+test "runtime stage B (7.3.5): a `facts` lookup in a step sees the step's own earlier fact with its place; rows are {name, place, record}, no `cid`" {
+    const w = try filesWorld(false);
+    defer w.deinit();
+    const a = w.a();
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/stated", "", "fs1"));
+    try testing.expectEqualStrings("finished", c.state);
+    const rows = (try bodyOf(a, c.answer)).get("rows").?.array;
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqual(@as(usize, 3), rows[0].map.len);
+    try testing.expect(rows[0].get("cid") == null);
+    try testing.expectEqualStrings("next/ping", Value.str(rows[0].get("name")).?);
+    try testing.expectEqualStrings("s", Value.str(rows[0].get("record").?.get("v")).?);
+    const pl = rows[0].get("place").?;
+    // The place the index gives the same fact once committed.
+    const ix = (try w.store().events(a, .{ .name = "next/ping" }))[0];
+    try testing.expectEqual(ix.place.s, @as(i64, @intCast(Value.intOf(pl.get("s")).?)));
+    try testing.expectEqual(ix.place.i, @as(i64, @intCast(Value.intOf(pl.get("i")).?)));
+}
+
+test "runtime stage B (7.3.6): no import opens a block by its hash — get, put, putblock, head, advance, emit and events answer 52 (unknown, as any import the kernel does not know); `state` answers 0 and no CID" {
+    const w = try filesWorld(false);
+    defer w.deinit();
+    const a = w.a();
+    const blocks = w.mem.blocks.count();
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/oldimports", "", "fo1"));
+    try testing.expectEqualStrings("finished", c.state);
+    const b = try bodyOf(a, c.answer);
+    for ([_][]const u8{ "get", "put", "putblock", "head", "advance", "emit", "events" }) |imp| {
+        try testing.expectEqual(@as(i128, 52), b.get(imp).?.int);
+    }
+    try testing.expectEqual(@as(i128, 0), b.get("state").?.int);
+    try testing.expectEqual(@as(usize, 1), (try w.store().events(a, .{ .name = "next/ping" })).len);
+    try testing.expect(w.mem.blocks.count() > blocks);
+}
+
+test "runtime stage B (7.3.7): call by reference \"<app>.<fn>\" reaches the callee; an unknown app, an unknown function and a malformed reference fail naming the reference" {
+    const w = try filesWorld(false);
+    defer w.deinit();
+    const a = w.a();
+    const ok = try w.arrive(try signedBy(a, kk().stranger, "/callref", "next.fakepass", "fc1"));
+    const out = try cbor.decode(a, Value.bytesOf((try bodyOf(a, ok.answer)).get("out")).?);
+    try testing.expect(out.get("pass").?.get("principal") != null);
+    // The twin app's function by its own name: the same code, reached as `other`.
+    const tw = try w.arrive(try signedBy(a, kk().stranger, "/callref", "other.fakepass", "fc2"));
+    try testing.expect((try bodyOf(a, tw.answer)).get("out") != null);
+    for ([_][]const u8{ "nobody.x", "next.nosuch", "next" }, 0..) |ref, i| {
+        const c = try w.arrive(try signedBy(a, kk().stranger, "/callref", ref, try std.fmt.allocPrint(a, "fc{d}", .{i + 3})));
+        const err = Value.str((try bodyOf(a, c.answer)).get("error")) orelse return error.NotRefused;
+        try testing.expect(std.mem.indexOf(u8, err, ref) != null);
+    }
 }
 
 // ---------------------------------------------------------------- design 6: key work is a launched thread

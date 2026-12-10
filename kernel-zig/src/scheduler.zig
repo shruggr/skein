@@ -85,6 +85,8 @@ const grants = @import("grants.zig");
 const onm = @import("on.zig");
 const bm = @import("boot_manifest.zig");
 const storem = @import("store.zig");
+const vfsm = @import("vfs.zig");
+const treem = @import("tree.zig");
 const Store = @import("store.zig").Store;
 const Rejected = @import("store.zig").Rejected;
 const brc100 = @import("brc100");
@@ -380,7 +382,7 @@ pub const Runtime = struct {
     /// entry `ctx`.
     fn threadFactOut(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, origin: []const u8, uc: []const u8) !void {
         const u = try rt.getOrNotFound(a, uc);
-        const f = (try logm.threadFact(a, origin, uc, u)) orelse return;
+        const f = (try logm.threadFact(a, origin, u)) orelse return;
         const c = try cbor.cidOfValue(a, f.record);
         _ = try rt.launchFor(a, ctx, .{ .cid = c, .name = f.name, .place = f.place }, null);
     }
@@ -708,8 +710,7 @@ pub const Runtime = struct {
 
     /// One check of the row over the package (SPEC 4):
     /// a function of an app's program, run as a call in the deterministic profile — its clock the
-    /// arrival's time, its random seeded by the arrival record's CID, the blocks earlier checks
-    /// named visible to it, nothing written. It answers {refuse: {status, code?, reason}} or
+    /// arrival's time, its random seeded by the arrival record's CID, nothing written. It answers {refuse: {status, code?, reason}} or
     /// {pass: <value> | null}, the value handed on to the handler (`passed`, in row order) as
     /// opaque data. Null: passed on (`pkg` updated); else the refusal. The kernel's own chain.beef
     /// passes null.
@@ -723,10 +724,7 @@ pub const Runtime = struct {
         const what = "check";
         const f = (try resolveFn(a, store, name)) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: no such function (the app's record at <app>/app names no program for it)", .{ what, name }));
         const arg = try checkArg(a, row, pkg);
-        var pending = std.StringHashMap([]const u8).init(a);
-        var it = pkg.blocks.iterator();
-        while (it.next()) |e| if (e.value_ptr.*) |b| try pending.put(e.key_ptr.*, b);
-        const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, arg), null, at, .{ .seed = seed, .pending = &pending, .routes = rows });
+        const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, arg), null, at, .{ .seed = seed, .routes = rows });
         pkg.fuel += res.result.fuel;
         try pkg.relied.appendSlice(a, res.relied);
         if (!res.result.ok) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} failed: {s}", .{ what, name, res.result.err }));
@@ -809,13 +807,31 @@ pub const Runtime = struct {
         const out = chainlib.module.check(a, r, try toChain(a, pkg.record)) catch |err| return try no(a, name, "the chain: {s}", .{reads.failed orelse @errorName(err)});
         if (out.refused) |x| return .{ .status = x.status, .code = x.code, .reason = x.reason };
         const p = out.pass.?;
-        pkg.record = try fromChain(a, out.package);
-        for (p.blocks) |b| try pkg.blocks.put(a, b.cid, b.bytes);
         var txid = p.txid;
         std.mem.reverse(u8, &txid);
+        // Runtime stage B (E5): the envelope also names the txid the check proved (the door's
+        // `tx.txid`), hex; its `beef` pointer stays as it is until the chain stage.
+        pkg.record = try withEnvelopeTxid(a, try fromChain(a, out.package), txid);
+        for (p.blocks) |b| try pkg.blocks.put(a, b.cid, b.bytes);
         pkg.tx = .{ .beef = p.pointer, .txid = try a.dupe(u8, &txid) };
         reads.verified(a, p.verified) catch |err| return try no(a, name, "the chain: {s}", .{reads.failed orelse @errorName(err)});
         return null;
+    }
+
+    /// The checked package with `txid` (hex of the proved txid, display order) added to its body's
+    /// envelope.
+    fn withEnvelopeTxid(a: std.mem.Allocator, pkg: Value, txid: [32]u8) !Value {
+        const payload = pkg.get("payload") orelse return error.BadValue;
+        const env = payload.get("body") orelse return error.BadValue;
+        if (env != .map or payload != .map or pkg != .map) return error.BadValue;
+        var e = cbor.MapBuilder.init(a);
+        for (env.map) |x| if (!std.mem.eql(u8, x.key, "txid")) try e.put(x.key, x.value);
+        try e.put("txid", cbor.string(try a.dupe(u8, &std.fmt.bytesToHex(txid, .lower))));
+        var p = cbor.MapBuilder.init(a);
+        for (payload.map) |x| try p.put(x.key, if (std.mem.eql(u8, x.key, "body")) e.value() else x.value);
+        var m = cbor.MapBuilder.init(a);
+        for (pkg.map) |x| try m.put(x.key, if (std.mem.eql(u8, x.key, "payload")) p.value() else x.value);
+        return m.value();
     }
 
     /// A value of the kernel's codec as the chain module's (and back): the same dag-cbor.
@@ -957,7 +973,8 @@ pub const Runtime = struct {
     /// An app's function "<app>.<fn>" (dispatch.zig fnRef: "<app>.<role>.<fn>", or "<app>.<fn>" for an
     /// app with one program): its program record's CID and the function, through the app record at
     /// `<app>/app` (its `programs`), as the store stands; null when it names none.
-    pub fn resolveFn(a: std.mem.Allocator, store: Store, ref: []const u8) !?struct { program: []const u8, func: []const u8, app: []const u8 } {
+    pub const Resolved = struct { program: []const u8, func: []const u8, app: []const u8 };
+    pub fn resolveFn(a: std.mem.Allocator, store: Store, ref: []const u8) !?Resolved {
         const f = dispatch.fnRef(ref) orelse return null;
         const rec = (try appRecord(a, store, f.app)) orelse return null;
         const ps = rec.get("programs");
@@ -1583,7 +1600,7 @@ pub const Runtime = struct {
 
     /// Design 2e: an admitted entry is a fact — `kernel/request/<the route's address>` (log.zig
     /// requestFactName: the row's key, a request or read row's path, an event row's name), its record
-    /// {kind: "event", event, app: "kernel", entry} stated when the entry is processed, before
+    /// {kind: "event", event, app: "kernel"} (E1: no hash) stated when the entry is processed, before
     /// anything of it runs, at a step number of its own (the next), index 0, the entry's CID for the
     /// thread (store.zig stateFact). Null (a line said, nothing stated) when the address makes no
     /// fact's name.
@@ -1593,7 +1610,7 @@ pub const Runtime = struct {
             return null;
         };
         const place = Place{ .s = (try rt.store.lastStep()) + 1, .i = 0, .thread = ctx.cid };
-        const rec = try logm.requestFact(a, name, ctx.cid);
+        const rec = try logm.requestFact(a, name);
         const c = try rt.store.stateFact(a, name, rec, place);
         return .{ .cid = c, .name = name, .place = place };
     }
@@ -2396,18 +2413,17 @@ pub const Runtime = struct {
         const host = program.Host{
             .ctx = &st,
             .input = hInput,
-            .get = hGet,
-            .put = hPut,
-            .putBlock = hPutBlock,
             .launch = hLaunch,
-            .head = hHead,
-            .advance = hAdvance,
             .sign = hSign,
-            .emit = hEmit,
+            .state = hState,
             .srv = hSrv,
             .call = hCall,
             .callAs = hCallAs,
-            .events = hEvents,
+            .facts = hFacts,
+            .read = hRead,
+            .list = hList,
+            .write = hWrite,
+            .remove = hRemove,
             .on = hOn,
             .off = hOff,
         };
@@ -2563,26 +2579,8 @@ pub const Runtime = struct {
         st.random.fill(out);
     }
 
-    fn notFound(imp: *program.Imports, c: []const u8) program.Err {
-        return imp.failFmt("not found: {s}", .{fmtCid(imp.alloc, c)});
-    }
-
     fn hInput(imp: *program.Imports) []const u8 {
         return stepOf(imp).input;
-    }
-    fn hGet(imp: *program.Imports, c: []const u8) program.Err![]const u8 {
-        const st = stepOf(imp);
-        return (st.rt.store.bytes(st.a, c) catch return imp.failWith("store error")) orelse notFound(imp, c);
-    }
-    fn hPut(imp: *program.Imports, bytes: []const u8) program.Err![]const u8 {
-        const st = stepOf(imp);
-        const v = cbor.decode(st.a, bytes) catch return imp.failWith("CBOR decode error");
-        return st.rt.store.put(st.a, v) catch return imp.failWith("store error");
-    }
-    fn hPutBlock(imp: *program.Imports, c: []const u8, bytes: []const u8) program.Err!void {
-        const st = stepOf(imp);
-        if (!cidm.hashMatches(c, bytes)) return imp.failFmt("putblock: bytes do not hash to {s}", .{fmtCid(st.a, c)});
-        st.rt.store.putBlock(c, bytes) catch return imp.failWith("store error");
     }
     /// `launch(class, value)` (the step model): a thread of `class` — a class of the launching
     /// program's app, "<class>" or "<role>.<class>" (on.zig handlerOf) — on `value` (dag-cbor), its
@@ -2617,39 +2615,234 @@ pub const Runtime = struct {
         try st.launched.append(c);
         return c;
     }
-    fn hHead(imp: *program.Imports, name: []const u8) program.Err!?[]const u8 {
-        const st = stepOf(imp);
-        if (!heads.isHeadName(name)) return imp.failFmt("head: bad name {s}", .{try json.quoted(st.a, name)});
-        // A step sees its own moves (#40: an in-VM call may advance a head its caller then reads).
+    // -------------------------------------------------- files by path (runtime stage B)
+
+    /// A head's value as the step sees it: its own moves first, newest first (a callee's write is
+    /// read by its caller in the same step), then the store's.
+    fn stepHead(st: *StepState, name: []const u8) !?[]const u8 {
         var i = st.moves.items.len;
         while (i > 0) : (i -= 1) if (std.mem.eql(u8, st.moves.items[i - 1][0], name)) return st.moves.items[i - 1][1];
-        return heads.headTree(st.a, st.rt.store, name) catch imp.failWith("store error");
+        return heads.headTree(st.a, st.rt.store, name);
     }
-    /// `advance` (#77): only a head in the running program's write scope — an app's program (listed
-    /// in its app's record at `<app>/app`) writes `<app>/…`. Any other program record (one a step
-    /// put and launched or called) runs, and writes no head (K1).
-    fn hAdvance(imp: *program.Imports, name: []const u8, t: []const u8) program.Err!void {
+
+    /// Where heads are read from for a path: a step (its own moves seen) or a store as it stands (a
+    /// check's, a read's, a kernel call's).
+    const HeadsAt = union(enum) {
+        step: *StepState,
+        store: Store,
+
+        fn value(h: HeadsAt, a: std.mem.Allocator, name: []const u8) !?[]const u8 {
+            if (!heads.isHeadName(name)) return null;
+            return switch (h) {
+                .step => |st| stepHead(st, name),
+                .store => |s| heads.headTree(a, s, name),
+            };
+        }
+        fn storeOf(h: HeadsAt) Store {
+            return switch (h) {
+                .step => |st| st.rt.store,
+                .store => |s| s,
+            };
+        }
+    };
+
+    /// A path's parts: split on `/`, empty parts dropped.
+    fn pathParts(a: std.mem.Allocator, path: []const u8) ![]const []const u8 {
+        var out = std.array_list.Managed([]const u8).init(a);
+        var it = std.mem.splitScalar(u8, path, '/');
+        while (it.next()) |x| if (x.len > 0) try out.append(x);
+        return out.items;
+    }
+
+    /// The tree a head's value is the root of: a git tree itself, or an app's install record (kind
+    /// "app") its `tree`; null: neither (a record-valued head such as `claim` or `grants`).
+    fn treeOfHead(a: std.mem.Allocator, store: Store, v: []const u8) ?[]const u8 {
+        if (treem.gitDigest(v) != null) return v;
+        const r = store.getOpt(a, v) orelse return null;
+        if (!std.mem.eql(u8, Value.str(r.get("kind")) orelse "", "app")) return null;
+        const t = Value.cidOf(r.get("tree")) orelse return null;
+        return if (treem.gitDigest(t) != null) t else null;
+    }
+
+    /// A path's node: the head (the longest head name that is the path's first two parts, else its
+    /// first), its tree, the rest resolved in it (vfs.zig, the last part not followed as a link).
+    /// Fails "not found: <path>" when there is no head or no entry, or the error's own text.
+    fn pathNode(imp: *program.Imports, a: std.mem.Allocator, at: HeadsAt, what: []const u8, path: []const u8) program.Err!struct { v: *vfsm.Vfs, node: *vfsm.Node } {
+        const parts = pathParts(a, path) catch return error.OutOfMemory;
+        if (parts.len == 0) return imp.failFmt("{s}: the path names no head (<head>/<path…>)", .{what});
+        var head: []const u8 = "";
+        var value: ?[]const u8 = null;
+        var rest: []const []const u8 = &.{};
+        if (parts.len >= 2) {
+            const two = std.mem.concat(a, u8, &.{ parts[0], "/", parts[1] }) catch return error.OutOfMemory;
+            if (at.value(a, two) catch return imp.failWith("store error")) |v| {
+                head = two;
+                value = v;
+                rest = parts[2..];
+            }
+        }
+        if (value == null) if (at.value(a, parts[0]) catch return imp.failWith("store error")) |v| {
+            head = parts[0];
+            value = v;
+            rest = parts[1..];
+        };
+        const hv = value orelse return imp.failFmt("not found: {s}", .{path});
+        const root = treeOfHead(a, at.storeOf(), hv) orelse return imp.failFmt("{s}: {s} is not a file tree", .{ what, head });
+        const v = vfsm.Vfs.init(a, at.storeOf(), root) catch return error.OutOfMemory;
+        const rel = std.mem.join(a, "/", rest) catch return error.OutOfMemory;
+        const node = v.resolve(v.root, rel, false) catch |err| switch (err) {
+            error.Errno => return if (v.errno == vfsm.E.NOENT or v.errno == vfsm.E.NOTDIR) imp.failFmt("not found: {s}", .{path}) else imp.failFmt("{s}: {s}: errno {d}", .{ what, path, v.errno }),
+            error.Fatal => return imp.failFmt("{s}: {s}: {s}", .{ what, path, v.fatal_msg }),
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        return .{ .v = v, .node = node };
+    }
+
+    /// `read(path)`: a regular file's bytes; anything else (no head, no entry, a directory, a link):
+    /// "not found: <path>".
+    fn readPath(imp: *program.Imports, a: std.mem.Allocator, at: HeadsAt, path: []const u8) program.Err![]const u8 {
+        const r = try pathNode(imp, a, at, "read", path);
+        if (r.node.kind != .file) return imp.failFmt("not found: {s} (not a file)", .{path});
+        return r.v.content(r.node) catch |err| switch (err) {
+            error.Errno => imp.failFmt("read: {s}: errno {d}", .{ path, r.v.errno }),
+            error.Fatal => imp.failFmt("read: {s}: {s}", .{ path, r.v.fatal_msg }),
+            error.OutOfMemory => error.OutOfMemory,
+        };
+    }
+
+    /// `list(dir)`: a directory's files and directories, by name, as dag-cbor [{name, kind: "file" |
+    /// "dir", size}] (a file's length; 0 for a directory). Not a directory: "not found: <path>".
+    fn listPath(imp: *program.Imports, a: std.mem.Allocator, at: HeadsAt, path: []const u8) program.Err![]const u8 {
+        const r = try pathNode(imp, a, at, "list", path);
+        if (r.node.kind != .dir) return imp.failFmt("not found: {s} (not a directory)", .{path});
+        const fail = struct {
+            fn f(i: *program.Imports, v: *vfsm.Vfs, p: []const u8, err: vfsm.FsError) program.Err {
+                return switch (err) {
+                    error.Errno => i.failFmt("list: {s}: errno {d}", .{ p, v.errno }),
+                    error.Fatal => i.failFmt("list: {s}: {s}", .{ p, v.fatal_msg }),
+                    error.OutOfMemory => error.OutOfMemory,
+                };
+            }
+        }.f;
+        const m = r.v.entries(r.node) catch |err| return fail(imp, r.v, path, err);
+        var names = std.array_list.Managed([]const u8).init(a);
+        var it = m.iterator();
+        while (it.next()) |e| switch (e.value_ptr.*.kind) {
+            .file, .dir => try names.append(e.key_ptr.*),
+            else => {},
+        };
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lt);
+        const out = try a.alloc(Value, names.items.len);
+        for (names.items, out) |n, *o| {
+            const node = m.get(n).?;
+            var e = cbor.MapBuilder.init(a);
+            try e.put("name", cbor.string(n));
+            try e.put("kind", cbor.string(if (node.kind == .dir) "dir" else "file"));
+            const size: usize = if (node.kind == .dir) 0 else (r.v.content(node) catch |err| return fail(imp, r.v, path, err)).len;
+            try e.put("size", cbor.int(size));
+            o.* = e.value();
+        }
+        return cbor.encode(a, .{ .array = out }) catch error.OutOfMemory;
+    }
+
+    fn hRead(imp: *program.Imports, path: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
-        if (!heads.isHeadName(name)) return imp.failFmt("advance: bad head name {s}", .{try json.quoted(st.a, name)});
-        if (std.mem.eql(u8, name, grants.HEAD)) return imp.failFmt("advance: {s} is the kernel's own (the grants); no program writes it", .{grants.HEAD});
-        const run_ = &st.progs.items[st.progs.items.len - 1];
-        const prog = run_.record;
-        const pname = Value.str(prog.get("name")) orelse "?";
-        if (run_.install == null) run_.install = installedIn(st.a, st.rt.store, run_.cid, prog) catch return imp.failWith("store error");
-        if (run_.install.? == .none) return imp.failFmt("advance: {s} is outside the write scope of {s}: its program record {s} is not listed in its app's record at <app>/app, so it writes no head", .{ try json.quoted(st.a, name), pname, fmtCid(st.a, run_.cid) });
-        if (!mayAdvance(prog, run_.install.?, name)) return imp.failFmt("advance: {s} is outside the write scope of {s} (app {s} writes only heads under its own name, {s}/…)", .{ try json.quoted(st.a, name), pname, Value.str(prog.get("app")) orelse "?", Value.str(prog.get("app")) orelse "?" });
-        if (!(st.rt.store.has(t) catch false)) return imp.failFmt("advance: tree {s} is not in the store", .{fmtCid(st.a, t)});
-        try st.moves.append(.{ name, t });
+        return readPath(imp, st.a, .{ .step = st }, path);
+    }
+    fn hList(imp: *program.Imports, path: []const u8) program.Err![]const u8 {
+        const st = stepOf(imp);
+        return listPath(imp, st.a, .{ .step = st }, path);
+    }
+
+    /// `write(path, bytes)` (runtime stage B, E4): a file at "<app>/<head>/<file path…>" — `<app>` the
+    /// calling app (the program running now: the thread's, or an in-VM callee's; a program record no
+    /// app lists writes nothing, K1), the head `<app>/<head>` (never the install `<app>/app`, E7), at
+    /// least one part of file path, each part a name (vfs.zig checkName). The head's tree as the step
+    /// sees it (stepHead), or the empty tree for a new head; the folders made; the new tree committed
+    /// (only blocks not held are put) and the head's move kept on the step (`moves`): it lands with the
+    /// step's write, or not at all (a failed step moves no head).
+    fn hWrite(imp: *program.Imports, path: []const u8, bytes: []const u8) program.Err!void {
+        return writePath(imp, "write", path, bytes);
+    }
+    /// `remove(path)`: the file at such a path goes, the same way (no file there: an error).
+    fn hRemove(imp: *program.Imports, path: []const u8) program.Err!void {
+        return writePath(imp, "remove", path, null);
+    }
+
+    fn writePath(imp: *program.Imports, what: []const u8, path: []const u8, bytes: ?[]const u8) program.Err!void {
+        const st = stepOf(imp);
+        const a = st.a;
+        const app = (try callingApp(st, imp)) orelse return imp.failFmt("{s}: the calling program is not installed (an app's program), so it writes no file", .{what});
+        var parts = std.array_list.Managed([]const u8).init(a);
+        var it = std.mem.splitScalar(u8, path, '/');
+        while (it.next()) |x| try parts.append(x);
+        const ps = parts.items;
+        for (ps) |x| if (x.len == 0 or x.len > 255 or std.mem.eql(u8, x, ".") or std.mem.eql(u8, x, "..") or std.mem.indexOfScalar(u8, x, 0) != null)
+            return imp.failFmt("{s}: {s}: each part of a path is a name (not empty, `.` or `..`; no NUL; at most 255 bytes)", .{ what, try json.quoted(a, path) });
+        if (ps.len < 3) return imp.failFmt("{s}: {s}: a path is <app>/<head>/<file path…>", .{ what, try json.quoted(a, path) });
+        if (!std.mem.eql(u8, ps[0], app)) return imp.failFmt("{s}: {s} is outside {s}'s own name (an app writes only under {s}/…)", .{ what, try json.quoted(a, path), app, app });
+        if (std.mem.eql(u8, ps[1], "app")) return imp.failFmt("{s}: {s}/app is the app's install (its record): no program writes it", .{ what, app });
+        const head = try std.mem.concat(a, u8, &.{ ps[0], "/", ps[1] });
+        if (!heads.isHeadName(head)) return imp.failFmt("{s}: {s} is not a head's name (no space or NUL)", .{ what, try json.quoted(a, head) });
+        const store = st.rt.store;
+        const root = (stepHead(st, head) catch return imp.failWith("store error")) orelse blk: {
+            // A new head: the empty tree, its block held (the vfs reads the root from the store).
+            const e = treem.hashTree(a, &.{}) catch return error.OutOfMemory;
+            if (!(store.has(e.cid) catch return imp.failWith("store error"))) store.putBlock(e.cid, e.object) catch return imp.failWith("store error");
+            break :blk e.cid;
+        };
+        if (treem.gitDigest(root) == null) return imp.failFmt("{s}: {s} is not a file tree", .{ what, head });
+        const v = vfsm.Vfs.init(a, store, root) catch return error.OutOfMemory;
+        const fail = struct {
+            fn f(i: *program.Imports, vv: *vfsm.Vfs, w: []const u8, p: []const u8, err: anyerror) program.Err {
+                return switch (err) {
+                    error.Errno => i.failFmt("{s}: {s}: errno {d}", .{ w, p, vv.errno }),
+                    error.Fatal => i.failFmt("{s}: {s}: {s}", .{ w, p, vv.fatal_msg }),
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => i.failWith("store error"),
+                };
+            }
+        }.f;
+        var dir = v.root;
+        for (ps[2 .. ps.len - 1]) |seg| {
+            const m = v.entries(dir) catch |err| return fail(imp, v, what, path, err);
+            if (m.get(seg)) |n| {
+                if (n.kind != .dir) return if (bytes == null) imp.failFmt("not found: {s}", .{path}) else imp.failFmt("{s}: {s}: {s} is not a directory", .{ what, path, seg });
+                dir = n;
+            } else {
+                if (bytes == null) return imp.failFmt("not found: {s}", .{path});
+                const d = v.newDir(dir) catch return error.OutOfMemory;
+                v.link(dir, seg, d) catch |err| return fail(imp, v, what, path, err);
+                dir = d;
+            }
+        }
+        const last = ps[ps.len - 1];
+        const m = v.entries(dir) catch |err| return fail(imp, v, what, path, err);
+        if (bytes) |b| {
+            if (m.get(last)) |n| if (n.kind == .dir) return imp.failFmt("write: {s} is a directory", .{path});
+            const f = v.newFile(dir, b, false) catch return error.OutOfMemory;
+            v.link(dir, last, f) catch |err| return fail(imp, v, what, path, err);
+        } else {
+            const n = m.get(last) orelse return imp.failFmt("not found: {s}", .{path});
+            if (n.kind == .dir) return imp.failFmt("remove: {s} is a directory (remove takes a file)", .{path});
+            v.unlink(dir, last) catch |err| return fail(imp, v, what, path, err);
+        }
+        const new_root = v.commit() catch |err| return fail(imp, v, what, path, err);
+        try st.moves.append(.{ head, try a.dupe(u8, new_root) });
     }
 
     /// A program running in a step (the thread's, or an in-VM callee): its record, the record's
-    /// CID, and how it is installed (looked up at its first `advance`, then kept for the step).
+    /// CID, and how it is installed (looked up at its first write, call or statement, then kept for
+    /// the step).
     const Running = struct { record: Value, cid: []const u8, install: ?Install = null };
 
     /// How a program record is installed (K1): `app` — listed under `programs` in the app record at
     /// `<app>/app` for the `app` its record names, so it writes `<app>/…` and nothing else; `none` —
-    /// any other record (one a step put), which runs (launch and call take any program record) but
-    /// writes no head, emits no fact and holds no grant.
+    /// any other record, which runs but writes no file, states no fact and holds no grant.
     pub const Install = enum { app, none };
 
     fn mapHasCid(m: ?Value, c: []const u8) bool {
@@ -2695,18 +2888,6 @@ pub const Runtime = struct {
         return try std.fmt.allocPrint(a, "callAs: {s} is not approved to call {s} as {s}", .{ from, to, try json.quoted(a, name) });
     }
 
-    /// Whether a program record installed as `install` may advance `name`: an app's `<app>/…`.
-    pub fn mayAdvance(prog: Value, install: Install, name: []const u8) bool {
-        return switch (install) {
-            .none => false,
-            .app => if (Value.str(prog.get("app"))) |app| appScope(app, name) else false,
-        };
-    }
-
-    fn appScope(app: []const u8, name: []const u8) bool {
-        return name.len > app.len and std.mem.startsWith(u8, name, app) and name[app.len] == '/';
-    }
-
     /// Why `frame` is not a request a signing thread does, or null (design 6): a BRC-100 request
     /// frame that decodes, of a served call (sign_calls), not the identity key (the input's
     /// `self.identity`: no key work).
@@ -2746,24 +2927,25 @@ pub const Runtime = struct {
         return c;
     }
 
-    /// The `emit` import (#65, #119; SPEC 5): a fact {event: <a name under the emitting app's>,
-    /// …fields} → the record's CID. Listed on the update, it lands with the step's write; no
-    /// signature, no signer call. A message to a key is out of this cut (SPEC 5): refused.
-    fn hEmit(imp: *program.Imports, msg: []const u8) program.Err![]const u8 {
+    /// The `state` import (runtime stage B; was `emit`, #65, #119; SPEC 5): a fact {event: <a name
+    /// under the stating app's>, …fields}. Listed on the update, it lands with the step's write; no
+    /// signature, no signer call; nothing comes back (no hash of it). A message to a key is out of
+    /// this cut (SPEC 5): refused.
+    fn hState(imp: *program.Imports, msg: []const u8) program.Err!void {
         const st = stepOf(imp);
-        const m = cbor.decode(st.a, msg) catch return imp.failWith("emit: the message is not dag-cbor");
-        if (m != .map) return imp.failWith("emit: want {event: <name>, …fields}");
+        const m = cbor.decode(st.a, msg) catch return imp.failWith("state: the fact is not dag-cbor");
+        if (m != .map) return imp.failWith("state: want {event: <name>, …fields}");
         const ev = m.get("event") orelse {
-            if (m.get("to") != null) return imp.failWith("emit: a message to a key is out of this cut (skein next: emit an event — a fact under the app's name — or call in-VM)");
-            return imp.failWith("emit: want {event: <name>, …fields}");
+            if (m.get("to") != null) return imp.failWith("state: a message to a key is out of this cut (skein next: state a fact under the app's name, or call in-VM)");
+            return imp.failWith("state: want {event: <name>, …fields}");
         };
-        return emitEvent(st, imp, m, ev);
+        _ = try emitEvent(st, imp, m, ev);
     }
 
     fn emitEvent(st: *StepState, imp: *program.Imports, m: Value, ev: Value) program.Err![]const u8 {
         const a = st.a;
-        const name = Value.str(ev) orelse return imp.failWith("emit: `event` is a name");
-        if (!dispatch.isBox(name)) return imp.failFmt("emit: event {s}: a name is not empty and has no space or NUL", .{try json.quoted(a, name)});
+        const name = Value.str(ev) orelse return imp.failWith("state: `event` is a name");
+        if (!dispatch.isBox(name)) return imp.failFmt("state: event {s}: a name is not empty and has no space or NUL", .{try json.quoted(a, name)});
         return emitOther(st, imp, m, name);
     }
 
@@ -2772,10 +2954,10 @@ pub const Runtime = struct {
         const app = try callingApp(st, imp);
         // 0.5.0: a fact is a slash path under the emitting app's own name — the event index's key
         // (index.zig `events`), as a head is under its app's name.
-        if (!logm.isEventName(name)) return imp.failFmt("emit: event {s}: a name is a slash path of segments: no empty segment, no space or NUL", .{try json.quoted(a, name)});
-        if (app == null or !logm.underApp(name, app.?)) return imp.failFmt("emit: event {s}: an app emits under its own name", .{try json.quoted(a, name)});
+        if (!logm.isEventName(name)) return imp.failFmt("state: event {s}: a name is a slash path of segments: no empty segment, no space or NUL", .{try json.quoted(a, name)});
+        if (app == null or !logm.underApp(name, app.?)) return imp.failFmt("state: event {s}: an app states facts under its own name", .{try json.quoted(a, name)});
         const rec = logm.eventRecord(a, m, name, app) catch |err| switch (err) {
-            error.Reserved => return imp.failWith("emit: an event's `kind` and `app` are the kernel's to set"),
+            error.Reserved => return imp.failWith("state: a fact's `kind` and `app` are the kernel's to set"),
             error.OutOfMemory => return error.OutOfMemory,
         };
         return listEvent(st, imp, rec);
@@ -2808,7 +2990,7 @@ pub const Runtime = struct {
     /// step emitting A, B, A under one name ends with A — and not again while it is the name's latest
     /// (A, A lists once).
     fn listEvent(st: *StepState, imp: *program.Imports, rec: Value) program.Err![]const u8 {
-        const c = st.rt.store.put(st.a, rec) catch return imp.failWith("emit: the event is not IPLD, or a store error");
+        const c = st.rt.store.put(st.a, rec) catch return imp.failWith("state: the fact is not IPLD, or a store error");
         const fact_name = logm.indexedName(rec);
         if (st.emitted_at.contains(c)) {
             const name = fact_name orelse return c;
@@ -2881,16 +3063,17 @@ pub const Runtime = struct {
         }
     }
 
-    /// 0.5.0: the event index read (program.zig eventsRead); 0.8.0: with the facts this step (and
-    /// its in-VM callees, one `emitted`) emitted so far, at the places its update will give them.
-    fn hEvents(imp: *program.Imports, query: []const u8) program.Err![]const u8 {
+    /// The `facts` import (runtime stage B; was `events`): the fact index read (program.zig
+    /// eventsRead); 0.8.0: with the facts this step (and its in-VM callees, one `emitted`) stated so
+    /// far, at the places its update will give them.
+    fn hFacts(imp: *program.Imports, query: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
-        if (try readsSource(imp, st.a, query)) return imp.failWith("events: source: a step reads only what its instance holds");
+        if (try readsSource(imp, st.a, query)) return imp.failWith("facts: source: a step reads only what its instance holds");
         const pending: ?program.Pending = .{ .s = st.ord, .thread = st.origin, .facts = st.facts.items, .by_name = &st.fact_names };
         return eventsAnswer(imp, st.a, st.rt.store, query, pending);
     }
 
-    /// Whether an `events` query names another source (the chain slice: a step reads only this
+    /// Whether a `facts` query names another source (the chain slice: a step reads only this
     /// instance). A query that is not one is left to eventsAnswer's refusal.
     fn readsSource(imp: *program.Imports, a: std.mem.Allocator, query: []const u8) program.Err!bool {
         _ = imp;
@@ -2906,44 +3089,39 @@ pub const Runtime = struct {
         };
         return program.eventsReadWith(a, store, q, pending) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            error.UnknownSource => imp.failFmt("events: source {s}: no such source", .{q.source.?}),
-            else => imp.failFmt("events: {s}", .{@errorName(err)}),
+            error.UnknownSource => imp.failFmt("facts: source {s}: no such source", .{q.source.?}),
+            else => imp.failFmt("facts: {s}", .{@errorName(err)}),
         };
     }
 
     // ------------------------------------------------------------ calls (#40)
 
-    /// An in-VM call from a step: the callee runs as part of the step — its kept records, launches
-    /// (signing threads included) and head moves are the step's, on the step's fuel and clock — with
-    /// its own input.
-    fn hCall(imp: *program.Imports, prog: []const u8, func: []const u8, arg: []const u8) program.Err![]const u8 {
-        return stepCall(imp, prog, func, null, arg);
+    /// An in-VM call from a step: the function `ref` ("<app>.<fn>", "<app>.<role>.<fn>"; resolveFn,
+    /// as a route's handler) runs as part of the step — its facts, file writes and launches (signing
+    /// threads included) are the step's, on the step's fuel and clock — with its own input.
+    fn hCall(imp: *program.Imports, ref: []const u8, arg: []const u8) program.Err![]const u8 {
+        return stepCall(imp, ref, null, arg);
     }
 
     /// A named in-VM call from a step (call permissions): checked against the grants' `calls`
     /// before the callee runs; the callee's input carries the name as `as`.
-    fn hCallAs(imp: *program.Imports, prog: []const u8, func: []const u8, name: []const u8, arg: []const u8) program.Err![]const u8 {
-        return stepCall(imp, prog, func, name, arg);
+    fn hCallAs(imp: *program.Imports, ref: []const u8, name: []const u8, arg: []const u8) program.Err![]const u8 {
+        return stepCall(imp, ref, name, arg);
     }
 
-    fn stepCall(imp: *program.Imports, prog: []const u8, func: []const u8, name: ?[]const u8, arg: []const u8) program.Err![]const u8 {
+    fn stepCall(imp: *program.Imports, ref: []const u8, name: ?[]const u8, arg: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
         const a = st.a;
         if (st.depth >= MAX_CALL_DEPTH) return imp.failWith("call: nested too deep");
-        const loaded = try loadCallee(st.rt, st.rt.store, imp, a, prog);
-        if (name) |n| if (namedCallProblem(a, st.rt.store, &st.progs.items[st.progs.items.len - 1], prog, loaded.record, n) catch return imp.failWith("store error")) |why| return imp.failWith(why);
+        const f = try resolveCallee(imp, a, st.rt.store, ref);
+        const loaded = try loadCallee(st.rt, st.rt.store, imp, a, f.program, ref);
+        if (name) |n| if (namedCallProblem(a, st.rt.store, &st.progs.items[st.progs.items.len - 1], f.program, loaded.record, n) catch return imp.failWith("store error")) |why| return imp.failWith(why);
         // #77: the callee's writes are the step's, in the callee's own write scope.
-        try st.progs.append(.{ .record = loaded.record, .cid = prog });
+        try st.progs.append(.{ .record = loaded.record, .cid = f.program });
         defer _ = st.progs.pop();
-        var ctx = callContext(a, st.rt.store, st.rt.genesis, func, arg, st.origin, st.at, null) catch |err| return imp.failFmt("call: {s}", .{@errorName(err)});
+        var ctx = callContext(a, st.rt.store, st.rt.genesis, f.func, arg, st.origin, st.at, null) catch |err| return imp.failFmt("call: {s}", .{@errorName(err)});
         // Call permissions: the checked name, written by the kernel only (a nameless call has none).
         if (name) |n| try ctx.put("as", cbor.string(n));
-        var extra = cbor.MapBuilder.init(a);
-        try extra.put("thread", cbor.cidv(st.origin));
-        try extra.put("step", cbor.int(st.n));
-        try extra.put("entry", cbor.cidv(st.entry));
-        try extra.put("at", cbor.int(st.at));
-        try ctx.put("step", extra.value());
         const saved = st.input;
         st.input = cbor.encode(a, ctx.value()) catch return error.OutOfMemory;
         st.depth += 1;
@@ -2951,24 +3129,30 @@ pub const Runtime = struct {
             st.input = saved;
             st.depth -= 1;
         }
-        return runCallee(imp, a, st.rt, loaded, func, st.host.?, st.svc.?);
+        return runCallee(imp, a, st.rt, loaded, ref, st.host.?, st.svc.?);
+    }
+
+    /// A call's `ref` as resolveFn finds it in `store`, or the call's error.
+    fn resolveCallee(imp: *program.Imports, a: std.mem.Allocator, store: Store, ref: []const u8) program.Err!Resolved {
+        return (resolveFn(a, store, ref) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failWith("store error")) orelse
+            imp.failFmt("call {s}: no such function (\"<app>.<fn>\" or \"<app>.<role>.<fn>\" of an installed app)", .{try json.quoted(a, ref)});
     }
 
     const Callee = struct { mod: *runner.Compiled, name: []const u8, record: Value };
 
-    fn loadCallee(rt: *Runtime, store: Store, imp: *program.Imports, a: std.mem.Allocator, prog: []const u8) program.Err!Callee {
+    fn loadCallee(rt: *Runtime, store: Store, imp: *program.Imports, a: std.mem.Allocator, prog: []const u8, ref: []const u8) program.Err!Callee {
         const p = store.getOpt(a, prog);
-        if (!programs.isProgram(p) or !hasWasm(p.?)) return imp.failFmt("call: {s} is not a wasm program record in the store", .{fmtCid(a, prog)});
+        if (!programs.isProgram(p) or !hasWasm(p.?)) return imp.failFmt("call {s}: its program is not a wasm program record in the store", .{ref});
         var msg: []const u8 = "";
         const mod = rt.runner.load(store, a, programs.wasmOf(p.?).?, &msg) catch |err| return switch (err) {
-            error.NotInStore, error.BadHash, error.Compile => imp.failFmt("call: {s}", .{msg}),
+            error.NotInStore, error.BadHash, error.Compile => imp.failFmt("call {s}: {s}", .{ ref, msg }),
             error.OutOfMemory => error.OutOfMemory,
-            else => imp.failFmt("call: {s}", .{@errorName(err)}),
+            else => imp.failFmt("call {s}: {s}", .{ ref, @errorName(err) }),
         };
         return .{ .mod = mod, .name = Value.str(p.?.get("name")).?, .record = p.? };
     }
 
-    fn runCallee(imp: *program.Imports, a: std.mem.Allocator, rt: *Runtime, c: Callee, func: []const u8, host: *const program.Host, svc: *wasi.Services) program.Err![]const u8 {
+    fn runCallee(imp: *program.Imports, a: std.mem.Allocator, rt: *Runtime, c: Callee, ref: []const u8, host: *const program.Host, svc: *wasi.Services) program.Err![]const u8 {
         const out = program.runProgramLimit(a, rt.runner, c.mod, c.name, host, svc, CALL_OUTPUT_LIMIT) catch |err| switch (err) {
             // Out of fuel: the callee's fatal is its caller's.
             error.Fatal => {
@@ -2977,7 +3161,7 @@ pub const Runtime = struct {
             },
             error.OutOfMemory => return error.OutOfMemory,
         };
-        if (out.exit_code != 0) return imp.failFmt("call {s}.{s}: {s}", .{ c.name, func, lastLine(a, out.stderr, out.exit_code) });
+        if (out.exit_code != 0) return imp.failFmt("call {s}: {s}", .{ ref, lastLine(a, out.stderr, out.exit_code) });
         return out.stdout;
     }
 
@@ -3004,28 +3188,25 @@ pub const Runtime = struct {
     pub const CallResult = struct { ok: bool, result: []const u8 = "", err: []const u8 = "", fuel: u64 };
 
     /// The kernel's `call` (#40): run `prog`'s entry as a function over the current state and return
-    /// what it wrote to stdout. No entry, no writes: `put` keeps records in memory for the call only;
-    /// heads, the store and the log are read as they stand (plus the entries admitted and not yet
-    /// processed, `pending`, and the committed state record, `state`). It launches nothing: no
-    /// key work (`sign` is refused). Fuel is limited by `callFuelLimit` and reported.
+    /// what it wrote to stdout. No entry, no writes: files, facts and the log are read as they stand.
+    /// It launches nothing: no key work (`sign` is refused). Fuel is limited by `callFuelLimit` and
+    /// reported.
     pub fn call(rt: *Runtime, a: std.mem.Allocator, prog: []const u8, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64) !CallResult {
         try rt.loadGenesis();
         return (try rt.callIn(a, rt.store, rt.genesis, prog, func, arg, caller, now, .{})).result;
     }
 
     /// How a call runs: a plain call; a check's (`seed`: the arrival record's CID — the
-    /// deterministic profile; `pending`: the blocks earlier checks named, visible to it; `routes`:
-    /// the route table the CHECK read, read once per check); a read's.
+    /// deterministic profile; `routes`: the route table the CHECK read, read once per check); a
+    /// read's.
     const CallMode = struct {
         seed: ?[]const u8 = null,
-        pending: ?*const std.StringHashMap([]const u8) = null,
         routes: ?[]const dispatch.Row = null,
         read: bool = false,
     };
 
     const CallOut = struct {
         result: CallResult,
-        puts: std.StringHashMap([]const u8),
         /// Every fact row the call read from another source (a check's: door.relied, Q-D).
         relied: []const Read = &.{},
     };
@@ -3033,12 +3214,10 @@ pub const Runtime = struct {
     /// A call (#40), a check's in the deterministic profile (CHECK), or a read
     /// row's. Its random is the one rule (syscalls.Entropy.seeded): a check's is seeded by the arrival
     /// record's CID and what it runs, (program, fn), and by no head (design 2b-2); a call's by the
-    /// log's tip as the call reads it and its input (program, fn, arg, caller), nothing else. The
-    /// blocks it put come back.
+    /// log's tip as the call reads it and its input (program, fn, arg, caller), nothing else.
     fn callIn(rt: *Runtime, a: std.mem.Allocator, store: Store, genesis: ?Value, prog: []const u8, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64, mode: CallMode) !CallOut {
-        var cs = CallState{ .rt = rt, .store = store, .a = a, .overlay = std.StringHashMap([]const u8).init(a), .meter = undefined, .random = undefined, .genesis = genesis, .progs = .init(a), .put_log = .init(a) };
-        if (genesis == null) return .{ .result = .{ .ok = false, .err = "call: no genesis", .fuel = 0 }, .puts = cs.overlay };
-        if (mode.pending) |p| cs.visible = p;
+        var cs = CallState{ .rt = rt, .store = store, .a = a, .meter = undefined, .random = undefined, .genesis = genesis, .progs = .init(a) };
+        if (genesis == null) return .{ .result = .{ .ok = false, .err = "call: no genesis", .fuel = 0 } };
         var meter = engine.Meter.init(callFuelLimit(genesis));
         cs.meter = &meter;
         if (mode.seed) |rc| {
@@ -3062,10 +3241,6 @@ pub const Runtime = struct {
             try ctx.put("check", .{ .bool = true });
         } else if (mode.read) {
             try ctx.put("read", .{ .bool = true });
-        } else {
-            var pend = std.array_list.Managed(Value).init(a);
-            for (try store.logFrom(a, try store.cursorGet())) |c| try pend.append(cbor.cidv(c));
-            try ctx.put("pending", .{ .array = pend.items });
         }
         cs.input = try cbor.encode(a, ctx.value());
         var host = callHost;
@@ -3075,32 +3250,28 @@ pub const Runtime = struct {
         cs.svc = &svc;
         cs.host = &host;
         var imp = program.Imports{ .host = &host, .alloc = a };
-        const loaded = loadCallee(rt, store, &imp, a, prog) catch |err| switch (err) {
-            error.Failed => return .{ .result = .{ .ok = false, .err = imp.last_error, .fuel = 0 }, .puts = cs.overlay },
+        const loaded = loadCallee(rt, store, &imp, a, prog, func) catch |err| switch (err) {
+            error.Failed => return .{ .result = .{ .ok = false, .err = imp.last_error, .fuel = 0 } },
             else => return err,
         };
         try cs.progs.append(.{ .record = loaded.record, .cid = prog });
         const out = program.runProgramLimit(a, rt.runner, loaded.mod, loaded.name, &host, &svc, CALL_OUTPUT_LIMIT) catch |err| switch (err) {
             error.Fatal => {
                 const f = rs.fatal orelse wasi.Fatal{ .message = "fatal" };
-                return .{ .result = .{ .ok = false, .err = if (f.kind == .fuel) runner.FUEL_EXHAUSTED else f.message, .fuel = meter.used() }, .puts = cs.overlay };
+                return .{ .result = .{ .ok = false, .err = if (f.kind == .fuel) runner.FUEL_EXHAUSTED else f.message, .fuel = meter.used() } };
             },
             error.OutOfMemory => return error.OutOfMemory,
         };
-        if (out.exit_code != 0) return .{ .result = .{ .ok = false, .err = lastLine(a, out.stderr, out.exit_code), .fuel = meter.used() }, .puts = cs.overlay };
-        return .{ .result = .{ .ok = true, .result = out.stdout, .fuel = meter.used() }, .puts = cs.overlay, .relied = cs.relied.items };
+        if (out.exit_code != 0) return .{ .result = .{ .ok = false, .err = lastLine(a, out.stderr, out.exit_code), .fuel = meter.used() } };
+        return .{ .result = .{ .ok = true, .result = out.stdout, .fuel = meter.used() }, .relied = cs.relied.items };
     }
 
-    /// A call's world: the records it put (in memory only), what it may read beside the store, its
-    /// clock, its random, its fuel.
+    /// A call's world: the store it reads (it writes nothing), its clock, its random, its fuel.
     const CallState = struct {
         rt: *Runtime,
         /// What the call reads: the runtime's store, or a view of it as committed.
         store: Store,
         a: std.mem.Allocator,
-        overlay: std.StringHashMap([]const u8),
-        /// A check's: the blocks earlier checks named, not written (readable, never returned as its own).
-        visible: ?*const std.StringHashMap([]const u8) = null,
         meter: *engine.Meter,
         clock: syscalls.ThreadClock = .{},
         random: syscalls.Entropy,
@@ -3113,27 +3284,24 @@ pub const Runtime = struct {
         /// The program running now (the call's, and under it each nested callee): who makes a named
         /// call (call permissions).
         progs: std.array_list.Managed(Running),
-        /// Every block put in this call's world, in order.
-        put_log: std.array_list.Managed([]const u8),
-        /// Every fact row it read from another source (`events` with a source), in order.
+        /// Every fact row it read from another source (`facts` with a source), in order.
         relied: std.ArrayListUnmanaged(Read) = .empty,
     };
 
     const callHost = program.Host{
         .ctx = undefined,
         .input = cInput,
-        .get = cGet,
-        .put = cPut,
-        .putBlock = cPutBlock,
         .launch = cLaunch,
-        .head = cHead,
-        .advance = cAdvance,
         .sign = cSign,
-        .emit = cEmit,
+        .state = cState,
         .srv = cSrv,
         .call = cCall,
         .callAs = cCallAs,
-        .events = cEvents,
+        .facts = cFacts,
+        .read = cRead,
+        .list = cList,
+        .write = cWrite,
+        .remove = cRemove,
         .on = cOn,
         .off = cOff,
     };
@@ -3155,36 +3323,19 @@ pub const Runtime = struct {
     fn cInput(imp: *program.Imports) []const u8 {
         return callOf(imp).input;
     }
-    fn cGet(imp: *program.Imports, c: []const u8) program.Err![]const u8 {
-        const cs = callOf(imp);
-        if (cs.overlay.get(c)) |b| return b;
-        if (cs.visible) |v| if (v.get(c)) |b| return b;
-        return (cs.store.bytes(cs.a, c) catch return imp.failWith("store error")) orelse notFound(imp, c);
-    }
-    fn cPut(imp: *program.Imports, bytes: []const u8) program.Err![]const u8 {
-        const cs = callOf(imp);
-        const v = cbor.decode(cs.a, bytes) catch return imp.failWith("CBOR decode error");
-        const blk = cbor.block(cs.a, v) catch return imp.failWith("the value is not IPLD");
-        try cs.overlay.put(blk.cid, blk.bytes);
-        try cs.put_log.append(blk.cid);
-        return blk.cid;
-    }
-    fn cPutBlock(imp: *program.Imports, c: []const u8, bytes: []const u8) program.Err!void {
-        const cs = callOf(imp);
-        if (!cidm.hashMatches(c, bytes)) return imp.failFmt("putblock: bytes do not hash to {s}", .{fmtCid(cs.a, c)});
-        const k = try cs.a.dupe(u8, c);
-        try cs.overlay.put(k, try cs.a.dupe(u8, bytes));
-        try cs.put_log.append(k);
-    }
     fn cLaunch(imp: *program.Imports, _: []const u8, _: []const u8) program.Err![]const u8 {
         return readOnly(imp, "launch");
     }
-    fn cAdvance(imp: *program.Imports, _: []const u8, _: []const u8) program.Err!void {
-        return readOnly(imp, "advance");
+    /// A kernel call writes no file: a step (or its in-VM callee) does.
+    fn cWrite(imp: *program.Imports, _: []const u8, _: []const u8) program.Err!void {
+        return readOnly(imp, "write");
     }
-    /// A kernel call sends nothing: only a step emits.
-    fn cEmit(imp: *program.Imports, _: []const u8) program.Err![]const u8 {
-        return imp.failWith("emit: a kernel call sends nothing (emit from a step)");
+    fn cRemove(imp: *program.Imports, _: []const u8) program.Err!void {
+        return readOnly(imp, "remove");
+    }
+    /// A kernel call states nothing: only a step states facts.
+    fn cState(imp: *program.Imports, _: []const u8) program.Err!void {
+        return imp.failWith("state: a kernel call states nothing (state from a step)");
     }
     /// A kernel call states nothing: a service request is made by a step.
     fn cSrv(imp: *program.Imports, _: []const u8, _: []const u8, _: []const u8) program.Err!void {
@@ -3196,7 +3347,7 @@ pub const Runtime = struct {
     fn cOff(imp: *program.Imports, _: []const u8, _: []const u8) program.Err!void {
         return readOnly(imp, "off");
     }
-    fn cEvents(imp: *program.Imports, query: []const u8) program.Err![]const u8 {
+    fn cFacts(imp: *program.Imports, query: []const u8) program.Err![]const u8 {
         const cs = callOf(imp);
         const q = switch (program.eventsQueryOf(cs.a, query) catch return error.OutOfMemory) {
             .ok => |x| x,
@@ -3206,41 +3357,49 @@ pub const Runtime = struct {
         // Another source's facts: each row read is one the call stood on (door.relied, Q-D).
         const rows = (cs.store.sourceEvents(cs.a, q) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return imp.failFmt("events: {s}", .{@errorName(err)}),
-        }) orelse return imp.failFmt("events: source {s}: no such source", .{src});
+            else => return imp.failFmt("facts: {s}", .{@errorName(err)}),
+        }) orelse return imp.failFmt("facts: source {s}: no such source", .{src});
         for (rows) |r| try cs.relied.append(cs.a, .{ .source = src, .name = r.name, .version = r.version, .cid = r.cid });
         const v = program.sourceRowsValue(cs.a, rows) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return imp.failFmt("events: {s}", .{@errorName(err)}),
+            else => return imp.failFmt("facts: {s}", .{@errorName(err)}),
         };
         return cbor.encode(cs.a, v) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return imp.failFmt("events: {s}", .{@errorName(err)}),
+            else => return imp.failFmt("facts: {s}", .{@errorName(err)}),
         };
     }
-    fn cHead(imp: *program.Imports, name: []const u8) program.Err!?[]const u8 {
+    /// Files by path over the store the call reads (a check's, a read's: as committed).
+    fn cRead(imp: *program.Imports, path: []const u8) program.Err![]const u8 {
         const cs = callOf(imp);
-        if (!heads.isHeadName(name)) return imp.failFmt("head: bad name {s}", .{try json.quoted(cs.a, name)});
-        return heads.headTree(cs.a, cs.store, name) catch imp.failWith("store error");
+        return readPath(imp, cs.a, .{ .store = cs.store }, path);
+    }
+    fn cList(imp: *program.Imports, path: []const u8) program.Err![]const u8 {
+        const cs = callOf(imp);
+        return listPath(imp, cs.a, .{ .store = cs.store }, path);
     }
     /// Design 6: a kernel call (a check, a read) does no key work — a signing thread is launched by
     /// a step, and a call launches nothing. A check verifies with bsvz's ProtoWallet in its app.
     fn cSign(imp: *program.Imports, _: []const u8) program.Err![]const u8 {
         return imp.failWith("sign: not in a check or a read (key work is a signing thread, launched by a step)");
     }
-    /// A call within a call: the same world (records put, fuel, clock), its own fn and arg.
-    fn cCall(imp: *program.Imports, prog: []const u8, func: []const u8, arg: []const u8) program.Err![]const u8 {
-        return callCall(imp, prog, func, null, arg);
+    /// A call within a call: the same world (fuel, clock), its own fn and arg; `ref` resolved as
+    /// from a step.
+    fn cCall(imp: *program.Imports, ref: []const u8, arg: []const u8) program.Err![]const u8 {
+        return callCall(imp, ref, null, arg);
     }
     /// A named call within a call: checked as from a step (call permissions).
-    fn cCallAs(imp: *program.Imports, prog: []const u8, func: []const u8, name: []const u8, arg: []const u8) program.Err![]const u8 {
-        return callCall(imp, prog, func, name, arg);
+    fn cCallAs(imp: *program.Imports, ref: []const u8, name: []const u8, arg: []const u8) program.Err![]const u8 {
+        return callCall(imp, ref, name, arg);
     }
-    fn callCall(imp: *program.Imports, prog: []const u8, func: []const u8, name: ?[]const u8, arg: []const u8) program.Err![]const u8 {
+    fn callCall(imp: *program.Imports, ref: []const u8, name: ?[]const u8, arg: []const u8) program.Err![]const u8 {
         const cs = callOf(imp);
         const a = cs.a;
         if (cs.depth >= MAX_CALL_DEPTH) return imp.failWith("call: nested too deep");
-        const loaded = try loadCallee(cs.rt, cs.store, imp, a, prog);
+        const f = try resolveCallee(imp, a, cs.store, ref);
+        const prog = f.program;
+        const func = f.func;
+        const loaded = try loadCallee(cs.rt, cs.store, imp, a, prog, ref);
         if (name) |n| if (namedCallProblem(a, cs.store, &cs.progs.items[cs.progs.items.len - 1], prog, loaded.record, n) catch return imp.failWith("store error")) |why| return imp.failWith(why);
         const outer = cbor.decode(a, cs.input) catch return imp.failWith("call: bad input");
         var m = cbor.MapBuilder.init(a);
@@ -3261,7 +3420,7 @@ pub const Runtime = struct {
             cs.input = saved;
             cs.depth -= 1;
         }
-        return runCallee(imp, a, cs.rt, loaded, func, cs.host.?, cs.svc.?);
+        return runCallee(imp, a, cs.rt, loaded, ref, cs.host.?, cs.svc.?);
     }
 };
 

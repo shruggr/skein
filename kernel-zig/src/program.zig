@@ -6,35 +6,53 @@
 // the result is held for take(out, cap). n < 0 is an error; error(out, cap)
 // returns its message.
 //
-//   emit(msg, len, out, cap) → n   a fact: dag-cbor {event: <a name under the app's>, …fields} →
-//                                  the record's CID (binary). Listed on the step's update
+//   state(rec, len) → 0            (runtime stage B; was `emit`) a fact: dag-cbor {event: <a name
+//                                  under the app's>, …fields}. Listed on the step's update
 //                                  (`emitted`), it lands with the step's write when the step ends
-//                                  without error. A message to a key: refused (skein next)
+//                                  without error. Nothing comes back: no hash of it. A message to a
+//                                  key: refused (skein next). A step and its in-VM callees only
 //   srv(service, len, path, len, rec, len) → 0   a service request (plan-host-events.md section 9):
 //                                  the kernel states `kernel/srv/<service>/<path>` under its own
 //                                  name, {kind: "event", event, app: "kernel", from: <the calling
 //                                  app>, request: <rec, dag-cbor>}, listed on the step's update as
-//                                  an emitted fact is. No permission check, no answer, no thread.
+//                                  a stated fact is. No permission check, no answer, no thread.
 //                                  The service is one name segment; the path is not empty. A step
 //                                  and its in-VM callees only; a check, a read or a kernel call: -1
 //   launch(class, len, value, len, out, cap) → n   a thread of `class` (a class of the launching
 //                                  program's app: "<class>" or "<role>.<class>") on `value`
 //                                  (dag-cbor), kicked off when the step ends (the launcher does not
-//                                  wait; it names the thread in its step's wait) → its origin.
-//                                  There is no `await`: a step's wait is its output (scheduler.zig)
-//   call(prog, fn, arg, out, cap) → n   an in-VM call (#40): run a program as a function
-//                                  (input kind "call"), its stdout the result
-//   events(q, len, out, cap) → n   (0.5.0) the event index (index.zig `events`): dag-cbor
-//                                  {name: <a name> | prefix: <a name prefix>, after?: {s,
-//                                  i, thread: <cid>}, limit?, latest?: bool} → dag-cbor
-//                                  [{name, place: {s, i, thread}, cid, record}] newest
-//                                  last (0.8.0: by the instance's step number `s`, then `i`): the facts emitted under that name (or every name
-//                                  the prefix starts), strictly after `after`, the last per
-//                                  name with `latest`, the first `limit`. A read: a pure
-//                                  function of the log up to this step, plus (0.8.0) the
-//                                  facts this step emitted so far — its in-VM callees' too —
-//                                  at the places its update will give them: exactly what the
-//                                  index answers once the update is written
+//                                  wait; it names the thread in its step's wait) → its origin (a
+//                                  thread id). There is no `await`: a step's wait is its output
+//                                  (scheduler.zig)
+//   call(ref, len, arg, len, out, cap) → n   an in-VM call (#40): the function `ref` ("<app>.<fn>"
+//                                  or "<app>.<role>.<fn>", resolved as a route's handler is) run
+//                                  with input kind "call", its stdout the result
+//   callAs(ref, len, name, len, arg, len, out, cap) → n   the same call stating `name` (call
+//                                  permissions: the grants' `calls`)
+//   facts(q, len, out, cap) → n    (runtime stage B; was `events`) the fact index (index.zig
+//                                  `events`): dag-cbor {name: <a name> | prefix: <a name prefix>,
+//                                  after?: {s, i, thread: <thread id>}, limit?, latest?: bool} →
+//                                  dag-cbor [{name, place: {s, i, thread}, record}] newest last (by
+//                                  the instance's step number `s`, then `i`): the facts stated under
+//                                  that name (or every name the prefix starts), strictly after
+//                                  `after`, the last per name with `latest`, the first `limit`. A
+//                                  read: a pure function of the log up to this step, plus the facts
+//                                  this step stated so far — its in-VM callees' too — at the places
+//                                  its update will give them: exactly what the index answers once
+//                                  the update is written. With `source` (a check's or a read's):
+//                                  that source's rows [{name, version, cid, record}]
+//   read(path, len, out, cap) → n  (runtime stage B) a file's bytes by path: the first part names a
+//                                  head (the longest head name that is the path's first two
+//                                  segments, else its first), the rest a path in the head's tree (an
+//                                  app's install `<app>/app` through its record's `tree`). A step sees
+//                                  its own writes. No file: the error "not found: <path>"
+//   list(path, len, out, cap) → n  a directory's entries the same way: dag-cbor [{name, kind: "file" |
+//                                  "dir", size}] (size: a file's length; 0 for a directory)
+//   write(path, len, data, len) → 0   a file at "<the calling app>/<head>/<file path…>": the head
+//                                  `<app>/<head>` (never `<app>/app` or `grants`) moves to a tree with
+//                                  the file, the folders made; it lands with the step's write, or
+//                                  not at all. A step and its in-VM callees only
+//   remove(path, len) → 0          the file at such a path goes (none there: an error)
 //   on(name, len, fn, fn_len) → 0  (0.5.2) subscribe: the class `fn` ("<role>.<class>", or
 //                                  "<class>" for an app with one program) of the calling app is
 //                                  started on each fact named `name` exactly that lands after this
@@ -42,18 +60,12 @@
 //   off(name, len, fn, fn_len) → 0 (0.5.3) the calling app's one subscription of `fn` to
 //                                  `name` ends (the same two arguments as `on`; its others to
 //                                  `name` stay), when the step ends without error
-//   (the chain slice: the `chain` and `facts` imports are gone — `events` with a `source` reads
-//                                  another instance's or the chain's facts; a module importing them
-//                                  still links and a call answers 52, as for `deadline`)
-//   (no relationship table, FORMAT 19: the `edges` import is gone — who spends an output is the
-//                                  chain service's fact; a module importing it still links and a
-//                                  call answers 52)
-// putblock also takes bitcoin-tx / bitcoin-block (dbl-sha2-256) CIDs. The `deadline` and
-// `authfetch` imports are gone (skein next): a module importing them still links (wasi.zig `bind`:
-// an unknown name), and a call answers 52.
+// No import opens a block by its hash (runtime stage B): `get`, `put`, `putblock`, `head`,
+// `advance`, `emit` and `events` are gone. A module importing any of them still links (wasi.zig
+// `bind`: an unknown name) and a call answers 52 — as for the earlier `chain`, `facts`-as-was,
+// `edges`, `deadline` and `authfetch`.
 const std = @import("std");
 const cbor = @import("cbor");
-const cidm = @import("cid");
 const wasi = @import("wasi.zig");
 const runner = @import("runner.zig");
 const vfsm = @import("vfs.zig");
@@ -68,44 +80,46 @@ pub const Err = error{ Failed, Fatal, OutOfMemory };
 pub const Host = struct {
     ctx: *anyopaque,
     input: *const fn (imp: *Imports) []const u8,
-    get: *const fn (imp: *Imports, c: []const u8) Err![]const u8,
-    put: *const fn (imp: *Imports, bytes: []const u8) Err![]const u8,
-    putBlock: *const fn (imp: *Imports, c: []const u8, bytes: []const u8) Err!void,
     /// `launch(class, value)`: a thread of a class of the launching program's app on `value`
-    /// (dag-cbor) → its origin's CID.
+    /// (dag-cbor) → its origin's CID (a thread id).
     launch: *const fn (imp: *Imports, class: []const u8, value: []const u8) Err![]const u8,
-    head: *const fn (imp: *Imports, name: []const u8) Err!?[]const u8,
-    advance: *const fn (imp: *Imports, name: []const u8, tree: []const u8) Err!void,
     /// `sign(frame)` (design 6: key work is a launched thread): a BRC-100 request frame → the
     /// identity of the signing thread the kernel opens for it when the step ends. No answer in the
     /// step: the launcher waits on the thread. Bound in a step and its in-VM callees only.
     sign: *const fn (imp: *Imports, frame: []const u8) Err![]const u8,
-    /// Emit an event: dag-cbor {event: <name>, …} → its record's CID.
-    emit: *const fn (imp: *Imports, message: []const u8) Err![]const u8,
+    /// State a fact: dag-cbor {event: <name>, …}. Nothing comes back.
+    state: *const fn (imp: *Imports, message: []const u8) Err!void,
     /// A service request (plan-host-events.md section 9): the kernel states `kernel/srv/<service>/<path>`
     /// {from: <the calling app>, request: <the record, dag-cbor>}. No answer. Bound in a step and its
     /// in-VM callees only.
     srv: *const fn (imp: *Imports, service: []const u8, path: []const u8, record: []const u8) Err!void,
-    /// An in-VM call (#40): run `prog` (a program record) as a function — its
-    /// entry with `input()` = {kind: "call", fn, arg, …} — and return what it
-    /// wrote to stdout. From a step it is part of the step (its recorded calls,
-    /// head moves and records are the step's); from a kernel `call` it reads
-    /// only (no entry, no writes, nothing recorded).
-    call: *const fn (imp: *Imports, prog: []const u8, func: []const u8, arg: []const u8) Err![]const u8,
+    /// An in-VM call (#40): run the function `ref` ("<app>.<fn>" or "<app>.<role>.<fn>") — its
+    /// program's entry with `input()` = {kind: "call", fn, arg, …} — and return what it wrote to
+    /// stdout. From a step it is part of the step (its facts and file writes are the step's); from a
+    /// kernel call (a check, a read) it writes nothing.
+    call: *const fn (imp: *Imports, ref: []const u8, arg: []const u8) Err![]const u8,
     /// A NAMED in-VM call (call permissions): the same call, stating `name`. The kernel runs it only
     /// when the calling app is approved to call the callee's app under that exact name (the grants
     /// head's `calls`, grants.zig), and hands the callee the name as `as` in its input; otherwise the
     /// call fails (an error to the caller; the callee does not run).
-    callAs: *const fn (imp: *Imports, prog: []const u8, func: []const u8, name: []const u8, arg: []const u8) Err![]const u8 = noCallAs,
-    /// 0.5.0: the event index read: dag-cbor query → dag-cbor rows (eventsRead).
-    events: *const fn (imp: *Imports, query: []const u8) Err![]const u8 = noEvents,
+    callAs: *const fn (imp: *Imports, ref: []const u8, name: []const u8, arg: []const u8) Err![]const u8 = noCallAs,
+    /// The fact index read: dag-cbor query → dag-cbor rows (eventsRead).
+    facts: *const fn (imp: *Imports, query: []const u8) Err![]const u8 = noFacts,
+    /// Runtime stage B: a file's bytes by path (the first part a head's name).
+    read: *const fn (imp: *Imports, path: []const u8) Err![]const u8,
+    /// A directory's entries by path: dag-cbor [{name, kind, size}].
+    list: *const fn (imp: *Imports, path: []const u8) Err![]const u8,
+    /// A file written at "<app>/<head>/<path…>", landing with the step.
+    write: *const fn (imp: *Imports, path: []const u8, bytes: []const u8) Err!void,
+    /// The file at such a path removed, landing with the step.
+    remove: *const fn (imp: *Imports, path: []const u8) Err!void,
     /// 0.5.2: subscribe a function of the calling app to a fact's name (on.zig).
     on: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void = noOn,
     /// 0.5.3: end the calling app's one subscription of a function to a name (on.zig).
     off: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void = noOff,
 };
 
-fn noCallAs(imp: *Imports, _: []const u8, _: []const u8, _: []const u8, _: []const u8) Err![]const u8 {
+fn noCallAs(imp: *Imports, _: []const u8, _: []const u8, _: []const u8) Err![]const u8 {
     return imp.failWith("callAs: this host makes no named calls");
 }
 
@@ -117,15 +131,15 @@ fn noOff(imp: *Imports, _: []const u8, _: []const u8) Err!void {
     return imp.failWith("off: this host keeps no subscriptions");
 }
 
-fn noEvents(imp: *Imports, _: []const u8) Err![]const u8 {
-    return imp.failWith("events: this host keeps no index");
+fn noFacts(imp: *Imports, _: []const u8) Err![]const u8 {
+    return imp.failWith("facts: this host keeps no index");
 }
 
-pub const EVENTS_WANT = "events: want {name: <a name> | prefix: <a name prefix>, after?: {s, i, thread: <cid>}, limit?: <n > 0>, latest?: bool, source?: <a handle | \"chain\">} (with a source, after: <a version: bytes>)";
+pub const EVENTS_WANT = "facts: want {name: <a name> | prefix: <a name prefix>, after?: {s, i, thread: <cid>}, limit?: <n > 0>, latest?: bool, source?: <a handle | \"chain\">} (with a source, after: <a version: bytes>)";
 
 /// The read's query (0.5.0) from its dag-cbor, or why it is not one.
 pub fn eventsQueryOf(a: std.mem.Allocator, bytes: []const u8) !EventsQueryOf {
-    const q = cbor.decode(a, bytes) catch return .{ .bad = "events: the query is not dag-cbor" };
+    const q = cbor.decode(a, bytes) catch return .{ .bad = "facts: the query is not dag-cbor" };
     return eventsQueryOfValue(q);
 }
 
@@ -274,9 +288,9 @@ pub fn eventsRows(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, 
     return rows;
 }
 
-/// The answer of `events` (0.5.0): the index's rows for the query, each with its record, as
-/// dag-cbor [{name, place: {s, i, thread}, cid, record}]; 0.8.0: in a step, with the step's
-/// own facts so far (`pending`, eventsRows).
+/// The answer of `facts` (and the host's `events` op): the index's rows for the query, each with
+/// its record, as dag-cbor [{name, place: {s, i, thread}, record}] (runtime stage B: no record
+/// hash); 0.8.0: in a step, with the step's own facts so far (`pending`, eventsRows).
 pub fn eventsRead(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery) ![]u8 {
     return eventsReadWith(a, s, q, null);
 }
@@ -322,7 +336,6 @@ fn eventsValueWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery,
         var m = cbor.MapBuilder.init(a);
         try m.put("name", cbor.string(r.name));
         try m.put("place", p.value());
-        try m.put("cid", .{ .cid = r.record });
         const b = (try s.bytes(a, r.record)) orelse return error.NotFound;
         try m.put("record", try cbor.decode(a, b));
         o.* = m.value();
@@ -348,12 +361,6 @@ pub const Imports = struct {
     pub fn fatalWith(imp: *Imports, kind: @TypeOf(@as(wasi.Fatal, undefined).kind), msg: []const u8) Err {
         imp.fatal = .{ .kind = kind, .message = msg };
         return error.Fatal;
-    }
-
-    fn cidAt(imp: *Imports, p: *wasi.Process, ptr: i64, n: i64) Err![]const u8 {
-        const b = p.slice(ptr, n) catch return error.OutOfMemory;
-        _ = cidm.parts(b) catch return imp.failWith(cidDecodeMessage(b));
-        return b;
     }
 
     fn strAt(imp: *Imports, p: *wasi.Process, ptr: i64, n: i64) Err![]const u8 {
@@ -388,24 +395,15 @@ pub const Imports = struct {
         const h = imp.host;
         switch (f) {
             .input => return imp.out(p, h.input(imp), a[0], a[1]),
-            .get => return imp.out(p, try h.get(imp, try imp.cidAt(p, a[0], a[1])), a[2], a[3]),
-            .put => return imp.out(p, try h.put(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
-            .putblock => {
-                try h.putBlock(imp, try imp.cidAt(p, a[0], a[1]), p.slice(a[2], a[3]) catch return error.OutOfMemory);
-                return 0;
-            },
             .launch => {
                 const class = try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1]));
                 return imp.out(p, try h.launch(imp, class, try imp.alloc.dupe(u8, p.slice(a[2], a[3]) catch return error.OutOfMemory)), a[4], a[5]);
             },
-            .head => return imp.out(p, (try h.head(imp, try imp.strAt(p, a[0], a[1]))) orelse "", a[2], a[3]),
-            .advance => {
-                const name = try imp.strAt(p, a[0], a[1]);
-                try h.advance(imp, name, try imp.cidAt(p, a[2], a[3]));
+            .sign => return imp.out(p, try h.sign(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
+            .state => {
+                try h.state(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory);
                 return 0;
             },
-            .sign => return imp.out(p, try h.sign(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
-            .emit => return imp.out(p, try h.emit(imp, p.slice(a[0], a[1]) catch return error.OutOfMemory), a[2], a[3]),
             .srv => {
                 const service = try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1]));
                 const path = try imp.alloc.dupe(u8, try imp.strAt(p, a[2], a[3]));
@@ -413,19 +411,28 @@ pub const Imports = struct {
                 return 0;
             },
             .call => {
-                const prog = try imp.alloc.dupe(u8, try imp.cidAt(p, a[0], a[1]));
-                const func = try imp.strAt(p, a[2], a[3]);
-                const arg = try imp.alloc.dupe(u8, p.slice(a[4], a[5]) catch return error.OutOfMemory);
-                return imp.out(p, try h.call(imp, prog, func, arg), a[6], a[7]);
+                const ref = try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1]));
+                const arg = try imp.alloc.dupe(u8, p.slice(a[2], a[3]) catch return error.OutOfMemory);
+                return imp.out(p, try h.call(imp, ref, arg), a[4], a[5]);
             },
             .callAs => {
-                const prog = try imp.alloc.dupe(u8, try imp.cidAt(p, a[0], a[1]));
-                const func = try imp.strAt(p, a[2], a[3]);
-                const name = try imp.alloc.dupe(u8, p.slice(a[4], a[5]) catch return error.OutOfMemory);
-                const arg = try imp.alloc.dupe(u8, p.slice(a[6], a[7]) catch return error.OutOfMemory);
-                return imp.out(p, try h.callAs(imp, prog, func, name, arg), a[8], a[9]);
+                const ref = try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1]));
+                const name = try imp.alloc.dupe(u8, p.slice(a[2], a[3]) catch return error.OutOfMemory);
+                const arg = try imp.alloc.dupe(u8, p.slice(a[4], a[5]) catch return error.OutOfMemory);
+                return imp.out(p, try h.callAs(imp, ref, name, arg), a[6], a[7]);
             },
-            .events => return imp.out(p, try h.events(imp, try imp.alloc.dupe(u8, p.slice(a[0], a[1]) catch return error.OutOfMemory)), a[2], a[3]),
+            .facts => return imp.out(p, try h.facts(imp, try imp.alloc.dupe(u8, p.slice(a[0], a[1]) catch return error.OutOfMemory)), a[2], a[3]),
+            .read => return imp.out(p, try h.read(imp, try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1]))), a[2], a[3]),
+            .list => return imp.out(p, try h.list(imp, try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1]))), a[2], a[3]),
+            .write => {
+                const path = try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1]));
+                try h.write(imp, path, try imp.alloc.dupe(u8, p.slice(a[2], a[3]) catch return error.OutOfMemory));
+                return 0;
+            },
+            .remove => {
+                try h.remove(imp, try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1])));
+                return 0;
+            },
             .on => {
                 const name = try imp.strAt(p, a[0], a[1]);
                 try h.on(imp, name, try imp.strAt(p, a[2], a[3]));
@@ -451,19 +458,6 @@ pub const Imports = struct {
         }
     }
 };
-
-/// A CID argument as the preview1 imports check it (component.zig: the same
-/// check and message for the WIT interface).
-pub fn checkCid(imp: *Imports, b: []const u8) Err![]const u8 {
-    _ = cidm.parts(b) catch return imp.failWith(cidDecodeMessage(b));
-    return b;
-}
-
-/// multiformats' CID.decode messages, for the cases a program can reach.
-fn cidDecodeMessage(b: []const u8) []const u8 {
-    if (b.len == 0) return "Unexpected end of data";
-    return "Invalid CID";
-}
 
 pub const StepOutput = struct { exit_code: i32, stdout: []u8, stderr: []u8 };
 

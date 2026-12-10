@@ -30,7 +30,8 @@
 //                                                                and kernel/request/<address> of an admitted
 //                                                                entry, stated when it is processed at a step
 //                                                                number of its own, index 0, the entry's CID
-//                                                                for the thread: stateFact; format 25: and
+//                                                                for the thread (format 27: the record holds
+//                                                                no hash): stateFact; format 25: and
 //                                                                kernel/srv/<service>/<path> of a step's
 //                                                                service request, listed in its `emitted`)
 //   d taken     source ‖ 0 ‖ fact ‖ 0 ‖ route  → {version, entry} (the chain slice: per source, fact and
@@ -232,7 +233,11 @@ pub const Map = enum(u8) {
 /// method} | {failed}), `fields` and `stderr` (no `result`, `error`, `awaits`, `restsOn` or `kept`);
 /// the awaits keys come from a waiting tip's `end.wait`, and none rest on a fact's name; a door names
 /// `passed`. A store made before holds threads of the older shape.
-pub const FORMAT: i64 = 26;
+/// 27 = no hashes in an app's view (runtime stage B, 2026-12-10): a `kernel/thread/<id>` fact's
+/// record has no `update`, a `kernel/request/<route>` fact's no `entry`; an app's files are git trees
+/// at heads `<app>/<head>` it writes by path (no record-valued app heads). A store made before holds
+/// facts of the older shape.
+pub const FORMAT: i64 = 27;
 
 /// Why a store in another format than FORMAT is refused (one written before format 14 included), one line.
 pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";
@@ -811,7 +816,7 @@ pub const Index = struct {
         try ix.mapPut(.updates, try cat(a, .{ origin, seq }), .{ .cid = cid });
         try ix.writeEvents(a, origin, u);
         // Design 2d: a thread's update that finished or errored states the kernel's fact.
-        if (kind != null and std.mem.eql(u8, kind.?, "thread")) try ix.writeThreadFact(a, origin, cid, u);
+        if (kind != null and std.mem.eql(u8, kind.?, "thread")) try ix.writeThreadFact(a, origin, u);
         // 0.8.0: the instance's step number so far.
         const o = ordOf(u);
         if (o > ix.pos.steps) ix.pos.steps = o;
@@ -871,11 +876,11 @@ pub const Index = struct {
         }
     }
 
-    /// Design 2d: a thread finishing is a fact — the update `cid` of thread `origin`, when it
+    /// Design 2d: a thread finishing is a fact — the update `u` of thread `origin`, when it
     /// finished or errored, states `kernel/thread/<origin>` (log.zig threadFact): its record put, its
     /// key at its place, in the write that holds the update (a function of the log, as `resting`).
-    fn writeThreadFact(ix: *Index, a: std.mem.Allocator, origin: []const u8, cid: []const u8, u: Value) !void {
-        const f = (try logm.threadFact(a, origin, cid, u)) orelse return;
+    fn writeThreadFact(ix: *Index, a: std.mem.Allocator, origin: []const u8, u: Value) !void {
+        const f = (try logm.threadFact(a, origin, u)) orelse return;
         const rc = try ix.putValue(a, f.record);
         try ix.mapPut(.events, try eventKey(a, f.name, f.place), .{ .cid = rc });
     }

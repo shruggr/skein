@@ -124,14 +124,14 @@ pub const KERNEL = "kernel";
 pub const THREAD_FACTS = "kernel/thread/";
 
 /// Design 2d: a thread finishing is a fact. The fact a thread's update states when it finished or
-/// errored — `update` (its CID `uc`) the thread's last: its name `kernel/thread/<origin, base32>`,
-/// its record {kind: "event", event: <the name>, app: "kernel", state, update: <uc>} (the outcome
-/// and a pointer to the thread's saved result, never the response body), its place: the update's
+/// errored — the thread's last update `u`: its name `kernel/thread/<origin, base32>`, its record
+/// {kind: "event", event: <the name>, app: "kernel", state} (the outcome; runtime stage B: no hash
+/// of the update — the tip is read by the thread, the host's `answer` op), its place: the update's
 /// step number (`ord`), the index after the update's own `emitted` (its facts come first), the
 /// thread. Null for any other update (one still waiting, or with no step number). The index states
 /// it (index.zig recordUpdate) and the scheduler hands the same fact to the host (scheduler.zig step).
 pub const ThreadFact = struct { name: []const u8, record: Value, place: @import("store.zig").Place };
-pub fn threadFact(a: std.mem.Allocator, origin: []const u8, uc: []const u8, u: Value) !?ThreadFact {
+pub fn threadFact(a: std.mem.Allocator, origin: []const u8, u: Value) !?ThreadFact {
     const state = Value.str(u.get("state")) orelse return null;
     if (!std.mem.eql(u8, state, "finished") and !std.mem.eql(u8, state, "errored")) return null;
     const ord = Value.intOf(u.get("ord")) orelse return null;
@@ -143,7 +143,6 @@ pub fn threadFact(a: std.mem.Allocator, origin: []const u8, uc: []const u8, u: V
     try rec.put("event", cbor.string(name));
     try rec.put("app", cbor.string(KERNEL));
     try rec.put("state", cbor.string(state));
-    try rec.put("update", cbor.cidv(uc));
     return .{ .name = name, .record = rec.value(), .place = .{ .s = @intCast(ord), .i = @intCast(emitted), .thread = origin } };
 }
 
@@ -164,14 +163,14 @@ pub fn requestFactName(a: std.mem.Allocator, address: []const u8) !?[]u8 {
 }
 
 /// Design 2e: the record of an admitted entry's fact — {kind: "event", event: <the name>, app:
-/// "kernel", entry: <the entry's CID>}: the pointer to the entry (its door, its package), never the
-/// request's body. The scheduler states it when the entry is processed (scheduler.zig requestFact).
-pub fn requestFact(a: std.mem.Allocator, name: []const u8, entry: []const u8) !Value {
+/// "kernel"} (runtime stage B, E1: no hash of the entry; never the request's body). Every admitted
+/// entry at a route states the same record under the same name, each at its own place. The
+/// scheduler states it when the entry is processed (scheduler.zig requestFact).
+pub fn requestFact(a: std.mem.Allocator, name: []const u8) !Value {
     var rec = cbor.MapBuilder.init(a);
     try rec.put("kind", cbor.string("event"));
     try rec.put("event", cbor.string(name));
     try rec.put("app", cbor.string(KERNEL));
-    try rec.put("entry", cbor.cidv(entry));
     return rec.value();
 }
 
@@ -289,9 +288,11 @@ test "design 2e: a request fact's name is kernel/request/ and the route's addres
     try std.testing.expectEqualStrings("kernel/request/txstatus/status", (try requestFactName(a, "txstatus/status")).?);
     try std.testing.expectEqualStrings("kernel/request/.well-known/x", (try requestFactName(a, "/.well-known/x")).?);
     for ([_][]const u8{ "/", "/site/deep/", "/a//b", "//a" }) |x| try std.testing.expect((try requestFactName(a, x)) == null);
-    const r = try requestFact(a, "kernel/request/x", "entrycid");
+    const r = try requestFact(a, "kernel/request/x");
     try std.testing.expectEqualStrings("kernel/request/x", indexedName(r).?);
-    try std.testing.expectEqual(@as(usize, 4), r.map.len);
+    // {kind, event, app}: no entry hash (runtime stage B, E1).
+    try std.testing.expectEqual(@as(usize, 3), r.map.len);
+    try std.testing.expect(r.get("entry") == null);
 }
 
 test "event names (0.5.0): segments, the app's own first segment" {

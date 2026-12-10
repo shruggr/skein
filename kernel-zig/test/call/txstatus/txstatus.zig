@@ -12,7 +12,7 @@
 //!   read       the read row /txstatus/tx/<txid hex>: {status: 200, body: dag-cbor {txid, submitted:
 //!              bool, status: <text | null>, height: <int | null>}} from this instance's own facts
 //!              txstatus/tx/<txid> and txstatus/status/<txid> (latest); 404 when it holds neither
-//!   peeks      the peek row's check: the body dag-cbor {source, name}; `events` {source, name,
+//!   peeks      the peek row's check: the body dag-cbor {source, name}; `facts` {source, name,
 //!              latest: true} (the one read with a source); the newest row {name, version, cid,
 //!              record}, with the source, handed on to the handler: {pass: {source, name, version,
 //!              cid, record}}; no row: {refuse: {status: 404, code: "ERR_NO_FACT", reason}}; the read
@@ -25,19 +25,20 @@
 //! As a step (input kind "step": {class, method, arrival, …}; output {fields, next: {done}}), by
 //! `class` (each has one method, `start`):
 //!   submitted  the submit row's handler: its request's body is the envelope chain.beef handed on
-//!              ({form, beef: <the BEEF's pointer record>, subject?}); the txid is its subject, else
-//!              the pointer record's last transaction (as the kernel's door.tx); emits the fact txstatus/tx/<txid hex> {beef: <the BEEF block's CID>},
+//!              ({form, beef: <the BEEF's pointer record>, subject?, txid: <hex>}); the txid is the
+//!              envelope's `txid` (the one the check proved, the door's tx); states the fact
+//!              txstatus/tx/<txid hex> {beef: <the envelope's pointer>},
 //!              states the subscription — the service request srv("sub", "chain/chain/tx/<txid
 //!              hex>", {route: "txstatus/status"}), the kernel's fact kernel/srv/sub/chain/chain/tx/
 //!              <txid hex> — answers {status: 200, body: dag-cbor {txid: <hex>}}
 //!   status     the event row txstatus/status (a ping route): its firing's record, the package
-//!              {source, name, version, cid, record} the kernel read from the chain; emits the fact txstatus/status/<txid
+//!              {source, name, version, cid, record} the kernel read from the chain; states the fact txstatus/status/<txid
 //!              hex> {status: record.status, height: record.height, version, fact: <the record's CID>}
 //!   say        the say row's handler: the body dag-cbor {name, value}; `name` under txstatus/ (else
-//!              {status: 400, body: {error}}, nothing emitted); emits the fact <name> {value}, answers
+//!              {status: 400, body: {error}}, nothing stated); states the fact <name> {value}, answers
 //!              {status: 200, body: dag-cbor {fact: <name>}}
 //!   peeked     the peek row's handler: what its check handed on (the request's passed[0]) {source,
-//!              name, version, cid, record}; emits the fact txstatus/peeked/<source>/<name> {source, name,
+//!              name, version, cid, record}; states the fact txstatus/peeked/<source>/<name> {source, name,
 //!              version, cid, record}, answers {status: 200, body: dag-cbor {fact, version}}
 const std = @import("std");
 const cbor = @import("cbor");
@@ -45,10 +46,9 @@ const Value = cbor.Value;
 
 const sk = struct {
     extern "skein" fn input(out: [*]u8, cap: u32) i32;
-    extern "skein" fn get(cid: [*]const u8, cid_len: u32, out: [*]u8, cap: u32) i32;
-    extern "skein" fn emit(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn state(msg: [*]const u8, len: u32) i32;
     extern "skein" fn srv(service: [*]const u8, service_len: u32, path: [*]const u8, path_len: u32, rec: [*]const u8, rec_len: u32) i32;
-    extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn facts(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
 };
@@ -80,10 +80,6 @@ fn result(a: std.mem.Allocator, n0: i32, what: []const u8) []u8 {
     return big;
 }
 
-fn getValue(a: std.mem.Allocator, c: []const u8) Value {
-    return cbor.decode(a, result(a, sk.get(c.ptr, @intCast(c.len), &scratch, 0), "get")) catch fail("decode");
-}
-
 fn lastError(a: std.mem.Allocator) []u8 {
     const n = sk.@"error"(&errbuf, errbuf.len);
     return a.dupe(u8, if (n > 0) errbuf[0..@min(@as(usize, @intCast(n)), errbuf.len)] else "") catch fail("oom");
@@ -99,9 +95,9 @@ fn reject(a: std.mem.Allocator, status: i64, code: []const u8, reason: []const u
     write(a, m.value());
 }
 
-fn emit(a: std.mem.Allocator, v: Value) void {
+fn state(a: std.mem.Allocator, v: Value) void {
     const b = cbor.encode(a, v) catch fail("encode");
-    _ = result(a, sk.emit(b.ptr, @intCast(b.len), &scratch, 0), "emit");
+    if (sk.state(b.ptr, @intCast(b.len)) < 0) fail("state");
 }
 
 /// This instance's latest fact `name`, or null.
@@ -110,7 +106,7 @@ fn latest(a: std.mem.Allocator, name: []const u8) ?Value {
     q.put("name", cbor.string(name)) catch fail("oom");
     q.put("latest", .{ .bool = true }) catch fail("oom");
     const b = cbor.encode(a, q.value()) catch fail("encode");
-    const rows = cbor.decode(a, result(a, sk.events(b.ptr, @intCast(b.len), &scratch, 0), "events")) catch fail("decode");
+    const rows = cbor.decode(a, result(a, sk.facts(b.ptr, @intCast(b.len), &scratch, 0), "facts")) catch fail("decode");
     if (rows != .array or rows.array.len == 0) return null;
     return rows.array[rows.array.len - 1].get("record");
 }
@@ -153,10 +149,6 @@ fn doneNull(a: std.mem.Allocator) void {
     write(a, m.value());
 }
 
-fn hex(a: std.mem.Allocator, b: []const u8) []u8 {
-    return std.fmt.allocPrint(a, "{x}", .{b}) catch fail("oom");
-}
-
 pub fn main() u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.wasm_allocator);
     const a = arena.allocator();
@@ -167,22 +159,15 @@ pub fn main() u8 {
     const arr = in.get("arrival") orelse fail("no arrival");
     const req = arr.get("request") orelse Value.null;
     if (std.mem.eql(u8, func, "submitted")) {
-        // What chain.beef handed on: the body is the envelope {form, beef: <pointer record>, subject?}.
+        // What chain.beef handed on: the body is the envelope {form, beef: <pointer record>,
+        // subject?, txid: <hex>} — the txid the check proved.
         const env = req.get("body") orelse fail("no body");
         const pointer = Value.cidOf(env.get("beef")) orelse fail("the body is no envelope");
-        const subject = Value.cidOf(env.get("subject")) orelse blk: {
-            const txs = getValue(a, pointer).get("txs") orelse fail("the pointer record names no txs");
-            if (txs != .array or txs.array.len == 0) fail("the pointer record names no txs");
-            break :blk Value.cidOf(txs.array[txs.array.len - 1]) orelse fail("not a tx link");
-        };
-        if (subject.len != 37) fail("not a tx link");
-        var id: [32]u8 = subject[5..37].*;
-        std.mem.reverse(u8, &id);
-        const txid = hex(a, &id);
+        const txid = Value.str(env.get("txid")) orelse fail("the envelope names no txid");
         var f = cbor.MapBuilder.init(a);
         f.put("event", cbor.string(std.mem.concat(a, u8, &.{ "txstatus/tx/", txid }) catch fail("oom"))) catch fail("oom");
         f.put("beef", cbor.cidv(pointer)) catch fail("oom");
-        emit(a, f.value());
+        state(a, f.value());
         var s = cbor.MapBuilder.init(a);
         s.put("route", cbor.string(ROUTE)) catch fail("oom");
         const sb = cbor.encode(a, s.value()) catch fail("encode");
@@ -205,7 +190,7 @@ pub fn main() u8 {
         f.put("height", rec.get("height") orelse Value.null) catch fail("oom");
         f.put("version", pkg.get("version") orelse Value.null) catch fail("oom");
         f.put("fact", pkg.get("cid") orelse Value.null) catch fail("oom");
-        emit(a, f.value());
+        state(a, f.value());
         doneNull(a);
         return 0;
     }
@@ -221,7 +206,7 @@ pub fn main() u8 {
         var f = cbor.MapBuilder.init(a);
         f.put("event", cbor.string(name)) catch fail("oom");
         f.put("value", body.get("value") orelse Value.null) catch fail("oom");
-        emit(a, f.value());
+        state(a, f.value());
         var b = cbor.MapBuilder.init(a);
         b.put("fact", cbor.string(name)) catch fail("oom");
         done(a, 200, b.value());
@@ -238,7 +223,7 @@ pub fn main() u8 {
         var f = cbor.MapBuilder.init(a);
         f.put("event", cbor.string(fact)) catch fail("oom");
         for ([_][]const u8{ "source", "name", "version", "cid", "record" }) |k| f.put(k, seen.get(k) orelse Value.null) catch fail("oom");
-        emit(a, f.value());
+        state(a, f.value());
         var b = cbor.MapBuilder.init(a);
         b.put("fact", cbor.string(fact)) catch fail("oom");
         b.put("version", seen.get("version") orelse Value.null) catch fail("oom");
@@ -281,12 +266,12 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
         q.put("name", cbor.string(name.?)) catch fail("oom");
         q.put("latest", .{ .bool = true }) catch fail("oom");
         const qb = cbor.encode(a, q.value()) catch fail("encode");
-        const n = sk.events(qb.ptr, @intCast(qb.len), &scratch, 0);
+        const n = sk.facts(qb.ptr, @intCast(qb.len), &scratch, 0);
         if (n < 0) {
             reject(a, 404, "ERR_NO_SOURCE", lastError(a));
             return 0;
         }
-        const rows = cbor.decode(a, result(a, n, "events")) catch fail("decode");
+        const rows = cbor.decode(a, result(a, n, "facts")) catch fail("decode");
         if (rows != .array or rows.array.len == 0) {
             reject(a, 404, "ERR_NO_FACT", std.mem.concat(a, u8, &.{ src.?, " holds no fact ", name.? }) catch fail("oom"));
             return 0;

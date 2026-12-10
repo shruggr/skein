@@ -159,6 +159,27 @@ burnt before the sleep; the Go programs of the time (run-handler, loop; Zig
 since #54) burnt ~1.2k more fuel per step (their runtime read the clock);
 any printed mid-step time.
 
+## Runtime stage B (format 27): no hashes in an app's view
+
+An app reaches state by name and by path, never by a block's hash (plan-runtime-stage-b.md; the
+imports in `program.zig`):
+
+- **Files by path**: `read(path)`, `list(path)` (rows `{name, kind: "file" | "dir", size}`, by name),
+  `write(path, data)`, `remove(path)`. A path is `<head>/<file path…>`; a read takes the head
+  `<first>/<second>` when it exists, else `<first>`, whose value is a git tree or an app record's
+  `tree` (so `<app>/app/etc/app.json` is the install's manifest); another value fails "<head> is not a
+  file tree". A write goes to the head `<app>/<second part>` of the writing app only (at least three
+  parts; never `<app>/app`), folders made as needed; it lands with the step (`StepState.moves`, the
+  update's `heads`), and the step and its in-VM callees read it at once (`scheduler.zig` "files").
+  A failing step's writes are dropped with it. A kernel call (a check, a read) writes nothing.
+- **Facts**: `state(msg)` (was `emit`) answers 0 or -1, no CID; `facts(query)` (was `events`) answers
+  rows `{name, place, record}`, no `cid` (a `source` lookup's rows are unchanged). `kernel/thread/<id>`
+  is `{kind, event, app, state}`, no `update`.
+- **Gone**: `get`, `put`, `putblock`, `head`, `advance`, `emit`, `events`. A program importing one
+  still links (as any unknown `skein` import) and the call answers 52. The callee input has no `step`;
+  the plain call has no `pending` (no write cache: nothing is put).
+- A store of format 26 or older is refused; no migration.
+
 ## For the chain state (issue #29)
 
 What this kernel adds for the chain app (shruggr/skein-chain), which since #79 holds the chain state every other app reads (docs/CHAIN.md).
@@ -424,8 +445,9 @@ it stands (`waiting`, or `pending`: not processed yet). `serve`'s poll sleeps
 until the earliest parked bound. The host holds a synchronous client on it
 (`src/host/frontdoor.ts`).
 
-Design 2e: every admitted entry is also a fact, `kernel/request/<its route's address>` {entry}, stated
-when it is processed; the thread that answers is its route's handler's (origin `answers: <the entry>`),
+Design 2e: every admitted entry is also a fact, `kernel/request/<its route's address>`, stated
+when it is processed (since format 27 its record is `{kind, event, app}`: no hash; the entry is the
+place's thread); the thread that answers is its route's handler's (origin `answers: <the entry>`),
 and an app's `on` of the name runs as a reaction with no claim on the answer (docs/VM.md).
 
 ### Calls (issue #40)
@@ -446,10 +468,12 @@ dropped with it, `launch`/`sign`/`advance`/`emit`/`srv`/`on`/`off` are refused (
 is answered by the host and not recorded, random is real. Fuel is limited by
 `defaults.callFuelLimit` (default 10^10) and reported. The `call` import
 (preview1 `call(prog, prog_len, fn, fn_len, arg, arg_len, out, cap)`, WIT
-`call: func(program, fn, arg)`) is the same from inside a program: from a
+`call: func(program, fn, arg)`) is the same from inside a program, where (format 27) the callee is
+named by reference, `call(ref, arg)` / `callAs(ref, name, arg)` with `ref` = `"<app>.<fn>"` or
+`"<app>.<role>.<fn>"` (`scheduler.zig` `resolveFn`, through the app record's `programs`): from a
 call it reads only; from a step the callee is part of the step (its host and
-meter: its recorded calls, records and head moves are the step's, and replay
-re-runs it), and a step reads its own pending head moves. Depth at most 8,
+meter: its recorded calls, facts and file writes are the step's, and replay
+re-runs it), and a step reads its own files and facts. Depth at most 8,
 output at most 64 MiB. `test/call/probe.wasm`
 (`test/call/probe.zig`) is the probe `src/host/call.test.ts` drives. The
 docs: `docs/VM.md`, "Calls".

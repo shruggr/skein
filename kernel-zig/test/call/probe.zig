@@ -4,30 +4,27 @@
 //! Called (input kind "call"), by `fn`:
 //!   echo      stdout = arg
 //!   input     stdout = the whole call input (dag-cbor)
-//!   put       put(arg as dag-cbor), get it back: stdout = the CID ‖ the bytes read back
-//!   head      stdout = the tree CID the head named `arg` points at ("" if none)
-//!   advance   advance head "probe" to a put record {kind: "probe", arg}: fails in a kernel call
+//!   write     write the file probe/x/v (arg's bytes), read it back: stdout = the bytes read back;
+//!             fails in a kernel call (a call writes nothing)
+//!   read      stdout = the file at the path `arg` (fails when there is none)
 //!   spin      loops until the fuel runs out
-//!   nest      arg = the probe's own CID: calls itself with fn "echo" and "nested", stdout = its answer
+//!   nest      arg = a function by reference ("probe.echo"): calls it with "nested", stdout = its answer
 //!   whoami    a route handler: {status: 200, type, body: the input's first `caller`}
 //!   deny      a filter (#143): {reject: {reason: "no", status: 418}}
 //!   page      a filter (#143): {answer: {status: 200, type: "text/plain", body: "page"}}
 //!   pass      a filter (#143): {pass: {}}
 //!   fail      exits 1 with "probe: asked to fail"
 //! As a step (input kind "step", a subscription's handler; its arrival a firing {name, record,
-//! passed}): calls itself (the program CID in the firing's record, `probe`) with fn "advance", so
-//! the in-VM call's head move is the step's; a record of kind "deploy" (#164) instead: head "probe"
-//! advanced to that record, as the step read it (put again). Done with null: {fields: h'', next:
-//! {done: null}}.
+//! passed}): calls its own function "probe.write" with "from a step", so the in-VM call's write is
+//! the step's; a record of kind "deploy" (#164) instead: the record, as the step read it, written to
+//! the file probe/x/v. Done with null: {fields: h'', next: {done: null}}.
 const std = @import("std");
 
 const sk = struct {
     extern "skein" fn input(out: [*]u8, cap: u32) i32;
-    extern "skein" fn get(cid: [*]const u8, cid_len: u32, out: [*]u8, cap: u32) i32;
-    extern "skein" fn put(data: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
-    extern "skein" fn head(name: [*]const u8, name_len: u32, out: [*]u8, cap: u32) i32;
-    extern "skein" fn advance(name: [*]const u8, name_len: u32, tree: [*]const u8, tree_len: u32) i32;
-    extern "skein" fn call(prog: [*]const u8, prog_len: u32, func: [*]const u8, func_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn read(path: [*]const u8, path_len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn write(path: [*]const u8, path_len: u32, data: [*]const u8, data_len: u32) i32;
+    extern "skein" fn call(ref: [*]const u8, ref_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
 };
@@ -146,6 +143,9 @@ fn field(b: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The probe's file.
+const FILE = "probe/x/v";
+
 /// A step's output {fields: h'', next: {done: null}}.
 const DONE = "\xa2\x66fields\x40\x64next\xa1\x64done\xf6";
 
@@ -157,21 +157,18 @@ pub fn main() u8 {
     const kind = field(in, "kind") orelse fail("no kind");
     const out = std.Io.File.stdout();
     if (std.mem.eql(u8, kind, "step")) {
-        // A subscription's handler: the firing's record names the probe's own CID.
+        // A subscription's handler.
         const arrival = rawAt(in, 0, "arrival") orelse fail("step: no arrival");
         const firing = rawAt(arrival, 0, "firing") orelse fail("step: no firing");
         const rec = a.dupe(u8, rawAt(firing, 0, "record") orelse fail("step: no record")) catch fail("oom");
-        // #164: a record of kind "deploy" (a BEEF the door validated): head "probe" → the record
-        // as the step reads it (the envelope where the bytes were), put again.
-        if (field(rec, "probe") == null) if (field(rec, "kind")) |k| if (std.mem.eql(u8, k, "deploy")) {
-            var cb: [128]u8 = undefined;
-            const c = result(a, sk.put(rec.ptr, @intCast(rec.len), &cb, cb.len), &cb, "put");
-            if (sk.advance("probe", 5, c.ptr, @intCast(c.len)) < 0) fail("advance");
+        // #164: a record of kind "deploy" (a BEEF the door validated): the record as the step reads
+        // it (the envelope where the bytes were), written to the probe's file.
+        if (field(rec, "kind")) |k| if (std.mem.eql(u8, k, "deploy")) {
+            if (sk.write(FILE, FILE.len, rec.ptr, @intCast(rec.len)) < 0) fail("write");
             out.writeStreamingAll(io(), DONE) catch {};
             return 0;
         };
-        const self = a.dupe(u8, field(rec, "probe") orelse fail("the record names no probe")) catch fail("oom");
-        _ = result(a, sk.call(self.ptr, @intCast(self.len), "advance", 7, "from a step", 11, &buf, buf.len), &buf, "call advance");
+        _ = result(a, sk.call("probe.write", 11, "from a step", 11, &buf, buf.len), &buf, "call write");
         out.writeStreamingAll(io(), DONE) catch {};
         return 0;
     }
@@ -181,30 +178,11 @@ pub fn main() u8 {
         out.writeStreamingAll(io(), arg) catch {};
     } else if (std.mem.eql(u8, func, "input")) {
         out.writeStreamingAll(io(), in) catch {};
-    } else if (std.mem.eql(u8, func, "put")) {
-        var cb: [128]u8 = undefined;
-        const c = a.dupe(u8, result(a, sk.put(arg.ptr, @intCast(arg.len), &cb, cb.len), &cb, "put")) catch fail("oom");
-        const back = result(a, sk.get(c.ptr, @intCast(c.len), &buf, buf.len), &buf, "get");
-        out.writeStreamingAll(io(), c) catch {};
-        out.writeStreamingAll(io(), back) catch {};
-    } else if (std.mem.eql(u8, func, "head")) {
-        out.writeStreamingAll(io(), result(a, sk.head(arg.ptr, @intCast(arg.len), &buf, buf.len), &buf, "head")) catch {};
-    } else if (std.mem.eql(u8, func, "advance")) {
-        // {kind: "probe", arg}
-        var rec = std.array_list.Managed(u8).init(a);
-        rec.appendSlice(&.{ 0xa2, 0x63, 'a', 'r', 'g' }) catch fail("oom");
-        if (arg.len < 24) {
-            rec.append(0x60 | @as(u8, @intCast(arg.len))) catch fail("oom");
-        } else {
-            rec.append(0x78) catch fail("oom");
-            rec.append(@intCast(arg.len)) catch fail("oom");
-        }
-        rec.appendSlice(arg) catch fail("oom");
-        rec.appendSlice(&.{ 0x64, 'k', 'i', 'n', 'd', 0x65, 'p', 'r', 'o', 'b', 'e' }) catch fail("oom");
-        var cb: [128]u8 = undefined;
-        const c = result(a, sk.put(rec.items.ptr, @intCast(rec.items.len), &cb, cb.len), &cb, "put");
-        if (sk.advance("probe", 5, c.ptr, @intCast(c.len)) < 0) fail("advance");
-        out.writeStreamingAll(io(), c) catch {};
+    } else if (std.mem.eql(u8, func, "write")) {
+        if (sk.write(FILE, FILE.len, arg.ptr, @intCast(arg.len)) < 0) fail("write");
+        out.writeStreamingAll(io(), result(a, sk.read(FILE, FILE.len, &buf, buf.len), &buf, "read")) catch {};
+    } else if (std.mem.eql(u8, func, "read")) {
+        out.writeStreamingAll(io(), result(a, sk.read(arg.ptr, @intCast(arg.len), &buf, buf.len), &buf, "read")) catch {};
     } else if (std.mem.eql(u8, func, "spin")) {
         var x: u64 = 0;
         while (true) {
@@ -212,7 +190,7 @@ pub fn main() u8 {
             std.mem.doNotOptimizeAway(x);
         }
     } else if (std.mem.eql(u8, func, "nest")) {
-        const r = result(a, sk.call(arg.ptr, @intCast(arg.len), "echo", 4, "nested", 6, &buf, buf.len), &buf, "call");
+        const r = result(a, sk.call(arg.ptr, @intCast(arg.len), "nested", 6, &buf, buf.len), &buf, "call");
         out.writeStreamingAll(io(), r) catch {};
     } else if (std.mem.eql(u8, func, "whoami")) {
         // A front-door handler (#40): {status: 200, type: "application/octet-stream", body: <the caller's key>}.

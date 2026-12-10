@@ -7,12 +7,13 @@
 //!   pass        a check: {pass: null}
 //!   passa/passb a check: {pass: "a"} / {pass: "b"} (handed on to the handler's `passed`)
 //!   rowpass     a check: {pass: <the row>} (a row's settings, for a handler: signvia's `purpose`)
-//!   reject      a check: {refuse: {status: 418, code: "ERR_NO", reason: "no"}}
-//!   unspent     a check: refuses ("already spent") when the head next/spent is set, else passes
+//!   reject      a check: {refuse: {status: 418, code: "ERR_NO", reason: "no"}} (after a `state` the
+//!               kernel refuses in a check: nothing is stated)
+//!   unspent     a check: refuses ("already spent") when the file next/spent/v is there, else passes
 //!   read        a read row's handler: {status: 200, body: dag-cbor {read: path}}
 //!   fakepass    a check passing data that names a principal: {pass: {principal: <a 33-byte key>}}
 //!               (opaque data: it proves no sender)
-//!   srcevents   the `events` import with the arg's `frame`, else the row's `frame` setting (default
+//!   srcevents   the `facts` import with the arg's `frame`, else the row's `frame` setting (default
 //!               {name: "next/ping", latest: true}; a `source` in it reads that source's facts): as a check, a
 //!               refusal saying what it saw — {refuse: {status: 418, code: "ERR_SEEN", reason: "rows
 //!               <n> <last row's name | ->" | "error <the import's error>"}}; as a read or a plain
@@ -24,101 +25,125 @@
 //!   srvin       plan-host-events 9: srv(arg's service, path, record) from an in-VM call — from a
 //!               step, stdout "stated"; from a check, {refuse: {status: 418, code: "ERR_SRV",
 //!               reason: <the import's error>}}; from a read, {status: 200, body: dag-cbor {error}}
+//!   readfile    runtime stage B: read(<arg's path>) from an in-VM call — stdout dag-cbor {data} | {error}
+//!   writefile   write(<arg's path>, <arg's data>) from an in-VM call — stdout "wrote", or exits 1
 //! As a step (input kind "step"), by `class` and `method` (the step model: input {class, method,
 //! fields?, arrival, self}; output {fields, next: {done: <value>} | {wait: [<thread>], method}}). A
 //! request row's variants are told by its path (a step sees no row):
 //!   handle      {status: 200, type: "application/cbor", body: dag-cbor {path, caller?, body?}}
-//!               (caller: the request's sender's key); path /spend advances next/spent; path /ping
-//!               emits the fact next/ping; path /watch emits the fact next/watching/<the body as
-//!               text>; path /pings emits, for each byte of the body, the fact next/ping {v: <that
-//!               byte as text>}, then answers with the step's own `events` read of next/ping: {seen:
+//!               (caller: the request's sender's key); path /spend writes the file next/spent/v; path
+//!               /ping states the fact next/ping; path /watch states the fact next/watching/<the body
+//!               as text>; path /pings states, for each byte of the body, the fact next/ping {v: <that
+//!               byte as text>}, then answers with the step's own `facts` read of next/ping: {seen:
 //!               [v of every row], latest: v of the latest row}; path /follow: body dag-cbor
 //!               {source, fact, route, end?} → srv("sub", "<source>/<fact>", {route, end?}); path
 //!               /submitfact: body dag-cbor {name, beef?} → the fact next/submitting/<name> {beef};
 //!               path /passed answers {passed: <the request's passed>}; path /boom, /submitboom:
-//!               advances next/boomed, then exits 1
+//!               writes the file next/boomed/v, then exits 1; path /stated: states next/ping {v: "s"},
+//!               then answers the step's own `facts` read of next/ping, the rows as they came: {rows}
 //!   launch      launches a thread of class `main.child` (path /launch-failchild: `main.failchild`;
 //!               /launch-failmid: `main.failmid`) on the value "go"; path …-nowait answers {launched: <it>};
-//!               /launch-fail exits 1 after launching; /launch-emit emits next/ping first; else waits
-//!               on it, method `resumed`, which advances next/after-await and answers {resolved: <the
+//!               /launch-fail exits 1 after launching; /launch-emit states next/ping first; else waits
+//!               on it, method `resumed`, which writes next/after-await/v and answers {resolved: <the
 //!               child's done value>} or {errored: <its failure's message>, kind: <its kind>}
 //!   awaitthread waits on the thread named by the body (its CID's bytes), method `resumed`
 //!   launch2     launches `child2` then `child`, waits on [child, child2], method `both` — `both`
 //!               answers {first, second: <their done values, in the wait's order>, step: <its
 //!               fields' counter: 2>}
 //!   child       done: bytes "child"; child2: bytes "child2"; failchild: exits 1
-//!   failmid     emits next/ping, advances next/failmid, launches `child`, then exits 1
+//!   failmid     states next/ping, writes next/failmid/v, launches `child`, then exits 1
 //!   fieldsrun   start: fields {n: 1, note: <the body>}, launches `child` (path /fieldsrun-sign: signs
 //!               the body, a BRC-100 frame), waits on it (method `next`);
 //!               next: answers {n: <fields.n + 1>, note: <fields.note>} (fields {n: 2, note})
 //!   four        signs the body (a BRC-100 frame) four times, waits on the four, method `all`: answers
 //!               {outcomes: [<each outcome>, in the wait's order]}
-//!   twopings    D15: launches two `pinger`s (each emits next/ping, the same record) and is done
+//!   twopings    D15: launches two `pinger`s (each states next/ping, the same record) and is done
 //!   rand        D3: draws 16 random bytes (fields), launches `child`, waits (method `rand2`); `rand2`
 //!               draws 16 more: answers {first, second}
 //!   selfwait    N9: signs the body (a BRC-100 frame), waits on it (method `self`); `self` waits on
 //!               the thread the answer's frame names (its result bytes: the test hands in this
 //!               thread's own id)
 //!   bad         N9: path /bad-shape writes stdout that is no step output; /bad-empty waits on no
-//!               thread; /bad-nonthread waits on a record that is no thread
+//!               thread; /bad-nonthread waits on the CID of a value that is no thread
 //!   on          on("next/ping", "main.onping"); path /on-nofn: on("next/ping", "")
-//!   onping      a firing: advances next/pinged to its record
+//!   onping      a firing: writes its record (dag-cbor) to the file next/pinged/v
 //!   deadline    calls the old `deadline` import: answers with what it returned (52: unknown)
-//!   emitkey     emits a message to a key: answers with the error
-//!   emitname    emits a fact named by the body (design 2d: one not under the app is refused; a
+//!   emitkey     states a message to a key: answers with the error
+//!   emitname    states a fact named by the body (design 2d: one not under the app is refused; a
 //!               body ending "+app" also asks for app "kernel"): answers {error} or {emitted}
-//!   event       an event row's handler (a ping route's): advances next/event to the firing's record
-//!   srcstep     the `events` import from a step with {source: "chain", name: "chain/tip", latest:
+//!   event       an event row's handler (a ping route's): writes the firing's record to next/event/v
+//!   srcstep     the `facts` import from a step with {source: "chain", name: "chain/tip", latest:
 //!               true}: answers {rows} | {error}
 //!   sign        design 6: sign(<the request's body: a BRC-100 request frame>) — path …-incall:
 //!               through an in-VM call of this program's `signin` — → the signing thread; refused:
 //!               answers {error}; path …-nowait answers {thread}; else waits on it, method `signed`:
 //!               answers {thread, state: "finished", result: <its done value {frame, check}>} or
 //!               {thread, state: "errored", error: <its failure {kind, message}>}
-//!   signvia     design 6 through the signer app (head signer/app, its program `signer`): the named
-//!               in-VM call fn sign {frame: <the body>} under the row's `purpose` (passed on by the
+//!   signvia     design 6 through the signer app: the named in-VM call "signer.sign" {frame: <the
+//!               body>} under the row's `purpose` (passed on by the
 //!               check `rowpass`; none: unnamed) → the app's answer: {error} answered as is; {thread}
 //!               answered (the row's `nowait`) or waited on, method `signed`; a kernel refusal of the
 //!               call answers {error}
 //!   oldwallet   calls the old `wallet` import: answers with what it returned (52: no such import)
 //!   srvstep     plan-host-events 9: srv(<the body, dag-cbor {service, path, record}>) — path /srvcall:
 //!               through an in-VM call of this program's `srvin` — answers {stated: true} or {error}
+//!   files       runtime stage B, files by path; the body dag-cbor {path, data?}; by the request path's
+//!               last part (so /<app>/files-read is /files-read):
+//!               /files-write: write(path, data), then read it back in the step and through an in-VM
+//!               call of `readfile` → {back: <bytes>, callee: {data} | {error}}; /files-callwrite: an
+//!               in-VM call of `writefile` writes, the step reads it back → {back}; /files-read:
+//!               read(path) → {data} | {error}; /files-list: list(path) → {entries} | {error};
+//!               /files-remove: remove(path) → {removed: true} | {error}; /files-writefail:
+//!               write(path, data), then exits 1. A refused write or remove answers {error}
+//!   oldimports  runtime stage B: calls each gone import (get, put, putblock, head, advance, emit,
+//!               events) and `state`: answers {<name>: <what it returned>} (52: unknown)
+//!   callref     an in-VM call of the function the body names ("<app>.<fn>") with arg null: answers
+//!               {out: <its stdout>} or {error}
 const std = @import("std");
 const cbor = @import("cbor");
 const Value = cbor.Value;
 
 const sk = struct {
     extern "skein" fn input(out: [*]u8, cap: u32) i32;
-    extern "skein" fn get(cid: [*]const u8, cid_len: u32, out: [*]u8, cap: u32) i32;
-    extern "skein" fn put(data: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
-    extern "skein" fn head(name: [*]const u8, name_len: u32, out: [*]u8, cap: u32) i32;
-    extern "skein" fn advance(name: [*]const u8, name_len: u32, tree: [*]const u8, tree_len: u32) i32;
     extern "skein" fn launch(class: [*]const u8, class_len: u32, value: [*]const u8, value_len: u32, out: [*]u8, cap: u32) i32;
-    extern "skein" fn emit(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn state(msg: [*]const u8, len: u32) i32;
     extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
-    extern "skein" fn deadline(until: i64) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
-    extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
-    extern "skein" fn call(prog: [*]const u8, prog_len: u32, func: [*]const u8, func_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
-    extern "skein" fn callAs(prog: [*]const u8, prog_len: u32, func: [*]const u8, func_len: u32, name: [*]const u8, name_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn facts(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn call(ref: [*]const u8, ref_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn callAs(ref: [*]const u8, ref_len: u32, name: [*]const u8, name_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn sign(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn srv(service: [*]const u8, service_len: u32, path: [*]const u8, path_len: u32, rec: [*]const u8, rec_len: u32) i32;
+    extern "skein" fn read(path: [*]const u8, path_len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn list(path: [*]const u8, path_len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn write(path: [*]const u8, path_len: u32, data: [*]const u8, data_len: u32) i32;
+    extern "skein" fn remove(path: [*]const u8, path_len: u32) i32;
+    // Gone imports (`deadline`, `wallet`, and runtime stage B's get, put, putblock, head, advance,
+    // emit, events): they link, and a call answers 52.
+    extern "skein" fn deadline(until: i64) i32;
     extern "skein" fn wallet(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn get(cid: [*]const u8, cid_len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn put(data: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn putblock(cid: [*]const u8, cid_len: u32, data: [*]const u8, len: u32) i32;
+    extern "skein" fn head(name: [*]const u8, name_len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn advance(name: [*]const u8, name_len: u32, tree: [*]const u8, tree_len: u32) i32;
+    extern "skein" fn emit(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
 };
 
 const eql = std.mem.eql;
 
-/// The step's own `events` read of next/ping (`latest` or every row): the rows' `v`, in order.
+/// The step's own `facts` read of next/ping (`latest` or every row): the rows' `v`, in order.
 fn pingsSeen(a: std.mem.Allocator, latest: bool) []Value {
     var q = cbor.MapBuilder.init(a);
     q.put("name", cbor.string("next/ping")) catch fail("oom");
     if (latest) q.put("latest", .{ .bool = true }) catch fail("oom");
     const b = cbor.encode(a, q.value()) catch fail("encode");
-    const rows = cbor.decode(a, result(a, sk.events(b.ptr, @intCast(b.len), &scratch, 0), "events")) catch fail("decode");
-    if (rows != .array) fail("events: not a list");
+    const rows = cbor.decode(a, result(a, sk.facts(b.ptr, @intCast(b.len), &scratch, 0), "facts")) catch fail("decode");
+    if (rows != .array) fail("facts: not a list");
     const out = a.alloc(Value, rows.array.len) catch fail("oom");
-    for (rows.array, out) |r, *o| o.* = (r.get("record") orelse fail("events: no record")).get("v") orelse .null;
+    for (rows.array, out) |r, *o| o.* = (r.get("record") orelse fail("facts: no record")).get("v") orelse .null;
     return out;
 }
 
@@ -158,31 +183,20 @@ fn result(a: std.mem.Allocator, n0: i32, what: []const u8) []u8 {
 
 var scratch: [1]u8 = undefined;
 
-fn putValue(a: std.mem.Allocator, v: Value) []u8 {
+/// Write `v` (dag-cbor) to the file at `path` (the test fails on a refusal).
+fn writeValue(a: std.mem.Allocator, path: []const u8, v: Value) void {
     const b = cbor.encode(a, v) catch fail("encode");
-    return result(a, sk.put(b.ptr, @intCast(b.len), &scratch, 0), "put");
+    if (sk.write(path.ptr, @intCast(path.len), b.ptr, @intCast(b.len)) < 0) fail("write");
 }
 
-fn getValue(a: std.mem.Allocator, c: []const u8) Value {
-    const b = result(a, sk.get(c.ptr, @intCast(c.len), &scratch, 0), "get");
-    return cbor.decode(a, b) catch fail("decode");
-}
-
-fn advance(name: []const u8, c: []const u8) void {
-    if (sk.advance(name.ptr, @intCast(name.len), c.ptr, @intCast(c.len)) < 0) fail("advance");
-}
-
-/// The tree CID a head names (the test fails when it names none).
-fn headCid(a: std.mem.Allocator, name: []const u8) []u8 {
-    const n = sk.head(name.ptr, @intCast(name.len), &scratch, 0);
-    if (n <= 0) fail("head");
-    return result(a, n, "head");
-}
-
-fn hasHead(name: []const u8) bool {
-    const n = sk.head(name.ptr, @intCast(name.len), &scratch, 0);
-    if (n < 0) fail("head");
-    return n > 0;
+/// The file at `path`, or null when there is none ("not found"); another error fails.
+fn readFile(a: std.mem.Allocator, path: []const u8) ?[]u8 {
+    const n = sk.read(path.ptr, @intCast(path.len), &scratch, 0);
+    if (n < 0) {
+        if (std.mem.startsWith(u8, lastError(), "not found")) return null;
+        fail("read");
+    }
+    return result(a, n, "read");
 }
 
 fn write(a: std.mem.Allocator, v: Value) void {
@@ -243,9 +257,22 @@ fn launch(a: std.mem.Allocator, class: []const u8, v: Value) []u8 {
     return result(a, sk.launch(class.ptr, @intCast(class.len), b.ptr, @intCast(b.len), &scratch, 0), "launch");
 }
 
+/// State the fact `v` (the test fails on a refusal).
+fn state(a: std.mem.Allocator, v: Value) void {
+    const b = cbor.encode(a, v) catch fail("encode");
+    if (sk.state(b.ptr, @intCast(b.len)) < 0) fail("state");
+}
+
 fn emitPing(a: std.mem.Allocator) void {
-    const b = cbor.encode(a, wrap(a, "event", cbor.string("next/ping"))) catch fail("encode");
-    _ = result(a, sk.emit(b.ptr, @intCast(b.len), &scratch, 0), "emit");
+    state(a, wrap(a, "event", cbor.string("next/ping")));
+}
+
+/// An in-VM call of `ref` with `arg` (dag-cbor): its stdout, or null (lastError says why).
+fn callRef(a: std.mem.Allocator, ref: []const u8, arg: Value) ?[]u8 {
+    const b = cbor.encode(a, arg) catch fail("encode");
+    const n = sk.call(ref.ptr, @intCast(ref.len), b.ptr, @intCast(b.len), &scratch, 0);
+    if (n < 0) return null;
+    return result(a, n, "call");
 }
 
 /// The continuation's outcomes (a method after a wait).
@@ -256,9 +283,9 @@ fn outcomes(arr: Value) []const Value {
     return os.array;
 }
 
-// ---------------------------------------------------------------- the events reads
+// ---------------------------------------------------------------- the facts reads
 
-/// The `events` import with `query` (null: {name: "next/ping", latest: true}): the decoded rows, or
+/// The `facts` import with `query` (null: {name: "next/ping", latest: true}): the decoded rows, or
 /// the error text.
 const Seen = union(enum) { rows: Value, err: []const u8 };
 fn eventsWith(a: std.mem.Allocator, query: ?Value) Seen {
@@ -269,9 +296,9 @@ fn eventsWith(a: std.mem.Allocator, query: ?Value) Seen {
         break :blk m.value();
     };
     const b = cbor.encode(a, q) catch fail("encode");
-    const n = sk.events(b.ptr, @intCast(b.len), &scratch, 0);
+    const n = sk.facts(b.ptr, @intCast(b.len), &scratch, 0);
     if (n < 0) return .{ .err = a.dupe(u8, lastError()) catch fail("oom") };
-    return .{ .rows = cbor.decode(a, result(a, n, "events")) catch fail("decode") };
+    return .{ .rows = cbor.decode(a, result(a, n, "facts")) catch fail("decode") };
 }
 
 /// The query: the arg's `frame`, else its row's `frame` setting; null: the default.
@@ -327,7 +354,7 @@ pub fn main() u8 {
     if (eql(u8, method, "resumed")) {
         // `launch` and `awaitthread`, after the wait: the child's outcome.
         const o = outcomes(arr)[0];
-        if (eql(u8, class, "launch")) advance("next/after-await", putValue(a, wrap(a, "after", cbor.string("resumed"))));
+        if (eql(u8, class, "launch")) writeValue(a, "next/after-await/v", wrap(a, "after", cbor.string("resumed")));
         if (o.get("failed")) |f| {
             var m = cbor.MapBuilder.init(a);
             m.put("errored", f.get("message") orelse .null) catch fail("oom");
@@ -395,20 +422,19 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
         if (counted_body or eql(u8, path, "/submitcounted")) {
             std.Io.File.stderr().writeStreamingAll(io(), "counted-run") catch {};
         }
-        // Design 2c: a handler that fails (exit 1) after moving a head — its error is its own saved
-        // state; the head move is dropped with it.
+        // Design 2c: a handler that fails (exit 1) after writing a file — its error is its own saved
+        // state; the write is dropped with it.
         if (eql(u8, path, "/boom") or eql(u8, path, "/submitboom")) {
-            advance("next/boomed", putValue(a, wrap(a, "boomed", cbor.string(path))));
+            writeValue(a, "next/boomed/v", wrap(a, "boomed", cbor.string(path)));
             fail("boom");
         }
-        if (eql(u8, path, "/spend")) advance("next/spent", putValue(a, wrap(a, "spent", cbor.string(path))));
+        if (eql(u8, path, "/spend")) writeValue(a, "next/spent/v", wrap(a, "spent", cbor.string(path)));
         if (eql(u8, path, "/ping")) emitPing(a);
         // plan-facts-index step 5: a watch from app code — the fact next/watching/<the body as text>.
         if (eql(u8, path, "/watch")) {
             const tail = body orelse fail("/watch: no body");
             const name = std.mem.concat(a, u8, &.{ "next/watching/", tail }) catch fail("oom");
-            const b = cbor.encode(a, wrap(a, "event", cbor.string(name))) catch fail("encode");
-            _ = result(a, sk.emit(b.ptr, @intCast(b.len), &scratch, 0), "emit");
+            state(a, wrap(a, "event", cbor.string(name)));
         }
         // B1 (build-1color.md): a fact emitted again in one step — each byte of the body one next/ping.
         if (eql(u8, path, "/pings")) {
@@ -417,8 +443,7 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
                 var ev = cbor.MapBuilder.init(a);
                 ev.put("event", cbor.string("next/ping")) catch fail("oom");
                 ev.put("v", cbor.string(a.dupe(u8, &.{ch}) catch fail("oom"))) catch fail("oom");
-                const b = cbor.encode(a, ev.value()) catch fail("encode");
-                _ = result(a, sk.emit(b.ptr, @intCast(b.len), &scratch, 0), "emit");
+                state(a, ev.value());
             }
             var m = cbor.MapBuilder.init(a);
             m.put("seen", .{ .array = pingsSeen(a, false) }) catch fail("oom");
@@ -447,8 +472,19 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
             var ev = cbor.MapBuilder.init(a);
             ev.put("event", cbor.string(std.mem.concat(a, u8, &.{ "next/submitting/", tail }) catch fail("oom"))) catch fail("oom");
             if (q.get("beef")) |bf| ev.put("beef", bf) catch fail("oom");
-            const b = cbor.encode(a, ev.value()) catch fail("encode");
-            _ = result(a, sk.emit(b.ptr, @intCast(b.len), &scratch, 0), "emit");
+            state(a, ev.value());
+        }
+        // Runtime stage B: the step's own fact read back as `facts` gives it: {name, place, record}.
+        if (eql(u8, path, "/stated")) {
+            var ev = cbor.MapBuilder.init(a);
+            ev.put("event", cbor.string("next/ping")) catch fail("oom");
+            ev.put("v", cbor.string("s")) catch fail("oom");
+            state(a, ev.value());
+            var q = cbor.MapBuilder.init(a);
+            q.put("name", cbor.string("next/ping")) catch fail("oom");
+            const qb = cbor.encode(a, q.value()) catch fail("encode");
+            const n = sk.facts(qb.ptr, @intCast(qb.len), &scratch, 0);
+            return answer(a, wrap(a, "rows", cbor.decode(a, result(a, n, "facts")) catch fail("decode")));
         }
         // N5: what the row's checks passed on, as the handler got it.
         if (eql(u8, path, "/passed")) return answer(a, wrap(a, "passed", req.get("passed") orelse .null));
@@ -485,7 +521,7 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
     // N3: a step that fails after stating, moving and launching lands none of it.
     if (eql(u8, class, "failmid")) {
         emitPing(a);
-        advance("next/failmid", putValue(a, wrap(a, "failmid", cbor.int(1))));
+        writeValue(a, "next/failmid/v", wrap(a, "failmid", cbor.int(1)));
         _ = launch(a, "main.child", cbor.string("go"));
         fail("failmid");
     }
@@ -532,7 +568,7 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
             return 0;
         }
         if (eql(u8, path, "/bad-empty")) return waitOn(a, "", &.{}, "never");
-        if (eql(u8, path, "/bad-nonthread")) return waitOn(a, "", &.{putValue(a, wrap(a, "not", cbor.string("a thread")))}, "never");
+        if (eql(u8, path, "/bad-nonthread")) return waitOn(a, "", &.{cbor.cidOfValue(a, wrap(a, "not", cbor.string("a thread"))) catch fail("cid")}, "never");
         fail("bad: no such path");
     }
     if (eql(u8, class, "on")) {
@@ -542,9 +578,9 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
         return answer(a, wrap(a, "on", cbor.string(name)));
     }
     if (eql(u8, class, "onping") or eql(u8, class, "event")) {
-        // The firing's record, put: the CID it was stated under (dag-cbor is deterministic).
+        // The firing's record, written as dag-cbor (deterministic: the bytes it was stated as).
         const firing = arr.get("firing") orelse fail("no firing");
-        advance(if (eql(u8, class, "event")) "next/event" else "next/pinged", putValue(a, firing.get("record") orelse fail("no record")));
+        writeValue(a, if (eql(u8, class, "event")) "next/event/v" else "next/pinged/v", firing.get("record") orelse fail("no record"));
         return done(a, "", .null);
     }
     if (eql(u8, class, "deadline")) return answer(a, wrap(a, "deadline", cbor.int(sk.deadline(1))));
@@ -554,10 +590,10 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
         m.put("box", cbor.string("x")) catch fail("oom");
         m.put("body", .{ .bytes = cbor.encode(a, wrap(a, "x", cbor.int(1))) catch fail("encode") }) catch fail("oom");
         const b = cbor.encode(a, m.value()) catch fail("encode");
-        const n = sk.emit(b.ptr, @intCast(b.len), &scratch, 0);
+        const n = sk.state(b.ptr, @intCast(b.len));
         return answer(a, wrap(a, if (n < 0) "error" else "emitted", cbor.string(if (n < 0) lastError() else "")));
     }
-    // Design 2d: emits a fact named by the body (text), with `app` and `kind` asked for when the body
+    // Design 2d: states a fact named by the body (text), with `app` and `kind` asked for when the body
     // says `+app`: answers with the error, or "emitted".
     if (eql(u8, class, "emitname")) {
         const bd = body orelse fail("emitname: no body");
@@ -569,7 +605,7 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
             m.put("kind", cbor.string("event")) catch fail("oom");
         }
         const b = cbor.encode(a, m.value()) catch fail("encode");
-        const n = sk.emit(b.ptr, @intCast(b.len), &scratch, 0);
+        const n = sk.state(b.ptr, @intCast(b.len));
         return answer(a, wrap(a, if (n < 0) "error" else "emitted", cbor.string(if (n < 0) lastError() else "")));
     }
     if (eql(u8, class, "srcstep")) {
@@ -588,9 +624,8 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
     if (eql(u8, class, "srvstep")) {
         const bd = body orelse fail("srvstep: no body");
         if (eql(u8, path, "/srvcall")) {
-            const prog = selfProgram(a);
-            const f = "srvin";
-            if (sk.call(prog.ptr, @intCast(prog.len), f.ptr, f.len, bd.ptr, @intCast(bd.len), &scratch, 0) < 0) return answer(a, wrap(a, "error", cbor.string(lastError())));
+            const f = "next.srvin";
+            if (sk.call(f.ptr, f.len, bd.ptr, @intCast(bd.len), &scratch, 0) < 0) return answer(a, wrap(a, "error", cbor.string(lastError())));
         } else {
             const q = cbor.decode(a, bd) catch fail("srvstep: not dag-cbor");
             if (srvOf(a, q) < 0) return answer(a, wrap(a, "error", cbor.string(lastError())));
@@ -601,14 +636,12 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
         const frame = body orelse fail("signvia: no body");
         const passed = req.get("passed") orelse Value.null;
         const rw: Value = if (passed == .array and passed.array.len > 0) passed.array[0] else .null;
-        const app = getValue(a, headCid(a, "signer/app"));
-        const prog = Value.cidOf((app.get("programs") orelse fail("signvia: no programs")).get("signer")) orelse fail("signvia: no signer program");
-        const f = "sign";
+        const f = "signer.sign";
         const arg = cbor.encode(a, wrap(a, "frame", .{ .bytes = frame })) catch fail("encode");
         const n = if (Value.str(rw.get("purpose"))) |nm|
-            sk.callAs(prog.ptr, @intCast(prog.len), f.ptr, f.len, nm.ptr, @intCast(nm.len), arg.ptr, @intCast(arg.len), &scratch, 0)
+            sk.callAs(f.ptr, f.len, nm.ptr, @intCast(nm.len), arg.ptr, @intCast(arg.len), &scratch, 0)
         else
-            sk.call(prog.ptr, @intCast(prog.len), f.ptr, f.len, arg.ptr, @intCast(arg.len), &scratch, 0);
+            sk.call(f.ptr, f.len, arg.ptr, @intCast(arg.len), &scratch, 0);
         if (n < 0) return answer(a, wrap(a, "error", cbor.string(lastError())));
         const out = cbor.decode(a, result(a, n, "signvia")) catch fail("signvia: the answer is not dag-cbor");
         const t = Value.cidOf(out.get("thread")) orelse return answer(a, out);
@@ -619,26 +652,79 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
         const f = [_]u8{ 8, 0, 1, 0, 0xff, 0 };
         return answer(a, wrap(a, "wallet", cbor.int(sk.wallet(&f, f.len, &scratch, 0))));
     }
+    if (eql(u8, class, "files")) return files(a, path, body);
+    // Runtime stage B: no import opens a block by its hash — each gone one answers 52.
+    if (eql(u8, class, "oldimports")) {
+        const x = "x";
+        var m = cbor.MapBuilder.init(a);
+        m.put("get", cbor.int(sk.get(x, 1, &scratch, 0))) catch fail("oom");
+        m.put("put", cbor.int(sk.put(x, 1, &scratch, 0))) catch fail("oom");
+        m.put("putblock", cbor.int(sk.putblock(x, 1, x, 1))) catch fail("oom");
+        m.put("head", cbor.int(sk.head(x, 1, &scratch, 0))) catch fail("oom");
+        m.put("advance", cbor.int(sk.advance(x, 1, x, 1))) catch fail("oom");
+        m.put("emit", cbor.int(sk.emit(x, 1, &scratch, 0))) catch fail("oom");
+        m.put("events", cbor.int(sk.events(x, 1, &scratch, 0))) catch fail("oom");
+        const b = cbor.encode(a, wrap(a, "event", cbor.string("next/ping"))) catch fail("encode");
+        m.put("state", cbor.int(sk.state(b.ptr, @intCast(b.len)))) catch fail("oom");
+        return answer(a, m.value());
+    }
+    if (eql(u8, class, "callref")) {
+        const ref = body orelse fail("callref: no body");
+        const out = callRef(a, ref, .null) orelse return answer(a, wrap(a, "error", cbor.string(lastError())));
+        return answer(a, wrap(a, "out", .{ .bytes = out }));
+    }
     fail("no such class");
 }
 
-/// This program's record (the app next's `main`): an in-VM call of its own functions.
-fn selfProgram(a: std.mem.Allocator) []const u8 {
-    const app = getValue(a, headCid(a, "next/app"));
-    return Value.cidOf((app.get("programs") orelse fail("no programs")).get("main")) orelse fail("no main program");
+/// Runtime stage B: files by path, the body dag-cbor {path, data?} (the class `files`).
+fn files(a: std.mem.Allocator, path: []const u8, body: ?[]const u8) u8 {
+    const q = cbor.decode(a, body orelse fail("files: no body")) catch fail("files: not dag-cbor");
+    const p = Value.str(q.get("path")) orelse fail("files: no path");
+    const data = Value.bytesOf(q.get("data")) orelse "";
+    const err = struct {
+        fn f(al: std.mem.Allocator) u8 {
+            return answer(al, wrap(al, "error", cbor.string(al.dupe(u8, lastError()) catch fail("oom"))));
+        }
+    }.f;
+    // By the request path's end, so another app's route (/<app>/files-read) runs the same.
+    const op = path[(std.mem.lastIndexOfScalar(u8, path, '/') orelse 0)..];
+    if (eql(u8, op, "/files-write") or eql(u8, op, "/files-writefail")) {
+        if (sk.write(p.ptr, @intCast(p.len), data.ptr, @intCast(data.len)) < 0) return err(a);
+        if (eql(u8, op, "/files-writefail")) fail("after the write");
+        var m = cbor.MapBuilder.init(a);
+        m.put("back", if (readFile(a, p)) |b| Value{ .bytes = b } else .null) catch fail("oom");
+        const c = callRef(a, "next.readfile", wrap(a, "path", cbor.string(p))) orelse fail("call readfile");
+        m.put("callee", cbor.decode(a, c) catch fail("readfile: not dag-cbor")) catch fail("oom");
+        return answer(a, m.value());
+    }
+    if (eql(u8, op, "/files-callwrite")) {
+        var arg = cbor.MapBuilder.init(a);
+        arg.put("path", cbor.string(p)) catch fail("oom");
+        arg.put("data", .{ .bytes = data }) catch fail("oom");
+        _ = callRef(a, "next.writefile", arg.value()) orelse return err(a);
+        return answer(a, wrap(a, "back", if (readFile(a, p)) |b| Value{ .bytes = b } else .null));
+    }
+    if (eql(u8, op, "/files-read")) {
+        const n = sk.read(p.ptr, @intCast(p.len), &scratch, 0);
+        if (n < 0) return err(a);
+        return answer(a, wrap(a, "data", .{ .bytes = result(a, n, "read") }));
+    }
+    if (eql(u8, op, "/files-list")) {
+        const n = sk.list(p.ptr, @intCast(p.len), &scratch, 0);
+        if (n < 0) return err(a);
+        return answer(a, wrap(a, "entries", cbor.decode(a, result(a, n, "list")) catch fail("list: not dag-cbor")));
+    }
+    if (eql(u8, op, "/files-remove")) {
+        if (sk.remove(p.ptr, @intCast(p.len)) < 0) return err(a);
+        return answer(a, wrap(a, "removed", .{ .bool = true }));
+    }
+    fail("files: no such path");
 }
 
 /// sign(<the request's body>) — path …-incall: through an in-VM call of `signin` — the signing
 /// thread; null: refused (lastError says why).
 fn signFrame(a: std.mem.Allocator, path: []const u8, frame: []const u8) ?[]u8 {
-    if (std.mem.endsWith(u8, path, "-incall")) {
-        const prog = selfProgram(a);
-        const f = "signin";
-        const arg = cbor.encode(a, wrap(a, "frame", .{ .bytes = frame })) catch fail("encode");
-        const n = sk.call(prog.ptr, @intCast(prog.len), f.ptr, f.len, arg.ptr, @intCast(arg.len), &scratch, 0);
-        if (n < 0) return null;
-        return result(a, n, "call");
-    }
+    if (std.mem.endsWith(u8, path, "-incall")) return callRef(a, "next.signin", wrap(a, "frame", .{ .bytes = frame }));
     const n = sk.sign(frame.ptr, @intCast(frame.len), &scratch, 0);
     if (n < 0) return null;
     return result(a, n, "sign");
@@ -656,15 +742,16 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
     } else if (eql(u8, func, "rowpass")) {
         write(a, wrap(a, "pass", arg.get("row") orelse .null));
     } else if (eql(u8, func, "reject")) {
-        // A refusal writes nothing, even what the check put.
-        _ = putValue(a, wrap(a, "rejected-check-put", cbor.int(1)));
+        // A check states nothing (the kernel refuses `state` there); the refusal follows.
+        const b = cbor.encode(a, wrap(a, "event", cbor.string("next/rejected-check"))) catch fail("encode");
+        _ = sk.state(b.ptr, @intCast(b.len));
         var r = cbor.MapBuilder.init(a);
         r.put("status", cbor.int(418)) catch fail("oom");
         r.put("code", cbor.string("ERR_NO")) catch fail("oom");
         r.put("reason", cbor.string("no")) catch fail("oom");
         write(a, wrap(a, "refuse", r.value()));
     } else if (eql(u8, func, "unspent")) {
-        if (hasHead("next/spent")) {
+        if (readFile(a, "next/spent/v") != null) {
             var r = cbor.MapBuilder.init(a);
             r.put("status", cbor.int(409)) catch fail("oom");
             r.put("code", cbor.string("ERR_SPENT")) catch fail("oom");
@@ -711,6 +798,15 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
             m.put("body", .{ .bytes = cbor.encode(a, wrap(a, "error", cbor.string(why))) catch fail("encode") }) catch fail("oom");
             write(a, m.value());
         }
+    } else if (eql(u8, func, "readfile")) {
+        const p = Value.str(arg.get("path")) orelse fail("readfile: no path");
+        const n = sk.read(p.ptr, @intCast(p.len), &scratch, 0);
+        write(a, if (n < 0) wrap(a, "error", cbor.string(lastError())) else wrap(a, "data", .{ .bytes = result(a, n, "read") }));
+    } else if (eql(u8, func, "writefile")) {
+        const p = Value.str(arg.get("path")) orelse fail("writefile: no path");
+        const d = Value.bytesOf(arg.get("data")) orelse "";
+        if (sk.write(p.ptr, @intCast(p.len), d.ptr, @intCast(d.len)) < 0) fail("writefile");
+        std.Io.File.stdout().writeStreamingAll(io(), "wrote") catch {};
     } else if (eql(u8, func, "fakepass")) {
         write(a, wrap(a, "pass", wrap(a, "principal", .{ .bytes = &([_]u8{2} ++ [_]u8{7} ** 32) })));
     } else if (eql(u8, func, "read")) {

@@ -7,10 +7,9 @@
 //! `class` (each has one method, `start`):
 //!   on       on(<the body as text>, "heard"): answers {on: <the name>} or {error}
 //!   onfail   on(<the body as text>, "fails"): answers {on: <the name>} or {error}
-//!   heard    a reaction (its arrival a firing {name, record, passed}): emits listen/heard {box:
-//!            <the firing's name>, record: <its record>, entry: <the record's `entry`, when it names
-//!            one>}, and is done with an answer of its own ({status: 299, body "the reaction's"}) —
-//!            which is never a client's
+//!   heard    a reaction (its arrival a firing {name, record, passed}): states listen/heard {box:
+//!            <the firing's name>, record: <its record>}, and is done with an answer of its own
+//!            ({status: 299, body "the reaction's"}) — which is never a client's
 //!   fails    a reaction that fails (exit 1)
 //!   follow   plan-host-events 9: body dag-cbor {source, fact, route, end?} → the service request
 //!            srv("sub", "<source>/<fact>", {route, end?}): answers {stated: true} or {error}
@@ -20,7 +19,7 @@ const Value = cbor.Value;
 
 const sk = struct {
     extern "skein" fn input(out: [*]u8, cap: u32) i32;
-    extern "skein" fn emit(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn state(msg: [*]const u8, len: u32) i32;
     extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     extern "skein" fn srv(service: [*]const u8, service_len: u32, path: [*]const u8, path_len: u32, rec: [*]const u8, rec_len: u32) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
@@ -110,9 +109,8 @@ pub fn main() u8 {
         m.put("event", cbor.string("listen/heard")) catch fail("oom");
         m.put("box", firing.get("name") orelse Value.null) catch fail("oom");
         m.put("record", rec) catch fail("oom");
-        if (rec.get("entry")) |e| m.put("entry", e) catch fail("oom");
         const b = cbor.encode(a, m.value()) catch fail("encode");
-        _ = result(a, sk.emit(b.ptr, @intCast(b.len), &scratch, 0), "emit");
+        if (sk.state(b.ptr, @intCast(b.len)) < 0) fail("state");
         answer(a, 299, cbor.string("the reaction's"));
         return 0;
     }

@@ -635,7 +635,7 @@ test "index (R-c4, ruling 3; format 24: no pointer but `log` and `cursor`): rebu
     // The rebuild's first write: the keys cleared but `m‖format`; `log` kept.
     try ix.rebuildStart();
     try std.testing.expectEqualSlices(u8, es[2], mem.ptr().?);
-    try std.testing.expectEqualStrings("6d666f726d6174 = 181a\n", try keyDump(a, mem.backend()));
+    try std.testing.expectEqualStrings("6d666f726d6174 = 181b\n", try keyDump(a, mem.backend()));
     try std.testing.expectEqual(@as(usize, 3), ix.behind());
     try std.testing.expect((try s.logTip(a)) == null);
     try std.testing.expectEqual(@as(i64, 0), try s.cursorGet());
