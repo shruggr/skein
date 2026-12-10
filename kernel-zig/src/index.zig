@@ -50,7 +50,7 @@
 //
 // REBUILD (`rebuildStart`, then the runtime's catch-up): one write clears the keys (and writes
 // `m‖format`), leaving `log` where it is; then the log's entries, found from `log` back by `prev`
-// (blocks, not index), are committed and processed again, two writes each. An open that finds the
+// (blocks, not index), are committed and processed again, one write each. An open that finds the
 // log beyond its latest step's entry (a rebuild cut off) carries on the same way. Every write of a
 // rebuild is marked a REPLAY to the store (Backend.replay): its entries were saved and numbered when
 // first written, so the store numbers, indexes and reports none of it again (plan-host-events.md
@@ -222,7 +222,7 @@ pub const Index = struct {
     /// The chain module's part of this write (dag-cbor, in ov_arena), handed to the batch at the
     /// commit, before `log` moves; null: none.
     chain_part: ?[]const u8 = null,
-    /// This write is a rebuild's (the runtime's catch-up: scheduler.zig `replaying`): its batch is
+    /// This write is a rebuild's (the runtime's catch-up of an entry: scheduler.zig catchUpOne): its batch is
     /// marked a replay at the commit.
     replay: bool = false,
 
@@ -401,8 +401,8 @@ pub const Index = struct {
 
     /// REBUILD, the first write: every key cleared and the format written, `log` left where it is (its
     /// guard the latest step loaded); the index then holds no step, and the log's entries are
-    /// committed and processed again by the runtime from `log` back by `prev` (scheduler.zig
-    /// kick). The write is marked a replay (Backend.replay), as each of the catch-up's. Only on a
+    /// committed and processed again by the runtime from `log` back by `prev`, one write each
+    /// (scheduler.zig catchUpOne). The write is marked a replay (Backend.replay), as each of those. Only on a
     /// store in this format with a log.
     pub fn rebuildStart(ix: *Index) !void {
         if (ix.read_only) return error.ReadOnly;

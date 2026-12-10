@@ -127,7 +127,7 @@ pub const VTable = struct {
     chainPart: *const fn (ctx: *anyopaque, part: []const u8) anyerror!void,
     /// 0.5.2: the subscriptions to `name` exactly (index.zig `on`), in the order they were made.
     subscribers: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![]Subscriber,
-    /// The open write is a rebuild's (scheduler.zig kick): its commit marks it a replay to the
+    /// The open write is a rebuild's (index.zig rebuildStart, scheduler.zig catchUpOne): its commit marks it a replay to the
     /// store (index.zig Backend.replay: no number, nothing reported).
     replay: *const fn (ctx: *anyopaque) void,
 };

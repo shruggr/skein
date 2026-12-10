@@ -357,13 +357,17 @@ replay and a rebuild hold the same keys as the index kept up to date entry by en
 **Commits.** Each write is one batch: its blocks, its index keys, the hold of the one guard (the
 latest `kernel/step` it loaded), and — write 1 only — the move of `log`, all or nothing. Write 1
 saves the entry with its commit step; write 2 saves what that left due. A crash between them leaves
-the commit step's processing due, which the next writer runs (same CIDs). A kick works until nothing
-is due: the latest step's entry is the log's tip and the latest step does not end "continue now".
+the commit step's processing due, which the next writer runs, in an ordinary write (same CIDs). An
+entry the log holds with no steps yet (a rebuild's) is caught up in one write: its commit step and
+what it leaves due together, a replay. A kick works until nothing is due: the latest step's entry is
+the log's tip and the latest step does not end "continue now".
 
 **Older stores.** A store in any other format than this kernel's is refused; nothing is imported
 or migrated. **Rebuild**: one write clears the keys (leaving `log`), then the log's entries, from
-`log` back by `prev`, are committed and processed again, two writes each, each marked a replay;
-cut off midway, the next writer's first kick carries on.
+`log` back by `prev`, are committed and processed again, one write each (its commit step and all
+it leaves due together: the entry is saved already), each marked a replay; cut off midway, the next
+writer's first kick carries on. A rebuild first runs what is due, in ordinary writes, as COMMIT
+does.
 
 ### Headers (plan-facts-index step 3)
 

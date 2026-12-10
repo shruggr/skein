@@ -238,9 +238,8 @@ pub const Runtime = struct {
     /// (nothing of it written); from then on this runtime writes nothing more — `kick` does nothing,
     /// and COMMIT (and the host's start, drain and append) answer it until the kernel is closed.
     failed: ?anyerror = null,
-    /// Catching up (kick found the log ahead of its steps: a rebuild under way, index.zig): the
-    /// entries are the log's own, committed and processed once already — each write is marked a
-    /// replay to the store (plan-host-events.md section 11).
+    /// This write catches up a log entry (catchUpOne): the log's own, committed and processed once
+    /// already — marked a replay to the store (plan-host-events.md section 11).
     replaying: bool = false,
 
     stepping: std.StringHashMap(void),
@@ -1410,19 +1409,14 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ the loop
 
-    /// What is due runs, until nothing is (nothingDue): one loop. Each round, what the latest step
-    /// leaves due runs (write 2: processDue — the thread its "continue now" end names, every step
-    /// that sets off, saved on its own); else, the log holding entries beyond the latest step's
-    /// entry (a rebuild cut off), the next of them is committed (write 1: its commit step). A
-    /// write the guard refused (another writer stepped first) is dropped, the position taken in
-    /// again, and the loop goes round. It ends when nothing is due, or stopped, or failed. A kick
-    /// that finds the log ahead of its steps is a catch-up: the log's own entries, committed and
-    /// processed once already, so each of its writes from then on is a replay (`replaying`: the
-    /// store numbers and reports none of it, plan-host-events.md section 11) and nothing is
-    /// answered.
+    /// What is due runs, until nothing is (nothingDue): one loop. Each round, by what the store
+    /// holds: the log ahead of its steps (a rebuild cut off, or under way) — the first entry behind
+    /// is caught up (catchUpOne: one write, a replay); else what the latest step leaves due runs
+    /// (processDue: an entry whose write 2 did not land, an ordinary write). A write the guard
+    /// refused (another writer stepped first) is dropped, the position taken in again, and the loop
+    /// goes round. It ends when nothing is due, or stopped, or failed.
     pub fn kick(rt: *Runtime) void {
         if (!rt.started or rt.stopped or rt.failed != null or rt.draining) return;
-        defer rt.replaying = false;
         while (rt.failed == null and !rt.stopped) {
             var arena = std.heap.ArenaAllocator.init(rt.gpa);
             defer arena.deinit();
@@ -1436,19 +1430,37 @@ pub const Runtime = struct {
                 rt.failed = err;
                 return;
             };
-            if (entries.len > 0) rt.replaying = true;
-            if (!rt.processDue()) {
-                if (rt.failed != null) return;
-                if (entries.len == 0) return; // nothing is due
-                const e = rt.getOrNotFound(a, entries[0]) catch |err| {
-                    rt.failed = err;
-                    return;
-                };
-                if (rt.commitStep(a, entries[0], e)) |_| {} else |err| rt.failed = err;
-                rt.save();
-            }
+            if (entries.len > 0) {
+                rt.catchUpOne(a, entries[0]);
+            } else if (!rt.processDue()) return; // nothing is due
             if (rt.failed != null and !rt.lostGuard()) return;
         }
+    }
+
+    /// One caught-up entry, ONE write: a log entry with no steps yet (saved already, so design 2c's
+    /// write 1 has nothing to save alone) — its commit step and everything that step leaves due (the
+    /// handler's step, every step it sets off, the hearing), as they ran when it was first
+    /// committed: the same steps, ticks and keys. The log's own entry, committed and processed once
+    /// already: the write is a replay (`replaying`: the store numbers and reports none of it,
+    /// plan-host-events.md section 11) and nothing is answered.
+    fn catchUpOne(rt: *Runtime, a: std.mem.Allocator, entry: []const u8) void {
+        rt.replaying = true;
+        defer rt.replaying = false;
+        rt.draining = true;
+        last_error = "";
+        rt.catchUpWrite(a, entry) catch |err| {
+            rt.say("runtime: {s}", .{rt.errText(err)});
+            rt.failed = err;
+        };
+        rt.draining = false;
+        rt.save();
+    }
+
+    fn catchUpWrite(rt: *Runtime, a: std.mem.Allocator, entry: []const u8) !void {
+        _ = try rt.commitStep(a, entry, try rt.getOrNotFound(a, entry));
+        // What the commit step leaves due, as write 2 runs it (processDue): the thread its end
+        // names, every step that sets off, the hearing.
+        if (try rt.dueStep(a)) |due| try rt.runDue(a, due);
     }
 
     /// Nothing is due: (a) the latest step's entry (`in`) is the log's tip — no log and no step:
@@ -1460,7 +1472,7 @@ pub const Runtime = struct {
 
     /// After a kick: its failure, or nothing due — asserted (error.Due on a breach, kept: this
     /// kernel writes nothing more).
-    fn settled(rt: *Runtime, a: std.mem.Allocator) !void {
+    pub fn settled(rt: *Runtime, a: std.mem.Allocator) !void {
         if (rt.failed) |err| return err;
         if (try rt.nothingDue(a)) return;
         rt.failed = error.Due;
