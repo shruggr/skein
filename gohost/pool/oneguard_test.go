@@ -22,7 +22,8 @@ import (
 
 // One guard (design-agreed-2026-12-05 section 2b-2; plan-one-guard.md G1-G3): what a check read —
 // the instance's own keys, noted by the host as another source's are — is its commit's condition;
-// the `log` pointer is the slot; the stored cursor a guarded pointer. Different reads do not conflict.
+// the `log` pointer is the slot; the latest kernel/step held by every write. Different reads do not
+// conflict.
 
 // guardRows: the test instance's rows and the kernel operations, roles and checks these tests need.
 var guardRows = append(append([]any{}, rows...),
@@ -349,7 +350,7 @@ func TestGuardSecondClaimRefused(t *testing.T) {
 // 2b-2 and G2/G3: two writers on one instance (below the pool's queue), each checking its request
 // on itself at the same slot: the first written; the second's write 1 finds the slot taken (`again`
 // slot: it takes in the new position) and is placed again without a check; both land, each handler
-// ran once (step lines: three commits, three times a plain commit's; one emit each), the log in commit order, the cursor at the log's end in
+// ran once (step lines: three commits, three times a plain commit's; one emit each), the log in commit order, every entry processed in
 // both writers and on a view; the first writer then goes on past the second.
 func TestGuardTwoWritersOneSlot(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -362,7 +363,6 @@ func TestGuardTwoWritersOneSlot(t *testing.T) {
 			plain := lines.count() - before
 			n, tip := logLen(t, p, "a"), tipOn(t, p, "a")
 			emits := len(rec.emits("a"))
-			cursor := func(w *Writer) int64 { return asMap(t, ok(t)(w.Op("state", nil)))["cursor"].(int64) }
 			var ea, eb, e3 cid.Cid
 			below(t, p, "a", func(_ *call, a *Writer) {
 				below(t, p, "a", func(_ *call, b *Writer) {
@@ -374,8 +374,8 @@ func TestGuardTwoWritersOneSlot(t *testing.T) {
 						t.Fatalf("placed %d/%d reruns %d/%d", ca.Placed, cb.Placed, ca.Reruns, cb.Reruns)
 					}
 					ea, eb = entryOf(ca), entryOf(cb)
-					if cursor(a) != n+1 || cursor(b) != n+2 {
-						t.Fatalf("cursors %d, %d", cursor(a), cursor(b))
+					if processedOf(t, a) != n+1 || processedOf(t, b) != n+2 {
+						t.Fatalf("processed %d, %d", processedOf(t, a), processedOf(t, b))
 					}
 					x3 := request("/ping", []byte("a3"))
 					c3 := commitW(t, a, x3, checkW(t, a, x3))
@@ -383,16 +383,16 @@ func TestGuardTwoWritersOneSlot(t *testing.T) {
 						t.Fatalf("%+v", c3)
 					}
 					e3 = entryOf(c3)
-					if cursor(a) != n+3 {
-						t.Fatalf("cursor %d", cursor(a))
+					if processedOf(t, a) != n+3 {
+						t.Fatalf("processed %d", processedOf(t, a))
 					}
 				})
 			})
 			if !prevOf(t, p, "a", ea).Equals(tip) || !prevOf(t, p, "a", eb).Equals(ea) || !prevOf(t, p, "a", e3).Equals(eb) {
 				t.Fatal("the log is not in commit order")
 			}
-			if logLen(t, p, "a") != n+3 || stateOf(t, p, "a")["cursor"] != n+3 {
-				t.Fatalf("log %d, %v", logLen(t, p, "a"), stateOf(t, p, "a"))
+			if logLen(t, p, "a") != n+3 || processed(t, p, "a") != n+3 {
+				t.Fatalf("log %d, processed %d", logLen(t, p, "a"), processed(t, p, "a"))
 			}
 			if got := len(rec.emits("a")) - emits; got != 3 {
 				t.Fatalf("%d emits", got)
@@ -425,8 +425,8 @@ func TestGuardStaleWriter(t *testing.T) {
 				if !prevOf(t, p, "a", entryOf(c)).Equals(last) || logLen(t, p, "a") != n+1 {
 					t.Fatal("not after the last foreign entry")
 				}
-				if len(rec.emits("a")) != emits+1 || stateOf(t, p, "a")["cursor"] != n+1 {
-					t.Fatalf("%d emits, %v", len(rec.emits("a"))-emits, stateOf(t, p, "a"))
+				if len(rec.emits("a")) != emits+1 || processed(t, p, "a") != n+1 {
+					t.Fatalf("%d emits, processed %d", len(rec.emits("a"))-emits, processed(t, p, "a"))
 				}
 			})
 		})
@@ -435,7 +435,7 @@ func TestGuardStaleWriter(t *testing.T) {
 
 // G3: two processors of one entry (saved, its processing failed): both writers open at the same
 // position; the first's start processes it (one write 2, one emit); the second's write is refused by
-// the cursor's guard: nothing written (the store's keys unchanged), no fact reported; it
+// the one guard (the latest kernel/step): nothing written (the store's keys unchanged), no fact reported; it
 // took in the new position and goes on (its next commit lands at the next slot).
 func TestGuardTwoProcessors(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -462,8 +462,8 @@ func TestGuardTwoProcessors(t *testing.T) {
 			below(t, p, "a", func(cb *call, _ *Writer) {
 				below(t, p, "a", func(cc *call, wc *Writer) {
 					start(cb)
-					if len(rec.emits("a")) != emits+1 || stateOf(t, p, "a")["cursor"] != n {
-						t.Fatalf("the first processor: %d emits, %v", len(rec.emits("a"))-emits, stateOf(t, p, "a"))
+					if len(rec.emits("a")) != emits+1 || processed(t, p, "a") != n {
+						t.Fatalf("the first processor: %d emits, processed %d", len(rec.emits("a"))-emits, processed(t, p, "a"))
 					}
 					keys := dump(t, s, "a")
 					f.set(func(set string) error {
@@ -480,8 +480,8 @@ func TestGuardTwoProcessors(t *testing.T) {
 					if len(rec.emits("a")) != emits+1 {
 						t.Fatal("the second processor saved a fact")
 					}
-					if st := asMap(t, ok(t)(wc.Op("state", nil))); st["cursor"] != n {
-						t.Fatalf("%v", st)
+					if got := processedOf(t, wc); got != n {
+						t.Fatalf("processed %d", got)
 					}
 					tip := tipOn(t, p, "a")
 					x := request("/c", nil)
@@ -491,8 +491,8 @@ func TestGuardTwoProcessors(t *testing.T) {
 					}
 				})
 			})
-			if logLen(t, p, "a") != n+1 || stateOf(t, p, "a")["cursor"] != n+1 {
-				t.Fatalf("log %d, %v", logLen(t, p, "a"), stateOf(t, p, "a"))
+			if logLen(t, p, "a") != n+1 || processed(t, p, "a") != n+1 {
+				t.Fatalf("log %d, processed %d", logLen(t, p, "a"), processed(t, p, "a"))
 			}
 		})
 	})

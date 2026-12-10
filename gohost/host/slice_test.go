@@ -277,10 +277,10 @@ func TestBlock0BySource(t *testing.T) {
 	})
 }
 
-// Design 2d through the whole host: a thread finishing is a fact another instance reads by source.
-// ta's /txstatus/say finishes; tb's /txstatus/peek reads ta's kernel/thread/<that thread> through the
-// one read with a source and records it: the outcome, no hash (format 27) — not the body (the say's
-// answer names its fact; the record does not), and tb holds no copy of ta's thread.
+// Stage S2 through the whole host: every step of a thread is a fact another instance reads by source.
+// ta's /txstatus/say finishes; tb's /txstatus/peek reads ta's kernel/thread/<that thread> (its latest
+// step) through the one read with a source and records it: the step record — its thread, what it
+// stated, its end done by link (the answer itself not in it) — and tb holds no copy of ta's thread.
 func TestPeekThreadFact(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
@@ -325,11 +325,11 @@ func TestPeekThreadFact(t *testing.T) {
 			t.Fatalf("peeked: %s", r)
 		}
 		rec, _ := m["record"].(map[string]any)
-		if _, named := rec["update"]; rec["state"] != "finished" || named || len(rec) != 1 {
+		end, _ := rec["end"].(map[string]any)
+		stated, _ := rec["stated"].([]any)
+		done, isLink := end["done"].(cid.Cid)
+		if th, _ := rec["thread"].(cid.Cid); !th.Equals(thread) || !isLink || !done.Defined() || len(stated) != 1 || stated[0].(map[string]any)["name"] != said {
 			t.Fatalf("the fact tb read: %v", rec)
-		}
-		if bytes.Contains(r.body, []byte(said)) {
-			t.Fatal("the fact carries the body")
 		}
 		if err := v.h.Pool().View(context.Background(), "tb", func(c *pool.Call) error {
 			r, err := c.Op("has", thread)

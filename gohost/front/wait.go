@@ -14,14 +14,12 @@ import (
 	"github.com/shruggr/skein/gohost/tell"
 )
 
-// A paused request waits for its thread's fact (design 2d: a thread finishing is a fact). The
-// kernel states `kernel/thread/<thread>` {state, update} under its own name in the write that holds
-// the thread's last update; the store tells it (Service) only after that write is saved
-// (kernel-zig/src/log.zig threadFact, scheduler.zig launchFor), so a waiter is never woken
-// by a write rolled back. The waiter is registered, then the fact is read (latest by name): a fact
-// saved before the waiter was registered is found by the read, one saved after wakes the waiter.
-// The response is the kernel's (the `answer` op, scheduler.zig answerOf); the host decodes no
-// update record.
+// A paused request waits for its thread's answer. Every step of a thread is stated under
+// `kernel/thread/<thread>` (stage S2) in the write that holds it; the store tells it (Service) only
+// after that write is saved, so a waiter is never woken by a write rolled back. The waiter is
+// registered, then the answer read (the `answer` op, scheduler.zig answerOf: {answer?}): an answer
+// there → written; none → the waiter woken by the thread's next step reads again, till AnswerWait.
+// The host decodes no step record.
 
 // ThreadFacts: the names of the kernel's thread facts, `kernel/thread/<thread, base32>`.
 const ThreadFacts = "kernel/thread/"
@@ -100,56 +98,42 @@ func (f *Front) Waiting() int { return f.ws.len() }
 // is cut short. Called first in the host's stop.
 func (f *Front) Stopping() { f.ws.end() }
 
-// await: a committed request whose thread is waiting: its waiter, then its fact read (latest by
-// name); a fact stated → the thread's response; else the wait for the fact, AnswerWait at most, then
-// 202 naming the entry and the thread. ctx: the request's; client: the carrier's own.
+// await: a committed request whose thread is waiting: its waiter, then its answer read; an answer →
+// written; else the wait for the thread's next step (and its answer read again), AnswerWait in all at
+// most, then 202 naming the entry and the thread. ctx: the request's; client: the carrier's own.
 func (f *Front) await(ctx, client context.Context, w http.ResponseWriter, h string, entry, thread cid.Cid) {
-	k, ch := f.ws.add(h, thread)
-	defer f.ws.remove(k, ch)
-	if f.answered(ctx, client, w, h, entry, thread) {
-		return
-	}
 	timer := time.NewTimer(f.o.AnswerWait)
 	defer timer.Stop()
-	select {
-	case <-ch:
-		if !f.answered(ctx, client, w, h, entry, thread) {
-			f.defect(w, h, "the thread's fact", errors.New("told, not read"))
+	for {
+		k, ch := f.ws.add(h, thread)
+		if f.answered(ctx, client, w, h, thread) {
+			f.ws.remove(k, ch)
+			return
 		}
-	case <-timer.C:
-		writeAccepted(w, "committed; its answer is not known yet", entry, thread)
-	case <-f.ws.stop.Done():
-		writeAccepted(w, "committed; its answer is not known yet (the host is stopping)", entry, thread)
-	case <-ctx.Done():
-		if client.Err() == nil {
+		select {
+		case <-ch:
+			continue
+		case <-timer.C:
 			writeAccepted(w, "committed; its answer is not known yet", entry, thread)
+		case <-f.ws.stop.Done():
+			writeAccepted(w, "committed; its answer is not known yet (the host is stopping)", entry, thread)
+		case <-ctx.Done():
+			if client.Err() == nil {
+				writeAccepted(w, "committed; its answer is not known yet", entry, thread)
+			}
 		}
+		f.ws.remove(k, ch)
+		return
 	}
 }
 
-// answered: the thread's fact read on a view (`events` {name, latest: true}); when it is stated,
-// the thread's response (the `answer` op: {state, answer?}) written, and true. False: no fact yet,
-// nothing written. A failed read is answered (true).
-func (f *Front) answered(ctx, client context.Context, w http.ResponseWriter, h string, entry, thread cid.Cid) bool {
-	var stated bool
+// answered: the thread's answer read on a view (the `answer` op: {answer?}); an answer → written,
+// and true. False: no answer yet, nothing written. A failed read is answered (true).
+func (f *Front) answered(ctx, client context.Context, w http.ResponseWriter, h string, thread cid.Cid) bool {
 	var res map[string]any
 	err := f.o.Pool.View(ctx, h, func(c *pool.Call) error {
-		rep, err := c.Op("events", map[string]any{"name": threadFact(thread), "latest": true})
+		rep, err := c.Op("answer", thread)
 		if err != nil {
-			return err
-		}
-		if rep.Error != "" {
-			return errors.New(rep.Error)
-		}
-		rows, err := dagcbor.Decode(rep.OK)
-		if err != nil {
-			return err
-		}
-		if rs, ok := rows.([]any); !ok || len(rs) == 0 {
-			return nil
-		}
-		stated = true
-		if rep, err = c.Op("answer", thread); err != nil {
 			return err
 		}
 		if rep.Error != "" {
@@ -162,13 +146,9 @@ func (f *Front) answered(ctx, client context.Context, w http.ResponseWriter, h s
 		f.failed(w, client, h, "the thread's answer", err)
 		return true
 	}
-	if !stated {
-		return false
-	}
 	if ans, ok := res["answer"].(map[string]any); ok {
 		f.writeAnswer(w, ans)
 		return true
 	}
-	writeAccepted(w, "committed; its thread came to rest with no answer", entry, thread)
-	return true
+	return false
 }

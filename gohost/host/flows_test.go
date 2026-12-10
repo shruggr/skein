@@ -112,7 +112,7 @@ func TestReadyTimeout(t *testing.T) {
 			t.Fatal(err)
 		}
 		v.addSignRow("sg", id, root)
-		until(t, "the request's thread finished", func() bool { return v.answerOf("sg", th)["state"] == "finished" })
+		until(t, "the request's thread finished", func() bool { return v.answerOf("sg", th)["answer"] != nil })
 		if v.h.Front().Waiting() != 0 {
 			t.Fatalf("a waiter left: %d", v.h.Front().Waiting())
 		}

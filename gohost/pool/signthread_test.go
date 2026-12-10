@@ -39,7 +39,7 @@ func makeSigner(t testing.TB, p *Pool, h string, ik *ec.PrivateKey) {
 		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
 		g := put(map[string]any{"kind": "genesis", "identity": ik.PubKey().Compressed(), "handle": h, "routes": signRows,
 			"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": []any{"signer"}}})
-		ok(t)(w.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}))
+		ok(t)(w.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": g}))
 		return nil
 	})
 	if err != nil {
@@ -121,7 +121,7 @@ func waitOnSigning(t testing.TB, p *Pool, h string, ik *ec.PrivateKey) (w map[st
 
 // design 6, S3 / 2b-2 "the signing thread is waiting" is a condition of the answer's commit: two answers
 // for one signing thread, both checked while it waits (both READY), committed one after the other — the
-// first ends the thread (finished, verified); the second's condition (its check's read of the thread's
+// first ends the thread (done: its frame, verified); the second's condition (its check's read of the thread's
 // chain tip) is lost, its check runs again and refuses it (409 ERR_NOT_WAITING): one answer is written.
 func TestSignTwoAnswersSecondReruns(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -147,8 +147,12 @@ func TestSignTwoAnswersSecondReruns(t *testing.T) {
 			if err != nil || committed(cx) == nil || cx.Reruns != 0 {
 				t.Fatalf("the first answer: %+v %v", cx, err)
 			}
-			done := asMap(t, mustDecode(t, asMap(t, committed(cx)["answer"])["body"].([]byte)))["done"].(map[string]any)
-			if done["thread"] != st || done["state"] != "finished" {
+			// The hand-in opens no thread (its commit step is the signing thread's next): no answer of
+			// its own; the signing thread's latest step ends done, verified.
+			if hc := committed(cx); hc["thread"] != nil || hc["answer"] != nil || hc["state"] != "none" {
+				t.Fatalf("the first answer's reply: %v", hc)
+			}
+			if done := doneOf(t, p, "a", lastStep(t, p, "a", st)); done["check"] != "verified" {
 				t.Fatalf("the first answer's outcome: %v", done)
 			}
 			n := logLen(t, p, "a")

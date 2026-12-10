@@ -494,7 +494,6 @@ fn run(c: *Ctx, in: Input) Err!Plan {
     var e = cbor.MapBuilder.init(a);
     try e.put("kind", cbor.string("log"));
     try e.put("prev", .null);
-    try e.put("n", cbor.int(0));
     const t = try a.alloc(Value, 2);
     t[0] = cbor.int(in.time.sec);
     t[1] = cbor.int(in.time.nsec);

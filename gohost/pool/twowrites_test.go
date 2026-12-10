@@ -89,7 +89,7 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 			p, rec := newPool(t, e, f, Config{})
 			makeInstance(t, p, "a")
 			ready := check(t, p, "a", "/ping")
-			n := logLen(t, p, "a")
+			n, before := logLen(t, p, "a"), len(rec.of("a"))
 			f.set(failNth("a", 2, 1, errDisk), nil) // write 1 passes; write 2 fails
 			var c Committed
 			err := p.Job(context.Background(), "a", func(w *Writer) error {
@@ -106,25 +106,27 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 				t.Fatal("the entry is not recorded once")
 			}
 			st := stateOf(t, p, "a")
-			if lg, _ := st["log"].(cid.Cid); !lg.Equals(np.Entry) || st["cursor"] != n {
+			if lg, _ := st["log"].(cid.Cid); !lg.Equals(np.Entry) || processed(t, p, "a") != n {
 				t.Fatalf("processed already: %v", st)
 			}
-			if len(rec.facts("a")) != 0 {
-				t.Fatalf("%v", rec.of("a"))
+			// Write 1's statements only: the commit step (kernel/step, kernel/thread/<T>) and its
+			// request (kernel/request/ping); nothing of the handler.
+			if got := rec.of("a")[before:]; len(got) != 3 || len(stepsIn(got)) != 1 || len(rec.emits("a")) != 0 {
+				t.Fatalf("%v", got)
 			}
 			// The next job: its COMMIT processes the leftover first, then its own entry.
 			commit(t, p, "a", "/c")
 			if logLen(t, p, "a") != n+2 {
 				t.Fatal("committed again, or the next not written")
 			}
-			if st := stateOf(t, p, "a"); st["cursor"] != n+2 {
-				t.Fatalf("%v", st)
+			if got := processed(t, p, "a"); got != n+2 {
+				t.Fatalf("processed %d", got)
 			}
-			// The leftover's thread and the next request's each finished: two facts, the leftover's
-			// first, its thread's input the entry the COMMIT named.
-			fs := rec.facts("a")
-			if len(fs) != 2 {
-				t.Fatalf("%d facts of threads", len(fs))
+			// The leftover's thread (its commit step, then its handler's) and the next request's (the
+			// same two), the leftover's first, its thread's input the entry the COMMIT named.
+			fs := stepsIn(rec.of("a")[before:])
+			if len(fs) != 4 {
+				t.Fatalf("%d steps of threads", len(fs))
 			}
 			var th map[string]any
 			if err := p.View(context.Background(), "a", func(c *Call) error {
@@ -154,7 +156,7 @@ func TestTwoWritesNotProcessedAtStart(t *testing.T) {
 		p, rec := newPool(t, e, f, Config{})
 		makeInstance(t, p, "a")
 		ready := check(t, p, "a", "/ping")
-		n := logLen(t, p, "a")
+		n, before := logLen(t, p, "a"), len(rec.of("a"))
 		f.set(failNth("a", 2, 0, errDisk), nil) // write 1 passes; every later write fails
 		err := p.Job(context.Background(), "a", func(w *Writer) error {
 			_, err := ready.in(w)
@@ -169,20 +171,20 @@ func TestTwoWritesNotProcessedAtStart(t *testing.T) {
 			t.Fatalf("Recover: %v", rerr)
 		}
 		t.Logf("Recover with the entry's processing failing: %v", rerr)
-		if st := stateOf(t, p, "a"); st["cursor"] != n || logLen(t, p, "a") != n+1 {
-			t.Fatalf("skipped or lost: %v", st)
+		if got := processed(t, p, "a"); got != n || logLen(t, p, "a") != n+1 {
+			t.Fatalf("skipped or lost: processed %d", got)
 		}
 		emits := len(rec.emits("a"))
-		if len(rec.facts("a")) != 0 {
-			t.Fatalf("%v", rec.of("a"))
+		if len(stepsIn(rec.of("a")[before:])) != 1 {
+			t.Fatalf("%v", rec.of("a")[before:])
 		}
 		if err := p.Recover(context.Background(), "a"); err != nil {
 			t.Fatal(err)
 		}
-		if st := stateOf(t, p, "a"); st["cursor"] != n+1 {
-			t.Fatalf("%v", st)
+		if got := processed(t, p, "a"); got != n+1 {
+			t.Fatalf("processed %d", got)
 		}
-		if len(rec.facts("a")) != 1 || len(rec.emits("a")) <= emits {
+		if len(stepsIn(rec.of("a")[before:])) != 2 || len(rec.emits("a")) <= emits {
 			t.Fatalf("the entry's facts not reported: %v", rec.of("a"))
 		}
 	})

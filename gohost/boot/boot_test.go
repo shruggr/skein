@@ -70,13 +70,23 @@ func TestTxstatusAndOverlay(t *testing.T) {
 				t.Error(err)
 			}
 			if err := p.Job(bg, "ov1", func(w *pool.Writer) error {
-				r, err := w.Op("state", nil)
+				// its one entry (the genesis) processed: the latest kernel/step (the genesis's own) ends
+				// done, nothing due
+				r, err := w.Op("events", map[string]any{"name": "kernel/step", "latest": true})
 				if err != nil {
 					return err
 				}
-				st, _ := dagcbor.Map(r.OK)
-				if st["cursor"] != int64(1) {
-					t.Errorf("%v", st)
+				v, err := r.Value()
+				if err != nil {
+					return err
+				}
+				rows, _ := v.([]any)
+				if len(rows) != 1 {
+					t.Fatalf("%v", v)
+				}
+				rec, _ := rows[0].(map[string]any)["record"].(map[string]any)
+				if end, _ := rec["end"].(map[string]any); end["done"] == nil || rec["method"] != "kernel.genesis" {
+					t.Errorf("%v", rec)
 				}
 				return nil
 			}); err != nil {

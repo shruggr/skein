@@ -11,20 +11,22 @@
 //                   answers as a read-only call; otherwise a READY package {row, principal?,
 //                   scheme?, request, blocks} — the blocks the checks named carried in it, not
 //                   written.
-//   COMMIT(ready)   on a writer of the instance: WRITE 1 — the blocks, the entry appended with its
-//                   `door` (and the transaction it names) at the next slot, saved ALONE (design 2c:
-//                   nothing of the handler runs before it). Its conditions (design 2b-2) are what
-//                   the check read, the instance's own keys exactly as another source's or the
-//                   chain's: the host notes them and the store's commit reads them again; one lost
-//                   is `again` (kind `store`): nothing written, the host checks the arrival again
-//                   and commits again. The slot is the `log` pointer, moved from the tip this writer
-//                   loaded only if still it: another writer took it first — `again` (kind `slot`),
-//                   nothing written, the position taken in, the same READY placed again (no check).
-//                   Then, in the same turn, WRITE 2: the saved entry processed as scheduler work
-//                   (its row's handler, every step that sets off), saved on its own, moving the
-//                   processor's `cursor` only if still where this writer had it (another processor
-//                   first: nothing written, its position taken in, go on); the entry and the
-//                   handler's answer returned when its thread came to rest.
+//   COMMIT(ready)   on a writer of the instance: first what is due runs, then nothing is (asserted).
+//                   WRITE 1 — the blocks, the entry appended with its `door` (and the transaction
+//                   it names) at the next slot, and the step that COMMITS it (stage S2: of the
+//                   thread it opens — every entry opens one, but an answer to a waiting thread,
+//                   which is that thread's next step), saved ALONE (design 2c: nothing of the
+//                   handler runs before it). Its conditions (design 2b-2) are what the check read,
+//                   the instance's own keys exactly as another source's or the chain's (the host
+//                   notes them and the store's commit reads them again), and THE ONE GUARD: the
+//                   latest step is still the one this writer read (index.zig); one lost is `again`
+//                   (kind `store`): nothing written, the host checks the arrival again and commits
+//                   again. The slot is the `log` pointer, moved from the tip this writer loaded
+//                   only if still it: another writer took it first — `again` (kind `slot`). Then,
+//                   in the same turn, WRITE 2: what the commit step left due (its thread's next
+//                   step, every step that sets off), saved on its own under the same guard (lost:
+//                   nothing written, the position taken in, what is then due runs); the entry and,
+//                   for the thread it opened, that thread's answer once it ended.
 //
 // The chain (plan-chain-module.md): never an app in an instance. Its checking and stating is the SDK's
 // chain module, linked in: a submit is an ordinary row whose checks include `chain.beef` (the BEEF
@@ -32,14 +34,15 @@
 // rejection is the kernel operation `reject`, honoured only in the chain instance (handle `chain`). Every event row is
 // a ping route: the host's word only wakes it; the kernel's own check reads the fact from its source.
 //
-// Design 2e: an admitted entry (a request, or an event: a subscription delivery) is a fact,
-// `kernel/request/<its route's address>`, stated when it is processed. Its route's handler is the
-// one subscriber marked as the answerer, launched through the one launching path (`launchFor`)
-// before the fact's other subscribers: a kernel operation (objects, head, route, grant, claim, sign, reject: done
-// here, its answer data) or a class of an app as a thread of its own (the request's thread, its
-// origin marked `answers: <the entry>`), whose done value is the answer. Every fact — an app's, an
-// admitted entry's, a finished thread's — steps its subscriptions through the same path. The genesis
-// seeds the route table and the grants.
+// Design 2e and stage S2: every step is a fact — its record stated under `kernel/step` and
+// `kernel/thread/<its thread>` (position 0, at the next tick: the clock) — and what it states besides
+// (its `stated`: an app's facts, `kernel/await/<S>` for each thread it waits on; a commit step's
+// `kernel/request/<route>`, `kernel/unique/<key>`, `kernel/taken/…`; a signing thread's
+// `kernel/sign/<it>`) at positions 1, 2, …. Every statement, alike, steps its subscriptions through
+// the one path (`launchFor`). An entry's handler is its thread's next step after the commit step: a
+// kernel command's `kernel.<op>` (objects, head, route, grant, claim, reject: its answer the done
+// value) or an app's class, whose done value is the answer. The genesis's thread seeds the route
+// table and the grants (`kernel.genesis`).
 //
 // The step model (skein next, stage A): a thread is a kernel-held object, its FIELDS plus the METHODS
 // of its class. A step is one run of one method over the fields and ONE arrival — the request, a
@@ -51,14 +54,15 @@
 // class of the app started on each fact of that name). A step states
 // facts: `emit`, a fact under the emitting app's name, and `srv(service, path, record)`, a service
 // request the kernel states under its own name, `kernel/srv/<service>/<path>` (srvFact: no permission
-// check, no answer, no thread). Both are listed on the step's update and land with its write; the
+// check, no answer, no thread). Both are listed in the step's record and land with its write; the
 // kernel hands nothing to the host — the host's store indexes what a write saves (plan-host-events.md
 // section 9). Nothing outside is asked mid-step. A subscription is the service request `sub`:
 // `kernel/srv/sub/<source>/<fact>` {route}, each statement one subscription of its own (pingCheck).
 // Key work (design 6) is a launched thread: `sign(frame)` opens a signing thread
-// whose request is the kernel's fact `kernel/sign/<the thread>`; the host's answer comes in as an
-// entry at the kernel row `/kernel/sign`, checked by the kernel (signed by the instance's own key,
-// for a thread still waiting, a signature it can verify verified), and ends the thread.
+// whose first step `kernel.sign` states the request, `kernel/sign/<the thread>`, and waits for an
+// answer from outside; the host's answer comes in as an entry at the kernel row `/kernel/sign`,
+// checked by the kernel (signed by the instance's own key, for a thread still waiting, a signature
+// it can verify verified), whose commit step is the thread's next; its `kernel.sign.end` ends it.
 //
 // The kernel's tables: objects (the store), heads (heads.zig), the route table (dispatch.zig) and
 // the grants (grants.zig, the head `grants`). No program import reaches a table: a step advances a
@@ -225,48 +229,21 @@ pub const Runtime = struct {
 
     life: std.heap.ArenaAllocator,
     genesis: ?Value = null,
-    cursor: i64 = 0,
     started: bool = false,
     stopped: bool = false,
+    /// Write 2 under way (kick is not entered again from inside it).
     draining: bool = false,
-    again: bool = false,
-    /// `start` resumed the threads with no update yet into a write not yet saved (redone when that
-    /// write is dropped for another processor's move, design 2b-2).
-    resuming: bool = false,
-    /// The write the next kick saves holds the genesis entry (`appendGenesis`).
-    appended: bool = false,
     /// WP-K2: a write that failed (the store failed, or an entry's processing did not complete): its
     /// error. The write is rolled back
     /// (nothing of it written); from then on this runtime writes nothing more — `kick` does nothing,
     /// and COMMIT (and the host's start, drain and append) answer it until the kernel is closed.
     failed: ?anyerror = null,
-    /// Catching up (a rebuild under way, index.zig): the entries are the log's own, processed once
-    /// already — each write is marked a replay to the store (plan-host-events.md section 11).
+    /// Catching up (a rebuild under way, index.zig): the entries are the log's own, committed and
+    /// processed once already — each write is marked a replay to the store (plan-host-events.md
+    /// section 11).
     replaying: bool = false,
 
     stepping: std.StringHashMap(void),
-    /// What the request entry being processed answered (COMMIT reads it once the step ran): a kernel
-    /// operation's answer, or the request's thread (gpa-owned; replaced by the next).
-    answered: ?Answered = null,
-
-    const Answered = struct { entry: []u8, thread: ?[]u8 = null, answer: ?Answer = null };
-
-    fn setAnswered(rt: *Runtime, entry: []const u8, thread: ?[]const u8, answer: ?Answer) !void {
-        rt.clearAnswered();
-        rt.answered = .{
-            .entry = try rt.gpa.dupe(u8, entry),
-            .thread = if (thread) |t| try rt.gpa.dupe(u8, t) else null,
-            .answer = if (answer) |x| .{ .status = x.status, .type = x.type, .body = try rt.gpa.dupe(u8, x.body) } else null,
-        };
-    }
-
-    fn clearAnswered(rt: *Runtime) void {
-        const x = rt.answered orelse return;
-        rt.gpa.free(x.entry);
-        if (x.thread) |t| rt.gpa.free(t);
-        if (x.answer) |y| rt.gpa.free(y.body);
-        rt.answered = null;
-    }
 
     pub fn init(gpa: std.mem.Allocator, s: Store, r: *runner.Runner, peers: Peers) !*Runtime {
         const rt = try gpa.create(Runtime);
@@ -305,10 +282,56 @@ pub const Runtime = struct {
         return cidm.format(a, c) catch "?";
     }
 
-    fn tipOf(rt: *Runtime, a: std.mem.Allocator, thread: []const u8) !?Value {
-        const tip = (try rt.store.chainTip(a, thread)) orelse return rt.failf(a, "not found: {s}", .{fmtCid(a, thread)});
-        if (std.mem.eql(u8, tip, thread)) return null;
-        return try rt.getOrNotFound(a, tip);
+    /// A thread's latest step (stage S2: its latest statement under `kernel/thread/<it>`): the
+    /// record and its CID; null: it has none.
+    pub const Step = struct { cid: []const u8, rec: Value, tick: i64 = 0 };
+
+    pub fn lastStepIn(a: std.mem.Allocator, store: Store, thread: []const u8) !?Step {
+        const c = (try latestFact(a, store, try logm.threadFactName(a, thread))) orelse return null;
+        return .{ .cid = c, .rec = (try store.get(a, c)) orelse return error.NotFound };
+    }
+
+    fn lastStepOf(rt: *Runtime, a: std.mem.Allocator, thread: []const u8) !?Step {
+        return lastStepIn(a, rt.store, thread);
+    }
+
+    /// The record the latest statement of `name` links (its content's CID), or null: none.
+    fn latestFact(a: std.mem.Allocator, store: Store, name: []const u8) !?[]const u8 {
+        const rows = try store.events(a, .{ .name = name, .latest = true });
+        if (rows.len == 0) return null;
+        return rows[rows.len - 1].record;
+    }
+
+    /// How a step ended (its `end`, told apart by shape only): done, failed, waiting for threads
+    /// (`continue` naming some), continue now (`continue` naming none), or waiting for an answer from
+    /// outside (`continue` naming none, `from` set).
+    pub const EndKind = enum { done, failed, wait, now, door, bad };
+
+    pub fn endKind(rec: Value) EndKind {
+        const end = rec.get("end") orelse return .bad;
+        if (end.get("done") != null) return .done;
+        if (end.get("failed") != null) return .failed;
+        const c = end.get("continue") orelse return .bad;
+        const w = c.get("wait") orelse return .bad;
+        if (w != .array) return .bad;
+        if (w.array.len > 0) return .wait;
+        return if (c.get("from") != null) .door else .now;
+    }
+
+    /// The method a continuing end names (`continue.method`), or null.
+    fn endMethod(rec: Value) ?[]const u8 {
+        return Value.str(((rec.get("end") orelse return null).get("continue") orelse return null).get("method"));
+    }
+
+    /// The threads a waiting end names (`continue.wait`).
+    fn waitOf(rec: Value) ?Value {
+        return ((rec.get("end") orelse return null).get("continue") orelse return null).get("wait");
+    }
+
+    /// An end's `done` value or `failed` record, read by its link.
+    fn endValue(rt: *Runtime, a: std.mem.Allocator, rec: Value, which: []const u8) !Value {
+        const c = Value.cidOf((rec.get("end") orelse return .null).get(which)) orelse return .null;
+        return rt.getOrNotFound(a, c);
     }
 
     /// store.get: the record, or NotFound ("not found: <cid>").
@@ -324,65 +347,39 @@ pub const Runtime = struct {
         return false;
     }
 
-    fn stateIs(u: ?Value, s: []const u8) bool {
-        const v = u orelse return false;
-        const st = Value.str(v.get("state")) orelse return false;
-        return std.mem.eql(u8, st, s);
-    }
-
     // ------------------------------------------------------------ lifecycle
 
+    /// The genesis, read from the first step's entry; none while there is no step (no log yet, or a
+    /// rebuild cut off after its clear): the genesis's own step (kernel.genesis) sets it.
     pub fn loadGenesis(rt: *Runtime) !void {
         if (rt.genesis != null) return;
-        if ((try rt.store.logTip(rt.life.allocator())) == null) return;
+        if ((try rt.store.latestStep(rt.life.allocator())) == null) return;
         rt.genesis = try logm.genesisOf(rt.life.allocator(), rt.store);
     }
 
-    /// Resume what the last process left mid-flight (a thread launched or begun whose first step
-    /// never ended); the caller then kick()s (consumes the log).
+    /// Start-up (plan 2.9): the log's entries beyond the latest step's (a rebuild cut off) committed
+    /// and processed; then the caller kick()s — what the latest step leaves due runs.
     pub fn start(rt: *Runtime) !void {
         var arena = std.heap.ArenaAllocator.init(rt.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        try rt.loadGenesis(); // (none yet if the index has no log: the genesis entry's processing loads it)
-        rt.cursor = try rt.store.cursorGet();
-        // A rebuild cut off: the log's own entries beyond the index first, one write each.
+        try rt.loadGenesis(); // (none yet if the index has no step: the genesis's step sets it)
         rt.started = true;
         rt.catchUp();
         if (rt.failed) |err| return err;
         try rt.loadGenesis();
-        if (rt.cursor > 0 and (try rt.store.chainTip(a, try dispatch.origin(a))) == null) return error.PredatesDispatch;
-        rt.say("runtime {s} · log {d} processed", .{ shortKey(rt.identity()), rt.cursor });
-        rt.resuming = true;
-        rt.resumeUnstepped();
-        // Saved by the kick that follows a start, which then processes the entries saved and not
-        // yet processed (design 2c: a write 2 cut off), from the stored cursor.
+        if (try rt.genesisDone(a)) if ((try rt.store.chainTip(a, try dispatch.origin(a))) == null) return error.PredatesDispatch;
+        const tick: i64 = if (try rt.store.latestStep(a)) |l| l.tick else 0;
+        rt.say("runtime {s} · {d} steps", .{ shortKey(rt.identity()), tick });
     }
 
-    /// WP-K9: only the threads with no update yet — resume_ steps nothing else; reading every thread
-    /// that rests (errored ones never leave) made a start cost the instance's history. Into the
-    /// write the next kick saves (`resuming` until it is saved). Design 6: a signing thread waiting
-    /// for its answer is among them — it goes on waiting (resume_).
-    fn resumeUnstepped(rt: *Runtime) void {
-        var arena = std.heap.ArenaAllocator.init(rt.gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const list = rt.store.unstepped(a) catch |err| {
-            rt.say("runtime: {s}", .{@errorName(err)});
-            return;
-        };
-        for (list) |t| rt.resume_(a, t) catch |err| rt.say("runtime: {s}", .{@errorName(err)});
-    }
-
-    /// Design 2d: a thread finishing is a fact — the fact the index stated for the thread's last
-    /// update `uc` (log.zig threadFact: finished or errored); design 2e: set going through the one
-    /// launching path as any fact (launchFor: the instance's `on` and `await(<name>)`), under the
-    /// entry `ctx`.
-    fn threadFactOut(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, origin: []const u8, uc: []const u8) !void {
-        const u = try rt.getOrNotFound(a, uc);
-        const f = (try logm.threadFact(a, origin, u)) orelse return;
-        const c = try cbor.cidOfValue(a, f.record);
-        _ = try rt.launchFor(a, ctx, .{ .cid = c, .name = f.name, .version = f.version }, null);
+    /// The genesis's thread (the first step's) has ended done: the instance is made.
+    pub fn genesisDone(rt: *Runtime, a: std.mem.Allocator) !bool {
+        const first = (try rt.store.firstStep(a)) orelse return false;
+        const rec = try rt.getOrNotFound(a, first);
+        const t = Value.cidOf(rec.get("thread")) orelse return false;
+        const l = (try rt.lastStepOf(a, t)) orelse return false;
+        return endKind(l.rec) == .done;
     }
 
     pub fn stop(rt: *Runtime) void {
@@ -392,7 +389,6 @@ pub const Runtime = struct {
     /// Free the runtime (the host closes an instance). Stopped first.
     pub fn deinit(rt: *Runtime) void {
         rt.stop();
-        rt.clearAnswered();
         rt.stepping.deinit();
         rt.life.deinit();
         rt.gpa.destroy(rt);
@@ -525,9 +521,9 @@ pub const Runtime = struct {
         }.f;
         if (live == null) return not(a, "{s}: no subscription {s} of {s} names it", .{ route, sub, app });
         if (!live.?) return not(a, "{s}: the subscription {s} of {s} is ended", .{ route, sub, app });
-        const taken = try store.taken(a, p.source, p.fact, route);
+        const taken = try takenVersion(a, store, p.source, p.fact, route);
         const rows = if (taken) |t|
-            try store.sourceEvents(a, .{ .source = p.source, .name = p.fact, .after_version = t.version, .limit = 1 })
+            try store.sourceEvents(a, .{ .source = p.source, .name = p.fact, .after_version = t, .limit = 1 })
         else
             try store.sourceEvents(a, .{ .source = p.source, .name = p.fact, .latest = true });
         const got = rows orelse return .{ .refused = refusal(404, "ERR_NO_FACT", try std.fmt.allocPrint(a, "{s}: no source {s}", .{ route, p.source })) };
@@ -546,6 +542,14 @@ pub const Runtime = struct {
         if (!cidm.hashMatches(f.cid, f.record)) return error.BadSource;
         try pkg.blocks.put(a, f.cid, f.record);
         return .{ .ok = .{ .source = p.source, .name = f.name, .version = f.version, .cid = f.cid } };
+    }
+
+    /// The version of `source`'s `fact` the route took last (LATEST(`kernel/taken/…`): the `read`
+    /// block a ping's commit step linked), or null: none taken.
+    fn takenVersion(a: std.mem.Allocator, store: Store, source: []const u8, fact: []const u8, route: []const u8) !?[]const u8 {
+        const c = (try latestFact(a, store, try logm.takenFactName(a, source, fact, route))) orelse return null;
+        const r = (try store.get(a, c)) orelse return error.NotFound;
+        return Value.bytesOf(r.get("version")) orelse error.BadIndex;
     }
 
     /// The chain slice: an arrival names no `service`, `place` or `blocks` (WP-K4's service events are
@@ -594,7 +598,7 @@ pub const Runtime = struct {
                 // WP-K12: a signed request admitted already — keyed on what its signature covers
                 // (door.zig replayKey), so a re-encoded copy is the same request: refused (the `unique` map).
                 const uk = (try doorm.replayKey(a, rec)) orelse rc;
-                if (try store.byUnique(a, uk)) |_| return .{ .refused = refusal(409, "ERR_REPLAYED", "this signed request is admitted already (a request signed once is admitted once)") };
+                if (try latestFact(a, store, try logm.uniqueFactName(a, uk))) |_| return .{ .refused = refusal(409, "ERR_REPLAYED", "this signed request is admitted already (a request signed once is admitted once)") };
                 const w: ?doorm.Signer = if (rt.peers.wallet) |f| .{ .ctx = rt.peers.ctx, .call = f } else null;
                 switch (try doorm.verify(a, w, identity_key, rec)) {
                     .refused => |x| return .{ .refused = .{ .status = x.status, .code = x.code, .reason = x.reason } },
@@ -997,13 +1001,14 @@ pub const Runtime = struct {
     pub const CommitOut = union(enum) {
         committed: struct {
             entry: []const u8,
-            /// The handler's answer, when its thread came to rest in this call (or a kernel
-            /// operation's); null: its thread waits (its fact `kernel/thread/<thread>` tells the host
-            /// when it rests, design 2d), or an event (no answer).
+            /// The answer of the thread the entry opened, when it ended in this call (answerOf, the
+            /// one path); null: it has not (its `kernel/thread/<thread>` statements tell the host
+            /// when it does, design 2d), or the entry opened none.
             answer: ?Answer = null,
+            /// The thread the entry opened; null: it opened none (an answer to a waiting thread:
+            /// that thread's next step).
             thread: ?[]const u8 = null,
-            /// The thread's state after its step: finished | errored | waiting; "kernel" for a kernel
-            /// operation; "none" when nothing ran.
+            /// That thread's state: finished | errored | waiting; "none" when it opened none.
             state: []const u8,
         },
         refused: Refusal,
@@ -1025,23 +1030,28 @@ pub const Runtime = struct {
     pub const Failed = struct { err: anyerror, entry: ?[]const u8 = null };
     pub const Again = enum { store, slot };
 
-    /// COMMIT (SPEC 4): the READY package CHECK made, on a writer of the instance. First the entries
-    /// saved and not yet processed are processed (an entry takes its slot only after every entry
-    /// before it is processed: what the check read is compared with processed state). Then write 1:
-    /// the blocks, the entry appended with its `door` at the next slot, the transaction it names —
-    /// saved alone, its conditions what the check read (design 2b-2, the host's to note and the
-    /// store's to read again); `again` (nothing written) when the store finds one lost (`store`) or
-    /// another writer took the slot first (`slot`). Then write 2 (design 2c): the saved entry
-    /// processed — its handler, every step it sets off — and saved on its own; the entry and the
-    /// handler's answer returned. The host calls CHECK then COMMIT; the READY package is the host's to carry
+    /// COMMIT (SPEC 4): the READY package CHECK made, on a writer of the instance. First what is due
+    /// runs (kick), then nothing is (asserted: error.Due). Then write 1: the blocks, the entry
+    /// appended with its `door` at the next slot, the transaction it names, the step that commits it
+    /// (commitStep) — saved alone, its conditions what the check read (design 2b-2, the host's to
+    /// note and the store's to read again) and the one guard; `again` (nothing written) when the
+    /// store finds one lost (`store`) or another writer took the slot first (`slot`). Then write 2
+    /// (design 2c): what the commit step left due — the handler's step, every step it sets off —
+    /// saved on its own; the entry and, for the thread it opened, that thread's answer returned. The host calls CHECK then COMMIT; the READY package is the host's to carry
     /// between them (the host is the kernel's one driver, as it is for the genesis).
     pub fn commit(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
-        // A rebuild cut off: the log's own entries beyond the index are processed first (kick:
-        // catchUp), before anything is appended behind them.
+        // A rebuild cut off: the log's own entries beyond the latest step's are processed first
+        // (kick: catchUp), before anything is appended behind them.
         if (rt.failed) |err| return .{ .failed = .{ .err = err } };
+        // What is due runs first (base 2.2 step 3), then nothing is: the commit asserts it, and a
+        // breach fails (never built around).
         rt.kick();
         // WP-K2: a leftover's write failed: nothing of this COMMIT is in the log.
         if (rt.failed) |err| return .{ .failed = .{ .err = err } };
+        if (try rt.dueStep(a)) |_| {
+            rt.failed = error.Due;
+            return .{ .failed = .{ .err = error.Due } };
+        }
         try rt.loadGenesis();
         if (rt.genesis == null) return .{ .invalid = "commit: no genesis" };
         if (ready != .map or !std.mem.eql(u8, Value.str(ready.get("kind")) orelse "", "ready")) return .{ .invalid = "commit: want the READY package CHECK made ({kind: \"ready\", …})" };
@@ -1068,9 +1078,10 @@ pub const Runtime = struct {
         const rc = try cbor.cidOfValue(a, rec);
         // WP-K12: a signed request's replay key (keyed on what its signature covers, door.zig
         // replayKey), written as the entry's door.unique; CHECK refused it if admitted then (its read
-        // of the `unique` key is a condition of write 1), and the log append refuses it too
-        // (duplicate-envelope).
+        // of `kernel/unique/<hex>` is a condition of write 1), and so does COMMIT (duplicate-envelope).
         const unique: ?[]const u8 = if (is_request and logm.isSigned(rec)) (try doorm.replayKey(a, rec)) orelse rc else null;
+        if (unique) |uk| if (try latestFact(a, rt.store, try logm.uniqueFactName(a, uk))) |_|
+            return .{ .refused = refusal(409, Rejected.duplicate_envelope.text(), try std.fmt.allocPrint(a, "log: the signed request {s} is admitted already", .{fmtCid(a, uk)})) };
         // The blocks the checks named, hash-checked (READY is the host's to carry).
         var blocks = std.array_list.Managed(Value).init(a);
         var pending = std.StringHashMap([]const u8).init(a);
@@ -1115,7 +1126,7 @@ pub const Runtime = struct {
             }
         };
         // The chain slice: a ping names what it read (READY.read), its record's block carried (the
-        // version rule was CHECK's, at the head; the log append refuses a version taken already).
+        // version rule was CHECK's, at the head; COMMIT refuses a version taken already: kernel/taken).
         var read: ?Read = null;
         if (ready.get("read")) |x| if (x != .null) {
             if (is_request) return .{ .invalid = "commit: read: only a ping names one" };
@@ -1164,6 +1175,10 @@ pub const Runtime = struct {
             }
             part = try chain_peer.cv.encode(a, try chain_peer.partValue(a, p));
         }
+        // The chain slice: a ping takes a version newer than the one its route took (CHECK tests it
+        // first; COMMIT again: already-taken).
+        if (read) |r| if (try takenVersion(a, rt.store, r.source, r.name, name.?)) |held| if (std.mem.order(u8, r.version, held) != .gt)
+            return .{ .refused = refusal(409, Rejected.already_taken.text(), try std.fmt.allocPrint(a, "log: {s} {s}: the version is not newer than the one the route {s} took", .{ r.source, r.name, name.? })) };
         // Write 1 (saved below, alone, or not at all): the blocks, the package as handed back, the
         // entry, the transaction it names.
         errdefer rt.store.rollback();
@@ -1183,7 +1198,8 @@ pub const Runtime = struct {
         try d.put("passed", passed);
         if (blocks.items.len > 0) try d.put("blocks", .{ .array = blocks.items });
         if (tx) |t| try d.put("tx", try txValue(a, t));
-        if (read) |r| try d.put("read", try readValue(a, r));
+        // The ping's read, a block of its own (linked by its commit step's `kernel/taken/…`).
+        if (read) |r| try d.put("read", cbor.cidv(try rt.store.put(a, try readValue(a, r))));
         if (relied.items.len > 0) try d.put("relied", .{ .array = relied.items });
         if (verdict) |v| try d.put("sign", cbor.string(v));
         if (handed != null) try d.put("received", cbor.cidv(rc));
@@ -1213,37 +1229,35 @@ pub const Runtime = struct {
             rt.failed = err;
             return .{ .failed = .{ .err = err } };
         };
-        // Write 1, the entry alone (design 2c: nothing of the handler has run). Design 2b-2: a
-        // condition the store found lost (-3) is `again` (store); the slot taken first by another
-        // writer is `again` (slot), the position taken in. Either: nothing was processed, so nothing
-        // but the append is undone (save: the index's write dropped) — the kernel goes on. Any other
-        // failure: nothing of this COMMIT is in the log, and this kernel writes nothing more.
+        // Write 1: the entry and the step that commits it (A8: of the thread it opens, or of the
+        // waiting thread it answers), saved alone (design 2c: nothing of the handler has run).
+        // Design 2b-2: a condition the store found lost (-3: what the check read, or the one guard —
+        // another writer stepped first) is `again` (store); the slot taken first by another writer is
+        // `again` (slot); either way the position is taken in again and nothing was written. Any
+        // other failure: nothing of this COMMIT is in the log, and this kernel writes nothing more.
+        const opened = rt.commitStep(a, entry, extended) catch |err| blk: {
+            rt.failed = err;
+            break :blk null;
+        };
         rt.save();
         if (rt.failed) |err| {
-            if (err == error.ConditionLost) {
-                rt.failed = null;
-                return .{ .again = .store };
-            }
-            if (rt.lostMove()) return .{ .again = .slot };
+            if (rt.lostGuard()) return .{ .again = if (err == error.PointerMoved) .slot else .store };
             return .{ .failed = .{ .err = err } };
         }
-        // Write 2, in the same turn (before the next arrival is committed): the saved entry
-        // processed as scheduler work — its handler's runnable steps — and saved on its own. A
-        // failure here leaves the entry in the log, unprocessed: the next writer processes it.
-        rt.clearAnswered();
+        // Write 2, in the same turn (before the next arrival is committed): what write 1 left due —
+        // the handler's step, every step that sets off — saved on its own. A failure here leaves the
+        // entry in the log with its commit step: the next writer runs what it left due.
         rt.kick();
         if (rt.failed) |err| return .{ .failed = .{ .err = err, .entry = entry } };
-        const done = rt.answered orelse return .{ .committed = .{ .entry = entry, .state = "none" } };
-        defer rt.clearAnswered();
-        if (!std.mem.eql(u8, done.entry, entry)) return .{ .committed = .{ .entry = entry, .state = "none" } };
-        if (done.answer) |ans| return .{ .committed = .{ .entry = entry, .answer = .{ .status = ans.status, .type = ans.type, .body = try a.dupe(u8, ans.body) }, .state = "kernel" } };
-        const t = try a.dupe(u8, done.thread orelse return .{ .committed = .{ .entry = entry, .state = "none" } });
+        // The sender waits on the thread its entry opened (runtime point 4); an entry that is a
+        // waiting thread's next step opened none: it is told its entry is committed.
+        const t = opened orelse return .{ .committed = .{ .entry = entry, .state = "none" } };
         const r = try rt.answerOf(a, t);
         return .{ .committed = .{ .entry = entry, .thread = t, .state = r.state, .answer = r.answer } };
     }
 
-    /// #163: `e` as the next entry of the log as it stands — {kind: "log", prev: <the tip>, n: <the
-    /// tip's n + 1>, time: <e's stamp, raised to the tip's>, …e}.
+    /// #163: `e` as the next entry of the log as it stands — {kind: "log", prev: <the tip>, time:
+    /// <e's stamp, raised to the tip's>, …e}.
     fn extend(rt: *Runtime, a: std.mem.Allocator, e: Value) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("kind", cbor.string("log"));
@@ -1253,7 +1267,6 @@ pub const Runtime = struct {
         const tip = (try rt.store.get(a, t)) orelse return error.NotFound;
         const ts = logm.stampOf(tip.get("time")) orelse return error.BadTip;
         try m.put("prev", cbor.cidv(t));
-        try m.put("n", cbor.int((Value.intOf(tip.get("n")) orelse return error.BadTip) + 1));
         if (stamp.ns() < ts.ns()) try m.put("time", tip.get("time").?);
         return m.value();
     }
@@ -1266,73 +1279,198 @@ pub const Runtime = struct {
 
     /// The host's `append` frame (K24): the genesis entry and nothing else, only as the log's
     /// first entry, its record in the store and well formed (log.zig isGenesis). Every other
-    /// entry comes in through CHECK and COMMIT.
+    /// entry comes in through CHECK and COMMIT. Write 1, as any entry's: the entry and its commit
+    /// step (the first step), saved; the genesis's own step runs in write 2 (the kick that follows:
+    /// the `append` op's, or the `start`'s).
     pub fn appendGenesis(rt: *Runtime, a: std.mem.Allocator, entry: Value) !AppendResult {
         if (rt.failed) |err| return err; // WP-K2: this kernel writes nothing more
         if (!logm.isLogEntry(entry) or entry.get("genesis") == null) return .{ .invalid = "append: only the genesis entry is appended (every other entry is checked and committed)" };
         if ((try rt.store.logTip(a)) != null) return .{ .invalid = "append: the log has its genesis already" };
         const gc = Value.cidOf(entry.get("genesis")).?;
         if (!logm.isGenesis(rt.store.getOpt(a, gc))) return .{ .invalid = "append: the genesis record is not in the store, or is malformed (put it first)" };
-        // Into the write; written with its processing by the kick that follows (the `append` op's;
-        // session.zig boot's, after its start).
         const appended = rt.store.logAppend(a, entry) catch |err| {
             rt.store.rollback();
             rt.failed = err; // WP-K2: kept, as at COMMIT
             return err;
         };
-        return switch (appended) {
-            .ok => |c| blk: {
-                rt.appended = true;
-                break :blk .{ .ok = c };
+        switch (appended) {
+            .ok => |c| {
+                _ = rt.commitStep(a, c, entry) catch |err| {
+                    rt.store.rollback();
+                    rt.failed = err;
+                    return err;
+                };
+                rt.save();
+                if (rt.failed) |err| return err;
+                return .{ .ok = c };
             },
-            .rejected => |r| blk: {
+            .rejected => |r| {
                 rt.store.rollback();
-                break :blk .{ .rejected = .{ .reason = r.reason, .message = r.message } };
+                return .{ .rejected = .{ .reason = r.reason, .message = r.message } };
             },
-        };
+        }
+    }
+
+    /// Write 1's step (A8, plan 3.2): the step that commits the entry `entry` (`e`) — a step of the
+    /// thread that handles it: a new thread it opens (its opening put: an app handler's {kind:
+    /// "thread", program?, class?, arrival, answers, input} — no program when the handler names none
+    /// of its app now: that thread's handler step fails; a kernel command's or the genesis's, no
+    /// program), or, an answer to a waiting thread (the `sign` row), that thread's next step. It
+    /// states `kernel/request/<route>`, `kernel/unique/<hex>` (a signed request) and
+    /// `kernel/taken/…` (a ping), and ends "continue, wait for nothing", naming the handler's method
+    /// (`start`, `kernel.<op>`, `kernel.genesis`, or the waiting end's). Also a rebuild's (catchUp),
+    /// from the entry alone. The thread it opened, or null (an answer: it opened none).
+    fn commitStep(rt: *Runtime, a: std.mem.Allocator, entry: []const u8, e: Value) !?[]const u8 {
+        const at = logm.stampOf(e.get("time")).?.ms();
+        var stated = std.array_list.Managed(Value).init(a);
+        var method: []const u8 = "start";
+        var waiting: ?[]const u8 = null;
+        var vars: ?Value = null;
+        const door = e.get("door") orelse @as(Value, .null);
+        const row: ?dispatch.Row = if (door.get("row")) |r| dispatch.rowOf(r) else null;
+        if (e.get("genesis") != null) {
+            method = "kernel.genesis";
+        } else {
+            if (row) |r| {
+                if (try logm.requestFactName(a, r.key)) |n| {
+                    try stated.append(try logm.itemValue(a, .{ .name = n, .value = try rt.store.put(a, logm.requestFact()) }));
+                } else rt.say("{s}: the route's address {s} makes no fact's name; no fact stated", .{ short(a, entry), r.key });
+            }
+            if (uniqueOf(e)) |u| try stated.append(try logm.itemValue(a, .{ .name = try logm.uniqueFactName(a, u), .value = entry }));
+            if (Value.cidOf(door.get("read"))) |rc| {
+                const r = readOf(try rt.getOrNotFound(a, rc)) orelse return error.BadEntry;
+                const route = Value.str(e.get("name")) orelse return error.BadEntry;
+                try stated.append(try logm.itemValue(a, .{ .name = try logm.takenFactName(a, r.source, r.name, route), .value = rc }));
+            }
+            if (row) |r| if (r.op) |op| {
+                if (std.mem.eql(u8, op, "sign")) {
+                    const pkg = try rt.getOrNotFound(a, Value.cidOf(e.get("request")) orelse return error.BadEntry);
+                    const body = (try kernelOpBodyOf(a, pkg.get("payload") orelse .null)) orelse return error.Cbor;
+                    waiting = Value.cidOf(body.get("thread")) orelse return error.Cbor;
+                } else method = try std.fmt.allocPrint(a, "kernel.{s}", .{op});
+            };
+        }
+        var thread: []const u8 = undefined;
+        if (waiting) |s| {
+            // CHECK found S waiting for its answer from outside (signCheck); no longer so here (another
+            // answer for S committed first): what CHECK read is lost — the write's condition, as the
+            // store's own refusal would say it (`again`, store; CHECK again refuses it, 409).
+            const prev = (try rt.lastStepOf(a, s)) orelse return error.ConditionLost;
+            if (endKind(prev.rec) != .door) return error.ConditionLost;
+            method = endMethod(prev.rec) orelse return error.ConditionLost;
+            vars = prev.rec.get("vars");
+            thread = s;
+        } else {
+            var o = cbor.MapBuilder.init(a);
+            try o.put("kind", cbor.string("thread"));
+            if (row) |r| if (r.op == null) if (r.handler) |h| if (try resolveFn(a, rt.store, h)) |f| {
+                try o.put("program", cbor.cidv(f.program));
+                try o.put("class", cbor.string(f.func));
+            };
+            if (Value.cidOf(e.get("request"))) |rc| {
+                var arr = cbor.MapBuilder.init(a);
+                try arr.put("request", cbor.cidv(rc));
+                try o.put("arrival", arr.value());
+            } else if (Value.cidOf(e.get("event"))) |ev| {
+                var arr = cbor.MapBuilder.init(a);
+                try arr.put("firing", try firingLink(a, Value.str(e.get("name")) orelse return error.BadEntry, ev));
+                try o.put("arrival", arr.value());
+            }
+            try o.put("answers", cbor.cidv(entry));
+            try o.put("input", cbor.cidv(entry));
+            thread = try rt.store.put(a, o.value());
+        }
+        var c = cbor.MapBuilder.init(a);
+        try c.put("wait", .{ .array = &.{} });
+        try c.put("method", cbor.string(method));
+        var end = cbor.MapBuilder.init(a);
+        try end.put("continue", c.value());
+        var rec = cbor.MapBuilder.init(a);
+        try rec.put("thread", cbor.cidv(thread));
+        try rec.put("in", cbor.cidv(entry));
+        try rec.put("at", cbor.int(at));
+        if (vars) |v| try rec.put("vars_in", v);
+        try rec.put("method", cbor.string("kernel.commit"));
+        try rec.put("stated", .{ .array = stated.items });
+        try rec.put("launched", .{ .array = &.{} });
+        if (vars) |v| try rec.put("vars", v);
+        try rec.put("end", end.value());
+        try rec.put("fuel", cbor.int(0));
+        _ = try rt.store.stepPut(a, rec.value());
+        rt.say("{s} committed → {s} {s}", .{ short(a, entry), short(a, thread), method });
+        return if (waiting == null) thread else null;
+    }
+
+    /// The replay key a signed request's entry is admitted once by (WP-K12: `door.unique`, the CID
+    /// of what its signature covers; an entry logged before it: `door.received`, else the record the
+    /// entry names). A content-proven arrival: none.
+    fn uniqueOf(e: Value) ?[]const u8 {
+        const rc = Value.cidOf(e.get("request")) orelse return null;
+        const d = e.get("door") orelse return null;
+        if (d != .map or Value.str(d.get("scheme")) == null) return null;
+        if (Value.cidOf(d.get("unique"))) |u| return u;
+        return Value.cidOf(d.get("received")) orelse rc;
     }
 
     // ------------------------------------------------------------ the loop
 
+    /// Write 2 (design 2c): what the latest step leaves due runs — the thread its "continue now" end
+    /// names, every step that sets off — saved on its own; a write the guard refused (another writer
+    /// stepped first) is dropped, the position taken in again, and what is then due runs. First the
+    /// log's entries beyond the latest step's (a rebuild cut off: catchUp).
     pub fn kick(rt: *Runtime) void {
-        if (!rt.started or rt.stopped or rt.failed != null) return;
-        if (rt.draining) {
-            rt.again = true;
+        if (!rt.started or rt.stopped or rt.failed != null or rt.draining) return;
+        rt.catchUp();
+        while (rt.failed == null and !rt.stopped) {
+            if (!rt.processDue()) return;
+            if (rt.lostGuard()) continue;
             return;
         }
-        while (true) {
-            rt.catchUp();
-            if (rt.failed != null) return;
-            rt.draining = true;
-            while (true) {
-                rt.drain() catch |err| {
-                    // An entry's processing did not complete (a kernel failure, not a handler's
-                    // error): its write is not made and this kernel writes nothing more; the entry
-                    // stays in the log, unprocessed, and the next writer meets it again (its first
-                    // kick, or `start`).
-                    rt.say("runtime: {s}", .{rt.errText(err)});
-                    rt.failed = err;
-                    break;
-                };
-                if (!rt.again or rt.failed != null) break;
-                rt.again = false;
-            }
-            rt.save();
-            rt.draining = false;
-            rt.again = false;
-            const appended = rt.appended;
-            rt.appended = false;
-            // Design 2b-2: another processor moved `cursor` first — this write is dropped, its
-            // position taken in; go on from there (what `start` resumed, resumed again if still due).
-            // A write that saves the genesis (the boot's one write) has no other writer to yield to:
-            // refused, it fails.
-            if (!appended and rt.lostMove()) {
-                if (rt.resuming) rt.resumeUnstepped();
-                continue;
-            }
-            if (rt.failed == null) rt.resuming = false;
-            return;
-        }
+    }
+
+    /// One write 2: false when nothing is due (no write made).
+    fn processDue(rt: *Runtime) bool {
+        var arena = std.heap.ArenaAllocator.init(rt.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const due = (rt.dueStep(a) catch |err| {
+            rt.failed = err;
+            return false;
+        }) orelse return false;
+        rt.draining = true;
+        last_error = "";
+        rt.runDue(a, due) catch |err| {
+            // A kernel failure, not a handler's error: the write is not made and this kernel writes
+            // nothing more; what is due stays due, for the next writer (its first kick, or `start`).
+            rt.say("runtime: {s}", .{rt.errText(err)});
+            rt.failed = err;
+        };
+        rt.draining = false;
+        rt.save();
+        return true;
+    }
+
+    /// The latest step when it ends "continue now" (a commit step: write 2 is due), else null.
+    fn dueStep(rt: *Runtime, a: std.mem.Allocator) !?Step {
+        const l = (try rt.store.latestStep(a)) orelse return null;
+        const rec = try rt.getOrNotFound(a, l.cid);
+        if (endKind(rec) != .now) return null;
+        return .{ .cid = l.cid, .rec = rec, .tick = l.tick };
+    }
+
+    /// The due step's thread runs (the method its end names), then the due step's statements are
+    /// heard (its subscriptions: they run after the handler, which runs first).
+    fn runDue(rt: *Runtime, a: std.mem.Allocator, due: Step) !void {
+        const t = Value.cidOf(due.rec.get("thread")) orelse return error.BadStep;
+        const ctx = try rt.ctxOf(a, due.rec);
+        try rt.step(a, t, ctx, null);
+        try rt.hear(a, ctx, due);
+    }
+
+    /// The entry a step ran under (its `in`).
+    fn ctxOf(rt: *Runtime, a: std.mem.Allocator, rec: Value) !Ctx {
+        const ic = Value.cidOf(rec.get("in")) orelse return error.BadStep;
+        return .{ .cid = ic, .e = try rt.getOrNotFound(a, ic) };
     }
 
     /// The write's end: committed (a rebuild's marked a replay); or (a failure, kept in `failed`, a
@@ -1346,61 +1484,89 @@ pub const Runtime = struct {
         if (rt.failed) |err| {
             rt.store.rollback();
             if (err == error.ConditionLost)
-                rt.say("runtime: the store found a condition of the write lost; the entry is not written", .{})
+                rt.say("runtime: the store found a condition of the write lost (another writer stepped first, or what the check read changed); nothing of this write is written", .{})
             else if (err == error.PointerMoved)
-                rt.say("runtime: another writer moved the instance's position first; nothing of this write is written", .{})
+                rt.say("runtime: another writer took the slot first; nothing of this write is written", .{})
             else
                 rt.say("runtime: the write failed: {s}; nothing of it is written; this kernel writes nothing more", .{@errorName(err)});
         }
     }
 
-    /// Design 2b-2: after `save`, a write refused because another writer moved `log` or `cursor`
-    /// first: it wrote nothing; what it did is dropped, the position the store holds taken in
-    /// (index.zig reload), and the kernel goes on. true: it was that (`failed` cleared).
-    fn lostMove(rt: *Runtime) bool {
+    /// Design 2b-2: after `save`, a write the store refused — a condition lost (the one guard:
+    /// another writer stepped first; or what the check read) or the slot taken first: it wrote
+    /// nothing; what it did is dropped, the position the store holds taken in (index.zig reload),
+    /// and the kernel goes on. true: it was that (`failed` cleared).
+    fn lostGuard(rt: *Runtime) bool {
         const err = rt.failed orelse return false;
-        if (err != error.PointerMoved) return false;
+        if (err != error.PointerMoved and err != error.ConditionLost) return false;
         rt.failed = null;
-        rt.clearAnswered();
         rt.store.reload() catch |e| {
-            rt.failed = e;
-            return false;
-        };
-        rt.cursor = rt.store.cursorGet() catch |e| {
             rt.failed = e;
             return false;
         };
         return true;
     }
 
-    /// A rebuild under way (index.zig): each entry the log holds beyond the index, indexed and
-    /// processed, one write each — the log's own entries, processed once already: they state again
-    /// exactly the facts they stated, and nothing is answered. Each write is a replay (`replaying`):
-    /// the store numbers and reports none of it (plan-host-events.md section 11). An entry saved
-    /// and not yet processed (a write 2 cut off) is no replay: it is in the index, so not here, and
-    /// the kick's ordinary drain processes it.
+    /// Start-up and rebuild (plan 2.9, 2.10): each entry the log holds after the latest step's (its
+    /// `in`) — found from `log` back by `prev` — committed (its commit step) and processed again,
+    /// each its own two writes: the log's own entries, committed and processed once already, so they
+    /// state again exactly what they stated, and nothing is answered. Each write is a replay
+    /// (`replaying`): the store numbers and reports none of it (plan-host-events.md section 11).
     pub fn catchUp(rt: *Runtime) void {
         if (rt.failed != null or rt.stopped) return;
+        var arena = std.heap.ArenaAllocator.init(rt.gpa);
+        defer arena.deinit();
+        const entries = rt.behind(arena.allocator()) catch |err| {
+            rt.failed = err;
+            return;
+        };
+        if (entries.len == 0) return;
         rt.replaying = true;
         defer rt.replaying = false;
-        while (true) {
-            const more = rt.store.adoptTail() catch |err| {
+        for (entries) |c| {
+            if (rt.stopped) return;
+            var ea = std.heap.ArenaAllocator.init(rt.gpa);
+            defer ea.deinit();
+            const a = ea.allocator();
+            const e = rt.getOrNotFound(a, c) catch |err| {
                 rt.failed = err;
-                rt.save();
                 return;
             };
-            if (!more) return;
-            rt.draining = true;
-            rt.drain() catch |err| {
-                rt.say("runtime: {s}", .{rt.errText(err)});
-                rt.failed = err;
-            };
-            rt.draining = false;
-            rt.again = false;
+            if (rt.commitStep(a, c, e)) |_| {} else |err| rt.failed = err;
             rt.save();
-            if (rt.lostMove()) continue;
-            if (rt.failed != null) return;
+            if (rt.failed != null) {
+                // Another writer carried the rebuild on first: its position taken in.
+                _ = rt.lostGuard();
+                return;
+            }
+            _ = rt.processDue();
+            if (rt.failed != null) {
+                _ = rt.lostGuard();
+                return;
+            }
         }
+    }
+
+    /// The log's entries after the latest step's entry, from `log` back by `prev`, in log order
+    /// (none: the latest step's entry is the log's tip).
+    fn behind(rt: *Runtime, a: std.mem.Allocator) ![]const []const u8 {
+        const tip = (try rt.store.logTip(a)) orelse return &.{};
+        const upto: ?[]const u8 = if (try rt.store.latestStep(a)) |l| Value.cidOf((try rt.getOrNotFound(a, l.cid)).get("in")) else null;
+        var list = std.array_list.Managed([]const u8).init(a);
+        var c: []const u8 = tip;
+        while (true) {
+            if (upto) |u| if (std.mem.eql(u8, c, u)) break;
+            try list.append(c);
+            const e = try rt.getOrNotFound(a, c);
+            const prev = e.get("prev") orelse return error.BadLog;
+            if (prev == .null) {
+                if (upto != null) return error.BadLog; // the log and the steps part ways
+                break;
+            }
+            c = Value.cidOf(prev) orelse return error.BadLog;
+        }
+        std.mem.reverse([]const u8, list.items);
+        return list.items;
     }
 
     // The message of the error the entry being processed failed with.
@@ -1410,198 +1576,25 @@ pub const Runtime = struct {
         return if (last_error.len > 0) last_error else @errorName(err);
     }
 
-    fn drain(rt: *Runtime) !void {
-        while (true) {
-            var any = false;
-            var outer = std.heap.ArenaAllocator.init(rt.gpa);
-            defer outer.deinit();
-            const list = try rt.store.logFrom(outer.allocator(), rt.cursor);
-            for (list) |cid| {
-                if (rt.stopped) return;
-                any = true;
-                var arena = std.heap.ArenaAllocator.init(rt.gpa);
-                defer arena.deinit();
-                const a = arena.allocator();
-                const e = try rt.getOrNotFound(a, cid);
-                last_error = "";
-                try rt.process(a, cid, e);
-                rt.cursor = @intCast((Value.intOf(e.get("n")) orelse rt.cursor) + 1);
-                try rt.store.cursorSet(rt.cursor);
-            }
-            if (!any or rt.stopped) return;
-        }
-    }
-
-    fn process(rt: *Runtime, a: std.mem.Allocator, entry: []const u8, e: Value) !void {
-        const n = Value.intOf(e.get("n")) orelse 0;
-        if (Value.cidOf(e.get("genesis"))) |gc| {
-            const bytes = (try rt.store.bytes(rt.life.allocator(), gc)) orelse return error.NotFound;
-            const g = cbor.decode(rt.life.allocator(), bytes) catch return error.Cbor;
-            if (!logm.isGenesis(g)) {
-                last_error = try std.fmt.allocPrint(rt.life.allocator(), "#{d}: genesis record is malformed", .{n});
-                return error.Malformed;
-            }
-            rt.genesis = g;
-        }
-        const g = rt.genesis orelse {
-            last_error = try std.fmt.allocPrint(rt.life.allocator(), "#{d}: no genesis", .{n});
-            return error.NoGenesis;
-        };
-        if (!logm.isLogEntry(e)) {
-            last_error = try std.fmt.allocPrint(rt.life.allocator(), "#{d} {s}: not a format-13 log entry; stopping", .{ n, short(a, entry) });
-            return error.BadSignature;
-        }
-        const at = logm.stampOf(e.get("time")).?.ms();
-
-        if (e.get("genesis") != null) {
-            const by = heads.By{ .thread = null, .input = entry, .at = at };
-            // The route table's seed, the chain's first updates (no thread).
-            _ = try dispatch.open(a, rt.store);
-            const rows = g.get("routes").?.array;
-            for (rows) |r| _ = try dispatch.apply(a, rt.store, "add", r, .{ .thread = null, .input = entry, .at = at });
-            // A system tree (issue #4): the loader pre-filled its objects; `main` starts there.
-            if (Value.cidOf(g.get("tree"))) |tree| {
-                if (!(try rt.store.has(tree))) {
-                    last_error = try std.fmt.allocPrint(rt.life.allocator(), "#{d}: the genesis tree {s} is not in the store", .{ n, fmtCid(a, tree) });
-                    return error.NotFound;
-                }
-                _ = try heads.advanceHead(a, rt.store, "main", tree, by);
-                rt.say("#{d} genesis: main → {s} (system tree)", .{ n, short(a, tree) });
-            }
-            // #141: an image's installed apps — `<app>/app` (the app record) — their records pre-filled by the loader.
-            if (g.get("heads")) |hs| for (hs.map) |h| {
-                const root = Value.cidOf(h.value).?;
-                if (!(try rt.store.has(root))) {
-                    last_error = try std.fmt.allocPrint(rt.life.allocator(), "#{d}: the genesis head {s}'s record {s} is not in the store", .{ n, h.key, fmtCid(a, root) });
-                    return error.NotFound;
-                }
-                _ = try heads.advanceHead(a, rt.store, h.key, root, by);
-                rt.say("#{d} genesis: {s} → {s}", .{ n, h.key, short(a, root) });
-            };
-            // The starting grants (who builds the image decides what they hold).
-            var granted: usize = 0;
-            if (g.get("grants")) |gs| for (gs.map) |e2| for (e2.value.array) |k| {
-                if (try grants.apply(a, rt.store, "add", e2.key, Value.bytesOf(k).?, by)) granted += 1;
-            };
-            // Call permissions (grants.zig): the genesis's approvals and kernel services, written at birth like any grant.
-            if (g.get("calls")) |cs| if (cs == .map) for (cs.map) |byc| if (byc.value == .map) for (byc.value.map) |byt| {
-                if (Value.str(byt.value)) |nm| {
-                    _ = try grants.applyCalls(a, rt.store, "add", byc.key, byt.key, nm, by);
-                } else if (byt.value == .array) for (byt.value.array) |x| if (Value.str(x)) |nm| {
-                    _ = try grants.applyCalls(a, rt.store, "add", byc.key, byt.key, nm, by);
-                };
-            };
-            if (g.get("services")) |sv| if (sv == .map) for (sv.map) |se| if (se.value == .array) for (se.value.array) |x| if (Value.str(x)) |svc| {
-                _ = try grants.applyService(a, rt.store, "add", se.key, svc, by);
-            };
-            rt.say("#{d} genesis: {s}, {d} routes, {d} grant{s}{s}", .{ n, Value.str(g.get("handle")).?, rows.len, granted, if (granted == 1) "" else "s", if (grants.hasRoot(try grants.load(a, rt.store))) "" else " (no root)" });
-            return;
-        }
-        const d = e.get("door").?;
-        const row = dispatch.rowOf(d.get("row") orelse .null) orelse {
-            rt.say("#{d} {s}: its door names no row; recorded, nothing runs", .{ n, short(a, entry) });
-            return;
-        };
-        if (Value.cidOf(e.get("request"))) |rc| return rt.processRequest(a, n, .{ .cid = entry, .e = e }, rc, d, row, at);
-        if (Value.cidOf(e.get("event"))) |ev| return rt.processEvent(a, n, .{ .cid = entry, .e = e }, ev, row, at);
-    }
-
-    // ------------------------------------------------------------ requests and events
-
-    /// A request entry (SPEC 5; design 2e). Its fact `kernel/request/<the route's address>` is
-    /// stated (requestFact), then the one launching path (launchFor) steps the route's handler — the
-    /// answerer: a kernel operation done here (no thread; its answer data), or a class of an app as
-    /// the request's thread, its opening record holding a LINK to the entry's package (the package
-    /// as the checks handed it back, else as received: the entry's `request`), {request: <link>} —
-    /// the request is put together when the step runs (stepBody: openingArrival) — then every
-    /// subscription to the fact. A handler naming no program of its app now
-    /// (or a row naming none, a crafted log) answers 500; the fact is stated and its subscriptions
-    /// react all the same.
-    fn processRequest(rt: *Runtime, a: std.mem.Allocator, n: i128, ctx: Ctx, rc: []const u8, d: Value, row: dispatch.Row, at: i64) !void {
-        const pc = rc;
-        const pkg = rt.store.getOpt(a, pc) orelse return error.NotFound;
-        const principal = Value.bytesOf(d.get("principal"));
-        const payload = pkg.get("payload") orelse .null;
-        const what = try std.fmt.allocPrint(a, "#{d} request {s} {s}{s}{s}", .{ n, short(a, rc), Value.str(payload.get("path")) orelse "?", if (principal != null) " from " else "", if (principal) |p| shortKey(p) else "" });
-        const fact = try rt.requestFact(a, ctx, row);
-        if (row.op) |op| {
-            const by = heads.By{ .thread = null, .input = ctx.cid, .at = at };
-            if (std.mem.eql(u8, op, "sign")) {
-                try rt.setAnswered(ctx.cid, null, try rt.signAnswer(a, ctx, payload, Value.str(d.get("sign")) orelse "host", at));
-                _ = try rt.launchFor(a, ctx, fact, null);
-                return;
-            }
-            try rt.setAnswered(ctx.cid, null, try rt.kernelOp(a, op, payload, principal, row, by));
-            _ = try rt.launchFor(a, ctx, fact, null);
-            return;
-        }
-        // Every row names a handler; an entry whose row names none (a crafted log) has no answerer.
-        const handler = row.handler orelse {
-            rt.say("{s}: its row has no handler; recorded, no answerer", .{what});
-            try rt.setAnswered(ctx.cid, null, try errAnswer(a, 500, "the row has no handler"));
-            _ = try rt.launchFor(a, ctx, fact, null);
-            return;
-        };
-        var arrival = cbor.MapBuilder.init(a);
-        try arrival.put("request", cbor.cidv(pc));
-        const t = try rt.launchFor(a, ctx, fact, .{ .handler = handler, .arrival = arrival.value(), .what = what });
-        if (t) |x| return rt.setAnswered(ctx.cid, x, null);
-        try rt.setAnswered(ctx.cid, null, try errAnswer(a, 500, try std.fmt.allocPrint(a, "{s}: no such function", .{handler})));
-    }
-
     pub const RequestAnswer = struct { state: []const u8, answer: ?Answer = null };
 
-    /// A request thread's state and, at rest for good, its answer: its done value (the handler's
-    /// {status, type?, headers?, body}) when it finished, a 500 with its failure when it errored (or
-    /// finished with no such answer).
+    /// A thread's state and, ended, its answer (read from its latest step's end): its done value (a
+    /// handler's {status, type?, headers?, body}; a kernel command's answer) when done, a 500 with
+    /// its failure when failed (or done with no such answer). "new": it has no step; "waiting":
+    /// it has not ended.
     pub fn answerOf(rt: *Runtime, a: std.mem.Allocator, thread: []const u8) !RequestAnswer {
-        const tip = (try rt.tipOf(a, thread)) orelse return .{ .state = "new" };
-        const state = Value.str(tip.get("state")) orelse "?";
-        const end = tip.get("end") orelse @as(Value, .null);
-        if (std.mem.eql(u8, state, "finished")) {
-            const done: ?Answer = if (end.get("done")) |v| Answer.ofValue(v) else null;
-            return .{ .state = state, .answer = done orelse try errAnswer(a, 500, "the handler finished with no {status, body} as its done value") };
+        const l = (try rt.lastStepOf(a, thread)) orelse return .{ .state = "new" };
+        switch (endKind(l.rec)) {
+            .done => {
+                const v = try rt.endValue(a, l.rec, "done");
+                return .{ .state = "finished", .answer = Answer.ofValue(v) orelse try errAnswer(a, 500, "the handler finished with no {status, body} as its done value") };
+            },
+            .failed => {
+                const f = try rt.endValue(a, l.rec, "failed");
+                return .{ .state = "errored", .answer = try errAnswer(a, 500, Value.str(f.get("message")) orelse "errored") };
+            },
+            else => return .{ .state = "waiting" },
         }
-        if (std.mem.eql(u8, state, "errored")) {
-            const em = end.get("failed");
-            return .{ .state = state, .answer = try errAnswer(a, 500, if (em) |x| Value.str(x.get("message")) orelse "errored" else "errored") };
-        }
-        return .{ .state = state };
-    }
-
-    /// An event entry (SPEC 4; design 2e: a subscription delivery). Its fact `kernel/request/<the
-    /// row's name>` is stated (requestFact), then the one launching path (launchFor) steps the row's
-    /// handler — the answerer, as a thread, its opening record {firing: {name: <the event's name>,
-    /// value: <a link to the record at the entry (as the checks handed it back, else as
-    /// received)>}} (the firing put together when the step runs: openingArrival) — then every
-    /// subscription to the fact. No client waits on it: COMMIT names no thread for it.
-    fn processEvent(rt: *Runtime, a: std.mem.Allocator, n: i128, ctx: Ctx, ev: []const u8, row: dispatch.Row, at: i64) !void {
-        const name = Value.str(ctx.e.get("name")).?;
-        _ = at;
-        const rc = ev;
-        const rec = rt.store.getOpt(a, rc);
-        const kind = if (rec) |r| Value.str(r.get("kind")) orelse "?" else "?";
-        const what = try std.fmt.allocPrint(a, "#{d} {s} {s} in {s}", .{ n, kind, short(a, rc), name });
-        const fact = try rt.requestFact(a, ctx, row);
-        var arrival = cbor.MapBuilder.init(a);
-        try arrival.put("firing", try firingLink(a, name, rc));
-        // An event row always names an app's handler (dispatch.problem).
-        _ = try rt.launchFor(a, ctx, fact, .{ .handler = row.handler.?, .arrival = arrival.value(), .what = what });
-    }
-
-    /// Design 2e: an admitted entry is a fact — `kernel/request/<the route's address>` (log.zig
-    /// requestFactName: the row's key, a request or read row's path, an event row's name), its content
-    /// {} (E1: no hash; objects: one block for all) stated when the entry is processed, before
-    /// anything of it runs, at a step number of its own (the next), position 0 (store.zig
-    /// stateFact). Null (a line said, nothing stated) when the address makes no fact's name.
-    fn requestFact(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, row: dispatch.Row) !?Fact {
-        const name = (try logm.requestFactName(a, row.key)) orelse {
-            rt.say("{s}: the route's address {s} makes no fact's name; no fact stated", .{ short(a, ctx.cid), row.key });
-            return null;
-        };
-        const version = Version{ .tick = (try rt.store.lastStep()) + 1, .i = 0 };
-        const c = try rt.store.stateFact(a, name, logm.requestFact(), version);
-        return .{ .cid = c, .name = name, .version = version };
     }
 
     /// The last 8 hex digits of a key's bytes, for log lines.
@@ -1621,11 +1614,12 @@ pub const Runtime = struct {
     // ------------------------------------------------------------ the kernel's operations (SPEC 3)
 
     /// A request at a kernel row: the kernel itself performs the table write and RETURNS DATA. It is
-    /// checked before its entry exists — at CHECK (kernelOpProblem; COMMIT's head condition makes the
-    /// state the same): a refusal is 400 ERR_KERNEL_OP with the reason, nothing written. The step
-    /// then applies it (no thread; the chain updates carry `thread: null`) under the entry: the
-    /// state is the one CHECK checked, so the apply refuses nothing. The body is the payload's body,
-    /// dag-cbor. The row's role gated the sender already (root; the claim: user).
+    /// checked before its entry exists — at CHECK (kernelOpProblem; COMMIT's conditions keep the
+    /// state the same): a refusal is 400 ERR_KERNEL_OP with the reason, nothing written. The entry
+    /// opens a thread; its step `kernel.<op>` applies it (the chain updates name that thread) under
+    /// the entry and ends done with the answer: the state is the one CHECK checked, so the apply
+    /// refuses nothing. The body is the payload's body, dag-cbor. The row's role gated the sender
+    /// already (root; the claim: user).
     ///   objects   {records: [{cid, bytes}], root?} → {done: {stored, main?}}: each block stored
     ///             under its CID (hash-checked); `root` becomes `main` if the instance has none
     ///             (`root` one of the records, or in the store)
@@ -1637,8 +1631,6 @@ pub const Runtime = struct {
     ///   claim     {handle?, domain?} → {done: {root: <the claimant>}}: in one step, root granted to
     ///             the sender, the claim's own row removed, the head `claim` → {claimant, handle?,
     ///             domain?}. Refused when root is held already.
-    ///   sign      {thread, frame} → {done: {thread, state}} (design 6): the host's answer to a
-    ///             signing thread ends it (signCheck at CHECK, signAnswer here).
     ///   reject    {txid, reason} → {done: {txid, reason}}: a rejection of a held transaction, only in
     ///             the chain instance (rejectHere, rejectCheck at CHECK); its recording, the chain's
     ///             part, went on the entry's own write at COMMIT: the step writes nothing more.
@@ -1846,8 +1838,9 @@ pub const Runtime = struct {
     /// signature checks only (design 2b-2: each read a condition of the entry's write 1):
     ///   1. the answer is signed by the instance's own key (the key holder the request went to,
     ///      design 6's reply rule: the proven sender is that key) — else 403;
-    ///   2. `thread` is a signing thread (an origin with `sign`) still waiting (no update) — else
-    ///      409 ERR_NOT_WAITING (a second answer), 400 (no signing thread);
+    ///   2. `thread` is a signing thread (an opening with `sign`) waiting for its answer (its latest
+    ///      step's end waits `from: "door"`) — else 409 ERR_NOT_WAITING (a second answer), 400 (no
+    ///      signing thread);
     ///   3. the frame is a result frame of the thread's call (its shape), or the wallet's error — else 400;
     ///   4. what the kernel can establish, the verdict: a signature or a key under counterparty
     ///      anyone checked against the instance's key (BRC-42 anyone, no private key) — `verified` or
@@ -1868,8 +1861,8 @@ pub const Runtime = struct {
         const frame = Value.bytesOf(body.get("frame")) orelse return no(a, 400, "ERR_KERNEL_OP", "want {{thread: <the signing thread>, frame: bytes}}", .{});
         const o = store.getOpt(a, thread) orelse return no(a, 400, "ERR_KERNEL_OP", "{s} is no signing thread of this instance", .{fmtCid(a, thread)});
         if (!logm.isSignOrigin(o)) return no(a, 400, "ERR_KERNEL_OP", "{s} is no signing thread of this instance", .{fmtCid(a, thread)});
-        const tip = (try store.chainTip(a, thread)) orelse return no(a, 400, "ERR_KERNEL_OP", "{s} is no signing thread of this instance", .{fmtCid(a, thread)});
-        if (!std.mem.eql(u8, tip, thread)) return no(a, 409, "ERR_NOT_WAITING", "the signing thread {s} has its answer already", .{fmtCid(a, thread)});
+        const last = (try lastStepIn(a, store, thread)) orelse return no(a, 400, "ERR_KERNEL_OP", "{s} is no signing thread of this instance", .{fmtCid(a, thread)});
+        if (endKind(last.rec) != .door) return no(a, 409, "ERR_NOT_WAITING", "the signing thread {s} has its answer already", .{fmtCid(a, thread)});
         const q = brc100.decode(Value.bytesOf(o.get("sign")).?) catch return no(a, 400, "ERR_KERNEL_OP", "the signing thread's request does not decode", .{});
         const got = switch (brc100.result(frame)) {
             .failed => return .{ .verdict = "host" },
@@ -1890,125 +1883,174 @@ pub const Runtime = struct {
         return .{ .verdict = "verified" };
     }
 
-    /// Design 6: the host's answer, admitted (signCheck at CHECK, over this state), ends the signing
-    /// thread: its one update — `finished` with `end: {done: {frame, check: <the verdict>}}`, or
-    /// `errored` with `end: {failed: {kind: "cant-do", message}}` when the kernel found the answer is
-    /// not the instance's (`failed`) or the wallet answered its error — at the instance's next step
-    /// number, under this entry. Its fact `kernel/thread/<it>` is stated with it; a thread waiting on
-    /// it continues when all it waits on are in (`rested`). → {done: {thread, state}}.
-    fn signAnswer(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, payload: Value, verdict: []const u8, at: i64) !Answer {
-        const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
-        const s = Value.cidOf(body.get("thread")) orelse return error.Cbor;
-        const frame = Value.bytesOf(body.get("frame")) orelse return error.Cbor;
-        var out = cbor.MapBuilder.init(a);
-        try out.put("thread", cbor.cidv(s));
-        // CHECK found it waiting and COMMIT's conditions kept that; an update already there is not
-        // overwritten (nothing more is done: the thread has its one answer).
-        if (try rt.tipOf(a, s)) |t| {
-            try out.put("state", t.get("state") orelse .null);
-            return doneAnswer(a, out.value());
-        }
-        const wallet_error: ?[]const u8 = switch (brc100.result(frame)) {
-            .failed => |m| m,
-            .ok => null,
-        };
-        const failed = std.mem.eql(u8, verdict, "failed");
-        const state: []const u8 = if (failed or wallet_error != null) "errored" else "finished";
-        var u = cbor.MapBuilder.init(a);
-        try u.put("state", cbor.string(state));
-        try u.put("ord", cbor.int((try rt.store.lastStep()) + 1));
-        try u.put("input", cbor.cidv(ctx.cid));
-        try u.put("at", cbor.int(at));
+    // ------------------------------------------------------------ kernel steps
+
+    /// What a step's body leaves (an app's or the kernel's): its statements (items {name, value:
+    /// <link>}), the openings of the threads it launched, the vars block it leaves, its end, the fuel
+    /// it used, its stderr block.
+    const Ran = struct {
+        stated: []const Value = &.{},
+        launched: []const []const u8 = &.{},
+        vars: ?[]const u8 = null,
+        end: Value,
+        fuel: u64 = 0,
+        stderr: ?[]const u8 = null,
+    };
+
+    /// An end `{done: <link to v>}`.
+    fn doneEnd(rt: *Runtime, a: std.mem.Allocator, v: Value) !Value {
         var end = cbor.MapBuilder.init(a);
-        if (std.mem.eql(u8, state, "finished")) {
+        try end.put("done", cbor.cidv(try rt.store.put(a, v)));
+        return end.value();
+    }
+
+    /// An end `{failed: <link to {kind, message}>}`.
+    fn failedEnd(rt: *Runtime, a: std.mem.Allocator, kind: []const u8, message: []const u8) !Value {
+        var em = cbor.MapBuilder.init(a);
+        try em.put("kind", cbor.string(kind));
+        try em.put("message", cbor.string(message));
+        var end = cbor.MapBuilder.init(a);
+        try end.put("failed", cbor.cidv(try rt.store.put(a, em.value())));
+        return end.value();
+    }
+
+    /// An end `{continue: {wait: [<threads>], method, from?}}`.
+    fn continueEnd(a: std.mem.Allocator, wait: []const []const u8, method: []const u8, from: ?[]const u8) !Value {
+        const ws = try a.alloc(Value, wait.len);
+        for (wait, ws) |w, *x| x.* = cbor.cidv(w);
+        var c = cbor.MapBuilder.init(a);
+        try c.put("wait", .{ .array = ws });
+        try c.put("method", cbor.string(method));
+        if (from) |f| try c.put("from", cbor.string(f));
+        var end = cbor.MapBuilder.init(a);
+        try end.put("continue", c.value());
+        return end.value();
+    }
+
+    /// A kernel step (method `kernel.<act>`: no program, fuel 0), under the entry `ctx`:
+    ///   kernel.genesis   the genesis entry's: the route table seeded, the system tree, the image's
+    ///                    heads, the starting grants — ends done;
+    ///   kernel.<op>      a kernel command's (objects, head, route, grant, claim, reject): kernelOp
+    ///                    applied — ends done with its answer, {status, type, body};
+    ///   kernel.sign      a signing thread's first: its request stated, `kernel/sign/<it>` — ends
+    ///                    waiting for the answer from outside (`from: "door"`, then kernel.sign.end);
+    ///   kernel.sign.end  the host's answer (the entry, admitted by signCheck) read — ends done with
+    ///                    {frame, check: <the verdict>}, or failed (cant-do) when the kernel found
+    ///                    the answer is not the instance's or the wallet answered its error.
+    fn kernelStep(rt: *Runtime, a: std.mem.Allocator, thread: []const u8, method: []const u8, ctx: Ctx) !Ran {
+        const at = logm.stampOf(ctx.e.get("time")).?.ms();
+        const by = heads.By{ .thread = thread, .input = ctx.cid, .at = at };
+        if (std.mem.eql(u8, method, "kernel.genesis")) {
+            try rt.genesisApply(a, ctx, by);
+            return .{ .end = try rt.doneEnd(a, logm.requestFact()) };
+        }
+        if (std.mem.eql(u8, method, "kernel.sign")) {
+            const f = try logm.signFact(a, thread);
+            const items = try a.alloc(Value, 1);
+            items[0] = try logm.itemValue(a, .{ .name = f.name, .value = try rt.store.put(a, f.record) });
+            rt.say("{s} signing: asked ({s})", .{ short(a, thread), f.name });
+            return .{ .stated = items, .end = try continueEnd(a, &.{}, "kernel.sign.end", "door") };
+        }
+        const door = ctx.e.get("door") orelse return error.BadEntry;
+        const pkg = try rt.getOrNotFound(a, Value.cidOf(ctx.e.get("request")) orelse return error.BadEntry);
+        const payload = pkg.get("payload") orelse .null;
+        if (std.mem.eql(u8, method, "kernel.sign.end")) {
+            const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
+            const frame = Value.bytesOf(body.get("frame")) orelse return error.Cbor;
+            const verdict = Value.str(door.get("sign")) orelse "host";
+            const wallet_error: ?[]const u8 = switch (brc100.result(frame)) {
+                .failed => |m| m,
+                .ok => null,
+            };
+            if (wallet_error != null or std.mem.eql(u8, verdict, "failed")) {
+                rt.say("{s} signing → failed ({s})", .{ short(a, thread), verdict });
+                return .{ .end = try rt.failedEnd(a, "cant-do", wallet_error orelse "the answer does not verify against the instance's key") };
+            }
             var res = cbor.MapBuilder.init(a);
             try res.put("frame", .{ .bytes = frame });
             try res.put("check", cbor.string(verdict));
-            try end.put("done", res.value());
-        } else {
-            var em = cbor.MapBuilder.init(a);
-            try em.put("kind", cbor.string("cant-do"));
-            try em.put("message", cbor.string(wallet_error orelse "the answer does not verify against the instance's key"));
-            try end.put("failed", em.value());
+            rt.say("{s} signing → done ({s})", .{ short(a, thread), verdict });
+            return .{ .end = try rt.doneEnd(a, res.value()) };
         }
-        try u.put("end", end.value());
-        const uc = try rt.store.chainAppend(a, s, u.value());
-        rt.say("{s} signing → {s} ({s})", .{ short(a, s), state, verdict });
-        try rt.threadFactOut(a, ctx, s, uc);
-        try rt.rested(a, s);
-        try out.put("state", cbor.string(state));
-        return doneAnswer(a, out.value());
+        if (!std.mem.startsWith(u8, method, "kernel.")) return error.NoSuchOperation;
+        const op = method["kernel.".len..];
+        const row = dispatch.rowOf(door.get("row") orelse .null) orelse return error.BadEntry;
+        const ans = try rt.kernelOp(a, op, payload, Value.bytesOf(door.get("principal")), row, by);
+        return .{ .end = try rt.doneEnd(a, try ans.value(a)) };
     }
 
-    fn doneAnswer(a: std.mem.Allocator, done: Value) !Answer {
-        var m = cbor.MapBuilder.init(a);
-        try m.put("done", done);
-        return .{ .status = 200, .type = "application/cbor", .body = try cbor.encode(a, m.value()) };
-    }
-
-    /// Design 6: a signing thread opened (the step that launched it ended) — no program runs. Its
-    /// request for the host is stated: the fact `kernel/sign/<the thread>` {thread} (log.zig
-    /// signFact: a pointer to the origin, whose `sign` is the frame), at a step number of its own,
-    /// position 0, and set going through the one launching path as any fact. It waits with no update (the
-    /// `unstepped` range) until its answer's entry ends it (signAnswer).
-    fn signOut(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, ctx: Ctx) !void {
-        if ((try rt.tipOf(a, origin)) != null) return;
-        const f = try logm.signFact(a, origin);
-        const version = Version{ .tick = (try rt.store.lastStep()) + 1, .i = 0 };
-        const c = try rt.store.stateFact(a, f.name, f.record, version);
-        rt.say("{s} signing: asked ({s})", .{ short(a, origin), f.name });
-        _ = try rt.launchFor(a, ctx, .{ .cid = c, .name = f.name, .version = version }, null);
-    }
-
-    // ------------------------------------------------------------ facts (0.5.2: on)
-
-    /// The facts a step stated (its `emitted`: what it stated, and the service requests it made,
-    /// `srv`), in order: each set going through the one launching path (launchFor: every
-    /// subscription to its name), its name and content link from the list item (no block read). A
-    /// function of the update and the state, so replay steps the same threads. Nothing is handed to
-    /// the host: its store indexes what the write saves. Each fact's version is in `update`, the
-    /// step's own update, never the thread's tip: #148, the update's step number (`ord`) and the
-    /// item's OWN position in its `emitted` (its index + 1; 0 is the step's own statement) —
-    /// `emitted` here is that list, whole and in order (`stepBody` lists `st.facts` on the update and
-    /// returns the same slice), so a content listed twice in one step (a fact stated again,
-    /// `listFact`) has two versions. No version when the update is no thread run's (no `ord`, or
-    /// `ord <= 0`).
-    fn deliver(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, update: []const u8, emitted: []const program.PendingFact) !void {
-        const u = try rt.getOrNotFound(a, update);
-        const ord: i128 = if (Value.intOf(u.get("ord"))) |o| (if (o > 0) o else return) else return;
-        for (emitted, 0..) |f, k| {
-            if (rt.stopped) return;
-            _ = try rt.launchFor(a, ctx, .{ .cid = f.record, .name = f.name, .version = .{ .tick = @intCast(ord), .i = @intCast(k + 1) } }, null);
+    /// The genesis applied (kernel.genesis): the route table's seed, the system tree, an image's
+    /// installed apps (`<app>/app`), the starting grants, call permissions and kernel services.
+    fn genesisApply(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, by: heads.By) !void {
+        const gc = Value.cidOf(ctx.e.get("genesis")) orelse return error.BadEntry;
+        const bytes = (try rt.store.bytes(rt.life.allocator(), gc)) orelse return error.NotFound;
+        const g = cbor.decode(rt.life.allocator(), bytes) catch return error.Cbor;
+        if (!logm.isGenesis(g)) return rt.failf(a, "the genesis record is malformed", .{});
+        rt.genesis = g;
+        _ = try dispatch.open(a, rt.store);
+        const rows = g.get("routes").?.array;
+        for (rows) |r| _ = try dispatch.apply(a, rt.store, "add", r, .{ .thread = by.thread, .input = by.input, .at = by.at });
+        // A system tree (issue #4): the loader pre-filled its objects; `main` starts there.
+        if (Value.cidOf(g.get("tree"))) |tree| {
+            if (!(try rt.store.has(tree))) return rt.failf(a, "the genesis tree {s} is not in the store", .{fmtCid(a, tree)});
+            _ = try heads.advanceHead(a, rt.store, "main", tree, by);
+            rt.say("genesis: main → {s} (system tree)", .{short(a, tree)});
         }
+        // #141: an image's installed apps — `<app>/app` (the app record) — their records pre-filled by the loader.
+        if (g.get("heads")) |hs| for (hs.map) |h| {
+            const root = Value.cidOf(h.value).?;
+            if (!(try rt.store.has(root))) return rt.failf(a, "the genesis head {s}'s record {s} is not in the store", .{ h.key, fmtCid(a, root) });
+            _ = try heads.advanceHead(a, rt.store, h.key, root, by);
+            rt.say("genesis: {s} → {s}", .{ h.key, short(a, root) });
+        };
+        // The starting grants (who builds the image decides what they hold).
+        var granted: usize = 0;
+        if (g.get("grants")) |gs| for (gs.map) |e2| for (e2.value.array) |k| {
+            if (try grants.apply(a, rt.store, "add", e2.key, Value.bytesOf(k).?, by)) granted += 1;
+        };
+        // Call permissions (grants.zig): the genesis's approvals and kernel services, written at birth like any grant.
+        if (g.get("calls")) |cs| if (cs == .map) for (cs.map) |byc| if (byc.value == .map) for (byc.value.map) |byt| {
+            if (Value.str(byt.value)) |nm| {
+                _ = try grants.applyCalls(a, rt.store, "add", byc.key, byt.key, nm, by);
+            } else if (byt.value == .array) for (byt.value.array) |x| if (Value.str(x)) |nm| {
+                _ = try grants.applyCalls(a, rt.store, "add", byc.key, byt.key, nm, by);
+            };
+        };
+        if (g.get("services")) |sv| if (sv == .map) for (sv.map) |se| if (se.value == .array) for (se.value.array) |x| if (Value.str(x)) |svc| {
+            _ = try grants.applyService(a, rt.store, "add", se.key, svc, by);
+        };
+        rt.say("genesis: {s}, {d} routes, {d} grant{s}{s}", .{ Value.str(g.get("handle")).?, rows.len, granted, if (granted == 1) "" else "s", if (grants.hasRoot(try grants.load(a, rt.store))) "" else " (no root)" });
     }
 
-    /// Design 2e: a fact stated in the instance — an app's (a step's `state`), or the kernel's (an
-    /// admitted entry's `kernel/request/…`, a thread's `kernel/thread/…`): its content's CID, its
-    /// name, its version.
+    // ------------------------------------------------------------ facts heard (0.5.2: on)
+
+    /// Design 2e: a fact stated in the instance: its content's CID, its name, its version.
     const Fact = struct { cid: []const u8, name: []const u8, version: Version };
 
-    /// Design 2e: an admitted entry's answerer — its route's handler ("<app>.<class>"), the arrival
-    /// its opening record holds, without `at` (a request's {request: <link>}; a delivery's {firing:
-    /// {name, value: <link>}}), and the entry's line text.
-    const Answerer = struct { handler: []const u8, arrival: Value, what: []const u8 };
+    /// A step's statements heard (P-B: every one, alike): position 0 — `kernel/step` and
+    /// `kernel/thread/<its thread>`, the step's record — then its `stated`, in order; each sets going
+    /// every subscription to its name (launchFor). A function of the record and the state, so a
+    /// replay steps the same threads.
+    fn hear(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, s: Step) !void {
+        const t = Value.cidOf(s.rec.get("thread")) orelse return error.BadStep;
+        const v0 = Version{ .tick = s.tick, .i = 0 };
+        try rt.launchFor(a, ctx, .{ .cid = s.cid, .name = logm.STEP_FACT, .version = v0 });
+        try rt.launchFor(a, ctx, .{ .cid = s.cid, .name = try logm.threadFactName(a, t), .version = v0 });
+        const st = s.rec.get("stated") orelse return;
+        if (st != .array) return error.BadStep;
+        for (st.array, 0..) |x, k| {
+            if (rt.stopped) return;
+            const it = logm.itemOf(x) orelse return error.BadStep;
+            try rt.launchFor(a, ctx, .{ .cid = it.value, .name = it.name, .version = .{ .tick = s.tick, .i = @intCast(k + 1) } });
+        }
+    }
 
-    /// Design 2e: THE launching path. Under the entry `ctx`, in this order: the answerer, when there
-    /// is one (an admitted entry's route's handler: its thread is the entry's thread, its origin
-    /// marked `answers: <the entry>`, saved with it), then — when a fact was stated — every
-    /// subscription to the fact's name (an `on` a step made, on.zig: a class started on {firing:
-    /// {name, value: <the content's link>}}) in the order they were made, each a reaction with no claim on the
-    /// answer. The answerer's thread, or null (none; or its handler names no program of its app now:
-    /// nothing runs for it).
-    fn launchFor(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, fact: ?Fact, answerer: ?Answerer) !?[]const u8 {
-        var answered: ?[]const u8 = null;
-        if (answerer) |x| if (try resolveFn(a, rt.store, x.handler)) |f| {
-            const t = try rt.launchOne(a, ctx, f.program, f.func, x.arrival, null, ctx.cid);
-            rt.say("{s} → {s} {s}", .{ x.what, x.handler, short(a, t) });
-            answered = t;
-        } else rt.say("{s}: {s} names no program of its app now; recorded, no answerer", .{ x.what, x.handler });
-        const f = fact orelse return answered;
+    /// Design 2e: every subscription to the fact's name (an `on` a step made, on.zig: a class
+    /// started on {firing: {name, value: <the content's link>}}), in the order they were made, under
+    /// the entry `ctx`.
+    fn launchFor(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, f: Fact) !void {
         for (try rt.store.subscribers(a, f.name)) |sub| {
-            if (rt.stopped) return answered;
+            if (rt.stopped) return;
             const ps = try onm.programsOf(a, rt.store, sub.app);
             const prog = (if (ps) |x| if (x == .map) Value.cidOf(x.get(sub.role)) else null else null) orelse {
                 rt.say("event {s} {s}: app {s} names no program {s} now; nothing runs", .{ f.name, short(a, f.cid), sub.app, sub.role });
@@ -2016,33 +2058,34 @@ pub const Runtime = struct {
             };
             var arrival = cbor.MapBuilder.init(a);
             try arrival.put("firing", try firingLink(a, f.name, f.cid));
-            // D15: the origin names the version of the statement that fired it — two listings of one
-            // content under one entry (by one thread or two) are two threads.
-            const t = try rt.launchOne(a, ctx, prog, sub.func, arrival.value(), try storem.versionValue(a, f.version), null);
+            // D15: the opening names the version of the statement that fired it — two listings of
+            // one content under one entry (by one thread or two) are two threads.
+            const t = try rt.launchOne(a, ctx, prog, sub.func, arrival.value(), try storem.versionValue(a, f.version));
             rt.say("event {s} {s} → {s}.{s} {s}", .{ f.name, short(a, f.cid), sub.app, sub.func, short(a, t) });
         }
-        return answered;
     }
 
-    /// A thread of `prog`'s class `class` on `arrival` (links, without `at`: its first step's is the
-    /// entry's time; runtime stage B, objects: no `launchedBy` — the arrival's link names what it
-    /// was started on) (`version`: a firing's, the statement that fired it) under the entry `ctx`
-    /// (`answers`: the entry it answers, the answerer's mark), opened and stepped — unless it has
-    /// stepped already (the same origin met again: a redo of a dropped write). Its origin's CID.
-    fn launchOne(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, prog: []const u8, class: []const u8, arrival: Value, version: ?Value, answers: ?[]const u8) ![]const u8 {
-        var origin = cbor.MapBuilder.init(a);
-        try origin.put("kind", cbor.string("thread"));
-        try origin.put("program", cbor.cidv(prog));
-        try origin.put("class", cbor.string(class));
-        try origin.put("arrival", arrival);
-        if (version) |v| try origin.put("version", v);
-        if (answers) |e| try origin.put("answers", cbor.cidv(e));
-        try origin.put("input", cbor.cidv(ctx.cid));
-        try origin.put("at", cbor.int(logm.stampOf(ctx.e.get("time")).?.ms()));
-        const t = try rt.store.chainOpen(a, origin.value());
-        if (try rt.store.chainTip(a, t)) |tip| if (!std.mem.eql(u8, tip, t)) return t;
-        try rt.run(a, t);
+    /// A thread of `prog`'s class `class` on `arrival` (links; `version`: the statement that fired
+    /// it) under the entry `ctx`, its opening put and its first step run — unless it is a thread
+    /// already (a `kernel/thread/<it>` statement: the same opening met again). Its opening's CID.
+    fn launchOne(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, prog: []const u8, class: []const u8, arrival: Value, version: ?Value) ![]const u8 {
+        var o = cbor.MapBuilder.init(a);
+        try o.put("kind", cbor.string("thread"));
+        try o.put("program", cbor.cidv(prog));
+        try o.put("class", cbor.string(class));
+        try o.put("arrival", arrival);
+        if (version) |v| try o.put("version", v);
+        try o.put("input", cbor.cidv(ctx.cid));
+        const t = try rt.store.put(a, o.value());
+        try rt.runNew(a, t, ctx);
         return t;
+    }
+
+    /// A thread with no step yet (a launched one, a subscription's): its first step, under `ctx`.
+    /// One with a step already: nothing (met again).
+    fn runNew(rt: *Runtime, a: std.mem.Allocator, t: []const u8, ctx: Ctx) !void {
+        if ((try rt.lastStepOf(a, t)) != null) return;
+        try rt.step(a, t, ctx, null);
     }
 
     /// Runtime stage B (objects): a firing as a thread's opening record holds it, {name, value:
@@ -2106,8 +2149,15 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ threads
 
+    /// The program an opening names; an opening that names none (a row whose handler named no
+    /// program of its app when its entry was committed) fails its handler step with today's words.
     fn programOf(rt: *Runtime, a: std.mem.Allocator, o: Value) !Value {
-        const pc = Value.cidOf(o.get("program")) orelse return rt.failf(a, "program {s} is not a program record in this store", .{"undefined"});
+        const pc = Value.cidOf(o.get("program")) orelse {
+            const e = rt.store.getOpt(a, Value.cidOf(o.get("answers")) orelse "") orelse return rt.failf(a, "the thread's opening names no program", .{});
+            const row = dispatch.rowOf((e.get("door") orelse @as(Value, .null)).get("row") orelse .null);
+            const h = (if (row) |r| r.handler else null) orelse return rt.failf(a, "the row has no handler", .{});
+            return rt.failf(a, "{s}: no such function", .{h});
+        };
         const p = rt.store.getOpt(a, pc);
         if (!programs.isProgram(p)) return rt.failf(a, "program {s} is not a program record in this store", .{short(a, pc)});
         return p.?;
@@ -2124,72 +2174,44 @@ pub const Runtime = struct {
         return code.get("wasm") != null;
     }
 
-    /// Start a thread that has no updates yet: its first step, under the entry it was launched by;
-    /// a signing thread's request stated (design 6, signOut).
-    fn run(rt: *Runtime, a: std.mem.Allocator, origin: []const u8) anyerror!void {
-        const o = try rt.getOrNotFound(a, origin);
-        const input = Value.cidOf(o.get("input")).?;
-        const ctx = Ctx{ .cid = input, .e = try rt.getOrNotFound(a, input) };
-        if (logm.isSignOrigin(o)) return rt.signOut(a, origin, ctx);
-        try rt.step(a, origin, ctx, null);
-    }
-
-    /// A thread the last process left with no update (launched, its first step never ended): stepped
-    /// now. A waiting thread waits for what its wait names; a signing thread (design 6) for its answer —
-    /// its request is a saved fact, `kernel/sign/<the thread>`, which the host's store indexed.
-    fn resume_(rt: *Runtime, a: std.mem.Allocator, origin: []const u8) !void {
-        const o = try rt.getOrNotFound(a, origin);
-        if ((try rt.tipOf(a, origin)) != null) return;
-        if (logm.isSignOrigin(o)) return;
-        const p = rt.programOf(a, o) catch return;
-        rt.say("{s} {s}: stepping (interrupted before its first step ended)", .{ short(a, origin), Value.str(p.get("name")).? });
-        try rt.run(a, origin);
-    }
-
-    /// A thread came to rest for good: every thread waiting on it whose wait is now ALL IN — every
-    /// thread the wait names at rest (the awaits index: the waiting tips' `end.wait`) — continues,
-    /// once, with {continuation: {outcomes}} in the wait's order, under the entry that brought this
-    /// one, the last of them, to rest.
+    /// A thread ended (done or failed): every thread that stated it waits on it
+    /// (`kernel/await/<it>`), whose latest end still waits on it and whose wait is now ALL IN —
+    /// every thread it names ended — continues, once, with {continuation: {outcomes}} in the wait's
+    /// order, under the entry that ended this one.
     fn rested(rt: *Runtime, a: std.mem.Allocator, child: []const u8) anyerror!void {
-        const waiters = try rt.store.awaiting(a, child);
-        if (waiters.len == 0) return;
-        const ct = (try rt.tipOf(a, child)) orelse return;
-        if (!stateIs(ct, "finished") and !stateIs(ct, "errored")) return;
-        const ic = Value.cidOf(ct.get("input")) orelse return error.NotFound;
-        const driver = Ctx{ .cid = ic, .e = try rt.getOrNotFound(a, ic) };
-        for (waiters) |t| {
+        const cl = (try rt.lastStepOf(a, child)) orelse return;
+        const k = endKind(cl.rec);
+        if (k != .done and k != .failed) return;
+        const rows = try rt.store.events(a, .{ .name = try logm.awaitFactName(a, child) });
+        if (rows.len == 0) return;
+        const driver = try rt.ctxOf(a, cl.rec);
+        for (rows) |r| {
             if (rt.stopped) return;
-            const tip = rt.tipOf(a, t) catch null orelse continue;
-            if (!stateIs(tip, "waiting") or !cidIn(waitOf(tip), child)) continue;
-            const cont = (try rt.allIn(a, tip)) orelse continue;
-            rt.say("{s} → {s} (all it waits on are in)", .{ short(a, child), short(a, t) });
-            try rt.step(a, t, driver, cont);
+            const w = r.record;
+            const wl = (try rt.lastStepOf(a, w)) orelse continue;
+            if (endKind(wl.rec) != .wait or !cidIn(waitOf(wl.rec), child)) continue;
+            const cont = (try rt.allIn(a, wl.rec)) orelse continue;
+            rt.say("{s} → {s} (all it waits on are in)", .{ short(a, child), short(a, w) });
+            try rt.step(a, w, driver, cont);
         }
     }
 
-    /// The threads a waiting tip's wait names (`end.wait`).
-    fn waitOf(tip: Value) ?Value {
-        const end = tip.get("end") orelse return null;
-        return end.get("wait");
-    }
-
-    /// When every thread the waiting tip's wait names is at rest: the continuation, {continuation:
+    /// When every thread the waiting step's end names has ended: the continuation, {continuation:
     /// {outcomes}}, each thread's {value: <its done value>} or {failed: {kind, message}}, in the
-    /// wait's order. Null: not all in. Read from the threads' tips only.
-    fn allIn(rt: *Runtime, a: std.mem.Allocator, tip: Value) !?Value {
-        const w = waitOf(tip) orelse return null;
+    /// wait's order (read by the ends' links). Null: not all in.
+    fn allIn(rt: *Runtime, a: std.mem.Allocator, rec: Value) !?Value {
+        const w = waitOf(rec) orelse return null;
         if (w != .array or w.array.len == 0) return null;
         const outs = try a.alloc(Value, w.array.len);
         for (w.array, outs) |x, *o| {
             const c = Value.cidOf(x) orelse return null;
-            const ct = (rt.tipOf(a, c) catch return null) orelse return null;
-            const end = ct.get("end") orelse @as(Value, .null);
+            const cl = (try rt.lastStepOf(a, c)) orelse return null;
             var m = cbor.MapBuilder.init(a);
-            if (stateIs(ct, "finished")) {
-                try m.put("value", end.get("done") orelse .null);
-            } else if (stateIs(ct, "errored")) {
-                try m.put("failed", end.get("failed") orelse .null);
-            } else return null;
+            switch (endKind(cl.rec)) {
+                .done => try m.put("value", try rt.endValue(a, cl.rec, "done")),
+                .failed => try m.put("failed", try rt.endValue(a, cl.rec, "failed")),
+                else => return null,
+            }
             o.* = m.value();
         }
         var c = cbor.MapBuilder.init(a);
@@ -2199,7 +2221,7 @@ pub const Runtime = struct {
         return m.value();
     }
 
-    // ------------------------------------------------------------ program steps
+    // ------------------------------------------------------------ steps
 
     const StepState = struct {
         rt: *Runtime,
@@ -2217,10 +2239,9 @@ pub const Runtime = struct {
         /// The program running now (the thread's, and under it each in-VM callee): its write scope.
         progs: std.array_list.Managed(Running),
         /// The facts the step stated (`state`, `stateId`, `srv`), in order — each {name, its position
-        /// in the step (index + 1), its content's CID}: listed on its update (`emitted`, items {name, value}) when it ends
-        /// without error, and what the step's `facts` reads see beside the index (program.zig
-        /// eventsRows). A name's fact is listed again when its latest in this step is another
-        /// content (`listFact`).
+        /// in the step (index + 1), its content's CID}: its record's `stated` when it ends without
+        /// error, and what the step's `facts` reads see beside the index (program.zig eventsRows).
+        /// A name's fact is listed again when its latest in this step is another content (`listFact`).
         facts: std.array_list.Managed(program.PendingFact),
         /// The same by name: name → indices into `facts`, in order.
         fact_names: std.StringHashMap(std.ArrayListUnmanaged(u32)),
@@ -2229,8 +2250,8 @@ pub const Runtime = struct {
         /// included: one StepState), and every content this step itself stated. `stateId` takes these
         /// only. Built from what the step was handed: no index, no store lookup.
         handed: std.StringHashMap(void),
-        /// 0.8.0: the instance's step number this step's update takes (its facts' version `tick`).
-        ord: i64,
+        /// The step's tick (its statements' version `tick`).
+        tick: i64,
         /// 0.5.2: the `on` / `off` calls the step made, in order (on.zig): kept when it ends without error.
         ons: std.array_list.Managed(OnCall),
         /// For in-VM calls (#40): the step's host and services, and how deep the calls nest.
@@ -2243,75 +2264,95 @@ pub const Runtime = struct {
         return @ptrCast(@alignCast(imp.host.ctx));
     }
 
-    /// One step of the thread `origin` under the entry `ctx`: its first (`start` on the origin's
-    /// arrival) when `cont` is null, else the method its wait named on the continuation `cont`
-    /// ({continuation: {outcomes}}). Then what it stated is set going, what it launched runs, and,
-    /// ended waiting, it continues at once when all its wait names are in already (Q-T4).
-    fn step(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, ctx: Ctx, cont: ?Value) anyerror!void {
-        if (rt.stepping.contains(origin) or rt.stopped) return;
-        const key = try rt.gpa.dupe(u8, origin);
+    /// The method a thread's next step runs: its first — `start` (a program's), `kernel.sign` (a
+    /// signing thread's) — or the one its latest end names: continue now, or, waiting for threads,
+    /// on the continuation `cont`. Null: it does not step now (ended, waiting for an answer from
+    /// outside, waiting without its continuation).
+    fn nextMethod(rt: *Runtime, a: std.mem.Allocator, t: []const u8, prev: ?Step, cont: ?Value) !?[]const u8 {
+        const p = prev orelse return if (logm.isSignOrigin(try rt.getOrNotFound(a, t))) "kernel.sign" else "start";
+        return switch (endKind(p.rec)) {
+            .now => endMethod(p.rec),
+            .wait => if (cont != null) endMethod(p.rec) else null,
+            else => null,
+        };
+    }
+
+    /// One step of the thread `t` under the entry `ctx` (on the continuation `cont`, when its wait is
+    /// all in): the method its latest end names, an app's or the kernel's (`kernel.<act>`), run; its
+    /// record stated (`kernel/step`, `kernel/thread/<t>`, at the next tick); its statements heard;
+    /// what it launched run; ended, the threads waiting on it continued (rested); ended waiting
+    /// with its wait all in already, it continues at once (Q-T4). A step that fails — the program's
+    /// error, the kernel's — ends `failed`, alike.
+    fn step(rt: *Runtime, a: std.mem.Allocator, t: []const u8, ctx: Ctx, cont: ?Value) anyerror!void {
+        if (rt.stepping.contains(t) or rt.stopped) return;
+        const prev = try rt.lastStepOf(a, t);
+        const method = (try rt.nextMethod(a, t, prev, cont)) orelse return;
+        const key = try rt.gpa.dupe(u8, t);
         try rt.stepping.put(key, {});
-        var after_launched: []const []const u8 = &.{};
-        var after_emitted: []const program.PendingFact = &.{};
-        var after_update: []const u8 = "";
-        var after_rested = false;
-        var after_waiting = false;
-        // The step's fuel: one budget for the whole step, read from the genesis at its start.
+        const tick: i64 = (if (try rt.store.latestStep(a)) |l| l.tick else 0) + 1;
         var meter = engine.Meter.init(fuelPerStep(rt.genesis));
-        blk: {
+        const vars_in: ?[]const u8 = if (prev) |p| Value.cidOf(p.rec.get("vars")) else null;
+        var ran: Ran = undefined;
+        {
             defer {
                 _ = rt.stepping.remove(key);
                 rt.gpa.free(key);
             }
-            // 0.9.1: the step's wall-clock start, for its log line only.
             const t0: ?u64 = if (rt.peers.now_ns) |f| f(rt.peers.ctx) else null;
-            const r = rt.stepBody(a, origin, ctx, cont, &meter, t0) catch |err| {
+            last_error = "";
+            const body = if (std.mem.startsWith(u8, method, "kernel."))
+                rt.kernelStep(a, t, method, ctx)
+            else
+                rt.stepBody(a, t, method, vars_in, ctx, cont, tick, &meter, t0);
+            ran = body catch |err| blk: {
                 const exhausted = err == error.FuelExhausted;
                 const msg = if (exhausted) runner.FUEL_EXHAUSTED else if (err == error.Failed or err == error.Fatal) last_error else @errorName(err);
-                rt.say("{s} step failed{s}: {s}", .{ short(a, origin), try rt.timing(a, t0, &meter), msg });
-                var m = cbor.MapBuilder.init(a);
-                try m.put("state", cbor.string("errored"));
-                try m.put("input", cbor.cidv(ctx.cid));
-                try m.put("at", cbor.int(logm.stampOf(ctx.e.get("time")).?.ms()));
-                // 0.8.0: the instance's next step number, as any thread update the scheduler appends.
-                try m.put("ord", cbor.int((try rt.store.lastStep()) + 1));
-                try m.put("fuel", cbor.int(meter.used()));
-                var em = cbor.MapBuilder.init(a);
+                rt.say("{s} {s} step failed{s}: {s}", .{ short(a, t), method, try rt.timing(a, t0, &meter), msg });
                 // Out of fuel is stable (the same step burns the same fuel again): can't-do, never retried.
-                try em.put("kind", cbor.string(if (exhausted) "cant-do" else "blew-up"));
-                try em.put("message", cbor.string(msg));
-                var end = cbor.MapBuilder.init(a);
-                try end.put("failed", em.value());
-                try m.put("end", end.value());
-                after_update = rt.store.chainAppend(a, origin, m.value()) catch "";
-                after_rested = true;
-                break :blk;
+                break :blk .{ .end = try rt.failedEnd(a, if (exhausted) "cant-do" else "blew-up", msg), .fuel = meter.used() };
             };
-            after_launched = r.launched;
-            after_emitted = r.emitted;
-            after_update = r.update;
-            after_rested = r.rested;
-            after_waiting = r.waiting;
         }
-        // What the step stated is set going (its subscriptions).
-        if (after_emitted.len > 0 and !rt.stopped) try rt.deliver(a, ctx, after_update, after_emitted);
-        // Design 2d: the thread finished or errored — its fact (stated by the index with the update,
-        // after the step's own); design 2e: it steps the instance's `on` of it, as any fact.
-        if (after_rested and after_update.len > 0 and !rt.stopped) try rt.threadFactOut(a, ctx, origin, after_update);
-        // What it launched runs (the launcher does not wait for it).
-        for (after_launched) |c| try rt.run(a, c);
-        if (after_rested) try rt.rested(a, origin);
-        // Q-T4: a wait all in already — the threads it names at rest before it, or brought to rest
-        // by what it launched without its continuation having run — continues at once, in a fresh
-        // step under the same entry. Only while this step's update is still the tip.
-        if (after_waiting and !rt.stopped) if (try rt.store.chainTip(a, origin)) |tc| if (std.mem.eql(u8, tc, after_update)) {
-            if (try rt.allIn(a, try rt.getOrNotFound(a, tc))) |c| try rt.step(a, origin, ctx, c);
-        };
+        if (rt.stopped) return;
+        var rec = cbor.MapBuilder.init(a);
+        try rec.put("thread", cbor.cidv(t));
+        try rec.put("in", cbor.cidv(ctx.cid));
+        try rec.put("at", cbor.int(logm.stampOf(ctx.e.get("time")).?.ms()));
+        if (vars_in) |v| try rec.put("vars_in", cbor.cidv(v));
+        try rec.put("method", cbor.string(method));
+        try rec.put("stated", .{ .array = @constCast(ran.stated) });
+        const ls = try a.alloc(Value, ran.launched.len);
+        for (ran.launched, ls) |c, *x| x.* = cbor.cidv(c);
+        try rec.put("launched", .{ .array = ls });
+        if (ran.vars) |v| try rec.put("vars", cbor.cidv(v));
+        try rec.put("end", ran.end);
+        try rec.put("fuel", cbor.int(@as(i64, @intCast(ran.fuel))));
+        if (ran.stderr) |s| try rec.put("stderr", cbor.cidv(s));
+        const r = rec.value();
+        const at = try rt.store.stepPut(a, r);
+        if (at.tick != tick) return error.TickMoved;
+        const s = Step{ .cid = at.cid, .rec = r, .tick = at.tick };
+        // What the step stated is heard (its subscriptions); what it launched runs (the launcher
+        // does not wait for it); ended, its waiters continue.
+        try rt.hear(a, ctx, s);
+        for (ran.launched) |c| {
+            if (rt.stopped) return;
+            try rt.runNew(a, c, ctx);
+        }
+        switch (endKind(r)) {
+            .done, .failed => try rt.rested(a, t),
+            // Q-T4: a wait all in already — the threads it names ended before it, or brought to
+            // end by what it launched — continues at once, in a fresh step under the same entry.
+            // Only while this step is still the thread's latest.
+            .wait => if (!rt.stopped) if (try rt.lastStepOf(a, t)) |l| if (std.mem.eql(u8, l.cid, at.cid)) {
+                if (try rt.allIn(a, r)) |c| try rt.step(a, t, ctx, c);
+            },
+            else => {},
+        }
     }
 
-    /// 0.8.0: a step's log line is a summary, bounded by construction: each list (emitted, launched,
+    /// 0.8.0: a step's log line is a summary, bounded by construction: each list (stated, launched,
     /// moved, awaits) shows its first LINE_LIST_MAX and its count, the program's stderr its first
-    /// LINE_TEXT_MAX bytes — the update record holds them all.
+    /// LINE_TEXT_MAX bytes — the step's record holds them all.
     const LINE_LIST_MAX = 8;
     const LINE_TEXT_MAX = 2048;
 
@@ -2326,8 +2367,6 @@ pub const Runtime = struct {
         while (k > 0 and k < s.len and (s[k] & 0xC0) == 0x80) k -= 1;
         return k;
     }
-
-    const After = struct { launched: []const []const u8, emitted: []const program.PendingFact = &.{}, update: []const u8 = "", rested: bool, waiting: bool = false };
 
     /// 0.9.1: a step line's ` · 12.3 ms · fuel 1234567` — the wall-clock time since `t0` (when the
     /// host gave a clock) and the fuel the step used. Text for the line only.
@@ -2367,37 +2406,24 @@ pub const Runtime = struct {
         return .{ .wait = .{ .fields = fields, .threads = ts, .method = method } };
     }
 
-    fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, ctx: Ctx, cont: ?Value, meter: *engine.Meter, t0: ?u64) anyerror!After {
+    /// An app's step: the thread's program run, `method` on its arrival — `start` on the opening's
+    /// (put together from the links it holds: openingArrival), else on the continuation — over the
+    /// vars the previous step left.
+    fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, method: []const u8, vars_in: ?[]const u8, ctx: Ctx, cont: ?Value, tick: i64, meter: *engine.Meter, t0: ?u64) anyerror!Ran {
         const o = try rt.getOrNotFound(a, origin);
         const prog = try rt.programOf(a, o);
         if (!hasWasm(prog)) return rt.failf(a, "not a wasm program", .{});
         const class = Value.str(o.get("class")) orelse return rt.failf(a, "the thread's origin names no class", .{});
-        const tip_cid = (try rt.store.chainTip(a, origin)).?;
-        // 0.8.0: the instance's step number this step's update takes (`ord`): the next one. Its facts
-        // are read in the step at that tick, and the index gives them the same.
-        const ord: i64 = (try rt.store.lastStep()) + 1;
         const time = logm.stampOf(ctx.e.get("time")).?;
         const at = time.ms();
         const g = rt.genesis.?;
 
-        // The method and its arrival: `start` on the origin's arrival (its first step), else the
-        // method the waiting tip names, on the continuation, over the tip's fields.
-        var method: []const u8 = "start";
-        var fields: ?[]const u8 = null;
         var arrival = cbor.MapBuilder.init(a);
         try arrival.put("at", cbor.int(at));
-        const first = std.mem.eql(u8, tip_cid, origin);
-        // Runtime stage B (objects): the first step's arrival is put together from the links the
-        // opening record holds (openingArrival).
-        const kind = if (first) try rt.openingArrival(a, o) else cont orelse return rt.failf(a, "a waiting thread continues only on its continuation", .{});
+        const kind = cont orelse try rt.openingArrival(a, o);
         if (kind != .map or kind.map.len != 1) return rt.failf(a, "the thread's arrival is not one of request, firing, launched, continuation", .{});
         try arrival.put(kind.map[0].key, kind.map[0].value);
-        if (!first) {
-            const tip = try rt.getOrNotFound(a, tip_cid);
-            if (!stateIs(tip, "waiting")) return rt.failf(a, "the thread is not waiting", .{});
-            method = Value.str((tip.get("end") orelse @as(Value, .null)).get("method")) orelse return rt.failf(a, "the waiting thread's tip names no method", .{});
-            fields = Value.bytesOf(tip.get("fields"));
-        }
+        const fields: ?[]const u8 = if (vars_in) |v| Value.bytesOf(try rt.getOrNotFound(a, v)) else null;
 
         var input = cbor.MapBuilder.init(a);
         try input.put("kind", cbor.string("step"));
@@ -2413,7 +2439,7 @@ pub const Runtime = struct {
         // The step's random (M3/D3): the entry, the thread and the step's tick, so two steps of one
         // thread under one entry draw different bytes.
         var nb: [8]u8 = undefined;
-        std.mem.writeInt(u64, &nb, @intCast(ord), .big);
+        std.mem.writeInt(u64, &nb, @intCast(tick), .big);
         var st = StepState{
             .rt = rt,
             .a = a,
@@ -2429,7 +2455,7 @@ pub const Runtime = struct {
             .facts = .init(a),
             .fact_names = .init(a),
             .handed = .init(a),
-            .ord = ord,
+            .tick = tick,
             .ons = .init(a),
         };
         // R3: the thread's own opening arrival link is taken on every step of it.
@@ -2481,13 +2507,13 @@ pub const Runtime = struct {
             else => return err,
         };
 
-        if (rt.stopped) return .{ .launched = &.{}, .rested = false };
-        // 0.8.0: an invariant, checked before anything of the step is written: no thread update was
-        // appended while its program ran (in-VM calls append none), so its update takes `ord`, the
-        // tick its facts were read at. Were it ever otherwise the step fails here, nothing written.
+        if (rt.stopped) return .{ .end = .null };
+        // 0.8.0: an invariant, checked before anything of the step is written: no step was stated
+        // while its program ran (in-VM calls state none), so its record takes `tick`, the tick its
+        // facts were read at. Were it ever otherwise the step fails here, nothing of it written.
         {
-            const now = try rt.store.lastStep();
-            if (now + 1 != ord) return rt.failf(a, "the instance's step number moved to {d} while step {d} ran: the version of its facts is not known", .{ now, ord });
+            const now: i64 = if (try rt.store.latestStep(a)) |l| l.tick else 0;
+            if (now + 1 != tick) return rt.failf(a, "the instance's tick moved to {d} while step {d} ran: the version of its facts is not known", .{ now, tick });
         }
         // The step's end (2.2): its output, or its failure — an exit that is not 0 (`failed`, the
         // last line of its stderr; a trap: `blew-up`), an output not of the shape, a wait that names
@@ -2522,59 +2548,46 @@ pub const Runtime = struct {
         }
         const errored = failure != null;
         const waiting = !errored and end_out == .wait;
-        const state: []const u8 = if (errored) "errored" else if (waiting) "waiting" else "finished";
-        // Q-T5: a failed step lands nothing — its launches, emits, head moves and `on` calls dropped.
+        // Q-T5: a failed step lands nothing — its launches, statements, head moves and `on` calls dropped.
         if (!errored) for (st.children.items) |c| {
-            _ = try rt.store.chainOpen(a, c);
+            _ = try rt.store.put(a, c);
         };
-        var head_updates = std.array_list.Managed([]const u8).init(a);
-        if (!errored) for (st.moves.items) |m| try head_updates.append(try heads.advanceHead(a, rt.store, m[0], m[1], .{ .thread = origin, .input = ctx.cid, .at = at }));
+        if (!errored) for (st.moves.items) |m| {
+            _ = try heads.advanceHead(a, rt.store, m[0], m[1], .{ .thread = origin, .input = ctx.cid, .at = at });
+        };
         // 0.5.2: the subscriptions the step made, in order (on.zig).
         if (!errored) for (st.ons.items) |c| {
             _ = try onm.apply(a, rt.store, c.op, c.name, c.app, c.role, c.func, .{ .thread = origin, .input = ctx.cid, .at = at });
         };
 
-        var end = cbor.MapBuilder.init(a);
-        var fields_out: ?[]const u8 = null;
+        var ran = Ran{ .end = .null, .fuel = meter.used() };
+        if (out.stderr.len > 0) ran.stderr = try rt.store.put(a, .{ .bytes = out.stderr });
         if (failure) |f| {
-            var em = cbor.MapBuilder.init(a);
-            try em.put("kind", cbor.string(f.kind));
-            try em.put("message", cbor.string(f.message));
-            try end.put("failed", em.value());
-        } else switch (end_out) {
-            .done => |d| {
-                try end.put("done", d.value);
-                fields_out = d.fields;
-            },
-            .wait => |w| {
-                const ts = try a.alloc(Value, w.threads.len);
-                for (w.threads, ts) |t, *x| x.* = cbor.cidv(t);
-                try end.put("wait", .{ .array = ts });
-                try end.put("method", cbor.string(w.method));
-                fields_out = w.fields;
-            },
-            .bad => unreachable,
+            ran.end = try rt.failedEnd(a, f.kind, f.message);
+        } else {
+            // Its statements: the facts it stated, in order, then one `kernel/await/<S>` for each
+            // thread its wait names, in the wait's order (the value: this thread's opening).
+            const waits: []const []const u8 = if (waiting) end_out.wait.threads else &.{};
+            const items = try a.alloc(Value, st.facts.items.len + waits.len);
+            for (st.facts.items, 0..) |f, i| items[i] = try logm.itemValue(a, .{ .name = f.name, .value = f.record });
+            for (waits, 0..) |s, i| items[st.facts.items.len + i] = try logm.itemValue(a, .{ .name = try logm.awaitFactName(a, s), .value = origin });
+            ran.stated = items;
+            ran.launched = st.launched.items;
+            switch (end_out) {
+                .done => |d| {
+                    ran.end = try rt.doneEnd(a, d.value);
+                    ran.vars = try rt.store.put(a, .{ .bytes = d.fields });
+                },
+                .wait => |w| {
+                    ran.end = try continueEnd(a, w.threads, w.method, null);
+                    ran.vars = try rt.store.put(a, .{ .bytes = w.fields });
+                },
+                .bad => unreachable,
+            }
         }
-        var u = cbor.MapBuilder.init(a);
-        try u.put("state", cbor.string(state));
-        try u.put("ord", cbor.int(ord));
-        try u.put("input", cbor.cidv(ctx.cid));
-        try u.put("at", cbor.int(at));
-        try u.put("fuel", cbor.int(meter.used()));
-        try u.put("method", cbor.string(method));
-        try u.put("end", end.value());
-        if (fields_out) |f| try u.put("fields", .{ .bytes = f });
-        if (!errored) {
-            const items = try a.alloc(Value, st.facts.items.len);
-            for (st.facts.items, items) |f, *x| x.* = try logm.itemValue(a, .{ .name = f.name, .value = f.record });
-            try u.put("emitted", .{ .array = items });
-        }
-        try u.put("launched", try cbor.cidArray(a, if (errored) &.{} else st.launched.items));
-        try u.put("heads", try cbor.cidArray(a, head_updates.items));
-        try u.put("stderr", .{ .bytes = out.stderr });
-        const uc = try rt.store.chainAppend(a, origin, u.value());
 
         // The log line.
+        const state: []const u8 = if (errored) "failed" else if (waiting) "waiting" else "done";
         var line = std.array_list.Managed(u8).init(a);
         const w = &line;
         try w.print("{s} {s} {s}.{s} → {s}", .{ short(a, origin), name, class, method, state });
@@ -2588,7 +2601,7 @@ pub const Runtime = struct {
             try w.appendSlice(" · launched ");
             try shortList(w, a, st.launched.items);
         }
-        if (head_updates.items.len > 0) {
+        if (!errored and st.moves.items.len > 0) {
             try w.appendSlice(" · moved ");
             for (st.moves.items[0..@min(st.moves.items.len, LINE_LIST_MAX)], 0..) |m, i| try w.print("{s}{s}→{s}", .{ if (i > 0) "," else "", m[0], short(a, m[1]) });
             if (st.moves.items.len > LINE_LIST_MAX) try w.print(",… ({d} in all)", .{st.moves.items.len});
@@ -2600,14 +2613,13 @@ pub const Runtime = struct {
         }
         // 0.9.1: the step's duration and fuel, before any program text, so always on the first line.
         try w.appendSlice(try rt.timing(a, t0, meter));
-        // 0.8.0: bounded (the line is a summary; the program's whole stderr is in the update).
+        // 0.8.0: bounded (the line is a summary; the program's whole stderr is in the record).
         const err_text = if (stderr_text.len > LINE_TEXT_MAX) try std.fmt.allocPrint(a, "{s}… ({d} bytes in all)", .{ stderr_text[0..utf8Floor(stderr_text, LINE_TEXT_MAX)], stderr_text.len }) else stderr_text;
         if (failure) |f| {
             try w.print(" · {s}", .{if (out.exit_code != 0) err_text else f.message});
         } else if (err_text.len > 0) try w.print(" · stderr: {s}", .{err_text});
         rt.say("{s}", .{line.items});
-
-        return .{ .launched = if (errored) &.{} else st.launched.items, .emitted = if (errored) &.{} else st.facts.items, .update = uc, .rested = !waiting, .waiting = waiting };
+        return ran;
     }
 
     // -------------------------------------------------- the program host (skein imports)
@@ -2650,8 +2662,7 @@ pub const Runtime = struct {
         try child.put("arrival", arrival.value());
         try child.put("launchedBy", cbor.cidv(st.origin));
         try child.put("input", cbor.cidv(st.entry));
-        try child.put("at", cbor.int(st.at));
-        try child.put("nonce", cbor.string(try std.fmt.allocPrint(a, "{d}.{d}", .{ st.ord, st.launched.items.len })));
+        try child.put("nonce", cbor.string(try std.fmt.allocPrint(a, "{d}.{d}", .{ st.tick, st.launched.items.len })));
         const c = cbor.cidOfValue(a, child.value()) catch return imp.failWith("launch: the value is not IPLD");
         try st.children.append(child.value());
         try st.launched.append(c);
@@ -2961,8 +2972,7 @@ pub const Runtime = struct {
         try child.put("sign", .{ .bytes = try a.dupe(u8, frame) });
         try child.put("launchedBy", cbor.cidv(st.origin));
         try child.put("input", cbor.cidv(st.entry));
-        try child.put("at", cbor.int(st.at));
-        try child.put("nonce", cbor.string(try std.fmt.allocPrint(a, "{d}.{d}", .{ st.ord, st.launched.items.len })));
+        try child.put("nonce", cbor.string(try std.fmt.allocPrint(a, "{d}.{d}", .{ st.tick, st.launched.items.len })));
         const c = cbor.cidOfValue(a, child.value()) catch return imp.failWith("the frame is not IPLD");
         try st.children.append(child.value());
         try st.launched.append(c);
@@ -3116,7 +3126,7 @@ pub const Runtime = struct {
             .bad => |why| return imp.failWith(why),
         };
         if (q.source != null) return imp.failWith("facts: source: a step reads only what its instance holds");
-        const pending: program.Pending = .{ .tick = st.ord, .facts = st.facts.items, .by_name = &st.fact_names };
+        const pending: program.Pending = .{ .tick = st.tick, .facts = st.facts.items, .by_name = &st.fact_names };
         const rows = program.eventsValueWith(a, st.rt.store, q, pending) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
         for (rows.array) |r| if (Value.cidOf(r.get("id"))) |c| try st.handed.put(c, {});
         return cbor.encode(a, rows) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
@@ -3530,7 +3540,9 @@ pub fn checkOutValue(a: std.mem.Allocator, out: Runtime.CheckOut) !?Value {
     return m.value();
 }
 
-/// A COMMIT's outcome as the host frame's value: {committed: {entry, state, thread?, answer?}} |
+/// A COMMIT's outcome as the host frame's value: {committed: {entry, state, thread?, answer?}} (the
+/// thread the entry opened, its state and, ended, its answer; an answer to a waiting thread opened
+/// none: no thread, no answer) |
 /// {refused: {status, code?, reason, principal?, fuel}} | {again: {kind: "store" | "slot"}} (design
 /// 2b-2, nothing written: "store" — a condition lost, check the arrival again, then commit; "slot" —
 /// another writer saved first, commit the same READY again). An invalid READY is the frame's error.
@@ -3570,13 +3582,12 @@ pub fn failedValue(a: std.mem.Allocator, entry: ?[]const u8) !Value {
     return m.value();
 }
 
-/// Design 2d: the response of a thread (the host's `answer` op, on a view): {state, answer?} —
-/// `answer` the handler's {status, type?, headers?, body} once it finished, a 500 with its error
-/// once it errored (answerOf); none while it waits.
+/// Design 2d: the response of a thread (the host's `answer` op, on a view): {answer?} — `answer` its
+/// done value, the handler's {status, type?, headers?, body}, once it ended done, a 500 with its
+/// error once it ended failed (answerOf); none while it has not ended.
 pub fn answerValue(rt: *Runtime, a: std.mem.Allocator, thread: []const u8) !Value {
     const r = try rt.answerOf(a, thread);
     var m = cbor.MapBuilder.init(a);
-    try m.put("state", cbor.string(r.state));
     if (r.answer) |ans| try m.put("answer", try ans.value(a));
     return m.value();
 }

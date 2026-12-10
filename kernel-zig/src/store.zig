@@ -14,7 +14,7 @@ pub const Rejected = enum {
     duplicate_outcome,
     out_of_order,
     /// The chain slice: a ping whose fact's version is not newer than the one its route took last
-    /// for that source and fact (the `taken` map, index.zig): a version is taken once per route, in order.
+    /// for that source and fact (its latest `kernel/taken/…`): a version is taken once per route, in order.
     already_taken,
     pub fn text(r: Rejected) []const u8 {
         return switch (r) {
@@ -30,11 +30,10 @@ pub const Rejected = enum {
 
 pub const AppendResult = union(enum) { ok: []u8, rejected: struct { reason: Rejected, message: []u8 } };
 
-/// A fact's version (stage S1): the instance's step number that stated it (`tick`: every thread
-/// update the scheduler appends takes the next one, its `ord`; so does a fact the kernel states
-/// with `stateFact`) and the statement's position in that step (`i`: 0 the step's own statement —
-/// the kernel's `kernel/thread/<T>`, `kernel/request/…`, `kernel/sign/…` — then 1, 2, … the facts
-/// the step stated, in the order stated). The order, `tick` then `i`; the event index's key tail.
+/// A fact's version: the tick of the step that stated it (every step takes the next one: the tick is
+/// the version of the latest `kernel/step`) and the statement's position in that step (`i`: 0 the
+/// step's own statement — its record under `kernel/step` and `kernel/thread/<T>` — then 1, 2, … what
+/// the step stated, its `stated`, in order). The order, `tick` then `i`; the event index's key tail.
 pub const Version = struct {
     tick: i64,
     i: i64,
@@ -72,9 +71,8 @@ pub const EventsQuery = struct {
     after_version: ?[]const u8 = null,
 };
 
-/// The chain slice: the version of a fact a ping took for its route (opaque bytes), and the entry
-/// that took it.
-pub const Taken = struct { version: []u8, entry: []u8 };
+/// The latest step (stage S2): its tick (the version of the latest `kernel/step`) and its record's CID.
+pub const StepAt = struct { tick: i64, cid: []u8 };
 
 /// One fact of another source (the chain slice): its name, its version (opaque bytes, the key's
 /// tail after `name ‖ 0`), its record's CID and the record's bytes (read through the source).
@@ -95,35 +93,28 @@ pub const VTable = struct {
     chainAppend: *const fn (ctx: *anyopaque, a: std.mem.Allocator, origin: []const u8, body: Value) anyerror![]u8,
     /// null: no such chain (NotFound).
     chainTip: *const fn (ctx: *anyopaque, a: std.mem.Allocator, origin: []const u8) anyerror!?[]u8,
-    /// Updates only, in seq order (without the origin). null: no such chain.
-    chainUpdates: *const fn (ctx: *anyopaque, a: std.mem.Allocator, origin: []const u8) anyerror!?[][]u8,
     logAppend: *const fn (ctx: *anyopaque, a: std.mem.Allocator, entry: Value) anyerror!AppendResult,
     logTip: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8,
-    logFrom: *const fn (ctx: *anyopaque, a: std.mem.Allocator, from: i64) anyerror![][]u8,
-    /// WP-K9: the entry at `n` — one lookup in the log map, never the log — or null.
-    logAt: *const fn (ctx: *anyopaque, a: std.mem.Allocator, n: i64) anyerror!?[]u8,
-    /// The entry whose unique key is `cid` (a signed request record: index.zig uniqueOf).
-    logByUnique: *const fn (ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8,
-    resting: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror![][]u8,
-    /// WP-K9: the resting threads whose tip has step number 0 — no update yet (or an update with no `ord`):
-    /// the ones `start` can step, in `resting`'s order, without reading every thread that rests.
-    unstepped: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror![][]u8,
-    awaiting: *const fn (ctx: *anyopaque, a: std.mem.Allocator, envelope: []const u8) anyerror![][]u8,
-    threads: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror![][]u8,
+    /// Stage S2: a step stated — its record put, and stated under `kernel/step` and
+    /// `kernel/thread/<its thread>` at (tick, 0), the tick the next after the latest step's, and each
+    /// of its `stated` items at (tick, 1..), in the open write. The record's CID and its tick.
+    stepPut: *const fn (ctx: *anyopaque, a: std.mem.Allocator, record: Value) anyerror!StepAt,
+    /// The latest step (this write's included), or null: none.
+    latestStep: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror!?StepAt,
+    /// The first step's record (the genesis is the first step), or null: none.
+    firstStep: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8,
     /// The tree a named head names, or null if it never moved.
     headTree: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8,
-    cursorGet: *const fn (ctx: *anyopaque) anyerror!i64,
-    /// Sets the cursor (an entry is processed); saved by the write's commit.
-    cursorSet: *const fn (ctx: *anyopaque, n: i64) anyerror!void,
-    /// THE WRITE (index.zig commit): the blocks, the entry saved or the entries processed and the
-    /// index changes since the last commit, all or nothing. error.PointerMoved: another writer moved
-    /// `log` (the slot) or `cursor` (the processor's position) first — nothing written; `reload`.
-    /// On an error the caller rolls back.
+    /// THE WRITE (index.zig commit): the blocks, the entry saved and the steps stated since the last
+    /// commit, all or nothing, held to the one guard (the latest `kernel/step` this writer read is
+    /// still the latest: else error.ConditionLost) and, a write that saves an entry, to `log` (another
+    /// writer moved it first: error.PointerMoved) — nothing written; `reload`. On an error the caller
+    /// rolls back.
     commit: *const fn (ctx: *anyopaque) anyerror!void,
     /// Nothing of the write since the last commit is written.
     rollback: *const fn (ctx: *anyopaque) void,
     /// Design 2b-2: the write dropped and the position the store holds taken in again (the `log`
-    /// tip, the processor's `cursor`): after a write another writer's move refused.
+    /// tip, the latest step): after a write the guard or another writer's move refused.
     reload: *const fn (ctx: *anyopaque) anyerror!void,
     /// 0.5.0: the event index read (index.zig `events`), newest last.
     events: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror![]EventRow,
@@ -137,20 +128,8 @@ pub const VTable = struct {
     /// The chain slice: the version of `fact` from `source` this instance last took at the event
     /// route `route` (a ping entry's door.read and its name) and the entry that took it; null: none
     /// taken there (plan-host-events.md section 9: the mark is per route).
-    taken: *const fn (ctx: *anyopaque, a: std.mem.Allocator, source: []const u8, fact: []const u8, route: []const u8) anyerror!?Taken,
     /// 0.5.2: the subscriptions to `name` exactly (index.zig `on`), in the order they were made.
     subscribers: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![]Subscriber,
-    /// 0.8.0: the greatest step number (`ord`) of any thread update so far, or of a fact stated
-    /// with `stateFact` (design 2e); 0: none.
-    lastStep: *const fn (ctx: *anyopaque) anyerror!i64,
-    /// Design 2e: a fact the kernel states with no thread update listing it (an admitted entry's,
-    /// when the entry is processed: log.zig requestFact) — its record put, its key in the event
-    /// index at `version` (whose step number `version.tick` the instance's step number then is), in
-    /// the open write. The record's CID.
-    stateFact: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, record: Value, version: Version) anyerror![]u8,
-    /// A rebuild under way (index.zig): the next entry the log holds beyond the index, into the
-    /// write (its processing the caller's, in the same write); false: none.
-    adoptTail: *const fn (ctx: *anyopaque) anyerror!bool,
     /// The open write is a rebuild's (scheduler.zig catchUp): its commit marks it a replay to the
     /// store (index.zig Backend.replay: no number, nothing reported).
     replay: *const fn (ctx: *anyopaque) void,
@@ -192,44 +171,23 @@ pub const Store = struct {
     pub fn chainTip(s: Store, a: std.mem.Allocator, origin: []const u8) !?[]u8 {
         return s.vt.chainTip(s.ctx, a, origin);
     }
-    pub fn chainUpdates(s: Store, a: std.mem.Allocator, origin: []const u8) !?[][]u8 {
-        return s.vt.chainUpdates(s.ctx, a, origin);
-    }
     pub fn logAppend(s: Store, a: std.mem.Allocator, entry: Value) !AppendResult {
         return s.vt.logAppend(s.ctx, a, entry);
     }
     pub fn logTip(s: Store, a: std.mem.Allocator) !?[]u8 {
         return s.vt.logTip(s.ctx, a);
     }
-    pub fn logFrom(s: Store, a: std.mem.Allocator, from: i64) ![][]u8 {
-        return s.vt.logFrom(s.ctx, a, from);
+    pub fn stepPut(s: Store, a: std.mem.Allocator, record: Value) !StepAt {
+        return s.vt.stepPut(s.ctx, a, record);
     }
-    pub fn logAt(s: Store, a: std.mem.Allocator, n: i64) !?[]u8 {
-        return s.vt.logAt(s.ctx, a, n);
+    pub fn latestStep(s: Store, a: std.mem.Allocator) !?StepAt {
+        return s.vt.latestStep(s.ctx, a);
     }
-    pub fn byUnique(s: Store, a: std.mem.Allocator, cid: []const u8) !?[]u8 {
-        return s.vt.logByUnique(s.ctx, a, cid);
-    }
-    pub fn resting(s: Store, a: std.mem.Allocator) ![][]u8 {
-        return s.vt.resting(s.ctx, a);
-    }
-    pub fn unstepped(s: Store, a: std.mem.Allocator) ![][]u8 {
-        return s.vt.unstepped(s.ctx, a);
-    }
-    pub fn awaiting(s: Store, a: std.mem.Allocator, envelope: []const u8) ![][]u8 {
-        return s.vt.awaiting(s.ctx, a, envelope);
-    }
-    pub fn threads(s: Store, a: std.mem.Allocator) ![][]u8 {
-        return s.vt.threads(s.ctx, a);
+    pub fn firstStep(s: Store, a: std.mem.Allocator) !?[]u8 {
+        return s.vt.firstStep(s.ctx, a);
     }
     pub fn headTree(s: Store, a: std.mem.Allocator, name: []const u8) !?[]u8 {
         return s.vt.headTree(s.ctx, a, name);
-    }
-    pub fn cursorGet(s: Store) !i64 {
-        return s.vt.cursorGet(s.ctx);
-    }
-    pub fn cursorSet(s: Store, n: i64) !void {
-        return s.vt.cursorSet(s.ctx, n);
     }
     pub fn commit(s: Store) !void {
         return s.vt.commit(s.ctx);
@@ -239,9 +197,6 @@ pub const Store = struct {
     }
     pub fn reload(s: Store) !void {
         return s.vt.reload(s.ctx);
-    }
-    pub fn adoptTail(s: Store) !bool {
-        return s.vt.adoptTail(s.ctx);
     }
     pub fn replay(s: Store) void {
         s.vt.replay(s.ctx);
@@ -255,16 +210,7 @@ pub const Store = struct {
     pub fn chainPart(s: Store, part: []const u8) !void {
         return s.vt.chainPart(s.ctx, part);
     }
-    pub fn taken(s: Store, a: std.mem.Allocator, source: []const u8, fact: []const u8, route: []const u8) !?Taken {
-        return s.vt.taken(s.ctx, a, source, fact, route);
-    }
     pub fn subscribers(s: Store, a: std.mem.Allocator, name: []const u8) ![]Subscriber {
         return s.vt.subscribers(s.ctx, a, name);
-    }
-    pub fn lastStep(s: Store) !i64 {
-        return s.vt.lastStep(s.ctx);
-    }
-    pub fn stateFact(s: Store, a: std.mem.Allocator, name: []const u8, record: Value, version: Version) ![]u8 {
-        return s.vt.stateFact(s.ctx, a, name, record, version);
     }
 };

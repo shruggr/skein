@@ -42,42 +42,43 @@ func (e *env) view(h string, fn func(c *pool.Call, ok func(kernel.Reply, error) 
 	}
 }
 
-// entry: one log entry, decoded, with its CID.
+// entry: one log entry, decoded, with its CID and its position in the log (the genesis 0).
 type entry struct {
-	id cid.Cid
-	m  map[string]any
+	id  cid.Cid
+	m   map[string]any
+	pos int64
 }
-
-func (x entry) n() int64 { n, _ := x.m["n"].(int64); return n }
 func (x entry) name() string {
 	s, _ := x.m["name"].(string)
 	return s
 }
 func (x entry) door() map[string]any { d, _ := x.m["door"].(map[string]any); return d }
 
-// entriesAfter: h's log entries with n > after, oldest first; and the chain is checked: each
-// entry's prev is the one before and n rises by one.
+// entriesAfter: h's log entries at positions > after (the genesis 0), oldest first, read from the
+// tip back by `prev` to the genesis; and the chain is checked: each entry's prev is the one before,
+// the first names none.
 func (e *env) entriesAfter(h string, after int64) []entry {
 	e.t.Helper()
-	var out []entry
+	var all []entry
 	e.view(h, func(c *pool.Call, ok func(kernel.Reply, error) any) {
 		tip := ok(c.Op("tip", nil))
 		for tip != nil {
 			m := ok(c.Op("get", tip.(cid.Cid))).(map[string]any)
-			x := entry{tip.(cid.Cid), m}
-			if x.n() <= after {
-				break
-			}
-			out = append(out, x)
+			all = append(all, entry{id: tip.(cid.Cid), m: m})
 			tip = m["prev"]
 		}
 	})
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
+	for i, j := 0, len(all)-1; i < j; i, j = i+1, j-1 {
+		all[i], all[j] = all[j], all[i]
 	}
-	for i := range out {
-		if i > 0 && (out[i].n() != out[i-1].n()+1 || !reflect.DeepEqual(out[i].m["prev"], out[i-1].id)) {
-			e.t.Fatalf("%s: the log is not one chain at n %d", h, out[i].n())
+	var out []entry
+	for i := range all {
+		all[i].pos = int64(i)
+		if i > 0 && !reflect.DeepEqual(all[i].m["prev"], all[i-1].id) || i == 0 && all[i].m["prev"] != nil {
+			e.t.Fatalf("%s: the log is not one chain at position %d", h, i)
+		}
+		if all[i].pos > after {
+			out = append(out, all[i])
 		}
 	}
 	return out

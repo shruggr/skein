@@ -117,6 +117,33 @@ func TestServiceToldInOrder(t *testing.T) {
 	})
 }
 
+// total: the sum of the counts.
+func total(by map[string]int) int {
+	n := 0
+	for _, k := range by {
+		n += k
+	}
+	return n
+}
+
+// lastTick: h's latest step's tick (its latest kernel/step), on a view.
+func (v *env) lastTick(h string) int64 {
+	v.t.Helper()
+	var tick int64
+	if err := v.h.Pool().View(context.Background(), h, func(c *pool.Call) error {
+		rows, _ := okv(v.t)(c.Op("events", map[string]any{"name": "kernel/step", "latest": true})).([]any)
+		if len(rows) != 1 {
+			v.t.Fatalf("no step of %s", h)
+		}
+		ver, _ := rows[0].(map[string]any)["version"].(map[string]any)
+		tick, _ = ver["tick"].(int64)
+		return nil
+	}); err != nil {
+		v.t.Fatal(err)
+	}
+	return tick
+}
+
 // ordered: an int64 as a fact's version holds it (big-endian, the sign bit flipped: key order is
 // number order).
 func ordered(b []byte) int64 { return int64(binary.BigEndian.Uint64(b) ^ 1<<63) }
@@ -136,14 +163,27 @@ func TestStockServices(t *testing.T) {
 				}
 				v := newEnv(t, b, o)
 				v.waitApp("sg")
+				tick := v.lastTick("sg")
 				waited(t, v.post("/@sg/fieldsrun-sign", waitFrame))
 				if withHook {
+					// Every step of both threads (stage S2), each told under kernel/thread/<its thread>:
+					// the waiting request's (its commit step, its start, its resumption) and its signing
+					// thread's (kernel.sign, the hand-in's commit step, kernel.sign.end).
+					since := func() map[string]int {
+						by := map[string]int{}
+						for _, f := range rec.facts("sg", front.ThreadFacts) {
+							if ordered(f.Version[:8]) > tick {
+								by[f.Name]++
+							}
+						}
+						return by
+					}
 					deadline := time.Now().Add(10 * time.Second)
-					for len(rec.facts("sg", front.ThreadFacts)) < 2 && time.Now().Before(deadline) {
+					for total(since()) < 6 && time.Now().Before(deadline) {
 						time.Sleep(10 * time.Millisecond)
 					}
-					if fs := rec.facts("sg", front.ThreadFacts); len(fs) != 2 {
-						t.Fatalf("the service's facts of threads: %+v", fs)
+					if by := since(); len(by) != 2 || total(by) != 6 {
+						t.Fatalf("the service's steps of threads: %v", by)
 					}
 				} else if len(rec.got) != 0 {
 					t.Fatal("a service not given was told")

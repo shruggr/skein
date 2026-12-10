@@ -117,8 +117,8 @@ func TestBoot(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := p.Job(context.Background(), "node", func(w *Writer) error {
-				if st := asMap(t, ok(t)(w.Op("state", nil))); st["cursor"] != int64(1) {
-					t.Errorf("%v", st)
+				if got := processedOf(t, w); got != 1 {
+					t.Errorf("processed %d", got)
 				}
 				return nil
 			}); err != nil {

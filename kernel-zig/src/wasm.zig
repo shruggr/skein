@@ -12,8 +12,8 @@
 //   skein_result() → ptr                            the last call's result bytes
 //   skein_args() → ptr                              16 × i64: a host call's arguments / result
 //   skein_open(store) → 0 | < 0                     a WRITER over the host's store `store`, at its `log`
-//                                                   pointer (WP-K1: genesis and cursor read, started; no
-//                                                   resume — skein_start does that); a store in an older
+//                                                   pointer (WP-K1: genesis read, started; nothing run —
+//                                                   skein_start does that); a store in an older
 //                                                   format is refused, not read
 //   skein_open_view(store) → 0 | < 0                a VIEW: read only, over the host's store `store` (a view
 //                                                   the host made: its reads at one snapshot); reads and
@@ -24,10 +24,11 @@
 //   skein_put_block(cid, n, bytes, n) → 0 | < 0     a block, checked against its CID (the loader's pre-fill;
 //                                                   written at once, in a write of its own)
 //   skein_get_block(cid, n) → n | -1                a block's bytes
-//   skein_start() → n                               resume what the last run left, then the step loop (the
-//                                                   drain); once per instance per host process
-//   skein_drain() → n                               process everything appended (the step loop)
-//   skein_state() → n                               dag-cbor {log, cursor}
+//   skein_start() → n                               catch up the log's entries beyond the latest step's,
+//                                                   then run what the latest step leaves due; once per
+//                                                   instance per host process
+//   skein_drain() → n                               run what the latest step leaves due (write 2)
+//   skein_state() → n                               dag-cbor {log}
 //   skein_call(frame, n) → n                        an op: {op, v} → {ok} | {error, rejected?} — tip get put has
 //                                                   putblock append head genesis routes check commit call
 //                                                   state rebuild (kernel-zig/README.md, "The host surface")
@@ -380,7 +381,8 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     if (r.failed) |err| for ([_][]const u8{ "append", "start", "drain", "rebuild" }) |w| {
         if (eq(u8, op, w)) return replyFailed(a, err);
     };
-    // Entry 0 appended and processed: one write, as boot makes it (a boot is not a request).
+    // Entry 0 appended with its commit step (write 1), then its genesis step run (write 2), as boot
+    // makes it (a boot is not a request).
     if (eq(u8, op, "append")) return switch (r.appendGenesis(a, v) catch |err| {
         if (r.failed != null) return replyFailed(a, err);
         return err;
@@ -413,8 +415,9 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         return reply(a, null, out.invalid, null);
     }
     if (eq(u8, op, "start")) {
-        // Once per instance per host process: resume the threads whose first step never ended, then
-        // process what is appended and not yet processed (WP-K1: the writer open does neither).
+        // Once per instance per host process: the log's entries beyond the latest step's committed and
+        // processed (a rebuild cut off), then what the latest step leaves due run (WP-K1: the writer
+        // open does neither).
         r.start() catch |err| {
             if (r.failed != null) return replyFailed(a, err);
             return err;
@@ -430,14 +433,14 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     }
     if (eq(u8, op, "rebuild")) {
         // R-c4: the index rebuilt from the log (the writer's; a store in this format with a log):
-        // the keys cleared in one write, then the log's entries, one write each (scheduler.zig).
+        // the keys cleared in one write, then the log's entries from `log` back by `prev`, two
+        // writes each (scheduler.zig catchUp).
         session.rebuild(se) catch |err| {
             if (se.rt.failed != null) return replyFailed(a, err);
             return err;
         };
         var m = cbor.MapBuilder.init(a);
         try m.put("log", cbor.optCid(try s.logTip(a)) orelse .null);
-        try m.put("cursor", cbor.int(try s.cursorGet()));
         return reply(a, m.value(), null, null);
     }
     if (eq(u8, op, "call")) {
@@ -456,15 +459,15 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     if (eq(u8, op, "state")) {
         var m = cbor.MapBuilder.init(a);
         try m.put("log", cbor.optCid(try s.logTip(a)) orelse .null);
-        try m.put("cursor", cbor.int(try s.cursorGet()));
         return reply(a, m.value(), null, null);
     }
     if (eq(u8, op, "answer")) {
         // Design 2d: the response of a thread (its CID; the id `kernel/thread/<id>` names) —
-        // {state, answer?}: the handler's answer once it finished, a 500 with its error once it
-        // errored (scheduler.zig answerOf); none while it waits. For the host serving its request.
+        // {answer?}: once its latest step ended, its answer (done: the handler's; failed: a 500 with
+        // its error; scheduler.zig answerOf); none while it has not. No such thread: no
+        // `kernel/thread/<id>` statement. For the host serving its request.
         const t = Value.cidOf(v) orelse return error.BadRequest;
-        if ((try s.chainTip(a, t)) == null) return reply(a, null, "answer: no such thread", null);
+        if ((try scheduler.Runtime.lastStepIn(a, s, t)) == null) return reply(a, null, "answer: no such thread", null);
         return reply(a, try scheduler.answerValue(r, a, t), null, null);
     }
     if (eq(u8, op, "events")) {

@@ -64,12 +64,9 @@ type failingStore struct {
 	moving bool
 }
 
-func (s *failingStore) Begin() error { s.moving = false; return s.Store.Begin() }
-
-func (s *failingStore) SetPointer(name string, c, expected []byte) error {
-	s.moving = true
-	return s.Store.SetPointer(name, c, expected)
-}
+// Begin: every batch is a write (stage S2: write 2 moves no pointer; its guard is the latest
+// kernel/step, held) — each is counted at its commit.
+func (s *failingStore) Begin() error { s.moving = true; return s.Store.Begin() }
 
 func (s *failingStore) Commit() error {
 	if s.moving {
@@ -150,7 +147,7 @@ func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing, *ec.Priv
 		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
 		g := put(map[string]any{"kind": "genesis", "identity": ik.PubKey().Compressed(), "handle": "a", "routes": waitRows, "heads": map[string]any{"next/app": app},
 			"services": map[string]any{"next": []any{"signer"}}})
-		if r, err := w.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}); err != nil || r.Error != "" {
+		if r, err := w.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": g}); err != nil || r.Error != "" {
 			t.Fatalf("append: %v %s", err, r.Error)
 		}
 		return nil
@@ -278,10 +275,10 @@ func awaiting(t *testing.T, ik *ec.PrivateKey, st cid.Cid) map[string]any {
 	return signedRecord(t, stranger, ik, "/awaitthread", st.Bytes())
 }
 
-// Design 2d (P6): a request that must wait registers, then reads its thread's fact (latest by name),
-// then waits. A waiter registered AFTER the fact was saved (told to the front's service with no waiter) still
-// answers, at once, from the fact: the thread's response by the kernel's `answer` op. One that waits
-// is woken when the fact's save is told. A failed thread's client gets its error through the fact (500).
+// Stage S2: a request that must wait registers, then reads its thread's answer (the kernel's `answer`
+// op), then waits. A waiter registered AFTER the thread's last step was saved (told to the front's
+// service with no waiter) still answers, at once. One that waits is woken by each step's save told,
+// and reads again. A failed thread's client gets its error (500); its latest step ends failed.
 func TestWaitThreadFact(t *testing.T) {
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
@@ -296,7 +293,7 @@ func TestWaitThreadFact(t *testing.T) {
 			if cm["state"] != "waiting" || !thread.Defined() {
 				t.Fatalf("%v", cm)
 			}
-			if w := serveRecord(f, answer); w.Code != 200 {
+			if w := serveRecord(f, answer); w.Code != 202 { // the signing thread's next step: no answer of its own
 				t.Fatalf("the hand-in: %d %s", w.Code, w.Body)
 			}
 			if f.Waiting() != 0 {
@@ -322,7 +319,7 @@ func TestWaitThreadFact(t *testing.T) {
 			if f.Waiting() != 1 {
 				t.Fatal("the request is not waiting")
 			}
-			if w := serveRecord(f, answer2); w.Code != 200 {
+			if w := serveRecord(f, answer2); w.Code != 202 {
 				t.Fatalf("the hand-in: %d %s", w.Code, w.Body)
 			}
 			select {
@@ -355,18 +352,17 @@ func TestWaitThreadFact(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			// {state} (runtime stage B, objects: the name is the row's): no hash since format 27 (the
-			// update is the thread's tip).
-			if _, named := fact["update"]; fact["state"] != "errored" || named || len(fact) != 1 {
-				t.Fatalf("the failed thread's fact: %v", fact)
+			// its latest step: the handler's, ending failed (a link to {kind, message})
+			if end, _ := fact["end"].(map[string]any); end["failed"] == nil || fact["thread"] != bt {
+				t.Fatalf("the failed thread's latest step: %v", fact)
 			}
 		})
 	}
 }
 
-// The not-processed case (design 2c) is unchanged by 2d: a COMMIT whose entry was saved (write 1)
-// and whose processing failed (write 2) answers 202 naming the entry; the next request's COMMIT
-// processes it first, and its thread's fact is stated then (no client waits on it).
+// The not-processed case (design 2c): a COMMIT whose entry was saved (write 1) and whose processing
+// failed (write 2) answers 202 naming the entry; the next request's COMMIT processes it first, and
+// its thread's handler step is stated then (no client waits on it).
 func TestWaitNotProcessed(t *testing.T) {
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
@@ -388,8 +384,19 @@ func TestWaitNotProcessed(t *testing.T) {
 					t.Fatalf("events: %v %s", err, r.Error)
 				}
 				rows, _ := dagcbor.Decode(r.OK)
-				if n := len(rows.([]any)); n != 2 {
-					t.Fatalf("%d facts of threads: want the leftover's and the next request's", n)
+				by := map[string]int{}
+				for _, x := range rows.([]any) {
+					by[x.(map[string]any)["name"].(string)]++
+				}
+				// the genesis's thread, the leftover's and the next request's: each its commit step
+				// and its handler's (kernel.genesis for the genesis)
+				if len(by) != 3 {
+					t.Fatalf("%v: want the genesis's, the leftover's and the next request's threads", by)
+				}
+				for name, n := range by {
+					if n != 2 {
+						t.Fatalf("%s: %d steps", name, n)
+					}
 				}
 				return nil
 			}); err != nil {

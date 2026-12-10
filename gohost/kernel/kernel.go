@@ -363,7 +363,7 @@ func (k *Kernel) Start() (Reply, error) { return k.frame(k.x("skein_start")) }
 // Drain: skein_drain.
 func (k *Kernel) Drain() (Reply, error) { return k.frame(k.x("skein_drain")) }
 
-// State: skein_state — {log, cursor}.
+// State: skein_state — {log}.
 func (k *Kernel) State() (Reply, error) { return k.frame(k.x("skein_state")) }
 
 // Op: skein_call with the frame {op, v}; v any dagcbor value (nil is null).

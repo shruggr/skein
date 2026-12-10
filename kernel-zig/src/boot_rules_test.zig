@@ -200,7 +200,7 @@ test "boot: the default image alone — its git tree, the five kernel rows, no a
     for ([_][]const u8{ "grants", "calls", "services", "heads", "defaults" }) |k| try testing.expect(p.genesis.get(k) == null);
     try testing.expect(logm.isGenesis(p.genesis));
     try testing.expect(logm.isLogEntry(p.entry));
-    try testing.expectEqual(@as(i128, 0), p.entry.get("n").?.int);
+    try testing.expect(p.entry.get("n") == null);
     try testing.expect(p.entry.get("prev").? == .null);
     try testing.expectEqualSlices(u8, p.genesis_cid, p.entry.get("genesis").?.cid);
     try testing.expectEqual(@as(usize, 0), p.apps.len);

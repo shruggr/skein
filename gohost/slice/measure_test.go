@@ -188,17 +188,14 @@ func TestCommitsMeasure(t *testing.T) {
 	})
 }
 
-// tipN: instance h's log tip's n.
+// tipN: instance h's log tip's position (the genesis 0; read from the tip back by `prev`).
 func (e *env) tipN(h string) int64 {
 	e.t.Helper()
-	var n int64
+	n := int64(-1)
 	e.view(h, func(c *pool.Call, ok func(kernel.Reply, error) any) {
-		tip := ok(c.Op("tip", nil))
-		if tip == nil {
-			return
+		for x := ok(c.Op("tip", nil)); x != nil; n++ {
+			x = ok(c.Op("get", x.(cid.Cid))).(map[string]any)["prev"]
 		}
-		m := ok(c.Op("get", tip.(cid.Cid))).(map[string]any)
-		n, _ = m["n"].(int64)
 	})
 	return n
 }

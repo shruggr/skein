@@ -132,10 +132,89 @@ func (r *recorder) emits(h string) []store.Fact {
 	return out
 }
 
-// facts: h's threads' facts `kernel/thread/<thread>` (design 2d), in order.
-func (r *recorder) facts(h string) []store.Fact {
+// facts: h's threads' steps `kernel/thread/<thread>` (stage S2: every step), in order.
+func (r *recorder) facts(h string) []store.Fact { return stepsIn(r.of(h)) }
+
+// lastStep: the latest step record of `thread` on a view of h (its latest kernel/thread/<thread>).
+func lastStep(t testing.TB, p *Pool, h string, thread cid.Cid) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := p.View(context.Background(), h, func(c *Call) error {
+		rows, _ := ok(t)(c.Op("events", map[string]any{"name": "kernel/thread/" + thread.String(), "latest": true})).([]any)
+		if len(rows) != 1 {
+			t.Fatalf("no step of %s", thread)
+		}
+		out = asMap(t, asMap(t, rows[0])["record"])
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// doneOf: a step record's done value (its end's link, read on a view of h).
+func doneOf(t testing.TB, p *Pool, h string, rec map[string]any) map[string]any {
+	t.Helper()
+	end := asMap(t, rec["end"])
+	var out map[string]any
+	if err := p.View(context.Background(), h, func(c *Call) error {
+		out = asMap(t, ok(t)(c.Op("get", end["done"])))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// stepInvariant (stage S2, ruling 8): on a view of h, kernel/step's ticks are 1..N with no gap;
+// every fact's tick has a step; each step's record is one block, under kernel/step and under
+// kernel/thread/<its thread> at the same version.
+func stepInvariant(t testing.TB, p *Pool, h string) {
+	t.Helper()
+	rowsOf := func(c *Call, q map[string]any) []map[string]any {
+		rs, _ := ok(t)(c.Op("events", q)).([]any)
+		out := make([]map[string]any, len(rs))
+		for i, r := range rs {
+			out[i] = asMap(t, r)
+		}
+		return out
+	}
+	tickOf := func(r map[string]any) int64 { return asMap(t, r["version"])["tick"].(int64) }
+	if err := p.View(context.Background(), h, func(c *Call) error {
+		steps := rowsOf(c, map[string]any{"name": "kernel/step"})
+		byTick := map[int64]map[string]any{}
+		for i, r := range steps {
+			if tk := tickOf(r); tk != int64(i+1) || asMap(t, r["version"])["i"] != int64(0) {
+				t.Fatalf("kernel/step %d at %v", i, r["version"])
+			}
+			byTick[tickOf(r)] = r
+		}
+		for _, prefix := range []string{"kernel/", "next/", "probe/"} {
+			for _, r := range rowsOf(c, map[string]any{"prefix": prefix}) {
+				st := byTick[tickOf(r)]
+				if st == nil {
+					t.Fatalf("%s at tick %d: no step", r["name"], tickOf(r))
+				}
+				name, _ := r["name"].(string)
+				if !strings.HasPrefix(name, "kernel/thread/") {
+					continue
+				}
+				th, _ := asMap(t, r["record"])["thread"].(cid.Cid)
+				if asMap(t, r["version"])["i"] != int64(0) || r["id"] != st["id"] || "kernel/thread/"+th.String() != name {
+					t.Fatalf("%s at %v: not its step's record (%v)", name, r["version"], st["id"])
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// stepsIn: the threads' steps (`kernel/thread/<thread>`) among fs, in order.
+func stepsIn(fs []store.Fact) []store.Fact {
 	var out []store.Fact
-	for _, f := range r.of(h) {
+	for _, f := range fs {
 		if strings.HasPrefix(f.Name, "kernel/thread/") {
 			out = append(out, f)
 		}
@@ -278,7 +357,7 @@ func makeInstanceWith(t testing.TB, p *Pool, h string, rows []any) progs {
 		probeApp := put(map[string]any{"kind": "app", "name": "probe", "programs": map[string]any{"probe": ps.probe}})
 		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "routes": rows,
 			"heads": map[string]any{"next/app": app, "probe/app": probeApp}})
-		ok(t)(w.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}))
+		ok(t)(w.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": g}))
 		return nil
 	})
 	if err != nil {
@@ -367,7 +446,7 @@ func committed(c Committed) map[string]any {
 	return x
 }
 
-// stateOf: {state, log, cursor} on a view of h.
+// stateOf: {log} on a view of h.
 func stateOf(t testing.TB, p *Pool, h string) map[string]any {
 	t.Helper()
 	var out map[string]any
@@ -378,6 +457,52 @@ func stateOf(t testing.TB, p *Pool, h string) map[string]any {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// opper: a Call or a Writer (their ops).
+type opper interface {
+	Op(op string, val any) (kernel.Reply, error)
+}
+
+// logLenOf: the log's length, from its tip back by `prev`.
+func logLenOf(t testing.TB, c opper) int64 {
+	t.Helper()
+	var n int64
+	for x := ok(t)(c.Op("tip", nil)); x != nil; n++ {
+		x = asMap(t, ok(t)(c.Op("get", x)))["prev"]
+	}
+	return n
+}
+
+// processedOf: the log's entries processed (stage S2: its length, less one while the latest
+// kernel/step — the tip entry's commit step — ends "continue now": its processing is due).
+func processedOf(t testing.TB, c opper) int64 {
+	t.Helper()
+	n := logLenOf(t, c)
+	rows, _ := ok(t)(c.Op("events", map[string]any{"name": "kernel/step", "latest": true})).([]any)
+	if len(rows) == 1 {
+		end, _ := asMap(t, asMap(t, rows[0])["record"])["end"].(map[string]any)
+		if cont, isCont := end["continue"].(map[string]any); isCont {
+			w, _ := cont["wait"].([]any)
+			if _, door := cont["from"]; len(w) == 0 && !door {
+				n--
+			}
+		}
+	}
+	return n
+}
+
+// processed: processedOf on a view of h.
+func processed(t testing.TB, p *Pool, h string) int64 {
+	t.Helper()
+	var n int64
+	if err := p.View(context.Background(), h, func(c *Call) error {
+		n = processedOf(t, c)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 // dump: the set's index keys and pointers as text, read through a writer of the store (committed).
@@ -403,13 +528,12 @@ func dump(t testing.TB, s store.Engine, set string) string {
 	return b.String()
 }
 
-// logLen: the log tip's n + 1.
+// logLen: the log's length (logLenOf on a view of h).
 func logLen(t testing.TB, p *Pool, h string) int64 {
 	t.Helper()
 	var n int64
 	if err := p.View(context.Background(), h, func(c *Call) error {
-		tip := ok(t)(c.Op("tip", nil)).(cid.Cid)
-		n = asMap(t, ok(t)(c.Op("get", tip)))["n"].(int64) + 1
+		n = logLenOf(t, c)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -486,12 +610,9 @@ type faultyStore struct {
 	moving bool
 }
 
-func (s *faultyStore) Begin() error { s.moving = false; return s.Store.Begin() }
-
-func (s *faultyStore) SetPointer(name string, c, expected []byte) error {
-	s.moving = true
-	return s.Store.SetPointer(name, c, expected)
-}
+// Begin: every batch is a write (stage S2: write 2 moves no pointer; its guard is the latest
+// kernel/step, held) — each is counted at its commit.
+func (s *faultyStore) Begin() error { s.moving = true; return s.Store.Begin() }
 
 func (s *faultyStore) Commit() error {
 	if s.moving {

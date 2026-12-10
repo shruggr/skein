@@ -3,9 +3,9 @@
 // the host's stores (skein_open, skein_open_view, skein_close); the kernel suite runs it natively over
 // an in-memory backend (runtime_test.zig).
 //
-// A WRITER is opened at the store's `log` pointer (index.zig): the genesis loaded, the cursor read, the
-// runtime started — no resume of resting threads (skein_start, once per instance per host process); a
-// rebuild cut off is carried on by the first kick (scheduler.zig catchUp). A VIEW is opened read-only
+// A WRITER is opened at the store's `log` pointer (index.zig): the genesis loaded, the runtime started
+// (skein_start, once per instance per host process: what the latest step leaves due runs at the first
+// kick); a rebuild cut off is carried on by the first kick (scheduler.zig catchUp). A VIEW is opened read-only
 // at the store's snapshot (the backend's): it answers reads and CHECK there and refuses every op that
 // writes. A store in an older format is refused, not read. A close frees the runtime and writes
 // nothing; the index is the caller's to drop (an open write dropped with it). What a kernel keeps across a close is only its
@@ -52,7 +52,7 @@ pub const Opened = union(enum) { ok: *Session, refused: []const u8 };
 
 /// R-c4: the writer's index rebuilt from its log — never run at an open. One write clears the keys
 /// (index.zig rebuildStart: `log` stays where it is); then a fresh runtime (the same peers) takes the
-/// log's entries one write each (scheduler.zig catchUp: nothing asked of the host). Every one of its
+/// log's entries, from `log` back by `prev`, two writes each (scheduler.zig catchUp: nothing asked of the host). Every one of its
 /// writes is a replay (skein_store.replay): the store numbers and reports none of it
 /// (plan-host-events.md section 11). Cut off midway, the next writer's first kick carries on. On an error the
 /// runtime's `failed` says it (a failed write: nothing of it written).
@@ -67,13 +67,12 @@ pub fn rebuild(s: *Session) !void {
     s.rt.catchUp();
     if (s.rt.failed) |err| return err;
     try s.rt.loadGenesis();
-    s.rt.cursor = try s.rt.store.cursorGet();
 }
 
 /// A session over `ix` — loaded by the caller (a writer; a view: `ix.read_only`, at its backend's
 /// snapshot). A store in an older format than this kernel's is refused (index.zig OLD_FORMAT_REFUSAL;
 /// nothing read, nothing done: the caller drops the index unwritten). A writer: the genesis loaded,
-/// the cursor read, started.
+/// started.
 pub fn open(gpa: std.mem.Allocator, ix: *index.Index, r: *runner.Runner, peers: scheduler.Peers, kind: Kind) !Opened {
     if (kind == .view and !ix.read_only) return error.ViewNotReadOnly;
     if (ix.old_format) return .{ .refused = index.OLD_FORMAT_REFUSAL };
@@ -81,7 +80,6 @@ pub fn open(gpa: std.mem.Allocator, ix: *index.Index, r: *runner.Runner, peers: 
     errdefer rt.deinit();
     if (kind == .writer) {
         try rt.loadGenesis();
-        rt.cursor = try rt.store.cursorGet();
         rt.started = true;
     }
     const s = try gpa.create(Session);
@@ -116,11 +114,11 @@ pub const DST_NOT_EMPTY = "dst not empty: it has a log";
 /// caller afterwards, never committed by it); `src`: where the files' blobs are, by CID. Every rule is
 /// checked first (boot_rules.plan, pure): a refusal or a need writes nothing. Then a writer session on
 /// `ix` (closed before this returns: nothing stays open), the blobs copied from `src`, the plan's other
-/// blocks put, entry 0 appended as the `append` op does (appendGenesis) and processed as the `start` op
-/// does (start, then kick) — a first start, ONE write: the blobs, the blocks, entry 0 and its processing.
-/// A failure after writing began is an error (the store's, or error.PointerMoved under WP-K2,
-/// error.SourceChanged, error.NotAppended, error.NotProcessed): the write is rolled back, `dst` holds
-/// nothing of it.
+/// blocks put, entry 0 appended as the `append` op does (appendGenesis: WRITE 1, the blobs, the blocks,
+/// entry 0 and the step that commits it) and processed as the `start` op does (start, then kick: WRITE 2,
+/// the genesis's own step). A failure is an error (the store's, or error.PointerMoved under WP-K2,
+/// error.SourceChanged, error.NotAppended, error.NotProcessed): the write it struck is rolled back
+/// (one in write 2 leaves entry 0 and its commit step: the next writer runs what it left due).
 pub fn boot(gpa: std.mem.Allocator, a: std.mem.Allocator, ix: *index.Index, r: *runner.Runner, peers: scheduler.Peers, src: boot_rules.Source, args: Value) !Booted {
     const in = switch (try boot_rules.inputOf(a, args)) {
         .ok => |x| x,
@@ -153,11 +151,11 @@ pub fn boot(gpa: std.mem.Allocator, a: std.mem.Allocator, ix: *index.Index, r: *
         .ok => |c| c,
         .rejected, .invalid => return error.NotAppended,
     };
-    // Processed, as the `start` op does it (WP-K1: resume, then the drain): a first start.
+    // Processed, as the `start` op does it (start, then kick): a first start.
     try rt.start();
     rt.kick();
     if (rt.failed) |err| return err; // WP-K2: the write failed (rolled back)
-    if (rt.cursor != 1) return error.NotProcessed;
+    if (!(try rt.genesisDone(a))) return error.NotProcessed;
     return .{ .ok = .{ .entry = entry, .genesis = p.genesis_cid, .tree = p.tree, .apps = p.apps } };
 }
 

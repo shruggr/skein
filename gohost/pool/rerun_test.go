@@ -244,11 +244,11 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 				}
 				wf, n := factOf(fs, w["thread"].(cid.Cid))
 				_, ns := factOf(fs, st)
-				if len(fs) != 2 || n != 1 || ns != 1 || gotEmits != 0 {
-					t.Fatalf("%d facts of threads (the waiter's %d, the signing thread's %d), %d app facts: want the waiter's and the signing thread's, no app fact, from the commit that saved", len(fs), n, ns, gotEmits)
+				if len(fs) != 3 || n != 1 || ns != 2 || gotEmits != 0 {
+					t.Fatalf("%d steps of threads (the waiter's %d, the signing thread's %d), %d app facts: want the signing thread's two (the hand-in's commit step, kernel.sign.end) and the waiter's one, no app fact, from the commit that saved", len(fs), n, ns, gotEmits)
 				}
 				m := rec.record(t, "a", wf)
-				if m["state"] != "finished" || len(m) != 1 {
+				if end, _ := m["end"].(map[string]any); end["done"] == nil {
 					t.Fatalf("%v", m)
 				}
 			})

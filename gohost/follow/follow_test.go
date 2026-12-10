@@ -245,13 +245,21 @@ func (w *world) logLen(h string) int64 {
 	w.t.Helper()
 	var n int64
 	if err := w.p.View(w.ctx, h, func(c *pool.Call) error {
-		r, err := c.Op("state", nil)
+		// the log's length, from its tip back by `prev`
+		r, err := c.Op("tip", nil)
 		if err != nil {
 			return err
 		}
-		m, _ := dagcbor.Map(r.OK)
-		n, _ = m["cursor"].(int64)
-		return nil
+		x, err := r.Value()
+		for ; err == nil && x != nil; n++ {
+			if r, err = c.Op("get", x); err == nil {
+				var v any
+				if v, err = r.Value(); err == nil {
+					x = v.(map[string]any)["prev"]
+				}
+			}
+		}
+		return err
 	}); err != nil {
 		w.t.Fatal(err)
 	}
@@ -704,12 +712,9 @@ type failingStore struct {
 	moving bool
 }
 
-func (s *failingStore) Begin() error { s.moving = false; return s.Store.Begin() }
-
-func (s *failingStore) SetPointer(name string, c, expected []byte) error {
-	s.moving = true
-	return s.Store.SetPointer(name, c, expected)
-}
+// Begin: every batch is a write (stage S2: write 2 moves no pointer; its guard is the latest
+// kernel/step, held) — each is counted at its commit.
+func (s *failingStore) Begin() error { s.moving = true; return s.Store.Begin() }
 
 func (s *failingStore) Commit() error {
 	if s.moving {
@@ -761,8 +766,17 @@ func (w *world) takenBy(h, route, source, name string) [][]byte {
 			w.t.Fatal(err)
 		}
 		if e["name"] == route {
+			// the ping's read: its own block, linked from the entry's door (stage S2)
 			door, _ := e["door"].(map[string]any)
-			rd, _ := door["read"].(map[string]any)
+			rc, _ := door["read"].(cid.Cid)
+			rb, ok, err := v.Get(rc.Bytes())
+			if err != nil || !ok {
+				w.t.Fatalf("the read of an entry of %s: %v %v", h, ok, err)
+			}
+			rd, err := dagcbor.Map(rb)
+			if err != nil {
+				w.t.Fatal(err)
+			}
 			if rd["source"] == source && rd["name"] == name {
 				ver, _ := rd["version"].([]byte)
 				out = append([][]byte{ver}, out...)
@@ -904,7 +918,7 @@ func (w *world) bootTwo(h string) {
 			heads[a.app+"/app"] = put(map[string]any{"kind": "app", "name": a.app, "programs": map[string]any{a.prog: prog}})
 		}
 		g := put(map[string]any{"kind": "genesis", "identity": fixture.Identity, "handle": h, "routes": twoRows, "heads": heads})
-		if r, err := wr.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}); err != nil || r.Error != "" {
+		if r, err := wr.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": g}); err != nil || r.Error != "" {
 			t.Fatalf("append: %v %s", err, r.Error)
 		}
 		return nil

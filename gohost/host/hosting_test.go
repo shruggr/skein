@@ -133,7 +133,9 @@ func (v *env) create(c *client, h, image string) {
 	if r := v.hostReq(c, "/host/create", fmt.Sprintf(`{"handle":%q,"image":%q}`, h, image)); r.status != 200 {
 		v.t.Fatalf("create %s: %s", h, r)
 	}
-	v.until(h+" made", func() bool { return v.made(h) })
+	// made (its `log` pointer: the boot's write 1, its genesis step's write 2 after) and running (the
+	// host starts it once both are written)
+	v.until(h+" made and running", func() bool { return v.made(h) && !v.h.Stopped(h) })
 }
 
 func hostingEnv(t *testing.T, b enginetest.Backend, o opt) *env {

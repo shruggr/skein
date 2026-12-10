@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -50,21 +51,22 @@ func TestFlows(t *testing.T) {
 			if logLen(t, p, "a") != before+1 {
 				t.Fatal("one entry")
 			}
-			// An app's fact is saved and reported, in the commit's job; and each finished thread's fact
-			// (design 2d): /c's and /ping's, the outcome (no hash since format 27; runtime stage B, objects:
-			// the content {state}), the response read with the `answer` op.
+			// An app's fact is saved and reported, in the commit's job; and every step (stage S2): /ping's
+			// commit step and its handler's, each under kernel/thread/<its thread>, the latest its record
+			// ending done; the response read with the `answer` op.
 			pc := committed(commit(t, p, "a", "/ping"))
-			if len(rec.emits("a")) != 1 || len(rec.facts("a")) != 2 {
+			if len(rec.emits("a")) != 1 {
 				t.Fatalf("%v", rec.of("a"))
 			}
 			pf, k := factOf(rec.facts("a"), pc["thread"].(cid.Cid))
 			fm := rec.record(t, "a", pf)
-			if _, named := fm["update"]; k != 1 || fm["state"] != "finished" || named || len(fm) != 1 {
+			end, _ := fm["end"].(map[string]any)
+			if th, _ := fm["thread"].(cid.Cid); k != 2 || !th.Equals(pc["thread"].(cid.Cid)) || end["done"] == nil {
 				t.Fatalf("%d %v", k, fm)
 			}
 			if err := p.View(context.Background(), "a", func(c *Call) error {
 				r := asMap(t, ok(t)(c.Op("answer", pc["thread"])))
-				if r["state"] != "finished" || asMap(t, r["answer"])["status"] != asMap(t, pc["answer"])["status"] {
+				if asMap(t, r["answer"])["status"] != asMap(t, pc["answer"])["status"] {
 					t.Fatalf("%v", r)
 				}
 				return nil
@@ -111,8 +113,8 @@ func TestViewsWhileCommitting(t *testing.T) {
 							if !st["log"].(cid.Cid).Equals(tip) {
 								t.Errorf("a view's log %v, its index's tip %v", st["log"], tip)
 							}
-							if n := asMap(t, ok(t)(c.Op("get", tip)))["n"].(int64); st["cursor"] != n+1 && st["cursor"] != n {
-								t.Errorf("a view at entry %d with cursor %v", n, st["cursor"])
+							if n, done := logLenOf(t, c), processedOf(t, c); done != n && done != n-1 {
+								t.Errorf("a view at %d entries with %d processed", n, done)
 							}
 							if r := asMap(t, ok(t)(c.Check(request("/r", nil)))); r["read"] == nil {
 								t.Errorf("%v", r)
@@ -348,8 +350,8 @@ func TestFailedWriteWritesNothing(t *testing.T) {
 			if len(rec.emits("a")) != 1 || logLen(t, p, "a") != before+1 {
 				t.Fatal("not committed once")
 			}
-			if st := stateOf(t, p, "a"); st["cursor"] != before+1 {
-				t.Fatalf("%v", st)
+			if got := processed(t, p, "a"); got != before+1 {
+				t.Fatalf("processed %d", got)
 			}
 		})
 	})
@@ -506,8 +508,9 @@ func TestGrantedWhileCancelling(t *testing.T) {
 }
 
 // The store reports every fact of one instance in the kernel's order, with jobs from many goroutines;
-// each /ping's own fact, then its thread's (design 2d: at the same step, after its own); a waiting
-// thread's fact comes in the job that woke it (D2: the hand-in of the signing thread it waits on).
+// each step stated (stage S2: under kernel/step and kernel/thread/<its thread>, its statements
+// beside it); a waiting thread's next step comes in the job that woke it (D2: the hand-in of the
+// signing thread it waits on). Then each instance's steps hold the step invariant (ruling 8).
 func TestSavesInOrder(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		p, rec := newPool(t, e, mem.New(), Config{Size: 4})
@@ -525,10 +528,17 @@ func TestSavesInOrder(t *testing.T) {
 			}()
 		}
 		wg.Wait()
-		// Per /ping: its request's fact (design 2e), its step's fact, its thread's fact (design 2d).
+		// Per /ping: its commit step (kernel/step, kernel/thread/<T>, kernel/request/ping) and its
+		// handler's step (kernel/step, kernel/thread/<T>, next/ping).
 		facts := rec.of("a")[before:]
-		if len(facts) != 3*g*n || len(rec.facts("a")) != g*n {
-			t.Fatalf("%d facts, %d facts of threads", len(facts), len(rec.facts("a")))
+		steps := 0
+		for _, f := range facts {
+			if strings.HasPrefix(f.Name, "kernel/thread/") {
+				steps++
+			}
+		}
+		if len(facts) != 6*g*n || steps != 2*g*n {
+			t.Fatalf("%d facts, %d steps of threads", len(facts), steps)
 		}
 		// Saves in order: every version (the step number and position, tick ‖ i, index.zig events) of
 		// a save after every version of the save before (inside one save the kernel puts its keys in no set order,
@@ -554,13 +564,15 @@ func TestSavesInOrder(t *testing.T) {
 		ik := newKey(t)
 		makeSigner(t, p, "s", ik)
 		w, _, answer := waitOnSigning(t, p, "s", ik)
-		if _, k := factOf(rec.facts("s"), w["thread"].(cid.Cid)); k != 0 {
-			t.Fatal("a waiting thread's fact")
+		if _, k := factOf(rec.facts("s"), w["thread"].(cid.Cid)); k != 2 {
+			t.Fatalf("%d steps of the waiting thread (its commit step, its handler's)", k)
 		}
 		commitSigned(t, p, "s", answer)
-		if _, k := factOf(rec.facts("s"), w["thread"].(cid.Cid)); k != 1 {
-			t.Fatalf("%d facts of the woken thread", k)
+		if _, k := factOf(rec.facts("s"), w["thread"].(cid.Cid)); k != 3 {
+			t.Fatalf("%d steps of the woken thread", k)
 		}
+		stepInvariant(t, p, "a")
+		stepInvariant(t, p, "s")
 	})
 }
 
@@ -643,7 +655,7 @@ func TestRebuild(t *testing.T) {
 		}
 		want := dump(t, s, "a")
 		reported := len(rec.of("a"))
-		st := stateOf(t, p, "a")
+		st, done := stateOf(t, p, "a"), processed(t, p, "a")
 		if err := p.Rebuild(context.Background(), "a"); err != nil {
 			t.Fatal(err)
 		}
@@ -653,8 +665,8 @@ func TestRebuild(t *testing.T) {
 		if got := len(rec.of("a")) - reported; got != 0 {
 			t.Fatalf("a rebuild reported %d facts again", got)
 		}
-		if got := stateOf(t, p, "a"); !got["log"].(cid.Cid).Equals(st["log"].(cid.Cid)) || got["cursor"] != st["cursor"] {
-			t.Fatalf("%v, want %v", got, st)
+		if got := stateOf(t, p, "a"); !got["log"].(cid.Cid).Equals(st["log"].(cid.Cid)) || processed(t, p, "a") != done {
+			t.Fatalf("%v (processed %d), want %v (processed %d)", got, processed(t, p, "a"), st, done)
 		}
 		commit(t, p, "a", "/c") // the instance goes on
 	})

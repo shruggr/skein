@@ -320,7 +320,7 @@ func (v *env) app(h string, start bool) {
 		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
 		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "routes": appRows,
 			"heads": map[string]any{"next/app": app}})
-		ok(w.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}))
+		ok(w.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": g}))
 		return nil
 	})
 	if err != nil {

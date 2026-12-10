@@ -62,7 +62,8 @@ func (j *joined) SetPointer(name string, cid, expected []byte) error {
 		return err
 	}
 	// Only a write that saves an entry moves `log` (write 1); an entry's processing (write 2, design
-	// 2c) moves `cursor`, carries no chain part and takes none of the CHECK's reads.
+	// 2c) moves no pointer (its guard is the latest kernel/step, held), carries no chain part and
+	// takes none of the CHECK's reads.
 	if name == "log" && !bytes.Equal(cid, expected) {
 		j.moved = true
 	}

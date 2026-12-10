@@ -4,11 +4,11 @@
 // entry in one of two ways: its SENDER is proven (a signed request) or its CONTENT is proven (the
 // route's checks). The kernel checks it (CHECK), then writes it (COMMIT) — scheduler.zig.
 //
-//   entry    {kind: "log", prev, n, time, genesis | request: <cid> + door | event: <cid> + name + door}
+//   entry    {kind: "log", prev, time, genesis | request: <cid> + door | event: <cid> + name + door}
 //            (the cid: the package as the checks handed it back, else as received — door, below)
 //            The kernel appends every entry but the genesis (#163): the host hands over the arrival
-//            and its stamp (`time`), COMMIT assigns `prev` and `n` from its tip and raises `time` to
-//            the tip's when it is behind. The genesis (n = 0, no prev) is the host's (`append`).
+//            and its stamp (`time`), COMMIT assigns `prev` from its tip and raises `time` to the tip's
+//            when it is behind. The genesis (no prev) is the host's (`append`).
 //   door     what CHECK established, so a replay never needs the signer or a re-verification:
 //            {principal?: bytes(33), scheme?: text, base?: uint, row: <the matched row>, checks:
 //            [<names that ran>], blocks?: [<cids the checks stored>], tx?: {beef: <cid>, txid:
@@ -124,26 +124,49 @@ pub fn underApp(name: []const u8, app: []const u8) bool {
 /// The kernel's own name (design 2d): its facts are stated under it, as `/kernel/claim` is its own
 /// route. No app takes it (boot_manifest.zig reserved_names; the `head` operation, scheduler.zig).
 pub const KERNEL = "kernel";
-/// Design 2d: the facts of threads that finished: `kernel/thread/<the thread's id>`.
+/// Every step is stated (stage S2): its record under `kernel/step` and under `kernel/thread/<the
+/// thread, base32>`, both at the step's version (its tick, position 0) — one record, two keys. The
+/// tick is the version of the latest `kernel/step`; a thread's state is its latest statement.
+pub const STEP_FACT = "kernel/step";
 pub const THREAD_FACTS = "kernel/thread/";
 
-/// Design 2d: a thread finishing is a fact. The fact a thread's update states when it finished or
-/// errored — the thread's last update `u`: its name `kernel/thread/<origin, base32>`, its content
-/// {state} (the outcome; runtime stage B: no hash of the update — the tip is read by the thread, the
-/// host's `answer` op; one block per outcome, shared by every thread), its version: the update's
-/// step number (`ord`), position 0 (the step's own statement; its facts are 1, 2, …). Null for any
-/// other update (one still waiting, or with no step number). The index states it (index.zig
-/// recordUpdate) and the scheduler sets it going (scheduler.zig threadFactOut).
-pub const ThreadFact = struct { name: []const u8, record: Value, version: @import("store.zig").Version };
-pub fn threadFact(a: std.mem.Allocator, origin: []const u8, u: Value) !?ThreadFact {
-    const state = Value.str(u.get("state")) orelse return null;
-    if (!std.mem.eql(u8, state, "finished") and !std.mem.eql(u8, state, "errored")) return null;
-    const ord = Value.intOf(u.get("ord")) orelse return null;
-    if (ord <= 0) return null;
-    const name = try std.mem.concat(a, u8, &.{ THREAD_FACTS, try cidm.format(a, origin) });
-    var rec = cbor.MapBuilder.init(a);
-    try rec.put("state", cbor.string(state));
-    return .{ .name = name, .record = rec.value(), .version = .{ .tick = @intCast(ord), .i = 0 } };
+/// `kernel/thread/<thread, base32>`.
+pub fn threadFactName(a: std.mem.Allocator, thread: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ THREAD_FACTS, try cidm.format(a, thread) });
+}
+
+/// A step that ends waiting on S states `kernel/await/<S, base32>` → a link to the waiting thread's
+/// opening; the waiters of S are found there when S ends.
+pub const AWAIT_FACTS = "kernel/await/";
+
+pub fn awaitFactName(a: std.mem.Allocator, thread: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ AWAIT_FACTS, try cidm.format(a, thread) });
+}
+
+/// A signed request is admitted once: its commit step states `kernel/unique/<its replay key, hex>`
+/// → a link to its entry.
+pub const UNIQUE_FACTS = "kernel/unique/";
+
+pub fn uniqueFactName(a: std.mem.Allocator, key: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ UNIQUE_FACTS, try hexOf(a, key) });
+}
+
+/// A ping's commit step states `kernel/taken/<source>/<fact, hex>/<route, hex>` → a link to what it
+/// read (its door's `read` block): the version that route took of that source's fact.
+pub const TAKEN_FACTS = "kernel/taken/";
+
+pub fn takenFactName(a: std.mem.Allocator, source: []const u8, fact: []const u8, route: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ TAKEN_FACTS, source, "/", try hexOf(a, fact), "/", try hexOf(a, route) });
+}
+
+fn hexOf(a: std.mem.Allocator, b: []const u8) ![]u8 {
+    const out = try a.alloc(u8, b.len * 2);
+    const digits = "0123456789abcdef";
+    for (b, 0..) |x, i| {
+        out[2 * i] = digits[x >> 4];
+        out[2 * i + 1] = digits[x & 15];
+    }
+    return out;
 }
 
 /// Design 2e: the facts of admitted entries: `kernel/request/<the route's address>`.
@@ -165,8 +188,7 @@ pub fn requestFactName(a: std.mem.Allocator, address: []const u8) !?[]u8 {
 /// Design 2e: the content of an admitted entry's fact — {} (runtime stage B, E1: no hash of the
 /// entry; never the request's body; objects: the name is the index key's, so the content is the one
 /// empty map, one block shared by every such fact). Every admitted entry at a route states it under
-/// the route's name, each at its own version. The scheduler states it when the entry is processed
-/// (scheduler.zig requestFact).
+/// the route's name: its commit step does (scheduler.zig commitStep).
 pub fn requestFact() Value {
     return .{ .map = &.{} };
 }
@@ -177,7 +199,7 @@ pub const SIGN_FACTS = "kernel/sign/";
 
 /// A signing thread's fact — the kernel's request for the host to answer one key operation: its
 /// name `kernel/sign/<the thread, base32>`, its content {thread: <the thread's origin>} — a link to
-/// the origin (its `sign` frame), never the frame. Stated when the thread is opened (scheduler.zig signOut), at a step number of its own.
+/// the origin (its `sign` frame), never the frame. Stated by the signing thread's first step (`kernel.sign`).
 pub fn signFact(a: std.mem.Allocator, thread: []const u8) !struct { name: []const u8, record: Value } {
     const name = try std.mem.concat(a, u8, &.{ SIGN_FACTS, try cidm.format(a, thread) });
     var rec = cbor.MapBuilder.init(a);
@@ -332,19 +354,18 @@ pub fn stampOf(v: ?Value) ?syscalls.Stamp {
     return .{ .sec = @intCast(s), .nsec = @intCast(n) };
 }
 
-/// The one entry encoding (format 13): {kind: "log", prev, n, time} and exactly one of genesis |
+/// The one entry encoding: {kind: "log", prev, time} and exactly one of genesis |
 /// request (+ door) | event (+ name, door). No signature on any of them.
 pub fn isLogEntry(e: Value) bool {
     if (e != .map) return false;
     if (!std.mem.eql(u8, Value.str(e.get("kind")) orelse "", "log")) return false;
-    if (!Value.isNumber(e.get("n"))) return false;
     var count: usize = 0;
     for ([_][]const u8{ "genesis", "event", "request" }) |k| {
         if (e.get(k) != null) count += 1;
     }
     if (count != 1) return false;
     for (e.map) |x| {
-        const known = for ([_][]const u8{ "kind", "prev", "n", "time", "genesis", "event", "request", "name", "door" }) |k| {
+        const known = for ([_][]const u8{ "kind", "prev", "time", "genesis", "event", "request", "name", "door" }) |k| {
             if (std.mem.eql(u8, x.key, k)) break true;
         } else false;
         if (!known) return false;
@@ -506,8 +527,10 @@ pub fn isGenesis(x: ?Value) bool {
 
 /// The genesis a log starts with.
 pub fn genesisOf(a: std.mem.Allocator, s: Store) !Value {
-    // WP-K9: entry 0 by one lookup, never the whole log (an open paid a read of every log node).
-    const first = (try s.logAt(a, 0)) orelse return error.EmptyLog;
+    // The first step's entry (the genesis is the first step), by one lookup.
+    const step = (try s.firstStep(a)) orelse return error.EmptyLog;
+    const rec = (try s.get(a, step)) orelse return error.NotFound;
+    const first = Value.cidOf(rec.get("in")) orelse return error.NotFound;
     const e = (try s.get(a, first)) orelse return error.NotFound;
     const gc = Value.cidOf(e.get("genesis")) orelse return error.NoGenesis;
     const g = s.getOpt(a, gc);

@@ -64,7 +64,7 @@ func TestGenesis(t *testing.T) {
 			}
 			entry := genesis(t, k, "a", []any{row}, nil)
 			st := asMap(t, ok(t)(k.State()))
-			if !asCID(t, st["log"]).Equals(entry) || st["cursor"] != int64(1) {
+			if !asCID(t, st["log"]).Equals(entry) || len(st) != 1 {
 				t.Fatalf("state %v", st)
 			}
 			routes := asMap(t, ok(t)(k.Routes()))
@@ -180,7 +180,7 @@ func TestPointerMoved(t *testing.T) {
 			if err := other.Commit(); err != nil {
 				t.Fatal(err)
 			}
-			app := map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}
+			app := map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": g}
 			r, err := k.Op("append", app)
 			if err != nil || r.Error != "PointerMoved" || r.Failed == nil || r.Failed.Code != FailedNotAppended {
 				t.Fatalf("%+v %v", r, err)
@@ -256,7 +256,7 @@ func TestBoot(t *testing.T) {
 				t.Fatal("no /txstatus/submit row")
 			}
 			st := asMap(t, ok(t)(k.State()))
-			if st["cursor"] != int64(1) {
+			if !asCID(t, st["log"]).Equals(asCID(t, made["entry"])) || len(st) != 1 {
 				t.Fatalf("%v", st)
 			}
 			k.Close()

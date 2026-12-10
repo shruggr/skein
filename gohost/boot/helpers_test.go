@@ -282,12 +282,14 @@ func (w *spyStore) Put(c, b []byte) error {
 	return w.Store.Put(c, b)
 }
 
-func (w *spyStore) Begin() error { w.moves = false; return w.Store.Begin() }
+// Begin: every batch is a write (stage S2: write 2 moves no pointer; its guard is the latest
+// kernel/step, held) — each is counted at its commit.
+func (w *spyStore) Begin() error { w.moves = true; return w.Store.Begin() }
 
-func (w *spyStore) SetPointer(name string, c, expected []byte) error {
-	w.moves = true
-	return w.Store.SetPointer(name, c, expected)
-}
+// Hold and Chain: store.Conditional, passed on (the kernel's one guard among the holds).
+func (w *spyStore) Hold(rs ...store.Range) error { return w.Store.(store.Conditional).Hold(rs...) }
+
+func (w *spyStore) Chain(p store.ChainPart) error { return w.Store.(store.Conditional).Chain(p) }
 
 func (w *spyStore) Commit() error {
 	if !w.moves {

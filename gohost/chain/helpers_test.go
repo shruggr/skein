@@ -779,7 +779,7 @@ func wantRefusal(t testing.TB, r result, err error, code string) {
 	}
 }
 
-// logLen: instance h's log tip's n + 1 (0: no instance).
+// logLen: instance h's log's length, from its tip back by `prev` (0: no instance).
 func (e *env) logLen(h string) int64 {
 	e.t.Helper()
 	if !e.booted[h] {
@@ -791,20 +791,16 @@ func (e *env) logLen(h string) int64 {
 		if err != nil {
 			return err
 		}
-		tip, err := r.Value()
-		if err != nil {
-			return err
-		}
-		r, err = c.Op("get", tip)
-		if err != nil {
-			return err
-		}
 		x, err := r.Value()
-		if err != nil {
-			return err
+		for ; err == nil && x != nil; n++ {
+			if r, err = c.Op("get", x); err == nil {
+				var v any
+				if v, err = r.Value(); err == nil {
+					x = v.(map[string]any)["prev"]
+				}
+			}
 		}
-		n = x.(map[string]any)["n"].(int64) + 1
-		return nil
+		return err
 	}); err != nil {
 		e.t.Fatal(err)
 	}

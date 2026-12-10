@@ -141,7 +141,7 @@ func genesis(t testing.TB, k *Kernel, handle string, routes []any, extra map[str
 		g[key] = v
 	}
 	gc := asCID(t, ok(t)(k.Op("put", g)))
-	e := asCID(t, ok(t)(k.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": gc})))
+	e := asCID(t, ok(t)(k.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": gc})))
 	ok(t)(k.Start())
 	return e
 }

@@ -17,7 +17,8 @@ package host
 // The kernel checks the answer (its CHECK: a signature or key under counterparty anyone verified
 // against the instance's key, anything else recorded as the host's answer) and ends S; in the same
 // write the waiting thread's continuation runs when all it waits for are in. A told save is DONE when the kernel answered each of its
-// hand-ins (200; 409 ERR_NOT_WAITING: answered before — a repeat), or the instance does not run and the
+// hand-ins (202: committed — the hand-in is the signing thread's next step and opens no thread, so it
+// has no answer of its own; 409 ERR_NOT_WAITING: answered before — a repeat), or the instance does not run and the
 // work is kept for its start (tell.Work.Skip), or it is no instance (dropped). Anything else — a host
 // error, any other answer to the hand-in (an image with no /kernel/sign row: 404) — is logged and tried
 // again after a back-off: nothing times out. So a waiting signing thread is answered:
@@ -210,7 +211,7 @@ func (h *Host) stopSigning() {
 }
 
 // answerSign: steps 2-4 for the signing thread `thread` of handle. nil: the kernel answered the
-// hand-in (200, 409 ERR_NOT_WAITING); pool.ErrStopped: the instance does not run; any other error: not
+// hand-in (202 committed, 409 ERR_NOT_WAITING); pool.ErrStopped: the instance does not run; any other error: not
 // answered (try again).
 func (h *Host) answerSign(ctx context.Context, handle string, thread cid.Cid) error {
 	if h.Stopped(handle) {
@@ -268,7 +269,7 @@ func (h *Host) answerSign(ctx context.Context, handle string, thread cid.Cid) er
 	rw := &answerWriter{header: http.Header{}}
 	h.fr.ServeRecord(ctx, rw, handle, 0, rec)
 	switch {
-	case rw.code == http.StatusOK, rw.code == http.StatusConflict: // 409 ERR_NOT_WAITING: answered before
+	case rw.code == http.StatusAccepted, rw.code == http.StatusConflict: // 409 ERR_NOT_WAITING: answered before
 		return nil
 	case h.Stopped(handle):
 		return pool.ErrStopped // stopped while it was handed in (the front answered it as no instance)

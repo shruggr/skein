@@ -116,7 +116,7 @@ func (v *env) signAppWith(h string, rows []any, grants map[string]any) []byte {
 			gen["grants"] = grants
 		}
 		g := put(gen)
-		ok(w.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}))
+		ok(w.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": g}))
 		return nil
 	})
 	if err != nil {
@@ -287,7 +287,7 @@ func (v *env) sgNoRow(t *testing.T) (id []byte, root *ec.PrivateKey, th cid.Cid)
 
 // wantSignFinished: the request's thread th finished with the signing thread's verified outcome.
 func (v *env) wantSignFinished(t *testing.T, th cid.Cid) {
-	until(t, "the request's thread finished", func() bool { return v.answerOf("sg", th)["state"] == "finished" })
+	until(t, "the request's thread finished", func() bool { return v.answerOf("sg", th)["answer"] != nil })
 	ans, _ := v.answerOf("sg", th)["answer"].(map[string]any)
 	x, err := dagcbor.Map(ans["body"].([]byte))
 	if err != nil {
@@ -310,7 +310,7 @@ func TestSignThreadAskedAgainAtAStart(t *testing.T) {
 		id, root, th := v.sgNoRow(t)
 		refused := func() int { return strings.Count(logs.String(), "the hand-in got 404") }
 		until(t, "the answerer's hand-in refused", func() bool { return refused() > 0 })
-		if a := v.answerOf("sg", th); a["state"] != "waiting" {
+		if a := v.answerOf("sg", th); a["answer"] != nil {
 			t.Fatalf("the request's thread: %v", a)
 		}
 		if p, low := v.h.Tool().Progress("sign"), v.h.Store().Low(); p >= low {
@@ -320,7 +320,7 @@ func TestSignThreadAskedAgainAtAStart(t *testing.T) {
 		n := refused()
 		v.start()
 		until(t, "the restart's hand-in refused", func() bool { return refused() > n })
-		if a := v.answerOf("sg", th); a["state"] != "waiting" {
+		if a := v.answerOf("sg", th); a["answer"] != nil {
 			t.Fatalf("the request's thread: %v", a)
 		}
 		add := dagcbor.MustEncode(map[string]any{"op": "add", "row": signRows[1]})
