@@ -7100,3 +7100,270 @@ test "stage S6: a subscription is a fact the step stated — kernel/on/<hex>/<he
     try testing.expectEqualStrings("onping", subs[1].func);
     try w.expectReplayAndRebuildSame();
 }
+
+// ---------------------------------------------------------------- grants, the gate, calls, services: what is allowed and refused
+
+/// Root's `grant` of a role, sent by `by`: finished; its answer's `changed`.
+fn grantRoleBy(w: *World, by: Key, op: []const u8, role: []const u8, principal: []const u8, nonce: []const u8) !bool {
+    const a = w.a();
+    var m = cbor.MapBuilder.init(a);
+    try m.put("op", S(op));
+    try m.put("role", S(role));
+    try m.put("principal", .{ .bytes = principal });
+    const c = try w.arrive(try signedBy(a, by, "/kernel/grant", try cbor.encode(a, m.value()), nonce));
+    try testing.expectEqualStrings("finished", c.state);
+    return (try bodyOf(a, c.answer)).get("done").?.get("changed").?.bool;
+}
+
+/// A request at `path` signed by `by`: passed and committed (true), or refused at CHECK with
+/// `status` (false); anything else fails the test.
+fn passesAs(w: *World, by: Key, path: []const u8, nonce: []const u8, status: i128) !bool {
+    const r = try w.check(try signedBy(w.a(), by, path, "", nonce));
+    if (r == .refused) {
+        try testing.expectEqual(status, r.refused.status);
+        return false;
+    }
+    _ = try w.arrive(try signedBy(w.a(), by, path, "", nonce));
+    return true;
+}
+
+test "grants by root's `grant`: removing a role never granted, or removed already, changes nothing; root held by two keys and removed from one leaves the other; root removed from every key refuses a root row to everyone" {
+    const w = try world(true);
+    defer w.deinit();
+    const k = kk();
+    // A role never granted, removed: no change; the row still refuses the key and passes its holder.
+    try testing.expect(!try grantRoleBy(w, k.root, "remove", "next.admin", &k.stranger.public, "g1"));
+    try testing.expect(!try passesAs(w, k.stranger, "/admin", "g1a", 403));
+    try testing.expect(try passesAs(w, k.admin, "/admin", "g1b", 403));
+    // Granted, removed, removed again: the second removal changes nothing.
+    try testing.expect(try grantRoleBy(w, k.root, "add", "next.admin", &k.stranger.public, "g2"));
+    try testing.expect(try passesAs(w, k.stranger, "/admin", "g2a", 403));
+    try testing.expect(try grantRoleBy(w, k.root, "remove", "next.admin", &k.stranger.public, "g3"));
+    try testing.expect(!try passesAs(w, k.stranger, "/admin", "g3a", 403));
+    try testing.expect(!try grantRoleBy(w, k.root, "remove", "next.admin", &k.stranger.public, "g4"));
+    try testing.expect(!try passesAs(w, k.stranger, "/admin", "g4a", 403));
+    try testing.expect(try passesAs(w, k.admin, "/admin", "g4b", 403));
+    // Root held by two keys; removed from one: the other still passes a root row, the removed one is refused.
+    try testing.expect(try grantRoleBy(w, k.root, "add", "root", &k.admin.public, "r1"));
+    try testing.expect(try passesAs(w, k.root, "/root", "r1a", 403));
+    try testing.expect(try passesAs(w, k.admin, "/root", "r1b", 403));
+    try testing.expect(try grantRoleBy(w, k.root, "remove", "root", &k.root.public, "r2"));
+    try testing.expect(try passesAs(w, k.admin, "/root", "r2a", 403));
+    try testing.expect(!try passesAs(w, k.root, "/root", "r2b", 403));
+    // Root removed from every key: a root row refuses everyone, root's own `grant` row included.
+    try testing.expect(try grantRoleBy(w, k.admin, "remove", "root", &k.admin.public, "r3"));
+    for ([_]Key{ k.root, k.admin, k.stranger }, [_][]const u8{ "r3a", "r3b", "r3c" }) |key, n| try testing.expect(!try passesAs(w, key, "/root", n, 403));
+    try testing.expect(!try passesAs(w, k.admin, "/kernel/grant", "r3d", 403));
+    try w.expectReplayAndRebuildSame();
+}
+
+test "the gate: no proven sender at a root row or an <app>.<role> row is refused (401); with no grant at all a root row and a role row refuse every key (403)" {
+    {
+        const w = try world(true);
+        defer w.deinit();
+        const a = w.a();
+        for ([_][]const u8{ "/root", "/admin" }) |path| {
+            const r = try w.check(try plain(a, path, ""));
+            try testing.expect(r == .refused);
+            try testing.expectEqual(@as(i128, 401), r.refused.status);
+        }
+    }
+    {
+        const w = try world(false);
+        defer w.deinit();
+        const k = kk();
+        try testing.expect(!try passesAs(w, k.root, "/root", "n1", 403));
+        try testing.expect(!try passesAs(w, k.stranger, "/root", "n2", 403));
+        try testing.expect(!try passesAs(w, k.admin, "/admin", "n3", 403));
+        try testing.expect(try passesAs(w, k.stranger, "/user", "n4", 403));
+    }
+}
+
+/// Root's `grant` of a call permission (caller `listen`, callee `next`, `name`): its answer's
+/// `changed`; refused at CHECK (a name of no allowed shape): null.
+fn grantCall(w: *World, op: []const u8, name: []const u8, nonce: []const u8) !?bool {
+    const a = w.a();
+    var cl = cbor.MapBuilder.init(a);
+    try cl.put("caller", S("listen"));
+    try cl.put("callee", S("next"));
+    try cl.put("name", S(name));
+    var m = cbor.MapBuilder.init(a);
+    try m.put("op", S(op));
+    try m.put("calls", cl.value());
+    const req = try signedBy(a, kk().root, "/kernel/grant", try cbor.encode(a, m.value()), nonce);
+    const r = try w.check(req);
+    if (r == .refused) return null;
+    const c = try w.arrive(req);
+    try testing.expectEqualStrings("finished", c.state);
+    return (try bodyOf(a, c.answer)).get("done").?.get("changed").?.bool;
+}
+
+/// `listen`'s named call of next.main.pass under `name`: allowed (true) or refused (false).
+fn callsAs(w: *World, name: []const u8, nonce: []const u8) !bool {
+    const a = w.a();
+    var m = cbor.MapBuilder.init(a);
+    try m.put("ref", S("next.main.pass"));
+    try m.put("name", S(name));
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/listen/callas", try cbor.encode(a, m.value()), nonce));
+    const b = try bodyOf(a, c.answer);
+    if (b.get("called") != null) return true;
+    try testing.expect(std.mem.startsWith(u8, Value.str(b.get("error")).?, "callAs: "));
+    return false;
+}
+
+test "call permissions by root's `grant`: granted again changes nothing; removed, the call is refused; `*` beside a name, either removed, leaves the other; a name is its exact bytes (upper case, 256 bytes, not ASCII); a name with a NUL refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const w = try listenWorld(true, &.{try row(arena.allocator(), &.{ .{ "kind", S("request") }, .{ "path", S("/listen/callas") }, .{ "role", S("user") }, .{ "handler", S("listen.callas") } })});
+    defer w.deinit();
+    const a = w.a();
+    try testing.expect(!try callsAs(w, "1/a", "c0"));
+    // Granted, granted again (no change), removed.
+    try testing.expect((try grantCall(w, "add", "1/a", "c1")).?);
+    try testing.expect(try callsAs(w, "1/a", "c1a"));
+    try testing.expect(!try callsAs(w, "1/b", "c1b"));
+    try testing.expect(!(try grantCall(w, "add", "1/a", "c2")).?);
+    try testing.expect(try callsAs(w, "1/a", "c2a"));
+    try testing.expect((try grantCall(w, "remove", "1/a", "c3")).?);
+    try testing.expect(!try callsAs(w, "1/a", "c3a"));
+    // `*`, then a name granted and removed: the name still allowed through `*`.
+    try testing.expect((try grantCall(w, "add", "*", "c4")).?);
+    try testing.expect(try callsAs(w, "anything", "c4a"));
+    try testing.expect((try grantCall(w, "add", "1/b", "c5")).?);
+    try testing.expect((try grantCall(w, "remove", "1/b", "c6")).?);
+    try testing.expect(try callsAs(w, "1/b", "c6a"));
+    try testing.expect((try grantCall(w, "remove", "*", "c7")).?);
+    try testing.expect(!try callsAs(w, "1/b", "c7a"));
+    try testing.expect(!try callsAs(w, "anything", "c7b"));
+    // A name, then `*` granted and removed: the name still allowed, another refused.
+    try testing.expect((try grantCall(w, "add", "1/c", "c8")).?);
+    try testing.expect((try grantCall(w, "add", "*", "c9")).?);
+    try testing.expect((try grantCall(w, "remove", "*", "c10")).?);
+    try testing.expect(try callsAs(w, "1/c", "c10a"));
+    try testing.expect(!try callsAs(w, "1/d", "c10b"));
+    // A name is its exact bytes.
+    try testing.expect((try grantCall(w, "add", "UPPER Case", "n1")).?);
+    try testing.expect(try callsAs(w, "UPPER Case", "n1a"));
+    try testing.expect(!try callsAs(w, "upper case", "n1b"));
+    const long = try a.alloc(u8, 256);
+    @memset(long, 'n');
+    try testing.expect((try grantCall(w, "add", long, "n2")).?);
+    try testing.expect(try callsAs(w, long, "n2a"));
+    try testing.expect(!try callsAs(w, long[0..255], "n2b"));
+    try testing.expect((try grantCall(w, "add", "n\u{e4}me \u{2713}", "n3")).?);
+    try testing.expect(try callsAs(w, "n\u{e4}me \u{2713}", "n3a"));
+    try testing.expect(!try callsAs(w, "name \u{2713}", "n3b"));
+    try testing.expect(!try callsAs(w, "na\u{308}me \u{2713}", "n3c"));
+    // A NUL: the grant refused at CHECK, the call refused.
+    try testing.expect((try grantCall(w, "add", "a\x00b", "n4")) == null);
+    try testing.expect(!try callsAs(w, "a\x00b", "n4a"));
+    try w.expectReplayAndRebuildSame();
+}
+
+/// Root's `grant` of a kernel service to `next`: its answer's `changed`.
+fn grantService(w: *World, op: []const u8, service: []const u8, nonce: []const u8) !bool {
+    const a = w.a();
+    var sv = cbor.MapBuilder.init(a);
+    try sv.put("caller", S("next"));
+    try sv.put("service", S(service));
+    var m = cbor.MapBuilder.init(a);
+    try m.put("op", S(op));
+    try m.put("service", sv.value());
+    const c = try w.arrive(try signedBy(a, kk().root, "/kernel/grant", try cbor.encode(a, m.value()), nonce));
+    try testing.expectEqualStrings("finished", c.state);
+    return (try bodyOf(a, c.answer)).get("done").?.get("changed").?.bool;
+}
+
+/// `next`'s `sign`: allowed (a signing thread launched) or refused (no signer service).
+fn signs(w: *World, nonce: []const u8) !bool {
+    const a = w.a();
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/sign-nowait", try sigFrame(a), nonce));
+    const b = try bodyOf(a, c.answer);
+    if (b.get("error")) |e| {
+        try testing.expectEqualStrings("sign: next does not hold the signer service", Value.str(e).?);
+        return false;
+    }
+    try testing.expect(Value.cidOf(b.get("thread")) != null);
+    return true;
+}
+
+/// A `chain.beef` row of `next`: past the chain service (the module's own refusal of a body that is
+/// no BEEF) or refused for want of it.
+fn chainPasses(w: *World) !bool {
+    const r = try w.check(try plain(w.a(), "/submit", "x"));
+    try testing.expect(r == .refused);
+    if (r.refused.status == 500) {
+        try testing.expect(std.mem.indexOf(u8, r.refused.reason, "does not hold the chain service") != null);
+        return false;
+    }
+    try testing.expectEqual(@as(i128, 400), r.refused.status);
+    try testing.expectEqualStrings(chainlib.module.NOT_A_BEEF_BODY, r.refused.reason);
+    return true;
+}
+
+test "kernel services by root's `grant`: granted again changes nothing; removed, refused; one caller holding `signer` and `chain`, one removed, the other stays" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(al);
+    try rs.appendSlice(try startRows(al));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/sign-nowait") }, .{ "role", S("user") }, .{ "handler", S("next.main.sign") }, .{ "nowait", .{ .bool = true } } }));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(al, &.{ "chain.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }));
+    const w = try World.init(testing.allocator, rs.items, true);
+    defer w.deinit();
+    try testing.expect(!try signs(w, "s0"));
+    try testing.expect(!try chainPasses(w));
+    // signer: granted, granted again (no change).
+    try testing.expect(try grantService(w, "add", "signer", "s1"));
+    try testing.expect(try signs(w, "s1a"));
+    try testing.expect(!try chainPasses(w));
+    try testing.expect(!try grantService(w, "add", "signer", "s2"));
+    try testing.expect(try signs(w, "s2a"));
+    // chain beside it.
+    try testing.expect(try grantService(w, "add", "chain", "s3"));
+    try testing.expect(try signs(w, "s3a"));
+    try testing.expect(try chainPasses(w));
+    // signer removed (again: no change): chain stays.
+    try testing.expect(try grantService(w, "remove", "signer", "s4"));
+    try testing.expect(!try signs(w, "s4a"));
+    try testing.expect(try chainPasses(w));
+    try testing.expect(!try grantService(w, "remove", "signer", "s5"));
+    // chain removed.
+    try testing.expect(try grantService(w, "remove", "chain", "s6"));
+    try testing.expect(!try chainPasses(w));
+    try testing.expect(!try signs(w, "s6a"));
+    try w.expectReplayAndRebuildSame();
+}
+
+test "subscriptions: on, off, on of one subscription in one step ends on and fires last among the fact's subscribers; on, off in one step ends off — whether it was on before the step or not" {
+    const w = try subWorld(&.{ "onoffon", "onoff" });
+    defer w.deinit();
+    const a = w.a();
+    try listenOn(w, "next/ping", "p1");
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/listen/onfail", "next/ping", "p2"));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/on", "", "p3"));
+    var n = try w.mark();
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "p4"));
+    try expectClasses(&.{ "heard", "fails", "onping" }, try reactionsTo(w, n, "next/ping"));
+    // On before the step: on, off, on — last.
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/listen/onoffon", "next/ping", "p5"));
+    n = try w.mark();
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "p6"));
+    try expectClasses(&.{ "fails", "onping", "heard" }, try reactionsTo(w, n, "next/ping"));
+    // On before the step: on, off — off.
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/listen/onoff", "next/ping", "p7"));
+    n = try w.mark();
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "p8"));
+    try expectClasses(&.{ "fails", "onping" }, try reactionsTo(w, n, "next/ping"));
+    // Off before the step: on, off — off.
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/listen/onoff", "next/ping", "p9"));
+    n = try w.mark();
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "p10"));
+    try expectClasses(&.{ "fails", "onping" }, try reactionsTo(w, n, "next/ping"));
+    // Off before the step: on, off, on — on, last.
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/listen/onoffon", "next/ping", "p11"));
+    n = try w.mark();
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "p12"));
+    try expectClasses(&.{ "fails", "onping", "heard" }, try reactionsTo(w, n, "next/ping"));
+    try w.expectReplayAndRebuildSame();
+}

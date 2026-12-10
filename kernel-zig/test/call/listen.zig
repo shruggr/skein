@@ -17,6 +17,10 @@
 //!            {n: 2}: answers {on: "listen/self"}
 //!   offself  states listen/self {n: 3}, then off("listen/self", "heard"): answers {off: "listen/self"}
 //!   onbad    on(<the body as text>, "heard"), then fails (exit 1)
+//!   onoffon  on, off, on(<the body as text>, "heard") in one step: answers {on: <the name>}
+//!   onoff    on, off(<the body as text>, "heard") in one step: answers {off: <the name>}
+//!   callas   body dag-cbor {ref, name}: callAs(ref, name, <no bytes>): answers {called: true} or
+//!            {error}
 //!   follow   plan-host-events 9: body dag-cbor {source, fact, route, end?} → the service request
 //!            srv("sub", "<source>/<fact>", {route, end?}): answers {stated: true} or {error}
 const std = @import("std");
@@ -28,6 +32,7 @@ const sk = struct {
     extern "skein" fn state(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     extern "skein" fn off(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
+    extern "skein" fn callAs(ref: [*]const u8, ref_len: u32, name: [*]const u8, name_len: u32, arg: [*]const u8, arg_len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn srv(service: [*]const u8, service_len: u32, path: [*]const u8, path_len: u32, rec: [*]const u8, rec_len: u32) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
@@ -172,6 +177,30 @@ pub fn main() u8 {
         const f = "heard";
         if (sk.on(name.ptr, @intCast(name.len), f.ptr, f.len) < 0) fail("on");
         fail("a step that subscribes, then fails");
+    }
+    if (std.mem.eql(u8, func, "onoffon") or std.mem.eql(u8, func, "onoff")) {
+        const name = Value.bytesOf(req.get("body")) orelse fail("no body");
+        const f = "heard";
+        if (sk.on(name.ptr, @intCast(name.len), f.ptr, f.len) < 0) fail("on");
+        if (sk.off(name.ptr, @intCast(name.len), f.ptr, f.len) < 0) fail("off");
+        if (std.mem.eql(u8, func, "onoff")) {
+            answer(a, 200, wrap(a, "off", cbor.string(name)));
+            return 0;
+        }
+        if (sk.on(name.ptr, @intCast(name.len), f.ptr, f.len) < 0) fail("on");
+        answer(a, 200, wrap(a, "on", cbor.string(name)));
+        return 0;
+    }
+    if (std.mem.eql(u8, func, "callas")) {
+        const body = cbor.decode(a, Value.bytesOf(req.get("body")) orelse fail("callas: no body")) catch fail("callas: not dag-cbor");
+        const ref = Value.str(body.get("ref")) orelse fail("callas: no ref");
+        const nm = Value.str(body.get("name")) orelse fail("callas: no name");
+        if (sk.callAs(ref.ptr, @intCast(ref.len), nm.ptr, @intCast(nm.len), &scratch, 0, &scratch, 0) < 0) {
+            answer(a, 200, wrap(a, "error", cbor.string(lastError())));
+            return 0;
+        }
+        answer(a, 200, wrap(a, "called", .{ .bool = true }));
+        return 0;
     }
     fail("no such fn");
 }

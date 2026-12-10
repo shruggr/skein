@@ -326,8 +326,9 @@ docs/BOOTSTRAP.md). The kernel adds only this:
 - **genesis `owner?`** (#89, `log.zig`): an image names no owner. Its
   `claim` row is the kernel's `claim` operation (`scheduler.zig` claim):
   the owner is the message's sender (#127; a body's `owner` is not read),
-  the sender's admin rows added, the claim row removed, the head `claim` at
-  `{owner: <the sender>, messagebox?, handle?, domain?}`; the step input
+  the sender's admin rows added, the claim row removed, root granted to the
+  sender (`kernel/grant/root/<the sender, hex>`) and `kernel/claim` stated (a
+  link to the claim's entry; there is no head `claim`); the step input
   `owner` is then that key (`ownerOf`). A claim is the one message that may
   name no recipient (`log.zig` isMail: signed before the instance existed,
   forwarded into it by the host). No format
@@ -503,9 +504,9 @@ address, prefix), it names `filters` (`kernel.brc104`, `kernel.beef`,
 route with no `program` is a read route (its filters answer). Events are
 their own transport (`event`). A filter's rejection or answer, and the
 gate's refusal, write no entry (`admit` answers `{answered: {…}}`; there are
-no `refused` entries). The head `grants` ({kind: "grants", roles: {<role>:
-[<key>…]}}) is the kernel's: the genesis's `root`, the claim (root to the
-claimant) and the admin operation `grant` write it; the gate (grants.zig)
+no `refused` entries). The grants are facts the kernel states,
+`kernel/grant/<role>/<key, hex>` {held: bool}: the genesis's step, the claim's
+(root to the claimant) and the admin operation `grant`'s state them; the gate (grants.zig)
 checks the principal the filters yielded against the roles that gate the
 handler's function — `root` passes anything, `user` any principal, an app
 role (`<app>.<role>`, declared in its app record's `roles`) its holders; no
