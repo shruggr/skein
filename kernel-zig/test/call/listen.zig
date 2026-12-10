@@ -12,6 +12,11 @@
 //!            answer of its own
 //!            ({status: 299, body "the reaction's"}) — which is never a client's
 //!   fails    a reaction that fails (exit 1)
+//!   off      off(<the body as text>, "heard"): answers {off: <the name>} or {error}
+//!   hearself states listen/self {n: 1}, then on("listen/self", "heard"), then states listen/self
+//!            {n: 2}: answers {on: "listen/self"}
+//!   offself  states listen/self {n: 3}, then off("listen/self", "heard"): answers {off: "listen/self"}
+//!   onbad    on(<the body as text>, "heard"), then fails (exit 1)
 //!   follow   plan-host-events 9: body dag-cbor {source, fact, route, end?} → the service request
 //!            srv("sub", "<source>/<fact>", {route, end?}): answers {stated: true} or {error}
 const std = @import("std");
@@ -22,6 +27,7 @@ const sk = struct {
     extern "skein" fn input(out: [*]u8, cap: u32) i32;
     extern "skein" fn state(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
+    extern "skein" fn off(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     extern "skein" fn srv(service: [*]const u8, service_len: u32, path: [*]const u8, path_len: u32, rec: [*]const u8, rec_len: u32) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
@@ -134,5 +140,47 @@ pub fn main() u8 {
         answer(a, 200, wrap(a, "stated", .{ .bool = true }));
         return 0;
     }
+    if (std.mem.eql(u8, func, "off")) {
+        const name = Value.bytesOf(req.get("body")) orelse fail("no body");
+        const f = "heard";
+        if (sk.off(name.ptr, @intCast(name.len), f.ptr, f.len) < 0) {
+            answer(a, 200, wrap(a, "error", cbor.string(lastError())));
+            return 0;
+        }
+        answer(a, 200, wrap(a, "off", cbor.string(name)));
+        return 0;
+    }
+    if (std.mem.eql(u8, func, "hearself")) {
+        self_(a, 1);
+        const name = "listen/self";
+        const f = "heard";
+        if (sk.on(name.ptr, name.len, f.ptr, f.len) < 0) fail("on");
+        self_(a, 2);
+        answer(a, 200, wrap(a, "on", cbor.string(name)));
+        return 0;
+    }
+    if (std.mem.eql(u8, func, "offself")) {
+        self_(a, 3);
+        const name = "listen/self";
+        const f = "heard";
+        if (sk.off(name.ptr, name.len, f.ptr, f.len) < 0) fail("off");
+        answer(a, 200, wrap(a, "off", cbor.string(name)));
+        return 0;
+    }
+    if (std.mem.eql(u8, func, "onbad")) {
+        const name = Value.bytesOf(req.get("body")) orelse fail("no body");
+        const f = "heard";
+        if (sk.on(name.ptr, @intCast(name.len), f.ptr, f.len) < 0) fail("on");
+        fail("a step that subscribes, then fails");
+    }
     fail("no such fn");
+}
+
+/// States listen/self {n}.
+fn self_(a: std.mem.Allocator, n: i64) void {
+    var m = cbor.MapBuilder.init(a);
+    m.put("event", cbor.string("listen/self")) catch fail("oom");
+    m.put("n", cbor.int(n)) catch fail("oom");
+    const b = cbor.encode(a, m.value()) catch fail("encode");
+    if (sk.state(b.ptr, @intCast(b.len), &scratch, 0) < 0) fail("state");
 }

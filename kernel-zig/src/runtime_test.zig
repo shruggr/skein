@@ -6942,3 +6942,105 @@ test "design 6, S4 \"names are level + protocol; the other party is not checked\
     try testing.expect(!std.mem.eql(u8, seen[0], seen[1]));
     try testing.expectEqual(@as(usize, 2), try signWaiting(w));
 }
+
+// ---------------------------------------------------------------- subscriptions: order, change-only, a step's own
+
+/// A world with `next` and `listen`, and `listen`'s rows /listen/<class> for each class named.
+fn subWorld(classes: []const []const u8) !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(al);
+    for (classes) |c| try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S(try std.mem.concat(al, u8, &.{ "/listen/", c })) }, .{ "role", S("user") }, .{ "handler", S(try std.mem.concat(al, u8, &.{ "listen.", c })) } }));
+    return listenWorld(true, rs.items);
+}
+
+/// The classes of the threads a fact named `name` set going after the tick `since`, in the order
+/// their first steps ran (their ticks).
+fn reactionsTo(w: *World, since: i64, name: []const u8) ![]const []const u8 {
+    const a = w.a();
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (try w.store().events(a, .{ .name = logm.STEP_FACT })) |r| {
+        if (r.version.tick <= since) continue;
+        const rec = (try w.store().get(a, r.record)).?;
+        if (!std.mem.eql(u8, Value.str(rec.get("method")).?, "start")) continue;
+        const o = (try w.store().get(a, Value.cidOf(rec.get("thread")).?)).?;
+        const f = (o.get("arrival") orelse continue).get("firing") orelse continue;
+        if (!std.mem.eql(u8, Value.str(f.get("name")).?, name)) continue;
+        try out.append(a, Value.str(o.get("class")).?);
+    }
+    return out.items;
+}
+
+fn expectClasses(want: []const []const u8, got: []const []const u8) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |x, y| try testing.expectEqualStrings(x, y);
+}
+
+/// `listen`'s `off` of its `heard` for `name`: answered {off: name}.
+fn listenOff(w: *World, name: []const u8, nonce: []const u8) !void {
+    const c = try w.arrive(try signedBy(w.a(), kk().stranger, "/listen/off", name, nonce));
+    try testing.expectEqualStrings(name, Value.str((try bodyOf(w.a(), c.answer)).get("off")).?);
+}
+
+test "subscriptions: the ones to a name fire in the order they were made, across apps — a repeat `on` keeps its place, `off` then `on` moves it last, an `off` of none changes nothing" {
+    const w = try subWorld(&.{"off"});
+    defer w.deinit();
+    const a = w.a();
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/on", "", "o1"));
+    try listenOn(w, "next/ping", "o2");
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/listen/onfail", "next/ping", "o3"));
+    var n = try w.mark();
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "o4"));
+    try expectClasses(&.{ "onping", "heard", "fails" }, try reactionsTo(w, n, "next/ping"));
+    // `off` then `on` again: last.
+    try listenOff(w, "next/ping", "o5");
+    try listenOn(w, "next/ping", "o6");
+    n = try w.mark();
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "o7"));
+    try expectClasses(&.{ "onping", "fails", "heard" }, try reactionsTo(w, n, "next/ping"));
+    // A repeat `on`, by either app: each keeps its place.
+    try listenOn(w, "next/ping", "o8");
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/on", "", "o9"));
+    n = try w.mark();
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "o10"));
+    try expectClasses(&.{ "onping", "fails", "heard" }, try reactionsTo(w, n, "next/ping"));
+    // `off`, then an `off` of none: answered, nothing else changes.
+    try listenOff(w, "next/ping", "o11");
+    try listenOff(w, "next/ping", "o12");
+    n = try w.mark();
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "o13"));
+    try expectClasses(&.{ "onping", "fails" }, try reactionsTo(w, n, "next/ping"));
+    try w.expectReplayAndRebuildSame();
+}
+
+test "subscriptions: a step's own `on` hears the facts that step stated, before and after the call; its own `off` hears none of them" {
+    const w = try subWorld(&.{ "hearself", "offself" });
+    defer w.deinit();
+    const a = w.a();
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/listen/hearself", "", "h1"));
+    var heard = try factsNamed(w, "listen/heard");
+    try testing.expectEqual(@as(usize, 2), heard.len);
+    for (heard, [_]i128{ 1, 2 }) |h, want| {
+        const hr = (try w.store().get(a, h.record)).?;
+        try testing.expectEqualStrings("listen/self", Value.str(hr.get("box")).?);
+        try testing.expectEqual(want, Value.intOf(hr.get("record").?.get("n")).?);
+    }
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/listen/offself", "", "h2"));
+    heard = try factsNamed(w, "listen/heard");
+    try testing.expectEqual(@as(usize, 2), heard.len);
+    try testing.expectEqual(@as(usize, 3), (try factsNamed(w, "listen/self")).len);
+    try w.expectReplayAndRebuildSame();
+}
+
+test "subscriptions: a step that subscribes and then fails subscribes nothing" {
+    const w = try subWorld(&.{"onbad"});
+    defer w.deinit();
+    const a = w.a();
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/listen/onbad", "next/ping", "b1"));
+    try testing.expectEqualStrings("errored", c.state);
+    const n = try w.mark();
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "b2"));
+    try expectClasses(&.{}, try reactionsTo(w, n, "next/ping"));
+    try w.expectReplayAndRebuildSame();
+}
