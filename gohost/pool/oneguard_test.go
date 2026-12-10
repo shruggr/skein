@@ -281,6 +281,37 @@ func TestGuardRouteChanged(t *testing.T) {
 	})
 }
 
+// 2b-2: what a check read of the route table is the whole table — a change to ANY row between a
+// check and its commit fails it (one rerun; the rerun passes and commits); a route command that changes
+// nothing (the same row added again) changes nothing a check read: no rerun.
+func TestGuardAnyRouteChange(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		p, _ := newPool(t, e, mem.New(), Config{})
+		root := claimed(t, p, "a")
+		route := func(op string, row map[string]any) {
+			body := dagcbor.MustEncode(map[string]any{"op": op, "row": row})
+			if c := commitSigned(t, p, "a", signedReq(t, root, "/kernel/route", body)); committed(c) == nil {
+				t.Fatalf("route %s: %+v", op, c)
+			}
+		}
+		elsewhere := map[string]any{"kind": "request", "path": "/elsewhere", "role": "user", "handler": "next.main.handle"}
+		arr := signedReq(t, newKey(t), "/user", nil)
+		r := checkOn(t, p, "a", arr)
+		route("add", elsewhere)
+		c, err := commitOn(t, p, "a", arr, r)
+		if err != nil || c.Reruns != 1 || committed(c) == nil {
+			t.Fatalf("another row added: %+v %v", c, err)
+		}
+		arr = signedReq(t, newKey(t), "/user", nil)
+		r = checkOn(t, p, "a", arr)
+		route("add", elsewhere)
+		c, err = commitOn(t, p, "a", arr, r)
+		if err != nil || c.Reruns != 0 || committed(c) == nil {
+			t.Fatalf("a route command that changes nothing: %+v %v", c, err)
+		}
+	})
+}
+
 // 2b-2 and P5: two identical signed requests racing (both checked before either is written): one
 // admitted; the other is refused at its COMMIT by the log's own duplicate check (409
 // "duplicate-envelope"), which runs before the store reads the conditions again; nothing written.

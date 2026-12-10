@@ -7367,3 +7367,129 @@ test "subscriptions: on, off, on of one subscription in one step ends on and fir
     try expectClasses(&.{ "fails", "onping", "heard" }, try reactionsTo(w, n, "next/ping"));
     try w.expectReplayAndRebuildSame();
 }
+
+// ---------------------------------------------------------------- the route table: what it holds, in what order, what a request matches
+
+/// The route table as code is handed it (callContext `routes`, the `routes` op's `rows`): its rows, in order.
+fn tableOf(w: *World) ![]const Value {
+    const a = w.a();
+    const rows = (try dispatch.current(a, w.store())) orelse &.{};
+    return (try dispatch.valueOf(a, rows)).array;
+}
+
+/// Root's `route` command: finished; its answer's `changed`.
+fn routeBy(w: *World, op: []const u8, r: Value, nonce: []const u8) !bool {
+    const a = w.a();
+    var m = cbor.MapBuilder.init(a);
+    try m.put("op", S(op));
+    try m.put("row", r);
+    const c = try w.arrive(try signedBy(a, kk().root, "/kernel/route", try cbor.encode(a, m.value()), nonce));
+    try testing.expectEqualStrings("finished", c.state);
+    return (try bodyOf(a, c.answer)).get("done").?.get("changed").?.bool;
+}
+
+fn expectTable(a: std.mem.Allocator, want: []const Value, got: []const Value) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |x, y| try testing.expectEqualSlices(u8, try cbor.encode(a, x), try cbor.encode(a, y));
+}
+
+/// The `id` of the row a request at `path` matched (its READY's row), or null when it was refused 404.
+fn matched(w: *World, path: []const u8, nonce: []const u8) !?[]const u8 {
+    const c = try w.check(try signedBy(w.a(), kk().stranger, path, "", nonce));
+    switch (c) {
+        .ready => |r| return Value.str(r.get("row").?.get("id")) orelse "(no id)",
+        .read => return "(read)",
+        .refused => |x| {
+            try testing.expectEqual(@as(i128, 404), x.status);
+            return null;
+        },
+        .invalid => return error.Invalid,
+    }
+}
+
+test "the route table: genesis rows in their order; a row replaced keeps its place; removed and added again comes last; an add of the same row and a remove of none change nothing; a replay and a rebuild hold the same" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const start = try startRows(a);
+    try expectTable(a, start, try tableOf(w));
+    const rx = try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/s5/x") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } });
+    const ry = try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/s5/y") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } });
+    const rz = try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/s5/z") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } });
+    const ry2 = try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/s5/y") }, .{ "role", S("root") }, .{ "handler", S("next.main.handle") } });
+    // A request at /s5/y committed under the row as it stands (its entry records it).
+    try testing.expect(try routeBy(w, "add", rx, "o1"));
+    try testing.expect(try routeBy(w, "add", ry, "o2"));
+    try testing.expect(try routeBy(w, "add", rz, "o3"));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/s5/y", "", "o4"));
+    var want = std.array_list.Managed(Value).init(a);
+    try want.appendSlice(start);
+    try want.appendSlice(&.{ rx, ry, rz });
+    try expectTable(a, want.items, try tableOf(w));
+    // Replaced: in its place.
+    try testing.expect(try routeBy(w, "add", ry2, "o5"));
+    want.items[start.len + 1] = ry2;
+    try expectTable(a, want.items, try tableOf(w));
+    // Removed, then added again: last.
+    try testing.expect(try routeBy(w, "remove", rx, "o6"));
+    _ = want.orderedRemove(start.len);
+    try expectTable(a, want.items, try tableOf(w));
+    try testing.expect(try routeBy(w, "add", rx, "o7"));
+    try want.append(rx);
+    try expectTable(a, want.items, try tableOf(w));
+    // A genesis row replaced keeps its place too.
+    const user2 = try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/user") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") }, .{ "note", S("again") } });
+    try testing.expect(try routeBy(w, "add", user2, "o8"));
+    want.items[0] = user2;
+    try expectTable(a, want.items, try tableOf(w));
+    // The same row again, a row not there removed: `changed` false, the table as it was.
+    try testing.expect(!try routeBy(w, "add", rz, "o9"));
+    try testing.expect(!try routeBy(w, "remove", try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/s5/none") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }), "o10"));
+    try expectTable(a, want.items, try tableOf(w));
+    try w.expectReplayAndRebuildSame();
+    try expectTable(a, want.items, try tableOf(w));
+}
+
+test "the route table: what a request matches — the exact path before a prefix; the longest prefix; a prefix row at the path itself; a read and a request row share a path; an event row is no request's; a removed row 404; a replaced row's new handler" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    const T = Value{ .bool = true };
+    var rs = std.array_list.Managed(Value).init(al);
+    try rs.appendSlice(try startRows(al));
+    const exact = try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/m/x") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") }, .{ "id", S("exact") } });
+    const short = try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/m/") }, .{ "prefix", T }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") }, .{ "id", S("short") } });
+    const px = try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/m/x") }, .{ "prefix", T }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") }, .{ "id", S("px") } });
+    try rs.appendSlice(&.{
+        exact,
+        short,
+        try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/m/deep/") }, .{ "prefix", T }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") }, .{ "id", S("deep") } }),
+        px,
+        try row(al, &.{ .{ "kind", S("event") }, .{ "name", S("/n/e") }, .{ "handler", S("next.main.event") }, .{ "id", S("event") } }),
+    });
+    const w = try World.init(testing.allocator, rs.items, true);
+    defer w.deinit();
+    const a = w.a();
+    try testing.expectEqualStrings("exact", (try matched(w, "/m/x", "m1")).?);
+    try testing.expectEqualStrings("px", (try matched(w, "/m/xy", "m2")).?);
+    try testing.expectEqualStrings("deep", (try matched(w, "/m/deep/z", "m3")).?);
+    try testing.expectEqualStrings("short", (try matched(w, "/m/deep", "m4")).?);
+    try testing.expectEqualStrings("short", (try matched(w, "/m/y", "m5")).?);
+    try testing.expect((try matched(w, "/n/e", "m6")) == null); // the event row's name is no path
+    try testing.expect((try matched(w, "/n", "m7")) == null);
+    // The exact row removed: the prefix row at the path itself takes it.
+    try testing.expect(try routeBy(w, "remove", exact, "m8"));
+    try testing.expectEqualStrings("px", (try matched(w, "/m/x", "m9")).?);
+    // The prefix row replaced: its new handler's settings.
+    try testing.expect(try routeBy(w, "add", try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/m/x") }, .{ "prefix", T }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") }, .{ "id", S("px2") } }), "m10"));
+    try testing.expectEqualStrings("px2", (try matched(w, "/m/xz", "m11")).?);
+    // A read row at /m/x (the exact key free): it answers; a request row at /m/x replaces it.
+    try testing.expect(try routeBy(w, "add", try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/m/x") }, .{ "role", S("anyone") }, .{ "handler", S("next.main.read") }, .{ "id", S("read") } }), "m12"));
+    try testing.expectEqualStrings("(read)", (try matched(w, "/m/x", "m13")).?);
+    try testing.expect(try routeBy(w, "add", exact, "m14"));
+    try testing.expectEqualStrings("exact", (try matched(w, "/m/x", "m15")).?);
+    // The short prefix removed: /m/y has no row.
+    try testing.expect(try routeBy(w, "remove", short, "m16"));
+    try testing.expect((try matched(w, "/m/y", "m17")) == null);
+    try w.expectReplayAndRebuildSame();
+}
