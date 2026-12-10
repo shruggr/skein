@@ -250,7 +250,6 @@ var rows = []any{
 	map[string]any{"kind": "request", "path": "/kernel/head", "role": "root", "handler": "kernel.head"},
 	map[string]any{"kind": "request", "path": "/c", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
-	map[string]any{"kind": "request", "path": "/await", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.awaitname"},
 	map[string]any{"kind": "read", "path": "/r", "role": "anyone", "handler": "next.main.read"},
 }
 

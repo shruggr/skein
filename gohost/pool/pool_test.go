@@ -507,7 +507,7 @@ func TestGrantedWhileCancelling(t *testing.T) {
 
 // The store reports every fact of one instance in the kernel's order, with jobs from many goroutines;
 // each /ping's own fact, then its thread's (design 2d: at the same step, after its own); a waiting
-// thread's fact comes in the job that woke it.
+// thread's fact comes in the job that woke it (D2: the hand-in of the signing thread it waits on).
 func TestSavesInOrder(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		p, rec := newPool(t, e, mem.New(), Config{Size: 4})
@@ -550,16 +550,15 @@ func TestSavesInOrder(t *testing.T) {
 			}
 			last = hi
 		}
-		// answered: a thread that waits, woken by a later /ping.
-		w := committed(commit(t, p, "a", "/await"))
-		if w["state"] != "waiting" {
-			t.Fatalf("%v", w)
-		}
-		if _, k := factOf(rec.facts("a"), w["thread"].(cid.Cid)); k != 0 {
+		// answered: a thread that waits on a signing thread, woken by the later hand-in of its answer.
+		ik := newKey(t)
+		makeSigner(t, p, "s", ik)
+		w, _, answer := waitOnSigning(t, p, "s", ik)
+		if _, k := factOf(rec.facts("s"), w["thread"].(cid.Cid)); k != 0 {
 			t.Fatal("a waiting thread's fact")
 		}
-		commit(t, p, "a", "/ping")
-		if _, k := factOf(rec.facts("a"), w["thread"].(cid.Cid)); k != 1 {
+		commitSigned(t, p, "s", answer)
+		if _, k := factOf(rec.facts("s"), w["thread"].(cid.Cid)); k != 1 {
 			t.Fatalf("%d facts of the woken thread", k)
 		}
 	})

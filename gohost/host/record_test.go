@@ -140,32 +140,12 @@ func TestServeRecordSame(t *testing.T) {
 			if len(pings) != 2 || !bytes.Equal(dagcbor.MustEncode(pings[0]), dagcbor.MustEncode(pings[1])) {
 				t.Fatalf("the logged /ping records: %v", pings)
 			}
-			// The wait for the thread's fact: /await rests until a /ping; once over HTTP, once handed in.
-			await := func(send func() reply) reply {
-				got := make(chan reply, 1)
-				go func() { got <- send() }()
-				deadline := time.Now().Add(10 * time.Second)
-				for v.h.Front().Waiting() == 0 && time.Now().Before(deadline) {
-					time.Sleep(20 * time.Millisecond)
-				}
-				if r := v.post("/@app/ping", []byte("w")); r.status != 200 {
-					t.Fatal(r)
-				}
-				select {
-				case r := <-got:
-					return r
-				case <-time.After(15 * time.Second):
-					t.Fatal("the awaiting request was not answered")
-				}
-				return reply{}
-			}
-			overHTTP := await(func() reply { return v.rawAt("POST", "/@app/await", "example.com", nil, []byte{}) })
-			handed := await(func() reply {
-				return v.handIn("example.com", front.Record{Method: "POST", Path: "/@app/await", Headers: map[string]string{"content-length": "0"}})
-			})
-			if m, err := dagcbor.Map(handed.body); err != nil || m["woke"] == nil {
-				t.Fatalf("await: %s", handed)
-			}
+			// The wait for the thread's fact: a request waits on the signing thread its step started, the
+			// host's answerer answers it (D2); once over HTTP, once handed in.
+			v.waitApp("sg")
+			overHTTP := v.rawAt("POST", "/@sg/fieldsrun-sign", "example.com", nil, waitFrame)
+			handed := v.handIn("example.com", front.Record{Method: "POST", Path: "/@sg/fieldsrun-sign", Headers: map[string]string{"content-length": fmt.Sprint(len(waitFrame))}, Body: waitFrame})
+			waited(t, handed)
 			sameAnswer(t, "await", overHTTP, handed)
 			// A submit to the fixture app (the chain's CHECK and the joined COMMIT): each with its own
 			// spend, both answered {txid}.

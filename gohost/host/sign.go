@@ -15,8 +15,8 @@ package host
 //     instance), through Front.ServeRecord, as any host service hands a request in.
 //
 // The kernel checks the answer (its CHECK: a signature or key under counterparty anyone verified
-// against the instance's key, anything else recorded as the host's answer), ends S, and resumes the
-// thread that awaits it in the same write. A told save is DONE when the kernel answered each of its
+// against the instance's key, anything else recorded as the host's answer) and ends S; in the same
+// write the waiting thread's continuation runs when all it waits for are in. A told save is DONE when the kernel answered each of its
 // hand-ins (200; 409 ERR_NOT_WAITING: answered before — a repeat), or the instance does not run and the
 // work is kept for its start (tell.Work.Skip), or it is no instance (dropped). Anything else — a host
 // error, any other answer to the hand-in (an image with no /kernel/sign row: 404) — is logged and tried

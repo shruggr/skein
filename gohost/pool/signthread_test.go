@@ -19,10 +19,11 @@ import (
 // Design 6 (plan-signing-thread.md): a step's key work is a signing thread; the host answers it with a
 // `signed` POST /kernel/sign from the instance's own key. These tests play the host by hand.
 
-// signRows: the test program's `sign` (answering {thread} at once: `nowait`; any proven sender) and
-// the answer's row.
+// signRows: the test program's `sign` (answering {thread} at once: `nowait`; any proven sender), a
+// request that waits on a thread named by its body (`awaitthread`) and the answer's row.
 var signRows = []any{
 	map[string]any{"kind": "request", "path": "/sign-nowait", "role": "user", "handler": "next.main.sign", "nowait": true},
+	map[string]any{"kind": "request", "path": "/awaitthread", "role": "user", "handler": "next.main.awaitthread"},
 	map[string]any{"kind": "request", "path": "/kernel/sign", "role": "user", "handler": "kernel.sign"},
 }
 
@@ -93,6 +94,29 @@ func signedTo(t testing.TB, from, to *ec.PrivateKey, path string, body []byte) m
 func handIn(t testing.TB, ik *ec.PrivateKey, s cid.Cid, frame []byte) map[string]any {
 	t.Helper()
 	return signedTo(t, ik, ik, "/kernel/sign", dagcbor.MustEncode(map[string]any{"thread": s, "frame": frame}))
+}
+
+// waitOnSigning (D2): on the signer instance h (makeSigner, its key ik) a signing thread st
+// (/sign-nowait) and a request that waits on it (/awaitthread): the waiting request's commit, st, and
+// the hand-in that answers st (go-sdk's answer, signed by ik) for the test to commit when it chooses.
+func waitOnSigning(t testing.TB, p *Pool, h string, ik *ec.PrivateKey) (w map[string]any, st cid.Cid, answer map[string]any) {
+	t.Helper()
+	data := []byte("the waited-on bytes")
+	launched := commitSigned(t, p, h, signedTo(t, newKey(t), ik, "/sign-nowait", sigRequest(t, data)))
+	st = asMap(t, mustDecode(t, asMap(t, committed(launched)["answer"])["body"].([]byte)))["thread"].(cid.Cid)
+	w = committed(commitSigned(t, p, h, signedTo(t, newKey(t), ik, "/awaitthread", st.Bytes())))
+	if w["state"] != "waiting" {
+		t.Fatalf("the request on the signing thread: %v", w)
+	}
+	wl, err := wallet.NewCompletedProtoWallet(ik)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := substrates.NewWalletWireProcessor(wl).TransmitToWallet(context.Background(), sigRequest(t, data))
+	if err != nil || len(frame) == 0 || frame[0] != 0 {
+		t.Fatalf("go-sdk's answer: %x %v", frame, err)
+	}
+	return w, st, handIn(t, ik, st, frame)
 }
 
 // design 6, S3 / 2b-2 "the signing thread is waiting" is a condition of the answer's commit: two answers

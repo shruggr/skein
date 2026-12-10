@@ -123,14 +123,16 @@ func stop(t testing.TB, h *Host) {
 	}
 }
 
-// STOP with requests in flight: a request waiting for its thread's answer is answered 202 at once; a
-// start on the home works and serves the instance.
+// STOP with requests in flight: a request waiting for its thread's answer (a signing thread whose
+// answer is refused: no /kernel/sign row, D2) is answered 202 at once; a start on the home works and
+// serves the instance.
 func TestStopInFlight(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{answerWait: time.Minute})
 		v.app("app", true)
+		v.waitAppNoRow("sg")
 		got := make(chan reply, 1)
-		go func() { r, _ := v.do(context.Background(), "POST", "/@app/await", nil, nil); got <- r }()
+		go func() { r, _ := v.do(context.Background(), "POST", "/@sg/fieldsrun-sign", waitFrame, nil); got <- r }()
 		time.Sleep(500 * time.Millisecond)
 		start := time.Now()
 		v.stop()

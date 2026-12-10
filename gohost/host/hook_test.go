@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/follow"
 	"github.com/shruggr/skein/gohost/front"
@@ -123,8 +122,9 @@ func TestServiceToldInOrder(t *testing.T) {
 func ordered(b []byte) int64 { return int64(binary.BigEndian.Uint64(b) ^ 1<<63) }
 
 // The stock services behave the same with and without a product's: the wait for a thread's fact (the
-// front's, design 2d); a submit's subscription delivered (the follower). With a product's service: it
-// is told the threads' facts (the waiting request's and the /ping's) and the subscription's statement.
+// front's, design 2d: a request waiting on a signing thread the host's answerer answers, D2); a
+// submit's subscription delivered (the follower). With a product's service: it is told the threads'
+// facts (the waiting request's and its signing thread's) and the subscription's statement.
 func TestStockServices(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		for _, withHook := range []bool{false, true} {
@@ -135,30 +135,14 @@ func TestStockServices(t *testing.T) {
 					o.services = []tell.Service{rec.service()}
 				}
 				v := newEnv(t, b, o)
-				v.app("app", true)
-				got := make(chan reply, 1)
-				go func() { r, _ := v.do(context.Background(), "POST", "/@app/await", nil, nil); got <- r }()
-				deadline := time.Now().Add(10 * time.Second)
-				for v.h.Front().Waiting() == 0 && time.Now().Before(deadline) {
-					time.Sleep(20 * time.Millisecond)
-				}
-				if r := v.post("/@app/ping", nil); r.status != 200 {
-					t.Fatal(r)
-				}
-				select {
-				case r := <-got:
-					if m, err := dagcbor.Map(r.body); r.status != 200 || err != nil || m["woke"] == nil {
-						t.Fatalf("%s %v", r, m)
-					}
-				case <-time.After(15 * time.Second):
-					t.Fatal("the awaiting request was not answered")
-				}
+				v.waitApp("sg")
+				waited(t, v.post("/@sg/fieldsrun-sign", waitFrame))
 				if withHook {
 					deadline := time.Now().Add(10 * time.Second)
-					for len(rec.facts("app", front.ThreadFacts)) < 2 && time.Now().Before(deadline) {
+					for len(rec.facts("sg", front.ThreadFacts)) < 2 && time.Now().Before(deadline) {
 						time.Sleep(10 * time.Millisecond)
 					}
-					if fs := rec.facts("app", front.ThreadFacts); len(fs) != 2 {
+					if fs := rec.facts("sg", front.ThreadFacts); len(fs) != 2 {
 						t.Fatalf("the service's facts of threads: %+v", fs)
 					}
 				} else if len(rec.got) != 0 {

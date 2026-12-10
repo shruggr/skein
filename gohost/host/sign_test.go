@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -31,6 +32,55 @@ import (
 var signRows = []any{
 	map[string]any{"kind": "request", "path": "/sign", "role": "user", "handler": "next.main.sign"},
 	map[string]any{"kind": "request", "path": SignPath, "role": "user", "handler": "kernel.sign"},
+}
+
+// waitRows (D2: a request is held only by a thread answered from outside, a signing thread): a
+// request whose own step starts a signing thread and waits on it — the fixture's fieldsrun on
+// /fieldsrun-sign, its body the frame (anyone, the check `pass`), answered {n: 2, note: the body} once
+// the thread is answered — and the row the host's answers come in at.
+var waitRows = []any{
+	map[string]any{"kind": "request", "path": "/fieldsrun-sign", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.fieldsrun"},
+	map[string]any{"kind": "request", "path": SignPath, "role": "user", "handler": "kernel.sign"},
+}
+
+// waitFrame: the body of a request on waitRows: go-sdk's createSignature frame.
+var waitFrame = sigFrame([]byte("w"))
+
+// waitApp: an instance h of waitRows, started: the host's own answerer answers its signing threads.
+func (v *env) waitApp(h string) { v.signAppWith(h, waitRows, nil) }
+
+// waitAppNoRow: an instance h of waitRows without the /kernel/sign row — the answerer's hand-in is
+// refused (404) and tried again after a back-off, so a request on it stays waiting — and a root
+// that may add the row (addSignRow): its identity and the root.
+func (v *env) waitAppNoRow(h string) ([]byte, *ec.PrivateKey) {
+	v.t.Helper()
+	root, err := ec.NewPrivateKey()
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	rows := []any{waitRows[0], map[string]any{"kind": "request", "path": "/kernel/route", "role": "root", "handler": "kernel.route"}}
+	return v.signAppWith(h, rows, map[string]any{"root": []any{root.PubKey().Compressed()}}), root
+}
+
+// addSignRow: root adds h's /kernel/sign row (waitAppNoRow): the answerer's next try answers.
+func (v *env) addSignRow(h string, id []byte, root *ec.PrivateKey) {
+	v.t.Helper()
+	add := dagcbor.MustEncode(map[string]any{"op": "add", "row": waitRows[1]})
+	if r := v.signedPostBy(root, h, id, "/kernel/route", add); r.status != http.StatusOK {
+		v.t.Fatalf("adding the row: %s", r)
+	}
+}
+
+// waited: r is the answer of a request on waitRows: 200 {n: 2, note: waitFrame}.
+func waited(t testing.TB, r reply) {
+	t.Helper()
+	m, err := dagcbor.Map(r.body)
+	if r.status != http.StatusOK || err != nil || m["n"] != int64(2) {
+		t.Fatalf("the waiting request's answer: %s %v", r, m)
+	}
+	if note, _ := m["note"].([]byte); !bytes.Equal(note, waitFrame) {
+		t.Fatalf("the waiting request's answer: %v", m)
+	}
 }
 
 // signApp: an instance h of the test program whose app holds the kernel service `signer`, its identity

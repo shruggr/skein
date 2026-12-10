@@ -2,7 +2,6 @@ package front
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -12,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/bsv-blockchain/go-sdk/wallet/substrates"
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 
@@ -20,18 +22,24 @@ import (
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/pool"
+	signedreq "github.com/shruggr/skein/gohost/signed"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/tell"
 )
 
 // Design 2d, the front's wait over a real pool: an instance "a" of the kernel's test program
-// (kernel-zig/test/call/next.wasm), its saves told to the front's Service.
+// (kernel-zig/test/call/next.wasm), its saves told to the front's Service. A request is held only by
+// a thread answered from outside (D2): the instance holds the kernel service `signer`; a request
+// waits on a signing thread (/awaitthread on one /sign-nowait made) and the test hands the answer in
+// (/kernel/sign, signed by the instance's own key) when it chooses.
 
 var waitRows = []any{
 	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
-	map[string]any{"kind": "request", "path": "/await", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.awaitname"},
 	map[string]any{"kind": "request", "path": "/boom", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
+	map[string]any{"kind": "request", "path": "/sign-nowait", "role": "user", "handler": "next.main.sign"},
+	map[string]any{"kind": "request", "path": "/awaitthread", "role": "user", "handler": "next.main.awaitthread"},
+	map[string]any{"kind": "request", "path": "/kernel/sign", "role": "user", "handler": "kernel.sign"},
 }
 
 // failing: a store whose writers' pointer-moving commits fail while `fail` is above 0 and the
@@ -89,16 +97,20 @@ func (s *failingStore) Chain(p store.ChainPart) error {
 	return s.Store.(store.Conditional).Chain(p)
 }
 
-// waitFront: a Front over a pool of b's engine with instance "a"; the store's saves told to the
-// front's Service by a tell.Tool (as the host does).
-func waitFront(t *testing.T, b enginetest.Backend) *Front {
-	f, _ := waitFrontOn(t, b)
-	return f
+// waitFront: a Front over a pool of b's engine with instance "a" (its identity ik); the store's
+// saves told to the front's Service by a tell.Tool (as the host does).
+func waitFront(t *testing.T, b enginetest.Backend) (*Front, *ec.PrivateKey) {
+	f, _, ik := waitFrontOn(t, b)
+	return f, ik
 }
 
 // waitFrontOn: the same, with its store (one that fails on demand).
-func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing) {
+func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing, *ec.PrivateKey) {
 	t.Helper()
+	ik, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
 	e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes())
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +134,6 @@ func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing) {
 	}
 	h, _ := mh.Sum(wasm, mh.SHA2_256, -1)
 	code := cid.NewCidV1(cid.Raw, h)
-	identity, _ := hex.DecodeString("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
 	err = p.Job(context.Background(), "a", func(w *pool.Writer) error {
 		put := func(v any) cid.Cid {
 			r, err := w.Op("put", v)
@@ -137,7 +148,8 @@ func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing) {
 		}
 		prog := put(map[string]any{"kind": "program", "name": "next", "app": "next", "code": map[string]any{"wasm": code}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
 		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
-		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": "a", "routes": waitRows, "heads": map[string]any{"next/app": app}})
+		g := put(map[string]any{"kind": "genesis", "identity": ik.PubKey().Compressed(), "handle": "a", "routes": waitRows, "heads": map[string]any{"next/app": app},
+			"services": map[string]any{"next": []any{"signer"}}})
 		if r, err := w.Op("append", map[string]any{"kind": "log", "prev": nil, "n": 0, "time": []any{1, 0}, "genesis": g}); err != nil || r.Error != "" {
 			t.Fatalf("append: %v %s", err, r.Error)
 		}
@@ -149,14 +161,20 @@ func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing) {
 	if err := p.Recover(context.Background(), "a"); err != nil {
 		t.Fatal(err)
 	}
-	return f, s
+	return f, s, ik
 }
 
 // commitOnly: CHECK and COMMIT of a request to path, as the front makes them, without the front's
 // wait: the committed map.
 func commitOnly(t *testing.T, f *Front, path string) map[string]any {
 	t.Helper()
-	a := arrival(Record{Method: "POST", Path: path}.value(), 0, time.Now())
+	return commitRecord(t, f, Record{Method: "POST", Path: path}.value())
+}
+
+// commitRecord: commitOnly of a request record.
+func commitRecord(t *testing.T, f *Front, rec map[string]any) map[string]any {
+	t.Helper()
+	a := arrival(rec, 0, time.Now())
 	var checked kernel.Reply
 	if err := f.o.Pool.View(context.Background(), "a", func(c *pool.Call) (err error) {
 		checked, err = c.Check(a)
@@ -180,10 +198,84 @@ func commitOnly(t *testing.T, f *Front, path string) map[string]any {
 
 // serve: a request to path through the whole front flow (CHECK, COMMIT, the wait).
 func serve(f *Front, path string) *httptest.ResponseRecorder {
+	return serveRecord(f, Record{Method: "POST", Path: path}.value())
+}
+
+// serveRecord: serve of a request record.
+func serveRecord(f *Front, rec map[string]any) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	ctx := context.Background()
-	f.answer(ctx, ctx, w, "a", 0, Record{Method: "POST", Path: path}.value())
+	f.answer(ctx, ctx, w, "a", 0, rec)
 	return w
+}
+
+// signedRecord: a `signed` request record to path from `from` to the instance whose key is `to`.
+func signedRecord(t *testing.T, from, to *ec.PrivateKey, path string, body []byte) map[string]any {
+	t.Helper()
+	w, err := wallet.NewCompletedProtoWallet(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Record{Method: "POST", Path: path, Body: body}
+	sig, err := signedreq.Signature(context.Background(), w, to.PubKey().Compressed(), r.Payload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Signature = sig
+	return r.value()
+}
+
+// captured: a wallet wire that keeps the request frame go-sdk's client makes (and answers nothing).
+type captured struct{ frame []byte }
+
+func (c *captured) TransmitToWallet(_ context.Context, m []byte) ([]byte, error) {
+	c.frame = m
+	return nil, errors.New("captured")
+}
+
+// signingThread (D2): a signing thread of instance "a" (/sign-nowait: go-sdk's createSignature
+// frame), and the hand-in that answers it — go-sdk's answer, POST /kernel/sign signed by ik, the
+// instance's own key — for the test to send when it chooses.
+func signingThread(t *testing.T, f *Front, ik *ec.PrivateKey) (cid.Cid, map[string]any) {
+	t.Helper()
+	c := &captured{}
+	_, _ = (&substrates.WalletWireTransceiver{Wire: c}).CreateSignature(context.Background(), wallet.CreateSignatureArgs{EncryptionArgs: wallet.EncryptionArgs{
+		ProtocolID: wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "certificate signature"},
+		KeyID:      "k1", Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeAnyone}}, Data: []byte("the waited-on bytes")}, "")
+	if c.frame == nil {
+		t.Fatal("go-sdk made no frame")
+	}
+	stranger, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm := commitRecord(t, f, signedRecord(t, stranger, ik, "/sign-nowait", c.frame))
+	ans, _ := cm["answer"].(map[string]any)
+	body, _ := ans["body"].([]byte)
+	m, err := dagcbor.Map(body)
+	st, _ := m["thread"].(cid.Cid)
+	if err != nil || !st.Defined() {
+		t.Fatalf("/sign-nowait: %v", cm)
+	}
+	wl, err := wallet.NewCompletedProtoWallet(ik)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := substrates.NewWalletWireProcessor(wl).TransmitToWallet(context.Background(), c.frame)
+	if err != nil || len(frame) == 0 || frame[0] != 0 {
+		t.Fatalf("go-sdk's answer: %x %v", frame, err)
+	}
+	return st, signedRecord(t, ik, ik, "/kernel/sign", dagcbor.MustEncode(map[string]any{"thread": st, "frame": frame}))
+}
+
+// awaiting: a request record from a stranger to "a" that waits on the thread st (/awaitthread).
+func awaiting(t *testing.T, ik *ec.PrivateKey, st cid.Cid) map[string]any {
+	t.Helper()
+	stranger, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signedRecord(t, stranger, ik, "/awaitthread", st.Bytes())
 }
 
 // Design 2d (P6): a request that must wait registers, then reads its thread's fact (latest by name),
@@ -193,18 +285,19 @@ func serve(f *Front, path string) *httptest.ResponseRecorder {
 func TestWaitThreadFact(t *testing.T) {
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
-			f := waitFront(t, b)
+			f, ik := waitFront(t, b)
 			ctx := context.Background()
-			// Committed waiting; then woken and finished by a /ping (its fact saved, handed over with
-			// no waiter); only then the waiter.
-			cm := commitOnly(t, f, "/await")
+			// Committed waiting on a signing thread; then woken and finished by the hand-in of its
+			// answer (its fact saved, handed over with no waiter); only then the waiter.
+			st, answer := signingThread(t, f, ik)
+			cm := commitRecord(t, f, awaiting(t, ik, st))
 			thread, _ := cm["thread"].(cid.Cid)
 			entry, _ := cm["entry"].(cid.Cid)
 			if cm["state"] != "waiting" || !thread.Defined() {
 				t.Fatalf("%v", cm)
 			}
-			if w := serve(f, "/ping"); w.Code != 200 {
-				t.Fatalf("/ping: %d %s", w.Code, w.Body)
+			if w := serveRecord(f, answer); w.Code != 200 {
+				t.Fatalf("the hand-in: %d %s", w.Code, w.Body)
 			}
 			if f.Waiting() != 0 {
 				t.Fatal("a waiter before any wait")
@@ -215,12 +308,13 @@ func TestWaitThreadFact(t *testing.T) {
 			if w.Code != 200 || time.Since(start) > 5*time.Second || f.Waiting() != 0 {
 				t.Fatalf("the late waiter: %d %s after %v", w.Code, w.Body, time.Since(start))
 			}
-			if m, err := dagcbor.Map(w.Body.Bytes()); err != nil || m["woke"] == nil {
+			if m, err := dagcbor.Map(w.Body.Bytes()); err != nil || m["resolved"] == nil {
 				t.Fatalf("%v %v", m, err)
 			}
-			// A waiter registered first: woken when the fact's save is told, when a /ping finishes its thread.
+			// A waiter registered first: woken when the fact's save is told, when the hand-in finishes its thread.
+			st2, answer2 := signingThread(t, f, ik)
 			done := make(chan *httptest.ResponseRecorder, 1)
-			go func() { done <- serve(f, "/await") }()
+			go func() { done <- serveRecord(f, awaiting(t, ik, st2)) }()
 			deadline := time.Now().Add(10 * time.Second)
 			for f.Waiting() == 0 && time.Now().Before(deadline) {
 				time.Sleep(10 * time.Millisecond)
@@ -228,12 +322,12 @@ func TestWaitThreadFact(t *testing.T) {
 			if f.Waiting() != 1 {
 				t.Fatal("the request is not waiting")
 			}
-			if w := serve(f, "/ping"); w.Code != 200 {
-				t.Fatalf("/ping: %d %s", w.Code, w.Body)
+			if w := serveRecord(f, answer2); w.Code != 200 {
+				t.Fatalf("the hand-in: %d %s", w.Code, w.Body)
 			}
 			select {
 			case w := <-done:
-				if m, err := dagcbor.Map(w.Body.Bytes()); w.Code != 200 || err != nil || m["woke"] == nil {
+				if m, err := dagcbor.Map(w.Body.Bytes()); w.Code != 200 || err != nil || m["resolved"] == nil {
 					t.Fatalf("%d %v %v", w.Code, m, err)
 				}
 			case <-time.After(15 * time.Second):
@@ -274,7 +368,7 @@ func TestWaitThreadFact(t *testing.T) {
 func TestWaitNotProcessed(t *testing.T) {
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
-			f, s := waitFrontOn(t, b)
+			f, s, _ := waitFrontOn(t, b)
 			s.mu.Lock()
 			s.skip, s.fail = 1, 1 // write 1 passes; write 2 fails
 			s.mu.Unlock()
@@ -308,11 +402,12 @@ func TestWaitNotProcessed(t *testing.T) {
 // name, are not woken; Stopping ends the waits.
 func TestService(t *testing.T) {
 	b := enginetest.Backends()[0]
-	f := waitFront(t, b)
+	f, ik := waitFront(t, b)
 	if sv := f.Service(); sv.Durable || len(sv.Patterns) != 1 || sv.Patterns[0] != (tell.Pattern{Prefix: ThreadFacts}) {
 		t.Fatalf("%+v", sv)
 	}
-	cm := commitOnly(t, f, "/await")
+	st, answer := signingThread(t, f, ik)
+	cm := commitRecord(t, f, awaiting(t, ik, st))
 	th, _ := cm["thread"].(cid.Cid)
 	if cm["state"] != "waiting" || !th.Defined() {
 		t.Fatalf("%v", cm)
@@ -331,7 +426,7 @@ func TestService(t *testing.T) {
 			return false
 		}
 	}
-	commitOnly(t, f, "/ping") // wakes /await: its thread's fact, and the /ping's own
+	commitRecord(t, f, answer) // wakes /awaitthread: its thread's fact, and the signing thread's
 	if !woken(ch) || woken(cho) || woken(cht) || f.Waiting() != 2 {
 		t.Fatal("the thread's fact did not wake its waiter alone")
 	}

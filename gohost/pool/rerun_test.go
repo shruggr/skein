@@ -200,11 +200,11 @@ func TestRerunPing(t *testing.T) {
 	})
 }
 
-// What a commit states is reported only after its save (Q-T6): a request waiting (/await) is woken
-// by a /ping whose save loses a condition (`again`, kind store) or fails (ERR_NOT_APPENDED); no
-// thread's fact and no app fact of the lost attempt is reported. The commit that lands reports the
-// waiter's thread's fact (design 2d), the /ping's own, and one app fact; past the reruns' bound
-// (ErrContended) or after a failed save (ERR_NOT_APPENDED, no second attempt) none at all.
+// What a commit states is reported only after its save (Q-T6): a request waiting on a signing thread
+// (D2) is woken by the hand-in of its answer, whose save loses a condition (`again`, kind store) or
+// fails (ERR_NOT_APPENDED); no thread's fact and no app fact of the lost attempt is reported. The
+// commit that lands reports the signing thread's fact and the waiter's (design 2d); past the reruns'
+// bound (ErrContended) or after a failed save (ERR_NOT_APPENDED, no second attempt) none at all.
 func TestRerunAnswersAfterSave(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		for _, c := range []struct {
@@ -220,19 +220,13 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 			t.Run(c.name, func(t *testing.T) {
 				f := &faulty{Engine: mem.New()}
 				p, rec := newPool(t, e, f, Config{Size: 1})
-				makeInstance(t, p, "a")
-				w := committed(commit(t, p, "a", "/await"))
-				if w["state"] != "waiting" {
-					t.Fatalf("%v", w)
-				}
+				ik := newKey(t)
+				makeSigner(t, p, "a", ik)
+				w, st, answer := waitOnSigning(t, p, "a", ik)
 				emits, facts := len(rec.emits("a")), len(rec.facts("a"))
-				ping := check(t, p, "a", "/ping")
+				checked := checkOn(t, p, "a", answer)
 				f.set(c.fail, nil)
-				var out Committed
-				err := p.Job(context.Background(), "a", func(wr *Writer) (err error) {
-					out, err = ping.in(wr)
-					return err
-				})
+				out, err := commitOn(t, p, "a", answer, checked)
 				f.set(nil, nil)
 				fs := rec.facts("a")[facts:]
 				gotEmits := len(rec.emits("a")) - emits
@@ -249,8 +243,9 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 					t.Fatalf("%+v %v", out, err)
 				}
 				wf, n := factOf(fs, w["thread"].(cid.Cid))
-				if len(fs) != 2 || n != 1 || gotEmits != 1 {
-					t.Fatalf("%d facts of threads (the waiter's %d), %d app facts: want the waiter's and the ping's, one app fact, from the commit that saved", len(fs), n, gotEmits)
+				_, ns := factOf(fs, st)
+				if len(fs) != 2 || n != 1 || ns != 1 || gotEmits != 0 {
+					t.Fatalf("%d facts of threads (the waiter's %d, the signing thread's %d), %d app facts: want the waiter's and the signing thread's, no app fact, from the commit that saved", len(fs), n, ns, gotEmits)
 				}
 				m := rec.record(t, "a", wf)
 				if m["state"] != "finished" || m["app"] != "kernel" {
