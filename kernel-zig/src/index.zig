@@ -15,9 +15,8 @@
 //   t threads   at ‖ origin                → null                (thread chains, by origin.at)
 //   r resting   ord ‖ origin               → null                (threads not finished: what start resumes, 0.8.0: in
 //                                                                the order of their tips' step numbers; 0: no update yet)
-//   a awaits    thread ‖ at ‖ origin       → null                (skein next: threads awaiting a thread, `awaits`;
-//               name ‖ 0 ‖ s ‖ origin                            and threads awaiting a fact's name, `restsOn`,
-//                                                                s the step number of the update that began the wait)
+//   a awaits    thread ‖ at ‖ origin       → null                (the step model: a waiting thread under each
+//                                                                thread its tip's wait names, `end.wait`)
 //   h heads     name                       → tree CID            (named heads)
 //   v events    name ‖ 0 ‖ s ‖ i ‖ thread  → record CID          (0.5.0: the event index — every fact a
 //                                                                step emitted, keyed by its name (raw bytes,
@@ -228,10 +227,15 @@ pub const Map = enum(u8) {
 /// subscription is the request `kernel/srv/sub/<source>/<fact>` {route} (each statement one of its
 /// own; {route, end: true} ends it), and the `taken` map is keyed per route (`source ‖ 0 ‖ fact ‖ 0 ‖
 /// route`). A store made before holds `<app>/subscription/` facts and `taken` keys per source and fact.
-pub const FORMAT: i64 = 25;
+/// 26 = the step model (runtime stage A, 2026-12-10): a thread is fields plus a class's methods; its
+/// origin names `class` and `arrival` (no `args`), its update `method`, `end` ({done} | {wait,
+/// method} | {failed}), `fields` and `stderr` (no `result`, `error`, `awaits`, `restsOn` or `kept`);
+/// the awaits keys come from a waiting tip's `end.wait`, and none rest on a fact's name; a door names
+/// `passed`. A store made before holds threads of the older shape.
+pub const FORMAT: i64 = 26;
 
-/// Why a store written before format 14 is refused, one line.
-pub const OLD_FORMAT_REFUSAL = "a store written before format 14 (its index as trees under a `state` record): refused — this kernel keeps the index as keys beside the log and does not read the older format";
+/// Why a store in another format than FORMAT is refused (one written before format 14 included), one line.
+pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";
 
 /// The pointer naming the log's tip.
 pub const POINTER = "log";
@@ -733,17 +737,10 @@ pub const Index = struct {
         // 0.8.0: by the tip's step number (what start resumes, in the order they came to rest).
         if (!finished) keys.resting = try cat(a, .{ if (t) |x| ordOf(x) else @as(i64, 0), origin });
         if (t) |x| {
+            // The step model: a waiting tip's wait (`end.wait`), the threads it continues on.
             var list = std.array_list.Managed([]u8).init(a);
-            if (x.get("awaits")) |aw| if (aw == .array) {
+            if (state != null and std.mem.eql(u8, state.?, "waiting")) if (x.get("end")) |end| if (end.get("wait")) |aw| if (aw == .array) {
                 for (aw.array) |c| if (c == .cid) try list.append(try cat(a, .{ c.cid, at, origin }));
-            };
-            // 0.5.4: a waiting thread resting on event names (`restsOn` [{name, s}]): name ‖ 0 ‖ (0.8.0)
-            // the step number of the update that began the rest ‖ origin.
-            if (state != null and std.mem.eql(u8, state.?, "waiting")) if (x.get("restsOn")) |rs| if (rs == .array) {
-                for (rs.array) |r| {
-                    const nm = Value.str(r.get("name")) orelse continue;
-                    try list.append(try cat(a, .{ nm, &[_]u8{0}, numOf(r.get("s")), origin }));
-                }
             };
             keys.awaits = list.items;
         }
@@ -1061,7 +1058,6 @@ pub const Index = struct {
         .chainPart = chainPartFn,
         .taken = takenFn,
         .subscribers = subscribersFn,
-        .restingOn = restingOnFn,
         .lastStep = lastStepFn,
         .stateFact = stateFactFn,
         .adoptTail = adoptTailFn,
@@ -1083,20 +1079,6 @@ pub const Index = struct {
         try ix.mapPut(.events, try eventKey(s, name, place), .{ .cid = rc });
         if (place.s > ix.pos.steps) ix.pos.steps = place.s;
         return a.dupe(u8, rc);
-    }
-
-    /// 0.5.4: the threads resting on event name `name` (the waits index), in the order they began
-    /// resting (0.8.0: the step number of the update that began it).
-    fn restingOnFn(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![][]u8 {
-        const ix = self(ctx);
-        const s = ix.scratch();
-        const prefix = try cat(s, .{ name, &[_]u8{0} });
-        var out = std.array_list.Managed([]u8).init(a);
-        for (try ix.scanPrefix(s, .awaits, prefix)) |kv| {
-            if (kv.key.len <= prefix.len + 8) continue;
-            try out.append(try a.dupe(u8, kv.key[prefix.len + 8 ..]));
-        }
-        return out.items;
     }
 
     fn subscribersFn(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![]storem.Subscriber {

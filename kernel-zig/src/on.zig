@@ -1,8 +1,8 @@
 // The subscriptions a step makes (skein 0.5.2): the in-step kernel calls
 //
-//   on(name, fn)    the calling app subscribes `fn` (a function of one of its own programs:
-//                   "<role>.<fn>", or "<fn>" for an app with one program) to the facts named
-//                   `name` exactly
+//   on(name, fn)    the calling app subscribes `fn` (a class of one of its own programs:
+//                   "<role>.<class>", or "<class>" for an app with one program; its `start` gets
+//                   each fact as a firing) to the facts named `name` exactly
 //   off(name, fn)   (0.5.3) the calling app's one subscription of `fn` to `name` ends (the
 //                   same two arguments as `on`); its other subscriptions to `name` stay
 //
@@ -19,10 +19,8 @@
 // were made. A fact (log.zig indexedName; the kernel's own `kernel/request/…` and `kernel/thread/…` too,
 // design 2e) steps each, the scheduler's one launching path `launchFor`.
 //
-// skein next: `on` always names a function (an empty one is refused); a thread that wants to
-// resume on a fact awaits its name (scheduler `hAwait`, `wakeAwaiting`): no update of this chain;
-// the thread's waiting update carries `restsOn`, the waits index (index.zig `awaits`) holds
-// name ‖ 0 ‖ s ‖ origin, and it resumes once.
+// The step model: `on` always names a class (an empty one is refused); no thread rests on a
+// fact's name.
 const std = @import("std");
 const cbor = @import("cbor");
 const storem = @import("store.zig");
@@ -81,23 +79,24 @@ pub fn apply(a: std.mem.Allocator, s: Store, op: Op, name: []const u8, app: []co
     return try s.chainAppend(a, o, m.value());
 }
 
-/// The handler a call names — "<role>.<fn>", or "<fn>" when the app's record names one program —
-/// as (role, fn), or why it is not one. `programs` is the app record's `programs` map.
+/// The class a call names — "<role>.<class>", or "<class>" when the app's record names one
+/// program — as (role, class), or why it is not one (the caller says which call). `programs` is
+/// the app record's `programs` map.
 pub fn handlerOf(a: std.mem.Allocator, h: []const u8, app: []const u8, programs: ?Value) !union(enum) { ok: struct { role: []const u8, func: []const u8 }, bad: []u8 } {
-    const ps = programs orelse return .{ .bad = try std.fmt.allocPrint(a, "on: app {s} has no record at {s}/app, so no program of it is named", .{ app, app }) };
-    if (ps != .map) return .{ .bad = try std.fmt.allocPrint(a, "on: app {s}'s record names no programs", .{app}) };
+    const ps = programs orelse return .{ .bad = try std.fmt.allocPrint(a, "app {s} has no record at {s}/app, so no program of it is named", .{ app, app }) };
+    if (ps != .map) return .{ .bad = try std.fmt.allocPrint(a, "app {s}'s record names no programs", .{app}) };
     var role: []const u8 = undefined;
     var func: []const u8 = undefined;
     if (std.mem.indexOfScalar(u8, h, '.')) |dot| {
         role = h[0..dot];
         func = h[dot + 1 ..];
     } else {
-        if (ps.map.len != 1) return .{ .bad = try std.fmt.allocPrint(a, "on: fn \"{s}\": name its program, \"<role>.<fn>\" (app {s} has {d} programs)", .{ h, app, ps.map.len }) };
+        if (ps.map.len != 1) return .{ .bad = try std.fmt.allocPrint(a, "\"{s}\": name its program, \"<role>.<class>\" (app {s} has {d} programs)", .{ h, app, ps.map.len }) };
         role = ps.map[0].key;
         func = h;
     }
-    if (func.len == 0 or role.len == 0) return .{ .bad = try std.fmt.allocPrint(a, "on: fn \"{s}\": want \"<role>.<fn>\", or \"<fn>\" for an app with one program", .{h}) };
-    if (Value.cidOf(ps.get(role)) == null) return .{ .bad = try std.fmt.allocPrint(a, "on: \"{s}\" is not a program of app {s} (its record at {s}/app)", .{ role, app, app }) };
+    if (func.len == 0 or role.len == 0) return .{ .bad = try std.fmt.allocPrint(a, "\"{s}\": want \"<role>.<class>\", or \"<class>\" for an app with one program", .{h}) };
+    if (Value.cidOf(ps.get(role)) == null) return .{ .bad = try std.fmt.allocPrint(a, "\"{s}\" is not a program of app {s} (its record at {s}/app)", .{ role, app, app }) };
     return .{ .ok = .{ .role = role, .func = func } };
 }
 

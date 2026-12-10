@@ -36,14 +36,19 @@
 // `kernel/request/<its route's address>`, stated when it is processed. Its route's handler is the
 // one subscriber marked as the answerer, launched through the one launching path (`launchFor`)
 // before the fact's other subscribers: a kernel operation (objects, head, route, grant, claim, sign, reject: done
-// here, its answer data) or an app's function as a thread of its own (the request's thread, its
-// origin marked `answers: <the entry>`), whose last update's stdout is the answer. Every fact —
-// an app's, an admitted entry's, a finished thread's — steps its subscriptions and its awaiting
-// threads through the same path. The genesis seeds the route table and the grants.
+// here, its answer data) or a class of an app as a thread of its own (the request's thread, its
+// origin marked `answers: <the entry>`), whose done value is the answer. Every fact — an app's, an
+// admitted entry's, a finished thread's — steps its subscriptions through the same path. The genesis
+// seeds the route table and the grants.
 //
-// Later work is exactly three imports: `launch` (a thread kicked off; the launcher does not wait),
-// `await(x)` (x a fact's name, or a thread's identity: the step ends at the call; THIS thread resumes,
-// once) and `on(name, fn)` (a function of the app stepped on each fact of that name). A step states
+// The step model (skein next, stage A): a thread is a kernel-held object, its FIELDS plus the METHODS
+// of its class. A step is one run of one method over the fields and ONE arrival — the request, a
+// fact (`firing`), its launch value, or a continuation — and its output is its end: {fields, next:
+// {done: <value>} | {wait: [<threads>], method}}. A wait names threads waited on together: the
+// method runs once ALL of them are at rest ("all in", `rested`), with their outcomes in the wait's
+// order. A step that fails lands nothing. Later work is `launch(class, value)` (a thread of a class
+// of the launching program's app; the launcher does not wait), the wait, and `on(name, class)` (a
+// class of the app started on each fact of that name). A step states
 // facts: `emit`, a fact under the emitting app's name, and `srv(service, path, record)`, a service
 // request the kernel states under its own name, `kernel/srv/<service>/<path>` (srvFact: no permission
 // check, no answer, no thread). Both are listed on the step's update and land with its write; the
@@ -170,9 +175,14 @@ pub const Answer = struct {
         return m.value();
     }
 
-    /// A handler's stdout: dag-cbor {status, type?, headers?, body: bytes | text}.
+    /// A read's stdout: dag-cbor {status, type?, headers?, body: bytes | text}.
     pub fn of(a: std.mem.Allocator, stdout: []const u8) ?Answer {
-        const v = cbor.decode(a, stdout) catch return null;
+        return ofValue(cbor.decode(a, stdout) catch return null);
+    }
+
+    /// A value as an answer (a request thread's done value): {status, type?, headers?, body: bytes |
+    /// text}; null when it is not one.
+    pub fn ofValue(v: Value) ?Answer {
         if (v != .map) return null;
         const status = Value.intOf(v.get("status")) orelse return null;
         const body: []const u8 = if (v.get("body")) |b| (Value.bytesOf(b) orelse Value.str(b) orelse "") else "";
@@ -233,9 +243,6 @@ pub const Runtime = struct {
     replaying: bool = false,
 
     stepping: std.StringHashMap(void),
-    /// A field for the next program step's input: `event` (a fact a thread awaited by name) or
-    /// `resolved` (the thread a thread awaited came to rest). Set by the waker, taken by stepBody.
-    step_extra: ?cbor.Entry = null,
     /// What the request entry being processed answered (COMMIT reads it once the step ran): a kernel
     /// operation's answer, or the request's thread (gpa-owned; replaced by the next).
     answered: ?Answered = null,
@@ -417,6 +424,13 @@ pub const Runtime = struct {
     const Pkg = struct {
         record: Value,
         principal: ?[]const u8 = null,
+        /// The scheme the request's signature was verified under (with `principal`).
+        scheme: ?[]const u8 = null,
+        /// An event's name (the route): its firing's.
+        name: ?[]const u8 = null,
+        /// What each check of the row passed on, in row order (a kernel check's: null): the
+        /// handler's `passed`.
+        passed: std.ArrayListUnmanaged(Value) = .empty,
         /// A request's base (K2-3): the bytes of the signed path before the route.
         base: usize = 0,
         ran: std.array_list.Managed(Value),
@@ -597,7 +611,7 @@ pub const Runtime = struct {
                 .no_principal => return .{ .refused = .{ .status = 401, .code = "ERR_UNAUTHORIZED", .reason = try std.fmt.allocPrint(a, "{s} names role {s}: the request names no proven sender (sign it)", .{ row.key, row.role.? }) } },
                 .not_granted => return .{ .refused = .{ .status = 403, .code = "ERR_FORBIDDEN", .reason = try std.fmt.allocPrint(a, "{s} names role {s}, which the sender does not hold", .{ row.key, row.role.? }), .principal = principal } },
             }
-            if (row.isRead()) return rt.readRow(a, store, g, row, rec, principal, base, at);
+            if (row.isRead()) return rt.readRow(a, store, g, row, rec, principal, scheme, base, at);
             // A kernel operation is checked before its entry (its row has no checks): refused here,
             // nothing written. Design 6: a signing thread's answer — its verdict carried in READY.
             var verdict: ?[]const u8 = null;
@@ -612,7 +626,7 @@ pub const Runtime = struct {
                 } else if (try kernelOpProblem(a, store, op, rec.get("payload").?, principal, row)) |why|
                     return .{ .refused = .{ .status = 400, .code = "ERR_KERNEL_OP", .reason = why, .principal = principal } };
             }
-            var pkg = Pkg{ .record = rec, .principal = principal, .base = base, .ran = .init(a), .sign = verdict };
+            var pkg = Pkg{ .record = rec, .principal = principal, .scheme = scheme, .base = base, .ran = .init(a), .sign = verdict };
             for (row.checks) |c| {
                 if (try rt.runCheck(a, store, g, rows, c.string, row, &pkg, rc, at)) |no| {
                     var x = no;
@@ -630,7 +644,7 @@ pub const Runtime = struct {
         if (!dispatch.isBox(name)) return .{ .invalid = "check: an event's name is not empty and has no space or NUL" };
         const ec = try cbor.cidOfValue(a, rec);
         const row = dispatch.forName(rows, name) orelse return .{ .refused = refusal(404, "ERR_NOT_FOUND", try std.fmt.allocPrint(a, "no event row for {s}", .{name})) };
-        var pkg = Pkg{ .record = rec, .ran = .init(a) };
+        var pkg = Pkg{ .record = rec, .name = name, .ran = .init(a) };
         const read = switch (try rt.pingCheck(a, store, row, name, ping, &pkg)) {
             .ok => |r| r,
             .refused => |x| {
@@ -651,7 +665,8 @@ pub const Runtime = struct {
     }
 
     /// The READY package (SPEC 4): {kind: "ready", arrival, time, record, name?, row, principal?,
-    /// scheme?, base? (K2-3, absent when 0), checks, request? | event? (the package as the checks
+    /// scheme?, base? (K2-3, absent when 0), checks, passed (what each check passed on, in row order;
+    /// a kernel check's null), request? | event? (the package as the checks
     /// handed it back, when they rewrote it), blocks: [{cid, bytes?}], tx? ({beef: <the BEEF's pointer
     /// record CID>, txid: bytes(32)}, what chain.beef proved), read? (a ping's: {source, name,
     /// version, cid}), relied? (the fact rows the checks read of other sources), sign? (design 6: a
@@ -670,6 +685,7 @@ pub const Runtime = struct {
         try m.put("scheme", cbor.optStr(scheme));
         if (pkg.base > 0) try m.put("base", cbor.int(pkg.base));
         try m.put("checks", .{ .array = pkg.ran.items });
+        try m.put("passed", .{ .array = pkg.passed.items });
         const same = std.mem.eql(u8, try cbor.encode(a, pkg.record), try cbor.encode(a, rec));
         if (!same) try m.put(kind, pkg.record);
         const bs = try a.alloc(Value, pkg.blocks.count());
@@ -693,11 +709,17 @@ pub const Runtime = struct {
     /// One check of the row over the package (SPEC 4):
     /// a function of an app's program, run as a call in the deterministic profile — its clock the
     /// arrival's time, its random seeded by the arrival record's CID, the blocks earlier checks
-    /// named visible to it, nothing written. It answers {reject: {status, code?, reason}} or
-    /// {pass: {principal?, request?, blocks?}}. Null: passed on (`pkg` updated); else the refusal.
+    /// named visible to it, nothing written. It answers {refuse: {status, code?, reason}} or
+    /// {pass: <value> | null}, the value handed on to the handler (`passed`, in row order) as
+    /// opaque data. Null: passed on (`pkg` updated); else the refusal. The kernel's own chain.beef
+    /// passes null.
     fn runCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Value, rows: []const dispatch.Row, name: []const u8, row: dispatch.Row, pkg: *Pkg, seed: []const u8, at: i64) !?Refusal {
         try pkg.ran.append(cbor.string(name));
-        if (std.mem.eql(u8, name, BEEF_CHECK)) return rt.chainCheck(a, store, row, pkg, name);
+        if (std.mem.eql(u8, name, BEEF_CHECK)) {
+            const no = try rt.chainCheck(a, store, row, pkg, name);
+            if (no == null) try pkg.passed.append(a, .null);
+            return no;
+        }
         const what = "check";
         const f = (try resolveFn(a, store, name)) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: no such function (the app's record at <app>/app names no program for it)", .{ what, name }));
         const arg = try checkArg(a, row, pkg);
@@ -709,31 +731,12 @@ pub const Runtime = struct {
         try pkg.relied.appendSlice(a, res.relied);
         if (!res.result.ok) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} failed: {s}", .{ what, name, res.result.err }));
         const out = cbor.decode(a, res.result.result) catch return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered no dag-cbor", .{ what, name }));
-        if (out.get("reject")) |x| return .{ .status = Value.intOf(x.get("status")) orelse 400, .code = Value.str(x.get("code")), .reason = Value.str(x.get("reason")) orelse "refused" };
-        const pass = out.get("pass") orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered neither reject nor pass", .{ what, name }));
-        if (pass != .map) return null;
-        if (pass.get("principal")) |p| if (p != .null) {
-            const k = Value.bytesOf(p) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: a principal is a key (33 bytes)", .{name}));
-            if (!logm.isKey(k)) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: a principal is a key (33 bytes)", .{name}));
-            pkg.principal = k;
-        };
-        if (pass.get("request")) |q| if (q != .null) {
-            // The package handed on: a record of the same kind as the one it was handed.
-            if (q != .map or !std.mem.eql(u8, Value.str(q.get("kind")) orelse "", Value.str(pkg.record.get("kind")) orelse "")) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s} handed on a package not of its kind", .{name}));
-            pkg.record = q;
-        };
-        if (pass.get("blocks")) |bs| if (bs != .null) {
-            if (bs != .array) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: blocks is a list of CIDs it put", .{name}));
-            for (bs.array) |b| {
-                const c = Value.cidOf(b) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: blocks is a list of CIDs it put", .{name}));
-                if (pkg.blocks.contains(c)) continue;
-                if (res.puts.get(c)) |bytes| {
-                    try pkg.blocks.put(a, try a.dupe(u8, c), try a.dupe(u8, bytes));
-                } else if (try store.has(c)) {
-                    try pkg.blocks.put(a, try a.dupe(u8, c), null);
-                } else return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: block {s} is not one it put", .{ name, fmtCid(a, c) }));
-            }
-        };
+        if (out.get("refuse")) |x| {
+            if (x != .map) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: refuse is {{status, code?, reason}}", .{ what, name }));
+            return .{ .status = Value.intOf(x.get("status")) orelse 400, .code = Value.str(x.get("code")), .reason = Value.str(x.get("reason")) orelse "refused" };
+        }
+        const pass = out.get("pass") orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered neither refuse nor pass", .{ what, name }));
+        try pkg.passed.append(a, pass);
         return null;
     }
 
@@ -867,33 +870,44 @@ pub const Runtime = struct {
     }
 
     /// What a check is called with (input kind "call", `check: true`; arg dag-cbor): a request's
-    /// {request: <the package as it stands>, row, principal?, caller?, method, path, query, headers,
-    /// body} (the payload's fields as the package stands); an event's {event: <the record as it
-    /// stands>, row}.
+    /// {row, method, path, query, headers, body, sender?: {key, scheme}} (the payload's fields as the
+    /// package stands; the sender the signature proved); an event's {row, firing: {name, record}}
+    /// (the record as it stands).
     fn checkArg(a: std.mem.Allocator, row: dispatch.Row, pkg: *const Pkg) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("row", row.value);
         if (row.kind == .event) {
-            try m.put("event", pkg.record);
+            var f = cbor.MapBuilder.init(a);
+            try f.put("name", cbor.string(pkg.name orelse ""));
+            try f.put("record", pkg.record);
+            try m.put("firing", f.value());
             return m.value();
         }
-        try m.put("request", pkg.record);
-        if (pkg.principal) |p| {
-            try m.put("principal", .{ .bytes = p });
-            try m.put("caller", .{ .bytes = p });
-        }
         if (pkg.record.get("payload")) |p| if (p == .map) try putPayload(&m, p, pkg.base);
+        try m.put("sender", try senderValue(a, pkg.principal, pkg.scheme));
         return m.value();
     }
 
+    /// A request's proven sender as a check, a read and a handler get it: {key, scheme}; null for an
+    /// unsigned request.
+    fn senderValue(a: std.mem.Allocator, principal: ?[]const u8, scheme: ?[]const u8) !?Value {
+        const p = principal orelse return null;
+        var s = cbor.MapBuilder.init(a);
+        try s.put("key", .{ .bytes = p });
+        try s.put("scheme", cbor.string(scheme orelse ""));
+        return s.value();
+    }
+
     /// A read row (SPEC 4 [P]): the handler as a read-only call — input kind "call", `read: true`,
-    /// fn the row's function, arg dag-cbor {caller?, method, path, query, headers, body, row} — its
-    /// stdout the answer {status, type?, headers?, body}. Nothing is written.
-    fn readRow(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Value, row: dispatch.Row, rec: Value, principal: ?[]const u8, base: usize, at: i64) !CheckOut {
+    /// fn the row's function, arg dag-cbor {method, path, query, headers, body, sender?, passed,
+    /// row} (the request as a handler gets it; a read row runs no checks, so `passed` is empty) —
+    /// its stdout the answer {status, type?, headers?, body}. Nothing is written.
+    fn readRow(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Value, row: dispatch.Row, rec: Value, principal: ?[]const u8, scheme: ?[]const u8, base: usize, at: i64) !CheckOut {
         const f = (try resolveFn(a, store, row.handler.?)) orelse return .{ .refused = refusal(500, "ERR_HANDLER", try std.fmt.allocPrint(a, "read {s}: no such function (the app's record names no program for it)", .{row.handler.?})) };
         var m = cbor.MapBuilder.init(a);
-        if (principal) |p| try m.put("caller", .{ .bytes = p });
         try putPayload(&m, rec.get("payload").?, base);
+        try m.put("sender", try senderValue(a, principal, scheme));
+        try m.put("passed", .{ .array = &.{} });
         try m.put("row", row.value);
         const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, m.value()), principal, at, .{ .read = true });
         if (!res.result.ok) return .{ .read = .{ .answer = try errAnswer(a, 500, res.result.err), .fuel = res.result.fuel, .principal = principal } };
@@ -1103,6 +1117,10 @@ pub const Runtime = struct {
             } else return .{ .invalid = "commit: sign: verified | failed | host" };
         };
         if (is_sign and verdict == null) return .{ .invalid = "commit: the answer to a signing thread: READY names its verdict (sign)" };
+        // What the row's checks passed on, one per check in row order (a kernel check's null): the
+        // handler's `passed`, recorded in the door.
+        const passed = ready.get("passed") orelse return .{ .invalid = "commit: passed: [value | null], one per check of the row" };
+        if (passed != .array or passed.array.len != row.checks.len) return .{ .invalid = "commit: passed: [value | null], one per check of the row" };
         if (!is_request) {
             const r = read orelse return .{ .invalid = "commit: an event is a ping: READY names what it read" };
             const p = pingOf(rec) orelse return .{ .invalid = "commit: an event record is a ping {source, fact}" };
@@ -1147,6 +1165,7 @@ pub const Runtime = struct {
         if (base > 0) try d.put("base", cbor.int(base));
         try d.put("row", row_v);
         try d.put("checks", ready.get("checks") orelse Value{ .array = &.{} });
+        try d.put("passed", passed);
         if (blocks.items.len > 0) try d.put("blocks", .{ .array = blocks.items });
         if (tx) |t| try d.put("tx", try txValue(a, t));
         if (read) |r| try d.put("read", try readValue(a, r));
@@ -1476,10 +1495,10 @@ pub const Runtime = struct {
 
     /// A request entry (SPEC 5; design 2e). Its fact `kernel/request/<the route's address>` is
     /// stated (requestFact), then the one launching path (launchFor) steps the route's handler — the
-    /// answerer: a kernel operation done here (no thread; its answer data), or an app's function as the
-    /// request's thread, input `args` {fn, caller?, method, path, query, headers, body, row, request:
-    /// <the package's CID>} (the package as the checks handed it back, else as received), launched by
-    /// the package — then every subscription to the fact. A handler naming no program of its app now
+    /// answerer: a kernel operation done here (no thread; its answer data), or a class of an app as
+    /// the request's thread, its arrival {request: {method, path, query, headers, body, sender?,
+    /// passed}} (the package as the checks handed it back, else as received), launched by the
+    /// package — then every subscription to the fact. A handler naming no program of its app now
     /// (or a row naming none, a crafted log) answers 500; the fact is stated and its subscriptions
     /// react all the same.
     fn processRequest(rt: *Runtime, a: std.mem.Allocator, n: i128, ctx: Ctx, rc: []const u8, d: Value, row: dispatch.Row, at: i64) !void {
@@ -1507,30 +1526,32 @@ pub const Runtime = struct {
             _ = try rt.launchFor(a, ctx, fact, null);
             return;
         };
-        var args = cbor.MapBuilder.init(a);
-        if (principal) |p| try args.put("caller", .{ .bytes = p });
-        try putPayload(&args, payload, @intCast(std.math.clamp(Value.intOf(d.get("base")) orelse 0, 0, std.math.maxInt(u32))));
-        try args.put("row", row.value);
-        try args.put("request", cbor.cidv(pc));
-        const t = try rt.launchFor(a, ctx, fact, .{ .handler = handler, .args = args.value(), .launched_by = rc, .what = what });
+        var req = cbor.MapBuilder.init(a);
+        try putPayload(&req, payload, @intCast(std.math.clamp(Value.intOf(d.get("base")) orelse 0, 0, std.math.maxInt(u32))));
+        try req.put("sender", try senderValue(a, principal, Value.str(d.get("scheme"))));
+        try req.put("passed", d.get("passed") orelse Value{ .array = &.{} });
+        var arrival = cbor.MapBuilder.init(a);
+        try arrival.put("request", req.value());
+        const t = try rt.launchFor(a, ctx, fact, .{ .handler = handler, .arrival = arrival.value(), .launched_by = pc, .what = what });
         if (t) |x| return rt.setAnswered(ctx.cid, x, null);
         try rt.setAnswered(ctx.cid, null, try errAnswer(a, 500, try std.fmt.allocPrint(a, "{s}: no such function", .{handler})));
     }
 
     pub const RequestAnswer = struct { state: []const u8, answer: ?Answer = null };
 
-    /// A request thread's state and, at rest for good, its answer: the last update's stdout (the
-    /// handler's {status, type?, headers?, body}) when it finished, a 500 with its error when it
-    /// errored (or finished with no such answer).
+    /// A request thread's state and, at rest for good, its answer: its done value (the handler's
+    /// {status, type?, headers?, body}) when it finished, a 500 with its failure when it errored (or
+    /// finished with no such answer).
     pub fn answerOf(rt: *Runtime, a: std.mem.Allocator, thread: []const u8) !RequestAnswer {
         const tip = (try rt.tipOf(a, thread)) orelse return .{ .state = "new" };
         const state = Value.str(tip.get("state")) orelse "?";
+        const end = tip.get("end") orelse @as(Value, .null);
         if (std.mem.eql(u8, state, "finished")) {
-            const stdout = if (tip.get("result")) |r| Value.bytesOf(r.get("stdout")) orelse "" else "";
-            return .{ .state = state, .answer = Answer.of(a, stdout) orelse try errAnswer(a, 500, "the handler finished with no {status, body} on its stdout") };
+            const done: ?Answer = if (end.get("done")) |v| Answer.ofValue(v) else null;
+            return .{ .state = state, .answer = done orelse try errAnswer(a, 500, "the handler finished with no {status, body} as its done value") };
         }
         if (std.mem.eql(u8, state, "errored")) {
-            const em = tip.get("error");
+            const em = end.get("failed");
             return .{ .state = state, .answer = try errAnswer(a, 500, if (em) |x| Value.str(x.get("message")) orelse "errored" else "errored") };
         }
         return .{ .state = state };
@@ -1538,23 +1559,26 @@ pub const Runtime = struct {
 
     /// An event entry (SPEC 4; design 2e: a subscription delivery). Its fact `kernel/request/<the
     /// row's name>` is stated (requestFact), then the one launching path (launchFor) steps the row's
-    /// handler — the answerer, as a thread, input `args` {fn, event: <the record's CID (as the checks
-    /// handed it back, else as received)>, box: <the event's name>}, launched by the record — then
-    /// every subscription to the fact. No client waits on it: COMMIT names no thread for it.
+    /// handler — the answerer, as a thread, its arrival {firing: {name: <the event's name>, record:
+    /// <the record at the entry (as the checks handed it back, else as received)>, passed}}, launched
+    /// by the record — then every subscription to the fact. No client waits on it: COMMIT names no
+    /// thread for it.
     fn processEvent(rt: *Runtime, a: std.mem.Allocator, n: i128, ctx: Ctx, ev: []const u8, d: Value, row: dispatch.Row, at: i64) !void {
         const name = Value.str(ctx.e.get("name")).?;
-        _ = d;
         _ = at;
         const rc = ev;
         const rec = rt.store.getOpt(a, rc);
         const kind = if (rec) |r| Value.str(r.get("kind")) orelse "?" else "?";
         const what = try std.fmt.allocPrint(a, "#{d} {s} {s} in {s}", .{ n, kind, short(a, rc), name });
         const fact = try rt.requestFact(a, ctx, row);
-        var args = cbor.MapBuilder.init(a);
-        try args.put("event", cbor.cidv(rc));
-        try args.put("box", cbor.string(name));
+        var firing = cbor.MapBuilder.init(a);
+        try firing.put("name", cbor.string(name));
+        try firing.put("record", rec orelse .null);
+        try firing.put("passed", d.get("passed") orelse Value{ .array = &.{} });
+        var arrival = cbor.MapBuilder.init(a);
+        try arrival.put("firing", firing.value());
         // An event row always names an app's handler (dispatch.problem).
-        _ = try rt.launchFor(a, ctx, fact, .{ .handler = row.handler.?, .args = args.value(), .launched_by = ev, .what = what });
+        _ = try rt.launchFor(a, ctx, fact, .{ .handler = row.handler.?, .arrival = arrival.value(), .launched_by = ev, .what = what });
     }
 
     /// Design 2e: an admitted entry is a fact — `kernel/request/<the route's address>` (log.zig
@@ -1861,10 +1885,11 @@ pub const Runtime = struct {
     }
 
     /// Design 6: the host's answer, admitted (signCheck at CHECK, over this state), ends the signing
-    /// thread: its one update — `finished` with {frame, check: <the verdict>}, or `errored` when the
-    /// kernel found the answer is not the instance's (`failed`) or the wallet answered its error —
-    /// at the instance's next step number, under this entry. Its fact `kernel/thread/<it>` is stated
-    /// with it; every thread awaiting it resumes (`resolved`). → {done: {thread, state}}.
+    /// thread: its one update — `finished` with `end: {done: {frame, check: <the verdict>}}`, or
+    /// `errored` with `end: {failed: {kind: "cant-do", message}}` when the kernel found the answer is
+    /// not the instance's (`failed`) or the wallet answered its error — at the instance's next step
+    /// number, under this entry. Its fact `kernel/thread/<it>` is stated with it; a thread waiting on
+    /// it continues when all it waits on are in (`rested`). → {done: {thread, state}}.
     fn signAnswer(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, payload: Value, verdict: []const u8, at: i64) !Answer {
         const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
         const s = Value.cidOf(body.get("thread")) orelse return error.Cbor;
@@ -1889,16 +1914,19 @@ pub const Runtime = struct {
         try u.put("ord", cbor.int((try rt.store.lastStep()) + 1));
         try u.put("input", cbor.cidv(ctx.cid));
         try u.put("at", cbor.int(at));
-        var res = cbor.MapBuilder.init(a);
-        try res.put("frame", .{ .bytes = frame });
-        try res.put("check", cbor.string(verdict));
-        try u.put("result", res.value());
-        if (!std.mem.eql(u8, state, "finished")) {
+        var end = cbor.MapBuilder.init(a);
+        if (std.mem.eql(u8, state, "finished")) {
+            var res = cbor.MapBuilder.init(a);
+            try res.put("frame", .{ .bytes = frame });
+            try res.put("check", cbor.string(verdict));
+            try end.put("done", res.value());
+        } else {
             var em = cbor.MapBuilder.init(a);
             try em.put("kind", cbor.string("cant-do"));
             try em.put("message", cbor.string(wallet_error orelse "the answer does not verify against the instance's key"));
-            try u.put("error", em.value());
+            try end.put("failed", em.value());
         }
+        try u.put("end", end.value());
         const uc = try rt.store.chainAppend(a, s, u.value());
         rt.say("{s} signing → {s} ({s})", .{ short(a, s), state, verdict });
         try rt.threadFactOut(a, ctx, s, uc);
@@ -1927,11 +1955,11 @@ pub const Runtime = struct {
         _ = try rt.launchFor(a, ctx, .{ .cid = c, .name = f.name, .place = place }, null);
     }
 
-    // ------------------------------------------------------------ facts (0.5.2: on; await on a name)
+    // ------------------------------------------------------------ facts (0.5.2: on)
 
     /// The facts a step stated (its `emitted`: what it emitted, and the service requests it made,
     /// `srv`), in order: each fact (log.zig indexedName) set going through the one launching path
-    /// (launchFor: every subscription to its name, then every thread awaiting it). A function of the
+    /// (launchFor: every subscription to its name). A function of the
     /// update and the state, so replay steps the same threads. Nothing is handed to the host: its
     /// store indexes what the write saves. Each event's place is in `update`, the step's own update, never the thread's tip: #148,
     /// 0.8.0, the update's step number (`ord`) and the event's OWN position in its `emitted` —
@@ -1956,25 +1984,22 @@ pub const Runtime = struct {
     /// its place.
     const Fact = struct { cid: []const u8, name: []const u8, place: Place };
 
-    /// Design 2e: an admitted entry's answerer — its route's handler ("<app>.<fn>"), the args it is
-    /// launched with besides `fn` (a request's: caller?, method, path, query, headers, body, row,
-    /// request; a delivery's: event, box), the record it is launched by (the package, the delivered
-    /// record), and the entry's line text.
-    const Answerer = struct { handler: []const u8, args: Value, launched_by: []const u8, what: []const u8 };
+    /// Design 2e: an admitted entry's answerer — its route's handler ("<app>.<class>"), the arrival
+    /// its thread starts on, without `at` (a request's {request}; a delivery's {firing}), the record
+    /// it is launched by (the package, the delivered record), and the entry's line text.
+    const Answerer = struct { handler: []const u8, arrival: Value, launched_by: []const u8, what: []const u8 };
 
     /// Design 2e: THE launching path. Under the entry `ctx`, in this order: the answerer, when there
     /// is one (an admitted entry's route's handler: its thread is the entry's thread, its origin
     /// marked `answers: <the entry>`, saved with it), then — when a fact was stated — every
-    /// subscription to the fact's name (an `on` a step made, on.zig) in the order they were made, each
-    /// a reaction with no claim on the answer, then every thread awaiting the name. The answerer's
-    /// thread, or null (none; or its handler names no program of its app now: nothing runs for it).
+    /// subscription to the fact's name (an `on` a step made, on.zig: a class started on {firing:
+    /// {name, record, passed: []}}) in the order they were made, each a reaction with no claim on the
+    /// answer. The answerer's thread, or null (none; or its handler names no program of its app now:
+    /// nothing runs for it).
     fn launchFor(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, fact: ?Fact, answerer: ?Answerer) !?[]const u8 {
         var answered: ?[]const u8 = null;
         if (answerer) |x| if (try resolveFn(a, rt.store, x.handler)) |f| {
-            var args = cbor.MapBuilder.init(a);
-            try args.put("fn", cbor.string(f.func));
-            for (x.args.map) |e| try args.put(e.key, e.value);
-            const t = try rt.launchOne(a, ctx, f.program, args.value(), x.launched_by, ctx.cid);
+            const t = try rt.launchOne(a, ctx, f.program, f.func, x.arrival, x.launched_by, null, ctx.cid);
             rt.say("{s} → {s} {s}", .{ x.what, x.handler, short(a, t) });
             answered = t;
         } else rt.say("{s}: {s} names no program of its app now; recorded, no answerer", .{ x.what, x.handler });
@@ -1986,27 +2011,32 @@ pub const Runtime = struct {
                 rt.say("event {s} {s}: app {s} names no program {s} now; nothing runs", .{ f.name, short(a, f.cid), sub.app, sub.role });
                 continue;
             };
-            var info = cbor.MapBuilder.init(a);
-            try info.put("event", cbor.cidv(f.cid));
-            try info.put("box", cbor.string(f.name));
-            try info.put("fn", cbor.string(sub.func));
-            try info.put("place", try placeValue(a, f.place));
-            const t = try rt.launchOne(a, ctx, prog, info.value(), f.cid, null);
+            var firing = cbor.MapBuilder.init(a);
+            try firing.put("name", cbor.string(f.name));
+            try firing.put("record", rt.store.getOpt(a, f.cid) orelse .null);
+            try firing.put("passed", .{ .array = &.{} });
+            var arrival = cbor.MapBuilder.init(a);
+            try arrival.put("firing", firing.value());
+            // D15: the origin names the place of the statement that fired it — two listings of one
+            // record under one entry (by one thread or two) are two threads.
+            const t = try rt.launchOne(a, ctx, prog, sub.func, arrival.value(), f.cid, try placeValue(a, f.place), null);
             rt.say("event {s} {s} → {s}.{s} {s}", .{ f.name, short(a, f.cid), sub.app, sub.func, short(a, t) });
         }
-        try rt.wakeAwaiting(a, ctx, f.cid, f.name, f.place);
         return answered;
     }
 
-    /// A thread of `prog` on `args`, launched by `launched_by` under the entry `ctx` (`answers`: the
-    /// entry it answers, the answerer's mark), opened and stepped — unless it has stepped already (the
-    /// same origin met again: a redo of a dropped write). Its origin's CID.
-    fn launchOne(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, prog: []const u8, args: Value, launched_by: []const u8, answers: ?[]const u8) ![]const u8 {
+    /// A thread of `prog`'s class `class` on `arrival` (without `at`: its first step's is the
+    /// entry's time), launched by `launched_by` (`place`: a firing's, the statement that fired it)
+    /// under the entry `ctx` (`answers`: the entry it answers, the answerer's mark), opened and stepped — unless it has stepped already (the same
+    /// origin met again: a redo of a dropped write). Its origin's CID.
+    fn launchOne(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, prog: []const u8, class: []const u8, arrival: Value, launched_by: []const u8, place: ?Value, answers: ?[]const u8) ![]const u8 {
         var origin = cbor.MapBuilder.init(a);
         try origin.put("kind", cbor.string("thread"));
         try origin.put("program", cbor.cidv(prog));
-        try origin.put("args", args);
+        try origin.put("class", cbor.string(class));
+        try origin.put("arrival", arrival);
         try origin.put("launchedBy", cbor.cidv(launched_by));
+        if (place) |p| try origin.put("place", p);
         if (answers) |e| try origin.put("answers", cbor.cidv(e));
         try origin.put("input", cbor.cidv(ctx.cid));
         try origin.put("at", cbor.int(logm.stampOf(ctx.e.get("time")).?.ms()));
@@ -2022,35 +2052,6 @@ pub const Runtime = struct {
         try p.put("i", cbor.int(place.i));
         try p.put("thread", cbor.cidv(place.thread));
         return p.value();
-    }
-
-    /// `await(name)` (SPEC 5): a fact a step emitted, `ev` under `name`, resumes every thread awaiting
-    /// the name — once: in the order they began waiting (the waits index, index.zig `awaits`), each
-    /// stepped at the emitting entry with `event` {event, box: <the name>, place: {s, i, thread}}
-    /// beside its own context; it waits on the name no more (stepBody carries no rest forward).
-    fn wakeAwaiting(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, ev: []const u8, name: []const u8, place: Place) !void {
-        const ts = try rt.store.restingOn(a, name);
-        if (ts.len == 0) return;
-        for (ts) |t| {
-            if (rt.stopped) return;
-            const tip = rt.tipOf(a, t) catch null orelse continue;
-            if (!stateIs(tip, "waiting") or !awaitsName(tip, name)) continue;
-            var info = cbor.MapBuilder.init(a);
-            try info.put("event", cbor.cidv(ev));
-            try info.put("box", cbor.string(name));
-            try info.put("place", try placeValue(a, place));
-            rt.say("event {s} {s} → {s} (awaits it)", .{ name, short(a, ev), short(a, t) });
-            rt.step_extra = .{ .key = "event", .value = info.value() };
-            try rt.step(a, t, ctx);
-        }
-    }
-
-    /// Whether a waiting update awaits the name `name` (its `restsOn`: [{name, s}]).
-    fn awaitsName(tip: Value, name: []const u8) bool {
-        const l = tip.get("restsOn") orelse return false;
-        if (l != .array) return false;
-        for (l.array) |x| if (std.mem.eql(u8, Value.str(x.get("name")) orelse "", name)) return true;
-        return false;
     }
 
     // ------------------------------------------------------------ threads
@@ -2080,11 +2081,11 @@ pub const Runtime = struct {
         const input = Value.cidOf(o.get("input")).?;
         const ctx = Ctx{ .cid = input, .e = try rt.getOrNotFound(a, input) };
         if (logm.isSignOrigin(o)) return rt.signOut(a, origin, ctx);
-        try rt.step(a, origin, ctx);
+        try rt.step(a, origin, ctx, null);
     }
 
     /// A thread the last process left with no update (launched, its first step never ended): stepped
-    /// now. A waiting thread waits for what it awaits; a signing thread (design 6) for its answer —
+    /// now. A waiting thread waits for what its wait names; a signing thread (design 6) for its answer —
     /// its request is a saved fact, `kernel/sign/<the thread>`, which the host's store indexed.
     fn resume_(rt: *Runtime, a: std.mem.Allocator, origin: []const u8) !void {
         const o = try rt.getOrNotFound(a, origin);
@@ -2095,31 +2096,57 @@ pub const Runtime = struct {
         try rt.run(a, origin);
     }
 
-    /// A thread came to rest for good: every thread awaiting it (`await(<its identity>)`) resumes,
-    /// once, with `resolved` [{thread, state, result, error}], under the entry that brought it to rest.
+    /// A thread came to rest for good: every thread waiting on it whose wait is now ALL IN — every
+    /// thread the wait names at rest (the awaits index: the waiting tips' `end.wait`) — continues,
+    /// once, with {continuation: {outcomes}} in the wait's order, under the entry that brought this
+    /// one, the last of them, to rest.
     fn rested(rt: *Runtime, a: std.mem.Allocator, child: []const u8) anyerror!void {
-        const awaiters = try rt.store.awaiting(a, child);
-        if (awaiters.len == 0) return;
+        const waiters = try rt.store.awaiting(a, child);
+        if (waiters.len == 0) return;
         const ct = (try rt.tipOf(a, child)) orelse return;
         if (!stateIs(ct, "finished") and !stateIs(ct, "errored")) return;
         const ic = Value.cidOf(ct.get("input")) orelse return error.NotFound;
         const driver = Ctx{ .cid = ic, .e = try rt.getOrNotFound(a, ic) };
-        for (awaiters) |t| try rt.resolve(a, t, child, ct, driver);
+        for (waiters) |t| {
+            if (rt.stopped) return;
+            const tip = rt.tipOf(a, t) catch null orelse continue;
+            if (!stateIs(tip, "waiting") or !cidIn(waitOf(tip), child)) continue;
+            const cont = (try rt.allIn(a, tip)) orelse continue;
+            rt.say("{s} → {s} (all it waits on are in)", .{ short(a, child), short(a, t) });
+            try rt.step(a, t, driver, cont);
+        }
     }
 
-    /// `t`, waiting on `child` (at rest: its tip `ct`), resumes with `resolved` [{thread, state,
-    /// result, error}], under `driver`.
-    fn resolve(rt: *Runtime, a: std.mem.Allocator, t: []const u8, child: []const u8, ct: Value, driver: Ctx) anyerror!void {
-        const tip = rt.tipOf(a, t) catch null orelse return;
-        if (!stateIs(tip, "waiting") or !cidIn(tip.get("awaits"), child)) return;
+    /// The threads a waiting tip's wait names (`end.wait`).
+    fn waitOf(tip: Value) ?Value {
+        const end = tip.get("end") orelse return null;
+        return end.get("wait");
+    }
+
+    /// When every thread the waiting tip's wait names is at rest: the continuation, {continuation:
+    /// {outcomes}}, each thread's {value: <its done value>} or {failed: {kind, message}}, in the
+    /// wait's order. Null: not all in. Read from the threads' tips only.
+    fn allIn(rt: *Runtime, a: std.mem.Allocator, tip: Value) !?Value {
+        const w = waitOf(tip) orelse return null;
+        if (w != .array or w.array.len == 0) return null;
+        const outs = try a.alloc(Value, w.array.len);
+        for (w.array, outs) |x, *o| {
+            const c = Value.cidOf(x) orelse return null;
+            const ct = (rt.tipOf(a, c) catch return null) orelse return null;
+            const end = ct.get("end") orelse @as(Value, .null);
+            var m = cbor.MapBuilder.init(a);
+            if (stateIs(ct, "finished")) {
+                try m.put("value", end.get("done") orelse .null);
+            } else if (stateIs(ct, "errored")) {
+                try m.put("failed", end.get("failed") orelse .null);
+            } else return null;
+            o.* = m.value();
+        }
+        var c = cbor.MapBuilder.init(a);
+        try c.put("outcomes", .{ .array = outs });
         var m = cbor.MapBuilder.init(a);
-        try m.put("thread", cbor.cidv(child));
-        try m.put("state", ct.get("state"));
-        try m.put("result", ct.get("result"));
-        try m.put("error", ct.get("error"));
-        rt.say("{s} → {s} (awaits the thread)", .{ short(a, child), short(a, t) });
-        rt.step_extra = .{ .key = "resolved", .value = .{ .array = try a.dupe(Value, &.{m.value()}) } };
-        try rt.step(a, t, driver);
+        try m.put("continuation", c.value());
+        return m.value();
     }
 
     // ------------------------------------------------------------ program steps
@@ -2134,11 +2161,8 @@ pub const Runtime = struct {
         input: []const u8,
         clock: syscalls.ThreadClock = .{},
         random: syscalls.Entropy,
-        /// The threads this step launched (a program's, `launch`; a signing thread, `sign`), in order.
+        /// The threads this step launched (a class's, `launch`; a signing thread, `sign`), in order.
         launched: std.array_list.Managed([]const u8),
-        kept: std.array_list.Managed([]const u8),
-        /// The threads this step awaits (`await(<thread>)`), in order, once each.
-        awaits: std.array_list.Managed([]const u8),
         moves: std.array_list.Managed([2][]const u8),
         children: std.array_list.Managed(Value),
         /// The program running now (the thread's, and under it each in-VM callee): its write scope.
@@ -2157,8 +2181,6 @@ pub const Runtime = struct {
         ord: i64,
         /// 0.5.2: the `on` / `off` calls the step made, in order (on.zig): kept when it ends without error.
         ons: std.array_list.Managed(OnCall),
-        /// The names this step awaits (`await(<name>)`), in order, once each.
-        rests: std.array_list.Managed([]const u8),
         /// For in-VM calls (#40): the step's host and services, and how deep the calls nest.
         host: ?*const program.Host = null,
         svc: ?*wasi.Services = null,
@@ -2169,18 +2191,19 @@ pub const Runtime = struct {
         return @ptrCast(@alignCast(imp.host.ctx));
     }
 
-    fn step(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, ctx: Ctx) anyerror!void {
-        if (rt.stepping.contains(origin) or rt.stopped) {
-            rt.step_extra = null;
-            return;
-        }
+    /// One step of the thread `origin` under the entry `ctx`: its first (`start` on the origin's
+    /// arrival) when `cont` is null, else the method its wait named on the continuation `cont`
+    /// ({continuation: {outcomes}}). Then what it stated is set going, what it launched runs, and,
+    /// ended waiting, it continues at once when all its wait names are in already (Q-T4).
+    fn step(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, ctx: Ctx, cont: ?Value) anyerror!void {
+        if (rt.stepping.contains(origin) or rt.stopped) return;
         const key = try rt.gpa.dupe(u8, origin);
         try rt.stepping.put(key, {});
         var after_launched: []const []const u8 = &.{};
         var after_emitted: []const []const u8 = &.{};
         var after_update: []const u8 = "";
         var after_rested = false;
-        var after_awaits: []const []const u8 = &.{};
+        var after_waiting = false;
         // The step's fuel: one budget for the whole step, read from the genesis at its start.
         var meter = engine.Meter.init(fuelPerStep(rt.genesis));
         blk: {
@@ -2190,7 +2213,7 @@ pub const Runtime = struct {
             }
             // 0.9.1: the step's wall-clock start, for its log line only.
             const t0: ?u64 = if (rt.peers.now_ns) |f| f(rt.peers.ctx) else null;
-            const r = rt.stepBody(a, origin, ctx, &meter, t0) catch |err| {
+            const r = rt.stepBody(a, origin, ctx, cont, &meter, t0) catch |err| {
                 const exhausted = err == error.FuelExhausted;
                 const msg = if (exhausted) runner.FUEL_EXHAUSTED else if (err == error.Failed or err == error.Fatal) last_error else @errorName(err);
                 rt.say("{s} step failed{s}: {s}", .{ short(a, origin), try rt.timing(a, t0, &meter), msg });
@@ -2205,7 +2228,9 @@ pub const Runtime = struct {
                 // Out of fuel is stable (the same step burns the same fuel again): can't-do, never retried.
                 try em.put("kind", cbor.string(if (exhausted) "cant-do" else "blew-up"));
                 try em.put("message", cbor.string(msg));
-                try m.put("error", em.value());
+                var end = cbor.MapBuilder.init(a);
+                try end.put("failed", em.value());
+                try m.put("end", end.value());
                 after_update = rt.store.chainAppend(a, origin, m.value()) catch "";
                 after_rested = true;
                 break :blk;
@@ -2214,22 +2239,21 @@ pub const Runtime = struct {
             after_emitted = r.emitted;
             after_update = r.update;
             after_rested = r.rested;
-            after_awaits = r.awaits;
+            after_waiting = r.waiting;
         }
-        // What the step stated is set going (its `on` and `await(<name>)`).
+        // What the step stated is set going (its subscriptions).
         if (after_emitted.len > 0 and !rt.stopped) try rt.deliver(a, ctx, origin, after_update, after_emitted);
         // Design 2d: the thread finished or errored — its fact (stated by the index with the update,
-        // after the step's own); design 2e: it steps the instance's `on` and `await(<name>)` of it,
-        // as any fact.
+        // after the step's own); design 2e: it steps the instance's `on` of it, as any fact.
         if (after_rested and after_update.len > 0 and !rt.stopped) try rt.threadFactOut(a, ctx, origin, after_update);
         // What it launched runs (the launcher does not wait for it).
         for (after_launched) |c| try rt.run(a, c);
         if (after_rested) try rt.rested(a, origin);
-        // Q-T4: it awaits a thread at rest already — resumed at once, in a fresh step under the same
-        // entry (the first such thread it names; a later await of another is answered the same way).
-        for (after_awaits) |c| if ((try rt.tipOf(a, c))) |ct| if (stateIs(ct, "finished") or stateIs(ct, "errored")) {
-            try rt.resolve(a, origin, c, ct, ctx);
-            break;
+        // Q-T4: a wait all in already — the threads it names at rest before it, or brought to rest
+        // by what it launched without its continuation having run — continues at once, in a fresh
+        // step under the same entry. Only while this step's update is still the tip.
+        if (after_waiting and !rt.stopped) if (try rt.store.chainTip(a, origin)) |tc| if (std.mem.eql(u8, tc, after_update)) {
+            if (try rt.allIn(a, try rt.getOrNotFound(a, tc))) |c| try rt.step(a, origin, ctx, c);
         };
     }
 
@@ -2251,7 +2275,7 @@ pub const Runtime = struct {
         return k;
     }
 
-    const After = struct { launched: []const []const u8, emitted: []const []const u8 = &.{}, update: []const u8 = "", rested: bool, awaits: []const []const u8 = &.{} };
+    const After = struct { launched: []const []const u8, emitted: []const []const u8 = &.{}, update: []const u8 = "", rested: bool, waiting: bool = false };
 
     /// 0.9.1: a step line's ` · 12.3 ms · fuel 1234567` — the wall-clock time since `t0` (when the
     /// host gave a clock) and the fuel the step used. Text for the line only.
@@ -2264,10 +2288,38 @@ pub const Runtime = struct {
         return std.fmt.allocPrint(a, " · fuel {d}", .{meter.used()});
     }
 
-    fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, ctx: Ctx, meter: *engine.Meter, t0: ?u64) anyerror!After {
+    /// A step's output (2.2): {fields: bytes, next: {done: value} | {wait: [CID], method: text}}, or
+    /// why it is not one.
+    const StepOut = union(enum) {
+        done: struct { fields: []const u8, value: Value },
+        wait: struct { fields: []const u8, threads: []const []const u8, method: []const u8 },
+        bad: []const u8,
+    };
+
+    fn stepOutput(a: std.mem.Allocator, stdout: []const u8) !StepOut {
+        const want = "the step's output is not {fields: bytes, next: {done: <value>} | {wait: [<thread>], method}}";
+        const v = cbor.decode(a, stdout) catch |err| return if (err == error.OutOfMemory) err else .{ .bad = want };
+        if (v != .map) return .{ .bad = want };
+        const fields = Value.bytesOf(v.get("fields")) orelse return .{ .bad = want };
+        const next = v.get("next") orelse return .{ .bad = want };
+        if (next != .map) return .{ .bad = want };
+        if (next.get("done")) |d| {
+            if (next.get("wait") != null) return .{ .bad = want };
+            return .{ .done = .{ .fields = fields, .value = d } };
+        }
+        const w = next.get("wait") orelse return .{ .bad = want };
+        const method = Value.str(next.get("method")) orelse return .{ .bad = want };
+        if (w != .array or method.len == 0) return .{ .bad = want };
+        const ts = try a.alloc([]const u8, w.array.len);
+        for (w.array, ts) |x, *t| t.* = Value.cidOf(x) orelse return .{ .bad = want };
+        return .{ .wait = .{ .fields = fields, .threads = ts, .method = method } };
+    }
+
+    fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, ctx: Ctx, cont: ?Value, meter: *engine.Meter, t0: ?u64) anyerror!After {
         const o = try rt.getOrNotFound(a, origin);
         const prog = try rt.programOf(a, o);
         if (!hasWasm(prog)) return rt.failf(a, "not a wasm program", .{});
+        const class = Value.str(o.get("class")) orelse return rt.failf(a, "the thread's origin names no class", .{});
         const n: i64 = @intCast(1 + if (try rt.store.chainUpdates(a, origin)) |us| us.len else 0);
         const tip_cid = (try rt.store.chainTip(a, origin)).?;
         // 0.8.0: the instance's step number this step's update takes (`ord`): the next one. Its facts
@@ -2277,22 +2329,38 @@ pub const Runtime = struct {
         const at = time.ms();
         const g = rt.genesis.?;
 
+        // The method and its arrival: `start` on the origin's arrival (its first step), else the
+        // method the waiting tip names, on the continuation, over the tip's fields.
+        var method: []const u8 = "start";
+        var fields: ?[]const u8 = null;
+        var arrival = cbor.MapBuilder.init(a);
+        try arrival.put("at", cbor.int(at));
+        const first = std.mem.eql(u8, tip_cid, origin);
+        const kind = if (first) o.get("arrival") orelse @as(Value, .null) else cont orelse return rt.failf(a, "a waiting thread continues only on its continuation", .{});
+        if (kind != .map or kind.map.len != 1) return rt.failf(a, "the thread's arrival is not one of request, firing, launched, continuation", .{});
+        try arrival.put(kind.map[0].key, kind.map[0].value);
+        if (!first) {
+            const tip = try rt.getOrNotFound(a, tip_cid);
+            if (!stateIs(tip, "waiting")) return rt.failf(a, "the thread is not waiting", .{});
+            method = Value.str((tip.get("end") orelse @as(Value, .null)).get("method")) orelse return rt.failf(a, "the waiting thread's tip names no method", .{});
+            fields = Value.bytesOf(tip.get("fields"));
+        }
+
         var input = cbor.MapBuilder.init(a);
         try input.put("kind", cbor.string("step"));
-        try input.put("thread", cbor.cidv(origin));
-        try input.put("step", cbor.int(n));
-        try input.put("entry", cbor.cidv(ctx.cid));
-        try input.put("at", cbor.int(at));
+        try input.put("class", cbor.string(class));
+        try input.put("method", cbor.string(method));
+        if (fields) |f| try input.put("fields", .{ .bytes = f });
+        try input.put("arrival", arrival.value());
         var self = cbor.MapBuilder.init(a);
         try self.put("handle", g.get("handle"));
         try self.put("identity", g.get("identity"));
         try input.put("self", self.value());
-        try input.put("args", o.get("args"));
-        if (!std.mem.eql(u8, tip_cid, origin)) try input.put("tip", cbor.cidv(tip_cid));
-        try input.put("defaults", g.get("defaults"));
-        if (rt.step_extra) |x| try input.put(x.key, x.value);
-        rt.step_extra = null;
 
+        // The step's random (M3/D3): the entry, the thread and the step's number, so two steps of one
+        // thread under one entry draw different bytes.
+        var nb: [8]u8 = undefined;
+        std.mem.writeInt(u64, &nb, @intCast(n), .big);
         var st = StepState{
             .rt = rt,
             .a = a,
@@ -2301,10 +2369,8 @@ pub const Runtime = struct {
             .n = n,
             .at = at,
             .input = try cbor.encode(a, input.value()),
-            .random = syscalls.Entropy.seeded("", ctx.cid, origin),
+            .random = syscalls.Entropy.seeded("", ctx.cid, try std.mem.concat(a, u8, &.{ origin, &nb })),
             .launched = .init(a),
-            .kept = .init(a),
-            .awaits = .init(a),
             .moves = .init(a),
             .children = .init(a),
             .progs = .init(a),
@@ -2314,7 +2380,6 @@ pub const Runtime = struct {
             .fact_names = .init(a),
             .ord = ord,
             .ons = .init(a),
-            .rests = .init(a),
         };
         try st.progs.append(.{ .record = prog, .cid = Value.cidOf(o.get("program")).? });
         st.clock.drive(time.ns());
@@ -2334,9 +2399,7 @@ pub const Runtime = struct {
             .get = hGet,
             .put = hPut,
             .putBlock = hPutBlock,
-            .keep = hKeep,
             .launch = hLaunch,
-            .awaitOn = hAwait,
             .head = hHead,
             .advance = hAdvance,
             .sign = hSign,
@@ -2373,18 +2436,41 @@ pub const Runtime = struct {
             const now = try rt.store.lastStep();
             if (now + 1 != ord) return rt.failf(a, "the instance's step number moved to {d} while step {d} ran: the place of its facts is not known", .{ now, ord });
         }
-        // The names this step awaits, each with (0.8.0) the step number that began the wait. Once:
-        // a woken thread awaits nothing it did not await again in the step that woke it.
-        var rests = std.array_list.Managed(Value).init(a);
-        if (out.exit_code == 0) for (st.rests.items) |nm| {
-            var r = cbor.MapBuilder.init(a);
-            try r.put("name", cbor.string(nm));
-            try r.put("s", cbor.int(ord));
-            try rests.append(r.value());
-        };
-        const state: []const u8 = if (out.exit_code != 0) "errored" else if (st.awaits.items.len > 0 or rests.items.len > 0) "waiting" else "finished";
-        const errored = std.mem.eql(u8, state, "errored");
-        // Q-T5: an errored step's launches are dropped, as its emits, head moves and `on` calls are.
+        // The step's end (2.2): its output, or its failure — an exit that is not 0 (`failed`, the
+        // last line of its stderr; a trap: `blew-up`), an output not of the shape, a wait that names
+        // no thread, the thread itself, or what is no thread of this instance (`failed`).
+        const stderr_text = try jsTrim(a, out.stderr);
+        var last = stderr_text;
+        if (std.mem.lastIndexOfScalar(u8, last, '\n')) |i| last = last[i + 1 ..];
+        const Failure = struct { kind: []const u8, message: []const u8 };
+        var failure: ?Failure = null;
+        var end_out: StepOut = .{ .bad = "" };
+        if (out.exit_code != 0) {
+            const trapped = std.mem.indexOf(u8, last, ": trapped: ") != null;
+            failure = .{ .kind = if (trapped) "blew-up" else "failed", .message = if (last.len > 0) last else try std.fmt.allocPrint(a, "exit {d}", .{out.exit_code}) };
+        } else {
+            end_out = try stepOutput(a, out.stdout);
+            switch (end_out) {
+                .bad => |why| failure = .{ .kind = "failed", .message = why },
+                .done => {},
+                .wait => |w| for (w.threads) |t| {
+                    if (std.mem.eql(u8, t, origin)) {
+                        failure = .{ .kind = "failed", .message = "the step's wait names the thread itself" };
+                        break;
+                    }
+                    if (!isThreadIn(&st, t)) {
+                        failure = .{ .kind = "failed", .message = try std.fmt.allocPrint(a, "the step's wait names {s}, no thread of this instance", .{fmtCid(a, t)}) };
+                        break;
+                    }
+                } else if (w.threads.len == 0) {
+                    failure = .{ .kind = "failed", .message = "the step's wait names no thread" };
+                },
+            }
+        }
+        const errored = failure != null;
+        const waiting = !errored and end_out == .wait;
+        const state: []const u8 = if (errored) "errored" else if (waiting) "waiting" else "finished";
+        // Q-T5: a failed step lands nothing — its launches, emits, head moves and `on` calls dropped.
         if (!errored) for (st.children.items) |c| {
             _ = try rt.store.chainOpen(a, c);
         };
@@ -2394,8 +2480,28 @@ pub const Runtime = struct {
         if (!errored) for (st.ons.items) |c| {
             _ = try onm.apply(a, rt.store, c.op, c.name, c.app, c.role, c.func, .{ .thread = origin, .input = ctx.cid, .at = at });
         };
-        const waiting = std.mem.eql(u8, state, "waiting");
 
+        var end = cbor.MapBuilder.init(a);
+        var fields_out: ?[]const u8 = null;
+        if (failure) |f| {
+            var em = cbor.MapBuilder.init(a);
+            try em.put("kind", cbor.string(f.kind));
+            try em.put("message", cbor.string(f.message));
+            try end.put("failed", em.value());
+        } else switch (end_out) {
+            .done => |d| {
+                try end.put("done", d.value);
+                fields_out = d.fields;
+            },
+            .wait => |w| {
+                const ts = try a.alloc(Value, w.threads.len);
+                for (w.threads, ts) |t, *x| x.* = cbor.cidv(t);
+                try end.put("wait", .{ .array = ts });
+                try end.put("method", cbor.string(w.method));
+                fields_out = w.fields;
+            },
+            .bad => unreachable,
+        }
         var u = cbor.MapBuilder.init(a);
         try u.put("state", cbor.string(state));
         try u.put("step", cbor.int(n));
@@ -2403,37 +2509,23 @@ pub const Runtime = struct {
         try u.put("input", cbor.cidv(ctx.cid));
         try u.put("at", cbor.int(at));
         try u.put("fuel", cbor.int(meter.used()));
-        if (waiting) try u.put("awaits", try cbor.cidArray(a, st.awaits.items));
-        if (waiting and rests.items.len > 0) try u.put("restsOn", .{ .array = rests.items });
+        try u.put("method", cbor.string(method));
+        try u.put("end", end.value());
+        if (fields_out) |f| try u.put("fields", .{ .bytes = f });
         if (!errored) try u.put("emitted", try cbor.cidArray(a, st.emitted.items));
         try u.put("launched", try cbor.cidArray(a, if (errored) &.{} else st.launched.items));
-        try u.put("kept", try cbor.cidArray(a, st.kept.items));
         try u.put("heads", try cbor.cidArray(a, head_updates.items));
-        var res = cbor.MapBuilder.init(a);
-        try res.put("exitCode", cbor.int(out.exit_code));
-        try res.put("stdout", .{ .bytes = out.stdout });
-        try res.put("stderr", .{ .bytes = out.stderr });
-        try u.put("result", res.value());
-        const stderr_text = try jsTrim(a, out.stderr);
-        if (errored) {
-            var last = stderr_text;
-            if (std.mem.lastIndexOfScalar(u8, last, '\n')) |i| last = last[i + 1 ..];
-            var em = cbor.MapBuilder.init(a);
-            try em.put("kind", cbor.string("blew-up"));
-            try em.put("message", cbor.string(if (last.len > 0) last else try std.fmt.allocPrint(a, "exit {d}", .{out.exit_code})));
-            try u.put("error", em.value());
-        }
+        try u.put("stderr", .{ .bytes = out.stderr });
         const uc = try rt.store.chainAppend(a, origin, u.value());
 
         // The log line.
         var line = std.array_list.Managed(u8).init(a);
         const w = &line;
-        try w.print("{s} {s} step {d} → {s}", .{ short(a, origin), name, n, state });
+        try w.print("{s} {s} {s}.{s} step {d} → {s}", .{ short(a, origin), name, class, method, n, state });
         if (!errored and st.emitted.items.len > 0) {
             try w.appendSlice(" · emitted ");
             try shortList(w, a, st.emitted.items);
         }
-        if (st.kept.items.len > 0) try w.print(" · {d} kept", .{st.kept.items.len});
         if (!errored and st.launched.items.len > 0) {
             try w.appendSlice(" · launched ");
             try shortList(w, a, st.launched.items);
@@ -2443,19 +2535,21 @@ pub const Runtime = struct {
             for (st.moves.items[0..@min(st.moves.items.len, LINE_LIST_MAX)], 0..) |m, i| try w.print("{s}{s}→{s}", .{ if (i > 0) "," else "", m[0], short(a, m[1]) });
             if (st.moves.items.len > LINE_LIST_MAX) try w.print(",… ({d} in all)", .{st.moves.items.len});
         }
-        if (st.awaits.items.len > 0) {
-            try w.appendSlice(" · awaits ");
-            try shortList(w, a, st.awaits.items);
+        if (waiting) {
+            try w.appendSlice(" · waits ");
+            try shortList(w, a, end_out.wait.threads);
+            try w.print(" → {s}", .{end_out.wait.method});
         }
-        for (st.rests.items) |nm| try w.print(" · awaits {s}", .{nm});
         // 0.9.1: the step's duration and fuel, before any program text, so always on the first line.
         try w.appendSlice(try rt.timing(a, t0, meter));
-        // 0.8.0: bounded (the line is a summary; the program's whole stderr is in the update's result).
+        // 0.8.0: bounded (the line is a summary; the program's whole stderr is in the update).
         const err_text = if (stderr_text.len > LINE_TEXT_MAX) try std.fmt.allocPrint(a, "{s}… ({d} bytes in all)", .{ stderr_text[0..utf8Floor(stderr_text, LINE_TEXT_MAX)], stderr_text.len }) else stderr_text;
-        if (errored) try w.print(" · {s}", .{err_text}) else if (err_text.len > 0) try w.print(" · stderr: {s}", .{err_text});
+        if (failure) |f| {
+            try w.print(" · {s}", .{if (out.exit_code != 0) err_text else f.message});
+        } else if (err_text.len > 0) try w.print(" · stderr: {s}", .{err_text});
         rt.say("{s}", .{line.items});
 
-        return .{ .launched = if (errored) &.{} else st.launched.items, .emitted = if (errored) &.{} else st.emitted.items, .update = uc, .rested = !waiting, .awaits = if (waiting) st.awaits.items else &.{} };
+        return .{ .launched = if (errored) &.{} else st.launched.items, .emitted = if (errored) &.{} else st.emitted.items, .update = uc, .rested = !waiting, .waiting = waiting };
     }
 
     // -------------------------------------------------- the program host (skein imports)
@@ -2490,52 +2584,38 @@ pub const Runtime = struct {
         if (!cidm.hashMatches(c, bytes)) return imp.failFmt("putblock: bytes do not hash to {s}", .{fmtCid(st.a, c)});
         st.rt.store.putBlock(c, bytes) catch return imp.failWith("store error");
     }
-    fn hKeep(imp: *program.Imports, c: []const u8) program.Err!void {
-        const st = stepOf(imp);
-        if (!(st.rt.store.has(c) catch false)) return imp.failFmt("keep: {s} is not in the store", .{fmtCid(st.a, c)});
-        try st.kept.append(c);
-    }
-    /// `launch` (SPEC 5): a thread of `prog` on `args` (a record in the store) kicked off — it runs
-    /// once this step is written. The launcher is NOT put into waiting: it follows the launch with
-    /// `await(<the thread>)` if it wants the result.
-    fn hLaunch(imp: *program.Imports, prog: []const u8, args: []const u8) program.Err![]const u8 {
+    /// `launch(class, value)` (the step model): a thread of `class` — a class of the launching
+    /// program's app, "<class>" or "<role>.<class>" (on.zig handlerOf) — on `value` (dag-cbor), its
+    /// origin {kind: "thread", program, class, arrival: {launched: {value}}, launchedBy, input, at,
+    /// nonce}. It runs once this step is written; the launcher is not put into waiting (it names the
+    /// thread in its wait if it wants the outcome).
+    fn hLaunch(imp: *program.Imports, class: []const u8, value: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
         const a = st.a;
-        if (!programs.isProgram(st.rt.store.getOpt(a, prog))) return imp.failFmt("launch: {s} is not a program", .{fmtCid(a, prog)});
-        const av = (st.rt.store.get(a, args) catch return imp.failWith("CBOR decode error")) orelse return notFound(imp, args);
+        const v = cbor.decode(a, value) catch return imp.failWith("launch: the value is not dag-cbor");
+        const app = (try callingApp(st, imp)) orelse return imp.failWith("launch: the calling program is not installed (an app's program), so it has no classes");
+        const ps = onm.programsOf(a, st.rt.store, app) catch return imp.failWith("store error");
+        const h = switch (onm.handlerOf(a, class, app, ps) catch return error.OutOfMemory) {
+            .bad => |why| return imp.failFmt("launch: class {s}: {s}", .{ class, why }),
+            .ok => |x| x,
+        };
+        var lv = cbor.MapBuilder.init(a);
+        try lv.put("value", v);
+        var arrival = cbor.MapBuilder.init(a);
+        try arrival.put("launched", lv.value());
         var child = cbor.MapBuilder.init(a);
         try child.put("kind", cbor.string("thread"));
-        try child.put("program", cbor.cidv(prog));
-        try child.put("args", av);
+        try child.put("program", cbor.cidv(Value.cidOf(ps.?.get(h.role)).?));
+        try child.put("class", cbor.string(try a.dupe(u8, h.func)));
+        try child.put("arrival", arrival.value());
         try child.put("launchedBy", cbor.cidv(st.origin));
         try child.put("input", cbor.cidv(st.entry));
         try child.put("at", cbor.int(st.at));
         try child.put("nonce", cbor.string(try std.fmt.allocPrint(a, "{d}.{d}", .{ st.n, st.launched.items.len })));
-        const c = cbor.cidOfValue(a, child.value()) catch return imp.failWith("the args are not IPLD");
+        const c = cbor.cidOfValue(a, child.value()) catch return imp.failWith("launch: the value is not IPLD");
         try st.children.append(child.value());
         try st.launched.append(c);
         return c;
-    }
-    /// `await(x)` (SPEC 5): x a THREAD's identity (a binary CID naming a thread origin — one this
-    /// step launched, or any other) or a fact's NAME (text: an event name). THIS
-    /// thread resumes, once: when the thread comes to rest for good (input `resolved`; at once, in
-    /// a fresh step, when it is at rest already — Q-T4), or when a fact of that name lands (input
-    /// `event`). Accepted, the step ends at the call, waiting (Q-T3: program.zig unwinds it). Not in
-    /// an in-VM call: a callee cannot end its caller's step.
-    fn hAwait(imp: *program.Imports, x: []const u8) program.Err!void {
-        const st = stepOf(imp);
-        const a = st.a;
-        if (st.depth > 0) return imp.failWith("await: not in an in-VM call (the step ends at `await`, and a callee cannot end its caller's step): await in the thread's own program");
-        if (cidm.parts(x)) |_| {
-            if (isThreadIn(st, x)) {
-                for (st.awaits.items) |y| if (std.mem.eql(u8, x, y)) return;
-                return st.awaits.append(try a.dupe(u8, x));
-            }
-        } else |_| {}
-        const name = cbor.utf8Fix(a, x) catch return error.OutOfMemory;
-        if (!logm.isEventName(name)) return imp.failWith("await: want a thread's identity (a thread this instance runs or launched) or a fact's name (a slash path of segments: no empty segment, no space or NUL)");
-        for (st.rests.items) |y| if (std.mem.eql(u8, y, name)) return;
-        return st.rests.append(try a.dupe(u8, name));
     }
     fn hHead(imp: *program.Imports, name: []const u8) program.Err!?[]const u8 {
         const st = stepOf(imp);
@@ -2646,7 +2726,7 @@ pub const Runtime = struct {
     /// 13, 15), from a program holding the `signer` service (the signer app) → the identity of the
     /// signing thread opened for it when this step ends: an origin {kind: "thread", sign: <the
     /// frame>, launchedBy, input, at, nonce} — `sign` in place of a program, so no program runs. No
-    /// answer in the step; the launcher awaits the thread. In an in-VM callee as in the thread's own
+    /// answer in the step; the launcher waits on the thread. In an in-VM callee as in the thread's own
     /// program (one step, one list of launches).
     fn hSign(imp: *program.Imports, frame: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
@@ -2770,18 +2850,19 @@ pub const Runtime = struct {
         if (!logm.isEventName(name)) return imp.failFmt("{s}: {s} is not a fact's name (a slash path of segments: no empty segment, no space or NUL)", .{ what, try json.quoted(stepOf(imp).a, name) });
     }
 
-    /// `on(name, fn)` (SPEC 5): the calling app registers `fn` of one of its programs on the facts
-    /// named `name`; kept when the step ends without error (on.zig). Always a function: an empty
-    /// one is refused (a thread that wants to resume on a name awaits it).
+    /// `on(name, class)` (SPEC 5; the step model): the calling app registers a class of one of its
+    /// programs on the facts named `name` — its `start` runs on each with {firing: {name, record,
+    /// passed: []}}; kept when the step ends without error (on.zig). Always a class: an empty one is
+    /// refused.
     fn hOn(imp: *program.Imports, name: []const u8, func: []const u8) program.Err!void {
         const st = stepOf(imp);
         const a = st.a;
         try onName(imp, "on", name);
-        if (func.len == 0) return imp.failWith("on: name the function to run on each fact (`on(name, fn)`); to resume this thread on a fact, await its name");
+        if (func.len == 0) return imp.failWith("on: name the class to start on each fact (`on(name, class)`)");
         const app = (try callingApp(st, imp)) orelse return imp.failWith("on: the calling program is not installed (an app's program), so it has no subscriptions");
         const ps = onm.programsOf(a, st.rt.store, app) catch return imp.failWith("store error");
         switch (onm.handlerOf(a, func, app, ps) catch return error.OutOfMemory) {
-            .bad => |why| return imp.failWith(why),
+            .bad => |why| return imp.failFmt("on: {s}", .{why}),
             .ok => |h| try st.ons.append(.{ .op = .on, .name = try a.dupe(u8, name), .app = app, .role = h.role, .func = h.func }),
         }
     }
@@ -2795,7 +2876,7 @@ pub const Runtime = struct {
         const app = (try callingApp(st, imp)) orelse return imp.failWith("off: the calling program is not installed (an app's program), so it has no subscriptions");
         const ps = onm.programsOf(a, st.rt.store, app) catch return imp.failWith("store error");
         switch (onm.handlerOf(a, func, app, ps) catch return error.OutOfMemory) {
-            .bad => |why| return imp.failWith(why),
+            .bad => |why| return imp.failFmt("off: {s}", .{why}),
             .ok => |h| try st.ons.append(.{ .op = .off, .name = try a.dupe(u8, name), .app = app, .role = h.role, .func = h.func }),
         }
     }
@@ -3044,9 +3125,7 @@ pub const Runtime = struct {
         .get = cGet,
         .put = cPut,
         .putBlock = cPutBlock,
-        .keep = cKeep,
         .launch = cLaunch,
-        .awaitOn = cAwait,
         .head = cHead,
         .advance = cAdvance,
         .sign = cSign,
@@ -3097,14 +3176,8 @@ pub const Runtime = struct {
         try cs.overlay.put(k, try cs.a.dupe(u8, bytes));
         try cs.put_log.append(k);
     }
-    fn cKeep(imp: *program.Imports, _: []const u8) program.Err!void {
-        return readOnly(imp, "keep");
-    }
     fn cLaunch(imp: *program.Imports, _: []const u8, _: []const u8) program.Err![]const u8 {
         return readOnly(imp, "launch");
-    }
-    fn cAwait(imp: *program.Imports, _: []const u8) program.Err!void {
-        return readOnly(imp, "await");
     }
     fn cAdvance(imp: *program.Imports, _: []const u8, _: []const u8) program.Err!void {
         return readOnly(imp, "advance");

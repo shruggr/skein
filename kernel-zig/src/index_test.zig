@@ -122,12 +122,18 @@ fn thread(a: std.mem.Allocator, at: i64, nonce: []const u8) !Value {
     return m.value();
 }
 
-fn upd(a: std.mem.Allocator, state: []const u8, at: i64, until: ?i64, awaits: ?[]const u8) !Value {
+/// An update; `waits` a thread the update's step waits on (the step model: `end: {wait, method}`).
+fn upd(a: std.mem.Allocator, state: []const u8, at: i64, until: ?i64, waits: ?[]const u8) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("state", cbor.string(state));
     try m.put("at", cbor.int(at));
     if (until) |u| try m.put("until", cbor.int(u));
-    if (awaits) |c| try m.put("awaits", try cbor.cidArray(a, &.{c}));
+    if (waits) |c| {
+        var w = cbor.MapBuilder.init(a);
+        try w.put("wait", (try cbor.cidArray(a, &.{c})).?);
+        try w.put("method", cbor.string("next"));
+        try m.put("end", w.value());
+    }
     return m.value();
 }
 
@@ -629,7 +635,7 @@ test "index (R-c4, ruling 3; format 24: no pointer but `log` and `cursor`): rebu
     // The rebuild's first write: the keys cleared but `m‖format`; `log` kept.
     try ix.rebuildStart();
     try std.testing.expectEqualSlices(u8, es[2], mem.ptr().?);
-    try std.testing.expectEqualStrings("6d666f726d6174 = 1819\n", try keyDump(a, mem.backend()));
+    try std.testing.expectEqualStrings("6d666f726d6174 = 181a\n", try keyDump(a, mem.backend()));
     try std.testing.expectEqual(@as(usize, 3), ix.behind());
     try std.testing.expect((try s.logTip(a)) == null);
     try std.testing.expectEqual(@as(i64, 0), try s.cursorGet());

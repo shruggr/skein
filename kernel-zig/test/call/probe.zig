@@ -14,10 +14,11 @@
 //!   page      a filter (#143): {answer: {status: 200, type: "text/plain", body: "page"}}
 //!   pass      a filter (#143): {pass: {}}
 //!   fail      exits 1 with "probe: asked to fail"
-//! As a step (input kind "step", a subscription's handler): calls itself
-//! (the program CID in args.event's record `probe`) with fn "advance", so the
-//! in-VM call's head move is the step's; an event record of kind "deploy"
-//! (#164) instead: head "probe" advanced to that record, as the step read it.
+//! As a step (input kind "step", a subscription's handler; its arrival a firing {name, record,
+//! passed}): calls itself (the program CID in the firing's record, `probe`) with fn "advance", so
+//! the in-VM call's head move is the step's; a record of kind "deploy" (#164) instead: head "probe"
+//! advanced to that record, as the step read it (put again). Done with null: {fields: h'', next:
+//! {done: null}}.
 const std = @import("std");
 
 const sk = struct {
@@ -56,6 +57,59 @@ fn result(a: std.mem.Allocator, n0: i32, buf: []u8, what: []const u8) []u8 {
     return big;
 }
 
+/// The length of the CBOR item at b[i..] (definite lengths only: dag-cbor).
+fn itemLen(b: []const u8, start: usize) usize {
+    var i = start;
+    const h = b[i];
+    const major = h >> 5;
+    const ai = h & 31;
+    i += 1;
+    var n: u64 = ai;
+    switch (ai) {
+        24 => {
+            n = b[i];
+            i += 1;
+        },
+        25 => {
+            n = std.mem.readInt(u16, b[i..][0..2], .big);
+            i += 2;
+        },
+        26 => {
+            n = std.mem.readInt(u32, b[i..][0..4], .big);
+            i += 4;
+        },
+        27 => {
+            n = std.mem.readInt(u64, b[i..][0..8], .big);
+            i += 8;
+        },
+        else => {},
+    }
+    switch (major) {
+        2, 3 => i += @intCast(n),
+        4 => for (0..@intCast(n)) |_| {
+            i += itemLen(b, i);
+        },
+        5 => for (0..@as(usize, @intCast(n)) * 2) |_| {
+            i += itemLen(b, i);
+        },
+        6 => i += itemLen(b, i),
+        else => {},
+    }
+    return i - start;
+}
+
+/// The raw bytes of the value under text key `key` (the first such key at or after `from`).
+fn rawAt(b: []const u8, from: usize, key: []const u8) ?[]const u8 {
+    var i: usize = from;
+    while (i + key.len + 1 < b.len) : (i += 1) {
+        if (b[i] >> 5 != 3 or (b[i] & 31) != key.len) continue;
+        if (!std.mem.eql(u8, b[i + 1 .. i + 1 + key.len], key)) continue;
+        const j = i + 1 + key.len;
+        return b[j .. j + itemLen(b, j)];
+    }
+    return null;
+}
+
 /// A dag-cbor map's text or bytes value by key: enough CBOR for the probe's own input.
 fn field(b: []const u8, key: []const u8) ?[]const u8 {
     var i: usize = 0;
@@ -92,6 +146,9 @@ fn field(b: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
+/// A step's output {fields: h'', next: {done: null}}.
+const DONE = "\xa2\x66fields\x40\x64next\xa1\x64done\xf6";
+
 pub fn main() u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.wasm_allocator);
     const a = arena.allocator();
@@ -100,18 +157,22 @@ pub fn main() u8 {
     const kind = field(in, "kind") orelse fail("no kind");
     const out = std.Io.File.stdout();
     if (std.mem.eql(u8, kind, "step")) {
-        // A subscription's handler: the event record names the probe's own CID.
-        const ev = field(in, "event") orelse fail("step: no event");
-        const rec = result(a, sk.get(ev.ptr, @intCast(ev.len), &buf, buf.len), &buf, "get event");
-        // #164: an event of kind "deploy" (a BEEF the door validated): head "probe" → the
-        // event record as the step reads it (the envelope where the bytes were).
+        // A subscription's handler: the firing's record names the probe's own CID.
+        const arrival = rawAt(in, 0, "arrival") orelse fail("step: no arrival");
+        const firing = rawAt(arrival, 0, "firing") orelse fail("step: no firing");
+        const rec = a.dupe(u8, rawAt(firing, 0, "record") orelse fail("step: no record")) catch fail("oom");
+        // #164: a record of kind "deploy" (a BEEF the door validated): head "probe" → the record
+        // as the step reads it (the envelope where the bytes were), put again.
         if (field(rec, "probe") == null) if (field(rec, "kind")) |k| if (std.mem.eql(u8, k, "deploy")) {
-            if (sk.advance("probe", 5, ev.ptr, @intCast(ev.len)) < 0) fail("advance");
+            var cb: [128]u8 = undefined;
+            const c = result(a, sk.put(rec.ptr, @intCast(rec.len), &cb, cb.len), &cb, "put");
+            if (sk.advance("probe", 5, c.ptr, @intCast(c.len)) < 0) fail("advance");
+            out.writeStreamingAll(io(), DONE) catch {};
             return 0;
         };
-        const self = a.dupe(u8, field(rec, "probe") orelse fail("the event names no probe")) catch fail("oom");
-        const r = result(a, sk.call(self.ptr, @intCast(self.len), "advance", 7, "from a step", 11, &buf, buf.len), &buf, "call advance");
-        out.writeStreamingAll(io(), r) catch {};
+        const self = a.dupe(u8, field(rec, "probe") orelse fail("the record names no probe")) catch fail("oom");
+        _ = result(a, sk.call(self.ptr, @intCast(self.len), "advance", 7, "from a step", 11, &buf, buf.len), &buf, "call advance");
+        out.writeStreamingAll(io(), DONE) catch {};
         return 0;
     }
     const func = field(in, "fn") orelse fail("no fn");

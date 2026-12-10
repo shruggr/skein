@@ -153,8 +153,6 @@ pub const VTable = struct {
     taken: *const fn (ctx: *anyopaque, a: std.mem.Allocator, source: []const u8, fact: []const u8, route: []const u8) anyerror!?Taken,
     /// 0.5.2: the subscriptions to `name` exactly (index.zig `on`), in the order they were made.
     subscribers: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![]Subscriber,
-    /// 0.5.4: the threads resting on event name `name` (index.zig `awaits`), in the order they began resting.
-    restingOn: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror![][]u8,
     /// 0.8.0: the greatest step number (`ord`) of any thread update so far, or of a fact stated
     /// with `stateFact` (design 2e); 0: none.
     lastStep: *const fn (ctx: *anyopaque) anyerror!i64,
@@ -278,9 +276,6 @@ pub const Store = struct {
     }
     pub fn lastStep(s: Store) !i64 {
         return s.vt.lastStep(s.ctx);
-    }
-    pub fn restingOn(s: Store, a: std.mem.Allocator, name: []const u8) ![][]u8 {
-        return s.vt.restingOn(s.ctx, a, name);
     }
     pub fn stateFact(s: Store, a: std.mem.Allocator, name: []const u8, record: Value, place: Place) ![]u8 {
         return s.vt.stateFact(s.ctx, a, name, record, place);

@@ -36,13 +36,6 @@
       "handler": "txstatus.peeked"
     },
     {
-      "kind": "request",
-      "path": "/txstatus/await",
-      "role": "anyone",
-      "checks": ["txstatus.admits"],
-      "handler": "txstatus.awaited"
-    },
-    {
       "kind": "read",
       "path": "/txstatus/peeked/",
       "prefix": true,
@@ -57,5 +50,5 @@
       "handler": "txstatus.read"
     }
   ],
-  "description": "The chain slice's fixture app (kernel-zig/test/call/txstatus): a submit whose body is a BEEF, validated by the host's chain service (chain.beef); its handler records the transaction as the fact txstatus/tx/<txid> and states the subscription, the service request sub chain/chain/tx/<txid> {route: txstatus/status} (the kernel's fact kernel/srv/sub/chain/chain/tx/<txid>); the ping route txstatus/status records the status the chain's fact gave as txstatus/status/<txid>; the read row /txstatus/tx/<txid> answers what it recorded. /txstatus/say states a fact {value} under a name given; /txstatus/peek's check reads another instance's latest fact (the one read with a source) and hands it on as a block, its handler records it as txstatus/peeked/<source>/<name>, and the read row /txstatus/peeked/<source>/<name> answers it. /txstatus/await waits for a fact of this instance named in its body and answers with its record once it lands."
+  "description": "The chain slice's fixture app (kernel-zig/test/call/txstatus): a submit whose body is a BEEF, validated by the host's chain service (chain.beef); its handler records the transaction as the fact txstatus/tx/<txid> and states the subscription, the service request sub chain/chain/tx/<txid> {route: txstatus/status} (the kernel's fact kernel/srv/sub/chain/chain/tx/<txid>); the ping route txstatus/status records the status the chain's fact gave as txstatus/status/<txid>; the read row /txstatus/tx/<txid> answers what it recorded. /txstatus/say states a fact {value} under a name given; /txstatus/peek's check reads another instance's latest fact (the one read with a source) and hands it on, its handler records it as txstatus/peeked/<source>/<name>, and the read row /txstatus/peeked/<source>/<name> answers it."
 }

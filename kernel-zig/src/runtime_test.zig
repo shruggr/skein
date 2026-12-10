@@ -726,19 +726,11 @@ const World = struct {
             try ar.put("programs", pm.value());
             try hs.put("signer/app", cbor.cidv(try s.put(a_, ar.value())));
         }
-        // The rows, each carrying the program's CID as a handler setting (`prog`: what `launch` runs).
-        const rs = try a_.alloc(Value, rows.len);
-        for (rows, rs) |r, *o| {
-            var m = cbor.MapBuilder.init(a_);
-            for (r.map) |e| try m.put(e.key, e.value);
-            try m.put("prog", cbor.cidv(w.prog));
-            o.* = m.value();
-        }
         var g = cbor.MapBuilder.init(a_);
         try g.put("kind", cbor.string("genesis"));
         try g.put("identity", .{ .bytes = &kk().instance.public });
         try g.put("handle", cbor.string(extra.handle));
-        try g.put("routes", .{ .array = rs });
+        try g.put("routes", .{ .array = try a_.dupe(Value, rows) });
         if (with_root) {
             var gs = cbor.MapBuilder.init(a_);
             try gs.put("root", .{ .array = try a_.dupe(Value, &.{.{ .bytes = &kk().root.public }}) });
@@ -1014,17 +1006,16 @@ fn startRows(a: std.mem.Allocator) ![]const Value {
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/admin") }, .{ "role", S("next.admin") }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/proven") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/refused") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "next.main.pass", "next.main.reject" }) }, .{ "handler", S("next.main.handle") } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/stored") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.store"}) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/passed") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "next.main.passa", "next.main.pass", "next.main.passb" }) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/spend") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.unspent"}) }, .{ "handler", S("next.main.handle") } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/vouched") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.principal"}) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/vouched") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.fakepass"}) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/read/") }, .{ "prefix", T }, .{ "role", S("anyone") }, .{ "handler", S("next.main.read") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/launch") }, .{ "role", S("user") }, .{ "handler", S("next.main.launch") } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/launch-nowait") }, .{ "role", S("user") }, .{ "handler", S("next.main.launch") }, .{ "nowait", T } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/awaitname") }, .{ "role", S("user") }, .{ "handler", S("next.main.awaitname") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/launch-nowait") }, .{ "role", S("user") }, .{ "handler", S("next.main.launch") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/ping") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/pings") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/on") }, .{ "role", S("user") }, .{ "handler", S("next.main.on") } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/on-nofn") }, .{ "role", S("user") }, .{ "handler", S("next.main.on") }, .{ "nofn", T } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/on-nofn") }, .{ "role", S("user") }, .{ "handler", S("next.main.on") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/deadline") }, .{ "role", S("user") }, .{ "handler", S("next.main.deadline") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/emitkey") }, .{ "role", S("user") }, .{ "handler", S("next.main.emitkey") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/route") }, .{ "role", S("root") }, .{ "handler", S("kernel.route") } }),
@@ -1158,7 +1149,7 @@ test "item 98: a brc104 signature is read as strict DER, the `signed` scheme's r
     try testing.expectEqualStrings("finished", c.state);
 }
 
-test "skein next: a content-proven arrival — no signature, a row naming anyone and a check; the check's principal handed on" {
+test "skein next: a content-proven arrival — no signature, a row naming anyone and a check; (N6) a check's pass data naming a principal is data: no sender, no principal in the door; a signed request's sender stays the door's" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
@@ -1168,9 +1159,18 @@ test "skein next: a content-proven arrival — no signature, a row naming anyone
     const d = e.get("door").?;
     try testing.expect(d.get("principal") == null);
     try testing.expectEqualStrings("next.main.pass", Value.str(d.get("checks").?.array[0]).?);
-    // A check may pass a principal on: the handler's caller.
-    const v = try w.arrive(try plain(a, "/vouched", &kk().hostsvc.public));
-    try testing.expectEqualSlices(u8, &kk().hostsvc.public, Value.bytesOf((try bodyOf(a, v.answer)).get("caller")).?);
+    // N6: a check passing {principal: <a key>} on an unsigned row: opaque data — the handler gets no
+    // sender, the door names no principal; the pass data is the handler's `passed`.
+    const v = try w.arrive(try plain(a, "/vouched", "x"));
+    try testing.expectEqualStrings("finished", v.state);
+    try testing.expect((try bodyOf(a, v.answer)).get("caller") == null);
+    const vd = (try w.store().get(a, v.entry)).?.get("door").?;
+    try testing.expect(vd.get("principal") == null);
+    try testing.expectEqual(@as(usize, 33), Value.bytesOf(vd.get("passed").?.array[0].get("principal")).?.len);
+    // A signed request at that row: the sender is the door's, whatever the check passed.
+    const sv = try w.arrive(try signedBy(a, kk().stranger, "/vouched", "x", "n6"));
+    try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf((try bodyOf(a, sv.answer)).get("caller")).?);
+    try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf((try w.store().get(a, sv.entry)).?.get("door").?.get("principal")).?);
     // An unsigned request at a row needing a sender: 401.
     const r = try w.check(try plain(a, "/user", ""));
     try testing.expect(r == .refused and r.refused.status == 401);
@@ -1278,49 +1278,32 @@ test "design 2b-2: READY names no head; a commit between a check and its COMMIT 
     try testing.expect(w.rt.failed == null);
 }
 
-test "skein next (KF3): blocks a check names are carried in READY and written only at COMMIT; the entry names the package as handed back, the record as received is not stored" {
+test "N5: what each check of a row passes reaches the handler's `passed` in row order (null for a check passing null), in READY and in the door the same; a refusal after a pass passes nothing on" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    // The raw bytes the check replaces (a BEEF's, in the real chain.beef; here the test check's stand-in).
-    const raw = "RAW-BEEF-BYTES-" ** 4;
-    const received = try plain(a, "/stored", raw);
-    const rc = try cbor.cidOfValue(a, received);
-    const c = try w.check(received);
+    const want = [_]?[]const u8{ "a", null, "b" };
+    const c = try w.check(try plain(a, "/passed", "x"));
     try testing.expect(c == .ready);
-    const bs = c.ready.get("blocks").?.array;
-    try testing.expectEqual(@as(usize, 1), bs.len);
-    const bc = Value.cidOf(bs[0].get("cid")).?;
-    try testing.expect(Value.bytesOf(bs[0].get("bytes")) != null);
-    try testing.expect(!(try w.store().has(bc)));
+    const rp = c.ready.get("passed").?.array;
+    try testing.expectEqual(@as(usize, 3), rp.len);
     const o = try w.commit(c.ready);
     try testing.expect(o == .committed);
-    try testing.expect(try w.store().has(bc));
-    const e = (try w.store().get(a, o.committed.entry)).?;
-    const d = e.get("door").?;
-    try testing.expectEqualSlices(u8, bc, Value.cidOf(d.get("blocks").?.array[0]).?);
-    // The entry names the rewritten record (stored); door.received the one as received (NOT stored).
-    const named = Value.cidOf(e.get("request")).?;
-    try testing.expect(!std.mem.eql(u8, named, rc));
-    const handed = (try w.store().get(a, named)).?;
-    try testing.expectEqualSlices(u8, bc, Value.cidOf(handed.get("payload").?.get("body")).?);
-    try testing.expectEqualSlices(u8, rc, Value.cidOf(d.get("received")).?);
-    try testing.expect(!(try w.store().has(rc)));
-    try testing.expect(d.get("request") == null);
-    // No block of the store holds the raw bytes.
-    var it = w.mem.blocks.iterator();
-    while (it.next()) |b| try testing.expect(std.mem.indexOf(u8, b.value_ptr.*, raw) == null);
-    try testing.expectEqualSlices(u8, bc, Value.cidOf((try bodyOf(a, o.committed.answer)).get("body")).?);
-    // A signed request a check rewrites: admitted once all the same (the unique mark keys on what arrived).
-    const sr = try signedBy(a, kk().stranger, "/stored", raw, "kf3");
-    _ = try w.arrive(sr);
-    const again = try w.check(sr);
-    try testing.expect(again == .refused and again.refused.status == 409);
-    // Not rewritten: the entry names the record as received, no `received`.
-    const p = try w.arrive(try plain(a, "/proven", "kept"));
-    const pe = (try w.store().get(a, p.entry)).?;
-    try testing.expect(pe.get("door").?.get("received") == null);
-    try testing.expect(try w.store().has(Value.cidOf(pe.get("request")).?));
+    const door = (try w.store().get(a, o.committed.entry)).?.get("door").?;
+    // The handler's own view, as it answered it.
+    const hp = (try bodyOf(a, o.committed.answer)).get("passed").?.array;
+    for ([_][]const Value{ rp, door.get("passed").?.array, hp }) |ps| {
+        try testing.expectEqual(@as(usize, 3), ps.len);
+        for (ps, want) |p, x| if (x) |s| try testing.expectEqualStrings(s, Value.str(p).?) else try testing.expect(p == .null);
+    }
+    // No pass data becomes a block or a principal.
+    try testing.expect(door.get("blocks") == null);
+    try testing.expect(door.get("principal") == null);
+    // A row whose second check refuses: refused; nothing written.
+    const tip = try w.tip();
+    const r = try w.check(try plain(a, "/refused", "x"));
+    try testing.expect(r == .refused and r.refused.status == 418);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
 }
 
 test "skein next: a read row answers from CHECK; nothing is written" {
@@ -1386,8 +1369,8 @@ test "skein next: a replay of the log, and a rebuild of the index in place (R-c4
     const a = w.a();
     _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
     _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", "r1"));
-    _ = try w.arrive(try plain(a, "/stored", "raw"));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/stored", "raw2", "r3"));
+    _ = try w.arrive(try plain(a, "/passed", "raw"));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/passed", "raw2", "r3"));
     _ = try w.arrive(try plain(a, "/spend", "s"));
     _ = try w.arriveAt(try plain(a, "/@t/proven", "based"), 3);
     _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "r2"));
@@ -1400,7 +1383,7 @@ test "R-c4: a rebuild cut off after its clear is finished by the next writer's f
     const a = w.a();
     _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
     _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", "e1"));
-    _ = try w.arrive(try plain(a, "/stored", "raw"));
+    _ = try w.arrive(try plain(a, "/passed", "raw"));
     _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "e2"));
     _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "e3"));
     const want = try keyDump(a, w.mem.backend());
@@ -1434,7 +1417,7 @@ test "plan-host-events 11: a rebuild marks every one of its writes a replay — 
     const a = w.a();
     _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
     _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", "m1"));
-    _ = try w.arrive(try plain(a, "/stored", "raw"));
+    _ = try w.arrive(try plain(a, "/passed", "raw"));
     _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "m2"));
     try testing.expect(w.mem.commits > 0);
     try testing.expectEqual(@as(usize, 0), w.mem.replays);
@@ -1443,7 +1426,7 @@ test "plan-host-events 11: a rebuild marks every one of its writes a replay — 
     try w.rebuild();
     try testing.expectEqual(entries + 1, w.mem.commits - commits);
     try testing.expectEqual(entries + 1, w.mem.replays);
-    _ = try w.arrive(try plain(a, "/stored", "after"));
+    _ = try w.arrive(try plain(a, "/passed", "after"));
     try testing.expect(w.mem.commits - commits > entries + 1);
     try testing.expectEqual(entries + 1, w.mem.replays);
 }
@@ -1454,7 +1437,7 @@ test "plan-host-events 11: a rebuild cut off after its clear and finished by the
     const a = w.a();
     _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
     _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", "m3"));
-    _ = try w.arrive(try plain(a, "/stored", "raw"));
+    _ = try w.arrive(try plain(a, "/passed", "raw"));
     _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "m4"));
     const want = try keyDump(a, w.mem.backend());
     const entries: usize = @intCast(try w.store().cursorGet());
@@ -1487,8 +1470,8 @@ test "plan-host-events 11: an entry saved and processed only after a restart (it
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    _ = try w.arrive(try plain(a, "/stored", "raw"));
-    const c = try w.rt.check(a, try w.arrival(try plain(a, "/stored", "cut"), 0));
+    _ = try w.arrive(try plain(a, "/passed", "raw"));
+    const c = try w.rt.check(a, try w.arrival(try plain(a, "/passed", "cut"), 0));
     const cursor = (try atPointer(a, &w.mem)).cursor;
     w.mem.refuse_processing = error.Disk;
     try testing.expect((try w.commit(c.ready)) == .failed);
@@ -1614,7 +1597,7 @@ test "skein next: claim — root to the claimant's key and the claim row removed
     _ = try w.arrive(try signedBy(a, kk().stranger, "/root", "", "c3"));
 }
 
-// ---------------------------------------------------------------- later work: launch, await, on
+// ---------------------------------------------------------------- later work: launch, wait, on
 
 test "skein next: launch does not put the launcher into waiting" {
     const w = try world(true);
@@ -1627,7 +1610,7 @@ test "skein next: launch does not put the launcher into waiting" {
     try testing.expectEqualStrings("finished", r.state);
 }
 
-test "skein next: await on a thread — the launcher awaits the thread it launched and resumes once with its result" {
+test "skein next: a wait on a launched thread — the launcher's step ends waiting on it, method `resumed`; once it is done the launcher steps once more with the outcome {value}" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
@@ -1635,61 +1618,56 @@ test "skein next: await on a thread — the launcher awaits the thread it launch
     // The child ran after the step and came to rest; the launcher resumed within the same COMMIT.
     try testing.expectEqualStrings("finished", c.state);
     try testing.expectEqualStrings("child", Value.bytesOf((try bodyOf(a, c.answer)).get("resolved")).?);
+    const us = (try w.store().chainUpdates(a, c.thread.?)).?;
+    try testing.expectEqual(@as(usize, 2), us.len);
+    const first = (try w.store().get(a, us[0])).?;
+    try testing.expectEqualStrings("waiting", Value.str(first.get("state")).?);
+    try testing.expectEqualStrings("start", Value.str(first.get("method")).?);
+    const wait = first.get("end").?;
+    try testing.expectEqualStrings("resumed", Value.str(wait.get("method")).?);
+    const child = Value.cidOf(wait.get("wait").?.array[0]).?;
+    try testing.expectEqualSlices(u8, child, Value.cidOf(first.get("launched").?.array[0]).?);
+    const second = (try w.store().get(a, us[1])).?;
+    try testing.expectEqualStrings("resumed", Value.str(second.get("method")).?);
+    try testing.expect(second.get("end").?.get("done") != null);
+    try testing.expectEqualStrings("finished", Value.str((try tipValue(w, child)).get("state")).?);
 }
 
-test "skein next: await on a fact's name — the thread resumes once when the fact lands; its thread's fact is stated (design 2d)" {
-    const w = try world(true);
-    defer w.deinit();
-    const a = w.a();
-    const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "w1"));
-    try testing.expectEqualStrings("waiting", c.state);
-    try testing.expect(c.answer == null);
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "w2"));
-    const r = try w.rt.answerOf(a, c.thread.?);
-    try testing.expectEqualStrings("finished", r.state);
-    try testing.expectEqualStrings("next/ping", Value.str((try bodyOf(a, r.answer)).get("woke")).?);
-    try testing.expectEqual(@as(usize, 1), try w.threadFacts(c.thread.?));
-    // Once: a second fact wakes nothing more.
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "w3"));
-    try testing.expectEqual(@as(usize, 1), try w.threadFacts(c.thread.?));
-}
-
-test "Q-T6: what a COMMIT stated lands only with its save — a waiting request woken by an entry whose write loses a condition (-3, again store) or fails: its thread's fact is not stated and no fact is; the commit that lands states it once, the step's facts with it" {
+test "Q-T6: what a COMMIT stated lands only with its save — a request waiting on a signing thread, woken by the hand-in whose write loses a condition (-3, again store) or fails: its thread's fact is not stated and no fact is; the commit that lands states it once, the step's facts with it" {
     // again store: rolled back in place; the same arrival checked and committed again answers it once.
     {
-        const w = try world(true);
+        const w = try signWorld(true, true);
         defer w.deinit();
         const a = w.a();
-        const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "q1"));
-        try testing.expectEqualStrings("waiting", c.state);
+        // D2: the request waits on a signing thread; the test hands its answer in when it chooses.
+        const y = try askSign(w, "/sign", try sigFrame(a), "q1");
         // Design 2e: what the waiting request's own processing stated (its request fact) is saved.
         const e0 = try w.facts();
-        const arr = try w.arrival(try signedBy(a, kk().stranger, "/ping", "", "q2"), 0);
+        const arr = try w.arrival(try handIn(a, kk().instance, y.s, try sigAnswer(a, SIGNED_DATA), "q2"), 0);
         const ck = try w.rt.check(a, arr);
         w.mem.condition_lost = true;
         try expectAgain(try w.commit(ck.ready), .store);
-        try testing.expectEqual(@as(usize, 0), try w.threadFacts(c.thread.?));
+        try testing.expectEqual(@as(usize, 0), try w.threadFacts(y.t));
         try testing.expectEqual(e0, try w.facts());
-        try testing.expectEqualStrings("waiting", (try w.rt.answerOf(a, c.thread.?)).state);
+        try testing.expectEqualStrings("waiting", (try w.rt.answerOf(a, y.t)).state);
         const o = try w.commit((try w.rt.check(a, arr)).ready);
         try testing.expect(o == .committed);
-        try testing.expectEqual(@as(usize, 1), try w.threadFacts(c.thread.?));
+        try testing.expectEqual(@as(usize, 1), try w.threadFacts(y.t));
         try testing.expect(try w.facts() >= e0 + 2);
     }
     // A failed save (the store refuses the write): nothing answered, nothing stated.
     {
-        const w = try world(true);
+        const w = try signWorld(true, true);
         defer w.deinit();
         const a = w.a();
-        const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "q6"));
-        try testing.expectEqualStrings("waiting", c.state);
+        const y = try askSign(w, "/sign", try sigFrame(a), "q6");
         const e0 = try w.facts();
-        const ck = try w.check(try signedBy(a, kk().stranger, "/ping", "", "q7"));
+        const ck = try w.check(try handIn(a, kk().instance, y.s, try sigAnswer(a, SIGNED_DATA), "q7"));
         w.mem.refuse_at = w.mem.moved.items.len;
         w.mem.refuse_with = error.Store;
         const o = try w.commit(ck.ready);
         try testing.expect(o == .failed);
-        try testing.expectEqual(@as(usize, 0), try w.threadFacts(c.thread.?));
+        try testing.expectEqual(@as(usize, 0), try w.threadFacts(y.t));
         try testing.expectEqual(e0, try w.facts());
     }
 }
@@ -1710,10 +1688,8 @@ test "B1: a fact emitted again in one step is listed again when its name's lates
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    // A subscription to the name, and a thread awaiting it.
+    // A subscription to the name.
     _ = try w.arrive(try signedBy(a, kk().stranger, "/on", "", "b1"));
-    const waiting = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "b2"));
-    try testing.expectEqualStrings("waiting", waiting.state);
     const lines0 = w.lines.items.len;
 
     // A, B, A in one step: the step's own read sees three rows, the latest A.
@@ -1751,11 +1727,6 @@ test "B1: a fact emitted again in one step is listed again when its name's lates
     }
     try testing.expectEqual(@as(usize, 3), ran);
     try testing.expectEqualSlices(u8, Value.cidOf(em[2]).?, (try w.head("next/pinged")).?);
-    // The awaiting thread: woken once (by the first listing), as before.
-    const r = try w.rt.answerOf(a, waiting.thread.?);
-    try testing.expectEqualStrings("finished", r.state);
-    try testing.expectEqualStrings("next/ping", Value.str((try bodyOf(a, r.answer)).get("woke")).?);
-    try testing.expectEqual(@as(usize, 1), try w.threadFacts(waiting.thread.?));
 
     // A, A in one step: listed once (the name's latest in the step is that record).
     const c2 = try w.arrive(try signedBy(a, kk().stranger, "/pings", "bb", "b4"));
@@ -1789,7 +1760,7 @@ test "skein next: on(name, fn) runs the app's function on each fact; on with no 
     _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "o2"));
     try testing.expect((try w.head("next/pinged")) != null);
     const r = try w.arrive(try signedBy(a, kk().stranger, "/on-nofn", "", "o3"));
-    try testing.expect(std.mem.indexOf(u8, Value.str((try bodyOf(a, r.answer)).get("error")).?, "await") != null);
+    try testing.expect(std.mem.indexOf(u8, Value.str((try bodyOf(a, r.answer)).get("error")).?, "name the class") != null);
 }
 
 test "skein next: a module importing the old deadline still links, and the call answers 52; an emit to a key is refused" {
@@ -2050,10 +2021,10 @@ test "WP-K1: a close writes nothing — a writer that checked and a view, closed
     const blocks = x.mem.blocks.count();
     var k = Kern{ .run = x.run };
     try testing.expect((try k.openWriter(x.mem.backend(), Kern.writerPeers(x))) == null);
-    try testing.expect((try k.rt().check(a, try x.arrival(try plain(a, "/stored", "kept?"), 0))) == .ready);
+    try testing.expect((try k.rt().check(a, try x.arrival(try plain(a, "/passed", "kept?"), 0))) == .ready);
     k.close();
     try testing.expect((try k.openView(&x.mem, Kern.viewPeers(x))) == null);
-    try testing.expect((try k.rt().check(a, try x.arrival(try plain(a, "/stored", "kept?"), 0))) == .ready);
+    try testing.expect((try k.rt().check(a, try x.arrival(try plain(a, "/passed", "kept?"), 0))) == .ready);
     k.close();
     try testing.expectEqualSlices(u8, p, x.mem.ptr().?);
     try testing.expectEqual(blocks, x.mem.blocks.count());
@@ -2437,7 +2408,7 @@ test "design 2c (T0) — a handler's error is its own saved state: the entry and
     try testing.expectEqual(@as(i64, @intCast(n + 1)), (try atPointer(a, &w.mem)).cursor);
 }
 
-test "design 2c (T0) — a request returns to its client when its thread completes: at once (the COMMIT's own answer, for a handler and for a launcher whose child finishes in the same turn: the handler's runnable steps run right after write 1), and after a pause (COMMIT waiting, no answer; its thread's fact, design 2d, stated when a later entry's processing is saved)" {
+test "design 2c (T0) — a request returns to its client when its thread completes: at once (the COMMIT's own answer, for a handler and for a launcher whose child finishes in the same turn: the handler's runnable steps run right after write 1)" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
@@ -2450,26 +2421,24 @@ test "design 2c (T0) — a request returns to its client when its thread complet
     // The COMMIT answered both itself; their threads' facts are stated all the same (design 2d).
     try testing.expectEqual(@as(usize, 1), try w.threadFacts(now.thread.?));
     try testing.expectEqual(@as(usize, 1), try w.threadFacts(l.thread.?));
-    const p = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "ra3"));
-    try testing.expectEqualStrings("waiting", p.state);
-    try testing.expect(p.answer == null);
-    try testing.expectEqual(@as(usize, 0), try w.threadFacts(p.thread.?));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "ra4"));
-    try testing.expectEqual(@as(usize, 1), try w.threadFacts(p.thread.?));
-    try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, p.thread.?)).state);
 }
 
-// ---------------------------------------------------------------- T1: await ends the step
+// ---------------------------------------------------------------- T1: a wait is the step's output
 
 fn threadRows(a: std.mem.Allocator) ![]const Value {
-    const T = Value{ .bool = true };
     return rowsWith(a, &.{
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/launch-fail") }, .{ "role", S("user") }, .{ "handler", S("next.main.launch") }, .{ "failafter", T } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/launch-failchild") }, .{ "role", S("user") }, .{ "handler", S("next.main.launch") }, .{ "failchild", T } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/launch-emit") }, .{ "role", S("user") }, .{ "handler", S("next.main.launch") }, .{ "emitfirst", T } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/launch-fail") }, .{ "role", S("user") }, .{ "handler", S("next.main.launch") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/launch-failchild") }, .{ "role", S("user") }, .{ "handler", S("next.main.launch") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/launch-failmid") }, .{ "role", S("user") }, .{ "handler", S("next.main.launch") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/launch-emit") }, .{ "role", S("user") }, .{ "handler", S("next.main.launch") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/awaitthread") }, .{ "role", S("user") }, .{ "handler", S("next.main.awaitthread") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/launch2") }, .{ "role", S("user") }, .{ "handler", S("next.main.launch2") } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/awaitcall") }, .{ "role", S("user") }, .{ "handler", S("next.main.awaitcall") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/fieldsrun") }, .{ "role", S("user") }, .{ "handler", S("next.main.fieldsrun") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/rand") }, .{ "role", S("user") }, .{ "handler", S("next.main.rand") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/twopings") }, .{ "role", S("user") }, .{ "handler", S("next.main.twopings") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/bad-shape") }, .{ "role", S("user") }, .{ "handler", S("next.main.bad") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/bad-empty") }, .{ "role", S("user") }, .{ "handler", S("next.main.bad") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/bad-nonthread") }, .{ "role", S("user") }, .{ "handler", S("next.main.bad") } }),
     });
 }
 
@@ -2498,17 +2467,74 @@ test "T1 (G2, Q-T5): a child's first update comes after its launcher's (ord); an
     if (fu[0].get("launched")) |l| try testing.expectEqual(@as(usize, 0), l.array.len);
 }
 
-test "T1 (G3): a child exiting 1 — the awaiter's `resolved` says errored, with the message" {
+test "N2: a child exiting 1 — the waiter's continuation names it failed {kind: \"failed\", message: <its last stderr line>}, and the waiter answers from it" {
     const w = try threadWorld();
     defer w.deinit();
     const a = w.a();
     const c = try w.arrive(try signedBy(a, kk().stranger, "/launch-failchild", "", "g3"));
     try testing.expectEqualStrings("finished", c.state);
-    const msg = Value.str((try bodyOf(a, c.answer)).get("errored")).?;
+    const b = try bodyOf(a, c.answer);
+    try testing.expectEqualStrings("failed", Value.str(b.get("kind")).?);
+    const msg = Value.str(b.get("errored")).?;
     try testing.expect(std.mem.indexOf(u8, msg, "failchild") != null);
+    // The child's tip: errored, its end the same failure; no fields.
+    const lu = try updatesOf(w.store(), a, c.thread.?);
+    const child = Value.cidOf(lu[0].get("end").?.get("wait").?.array[0]).?;
+    const ct = try tipValue(w, child);
+    try testing.expectEqualStrings("errored", Value.str(ct.get("state")).?);
+    const f = ct.get("end").?.get("failed").?;
+    try testing.expectEqualStrings("failed", Value.str(f.get("kind")).?);
+    try testing.expectEqualStrings(msg, Value.str(f.get("message")).?);
+    try testing.expect(ct.get("fields") == null);
 }
 
-test "T1 (G4, Q-T3): await ends the step at the call — what the program does after it never happens; the step's earlier emits and launches are kept; its state waiting" {
+test "N3: a step that fails after emitting, moving a head and launching lands nothing — no fact, no launch opened, no head moved, tip errored with no fields; its kernel/thread/ fact is stated; the waiter runs with the failed outcome" {
+    const w = try threadWorld();
+    defer w.deinit();
+    const a = w.a();
+    const pings0 = (try w.store().events(a, .{ .name = "next/ping" })).len;
+    const threads = (try w.store().threads(a)).len;
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/launch-failmid", "", "n3"));
+    try testing.expectEqualStrings("finished", c.state);
+    const b = try bodyOf(a, c.answer);
+    try testing.expectEqualStrings("failed", Value.str(b.get("kind")).?);
+    try testing.expect(std.mem.indexOf(u8, Value.str(b.get("errored")).?, "failmid") != null);
+    const lu = try updatesOf(w.store(), a, c.thread.?);
+    const mid = Value.cidOf(lu[0].get("end").?.get("wait").?.array[0]).?;
+    const mu = try updatesOf(w.store(), a, mid);
+    try testing.expectEqual(@as(usize, 1), mu.len);
+    try testing.expectEqualStrings("errored", Value.str(mu[0].get("state")).?);
+    try testing.expectEqualStrings("failed", Value.str(mu[0].get("end").?.get("failed").?.get("kind")).?);
+    try testing.expect(mu[0].get("fields") == null);
+    try testing.expect(mu[0].get("emitted") == null);
+    if (mu[0].get("launched")) |l| try testing.expectEqual(@as(usize, 0), l.array.len);
+    // Two threads opened (the launcher and the failed child); its own launch never opened.
+    try testing.expectEqual(threads + 2, (try w.store().threads(a)).len);
+    try testing.expectEqual(pings0, (try w.store().events(a, .{ .name = "next/ping" })).len);
+    try testing.expect((try w.head("next/failmid")) == null);
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(mid));
+}
+
+test "N4: fields carried — start's fields {n: 1, note} reach `next` intact, which answers {n: 2, note}; each update holds its step's fields" {
+    const w = try threadWorld();
+    defer w.deinit();
+    const a = w.a();
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/fieldsrun", "a note", "n4"));
+    try testing.expectEqualStrings("finished", c.state);
+    const b = try bodyOf(a, c.answer);
+    try testing.expectEqual(@as(i128, 2), Value.intOf(b.get("n")).?);
+    try testing.expectEqualStrings("a note", Value.bytesOf(b.get("note")).?);
+    const u = try updatesOf(w.store(), a, c.thread.?);
+    try testing.expectEqual(@as(usize, 2), u.len);
+    for (u, [_]i128{ 1, 2 }) |x, n| {
+        const f = try cbor.decode(a, Value.bytesOf(x.get("fields")).?);
+        try testing.expectEqual(n, Value.intOf(f.get("n")).?);
+        try testing.expectEqualStrings("a note", Value.bytesOf(f.get("note")).?);
+    }
+    try testing.expectEqualStrings("next", Value.str(u[1].get("method")).?);
+}
+
+test "T1 (G4, Q-T3): a wait is the step's output — the step's emits and launches land with it, its state waiting; the method it names runs next" {
     const w = try threadWorld();
     defer w.deinit();
     const a = w.a();
@@ -2526,12 +2552,16 @@ test "T1 (G4, Q-T3): await ends the step at the call — what the program does a
         stated = true;
     };
     try testing.expect(stated);
-    // The head the fixture moves after `await` (and its answer there) never happened.
-    try testing.expect((try w.head("next/after-await")) == null);
-    try testing.expect((try bodyOf(a, c.answer)).get("launched") == null);
+    // The wait names the launched thread; the head `resumed` moves is moved by the second step only.
+    try testing.expectEqualSlices(u8, Value.cidOf(u[0].get("launched").?.array[0]).?, Value.cidOf(u[0].get("end").?.get("wait").?.array[0]).?);
+    try testing.expectEqualStrings("resumed", Value.str(u[0].get("end").?.get("method")).?);
+    if (u[0].get("heads")) |h| try testing.expectEqual(@as(usize, 0), h.array.len);
+    try testing.expectEqual(@as(usize, 1), u[1].get("heads").?.array.len);
+    try testing.expect((try w.head("next/after-await")) != null);
+    try testing.expectEqualStrings("child", Value.bytesOf((try bodyOf(a, c.answer)).get("resolved")).?);
 }
 
-test "T1 (G5, Q-T4): await on a thread already at rest — answered at once: the awaiter's next step runs in the same write, with `resolved`" {
+test "T1 (G5, Q-T4): a wait on a thread already at rest — all in at once: the waiter's next step runs in the same write, under the same entry" {
     const w = try threadWorld();
     defer w.deinit();
     const a = w.a();
@@ -2550,7 +2580,7 @@ test "T1 (G5, Q-T4): await on a thread already at rest — answered at once: the
     try testing.expectEqualSlices(u8, Value.cidOf(u[0].get("input")).?, Value.cidOf(u[1].get("input")).?);
 }
 
-test "T1 (G6): await-all — launch two, await the first, then the second (at rest by then): two wake steps, both results seen" {
+test "N1: a wait on two launched threads — the method runs once, when both are done, its outcomes in the wait's order (child, child2), not the order they finished (child2 first); fields carried" {
     const w = try threadWorld();
     defer w.deinit();
     const a = w.a();
@@ -2559,22 +2589,94 @@ test "T1 (G6): await-all — launch two, await the first, then the second (at re
     const b = try bodyOf(a, c.answer);
     try testing.expectEqualStrings("child", Value.bytesOf(b.get("first")).?);
     try testing.expectEqualStrings("child2", Value.bytesOf(b.get("second")).?);
+    try testing.expectEqual(@as(i128, 2), Value.intOf(b.get("step")).?);
     const u = try updatesOf(w.store(), a, c.thread.?);
-    try testing.expectEqual(@as(usize, 3), u.len);
+    try testing.expectEqual(@as(usize, 2), u.len);
     try testing.expectEqualStrings("waiting", Value.str(u[0].get("state")).?);
-    try testing.expectEqualStrings("waiting", Value.str(u[1].get("state")).?);
-    try testing.expectEqualStrings("finished", Value.str(u[2].get("state")).?);
+    try testing.expectEqualStrings("both", Value.str(u[1].get("method")).?);
+    try testing.expectEqualStrings("finished", Value.str(u[1].get("state")).?);
+    // child2 was launched first and finished first.
+    const ws = u[0].get("end").?.get("wait").?.array;
+    const first = try updatesOf(w.store(), a, Value.cidOf(ws[0]).?);
+    const second = try updatesOf(w.store(), a, Value.cidOf(ws[1]).?);
+    try testing.expect(Value.intOf(second[0].get("ord")).? < Value.intOf(first[0].get("ord")).?);
 }
 
-test "T1 (P-4): an await inside an in-VM call is refused with a clear error (a callee cannot end its caller's step); the caller goes on" {
+test "D15: the same record stated by two threads under one entry fires a subscriber twice — each `on` thread's origin names the place of the statement that fired it; its firing is {name, record, passed} as ever" {
     const w = try threadWorld();
     defer w.deinit();
     const a = w.a();
-    const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitcall", "", "p4"));
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/on", "", "d15a"));
+    const before = try w.store().threads(a);
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/twopings", "", "d15b"));
     try testing.expectEqualStrings("finished", c.state);
-    const got = try cbor.decode(a, Value.bytesOf((try bodyOf(a, c.answer)).get("called")).?);
-    const why = Value.str(got.get("refused")).?;
-    try testing.expect(std.mem.indexOf(u8, why, "not in an in-VM call") != null);
+    const stated = try w.store().events(a, .{ .name = "next/ping" });
+    try testing.expectEqual(@as(usize, 2), stated.len);
+    try testing.expectEqualSlices(u8, stated[0].record, stated[1].record);
+    try testing.expect(!std.mem.eql(u8, stated[0].place.thread, stated[1].place.thread));
+    var fired: usize = 0;
+    var threads_seen: [2][]const u8 = undefined;
+    for (try w.store().threads(a)) |t| {
+        var old = false;
+        for (before) |b| {
+            if (std.mem.eql(u8, b, t)) old = true;
+        }
+        if (old) continue;
+        const o = (try w.store().get(a, t)).?;
+        if (!std.mem.eql(u8, Value.str(o.get("class")) orelse "", "onping")) continue;
+        try testing.expectEqualSlices(u8, stated[0].record, Value.cidOf(o.get("launchedBy")).?);
+        const f = o.get("arrival").?.get("firing").?;
+        try testing.expectEqual(@as(usize, 3), f.map.len);
+        threads_seen[fired] = Value.cidOf(o.get("place").?.get("thread")).?;
+        try testing.expectEqualStrings("finished", Value.str((try tipValue(w, t)).get("state")).?);
+        fired += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), fired);
+    try testing.expect(!std.mem.eql(u8, threads_seen[0], threads_seen[1]));
+    try w.expectReplayAndRebuildSame();
+}
+
+test "D3: two steps of one thread under one entry draw different random bytes (the step number is in the seed); a replay and a rebuild draw the same" {
+    const w = try threadWorld();
+    defer w.deinit();
+    const a = w.a();
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/rand", "", "d3"));
+    try testing.expectEqualStrings("finished", c.state);
+    const u = try updatesOf(w.store(), a, c.thread.?);
+    try testing.expectEqual(@as(usize, 2), u.len);
+    try testing.expectEqualSlices(u8, Value.cidOf(u[0].get("input")).?, Value.cidOf(u[1].get("input")).?);
+    const b = try bodyOf(a, c.answer);
+    const first = Value.bytesOf(b.get("first")).?;
+    const second = Value.bytesOf(b.get("second")).?;
+    try testing.expectEqual(@as(usize, 16), first.len);
+    try testing.expect(!std.mem.eql(u8, first, second));
+    // The bytes are the log's: the same keys (each update, its answer with them) on a replay and a rebuild.
+    try w.expectReplayAndRebuildSame();
+}
+
+/// N9: the request thread at `path` errored with kind `failed`, its message holding `says`, nothing landed.
+fn expectMalformed(w: *World, path: []const u8, says: []const u8, nonce: []const u8) !void {
+    const a = w.a();
+    const threads = (try w.store().threads(a)).len;
+    const c = try w.arrive(try signedBy(a, kk().stranger, path, "", nonce));
+    try testing.expectEqualStrings("errored", c.state);
+    const tip = try tipValue(w, c.thread.?);
+    const f = tip.get("end").?.get("failed").?;
+    try testing.expectEqualStrings("failed", Value.str(f.get("kind")).?);
+    if (std.mem.indexOf(u8, Value.str(f.get("message")).?, says) == null) {
+        std.debug.print("{s}: {s}\n", .{ path, Value.str(f.get("message")).? });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expect(tip.get("fields") == null);
+    try testing.expectEqual(threads + 1, (try w.store().threads(a)).len);
+}
+
+test "N9: malformed outputs fail the thread with kind `failed` — stdout that is no {fields, next}, an empty wait, a wait naming a record that is no thread" {
+    const w = try threadWorld();
+    defer w.deinit();
+    try expectMalformed(w, "/bad-shape", "the step's output is not {fields: bytes, next:", "n9a");
+    try expectMalformed(w, "/bad-empty", "the step's wait names no thread", "n9b");
+    try expectMalformed(w, "/bad-nonthread", "no thread of this instance", "n9c");
 }
 
 // ---------------------------------------------------------------- skein_boot (WP-K6b)
@@ -3016,42 +3118,49 @@ fn startReads(w: *World) !usize {
     return w.mem.gets - before;
 }
 
-test "WP-K9: start reads the same blocks with 0 and with 200 threads waiting, and still steps a thread whose first step never ended" {
-    const w = try world(true);
+test "WP-K9: start reads the same blocks with 0 and with 200 threads waiting (on an unanswered signing thread), and still steps a thread whose first step never ended" {
+    const w = try signWorld(true, true);
     defer w.deinit();
     const a = w.a();
     const none = try startReads(w);
+    // One signing thread left unanswered (a thread with no update: start reads it), and 200 requests
+    // waiting on it (each a thread with updates: start reads none of them).
+    const x = try askSign(w, "/sign", try sigFrame(a), "k9s");
     var nonce: [16]u8 = undefined;
     for (0..200) |i| {
-        const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", try std.fmt.bufPrint(&nonce, "k9w{d}", .{i})));
+        const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitthread", x.s, try std.fmt.bufPrint(&nonce, "k9w{d}", .{i})));
         try testing.expectEqualStrings("waiting", c.state);
     }
     try testing.expect((try w.store().resting(a)).len >= 200);
     const many = try startReads(w);
     try testing.expect(many <= none + 4);
     // A thread launched whose first step never ended (as processRequest launches one; no step ran).
-    var args = cbor.MapBuilder.init(a);
-    try args.put("fn", S("handle"));
-    try args.put("method", S("POST"));
-    try args.put("path", S("/proven"));
-    try args.put("query", S(""));
-    try args.put("headers", .{ .map = &.{} });
-    try args.put("body", .{ .bytes = "" });
+    var req = cbor.MapBuilder.init(a);
+    try req.put("method", S("POST"));
+    try req.put("path", S("/sign-nowait"));
+    try req.put("query", S(""));
+    try req.put("headers", .{ .map = &.{} });
+    try req.put("body", .{ .bytes = try sigFrame(a) });
+    try req.put("passed", .{ .array = &.{} });
+    var arr = cbor.MapBuilder.init(a);
+    try arr.put("request", req.value());
     var o = cbor.MapBuilder.init(a);
     try o.put("kind", S("thread"));
     try o.put("program", cbor.cidv(w.prog));
-    try o.put("args", args.value());
+    try o.put("class", S("sign"));
+    try o.put("arrival", arr.value());
     try o.put("input", cbor.cidv(try w.tip()));
     try o.put("at", cbor.int(1));
     const t = try w.store().chainOpen(a, o.value());
     try w.store().commit();
-    try testing.expectEqual(@as(usize, 1), (try w.store().unstepped(a)).len);
+    const waiting = (try w.store().unstepped(a)).len; // the 200 signing threads, and t
     var k = Kern{ .run = w.run };
     try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
     defer k.close();
     try k.rt().start();
     try testing.expect(!std.mem.eql(u8, t, (try k.store().chainTip(a, t)).?)); // stepped
-    try testing.expectEqual(@as(usize, 0), (try k.store().unstepped(a)).len);
+    // t stepped (out of `unstepped`); the signing thread its step launched is one more there.
+    try testing.expectEqual(waiting, (try k.store().unstepped(a)).len);
 }
 
 test "WP-K9: events latest on one name reads the name's last key only — the same row as the last of a whole read, with and without after" {
@@ -3182,19 +3291,20 @@ test "skein next (WP-K10): an unsigned request's unsigned headers are dropped at
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    // A check's input: /stored's check hands back the request it was given (its body replaced).
-    const rec = try withHeaders(a, try plain(a, "/stored", "raw"), &k10_extras);
+    // A row with checks: READY and the logged record carry the kept headers only.
+    const rec = try withHeaders(a, try plain(a, "/passed", "raw"), &k10_extras);
     const c = try w.check(rec);
     try testing.expect(c == .ready);
     try expectKept(c.ready.get("record").?.get("payload").?.get("headers"));
-    try expectKept(c.ready.get("request").?.get("payload").?.get("headers"));
     const o = try w.commit(c.ready);
     try testing.expect(o == .committed);
     const e = (try w.store().get(a, o.committed.entry)).?;
     try expectKept((try w.store().get(a, Value.cidOf(e.get("request")).?)).?.get("payload").?.get("headers"));
-    // door.received: the record as the kernel took it — the one built with the kept headers alone.
-    const want_rc = try cbor.cidOfValue(a, try withHeaders(a, try plain(a, "/stored", "raw"), &k10_kept));
-    try testing.expectEqualSlices(u8, want_rc, Value.cidOf(e.get("door").?.get("received")).?);
+    // The entry names the record as the kernel took it — the one built with the kept headers alone
+    // (no check rewrote it: no `received`).
+    const want_rc = try cbor.cidOfValue(a, try withHeaders(a, try plain(a, "/passed", "raw"), &k10_kept));
+    try testing.expectEqualSlices(u8, want_rc, Value.cidOf(e.get("request")).?);
+    try testing.expect(e.get("door").?.get("received") == null);
     // The handler's input and the logged record: /proven (a check that passes, the handler `handle`).
     const p = try w.arrive(try withHeaders(a, try plain(a, "/proven", "x"), &k10_extras));
     try testing.expectEqualStrings("finished", p.state);
@@ -3203,7 +3313,7 @@ test "skein next (WP-K10): an unsigned request's unsigned headers are dropped at
     try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, try withHeaders(a, try plain(a, "/proven", "x"), &k10_kept)), named);
     try expectKept((try w.store().get(a, named)).?.get("payload").?.get("headers"));
     const origin = (try w.store().get(a, p.thread.?)).?;
-    try expectKept(origin.get("args").?.get("headers"));
+    try expectKept(origin.get("arrival").?.get("request").?.get("headers"));
 }
 
 test "skein next (WP-K10): a record already holding only signed, lower-case headers keeps its CID; two names alike once lower-cased are the host's defect" {
@@ -3264,7 +3374,7 @@ test "skein next (WP-K10): a `signed` request is taken as it is — every header
     const hs = (try w.store().get(a, Value.cidOf(e.get("request")).?)).?.get("payload").?.get("headers").?;
     try testing.expectEqual(@as(usize, k10_extras.len), hs.map.len);
     try testing.expectEqualStrings("a=1", Value.str(hs.get("Cookie")).?);
-    try testing.expectEqualStrings("Go-http-client/1.1", Value.str((try w.store().get(a, c.thread.?)).?.get("args").?.get("headers").?.get("User-Agent")).?);
+    try testing.expectEqualStrings("Go-http-client/1.1", Value.str((try w.store().get(a, c.thread.?)).?.get("arrival").?.get("request").?.get("headers").?.get("User-Agent")).?);
 }
 
 // ---------------------------------------------------------------- WP-K12: the replay key over what is signed
@@ -3367,7 +3477,6 @@ fn readRows(a: std.mem.Allocator) ![]const Value {
     try rs.appendSlice(&.{
         try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/srcread") }, .{ "role", S("anyone") }, .{ "handler", S("next.main.srcevents") }, .{ "frame", tip } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srccheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.srcevents"}) }, .{ "handler", S("next.main.handle") }, .{ "frame", try query(a, &.{ .{ "source", S("chain") }, .{ "prefix", S("chain/") } }) } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srckeep") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.srckeep"}) }, .{ "handler", S("next.main.handle") }, .{ "frame", try query(a, &.{ .{ "source", S("peer") }, .{ "name", S("next/ping") }, .{ "latest", T } }) } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/srcstep") }, .{ "role", S("user") }, .{ "handler", S("next.main.srcstep") }, .{ "frame", tip } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/follow") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/heard") }, .{ "handler", S("next.main.event") } }),
@@ -3454,18 +3563,12 @@ test "chain slice (K-2): events with source — the chain's facts and another in
     // A check: what it saw (its refusal names it).
     const c = try w.check(try plain(a, "/srccheck", ""));
     try testing.expectEqualStrings("rows 3 chain/tx/ab", c.refused.reason);
-    // Another instance: the peer's own facts, its place key the version; a check keeps what it read as
-    // its own block (named in pass.blocks, written with the entry).
-    try testing.expectEqualStrings("rows 0 -", (try w.check(try plain(a, "/srckeep", ""))).refused.reason);
+    // Another instance: the peer's own facts, its place key the version.
     _ = try r.peer.arrive(try signedBy(r.peer.a(), kk().stranger, "/ping", "", "pp1"));
     const pr = (try srcCall(w, try query(a, &.{ .{ "source", S("peer") }, .{ "name", S("next/ping") } }))).get("rows").?.array;
     try testing.expectEqual(@as(usize, 1), pr.len);
     try testing.expect(Value.bytesOf(pr[0].get("version")).?.len > 16); // s ‖ i ‖ thread
     try testing.expectEqualSlices(u8, before, try w.tip());
-    const k = try w.arrive(try plain(a, "/srckeep", ""));
-    const d = (try w.store().get(a, k.entry)).?.get("door").?;
-    const kept = Value.cidOf(d.get("blocks").?.array[0]).?;
-    try testing.expectEqualSlices(u8, try cbor.encode(a, pr[0].get("record").?), (try w.store().bytes(a, kept)).?);
 }
 
 test "chain slice (K-2): a step reads only its own instance — events with a source refused there" {
@@ -3892,7 +3995,7 @@ test "chain slice (K-4): a ping from another instance — its fact's version is 
     try testing.expect(std.mem.order(u8, (try w.store().taken(a, "peer", "next/ping", "next/heard")).?.version, v1) == .gt);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 25 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 26 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -3917,15 +4020,18 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 25), (try cbor.decode(a, f)).int);
-    // A store of format 22 (before the chain module: the BEEF a raw block, no door.relied) is
-    // refused, nothing read of it (plan-chain-module Q-H: no migration).
-    w.mem.keys.begin();
-    try w.mem.keys.put("mformat", try cbor.encode(a, cbor.int(22)));
-    try w.mem.keys.commit();
-    var k = Kern{ .run = w.run };
-    try testing.expectEqualStrings(index.OLD_FORMAT_REFUSAL, (try k.openWriter(w.mem.backend(), .{ .ctx = &w.mem })).?);
-    try testing.expect(k.s == null);
+    try testing.expectEqual(@as(i128, 26), (try cbor.decode(a, f)).int);
+    // A store of an older format — 25 (before the step model: threads of `args`, `awaits`,
+    // `result`), 22 (before the chain module: the BEEF a raw block, no door.relied) — is refused,
+    // nothing read of it (no migration).
+    for ([_]i64{ 25, 22 }) |older| {
+        w.mem.keys.begin();
+        try w.mem.keys.put("mformat", try cbor.encode(a, cbor.int(older)));
+        try w.mem.keys.commit();
+        var k = Kern{ .run = w.run };
+        try testing.expectEqualStrings(index.OLD_FORMAT_REFUSAL, (try k.openWriter(w.mem.backend(), .{ .ctx = &w.mem })).?);
+        try testing.expect(k.s == null);
+    }
 }
 
 test "chain slice (K-4): a replay of a log with submit and ping entries, and a rebuild in place, reproduce the same keys — the taken map with them; no source read, the chain not asked" {
@@ -4454,8 +4560,8 @@ test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/th
     try testing.expectEqualStrings("kernel", Value.str(rec.get("app")).?);
     try testing.expectEqualStrings("finished", Value.str(rec.get("state")).?);
     try testing.expectEqualSlices(u8, last, Value.cidOf(rec.get("update")).?);
-    // Not the body: the response is in the update (its stdout), not in the fact's record.
-    const stdout = Value.bytesOf(upd.get("result").?.get("stdout")).?;
+    // Not the body: the response is in the update (its end.done), not in the fact's record.
+    const stdout = Value.bytesOf(upd.get("end").?.get("done").?.get("body")).?;
     try testing.expect(stdout.len > 0);
     try testing.expect(std.mem.indexOf(u8, (try k.store().bytes(a, rows[0].record)).?, stdout) == null);
     // The response of the thread from it (the host's `answer` op): the handler's answer.
@@ -4476,26 +4582,6 @@ test "design 2d: a thread finishing is a fact — /txstatus/say states kernel/th
     // design 2e one more of each (the request's fact).
     const h1 = Held.of(&d);
     try testing.expectEqualStrings("c+1 l+1 p+1 t+1 v+3 · blocks +7", try h1.added(a, h0));
-    // A thread that waits states nothing; when it finishes (woken in another request's write), it does.
-    const w = try TxReq.req(a, k.rt(), "/txstatus/await", try TxReq.named(a, "txstatus/said/y", null), &n);
-    try testing.expectEqualStrings("waiting", w.committed.state);
-    try testing.expect(w.committed.answer == null);
-    const h2 = Held.of(&d);
-    try testing.expectEqualStrings("a+1 c+1 l+1 p+1 r+1 t+1 v+1 · blocks +5", try h2.added(a, h1));
-    try testing.expectEqual(@as(usize, 0), (try k.store().events(a, .{ .name = try threadFactName(a, w.committed.thread.?) })).len);
-    const mark1 = try k.store().lastStep();
-    const y = try TxReq.req(a, k.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/y", 2), &n);
-    const h3 = Held.of(&d);
-    try testing.expectEqualStrings("a-1 c+1 l+1 p+2 r-1 t+1 v+4 · blocks +9", try h3.added(a, h2));
-    try testing.expectEqual(@as(usize, 1), (try k.store().events(a, .{ .name = try threadFactName(a, w.committed.thread.?) })).len);
-    var heard: usize = 0;
-    for (try statedSince(a, k.store(), mark1)) |o| {
-        if (std.mem.eql(u8, o.name, try threadFactName(a, w.committed.thread.?))) heard += 1;
-        if (std.mem.eql(u8, o.name, try threadFactName(a, y.committed.thread.?))) heard += 1;
-    }
-    try testing.expectEqual(@as(usize, 2), heard);
-    const aw = try scheduler.answerValue(k.rt(), a, w.committed.thread.?);
-    try testing.expectEqual(@as(i128, 200), aw.get("answer").?.get("status").?.int);
 }
 
 test "design 2d: another instance reads kernel/thread/<a thread of A> by source — the outcome and the pointer; not the body, and not the update it points to" {
@@ -4541,7 +4627,7 @@ test "design 2d: another instance reads kernel/thread/<a thread of A> by source 
     try testing.expectEqualSlices(u8, update, Value.cidOf(got.get("update")).?);
     try testing.expectEqual(@as(usize, 5), got.map.len);
     // The body is A's update's, which B neither got nor can read.
-    const stdout = Value.bytesOf((try ka.store().get(a, update)).?.get("result").?.get("stdout")).?;
+    const stdout = Value.bytesOf((try ka.store().get(a, update)).?.get("end").?.get("done").?.get("body")).?;
     try testing.expect(std.mem.indexOf(u8, r.body, stdout) == null);
     try testing.expect(!db.blocks.contains(update));
     try testing.expect((try kb.store().get(a, update)) == null);
@@ -4571,7 +4657,7 @@ test "design 2d: every thread that finishes or fails states its fact — a launc
             reaction = f.place.thread;
         };
         const ro = (try w.store().get(a, reaction.?)).?;
-        try testing.expectEqualStrings("onping", Value.str(ro.get("args").?.get("fn")).?);
+        try testing.expectEqualStrings("onping", Value.str(ro.get("class")).?);
         // A kernel operation: no thread, no fact.
         const n1 = try w.mark();
         var body = cbor.MapBuilder.init(a);
@@ -4614,7 +4700,7 @@ test "design 2d: every thread that finishes or fails states its fact — a launc
         x.rt.genesis = kept;
         try testing.expectEqualStrings("errored", fo.state);
         const fu = try tipRec(x.store(), a, fo.thread.?);
-        try testing.expectEqualStrings("cant-do", Value.str(fu.get("error").?.get("kind")).?);
+        try testing.expectEqualStrings("cant-do", Value.str(fu.get("end").?.get("failed").?.get("kind")).?);
         try testing.expectEqual(@as(usize, 1), try x.threadFacts(fo.thread.?));
         const frows = try x.store().events(a, .{ .name = try threadFactName(a, fo.thread.?) });
         const frec = (try x.store().get(a, frows[0].record)).?;
@@ -4637,7 +4723,7 @@ test "design 2d: every thread that finishes or fails states its fact — a launc
         try testing.expectEqual(@as(usize, 1), facts.len);
         const to = (try w.store().get(a, facts[0].place.thread)).?;
         try testing.expectEqualSlices(u8, o.committed.entry, Value.cidOf(to.get("input")).?);
-        try testing.expectEqualStrings("event", Value.str(to.get("args").?.get("fn")).?);
+        try testing.expectEqualStrings("event", Value.str(to.get("class")).?);
     }
 }
 
@@ -4792,7 +4878,6 @@ fn listenWorld(with_root: bool, extra: []const Value) !*World {
     var rs = std.array_list.Managed(Value).init(al);
     try rs.appendSlice(try startRows(al));
     try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/listen/on") }, .{ "role", S("user") }, .{ "handler", S("listen.on") } }));
-    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/listen/await") }, .{ "role", S("user") }, .{ "handler", S("listen.await") } }));
     try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/listen/onfail") }, .{ "role", S("user") }, .{ "handler", S("listen.onfail") } }));
     try rs.appendSlice(extra);
     const w = try World.initWith(testing.allocator, rs.items, with_root, &.{"listen"});
@@ -4889,14 +4974,16 @@ test "design 2e: a second app's `on` of kernel/request/<address> runs as a react
     try testing.expectEqual(@as(usize, 1), heard.len);
     const hr = (try w.store().get(a, heard[0].record)).?;
     try testing.expectEqualStrings("kernel/request/ping", Value.str(hr.get("box")).?);
-    try testing.expectEqualSlices(u8, req.record, Value.cidOf(hr.get("fact")).?);
+    // The firing carried the fact's record inline (no CID, no place, M5).
+    try testing.expectEqualSlices(u8, (try w.store().bytes(a, req.record)).?, try cbor.encode(a, hr.get("record").?));
     try testing.expectEqualSlices(u8, c.entry, Value.cidOf(hr.get("entry")).?);
     const reaction = heard[0].place.thread;
     const ro = (try w.store().get(a, reaction)).?;
     try testing.expectEqualSlices(u8, req.record, Value.cidOf(ro.get("launchedBy")).?);
     try testing.expect(ro.get("answers") == null);
-    try testing.expectEqualStrings("heard", Value.str(ro.get("args").?.get("fn")).?);
-    try testing.expect(ro.get("args").?.get("place") != null);
+    try testing.expectEqualStrings("heard", Value.str(ro.get("class")).?);
+    try testing.expectEqualStrings("kernel/request/ping", Value.str(ro.get("arrival").?.get("firing").?.get("name")).?);
+    try testing.expectEqual(@as(usize, 0), ro.get("arrival").?.get("firing").?.get("passed").?.array.len);
     try testing.expectEqual(@as(i128, 299), (try scheduler.answerValue(w.rt, a, reaction)).get("answer").?.get("status").?.int);
     const ao = (try w.store().get(a, c.thread.?)).?;
     try testing.expectEqualSlices(u8, c.entry, Value.cidOf(ao.get("answers")).?);
@@ -4918,19 +5005,18 @@ test "design 2e: a second app's `on` of kernel/request/<address> runs as a react
     try w.expectReplayAndRebuildSame();
 }
 
-test "design 2e: the route's handler's thread is the request's thread across a restart — the `answers` mark is in the record: a waiting request's thread, after a rebuild, is woken and answers; its origin names the entry" {
-    const w = try world(true);
+test "design 2e: the route's handler's thread is the request's thread across a restart — the `answers` mark is in the record: a request waiting on a signing thread, after a rebuild, is woken by the answer and answers; its origin names the entry" {
+    const w = try signWorld(true, true);
     defer w.deinit();
     const a = w.a();
-    const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "x1"));
-    try testing.expectEqualStrings("waiting", c.state);
+    const y = try askSign(w, "/sign", try sigFrame(a), "x1");
     try w.rebuild();
-    const o = (try w.store().get(a, c.thread.?)).?;
-    try testing.expectEqualSlices(u8, c.entry, Value.cidOf(o.get("answers")).?);
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "x2"));
-    const r = try w.rt.answerOf(a, c.thread.?);
+    const o = (try w.store().get(a, y.t)).?;
+    try testing.expectEqualSlices(u8, y.entry, Value.cidOf(o.get("answers")).?);
+    _ = try w.arrive(try handIn(a, kk().instance, y.s, try sigAnswer(a, SIGNED_DATA), "x2"));
+    const r = try w.rt.answerOf(a, y.t);
     try testing.expectEqualStrings("finished", r.state);
-    try testing.expectEqualStrings("next/ping", Value.str((try bodyOf(a, r.answer)).get("woke")).?);
+    try testing.expectEqualStrings("finished", Value.str((try bodyOf(a, r.answer)).get("state")).?);
     try w.expectReplayAndRebuildSame();
 }
 
@@ -5024,28 +5110,6 @@ test "design 2e: an entry whose handler is not in its app states its fact — re
     try w.expectReplayAndRebuildSame();
 }
 
-test "design 2e: await(name) on a kernel/thread/… name resumes — an app waits on another thread's finishing fact and is woken when it lands, once" {
-    const w = try listenWorld(true, &.{});
-    defer w.deinit();
-    const a = w.a();
-    const t2 = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "a1"));
-    try testing.expectEqualStrings("waiting", t2.state);
-    const name = try threadFactName(a, t2.thread.?);
-    const l = try w.arrive(try signedBy(a, kk().stranger, "/listen/await", name, "a2"));
-    try testing.expectEqualStrings("waiting", l.state);
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "a3"));
-    try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, t2.thread.?)).state);
-    const r = try w.rt.answerOf(a, l.thread.?);
-    try testing.expectEqualStrings("finished", r.state);
-    const b = try bodyOf(a, r.answer);
-    try testing.expectEqualStrings(name, Value.str(b.get("woke")).?);
-    try testing.expectEqualStrings("finished", Value.str(b.get("event").?.get("state")).?);
-    try testing.expectEqual(@as(usize, 1), try w.threadFacts(l.thread.?));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "a4"));
-    try testing.expectEqual(@as(usize, 1), try w.threadFacts(l.thread.?));
-    try w.expectReplayAndRebuildSame();
-}
-
 test "design 2e: another instance reads kernel/request/<a route of A> by source — the record and the pointer; not the body, and not the entry it points to" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -5093,22 +5157,20 @@ test "design 2e: another instance reads kernel/request/<a route of A> by source 
     try testing.expect((try kb.store().get(a, entry)) == null);
 }
 
-test "design 2e: exactly once across replay and rebuild — the request facts, the reactions to them and to kernel/thread/… facts, the same keys and pointers" {
+test "design 2e: exactly once across replay and rebuild — the request facts and the reactions to them, the same keys and pointers" {
     const w = try listenWorld(true, &.{});
     defer w.deinit();
     const a = w.a();
     try listenOn(w, "kernel/request/ping", "o1");
     const p1 = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "o2"));
     try listenOn(w, try threadFactName(a, p1.thread.?), "o3");
-    const aw = try w.arrive(try signedBy(a, kk().stranger, "/awaitname", "", "o4"));
-    try listenOn(w, try threadFactName(a, aw.thread.?), "o5");
     _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "o6"));
     try testing.expectEqual(@as(usize, 2), (try factsNamed(w, "kernel/request/ping")).len);
-    // Two reactions to the pings' request facts, one to the woken thread's finishing.
-    try testing.expectEqual(@as(usize, 3), (try factsNamed(w, "listen/heard")).len);
+    // Two reactions to the pings' request facts (p1's thread had finished before its `on`: none).
+    try testing.expectEqual(@as(usize, 2), (try factsNamed(w, "listen/heard")).len);
     try w.expectReplayAndRebuildSame();
     try testing.expectEqual(@as(usize, 2), (try factsNamed(w, "kernel/request/ping")).len);
-    try testing.expectEqual(@as(usize, 3), (try factsNamed(w, "listen/heard")).len);
+    try testing.expectEqual(@as(usize, 2), (try factsNamed(w, "listen/heard")).len);
 }
 
 // ---------------------------------------------------------------- design 6: key work is a launched thread
@@ -5128,6 +5190,10 @@ fn signRows(a: std.mem.Allocator, answer_row: bool) ![]const Value {
     try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/sign-nowait") }, .{ "role", S("user") }, .{ "handler", S("next.main.sign") }, .{ "nowait", T } }));
     try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/sign-incall") }, .{ "role", S("user") }, .{ "handler", S("next.main.sign") }, .{ "incall", T } }));
     try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/oldwallet") }, .{ "role", S("user") }, .{ "handler", S("next.main.oldwallet") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/awaitthread") }, .{ "role", S("user") }, .{ "handler", S("next.main.awaitthread") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/fieldsrun-sign") }, .{ "role", S("user") }, .{ "handler", S("next.main.fieldsrun") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/four") }, .{ "role", S("user") }, .{ "handler", S("next.main.four") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/selfwait") }, .{ "role", S("user") }, .{ "handler", S("next.main.selfwait") } }));
     try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/signcheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.signin"}) }, .{ "handler", S("next.main.handle") } }));
     try rs.append(try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/signread") }, .{ "role", S("anyone") }, .{ "handler", S("next.main.signin") } }));
     try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/route") }, .{ "role", S("root") }, .{ "handler", S("kernel.route") } }));
@@ -5186,7 +5252,7 @@ fn askSign(w: *World, path: []const u8, frame: []const u8, nonce: []const u8) !S
     try testing.expectEqualStrings("waiting", c.state);
     const t = c.thread.?;
     const tip = try tipValue(w, t);
-    return .{ .t = t, .s = Value.cidOf(tip.get("awaits").?.array[0]).?, .entry = c.entry };
+    return .{ .t = t, .s = Value.cidOf(tip.get("end").?.get("wait").?.array[0]).?, .entry = c.entry };
 }
 
 /// The statements of `kernel/sign/<s>` (the signing thread's request, as the host's store indexes it).
@@ -5264,8 +5330,8 @@ test "design 6, S3 \"what the kernel can check, it checks\": a createSignature u
     // The signing thread's one update.
     const st = try tipValue(w, x.s);
     try testing.expectEqualStrings("finished", Value.str(st.get("state")).?);
-    try testing.expectEqualSlices(u8, ans, Value.bytesOf(st.get("result").?.get("frame")).?);
-    try testing.expectEqualStrings("verified", Value.str(st.get("result").?.get("check")).?);
+    try testing.expectEqualSlices(u8, ans, Value.bytesOf(st.get("end").?.get("done").?.get("frame")).?);
+    try testing.expectEqualStrings("verified", Value.str(st.get("end").?.get("done").?.get("check")).?);
     try testing.expectEqualSlices(u8, c.entry, Value.cidOf(st.get("input")).?);
     try testing.expectEqual(@as(usize, 1), try w.threadFacts(x.s));
     // The launcher resumed in this write: finished, answering the `resolved` entry.
@@ -5311,7 +5377,7 @@ test "design 6 (never stated good on a failed verify): a returned signature that
     try testing.expectEqualStrings("failed", Value.str((try w.store().get(a, c.entry)).?.get("door").?.get("sign")).?);
     const st = try tipValue(w, x.s);
     try testing.expectEqualStrings("errored", Value.str(st.get("state")).?);
-    try testing.expectEqualStrings("the answer does not verify against the instance's key", Value.str(st.get("error").?.get("message")).?);
+    try testing.expectEqualStrings("the answer does not verify against the instance's key", Value.str(st.get("end").?.get("failed").?.get("message")).?);
     const r = try threadAnswer(w, x.t);
     try testing.expectEqualStrings("errored", Value.str(r.get("state")).?);
     try testing.expectEqualStrings("the answer does not verify against the instance's key", Value.str(r.get("error").?.get("message")).?);
@@ -5336,7 +5402,7 @@ test "design 6, S3 \"an answer the kernel cannot check is recorded as the host's
     try testing.expectEqualStrings("host", Value.str((try w.store().get(a, c.entry)).?.get("door").?.get("sign")).?);
     const st = try tipValue(w, x.s);
     try testing.expectEqualStrings("finished", Value.str(st.get("state")).?);
-    try testing.expectEqualStrings("host", Value.str(st.get("result").?.get("check")).?);
+    try testing.expectEqualStrings("host", Value.str(st.get("end").?.get("done").?.get("check")).?);
     try testing.expectEqualSlices(u8, ans, Value.bytesOf((try threadAnswer(w, x.t)).get("result").?.get("frame")).?);
     // A signature under counterparty self (Q-O2): served, recorded as the host's answer.
     const self_sig = try brc100.encode(a, .{ .op = .create_signature, .level = 2, .protocol = SIGN_PROTOCOL, .key_id = "k1", .counterparty = .self, .data = SIGNED_DATA });
@@ -5350,7 +5416,7 @@ test "design 6, S3 \"an answer the kernel cannot check is recorded as the host's
     try testing.expectEqualStrings("host", Value.str((try w.store().get(a, ce.entry)).?.get("door").?.get("sign")).?);
     const ey = try tipValue(w, y.s);
     try testing.expectEqualStrings("errored", Value.str(ey.get("state")).?);
-    try testing.expectEqualStrings("no such key", Value.str(ey.get("error").?.get("message")).?);
+    try testing.expectEqualStrings("no such key", Value.str(ey.get("end").?.get("failed").?.get("message")).?);
     try testing.expectEqualStrings("no such key", Value.str((try threadAnswer(w, y.t)).get("error").?.get("message")).?);
 }
 
@@ -5549,17 +5615,101 @@ test "design 6 (guard) \"no code path makes the old in-step call\": the schedule
     try testing.expect(std.meta.stringToEnum(@import("wasi.zig").Fn, "wallet") == null);
 }
 
+test "N9: a wait naming the thread itself fails it with kind `failed` (its own id handed in as a signing answer)" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    const x = try askSign(w, "/selfwait", try encFrame(a), "n9s");
+    _ = try w.arrive(try handIn(a, kk().instance, x.s, try brc100.okFrame(a, x.t), "n9sa"));
+    const tip = try tipValue(w, x.t);
+    try testing.expectEqualStrings("errored", Value.str(tip.get("state")).?);
+    try testing.expectEqualStrings("failed", Value.str(tip.get("end").?.get("failed").?.get("kind")).?);
+    try testing.expectEqualStrings("the step's wait names the thread itself", Value.str(tip.get("end").?.get("failed").?.get("message")).?);
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(x.t));
+}
+
+test "N4: fields survive a restart — a thread waiting on an unanswered signing thread keeps {n: 1, note} in its tip; a fresh writer over the store steps `next` with them when the answer comes" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    const frame = try encFrame(a);
+    const x = try askSign(w, "/fieldsrun-sign", frame, "n4r");
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    try k.rt().start();
+    k.rt().kick();
+    const t0 = (try k.store().get(a, (try k.store().chainTip(a, x.t)).?)).?;
+    try testing.expectEqualStrings("waiting", Value.str(t0.get("state")).?);
+    const f0 = try cbor.decode(a, Value.bytesOf(t0.get("fields")).?);
+    try testing.expectEqual(@as(i128, 1), Value.intOf(f0.get("n")).?);
+    const ck = try k.rt().check(a, try arrivalAt(a, try handIn(a, kk().instance, x.s, try brc100.okFrame(a, "c"), "n4ra"), 900));
+    try testing.expect(ck == .ready);
+    try testing.expect((try k.rt().commit(a, ck.ready)) == .committed);
+    const t1 = (try k.store().get(a, (try k.store().chainTip(a, x.t)).?)).?;
+    try testing.expectEqualStrings("finished", Value.str(t1.get("state")).?);
+    const f1 = try cbor.decode(a, Value.bytesOf(t1.get("fields")).?);
+    try testing.expectEqual(@as(i128, 2), Value.intOf(f1.get("n")).?);
+    try testing.expectEqualSlices(u8, frame, Value.bytesOf(f1.get("note")).?);
+}
+
+test "N7: four signing threads in one step, answered in the order 3, 1, 4, 2 — the waiter has no step until the fourth; then one step whose outcomes are in the wait's order 1-4" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/four", try encFrame(a), "n7"));
+    try testing.expectEqualStrings("waiting", c.state);
+    const t = c.thread.?;
+    const ws = (try tipValue(w, t)).get("end").?.get("wait").?.array;
+    try testing.expectEqual(@as(usize, 4), ws.len);
+    for ([_]usize{ 3, 1, 4, 2 }, 0..) |i, k| {
+        var nonce: [8]u8 = undefined;
+        const ans = try brc100.okFrame(a, try std.fmt.allocPrint(a, "cipher-{d}", .{i}));
+        _ = try w.arrive(try handIn(a, kk().instance, Value.cidOf(ws[i - 1]).?, ans, try std.fmt.bufPrint(&nonce, "n7-{d}", .{i})));
+        const us = (try w.store().chainUpdates(a, t)).?;
+        try testing.expectEqual(@as(usize, if (k < 3) 1 else 2), us.len);
+    }
+    try testing.expectEqualStrings("finished", Value.str((try tipValue(w, t)).get("state")).?);
+    const os = (try threadAnswer(w, t)).get("outcomes").?.array;
+    try testing.expectEqual(@as(usize, 4), os.len);
+    for (os, 1..) |o, i| {
+        const want = try brc100.okFrame(a, try std.fmt.allocPrint(a, "cipher-{d}", .{i}));
+        try testing.expectEqualSlices(u8, want, Value.bytesOf(o.get("value").?.get("frame")).?);
+    }
+}
+
+test "N8: a log with a thread resting on an unanswered signing thread, then answered — a replay and a rebuild give the same keys; the rebuild marks every write a replay; no thread steps beyond what the log says" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    const x = try askSign(w, "/sign", try sigFrame(a), "n8");
+    const y = try askSign(w, "/sign", try sigFrame(a), "n8b"); // left waiting
+    _ = try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "n8a"));
+    try testing.expectEqualStrings("finished", Value.str((try tipValue(w, x.t)).get("state")).?);
+    const xs = (try w.store().chainUpdates(a, x.t)).?.len;
+    const ys = (try w.store().chainUpdates(a, y.t)).?.len;
+    try w.expectReplayAndRebuildSame();
+    const replays = w.mem.replays;
+    const entries: usize = @intCast(try w.store().cursorGet());
+    try w.rebuild();
+    try testing.expectEqual(entries + 1, w.mem.replays - replays);
+    try testing.expectEqual(xs, (try w.store().chainUpdates(a, x.t)).?.len);
+    try testing.expectEqual(ys, (try w.store().chainUpdates(a, y.t)).?.len);
+    try testing.expectEqualSlices(u8, y.s, (try w.store().chainTip(a, y.s)).?);
+    try testing.expectEqualStrings("waiting", Value.str((try tipValue(w, y.t)).get("state")).?);
+}
+
 // ---- through the real signer app (test/boot/signer: the skein-signer build), named in-VM calls
 
 /// A world whose app `next` is approved for the signer app's names `names` (genesis `calls`), the
 /// signer app holding the kernel service `signer`; rows /signvia-<i> calling it under `purposes[i]`
-/// (nowait), and /kernel/sign.
+/// (nowait; the row's settings handed to the handler by the check `rowpass`), and /kernel/sign.
 fn signerWorld(names: []const []const u8, purposes: []const []const u8) !*World {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var rs = std.array_list.Managed(Value).init(a);
-    for (purposes, 0..) |p, i| try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S(try std.fmt.allocPrint(a, "/signvia-{d}", .{i})) }, .{ "role", S("user") }, .{ "handler", S("next.main.signvia") }, .{ "purpose", S(p) }, .{ "nowait", .{ .bool = true } } }));
+    for (purposes, 0..) |p, i| try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S(try std.fmt.allocPrint(a, "/signvia-{d}", .{i})) }, .{ "role", S("user") }, .{ "checks", try strs(a, &.{"next.main.rowpass"}) }, .{ "handler", S("next.main.signvia") }, .{ "purpose", S(p) }, .{ "nowait", .{ .bool = true } } }));
     try rs.append(try signAnswerRow(a));
     const sv = try row(a, &.{.{ "signer", try strs(a, &.{grants.SIGNER}) }});
     const calls = try row(a, &.{.{ "next", try row(a, &.{.{ "signer", try strs(a, names) }}) }});

@@ -3,14 +3,14 @@
 //! reacts to another app's facts and to the kernel's (`kernel/request/…`, `kernel/thread/…`).
 //! One program (role `listen`), written against the raw `skein` imports and the SDK's dag-cbor codec.
 //!
-//! As a step (input kind "step"), by `args.fn`:
+//! As a step (input kind "step": {class, method, arrival, …}; output {fields, next: {done}}), by
+//! `class` (each has one method, `start`):
 //!   on       on(<the body as text>, "heard"): answers {on: <the name>} or {error}
 //!   onfail   on(<the body as text>, "fails"): answers {on: <the name>} or {error}
-//!   await    awaits the fact named by the body (text); resumed, answers {woke: <the event's name>,
-//!            event: <its record>}
-//!   heard    a reaction: emits listen/heard {box: args.box, fact: args.event, place: args.place,
-//!            entry: <the fact record's `entry`, when it names one>}, and writes an answer of its own
-//!            on stdout ({status: 299, body "the reaction's"}) — which is never a client's
+//!   heard    a reaction (its arrival a firing {name, record, passed}): emits listen/heard {box:
+//!            <the firing's name>, record: <its record>, entry: <the record's `entry`, when it names
+//!            one>}, and is done with an answer of its own ({status: 299, body "the reaction's"}) —
+//!            which is never a client's
 //!   fails    a reaction that fails (exit 1)
 //!   follow   plan-host-events 9: body dag-cbor {source, fact, route, end?} → the service request
 //!            srv("sub", "<source>/<fact>", {route, end?}): answers {stated: true} or {error}
@@ -20,8 +20,6 @@ const Value = cbor.Value;
 
 const sk = struct {
     extern "skein" fn input(out: [*]u8, cap: u32) i32;
-    extern "skein" fn get(cid: [*]const u8, cid_len: u32, out: [*]u8, cap: u32) i32;
-    extern "skein" fn await(x: [*]const u8, len: u32) i32;
     extern "skein" fn emit(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     extern "skein" fn srv(service: [*]const u8, service_len: u32, path: [*]const u8, path_len: u32, rec: [*]const u8, rec_len: u32) i32;
@@ -56,21 +54,23 @@ fn result(a: std.mem.Allocator, n0: i32, what: []const u8) []u8 {
     return big;
 }
 
-fn getValue(a: std.mem.Allocator, c: []const u8) Value {
-    return cbor.decode(a, result(a, sk.get(c.ptr, @intCast(c.len), &scratch, 0), "get")) catch fail("decode");
-}
-
 fn write(a: std.mem.Allocator, v: Value) void {
     const b = cbor.encode(a, v) catch fail("encode");
     std.Io.File.stdout().writeStreamingAll(io(), b) catch {};
 }
 
+/// The step done ({fields: "", next: {done: <the answer {status, type, body: dag-cbor body}>}}).
 fn answer(a: std.mem.Allocator, status: i64, body: Value) void {
     var m = cbor.MapBuilder.init(a);
     m.put("status", cbor.int(status)) catch fail("oom");
     m.put("type", cbor.string("application/cbor")) catch fail("oom");
     m.put("body", .{ .bytes = cbor.encode(a, body) catch fail("encode") }) catch fail("oom");
-    write(a, m.value());
+    var n = cbor.MapBuilder.init(a);
+    n.put("done", m.value()) catch fail("oom");
+    var o = cbor.MapBuilder.init(a);
+    o.put("fields", .{ .bytes = "" }) catch fail("oom");
+    o.put("next", n.value()) catch fail("oom");
+    write(a, o.value());
 }
 
 fn wrap(a: std.mem.Allocator, key: []const u8, v: Value) Value {
@@ -79,8 +79,8 @@ fn wrap(a: std.mem.Allocator, key: []const u8, v: Value) Value {
     return m.value();
 }
 
-fn subscribe(a: std.mem.Allocator, args: Value, f: []const u8) void {
-    const name = Value.bytesOf(args.get("body")) orelse fail("no body");
+fn subscribe(a: std.mem.Allocator, req: Value, f: []const u8) void {
+    const name = Value.bytesOf(req.get("body")) orelse fail("no body");
     if (sk.on(name.ptr, @intCast(name.len), f.ptr, @intCast(f.len)) < 0) {
         answer(a, 200, wrap(a, "error", cbor.string(lastError())));
         return;
@@ -92,36 +92,24 @@ pub fn main() u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.wasm_allocator);
     const a = arena.allocator();
     const in = cbor.decode(a, result(a, sk.input(&scratch, 0), "input")) catch fail("input");
-    const args = in.get("args") orelse fail("no args");
-    const func = Value.str(args.get("fn")) orelse fail("no fn");
+    const func = Value.str(in.get("class")) orelse fail("no class");
+    const arr = in.get("arrival") orelse fail("no arrival");
+    const req = arr.get("request") orelse Value.null;
     if (std.mem.eql(u8, func, "on")) {
-        subscribe(a, args, "heard");
+        subscribe(a, req, "heard");
         return 0;
     }
     if (std.mem.eql(u8, func, "onfail")) {
-        subscribe(a, args, "fails");
-        return 0;
-    }
-    if (std.mem.eql(u8, func, "await")) {
-        if (in.get("event")) |ev| {
-            var m = cbor.MapBuilder.init(a);
-            m.put("woke", ev.get("box") orelse Value.null) catch fail("oom");
-            m.put("event", getValue(a, Value.cidOf(ev.get("event")) orelse fail("no event"))) catch fail("oom");
-            answer(a, 200, m.value());
-            return 0;
-        }
-        const name = Value.bytesOf(args.get("body")) orelse fail("no body");
-        if (sk.await(name.ptr, @intCast(name.len)) < 0) fail("await");
+        subscribe(a, req, "fails");
         return 0;
     }
     if (std.mem.eql(u8, func, "heard")) {
-        const ev = Value.cidOf(args.get("event")) orelse fail("no event");
-        const rec = getValue(a, ev);
+        const firing = arr.get("firing") orelse fail("no firing");
+        const rec = firing.get("record") orelse fail("no record");
         var m = cbor.MapBuilder.init(a);
         m.put("event", cbor.string("listen/heard")) catch fail("oom");
-        m.put("box", args.get("box") orelse Value.null) catch fail("oom");
-        m.put("fact", cbor.cidv(ev)) catch fail("oom");
-        m.put("place", args.get("place") orelse Value.null) catch fail("oom");
+        m.put("box", firing.get("name") orelse Value.null) catch fail("oom");
+        m.put("record", rec) catch fail("oom");
         if (rec.get("entry")) |e| m.put("entry", e) catch fail("oom");
         const b = cbor.encode(a, m.value()) catch fail("encode");
         _ = result(a, sk.emit(b.ptr, @intCast(b.len), &scratch, 0), "emit");
@@ -130,7 +118,7 @@ pub fn main() u8 {
     }
     if (std.mem.eql(u8, func, "fails")) fail("a reaction that fails");
     if (std.mem.eql(u8, func, "follow")) {
-        const body = cbor.decode(a, Value.bytesOf(args.get("body")) orelse fail("follow: no body")) catch fail("follow: not dag-cbor");
+        const body = cbor.decode(a, Value.bytesOf(req.get("body")) orelse fail("follow: no body")) catch fail("follow: not dag-cbor");
         const src = Value.str(body.get("source")) orelse fail("follow: no source");
         const fact = Value.str(body.get("fact")) orelse fail("follow: no fact");
         var rq = cbor.MapBuilder.init(a);
