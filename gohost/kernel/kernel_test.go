@@ -3,6 +3,7 @@ package kernel
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -322,14 +323,65 @@ func TestProgramsAndTraps(t *testing.T) {
 			}
 		})
 	}
-	var first any
 	for n, f := range fuels {
-		if first == nil {
-			first = f
-		} else if f != first {
-			t.Fatalf("fuel differs: %v (%s)", fuels, n)
+		if f != passFuel {
+			t.Fatalf("fuel of next.wasm's pass on %s: %v, want %d (pinned): %v", n, f, passFuel, fuels)
 		}
 	}
+}
+
+// passFuel: the fuel of this kernel call of next.wasm's `pass` (its input: this test's instance), the same
+// number on every backend.
+const passFuel = int64(20953)
+
+// clockFuel, clockRead: a call of clock.wasm at `now` 1 — its fuel and its two clock readings, pinned here
+// and in the kernel's own native tests (kernel-zig/src/runtime_test.zig CLOCK_FUEL, CLOCK_READ): one count
+// on every host.
+const (
+	clockFuel = int64(80517)
+	clockRead = "1000020 1080031"
+)
+
+// The in-step clock advances with fuel: clock.wasm reads the clock, counts a loop of 10000, reads again
+// (kernel-zig/test/call/clock.zig). The second reading is the first plus at least the loop's fuel; the
+// same call reads the same times again, and its fuel and readings are the pinned ones, on every backend.
+func TestClockAdvancesWithFuel(t *testing.T) {
+	prog := readFile(t, "kernel-zig/test/call/clock.wasm")
+	eachEngine(t, func(t *testing.T, e *Engine) {
+		k := newKernel(t, e)
+		defer k.Close()
+		w, _ := mem.New().Writer("a")
+		if err := k.Open(w, quiet); err != nil {
+			t.Fatal(err)
+		}
+		genesis(t, k, "a", []any{row}, nil)
+		p := putProgram(t, k, "clock", prog, nil)
+		var got []string
+		for range 2 {
+			r := asMap(t, ok(t)(k.CallProgram(map[string]any{"program": p, "fn": "f", "arg": []byte{}, "now": 1})))
+			if r["ok"] != true {
+				t.Fatalf("%v", r)
+			}
+			if r["fuel"] != clockFuel {
+				t.Fatalf("clock.wasm's fuel: %v, want %d (pinned)", r["fuel"], clockFuel)
+			}
+			res, _ := r["result"].([]byte)
+			got = append(got, string(res))
+		}
+		if got[0] != got[1] {
+			t.Fatalf("the same call read other times: %q, %q", got[0], got[1])
+		}
+		var t0, t1 int64
+		if _, err := fmt.Sscanf(got[0], "%d %d", &t0, &t1); err != nil {
+			t.Fatalf("%q: %v", got[0], err)
+		}
+		if t1-t0 < 10000 {
+			t.Fatalf("the clock moved %d ns over a loop of 10000: %q", t1-t0, got[0])
+		}
+		if got[0] != clockRead {
+			t.Fatalf("clock.wasm read %q, want %q (pinned)", got[0], clockRead)
+		}
+	})
 }
 
 // Program instances are closed after each run; a program is compiled once per Engine for every

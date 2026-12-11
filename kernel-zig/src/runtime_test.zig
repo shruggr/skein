@@ -4613,6 +4613,41 @@ fn srcCall(w: *World, q: Value) !Value {
     return cbor.decode(a, (scheduler.Answer.of(a, cr.result) orelse return error.NoAnswer).body);
 }
 
+/// The in-step clock probe (test/call/clock.wasm) called at `now` 1 (kernel-app fuel stage): its fuel
+/// and its two clock readings, pinned here and in the Go host's TestClockAdvancesWithFuel
+/// (gohost/kernel/kernel_test.go) — the same program counts the same on every host, and the clock moves
+/// with the fuel.
+const CLOCK_FUEL: u64 = 80517;
+const CLOCK_READ = "1000020 1080031";
+
+test "fuel (kernel-app fuel stage): a call of clock.wasm uses the pinned fuel; its clock moves by the loop's fuel" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const s = w.ix.store();
+    const wasm = try std.Io.Dir.cwd().readFileAlloc(testing.io, "test/call/clock.wasm", a, .limited(1 << 22));
+    const mc = try cidm.ofRaw(a, wasm);
+    try s.putBlock(mc, wasm);
+    var code = cbor.MapBuilder.init(a);
+    try code.put("wasm", cbor.cidv(mc));
+    var p = cbor.MapBuilder.init(a);
+    try p.put("kind", cbor.string("program"));
+    try p.put("name", cbor.string("clock"));
+    try p.put("code", code.value());
+    try p.put("inputs", .{ .map = &.{} });
+    try p.put("services", .{ .array = &.{} });
+    try p.put("description", cbor.string(""));
+    const prog = try s.put(a, p.value());
+    const cr = try w.rt.call(a, prog, "f", "", null, 1);
+    try testing.expect(cr.ok);
+    try testing.expectEqual(CLOCK_FUEL, cr.fuel);
+    try testing.expectEqualStrings(CLOCK_READ, cr.result);
+    var it = std.mem.splitScalar(u8, cr.result, ' ');
+    const t0 = try std.fmt.parseInt(i64, it.next().?, 10);
+    const t1 = try std.fmt.parseInt(i64, it.next().?, 10);
+    try testing.expect(t1 - t0 >= 10000);
+}
+
 test "chain slice (K-2): events with source — the chain's facts and another instance's in a check, a read and a kernel call; after a version; latest and limit; an unknown source answered; nothing recorded" {
     var r = try ReadWorld.init();
     defer r.deinit();
