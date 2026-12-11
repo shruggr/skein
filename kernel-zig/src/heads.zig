@@ -1,14 +1,15 @@
-// Named heads (#77: one of the kernel's four tables): a chain per name,
-// origin {kind: "head", name}, one update per move {tree, owner, thread,
-// input, at}. `owner` is the app the name belongs to (ownerOf): the text
-// before the first `/`, or the whole name (`main`, `wallet`, `peers`). A
-// program may advance only the heads in its write scope (scheduler.zig
-// hAdvance): an app's are `<app>/…`; a genesis-wired program's are what the
-// genesis's `scopes` name; the kernel's own operations write the rest.
+// Named heads: what a head names — a file tree (an app's `<app>/<head>`, the system tree `main`), an
+// app's install record (`<app>/app`), or whatever root's `head` operation sets — is a FACT the kernel
+// states under its own name, `kernel/head/<head name>` (log.zig HEAD_FACTS) → a link to it, stated by
+// the step that moves it (an app step's `write` / `remove`, the kernel's `head` and `objects`
+// operations, the genesis's step), only when it changes (`set`). A head's value is its fact's latest
+// statement; its history the fact's versions; who moved it and when, the step at that version's tick.
+// The app a head belongs to is `ownerOf` its name. A program may move only the heads in its write
+// scope (scheduler.zig writePath): an app's are `<app>/…`; the kernel's own operations move the rest.
 const std = @import("std");
-const cbor = @import("cbor");
+const logm = @import("log.zig");
+const program = @import("program.zig");
 const Store = @import("store.zig").Store;
-const Value = cbor.Value;
 
 pub fn isHeadName(s: []const u8) bool {
     if (s.len == 0) return false;
@@ -31,43 +32,23 @@ pub fn isJsSpace(c: u21) bool {
     };
 }
 
-fn originValue(a: std.mem.Allocator, name: []const u8) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("kind", cbor.string("head"));
-    try m.put("name", cbor.string(name));
-    return m.value();
-}
-
-pub fn headOrigin(a: std.mem.Allocator, name: []const u8) ![]u8 {
-    return cbor.cidOfValue(a, try originValue(a, name));
-}
-
-/// The tree a head names now, or null if it never moved (the index's `heads` map).
-pub fn headTree(a: std.mem.Allocator, s: Store, name: []const u8) !?[]const u8 {
-    return s.headTree(a, name);
-}
-
 /// The app a head's name belongs to (#77): `<app>/<rest>` → `<app>`; a bare name is its own.
 pub fn ownerOf(name: []const u8) []const u8 {
     return name[0 .. std.mem.indexOfScalar(u8, name, '/') orelse name.len];
 }
 
-/// Who moved it: the thread whose step did (a kernel command's and the genesis's step included) and
-/// the entry it ran under.
-pub const By = struct { thread: []const u8, input: []const u8, at: i64 };
+/// What the head `name` names now — LATEST(`kernel/head/<name>`), a step's own statements first
+/// (`pending`) — or null: it never moved.
+pub fn latest(a: std.mem.Allocator, s: Store, pending: ?program.Pending, name: []const u8) !?[]const u8 {
+    const rows = try program.eventsRows(a, s, .{ .name = try logm.headFactName(a, name), .latest = true }, pending);
+    if (rows.len == 0) return null;
+    return rows[rows.len - 1].record;
+}
 
-pub fn advanceHead(a: std.mem.Allocator, s: Store, name: []const u8, tree: []const u8, by: By) ![]const u8 {
-    const origin = try s.chainOpen(a, try originValue(a, name));
-    const tip = (try s.chainTip(a, origin)).?;
-    if (!std.mem.eql(u8, tip, origin)) {
-        const u = (try s.get(a, tip)).?;
-        if (Value.cidOf(u.get("tree"))) |t| if (std.mem.eql(u8, t, tree)) return tip;
-    }
-    var m = cbor.MapBuilder.init(a);
-    try m.put("tree", cbor.cidv(tree));
-    try m.put("owner", cbor.string(ownerOf(name)));
-    try m.put("thread", cbor.cidv(by.thread));
-    try m.put("input", cbor.cidv(by.input));
-    try m.put("at", cbor.int(by.at));
-    return s.chainAppend(a, origin, m.value());
+/// A head moved by a step: `kernel/head/<name>` → `to` listed in the step's `said`, when that changes
+/// what it names (its latest, the step's own first). Whether it changed.
+pub fn set(a: std.mem.Allocator, s: Store, said: *program.Said, tick: i64, name: []const u8, to: []const u8) !bool {
+    if (try latest(a, s, said.pending(tick), name)) |now| if (std.mem.eql(u8, now, to)) return false;
+    _ = try said.list(try logm.headFactName(a, name), try a.dupe(u8, to));
+    return true;
 }

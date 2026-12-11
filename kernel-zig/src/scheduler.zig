@@ -65,9 +65,10 @@
 // checked by the kernel (signed by the instance's own key, for a thread still waiting, a signature
 // it can verify verified), whose commit step is the thread's next; its `kernel.sign.end` ends it.
 //
-// The kernel's tables: objects (the store) and heads (heads.zig); the grants (grants.zig, stage S4)
-// and the route table (dispatch.zig, stage S5) are facts kernel steps state. No program import
-// reaches a table or states a grant or a route: a step advances a head only in its write scope (an app's `<app>/…`), and
+// The kernel's tables: objects (the store); the heads (heads.zig: `kernel/head/<name>`), the grants
+// (grants.zig, stage S4) and the route table (dispatch.zig, stage S5) are facts kernel steps state. No
+// program import reaches a table or states a head, a grant or a route: a step's file write moves a
+// head only in its write scope (an app's `<app>/…`, the kernel stating it for the app), and
 // everything else is a request at a kernel row, taken by the kernel itself.
 const std = @import("std");
 const chain_peer = @import("chain_peer.zig");
@@ -999,7 +1000,7 @@ pub const Runtime = struct {
     fn appRecord(a: std.mem.Allocator, s: Store, app: []const u8) !?Value {
         const head = try std.fmt.allocPrint(a, "{s}/app", .{app});
         if (!heads.isHeadName(head)) return null;
-        const root = (try heads.headTree(a, s, head)) orelse return null;
+        const root = (try heads.latest(a, s, null, head)) orelse return null;
         const v = s.getOpt(a, root) orelse return null;
         if (!std.mem.eql(u8, Value.str(v.get("kind")) orelse "", "app")) return null;
         return v;
@@ -1687,13 +1688,14 @@ pub const Runtime = struct {
     /// same): a refusal is 400 ERR_KERNEL_OP with the reason, nothing written. The entry opens a
     /// thread; its step `kernel.<op>` performs it under the entry and ends done with the answer: the
     /// state is the one CHECK checked, so it refuses nothing. What can fail comes first — the reads,
-    /// the step's statements (a grant, the claim: `said`), the answer (kernelOp) and its end — and
-    /// the direct writes last (kernelOpWrite: a head moved). The body is the
+    /// the step's statements (a head, a grant, the claim: `said`), the answer (kernelOp) and its
+    /// end; nothing is written directly. The body is the
     /// payload's body, dag-cbor. The row's role gated the sender already (root; the claim: user).
     ///   objects   {records: [{cid, bytes}], root?} → {done: {stored, main?}}: each block stored
     ///             under its CID (hash-checked); `root` becomes `main` if the instance has none
-    ///             (`root` one of the records, or in the store)
-    ///   head      {name, tree | root} → {done: {name, tree}}: the head advanced to the record
+    ///             (`root` one of the records, or in the store): `kernel/head/main` stated
+    ///   head      {name, tree | root} → {done: {name, tree}}: the head moved to the record,
+    ///             `kernel/head/<name>` stated when it changes (heads.zig)
     ///   route     {op: "add" | "remove", row} → {done: {op, changed}}: the row stated when it
     ///             changes (dispatch.zig: `kernel/route/…`); a claim row is refused while root is held
     ///   grant     {op, role, principal} | {op, calls: {caller, callee, name}} | {op, service:
@@ -1765,7 +1767,7 @@ pub const Runtime = struct {
             }
             if (body.get("root")) |x| if (x != .null) {
                 const t = Value.cidOf(x) orelse return "root: not a CID";
-                if ((try store.headTree(a, "main")) == null) {
+                if ((try heads.latest(a, store, null, "main")) == null) {
                     const among = for (records.array) |r| {
                         if (std.mem.eql(u8, Value.cidOf(r.get("cid")).?, t)) break true;
                     } else false;
@@ -1822,7 +1824,7 @@ pub const Runtime = struct {
 
     /// A kernel operation's answer (kernelOpProblem passed it at CHECK, over this state): what it
     /// reads, the blocks it stores (`objects`: content no fact names until a head does) and what the
-    /// step states (`grant`); nothing else written (kernelOpWrite, after the step's end).
+    /// step states (`objects`' `main`, `head`, `route`, `grant`); nothing else written.
     fn kernelOpDone(rt: *Runtime, a: std.mem.Allocator, op: []const u8, body: Value, said: *program.Said, tick: i64) !Value {
         var out = cbor.MapBuilder.init(a);
         if (std.mem.eql(u8, op, "objects")) {
@@ -1830,7 +1832,8 @@ pub const Runtime = struct {
             for (records.array) |r| try rt.store.putBlock(Value.cidOf(r.get("cid")).?, Value.bytesOf(r.get("bytes")).?);
             rt.say("kernel objects: {d} record{s} stored", .{ records.array.len, if (records.array.len == 1) "" else "s" });
             try out.put("stored", cbor.int(records.array.len));
-            if (body.get("root")) |x| if (Value.cidOf(x)) |t| if ((try rt.store.headTree(a, "main")) == null) {
+            if (body.get("root")) |x| if (Value.cidOf(x)) |t| if ((try heads.latest(a, rt.store, said.pending(tick), "main")) == null) {
+                _ = try heads.set(a, rt.store, said, tick, "main", t);
                 rt.say("kernel objects: main → {s}", .{short(a, t)});
                 try out.put("main", cbor.cidv(t));
             };
@@ -1839,6 +1842,7 @@ pub const Runtime = struct {
         if (std.mem.eql(u8, op, "head")) {
             const name = Value.str(body.get("name")).?;
             const tree = Value.cidOf(body.get("tree")) orelse Value.cidOf(body.get("root")).?;
+            _ = try heads.set(a, rt.store, said, tick, name, tree);
             rt.say("kernel head: {s} → {s} (owner {s})", .{ name, short(a, tree), heads.ownerOf(name) });
             try out.put("name", cbor.string(name));
             try out.put("tree", cbor.cidv(tree));
@@ -1881,17 +1885,6 @@ pub const Runtime = struct {
             return out.value();
         }
         return error.NoSuchOperation;
-    }
-
-    /// A kernel operation's direct writes, the step body's last act (its statements and its end are
-    /// built): `objects` — `main` moved to `root` (when its answer names `main`); `head` — the head
-    /// moved. The others write nothing here.
-    fn kernelOpWrite(rt: *Runtime, a: std.mem.Allocator, op: []const u8, done: Value, by: heads.By) !void {
-        if (std.mem.eql(u8, op, "objects")) {
-            if (Value.cidOf(done.get("main"))) |t| _ = try heads.advanceHead(a, rt.store, "main", t, by);
-        } else if (std.mem.eql(u8, op, "head")) {
-            _ = try heads.advanceHead(a, rt.store, Value.str(done.get("name")).?, Value.cidOf(done.get("tree")).?, by);
-        }
     }
 
     /// The claim (#89, #127, #143): root to the sender, the claim's row removed, in one step
@@ -2009,25 +2002,22 @@ pub const Runtime = struct {
 
     /// A kernel step (method `kernel.<act>`: no program, fuel 0), under the entry `ctx`, at `tick`.
     /// It lists what it states in its `said` (program.Said, as an app step does) and reads it first;
-    /// what can fail comes first, its direct writes (a head moved) last:
+    /// it writes nothing directly (blocks only):
     ///   kernel.genesis   the genesis entry's: the starting grants, call permissions, kernel
-    ///                    services and route table stated; the system tree and the image's heads
-    ///                    written — ends done;
+    ///                    services, route table, system tree (`main`) and the image's heads stated
+    ///                    — ends done;
     ///   kernel.<op>      a kernel command's (objects, head, route, grant, claim, reject): kernelOp
-    ///                    then kernelOpWrite — ends done with its answer, {status, type, body};
+    ///                    — ends done with its answer, {status, type, body};
     ///   kernel.sign      a signing thread's first: its request stated, `kernel/sign/<it>` — ends
     ///                    waiting for the answer from outside (`from: "door"`, then kernel.sign.end);
     ///   kernel.sign.end  the host's answer (the entry, admitted by signCheck) read — ends done with
     ///                    {frame, check: <the verdict>}, or failed (cant-do) when the kernel found
     ///                    the answer is not the instance's or the wallet answered its error.
     fn kernelStep(rt: *Runtime, a: std.mem.Allocator, thread: []const u8, method: []const u8, ctx: Ctx, tick: i64) !Ran {
-        const at = logm.stampOf(ctx.e.get("time")).?.ms();
-        const by = heads.By{ .thread = thread, .input = ctx.cid, .at = at };
         var said = program.Said.init(a);
         if (std.mem.eql(u8, method, "kernel.genesis")) {
-            const g = try rt.genesisStates(a, ctx, &said, tick);
+            try rt.genesisStates(a, ctx, &said, tick);
             const end = try rt.doneEnd(a, logm.requestFact());
-            try rt.genesisWrite(a, g, by);
             return .{ .stated = try saidItems(a, &said, &.{}, thread), .end = end };
         }
         if (std.mem.eql(u8, method, "kernel.sign")) {
@@ -2062,7 +2052,6 @@ pub const Runtime = struct {
         const row = (try rt.doorRow(a, door)) orelse return error.BadEntry;
         const done = try rt.kernelOp(a, op, payload, Value.bytesOf(door.get("principal")), ctx.cid, row, &said, tick);
         const end = try rt.doneEnd(a, try (try kernelAnswer(a, done)).value(a));
-        try rt.kernelOpWrite(a, op, done, by);
         return .{ .stated = try saidItems(a, &said, &.{}, thread), .end = end };
     }
 
@@ -2077,11 +2066,11 @@ pub const Runtime = struct {
         return items;
     }
 
-    /// The genesis's step (kernel.genesis), what can fail first: the record read and checked, the
-    /// system tree and an image's installed apps (`<app>/app`, the app records) found in the store,
-    /// and the starting grants, call permissions, kernel services and route table stated (`said`).
-    /// Nothing else written (genesisWrite, after the step's end). The genesis.
-    fn genesisStates(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, said: *program.Said, tick: i64) !Value {
+    /// The genesis's step (kernel.genesis): the record read and checked, the system tree and an
+    /// image's installed apps (`<app>/app`, the app records) found in the store, then stated
+    /// (`said`): the starting grants, call permissions, kernel services and route table, then the
+    /// system tree as `main` and each of `heads` (`kernel/head/<name>`, heads.zig). Nothing written.
+    fn genesisStates(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, said: *program.Said, tick: i64) !void {
         const gc = Value.cidOf(ctx.e.get("genesis")) orelse return error.BadEntry;
         const bytes = (try rt.store.bytes(rt.life.allocator(), gc)) orelse return error.NotFound;
         const g = cbor.decode(rt.life.allocator(), bytes) catch return error.Cbor;
@@ -2115,19 +2104,14 @@ pub const Runtime = struct {
         const rows = g.get("routes").?.array;
         for (rows) |r| _ = try dispatch.set(a, rt.store, said, tick, "add", r);
         rt.say("genesis: {s}, {d} routes, {d} grant{s}{s}", .{ Value.str(g.get("handle")).?, rows.len, granted, if (granted == 1) "" else "s", if (try grants.hasRoot(a, rt.store, said.pending(tick))) "" else " (no root)" });
-        return g;
-    }
-
-    /// The genesis's direct writes, its step body's last act: `main` → the system tree, then each of
-    /// `heads`.
-    fn genesisWrite(rt: *Runtime, a: std.mem.Allocator, g: Value, by: heads.By) !void {
+        // The system tree as `main`, then each of `heads` (an image's installed apps).
         if (Value.cidOf(g.get("tree"))) |tree| {
-            _ = try heads.advanceHead(a, rt.store, "main", tree, by);
+            _ = try heads.set(a, rt.store, said, tick, "main", tree);
             rt.say("genesis: main → {s} (system tree)", .{short(a, tree)});
         }
         if (g.get("heads")) |hs| for (hs.map) |h| {
             const root = Value.cidOf(h.value).?;
-            _ = try heads.advanceHead(a, rt.store, h.key, root, by);
+            _ = try heads.set(a, rt.store, said, tick, h.key, root);
             rt.say("genesis: {s} → {s}", .{ h.key, short(a, root) });
         };
     }
@@ -2374,7 +2358,6 @@ pub const Runtime = struct {
         random: syscalls.Entropy,
         /// The threads this step launched (a class's, `launch`; a signing thread, `sign`), in order.
         launched: std.array_list.Managed([]const u8),
-        moves: std.array_list.Managed([2][]const u8),
         children: std.array_list.Managed(Value),
         /// The program running now (the thread's, and under it each in-VM callee): its write scope.
         progs: std.array_list.Managed(Running),
@@ -2491,7 +2474,7 @@ pub const Runtime = struct {
     }
 
     /// 0.8.0: a step's log line is a summary, bounded by construction: each list (stated, launched,
-    /// moved, awaits) shows its first LINE_LIST_MAX and its count, the program's stderr its first
+    /// awaits) shows its first LINE_LIST_MAX and its count, the program's stderr its first
     /// LINE_TEXT_MAX bytes — the step's record holds them all.
     const LINE_LIST_MAX = 8;
     const LINE_TEXT_MAX = 2048;
@@ -2589,7 +2572,6 @@ pub const Runtime = struct {
             .input = try cbor.encode(a, input.value()),
             .random = syscalls.Entropy.seeded(origin, before orelse ""),
             .launched = .init(a),
-            .moves = .init(a),
             .children = .init(a),
             .progs = .init(a),
             .said = .init(a),
@@ -2689,12 +2671,10 @@ pub const Runtime = struct {
         }
         const errored = failure != null;
         const waiting = !errored and end_out == .wait;
-        // Q-T5: a failed step lands nothing — its launches, statements (its subscriptions among them) and head moves dropped.
+        // Q-T5: a failed step lands nothing — its launches and statements (its subscriptions and
+        // head moves among them) dropped.
         if (!errored) for (st.children.items) |c| {
             _ = try rt.store.put(a, c);
-        };
-        if (!errored) for (st.moves.items) |m| {
-            _ = try heads.advanceHead(a, rt.store, m[0], m[1], .{ .thread = origin, .input = ctx.cid, .at = at });
         };
 
         var ran = Ran{ .end = .null, .fuel = meter.used() };
@@ -2734,11 +2714,6 @@ pub const Runtime = struct {
         if (!errored and st.launched.items.len > 0) {
             try w.appendSlice(" · launched ");
             try shortList(w, a, st.launched.items);
-        }
-        if (!errored and st.moves.items.len > 0) {
-            try w.appendSlice(" · moved ");
-            for (st.moves.items[0..@min(st.moves.items.len, LINE_LIST_MAX)], 0..) |m, i| try w.print("{s}{s}→{s}", .{ if (i > 0) "," else "", m[0], short(a, m[1]) });
-            if (st.moves.items.len > LINE_LIST_MAX) try w.print(",… ({d} in all)", .{st.moves.items.len});
         }
         if (waiting) {
             try w.appendSlice(" · waits ");
@@ -2802,15 +2777,13 @@ pub const Runtime = struct {
     }
     // -------------------------------------------------- files by path (runtime stage B)
 
-    /// A head's value as the step sees it: its own moves first, newest first (a callee's write is
-    /// read by its caller in the same step), then the store's.
+    /// A head's value as the step sees it: its own statements first (a callee's write is read by its
+    /// caller in the same step), then the store's (heads.latest).
     fn stepHead(st: *StepState, name: []const u8) !?[]const u8 {
-        var i = st.moves.items.len;
-        while (i > 0) : (i -= 1) if (std.mem.eql(u8, st.moves.items[i - 1][0], name)) return st.moves.items[i - 1][1];
-        return heads.headTree(st.a, st.rt.store, name);
+        return heads.latest(st.a, st.rt.store, st.said.pending(st.tick), name);
     }
 
-    /// Where heads are read from for a path: a step (its own moves seen) or a store as it stands (a
+    /// Where heads are read from for a path: a step (its own statements seen) or a store as it stands (a
     /// check's, a read's, a kernel call's).
     const HeadsAt = union(enum) {
         step: *StepState,
@@ -2820,7 +2793,7 @@ pub const Runtime = struct {
             if (!heads.isHeadName(name)) return null;
             return switch (h) {
                 .step => |st| stepHead(st, name),
-                .store => |s| heads.headTree(a, s, name),
+                .store => |s| heads.latest(a, s, null, name),
             };
         }
         fn storeOf(h: HeadsAt) Store {
@@ -2948,8 +2921,9 @@ pub const Runtime = struct {
     /// app lists writes nothing, K1), the head `<app>/<head>` (never the install `<app>/app`, E7), at
     /// least one part of file path, each part a name (vfs.zig checkName). The head's tree as the step
     /// sees it (stepHead), or the empty tree for a new head; the folders made; the new tree committed
-    /// (only blocks not held are put) and the head's move kept on the step (`moves`): it lands with the
-    /// step's write, or not at all (a failed step moves no head).
+    /// (only blocks not held are put) and the head's move stated for the app by the kernel,
+    /// `kernel/head/<app>/<head>` → the new tree, in the step's `said` (heads.set: only when it
+    /// changes): it lands with the step's write, or not at all (a failed step moves no head).
     fn hWrite(imp: *program.Imports, path: []const u8, bytes: []const u8) program.Err!void {
         return writePath(imp, "write", path, bytes);
     }
@@ -3017,7 +2991,7 @@ pub const Runtime = struct {
             v.unlink(dir, last) catch |err| return fail(imp, v, what, path, err);
         }
         const new_root = v.commit() catch |err| return fail(imp, v, what, path, err);
-        try st.moves.append(.{ head, try a.dupe(u8, new_root) });
+        _ = heads.set(a, store, &st.said, st.tick, head, new_root) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failWith("store error");
     }
 
     /// A program running in a step (the thread's, or an in-VM callee): its record, the record's

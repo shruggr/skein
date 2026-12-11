@@ -53,6 +53,7 @@ const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
 const logm = @import("log.zig");
+const heads = @import("heads.zig");
 const runner = @import("runner.zig");
 const scheduler = @import("scheduler.zig");
 const storem = @import("store.zig");
@@ -395,7 +396,7 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     };
     if (eq(u8, op, "head")) {
         const name = Value.str(v) orelse return error.BadRequest;
-        return reply(a, cbor.optCid(try s.headTree(a, name)) orelse .null, null, null);
+        return reply(a, cbor.optCid(try heads.latest(a, s, null, name)) orelse .null, null, null);
     }
     if (eq(u8, op, "genesis")) return reply(a, logm.genesisOf(a, s) catch .null, null, null);
     if (eq(u8, op, "check")) {

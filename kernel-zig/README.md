@@ -1,7 +1,7 @@
 # kernel-zig
 
 The skein kernel in Zig: the block store, the input log, the index (ordered keys beside the
-blocks), the scheduler, the kernel's tables (objects, heads) and its facts (the
+blocks), the scheduler, the kernel's table (objects) and its facts (the heads,
 grants, the claim and the route table among them), the WASI preview1 imports and the `skein` imports. It builds for `wasm32-freestanding`: the wasm
 kernel the Go host embeds (gohost/kernelwasm), its engine and store the host's imports. Its unit
 tests run natively, programs on wasmtime's C API, stores in memory. The same log gives the same
@@ -36,8 +36,8 @@ for the next writer.
 The row's handler runs directly — an app's
 class (the request's thread) or a kernel operation (objects, head, route, grant, claim, sign; reject only in the chain instance) that
 returns data. A kernel step (`kernel.<op>`, `kernel.genesis`, `kernel.commit`, `kernel.sign`) lists
-what it states as an app step does (`program.Said`) and reads it first; what can fail comes first —
-its reads, its statements, its answer and its end — and its direct writes last: a head moved. THE STEP MODEL (format 26): a thread is a kernel-held object of a CLASS, fields and
+what it states as an app step does (`program.Said`) and reads it first — its reads, its statements
+(a head moved among them: `kernel/head/<name>`), its answer and its end; it writes nothing directly. THE STEP MODEL (format 26): a thread is a kernel-held object of a CLASS, fields and
 methods; a STEP is one method run over ONE arrival — input `{kind: "step", class, method, fields?,
 arrival: {at, request | firing | launched | continuation}, self: {handle, identity}}`, output
 `{fields: bytes, next: {done: value} | {wait: [thread CIDs], method}}`. A wait's method runs once
@@ -134,8 +134,7 @@ replayed like any other field.
   again, and every recomputed update — its fuel included — is verified
   against the chain.
 - **The field**: every update that ends a step (`finished`, `errored`,
-  `waiting`) has `fuel` (an integer); `running` updates have none, nor do
-  head chains. A step that failed before running wasm
+  `waiting`) has `fuel` (an integer); `running` updates have none. A step that failed before running wasm
   records `fuel: 0`.
 - **The limit**: `fuelPerStep` in the genesis's `defaults` (a decimal
   string, as every default is; `src/runtime/log.ts` `DEFAULTS` gives
@@ -199,8 +198,10 @@ imports in `program.zig`):
   `<first>/<second>` when it exists, else `<first>`, whose value is a git tree or an app record's
   `tree` (so `<app>/app/etc/app.json` is the install's manifest); another value fails "<head> is not a
   file tree". A write goes to the head `<app>/<second part>` of the writing app only (at least three
-  parts; never `<app>/app`), folders made as needed; it lands with the step (`StepState.moves`, the
-  update's `heads`), and the step and its in-VM callees read it at once (`scheduler.zig` "files").
+  parts; never `<app>/app`), folders made as needed; the kernel states the head's move for the app,
+  `kernel/head/<app>/<head>` → the new tree, in the step's statements (only when the tree changes;
+  `heads.zig`), so it lands with the step, and the step and its in-VM callees read it at once
+  (`scheduler.zig` "files").
   A failing step's writes are dropped with it. A kernel call (a check, a read) writes nothing.
 - **Facts** (runtime stage B, objects): a fact is a name and a content. `state(msg, len, out, cap)`
   (was `emit`) takes the map `{event: <name>, …}`; its content is the map without `event` (no `kind`,
@@ -328,13 +329,13 @@ The loader itself is host code (`src/host/boot.ts`, `packet.ts`;
 docs/BOOTSTRAP.md). The kernel adds only this:
 
 - **genesis `tree?`** (`log.zig`): a git-raw CID, the system tree the loader
-  pre-filled. Processing the genesis (`scheduler.zig`) sets the head `main` to
-  it. The head update names the genesis's thread, and the
+  pre-filled. Processing the genesis (`scheduler.zig`) states the head `main`
+  (`kernel/head/main` → it) in the genesis's step, after its routes; the
   genesis is refused if the tree is not in the store.
 - **genesis `heads?`** (#141, `log.zig`): `{<head name>: <record CID>}`, the
   heads of an image's installed apps (`<app>/app`, `reads`), their records
-  pre-filled by the loader. Processing the genesis advances each, after
-  `main`, under the genesis's thread; refused if a record is not in
+  pre-filled by the loader. Processing the genesis states each
+  (`kernel/head/<name>`), after `main`, in the genesis's step; refused if a record is not in
   the store, and a genesis naming `main`, `claim` or `grants` there is
   malformed. No format bump: a genesis without it reads as before.
 - **genesis `owner?`** (#89, `log.zig`): an image names no owner. Its
@@ -371,9 +372,7 @@ The store is a key→bytes map of blocks, one pointer — `log` (the log's tip; 
 
 | map | key → value | answers |
 |---|---|---|
-| `chains` (`c`) | origin → {tip, seq} | the tips of the head chains (threads and the route table are no chains: their steps and rows are facts) |
-| `heads` (`h`) | name → tree | `head` |
-| `events` (`v`) | name ‖ 0 ‖ tick ‖ i → content | the facts, by name and version: every step (`kernel/step`, `kernel/thread/<T>`), and every statement — `kernel/request`, `kernel/unique`, `kernel/taken`, `kernel/await`, `kernel/sign`, `kernel/srv`, `kernel/on`, an app's |
+| `events` (`v`) | name ‖ 0 ‖ tick ‖ i → content | the facts, by name and version: every step (`kernel/step`, `kernel/thread/<T>`), and every statement — `kernel/request`, `kernel/unique`, `kernel/taken`, `kernel/await`, `kernel/sign`, `kernel/srv`, `kernel/on`, `kernel/head/<name>` (a head: what it names now is its latest, `head`), an app's |
 | `meta` (`m`) | "format" → the format | the index's format |
 
 A thread's state is its latest `kernel/thread/<T>`; the instance's clock is the latest
@@ -605,7 +604,7 @@ still open them.
 | `store.zig`, `sqlite.zig`, `sqlite_store.zig` | the store interface; the SQLite file as blocks, pointers and the index keys (an older format refused, nothing of it read) |
 | `any_store.zig`, `migrate.zig` | either backend for serve and the tools (a SQLite file or a RocksDB set; an `lmdb:` spec refused); `skein-kernel migrate` (a file into a RocksDB set) |
 | `rocksdb_store.zig`, `host.zig` | the one-process kernel (#158): the RocksDB backend (a set of one database, its gate, a call's committed `View`); `skein-kernel host` (the I/O thread, the worker pool and run queue, the host-read socket) |
-| `index.zig` | the index as ordered keys beside the log (format 27: the maps `c`, `h`, `v`, `m`; every step a fact under `kernel/step` and `kernel/thread/<T>`; the one pointer `log`; the one guard, the latest `kernel/step`) |
+| `index.zig` | the index as ordered keys beside the log (format 27: the maps `v`, `m`; every head a fact `kernel/head/<name>`; every step a fact under `kernel/step` and `kernel/thread/<T>`; the one pointer `log`; the one guard, the latest `kernel/step`) |
 | `log.zig`, `heads.zig`, `dispatch.zig`, `programs.zig`, `syscalls.zig` | `log.ts`, `records.ts`, `heads.ts`, the dispatch table (#77; `src/runtime/dispatch.ts` reads it), `programs.ts`, `syscalls.ts` |
 | `engine.zig`, `engine_wasmtime.zig` | the engine interface; wasmtime behind compile/run/one host callback; traps in classes every engine can report (`Trap`); the fuel meter (#5) |
 | `engine_host.zig`, `wasm_store.zig`, `wasm.zig`, `wasm_fuel.zig` | the wasm kernel the Go host embeds: the host's engine, the host's stores, preview1 only, the exported ABI, fuel by instrumentation |

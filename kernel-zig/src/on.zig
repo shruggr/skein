@@ -108,7 +108,7 @@ pub fn handlerOf(a: std.mem.Allocator, h: []const u8, app: []const u8, programs:
 pub fn programsOf(a: std.mem.Allocator, s: Store, app: []const u8) !?Value {
     const head = try std.fmt.allocPrint(a, "{s}/app", .{app});
     if (!heads.isHeadName(head)) return null;
-    const root = (try heads.headTree(a, s, head)) orelse return null;
+    const root = (try heads.latest(a, s, null, head)) orelse return null;
     const ar = s.getOpt(a, root) orelse return null;
     if (!std.mem.eql(u8, Value.str(ar.get("kind")) orelse "", "app")) return null;
     return ar.get("programs");

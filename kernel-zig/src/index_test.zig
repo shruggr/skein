@@ -1,4 +1,4 @@
-// index.zig over an in-memory backend: the chains (heads, the route table, `on`) and the steps (stage
+// index.zig over an in-memory backend: the steps (stage
 // S2: each stated under `kernel/step` and `kernel/thread/<T>`, its statements beside it), the two
 // writes, the one guard, a write's own reads, and a rebuild that comes to the same keys.
 const std = @import("std");
@@ -150,21 +150,7 @@ fn step(a: std.mem.Allocator, s: storem.Store, t: []const u8, in: []const u8, it
     return s.stepPut(a, m.value());
 }
 
-/// A head's chain opening and an update moving it to `tree`.
-fn headOrigin(a: std.mem.Allocator, name: []const u8) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("kind", cbor.string("head"));
-    try m.put("name", cbor.string(name));
-    return m.value();
-}
-fn headUpd(a: std.mem.Allocator, at: i64, tree: []const u8) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("at", cbor.int(at));
-    try m.put("tree", cbor.cidv(tree));
-    return m.value();
-}
-
-test "index: chains (a head's) and steps — a commit writes the write's keys; the latest step is the last `kernel/step`; a reopened index reads the same" {
+test "index: steps — a commit writes the write's keys; the latest step is the last `kernel/step`; a reopened index reads the same" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -176,15 +162,6 @@ test "index: chains (a head's) and steps — a commit writes the write's keys; t
     const s = ix.store();
 
     const env = try cbor.cidOfValue(a, cbor.string("an envelope"));
-    const h = try s.chainOpen(a, try headOrigin(a, "x/main"));
-    const tree1 = try putV(s, a, cbor.string("tree 1"));
-    const tree2 = try putV(s, a, cbor.string("tree 2"));
-    _ = try s.chainAppend(a, h, try headUpd(a, 11, tree1));
-    const u = try s.chainAppend(a, h, try headUpd(a, 12, tree2));
-    try std.testing.expectEqualSlices(u8, u, (try s.chainTip(a, h)).?);
-    try std.testing.expectEqualSlices(u8, tree2, (try s.headTree(a, "x/main")).?);
-    try std.testing.expectError(error.NotFound, s.chainAppend(a, env, try headUpd(a, 1, tree1)));
-    try std.testing.expectError(error.NoAt, s.chainAppend(a, h, .{ .map = &.{} }));
 
     // Two threads' steps: ticks 1, 2, 3, in the order put, whichever thread.
     const t1 = try putV(s, a, try thread(a, 10, "a"));
@@ -221,8 +198,6 @@ test "index: chains (a head's) and steps — a commit writes the write's keys; t
     const ix3 = try index.Index.init(gpa, mem.backend(), false);
     defer ix3.deinit();
     try std.testing.expect(!try ix3.load());
-    try std.testing.expectEqualSlices(u8, u, (try ix3.store().chainTip(a, h)).?);
-    try std.testing.expectEqualSlices(u8, tree2, (try ix3.store().headTree(a, "x/main")).?);
     const l = (try ix3.store().latestStep(a)).?;
     try std.testing.expectEqual(@as(i64, 3), l.tick);
     try std.testing.expectEqualSlices(u8, s3.cid, l.cid);
@@ -619,14 +594,7 @@ test "index (stage S2, the one guard): every write holds the latest `kernel/step
     try std.testing.expectEqualSlices(u8, e0, fresh2.ptr().?);
 }
 
-/// A head chain's update leaving the head naming no tree.
-fn headNone(a: std.mem.Allocator, at: i64) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("at", cbor.int(at));
-    return m.value();
-}
-
-test "index: a write's own reads — the overlay over the store's keys: a put, a delete, ranges forward and reverse, a limit; rolled back, the store's" {
+test "index: a write's own reads — the overlay over the store's keys: a put, ranges forward and reverse, a limit; rolled back, the store's" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -635,23 +603,15 @@ test "index: a write's own reads — the overlay over the store's keys: a put, a
     const ix = try index.Index.init(std.testing.allocator, mem.backend(), false);
     defer ix.deinit();
     const s = ix.store();
-    // Five steps committed, each stating x/a; two heads naming trees.
+    // Five steps committed, each stating x/a.
     const t = try putV(s, a, try thread(a, 1, "t"));
     const e = try entry(a, s, 1);
     var vs: [6][]u8 = undefined;
     for (&vs, 0..) |*v, i| v.* = try putV(s, a, try evRec(a, "a", @intCast(i)));
     for (vs[0..5]) |v| _ = try step(a, s, t, e, &.{item("x/a", v)});
-    const h1 = try s.chainOpen(a, try headOrigin(a, "x/h1"));
-    const h2 = try s.chainOpen(a, try headOrigin(a, "x/h2"));
-    _ = try s.chainAppend(a, h1, try headUpd(a, 1, vs[0]));
-    _ = try s.chainAppend(a, h2, try headUpd(a, 2, vs[1]));
     try s.commit();
-    // This write: a sixth step (keys put); x/h1 left naming none (a key deleted), x/h2 moved.
+    // This write: a sixth step (keys put).
     _ = try step(a, s, t, e, &.{item("x/a", vs[5])});
-    _ = try s.chainAppend(a, h1, try headNone(a, 3));
-    _ = try s.chainAppend(a, h2, try headUpd(a, 4, vs[2]));
-    try std.testing.expect((try s.headTree(a, "x/h1")) == null);
-    try std.testing.expectEqualSlices(u8, vs[2], (try s.headTree(a, "x/h2")).?);
     // The latest (a reverse read) is the write's; a limit and `after` read over both.
     try std.testing.expectEqualSlices(u8, vs[5], (try s.events(a, .{ .name = "x/a", .latest = true }))[0].record);
     const all = try s.events(a, .{ .name = "x/a" });
@@ -663,8 +623,6 @@ test "index: a write's own reads — the overlay over the store's keys: a put, a
     s.rollback();
     try std.testing.expectEqual(@as(usize, 5), (try s.events(a, .{ .name = "x/a" })).len);
     try std.testing.expectEqualSlices(u8, vs[4], (try s.events(a, .{ .name = "x/a", .latest = true }))[0].record);
-    try std.testing.expectEqualSlices(u8, vs[0], (try s.headTree(a, "x/h1")).?);
-    try std.testing.expectEqualSlices(u8, vs[1], (try s.headTree(a, "x/h2")).?);
 }
 
 test "index (stage S2): rebuildStart clears the keys in one write, `log` kept, no step held; the entries' steps stated again, each write its own, come to the same keys; a writer opened midway finds the latest step" {

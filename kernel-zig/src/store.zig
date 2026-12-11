@@ -1,4 +1,4 @@
-// The store interface the kernel sees: blocks, chains, the input log, the
+// The store interface the kernel sees: blocks, the facts, the input log, the
 // live worklist. One implementation (index.zig): the index as ordered keys
 // beside the log, over a key→bytes backend with named pointers — the host's
 // store (wasm_store.zig) in the wasm kernel, in memory in the tests. Everything
@@ -85,10 +85,6 @@ pub const VTable = struct {
     bytes: *const fn (ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8,
     has: *const fn (ctx: *anyopaque, cid: []const u8) anyerror!bool,
     putBlock: *const fn (ctx: *anyopaque, cid: []const u8, bytes: []const u8) anyerror!void,
-    chainOpen: *const fn (ctx: *anyopaque, a: std.mem.Allocator, origin: Value) anyerror![]u8,
-    chainAppend: *const fn (ctx: *anyopaque, a: std.mem.Allocator, origin: []const u8, body: Value) anyerror![]u8,
-    /// null: no such chain (NotFound).
-    chainTip: *const fn (ctx: *anyopaque, a: std.mem.Allocator, origin: []const u8) anyerror!?[]u8,
     logAppend: *const fn (ctx: *anyopaque, a: std.mem.Allocator, entry: Value) anyerror!AppendResult,
     logTip: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8,
     /// Stage S2: a step stated — its record put, and stated under `kernel/step` and
@@ -99,8 +95,6 @@ pub const VTable = struct {
     latestStep: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror!?StepAt,
     /// The first step's record (the genesis is the first step), or null: none.
     firstStep: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8,
-    /// The tree a named head names, or null if it never moved.
-    headTree: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8,
     /// THE WRITE (index.zig commit): the blocks, the entry saved and the steps stated since the last
     /// commit, all or nothing, held to the one guard (the latest `kernel/step` this writer read is
     /// still the latest: else error.ConditionLost) and, a write that saves an entry, to `log` (another
@@ -153,15 +147,6 @@ pub const Store = struct {
         try s.putBlock(blk.cid, blk.bytes);
         return blk.cid;
     }
-    pub fn chainOpen(s: Store, a: std.mem.Allocator, origin: Value) ![]u8 {
-        return s.vt.chainOpen(s.ctx, a, origin);
-    }
-    pub fn chainAppend(s: Store, a: std.mem.Allocator, origin: []const u8, body: Value) ![]u8 {
-        return s.vt.chainAppend(s.ctx, a, origin, body);
-    }
-    pub fn chainTip(s: Store, a: std.mem.Allocator, origin: []const u8) !?[]u8 {
-        return s.vt.chainTip(s.ctx, a, origin);
-    }
     pub fn logAppend(s: Store, a: std.mem.Allocator, entry: Value) !AppendResult {
         return s.vt.logAppend(s.ctx, a, entry);
     }
@@ -176,9 +161,6 @@ pub const Store = struct {
     }
     pub fn firstStep(s: Store, a: std.mem.Allocator) !?[]u8 {
         return s.vt.firstStep(s.ctx, a);
-    }
-    pub fn headTree(s: Store, a: std.mem.Allocator, name: []const u8) !?[]u8 {
-        return s.vt.headTree(s.ctx, a, name);
     }
     pub fn commit(s: Store) !void {
         return s.vt.commit(s.ctx);

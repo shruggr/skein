@@ -58,8 +58,9 @@
 //             tree?: <git tree>, heads?: {<head name>: <record cid>}}
 //            When the genesis is processed its step states `grants`, `calls` and `services`
 //            (grants.zig: `kernel/grant/…`, `kernel/call/…`, `kernel/service/…`) and each of `routes`
-//            (dispatch.zig: `kernel/route/…`, the starting route table); then `tree` → head `main`
-//            and each of `heads` (an image's installed apps, `<app>/app`). Who builds the image
+//            (dispatch.zig: `kernel/route/…`, the starting route table); then `tree` as the head
+//            `main` and each of `heads` (an image's installed apps, `<app>/app`), each the kernel's
+//            fact `kernel/head/<head name>` (heads.zig). Who builds the image
 //            decides what the starting table holds. Gone (refused): domain (format 18: the host's
 //            domain and network are no instance's facts), owner, root, roles, programs, middleware,
 //            scopes, peers, addressBook, names, collect, dispatch, feeds, resolveOrigin,
@@ -194,6 +195,16 @@ pub fn serviceFactName(a: std.mem.Allocator, caller: []const u8, service: []cons
 /// Stage S4: the claim's kernel step states `kernel/claim` → a link to the claim's entry (its
 /// sender, the claimant, is the entry's `door.principal`; its body, the request's).
 pub const CLAIM_FACT = "kernel/claim";
+
+/// Heads (heads.zig): what a head names (a file tree, an app's install record, …) is a fact the kernel
+/// states under its own name, `kernel/head/<head name>` → a link to it — the head's name as it is
+/// (heads.isHeadName: no space or NUL), stated by the step that moves it, only when it changes.
+pub const HEAD_FACTS = "kernel/head/";
+
+/// `kernel/head/<head name>`.
+pub fn headFactName(a: std.mem.Allocator, name: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ HEAD_FACTS, name });
+}
 
 /// A subscription (on.zig) is a fact the step that called `on` / `off` stated:
 /// `kernel/on/<fact name, hex>/<app, hex>/<role, hex>/<fn, hex>`, its content {on: bool}. Every
@@ -577,8 +588,9 @@ pub fn isGenesis(x: ?Value) bool {
         for (d.map) |e| if (e.value != .string) return false;
     }
     if (g.get("tree")) |t| if (Value.cidOf(t) == null or cidm.codecOf(Value.cidOf(t).?) != cidm.GIT_RAW) return false;
-    // An image's installed apps (#141): {<head name>: <record CID>}, each head advanced when the genesis is
-    // processed. Not `main` (the tree's), `claim` or `grants` (names the kernel keeps).
+    // An image's installed apps (#141): {<head name>: <record CID>}, each head stated
+    // (`kernel/head/<head name>`) when the genesis is processed. Not `main` (the tree's), `claim` or
+    // `grants` (reserved names).
     if (g.get("heads")) |hs| {
         if (!isCidMap(hs)) return false;
         for (hs.map) |e| {

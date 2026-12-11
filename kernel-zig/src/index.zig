@@ -6,10 +6,6 @@
 // are prefix-free in binary, so concatenations of them split unambiguously; strings are
 // uvarint-length-prefixed). The value is dag-cbor (null for the maps that only hold keys):
 //
-//   c chains    origin                     → {tip, seq}          (the tip of each head chain; threads
-//                                                                and the route table are no chains:
-//                                                                their steps and rows are facts)
-//   h heads     name                       → tree CID            (named heads)
 //   v events    name ‖ 0 ‖ tick ‖ i        → content CID         (the facts: every statement, keyed by
 //                                                                its name (raw bytes, then a 0) and its
 //                                                                version — the tick of the step that
@@ -19,7 +15,9 @@
 //                                                                `kernel/thread/<T>`; 1, 2, … its
 //                                                                `stated`, in order); the value links the
 //                                                                content, so one content under many names
-//                                                                is one block)
+//                                                                is one block; heads, grants, routes,
+//                                                                subscriptions are facts like any:
+//                                                                no other map)
 //   m meta      "format"                   → 27                  (this index's format)
 //
 // Every map is a function of the log: two runtimes
@@ -137,27 +135,23 @@ pub fn rowsDigest(rows: []const KV) [32]u8 {
 pub const Row = struct { key: []const u8, value: Value };
 
 pub const Map = enum(u8) {
-    chains,
-    heads,
     events,
     meta,
 
     /// The map's tag: the first byte of each of its keys.
     pub fn tag(m: Map) u8 {
         return switch (m) {
-            .chains => 'c',
-            .heads => 'h',
             .events => 'v',
             .meta => 'm',
         };
     }
 };
 
-/// The store format this kernel writes (see the header): the maps `c`, `h`, `v`, `m`; every
+/// The store format this kernel writes (see the header): the maps `v`, `m`; every
 /// step stated under `kernel/step` and `kernel/thread/<T>` at its version (tick, 0), its statements
 /// at (tick, 1, 2, …) — the commit step's `kernel/request`, `kernel/unique`, `kernel/taken`, a wait's
-/// `kernel/await/<S>`; `c` the tips of the head chains only; an app's files git
-/// trees at heads `<app>/<head>`; the one pointer `log`. A store in any other format is refused
+/// `kernel/await/<S>`, a head's `kernel/head/<name>` (an app's files git trees at heads
+/// `<app>/<head>`); the one pointer `log`. A store in any other format is refused
 /// (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
 pub const FORMAT: i64 = 27;
 
@@ -424,13 +418,6 @@ pub const Index = struct {
         try out.appendSlice(&b);
     }
 
-    fn strKey(out: *std.array_list.Managed(u8), s: []const u8) !void {
-        var v: u64 = s.len;
-        while (v >= 0x80) : (v >>= 7) try out.append(@as(u8, @truncate(v)) | 0x80);
-        try out.append(@truncate(v));
-        try out.appendSlice(s);
-    }
-
     fn cat(a: std.mem.Allocator, parts: anytype) ![]u8 {
         var out = std.array_list.Managed(u8).init(a);
         inline for (parts) |p| {
@@ -453,12 +440,6 @@ pub const Index = struct {
         return k;
     }
 
-    fn mapGet(ix: *Index, a: std.mem.Allocator, m: Map, key: []const u8) !?Value {
-        const k = try fullKey(a, m, key);
-        if (ix.overlay.get(k)) |ov| return if (ov) |b| try cbor.decode(a, b) else null;
-        const b = (try ix.backend.vt.keyGet(ix.backend.ctx, a, k)) orelse return null;
-        return try cbor.decode(a, b);
-    }
     fn mapSet(ix: *Index, m: Map, key: []const u8, v: ?Value) !void {
         const oa = ix.ov_arena.allocator();
         const k = try fullKey(oa, m, key);
@@ -467,9 +448,6 @@ pub const Index = struct {
     }
     fn mapPut(ix: *Index, m: Map, key: []const u8, v: Value) !void {
         return ix.mapSet(m, key, v);
-    }
-    fn mapDel(ix: *Index, m: Map, key: []const u8) !void {
-        return ix.mapSet(m, key, null);
     }
 
     /// The least key after every key `p` starts (null: none — p is empty or all 0xff).
@@ -543,39 +521,9 @@ pub const Index = struct {
         return @bitCast(std.mem.readInt(u64, b, .big) ^ (1 << 63));
     }
 
-    fn isKind(v: Value, k: []const u8) bool {
-        return std.mem.eql(u8, Value.str(v.get("kind")) orelse return false, k);
-    }
-
     fn optEq(x: ?[]const u8, y: ?[]const u8) bool {
         if (x == null or y == null) return x == null and y == null;
         return std.mem.eql(u8, x.?, y.?);
-    }
-
-    fn headKey(a: std.mem.Allocator, name: []const u8) ![]u8 {
-        var k = std.array_list.Managed(u8).init(a);
-        try strKey(&k, name);
-        return k.items;
-    }
-
-    fn moveHead(ix: *Index, a: std.mem.Allocator, o: Value, tip: Value) !void {
-        const name = Value.str(o.get("name")) orelse return;
-        const k = try headKey(a, name);
-        if (Value.cidOf(tip.get("tree"))) |t| try ix.mapPut(.heads, k, .{ .cid = t }) else try ix.mapDel(.heads, k);
-    }
-
-    fn chainValue(a: std.mem.Allocator, tip: []const u8, seq: i64) !Value {
-        var m = cbor.MapBuilder.init(a);
-        try m.put("tip", .{ .cid = tip });
-        try m.put("seq", cbor.int(seq));
-        return m.value();
-    }
-
-    /// register(): the chain at its origin. false if already there.
-    fn register(ix: *Index, a: std.mem.Allocator, cid: []const u8) !bool {
-        if (try ix.mapGet(a, .chains, cid) != null) return false;
-        try ix.mapPut(.chains, cid, try chainValue(a, cid, 0));
-        return true;
     }
 
     /// A version as the event index orders it: tick ‖ i (numbers as every map's).
@@ -694,13 +642,6 @@ pub const Index = struct {
         return out;
     }
 
-    /// move(): the chain's tip is now `tip` (at `seq`); the maps that follow tips follow.
-    fn move(ix: *Index, a: std.mem.Allocator, origin: []const u8, o: Value, old_tip: []const u8, tip: []const u8, seq: i64) !void {
-        try ix.mapPut(.chains, origin, try chainValue(a, tip, seq));
-        if (std.mem.eql(u8, old_tip, tip)) return;
-        if (isKind(o, "head")) try ix.moveHead(a, o, try ix.blockValue(a, tip));
-    }
-
     // ------------------------------------------------------------ the Store
 
     pub fn store(ix: *Index) storem.Store {
@@ -711,15 +652,11 @@ pub const Index = struct {
         .bytes = bytesFn,
         .has = hasFn,
         .putBlock = putBlockFn,
-        .chainOpen = chainOpenFn,
-        .chainAppend = chainAppendFn,
-        .chainTip = chainTipFn,
         .logAppend = logAppendFn,
         .logTip = logTipFn,
         .stepPut = stepPutFn,
         .latestStep = latestStepFn,
         .firstStep = firstStepFn,
-        .headTree = headTreeFn,
         .commit = commitFn,
         .rollback = rollbackFn,
         .reload = reloadFn,
@@ -813,37 +750,6 @@ pub const Index = struct {
         return ix.backend.vt.put(ix.backend.ctx, cid, b);
     }
 
-    fn chainOpenFn(ctx: *anyopaque, a: std.mem.Allocator, origin: Value) anyerror![]u8 {
-        const ix = self(ctx);
-        const cid = try ix.putValue(a, origin);
-        _ = try ix.register(ix.scratch(), cid);
-        return cid;
-    }
-
-    fn chainAppendFn(ctx: *anyopaque, a: std.mem.Allocator, origin: []const u8, body: Value) anyerror![]u8 {
-        const ix = self(ctx);
-        const s = ix.scratch();
-        const row = (try ix.mapGet(s, .chains, origin)) orelse return error.NotFound;
-        const tip = Value.cidOf(row.get("tip")).?;
-        const seq: i64 = @intCast((Value.intOf(row.get("seq")) orelse 0) + 1);
-        if (!Value.isNumber(body.get("at"))) return error.NoAt;
-        var m = cbor.MapBuilder.init(a);
-        for (body.map) |e| try m.put(e.key, e.value);
-        try m.put("origin", .{ .cid = origin });
-        try m.put("prev", .{ .cid = tip });
-        try m.put("seq", .{ .int = seq });
-        const update = m.value();
-        const cid = try ix.putValue(a, update);
-        try ix.move(s, origin, try ix.blockValue(s, origin), tip, cid, seq);
-        return cid;
-    }
-
-    fn chainTipFn(ctx: *anyopaque, a: std.mem.Allocator, origin: []const u8) anyerror!?[]u8 {
-        const ix = self(ctx);
-        const row = (try ix.mapGet(ix.scratch(), .chains, origin)) orelse return null;
-        return try a.dupe(u8, Value.cidOf(row.get("tip")).?);
-    }
-
     /// The next entry, into the write (not saved here: the write's commit saves it — a COMMIT's
     /// write 1): it extends the tip (its `prev`, its time not before the tip's), else refused.
     fn logAppendFn(ctx: *anyopaque, a: std.mem.Allocator, entry: Value) anyerror!storem.AppendResult {
@@ -878,13 +784,6 @@ pub const Index = struct {
     fn logTipFn(ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8 {
         const ix = self(ctx);
         return if (ix.pos.tip.get()) |t| try a.dupe(u8, t) else null;
-    }
-
-    fn headTreeFn(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
-        const ix = self(ctx);
-        const s = ix.scratch();
-        const v = (try ix.mapGet(s, .heads, try headKey(s, name))) orelse return null;
-        return try a.dupe(u8, v.cid);
     }
 
     fn commitFn(ctx: *anyopaque) anyerror!void {

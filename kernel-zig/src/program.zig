@@ -60,9 +60,10 @@
 //   list(path, len, out, cap) → n  a directory's entries the same way: dag-cbor [{name, kind: "file" |
 //                                  "dir", size}] (size: a file's length; 0 for a directory)
 //   write(path, len, data, len) → 0   a file at "<the calling app>/<head>/<file path…>": the head
-//                                  `<app>/<head>` (never `<app>/app` or `grants`) moves to a tree with
-//                                  the file, the folders made; it lands with the step's write, or
-//                                  not at all. A step and its in-VM callees only
+//                                  `<app>/<head>` (never `<app>/app`; `grants` a reserved name)
+//                                  moves to a tree with the file, the folders made: the kernel states
+//                                  `kernel/head/<app>/<head>` → the tree (heads.zig); it lands with the
+//                                  step's write, or not at all. A step and its in-VM callees only
 //   remove(path, len) → 0          the file at such a path goes (none there: an error)
 //   on(name, len, fn, fn_len) → 0  (0.5.2) subscribe: the class `fn` ("<role>.<class>", or
 //                                  "<class>" for an app with one program) of the calling app is

@@ -95,7 +95,6 @@ test "entropy stream and the fixed CIDs" {
     try std.testing.expectEqualSlices(u8, try unhex(a, e.get("bytes").?.string), &buf);
 
     const c = f.object.get("cids").?.object;
-    try std.testing.expectEqualStrings(c.get("headMain").?.string, try cidm.format(a, try @import("heads.zig").headOrigin(a, "main")));
     try std.testing.expectEqualStrings(c.get("emptyTree").?.string, try cidm.format(a, (try @import("tree.zig").hashTree(a, &.{})).cid));
 }
 

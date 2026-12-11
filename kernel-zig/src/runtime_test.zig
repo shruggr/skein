@@ -12,6 +12,7 @@ const scheduler = @import("scheduler.zig");
 const doorm = @import("door.zig");
 const grants = @import("grants.zig");
 const logm = @import("log.zig");
+const program = @import("program.zig");
 const tree = @import("tree.zig");
 const Store = @import("store.zig").Store;
 const storem = @import("store.zig");
@@ -959,8 +960,8 @@ const World = struct {
         return out.committed;
     }
 
-    fn head(w: *World, name: []const u8) !?[]u8 {
-        return w.store().headTree(w.a(), name);
+    fn head(w: *World, name: []const u8) !?[]const u8 {
+        return heads.latest(w.a(), w.store(), null, name);
     }
 
     /// Runtime stage B: the file at `path` as the kernel reads it (its `read`, through a kernel
@@ -2136,8 +2137,11 @@ test "stage S4: the genesis's step states its grants (role order, keys as listed
     const last = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?;
     try testing.expectEqualStrings("kernel.genesis", Value.str(last.rec.get("method")).?);
     const st = last.rec.get("stated").?.array;
-    // Its grants, then (stage S5) its routes.
-    try testing.expectEqual(2 + (try startRows(a)).len, st.len);
+    // Its grants, then (stage S5) its routes, then (heads as facts) its image's installed app:
+    // `kernel/head/next/app` → the app record (this genesis has no system tree).
+    try testing.expectEqual(2 + (try startRows(a)).len + 1, st.len);
+    try testing.expectEqualStrings("kernel/head/next/app", logm.itemOf(st[st.len - 1]).?.name);
+    try testing.expectEqualSlices(u8, (try w.head("next/app")).?, logm.itemOf(st[st.len - 1]).?.value);
     try testing.expectEqualStrings(try logm.grantFactName(a, "root", &kk().root.public), logm.itemOf(st[0]).?.name);
     try testing.expectEqualStrings(try logm.grantFactName(a, "next.admin", &kk().admin.public), logm.itemOf(st[1]).?.name);
     try testing.expect(try grants.hasRoot(a, w.store(), null));
@@ -3509,12 +3513,18 @@ test "T1 (G4, Q-T3): a wait is the step's output — the step's emits and launch
     // The wait names the launched thread; the head `resumed` moves is moved by the second step only.
     try testing.expectEqualSlices(u8, Value.cidOf(u[0].get("launched").?.array[0]).?, Value.cidOf(u[0].get("end").?.get("continue").?.get("wait").?.array[0]).?);
     try testing.expectEqualStrings("resumed", Value.str(u[0].get("end").?.get("continue").?.get("method")).?);
-    // The head's move names who made it: the thread and the entry of the second step (G4: the
-    // attribution a head update carries, {thread, input}).
-    const hu = (try w.store().get(a, (try w.store().chainTip(a, try heads.headOrigin(a, "next/after-await"))).?)).?;
-    try testing.expectEqualSlices(u8, c.thread.?, Value.cidOf(hu.get("thread")).?);
-    try testing.expectEqualSlices(u8, Value.cidOf(u[1].get("in")).?, Value.cidOf(hu.get("input")).?);
-    try testing.expectEqualStrings("next", Value.str(hu.get("owner")).?);
+    // The head's move is a fact the second step stated (`kernel/head/next/after-await`): its
+    // version the second step's tick, so who made it is that step (G4: its thread and its entry).
+    const hf = try w.store().events(a, .{ .name = try logm.headFactName(a, "next/after-await") });
+    try testing.expectEqual(@as(usize, 1), hf.len);
+    const tr = try w.store().events(a, .{ .name = try logm.threadFactName(a, c.thread.?) });
+    try testing.expectEqual(tr[2].version.tick, hf[0].version.tick);
+    var named = false;
+    for (u[1].get("stated").?.array) |x| if (std.mem.eql(u8, Value.str(x.get("name")).?, "kernel/head/next/after-await")) {
+        named = true;
+    };
+    try testing.expect(named);
+    try testing.expectEqualStrings("next", heads.ownerOf("next/after-await"));
     var after = cbor.MapBuilder.init(a);
     try after.put("after", S("resumed"));
     try testing.expectEqualSlices(u8, try cbor.encode(a, after.value()), (try w.fileAt("next/after-await/v")).?);
@@ -3848,7 +3858,7 @@ fn expectWriterAt(a: std.mem.Allocator, k: *Kern, dst: *Mem, ans: session.Answer
     try testing.expect(try k.rt().genesisDone(a));
     try testing.expectEqual(@as(usize, 1), try logLen(a, k.store()));
     try testing.expectEqualSlices(u8, ans.entry, (try k.store().logTip(a)).?);
-    try testing.expectEqualSlices(u8, ans.tree, (try k.store().headTree(a, "main")).?);
+    try testing.expectEqualSlices(u8, ans.tree, (try heads.latest(a, k.store(), null, "main")).?);
     const g = (try logm.genesisOf(a, k.store()));
     try testing.expectEqualSlices(u8, ans.genesis, try cbor.cidOfValue(a, g));
 }
@@ -3888,7 +3898,7 @@ test "K6b-1 skein_boot: the default image alone, and the overlay — booted, ope
     const got2 = try routeKeys(a, &k);
     try testing.expectEqual(@as(usize, 20), got2.len);
     try testing.expectEqualStrings("request /overlay/submit", got2[5]);
-    const rec_cid = (try k.store().headTree(a, "overlay/app")).?;
+    const rec_cid = (try heads.latest(a, k.store(), null, "overlay/app")).?;
     const rec = k.store().getOpt(a, rec_cid).?;
     try testing.expectEqualStrings("app", Value.str(rec.get("kind")).?);
     try testing.expectEqual(@as(usize, 4), rec.get("programs").?.map.len);
@@ -6458,6 +6468,159 @@ test "runtime stage B (7.3.4): a read of <app>/app/etc/app.json gives the instal
     try testing.expect(std.mem.indexOf(u8, err, "rec is not a file tree") != null);
 }
 
+// ---------------------------------------------------------------- heads as kernel facts (kernel-app)
+
+/// The thread's latest step: its record and its version's tick.
+fn lastStepOf(w: *World, t: []const u8) !struct { rec: Value, tick: i64 } {
+    const a = w.a();
+    const rows = try w.store().events(a, .{ .name = try logm.threadFactName(a, t), .latest = true });
+    return .{ .rec = (try w.store().get(a, rows[0].record)).?, .tick = rows[0].version.tick };
+}
+
+/// Where in a step record's `stated` the name is (null: not there).
+fn statedAt(rec: Value, name: []const u8) ?usize {
+    for (rec.get("stated").?.array, 0..) |x, i| if (std.mem.eql(u8, logm.itemOf(x).?.name, name)) return i;
+    return null;
+}
+
+/// Root's `head` operation: `name` → `to`; the thread.
+fn setHead(w: *World, name: []const u8, to: []const u8, nonce: []const u8) ![]const u8 {
+    const a = w.a();
+    var hb = cbor.MapBuilder.init(a);
+    try hb.put("name", S(name));
+    try hb.put("tree", cbor.cidv(to));
+    const c = try w.arrive(try signedBy(a, kk().root, "/kernel/head", try cbor.encode(a, hb.value()), nonce));
+    try testing.expectEqualStrings("finished", c.state);
+    return c.thread.?;
+}
+
+test "heads as facts: a head move is a fact under the kernel's name, `kernel/head/<name>` → what it names, at the version of the step that moved it — an app's file write, root's `head`, the genesis's step; a write that leaves the tree as it was states nothing" {
+    const w = try filesWorld(false);
+    defer w.deinit();
+    const a = w.a();
+    // The genesis's step: its installed apps' heads after its routes, each → the app record.
+    const first = (try w.store().firstStep(a)).?;
+    const gt = Value.cidOf((try w.store().get(a, first)).?.get("thread")).?;
+    const g = try lastStepOf(w, gt);
+    var last_route: usize = 0;
+    var heads_seen: usize = 0;
+    for (g.rec.get("stated").?.array, 0..) |x, i| {
+        const it = logm.itemOf(x).?;
+        if (std.mem.startsWith(u8, it.name, "kernel/route/")) last_route = i;
+        if (std.mem.startsWith(u8, it.name, logm.HEAD_FACTS)) {
+            try testing.expect(i > last_route);
+            try testing.expectEqualSlices(u8, (try w.head(it.name[logm.HEAD_FACTS.len..])).?, it.value);
+            heads_seen += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), heads_seen); // next/app, other/app
+    try testing.expect(statedAt(g.rec, "kernel/head/next/app") != null);
+    // An app's file write: its step states `kernel/head/next/docs` → the new tree, at its version.
+    var m = cbor.MapBuilder.init(a);
+    try m.put("path", S("next/docs/a/v"));
+    try m.put("data", .{ .bytes = "hello" });
+    const wr = try w.arrive(try signedBy(a, kk().stranger, "/files-write", try cbor.encode(a, m.value()), "hf1"));
+    try testing.expectEqualStrings("finished", wr.state);
+    const docs = (try w.head("next/docs")).?;
+    const ws = try lastStepOf(w, wr.thread.?);
+    const at = statedAt(ws.rec, "kernel/head/next/docs").?;
+    try testing.expectEqualSlices(u8, docs, logm.itemOf(ws.rec.get("stated").?.array[at]).?.value);
+    const hf = try w.store().events(a, .{ .name = "kernel/head/next/docs", .latest = true });
+    try testing.expectEqual(@as(usize, 1), hf.len);
+    try testing.expectEqual(ws.tick, hf[0].version.tick);
+    try testing.expectEqual(@as(i64, @intCast(at + 1)), hf[0].version.i);
+    try testing.expectEqualSlices(u8, docs, hf[0].record);
+    // The same file written again: the tree as it was — no head statement, no new version.
+    const again = try w.arrive(try signedBy(a, kk().stranger, "/files-write", try cbor.encode(a, m.value()), "hf2"));
+    try testing.expectEqualStrings("finished", again.state);
+    try testing.expect(statedAt((try lastStepOf(w, again.thread.?)).rec, "kernel/head/next/docs") == null);
+    try testing.expectEqual(@as(usize, 1), (try w.store().events(a, .{ .name = "kernel/head/next/docs" })).len);
+    // Root's `head`: its kernel step states `kernel/head/<name>` at its tick; set again unchanged, nothing.
+    const ht = try setHead(w, "copy/docs", docs, "hf3");
+    const hs = try lastStepOf(w, ht);
+    try testing.expect(statedAt(hs.rec, "kernel/head/copy/docs") != null);
+    const cf = try w.store().events(a, .{ .name = "kernel/head/copy/docs" });
+    try testing.expectEqual(@as(usize, 1), cf.len);
+    try testing.expectEqual(hs.tick, cf[0].version.tick);
+    try testing.expectEqualSlices(u8, docs, (try w.head("copy/docs")).?);
+    const ht2 = try setHead(w, "copy/docs", docs, "hf4");
+    try testing.expect(statedAt((try lastStepOf(w, ht2)).rec, "kernel/head/copy/docs") == null);
+    try testing.expectEqual(@as(usize, 1), (try w.store().events(a, .{ .name = "kernel/head/copy/docs" })).len);
+}
+
+test "heads as facts: an app cannot state `kernel/head/…` (an app states facts under its own name); its plain `next/app` is its own fact and leaves the install as it was" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var rs = std.array_list.Managed(Value).init(arena.allocator());
+    try rs.appendSlice(try startRows(arena.allocator()));
+    try rs.append(try row(arena.allocator(), &.{ .{ "kind", S("request") }, .{ "path", S("/emitname") }, .{ "role", S("user") }, .{ "handler", S("next.main.emitname") } }));
+    const w = try World.init(testing.allocator, rs.items, true);
+    defer w.deinit();
+    const a = w.a();
+    const install = (try w.head("next/app")).?;
+    const forged = try w.arrive(try signedBy(a, kk().stranger, "/emitname", "kernel/head/next/app", "hn1"));
+    const err = Value.str((try bodyOf(a, forged.answer)).get("error")) orelse return error.NotRefused;
+    try testing.expect(std.mem.indexOf(u8, err, "an app states facts under its own name") != null);
+    try testing.expectEqual(@as(usize, 1), (try w.store().events(a, .{ .name = "kernel/head/next/app" })).len);
+    const own = try w.arrive(try signedBy(a, kk().stranger, "/emitname", "next/app", "hn2"));
+    try testing.expect((try bodyOf(a, own.answer)).get("emitted") != null);
+    try testing.expectEqual(@as(usize, 1), (try w.store().events(a, .{ .name = "next/app" })).len);
+    try testing.expectEqualSlices(u8, install, (try w.head("next/app")).?);
+    const u = try w.arrive(try signedBy(a, kk().stranger, "/user", "still", "hn3"));
+    try testing.expectEqualStrings("finished", u.state);
+    try testing.expectEqualStrings("/user", Value.str((try bodyOf(a, u.answer)).get("path")).?);
+}
+
+test "heads as facts: a `facts` lookup over `kernel/head/next/` is handed the install's record and the file tree by its ID (`record` null) — a kernel call's and the host's `events`" {
+    const w = try filesWorld(false);
+    defer w.deinit();
+    const a = w.a();
+    _ = try filesOp(w, "/files-write", "next/docs/a/v", "hello", "hs1");
+    const docs = (try w.head("next/docs")).?;
+    const install = (try w.head("next/app")).?;
+    const q = try row(a, &.{ .{ "prefix", S("kernel/head/next/") }, .{ "latest", .{ .bool = true } } });
+    const got = (try srcCall(w, q)).get("rows") orelse return error.NoRows;
+    const host = (try program.eventsValue(a, w.store(), .{ .name = "kernel/head/next/", .prefix = true, .latest = true })).array;
+    for ([_][]const Value{ got.array, host }) |rows| {
+        try testing.expectEqual(@as(usize, 2), rows.len);
+        try testing.expectEqualStrings("kernel/head/next/app", Value.str(rows[0].get("name")).?);
+        try testing.expectEqualStrings("app", Value.str(rows[0].get("record").?.get("kind")).?);
+        try testing.expectEqualSlices(u8, install, Value.cidOf(rows[0].get("id")).?);
+        try testing.expectEqualStrings("kernel/head/next/docs", Value.str(rows[1].get("name")).?);
+        try testing.expect(rows[1].get("record").? == .null);
+        try testing.expectEqualSlices(u8, docs, Value.cidOf(rows[1].get("id")).?);
+    }
+}
+
+test "heads as facts: a reinstall is the install's next version — both versions in order (the genesis's, root's `head`), the first by `limit: 1`, the head the newer" {
+    const w = try filesWorld(false);
+    defer w.deinit();
+    const a = w.a();
+    const v1 = (try w.head("next/app")).?;
+    const r1 = (try w.store().get(a, v1)).?;
+    var nb = cbor.MapBuilder.init(a);
+    for (r1.map) |e| try nb.put(e.key, e.value);
+    try nb.put("description", S("v2"));
+    const blk = try cbor.block(a, nb.value());
+    try Mem.put(@ptrCast(&w.mem), blk.cid, blk.bytes);
+    const ht = try setHead(w, "next/app", blk.cid, "hr1");
+    const rows = try w.store().events(a, .{ .name = "kernel/head/next/app" });
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expectEqualSlices(u8, v1, rows[0].record);
+    try testing.expectEqualSlices(u8, blk.cid, rows[1].record);
+    const first = (try w.store().firstStep(a)).?;
+    const gt = Value.cidOf((try w.store().get(a, first)).?.get("thread")).?;
+    try testing.expectEqual((try lastStepOf(w, gt)).tick, rows[0].version.tick);
+    try testing.expectEqual((try lastStepOf(w, ht)).tick, rows[1].version.tick);
+    const one = try w.store().events(a, .{ .name = "kernel/head/next/app", .limit = 1 });
+    try testing.expectEqual(@as(usize, 1), one.len);
+    try testing.expectEqualSlices(u8, v1, one[0].record);
+    try testing.expectEqualStrings("app", Value.str((try w.store().get(a, one[0].record)).?.get("kind")).?);
+    try testing.expectEqualSlices(u8, blk.cid, (try w.head("next/app")).?);
+    // The reinstalled app still answers (its handlers resolve through v2).
+    try testing.expectEqualStrings("hello", Value.bytesOf((try filesOp(w, "/files-write", "next/docs/a/v", "hello", "hr2")).get("back")).?);
+}
+
 test "runtime stage B (7.3.5): a `facts` lookup in a step sees the step's own earlier fact with its version; rows are {name, version: {tick, i}, record, id}, no `cid`, no `place` (objects: `id` the content's)" {
     const w = try filesWorld(false);
     defer w.deinit();
@@ -7727,13 +7890,14 @@ test "stage S5: a route change is a fact its kernel step states — `kernel/rout
     defer w.deinit();
     const a = w.a();
     const T = Value{ .bool = true };
-    // The genesis's step: its grants, then each of its routes, in order, the row's block its content.
+    // The genesis's step: its grants, then each of its routes, in order, the row's block its
+    // content (then its installed app's head).
     const first = (try w.store().firstStep(a)).?;
     const t = Value.cidOf((try w.store().get(a, first)).?.get("thread")).?;
     const g = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?.rec.get("stated").?.array;
     const start = try startRows(a);
-    try testing.expectEqual(2 + start.len, g.len);
-    for (start, g[2..]) |r, it| {
+    try testing.expectEqual(2 + start.len + 1, g.len);
+    for (start, g[2 .. 2 + start.len]) |r, it| {
         try testing.expectEqualStrings(try logm.routeFactName(a, dispatch.rowOf(r).?), logm.itemOf(it).?.name);
         try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, r), logm.itemOf(it).?.value);
     }
