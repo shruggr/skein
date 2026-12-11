@@ -115,6 +115,10 @@ type hooked struct {
 	// onSave: called before a Commit of set that settles an admitting step (a COMMIT's write, with
 	// its chain part); a non-nil error is that Commit's answer, nothing written.
 	onSave func(set string) error
+	// onChained: called before a Commit of set that carries a chain part (store.Conditional.Chain:
+	// a COMMIT's, or a due write's whose step made chain calls); a non-nil error is that Commit's
+	// answer, nothing written.
+	onChained func(set string) error
 	// The n-th ChainCommit from now first runs before; then, with err, returns it instead of writing
 	// (land: after writing); then, when it wrote and succeeded, runs after.
 	n             int
@@ -149,6 +153,20 @@ func (h *hooked) saveOnce(set string, f func()) {
 		}
 		return nil
 	})
+}
+
+// chainedOnce: before the first write of set from now that carries a chain part, f runs (once);
+// its error is that write's answer (nothing written).
+func (h *hooked) chainedOnce(set string, f func() error) {
+	var once sync.Once
+	h.mu.Lock()
+	h.onChained = func(s string) (err error) {
+		if s == set {
+			once.Do(func() { err = f() })
+		}
+		return err
+	}
+	h.mu.Unlock()
 }
 
 func (h *hooked) commits() int { h.mu.Lock(); defer h.mu.Unlock(); return h.chainCommits }
@@ -219,17 +237,30 @@ func (h *hooked) counted() []string {
 
 type hookedStore struct {
 	store.Store
-	h      *hooked
-	set    string
-	moving bool
+	h       *hooked
+	set     string
+	moving  bool
+	chained bool
 }
 
-func (s *hookedStore) Begin() error { s.moving = false; return s.Store.Begin() }
+func (s *hookedStore) Begin() error { s.moving, s.chained = false, false; return s.Store.Begin() }
 
-func (s *hookedStore) Rollback() error { s.moving = false; return s.Store.Rollback() }
+func (s *hookedStore) Rollback() error { s.moving, s.chained = false, false; return s.Store.Rollback() }
 
 
 func (s *hookedStore) Commit() error {
+	if s.chained {
+		s.chained = false
+		s.h.mu.Lock()
+		f := s.h.onChained
+		s.h.mu.Unlock()
+		if f != nil {
+			if err := f(s.set); err != nil {
+				s.Store.Rollback()
+				return err
+			}
+		}
+	}
 	if s.moving {
 		s.moving = false
 		s.h.mu.Lock()
@@ -260,7 +291,10 @@ func (s *hookedStore) Step(st store.Step) error {
 
 func (s *hookedStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
 
-func (s *hookedStore) Chain(p store.ChainPart) error { return s.Store.(store.Conditional).Chain(p) }
+func (s *hookedStore) Chain(p store.ChainPart) error {
+	s.chained = true
+	return s.Store.(store.Conditional).Chain(p)
+}
 
 type countingView struct {
 	store.View
@@ -682,9 +716,12 @@ func (e *env) boot(h string) {
 var clock atomic.Int64
 
 // submit: the submit's arrival (unsigned; a time that moves forward), the BEEF its body.
-func submit(beef []byte) map[string]any {
+func submit(beef []byte) map[string]any { return arrivalTo("/txstatus/submit", beef) }
+
+// arrivalTo: an unsigned request to path with body (a time that moves forward).
+func arrivalTo(path string, body []byte) map[string]any {
 	n := clock.Add(1)
-	return map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": "/txstatus/submit", "query": "", "headers": map[string]any{}, "body": beef}},
+	return map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}},
 		"time": []any{int64(1764547200) + n/1000000, (n % 1000000) * 1000}}
 }
 
@@ -697,8 +734,14 @@ type checked struct {
 // check: the submit of beef CHECKed on a view of instance h (booted first).
 func (e *env) check(h string, beef []byte) checked {
 	e.t.Helper()
+	return e.checkArrival(h, submit(beef))
+}
+
+// checkArrival: arrival CHECKed on a view of instance h (booted first).
+func (e *env) checkArrival(h string, arrival any) checked {
+	e.t.Helper()
 	e.boot(h)
-	x := checked{arrival: submit(beef)}
+	x := checked{arrival: arrival}
 	if err := e.p.View(e.ctx, h, func(c *pool.Call) (err error) {
 		x.reply, err = c.Check(x.arrival)
 		return err
@@ -783,6 +826,59 @@ func (e *env) commit(h string, beef []byte) (result, error) {
 		return result{c: pool.Committed{Reply: x.reply}, refused: ref}, nil
 	}
 	return e.commitOf(h, x)
+}
+
+// post: the front's flow for a request to path with body at instance h (as commit).
+func (e *env) post(h, path string, body []byte) (result, error) {
+	e.t.Helper()
+	x := e.checkArrival(h, arrivalTo(path, body))
+	if _, ref := answerOf(x.reply); ref != nil {
+		return result{c: pool.Committed{Reply: x.reply}, refused: ref}, nil
+	}
+	return e.commitOf(h, x)
+}
+
+// handled: the thread's answer of a committed request {status, body: <decoded dag-cbor>}.
+func handled(t testing.TB, r result, err error) (status int64, body map[string]any) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	com, _ := answerOf(r.c.Reply)
+	if r.refused != nil || com == nil {
+		t.Fatalf("not committed: %v", r.refused)
+	}
+	ans, _ := com["answer"].(map[string]any)
+	status, _ = ans["status"].(int64)
+	if b, ok := ans["body"].([]byte); ok {
+		body, _ = dagcbor.Map(b)
+	}
+	return status, body
+}
+
+// follows: every version of instance h's follow fact of tx (kernel/chain/tx/<txid>), oldest first.
+func (e *env) follows(h string, tx *transaction.Transaction) []map[string]any {
+	e.t.Helper()
+	var out []map[string]any
+	if err := e.p.View(e.ctx, h, func(c *pool.Call) error {
+		r, err := c.Op("events", map[string]any{"name": "kernel/chain/tx/" + tx.TxID().String()})
+		if err != nil {
+			return err
+		}
+		v, err := r.Value()
+		if err != nil {
+			return err
+		}
+		rows, _ := v.([]any)
+		for _, x := range rows {
+			rec, _ := x.(map[string]any)["record"].(map[string]any)
+			out = append(out, rec)
+		}
+		return nil
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+	return out
 }
 
 // commitOf: the COMMIT of a CHECK made earlier.

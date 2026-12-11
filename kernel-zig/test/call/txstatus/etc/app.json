@@ -38,6 +38,34 @@
       "handler": "txstatus.peekedRead"
     },
     {
+      "kind": "request",
+      "path": "/txstatus/make",
+      "role": "anyone",
+      "checks": ["txstatus.admits"],
+      "handler": "txstatus.make"
+    },
+    {
+      "kind": "request",
+      "path": "/txstatus/make2",
+      "role": "anyone",
+      "checks": ["txstatus.admits"],
+      "handler": "txstatus.make2"
+    },
+    {
+      "kind": "request",
+      "path": "/txstatus/makefail",
+      "role": "anyone",
+      "checks": ["txstatus.admits"],
+      "handler": "txstatus.makefail"
+    },
+    {
+      "kind": "request",
+      "path": "/txstatus/checkmake",
+      "role": "anyone",
+      "checks": ["txstatus.submits"],
+      "handler": "txstatus.checkmade"
+    },
+    {
       "kind": "read",
       "path": "/txstatus/tx/",
       "prefix": true,
@@ -45,5 +73,5 @@
       "handler": "txstatus.read"
     }
   ],
-  "description": "The chain stage's fixture app (kernel-zig/test/call/txstatus): a submit whose body is a BEEF, checked by the host's chain (kernel.beef), the instance following the transaction from then on (kernel/chain/tx/<txid>); its handler records the transaction as the fact txstatus/tx/<txid> and subscribes its class status to the follow fact (on kernel/chain/tx/<txid>), which records each status the instance takes as txstatus/status/<txid>; the read row /txstatus/tx/<txid> answers what it recorded. /txstatus/say states a fact {value} under a name given; /txstatus/peek's check reads another instance's latest fact (the one read with a source) and hands it on, its handler records it as txstatus/peeked/<source>/<name>, and the read row /txstatus/peeked/<source>/<name> answers it."
+  "description": "The chain stage's fixture app (kernel-zig/test/call/txstatus): a submit whose body is a BEEF, checked by the host's chain (kernel.beef), the instance following the transaction from then on (kernel/chain/tx/<txid>); its handler records the transaction as the fact txstatus/tx/<txid> and subscribes its class status to the follow fact (on kernel/chain/tx/<txid>), which records each status the instance takes as txstatus/status/<txid>; the read row /txstatus/tx/<txid> answers what it recorded. /txstatus/make, /txstatus/make2 and /txstatus/makefail hand the BEEF to the chain from the handler (submit), /txstatus/checkmake from its own check. /txstatus/say states a fact {value} under a name given; /txstatus/peek's check reads another instance's latest fact (the one read with a source) and hands it on, its handler records it as txstatus/peeked/<source>/<name>, and the read row /txstatus/peeked/<source>/<name> answers it."
 }

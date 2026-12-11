@@ -7,7 +7,13 @@
 //! instance's latest fact through the one read with a source (peek), recorded and read back. Written against the raw `skein`
 //! imports and the SDK's dag-cbor codec only, as test/call/next.zig.
 //!
+//! And the chain call `submit` (plan-ka-chain 8): a handler hands the BEEF to the chain itself (make,
+//! make2, makefail), or the row's own check does (submits).
+//!
 //! As a call (input kind "call"), by `fn`:
+//!   submits    the checkmake row's check: the request's body is the BEEF; `submit`s it: a pass is
+//!              handed on {pass: {txid: <hex>}} (the admitting step follows the transaction); the
+//!              chain's refusal is the check's ({refuse: <it>}); the import's error fails the check
 //!   admits     the submit row's own check (before `kernel.beef`): {pass: null} when the request's body
 //!              is bytes and not empty; else {refuse: {status: 400, code: "ERR_EMPTY", reason}}
 //!   read       the read row /txstatus/tx/<txid hex>: {status: 200, body: dag-cbor {txid, submitted:
@@ -40,6 +46,20 @@
 //!   say        the say row's handler: the body dag-cbor {name, value}; `name` under txstatus/ (else
 //!              {status: 400, body: {error}}, nothing stated); states the fact <name> {value}, answers
 //!              {status: 200, body: dag-cbor {fact: <name>}}
+//!   make       the make row's handler: the request's body is the BEEF; `submit`s it. A pass: the step
+//!              follows the transaction (the kernel states kernel/chain/tx/<txid hex>); states
+//!              txstatus/tx/<txid hex> {made: true}, subscribes its class `status` to the follow fact
+//!              and answers {status: 200, body: dag-cbor {txid: <hex>}}. The chain's refusal: answers
+//!              {status: <its status>, body: dag-cbor {code, reason}}, nothing stated
+//!   make2      the make2 row's handler: the body dag-cbor {beefs: [bytes]}; `submit`s each in order,
+//!              a later one checked over the earlier ones' (one step, one write: all of them land or
+//!              none does); answers {status: 200, body: dag-cbor {answers: [{txid: <hex>} |
+//!              {refused: {status, code, reason}}]}}
+//!   makefail   the makefail row's handler: `submit`s the body (the BEEF), then fails (exit 1): the
+//!              failed step lands nothing, in the chain neither
+//!   checkmade  the checkmake row's handler: what its check handed on (passed[0] {txid}); states
+//!              txstatus/tx/<txid hex> {made: true}, subscribes `status` to the follow fact and answers
+//!              {status: 200, body: dag-cbor {txid: <hex>}}
 //!   peeked     the peek row's handler: what its check handed on (the request's passed[0]) {source,
 //!              name, version, cid, record}; states the fact txstatus/peeked/<source>/<name> {source, name,
 //!              version, cid, record}, answers {status: 200, body: dag-cbor {fact, version}}
@@ -52,6 +72,7 @@ const sk = struct {
     extern "skein" fn state(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     extern "skein" fn facts(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    extern "skein" fn submit(beef: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
 };
@@ -150,6 +171,36 @@ fn doneNull(a: std.mem.Allocator) void {
     write(a, m.value());
 }
 
+/// `submit(beef)`: {pass: {txid, version, status}} | {refused: {status, code, reason}}; the import's
+/// error fails the program.
+fn submitted(a: std.mem.Allocator, beef: []const u8) Value {
+    return cbor.decode(a, result(a, sk.submit(beef.ptr, @intCast(beef.len), &scratch, 0), "submit")) catch fail("submit: not dag-cbor");
+}
+
+/// A pass's txid (display order) in hex.
+fn passHex(a: std.mem.Allocator, pass: Value) []const u8 {
+    const t = Value.bytesOf(pass.get("txid")) orelse fail("the pass names no txid");
+    if (t.len != 32) fail("the pass's txid is not 32 bytes");
+    return std.fmt.allocPrint(a, "{x}", .{t}) catch fail("oom");
+}
+
+/// The instance made a transaction its own: txstatus/tx/<txid hex> {made: true}, its class `status`
+/// subscribed to the follow fact.
+fn made(a: std.mem.Allocator, txid: []const u8) void {
+    var f = cbor.MapBuilder.init(a);
+    f.put("event", cbor.string(std.mem.concat(a, u8, &.{ "txstatus/tx/", txid }) catch fail("oom"))) catch fail("oom");
+    f.put("made", .{ .bool = true }) catch fail("oom");
+    state(a, f.value());
+    const follow = std.mem.concat(a, u8, &.{ "kernel/chain/tx/", txid }) catch fail("oom");
+    if (sk.on(follow.ptr, @intCast(follow.len), "status", 6) < 0) fail("on");
+}
+
+fn txidBody(a: std.mem.Allocator, txid: []const u8) Value {
+    var b = cbor.MapBuilder.init(a);
+    b.put("txid", cbor.string(txid)) catch fail("oom");
+    return b.value();
+}
+
 pub fn main() u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.wasm_allocator);
     const a = arena.allocator();
@@ -174,6 +225,44 @@ pub fn main() u8 {
         var b = cbor.MapBuilder.init(a);
         b.put("txid", cbor.string(txid)) catch fail("oom");
         done(a, 200, b.value());
+        return 0;
+    }
+    if (std.mem.eql(u8, func, "make") or std.mem.eql(u8, func, "makefail")) {
+        const beef = Value.bytesOf(req.get("body")) orelse fail("no body");
+        const r = submitted(a, beef);
+        if (std.mem.eql(u8, func, "makefail")) fail("a step that submits, then fails");
+        if (r.get("refused")) |x| {
+            var b = cbor.MapBuilder.init(a);
+            b.put("code", x.get("code") orelse Value.null) catch fail("oom");
+            b.put("reason", x.get("reason") orelse Value.null) catch fail("oom");
+            done(a, @intCast(Value.intOf(x.get("status")) orelse 400), b.value());
+            return 0;
+        }
+        const txid = passHex(a, r.get("pass") orelse fail("neither pass nor refused"));
+        made(a, txid);
+        done(a, 200, txidBody(a, txid));
+        return 0;
+    }
+    if (std.mem.eql(u8, func, "make2")) {
+        const body = cbor.decode(a, Value.bytesOf(req.get("body")) orelse "") catch fail("make2: the body is not dag-cbor");
+        const bs = body.get("beefs") orelse fail("make2: no beefs");
+        if (bs != .array) fail("make2: beefs is not a list");
+        const out = a.alloc(Value, bs.array.len) catch fail("oom");
+        for (bs.array, out) |b, *o| {
+            const r = submitted(a, Value.bytesOf(b) orelse fail("make2: a beef is not bytes"));
+            o.* = if (r.get("pass")) |p| txidBody(a, passHex(a, p)) else r;
+        }
+        var b = cbor.MapBuilder.init(a);
+        b.put("answers", .{ .array = out }) catch fail("oom");
+        done(a, 200, b.value());
+        return 0;
+    }
+    if (std.mem.eql(u8, func, "checkmade")) {
+        const passed = req.get("passed") orelse fail("no passed");
+        if (passed != .array or passed.array.len == 0) fail("nothing passed");
+        const txid = Value.str(passed.array[0].get("txid")) orelse fail("the check handed on no txid");
+        made(a, txid);
+        done(a, 200, txidBody(a, txid));
         return 0;
     }
     if (std.mem.eql(u8, func, "status")) {
@@ -233,6 +322,17 @@ pub fn main() u8 {
 fn call(a: std.mem.Allocator, in: Value) u8 {
     const func = Value.str(in.get("fn")) orelse fail("no fn");
     const arg = cbor.decode(a, Value.bytesOf(in.get("arg")) orelse "") catch Value.null;
+    if (std.mem.eql(u8, func, "submits")) {
+        const r = submitted(a, Value.bytesOf(arg.get("body")) orelse "");
+        var m = cbor.MapBuilder.init(a);
+        if (r.get("refused")) |x| {
+            m.put("refuse", x) catch fail("oom");
+        } else {
+            m.put("pass", txidBody(a, passHex(a, r.get("pass") orelse fail("neither pass nor refused")))) catch fail("oom");
+        }
+        write(a, m.value());
+        return 0;
+    }
     if (std.mem.eql(u8, func, "admits")) {
         const body = Value.bytesOf(arg.get("body")) orelse "";
         if (body.len > 0) {

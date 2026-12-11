@@ -670,3 +670,79 @@ func (w *world) bootNext(h string) {
 		t.Fatal(err)
 	}
 }
+
+// heard: what h's txstatus `status` class recorded last of txid (txstatus/status/<txid>), or nil.
+func (w *world) heard(h string, txid chainhash.Hash) map[string]any {
+	w.t.Helper()
+	var out map[string]any
+	if err := w.p.View(w.ctx, h, func(c *pool.Call) error {
+		r, err := c.Op("events", map[string]any{"name": "txstatus/status/" + txid.String(), "latest": true})
+		if err != nil {
+			return err
+		}
+		v, err := r.Value()
+		if err != nil {
+			return err
+		}
+		if rows, _ := v.([]any); len(rows) > 0 {
+			out, _ = rows[len(rows)-1].(map[string]any)["record"].(map[string]any)
+		}
+		return nil
+	}); err != nil {
+		w.t.Fatal(err)
+	}
+	return out
+}
+
+// plan-ka-chain 8.6 test 4: an app hears the status of a transaction it handed to the chain itself.
+// /txstatus/make's handler submits A (its step states the follow fact and subscribes `status` to
+// it); /txstatus/checkmake's check submits B (the ADMITTING step states B's follow fact, READY.follow;
+// the handler subscribes). Each mined status is delivered once and taken (its proof checked by the
+// kernel), and the app's class hears it. Nothing here waits on the order the host runs things in:
+// each outcome is waited for.
+func TestSubmitFromAppIsFollowed(t *testing.T) {
+	eachStore(t, func(t *testing.T, s store.Engine) {
+		w := newWorld(t, s)
+		f := w.funded(2)
+		w.boot("ts")
+		a, b := w.c.Spend(f, 0, 900, nil), w.c.Spend(f, 1, 900, nil)
+		for _, x := range []struct {
+			path string
+			tx   *transaction.Transaction
+		}{{"/txstatus/make", a}, {"/txstatus/checkmake", b}} {
+			if m := w.commit("ts", x.path, chaintest.BEEF(t, x.tx)); m["committed"] == nil {
+				t.Fatalf("%s: %v", x.path, m)
+			}
+			w.waitStatus("ts", *x.tx.TxID(), "pending")
+		}
+		for _, tx := range []*transaction.Transaction{a, b} {
+			w.mine(tx)
+			w.waitStatus("ts", *tx.TxID(), "mined")
+			end := time.Now().Add(20 * time.Second)
+			for h := w.heard("ts", *tx.TxID()); h == nil || h["status"] != "mined"; h = w.heard("ts", *tx.TxID()) {
+				if time.Now().After(end) {
+					t.Fatalf("%s: the app heard %v, want mined", tx.TxID(), h)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+		w.quiet()
+		for _, tx := range []*transaction.Transaction{a, b} {
+			taken := 0
+			for _, d := range w.deliveries("ts", *tx.TxID(), -1) {
+				if d.err != nil {
+					t.Fatalf("%s: %+v", tx.TxID(), d)
+				}
+				if d.code == "" {
+					taken++
+				}
+			}
+			if taken != 1 {
+				t.Fatalf("%s: %d deliveries taken, want 1 (mined): %+v", tx.TxID(), taken, w.deliveries("ts", *tx.TxID(), -1))
+			}
+			if fs := w.follows("ts", *tx.TxID()); len(fs) != 2 {
+				t.Fatalf("%s: %d versions of the follow fact, want pending and mined", tx.TxID(), len(fs))
+			}
+		}
+	})
+}
