@@ -73,7 +73,9 @@ func (e *env) entriesAfter(h string, after int64) []entry {
 			if dc, isLink := m["door"].(cid.Cid); isLink {
 				m["door"] = ok(c.Op("get", dc))
 			}
-			if f, isPing := ok(c.Op("get", st["thread"].(cid.Cid))).(map[string]any)["arrival"].(map[string]any)["firing"].(map[string]any); isPing {
+			// A ping's firing names its route; an opening with no arrival map is none.
+			arrival, _ := ok(c.Op("get", st["thread"].(cid.Cid))).(map[string]any)["arrival"].(map[string]any)
+			if f, isPing := arrival["firing"].(map[string]any); isPing {
 				m["name"] = f["name"]
 			}
 			all = append(all, entry{id: row["id"].(cid.Cid), m: m, pos: int64(len(all))})
