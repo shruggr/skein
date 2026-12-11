@@ -127,7 +127,8 @@ pub fn underApp(name: []const u8, app: []const u8) bool {
 }
 
 /// The kernel's own name (design 2d): its facts are stated under it, as `/kernel/claim` is its own
-/// route. No app takes it (boot_manifest.zig reserved_names; the `head` operation, scheduler.zig).
+/// route. The app named `kernel` is the kernel's own install (plan-ka-kernelcode): its record's
+/// program `kernel` is the code the instance runs (`kernel/code`, CODE_FACT).
 pub const KERNEL = "kernel";
 /// Every step is stated (stage S2; Part B: settled by the store at its commit): the settled step
 /// {parent?, tick, thread, facts, ended, client?, kernel} under `kernel/step` and under
@@ -231,6 +232,26 @@ pub fn fuelFact(a: std.mem.Allocator, compiler: []const u8) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("compiler", .{ .bytes = compiler });
     return m.value();
+}
+
+/// plan-ka-kernelcode: the kernel's own code the instance runs — `kernel/code` → {code: <link to the
+/// kernel's wasm module, a raw block in the instance>}. Stated right after `kernel/head/kernel/app`
+/// by the step that moves that head to a record naming other code (heads.zig install): the first step
+/// for the image's kernel, root's `head` for an install. The host reads it for every call.
+pub const CODE_FACT = "kernel/code";
+/// The head an install of the kernel moves.
+pub const KERNEL_APP = "kernel/app";
+
+/// `kernel/code`'s content naming `code`.
+pub fn codeFact(a: std.mem.Allocator, code: []const u8) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("code", cbor.cidv(code));
+    return m.value();
+}
+
+/// The code a `kernel/code` content names, or null.
+pub fn codeOf(v: Value) ?[]const u8 {
+    return Value.cidOf(v.get("code"));
 }
 
 /// The compiler a `kernel/fuel` content names, or null.
@@ -617,13 +638,12 @@ pub fn isGenesis(x: ?Value) bool {
     }
     if (g.get("tree")) |t| if (Value.cidOf(t) == null or cidm.codecOf(Value.cidOf(t).?) != cidm.GIT_RAW) return false;
     // An image's installed apps (#141): {<head name>: <record CID>}, each head stated
-    // (`kernel/head/<head name>`) when the genesis is processed. Not `main` (the tree's), `claim` or
-    // `grants` (reserved names).
+    // (`kernel/head/<head name>`) when the genesis is processed. Not `main` (the tree's).
     if (g.get("heads")) |hs| {
         if (!isCidMap(hs)) return false;
         for (hs.map) |e| {
             if (e.key.len == 0 or std.mem.indexOfAny(u8, e.key, " \t\n\r\x0b\x0c\x00") != null) return false;
-            for ([_][]const u8{ "main", "claim", "grants" }) |k| if (std.mem.eql(u8, e.key, k)) return false;
+            if (std.mem.eql(u8, e.key, "main")) return false;
         }
     }
     return true;

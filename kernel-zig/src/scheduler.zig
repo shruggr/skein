@@ -1676,9 +1676,8 @@ pub const Runtime = struct {
             const name = Value.str(body.get("name")) orelse return try std.fmt.allocPrint(a, "want {{name, tree}}", .{});
             _ = Value.cidOf(body.get("tree")) orelse Value.cidOf(body.get("root")) orelse return try std.fmt.allocPrint(a, "want {{name, tree}}", .{});
             if (!heads.isHeadName(name)) return try std.fmt.allocPrint(a, "bad head name {s}", .{try json.quoted(a, name)});
-            if (std.mem.eql(u8, name, "grants")) return try std.fmt.allocPrint(a, "the head {s} is the kernel's own (the grants; the `grant` operation changes them)", .{"grants"});
             // R38 where root installs an app at runtime, as the image build does: no app takes a
-            // reserved name (`kernel`'s facts are the kernel's own, design 2d).
+            // reserved name. `kernel/app` is the kernel's own install (plan-ka-kernelcode).
             if (std.mem.endsWith(u8, name, "/app")) for (bm.reserved_names) |r| if (std.mem.eql(u8, name[0 .. name.len - 4], r))
                 return try std.fmt.allocPrint(a, "the head {s}: {s} is the kernel's (no app takes a reserved name)", .{ name, r });
             return null;
@@ -1787,10 +1786,11 @@ pub const Runtime = struct {
         if (std.mem.eql(u8, op, "head")) {
             const name = Value.str(body.get("name")).?;
             const tree = Value.cidOf(body.get("tree")) orelse Value.cidOf(body.get("root")).?;
-            _ = try heads.set(a, rt.store, said, name, tree);
+            const inst = try heads.install(a, rt.store, said, name, tree);
             rt.say("kernel head: {s} → {s} (owner {s})", .{ name, short(a, tree), heads.ownerOf(name) });
             try out.put("name", cbor.string(name));
             try out.put("tree", cbor.cidv(tree));
+            if (inst.code) |c| try out.put("code", cbor.cidv(c));
             return out.value();
         }
         if (std.mem.eql(u8, op, "route")) {
@@ -2064,7 +2064,7 @@ pub const Runtime = struct {
         }
         if (g.get("heads")) |hs| for (hs.map) |h| {
             const root = Value.cidOf(h.value).?;
-            _ = try heads.set(a, rt.store, said, h.key, root);
+            _ = try heads.install(a, rt.store, said, h.key, root);
             rt.say("genesis: {s} → {s}", .{ h.key, short(a, root) });
         };
         // Kernel-app fuel stage: the fuel compiler this kernel declares (its build-time constant).

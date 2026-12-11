@@ -328,7 +328,6 @@ test "boot: the manifest's refusals (R36-R58)" {
         .{ "{\"kind\": \"lib\", \"name\": \"x\", \"version\": \"1.0.0\", \"programs\": {}}", "kind: want \"app\"" },
         .{ "{\"kind\": \"app\", \"name\": \"X\", \"version\": \"1.0.0\", \"programs\": {}}", "name: \"X\" is not a name" },
         .{ "{\"kind\": \"app\", \"name\": \"grants\", \"version\": \"1.0.0\", \"programs\": {}}", "name: grants is the kernel's" },
-        .{ "{\"kind\": \"app\", \"name\": \"kernel\", \"version\": \"1.0.0\", \"programs\": {}}", "name: kernel is the kernel's" }, // design 2d: its facts are the kernel's
         .{ "{\"kind\": \"app\", \"name\": \"x\", \"version\": \"1.0\", \"programs\": {}}", "version: not semver" },
         .{ "{\"kind\": \"app\", \"name\": \"x\", \"version\": \"1.0.0-\", \"programs\": {}}", "version: not semver" },
         .{ "{\"kind\": \"app\", \"name\": \"x\", \"version\": \"1.0.0\"}", "programs: want" },
@@ -380,6 +379,9 @@ test "boot: the manifest's refusals (R36-R58)" {
         std.debug.print("case: {s}\n", .{cs[0]});
         return e;
     };
+    // plan-ka-kernelcode K-B1: `kernel` is no reserved name any more — an app named kernel is the
+    // kernel's own install, its manifest taken as any app's.
+    _ = try ok(try bootOne(a, &mem, "{\"kind\": \"app\", \"name\": \"kernel\", \"version\": \"1.0.0\", \"programs\": {\"main\": \"bin/main.wasm\"}}", &bins));
     // Every problem is named at once (R57).
     try refused(try bootOne(a, &mem, "{\"kind\": \"lib\", \"name\": \"x\", \"version\": \"x\", \"programs\": {}}", &bins), "kind: want \"app\"\n  version: not semver");
     // A good one with a declared role, an event row, a three-part handler, and a row carrying its

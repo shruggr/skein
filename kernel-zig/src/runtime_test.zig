@@ -6551,7 +6551,7 @@ test "design 2d: an app cannot state a fact under kernel/ — its `state` of ker
     }
 }
 
-test "design 2d (O1): no app takes a reserved name at runtime either — root's `head` setting `kernel/app` (or `grants/app`, `main/app`) is refused at CHECK, nothing written; root's other heads, `kernel/…` included, as before" {
+test "design 2d (O1): no app takes a reserved name at runtime either — root's `head` setting `grants/app` or `main/app` is refused, nothing written; root's other heads, `kernel/…` included, as before (`kernel/app` is the kernel's install: plan-ka-kernelcode)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var rs = std.array_list.Managed(Value).init(arena.allocator());
@@ -6569,7 +6569,7 @@ test "design 2d (O1): no app takes a reserved name at runtime either — root's 
     try ar.put("programs", ps.value());
     const ac = try w.store().put(a, ar.value());
     const tip = try w.tip();
-    for ([_][]const u8{ "kernel/app", "grants/app", "main/app" }, 0..) |hn, i| {
+    for ([_][]const u8{ "grants/app", "main/app" }, 0..) |hn, i| {
         var body = cbor.MapBuilder.init(a);
         try body.put("name", S(hn));
         try body.put("tree", cbor.cidv(ac));
@@ -6589,6 +6589,74 @@ test "design 2d (O1): no app takes a reserved name at runtime either — root's 
         try testing.expectEqualStrings("finished", c.state);
         try testing.expectEqualSlices(u8, ac, (try w.head(hn)).?);
     }
+}
+
+test "plan-ka-kernelcode 9: root's `head` setting `kernel/app` to a record whose program `kernel` names code C states the head then `kernel/code` → {code: C}, the answer carrying `code`; the same record again states nothing; a record naming no kernel code states the head alone" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var rs = std.array_list.Managed(Value).init(arena.allocator());
+    try rs.appendSlice(try startRows(arena.allocator()));
+    try rs.append(try row(arena.allocator(), &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/head") }, .{ "role", S("root") }, .{ "handler", S("kernel.head") } }));
+    const w = try World.init(testing.allocator, rs.items, true);
+    defer w.deinit();
+    const a = w.a();
+    // The kernel's code: a raw block (any bytes: nothing here runs it), its program record, its app record.
+    const bytes = "\x00asm\x01\x00\x00\x00kernel-c";
+    const code = try cidm.ofRaw(a, bytes);
+    try w.store().putBlock(code, bytes);
+    const appOf = struct {
+        fn f(al: std.mem.Allocator, ww: *World, c: ?[]const u8) ![]const u8 {
+            var ps = cbor.MapBuilder.init(al);
+            if (c) |cc| {
+                var wasm = cbor.MapBuilder.init(al);
+                try wasm.put("wasm", cbor.cidv(cc));
+                var pr = cbor.MapBuilder.init(al);
+                try pr.put("kind", S("program"));
+                try pr.put("name", S("kernel"));
+                try pr.put("code", wasm.value());
+                try ps.put("kernel", cbor.cidv(try ww.store().put(al, pr.value())));
+            } else try ps.put("main", cbor.cidv(ww.prog));
+            var ar = cbor.MapBuilder.init(al);
+            try ar.put("kind", S("app"));
+            try ar.put("name", S("kernel"));
+            try ar.put("programs", ps.value());
+            return ww.store().put(al, ar.value());
+        }
+    }.f;
+    const send = struct {
+        fn f(ww: *World, rec: []const u8, nonce: []const u8) !struct { answer: Value, stated: []const Value } {
+            const al = ww.a();
+            var body = cbor.MapBuilder.init(al);
+            try body.put("name", S("kernel/app"));
+            try body.put("tree", cbor.cidv(rec));
+            const c = try ww.arrive(try signedBy(al, kk().root, "/kernel/head", try cbor.encode(al, body.value()), nonce));
+            try testing.expectEqualStrings("finished", c.state);
+            const last = (try scheduler.Runtime.lastStepIn(al, ww.store(), c.thread.?)).?;
+            return .{ .answer = (try bodyOf(al, c.answer)).get("done").?, .stated = last.settled.get("facts").?.array };
+        }
+    }.f;
+    const rec = try appOf(a, w, code);
+    const r1 = try send(w, rec, "k1");
+    try testing.expectEqual(@as(usize, 2), r1.stated.len);
+    try testing.expectEqualStrings("kernel/head/kernel/app", logm.itemOf(r1.stated[0]).?.name);
+    try testing.expectEqualSlices(u8, rec, logm.itemOf(r1.stated[0]).?.value);
+    try testing.expectEqualStrings(logm.CODE_FACT, logm.itemOf(r1.stated[1]).?.name);
+    try testing.expectEqualSlices(u8, code, logm.codeOf((try w.store().get(a, logm.itemOf(r1.stated[1]).?.value)).?).?);
+    try testing.expectEqualSlices(u8, code, Value.cidOf(r1.answer.get("code")).?);
+    // The same record again: nothing stated, no `code` in the answer.
+    const r2 = try send(w, rec, "k2");
+    try testing.expectEqual(@as(usize, 0), r2.stated.len);
+    try testing.expect(r2.answer.get("code") == null);
+    // A record naming no kernel code (K-N1): the head moves, `kernel/code` is not stated.
+    const plain_rec = try appOf(a, w, null);
+    const r3 = try send(w, plain_rec, "k3");
+    try testing.expectEqual(@as(usize, 1), r3.stated.len);
+    try testing.expectEqualStrings("kernel/head/kernel/app", logm.itemOf(r3.stated[0]).?.name);
+    try testing.expect(r3.answer.get("code") == null);
+    // Back to the first record: the head moves, and its code is the newest `kernel/code` already.
+    const r4 = try send(w, rec, "k4");
+    try testing.expectEqual(@as(usize, 1), r4.stated.len);
+    try testing.expect(r4.answer.get("code") == null);
 }
 
 // ---------------------------------------------------------------- design 2e: an admitted request is a fact

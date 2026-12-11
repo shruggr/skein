@@ -10,6 +10,8 @@ const std = @import("std");
 const logm = @import("log.zig");
 const program = @import("program.zig");
 const Store = @import("store.zig").Store;
+const cbor = @import("cbor");
+const programs = @import("programs.zig");
 
 pub fn isHeadName(s: []const u8) bool {
     if (s.len == 0) return false;
@@ -51,4 +53,37 @@ pub fn set(a: std.mem.Allocator, s: Store, said: *program.Said, name: []const u8
     if (try latest(a, s, said.pending(), name)) |now| if (std.mem.eql(u8, now, to)) return false;
     _ = try said.list(try logm.headFactName(a, name), try a.dupe(u8, to));
     return true;
+}
+
+/// What `install` did: the head moved (`set`), and the kernel code it stated (`kernel/code`), if any.
+pub const Installed = struct { changed: bool, code: ?[]const u8 = null };
+
+/// THE ONE RULE THAT STATES `kernel/code` (plan-ka-kernelcode 2.2), for the first step's heads and
+/// root's `head` alike: the head `name` set to `record` (`set`); when it moved and `name` is
+/// `kernel/app`, the code that record names — `programs.kernel` → its program record → `code.wasm` —
+/// is stated as `kernel/code` right after the head, when it differs from the newest `kernel/code`
+/// (the step's own first). A record that names no such code (absent blocks on the way included):
+/// nothing more is stated.
+pub fn install(a: std.mem.Allocator, s: Store, said: *program.Said, name: []const u8, record: []const u8) !Installed {
+    if (!try set(a, s, said, name, record)) return .{ .changed = false };
+    if (!std.mem.eql(u8, name, logm.KERNEL_APP)) return .{ .changed = true };
+    const code = (try kernelCode(a, s, record)) orelse return .{ .changed = true };
+    const rows = try program.eventsRows(a, s, .{ .name = logm.CODE_FACT, .latest = true }, said.pending());
+    if (rows.len > 0) if (try s.get(a, rows[rows.len - 1].record)) |v| if (logm.codeOf(v)) |now|
+        if (std.mem.eql(u8, now, code)) return .{ .changed = true };
+    _ = try said.list(logm.CODE_FACT, try s.put(a, try logm.codeFact(a, code)));
+    return .{ .changed = true, .code = code };
+}
+
+/// The kernel code an app record names: its program `kernel`'s `code.wasm`; null when a block on the
+/// way is absent or names none.
+fn kernelCode(a: std.mem.Allocator, s: Store, record: []const u8) !?[]const u8 {
+    const app = (try s.get(a, record)) orelse return null;
+    if (app != .map) return null;
+    const ps = app.get("programs") orelse return null;
+    if (ps != .map) return null;
+    const pc = cbor.Value.cidOf(ps.get("kernel")) orelse return null;
+    const p = (try s.get(a, pc)) orelse return null;
+    if (p != .map) return null;
+    return programs.wasmOf(p);
 }

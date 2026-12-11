@@ -228,7 +228,7 @@ pub const Checked = struct {
 pub const ManifestOut = union(enum) { ok: Checked, bad: []const u8 };
 
 /// Names no app may take.
-pub const reserved_names = [_][]const u8{ "kernel", "grants", "main", "root", "user", "anyone", "routes", "dispatch" };
+pub const reserved_names = [_][]const u8{ "grants", "main", "root", "user", "anyone", "routes", "dispatch" };
 /// The top-level fields an app manifest may name (Q8 strict).
 pub const manifest_fields = [_][]const u8{ "kind", "name", "version", "programs", "roles", "routes", "config", "provides", "requires", "calls", "services", "description" };
 /// The fields gone, refused with why.
