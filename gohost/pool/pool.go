@@ -244,6 +244,30 @@ func (p *Pool) View(ctx context.Context, handle string, fn func(c *Call) error) 
 	return p.with(ctx, handle, false, p.openView(handle), func(c *call) error { return fn(&Call{c}) })
 }
 
+// Read runs fn on a store VIEW of handle (its keys at one snapshot of the set): the host's reads by
+// name (store.ThreadStep, store.Latest, store.LatestUnder), no kernel. Any number at once.
+// ErrNoState: the set holds no settled step.
+func (p *Pool) Read(ctx context.Context, handle string, fn func(v store.View) error) error {
+	if err := p.enter(); err != nil {
+		return err
+	}
+	defer p.running.Done()
+	if p.stopped(handle) {
+		return ErrStopped
+	}
+	v, err := p.cfg.Store.View(handle)
+	if err != nil {
+		return err
+	}
+	defer v.Close()
+	if ok, err := store.Made(v); err != nil {
+		return err
+	} else if !ok {
+		return ErrNoState
+	}
+	return fn(v)
+}
+
 // ThreadFacts: the names of a thread's steps and markers, `kernel/thread/<thread, base32>`: a saved
 // one owes its thread a due call (kernel-app stage 3).
 const ThreadFacts = store.ThreadFacts

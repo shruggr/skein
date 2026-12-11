@@ -4,16 +4,15 @@ package duetest
 
 import (
 	"context"
-	"errors"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/ipfs/go-cid"
 
-	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/due"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 )
 
 // Walk: every `kernel/thread/<T>` fact of h with a tick after *seen, in version order, one Pool.Due
@@ -26,27 +25,14 @@ func Walk(ctx context.Context, p *pool.Pool, h string, seen *int64) error {
 			name    string
 		}
 		var rs []row
-		if err := p.View(ctx, h, func(c *pool.Call) error {
-			r, err := c.Op("events", map[string]any{"prefix": due.ThreadFacts})
-			if err != nil {
-				return err
-			}
-			if r.Error != "" {
-				return errors.New(r.Error)
-			}
-			v, err := dagcbor.Decode(r.OK)
-			if err != nil {
-				return err
-			}
-			for _, x := range v.([]any) {
-				m := x.(map[string]any)
-				ver := m["version"].(map[string]any)
-				tick, i := toInt(ver["tick"]), toInt(ver["i"])
-				if tick > *seen {
-					rs = append(rs, row{tick, i, m["name"].(string)})
+		if err := p.Read(ctx, h, func(v store.View) error {
+			fs, err := store.Under(v, due.ThreadFacts)
+			for _, f := range fs {
+				if f.Tick > *seen {
+					rs = append(rs, row{f.Tick, f.I, f.Name})
 				}
 			}
-			return nil
+			return err
 		}); err != nil {
 			return err
 		}
@@ -67,16 +53,4 @@ func Walk(ctx context.Context, p *pool.Pool, h string, seen *int64) error {
 		}
 		*seen = rs[len(rs)-1].tick
 	}
-}
-
-func toInt(v any) int64 {
-	switch n := v.(type) {
-	case int64:
-		return n
-	case uint64:
-		return int64(n)
-	case int:
-		return int64(n)
-	}
-	return 0
 }

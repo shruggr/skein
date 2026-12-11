@@ -31,9 +31,10 @@ import (
 	"strings"
 
 	"github.com/shruggr/skein/gohost/boot"
+	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/hostimage"
 	"github.com/shruggr/skein/gohost/kernel"
-	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/tell"
 )
 
@@ -111,55 +112,62 @@ func (h *Host) startHosting(ctx context.Context) error {
 // readFacts: the host instance's latest fact of every handle, in handle order (the start's whole
 // read).
 func (h *Host) readFacts(ctx context.Context) ([]hostFact, error) {
-	return h.hostFacts(ctx, map[string]any{"prefix": InstanceFacts, "latest": true})
+	var out []hostFact
+	err := h.p.Read(ctx, h.hostHandle, func(v store.View) error {
+		fs, err := store.LatestUnder(v, InstanceFacts)
+		if err != nil {
+			return err
+		}
+		out, err = hostFacts(v, h.hostHandle, fs)
+		return err
+	})
+	return out, err
 }
 
 // readFact: the host instance's latest fact of handle; false: none.
 func (h *Host) readFact(ctx context.Context, handle string) (hostFact, bool, error) {
-	fs, err := h.hostFacts(ctx, map[string]any{"name": InstanceFacts + handle, "latest": true})
-	if err != nil || len(fs) == 0 {
+	var out []hostFact
+	err := h.p.Read(ctx, h.hostHandle, func(v store.View) error {
+		f, ok, err := store.Latest(v, InstanceFacts+handle)
+		if err != nil || !ok {
+			return err
+		}
+		out, err = hostFacts(v, h.hostHandle, []store.FactAt{f})
+		return err
+	})
+	if err != nil || len(out) == 0 {
 		return hostFact{}, false, err
 	}
-	return fs[0], true, nil
+	return out[0], true, nil
 }
 
-// hostFacts: the host instance's `events` answer for q, as facts (the host instance's own handle and
-// an empty one left out), in handle order.
-func (h *Host) hostFacts(ctx context.Context, q map[string]any) ([]hostFact, error) {
+// hostFacts: the host instance's facts fs, their records read from v, as facts (the host instance's
+// own handle and an empty one left out), in handle order.
+func hostFacts(v store.View, hostHandle string, fs []store.FactAt) ([]hostFact, error) {
 	var out []hostFact
-	err := h.p.View(ctx, h.hostHandle, func(c *pool.Call) error {
-		r, err := c.Op("events", q)
+	for _, fa := range fs {
+		b, ok, err := v.Get(fa.Record.Bytes())
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if r.Error != "" {
-			return fmt.Errorf("events: %s", r.Error)
-		}
-		v, err := r.Value()
-		if err != nil {
-			return err
-		}
-		rows, ok := v.([]any)
 		if !ok {
-			return fmt.Errorf("events: not a list: %T", v)
+			return nil, fmt.Errorf("the record %s of %s is not in the store", fa.Record, fa.Name)
 		}
-		for _, x := range rows {
-			m, _ := x.(map[string]any)
-			name, _ := m["name"].(string)
-			rec, _ := m["record"].(map[string]any)
-			f := hostFact{handle: strings.TrimPrefix(name, InstanceFacts)}
-			f.state, _ = rec["state"].(string)
-			f.image, _ = rec["image"].(string)
-			f.root, _ = rec["root"].(string)
-			if f.handle == "" || f.handle == h.hostHandle {
-				continue
-			}
-			out = append(out, f)
+		rec, err := dagcbor.Map(b)
+		if err != nil {
+			return nil, fmt.Errorf("the record of %s: %w", fa.Name, err)
 		}
-		return nil
-	})
+		f := hostFact{handle: strings.TrimPrefix(fa.Name, InstanceFacts)}
+		f.state, _ = rec["state"].(string)
+		f.image, _ = rec["image"].(string)
+		f.root, _ = rec["root"].(string)
+		if f.handle == "" || f.handle == hostHandle {
+			continue
+		}
+		out = append(out, f)
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].handle < out[j].handle })
-	return out, err
+	return out, nil
 }
 
 // makeFrom: the instance f names made from its configured image, born with root = f.root.

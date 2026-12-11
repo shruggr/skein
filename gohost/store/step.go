@@ -194,3 +194,172 @@ func Settle(newest *KV, s Step) (Settled, error) {
 	}
 	return out, nil
 }
+
+// HOST READS BY NAME (plan-ka-stage5 commit 1): what the host reads of an instance's settled steps
+// and facts, straight from its store (a view or a writer's committed keys), no kernel call.
+
+// FactAt: one fact version of an instance as read: its name, its version (tick, i) and the record
+// it links.
+type FactAt struct {
+	Name   string
+	Tick   int64
+	I      int64
+	Record cid.Cid
+}
+
+// SettledStep: a settled step as read (the package comment's SETTLED STEP).
+type SettledStep struct {
+	CID    cid.Cid
+	Parent cid.Cid // cid.Undef: the first step
+	Tick   int64
+	Thread cid.Cid
+	Ended  bool
+	Client cid.Cid // cid.Undef: none
+	Kernel cid.Cid
+}
+
+// factAt: an instance fact key and its value read as a FactAt.
+func factAt(kv KV) (FactAt, error) {
+	name, ok := FactName(kv.Key)
+	if !ok {
+		return FactAt{}, fmt.Errorf("store: not a fact key: %x", kv.Key)
+	}
+	tick, i, err := ParseInstanceVersion(kv.Key[1+len(name)+1:])
+	if err != nil {
+		return FactAt{}, err
+	}
+	v, err := dagcbor.Decode(kv.Value)
+	if err != nil {
+		return FactAt{}, err
+	}
+	c, ok := v.(cid.Cid)
+	if !ok {
+		return FactAt{}, fmt.Errorf("store: the fact %s links no record", name)
+	}
+	return FactAt{Name: name, Tick: tick, I: i, Record: c}, nil
+}
+
+// Latest: the newest version of the fact name; false: none.
+func Latest(s Store, name string) (FactAt, bool, error) {
+	kvs, err := s.Keys(FactPrefix(name, true), append(FactPrefix(name, false), 1), 1, true)
+	if err != nil || len(kvs) == 0 {
+		return FactAt{}, false, err
+	}
+	f, err := factAt(kvs[0])
+	return f, err == nil, err
+}
+
+// Under: every version of every fact whose name starts with prefix, in key order (name, then
+// version).
+func Under(s Store, prefix string) ([]FactAt, error) {
+	lo := FactPrefix(prefix, false)
+	kvs, err := s.Keys(lo, prefixEnd(lo), 0, false)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FactAt, 0, len(kvs))
+	for _, kv := range kvs {
+		f, err := factAt(kv)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+// LatestUnder: the newest version of every fact whose name starts with prefix, in name order.
+func LatestUnder(s Store, prefix string) ([]FactAt, error) {
+	all, err := Under(s, prefix)
+	if err != nil {
+		return nil, err
+	}
+	var out []FactAt
+	for _, f := range all {
+		if n := len(out); n > 0 && out[n-1].Name == f.Name {
+			out[n-1] = f
+		} else {
+			out = append(out, f)
+		}
+	}
+	return out, nil
+}
+
+// ThreadStep: the thread's newest step — its newest `kernel/thread/<thread>` row at place 0 (a row
+// at a place > 0 is a marker) — read; false: the thread has none.
+func ThreadStep(s Store, thread cid.Cid) (SettledStep, bool, error) {
+	name := ThreadFacts + thread.String()
+	kvs, err := s.Keys(FactPrefix(name, true), append(FactPrefix(name, false), 1), 0, true)
+	if err != nil {
+		return SettledStep{}, false, err
+	}
+	for _, kv := range kvs {
+		f, err := factAt(kv)
+		if err != nil {
+			return SettledStep{}, false, err
+		}
+		if f.I != 0 {
+			continue
+		}
+		st, err := ReadStep(s, f.Record)
+		return st, err == nil, err
+	}
+	return SettledStep{}, false, nil
+}
+
+// ReadStep: the settled step c, read from s.
+func ReadStep(s Store, c cid.Cid) (SettledStep, error) {
+	b, ok, err := s.Get(c.Bytes())
+	if err != nil {
+		return SettledStep{}, err
+	}
+	if !ok {
+		return SettledStep{}, fmt.Errorf("store: the settled step %s is not in the store", c)
+	}
+	m, err := dagcbor.Map(b)
+	if err != nil {
+		return SettledStep{}, fmt.Errorf("store: the settled step %s: %w", c, err)
+	}
+	st := SettledStep{CID: c}
+	var tok, thok, eok, kok bool
+	st.Tick, tok = asInt64(m["tick"])
+	st.Thread, thok = m["thread"].(cid.Cid)
+	st.Ended, eok = m["ended"].(bool)
+	st.Kernel, kok = m["kernel"].(cid.Cid)
+	if !tok || !thok || !eok || !kok {
+		return SettledStep{}, fmt.Errorf("store: %s is not a settled step", c)
+	}
+	if p, there := m["parent"]; there {
+		if st.Parent, ok = p.(cid.Cid); !ok {
+			return SettledStep{}, fmt.Errorf("store: the settled step %s: parent is no link", c)
+		}
+	}
+	if x, there := m["client"]; there {
+		if st.Client, ok = x.(cid.Cid); !ok {
+			return SettledStep{}, fmt.Errorf("store: the settled step %s: client is no link", c)
+		}
+	}
+	return st, nil
+}
+
+func asInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case uint64:
+		return int64(n), n < 1<<63
+	}
+	return 0, false
+}
+
+// prefixEnd: the first key after every key that starts with p (nil: none).
+func prefixEnd(p []byte) []byte {
+	e := append([]byte(nil), p...)
+	for i := len(e) - 1; i >= 0; i-- {
+		if e[i] < 0xff {
+			e[i]++
+			return e[:i+1]
+		}
+	}
+	return nil
+}

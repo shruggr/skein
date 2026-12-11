@@ -2,7 +2,7 @@ package front
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -10,16 +10,16 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
-	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/tell"
 )
 
 // A paused request waits for its thread's answer. Every step of a thread is stated under
 // `kernel/thread/<thread>` (stage S2) in the write that holds it; the store tells it (Service) only
 // after that write is saved, so a waiter is never woken by a write rolled back. The waiter is
-// registered, then the answer read (the `answer` op, scheduler.zig answerOf: {answer?}): an answer
-// there → written; none → the waiter woken by the thread's next step reads again, till AnswerWait.
-// The host decodes no step record.
+// registered, then the thread's newest step read by name (store.ThreadStep): ended, its `client`
+// (the answer the kernel made for the request's sender) → written; not ended → the waiter woken by
+// the thread's next step reads again, till AnswerWait.
 
 // ThreadFacts: the names of the kernel's thread facts, `kernel/thread/<thread, base32>`.
 const ThreadFacts = "kernel/thread/"
@@ -137,26 +137,31 @@ func (f *Front) await(ctx, client context.Context, w http.ResponseWriter, h stri
 	}
 }
 
-// answered: the thread's answer read on a view (the `answer` op: {answer?}); an answer → written,
-// and true. False: no answer yet, nothing written. A failed read is answered (true).
+// answered: the thread's newest step read on a store view (store.ThreadStep): ended with a client's
+// answer → that answer written, and true. False: not ended yet, nothing written. A failed read is
+// answered (true).
 func (f *Front) answered(ctx, client context.Context, w http.ResponseWriter, h string, thread cid.Cid) bool {
-	var res map[string]any
-	err := f.o.Pool.View(ctx, h, func(c *pool.Call) error {
-		rep, err := c.Op("answer", thread)
+	var ans map[string]any
+	err := f.o.Pool.Read(ctx, h, func(v store.View) error {
+		st, ok, err := store.ThreadStep(v, thread)
+		if err != nil || !ok || !st.Ended || !st.Client.Defined() {
+			return err
+		}
+		b, ok, err := v.Get(st.Client.Bytes())
 		if err != nil {
 			return err
 		}
-		if rep.Error != "" {
-			return errors.New(rep.Error)
+		if !ok {
+			return fmt.Errorf("the answer %s of thread %s is not in the store", st.Client, thread)
 		}
-		res, err = dagcbor.Map(rep.OK)
+		ans, err = dagcbor.Map(b)
 		return err
 	})
 	if err != nil {
 		f.failed(w, client, h, "the thread's answer", err)
 		return true
 	}
-	if ans, ok := res["answer"].(map[string]any); ok {
+	if ans != nil {
 		f.writeAnswer(w, ans)
 		return true
 	}
