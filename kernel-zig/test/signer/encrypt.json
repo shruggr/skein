@@ -1,0 +1,45 @@
+{
+  "description": "skein's signer (plan-ka-signer): encrypt's output by the rule IV = HMAC-SHA256(the derived symmetric key, draw ‖ plaintext), then AES-256-GCM: IV(32) ‖ ciphertext ‖ tag(16). Computed with go-sdk (key derivation, AES-GCM) and Go's HMAC; test keys only. Hex throughout; counterparty is self, anyone or a compressed public key.",
+  "vectors": [
+    {
+      "root": "1111111111111111111111111111111111111111111111111111111111111111",
+      "level": 2,
+      "protocol": "certificate field encryption",
+      "keyID": "name",
+      "counterparty": "02466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+      "draw": "0707070707070707070707070707070707070707070707070707070707070707",
+      "plaintext": "61206669656c64206b65792c203332206279746573206c6f6e672e2e2e2e2e2e",
+      "ciphertext": "516ea70f5c7273e93e21bb268274e443a18db178173b47b81bc9d370a16251c031e7c3c5fb37349184b74466052d973319c2b287fb1bd7825d95572a01923ca109b81eeb6f764a4468ce8613c087f7ba"
+    },
+    {
+      "root": "1111111111111111111111111111111111111111111111111111111111111111",
+      "level": 2,
+      "protocol": "certificate field encryption",
+      "keyID": "email",
+      "counterparty": "02466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+      "draw": "0707070707070707070707070707070707070707070707070707070707070707",
+      "plaintext": "616e6f74686572206669656c64206b6579",
+      "ciphertext": "3977b0ad586bdaab41a1e34d5a328af9fd09c1fc05504c21b79cd37fa435a02645f6edc705f9617c515a8667253abc993338bc1523e4b0107afd048737cff97123"
+    },
+    {
+      "root": "1111111111111111111111111111111111111111111111111111111111111111",
+      "level": 1,
+      "protocol": "amm pool",
+      "keyID": "k1",
+      "counterparty": "self",
+      "draw": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "plaintext": "746f206d7973656c66",
+      "ciphertext": "01c11d66ac6b8622e7d44c3004df9041d53614e97955fa0bf98c76d211ca2cfcbb55b31bd682bfe510aaf3fd744843068ba3fe8feb353b6a61"
+    },
+    {
+      "root": "4444444444444444444444444444444444444444444444444444444444444444",
+      "level": 0,
+      "protocol": "open things",
+      "keyID": "1",
+      "counterparty": "anyone",
+      "draw": "0101010101010101010101010101010101010101010101010101010101010101",
+      "plaintext": "",
+      "ciphertext": "88951e47915beb44c520be1434b27cea321d94ca3fb271c2006b9cb3effffef5366b2f2090cd17299f64d84e87589d73"
+    }
+  ]
+}

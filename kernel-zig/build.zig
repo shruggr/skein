@@ -14,6 +14,10 @@
 // src/chain_module.zig over chain_methods.zig and the SDK's chain module), part of the host interface:
 // the host runs it (gohost/chainwasm), never the kernel.
 //
+// `zig build signer --release` → zig-out/signer/skein-signer.wasm: skein's signer (plan-ka-signer;
+// src/signer_module.zig over signer_ops.zig), the instance's wallet the host runs with the instance's
+// key (gohost/signer, gohost/signerwasm); the key never enters the kernel.
+//
 // The tests' engine is wasmtime's C API (engine_wasmtime.zig), linked into the test binary only: the
 // release, not vendored. Its directory comes from -Dwasmtime=<dir> or $WASMTIME_C_API, default
 // ~/.local/wasmtime-c-api/wasmtime-v49.0.1-<arch>-<os>-c-api for the machine building
@@ -42,6 +46,9 @@ pub fn build(b: *std.Build) void {
     const chain = chainModule(b, wasm_target, optimize);
     sdkImports(b, chain.artifact.root_module, wasm_target, optimize);
     b.step("chain", "the chain module the host runs (kernel-app section 6): zig-out/chain/skein-chain.wasm").dependOn(&chain.step);
+    const signer = signerModule(b, wasm_target, optimize);
+    sdkImports(b, signer.artifact.root_module, wasm_target, optimize);
+    b.step("signer", "skein's signer, the wallet the host runs (plan-ka-signer): zig-out/signer/skein-signer.wasm").dependOn(&signer.step);
     const fuel = fuelModule(b, wasm_target);
     b.step("fuel", "the fuel compiler (kernel-app fuel stage): zig-out/fuel/skein-fuel.wasm").dependOn(&fuel.step);
     // The compiler's name as a constant the kernel imports (`fuel_compiler`): its first step declares it.
@@ -50,6 +57,7 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&kernel.step);
     b.getInstallStep().dependOn(&auth.step);
     b.getInstallStep().dependOn(&chain.step);
+    b.getInstallStep().dependOn(&signer.step);
     b.getInstallStep().dependOn(&fuel.step);
     if (target.result.cpu.arch.isWasm()) return;
 
@@ -70,6 +78,12 @@ pub fn build(b: *std.Build) void {
     // The tests' host runs the fuel compiler module (fuel_host.zig): its bytes, as built; the kernel its name.
     tmod.addAnonymousImport("fuel_compiler_wasm", .{ .root_source_file = fuel.artifact.getEmittedBin() });
     tmod.addAnonymousImport("fuel_compiler", .{ .root_source_file = fuel_name });
+    // The signer's tests (signer_ops.zig) answer bsvz's own BRC-100 conformance fixtures, taken from
+    // the bsvz the SDK pins (not copied).
+    const bsvz_dep = b.dependency("skein_sdk", .{ .target = target, .optimize = optimize, .wallet = false, .chain = true }).builder.dependency("bsvz", .{ .target = target, .optimize = optimize });
+    for ([_][]const u8{ "getpublickey.json", "createsignature.json", "createhmac.json", "decrypt.json", "encrypt.json", "verifyhmac.json", "verifysignature.json" }) |f| {
+        tmod.addAnonymousImport(b.fmt("bsvz_fixture_{s}", .{f}), .{ .root_source_file = bsvz_dep.path(b.fmt("src/wallet/fixtures/{s}", .{f})) });
+    }
     // LLVM and LLD in every mode: Zig's own x86_64 backend and linker (its Debug default there)
     // leave every symbol of the static libwasmtime.a undefined.
     const tests = b.addTest(.{ .root_module = tmod, .use_llvm = true, .use_lld = true });
@@ -128,6 +142,22 @@ fn chainModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     exe.rdynamic = true;
     exe.stack_size = 8 << 20;
     return b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "chain" } } });
+}
+
+/// skein's signer (plan-ka-signer; src/signer_module.zig over signer_ops.zig) →
+/// zig-out/signer/skein-signer.wasm. `zig build signer --release`, as the kernel: a plain build is Debug.
+fn signerModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.InstallArtifact {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/signer_module.zig"),
+        .target = target,
+        .optimize = optimize,
+        .single_threaded = true,
+        .strip = true,
+    });
+    const exe = b.addExecutable(.{ .name = "skein-signer", .root_module = mod, .use_llvm = true, .use_lld = true });
+    exe.entry = .disabled;
+    exe.rdynamic = true;
+    return b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "signer" } } });
 }
 
 /// The fuel compiler (kernel-app fuel stage; src/fuel_module.zig, over wasm_fuel.zig) →

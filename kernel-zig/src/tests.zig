@@ -30,6 +30,7 @@ test {
     _ = @import("grants.zig");
     _ = @import("on.zig");
     _ = @import("boot_rules.zig");
+    _ = @import("signer_ops.zig");
 }
 
 fn fixtures(a: std.mem.Allocator) !std.json.Value {

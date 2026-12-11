@@ -35,6 +35,10 @@
 //                                                   written, at `time`); nothing open before or after
 //                                                   (session.zig boot)
 //   skein_host_call(instance, index, nargs, memlen) → 0 | 1   a program's import (engine_host.zig)
+//   skein_draw(n) → n | < 0                         the next n bytes of the random stream of the wallet
+//                                                   call in progress (a signing step's), asked by the
+//                                                   host's wallet while the kernel is inside `wallet`
+//                                                   (plan-ka-signer 3); refused outside such a call
 //
 // Imports: `skein_engine` (engine_host.zig), `skein_store` (wasm_store.zig; the chain slice: `source(name)`
 // → a read-only store id over another instance or `chain`), and `skein_peer`:
@@ -196,6 +200,18 @@ fn begin(s: *WasmStore, kind: session.Kind, peers: scheduler.Peers) i32 {
         },
     }
     return 0;
+}
+
+/// plan-ka-signer 3: the next n bytes of the random stream of the wallet call in progress
+/// (scheduler.zig Runtime.drawing: the signing step's), into the result buffer — asked by the host's
+/// wallet, re-entrantly, while the kernel is inside its `wallet` request. Nothing open, or no wallet
+/// call drawing: refused (the host's defect; it fails that wallet call).
+export fn skein_draw(n: usize) i32 {
+    const s = sess orelse return fail("no wallet call is drawing");
+    const buf = gpa.alloc(u8, n) catch return fail("out of memory");
+    defer gpa.free(buf);
+    s.rt.draw(buf) catch return fail("no wallet call is drawing");
+    return setResult(buf);
 }
 
 /// Drop what is open — the instance or view (its runtime freed, its store dropped WITHOUT a commit) —

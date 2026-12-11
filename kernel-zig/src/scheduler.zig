@@ -262,6 +262,11 @@ pub const Runtime = struct {
     /// chain half on the host (plan-ka-chain 8), dropped if the step ends failed (step).
     chain_called: bool = false,
 
+    /// The random stream of the step whose wallet call is in progress (plan-ka-signer 3): set by the
+    /// signing step around its one wallet call, null at any other time. During that call the host's
+    /// wallet may ask the kernel for the next draw of it (`draw`; wasm.zig `skein_draw`) — the one
+    /// question that goes from the host to the kernel (KA §4).
+    drawing: ?*syscalls.Entropy = null,
 
     pub fn init(gpa: std.mem.Allocator, s: Store, r: *runner.Runner, peers: Peers) !*Runtime {
         const rt = try gpa.create(Runtime);
@@ -273,6 +278,13 @@ pub const Runtime = struct {
             .life = std.heap.ArenaAllocator.init(gpa),
         };
         return rt;
+    }
+
+    /// The next draw of the stream of the wallet call in progress (`drawing`), for the host's wallet
+    /// (encrypt's number, KA §4): error.NotDrawing outside such a call.
+    pub fn draw(rt: *Runtime, out: []u8) error{NotDrawing}!void {
+        const e = rt.drawing orelse return error.NotDrawing;
+        e.fill(out);
     }
 
     fn say(rt: *Runtime, comptime f: []const u8, args: anytype) void {
@@ -2124,6 +2136,12 @@ pub const Runtime = struct {
         const q = brc100.decode(frame) catch return error.BadEntry;
         const self = (try selfOf(a, rt.store, null)) orelse return error.NoFirstStep;
         const ask = rt.peers.wallet orelse return error.NoWallet;
+        // The step's random stream (KA §4, the one rule): the thread and its step before it — none,
+        // the signing thread's one step being its first. During the wallet call the host's wallet
+        // may draw from it (encrypt's number, plan-ka-signer 3): a rerun draws the same bytes.
+        var stream = syscalls.Entropy.seeded(thread, "");
+        rt.drawing = &stream;
+        defer rt.drawing = null;
         const answer = ask(rt.peers.ctx, a, frame) catch |err| {
             if (err == error.OutOfMemory) return err;
             rt.say("{s} signing: the host's wallet failed: {s}", .{ short(a, thread), @errorName(err) });
