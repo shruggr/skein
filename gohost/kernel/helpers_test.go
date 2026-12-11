@@ -135,7 +135,8 @@ func cborCID(v any) cid.Cid {
 	return cid.NewCidV1(cid.DagCBOR, h)
 }
 
-// genesis: a minimal instance (no apps beyond what `extra` puts) written through k (open on it).
+// genesis: a minimal instance (no apps beyond what `extra` puts) written through k (open on it):
+// the image record put, the first step made from it (the `image` op). Its first step.
 func genesis(t testing.TB, k *Kernel, handle string, routes []any, extra map[string]any) cid.Cid {
 	t.Helper()
 	g := map[string]any{"kind": "genesis", "identity": identity, "handle": handle, "routes": routes}
@@ -143,9 +144,18 @@ func genesis(t testing.TB, k *Kernel, handle string, routes []any, extra map[str
 		g[key] = v
 	}
 	gc := asCID(t, ok(t)(k.Op("put", g)))
-	e := asCID(t, ok(t)(k.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": gc})))
-	runDue(t, k, 0)
-	return e
+	ok(t)(k.Op("image", map[string]any{"image": gc, "time": []any{1, 0}}))
+	return newest(t, k)
+}
+
+// newest: the newest settled step (its latest `kernel/step`), read through k.
+func newest(t testing.TB, k *Kernel) cid.Cid {
+	t.Helper()
+	rows := ok(t)(k.Events(map[string]any{"name": "kernel/step", "latest": true})).([]any)
+	if len(rows) != 1 {
+		t.Fatalf("%d kernel/step rows", len(rows))
+	}
+	return asCID(t, asMap(t, rows[0])["id"])
 }
 
 // runDue: the host's due service over k (a writer), as a test drives it (kernel-app stage 3): every

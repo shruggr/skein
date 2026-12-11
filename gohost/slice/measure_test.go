@@ -12,12 +12,9 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
-	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/kernel"
-	"github.com/shruggr/skein/gohost/pool"
 )
 
 // The measured run (plan-chain-instance.md 5.4): instances committing transactions and receiving
@@ -188,14 +185,8 @@ func TestCommitsMeasure(t *testing.T) {
 	})
 }
 
-// tipN: instance h's log tip's position (the genesis 0; read from the tip back by `prev`).
+// tipN: the position of instance h's newest admitted arrival (its first step 0).
 func (e *env) tipN(h string) int64 {
 	e.t.Helper()
-	n := int64(-1)
-	e.view(h, func(c *pool.Call, ok func(kernel.Reply, error) any) {
-		for x := ok(c.Op("tip", nil)); x != nil; n++ {
-			x = ok(c.Op("get", x.(cid.Cid))).(map[string]any)["prev"]
-		}
-	})
-	return n
+	return int64(len(e.entriesAfter(h, -1))) - 1
 }

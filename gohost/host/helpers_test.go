@@ -320,7 +320,7 @@ func (v *env) app(h string, start bool) {
 		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
 		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "routes": appRows,
 			"heads": map[string]any{"next/app": app}})
-		ok(w.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": g}))
+		ok(w.Op("image", map[string]any{"image": g, "time": []any{1, 0}}))
 		return nil
 	})
 	if err != nil {
@@ -394,12 +394,13 @@ func has(b []byte, parts ...string) bool {
 	return true
 }
 
-// tipOf: h's log tip.
+// tipOf: h's newest settled step (nothing written leaves it as it was).
 func (v *env) tipOf(h string) any {
 	v.t.Helper()
 	var tip any
 	if err := v.h.Pool().View(context.Background(), h, func(c *pool.Call) error {
-		tip = okv(v.t)(c.Op("tip", nil))
+		rows := okv(v.t)(c.Op("events", map[string]any{"name": "kernel/step", "latest": true})).([]any)
+		tip = rows[0].(map[string]any)["id"]
 		return nil
 	}); err != nil {
 		v.t.Fatal(err)

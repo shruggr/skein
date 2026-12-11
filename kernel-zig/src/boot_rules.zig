@@ -1,8 +1,8 @@
 // The install rules (WP-K6a; step1-plan A6; wp/K6a-plan.md, wp/K6a-build.md): making an instance
 // from an image and its apps' files is ONE kernel operation (design 2026-12-01, "Where logic
 // lives"). This file is that operation's rules as pure functions: the files (paths, modes and git
-// blob CIDs) and the instance's facts in; the blocks to store, the genesis record and its entry
-// out, or a refusal. It does no I/O: every blob comes through the caller's `Source` (WP-K6b binds
+// blob CIDs) and the instance's facts in; the blocks to store and the genesis (image) record out,
+// or a refusal. It does no I/O: every blob comes through the caller's `Source` (WP-K6b binds
 // it to the `src` store), and nothing is written here. WP-K6b exposes it as `skein_boot`.
 //
 // Each rule is named with the R-number of wp/K6a-plan.md. The image's
@@ -61,8 +61,8 @@ pub const Plan = struct {
     blocks: []const Block,
     genesis: Value,
     genesis_cid: []const u8,
-    /// The log's entry 0, naming the genesis (for appendGenesis).
-    entry: Value,
+    /// The boot call's time: the first step's (scheduler.zig firstStep).
+    time: syscalls.Stamp,
     /// The image's root tree (the genesis `tree`: `main`).
     tree: []const u8,
     /// The installed apps' names, in install order.
@@ -491,14 +491,6 @@ fn run(c: *Ctx, in: Input) Err!Plan {
     if (!logm.isGenesis(genesis)) return c.no("the genesis is not one the kernel takes (log.zig isGenesis): a rule the install did not check first", .{});
     const genesis_cid = try c.record(genesis);
 
-    var e = cbor.MapBuilder.init(a);
-    try e.put("kind", cbor.string("log"));
-    try e.put("prev", .null);
-    const t = try a.alloc(Value, 2);
-    t[0] = cbor.int(in.time.sec);
-    t[1] = cbor.int(in.time.nsec);
-    try e.put("time", .{ .array = t });
-    try e.put("genesis", cbor.cidv(genesis_cid));
 
     const names = try a.alloc([]const u8, apps.items.len);
     for (apps.items, names) |x, *n| n.* = x.checked.name;
@@ -507,7 +499,7 @@ fn run(c: *Ctx, in: Input) Err!Plan {
         .blocks = c.blocks.items,
         .genesis = genesis,
         .genesis_cid = genesis_cid,
-        .entry = e.value(),
+        .time = in.time,
         .tree = image_tree.root,
         .apps = names,
     };

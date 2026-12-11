@@ -101,16 +101,15 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 			if err != nil || committed(c) == nil {
 				t.Fatalf("%+v %v", c, err)
 			}
-			entry := entryOf(c)
+			admitted, _, _ := admittedOf(t, p, "a", threadOf(c))
 			if _, has := committed(c)["answer"]; has {
 				t.Fatalf("the COMMIT answered the thread: %v", committed(c))
 			}
 			if logLen(t, p, "a") != n+1 {
 				t.Fatal("the entry is not recorded once")
 			}
-			st := stateOf(t, p, "a")
-			if lg, _ := st["log"].(cid.Cid); !lg.Equals(entry) || processed(t, p, "a") != n {
-				t.Fatalf("processed already: %v", st)
+			if tip := tipOn(t, p, "a"); !tip.Equals(admitted) || processed(t, p, "a") != n {
+				t.Fatalf("processed already: the newest step %v", tip)
 			}
 			// The COMMIT's statements only: the commit step (kernel/step, kernel/thread/<T>) and its
 			// request (kernel/request/ping); nothing of the handler.

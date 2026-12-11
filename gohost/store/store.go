@@ -242,6 +242,16 @@ func Source(e Engine, name string) (View, error) {
 	return e.View(name)
 }
 
+// Made: whether the set s reads holds an instance — a settled step, a `kernel/step` fact key
+// (`v‖kernel/step‖0x00‖…`; kernel-app stage 4: an instance is its steps), as committed (a view: at
+// its snapshot). One key read.
+func Made(s Store) (bool, error) {
+	lo := append([]byte("vkernel/step"), 0)
+	hi := append([]byte("vkernel/step"), 1)
+	kvs, err := s.Keys(lo, hi, 1, false)
+	return len(kvs) > 0, err
+}
+
 // Store is one store id as the kernel's skein_store imports see it. A Store made by Writer is used
 // by one goroutine at a time; one made by View may be used by any number at once.
 type Store interface {

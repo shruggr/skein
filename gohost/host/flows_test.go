@@ -99,8 +99,8 @@ func TestReadyTimeout(t *testing.T) {
 		if r.status != 202 || time.Since(start) < 300*time.Millisecond {
 			t.Fatalf("%s after %v", r, time.Since(start))
 		}
-		var acc struct{ Status, Description, Entry, Thread string }
-		if err := json.Unmarshal(r.body, &acc); err != nil || acc.Status != "accepted" || acc.Entry == "" || acc.Thread == "" {
+		var acc map[string]any
+		if err := json.Unmarshal(r.body, &acc); err != nil || acc["status"] != "accepted" || acc["thread"] == "" || acc["thread"] == nil || acc["entry"] != nil {
 			t.Fatalf("%s %+v", r, acc)
 		}
 		if v.h.Front().Waiting() != 0 {
@@ -108,7 +108,7 @@ func TestReadyTimeout(t *testing.T) {
 		}
 		// the late fact (root adds the row: the answerer's next try answers) finds no waiter; the host
 		// goes on
-		th, err := cid.Decode(acc.Thread)
+		th, err := cid.Decode(acc["thread"].(string))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -342,21 +342,11 @@ func TestRecordKeepsSignedHeaders(t *testing.T) {
 			t.Fatalf("%v %v", r, err)
 		}
 		var got map[string]any
-		if err := v.h.Pool().View(context.Background(), "app", func(c *pool.Call) error {
-			for tip := okv(t)(c.Op("tip", nil)); tip != nil; {
-				e := okv(t)(c.Op("get", tip.(cid.Cid))).(map[string]any)
-				if rc, ok := e["request"].(cid.Cid); ok {
-					rec := okv(t)(c.Op("get", rc)).(map[string]any)
-					if p := rec["payload"].(map[string]any); p["path"] == "/@app/ping" {
-						got = p["headers"].(map[string]any)
-						break
-					}
-				}
-				tip = e["prev"]
+		for _, p := range v.logged("app") {
+			if p["path"] == "/@app/ping" {
+				got = p["headers"].(map[string]any)
+				break
 			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
 		}
 		want := map[string]any{"content-type": "text/plain; charset=x", "x-bsv-topic": "T"}
 		if len(got) != len(want) || got["content-type"] != want["content-type"] || got["x-bsv-topic"] != want["x-bsv-topic"] {

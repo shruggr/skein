@@ -15,15 +15,10 @@ const Mem = struct {
     gpa: std.mem.Allocator,
     blocks: std.StringHashMap([]u8),
     keys: test_keys.Keys,
-    ptrs: std.StringHashMap([]u8),
     puts: usize = 0,
 
     fn init(gpa: std.mem.Allocator) Mem {
-        return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa), .keys = test_keys.Keys.init(gpa), .ptrs = std.StringHashMap([]u8).init(gpa) };
-    }
-    /// The `log` pointer (the log's tip), or null.
-    fn ptr(m: *Mem) ?[]u8 {
-        return m.ptrs.get(index.POINTER);
+        return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa), .keys = test_keys.Keys.init(gpa) };
     }
     fn deinit(m: *Mem) void {
         var it = m.blocks.iterator();
@@ -33,12 +28,6 @@ const Mem = struct {
         }
         m.blocks.deinit();
         m.keys.deinit();
-        var pi = m.ptrs.iterator();
-        while (pi.next()) |e| {
-            m.gpa.free(e.key_ptr.*);
-            m.gpa.free(e.value_ptr.*);
-        }
-        m.ptrs.deinit();
     }
     fn self(ctx: *anyopaque) *Mem {
         return @ptrCast(@alignCast(ctx));
@@ -88,24 +77,7 @@ const Mem = struct {
     fn keyPut(ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
         return self(ctx).keys.put(key, value);
     }
-    fn pointer(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
-        const p = self(ctx).ptrs.get(name) orelse return null;
-        return try a.dupe(u8, p);
-    }
-    /// No batches here: the compare is made at the move (WP-K2).
-    fn setPointer(ctx: *anyopaque, name: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void {
-        const m = self(ctx);
-        const now = m.ptrs.get(name);
-        const same = if (now == null or expected == null) now == null and expected == null else std.mem.eql(u8, now.?, expected.?);
-        if (!same) return error.PointerMoved;
-        try m.keys.checkHolds();
-        if (m.ptrs.fetchRemove(name)) |old| {
-            m.gpa.free(old.key);
-            m.gpa.free(old.value);
-        }
-        try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
-    }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = noSource, .chainPart = noTx };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = noSource, .chainPart = noTx };
     fn noSource(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;
     }
@@ -133,7 +105,7 @@ fn thread(a: std.mem.Allocator, at: i64, nonce: []const u8) !Value {
     return m.value();
 }
 
-/// Part B: a step of `t` on the entry `in`, stating `items` (its facts), ending "continue now",
+/// Part B: a step of `t` on the request `in`, stating `items` (its facts), ending "continue now",
 /// handed to the open write (the write opened if it is not): its kernel part put, the step
 /// {thread, facts, ended, kernel} — not committed.
 fn stepOnly(a: std.mem.Allocator, s: storem.Store, t: []const u8, in: []const u8, items: []const logm.Item) !void {
@@ -144,7 +116,7 @@ fn stepOnly(a: std.mem.Allocator, s: storem.Store, t: []const u8, in: []const u8
     var end = cbor.MapBuilder.init(a);
     try end.put("continue", c.value());
     var k = cbor.MapBuilder.init(a);
-    try k.put("in", cbor.cidv(in));
+    try k.put("request", cbor.cidv(in));
     try k.put("method", cbor.string("start"));
     try k.put("launched", .{ .array = &.{} });
     try k.put("end", end.value());
@@ -217,32 +189,15 @@ test "index (Part B): steps — each write's step settled by the store at its co
     try std.testing.expectEqual(@as(i64, 3), (try s.latestStep(a)).?.tick);
     const want = try keyDump(a, mem.backend());
     try std.testing.expect(want.len > 0);
-    // No log: no `log` pointer moved.
-    try std.testing.expect(mem.ptr() == null);
 
     // reopen: the same keys answer the same
     const ix3 = try index.Index.init(gpa, mem.backend(), false);
     defer ix3.deinit();
-    try std.testing.expect(!try ix3.load());
+    try std.testing.expect(try ix3.load()); // written: it has its format
     const l = (try ix3.store().latestStep(a)).?;
     try std.testing.expectEqual(@as(i64, 3), l.tick);
     try std.testing.expectEqualSlices(u8, s3.cid, l.cid);
     try std.testing.expectEqualStrings(want, try keyDump(a, mem.backend()));
-}
-
-fn appendRequest(a: std.mem.Allocator, s: anytype, prev: *Value, n: *i64, request: []const u8, door: Value) !@import("store.zig").AppendResult {
-    var e = cbor.MapBuilder.init(a);
-    try e.put("kind", cbor.string("log"));
-    try e.put("prev", prev.*);
-    try e.put("time", .{ .array = try a.dupe(Value, &.{ cbor.int(1), cbor.int(n.*) }) });
-    try e.put("request", .{ .cid = request });
-    try e.put("door", door);
-    const r = try s.logAppend(a, e.value());
-    if (r == .ok) {
-        prev.* = .{ .cid = r.ok };
-        n.* += 1;
-    }
-    return r;
 }
 
 /// A fact's content (runtime stage B, objects: the stated fields, no name in it): {of, v} — the
@@ -483,13 +438,7 @@ test "events (0.8.0): a step's own facts, read before its update, are exactly wh
     try sameRows(try s.events(a, .{ .name = "", .prefix = true }), try program.eventsRows(a, s, .{ .name = "", .prefix = true }, null));
 }
 
-/// A log entry at the index's next place, a request entry naming `body`'s record (unsigned: no unique key).
-fn plainEntry(a: std.mem.Allocator, s: anytype, prev: *Value, n: *i64, body: []const u8) ![]const u8 {
-    const r = try appendRequest(a, s, prev, n, try putV(s, a, cbor.string(body)), .{ .map = &.{} });
-    return r.ok;
-}
-
-test "index (design 2c, Part B): the writes — write 1 an entry and its commit step, `log` moved to it; a due write a step on its own, `log` unmoved; a reopened writer finds the newest step; a rollback drops a write" {
+test "index (design 2c, Part B; kernel-app stage 4): the writes — each a step of its own, settled at the next tick; the format key at the first; a rollback drops a write; a reopened writer finds the newest step" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -497,16 +446,13 @@ test "index (design 2c, Part B): the writes — write 1 an entry and its commit 
     defer mem.deinit();
     const ix = try index.Index.init(std.testing.allocator, mem.backend(), false);
     defer ix.deinit();
+    try std.testing.expect(!try ix.load()); // never written: no format key
     const s = ix.store();
-    var prev: Value = .null;
-    var n: i64 = 0;
     const t = try putV(s, a, try thread(a, 1, "a"));
 
-    // Write 1: the entry and its commit step — `log` moves to it.
-    const e0 = try plainEntry(a, s, &prev, &n, "zero");
-    const c0 = try step(a, s, t, e0, &.{});
-    try s.commit();
-    try std.testing.expectEqualSlices(u8, e0, mem.ptr().?);
+    // Write 1: a step (the format key with it).
+    const r0 = try putV(s, a, cbor.string("zero"));
+    const c0 = try step(a, s, t, r0, &.{});
     {
         const r = try index.Index.init(std.testing.allocator, mem.backend(), false);
         defer r.deinit();
@@ -514,57 +460,42 @@ test "index (design 2c, Part B): the writes — write 1 an entry and its commit 
         const l = (try r.store().latestStep(a)).?;
         try std.testing.expectEqual(@as(i64, 1), l.tick);
         try std.testing.expectEqualSlices(u8, c0.cid, l.cid);
-        try std.testing.expectEqualSlices(u8, e0, (try r.store().logTip(a)).?);
     }
-    // Write 2: its processing, on its own; `log` stays.
-    const p0 = try step(a, s, t, e0, &.{});
-    try s.commit();
-    try std.testing.expectEqualSlices(u8, e0, mem.ptr().?);
+    // Write 2: the next step, on its own.
+    const p0 = try step(a, s, t, r0, &.{});
     const at1 = try keyDump(a, mem.backend());
 
-    // A second entry and its commit step, rolled back: nothing of it.
-    _ = try plainEntry(a, s, &prev, &n, "one");
-    try stepOnly(a, s, t, prev.cid, &.{});
+    // A third, rolled back: nothing of it.
+    try stepOnly(a, s, t, try putV(s, a, cbor.string("one")), &.{item("x/one", r0)});
     s.rollback();
     const l1 = (try s.latestStep(a)).?;
     try std.testing.expectEqual(@as(i64, 2), l1.tick);
     try std.testing.expectEqualSlices(u8, p0.cid, l1.cid);
-    try std.testing.expectEqualSlices(u8, e0, (try s.logTip(a)).?);
-    try std.testing.expectEqualSlices(u8, e0, mem.ptr().?);
     try std.testing.expectEqualStrings(at1, try keyDump(a, mem.backend()));
 
-    // Appended again (the same entry), saved; then processed.
-    prev = .{ .cid = e0 };
-    n = 1;
-    const e1 = try plainEntry(a, s, &prev, &n, "one");
-    _ = try step(a, s, t, e1, &.{});
-    try s.commit();
-    _ = try step(a, s, t, e1, &.{});
-    try s.commit();
-    try std.testing.expectEqualSlices(u8, e1, mem.ptr().?);
+    // Written again; then the next.
+    _ = try step(a, s, t, r0, &.{item("x/one", r0)});
+    _ = try step(a, s, t, r0, &.{});
 
-    // A reopened writer reads the position from the keys.
+    // A reopened writer reads the newest step from the keys.
     const ix2 = try index.Index.init(std.testing.allocator, mem.backend(), false);
     defer ix2.deinit();
     try std.testing.expect(try ix2.load());
     try std.testing.expectEqual(@as(i64, 4), (try ix2.store().latestStep(a)).?.tick);
-    try std.testing.expectEqualSlices(u8, e1, (try ix2.store().logTip(a)).?);
 }
 
-test "index (Part B): no step guard — two writers loaded at one step both land, at consecutive ticks, each its parent the step before; a write whose read changed is refused ConditionLost and writes nothing, and goes on once reloaded; a `log` set behind a writer refuses its entry" {
+test "index (Part B): no step guard — two writers loaded at one step both land, at consecutive ticks, each its parent the step before; a write whose read changed is refused ConditionLost and writes nothing, and goes on once reloaded" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var mem = Mem.init(std.testing.allocator);
     defer mem.deinit();
 
-    // Entry 0 and its commit step, written.
+    // A first step, written.
     const w0 = try index.Index.init(std.testing.allocator, mem.backend(), false);
     defer w0.deinit();
-    var prev: Value = .null;
-    var n: i64 = 0;
     const t = try putV(w0.store(), a, try thread(a, 1, "a"));
-    const e0 = try plainEntry(a, w0.store(), &prev, &n, "zero");
+    const e0 = try putV(w0.store(), a, cbor.string("zero"));
     _ = try step(a, w0.store(), t, e0, &.{});
 
     // Two writers loaded at that step.
@@ -597,20 +528,6 @@ test "index (Part B): no step guard — two writers loaded at one step both land
     try wb.store().reload();
     const sb2 = try step(a, wb.store(), t, e0, &.{item("x/c", e0)});
     try std.testing.expectEqual(sb.tick + 1, sb2.tick);
-
-    // A writer with no log expects no `log`: a `log` set behind it refuses its first entry.
-    var fresh = Mem.init(std.testing.allocator);
-    defer fresh.deinit();
-    const wm = try index.Index.init(std.testing.allocator, fresh.backend(), false);
-    defer wm.deinit();
-    try std.testing.expect(!try wm.load());
-    try fresh.backend().vt.setPointer(&fresh, index.POINTER, e0, null);
-    var pn: Value = .null;
-    var nn: i64 = 0;
-    const en = try plainEntry(a, wm.store(), &pn, &nn, "n");
-    try stepOnly(a, wm.store(), t, en, &.{});
-    try std.testing.expectError(error.PointerMoved, wm.store().commit());
-    try std.testing.expectEqualSlices(u8, e0, fresh.ptr().?);
 }
 
 test "index (WP-K4): the events read seeks to `after` for one name — the same rows as reading every event of the name, for every `after` and `limit`; paging gives each once" {

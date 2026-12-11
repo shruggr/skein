@@ -1,8 +1,7 @@
-// The store interface the kernel sees: blocks, the facts, the input log, the
-// live worklist. One implementation (index.zig): the index as ordered keys
-// beside the log, over a key→bytes backend with named pointers — the host's
-// store (wasm_store.zig) in the wasm kernel, in memory in the tests. Everything
-// returned is allocated from the caller's allocator.
+// The store interface the kernel sees: blocks and the facts (the settled steps among them). One
+// implementation (index.zig): the index as ordered keys beside the blocks, over a key→bytes
+// backend — the host's store (wasm_store.zig) in the wasm kernel, in memory in the tests.
+// Everything returned is allocated from the caller's allocator.
 const std = @import("std");
 const cbor = @import("cbor");
 /// The name every step is stated under (log.zig STEP_FACT).
@@ -14,7 +13,6 @@ pub const Rejected = enum {
     duplicate_seq,
     duplicate_envelope,
     duplicate_outcome,
-    out_of_order,
     /// The chain slice: a ping whose fact's version is not newer than the one its route took last
     /// for that source and fact (its latest `kernel/taken/…`): a version is taken once per route, in order.
     already_taken,
@@ -24,13 +22,10 @@ pub const Rejected = enum {
             .duplicate_seq => "duplicate-seq",
             .duplicate_envelope => "duplicate-envelope",
             .duplicate_outcome => "duplicate-outcome",
-            .out_of_order => "out-of-order",
             .already_taken => "already-taken",
         };
     }
 };
-
-pub const AppendResult = union(enum) { ok: []u8, rejected: struct { reason: Rejected, message: []u8 } };
 
 /// A fact's version: the tick of the step that stated it (the store gives each step the next one
 /// when it settles it: the tick is the version of the newest `kernel/step`) and the statement's
@@ -92,23 +87,20 @@ pub const VTable = struct {
     bytes: *const fn (ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8,
     has: *const fn (ctx: *anyopaque, cid: []const u8) anyerror!bool,
     putBlock: *const fn (ctx: *anyopaque, cid: []const u8, bytes: []const u8) anyerror!void,
-    logAppend: *const fn (ctx: *anyopaque, a: std.mem.Allocator, entry: Value) anyerror!AppendResult,
-    logTip: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8,
     /// Part B: the one step the open write settles — {thread, facts: [{name, id}], ended, client?,
     /// kernel: <the kernel's part>} — handed to the store with its commit, which settles it (its
     /// tick, its parent; index.zig header). A second in one write: error.OneStepPerWrite.
     stepPut: *const fn (ctx: *anyopaque, step: Value) anyerror!void,
     /// The write opened before its first read (B.7): what it reads from here is what it depends on.
     begin: *const fn (ctx: *anyopaque) anyerror!void,
-    /// THE WRITE (index.zig commit): the blocks, the entry saved and the step it settles, all or
-    /// nothing, held to what the write read since its begin (a read it depends on changed:
-    /// error.ConditionLost) and, a write that saves an entry, to `log` (another writer moved it first:
-    /// error.PointerMoved) — nothing written; `reload`. On an error the caller rolls back.
+    /// THE WRITE (index.zig commit): the blocks and the step it settles, all or nothing, held to
+    /// what the write read since its begin (a read it depends on changed: error.ConditionLost) —
+    /// nothing written; `reload`. On an error the caller rolls back.
     commit: *const fn (ctx: *anyopaque) anyerror!void,
     /// Nothing of the write since the last commit is written.
     rollback: *const fn (ctx: *anyopaque) void,
-    /// Design 2b-2: the write dropped and the position the store holds taken in again (the `log`
-    /// tip): after a write a changed read or another writer's move refused.
+    /// Design 2b-2: the write dropped and the store as it holds it taken in again: after a write a
+    /// changed read refused.
     reload: *const fn (ctx: *anyopaque) anyerror!void,
     /// 0.5.0: the event index read (index.zig `events`), newest last.
     events: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror![]EventRow,
@@ -147,12 +139,6 @@ pub const Store = struct {
         const blk = try cbor.block(a, v);
         try s.putBlock(blk.cid, blk.bytes);
         return blk.cid;
-    }
-    pub fn logAppend(s: Store, a: std.mem.Allocator, entry: Value) !AppendResult {
-        return s.vt.logAppend(s.ctx, a, entry);
-    }
-    pub fn logTip(s: Store, a: std.mem.Allocator) !?[]u8 {
-        return s.vt.logTip(s.ctx, a);
     }
     pub fn stepPut(s: Store, step: Value) !void {
         return s.vt.stepPut(s.ctx, step);

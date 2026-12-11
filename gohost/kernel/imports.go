@@ -12,13 +12,13 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// THE TABLE of the kernel's 29 imports (kernel-zig/src/wasm_store.zig `shim`, engine_host.zig `shim`,
+// THE TABLE of the kernel's 27 imports (kernel-zig/src/wasm_store.zig `shim`, engine_host.zig `shim`,
 // wasm.zig `peer`): defined once per Engine. An import is added or changed here, and only here;
 // NewEngine refuses a kernel whose import list differs.
 //
 // Each import finds its Kernel with c.Data(). A failure inside an import (an error returned by
 // `impl`) unwinds the kernel's call and kills the Kernel (ErrDead): store errors where the import
-// has no error answer (get, has, pointer_get, rollback, begin other than a view's refusal), an
+// has no error answer (get, has, rollback, begin other than a view's refusal), an
 // address outside the kernel's memory, a store id or program instance that does not exist.
 func imports() []engine.HostDef {
 	return []engine.HostDef{
@@ -29,8 +29,6 @@ func imports() []engine.HostDef {
 		def("skein_store", "begin", i32s(1), nil, storeBegin),
 		def("skein_store", "commit", i32s(3), i32s(1), storeCommit),
 		def("skein_store", "rollback", i32s(1), nil, storeRollback),
-		def("skein_store", "pointer_get", i32s(3), i32s(1), pointerGet),
-		def("skein_store", "pointer_set", i32s(7), i32s(1), pointerSet),
 		def("skein_store", "key_get", i32s(3), i32s(1), keyGet),
 		def("skein_store", "key_range", i32s(7), i32s(1), keyRange),
 		def("skein_store", "key_put", i32s(5), i32s(1), keyPut),
@@ -225,8 +223,7 @@ func storeBegin(k *Kernel, s []uint64) error {
 // commit(id, step, step_len): the batch, settling the step it carries (dag-cbor {thread, facts,
 // ended, client?, kernel}; step_len 0: none; store.Conditional.Step), held to the reads the frame
 // noted since its begin. 0 written; -1 a store error (a view's refusal, a step that is not one, a
-// store that settles none, included); -2 a pointer moved (WP-K2); -3 a condition of the write no
-// longer held (store.ErrRefused: a read it depends on changed, or the chain's part's), nothing of
+// store that settles none, included); -3 a condition of the write no longer held (store.ErrRefused: a read it depends on changed, or the chain's part's), nothing of
 // the batch written.
 func storeCommit(k *Kernel, s []uint64) error {
 	st, err := k.store(arg(s, 0))
@@ -261,8 +258,6 @@ func storeCommit(k *Kernel, s []uint64) error {
 	switch err := st.Commit(); {
 	case err == nil:
 		set(s, 0)
-	case errors.Is(err, store.ErrPointerMoved):
-		set(s, -2)
 	case errors.Is(err, store.ErrRefused):
 		set(s, -3)
 	default:
@@ -408,55 +403,6 @@ func storeRollback(k *Kernel, s []uint64) error {
 		k.writing = false
 	}
 	return st.Rollback()
-}
-
-func pointerGet(k *Kernel, s []uint64) error {
-	st, err := k.store(arg(s, 0))
-	if err != nil {
-		return err
-	}
-	name, err := k.memCopy(arg(s, 1), arg(s, 2))
-	if err != nil {
-		return err
-	}
-	c, ok, err := st.Pointer(string(name))
-	if err != nil {
-		return err
-	}
-	if !ok {
-		set(s, -1)
-		return nil
-	}
-	set(s, k.hold(c))
-	return nil
-}
-
-// pointer_set (WP-K2): the move with the CID it expects (length 0: the pointer must not exist).
-func pointerSet(k *Kernel, s []uint64) error {
-	st, err := k.store(arg(s, 0))
-	if err != nil {
-		return err
-	}
-	name, err := k.memCopy(arg(s, 1), arg(s, 2))
-	if err != nil {
-		return err
-	}
-	c, err := k.memCopy(arg(s, 3), arg(s, 4))
-	if err != nil {
-		return err
-	}
-	var expected []byte
-	if arg(s, 6) > 0 {
-		if expected, err = k.memCopy(arg(s, 5), arg(s, 6)); err != nil {
-			return err
-		}
-	}
-	if st.SetPointer(string(name), c, expected) != nil {
-		set(s, -1)
-	} else {
-		set(s, 0)
-	}
-	return nil
 }
 
 // ------------------------------------------------------------------ the index operations (plan-facts-index R-b)

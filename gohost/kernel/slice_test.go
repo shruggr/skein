@@ -15,19 +15,29 @@ import (
 
 // The chain slice through the embedded kernel (plan-chain-slice-answers.md boundary 1-4, 6-9).
 
-// sourcesOf: Peers.Source over se as the pool gives it — the chain, or an instance with a log.
+// sourcesOf: Peers.Source over se as the pool gives it — the chain, or an instance (store.Made).
 func sourcesOf(se store.Engine) func(string) (store.View, error) {
 	return func(name string) (store.View, error) {
 		v, err := store.Source(se, name)
 		if err != nil || name == store.ChainSource {
 			return v, err
 		}
-		if _, ok, err := v.Pointer("log"); err != nil || !ok {
+		if ok, err := store.Made(v); err != nil || !ok {
 			v.Close()
 			return nil, err
 		}
 		return v, nil
 	}
+}
+
+// lastStepKey: the key of a store's newest `kernel/step` fact (nil: none) — what a write that lands
+// moves on.
+func lastStepKey(s store.Store) []byte {
+	kvs, _ := s.Keys(append([]byte("vkernel/step"), 0), append([]byte("vkernel/step"), 1), 1, true)
+	if len(kvs) == 0 {
+		return nil
+	}
+	return kvs[0].Key
 }
 
 // joinWriter: a writer that takes chain_part and commits it with its batch (the pool's join,
@@ -290,8 +300,7 @@ func TestSubmitAndPing(t *testing.T) {
 			tipOf := func(h string) []byte {
 				v, _ := se.View(h)
 				defer v.Close()
-				p, _, _ := v.Pointer("log")
-				return p
+				return lastStepKey(v)
 			}
 			// a checked on another instance (its own kernel, k2); b checked on ts. b's COMMIT records it
 			// with the module (the output unspent as it reads), and before its write lands a is written
@@ -317,8 +326,8 @@ func TestSubmitAndPing(t *testing.T) {
 			}
 			k2.Close()
 			v, _ := se.View("ts")
-			if p, _, _ := v.Pointer("log"); !bytes.Equal(p, tip) {
-				t.Fatal("the lost commit moved the log")
+			if p := lastStepKey(v); !bytes.Equal(p, tip) {
+				t.Fatal("the lost commit wrote a step")
 			}
 			if has, _ := v.Has(chain.TxCID(*b.TxID()).Bytes()); has {
 				t.Fatal("the lost commit's transaction was written")

@@ -61,7 +61,7 @@ func TestNoRerunForAnotherCommit(t *testing.T) {
 		commit(t, p, "a", "/ping")
 		n := logLen(t, p, "a")
 		c, err := commitOn(t, p, "a", a, r)
-		if err != nil || committed(c) == nil || c.Reruns != 0 || c.Placed != 0 {
+		if err != nil || committed(c) == nil || c.Reruns != 0 {
 			t.Fatalf("%+v %v", c, err)
 		}
 		if logLen(t, p, "a") != n+1 {

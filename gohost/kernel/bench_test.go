@@ -12,6 +12,7 @@ import (
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernelwasm"
+	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
 )
 
@@ -102,7 +103,7 @@ func opened(b *testing.B, e *Engine, s *mem.Engine, i int, wasm []byte) (*Kernel
 	if err := k.Open(w, quiet); err != nil {
 		b.Fatal(err)
 	}
-	if _, has, _ := w.Pointer("log"); !has {
+	if has, _ := store.Made(w); !has {
 		genesis(b, k, h, []any{row}, nil)
 	}
 	var p cid.Cid

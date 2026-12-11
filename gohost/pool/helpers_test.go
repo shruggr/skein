@@ -457,7 +457,7 @@ func makeInstanceWith(t testing.TB, p *Pool, h string, rows []any) progs {
 		probeApp := put(map[string]any{"kind": "app", "name": "probe", "programs": map[string]any{"probe": ps.probe}})
 		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "routes": rows,
 			"heads": map[string]any{"next/app": app, "probe/app": probeApp}})
-		ok(t)(w.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": g}))
+		ok(t)(w.Op("image", map[string]any{"image": g, "time": []any{1, 0}}))
 		return nil
 	})
 	if err != nil {
@@ -547,36 +547,28 @@ func committed(c Committed) map[string]any {
 	return x
 }
 
-// stateOf: {log} on a view of h.
-func stateOf(t testing.TB, p *Pool, h string) map[string]any {
-	t.Helper()
-	var out map[string]any
-	if err := p.View(context.Background(), h, func(c *Call) error {
-		out = asMap(t, ok(t)(c.Op("state", nil)))
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return out
-}
 
 // opper: a Call or a Writer (their ops).
 type opper interface {
 	Op(op string, val any) (kernel.Reply, error)
 }
 
-// logLenOf: the log's length, from its tip back by `prev`.
+// logLenOf: the arrivals admitted (kernel-app stage 4: the steps that admit one, `kernel.commit`,
+// and the first, `kernel.genesis`).
 func logLenOf(t testing.TB, c opper) int64 {
 	t.Helper()
 	var n int64
-	for x := ok(t)(c.Op("tip", nil)); x != nil; n++ {
-		x = asMap(t, ok(t)(c.Op("get", x)))["prev"]
+	for _, x := range ok(t)(c.Op("events", map[string]any{"name": "kernel/step"})).([]any) {
+		switch kernelPartOf(t, c, asMap(t, asMap(t, x)["record"]))["method"] {
+		case "kernel.commit", "kernel.genesis":
+			n++
+		}
 	}
 	return n
 }
 
-// processedOf: the log's entries processed (stage S2: its length, less one while the latest
-// kernel/step — the tip entry's commit step — ends "continue now": its processing is due).
+// processedOf: the arrivals processed (stage S2: their count, less one while the latest
+// kernel/step — the newest admitting step — ends "continue now": its processing is due).
 func processedOf(t testing.TB, c opper) int64 {
 	t.Helper()
 	n := logLenOf(t, c)
@@ -606,7 +598,7 @@ func processed(t testing.TB, p *Pool, h string) int64 {
 	return n
 }
 
-// dump: the set's index keys and pointers as text, read through a writer of the store (committed).
+// dump: the set's index keys as text, read through a writer of the store (committed).
 func dump(t testing.TB, s store.Engine, set string) string {
 	t.Helper()
 	w, err := s.Writer(set)
@@ -621,11 +613,6 @@ func dump(t testing.TB, s store.Engine, set string) string {
 	for _, kv := range ks {
 		fmt.Fprintf(&b, "%x = %x\n", kv.Key, kv.Value)
 	}
-	p, _, err := w.Pointer("log")
-	if err != nil {
-		t.Fatal(err)
-	}
-	fmt.Fprintf(&b, "log = %x\n", p)
 	return b.String()
 }
 

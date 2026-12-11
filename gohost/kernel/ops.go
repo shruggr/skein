@@ -28,7 +28,6 @@ func (k *Kernel) Commit(ready dagcbor.Raw) (Reply, error) { return k.Op("commit"
 // CallProgram: the kernel's `call` op: {program, fn, arg, caller?, now}.
 func (k *Kernel) CallProgram(v any) (Reply, error) { return k.Op("call", v) }
 
-func (k *Kernel) Tip() (Reply, error)             { return k.Op("tip", nil) }
 func (k *Kernel) Get(c cid.Cid) (Reply, error)    { return k.Op("get", c) }
 func (k *Kernel) Has(c cid.Cid) (Reply, error)    { return k.Op("has", c) }
 func (k *Kernel) Head(name string) (Reply, error) { return k.Op("head", name) }

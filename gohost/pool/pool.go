@@ -14,7 +14,6 @@ package pool
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"runtime"
 	"sync"
@@ -22,7 +21,6 @@ import (
 	"time"
 
 	"github.com/ipfs/go-cid"
-	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store"
 )
@@ -259,12 +257,11 @@ func (p *Pool) Job(ctx context.Context, handle string, fn func(w *Writer) error)
 	})
 }
 
-// Boot: skein_boot into handle's set (it must be empty), on handle's queue, then in the same job the
-// due call for the genesis's thread and what it sets off (kernel-app stage 3: the boot ends at the
-// genesis's commit step; its step makes the instance). src holds the files as git blob objects; args
-// the dag-cbor arguments (A6). The
-// answer's dag-cbor ({entry, genesis, thread, tree, apps} | {need}); a rule's refusal is a
-// *kernel.Refusal; the genesis's step not ending done, an error (the kernel's NotProcessed).
+// Boot: skein_boot into handle's set (it must be empty), on handle's queue (kernel-app stage 4: the
+// kernel makes the instance's first step from the image in the boot's one write; nothing is left
+// due). src holds the files as git blob objects; args the dag-cbor arguments (A6). The answer's
+// dag-cbor ({genesis, tree, apps} | {need}); a rule's refusal is a *kernel.Refusal; a first step
+// that ended failed, an error (the kernel's, its step written failed).
 // Config.Stopped is not asked: it is of made instances, and the set Boot writes is empty (the
 // kernel refuses any other).
 func (p *Pool) Boot(ctx context.Context, handle string, src store.Store, args []byte) ([]byte, error) {
@@ -280,31 +277,7 @@ func (p *Pool) Boot(ctx context.Context, handle string, src store.Store, args []
 		}
 		b, err := c.k.Boot(src, dst, args, c.peers())
 		out = b
-		if err != nil {
-			return err
-		}
-		m, err := dagcbor.Map(out)
-		if err != nil {
-			return err
-		}
-		g, ok := m["thread"].(cid.Cid)
-		if !ok {
-			return nil // {need}: nothing was written
-		}
-		open := p.openWriter(handle)
-		if err := open(c); err != nil {
-			return err
-		}
-		c.reopen = open
-		d, err := c.due(g, time.Now(), false)
-		if err != nil {
-			return fmt.Errorf("pool: boot %s: the genesis's step: %w", handle, err)
-		}
-		c.followOn()
-		if d.State != "finished" {
-			return fmt.Errorf("pool: boot %s: NotProcessed: the genesis's thread is %s", handle, d.State)
-		}
-		return nil
+		return err
 	})
 	return out, err
 }
@@ -408,7 +381,7 @@ func (p *Pool) openView(handle string) func(*call) error {
 			return err
 		}
 		c.view = v // closed by with, after the kernel
-		if _, ok, err := v.Pointer("log"); err != nil {
+		if ok, err := store.Made(v); err != nil {
 			return err
 		} else if !ok {
 			return ErrNoState

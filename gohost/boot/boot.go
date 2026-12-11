@@ -65,7 +65,6 @@ type Config struct {
 // Instance: a made instance, as the kernel's answer to its boot says.
 type Instance struct {
 	Handle  string
-	Entry   cid.Cid
 	Genesis cid.Cid
 	Tree    cid.Cid
 	Apps    []string
@@ -154,14 +153,13 @@ func (m *Maker) Make(ctx context.Context, handle string, im Image, grants map[st
 	return in, nil
 }
 
-// Made: whether handle is a made instance here (its set's `log` pointer, the boot's own).
+// Made: whether handle is a made instance here (its set holds a settled step: store.Made).
 func (m *Maker) Made(handle string) (bool, error) {
 	w, err := m.c.Store.Writer(handle)
 	if err != nil {
 		return false, err
 	}
-	_, ok, err := w.Pointer("log")
-	return ok, err
+	return store.Made(w)
 }
 
 // boot: walk the image, call skein_boot; on a need, walk the entries asked for and call once more.
@@ -340,9 +338,6 @@ func decode(handle string, b []byte) (Instance, error) {
 		return Instance{}, fmt.Errorf("boot: the answer for %q: %s", handle, f)
 	}
 	var ok bool
-	if in.Entry, ok = v["entry"].(cid.Cid); !ok {
-		return bad("entry")
-	}
 	if in.Genesis, ok = v["genesis"].(cid.Cid); !ok {
 		return bad("genesis")
 	}

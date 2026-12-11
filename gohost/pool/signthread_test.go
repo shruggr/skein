@@ -39,7 +39,7 @@ func makeSigner(t testing.TB, p *Pool, h string, ik *ec.PrivateKey) {
 		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
 		g := put(map[string]any{"kind": "genesis", "identity": ik.PubKey().Compressed(), "handle": h, "routes": signRows,
 			"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": []any{"signer"}}})
-		ok(t)(w.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": g}))
+		ok(t)(w.Op("image", map[string]any{"image": g, "time": []any{1, 0}}))
 		return nil
 	})
 	if err != nil {

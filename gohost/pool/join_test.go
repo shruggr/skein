@@ -32,7 +32,7 @@ func bootTxstatus(t testing.TB, p *Pool, s store.Engine, h string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m, _ := dagcbor.Map(ans); m["entry"] == nil {
+	if m, _ := dagcbor.Map(ans); m["genesis"] == nil {
 		t.Fatalf("not made: %v", m)
 	}
 }
@@ -195,7 +195,7 @@ func testPart(t testing.TB, n string) []byte {
 }
 
 // The join's faults are the store's -1, never the chain's -3, and write nothing: a batch carrying a
-// chain part that does not move `log`; a second part on one batch; a pool with no chain.
+// chain part that is no COMMIT's; a second part on one batch; a pool with no chain.
 func TestJoinFaults(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		svc, err := chain.New(chain.Config{Store: s, Network: chain.Regtest})
@@ -203,7 +203,8 @@ func TestJoinFaults(t *testing.T) {
 			t.Fatal(err)
 		}
 		part := testPart(t, "x")
-		try := func(ch Chain, moveLog, twice bool) error {
+		block := cid.NewCidV1(cid.Raw, []byte("\x00block")).Bytes()
+		try := func(ch Chain, admitting, twice bool) error {
 			w, err := s.Writer("x")
 			if err != nil {
 				t.Fatal(err)
@@ -220,11 +221,8 @@ func TestJoinFaults(t *testing.T) {
 				j.Rollback()
 				return ErrPartNamed
 			}
-			if moveLog {
-				entry := cid.NewCidV1(cid.Raw, []byte("\x00entry")).Bytes()
-				j.Put(entry, []byte("e"))
-				j.SetPointer("log", entry, nil)
-			}
+			j.Put(block, []byte("b"))
+			j.admitting = admitting // a COMMIT frame's write (Writer.commit sets it)
 			return j.Commit()
 		}
 		for _, x := range []struct {
@@ -232,7 +230,7 @@ func TestJoinFaults(t *testing.T) {
 			moved, twice bool
 			want         error
 		}{
-			{svc, false, false, ErrTxNotLogged},
+			{svc, false, false, ErrTxNotAdmitted},
 			{svc, true, true, ErrPartNamed},
 			{nil, true, false, ErrNoChain},
 		} {
@@ -240,8 +238,8 @@ func TestJoinFaults(t *testing.T) {
 				t.Fatalf("%v, want %v", err, x.want)
 			}
 			v, _ := s.View("x")
-			if p, ok, _ := v.Pointer("log"); ok {
-				t.Fatalf("written: log %x", p)
+			if has, _ := v.Has(block); has {
+				t.Fatal("written: the batch's block")
 			}
 			v.Close()
 			if r, _ := svc.Latest("chain/test/x"); r != nil {

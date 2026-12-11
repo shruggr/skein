@@ -45,9 +45,9 @@ func TestTxstatusAndOverlay(t *testing.T) {
 			if len(ts.Apps) != 1 || ts.Apps[0] != "txstatus" {
 				t.Fatalf("%+v", ts)
 			}
-			// one Writer for Made's look, one per skein_boot call (need, then made), one for the
-			// genesis's due call (kernel-app stage 3: Pool.Boot's)
-			if n := sp.count(sp.writers, tsHandle); n != 4 {
+			// one Writer for Made's look, one per skein_boot call (need, then made; kernel-app stage 4:
+			// the first step is skein_boot's own write, no due call)
+			if n := sp.count(sp.writers, tsHandle); n != 3 {
 				t.Errorf("ts: %d writers of the set", n)
 			}
 			if n := rows(t, p, tsHandle); n != 11 { // the default image's 5 and txstatus's 6
@@ -128,8 +128,8 @@ func TestInsideEntry(t *testing.T) {
 	if len(in.Apps) != 1 || in.Apps[0] != "txstatus" {
 		t.Fatalf("%+v", in)
 	}
-	if n := s.count(s.writers, "inside"); n != 3 {
-		t.Errorf("%d writers: want Made's, one skein_boot and the genesis's due call", n)
+	if n := s.count(s.writers, "inside"); n != 2 {
+		t.Errorf("%d writers: want Made's and one skein_boot", n)
 	}
 	if n := rows(t, p, "inside"); n != 11 {
 		t.Errorf("%d rows", n)

@@ -106,13 +106,8 @@ func TestViewsWhileCommitting(t *testing.T) {
 						default:
 						}
 						err := p.View(context.Background(), "a", func(c *Call) error {
-							// One snapshot: the view's log and its index agree while the writer commits; the
-							// tip processed, or (between a COMMIT's two writes, design 2c) saved and not yet.
-							st := asMap(t, ok(t)(c.Op("state", nil)))
-							tip := ok(t)(c.Op("tip", nil)).(cid.Cid)
-							if !st["log"].(cid.Cid).Equals(tip) {
-								t.Errorf("a view's log %v, its index's tip %v", st["log"], tip)
-							}
+							// One snapshot while the writer commits: the newest admission processed, or
+							// (between a COMMIT's two writes, design 2c) saved and not yet.
 							if n, done := logLenOf(t, c), processedOf(t, c); done != n && done != n-1 {
 								t.Errorf("a view at %d entries with %d processed", n, done)
 							}
@@ -226,10 +221,10 @@ func TestInstancesOverlap(t *testing.T) {
 	})
 }
 
-// A real pointer move between the pool's open and its save: the store answers ErrPointerMoved, the
-// kernel takes in the new position and answers `again` slot, and the same READY is placed again on the
-// same writer (no CHECK again), after the other writer's entry (design 2b-2).
-func TestPointerMovedPlacedAgain(t *testing.T) {
+// Another writer commits between the pool's open and its save (kernel-app stage 4): no slot to
+// take — the pool's COMMIT lands at once after the other's (no `again`, no CHECK again), both
+// admitted.
+func TestAnotherWriterFirstBothLand(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			f := &faulty{Engine: s}
@@ -272,48 +267,15 @@ func TestPointerMovedPlacedAgain(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.set(nil, nil)
-			if committed(c) == nil || c.Placed != 1 || c.Reruns != 0 || logLen(t, p, "a") != before+2 {
-				t.Fatalf("%+v, log %d → %d", c, before, logLen(t, p, "a"))
+			if committed(c) == nil || c.Reruns != 0 || logLen(t, p, "a") != before+2 {
+				t.Fatalf("%+v, admitted %d → %d", c, before, logLen(t, p, "a"))
 			}
-			// The pool's first COMMIT write was refused (the store's own compare), then placed again it
-			// wrote its entry (the COMMIT's write) and, in the same job, its handler's step (its due call).
-			if saves != 3 {
-				t.Fatalf("%d pointer-moving saves", saves)
+			// The pool's COMMIT wrote its admitting step and, in the same job, its handler's step (its
+			// due call).
+			if saves != 2 {
+				t.Fatalf("%d saves", saves)
 			}
 		})
-	})
-}
-
-// `log` refused at every attempt (the store's ErrPointerMoved): the kernel answers `again` slot each
-// time, the same READY is placed again — MaxReruns times, then ErrContended (an ErrNotAppended);
-// nothing of it in the log, nothing reported (the kernel never failed); the instance goes on.
-func TestSlotLostEveryTime(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		f := &faulty{Engine: mem.New()}
-		p, rec := newPool(t, e, f, Config{})
-		makeInstance(t, p, "a")
-		ready := check(t, p, "a", "/ping")
-		before := logLen(t, p, "a")
-		var refused atomic.Int32
-		f.set(func(set string) error {
-			if set == "a" {
-				refused.Add(1)
-				return store.ErrPointerMoved
-			}
-			return nil
-		}, nil)
-		err := p.Job(context.Background(), "a", func(w *Writer) error {
-			_, err := ready.in(w)
-			return err
-		})
-		f.set(nil, nil)
-		if !errors.Is(err, ErrContended) || !errors.Is(err, ErrNotAppended) || refused.Load() != MaxReruns+1 {
-			t.Fatalf("%v; %d refused", err, refused.Load())
-		}
-		if logLen(t, p, "a") != before || len(rec.emits("a")) != 0 {
-			t.Fatal("something of it was written or reported")
-		}
-		commit(t, p, "a", "/c") // the instance goes on
 	})
 }
 
@@ -625,7 +587,7 @@ func TestThousandsLeaveNothing(t *testing.T) {
 					h := fmt.Sprint("i", i)
 					makeInstance(t, p, h)
 					if err := p.View(context.Background(), h, func(c *Call) error {
-						_, err := c.Op("tip", nil)
+						_, err := c.Op("head", "main")
 						return err
 					}); err != nil {
 						t.Error(err)
@@ -710,12 +672,12 @@ func TestMisuse(t *testing.T) {
 			kw = w
 			return nil
 		})
-		if _, err := kw.Op("tip", nil); !errors.Is(err, ErrDone) {
+		if _, err := kw.Op("head", "main"); !errors.Is(err, ErrDone) {
 			t.Fatal(err)
 		}
 		var kc *Call
 		p.View(context.Background(), "a", func(c *Call) error { kc = c; return nil })
-		if _, err := kc.Op("tip", nil); !errors.Is(err, ErrDone) {
+		if _, err := kc.Op("head", "main"); !errors.Is(err, ErrDone) {
 			t.Fatal(err)
 		}
 	})

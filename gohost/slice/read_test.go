@@ -2,7 +2,6 @@ package slice
 
 import (
 	"context"
-	"reflect"
 	"testing"
 	"time"
 
@@ -42,46 +41,48 @@ func (e *env) view(h string, fn func(c *pool.Call, ok func(kernel.Reply, error) 
 	}
 }
 
-// entry: one log entry, decoded, with its CID and its position in the log (the genesis 0).
+// entry: one admitted arrival (kernel-app stage 4: an admitting step, `kernel.commit`, or the first,
+// `kernel.genesis`): the settled step's CID, its kernel part (its door read in: a block of its own)
+// with the route name of a ping's firing (`name`, from its thread's opening), and its position (the
+// first step 0).
 type entry struct {
 	id  cid.Cid
 	m   map[string]any
 	pos int64
 }
+
 func (x entry) name() string {
 	s, _ := x.m["name"].(string)
 	return s
 }
 func (x entry) door() map[string]any { d, _ := x.m["door"].(map[string]any); return d }
 
-// entriesAfter: h's log entries at positions > after (the genesis 0), oldest first, read from the
-// tip back by `prev` to the genesis; and the chain is checked: each entry's prev is the one before,
-// the first names none.
+// entriesAfter: h's admitted arrivals at positions > after (the first step 0), oldest first, read
+// from its settled steps in tick order.
 func (e *env) entriesAfter(h string, after int64) []entry {
 	e.t.Helper()
 	var all []entry
 	e.view(h, func(c *pool.Call, ok func(kernel.Reply, error) any) {
-		tip := ok(c.Op("tip", nil))
-		for tip != nil {
-			m := ok(c.Op("get", tip.(cid.Cid))).(map[string]any)
-			if dc, isLink := m["door"].(cid.Cid); isLink { // the door: a block of its own (stage 4)
+		for _, x := range ok(c.Op("events", map[string]any{"name": "kernel/step"})).([]any) {
+			row := x.(map[string]any)
+			st := row["record"].(map[string]any)
+			m := ok(c.Op("get", st["kernel"].(cid.Cid))).(map[string]any)
+			if m["method"] != "kernel.commit" && m["method"] != "kernel.genesis" {
+				continue
+			}
+			if dc, isLink := m["door"].(cid.Cid); isLink {
 				m["door"] = ok(c.Op("get", dc))
 			}
-			all = append(all, entry{id: tip.(cid.Cid), m: m})
-			tip = m["prev"]
+			if f, isPing := ok(c.Op("get", st["thread"].(cid.Cid))).(map[string]any)["arrival"].(map[string]any)["firing"].(map[string]any); isPing {
+				m["name"] = f["name"]
+			}
+			all = append(all, entry{id: row["id"].(cid.Cid), m: m, pos: int64(len(all))})
 		}
 	})
-	for i, j := 0, len(all)-1; i < j; i, j = i+1, j-1 {
-		all[i], all[j] = all[j], all[i]
-	}
 	var out []entry
-	for i := range all {
-		all[i].pos = int64(i)
-		if i > 0 && !reflect.DeepEqual(all[i].m["prev"], all[i-1].id) || i == 0 && all[i].m["prev"] != nil {
-			e.t.Fatalf("%s: the log is not one chain at position %d", h, i)
-		}
-		if all[i].pos > after {
-			out = append(out, all[i])
+	for _, x := range all {
+		if x.pos > after {
+			out = append(out, x)
 		}
 	}
 	return out

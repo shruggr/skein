@@ -31,7 +31,7 @@ func TestImportTable(t *testing.T) {
 			}
 			got := m.FuncImports()
 			m.Close()
-			if len(got) != 29 {
+			if len(got) != 27 {
 				t.Fatalf("%d imports", len(got))
 			}
 			if err := sameImports(got, imports()); err != nil {
@@ -39,12 +39,12 @@ func TestImportTable(t *testing.T) {
 			}
 			changed := append([]engine.FuncImport(nil), got...)
 			for i, f := range changed {
-				if f.Name == "pointer_set" {
-					changed[i].Params = f.Params[:5] // the kernel before WP-K2
+				if f.Name == "commit" {
+					changed[i].Params = f.Params[:1] // a kernel before Part B (no step handed)
 				}
 			}
 			err = sameImports(changed, imports())
-			if err == nil || !strings.Contains(err.Error(), "skein_store.pointer_set(i32, i32, i32, i32, i32) -> (i32); this host defines skein_store.pointer_set(i32, i32, i32, i32, i32, i32, i32) -> (i32)") {
+			if err == nil || !strings.Contains(err.Error(), "skein_store.commit(i32) -> (i32); this host defines skein_store.commit(i32, i32, i32) -> (i32)") {
 				t.Fatalf("%v", err)
 			}
 			if _, err := NewEngine(b.New(), enginetest.EmptyModule()); err == nil || !strings.Contains(err.Error(), "env.x() -> (); this host defines no such import") {
@@ -54,8 +54,8 @@ func TestImportTable(t *testing.T) {
 	}
 }
 
-// A minimal genesis: appended, started, state, routes, a refused check (kernel.test.js test 1), over
-// the real store.
+// A minimal instance: its first step made (the `image` op), its newest step, routes, a refused check
+// (kernel.test.js test 1), over the real store.
 func TestGenesis(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		eachStore(t, func(t *testing.T, se store.Engine) {
@@ -64,10 +64,12 @@ func TestGenesis(t *testing.T) {
 			if err := k.Open(w, quiet); err != nil {
 				t.Fatal(err)
 			}
-			entry := genesis(t, k, "a", []any{row}, nil)
-			st := asMap(t, ok(t)(k.State()))
-			if !asCID(t, st["log"]).Equals(entry) || len(st) != 1 {
-				t.Fatalf("state %v", st)
+			first := genesis(t, k, "a", []any{row}, nil)
+			if !newest(t, k).Equals(first) {
+				t.Fatal("the first step is not the newest")
+			}
+			if ok, err := store.Made(w); err != nil || !ok {
+				t.Fatalf("made %v %v", ok, err)
 			}
 			routes := asMap(t, ok(t)(k.Routes()))
 			if rows := routes["rows"].([]any); len(rows) != 1 || asMap(t, rows[0])["path"] != "/kernel/head" {
@@ -112,7 +114,7 @@ func TestOpenViewCloseReopen(t *testing.T) {
 				}
 			}
 			if tips["a"].Equals(tips["b"]) {
-				t.Fatal("two instances, one tip")
+				t.Fatal("two instances, one first step")
 			}
 			wa, _ := se.Writer("a")
 			if err := k.Open(wa, quiet); err != nil {
@@ -123,18 +125,18 @@ func TestOpenViewCloseReopen(t *testing.T) {
 			if err := k.Open(wb, quiet); !errors.As(err, &ref) || ref.Text != "already open" {
 				t.Fatalf("second open: %v", err)
 			}
-			if !asCID(t, ok(t)(k.Tip())).Equals(tips["a"]) {
-				t.Fatal("a's tip")
+			if !newest(t, k).Equals(tips["a"]) {
+				t.Fatal("a's newest step")
 			}
 			k.Close()
 			va, _ := se.View("a")
 			if err := k.OpenView(va, quiet); err != nil {
 				t.Fatal(err)
 			}
-			if !asCID(t, ok(t)(k.Tip())).Equals(tips["a"]) {
-				t.Fatal("a's tip on the view")
+			if !newest(t, k).Equals(tips["a"]) {
+				t.Fatal("a's newest step on the view")
 			}
-			for _, op := range []string{"commit", "due", "append", "put", "putblock"} {
+			for _, op := range []string{"commit", "due", "image", "put", "putblock"} {
 				r, err := k.Op(op, map[string]any{})
 				if err != nil || r.Error != "a view writes nothing" {
 					t.Fatalf("%s on a view: %+v %v", op, r, err)
@@ -150,7 +152,7 @@ func TestOpenViewCloseReopen(t *testing.T) {
 			if err := k.Close(); err != nil { // nothing open: still 0
 				t.Fatal(err)
 			}
-			r, err := k.Tip()
+			r, err := k.Routes()
 			if err != nil || r.Error != "no store open" {
 				t.Fatalf("%+v %v", r, err)
 			}
@@ -158,8 +160,8 @@ func TestOpenViewCloseReopen(t *testing.T) {
 			if err := k.Open(wb, quiet); err != nil {
 				t.Fatal(err)
 			}
-			if !asCID(t, ok(t)(k.Tip())).Equals(tips["b"]) {
-				t.Fatal("b's tip")
+			if !newest(t, k).Equals(tips["b"]) {
+				t.Fatal("b's newest step")
 			}
 			k.Close()
 			if k.Dead() != nil {
@@ -169,41 +171,57 @@ func TestOpenViewCloseReopen(t *testing.T) {
 	})
 }
 
-// WP-K2: `log` set behind the writer → the write fails: the frame `failed` ERR_NOT_APPENDED, nothing
-// written (format 14: the genesis entry and its processing are one write); the kernel answers it to
-// start, drain and append until closed.
-func TestPointerMoved(t *testing.T) {
+// refusingCommit: a writer whose commit of a batch settling a step fails (the store's error, not a
+// lost condition); other batches (a put's) are written.
+type refusingCommit struct {
+	store.Store
+	step bool
+}
+
+func (r *refusingCommit) Begin() error { r.step = false; return r.Store.Begin() }
+func (r *refusingCommit) Commit() error {
+	if r.step {
+		r.step = false
+		r.Store.Rollback()
+		return errors.New("disk on fire")
+	}
+	return r.Store.Commit()
+}
+func (r *refusingCommit) Chain(p store.ChainPart) error {
+	return r.Store.(store.Conditional).Chain(p)
+}
+func (r *refusingCommit) Hold(rs ...store.Range) error {
+	return r.Store.(store.Conditional).Hold(rs...)
+}
+func (r *refusingCommit) Step(st store.Step) error {
+	r.step = true
+	return r.Store.(store.Conditional).Step(st)
+}
+
+// WP-K2: the store fails the write (the first step's) → the frame `failed` ERR_NOT_APPENDED, nothing
+// written; the kernel answers it to the ops that write (image, due) until closed.
+func TestWriteFailed(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		eachStore(t, func(t *testing.T, se store.Engine) {
 			k := newKernel(t, e)
 			w, _ := se.Writer("a")
-			if err := k.Open(w, quiet); err != nil {
+			if err := k.Open(&refusingCommit{Store: w}, quiet); err != nil {
 				t.Fatal(err)
 			}
 			g := asCID(t, ok(t)(k.Op("put", map[string]any{"kind": "genesis", "identity": identity, "handle": "a", "routes": []any{row}})))
-			other, _ := se.Writer("a")
-			other.Begin()
-			other.SetPointer("log", g.Bytes(), nil)
-			if err := other.Commit(); err != nil {
-				t.Fatal(err)
-			}
-			app := map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": g}
-			r, err := k.Op("append", app)
-			if err != nil || r.Error != "PointerMoved" || r.Failed == nil || r.Failed.Code != FailedNotAppended {
+			img := map[string]any{"image": g, "time": []any{1, 0}}
+			r, err := k.Op("image", img)
+			if err != nil || r.Error != "Store" || r.Failed == nil || r.Failed.Code != FailedNotAppended {
 				t.Fatalf("%+v %v", r, err)
 			}
-			for _, f := range []func() (Reply, error){func() (Reply, error) { return k.Op("due", dueArg(g)) }, func() (Reply, error) { return k.Op("append", app) }} {
+			for _, f := range []func() (Reply, error){func() (Reply, error) { return k.Op("due", dueArg(g)) }, func() (Reply, error) { return k.Op("image", img) }} {
 				r, err := f()
 				if err != nil || r.Failed == nil || r.Failed.Code != FailedNotAppended {
 					t.Fatalf("%+v %v", r, err)
 				}
 			}
-			if ks, _ := other.Keys(nil, nil, 0, false); len(ks) != 0 {
+			if ks, _ := w.Keys(nil, nil, 0, false); len(ks) != 0 {
 				t.Fatalf("%d keys written", len(ks))
-			}
-			p, _, _ := other.Pointer("log")
-			if !bytes.Equal(p, g.Bytes()) {
-				t.Fatal("the pointer moved")
 			}
 			k.Close()
 			if k.Dead() != nil {
@@ -231,8 +249,8 @@ func TestBoot(t *testing.T) {
 			if l, _ := need["need"].([]any); len(l) != 1 || l[0] != "../txstatus" {
 				t.Fatalf("%v", need)
 			}
-			if _, has, _ := dst.Pointer("log"); has {
-				t.Fatal("a need wrote a pointer")
+			if has, _ := store.Made(dst); has {
+				t.Fatal("a need wrote a step")
 			}
 			app := walk(t, src, root+"/kernel-zig/test/call/txstatus")
 			args := bootArgs(img, map[string]any{"../txstatus": app}, "ts")
@@ -244,13 +262,18 @@ func TestBoot(t *testing.T) {
 			if _, gone := made["own_chain"]; gone || len(made["apps"].([]any)) != 1 {
 				t.Fatalf("%v", made)
 			}
-			// Nothing open after: a writer opens; entry 0 processed.
+			// Nothing open after: a writer opens; the first step made (kernel-app stage 4: one step,
+			// tick 1, of the image's thread).
 			if err := k.Open(dst, quiet); err != nil {
 				t.Fatal(err)
 			}
-			runDue(t, k, 0)
-			if !asCID(t, ok(t)(k.Tip())).Equals(asCID(t, made["entry"])) {
-				t.Fatal("tip")
+			first := asMap(t, ok(t)(k.Events(map[string]any{"name": "kernel/step", "latest": true})).([]any)[0])
+			if v := asMap(t, first["version"]); toInt(v["tick"]) != 1 {
+				t.Fatalf("first step %v", first)
+			}
+			opening := asMap(t, ok(t)(k.Get(asCID(t, asMap(t, first["record"])["thread"]))))
+			if !asCID(t, asMap(t, opening["arrival"])["image"]).Equals(asCID(t, made["genesis"])) {
+				t.Fatalf("opening %v", opening)
 			}
 			if !asCID(t, ok(t)(k.Head("main"))).Equals(asCID(t, made["tree"])) {
 				t.Fatal("head main")
@@ -262,25 +285,21 @@ func TestBoot(t *testing.T) {
 			if !found {
 				t.Fatal("no /txstatus/submit row")
 			}
-			st := asMap(t, ok(t)(k.State()))
-			if !asCID(t, st["log"]).Equals(asCID(t, made["entry"])) || len(st) != 1 {
-				t.Fatalf("%v", st)
-			}
 			k.Close()
 
 			// Into an instance: refused, nothing changed.
 			var ref *Refusal
-			if _, err := k.Boot(src, dst, args, quiet); !errors.As(err, &ref) || ref.Text != "dst not empty: it has a log" {
+			if _, err := k.Boot(src, dst, args, quiet); !errors.As(err, &ref) || ref.Text != "dst not empty: it has a step" {
 				t.Fatalf("%v", err)
 			}
-			// A refused image (no etc/routes.json) leaves no pointer.
+			// A refused image (no etc/routes.json) leaves no step.
 			bad, _ := se.Writer("bad")
 			_, err = k.Boot(src, bad, bootArgs([]any{map[string]any{"path": "x", "mode": "100644", "blob": gitBlob(t, src, []byte("x"))}}, map[string]any{}, "bad"), quiet)
 			if !errors.As(err, &ref) || !strings.Contains(ref.Text, "etc/routes.json") {
 				t.Fatalf("%v", err)
 			}
-			if _, has, _ := bad.Pointer("log"); has {
-				t.Fatal("a refusal wrote a pointer")
+			if has, _ := store.Made(bad); has {
+				t.Fatal("a refusal wrote a step")
 			}
 			if _, err := k.Boot(src, bad, []byte{0xff}, quiet); !errors.As(err, &ref) || ref.Text != "args malformed: not dag-cbor" {
 				t.Fatalf("%v", err)
@@ -449,7 +468,7 @@ func TestProgramInstancesClosed(t *testing.T) {
 		if got := e.compiled.Load() - compiled; got > 1 {
 			t.Fatalf("next.wasm compiled %d more times", got)
 		}
-		if asCID(t, ok(t)(ks[0].Tip())).Equals(asCID(t, ok(t)(ks[1].Tip()))) {
+		if newest(t, ks[0]).Equals(newest(t, ks[1])) {
 			t.Fatal("two kernels, one state")
 		}
 		for _, k := range ks {
@@ -488,7 +507,7 @@ func TestStoreFaultKillsTheKernel(t *testing.T) {
 		if k.Dead() == nil {
 			t.Fatal("not dead")
 		}
-		if _, err := k.Tip(); !errors.Is(err, ErrDead) {
+		if _, err := k.Routes(); !errors.Is(err, ErrDead) {
 			t.Fatalf("%v", err)
 		}
 		k.Discard()
@@ -500,7 +519,7 @@ func TestStoreFaultKillsTheKernel(t *testing.T) {
 		if err := k2.Open(w3, quiet); err != nil {
 			t.Fatal(err)
 		}
-		ok(t)(k2.Tip())
+		newest(t, k2)
 		k2.Close()
 	})
 }

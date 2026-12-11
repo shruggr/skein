@@ -55,21 +55,22 @@ func (c *counting) scans() []uint64 {
 	return append([]uint64(nil), c.froms...)
 }
 
-// sets: the instances' tips and a version counter, for saves made straight on the store.
+// sets: the instances made and a version counter, for saves made straight on the store.
 type sets struct {
 	t    *testing.T
 	st   store.Engine
 	mu   sync.Mutex
-	tips map[string][]byte
+	made map[string]bool
 	n    uint64
 }
 
 func newSets(t *testing.T, st store.Engine) *sets {
-	return &sets{t: t, st: st, tips: map[string][]byte{}}
+	return &sets{t: t, st: st, made: map[string]bool{}}
 }
 
 // save: one batch of set h putting a version of each fact name (its record {name, n} a block of the
-// same batch) and moving h's `log` pointer (the first makes h an instance). → the save's number.
+// same batch); h's first also a version of `kernel/step` (a settled step: it makes h an instance,
+// store.Made). → the save's number.
 func (s *sets) save(h string, names ...string) uint64 {
 	s.t.Helper()
 	w, err := s.st.Writer(h)
@@ -87,12 +88,15 @@ func (s *sets) save(h string, names ...string) uint64 {
 		cc, _ := cid.Cast(c)
 		must(s.t, w.PutKey(append(store.FactPrefix(name, true), be64(s.n)...), dagcbor.MustEncode(cc)))
 	}
-	tip := storetest.RawCID([]byte(fmt.Sprint(h, " ", s.n)))
-	must(s.t, w.Put(tip, []byte(fmt.Sprint(h, " ", s.n))))
-	must(s.t, w.SetPointer("log", tip, s.tips[h]))
+	if !s.made[h] {
+		step := storetest.RawCID([]byte(fmt.Sprint(h, " ", s.n)))
+		must(s.t, w.Put(step, []byte(fmt.Sprint(h, " ", s.n))))
+		sc, _ := cid.Cast(step)
+		must(s.t, w.PutKey(append(store.FactPrefix(store.StepFact, true), be64(s.n)...), dagcbor.MustEncode(sc)))
+	}
 	low := s.st.Low()
 	must(s.t, w.Commit())
-	s.tips[h] = tip
+	s.made[h] = true
 	return low
 }
 
@@ -232,7 +236,8 @@ func TestToldAndProgress(t *testing.T) {
 		if got := d.lines(); !slices.Equal(got, want) {
 			t.Fatalf("d told %v, want %v", got, want)
 		}
-		if got := l.lines(); !slices.Equal(got, []string{fmt.Sprint(n1, "  x/1,y/1"), fmt.Sprint(n5, "  x/5")}) {
+		// a's first save also its first settled step (sets.save: `kernel/step`, what makes it an instance)
+		if got := l.lines(); !slices.Equal(got, []string{fmt.Sprint(n1, "  x/1,y/1,kernel/step"), fmt.Sprint(n5, "  x/5")}) {
 			t.Fatalf("l told %v", got)
 		}
 		if got := c.lines(); !slices.Equal(got, []string{fmt.Sprint(n4, "  chain/tx/1")}) {

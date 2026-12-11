@@ -161,8 +161,8 @@ func waitFrontWith(t *testing.T, b enginetest.Backend, more ...tell.Service) (*F
 		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
 		g := put(map[string]any{"kind": "genesis", "identity": ik.PubKey().Compressed(), "handle": "a", "routes": waitRows, "heads": map[string]any{"next/app": app},
 			"services": map[string]any{"next": []any{"signer"}}})
-		if r, err := w.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": g}); err != nil || r.Error != "" {
-			t.Fatalf("append: %v %s", err, r.Error)
+		if r, err := w.Op("image", map[string]any{"image": g, "time": []any{1, 0}}); err != nil || r.Error != "" {
+			t.Fatalf("image: %v %s", err, r.Error)
 		}
 		return nil
 	})
@@ -351,7 +351,6 @@ func TestWaitThreadFact(t *testing.T) {
 			st, answer := signingThread(t, f, ik)
 			cm := commitRecord(t, f, awaiting(t, ik, st))
 			thread, _ := cm["thread"].(cid.Cid)
-			entry, _ := cm["entry"].(cid.Cid)
 			if cm["state"] != "waiting" || !thread.Defined() {
 				t.Fatalf("%v", cm)
 			}
@@ -363,7 +362,7 @@ func TestWaitThreadFact(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			start := time.Now()
-			f.await(ctx, ctx, w, "a", entry, thread)
+			f.await(ctx, ctx, w, "a", thread)
 			if w.Code != 200 || time.Since(start) > 5*time.Second || f.Waiting() != 0 {
 				t.Fatalf("the late waiter: %d %s after %v", w.Code, w.Body, time.Since(start))
 			}
@@ -396,9 +395,8 @@ func TestWaitThreadFact(t *testing.T) {
 			// fact's thread's response (500, the error's text), read as any waiter reads it.
 			bm := commitOnly(t, f, "/boom")
 			bt, _ := bm["thread"].(cid.Cid)
-			be, _ := bm["entry"].(cid.Cid)
 			w = httptest.NewRecorder()
-			f.await(ctx, ctx, w, "a", be, bt)
+			f.await(ctx, ctx, w, "a", bt)
 			if w.Code != 500 {
 				t.Fatalf("the failed thread's client: %d %s", w.Code, w.Body)
 			}
@@ -451,15 +449,22 @@ func TestWaitNotProcessed(t *testing.T) {
 				for _, x := range rows.([]any) {
 					by[x.(map[string]any)["name"].(string)]++
 				}
-				// the genesis's thread and the request's: each its commit step and its handler's
-				// (kernel.genesis for the genesis)
+				// the image's thread (its one step, kernel.genesis: kernel-app stage 4) and the
+				// request's (its admitting step and its handler's)
 				if len(by) != 2 {
-					t.Fatalf("%v: want the genesis's and the request's threads", by)
+					t.Fatalf("%v: want the image's and the request's threads", by)
 				}
-				for name, n := range by {
-					if n != 2 {
-						t.Fatalf("%s: %d steps", name, n)
+				ones, twos := 0, 0
+				for _, n := range by {
+					switch n {
+					case 1:
+						ones++
+					case 2:
+						twos++
 					}
+				}
+				if ones != 1 || twos != 1 {
+					t.Fatalf("%v: want one thread of one step and one of two", by)
 				}
 				return nil
 			}); err != nil {

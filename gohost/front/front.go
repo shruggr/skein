@@ -359,7 +359,7 @@ func (f *Front) follow(ctx, client context.Context, w http.ResponseWriter, h str
 		f.defect(w, h, "the thread answer", fmt.Errorf("not a thread's CID (%v)", err))
 		return
 	}
-	f.await(ctx, client, w, h, cid.Undef, t)
+	f.await(ctx, client, w, h, t)
 }
 
 // failed: a pool or service error, mapped to what the client is told. wrote: whether the failed
@@ -457,13 +457,12 @@ func (f *Front) ready(ctx, client context.Context, w http.ResponseWriter, h stri
 	}
 	// Kernel-app stage 3: the COMMIT ends at the commit step; the thread's answer comes by its due
 	// calls (the host's due service), awaited.
-	entry, _ := cm["entry"].(cid.Cid)
 	thread, ok := cm["thread"].(cid.Cid)
 	if !ok {
-		writeAccepted(w, "committed; it has no answer", entry, cid.Undef)
+		writeAccepted(w, "committed; it has no answer", cid.Undef)
 		return
 	}
-	f.await(ctx, client, w, h, entry, thread)
+	f.await(ctx, client, w, h, thread)
 }
 
 // committedOf: the `committed` map of a COMMIT's answer.

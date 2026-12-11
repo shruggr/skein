@@ -101,7 +101,7 @@ func TestBoot(t *testing.T) {
 				t.Fatal(err)
 			}
 			made, _ := dagcbor.Map(ans)
-			if _, ok := made["entry"]; !ok {
+			if _, ok := made["genesis"]; !ok {
 				t.Fatalf("%v", made)
 			}
 			if err := p.View(context.Background(), "node", func(c *Call) error {
@@ -125,7 +125,7 @@ func TestBoot(t *testing.T) {
 				t.Fatal(err)
 			}
 			var ref *kernel.Refusal
-			if _, err := p.Boot(context.Background(), "node", src, args); !errors.As(err, &ref) || ref.Text != "dst not empty: it has a log" {
+			if _, err := p.Boot(context.Background(), "node", src, args); !errors.As(err, &ref) || ref.Text != "dst not empty: it has a step" {
 				t.Fatal(err)
 			}
 		})

@@ -65,7 +65,6 @@ type errorBody struct {
 type acceptedBody struct {
 	Status      string `json:"status"`
 	Description string `json:"description"`
-	Entry       string `json:"entry,omitempty"`
 	Thread      string `json:"thread,omitempty"`
 }
 
@@ -94,11 +93,8 @@ func writeRefusal(w http.ResponseWriter, ref map[string]any) {
 	writeError(w, int(status), code, reason)
 }
 
-func writeAccepted(w http.ResponseWriter, desc string, entry, thread cid.Cid) {
+func writeAccepted(w http.ResponseWriter, desc string, thread cid.Cid) {
 	b := acceptedBody{Status: "accepted", Description: desc}
-	if entry.Defined() {
-		b.Entry = entry.String()
-	}
 	if thread.Defined() {
 		b.Thread = thread.String()
 	}

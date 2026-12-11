@@ -11,8 +11,8 @@
 //   skein_alloc(n) → ptr · skein_free(ptr, n)       buffers for arguments
 //   skein_result() → ptr                            the last call's result bytes
 //   skein_args() → ptr                              16 × i64: a host call's arguments / result
-//   skein_open(store) → 0 | < 0                     a WRITER over the host's store `store`, at its `log`
-//                                                   pointer (WP-K1: nothing loaded, nothing run — a due
+//   skein_open(store) → 0 | < 0                     a WRITER over the host's store `store` (WP-K1:
+//                                                   nothing loaded, nothing run — a due
 //                                                   thread runs by the `due` op); a store in an older
 //                                                   format is refused, not read
 //   skein_open_view(store) → 0 | < 0                a VIEW: read only, over the host's store `store` (a view
@@ -24,17 +24,16 @@
 //   skein_put_block(cid, n, bytes, n) → 0 | < 0     a block, checked against its CID (the loader's pre-fill;
 //                                                   written at once, in a write of its own)
 //   skein_get_block(cid, n) → n | -1                a block's bytes
-//   skein_state() → n                               dag-cbor {log}
-//   skein_call(frame, n) → n                        an op: {op, v} → {ok} | {error, rejected?} — tip get put has
-//                                                   putblock append head routes check commit due
-//                                                   call state (kernel-zig/README.md, "The host surface")
+//   skein_call(frame, n) → n                        an op: {op, v} → {ok} | {error, rejected?} — get put has
+//                                                   putblock image head routes check commit due
+//                                                   call … (kernel-zig/README.md, "The host surface")
 //   skein_boot(src, dst, args, n) → n | < 0         WP-K6b: an instance made from a tree of files (A6): the
 //                                                   files' git blobs in store `src`, the new instance's store
-//                                                   `dst` (no `log` pointer); args dag-cbor {image, apps,
-//                                                   identity, handle, time} → {entry, genesis,
-//                                                   thread, tree, apps} | {need: [<entry>]} (the
-//                                                   genesis's thread: its step is the host's due call);
-//                                                   nothing open before or after (session.zig boot)
+//                                                   `dst` (no step); args dag-cbor {image, apps,
+//                                                   identity, handle, time} → {genesis, tree, apps} |
+//                                                   {need: [<entry>]} (the instance's first step
+//                                                   written, at `time`); nothing open before or after
+//                                                   (session.zig boot)
 //   skein_chain(frame, n) → n | < 0                  the chain module's public methods (chain_peer.zig): {op, v}
 //                                                   → {ok} | {refused}; nothing open before or after
 //   skein_host_call(instance, index, nargs, memlen) → 0 | 1   a program's import (engine_host.zig)
@@ -42,7 +41,7 @@
 // Imports: `skein_engine` (engine_host.zig), `skein_store` (wasm_store.zig; the chain slice: `source(name)`
 // → a read-only store id over another instance or `chain`), and `skein_peer`:
 // request(op, v) → the answer (blocking: `wallet`, the door's getPublicKey for a brc104 request (a
-// program's key work is a signing thread, answered through the log); `chain`, the chain module's reads
+// program's key work is a signing thread, answered by a request at /kernel/sign); `chain`, the chain module's reads
 // (chain_peer.zig: header, tip, latest, under, get, validated, verified), or a failure text), notify(op, v)
 // (`say`: a log line; `panic`: the kernel's last words), take. The kernel hands no fact to the host:
 // the host's store indexes what a write saves (plan-host-events.md section 9).
@@ -302,13 +301,6 @@ export fn skein_call(p: [*]const u8, n: usize) i32 {
     return handleOp(a, op, f.get("v") orelse .null) catch |err| reply(a, null, @errorName(err), null);
 }
 
-export fn skein_state() i32 {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    return handleOp(a, "state", .null) catch |err| reply(a, null, @errorName(err), null);
-}
-
 /// WP-K2: a failed write's frame — `{error: <the error's name>, rejected: null, failed: {code:
 /// "ERR_NOT_APPENDED"}}` (scheduler.zig failedValue): nothing of it is written.
 fn replyFailed(a: std.mem.Allocator, err: anyerror) i32 {
@@ -343,7 +335,6 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         try m.put("rows", try dispatchm.valueOf(a, try dispatchm.current(a, s, null)));
         return reply(a, m.value(), null, null);
     }
-    if (eq(u8, op, "tip")) return reply(a, cbor.optCid(try s.logTip(a)) orelse .null, null, null);
     if (eq(u8, op, "get")) {
         const c = Value.cidOf(v) orelse return error.BadRequest;
         return reply(a, (try s.get(a, c)) orelse .null, null, null);
@@ -353,21 +344,24 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         try putNow(s, blk.cid, blk.bytes);
         return reply(a, cbor.cidv(blk.cid), null, null);
     }
-    // K24: the genesis entry only, as the log's first (scheduler.zig appendGenesis); the rest is CHECK and COMMIT's.
     // WP-K2: after a failed write, the ops that write answer it until the kernel is closed.
-    if (r.failed) |err| for ([_][]const u8{ "append", "due" }) |w| {
+    if (r.failed) |err| for ([_][]const u8{ "image", "due" }) |w| {
         if (eq(u8, op, w)) return replyFailed(a, err);
     };
-    // Entry 0 appended with its commit step (write 1), as boot makes it (a boot is not a request);
-    // the genesis step is the genesis thread's due call.
-    if (eq(u8, op, "append")) return switch (r.appendGenesis(a, v) catch |err| {
-        if (r.failed != null) return replyFailed(a, err);
-        return err;
-    }) {
-        .ok => |c| reply(a, cbor.cidv(c), null, null),
-        .rejected => |x| reply(a, null, x.message, x.reason.text()),
-        .invalid => |m| reply(a, null, m, null),
-    };
+    // Kernel-app stage 4 (A4): the instance's first step made from an image record already put —
+    // {image: <its CID>, time: [sec, nsec]} — as boot makes it after its puts (scheduler.zig
+    // firstStep); the answer is the image's thread.
+    if (eq(u8, op, "image")) {
+        const img = Value.cidOf(v.get("image")) orelse return error.BadRequest;
+        const time = logm.stampOf(v.get("time")) orelse return error.BadRequest;
+        return switch (r.firstStep(a, img, time) catch |err| {
+            if (r.failed != null) return replyFailed(a, err);
+            return err;
+        }) {
+            .made => |m| reply(a, cbor.cidv(m.thread), null, null),
+            .invalid => |m| reply(a, null, m, null),
+        };
+    }
     if (eq(u8, op, "head")) {
         const name = Value.str(v) orelse return error.BadRequest;
         return reply(a, cbor.optCid(try heads.latest(a, s, null, name)) orelse .null, null, null);
@@ -379,7 +373,7 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         return reply(a, null, out.invalid, null);
     }
     if (eq(u8, op, "commit")) {
-        // COMMIT (SPEC 4): the entry saved with its commit step, one write; its thread is due
+        // COMMIT (SPEC 4): the admitting step, one write; its thread is due
         // (kernel-app stage 3) — {committed} | {refused} | {again} | {thread}.
         const out = try r.commit(a, v);
         if (out == .failed) return replyFailed(a, out.failed.err);
@@ -413,11 +407,6 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         try m.put("ok", .{ .bool = res.ok });
         if (res.ok) try m.put("result", .{ .bytes = res.result }) else try m.put("error", cbor.string(res.err));
         try m.put("fuel", cbor.int(res.fuel));
-        return reply(a, m.value(), null, null);
-    }
-    if (eq(u8, op, "state")) {
-        var m = cbor.MapBuilder.init(a);
-        try m.put("log", cbor.optCid(try s.logTip(a)) orelse .null);
         return reply(a, m.value(), null, null);
     }
     if (eq(u8, op, "answer")) {

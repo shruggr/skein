@@ -499,14 +499,14 @@ func (t *Tool) instance(handle string, running bool) {
 
 func (t *Tool) stopped(handle string) bool { return t.c.Stopped != nil && t.c.Stopped(handle) }
 
-// made: whether handle is an instance (its set has a `log` pointer: boot.Maker.Made).
+// made: whether handle is an instance (its set holds a settled step: store.Made, as
+// boot.Maker.Made).
 func (t *Tool) made(handle string) (bool, error) {
 	w, err := t.st.Writer(handle)
 	if err != nil {
 		return false, err
 	}
-	_, ok, err := w.Pointer("log")
-	return ok, err
+	return store.Made(w)
 }
 
 // run: s's goroutine: its queue, one item at a time, until Close.

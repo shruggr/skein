@@ -1,4 +1,4 @@
-// The wasm kernel's store backend: the blocks, the pointers and the index's
+// The wasm kernel's store backend: the blocks and the index's
 // ordered keys (plan-facts-index R-b) kept by the host (`skein_store`; the Go
 // host's store). Transactions are the host's: begin buffers, commit makes the
 // batch durable, rollback drops it. Key reads read the committed keys.
@@ -18,17 +18,12 @@ const shim = struct {
     extern "skein_store" fn put(store: u32, cid: [*]const u8, cid_len: usize, bytes: [*]const u8, len: usize) i32;
     extern "skein_store" fn begin(store: u32) void;
     /// The batch, with the one step it settles (dag-cbor {thread, facts, ended, client?, kernel};
-    /// step_len 0: none; the host settles it: index.zig header). 0 written; -1 a store error; -2
-    /// (WP-K2) a pointer the batch moves no longer holds its expected value (`log`: the slot taken);
+    /// step_len 0: none; the host settles it: index.zig header). 0 written; -1 a store error;
     /// -3 (K-5) a condition of the write no longer holds — a read the write made since its begin (of
     /// this instance's keys, or of another source) that changed, the chain's for the transaction the
     /// batch names, or what the request's check read — nothing of the batch written.
     extern "skein_store" fn commit(store: u32, step: [*]const u8, step_len: usize) i32;
     extern "skein_store" fn rollback(store: u32) void;
-    extern "skein_store" fn pointer_get(store: u32, name: [*]const u8, name_len: usize) i32;
-    /// WP-K2: the move recorded in the batch with the CID the pointer must still hold when the batch
-    /// commits (`expected_len` 0: the pointer must not exist). 0 recorded; < 0 refused (read only).
-    extern "skein_store" fn pointer_set(store: u32, name: [*]const u8, name_len: usize, cid: [*]const u8, cid_len: usize, expected: [*]const u8, expected_len: usize) i32;
     /// The index operations (plan-facts-index R-b). key_get: the value's length, or -1 if absent;
     /// its bytes then come from take.
     extern "skein_store" fn key_get(store: u32, key: [*]const u8, key_len: usize) i32;
@@ -54,8 +49,8 @@ pub const WasmStore = struct {
     ix: *index.Index,
     read_only: bool,
 
-    /// The host's store `id`, its index loaded at its `log` pointer if there is one (a view: read
-    /// only, its reads at the host's snapshot).
+    /// The host's store `id`, its index loaded (its format read; a view: read only, its reads at the
+    /// host's snapshot).
     pub fn open(alloc: std.mem.Allocator, id: u32, read_only: bool) !*WasmStore {
         const s = try alloc.create(WasmStore);
         errdefer alloc.destroy(s);
@@ -97,8 +92,6 @@ pub const WasmStore = struct {
         .begin = beginFn,
         .commit = commitFn,
         .rollback = rollbackFn,
-        .pointer = pointerFn,
-        .setPointer = setPointerFn,
         .keyGet = keyGetFn,
         .keyRange = keyRangeFn,
         .keyPut = keyPutFn,
@@ -119,7 +112,7 @@ pub const WasmStore = struct {
         return .{ .ctx = s, .vt = &source_vt };
     }
 
-    /// A source's backend: reads only (a write, a batch or a pointer move is refused; no source of its own).
+    /// A source's backend: reads only (a write or a batch is refused; no source of its own).
     const source_vt = index.Backend.VT{
         .get = getFn,
         .has = hasFn,
@@ -127,8 +120,6 @@ pub const WasmStore = struct {
         .begin = refuseFn,
         .commit = refuseCommitFn,
         .rollback = noopFn,
-        .pointer = pointerFn,
-        .setPointer = refuseMoveFn,
         .keyGet = keyGetFn,
         .keyRange = keyRangeFn,
         .keyPut = refusePutFn,
@@ -148,9 +139,6 @@ pub const WasmStore = struct {
         return error.ReadOnly;
     }
     fn noopFn(_: *anyopaque) void {}
-    fn refuseMoveFn(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
-        return error.ReadOnly;
-    }
     fn refusePutFn(_: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
         return error.ReadOnly;
     }
@@ -218,7 +206,6 @@ pub const WasmStore = struct {
     fn commitFn(ctx: *anyopaque, step: ?[]const u8) anyerror!void {
         const st: []const u8 = step orelse "";
         const r = shim.commit(self(ctx).id, st.ptr, st.len);
-        if (r == -2) return error.PointerMoved;
         // K-5: a condition of the write lost — a read it depends on (its own, the check's, another
         // source's), or the chain's for its transaction (one code): nothing of the batch written.
         if (r == -3) return error.ConditionLost;
@@ -228,16 +215,4 @@ pub const WasmStore = struct {
         shim.rollback(self(ctx).id);
     }
 
-    fn pointerFn(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
-        const n = shim.pointer_get(self(ctx).id, name.ptr, name.len);
-        if (n < 0) return null;
-        const b = try a.alloc(u8, @intCast(n));
-        shim.take(b.ptr);
-        return b;
-    }
-
-    fn setPointerFn(ctx: *anyopaque, name: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void {
-        const e: []const u8 = expected orelse "";
-        if (shim.pointer_set(self(ctx).id, name.ptr, name.len, cid.ptr, cid.len, e.ptr, e.len) < 0) return error.Store;
-    }
 };

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -249,25 +250,34 @@ func (w *world) wantStatus(h string, tx *transaction.Transaction, want string) {
 	}
 }
 
+// logLen: the arrivals h admitted (kernel-app stage 4: its admitting steps, `kernel.commit`, and its
+// first, `kernel.genesis`).
 func (w *world) logLen(h string) int64 {
 	w.t.Helper()
 	var n int64
 	if err := w.p.View(w.ctx, h, func(c *pool.Call) error {
-		// the log's length, from its tip back by `prev`
-		r, err := c.Op("tip", nil)
+		r, err := c.Op("events", map[string]any{"name": "kernel/step"})
 		if err != nil {
 			return err
 		}
-		x, err := r.Value()
-		for ; err == nil && x != nil; n++ {
-			if r, err = c.Op("get", x); err == nil {
-				var v any
-				if v, err = r.Value(); err == nil {
-					x = v.(map[string]any)["prev"]
-				}
+		rows, err := r.Value()
+		if err != nil {
+			return err
+		}
+		for _, x := range rows.([]any) {
+			kr, err := c.Op("get", x.(map[string]any)["record"].(map[string]any)["kernel"])
+			if err != nil {
+				return err
+			}
+			k, err := kr.Value()
+			if err != nil {
+				return err
+			}
+			if m := k.(map[string]any)["method"]; m == "kernel.commit" || m == "kernel.genesis" {
+				n++
 			}
 		}
-		return err
+		return nil
 	}); err != nil {
 		w.t.Fatal(err)
 	}
@@ -752,60 +762,32 @@ func (s *failingStore) Hold(rs ...store.Range) error { return s.Store.(store.Con
 
 func (s *failingStore) Chain(p store.ChainPart) error { return s.Store.(store.Conditional).Chain(p) }
 
-// takenBy: the versions route took of (source, name) in h's log, oldest first (each entry named the
-// route, its door.read the version it took).
+// takenBy: the versions route took of (source, name) in h, oldest first (each admitting step of a
+// ping stated `kernel/taken/<source>/<name, hex>/<route, hex>`, linking its read: the version it took).
 func (w *world) takenBy(h, route, source, name string) [][]byte {
 	w.t.Helper()
-	v, err := w.s.View(h)
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	defer v.Close()
-	at, ok, err := v.Pointer("log")
-	if err != nil || !ok {
-		w.t.Fatalf("%s's log: %v %v", h, ok, err)
-	}
 	var out [][]byte
-	for at != nil {
-		b, ok, err := v.Get(at)
-		if err != nil || !ok {
-			w.t.Fatalf("an entry of %s: %v %v", h, ok, err)
-		}
-		e, err := dagcbor.Map(b)
+	fact := "kernel/taken/" + source + "/" + hex.EncodeToString([]byte(name)) + "/" + hex.EncodeToString([]byte(route))
+	if err := w.p.View(w.ctx, h, func(c *pool.Call) error {
+		r, err := c.Op("events", map[string]any{"name": fact})
 		if err != nil {
-			w.t.Fatal(err)
+			return err
 		}
-		if e["name"] == route {
-			// the ping's read: its own block, linked from the entry's door (stage S2), a block of its
-			// own (stage 4)
-			dc, _ := e["door"].(cid.Cid)
-			db, ok, err := v.Get(dc.Bytes())
-			if err != nil || !ok {
-				w.t.Fatalf("the door of an entry of %s: %v %v", h, ok, err)
-			}
-			door, err := dagcbor.Map(db)
-			if err != nil {
-				w.t.Fatal(err)
-			}
-			rc, _ := door["read"].(cid.Cid)
-			rb, ok, err := v.Get(rc.Bytes())
-			if err != nil || !ok {
-				w.t.Fatalf("the read of an entry of %s: %v %v", h, ok, err)
-			}
-			rd, err := dagcbor.Map(rb)
-			if err != nil {
-				w.t.Fatal(err)
-			}
-			if rd["source"] == source && rd["name"] == name {
-				ver, _ := rd["version"].([]byte)
-				out = append([][]byte{ver}, out...)
-			}
+		rows, err := r.Value()
+		if err != nil {
+			return err
 		}
-		prev, _ := e["prev"].(cid.Cid)
-		if !prev.Defined() {
-			break
+		for _, x := range rows.([]any) {
+			rd := x.(map[string]any)["record"].(map[string]any)
+			if rd["source"] != source || rd["name"] != name {
+				return fmt.Errorf("a read of %v under %s", rd, fact)
+			}
+			ver, _ := rd["version"].([]byte)
+			out = append(out, ver)
 		}
-		at = prev.Bytes()
+		return nil
+	}); err != nil {
+		w.t.Fatal(err)
 	}
 	return out
 }
@@ -937,8 +919,8 @@ func (w *world) bootTwo(h string) {
 			heads[a.app+"/app"] = put(map[string]any{"kind": "app", "name": a.app, "programs": map[string]any{a.prog: prog}})
 		}
 		g := put(map[string]any{"kind": "genesis", "identity": fixture.Identity, "handle": h, "routes": twoRows, "heads": heads})
-		if r, err := wr.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": g}); err != nil || r.Error != "" {
-			t.Fatalf("append: %v %s", err, r.Error)
+		if r, err := wr.Op("image", map[string]any{"image": g, "time": []any{1, 0}}); err != nil || r.Error != "" {
+			t.Fatalf("image: %v %s", err, r.Error)
 		}
 		return nil
 	})

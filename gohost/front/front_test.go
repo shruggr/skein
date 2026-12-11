@@ -193,10 +193,10 @@ func TestWriteRefusal(t *testing.T) {
 	}
 	w = httptest.NewRecorder()
 	c := testCID()
-	writeAccepted(w, "later", c, cid.Undef)
+	writeAccepted(w, "later", c)
 	var b map[string]any
 	json.Unmarshal(w.Body.Bytes(), &b)
-	if w.Code != 202 || b["status"] != "accepted" || b["entry"] != c.String() || b["thread"] != nil {
+	if w.Code != 202 || b["status"] != "accepted" || b["thread"] != c.String() || b["entry"] != nil {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 }

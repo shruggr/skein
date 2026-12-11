@@ -1,37 +1,32 @@
-// The scheduler: the log consumer (docs/VM.md is the design record; skein next, SPEC.md sections
-// 1-5). An instance is a log, a store, a route table with roles, and programs. An arrival earns its
-// log entry in one of two ways — its SENDER is proven (a signed request) or its CONTENT is proven
-// (the row's checks) — through two kernel calls:
+// The scheduler (docs/VM.md is the design record; skein next, SPEC.md sections 1-5). An instance is
+// its settled steps, a store, a route table with roles, and programs. One call is one arrival and at
+// most one step, in one write (kernel-app stage 4). An arrival is admitted in one of two ways — its
+// SENDER is proven (a signed request) or its CONTENT is proven (the row's checks) — through two
+// kernel calls:
 //
 //   CHECK(arrival)  reads only (any number at once, each over a committed view of the state): the
 //                   request's signature verified if it has one (door.zig), its row matched
 //                   (dispatch.zig: by path; an event by name), the row's role gated (grants.zig),
 //                   the row's checks run in order (programs' functions as deterministic calls).
-//                   A refusal is sent back and NOTHING is stored or logged; a read row's handler
-//                   answers as a read-only call; a request whose thread is there already (the
-//                   same request: kernel-app stage 1) answers {thread}, before any check runs;
-//                   otherwise a READY package {row, principal?, scheme?, request, blocks} — the
-//                   blocks the checks named carried in it, not written.
-//   COMMIT(ready)   on a writer of the instance: first what is due runs, then nothing is (asserted).
-//                   WRITE 1 — the blocks, the entry appended with its `door` (and the transaction
-//                   it names) at the next slot, and the step that COMMITS it (stage S2: of the
-//                   thread it opens — every entry opens one, but an answer to a waiting thread,
+//                   A refusal is sent back and NOTHING is stored; a read row's handler answers as
+//                   a read-only call; a request whose thread is there already (the same request:
+//                   kernel-app stage 1) answers {thread}, before any check runs; otherwise a READY
+//                   package {row, principal?, scheme?, request, blocks} — the blocks the checks
+//                   named carried in it, not written.
+//   COMMIT(ready)   on a writer of the instance: ONE WRITE — the blocks, the stored request record,
+//                   its door (a block), the transaction it names, and the ADMITTING STEP (of the
+//                   thread it opens — every admission opens one, but an answer to a waiting thread,
 //                   which is that thread's next step), saved ALONE (design 2c: nothing of the
 //                   handler runs before it). Its conditions (design 2b-2) are what the check read,
 //                   the instance's own keys exactly as another source's or the chain's (the host
-//                   notes them and the store's commit reads them again), and THE ONE GUARD: the
-//                   latest step is still the one this writer read (index.zig); one lost is `again`
+//                   notes them and the store's commit reads them again); one lost is `again`
 //                   (kind `store`): nothing written, the host checks the arrival again and commits
-//                   again. The slot is the `log` pointer, moved from the tip this writer loaded
-//                   only if still it: another writer took it first — `again` (kind `slot`). Then,
-//                   in the same turn, WRITE 2: what the commit step left due (its thread's next
-//                   step, every step that sets off), saved on its own under the same guard (lost:
-//                   nothing written, the position taken in, what is then due runs); the entry and,
-//                   for the thread it opened, that thread's answer once it ended.
+//                   again. The admitting step leaves its thread due: its next step is the host's
+//                   due call for it, at that call's time.
 //
 // The chain (plan-chain-module.md): never an app in an instance. Its checking and stating is the SDK's
 // chain module, linked in: a submit is an ordinary row whose checks include `chain.beef` (the BEEF
-// proven at CHECK); its COMMIT records it — the chain's part carried by write 1, with the entry. A
+// proven at CHECK); its COMMIT records it — the chain's part carried by the admitting step's write. A
 // rejection is the kernel operation `reject`, honoured only in the chain instance (handle `chain`). Every event row is
 // a ping route: the host's word only wakes it; the kernel's own check reads the fact from its source.
 //
@@ -42,10 +37,11 @@
 // `kernel/request/<route>`, `kernel/unique/<key>`, `kernel/taken/…`; a signing thread's
 // `kernel/sign/<it>`) at positions 1, 2, …, then the MARKERS of the threads it sets going (kernel-app
 // stage 3: `kernel/thread/<it>` naming its opening, withMarkers). Every statement, alike, starts its
-// subscriptions through the one path (`fireMarks`); a thread runs only by its own due call. An entry's handler is its thread's next step after the commit step: a
+// subscriptions through the one path (`fireMarks`); a thread runs only by its own due call. A
+// request's handler is its thread's next step after the admitting step: a
 // kernel command's `kernel.<op>` (objects, head, route, grant, claim, reject: its answer the done
-// value) or an app's class, whose done value is the answer. The genesis's thread states the
-// starting grants and the starting route table (`kernel.genesis`).
+// value) or an app's class, whose done value is the answer. The instance's first step (firstStep,
+// `kernel.genesis`: the image's thread) states the starting grants and the starting route table.
 //
 // The step model (skein next, stage A): a thread is a kernel-held object, its FIELDS plus the METHODS
 // of its class. A step is one run of one method over the fields and ONE arrival — the request, a
@@ -63,9 +59,9 @@
 // `kernel/srv/sub/<source>/<fact>` {route}, each statement one subscription of its own (pingCheck).
 // Key work (design 6) is a launched thread: `sign(frame)` opens a signing thread
 // whose first step `kernel.sign` states the request, `kernel/sign/<the thread>`, and waits for an
-// answer from outside; the host's answer comes in as an entry at the kernel row `/kernel/sign`,
+// answer from outside; the host's answer comes in as a request at the kernel row `/kernel/sign`,
 // checked by the kernel (signed by the instance's own key, for a thread still waiting, a signature
-// it can verify verified), whose commit step is the thread's next; its `kernel.sign.end` ends it.
+// it can verify verified), whose admitting step is the thread's next; its `kernel.sign.end` ends it.
 //
 // The kernel's tables: objects (the store); the heads (heads.zig: `kernel/head/<name>`), the grants
 // (grants.zig, stage S4) and the route table (dispatch.zig, stage S5) are facts kernel steps state. No
@@ -394,12 +390,12 @@ pub const Runtime = struct {
         return (try store.get(a, rows[rows.len - 1].record)) orelse error.NotFound;
     }
 
-    /// The genesis's thread: its opening's CID ({kind: "thread", arrival: {genesis: <the record>}},
-    /// as its commit step opens it).
-    pub fn genesisThread(a: std.mem.Allocator, store: Store, gc: []const u8) ![]const u8 {
+    /// The image's thread, the instance's first: its opening ({kind: "thread", arrival: {image:
+    /// <the image record>}}; firstStep puts it).
+    fn imageOpening(a: std.mem.Allocator, store: Store, gc: []const u8) !Value {
         var arr = cbor.MapBuilder.init(a);
-        try arr.put("genesis", cbor.cidv(gc));
-        return cbor.cidOfValue(a, try openingFor(a, store, null, arr.value()));
+        try arr.put("image", cbor.cidv(gc));
+        return openingFor(a, store, null, arr.value());
     }
 
     pub fn stop(rt: *Runtime) void {
@@ -1027,9 +1023,8 @@ pub const Runtime = struct {
 
     pub const CommitOut = union(enum) {
         committed: struct {
-            entry: []const u8,
-            /// The thread the entry opened; null: it opened none (an answer to a waiting thread:
-            /// that thread's next step).
+            /// The thread the admitting step opened; null: it opened none (an answer to a waiting
+            /// thread: that thread's next step).
             thread: ?[]const u8 = null,
             /// That thread's state: finished | errored | waiting; "none" when it opened none.
             state: []const u8,
@@ -1039,10 +1034,10 @@ pub const Runtime = struct {
         /// Design 2b-2: nothing of this COMMIT is written and the kernel goes on. `store`: the
         /// store's commit found a condition lost (-3: one of the keys the check read, of this
         /// instance, another source or the chain, or the chain's for the named transaction) —
-        /// check this arrival again and commit again; `slot`: another writer saved an entry first
-        /// (`log` moved) — the position taken in, commit the same READY again (no check).
+        /// check this arrival again and commit again. (Kernel-app stage 4: two writes that read
+        /// nothing of each other both land; there is no slot to take.)
         again: Again,
-        /// WP-K2: a save failed (the store's error): nothing of this COMMIT is in the log, and this
+        /// WP-K2: a save failed (the store's error): nothing of this COMMIT is written, and this
         /// kernel writes nothing more.
         failed: Failed,
         /// Kernel-app stage 1: the request's thread exists already (another copy committed first):
@@ -1051,16 +1046,14 @@ pub const Runtime = struct {
     };
 
     pub const Failed = struct { err: anyerror };
-    pub const Again = enum { store, slot };
+    pub const Again = enum { store };
 
     /// COMMIT (SPEC 4): the READY package CHECK made, on a writer of the instance. One write: the
-    /// blocks, the entry appended with its `door` at the next slot, the transaction it names, the step
-    /// that commits it (commitStep) — its conditions what the check read and what COMMIT reads in its
-    /// write (design 2b-2, the host's to note and the store's to read again); `again` (nothing
-    /// written) when the store finds one changed (`store`) or another writer took the slot first
-    /// (`slot`). The commit step
-    /// leaves its thread due: the handler's step is the host's due call for it (kernel-app stage 3);
-    /// the entry and the thread it opened returned. The host calls CHECK then COMMIT; the READY
+    /// blocks, the stored request record, its door (a block), the transaction it names, the admitting
+    /// step (commitStep) — its conditions what the check read and what COMMIT reads in its write
+    /// (design 2b-2, the host's to note and the store's to read again); `again` (nothing written)
+    /// when the store finds one changed. The admitting step leaves its thread due: the handler's step
+    /// is the host's due call for it (kernel-app stage 3); the thread it opened returned. The host calls CHECK then COMMIT; the READY
     /// package is the host's to carry between them (the host is the kernel's one driver, as it is for
     /// the genesis).
     pub fn commit(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
@@ -1209,12 +1202,12 @@ pub const Runtime = struct {
         // first; COMMIT again: already-taken).
         if (read) |r| if (try takenVersion(a, rt.store, r.source, r.name, name.?)) |held| if (std.mem.order(u8, r.version, held) != .gt)
             return .{ .refused = refusal(409, Rejected.already_taken.text(), try std.fmt.allocPrint(a, "log: {s} {s}: the version is not newer than the one the route {s} took", .{ r.source, r.name, name.? })) };
-        // Write 1 (saved below, alone, or not at all): the blocks, the package as handed back, the
-        // entry, the transaction it names.
+        // Write 1 (saved below, alone, or not at all): the blocks, the package as handed back, its
+        // door, the transaction it names.
         errdefer rt.store.rollback();
         var pit = pending.iterator();
         while (pit.next()) |e| if (!(try rt.store.has(e.key_ptr.*))) try rt.store.putBlock(e.key_ptr.*, e.value_ptr.*);
-        // KF3: the entry names the package as the checks handed it back, and only that record is
+        // KF3: the admitting step names the package as the checks handed it back, and only that record is
         // stored; the record as received (a BEEF's raw bytes in it) is not — `door.received` keeps
         // its content hash (the unique mark of a signed request keys on it; an auditor holding the
         // original bytes can match them). Not rewritten: the record as received, as it is.
@@ -1239,37 +1232,18 @@ pub const Runtime = struct {
         // Kernel-app stage 4: the door is a block of its own, linked by the admitting step's kernel
         // part (`door`) and carried step to step as the request is.
         const door_link = try rt.store.put(a, d.value());
-        var body = cbor.MapBuilder.init(a);
-        try body.put("time", time);
-        try body.put(kind, cbor.cidv(named));
-        if (name) |n| try body.put("name", cbor.string(n));
-        try body.put("door", cbor.cidv(door_link));
-        const extended = try rt.extend(a, body.value());
-        const appended = rt.store.logAppend(a, extended) catch |err| {
-            rt.store.rollback();
-            rt.failed = err;
-            return .{ .failed = .{ .err = err } };
-        };
-        const entry = switch (appended) {
-            .ok => |c| c,
-            .rejected => |r| {
-                rt.store.rollback();
-                return .{ .refused = refusal(409, r.reason.text(), r.message) };
-            },
-        };
         // Write 1 carries the chain's part: it lands with the chain's or not at all.
         if (part) |p| rt.store.chainPart(p) catch |err| {
             rt.store.rollback();
             rt.failed = err;
             return .{ .failed = .{ .err = err } };
         };
-        // Write 1: the entry and the step that commits it (A8: of the thread it opens, or of the
-        // waiting thread it answers), saved alone (design 2c: nothing of the handler has run).
-        // Design 2b-2: a condition the store found lost (-3: what the check or this write read
-        // changed) is `again` (store); the slot taken first by another writer is
-        // `again` (slot); either way the position is taken in again and nothing was written. Any
-        // other failure: nothing of this COMMIT is in the log, and this kernel writes nothing more.
-        const opened = rt.commitStep(a, entry, .{
+        // Write 1: the admitting step (A8: of the thread it opens, or of the waiting thread it
+        // answers), saved alone (design 2c: nothing of the handler has run). Design 2b-2: a
+        // condition the store found lost (-3: what the check or this write read changed) is `again`
+        // (store): the store taken in again and nothing was written. Any other failure: nothing of
+        // this COMMIT is written, and this kernel writes nothing more.
+        const opened = rt.commitStep(a, .{
             .time = logm.stampOf(time).?,
             .request = if (is_request) named else null,
             .event = if (is_request) null else named,
@@ -1282,83 +1256,88 @@ pub const Runtime = struct {
         };
         rt.save();
         if (rt.failed) |err| {
-            if (rt.lostGuard()) return .{ .again = if (err == error.PointerMoved) .slot else .store };
+            if (rt.lostGuard()) return .{ .again = .store };
             return .{ .failed = .{ .err = err } };
         }
-        // The COMMIT ends here: the commit step is the thread's step, which leaves it due; its next
-        // step is run by a call of its own (`due`), as every due thread's is. The sender waits on
-        // the thread its entry opened (runtime point 4); an entry that is a waiting thread's next
-        // step opened none: it is told its entry is committed.
-        const t = opened orelse return .{ .committed = .{ .entry = entry, .state = "none" } };
+        // The COMMIT ends here: the admitting step is the thread's step, which leaves it due; its
+        // next step is run by a call of its own (`due`), as every due thread's is. The sender waits
+        // on the thread it opened (runtime point 4); a waiting thread's next step opened none: it is
+        // told it is committed.
+        const t = opened orelse return .{ .committed = .{ .state = "none" } };
         const r = try rt.answerOf(a, t);
-        return .{ .committed = .{ .entry = entry, .thread = t, .state = r.state } };
+        return .{ .committed = .{ .thread = t, .state = r.state } };
     }
 
-    /// #163: `e` as the next entry of the log as it stands — {kind: "log", prev: <the tip>, time:
-    /// <e's stamp, raised to the tip's>, …e}.
-    fn extend(rt: *Runtime, a: std.mem.Allocator, e: Value) !Value {
-        var m = cbor.MapBuilder.init(a);
-        try m.put("kind", cbor.string("log"));
-        for (e.map) |x| try m.put(x.key, x.value);
-        const stamp = logm.stampOf(e.get("time")).?;
-        const t = (try rt.store.logTip(a)) orelse return error.NoGenesis;
-        const tip = (try rt.store.get(a, t)) orelse return error.NotFound;
-        const ts = logm.stampOf(tip.get("time")) orelse return error.BadTip;
-        try m.put("prev", cbor.cidv(t));
-        if (stamp.ns() < ts.ns()) try m.put("time", tip.get("time").?);
-        return m.value();
-    }
-
-    pub const AppendResult = union(enum) {
-        ok: []u8,
-        rejected: struct { reason: Rejected, message: []const u8 },
+    /// What the first step made: its thread (the image's), and whether it ended failed (M14: a first
+    /// step that fails is written failed; the boot answers an error).
+    pub const FirstOut = union(enum) {
+        made: struct { thread: []const u8, failed: bool },
         invalid: []const u8,
     };
 
-    /// The host's `append` frame (K24): the genesis entry and nothing else, only as the log's
-    /// first entry, its record in the store and well formed (log.zig isGenesis). Every other
-    /// entry comes in through CHECK and COMMIT. Write 1, as any entry's: the entry and its commit
-    /// step (the first step), saved; the genesis's own step is the host's due call for its thread.
-    pub fn appendGenesis(rt: *Runtime, a: std.mem.Allocator, entry: Value) !AppendResult {
+    /// The instance's FIRST STEP (kernel-app stage 4): made by the kernel from the image record
+    /// `image` (log.zig isGenesis), in a write of its own (boot's: with the image's blocks) — one
+    /// step, no parent, the one step of the image's thread ({kind: "thread", arrival: {image:
+    /// <the record>}}), method `kernel.genesis`, at `time` (the host's clock at boot). It states
+    /// what genesisStates states and ends done; a record it finds wanting (a tree or a head's record
+    /// not in the store) ends it failed, nothing stated. Refused, nothing written: the store has a
+    /// step already, or the record is not in the store or is malformed.
+    pub fn firstStep(rt: *Runtime, a: std.mem.Allocator, image: []const u8, time: syscalls.Stamp) !FirstOut {
         if (rt.failed) |err| return err; // WP-K2: this kernel writes nothing more
-        if (!logm.isLogEntry(entry) or entry.get("genesis") == null) return .{ .invalid = "append: only the genesis entry is appended (every other entry is checked and committed)" };
-        if ((try rt.store.logTip(a)) != null) return .{ .invalid = "append: the log has its genesis already" };
-        const gc = Value.cidOf(entry.get("genesis")).?;
-        if (!logm.isGenesis(rt.store.getOpt(a, gc))) return .{ .invalid = "append: the genesis record is not in the store, or is malformed (put it first)" };
         try rt.store.begin();
-        const appended = rt.store.logAppend(a, entry) catch |err| {
+        if ((try rt.store.latestStep(a)) != null) {
             rt.store.rollback();
-            rt.failed = err; // WP-K2: kept, as at COMMIT
+            return .{ .invalid = "image: the instance has its first step already" };
+        }
+        if (!logm.isGenesis(rt.store.getOpt(a, image))) {
+            rt.store.rollback();
+            return .{ .invalid = "image: the image record is not in the store, or is malformed (put it first)" };
+        }
+        const made = rt.firstStepIn(a, image, time) catch |err| {
+            rt.store.rollback();
+            rt.failed = err;
             return err;
         };
-        switch (appended) {
-            .ok => |c| {
-                _ = rt.commitStep(a, c, .{ .time = logm.stampOf(entry.get("time")).?, .genesis = Value.cidOf(entry.get("genesis")).? }) catch |err| {
-                    rt.store.rollback();
-                    rt.failed = err;
-                    return err;
-                };
-                rt.save();
-                if (rt.failed) |err| return err;
-                return .{ .ok = c };
-            },
-            .rejected => |r| {
-                rt.store.rollback();
-                return .{ .rejected = .{ .reason = r.reason, .message = r.message } };
-            },
-        }
+        rt.save();
+        if (rt.failed) |err| return err;
+        return .{ .made = made };
     }
 
-    /// What COMMIT (or the genesis's append) built for its write's step (kernel-app stage 4): the
-    /// call's time and what the step admits — a request (its stored record), a ping (its event
-    /// record and route name) or the genesis (its record) — with the door it was admitted by (its
-    /// block's link and the value).
+    fn firstStepIn(rt: *Runtime, a: std.mem.Allocator, image: []const u8, time: syscalls.Stamp) !@FieldType(FirstOut, "made") {
+        const thread = try rt.store.put(a, try imageOpening(a, rt.store, image));
+        var said = program.Said.init(a);
+        last_error = "";
+        var failed = false;
+        const end = blk: {
+            rt.genesisStates(a, image, &said) catch |err| switch (err) {
+                error.Failed => {
+                    failed = true;
+                    rt.say("{s} kernel.genesis step failed: {s}", .{ short(a, thread), last_error });
+                    break :blk try rt.failedEnd(a, "blew-up", last_error);
+                },
+                else => return err,
+            };
+            break :blk try rt.doneEnd(a, logm.requestFact());
+        };
+        var rec = cbor.MapBuilder.init(a);
+        try rec.put("at", cbor.int(time.ms()));
+        try rec.put("method", cbor.string("kernel.genesis"));
+        try rec.put("launched", .{ .array = &.{} });
+        try rec.put("end", end);
+        try rec.put("fuel", cbor.int(0));
+        const stated: []const Value = if (failed) &.{} else try saidItems(a, &said, &.{}, thread);
+        try rt.putStep(a, thread, rec.value(), try rt.withMarkers(a, thread, null, stated, &.{}, end));
+        return .{ .thread = thread, .failed = failed };
+    }
+
+    /// What COMMIT built for its write's step (kernel-app stage 4): the call's time and what the step
+    /// admits — a request (its stored record) or a ping (its event record and route name) — with the
+    /// door it was admitted by (its block's link and the value).
     const Admit = struct {
         time: syscalls.Stamp,
         request: ?[]const u8 = null,
         event: ?[]const u8 = null,
         name: ?[]const u8 = null,
-        genesis: ?[]const u8 = null,
         door: ?[]const u8 = null,
         door_value: Value = .null,
     };
@@ -1366,15 +1345,15 @@ pub const Runtime = struct {
     /// Write 1's step (A8, plan 3.2): the admitting step — a step of the thread that handles what
     /// COMMIT admitted (`adm`): a new thread it opens (its opening put: an app handler's {kind:
     /// "thread", program?, class?, arrival} (openingFor) — no program when the handler names none
-    /// of its app now: that thread's handler step fails; a kernel command's or the genesis's, no
-    /// program), or, an answer to a waiting thread (the `sign` row), that thread's next step. Its
+    /// of its app now: that thread's handler step fails; a kernel command's, no program), or, an
+    /// answer to a waiting thread (the `sign` row), that thread's next step. Its
     /// kernel part links the stored request (`request`) and the door (`door`), carried by the
     /// thread's steps after it (a waiting thread's: the answer's, M4). It states
     /// `kernel/request/<route>`, `kernel/unique/<hex>` (a signed request: → this kernel part) and
     /// `kernel/taken/…` (a ping), and ends "continue, wait for nothing", naming the handler's method
-    /// (`start`, `kernel.<op>`, `kernel.genesis`, or the waiting end's). The thread it opened, or
-    /// null (an answer: it opened none).
-    fn commitStep(rt: *Runtime, a: std.mem.Allocator, entry: []const u8, adm: Admit) !?[]const u8 {
+    /// (`start`, `kernel.<op>`, or the waiting end's). The thread it opened, or null (an answer: it
+    /// opened none).
+    fn commitStep(rt: *Runtime, a: std.mem.Allocator, adm: Admit) !?[]const u8 {
         const at = adm.time.ms();
         var said = program.Said.init(a);
         var method: []const u8 = "start";
@@ -1382,9 +1361,7 @@ pub const Runtime = struct {
         var vars: ?Value = null;
         const door = adm.door_value;
         const row = try rt.doorRow(a, door);
-        if (adm.genesis != null) {
-            method = "kernel.genesis";
-        } else if (row) |r| if (r.op) |op| {
+        if (row) |r| if (r.op) |op| {
             if (std.mem.eql(u8, op, "sign")) {
                 const pkg = try rt.getOrNotFound(a, adm.request orelse return error.BadEntry);
                 const body = (try kernelOpBodyOf(a, pkg.get("payload") orelse .null)) orelse return error.Cbor;
@@ -1410,11 +1387,9 @@ pub const Runtime = struct {
         } else {
             // Kernel-app stage 1: the opening names what runs and what caused it — no entry, no
             // tick. A request: its record as received (requestThread); a ping: the fact's record and
-            // the version read (`read`); the genesis: its record.
+            // the version read (`read`).
             var arr = cbor.MapBuilder.init(a);
-            if (adm.genesis) |gc| {
-                try arr.put("genesis", cbor.cidv(gc));
-            } else if (adm.request) |pc| {
+            if (adm.request) |pc| {
                 try arr.put("request", .{ .bytes = Value.cidOf(door.get("received")) orelse pc });
             } else if (adm.event) |ev| {
                 const name = adm.name orelse return error.BadEntry;
@@ -1439,23 +1414,21 @@ pub const Runtime = struct {
         try rec.put("fuel", cbor.int(0));
         // The kernel part's link (it lists no facts: its own facts may link it, M5).
         const kpart = try rt.store.put(a, rec.value());
-        if (adm.genesis == null) {
-            if (row) |r| {
-                if (try logm.requestFactName(a, r.key)) |n| {
-                    _ = try said.list(n, try rt.store.put(a, logm.requestFact()));
-                } else rt.say("{s}: the route's address {s} makes no fact's name; no fact stated", .{ short(a, entry), r.key });
-            }
-            if (uniqueOf(adm.request, door)) |u| _ = try said.list(try logm.uniqueFactName(a, u), kpart);
-            if (Value.cidOf(door.get("read"))) |rc| {
-                const r = readOf(try rt.getOrNotFound(a, rc)) orelse return error.BadEntry;
-                const route = adm.name orelse return error.BadEntry;
-                _ = try said.list(try logm.takenFactName(a, r.source, r.name, route), rc);
-            }
+        if (row) |r| {
+            if (try logm.requestFactName(a, r.key)) |n| {
+                _ = try said.list(n, try rt.store.put(a, logm.requestFact()));
+            } else rt.say("{s}: the route's address {s} makes no fact's name; no fact stated", .{ short(a, thread), r.key });
+        }
+        if (uniqueOf(adm.request, door)) |u| _ = try said.list(try logm.uniqueFactName(a, u), kpart);
+        if (Value.cidOf(door.get("read"))) |rc| {
+            const r = readOf(try rt.getOrNotFound(a, rc)) orelse return error.BadEntry;
+            const route = adm.name orelse return error.BadEntry;
+            _ = try said.list(try logm.takenFactName(a, r.source, r.name, route), rc);
         }
         // Its statements, and the markers of what they set going (withMarkers: the subscriptions
         // they fire; the thread itself is due by this step's own place-0 row).
         try rt.putStep(a, thread, rec.value(), try rt.withMarkers(a, thread, before, try saidItems(a, &said, &.{}, thread), &.{}, end.value()));
-        rt.say("{s} committed → {s} {s}", .{ short(a, entry), short(a, thread), method });
+        rt.say("committed → {s} {s}", .{ short(a, thread), method });
         return if (waiting == null) thread else null;
     }
 
@@ -1550,8 +1523,7 @@ pub const Runtime = struct {
     }
 
     /// The write's end: committed; or (a failure, kept in `failed`, a
-    /// condition lost, or a pointer another writer moved first) rolled back, nothing of it stated or
-    /// answered.
+    /// condition lost) rolled back, nothing of it stated or answered.
     fn save(rt: *Runtime) void {
         if (rt.failed == null) rt.store.commit() catch |err| {
             rt.failed = err;
@@ -1560,20 +1532,17 @@ pub const Runtime = struct {
             rt.store.rollback();
             if (err == error.ConditionLost)
                 rt.say("runtime: the store found a condition of the write lost (what the write or its check read changed); nothing of this write is written", .{})
-            else if (err == error.PointerMoved)
-                rt.say("runtime: another writer took the slot first; nothing of this write is written", .{})
             else
                 rt.say("runtime: the write failed: {s}; nothing of it is written; this kernel writes nothing more", .{@errorName(err)});
         }
     }
 
     /// Design 2b-2: after `save`, a write the store refused — a condition lost (what the write or its
-    /// check read changed) or the slot taken first: it wrote
-    /// nothing; what it did is dropped, the position the store holds taken in (index.zig reload),
-    /// and the kernel goes on. true: it was that (`failed` cleared).
+    /// check read changed): it wrote nothing; what it did is dropped, the store as it holds it taken
+    /// in (index.zig reload), and the kernel goes on. true: it was that (`failed` cleared).
     fn lostGuard(rt: *Runtime) bool {
         const err = rt.failed orelse return false;
-        if (err != error.PointerMoved and err != error.ConditionLost) return false;
+        if (err != error.ConditionLost) return false;
         rt.failed = null;
         rt.store.reload() catch |e| {
             rt.failed = e;
@@ -1994,26 +1963,19 @@ pub const Runtime = struct {
         return end.value();
     }
 
-    /// A kernel step (method `kernel.<act>`: no program, fuel 0), under the entry `ctx`, at `tick`.
-    /// It lists what it states in its `said` (program.Said, as an app step does) and reads it first;
-    /// it writes nothing directly (blocks only):
-    ///   kernel.genesis   the genesis entry's: the starting grants, call permissions, kernel
-    ///                    services, route table, system tree (`main`) and the image's heads stated
-    ///                    — ends done;
+    /// A kernel step (method `kernel.<act>`: no program, fuel 0) of a thread, on what it carries (its
+    /// request and door) — (the first step, `kernel.genesis`, is firstStep's). It lists what it states
+    /// in its `said` (program.Said, as an app step does) and reads it first; it writes nothing
+    /// directly (blocks only):
     ///   kernel.<op>      a kernel command's (objects, head, route, grant, claim, reject): kernelOp
     ///                    — ends done with its answer, {status, type, body};
     ///   kernel.sign      a signing thread's first: its request stated, `kernel/sign/<it>` — ends
     ///                    waiting for the answer from outside (`from: "door"`, then kernel.sign.end);
-    ///   kernel.sign.end  the host's answer (the entry, admitted by signCheck) read — ends done with
+    ///   kernel.sign.end  the host's answer (the request the hand-in carried, admitted by signCheck) read — ends done with
     ///                    {frame, check: <the verdict>}, or failed (cant-do) when the kernel found
     ///                    the answer is not the instance's or the wallet answered its error.
     fn kernelStep(rt: *Runtime, a: std.mem.Allocator, thread: []const u8, method: []const u8, prev: ?Step, carried: Carried) !Ran {
         var said = program.Said.init(a);
-        if (std.mem.eql(u8, method, "kernel.genesis")) {
-            try rt.genesisStates(a, thread, &said);
-            const end = try rt.doneEnd(a, logm.requestFact());
-            return .{ .stated = try saidItems(a, &said, &.{}, thread), .end = end };
-        }
         if (std.mem.eql(u8, method, "kernel.sign")) {
             const f = try logm.signFact(a, thread);
             _ = try said.list(f.name, try rt.store.put(a, f.record));
@@ -2083,9 +2045,7 @@ pub const Runtime = struct {
     /// compiler the kernel declares (`kernel/fuel`), then the instance's self (kernel-app stage 4:
     /// `kernel/identity`, `kernel/handle`, `kernel/defaults` when the image has defaults — read
     /// from these facts from then on, never from the record). Nothing written.
-    fn genesisStates(rt: *Runtime, a: std.mem.Allocator, thread: []const u8, said: *program.Said) !void {
-        const opening = try rt.getOrNotFound(a, thread);
-        const gc = Value.cidOf((opening.get("arrival") orelse return error.BadEntry).get("genesis")) orelse return error.BadEntry;
+    fn genesisStates(rt: *Runtime, a: std.mem.Allocator, gc: []const u8, said: *program.Said) !void {
         const bytes = (try rt.store.bytes(rt.life.allocator(), gc)) orelse return error.NotFound;
         const g = cbor.decode(a, bytes) catch return error.Cbor;
         if (!logm.isGenesis(g)) return rt.failf(a, "the genesis record is malformed", .{});
@@ -3390,8 +3350,8 @@ pub const Runtime = struct {
         cs.meter = &meter;
         if (mode.seed orelse mode.read) |rc| {
             // Design 2b-2: a check's (and a read row's) random is seeded by its request (the arrival
-            // record's CID) and what runs, never by the log's tip — the entry may take a later slot
-            // than the one the check saw, and the check does not run again for that.
+            // record's CID) and what runs, never by the newest step — the admitting step may land
+            // after steps the check did not see, and the check does not run again for that.
             cs.random = syscalls.Entropy.seeded(rc, try std.mem.concat(a, u8, &.{ prog, func }));
         } else {
             var in = cbor.MapBuilder.init(a);
@@ -3662,13 +3622,11 @@ pub fn checkOutValue(a: std.mem.Allocator, out: Runtime.CheckOut) !?Value {
     return m.value();
 }
 
-/// A COMMIT's outcome as the host frame's value: {committed: {entry, state, thread?, answer?}} (the
-/// thread the entry opened, its state and, ended, its answer; an answer to a waiting thread opened
-/// none: no thread, no answer) |
-/// {refused: {status, code?, reason, principal?, fuel}} | {again: {kind: "store" | "slot"}} (design
-/// 2b-2, nothing written: "store" — a condition lost, check the arrival again, then commit; "slot" —
-/// another writer saved first, commit the same READY again) | {thread: <the request's thread, there
-/// already: nothing written, follow it>}. An invalid READY is the frame's error.
+/// A COMMIT's outcome as the host frame's value: {committed: {state, thread?}} (the thread the
+/// admitting step opened and its state; an answer to a waiting thread opened none: no thread) |
+/// {refused: {status, code?, reason, principal?, fuel}} | {again: {kind: "store"}} (design 2b-2,
+/// nothing written: a condition lost, check the arrival again, then commit) | {thread: <the
+/// request's thread, there already: nothing written, follow it>}. An invalid READY is the frame's error.
 pub fn commitOutValue(a: std.mem.Allocator, out: Runtime.CommitOut) !?Value {
     var m = cbor.MapBuilder.init(a);
     switch (out) {
@@ -3682,7 +3640,6 @@ pub fn commitOutValue(a: std.mem.Allocator, out: Runtime.CommitOut) !?Value {
         },
         .committed => |c| {
             var x = cbor.MapBuilder.init(a);
-            try x.put("entry", cbor.cidv(c.entry));
             try x.put("state", cbor.string(c.state));
             if (c.thread) |t| try x.put("thread", cbor.cidv(t));
             try m.put("committed", x.value());

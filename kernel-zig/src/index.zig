@@ -1,5 +1,5 @@
-// The kernel's index (issue #30; format 28, plan-facts-index R-c): ORDERED KEYS the store keeps
-// beside its blocks and pointers — the index operations of the storage interface (Backend: keyGet,
+// The kernel's index (issue #30; format 29, plan-facts-index R-c): ORDERED KEYS the store keeps
+// beside its blocks — the index operations of the storage interface (Backend: keyGet,
 // keyRange, keyPut; each engine does them its own way). Each query shape the scheduler asks is its
 // own map, a one-byte tag before the map's key, so that the question is a lookup, a range or a
 // prefix (numbers are 8-byte big-endian with the sign bit flipped, so they order as numbers; CIDs
@@ -18,9 +18,9 @@
 //                                                                is one block; heads, grants, routes,
 //                                                                subscriptions are facts like any:
 //                                                                no other map)
-//   m meta      "format"                   → 28                  (this index's format)
+//   m meta      "format"                   → 29                  (this index's format)
 //
-// Every map is a function of the log: two runtimes that consumed the same log hold the same keys.
+// Every map is a function of the steps: two stores that settled the same steps hold the same keys.
 //
 // THE COMMIT SETTLES THE STEP (kernel-app-agreed-2026-12-10 section 3; plan-ka-stage3 Part B): a
 // write carries at most ONE step — {thread, facts: [{name, id}], ended, client?, kernel: <the
@@ -30,23 +30,20 @@
 // `kernel/step` and `kernel/thread/<T>` at (tick, 0), each fact at (tick, its place). The store
 // writes every `v` key; this index writes only the format key (at the first write) and reads.
 //
-// THE WRITES (design 2c and 2b-2). One pointer: `log` names the log's tip (the last entry's CID).
-// An entry is saved ALONE with its commit step (write 1: its blocks, the step that commits it, the
-// transaction it names), moving `log` — the slot. Each write: `begin` opens the store's batch before
-// the write's first read (the store notes what the write reads from there, and holds it at the
-// commit: a read it depends on that changed refuses the write, error.ConditionLost); the blocks go
-// into the batch as they are put (and are read back from it); `commit` moves `log` "from what this
-// writer loaded or last wrote, only if still it" when it moves, and commits with the step — all or
-// nothing. `rollback` drops it all. A write refused wrote nothing: `reload` takes in the stored
-// position and the writer goes on.
+// THE WRITES (design 2c and 2b-2; kernel-app stage 4: no pointer, no entry). Each write: `begin`
+// opens the store's batch before the write's first read (the store notes what the write reads from
+// there, and holds it at the commit: a read it depends on that changed refuses the write,
+// error.ConditionLost); the blocks go into the batch as they are put (and are read back from it);
+// `commit` commits it with the step it settles — all or nothing. Two writes that read nothing of
+// each other both land, at consecutive ticks. `rollback` drops it all. A write refused wrote
+// nothing: `reload` takes in the store as it holds it and the writer goes on.
 //
 const std = @import("std");
 const cbor = @import("cbor");
 const storem = @import("store.zig");
-const logm = @import("log.zig");
 const Value = cbor.Value;
 
-/// What the index needs of a store: blocks by CID, named pointers, and ordered keys.
+/// What the index needs of a store: blocks by CID and ordered keys.
 pub const Backend = struct {
     ctx: *anyopaque,
     vt: *const VT,
@@ -59,14 +56,9 @@ pub const Backend = struct {
         /// The batch, with the one step it settles (dag-cbor; null: none) — all or nothing.
         commit: *const fn (ctx: *anyopaque, step: ?[]const u8) anyerror!void,
         rollback: *const fn (ctx: *anyopaque) void,
-        pointer: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8,
-        /// WP-K2: the move "from `expected` to `cid` only if the pointer is still `expected`" (null: the
-        /// pointer must not exist yet). A mismatch is refused with error.PointerMoved and nothing of the
-        /// batch is written — at this call or at `commit`, as the backend compares.
-        setPointer: *const fn (ctx: *anyopaque, name: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void,
 
         // The index operations (plan-facts-index R-b): ordered keys of the store's own, beside its
-        // blocks and pointers. Reads read the committed keys (a view: its snapshot); writes go into
+        // blocks. Reads read the committed keys (a view: its snapshot); writes go into
         // the open batch (outside one: error.NoTransaction) and land with it, all or nothing.
         /// The value at `key`, or null.
         keyGet: *const fn (ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8,
@@ -82,7 +74,7 @@ pub const Backend = struct {
         source: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?Backend,
         /// The chain module's part of the open batch (plan-chain-module.md 5.2.4-5: its fact writes, the
         /// blocks, what it relied on; dag-cbor, chain_peer.zig), committed with it into the chain area.
-        /// Only a batch that moves `log` carries one. The batch's commit then answers
+        /// Only a batch that settles an admitting step (COMMIT's, `kernel.commit`) carries one. The batch's commit then answers
         /// error.ConditionLost when a condition of it no longer holds (the chain's, or the host's on
         /// another source's keys a check read): nothing written. A read-only backend refuses it.
         chainPart: *const fn (ctx: *anyopaque, part: []const u8) anyerror!void,
@@ -112,40 +104,13 @@ pub const Map = enum(u8) {
 /// step settled by the store — {parent?, tick, thread, facts, ended, client?, kernel} — stated under
 /// `kernel/step` and `kernel/thread/<T>` at its version (tick, 0), its facts at (tick, 1, 2, …) — the
 /// commit step's `kernel/request`, `kernel/unique`, `kernel/taken`, a wait's `kernel/await/<S>`, a
-/// head's `kernel/head/<name>` (an app's files git trees at heads `<app>/<head>`); the one pointer
-/// `log`. A store in any other format is refused (OLD_FORMAT_REFUSAL); the history of the formats is
-/// in the repository's log.
-pub const FORMAT: i64 = 28;
+/// head's `kernel/head/<name>` (an app's files git trees at heads `<app>/<head>`); no pointer (an
+/// instance is its settled steps). A store in any other format is refused (OLD_FORMAT_REFUSAL); the
+/// history of the formats is in the repository's log.
+pub const FORMAT: i64 = 29;
 
-/// Why a store in another format than FORMAT is refused (one written before format 14 included), one line.
+/// Why a store in another format than FORMAT is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";
-
-/// The pointer naming the log's tip.
-pub const POINTER = "log";
-/// The pointer a store before format 14 kept its state record under (its presence alone refuses the store).
-pub const OLD_POINTER = "state";
-/// A CID held by value.
-pub const Root = struct {
-    buf: [64]u8 = undefined,
-    len: u8 = 0,
-
-    pub fn of(c: ?[]const u8) Root {
-        var r = Root{};
-        if (c) |x| {
-            @memcpy(r.buf[0..x.len], x);
-            r.len = @intCast(x.len);
-        }
-        return r;
-    }
-    pub fn get(r: *const Root) ?[]const u8 {
-        return if (r.len == 0) null else r.buf[0..r.len];
-    }
-};
-
-/// The index's own position: the log's tip (null: none).
-const Pos = struct {
-    tip: Root = .{},
-};
 
 pub const Index = struct {
     gpa: std.mem.Allocator,
@@ -160,14 +125,12 @@ pub const Index = struct {
     step: ?[]const u8 = null,
     /// The store's batch is open (opened at the write's first block or at its commit).
     batch: bool = false,
-    pos: Pos = .{},
-    committed: Pos = .{},
-    /// The `log` pointer as loaded or last written (what the next commit expects it to be).
-    log_ptr: Root = .{},
-    /// The store holds a `state` pointer and no `log`: written before format 14 (refused, unread).
+    /// The store holds its format key (it was written): the first write that settles a step puts it.
+    formatted: bool = false,
+    /// The store is in another format than FORMAT (refused, unread).
     old_format: bool = false,
     /// The chain module's part of this write (dag-cbor, in ov_arena), handed to the batch at the
-    /// commit, before `log` moves; null: none.
+    /// commit; null: none.
     chain_part: ?[]const u8 = null,
 
     pub fn init(gpa: std.mem.Allocator, backend: Backend, read_only: bool) !*Index {
@@ -190,40 +153,26 @@ pub const Index = struct {
         ix.gpa.destroy(ix);
     }
 
-    /// The `log` pointer as this index last saw it (the log's tip), or null.
-    pub fn logPointer(ix: *Index) ?[]const u8 {
-        return ix.log_ptr.get();
-    }
-
     // ------------------------------------------------------------ open
 
-    /// Read the store's position: the `log` pointer, the format (a meta key). A store with a `state` pointer and no `log` was written before format
-    /// 14: `old_format`, nothing read (the caller refuses it). Called again by `reload` (a write
-    /// refused because another writer stepped or moved `log` first). true: the store has a log.
+    /// Read the store's format (a meta key): absent, a store never written; another than FORMAT:
+    /// `old_format`, nothing more read (the caller refuses it). Called again by `reload` (a write
+    /// refused because a read it depends on changed). true: the store was written (it has its format).
     pub fn load(ix: *Index) !bool {
         const s = ix.scratch();
         defer ix.resetScratch();
-        const lp = try ix.backend.vt.pointer(ix.backend.ctx, s, POINTER);
-        if (lp == null) if (try ix.backend.vt.pointer(ix.backend.ctx, s, OLD_POINTER)) |_| {
-            ix.old_format = true;
-            return false;
-        };
         const fmt = try ix.metaInt(s, "format");
         if (fmt) |f| if (f != FORMAT) {
             ix.old_format = true;
             return false;
         };
-        if (lp != null and fmt == null) return error.BadIndex;
-        const p = Pos{ .tip = Root.of(lp) };
-        ix.log_ptr = Root.of(lp);
-        ix.pos = p;
-        ix.committed = p;
-        return lp != null;
+        ix.formatted = fmt != null;
+        return ix.formatted;
     }
 
-    /// The position as the store holds it again (design 2b-2: a write refused because a read it
-    /// depends on changed, or another writer moved `log` first, wrote nothing): the write dropped, everything `load` reads read
-    /// again. The index goes on from there.
+    /// The store as it holds it again (design 2b-2: a write refused because a read it depends on
+    /// changed wrote nothing): the write dropped, everything `load` reads read again. The index goes
+    /// on from there.
     pub fn reload(ix: *Index) !void {
         ix.rollback();
         _ = try ix.load();
@@ -244,10 +193,6 @@ pub const Index = struct {
         ix.batch = true;
     }
 
-    fn changed(ix: *Index) bool {
-        return ix.step != null or !optEq(ix.pos.tip.get(), ix.committed.tip.get());
-    }
-
     /// The write opened (Store.begin): the store's batch, before the write's first read — what the
     /// write reads from here is what it depends on (the store holds it at the commit).
     pub fn begin(ix: *Index) !void {
@@ -255,32 +200,33 @@ pub const Index = struct {
         try ix.ensureBatch();
     }
 
-    /// The write: the format key at the store's first write; `log` moved from the tip this index
-    /// loaded or last wrote, only if still it (a write that saves an entry: the slot); committed with
-    /// the step it settles. On any error nothing is written: the caller rolls back
-    /// (error.ConditionLost: a read the write depends on changed; error.PointerMoved: another writer
-    /// took the slot first — `reload`, and go on).
+    /// The write: the format key at the store's first write that settles a step; committed with the
+    /// step it settles. On any error nothing is written: the caller rolls back (error.ConditionLost: a
+    /// read the write depends on changed — `reload`, and go on).
     pub fn commit(ix: *Index) !void {
         if (ix.read_only) return;
         const b = ix.backend;
         const s = ix.scratch();
-        const first = ix.changed() and ix.log_ptr.get() == null and ix.committed.tip.get() == null;
+        const first = ix.step != null and !ix.formatted;
         try ix.ensureBatch();
         if (first) try b.vt.keyPut(b.ctx, try fullKey(s, .meta, "format"), try cbor.encode(s, cbor.int(FORMAT)));
-        const to = ix.pos.tip.get();
-        const moves = !optEq(to, ix.log_ptr.get());
-        // The chain module's part of this write, handed to the batch (only a write that moves `log`
-        // to a new entry carries one).
+        // The chain module's part of this write, handed to the batch: only the write of an
+        // admitting step (COMMIT's) carries one.
         if (ix.chain_part) |p| {
-            if (!moves) return error.PartWithoutEntry;
+            if (!try ix.admits(s)) return error.PartWithoutAdmission;
             try b.vt.chainPart(b.ctx, p);
         }
-        if (moves) try b.vt.setPointer(b.ctx, POINTER, to.?, ix.log_ptr.get());
         ix.batch = false;
         try b.vt.commit(b.ctx, ix.step);
-        ix.log_ptr = Root.of(to);
-        ix.committed = ix.pos;
+        if (first) ix.formatted = true;
         ix.resetWrite();
+    }
+
+    /// The write settles an admitting step: its kernel part's method is `kernel.commit`.
+    fn admits(ix: *Index, a: std.mem.Allocator) !bool {
+        const st = cbor.decode(a, ix.step orelse return false) catch return error.BadStep;
+        const k = try ix.blockValue(a, Value.cidOf(st.get("kernel")) orelse return error.BadStep);
+        return std.mem.eql(u8, Value.str(k.get("method")) orelse "", "kernel.commit");
     }
 
     /// Nothing of the write is written: the batch dropped, the step and the position back to the last
@@ -288,7 +234,6 @@ pub const Index = struct {
     pub fn rollback(ix: *Index) void {
         if (ix.batch) ix.backend.vt.rollback(ix.backend.ctx);
         ix.batch = false;
-        ix.pos = ix.committed;
         ix.resetWrite();
     }
 
@@ -367,23 +312,10 @@ pub const Index = struct {
         return cbor.decode(a, b);
     }
 
-    fn putValue(ix: *Index, a: std.mem.Allocator, v: Value) ![]u8 {
-        const blk = try cbor.block(a, v);
-        if (ix.read_only) return error.ReadOnly;
-        try ix.ensureBatch(); // into the write: nothing of it lands outside its commit
-        try ix.backend.vt.put(ix.backend.ctx, blk.cid, blk.bytes);
-        return blk.cid;
-    }
-
     // ------------------------------------------------------------ derivation
 
     fn readBe64(b: *const [8]u8) i64 {
         return @bitCast(std.mem.readInt(u64, b, .big) ^ (1 << 63));
-    }
-
-    fn optEq(x: ?[]const u8, y: ?[]const u8) bool {
-        if (x == null or y == null) return x == null and y == null;
-        return std.mem.eql(u8, x.?, y.?);
     }
 
     /// A version as the event index orders it: tick ‖ i (numbers as every map's).
@@ -512,8 +444,6 @@ pub const Index = struct {
         .bytes = bytesFn,
         .has = hasFn,
         .putBlock = putBlockFn,
-        .logAppend = logAppendFn,
-        .logTip = logTipFn,
         .stepPut = stepPutFn,
         .begin = beginFn,
         .commit = commitFn,
@@ -579,42 +509,6 @@ pub const Index = struct {
         if (ix.read_only) return error.ReadOnly;
         try ix.ensureBatch();
         return ix.backend.vt.put(ix.backend.ctx, cid, b);
-    }
-
-    /// The next entry, into the write (not saved here: the write's commit saves it — a COMMIT's
-    /// write 1): it extends the tip (its `prev`, its time not before the tip's), else refused.
-    fn logAppendFn(ctx: *anyopaque, a: std.mem.Allocator, entry: Value) anyerror!storem.AppendResult {
-        const ix = self(ctx);
-        var ok_prev: bool = undefined;
-        var ok_time = true;
-        const prev = entry.get("prev");
-        if (ix.pos.tip.get()) |t| {
-            ok_prev = prev != null and prev.? == .cid and std.mem.eql(u8, prev.?.cid, t);
-            const tip = try ix.blockValue(a, t);
-            ok_time = stampNs(entry.get("time")) >= stampNs(tip.get("time"));
-        } else {
-            ok_prev = prev != null and prev.? == .null;
-        }
-        if (!ok_prev or !ok_time) {
-            return .{ .rejected = .{ .reason = .out_of_order, .message = try std.fmt.allocPrint(a, "log: the entry does not extend the tip{s}", .{if (ok_time) "" else " (stamped before it)"}) } };
-        }
-        const cid = try ix.putValue(a, entry);
-        ix.pos.tip = Root.of(cid);
-        return .{ .ok = cid };
-    }
-
-    fn stampNs(v: ?Value) i128 {
-        const t = v orelse return -1;
-        if (t != .array or t.array.len != 2) return -1;
-        const sec = Value.intOf(t.array[0]) orelse return -1;
-        const ns = Value.intOf(t.array[1]) orelse return -1;
-        return sec * 1_000_000_000 + ns;
-    }
-
-    /// The index's tip (the log's).
-    fn logTipFn(ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8 {
-        const ix = self(ctx);
-        return if (ix.pos.tip.get()) |t| try a.dupe(u8, t) else null;
     }
 
     fn commitFn(ctx: *anyopaque) anyerror!void {

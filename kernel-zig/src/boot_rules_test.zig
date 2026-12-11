@@ -15,6 +15,7 @@ const br = @import("boot_rules.zig");
 const tree = @import("tree.zig");
 const logm = @import("log.zig");
 const env = @import("env.zig");
+const syscalls = @import("syscalls.zig");
 const testing = std.testing;
 const Value = cbor.Value;
 const Allocator = std.mem.Allocator;
@@ -199,10 +200,8 @@ test "boot: the default image alone — its git tree, the five kernel rows, no a
     try expectKeys(a, p, &kernel_rows);
     for ([_][]const u8{ "grants", "calls", "services", "heads", "defaults" }) |k| try testing.expect(p.genesis.get(k) == null);
     try testing.expect(logm.isGenesis(p.genesis));
-    try testing.expect(logm.isLogEntry(p.entry));
-    try testing.expect(p.entry.get("n") == null);
-    try testing.expect(p.entry.get("prev").? == .null);
-    try testing.expectEqualSlices(u8, p.genesis_cid, p.entry.get("genesis").?.cid);
+    // Kernel-app stage 4: no entry; the boot call's time is the first step's.
+    try testing.expectEqual(syscalls.Stamp{ .sec = 1764547200, .nsec = 5 }, p.time);
     try testing.expectEqual(@as(usize, 0), p.apps.len);
     try testing.expectEqual(@as(usize, 3), p.blobs.len);
     // Deterministic: the same inputs, the same genesis.

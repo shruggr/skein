@@ -42,19 +42,21 @@ func (v *env) raw(method, target string, body []byte) reply {
 	return reply{resp.StatusCode, resp.Header, b}
 }
 
-// logged: the payload of every request record in h's log, newest first.
+// logged: the payload of every request h admitted (its admitting steps' — `kernel.commit` — stored
+// request records), newest first.
 func (v *env) logged(h string) []map[string]any {
 	t := v.t
 	t.Helper()
 	var out []map[string]any
 	if err := v.h.Pool().View(context.Background(), h, func(c *pool.Call) error {
-		for tip := okv(t)(c.Op("tip", nil)); tip != nil; {
-			e := okv(t)(c.Op("get", tip.(cid.Cid))).(map[string]any)
-			if rc, ok := e["request"].(cid.Cid); ok {
+		rows := okv(t)(c.Op("events", map[string]any{"name": "kernel/step"})).([]any)
+		for i := len(rows) - 1; i >= 0; i-- {
+			st := rows[i].(map[string]any)["record"].(map[string]any)
+			k := okv(t)(c.Op("get", st["kernel"].(cid.Cid))).(map[string]any)
+			if rc, ok := k["request"].(cid.Cid); ok && k["method"] == "kernel.commit" {
 				rec := okv(t)(c.Op("get", rc)).(map[string]any)
 				out = append(out, rec["payload"].(map[string]any))
 			}
-			tip = e["prev"]
 		}
 		return nil
 	}); err != nil {

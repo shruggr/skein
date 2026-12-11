@@ -73,19 +73,22 @@ func (v *env) made(h string) bool {
 	return err == nil && ok
 }
 
-// logOf: h's `log` pointer as the store holds it (whether or not the host runs h): it moves with every
-// entry; an instance made again has another.
+// logOf: h's newest settled step as the store holds it (its `kernel/step` key and the step's CID;
+// whether or not the host runs h): it moves with every write; an instance made again has another.
 func (v *env) logOf(h string) string {
 	v.t.Helper()
 	w, err := v.h.Store().Writer(h)
 	if err != nil {
 		v.t.Fatal(err)
 	}
-	p, _, err := w.Pointer("log")
+	kvs, err := w.Keys(append([]byte("vkernel/step"), 0), append([]byte("vkernel/step"), 1), 1, true)
 	if err != nil {
 		v.t.Fatal(err)
 	}
-	return string(p)
+	if len(kvs) == 0 {
+		return ""
+	}
+	return string(kvs[0].Key) + string(kvs[0].Value)
 }
 
 // records: every host record of the home (each allowed first byte scanned) but the services'
@@ -393,8 +396,8 @@ func TestHostRemove(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, ok, _ := w.Pointer("log"); ok {
-			t.Fatal("the removed instance's set still has its log")
+		if ok, _ := store.Made(w); ok {
+			t.Fatal("the removed instance's set still has its steps")
 		}
 		wantErr(t, v.get("/@a/txstatus/tx/"+hex.EncodeToString(make([]byte, 32))), 404, "ERR_NO_INSTANCE")
 		if r := peek(); r.status != 404 || !has(r.body, "ERR_NO_SOURCE") {

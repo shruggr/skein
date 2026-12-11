@@ -50,7 +50,7 @@ func (e *env) bootChainInstance(k *ec.PrivateKey) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if m, _ := dagcbor.Map(ans); m["entry"] == nil {
+	if m, _ := dagcbor.Map(ans); m["genesis"] == nil {
 		e.t.Fatalf("not made: %v", m)
 	}
 	e.booted[chainInstance] = true

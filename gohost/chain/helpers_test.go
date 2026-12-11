@@ -104,14 +104,15 @@ func eachEnv(t *testing.T, f func(t *testing.T, e *env)) {
 
 // ------------------------------------------------------------------ the store, hooked
 
-// hooked: the install's store with hooks: on an instance's save (a commit moving its `log`), on the
+// hooked: the install's store with hooks: on an instance's save (the commit of an admitting step: a
+// COMMIT's write, kernel-app stage 4), on the
 // chain area's own writes (Engine.ChainCommit: the service's header writes, follow-ons, proofs), and
 // a count of the chain views' reads of header facts, the tip and header blocks.
 type hooked struct {
 	store.Engine
 	mu sync.Mutex
-	// onSave: called before a Commit of set that moves its `log` (an entry's write, with its chain
-	// part); a non-nil error is that Commit's answer, nothing written.
+	// onSave: called before a Commit of set that settles an admitting step (a COMMIT's write, with
+	// its chain part); a non-nil error is that Commit's answer, nothing written.
 	onSave func(set string) error
 	// The n-th ChainCommit from now first runs before; then, with err, returns it instead of writing
 	// (land: after writing); then, when it wrote and succeeded, runs after.
@@ -226,12 +227,6 @@ func (s *hookedStore) Begin() error { s.moving = false; return s.Store.Begin() }
 
 func (s *hookedStore) Rollback() error { s.moving = false; return s.Store.Rollback() }
 
-func (s *hookedStore) SetPointer(name string, c, expected []byte) error {
-	if name == "log" && !bytes.Equal(c, expected) {
-		s.moving = true
-	}
-	return s.Store.SetPointer(name, c, expected)
-}
 
 func (s *hookedStore) Commit() error {
 	if s.moving {
@@ -249,8 +244,18 @@ func (s *hookedStore) Commit() error {
 	return s.Store.Commit()
 }
 
+// Step: store.Conditional, passed on; a step whose kernel part (put in this batch) is `kernel.commit`
+// makes the batch an admitting write (a save, onSave).
+func (s *hookedStore) Step(st store.Step) error {
+	if b, ok, err := s.Store.Get(st.Kernel.Bytes()); err == nil && ok {
+		if k, err := dagcbor.Map(b); err == nil && k["method"] == "kernel.commit" {
+			s.moving = true
+		}
+	}
+	return s.Store.(store.Conditional).Step(st)
+}
+
 // Hold and Chain: store.Conditional, passed on.
-func (s *hookedStore) Step(st store.Step) error { return s.Store.(store.Conditional).Step(st) }
 
 func (s *hookedStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
 
@@ -656,7 +661,7 @@ func (e *env) boot(h string) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if m, _ := dagcbor.Map(ans); m["entry"] == nil {
+	if m, _ := dagcbor.Map(ans); m["genesis"] == nil {
 		e.t.Fatalf("not made: %v", m)
 	}
 	e.booted[h] = true
@@ -807,7 +812,8 @@ func wantRefusal(t testing.TB, r result, err error, code string) {
 	}
 }
 
-// logLen: instance h's log's length, from its tip back by `prev` (0: no instance).
+// logLen: the arrivals instance h admitted (its admitting steps, `kernel.commit`, and its first,
+// `kernel.genesis`; 0: no instance).
 func (e *env) logLen(h string) int64 {
 	e.t.Helper()
 	if !e.booted[h] {
@@ -815,20 +821,28 @@ func (e *env) logLen(h string) int64 {
 	}
 	var n int64
 	if err := e.p.View(e.ctx, h, func(c *pool.Call) error {
-		r, err := c.Op("tip", nil)
+		r, err := c.Op("events", map[string]any{"name": "kernel/step"})
 		if err != nil {
 			return err
 		}
-		x, err := r.Value()
-		for ; err == nil && x != nil; n++ {
-			if r, err = c.Op("get", x); err == nil {
-				var v any
-				if v, err = r.Value(); err == nil {
-					x = v.(map[string]any)["prev"]
-				}
+		rows, err := r.Value()
+		if err != nil {
+			return err
+		}
+		for _, x := range rows.([]any) {
+			kr, err := c.Op("get", x.(map[string]any)["record"].(map[string]any)["kernel"])
+			if err != nil {
+				return err
+			}
+			k, err := kr.Value()
+			if err != nil {
+				return err
+			}
+			if m := k.(map[string]any)["method"]; m == "kernel.commit" || m == "kernel.genesis" {
+				n++
 			}
 		}
-		return err
+		return nil
 	}); err != nil {
 		e.t.Fatal(err)
 	}

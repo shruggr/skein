@@ -185,15 +185,11 @@ type Committed struct {
 	// Reruns: how often the CHECK ran again on this writer (the kernel answered `again`, kind
 	// "store": a condition lost).
 	Reruns int
-	// Placed: how often the same READY was committed again without a CHECK (the kernel answered
-	// `again`, kind "slot": another writer took the slot first).
-	Placed int
 }
 
 // MaxReruns: how often a request whose commit lost a condition (design-agreed-2026-12-05 section
 // 2b-2: the kernel's `again` — a key the CHECK read, of this instance, another source or the chain,
-// changed; or another writer took the slot first) is committed again before the caller is told to
-// send it again (ErrContended). One bound for every lost condition.
+// changed) is committed again before the caller is told to send it again (ErrContended).
 const MaxReruns = 4
 
 // ErrContended: the reruns' bound was reached (MaxReruns): nothing was recorded; the caller may send
@@ -202,12 +198,11 @@ var ErrContended = fmt.Errorf("%w: the store kept changing under it", ErrNotAppe
 
 // Commit: COMMIT of a CHECK's READY (checked: the CHECK's answer, on a view of the instance or on
 // this writer, which must be {ready}), its reads — of the instance's own keys and of other sources —
-// the write's conditions. When the kernel answers `again` nothing was written: kind "store" (a
-// condition lost) — the CHECK runs again on arrival HERE, inside this writer's turn, and its answer
-// is the truth: a refusal is what the caller gets, a READY is committed; kind "slot" (another writer
-// saved an entry first; the kernel took in the new position) — the same READY is committed again,
-// no CHECK. Together at most MaxReruns times (then ErrContended). A COMMIT saves its entry with its
-// commit step, one write; that write failing otherwise writes nothing: ERR_NOT_APPENDED
+// the write's conditions. When the kernel answers `again` (a condition lost) nothing was written:
+// the CHECK runs again on arrival HERE, inside this writer's turn, and its answer is the truth: a
+// refusal is what the caller gets, a READY is committed; at most MaxReruns times (then
+// ErrContended). A COMMIT saves its admitting step, one write; that write failing otherwise writes
+// nothing: ERR_NOT_APPENDED
 // (ErrNotAppended; the writer made fresh). Then, in this job, what it set off (kernel-app stage 3:
 // the handler's step and what that sets off, each its own due call: followOn), before Commit returns.
 func (w *Writer) Commit(arrival any, checked kernel.Reply) (Committed, error) {
@@ -228,17 +223,12 @@ func (w *Writer) commitAll(arrival any, checked kernel.Reply) (Committed, error)
 		if err != nil {
 			return Committed{}, err
 		}
-		kind := againOf(r)
-		if kind == "" {
+		if !again(r) {
 			out.Reply = r
 			return out, nil
 		}
-		if out.Reruns+out.Placed >= MaxReruns {
+		if out.Reruns >= MaxReruns {
 			return Committed{}, ErrContended
-		}
-		if kind == "slot" {
-			out.Placed++
-			continue
 		}
 		out.Reruns++
 		w.c.p.reruns.Add(1)
@@ -270,24 +260,13 @@ func readyIn(checked kernel.Reply) (dagcbor.Raw, error) {
 	return fs["ready"], nil
 }
 
-// againOf: the kind of a COMMIT's `again` answer ("" none).
-func againOf(r kernel.Reply) string {
+// again: a COMMIT answered `again` (a condition lost: nothing written).
+func again(r kernel.Reply) bool {
 	if r.Error != "" || r.OK == nil {
-		return ""
+		return false
 	}
 	fs, err := dagcbor.Fields(r.OK)
-	if err != nil || fs["again"] == nil {
-		return ""
-	}
-	m, err := dagcbor.Map(fs["again"])
-	if err != nil {
-		return "store"
-	}
-	k, _ := m["kind"].(string)
-	if k == "" {
-		k = "store"
-	}
-	return k
+	return err == nil && fs["again"] != nil
 }
 
 // commit: one COMMIT of ready, reads the conditions of its write; ERR_NOT_APPENDED an
@@ -297,9 +276,9 @@ func (w *Writer) commit(ready dagcbor.Raw, reads []store.Range) (kernel.Reply, e
 	if c.reopen == nil {
 		return kernel.Reply{}, errors.New("pool: Commit on a writer that cannot reopen")
 	}
-	c.join.reads = reads
+	c.join.reads, c.join.admitting = reads, true
 	r, err := c.frame(false, func() (kernel.Reply, error) { return c.k.Commit(ready) })
-	c.join.reads = nil
+	c.join.reads, c.join.admitting = nil, false
 	if err != nil {
 		return kernel.Reply{}, err
 	}

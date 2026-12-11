@@ -486,38 +486,6 @@ pub fn stampOf(v: ?Value) ?syscalls.Stamp {
     return .{ .sec = @intCast(s), .nsec = @intCast(n) };
 }
 
-/// The one entry encoding: {kind: "log", prev, time} and exactly one of genesis |
-/// request (+ door) | event (+ name, door). No signature on any of them.
-pub fn isLogEntry(e: Value) bool {
-    if (e != .map) return false;
-    if (!std.mem.eql(u8, Value.str(e.get("kind")) orelse "", "log")) return false;
-    var count: usize = 0;
-    for ([_][]const u8{ "genesis", "event", "request" }) |k| {
-        if (e.get(k) != null) count += 1;
-    }
-    if (count != 1) return false;
-    for (e.map) |x| {
-        const known = for ([_][]const u8{ "kind", "prev", "time", "genesis", "event", "request", "name", "door" }) |k| {
-            if (std.mem.eql(u8, x.key, k)) break true;
-        } else false;
-        if (!known) return false;
-    }
-    if (e.get("genesis")) |g| {
-        if (g != .cid) return false;
-        return e.get("name") == null and e.get("door") == null;
-    }
-    // Kernel-app stage 4: the door is a block of its own (the admitting step's kernel part links it).
-    const d = e.get("door") orelse return false;
-    if (d != .cid) return false;
-    if (e.get("request")) |r| {
-        if (r != .cid) return false;
-        return e.get("name") == null;
-    }
-    if (e.get("event").? != .cid) return false;
-    const name = Value.str(e.get("name")) orelse return false;
-    return dispatch.isBox(name);
-}
-
 /// A request record (SPEC 2): {kind: "request", payload: {method, path, query, headers: {name:
 /// text}, body: bytes}, signature?: {scheme: text, …}}. Its form only; who it is from is door.zig's.
 pub fn isRequest(x: ?Value) bool {

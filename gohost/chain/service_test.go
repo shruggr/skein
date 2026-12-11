@@ -359,8 +359,11 @@ func TestCommitIsOneWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer v.Close()
-			p, _, _ := v.Pointer("log")
-			return p
+			kvs, _ := v.Keys(append([]byte("vkernel/step"), 0), append([]byte("vkernel/step"), 1), 1, true)
+			if len(kvs) == 0 {
+				return nil
+			}
+			return kvs[0].Key // the newest step's key: a write that lands moves it
 		}
 		was := logOf()
 		var during struct {
@@ -416,8 +419,8 @@ func TestModuleReadsAreNotChainRanges(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantCommitted(t, r, a)
-		if r.c.Reruns != 0 || r.c.Placed != 0 {
-			t.Fatalf("refused by unrelated chain writes: %d reruns, %d placed", r.c.Reruns, r.c.Placed)
+		if r.c.Reruns != 0 {
+			t.Fatalf("refused by unrelated chain writes: %d reruns", r.c.Reruns)
 		}
 		e.wantStatus(a, "pending")
 		e.wantStatus(b, "pending")

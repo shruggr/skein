@@ -109,24 +109,45 @@ func refusedOf(c Committed) map[string]any {
 	return x
 }
 
-// prevOf: the entry e's prev, read on a view of h.
-func prevOf(t testing.TB, p *Pool, h string, e any) cid.Cid {
+// admittedOf: the admitting step of thread th (its first settled step: the row of its first
+// `kernel/thread/<th>` fact), read on a view of h — its CID, its record and its tick.
+func admittedOf(t testing.TB, p *Pool, h string, th cid.Cid) (cid.Cid, map[string]any, int64) {
 	t.Helper()
-	var out cid.Cid
+	var id cid.Cid
+	var rec map[string]any
+	var tick int64
 	if err := p.View(context.Background(), h, func(c *Call) error {
-		out = asMap(t, ok(t)(c.Op("get", e)))["prev"].(cid.Cid)
+		rows := ok(t)(c.Op("events", map[string]any{"name": ThreadFacts + th.String(), "limit": 1})).([]any)
+		r := asMap(t, rows[0])
+		id, rec, tick = r["id"].(cid.Cid), asMap(t, r["record"]), asMap(t, r["version"])["tick"].(int64)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return out
+	return id, rec, tick
 }
 
+// prevOf: the parent of thread th's admitting step (the newest step when it landed).
+func prevOf(t testing.TB, p *Pool, h string, th cid.Cid) cid.Cid {
+	t.Helper()
+	_, rec, _ := admittedOf(t, p, h, th)
+	return rec["parent"].(cid.Cid)
+}
+
+// tickOf: the tick of thread th's admitting step.
+func tickOf(t testing.TB, p *Pool, h string, th cid.Cid) int64 {
+	t.Helper()
+	_, _, tick := admittedOf(t, p, h, th)
+	return tick
+}
+
+// tipOn: the newest settled step, on a view of h.
 func tipOn(t testing.TB, p *Pool, h string) cid.Cid {
 	t.Helper()
 	var out cid.Cid
 	if err := p.View(context.Background(), h, func(c *Call) error {
-		out = ok(t)(c.Op("tip", nil)).(cid.Cid)
+		rows := ok(t)(c.Op("events", map[string]any{"name": "kernel/step", "latest": true})).([]any)
+		out = asMap(t, rows[0])["id"].(cid.Cid)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -134,9 +155,7 @@ func tipOn(t testing.TB, p *Pool, h string) cid.Cid {
 	return out
 }
 
-func entryOf(c Committed) cid.Cid { return committed(c)["entry"].(cid.Cid) }
-
-// threadOf: the thread a committed entry opened.
+// threadOf: the thread a committed request opened.
 func threadOf(c Committed) cid.Cid { return committed(c)["thread"].(cid.Cid) }
 
 // dueW: the `due` op for th on a writer below the pool (kernel-app stage 3: the due service's call,
@@ -195,7 +214,7 @@ func TestGuardDifferentFactsNoRerun(t *testing.T) {
 				r   kernel.Reply
 			}{{x, rx}, {y, ry}} {
 				c, err := commitOn(t, p, "a", a.arr, a.r)
-				if err != nil || committed(c) == nil || c.Reruns != 0 || c.Placed != 0 {
+				if err != nil || committed(c) == nil || c.Reruns != 0 {
 					t.Fatalf("%+v %v", c, err)
 				}
 			}
@@ -219,7 +238,7 @@ func TestGuardSameFactReruns(t *testing.T) {
 			}
 			n := logLen(t, p, "a")
 			c, err := commitOn(t, p, "a", y, ry)
-			if err != nil || c.Reruns != 1 || c.Placed != 0 {
+			if err != nil || c.Reruns != 1 {
 				t.Fatalf("%+v %v", c, err)
 			}
 			if r := refusedOf(c); r == nil || r["code"] != "ERR_SPENT" {
@@ -441,12 +460,13 @@ func TestGuardSecondClaimRefused(t *testing.T) {
 	})
 }
 
-// 2b-2 and G2/G3: two writers on one instance (below the pool's queue), each checking its request
-// on itself at the same slot: the first written; the second's write 1 finds the slot taken (`again`
-// slot: it takes in the new position) and is placed again without a check; both land, each handler
-// ran once (step lines: three commits, three times a plain commit's; one emit each), the log in commit order, every entry processed in
-// both writers and on a view; the first writer then goes on past the second.
-func TestGuardTwoWritersOneSlot(t *testing.T) {
+// 2b-2 and G2/G3 (kernel-app stage 4): two writers on one instance (below the pool's queue), each
+// checking its request on itself at the same state: both land at once, no rerun (they read nothing
+// of each other: there is no slot), each handler ran once (step lines: three commits, three times a
+// plain commit's; one emit each), the admitting steps in commit order (the first's parent the
+// newest step before it), every arrival processed in both writers (each reads the store as it
+// holds it) and on a view; the first writer then goes on past the second.
+func TestGuardTwoWritersOneState(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			lines := &stepLines{}
@@ -464,26 +484,27 @@ func TestGuardTwoWritersOneSlot(t *testing.T) {
 					ra, rb := checkW(t, a, xa), checkW(t, b, xb)
 					ca := commitW(t, a, xa, ra)
 					cb := commitW(t, b, xb, rb)
-					if ca.Placed != 0 || ca.Reruns != 0 || cb.Placed != 1 || cb.Reruns != 0 {
-						t.Fatalf("placed %d/%d reruns %d/%d", ca.Placed, cb.Placed, ca.Reruns, cb.Reruns)
+					if ca.Reruns != 0 || cb.Reruns != 0 {
+						t.Fatalf("reruns %d/%d", ca.Reruns, cb.Reruns)
 					}
-					ea, eb = entryOf(ca), entryOf(cb)
-					if processedOf(t, a) != n+1 || processedOf(t, b) != n+2 {
+					ea, eb = threadOf(ca), threadOf(cb)
+					// each writer reads the store as it holds it (no pointer of its own): both see both
+					if processedOf(t, a) != n+2 || processedOf(t, b) != n+2 {
 						t.Fatalf("processed %d, %d", processedOf(t, a), processedOf(t, b))
 					}
 					x3 := request("/ping", []byte("a3"))
 					c3 := commitW(t, a, x3, checkW(t, a, x3))
-					if c3.Placed != 1 {
+					if c3.Reruns != 0 {
 						t.Fatalf("%+v", c3)
 					}
-					e3 = entryOf(c3)
+					e3 = threadOf(c3)
 					if processedOf(t, a) != n+3 {
 						t.Fatalf("processed %d", processedOf(t, a))
 					}
 				})
 			})
-			if !prevOf(t, p, "a", ea).Equals(tip) || !prevOf(t, p, "a", eb).Equals(ea) || !prevOf(t, p, "a", e3).Equals(eb) {
-				t.Fatal("the log is not in commit order")
+			if !prevOf(t, p, "a", ea).Equals(tip) || tickOf(t, p, "a", eb) <= tickOf(t, p, "a", ea) || tickOf(t, p, "a", e3) <= tickOf(t, p, "a", eb) {
+				t.Fatal("the admitting steps are not in commit order")
 			}
 			if logLen(t, p, "a") != n+3 || processed(t, p, "a") != n+3 {
 				t.Fatalf("log %d, processed %d", logLen(t, p, "a"), processed(t, p, "a"))
@@ -498,8 +519,9 @@ func TestGuardTwoWritersOneSlot(t *testing.T) {
 	})
 }
 
-// 2b-2: a writer stale across several foreign commits: one `again` slot takes them all in; its
-// entry lands after the last, its handler run once, no check again.
+// 2b-2 (kernel-app stage 4): a writer stale across several foreign commits: its COMMIT lands at
+// once, after the last (its admitting step's parent the newest step), its handler run once, no
+// check again.
 func TestGuardStaleWriter(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -513,11 +535,11 @@ func TestGuardStaleWriter(t *testing.T) {
 				}
 				last, n, emits := tipOn(t, p, "a"), logLen(t, p, "a"), len(rec.emits("a"))
 				c := commitW(t, w, x, r)
-				if c.Placed != 1 || c.Reruns != 0 {
-					t.Fatalf("placed %d reruns %d", c.Placed, c.Reruns)
+				if c.Reruns != 0 {
+					t.Fatalf("reruns %d", c.Reruns)
 				}
-				if !prevOf(t, p, "a", entryOf(c)).Equals(last) || logLen(t, p, "a") != n+1 {
-					t.Fatal("not after the last foreign entry")
+				if !prevOf(t, p, "a", threadOf(c)).Equals(last) || logLen(t, p, "a") != n+1 {
+					t.Fatal("not after the last foreign step")
 				}
 				if len(rec.emits("a")) != emits+1 || processed(t, p, "a") != n+1 {
 					t.Fatalf("%d emits, processed %d", len(rec.emits("a"))-emits, processed(t, p, "a"))
@@ -533,7 +555,7 @@ func TestGuardStaleWriter(t *testing.T) {
 // nothing due (its write reads the thread's newest step, the first's: plan-ka-stage3 B.7 — had it
 // read before the first landed, that read changed and its write is refused): nothing written
 // (the store's keys unchanged), no fact reported; it took in the new position and goes on (its next
-// commit lands at the next slot).
+// commit lands after the newest step).
 func TestGuardTwoProcessors(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -585,7 +607,7 @@ func TestGuardTwoProcessors(t *testing.T) {
 					tip := tipOn(t, p, "a")
 					x := request("/c", nil)
 					c := commitW(t, wc, x, checkW(t, wc, x))
-					if c.Placed != 0 || !prevOf(t, p, "a", entryOf(c)).Equals(tip) {
+					if c.Reruns != 0 || !prevOf(t, p, "a", threadOf(c)).Equals(tip) {
 						t.Fatalf("%+v", c)
 					}
 				})
@@ -599,7 +621,7 @@ func TestGuardTwoProcessors(t *testing.T) {
 
 // Kernel-app stage 3, A.9 3: two requests' steps interleave, each handler's step lands exactly once.
 // Two writers at one position: A's COMMIT lands (its job cut off after its write: its handler not
-// run); B's COMMIT, on the other writer, takes the slot (placed again) and its job runs B's handler;
+// run); B's COMMIT, on the other writer, lands at once (no rerun) and its job runs B's handler;
 // then A's handler's due call on A's writer runs A's handler (B's steps changed nothing it read; its
 // step takes the next tick). Each thread: its commit step and its handler's, once;
 // each handler's fact stated once; a due call again for either writes nothing.
@@ -624,7 +646,7 @@ func TestInterleavedHandlersOnce(t *testing.T) {
 					}
 					ta = threadOf(Committed{Reply: r})
 					cb := commitW(t, wb, xb, rb)
-					if cb.Placed != 1 {
+					if cb.Reruns != 0 {
 						t.Fatalf("%+v", cb)
 					}
 					tb = threadOf(cb)
@@ -667,10 +689,11 @@ func (c *countingChain) Read(view func() (store.View, error), v []byte) ([]byte,
 	return c.Chain.Read(view, v)
 }
 
-// 2b-2 and P6: a moved slot alone does NOT run the check again. Two submits of two transactions on
-// one instance, each checked on its own writer at the same slot (two checks ran chain.beef); the
-// second written after the first, placed again — no third check; both on the chain.
-func TestGuardSlotNoCheck(t *testing.T) {
+// 2b-2 and P6 (kernel-app stage 4): another writer's COMMIT alone does NOT run the check again. Two
+// submits of two transactions on one instance, each checked on its own writer at the same state (two
+// checks ran chain.beef); the second written after the first, at once — no rerun, no third check;
+// both on the chain.
+func TestGuardNoCheckAgain(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			var cc *countingChain
@@ -681,7 +704,7 @@ func TestGuardSlotNoCheck(t *testing.T) {
 			below(t, p, "ts", func(_ *call, wb *Writer) {
 				rb := checkW(t, wb, xb)
 				below(t, p, "ts", func(_ *call, wa *Writer) {
-					if c := commitW(t, wa, xa, checkW(t, wa, xa)); c.Placed != 0 {
+					if c := commitW(t, wa, xa, checkW(t, wa, xa)); c.Reruns != 0 {
 						t.Fatalf("%+v", c)
 					}
 				})
@@ -690,8 +713,8 @@ func TestGuardSlotNoCheck(t *testing.T) {
 					t.Fatalf("the chain asked %d times by two checks", asked)
 				}
 				c := commitW(t, wb, xb, rb)
-				if c.Placed != 1 || c.Reruns != 0 || cc.asked.Load() != asked {
-					t.Fatalf("placed %d reruns %d; the chain asked %d times", c.Placed, c.Reruns, cc.asked.Load())
+				if c.Reruns != 0 || cc.asked.Load() != asked {
+					t.Fatalf("reruns %d; the chain asked %d times", c.Reruns, cc.asked.Load())
 				}
 			})
 			if statusOf(t, svc, a) == nil || statusOf(t, svc, b) == nil {

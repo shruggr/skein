@@ -285,13 +285,16 @@ func (k *Kernel) open(p Peers, call func() (int32, error), ss ...store.Store) er
 	if err := k.usable(); err != nil {
 		return err
 	}
+	was, wasPeers := k.stores, k.peers
 	k.bind(p, ss...)
 	r, err := call()
 	if err == nil {
 		err = k.status(r)
 	}
 	if err != nil {
+		// refused: what was open before (e.g. "already open") stays open, and stays bound
 		k.unbind()
+		k.stores, k.peers = was, wasPeers
 	}
 	return err
 }
@@ -305,7 +308,7 @@ func (k *Kernel) Close() error {
 
 // Boot: skein_boot (WP-K6b). src holds the files as git blob objects, dst is the new instance's
 // writer, args the dag-cbor arguments. Nothing may be open before; nothing is open after. The
-// answer's dag-cbor ({entry, genesis, tree, apps} | {need: [...]}), or a *Refusal: a rule's
+// answer's dag-cbor ({genesis, tree, apps} | {need: [...]}), or a *Refusal: a rule's
 // text (nothing written) or "boot: <Error>" (the caller deletes dst).
 func (k *Kernel) Boot(src, dst store.Store, args []byte, p Peers) ([]byte, error) {
 	if err := k.usable(); err != nil {
@@ -359,8 +362,6 @@ func (k *Kernel) Chain(frame []byte, p Peers) ([]byte, error) {
 
 // ------------------------------------------------------------------ the frame exports
 
-// State: skein_state — {log}.
-func (k *Kernel) State() (Reply, error) { return k.frame(k.x("skein_state")) }
 
 // Op: skein_call with the frame {op, v}; v any dagcbor value (nil is null).
 func (k *Kernel) Op(op string, v any) (Reply, error) {

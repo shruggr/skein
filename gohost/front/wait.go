@@ -110,8 +110,8 @@ func (f *Front) Stopping() { f.ws.end() }
 
 // await: a committed request whose thread is waiting: its waiter, then its answer read; an answer →
 // written; else the wait for the thread's next step (and its answer read again), AnswerWait in all at
-// most, then 202 naming the entry and the thread. ctx: the request's; client: the carrier's own.
-func (f *Front) await(ctx, client context.Context, w http.ResponseWriter, h string, entry, thread cid.Cid) {
+// most, then 202 naming the thread. ctx: the request's; client: the carrier's own.
+func (f *Front) await(ctx, client context.Context, w http.ResponseWriter, h string, thread cid.Cid) {
 	timer := time.NewTimer(f.o.AnswerWait)
 	defer timer.Stop()
 	for {
@@ -124,12 +124,12 @@ func (f *Front) await(ctx, client context.Context, w http.ResponseWriter, h stri
 		case <-ch:
 			continue
 		case <-timer.C:
-			writeAccepted(w, "committed; its answer is not known yet", entry, thread)
+			writeAccepted(w, "committed; its answer is not known yet", thread)
 		case <-f.ws.stop.Done():
-			writeAccepted(w, "committed; its answer is not known yet (the host is stopping)", entry, thread)
+			writeAccepted(w, "committed; its answer is not known yet (the host is stopping)", thread)
 		case <-ctx.Done():
 			if client.Err() == nil {
-				writeAccepted(w, "committed; its answer is not known yet", entry, thread)
+				writeAccepted(w, "committed; its answer is not known yet", thread)
 			}
 		}
 		f.ws.remove(k, ch)

@@ -116,7 +116,7 @@ func (v *env) signAppWith(h string, rows []any, grants map[string]any) []byte {
 			gen["grants"] = grants
 		}
 		g := put(gen)
-		ok(w.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": g}))
+		ok(w.Op("image", map[string]any{"image": g, "time": []any{1, 0}}))
 		return nil
 	})
 	if err != nil {

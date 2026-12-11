@@ -38,13 +38,13 @@ const Mem = struct {
     gpa: std.mem.Allocator,
     blocks: std.StringHashMap([]u8),
     keys: test_keys.Keys,
-    /// The pointers by name: `log` (the log's tip), the signer's answers (index.zig).
-    ptrs: std.StringHashMap([]u8),
-    /// WP-K2, test only: every value `log` moved to, in order (gpa-owned).
-    moved: std.ArrayListUnmanaged([]u8) = .empty,
-    /// WP-K2, test only: the move of `log` with this index in `moved` (counting from 0) is refused with `refuse_with`.
+    /// Kernel-app stage 4, test only: every ARRIVAL write landed — one whose step admits an arrival
+    /// (`kernel.commit`) or is the instance's first (`kernel.genesis`) — its step's kernel part, in
+    /// order (gpa-owned).
+    arrived: std.ArrayListUnmanaged([]u8) = .empty,
+    /// WP-K2, test only: the arrival write with this index in `arrived` (counting from 0) is refused with `refuse_with`.
     refuse_at: ?usize = null,
-    refuse_with: anyerror = error.PointerMoved,
+    refuse_with: anyerror = error.Store,
     /// WP-K9, test only: every block read (get), counted.
     gets: usize = 0,
     /// WP-K9, test only: every key row read (a keyGet's one, a keyRange's rows), counted.
@@ -53,21 +53,19 @@ const Mem = struct {
     /// or `chain`): their backends, read through `source` (not owned).
     sources: std.StringHashMapUnmanaged(index.Backend) = .empty,
     /// The chain, test only: the chain parts handed over (skein_store.chain_part: the module's
-    /// recording at a COMMIT, dag-cbor), each landed with its write's `log` move (gpa-owned), and the
+    /// recording at a COMMIT, dag-cbor), each landed with its arrival write (gpa-owned), and the
     /// one the open write carries.
     parts: std.ArrayListUnmanaged([]u8) = .empty,
     part_open: ?[]u8 = null,
-    /// K-5: the next move of `log` is refused as a lost condition (the store's -3): nothing of the
+    /// K-5: the next arrival write is refused as a lost condition (the store's -3): nothing of the
     /// write is written (a named transaction dropped).
     condition_lost: bool = false,
-    /// Design 2c, test only: the next write that moves no pointer (an entry's processing, its due write) is
-    /// refused with this error.
+    /// Design 2c, test only: the next write that is no arrival write (a due write) is refused with
+    /// this error.
     refuse_processing: ?anyerror = null,
     /// Test only: the write that would be committed when `commits` reaches this count is refused
     /// (error.Disk): its writer stops there (WP-K2).
     refuse_after: ?usize = null,
-    /// This batch moved `log`.
-    moved_log: bool = false,
     /// Design 2c, test only: the writes committed, counted.
     commits: usize = 0,
     /// Stage S4, test only: the put that follows a put of this block is refused (error.Disk), once.
@@ -75,11 +73,7 @@ const Mem = struct {
     refuse_put_armed: bool = false,
 
     fn init(gpa: std.mem.Allocator) Mem {
-        return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa), .keys = test_keys.Keys.init(gpa), .ptrs = std.StringHashMap([]u8).init(gpa) };
-    }
-    /// The `log` pointer, or null.
-    fn ptr(m: *const Mem) ?[]u8 {
-        return m.ptrs.get(index.POINTER);
+        return .{ .gpa = gpa, .blocks = std.StringHashMap([]u8).init(gpa), .keys = test_keys.Keys.init(gpa) };
     }
     fn deinit(m: *Mem) void {
         var it = m.blocks.iterator();
@@ -89,14 +83,8 @@ const Mem = struct {
         }
         m.blocks.deinit();
         m.keys.deinit();
-        var pi = m.ptrs.iterator();
-        while (pi.next()) |e| {
-            m.gpa.free(e.key_ptr.*);
-            m.gpa.free(e.value_ptr.*);
-        }
-        m.ptrs.deinit();
-        for (m.moved.items) |x| m.gpa.free(x);
-        m.moved.deinit(m.gpa);
+        for (m.arrived.items) |x| m.gpa.free(x);
+        m.arrived.deinit(m.gpa);
         m.sources.deinit(m.gpa);
         for (m.parts.items) |x| m.gpa.free(x);
         m.parts.deinit(m.gpa);
@@ -151,13 +139,38 @@ const Mem = struct {
     }
     fn begin(ctx: *anyopaque) anyerror!void {
         self(ctx).keys.begin();
-        self(ctx).moved_log = false;
+    }
+    /// The write's step's kernel part, when the step is an arrival's (`kernel.commit`) or the first
+    /// (`kernel.genesis`); else null.
+    fn arrivalOf(m: *Mem, a: std.mem.Allocator, step: ?[]const u8) !?[]const u8 {
+        const st = try cbor.decode(a, step orelse return null);
+        const kc = Value.cidOf(st.get("kernel")) orelse return null;
+        const k = try cbor.decode(a, m.blocks.get(kc) orelse return null);
+        const method = Value.str(k.get("method")) orelse "";
+        if (std.mem.eql(u8, method, "kernel.commit") or std.mem.eql(u8, method, "kernel.genesis")) return kc;
+        return null;
     }
     fn commit(ctx: *anyopaque, step: ?[]const u8) anyerror!void {
         const m = self(ctx);
-        const moved = m.moved_log;
-        m.moved_log = false;
-        if (!moved) if (m.refuse_processing) |e| {
+        var scratch = std.heap.ArenaAllocator.init(m.gpa);
+        defer scratch.deinit();
+        const arrival = try m.arrivalOf(scratch.allocator(), step);
+        if (arrival) |kc| {
+            if (m.refuse_at) |k| if (k == m.arrived.items.len) {
+                m.refuse_at = null;
+                m.keys.rollback();
+                m.dropTx();
+                return m.refuse_with;
+            };
+            if (m.condition_lost) {
+                m.condition_lost = false;
+                m.keys.rollback();
+                m.dropTx();
+                return error.ConditionLost;
+            }
+            _ = kc;
+        }
+        if (arrival == null) if (m.refuse_processing) |e| {
             m.refuse_processing = null;
             m.keys.rollback();
             return e;
@@ -183,10 +196,16 @@ const Mem = struct {
         }
         try m.keys.commit();
         m.commits += 1;
+        if (arrival) |kc| {
+            if (m.part_open) |t| {
+                try m.parts.append(m.gpa, t);
+                m.part_open = null;
+            }
+            try m.arrived.append(m.gpa, try m.gpa.dupe(u8, kc));
+        }
     }
     fn rollback(ctx: *anyopaque) void {
         self(ctx).keys.rollback();
-        self(ctx).moved_log = false;
         self(ctx).dropTx();
     }
     fn keyGet(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
@@ -201,77 +220,30 @@ const Mem = struct {
     fn keyPut(ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
         return self(ctx).keys.put(key, value);
     }
-    fn pointer(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
-        const p = self(ctx).ptrs.get(name) orelse return null;
-        return try a.dupe(u8, p);
-    }
-    /// No batches here: the compare is made at the move (WP-K2). The move of `log` comes before any
-    /// other pointer of the write (index.zig commit): a refusal there is the write refused (its keys
-    /// roll back).
-    fn setPointer(ctx: *anyopaque, name: []const u8, cid: []const u8, expected: ?[]const u8) anyerror!void {
-        const m = self(ctx);
-        const now = m.ptrs.get(name);
-        const same = if (now == null or expected == null) now == null and expected == null else std.mem.eql(u8, now.?, expected.?);
-        if (!same) return error.PointerMoved;
-        // A held read is compared at the move too: a move lands here at once.
-        try m.keys.checkHolds();
-        const is_log = std.mem.eql(u8, name, index.POINTER);
-        if (is_log) {
-            m.moved_log = true;
-            if (m.refuse_at) |k| if (k == m.moved.items.len) {
-                m.refuse_at = null;
-                return m.refuse_with;
-            };
-            if (m.condition_lost) {
-                m.condition_lost = false;
-                m.dropTx();
-                return error.ConditionLost;
-            }
-            if (m.part_open) |t| {
-                try m.parts.append(m.gpa, t);
-                m.part_open = null;
-            }
-            try m.moved.append(m.gpa, try m.gpa.dupe(u8, cid));
-        }
-        if (m.ptrs.fetchRemove(name)) |old| {
-            m.gpa.free(old.key);
-            m.gpa.free(old.value);
-        }
-        try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
-    }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = source, .chainPart = chainPart };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = source, .chainPart = chainPart };
     fn backend(m: *Mem) index.Backend {
         return .{ .ctx = m, .vt = &vt };
     }
 };
 
 /// A view's store over a Mem (plan-facts-index R-b, as the engines' views and the Go host's mem
-/// store): the committed keys and pointers as they stood when it was made; the blocks the Mem's
+/// store): the committed keys as they stood when it was made; the blocks the Mem's
 /// (blocks never change). Read only.
 const Snap = struct {
     inner: *Mem,
     keys: test_keys.Keys,
-    ptrs: std.StringHashMap([]u8),
 
     fn make(m: *Mem) !*Snap {
         const gpa = m.gpa;
         const v = try gpa.create(Snap);
-        v.* = .{ .inner = m, .keys = test_keys.Keys.init(gpa), .ptrs = std.StringHashMap([]u8).init(gpa) };
+        v.* = .{ .inner = m, .keys = test_keys.Keys.init(gpa) };
         var it = m.keys.committed.iterator();
         while (it.next()) |e| try v.keys.committed.put(try gpa.dupe(u8, e.key_ptr.*), try gpa.dupe(u8, e.value_ptr.*));
-        var pi = m.ptrs.iterator();
-        while (pi.next()) |e| try v.ptrs.put(try gpa.dupe(u8, e.key_ptr.*), try gpa.dupe(u8, e.value_ptr.*));
         return v;
     }
     fn deinit(v: *Snap) void {
         const gpa = v.inner.gpa;
         v.keys.deinit();
-        var pi = v.ptrs.iterator();
-        while (pi.next()) |e| {
-            gpa.free(e.key_ptr.*);
-            gpa.free(e.value_ptr.*);
-        }
-        v.ptrs.deinit();
         gpa.destroy(v);
     }
     fn self(ctx: *anyopaque) *Snap {
@@ -302,14 +274,7 @@ const Snap = struct {
     fn commit(_: *anyopaque, _: ?[]const u8) anyerror!void {
         return error.ReadOnly;
     }
-    fn pointer(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
-        const p = self(ctx).ptrs.get(name) orelse return null;
-        return try a.dupe(u8, p);
-    }
-    fn setPointer(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
-        return error.ReadOnly;
-    }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = noSource, .chainPart = noTx };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = noSource, .chainPart = noTx };
     fn noSource(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;
     }
@@ -321,25 +286,19 @@ const Snap = struct {
     }
 };
 
+/// The newest settled step of a Mem's store, read through a fresh read-only index (kernel-app
+/// stage 4: what the old `log` pointer told — a write that lands moves it, one refused leaves it).
+fn newestStep(a: std.mem.Allocator, m: *Mem) !?[]u8 {
+    const ix = try index.Index.init(testing.allocator, m.backend(), true);
+    defer ix.deinit();
+    _ = try ix.load();
+    return if (try ix.store().latestStep(a)) |l| l.cid else null;
+}
+
 /// Every committed key and value of a backend, in key order, as text (two indexes compared key for key).
 fn keyDump(a: std.mem.Allocator, b: index.Backend) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     for (try b.vt.keyRange(b.ctx, a, "", null, 0, false)) |kv| try out.print(a, "{x} = {x}\n", .{ kv.key, kv.value });
-    return out.items;
-}
-
-/// Every pointer of a Mem, by name, as text (`log` and the signer's answers).
-fn ptrDump(a: std.mem.Allocator, m: *const Mem) ![]u8 {
-    var names = std.array_list.Managed([]const u8).init(a);
-    var it = m.ptrs.iterator();
-    while (it.next()) |e| try names.append(e.key_ptr.*);
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lt(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.lt);
-    var out: std.ArrayList(u8) = .empty;
-    for (names.items) |n| try out.print(a, "{s} = {x}\n", .{ n, m.ptrs.get(n).? });
     return out.items;
 }
 
@@ -812,13 +771,10 @@ const World = struct {
         try testing.expect(logm.isGenesis(g.value()));
         const gc = try s.put(a_, g.value());
         w.rt = try scheduler.Runtime.init(gpa, s, w.run, .{ .ctx = w, .wallet = wallet_, .say = say, .chain = chain_ });
-        var e = cbor.MapBuilder.init(a_);
-        try e.put("kind", cbor.string("log"));
-        try e.put("prev", .null);
-        try e.put("time", try stamp(a_, 0));
-        try e.put("genesis", cbor.cidv(gc));
-        try testing.expect((try w.rt.appendGenesis(a_, e.value())) == .ok);
-        try runDue(w.rt, 0);
+        // Kernel-app stage 4: the instance's first step, made from the image record (one step).
+        const made = try w.rt.firstStep(a_, gc, logm.stampOf(try stamp(a_, 0)).?);
+        // (An image whose tree or a head's record is absent: the first step ends failed, stage S4 (F).)
+        try testing.expect(made == .made and made.made.failed == (extra.absent != .none));
         return w;
     }
 
@@ -836,8 +792,9 @@ const World = struct {
         return w.ix.store();
     }
 
+    /// The newest settled step (kernel-app stage 4: nothing written leaves it as it was).
     fn tip(w: *World) ![]u8 {
-        return (try w.store().logTip(w.a())).?;
+        return (try w.store().latestStep(w.a())).?.cid;
     }
 
     /// An arrival {request, base?, time}: `base` the bytes of the signed path before the route
@@ -936,27 +893,15 @@ fn takenOf(a: std.mem.Allocator, s: Store, source: []const u8, fact: []const u8,
     return error.NotFound;
 }
 
-/// The log's entries, in log order (from its tip back by `prev`).
-fn logEntries(a: std.mem.Allocator, s: Store) ![]const []const u8 {
-    var out = std.array_list.Managed([]const u8).init(a);
-    var c: []const u8 = (try s.logTip(a)) orelse return &.{};
-    while (true) {
-        try out.append(c);
-        c = Value.cidOf((try s.get(a, c)).?.get("prev")) orelse break;
-    }
-    std.mem.reverse([]const u8, out.items);
-    return out.items;
-}
-
-/// How many entries the log holds (from its tip back by `prev`).
-fn logLen(a: std.mem.Allocator, s: Store) !usize {
+/// How many arrivals the instance admitted: its steps that admit one (`kernel.commit`) and its first.
+fn admittedCount(a: std.mem.Allocator, s: Store) !usize {
     var n: usize = 0;
-    var c: []const u8 = (try s.logTip(a)) orelse return 0;
-    while (true) {
-        n += 1;
-        const e = (try s.get(a, c)).?;
-        c = Value.cidOf(e.get("prev")) orelse return n;
+    for (try s.events(a, .{ .name = logm.STEP_FACT })) |r| {
+        const k = (try s.get(a, Value.cidOf((try s.get(a, r.record)).?.get("kernel")).?)).?;
+        const m = Value.str(k.get("method")).?;
+        if (std.mem.eql(u8, m, "kernel.commit") or std.mem.eql(u8, m, "kernel.genesis")) n += 1;
     }
+    return n;
 }
 
 /// Kernel-app stage 3, the test host's due service: every `kernel/thread/<T>` row with a tick after
@@ -998,7 +943,7 @@ fn runDueAt(rt: *scheduler.Runtime, from: i64, time: Stamp) !void {
 /// thread's answer once the due service has run what the commit left due (answerOf).
 /// `admitted`: the admitting step's kernel part (COMMIT's one write: the step it settled), which
 /// links the request and the door (kernel-app stage 4).
-const Committed = struct { entry: []const u8, admitted: []const u8 = "", thread: ?[]const u8 = null, state: []const u8, answer: ?scheduler.Answer = null };
+const Committed = struct { admitted: []const u8, thread: ?[]const u8 = null, state: []const u8, answer: ?scheduler.Answer = null };
 const Out = union(enum) {
     committed: Committed,
     refused: scheduler.Refusal,
@@ -1018,9 +963,9 @@ fn commitDue(a: std.mem.Allocator, rt: *scheduler.Runtime, ready: Value) !Out {
             // its thread due, for the next writer's due service (runDue again). The due calls are
             // told the arrival's time (its handler step's `at`, as the host's due call made at once).
             runDueAt(rt, from, logm.stampOf(ready.get("time")).?) catch |err| if (rt.failed == null) return err;
-            const t = c.thread orelse break :blk .{ .committed = .{ .entry = c.entry, .admitted = adm, .state = c.state } };
+            const t = c.thread orelse break :blk .{ .committed = .{ .admitted = adm, .state = c.state } };
             const r = try rt.answerOf(a, t);
-            break :blk .{ .committed = .{ .entry = c.entry, .admitted = adm, .thread = t, .state = r.state, .answer = r.answer } };
+            break :blk .{ .committed = .{ .admitted = adm, .thread = t, .state = r.state, .answer = r.answer } };
         },
         .refused => |x| .{ .refused = x },
         .invalid => |x| .{ .invalid = x },
@@ -1034,6 +979,15 @@ fn commitDue(a: std.mem.Allocator, rt: *scheduler.Runtime, ready: Value) !Out {
 fn admittedStep(a: std.mem.Allocator, s: Store) ![]const u8 {
     const l = (try s.latestStep(a)).?;
     return Value.cidOf((try s.get(a, l.cid)).?.get("kernel")).?;
+}
+
+/// The settled step whose kernel part is `admitted` (an admitting step's), read.
+fn settledOf(s: Store, a: std.mem.Allocator, admitted: []const u8) !Value {
+    for (try s.events(a, .{ .name = logm.STEP_FACT })) |r| {
+        const st = (try s.get(a, r.record)).?;
+        if (std.mem.eql(u8, Value.cidOf(st.get("kernel")).?, admitted)) return st;
+    }
+    return error.NotFound;
 }
 
 /// The door an admitting step's kernel part (`admitted`) links, read.
@@ -1279,13 +1233,12 @@ test "skein next: a signed request (signed scheme) is admitted, its sender the p
     const b = try bodyOf(a, c.answer);
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(b.get("caller")).?);
     try testing.expectEqualStrings("/user", Value.str(b.get("path")).?);
-    // The entry: {request, door: {principal, scheme, row, checks}}, after the tip; `row` a link to
-    // the row's block, the one its `kernel/route/…` statement links.
-    const e = (try w.store().get(a, c.entry)).?;
-    const ed = try admDoor(w.store(), a, c.admitted);
-    try testing.expect(logm.isLogEntry(e));
-    try testing.expectEqualSlices(u8, before, Value.cidOf(e.get("prev")).?);
-    const d = ed;
+    // The admitting step: its kernel part links {request, door: {principal, scheme, row, checks}};
+    // its parent the step before; `row` a link to the row's block, the one its `kernel/route/…`
+    // statement links.
+    try testing.expect(Value.cidOf((try w.store().get(a, c.admitted)).?.get("request")) != null);
+    try testing.expectEqualSlices(u8, before, Value.cidOf((try settledOf(w.store(), a, c.admitted)).get("parent")).?);
+    const d = try admDoor(w.store(), a, c.admitted);
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(d.get("principal")).?);
     try testing.expectEqualStrings("signed", Value.str(d.get("scheme")).?);
     const row_c = Value.cidOf(d.get("row")).?;
@@ -1299,10 +1252,11 @@ test "skein next: a signed request (signed scheme) is admitted, its sender the p
     try tm.put("payload", try payload(a, "/user", "changed"));
     try tm.put("signature", good.get("signature").?);
     const tampered = tm.value();
+    const after = try w.tip();
     const r = try w.check(tampered);
     try testing.expect(r == .refused);
     try testing.expectEqual(@as(i128, 401), r.refused.status);
-    try testing.expectEqualSlices(u8, c.entry, try w.tip());
+    try testing.expectEqualSlices(u8, after, try w.tip());
 }
 
 test "skein next (WP-K7, item 98): a brc104 request — the signer derives the sender's key, the kernel checks the signature; any yourNonce text taken (the session is the host's)" {
@@ -1426,7 +1380,7 @@ test "skein next (K2-3): the host names where the route starts — brc104 over /
     try testing.expectEqualStrings("finished", c.state);
     // The handler sees the route.
     try testing.expectEqualStrings("/admin", Value.str((try bodyOf(a, c.answer)).get("path")).?);
-    const e = (try w.store().get(a, c.entry)).?;
+    const e = (try w.store().get(a, c.admitted)).?;
     const ed = try admDoor(w.store(), a, c.admitted);
     try testing.expectEqualStrings("/admin", Value.str((try w.store().get(a, Value.cidOf(ed.get("row")).?)).?.get("path")).?);
     try testing.expectEqual(@as(i128, 3), Value.intOf(ed.get("base")).?);
@@ -1503,7 +1457,7 @@ fn expectAgain(o: Out, kind: scheduler.Runtime.Again) !void {
     try testing.expectEqual(kind, o.again);
 }
 
-test "design 2b-2: READY names no head; a commit between a check and its COMMIT does not send it back — the kernel places the entry at the next slot (what the check read is the host's to note and the store's to read again: gohost/pool oneguard_test.go)" {
+test "design 2b-2: READY names no head; a commit between a check and its COMMIT does not send it back — its admitting step lands after the one between (what the check read is the host's to note and the store's to read again: gohost/pool oneguard_test.go)" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
@@ -1515,8 +1469,8 @@ test "design 2b-2: READY names no head; a commit between a check and its COMMIT 
     const between = try w.arrive(try plain(a, "/proven", "between"));
     const o = try w.commit(cp.ready);
     try testing.expect(o == .committed);
-    const e = (try w.store().get(a, o.committed.entry)).?;
-    try testing.expectEqualSlices(u8, between.entry, Value.cidOf(e.get("prev")).?);
+    // Landed after the one between (and its handler's step): at a later tick.
+    try testing.expect((try settledOf(w.store(), a, o.committed.admitted)).get("tick").?.int > (try settledOf(w.store(), a, between.admitted)).get("tick").?.int);
     try testing.expect(w.rt.failed == null);
 }
 
@@ -1572,11 +1526,13 @@ test "skein next: an event checked and committed; its row's handler runs (the ch
     try testing.expect(c == .ready);
     const o = try w.commit(c.ready);
     try testing.expect(o == .committed);
-    const e = (try w.store().get(a, o.committed.entry)).?;
+    // The admitting step: its thread's opening names the firing — the route and the event
+    // (kernel-app stage 1).
+    const e = (try w.store().get(a, Value.cidOf((try settledOf(w.store(), a, o.committed.admitted)).get("thread")).?)).?.get("arrival").?.get("firing").?;
     try testing.expectEqualStrings("next/ev", Value.str(e.get("name")).?);
-    // The handler wrote the firing's record (dag-cbor) to next/event/v: the package the entry names.
-    try testing.expectEqualSlices(u8, (try w.store().bytes(a, Value.cidOf(e.get("event")).?)).?, (try w.fileAt("next/event/v")).?);
-    const pkg = (try w.store().get(a, Value.cidOf(e.get("event")).?)).?;
+    // The handler wrote the firing's record (dag-cbor) to next/event/v: the package the firing names.
+    try testing.expectEqualSlices(u8, (try w.store().bytes(a, Value.cidOf(e.get("value")).?)).?, (try w.fileAt("next/event/v")).?);
+    const pkg = (try w.store().get(a, Value.cidOf(e.get("value")).?)).?;
     try testing.expectEqual(@as(i128, 7), pkg.get("record").?.get("height").?.int);
     // An event with no row: refused, nothing written.
     try testing.expect((try w.rt.check(a, try pingArrival(w, "other", "chain", "chain/tip"))) == .refused);
@@ -1639,7 +1595,7 @@ test "kernel-app stage 1: the same unsigned request twice is one thread — the 
     try testing.expect(o.get("answers") == null and o.get("input") == null);
 }
 
-test "kernel-app stage 1: a request's thread ID does not move when other steps land first — the same request on two kernels, one where other requests landed before it (another entry, another tick), is the same thread; the genesis's thread names the genesis record" {
+test "kernel-app stage 1: a request's thread ID does not move when other steps land first — the same request on two kernels, one where other requests landed before it (another tick), is the same thread; the image's thread names the image record" {
     const w = try world(true);
     defer w.deinit();
     const v = try world(true);
@@ -1650,15 +1606,13 @@ test "kernel-app stage 1: a request's thread ID does not move when other steps l
     const rec = try plain(a, "/proven", "moved");
     const cw = try w.arrive(rec);
     const cv = try v.arrive(rec);
-    try testing.expect(!std.mem.eql(u8, cw.entry, cv.entry));
     try testing.expect((try stepRows(w.store(), a, cw.thread.?))[0].version.tick != (try stepRows(v.store(), a, cv.thread.?))[0].version.tick);
     try testing.expectEqualSlices(u8, cw.thread.?, cv.thread.?);
-    // The genesis's thread: {kind, arrival: {genesis: <the genesis record>}}.
-    const g = Value.cidOf((try w.store().get(a, (try logEntries(a, w.store()))[0])).?.get("genesis")).?;
+    // The image's thread (the first step's): {kind, arrival: {image: <the image record>}}.
     const gt = (try threadAt(w.store(), a, 1)).?;
     const go = (try w.store().get(a, gt)).?;
     try testing.expectEqual(@as(usize, 2), go.map.len);
-    try testing.expectEqualSlices(u8, g, Value.cidOf(go.get("arrival").?.get("genesis")).?);
+    try testing.expect(logm.isGenesis(try w.store().get(a, Value.cidOf(go.get("arrival").?.get("image")).?)));
 }
 
 /// The lines saying a write was refused (a condition lost: what it or its check read changed).
@@ -2120,7 +2074,7 @@ test "Q-T6: what a COMMIT stated lands only with its save — a request waiting 
         const y = try askSign(w, "/sign", try sigFrame(a), "q6");
         const e0 = try w.facts();
         const ck = try w.check(try handIn(a, kk().instance, y.s, try sigAnswer(a, SIGNED_DATA), "q7"));
-        w.mem.refuse_at = w.mem.moved.items.len;
+        w.mem.refuse_at = w.mem.arrived.items.len;
         w.mem.refuse_with = error.Store;
         const o = try w.commit(ck.ready);
         try testing.expect(o == .failed);
@@ -2247,17 +2201,17 @@ test "runtime stage B (objects, P1): one content under many names — {x: 1} sta
     const content = (try w.store().get(a, id)).?;
     try testing.expectEqual(@as(usize, 1), content.map.len);
     try testing.expectEqual(@as(i128, 1), Value.intOf(content.get("x")).?);
-    // What the request added: its entry, its door (stage 4: a block), request package, opening record, its two steps (each a
-    // settled step and the kernel part it links) and what they link (the done value, the vars), the
-    // request fact's {} — and ONE content.
-    const entry = (try w.store().get(a, c.entry)).?;
+    // What the request added: its door (stage 4: a block), request package, opening record, its two
+    // steps (each a settled step and the kernel part it links) and what they link (the done value,
+    // the vars), the request fact's {} — and ONE content.
+    const entry = (try w.store().get(a, c.admitted)).?;
     const pkg = Value.cidOf(entry.get("request")).?;
     const rows = try stepRows(w.store(), a, c.thread.?);
     try testing.expectEqual(@as(usize, 2), rows.len);
     const upd = rows[1].record;
     const urec = try stepView(a, w.store(), upd);
     const k0 = Value.cidOf((try w.store().get(a, rows[0].record)).?.get("kernel"));
-    const links = [_]?[]const u8{ c.entry, Value.cidOf(entry.get("door")), pkg, c.thread.?, rows[0].record, k0, upd, Value.cidOf(urec.get("kernel")), Value.cidOf(urec.get("end").?.get("done")), Value.cidOf(urec.get("vars")), try w.store().put(a, logm.requestFact()), id };
+    const links = [_]?[]const u8{ Value.cidOf(entry.get("door")), pkg, c.thread.?, rows[0].record, k0, upd, Value.cidOf(urec.get("kernel")), Value.cidOf(urec.get("end").?.get("done")), Value.cidOf(urec.get("vars")), try w.store().put(a, logm.requestFact()), id };
     for (try newBlocks(a, &w.mem, before)) |x| {
         var known = false;
         for (links) |l| if (l) |y| {
@@ -2300,7 +2254,7 @@ test "runtime stage B (objects, P2): the opening record holds no copy — its ar
     const rec = try signedBy(a, kk().stranger, "/arrival", body, "p2");
     const c = try w.arrive(rec);
     try testing.expectEqualStrings("finished", c.state);
-    const entry = (try w.store().get(a, c.entry)).?;
+    const entry = (try w.store().get(a, c.admitted)).?;
     const pc = Value.cidOf(entry.get("request")).?;
     // The origin: arrival {request: <the hash as received, bytes>}, no copy of the body, no entry.
     const o = (try w.store().get(a, c.thread.?)).?;
@@ -2331,7 +2285,7 @@ test "runtime stage B (objects, P3, kernel half): the request's id stated under 
     const marker = "p3-body-marker-0123456789";
     const c = try w.arrive(try signedBy(a, kk().stranger, "/req3", marker, "p3"));
     try testing.expectEqualStrings("finished", c.state);
-    const pc = Value.cidOf((try w.store().get(a, c.entry)).?.get("request")).?;
+    const pc = Value.cidOf((try w.store().get(a, c.admitted)).?.get("request")).?;
     try testing.expectEqualSlices(u8, pc, Value.cidOf((try bodyOf(a, c.answer)).get("id")).?);
     for ([_][]const u8{ "next/r/1", "next/r/2", "next/r/3" }) |n| {
         const rows = try w.store().events(a, .{ .name = n });
@@ -2389,7 +2343,7 @@ test "runtime stage B (objects, P5): stateId of an ID not handed to the step is 
     try testing.expect((try bodyOf(a, k.answer)).get("stated") != null);
     const opened = try w.store().events(a, .{ .name = "next/opened" });
     try testing.expectEqual(@as(usize, 1), opened.len);
-    try testing.expectEqualSlices(u8, Value.cidOf((try w.store().get(a, k.entry)).?.get("request")).?, opened[0].record);
+    try testing.expectEqualSlices(u8, Value.cidOf((try w.store().get(a, k.admitted)).?.get("request")).?, opened[0].record);
     // Stage S1: a version names no thread; the thread whose step has that tick stated it.
     try testing.expectEqualSlices(u8, k.thread.?, (try threadAt(w.store(), a, opened[0].version.tick)).?);
 }
@@ -2622,7 +2576,7 @@ test "WP-K1: a view made at P while the writer commits past it — the view chec
     const x = try World.initWith(testing.allocator, try startRows(ra), true, &.{"probe"});
     defer x.deinit();
     const a = x.a();
-    const p = try a.dupe(u8, x.mem.ptr().?);
+    const p = (try newestStep(a, &x.mem)).?;
     var k = Kern{ .run = x.run };
     try testing.expect((try k.openView(&x.mem, Kern.viewPeers(x))) == null);
     defer k.close();
@@ -2643,7 +2597,7 @@ test "WP-K1: a view made at P while the writer commits past it — the view chec
     _ = try x.arrive(try signedBy(a, kk().root, "/kernel/grant", try cbor.encode(a, gr.value()), "v2"));
     const once = try signedBy(a, kk().stranger, "/user", "hi", "v3");
     _ = try x.arrive(once);
-    const p2 = x.mem.ptr().?;
+    const p2 = (try newestStep(a, &x.mem)).?;
     try testing.expect(!std.mem.eql(u8, p, p2));
 
     const v = k.rt();
@@ -2668,26 +2622,25 @@ test "WP-K1: a view made at P while the writer commits past it — the view chec
     const res = try v.call(a, try appProg(x, "probe"), "input", "", null, 1_800_000_000_000);
     try testing.expect(res.ok);
     try testing.expect((try cbor.decode(a, res.result)).get("state") == null);
-    try testing.expectEqualSlices(u8, p, (try k.store().logTip(a)).?);
-    try testing.expectEqualSlices(u8, p, k.ix.?.logPointer().?);
-    try testing.expectEqualSlices(u8, p2, (try x.store().logTip(a)).?);
+    try testing.expectEqualSlices(u8, p, (try k.store().latestStep(a)).?.cid);
+    try testing.expectEqualSlices(u8, p2, (try x.store().latestStep(a)).?.cid);
     // The gate: a view refuses exactly the ops that write; a writer refuses none.
-    for ([_][]const u8{ "commit", "due", "append", "put", "putblock" }) |op|
+    for ([_][]const u8{ "commit", "due", "image", "put", "putblock" }) |op|
         try testing.expectEqualStrings(session.VIEW_WRITES_NOTHING, k.s.?.refusal(op).?);
-    for ([_][]const u8{ "check", "call", "tip", "get", "has", "head", "genesis", "routes", "state" }) |op|
+    for ([_][]const u8{ "check", "call", "get", "has", "head", "routes", "answer" }) |op|
         try testing.expect(k.s.?.refusal(op) == null);
     var w2 = Kern{ .run = x.run };
     try testing.expect((try w2.openWriter(x.mem.backend(), Kern.writerPeers(x))) == null);
     defer w2.close();
-    for ([_][]const u8{ "commit", "due", "append", "put", "putblock" }) |op|
+    for ([_][]const u8{ "commit", "due", "image", "put", "putblock" }) |op|
         try testing.expect(w2.s.?.refusal(op) == null);
 }
 
-test "WP-K1: a close writes nothing — a writer that checked and a view, closed: the pointer and the blocks as they were" {
+test "WP-K1: a close writes nothing — a writer that checked and a view, closed: the newest step and the blocks as they were" {
     const x = try world(true);
     defer x.deinit();
     const a = x.a();
-    const p = try a.dupe(u8, x.mem.ptr().?);
+    const p = (try newestStep(a, &x.mem)).?;
     const blocks = x.mem.blocks.count();
     var k = Kern{ .run = x.run };
     try testing.expect((try k.openWriter(x.mem.backend(), Kern.writerPeers(x))) == null);
@@ -2696,21 +2649,24 @@ test "WP-K1: a close writes nothing — a writer that checked and a view, closed
     try testing.expect((try k.openView(&x.mem, Kern.viewPeers(x))) == null);
     try testing.expect((try k.rt().check(a, try x.arrival(try plain(a, "/passed", "kept?"), 0))) == .ready);
     k.close();
-    try testing.expectEqualSlices(u8, p, x.mem.ptr().?);
+    try testing.expectEqualSlices(u8, p, (try newestStep(a, &x.mem)).?);
     try testing.expectEqual(blocks, x.mem.blocks.count());
 }
 
-test "WP-K1 (Q-R1): a store in an older format (a `state` pointer, no `log`) is refused by the writer open and the view open, unread, and stays as it was" {
+test "WP-K1 (Q-R1): a store in an older format (its format key another than FORMAT) is refused by the writer open and the view open, unread, and stays as it was" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var mem = Mem.init(testing.allocator);
     defer mem.deinit();
     const b = mem.backend();
-    // The pointer an older store kept, at any CID (nothing reads what it names).
-    const old = try cbor.block(a, cbor.string("an old state record"));
+    // The format key an older store kept (format 28: the one before kernel-app stage 4).
+    const old = try cbor.block(a, cbor.string("an old step"));
     try b.vt.put(b.ctx, old.cid, old.bytes);
-    try b.vt.setPointer(b.ctx, index.OLD_POINTER, old.cid, null);
+    mem.keys.begin();
+    try mem.keys.put("mformat", try cbor.encode(a, cbor.int(index.FORMAT - 1)));
+    try mem.keys.commit();
+    const keys = try keyDump(a, b);
     const blocks = mem.blocks.count();
     const gets = mem.gets;
     var k = Kern{ .run = try sharedRunner() };
@@ -2719,26 +2675,32 @@ test "WP-K1 (Q-R1): a store in an older format (a `state` pointer, no `log`) is 
     try testing.expect(k.s == null);
     try testing.expectEqualStrings(index.OLD_FORMAT_REFUSAL, (try k.openView(&mem, .{ .ctx = &mem })).?);
     try testing.expectEqual(gets, mem.gets); // not read
-    try testing.expectEqualSlices(u8, old.cid, mem.ptrs.get(index.OLD_POINTER).?);
-    try testing.expect(mem.ptr() == null);
     try testing.expectEqual(blocks, mem.blocks.count());
-    try testing.expectEqualStrings("", try keyDump(a, b));
+    try testing.expectEqualStrings(keys, try keyDump(a, b));
 }
 
-// ---------------------------------------------------------------- WP-K2: the pointer as the guard
+// ---------------------------------------------------------------- WP-K2: a failed write stops the writer
 
-/// The store's state as its pointer names it, read through a fresh read-only index: {tip, its
-/// latest step's tick, done: every entry processed (the latest step ran under the tip and nothing is
-/// due)}.
-fn atPointer(a: std.mem.Allocator, m: *Mem) !struct { tip: []u8, tick: i64, done: bool } {
+/// The store as it stands, read through a fresh read-only index: {tip: the newest admitting step's
+/// kernel part (the last arrival admitted), the latest step's tick, done: every arrival processed
+/// (the latest step is of the last admitted thread and nothing is due)}.
+fn atPointer(a: std.mem.Allocator, m: *Mem) !struct { tip: []const u8, tick: i64, done: bool } {
     const ix = try index.Index.init(testing.allocator, m.backend(), true);
     defer ix.deinit();
     try testing.expect(try ix.load());
     const s = ix.store();
-    const tip = (try s.logTip(a)).?;
+    const steps = try s.events(a, .{ .name = logm.STEP_FACT });
+    var i = steps.len;
+    const tip = while (i > 0) {
+        i -= 1;
+        const kc = Value.cidOf((try s.get(a, steps[i].record)).?.get("kernel")).?;
+        const meth = Value.str((try s.get(a, kc)).?.get("method")).?;
+        if (std.mem.eql(u8, meth, "kernel.commit") or std.mem.eql(u8, meth, "kernel.genesis")) break kc;
+    } else return error.NoArrival;
     const l = (try s.latestStep(a)).?;
     const rec = try stepView(a, s, l.cid);
-    // The latest step is of the tip's thread: it carries the tip's door (the genesis's: none).
+    // The latest step is of the last admitted thread: it carries that admission's door (the first
+    // step's: none).
     const td = Value.cidOf((try s.get(a, tip)).?.get("door"));
     const sd = Value.cidOf(rec.get("door"));
     const same = if (td) |x| (if (sd) |y| std.mem.eql(u8, x, y) else false) else sd == null;
@@ -2746,7 +2708,8 @@ fn atPointer(a: std.mem.Allocator, m: *Mem) !struct { tip: []u8, tick: i64, done
     return .{ .tip = tip, .tick = l.tick, .done = done };
 }
 
-/// Another writer over the same backend moves `log` (a COMMIT of its own on a writer of its own).
+/// Another writer over the same backend steps first (a COMMIT of its own on a writer of its own, and
+/// its handler's due call): the newest step after it.
 fn otherWriterMoves(a: std.mem.Allocator, m: *Mem) ![]u8 {
     const w: *World = @alignCast(@fieldParentPtr("mem", m));
     var k = Kern{ .run = w.run };
@@ -2754,65 +2717,56 @@ fn otherWriterMoves(a: std.mem.Allocator, m: *Mem) ![]u8 {
     defer k.close();
     const c = try k.rt().check(a, try w.arrival(try plain(a, "/proven", "another writer"), 0));
     try testing.expect((try commitDue(a, k.rt(), c.ready)) == .committed);
-    return a.dupe(u8, m.ptr().?);
+    return (try newestStep(a, m)).?;
 }
 
-test "design 2b-2 (G2): a COMMIT on a writer another writer moved past (its entry saved and processed) — this writer processes only up to its own tip, so nothing of the other's runs here; write 1 finds the slot taken: again slot, nothing written, nothing stated, the position taken in; the same READY placed again lands after the other's entry, processed once; the kernel goes on" {
+test "design 2b-2 (G2; kernel-app stage 4): a COMMIT on a writer another writer stepped past (its request admitted and its handler run) — no slot to take: it lands at once, its admitting step's parent the other's newest step; nothing of the other's runs here; the kernel goes on" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
     const c = try w.check(try signedBy(a, kk().stranger, "/ping", "", "k2e1")); // its step emits a fact
     try testing.expect(c == .ready);
     const theirs = try otherWriterMoves(a, &w.mem);
-    const moves = w.mem.moved.items.len;
-    const keys = try keyDump(a, w.mem.backend());
+    const moves = w.mem.arrived.items.len;
     const facts = try w.facts();
-    try expectAgain(try w.commit(c.ready), .slot);
-    try testing.expect(w.rt.failed == null);
-    try testing.expectEqual(moves, w.mem.moved.items.len);
-    try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
-    try testing.expectEqual(facts, try w.facts());
     const o = try w.commit(c.ready);
     try testing.expect(o == .committed);
     try testing.expect(w.rt.failed == null);
-    try testing.expectEqualSlices(u8, theirs, Value.cidOf((try w.store().get(a, o.committed.entry)).?.get("prev")).?);
-    try testing.expectEqualSlices(u8, o.committed.entry, w.mem.ptr().?);
+    try testing.expectEqual(moves + 1, w.mem.arrived.items.len);
+    try testing.expectEqualSlices(u8, theirs, Value.cidOf((try settledOf(w.store(), a, o.committed.admitted)).get("parent")).?);
     // Write 1: its commit step (kernel/step, kernel/thread/<T>), its request (design 2e), its unique
     // key; the due write: its handler's step (kernel/step, kernel/thread/<T>) and the fact it stated.
     try testing.expectEqual(facts + 7, try w.facts());
     try testing.expect((try atPointer(a, &w.mem)).done);
 }
 
-test "design 2b-2 (G2): the slot taken first — a writer whose write 1 extends a tip another writer passed answers again slot, nothing written, the position taken in; the same READY placed again lands after it, not checked again" {
+test "design 2b-2 (G2; kernel-app stage 4): another writer admits a request and stops before its handler — this writer, opened before, commits its own at once (no again), not checked again; their thread is the due service's" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    // Another writer saves an entry and stops before processing it (its handler's due call refused).
+    // Another writer admits a request and stops before processing it (its handler's due call refused).
     var k = Kern{ .run = w.run };
     try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
     const ck = try k.rt().check(a, try w.arrival(try plain(a, "/proven", "theirs"), 0));
     w.mem.refuse_processing = error.Disk;
     const ok = try commitDue(a, k.rt(), ck.ready);
     try testing.expect(ok == .committed and k.rt().failed != null);
-    const theirs = try a.dupe(u8, ok.committed.entry);
+    const theirs = ok.committed.thread.?;
+    const their_step = (try newestStep(a, &w.mem)).?;
     k.close();
-    // This writer, opened before: its write 1 extends the tip it loaded — `log` moved: again slot.
-    // Placed again, it saves its own; what their entry left due is the due service's (the walk).
+    // This writer, opened before: its COMMIT lands after theirs.
     const c = try w.check(try plain(a, "/proven", "mine"));
-    const moves = w.mem.moved.items.len;
-    try expectAgain(try w.commit(c.ready), .slot);
-    try testing.expect(w.rt.failed == null);
-    try testing.expectEqual(moves, w.mem.moved.items.len);
-    try testing.expectEqualSlices(u8, theirs, w.mem.ptr().?);
+    const moves = w.mem.arrived.items.len;
     const o = try w.commit(c.ready);
     try testing.expect(o == .committed);
-    try testing.expectEqualSlices(u8, theirs, Value.cidOf((try w.store().get(a, o.committed.entry)).?.get("prev")).?);
+    try testing.expect(w.rt.failed == null);
+    try testing.expectEqual(moves + 1, w.mem.arrived.items.len);
+    try testing.expectEqualSlices(u8, their_step, Value.cidOf((try settledOf(w.store(), a, o.committed.admitted)).get("parent")).?);
     try testing.expectEqualStrings("finished", o.committed.state);
-    // Their entry's thread: run by the walk (the due service told again), once.
+    // Their thread: run by the walk (the due service told again), once.
     try runDue(w.rt, 0);
-    const tt = (try threadsOpenedBy(w.store(), a, theirs))[0];
-    try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, tt)).state);
-    try testing.expectEqual(@as(usize, 2), (try stepRows(w.store(), a, tt)).len);
+    try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, theirs)).state);
+    try testing.expectEqual(@as(usize, 2), (try stepRows(w.store(), a, theirs)).len);
 }
 
 test "design 2b-2 (G3): two due calls for one entry's thread — one handler step lands; the other is refused by the one guard (the latest step) or finds nothing due, and writes nothing" {
@@ -2826,7 +2780,7 @@ test "design 2b-2 (G3): two due calls for one entry's thread — one handler ste
     w.mem.refuse_processing = error.Disk;
     const ok = try commitDue(a, k.rt(), ck.ready);
     try testing.expect(ok == .committed and k.rt().failed != null);
-    const t = (try threadsOpenedBy(w.store(), a, ok.committed.entry))[0];
+    const t = ok.committed.thread.?;
     k.close();
     // Two processors open at that position.
     var b = Kern{ .run = w.run };
@@ -2839,19 +2793,17 @@ test "design 2b-2 (G3): two due calls for one entry's thread — one handler ste
     try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try b.rt().due(t, DUE_AT));
     try testing.expect(b.rt().failed == null);
     const keys = try keyDump(a, w.mem.backend());
-    const ptrs = try ptrDump(a, &w.mem);
     const commits = w.mem.commits;
     try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try c.rt().due(t, DUE_AT));
     try testing.expect(c.rt().failed == null);
     try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
-    try testing.expectEqualStrings(ptrs, try ptrDump(a, &w.mem));
     try testing.expectEqual(commits, w.mem.commits);
     // The thread stepped once: its commit step and its handler's.
     try testing.expectEqual(@as(usize, 2), (try stepRows(c.store(), a, t)).len);
     try testing.expect((try atPointer(a, &w.mem)).done);
 }
 
-test "stage S2: a due call whose guard is lost (another writer stepped first, and committed an entry) writes nothing, takes in the new position, and the walk runs what is due there" {
+test "stage S2: a due call whose guard is lost (another writer stepped first, and admitted a request) writes nothing, takes in the new position, and the walk runs what is due there" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
@@ -2876,7 +2828,7 @@ test "stage S2: a due call whose guard is lost (another writer stepped first, an
     w.mem.refuse_processing = error.Disk;
     const of = try commitDue(a, b.rt(), cf.ready);
     try testing.expect(of == .committed and b.rt().failed != null);
-    const f = try a.dupe(u8, of.committed.entry);
+    const f = of.committed.admitted;
     // c: its due call for E finds it run (or its write is refused by the guard, and it reloads);
     // the walk finds F's due, and runs it.
     const commits = w.mem.commits;
@@ -2993,62 +2945,62 @@ test "stage S2 (ruling 2): every statement is heard, position 0 too — an `on` 
     }
 }
 
-test "WP-K2: a store failure at the entry save ends the writer — nothing of it written" {
+test "WP-K2: a store failure at the admitting write ends the writer — nothing of it written" {
     const x = try world(true);
     defer x.deinit();
     const a = x.a();
     const cx = try x.check(try signedBy(a, kk().stranger, "/user", "x", "k2e3"));
-    x.mem.refuse_at = x.mem.moved.items.len;
+    x.mem.refuse_at = x.mem.arrived.items.len;
     x.mem.refuse_with = error.Store;
     const ox = try x.commit(cx.ready);
     try testing.expect(ox == .failed and ox.failed.err == error.Store);
     try testing.expect(x.mem.keys.batch == null); // the write's keys dropped
 }
 
-test "WP-K2: a COMMIT whose write 1 is refused writes nothing — no entry, no processing, nothing stated; a fresh writer's COMMIT of the same READY lands the entry, then its processing" {
+test "WP-K2: a COMMIT whose write 1 is refused writes nothing — no admitting step, no processing, nothing stated; a fresh writer's COMMIT of the same READY lands its admitting step, then its processing" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    const tip = try a.dupe(u8, w.mem.ptr().?);
+    const tip = (try newestStep(a, &w.mem)).?;
     const keys = try keyDump(a, w.mem.backend());
     const facts = try w.facts();
     const c = try w.check(try signedBy(a, kk().stranger, "/ping", "", "k2p1"));
-    const moves = w.mem.moved.items.len;
+    const moves = w.mem.arrived.items.len;
     w.mem.refuse_at = moves;
     w.mem.refuse_with = error.Store;
     const o = try w.commit(c.ready);
     try testing.expect(o == .failed);
     try testing.expectEqual(error.Store, o.failed.err);
-    try testing.expectEqual(moves, w.mem.moved.items.len);
-    try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
+    try testing.expectEqual(moves, w.mem.arrived.items.len);
+    try testing.expectEqualSlices(u8, tip, (try newestStep(a, &w.mem)).?);
     try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
     try testing.expectEqual(facts, try w.facts());
 
-    // A fresh writer: the same READY commits — the entry saved, then processed (its facts stated then).
+    // A fresh writer: the same READY commits — admitted, then processed (its facts stated then).
     var k = Kern{ .run = w.run };
     try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
     defer k.close();
     const o3 = try commitDue(a, k.rt(), c.ready);
     try testing.expect(o3 == .committed);
-    try testing.expectEqualSlices(u8, tip, Value.cidOf((try k.store().get(a, o3.committed.entry)).?.get("prev")).?);
-    try testing.expectEqualSlices(u8, o3.committed.entry, w.mem.ptr().?);
+    try testing.expectEqualSlices(u8, tip, Value.cidOf((try settledOf(k.store(), a, o3.committed.admitted)).get("parent")).?);
+    try testing.expectEqualSlices(u8, o3.committed.admitted, (try atPointer(a, &w.mem)).tip);
     try testing.expect((try k.store().events(a, .{ .name = "", .prefix = true })).len > facts);
-    try testing.expectEqual(moves + 1, w.mem.moved.items.len);
+    try testing.expectEqual(moves + 1, w.mem.arrived.items.len);
 }
 
-test "WP-K2 (PINNED, format 16): a COMMIT moves `log` exactly once — to its entry, in write 1; its due write (its processing) leaves `log` where it is" {
+test "WP-K2 (PINNED; kernel-app stage 4): a COMMIT is exactly one arrival write — its admitting step, write 1; its due write (its processing) is none" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    const moves = w.mem.moved.items.len;
+    const moves = w.mem.arrived.items.len;
     const commits = w.mem.commits;
     const c = try w.arrive(try signedBy(a, kk().stranger, "/user", "pinned", "k2s1"));
-    try testing.expectEqual(moves + 1, w.mem.moved.items.len);
-    try testing.expectEqualSlices(u8, c.entry, w.mem.moved.items[moves]);
+    try testing.expectEqual(moves + 1, w.mem.arrived.items.len);
+    try testing.expectEqualSlices(u8, c.admitted, w.mem.arrived.items[moves]);
     const at = try atPointer(a, &w.mem);
-    try testing.expectEqualSlices(u8, c.entry, at.tip);
+    try testing.expectEqualSlices(u8, c.admitted, at.tip);
     try testing.expect(at.done);
-    // Two writes: the entry, then its processing.
+    // Two writes: the admitting step, then its processing.
     try testing.expectEqual(commits + 2, w.mem.commits);
 }
 
@@ -3076,7 +3028,7 @@ test "design 2c (T0) — nothing of the handler runs before the entry's save: a 
     const w = try submitWorld(true);
     defer w.deinit();
     const a = w.a();
-    const tip = try a.dupe(u8, w.mem.ptr().?);
+    const tip = (try newestStep(a, &w.mem)).?;
     const keys = try keyDump(a, w.mem.backend());
     const facts = try w.facts();
     const arr = try w.arrival(try plain(a, "/submitcounted", try w.beef(0)), 0);
@@ -3086,7 +3038,7 @@ test "design 2c (T0) — nothing of the handler runs before the entry's save: a 
     w.mem.condition_lost = true;
     try expectAgain(try w.commit(c.ready), .store);
     try testing.expectEqual(@as(usize, 0), runs(w));
-    try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
+    try testing.expectEqualSlices(u8, tip, (try newestStep(a, &w.mem)).?);
     try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
     try testing.expectEqual(@as(usize, 0), w.mem.parts.items.len);
     try testing.expectEqual(facts, try w.facts());
@@ -3101,23 +3053,15 @@ test "design 2c (T0) — nothing of the handler runs before the entry's save: a 
     try testing.expectEqualStrings("finished", o.committed.state);
     try testing.expectEqual(@as(usize, 1), runs(w));
     try testing.expectEqual(@as(usize, 1), w.mem.parts.items.len);
-    // Write 1's slot taken first (`log` moved): again slot, nothing written, nothing run, the kernel
-    // goes on; the same READY placed again lands (design 2b-2).
-    const cx = try w.rt.check(a, try w.arrival(try plain(a, "/proven", "x"), 0));
-    w.mem.refuse_at = w.mem.moved.items.len;
-    w.mem.refuse_with = error.PointerMoved;
-    try expectAgain(try w.commit(cx.ready), .slot);
-    try testing.expect(w.rt.failed == null);
-    try testing.expect((try w.commit(cx.ready)) == .committed);
     // Any other failure of write 1 still ends the writer, nothing of it written: the store's.
-    w.mem.refuse_at = w.mem.moved.items.len;
+    w.mem.refuse_at = w.mem.arrived.items.len;
     w.mem.refuse_with = error.Store;
     const f = try w.commit((try w.rt.check(a, try w.arrival(try plain(a, "/proven", "y"), 0))).ready);
     try testing.expect(f == .failed);
     try testing.expect(w.rt.failed != null);
 }
 
-test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transaction and its commit step (write 1); a failure of its processing (the handler's due call) leaves it saved and unprocessed: committed, the writer stopped, nothing answered; the next writer's due call processes it ONCE (not twice), its handler's step stated then; its keys equal a kernel's that never stopped" {
+test "design 2c (T0, O-7) — the COMMIT saves the admitting step alone, with its transaction (write 1); a failure of its processing (the handler's due call) leaves it saved and unprocessed: committed, the writer stopped, nothing answered; the next writer's due call processes it ONCE (not twice), its handler's step stated then; its keys equal a kernel's that never stopped" {
     const w = try submitWorld(true);
     defer w.deinit();
     const v = try submitWorld(true);
@@ -3130,11 +3074,11 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
     try testing.expect(o == .committed);
     try testing.expectEqual(error.Disk, w.rt.failed.?);
     try testing.expect(o.committed.answer == null);
-    const entry = try a.dupe(u8, o.committed.entry);
+    const entry = o.committed.admitted;
     const admitted = o.committed.admitted;
-    // Write 1 holds: `log` at the entry, its transaction named with it, its door as checked, its
-    // commit step (the latest: its processing due).
-    try testing.expectEqualSlices(u8, entry, w.mem.ptr().?);
+    // Write 1 holds: the admitting step (the latest: its processing due), its transaction named
+    // with it, its door as checked.
+    try testing.expectEqualSlices(u8, entry, Value.cidOf((try w.store().get(a, (try newestStep(a, &w.mem)).?)).?.get("kernel")).?);
     try testing.expectEqual(@as(usize, 1), w.mem.parts.items.len);
     try testing.expect((try admDoor(w.store(), a, admitted)).get("tx") != null);
     const at = try atPointer(a, &w.mem);
@@ -3144,11 +3088,11 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
     try testing.expectEqual(@as(usize, 1), runs(w));
     const facts0 = try w.mark();
     try testing.expectEqual(at.tick, facts0);
-    // O-7: this writer is stopped — a later COMMIT answers the failure, writing nothing; nothing skips the entry.
+    // O-7: this writer is stopped — a later COMMIT answers the failure, writing nothing.
     try testing.expect(w.rt.failed != null);
     const later = try w.commit((try w.rt.check(a, try w.arrival(try plain(a, "/proven", "later"), 0))).ready);
     try testing.expect(later == .failed);
-    try testing.expectEqualSlices(u8, entry, w.mem.ptr().?);
+    try testing.expectEqualSlices(u8, entry, (try atPointer(a, &w.mem)).tip);
     try testing.expectEqual(at.tick, (try atPointer(a, &w.mem)).tick);
 
     // The next writer's due service (told again) processes it, once.
@@ -3161,7 +3105,7 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
     }
     try testing.expectEqual(@as(usize, 2), runs(w));
     try testing.expect((try atPointer(a, &w.mem)).done);
-    try testing.expectEqualSlices(u8, entry, w.mem.ptr().?);
+    try testing.expectEqualSlices(u8, entry, (try atPointer(a, &w.mem)).tip);
     // The request's thread finished: its handler's step stated, once.
     const facts = try w.threadFactsSince(facts0);
     try testing.expectEqual(@as(usize, 1), facts.len);
@@ -3177,16 +3121,15 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
     }
     try testing.expectEqual(@as(usize, 2), runs(w));
     try testing.expectEqual(@as(usize, 1), (try w.threadFactsSince(facts0)).len);
-    // The same arrival on a kernel that never stopped: the same entry, the same keys and pointers.
+    // The same arrival on a kernel that never stopped: the same admitting step, the same keys.
     const ov = try v.commit((try v.rt.check(a, arr)).ready);
     try testing.expect(ov == .committed);
-    try testing.expectEqualSlices(u8, ov.committed.entry, entry);
-    try testing.expectEqualSlices(u8, v.mem.ptr().?, w.mem.ptr().?);
+    try testing.expectEqualSlices(u8, ov.committed.admitted, entry);
+    try testing.expectEqualSlices(u8, (try newestStep(a, &v.mem)).?, (try newestStep(a, &w.mem)).?);
     try testing.expectEqualStrings(try keyDump(a, v.mem.backend()), try keyDump(a, w.mem.backend()));
-    try testing.expectEqualStrings(try ptrDump(a, &v.mem), try ptrDump(a, &w.mem));
 }
 
-test "design 2c (T0) — a handler's error is its own saved state: the entry and its transaction stay in the log; the thread errored in its due write (its head move dropped); the COMMIT answers 500 from the thread" {
+test "design 2c (T0) — a handler's error is its own saved state: the admitting step and its transaction stay; the thread errored in its due write (its head move dropped); the COMMIT answers 500 from the thread" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -3203,8 +3146,8 @@ test "design 2c (T0) — a handler's error is its own saved state: the entry and
     try testing.expectEqualStrings("errored", o.state);
     try testing.expectEqual(@as(i128, 500), o.answer.?.status);
     try testing.expectEqual(commits + 2, w.mem.commits);
-    // The entry and its transaction stay.
-    try testing.expectEqualSlices(u8, o.entry, w.mem.ptr().?);
+    // The admitting step and its transaction stay.
+    try testing.expectEqualSlices(u8, o.admitted, (try atPointer(a, &w.mem)).tip);
     try testing.expectEqual(@as(usize, 1), w.mem.parts.items.len);
     try testing.expect((try admDoor(w.store(), a, o.admitted)).get("tx") != null);
     // The thread's state, saved: errored; what it did dropped.
@@ -3681,13 +3624,7 @@ fn bootInto(a: std.mem.Allocator, r: *runner.Runner, dst: *Mem, src: *bt.Mem, ar
     const ix = try index.Index.init(testing.allocator, dst.backend(), false);
     defer ix.deinit();
     _ = try ix.load();
-    const out = try session.boot(testing.allocator, a, ix, r, .{ .ctx = dst }, src.source(), args);
-    if (out == .ok) {
-        const rt = try scheduler.Runtime.init(testing.allocator, ix.store(), r, .{ .ctx = dst });
-        defer rt.deinit();
-        try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try rt.due(out.ok.thread, .{ .sec = BOOT_TIME[0], .nsec = BOOT_TIME[1] }));
-    }
-    return out;
+    return session.boot(testing.allocator, a, ix, r, .{ .ctx = dst }, src.source(), args);
 }
 
 fn booted(b: session.Booted) !session.Answer {
@@ -3701,7 +3638,7 @@ fn booted(b: session.Booted) !session.Answer {
     };
 }
 
-fn expectRefusedEmpty(b: session.Booted, want: []const u8, dst: *const Mem) !void {
+fn expectRefusedEmpty(b: session.Booted, want: []const u8, dst: *Mem) !void {
     switch (b) {
         .refused => |why| if (std.mem.indexOf(u8, why, want) == null) {
             std.debug.print("refusal: {s}\ndoes not name: {s}\n", .{ why, want });
@@ -3709,7 +3646,7 @@ fn expectRefusedEmpty(b: session.Booted, want: []const u8, dst: *const Mem) !voi
         },
         else => return error.TestUnexpectedResult,
     }
-    try testing.expect(dst.ptr() == null);
+    try testing.expect((try newestStep(testing.allocator, dst)) == null);
     try testing.expectEqual(@as(u32, 0), dst.blocks.count());
 }
 
@@ -3723,12 +3660,20 @@ fn routeKeys(a: std.mem.Allocator, k: *Kern) ![]const []const u8 {
 
 fn expectWriterAt(a: std.mem.Allocator, k: *Kern, dst: *Mem, ans: session.Answer) !void {
     try testing.expect((try k.openWriter(dst.backend(), .{ .ctx = dst })) == null);
-    // Boot ends at the genesis's commit step; its step was the one due call for its thread
-    // (bootInto, as the host's Pool.Boot): done, and nothing more is due.
-    try testing.expectEqualStrings("finished", (try k.rt().answerOf(a, ans.thread)).state);
-    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try k.rt().due(ans.thread, DUE_AT));
-    try testing.expectEqual(@as(usize, 1), try logLen(a, k.store()));
-    try testing.expectEqualSlices(u8, ans.entry, (try k.store().logTip(a)).?);
+    // Kernel-app stage 4 (M6): boot wrote ONE step — the first, tick 1, no parent, of the image's
+    // thread ({kind: "thread", arrival: {image: <the boot answer's genesis>}}), method
+    // `kernel.genesis`, ended: done, and nothing more is due.
+    const l = (try k.store().latestStep(a)).?;
+    try testing.expectEqual(@as(i64, 1), l.tick);
+    const st = (try k.store().get(a, l.cid)).?;
+    try testing.expect(st.get("parent") == null);
+    try testing.expect(st.get("ended").?.bool);
+    try testing.expectEqualStrings("kernel.genesis", Value.str((try k.store().get(a, Value.cidOf(st.get("kernel")).?)).?.get("method")).?);
+    const it = Value.cidOf(st.get("thread")).?;
+    try testing.expectEqualSlices(u8, ans.genesis, Value.cidOf((try k.store().get(a, it)).?.get("arrival").?.get("image")).?);
+    try testing.expectEqualStrings("finished", (try k.rt().answerOf(a, it)).state);
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try k.rt().due(it, DUE_AT));
+    try testing.expectEqual(@as(usize, 1), try admittedCount(a, k.store()));
     try testing.expectEqualSlices(u8, ans.tree, (try heads.latest(a, k.store(), null, "main")).?);
     // Kernel-app stage 4: the image record's identity and handle are the instance's facts.
     const g = k.store().getOpt(a, ans.genesis).?;
@@ -3753,7 +3698,7 @@ test "K6b-1 skein_boot: the default image alone, and the overlay — booted, ope
     const x1 = try booted(try bootInto(a, k.run, &d1, &src, try bootArgs(a, img.items(), &.{})));
     try testing.expectEqual(@as(usize, 0), x1.apps.len);
     try testing.expectEqualStrings("d626899d22cf53741fbf0b2a937d5bc82d57d96d", try std.fmt.allocPrint(a, "{x}", .{@import("tree.zig").gitDigest(x1.tree).?}));
-    try testing.expectEqual(@as(usize, 1), d1.moved.items.len); // one write: entry 0 and its processing
+    try testing.expectEqual(@as(usize, 1), d1.arrived.items.len); // one write: the first step
     try expectWriterAt(a, &k, &d1, x1);
     const want1 = [_][]const u8{ "request /kernel/objects", "request /kernel/head", "request /kernel/route", "request /kernel/grant", "request /kernel/claim" };
     const got1 = try routeKeys(a, &k);
@@ -3866,9 +3811,8 @@ test "K6b-3 skein_boot: grants at birth (no claim row); a view at the booted sta
     var d2 = Mem.init(testing.allocator);
     defer d2.deinit();
     const x2 = try booted(try bootInto(a, k.run, &d2, &src, args));
-    try testing.expectEqualSlices(u8, x1.entry, x2.entry);
     try testing.expectEqualSlices(u8, x1.genesis, x2.genesis);
-    try testing.expectEqualSlices(u8, d1.ptr().?, d2.ptr().?);
+    try testing.expectEqualSlices(u8, (try newestStep(a, &d1)).?, (try newestStep(a, &d2)).?);
 }
 
 test "K6b-4 skein_boot: exactly the blocks the instance uses go into dst; the source is not changed" {
@@ -3970,22 +3914,22 @@ test "K6b-5 skein_boot: every refusal and a need leave dst without a block or a 
         },
         else => return error.TestUnexpectedResult,
     }
-    try testing.expect(d.ptr() == null);
+    try testing.expect((try newestStep(a, &d)) == null);
     try testing.expectEqual(@as(u32, 0), d.blocks.count());
     _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{ chain, overlay })));
 
-    // dst holds an instance: refused, its pointer and blocks unchanged.
-    const ptr = try a.dupe(u8, d.ptr().?);
+    // dst holds an instance: refused, its steps and blocks unchanged.
+    const ptr = (try newestStep(a, &d)).?;
     const count = d.blocks.count();
     switch (try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{ chain, overlay }))) {
         .refused => |why| try testing.expectEqualStrings(session.DST_NOT_EMPTY, why),
         else => return error.TestUnexpectedResult,
     }
-    try testing.expectEqualSlices(u8, ptr, d.ptr().?);
+    try testing.expectEqualSlices(u8, ptr, (try newestStep(a, &d)).?);
     try testing.expectEqual(count, d.blocks.count());
 }
 
-test "K6b-6 skein_boot (WP-K2, format 14): its one write refused fails the boot — no pointer, no key (the engines roll its blocks back with it; this Mem writes blocks as they are put)" {
+test "K6b-6 skein_boot (WP-K2): its one write refused fails the boot — no step, no key (the engines roll its blocks back with it; this Mem writes blocks as they are put)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3996,10 +3940,10 @@ test "K6b-6 skein_boot (WP-K2, format 14): its one write refused fails the boot 
 
     var d1 = Mem.init(testing.allocator);
     defer d1.deinit();
-    d1.refuse_at = 0;
-    try testing.expectError(error.PointerMoved, bootInto(a, k.run, &d1, &src, args));
-    try testing.expect(d1.ptr() == null);
-    try testing.expectEqual(@as(usize, 0), d1.moved.items.len);
+    d1.condition_lost = true;
+    try testing.expectError(error.ConditionLost, bootInto(a, k.run, &d1, &src, args));
+    try testing.expect((try newestStep(a, &d1)) == null);
+    try testing.expectEqual(@as(usize, 0), d1.arrived.items.len);
     try testing.expectEqualStrings("", try keyDump(a, d1.backend()));
 
     var d2 = Mem.init(testing.allocator);
@@ -4007,20 +3951,20 @@ test "K6b-6 skein_boot (WP-K2, format 14): its one write refused fails the boot 
     d2.refuse_at = 0;
     d2.refuse_with = error.Store;
     try testing.expectError(error.Store, bootInto(a, k.run, &d2, &src, args));
-    try testing.expect(d2.ptr() == null);
+    try testing.expect((try newestStep(a, &d2)) == null);
     try testing.expectEqualStrings("", try keyDump(a, d2.backend()));
-    // Booted again into it (nothing of the failed write there): made, one move.
+    // Booted again into it (nothing of the failed write there): made, one arrival write.
     _ = try booted(try bootInto(a, k.run, &d2, &src, args));
-    try testing.expectEqual(@as(usize, 1), d2.moved.items.len);
+    try testing.expectEqual(@as(usize, 1), d2.arrived.items.len);
 }
 
 // ---------------------------------------------------------------- WP-K9: what an open costs
 
-/// WP-K9: commits of plain `/proven` requests until the log holds `n` entries (each its own body:
-/// the same request twice is one thread, kernel-app stage 1).
+/// WP-K9: commits of plain `/proven` requests until the instance admitted `n` arrivals, its first
+/// step counted (each its own body: the same request twice is one thread, kernel-app stage 1).
 fn growTo(w: *World, n: usize) !void {
     const a = w.a();
-    var have = try logLen(a, w.store());
+    var have = try admittedCount(a, w.store());
     while (have < n) : (have += 1) _ = try w.arrive(try plain(a, "/proven", try std.fmt.allocPrint(a, "k9-{d}", .{have})));
 }
 
@@ -4238,7 +4182,7 @@ test "skein next (WP-K10): an unsigned request's unsigned headers are dropped at
     try expectKept(c.ready.get("record").?.get("payload").?.get("headers"));
     const o = try w.commit(c.ready);
     try testing.expect(o == .committed);
-    const e = (try w.store().get(a, o.committed.entry)).?;
+    const e = (try w.store().get(a, o.committed.admitted)).?;
     const ed = try admDoor(w.store(), a, o.committed.admitted);
     try expectKept((try w.store().get(a, Value.cidOf(e.get("request")).?)).?.get("payload").?.get("headers"));
     // The entry names the record as the kernel took it — the one built with the kept headers alone
@@ -4249,7 +4193,7 @@ test "skein next (WP-K10): an unsigned request's unsigned headers are dropped at
     // The handler's input and the logged record: /proven (a check that passes, the handler `handle`).
     const p = try w.arrive(try withHeaders(a, try plain(a, "/proven", "x"), &k10_extras));
     try testing.expectEqualStrings("finished", p.state);
-    const pe = (try w.store().get(a, p.entry)).?;
+    const pe = (try w.store().get(a, p.admitted)).?;
     const named = Value.cidOf(pe.get("request")).?;
     try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, try withHeaders(a, try plain(a, "/proven", "x"), &k10_kept)), named);
     try expectKept((try w.store().get(a, named)).?.get("payload").?.get("headers"));
@@ -4268,7 +4212,7 @@ test "skein next (WP-K10): a record already holding only signed, lower-case head
     const a = w.a();
     const rec = try withHeaders(a, try plain(a, "/proven", "same"), &k10_kept);
     const c = try w.arrive(rec);
-    const e = (try w.store().get(a, c.entry)).?;
+    const e = (try w.store().get(a, c.admitted)).?;
     try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, rec), Value.cidOf(e.get("request")).?);
     const tip = try w.tip();
     const twice = try w.check(try withHeaders(a, try plain(a, "/proven", "twice"), &.{ .{ "Content-Type", "a/b" }, .{ "content-type", "a/b" } }));
@@ -4296,7 +4240,7 @@ test "skein next (WP-K10): a brc104 request with unsigned headers verifies over 
     try testing.expectEqualSlices(u8, signed_bytes, try brc104Bytes(a, base));
     const c = try w.arrive(base);
     try testing.expectEqualStrings("finished", c.state);
-    const e = (try w.store().get(a, c.entry)).?;
+    const e = (try w.store().get(a, c.admitted)).?;
     const ed = try admDoor(w.store(), a, c.admitted);
     try testing.expectEqualSlices(u8, &kk().admin.public, Value.bytesOf(ed.get("principal")).?);
     const named = Value.cidOf(e.get("request")).?;
@@ -4315,7 +4259,7 @@ test "skein next (WP-K10): a `signed` request is taken as it is — every header
     const rec = try signedOver(a, kk().stranger, p, "k10-signed");
     const c = try w.arrive(rec);
     try testing.expectEqualStrings("finished", c.state);
-    const e = (try w.store().get(a, c.entry)).?;
+    const e = (try w.store().get(a, c.admitted)).?;
     const ed = try admDoor(w.store(), a, c.admitted);
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(ed.get("principal")).?);
     try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, rec), Value.cidOf(e.get("request")).?);
@@ -4684,9 +4628,9 @@ test "chain module (K-3): a submit — chain.beef runs the module over the host'
         if (std.mem.eql(u8, Value.str(r.get("source")).?, "chain") and std.mem.eql(u8, Value.str(r.get("name")).?, "chain/header/0000000001")) break true;
     } else false;
     try testing.expect(on_header);
-    // The part, handed on the write that moved `log` to the entry, once: the status fact among its writes.
+    // The part, handed on the admitting step's write, once: the status fact among its writes.
     try testing.expectEqual(@as(usize, 1), w.mem.parts.items.len);
-    try testing.expectEqualSlices(u8, o.committed.entry, w.mem.ptr().?);
+    try testing.expectEqualSlices(u8, o.committed.admitted, (try atPointer(a, &w.mem)).tip);
     const names = try ChainHost.writes(a, w.mem.parts.items[0]);
     const status = try std.mem.concat(a, u8, &.{ "chain/tx/", hex });
     const writes_status = for (names) |n| {
@@ -4723,7 +4667,7 @@ test "chain module (K-3): the module's refusal is the check's refusal exactly (c
     const w = try submitWorld(true);
     defer w.deinit();
     const a = w.a();
-    const tip = try a.dupe(u8, w.mem.ptr().?);
+    const tip = (try newestStep(a, &w.mem)).?;
     // The module's refusals, as given.
     const r = try w.check(try plain(a, "/submit", "x"));
     try testing.expectEqual(@as(i128, 400), r.refused.status);
@@ -4745,7 +4689,7 @@ test "chain module (K-3): the module's refusal is the check's refusal exactly (c
     w.rt.peers.chain = keep;
     // Two BEEFs in one arrival.
     try expectCheckFault(try w.check(try plain(a, "/twice", try w.beef(0))), "one BEEF per commit");
-    try testing.expectEqualSlices(u8, tip, w.mem.ptr().?);
+    try testing.expectEqualSlices(u8, tip, (try newestStep(a, &w.mem)).?);
     try testing.expectEqual(@as(usize, 0), w.mem.parts.items.len);
     // No grant: the row's app does not hold the chain service; the chain is not read.
     const u = try submitWorld(false);
@@ -4998,7 +4942,7 @@ test "chain slice (K-4): a ping from another instance — its fact's version is 
     try testing.expect(std.mem.order(u8, (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?.version, v1) == .gt);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 28 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 29 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -5023,7 +4967,7 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 28), (try cbor.decode(a, f)).int);
+    try testing.expectEqual(@as(i128, 29), (try cbor.decode(a, f)).int);
     // A store of an older format — 26 (before runtime stage B: kernel facts holding hashes), 25
     // (before the step model: threads of `args`, `awaits`, `result`), 22 (before the chain module:
     // the BEEF a raw block, no door.relied) — is refused, nothing read of it (no migration).
@@ -5482,9 +5426,9 @@ test "stage S2: every step is a fact — /txstatus/say: its commit step in write
     defer tp.chain.deinit();
     try testing.expect((try k.openWriter(d.backend(), tp.peers())) == null);
     defer k.close();
-    // The genesis is a thread too: its commit step and its `kernel.genesis` step.
-    try testing.expectEqual(@as(usize, 2), (try k.store().events(a, .{ .name = logm.THREAD_FACTS, .prefix = true })).len);
-    try testing.expectEqual(@as(usize, 2), (try k.store().events(a, .{ .name = logm.STEP_FACT })).len);
+    // The image's thread is a thread too: its one step, `kernel.genesis` (kernel-app stage 4, M6).
+    try testing.expectEqual(@as(usize, 1), (try k.store().events(a, .{ .name = logm.THREAD_FACTS, .prefix = true })).len);
+    try testing.expectEqual(@as(usize, 1), (try k.store().events(a, .{ .name = logm.STEP_FACT })).len);
     var n: i64 = 1;
     _ = try TxReq.req(a, k.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/warm", 0), &n);
     const h0 = Held.of(&d);
@@ -5534,11 +5478,12 @@ test "stage S2: every step is a fact — /txstatus/say: its commit step in write
     try testing.expectEqual(@as(i64, 1), notes[2].version.i);
     try testing.expectEqual(@as(i64, 1), notes[5].version.i);
     try testing.expectEqualSlices(u8, notes[3].record, notes[4].record);
-    // What one say adds: six `v` keys, no other; its blocks: the entry, the package, the opening,
-    // two steps (each a settled step and its kernel part), the done value, the stated content (the
-    // request's {} is the warm-up's block; the handler keeps no vars).
+    // What one say adds: six `v` keys, no other; its blocks: the package, the opening, two steps
+    // (each a settled step and its kernel part), the done value, the stated content (the request's
+    // {} and its door — the same as the warm-up's — are the warm-up's blocks; the handler keeps no
+    // vars; kernel-app stage 4: no entry).
     const h1 = Held.of(&d);
-    try testing.expectEqualStrings("v+6 · blocks +9", try h1.added(a, h0));
+    try testing.expectEqualStrings("v+6 · blocks +8", try h1.added(a, h0));
 }
 
 test "stage S2: another instance reads kernel/thread/<a thread of A> by source — the thread's latest step record; its end links the answer, which B neither got nor can read" {
@@ -5593,15 +5538,15 @@ test "stage S2: another instance reads kernel/thread/<a thread of A> by source �
     try testing.expect((try kb.store().get(a, done)) == null);
 }
 
-test "stage S2: every step of every thread is stated — a launched child and its launcher, an `on` reaction, a kernel operation's thread, a handler that exits 1, one whose step fails in the kernel (out of fuel), a ping's thread; the genesis's" {
+test "stage S2: every step of every thread is stated — a launched child and its launcher, an `on` reaction, a kernel operation's thread, a handler that exits 1, one whose step fails in the kernel (out of fuel), a ping's thread; the image's" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     {
         const w = try world(true);
         defer w.deinit();
         const a = w.a();
-        // The genesis's thread: its commit step and its `kernel.genesis` step.
-        try testing.expectEqual(@as(usize, 2), (try w.store().events(a, .{ .name = logm.THREAD_FACTS, .prefix = true })).len);
+        // The image's thread: its one step, `kernel.genesis` (kernel-app stage 4, M6).
+        try testing.expectEqual(@as(usize, 1), (try w.store().events(a, .{ .name = logm.THREAD_FACTS, .prefix = true })).len);
         // A launched child (not awaited) and its launcher.
         const l = try w.arrive(try signedBy(a, kk().stranger, "/launch-nowait", "", "d1"));
         const child = Value.cidOf((try bodyOf(a, l.answer)).get("launched")).?;
@@ -5802,9 +5747,9 @@ test "design 2e: an admitted request states kernel/request/<its route's address>
     w.mem.refuse_processing = error.Disk;
     const o = try w.commit(c.ready);
     try testing.expect(o == .committed and w.rt.failed != null);
-    const entry = try a.dupe(u8, o.committed.entry);
-    // Write 1 holds the entry and its commit step, which states the fact.
-    try testing.expectEqualSlices(u8, entry, w.mem.ptr().?);
+    const entry = o.committed.admitted;
+    // Write 1 holds the admitting step, which states the fact.
+    try testing.expectEqualSlices(u8, entry, (try atPointer(a, &w.mem)).tip);
     const rows = try factsNamed(w, "kernel/request/ping");
     try testing.expectEqual(@as(usize, 1), rows.len);
     try testing.expectEqual(@as(i64, 1), rows[0].version.i);
@@ -5929,7 +5874,7 @@ test "design 2e: the route's handler's thread is the request's thread across a r
     const y = try askSign(w, "/sign", try sigFrame(a), "x1");
     const ys = try stepsOf(w.store(), a, y.t);
     try testing.expectEqualSlices(u8, try admDoorLink(w.store(), a, y.admitted), doorLink(ys[0]));
-    const ypkg = Value.cidOf((try w.store().get(a, y.entry)).?.get("request")).?;
+    const ypkg = Value.cidOf((try w.store().get(a, y.admitted)).?.get("request")).?;
     for (ys) |st| try testing.expectEqualSlices(u8, ypkg, Value.cidOf(st.get("request")).?);
     _ = try w.arrive(try handIn(a, kk().instance, y.s, try sigAnswer(a, SIGNED_DATA), "x2"));
     const r = try w.rt.answerOf(a, y.t);
@@ -6052,7 +5997,7 @@ test "design 2e: another instance reads kernel/request/<a route of A> by source 
     defer kb.close();
     var n: i64 = 1;
     const s = try TxReq.req(a, ka.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/secret", 4242), &n);
-    const entry = s.committed.entry;
+    const entry = s.committed.admitted;
     const name = "kernel/request/txstatus/say";
     var pb = cbor.MapBuilder.init(a);
     try pb.put("source", S("a"));
@@ -6502,7 +6447,7 @@ fn handIn(a: std.mem.Allocator, by: Key, thread: []const u8, frame: []const u8, 
     return signedBy(a, by, "/kernel/sign", try cbor.encode(a, m.value()), nonce);
 }
 
-const SignAsk = struct { t: []const u8, s: []const u8, entry: []const u8, admitted: []const u8 };
+const SignAsk = struct { t: []const u8, s: []const u8, admitted: []const u8 };
 
 /// A request at `path` whose handler signs `frame` and awaits the signing thread: the request's
 /// thread, waiting, and the signing thread it awaits.
@@ -6511,7 +6456,7 @@ fn askSign(w: *World, path: []const u8, frame: []const u8, nonce: []const u8) !S
     try testing.expectEqualStrings("waiting", c.state);
     const t = c.thread.?;
     const tip = try lastOf(w.store(), w.a(), t);
-    return .{ .t = t, .s = Value.cidOf(tip.get("end").?.get("continue").?.get("wait").?.array[0]).?, .entry = c.entry, .admitted = c.admitted };
+    return .{ .t = t, .s = Value.cidOf(tip.get("end").?.get("continue").?.get("wait").?.array[0]).?, .admitted = c.admitted };
 }
 
 /// The statements of `kernel/sign/<s>` (the signing thread's request, as the host's store indexes it).
@@ -6872,7 +6817,7 @@ test "design 6, S5/S6 \"no timeout\": at a restart (its writer's due service tol
     defer k.close();
     try runDue(k.rt(), 0);
     try testing.expectEqual(@as(usize, 1), (try signFacts(w, x.s)).len);
-    try testing.expectEqualSlices(u8, tip0, (try k.store().logTip(a)).?);
+    try testing.expectEqualSlices(u8, tip0, (try k.store().latestStep(a)).?.cid);
     try testing.expectEqual(@as(usize, 1), (try stepRows(k.store(), a, x.s)).len);
     try testing.expectEqual(scheduler.Runtime.EndKind.door, scheduler.Runtime.endKind(try lastOf(k.store(), a, x.s)));
     try testing.expectEqualStrings("waiting", stateOf(try lastOf(k.store(), a, x.t)));
