@@ -117,12 +117,11 @@ func (w *Writer) Check(arrival any) (kernel.Reply, error) {
 	return w.c.frame(false, func() (kernel.Reply, error) { return w.c.k.Check(arrival) })
 }
 
-// Op: a skein_call op other than commit, start, drain, rebuild (those are Commit's, Recover's and
-// Rebuild's).
+// Op: a skein_call op other than commit, start, drain (those are Commit's and Recover's).
 func (w *Writer) Op(op string, val any) (kernel.Reply, error) {
 	switch op {
-	case "commit", "start", "drain", "rebuild":
-		return kernel.Reply{}, fmt.Errorf("pool: Writer.Op(%q): not here (Commit, Recover, Rebuild)", op)
+	case "commit", "start", "drain":
+		return kernel.Reply{}, fmt.Errorf("pool: Writer.Op(%q): not here (Commit, Recover)", op)
 	}
 	return w.c.frame(false, func() (kernel.Reply, error) { return w.c.k.Op(op, val) })
 }

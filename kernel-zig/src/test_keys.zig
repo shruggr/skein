@@ -1,5 +1,5 @@
 // The index operations (plan-facts-index R-b) over memory, for the tests' in-memory backends
-// (index_test.zig, runtime_test.zig): committed keys, and a batch of puts, deletes and a clear
+// (index_test.zig, runtime_test.zig): committed keys, and a batch of puts and deletes
 // that lands at commit or is dropped at rollback. Reads read the committed keys, never the batch.
 const std = @import("std");
 const index = @import("index.zig");
@@ -7,9 +7,8 @@ const index = @import("index.zig");
 pub const Keys = struct {
     gpa: std.mem.Allocator,
     committed: std.StringHashMap([]u8),
-    /// The open batch: key → value, or null for a delete (gpa-owned); `cleared`: a clear came first.
+    /// The open batch: key → value, or null for a delete (gpa-owned).
     batch: ?std.StringHashMap(?[]u8) = null,
-    cleared: bool = false,
     /// The open batch's held reads (Backend.VT.hold; gpa-owned bounds): compared with the committed
     /// keys at the commit (and by a backend at its pointer moves, `checkHolds`).
     holds: std.ArrayListUnmanaged(Hold) = .empty,
@@ -45,7 +44,6 @@ pub const Keys = struct {
             b.deinit();
         }
         k.batch = null;
-        k.cleared = false;
         for (k.holds.items) |h| {
             k.gpa.free(h.lo);
             if (h.hi) |x| k.gpa.free(x);
@@ -89,7 +87,6 @@ pub const Keys = struct {
             k.dropBatch();
             return err;
         };
-        if (k.cleared) freeAll(k.gpa, &k.committed);
         var it = b.iterator();
         while (it.next()) |e| {
             if (k.committed.fetchRemove(e.key_ptr.*)) |old| {
@@ -147,16 +144,5 @@ pub const Keys = struct {
 
     pub fn del(k: *Keys, key: []const u8) !void {
         return k.set(key, null);
-    }
-
-    pub fn clear(k: *Keys) !void {
-        const b = try k.open();
-        var it = b.iterator();
-        while (it.next()) |e| {
-            k.gpa.free(e.key_ptr.*);
-            if (e.value_ptr.*) |v| k.gpa.free(v);
-        }
-        b.clearRetainingCapacity();
-        k.cleared = true;
     }
 };

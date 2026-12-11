@@ -1,6 +1,6 @@
 // The kernel's index (issue #30; format 27, plan-facts-index R-c): ORDERED KEYS the store keeps
 // beside its blocks and pointers — the index operations of the storage interface (Backend: keyGet, keyRange, keyPut,
-// keyDel, keyClear; each engine does them its own way). Each query shape the scheduler asks is its
+// keyDel; each engine does them its own way). Each query shape the scheduler asks is its
 // own map, a one-byte tag before the map's key, so that the question is a lookup, a range or a
 // prefix (numbers are 8-byte big-endian with the sign bit flipped, so they order as numbers; CIDs
 // are prefix-free in binary, so concatenations of them split unambiguously; strings are
@@ -20,9 +20,7 @@
 //                                                                no other map)
 //   m meta      "format"                   → 27                  (this index's format)
 //
-// Every map is a function of the log: two runtimes
-// that consumed the same log hold the same keys, and an index rebuilt from the log (`rebuild`)
-// holds the keys the one kept up to date entry by entry holds.
+// Every map is a function of the log: two runtimes that consumed the same log hold the same keys.
 //
 // THE CLOCK (stage S2): every step is stated — `kernel/step` and `kernel/thread/<its thread>` at
 // (tick, 0), one record, two keys — and the tick is the version of the latest `kernel/step`: nothing
@@ -42,13 +40,6 @@
 // A step's own uncommitted changes are seen by its own reads: the overlay (key → value | deleted)
 // answers a point read first; a range read merges it over the store's rows.
 //
-// REBUILD (`rebuildStart`, then the runtime's catch-up): one write clears the keys (and writes
-// `m‖format`), leaving `log` where it is; then the log's entries, found from `log` back by `prev`
-// (blocks, not index), are committed and processed again, one write each. An open that finds the
-// log beyond its latest step's entry (a rebuild cut off) carries on the same way. Every write of a
-// rebuild is marked a REPLAY to the store (Backend.replay): its entries were saved and numbered when
-// first written, so the store numbers, indexes and reports none of it again (plan-host-events.md
-// section 11).
 const std = @import("std");
 const cbor = @import("cbor");
 const storem = @import("store.zig");
@@ -76,7 +67,6 @@ pub const Backend = struct {
         // The index operations (plan-facts-index R-b): ordered keys of the store's own, beside its
         // blocks and pointers. Reads read the committed keys (a view: its snapshot); writes go into
         // the open batch (outside one: error.NoTransaction) and land with it, all or nothing.
-        // `keyClear` clears the store's keys only: never a block, never a pointer.
         /// The value at `key`, or null.
         keyGet: *const fn (ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8,
         /// The keys in [lo, hi) in key order (reverse: from the last), at most `limit` (0: all).
@@ -84,7 +74,6 @@ pub const Backend = struct {
         keyRange: *const fn (ctx: *anyopaque, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) anyerror![]KV,
         keyPut: *const fn (ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void,
         keyDel: *const fn (ctx: *anyopaque, key: []const u8) anyerror!void,
-        keyClear: *const fn (ctx: *anyopaque) anyerror!void,
 
         /// The chain slice: a read-only backend over another source — another instance by its handle, or `chain` — read with
         /// get/has/keyGet/keyRange; null: no such source. Its keys are an index's (the events map,
@@ -97,11 +86,6 @@ pub const Backend = struct {
         /// error.ConditionLost when a condition of it no longer holds (the chain's, or the host's on
         /// another source's keys a check read): nothing written. A read-only backend refuses it.
         chainPart: *const fn (ctx: *anyopaque, part: []const u8) anyerror!void,
-        /// The open batch marked a REPLAY (plan-host-events.md section 11): a write of a rebuild
-        /// (its clearing write, and each entry it indexes and processes again), which states nothing
-        /// new. The store commits it as any batch and counts no save of it: no number, no save index
-        /// entry, no name key, nothing reported. Outside a batch, or a read-only backend: refused.
-        replay: *const fn (ctx: *anyopaque) anyerror!void,
         /// A read of the store's own keys the open batch relies on (design 2b-2: "commit these writes
         /// if what was read is unchanged"; kernel-app-agreed §3: "its version was x"):
         /// `keyRange(lo, hi, limit, reverse)` found the keys `got` (each a fact's name and version),
@@ -193,9 +177,6 @@ pub const Index = struct {
     /// The chain module's part of this write (dag-cbor, in ov_arena), handed to the batch at the
     /// commit, before `log` moves; null: none.
     chain_part: ?[]const u8 = null,
-    /// This write is a rebuild's (the runtime's catch-up of an entry: scheduler.zig catchUpOne): its batch is
-    /// marked a replay at the commit.
-    replay: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, backend: Backend, read_only: bool) !*Index {
         const ix = try gpa.create(Index);
@@ -337,7 +318,6 @@ pub const Index = struct {
             try b.vt.chainPart(b.ctx, p);
         }
         if (moves) try b.vt.setPointer(b.ctx, POINTER, to.?, ix.log_ptr.get());
-        if (ix.replay) try b.vt.replay(b.ctx);
         ix.batch = false;
         try b.vt.commit(b.ctx);
         ix.log_ptr = Root.of(to);
@@ -356,7 +336,6 @@ pub const Index = struct {
 
     fn resetWrite(ix: *Index) void {
         ix.chain_part = null;
-        ix.replay = false;
         ix.overlay.clearRetainingCapacity();
         _ = ix.ov_arena.reset(.retain_capacity);
         ix.resetScratch();
@@ -368,30 +347,6 @@ pub const Index = struct {
 
     fn metaPut(ix: *Index, name: []const u8, n: i64) !void {
         try ix.mapPut(.meta, name, cbor.int(n));
-    }
-
-    /// REBUILD, the first write: every key cleared and the format written, `log` left where it is (its
-    /// guard the latest step loaded); the index then holds no step, and the log's entries are
-    /// committed and processed again by the runtime from `log` back by `prev`, one write each
-    /// (scheduler.zig catchUpOne). The write is marked a replay (Backend.replay), as each of those. Only on a
-    /// store in this format with a log.
-    pub fn rebuildStart(ix: *Index) !void {
-        if (ix.read_only) return error.ReadOnly;
-        const lp = ix.log_ptr.get() orelse return error.NoLog;
-        ix.rollback();
-        const s = ix.scratch();
-        const b = ix.backend;
-        try ix.ensureBatch();
-        errdefer ix.rollback();
-        try b.vt.keyClear(b.ctx);
-        try b.vt.keyPut(b.ctx, try cat(s, .{ &[_]u8{Map.meta.tag()}, "format" }), try cbor.encode(s, cbor.int(FORMAT)));
-        try ix.holdGuard(s);
-        try b.vt.replay(b.ctx);
-        ix.batch = false;
-        try b.vt.commit(b.ctx);
-        ix.pos = .{ .tip = Root.of(lp) };
-        ix.committed = ix.pos;
-        ix.resetWrite();
     }
 
     // ------------------------------------------------------------ keys
@@ -647,7 +602,6 @@ pub const Index = struct {
         .events = eventsFn,
         .sourceEvents = sourceEventsFn,
         .chainPart = chainPartFn,
-        .replay = replayFn,
     };
 
     /// Stage S2: a step stated (store.zig stepPut) — its record put, stated under `kernel/step` and
@@ -764,7 +718,7 @@ pub const Index = struct {
         return sec * 1_000_000_000 + ns;
     }
 
-    /// The index's tip (the log's, but while a rebuild is under way).
+    /// The index's tip (the log's).
     fn logTipFn(ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8 {
         const ix = self(ctx);
         return if (ix.pos.tip.get()) |t| try a.dupe(u8, t) else null;
@@ -780,10 +734,6 @@ pub const Index = struct {
 
     fn rollbackFn(ctx: *anyopaque) void {
         self(ctx).rollback();
-    }
-
-    fn replayFn(ctx: *anyopaque) void {
-        self(ctx).replay = true;
     }
 
     // ------------------------------------------------------------ reading it all (dump)

@@ -31,7 +31,7 @@ func TestImportTable(t *testing.T) {
 			}
 			got := m.FuncImports()
 			m.Close()
-			if len(got) != 33 {
+			if len(got) != 31 {
 				t.Fatalf("%d imports", len(got))
 			}
 			if err := sameImports(got, imports()); err != nil {
@@ -134,7 +134,7 @@ func TestOpenViewCloseReopen(t *testing.T) {
 			if !asCID(t, ok(t)(k.Tip())).Equals(tips["a"]) {
 				t.Fatal("a's tip on the view")
 			}
-			for _, op := range []string{"commit", "start", "drain", "append", "put", "putblock", "rebuild"} {
+			for _, op := range []string{"commit", "start", "drain", "append", "put", "putblock"} {
 				r, err := k.Op(op, map[string]any{})
 				if err != nil || r.Error != "a view writes nothing" {
 					t.Fatalf("%s on a view: %+v %v", op, r, err)

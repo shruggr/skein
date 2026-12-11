@@ -115,9 +115,6 @@ pub const VTable = struct {
     /// write's commit then lands with the chain's or not at all (error.ConditionLost: a condition of
     /// the write lost, nothing written).
     chainPart: *const fn (ctx: *anyopaque, part: []const u8) anyerror!void,
-    /// The open write is a rebuild's (index.zig rebuildStart, scheduler.zig catchUpOne): its commit marks it a replay to the
-    /// store (index.zig Backend.replay: no number, nothing reported).
-    replay: *const fn (ctx: *anyopaque) void,
 };
 
 pub const Store = struct {
@@ -170,9 +167,6 @@ pub const Store = struct {
     }
     pub fn reload(s: Store) !void {
         return s.vt.reload(s.ctx);
-    }
-    pub fn replay(s: Store) void {
-        s.vt.replay(s.ctx);
     }
     pub fn events(s: Store, a: std.mem.Allocator, q: EventsQuery) ![]EventRow {
         return s.vt.events(s.ctx, a, q);

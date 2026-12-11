@@ -5,7 +5,7 @@
 //
 // A WRITER is opened at the store's `log` pointer (index.zig): the genesis loaded, the runtime started
 // (skein_start, once per instance per host process: what the latest step leaves due runs at the first
-// kick); a rebuild cut off is carried on by the first kick (scheduler.zig kick, catchUpOne). A VIEW is opened read-only
+// kick). A VIEW is opened read-only
 // at the store's snapshot (the backend's): it answers reads and CHECK there and refuses every op that
 // writes. A store in an older format is refused, not read. A close frees the runtime and writes
 // nothing; the index is the caller's to drop (an open write dropped with it). What a kernel keeps across a close is only its
@@ -25,7 +25,7 @@ pub const Kind = enum { writer, view };
 pub const VIEW_WRITES_NOTHING = "a view writes nothing";
 
 /// The ops a view refuses (every other op is a read; skein-call ops and the exports that reach them).
-const view_refuses = [_][]const u8{ "commit", "start", "drain", "append", "put", "putblock", "rebuild" };
+const view_refuses = [_][]const u8{ "commit", "start", "drain", "append", "put", "putblock" };
 
 pub const Session = struct {
     gpa: std.mem.Allocator,
@@ -49,30 +49,6 @@ pub const Session = struct {
 };
 
 pub const Opened = union(enum) { ok: *Session, refused: []const u8 };
-
-/// R-c4: the writer's index rebuilt from its log — never run at an open. First what is due runs, as
-/// at COMMIT (an entry whose processing did not land is processed in an ordinary write, numbered and
-/// told), till nothing is due. Then one write clears the keys (index.zig rebuildStart: `log` stays
-/// where it is); then a fresh runtime (the same peers) takes the log's entries, from `log` back by
-/// `prev`, ONE write each (scheduler.zig kick, catchUpOne: nothing asked of the host). Every one of
-/// the rebuild's writes is a replay (skein_store.replay): the store numbers and reports none of it
-/// (plan-host-events.md section 11). Cut off midway, the next writer's first kick carries on. On an
-/// error the runtime's `failed` says it (a failed write: nothing of it written).
-pub fn rebuild(s: *Session) !void {
-    if (s.kind != .writer) return error.ReadOnly;
-    if (s.rt.failed) |err| return err;
-    {
-        var arena = std.heap.ArenaAllocator.init(s.gpa);
-        defer arena.deinit();
-        s.rt.kick();
-        try s.rt.settled(arena.allocator());
-    }
-    try s.ix.rebuildStart();
-    const fresh = try scheduler.Runtime.init(s.gpa, s.ix.store(), s.rt.runner, s.rt.peers);
-    s.rt.deinit();
-    s.rt = fresh;
-    try s.rt.start();
-}
 
 /// A session over `ix` — loaded by the caller (a writer; a view: `ix.read_only`, at its backend's
 /// snapshot). A store in an older format than this kernel's is refused (index.zig OLD_FORMAT_REFUSAL;

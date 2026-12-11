@@ -5,7 +5,7 @@
 // lock, with the set's pointers. The save index (store.go's THE SAVE INDEX) is kept under the same
 // lock: a save takes its number, and its entries and name keys are added, in the critical section
 // that applies it; it is reported after the lock is let go, then its number leaves flight. Nothing
-// here fails after the checks, so every number taken is reported. A replay (store.go) takes none.
+// here fails after the checks, so every number taken is reported.
 package mem
 
 import (
@@ -257,8 +257,6 @@ func (v *view) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) 
 
 func (v *view) PutKey([]byte, []byte) error { return store.ErrReadOnly }
 func (v *view) DeleteKey([]byte) error      { return store.ErrReadOnly }
-func (v *view) ClearKeys() error            { return store.ErrReadOnly }
-func (v *view) Replay() error               { return store.ErrReadOnly }
 
 func (v *view) Get(cid []byte) ([]byte, bool, error) {
 	k := string(cid)
@@ -301,13 +299,12 @@ type batch struct {
 	keyOps   []keyOp // in order
 	chain    store.ChainPart
 	reads    []store.Range
-	replay   bool // a replay (Replay): no save of it is counted
 }
 
-// keyOp: a put (del false), a delete, or a clear of the set's keys.
+// keyOp: a put (del false) or a delete.
 type keyOp struct {
-	k, v       []byte
-	del, clear bool
+	k, v []byte
+	del  bool
 }
 
 type writer struct {
@@ -412,7 +409,6 @@ func (w *writer) keyOp(op keyOp) error {
 
 func (w *writer) PutKey(k, v []byte) error { return w.keyOp(keyOp{k: clone(k), v: clone(v)}) }
 func (w *writer) DeleteKey(k []byte) error { return w.keyOp(keyOp{k: clone(k), del: true}) }
-func (w *writer) ClearKeys() error         { return w.keyOp(keyOp{clear: true}) }
 
 func (w *writer) Begin() error {
 	w.tx = &batch{blocks: map[string][]byte{}, pointers: map[string][]byte{}, expected: map[string][]byte{}}
@@ -420,15 +416,6 @@ func (w *writer) Begin() error {
 }
 
 func (w *writer) Rollback() error { w.tx = nil; return nil }
-
-// Replay: store.Store.
-func (w *writer) Replay() error {
-	if w.tx == nil {
-		return store.ErrNoBatch
-	}
-	w.tx.replay = true
-	return nil
-}
 
 // Chain: store.Conditional.
 func (w *writer) Chain(p store.ChainPart) error {
@@ -638,8 +625,6 @@ func (v *chainView) Commit() error                           { return store.ErrR
 func (v *chainView) SetPointer(string, []byte, []byte) error { return store.ErrReadOnly }
 func (v *chainView) PutKey([]byte, []byte) error             { return store.ErrReadOnly }
 func (v *chainView) DeleteKey([]byte) error                  { return store.ErrReadOnly }
-func (v *chainView) ClearKeys() error                        { return store.ErrReadOnly }
-func (v *chainView) Replay() error                           { return store.ErrReadOnly }
 
 func (w *writer) SetPointer(name string, cid, expected []byte) error {
 	if w.tx == nil {
@@ -694,10 +679,7 @@ func (w *writer) commitLocked(t *batch) (*saved, error) {
 	if err := w.e.checkChainLocked(t.chain); err != nil {
 		return nil, err
 	}
-	var s *saved
-	if !t.replay { // a replay: no save of it counted
-		s = w.e.saveLocked(factsOf(w.set, t.keyOps, t.chain.Puts))
-	}
+	s := w.e.saveLocked(factsOf(w.set, t.keyOps, t.chain.Puts))
 	w.e.applyChainLocked(t.chain)
 	w.applyBlocksLocked(t.blocks)
 	if len(t.keyOps) > 0 {
@@ -707,13 +689,9 @@ func (w *writer) commitLocked(t *batch) (*saved, error) {
 			w.e.keys[w.set] = ks
 		}
 		for _, op := range t.keyOps {
-			switch {
-			case op.clear:
-				ks = map[string][]byte{}
-				w.e.keys[w.set] = ks
-			case op.del:
+			if op.del {
 				delete(ks, string(op.k))
-			default:
+			} else {
 				ks[string(op.k)] = op.v
 			}
 		}
@@ -744,15 +722,13 @@ type fact struct {
 }
 
 // factsOf: a save's facts in put order: the set's fact keys its key operations leave put (a put
-// keeps the place of its first put, the last value wins; a delete or a clear drops what was put
+// keeps the place of its first put, the last value wins; a delete drops what was put
 // before it), then the chain part's puts that are fact keys (an owed note is none).
 func factsOf(set string, ops []keyOp, chain []store.KV) []fact {
 	var puts []store.KV
 	at := map[string]int{}
 	for _, op := range ops {
 		switch {
-		case op.clear:
-			puts, at = nil, map[string]int{}
 		case op.del:
 			if i, ok := at[string(op.k)]; ok {
 				puts[i].Key = nil

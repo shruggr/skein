@@ -266,5 +266,3 @@ func (s *source) Key([]byte) ([]byte, bool, error)                   { return ni
 func (s *source) Keys([]byte, []byte, int, bool) ([]store.KV, error) { return nil, nil }
 func (s *source) PutKey([]byte, []byte) error                        { return ErrReadOnly }
 func (s *source) DeleteKey([]byte) error                             { return ErrReadOnly }
-func (s *source) ClearKeys() error                                   { return ErrReadOnly }
-func (s *source) Replay() error                                      { return ErrReadOnly }

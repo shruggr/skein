@@ -18,10 +18,9 @@
 // cannot both win. A stale expected → ErrPointerMoved, and nothing of that batch is written.
 //
 // The index operations (plan-facts-index R-b): each set also has ordered KEYS of its own (the
-// kernel's index), read by Key and Keys and written by PutKey, DeleteKey and ClearKeys. Reads read
+// kernel's index), read by Key and Keys and written by PutKey and DeleteKey. Reads read
 // the committed keys (a view: at its snapshot), never the open batch; writes go into the open batch
-// (outside one: ErrNoBatch) and land with it, all or nothing. ClearKeys clears the set's keys only:
-// never a block, a membership or a pointer.
+// (outside one: ErrNoBatch) and land with it, all or nothing.
 //
 // A view reads its pointers and keys from one snapshot of the engine, taken at its first pointer or
 // key read and released by Close; blocks need none (they never change). It reads the database as it
@@ -43,7 +42,7 @@
 // FACTS (the kernel's events layout, kernel-zig/src/index.zig Map.events): a key
 // `v ‖ name ‖ 0x00 ‖ version` is a version of the fact `name`, in a set's keys and in the chain
 // area's alike; a fact's keys are only ever added (a version is never changed or deleted, but by a
-// whole set's ClearKeys or DeleteSet). A commit's HOLDS are per fact (plan-chain-instance.md
+// whole set's DeleteSet). A commit's HOLDS are per fact (plan-chain-instance.md
 // section 8): exclusive on each fact it writes (its batch's keys, its chain part's puts and
 // deletes), shared on each fact it only relied on (a Range of another source inside one fact, a
 // chain condition it does not write), from its compare through its synced write. So no other write
@@ -58,18 +57,11 @@
 // after its holds are taken and its compares and chain conditions have passed, before its batch is
 // written; a refused save, and a commit that puts no fact, takes none. In the same batch as its facts
 // it writes one ENTRY per fact version it puts — the set's fact keys in put order, then its chain
-// part's fact keys in order; nothing for a delete, a put the same batch deleted or cleared again, or
+// part's fact keys in order; nothing for a delete, a put the same batch deleted again, or
 // a key that is no fact's (the chain's owed notes) — and, for each set fact whose name starts with
 // SrvPrefix, a NAME KEY naming the set (Holders). Entries and name keys are permanent: nothing
 // deletes them, DeleteSet leaves them. Numbers start at 1; an open continues after the highest
 // stored. Taking a number is a short lock on the counter: no save waits on another save's write.
-//
-// A REPLAY (plan-host-events.md section 11) is no save: a set writer's batch the kernel marked with
-// Replay, a write of a rebuild of the set's index from its log (the clearing write, and each entry
-// indexed and processed again). Its facts were saved, numbered and reported when first written, and
-// their entries and name keys are permanent. It is committed as any batch (its pointer compares,
-// read compares and per-fact holds the same) and takes no number, writes no entry and no name key,
-// is not reported and leaves Low as it is.
 //
 // A number is IN FLIGHT from its taking until its save is decided: written and then reported
 // (OnSave), or failed (nothing reported; a failed write fails every later write, so nothing is
@@ -266,9 +258,6 @@ type Store interface {
 	// Commit writes the whole batch or nothing: nil; ErrPointerMoved; another error. Synced when a
 	// pointer moves or a key changes, unsynced otherwise. No batch, or an empty one: nil.
 	Commit() error
-	// Replay marks the open batch a replay (the package comment's THE SAVE INDEX): its Commit counts
-	// no save of it. Outside a batch: ErrNoBatch; a view: ErrReadOnly. Begin and Rollback unmark.
-	Replay() error
 
 	// Key: the set's index key k as committed (a view: at its snapshot); never the open batch.
 	Key(k []byte) (v []byte, ok bool, err error)
@@ -279,9 +268,6 @@ type Store interface {
 	PutKey(k, v []byte) error
 	// DeleteKey deletes k in the open batch (an absent key: nothing).
 	DeleteKey(k []byte) error
-	// ClearKeys deletes every index key of the set in the open batch (puts after it in the batch
-	// stay). Blocks, memberships and pointers are untouched.
-	ClearKeys() error
 }
 
 // View is a read-only store id whose pointers and keys stay at one snapshot of its set.

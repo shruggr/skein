@@ -24,14 +24,13 @@
 //   skein_put_block(cid, n, bytes, n) → 0 | < 0     a block, checked against its CID (the loader's pre-fill;
 //                                                   written at once, in a write of its own)
 //   skein_get_block(cid, n) → n | -1                a block's bytes
-//   skein_start() → n                               catch up the log's entries beyond the latest step's,
-//                                                   then run what the latest step leaves due; once per
+//   skein_start() → n                               run what the latest step leaves due; once per
 //                                                   instance per host process
 //   skein_drain() → n                               run what the latest step leaves due (write 2)
 //   skein_state() → n                               dag-cbor {log}
 //   skein_call(frame, n) → n                        an op: {op, v} → {ok} | {error, rejected?} — tip get put has
 //                                                   putblock append head genesis routes check commit call
-//                                                   state rebuild (kernel-zig/README.md, "The host surface")
+//                                                   state (kernel-zig/README.md, "The host surface")
 //   skein_boot(src, dst, args, n) → n | < 0         WP-K6b: an instance made from a tree of files (A6): the
 //                                                   files' git blobs in store `src`, the new instance's store
 //                                                   `dst` (no `log` pointer); args dag-cbor {image, apps,
@@ -377,7 +376,7 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     }
     // K24: the genesis entry only, as the log's first (scheduler.zig appendGenesis); the rest is CHECK and COMMIT's.
     // WP-K2: after a failed write, the ops that write answer it until the kernel is closed.
-    if (r.failed) |err| for ([_][]const u8{ "append", "start", "drain", "rebuild" }) |w| {
+    if (r.failed) |err| for ([_][]const u8{ "append", "start", "drain" }) |w| {
         if (eq(u8, op, w)) return replyFailed(a, err);
     };
     // Entry 0 appended with its commit step (write 1), then its genesis step run (write 2), as boot
@@ -414,9 +413,8 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         return reply(a, null, out.invalid, null);
     }
     if (eq(u8, op, "start")) {
-        // Once per instance per host process (scheduler.zig start): the log's entries beyond the
-        // latest step's caught up, one write each (a rebuild cut off), and what the latest step
-        // leaves due run, till nothing is due (WP-K1: the writer open does neither).
+        // Once per instance per host process (scheduler.zig start): what the latest step leaves
+        // due run, till nothing is due (WP-K1: the writer open does not).
         r.start() catch |err| {
             if (r.failed != null) return replyFailed(a, err);
             return err;
@@ -427,18 +425,6 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         r.kick();
         if (r.failed) |err| return replyFailed(a, err);
         return reply(a, .null, null, null);
-    }
-    if (eq(u8, op, "rebuild")) {
-        // R-c4: the index rebuilt from the log (the writer's; a store in this format with a log):
-        // what is due run first (ordinary writes), the keys cleared in one write, then the log's
-        // entries from `log` back by `prev`, one write each (scheduler.zig kick, catchUpOne).
-        session.rebuild(se) catch |err| {
-            if (se.rt.failed != null) return replyFailed(a, err);
-            return err;
-        };
-        var m = cbor.MapBuilder.init(a);
-        try m.put("log", cbor.optCid(try s.logTip(a)) orelse .null);
-        return reply(a, m.value(), null, null);
     }
     if (eq(u8, op, "call")) {
         // The kernel's `call` (#40): {program: <cid>, fn, arg, caller?, now} → {ok, result | error, fuel}.

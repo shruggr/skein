@@ -641,74 +641,6 @@ func TestThousandsLeaveNothing(t *testing.T) {
 	})
 }
 
-// Rebuild (plan-facts-index R-c4) on Pebble through the pool: an instance built commit by commit and
-// the same instance after Rebuild hold the same keys and pointers; nothing is reported again (its
-// writes are a replay, plan-host-events.md section 11).
-func TestRebuild(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		s := pebbleStore(t)
-		p, rec := newPool(t, e, s, Config{})
-		makeInstance(t, p, "a")
-		for i := 0; i < 3; i++ {
-			commit(t, p, "a", "/ping")
-			commit(t, p, "a", "/c")
-		}
-		want := dump(t, s, "a")
-		reported := len(rec.of("a"))
-		st, done := stateOf(t, p, "a"), processed(t, p, "a")
-		if err := p.Rebuild(context.Background(), "a"); err != nil {
-			t.Fatal(err)
-		}
-		if got := dump(t, s, "a"); got != want {
-			t.Fatalf("rebuilt:\n%s\nbuilt commit by commit:\n%s", got, want)
-		}
-		if got := len(rec.of("a")) - reported; got != 0 {
-			t.Fatalf("a rebuild reported %d facts again", got)
-		}
-		if got := stateOf(t, p, "a"); !got["log"].(cid.Cid).Equals(st["log"].(cid.Cid)) || processed(t, p, "a") != done {
-			t.Fatalf("%v (processed %d), want %v (processed %d)", got, processed(t, p, "a"), st, done)
-		}
-		commit(t, p, "a", "/c") // the instance goes on
-	})
-}
-
-// Recover: a rebuild cut off after its clear (its next write fails) is finished by a new pool's
-// Recover (the start's catch-up): the same keys as before the rebuild; nothing reported, by the
-// rebuild or by its catch-up (a replay, plan-host-events.md section 11).
-func TestRecover(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		s := pebbleStore(t)
-		f := &faulty{Engine: s}
-		p, rec1 := newPool(t, e, f, Config{})
-		makeInstance(t, p, "a")
-		commit(t, p, "a", "/ping")
-		commit(t, p, "a", "/c")
-		want, reported := dump(t, s, "a"), len(rec1.of("a"))
-		f.set(failNth("a", 2, 1, errDisk), nil) // the clear's write lands; the first entry's fails
-		if err := p.Rebuild(context.Background(), "a"); err == nil {
-			t.Fatal("the rebuild did not fail")
-		}
-		f.set(nil, nil)
-		if dump(t, s, "a") == want {
-			t.Fatal("nothing was cleared")
-		}
-		if got := len(rec1.of("a")) - reported; got != 0 {
-			t.Fatalf("the rebuild reported %d facts", got)
-		}
-		p.Close()
-		p2, rec := newPool(t, e, s, Config{})
-		if err := p2.Recover(context.Background(), "a"); err != nil {
-			t.Fatal(err)
-		}
-		if got := dump(t, s, "a"); got != want {
-			t.Fatalf("recovered:\n%s\nbefore:\n%s", got, want)
-		}
-		if got := len(rec.of("a")); got != 0 {
-			t.Fatalf("the catch-up reported %d facts", got)
-		}
-	})
-}
-
 // A panic in fn: raised to the caller; the kernel discarded; the instance's next job runs.
 func TestPanic(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -770,7 +702,7 @@ func TestMisuse(t *testing.T) {
 		makeInstance(t, p, "a")
 		var kw *Writer
 		p.Job(context.Background(), "a", func(w *Writer) error {
-			for _, op := range []string{"commit", "start", "drain", "rebuild"} {
+			for _, op := range []string{"commit", "start", "drain"} {
 				if _, err := w.Op(op, nil); err == nil {
 					t.Errorf("Op(%q) allowed", op)
 				}

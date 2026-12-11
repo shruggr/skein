@@ -38,7 +38,6 @@ const shim = struct {
     /// Into the open batch: 0, or < 0 (no batch, or a read-only store).
     extern "skein_store" fn key_put(store: u32, key: [*]const u8, key_len: usize, value: [*]const u8, value_len: usize) i32;
     extern "skein_store" fn key_del(store: u32, key: [*]const u8, key_len: usize) i32;
-    extern "skein_store" fn key_clear(store: u32) i32;
     /// The chain slice (the one read): a read-only store id over another source — another instance
     /// by its handle, or `chain` (I-4: through that source's gate) — read with get, has, key_get,
     /// key_range and take; < 0: no such source. No close: the host keeps it.
@@ -47,12 +46,6 @@ const shim = struct {
     /// the store's conditions and puts in the chain area, committed with the batch. 0, or < 0 refused.
     /// The host refuses (commit -1) a batch carrying one that does not move `log`.
     extern "skein_store" fn chain_part(store: u32, part: [*]const u8, part_len: usize) i32;
-    /// The open batch marked a replay (plan-host-events.md section 11): a write of a rebuild (its
-    /// clearing write; each entry it indexes and processes again; one finished by the next writer).
-    /// Called before its commit, which then writes it as any batch, its compares and holds the same,
-    /// but counts no save of it: no number, no save index entry, no name key, nothing reported. An
-    /// ordinary write is never marked. 0, or < 0 (no batch, or a read-only store).
-    extern "skein_store" fn replay(store: u32) i32;
     /// A read of the store's own keys the open batch relies on: the keys in [lo, hi) (hi_len 0: no
     /// upper bound), in key order or reverse (reverse 1), at most `limit` (0: all), that found the
     /// keys at `got` (rows u32le klen ‖ key, as `key_range` frames them, without values; got_len 0:
@@ -116,16 +109,10 @@ pub const WasmStore = struct {
         .keyRange = keyRangeFn,
         .keyPut = keyPutFn,
         .keyDel = keyDelFn,
-        .keyClear = keyClearFn,
         .source = sourceFn,
         .chainPart = chainPartFn,
-        .replay = replayFn,
         .hold = holdFn,
     };
-
-    fn replayFn(ctx: *anyopaque) anyerror!void {
-        if (shim.replay(self(ctx).id) < 0) return error.Store;
-    }
 
     fn holdFn(ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, got: []const []const u8) anyerror!void {
         const s = self(ctx);
@@ -168,10 +155,8 @@ pub const WasmStore = struct {
         .keyRange = keyRangeFn,
         .keyPut = refusePutFn,
         .keyDel = refuseDelFn,
-        .keyClear = refuseFn,
         .source = noSourceFn,
         .chainPart = refusePartFn,
-        .replay = refuseFn,
         .hold = refuseHoldFn,
     };
     fn refuseHoldFn(_: *anyopaque, _: []const u8, _: ?[]const u8, _: usize, _: bool, _: []const []const u8) anyerror!void {
@@ -234,9 +219,6 @@ pub const WasmStore = struct {
     }
     fn keyDelFn(ctx: *anyopaque, key: []const u8) anyerror!void {
         if (shim.key_del(self(ctx).id, key.ptr, key.len) < 0) return error.Store;
-    }
-    fn keyClearFn(ctx: *anyopaque) anyerror!void {
-        if (shim.key_clear(self(ctx).id) < 0) return error.Store;
     }
 
     fn self(ctx: *anyopaque) *WasmStore {

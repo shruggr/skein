@@ -18,9 +18,8 @@ vars?, end, fuel, stderr?}` (`request`: a request thread's stored record, copied
 `kernel/thread/<its thread>` at its version (tick, 0), what it stated at (tick, 1), (tick, 2), …;
 the tick is the latest `kernel/step`'s + 1. An end is `{done: <link>}`, `{failed: <link to {kind,
 message}>}`, or `{continue: {wait: [threads], method}}` — `wait: []` is "continue now", and `from:
-"door"` waits for an answer from outside. COMMIT first runs what is due (the log's entries beyond
-the latest step's entry, a rebuild cut off, and a latest step that ends "continue now"), and appends
-only when nothing is. Then WRITE 1: the blocks and the entry saved alone at the next slot, with its
+"door"` waits for an answer from outside. COMMIT first runs what is due (a latest step that ends "continue now"),
+and appends only when nothing is. Then WRITE 1: the blocks and the entry saved alone at the next slot, with its
 transaction and its COMMIT STEP (method `kernel.commit`: it states `kernel/request/<route>`, a
 signed request's `kernel/unique/<key>`, a ping's `kernel/taken/<source>/<fact>/<route>`, and ends
 "continue now" naming the handler's method — or, an answer to a waiting thread, that thread's next
@@ -390,23 +389,17 @@ A thread's state is its latest `kernel/thread/<T>`; the instance's clock is the 
 `kernel/step`'s tick; nothing takes a tick without a step.
 
 Keys: numbers 8-byte big-endian with the sign bit flipped; binary CIDs (prefix-free, so
-concatenations split); strings uvarint-length-prefixed. The keys are a function of the log: a
-replay and a rebuild hold the same keys as the index kept up to date entry by entry.
+concatenations split); strings uvarint-length-prefixed. The keys are a function of the log.
 
 **Commits.** Each write is one batch: its blocks, its index keys, the hold of the one guard (the
 latest `kernel/step` it loaded), and — write 1 only — the move of `log`, all or nothing. Write 1
 saves the entry with its commit step; write 2 saves what that left due. A crash between them leaves
 the commit step's processing due, which the next writer runs, in an ordinary write (same CIDs). An
-entry the log holds with no steps yet (a rebuild's) is caught up in one write: its commit step and
-what it leaves due together, a replay. A kick works until nothing is due: the latest step's entry is
-the log's tip and the latest step does not end "continue now".
+entry and its commit step are always saved together, so no entry of the log is ever without its
+steps. A kick works until nothing is due: the latest step does not end "continue now".
 
 **Older stores.** A store in any other format than this kernel's is refused; nothing is imported
-or migrated. **Rebuild**: one write clears the keys (leaving `log`), then the log's entries, from
-`log` back by `prev`, are committed and processed again, one write each (its commit step and all
-it leaves due together: the entry is saved already), each marked a replay; cut off midway, the next
-writer's first kick carries on. A rebuild first runs what is due, in ordinary writes, as COMMIT
-does.
+or migrated. There is no rebuild of the index from the log and no replay write.
 
 ### Headers (plan-facts-index step 3)
 

@@ -254,11 +254,9 @@ func runNotes(t *testing.T, eng Engine) {
 		_, err := relying(t, writer(t, e, "a"), nil, "a one", r)
 		wantOwnRefused(t, err)
 		r = own(t, e, "a", lo, hi)
-		w := writer(t, e, "a") // x/c gone: the keys cleared, x/a and x/b put back as they were
+		w := writer(t, e, "a") // x/c gone: x/a and x/b as they were
 		must(t, w.Begin())
-		must(t, w.ClearKeys())
-		must(t, w.PutKey([]byte(fk("x/a", "1")), []byte("a1")))
-		must(t, w.PutKey([]byte(fk("x/b", "1")), []byte("b1")))
+		must(t, w.DeleteKey([]byte(fk("x/c", "1"))))
 		must(t, w.Commit())
 		_, err = relying(t, writer(t, e, "a"), nil, "a one", r)
 		wantOwnRefused(t, err)

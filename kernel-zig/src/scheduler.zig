@@ -241,9 +241,6 @@ pub const Runtime = struct {
     /// (nothing of it written); from then on this runtime writes nothing more — `kick` does nothing,
     /// and COMMIT (and the host's start, drain and append) answer it until the kernel is closed.
     failed: ?anyerror = null,
-    /// This write catches up a log entry (catchUpOne): the log's own, committed and processed once
-    /// already — marked a replay to the store (plan-host-events.md section 11).
-    replaying: bool = false,
 
     stepping: std.StringHashMap(void),
 
@@ -351,16 +348,14 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ lifecycle
 
-    /// The genesis, read from the first step's entry; none while there is no step (no log yet, or a
-    /// rebuild cut off after its clear): the genesis's own step (kernel.genesis) sets it.
+    /// The genesis, read from the first step's entry; none while there is no step (no log yet): the genesis's own step (kernel.genesis) sets it.
     pub fn loadGenesis(rt: *Runtime) !void {
         if (rt.genesis != null) return;
         if ((try rt.store.latestStep(rt.life.allocator())) == null) return;
         rt.genesis = try logm.genesisOf(rt.life.allocator(), rt.store);
     }
 
-    /// Start-up (plan 2.9): kick — the log's entries beyond the latest step's (a rebuild cut off)
-    /// committed and processed, what the latest step leaves due run — and then nothing is due
+    /// Start-up (plan 2.9): kick — what the latest step leaves due run — and then nothing is due
     /// (settled: asserted, error.Due).
     pub fn start(rt: *Runtime) !void {
         var arena = std.heap.ArenaAllocator.init(rt.gpa);
@@ -1055,8 +1050,7 @@ pub const Runtime = struct {
     /// between them (the host is the kernel's one driver, as it is for the genesis).
     pub fn commit(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
         if (rt.failed) |err| return .{ .failed = .{ .err = err } };
-        // What is due runs first (base 2.2 step 3) — the log's own entries beyond the latest step's
-        // (a rebuild cut off) committed and processed, what the latest step leaves due run — then
+        // What is due runs first (base 2.2 step 3) — what the latest step leaves due run — then
         // nothing is: the commit asserts it (settled), and a breach fails (never built around).
         // WP-K2: a leftover's write failed: nothing of this COMMIT is in the log.
         rt.kick();
@@ -1457,64 +1451,25 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ the loop
 
-    /// What is due runs, until nothing is (nothingDue): one loop. Each round, by what the store
-    /// holds: the log ahead of its steps (a rebuild cut off, or under way) — the first entry behind
-    /// is caught up (catchUpOne: one write, a replay); else what the latest step leaves due runs
-    /// (processDue: an entry whose write 2 did not land, an ordinary write). A write the guard
-    /// refused (another writer stepped first) is dropped, the position taken in again, and the loop
-    /// goes round. It ends when nothing is due, or stopped, or failed.
+    /// What is due runs, until nothing is (nothingDue): one loop. Each round, what the latest step
+    /// leaves due runs (processDue: an entry whose write 2 did not land, an ordinary write). A write
+    /// the guard refused (another writer stepped first) is dropped, the position taken in again,
+    /// and the loop goes round. It ends when nothing is due, or stopped, or failed.
     pub fn kick(rt: *Runtime) void {
         if (!rt.started or rt.stopped or rt.failed != null or rt.draining) return;
         while (rt.failed == null and !rt.stopped) {
-            var arena = std.heap.ArenaAllocator.init(rt.gpa);
-            defer arena.deinit();
-            const a = arena.allocator();
             // The genesis, once a step is there (the position taken in may hold its step now).
             rt.loadGenesis() catch |err| {
                 rt.failed = err;
                 return;
             };
-            const entries = rt.behind(a) catch |err| {
-                rt.failed = err;
-                return;
-            };
-            if (entries.len > 0) {
-                rt.catchUpOne(a, entries[0]);
-            } else if (!rt.processDue()) return; // nothing is due
+            if (!rt.processDue()) return; // nothing is due
             if (rt.failed != null and !rt.lostGuard()) return;
         }
     }
 
-    /// One caught-up entry, ONE write: a log entry with no steps yet (saved already, so design 2c's
-    /// write 1 has nothing to save alone) — its commit step and everything that step leaves due (the
-    /// handler's step, every step it sets off, the hearing), as they ran when it was first
-    /// committed: the same steps, ticks and keys. The log's own entry, committed and processed once
-    /// already: the write is a replay (`replaying`: the store numbers and reports none of it,
-    /// plan-host-events.md section 11) and nothing is answered.
-    fn catchUpOne(rt: *Runtime, a: std.mem.Allocator, entry: []const u8) void {
-        rt.replaying = true;
-        defer rt.replaying = false;
-        rt.draining = true;
-        last_error = "";
-        rt.catchUpWrite(a, entry) catch |err| {
-            rt.say("runtime: {s}", .{rt.errText(err)});
-            rt.failed = err;
-        };
-        rt.draining = false;
-        rt.save();
-    }
-
-    fn catchUpWrite(rt: *Runtime, a: std.mem.Allocator, entry: []const u8) !void {
-        _ = try rt.commitStep(a, entry, try rt.getOrNotFound(a, entry));
-        // What the commit step leaves due, as write 2 runs it (processDue): the thread its end
-        // names, every step that sets off, the hearing.
-        if (try rt.dueStep(a)) |due| try rt.runDue(a, due);
-    }
-
-    /// Nothing is due: (a) the latest step's entry (`in`) is the log's tip — no log and no step:
-    /// nothing either (behind) — and (b) the latest step does not end "continue now" (dueStep).
+    /// Nothing is due: the latest step does not end "continue now" (dueStep).
     fn nothingDue(rt: *Runtime, a: std.mem.Allocator) !bool {
-        if ((try rt.behind(a)).len > 0) return false;
         return (try rt.dueStep(a)) == null;
     }
 
@@ -1584,11 +1539,10 @@ pub const Runtime = struct {
         return .{ .cid = ic, .e = try rt.getOrNotFound(a, ic) };
     }
 
-    /// The write's end: committed (a rebuild's marked a replay); or (a failure, kept in `failed`, a
+    /// The write's end: committed; or (a failure, kept in `failed`, a
     /// condition lost, or a pointer another writer moved first) rolled back, nothing of it stated or
     /// answered.
     fn save(rt: *Runtime) void {
-        if (rt.replaying) rt.store.replay();
         if (rt.failed == null) rt.store.commit() catch |err| {
             rt.failed = err;
         };
@@ -1616,28 +1570,6 @@ pub const Runtime = struct {
             return false;
         };
         return true;
-    }
-
-    /// The log's entries after the latest step's entry, from `log` back by `prev`, in log order
-    /// (none: the latest step's entry is the log's tip).
-    fn behind(rt: *Runtime, a: std.mem.Allocator) ![]const []const u8 {
-        const tip = (try rt.store.logTip(a)) orelse return &.{};
-        const upto: ?[]const u8 = if (try rt.store.latestStep(a)) |l| Value.cidOf((try rt.getOrNotFound(a, l.cid)).get("in")) else null;
-        var list = std.array_list.Managed([]const u8).init(a);
-        var c: []const u8 = tip;
-        while (true) {
-            if (upto) |u| if (std.mem.eql(u8, c, u)) break;
-            try list.append(c);
-            const e = try rt.getOrNotFound(a, c);
-            const prev = e.get("prev") orelse return error.BadLog;
-            if (prev == .null) {
-                if (upto != null) return error.BadLog; // the log and the steps part ways
-                break;
-            }
-            c = Value.cidOf(prev) orelse return error.BadLog;
-        }
-        std.mem.reverse([]const u8, list.items);
-        return list.items;
     }
 
     // The message of the error the entry being processed failed with.

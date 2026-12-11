@@ -239,8 +239,6 @@ func Run(t *testing.T, eng Engine) {
 			"Commit":     v.Commit(),
 			"PutKey":     v.PutKey([]byte("k"), d),
 			"DeleteKey":  v.DeleteKey([]byte("k")),
-			"ClearKeys":  v.ClearKeys(),
-			"Replay":     v.Replay(),
 		} {
 			if !errors.Is(err, store.ErrReadOnly) {
 				t.Fatalf("a view's %s: %v, want ErrReadOnly", name, err)
@@ -451,7 +449,6 @@ func Run(t *testing.T, eng Engine) {
 		for name, err := range map[string]error{
 			"PutKey":    w.PutKey([]byte("k"), []byte("v")),
 			"DeleteKey": w.DeleteKey([]byte("k")),
-			"ClearKeys": w.ClearKeys(),
 		} {
 			if !errors.Is(err, store.ErrNoBatch) {
 				t.Fatalf("%s outside a batch: %v, want ErrNoBatch", name, err)
@@ -501,7 +498,6 @@ func Run(t *testing.T, eng Engine) {
 		must(t, w.Begin())
 		must(t, w.PutKey([]byte("a2"), []byte("rolled")))
 		must(t, w.DeleteKey([]byte("a1")))
-		must(t, w.ClearKeys())
 		must(t, w.Rollback())
 		wantKeys(t, w, nil, nil, 0, false, "a1=va1 a2=va2 b1=vb1")
 		must(t, w.Begin())
@@ -511,16 +507,11 @@ func Run(t *testing.T, eng Engine) {
 		must(t, w.PutKey([]byte("b1"), []byte("again")))
 		must(t, w.Commit())
 		wantKeys(t, w, nil, nil, 0, false, "a2=va2 b1=again")
-		must(t, w.Begin())
-		must(t, w.ClearKeys())
-		must(t, w.PutKey([]byte("e"), []byte("8")))
-		must(t, w.Commit())
-		wantKeys(t, w, nil, nil, 0, false, "e=8")
 		wantKeys(t, other, nil, nil, 0, false, "a1=other")
 		wantKeys(t, writer(t, e, "abc"), nil, nil, 0, false, "")
 	})
 
-	t.Run("keys: a refused pointer move drops its batch's keys; a clear leaves blocks and pointers", func(t *testing.T) {
+	t.Run("keys: a refused pointer move drops its batch's keys", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		w := writer(t, e, "a")
@@ -537,11 +528,6 @@ func Run(t *testing.T, eng Engine) {
 			t.Fatalf("commit: %v, want ErrPointerMoved", err)
 		}
 		wantKeys(t, w, nil, nil, 0, false, "f=9")
-		must(t, w.Begin())
-		must(t, w.ClearKeys())
-		must(t, w.SetPointer("log", p1, p1))
-		must(t, w.Commit())
-		wantKeys(t, w, nil, nil, 0, false, "")
 		wantPtr(t, w, "log", p1)
 		wantGet(t, w, p1, d1)
 	})
@@ -565,16 +551,13 @@ func Run(t *testing.T, eng Engine) {
 		must(t, w.DeleteKey([]byte("k1")))
 		must(t, w.SetPointer("log", p2, p1))
 		must(t, w.Commit())
-		must(t, w.Begin())
-		must(t, w.ClearKeys())
-		must(t, w.Commit())
 		wantKeys(t, v, nil, nil, 0, false, "k1=1 k2=2")
 		wantPtr(t, v, "log", p1)
-		wantKeys(t, w, nil, nil, 0, false, "")
+		wantKeys(t, w, nil, nil, 0, false, "k2=2 k3=3")
 		wantPtr(t, w, "log", p2)
 		v2 := view(t, e, "a")
 		defer v2.Close()
-		wantKeys(t, v2, nil, nil, 0, false, "")
+		wantKeys(t, v2, nil, nil, 0, false, "k2=2 k3=3")
 		wantPtr(t, v2, "log", p2)
 		must(t, v.Close())
 	})

@@ -59,8 +59,7 @@
 // across a write. A save takes its number with its holds taken and every compare passed, puts its
 // entries and name keys into its own batch, commits it (synced), then, on success, reports it and
 // only then lets the number leave flight; on a failed commit the number leaves flight unreported.
-// Open continues the counter after the last entry's number (the last `n` key: one seek). A replay
-// (store.go) goes the same path to its synced commit and takes no number.
+// Open continues the counter after the last entry's number (the last `n` key: one seek).
 //
 // Open: Pebble reads the MANIFEST and replays only the WALs not yet flushed (at most
 // MemTableStopWritesThreshold memtables of MemTableSize: about 8 MB here); no compaction is waited
@@ -422,8 +421,6 @@ func (v *view) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) 
 
 func (v *view) PutKey([]byte, []byte) error { return store.ErrReadOnly }
 func (v *view) DeleteKey([]byte) error      { return store.ErrReadOnly }
-func (v *view) ClearKeys() error            { return store.ErrReadOnly }
-func (v *view) Replay() error               { return store.ErrReadOnly }
 
 func (v *view) Get(cid []byte) ([]byte, bool, error) { return v.get(dbGetter{v.e.db}, cid) }
 func (v *view) Has(cid []byte) (bool, error)         { return v.holds(dbGetter{v.e.db}, cid) }
@@ -451,17 +448,16 @@ type move struct {
 // writer: a store id that writes its set. One goroutine at a time.
 type writer struct {
 	reader
-	tx     *pebble.Batch
-	moves  map[string]*move
-	order  []string
-	bad    bool            // a second SetPointer of a name did not expect the batch's own value
-	keyed  bool            // the batch changes index keys
-	chain  store.ChainPart // the chain part (store.Conditional), checked and written at Commit
-	reads  []store.Range   // the reads relied on (store.Conditional), checked at Commit
-	facts  map[string]bool // the set's facts the batch writes (by key prefix): held exclusive at Commit
-	puts   []store.KV      // the fact keys the batch puts, in put order (the save index); Key nil: deleted again
-	putAt  map[string]int  // a fact key in puts → its place
-	replay bool            // the batch is a replay (Replay): no save of it is counted
+	tx    *pebble.Batch
+	moves map[string]*move
+	order []string
+	bad   bool            // a second SetPointer of a name did not expect the batch's own value
+	keyed bool            // the batch changes index keys
+	chain store.ChainPart // the chain part (store.Conditional), checked and written at Commit
+	reads []store.Range   // the reads relied on (store.Conditional), checked at Commit
+	facts map[string]bool // the set's facts the batch writes (by key prefix): held exclusive at Commit
+	puts  []store.KV      // the fact keys the batch puts, in put order (the save index); Key nil: deleted again
+	putAt map[string]int  // a fact key in puts → its place
 }
 
 // putFact: the batch puts key k; a fact's key keeps the place of its first put (the last value wins).
@@ -568,16 +564,6 @@ func (w *writer) DeleteKey(k []byte) error {
 	return w.tx.Delete(indexKey(w.set, k), nil)
 }
 
-func (w *writer) ClearKeys() error {
-	if w.tx == nil {
-		return store.ErrNoBatch
-	}
-	w.keyed = true
-	w.puts, w.putAt = nil, nil
-	p := key('x', []byte(w.set), sep)
-	return w.tx.DeleteRange(p, succ(p), nil)
-}
-
 func (w *writer) Begin() error {
 	w.Rollback()
 	w.tx = w.e.db.NewIndexedBatch()
@@ -589,16 +575,7 @@ func (w *writer) Rollback() error {
 		w.tx.Close()
 	}
 	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts = nil, nil, nil, false, false, store.ChainPart{}, nil, nil
-	w.puts, w.putAt, w.replay = nil, nil, false
-	return nil
-}
-
-// Replay: store.Store.
-func (w *writer) Replay() error {
-	if w.tx == nil {
-		return store.ErrNoBatch
-	}
-	w.replay = true
+	w.puts, w.putAt = nil, nil
 	return nil
 }
 
@@ -662,9 +639,9 @@ func (w *writer) SetPointer(name string, cid, expected []byte) error {
 }
 
 func (w *writer) Commit() error {
-	t, moves, order, bad, keyed, part, holds, facts, puts, replay := w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts, w.puts, w.replay
+	t, moves, order, bad, keyed, part, holds, facts, puts := w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts, w.puts
 	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts = nil, nil, nil, false, false, store.ChainPart{}, nil, nil
-	w.puts, w.putAt, w.replay = nil, nil, false
+	w.puts, w.putAt = nil, nil
 	if t == nil {
 		return nil
 	}
@@ -722,10 +699,6 @@ func (w *writer) Commit() error {
 		if err := w.e.addChain(t, part); err != nil {
 			return err
 		}
-	}
-	if replay {
-		// A replay: written as any batch, no save of it counted.
-		return t.Commit(pebble.Sync)
 	}
 	return w.e.save(t, factsOf(w.set, puts, part.Puts))
 }
@@ -999,8 +972,6 @@ func (v *chainView) Commit() error                           { return store.ErrR
 func (v *chainView) SetPointer(string, []byte, []byte) error { return store.ErrReadOnly }
 func (v *chainView) PutKey([]byte, []byte) error             { return store.ErrReadOnly }
 func (v *chainView) DeleteKey([]byte) error                  { return store.ErrReadOnly }
-func (v *chainView) ClearKeys() error                        { return store.ErrReadOnly }
-func (v *chainView) Replay() error                           { return store.ErrReadOnly }
 
 // Record: a host record's committed value.
 func (e *Engine) Record(k []byte) ([]byte, bool, error) {

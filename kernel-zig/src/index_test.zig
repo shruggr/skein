@@ -1,6 +1,6 @@
 // index.zig over an in-memory backend: the steps (stage
 // S2: each stated under `kernel/step` and `kernel/thread/<T>`, its statements beside it), the two
-// writes, the one guard, a write's own reads, and a rebuild that comes to the same keys.
+// writes, the one guard, and a write's own reads.
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -77,9 +77,6 @@ const Mem = struct {
     fn keyDel(ctx: *anyopaque, key: []const u8) anyerror!void {
         return self(ctx).keys.del(key);
     }
-    fn keyClear(ctx: *anyopaque) anyerror!void {
-        return self(ctx).keys.clear();
-    }
     fn pointer(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
         const p = self(ctx).ptrs.get(name) orelse return null;
         return try a.dupe(u8, p);
@@ -97,8 +94,7 @@ const Mem = struct {
         }
         try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = noSource, .chainPart = noTx, .replay = noReplay, .hold = hold };
-    fn noReplay(_: *anyopaque) anyerror!void {}
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .source = noSource, .chainPart = noTx, .hold = hold };
     fn hold(ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, got: []const []const u8) anyerror!void {
         return self(ctx).keys.hold(lo, hi, limit, reverse, got);
     }
@@ -623,61 +619,6 @@ test "index: a write's own reads — the overlay over the store's keys: a put, r
     s.rollback();
     try std.testing.expectEqual(@as(usize, 5), (try s.events(a, .{ .name = "x/a" })).len);
     try std.testing.expectEqualSlices(u8, vs[4], (try s.events(a, .{ .name = "x/a", .latest = true }))[0].record);
-}
-
-test "index (stage S2): rebuildStart clears the keys in one write, `log` kept, no step held; the entries' steps stated again, each write its own, come to the same keys; a writer opened midway finds the latest step" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var mem = Mem.init(std.testing.allocator);
-    defer mem.deinit();
-    const ix = try index.Index.init(std.testing.allocator, mem.backend(), false);
-    defer ix.deinit();
-    const s = ix.store();
-    var prev: Value = .null;
-    var n: i64 = 0;
-    const t = try putV(s, a, try thread(a, 1, "x"));
-    var es: [3][]const u8 = undefined;
-    var vs: [3][]u8 = undefined;
-    for (&es, &vs, 0..) |*e, *v, i| {
-        v.* = try putV(s, a, try evRec(a, "n", @intCast(i)));
-        e.* = try plainEntry(a, s, &prev, &n, if (i == 0) "e0" else if (i == 1) "e1" else "e2");
-        _ = try step(a, s, t, e.*, &.{});
-        try s.commit();
-        _ = try step(a, s, t, e.*, &.{item("x/n", v.*)});
-        try s.commit();
-    }
-    const full = try keyDump(a, mem.backend());
-
-    // The rebuild's first write: the keys cleared but `m‖format`; `log` kept, no step.
-    try ix.rebuildStart();
-    try std.testing.expectEqualSlices(u8, es[2], mem.ptr().?);
-    try std.testing.expectEqualStrings("6d666f726d6174 = 181b\n", try keyDump(a, mem.backend()));
-    try std.testing.expect((try s.latestStep(a)) == null);
-    try std.testing.expectEqualSlices(u8, es[2], (try s.logTip(a)).?);
-
-    // Entry 0's two steps stated again (by hand, as the runtime's catch-up would), each its write.
-    _ = try step(a, s, t, es[0], &.{});
-    try s.commit();
-    _ = try step(a, s, t, es[0], &.{item("x/n", vs[0])});
-    try s.commit();
-    try std.testing.expectEqualSlices(u8, es[2], mem.ptr().?);
-
-    // Cut off here: a writer opened now finds the latest step — tick 2, on entry 0.
-    const ix2 = try index.Index.init(std.testing.allocator, mem.backend(), false);
-    defer ix2.deinit();
-    try std.testing.expect(try ix2.load());
-    const l = (try ix2.store().latestStep(a)).?;
-    try std.testing.expectEqual(@as(i64, 2), l.tick);
-    try std.testing.expectEqualSlices(u8, es[0], Value.cidOf((try ix2.store().get(a, l.cid)).?.get("in")).?);
-    for (1..3) |i| {
-        _ = try step(a, ix2.store(), t, es[i], &.{});
-        try ix2.store().commit();
-        _ = try step(a, ix2.store(), t, es[i], &.{item("x/n", vs[i])});
-        try ix2.store().commit();
-    }
-    // The same keys as before the rebuild.
-    try std.testing.expectEqualStrings(full, try keyDump(a, mem.backend()));
 }
 
 test "index (WP-K4): the events read seeks to `after` for one name — the same rows as reading every event of the name, for every `after` and `limit`; paging gives each once" {

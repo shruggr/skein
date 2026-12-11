@@ -195,7 +195,7 @@ func runChain(t *testing.T, eng Engine) {
 		for what, err := range map[string]error{
 			"Put": v.Put([]byte("c"), []byte("d")), "Begin": v.Begin(), "Commit": v.Commit(),
 			"SetPointer": v.SetPointer("p", []byte("c"), nil), "PutKey": v.PutKey([]byte("k"), []byte("v")),
-			"DeleteKey": v.DeleteKey([]byte("k")), "ClearKeys": v.ClearKeys(),
+			"DeleteKey": v.DeleteKey([]byte("k")),
 		} {
 			if !errors.Is(err, store.ErrReadOnly) {
 				t.Fatalf("%s through a chain view: %v", what, err)

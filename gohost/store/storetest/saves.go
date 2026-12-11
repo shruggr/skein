@@ -250,7 +250,7 @@ func runSaves(t *testing.T, eng Engine) {
 		wantLow(t, e, 5)
 	})
 
-	t.Run("saves: inside one batch a fact put twice is one entry at its first place; a delete or a clear drops what it put before", func(t *testing.T) {
+	t.Run("saves: inside one batch a fact put twice is one entry at its first place; a delete drops what it put before", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		r := onSave(t, e)
@@ -268,7 +268,7 @@ func runSaves(t *testing.T, eng Engine) {
 		must(t, w.Begin())
 		must(t, w.Put(c2, d2))
 		must(t, w.PutKey([]byte(fk("x/d", "1")), link(fk("x/d", "1"))))
-		must(t, w.ClearKeys())
+		must(t, w.DeleteKey([]byte(fk("x/d", "1"))))
 		must(t, w.PutKey([]byte(fk("x/e", "1")), link(fk("x/e", "1"))))
 		must(t, w.SetPointer(Pointer, c2, c))
 		must(t, w.Commit())
@@ -341,57 +341,6 @@ func runSaves(t *testing.T, eng Engine) {
 		for _, n := range []string{"kernel/sign/1", "kernel/srvx/1", "kernel/srv", "kernel/srv/sub/chain/c", "kernel/srv/sub/x", "a/other", "kernel/srv/sub/x/f/g"} {
 			wantHolders(t, e, n)
 		}
-	})
-
-	t.Run("saves: a replay puts its fact keys, a kernel/srv/ one among them, and takes no number: no entry, no name key, no report, Low unmoved; its pointer and read compares as any write's; the next save takes the next number", func(t *testing.T) {
-		e := eng.New(t)
-		defer e.Close()
-		r := onSave(t, e)
-		w := writer(t, e, "a")
-		sub := "kernel/srv/sub/x/f"
-		if err := w.Replay(); !errors.Is(err, store.ErrNoBatch) {
-			t.Fatalf("Replay outside a batch: %v", err)
-		}
-		tip, err := saveSet(t, w, nil, "one", store.ChainPart{}, nil, fk("a/f", "1"))
-		must(t, err)
-		stale := readFact(t, e, "b", "b/f", 0, false)
-		putKeys(t, e, "b", fk("b/f", "1"), string(link(fk("b/f", "1")))) // a save of b's: number 2
-		// replay: a rebuild's write: the keys cleared, the facts put again and one under kernel/srv/.
-		replay := func(expected []byte, body string, rs ...store.Range) ([]byte, error) {
-			c, d := blk(body)
-			must(t, w.Begin())
-			must(t, w.Put(c, d))
-			must(t, w.ClearKeys())
-			for _, k := range []string{fk("a/f", "1"), fk(sub, "1")} {
-				must(t, w.PutKey([]byte(k), link(k)))
-			}
-			must(t, w.SetPointer(Pointer, c, expected))
-			must(t, chainer(t, w).Hold(rs...))
-			must(t, w.Replay())
-			return c, w.Commit()
-		}
-		if _, err := replay(nil, "stale pointer"); !errors.Is(err, store.ErrPointerMoved) {
-			t.Fatalf("a replay's stale pointer: %v", err)
-		}
-		_, err = replay(tip, "stale read", stale)
-		wantReadRefused(t, err, "b")
-		wantKey(t, w, fk(sub, "1"), nil)
-		tip, err = replay(tip, "replayed")
-		must(t, err)
-		wantPtr(t, w, Pointer, tip)
-		wantKey(t, w, fk("a/f", "1"), link(fk("a/f", "1")))
-		wantKey(t, w, fk(sub, "1"), link(fk(sub, "1")))
-		want := []string{`1 x a a/f "1"`, `2 x b b/f "1"`}
-		wantLines(t, "the index", indexed(t, e, 0), want...)
-		wantLines(t, "the reports", r.lines(), want...)
-		wantHolders(t, e, sub)
-		wantLow(t, e, 3)
-		_, err = saveSet(t, w, tip, "two", store.ChainPart{}, nil, fk("a/g", "1"))
-		must(t, err)
-		want = append(want, `3 x a a/g "1"`)
-		wantLines(t, "the index", indexed(t, e, 0), want...)
-		wantLines(t, "the reports", r.lines(), want...)
-		wantLow(t, e, 4)
 	})
 
 	t.Run("saves: DeleteSet leaves the set's entries and name keys", func(t *testing.T) {

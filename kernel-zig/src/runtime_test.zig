@@ -70,12 +70,6 @@ const Mem = struct {
     moved_log: bool = false,
     /// Design 2c, test only: the writes committed, counted.
     commits: usize = 0,
-    /// Plan-host-events.md section 11, test only: the open batch is marked a replay
-    /// (skein_store.replay), and the writes committed so marked, counted.
-    replay_open: bool = false,
-    replays: usize = 0,
-    /// Test only: `commits` as the latest write not marked a replay left it (0: none yet).
-    ordinary_last: usize = 0,
     /// Stage S4, test only: the put that follows a put of this block is refused (error.Disk), once.
     refuse_put_after: ?[]const u8 = null,
     refuse_put_armed: bool = false,
@@ -157,13 +151,10 @@ const Mem = struct {
     }
     fn begin(ctx: *anyopaque) anyerror!void {
         self(ctx).keys.begin();
-        self(ctx).replay_open = false;
         self(ctx).moved_log = false;
     }
     fn commit(ctx: *anyopaque) anyerror!void {
         const m = self(ctx);
-        const marked = m.replay_open;
-        m.replay_open = false;
         const moved = m.moved_log;
         m.moved_log = false;
         if (!moved) if (m.refuse_processing) |e| {
@@ -178,16 +169,11 @@ const Mem = struct {
         };
         try m.keys.commit();
         m.commits += 1;
-        if (marked) m.replays += 1 else m.ordinary_last = m.commits;
     }
     fn rollback(ctx: *anyopaque) void {
         self(ctx).keys.rollback();
-        self(ctx).replay_open = false;
         self(ctx).moved_log = false;
         self(ctx).dropTx();
-    }
-    fn replay(ctx: *anyopaque) anyerror!void {
-        self(ctx).replay_open = true;
     }
     fn keyGet(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
         self(ctx).rows += 1;
@@ -203,9 +189,6 @@ const Mem = struct {
     }
     fn keyDel(ctx: *anyopaque, key: []const u8) anyerror!void {
         return self(ctx).keys.del(key);
-    }
-    fn keyClear(ctx: *anyopaque) anyerror!void {
-        return self(ctx).keys.clear();
     }
     fn pointer(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
         const p = self(ctx).ptrs.get(name) orelse return null;
@@ -245,7 +228,7 @@ const Mem = struct {
         }
         try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = source, .chainPart = chainPart, .replay = replay, .hold = hold };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .source = source, .chainPart = chainPart, .hold = hold };
     fn hold(ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, got: []const []const u8) anyerror!void {
         return self(ctx).keys.hold(lo, hi, limit, reverse, got);
     }
@@ -318,7 +301,7 @@ const Snap = struct {
     fn setPointer(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
         return error.ReadOnly;
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = begin, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = begin, .source = noSource, .chainPart = noTx, .replay = begin, .hold = noHold };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = begin, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .source = noSource, .chainPart = noTx, .hold = noHold };
     fn noHold(_: *anyopaque, _: []const u8, _: ?[]const u8, _: usize, _: bool, _: []const []const u8) anyerror!void {
         return error.ReadOnly;
     }
@@ -848,55 +831,6 @@ const World = struct {
         return w.ix.store();
     }
 
-    /// The log replayed into `into` (an empty Mem) by `copyLog` (below): the modules first, then
-    /// entry by entry, each processed in its own write; no wallet, nothing asked of a host (design
-    /// 6: a signing thread's answer is an entry of the log).
-    fn replayInto(w: *World, into: *Mem) !void {
-        const ix2 = try index.Index.init(testing.allocator, into.backend(), false);
-        defer ix2.deinit();
-        const rt2 = try scheduler.Runtime.init(testing.allocator, ix2.store(), w.run, .{ .ctx = w });
-        defer rt2.deinit();
-        try rt2.start();
-        var it = w.mem.blocks.iterator();
-        while (it.next()) |e| if (cidm.codecOf(e.key_ptr.*) == cidm.RAW) try ix2.store().putBlock(e.key_ptr.*, e.value_ptr.*);
-        try copyLog(w.a(), w.store(), ix2.store(), rt2);
-    }
-
-    /// R-c4: this store's index rebuilt in place (session.zig rebuild's steps): the keys cleared in
-    /// one write, then the log's entries one write each, with no wallet. The world's own runtime is
-    /// replaced (its state was the index's). The signer is never asked.
-    fn rebuild(w: *World) !void {
-        const calls = w.wallet.calls;
-        // What is due first (ordinary writes), as session.rebuild does.
-        w.rt.kick();
-        try w.rt.settled(w.a());
-        try w.ix.rebuildStart();
-        const rt2 = try scheduler.Runtime.init(w.gpa, w.store(), w.run, w.rt.peers);
-        w.rt.deinit();
-        w.rt = rt2;
-        try rt2.start();
-        try testing.expectEqual(calls, w.wallet.calls);
-        try expectCaughtUp(w.a(), w.store());
-    }
-
-    /// The store as built entry by entry equals the same log replayed into a fresh store and the
-    /// same store rebuilt in place: the same keys, the same pointers (`log`, the signer's answers).
-    fn expectReplayAndRebuildSame(w: *World) !void {
-        const al = w.a();
-        const keys = try keyDump(al, w.mem.backend());
-        const ptrs = try ptrDump(al, &w.mem);
-        const calls = w.wallet.calls;
-        var mem2 = Mem.init(testing.allocator);
-        defer mem2.deinit();
-        try w.replayInto(&mem2);
-        try testing.expectEqual(calls, w.wallet.calls); // the signer was not asked
-        try testing.expectEqualStrings(keys, try keyDump(al, mem2.backend()));
-        try testing.expectEqualStrings(ptrs, try ptrDump(al, &mem2));
-        try w.rebuild();
-        try testing.expectEqualStrings(keys, try keyDump(al, w.mem.backend()));
-        try testing.expectEqualStrings(ptrs, try ptrDump(al, &w.mem));
-    }
-
     fn tip(w: *World) ![]u8 {
         return (try w.store().logTip(w.a())).?;
     }
@@ -1023,13 +957,6 @@ fn logLen(a: std.mem.Allocator, s: Store) !usize {
 fn dueNow(a: std.mem.Allocator, s: Store) !bool {
     const l = (try s.latestStep(a)) orelse return false;
     return scheduler.Runtime.endKind((try s.get(a, l.cid)).?) == .now;
-}
-
-/// The latest step ran under the log's tip: no entry beyond it is left to commit and process.
-fn expectCaughtUp(a: std.mem.Allocator, s: Store) !void {
-    const l = (try s.latestStep(a)).?;
-    const rec = (try s.get(a, l.cid)).?;
-    try testing.expectEqualSlices(u8, (try s.logTip(a)).?, Value.cidOf(rec.get("in")).?);
 }
 
 /// A thread's latest step's record (its latest `kernel/thread/<it>`).
@@ -1598,7 +1525,6 @@ test "kernel-app stage 1: the same unsigned request twice is one thread — the 
     const o = (try w.store().get(a, t)).?;
     try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, rec), Value.bytesOf(o.get("arrival").?.get("request")).?);
     try testing.expect(o.get("answers") == null and o.get("input") == null);
-    try w.expectReplayAndRebuildSame();
 }
 
 test "kernel-app stage 1: a request's thread ID does not move when other steps land first — the same request on two kernels, one where other requests landed before it (another entry, another tick), is the same thread; the genesis's thread names the genesis record" {
@@ -1623,224 +1549,6 @@ test "kernel-app stage 1: a request's thread ID does not move when other steps l
     try testing.expectEqualSlices(u8, g, Value.cidOf(go.get("arrival").?.get("genesis")).?);
 }
 
-test "skein next: a replay of the log, and a rebuild of the index in place (R-c4), reproduce the same keys and pointers without a signer (P4: with stateId steps — a row's id, the request's id, the opening record's link in a later step)" {
-    const w = try objWorld();
-    defer w.deinit();
-    const a = w.a();
-    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", "r1"));
-    _ = try w.arrive(try plain(a, "/passed", "raw"));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/passed", "raw2", "r3"));
-    _ = try w.arrive(try plain(a, "/spend", "s"));
-    _ = try w.arriveAt(try plain(a, "/@t/proven", "based"), 3);
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "r2"));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/same", "", "r4"));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/req3", "", "r5"));
-    const k = try w.arrive(try signedBy(a, kk().stranger, "/keepid", "", "r6"));
-    try testing.expectEqualStrings("finished", k.state);
-    try w.expectReplayAndRebuildSame();
-}
-
-test "R-c4: a rebuild cut off after its clear is finished by the next writer's first kick, one write per entry, without a signer" {
-    const w = try world(true);
-    defer w.deinit();
-    const a = w.a();
-    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", "e1"));
-    _ = try w.arrive(try plain(a, "/passed", "raw"));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "e2"));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "e3"));
-    const want = try keyDump(a, w.mem.backend());
-    const calls = w.wallet.calls;
-    var mem2 = Mem.init(testing.allocator);
-    defer mem2.deinit();
-    try w.replayInto(&mem2);
-    try testing.expectEqualStrings(want, try keyDump(a, mem2.backend()));
-    // Cut off after the clear: the keys hold the format alone; a writer's open finds the whole log
-    // behind, and its first kick takes it, one write per entry.
-    {
-        const ix = try index.Index.init(testing.allocator, mem2.backend(), false);
-        defer ix.deinit();
-        _ = try ix.load();
-        try ix.rebuildStart();
-    }
-    try testing.expect(!std.mem.eql(u8, want, try keyDump(a, mem2.backend())));
-    var k = Kern{ .run = w.run };
-    try testing.expect((try k.openWriter(mem2.backend(), .{ .ctx = w })) == null);
-    try testing.expect((try k.ix.?.store().latestStep(a)) == null);
-    k.rt().kick();
-    try testing.expect(k.rt().failed == null);
-    k.close();
-    try testing.expectEqualStrings(want, try keyDump(a, mem2.backend()));
-    try testing.expectEqual(calls, w.wallet.calls); // the signer was never asked
-}
-
-/// A world with a few entries, a READY made for one more, and then the rebuild's clear (index.zig
-/// rebuildStart): the log is ahead of its steps (none).
-fn clearedWorld(tag: []const u8) !struct { w: *World, ready: Value, entries: usize, commits: usize } {
-    const w = try world(true);
-    errdefer w.deinit();
-    const a = w.a();
-    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", try std.fmt.allocPrint(a, "{s}1", .{tag})));
-    _ = try w.arrive(try plain(a, "/passed", "raw"));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", try std.fmt.allocPrint(a, "{s}2", .{tag})));
-    const c = try w.rt.check(a, try w.arrival(try plain(a, "/passed", "late"), 0));
-    const entries = try logLen(a, w.store());
-    {
-        const ix = try index.Index.init(testing.allocator, w.mem.backend(), false);
-        defer ix.deinit();
-        _ = try ix.load();
-        try ix.rebuildStart();
-    }
-    return .{ .w = w, .ready = c.ready, .entries = entries, .commits = w.mem.commits };
-}
-
-test "stage S2 follow-up: a rebuild carried on by two writers — A's catch-up write loses the guard to B, which stopped midway (four entries caught up); A's COMMIT first finishes the rebuild, then appends; the keys equal a clean replay's and a rebuild's" {
-    const x = try clearedWorld("rb");
-    const w = x.w;
-    defer w.deinit();
-    const a = w.a();
-    // A and B open at the same position: no step, the whole log behind.
-    var ka = Kern{ .run = w.run };
-    try testing.expect((try ka.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
-    var kb = Kern{ .run = w.run };
-    try testing.expect((try kb.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
-    // B carries the rebuild on: four entries, each caught up in one write; its fifth write fails and
-    // B stops.
-    w.mem.refuse_after = w.mem.commits + 4;
-    try testing.expectError(error.Disk, kb.rt().start());
-    kb.close();
-    try testing.expectEqual(x.commits + 4, w.mem.commits);
-    try testing.expect(!(try dueNow(a, w.store())));
-    // A (its position loaded before B's writes) COMMITs: its first catch-up write is refused by
-    // the guard; it takes B's position in and goes on, every entry behind caught up, before its own
-    // entry is appended.
-    const lost0 = lostLines(w);
-    const out = try ka.rt().commit(a, x.ready);
-    try testing.expect(out == .committed);
-    try testing.expect(lostLines(w) > lost0);
-    try testing.expectEqual(x.entries + 1, try logLen(a, ka.store()));
-    try expectCaughtUp(a, ka.store());
-    try testing.expect(!(try dueNow(a, ka.store())));
-    ka.close();
-    try w.rt.store.reload();
-    try expectStepInvariant(a, w.store());
-    try w.expectReplayAndRebuildSame();
-}
-
-test "stage S2 follow-up: a COMMIT on a writer whose log is ahead of its steps appends nothing before they are caught up — a stopped writer (its kick runs nothing) fails error.Due, nothing written; a running one commits and processes every entry behind first, its own entry's commit step after all of theirs" {
-    const x = try clearedWorld("ah");
-    const w = x.w;
-    defer w.deinit();
-    const a = w.a();
-    {
-        var k = Kern{ .run = w.run };
-        try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
-        defer k.close();
-        k.rt().stop();
-        const out = try k.rt().commit(a, x.ready);
-        try testing.expect(out == .failed and out.failed.err == error.Due and out.failed.entry == null);
-        try testing.expectEqual(x.commits, w.mem.commits);
-        try testing.expectEqual(x.entries, try logLen(a, k.store()));
-        try testing.expect((try k.store().latestStep(a)) == null);
-    }
-    var k = Kern{ .run = w.run };
-    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
-    defer k.close();
-    const out = try k.rt().commit(a, x.ready);
-    try testing.expect(out == .committed);
-    const s = k.store();
-    // Every entry behind has its steps (its commit step and its processing, one write) before the new entry's
-    // first step (its commit step).
-    var seen = std.StringHashMap(void).init(a);
-    var reached = false;
-    for (try s.events(a, .{ .name = logm.STEP_FACT })) |r| {
-        const in = Value.cidOf((try s.get(a, r.record)).?.get("in")).?;
-        if (std.mem.eql(u8, in, out.committed.entry)) {
-            reached = true;
-            break;
-        }
-        try seen.put(in, {});
-    }
-    try testing.expect(reached);
-    try testing.expectEqual(x.entries, seen.count());
-    try expectCaughtUp(a, s);
-    try expectStepInvariant(a, s);
-}
-
-test "plan-host-events 11: a rebuild cut off after each of its writes in turn (the clear, entry 0, …, the tip) and finished by the next writer's first kick — every write of both runs is a replay, none ordinary; the keys equal a clean replay's" {
-    const w = try world(true);
-    defer w.deinit();
-    const a = w.a();
-    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", "cut1"));
-    _ = try w.arrive(try plain(a, "/passed", "raw"));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "cut2"));
-    const want = try keyDump(a, w.mem.backend());
-    const entries = try logLen(a, w.store());
-    const calls = w.wallet.calls;
-    var cut: usize = 0;
-    while (cut <= entries) : (cut += 1) {
-        var mem2 = Mem.init(testing.allocator);
-        defer mem2.deinit();
-        try w.replayInto(&mem2);
-        try testing.expectEqualStrings(want, try keyDump(a, mem2.backend()));
-        const commits = mem2.commits;
-        const replays = mem2.replays;
-        const ordinary = mem2.ordinary_last;
-        // The first writer's rebuild: the clear, then `cut` entries land; its next write fails.
-        {
-            var k = Kern{ .run = w.run };
-            try testing.expect((try k.openWriter(mem2.backend(), .{ .ctx = w })) == null);
-            defer k.close();
-            mem2.refuse_after = commits + cut + 1;
-            if (cut < entries) try testing.expectError(error.Disk, session.rebuild(k.s.?)) else try session.rebuild(k.s.?);
-            mem2.refuse_after = null;
-        }
-        try testing.expectEqual(commits + cut + 1, mem2.commits);
-        // The next writer carries it on: its first kick.
-        {
-            var k = Kern{ .run = w.run };
-            try testing.expect((try k.openWriter(mem2.backend(), .{ .ctx = w })) == null);
-            defer k.close();
-            k.rt().kick();
-            try testing.expect(k.rt().failed == null);
-            try expectCaughtUp(a, k.store());
-            try testing.expect(!(try dueNow(a, k.store())));
-        }
-        try testing.expectEqual(entries + 1, mem2.commits - commits);
-        try testing.expectEqual(entries + 1, mem2.replays - replays);
-        try testing.expectEqual(ordinary, mem2.ordinary_last);
-        try testing.expectEqualStrings(want, try keyDump(a, mem2.backend()));
-    }
-    try testing.expectEqual(calls, w.wallet.calls); // the signer was never asked
-}
-
-test "plan-host-events 11: a rebuild on a writer holding an entry saved and not yet processed (its write 2 cut off) processes it first, in an ordinary write, then clears; every write after that is a replay" {
-    const w = try world(true);
-    defer w.deinit();
-    const a = w.a();
-    _ = try w.arrive(try plain(a, "/passed", "raw"));
-    const c = try w.rt.check(a, try w.arrival(try plain(a, "/passed", "due"), 0));
-    w.mem.refuse_processing = error.Disk;
-    try testing.expect((try w.commit(c.ready)) == .failed);
-    try testing.expect(try dueNow(a, w.store()));
-    const entries = try logLen(a, w.store());
-    const commits = w.mem.commits;
-    const replays = w.mem.replays;
-    var k = Kern{ .run = w.run };
-    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
-    defer k.close();
-    try session.rebuild(k.s.?);
-    // The processing (ordinary, the first write), the clear, one write per entry.
-    try testing.expectEqual(entries + 2, w.mem.commits - commits);
-    try testing.expectEqual(commits + 1, w.mem.ordinary_last);
-    try testing.expectEqual(entries + 1, w.mem.replays - replays);
-    try expectCaughtUp(a, k.store());
-    try testing.expect(!(try dueNow(a, k.store())));
-}
-
 /// The lines saying a write was refused by the one guard (a condition lost: another writer stepped
 /// first).
 fn lostLines(w: *World) usize {
@@ -1851,63 +1559,7 @@ fn lostLines(w: *World) usize {
     return n;
 }
 
-test "plan-host-events 11: a rebuild marks every one of its writes a replay — the clearing write and one per entry (its commit step and its processing together); no ordinary write, before it or after it, is marked" {
-    const w = try world(true);
-    defer w.deinit();
-    const a = w.a();
-    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", "m1"));
-    _ = try w.arrive(try plain(a, "/passed", "raw"));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "m2"));
-    try testing.expect(w.mem.commits > 0);
-    try testing.expectEqual(@as(usize, 0), w.mem.replays);
-    const entries = try logLen(a, w.store());
-    const commits = w.mem.commits;
-    try w.rebuild();
-    try testing.expectEqual(entries + 1, w.mem.commits - commits);
-    try testing.expectEqual(entries + 1, w.mem.replays);
-    _ = try w.arrive(try plain(a, "/passed", "after"));
-    try testing.expect(w.mem.commits - commits > entries + 1);
-    try testing.expectEqual(entries + 1, w.mem.replays);
-}
-
-test "plan-host-events 11: a rebuild cut off after its clear and finished by the next writer's start marks each of its writes a replay; so does a log copied entry by entry into a fresh store (each entry caught up: its commit step and its processing, one write)" {
-    const w = try world(true);
-    defer w.deinit();
-    const a = w.a();
-    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/user", "x", "m3"));
-    _ = try w.arrive(try plain(a, "/passed", "raw"));
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "m4"));
-    const want = try keyDump(a, w.mem.backend());
-    const entries = try logLen(a, w.store());
-    var mem2 = Mem.init(testing.allocator);
-    defer mem2.deinit();
-    try w.replayInto(&mem2);
-    try testing.expectEqual(entries, mem2.replays);
-    mem2.replays = 0;
-    {
-        const ix = try index.Index.init(testing.allocator, mem2.backend(), false);
-        defer ix.deinit();
-        _ = try ix.load();
-        try ix.rebuildStart();
-    }
-    try testing.expectEqual(@as(usize, 1), mem2.replays);
-    const commits = mem2.commits;
-    var k = Kern{ .run = w.run };
-    try testing.expect((try k.openWriter(mem2.backend(), .{ .ctx = w })) == null);
-    try testing.expect((try k.ix.?.store().latestStep(a)) == null);
-    try k.rt().start();
-    try testing.expectEqual(entries, mem2.commits - commits);
-    try testing.expectEqual(entries + 1, mem2.replays);
-    k.rt().kick();
-    try testing.expect(k.rt().failed == null);
-    k.close();
-    try testing.expectEqual(entries + 1, mem2.replays);
-    try testing.expectEqualStrings(want, try keyDump(a, mem2.backend()));
-}
-
-test "plan-host-events 11: an entry saved and processed only after a restart (its write 2 cut off) is no replay — the start's kick processes it in an ordinary write, unmarked" {
+test "plan-host-events 11: an entry saved and processed only after a restart (its write 2 cut off) — the start's kick processes it in an ordinary write" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
@@ -1922,14 +1574,12 @@ test "plan-host-events 11: an entry saved and processed only after a restart (it
         var k = Kern{ .run = w.run };
         try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
         defer k.close();
-        try expectCaughtUp(a, k.ix.?.store());
         try k.rt().start();
         k.rt().kick();
         try testing.expect(k.rt().failed == null);
         try testing.expect(!(try dueNow(a, k.ix.?.store())));
     }
     try testing.expect(w.mem.commits > commits);
-    try testing.expectEqual(@as(usize, 0), w.mem.replays);
 }
 
 // ---------------------------------------------------------------- kernel operations, claim
@@ -2355,7 +2005,7 @@ fn vsOf(a: std.mem.Allocator, xs: []const Value) ![]const u8 {
     return out.items;
 }
 
-test "B1: a fact emitted again in one step is listed again when its name's latest differs — A, B, A ends with A in the step's own read, the index (three versions in order), a replay and a rebuild; A, A lists once (P4: with a stateId step)" {
+test "B1: a fact emitted again in one step is listed again when its name's latest differs — A, B, A ends with A in the step's own read and the index (three versions in order); A, A lists once (P4: with a stateId step)" {
     const w = try objWorld();
     defer w.deinit();
     const a = w.a();
@@ -2407,23 +2057,10 @@ test "B1: a fact emitted again in one step is listed again when its name's lates
     const upd2 = try lastOf(w.store(), a, c2.thread.?);
     try testing.expectEqual(@as(usize, 1), upd2.get("stated").?.array.len);
     try testing.expectEqual(@as(usize, 4), (try s.events(a, .{ .name = "next/ping" })).len);
-    // P4: a step that states by ID (a row's, as `facts` handed it) — kept through replay and rebuild.
+    // P4: a step that states by ID (a row's, as `facts` handed it).
     const sm = try w.arrive(try signedBy(a, kk().stranger, "/same", "", "b5"));
     try testing.expectEqualStrings("finished", sm.state);
     try testing.expectEqual(@as(usize, 1), (try s.events(a, .{ .name = "next/c" })).len);
-
-    // A replay of the log into a fresh store and a rebuild in place: the same keys; the latest A.
-    try w.expectReplayAndRebuildSame();
-    var mem2 = Mem.init(testing.allocator);
-    defer mem2.deinit();
-    try w.replayInto(&mem2);
-    const ix2 = try index.Index.init(testing.allocator, mem2.backend(), false);
-    defer ix2.deinit();
-    try testing.expect(try ix2.load());
-    const all2 = try ix2.store().events(a, .{ .name = "next/ping" });
-    try testing.expectEqual(@as(usize, 4), all2.len);
-    try testing.expectEqualStrings("a", pingV((try ix2.store().get(a, all2[2].record)).?));
-    try testing.expectEqual(@as(i64, 3), all2[2].version.i);
 }
 
 // ---------------------------------------------------------------- runtime stage B (objects): proofs P1-P5
@@ -2877,14 +2514,14 @@ test "WP-K1: a view made at P while the writer commits past it — the view chec
     try testing.expectEqualSlices(u8, p, k.ix.?.logPointer().?);
     try testing.expectEqualSlices(u8, p2, (try x.store().logTip(a)).?);
     // The gate: a view refuses exactly the ops that write; a writer refuses none.
-    for ([_][]const u8{ "commit", "start", "drain", "append", "put", "putblock", "rebuild" }) |op|
+    for ([_][]const u8{ "commit", "start", "drain", "append", "put", "putblock" }) |op|
         try testing.expectEqualStrings(session.VIEW_WRITES_NOTHING, k.s.?.refusal(op).?);
     for ([_][]const u8{ "check", "call", "tip", "get", "has", "head", "genesis", "routes", "state" }) |op|
         try testing.expect(k.s.?.refusal(op) == null);
     var w2 = Kern{ .run = x.run };
     try testing.expect((try w2.openWriter(x.mem.backend(), Kern.writerPeers(x))) == null);
     defer w2.close();
-    for ([_][]const u8{ "commit", "start", "drain", "append", "put", "putblock", "rebuild" }) |op|
+    for ([_][]const u8{ "commit", "start", "drain", "append", "put", "putblock" }) |op|
         try testing.expect(w2.s.?.refusal(op) == null);
 }
 
@@ -3113,7 +2750,7 @@ fn expectStepInvariant(a: std.mem.Allocator, s: Store) !void {
     try testing.expectEqual(2 * steps.len, at0);
 }
 
-test "stage S2 (ruling 8): after a mixed run — a request that waits and continues (on a signing round), a kernel command, a ping — the ticks are 1..N with no gap, every statement's tick has a step, and each step is one block under kernel/step and kernel/thread/<T>; the same after a replay and a rebuild" {
+test "stage S2 (ruling 8): after a mixed run — a request that waits and continues (on a signing round), a kernel command, a ping — the ticks are 1..N with no gap, every statement's tick has a step, and each step is one block under kernel/step and kernel/thread/<T>" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const al = arena.allocator();
@@ -3140,7 +2777,6 @@ test "stage S2 (ruling 8): after a mixed run — a request that waits and contin
     const c = try w.rt.check(a, try pingArrival(w, "next/ev", "chain", "chain/tip"));
     try testing.expect((try w.commit(c.ready)) == .committed);
     try expectStepInvariant(a, w.store());
-    try w.expectReplayAndRebuildSame();
     try expectStepInvariant(a, w.store());
 }
 
@@ -3178,7 +2814,6 @@ test "stage S2 (ruling 2): every statement is heard, position 0 too — an `on` 
         try testing.expectEqualSlices(u8, (try w.store().bytes(a, s.record)).?, try cbor.encode(a, hr.get("record").?));
         try testing.expectEqualSlices(u8, s.record, Value.cidOf(hr.get("id")).?);
     }
-    try w.expectReplayAndRebuildSame();
 }
 
 test "WP-K2: a store failure at the entry save ends the writer — nothing of it written" {
@@ -3305,7 +2940,7 @@ test "design 2c (T0) — nothing of the handler runs before the entry's save: a 
     try testing.expect(w.rt.failed != null);
 }
 
-test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transaction and its commit step (write 1); a failure of its processing (write 2) leaves it saved and unprocessed: ERR_NOT_PROCESSED naming the entry, the writer stopped, nothing answered; the next writer's start processes it ONCE (not twice), its handler's step stated then; its keys equal a kernel's that never stopped, and a replay's and a rebuild's (one process path)" {
+test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transaction and its commit step (write 1); a failure of its processing (write 2) leaves it saved and unprocessed: ERR_NOT_PROCESSED naming the entry, the writer stopped, nothing answered; the next writer's start processes it ONCE (not twice), its handler's step stated then; its keys equal a kernel's that never stopped" {
     const w = try submitWorld(true);
     defer w.deinit();
     const v = try submitWorld(true);
@@ -3375,8 +3010,6 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
     try testing.expectEqualSlices(u8, v.mem.ptr().?, w.mem.ptr().?);
     try testing.expectEqualStrings(try keyDump(a, v.mem.backend()), try keyDump(a, w.mem.backend()));
     try testing.expectEqualStrings(try ptrDump(a, &v.mem), try ptrDump(a, &w.mem));
-    // Live, start, and replay and rebuild: one process path.
-    try v.expectReplayAndRebuildSame();
 }
 
 test "design 2c (T0) — a handler's error is its own saved state: the entry and its transaction stay in the log; the thread errored in write 2 (its head move dropped); the COMMIT answers 500 from the thread" {
@@ -3662,10 +3295,9 @@ test "D15: the same record stated by two threads under one entry fires a subscri
     }
     try testing.expectEqual(@as(usize, 2), fired);
     try testing.expect(!std.mem.eql(u8, causes[0], causes[1]));
-    try w.expectReplayAndRebuildSame();
 }
 
-test "D3: two steps of one thread under one entry draw different random bytes (each step's seed is its thread and its step before); a replay and a rebuild draw the same" {
+test "D3: two steps of one thread under one entry draw different random bytes (each step's seed is its thread and its step before)" {
     const w = try threadWorld();
     defer w.deinit();
     const a = w.a();
@@ -3679,8 +3311,6 @@ test "D3: two steps of one thread under one entry draw different random bytes (e
     const second = Value.bytesOf(b.get("second")).?;
     try testing.expectEqual(@as(usize, 16), first.len);
     try testing.expect(!std.mem.eql(u8, first, second));
-    // The bytes are the log's: the same keys (each update, its answer with them) on a replay and a rebuild.
-    try w.expectReplayAndRebuildSame();
 }
 
 /// The first `n` bytes a step seeded by (thread, before) draws (syscalls.Entropy, the one rule).
@@ -5040,20 +4670,6 @@ test "chain instance (B): kernel.reject is honoured only where the genesis handl
     c.rt.peers.chain = keep;
 }
 
-test "chain module (K-3): a replay of a log with submit entries, and a rebuild in place, reproduce the same keys — the chain not read, no part handed" {
-    const w = try submitWorld(true);
-    defer w.deinit();
-    const a = w.a();
-    _ = try w.arrive(try plain(a, "/submit", try w.beef(0)));
-    _ = try w.arrive(try plain(a, "/proven", "between"));
-    _ = try w.arrive(try plain(a, "/submit", try w.beef(1)));
-    const asked = w.chain.asked.items.len;
-    try testing.expectEqual(@as(usize, 2), w.mem.parts.items.len);
-    try w.expectReplayAndRebuildSame();
-    try testing.expectEqual(asked, w.chain.asked.items.len);
-    try testing.expectEqual(@as(usize, 2), w.mem.parts.items.len);
-}
-
 // ---------------------------------------------------------------- the chain slice: subscriptions and the ping (K-4)
 //
 // A subscription is a service request (plan-host-events.md section 9): the app calls `srv("sub",
@@ -5242,33 +4858,6 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     }
 }
 
-test "chain slice (K-4): a replay of a log with submit and ping entries, and a rebuild in place, reproduce the same keys — kernel/taken with them; no source read, the chain not asked" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const aa = arena.allocator();
-    var rows = std.array_list.Managed(Value).init(aa);
-    try rows.appendSlice(try readRows(aa));
-    try rows.appendSlice((try submitRows(aa))[(try startRows(aa)).len..]);
-    var sv = cbor.MapBuilder.init(aa);
-    try sv.put("next", try strs(aa, &.{"chain"}));
-    var r = try ReadWorld.with(try World.initFull(testing.allocator, rows.items, true, &.{}, sv.value()));
-    defer r.deinit();
-    const w = r.w;
-    const a = w.a();
-    _ = try w.arrive(try plain(a, "/submit", try w.beef(0)));
-    try follow(w, "chain", "chain/tx/01", "next/heard", "h1");
-    _ = try r.chain.putFact(a, "chain/tx/01", try be8(a, 1), try chainRec(a, "chain/tx/01", &.{.{ "status", S("pending") }}));
-    try land(w, try pingArrival(w, "next/heard", "chain", "chain/tx/01"));
-    _ = try r.chain.putFact(a, "chain/tx/01", try be8(a, 2), try chainRec(a, "chain/tx/01", &.{.{ "status", S("mined") }}));
-    try land(w, try pingArrival(w, "next/heard", "chain", "chain/tx/01"));
-    const asked = w.chain.asked.items.len;
-    const reads = r.chain.rows;
-    try w.expectReplayAndRebuildSame();
-    try testing.expectEqual(asked, w.chain.asked.items.len);
-    try testing.expectEqual(reads, r.chain.rows);
-    try testing.expectEqualSlices(u8, try be8(a, 2), (try takenOf(a, w.store(), "chain", "chain/tx/01", "next/heard")).?.version);
-}
-
 // ---------------------------------------------------------------- plan-host-events.md section 9: the general service call
 //
 // `srv(service, path, record)`: the kernel states `kernel/srv/<service>/<path>` under its own name,
@@ -5330,7 +4919,7 @@ fn takenBy(w: *World, route: []const u8, source: []const u8, fact: []const u8) !
     return out.items;
 }
 
-test "plan-host-events 9: the general service call — a step (and its in-VM callee) states kernel/srv/<service>/<path> under the kernel's name, the calling app in `from`, the record as passed, listed on its update; no permission check; the shape refused; refused in a check, a read row and a kernel call; a replay and a rebuild derive the same" {
+test "plan-host-events 9: the general service call — a step (and its in-VM callee) states kernel/srv/<service>/<path> under the kernel's name, the calling app in `from`, the record as passed, listed on its update; no permission check; the shape refused; refused in a check, a read row and a kernel call" {
     var r = try srvWorld();
     defer r.deinit();
     const w = r.w;
@@ -5386,23 +4975,9 @@ test "plan-host-events 9: the general service call — a step (and its in-VM cal
     try testing.expect(std.mem.indexOf(u8, (scheduler.Answer.of(a, kc.result) orelse return error.NoAnswer).body, "srv: not in a check or a read") != null);
     try testing.expectEqualSlices(u8, tip0, try w.tip());
     try testing.expectEqual(@as(usize, 2), (try w.store().events(a, .{ .name = "kernel/srv/", .prefix = true })).len);
-    // A replay and a rebuild derive the kernel/srv/ facts from the log, at the same versions.
-    try w.expectReplayAndRebuildSame();
-    var mem2 = Mem.init(testing.allocator);
-    defer mem2.deinit();
-    try w.replayInto(&mem2);
-    const ix2 = try index.Index.init(testing.allocator, mem2.backend(), false);
-    defer ix2.deinit();
-    try testing.expect(try ix2.load());
-    const again = try ix2.store().events(a, .{ .name = name });
-    try testing.expectEqual(@as(usize, 2), again.len);
-    for (again, rows2) |x, y| {
-        try testing.expectEqualSlices(u8, y.record, x.record);
-        try testing.expect(x.version.order(y.version) == .eq);
-    }
 }
 
-test "plan-host-events 9: two apps follow one fact — two statements under kernel/srv/sub/<source>/<fact>, both live; each route takes each version once, in order; a repeat to one route is ERR_NOT_NEWER while the other still takes it; ending one route leaves the other live; a route nobody stated is ERR_NOT_SUBSCRIBED; a rebuild reproduces the statements and the per-route marks" {
+test "plan-host-events 9: two apps follow one fact — two statements under kernel/srv/sub/<source>/<fact>, both live; each route takes each version once, in order; a repeat to one route is ERR_NOT_NEWER while the other still takes it; ending one route leaves the other live; a route nobody stated is ERR_NOT_SUBSCRIBED" {
     var r = try srvWorld();
     defer r.deinit();
     const w = r.w;
@@ -5456,17 +5031,6 @@ test "plan-host-events 9: two apps follow one fact — two statements under kern
     _ = try r.chain.putFact(a, tx, try be8(a, 4), try chainRec(a, tx, &.{.{ "status", S("deep") }}));
     try land(w, try pingArrival(w, "listen/heard", "chain", tx));
     try testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4 }, try takenBy(w, "listen/heard", "chain", tx));
-    // A replay of the log and a rebuild in place: the same keys — the statements and the per-route marks.
-    try w.expectReplayAndRebuildSame();
-    var mem2 = Mem.init(testing.allocator);
-    defer mem2.deinit();
-    try w.replayInto(&mem2);
-    const ix2 = try index.Index.init(testing.allocator, mem2.backend(), false);
-    defer ix2.deinit();
-    try testing.expect(try ix2.load());
-    try testing.expectEqual(@as(usize, 5), (try ix2.store().events(a, .{ .name = sub })).len);
-    try testing.expectEqualSlices(u8, try be8(a, 3), (try takenOf(a, ix2.store(), "chain", tx, "next/heard")).?.version);
-    try testing.expectEqualSlices(u8, try be8(a, 4), (try takenOf(a, ix2.store(), "chain", tx, "listen/heard")).?.version);
 }
 
 // ---------------------------------------------------------------- the chain slice's fixture app (test/call/txstatus)
@@ -5902,9 +5466,6 @@ test "stage S2: every step of every thread is stated — a launched child and it
         const bv = try scheduler.answerValue(x.rt, a, bo.thread.?);
         try testing.expectEqual(@as(i128, 500), bv.get("answer").?.get("status").?.int);
         try testing.expect(std.mem.indexOf(u8, bv.get("answer").?.get("body").?.bytes, "boom") != null);
-        // The facts are the log's: a replay and a rebuild state the same.
-        try w.expectReplayAndRebuildSame();
-        try x.expectReplayAndRebuildSame();
         // A step that fails in the kernel (out of fuel: the scheduler's own failed end).
         var g = cbor.MapBuilder.init(a);
         for (x.rt.genesis.?.map) |e| if (!std.mem.eql(u8, e.key, "defaults")) try g.put(e.key, e.value);
@@ -6022,79 +5583,6 @@ test "design 2d (O1): no app takes a reserved name at runtime either — root's 
         try testing.expectEqualStrings("finished", c.state);
         try testing.expectEqualSlices(u8, ac, (try w.head(hn)).?);
     }
-}
-
-// ---------------------------------------------------------------- the replay (tests only)
-//
-// A log's entries exactly as written into another store, with the records they name, before a
-// runtime with no wallet processes the log again. A replay needs no signer and no re-verification:
-// each request and event entry carries its `door` (what CHECK established), so the records it names
-// and the blocks its checks stored are copied beside it, and the step runs from them. Entry by entry:
-// each appended, then `rt` catches it up — its commit step and its processing, the same steps as
-// the instance wrote, in one write (scheduler.zig catchUpOne).
-fn copyLog(a: std.mem.Allocator, src: Store, dst: Store, rt: *scheduler.Runtime) !void {
-    const g = try logm.genesisOf(a, src);
-    // The system tree the genesis booted from (issue #4): pre-filled, not carried by any entry.
-    if (Value.cidOf(g.get("tree"))) |t| try copyTree(a, src, dst, t);
-    // #141: the records the genesis's heads name (an image's installed apps), pre-filled too: each
-    // record and every record it links (program records); git trees and raw modules as above.
-    if (g.get("heads")) |hs| if (hs == .map) for (hs.map) |h| if (Value.cidOf(h.value)) |c| try copyRecords(a, src, dst, c);
-    for (try logEntries(a, src)) |c| {
-        const e = (try src.get(a, c)) orelse return error.NotFound;
-        if (!logm.isLogEntry(e)) return error.BadSignature; // not a format-13 entry
-        for ([_][]const u8{ "genesis", "event", "request" }) |k| if (Value.cidOf(e.get(k))) |x| {
-            const b = (try src.bytes(a, x)) orelse return error.NotFound;
-            try dst.putBlock(x, b);
-        };
-        // What CHECK established: the blocks the checks stored (the record the entry names is the
-        // package as they handed it back; the one as received, `door.received`, is not stored).
-        if (e.get("door")) |d| if (d == .map) {
-            if (d.get("blocks")) |bs| if (bs == .array) for (bs.array) |b| if (Value.cidOf(b)) |bc| {
-                const bytes = (try src.bytes(a, bc)) orelse return error.NotFound;
-                try dst.putBlock(bc, bytes);
-            };
-            // A ping's `read`: the block naming what it read, and the record it kept.
-            if (Value.cidOf(d.get("read"))) |rc| try copyRecords(a, src, dst, rc);
-        };
-        switch (try dst.logAppend(a, e)) {
-            .ok => |got| if (!std.mem.eql(u8, got, c)) return error.CopiedToDifferentCid,
-            .rejected => return error.Rejected,
-        }
-        rt.kick();
-        if (rt.failed) |err| return err;
-    }
-}
-
-/// A dag-cbor record and every record it links, as the source holds them (git trees by copyTree;
-/// raw blocks — modules — are the caller's to copy whole before).
-fn copyRecords(a: std.mem.Allocator, src: Store, dst: Store, c: []const u8) anyerror!void {
-    const codec = cidm.codecOf(c);
-    if (codec == cidm.GIT_RAW) return copyTree(a, src, dst, c);
-    if (codec != cidm.DAG_CBOR or try dst.has(c)) return;
-    const b = (try src.bytes(a, c)) orelse return error.NotFound;
-    try dst.putBlock(c, b);
-    try copyLinks(a, src, dst, cbor.decode(a, b) catch return);
-}
-
-fn copyLinks(a: std.mem.Allocator, src: Store, dst: Store, v: Value) anyerror!void {
-    switch (v) {
-        .cid => |c| try copyRecords(a, src, dst, c),
-        .array => |xs| for (xs) |x| try copyLinks(a, src, dst, x),
-        .map => |es| for (es) |e| try copyLinks(a, src, dst, e.value),
-        else => {},
-    }
-}
-
-/// A git tree and everything under it (blobs, subtrees, gitlinked records the source holds).
-fn copyTree(a: std.mem.Allocator, src: Store, dst: Store, t: []const u8) !void {
-    if (try dst.has(t)) return;
-    const b = (try src.bytes(a, t)) orelse return error.NotFound;
-    try dst.putBlock(t, b);
-    for (try tree.parseTree(a, b)) |e| switch (e.mode) {
-        .dir => try copyTree(a, src, dst, e.cid),
-        .module => if (try src.bytes(a, e.cid)) |x| try dst.putBlock(e.cid, x),
-        else => if (!(try dst.has(e.cid))) try dst.putBlock(e.cid, (try src.bytes(a, e.cid)) orelse return error.NotFound),
-    };
 }
 
 // ---------------------------------------------------------------- design 2e: an admitted request is a fact
@@ -6257,15 +5745,13 @@ test "design 2e: a second app's `on` of kernel/request/<address> runs as a react
     try testing.expectEqualStrings("finished", u.state);
     try testing.expectEqual(@as(i128, 200), u.answer.?.status);
     try testing.expectEqual(@as(usize, 1), (try factsNamed(w, "kernel/request/user")).len);
-    try w.expectReplayAndRebuildSame();
 }
 
-test "design 2e: the route's handler's thread is the request's thread across a restart — its steps carry the request and its first runs under the entry: a request waiting on a signing thread, after a rebuild, is woken by the answer and answers" {
+test "design 2e: the route's handler's thread is the request's thread across a restart — its steps carry the request and its first runs under the entry: a request waiting on a signing thread is woken by the answer and answers" {
     const w = try signWorld(true, true);
     defer w.deinit();
     const a = w.a();
     const y = try askSign(w, "/sign", try sigFrame(a), "x1");
-    try w.rebuild();
     const ys = try stepsOf(w.store(), a, y.t);
     try testing.expectEqualSlices(u8, y.entry, Value.cidOf(ys[0].get("in")).?);
     const ypkg = Value.cidOf((try w.store().get(a, y.entry)).?.get("request")).?;
@@ -6274,7 +5760,6 @@ test "design 2e: the route's handler's thread is the request's thread across a r
     const r = try w.rt.answerOf(a, y.t);
     try testing.expectEqualStrings("finished", r.state);
     try testing.expectEqualStrings("finished", Value.str((try bodyOf(a, r.answer)).get("state")).?);
-    try w.expectReplayAndRebuildSame();
 }
 
 test "design 2e: a request to a kernel operation states its fact — an app's reaction to kernel/request/kernel/claim runs; the claim's answer is the kernel's" {
@@ -6294,7 +5779,6 @@ test "design 2e: a request to a kernel operation states its fact — an app's re
     const heard = try factsNamed(w, "listen/heard");
     try testing.expectEqual(@as(usize, 1), heard.len);
     try testing.expectEqualStrings("kernel/request/kernel/claim", Value.str((try w.store().get(a, heard[0].record)).?.get("box")).?);
-    try w.expectReplayAndRebuildSame();
 }
 
 test "design 2e: a subscription delivery states its fact — kernel/request/<the event row's name> in its commit step, the tick before its handler's first step; the event row and a request row of the same address (both held by the route table) state the same name and the same record (E1), told apart by their versions" {
@@ -6367,7 +5851,6 @@ test "design 2e: an entry whose handler is not in its app states its fact — re
     try testing.expectEqualStrings("errored", stateOf(st[1]));
     try testing.expectEqual(@as(usize, 1), (try factsNamed(w, "kernel/request/ghost")).len);
     try testing.expectEqual(@as(usize, 1), (try factsNamed(w, "listen/heard")).len);
-    try w.expectReplayAndRebuildSame();
 }
 
 test "design 2e: another instance reads kernel/request/<a route of A> by source — the record, no hash (E1); not the body, and not the entry" {
@@ -6415,22 +5898,6 @@ test "design 2e: another instance reads kernel/request/<a route of A> by source 
     try testing.expect((try kb.store().get(a, entry)) == null);
 }
 
-test "design 2e: exactly once across replay and rebuild — the request facts and the reactions to them, the same keys and pointers" {
-    const w = try listenWorld(true, &.{});
-    defer w.deinit();
-    const a = w.a();
-    try listenOn(w, "kernel/request/ping", "o1");
-    const p1 = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "o2"));
-    try listenOn(w, try logm.threadFactName(a, p1.thread.?), "o3");
-    _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "o6"));
-    try testing.expectEqual(@as(usize, 2), (try factsNamed(w, "kernel/request/ping")).len);
-    // Two reactions to the pings' request facts (p1's thread had finished before its `on`: none).
-    try testing.expectEqual(@as(usize, 2), (try factsNamed(w, "listen/heard")).len);
-    try w.expectReplayAndRebuildSame();
-    try testing.expectEqual(@as(usize, 2), (try factsNamed(w, "kernel/request/ping")).len);
-    try testing.expectEqual(@as(usize, 2), (try factsNamed(w, "listen/heard")).len);
-}
-
 // ---------------------------------------------------------------- runtime stage B: files by path
 
 /// A world whose rows reach the test program's `files` (next's own routes and, for the twin app
@@ -6469,7 +5936,7 @@ fn filesErr(v: Value) ![]const u8 {
     return Value.str(v.get("error")) orelse error.NotRefused;
 }
 
-test "runtime stage B (7.3.1, 7.3.8): a file written in a step is read back in the same step and by its in-VM callee, by the kernel's read after the commit, and by another app in a later entry; a callee's write is the step's; list and remove; a replay and a rebuild give the same heads, files and facts" {
+test "runtime stage B (7.3.1, 7.3.8): a file written in a step is read back in the same step and by its in-VM callee, by the kernel's read after the commit, and by another app in a later entry; a callee's write is the step's; list and remove" {
     const w = try filesWorld(false);
     defer w.deinit();
     try testing.expect((try w.head("next/docs")) == null);
@@ -6507,10 +5974,9 @@ test "runtime stage B (7.3.1, 7.3.8): a file written in a step is read back in t
     // A read of what is not there: "not found".
     try testing.expect(std.mem.startsWith(u8, try filesErr(try filesOp(w, "/files-read", "next/docs/zz", null, "fw9")), "not found"));
     try testing.expect(std.mem.startsWith(u8, try filesErr(try filesOp(w, "/files-read", "nowhere/x", null, "fw10")), "not found"));
-    // 7.3.8: the log rebuilds to the same keys (heads, facts) and pointers; the files read the same.
+    // 7.3.8: the files read the same.
     const docs_now = (try w.head("next/docs")).?;
     try testing.expect(!std.mem.eql(u8, docs, docs_now)); // b/v removed: the folder b stays, empty
-    try w.expectReplayAndRebuildSame();
     try testing.expectEqualSlices(u8, docs_now, (try w.head("next/docs")).?);
     try testing.expectEqualStrings("hello", (try w.fileAt("next/docs/a/v")).?);
     try testing.expect((try w.fileAt("next/docs/b/v")) == null);
@@ -7207,27 +6673,6 @@ test "design 6 (E, kind 3) \"no key work in a check or a read\": `sign` from an 
     try testing.expectEqualSlices(u8, tip0, try w.tip());
 }
 
-test "design 6, S1 \"a replay needs no host\": the log with signing threads (verified, the host's, errored) replayed into a fresh store and rebuilt in place gives the same keys and pointers — `log` only, no signer pointer — and nothing is asked of a host" {
-    const w = try signWorld(true, true);
-    defer w.deinit();
-    const a = w.a();
-    const x = try askSign(w, "/sign", try sigFrame(a), "s2r1");
-    _ = try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "s2r1a"));
-    const y = try askSign(w, "/sign", try encFrame(a), "s2r2");
-    _ = try w.arrive(try handIn(a, kk().instance, y.s, try brc100.okFrame(a, "ct"), "s2r2a"));
-    const z = try askSign(w, "/sign", try sigFrame(a), "s2r3");
-    _ = try w.arrive(try handIn(a, kk().instance, z.s, try sigAnswer(a, "wrong"), "s2r3a"));
-    // One still waiting.
-    _ = try askSign(w, "/sign", try sigFrame(a), "s2r4");
-    try testing.expectEqualStrings("log = ", (try ptrDump(a, &w.mem))[0..6]);
-    var names: usize = 0;
-    var it = w.mem.ptrs.iterator();
-    while (it.next()) |_| names += 1;
-    try testing.expectEqual(@as(usize, 1), names); // `log`
-    try w.expectReplayAndRebuildSame();
-    try testing.expectEqual(@as(usize, 0), w.wallet.calls);
-}
-
 test "design 6, S5/S6 \"no timeout\": at a start a signing thread still waiting goes on waiting — nothing written, its request the fact stated once (the host's store holds it), the thread and its launcher still waiting — and is answered after; start's reads do not grow with the instance's signing history (the WP-K9 bound)" {
     const w = try signWorld(true, true);
     defer w.deinit();
@@ -7343,27 +6788,6 @@ test "N7: four signing threads in one step, answered in the order 3, 1, 4, 2 —
         const want = try brc100.okFrame(a, try std.fmt.allocPrint(a, "cipher-{d}", .{i}));
         try testing.expectEqualSlices(u8, want, Value.bytesOf(o.get("value").?.get("frame")).?);
     }
-}
-
-test "N8: a log with a thread resting on an unanswered signing thread, then answered — a replay and a rebuild give the same keys; the rebuild marks every write a replay; no thread steps beyond what the log says" {
-    const w = try signWorld(true, true);
-    defer w.deinit();
-    const a = w.a();
-    const x = try askSign(w, "/sign", try sigFrame(a), "n8");
-    const y = try askSign(w, "/sign", try sigFrame(a), "n8b"); // left waiting
-    _ = try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "n8a"));
-    try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), w.a(), x.t)));
-    const xs = (try stepRows(w.store(), a, x.t)).len;
-    const ys = (try stepRows(w.store(), a, y.t)).len;
-    try w.expectReplayAndRebuildSame();
-    const replays = w.mem.replays;
-    const entries = try logLen(a, w.store());
-    try w.rebuild();
-    try testing.expectEqual(entries + 1, w.mem.replays - replays);
-    try testing.expectEqual(xs, (try stepRows(w.store(), a, x.t)).len);
-    try testing.expectEqual(ys, (try stepRows(w.store(), a, y.t)).len);
-    try testing.expectEqual(@as(usize, 1), (try stepRows(w.store(), a, y.s)).len);
-    try testing.expectEqualStrings("waiting", stateOf(try lastOf(w.store(), w.a(), y.t)));
 }
 
 // ---- through the real signer app (test/boot/signer: the skein-signer build), named in-VM calls
@@ -7504,7 +6928,6 @@ test "subscriptions: the ones to a name fire in the order they were made, across
     n = try w.mark();
     _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "o13"));
     try expectClasses(&.{ "onping", "fails" }, try reactionsTo(w, n, "next/ping"));
-    try w.expectReplayAndRebuildSame();
 }
 
 test "subscriptions: a step's own `on` hears the facts that step stated, before and after the call; its own `off` hears none of them" {
@@ -7523,7 +6946,6 @@ test "subscriptions: a step's own `on` hears the facts that step stated, before 
     heard = try factsNamed(w, "listen/heard");
     try testing.expectEqual(@as(usize, 2), heard.len);
     try testing.expectEqual(@as(usize, 3), (try factsNamed(w, "listen/self")).len);
-    try w.expectReplayAndRebuildSame();
 }
 
 test "subscriptions: a step that subscribes and then fails subscribes nothing" {
@@ -7535,7 +6957,6 @@ test "subscriptions: a step that subscribes and then fails subscribes nothing" {
     const n = try w.mark();
     _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "b2"));
     try expectClasses(&.{}, try reactionsTo(w, n, "next/ping"));
-    try w.expectReplayAndRebuildSame();
 }
 
 /// A step's `on` / `off` (a /listen/<path> request with `name` as its body): its step's `stated`.
@@ -7590,7 +7011,6 @@ test "stage S6: a subscription is a fact the step stated — kernel/on/<hex>/<he
     try testing.expectEqualStrings("next", subs[1].app);
     try testing.expectEqualStrings("main", subs[1].role);
     try testing.expectEqualStrings("onping", subs[1].func);
-    try w.expectReplayAndRebuildSame();
 }
 
 // ---------------------------------------------------------------- grants, the gate, calls, services: what is allowed and refused
@@ -7646,7 +7066,6 @@ test "grants by root's `grant`: removing a role never granted, or removed alread
     try testing.expect(try grantRoleBy(w, k.admin, "remove", "root", &k.admin.public, "r3"));
     for ([_]Key{ k.root, k.admin, k.stranger }, [_][]const u8{ "r3a", "r3b", "r3c" }) |key, n| try testing.expect(!try passesAs(w, key, "/root", n, 403));
     try testing.expect(!try passesAs(w, k.admin, "/kernel/grant", "r3d", 403));
-    try w.expectReplayAndRebuildSame();
 }
 
 test "the gate: no proven sender at a root row or an <app>.<role> row is refused (401); with no grant at all a root row and a role row refuse every key (403)" {
@@ -7749,7 +7168,6 @@ test "call permissions by root's `grant`: granted again changes nothing; removed
     // A NUL: the grant refused at CHECK, the call refused.
     try testing.expect((try grantCall(w, "add", "a\x00b", "n4")) == null);
     try testing.expect(!try callsAs(w, "a\x00b", "n4a"));
-    try w.expectReplayAndRebuildSame();
 }
 
 /// Root's `grant` of a kernel service to `next`: its answer's `changed`.
@@ -7824,7 +7242,6 @@ test "kernel services by root's `grant`: granted again changes nothing; removed,
     try testing.expect(try grantService(w, "remove", "chain", "s6"));
     try testing.expect(!try chainPasses(w));
     try testing.expect(!try signs(w, "s6a"));
-    try w.expectReplayAndRebuildSame();
 }
 
 test "subscriptions: on, off, on of one subscription in one step ends on and fires last among the fact's subscribers; on, off in one step ends off — whether it was on before the step or not" {
@@ -7857,7 +7274,6 @@ test "subscriptions: on, off, on of one subscription in one step ends on and fir
     n = try w.mark();
     _ = try w.arrive(try signedBy(a, kk().stranger, "/ping", "", "p12"));
     try expectClasses(&.{ "fails", "onping", "heard" }, try reactionsTo(w, n, "next/ping"));
-    try w.expectReplayAndRebuildSame();
 }
 
 // ---------------------------------------------------------------- the route table: what it holds, in what order, what a request matches
@@ -7900,7 +7316,7 @@ fn matched(w: *World, path: []const u8, nonce: []const u8) !?[]const u8 {
     }
 }
 
-test "the route table: genesis rows in their order; a row replaced keeps its place; removed and added again comes last; an add of the same row and a remove of none change nothing; a replay and a rebuild hold the same" {
+test "the route table: genesis rows in their order; a row replaced keeps its place; removed and added again comes last; an add of the same row and a remove of none change nothing" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
@@ -7939,7 +7355,6 @@ test "the route table: genesis rows in their order; a row replaced keeps its pla
     try testing.expect(!try routeBy(w, "add", rz, "o9"));
     try testing.expect(!try routeBy(w, "remove", try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/s5/none") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }), "o10"));
     try expectTable(a, want.items, try tableOf(w));
-    try w.expectReplayAndRebuildSame();
     try expectTable(a, want.items, try tableOf(w));
 }
 
@@ -7984,7 +7399,6 @@ test "the route table: what a request matches — the exact path before a prefix
     // The short prefix removed: /m/y has no row.
     try testing.expect(try routeBy(w, "remove", short, "m16"));
     try testing.expect((try matched(w, "/m/y", "m17")) == null);
-    try w.expectReplayAndRebuildSame();
 }
 
 // ---------------------------------------------------------------- stage S5: the route table as facts
@@ -8056,7 +7470,6 @@ test "stage S5: a route change is a fact its kernel step states — `kernel/rout
     try testing.expectEqual(@as(usize, 0), rm3.stated.len);
     // The name's history: row, row, removal.
     try testing.expectEqual(@as(usize, 3), (try w.store().events(a, .{ .name = "kernel/route/path/2f73352f2f61" })).len);
-    try w.expectReplayAndRebuildSame();
 }
 
 test "stage S5 (F): a kernel.route step that fails after its statement states nothing — the table as it was" {
