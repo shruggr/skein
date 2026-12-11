@@ -46,7 +46,17 @@ not follow the transaction yet. The host's chain status service hands each follo
 status as CHECK's third arrival `{answer: {from: "chain", name, body}, time}`: the kernel verifies
 its proof itself (`chain_status.zig`: mined, lost, an output spent; else the chain's word), takes it
 only when newer than what the fact holds, and COMMIT writes ONE step, `kernel.chain`, stating the
-fact's next version `{txid, version, status, outputs?, last}`; an app hears it with `on`. The COMMIT ends there (kernel-app stage 3: ONE STEP PER WRITE): the commit
+fact's next version `{txid, version, status, outputs?, last}`; an app hears it with `on`. A PROGRAM
+hands the chain a BEEF itself with the import `submit` (plan-ka-chain 8) — the same one host function,
+the same input as `kernel.beef`; its app holds the `chain` service — from a step, a check and their
+in-VM callees, any number per step: it gets `{pass: {txid, version, status}}` or the chain's
+`{refused}`. A later call is checked over the frame's earlier halves (the host's pending read) and
+the host joins them into one: in a step the half rides the step's write and the step states the
+follow fact; in a check it rides the admitting write, which states the follow facts READY.follow
+names. A step that made chain calls and ends failed has the host drop the half (`chain.drop`): a
+failed step lands nothing, in the chain neither. A read row or a kernel call gets the import's
+read-only error. A chain fault (no chain, the module failed) is the host's: the due call fails,
+nothing written, or the CHECK is 500 ERR_CHECK. The COMMIT ends there (kernel-app stage 3: ONE STEP PER WRITE): the commit
 step leaves its thread due, and the handler's step is a DUE CALL of its own — the `due` op, the
 thread named: the kernel runs its one next step in a write of its own, or answers that nothing is to
 do. A step that creates a thread or makes one due (a launch, a subscription's firing, the end of a
@@ -528,7 +538,8 @@ last stderr line). Since #68 no request is a call: calls are host-side
 reads (the front door's fn `read`, the answer of a route that reads live
 state, after its request's thread; the broadcaster's questions later, #65).
 No entry and no writes: `put`/`putblock` go to the call's write cache,
-dropped with it, `launch`/`sign`/`advance`/`emit`/`srv`/`on`/`off` are refused (a call sends nothing;
+dropped with it, `launch`/`sign`/`advance`/`emit`/`srv`/`on`/`off` are refused, and so is `submit` in a
+read row or a kernel call (a check's `submit` rides its admitting write) (a call sends nothing;
 `deadline` and `authfetch` are gone), `wallet`
 is answered by the host and not recorded, random is the one rule's (seeded by the call's input). Fuel is limited by
 `defaults.callFuelLimit` (default 10^10) and reported. The `call` import
