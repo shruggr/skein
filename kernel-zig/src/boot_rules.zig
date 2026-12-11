@@ -410,6 +410,9 @@ fn run(c: *Ctx, in: Input) Err!Plan {
         }
         try apps.append(try readApp(c, entry, files, where));
     }
+    // plan-ka-kernelcode 2.3: the image's `etc/kernel.wasm` is the app named `kernel`, LAST of the
+    // apps (so R65 and the heads see it). Not wasm: no `kernel` app (nothing refused).
+    if (find(image, "etc/kernel.wasm").file) |kf| if (try kernelApp(c, kf)) |k| try apps.append(k);
 
     // Installing each, against the instance as its genesis will stand (R64-R72).
     var rows = std.array_list.Managed(Value).init(a);
@@ -666,6 +669,55 @@ fn readApp(c: *Ctx, entry: []const u8, files: []const File, where: []const u8) E
     try rec.put("programs", .{ .map = programs.items });
     try rec.put("tree", cbor.cidv(at.root));
     return .{ .entry = entry, .files = files, .checked = checked, .programs = programs.items, .tree = at.root, .record = try c.record(rec.value()) };
+}
+
+/// plan-ka-kernelcode 2.2: the app named `kernel` made from the image's `etc/kernel.wasm` alone — the raw
+/// module block, the program record (role and name `kernel`, programMeta's defaults), the tree holding
+/// `bin/kernel.wasm` (the same blob), and the app record `{kind: "app", name: "kernel", programs: {kernel:
+/// <program record>}, tree}` (no manifest, so no `version` or other field: the kernel reads none). Null when
+/// the file is not wasm.
+fn kernelApp(c: *Ctx, kf: File) Err!?App {
+    const a = c.a;
+    const where = "etc/kernel.wasm: ";
+    const bytes = try c.body(kf, where);
+    if (!isWasm(bytes)) return null;
+    const module = try cidm.ofRaw(a, bytes);
+    try c.add(.{ .cid = module, .bytes = bytes });
+    const files = try a.dupe(File, &.{.{ .path = "bin/kernel.wasm", .mode = .file, .blob = kf.blob }});
+    const at = switch (try buildTree(a, files)) {
+        .ok => |t| t,
+        .bad => |b| return c.no("{s}{s}", .{ where, b }),
+    };
+    for (at.trees) |t| try c.add(t);
+    const m = switch (try bm.programMeta(a, null, "kernel", "bin/kernel.json")) {
+        .ok => |x| x,
+        .bad => |b| return c.no("{s}{s}", .{ where, b }),
+    };
+    var code = cbor.MapBuilder.init(a);
+    try code.put("wasm", cbor.cidv(module));
+    var r = cbor.MapBuilder.init(a);
+    try r.put("kind", cbor.string("program"));
+    try r.put("name", cbor.string("kernel"));
+    try r.put("code", code.value());
+    try r.put("inputs", m.inputs);
+    try r.put("services", m.services);
+    try r.put("description", m.description);
+    try r.put("app", cbor.string("kernel"));
+    const programs = try a.dupe(cbor.Entry, &.{.{ .key = "kernel", .value = cbor.cidv(try c.record(r.value())) }});
+    var rec = cbor.MapBuilder.init(a);
+    try rec.put("kind", cbor.string("app"));
+    try rec.put("name", cbor.string("kernel"));
+    try rec.put("programs", .{ .map = programs });
+    try rec.put("tree", cbor.cidv(at.root));
+    const progs = try a.dupe(bm.Program, &.{.{ .role = "kernel", .kind = .wasm, .path = "bin/kernel.wasm", .name = "kernel" }});
+    return .{
+        .entry = "etc/kernel.wasm",
+        .files = files,
+        .checked = .{ .name = "kernel", .version = "", .programs = progs, .declared = &.{}, .routes = &.{}, .provides = &.{}, .requires = &.{}, .calls = null, .services = &.{}, .fields = &.{} },
+        .programs = programs,
+        .tree = at.root,
+        .record = try c.record(rec.value()),
+    };
 }
 
 /// A wasm core module or component by its preamble.

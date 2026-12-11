@@ -9,6 +9,11 @@
 // which entries are inside the image, and checks no rule about a handle, a network or a domain: the
 // kernel does all of that and its refusal is passed on as given.
 //
+// The kernel (plan-ka-kernelcode 2.3): the image's `etc/kernel.wasm` is the kernel the instance starts
+// with, made the app `kernel` by the kernel's install rules and stated as `kernel/code` by its first
+// step. An image that carries none gets the host's shipped kernel (Config.Kernel) added as that file,
+// the way `granted` adds a changed etc/config.json. That is the one image file the host reads.
+//
 // What a made instance leaves: ONE write to the set named by the handle (none when the boot fails),
 // its first step settled in it: a set with a settled step is a made
 // instance (Made, store.Made), and there is no half-made one. The host writes nothing of its own: which instances
@@ -60,6 +65,9 @@ type Config struct {
 	// Booted: told of every instance Make made, before Make returns (the host: it runs now). Nil:
 	// nothing told.
 	Booted func(Instance)
+	// Kernel: the host's shipped kernel, added as etc/kernel.wasm to an image's files that carry none
+	// (plan-ka-kernelcode A1). Nil: nothing added.
+	Kernel []byte
 }
 
 // Instance: a made instance: its handle and the apps its first step installed (Apps).
@@ -175,6 +183,9 @@ func (m *Maker) boot(ctx context.Context, handle string, im Image, grants map[st
 			return Instance{}, err
 		}
 	}
+	if files, err = m.withKernel(src, files); err != nil {
+		return Instance{}, err
+	}
 	now := time.Now()
 	input := map[string]any{
 		"image":    files,
@@ -232,7 +243,8 @@ func (m *Maker) made(handle string) (Instance, error) {
 }
 
 // Apps: the apps a first step installed — its `kernel/head/<app>/app` facts, one per app the image
-// installed (kernel-zig/src/boot_rules.zig; the chain instance's image has none), sorted.
+// installed (kernel-zig/src/boot_rules.zig), the app `kernel` among them when the image carried a kernel
+// (plan-ka-kernelcode K-N4; the chain instance's image has no other), sorted.
 func Apps(first store.SettledStep) []string {
 	apps := []string{}
 	for _, name := range first.Facts {
@@ -288,17 +300,43 @@ func granted(src *source, im Image, files []any, grants map[string][]string) ([]
 	if err != nil {
 		return nil, err
 	}
-	entry := map[string]any{"path": configPath, "mode": "100644", "blob": c}
+	return place(files, map[string]any{"path": configPath, "mode": "100644", "blob": c}), nil
+}
+
+// kernelPath: the image file that holds the kernel the instance starts with (plan-ka-kernelcode 2.3).
+const kernelPath = "etc/kernel.wasm"
+
+// withKernel: the walked image's file list with the host's shipped kernel (Config.Kernel) added as
+// etc/kernel.wasm when the image carries none; as walked otherwise, or when the host adds none.
+func (m *Maker) withKernel(src *source, files []any) ([]any, error) {
+	if m.c.Kernel == nil {
+		return files, nil
+	}
+	for _, f := range files {
+		if p, _ := f.(map[string]any)["path"].(string); p == kernelPath {
+			return files, nil
+		}
+	}
+	c, err := src.addBytes(m.c.Kernel)
+	if err != nil {
+		return nil, err
+	}
+	return place(files, map[string]any{"path": kernelPath, "mode": "100644", "blob": c}), nil
+}
+
+// place: files with entry in its path's place in the walk's order, replacing a file of that path.
+func place(files []any, entry map[string]any) []any {
+	at := entry["path"].(string)
 	out := make([]any, 0, len(files)+1)
 	placed := false
 	for _, f := range files {
 		p, _ := f.(map[string]any)["path"].(string)
 		switch {
 		case placed:
-		case p == configPath:
+		case p == at:
 			out, placed = append(out, entry), true
 			continue
-		case p > configPath: // none in the image: in its place in the walk's order
+		case p > at: // none in the image: in its place in the walk's order
 			out, placed = append(out, entry), true
 		}
 		out = append(out, f)
@@ -306,7 +344,7 @@ func granted(src *source, im Image, files []any, grants map[string][]string) ([]
 	if !placed {
 		out = append(out, entry)
 	}
-	return out, nil
+	return out
 }
 
 // identity: the instance key's public key, 33 bytes compressed (keys, H4). Only this goes to the

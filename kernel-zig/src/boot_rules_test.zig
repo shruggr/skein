@@ -870,3 +870,48 @@ test "boot: SKEIN_K6A_COMPARE — print what the kernel would hold for each imag
     }
     std.debug.print("{s}", .{out.items});
 }
+
+test "plan-ka-kernelcode 10: etc/kernel.wasm is the app `kernel`, last of `heads` and in `apps`; none: no kernel app, nothing refused; not wasm: no kernel app; a `kernel` app folder as well: R65" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem.init(a);
+    const kbytes = "\x00asm\x01\x00\x00\x00the-kernel";
+    // With etc/kernel.wasm: the app `kernel`, after the image's app x.
+    var img = try image(a, &mem, "{\"install\": [\"../x\"]}");
+    try img.set("etc/kernel.wasm", kbytes);
+    const p = try ok(try boot(a, &mem, img.items(), &.{.{ .entry = "../x", .files = try app(a, &mem, one_app, &.{"bin/main.wasm"}) }}));
+    try testing.expectEqual(@as(usize, 2), p.apps.len);
+    try testing.expectEqualStrings("x", p.apps[0]);
+    try testing.expectEqualStrings("kernel", p.apps[1]);
+    const hs = p.genesis.get("heads").?.map;
+    try testing.expectEqualStrings("kernel/app", hs[hs.len - 1].key);
+    const rec = try recordOf(a, p, hs[hs.len - 1].value.cid);
+    try testing.expectEqualStrings("app", Value.str(rec.get("kind")).?);
+    try testing.expectEqualStrings("kernel", Value.str(rec.get("name")).?);
+    try testing.expect(rec.get("version") == null);
+    try testing.expectEqual(@as(usize, 1), rec.get("programs").?.map.len);
+    const prog = try recordOf(a, p, rec.get("programs").?.get("kernel").?.cid);
+    try testing.expectEqualStrings("program", Value.str(prog.get("kind")).?);
+    try testing.expectEqualStrings("kernel", Value.str(prog.get("name")).?);
+    try testing.expectEqualStrings("kernel", Value.str(prog.get("app")).?);
+    const code = Value.cidOf(prog.get("code").?.get("wasm")).?;
+    try testing.expectEqualSlices(u8, try cidm.ofRaw(a, kbytes), code);
+    try testing.expectEqualSlices(u8, kbytes, blockOf(p, code).?);
+    // Its tree holds bin/kernel.wasm, the image file's blob.
+    try testing.expect(blockOf(p, Value.cidOf(rec.get("tree")).?) != null);
+    // Without it: no kernel app, nothing refused.
+    var plain = try image(a, &mem, "{\"install\": [\"../x\"]}");
+    const q = try ok(try boot(a, &mem, plain.items(), &.{.{ .entry = "../x", .files = try app(a, &mem, one_app, &.{"bin/main.wasm"}) }}));
+    try testing.expectEqual(@as(usize, 1), q.apps.len);
+    try testing.expect(q.genesis.get("heads").?.get("kernel/app") == null);
+    // Not wasm: no kernel app, nothing refused (K-N7).
+    var junk = try image(a, &mem, "{\"install\": [\"../x\"]}");
+    try junk.set("etc/kernel.wasm", "not a module");
+    const r = try ok(try boot(a, &mem, junk.items(), &.{.{ .entry = "../x", .files = try app(a, &mem, one_app, &.{"bin/main.wasm"}) }}));
+    try testing.expectEqual(@as(usize, 1), r.apps.len);
+    // A `kernel` app folder as well (K-N3): installed twice, R65.
+    var twice = try image(a, &mem, "{\"install\": [\"../kernel\"]}");
+    try twice.set("etc/kernel.wasm", kbytes);
+    try refused(try boot(a, &mem, twice.items(), &.{.{ .entry = "../kernel", .files = try app(a, &mem, "{\"kind\": \"app\", \"name\": \"kernel\", \"version\": \"1.0.0\", \"programs\": {\"main\": \"bin/main.wasm\"}}", &.{"bin/main.wasm"}) }}), "app kernel installed twice");
+}

@@ -298,7 +298,7 @@ func (h *Host) start(ctx context.Context) error {
 	if err := h.svc.Start(ctx); err != nil {
 		return err
 	}
-	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Log: h.log, Booted: h.booted})
+	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Log: h.log, Booted: h.booted, Kernel: kernelwasm.Bytes()})
 	// 7. The host instance (hosting.go): booted on a fresh home, else recovered; its facts read whole and
 	// applied, before any other instance runs; 8. the instances they say run recovered through Kernels
 	// workers. Nothing else runs until the host program starts it (stopped.go).

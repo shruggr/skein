@@ -1066,7 +1066,7 @@ const World = struct {
     /// More of the genesis: its `calls` approvals, and the real signer app (test/boot/signer, the
     /// skein-signer build) installed at head `signer/app`, its program `signer`; `twin`: the test
     /// program installed again as the app so named (its program `main`, the same code), files and all.
-    const Extra = struct { calls: ?Value = null, signer_app: bool = false, handle: []const u8 = "t", twin: ?[]const u8 = null, absent: Absent = .none, defaults: ?Value = null, wasms: []const Wasm = &.{} };
+    const Extra = struct { calls: ?Value = null, signer_app: bool = false, handle: []const u8 = "t", twin: ?[]const u8 = null, absent: Absent = .none, defaults: ?Value = null, wasms: []const Wasm = &.{}, kernel: ?[]const u8 = null };
 
     /// An app installed at birth from these module bytes (as `apps`, its one program keyed `name`).
     const Wasm = struct { name: []const u8, bytes: []const u8 };
@@ -1183,6 +1183,29 @@ const World = struct {
             try ar.put("name", cbor.string("signer"));
             try ar.put("programs", pm.value());
             try hs.put("signer/app", cbor.cidv(try s.put(a_, ar.value())));
+        }
+        // plan-ka-kernelcode K-D8: the kernel app as the image builder makes it from etc/kernel.wasm
+        // (`extra.kernel`: its bytes, a stand-in: nothing here runs it), last of the heads.
+        if (extra.kernel) |bytes| {
+            const bc = try cidm.ofRaw(a_, bytes);
+            try s.putBlock(bc, bytes);
+            var cd = cbor.MapBuilder.init(a_);
+            try cd.put("wasm", cbor.cidv(bc));
+            var pr = cbor.MapBuilder.init(a_);
+            try pr.put("kind", cbor.string("program"));
+            try pr.put("name", cbor.string("kernel"));
+            try pr.put("code", cd.value());
+            try pr.put("inputs", .{ .map = &.{} });
+            try pr.put("services", .{ .array = &.{} });
+            try pr.put("description", cbor.string("kernel (from the system tree)"));
+            try pr.put("app", cbor.string("kernel"));
+            var pm = cbor.MapBuilder.init(a_);
+            try pm.put("kernel", cbor.cidv(try s.put(a_, pr.value())));
+            var ar = cbor.MapBuilder.init(a_);
+            try ar.put("kind", cbor.string("app"));
+            try ar.put("name", cbor.string("kernel"));
+            try ar.put("programs", pm.value());
+            try hs.put("kernel/app", cbor.cidv(try s.put(a_, ar.value())));
         }
         var g = cbor.MapBuilder.init(a_);
         try g.put("kind", cbor.string("genesis"));
@@ -2507,6 +2530,26 @@ test "stage S4: a grant is a fact its kernel step states — {held}, only when i
     try testing.expect(try grants.holdsService(a, w.store(), null, "next", "signer"));
     // No grants record and no head `grants`.
     try testing.expect((try w.head("grants")) == null);
+}
+
+test "plan-ka-kernelcode 11: the first step states the kernel app's head then `kernel/code`, after the image's other heads; then the fuel compiler and the instance's self" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const kbytes = "\x00asm\x01\x00\x00\x00";
+    const w = try World.initExtra(testing.allocator, try startRows(arena.allocator()), true, &.{}, null, .{ .kernel = kbytes });
+    defer w.deinit();
+    const a = w.a();
+    const first = (try w.store().firstStep(a)).?;
+    const t = Value.cidOf((try w.store().get(a, first)).?.get("thread")).?;
+    const st = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?.settled.get("facts").?.array;
+    try testing.expectEqualStrings("kernel/head/next/app", logm.itemOf(st[st.len - 6]).?.name);
+    try testing.expectEqualStrings("kernel/head/kernel/app", logm.itemOf(st[st.len - 5]).?.name);
+    try testing.expectEqualSlices(u8, (try w.head("kernel/app")).?, logm.itemOf(st[st.len - 5]).?.value);
+    try testing.expectEqualStrings(logm.CODE_FACT, logm.itemOf(st[st.len - 4]).?.name);
+    try testing.expectEqualSlices(u8, try cidm.ofRaw(a, kbytes), logm.codeOf((try w.store().get(a, logm.itemOf(st[st.len - 4]).?.value)).?).?);
+    try testing.expectEqualStrings(logm.FUEL_FACT, logm.itemOf(st[st.len - 3]).?.name);
+    try testing.expectEqualStrings(logm.IDENTITY_FACT, logm.itemOf(st[st.len - 2]).?.name);
+    try testing.expectEqualStrings(logm.HANDLE_FACT, logm.itemOf(st[st.len - 1]).?.name);
 }
 
 test "stage S4: the genesis's step states its grants (role order, keys as listed); no head `grants`" {

@@ -50,7 +50,7 @@ func TestTxstatusAndOverlay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(ts.Apps) != 1 || ts.Apps[0] != "txstatus" {
+			if strings.Join(ts.Apps, ",") != "kernel,txstatus" { // the app kernel: the kernel this host added (plan-ka-kernelcode K-N4)
 				t.Fatalf("%+v", ts)
 			}
 			// one Writer for Made's look, one per skein_boot call (need, then made; kernel-app stage 4:
@@ -65,7 +65,7 @@ func TestTxstatusAndOverlay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(ov.Apps) != 1 || ov.Apps[0] != "overlay" {
+			if strings.Join(ov.Apps, ",") != "kernel,overlay" {
 				t.Fatalf("%+v", ov)
 			}
 			if n := rows(t, p, "ov1"); n != 20 {
@@ -120,7 +120,7 @@ func TestInsideEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(in.Apps) != 1 || in.Apps[0] != "txstatus" {
+	if strings.Join(in.Apps, ",") != "kernel,txstatus" {
 		t.Fatalf("%+v", in)
 	}
 	if n := s.count(s.writers, "inside"); n != 2 {

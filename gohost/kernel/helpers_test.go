@@ -450,7 +450,8 @@ func image(t testing.TB, given map[string][]byte, appsJSON string) []any {
 	if appsJSON != "" {
 		img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(given, []byte(appsJSON))})
 	}
-	return img
+	// The shipped kernel as etc/kernel.wasm, as the stock host's boot adds it (plan-ka-kernelcode A1).
+	return append(img, map[string]any{"path": "etc/kernel.wasm", "mode": "100644", "blob": gitBlob(given, kernelwasm.Bytes())})
 }
 
 // bootInput: the boot input object {image, apps, identity, handle} put in given; its CID.

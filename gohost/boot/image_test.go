@@ -83,7 +83,7 @@ func TestBootWritesOnlyThePlan(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(in.Apps) != 1 || in.Apps[0] != "txstatus" {
+			if strings.Join(in.Apps, ",") != "kernel,txstatus" {
 				t.Fatalf("%+v", in)
 			}
 			if n := s.count(s.commits, tsHandle); n != 1 {

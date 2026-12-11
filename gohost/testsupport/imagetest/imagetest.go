@@ -4,10 +4,11 @@
 // and the input object's CID, for pool.Pool.Image or kernel.Kernel.Enter({image}). The kernel's
 // install rules decide everything (kernel-zig/src/boot_rules.zig, boot_manifest.zig): this package
 // only writes the files a folder would hold — etc/routes.json, etc/config.json, etc/apps.json and,
-// per app, etc/app.json and bin/<name>.wasm — and hands every app up front in the input's `apps` (no
-// `need` round trip).
+// per app, etc/app.json and bin/<name>.wasm, and etc/kernel.wasm (the kernel the instance starts with,
+// plan-ka-kernelcode: the shipped kernel unless the Spec names another or none) — and hands every app
+// up front in the input's `apps` (no `need` round trip).
 //
-// It imports nothing of the host's but dagcbor, so the kernel's own tests can use it.
+// It imports nothing of the host's but dagcbor and kernelwasm, so the kernel's own tests can use it.
 package imagetest
 
 import (
@@ -22,6 +23,7 @@ import (
 	mh "github.com/multiformats/go-multihash"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/kernelwasm"
 )
 
 // Program: one program of an app — the role it is reached by ("<app>.<role>.<fn>"), the file name
@@ -55,6 +57,11 @@ type Spec struct {
 	Identity []byte              // the instance key, 33 bytes compressed
 	Handle   string
 	Files    map[string][]byte // other files of the image, by path
+	// Kernel: the image's etc/kernel.wasm (the app `kernel`, `kernel/code`); nil: the shipped kernel
+	// (kernelwasm), as the stock host adds it to an image that carries none.
+	Kernel []byte
+	// NoKernel: no etc/kernel.wasm at all (the instance names no kernel: plan-ka-kernelcode test 7).
+	NoKernel bool
 }
 
 // Built: a Spec as the {image} call takes it.
@@ -125,8 +132,19 @@ func Build(s Spec) (Built, error) {
 		}
 		image = append(image, f)
 	}
-	for _, p := range sortedKeys(s.Files) {
-		image = append(image, file(p, s.Files[p], "100644"))
+	files := map[string][]byte{}
+	for p, b := range s.Files {
+		files[p] = b
+	}
+	if _, ok := files["etc/kernel.wasm"]; !ok && !s.NoKernel {
+		k := s.Kernel
+		if k == nil {
+			k = kernelwasm.Bytes()
+		}
+		files["etc/kernel.wasm"] = k
+	}
+	for _, p := range sortedKeys(files) {
+		image = append(image, file(p, files[p], "100644"))
 	}
 	in := map[string]any{"image": image, "apps": apps, "identity": s.Identity, "handle": s.Handle}
 	b, err := dagcbor.Encode(in)

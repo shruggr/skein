@@ -472,7 +472,7 @@ func TestProductInstances(t *testing.T) {
 	}
 	// The host's own instances (the host instance, and the chain instance the stock host makes at its
 	// first start: plan-chain-module Q-I) and the one made.
-	if l := v.h.Instances(); len(l) != 3 || l[2].Handle != "x" || strings.Join(l[2].Apps, ",") != "txstatus" || l[1].Handle != "host" || l[0].Handle != ChainInstance || len(l[0].Apps) != 0 {
+	if l := v.h.Instances(); len(l) != 3 || l[2].Handle != "x" || strings.Join(l[2].Apps, ",") != "kernel,txstatus" || l[1].Handle != "host" || l[0].Handle != ChainInstance || strings.Join(l[0].Apps, ",") != "kernel" {
 		t.Fatalf("Instances: %+v", l)
 	}
 	v.stop()
@@ -523,7 +523,7 @@ func TestChainInstanceGenesis(t *testing.T) {
 			t.Fatal("no chain instance")
 		}
 		for _, in := range v.h.Instances() {
-			if in.Handle == ChainInstance && len(in.Apps) != 0 {
+			if in.Handle == ChainInstance && strings.Join(in.Apps, ",") != "kernel" { // the binary's kernel only
 				t.Fatalf("the chain instance's apps: %v", in.Apps)
 			}
 		}

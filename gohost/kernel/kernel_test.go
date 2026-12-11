@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -228,14 +229,16 @@ func TestBoot(t *testing.T) {
 			if h, ok, _ := store.Latest(dst, "kernel/head/main"); !ok || !h.Record.Equals(asCID(t, genesis["tree"])) {
 				t.Fatal("head main")
 			}
-			// The one app installed (what boot.Apps reads from the first step).
+			// The one app installed and the kernel's own (what boot.Apps reads from the first step; the
+			// image's etc/kernel.wasm: plan-ka-kernelcode).
 			var apps []string
 			for _, f := range first.Facts {
 				if strings.HasPrefix(f, "kernel/head/") && strings.HasSuffix(f, "/app") {
 					apps = append(apps, f)
 				}
 			}
-			if len(apps) != 1 || apps[0] != "kernel/head/txstatus/app" {
+			slices.Sort(apps) // the statement order is the kernel's test (runtime_test, plan-ka-kernelcode 11)
+			if strings.Join(apps, ",") != "kernel/head/kernel/app,kernel/head/txstatus/app" {
 				t.Fatalf("apps %v", apps)
 			}
 			if _, ok, _ := store.Latest(dst, "kernel/route/path/"+hex.EncodeToString([]byte("/txstatus/submit"))); !ok {
