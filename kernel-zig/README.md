@@ -57,10 +57,16 @@ what it read of its thread (its newest step): a write refused by it wrote nothin
 takes in the store as it holds it and makes the call again, with the same time. A due call that
 fails writes nothing; the thread stays due and the call is made again.
 The row's handler runs directly — an app's
-class (the request's thread) or a kernel operation (objects, head, route, grant, claim, sign; reject only in the chain instance) that
+class (the request's thread) or a kernel operation (objects, head, route, grant, claim, fuel; reject only in the chain instance) that
 returns data. A kernel step (`kernel.<op>`, `kernel.genesis`, `kernel.commit`, `kernel.sign`) lists
 what it states as an app step does (`program.Said`) and reads it first — its reads, its statements
-(a head moved among them: `kernel/head/<name>`), its answer and its end; it writes nothing directly. THE STEP MODEL (format 26): a thread is a kernel-held object of a CLASS, fields and
+(a head moved among them: `kernel/head/<name>`), its answer and its end; it writes nothing directly.
+A SIGNING THREAD (kernel-app stage 8) is a launched thread of ONE step, `kernel.sign`: it asks the
+instance's wallet mid-step (the `skein_peer.request("wallet")` import, the BRC-100 frame its opening
+holds as `sign`), checks the answer against the instance's key where it can (`verified`, `failed`;
+else `host`) and ends done with `{frame, check}` or failed; a host with no wallet is the host's fault
+(nothing written). A rerun of the step asks the wallet again (encrypt draws a fresh IV; the other
+calls answer the same). THE STEP MODEL (format 26): a thread is a kernel-held object of a CLASS, fields and
 methods; a STEP is one method run over ONE arrival — input `{kind: "step", class, method, fields?,
 arrival: {at, request | firing | launched | continuation}, self: {handle, identity}}`, output
 `{fields: bytes, next: {done: value} | {wait: [thread CIDs], method}}`. A wait's method runs once
@@ -259,7 +265,7 @@ imports in `program.zig`):
   differs). The kernel's facts: `kernel/step` and `kernel/thread/<id>` (the step record),
   `kernel/request/<address>` `{}`, `kernel/unique/<key, hex>` (a link to the admitting step's kernel part),
   `kernel/taken/<source>/<fact, hex>/<route, hex>` (a link to the ping's read), `kernel/await/<S>`
-  (a link to the opening of a thread that waits on S), `kernel/sign/<id>` `{thread}`,
+  (a link to the opening of a thread that waits on S),
   `kernel/srv/<service>/<path>` `{from, request}`, and (stage S4) the grants, `{held: bool}` each —
   `kernel/grant/<role>/<key, hex>` (the key holds the role), `kernel/call/<caller>/<callee>/<name,
   hex>` (the caller may call the callee under the name; `*`, hex `2a`: any name) and
@@ -411,7 +417,7 @@ no log (kernel-app stage 4): an instance is its steps, and a set holds one when 
 
 | map | key → value | answers |
 |---|---|---|
-| `events` (`v`) | name ‖ 0 ‖ tick ‖ i → content | the facts, by name and version: every step (`kernel/step`, `kernel/thread/<T>`), and every statement — `kernel/request`, `kernel/unique`, `kernel/taken`, `kernel/await`, `kernel/sign`, `kernel/srv`, `kernel/on`, `kernel/head/<name>` (a head: what it names now is its latest, `head`), an app's |
+| `events` (`v`) | name ‖ 0 ‖ tick ‖ i → content | the facts, by name and version: every step (`kernel/step`, `kernel/thread/<T>`), and every statement — `kernel/request`, `kernel/unique`, `kernel/taken`, `kernel/await`, `kernel/srv`, `kernel/on`, `kernel/head/<name>` (a head: what it names now is its latest, `head`), an app's |
 | `meta` (`m`) | "format" → the format | the index's format |
 
 A thread's state is its newest step (its newest place-0 `kernel/thread/<T>`); the instance's clock
