@@ -13,7 +13,8 @@ import (
 // goroutine that is calling the Kernel.
 type Peers struct {
 	// Wallet answers a BRC-100 request frame with a result frame (raw frames: the dag-cbor byte
-	// string around them is this package's). Nil: "this host answers no wallet".
+	// string around them is this package's): the kernel's key work, asked mid-call. Nil: the host
+	// has no wallet for the instance — a call that asks it fails (the host's fault), nothing written.
 	Wallet func(frame []byte) ([]byte, error)
 	// ChainCheck: the chain's one host function, `chain.check` (kernel-app section 6;
 	// kernel-zig/src/scheduler.zig chainSubmit): a dag-cbor request ({beef} or {reject}) in, the

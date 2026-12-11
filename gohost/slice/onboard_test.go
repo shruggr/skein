@@ -3,12 +3,12 @@ package slice
 // The onboard app (skein-onboard `next`, event-first; onboard 0.8.0: the instance is the certifier,
 // agent-env plans/accounts-next/plan-one-key.md) on the Go host: the whole host as host.Start makes it,
 // the real kernel, an instance from an image installing onboard and the signer app with onboard's own
-// image rows (the /kernel/sign row among them; apptest.Services), every request over real HTTP through
+// image rows (apptest.Services), every request over real HTTP through
 // @bsv/sdk as the page uses it (cmd/skein/testdata/onboard.mjs). Each registration issues its
 // certificate in its own handler AS THE INSTANCE, the key work four signing threads through the signer
-// app that the host answers with the instance's key; the manifest names that key. Then the instance's
-// event index: the bindings, keys, certificates (verified with go-sdk against the instance's identity
-// key) and signing threads; no issue queue or hand-in fact; nothing for a refusal.
+// app, each a step that asks the instance's wallet (kernel-app stage 8); the manifest names that key.
+// Then the instance's event index: the bindings, keys, certificates (verified with go-sdk against the
+// instance's identity key) and signing threads; no issue queue; nothing for a refusal.
 //
 // SKEIN_ONBOARD_DIR: a skein-onboard folder (etc/app.json, bin/onboard.wasm, zig-out/dist/onboard,
 // image/etc/apps.json for its root rows). SKEIN_SIGNER_DIR: a skein-signer folder (etc/app.json,
@@ -110,7 +110,35 @@ func TestOnboard(t *testing.T) {
 			})
 			return rows
 		})
+		if got := e.signingThreads(obHandle); got != 24 {
+			t.Fatalf("%d signing threads, want 24 (four per certificate)", got)
+		}
 	})
+}
+
+// signingThreads: h's signing threads (kernel-app stage 8): the threads of its steps whose opening holds
+// the frame it signs (`sign`) — each a thread of one step, kernel.sign, that asked the wallet.
+func (e *env) signingThreads(h string) int {
+	e.t.Helper()
+	n := 0
+	e.view(h, func(c *pool.Call, ok func(kernel.Reply, error) any) {
+		seen := map[cid.Cid]bool{}
+		for _, x := range ok(c.Op("events", map[string]any{"name": "kernel/step"})).([]any) {
+			th, _ := x.(map[string]any)["record"].(map[string]any)["thread"].(cid.Cid)
+			if seen[th] {
+				continue
+			}
+			seen[th] = true
+			if r, err := c.Op("get", th); err == nil && r.Error == "" {
+				if v, err := r.Value(); err == nil {
+					if o, _ := v.(map[string]any); o["sign"] != nil {
+						n++
+					}
+				}
+			}
+		}
+	})
+	return n
 }
 
 // obHold: once fact is saved on handle (the first time), handle's commit turn held for for_ (a pool
@@ -238,7 +266,7 @@ func obCheckFull(t testing.TB, out obOut, identity string, q func(map[string]any
 		"onboard/certificate/alice": 4, "onboard/handle/bob": 0, "onboard/handle/id": 0,
 		"onboard/handle/carol": 1, "onboard/certificate/carol": 1, "onboard/handle/eve": 1, "onboard/certificate/eve": 1,
 		"onboard/profile/alice": 1, "onboard/profile/nobody": 0, "onboard/key/" + out.B: 0,
-		// No issue queue, no certifier's hand-in: each certificate is stated in its registration's own step.
+		// No issue queue: each certificate is stated in its registration's own step.
 		"onboard/issue": 0, "onboard/certified": 0,
 	} {
 		if got := len(n(name)); got != want {
@@ -266,9 +294,6 @@ func obCheckFull(t testing.TB, out obOut, identity string, q func(map[string]any
 			t.Fatalf("certificate fact %s: serial %v is no binding of its handle", c.at, c.rec["serialNumber"])
 		}
 		obIssued(t, *binding, c, identity, hex.EncodeToString(binding.rec["subject"].([]byte)))
-	}
-	if got := len(q(map[string]any{"prefix": "kernel/sign/"})); got != 24 {
-		t.Fatalf("%d signing threads, want 24 (four per certificate)", got)
 	}
 }
 

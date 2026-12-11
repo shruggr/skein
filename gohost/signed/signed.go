@@ -20,8 +20,7 @@ import (
 
 // Signature: the record's `signature`, dag-cbor {scheme: "signed", sender, recipient, nonce,
 // signature}, from w's identity key to the instance whose identity key is recipient (33 bytes,
-// compressed), over payload. w: any go-sdk wallet (the host's signing answerer passes the
-// instance's own, keys.Keys.Wallet).
+// compressed), over payload. w: any go-sdk wallet.
 func Signature(ctx context.Context, w wallet.Interface, recipient []byte, payload map[string]any) (dagcbor.Raw, error) {
 	if w == nil || len(recipient) != 33 {
 		return nil, errors.New("signed: want a wallet and the recipient's 33-byte identity key")

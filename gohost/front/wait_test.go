@@ -32,10 +32,11 @@ import (
 )
 
 // Design 2d, the front's wait over a real pool: an instance "a" of the kernel's test program
-// (kernel-zig/test/call/next.wasm), its saves told to the front's Service. A request is held only by
-// a thread answered from outside (D2): the instance holds the kernel service `signer`; a request
-// waits on a signing thread (/awaitthread on one /sign-nowait made) and the test hands the answer in
-// (/kernel/sign, signed by the instance's own key) when it chooses.
+// (kernel-zig/test/call/next.wasm), its saves told to the front's Service. The instance holds the
+// kernel service `signer` and its pool the instance's wallet (kernel-app stage 8: a signing thread's
+// one step asks it mid-step); a request waits on a signing thread (/awaitthread on one /sign-nowait
+// made) whose step the test's store refuses until the test lets it go (holdStep): then the due
+// service, making the call again, lands it.
 
 var waitRows = []any{
 	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
@@ -44,15 +45,40 @@ var waitRows = []any{
 	map[string]any{"kind": "request", "path": "/awaitthread", "role": "user", "handler": "next.main.awaitthread"},
 	map[string]any{"kind": "request", "path": "/awaitthread-open", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.awaitthread"},
 	map[string]any{"kind": "request", "path": "/selfwait", "role": "user", "handler": "next.main.selfwait"},
-	map[string]any{"kind": "request", "path": "/kernel/sign", "role": "user", "handler": "kernel.sign"},
 }
 
 // failing: a store whose writers' batch commits fail while `fail` is above 0 and the
-// `skip` before them have passed (each failure counts `fail` down).
+// `skip` before them have passed (each failure counts `fail` down); and that refuses every step of
+// the held thread (holdStep). reply: the wallet's answer to an encrypt frame, if set (the test's
+// scripted answer; else the instance's wallet answers).
 type failing struct {
 	store.Engine
 	mu         sync.Mutex
 	skip, fail int
+	holding    bool
+	holdAfter  int
+	held       cid.Cid
+	reply      []byte
+}
+
+// holdStep: the step written after the next n is refused, and every later step of its thread, until
+// the returned release (then the due service's next call lands it).
+func (e *failing) holdStep(n int) (release func()) {
+	e.mu.Lock()
+	e.holding, e.holdAfter, e.held = true, n, cid.Undef
+	e.mu.Unlock()
+	return func() {
+		e.mu.Lock()
+		e.holding, e.held = false, cid.Undef
+		e.mu.Unlock()
+	}
+}
+
+// heldThread: the thread whose steps are refused (cid.Undef: none yet).
+func (e *failing) heldThread() cid.Cid {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.held
 }
 
 func (e *failing) Writer(set string) (store.Store, error) {
@@ -65,19 +91,22 @@ func (e *failing) Writer(set string) (store.Store, error) {
 
 type failingStore struct {
 	store.Store
-	e     *failing
-	batch bool
+	e      *failing
+	batch  bool
+	refuse bool
 }
 
 // Begin: every batch is a write — each is counted at its commit (a Commit with no batch is none).
-func (s *failingStore) Begin() error { s.batch = true; return s.Store.Begin() }
+func (s *failingStore) Begin() error { s.batch, s.refuse = true, false; return s.Store.Begin() }
 
 func (s *failingStore) Commit() error {
 	if s.batch {
 		s.batch = false
 		s.e.mu.Lock()
-		fail := false
-		if s.e.skip > 0 {
+		fail := s.refuse
+		if fail {
+			s.refuse = false
+		} else if s.e.skip > 0 {
 			s.e.skip--
 		} else if s.e.fail > 0 {
 			s.e.fail--
@@ -92,7 +121,22 @@ func (s *failingStore) Commit() error {
 	return s.Store.Commit()
 }
 
-func (s *failingStore) Step(st store.Step) error { return s.Store.(store.Conditional).Step(st) }
+// Step: the batch's step — refused at its commit if it is the held thread's (holdStep).
+func (s *failingStore) Step(st store.Step) error {
+	s.e.mu.Lock()
+	if s.e.holding && !s.e.held.Defined() {
+		if s.e.holdAfter > 0 {
+			s.e.holdAfter--
+		} else {
+			s.e.held = st.Thread
+		}
+	}
+	if s.e.held.Defined() && st.Thread.Equals(s.e.held) {
+		s.refuse = true
+	}
+	s.e.mu.Unlock()
+	return s.Store.(store.Conditional).Step(st)
+}
 
 func (s *failingStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
 
@@ -125,7 +169,25 @@ func waitFrontWith(t *testing.T, b enginetest.Backend, more ...tell.Service) (*F
 		t.Fatal(err)
 	}
 	s := &failing{Engine: mem.New()}
-	p, err := pool.New(pool.Config{Engine: e, Store: s, Size: 2})
+	iw, err := wallet.NewCompletedProtoWallet(ik)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := substrates.NewWalletWireProcessor(iw)
+	answer := func(ctx context.Context, _ string, frame []byte) []byte {
+		s.mu.Lock()
+		reply := s.reply
+		s.mu.Unlock()
+		if reply != nil && len(frame) > 0 && frame[0] == 11 {
+			return reply
+		}
+		out, err := wire.TransmitToWallet(ctx, frame)
+		if err != nil {
+			t.Errorf("the wallet: %v", err)
+		}
+		return out
+	}
+	p, err := pool.New(pool.Config{Engine: e, Store: s, Size: 2, Wallet: answer})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,10 +351,11 @@ func (c *captured) TransmitToWallet(_ context.Context, m []byte) ([]byte, error)
 	return nil, errors.New("captured")
 }
 
-// signingThread (D2): a signing thread of instance "a" (/sign-nowait: go-sdk's createSignature
-// frame), and the hand-in that answers it — go-sdk's answer, POST /kernel/sign signed by ik, the
-// instance's own key — for the test to send when it chooses.
-func signingThread(t *testing.T, f *Front, ik *ec.PrivateKey) (cid.Cid, map[string]any) {
+// signingThread: a signing thread of instance "a" (/sign-nowait: go-sdk's createSignature frame)
+// whose step is held (holdStep: the third step written after arming — after /sign-nowait's COMMIT and
+// its handler's step, each the due service's call in turn), and the release that lets the due
+// service land it.
+func signingThread(t *testing.T, f *Front, fs *failing, ik *ec.PrivateKey) (cid.Cid, func()) {
 	t.Helper()
 	c := &captured{}
 	_, _ = (&substrates.WalletWireTransceiver{Wire: c}).CreateSignature(context.Background(), wallet.CreateSignatureArgs{EncryptionArgs: wallet.EncryptionArgs{
@@ -305,6 +368,7 @@ func signingThread(t *testing.T, f *Front, ik *ec.PrivateKey) (cid.Cid, map[stri
 	if err != nil {
 		t.Fatal(err)
 	}
+	release := fs.holdStep(2)
 	cm := commitRecord(t, f, signedRecord(t, stranger, ik, "/sign-nowait", c.frame))
 	th, _ := cm["thread"].(cid.Cid)
 	until(t, "/sign-nowait answered", func() bool { return answerOn(t, f, th)["answer"] != nil })
@@ -312,18 +376,11 @@ func signingThread(t *testing.T, f *Front, ik *ec.PrivateKey) (cid.Cid, map[stri
 	body, _ := ans["body"].([]byte)
 	m, err := dagcbor.Map(body)
 	st, _ := m["thread"].(cid.Cid)
-	if err != nil || !st.Defined() {
-		t.Fatalf("/sign-nowait: %v", cm)
+	until(t, "the signing step held", func() bool { return fs.heldThread().Defined() })
+	if err != nil || !st.Defined() || !fs.heldThread().Equals(st) {
+		t.Fatalf("/sign-nowait: %v; held %s", m, fs.heldThread())
 	}
-	wl, err := wallet.NewCompletedProtoWallet(ik)
-	if err != nil {
-		t.Fatal(err)
-	}
-	frame, err := substrates.NewWalletWireProcessor(wl).TransmitToWallet(context.Background(), c.frame)
-	if err != nil || len(frame) == 0 || frame[0] != 0 {
-		t.Fatalf("go-sdk's answer: %x %v", frame, err)
-	}
-	return st, signedRecord(t, ik, ik, "/kernel/sign", dagcbor.MustEncode(map[string]any{"thread": st, "frame": frame}))
+	return st, release
 }
 
 // awaiting: a request record from a stranger to "a" that waits on the thread st (/awaitthread).
@@ -343,19 +400,18 @@ func awaiting(t *testing.T, ik *ec.PrivateKey, st cid.Cid) map[string]any {
 func TestWaitThreadFact(t *testing.T) {
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
-			f, ik := waitFront(t, b)
+			f, fs, ik := waitFrontOn(t, b)
 			ctx := context.Background()
-			// Committed waiting on a signing thread; then woken and finished by the hand-in of its
-			// answer (its fact saved, handed over with no waiter); only then the waiter.
-			st, answer := signingThread(t, f, ik)
+			// Committed waiting on a signing thread; then woken and finished when its step lands (its
+			// fact saved, handed over with no waiter); only then the waiter.
+			st, release := signingThread(t, f, fs, ik)
 			cm := commitRecord(t, f, awaiting(t, ik, st))
 			thread, _ := cm["thread"].(cid.Cid)
 			if cm["state"] != "waiting" || !thread.Defined() {
 				t.Fatalf("%v", cm)
 			}
-			if w := serveRecord(f, answer); w.Code != 202 { // the signing thread's next step: no answer of its own
-				t.Fatalf("the hand-in: %d %s", w.Code, w.Body)
-			}
+			release()
+			until(t, "the request's thread finished", func() bool { return answerOn(t, f, thread)["answer"] != nil })
 			if f.Waiting() != 0 {
 				t.Fatal("a waiter before any wait")
 			}
@@ -368,8 +424,8 @@ func TestWaitThreadFact(t *testing.T) {
 			if m, err := dagcbor.Map(w.Body.Bytes()); err != nil || m["resolved"] == nil {
 				t.Fatalf("%v %v", m, err)
 			}
-			// A waiter registered first: woken when the fact's save is told, when the hand-in finishes its thread.
-			st2, answer2 := signingThread(t, f, ik)
+			// A waiter registered first: woken when the fact's save is told, when the signing step lands.
+			st2, release2 := signingThread(t, f, fs, ik)
 			done := make(chan *httptest.ResponseRecorder, 1)
 			go func() { done <- serveRecord(f, awaiting(t, ik, st2)) }()
 			deadline := time.Now().Add(10 * time.Second)
@@ -379,9 +435,7 @@ func TestWaitThreadFact(t *testing.T) {
 			if f.Waiting() != 1 {
 				t.Fatal("the request is not waiting")
 			}
-			if w := serveRecord(f, answer2); w.Code != 202 {
-				t.Fatalf("the hand-in: %d %s", w.Code, w.Body)
-			}
+			release2()
 			select {
 			case w := <-done:
 				if m, err := dagcbor.Map(w.Body.Bytes()); w.Code != 200 || err != nil || m["resolved"] == nil {
@@ -478,11 +532,11 @@ func TestWaitNotProcessed(t *testing.T) {
 // name, are not woken; Stopping ends the waits.
 func TestService(t *testing.T) {
 	b := enginetest.Backends()[0]
-	f, ik := waitFront(t, b)
+	f, fs, ik := waitFrontOn(t, b)
 	if sv := f.Service(); sv.Durable || len(sv.Patterns) != 1 || sv.Patterns[0] != (tell.Pattern{Prefix: ThreadFacts}) {
 		t.Fatalf("%+v", sv)
 	}
-	st, answer := signingThread(t, f, ik)
+	st, release := signingThread(t, f, fs, ik)
 	cm := commitRecord(t, f, awaiting(t, ik, st))
 	th, _ := cm["thread"].(cid.Cid)
 	if cm["state"] != "waiting" || !th.Defined() {
@@ -494,16 +548,16 @@ func TestService(t *testing.T) {
 	defer f.ws.remove(ko, cho)
 	kt, cht := f.ws.add("a", testCID()) // a waiter of a thread with no fact
 	defer f.ws.remove(kt, cht)
-	woken := func(ch chan struct{}) bool {
+	woken := func(ch chan struct{}, d time.Duration) bool {
 		select {
 		case <-ch:
 			return true
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(d):
 			return false
 		}
 	}
-	commitRecord(t, f, answer) // wakes /awaitthread: its thread's fact, and the signing thread's
-	if !woken(ch) || woken(cho) || woken(cht) || f.Waiting() != 2 {
+	release() // the due service lands the signing step: wakes /awaitthread with its thread's fact
+	if !woken(ch, 15*time.Second) || woken(cho, 200*time.Millisecond) || woken(cht, 200*time.Millisecond) || f.Waiting() != 2 {
 		t.Fatal("the thread's fact did not wake its waiter alone")
 	}
 	if threadFact(th) != ThreadFacts+th.String() {
@@ -523,8 +577,8 @@ func TestService(t *testing.T) {
 func TestSameRequestFollowsItsThread(t *testing.T) {
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
-			f, ik := waitFront(t, b)
-			st, answer := signingThread(t, f, ik)
+			f, fs, ik := waitFrontOn(t, b)
+			st, release := signingThread(t, f, fs, ik)
 			rec := Record{Method: "POST", Path: "/awaitthread-open", Body: st.Bytes()}.value()
 			done := make(chan *httptest.ResponseRecorder, 2)
 			waiters := func(n int) {
@@ -541,9 +595,7 @@ func TestSameRequestFollowsItsThread(t *testing.T) {
 			waiters(1)
 			go func() { done <- serveRecord(f, rec) }()
 			waiters(2)
-			if w := serveRecord(f, answer); w.Code != 202 {
-				t.Fatalf("the hand-in: %d %s", w.Code, w.Body)
-			}
+			release()
 			var bodies [][]byte
 			for range 2 {
 				select {

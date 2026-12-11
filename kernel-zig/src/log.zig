@@ -340,23 +340,9 @@ pub fn requestFact() Value {
     return .{ .map = &.{} };
 }
 
-/// Design 6 (key work is a launched thread): the facts of signing threads: `kernel/sign/<the
-/// signing thread's id>`.
-pub const SIGN_FACTS = "kernel/sign/";
-
-/// A signing thread's fact — the kernel's request for the host to answer one key operation: its
-/// name `kernel/sign/<the thread, base32>`, its content {thread: <the thread's origin>} — a link to
-/// the origin (its `sign` frame), never the frame. Stated by the signing thread's first step (`kernel.sign`).
-pub fn signFact(a: std.mem.Allocator, thread: []const u8) !struct { name: []const u8, record: Value } {
-    const name = try std.mem.concat(a, u8, &.{ SIGN_FACTS, try cidm.format(a, thread) });
-    var rec = cbor.MapBuilder.init(a);
-    try rec.put("thread", cbor.cidv(thread));
-    return .{ .name = name, .record = rec.value() };
-}
-
 /// Service requests (plan-host-events.md section 9): `kernel/srv/<service>/<path>`, stated by the
-/// kernel for a step's `srv` call (scheduler.zig hSrv). Signing is not one: its facts stay
-/// `kernel/sign/`.
+/// kernel for a step's `srv` call (scheduler.zig hSrv). Signing is not one: it is a launched thread
+/// whose one step asks the wallet (scheduler.zig signStep).
 pub const SRV_FACTS = "kernel/srv/";
 
 pub const SrvFact = union(enum) { ok: struct { name: []const u8, record: Value }, bad: []const u8 };
@@ -431,7 +417,8 @@ test "plan-host-events 9: a service request's fact — kernel/srv/<service>/<pat
 }
 
 /// A signing thread's origin (design 6): {kind: "thread", sign: <a BRC-100 request frame>,
-/// cause: {thread, step?, place}} — no program runs for it; the host's answer ends it.
+/// cause: {thread, step?, place}} — no program runs for it; its one step, `kernel.sign`, asks the
+/// instance's wallet and ends it.
 pub fn isSignOrigin(o: Value) bool {
     if (o != .map) return false;
     if (!std.mem.eql(u8, Value.str(o.get("kind")) orelse "", "thread")) return false;

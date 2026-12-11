@@ -99,9 +99,10 @@ pub const Map = enum(u8) {
 /// `kernel/step` and `kernel/thread/<T>` at its version (tick, 0), its facts at (tick, 1, 2, …) — the
 /// commit step's `kernel/request`, `kernel/unique`, `kernel/taken`, `kernel/chain/tx/<txid>` (format 30:
 /// the follow fact; door.tx with the status), a wait's `kernel/await/<S>`, a head's `kernel/head/<name>` (an app's files git trees at heads `<app>/<head>`); no pointer (an
-/// instance is its settled steps). A store in any other format is refused (OLD_FORMAT_REFUSAL); the
-/// history of the formats is in the repository's log.
-pub const FORMAT: i64 = 30;
+/// instance is its settled steps); a signing thread one step that asked the wallet (format 31: no
+/// `kernel/sign/<S>`, no end waiting `from` outside, no door `sign`). A store in any other format is
+/// refused (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
+pub const FORMAT: i64 = 31;
 
 /// Why a store in another format than FORMAT is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";

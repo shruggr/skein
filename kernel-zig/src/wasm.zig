@@ -38,8 +38,9 @@
 //
 // Imports: `skein_engine` (engine_host.zig), `skein_store` (wasm_store.zig; the chain slice: `source(name)`
 // → a read-only store id over another instance or `chain`), and `skein_peer`:
-// request(op, v) → the answer (blocking: `wallet`, the door's getPublicKey for a brc104 request (a
-// program's key work is a signing thread, answered by a request at /kernel/sign); `chain.check`, the chain's one
+// request(op, v) → the answer (blocking: `wallet`, a BRC-100 frame to the instance's wallet — the
+// door's getPublicKey for a brc104 request, and a signing thread's one step (scheduler.zig
+// signStep); `chain.check`, the chain's one
 // host function (scheduler.zig chainSubmit: a BEEF or a rejection → pass | refused, its half kept by
 // the host with the call), or a failure text), notify(op, v)
 // (`say`: a log line; `panic`: the kernel's last words), take. The kernel hands no fact to the host:

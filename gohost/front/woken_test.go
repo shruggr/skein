@@ -97,46 +97,40 @@ func encFrame(t *testing.T) []byte {
 	return c.frame
 }
 
-// Kernel-app stage 3 (ruling 2): woken twice, through the tool and the due service. W (/selfwait)
-// waits on its signing thread S1; S1's answer names another signing thread S2 still waiting; S1's end
-// states W's marker and W runs `self`, which waits on S2. S2's answer is committed with its job's due
-// call failing (the store refuses that write): the due service, told the COMMIT's save, makes it again — S2
-// ends and states W's marker again, the same name and content at a later step — and W runs its next
-// step (`never`, no method: it fails). Both markers are in the store and both were told; W's fourth
-// step lands after the second. Each step is the due service's call, a job of its own: the test waits
-// for each (until).
+// Kernel-app stage 3 (ruling 2): woken twice, through the due service. W (/selfwait) waits on its
+// signing thread S1; the wallet's answer to S1 (scripted: an encrypt result) names another signing
+// thread S2, launched before with its step held (the store refuses it); S1's end states W's marker
+// and W runs `self`, which waits on S2 — each step the due service's call, a job of its own (the test
+// waits for them: until). Released, S2's step is landed by the due service (its call was refused):
+// S2 ends and states W's marker again, the same name and content at a later step — and W runs its
+// next step (`never`, no method: it fails). Both markers are in the store and both were told; W's
+// fourth step lands after the second.
 func TestWokenTwice(t *testing.T) {
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
 			h := &heard{}
 			f, s, ik := waitFrontWith(t, b, h.service())
-			s2, answer2 := signingThread(t, f, ik)
+			s2, release2 := signingThread(t, f, s, ik)
+			s.mu.Lock()
+			s.reply = append([]byte{0}, s2.Bytes()...)
+			s.mu.Unlock()
 			stranger, err := ec.NewPrivateKey()
 			if err != nil {
 				t.Fatal(err)
 			}
 			cm := commitRecord(t, f, signedRecord(t, stranger, ik, "/selfwait", encFrame(t)))
 			w, _ := cm["thread"].(cid.Cid)
-			until(t, "W's second step", func() bool { st, _ := rowsOf(t, f, w); return len(st) == 2 })
-			steps, _ := rowsOf(t, f, w)
-			end, _ := steps[1]["part"].(map[string]any)["end"].(map[string]any)
-			wait, _ := end["continue"].(map[string]any)["wait"].([]any)
-			s1, _ := wait[0].(cid.Cid)
-			// S1's first step (kernel.sign: it waits for its answer) is its own due call.
-			until(t, "S1 waiting", func() bool { st, _ := rowsOf(t, f, s1); return len(st) == 1 })
-			// S1 answered with S2's id: W woken once, now waiting on S2.
-			commitRecord(t, f, signedRecord(t, ik, ik, "/kernel/sign", dagcbor.MustEncode(map[string]any{"thread": s1, "frame": append([]byte{0}, s2.Bytes()...)})))
+			// S1 answered with S2's id: W woken once, now waiting on S2 (W's three steps, S1's between).
 			until(t, "W's third step", func() bool { st, _ := rowsOf(t, f, w); return len(st) == 3 })
 			steps, marks := rowsOf(t, f, w)
 			if len(steps) != 3 || len(marks) != 1 {
 				t.Fatalf("after S1: %d steps, %d markers of W", len(steps), len(marks))
 			}
-			// S2 answered, the first due call after its COMMIT failing: the due service makes it again, and W's.
-			until(t, "S2 waiting", func() bool { st, _ := rowsOf(t, f, s2); return len(st) == 1 })
-			s.mu.Lock()
-			s.skip, s.fail = 1, 1
-			s.mu.Unlock()
-			commitRecord(t, f, answer2)
+			end, _ := steps[2]["part"].(map[string]any)["end"].(map[string]any)
+			if wait, _ := end["continue"].(map[string]any)["wait"].([]any); len(wait) != 1 || !s2.Equals(wait[0].(cid.Cid)) {
+				t.Fatalf("W's third step waits on %v, want S2", end)
+			}
+			release2()
 			until(t, "W's fourth step", func() bool { st, _ := rowsOf(t, f, w); return len(st) == 4 })
 			steps, marks = rowsOf(t, f, w)
 			if len(marks) != 2 || !marks[0]["id"].(cid.Cid).Equals(w) || !marks[1]["id"].(cid.Cid).Equals(w) {

@@ -475,11 +475,14 @@ func TestGrantedWhileCancelling(t *testing.T) {
 
 // The store reports every fact of one instance in the kernel's order, with jobs from many goroutines;
 // each step stated (stage S2: under kernel/step and kernel/thread/<its thread>, its statements
-// beside it); a waiting thread's next step comes in the job that woke it (D2: the hand-in of the
-// signing thread it waits on). Then each instance's steps hold the step invariant (ruling 8).
+// beside it); a waiting thread's next step is the due service's call once the signing thread it
+// waits on ended (D2; each step a job of its own). Then each instance's steps hold the step invariant
+// (ruling 8).
 func TestSavesInOrder(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		p, rec := newPool(t, e, mem.New(), Config{Size: 4})
+		ik := newKey(t)
+		wl, _ := counted(t, ik)
+		p, rec := newPool(t, e, mem.New(), Config{Size: 4, Wallet: wl})
 		makeInstance(t, p, "a")
 		before := len(rec.of("a"))
 		var wg sync.WaitGroup
@@ -526,16 +529,11 @@ func TestSavesInOrder(t *testing.T) {
 			}
 			last = hi
 		}
-		// answered: a thread that waits on a signing thread, woken by the later hand-in of its answer.
-		ik := newKey(t)
+		// answered: a thread that waits on a signing thread, woken by its end (the due service's calls).
 		makeSigner(t, p, "s", ik)
-		w, _, answer := waitOnSigning(t, p, "s", ik)
-		if _, k := factOf(rec.facts("s"), w["thread"].(cid.Cid)); k != 2 {
-			t.Fatalf("%d steps of the waiting thread (its commit step, its handler's)", k)
-		}
-		commitSigned(t, p, "s", answer)
+		w := committed(commitSigned(t, p, "s", signedTo(t, newKey(t), ik, "/sign", sigRequest(t, []byte("x")))))
 		if _, k := factOf(rec.facts("s"), w["thread"].(cid.Cid)); k != 3 {
-			t.Fatalf("%d steps of the woken thread", k)
+			t.Fatalf("%d steps of the woken thread (its commit step, its handler's, its step on the outcome)", k)
 		}
 		stepInvariant(t, p, "a")
 		stepInvariant(t, p, "s")

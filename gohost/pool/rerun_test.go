@@ -215,65 +215,73 @@ func TestRerunStatus(t *testing.T) {
 	})
 }
 
-// What a commit states is reported only after its save (Q-T6): a request waiting on a signing thread
-// (D2) is woken by the hand-in of its answer, whose save loses a condition (`again`, kind store) or
-// fails (ERR_NOT_APPENDED); no thread's fact and no app fact of the lost attempt is reported. The
-// commit that lands reports the signing thread's fact and the waiter's (design 2d); past the reruns'
-// bound (ErrContended) or after a failed save (ERR_NOT_APPENDED, no second attempt) none at all.
+// What a signing step states is reported only after its save (Q-T6), and a rerun gets the same
+// answer (kernel-app stage 8): a request waits on a signing thread whose due write (the third save:
+// the commit, the handler's step, the signing step, each its own job) loses a condition (`again`,
+// kind store) — the kernel runs the step again in the same call, the wallet is asked again, and the
+// landed step's frame is the wallet's first answer, byte for byte — or fails (a disk error): that
+// due call answers the error, nothing of the step is reported, the thread stays due, and the due
+// service's call made again lands it once. For each
+// deterministic call: getPublicKey, createHMAC, createSignature, decrypt (encrypt: plan-ka-wallet B-1).
 func TestRerunAnswersAfterSave(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		for _, c := range []struct {
-			name       string
-			fail       func(string) error
-			landed     bool
-			wantReruns int
+			name  string
+			fail  func() func(string) error
+			asked int64
 		}{
-			{"again-store-once", failNth("a", 1, 1, &store.Refused{Key: []byte("k")}), true, 1},
-			{"failed-save-once", failNth("a", 1, 1, errDisk), false, 0},
-			{"again-store-always", failNth("a", 1, 0, &store.Refused{Key: []byte("k")}), false, 0},
+			{"again-store-once", func() func(string) error { return failNth("a", 3, 1, &store.Refused{Key: []byte("k")}) }, 2},
+			{"failed-save-once", func() func(string) error { return failNth("a", 3, 1, errDisk) }, 1},
 		} {
 			t.Run(c.name, func(t *testing.T) {
-				f := &faulty{Engine: mem.New()}
-				p, rec := newPool(t, e, f, Config{Size: 1})
-				ik := newKey(t)
-				makeSigner(t, p, "a", ik)
-				w, st, answer := waitOnSigning(t, p, "a", ik)
-				emits, facts := len(rec.emits("a")), len(rec.facts("a"))
-				checked := checkOn(t, p, "a", answer)
-				f.set(c.fail, nil)
-				out, err := commitOn(t, p, "a", answer, checked)
-				f.set(nil, nil)
-				fs := rec.facts("a")[facts:]
-				gotEmits := len(rec.emits("a")) - emits
-				if !c.landed {
-					if !errors.Is(err, ErrNotAppended) {
-						t.Fatalf("%v", err)
+				ik, client := newKey(t), newKey(t)
+				for name, frame := range keyRequests(t, ik, client) {
+					f := &faulty{Engine: mem.New()}
+					wl, asked := counted(t, ik)
+					p, rec := newPool(t, e, f, Config{Size: 1, Wallet: wl})
+					makeSigner(t, p, "a", ik)
+					want := wl(context.Background(), "a", frame)
+					asked.Store(0)
+					emits := len(rec.emits("a"))
+					f.set(c.fail(), nil)
+					arr := signedTo(t, client, ik, "/sign", frame)
+					out, err := commitOn(t, p, "a", arr, checkOn(t, p, "a", arr))
+					if err != nil {
+						t.Fatalf("%s: %v", name, err)
 					}
-					if len(fs) != 0 || gotEmits != 0 {
-						t.Fatalf("a commit never saved reported %d facts of threads, %d app facts", len(fs), gotEmits)
+					dueErr := runDue(p, "a")
+					f.set(nil, nil)
+					if (dueErr != nil) != (c.asked == 1) {
+						t.Fatalf("%s: the due calls: %v", name, dueErr)
 					}
-					return
-				}
-				if err != nil || committed(out) == nil || out.Reruns != c.wantReruns {
-					t.Fatalf("%+v %v", out, err)
-				}
-				// The commit that saved reported its one step: the hand-in's commit step on the signing
-				// thread. The rest are the due service's calls, each its own job.
-				if _, ns := factOf(fs, st); len(fs) != 1 || ns != 1 || gotEmits != 0 {
-					t.Fatalf("%d steps of threads (the signing thread's %d), %d app facts: want the hand-in's commit step alone, from the commit that saved", len(fs), ns, gotEmits)
-				}
-				if err := runDue(p, "a"); err != nil {
-					t.Fatal(err)
-				}
-				fs = rec.facts("a")[facts:]
-				wf, n := factOf(fs, w["thread"].(cid.Cid))
-				_, ns := factOf(fs, st)
-				if len(fs) != 3 || n != 1 || ns != 2 || len(rec.emits("a"))-emits != 0 {
-					t.Fatalf("%d steps of threads (the waiter's %d, the signing thread's %d): want the signing thread's two (the hand-in's commit step, kernel.sign.end) and the waiter's one, no app fact", len(fs), n, ns)
-				}
-				m := rec.kernelOf(t, "a", rec.record(t, "a", wf))
-				if end, _ := m["end"].(map[string]any); end["done"] == nil {
-					t.Fatalf("%v", m)
+					th := committed(out)["thread"].(cid.Cid)
+					st := signingThreadOf(t, rec, "a", th)
+					wantAsked := c.asked
+					if c.asked == 1 { // the failed save: nothing of the step; due again, it lands once
+						if _, n := factOf(rec.facts("a"), st); n != 0 {
+							t.Fatalf("%s: a step never saved reported %d steps", name, n)
+						}
+						if err := runDue(p, "a"); err != nil {
+							t.Fatalf("%s: %v", name, err)
+						}
+						wantAsked = 2
+					}
+					if _, n := factOf(rec.facts("a"), st); n != 1 {
+						t.Fatalf("%s: %d steps of the signing thread", name, n)
+					}
+					if asked.Load() != wantAsked {
+						t.Fatalf("%s: the wallet was asked %d times", name, asked.Load())
+					}
+					d := doneOf(t, p, "a", lastStep(t, p, "a", st))
+					if string(d["frame"].([]byte)) != string(want) {
+						t.Fatalf("%s: the landed frame %x, the wallet's first answer %x", name, d["frame"], want)
+					}
+					if m := rec.kernelOf(t, "a", lastStep(t, p, "a", th)); asMap(t, m["end"])["done"] == nil {
+						t.Fatalf("%s: the waiter: %v", name, m)
+					}
+					if len(rec.emits("a")) != emits {
+						t.Fatalf("%s: app facts", name)
+					}
 				}
 			})
 		}

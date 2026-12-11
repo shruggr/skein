@@ -2,9 +2,9 @@ package apptest
 
 // The images the app tests assemble (the gated tests of gohost/cmd/skein and gohost/slice): one way to
 // write one, as 1sat-accounts' deploy/image and its server tests write theirs. An image whose onboard
-// app issues certificates installs the signer app beside it and carries onboard's own image rows, the
-// /kernel/sign row among them (skein design 2e, plan-signing-thread: the image carries the row; onboard
-// 0.8.0's key work is signing threads through the signer app).
+// app issues certificates installs the signer app beside it and carries onboard's own image rows
+// (onboard's key work is signing threads through the signer app; each signing thread's one step asks
+// the instance's wallet: kernel-app stage 8, no row answers it).
 
 import (
 	"encoding/json"
@@ -31,8 +31,7 @@ func Signer(t testing.TB) string {
 
 // Onboard: skein-onboard as an image installs it — a copy of SKEIN_ONBOARD_DIR's zig-out/dist/onboard
 // with config.onboard set to config (next has no install-time config) — and the rows of the app's own
-// image (image/etc/apps.json `routes`), which must carry the /kernel/sign row its key work needs.
-// Unset: SKIPPED naming the variable; set but unusable: FAILED.
+// image (image/etc/apps.json `routes`). Unset: SKIPPED naming the variable; set but unusable: FAILED.
 func Onboard(t testing.TB, config map[string]any) (app string, routes []any) {
 	t.Helper()
 	dir := os.Getenv(OnboardEnv)
@@ -52,13 +51,8 @@ func Onboard(t testing.TB, config map[string]any) (app string, routes []any) {
 	if err := json.Unmarshal(b, &img); err != nil || len(img.Routes) == 0 {
 		t.Fatalf("%s=%s: image/etc/apps.json has no routes (%v)", OnboardEnv, dir, err)
 	}
-	sign := false
 	for _, r := range img.Routes {
-		sign = sign || (r["path"] == "/kernel/sign" && r["handler"] == "kernel.sign")
 		routes = append(routes, r)
-	}
-	if !sign {
-		t.Fatalf("%s=%s: image/etc/apps.json carries no /kernel/sign row", OnboardEnv, dir)
 	}
 	app = filepath.Join(t.TempDir(), "onboard")
 	if err := os.CopyFS(app, os.DirFS(filepath.Join(dir, "zig-out", "dist", "onboard"))); err != nil {
@@ -127,7 +121,7 @@ func Image(t testing.TB, dir string, routes []any, apps ...string) string {
 
 // Services: the image the onboard and messagebox tests make their instance from, at dir — onboard
 // (configured with config), the other apps given, and the signer app installed, over skein's default
-// rows and onboard's own image rows (the /kernel/sign row among them); no grant. As 1sat-accounts'
+// rows and onboard's own image rows; no grant. As 1sat-accounts'
 // server tests assemble their services image.
 func Services(t testing.TB, dir string, config map[string]any, apps ...string) string {
 	t.Helper()

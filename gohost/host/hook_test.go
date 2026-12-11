@@ -147,7 +147,7 @@ func (v *env) lastTick(h string) int64 {
 func ordered(b []byte) int64 { return int64(binary.BigEndian.Uint64(b) ^ 1<<63) }
 
 // The stock services behave the same with and without a product's: the wait for a thread's fact (the
-// front's, design 2d: a request waiting on a signing thread the host's answerer answers, D2); a
+// front's, design 2d: a request waiting on a signing thread, whose one step asks the wallet); a
 // submit's subscription delivered (the follower). With a product's service: it is told the threads'
 // facts (the waiting request's and its signing thread's) and the subscription's statement.
 func TestStockServices(t *testing.T) {
@@ -166,7 +166,7 @@ func TestStockServices(t *testing.T) {
 				if withHook {
 					// Every step of both threads (stage S2), each told under kernel/thread/<its thread>:
 					// the waiting request's (its commit step, its start, its resumption) and its signing
-					// thread's (kernel.sign, the hand-in's commit step, kernel.sign.end).
+					// thread's one (kernel.sign: it asked the wallet).
 					since := func() map[string]int {
 						by := map[string]int{}
 						for _, f := range rec.facts("sg", front.ThreadFacts) {
@@ -177,10 +177,10 @@ func TestStockServices(t *testing.T) {
 						return by
 					}
 					deadline := time.Now().Add(10 * time.Second)
-					for total(since()) < 6 && time.Now().Before(deadline) {
+					for total(since()) < 4 && time.Now().Before(deadline) {
 						time.Sleep(10 * time.Millisecond)
 					}
-					if by := since(); len(by) != 2 || total(by) != 6 {
+					if by := since(); len(by) != 2 || total(by) != 4 {
 						t.Fatalf("the service's steps of threads: %v", by)
 					}
 				} else if len(rec.got) != 0 {

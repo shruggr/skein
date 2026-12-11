@@ -349,12 +349,15 @@ fn kk() *const Keys {
 
 // ---------------------------------------------------------------- the test signer (brc104)
 
-/// The instance's wallet as the brc104 scheme asks it (item 98): getPublicKey (8) for the sender's
-/// child key — the frame read field by field, and answered with the derivation by the instance's
-/// key (Key.childOf, bsvz's ProtoWallet); a key ID not naming the client's nonce is refused (WP-K7: the kernel
-/// asks nothing of the server nonce). verifySignature (16) is a call the kernel must never make: it
-/// is refused, or, with `yes_to_verify`, answered "valid" whatever it asks. Every call is counted and
-/// its code kept (a replay asks none).
+/// The instance's wallet as the kernel asks it. The brc104 scheme (item 98): getPublicKey (8) for
+/// the sender's child key — the frame read field by field, and answered with the derivation by the
+/// instance's key (Key.childOf, bsvz's ProtoWallet); a key ID not naming the client's nonce is
+/// refused (WP-K7: the kernel asks nothing of the server nonce). verifySignature (16) is a call the
+/// kernel must never make: it is refused, or, with `yes_to_verify`, answered "valid" whatever it
+/// asks. A signing thread's step (kernel-app stage 8, signStep): any other frame, decoded and
+/// answered by bsvz's ProtoWallet over the instance's key (as the host's go-sdk wallet answers it;
+/// its error an error frame, code 1), or with `reply` when set; `down`: the host has no wallet (a
+/// Zig error: the host's fault). Every call is counted and its code kept (a replay asks none).
 const Wallet = struct {
     calls: usize = 0,
     codes: [256]u8 = undefined,
@@ -364,6 +367,12 @@ const Wallet = struct {
     /// The last getPublicKey frame.
     last: [512]u8 = undefined,
     last_len: usize = 0,
+    /// A signing step's answer, as set: this frame for every one.
+    reply: ?[]const u8 = null,
+    /// The host has no wallet for the instance: every call fails (error.NoWallet).
+    down: bool = false,
+    /// The signing steps' calls (not the door's), counted.
+    signs: usize = 0,
 
     fn sent(w: *const Wallet) []const u8 {
         return w.codes[0..w.n_codes];
@@ -371,6 +380,7 @@ const Wallet = struct {
 
     fn call(ctx: *anyopaque, a: std.mem.Allocator, frame: []const u8) anyerror![]u8 {
         const w: *Wallet = @ptrCast(@alignCast(ctx));
+        if (w.down) return error.NoWallet;
         w.calls += 1;
         if (frame.len == 0) return error.Bad;
         if (w.n_codes < w.codes.len) {
@@ -378,7 +388,7 @@ const Wallet = struct {
             w.n_codes += 1;
         }
         if (frame[0] == 16 and w.yes_to_verify) return a.dupe(u8, &.{0});
-        if (frame[0] != 8) return error.Unexpected;
+        if (!isDoorAsk(frame)) return w.signAnswer(a, frame);
         if (frame.len <= w.last.len) {
             @memcpy(w.last[0..frame.len], frame);
             w.last_len = frame.len;
@@ -401,7 +411,48 @@ const Wallet = struct {
         const k = try kk().instance.childOf(a, other, protocol, key_id);
         return a.dupe(u8, &([_]u8{0} ++ k));
     }
+
+    /// Whether a frame is the brc104 door's getPublicKey (the auth protocol), not a signing step's.
+    fn isDoorAsk(frame: []const u8) bool {
+        if (frame[0] != 8) return false;
+        const q = brc100.decode(frame) catch return true;
+        return std.mem.eql(u8, q.protocol, authfetch.AUTH_PROTOCOL);
+    }
+
+    /// A signing step's frame answered (`reply`, else the instance's ProtoWallet).
+    fn signAnswer(w: *Wallet, a: std.mem.Allocator, frame: []const u8) ![]u8 {
+        w.signs += 1;
+        if (w.reply) |r| return a.dupe(u8, r);
+        return walletAnswer(a, kk().instance, frame);
+    }
 };
+
+/// `k`'s wallet's answer to a BRC-100 request frame (one of the seven ProtoWallet calls): its result
+/// frame, or an error frame (code 1) with the error's name — bsvz's ProtoWallet, as go-sdk's.
+fn walletAnswer(a: std.mem.Allocator, k: Key, frame: []const u8) ![]u8 {
+    const q = brc100.decode(frame) catch |e| return brc100.errorFrame(a, 1, @errorName(e));
+    const body = walletBody(a, k, q) catch |e| return if (e == error.OutOfMemory) e else brc100.errorFrame(a, 1, @errorName(e));
+    return brc100.okFrame(a, body);
+}
+
+fn walletBody(a: std.mem.Allocator, k: Key, q: brc100.Request) ![]const u8 {
+    const pw = k.wallet();
+    const protocol: bsvz.primitives.key_deriver.Protocol = .{ .security_level = q.level, .name = q.protocol };
+    const cp: ?bsvz.primitives.key_deriver.Counterparty = switch (q.counterparty) {
+        .none => null,
+        .self => .{ .type_ = .self },
+        .anyone => .{ .type_ = .anyone },
+        .key => |x| .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(&x) },
+    };
+    return switch (q.op) {
+        .get_public_key => if (q.identity) a.dupe(u8, &k.public) else a.dupe(u8, &(try pw.getPublicKey(a, .{ .protocol = protocol, .key_id = q.key_id, .counterparty = cp, .for_self = q.for_self orelse false })).toCompressedSec1()),
+        .create_signature => a.dupe(u8, (try pw.createSignature(a, .{ .protocol = protocol, .key_id = q.key_id, .counterparty = cp, .data = if (q.hash == null) (q.data orelse "") else null, .hash_to_directly_sign = q.hash })).asSlice()),
+        .encrypt => pw.encrypt(a, .{ .protocol = protocol, .key_id = q.key_id, .counterparty = cp, .plaintext = q.data orelse "" }),
+        .decrypt => pw.decrypt(a, .{ .protocol = protocol, .key_id = q.key_id, .counterparty = cp, .ciphertext = q.data orelse "" }),
+        .create_hmac => a.dupe(u8, &(try pw.createHmac(a, .{ .protocol = protocol, .key_id = q.key_id, .counterparty = cp, .data = q.data orelse "" }))),
+        .verify_hmac, .verify_signature => error.NotServed,
+    };
+}
 
 // ---------------------------------------------------------------- the host's half of the chain, stood in
 
@@ -1008,7 +1059,7 @@ fn commitDue(a: std.mem.Allocator, rt: *scheduler.Runtime, ready: Value) !Out {
             // its thread due, for the next writer's due service (runDue again). The due calls are
             // told the arrival's time (its handler step's `at`, as the host's due call made at once).
             runDueAt(rt, from, logm.stampOf(ready.get("time")).?) catch |err| if (rt.failed == null) return err;
-            const t = c.thread orelse break :blk .{ .committed = .{ .admitted = adm, .state = c.state } };
+            const t = c.thread;
             const r = try rt.answerOf(a, t);
             break :blk .{ .committed = .{ .admitted = adm, .thread = t, .state = r.state, .answer = r.answer } };
         },
@@ -1843,8 +1894,8 @@ test "plan-ka-onestep 9: two claims admitted at one state — the claim step dec
     const cx = try w.rt.commit(a, rx.ready);
     const cy = try w.rt.commit(a, ry.ready);
     try testing.expect(cx == .committed and cy == .committed);
-    const tx = cx.committed.thread.?;
-    const ty = cy.committed.thread.?;
+    const tx = cx.committed.thread;
+    const ty = cy.committed.thread;
     // Each thread's one step, in turn: the first grants root; the second reads root held.
     const mark = try w.mark();
     _ = try w.rt.due(tx, DUE_AT);
@@ -1901,10 +1952,10 @@ test "plan-ka-onestep 9: objects admitted together with no main — the first st
     try testing.expect(r1 == .ready and r2 == .ready);
     const c1 = try w.rt.commit(a, r1.ready);
     const c2 = try w.rt.commit(a, r2.ready);
-    _ = try w.rt.due(c1.committed.thread.?, DUE_AT);
-    _ = try w.rt.due(c2.committed.thread.?, DUE_AT);
-    const x = try w.rt.answerOf(a, c1.committed.thread.?);
-    const y = try w.rt.answerOf(a, c2.committed.thread.?);
+    _ = try w.rt.due(c1.committed.thread, DUE_AT);
+    _ = try w.rt.due(c2.committed.thread, DUE_AT);
+    const x = try w.rt.answerOf(a, c1.committed.thread);
+    const y = try w.rt.answerOf(a, c2.committed.thread);
     try testing.expectEqual(@as(i128, 200), x.answer.?.status);
     try testing.expectEqual(@as(i128, 200), y.answer.?.status);
     try testing.expectEqualSlices(u8, roots[0], Value.cidOf((try bodyOf(a, x.answer)).get("done").?.get("main")).?);
@@ -2214,43 +2265,38 @@ test "skein next: a wait on a launched thread — the launcher's step ends waiti
     try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), a, child)));
 }
 
-test "Q-T6: what a COMMIT stated lands only with its save — a request waiting on a signing thread, woken by the hand-in whose write loses a condition (-3, again store) or fails: no step of its thread is stated and no fact is; the commit that lands steps it once, the step's facts with it" {
-    // again store: rolled back in place; the same arrival checked and committed again answers it once.
+test "Q-T6 (stage 8): what a signing step stated lands only with its save — a request waiting on a signing thread whose due write loses a condition (-3) runs the step again in the same call (the wallet asked again, the same answer) and lands it once; a due write that fails states nothing, and the thread stays due" {
+    // A lost condition: rolled back in place; the step run again lands once.
     {
-        const w = try signWorld(true, true);
+        const w = try signWorld(true);
         defer w.deinit();
         const a = w.a();
-        // D2: the request waits on a signing thread; the test hands its answer in when it chooses.
-        const y = try askSign(w, "/sign", try sigFrame(a), "q1");
-        // Design 2e: what the waiting request's own processing stated (its request fact) is saved.
-        const e0 = try w.facts();
-        const arr = try w.arrival(try handIn(a, kk().instance, y.s, try sigAnswer(a, SIGNED_DATA), "q2"), 0);
-        const ck = try w.rt.check(a, arr);
+        const c = try commitOnly(w, try signedBy(a, kk().stranger, "/sign", try sigFrame(a), "q1"));
+        try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread, DUE_AT));
+        const s = try awaitedOf(w, c.thread);
         // The request's thread: its commit step and `start` (waiting).
-        try testing.expectEqual(@as(usize, 2), try w.threadFacts(y.t));
-        w.mem.condition_lost = true;
-        try expectAgain(try w.commit(ck.ready), .store);
-        try testing.expectEqual(@as(usize, 2), try w.threadFacts(y.t));
-        try testing.expectEqual(e0, try w.facts());
-        try testing.expectEqualStrings("waiting", (try w.rt.answerOf(a, y.t)).state);
-        const o = try w.commit((try w.rt.check(a, arr)).ready);
-        try testing.expect(o == .committed);
-        try testing.expectEqual(@as(usize, 3), try w.threadFacts(y.t));
-        try testing.expect(try w.facts() >= e0 + 2);
+        try testing.expectEqual(@as(usize, 2), try w.threadFacts(c.thread));
+        w.mem.refuse_processing = error.ConditionLost;
+        try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(s, DUE_AT));
+        try testing.expectEqual(@as(usize, 2), w.wallet.signs);
+        const d = try signEnd(w, s, "finished");
+        try testing.expectEqualSlices(u8, try sigAnswer(a, SIGNED_DATA), Value.bytesOf(d.get("frame")).?);
+        try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread, DUE_AT));
+        try testing.expectEqual(@as(usize, 3), try w.threadFacts(c.thread));
     }
-    // A failed save (the store refuses the write): nothing answered, nothing stated.
+    // A failed save (the store refuses the write): nothing stated; S stays due.
     {
-        const w = try signWorld(true, true);
+        const w = try signWorld(true);
         defer w.deinit();
         const a = w.a();
-        const y = try askSign(w, "/sign", try sigFrame(a), "q6");
+        const c = try commitOnly(w, try signedBy(a, kk().stranger, "/sign", try sigFrame(a), "q6"));
+        try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread, DUE_AT));
+        const s = try awaitedOf(w, c.thread);
         const e0 = try w.facts();
-        const ck = try w.check(try handIn(a, kk().instance, y.s, try sigAnswer(a, SIGNED_DATA), "q7"));
-        w.mem.refuse_at = w.mem.arrived.items.len;
-        w.mem.refuse_with = error.Store;
-        const o = try w.commit(ck.ready);
-        try testing.expect(o == .failed);
-        try testing.expectEqual(@as(usize, 2), try w.threadFacts(y.t));
+        w.mem.refuse_processing = error.Store;
+        try testing.expectError(error.Store, w.rt.due(s, DUE_AT));
+        try testing.expectEqual(@as(usize, 0), try w.threadFacts(s));
+        try testing.expectEqual(@as(usize, 2), try w.threadFacts(c.thread));
         try testing.expectEqual(e0, try w.facts());
     }
 }
@@ -3044,13 +3090,13 @@ fn expectStepInvariant(a: std.mem.Allocator, s: Store) !void {
     try testing.expectEqual(2 * steps.len, at0);
 }
 
-test "stage S2 (ruling 8): after a mixed run — a request that waits and continues (on a signing round), a kernel command, a ping — the ticks are 1..N with no gap, every statement's tick has a step, and each step is one block under kernel/step and kernel/thread/<T>" {
+test "stage S2 (ruling 8): after a mixed run — a request that waits and continues (on a signing thread), a kernel command, a ping — the ticks are 1..N with no gap, every statement's tick has a step, and each step is one block under kernel/step and kernel/thread/<T>" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const al = arena.allocator();
     var rs = std.array_list.Managed(Value).init(al);
     try rs.appendSlice(try readRows(al));
-    for (try signRows(al, true)) |r| if (!std.mem.eql(u8, Value.str(r.get("path")) orelse "", "/kernel/route")) try rs.append(r);
+    for (try signRows(al)) |r| if (!std.mem.eql(u8, Value.str(r.get("path")) orelse "", "/kernel/route")) try rs.append(r);
     const sv = try row(al, &.{.{ "next", try strs(al, &.{grants.SIGNER}) }});
     var r = try ReadWorld.with(try World.initFull(testing.allocator, rs.items, true, &.{}, sv));
     defer r.deinit();
@@ -3058,7 +3104,6 @@ test "stage S2 (ruling 8): after a mixed run — a request that waits and contin
     const a = w.a();
     // A request that waits on a signing thread, then continues on its answer.
     const x = try askSign(w, "/sign", try sigFrame(a), "m1");
-    try expectHandedIn(try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "m2")));
     try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), a, x.t)));
     // A kernel command.
     var body = cbor.MapBuilder.init(a);
@@ -3079,34 +3124,40 @@ test "stage S2 (ruling 2): every statement is heard, position 0 too — an `on` 
     defer arena.deinit();
     const al = arena.allocator();
     var rs = std.array_list.Managed(Value).init(al);
-    try rs.appendSlice(try signRows(al, true));
+    try rs.appendSlice(try signRows(al));
     try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/listen/on") }, .{ "role", S("user") }, .{ "handler", S("listen.on") } }));
     const sv = try row(al, &.{.{ "next", try strs(al, &.{grants.SIGNER}) }});
     const w = try World.initFull(testing.allocator, rs.items, true, &.{"listen"}, sv);
     defer w.deinit();
     const a = w.a();
-    // T waits on the signing thread S; `listen` hears T's steps and S's from here on.
-    const x = try askSign(w, "/sign", try sigFrame(a), "h1");
-    const tn = try logm.threadFactName(a, x.t);
-    const sn = try logm.threadFactName(a, x.s);
+    // T waits on the signing thread S (not yet run: its due call is the test's); `listen` hears
+    // T's steps and S's from here on.
+    const c = try commitOnly(w, try signedBy(a, kk().stranger, "/sign", try sigFrame(a), "h1"));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread, DUE_AT));
+    const xt = c.thread;
+    const xs = try awaitedOf(w, c.thread);
+    const tn = try logm.threadFactName(a, xt);
+    const sn = try logm.threadFactName(a, xs);
     try listenOn(w, tn, "h2");
     try listenOn(w, sn, "h3");
     try testing.expectEqual(@as(usize, 0), (try factsNamed(w, "listen/heard")).len);
-    // The answer, in the order heard (kernel-app stage 3: each by its own due call, in the order
-    // the facts were stated): the hand-in's commit step (S's), S's `kernel.sign.end`, the marker it
+    // S's due call, then what it sets going, in the order heard (kernel-app stage 3: each by its own
+    // due call, in the order the facts were stated): S's one step `kernel.sign`, the marker it
     // states making T due (`kernel/thread/<T>` at a place > 0: a statement of T's name as any), then
     // T's step on the outcome.
-    _ = try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "h4"));
-    const ts = try stepRows(w.store(), a, x.t);
-    const ss = try stepRows(w.store(), a, x.s);
+    const from = try w.mark();
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(xs, DUE_AT));
+    try runDue(w.rt, from);
+    const ts = try stepRows(w.store(), a, xt);
+    const ss = try stepRows(w.store(), a, xs);
     try testing.expectEqual(@as(usize, 3), ts.len);
-    try testing.expectEqual(@as(usize, 3), ss.len);
+    try testing.expectEqual(@as(usize, 1), ss.len);
     var mark: ?storem.EventRow = null;
-    for (try w.store().events(a, .{ .name = tn })) |r| if (r.version.i != 0 and r.version.tick == ss[2].version.tick) {
+    for (try w.store().events(a, .{ .name = tn })) |r| if (r.version.i != 0 and r.version.tick == ss[0].version.tick) {
         mark = r;
     };
-    try testing.expectEqualSlices(u8, x.t, mark.?.record);
-    const want = [_]storem.EventRow{ ss[1], ss[2], mark.?, ts[2] };
+    try testing.expectEqualSlices(u8, xt, mark.?.record);
+    const want = [_]storem.EventRow{ ss[0], mark.?, ts[2] };
     const heard = try factsNamed(w, "listen/heard");
     try testing.expectEqual(want.len, heard.len);
     for (heard, want) |h, s| {
@@ -3699,21 +3750,30 @@ test "kernel-app stage 1: the same launch in two steps of one thread is two thre
 }
 
 test "kernel-app stage 1: a launch's ID and a step's draws do not move when other steps land first — a continuation whose step before landed before the two kernels differed (other requests landing between, a later tick) draws the same bytes and launches the same thread ID; (a thread's first handler step's case, whose step before is the commit step naming the entry, completes when entries go: stage 4)" {
-    const w = try signWorld(true, true);
+    const w = try signWorld(true);
     defer w.deinit();
-    const v = try signWorld(true, true);
+    const v = try signWorld(true);
     defer v.deinit();
     const a = w.a();
     const frame = try sigFrame(a);
-    const xw = try askSign(w, "/signthen", frame, "st");
-    const xv = try askSign(v, "/signthen", frame, "st");
+    // Each request's handler step waits on its signing thread, not yet run (its due call the test's).
+    var xs: [2]SignAsk = undefined;
+    for ([_]*World{ w, v }, &xs) |k, *x| {
+        const c = try commitOnly(k, try signedBy(a, kk().stranger, "/signthen", frame, "st"));
+        try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try k.rt.due(c.thread, DUE_AT));
+        x.* = .{ .t = c.thread, .s = try awaitedOf(k, c.thread), .admitted = "" };
+    }
+    const xw = xs[0];
+    const xv = xs[1];
     try testing.expectEqualSlices(u8, xw.t, xv.t);
     try testing.expectEqualSlices(u8, xw.s, xv.s);
     // On v, other requests land first.
     _ = try v.arrive(try signedBy(a, kk().stranger, "/oldwallet", "", "o1"));
     _ = try v.arrive(try signedBy(a, kk().stranger, "/oldwallet", "", "o2"));
-    try expectHandedIn(try w.arrive(try handIn(a, kk().instance, xw.s, try sigAnswer(a, SIGNED_DATA), "sta")));
-    try expectHandedIn(try v.arrive(try handIn(a, kk().instance, xv.s, try sigAnswer(a, SIGNED_DATA), "sta")));
+    for ([_]*World{ w, v }, xs) |k, x| {
+        try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try k.rt.due(x.s, DUE_AT));
+        try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try k.rt.due(x.t, DUE_AT));
+    }
     const rw = try stepRows(w.store(), a, xw.t);
     const rv = try stepRows(v.store(), a, xv.t);
     try testing.expectEqual(@as(usize, 3), rw.len);
@@ -3909,7 +3969,7 @@ test "K6b-1 skein_boot: the default image alone, and the overlay — booted, ope
     k.close();
 }
 
-test "K6b-2 skein_boot: signer + wallet + swap with a root row and the /kernel/sign row — rows, programs, calls, services" {
+test "K6b-2 skein_boot: signer + wallet + swap with a read row — rows, programs, calls, services" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3921,8 +3981,7 @@ test "K6b-2 skein_boot: signer + wallet + swap with a root row and the /kernel/s
     const apps = [_]br.AppFiles{ try bt.entry(a, &src, "signer"), try bt.entry(a, &src, "wallet"), try bt.entry(a, &src, "swap") };
     var swap = try bt.image(a, &src,
         \\{"install": ["../signer", "../wallet", "../swap"],
-        \\ "routes": [{"kind": "request", "path": "/kernel/sign", "role": "user", "handler": "kernel.sign"},
-        \\            {"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "amm.config.serve", "root": "www", "index": "index.html"}]}
+        \\ "routes": [{"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "amm.config.serve", "root": "www", "index": "index.html"}]}
     );
     const x2 = try booted(try bootInto(a, k.run, &d2, &src, try bootArgs(a, swap.items(), &apps)));
     try expectWriterAt(a, &k, &d2, x2);
@@ -3940,9 +3999,8 @@ test "K6b-2 skein_boot: signer + wallet + swap with a root row and the /kernel/s
     const rows = try dispatch.current(a, k.store(), null);
     const last = rows[rows.len - 1].value;
     try testing.expectEqualStrings("www", Value.str(last.get("root")).?);
-    // Q-P2 (design 6): an image installing the signer app carries the answer row /kernel/sign (an app's
-    // own rows cannot name a kernel handler).
-    try testing.expectEqualStrings("kernel.sign", Value.str(rows[rows.len - 2].value.get("handler")).?);
+    // Stage 8: no kernel row answers a signing thread (its one step asks the wallet).
+    for (rows) |r| try testing.expect(!std.mem.eql(u8, Value.str(r.value.get("handler")) orelse "", "kernel.sign"));
     try testing.expectEqualStrings("index.html", Value.str(last.get("index")).?);
     k.close();
 }
@@ -4068,6 +4126,12 @@ test "K6b-5 skein_boot: every refusal and a need leave dst without a block or a 
         e.value = .{ .bytes = &([_]u8{0x04} ** 33) };
     };
     try cases.append(.{ .args = .{ .map = es }, .want = "identity: not a public key" });
+    // Stage 8: a row naming the gone kernel operation `sign` (the old hand-in row).
+    var signrow = try bt.image(a, &src,
+        \\{"install": ["../signer"],
+        \\ "routes": [{"kind": "request", "path": "/kernel/sign", "role": "user", "handler": "kernel.sign"}]}
+    );
+    try cases.append(.{ .args = try bootArgs(a, signrow.items(), &.{chain}), .want = "a kernel operation is objects, head, route, grant, claim, reject or fuel" });
 
     for (cases.items) |c| {
         var d = Mem.init(testing.allocator);
@@ -4203,14 +4267,16 @@ test "kernel-app stage 4: selfOf — a store with no first step has no self" {
     try testing.expect((try scheduler.Runtime.selfOf(a, ix.store(), null)) == null);
 }
 
-test "WP-K9: a writer's open reads the same blocks with 0 and with 200 threads waiting (on an unanswered signing thread)" {
-    const w = try signWorld(true, true);
+test "WP-K9: a writer's open reads the same blocks with 0 and with 200 threads waiting (on a signing thread not yet run)" {
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
     const none = try openReads(w);
-    // One signing thread left unanswered, and 200 requests waiting on it (each stated it waits:
-    // `kernel/await/<it>`): the open reads none of them.
-    const x = try askSign(w, "/sign", try sigFrame(a), "k9s");
+    // One signing thread not yet run (its due call not made), and 200 requests waiting on it (each
+    // stated it waits: `kernel/await/<it>`): the open reads none of them.
+    const ck = try commitOnly(w, try signedBy(a, kk().stranger, "/sign", try sigFrame(a), "k9s"));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(ck.thread, DUE_AT));
+    const x = .{ .s = try awaitedOf(w, ck.thread) };
     var nonce: [16]u8 = undefined;
     for (0..200) |i| {
         const c = try w.arrive(try signedBy(a, kk().stranger, "/awaitthread", x.s, try std.fmt.bufPrint(&nonce, "k9w{d}", .{i})));
@@ -5129,7 +5195,7 @@ test "chain slice (K-4): a ping from another instance — its fact's version is 
     try testing.expect(std.mem.order(u8, (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?.version, v1) == .gt);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 30 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 31 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -5154,7 +5220,7 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 30), (try cbor.decode(a, f)).int);
+    try testing.expectEqual(@as(i128, 31), (try cbor.decode(a, f)).int);
     // A store of an older format — 26 (before runtime stage B: kernel facts holding hashes), 25
     // (before the step model: threads of `args`, `awaits`, `result`), 22 (before the chain module:
     // the BEEF a raw block, no door.relied) — is refused, nothing read of it (no migration).
@@ -6108,8 +6174,8 @@ test "design 2e: a second app's `on` of kernel/request/<address> runs as a react
     try testing.expectEqual(@as(usize, 1), (try factsNamed(w, "kernel/request/user")).len);
 }
 
-test "design 2e: the route's handler's thread is the request's thread across a restart — its steps carry the request and its first runs under the entry: a request waiting on a signing thread is woken by the answer and answers" {
-    const w = try signWorld(true, true);
+test "design 2e: the route's handler's thread is the request's thread — its steps carry the request and its first runs under the entry: a request waiting on a signing thread is woken by its end and answers" {
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
     const y = try askSign(w, "/sign", try sigFrame(a), "x1");
@@ -6117,7 +6183,6 @@ test "design 2e: the route's handler's thread is the request's thread across a r
     try testing.expectEqualSlices(u8, try admDoorLink(w.store(), a, y.admitted), doorLink(ys[0]));
     const ypkg = Value.cidOf((try w.store().get(a, y.admitted)).?.get("request")).?;
     for (ys) |st| try testing.expectEqualSlices(u8, ypkg, Value.cidOf(st.get("request")).?);
-    _ = try w.arrive(try handIn(a, kk().instance, y.s, try sigAnswer(a, SIGNED_DATA), "x2"));
     const r = try w.rt.answerOf(a, y.t);
     try testing.expectEqualStrings("finished", r.state);
     try testing.expectEqualStrings("finished", Value.str((try bodyOf(a, r.answer)).get("state")).?);
@@ -6623,15 +6688,16 @@ test "runtime stage B (7.3.7): call by reference \"<app>.<fn>\" reaches the call
 
 // ---------------------------------------------------------------- design 6: key work is a launched thread
 //
-// The tests below are named by the guarantee each proves (plan-signing-thread.md, H). The test
-// program `next` holds the kernel service `signer` here and calls `sign` itself (the signer app's
-// place: its purpose check is the signer app's, skein-signer); the host is played by the test,
-// which answers with the instance's own key.
+// The tests below are named by the guarantee each proves (plan-signing-thread.md, H; kernel-app
+// stage 8, plan-ka-wallet.md). The test program `next` holds the kernel service `signer` here and
+// calls `sign` itself (the signer app's place: its purpose check is the signer app's,
+// skein-signer); the instance's wallet is the World's (Wallet: bsvz's ProtoWallet over the
+// instance's key, as the host's go-sdk wallet), asked by the signing thread's one step.
 
 const SIGN_PROTOCOL = "certificate signature";
 const SIGNED_DATA = "the certificate's bytes";
 
-fn signRows(a: std.mem.Allocator, answer_row: bool) ![]const Value {
+fn signRows(a: std.mem.Allocator) ![]const Value {
     const T = Value{ .bool = true };
     var rs = std.array_list.Managed(Value).init(a);
     try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/sign") }, .{ "role", S("user") }, .{ "handler", S("next.main.sign") } }));
@@ -6646,24 +6712,16 @@ fn signRows(a: std.mem.Allocator, answer_row: bool) ![]const Value {
     try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/signcheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.signin"}) }, .{ "handler", S("next.main.handle") } }));
     try rs.append(try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/signread") }, .{ "role", S("anyone") }, .{ "handler", S("next.main.signin") } }));
     try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/route") }, .{ "role", S("root") }, .{ "handler", S("kernel.route") } }));
-    if (answer_row) try rs.append(try signAnswerRow(a));
     return rs.items;
 }
 
-/// The kernel row the host's answers come in at (design 6): `/kernel/sign`, role user (the kernel
-/// checks the sender is the instance's own key).
-fn signAnswerRow(a: std.mem.Allocator) !Value {
-    return row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/sign") }, .{ "role", S("user") }, .{ "handler", S("kernel.sign") } });
-}
-
-/// `service`: the app `next` holds the kernel service `signer`; `answer_row`: the image carries
-/// `/kernel/sign`.
-fn signWorld(service: bool, answer_row: bool) !*World {
+/// `service`: the app `next` holds the kernel service `signer`.
+fn signWorld(service: bool) !*World {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const sv: ?Value = if (service) try row(a, &.{.{ "next", try strs(a, &.{grants.SIGNER}) }}) else null;
-    return World.initFull(testing.allocator, try signRows(a, answer_row), true, &.{}, sv);
+    return World.initFull(testing.allocator, try signRows(a), true, &.{}, sv);
 }
 
 fn sigFrame(a: std.mem.Allocator) ![]u8 {
@@ -6679,48 +6737,45 @@ fn sigAnswer(a: std.mem.Allocator, data: []const u8) ![]u8 {
     return brc100.okFrame(a, try kk().instance.signAnyone(a, SIGN_PROTOCOL, "k1", data));
 }
 
-/// The host's hand-in of `frame` for the signing thread `thread`, signed by `by` (the instance: its
-/// own key) under the `signed` scheme: POST /kernel/sign {thread, frame}.
-fn handIn(a: std.mem.Allocator, by: Key, thread: []const u8, frame: []const u8, nonce: []const u8) !Value {
-    var m = cbor.MapBuilder.init(a);
-    try m.put("thread", cbor.cidv(thread));
-    try m.put("frame", .{ .bytes = frame });
-    return signedBy(a, by, "/kernel/sign", try cbor.encode(a, m.value()), nonce);
-}
-
 const SignAsk = struct { t: []const u8, s: []const u8, admitted: []const u8 };
 
 /// A request at `path` whose handler signs `frame` and awaits the signing thread: the request's
-/// thread, waiting, and the signing thread it awaits.
+/// thread and the signing thread its handler's step awaited (both run by their due calls in the
+/// arrival's job).
 fn askSign(w: *World, path: []const u8, frame: []const u8, nonce: []const u8) !SignAsk {
     const c = try w.arrive(try signedBy(w.a(), kk().stranger, path, frame, nonce));
-    try testing.expectEqualStrings("waiting", c.state);
     const t = c.thread.?;
-    const tip = try lastOf(w.store(), w.a(), t);
-    return .{ .t = t, .s = Value.cidOf(tip.get("end").?.get("continue").?.get("wait").?.array[0]).?, .admitted = c.admitted };
+    return .{ .t = t, .s = try awaitedOf(w, t), .admitted = c.admitted };
 }
 
-/// The statements of `kernel/sign/<s>` (the signing thread's request, as the host's store indexes it).
-fn signFacts(w: *World, s: []const u8) ![]storem.EventRow {
-    const name = try std.mem.concat(w.a(), u8, &.{ logm.SIGN_FACTS, try cidm.format(w.a(), s) });
-    return w.store().events(w.a(), .{ .name = name });
+/// The signing thread a request thread's handler step (its second) awaited.
+fn awaitedOf(w: *World, t: []const u8) ![]const u8 {
+    const ss = try stepsOf(w.store(), w.a(), t);
+    return Value.cidOf(ss[1].get("end").?.get("continue").?.get("wait").?.array[0]).?;
 }
 
-/// The signing threads waiting for their answer from outside: each `kernel/sign/<S>` whose S's
-/// latest step waits `from: "door"`.
-fn signWaiting(w: *World) !usize {
+/// How many signing steps (`kernel.sign`) the instance holds.
+fn signSteps(w: *World) !usize {
     var n: usize = 0;
-    for (try w.store().events(w.a(), .{ .name = logm.SIGN_FACTS, .prefix = true })) |r| {
-        const s = Value.cidOf((try w.store().get(w.a(), r.record)).?.get("thread")).?;
-        if (scheduler.Runtime.endKind(try lastOf(w.store(), w.a(), s)) == .door) n += 1;
+    for (try w.store().events(w.a(), .{ .name = logm.STEP_FACT })) |r| {
+        if (std.mem.eql(u8, Value.str((try stepView(w.a(), w.store(), r.record)).get("method")) orelse "", "kernel.sign")) n += 1;
     }
     return n;
 }
 
-/// The hand-in's commit reply: it opened no thread (its commit step is the signing thread's next).
-fn expectHandedIn(c: Committed) !void {
-    try testing.expectEqualStrings("none", c.state);
-    try testing.expect(c.thread == null and c.answer == null);
+/// No fact under `kernel/sign/` (the old signing request) is stated.
+fn expectNoSignFacts(w: *World) !void {
+    try testing.expectEqual(@as(usize, 0), (try w.store().events(w.a(), .{ .name = "kernel/sign/", .prefix = true })).len);
+}
+
+/// The signing thread `s` has one step, `kernel.sign`, ended as `state`; its done value (finished)
+/// or its failure (errored).
+fn signEnd(w: *World, s: []const u8, state: []const u8) !Value {
+    const ss = try stepsOf(w.store(), w.a(), s);
+    try testing.expectEqual(@as(usize, 1), ss.len);
+    try testing.expectEqualStrings("kernel.sign", Value.str(ss[0].get("method")).?);
+    try testing.expectEqualStrings(state, stateOf(ss[0]));
+    return endOf(w.store(), w.a(), ss[0], if (std.mem.eql(u8, state, "finished")) "done" else "failed");
 }
 
 /// The answer of the request thread `t` (its last update's stdout), decoded.
@@ -6729,8 +6784,8 @@ fn threadAnswer(w: *World, t: []const u8) !Value {
     return bodyOf(w.a(), r.answer);
 }
 
-test "design 6, S1 \"key work is a launched thread\": a step's `sign` returns the identity of a thread, no answer; the step awaits it and ends waiting; the thread's origin carries the frame and no program; its request, the fact kernel/sign/<it> {thread} (a pointer, not the frame), is stated with the save; the old `wallet` import is not bound" {
-    const w = try signWorld(true, true);
+test "design 6, S1 \"key work is a launched thread\" (stage 8: no host round trip): a step's `sign` returns the identity of a thread; the step awaits it; the thread's origin carries the frame and no program; its one step `kernel.sign` asks the instance's wallet mid-step and ends done with {frame, check}; no request is stated for the host, nothing comes back in; the old `wallet` import is not bound" {
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
     const frame = try sigFrame(a);
@@ -6746,64 +6801,43 @@ test "design 6, S1 \"key work is a launched thread\": a step's `sign` returns th
     try testing.expectEqualSlices(u8, x.t, Value.cidOf(cause.get("thread")).?);
     try testing.expectEqualSlices(u8, (try stepRows(w.store(), a, x.t))[0].record, Value.cidOf(cause.get("step")).?);
     try testing.expectEqual(@as(i128, 0), Value.intOf(cause.get("place")).?);
-    // Waiting: its one step, `kernel.sign`, ends waiting for the answer from outside; the launcher
-    // waits on it.
-    try testing.expectEqual(@as(usize, 1), try w.threadFacts(x.s));
-    const sl = try lastOf(w.store(), a, x.s);
-    try testing.expectEqualStrings("kernel.sign", Value.str(sl.get("method")).?);
-    try testing.expectEqual(scheduler.Runtime.EndKind.door, scheduler.Runtime.endKind(sl));
-    try testing.expectEqualStrings("kernel.sign.end", Value.str(sl.get("end").?.get("continue").?.get("method")).?);
-    try testing.expectEqual(@as(usize, 1), try signWaiting(w));
-    // Its request stated once, by that step: the content {thread} (runtime stage B, objects).
-    const ns = try signFacts(w, x.s);
-    try testing.expectEqual(@as(usize, 1), ns.len);
-    const rec = (try w.store().get(a, ns[0].record)).?;
-    try testing.expectEqual(@as(usize, 1), rec.map.len);
-    try testing.expectEqualSlices(u8, x.s, Value.cidOf(rec.get("thread")).?);
-    try testing.expect(rec.get("frame") == null);
-    // The old import: not bound (an unknown import answers 52, ENOSYS); the host was asked nothing.
+    // Its one step asked the wallet once and ended done with the wallet's frame, verified.
+    const d = try signEnd(w, x.s, "finished");
+    try testing.expectEqualSlices(u8, try sigAnswer(a, SIGNED_DATA), Value.bytesOf(d.get("frame")).?);
+    try testing.expectEqualStrings("verified", Value.str(d.get("check")).?);
+    try testing.expectEqual(@as(usize, 1), w.wallet.signs);
+    try testing.expectEqualSlices(u8, &.{15}, w.wallet.sent());
+    try expectNoSignFacts(w);
+    // The launcher resumed on it: the waiter's continuation got the frame.
+    try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), a, x.t)));
+    try testing.expectEqualSlices(u8, try sigAnswer(a, SIGNED_DATA), Value.bytesOf((try threadAnswer(w, x.t)).get("result").?.get("frame")).?);
+    // The old import: not bound (an unknown import answers 52, ENOSYS); the wallet was asked nothing more.
     const c = try w.arrive(try signedBy(a, kk().stranger, "/oldwallet", "", "s1w"));
     try testing.expectEqual(@as(i128, 52), Value.intOf((try bodyOf(a, c.answer)).get("wallet")).?);
-    try testing.expectEqual(@as(usize, 0), w.wallet.calls);
+    try testing.expectEqual(@as(usize, 1), w.wallet.calls);
 }
 
 test "design 6, S1: an in-VM callee's `sign` (the signer app's place) launches for the step that called it; the step awaits it as its own" {
-    const w = try signWorld(true, true);
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
     const x = try askSign(w, "/sign-incall", try sigFrame(a), "s1c");
     const o = (try w.store().get(a, x.s)).?;
     try testing.expect(logm.isSignOrigin(o));
     try testing.expectEqualSlices(u8, x.t, Value.cidOf(o.get("cause").?.get("thread")).?);
-    try expectHandedIn(try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "s1ca")));
+    _ = try signEnd(w, x.s, "finished");
     try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), w.a(), x.t)));
 }
 
-test "design 6, S3 \"what the kernel can check, it checks\": a createSignature under counterparty anyone, signed by the instance's key, verifies against it — the entry's door says verified; the entry's commit step is the signing thread's next, and its `kernel.sign.end` step ends done with {frame, check}; the launcher resumes in the same write with `resolved`" {
-    const w = try signWorld(true, true);
+test "design 6, S3 \"what the kernel can check, it checks\": a createSignature under counterparty anyone, by the instance's key, verifies against it — the signing step ends done with {frame, check: verified}; the launcher resumes with it; a getPublicKey under counterparty anyone is checked as well" {
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
     const x = try askSign(w, "/sign", try sigFrame(a), "s3");
     const ans = try sigAnswer(a, SIGNED_DATA);
-    const c = try w.arrive(try handIn(a, kk().instance, x.s, ans, "s3a"));
-    try expectHandedIn(c);
-    // The verdict in the entry's door.
-    const ed = try admDoor(w.store(), a, c.admitted);
-    try testing.expectEqualStrings("verified", Value.str(ed.get("sign")).?);
-    // The signing thread's steps: `kernel.sign`, the entry's commit step, `kernel.sign.end`.
-    const ss = try stepsOf(w.store(), a, x.s);
-    try testing.expectEqual(@as(usize, 3), ss.len);
-    try testing.expectEqualStrings("kernel.commit", Value.str(ss[1].get("method")).?);
-    try testing.expectEqualSlices(u8, try admDoorLink(w.store(), a, c.admitted), doorLink(ss[1]));
-    try testing.expectEqualStrings("kernel.sign.end", Value.str(ss[1].get("end").?.get("continue").?.get("method")).?);
-    const st = ss[2];
-    try testing.expectEqualStrings("kernel.sign.end", Value.str(st.get("method")).?);
-    try testing.expectEqualStrings("finished", stateOf(st));
-    const sd = try endOf(w.store(), a, st, "done");
+    const sd = try signEnd(w, x.s, "finished");
     try testing.expectEqualSlices(u8, ans, Value.bytesOf(sd.get("frame")).?);
     try testing.expectEqualStrings("verified", Value.str(sd.get("check")).?);
-    // M4: the hand-in's request and door, carried on from its admitting step.
-    try testing.expectEqualSlices(u8, try admDoorLink(w.store(), a, c.admitted), doorLink(st));
     // The launcher resumed by its own due call: finished, carrying its OWN request's door (M3).
     const tl = try lastOf(w.store(), a, x.t);
     try testing.expectEqualStrings("finished", stateOf(tl));
@@ -6818,169 +6852,149 @@ test "design 6, S3 \"what the kernel can check, it checks\": a createSignature u
     const pk = try brc100.encode(a, .{ .op = .get_public_key, .level = 2, .protocol = SIGN_PROTOCOL, .key_id = "k1", .counterparty = .anyone, .for_self = true });
     const y = try askSign(w, "/sign", pk, "s3k");
     const want = (try PW.anyone().getPublicKey(a, .{ .protocol = .{ .security_level = 2, .name = SIGN_PROTOCOL }, .key_id = "k1", .counterparty = .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(&kk().instance.public) }, .for_self = false })).toCompressedSec1();
-    const ck = try w.arrive(try handIn(a, kk().instance, y.s, try brc100.okFrame(a, &want), "s3ka"));
-    try testing.expectEqualStrings("verified", Value.str((try admDoor(w.store(), a, ck.admitted)).get("sign")).?);
-    try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), w.a(), y.s)));
+    const yd = try signEnd(w, y.s, "finished");
+    try testing.expectEqualStrings("verified", Value.str(yd.get("check")).?);
+    try testing.expectEqualSlices(u8, try brc100.okFrame(a, &want), Value.bytesOf(yd.get("frame")).?);
 }
 
-test "design 6, signCheck reads the protocol as BRC-43 does: a capitalized, padded protocol is the derivation's and verifies; a protocol BRC-43 refuses is failed" {
-    const w = try signWorld(true, true);
+test "design 6, the verdict reads the protocol as BRC-43 does: a capitalized, padded protocol is the derivation's and verifies; under a protocol BRC-43 refuses the wallet answers its error, and a signature handed back all the same is failed" {
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
     // " Certificate Signature" derives under "certificate signature" (what the host's go-sdk wallet does).
     const capital = try brc100.encode(a, .{ .op = .create_signature, .level = 2, .protocol = " Certificate Signature", .key_id = "k1", .counterparty = .anyone, .data = SIGNED_DATA });
     const x = try askSign(w, "/sign", capital, "bc1");
-    const c = try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "bc1a"));
-    try testing.expectEqualStrings("verified", Value.str((try admDoor(w.store(), a, c.admitted)).get("sign")).?);
-    // "abcd" is under BRC-43's five characters: no key derives under it; an answer is failed.
+    try testing.expectEqualStrings("verified", Value.str((try signEnd(w, x.s, "finished")).get("check")).?);
+    // "abcd" is under BRC-43's five characters: no key derives under it — the wallet's error.
     const short = try brc100.encode(a, .{ .op = .create_signature, .level = 2, .protocol = "abcd", .key_id = "k1", .counterparty = .anyone, .data = SIGNED_DATA });
     const y = try askSign(w, "/sign", short, "bc2");
-    const d = try w.arrive(try handIn(a, kk().instance, y.s, try sigAnswer(a, SIGNED_DATA), "bc2a"));
-    try testing.expectEqualStrings("failed", Value.str((try admDoor(w.store(), a, d.admitted)).get("sign")).?);
-    try testing.expectEqualStrings("errored", stateOf(try lastOf(w.store(), w.a(), y.s)));
+    try testing.expectEqualStrings("cant-do", Value.str((try signEnd(w, y.s, "errored")).get("kind")).?);
+    // A wallet that signs it all the same: the kernel's verdict is failed.
+    w.wallet.reply = try sigAnswer(a, SIGNED_DATA);
+    const z = try askSign(w, "/sign", short, "bc3");
+    try testing.expectEqualStrings("the answer does not verify against the instance's key", Value.str((try signEnd(w, z.s, "errored")).get("message")).?);
 }
 
-test "design 6 (never stated good on a failed verify): a returned signature that does not verify against the instance's key is admitted, its door says failed; the signing thread ends errored; the launcher resumes with the error; no step of it ends done" {
-    const w = try signWorld(true, true);
+test "design 6 (never stated good on a failed verify): a signature from the wallet that does not verify against the instance's key ends the signing step failed; the launcher resumes with the error; no step of it ends done" {
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
+    w.wallet.reply = try sigAnswer(a, "other bytes");
     const x = try askSign(w, "/sign", try sigFrame(a), "s7");
-    const c = try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, "other bytes"), "s7a"));
-    try testing.expectEqualStrings("failed", Value.str((try admDoor(w.store(), a, c.admitted)).get("sign")).?);
-    const st = try lastOf(w.store(), w.a(), x.s);
-    try testing.expectEqualStrings("errored", stateOf(st));
-    const sf = try endOf(w.store(), a, st, "failed");
+    const sf = try signEnd(w, x.s, "errored");
     try testing.expectEqualStrings("cant-do", Value.str(sf.get("kind")).?);
     try testing.expectEqualStrings("the answer does not verify against the instance's key", Value.str(sf.get("message")).?);
     const r = try threadAnswer(w, x.t);
     try testing.expectEqualStrings("errored", Value.str(r.get("state")).?);
     try testing.expectEqualStrings("the answer does not verify against the instance's key", Value.str(r.get("error").?.get("message")).?);
-    for (try stepsOf(w.store(), a, x.s)) |rec| try testing.expect(!std.mem.eql(u8, "finished", stateOf(rec)));
     // The same for a key that is not the instance's anyone child.
+    w.wallet.reply = try brc100.okFrame(a, &kk().stranger.public);
     const pk = try brc100.encode(a, .{ .op = .get_public_key, .level = 2, .protocol = SIGN_PROTOCOL, .key_id = "k1", .counterparty = .anyone, .for_self = true });
     const y = try askSign(w, "/sign", pk, "s7k");
-    const ck = try w.arrive(try handIn(a, kk().instance, y.s, try brc100.okFrame(a, &kk().stranger.public), "s7ka"));
-    try testing.expectEqualStrings("failed", Value.str((try admDoor(w.store(), a, ck.admitted)).get("sign")).?);
-    try testing.expectEqualStrings("errored", stateOf(try lastOf(w.store(), w.a(), y.s)));
+    _ = try signEnd(w, y.s, "errored");
 }
 
-test "design 6, S3 \"an answer the kernel cannot check is recorded as the host's answer\": encrypt under another party — the door says host, the signing thread ends finished with the host's frame; the wallet's own error ends it errored with the wallet's message" {
-    const w = try signWorld(true, true);
+test "design 6, S3 \"an answer the kernel cannot check is recorded as the host's answer\": encrypt under another party — check host, the signing step ends finished with the wallet's frame; a signature under counterparty self is host as well" {
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
     const x = try askSign(w, "/sign", try encFrame(a), "s6");
-    const ans = try brc100.okFrame(a, "the ciphertext");
-    const c = try w.arrive(try handIn(a, kk().instance, x.s, ans, "s6a"));
-    try testing.expectEqualStrings("host", Value.str((try admDoor(w.store(), a, c.admitted)).get("sign")).?);
-    const st = try lastOf(w.store(), w.a(), x.s);
-    try testing.expectEqualStrings("finished", stateOf(st));
-    try testing.expectEqualStrings("host", Value.str((try endOf(w.store(), a, st, "done")).get("check")).?);
-    try testing.expectEqualSlices(u8, ans, Value.bytesOf((try threadAnswer(w, x.t)).get("result").?.get("frame")).?);
+    const sd = try signEnd(w, x.s, "finished");
+    try testing.expectEqualStrings("host", Value.str(sd.get("check")).?);
+    try testing.expectEqualSlices(u8, Value.bytesOf(sd.get("frame")).?, Value.bytesOf((try threadAnswer(w, x.t)).get("result").?.get("frame")).?);
     // A signature under counterparty self (Q-O2): served, recorded as the host's answer.
     const self_sig = try brc100.encode(a, .{ .op = .create_signature, .level = 2, .protocol = SIGN_PROTOCOL, .key_id = "k1", .counterparty = .self, .data = SIGNED_DATA });
     const z = try askSign(w, "/sign", self_sig, "s6s");
-    const cz = try w.arrive(try handIn(a, kk().instance, z.s, try sigAnswer(a, "anything"), "s6sa"));
-    try testing.expectEqualStrings("host", Value.str((try admDoor(w.store(), a, cz.admitted)).get("sign")).?);
-    try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), w.a(), z.s)));
-    // The wallet's error frame.
-    const y = try askSign(w, "/sign", try encFrame(a), "s6e");
-    const ce = try w.arrive(try handIn(a, kk().instance, y.s, try brc100.errorFrame(a, 1, "no such key"), "s6ea"));
-    try testing.expectEqualStrings("host", Value.str((try admDoor(w.store(), a, ce.admitted)).get("sign")).?);
-    const ey = try lastOf(w.store(), w.a(), y.s);
-    try testing.expectEqualStrings("errored", stateOf(ey));
-    try testing.expectEqualStrings("no such key", Value.str((try endOf(w.store(), a, ey, "failed")).get("message")).?);
+    try testing.expectEqualStrings("host", Value.str((try signEnd(w, z.s, "finished")).get("check")).?);
+}
+
+test "stage 8 \"a wallet failure is a recorded failure of that step\": the wallet's error frame, or a frame that is no result of the call, ends the signing step failed (cant-do) with its text; the waiter's outcome is that failure; a later due call writes nothing" {
+    const w = try signWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    // The wallet's own error (decrypt of a ciphertext too short to be one).
+    const dec = try brc100.encode(a, .{ .op = .decrypt, .level = 2, .protocol = "certificate field encryption", .key_id = "f1", .counterparty = .{ .key = kk().stranger.public }, .data = "0123456789" });
+    const x = try askSign(w, "/sign", dec, "wf1");
+    const xf = try signEnd(w, x.s, "errored");
+    try testing.expectEqualStrings("cant-do", Value.str(xf.get("kind")).?);
+    const msg = Value.str(xf.get("message")).?;
+    try testing.expect(msg.len > 0);
+    try testing.expectEqualStrings(msg, Value.str((try threadAnswer(w, x.t)).get("error").?.get("message")).?);
+    // An error frame as set.
+    w.wallet.reply = try brc100.errorFrame(a, 1, "no such key");
+    const y = try askSign(w, "/sign", try encFrame(a), "wf2");
+    try testing.expectEqualStrings("no such key", Value.str((try signEnd(w, y.s, "errored")).get("message")).?);
     try testing.expectEqualStrings("no such key", Value.str((try threadAnswer(w, y.t)).get("error").?.get("message")).?);
+    // M-6: a frame that is no result of the call (a 33-byte key for createSignature).
+    w.wallet.reply = try brc100.okFrame(a, &kk().instance.public);
+    const z = try askSign(w, "/sign", try sigFrame(a), "wf3");
+    try testing.expectEqualStrings("the wallet's answer is not a result of call 15", Value.str((try signEnd(w, z.s, "errored")).get("message")).?);
+    // Ended: a due call again writes nothing, asks nothing.
+    const asks = w.wallet.calls;
+    const commits = w.mem.commits;
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(z.s, DUE_AT));
+    try testing.expectEqual(commits, w.mem.commits);
+    try testing.expectEqual(asks, w.wallet.calls);
 }
 
-test "design 6, S3 \"the answer is checked before it is written\": an answer not signed by the instance's own key, for a thread that is no signing thread, a malformed frame, or a second answer for one thread is refused at CHECK, nothing written" {
-    const w = try signWorld(true, true);
+test "stage 8 (M-7) \"a host with no wallet is the host's fault\": the signing step's due call fails, nothing is written; the thread stays due, and a writer whose host has a wallet steps it once" {
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
-    const x = try askSign(w, "/sign", try sigFrame(a), "s8");
-    const good = try sigAnswer(a, SIGNED_DATA);
+    const c = try commitOnly(w, try signedBy(a, kk().stranger, "/sign", try sigFrame(a), "nw1"));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread, DUE_AT));
+    const s = try awaitedOf(w, c.thread);
     const tip0 = try w.tip();
-    const Case = struct { rec: Value, status: i128, code: []const u8 };
-    const cases = [_]Case{
-        // Signed by another key: not the key holder the request went to.
-        .{ .rec = try handIn(a, kk().stranger, x.s, good, "r1"), .status = 403, .code = "ERR_FORBIDDEN" },
-        // Unsigned: the row is role user (a proven sender).
-        .{ .rec = try plain(a, "/kernel/sign", "x"), .status = 401, .code = "ERR_UNAUTHORIZED" },
-        // A thread that is not a signing thread (the launcher itself).
-        .{ .rec = try handIn(a, kk().instance, x.t, good, "r2"), .status = 400, .code = "ERR_KERNEL_OP" },
-        // A frame that is no result of createSignature (a 33-byte key).
-        .{ .rec = try handIn(a, kk().instance, x.s, try brc100.okFrame(a, &kk().instance.public), "r3"), .status = 400, .code = "ERR_KERNEL_OP" },
-        // No frame.
-        .{ .rec = try signedBy(a, kk().instance, "/kernel/sign", try cbor.encode(a, try row(a, &.{.{ "thread", cbor.cidv(x.s) }})), "r4"), .status = 400, .code = "ERR_KERNEL_OP" },
+    w.wallet.down = true;
+    try testing.expectError(error.NoWallet, w.rt.due(s, DUE_AT));
+    try testing.expectEqualSlices(u8, tip0, try w.tip());
+    try testing.expectEqual(@as(usize, 0), try w.threadFacts(s));
+    // A fresh writer over the same store, its host's wallet up: S is due and lands once.
+    w.wallet.down = false;
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    try runDue(k.rt(), 0);
+    try testing.expectEqual(@as(usize, 1), (try stepRows(k.store(), a, s)).len);
+    try testing.expectEqualStrings("finished", stateOf(try lastOf(k.store(), a, s)));
+    try testing.expectEqualStrings("finished", stateOf(try lastOf(k.store(), a, c.thread)));
+}
+
+test "stage 8 \"a rerun gets the same answer\": two kernels over the same state (two worlds made alike) run a signing thread's step — getPublicKey, createHMAC, createSignature, decrypt — and their step records are the same" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ct = try kk().stranger.wallet().encrypt(a, .{ .protocol = .{ .security_level = 2, .name = "certificate field encryption" }, .key_id = "f1", .counterparty = .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(&kk().instance.public) }, .plaintext = "a field" });
+    const frames = [_][]const u8{
+        try brc100.encode(a, .{ .op = .get_public_key, .level = 2, .protocol = SIGN_PROTOCOL, .key_id = "k1", .counterparty = .{ .key = kk().stranger.public }, .for_self = false }),
+        try brc100.encode(a, .{ .op = .create_hmac, .level = 2, .protocol = SIGN_PROTOCOL, .key_id = "k1", .counterparty = .self, .data = "d" }),
+        try sigFrame(a),
+        try brc100.encode(a, .{ .op = .decrypt, .level = 2, .protocol = "certificate field encryption", .key_id = "f1", .counterparty = .{ .key = kk().stranger.public }, .data = ct }),
     };
-    for (cases) |cs| {
-        const r = try w.check(cs.rec);
-        try testing.expect(r == .refused);
-        try testing.expectEqual(cs.status, r.refused.status);
-        try testing.expectEqualStrings(cs.code, r.refused.code.?);
-        try testing.expectEqualSlices(u8, tip0, try w.tip());
+    for (frames, 0..) |f, i| {
+        var ss: [2][]const u8 = undefined;
+        var ks: [2][]const u8 = undefined;
+        for (0..2) |j| {
+            const w = try signWorld(true);
+            defer w.deinit();
+            var nonce: [8]u8 = undefined;
+            const c = try commitOnly(w, try signedBy(w.a(), kk().stranger, "/sign", f, try std.fmt.bufPrint(&nonce, "rr{d}", .{i})));
+            try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread, DUE_AT));
+            const s = try awaitedOf(w, c.thread);
+            try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(s, DUE_AT));
+            const st = try lastOf(w.store(), w.a(), s);
+            try testing.expectEqualStrings("finished", stateOf(st));
+            try testing.expectEqual(@as(usize, 1), w.wallet.signs);
+            ss[j] = try a.dupe(u8, s);
+            ks[j] = try a.dupe(u8, Value.cidOf(st.get("kernel")).?);
+        }
+        try testing.expectEqualSlices(u8, ss[0], ss[1]);
+        try testing.expectEqualSlices(u8, ks[0], ks[1]);
     }
-    try testing.expectEqual(@as(usize, 1), try w.threadFacts(x.s));
-    // The good answer, then a second for the same thread: refused (it waits no more).
-    _ = try w.arrive(try handIn(a, kk().instance, x.s, good, "r5"));
-    const tip1 = try w.tip();
-    const r = try w.check(try handIn(a, kk().instance, x.s, good, "r6"));
-    try testing.expect(r == .refused);
-    try testing.expectEqual(@as(i128, 409), r.refused.status);
-    try testing.expectEqualStrings("ERR_NOT_WAITING", r.refused.code.?);
-    try testing.expectEqualSlices(u8, tip1, try w.tip());
-    // A READY for a sign row without its verdict, or with one outside verified | failed | host: invalid.
-    const y = try askSign(w, "/sign", try sigFrame(a), "s8b");
-    const ok = try w.check(try handIn(a, kk().instance, y.s, good, "r7"));
-    var no = cbor.MapBuilder.init(a);
-    for (ok.ready.map) |e| if (!std.mem.eql(u8, e.key, "sign")) try no.put(e.key, e.value);
-    try testing.expect((try w.commit(no.value())) == .invalid);
-    try no.put("sign", S("trusted"));
-    try testing.expect((try w.commit(no.value())) == .invalid);
 }
 
-test "design 6 / stage S2: two answers for one signing thread, both checked while it waits — the first commits; the second's COMMIT finds the wait CHECK read gone (S's latest step ends done): `again` (store), nothing written; checked again it is refused 409 ERR_NOT_WAITING" {
-    const w = try signWorld(true, true);
-    defer w.deinit();
-    const a = w.a();
-    const x = try askSign(w, "/sign", try sigFrame(a), "tw");
-    const good = try sigAnswer(a, SIGNED_DATA);
-    const ra = try w.check(try handIn(a, kk().instance, x.s, good, "tw1"));
-    const rb_rec = try handIn(a, kk().instance, x.s, good, "tw2");
-    const rb = try w.check(rb_rec);
-    try testing.expect(ra == .ready and rb == .ready);
-    try expectHandedIn((try w.commit(ra.ready)).committed);
-    const tip = try w.tip();
-    const steps = try w.threadFacts(x.s);
-    try expectAgain(try w.commit(rb.ready), .store);
-    try testing.expectEqualSlices(u8, tip, try w.tip());
-    try testing.expectEqual(steps, try w.threadFacts(x.s));
-    const again = try w.check(rb_rec);
-    try testing.expect(again == .refused);
-    try testing.expectEqual(@as(i128, 409), again.refused.status);
-    try testing.expectEqualStrings("ERR_NOT_WAITING", again.refused.code.?);
-}
-
-test "design 6, S3 \"external events come through routes\": without the row /kernel/sign the answer is refused and the thread waits; root adds the row, the answer is admitted and states kernel/request/kernel/sign" {
-    const w = try signWorld(true, false);
-    defer w.deinit();
-    const a = w.a();
-    const x = try askSign(w, "/sign", try sigFrame(a), "s9");
-    const ans = try sigAnswer(a, SIGNED_DATA);
-    const r = try w.check(try handIn(a, kk().instance, x.s, ans, "s9a"));
-    try testing.expect(r == .refused);
-    try testing.expectEqual(@as(i128, 404), r.refused.status);
-    try testing.expectEqual(@as(usize, 1), try w.threadFacts(x.s));
-    var body = cbor.MapBuilder.init(a);
-    try body.put("op", S("add"));
-    try body.put("row", try signAnswerRow(a));
-    _ = try w.arrive(try signedBy(a, kk().root, "/kernel/route", try cbor.encode(a, body.value()), "s9r"));
-    _ = try w.arrive(try handIn(a, kk().instance, x.s, ans, "s9b"));
-    try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), w.a(), x.s)));
-    try testing.expectEqual(@as(usize, 1), (try factsNamed(w, "kernel/request/kernel/sign")).len);
-}
-
-test "design 6, S2 \"only the key operations are served\": `sign` takes 8 (a derived key), 11, 12, 13, 15; it refuses 14 and 16 (a verdict is the program's own), the identity key (the input's self.identity), an unknown call and a frame that does not decode" {
-    const w = try signWorld(true, true);
+test "design 6, S2 \"only the key operations are served\": `sign` takes 8 (a derived key), 11, 12, 13, 15; it refuses 14 and 16 (a verdict is the program's own), the identity key (the input's self.identity), an unknown call and a frame that does not decode — the wallet asked nothing for a refused one" {
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
     const other = kk().stranger.public;
@@ -6997,6 +7011,7 @@ test "design 6, S2 \"only the key operations are served\": `sign` takes 8 (a der
         const b = try bodyOf(a, c.answer);
         try testing.expect(logm.isSignOrigin((try w.store().get(a, Value.cidOf(b.get("thread")) orelse return error.NotLaunched)).?));
     }
+    const asks = w.wallet.calls;
     const Refused = struct { frame: []const u8, why: []const u8 };
     const refused = [_]Refused{
         .{ .frame = try brc100.encode(a, .{ .op = .verify_hmac, .level = 2, .protocol = "p", .key_id = "k", .counterparty = .self, .hmac = [_]u8{1} ** 32, .data = "d" }), .why = "sign: call 14 is not served" },
@@ -7010,19 +7025,21 @@ test "design 6, S2 \"only the key operations are served\": `sign` takes 8 (a der
         const e = Value.str((try bodyOf(a, c.answer)).get("error")) orelse return error.NotRefused;
         try testing.expect(std.mem.indexOf(u8, e, r.why) != null);
     }
+    try testing.expectEqual(asks, w.wallet.calls);
 }
 
-test "design 6, S4 \"the signer service gates key work\": a program whose app does not hold the kernel service `signer` calling `sign` is refused; nothing is launched" {
-    const w = try signWorld(false, true);
+test "design 6, S4 \"the signer service gates key work\": a program whose app does not hold the kernel service `signer` calling `sign` is refused; nothing is launched, the wallet asked nothing" {
+    const w = try signWorld(false);
     defer w.deinit();
     const a = w.a();
     const c = try w.arrive(try signedBy(a, kk().stranger, "/sign-nowait", try sigFrame(a), "s12"));
     try testing.expectEqualStrings("sign: next does not hold the signer service", Value.str((try bodyOf(a, c.answer)).get("error")).?);
-    try testing.expectEqual(@as(usize, 0), try signWaiting(w));
+    try testing.expectEqual(@as(usize, 0), try signSteps(w));
+    try testing.expectEqual(@as(usize, 0), w.wallet.calls);
 }
 
-test "design 6 (E, kind 3) \"no key work in a check or a read\": `sign` from an app's check or a read row's call is refused (a kernel call launches nothing); the check refuses with it, the read answers it" {
-    const w = try signWorld(true, true);
+test "design 6 (E, kind 3) \"no key work in a check or a read\": `sign` from an app's check or a read row's call is refused (a kernel call launches nothing); the check refuses with it, the read answers it; the wallet asked nothing" {
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
     const tip0 = try w.tip();
@@ -7034,43 +7051,21 @@ test "design 6 (E, kind 3) \"no key work in a check or a read\": `sign` from an 
     const e = Value.str((try cbor.decode(a, rd.read.answer.body)).get("error")).?;
     try testing.expect(std.mem.indexOf(u8, e, "sign: not in a check or a read") != null);
     try testing.expectEqualSlices(u8, tip0, try w.tip());
+    try testing.expectEqual(@as(usize, 0), w.wallet.calls);
 }
 
-test "design 6, S5/S6 \"no timeout\": at a restart (its writer's due service told again) a signing thread still waiting goes on waiting — nothing written, its request the fact stated once (the host's store holds it), the thread and its launcher still waiting — and is answered after; a writer's open reads do not grow with the instance's signing history (the WP-K9 bound)" {
-    const w = try signWorld(true, true);
+test "design 6 (WP-K9 bound): a writer's open reads do not grow with the instance's signing history" {
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
     const none = try openReads(w);
-    // A history of answered signing threads.
     var nonce: [16]u8 = undefined;
-    for (0..30) |i| {
-        const x = try askSign(w, "/sign", try sigFrame(a), try std.fmt.bufPrint(&nonce, "h{d}", .{i}));
-        _ = try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), try std.fmt.bufPrint(&nonce, "ha{d}", .{i})));
-    }
-    try testing.expectEqual(@as(usize, 0), try signWaiting(w));
+    for (0..30) |i| _ = try askSign(w, "/sign", try sigFrame(a), try std.fmt.bufPrint(&nonce, "h{d}", .{i}));
+    try testing.expectEqual(@as(usize, 30), try signSteps(w));
     try testing.expect(try openReads(w) <= none + 4);
-    // One left waiting, then a restart: a fresh writer over the same store.
-    const x = try askSign(w, "/sign", try sigFrame(a), "s14");
-    const tip0 = try w.tip();
-    try testing.expectEqual(@as(usize, 1), (try signFacts(w, x.s)).len);
-    var k = Kern{ .run = w.run };
-    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
-    defer k.close();
-    try runDue(k.rt(), 0);
-    try testing.expectEqual(@as(usize, 1), (try signFacts(w, x.s)).len);
-    try testing.expectEqualSlices(u8, tip0, (try k.store().latestStep(a)).?.cid);
-    try testing.expectEqual(@as(usize, 1), (try stepRows(k.store(), a, x.s)).len);
-    try testing.expectEqual(scheduler.Runtime.EndKind.door, scheduler.Runtime.endKind(try lastOf(k.store(), a, x.s)));
-    try testing.expectEqualStrings("waiting", stateOf(try lastOf(k.store(), a, x.t)));
-    // Answered through the restarted writer.
-    const ck = try k.rt().check(a, try arrivalAt(a, try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "s14a"), 900));
-    try testing.expect(ck == .ready);
-    const out = try commitDue(a, k.rt(), ck.ready);
-    try testing.expect(out == .committed);
-    try testing.expectEqualStrings("finished", stateOf(try lastOf(k.store(), a, x.t)));
 }
 
-test "design 6 (guard) \"no code path makes the old in-step call\": the scheduler asks the host's key function in one place only, the door's brc104 lookup; no recorded answer, witness or `wallet` import is left" {
+test "design 6 (guard) \"the wallet is asked in two places only\": the door's brc104 lookup and the signing step; no recorded answer, witness or `wallet` import is left" {
     const a = testing.allocator;
     const src = try std.Io.Dir.cwd().readFileAlloc(testing.io, "src/scheduler.zig", a, .limited(1 << 24));
     defer a.free(src);
@@ -7078,67 +7073,66 @@ test "design 6 (guard) \"no code path makes the old in-step call\": the schedule
     var lines = std.mem.splitScalar(u8, src, '\n');
     while (lines.next()) |l| if (std.mem.indexOf(u8, l, "peers.wallet") != null) {
         n += 1;
-        try testing.expect(std.mem.indexOf(u8, l, "doorm.Signer") != null);
+        try testing.expect(std.mem.indexOf(u8, l, "doorm.Signer") != null or std.mem.indexOf(u8, l, "orelse return error.NoWallet") != null);
     };
-    try testing.expectEqual(@as(usize, 1), n);
-    for ([_][]const u8{ "hWallet", "cWallet", "signerCall", "Witness", "\"oracle\"", ".wallet = " }) |gone| try testing.expect(std.mem.indexOf(u8, src, gone) == null);
+    try testing.expectEqual(@as(usize, 2), n);
+    for ([_][]const u8{ "hWallet", "cWallet", "signerCall", "Witness", "\"oracle\"", ".wallet = ", "signCheck", "kernel.sign.end" }) |gone| try testing.expect(std.mem.indexOf(u8, src, gone) == null);
     const prog = try std.Io.Dir.cwd().readFileAlloc(testing.io, "src/wasi.zig", a, .limited(1 << 22));
     defer a.free(prog);
     try testing.expect(std.mem.indexOf(u8, prog, "    wallet,") == null);
     try testing.expect(std.meta.stringToEnum(@import("wasi.zig").Fn, "wallet") == null);
 }
 
-test "N9: a wait naming the thread itself fails it with kind `failed` (its own id handed in as a signing answer)" {
-    const w = try signWorld(true, true);
+test "N9: a wait naming the thread itself fails it with kind `failed` (its own id the wallet's answer)" {
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
-    const x = try askSign(w, "/selfwait", try encFrame(a), "n9s");
-    _ = try w.arrive(try handIn(a, kk().instance, x.s, try brc100.okFrame(a, x.t), "n9sa"));
-    const tip = try lastOf(w.store(), w.a(), x.t);
+    const c = try commitOnly(w, try signedBy(a, kk().stranger, "/selfwait", try encFrame(a), "n9s"));
+    w.wallet.reply = try brc100.okFrame(a, c.thread);
+    try runDue(w.rt, 0);
+    const tip = try lastOf(w.store(), w.a(), c.thread);
     try testing.expectEqualStrings("errored", stateOf(tip));
     const f = try endOf(w.store(), a, tip, "failed");
     try testing.expectEqualStrings("failed", Value.str(f.get("kind")).?);
     try testing.expectEqualStrings("the step's wait names the thread itself", Value.str(f.get("message")).?);
-    try testing.expectEqual(@as(usize, 3), try w.threadFacts(x.t));
+    try testing.expectEqual(@as(usize, 3), try w.threadFacts(c.thread));
 }
 
-test "N4: fields survive a restart — a thread waiting on an unanswered signing thread keeps {n: 1, note} in its latest step's vars; a fresh writer over the store steps `next` with them when the answer comes" {
-    const w = try signWorld(true, true);
+test "N4: fields survive a restart — a thread waiting on a signing thread not yet run keeps {n: 1, note} in its latest step's vars; a fresh writer over the store steps the signing thread and `next` with them" {
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
     const frame = try encFrame(a);
-    const x = try askSign(w, "/fieldsrun-sign", frame, "n4r");
+    const c = try commitOnly(w, try signedBy(a, kk().stranger, "/fieldsrun-sign", frame, "n4r"));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread, DUE_AT));
+    const t0 = try lastOf(w.store(), a, c.thread);
+    try testing.expectEqualStrings("waiting", stateOf(t0));
+    const f0 = try cbor.decode(a, (try varsOf(w.store(), a, t0)).?);
+    try testing.expectEqual(@as(i128, 1), Value.intOf(f0.get("n")).?);
     var k = Kern{ .run = w.run };
     try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
     defer k.close();
     try runDue(k.rt(), 0);
-    const t0 = try lastOf(k.store(), a, x.t);
-    try testing.expectEqualStrings("waiting", stateOf(t0));
-    const f0 = try cbor.decode(a, (try varsOf(k.store(), a, t0)).?);
-    try testing.expectEqual(@as(i128, 1), Value.intOf(f0.get("n")).?);
-    const ck = try k.rt().check(a, try arrivalAt(a, try handIn(a, kk().instance, x.s, try brc100.okFrame(a, "c"), "n4ra"), 900));
-    try testing.expect(ck == .ready);
-    try testing.expect((try commitDue(a, k.rt(), ck.ready)) == .committed);
-    const t1 = try lastOf(k.store(), a, x.t);
+    const t1 = try lastOf(k.store(), a, c.thread);
     try testing.expectEqualStrings("finished", stateOf(t1));
     const f1 = try cbor.decode(a, (try varsOf(k.store(), a, t1)).?);
     try testing.expectEqual(@as(i128, 2), Value.intOf(f1.get("n")).?);
     try testing.expectEqualSlices(u8, frame, Value.bytesOf(f1.get("note")).?);
 }
 
-test "N7: four signing threads in one step, answered in the order 3, 1, 4, 2 — the waiter has no step until the fourth; then one step whose outcomes are in the wait's order 1-4" {
-    const w = try signWorld(true, true);
+test "N7: four signing threads in one step, each stepped by its own due call in the order 3, 1, 4, 2 — the waiter has no step until the fourth; then one step whose outcomes are in the wait's order 1-4" {
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
-    const c = try w.arrive(try signedBy(a, kk().stranger, "/four", try encFrame(a), "n7"));
-    try testing.expectEqualStrings("waiting", c.state);
-    const t = c.thread.?;
+    const c = try commitOnly(w, try signedBy(a, kk().stranger, "/four", try encFrame(a), "n7"));
+    const t = c.thread;
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(t, DUE_AT));
     const ws = (try lastOf(w.store(), w.a(), t)).get("end").?.get("continue").?.get("wait").?.array;
     try testing.expectEqual(@as(usize, 4), ws.len);
     for ([_]usize{ 3, 1, 4, 2 }, 0..) |i, k| {
-        var nonce: [8]u8 = undefined;
-        const ans = try brc100.okFrame(a, try std.fmt.allocPrint(a, "cipher-{d}", .{i}));
-        _ = try w.arrive(try handIn(a, kk().instance, Value.cidOf(ws[i - 1]).?, ans, try std.fmt.bufPrint(&nonce, "n7-{d}", .{i})));
+        w.wallet.reply = try brc100.okFrame(a, try std.fmt.allocPrint(a, "cipher-{d}", .{i}));
+        try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(Value.cidOf(ws[i - 1]).?, DUE_AT));
+        try testing.expectEqual(if (k < 3) scheduler.Runtime.DueOut.nothing else scheduler.Runtime.DueOut.stepped, try w.rt.due(t, DUE_AT));
         // Its commit step and its handler's step, then its step on the outcomes.
         try testing.expectEqual(@as(usize, if (k < 3) 2 else 3), (try stepRows(w.store(), a, t)).len);
     }
@@ -7155,14 +7149,13 @@ test "N7: four signing threads in one step, answered in the order 3, 1, 4, 2 —
 
 /// A world whose app `next` is approved for the signer app's names `names` (genesis `calls`), the
 /// signer app holding the kernel service `signer`; rows /signvia-<i> calling it under `purposes[i]`
-/// (nowait; the row's settings handed to the handler by the check `rowpass`), and /kernel/sign.
+/// (nowait; the row's settings handed to the handler by the check `rowpass`).
 fn signerWorld(names: []const []const u8, purposes: []const []const u8) !*World {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var rs = std.array_list.Managed(Value).init(a);
     for (purposes, 0..) |p, i| try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S(try std.fmt.allocPrint(a, "/signvia-{d}", .{i})) }, .{ "role", S("user") }, .{ "checks", try strs(a, &.{"next.main.rowpass"}) }, .{ "handler", S("next.main.signvia") }, .{ "purpose", S(p) }, .{ "nowait", .{ .bool = true } } }));
-    try rs.append(try signAnswerRow(a));
     const sv = try row(a, &.{.{ "signer", try strs(a, &.{grants.SIGNER}) }});
     const calls = try row(a, &.{.{ "next", try row(a, &.{.{ "signer", try strs(a, names) }}) }});
     return World.initExtra(testing.allocator, rs.items, true, &.{}, sv, .{ .calls = calls, .signer_app = true });
@@ -7178,7 +7171,7 @@ fn encTo(a: std.mem.Allocator, to: [33]u8) ![]u8 {
     return brc100.encode(a, .{ .op = .encrypt, .level = 2, .protocol = "certificate field encryption", .key_id = "f1", .counterparty = .{ .key = to }, .data = "a field" });
 }
 
-test "design 6, S4 \"an app not approved for the purpose is refused before the signer app runs\": the kernel refuses a named call under a name root did not approve; the signer app refuses a frame whose purpose is not the name's; nothing is launched; the approved purpose launches a signing thread for the calling step" {
+test "design 6, S4 \"an app not approved for the purpose is refused before the signer app runs\": the kernel refuses a named call under a name root did not approve; the signer app refuses a frame whose purpose is not the name's; nothing is launched and the wallet asked nothing; the approved purpose launches a signing thread for the calling step, which the wallet answers, verified" {
     const w = try signerWorld(&.{"2/certificate signature"}, &.{ "2/certificate field encryption", "2/certificate signature" });
     defer w.deinit();
     const a = w.a();
@@ -7189,7 +7182,8 @@ test "design 6, S4 \"an app not approved for the purpose is refused before the s
     // Approved name, a frame of another purpose: the signer app's own refusal.
     const r1 = try signVia(w, 1, try encTo(a, kk().stranger.public), "p1");
     try testing.expectEqualStrings("called as \"2/certificate signature\": this request needs \"2/certificate field encryption\"", Value.str(r1.get("error")).?);
-    try testing.expectEqual(@as(usize, 0), try signWaiting(w));
+    try testing.expectEqual(@as(usize, 0), try signSteps(w));
+    try testing.expectEqual(@as(usize, 0), w.wallet.calls);
     // The approved purpose: launched; the signing thread is the calling step's.
     const r2 = try signVia(w, 1, try sigFrame(a), "p2");
     const s = Value.cidOf(r2.get("thread")) orelse return error.NotLaunched;
@@ -7197,11 +7191,9 @@ test "design 6, S4 \"an app not approved for the purpose is refused before the s
     try testing.expect(logm.isSignOrigin(o));
     const t = Value.cidOf(o.get("cause").?.get("thread")).?;
     try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), w.a(), t))); // nowait: it answered
-    try testing.expectEqual(@as(usize, 1), try signWaiting(w));
-    // Answered by the instance's key: finished, verified.
-    const c = try w.arrive(try handIn(a, kk().instance, s, try sigAnswer(a, SIGNED_DATA), "p2a"));
-    try testing.expectEqualStrings("verified", Value.str((try admDoor(w.store(), a, c.admitted)).get("sign")).?);
-    try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), w.a(), s)));
+    // Its one step: the wallet's answer, verified.
+    try testing.expectEqualStrings("verified", Value.str((try signEnd(w, s, "finished")).get("check")).?);
+    try testing.expectEqual(@as(usize, 1), w.wallet.signs);
 }
 
 test "design 6, S4 \"names are level + protocol; the other party is not checked\": one approved 2/certificate field encryption serves two different registrants" {
@@ -7215,10 +7207,11 @@ test "design 6, S4 \"names are level + protocol; the other party is not checked\
         const s = Value.cidOf(r.get("thread")) orelse return error.NotLaunched;
         const q = try brc100.decode(Value.bytesOf((try w.store().get(a, s)).?.get("sign")).?);
         try testing.expectEqualSlices(u8, &to, &q.counterparty.key);
+        try testing.expectEqualStrings("host", Value.str((try signEnd(w, s, "finished")).get("check")).?);
         seen[i] = s;
     }
     try testing.expect(!std.mem.eql(u8, seen[0], seen[1]));
-    try testing.expectEqual(@as(usize, 2), try signWaiting(w));
+    try testing.expectEqual(@as(usize, 2), try signSteps(w));
 }
 
 // ---------------------------------------------------------------- subscriptions: order, change-only, a step's own
@@ -7893,13 +7886,13 @@ test "kernel-app stage 3: a COMMIT ends at its commit step — the handler runs 
     const c = try commitOnly(w, try signedBy(a, kk().stranger, "/launch-nowait", "", "m1"));
     try testing.expectEqual(commits + 1, w.mem.commits);
     try testing.expectEqualStrings("waiting", c.state);
-    try testing.expectEqual(@as(usize, 1), try w.threadFacts(c.thread.?));
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(c.thread));
     // The commit step is the thread's own place-0 row, ending "continue now": it is due.
-    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread.?, DUE_AT));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread, DUE_AT));
     try testing.expectEqual(commits + 2, w.mem.commits);
-    try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, c.thread.?)).state);
+    try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, c.thread)).state);
     // Ended: a due call again writes nothing.
-    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(c.thread.?, DUE_AT));
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(c.thread, DUE_AT));
     try testing.expectEqual(commits + 2, w.mem.commits);
     // No thread: nothing.
     const none = (try cbor.block(a, cbor.string("no thread"))).cid;
@@ -7912,8 +7905,8 @@ test "kernel-app stage 3 (A.4 1): a launch — the launching step states the lau
     defer w.deinit();
     const a = w.a();
     const c = try commitOnly(w, try signedBy(a, kk().stranger, "/launch-nowait", "", "m2"));
-    _ = try w.rt.due(c.thread.?, DUE_AT);
-    const h = try lastOf(w.store(), a, c.thread.?);
+    _ = try w.rt.due(c.thread, DUE_AT);
+    const h = try lastOf(w.store(), a, c.thread);
     const child = Value.cidOf(h.get("launched").?.array[0]).?;
     const ms = markersOf(h);
     try testing.expectEqual(@as(usize, 1), ms.len);
@@ -7923,7 +7916,7 @@ test "kernel-app stage 3 (A.4 1): a launch — the launching step states the lau
     const rows = try w.store().events(a, .{ .name = try logm.threadFactName(a, child) });
     try testing.expectEqual(@as(usize, 1), rows.len);
     try testing.expect(rows[0].version.i > 0);
-    try testing.expectEqual((try stepRows(w.store(), a, c.thread.?))[1].version.tick, rows[0].version.tick);
+    try testing.expectEqual((try stepRows(w.store(), a, c.thread))[1].version.tick, rows[0].version.tick);
     try testing.expectEqualStrings("new", (try w.rt.answerOf(a, child)).state);
     try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(child, DUE_AT));
     try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, child)).state);
@@ -7940,8 +7933,8 @@ test "kernel-app stage 3 (A.4 3): a subscriber fired by a stated fact — the st
     const a = w.a();
     _ = try w.arrive(try signedBy(a, kk().stranger, "/on", "", "m3a"));
     const c = try commitOnly(w, try signedBy(a, kk().stranger, "/ping", "", "m3b"));
-    _ = try w.rt.due(c.thread.?, DUE_AT);
-    const h = try lastOf(w.store(), a, c.thread.?);
+    _ = try w.rt.due(c.thread, DUE_AT);
+    const h = try lastOf(w.store(), a, c.thread);
     const own = ownStated(h);
     const ms = markersOf(h);
     try testing.expectEqual(@as(usize, 1), ms.len);
@@ -7949,7 +7942,7 @@ test "kernel-app stage 3 (A.4 3): a subscriber fired by a stated fact — the st
     const o = (try w.store().get(a, sub)).?;
     try testing.expectEqualStrings("next/ping", Value.str(o.get("arrival").?.get("firing").?.get("name")).?);
     try testing.expectEqualSlices(u8, logm.itemOf(own[own.len - 1]).?.value, Value.cidOf(o.get("arrival").?.get("firing").?.get("value")).?);
-    try testing.expectEqualSlices(u8, c.thread.?, Value.cidOf(o.get("cause").?.get("thread")).?);
+    try testing.expectEqualSlices(u8, c.thread, Value.cidOf(o.get("cause").?.get("thread")).?);
     try testing.expectEqualStrings("new", (try w.rt.answerOf(a, sub)).state);
     try testing.expect((try w.fileAt("next/pinged/v")) == null);
     try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(sub, DUE_AT));
@@ -7961,32 +7954,37 @@ test "kernel-app stage 3 (A.4 4): a subscriber of kernel/thread/<T> at place 0 �
     defer arena.deinit();
     const al = arena.allocator();
     var rs = std.array_list.Managed(Value).init(al);
-    try rs.appendSlice(try signRows(al, true));
+    try rs.appendSlice(try signRows(al));
     try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/listen/on") }, .{ "role", S("user") }, .{ "handler", S("listen.on") } }));
     const sv = try row(al, &.{.{ "next", try strs(al, &.{grants.SIGNER}) }});
     const w = try World.initFull(testing.allocator, rs.items, true, &.{"listen"}, sv);
     defer w.deinit();
     const a = w.a();
-    const x = try askSign(w, "/sign", try sigFrame(a), "m4a");
+    const ck = try commitOnly(w, try signedBy(a, kk().stranger, "/sign", try sigFrame(a), "m4a"));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(ck.thread, DUE_AT));
+    const x = .{ .s = try awaitedOf(w, ck.thread) };
     try listenOn(w, try logm.threadFactName(a, x.s), "m4b");
-    const c = try commitOnly(w, try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "m4c"));
-    _ = c;
-    // The hand-in's commit step is S's place-0 row: it states the listener's marker.
-    const cs = (try stepsOf(w.store(), a, x.s))[1];
+    // S's one step (its due call) is its place-0 row: it states the listener's marker.
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(x.s, DUE_AT));
+    // (Its other marker: the waiter's, its wait all in.)
+    const cs = (try stepsOf(w.store(), a, x.s))[0];
     const ms = markersOf(cs);
-    try testing.expectEqual(@as(usize, 1), ms.len);
-    const l = logm.itemOf(ms[0]).?.value;
+    try testing.expectEqual(@as(usize, 2), ms.len);
+    const l = for (ms) |m| {
+        const v = logm.itemOf(m).?.value;
+        if (!std.mem.eql(u8, v, ck.thread)) break v;
+    } else return error.NoListener;
     const o = (try w.store().get(a, l)).?;
     const f = o.get("arrival").?.get("firing").?;
     try testing.expectEqualStrings(try logm.threadFactName(a, x.s), Value.str(f.get("name")).?);
     try testing.expect(f.get("value") == null);
     try testing.expectEqual(@as(i128, 0), Value.intOf(o.get("cause").?.get("place")).?);
-    // Run (with what S's commit step left due first): the listener records the step it heard.
+    // Run (with what S's step left due): the listener records the step it heard.
     try runDue(w.rt, 0);
     const heard = try factsNamed(w, "listen/heard");
     try testing.expect(heard.len >= 1);
     const hr = (try w.store().get(a, heard[0].record)).?;
-    try testing.expectEqualSlices(u8, (try stepRows(w.store(), a, x.s))[1].record, Value.cidOf(hr.get("id")).?);
+    try testing.expectEqualSlices(u8, (try stepRows(w.store(), a, x.s))[0].record, Value.cidOf(hr.get("id")).?);
 }
 
 test "kernel-app stage 3 (A.4 5): a waiter — the step that ends the thread it waits on states its marker when its wait is all in; one still waiting on another is not marked" {
@@ -7994,8 +7992,8 @@ test "kernel-app stage 3 (A.4 5): a waiter — the step that ends the thread it 
     defer w.deinit();
     const a = w.a();
     const c = try commitOnly(w, try signedBy(a, kk().stranger, "/launch2", "", "m5"));
-    _ = try w.rt.due(c.thread.?, DUE_AT); // launches child2 then child, waits on both
-    const h = try lastOf(w.store(), a, c.thread.?);
+    _ = try w.rt.due(c.thread, DUE_AT); // launches child2 then child, waits on both
+    const h = try lastOf(w.store(), a, c.thread);
     try testing.expectEqualStrings("waiting", stateOf(h));
     const l = h.get("launched").?.array;
     const first = Value.cidOf(l[0]).?;
@@ -8003,25 +8001,28 @@ test "kernel-app stage 3 (A.4 5): a waiter — the step that ends the thread it 
     // The first to end: its wait is not all in — no marker for the waiter.
     _ = try w.rt.due(first, DUE_AT);
     try testing.expectEqual(@as(usize, 0), markersOf(try lastOf(w.store(), a, first)).len);
-    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(c.thread.?, DUE_AT));
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(c.thread, DUE_AT));
     // The second: all in — the waiter's marker.
     _ = try w.rt.due(second, DUE_AT);
     const ms = markersOf(try lastOf(w.store(), a, second));
     try testing.expectEqual(@as(usize, 1), ms.len);
-    try testing.expectEqualSlices(u8, c.thread.?, logm.itemOf(ms[0]).?.value);
-    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread.?, DUE_AT));
-    try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, c.thread.?)).state);
+    try testing.expectEqualSlices(u8, c.thread, logm.itemOf(ms[0]).?.value);
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread, DUE_AT));
+    try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, c.thread)).state);
 }
 
 test "kernel-app stage 3 (ruling 2): woken twice — W waits on S1, is woken by the marker S1's end states, runs, waits on S2, and is woken by the marker S2's end states: two markers of one content at two steps, both kept; W's second continuation lands" {
-    const w = try signWorld(true, true);
+    const w = try signWorld(true);
     defer w.deinit();
     const a = w.a();
-    // S2: a signing thread still waiting (another request waits on it).
-    const y = try askSign(w, "/sign", try sigFrame(a), "wt1");
-    // W: waits on S1; its `self` then waits on the thread S1's answer names (S2).
+    // S2: a signing thread not yet run (another request waits on it; its due call the test's).
+    const cy = try commitOnly(w, try signedBy(a, kk().stranger, "/sign", try sigFrame(a), "wt1"));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(cy.thread, DUE_AT));
+    const y = .{ .s = try awaitedOf(w, cy.thread) };
+    // W: waits on S1; its `self` then waits on the thread S1's answer names (S2: the wallet's answer as set).
+    w.wallet.reply = try brc100.okFrame(a, y.s);
     const x = try askSign(w, "/selfwait", try encFrame(a), "wt2");
-    _ = try w.arrive(try handIn(a, kk().instance, x.s, try brc100.okFrame(a, y.s), "wt3"));
+    w.wallet.reply = null;
     const wn = try logm.threadFactName(a, x.t);
     var marks: usize = 0;
     for (try w.store().events(a, .{ .name = wn })) |r| if (r.version.i != 0) {
@@ -8030,8 +8031,9 @@ test "kernel-app stage 3 (ruling 2): woken twice — W waits on S1, is woken by 
     try testing.expectEqual(@as(usize, 1), marks);
     try testing.expectEqual(@as(usize, 3), try w.threadFacts(x.t)); // commit, start (waits S1), self (waits S2)
     try testing.expectEqualStrings("waiting", stateOf(try lastOf(w.store(), a, x.t)));
-    // S2 answered: its end marks W again — the same name and content at a later step.
-    _ = try w.arrive(try handIn(a, kk().instance, y.s, try sigAnswer(a, SIGNED_DATA), "wt4"));
+    // S2's step: its end marks W again — the same name and content at a later step.
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(y.s, DUE_AT));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(x.t, DUE_AT));
     var rows = std.array_list.Managed(storem.EventRow).init(a);
     for (try w.store().events(a, .{ .name = wn })) |r| if (r.version.i != 0) try rows.append(r);
     try testing.expectEqual(@as(usize, 2), rows.items.len);
@@ -8051,7 +8053,7 @@ test "kernel-app stage 4 (time): a handler step's `at` is its own due call's tim
     const arr = try w.arrival(try plain(a, "/proven", "timed"), 0);
     const c = try w.rt.commit(a, (try w.rt.check(a, arr)).ready);
     try testing.expect(c == .committed);
-    const t = c.committed.thread.?;
+    const t = c.committed.thread;
     const later = Stamp{ .sec = 1_900_000_000, .nsec = 7_000_000 };
     // The due write's condition is lost once (the store's -3): the kernel takes in the store as it
     // holds it and makes the due call again, inside the same call, with the same time.

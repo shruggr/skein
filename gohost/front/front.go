@@ -459,7 +459,7 @@ func (f *Front) ready(ctx, client context.Context, w http.ResponseWriter, h stri
 	// calls (the host's due service), awaited.
 	thread, ok := cm["thread"].(cid.Cid)
 	if !ok {
-		writeAccepted(w, "committed; it has no answer", cid.Undef)
+		f.defect(w, h, "the commit's answer", errors.New("committed, naming no thread"))
 		return
 	}
 	f.await(ctx, client, w, h, thread)

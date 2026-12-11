@@ -2,13 +2,13 @@ package main
 
 // The onboard app (skein-onboard `next`, event-first; onboard 0.8.0: the instance is the certifier,
 // agent-env plans/accounts-next/plan-one-key.md) on the BUILT `skein` binary, as TestBinaryMessagebox
-// runs the messagebox. The image installs onboard and the signer app with onboard's own image rows (the
-// /kernel/sign row among them; apptest.Services). The registration issues the certificate in its own
-// handler, AS THE INSTANCE: its key work is four signing threads through the signer app, answered by the
-// binary's host with the instance's key; the answer is the holder's copy (200). The manifest's key is
+// runs the messagebox. The image installs onboard and the signer app with onboard's own image rows
+// (apptest.Services). The registration issues the certificate in its own handler, AS THE INSTANCE: its
+// key work is four signing threads through the signer app, each a step that asks the binary's host's
+// wallet for the instance's key (kernel-app stage 8); the answer is the holder's copy (200). The manifest's key is
 // the instance's identity key (its card's `identity`). The binary is then stopped and its home opened in
 // process: the binding, the key's fact, the certificate fact (its certifier the instance's key, verified
-// with go-sdk), the four signing threads, and no issue queue or hand-in fact. The binary started again on
+// with go-sdk), the four signing threads, and no issue queue. The binary started again on
 // the same home answers resolve with that certificate, a profile, search.
 //
 // SKEIN_ONBOARD_DIR: a skein-onboard folder with zig-out/dist/onboard (zig build dist) and
@@ -39,6 +39,7 @@ import (
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/pool"
@@ -120,8 +121,31 @@ func TestBinaryOnboard(t *testing.T) {
 			t.Fatalf("after the binary: %s: %d facts, want %d", name, got, want)
 		}
 	}
-	if got := len(q(map[string]any{"prefix": "kernel/sign/"})); got != 4 {
-		t.Fatalf("after the binary: %d signing threads, want 4 (one certificate)", got)
+	// The signing threads: the threads of its steps whose opening holds the frame it signs (`sign`).
+	signing := 0
+	seen := map[cid.Cid]bool{}
+	steps := q(map[string]any{"name": "kernel/step"})
+	if err := h.Pool().View(context.Background(), obHandle, func(c *pool.Call) error {
+		for _, s := range steps {
+			th, _ := s.rec["thread"].(cid.Cid)
+			if seen[th] {
+				continue
+			}
+			seen[th] = true
+			if r, err := c.Op("get", th); err == nil && r.Error == "" {
+				if v, err := r.Value(); err == nil {
+					if o, _ := v.(map[string]any); o["sign"] != nil {
+						signing++
+					}
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if signing != 4 {
+		t.Fatalf("after the binary: %d signing threads, want 4 (one certificate)", signing)
 	}
 	obIssued(t, n("onboard/handle/alice")[0], n("onboard/certificate/alice")[0], identity, out1.A)
 	if s := n("onboard/handle/alice")[0].rec["serialNumber"]; s != out1.Alice[0] {

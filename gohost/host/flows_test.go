@@ -62,8 +62,7 @@ func TestHostAnswers(t *testing.T) {
 
 // A read row's answer, as the kernel gave it (status, type, body); a READY's committed answer; a
 // waiting thread answered later, once its fact `kernel/thread/<thread>` is handed over (design 2d):
-// it waits on a signing thread the host's own answerer answers (D2); the same with no answer in time
-// (202).
+// it waits on a signing thread (its one step asks the instance's wallet).
 func TestReadAndReady(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{answerWait: 20 * time.Second})
@@ -82,20 +81,23 @@ func TestReadAndReady(t *testing.T) {
 		if m, err := dagcbor.Map(r.body); err != nil || m["path"] != "/ping" || !bytes.Equal(m["body"].([]byte), []byte("hi")) {
 			t.Fatalf("%v %v", m, err)
 		}
-		// A request waits on the signing thread its step started; the host's answerer hands the answer
-		// in; its client is answered once its thread's fact is handed over.
+		// A request waits on the signing thread its step started (its one step asks the instance's
+		// wallet); its client is answered once its thread has ended.
 		v.waitApp("sg")
 		waited(t, v.post("/@sg/fieldsrun-sign", waitFrame))
 	})
 }
 
+// A request whose thread does not end within answerWait is answered 202 accepted, naming its thread,
+// and its waiter let go; the host goes on. (Since kernel-app stage 8 nothing waits for an answer from
+// outside: the request waits on a thread that is never due, stillApp.)
 func TestReadyTimeout(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{answerWait: 300 * time.Millisecond})
 		v.app("app", true)
-		id, root := v.waitAppNoRow("sg")
+		still := v.stillApp("sg")
 		start := time.Now()
-		r := v.post("/@sg/fieldsrun-sign", waitFrame)
+		r := v.post("/@sg/awaitthread", still)
 		if r.status != 202 || time.Since(start) < 300*time.Millisecond {
 			t.Fatalf("%s after %v", r, time.Since(start))
 		}
@@ -106,16 +108,12 @@ func TestReadyTimeout(t *testing.T) {
 		if v.h.Front().Waiting() != 0 {
 			t.Fatalf("a waiter left: %d", v.h.Front().Waiting())
 		}
-		// the late fact (root adds the row: the answerer's next try answers) finds no waiter; the host
-		// goes on
 		th, err := cid.Decode(acc["thread"].(string))
 		if err != nil {
 			t.Fatal(err)
 		}
-		v.addSignRow("sg", id, root)
-		until(t, "the request's thread finished", func() bool { return v.answerOf("sg", th)["answer"] != nil })
-		if v.h.Front().Waiting() != 0 {
-			t.Fatalf("a waiter left: %d", v.h.Front().Waiting())
+		if a := v.answerOf("sg", th); a["answer"] != nil {
+			t.Fatalf("the request's thread: %v", a)
 		}
 		if r := v.post("/@app/ping", nil); r.status != 200 {
 			t.Fatal(r)

@@ -3,7 +3,7 @@ package main
 // The messagebox app (skein-messagebox `next`, event-first; agent-env plans/accounts-next/wp/M1-plan.md,
 // MB2-plan.md) through the BUILT binary: `skein run`, `accounts` made by a signed create to the host
 // instance from an image installing skein-onboard, the messagebox and the signer app (apptest.Services:
-// the default image's rows and onboard's own image rows, the /kernel/sign row among them; the onboard app
+// the default image's rows and onboard's own image rows; the onboard app
 // from SKEIN_ONBOARD_DIR's zig-out/dist/onboard with its config.onboard written for the test; the
 // messagebox's zig-out/dist/messagebox) — a key is hosted once it registered through the onboard app,
 // which issues its certificate in the registration (onboard 0.8.0) — then the clients as they are against

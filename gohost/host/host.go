@@ -1,8 +1,8 @@
 // Package host is the whole server program as one Go value: it opens the store, the keys and the
 // kernel pool, wires the chain service (gohost/chain: the chain is a host service, every host has
 // it), takes the store's report of every save with the host's tool (gohost/tell) and its services —
-// the delivery service (gohost/follow), the chain status service (gohost/chain/status), the front's waiting requests, the signing answerer
-// (sign.go), the due service (gohost/due), the hosting (hosting.go) and a product's own
+// the delivery service (gohost/follow), the chain status service (gohost/chain/status), the front's waiting requests,
+// the due service (gohost/due), the hosting (hosting.go) and a product's own
 // (Config.Services) — boots or runs the host instance and makes the hosting match its facts, runs
 // every other instance, starts the tool (each durable service resumes from its progress: what a stop
 // left half-done is the due service's), then
@@ -113,7 +113,7 @@ type Config struct {
 	// own goroutine; a durable one resumes from its progress at the next start). Their Instance is
 	// called after StopInstance stopped an instance and after StartInstance started one (BUILD-host
 	// H5), on the caller's goroutine. The broadcaster is one (gohost/broadcast; none: no transaction is
-	// sent anywhere). Names must differ from the host's own: follow, chain-status, front, sign, hosting.
+	// sent anywhere). Names must differ from the host's own: follow, chain-status, front, due, hosting.
 	Services []tell.Service
 
 	// HostInstance (design section 8): the host instance's handle; "" → DefaultHostInstance. A start
@@ -178,7 +178,6 @@ type Host struct {
 	runMu   sync.RWMutex
 	running map[string][]string
 	stateOp sync.Mutex
-	sg      *signer     // the signing answerer (sign.go)
 	du      *due.Runner // the due service (gohost/due)
 
 	// The host instance (hosting.go): its handle; the loop that applies its facts told after the
@@ -216,7 +215,7 @@ func Start(ctx context.Context, c Config) (*Host, error) {
 		c.HostInstance = DefaultHostInstance
 	}
 	h := &Host{c: c, log: c.Log, hostHandle: c.HostInstance, hostingWake: make(chan struct{}, 1), hostingTold: map[string]bool{},
-		running: map[string][]string{}, sg: newSigner()}
+		running: map[string][]string{}}
 	if h.log == nil {
 		h.log = slog.Default()
 	}
@@ -282,7 +281,7 @@ func (h *Host) start(ctx context.Context) error {
 	// 5a. The tool (gohost/tell) takes the store's report before the process's first save (the chain's
 	// block 0, a boot), with every service: the host's own, then the product's.
 	h.du = due.New(h.p, h.log)
-	services := append([]tell.Service{h.fl.Service(), h.cs.Service(), h.fr.Service(), h.signService(), h.du.Service(), h.hostingService()}, c.Services...)
+	services := append([]tell.Service{h.fl.Service(), h.cs.Service(), h.fr.Service(), h.du.Service(), h.hostingService()}, c.Services...)
 	if h.tool, err = tell.New(tell.Config{Store: st, Stopped: h.Stopped, Log: h.log}, services...); err != nil {
 		return err
 	}
@@ -438,13 +437,12 @@ func (h *Host) Stop(ctx context.Context) error {
 	return h.stopErr
 }
 
-// close: the signing answers, the due calls, the hosting loop, the delivery service, the tool (each durable
+// close: the due calls, the hosting loop, the delivery service, the tool (each durable
 // service's progress stored), the pool, the kernel, the store, as far as they were opened.
 func (h *Host) close() error {
 	var errs []error
-	h.stopSigning() // after the HTTP grace (a request in it may await a signing thread), before the pool
 	if h.du != nil {
-		h.du.Stop() // likewise: a request in the grace awaits its thread's due calls
+		h.du.Stop() // after the HTTP grace (a request in it awaits its thread's due calls), before the pool
 	}
 	if h.hostingCancel != nil {
 		h.hostingCancel()

@@ -142,8 +142,8 @@ func TestServeRecordSame(t *testing.T) {
 			if len(pings) != 1 {
 				t.Fatalf("the logged /ping records: %v", pings)
 			}
-			// The wait for the thread's fact: a request waits on the signing thread its step started, the
-			// host's answerer answers it (D2); once over HTTP, once handed in.
+			// The wait for the thread's fact: a request waits on the signing thread its step started
+			// (its one step asks the instance's wallet); once over HTTP, once handed in.
 			v.waitApp("sg")
 			overHTTP := v.rawAt("POST", "/@sg/fieldsrun-sign", "example.com", nil, waitFrame)
 			handed := v.handIn("example.com", front.Record{Method: "POST", Path: "/@sg/fieldsrun-sign", Headers: map[string]string{"content-length": fmt.Sprint(len(waitFrame))}, Body: waitFrame})
