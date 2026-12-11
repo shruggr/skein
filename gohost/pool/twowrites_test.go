@@ -134,9 +134,15 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 			if len(fs) != 2 {
 				t.Fatalf("%d steps of threads", len(fs))
 			}
+			// Both steps carry the door COMMIT admitted the request by (kernel-app stage 4).
+			var door any
 			for i, f := range fs {
-				if k := rec.kernelOf(t, "a", rec.record(t, "a", f)); k["in"] != entry {
-					t.Fatalf("step %d's entry: %v", i, k)
+				k := rec.kernelOf(t, "a", rec.record(t, "a", f))
+				if i == 0 {
+					door = k["door"]
+				}
+				if _, ok := k["door"].(cid.Cid); !ok || k["door"] != door {
+					t.Fatalf("step %d's door: %v", i, k)
 				}
 			}
 		})

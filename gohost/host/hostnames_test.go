@@ -46,7 +46,7 @@ func TestHostNameTable(t *testing.T) {
 			if r := c.fetch(t, "POST", v.at(host, "/ping"), "application/octet-stream", []byte(host)); r.status != 200 {
 				t.Fatalf("signed at %s: %s", host, r)
 			}
-			d := v.tipEntry("app")["door"].(map[string]any)
+			d := v.tipDoor("app")
 			if d["scheme"] != "brc104" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
 				t.Fatalf("at %s: door %v", host, d)
 			}

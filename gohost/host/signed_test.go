@@ -128,18 +128,33 @@ func (v *env) again(t testing.TB, s sent, alter func(h http.Header)) reply {
 
 func signedReply(r reply) bool { return r.header.Get("x-bsv-auth-signature") != "" }
 
-// tipEntry: h's log tip entry.
-func (v *env) tipEntry(h string) map[string]any {
+// tipAdmitted: h's newest admitting step's kernel part and the door it links (kernel-app stage 4:
+// COMMIT's step, `kernel.commit`, links the door it admitted by, a block of its own).
+func (v *env) tipAdmitted(h string) (k, d map[string]any) {
 	v.t.Helper()
-	var e map[string]any
 	if err := v.h.Pool().View(context.Background(), h, func(c *pool.Call) error {
-		tip := okv(v.t)(c.Op("tip", nil))
-		e = okv(v.t)(c.Op("get", tip.(cid.Cid))).(map[string]any)
+		rows := okv(v.t)(c.Op("events", map[string]any{"name": "kernel/step"})).([]any)
+		for i := len(rows) - 1; i >= 0; i-- {
+			st := rows[i].(map[string]any)["record"].(map[string]any)
+			kp := okv(v.t)(c.Op("get", st["kernel"].(cid.Cid))).(map[string]any)
+			dc, ok := kp["door"].(cid.Cid)
+			if kp["method"] != "kernel.commit" || !ok {
+				continue
+			}
+			k, d = kp, okv(v.t)(c.Op("get", dc)).(map[string]any)
+			return nil
+		}
 		return nil
 	}); err != nil {
 		v.t.Fatal(err)
 	}
-	return e
+	return k, d
+}
+
+// tipDoor: the door of h's newest admitting step.
+func (v *env) tipDoor(h string) map[string]any {
+	_, d := v.tipAdmitted(h)
+	return d
 }
 
 // otherS: a DER signature with its other S (n − s): it still verifies (go-sdk takes either).
@@ -179,8 +194,7 @@ func TestSigned(t *testing.T) {
 		if r := c.fetch(t, "POST", v.at("appa", "/ping"), "application/octet-stream", []byte("hi")); r.status != 200 || !has(r.body, "/ping") {
 			t.Fatalf("ping: %s", r)
 		}
-		e := v.tipEntry("appa")
-		d := e["door"].(map[string]any)
+		e, d := v.tipAdmitted("appa")
 		if d["scheme"] != "brc104" || !bytes.Equal(d["principal"].([]byte), c.key.PubKey().Compressed()) || d["unique"] == nil {
 			t.Fatalf("door %v", d)
 		}

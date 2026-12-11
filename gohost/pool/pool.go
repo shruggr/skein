@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ipfs/go-cid"
 	"github.com/shruggr/skein/gohost/dagcbor"
@@ -295,7 +296,7 @@ func (p *Pool) Boot(ctx context.Context, handle string, src store.Store, args []
 			return err
 		}
 		c.reopen = open
-		d, err := c.due(g, false)
+		d, err := c.due(g, time.Now(), false)
 		if err != nil {
 			return fmt.Errorf("pool: boot %s: the genesis's step: %w", handle, err)
 		}
@@ -321,14 +322,14 @@ type DueOut struct {
 // in the same job what that step set off (followOn). The kernel decides; a repeat is nothing. The
 // host's due service makes it once per told `kernel/thread/<T>` fact (most already made by the job
 // that stated it: those answer nothing). A failed write: an error (the writer made fresh); the call
-// may be made again.
-func (p *Pool) Due(ctx context.Context, handle string, thread cid.Cid) (DueOut, error) {
+// may be made again. at: the host's clock for the call (the step's `at` and its clock).
+func (p *Pool) Due(ctx context.Context, handle string, thread cid.Cid, at time.Time) (DueOut, error) {
 	var out DueOut
 	open := p.openWriter(handle)
 	err := p.job(ctx, handle, true, open, func(c *call) error {
 		c.reopen = open
 		var err error
-		out, err = c.due(thread, false)
+		out, err = c.due(thread, at, false)
 		c.followOn()
 		return err
 	})

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
@@ -142,7 +143,9 @@ func threadOf(c Committed) cid.Cid { return committed(c)["thread"].(cid.Cid) }
 // made on that writer); the kernel's answer.
 func dueW(t testing.TB, c *call, th cid.Cid) map[string]any {
 	t.Helper()
-	r, err := c.frame(false, func() (kernel.Reply, error) { return c.k.Op("due", th) })
+	r, err := c.frame(false, func() (kernel.Reply, error) {
+		return c.k.Op("due", map[string]any{"thread": th, "time": Stamp(time.Now())})
+	})
 	if err != nil || r.Error != "" {
 		t.Fatalf("%v %q", err, r.Error)
 	}

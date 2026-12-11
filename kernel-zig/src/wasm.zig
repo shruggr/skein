@@ -389,9 +389,12 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     if (eq(u8, op, "due")) {
         // Kernel-app stage 3: a due call — the thread (its CID) runs its one next step in a write
         // of its own when it is due, else nothing is written (scheduler.zig due) —
-        // {stepped, state}: state its answerOf state after the call.
-        const t = Value.cidOf(v) orelse return error.BadRequest;
-        const out = r.due(t) catch |err| {
+        // {stepped, state}: state its answerOf state after the call. The argument: {thread, time:
+        // [sec, nsec]} — the host's clock for this call (kernel-app stage 4: the step's `at` and its
+        // clock; a rerun inside the call keeps it).
+        const t = Value.cidOf(v.get("thread")) orelse return error.BadRequest;
+        const time = logm.stampOf(v.get("time")) orelse return error.BadRequest;
+        const out = r.due(t, time) catch |err| {
             if (r.failed != null) return replyFailed(a, err);
             return err;
         };

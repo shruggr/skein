@@ -9,6 +9,7 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
@@ -179,7 +180,7 @@ func runDue(t testing.TB, k *Kernel, from int64) {
 			return rows[a].tick < rows[b].tick || (rows[a].tick == rows[b].tick && rows[a].i < rows[b].i)
 		})
 		for _, r := range rows {
-			ok(t)(k.Op("due", r.thread))
+			ok(t)(k.Op("due", dueArg(r.thread)))
 		}
 		seen = rows[len(rows)-1].tick
 	}
@@ -286,4 +287,9 @@ func image(t testing.TB, src store.Store, appsJSON string) []any {
 
 func bootArgs(image []any, apps map[string]any, handle string) []byte {
 	return dagcbor.MustEncode(map[string]any{"image": image, "apps": apps, "identity": identity, "handle": handle, "time": []any{1764547200, 0}})
+}
+
+// dueArg: the `due` op's argument, {thread, time} (the host's clock for the call).
+func dueArg(thread cid.Cid) map[string]any {
+	return map[string]any{"thread": thread, "time": []any{time.Now().Unix(), int64(time.Now().Nanosecond())}}
 }

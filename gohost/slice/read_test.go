@@ -64,6 +64,9 @@ func (e *env) entriesAfter(h string, after int64) []entry {
 		tip := ok(c.Op("tip", nil))
 		for tip != nil {
 			m := ok(c.Op("get", tip.(cid.Cid))).(map[string]any)
+			if dc, isLink := m["door"].(cid.Cid); isLink { // the door: a block of its own (stage 4)
+				m["door"] = ok(c.Op("get", dc))
+			}
 			all = append(all, entry{id: tip.(cid.Cid), m: m})
 			tip = m["prev"]
 		}

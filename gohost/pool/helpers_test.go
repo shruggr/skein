@@ -19,8 +19,8 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/fuelwasm"
+	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
@@ -343,7 +343,7 @@ func runDue(p *Pool, h string) error {
 			if err != nil {
 				return err
 			}
-			if _, err := p.Due(context.Background(), h, c); err != nil {
+			if _, err := p.Due(context.Background(), h, c, time.Now()); err != nil {
 				r.mu.Lock()
 				r.told[h] = from // told again by the next runDue
 				r.mu.Unlock()

@@ -925,13 +925,14 @@ const World = struct {
 };
 
 /// The version of `source`'s `fact` the route took last (its latest `kernel/taken/…`: the `read`
-/// block the commit step linked) and the entry that took it (that step's `in`); null: none taken.
-fn takenOf(a: std.mem.Allocator, s: Store, source: []const u8, fact: []const u8, route: []const u8) !?struct { version: []const u8, entry: []const u8 } {
+/// block the commit step linked) and the step that took it (that admitting step's kernel part); null:
+/// none taken.
+fn takenOf(a: std.mem.Allocator, s: Store, source: []const u8, fact: []const u8, route: []const u8) !?struct { version: []const u8, admitted: []const u8 } {
     const rows = try s.events(a, .{ .name = try logm.takenFactName(a, source, fact, route), .latest = true });
     if (rows.len == 0) return null;
     const read = (try s.get(a, rows[0].record)).?;
     for (try s.events(a, .{ .name = logm.STEP_FACT })) |r| if (r.version.tick == rows[0].version.tick)
-        return .{ .version = Value.bytesOf(read.get("version")).?, .entry = Value.cidOf((try stepView(a, s, r.record)).get("in")).? };
+        return .{ .version = Value.bytesOf(read.get("version")).?, .admitted = Value.cidOf((try s.get(a, r.record)).?.get("kernel")).? };
     return error.NotFound;
 }
 
@@ -961,7 +962,17 @@ fn logLen(a: std.mem.Allocator, s: Store) !usize {
 /// Kernel-app stage 3, the test host's due service: every `kernel/thread/<T>` row with a tick after
 /// `from` (a thread's own step at place 0, a marker at a place > 0), in version order, told once —
 /// one due call for its thread — first in, first out, until no new row is told.
+/// The time the tests' due calls are told (kernel-app stage 4: a step's `at` and clock are its call's),
+/// the World's first arrival's.
+const Stamp = @import("syscalls.zig").Stamp;
+const DUE_AT = Stamp{ .sec = 1_800_000_000, .nsec = 0 };
+
 fn runDue(rt: *scheduler.Runtime, from: i64) !void {
+    return runDueAt(rt, from, DUE_AT);
+}
+
+/// runDue, each due call told `time`.
+fn runDueAt(rt: *scheduler.Runtime, from: i64, time: Stamp) !void {
     var seen = from;
     while (true) {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -977,7 +988,7 @@ fn runDue(rt: *scheduler.Runtime, from: i64) !void {
         }.lt);
         for (rows.items) |r| {
             const t = if (r.version.i == 0) Value.cidOf((try rt.store.get(a, r.record)).?.get("thread")).? else r.record;
-            _ = try rt.due(t);
+            _ = try rt.due(t, time);
         }
         seen = rows.items[rows.items.len - 1].version.tick;
     }
@@ -985,7 +996,9 @@ fn runDue(rt: *scheduler.Runtime, from: i64) !void {
 
 /// A COMMIT's outcome as the host hands it on: the kernel's, and for an entry committed, its
 /// thread's answer once the due service has run what the commit left due (answerOf).
-const Committed = struct { entry: []const u8, thread: ?[]const u8 = null, state: []const u8, answer: ?scheduler.Answer = null };
+/// `admitted`: the admitting step's kernel part (COMMIT's one write: the step it settled), which
+/// links the request and the door (kernel-app stage 4).
+const Committed = struct { entry: []const u8, admitted: []const u8 = "", thread: ?[]const u8 = null, state: []const u8, answer: ?scheduler.Answer = null };
 const Out = union(enum) {
     committed: Committed,
     refused: scheduler.Refusal,
@@ -1000,12 +1013,14 @@ fn commitDue(a: std.mem.Allocator, rt: *scheduler.Runtime, ready: Value) !Out {
     const from: i64 = if (try rt.store.latestStep(a)) |l| l.tick else 0;
     return switch (try rt.commit(a, ready)) {
         .committed => |c| blk: {
+            const adm = try admittedStep(a, rt.store);
             // A due call's write that fails stops the writer (WP-K2): the entry stays committed and
-            // its thread due, for the next writer's due service (runDue again).
-            runDue(rt, from) catch |err| if (rt.failed == null) return err;
-            const t = c.thread orelse break :blk .{ .committed = .{ .entry = c.entry, .state = c.state } };
+            // its thread due, for the next writer's due service (runDue again). The due calls are
+            // told the arrival's time (its handler step's `at`, as the host's due call made at once).
+            runDueAt(rt, from, logm.stampOf(ready.get("time")).?) catch |err| if (rt.failed == null) return err;
+            const t = c.thread orelse break :blk .{ .committed = .{ .entry = c.entry, .admitted = adm, .state = c.state } };
             const r = try rt.answerOf(a, t);
-            break :blk .{ .committed = .{ .entry = c.entry, .thread = t, .state = r.state, .answer = r.answer } };
+            break :blk .{ .committed = .{ .entry = c.entry, .admitted = adm, .thread = t, .state = r.state, .answer = r.answer } };
         },
         .refused => |x| .{ .refused = x },
         .invalid => |x| .{ .invalid = x },
@@ -1013,6 +1028,17 @@ fn commitDue(a: std.mem.Allocator, rt: *scheduler.Runtime, ready: Value) !Out {
         .failed => |x| .{ .failed = x },
         .thread => |x| .{ .thread = x },
     };
+}
+
+/// The newest settled step's kernel part: right after a COMMIT, its admitting step's.
+fn admittedStep(a: std.mem.Allocator, s: Store) ![]const u8 {
+    const l = (try s.latestStep(a)).?;
+    return Value.cidOf((try s.get(a, l.cid)).?.get("kernel")).?;
+}
+
+/// The door an admitting step's kernel part (`admitted`) links, read.
+fn admDoor(s: Store, a: std.mem.Allocator, admitted: []const u8) !Value {
+    return (try s.get(a, Value.cidOf((try s.get(a, admitted)).?.get("door")).?)).?;
 }
 
 /// The latest step ends "continue now": its processing (its due write) is due.
@@ -1256,9 +1282,10 @@ test "skein next: a signed request (signed scheme) is admitted, its sender the p
     // The entry: {request, door: {principal, scheme, row, checks}}, after the tip; `row` a link to
     // the row's block, the one its `kernel/route/…` statement links.
     const e = (try w.store().get(a, c.entry)).?;
+    const ed = try admDoor(w.store(), a, c.admitted);
     try testing.expect(logm.isLogEntry(e));
     try testing.expectEqualSlices(u8, before, Value.cidOf(e.get("prev")).?);
-    const d = e.get("door").?;
+    const d = ed;
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(d.get("principal")).?);
     try testing.expectEqualStrings("signed", Value.str(d.get("scheme")).?);
     const row_c = Value.cidOf(d.get("row")).?;
@@ -1284,9 +1311,9 @@ test "skein next (WP-K7, item 98): a brc104 request — the signer derives the s
     const a = w.a();
     const c = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
     try testing.expectEqualStrings("finished", c.state);
-    const e = (try w.store().get(a, c.entry)).?;
-    try testing.expectEqualStrings("brc104", Value.str(e.get("door").?.get("scheme")).?);
-    try testing.expectEqualSlices(u8, &kk().admin.public, Value.bytesOf(e.get("door").?.get("principal")).?);
+    const ed = try admDoor(w.store(), a, c.admitted);
+    try testing.expectEqualStrings("brc104", Value.str(ed.get("scheme")).?);
+    try testing.expectEqualSlices(u8, &kk().admin.public, Value.bytesOf(ed.get("principal")).?);
     try testing.expectEqual(@as(usize, 1), w.wallet.calls); // getPublicKey only
     try testing.expectEqualSlices(u8, &.{8}, w.wallet.sent());
     // A yourNonce no host ever made: ADMITTED when the signature verifies (the host's gate decides
@@ -1369,8 +1396,8 @@ test "skein next: a content-proven arrival — no signature, a row naming anyone
     const a = w.a();
     const c = try w.arrive(try plain(a, "/proven", "beef"));
     try testing.expectEqualStrings("finished", c.state);
-    const e = (try w.store().get(a, c.entry)).?;
-    const d = e.get("door").?;
+    const ed = try admDoor(w.store(), a, c.admitted);
+    const d = ed;
     try testing.expect(d.get("principal") == null);
     try testing.expectEqualStrings("next.main.pass", Value.str(d.get("checks").?.array[0]).?);
     // N6: a check passing {principal: <a key>} on an unsigned row: opaque data — the handler gets no
@@ -1378,13 +1405,13 @@ test "skein next: a content-proven arrival — no signature, a row naming anyone
     const v = try w.arrive(try plain(a, "/vouched", "x"));
     try testing.expectEqualStrings("finished", v.state);
     try testing.expect((try bodyOf(a, v.answer)).get("caller") == null);
-    const vd = (try w.store().get(a, v.entry)).?.get("door").?;
+    const vd = (try admDoor(w.store(), a, v.admitted));
     try testing.expect(vd.get("principal") == null);
     try testing.expectEqual(@as(usize, 33), Value.bytesOf(vd.get("passed").?.array[0].get("principal")).?.len);
     // A signed request at that row: the sender is the door's, whatever the check passed.
     const sv = try w.arrive(try signedBy(a, kk().stranger, "/vouched", "x", "n6"));
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf((try bodyOf(a, sv.answer)).get("caller")).?);
-    try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf((try w.store().get(a, sv.entry)).?.get("door").?.get("principal")).?);
+    try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf((try admDoor(w.store(), a, sv.admitted)).get("principal")).?);
     // An unsigned request at a row needing a sender: 401.
     const r = try w.check(try plain(a, "/user", ""));
     try testing.expect(r == .refused and r.refused.status == 401);
@@ -1400,8 +1427,9 @@ test "skein next (K2-3): the host names where the route starts — brc104 over /
     // The handler sees the route.
     try testing.expectEqualStrings("/admin", Value.str((try bodyOf(a, c.answer)).get("path")).?);
     const e = (try w.store().get(a, c.entry)).?;
-    try testing.expectEqualStrings("/admin", Value.str((try w.store().get(a, Value.cidOf(e.get("door").?.get("row")).?)).?.get("path")).?);
-    try testing.expectEqual(@as(i128, 3), Value.intOf(e.get("door").?.get("base")).?);
+    const ed = try admDoor(w.store(), a, c.admitted);
+    try testing.expectEqualStrings("/admin", Value.str((try w.store().get(a, Value.cidOf(ed.get("row")).?)).?.get("path")).?);
+    try testing.expectEqual(@as(i128, 3), Value.intOf(ed.get("base")).?);
     // The record keeps the path as signed.
     try testing.expectEqualStrings("/@t/admin", Value.str((try w.store().get(a, Value.cidOf(e.get("request")).?)).?.get("payload").?.get("path")).?);
     // The signature is over the signed path: a request whose payload path differs does not verify.
@@ -1417,7 +1445,7 @@ test "skein next (K2-3): the host names where the route starts — brc104 over /
     try testing.expectEqualSlices(u8, tip, try w.tip());
     // Base 0, the bare route: matches; door.base omitted.
     const b0 = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
-    try testing.expect((try w.store().get(a, b0.entry)).?.get("door").?.get("base") == null);
+    try testing.expect((try admDoor(w.store(), a, b0.admitted)).get("base") == null);
     // The whole path as the base (`/@t` and nothing after): the route "/".
     try testing.expect((try w.checkAt(try plain(a, "/@t", "x"), 3)) == .refused); // no row "/" here: 404, not invalid
     // A content-proven request follows the same rule; its check sees the route.
@@ -1503,7 +1531,7 @@ test "N5: what each check of a row passes reaches the handler's `passed` in row 
     try testing.expectEqual(@as(usize, 3), rp.len);
     const o = try w.commit(c.ready);
     try testing.expect(o == .committed);
-    const door = (try w.store().get(a, o.committed.entry)).?.get("door").?;
+    const door = (try admDoor(w.store(), a, o.committed.admitted));
     // The handler's own view, as it answered it.
     const hp = (try bodyOf(a, o.committed.answer)).get("passed").?.array;
     for ([_][]const Value{ rp, door.get("passed").?.array, hp }) |ps| {
@@ -1815,7 +1843,7 @@ test "skein next: claim — root to the claimant's key and the claim row removed
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf((try bodyOf(a, c.answer)).get("done").?.get("root")).?);
     try testing.expect(try grants.holds(a, w.store(), null, grants.ROOT, &kk().stranger.public));
     // Stage S4: the claim's step stated `kernel/grant/root/<the claimant, hex>` {held: true}, then
-    // `kernel/claim` → the claim's entry — and moved no head `claim`; stage S5: then its row's
+    // `kernel/claim` → the claim's admitting step — and moved no head `claim`; stage S5: then its row's
     // removal, {removed: <the row>}.
     const last = (try scheduler.Runtime.lastStepIn(a, w.store(), c.thread.?)).?;
     const st = last.settled.get("facts").?.array;
@@ -1827,10 +1855,12 @@ test "skein next: claim — root to the claimant's key and the claim row removed
     try testing.expectEqualStrings(gname, logm.itemOf(st[0]).?.name);
     try testing.expectEqual(true, (try w.store().get(a, logm.itemOf(st[0]).?.value)).?.get("held").?.bool);
     try testing.expectEqualStrings(logm.CLAIM_FACT, logm.itemOf(st[1]).?.name);
-    try testing.expectEqualSlices(u8, c.entry, logm.itemOf(st[1]).?.value);
+    // M5: `kernel/claim` → the claim's admitting step's kernel part (its request, its door: the claimant).
+    try testing.expectEqualSlices(u8, c.admitted, logm.itemOf(st[1]).?.value);
     const cl = try w.store().events(a, .{ .name = logm.CLAIM_FACT, .latest = true });
     try testing.expectEqual(@as(usize, 1), cl.len);
-    try testing.expectEqualSlices(u8, c.entry, cl[0].record);
+    try testing.expectEqualSlices(u8, c.admitted, cl[0].record);
+    try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf((try admDoor(w.store(), a, c.admitted)).get("principal")).?);
     try testing.expect((try w.head("claim")) == null);
     try testing.expect((try w.head("grants")) == null);
     // The row is gone: a second claim finds none.
@@ -2217,7 +2247,7 @@ test "runtime stage B (objects, P1): one content under many names — {x: 1} sta
     const content = (try w.store().get(a, id)).?;
     try testing.expectEqual(@as(usize, 1), content.map.len);
     try testing.expectEqual(@as(i128, 1), Value.intOf(content.get("x")).?);
-    // What the request added: its entry, request package, opening record, its two steps (each a
+    // What the request added: its entry, its door (stage 4: a block), request package, opening record, its two steps (each a
     // settled step and the kernel part it links) and what they link (the done value, the vars), the
     // request fact's {} — and ONE content.
     const entry = (try w.store().get(a, c.entry)).?;
@@ -2227,7 +2257,7 @@ test "runtime stage B (objects, P1): one content under many names — {x: 1} sta
     const upd = rows[1].record;
     const urec = try stepView(a, w.store(), upd);
     const k0 = Value.cidOf((try w.store().get(a, rows[0].record)).?.get("kernel"));
-    const links = [_]?[]const u8{ c.entry, pkg, c.thread.?, rows[0].record, k0, upd, Value.cidOf(urec.get("kernel")), Value.cidOf(urec.get("end").?.get("done")), Value.cidOf(urec.get("vars")), try w.store().put(a, logm.requestFact()), id };
+    const links = [_]?[]const u8{ c.entry, Value.cidOf(entry.get("door")), pkg, c.thread.?, rows[0].record, k0, upd, Value.cidOf(urec.get("kernel")), Value.cidOf(urec.get("end").?.get("done")), Value.cidOf(urec.get("vars")), try w.store().put(a, logm.requestFact()), id };
     for (try newBlocks(a, &w.mem, before)) |x| {
         var known = false;
         for (links) |l| if (l) |y| {
@@ -2490,13 +2520,28 @@ fn arrivalAt(a: std.mem.Allocator, rec: Value, n: i64) !Value {
     return m.value();
 }
 
-/// The threads an entry opened (the threads whose commit step ran under it).
+/// The door link an entry names (its admitting step's kernel part links the same block).
+fn entryDoor(s: Store, a: std.mem.Allocator, entry: []const u8) ![]const u8 {
+    return Value.cidOf((try s.get(a, entry)).?.get("door")).?;
+}
+
+/// The door link an admitting step's kernel part (`admitted`) names.
+fn admDoorLink(s: Store, a: std.mem.Allocator, admitted: []const u8) ![]const u8 {
+    return Value.cidOf((try s.get(a, admitted)).?.get("door")).?;
+}
+
+/// A step's (stepView's) door link.
+fn doorLink(st: Value) []const u8 {
+    return Value.cidOf(st.get("door")).?;
+}
+
+/// The threads an entry opened (the threads whose commit step links its door).
 fn threadsOpenedBy(s: Store, a: std.mem.Allocator, entry: []const u8) ![][]const u8 {
     var out = std.array_list.Managed([]const u8).init(a);
     for (try s.events(a, .{ .name = logm.STEP_FACT })) |r| {
         const rec = try stepView(a, s, r.record);
         if (!std.mem.eql(u8, Value.str(rec.get("method")).?, "kernel.commit")) continue;
-        if (!std.mem.eql(u8, Value.cidOf(rec.get("in")).?, entry)) continue;
+        if (!std.mem.eql(u8, Value.cidOf(rec.get("door")) orelse continue, try entryDoor(s, a, entry))) continue;
         try out.append(Value.cidOf(rec.get("thread")).?);
     }
     return out.items;
@@ -2693,7 +2738,11 @@ fn atPointer(a: std.mem.Allocator, m: *Mem) !struct { tip: []u8, tick: i64, done
     const tip = (try s.logTip(a)).?;
     const l = (try s.latestStep(a)).?;
     const rec = try stepView(a, s, l.cid);
-    const done = std.mem.eql(u8, tip, Value.cidOf(rec.get("in")).?) and scheduler.Runtime.endKind(rec) != .now;
+    // The latest step is of the tip's thread: it carries the tip's door (the genesis's: none).
+    const td = Value.cidOf((try s.get(a, tip)).?.get("door"));
+    const sd = Value.cidOf(rec.get("door"));
+    const same = if (td) |x| (if (sd) |y| std.mem.eql(u8, x, y) else false) else sd == null;
+    const done = same and scheduler.Runtime.endKind(rec) != .now;
     return .{ .tip = tip, .tick = l.tick, .done = done };
 }
 
@@ -2787,12 +2836,12 @@ test "design 2b-2 (G3): two due calls for one entry's thread — one handler ste
     try testing.expect((try c.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
     defer c.close();
     try testing.expect(try dueNow(a, c.store()));
-    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try b.rt().due(t));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try b.rt().due(t, DUE_AT));
     try testing.expect(b.rt().failed == null);
     const keys = try keyDump(a, w.mem.backend());
     const ptrs = try ptrDump(a, &w.mem);
     const commits = w.mem.commits;
-    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try c.rt().due(t));
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try c.rt().due(t, DUE_AT));
     try testing.expect(c.rt().failed == null);
     try testing.expectEqualStrings(keys, try keyDump(a, w.mem.backend()));
     try testing.expectEqualStrings(ptrs, try ptrDump(a, &w.mem));
@@ -2821,7 +2870,7 @@ test "stage S2: a due call whose guard is lost (another writer stepped first, an
     defer c.close();
     try testing.expect(try dueNow(a, c.store()));
     // b processes E, then saves F and its due call fails: F's processing is due.
-    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try b.rt().due(et));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try b.rt().due(et, DUE_AT));
     try testing.expect(b.rt().failed == null);
     const cf = try b.rt().check(a, try w.arrival(try plain(a, "/proven", "f"), 0));
     w.mem.refuse_processing = error.Disk;
@@ -2831,7 +2880,7 @@ test "stage S2: a due call whose guard is lost (another writer stepped first, an
     // c: its due call for E finds it run (or its write is refused by the guard, and it reloads);
     // the walk finds F's due, and runs it.
     const commits = w.mem.commits;
-    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try c.rt().due(et));
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try c.rt().due(et, DUE_AT));
     try runDue(c.rt(), 0);
     try testing.expect(c.rt().failed == null);
     try testing.expectEqual(commits + 1, w.mem.commits);
@@ -3082,11 +3131,12 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
     try testing.expectEqual(error.Disk, w.rt.failed.?);
     try testing.expect(o.committed.answer == null);
     const entry = try a.dupe(u8, o.committed.entry);
+    const admitted = o.committed.admitted;
     // Write 1 holds: `log` at the entry, its transaction named with it, its door as checked, its
     // commit step (the latest: its processing due).
     try testing.expectEqualSlices(u8, entry, w.mem.ptr().?);
     try testing.expectEqual(@as(usize, 1), w.mem.parts.items.len);
-    try testing.expect((try w.store().get(a, entry)).?.get("door").?.get("tx") != null);
+    try testing.expect((try admDoor(w.store(), a, admitted)).get("tx") != null);
     const at = try atPointer(a, &w.mem);
     try testing.expectEqualSlices(u8, entry, at.tip);
     try testing.expect(!at.done);
@@ -3106,7 +3156,7 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
         var k = Kern{ .run = w.run };
         try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
         defer k.close();
-        try runDue(k.rt(), 0);
+        try runDueAt(k.rt(), 0, logm.stampOf(arr.get("time")).?); // M2: the due call told the time the uncut one was
         try testing.expect(k.rt().failed == null);
     }
     try testing.expectEqual(@as(usize, 2), runs(w));
@@ -3116,14 +3166,14 @@ test "design 2c (T0, O-7) — the COMMIT saves the entry alone, with its transac
     const facts = try w.threadFactsSince(facts0);
     try testing.expectEqual(@as(usize, 1), facts.len);
     const thread = try threadOfFact(a, facts[0]);
-    try testing.expectEqualSlices(u8, entry, Value.cidOf((try stepsOf(w.store(), a, thread))[0].get("in")).?);
+    try testing.expectEqualSlices(u8, try entryDoor(w.store(), a, entry), doorLink((try stepsOf(w.store(), a, thread))[0]));
     {
         var k = Kern{ .run = w.run };
         try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
         defer k.close();
         try testing.expectEqualStrings("finished", (try k.rt().answerOf(a, thread)).state);
         // Told again: nothing left, nothing run twice.
-        try runDue(k.rt(), 0);
+        try runDueAt(k.rt(), 0, logm.stampOf(arr.get("time")).?); // M2: the due call told the time the uncut one was
     }
     try testing.expectEqual(@as(usize, 2), runs(w));
     try testing.expectEqual(@as(usize, 1), (try w.threadFactsSince(facts0)).len);
@@ -3156,7 +3206,7 @@ test "design 2c (T0) — a handler's error is its own saved state: the entry and
     // The entry and its transaction stay.
     try testing.expectEqualSlices(u8, o.entry, w.mem.ptr().?);
     try testing.expectEqual(@as(usize, 1), w.mem.parts.items.len);
-    try testing.expect((try w.store().get(a, o.entry)).?.get("door").?.get("tx") != null);
+    try testing.expect((try admDoor(w.store(), a, o.admitted)).get("tx") != null);
     // The thread's state, saved: errored; what it did dropped.
     const tip = try lastOf(w.store(), a, o.thread.?);
     try testing.expectEqualStrings("errored", stateOf(tip));
@@ -3360,7 +3410,7 @@ test "T1 (G5, Q-T4): a wait on a thread already at rest — all in at once: the 
     const u = (try stepsOf(w.store(), a, c.thread.?))[1..];
     try testing.expectEqual(@as(usize, 2), u.len);
     try testing.expectEqualStrings("waiting", stateOf(u[0]));
-    try testing.expectEqualSlices(u8, Value.cidOf(u[0].get("in")).?, Value.cidOf(u[1].get("in")).?);
+    try testing.expectEqualSlices(u8, doorLink(u[0]), doorLink(u[1]));
 }
 
 test "N1: a wait on two launched threads — the method runs once, when both are done, its outcomes in the wait's order (child, child2), not the order they finished (child2 first); fields carried" {
@@ -3433,7 +3483,7 @@ test "D3: two steps of one thread under one entry draw different random bytes (e
     try testing.expectEqualStrings("finished", c.state);
     const u = (try stepsOf(w.store(), a, c.thread.?))[1..];
     try testing.expectEqual(@as(usize, 2), u.len);
-    try testing.expectEqualSlices(u8, Value.cidOf(u[0].get("in")).?, Value.cidOf(u[1].get("in")).?);
+    try testing.expectEqualSlices(u8, doorLink(u[0]), doorLink(u[1]));
     const b = try bodyOf(a, c.answer);
     const first = Value.bytesOf(b.get("first")).?;
     const second = Value.bytesOf(b.get("second")).?;
@@ -3463,7 +3513,7 @@ test "kernel-app stage 1: a step's random is its thread and its step before — 
         var k = Kern{ .run = w.run };
         try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
         defer k.close();
-        try runDue(k.rt(), 0);
+        try runDueAt(k.rt(), 0, logm.stampOf(arr.get("time")).?); // M2: told the time the uncut call was
         try testing.expect(k.rt().failed == null);
     }
     const ov = try v.commit((try v.rt.check(a, arr)).ready);
@@ -3635,7 +3685,7 @@ fn bootInto(a: std.mem.Allocator, r: *runner.Runner, dst: *Mem, src: *bt.Mem, ar
     if (out == .ok) {
         const rt = try scheduler.Runtime.init(testing.allocator, ix.store(), r, .{ .ctx = dst });
         defer rt.deinit();
-        try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try rt.due(out.ok.thread));
+        try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try rt.due(out.ok.thread, .{ .sec = BOOT_TIME[0], .nsec = BOOT_TIME[1] }));
     }
     return out;
 }
@@ -3676,7 +3726,7 @@ fn expectWriterAt(a: std.mem.Allocator, k: *Kern, dst: *Mem, ans: session.Answer
     // Boot ends at the genesis's commit step; its step was the one due call for its thread
     // (bootInto, as the host's Pool.Boot): done, and nothing more is due.
     try testing.expectEqualStrings("finished", (try k.rt().answerOf(a, ans.thread)).state);
-    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try k.rt().due(ans.thread));
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try k.rt().due(ans.thread, DUE_AT));
     try testing.expectEqual(@as(usize, 1), try logLen(a, k.store()));
     try testing.expectEqualSlices(u8, ans.entry, (try k.store().logTip(a)).?);
     try testing.expectEqualSlices(u8, ans.tree, (try heads.latest(a, k.store(), null, "main")).?);
@@ -4189,12 +4239,13 @@ test "skein next (WP-K10): an unsigned request's unsigned headers are dropped at
     const o = try w.commit(c.ready);
     try testing.expect(o == .committed);
     const e = (try w.store().get(a, o.committed.entry)).?;
+    const ed = try admDoor(w.store(), a, o.committed.admitted);
     try expectKept((try w.store().get(a, Value.cidOf(e.get("request")).?)).?.get("payload").?.get("headers"));
     // The entry names the record as the kernel took it — the one built with the kept headers alone
     // (no check rewrote it: no `received`).
     const want_rc = try cbor.cidOfValue(a, try withHeaders(a, try plain(a, "/passed", "raw"), &k10_kept));
     try testing.expectEqualSlices(u8, want_rc, Value.cidOf(e.get("request")).?);
-    try testing.expect(e.get("door").?.get("received") == null);
+    try testing.expect(ed.get("received") == null);
     // The handler's input and the logged record: /proven (a check that passes, the handler `handle`).
     const p = try w.arrive(try withHeaders(a, try plain(a, "/proven", "x"), &k10_extras));
     try testing.expectEqualStrings("finished", p.state);
@@ -4246,7 +4297,8 @@ test "skein next (WP-K10): a brc104 request with unsigned headers verifies over 
     const c = try w.arrive(base);
     try testing.expectEqualStrings("finished", c.state);
     const e = (try w.store().get(a, c.entry)).?;
-    try testing.expectEqualSlices(u8, &kk().admin.public, Value.bytesOf(e.get("door").?.get("principal")).?);
+    const ed = try admDoor(w.store(), a, c.admitted);
+    try testing.expectEqualSlices(u8, &kk().admin.public, Value.bytesOf(ed.get("principal")).?);
     const named = Value.cidOf(e.get("request")).?;
     try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, try withHeaders(a, base, &k10_kept)), named);
     try expectKept((try w.store().get(a, named)).?.get("payload").?.get("headers"));
@@ -4264,7 +4316,8 @@ test "skein next (WP-K10): a `signed` request is taken as it is — every header
     const c = try w.arrive(rec);
     try testing.expectEqualStrings("finished", c.state);
     const e = (try w.store().get(a, c.entry)).?;
-    try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(e.get("door").?.get("principal")).?);
+    const ed = try admDoor(w.store(), a, c.admitted);
+    try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(ed.get("principal")).?);
     try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, rec), Value.cidOf(e.get("request")).?);
     const hs = (try w.store().get(a, Value.cidOf(e.get("request")).?)).?.get("payload").?.get("headers").?;
     try testing.expectEqual(@as(usize, k10_extras.len), hs.map.len);
@@ -4306,8 +4359,8 @@ test "skein next (WP-K12): one brc104 request is admitted once — a content-typ
     const first = try w.arrive(base);
     try testing.expectEqualStrings("finished", first.state);
     // The entry's door names the replay key: the CID of what the signature covers.
-    const e = (try w.store().get(a, first.entry)).?;
-    try testing.expectEqualSlices(u8, (try doorm.replayKey(a, base)).?, Value.cidOf(e.get("door").?.get("unique")).?);
+    const ed = try admDoor(w.store(), a, first.admitted);
+    try testing.expectEqualSlices(u8, (try doorm.replayKey(a, base)).?, Value.cidOf(ed.get("unique")).?);
     const copies = [_]Value{
         try withHeaders(a, base, &.{.{ "content-type", "application/cbor; charset=x" }}), // the signature covers the media type only
         try withSig(a, base, "signature", .{ .bytes = try otherS(a, Value.bytesOf(base.get("signature").?.get("signature")).?) }), // the other-S copy: it verifies (below)
@@ -4620,7 +4673,7 @@ test "chain module (K-3): a submit — chain.beef runs the module over the host'
     const o = try w.commit(c.ready);
     try testing.expect(o == .committed);
     try testing.expectEqual(@as(i128, 200), o.committed.answer.?.status);
-    const d = (try w.store().get(a, o.committed.entry)).?.get("door").?;
+    const d = (try admDoor(w.store(), a, o.committed.admitted));
     try testing.expectEqualSlices(u8, ptr, d.get("tx").?.get("beef").?.cid);
     try testing.expectEqualSlices(u8, Value.bytesOf(tx.get("txid")).?, Value.bytesOf(d.get("tx").?.get("txid")).?);
     try testing.expect(hasCidIn(d.get("blocks").?.array, ptr));
@@ -4880,8 +4933,8 @@ test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer com
     try testing.expect(!(try w.store().has(r1)));
     const o1 = try w.commit(c1.ready);
     try testing.expect(o1 == .committed);
-    const e1 = (try w.store().get(a, o1.committed.entry)).?;
-    const d1 = e1.get("door").?;
+    const e1d = try admDoor(w.store(), a, o1.committed.admitted);
+    const d1 = e1d;
     try testing.expectEqualSlices(u8, try cbor.encode(a, rd), try cbor.encode(a, (try w.store().get(a, Value.cidOf(d1.get("read")).?)).?));
     try testing.expect(hasCidIn(d1.get("blocks").?.array, r1));
     try testing.expect(try w.store().has(r1));
@@ -4892,7 +4945,7 @@ test "chain slice (K-4): the ping — not subscribed 403, no fact 404, newer com
     try testing.expect(d1.get("received") != null);
     const tk = (try takenOf(a, w.store(), "chain", tx, "next/heard")).?;
     try testing.expectEqualSlices(u8, try be8(a, 1), tk.version);
-    try testing.expectEqualSlices(u8, o1.committed.entry, tk.entry);
+    try testing.expectEqualSlices(u8, o1.committed.admitted, tk.admitted);
     // The same version again: 409 at CHECK.
     try refusedAs(try w.rt.check(a, try pingArrival(w, "next/heard", "chain", tx)), 409, "ERR_NOT_NEWER");
     // Versions 2 and 3 land; two pings checked together both take 2 (after the first delivery,
@@ -5031,15 +5084,13 @@ fn listenFollow(w: *World, source: []const u8, fact: []const u8, route: []const 
     try testing.expect((try bodyOf(a, c.answer)).get("stated") != null);
 }
 
-/// The versions (8-byte counters) a route took from `source`'s `fact`, in log order (each entry's door.read).
+/// The versions (8-byte counters) a route took from `source`'s `fact`, in the order taken (each
+/// admitting step's `kernel/taken/…` statement → its read).
 fn takenBy(w: *World, route: []const u8, source: []const u8, fact: []const u8) ![]const u64 {
     const a = w.a();
     var out: std.ArrayListUnmanaged(u64) = .empty;
-    for (try logEntries(a, w.store())) |ec| {
-        const e = (try w.store().get(a, ec)).?;
-        if (!std.mem.eql(u8, Value.str(e.get("name")) orelse "", route)) continue;
-        const rd = (try w.store().get(a, Value.cidOf((e.get("door") orelse continue).get("read")) orelse continue)).?;
-        if (!std.mem.eql(u8, rd.get("source").?.string, source) or !std.mem.eql(u8, rd.get("name").?.string, fact)) continue;
+    for (try w.store().events(a, .{ .name = try logm.takenFactName(a, source, fact, route) })) |r| {
+        const rd = (try w.store().get(a, r.record)).?;
         try out.append(a, std.mem.readInt(u64, Value.bytesOf(rd.get("version")).?[0..8], .big));
     }
     return out.items;
@@ -5314,7 +5365,7 @@ test "the fixture app txstatus: say on instance A; peek on instance B reads A's 
     try testing.expectEqualStrings("txstatus/peeked/a/txstatus/said/x", (try bodyOf(a, p1.committed.answer)).get("fact").?.string);
     // door.relied (plan-chain-module 5.3.5, Q-D): the fact row the check read of A — its source,
     // name, version and record CID; the entry's own reads are not in it.
-    const rl = (try kb.store().get(a, p1.committed.entry)).?.get("door").?.get("relied").?.array;
+    const rl = (try admDoor(kb.store(), a, p1.committed.admitted)).get("relied").?.array;
     try testing.expectEqual(@as(usize, 1), rl.len);
     try testing.expectEqualStrings("a", Value.str(rl[0].get("source")).?);
     try testing.expectEqualStrings("txstatus/said/x", Value.str(rl[0].get("name")).?);
@@ -5453,14 +5504,14 @@ test "stage S2: every step is a fact — /txstatus/say: its commit step in write
     try testing.expectEqualSlices(u8, t, try threadOfFact(a, rows[1]));
     const commit = try stepView(a, k.store(), rows[0].record);
     try testing.expectEqualStrings("kernel.commit", Value.str(commit.get("method")).?);
-    try testing.expectEqualSlices(u8, s.committed.entry, Value.cidOf(commit.get("in")).?);
+    try testing.expectEqualSlices(u8, try admDoorLink(k.store(), a, s.committed.admitted), doorLink(commit));
     try testing.expectEqualStrings("start", Value.str(commit.get("end").?.get("continue").?.get("method")).?);
     try testing.expectEqual(@as(usize, 0), commit.get("end").?.get("continue").?.get("wait").?.array.len);
     try testing.expectEqual(@as(i128, 0), Value.intOf(commit.get("fuel")).?);
     const rec = try stepView(a, k.store(), rows[1].record);
     try testing.expectEqualStrings("finished", stateOf(rec));
     try testing.expectEqualSlices(u8, t, Value.cidOf(rec.get("thread")).?);
-    try testing.expectEqualSlices(u8, s.committed.entry, Value.cidOf(rec.get("in")).?);
+    try testing.expectEqualSlices(u8, try admDoorLink(k.store(), a, s.committed.admitted), doorLink(rec));
     try testing.expect(rec.get("vars_in") == null);
     // Not the body: the end links the answer (its own block).
     const done = try endOf(k.store(), a, rec, "done");
@@ -5623,10 +5674,10 @@ test "stage S2: every step of every thread is stated — a launched child and it
         const t = try threadOfFact(a, facts[0]);
         try testing.expectEqualSlices(u8, t, o.committed.thread.?);
         const to = (try w.store().get(a, t)).?;
-        try testing.expectEqualSlices(u8, o.committed.entry, Value.cidOf((try stepsOf(w.store(), a, t))[0].get("in")).?);
+        try testing.expectEqualSlices(u8, try admDoorLink(w.store(), a, o.committed.admitted), doorLink((try stepsOf(w.store(), a, t))[0]));
         try testing.expectEqualStrings("event", Value.str(to.get("class")).?);
         // Kernel-app stage 1 (B1): what caused a ping's thread is the fact at the version read.
-        const door = (try w.store().get(a, o.committed.entry)).?.get("door").?;
+        const door = (try admDoor(w.store(), a, o.committed.admitted));
         try testing.expectEqualSlices(u8, Value.cidOf(door.get("read")).?, Value.cidOf(to.get("arrival").?.get("firing").?.get("read")).?);
         try testing.expect(to.get("input") == null and to.get("answers") == null);
     }
@@ -5767,7 +5818,7 @@ test "design 2e: an admitted request states kernel/request/<its route's address>
     const thread = (try threadAt(w.store(), a, rows[0].version.tick)).?;
     const origin = (try w.store().get(a, thread)).?;
     const cs = (try stepsOf(w.store(), a, thread))[0];
-    try testing.expectEqualSlices(u8, entry, Value.cidOf(cs.get("in")).?);
+    try testing.expectEqualSlices(u8, try entryDoor(w.store(), a, entry), doorLink(cs));
     const pkg = Value.cidOf((try w.store().get(a, entry)).?.get("request")).?;
     try testing.expectEqualSlices(u8, pkg, Value.cidOf(cs.get("request")).?);
     try testing.expectEqualSlices(u8, pkg, Value.bytesOf(origin.get("arrival").?.get("request")).?);
@@ -5853,7 +5904,7 @@ test "design 2e: a second app's `on` of kernel/request/<address> runs as a react
     try testing.expectEqual(@as(usize, 0), hr.get("passed").?.array.len);
     try testing.expectEqualSlices(u8, req.record, Value.cidOf(hr.get("id")).?);
     try testing.expectEqual(@as(i128, 299), (try scheduler.answerValue(w.rt, a, reaction)).get("answer").?.get("status").?.int);
-    try testing.expectEqualSlices(u8, c.entry, Value.cidOf((try stepsOf(w.store(), a, c.thread.?))[0].get("in")).?);
+    try testing.expectEqualSlices(u8, try admDoorLink(w.store(), a, c.admitted), doorLink((try stepsOf(w.store(), a, c.thread.?))[0]));
     // The answerer first: its step's fact (next/ping) is stated before the reaction's.
     var at_ping: ?usize = null;
     var at_heard: ?usize = null;
@@ -5877,7 +5928,7 @@ test "design 2e: the route's handler's thread is the request's thread across a r
     const a = w.a();
     const y = try askSign(w, "/sign", try sigFrame(a), "x1");
     const ys = try stepsOf(w.store(), a, y.t);
-    try testing.expectEqualSlices(u8, y.entry, Value.cidOf(ys[0].get("in")).?);
+    try testing.expectEqualSlices(u8, try admDoorLink(w.store(), a, y.admitted), doorLink(ys[0]));
     const ypkg = Value.cidOf((try w.store().get(a, y.entry)).?.get("request")).?;
     for (ys) |st| try testing.expectEqualSlices(u8, ypkg, Value.cidOf(st.get("request")).?);
     _ = try w.arrive(try handIn(a, kk().instance, y.s, try sigAnswer(a, SIGNED_DATA), "x2"));
@@ -5926,7 +5977,7 @@ test "design 2e: a subscription delivery states its fact — kernel/request/<the
     try testing.expectEqual(@as(usize, 1), rows.len);
     // The delivered entry's handler steps first at the next tick, on that entry.
     const ev_thread = (try threadAt(w.store(), a, rows[0].version.tick + 1)).?;
-    try testing.expectEqualSlices(u8, o.committed.entry, Value.cidOf((try stepsOf(w.store(), a, ev_thread))[1].get("in")).?);
+    try testing.expectEqualSlices(u8, try admDoorLink(w.store(), a, o.committed.admitted), doorLink((try stepsOf(w.store(), a, ev_thread))[1]));
     // The request row /next/ev: the same fact name.
     const q = try w.arrive(try signedBy(a, kk().stranger, "/next/ev", "", "fe2"));
     rows = try factsNamed(w, "kernel/request/next/ev");
@@ -6451,7 +6502,7 @@ fn handIn(a: std.mem.Allocator, by: Key, thread: []const u8, frame: []const u8, 
     return signedBy(a, by, "/kernel/sign", try cbor.encode(a, m.value()), nonce);
 }
 
-const SignAsk = struct { t: []const u8, s: []const u8, entry: []const u8 };
+const SignAsk = struct { t: []const u8, s: []const u8, entry: []const u8, admitted: []const u8 };
 
 /// A request at `path` whose handler signs `frame` and awaits the signing thread: the request's
 /// thread, waiting, and the signing thread it awaits.
@@ -6460,7 +6511,7 @@ fn askSign(w: *World, path: []const u8, frame: []const u8, nonce: []const u8) !S
     try testing.expectEqualStrings("waiting", c.state);
     const t = c.thread.?;
     const tip = try lastOf(w.store(), w.a(), t);
-    return .{ .t = t, .s = Value.cidOf(tip.get("end").?.get("continue").?.get("wait").?.array[0]).?, .entry = c.entry };
+    return .{ .t = t, .s = Value.cidOf(tip.get("end").?.get("continue").?.get("wait").?.array[0]).?, .entry = c.entry, .admitted = c.admitted };
 }
 
 /// The statements of `kernel/sign/<s>` (the signing thread's request, as the host's store indexes it).
@@ -6551,13 +6602,13 @@ test "design 6, S3 \"what the kernel can check, it checks\": a createSignature u
     const c = try w.arrive(try handIn(a, kk().instance, x.s, ans, "s3a"));
     try expectHandedIn(c);
     // The verdict in the entry's door.
-    const e = (try w.store().get(a, c.entry)).?;
-    try testing.expectEqualStrings("verified", Value.str(e.get("door").?.get("sign")).?);
+    const ed = try admDoor(w.store(), a, c.admitted);
+    try testing.expectEqualStrings("verified", Value.str(ed.get("sign")).?);
     // The signing thread's steps: `kernel.sign`, the entry's commit step, `kernel.sign.end`.
     const ss = try stepsOf(w.store(), a, x.s);
     try testing.expectEqual(@as(usize, 3), ss.len);
     try testing.expectEqualStrings("kernel.commit", Value.str(ss[1].get("method")).?);
-    try testing.expectEqualSlices(u8, c.entry, Value.cidOf(ss[1].get("in")).?);
+    try testing.expectEqualSlices(u8, try admDoorLink(w.store(), a, c.admitted), doorLink(ss[1]));
     try testing.expectEqualStrings("kernel.sign.end", Value.str(ss[1].get("end").?.get("continue").?.get("method")).?);
     const st = ss[2];
     try testing.expectEqualStrings("kernel.sign.end", Value.str(st.get("method")).?);
@@ -6565,11 +6616,12 @@ test "design 6, S3 \"what the kernel can check, it checks\": a createSignature u
     const sd = try endOf(w.store(), a, st, "done");
     try testing.expectEqualSlices(u8, ans, Value.bytesOf(sd.get("frame")).?);
     try testing.expectEqualStrings("verified", Value.str(sd.get("check")).?);
-    try testing.expectEqualSlices(u8, c.entry, Value.cidOf(st.get("in")).?);
-    // The launcher resumed in this write: finished, on the `resolved` entry.
+    // M4: the hand-in's request and door, carried on from its admitting step.
+    try testing.expectEqualSlices(u8, try admDoorLink(w.store(), a, c.admitted), doorLink(st));
+    // The launcher resumed by its own due call: finished, carrying its OWN request's door (M3).
     const tl = try lastOf(w.store(), a, x.t);
     try testing.expectEqualStrings("finished", stateOf(tl));
-    try testing.expectEqualSlices(u8, c.entry, Value.cidOf(tl.get("in")).?);
+    try testing.expectEqualSlices(u8, try admDoorLink(w.store(), a, x.admitted), doorLink(tl));
     const r = try threadAnswer(w, x.t);
     try testing.expectEqualSlices(u8, x.s, Value.cidOf(r.get("thread")).?);
     try testing.expectEqualStrings("finished", Value.str(r.get("state")).?);
@@ -6581,7 +6633,7 @@ test "design 6, S3 \"what the kernel can check, it checks\": a createSignature u
     const y = try askSign(w, "/sign", pk, "s3k");
     const want = (try PW.anyone().getPublicKey(a, .{ .protocol = .{ .security_level = 2, .name = SIGN_PROTOCOL }, .key_id = "k1", .counterparty = .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(&kk().instance.public) }, .for_self = false })).toCompressedSec1();
     const ck = try w.arrive(try handIn(a, kk().instance, y.s, try brc100.okFrame(a, &want), "s3ka"));
-    try testing.expectEqualStrings("verified", Value.str((try w.store().get(a, ck.entry)).?.get("door").?.get("sign")).?);
+    try testing.expectEqualStrings("verified", Value.str((try admDoor(w.store(), a, ck.admitted)).get("sign")).?);
     try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), w.a(), y.s)));
 }
 
@@ -6593,12 +6645,12 @@ test "design 6, signCheck reads the protocol as BRC-43 does: a capitalized, padd
     const capital = try brc100.encode(a, .{ .op = .create_signature, .level = 2, .protocol = " Certificate Signature", .key_id = "k1", .counterparty = .anyone, .data = SIGNED_DATA });
     const x = try askSign(w, "/sign", capital, "bc1");
     const c = try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "bc1a"));
-    try testing.expectEqualStrings("verified", Value.str((try w.store().get(a, c.entry)).?.get("door").?.get("sign")).?);
+    try testing.expectEqualStrings("verified", Value.str((try admDoor(w.store(), a, c.admitted)).get("sign")).?);
     // "abcd" is under BRC-43's five characters: no key derives under it; an answer is failed.
     const short = try brc100.encode(a, .{ .op = .create_signature, .level = 2, .protocol = "abcd", .key_id = "k1", .counterparty = .anyone, .data = SIGNED_DATA });
     const y = try askSign(w, "/sign", short, "bc2");
     const d = try w.arrive(try handIn(a, kk().instance, y.s, try sigAnswer(a, SIGNED_DATA), "bc2a"));
-    try testing.expectEqualStrings("failed", Value.str((try w.store().get(a, d.entry)).?.get("door").?.get("sign")).?);
+    try testing.expectEqualStrings("failed", Value.str((try admDoor(w.store(), a, d.admitted)).get("sign")).?);
     try testing.expectEqualStrings("errored", stateOf(try lastOf(w.store(), w.a(), y.s)));
 }
 
@@ -6608,7 +6660,7 @@ test "design 6 (never stated good on a failed verify): a returned signature that
     const a = w.a();
     const x = try askSign(w, "/sign", try sigFrame(a), "s7");
     const c = try w.arrive(try handIn(a, kk().instance, x.s, try sigAnswer(a, "other bytes"), "s7a"));
-    try testing.expectEqualStrings("failed", Value.str((try w.store().get(a, c.entry)).?.get("door").?.get("sign")).?);
+    try testing.expectEqualStrings("failed", Value.str((try admDoor(w.store(), a, c.admitted)).get("sign")).?);
     const st = try lastOf(w.store(), w.a(), x.s);
     try testing.expectEqualStrings("errored", stateOf(st));
     const sf = try endOf(w.store(), a, st, "failed");
@@ -6622,7 +6674,7 @@ test "design 6 (never stated good on a failed verify): a returned signature that
     const pk = try brc100.encode(a, .{ .op = .get_public_key, .level = 2, .protocol = SIGN_PROTOCOL, .key_id = "k1", .counterparty = .anyone, .for_self = true });
     const y = try askSign(w, "/sign", pk, "s7k");
     const ck = try w.arrive(try handIn(a, kk().instance, y.s, try brc100.okFrame(a, &kk().stranger.public), "s7ka"));
-    try testing.expectEqualStrings("failed", Value.str((try w.store().get(a, ck.entry)).?.get("door").?.get("sign")).?);
+    try testing.expectEqualStrings("failed", Value.str((try admDoor(w.store(), a, ck.admitted)).get("sign")).?);
     try testing.expectEqualStrings("errored", stateOf(try lastOf(w.store(), w.a(), y.s)));
 }
 
@@ -6633,7 +6685,7 @@ test "design 6, S3 \"an answer the kernel cannot check is recorded as the host's
     const x = try askSign(w, "/sign", try encFrame(a), "s6");
     const ans = try brc100.okFrame(a, "the ciphertext");
     const c = try w.arrive(try handIn(a, kk().instance, x.s, ans, "s6a"));
-    try testing.expectEqualStrings("host", Value.str((try w.store().get(a, c.entry)).?.get("door").?.get("sign")).?);
+    try testing.expectEqualStrings("host", Value.str((try admDoor(w.store(), a, c.admitted)).get("sign")).?);
     const st = try lastOf(w.store(), w.a(), x.s);
     try testing.expectEqualStrings("finished", stateOf(st));
     try testing.expectEqualStrings("host", Value.str((try endOf(w.store(), a, st, "done")).get("check")).?);
@@ -6642,12 +6694,12 @@ test "design 6, S3 \"an answer the kernel cannot check is recorded as the host's
     const self_sig = try brc100.encode(a, .{ .op = .create_signature, .level = 2, .protocol = SIGN_PROTOCOL, .key_id = "k1", .counterparty = .self, .data = SIGNED_DATA });
     const z = try askSign(w, "/sign", self_sig, "s6s");
     const cz = try w.arrive(try handIn(a, kk().instance, z.s, try sigAnswer(a, "anything"), "s6sa"));
-    try testing.expectEqualStrings("host", Value.str((try w.store().get(a, cz.entry)).?.get("door").?.get("sign")).?);
+    try testing.expectEqualStrings("host", Value.str((try admDoor(w.store(), a, cz.admitted)).get("sign")).?);
     try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), w.a(), z.s)));
     // The wallet's error frame.
     const y = try askSign(w, "/sign", try encFrame(a), "s6e");
     const ce = try w.arrive(try handIn(a, kk().instance, y.s, try brc100.errorFrame(a, 1, "no such key"), "s6ea"));
-    try testing.expectEqualStrings("host", Value.str((try w.store().get(a, ce.entry)).?.get("door").?.get("sign")).?);
+    try testing.expectEqualStrings("host", Value.str((try admDoor(w.store(), a, ce.admitted)).get("sign")).?);
     const ey = try lastOf(w.store(), w.a(), y.s);
     try testing.expectEqualStrings("errored", stateOf(ey));
     try testing.expectEqualStrings("no such key", Value.str((try endOf(w.store(), a, ey, "failed")).get("message")).?);
@@ -6962,7 +7014,7 @@ test "design 6, S4 \"an app not approved for the purpose is refused before the s
     try testing.expectEqual(@as(usize, 1), try signWaiting(w));
     // Answered by the instance's key: finished, verified.
     const c = try w.arrive(try handIn(a, kk().instance, s, try sigAnswer(a, SIGNED_DATA), "p2a"));
-    try testing.expectEqualStrings("verified", Value.str((try w.store().get(a, c.entry)).?.get("door").?.get("sign")).?);
+    try testing.expectEqualStrings("verified", Value.str((try admDoor(w.store(), a, c.admitted)).get("sign")).?);
     try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), w.a(), s)));
 }
 
@@ -7657,15 +7709,15 @@ test "kernel-app stage 3: a COMMIT ends at its commit step — the handler runs 
     try testing.expectEqualStrings("waiting", c.state);
     try testing.expectEqual(@as(usize, 1), try w.threadFacts(c.thread.?));
     // The commit step is the thread's own place-0 row, ending "continue now": it is due.
-    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread.?));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread.?, DUE_AT));
     try testing.expectEqual(commits + 2, w.mem.commits);
     try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, c.thread.?)).state);
     // Ended: a due call again writes nothing.
-    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(c.thread.?));
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(c.thread.?, DUE_AT));
     try testing.expectEqual(commits + 2, w.mem.commits);
     // No thread: nothing.
     const none = (try cbor.block(a, cbor.string("no thread"))).cid;
-    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(none));
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(none, DUE_AT));
     try testing.expectEqual(commits + 2, w.mem.commits);
 }
 
@@ -7674,7 +7726,7 @@ test "kernel-app stage 3 (A.4 1): a launch — the launching step states the lau
     defer w.deinit();
     const a = w.a();
     const c = try commitOnly(w, try signedBy(a, kk().stranger, "/launch-nowait", "", "m2"));
-    _ = try w.rt.due(c.thread.?);
+    _ = try w.rt.due(c.thread.?, DUE_AT);
     const h = try lastOf(w.store(), a, c.thread.?);
     const child = Value.cidOf(h.get("launched").?.array[0]).?;
     const ms = markersOf(h);
@@ -7687,11 +7739,13 @@ test "kernel-app stage 3 (A.4 1): a launch — the launching step states the lau
     try testing.expect(rows[0].version.i > 0);
     try testing.expectEqual((try stepRows(w.store(), a, c.thread.?))[1].version.tick, rows[0].version.tick);
     try testing.expectEqualStrings("new", (try w.rt.answerOf(a, child)).state);
-    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(child));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(child, DUE_AT));
     try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, child)).state);
-    // Its step runs under its launcher's entry (A.3: the `in` of the step holding the marker).
-    try testing.expectEqualSlices(u8, Value.cidOf(h.get("in")).?, Value.cidOf((try stepOfAt(w, child, 0)).get("in")).?);
-    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(child));
+    // A launched thread carries no request and no door (kernel-app stage 4: only what admitted it does).
+    try testing.expect(h.get("door") != null);
+    try testing.expect((try stepOfAt(w, child, 0)).get("door") == null);
+    try testing.expect((try stepOfAt(w, child, 0)).get("request") == null);
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(child, DUE_AT));
 }
 
 test "kernel-app stage 3 (A.4 3): a subscriber fired by a stated fact — the stating step puts its opening ({firing: {name, value}}, its cause) and states its marker; it runs by its due call, handed the firing" {
@@ -7700,7 +7754,7 @@ test "kernel-app stage 3 (A.4 3): a subscriber fired by a stated fact — the st
     const a = w.a();
     _ = try w.arrive(try signedBy(a, kk().stranger, "/on", "", "m3a"));
     const c = try commitOnly(w, try signedBy(a, kk().stranger, "/ping", "", "m3b"));
-    _ = try w.rt.due(c.thread.?);
+    _ = try w.rt.due(c.thread.?, DUE_AT);
     const h = try lastOf(w.store(), a, c.thread.?);
     const own = ownStated(h);
     const ms = markersOf(h);
@@ -7712,7 +7766,7 @@ test "kernel-app stage 3 (A.4 3): a subscriber fired by a stated fact — the st
     try testing.expectEqualSlices(u8, c.thread.?, Value.cidOf(o.get("cause").?.get("thread")).?);
     try testing.expectEqualStrings("new", (try w.rt.answerOf(a, sub)).state);
     try testing.expect((try w.fileAt("next/pinged/v")) == null);
-    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(sub));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(sub, DUE_AT));
     try testing.expect((try w.fileAt("next/pinged/v")) != null);
 }
 
@@ -7754,22 +7808,22 @@ test "kernel-app stage 3 (A.4 5): a waiter — the step that ends the thread it 
     defer w.deinit();
     const a = w.a();
     const c = try commitOnly(w, try signedBy(a, kk().stranger, "/launch2", "", "m5"));
-    _ = try w.rt.due(c.thread.?); // launches child2 then child, waits on both
+    _ = try w.rt.due(c.thread.?, DUE_AT); // launches child2 then child, waits on both
     const h = try lastOf(w.store(), a, c.thread.?);
     try testing.expectEqualStrings("waiting", stateOf(h));
     const l = h.get("launched").?.array;
     const first = Value.cidOf(l[0]).?;
     const second = Value.cidOf(l[1]).?;
     // The first to end: its wait is not all in — no marker for the waiter.
-    _ = try w.rt.due(first);
+    _ = try w.rt.due(first, DUE_AT);
     try testing.expectEqual(@as(usize, 0), markersOf(try lastOf(w.store(), a, first)).len);
-    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(c.thread.?));
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(c.thread.?, DUE_AT));
     // The second: all in — the waiter's marker.
-    _ = try w.rt.due(second);
+    _ = try w.rt.due(second, DUE_AT);
     const ms = markersOf(try lastOf(w.store(), a, second));
     try testing.expectEqual(@as(usize, 1), ms.len);
     try testing.expectEqualSlices(u8, c.thread.?, logm.itemOf(ms[0]).?.value);
-    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread.?));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread.?, DUE_AT));
     try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, c.thread.?)).state);
 }
 
@@ -7802,4 +7856,23 @@ test "kernel-app stage 3 (ruling 2): woken twice — W waits on S1, is woken by 
     const ws = try stepRows(w.store(), a, x.t);
     try testing.expectEqual(@as(usize, 4), ws.len);
     try testing.expect(ws[3].version.tick > rows.items[1].version.tick);
+}
+
+test "kernel-app stage 4 (time): a handler step's `at` is its own due call's time, not the request's; the admitting step's is COMMIT's; a due call refused and made again inside the kernel keeps its time" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const arr = try w.arrival(try plain(a, "/proven", "timed"), 0);
+    const c = try w.rt.commit(a, (try w.rt.check(a, arr)).ready);
+    try testing.expect(c == .committed);
+    const t = c.committed.thread.?;
+    const later = Stamp{ .sec = 1_900_000_000, .nsec = 7_000_000 };
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(t, later));
+    const ss = try stepsOf(w.store(), a, t);
+    try testing.expectEqual(@as(usize, 2), ss.len);
+    try testing.expectEqual(@as(i128, logm.stampOf(arr.get("time")).?.ms()), Value.intOf(ss[0].get("at")).?);
+    try testing.expectEqual(@as(i128, later.ms()), Value.intOf(ss[1].get("at")).?);
+    // The handler step carries the admitting step's request and door.
+    try testing.expectEqualSlices(u8, doorLink(ss[0]), doorLink(ss[1]));
+    try testing.expectEqualSlices(u8, Value.cidOf(ss[0].get("request")).?, Value.cidOf(ss[1].get("request")).?);
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/ipfs/go-cid"
 
@@ -60,7 +61,7 @@ func Walk(ctx context.Context, p *pool.Pool, h string, seen *int64) error {
 			if err != nil {
 				return err
 			}
-			if _, err := p.Due(ctx, h, th); err != nil {
+			if _, err := p.Due(ctx, h, th, time.Now()); err != nil {
 				return err
 			}
 		}

@@ -287,7 +287,7 @@ func TestServeRecordSigned(t *testing.T) {
 		}
 
 		sameAnswer(t, "signed ping", ping, v.handIn(hostP, recP))
-		d := v.tipEntry("appa")["door"].(map[string]any)
+		d := v.tipDoor("appa")
 		if d["scheme"] != "brc104" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
 			t.Fatalf("door %v", d)
 		}

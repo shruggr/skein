@@ -122,7 +122,7 @@ func TestServeRecordSignedScheme(t *testing.T) {
 		if r.status != 200 {
 			t.Fatalf("the genuine signed record: %s", r)
 		}
-		d := v.tipEntry("app")["door"].(map[string]any)
+		d := v.tipDoor("app")
 		if d["scheme"] != "signed" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
 			t.Fatalf("door %v", d)
 		}

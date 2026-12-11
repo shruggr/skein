@@ -2,10 +2,10 @@ package pool
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
@@ -80,7 +80,7 @@ func TestFuelCompilerRedeclared(t *testing.T) {
 
 // Two hosts, one count (kernel-app fuel stage): two Engines — each its own fuel compiler and cache of
 // counted programs — over two stores made alike, the same request: the same step record, its fuel
-// included, on every backend.
+// included (but for its `at`: each due call its own time), on every backend.
 func TestTwoHostsOneCount(t *testing.T) {
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
@@ -114,8 +114,13 @@ func TestTwoHostsOneCount(t *testing.T) {
 			if f, _ := rec["fuel"].(int64); f <= 0 {
 				t.Fatalf("the step ran no counted code: %v", rec)
 			}
-			if !steps[0]["id"].(cid.Cid).Equals(steps[1]["id"].(cid.Cid)) {
-				t.Fatalf("the two hosts recorded other steps:\n%v\n%v", steps[0], steps[1])
+			// Each host's due call tells its own time (kernel-app stage 4: a step's `at` is its call's):
+			// the kernel parts are the same but for `at`, the fuel included.
+			for _, p := range parts {
+				delete(p, "at")
+			}
+			if !reflect.DeepEqual(parts[0], parts[1]) {
+				t.Fatalf("the two hosts recorded other steps:\n%v\n%v", parts[0], parts[1])
 			}
 		})
 	}

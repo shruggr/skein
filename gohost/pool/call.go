@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/ipfs/go-cid"
 
@@ -88,11 +89,13 @@ func (c *call) fresh() error {
 }
 
 // due: the kernel's `due` op for thread on this writer: its one next step in a write of its own,
-// when it is due; else nothing written. always: as frame's. A failed write: an error, the writer made
-// fresh.
-func (c *call) due(thread cid.Cid, always bool) (DueOut, error) {
+// when it is due; else nothing written. at: the host's clock for this call (kernel-app stage 4: the
+// step's `at` and its clock). always: as frame's. A failed write: an error, the writer made fresh.
+func (c *call) due(thread cid.Cid, at time.Time, always bool) (DueOut, error) {
 	var out DueOut
-	r, err := c.frame(always, func() (kernel.Reply, error) { return c.k.Op("due", thread) })
+	r, err := c.frame(always, func() (kernel.Reply, error) {
+		return c.k.Op("due", map[string]any{"thread": thread, "time": Stamp(at)})
+	})
 	if err != nil {
 		return out, err
 	}
@@ -120,7 +123,7 @@ func (c *call) followOn() {
 	for len(c.owed) > 0 && c.k != nil && !c.done {
 		t := c.owed[0]
 		c.owed = c.owed[1:]
-		if _, err := c.due(t, true); err != nil {
+		if _, err := c.due(t, time.Now(), true); err != nil {
 			c.owed = nil
 			c.p.log.Warn("pool: a due call in the job failed (the due service makes it again)", "handle", c.handle, "thread", t, "err", err)
 			return
@@ -308,3 +311,6 @@ func (w *Writer) commit(ready dagcbor.Raw, reads []store.Range) (kernel.Reply, e
 	}
 	return r, nil
 }
+
+// Stamp: a time as the kernel takes it, [sec, nsec].
+func Stamp(t time.Time) []any { return []any{t.Unix(), int64(t.Nanosecond())} }

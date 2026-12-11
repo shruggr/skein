@@ -506,8 +506,9 @@ pub fn isLogEntry(e: Value) bool {
         if (g != .cid) return false;
         return e.get("name") == null and e.get("door") == null;
     }
+    // Kernel-app stage 4: the door is a block of its own (the admitting step's kernel part links it).
     const d = e.get("door") orelse return false;
-    if (d != .map) return false;
+    if (d != .cid) return false;
     if (e.get("request")) |r| {
         if (r != .cid) return false;
         return e.get("name") == null;

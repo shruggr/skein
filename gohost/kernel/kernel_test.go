@@ -192,7 +192,7 @@ func TestPointerMoved(t *testing.T) {
 			if err != nil || r.Error != "PointerMoved" || r.Failed == nil || r.Failed.Code != FailedNotAppended {
 				t.Fatalf("%+v %v", r, err)
 			}
-			for _, f := range []func() (Reply, error){func() (Reply, error) { return k.Op("due", g) }, func() (Reply, error) { return k.Op("append", app) }} {
+			for _, f := range []func() (Reply, error){func() (Reply, error) { return k.Op("due", dueArg(g)) }, func() (Reply, error) { return k.Op("append", app) }} {
 				r, err := f()
 				if err != nil || r.Failed == nil || r.Failed.Code != FailedNotAppended {
 					t.Fatalf("%+v %v", r, err)

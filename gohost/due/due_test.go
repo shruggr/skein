@@ -34,12 +34,12 @@ const said = "txstatus/said/x"
 // node: one process's host parts over a pebble home: the engine, the store, the chain service, the
 // pool; the tool with the due service once started (start).
 type node struct {
-	t    *testing.T
-	ctx  context.Context
-	s    store.Engine
-	p    *pool.Pool
-	du   *due.Runner
-	tl   *tell.Tool
+	t   *testing.T
+	ctx context.Context
+	s   store.Engine
+	p   *pool.Pool
+	du  *due.Runner
+	tl  *tell.Tool
 }
 
 func newNode(t *testing.T, s store.Engine) *node {
@@ -247,7 +247,7 @@ func TestCrashBetweenCommitAndHandler(t *testing.T) {
 	}
 	// A repeat Pool.Due writes nothing (no save takes a number).
 	low := s.Low()
-	d, err := n.p.Due(n.ctx, h, th)
+	d, err := n.p.Due(n.ctx, h, th, time.Now())
 	if err != nil || d.Stepped || d.State != "finished" || s.Low() != low {
 		t.Fatalf("%+v %v: %d saves", d, err, s.Low()-low)
 	}

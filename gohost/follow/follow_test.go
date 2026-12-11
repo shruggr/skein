@@ -776,8 +776,17 @@ func (w *world) takenBy(h, route, source, name string) [][]byte {
 			w.t.Fatal(err)
 		}
 		if e["name"] == route {
-			// the ping's read: its own block, linked from the entry's door (stage S2)
-			door, _ := e["door"].(map[string]any)
+			// the ping's read: its own block, linked from the entry's door (stage S2), a block of its
+			// own (stage 4)
+			dc, _ := e["door"].(cid.Cid)
+			db, ok, err := v.Get(dc.Bytes())
+			if err != nil || !ok {
+				w.t.Fatalf("the door of an entry of %s: %v %v", h, ok, err)
+			}
+			door, err := dagcbor.Map(db)
+			if err != nil {
+				w.t.Fatal(err)
+			}
 			rc, _ := door["read"].(cid.Cid)
 			rb, ok, err := v.Get(rc.Bytes())
 			if err != nil || !ok {

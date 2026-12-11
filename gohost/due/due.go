@@ -29,6 +29,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ipfs/go-cid"
 
@@ -93,7 +94,7 @@ func (d *Runner) told(w *tell.Work) {
 			continue
 		}
 		for failures := 0; ; failures++ {
-			_, err := d.p.Due(d.ctx, f.Source, thread)
+			_, err := d.p.Due(d.ctx, f.Source, thread, time.Now())
 			if err == nil {
 				break
 			}
