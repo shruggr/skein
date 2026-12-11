@@ -19,6 +19,7 @@ test {
     _ = @import("fuel_test.zig");
     _ = @import("wasm_fuel.zig");
     _ = @import("wasm_fuel_test.zig");
+    _ = @import("fuel_module_test.zig");
     _ = @import("dispatch.zig");
     _ = @import("log.zig");
     _ = @import("door.zig");

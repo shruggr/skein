@@ -35,8 +35,11 @@ pub fn build(b: *std.Build) void {
     const auth = authModule(b, wasm_target, optimize);
     sdkImports(b, auth.artifact.root_module, wasm_target, optimize);
     b.step("auth", "the BRC-103/104 library module (WP-Z1): zig-out/auth/skein-auth.wasm").dependOn(&auth.step);
+    const fuel = fuelModule(b, wasm_target);
+    b.step("fuel", "the fuel compiler (kernel-app fuel stage): zig-out/fuel/skein-fuel.wasm").dependOn(&fuel.step);
     b.getInstallStep().dependOn(&kernel.step);
     b.getInstallStep().dependOn(&auth.step);
+    b.getInstallStep().dependOn(&fuel.step);
     if (target.result.cpu.arch.isWasm()) return;
 
     const home = b.graph.environ_map.get("HOME") orelse "/root";
@@ -53,6 +56,8 @@ pub fn build(b: *std.Build) void {
     });
     link(b, tmod, wt);
     sdkImports(b, tmod, target, optimize);
+    // The tests' host runs the fuel compiler module (fuel_host.zig): its bytes, as built.
+    tmod.addAnonymousImport("fuel_compiler_wasm", .{ .root_source_file = fuel.artifact.getEmittedBin() });
     // LLVM and LLD in every mode: Zig's own x86_64 backend and linker (its Debug default there)
     // leave every symbol of the static libwasmtime.a undefined.
     const tests = b.addTest(.{ .root_module = tmod, .use_llvm = true, .use_lld = true });
@@ -94,6 +99,24 @@ fn authModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     exe.entry = .disabled;
     exe.rdynamic = true;
     return b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "auth" } } });
+}
+
+/// The fuel compiler (kernel-app fuel stage; src/fuel_module.zig, over wasm_fuel.zig) →
+/// zig-out/fuel/skein-fuel.wasm. ALWAYS ReleaseSafe, whatever the build's mode: the module's bytes are
+/// its name (the raw CID an instance's `kernel/fuel` declares), so a debug `zig build test` and the
+/// release kernel name the same compiler. (The bytes also follow the Zig version: mise pins it.)
+fn fuelModule(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.InstallArtifact {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/fuel_module.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+        .single_threaded = true,
+        .strip = true,
+    });
+    const exe = b.addExecutable(.{ .name = "skein-fuel", .root_module = mod, .use_llvm = true, .use_lld = true });
+    exe.entry = .disabled;
+    exe.rdynamic = true;
+    return b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "fuel" } } });
 }
 
 /// The SDK's codecs, as the modules the kernel imports by name.
