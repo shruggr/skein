@@ -26,7 +26,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
@@ -284,15 +283,11 @@ func granted(src *source, im Image, files []any, grants map[string][]string) ([]
 // identity: the instance key's public key, 33 bytes compressed (keys, H4). Only this goes to the
 // kernel; no private key is written anywhere.
 func (m *Maker) identity(ctx context.Context, handle string) ([]byte, error) {
-	w, err := m.c.Keys.Wallet(handle)
+	id, err := m.c.Keys.Identity(handle)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrKey, err)
 	}
-	r, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrKey, err)
-	}
-	return r.PublicKey.Compressed(), nil
+	return id, nil
 }
 
 // needOf: the entries of a {need: [...]} answer; nil for any other answer.

@@ -1,7 +1,9 @@
 package host
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -50,16 +52,12 @@ func TestKeys(t *testing.T) {
 		if r.status != 200 || !signedReply(r) {
 			t.Fatalf("%s", r)
 		}
-		iw, err := v.h.Keys().Wallet("appa")
+		pk, err := v.h.Keys().Identity("appa")
 		if err != nil {
 			t.Fatal(err)
 		}
-		pk, err := iw.GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{IdentityKey: true}, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := r.header.Get("x-bsv-auth-identity-key"); got != pk.PublicKey.ToDERHex() {
-			t.Fatalf("the reply's identity key %s, Keys' %s", got, pk.PublicKey.ToDERHex())
+		if got := r.header.Get("x-bsv-auth-identity-key"); got != hex.EncodeToString(pk) {
+			t.Fatalf("the reply's identity key %s, Keys' %x", got, pk)
 		}
 	})
 }
@@ -83,9 +81,8 @@ func TestKeyName(t *testing.T) {
 		}
 		want, _ := wallet.NewKeyDeriver(mk).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein instance"}, "exchange", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
 		for _, hd := range []string{"a", "b"} {
-			w, _ := h.Keys().Wallet(hd)
-			r, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
-			if err != nil || !r.PublicKey.IsEqual(want.PubKey()) {
+			pk, err := h.Keys().Identity(hd)
+			if err != nil || !bytes.Equal(pk, want.PubKey().Compressed()) {
 				t.Fatalf("start %d, %s: not the name's key (%v)", i, hd, err)
 			}
 		}
@@ -99,8 +96,7 @@ func TestKeyName(t *testing.T) {
 	defer stop(t, h)
 	for _, hd := range []string{"a", "b"} {
 		want, _ := wallet.NewKeyDeriver(mk).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein instance"}, hd, wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
-		w, _ := h.Keys().Wallet(hd)
-		if r, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, ""); err != nil || !r.PublicKey.IsEqual(want.PubKey()) {
+		if pk, err := h.Keys().Identity(hd); err != nil || !bytes.Equal(pk, want.PubKey().Compressed()) {
 			t.Fatalf("no key name, %s: not the key by its handle (%v)", hd, err)
 		}
 	}

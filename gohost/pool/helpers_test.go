@@ -22,6 +22,8 @@ import (
 	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/kernelwasm"
+	"github.com/shruggr/skein/gohost/signer"
+	"github.com/shruggr/skein/gohost/signerwasm"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/store/pebble"
@@ -37,6 +39,7 @@ var identity, _ = hex.DecodeString("0279be667ef9dcbbac55a06295ce870b07029bfcdb2d
 var (
 	enginesOnce sync.Once
 	engines     []*kernel.Engine
+	signers     = map[*kernel.Engine]*signer.Signer{} // skein's signer on each Engine's runtime
 	engineNames []string
 	enginesErr  error
 )
@@ -44,9 +47,14 @@ var (
 func allEngines(t testing.TB) ([]*kernel.Engine, []string) {
 	enginesOnce.Do(func() {
 		for _, b := range enginetest.Backends() {
-			e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+			rt := b.New()
+			e, err := kernel.NewEngine(rt, kernelwasm.Bytes(), fuelwasm.Bytes())
 			if err != nil {
 				enginesErr = fmt.Errorf("%s: %w", b.Name, err)
+				return
+			}
+			if signers[e], err = signer.New(rt, signerwasm.Bytes()); err != nil {
+				enginesErr = fmt.Errorf("%s: the signer: %w", b.Name, err)
 				return
 			}
 			engines = append(engines, e)
@@ -552,7 +560,6 @@ func committed(c Committed) map[string]any {
 	x, _ := m["committed"].(map[string]any)
 	return x
 }
-
 
 // opper: a Call or a Writer (their ops).
 type opper interface {

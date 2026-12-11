@@ -25,6 +25,7 @@ const onm = @import("on.zig");
 const brc100 = @import("brc100");
 const fuel_compiler = @import("fuel_compiler");
 const chain_methods = @import("chain_methods.zig");
+const signer_ops = @import("signer_ops.zig");
 const chainlib = @import("chain");
 const Value = cbor.Value;
 const curve = bsvz.primitives.ec;
@@ -354,10 +355,12 @@ fn kk() *const Keys {
 /// instance's key (Key.childOf, bsvz's ProtoWallet); a key ID not naming the client's nonce is
 /// refused (WP-K7: the kernel asks nothing of the server nonce). verifySignature (16) is a call the
 /// kernel must never make: it is refused, or, with `yes_to_verify`, answered "valid" whatever it
-/// asks. A signing thread's step (kernel-app stage 8, signStep): any other frame, decoded and
-/// answered by bsvz's ProtoWallet over the instance's key (as the host's go-sdk wallet answers it;
-/// its error an error frame, code 1), or with `reply` when set; `down`: the host has no wallet (a
-/// Zig error: the host's fault). Every call is counted and its code kept (a replay asks none).
+/// asks. A signing thread's step (kernel-app stage 8, signStep): any other frame, answered by
+/// skein's signer over the instance's key (signer_ops.answer: the very code the host's signer
+/// module runs; its error an error frame, code 1), its encrypt drawing from the asking runtime's
+/// stream (World.drawNext, as the host's `skein_draw`), or with `reply` when set; `down`: the host
+/// has no wallet (a Zig error: the host's fault). Every call is counted and its code kept (a replay
+/// asks none).
 const Wallet = struct {
     calls: usize = 0,
     codes: [256]u8 = undefined,
@@ -419,40 +422,14 @@ const Wallet = struct {
         return std.mem.eql(u8, q.protocol, authfetch.AUTH_PROTOCOL);
     }
 
-    /// A signing step's frame answered (`reply`, else the instance's ProtoWallet).
+    /// A signing step's frame answered (`reply`, else skein's signer over the instance's key).
     fn signAnswer(w: *Wallet, a: std.mem.Allocator, frame: []const u8) ![]u8 {
         w.signs += 1;
         if (w.reply) |r| return a.dupe(u8, r);
-        return walletAnswer(a, kk().instance, frame);
+        const wd: *World = @fieldParentPtr("wallet", w);
+        return signer_ops.answer(a, kk().instance.secret, frame, .{ .ctx = wd, .next = World.drawNext }, null);
     }
 };
-
-/// `k`'s wallet's answer to a BRC-100 request frame (one of the seven ProtoWallet calls): its result
-/// frame, or an error frame (code 1) with the error's name — bsvz's ProtoWallet, as go-sdk's.
-fn walletAnswer(a: std.mem.Allocator, k: Key, frame: []const u8) ![]u8 {
-    const q = brc100.decode(frame) catch |e| return brc100.errorFrame(a, 1, @errorName(e));
-    const body = walletBody(a, k, q) catch |e| return if (e == error.OutOfMemory) e else brc100.errorFrame(a, 1, @errorName(e));
-    return brc100.okFrame(a, body);
-}
-
-fn walletBody(a: std.mem.Allocator, k: Key, q: brc100.Request) ![]const u8 {
-    const pw = k.wallet();
-    const protocol: bsvz.primitives.key_deriver.Protocol = .{ .security_level = q.level, .name = q.protocol };
-    const cp: ?bsvz.primitives.key_deriver.Counterparty = switch (q.counterparty) {
-        .none => null,
-        .self => .{ .type_ = .self },
-        .anyone => .{ .type_ = .anyone },
-        .key => |x| .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(&x) },
-    };
-    return switch (q.op) {
-        .get_public_key => if (q.identity) a.dupe(u8, &k.public) else a.dupe(u8, &(try pw.getPublicKey(a, .{ .protocol = protocol, .key_id = q.key_id, .counterparty = cp, .for_self = q.for_self orelse false })).toCompressedSec1()),
-        .create_signature => a.dupe(u8, (try pw.createSignature(a, .{ .protocol = protocol, .key_id = q.key_id, .counterparty = cp, .data = if (q.hash == null) (q.data orelse "") else null, .hash_to_directly_sign = q.hash })).asSlice()),
-        .encrypt => pw.encrypt(a, .{ .protocol = protocol, .key_id = q.key_id, .counterparty = cp, .plaintext = q.data orelse "" }),
-        .decrypt => pw.decrypt(a, .{ .protocol = protocol, .key_id = q.key_id, .counterparty = cp, .ciphertext = q.data orelse "" }),
-        .create_hmac => a.dupe(u8, &(try pw.createHmac(a, .{ .protocol = protocol, .key_id = q.key_id, .counterparty = cp, .data = q.data orelse "" }))),
-        .verify_hmac, .verify_signature => error.NotServed,
-    };
-}
 
 // ---------------------------------------------------------------- the host's half of the chain, stood in
 
@@ -646,6 +623,8 @@ const World = struct {
     n: i64 = 1,
     /// The stand-in for the host's half of the chain (`Peers.chain_check`; ChainHost).
     chain: ChainHost,
+    /// A Kern's runtime open with this World's peers (Kern.begin): the wallet may be asked from it.
+    kern_rt: ?*scheduler.Runtime = null,
 
     fn a(w: *World) std.mem.Allocator {
         return w.arena.allocator();
@@ -691,6 +670,14 @@ const World = struct {
     fn wallet_(ctx: *anyopaque, al: std.mem.Allocator, frame: []const u8) anyerror![]u8 {
         const w: *World = @ptrCast(@alignCast(ctx));
         return Wallet.call(&w.wallet, al, frame);
+    }
+    /// The signer's draw, as the host's `skein_draw` answers it: the next bytes of the stream of the
+    /// wallet call in progress — on the runtime that asked (this World's, or a Kern's opened with its
+    /// peers); none drawing: error.NotDrawing.
+    fn drawNext(ctx: *anyopaque, out: *[32]u8) anyerror!void {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        for ([_]?*scheduler.Runtime{ w.rt, w.kern_rt }) |r| if (r) |rt| if (rt.drawing != null) return rt.draw(out);
+        return error.NotDrawing;
     }
     fn chain_(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!scheduler.PeerAnswer {
         const w: *World = @ptrCast(@alignCast(ctx));
@@ -2606,6 +2593,8 @@ const Kern = struct {
     s: ?*session.Session = null,
     /// A view's snapshot (freed at close).
     snap: ?*Snap = null,
+    /// The World whose peers it was opened with (its wallet draws from this runtime too).
+    world: ?*World = null,
 
     /// A fresh kernel: its own runner, an empty module cache.
     fn fresh() !Kern {
@@ -2658,6 +2647,10 @@ const Kern = struct {
             .ok => |s| {
                 k.ix = ix;
                 k.s = s;
+                if (peers.wallet != null and peers.wallet.? == &World.wallet_) {
+                    k.world = @ptrCast(@alignCast(peers.ctx));
+                    k.world.?.kern_rt = s.rt;
+                }
                 return null;
             },
         }
@@ -2665,6 +2658,10 @@ const Kern = struct {
 
     /// Drop what is open without writing (skein_close).
     fn close(k: *Kern) void {
+        if (k.world) |w| {
+            if (k.s != null and w.kern_rt == k.s.?.rt) w.kern_rt = null;
+        }
+        k.world = null;
         if (k.s) |s| s.close();
         if (k.ix) |ix| ix.deinit();
         if (k.snap) |v| v.deinit();
@@ -7180,7 +7177,7 @@ test "stage 8 (M-7) \"a host with no wallet is the host's fault\": the signing s
     try testing.expectEqualStrings("finished", stateOf(try lastOf(k.store(), a, c.thread)));
 }
 
-test "stage 8 \"a rerun gets the same answer\": two kernels over the same state (two worlds made alike) run a signing thread's step — getPublicKey, createHMAC, createSignature, decrypt — and their step records are the same" {
+test "stage 8 \"a rerun gets the same answer\": two kernels over the same state (two worlds made alike) run a signing thread's step — getPublicKey, createHMAC, createSignature, decrypt, encrypt (its number the step's own draw, plan-ka-signer) — and their step records are the same" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -7190,6 +7187,7 @@ test "stage 8 \"a rerun gets the same answer\": two kernels over the same state 
         try brc100.encode(a, .{ .op = .create_hmac, .level = 2, .protocol = SIGN_PROTOCOL, .key_id = "k1", .counterparty = .self, .data = "d" }),
         try sigFrame(a),
         try brc100.encode(a, .{ .op = .decrypt, .level = 2, .protocol = "certificate field encryption", .key_id = "f1", .counterparty = .{ .key = kk().stranger.public }, .data = ct }),
+        try encFrame(a),
     };
     for (frames, 0..) |f, i| {
         var ss: [2][]const u8 = undefined;
@@ -7211,6 +7209,69 @@ test "stage 8 \"a rerun gets the same answer\": two kernels over the same state 
         try testing.expectEqualSlices(u8, ss[0], ss[1]);
         try testing.expectEqualSlices(u8, ks[0], ks[1]);
     }
+}
+
+/// The stranger's decryption of `ct` (encrypted by the instance to the stranger under encFrame's
+/// derivation), with bsvz's ProtoWallet — the counterparty's side of BRC-2.
+fn strangerReads(a: std.mem.Allocator, ct: []const u8) ![]const u8 {
+    return kk().stranger.wallet().decrypt(a, .{ .protocol = .{ .security_level = 2, .name = "certificate field encryption" }, .key_id = "f1", .counterparty = .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(&kk().instance.public) }, .ciphertext = ct });
+}
+
+/// The IV the rule gives (plan-ka-signer 2.3): HMAC-SHA256(the symmetric key encFrame derives,
+/// draw ‖ "a field").
+fn encIv(a: std.mem.Allocator, draw: [32]u8) ![32]u8 {
+    const kd = bsvz.primitives.key_deriver.KeyDeriver.init(try curve.PrivateKey.fromBytes(kk().instance.secret));
+    const key = (try kd.deriveSymmetricKey(a, .{ .security_level = 2, .name = "certificate field encryption" }, "f1", .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(&kk().stranger.public) })).toBytes();
+    return signer_ops.ivOf(key, draw, "a field");
+}
+
+test "plan-ka-signer \"encrypt takes the kernel's draw\": a signing thread's encrypt is answered with the step's own stream — its first 32 bytes, seeded(S, \"\") (S's one step is its first) — as the IV's number; the IV is the rule's; the counterparty decrypts it; no wallet call is drawing outside the step (the kernel refuses a draw)" {
+    const w = try signWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    var buf: [32]u8 = undefined;
+    try testing.expectError(error.NotDrawing, w.rt.draw(&buf));
+    // The test fixes the order: the handler's step (it launches S), then S's own due call.
+    const c = try commitOnly(w, try signedBy(a, kk().stranger, "/sign", try encFrame(a), "ed1"));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread, DUE_AT));
+    const s = try awaitedOf(w, c.thread);
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(s, DUE_AT));
+    const d = try signEnd(w, s, "finished");
+    try testing.expectEqualStrings("host", Value.str(d.get("check")).?);
+    const ct = brc100.result(Value.bytesOf(d.get("frame")).?).ok;
+    var draw: [32]u8 = undefined;
+    var e = @import("syscalls.zig").Entropy.seeded(s, "");
+    e.fill(&draw);
+    try testing.expectEqualSlices(u8, &(try encIv(a, draw)), ct[0..32]);
+    try testing.expectEqualStrings("a field", try strangerReads(a, ct));
+    try testing.expect(w.rt.drawing == null);
+    try testing.expectError(error.NotDrawing, w.rt.draw(&buf));
+}
+
+test "plan-ka-signer \"two launches, two numbers\": a step that signs one encrypt frame four times launches four signing threads, four streams: four different IVs, each the rule's for its own thread's draw, each decrypted by the counterparty" {
+    const w = try signWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    const c = try commitOnly(w, try signedBy(a, kk().stranger, "/four", try encFrame(a), "ed4"));
+    // The test fixes the order: the handler's step, each signing thread's own due call, the waiter's.
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread, DUE_AT));
+    const ws = (try lastOf(w.store(), a, c.thread)).get("end").?.get("continue").?.get("wait").?.array;
+    try testing.expectEqual(@as(usize, 4), ws.len);
+    var ivs: [4][32]u8 = undefined;
+    for (ws, 0..) |x, i| {
+        const s = Value.cidOf(x).?;
+        try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(s, DUE_AT));
+        const ct = brc100.result(Value.bytesOf((try signEnd(w, s, "finished")).get("frame")).?).ok;
+        var draw: [32]u8 = undefined;
+        var e = @import("syscalls.zig").Entropy.seeded(s, "");
+        e.fill(&draw);
+        try testing.expectEqualSlices(u8, &(try encIv(a, draw)), ct[0..32]);
+        try testing.expectEqualStrings("a field", try strangerReads(a, ct));
+        ivs[i] = ct[0..32].*;
+        for (ivs[0..i]) |o| try testing.expect(!std.mem.eql(u8, &o, &ivs[i]));
+    }
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread, DUE_AT));
+    try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), a, c.thread)));
 }
 
 test "design 6, S2 \"only the key operations are served\": `sign` takes 8 (a derived key), 11, 12, 13, 15; it refuses 14 and 16 (a verdict is the program's own), the identity key (the input's self.identity), an unknown call and a frame that does not decode — the wallet asked nothing for a refused one" {

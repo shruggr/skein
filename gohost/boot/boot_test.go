@@ -10,8 +10,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bsv-blockchain/go-sdk/wallet"
-
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
@@ -361,11 +359,10 @@ func TestIdentity(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		w, _ := k.Wallet(h)
-		pk, _ := w.GetPublicKey(bg, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+		pk, _ := k.Identity(h)
 		id, _ := g["identity"].([]byte)
-		if len(id) != 33 || !bytes.Equal(id, pk.PublicKey.Compressed()) {
-			t.Errorf("%s: genesis identity %x, key %x", h, id, pk.PublicKey.Compressed())
+		if len(id) != 33 || !bytes.Equal(id, pk) {
+			t.Errorf("%s: genesis identity %x, key %x", h, id, pk)
 		}
 		ids = append(ids, id)
 	}

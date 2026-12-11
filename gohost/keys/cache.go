@@ -3,12 +3,14 @@ package keys
 import (
 	"container/list"
 	"sync"
+
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 )
 
-// cache keeps up to max built wallets by handle, dropping the least recently used. Dropping one is
-// always safe: a wallet is a pure function of (master, handle) and holds no state, so a rebuilt one
-// answers exactly as the dropped one did. A wallet is built outside the lock; two builds racing for
-// one handle make identical wallets and one is kept.
+// cache keeps up to max derived instance keys by handle, dropping the least recently used. Dropping
+// one is always safe: a key is a pure function of (master, handle), so a derived again one is the
+// dropped one. A key is derived outside the lock; two derivations racing for one handle make
+// identical keys and one is kept.
 type cache struct {
 	mu  sync.Mutex
 	max int
@@ -18,14 +20,14 @@ type cache struct {
 
 type item struct {
 	handle string
-	e      *entry
+	e      *ec.PrivateKey
 }
 
 func newCache(max int) *cache {
 	return &cache{max: max, ll: list.New(), m: map[string]*list.Element{}}
 }
 
-func (c *cache) get(handle string) *entry {
+func (c *cache) get(handle string) *ec.PrivateKey {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if el := c.m[handle]; el != nil {
@@ -36,7 +38,7 @@ func (c *cache) get(handle string) *entry {
 }
 
 // put keeps e for handle (or the one already kept, if another build got there first) and returns it.
-func (c *cache) put(handle string, e *entry) *entry {
+func (c *cache) put(handle string, e *ec.PrivateKey) *ec.PrivateKey {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if el := c.m[handle]; el != nil {

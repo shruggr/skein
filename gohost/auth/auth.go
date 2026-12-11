@@ -23,8 +23,10 @@ import (
 	"github.com/shruggr/skein/gohost/engine"
 )
 
-// Wallet answers a BRC-100 request frame for an instance with its result frame (keys.Keys.Answer).
-type Wallet func(ctx context.Context, handle string, frame []byte) []byte
+// Wallet answers a BRC-100 request frame for an instance with its result frame (keys.Keys.Answer:
+// skein's signer). An error is the host's: the module is refused the request, which it answers as a
+// wallet error frame (kernel-zig/src/auth_module.zig `wallet`).
+type Wallet func(ctx context.Context, handle string, frame []byte) ([]byte, error)
 
 // MaxMemory: an instance whose linear memory grew past this is discarded, not kept idle.
 const MaxMemory = 16 << 20
@@ -282,7 +284,12 @@ func hostRequest(c engine.Caller, s []uint64) error {
 		refuse("wallet: the request is not a byte string")
 		return nil
 	}
-	b, err := dagcbor.Encode(in.wallet(in.ctx, in.handle, frame))
+	ans, err := in.wallet(in.ctx, in.handle, frame)
+	if err != nil {
+		refuse("wallet: " + err.Error())
+		return nil
+	}
+	b, err := dagcbor.Encode(ans)
 	if err != nil {
 		refuse("wallet: " + err.Error())
 		return nil

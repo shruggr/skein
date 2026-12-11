@@ -174,18 +174,18 @@ func waitFrontWith(t *testing.T, b enginetest.Backend, more ...tell.Service) (*F
 		t.Fatal(err)
 	}
 	wire := substrates.NewWalletWireProcessor(iw)
-	answer := func(ctx context.Context, _ string, frame []byte) []byte {
+	answer := func(ctx context.Context, _ string, frame []byte, _ func(int) ([]byte, error)) ([]byte, error) {
 		s.mu.Lock()
 		reply := s.reply
 		s.mu.Unlock()
 		if reply != nil && len(frame) > 0 && frame[0] == 11 {
-			return reply
+			return reply, nil
 		}
 		out, err := wire.TransmitToWallet(ctx, frame)
 		if err != nil {
 			t.Errorf("the wallet: %v", err)
 		}
-		return out
+		return out, nil
 	}
 	p, err := pool.New(pool.Config{Engine: e, Store: s, Size: 2, Wallet: answer})
 	if err != nil {

@@ -13,9 +13,12 @@ import (
 // goroutine that is calling the Kernel.
 type Peers struct {
 	// Wallet answers a BRC-100 request frame with a result frame (raw frames: the dag-cbor byte
-	// string around them is this package's): the kernel's key work, asked mid-call. Nil: the host
-	// has no wallet for the instance — a call that asks it fails (the host's fault), nothing written.
-	Wallet func(frame []byte) ([]byte, error)
+	// string around them is this package's): the kernel's key work, asked mid-call. draw is this
+	// kernel's: the next bytes of the random stream of the wallet call in progress (an encrypt's
+	// number, plan-ka-signer 3), asked re-entrantly while the kernel is inside the call; outside a
+	// signing step's call the kernel refuses it. Nil: the host has no wallet for the instance — a
+	// call that asks it fails (the host's fault), nothing written.
+	Wallet func(frame []byte, draw func(n int) ([]byte, error)) ([]byte, error)
 	// ChainCheck: the chain's one host function, `chain.check` (kernel-app section 6;
 	// kernel-zig/src/scheduler.zig chainSubmit): a dag-cbor request ({beef} or {reject}) in, the
 	// answer ({pass} or {refused}) out, or an error whose text the kernel carries; with a pass, the
@@ -55,7 +58,8 @@ type Kernel struct {
 	inst engine.Instance
 
 	stores  [4]store.Store // by kernel store id (1..3); set by an open or Boot, cleared by Close
-	sources []*noted       // skein_store.source's views, ids 4…; closed when the export call returns
+	sources []*noted       // skein_store.source's views, ids 4…; closed when the outermost export call returns
+	depth   int            // export calls in progress: >1 while one re-enters the kernel from an import
 	half    *store.ChainPart // the chain's half of the frame running (Peers.ChainCheck; Reply.Chain)
 	reads   []store.Range  // the reads made through them in the frame running (Reply.Reads); since its begin, in a write
 	writing bool           // the instance's own batch (store id 1) is open: its key reads are noted (reader)
@@ -162,8 +166,15 @@ func (k *Kernel) x(name string, args ...int32) (int32, error) {
 	for i, v := range args {
 		a[i] = uint64(uint32(v))
 	}
+	k.depth++
 	r, err := k.inst.Call(name, a...)
-	k.release() // a source is bound for the rest of the op only
+	k.depth--
+	if k.depth == 0 {
+		// A source is bound for the rest of the op only: released when the outermost call returns,
+		// never by one that re-enters the kernel while an op is in progress (a program's import, the
+		// wallet's draw).
+		k.release()
+	}
 	if err != nil {
 		if k.fault != nil {
 			return 0, k.die(k.fault)

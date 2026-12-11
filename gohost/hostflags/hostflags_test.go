@@ -13,8 +13,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bsv-blockchain/go-sdk/wallet"
-
 	"github.com/shruggr/skein/gohost/broadcast"
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/keys"
@@ -176,7 +174,7 @@ func TestArcTokenDerived(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"", "exchange"} {
-		ks, err := keys.Master(mk, name, 1)
+		ks, err := keys.Master(mk, name, 1, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -194,15 +192,11 @@ func TestArcTokenDerived(t *testing.T) {
 			others = append(others, pk.Serialize(), pk.PubKey().Compressed())
 		}
 		for _, h := range []string{"exchange", "ov", "libp2p"} {
-			w, err := ks.Wallet(h)
+			pk, err := ks.Identity(h)
 			if err != nil {
 				t.Fatal(err)
 			}
-			r, err := w.GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{IdentityKey: true}, "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			others = append(others, r.PublicKey.Compressed(), r.PublicKey.Compressed()[1:])
+			others = append(others, pk, pk[1:])
 		}
 		raw, _ := hex.DecodeString(tok)
 		for i, o := range others {

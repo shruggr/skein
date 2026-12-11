@@ -20,7 +20,7 @@ func peerRequest(k *Kernel, s []uint64) error {
 		return err
 	}
 	ans, rerr := k.request(string(op), v)
-	if errors.Is(rerr, errNoWallet) {
+	if errors.Is(rerr, errNoWallet) || errors.Is(rerr, errWalletFault) {
 		return rerr // the host's fault: the kernel's call fails, nothing is written
 	}
 	if rerr != nil {
@@ -35,12 +35,18 @@ func peerRequest(k *Kernel, s []uint64) error {
 // missing fuel compiler does): nothing is written, and the thread stays due.
 var errNoWallet = errors.New("this host answers no wallet")
 
+// errWalletFault: the host's wallet failed (Peers.Wallet's error: the signer's module, the
+// instance's key, the draw) — the host's fault, as errNoWallet: the import fails the kernel's call,
+// nothing is written, the thread stays due (plan-ka-signer 3.2).
+var errWalletFault = errors.New("the host's wallet failed")
+
 func (k *Kernel) request(op string, v []byte) ([]byte, error) {
 	switch op {
 	case "wallet":
 		// The kernel's key work: a BRC-100 frame as a dag-cbor byte string, one read back (wasm.zig
 		// pWallet) — the door's getPublicKey for a brc104 request, and a signing thread's one step
-		// (kernel-app stage 8); Peers.Wallet sees raw frames. A host with no wallet for the
+		// (kernel-app stage 8); Peers.Wallet sees raw frames, and draws from this kernel (k.draw:
+		// the signing step's stream, plan-ka-signer 3). A host with no wallet for the
 		// instance is the host's fault (errNoWallet), not an answer the kernel records.
 		if k.peers.Wallet == nil {
 			return nil, errNoWallet
@@ -50,9 +56,9 @@ func (k *Kernel) request(op string, v []byte) ([]byte, error) {
 		if err != nil || !ok {
 			return nil, errors.New("wallet: the request is not a byte string")
 		}
-		ans, err := k.peers.Wallet(frame)
+		ans, err := k.peers.Wallet(frame, k.draw)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", errWalletFault, err)
 		}
 		return dagcbor.Encode(ans)
 	case "chain.check":

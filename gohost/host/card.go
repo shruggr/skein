@@ -14,8 +14,6 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/bsv-blockchain/go-sdk/wallet"
-
 	"github.com/shruggr/skein/gohost/front"
 )
 
@@ -31,15 +29,11 @@ const (
 // Card: the instance card of handle (front.Options.Card). The caller has checked that handle is a
 // running instance here.
 func (h *Host) Card(ctx context.Context, handle string) (front.Card, error) {
-	w, err := h.ks.Wallet(handle)
-	if err != nil {
-		return front.Card{}, fmt.Errorf("host: the wallet of %s: %w", handle, err)
-	}
-	pk, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+	id, err := h.ks.Identity(handle)
 	if err != nil {
 		return front.Card{}, fmt.Errorf("host: the identity key of %s: %w", handle, err)
 	}
-	return front.Card{Handle: handle, Identity: hex.EncodeToString(pk.PublicKey.Compressed()), Origin: h.OriginOf(handle)}, nil
+	return front.Card{Handle: handle, Identity: hex.EncodeToString(id), Origin: h.OriginOf(handle)}, nil
 }
 
 // OriginOf: an instance's origin, the released rule (skein v0.9.1 router.ts:685-689): a handle that

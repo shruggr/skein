@@ -29,6 +29,8 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/keys"
+	"github.com/shruggr/skein/gohost/signer"
+	"github.com/shruggr/skein/gohost/signerwasm"
 )
 
 var protocol = wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "auth message signature"}
@@ -46,7 +48,12 @@ func each(t *testing.T, f func(t *testing.T, x *fixture)) {
 			rt := b.New()
 			t.Cleanup(func() { rt.Close() })
 			master, _ := ec.PrivateKeyFromHex(strings.Repeat("11", 32))
-			k, err := keys.Master(master, "", 0)
+			sg, err := signer.New(rt, signerwasm.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { sg.Close() })
+			k, err := keys.Master(master, "", 0, sg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -62,15 +69,15 @@ func each(t *testing.T, f func(t *testing.T, x *fixture)) {
 }
 
 func (x *fixture) identity(t *testing.T, handle string) *ec.PublicKey {
-	w, err := x.keys.Wallet(handle)
+	b, err := x.keys.Identity(handle)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := w.GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+	pk, err := ec.PublicKeyFromBytes(b)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return r.PublicKey
+	return pk
 }
 
 func random32() (r [auth.MessageNonceLen]byte) {

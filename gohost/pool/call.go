@@ -32,7 +32,9 @@ func (c *call) peers() kernel.Peers {
 	p := c.p
 	var ps kernel.Peers
 	if p.cfg.Wallet != nil {
-		ps.Wallet = func(frame []byte) ([]byte, error) { return p.cfg.Wallet(c.ctx, c.handle, frame), nil }
+		ps.Wallet = func(frame []byte, draw func(int) ([]byte, error)) ([]byte, error) {
+			return p.cfg.Wallet(c.ctx, c.handle, frame, draw)
+		}
 	}
 	if p.cfg.Chain != nil {
 		ps.ChainCheck = func(v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error) {

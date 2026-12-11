@@ -97,11 +97,7 @@ func (v *env) signAppWith(h string, rows []any, grants map[string]any) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	iw, err := v.h.Keys().Wallet(h)
-	if err != nil {
-		t.Fatal(err)
-	}
-	id, err := iw.GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+	id, err := v.h.Keys().Identity(h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +108,7 @@ func (v *env) signAppWith(h string, rows []any, grants map[string]any) []byte {
 		ok(w.Op("putblock", map[string]any{"cid": rawCID(wasm), "bytes": wasm}))
 		prog := put(map[string]any{"kind": "program", "name": "next", "app": "next", "code": map[string]any{"wasm": rawCID(wasm)}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
 		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
-		gen := map[string]any{"kind": "genesis", "identity": id.PublicKey.Compressed(), "handle": h, "routes": rows,
+		gen := map[string]any{"kind": "genesis", "identity": id, "handle": h, "routes": rows,
 			"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": []any{"signer"}}}
 		if grants != nil {
 			gen["grants"] = grants
@@ -129,7 +125,7 @@ func (v *env) signAppWith(h string, rows []any, grants map[string]any) []byte {
 		t.Fatal(err)
 	}
 	v.started = append(v.started, h)
-	return id.PublicKey.Compressed()
+	return id
 }
 
 // signedPost: a `signed` POST of body to path of the instance h (identity recipient) from a fresh key,

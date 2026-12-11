@@ -221,8 +221,9 @@ func TestRerunStatus(t *testing.T) {
 // kind store) — the kernel runs the step again in the same call, the wallet is asked again, and the
 // landed step's frame is the wallet's first answer, byte for byte — or fails (a disk error): that
 // due call answers the error, nothing of the step is reported, the thread stays due, and the due
-// service's call made again lands it once. For each
-// deterministic call: getPublicKey, createHMAC, createSignature, decrypt (encrypt: plan-ka-wallet B-1).
+// service's call made again lands it once. For each call a signing step makes: getPublicKey,
+// createHMAC, createSignature, decrypt, and encrypt (plan-ka-signer: its number the step's own draw,
+// so the run again draws the same number and answers the same bytes).
 func TestRerunAnswersAfterSave(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		for _, c := range []struct {
@@ -237,10 +238,13 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 				ik, client := newKey(t), newKey(t)
 				for name, frame := range keyRequests(t, ik, client) {
 					f := &faulty{Engine: mem.New()}
-					wl, asked := counted(t, ik)
+					wl, asked := counted(t, e, ik)
 					p, rec := newPool(t, e, f, Config{Size: 1, Wallet: wl})
 					makeSigner(t, p, "a", ik)
-					want := wl(context.Background(), "a", frame)
+					var want []byte
+					if name != "encrypt" {
+						want = answerOn(t, wl, frame)
+					}
 					asked.Store(0)
 					emits := len(rec.emits("a"))
 					f.set(c.fail(), nil)
@@ -271,6 +275,18 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 					}
 					if asked.Load() != wantAsked {
 						t.Fatalf("%s: the wallet was asked %d times", name, asked.Load())
+					}
+					if name == "encrypt" { // each run asked the wallet, drew the same number, answered the same bytes
+						answers, draws := asked.all()
+						if int64(len(answers)) != wantAsked || int64(len(draws)) != wantAsked {
+							t.Fatalf("encrypt: %d answers, %d draws", len(answers), len(draws))
+						}
+						for i := range answers {
+							if !bytes.Equal(answers[i], answers[0]) || !bytes.Equal(draws[i], draws[0]) {
+								t.Fatalf("encrypt: run %d answered %x (draw %x), the first %x (draw %x)", i, answers[i], draws[i], answers[0], draws[0])
+							}
+						}
+						want = answers[0]
 					}
 					d := doneOf(t, p, "a", lastStep(t, p, "a", st))
 					if string(d["frame"].([]byte)) != string(want) {

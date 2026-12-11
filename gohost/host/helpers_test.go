@@ -18,7 +18,6 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
-	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 
@@ -217,11 +216,7 @@ func (v *env) overlay(h string) {
 // serves only what root registered): claimed by a test key, its demo topics and lookup registered.
 func setUpDemo(t testing.TB, hst *Host, h string) {
 	t.Helper()
-	w, err := hst.Keys().Wallet(h)
-	if err != nil {
-		t.Fatal(err)
-	}
-	id, err := w.GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+	id, err := hst.Keys().Identity(h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +225,7 @@ func setUpDemo(t testing.TB, hst *Host, h string) {
 		hst.Front().ServeRecord(context.Background(), rw, h, 0, front.Record{Method: http.MethodPost, Path: path, Headers: hs, Body: body, Signature: sig})
 		return rw.Code, rw.Body.Bytes(), nil
 	}
-	if err := apptest.SetUpDemo(context.Background(), apptest.Root(t), id.PublicKey.Compressed(), send); err != nil {
+	if err := apptest.SetUpDemo(context.Background(), apptest.Root(t), id, send); err != nil {
 		t.Fatal(err)
 	}
 }

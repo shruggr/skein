@@ -98,7 +98,7 @@ func newMaker(t testing.TB, e *kernel.Engine, s store.Engine) (*Maker, *pool.Poo
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { p.Close() })
-	k, err := keys.Master(masterKey, "", 0)
+	k, err := keys.Master(masterKey, "", 0, nil) // identity keys only
 	if err != nil {
 		t.Fatal(err)
 	}

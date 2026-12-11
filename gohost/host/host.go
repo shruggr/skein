@@ -44,6 +44,8 @@ import (
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/keys"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/signer"
+	"github.com/shruggr/skein/gohost/signerwasm"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/pebble"
 	"github.com/shruggr/skein/gohost/tell"
@@ -158,6 +160,7 @@ type Host struct {
 	rt   engine.Runtime
 	eng  *kernel.Engine
 	au   *auth.Module
+	sg   *signer.Signer
 	ks   *keys.Keys
 	ses  *auth.Sessions
 	p    *pool.Pool
@@ -238,17 +241,21 @@ func (h *Host) start(ctx context.Context) error {
 		return fmt.Errorf("host: could not open %s (is another host running on this home?): %w", filepath.Join(c.Home, StoreDir), err)
 	}
 	h.st = st
-	// 3. The keys: the home's master key (made when absent), each instance's derived by the key name.
+	// 3. The engine; the keys: the home's master key (made when absent), each instance's derived by
+	// the key name, its frames answered by skein's signer (plan-ka-signer) on the same engine.
 	root, err := keys.MasterKeyFile(c.Home)
 	if err != nil {
 		return fmt.Errorf("host: the master key: %w", err)
 	}
-	if h.ks, err = keys.Master(root, c.KeyName, 0); err != nil {
+	h.rt = c.Runtime()
+	if h.sg, err = signer.New(h.rt, signerwasm.Bytes()); err != nil {
+		return err
+	}
+	if h.ks, err = keys.Master(root, c.KeyName, 0, h.sg); err != nil {
 		return fmt.Errorf("host: the key name %q: %w", c.KeyName, err)
 	}
 	// 4. The kernel, and the fuel compiler this host has (skein's: the one the kernel declares in an
 	// instance's first step).
-	h.rt = c.Runtime()
 	if h.eng, err = kernel.NewEngine(h.rt, kernelwasm.Bytes(), fuelwasm.Bytes()); err != nil {
 		return err
 	}
@@ -468,6 +475,9 @@ func (h *Host) close() error {
 	}
 	if h.au != nil {
 		errs = append(errs, h.au.Close())
+	}
+	if h.sg != nil {
+		errs = append(errs, h.sg.Close())
 	}
 	if h.svc != nil {
 		errs = append(errs, h.svc.Close())

@@ -159,7 +159,9 @@ pub const Peers = struct {
     ctx: *anyopaque,
     /// A BRC-100 wire frame to the instance wallet → its result frame: at CHECK the brc104 scheme's
     /// one key lookup (the sender's derived key; the kernel verifies the signature itself), and a
-    /// signing thread's one step (kernel.sign: a program's key work, design 6). An error here is the
+    /// signing thread's one step (kernel.sign: a program's key work, design 6). During the signing
+    /// step's call the wallet may ask the kernel for the next draw of that step's stream (`draw`,
+    /// `drawing`; wasm.zig `skein_draw`): encrypt's number (plan-ka-signer 3). An error here is the
     /// host's (it has no wallet for the instance): the call fails, nothing is written.
     wallet: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, frame: []const u8) anyerror![]u8 = null,
     say: ?*const fn (ctx: *anyopaque, line: []const u8) void = null,
@@ -261,7 +263,6 @@ pub const Runtime = struct {
     /// The step running made a chain call (`submit`, its in-VM callees' included): its frame holds a
     /// chain half on the host (plan-ka-chain 8), dropped if the step ends failed (step).
     chain_called: bool = false,
-
     /// The random stream of the step whose wallet call is in progress (plan-ka-signer 3): set by the
     /// signing step around its one wallet call, null at any other time. During that call the host's
     /// wallet may ask the kernel for the next draw of it (`draw`; wasm.zig `skein_draw`) — the one

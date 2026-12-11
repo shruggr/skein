@@ -92,11 +92,7 @@ func (h *Host) Reject(ctx context.Context, txid chainhash.Hash, reason string) (
 	if err != nil {
 		return 0, nil, err
 	}
-	iw, err := h.ks.Wallet(ChainInstance)
-	if err != nil {
-		return 0, nil, err
-	}
-	id, err := iw.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+	id, err := h.ks.Identity(ChainInstance)
 	if err != nil {
 		return 0, nil, fmt.Errorf("the chain instance's identity key: %w", err)
 	}
@@ -105,7 +101,7 @@ func (h *Host) Reject(ctx context.Context, txid chainhash.Hash, reason string) (
 		return 0, nil, err
 	}
 	rec := front.Record{Method: http.MethodPost, Path: RejectPath, Headers: map[string]string{"content-type": "application/cbor"}, Body: body}
-	if rec.Signature, err = signed.Signature(ctx, w, id.PublicKey.Compressed(), rec.Payload()); err != nil {
+	if rec.Signature, err = signed.Signature(ctx, w, id, rec.Payload()); err != nil {
 		return 0, nil, fmt.Errorf("signing the rejection: %w", err)
 	}
 	rw := httptest.NewRecorder()

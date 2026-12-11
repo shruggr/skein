@@ -230,15 +230,11 @@ func serveTo(h *host.Host, handle string) apptest.Send {
 
 // identity: instance h's identity key (33 bytes).
 func (e *env) identity(h string) []byte {
-	w, err := e.h.Keys().Wallet(h)
+	pk, err := e.h.Keys().Identity(h)
 	if err != nil {
 		panic(err)
 	}
-	r, err := w.GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{IdentityKey: true}, "")
-	if err != nil {
-		panic(err)
-	}
-	return r.PublicKey.Compressed()
+	return pk
 }
 
 // ------------------------------------------------------------------ HTTP

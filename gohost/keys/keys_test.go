@@ -17,7 +17,33 @@ import (
 	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/bsv-blockchain/go-sdk/wallet/serializer"
 	"github.com/bsv-blockchain/go-sdk/wallet/substrates"
+
+	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/signer"
+	"github.com/shruggr/skein/gohost/signerwasm"
 )
+
+// testSigner: skein's signer (the module the host runs) on the first engine backend, one for the
+// package's tests.
+var (
+	signerOnce sync.Once
+	theSigner  *signer.Signer
+	signerErr  error
+)
+
+func testSigner(t testing.TB) *signer.Signer {
+	t.Helper()
+	signerOnce.Do(func() { theSigner, signerErr = signer.New(enginetest.Backends()[0].New(), signerwasm.Bytes()) })
+	if signerErr != nil {
+		t.Fatal(signerErr)
+	}
+	return theSigner
+}
+
+// aDraw: a kernel's draw stood in: n bytes of b.
+func aDraw(b byte) func(int) ([]byte, error) {
+	return func(n int) ([]byte, error) { return bytes.Repeat([]byte{b}, n), nil }
+}
 
 func key(t testing.TB, b string) *ec.PrivateKey {
 	t.Helper()
@@ -31,7 +57,7 @@ func key(t testing.TB, b string) *ec.PrivateKey {
 // mkKeys: Master, its error a test failure.
 func mkKeys(t testing.TB, m *ec.PrivateKey, name string, cacheSize int) *Keys {
 	t.Helper()
-	k, err := Master(m, name, cacheSize)
+	k, err := Master(m, name, cacheSize, testSigner(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,15 +73,16 @@ func unhex(t testing.TB, s string) []byte {
 	return b
 }
 
-// wire is the kernel's side of the `wallet` request for one instance: go-sdk's transceiver over it
-// writes the request frames and reads the answers, so a test writes no frame of its own.
+// wire is the kernel's side of the `wallet` request for one instance (Call, with a draw stood in):
+// go-sdk's transceiver over it writes the request frames and reads the answers, so a test writes no
+// frame of its own.
 type wire struct {
 	k      *Keys
 	handle string
 }
 
 func (w wire) TransmitToWallet(ctx context.Context, frame []byte) ([]byte, error) {
-	return w.k.Answer(ctx, w.handle, frame), nil
+	return w.k.Call(ctx, w.handle, frame, aDraw(7))
 }
 
 func client(k *Keys, handle string) *substrates.WalletWireTransceiver {
@@ -64,15 +91,21 @@ func client(k *Keys, handle string) *substrates.WalletWireTransceiver {
 
 func identity(t testing.TB, k *Keys, handle string) []byte {
 	t.Helper()
-	w, err := k.Wallet(handle)
+	id, err := k.Identity(handle)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := w.GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+	return id
+}
+
+// answer: Answer, its error a test failure.
+func answer(t testing.TB, k *Keys, handle string, frame []byte) []byte {
+	t.Helper()
+	a, err := k.Answer(context.Background(), handle, frame)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return r.PublicKey.Compressed()
+	return a
 }
 
 // wantRefused: a non-zero error frame, go-sdk's layout, code 1.
@@ -123,12 +156,13 @@ func TestSharedName(t *testing.T) {
 	if !bytes.Equal(identity(t, mkKeys(t, m, "", 0), "exchange"), want.PubKey().Compressed()) {
 		t.Fatal("the default (each handle) is not the same derivation")
 	}
-	if _, err := Master(m, strings.Repeat("x", 801), 0); err == nil {
+	if _, err := Master(m, strings.Repeat("x", 801), 0, nil); err == nil {
 		t.Fatal("a name over 800 bytes: want go-sdk's refusal")
 	}
 }
 
-// All seven calls the kernel lets through (8, 11-16), through the wire both ways.
+// All seven calls the kernel lets through (8, 11-16), through the wire both ways (skein's signer
+// answering, go-sdk's client asking).
 func TestSevenCallsThroughTheWire(t *testing.T) {
 	ctx := context.Background()
 	k := mkKeys(t, key(t, "11"), "", 0)
@@ -195,7 +229,7 @@ func TestKernelFrames(t *testing.T) {
 	}
 	// The kernel asks the instance's wallet for the client's derived key: 0, then the 33-byte key
 	// (brc100.publicKeyOf) …
-	a := inst.Answer(ctx, "ov", unhex(t, kernelPublicKey))
+	a := answer(t, inst, "ov", unhex(t, kernelPublicKey))
 	if len(a) != 34 || a[0] != 0 {
 		t.Fatalf("getPublicKey: %x", a)
 	}
@@ -238,13 +272,13 @@ func TestRefusals(t *testing.T) {
 	ctx := context.Background()
 	k := mkKeys(t, key(t, "11"), "", 0)
 	ok := unhex(t, "08000100ff00") // getPublicKey, the identity key
-	if a := k.Answer(ctx, "ov", ok); a[0] != 0 {
+	if a := answer(t, k, "ov", ok); a[0] != 0 {
 		t.Fatalf("identity key: %x", a)
 	}
-	wantRefused(t, "trailing byte", k.Answer(ctx, "ov", append(append([]byte{}, ok...), 0)))
-	wantRefused(t, "empty frame", k.Answer(ctx, "ov", nil))
-	// createSignature, protocol "ab": go-sdk's BRC-43 rule (5 characters or more)
-	wantRefused(t, "bad protocol", k.Answer(ctx, "ov", unhex(t, "0f0002026162016b0b00ff01016d00")))
+	wantRefused(t, "trailing byte", answer(t, k, "ov", append(append([]byte{}, ok...), 0)))
+	wantRefused(t, "empty frame", answer(t, k, "ov", nil))
+	// createSignature, protocol "ab": BRC-43's rule (5 characters or more)
+	wantRefused(t, "bad protocol", answer(t, k, "ov", unhex(t, "0f0002026162016b0b00ff01016d00")))
 	// a wrong HMAC and a wrong signature, through go-sdk's transceiver
 	c := client(k, "ov")
 	args := wallet.EncryptionArgs{ProtocolID: wallet.Protocol{SecurityLevel: 2, Protocol: "x proto"}, KeyID: "k", Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeSelf}}
@@ -260,12 +294,32 @@ func TestRefusals(t *testing.T) {
 	}
 }
 
+// A handle go-sdk derives no key for: no identity, and a frame for it is the host's fault (an error,
+// no answer).
 func TestBadHandle(t *testing.T) {
 	k := mkKeys(t, key(t, "11"), "", 0)
-	if _, err := k.Wallet(""); err == nil {
+	if _, err := k.Identity(""); err == nil {
 		t.Fatal("handle \"\": want an error (a key ID is 1 to 800 characters)")
 	}
-	wantRefused(t, "handle \"\"", k.Answer(context.Background(), "", unhex(t, "08000100ff00")))
+	if a, err := k.Answer(context.Background(), "", unhex(t, "08000100ff00")); err == nil {
+		t.Fatalf("handle \"\": answered %x", a)
+	}
+}
+
+// A Keys with no signer (the arc token's) answers no frame: every one is the host's fault, the
+// kernel's text for a host with no wallet; its identity keys are as any Keys'.
+func TestNoSigner(t *testing.T) {
+	m := key(t, "11")
+	k, err := Master(m, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, err := k.Call(context.Background(), "ov", unhex(t, "08000100ff00"), aDraw(1)); err == nil || err.Error() != "this host answers no wallet" {
+		t.Fatalf("%x %v", a, err)
+	}
+	if !bytes.Equal(identity(t, k, "ov"), identity(t, mkKeys(t, m, "", 0), "ov")) {
+		t.Fatal("the identity")
+	}
 }
 
 func TestCacheEviction(t *testing.T) {
@@ -277,10 +331,10 @@ func TestCacheEviction(t *testing.T) {
 		t.Fatalf("cache holds %d, want 2", n)
 	}
 	if k.cache.get("a") != nil {
-		t.Fatal("the least recently used wallet was kept")
+		t.Fatal("the least recently used key was kept")
 	}
 	if again := identity(t, k, "a"); !bytes.Equal(first, again) {
-		t.Fatal("a rebuilt wallet has another key")
+		t.Fatal("a key derived again is another key")
 	}
 	if n := k.cache.len(); n != 2 {
 		t.Fatalf("cache holds %d, want 2", n)
@@ -303,9 +357,9 @@ func TestConcurrent(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < 50; i++ {
 				h := fmt.Sprintf("h%d", (g+i)%8)
-				a := k.Answer(ctx, h, []byte{8, 0, 1, 0, 0xff, 0})
-				if !bytes.Equal(a, append([]byte{0}, ids[h]...)) {
-					errs <- fmt.Errorf("%s: %x", h, a)
+				a, err := k.Answer(ctx, h, []byte{8, 0, 1, 0, 0xff, 0})
+				if err != nil || !bytes.Equal(a, append([]byte{0}, ids[h]...)) {
+					errs <- fmt.Errorf("%s: %x %v", h, a, err)
 					return
 				}
 			}
@@ -406,10 +460,11 @@ func TestNodeAndProviderKeys(t *testing.T) {
 }
 
 // Under a shared name the host's node key is the name's key's host service key `libp2p` ([2, "skein
-// provider"] `libp2p`, self); the one wallet — go-sdk's over the name's key, as Wallet gives
-// it and as the kernel's `wallet` request reaches it — answers getPublicKey([2, "skein instance"],
-// "libp2p:<handle>", self) with it, whatever the handle; every other getPublicKey is go-sdk's (the
-// identity is the name's key; another key ID, protocol or counterparty derives as usual).
+// provider"] `libp2p`, self); the instances' wallet — skein's signer over the name's key, handed the
+// node key's public half, as the kernel's `wallet` request reaches it — answers getPublicKey([2,
+// "skein instance"], "libp2p:<handle>", self or none) with it, whatever the handle; every other
+// getPublicKey is the derivation (the identity is the name's key; another key ID, protocol or
+// counterparty derives as usual); with no name, the lookup is the derivation.
 func TestSharedNamePeerKey(t *testing.T) {
 	mk, _ := ec.NewPrivateKey()
 	k := mkKeys(t, mk, "exchange", 0)
@@ -426,29 +481,21 @@ func TestSharedNamePeerKey(t *testing.T) {
 		t.Fatal("the node key is not the name's key's provider key `libp2p`")
 	}
 	for _, h := range []string{"ov", "tm"} {
-		w, _ := k.Wallet(h)
 		for _, cp := range []wallet.Counterparty{self, {}} {
-			r, err := w.GetPublicKey(ctx, peerArgs(h, cp), "")
+			r, err := client(k, h).GetPublicKey(ctx, peerArgs(h, cp), "")
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(r.PublicKey.Compressed(), want.PubKey().Compressed()) {
-				t.Fatalf("%s: the wallet's peer lookup", h)
+				t.Fatalf("%s: the kernel's wallet request's peer lookup", h)
 			}
-		}
-		r, err := client(k, h).GetPublicKey(ctx, peerArgs(h, self), "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(r.PublicKey.Compressed(), want.PubKey().Compressed()) {
-			t.Fatalf("%s: the kernel's wallet request's peer lookup", h)
 		}
 		if id := identity(t, k, h); !bytes.Equal(id, one.PubKey().Compressed()) {
 			t.Fatalf("%s: the identity is not the name's key", h)
 		}
 	}
-	// not a peer lookup: go-sdk's derivation (another counterparty; another key ID)
-	w, _ := k.Wallet("ov")
+	// not a peer lookup: the derivation (another counterparty; another key ID)
+	w := client(k, "ov")
 	anyone := peerArgs("ov", wallet.Counterparty{Type: wallet.CounterpartyTypeAnyone})
 	r, err := w.GetPublicKey(ctx, anyone, "")
 	if err != nil {
@@ -466,6 +513,12 @@ func TestSharedNamePeerKey(t *testing.T) {
 	d, _ := wallet.NewKeyDeriver(one).DerivePublicKey(other.ProtocolID, other.KeyID, self, true)
 	if !bytes.Equal(r.PublicKey.Compressed(), d.Compressed()) {
 		t.Fatal("another key ID: not go-sdk's derivation")
+	}
+	// no name: the lookup is the derivation by the handle's key, not the node key
+	nn := mkKeys(t, mk, "", 0)
+	r, err = client(nn, "ov").GetPublicKey(ctx, peerArgs("ov", self), "")
+	if err != nil || bytes.Equal(r.PublicKey.Compressed(), nn.NodeKey().PubKey().Compressed()) {
+		t.Fatalf("no name: the node key (%v)", err)
 	}
 	// with no name: the master's, not the name's
 	if bytes.Equal(mkKeys(t, mk, "", 0).NodeKey().Serialize(), want.Serialize()) {
@@ -495,22 +548,26 @@ func TestNodeKeyIsNoIdentity(t *testing.T) {
 	}
 }
 
-// Kernel-app stage 8: the kernel's key function answers the seven ProtoWallet calls (8, 11-16), each
-// as Answer does; any other call (the linkage reveals 9 and 10, an action call) and an empty frame
-// get an error frame.
+// Kernel-app stage 8, plan-ka-signer: the kernel's key function answers the seven ProtoWallet calls
+// (8, 11-16) through skein's signer — each as Answer does (encrypt aside: Answer has no kernel to draw
+// from, and answers its error frame); encrypt's bytes are the same for the same draw and differ for
+// another; the verify calls answer the 0 alone; any other call (the linkage reveals 9 and 10, an
+// action call) and an empty frame get an error frame; a draw that fails is the host's fault.
 func TestCallTheSevenOnly(t *testing.T) {
 	ctx := context.Background()
-	k := mkKeys(t, key(t, "11"), "", 0)
+	m := key(t, "11")
+	k := mkKeys(t, m, "", 0)
 	id := identity(t, k, "ov")
 	frame := append([]byte{8, 0, 1}, 0xff, 0xff, 0) // identityKey: privileged none, no reason, seekPermission false
-	ans := k.Call(ctx, "ov", frame)
-	if len(ans) != 34 || ans[0] != 0 || !bytes.Equal(ans[1:], id) {
-		t.Fatalf("getPublicKey: %x", ans)
+	ans, err := k.Call(ctx, "ov", frame, nil)
+	if err != nil || len(ans) != 34 || ans[0] != 0 || !bytes.Equal(ans[1:], id) {
+		t.Fatalf("getPublicKey: %x %v", ans, err)
 	}
-	if !bytes.Equal(ans, k.Answer(ctx, "ov", frame)) {
+	if !bytes.Equal(ans, answer(t, k, "ov", frame)) {
 		t.Fatal("Call and Answer differ on getPublicKey")
 	}
-	w, err := k.Wallet("ov")
+	ik, _ := wallet.NewKeyDeriver(m).DerivePrivateKey(wallet.Protocol{SecurityLevel: 2, Protocol: "skein instance"}, "ov", wallet.Counterparty{Type: wallet.CounterpartyTypeSelf})
+	w, err := wallet.NewCompletedProtoWallet(ik) // go-sdk over the instance's key: the oracle
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -549,17 +606,50 @@ func TestCallTheSevenOnly(t *testing.T) {
 	put("createSignature", substrates.CallCreateSignature, f, err)
 	f, err = serializer.SerializeVerifySignatureArgs(&wallet.VerifySignatureArgs{EncryptionArgs: enc, Data: data, Signature: sig.Signature})
 	put("verifySignature", substrates.CallVerifySignature, f, err)
+	oracle := substrates.NewWalletWireProcessor(w)
 	for name, fr := range frames {
-		got := k.Call(ctx, "ov", fr)
-		if len(got) == 0 || got[0] != 0 {
-			t.Fatalf("%s: not answered: %x", name, got)
+		got, err := k.Call(ctx, "ov", fr, aDraw(5))
+		if err != nil || len(got) == 0 || got[0] != 0 {
+			t.Fatalf("%s: not answered: %x %v", name, got, err)
 		}
-		if name != "encrypt" && !bytes.Equal(got, k.Answer(ctx, "ov", fr)) { // encrypt draws its own IV
+		if name == "encrypt" {
+			again, _ := k.Call(ctx, "ov", fr, aDraw(5))
+			other, _ := k.Call(ctx, "ov", fr, aDraw(6))
+			if !bytes.Equal(got, again) || bytes.Equal(got, other) {
+				t.Fatal("encrypt: not the draw's bytes")
+			}
+			back, err := w.Decrypt(ctx, wallet.DecryptArgs{EncryptionArgs: enc, Ciphertext: got[1:]}, "")
+			if err != nil || !bytes.Equal(back.Plaintext, data) {
+				t.Fatalf("encrypt: go-sdk decrypts %v %v", back, err)
+			}
+			wantRefused(t, "encrypt with no draw", answer(t, k, "ov", fr))
+			if _, err := k.Call(ctx, "ov", fr, func(int) ([]byte, error) { return nil, errors.New("the draw failed") }); err == nil {
+				t.Fatal("a failing draw: no error")
+			}
+			continue
+		}
+		if !bytes.Equal(got, answer(t, k, "ov", fr)) {
 			t.Fatalf("%s: Call and Answer differ", name)
+		}
+		if want, _ := oracle.TransmitToWallet(ctx, fr); !bytes.Equal(got, want) {
+			t.Fatalf("%s: %x, go-sdk %x", name, got, want)
+		}
+	}
+	for _, name := range []string{"verifyHMAC", "verifySignature"} {
+		if got, _ := k.Call(ctx, "ov", frames[name], nil); !bytes.Equal(got, []byte{0}) {
+			t.Fatalf("%s: %x, want the 0 alone", name, got)
 		}
 	}
 	for _, code := range []byte{9, 10, 1, 2} {
-		wantRefused(t, fmt.Sprintf("call %d", code), k.Call(ctx, "ov", []byte{code, 0}))
+		got, err := k.Call(ctx, "ov", []byte{code, 0}, aDraw(5))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantRefused(t, fmt.Sprintf("call %d", code), got)
 	}
-	wantRefused(t, "an empty frame", k.Call(ctx, "ov", nil))
+	got, err := k.Call(ctx, "ov", nil, aDraw(5))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRefused(t, "an empty frame", got)
 }

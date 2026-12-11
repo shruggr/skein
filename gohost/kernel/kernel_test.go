@@ -557,7 +557,7 @@ func TestPeerRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	var seen []byte
-	k.peers.Wallet = func(f []byte) ([]byte, error) { seen = f; return []byte{9, 9}, nil }
+	k.peers.Wallet = func(f []byte, _ func(int) ([]byte, error)) ([]byte, error) { seen = f; return []byte{9, 9}, nil }
 	ans, err := k.request("wallet", dagcbor.MustEncode([]byte{1, 2, 3}))
 	if err != nil || !bytes.Equal(seen, []byte{1, 2, 3}) || !bytes.Equal(ans, dagcbor.MustEncode([]byte{9, 9})) {
 		t.Fatalf("%x %x %v", seen, ans, err)

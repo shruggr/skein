@@ -184,15 +184,11 @@ func TestInstanceCard(t *testing.T) {
 // mustIdentity: the identity key handle's wallet answers as, lower-case hex.
 func mustIdentity(t testing.TB, h *Host, handle string) string {
 	t.Helper()
-	w, err := h.Keys().Wallet(handle)
+	pk, err := h.Keys().Identity(handle)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pk, err := w.GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{IdentityKey: true}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return hex.EncodeToString(pk.PublicKey.Compressed())
+	return hex.EncodeToString(pk)
 }
 
 // BUILD-host-3 under a shared key name: every instance's card names the name's one key, and a signed

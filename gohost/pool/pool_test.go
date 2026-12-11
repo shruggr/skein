@@ -481,7 +481,7 @@ func TestGrantedWhileCancelling(t *testing.T) {
 func TestSavesInOrder(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		ik := newKey(t)
-		wl, _ := counted(t, ik)
+		wl, _ := counted(t, e, ik)
 		p, rec := newPool(t, e, mem.New(), Config{Size: 4, Wallet: wl})
 		makeInstance(t, p, "a")
 		before := len(rec.of("a"))

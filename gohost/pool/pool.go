@@ -57,9 +57,11 @@ type Config struct {
 	// back; 0: DefaultMaxMemory.
 	MaxMemory int
 	// Wallet answers the kernel's `wallet` request — its key work, asked mid-call: the seven
-	// ProtoWallet calls (keys.Keys.Call). Nil: the host has no wallet; a call that asks it fails
-	// (the host's fault), nothing written.
-	Wallet func(ctx context.Context, handle string, frame []byte) []byte
+	// ProtoWallet calls (keys.Keys.Call, skein's signer). draw is the asking kernel's own
+	// (kernel.Peers.Wallet): an encrypt's number. An error is the host's fault: the call fails,
+	// nothing written. Nil: the host has no wallet; a call that asks it fails (the host's fault),
+	// nothing written.
+	Wallet func(ctx context.Context, handle string, frame []byte, draw func(n int) ([]byte, error)) ([]byte, error)
 	// Chain: the host's half of the chain — its one host function, `chain.check` (the kernel's
 	// request of that name). Nil: "this host answers no chain".
 	Chain Chain

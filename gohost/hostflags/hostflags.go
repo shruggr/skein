@@ -218,7 +218,7 @@ func (r *Run) arcToken() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("the master key: %w", err)
 	}
-	ks, err := keys.Master(root, r.KeyName, 1)
+	ks, err := keys.Master(root, r.KeyName, 1, nil) // the host's own HMAC only: no instance frame
 	if err != nil {
 		return "", fmt.Errorf("the key name %q: %w", r.KeyName, err)
 	}

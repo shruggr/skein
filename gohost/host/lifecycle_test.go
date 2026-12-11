@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +13,6 @@ import (
 	"github.com/ipfs/go-cid"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
-	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/keys"
@@ -94,15 +94,11 @@ func TestStartHomes(t *testing.T) {
 		t.Fatal(err)
 	}
 	identity := func(k *keys.Keys) string {
-		w, err := k.Wallet("accounts")
+		pk, err := k.Identity("accounts")
 		if err != nil {
 			t.Fatal(err)
 		}
-		pk, err := w.GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{IdentityKey: true}, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return pk.PublicKey.ToDERHex()
+		return hex.EncodeToString(pk)
 	}
 	if got, want := identity(h.Keys()), identity(mustKeys(t, mk)); got != want {
 		t.Fatalf("the host's keys are not the brought key's: an instance's identity %s, want %s", got, want)
@@ -196,7 +192,7 @@ func TestRunFails(t *testing.T) {
 // mustKeys: the keys a home's master key gives with no key name.
 func mustKeys(t testing.TB, mk *ec.PrivateKey) *keys.Keys {
 	t.Helper()
-	k, err := keys.Master(mk, "", 0)
+	k, err := keys.Master(mk, "", 0, nil) // identity keys only
 	if err != nil {
 		t.Fatal(err)
 	}
