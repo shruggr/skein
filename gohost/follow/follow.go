@@ -62,6 +62,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/tell"
@@ -518,11 +519,11 @@ func (f *Follower) deliverOne(w *pool.Writer, j job) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if ref, ok := fs["refused"]; ok {
-		return refusalCode(ref), nil
+	if ref, ok := fs["response"]; ok {
+		return refusalCode(ref)
 	}
 	if _, ok := fs["ready"]; !ok {
-		return "", errors.New("check answered neither refused nor ready")
+		return "", errors.New("check answered neither a response nor ready")
 	}
 	cm, err := w.Commit(arrival, r)
 	if err != nil {
@@ -535,19 +536,22 @@ func (f *Follower) deliverOne(w *pool.Writer, j job) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if ref, ok := cf["refused"]; ok {
-		return refusalCode(ref), nil
+	if ref, ok := cf["response"]; ok {
+		return refusalCode(ref)
 	}
 	return "", nil
 }
 
-func refusalCode(raw dagcbor.Raw) string {
-	m, err := dagcbor.Map(raw)
+// refusalCode: a refusal's code, read from the kernel's JSON body ("?": a refusal with none).
+func refusalCode(raw dagcbor.Raw) (string, error) {
+	r, err := kernel.ParseResponse(raw)
 	if err != nil {
-		return "?"
+		return "", err
 	}
-	c, _ := m["code"].(string)
-	return c
+	if c := r.Code(); c != "" {
+		return c, nil
+	}
+	return "?", nil
 }
 
 func stamp(t time.Time) []any { return []any{t.Unix(), int64(t.Nanosecond())} }

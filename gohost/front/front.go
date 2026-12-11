@@ -336,8 +336,8 @@ func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h str
 		return
 	}
 	switch {
-	case fs["refused"] != nil:
-		f.refused(w, h, fs["refused"])
+	case fs["response"] != nil:
+		f.response(w, h, fs["response"])
 	case fs["read"] != nil:
 		f.read(w, h, fs["read"])
 	case fs["ready"] != nil:
@@ -345,7 +345,7 @@ func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h str
 	case fs["thread"] != nil:
 		f.follow(ctx, client, w, h, fs["thread"])
 	default:
-		f.defect(w, h, "the check's answer", fmt.Errorf("neither refused, read, ready nor thread"))
+		f.defect(w, h, "the check's answer", fmt.Errorf("neither a response, read, ready nor thread"))
 	}
 }
 
@@ -392,13 +392,14 @@ func (f *Front) defect(w http.ResponseWriter, h, what string, err error) {
 	writeError(w, http.StatusInternalServerError, "ERR_HOST", what+": the host could not read it")
 }
 
-func (f *Front) refused(w http.ResponseWriter, h string, raw dagcbor.Raw) {
-	ref, err := dagcbor.Map(raw)
+// response: an answer the kernel made (a refusal's body its JSON, D-11), written as it is.
+func (f *Front) response(w http.ResponseWriter, h string, raw dagcbor.Raw) {
+	m, err := dagcbor.Map(raw)
 	if err != nil {
-		f.defect(w, h, "a refusal", err)
+		f.defect(w, h, "a response", err)
 		return
 	}
-	writeRefusal(w, ref)
+	f.writeAnswer(w, m)
 }
 
 func (f *Front) read(w http.ResponseWriter, h string, raw dagcbor.Raw) {
@@ -440,8 +441,8 @@ func (f *Front) ready(ctx, client context.Context, w http.ResponseWriter, h stri
 		return
 	}
 	switch {
-	case fs["refused"] != nil:
-		f.refused(w, h, fs["refused"])
+	case fs["response"] != nil:
+		f.response(w, h, fs["response"])
 		return
 	case fs["read"] != nil: // a rerun's CHECK answered a read (the row's role changed under it)
 		f.read(w, h, fs["read"])
@@ -452,7 +453,7 @@ func (f *Front) ready(ctx, client context.Context, w http.ResponseWriter, h stri
 	}
 	cm, ok := committedOf(c.Reply)
 	if !ok {
-		f.defect(w, h, "the commit's answer", errors.New("neither committed nor refused"))
+		f.defect(w, h, "the commit's answer", errors.New("neither committed nor a response"))
 		return
 	}
 	// Kernel-app stage 3: the COMMIT ends at the commit step; the thread's answer comes by its due

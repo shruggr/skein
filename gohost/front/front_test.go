@@ -180,18 +180,9 @@ func TestWriteAnswer(t *testing.T) {
 	}
 }
 
-func TestWriteRefusal(t *testing.T) {
+// The host's own 202 (an await that timed out): the thread it names.
+func TestWriteAccepted(t *testing.T) {
 	w := httptest.NewRecorder()
-	writeRefusal(w, map[string]any{"status": int64(409), "code": "ERR_SPENT", "reason": "spent", "fuel": int64(3)})
-	if w.Code != 409 || w.Body.String() != `{"status":"error","code":"ERR_SPENT","description":"spent"}` || w.Header().Get("Content-Type") != "application/json" {
-		t.Fatalf("%d %s", w.Code, w.Body)
-	}
-	w = httptest.NewRecorder()
-	writeRefusal(w, map[string]any{"status": int64(404), "code": nil, "reason": "no row"})
-	if w.Code != 404 || w.Body.String() != `{"status":"error","description":"no row"}` {
-		t.Fatalf("%d %s", w.Code, w.Body)
-	}
-	w = httptest.NewRecorder()
 	c := testCID()
 	writeAccepted(w, "later", c)
 	var b map[string]any

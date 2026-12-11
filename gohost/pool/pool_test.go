@@ -36,7 +36,7 @@ func TestFlows(t *testing.T) {
 				}
 				// A refusal: no row.
 				f := asMap(t, ok(t)(c.Check(request("/nothing", nil))))
-				if asMap(t, f["refused"])["status"] != int64(404) {
+				if refusalIn(f)["status"] != int64(404) {
 					t.Fatalf("%v", f)
 				}
 				return nil

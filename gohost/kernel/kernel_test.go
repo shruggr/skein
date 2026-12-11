@@ -76,7 +76,7 @@ func TestGenesis(t *testing.T) {
 				t.Fatalf("routes %v", routes)
 			}
 			c := asMap(t, ok(t)(k.Check(map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "GET", "path": "/nothing", "query": "", "headers": map[string]any{}, "body": []byte{}}}, "time": []any{2, 0}})))
-			ref := asMap(t, c["refused"])
+			ref := refusalIn(c)
 			if ref["status"] != int64(404) || ref["code"] != "ERR_NOT_FOUND" {
 				t.Fatalf("check %v", c)
 			}

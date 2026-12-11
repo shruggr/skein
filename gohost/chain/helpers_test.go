@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -798,7 +799,7 @@ func (e *env) commitChecked(h string, x checked) (pool.Committed, error) {
 	return out, nil
 }
 
-// answerOf: an answer's {committed} and {refused}.
+// answerOf: an answer's {committed} and its refusal (refusalIn).
 func answerOf(r kernel.Reply) (committed, refused map[string]any) {
 	v, err := r.Value()
 	if err != nil {
@@ -806,7 +807,7 @@ func answerOf(r kernel.Reply) (committed, refused map[string]any) {
 	}
 	m, _ := v.(map[string]any)
 	committed, _ = m["committed"].(map[string]any)
-	refused, _ = m["refused"].(map[string]any)
+	refused = refusalIn(m)
 	return
 }
 
@@ -1003,4 +1004,23 @@ func memEqualsStore(t testing.TB, e *env) {
 	if err := chain.MemEqualsStore(e.s); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// refusalIn: the refusal an answer carries — its {response}, the kernel's JSON body
+// {"status":"error","code","description"} (D-11) — as {status, code?, reason}; nil: none.
+func refusalIn(m map[string]any) map[string]any {
+	r, ok := m["response"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	var b struct{ Status, Code, Description string }
+	body, _ := r["body"].([]byte)
+	if json.Unmarshal(body, &b) != nil || b.Status != "error" {
+		return nil
+	}
+	out := map[string]any{"status": r["status"], "reason": b.Description}
+	if b.Code != "" {
+		out["code"] = b.Code
+	}
+	return out
 }

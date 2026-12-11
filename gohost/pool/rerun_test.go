@@ -132,7 +132,7 @@ func TestRerunStore(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ref := asMap(t, asMap(t, mustDecode(t, cb.Reply.OK))["refused"])
+			ref := refusalIn(asMap(t, mustDecode(t, cb.Reply.OK)))
 			if cb.Reruns != 1 || ref["code"] != "ERR_SPENT" || !strings.Contains(ref["reason"].(string), a.TxID().String()) {
 				t.Fatalf("%d reruns: %v", cb.Reruns, ref)
 			}

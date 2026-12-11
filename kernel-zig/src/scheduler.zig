@@ -233,14 +233,13 @@ pub const Refusal = struct {
     principal: ?[]const u8 = null,
     fuel: u64 = 0,
 
-    pub fn value(x: Refusal, a: std.mem.Allocator) !Value {
-        var m = cbor.MapBuilder.init(a);
-        try m.put("status", cbor.int(x.status));
-        try m.put("code", cbor.optStr(x.code));
-        try m.put("reason", cbor.string(x.reason));
-        if (x.principal) |p| try m.put("principal", .{ .bytes = p });
-        try m.put("fuel", cbor.int(x.fuel));
-        return m.value();
+    /// The refusal as its client is answered (D-11: the kernel renders the body of every refusal it
+    /// answers): status, type application/json, no headers, body the JSON bytes
+    /// {"status":"error","code":<code>,"description":<reason>} (`code` left out when there is none).
+    pub fn response(x: Refusal, a: std.mem.Allocator) !Answer {
+        const code = if (x.code) |c| try std.fmt.allocPrint(a, "\"code\":{s},", .{try json.quoted(a, c)}) else "";
+        const body = try std.fmt.allocPrint(a, "{{\"status\":\"error\",{s}\"description\":{s}}}", .{ code, try json.quoted(a, x.reason) });
+        return .{ .status = x.status, .type = "application/json", .headers = .{ .map = &.{} }, .body = body };
     }
 };
 
@@ -1824,7 +1823,7 @@ pub const Runtime = struct {
     /// step `kernel.<op>` decides: what the state decides (kernelOpState) read again over the state
     /// the step reads, before anything is stated (each read a condition of its write: a write that
     /// lost a read is refused and the step runs again) — refused, it states nothing and ends done
-    /// with that same refusal as its client's answer (refusalAnswer); else it performs the operation
+    /// with that same refusal as its client's answer (Refusal.response); else it performs the operation
     /// under the entry and ends done with the answer. What can fail comes first — the reads,
     /// the step's statements (a head, a grant, the claim: `said`), the answer (kernelOp) and its
     /// end; nothing is written directly. The body is the
@@ -1860,14 +1859,6 @@ pub const Runtime = struct {
         var m = cbor.MapBuilder.init(a);
         try m.put("done", done);
         return .{ .status = 200, .type = "application/cbor", .body = try cbor.encode(a, m.value()) };
-    }
-
-    /// A refusal as its client is answered (status, code, reason): the body the host answers a
-    /// CHECK refusal with (gohost/front/reply.go writeRefusal: JSON {status: "error", code,
-    /// description}), so a refusal made in the operation's step reads as the same refusal.
-    fn refusalAnswer(a: std.mem.Allocator, status: i128, code: []const u8, reason: []const u8) !Answer {
-        const body = try std.fmt.allocPrint(a, "{{\"status\":\"error\",\"code\":{s},\"description\":{s}}}", .{ try json.quoted(a, code), try json.quoted(a, reason) });
-        return .{ .status = status, .type = "application/json", .body = body };
     }
 
     /// A rejection's answer, {txid, reason} (its body, checked at CHECK).
@@ -2242,7 +2233,7 @@ pub const Runtime = struct {
         const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
         if (try kernelOpState(a, rt.store, op, body, said.pending())) |why| {
             rt.say("{s} kernel {s} → refused: {s}", .{ short(a, thread), op, why });
-            return .{ .end = try rt.doneEnd(a, try (try refusalAnswer(a, 400, "ERR_KERNEL_OP", why)).value(a)) };
+            return .{ .end = try rt.doneEnd(a, try (try refusal(400, "ERR_KERNEL_OP", why).response(a)).value(a)) };
         }
         const done = try rt.kernelOp(a, op, payload, Value.bytesOf(door.get("principal")), admitting, row, &said);
         const end = try rt.doneEnd(a, try (try kernelAnswer(a, done)).value(a));
@@ -3974,15 +3965,15 @@ fn lastLine(a: std.mem.Allocator, stderr: []const u8, code: i32) []const u8 {
     return if (t.len > 0) t else std.fmt.allocPrint(a, "exit {d}", .{code}) catch "failed";
 }
 
-/// A CHECK's outcome as the host frame's value: {refused: {status, code?, reason, principal?,
-/// fuel}} | {ready: <the READY package>} | {read: {answer: {status, type?, headers?, body}, fuel,
+/// A CHECK's outcome as the host frame's value: {response: {status, type, headers, body}} (a
+/// refusal, its body rendered by the kernel: Refusal.response) | {ready: <the READY package>} | {read: {answer: {status, type?, headers?, body}, fuel,
 /// principal?}} | {thread: <the request's thread, there already: follow it>}. An invalid arrival is
 /// the frame's error (null here).
 pub fn checkOutValue(a: std.mem.Allocator, out: Runtime.CheckOut) !?Value {
     var m = cbor.MapBuilder.init(a);
     switch (out) {
         .invalid => return null,
-        .refused => |r| try m.put("refused", try r.value(a)),
+        .refused => |r| try m.put("response", try (try r.response(a)).value(a)),
         .ready => |v| try m.put("ready", v),
         .thread => |t| try m.put("thread", cbor.cidv(t)),
         .read => |r| {
@@ -3998,14 +3989,14 @@ pub fn checkOutValue(a: std.mem.Allocator, out: Runtime.CheckOut) !?Value {
 
 /// A COMMIT's outcome as the host frame's value: {committed: {state, thread?}} (the thread the
 /// admitting step opened and its state; an answer to a waiting thread opened none: no thread) |
-/// {refused: {status, code?, reason, principal?, fuel}} | {again: {kind: "store"}} (design 2b-2,
+/// {response: {status, type, headers, body}} (a refusal: Refusal.response) | {again: {kind: "store"}} (design 2b-2,
 /// nothing written: a condition lost, check the arrival again, then commit) | {thread: <the
 /// request's thread, there already: nothing written, follow it>}. An invalid READY is the frame's error.
 pub fn commitOutValue(a: std.mem.Allocator, out: Runtime.CommitOut) !?Value {
     var m = cbor.MapBuilder.init(a);
     switch (out) {
         .invalid, .failed => return null,
-        .refused => |r| try m.put("refused", try r.value(a)),
+        .refused => |r| try m.put("response", try (try r.response(a)).value(a)),
         .thread => |t| try m.put("thread", cbor.cidv(t)),
         .again => |k| {
             var x = cbor.MapBuilder.init(a);

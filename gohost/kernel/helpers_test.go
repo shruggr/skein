@@ -3,6 +3,7 @@ package kernel
 import (
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -302,4 +303,23 @@ func bootArgs(image []any, apps map[string]any, handle string) []byte {
 // dueArg: the `due` op's argument, {thread, time} (the host's clock for the call).
 func dueArg(thread cid.Cid) map[string]any {
 	return map[string]any{"thread": thread, "time": []any{time.Now().Unix(), int64(time.Now().Nanosecond())}}
+}
+
+// refusalIn: the refusal an answer carries — its {response}, the kernel's JSON body
+// {"status":"error","code","description"} (D-11) — as {status, code?, reason}; nil: none.
+func refusalIn(m map[string]any) map[string]any {
+	r, ok := m["response"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	var b struct{ Status, Code, Description string }
+	body, _ := r["body"].([]byte)
+	if json.Unmarshal(body, &b) != nil || b.Status != "error" {
+		return nil
+	}
+	out := map[string]any{"status": r["status"], "reason": b.Description}
+	if b.Code != "" {
+		out["code"] = b.Code
+	}
+	return out
 }

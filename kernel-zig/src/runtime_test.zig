@@ -1518,6 +1518,21 @@ test "skein next: a refusal writes nothing — no entry, no block the check put"
     try testing.expectEqual(blocks, w.mem.blocks.count());
 }
 
+test "D-11: a refusal is answered with the body the kernel renders — {\"status\":\"error\",\"code\",\"description\"}, JSON, no code when it has none" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const out = (try scheduler.checkOutValue(a, try w.check(try plain(a, "/refused", "x")))).?;
+    const resp = out.get("response").?;
+    try testing.expectEqual(@as(i128, 418), Value.intOf(resp.get("status")).?);
+    try testing.expectEqualStrings("application/json", Value.str(resp.get("type")).?);
+    try testing.expectEqual(@as(usize, 0), resp.get("headers").?.map.len);
+    const body = Value.bytesOf(resp.get("body")).?;
+    try testing.expect(std.mem.startsWith(u8, body, "{\"status\":\"error\",\"code\":\"ERR_NO\",\"description\":"));
+    const quoted = try (scheduler.Refusal{ .status = 404, .reason = "no \"row\"\n" }).response(a);
+    try testing.expectEqualStrings("{\"status\":\"error\",\"description\":\"no \\\"row\\\"\\n\"}", quoted.body);
+}
+
 test "skein next: the role gate on the row — anyone, user, root and <app>.<role>, no root bypass" {
     const w = try world(true);
     defer w.deinit();
@@ -2783,13 +2798,13 @@ test "WP-K1: one kernel opened on X, closed, opened on Y, closed, opened on Z �
     // What differs between the instances shows: X reads /read/x and admits root on /root; Y has no such rows.
     const ok_x = try cbor.decode(a, pooled[0][0]);
     try testing.expect(ok_x.get("read") != null);
-    try testing.expectEqual(@as(i128, 404), Value.intOf((try cbor.decode(a, pooled[1][0])).get("refused").?.get("status")).?);
+    try testing.expectEqual(@as(i128, 404), Value.intOf((try cbor.decode(a, pooled[1][0])).get("response").?.get("status")).?);
     try testing.expect((try cbor.decode(a, pooled[0][1])).get("ready") != null);
-    try testing.expectEqual(@as(i128, 404), Value.intOf((try cbor.decode(a, pooled[1][1])).get("refused").?.get("status")).?);
+    try testing.expectEqual(@as(i128, 404), Value.intOf((try cbor.decode(a, pooled[1][1])).get("response").?.get("status")).?);
     // /proven runs the module: Y admits it (the cache hit), Z refuses it — the module is not in Z's store.
     try testing.expect((try cbor.decode(a, pooled[1][2])).get("ready") != null);
-    const zr = (try cbor.decode(a, pooled[2][2])).get("refused").?;
-    try testing.expect(std.mem.indexOf(u8, Value.str(zr.get("reason")).?, "module not in store") != null);
+    const zr = (try cbor.decode(a, pooled[2][2])).get("response").?;
+    try testing.expect(std.mem.indexOf(u8, Value.bytesOf(zr.get("body")).?, "module not in store") != null);
 }
 
 test "WP-K1: a view made at P while the writer commits past it — the view checks against P's routes, grants and kernel/unique facts (its snapshot); the view refuses every op that writes" {

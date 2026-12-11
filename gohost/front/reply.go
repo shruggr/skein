@@ -53,7 +53,7 @@ func (f *Front) writeAnswer(w http.ResponseWriter, ans map[string]any) {
 	w.Write(body)
 }
 
-// errorBody: the host's own errors and a kernel refusal, the shape the existing host answers its
+// errorBody: the host's own errors (a kernel refusal's body is the kernel's own, D-11), the shape the existing host answers its
 // clients with (src/host/brc104.ts:157-176, src/host/http-direct.test.ts:162).
 type errorBody struct {
 	Status      string `json:"status"`
@@ -80,18 +80,6 @@ func writeError(w http.ResponseWriter, status int, code, desc string) {
 }
 
 func writeHostError(w http.ResponseWriter, e *hostError) { writeError(w, e.status, e.code, e.desc) }
-
-// writeRefusal: a kernel refusal {status, code?, reason, principal?, fuel} as given.
-func writeRefusal(w http.ResponseWriter, ref map[string]any) {
-	status, _ := ref["status"].(int64)
-	code, _ := ref["code"].(string)
-	reason, _ := ref["reason"].(string)
-	if !validStatus(status) {
-		writeError(w, http.StatusInternalServerError, "ERR_HOST", fmt.Sprintf("a refusal with status %v: %s", ref["status"], reason))
-		return
-	}
-	writeError(w, int(status), code, reason)
-}
 
 func writeAccepted(w http.ResponseWriter, desc string, thread cid.Cid) {
 	b := acceptedBody{Status: "accepted", Description: desc}

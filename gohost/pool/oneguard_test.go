@@ -110,15 +110,14 @@ func landW(t testing.TB, c *call, w *Writer, arrival any, r kernel.Reply) Commit
 	return out
 }
 
-// refusedOf: the {refused} of an answer, or nil.
+// refusedOf: the refusal of an answer (refusalIn), or nil.
 func refusedOf(c Committed) map[string]any {
 	v, err := c.Reply.Value()
 	if err != nil {
 		return nil
 	}
 	m, _ := v.(map[string]any)
-	x, _ := m["refused"].(map[string]any)
-	return x
+	return refusalIn(m)
 }
 
 // admittedOf: the admitting step of thread th (its first settled step: the row of its first
@@ -482,7 +481,7 @@ func TestGuardIdenticalSignedRacing(t *testing.T) {
 			if err := p.View(context.Background(), "a", func(v *Call) (err error) { again, err = v.Check(arr); return err }); err != nil {
 				t.Fatal(err)
 			}
-			if ref := asMap(t, asMap(t, ok(t)(again, nil))["refused"]); ref["code"] != "ERR_REPLAYED" {
+			if ref := refusalIn(asMap(t, ok(t)(again, nil))); ref["code"] != "ERR_REPLAYED" {
 				t.Fatalf("%v", ref)
 			}
 		})
@@ -512,7 +511,7 @@ func TestGuardSecondClaimRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 			v, err := r.Value()
-			ref, _ := asMap(t, v)["refused"].(map[string]any)
+			ref := refusalIn(asMap(t, v))
 			if err != nil || ref == nil || ref["status"] != int64(404) || ref["code"] != "ERR_NOT_FOUND" {
 				t.Fatalf("the second claim's CHECK: %v %v", v, err)
 			}

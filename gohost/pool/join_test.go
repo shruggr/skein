@@ -121,7 +121,7 @@ func TestJoin(t *testing.T) {
 			}
 			// b's half read the output unspent; a spent it: b's write lost that condition (-3 →
 			// `again`), its CHECK ran again and the chain refused it, ERR_SPENT naming a.
-			ref := asMap(t, asMap(t, mustDecode(t, cb.Reply.OK))["refused"])
+			ref := refusalIn(asMap(t, mustDecode(t, cb.Reply.OK)))
 			if cb.Reruns != 1 || ref["status"] != int64(409) || ref["code"] != "ERR_SPENT" || !strings.Contains(ref["reason"].(string), a.TxID().String()) {
 				t.Fatalf("%d reruns: %v", cb.Reruns, ref)
 			}
@@ -160,7 +160,7 @@ func TestJoin(t *testing.T) {
 			// Now the chain holds a: a spend of the same output is refused at the CHECK.
 			if err := p.View(ctx, "ts", func(c *Call) error {
 				r := asMap(t, ok(t)(c.Check(request("/txstatus/submit", bb))))
-				if code := asMap(t, r["refused"])["code"]; code != "ERR_SPENT" {
+				if code := refusalIn(r)["code"]; code != "ERR_SPENT" {
 					t.Errorf("%v", r)
 				}
 				// The one read: the chain's fact of a, by the kernel.

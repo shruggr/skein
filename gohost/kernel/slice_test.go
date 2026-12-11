@@ -337,7 +337,7 @@ func TestSubmitAndFollow(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if ref := asMap(t, asMap(t, ok(t)(r, nil))["refused"]); ref["code"] != "ERR_SPENT" || !bytes.Contains([]byte(ref["reason"].(string)), []byte(a.TxID().String())) {
+			if ref := refusalIn(asMap(t, ok(t)(r, nil))); ref["code"] != "ERR_SPENT" || !bytes.Contains([]byte(ref["reason"].(string)), []byte(a.TxID().String())) {
 				t.Fatalf("%v", ref)
 			}
 			// Two READYs checked at one tip, reading different facts (two transactions): both written,
@@ -387,10 +387,10 @@ func TestSubmitAndFollow(t *testing.T) {
 				return nil
 			}
 			refused := func(m map[string]any) string {
-				if m == nil || m["refused"] == nil {
+				if refusalIn(m) == nil {
 					return ""
 				}
-				c, _ := asMap(t, m["refused"])["code"].(string)
+				c, _ := refusalIn(m)["code"].(string)
 				return c
 			}
 			open("ts")

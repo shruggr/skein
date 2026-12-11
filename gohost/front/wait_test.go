@@ -45,6 +45,7 @@ var waitRows = []any{
 	map[string]any{"kind": "request", "path": "/awaitthread", "role": "user", "handler": "next.main.awaitthread"},
 	map[string]any{"kind": "request", "path": "/awaitthread-open", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.awaitthread"},
 	map[string]any{"kind": "request", "path": "/selfwait", "role": "user", "handler": "next.main.selfwait"},
+	map[string]any{"kind": "request", "path": "/rooted", "role": "root", "handler": "next.main.handle"},
 }
 
 // failing: a store whose writers' batch commits fail while `fail` is above 0 and the
@@ -638,5 +639,29 @@ func TestSameRequestFollowsItsThread(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// A refusal is an answer the kernel made (D-11): its status, its type and its JSON body's bytes are
+// the kernel's, written unchanged — a signed request from a key that holds no root (403), an unsigned
+// one to a row that names a role (401), a path with no row (404, no code left out).
+func TestRefusalBodyFromKernel(t *testing.T) {
+	f, ik := waitFront(t, enginetest.Backends()[0])
+	stranger, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		w    *httptest.ResponseRecorder
+		code int
+		body string
+	}{
+		{serveRecord(f, signedRecord(t, stranger, ik, "/rooted", nil)), 403, `{"status":"error","code":"ERR_FORBIDDEN","description":"/rooted names role root, which the sender does not hold"}`},
+		{serve(f, "/rooted"), 401, `{"status":"error","code":"ERR_UNAUTHORIZED","description":"/rooted names role root: the request names no proven sender (sign it)"}`},
+		{serve(f, "/nowhere"), 404, `{"status":"error","code":"ERR_NOT_FOUND","description":"no row for this path"}`},
+	} {
+		if c.w.Code != c.code || c.w.Body.String() != c.body || c.w.Header().Get("Content-Type") != "application/json" {
+			t.Fatalf("%d %q %q", c.w.Code, c.w.Header().Get("Content-Type"), c.w.Body)
+		}
 	}
 }
