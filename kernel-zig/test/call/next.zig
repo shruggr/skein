@@ -69,6 +69,12 @@
 //!   twopings    D15: launches two `pinger`s (each states next/ping, the same record) and is done
 //!   rand        D3: draws 16 random bytes (fields), launches `child`, waits (method `rand2`); `rand2`
 //!               draws 16 more: answers {first, second}
+//!   twice       kernel-app stage 1: launches `child` on "go" twice in one step: answers {a, b} (the two)
+//!   again       kernel-app stage 1: launches `child` on "go", waits (method `again2`); `again2`
+//!               launches `child` on "go" again: answers {first, second} (the two)
+//!   signthen    kernel-app stage 1: signs the body (a BRC-100 frame), waits (method `drawlaunch`);
+//!               `drawlaunch` draws 16 random bytes and launches `child` on "go": answers {drawn,
+//!               launched}
 //!   selfwait    N9: signs the body (a BRC-100 frame), waits on it (method `self`); `self` waits on
 //!               the thread the answer's frame names (its result bytes: the test hands in this
 //!               thread's own id)
@@ -419,6 +425,20 @@ pub fn main() u8 {
         m.put("second", .{ .bytes = a.dupe(u8, &r) catch fail("oom") }) catch fail("oom");
         return answer(a, m.value());
     }
+    if (eql(u8, method, "again2")) {
+        var m = cbor.MapBuilder.init(a);
+        m.put("first", cbor.cidv(fields)) catch fail("oom");
+        m.put("second", cbor.cidv(launch(a, "main.child", cbor.string("go")))) catch fail("oom");
+        return answer(a, m.value());
+    }
+    if (eql(u8, method, "drawlaunch")) {
+        var r: [16]u8 = undefined;
+        if (std.os.wasi.random_get(&r, r.len) != .SUCCESS) fail("random");
+        var m = cbor.MapBuilder.init(a);
+        m.put("drawn", .{ .bytes = a.dupe(u8, &r) catch fail("oom") }) catch fail("oom");
+        m.put("launched", cbor.cidv(launch(a, "main.child", cbor.string("go")))) catch fail("oom");
+        return answer(a, m.value());
+    }
     if (eql(u8, method, "self")) {
         const o = outcomes(arr)[0];
         const v = o.get("value") orelse fail("self: the signing thread failed");
@@ -626,6 +646,20 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
         if (std.os.wasi.random_get(&r, r.len) != .SUCCESS) fail("random");
         const t = launch(a, "main.child", cbor.string("go"));
         return waitOn(a, a.dupe(u8, &r) catch fail("oom"), &.{t}, "rand2");
+    }
+    if (eql(u8, class, "twice")) {
+        var m = cbor.MapBuilder.init(a);
+        m.put("a", cbor.cidv(launch(a, "main.child", cbor.string("go")))) catch fail("oom");
+        m.put("b", cbor.cidv(launch(a, "main.child", cbor.string("go")))) catch fail("oom");
+        return answer(a, m.value());
+    }
+    if (eql(u8, class, "again")) {
+        const t = launch(a, "main.child", cbor.string("go"));
+        return waitOn(a, t, &.{t}, "again2");
+    }
+    if (eql(u8, class, "signthen")) {
+        const t = signFrame(a, path, body orelse fail("signthen: no body")) orelse fail("sign");
+        return waitOn(a, "", &.{t}, "drawlaunch");
     }
     if (eql(u8, class, "selfwait")) {
         const t = signFrame(a, path, body orelse fail("selfwait: no body")) orelse fail("sign");

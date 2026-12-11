@@ -1513,8 +1513,20 @@ pub const Runtime = struct {
     fn runDue(rt: *Runtime, a: std.mem.Allocator, due: Step) !void {
         const t = Value.cidOf(due.rec.get("thread")) orelse return error.BadStep;
         const ctx = try rt.ctxOf(a, due.rec);
+        const before = try rt.stepBefore(a, t, due.tick);
         try rt.step(a, t, ctx, null);
-        try rt.hear(a, ctx, due);
+        try rt.hear(a, ctx, due, before);
+    }
+
+    /// The step of thread `t` before its step at `tick` (its `kernel/thread/<t>` statements, in
+    /// order); null: that step is its first.
+    fn stepBefore(rt: *Runtime, a: std.mem.Allocator, t: []const u8, tick: i64) !?[]const u8 {
+        var before: ?[]const u8 = null;
+        for (try rt.store.events(a, .{ .name = try logm.threadFactName(a, t) })) |r| {
+            if (r.version.tick == tick) return before;
+            before = r.record;
+        }
+        return error.BadStep;
     }
 
     /// The entry a step ran under (its `in`).
@@ -2075,25 +2087,39 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ facts heard (0.5.2: on)
 
-    /// Design 2e: a fact stated in the instance: its content's CID, its name, its version.
-    const Fact = struct { cid: []const u8, name: []const u8, version: Version };
+    /// Design 2e: a fact stated in the instance: its content's CID, its name, and what caused a
+    /// thread it starts (kernel-app stage 1: the stating step and the statement's place in it).
+    const Fact = struct { cid: []const u8, name: []const u8, cause: Value };
 
     /// A step's statements heard (P-B: every one, alike): position 0 — `kernel/step` and
     /// `kernel/thread/<its thread>`, the step's record — then its `stated`, in order; each sets going
-    /// every subscription to its name (launchFor). A function of the record and the state, so a
-    /// replay steps the same threads.
-    fn hear(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, s: Step) !void {
+    /// every subscription to its name (launchFor), caused by the step (its thread and `before`, the
+    /// thread's step before it; null: its first) at the statement's place. A function of the record
+    /// and the state, so a replay steps the same threads.
+    fn hear(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, s: Step, before: ?[]const u8) !void {
         const t = Value.cidOf(s.rec.get("thread")) orelse return error.BadStep;
-        const v0 = Version{ .tick = s.tick, .i = 0 };
-        try rt.launchFor(a, ctx, .{ .cid = s.cid, .name = logm.STEP_FACT, .version = v0 });
-        try rt.launchFor(a, ctx, .{ .cid = s.cid, .name = try logm.threadFactName(a, t), .version = v0 });
+        const c0 = try causeValue(a, t, before, 0);
+        try rt.launchFor(a, ctx, .{ .cid = s.cid, .name = logm.STEP_FACT, .cause = c0 });
+        try rt.launchFor(a, ctx, .{ .cid = s.cid, .name = try logm.threadFactName(a, t), .cause = c0 });
         const st = s.rec.get("stated") orelse return;
         if (st != .array) return error.BadStep;
         for (st.array, 0..) |x, k| {
             if (rt.stopped) return;
             const it = logm.itemOf(x) orelse return error.BadStep;
-            try rt.launchFor(a, ctx, .{ .cid = it.value, .name = it.name, .version = .{ .tick = s.tick, .i = @intCast(k + 1) } });
+            try rt.launchFor(a, ctx, .{ .cid = it.value, .name = it.name, .cause = try causeValue(a, t, before, k + 1) });
         }
+    }
+
+    /// Kernel-app stage 1: what caused a thread a step starts — {thread: <the step's thread>,
+    /// step?: <that thread's step before it; absent for its first>, place: <the launch's index in
+    /// the step, or the statement's position>}. No tick, no entry: the same step started again
+    /// starts the same threads, wherever it lands.
+    fn causeValue(a: std.mem.Allocator, thread: []const u8, before: ?[]const u8, place: usize) !Value {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("thread", cbor.cidv(thread));
+        if (before) |b| try m.put("step", cbor.cidv(b));
+        try m.put("place", cbor.int(@as(i64, @intCast(place))));
+        return m.value();
     }
 
     /// Design 2e: every subscription to the fact's name (an `on` a step made, on.zig: a class
@@ -2109,24 +2135,24 @@ pub const Runtime = struct {
             };
             var arrival = cbor.MapBuilder.init(a);
             try arrival.put("firing", try firingLink(a, f.name, f.cid));
-            // D15: the opening names the version of the statement that fired it — two listings of
-            // one content under one entry (by one thread or two) are two threads.
-            const t = try rt.launchOne(a, ctx, prog, sub.func, arrival.value(), try storem.versionValue(a, f.version));
+            // D15: the opening names its cause, the statement that fired it (the stating step and
+            // its place) — two listings of one content (by one step or two) are two threads.
+            const t = try rt.launchOne(a, ctx, prog, sub.func, arrival.value(), f.cause);
             rt.say("event {s} {s} → {s}.{s} {s}", .{ f.name, short(a, f.cid), sub.app, sub.func, short(a, t) });
         }
     }
 
-    /// A thread of `prog`'s class `class` on `arrival` (links; `version`: the statement that fired
-    /// it) under the entry `ctx`, its opening put and its first step run — unless it is a thread
-    /// already (a `kernel/thread/<it>` statement: the same opening met again). Its opening's CID.
-    fn launchOne(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, prog: []const u8, class: []const u8, arrival: Value, version: ?Value) ![]const u8 {
+    /// A thread of `prog`'s class `class` on `arrival` (links; `cause`: the statement that fired
+    /// it, causeValue), its opening put and its first step run under the entry `ctx` — unless it is
+    /// a thread already (a `kernel/thread/<it>` statement: the same opening met again). Its
+    /// opening's CID.
+    fn launchOne(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, prog: []const u8, class: []const u8, arrival: Value, cause: Value) ![]const u8 {
         var o = cbor.MapBuilder.init(a);
         try o.put("kind", cbor.string("thread"));
         try o.put("program", cbor.cidv(prog));
         try o.put("class", cbor.string(class));
         try o.put("arrival", arrival);
-        if (version) |v| try o.put("version", v);
-        try o.put("input", cbor.cidv(ctx.cid));
+        try o.put("cause", cause);
         const t = try rt.store.put(a, o.value());
         try rt.runNew(a, t, ctx);
         return t;
@@ -2164,8 +2190,9 @@ pub const Runtime = struct {
         const k = arr.map[0];
         const is_request = std.mem.eql(u8, k.key, "request");
         if (!is_request and !std.mem.eql(u8, k.key, "firing")) return arr;
-        const input = Value.cidOf(o.get("input")) orelse return rt.failf(a, "the thread's origin names no input entry", .{});
-        const door = (try rt.getOrNotFound(a, input)).get("door") orelse @as(Value, .null);
+        // The door only of a thread that answers its entry (a request's; an event row's handler).
+        const answers = is_request or o.get("answers") != null;
+        const door: Value = if (!answers) .null else (try rt.getOrNotFound(a, Value.cidOf(o.get("input")) orelse return rt.failf(a, "the thread's origin names no input entry", .{}))).get("door") orelse .null;
         const no_passed = Value{ .array = &.{} };
         var m = cbor.MapBuilder.init(a);
         if (is_request) {
@@ -2181,7 +2208,7 @@ pub const Runtime = struct {
             const vc = Value.cidOf(fv.get("value")) orelse return rt.failf(a, "the thread's firing names no value", .{});
             try m.put("name", cbor.string(name));
             try m.put("record", rt.store.getOpt(a, vc) orelse .null);
-            try m.put("passed", if (o.get("answers") != null) door.get("passed") orelse no_passed else no_passed);
+            try m.put("passed", if (answers) door.get("passed") orelse no_passed else no_passed);
             try m.put("id", cbor.cidv(vc));
         }
         var out = cbor.MapBuilder.init(a);
@@ -2284,7 +2311,9 @@ pub const Runtime = struct {
         rt: *Runtime,
         a: std.mem.Allocator,
         origin: []const u8,
-        entry: []const u8,
+        /// The thread's step before this one (null: its first): with `origin`, what this step is —
+        /// its random's seed and the cause of what it launches.
+        before: ?[]const u8,
         at: i64,
         input: []const u8,
         clock: syscalls.ThreadClock = .{},
@@ -2386,7 +2415,7 @@ pub const Runtime = struct {
         const s = Step{ .cid = at.cid, .rec = r, .tick = at.tick };
         // What the step stated is heard (its subscriptions); what it launched runs (the launcher
         // does not wait for it); ended, its waiters continue.
-        try rt.hear(a, ctx, s);
+        try rt.hear(a, ctx, s, before);
         for (ran.launched) |c| {
             if (rt.stopped) return;
             try rt.runNew(a, c, ctx);
@@ -2496,7 +2525,7 @@ pub const Runtime = struct {
             .rt = rt,
             .a = a,
             .origin = origin,
-            .entry = ctx.cid,
+            .before = before,
             .at = at,
             .input = try cbor.encode(a, input.value()),
             .random = syscalls.Entropy.seeded(origin, before orelse ""),
@@ -2681,8 +2710,8 @@ pub const Runtime = struct {
     }
     /// `launch(class, value)` (the step model): a thread of `class` — a class of the launching
     /// program's app, "<class>" or "<role>.<class>" (on.zig handlerOf) — on `value` (dag-cbor), its
-    /// origin {kind: "thread", program, class, arrival: {launched: {value}}, launchedBy, input, at,
-    /// nonce}. It runs once this step is written; the launcher is not put into waiting (it names the
+    /// origin {kind: "thread", program, class, arrival: {launched: {value}}, cause: {thread, step?,
+    /// place}} (causeValue: this step and the launch's index in it). It runs once this step is written; the launcher is not put into waiting (it names the
     /// thread in its wait if it wants the outcome).
     fn hLaunch(imp: *program.Imports, class: []const u8, value: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
@@ -2703,9 +2732,7 @@ pub const Runtime = struct {
         try child.put("program", cbor.cidv(Value.cidOf(ps.?.get(h.role)).?));
         try child.put("class", cbor.string(try a.dupe(u8, h.func)));
         try child.put("arrival", arrival.value());
-        try child.put("launchedBy", cbor.cidv(st.origin));
-        try child.put("input", cbor.cidv(st.entry));
-        try child.put("nonce", cbor.string(try std.fmt.allocPrint(a, "{d}.{d}", .{ st.tick, st.launched.items.len })));
+        try child.put("cause", try causeValue(a, st.origin, st.before, st.launched.items.len));
         const c = cbor.cidOfValue(a, child.value()) catch return imp.failWith("launch: the value is not IPLD");
         try st.children.append(child.value());
         try st.launched.append(c);
@@ -3002,7 +3029,7 @@ pub const Runtime = struct {
     /// `sign(frame)` (design 6): key work is a launched thread. A BRC-100 request frame (8, 11, 12,
     /// 13, 15), from a program holding the `signer` service (the signer app) → the identity of the
     /// signing thread opened for it when this step ends: an origin {kind: "thread", sign: <the
-    /// frame>, launchedBy, input, at, nonce} — `sign` in place of a program, so no program runs. No
+    /// frame>, cause: {thread, step?, place}} — `sign` in place of a program, so no program runs. No
     /// answer in the step; the launcher waits on the thread. In an in-VM callee as in the thread's own
     /// program (one step, one list of launches).
     fn hSign(imp: *program.Imports, frame: []const u8) program.Err![]const u8 {
@@ -3013,9 +3040,7 @@ pub const Runtime = struct {
         var child = cbor.MapBuilder.init(a);
         try child.put("kind", cbor.string("thread"));
         try child.put("sign", .{ .bytes = try a.dupe(u8, frame) });
-        try child.put("launchedBy", cbor.cidv(st.origin));
-        try child.put("input", cbor.cidv(st.entry));
-        try child.put("nonce", cbor.string(try std.fmt.allocPrint(a, "{d}.{d}", .{ st.tick, st.launched.items.len })));
+        try child.put("cause", try causeValue(a, st.origin, st.before, st.launched.items.len));
         const c = cbor.cidOfValue(a, child.value()) catch return imp.failWith("the frame is not IPLD");
         try st.children.append(child.value());
         try st.launched.append(c);

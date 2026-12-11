@@ -43,8 +43,10 @@ arrival: {at, request | firing | launched | continuation}, self: {handle, identi
 every thread it names is at rest, with their outcomes in the wait's order (`continuation: {outcomes:
 [{value} | {failed: {kind, message}}]}`); `launch(class, value)` starts a thread whose `start` runs
 on `{launched: {value}}` once the launching step lands; `on(name, class)` starts the class on each
-later fact of that name (`{firing: {name, record, passed: [], id}}`; the thread's origin carries the
-stating statement's version `{tick, i}`). A subscription is a fact the step that called `on` / `off`
+later fact of that name (`{firing: {name, record, passed: [], id}}`; the thread's origin carries its
+cause `{thread, step?, place}` — the stating step's thread, that thread's step before it, and the
+statement's place in the step; a launched or signing thread's the launching step's and the launch's
+index — no tick, no entry). A subscription is a fact the step that called `on` / `off`
 stated: `kernel/on/<fact name, hex>/<app, hex>/<role, hex>/<fn, hex>`, content `{on: true}` or
 `{on: false}`, stated only when it changes the subscription (an `on` already on, an `off` not on,
 states nothing); the subscriptions to a name are the names under `kernel/on/<fact name, hex>/` whose
@@ -206,7 +208,7 @@ imports in `program.zig`):
   the content: a fact's version is the tick of the step that stated it and its position in that
   step — 0 the step's own record (under `kernel/step` and `kernel/thread/<id>`); 1, 2, … what the
   step stated, in order; `after` takes a version; the step's random is seeded by its thread
-  and the thread's step before it, a launched thread's nonce is `<tick>.<k>`. A step record lists what it
+  and the thread's step before it. A step record lists what it
   stated in `stated` as items `{name, value: <content link>}` in order (a name may repeat; the
   version's `i` is the position + 1; a name is listed again only when its latest in the step
   differs). The kernel's facts: `kernel/step` and `kernel/thread/<id>` (the step record),
@@ -441,8 +443,8 @@ A request entry (`{request: <record>, transport}`, `log.zig`) launches the
 transport's middleware as the request's thread (`scheduler.zig`
 `processRequest`, `middlewareOf`: the genesis's `middleware[transport]`,
 else its front door for `http`, `libp2p` and `local`), origin `{kind: "thread",
-program?, class?, arrival: {request: <link>} | {firing: {name, value: <link>}}, version? (an `on` thread's: the stating statement's
-`{tick, i}`), answers?, input: <entry>, at, nonce?}` (a kernel command's and the genesis's: no
+program?, class?, arrival: {request: <link>} | {firing: {name, value: <link>}} | {launched: {value}},
+cause? (a launched, signing or `on` thread's: {thread, step?, place}), answers?, input?: <entry>}` (a kernel command's and the genesis's: no
 program; a signing thread's: `sign` in its place). Its steps run on
 `callFuelLimit`, read `match` — the dispatch row the kernel matched for the request (#115, `putMatch`:
 http by `route` and the claimed `x-bsv-auth-identity-key`, exact then longest prefix; libp2p by topic or

@@ -1366,7 +1366,7 @@ There is no `edges` map and no `edges` call (FORMAT 19): the kernel keeps no
 index of what points at what. Who spends an output is the chain service's
 fact `chain/output/<txid>.<vout>` (`gohost/chain/facts.go`), read with
 `events` and a `source`. A record's own fields that name other records
-(an origin's `launchedBy`, a kept record's `refs`) stay what they are,
+(an origin's `cause`, a kept record's `refs`) stay what they are,
 fields of that record; `keep` lists a block on the step's update and
 derives nothing from it.
 

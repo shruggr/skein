@@ -348,7 +348,7 @@ test "plan-host-events 9: a service request's fact — kernel/srv/<service>/<pat
 }
 
 /// A signing thread's origin (design 6): {kind: "thread", sign: <a BRC-100 request frame>,
-/// launchedBy, input, at, nonce} — no program runs for it; the host's answer ends it.
+/// cause: {thread, step?, place}} — no program runs for it; the host's answer ends it.
 pub fn isSignOrigin(o: Value) bool {
     if (o != .map) return false;
     if (!std.mem.eql(u8, Value.str(o.get("kind")) orelse "", "thread")) return false;
