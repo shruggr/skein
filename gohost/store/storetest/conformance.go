@@ -305,7 +305,7 @@ func Run(t *testing.T, eng Engine) {
 		if fmt.Sprint(got) != "[rov1=one rov2=two]" {
 			t.Fatalf("ScanRecords: %v", got)
 		}
-		for _, k := range [][]byte{nil, {'b'}, {'m', 1}, {'p', 'x'}, {'x', 'a'}, {'c'}, {'n'}, {'n', 0, 0}, {'w', 'k'}} {
+		for _, k := range [][]byte{nil, {'b'}, {'m', 1}, {'x', 'a'}, {'c'}, {'n'}, {'n', 0, 0}, {'w', 'k'}} {
 			if err := e.PutRecords(store.KV{Key: k, Value: []byte("x")}); !errors.Is(err, store.ErrNotRecord) {
 				t.Fatalf("PutRecords %q: %v, want ErrNotRecord", k, err)
 			}

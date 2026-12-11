@@ -315,17 +315,18 @@ func runSaves(t *testing.T, eng Engine) {
 		wantLow(t, e, na+3)
 	})
 
-	t.Run("saves: kernel/srv/ facts of a set make name keys in their save; Holders finds them across sets; no other name, no chain fact, no refused save", func(t *testing.T) {
+	t.Run("saves: kernel/srv/ and kernel/chain/tx/ facts of a set make name keys in their save; Holders finds them across sets; no other name, no chain fact, no refused save", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		sub := "kernel/srv/sub/x/f"
-		_, err := saveSet(t, writer(t, e, "a"), "a one", store.ChainPart{}, nil, fk(sub, "1"), fk("a/other", "1"))
+		follow := store.ChainTxPrefix + "ab12"
+		_, err := saveSet(t, writer(t, e, "a"), "a one", store.ChainPart{}, nil, fk(sub, "1"), fk("a/other", "1"), fk(follow, "1"))
 		must(t, err)
-		_, err = saveSet(t, writer(t, e, "b"), "b one", store.ChainPart{}, nil, fk(sub, "1"))
+		_, err = saveSet(t, writer(t, e, "b"), "b one", store.ChainPart{}, nil, fk(sub, "1"), fk(follow, "1"))
 		must(t, err)
-		_, err = saveSet(t, writer(t, e, "c"), "c one", store.ChainPart{}, nil, fk("kernel/sign/1", "1"), fk("kernel/srvx/1", "1"), fk("kernel/srv", "1"))
+		_, err = saveSet(t, writer(t, e, "c"), "c one", store.ChainPart{}, nil, fk("kernel/sign/1", "1"), fk("kernel/srvx/1", "1"), fk("kernel/srv", "1"), fk("kernel/chainx/tx/ab12", "1"), fk("kernel/chain/tx", "1"))
 		must(t, err)
-		must(t, e.ChainCommit(store.ChainPart{Puts: chainPuts(fk("kernel/srv/sub/chain/c", "1"))}))
+		must(t, e.ChainCommit(store.ChainPart{Puts: chainPuts(fk("kernel/srv/sub/chain/c", "1"), fk(store.ChainTxPrefix+"cd34", "1"))}))
 		d := writer(t, e, "d")
 		_, err = saveSet(t, d, "d one", store.ChainPart{}, nil)
 		must(t, err)
@@ -334,7 +335,8 @@ func runSaves(t *testing.T, eng Engine) {
 		_, err = saveSet(t, writer(t, e, "a"), "a two", store.ChainPart{}, nil, fk(sub, "2")) // a second version: the same key
 		must(t, err)
 		wantHolders(t, e, sub, "a", "b")
-		for _, n := range []string{"kernel/sign/1", "kernel/srvx/1", "kernel/srv", "kernel/srv/sub/chain/c", "kernel/srv/sub/x", "a/other", "kernel/srv/sub/x/f/g"} {
+		wantHolders(t, e, follow, "a", "b")
+		for _, n := range []string{"kernel/sign/1", "kernel/srvx/1", "kernel/srv", "kernel/srv/sub/chain/c", "kernel/srv/sub/x", "a/other", "kernel/srv/sub/x/f/g", "kernel/chainx/tx/ab12", "kernel/chain/tx", store.ChainTxPrefix + "cd34"} {
 			wantHolders(t, e, n)
 		}
 	})

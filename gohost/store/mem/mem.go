@@ -713,7 +713,7 @@ func (e *Engine) saveLocked(facts []fact) *saved {
 		s.save.Facts[i] = f.Fact
 		s.save.Facts[i].Version = clone(f.Version)
 		s.save.Facts[i].Record = recordOf(f.value)
-		if !f.Chain && strings.HasPrefix(f.Name, store.SrvPrefix) {
+		if !f.Chain && store.Named(f.Name) {
 			m := e.holders[f.Name]
 			if m == nil {
 				m = map[string]struct{}{}

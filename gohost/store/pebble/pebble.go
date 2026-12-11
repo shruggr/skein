@@ -8,15 +8,13 @@
 //
 //	b ‖ cid                  → the block's bytes (once per database; never overwritten or deleted)
 //	m ‖ set ‖ 0x00 ‖ cid     → empty: the set holds the block
-//	p ‖ …                    → retired (kernel-app stage 4: a set's pointers); nothing writes or
-//	                           reads it, databases written before may hold it (store.CheckRecordKey)
 //	x ‖ set ‖ 0x00 ‖ key     → the set's index key's value (plan-facts-index R-d)
 //	c ‖ m ‖ cid              → empty: the chain area holds the block (plan-chain-slice-go.md A2)
 //	c ‖ x ‖ key              → the chain area's key's value
 //	n ‖ be64(number) ‖ be32(k) → entry k of save number (store.go's THE SAVE INDEX): dag-cbor
 //	                           {a: "x" (a set's fact) | "c" (a chain fact), s: source, f: name, v: version},
 //	                           s, f and v byte strings
-//	w ‖ name ‖ 0x00 ‖ set    → empty: set put a fact named name (a store.SrvPrefix name)
+//	w ‖ name ‖ 0x00 ‖ set    → empty: set put a fact named name (a store.Named name)
 //	any other first byte     → a host record (store.CheckRecordKey), e.g. i ‖ handle
 //
 // What is synced, and what Pebble guarantees (v2.1.7):
@@ -75,7 +73,6 @@ import (
 	"fmt"
 	"os"
 	"sort"
-	"strings"
 	"sync"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -1076,7 +1073,7 @@ func index(b *pebble.Batch, n uint64, facts []fact) error {
 		if err := b.Set(saveKey(n, uint32(k)), v, nil); err != nil {
 			return err
 		}
-		if !f.Chain && strings.HasPrefix(f.Name, store.SrvPrefix) {
+		if !f.Chain && store.Named(f.Name) {
 			if err := b.Set(nameKey(f.Name, f.Source), nil, nil); err != nil {
 				return err
 			}

@@ -51,7 +51,7 @@
 // it writes one ENTRY per fact version it puts — the set's fact keys in put order, then its chain
 // part's fact keys in order; nothing for a delete, a put the same batch deleted again, or
 // a key that is no fact's (the chain's owed notes) — and, for each set fact whose name starts with
-// SrvPrefix, a NAME KEY naming the set (Holders). Entries and name keys are permanent: nothing
+// SrvPrefix or ChainTxPrefix (Named), a NAME KEY naming the set (Holders). Entries and name keys are permanent: nothing
 // deletes them, DeleteSet leaves them. Numbers start at 1; an open continues after the highest
 // stored. Taking a number is a short lock on the counter: no save waits on another save's write.
 //
@@ -67,6 +67,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ipfs/go-cid"
 )
@@ -320,13 +321,24 @@ type Engine interface {
 	// may be there and is not decided yet.
 	Saves(from uint64, fn func(Save) error) error
 	// Holders: every set holding a name key for exactly name (a set that put a fact of that name,
-	// SrvPrefix names only), in key order; none: nil.
+	// Named names only), in key order; none: nil.
 	Holders(name string) ([]string, error)
 }
 
 // SrvPrefix: the names of the requests made through the kernel's general service call
 // (plan-host-events.md 9.2, `kernel/srv/<service>/<path>`). A set fact under it gets a name key.
 const SrvPrefix = "kernel/srv/"
+
+// ChainTxPrefix: the names of an instance's follow facts, `kernel/chain/tx/<txid hex>` (the chain is
+// part of the host interface, not a service by name: kernel-app section 6). A set fact under it gets
+// a name key, so the chain's status deliveries find every instance following a transaction.
+const ChainTxPrefix = "kernel/chain/tx/"
+
+// Named: whether a set fact of this name gets a name key (Holders): a service request
+// (SrvPrefix) or a follow fact (ChainTxPrefix).
+func Named(name string) bool {
+	return strings.HasPrefix(name, SrvPrefix) || strings.HasPrefix(name, ChainTxPrefix)
+}
 
 // Fact: one entry of the save index, a fact version a save put.
 type Fact struct {
@@ -359,15 +371,13 @@ func CheckName(set string) error {
 }
 
 // CheckRecordKey: a host record key is not empty and does not start with 'b', 'm', 'x', 'c' (the
-// chain area), 'n' or 'w' (the save index's entries and name keys), or 'p': the retired pointer tag
-// (kernel-app stage 4), kept reserved because databases written before still hold 'p' keys, which
-// nothing reads.
+// chain area), 'n' or 'w' (the save index's entries and name keys).
 func CheckRecordKey(key []byte) error {
 	if len(key) == 0 {
 		return ErrNotRecord
 	}
 	switch key[0] {
-	case 'b', 'm', 'p', 'x', 'c', 'n', 'w':
+	case 'b', 'm', 'x', 'c', 'n', 'w':
 		return ErrNotRecord
 	}
 	return nil
