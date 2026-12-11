@@ -357,6 +357,45 @@ fn sameRows(want: []const storem.EventRow, got: []const storem.EventRow) !void {
     }
 }
 
+test "facts rows (kernel-app, heads): a fact whose content is no dag-cbor record (a git tree) is handed by its ID, `record` null — an own lookup and another source's; a record's row as before; an absent content still NotFound" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = Mem.init(gpa);
+    defer mem.deinit();
+    const ix = try index.Index.init(gpa, mem.backend(), false);
+    defer ix.deinit();
+    const s = ix.store();
+    const tr = try @import("tree.zig").hashTree(a, &.{});
+    try s.putBlock(tr.cid, tr.object);
+    const rec = try putV(s, a, try evRec(a, "r", 1));
+    const t = try putV(s, a, try thread(a, 1, "t"));
+    const e = try entry(a, s, 1);
+    _ = try step(a, s, t, e, &.{ item("x/r", rec), item("x/t", tr.cid) });
+    try s.commit();
+    // An own lookup (the `facts` import's and the host's `events` op's answer).
+    const own = (try program.eventsValue(a, s, .{ .name = "x/", .prefix = true })).array;
+    try std.testing.expectEqual(@as(usize, 2), own.len);
+    try std.testing.expectEqualStrings("x/r", Value.str(own[0].get("name")).?);
+    try std.testing.expectEqual(@as(i128, 1), own[0].get("record").?.get("v").?.int);
+    try std.testing.expectEqualSlices(u8, rec, Value.cidOf(own[0].get("id")).?);
+    try std.testing.expectEqualStrings("x/t", Value.str(own[1].get("name")).?);
+    try std.testing.expect(own[1].get("record").? == .null);
+    try std.testing.expectEqualSlices(u8, tr.cid, Value.cidOf(own[1].get("id")).?);
+    try std.testing.expectEqual(@as(usize, 4), own[1].map.len);
+    // Another source's rows (the chain slice's read of this store as that source).
+    const src = (try program.sourceRowsValue(a, try index.Index.sourceRead(a, mem.backend(), .{ .name = "x/", .prefix = true }))).array;
+    try std.testing.expectEqual(@as(usize, 2), src.len);
+    try std.testing.expectEqual(@as(i128, 1), src[0].get("record").?.get("v").?.int);
+    try std.testing.expect(src[1].get("record").? == .null);
+    try std.testing.expectEqualSlices(u8, tr.cid, Value.cidOf(src[1].get("cid")).?);
+    // A content not in the store: NotFound, as before (its codec decides only whether it is decoded).
+    const gone = try cidm.create(a, cidm.GIT_RAW, cidm.SHA1, &([_]u8{7} ** 20));
+    _ = try step(a, s, t, e, &.{item("x/gone", gone)});
+    try std.testing.expectError(error.NotFound, program.eventsValue(a, s, .{ .name = "x/gone" }));
+}
+
 test "events (0.8.0): a step's own facts, read before its update, are exactly what the index answers after it — name, prefix, latest, after across the boundary, limit; by the step number" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);

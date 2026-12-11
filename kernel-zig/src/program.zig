@@ -41,7 +41,8 @@
 //                                  `events`): dag-cbor {name: <a name> | prefix: <a name prefix>,
 //                                  after?: {tick, i}, limit?, latest?: bool} →
 //                                  dag-cbor [{name, version: {tick, i}, record, id}] (`record`
-//                                  the content, `id` its ID) newest last (by
+//                                  the content, `id` its ID; `record` null when the content is no
+//                                  dag-cbor record — a file tree: its ID only) newest last (by
 //                                  the instance's step number `tick`, then `i`): the facts stated under
 //                                  that name (or every name the prefix starts), strictly after
 //                                  `after`, the last per name with `latest`, the first `limit`. A
@@ -49,7 +50,8 @@
 //                                  this step stated so far — its in-VM callees' too — at the versions
 //                                  its step record will give them: exactly what the index answers once
 //                                  the step is written. With `source` (a check's or a read's):
-//                                  that source's rows [{name, version, cid, record}]
+//                                  that source's rows [{name, version, cid, record}] (`record`
+//                                  null alike)
 //   read(path, len, out, cap) → n  (runtime stage B) a file's bytes by path: the first part names a
 //                                  head (the longest head name that is the path's first two
 //                                  segments, else its first), the rest a path in the head's tree (an
@@ -75,6 +77,7 @@
 // `edges`, `deadline` and `authfetch`.
 const std = @import("std");
 const cbor = @import("cbor");
+const cidm = @import("cid");
 const wasi = @import("wasi.zig");
 const runner = @import("runner.zig");
 const vfsm = @import("vfs.zig");
@@ -359,6 +362,13 @@ pub fn sourceValue(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery)
     return sourceRowsValue(a, (try s.sourceEvents(a, q)) orelse return error.UnknownSource);
 }
 
+/// Whether a fact's content ID names one of our records (dag-cbor), by its codec. A content that is
+/// not (a file tree, git's own format: a head the kernel states, `kernel/head/<name>`) is handed by
+/// its ID with `record` null — as a firing of it is (scheduler.zig openingArrival).
+pub fn isRecordId(id: []const u8) bool {
+    return cidm.codecOf(id) == cidm.DAG_CBOR;
+}
+
 /// Another source's rows as that answer's value.
 pub fn sourceRowsValue(a: std.mem.Allocator, rows: []const storem.SourceRow) !Value {
     const out = try a.alloc(Value, rows.len);
@@ -367,7 +377,7 @@ pub fn sourceRowsValue(a: std.mem.Allocator, rows: []const storem.SourceRow) !Va
         try m.put("name", cbor.string(r.name));
         try m.put("version", .{ .bytes = r.version });
         try m.put("cid", .{ .cid = r.cid });
-        try m.put("record", cbor.decode(a, r.record) catch return error.BadSource);
+        try m.put("record", if (isRecordId(r.cid)) (cbor.decode(a, r.record) catch return error.BadSource) else .null);
         o.* = m.value();
     }
     return .{ .array = out };
@@ -382,7 +392,7 @@ pub fn eventsValueWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQu
         try m.put("name", cbor.string(r.name));
         try m.put("version", try storem.versionValue(a, r.version));
         const b = (try s.bytes(a, r.record)) orelse return error.NotFound;
-        try m.put("record", try cbor.decode(a, b));
+        try m.put("record", if (isRecordId(r.record)) try cbor.decode(a, b) else .null);
         try m.put("id", .{ .cid = r.record });
         o.* = m.value();
     }
