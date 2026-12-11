@@ -197,7 +197,20 @@ func TestCrashChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.armed.Store(true)
-	err = n.p.Job(n.ctx, h, func(w *pool.Writer) error { _, err := w.Commit(a, r); return err })
+	var c pool.Committed
+	if err := n.p.Job(n.ctx, h, func(w *pool.Writer) (err error) { c, err = w.Commit(a, r); return err }); err != nil {
+		t.Fatal(err)
+	}
+	// The handler's due call, its own job (the due service's; made here at once, or by the node's
+	// service first): the process exits at its write.
+	v, err := c.Reply.Value()
+	m, _ := v.(map[string]any)
+	com, _ := m["committed"].(map[string]any)
+	th, _ := com["thread"].(cid.Cid)
+	if err != nil || !th.Defined() {
+		t.Fatalf("the COMMIT: %v %v", v, err)
+	}
+	_, err = n.p.Due(n.ctx, h, th, time.Now())
 	t.Fatalf("the child was not stopped at the handler's due call: %v", err)
 }
 

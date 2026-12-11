@@ -83,9 +83,9 @@ func TestOnboard(t *testing.T) {
 			t.Fatalf("eve's hold: %v", err)
 		}
 		t.Logf("harness: %+v", out)
-		// A refusal writes nothing: the log holds one entry per registration answered 200 (4 of alice,
-		// 5 races, eve) and none for the refusals (taken, a second handle, reserved, a bad signature,
-		// another key, unsigned, each race's loser).
+		// A refusal at the check writes nothing: the log holds one entry per registration answered 200
+		// (4 of alice, carol, eve) and none for the refusals (taken, a second handle, reserved, a bad
+		// signature, another key, unsigned, carol taken).
 		regs := 0
 		for _, x := range e.entriesAfter(obHandle, -1) {
 			link, isLink := x.door()["row"].(cid.Cid) // a link to the row's block
@@ -100,8 +100,8 @@ func TestOnboard(t *testing.T) {
 				regs++
 			}
 		}
-		if regs != 10 {
-			t.Fatalf("%d registration entries in the log, want 10", regs)
+		if regs != 6 {
+			t.Fatalf("%d registration entries in the log, want 6", regs)
 		}
 		obCheckFull(t, out, identity, func(q map[string]any) []obRow {
 			var rows []obRow
@@ -245,20 +245,14 @@ func obCheckFull(t testing.TB, out obOut, identity string, q func(map[string]any
 			t.Fatalf("%s: %d facts, want %d", name, got, want)
 		}
 	}
-	if len(out.Race) != 5 {
-		t.Fatalf("%d races, want 5", len(out.Race))
-	}
-	for _, r := range out.Race {
-		b := n("onboard/handle/" + r.Handle)
-		if len(b) != 1 || hex.EncodeToString(b[0].rec["subject"].([]byte)) != r.Winner || len(n("onboard/certificate/"+r.Handle)) != 1 {
-			t.Fatalf("race %s: %d bindings, the winner %s", r.Handle, len(b), r.Winner)
-		}
+	if b := n("onboard/handle/carol"); len(b) != 1 || hex.EncodeToString(b[0].rec["subject"].([]byte)) != out.C || out.Carol != out.C {
+		t.Fatalf("carol: %d bindings, the harness's %s (C %s)", len(b), out.Carol, out.C)
 	}
 	// Every certificate fact against its binding: issued by the instance (both copies verify, its key the
-	// certifier); ten of them, each with its four signing threads.
+	// certifier); six of them, each with its four signing threads.
 	certs := q(map[string]any{"prefix": "onboard/certificate/"})
-	if len(certs) != 10 {
-		t.Fatalf("%d certificate facts, want 10", len(certs))
+	if len(certs) != 6 {
+		t.Fatalf("%d certificate facts, want 6", len(certs))
 	}
 	for _, c := range certs {
 		handle, _ := c.rec["handle"].(string)
@@ -273,8 +267,8 @@ func obCheckFull(t testing.TB, out obOut, identity string, q func(map[string]any
 		}
 		obIssued(t, *binding, c, identity, hex.EncodeToString(binding.rec["subject"].([]byte)))
 	}
-	if got := len(q(map[string]any{"prefix": "kernel/sign/"})); got != 40 {
-		t.Fatalf("%d signing threads, want 40 (four per certificate)", got)
+	if got := len(q(map[string]any{"prefix": "kernel/sign/"})); got != 24 {
+		t.Fatalf("%d signing threads, want 24 (four per certificate)", got)
 	}
 }
 
@@ -318,7 +312,6 @@ type obOut struct {
 	Carol, Eve          string
 	Resolved            string
 	Unsigned            int
-	Race                []struct{ Handle, Winner string }
 }
 
 // obHarness: the harness against origin; its JSON line.

@@ -12,10 +12,12 @@ package due
 // next step in a write of its own, or answers that nothing is to do (a repeat, a thread not due).
 // Calls are never merged: two facts naming one thread are two calls.
 //
-// The stock host runs an instance single file (design-agreed-2026-12-05 2c): the job that saved a
-// fact has already made its due call and what that set off, in the same job (pool: Writer.Commit,
-// Pool.Job, Pool.Due, Pool.Boot). So most of this service's calls repeat one the job made, and
-// answer nothing; it is what finds what a crash, or a job's due call that failed, left owed.
+// The stock host writes ONE STEP AT A TIME: a COMMIT's job writes its admitting step and ends; this
+// service makes every step after it — a handler's, a launched thread's, a woken waiter's — each
+// call a job of its own in the instance's queue, after the jobs queued before it (other requests are
+// handled before a handler's step runs). No guarantee rests on that order: a step's write holds what
+// it read, and a changed read makes the kernel run that one call again. A crash, or a call that
+// failed, leaves nothing owed unfound: the fact's save stays below this service's progress.
 //
 // A told save is DONE when each of its facts had its call answered, or its instance does not run and
 // the work is kept for its start (tell.Work.Skip), or it is no instance (dropped). Any other failure

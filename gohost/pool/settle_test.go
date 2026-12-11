@@ -401,7 +401,7 @@ func TestSettleStampedVersionNoted(t *testing.T) {
 				x = versions() // and the one /pings stated
 			})
 			below(t, p, "a", func(cb *call, wb *Writer) {
-				below(t, p, "a", func(_ *call, wc *Writer) {
+				below(t, p, "a", func(cc *call, wc *Writer) {
 					tp := commitAlone(t, cb, wb, request("/pings", []byte("b")))
 					from := ws.count()
 					fired := false
@@ -410,8 +410,8 @@ func TestSettleStampedVersionNoted(t *testing.T) {
 							return
 						}
 						fired = true
-						r := request("/ping", []byte("R"))
-						commitW(t, wc, r, checkW(t, wc, r))
+						r := request("/ping", []byte("R")) // landed with its handler's step: the restatement
+						landW(t, cc, wc, r, checkW(t, wc, r))
 					})
 					if d := dueW(t, cb, tp); d["stepped"] != true || d["state"] != "finished" {
 						t.Fatalf("/pings again: %v", d)

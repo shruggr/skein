@@ -2,9 +2,6 @@ package pool
 
 import (
 	"fmt"
-	"strings"
-
-	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/store"
 )
@@ -44,43 +41,16 @@ type joined struct {
 	admitting bool
 	reads     []store.Range    // the CHECK's reads (the instance's own keys, other sources): conditions of the admitting write
 	half      *store.ChainPart // the CHECK's chain half (kernel.Reply.Chain): the admitting write's, with it
-	// threads: the `kernel/thread/<T>` facts (ThreadFacts) of the step the open batch settles, in
-	// the order of their places (its own thread at place 0, then its markers) — once saved, owed a
-	// due call in this job (call.owed, call.followOn).
-	threads []cid.Cid
 }
 
-func (j *joined) reset() { j.threads = nil }
-
-// Step: store.Conditional — the step the batch settles; its thread facts noted (threads).
+// Step: store.Conditional — the step the batch settles.
 func (j *joined) Step(s store.Step) error {
 	c, ok := j.Store.(store.Conditional)
 	if !ok {
 		return fmt.Errorf("pool: the store %T settles no step", j.Store)
 	}
-	ts := []cid.Cid{s.Thread}
-	for _, f := range s.Facts {
-		if !strings.HasPrefix(f.Name, ThreadFacts) {
-			continue
-		}
-		t, err := cid.Decode(strings.TrimPrefix(f.Name, ThreadFacts))
-		if err != nil {
-			return fmt.Errorf("pool: a thread fact that names no thread: %q", f.Name)
-		}
-		ts = append(ts, t)
-	}
-	if err := c.Step(s); err != nil {
-		return err
-	}
-	j.threads = ts
-	return nil
+	return c.Step(s)
 }
-
-// saved: the step's thread facts, now saved, owed their due calls in this job, in place order.
-func (j *joined) saved(ts []cid.Cid) { j.c.owed = append(j.c.owed, ts...) }
-
-func (j *joined) Begin() error    { j.reset(); return j.Store.Begin() }
-func (j *joined) Rollback() error { j.reset(); return j.Store.Rollback() }
 
 // Hold: store.Conditional — reads of other sources the open batch relies on (the kernel's own,
 // noted in this frame).
@@ -105,8 +75,7 @@ func (j *joined) Chain(p store.ChainPart) error {
 // conditions and the CHECK's chain half, when it has one. A due call's write takes neither. What it
 // saved, the chain's facts among them, the store reports (store.Engine.OnSave).
 func (j *joined) Commit() error {
-	moved, ts := j.admitting, j.threads
-	j.reset()
+	moved := j.admitting
 	drop := func(err error) error {
 		j.Store.Rollback()
 		return err
@@ -124,9 +93,5 @@ func (j *joined) Commit() error {
 			return drop(err)
 		}
 	}
-	if err := j.Store.Commit(); err != nil {
-		return err
-	}
-	j.saved(ts)
-	return nil
+	return j.Store.Commit()
 }

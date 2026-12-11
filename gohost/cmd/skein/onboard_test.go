@@ -190,7 +190,6 @@ type obOut struct {
 	Carol, Eve          string
 	Resolved            string
 	Unsigned            int
-	Race                []struct{ Handle, Winner string }
 }
 
 // obHarness: the harness against origin; its JSON line.

@@ -67,6 +67,9 @@ func TestTwoWritesRerunRunsHandlerOnce(t *testing.T) {
 		if err != nil || committed(c) == nil || c.Reruns != 1 {
 			t.Fatalf("%+v %v", c, err)
 		}
+		if err := runDue(p, "a"); err != nil { // the handler's step: the due service's call
+			t.Fatal(err)
+		}
 		if got := lines.count() - before; got != plain {
 			t.Fatalf("the handler's steps ran %d times; a commit that never lost runs %d", got, plain)
 		}
@@ -77,11 +80,11 @@ func TestTwoWritesRerunRunsHandlerOnce(t *testing.T) {
 }
 
 // A COMMIT's write is its entry and commit step alone (kernel-app stage 3); the handler's step is its
-// due call, in the same job. That due call failing (its write refused) writes nothing, the writer is
-// made fresh and the COMMIT still answers committed: the entry is recorded, nothing of the handler
-// ran; the thread stays due, and the due call made again (the durable due service's) processes it,
-// once: the request's thread's step (design 2d) is stated then, its first step's entry the one the
-// COMMIT named.
+// due call, a job of its own (the due service's). That due call failing (its write refused) writes
+// nothing and the writer is made fresh; the COMMIT answered committed already: the entry is
+// recorded, nothing of the handler ran; the thread stays due, and the due call made again (the
+// durable due service's) processes it, once: the request's thread's step (design 2d) is stated
+// then, its first step's entry the one the COMMIT named.
 func TestTwoWritesNotProcessed(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -91,16 +94,19 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 			ready := check(t, p, "a", "/ping")
 			n, before := logLen(t, p, "a"), len(rec.of("a"))
 			var c Committed
-			f.set(failNth("a", 2, 1, errDisk), nil) // the job's second write: the handler's due call
 			err := p.Job(context.Background(), "a", func(w *Writer) error {
 				var err error
 				c, err = ready.in(w)
 				return err
 			})
-			f.set(nil, nil)
 			if err != nil || committed(c) == nil {
 				t.Fatalf("%+v %v", c, err)
 			}
+			f.set(failNth("a", 1, 1, errDisk), nil) // the handler's due call: its write fails
+			if err := runDue(p, "a"); err == nil {
+				t.Fatal("the failed due call answered no error")
+			}
+			f.set(nil, nil)
 			admitted, _, _ := admittedOf(t, p, "a", threadOf(c))
 			if _, has := committed(c)["answer"]; has {
 				t.Fatalf("the COMMIT answered the thread: %v", committed(c))

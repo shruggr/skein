@@ -257,10 +257,19 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 				if err != nil || committed(out) == nil || out.Reruns != c.wantReruns {
 					t.Fatalf("%+v %v", out, err)
 				}
+				// The commit that saved reported its one step: the hand-in's commit step on the signing
+				// thread. The rest are the due service's calls, each its own job.
+				if _, ns := factOf(fs, st); len(fs) != 1 || ns != 1 || gotEmits != 0 {
+					t.Fatalf("%d steps of threads (the signing thread's %d), %d app facts: want the hand-in's commit step alone, from the commit that saved", len(fs), ns, gotEmits)
+				}
+				if err := runDue(p, "a"); err != nil {
+					t.Fatal(err)
+				}
+				fs = rec.facts("a")[facts:]
 				wf, n := factOf(fs, w["thread"].(cid.Cid))
 				_, ns := factOf(fs, st)
-				if len(fs) != 3 || n != 1 || ns != 2 || gotEmits != 0 {
-					t.Fatalf("%d steps of threads (the waiter's %d, the signing thread's %d), %d app facts: want the signing thread's two (the hand-in's commit step, kernel.sign.end) and the waiter's one, no app fact, from the commit that saved", len(fs), n, ns, gotEmits)
+				if len(fs) != 3 || n != 1 || ns != 2 || len(rec.emits("a"))-emits != 0 {
+					t.Fatalf("%d steps of threads (the waiter's %d, the signing thread's %d): want the signing thread's two (the hand-in's commit step, kernel.sign.end) and the waiter's one, no app fact", len(fs), n, ns)
 				}
 				m := rec.kernelOf(t, "a", rec.record(t, "a", wf))
 				if end, _ := m["end"].(map[string]any); end["done"] == nil {
@@ -323,9 +332,17 @@ func TestRerunPeek(t *testing.T) {
 				if c, err := commitOn(t, p, "a", r, checkOn(t, p, "a", r)); err != nil || committed(c) == nil {
 					t.Fatalf("say %d: %+v %v", v, c, err)
 				}
+				if err := runDue(p, "a"); err != nil { // its handler's step says it
+					t.Fatal(err)
+				}
 			}
 			peek := request("/txstatus/peek", dagcbor.MustEncode(map[string]any{"source": "a", "name": name}))
-			peeked := func() map[string]any { return latestOf(t, p, "b", "txstatus/peeked/a/"+name) }
+			peeked := func() map[string]any {
+				if err := runDue(p, "b"); err != nil { // the peek's handler step records what it peeked
+					t.Fatal(err)
+				}
+				return latestOf(t, p, "b", "txstatus/peeked/a/"+name)
+			}
 
 			// Nothing changed between the CHECK and the COMMIT: one CHECK, written.
 			say(1)
@@ -434,10 +451,14 @@ func TestSameRequestOneThread(t *testing.T) {
 	})
 }
 
-// wantOneThread: thread th of h has one admitting step (`kernel.commit`, its first, place 0) and its
-// handler ran once (one more step of its own, place 0).
+// wantOneThread: once the due service has run what is due (runDue), thread th of h has one
+// admitting step (`kernel.commit`, its first, place 0) and its handler ran once (one more step of its
+// own, place 0).
 func wantOneThread(t testing.TB, p *Pool, h string, th cid.Cid) {
 	t.Helper()
+	if err := runDue(p, h); err != nil {
+		t.Fatal(err)
+	}
 	if err := p.View(context.Background(), h, func(c *Call) error {
 		var methods []any
 		for _, x := range ok(t)(c.Op("events", map[string]any{"name": ThreadFacts + th.String()})).([]any) {

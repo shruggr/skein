@@ -107,7 +107,8 @@ func TestViewsWhileCommitting(t *testing.T) {
 						}
 						err := p.View(context.Background(), "a", func(c *Call) error {
 							// One snapshot while the writer commits: the newest admission processed, or
-							// (between a COMMIT's two writes, design 2c) saved and not yet.
+							// (between its COMMIT and its handler's due call, each a job of its own)
+							// saved and not yet.
 							if n, done := logLenOf(t, c), processedOf(t, c); done != n && done != n-1 {
 								t.Errorf("a view at %d entries with %d processed", n, done)
 							}
@@ -270,9 +271,9 @@ func TestAnotherWriterFirstBothLand(t *testing.T) {
 			if committed(c) == nil || c.Reruns != 0 || logLen(t, p, "a") != before+2 {
 				t.Fatalf("%+v, admitted %d → %d", c, before, logLen(t, p, "a"))
 			}
-			// The pool's COMMIT wrote its admitting step and, in the same job, its handler's step (its
-			// due call).
-			if saves != 2 {
+			// The pool's COMMIT wrote its admitting step alone: its handler's step is the due service's
+			// call, a job of its own.
+			if saves != 1 {
 				t.Fatalf("%d saves", saves)
 			}
 		})
@@ -308,6 +309,9 @@ func TestFailedWriteWritesNothing(t *testing.T) {
 			c, err := job(ready)
 			if err != nil || committed(c) == nil {
 				t.Fatalf("%+v %v", c, err)
+			}
+			if err := runDue(p, "a"); err != nil { // its handler's step: the due service's call
+				t.Fatal(err)
 			}
 			if len(rec.emits("a")) != 1 || logLen(t, p, "a") != before+1 {
 				t.Fatal("not committed once")
@@ -801,6 +805,9 @@ func TestEventsPageReadsDoNotGrow(t *testing.T) {
 				}
 				return nil
 			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := runDue(p, h); err != nil { // the handlers' steps (each writes next/ping)
 				t.Fatal(err)
 			}
 		}

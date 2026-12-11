@@ -123,10 +123,13 @@ func TestReadyTimeout(t *testing.T) {
 	})
 }
 
-// No recheck (design-agreed-2026-12-05 2b, 2b-2): two /spend checked on one state (the row's check
-// `unspent` reads next/spent, an own key the host notes); the first commits (next/spent), the
-// second's COMMIT is `again` (kind store: the key it read changed) and its CHECK again refuses 409, as
-// the kernel gave it.
+// No recheck, one step at a time (design-agreed-2026-12-05 2b, 2b-2; plan-ka-onestep): two /spend
+// checked on one state (the row's check `unspent` reads next/spent: absent for both) both commit —
+// the held turn fixes that order: both COMMITs wait behind it and land before either handler's due
+// call — and the handlers decide over the state each reads: one writes next/spent and answers 200,
+// the other reads it and answers 409 {code: ERR_SPENT}, writing nothing. Each client is answered
+// from its own thread's ending step; next/spent is written once. Which request gets which is not
+// fixed here.
 func TestSpendAgain(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
@@ -151,13 +154,25 @@ func TestSpendAgain(t *testing.T) {
 			case 200:
 				ok++
 			case 409:
-				if _, c, d := hostErr(t, r); c == "ERR_SPENT" && d == "already spent" {
+				if m, err := dagcbor.Map(r.body); err == nil && m["code"] == "ERR_SPENT" {
 					refused++
 				}
 			}
 		}
 		if ok != 1 || refused != 1 {
 			t.Fatalf("%v", got)
+		}
+		if err := v.h.Pool().View(context.Background(), "app", func(c *pool.Call) error {
+			r, err := c.Op("events", map[string]any{"name": "kernel/head/next/spent"})
+			if err != nil || r.Error != "" {
+				return fmt.Errorf("%v %s", err, r.Error)
+			}
+			if rows, _ := dagcbor.Decode(r.OK); len(rows.([]any)) != 1 {
+				t.Fatalf("next/spent written %d times", len(rows.([]any)))
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 	})
 }

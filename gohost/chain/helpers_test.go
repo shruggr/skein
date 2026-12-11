@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -710,9 +711,9 @@ func (e *env) check(h string, beef []byte) checked {
 	return x
 }
 
-// commitChecked: its COMMIT in a job of h (the handler's step, and what it sets off, run in the same
-// job: kernel-app stage 3). The thread's answer, read as the front reads it (`answer`), is put in the
-// committed map's `answer` for the tests' reading.
+// commitChecked: its COMMIT in a job of h, then its thread's due calls (the due service's, each a job
+// of its own: kernel-app stage 3) until a call steps nothing. The thread's answer, read as the front
+// reads it (`answer`), is put in the committed map's `answer` for the tests' reading.
 func (e *env) commitChecked(h string, x checked) (pool.Committed, error) {
 	var out pool.Committed
 	err := e.p.Job(e.ctx, h, func(w *pool.Writer) (err error) {
@@ -727,6 +728,15 @@ func (e *env) commitChecked(h string, x checked) (pool.Committed, error) {
 		return out, nil
 	}
 	if th, ok := com["thread"].(cid.Cid); ok {
+		for {
+			d, err := e.p.Due(e.ctx, h, th, time.Now())
+			if err != nil {
+				return out, err
+			}
+			if !d.Stepped {
+				break
+			}
+		}
 		if err := e.p.View(e.ctx, h, func(c *pool.Call) error {
 			r, err := c.Op("answer", th)
 			if err != nil || r.Error != "" {

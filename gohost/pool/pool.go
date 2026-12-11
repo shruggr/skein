@@ -244,15 +244,14 @@ func (p *Pool) View(ctx context.Context, handle string, fn func(c *Call) error) 
 const ThreadFacts = store.ThreadFacts
 
 // Job runs fn on handle's commit queue — after every job of handle queued before it, one at a
-// time — on a kernel opened as handle's WRITER; then what fn's writes set off (each its due call,
-// followOn); then closes it and gives it back. fn must not call the pool: finish a view, then commit.
+// time — on a kernel opened as handle's WRITER; then closes it and gives it back. What fn's writes
+// make due is the due service's calls, each a job of its own. fn must not call the pool: finish a
+// view, then commit.
 func (p *Pool) Job(ctx context.Context, handle string, fn func(w *Writer) error) error {
 	open := p.openWriter(handle)
 	return p.job(ctx, handle, true, open, func(c *call) error {
 		c.reopen = open
-		err := fn(&Writer{c})
-		c.followOn()
-		return err
+		return fn(&Writer{c})
 	})
 }
 
@@ -290,11 +289,11 @@ type DueOut struct {
 }
 
 // Due: the due call for thread on handle's queue (kernel-app stage 3; the kernel's `due` op): the
-// thread runs its one next step, in a write of its own, when it is due; else nothing is written; then
-// in the same job what that step set off (followOn). The kernel decides; a repeat is nothing. The
-// host's due service makes it once per told `kernel/thread/<T>` fact (most already made by the job
-// that stated it: those answer nothing). A failed write: an error (the writer made fresh); the call
-// may be made again. at: the host's clock for the call (the step's `at` and its clock).
+// thread runs its one next step, in a write of its own, when it is due; else nothing is written. The
+// kernel decides; a repeat is nothing. The host's due service makes it once per told
+// `kernel/thread/<T>` fact: what this step makes due is that service's next calls, each a job of its
+// own. A failed write: an error (the writer made fresh); the call may be made again. at: the host's
+// clock for the call (the step's `at` and its clock).
 func (p *Pool) Due(ctx context.Context, handle string, thread cid.Cid, at time.Time) (DueOut, error) {
 	var out DueOut
 	open := p.openWriter(handle)
@@ -302,7 +301,6 @@ func (p *Pool) Due(ctx context.Context, handle string, thread cid.Cid, at time.T
 		c.reopen = open
 		var err error
 		out, err = c.due(thread, at, false)
-		c.followOn()
 		return err
 	})
 	return out, err

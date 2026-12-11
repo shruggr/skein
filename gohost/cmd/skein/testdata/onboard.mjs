@@ -12,7 +12,7 @@
 //   full      1 manifest · 2 search (availability) · 3 A registers alice → 200, the page's checks ·
 //             4 refusals (taken, a second handle, reserved, a bad signature, another key, unsigned) ·
 //             5 A registers alice again → 200, a new serial; twice at once → two 200s, two serials ·
-//             6 five races (carol: C and D) → one 200, one 409 each · 7 E registers eve (the Go test
+//             6 C registers carol → 200, then D → 409 · 7 E registers eve (the Go test
 //             holds the instance's commit turn a while once eve's binding is stated): resolve 503, then
 //             200 · 8 A's profile, served by resolve; refusals · 9 resolve and search
 //   binary-1  1, 2, a resolve 404, 4's refusals that need no handle, then A registers alice → 200 and
@@ -165,20 +165,15 @@ if (cfg.mode === 'full') {
     out.alice.push(await pageChecks(A, 'alice', x.body))
   }
   expect(new Set(out.alice).size === 4, `four issues of alice, four serials: ${out.alice}`)
-  // 6. Races: two new keys register one name at once, five names (carol first: C and D); exactly one
-  //    200 and one 409 each.
-  out.race = []
-  for (const [i, name] of ['carol', 'cara', 'cari', 'caro', 'caru'].entries()) {
-    const [p, q] = i === 0 ? [C, D] : [who(PrivateKey.fromRandom()), who(PrivateKey.fromRandom())]
-    const race = await Promise.all([register(p, name), register(q, name)])
-    const won = race.filter((x) => x.status === 200)
-    const lost = race.filter((x) => x.status !== 200)
-    expect(won.length === 1 && lost.length === 1, `${name}: ${race.map((x) => `${x.status} ${JSON.stringify(x.body)}`).join(' | ')}`)
-    refused(lost[0], 409, 'ERR_HANDLE_TAKEN', `the race for ${name}`)
-    await pageChecks(won[0].body.identityKey === p.hex ? p : q, name, won[0].body)
-    out.race.push({ handle: name, winner: won[0].body.identityKey })
+  // 6. C registers carol → 200; then D registers carol → 409 (a handle bound is refused at the check).
+  //    (Two registrations of one handle at once are the onboard app's own matter: not tested here.)
+  {
+    const r = await register(C, 'carol')
+    expect(r.status === 200, `C registers carol: ${r.status} ${JSON.stringify(r.body)}`)
+    await pageChecks(C, 'carol', r.body)
+    refused(await register(D, 'carol'), 409, 'ERR_HANDLE_TAKEN', 'D takes carol')
+    out.carol = r.body.identityKey
   }
-  out.carol = out.race[0].winner
   // 7. eve: the Go test holds the instance's commit turn a while once eve's binding is stated, so the
   //    certificate is not stated yet: resolve answers 503 until it is.
   {

@@ -97,6 +97,9 @@ func TestTwoHostsOneCount(t *testing.T) {
 				if err != nil || committed(c) == nil {
 					t.Fatalf("%+v %v", c, err)
 				}
+				if err := runDue(p, "a"); err != nil { // the handler's step: the due service's call
+					t.Fatal(err)
+				}
 				if err := p.View(context.Background(), "a", func(c *Call) error {
 					rows, _ := ok(t)(c.Op("events", map[string]any{"name": "kernel/step", "latest": true})).([]any)
 					if len(rows) != 1 {

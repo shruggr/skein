@@ -149,6 +149,9 @@ func TestSignTwoAnswersSecondReruns(t *testing.T) {
 			if hc := committed(cx); hc["thread"] != nil || hc["answer"] != nil || hc["state"] != "none" {
 				t.Fatalf("the first answer's reply: %v", hc)
 			}
+			if err := runDue(p, "a"); err != nil { // kernel.sign.end: the due service's call
+				t.Fatal(err)
+			}
 			if done := doneOf(t, p, "a", lastStep(t, p, "a", st)); done["check"] != "verified" {
 				t.Fatalf("the first answer's outcome: %v", done)
 			}

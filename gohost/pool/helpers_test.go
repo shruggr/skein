@@ -353,10 +353,13 @@ func runDue(p *Pool, h string) error {
 	}
 }
 
-// answered: the answer of the thread c opened (its `answer` op's; its handler ran in the commit's
-// job).
+// answered: the answer of the thread c opened (its `answer` op's), once the due service has run
+// what is due (runDue: its handler's step, a job of its own).
 func answered(t testing.TB, p *Pool, h string, c Committed) map[string]any {
 	t.Helper()
+	if err := runDue(p, h); err != nil { // the due service's calls first, each its own job
+		t.Fatal(err)
+	}
 	th, isCID := committed(c)["thread"].(cid.Cid)
 	if !isCID {
 		t.Fatalf("no thread: %v", committed(c))
@@ -533,6 +536,9 @@ func commit(t testing.TB, p *Pool, h, path string) Committed {
 	}
 	if committed(out) == nil {
 		t.Fatalf("not committed: %+v", out)
+	}
+	if err := runDue(p, h); err != nil { // the due service's calls, each its own job
+		t.Fatal(err)
 	}
 	return out
 }

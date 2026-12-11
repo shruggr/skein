@@ -24,9 +24,6 @@ type call struct {
 	done   bool
 	reopen func(*call) error // a writer's open, for a fresh writer after a failed save
 	join   *joined           // a writer's store id (openWriter)
-	// owed: the threads this job's saved writes stated `kernel/thread/<T>` for, not yet given their
-	// due call (followOn), first in first out.
-	owed []cid.Cid
 }
 
 // peers: what the kernel reaches while this call runs. Notify: `say` logged (`panic` kills the
@@ -114,23 +111,6 @@ func (c *call) due(thread cid.Cid, at time.Time, always bool) (DueOut, error) {
 	return out, nil
 }
 
-// followOn: the rest of the job's arrival (the stock host runs an instance single file,
-// design-agreed-2026-12-05 2c): a due call for each thread the job's saved writes stated
-// `kernel/thread/<T>` for, in the order stated, and for what those calls' writes state in turn,
-// until none is owed — before the instance's next job. A due call that fails ends it (logged; the
-// writer made fresh): the host's due service, told the same facts, makes the calls again.
-func (c *call) followOn() {
-	for len(c.owed) > 0 && c.k != nil && !c.done {
-		t := c.owed[0]
-		c.owed = c.owed[1:]
-		if _, err := c.due(t, time.Now(), true); err != nil {
-			c.owed = nil
-			c.p.log.Warn("pool: a due call in the job failed (the due service makes it again)", "handle", c.handle, "thread", t, "err", err)
-			return
-		}
-	}
-}
-
 // ------------------------------------------------------------------ Call: a view
 
 // Call: a kernel opened as a VIEW, valid only inside the function it was given to.
@@ -203,12 +183,11 @@ var ErrContended = fmt.Errorf("%w: the store kept changing under it", ErrNotAppe
 // refusal is what the caller gets, a READY is committed; at most MaxReruns times (then
 // ErrContended). A COMMIT saves its admitting step, one write; that write failing otherwise writes
 // nothing: ERR_NOT_APPENDED
-// (ErrNotAppended; the writer made fresh). Then, in this job, what it set off (kernel-app stage 3:
-// the handler's step and what that sets off, each its own due call: followOn), before Commit returns.
+// (ErrNotAppended; the writer made fresh). The COMMIT writes that one step and returns: the
+// handler's step is the host's due service's call, a job of its own (kernel-app stage 3; the stock
+// host writes one step at a time).
 func (w *Writer) Commit(arrival any, checked kernel.Reply) (Committed, error) {
-	out, err := w.commitAll(arrival, checked)
-	w.c.followOn()
-	return out, err
+	return w.commitAll(arrival, checked)
 }
 
 func (w *Writer) commitAll(arrival any, checked kernel.Reply) (Committed, error) {
