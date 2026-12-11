@@ -858,7 +858,7 @@ func TestOpenReadsDoNotGrow(t *testing.T) {
 		j0, v0, r0 := reads()
 		err := p.Job(ctx, h, func(w *Writer) error {
 			for i := 0; i < 2000; i++ {
-				a := request("/ping", []byte{})
+				a := request("/ping", []byte(fmt.Sprint(bodies.Add(1)))) // each its own request
 				r, err := w.Check(a)
 				if err != nil {
 					return err
@@ -898,7 +898,7 @@ func TestEventsPageReadsDoNotGrow(t *testing.T) {
 		grow := func(n int) {
 			if err := p.Job(ctx, h, func(w *Writer) error {
 				for i := 0; i < n; i++ {
-					a := request("/ping", []byte{})
+					a := request("/ping", []byte(fmt.Sprint(bodies.Add(1)))) // each its own request
 					r, err := w.Check(a)
 					if err != nil {
 						return err

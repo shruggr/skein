@@ -10,7 +10,6 @@ import (
 
 	"github.com/ipfs/go-cid"
 
-	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
@@ -123,23 +122,13 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 				t.Fatalf("processed %d", got)
 			}
 			// The leftover's thread (its commit step, then its handler's) and the next request's (the
-			// same two), the leftover's first, its thread's input the entry the COMMIT named.
+			// same two), the leftover's first, its first step's entry the one the COMMIT named.
 			fs := stepsIn(rec.of("a")[before:])
 			if len(fs) != 4 {
 				t.Fatalf("%d steps of threads", len(fs))
 			}
-			var th map[string]any
-			if err := p.View(context.Background(), "a", func(c *Call) error {
-				r, err := c.Op("get", threadOfFact(fs[0]))
-				if err == nil {
-					th, err = dagcbor.Map(r.OK)
-				}
-				return err
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if in, _ := th["input"].(cid.Cid); !in.Equals(np.Entry) {
-				t.Fatalf("the first fact's thread: %v", th)
+			if in, _ := rec.record(t, "a", fs[0])["in"].(cid.Cid); !in.Equals(np.Entry) {
+				t.Fatalf("the first step's entry: %v", rec.record(t, "a", fs[0]))
 			}
 		})
 	})

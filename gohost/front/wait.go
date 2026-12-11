@@ -32,16 +32,18 @@ type waitKey struct {
 	name   string // kernel/thread/<thread>
 }
 
+// waiters: the requests waiting, by the fact they wait for — several on one thread when copies of
+// one request follow it (kernel-app stage 1: the same request is one thread).
 type waiters struct {
 	mu   sync.Mutex
-	m    map[waitKey]chan struct{}
+	m    map[waitKey]map[chan struct{}]struct{}
 	stop context.Context
 	end  context.CancelFunc
 }
 
 func newWaiters() *waiters {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &waiters{m: map[waitKey]chan struct{}{}, stop: ctx, end: cancel}
+	return &waiters{m: map[waitKey]map[chan struct{}]struct{}{}, stop: ctx, end: cancel}
 }
 
 // add: a waiter for the fact of (handle, thread); its channel is closed once when the fact is
@@ -50,7 +52,10 @@ func (ws *waiters) add(handle string, thread cid.Cid) (waitKey, chan struct{}) {
 	k := waitKey{handle, threadFact(thread)}
 	ch := make(chan struct{})
 	ws.mu.Lock()
-	ws.m[k] = ch
+	if ws.m[k] == nil {
+		ws.m[k] = map[chan struct{}]struct{}{}
+	}
+	ws.m[k][ch] = struct{}{}
 	ws.mu.Unlock()
 	return k, ch
 }
@@ -58,7 +63,8 @@ func (ws *waiters) add(handle string, thread cid.Cid) (waitKey, chan struct{}) {
 // remove: the waiter gone (answered, timed out, or the client went away).
 func (ws *waiters) remove(k waitKey, ch chan struct{}) {
 	ws.mu.Lock()
-	if ws.m[k] == ch {
+	delete(ws.m[k], ch)
+	if len(ws.m[k]) == 0 {
 		delete(ws.m, k)
 	}
 	ws.mu.Unlock()
@@ -67,12 +73,16 @@ func (ws *waiters) remove(k waitKey, ch chan struct{}) {
 func (ws *waiters) len() int {
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
-	return len(ws.m)
+	n := 0
+	for _, chs := range ws.m {
+		n += len(chs)
+	}
+	return n
 }
 
 // Service: the front's waiting requests as a live service of the host's tool (plan-host-events.md
-// 5.2): told a thread's fact (`kernel/thread/…` of any instance) after its save, the waiter of
-// (handle, that name), if any, woken (its channel closed, removed from the map first); no waiter (a
+// 5.2): told a thread's fact (`kernel/thread/…` of any instance) after its save, the waiters of
+// (handle, that name), if any, woken (their channels closed, removed from the map first); no waiter (a
 // restart, a timed-out request, a thread nobody waits on): nothing. No progress: no waiter outlives
 // the process.
 func (f *Front) Service() tell.Service {
@@ -80,10 +90,10 @@ func (f *Front) Service() tell.Service {
 		for _, fa := range w.Facts {
 			k := waitKey{fa.Source, fa.Name}
 			f.ws.mu.Lock()
-			ch := f.ws.m[k]
+			chs := f.ws.m[k]
 			delete(f.ws.m, k)
 			f.ws.mu.Unlock()
-			if ch != nil {
+			for ch := range chs {
 				close(ch)
 			}
 		}

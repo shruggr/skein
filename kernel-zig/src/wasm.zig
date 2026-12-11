@@ -399,14 +399,14 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     }
     if (eq(u8, op, "genesis")) return reply(a, logm.genesisOf(a, s) catch .null, null, null);
     if (eq(u8, op, "check")) {
-        // CHECK (SPEC 4): reads only, nothing written — {refused} | {ready} | {read}.
+        // CHECK (SPEC 4): reads only, nothing written — {refused} | {ready} | {read} | {thread}.
         const out = try r.check(a, v);
         if (try scheduler.checkOutValue(a, out)) |x| return reply(a, x, null, null);
         return reply(a, null, out.invalid, null);
     }
     if (eq(u8, op, "commit")) {
         // COMMIT (SPEC 4): the entry saved alone, then processed in a write of its own (design 2c) —
-        // {committed} | {refused} | {again}.
+        // {committed} | {refused} | {again} | {thread}.
         const out = try r.commit(a, v);
         if (out == .failed) return replyFailedAt(a, out.failed.err, out.failed.entry);
         if (try scheduler.commitOutValue(a, out)) |x| return reply(a, x, null, null);

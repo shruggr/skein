@@ -9,7 +9,8 @@ import (
 // The skein_call ops as methods: one line each. A new op is one more line here (or none: Op takes
 // any op).
 
-// Check: CHECK of an arrival (`check`): {refused} | {ready} | {read}. An arrival is a request
+// Check: CHECK of an arrival (`check`): {refused} | {ready} | {read} | {thread} (the same request's
+// thread, there already). An arrival is a request
 // {request, time, base?} or a ping {name: <route>, event: {source, fact}, time}.
 func (k *Kernel) Check(arrival any) (Reply, error) {
 	// Design 2b-2: the CHECK's reads of the instance's own keys are noted (Reply.Reads, Range.Own) by

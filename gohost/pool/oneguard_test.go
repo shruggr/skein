@@ -191,7 +191,8 @@ func TestGuardSameFactReruns(t *testing.T) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			p, _ := newPool(t, e, s, Config{})
 			makeInstanceWith(t, p, "a", guardRows)
-			x, y := request("/spend", nil), request("/spend", nil)
+			// Two requests (each its own body; the same request twice is one thread, kernel-app stage 1).
+			x, y := request("/spend", []byte("x")), request("/spend", []byte("y"))
 			rx, ry := checkOn(t, p, "a", x), checkOn(t, p, "a", y)
 			if c, err := commitOn(t, p, "a", x, rx); err != nil || committed(c) == nil || c.Reruns != 0 {
 				t.Fatalf("%+v %v", c, err)

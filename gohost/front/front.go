@@ -342,9 +342,24 @@ func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h str
 		f.read(w, h, fs["read"])
 	case fs["ready"] != nil:
 		f.ready(ctx, client, w, h, a, rep)
+	case fs["thread"] != nil:
+		f.follow(ctx, client, w, h, fs["thread"])
 	default:
-		f.defect(w, h, "the check's answer", fmt.Errorf("neither refused, read nor ready"))
+		f.defect(w, h, "the check's answer", fmt.Errorf("neither refused, read, ready nor thread"))
 	}
+}
+
+// follow: the same request's thread is there already (kernel-app stage 1: the same request is one
+// thread, handled once) — nothing was written; this copy is answered from that thread as the first
+// copy is (await).
+func (f *Front) follow(ctx, client context.Context, w http.ResponseWriter, h string, raw dagcbor.Raw) {
+	v, err := dagcbor.Decode(raw)
+	t, ok := v.(cid.Cid)
+	if err != nil || !ok {
+		f.defect(w, h, "the thread answer", fmt.Errorf("not a thread's CID (%v)", err))
+		return
+	}
+	f.await(ctx, client, w, h, cid.Undef, t)
 }
 
 // failed: a pool or service error, mapped to what the client is told. wrote: whether the failed
@@ -441,6 +456,9 @@ func (f *Front) ready(ctx, client context.Context, w http.ResponseWriter, h stri
 		return
 	case fs["read"] != nil: // a rerun's CHECK answered a read (the row's role changed under it)
 		f.read(w, h, fs["read"])
+		return
+	case fs["thread"] != nil: // another copy of the same request committed first (COMMIT, or a rerun's CHECK)
+		f.follow(ctx, client, w, h, fs["thread"])
 		return
 	}
 	cm, ok := committedOf(c.Reply)

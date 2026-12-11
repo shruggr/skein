@@ -329,8 +329,10 @@ func TestRerunPeek(t *testing.T) {
 				t.Fatalf("plain: %v, a's latest %s", got, a1)
 			}
 
-			// A says again between B's CHECK and B's COMMIT.
-			peek2 := request("/txstatus/peek", dagcbor.MustEncode(map[string]any{"source": "a", "name": name}))
+			// A says again between B's CHECK and B's COMMIT. (`/txstatus/peek` polls a's state: the same
+			// request again is the first peek's thread, kernel-app stage 1 — this peek carries a field
+			// the app ignores, `n`, to be a request of its own.)
+			peek2 := request("/txstatus/peek", dagcbor.MustEncode(map[string]any{"source": "a", "name": name, "n": int64(2)}))
 			r = checkOn(t, p, "b", peek2)
 			say(2)
 			a2 := ownRecordCID(t, latestOf(t, p, "a", name))
@@ -346,6 +348,50 @@ func TestRerunPeek(t *testing.T) {
 			v2, _ := got["version"].([]byte)
 			if asMap(t, got["record"])["value"] != int64(2) || !got["cid"].(cid.Cid).Equals(a2) || bytes.Compare(v2, v1) <= 0 {
 				t.Fatalf("after the rerun: %v, a's newer %s (the first peek's version %x)", got, a2, v1)
+			}
+		})
+	})
+}
+
+// Kernel-app stage 1: the same unsigned request twice is one thread, handled once. Checked after
+// the first committed, the CHECK answers {thread} naming it (no READY, no check run); a READY made
+// before the first committed is answered {thread} by its COMMIT, nothing written. One entry.
+func TestSameRequestOneThread(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			p, _ := newPool(t, e, s, Config{})
+			makeInstance(t, p, "a")
+			x := request("/ping", []byte("same"))
+			early := checkOn(t, p, "a", x)
+			n := logLen(t, p, "a")
+			c, err := commitOn(t, p, "a", x, early)
+			if err != nil || committed(c) == nil {
+				t.Fatalf("%+v %v", c, err)
+			}
+			th, _ := committed(c)["thread"].(cid.Cid)
+			threadIn := func(r kernel.Reply) cid.Cid {
+				t.Helper()
+				m, err := dagcbor.Map(r.OK)
+				got, _ := m["thread"].(cid.Cid)
+				if err != nil || len(m) != 1 || !got.Equals(th) {
+					t.Fatalf("want {thread: %s}: %v %v", th, m, err)
+				}
+				return got
+			}
+			// After: the CHECK names the thread.
+			var r kernel.Reply
+			if err := p.View(context.Background(), "a", func(c *Call) (err error) { r, err = c.Check(x); return err }); err != nil {
+				t.Fatal(err)
+			}
+			threadIn(r)
+			// Before: the READY made before the first committed — its COMMIT names the thread.
+			c2, err := commitOn(t, p, "a", x, early)
+			if err != nil || c2.Reruns != 0 {
+				t.Fatalf("%+v %v", c2, err)
+			}
+			threadIn(c2.Reply)
+			if logLen(t, p, "a") != n+1 {
+				t.Fatalf("log %d, want %d: the same request logged twice", logLen(t, p, "a"), n+1)
 			}
 		})
 	})

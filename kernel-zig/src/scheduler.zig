@@ -8,9 +8,10 @@
 //                   (dispatch.zig: by path; an event by name), the row's role gated (grants.zig),
 //                   the row's checks run in order (programs' functions as deterministic calls).
 //                   A refusal is sent back and NOTHING is stored or logged; a read row's handler
-//                   answers as a read-only call; otherwise a READY package {row, principal?,
-//                   scheme?, request, blocks} — the blocks the checks named carried in it, not
-//                   written.
+//                   answers as a read-only call; a request whose thread is there already (the
+//                   same request: kernel-app stage 1) answers {thread}, before any check runs;
+//                   otherwise a READY package {row, principal?, scheme?, request, blocks} — the
+//                   blocks the checks named carried in it, not written.
 //   COMMIT(ready)   on a writer of the instance: first what is due runs, then nothing is (asserted).
 //                   WRITE 1 — the blocks, the entry appended with its `door` (and the transaction
 //                   it names) at the next slot, and the step that COMMITS it (stage S2: of the
@@ -406,6 +407,10 @@ pub const Runtime = struct {
         read: struct { answer: Answer, fuel: u64, principal: ?[]const u8 = null },
         /// A malformed arrival (the host's bug).
         invalid: []const u8,
+        /// Kernel-app stage 1: the request's thread exists already — the same request (the same
+        /// record as received, to the same handler) is one thread, handled once. Nothing written,
+        /// no check run; the host follows that thread for its answer.
+        thread: []const u8,
     };
 
     /// CHECK over the runtime's own state.
@@ -614,6 +619,12 @@ pub const Runtime = struct {
                 .not_granted => return .{ .refused = .{ .status = 403, .code = "ERR_FORBIDDEN", .reason = try std.fmt.allocPrint(a, "{s} names role {s}, which the sender does not hold", .{ row.key, row.role.? }), .principal = principal } },
             }
             if (row.isRead()) return rt.readRow(a, store, g, row, rec, rc, principal, scheme, base, at);
+            // Kernel-app stage 1: the same request is the same thread (requestThread), found before
+            // any check runs — a copy fulfils the same item and is never judged again.
+            {
+                const t = try requestThread(a, store, rc, row);
+                if (try lastStepIn(a, store, t)) |_| return .{ .thread = t };
+            }
             // A kernel operation is checked before its entry (its row has no checks): refused here,
             // nothing written. Design 6: a signing thread's answer — its verdict carried in READY.
             var verdict: ?[]const u8 = null;
@@ -1023,6 +1034,9 @@ pub const Runtime = struct {
         /// the host must never commit it again; the next writer processes it (its first kick, or
         /// `start`).
         failed: Failed,
+        /// Kernel-app stage 1: the request's thread exists already (another copy committed first):
+        /// nothing written; the host follows that thread for its answer.
+        thread: []const u8,
     };
 
     pub const Failed = struct { err: anyerror, entry: ?[]const u8 = null };
@@ -1075,6 +1089,12 @@ pub const Runtime = struct {
         const unique: ?[]const u8 = if (is_request and logm.isSigned(rec)) (try doorm.replayKey(a, rec)) orelse rc else null;
         if (unique) |uk| if (try latestFact(a, rt.store, try logm.uniqueFactName(a, uk))) |_|
             return .{ .refused = refusal(409, Rejected.duplicate_envelope.text(), try std.fmt.allocPrint(a, "log: the signed request {s} is admitted already", .{fmtCid(a, uk)})) };
+        // Kernel-app stage 1: another copy of the same request committed first — its thread is this
+        // request's; nothing written (as CHECK would answer now).
+        if (is_request) {
+            const t = try requestThread(a, rt.store, rc, row);
+            if (try lastStepIn(a, rt.store, t)) |_| return .{ .thread = t };
+        }
         // The blocks the checks named, hash-checked (READY is the host's to carry).
         var blocks = std.array_list.Managed(Value).init(a);
         var pending = std.StringHashMap([]const u8).init(a);
@@ -1307,7 +1327,7 @@ pub const Runtime = struct {
 
     /// Write 1's step (A8, plan 3.2): the step that commits the entry `entry` (`e`) — a step of the
     /// thread that handles it: a new thread it opens (its opening put: an app handler's {kind:
-    /// "thread", program?, class?, arrival, answers, input} — no program when the handler names none
+    /// "thread", program?, class?, arrival} (openingFor) — no program when the handler names none
     /// of its app now: that thread's handler step fails; a kernel command's or the genesis's, no
     /// program), or, an answer to a waiting thread (the `sign` row), that thread's next step. It
     /// states `kernel/request/<route>`, `kernel/unique/<hex>` (a signed request) and
@@ -1345,6 +1365,10 @@ pub const Runtime = struct {
             };
         }
         var thread: []const u8 = undefined;
+        // The stored request record's link, carried by the thread's step records (the request a
+        // request thread's steps are handed): the entry's for a thread it opens; a waiting thread's
+        // from its step before.
+        var req: ?[]const u8 = null;
         if (waiting) |s| {
             // CHECK found S waiting for its answer from outside (signCheck); no longer so here (another
             // answer for S committed first): what CHECK read is lost — the write's condition, as the
@@ -1353,26 +1377,23 @@ pub const Runtime = struct {
             if (endKind(prev.rec) != .door) return error.ConditionLost;
             method = endMethod(prev.rec) orelse return error.ConditionLost;
             vars = prev.rec.get("vars");
+            req = Value.cidOf(prev.rec.get("request"));
             thread = s;
         } else {
-            var o = cbor.MapBuilder.init(a);
-            try o.put("kind", cbor.string("thread"));
-            if (row) |r| if (r.op == null) if (r.handler) |h| if (try resolveFn(a, rt.store, h)) |f| {
-                try o.put("program", cbor.cidv(f.program));
-                try o.put("class", cbor.string(f.func));
-            };
-            if (Value.cidOf(e.get("request"))) |rc| {
-                var arr = cbor.MapBuilder.init(a);
-                try arr.put("request", cbor.cidv(rc));
-                try o.put("arrival", arr.value());
+            // Kernel-app stage 1: the opening names what runs and what caused it — no entry, no
+            // tick. A request: its record as received (requestThread); a ping: the fact's record and
+            // the version read (`read`); the genesis: its record.
+            var arr = cbor.MapBuilder.init(a);
+            if (Value.cidOf(e.get("genesis"))) |gc| {
+                try arr.put("genesis", cbor.cidv(gc));
+            } else if (Value.cidOf(e.get("request"))) |pc| {
+                try arr.put("request", .{ .bytes = Value.cidOf(door.get("received")) orelse pc });
+                req = pc;
             } else if (Value.cidOf(e.get("event"))) |ev| {
-                var arr = cbor.MapBuilder.init(a);
-                try arr.put("firing", try firingLink(a, Value.str(e.get("name")) orelse return error.BadEntry, ev));
-                try o.put("arrival", arr.value());
-            }
-            try o.put("answers", cbor.cidv(entry));
-            try o.put("input", cbor.cidv(entry));
-            thread = try rt.store.put(a, o.value());
+                const name = Value.str(e.get("name")) orelse return error.BadEntry;
+                try arr.put("firing", try firingLink(a, name, ev, Value.cidOf(door.get("read")) orelse return error.BadEntry));
+            } else return error.BadEntry;
+            thread = try rt.store.put(a, try openingFor(a, rt.store, row, arr.value()));
         }
         var c = cbor.MapBuilder.init(a);
         try c.put("wait", .{ .array = &.{} });
@@ -1384,6 +1405,7 @@ pub const Runtime = struct {
         try rec.put("in", cbor.cidv(entry));
         try rec.put("at", cbor.int(at));
         if (vars) |v| try rec.put("vars_in", v);
+        if (req) |r| try rec.put("request", cbor.cidv(r));
         try rec.put("method", cbor.string("kernel.commit"));
         try rec.put("stated", .{ .array = try saidItems(a, &said, &.{}, thread) });
         try rec.put("launched", .{ .array = &.{} });
@@ -1393,6 +1415,31 @@ pub const Runtime = struct {
         _ = try rt.store.stepPut(a, rec.value());
         rt.say("{s} committed → {s} {s}", .{ short(a, entry), short(a, thread), method });
         return if (waiting == null) thread else null;
+    }
+
+    /// A thread's opening (kernel-app stage 1): {kind: "thread", program?, class?, arrival} — the
+    /// program and class of the row's handler when it names one of its app now (a kernel
+    /// command's, or a handler naming none: neither), and what caused it (`arrival`).
+    fn openingFor(a: std.mem.Allocator, store: Store, row: ?dispatch.Row, arrival: Value) !Value {
+        var o = cbor.MapBuilder.init(a);
+        try o.put("kind", cbor.string("thread"));
+        if (row) |r| if (r.op == null) if (r.handler) |h| if (try resolveFn(a, store, h)) |f| {
+            try o.put("program", cbor.cidv(f.program));
+            try o.put("class", cbor.string(f.func));
+        };
+        try o.put("arrival", arrival);
+        return o.value();
+    }
+
+    /// Kernel-app stage 1: a request's thread — the CID of its opening {kind, program?, class?,
+    /// arrival: {request: <the content hash of the record as received, bytes>}}. What runs and what
+    /// caused it, nothing else: the same request to the same handler is the same thread, known at
+    /// CHECK before any check runs. Bytes, not a link: a record a check rewrote is not stored as
+    /// received (KF3); the stored one is the entry's, carried by the thread's step records.
+    fn requestThread(a: std.mem.Allocator, store: Store, rc: []const u8, row: dispatch.Row) ![]const u8 {
+        var arr = cbor.MapBuilder.init(a);
+        try arr.put("request", .{ .bytes = rc });
+        return cbor.cidOfValue(a, try openingFor(a, store, row, arr.value()));
     }
 
     /// The replay key a signed request's entry is admitted once by (WP-K12: `door.unique`, the CID
@@ -2134,7 +2181,7 @@ pub const Runtime = struct {
                 continue;
             };
             var arrival = cbor.MapBuilder.init(a);
-            try arrival.put("firing", try firingLink(a, f.name, f.cid));
+            try arrival.put("firing", try firingLink(a, f.name, f.cid, null));
             // D15: the opening names its cause, the statement that fired it (the stating step and
             // its place) — two listings of one content (by one step or two) are two threads.
             const t = try rt.launchOne(a, ctx, prog, sub.func, arrival.value(), f.cause);
@@ -2166,37 +2213,41 @@ pub const Runtime = struct {
     }
 
     /// Runtime stage B (objects): a firing as a thread's opening record holds it, {name, value:
-    /// <a link to the fired content (an app's fact) or record (an event entry's)>}.
-    fn firingLink(a: std.mem.Allocator, name: []const u8, value: []const u8) !Value {
+    /// <a link to the fired content (an app's fact) or record (an event entry's)>, read?: <a ping's:
+    /// the link to the version of the fact it read — kernel-app stage 1: what caused the thread is
+    /// this fact at this version>}.
+    fn firingLink(a: std.mem.Allocator, name: []const u8, value: []const u8, read: ?[]const u8) !Value {
         var f = cbor.MapBuilder.init(a);
         try f.put("name", cbor.string(name));
         try f.put("value", cbor.cidv(value));
+        if (read) |r| try f.put("read", cbor.cidv(r));
         return f.value();
     }
 
-    /// Runtime stage B (objects): the arrival a thread's first step runs on, put together from the
-    /// links its opening record holds (the record itself holds no copy):
-    ///   {request: <the entry's package>} → {request: {method, path, query, headers, body, sender?,
-    ///     passed, id}} — the payload's fields with the path rebased by the input entry's door.base,
-    ///     the sender from that door's principal and scheme, `passed` from its door.passed, `id` the
-    ///     package's link;
-    ///   {firing: {name, value}} → {firing: {name, record, passed, id}} — the record read by the
-    ///     link, `passed` the input entry's door.passed when the thread answers it (an event row's
-    ///     handler) else [], `id` the link.
+    /// Runtime stage B (objects): the arrival a thread's first step runs on, put together from what
+    /// its opening holds (no copy) and the entry it runs under (`ctx`: the one it answers):
+    ///   {request: <the record's hash as received>} → {request: {method, path, query, headers, body,
+    ///     sender?, passed, id}} — the stored record (`req`: the link the thread's step records carry,
+    ///     the entry's), its payload's fields with the path rebased by the entry's door.base, the
+    ///     sender from that door's principal and scheme, `passed` from its door.passed, `id` the
+    ///     stored record's link;
+    ///   {firing: {name, value, read?}} → {firing: {name, record, passed, id}} — the record read by
+    ///     the link, `passed` the entry's door.passed when the thread answers it (a ping's: an event
+    ///     row's handler, `read` named) else [], `id` the link.
     /// Any other (a launched value) as it is.
-    fn openingArrival(rt: *Runtime, a: std.mem.Allocator, o: Value) !Value {
+    fn openingArrival(rt: *Runtime, a: std.mem.Allocator, o: Value, ctx: Ctx, req: ?[]const u8) !Value {
         const arr = o.get("arrival") orelse return .null;
         if (arr != .map or arr.map.len != 1) return arr;
         const k = arr.map[0];
         const is_request = std.mem.eql(u8, k.key, "request");
         if (!is_request and !std.mem.eql(u8, k.key, "firing")) return arr;
-        // The door only of a thread that answers its entry (a request's; an event row's handler).
-        const answers = is_request or o.get("answers") != null;
-        const door: Value = if (!answers) .null else (try rt.getOrNotFound(a, Value.cidOf(o.get("input")) orelse return rt.failf(a, "the thread's origin names no input entry", .{}))).get("door") orelse .null;
+        // The door only of a thread that answers its entry (a request's; a ping's).
+        const answers = is_request or k.value.get("read") != null;
+        const door: Value = if (answers) ctx.e.get("door") orelse .null else .null;
         const no_passed = Value{ .array = &.{} };
         var m = cbor.MapBuilder.init(a);
         if (is_request) {
-            const pc = Value.cidOf(k.value) orelse return rt.failf(a, "the thread's arrival names no request package", .{});
+            const pc = req orelse return rt.failf(a, "the thread's steps carry no request record", .{});
             const pkg = try rt.getOrNotFound(a, pc);
             try putPayload(&m, pkg.get("payload") orelse .null, @intCast(std.math.clamp(Value.intOf(door.get("base")) orelse 0, 0, std.math.maxInt(u32))));
             try m.put("sender", try senderValue(a, Value.bytesOf(door.get("principal")), Value.str(door.get("scheme"))));
@@ -2217,10 +2268,10 @@ pub const Runtime = struct {
     }
 
     /// Runtime stage B (objects, R3): the link the thread's opening record holds to what it was
-    /// started on (a request's package, a firing's value), or null (a launched or signing thread).
+    /// started on (a firing's value), or null (a request's — its stored record is carried by its
+    /// step records, StepState.handed — a launched or signing thread's, the genesis's).
     fn openingLink(o: Value) ?[]const u8 {
         const arr = o.get("arrival") orelse return null;
-        if (Value.cidOf(arr.get("request"))) |c| return c;
         const f = arr.get("firing") orelse return null;
         return Value.cidOf(f.get("value"));
     }
@@ -2235,10 +2286,13 @@ pub const Runtime = struct {
 
     /// The program an opening names; an opening that names none (a row whose handler named no
     /// program of its app when its entry was committed) fails its handler step with today's words.
-    fn programOf(rt: *Runtime, a: std.mem.Allocator, o: Value) !Value {
+    /// `ctx`: the entry the step runs under (a request's or a ping's: the one it answers).
+    fn programOf(rt: *Runtime, a: std.mem.Allocator, o: Value, ctx: Ctx) !Value {
         const pc = Value.cidOf(o.get("program")) orelse {
-            const e = rt.store.getOpt(a, Value.cidOf(o.get("answers")) orelse "") orelse return rt.failf(a, "the thread's opening names no program", .{});
-            const row = try rt.doorRow(a, e.get("door") orelse .null);
+            const arr = o.get("arrival") orelse @as(Value, .null);
+            const answers = arr.get("request") != null or (if (arr.get("firing")) |f| f.get("read") != null else false);
+            if (!answers) return rt.failf(a, "the thread's opening names no program", .{});
+            const row = try rt.doorRow(a, ctx.e.get("door") orelse .null);
             const h = (if (row) |r| r.handler else null) orelse return rt.failf(a, "the row has no handler", .{});
             return rt.failf(a, "{s}: no such function", .{h});
         };
@@ -2328,10 +2382,11 @@ pub const Runtime = struct {
         /// record's `stated` when it ends without error, and what the step's `facts` reads see
         /// beside the index (program.zig eventsRows).
         said: program.Said,
-        /// Runtime stage B (objects, R3): the IDs handed into this step — the thread's opening
-        /// arrival link (a request's package, a firing's value), every `facts` row's id (in-VM callees
-        /// included: one StepState), and every content this step itself stated. `stateId` takes these
-        /// only. Built from what the step was handed: no index, no store lookup.
+        /// Runtime stage B (objects, R3): the IDs handed into this step — what the thread was started
+        /// on (a request thread's stored record, carried by its step records from the step before; a
+        /// firing's value, its opening's link), every `facts` row's id (in-VM callees included: one
+        /// StepState), and every content this step itself stated. `stateId` takes these only. Built
+        /// from what the step was handed: no index, no store lookup.
         handed: std.StringHashMap(void),
         /// The step's tick (its statements' version `tick`).
         tick: i64,
@@ -2374,6 +2429,8 @@ pub const Runtime = struct {
         var meter = engine.Meter.init(fuelPerStep(rt.genesis));
         const vars_in: ?[]const u8 = if (prev) |p| Value.cidOf(p.rec.get("vars")) else null;
         const before: ?[]const u8 = if (prev) |p| p.cid else null;
+        // A request thread's stored request record, copied forward step to step (kernel-app stage 1).
+        const req: ?[]const u8 = if (prev) |p| Value.cidOf(p.rec.get("request")) else null;
         var ran: Ran = undefined;
         {
             defer {
@@ -2385,7 +2442,7 @@ pub const Runtime = struct {
             const body = if (std.mem.startsWith(u8, method, "kernel."))
                 rt.kernelStep(a, t, method, ctx, tick)
             else
-                rt.stepBody(a, t, method, vars_in, before, ctx, cont, tick, &meter, t0);
+                rt.stepBody(a, t, method, vars_in, before, req, ctx, cont, tick, &meter, t0);
             ran = body catch |err| blk: {
                 const exhausted = err == error.FuelExhausted;
                 const msg = if (exhausted) runner.FUEL_EXHAUSTED else if (err == error.Failed or err == error.Fatal) last_error else @errorName(err);
@@ -2400,6 +2457,7 @@ pub const Runtime = struct {
         try rec.put("in", cbor.cidv(ctx.cid));
         try rec.put("at", cbor.int(logm.stampOf(ctx.e.get("time")).?.ms()));
         if (vars_in) |v| try rec.put("vars_in", cbor.cidv(v));
+        if (req) |r| try rec.put("request", cbor.cidv(r));
         try rec.put("method", cbor.string(method));
         try rec.put("stated", .{ .array = @constCast(ran.stated) });
         const ls = try a.alloc(Value, ran.launched.len);
@@ -2490,10 +2548,11 @@ pub const Runtime = struct {
 
     /// An app's step: the thread's program run, `method` on its arrival — `start` on the opening's
     /// (put together from the links it holds: openingArrival), else on the continuation — over the
-    /// vars the previous step left. `before`: the thread's step before this one (null: its first).
-    fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, method: []const u8, vars_in: ?[]const u8, before: ?[]const u8, ctx: Ctx, cont: ?Value, tick: i64, meter: *engine.Meter, t0: ?u64) anyerror!Ran {
+    /// vars the previous step left. `before`: the thread's step before this one (null: its first);
+    /// `req`: the stored request record a request thread's step records carry (from `before`).
+    fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, method: []const u8, vars_in: ?[]const u8, before: ?[]const u8, req: ?[]const u8, ctx: Ctx, cont: ?Value, tick: i64, meter: *engine.Meter, t0: ?u64) anyerror!Ran {
         const o = try rt.getOrNotFound(a, origin);
-        const prog = try rt.programOf(a, o);
+        const prog = try rt.programOf(a, o, ctx);
         if (!hasWasm(prog)) return rt.failf(a, "not a wasm program", .{});
         const class = Value.str(o.get("class")) orelse return rt.failf(a, "the thread's origin names no class", .{});
         const time = logm.stampOf(ctx.e.get("time")).?;
@@ -2502,7 +2561,7 @@ pub const Runtime = struct {
 
         var arrival = cbor.MapBuilder.init(a);
         try arrival.put("at", cbor.int(at));
-        const kind = cont orelse try rt.openingArrival(a, o);
+        const kind = cont orelse try rt.openingArrival(a, o, ctx, req);
         if (kind != .map or kind.map.len != 1) return rt.failf(a, "the thread's arrival is not one of request, firing, launched, continuation", .{});
         try arrival.put(kind.map[0].key, kind.map[0].value);
         const fields: ?[]const u8 = if (vars_in) |v| Value.bytesOf(try rt.getOrNotFound(a, v)) else null;
@@ -2537,7 +2596,10 @@ pub const Runtime = struct {
             .handed = .init(a),
             .tick = tick,
         };
-        // R3: the thread's own opening arrival link is taken on every step of it.
+        // R3: what the thread was started on is taken on every step of it — a request thread's
+        // stored record, carried by its step records (from the step before); any other thread's
+        // opening link.
+        if (req) |r| try st.handed.put(r, {});
         if (openingLink(o)) |c| try st.handed.put(c, {});
         try st.progs.append(.{ .record = prog, .cid = Value.cidOf(o.get("program")).? });
         st.clock.drive(time.ns());
@@ -3068,8 +3130,8 @@ pub const Runtime = struct {
 
     /// The `stateId` import (runtime stage B, objects, R3): the fact `name` (under the stating app's
     /// name, as `state`'s) whose content is the one `id` names — listed as {name, value: id}: nothing
-    /// put, nothing hashed again. The ID is taken only when it was handed into this step (its
-    /// thread's opening arrival link, a `facts` row's id, what the step itself stated:
+    /// put, nothing hashed again. The ID is taken only when it was handed into this step (what its
+    /// thread was started on, a `facts` row's id, what the step itself stated:
     /// StepState.handed); any other is refused, naming it.
     fn hStateId(imp: *program.Imports, name: []const u8, id: []const u8) program.Err!void {
         const st = stepOf(imp);
@@ -3572,13 +3634,15 @@ fn lastLine(a: std.mem.Allocator, stderr: []const u8, code: i32) []const u8 {
 
 /// A CHECK's outcome as the host frame's value: {refused: {status, code?, reason, principal?,
 /// fuel}} | {ready: <the READY package>} | {read: {answer: {status, type?, headers?, body}, fuel,
-/// principal?}}. An invalid arrival is the frame's error (null here).
+/// principal?}} | {thread: <the request's thread, there already: follow it>}. An invalid arrival is
+/// the frame's error (null here).
 pub fn checkOutValue(a: std.mem.Allocator, out: Runtime.CheckOut) !?Value {
     var m = cbor.MapBuilder.init(a);
     switch (out) {
         .invalid => return null,
         .refused => |r| try m.put("refused", try r.value(a)),
         .ready => |v| try m.put("ready", v),
+        .thread => |t| try m.put("thread", cbor.cidv(t)),
         .read => |r| {
             var x = cbor.MapBuilder.init(a);
             try x.put("answer", try r.answer.value(a));
@@ -3595,12 +3659,14 @@ pub fn checkOutValue(a: std.mem.Allocator, out: Runtime.CheckOut) !?Value {
 /// none: no thread, no answer) |
 /// {refused: {status, code?, reason, principal?, fuel}} | {again: {kind: "store" | "slot"}} (design
 /// 2b-2, nothing written: "store" — a condition lost, check the arrival again, then commit; "slot" —
-/// another writer saved first, commit the same READY again). An invalid READY is the frame's error.
+/// another writer saved first, commit the same READY again) | {thread: <the request's thread, there
+/// already: nothing written, follow it>}. An invalid READY is the frame's error.
 pub fn commitOutValue(a: std.mem.Allocator, out: Runtime.CommitOut) !?Value {
     var m = cbor.MapBuilder.init(a);
     switch (out) {
         .invalid, .failed => return null,
         .refused => |r| try m.put("refused", try r.value(a)),
+        .thread => |t| try m.put("thread", cbor.cidv(t)),
         .again => |k| {
             var x = cbor.MapBuilder.init(a);
             try x.put("kind", cbor.string(@tagName(k)));

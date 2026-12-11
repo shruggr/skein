@@ -400,12 +400,16 @@ type pend struct {
 // in: its COMMIT on w.
 func (x pend) in(w *Writer) (Committed, error) { return w.Commit(x.arrival, x.reply) }
 
-// check: CHECK on a view of h → the READY, pending.
+// bodies: what makes each request of check its own (kernel-app stage 1: the same request twice is
+// one thread; check's callers each send another request).
+var bodies atomic.Int64
+
+// check: CHECK on a view of h of a request of its own (its body a fresh number) → the READY, pending.
 func check(t testing.TB, p *Pool, h, path string) pend {
 	t.Helper()
 	var x pend
 	err := p.View(context.Background(), h, func(c *Call) error {
-		x.arrival = request(path, []byte{})
+		x.arrival = request(path, []byte(fmt.Sprint(bodies.Add(1))))
 		r, err := c.Check(x.arrival)
 		readyOf(t, r, err)
 		x.reply = r

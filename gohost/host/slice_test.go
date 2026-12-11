@@ -224,7 +224,10 @@ func TestPeekRace(t *testing.T) {
 		// ta says again between tb's CHECK and tb's COMMIT.
 		release := hold(t, v, "tb")
 		got := make(chan reply, 1)
-		go func() { r, _ := v.do(context.Background(), "POST", "/@tb/txstatus/peek", peekBody, nil); got <- r }()
+		// `/txstatus/peek` polls ta's state: the same request again would be the first peek's thread
+		// (kernel-app stage 1), so this peek carries a field the app ignores, `n`.
+		peek2 := dagcbor.MustEncode(map[string]any{"source": "ta", "name": name, "n": 2})
+		go func() { r, _ := v.do(context.Background(), "POST", "/@tb/txstatus/peek", peek2, nil); got <- r }()
 		time.Sleep(time.Second) // tb's CHECK made: the request waits for tb's turn
 		say(2)
 		release()

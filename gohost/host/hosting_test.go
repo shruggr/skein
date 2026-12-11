@@ -356,8 +356,12 @@ func TestHostRemove(t *testing.T) {
 				}
 			}
 		}
+		// `/txstatus/peek` polls a's state; the same request again would be the first peek's thread
+		// (kernel-app stage 1), so each peek carries a field the app ignores, `n`.
+		peeks := 0
 		peek := func() reply {
-			return v.post("/@b/txstatus/peek", dagcbor.MustEncode(map[string]any{"source": "a", "name": "txstatus/x"}))
+			peeks++
+			return v.post("/@b/txstatus/peek", dagcbor.MustEncode(map[string]any{"source": "a", "name": "txstatus/x", "n": peeks}))
 		}
 		versionOf := func(r reply) []byte {
 			m, err := dagcbor.Map(r.body)

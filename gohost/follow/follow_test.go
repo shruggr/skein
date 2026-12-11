@@ -947,8 +947,10 @@ func TestTwoAppsEachTakeEveryVersionOnce(t *testing.T) {
 		w.quiet()
 		w.wantVersions("two", "next/heard", "two", "next/ping", 1)
 		w.wantVersions("two", "listen/heard", "two", "next/ping", 1)
+		// Three more /ping requests, each its own body: the same request again is one thread
+		// (kernel-app stage 1), and the test wants three new versions.
 		for i := 0; i < 3; i++ {
-			w.commit("two", "/ping", nil)
+			w.commit("two", "/ping", []byte(fmt.Sprintf("p%d", i)))
 		}
 		w.quiet()
 		w.wantVersions("two", "next/heard", "two", "next/ping", 4)

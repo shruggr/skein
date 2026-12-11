@@ -1,12 +1,14 @@
 package front
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -39,6 +41,7 @@ var waitRows = []any{
 	map[string]any{"kind": "request", "path": "/boom", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/sign-nowait", "role": "user", "handler": "next.main.sign"},
 	map[string]any{"kind": "request", "path": "/awaitthread", "role": "user", "handler": "next.main.awaitthread"},
+	map[string]any{"kind": "request", "path": "/awaitthread-open", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.awaitthread"},
 	map[string]any{"kind": "request", "path": "/kernel/sign", "role": "user", "handler": "kernel.sign"},
 }
 
@@ -375,7 +378,9 @@ func TestWaitNotProcessed(t *testing.T) {
 			if err := json.Unmarshal(w.Body.Bytes(), &acc); err != nil || w.Code != 202 || acc.Status != "accepted" || acc.Entry == "" || acc.Thread != "" {
 				t.Fatalf("%d %s", w.Code, w.Body)
 			}
-			if w := serve(f, "/ping"); w.Code != 200 {
+			// The next request is another request (another body): the same request again would be
+			// the leftover's thread (kernel-app stage 1), which this request's COMMIT processes.
+			if w := serveRecord(f, Record{Method: "POST", Path: "/ping", Body: []byte("next")}.value()); w.Code != 200 {
 				t.Fatalf("the next request: %d %s", w.Code, w.Body)
 			}
 			if err := f.o.Pool.View(context.Background(), "a", func(c *pool.Call) error {
@@ -447,5 +452,77 @@ func TestService(t *testing.T) {
 	case <-f.ws.stop.Done():
 	default:
 		t.Fatal("Stopping did not end the waits")
+	}
+}
+
+// Kernel-app stage 1: the same unsigned request twice is one thread. A copy sent while the first
+// waits is not logged again: its CHECK names the thread and the front follows it, so both are
+// woken by the one thread's end and answered the same; a copy sent after it ended is answered at once.
+func TestSameRequestFollowsItsThread(t *testing.T) {
+	for _, b := range enginetest.Backends() {
+		t.Run(b.Name, func(t *testing.T) {
+			f, ik := waitFront(t, b)
+			st, answer := signingThread(t, f, ik)
+			rec := Record{Method: "POST", Path: "/awaitthread-open", Body: st.Bytes()}.value()
+			done := make(chan *httptest.ResponseRecorder, 2)
+			waiters := func(n int) {
+				t.Helper()
+				deadline := time.Now().Add(10 * time.Second)
+				for f.Waiting() < n && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if f.Waiting() != n {
+					t.Fatalf("%d waiting, want %d", f.Waiting(), n)
+				}
+			}
+			go func() { done <- serveRecord(f, rec) }()
+			waiters(1)
+			go func() { done <- serveRecord(f, rec) }()
+			waiters(2)
+			if w := serveRecord(f, answer); w.Code != 202 {
+				t.Fatalf("the hand-in: %d %s", w.Code, w.Body)
+			}
+			var bodies [][]byte
+			for range 2 {
+				select {
+				case w := <-done:
+					if m, err := dagcbor.Map(w.Body.Bytes()); w.Code != 200 || err != nil || m["resolved"] == nil {
+						t.Fatalf("%d %v %v", w.Code, m, err)
+					}
+					bodies = append(bodies, w.Body.Bytes())
+				case <-time.After(15 * time.Second):
+					t.Fatal("a copy was not answered")
+				}
+			}
+			if !bytes.Equal(bodies[0], bodies[1]) {
+				t.Fatalf("two answers: %s / %s", bodies[0], bodies[1])
+			}
+			// After it ended: answered at once, the same.
+			start := time.Now()
+			w := serveRecord(f, rec)
+			if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), bodies[0]) || time.Since(start) > 5*time.Second {
+				t.Fatalf("the copy after: %d %s after %v", w.Code, w.Body, time.Since(start))
+			}
+			// One entry: the route's request fact stated once.
+			if err := f.o.Pool.View(context.Background(), "a", func(c *pool.Call) error {
+				r, err := c.Op("events", map[string]any{"prefix": "kernel/request/"})
+				if err != nil || r.Error != "" {
+					return errors.Join(err, errors.New(r.Error))
+				}
+				rows, _ := dagcbor.Decode(r.OK)
+				n := 0
+				for _, x := range rows.([]any) {
+					if strings.Contains(x.(map[string]any)["name"].(string), "awaitthread-open") {
+						n++
+					}
+				}
+				if n != 1 {
+					t.Fatalf("%d entries of the request, want 1", n)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

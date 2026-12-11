@@ -91,7 +91,8 @@ type Call struct{ c *call }
 // Handle: the instance viewed.
 func (v *Call) Handle() string { return v.c.handle }
 
-// Check: CHECK of an arrival: {refused} | {ready} | {read}.
+// Check: CHECK of an arrival: {refused} | {ready} | {read} | {thread} (the same request's thread,
+// there already).
 func (v *Call) Check(arrival any) (kernel.Reply, error) {
 	return v.c.frame(false, func() (kernel.Reply, error) { return v.c.k.Check(arrival) })
 }
@@ -128,9 +129,10 @@ func (w *Writer) Op(op string, val any) (kernel.Reply, error) {
 
 // Committed: the outcome of Writer.Commit.
 type Committed struct {
-	// Reply: the COMMIT's answer: {ok: {committed: …}} or {ok: {refused: …}}, or a frame error for
-	// an invalid READY; after a rerun whose CHECK did not pass, that CHECK's answer ({ok: {refused:
-	// …}}: the truth at the new tip).
+	// Reply: the COMMIT's answer: {ok: {committed: …}}, {ok: {refused: …}} or {ok: {thread: …}}
+	// (another copy of the same request committed first: nothing written), or a frame error for an
+	// invalid READY; after a rerun whose CHECK did not pass, that CHECK's answer ({ok: {refused: …}},
+	// {ok: {read: …}} or {ok: {thread: …}}: the truth at the new tip).
 	Reply kernel.Reply
 	// Reruns: how often the CHECK ran again on this writer (the kernel answered `again`, kind
 	// "store": a condition lost).

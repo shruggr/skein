@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -133,9 +134,13 @@ func TestSpendAgain(t *testing.T) {
 		release := hold(t, v, "app")
 		var wg sync.WaitGroup
 		got := make([]reply, 2)
+		// Two requests, each its own body (the same request twice is one thread, kernel-app stage 1).
 		for i := range got {
 			wg.Add(1)
-			go func() { defer wg.Done(); got[i], _ = v.do(context.Background(), "POST", "/@app/spend", nil, nil) }()
+			go func() {
+				defer wg.Done()
+				got[i], _ = v.do(context.Background(), "POST", "/@app/spend", []byte(fmt.Sprint(i)), nil)
+			}()
 		}
 		time.Sleep(time.Second)
 		release()
@@ -167,8 +172,8 @@ func hold(t testing.TB, v *env, h string) func() {
 	return func() { once.Do(func() { close(out) }) }
 }
 
-// Submissions through the real overlay: the STEAK; a repeat gets the same STEAK and is not broadcast
-// again; the chain's broadcast reached the recorder; a conflicting spend gets the chain's 409
+// Submissions through the real overlay: the STEAK; a repeat (the same request: kernel-app stage 1,
+// one thread) gets the same STEAK, is not logged again and not broadcast again; the chain's broadcast reached the recorder; a conflicting spend gets the chain's 409
 // ERR_SPENT; a body that is not a BEEF the gate's
 // refusal; a root row unsigned the kernel's 401.
 func TestOverlaySubmit(t *testing.T) {
@@ -186,9 +191,13 @@ func TestOverlaySubmit(t *testing.T) {
 		if v.recorded() != 1 {
 			t.Fatalf("broadcasts %d", v.recorded())
 		}
+		before := v.logOf("ov")
 		again := v.post("/@ov/overlay/submit", token)
 		if again.status != 200 || !bytes.Equal(again.body, r.body) {
 			t.Fatalf("repeat %s", again)
+		}
+		if v.logOf("ov") != before {
+			t.Fatal("the repeat was logged")
 		}
 		if v.recorded() != 1 {
 			t.Fatalf("the repeat broadcast: %d", v.recorded())

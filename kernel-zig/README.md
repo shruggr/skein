@@ -11,9 +11,10 @@ entries, records, CIDs, derived state and fuel on every replay.
 store, a route table with roles, and programs. An arrival earns its entry in one of two ways: its
 SENDER is proven (a signed request: `brc104` or `signed`, door.zig) or its CONTENT is proven (its
 row's checks: the chain service's `chain.beef`, a proof check). Two kernel calls: CHECK (reads only;
-signature, row, role gate, checks; a refusal writes nothing; a read row answers; else READY) and
-COMMIT (design 2c and 2b-2). Every step is a fact: its record `{thread, in, at, vars_in?, method,
-stated: [{name, value}], launched, vars?, end, fuel, stderr?}` is stated under `kernel/step` and
+signature, row, role gate, the same request's thread there already: `{thread}`, checks; a refusal
+writes nothing; a read row answers; else READY) and COMMIT (design 2c and 2b-2). Every step is a
+fact: its record `{thread, in, at, vars_in?, request?, method, stated: [{name, value}], launched,
+vars?, end, fuel, stderr?}` (`request`: a request thread's stored record, copied forward) is stated under `kernel/step` and
 `kernel/thread/<its thread>` at its version (tick, 0), what it stated at (tick, 1), (tick, 2), …;
 the tick is the latest `kernel/step`'s + 1. An end is `{done: <link>}`, `{failed: <link to {kind,
 message}>}`, or `{continue: {wait: [threads], method}}` — `wait: []` is "continue now", and `from:
@@ -50,11 +51,17 @@ index — no tick, no entry). A subscription is a fact the step that called `on`
 stated: `kernel/on/<fact name, hex>/<app, hex>/<role, hex>/<fn, hex>`, content `{on: true}` or
 `{on: false}`, stated only when it changes the subscription (an `on` already on, an `off` not on,
 states nothing); the subscriptions to a name are the names under `kernel/on/<fact name, hex>/` whose
-latest statement is `{on: true}`, firing in the order of those statements' versions. The opening record holds links, not copies: a request thread's
-`arrival: {request: <link to the entry's request package>}`, a firing's `{firing: {name, value:
-<link to the fact's content>}}`, no `passed`, no `launchedBy`; the kernel builds the arrival a step
-is handed when the step runs (the package's payload; `sender` and `passed` from the entry's door;
-`id` the link) — the same as the copy it replaces, plus `id`. A request is held only by a thread answered from outside: a signing
+latest statement is `{on: true}`, firing in the order of those statements' versions. The opening record names what runs and what caused it, no copies, no entry, no tick
+(kernel-app stage 1): a request thread's `arrival: {request: <the content hash of the request
+record as received, bytes>}` — the same request to the same handler is one thread, found at CHECK
+before any check runs (`{thread}`; COMMIT answers the same when another copy committed first); the
+stored record (the checks' rewrite, when they rewrote it) is the entry's, its link carried by the
+thread's step records (`request`, copied forward step to step); a ping's `{firing: {name, value:
+<link to the fact's content>, read: <link to the version read>}}`; a subscriber's `{firing: {name,
+value}}`; the genesis's `{genesis: <link>}`; no `passed`, no `launchedBy`. The kernel builds the
+arrival a step is handed when the step runs (the stored record's payload; `sender` and `passed` from
+the door of the entry it runs under; `id` the stored record's link) — the same as the copy it
+replaces, plus `id`. A request is held only by a thread answered from outside: a signing
 thread (`sign`). A step that exits non-zero is `failed` (the last stderr line), a trap `blew-up`,
 fuel run out `cant-do`; a failed step lands nothing. Gone: `await`, `keep`, `resolved`, the
 `serve` mode, mail and the address book, the front door / mail / resolve programs, middleware,
@@ -443,8 +450,8 @@ A request entry (`{request: <record>, transport}`, `log.zig`) launches the
 transport's middleware as the request's thread (`scheduler.zig`
 `processRequest`, `middlewareOf`: the genesis's `middleware[transport]`,
 else its front door for `http`, `libp2p` and `local`), origin `{kind: "thread",
-program?, class?, arrival: {request: <link>} | {firing: {name, value: <link>}} | {launched: {value}},
-cause? (a launched, signing or `on` thread's: {thread, step?, place}), answers?, input?: <entry>}` (a kernel command's and the genesis's: no
+program?, class?, arrival: {request: <hash as received, bytes>} | {firing: {name, value: <link>, read?}} | {launched: {value}} | {genesis: <link>},
+cause? (a launched, signing or `on` thread's: {thread, step?, place})}` (a kernel command's and the genesis's: no
 program; a signing thread's: `sign` in its place). Its steps run on
 `callFuelLimit`, read `match` — the dispatch row the kernel matched for the request (#115, `putMatch`:
 http by `route` and the claimed `x-bsv-auth-identity-key`, exact then longest prefix; libp2p by topic or
