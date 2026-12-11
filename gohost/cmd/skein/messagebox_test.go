@@ -32,6 +32,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"testing"
@@ -39,8 +40,9 @@ import (
 
 	"github.com/ipfs/go-cid"
 
+	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/host"
-	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
@@ -96,19 +98,8 @@ func TestBinaryMessagebox(t *testing.T) {
 	}()
 	mbCheck(t, out, oneSat != "", func(q map[string]any) []mbRow {
 		var rows []mbRow
-		err := h.Pool().View(context.Background(), mbHandle, func(c *pool.Call) error {
-			r, err := c.Op("events", q)
-			if err != nil {
-				return err
-			}
-			if r.Error != "" {
-				t.Fatalf("events %v: %s", q, r.Error)
-			}
-			v, err := r.Value()
-			if err != nil {
-				return err
-			}
-			rows = mbRows(t, v)
+		err := h.Pool().View(context.Background(), mbHandle, func(s store.View) error {
+			rows = mbRows(t, eventsIn(t, s, q))
 			return nil
 		})
 		if err != nil {
@@ -207,6 +198,58 @@ type mbRow struct {
 	at      string // the version, "<tick>.<i>" (rows carry no cid since format 27)
 	id      string // the in fact's messageId (E2)
 	rec     map[string]any
+}
+
+// eventsIn: the facts of s that q names — {name} (one fact's versions) or {prefix} (every fact it
+// starts), with `latest` only each name's newest — in version order, each {name, version: {tick, i},
+// record: <decoded>, id: <the record's CID>} (the rows the kernel's old `events` op answered), read
+// with store.Under.
+func eventsIn(t testing.TB, s store.Store, q map[string]any) []any {
+	t.Helper()
+	name, exact := q["name"].(string)
+	if !exact {
+		name, _ = q["prefix"].(string)
+	}
+	fs, err := store.Under(s, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []store.FactAt
+	for _, f := range fs {
+		if exact && f.Name != name {
+			continue
+		}
+		if n := len(out); q["latest"] == true && n > 0 && out[n-1].Name == f.Name {
+			out[n-1] = f
+			continue
+		}
+		out = append(out, f)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Tick < out[j].Tick || out[i].Tick == out[j].Tick && out[i].I < out[j].I
+	})
+	rows := []any{}
+	for _, f := range out {
+		rows = append(rows, map[string]any{"name": f.Name, "version": map[string]any{"tick": f.Tick, "i": f.I}, "record": getIn(t, s, f.Record), "id": f.Record})
+	}
+	return rows
+}
+
+// getIn: the block c of s, decoded (nil: not there).
+func getIn(t testing.TB, s store.Store, c cid.Cid) any {
+	t.Helper()
+	b, ok, err := s.Get(c.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		return nil
+	}
+	v, err := dagcbor.Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
 }
 
 func mbRows(t testing.TB, v any) []mbRow {
@@ -401,19 +444,8 @@ func TestBinaryMessageboxAPI(t *testing.T) {
 	}()
 	mbAPICheck(t, out, oneSat != "", func(q map[string]any) []mbRow {
 		var rows []mbRow
-		err := h.Pool().View(context.Background(), mbHandle, func(c *pool.Call) error {
-			r, err := c.Op("events", q)
-			if err != nil {
-				return err
-			}
-			if r.Error != "" {
-				t.Fatalf("events %v: %s", q, r.Error)
-			}
-			v, err := r.Value()
-			if err != nil {
-				return err
-			}
-			rows = mbRows(t, v)
+		err := h.Pool().View(context.Background(), mbHandle, func(s store.View) error {
+			rows = mbRows(t, eventsIn(t, s, q))
 			return nil
 		})
 		if err != nil {

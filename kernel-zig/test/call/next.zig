@@ -345,10 +345,15 @@ fn eventsWith(a: std.mem.Allocator, query: ?Value) Seen {
     return .{ .rows = cbor.decode(a, result(a, n, "facts")) catch fail("decode") };
 }
 
-/// The query: the arg's `frame`, else its row's `frame` setting; null: the default.
+/// The query: the arg's `frame`, else its row's `frame` setting, else the request body read as a
+/// dag-cbor map (a query a row's JSON cannot carry, e.g. `after`: a version's bytes); null: the default.
 fn frameOf(arg: Value) ?Value {
     if (arg != .map) return null;
-    const f = arg.get("frame") orelse (if (arg.get("row")) |r| (if (r == .map) r.get("frame") else null) else null) orelse return null;
+    const f = arg.get("frame") orelse (if (arg.get("row")) |r| (if (r == .map) r.get("frame") else null) else null) orelse {
+        const b = Value.bytesOf(arg.get("body")) orelse return null;
+        const v = cbor.decode(std.heap.wasm_allocator, b) catch return null;
+        return if (v == .map) v else null;
+    };
     return if (f == .map) f else null;
 }
 

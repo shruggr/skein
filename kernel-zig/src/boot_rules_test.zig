@@ -765,9 +765,8 @@ test "boot: the arguments as dag-cbor (R1, R2)" {
     try m.put("apps", apps.value());
     try m.put("identity", .{ .bytes = &identity });
     try m.put("handle", cbor.string("h"));
-    const t = try a.dupe(Value, &.{ cbor.int(10), cbor.int(20) });
-    try m.put("time", .{ .array = t });
-    const in = switch (try br.inputOf(a, m.value())) {
+    // plan-ka-stage5: the time is the call's (`enter`'s {arrival, time}), handed beside the input.
+    const in = switch (try br.inputOf(a, m.value(), .{ .sec = 10, .nsec = 20 })) {
         .ok => |x| x,
         .bad => |b| {
             std.debug.print("{s}\n", .{b});
@@ -794,13 +793,14 @@ test "boot: the arguments as dag-cbor (R1, R2)" {
         .{ .key = "identity", .value = cbor.string("02"), .want = "args malformed" },
         .{ .key = "domain", .value = cbor.string("d"), .want = "domain: not an argument" },
         .{ .key = "network", .value = cbor.string("regtest"), .want = "network: not an argument" },
-        .{ .key = "time", .value = .{ .array = try a.dupe(Value, &.{ cbor.int(1), cbor.int(1_000_000_000) }) }, .want = "time is" },
+        // The input object holds no time (the call's is handed beside it).
+        .{ .key = "time", .value = .{ .array = try a.dupe(Value, &.{ cbor.int(1), cbor.int(0) }) }, .want = "time: not an argument" },
     };
     for (bads) |b| {
         var x = cbor.MapBuilder.init(a);
         for (m.list.items) |e| try x.put(e.key, e.value);
         try x.put(b.key, b.value);
-        switch (try br.inputOf(a, x.value())) {
+        switch (try br.inputOf(a, x.value(), .{ .sec = 10, .nsec = 20 })) {
             .ok => return error.TestUnexpectedResult,
             .bad => |why| if (std.mem.indexOf(u8, why, b.want) == null) {
                 std.debug.print("{s} lacks {s}\n", .{ why, b.want });

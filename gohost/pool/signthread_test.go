@@ -15,6 +15,7 @@ import (
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/signed"
 	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
 // Design 6 (plan-signing-thread.md) and kernel-app stage 8 (plan-ka-wallet.md): a step's key work is
@@ -33,23 +34,12 @@ var signRows = []any{
 }
 
 // makeSigner: an instance h of the test program whose app holds the kernel service `signer`, its
-// identity ik's public key.
+// identity ik's public key (Pool.Image).
 func makeSigner(t testing.TB, p *Pool, h string, ik *ec.PrivateKey) {
 	t.Helper()
-	next := readFile(t, "kernel-zig/test/call/next.wasm")
-	err := p.Job(context.Background(), h, func(w *Writer) error {
-		put := func(v any) cid.Cid { return ok(t)(w.Op("put", v)).(cid.Cid) }
-		ok(t)(w.Op("putblock", map[string]any{"cid": rawCID(next), "bytes": next}))
-		prog := put(map[string]any{"kind": "program", "name": "next", "app": "next", "code": map[string]any{"wasm": rawCID(next)}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
-		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
-		g := put(map[string]any{"kind": "genesis", "identity": ik.PubKey().Compressed(), "handle": h, "routes": signRows,
-			"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": []any{"signer"}}})
-		ok(t)(w.Op("image", map[string]any{"image": g, "time": []any{1, 0}}))
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	next := imagetest.Next(readFile(t, "kernel-zig/test/call/next.wasm"))
+	next.Services = []string{"signer"}
+	makeImage(t, p, h, imagetest.Spec{Rows: signRows, Apps: []imagetest.App{next}, Identity: ik.PubKey().Compressed(), Handle: h})
 }
 
 // asked: a wallet's calls (the embedded count), its answers and the draws it got, in order.
@@ -180,7 +170,7 @@ func keyRequests(t testing.TB, ik, client *ec.PrivateKey) map[string][]byte {
 }
 
 // signedTo: a `signed` request arrival from `from` to the instance whose identity is to's public key.
-func signedTo(t testing.TB, from, to *ec.PrivateKey, path string, body []byte) map[string]any {
+func signedTo(t testing.TB, from, to *ec.PrivateKey, path string, body []byte) arrival {
 	t.Helper()
 	w, err := wallet.NewCompletedProtoWallet(from)
 	if err != nil {
@@ -191,9 +181,7 @@ func signedTo(t testing.TB, from, to *ec.PrivateKey, path string, body []byte) m
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := clock.Add(1)
-	return map[string]any{"request": map[string]any{"kind": "request", "payload": payload, "signature": sig},
-		"time": []any{int64(1764547200) + n/1000000, (n % 1000000) * 1000}}
+	return requestOf(map[string]any{"kind": "request", "payload": payload, "signature": sig})
 }
 
 // signingThreadOf: the signing thread a request thread's handler step awaited (its second step).

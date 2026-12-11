@@ -1,7 +1,8 @@
 //! The in-step clock probe (wasm32-wasi; kernel-zig/test/call/build-clock.sh builds it into clock.wasm,
 //! committed; the Go host's tests and src/runtime_test.zig run it). Whatever it is called with: it
 //! reads the WASI clock, counts a loop of 10000 iterations, reads the clock again, and writes the two
-//! readings to stdout as decimal text "<t0> <t1>". The clock in a step or a call is its stamp plus
+//! readings to STDERR as decimal text "<t0> <t1>" (a step keeps its stderr, so the readings are read
+//! from the step that ran it; stdout stays empty). The clock in a step or a call is its stamp plus
 //! 1 ns per unit of fuel used (syscalls.zig ThreadClock), so t1 - t0 is the loop's fuel, give or
 //! take the few instructions around it.
 const wasi = struct {
@@ -41,6 +42,6 @@ pub fn main() void {
     const s1 = decimal(&b1, t1);
     const iov = [_]wasi.Iovec{ .{ .buf = s0.ptr, .len = s0.len }, .{ .buf = " ", .len = 1 }, .{ .buf = s1.ptr, .len = s1.len } };
     var n: usize = 0;
-    _ = wasi.fd_write(1, &iov, iov.len, &n);
+    _ = wasi.fd_write(2, &iov, iov.len, &n);
     if (acc == 1) _ = wasi.fd_write(2, &iov, 1, &n); // keeps `acc` live
 }

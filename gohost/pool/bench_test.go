@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/fuelwasm"
+	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
@@ -22,12 +22,12 @@ import (
 // store/pebble (a temp dir, real fsync), across 1, 100 and 1,000 instances, at 1, 2, 4, 8 goroutines
 // (reads also 16), each goroutine taking instances round-robin:
 //
-//	read-head      View + `head` (the kernel only)
-//	read-program   View + CHECK of a read row whose handler runs next.wasm
-//	commit         the front's flow: View + CHECK of /c (a check and a handler in next.wasm), then
-//	               Job + COMMIT
-//	open-view      View with nothing in it (borrow, Store.View, open, close, give back)
-//	open-job       Job with nothing in it (turn, slot, borrow, writer open, close)
+//	read-head      View + store.Latest of kernel/head/next/app (the host's read by name, no kernel)
+//	read-program   Pool.Enter of a read row whose handler runs next.wasm (a view pass, no job)
+//	commit         the front's flow: Pool.Enter of /c (a view pass running a check in next.wasm,
+//	               then its job's write; the handler's due call is not made)
+//	open-view      View with nothing in it (Store.View, close)
+//	open-job       Job with nothing in it (turn, slot, writer open)
 //
 // Then commit-size: commits across 1,000 instances on Pebble by 4 × GOMAXPROCS goroutines with
 // Size at 1×, 2×, 4× GOMAXPROCS (a kernel waiting on a synced save holds a slot without a core).
@@ -100,26 +100,25 @@ type benchCase struct {
 
 var benchCases = []benchCase{
 	{"read-head", true, func(b *testing.B, p *Pool, h string) {
-		must(p.View(context.Background(), h, func(c *Call) error {
-			r, err := c.Op("head", "next/app")
-			if err == nil && r.Error != "" {
-				err = fmt.Errorf("%s", r.Error)
+		must(p.View(context.Background(), h, func(v store.View) error {
+			_, found, err := store.Latest(v, "kernel/head/next/app")
+			if err == nil && !found {
+				err = fmt.Errorf("no kernel/head/next/app")
 			}
 			return err
 		}))
 	}},
 	{"read-program", true, func(b *testing.B, p *Pool, h string) {
-		must(p.View(context.Background(), h, func(c *Call) error {
-			r, err := c.Check(request("/r", nil))
-			if err == nil && r.Error != "" {
-				err = fmt.Errorf("%s", r.Error)
-			}
-			return err
-		}))
+		x := request("/r", nil)
+		r, err := p.Enter(context.Background(), h, x.a, x.at)
+		if err == nil && (r.Response == nil || r.Response.Status != 200) {
+			err = fmt.Errorf("the read: %+v", r)
+		}
+		must(err)
 	}},
 	{"commit", false, opCommit},
 	{"open-view", true, func(b *testing.B, p *Pool, h string) {
-		must(p.View(context.Background(), h, func(*Call) error { return nil }))
+		must(p.View(context.Background(), h, func(store.View) error { return nil }))
 	}},
 	{"open-job", false, func(b *testing.B, p *Pool, h string) {
 		must(p.Job(context.Background(), h, func(*Writer) error { return nil }))
@@ -127,14 +126,12 @@ var benchCases = []benchCase{
 }
 
 func opCommit(b *testing.B, p *Pool, h string) {
-	ready := check(b, p, h, "/c")
-	must(p.Job(context.Background(), h, func(w *Writer) error {
-		c, err := ready.in(w)
-		if err == nil && committed(c) == nil {
-			err = fmt.Errorf("not committed: %+v", c)
-		}
-		return err
-	}))
+	x := request("/c", []byte(fmt.Sprint(bodies.Add(1))))
+	c, err := p.Enter(context.Background(), h, x.a, x.at)
+	if err == nil && !committed(c) {
+		err = fmt.Errorf("not committed: %+v", c)
+	}
+	must(err)
 }
 
 func must(err error) {

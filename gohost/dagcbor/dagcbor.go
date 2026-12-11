@@ -1,5 +1,5 @@
 // Package dagcbor is strict DAG-CBOR for the Go host: the frames to and from the wasm kernel, the
-// arguments of skein_boot, the chain service's maps. The wire work is github.com/fxamacker/cbor/v2's
+// boot input object, the chain service's maps. The wire work is github.com/fxamacker/cbor/v2's
 // with fixed options; CIDs are github.com/ipfs/go-cid's. This package enforces the DAG-CBOR rules and
 // nothing else:
 //
@@ -30,7 +30,7 @@ import (
 
 const tagCID = 42
 
-// Raw is a value already encoded as DAG-CBOR (e.g. a READY the kernel made, handed back to it):
+// Raw is a value already encoded as DAG-CBOR (e.g. a field of a kernel answer, passed on as it is):
 // Encode embeds it as it is.
 type Raw []byte
 

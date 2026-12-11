@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine"
 	"github.com/shruggr/skein/gohost/store"
 )
@@ -22,16 +21,16 @@ type Peers struct {
 	// ChainCheck: the chain's one host function, `chain.check` (kernel-app section 6;
 	// kernel-zig/src/scheduler.zig chainSubmit): a dag-cbor request ({beef} or {reject}) in, the
 	// answer ({pass} or {refused}) out, or an error whose text the kernel carries; with a pass, the
-	// chain's whole half as the store's conditions — kept on the frame running and handed out with
-	// its answer (Reply.Chain), for the write of the step it belongs to. Nil: "this host answers no
+	// chain's whole half as the store's conditions — kept on the call running and handed out with
+	// its answer (Entered.Half), for the write of the step it belongs to. Nil: "this host answers no
 	// chain".
-	// A frame may call it any number of times (a step's submits; a check's): each call is handed the
-	// frame's half so far (pending), and its own half is joined to it (store.JoinChain) — one half,
-	// the frame's, written with the frame's step or dropped with it (plan-ka-chain 8).
+	// A call may ask it any number of times (a step's submits; a check's): each is handed the
+	// call's half so far (pending), and its own half is joined to it (store.JoinChain) — one half,
+	// the call's, written with the call's step or dropped with it (plan-ka-chain 8).
 	ChainCheck func(v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error)
 	// Source answers skein_store.source (the one read): a read-only view of the committed
 	// state of another source, an instance by its handle or the chain (store.ChainSource); a nil
-	// view: no such source. The Kernel closes it when the export call that opened it returns (there
+	// view: no such source. The Kernel closes it when the call that opened it returns (there
 	// is no close import). Nil: no source.
 	Source func(name string) (store.View, error)
 	// Notify: say and panic (text). The kernel hands the host no fact: the store reports every save.
@@ -47,7 +46,8 @@ var ErrDead = errors.New("kernel: dead (discard it)")
 // ErrDiscarded: a method of a discarded Kernel.
 var ErrDiscarded = errors.New("kernel: discarded")
 
-// Refusal: an export answered < 0 with its text (an open, a view, skein_boot, skein_put_block).
+// Refusal: skein_enter answered < 0 with its text: the call failed (an arrival the kernel cannot
+// take, a store in another format, a failure inside); nothing it was handed counts.
 type Refusal struct{ Text string }
 
 func (r *Refusal) Error() string { return "kernel: " + r.Text }
@@ -57,12 +57,16 @@ type Kernel struct {
 	e    *Engine
 	inst engine.Instance
 
-	stores  [4]store.Store // by kernel store id (1..3); set by an open or Boot, cleared by Close
-	sources []*noted       // skein_store.source's views, ids 4…; closed when the outermost export call returns
-	depth   int            // export calls in progress: >1 while one re-enters the kernel from an import
-	half    *store.ChainPart // the chain's half of the frame running (Peers.ChainCheck; Reply.Chain)
-	reads   []store.Range  // the reads made through them in the frame running (Reply.Reads); since its begin, in a write
-	writing bool           // the instance's own batch (store id 1) is open: its key reads are noted (reader)
+	// THE CALL'S NOTES (plan-ka-stage5 section 5), set by Enter for its one call and handed out with
+	// its answer (Entered): the store it reads (id 1) and the sources it opened, the reads it made, the
+	// chain's half, the write buffer (what it put), the given read side.
+	stores  [4]store.Store    // by kernel store id: 1 the call's store; bound by Enter, cleared after it
+	sources []*noted          // skein_store.source's views, ids 4…; closed when the outermost export call returns
+	depth   int               // export calls in progress: >1 while one re-enters the kernel from an import
+	half    *store.ChainPart  // the chain's half of the call running (Peers.ChainCheck; Entered.Half)
+	reads   []store.Range     // the reads the call made (Entered.Reads): of its own store's keys and of other sources
+	buf     buffer            // what the call put (Entered.Writes)
+	given   map[string][]byte // the call's given read side (blocks by CID bytes): readable, never written
 	peers   Peers
 
 	held      []byte // what `take` writes (store, peer and engine answers)
@@ -128,7 +132,11 @@ func (k *Kernel) bind(p Peers, ss ...store.Store) {
 	k.peers = p
 }
 
-func (k *Kernel) unbind() { k.release(); k.stores = [4]store.Store{}; k.peers = Peers{} }
+func (k *Kernel) unbind() {
+	k.release()
+	k.stores, k.peers = [4]store.Store{}, Peers{}
+	k.reads, k.half, k.buf, k.given = nil, nil, buffer{}, nil
+}
 
 // release: every source the kernel bound in the call just ended, closed.
 func (k *Kernel) release() {
@@ -242,158 +250,42 @@ func (k *Kernel) status(r int32) error {
 	return &Refusal{Text: string(b)}
 }
 
-func (k *Kernel) frame(r int32, err error) (Reply, error) {
-	if err != nil {
-		return Reply{}, err
-	}
-	if r < 0 {
-		return Reply{}, k.die(fmt.Errorf("a frame answer of %d", r))
-	}
-	b, err := k.result(r)
-	if err != nil {
-		return Reply{}, err
-	}
-	rep, err := parseReply(b)
-	if err != nil {
-		return Reply{}, k.die(err)
-	}
-	return rep, nil
-}
+// ------------------------------------------------------------------ the one call
 
-// ------------------------------------------------------------------ opening
-
-// Open: a WRITER over s at its `log` pointer (skein_open). Refused (*Refusal) while anything is
-// open ("already open") or for a store the kernel cannot open; then nothing is open.
-func (k *Kernel) Open(s store.Store, p Peers) error {
-	return k.open(p, func() (int32, error) { return k.x("skein_open", 1) }, s)
-}
-
-// OpenView: a VIEW of v (skein_open_view): its keys and pointers at v's snapshot; reads, CHECK,
-// `call`; ops that write answer "a view writes nothing". The caller closes v after this kernel.
-func (k *Kernel) OpenView(v store.View, p Peers) error {
-	return k.open(p, func() (int32, error) { return k.x("skein_open_view", 1) }, v)
-}
-
-func (k *Kernel) open(p Peers, call func() (int32, error), ss ...store.Store) error {
+// Enter: ONE CALL (skein_enter, plan-ka-stage5) — in the dag-cbor {arrival, time (ns)} — over st,
+// the call's store (a view, or the instance's writer: the kernel writes neither), with the given read
+// side (blocks by their CID bytes: an image's input and files; nil: none). Its answer and the call's
+// notes: the reads it made, the chain's half, what it put (Entered.Writes). The host writes Writes and
+// the answer's step in one write held to Reads and Half, or drops them. A *Refusal: the call failed
+// (nothing it returned counts).
+func (k *Kernel) Enter(st store.Store, in []byte, given map[string][]byte, p Peers) (Entered, error) {
 	if err := k.usable(); err != nil {
-		return err
+		return Entered{}, err
 	}
-	was, wasPeers := k.stores, k.peers
-	k.bind(p, ss...)
-	r, err := call()
-	if err == nil {
-		err = k.status(r)
-	}
-	if err != nil {
-		// refused: what was open before (e.g. "already open") stays open, and stays bound
-		k.unbind()
-		k.stores, k.peers = was, wasPeers
-	}
-	return err
-}
-
-// Close drops what is open without writing (skein_close); the kernel's compiled programs stay.
-func (k *Kernel) Close() error {
-	_, err := k.x("skein_close")
-	k.unbind()
-	return err
-}
-
-// Boot: skein_boot (WP-K6b). src holds the files as git blob objects, dst is the new instance's
-// writer, args the dag-cbor arguments. Nothing may be open before; nothing is open after. The
-// answer's dag-cbor ({genesis, tree, apps} | {need: [...]}), or a *Refusal: a rule's
-// text (nothing written) or "boot: <Error>" (the caller deletes dst).
-func (k *Kernel) Boot(src, dst store.Store, args []byte, p Peers) ([]byte, error) {
-	if err := k.usable(); err != nil {
-		return nil, err
-	}
-	k.bind(p, src, dst)
+	k.bind(p, st)
+	k.given = given
 	defer k.unbind()
-	ap, an, err := k.push(args)
+	ip, n, err := k.push(in)
 	if err != nil {
-		return nil, err
+		return Entered{}, err
 	}
-	r, err := k.x("skein_boot", 1, 2, ap, an)
+	r, err := k.x("skein_enter", 1, ip, n)
 	if err != nil {
-		return nil, err
+		return Entered{}, err
 	}
-	if err := k.free(ap, an); err != nil {
-		return nil, err
+	if err := k.free(ip, n); err != nil {
+		return Entered{}, err
 	}
 	if r < 0 {
-		return nil, k.status(r)
-	}
-	return k.result(r)
-}
-
-// ------------------------------------------------------------------ the frame exports
-
-// Op: skein_call with the frame {op, v}; v any dagcbor value (nil is null).
-func (k *Kernel) Op(op string, v any) (Reply, error) {
-	f, err := dagcbor.Encode(map[string]any{"op": op, "v": v})
-	if err != nil {
-		return Reply{}, err
-	}
-	p, n, err := k.push(f)
-	if err != nil {
-		return Reply{}, err
-	}
-	k.reads, k.half = nil, nil
-	r, err := k.x("skein_call", p, n)
-	if err != nil {
-		return Reply{}, err
-	}
-	rep, err := k.frame(r, nil)
-	if err != nil {
-		return Reply{}, err
-	}
-	rep.Reads, k.reads = k.reads, nil
-	rep.Chain, k.half = k.half, nil
-	return rep, k.free(p, n)
-}
-
-// PutBlock: skein_put_block (checked against its CID; refused on a view).
-func (k *Kernel) PutBlock(cid, b []byte) error {
-	cp, cn, err := k.push(cid)
-	if err != nil {
-		return err
-	}
-	bp, bn, err := k.push(b)
-	if err != nil {
-		return err
-	}
-	r, err := k.x("skein_put_block", cp, cn, bp, bn)
-	if err != nil {
-		return err
-	}
-	if err := k.status(r); err != nil {
-		return err
-	}
-	if err := k.free(cp, cn); err != nil {
-		return err
-	}
-	return k.free(bp, bn)
-}
-
-// GetBlock: skein_get_block.
-func (k *Kernel) GetBlock(cid []byte) ([]byte, bool, error) {
-	cp, cn, err := k.push(cid)
-	if err != nil {
-		return nil, false, err
-	}
-	r, err := k.x("skein_get_block", cp, cn)
-	if err != nil {
-		return nil, false, err
-	}
-	if err := k.free(cp, cn); err != nil {
-		return nil, false, err
-	}
-	if r == -1 {
-		return nil, false, nil
-	}
-	if r < 0 {
-		return nil, false, k.status(r)
+		return Entered{}, k.status(r)
 	}
 	b, err := k.result(r)
-	return b, err == nil, err
+	if err != nil {
+		return Entered{}, err
+	}
+	out, err := parseOut(b)
+	if err != nil {
+		return Entered{}, k.die(err)
+	}
+	return Entered{Out: out, Reads: k.reads, Half: k.half, Writes: k.buf.writes()}, nil
 }

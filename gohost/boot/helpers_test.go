@@ -204,28 +204,41 @@ func dueAll(t testing.TB, p *pool.Pool, h string) {
 	}
 }
 
-// rows: how many rows the instance's routes hold (a view).
+// rows: how many rows the instance's route table holds (a view): the newest statement of every
+// name under `kernel/route/` that states a row, not a removal ({removed}) (kernel-zig dispatch.zig).
 func rows(t testing.TB, p *pool.Pool, h string) int {
 	t.Helper()
 	n := -1
-	if err := p.View(context.Background(), h, func(c *pool.Call) error {
-		r, err := c.Op("routes", nil)
+	if err := p.View(context.Background(), h, func(v store.View) error {
+		fs, err := store.LatestUnder(v, "kernel/route/")
 		if err != nil {
 			return err
 		}
-		if r.Error != "" {
-			return errors.New(r.Error)
+		n = 0
+		for _, f := range fs {
+			if m := getMap(t, v, f.Record); len(m) != 1 || m["removed"] == nil {
+				n++
+			}
 		}
-		v, err := dagcbor.Map(r.OK)
-		if err != nil {
-			return err
-		}
-		n = len(v["rows"].([]any))
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	return n
+}
+
+// getMap: the dag-cbor map block c of s.
+func getMap(t testing.TB, s store.Store, c cid.Cid) map[string]any {
+	t.Helper()
+	b, ok, err := s.Get(c.Bytes())
+	if err != nil || !ok {
+		t.Fatalf("%s: %v %v", c, ok, err)
+	}
+	m, err := dagcbor.Map(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
 }
 
 // hasState: whether set h holds an instance (a settled step: store.Made).

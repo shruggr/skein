@@ -70,8 +70,8 @@ func TestSubmitSameHalfAsRoute(t *testing.T) {
 			t.Fatalf("%v %v", half, err)
 		}
 		x := e.check("x", beefOf(t, a))
-		if !reflect.DeepEqual(*half, *x.reply.Chain) {
-			t.Fatalf("the service's half and the CHECK frame's differ:\n%+v\n%+v", *half, *x.reply.Chain)
+		if !reflect.DeepEqual(*half, *x.e.Half) {
+			t.Fatalf("the service's half and the CHECK frame's differ:\n%+v\n%+v", *half, *x.e.Half)
 		}
 		r, err := e.commitOf("x", x)
 		if err != nil {

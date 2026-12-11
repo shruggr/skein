@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"sort"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
@@ -221,9 +220,8 @@ func (r Record) text() *hostError {
 	return nil
 }
 
-// arrival: the CHECK arrival of a request (kernel-zig/src/scheduler.zig:624-633).
-func arrival(rec map[string]any, base int, now time.Time) map[string]any {
-	return map[string]any{"request": rec, "time": stamp(now), "base": int64(base)}
+// arrival: a request as skein_enter takes it, {request: {record, base}} (kernel-zig/src/scheduler.zig
+// enterRequest).
+func arrival(rec map[string]any, base int) map[string]any {
+	return map[string]any{"request": map[string]any{"record": rec, "base": int64(base)}}
 }
-
-func stamp(t time.Time) []any { return []any{t.Unix(), int64(t.Nanosecond())} }

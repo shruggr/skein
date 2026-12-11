@@ -15,6 +15,7 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
@@ -160,13 +161,9 @@ func TestSpendAgain(t *testing.T) {
 		if ok != 1 || refused != 1 {
 			t.Fatalf("%v", got)
 		}
-		if err := v.h.Pool().View(context.Background(), "app", func(c *pool.Call) error {
-			r, err := c.Op("events", map[string]any{"name": "kernel/head/next/spent"})
-			if err != nil || r.Error != "" {
-				return fmt.Errorf("%v %s", err, r.Error)
-			}
-			if rows, _ := dagcbor.Decode(r.OK); len(rows.([]any)) != 1 {
-				t.Fatalf("next/spent written %d times", len(rows.([]any)))
+		if err := v.h.Pool().View(context.Background(), "app", func(s store.View) error {
+			if n := len(versionsOf(t, s, "kernel/head/next/spent")); n != 1 {
+				t.Fatalf("next/spent written %d times", n)
 			}
 			return nil
 		}); err != nil {

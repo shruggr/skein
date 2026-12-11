@@ -3,7 +3,10 @@ package kernel
 import (
 	"bytes"
 	"context"
+	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 
@@ -11,6 +14,7 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
+	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
 // The chain slice through the embedded kernel (plan-chain-slice-answers.md boundary 1-4, 6-9).
@@ -40,38 +44,6 @@ func lastStepKey(s store.Store) []byte {
 	return kvs[0].Key
 }
 
-// joinWriter: a writer whose next batch carries the chain half of the CHECK its COMMIT follows
-// (Reply.Chain; the pool's join, pool/join.go, in its smallest form); halves: every half it carried;
-// before: called after the half is added and before the batch's commit (a race made in the test).
-type joinWriter struct {
-	store.Store
-	half   *store.ChainPart
-	halves []store.ChainPart
-	before func()
-}
-
-// Hold: the writer's own conditions (what the write read), as the pool's join holds them.
-func (j *joinWriter) Step(st store.Step) error { return j.Store.(store.Conditional).Step(st) }
-
-func (j *joinWriter) Hold(rs ...store.Range) error { return j.Store.(store.Conditional).Hold(rs...) }
-
-// Chain: a chain half added to the open batch.
-func (j *joinWriter) Chain(p store.ChainPart) error { return j.Store.(store.Conditional).Chain(p) }
-
-func (j *joinWriter) Commit() error {
-	half := j.half
-	j.half = nil
-	if half == nil {
-		return j.Store.Commit()
-	}
-	j.halves = append(j.halves, *half)
-	j.Store.(store.Conditional).Chain(*half)
-	if j.before != nil {
-		j.before()
-	}
-	return j.Store.Commit()
-}
-
 // chainOn: a chain service on se (regtest), its module on the engine's runtime, started (block 0
 // written).
 func chainOn(t *testing.T, e *Engine, se store.Engine) *chain.Service {
@@ -87,56 +59,38 @@ func chainOn(t *testing.T, e *Engine, se store.Engine) *chain.Service {
 	return svc
 }
 
-// checked: a CHECK's READY and the chain half the host kept with it.
-type checked struct {
-	ready dagcbor.Raw
-	half  *store.ChainPart
-}
-
-// commitOn: COMMIT of c on k, its half carried by j's write (the join).
-func commitOn(k *Kernel, j *joinWriter, c checked) (Reply, error) {
-	j.half = c.half
-	return k.Commit(c.ready)
-}
-
-// bootTxstatus: instance h from the default image with the fixture app txstatus.
+// bootTxstatus: instance h from the default image with the fixture app txstatus (its {image} call
+// written), its due threads run.
 func bootTxstatus(t *testing.T, k *Kernel, se store.Engine, h string) {
 	t.Helper()
-	src, _ := se.Writer("boot/" + h)
-	dst, _ := se.Writer(h)
-	img := image(t, src, `{"install": ["../txstatus"]}`)
-	app := walk(t, src, root+"/kernel-zig/test/call/txstatus")
-	if _, err := k.Boot(src, dst, bootArgs(img, map[string]any{"../txstatus": app}, h), quiet); err != nil {
-		t.Fatal(err)
+	given := map[string][]byte{}
+	img := image(t, given, `{"install": ["../txstatus"]}`)
+	app := walk(t, given, root+"/kernel-zig/test/call/txstatus")
+	in := bootInput(given, img, map[string]any{"../txstatus": app}, h)
+	w := mustWriter(t, se, h)
+	if e, _, err := run(k, w, frame(t, map[string]any{"image": in}, time.Unix(1764547200, 0)), given, quiet, 4); err != nil || e.Step == nil {
+		t.Fatalf("%+v %v", e, err)
 	}
-	if err := k.Open(dst, quiet); err != nil {
-		t.Fatal(err)
-	}
-	runDue(t, k, 0)
-	k.Close()
+	runDue(t, k, w, quiet, 0)
 }
 
-func post(path string, body []byte, n int64) map[string]any {
-	return map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}}, "time": []any{1764547300 + n, 0}}
-}
+// at: the time of the n-th arrival.
+func at(n int64) time.Time { return time.Unix(1764547300+n, 0) }
 
-func get(path string, n int64) map[string]any {
-	a := post(path, nil, n)
-	asMapAny(a["request"])["payload"].(map[string]any)["method"] = "GET"
-	return a
-}
+func post(path string, body []byte) map[string]any { return request("POST", path, body) }
 
-func asMapAny(v any) map[string]any { m, _ := v.(map[string]any); return m }
-
-func ping(route, source, fact string, n int64) map[string]any {
-	return map[string]any{"name": route, "event": map[string]any{"source": source, "fact": fact}, "time": []any{1764547300 + n, 0}}
+// ping: the {answer} arrival of a ping (B-1): `source`'s `fact` changed, for the event row `route`.
+func ping(route, source, fact string) map[string]any {
+	return map[string]any{"answer": map[string]any{"from": "sub", "name": "kernel/srv/sub/" + source + "/" + fact, "body": map[string]any{"route": route}}}
 }
 
 // THE PIN of the chain's facts layout (one writer, Go; one reader, the kernel): facts the Go chain
-// service wrote, read by the embedded kernel through `events` with source `chain` — every version of
-// one fact in order, its latest, a prefix — exactly as the service reads them back; another instance's
-// facts by its handle; an unknown source refused; every source id released when the op returns.
+// service wrote, read by the embedded kernel with source `chain` — every version of one fact in
+// order, its latest, a prefix — exactly as the service reads them back; another instance's facts by
+// its handle; an unknown source refused; every source id released when the call returns. Each read
+// is one call: a read row whose program (next.wasm `srcevents`) reads with the row's `frame`.
 func TestTheOneRead(t *testing.T) {
+	next := readFile(t, "kernel-zig/test/call/next.wasm")
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		eachStore(t, func(t *testing.T, se store.Engine) {
 			ctx := context.Background()
@@ -147,23 +101,60 @@ func TestTheOneRead(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			reads := map[string]map[string]any{
+				"/all":    {"source": "chain", "name": chain.TipName},
+				"/latest": {"source": "chain", "name": chain.TipName, "latest": true},
+				"/heads":  {"source": "chain", "prefix": "chain/header/"},
+				"/b":      {"source": "b", "prefix": "x/"},
+				"/nobody": {"source": "nobody", "name": "x"},
+			}
+			rows := []any{row}
+			for _, p := range []string{"/all", "/latest", "/heads", "/b", "/nobody"} {
+				rows = append(rows, map[string]any{"kind": "read", "path": p, "role": "anyone", "handler": "next.main.srcevents", "frame": reads[p]})
+			}
+			// /query: a read row with no frame: its query is the request body (dag-cbor), so it can
+			// carry what a row's JSON cannot — `after`, a version's bytes.
+			rows = append(rows, map[string]any{"kind": "read", "path": "/query", "role": "anyone", "handler": "next.main.srcevents"})
 			k := newKernel(t, e)
-			for _, h := range []string{"a", "b"} {
-				w, _ := se.Writer(h)
-				if err := k.Open(w, quiet); err != nil {
+			made(t, k, mustWriter(t, se, "a"), spec("a", rows, imagetest.Next(next)), quiet)
+			made(t, k, mustWriter(t, se, "b"), spec("b", []any{row}), quiet)
+			v := mustView(t, se, "a")
+			defer v.Close()
+			peers := Peers{Notify: quiet.Notify, Source: sourcesOf(se)}
+			// seen: the read row at path's answer, {rows} or {error}.
+			seenWith := func(path string, body []byte) map[string]any {
+				t.Helper()
+				r := pass(t, k, v, request("GET", path, body), at(0), peers)
+				if r.Response == nil || r.Response.Status != 200 {
+					t.Fatalf("%s: %+v", path, r)
+				}
+				if len(k.sources) != 0 {
+					t.Fatalf("%d sources kept past the call", len(k.sources))
+				}
+				m, err := dagcbor.Map(r.Response.Body)
+				if err != nil {
 					t.Fatal(err)
 				}
-				genesis(t, k, h, []any{row}, nil)
-				k.Close()
+				return m
 			}
-			v, _ := se.View("a")
-			defer v.Close()
-			if err := k.OpenView(v, Peers{Notify: quiet.Notify, Source: sourcesOf(se)}); err != nil {
-				t.Fatal(err)
-			}
-			rows := func(q map[string]any) []any {
+			seen := func(path string) map[string]any { t.Helper(); return seenWith(path, nil) }
+			listWith := func(path string, body []byte) []any {
 				t.Helper()
-				return ok(t)(k.Events(q)).([]any)
+				m := seenWith(path, body)
+				l, ok := m["rows"].([]any)
+				if !ok {
+					t.Fatalf("%s: %v", path, m)
+				}
+				return l
+			}
+			list := func(path string) []any {
+				t.Helper()
+				m := seen(path)
+				l, ok := m["rows"].([]any)
+				if !ok {
+					t.Fatalf("%s: %v", path, m)
+				}
+				return l
 			}
 			same := func(row any, r *chain.Record) {
 				t.Helper()
@@ -182,24 +173,28 @@ func TestTheOneRead(t *testing.T) {
 			if err != nil || len(want) != 4 {
 				t.Fatalf("%d %v", len(want), err)
 			}
-			all := rows(map[string]any{"source": "chain", "name": chain.TipName})
+			all := list("/all")
 			if len(all) != 4 {
 				t.Fatalf("%v", all)
 			}
 			for i := range all {
 				same(all[i], want[i])
 			}
-			latest := rows(map[string]any{"source": "chain", "name": chain.TipName, "latest": true})
+			latest := list("/latest")
 			if len(latest) != 1 {
 				t.Fatalf("%v", latest)
 			}
 			same(latest[0], want[3])
-			after := rows(map[string]any{"source": "chain", "name": chain.TipName, "after": asMap(t, all[0])["version"]})
+			// Every version after the first: the three after it, in order.
+			after := listWith("/query", dagcbor.MustEncode(map[string]any{"source": "chain", "name": chain.TipName, "after": asMap(t, all[0])["version"]}))
 			if len(after) != 3 {
 				t.Fatalf("after: %v", after)
 			}
+			for i := range after {
+				same(after[i], want[i+1])
+			}
 			// Block 0 (chain/header/0000000000) and the three after it, read as any header is.
-			heads := rows(map[string]any{"source": "chain", "prefix": "chain/header/"})
+			heads := list("/heads")
 			if len(heads) != 4 {
 				t.Fatalf("%v", heads)
 			}
@@ -211,37 +206,23 @@ func TestTheOneRead(t *testing.T) {
 				same(h, r)
 			}
 			// Another instance by its handle: b's facts (none under this name), read as a source.
-			if got := rows(map[string]any{"source": "b", "prefix": "x/"}); len(got) != 0 {
+			if got := list("/b"); len(got) != 0 {
 				t.Fatalf("%v", got)
 			}
-			if r, err := k.Events(map[string]any{"source": "nobody", "name": "x"}); err != nil || r.Error == "" {
-				t.Fatalf("an unknown source: %+v %v", r, err)
+			if m := seen("/nobody"); m["error"] == nil {
+				t.Fatalf("an unknown source: %v", m)
 			}
-			if len(k.sources) != 0 {
-				t.Fatalf("%d sources kept past the op", len(k.sources))
-			}
-			k.Close()
 		})
 	})
 }
 
-// againOf: the kind of a COMMIT's `again` answer ("" none).
-func againOf(t *testing.T, v any) string {
-	t.Helper()
-	m := asMap(t, v)
-	if m["again"] == nil {
-		return ""
-	}
-	k, _ := asMap(t, m["again"])["kind"].(string)
-	return k
-}
-
 // The fixture app txstatus (kernel-zig/test/call/txstatus) through the embedded kernel: a submit's
-// CHECK runs kernel.beef (the chain's one host function, chain.check: the chain module run by the
-// host); the half it kept rides the COMMIT's write (the join). A second spend of an output, checked
-// before another instance's spend of it was written, loses the chain's condition at its write (-3 →
-// {again: {kind: "store"}}): nothing written, its transaction included, the kernel still the writer; the CHECK again refuses with the module's ERR_SPENT. Two READYs checked at one tip reading different
-// facts both commit (design 2b-2). Following: the admitting step stated the follow fact
+// call runs kernel.beef (the chain's one host function, chain.check: the chain module run by the
+// host); the half it kept rides its write (Entered.Half). A second spend of an output, its call made
+// before another instance's spend of it was written, loses the chain's condition at its write
+// (store.ErrRefused): nothing written, its transaction included; the call made again (one rerun, the
+// same arrival bytes) refuses with the module's ERR_SPENT. Two calls made at one tip reading
+// different facts both write (design 2b-2). Following: the admitting step stated the follow fact
 // kernel/chain/tx/<txid>; the chain's status of it (chain.Service.StatusBody, as the chain status
 // service hands it) at the version the half wrote is 409 ERR_NOT_NEWER; a transaction the instance
 // does not follow is 403 ERR_NOT_SUBSCRIBED; after a proof the status `mined`, its proof checked by
@@ -263,137 +244,137 @@ func TestSubmitAndFollow(t *testing.T) {
 			k := newKernel(t, e)
 			bootTxstatus(t, k, se, "ts")
 			bootTxstatus(t, k, se, "other")
-			peers := Peers{Notify: quiet.Notify, Source: sourcesOf(se), ChainCheck: func(v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error) { return svc.Check(ctx, v, pending) }}
-			open := func(h string) *joinWriter {
-				w, _ := se.Writer(h)
-				j := &joinWriter{Store: w}
-				if err := k.Open(j, peers); err != nil {
+			peers := Peers{Notify: quiet.Notify, Source: sourcesOf(se), ChainCheck: func(v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error) {
+				return svc.Check(ctx, v, pending)
+			}}
+			ts, other := mustWriter(t, se, "ts"), mustWriter(t, se, "other")
+			// viewPass: a call over a view of h (the pool's view pass): its answer, a step built, and
+			// the arrival's bytes.
+			type viewPass struct {
+				Entered
+				in []byte
+			}
+			view := func(k *Kernel, h string, arrival any, n int64) viewPass {
+				t.Helper()
+				v := mustView(t, se, h)
+				defer v.Close()
+				in := frame(t, arrival, at(n))
+				r, err := k.Enter(v, in, nil, peers)
+				if err != nil || r.Step == nil {
+					t.Fatalf("no step: %+v %v %v", r, refusalOf(r.Response), err)
+				}
+				return viewPass{r, in}
+			}
+			// job: a view pass's write on the writer w, as the pool's job makes it (pool.Pool.Enter):
+			// written; refused (a read changed) → the call again on the writer, the same bytes, and
+			// how often it ran again.
+			job := func(k *Kernel, w store.Store, p viewPass) (Entered, int) {
+				t.Helper()
+				err := write(w, p.Entered)
+				if err == nil {
+					return p.Entered, 0
+				}
+				if !errors.Is(err, store.ErrRefused) {
 					t.Fatal(err)
 				}
-				return j
-			}
-			check2 := func(k *Kernel, arrival any) checked {
-				t.Helper()
-				r, err := k.Check(arrival)
+				e, n, err := run(k, w, p.in, nil, peers, 3)
 				if err != nil {
 					t.Fatal(err)
 				}
-				fs, _ := dagcbor.Fields(r.OK)
-				if fs["ready"] == nil {
-					t.Fatalf("not ready: %v %q", asMap(t, ok(t)(r, nil)), r.Error)
-				}
-				return checked{fs["ready"], r.Chain}
+				return e, n + 1
 			}
-			check := func(arrival any) checked { t.Helper(); return check2(k, arrival) }
 			tipOf := func(h string) []byte {
-				v, _ := se.View(h)
+				v := mustView(t, se, h)
 				defer v.Close()
 				return lastStepKey(v)
 			}
-			// a checked on another instance (its own kernel, k2); b checked on ts: its half read the
-			// output unspent. Before b's write lands a is written by the other instance: b's write loses
-			// the chain's condition (-3 → again, kind store).
+			// a's call on the other instance (its own kernel, k2); b's call on ts: its half read the
+			// output unspent. a is written first: b's write loses the chain's condition (refused).
 			k2 := newKernel(t, e)
-			wo, _ := se.Writer("other")
-			jo := &joinWriter{Store: wo}
-			if err := k2.Open(jo, peers); err != nil {
-				t.Fatal(err)
-			}
-			ra := check2(k2, post("/txstatus/submit", ba, 2))
-			j := open("ts")
-			rb := check(post("/txstatus/submit", bb, 1))
+			ra := view(k2, "other", post("/txstatus/submit", ba), 2)
+			rb := view(k, "ts", post("/txstatus/submit", bb), 1)
 			tip := tipOf("ts")
-			j.before = func() {
-				j.before = nil
-				if ca := asMap(t, ok(t)(commitOn(k2, jo, ra))); ca["committed"] == nil || len(jo.halves) != 1 {
-					t.Fatalf("%v %d", ca, len(jo.halves))
-				}
+			if wa, n := job(k2, other, ra); n != 0 || wa.Half == nil {
+				t.Fatalf("a's write: %d reruns, half %+v", n, wa.Half)
 			}
-			if kind := againOf(t, ok(t)(commitOn(k, j, rb))); kind != "store" {
-				t.Fatalf("again %q", kind)
+			// b's job: its write refused; the call again on the writer (one rerun, the same arrival
+			// bytes and time) is the chain's refusal naming a; nothing written.
+			again, reruns := job(k, ts, rb)
+			if reruns != 1 || again.Step != nil {
+				t.Fatalf("%+v %d", again, reruns)
 			}
-			k2.Close()
-			v, _ := se.View("ts")
+			if ref := refusalOf(again.Response); ref["code"] != "ERR_SPENT" || !strings.Contains(ref["reason"].(string), a.TxID().String()) {
+				t.Fatalf("%v", ref)
+			}
+			v := mustView(t, se, "ts")
 			if p := lastStepKey(v); !bytes.Equal(p, tip) {
-				t.Fatal("the lost commit wrote a step")
+				t.Fatal("the lost write wrote a step")
 			}
 			if has, _ := v.Has(chain.TxCID(*b.TxID()).Bytes()); has {
-				t.Fatal("the lost commit's transaction was written")
+				t.Fatal("the lost write's transaction was written")
 			}
 			v.Close()
-			// The half a's COMMIT carried wrote a's status fact.
+			// The half a's write carried wrote a's status fact.
 			writesA := false
-			for _, kv := range jo.halves[0].Puts {
+			for _, kv := range ra.Entered.Half.Puts {
 				writesA = writesA || bytes.HasPrefix(kv.Key, store.FactPrefix(chain.TxName(*a.TxID()), true))
 			}
 			if !writesA {
-				t.Fatalf("a's half: %+v", jo.halves[0])
+				t.Fatalf("a's half: %+v", ra.Half)
 			}
 			if st, err := svc.Status(ctx, *b.TxID()); err != nil || st != nil {
 				t.Fatalf("the chain holds the loser: %+v %v", st, err)
 			}
-			// The same kernel, still the writer: the CHECK again is the chain's refusal naming a.
-			r, err := k.Check(post("/txstatus/submit", bb, 3))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if ref := refusalIn(asMap(t, ok(t)(r, nil))); ref["code"] != "ERR_SPENT" || !bytes.Contains([]byte(ref["reason"].(string)), []byte(a.TxID().String())) {
-				t.Fatalf("%v", ref)
-			}
-			// Two READYs checked at one tip, reading different facts (two transactions): both written,
-			// neither sent back (design 2b-2: a commit between a check and its COMMIT is no condition).
-			rd, rx := check(post("/txstatus/submit", bd, 4)), check(post("/txstatus/submit", bx, 5))
-			if cd := asMap(t, ok(t)(commitOn(k, j, rd))); cd["committed"] == nil {
-				t.Fatalf("%v", cd)
+			// Two calls made at one tip, reading different facts (two transactions): both written,
+			// neither refused (design 2b-2: a write between a call and its write is no condition).
+			rd, rx := view(k, "ts", post("/txstatus/submit", bd), 4), view(k, "ts", post("/txstatus/submit", bx), 5)
+			if _, n := job(k, ts, rd); n != 0 {
+				t.Fatalf("d: %d reruns", n)
 			}
 			tip = tipOf("ts")
-			if cx := asMap(t, ok(t)(commitOn(k, j, rx))); cx["committed"] == nil || bytes.Equal(tipOf("ts"), tip) {
-				t.Fatalf("%v", cx)
+			if _, n := job(k, ts, rx); n != 0 || bytes.Equal(tipOf("ts"), tip) {
+				t.Fatalf("x: %d reruns", n)
 			}
-			runDue(t, k, 0)
-			k.Close()
+			runDue(t, k, ts, peers, 0)
 
 			read := func(n int64) map[string]any {
 				t.Helper()
-				r := asMap(t, asMap(t, asMap(t, ok(t)(k.Check(get("/txstatus/tx/"+d.TxID().String(), n))))["read"])["answer"])
-				body, err := dagcbor.Decode(r["body"].([]byte))
+				v := mustView(t, se, "ts")
+				defer v.Close()
+				r := pass(t, k, v, request("GET", "/txstatus/tx/"+d.TxID().String(), nil), at(n), peers)
+				if r.Response == nil || r.Response.Status != 200 {
+					t.Fatalf("%+v", r)
+				}
+				body, err := dagcbor.Decode(r.Response.Body)
 				if err != nil {
 					t.Fatal(err)
 				}
 				return asMap(t, body)
 			}
-			// deliver: the chain's status of txid as it holds it now, through CHECK and COMMIT. → the
-			// CHECK's answer when it is not ready ({refused} or {thread}), else nil.
-			deliver := func(txid chainhash.Hash, n int64) map[string]any {
+			// deliver: the chain's status of txid as it holds it now, entered on the writer (as the
+			// chain status service does, in a job) and written. → the call's answer when it built no
+			// step (a refusal, or the thread followed), else written and its due threads run: nil.
+			deliver := func(txid chainhash.Hash, n int64) *Entered {
 				t.Helper()
 				body, err := svc.StatusBody(ctx, txid, nil)
 				if err != nil || body == nil {
 					t.Fatalf("status body: %v %v", body, err)
 				}
-				arrival := map[string]any{"answer": map[string]any{"from": "chain", "name": store.ChainTxPrefix + txid.String(), "body": body}, "time": []any{1764547300 + n, 0}}
-				r, err := k.Check(arrival)
-				if err != nil || r.Error != "" {
-					t.Fatalf("%v %q", err, r.Error)
+				arrival := map[string]any{"answer": map[string]any{"from": "chain", "name": store.ChainTxPrefix + txid.String(), "body": body}}
+				r := enter(t, k, ts, arrival, at(n), peers)
+				if r.Step == nil {
+					return &r
 				}
-				fs, _ := dagcbor.Fields(r.OK)
-				if fs["ready"] == nil {
-					return asMap(t, ok(t)(r, nil))
-				}
-				out := asMap(t, ok(t)(k.Commit(fs["ready"])))
-				if out["committed"] == nil {
-					t.Fatalf("%v", out)
-				}
-				runDue(t, k, 0)
+				runDue(t, k, ts, peers, 0)
 				return nil
 			}
-			refused := func(m map[string]any) string {
-				if refusalIn(m) == nil {
+			refused := func(r *Entered) string {
+				if r == nil {
 					return ""
 				}
-				c, _ := refusalIn(m)["code"].(string)
+				c, _ := refusalOf(r.Response)["code"].(string)
 				return c
 			}
-			open("ts")
 			if got := read(7); got["submitted"] != true || got["status"] != "pending" || got["heard"] != nil {
 				t.Fatalf("%v", got)
 			}
@@ -413,16 +394,15 @@ func TestSubmitAndFollow(t *testing.T) {
 				t.Fatal(err)
 			}
 			if ans := deliver(*d.TxID(), 10); ans != nil {
-				t.Fatalf("%v", ans)
+				t.Fatalf("%+v %v", ans, refusalOf(ans.Response))
 			}
 			if got := read(11); got["status"] != "mined" || got["heard"] != "mined" {
 				t.Fatalf("%v", got)
 			}
 			// The same answer again: its thread, nothing written.
-			if ans := deliver(*d.TxID(), 12); ans == nil || ans["thread"] == nil {
-				t.Fatalf("%v", ans)
+			if ans := deliver(*d.TxID(), 12); ans == nil || ans.Response != nil || !ans.Thread.Defined() {
+				t.Fatalf("%+v", ans)
 			}
-			k.Close()
 		})
 	})
 }

@@ -21,12 +21,12 @@ package host
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/shruggr/skein/gohost/boot"
-	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 )
 
 // Instance: an instance the host runs: its handle and its apps.
@@ -87,45 +87,21 @@ func (h *Host) run(ctx context.Context, handle string) error {
 	return nil
 }
 
-// appsOf: the apps installed in handle, from its first step's facts (`kernel/head/<app>/app`, one per
-// app the image installed: the same set the boot answered), sorted. An image with no apps states no
-// such fact (kernel-zig/src/boot_rules.zig; the chain instance's image has no apps).
+// appsOf: the apps installed in handle, from its first step's facts (boot.Apps), read from its
+// store.
 func (h *Host) appsOf(ctx context.Context, handle string) ([]string, error) {
 	var apps []string
-	err := h.p.View(ctx, handle, func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": "kernel/step", "limit": 1})
+	err := h.p.View(ctx, handle, func(v store.View) error {
+		first, ok, err := store.FirstStep(v)
 		if err != nil {
 			return err
 		}
-		if r.Error != "" {
-			return fmt.Errorf("the first step: %s", r.Error)
-		}
-		v, err := r.Value()
-		if err != nil {
-			return err
-		}
-		rows, _ := v.([]any)
-		if len(rows) != 1 {
-			return fmt.Errorf("the first step: %d rows", len(rows))
-		}
-		row, _ := rows[0].(map[string]any)
-		step, _ := row["record"].(map[string]any)
-		facts, ok := step["facts"].([]any)
 		if !ok {
-			return fmt.Errorf("the first step: no facts")
+			return errors.New("no first step")
 		}
-		for _, f := range facts {
-			m, _ := f.(map[string]any)
-			name, _ := m["name"].(string)
-			if head, ok := strings.CutPrefix(name, "kernel/head/"); ok {
-				if app, ok := strings.CutSuffix(head, "/app"); ok {
-					apps = append(apps, app)
-				}
-			}
-		}
+		apps = boot.Apps(first)
 		return nil
 	})
-	sort.Strings(apps)
 	return apps, err
 }
 

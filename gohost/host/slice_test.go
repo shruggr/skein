@@ -15,7 +15,6 @@ import (
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
@@ -294,25 +293,35 @@ func TestPeekThreadFact(t *testing.T) {
 		}
 		var name string
 		var thread cid.Cid
-		if err := v.h.Pool().View(context.Background(), "ta", func(c *pool.Call) error {
-			r, err := c.Op("events", map[string]any{"prefix": "kernel/thread/"})
-			if err != nil || r.Error != "" {
-				t.Fatalf("events: %v %s", err, r.Error)
+		if err := v.h.Pool().View(context.Background(), "ta", func(s store.View) error {
+			// the newest kernel/thread/ fact (by version): the say thread's ending step
+			fs, err := store.Under(s, "kernel/thread/")
+			if err != nil || len(fs) == 0 {
+				t.Fatalf("kernel/thread/: %v %v", fs, err)
 			}
-			rows, _ := dagcbor.Decode(r.OK)
-			last := rows.([]any)[len(rows.([]any))-1].(map[string]any)
-			name = last["name"].(string)
-			if _, named := last["cid"]; named || last["id"] == nil || last["version"] == nil || len(last) != 4 {
-				t.Fatalf("an own row is {name, version, record, id}: %v", last)
+			last := fs[0]
+			for _, f := range fs[1:] {
+				if f.Tick > last.Tick || f.Tick == last.Tick && f.I > last.I {
+					last = f
+				}
+			}
+			name = last.Name
+			// The row as the host reads it by name (the kernel's `events` op is gone; the shape an app's
+			// own facts lookup answers, {name, version, record, id}, is pinned in kernel-zig
+			// runtime_test.zig "runtime stage B (7.3.5)"): its name, its version (tick, place 0: a
+			// step, not a marker) and the record it links — the thread's newest step.
+			if !last.Record.Defined() || last.Tick < 1 || last.I != 0 {
+				t.Fatalf("an own row is {name, version (tick, place 0), record}: %+v", last)
 			}
 			var err2 error
 			if thread, err2 = cid.Decode(strings.TrimPrefix(name, "kernel/thread/")); err2 != nil {
 				t.Fatalf("%s: %v", name, err2)
 			}
-			if r, err := c.Op("has", thread); err != nil || r.Error != "" {
-				t.Fatalf("has: %v %s", err, r.Error)
-			} else if has, _ := dagcbor.Decode(r.OK); has != true {
-				t.Fatal("ta holds no record of its thread")
+			if st, ok, err := store.ThreadStep(s, thread); err != nil || !ok || !st.CID.Equals(last.Record) || st.Tick != last.Tick || !st.Ended {
+				t.Fatalf("the row's record is not the thread's newest step: %+v %+v %v", st, last, err)
+			}
+			if has, err := s.Has(thread.Bytes()); err != nil || !has {
+				t.Fatalf("ta holds no record of its thread: %v", err)
 			}
 			return nil
 		}); err != nil {
@@ -333,12 +342,12 @@ func TestPeekThreadFact(t *testing.T) {
 		if th, _ := rec["thread"].(cid.Cid); !th.Equals(thread) || !isLink || !kc.Defined() || rec["ended"] != true || len(stated) != 1 || stated[0].(map[string]any)["name"] != said {
 			t.Fatalf("the fact tb read: %v", rec)
 		}
-		if err := v.h.Pool().View(context.Background(), "tb", func(c *pool.Call) error {
-			r, err := c.Op("has", thread)
-			if err != nil || r.Error != "" {
-				t.Fatalf("has: %v %s", err, r.Error)
+		if err := v.h.Pool().View(context.Background(), "tb", func(s store.View) error {
+			has, err := s.Has(thread.Bytes())
+			if err != nil {
+				t.Fatalf("has: %v", err)
 			}
-			if has, _ := dagcbor.Decode(r.OK); has != false {
+			if has {
 				t.Fatal("tb holds ta's thread")
 			}
 			return nil

@@ -90,7 +90,8 @@ func TestWalk(t *testing.T) {
 	}
 }
 
-// The source: Get reads the file now and checks it; Has answers the list; writes are refused.
+// The source: Get reads the file now and checks it; Has answers the list; given hands the blobs and
+// the input object by CID (the source has no write: the kernel's given side is read-only).
 func TestSource(t *testing.T) {
 	dir := t.TempDir()
 	write(t, filepath.Join(dir, "f"), "first")
@@ -113,10 +114,10 @@ func TestSource(t *testing.T) {
 	if ok, _ := s.Has(other.Bytes()); ok {
 		t.Error("has other")
 	}
-	for name, err := range map[string]error{"Put": s.Put(c.Bytes(), nil), "Begin": s.Begin(), "Rollback": s.Rollback(), "Commit": s.Commit()} {
-		if !errors.Is(err, ErrReadOnly) {
-			t.Errorf("%s: %v", name, err)
-		}
+	// the {image} call's given side: the walked blob by its CID, and the input object by its own
+	g, in, err := s.given(map[string]any{"handle": "x"})
+	if err != nil || string(g[string(c.Bytes())]) != "blob 5\x00first" || g[string(in.Bytes())] == nil || len(g) != 2 {
+		t.Fatalf("given %d %v", len(g), err)
 	}
 	// the file changes after the walk: same size, other bytes; then longer
 	write(t, filepath.Join(dir, "f"), "fir5t")
@@ -126,6 +127,9 @@ func TestSource(t *testing.T) {
 	write(t, filepath.Join(dir, "f"), "first and more")
 	if _, _, err := s.Get(c.Bytes()); err == nil {
 		t.Error("a grown file was answered")
+	}
+	if _, _, err := s.given(map[string]any{}); err == nil {
+		t.Error("a changed file was handed")
 	}
 }
 

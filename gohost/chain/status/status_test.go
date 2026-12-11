@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"github.com/shruggr/skein/gohost/tell"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 	"github.com/shruggr/skein/gohost/testsupport/fixture"
+	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
 var (
@@ -168,48 +170,110 @@ func (w *world) deliveries(h string, txid chainhash.Hash, vout int64) []delivere
 
 func (w *world) boot(h string) {
 	w.t.Helper()
-	src, err := w.s.Writer("boot/" + h)
+	given, in := txstatusImage(w.t, h)
+	if out, err := w.p.Image(w.ctx, h, given, in, time.Unix(1764547200, 0)); err != nil || !out.Wrote {
+		w.t.Fatalf("the image of %s: %+v %v", h, out, err)
+	}
+}
+
+// txstatusImage: the txstatus fixture as instance handle — images/default with ../txstatus installed
+// (fixture.TxstatusArgs's files) — as the {image} call's given side (every file's git blob and the
+// input object, by CID bytes) and the input object's CID.
+func txstatusImage(t testing.TB, handle string) (map[string][]byte, cid.Cid) {
+	t.Helper()
+	given := map[string][]byte{}
+	blob := func(b []byte) cid.Cid {
+		c, obj := imagetest.Blob(b)
+		given[string(c.Bytes())] = obj
+		return c
+	}
+	files := func(dir string) []any {
+		var paths []string
+		if err := filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				if info.Name() == ".git" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			paths = append(paths, p)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sort.Strings(paths)
+		var out []any
+		for _, p := range paths {
+			info, _ := os.Stat(p)
+			rel, _ := filepath.Rel(dir, p)
+			mode := "100644"
+			if info.Mode()&0o100 != 0 {
+				mode = "100755"
+			}
+			b, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, map[string]any{"path": filepath.ToSlash(rel), "mode": mode, "blob": blob(b)})
+		}
+		return out
+	}
+	img := files(filepath.Join(fixture.Root(), "images", "default"))
+	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": blob([]byte(`{"install": ["../txstatus"]}`))})
+	apps := map[string]any{"../txstatus": files(fixture.Txstatus())}
+	b := dagcbor.MustEncode(map[string]any{"image": img, "apps": apps, "identity": fixture.Identity, "handle": handle})
+	in, err := cid.Prefix{Version: 1, Codec: cid.DagCBOR, MhType: mh.SHA2_256, MhLength: -1}.Sum(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	given[string(in.Bytes())] = b
+	return given, in
+}
+
+// request: a request's arrival and its time (each its own second).
+func (w *world) request(path string, body []byte) (map[string]any, time.Time) {
+	n := w.clock.Add(1)
+	rec := map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}}
+	return map[string]any{"request": map[string]any{"record": rec}}, time.Unix(time.Now().Unix()+n, 0)
+}
+
+// commit: a request through h (its view pass and, with a step built, its one job: pool.Pool.Enter);
+// what it came to (Wrote: its admitting step written).
+func (w *world) commit(h, path string, body []byte) pool.Entered {
+	w.t.Helper()
+	a, at := w.request(path, body)
+	e, err := w.p.Enter(w.ctx, h, a, at)
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	if _, err := w.p.Boot(w.ctx, h, src, fixture.TxstatusArgs(w.t, src, h)); err != nil {
-		w.t.Fatal(err)
-	}
+	return e
 }
 
-func (w *world) request(path string, body []byte) map[string]any {
-	n := w.clock.Add(1)
-	return map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}},
-		"time": []any{time.Now().Unix() + n, int64(0)}}
+// shown: e for a failure message (a response's status and body).
+func shown(e pool.Entered) any {
+	if e.Response != nil {
+		return map[string]any{"status": e.Response.Status, "body": string(e.Response.Body)}
+	}
+	return e
 }
 
-// commit: a request through h (CHECK on a view, COMMIT in a job); its COMMIT's answer.
-func (w *world) commit(h, path string, body []byte) map[string]any {
-	w.t.Helper()
-	a := w.request(path, body)
-	var r kernel.Reply
-	if err := w.p.View(w.ctx, h, func(c *pool.Call) (err error) { r, err = c.Check(a); return err }); err != nil {
-		w.t.Fatal(err)
+// record: the record c, read from v and decoded.
+func record(v store.View, c cid.Cid) (map[string]any, error) {
+	b, ok, err := v.Get(c.Bytes())
+	if err != nil || !ok {
+		return nil, err
 	}
-	var out map[string]any
-	if err := w.p.Job(w.ctx, h, func(wr *pool.Writer) error {
-		c, err := wr.Commit(a, r)
-		if err != nil {
-			return err
-		}
-		out, _ = dagcbor.Map(c.Reply.OK)
-		return nil
-	}); err != nil {
-		w.t.Fatal(err)
-	}
-	return out
+	return dagcbor.Map(b)
 }
 
 // submit: tx's BEEF through h's submit row, committed.
 func (w *world) submit(h string, tx *transaction.Transaction) {
 	w.t.Helper()
-	if m := w.commit(h, "/txstatus/submit", chaintest.BEEF(w.t, tx)); m["committed"] == nil {
-		w.t.Fatalf("submit on %s: %v", h, m)
+	if e := w.commit(h, "/txstatus/submit", chaintest.BEEF(w.t, tx)); !e.Wrote {
+		w.t.Fatalf("submit on %s: %v", h, shown(e))
 	}
 }
 
@@ -217,18 +281,19 @@ func (w *world) submit(h string, tx *transaction.Transaction) {
 func (w *world) follows(h string, txid chainhash.Hash) []map[string]any {
 	w.t.Helper()
 	var out []map[string]any
-	if err := w.p.View(w.ctx, h, func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": FollowName(txid)})
+	if err := w.p.View(w.ctx, h, func(v store.View) error {
+		fs, err := store.Under(v, FollowName(txid))
 		if err != nil {
 			return err
 		}
-		v, err := r.Value()
-		if err != nil {
-			return err
-		}
-		rows, _ := v.([]any)
-		for _, x := range rows {
-			rec, _ := x.(map[string]any)["record"].(map[string]any)
+		for _, f := range fs {
+			if f.Name != FollowName(txid) {
+				continue
+			}
+			rec, err := record(v, f.Record)
+			if err != nil {
+				return err
+			}
 			out = append(out, rec)
 		}
 		return nil
@@ -325,25 +390,24 @@ func (w *world) funded(n int) *transaction.Transaction {
 func (w *world) statusSteps(h string) int {
 	w.t.Helper()
 	n := 0
-	if err := w.p.View(w.ctx, h, func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": "kernel/step"})
+	if err := w.p.View(w.ctx, h, func(v store.View) error {
+		fs, err := store.Under(v, store.StepFact)
 		if err != nil {
 			return err
 		}
-		rows, err := r.Value()
-		if err != nil {
-			return err
-		}
-		for _, x := range rows.([]any) {
-			kr, err := c.Op("get", x.(map[string]any)["record"].(map[string]any)["kernel"])
+		for _, f := range fs {
+			if f.Name != store.StepFact {
+				continue
+			}
+			st, err := store.ReadStep(v, f.Record)
 			if err != nil {
 				return err
 			}
-			k, err := kr.Value()
+			k, err := record(v, st.Kernel)
 			if err != nil {
 				return err
 			}
-			if k.(map[string]any)["method"] == "kernel.chain" {
+			if k["method"] == "kernel.chain" {
 				n++
 			}
 		}
@@ -354,11 +418,12 @@ func (w *world) statusSteps(h string) int {
 	return n
 }
 
-// deliver: an answer {from: chain, name, body} through h's CHECK and COMMIT. → the code ("" taken).
+// deliver: an answer {from: chain, name, body} to h, one call and its write in a job (deliverOne:
+// pool.Writer.Enter). → the code ("" taken).
 func (w *world) deliver(h string, txid chainhash.Hash, body any) string {
 	w.t.Helper()
 	var code string
-	arrival := map[string]any{"answer": map[string]any{"from": "chain", "name": FollowName(txid), "body": body}, "time": []any{time.Now().Unix(), int64(0)}}
+	arrival := map[string]any{"answer": map[string]any{"from": "chain", "name": FollowName(txid), "body": body}}
 	if err := w.p.Job(w.ctx, h, func(wr *pool.Writer) (err error) {
 		code, err = deliverOne(wr, arrival)
 		return err
@@ -617,8 +682,8 @@ func TestAppServiceRequestIsNotFollowing(t *testing.T) {
 		tx := w.c.Spend(f, 0, 900, nil)
 		w.submit("ts", tx)
 		req := dagcbor.MustEncode(map[string]any{"service": "chain", "path": "tx/" + tx.TxID().String(), "record": map[string]any{}})
-		if m := w.commit("n", "/srv", req); m["committed"] == nil {
-			t.Fatalf("%v", m)
+		if e := w.commit("n", "/srv", req); !e.Wrote {
+			t.Fatalf("%v", shown(e))
 		}
 		w.mine(tx)
 		w.waitStatus("ts", *tx.TxID(), "mined")
@@ -635,8 +700,9 @@ func TestAppServiceRequestIsNotFollowing(t *testing.T) {
 	})
 }
 
-// bootNext: an instance h of the app next (kernel-zig/test/call/next.wasm), made by hand with the
-// `image` op: one row, POST /srv → next.main.srvstep (srv of the body {service, path, record}).
+// bootNext: an instance h of the app next (kernel-zig/test/call/next.wasm), made by the {image}
+// arrival (imagetest): one row, POST /srv → next.main.srvstep (srv of the body {service, path,
+// record}).
 func (w *world) bootNext(h string) {
 	t := w.t
 	t.Helper()
@@ -644,30 +710,10 @@ func (w *world) bootNext(h string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hs, _ := mh.Sum(b, mh.SHA2_256, -1)
-	code := cid.NewCidV1(cid.Raw, hs)
 	rows := []any{map[string]any{"kind": "request", "path": "/srv", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.srvstep"}}
-	if err := w.p.Job(w.ctx, h, func(wr *pool.Writer) error {
-		put := func(v any) cid.Cid {
-			r, err := wr.Op("put", v)
-			if err != nil || r.Error != "" {
-				t.Fatalf("put: %v %s", err, r.Error)
-			}
-			c, _ := dagcbor.Decode(r.OK)
-			return c.(cid.Cid)
-		}
-		if r, err := wr.Op("putblock", map[string]any{"cid": code, "bytes": b}); err != nil || r.Error != "" {
-			t.Fatalf("putblock: %v %s", err, r.Error)
-		}
-		prog := put(map[string]any{"kind": "program", "name": "next", "app": "next", "code": map[string]any{"wasm": code}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
-		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
-		g := put(map[string]any{"kind": "genesis", "identity": fixture.Identity, "handle": h, "routes": rows, "heads": map[string]any{"next/app": app}})
-		if r, err := wr.Op("image", map[string]any{"image": g, "time": []any{1, 0}}); err != nil || r.Error != "" {
-			t.Fatalf("image: %v %s", err, r.Error)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	im := imagetest.MustBuild(t, imagetest.Spec{Rows: rows, Apps: []imagetest.App{imagetest.Next(b)}, Identity: fixture.Identity, Handle: h})
+	if out, err := w.p.Image(w.ctx, h, im.Given, im.Input, time.Unix(1, 0)); err != nil || !out.Wrote {
+		t.Fatalf("the image of %s: %+v %v", h, shown(out), err)
 	}
 }
 
@@ -675,19 +721,13 @@ func (w *world) bootNext(h string) {
 func (w *world) heard(h string, txid chainhash.Hash) map[string]any {
 	w.t.Helper()
 	var out map[string]any
-	if err := w.p.View(w.ctx, h, func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": "txstatus/status/" + txid.String(), "latest": true})
-		if err != nil {
+	if err := w.p.View(w.ctx, h, func(v store.View) error {
+		f, ok, err := store.Latest(v, "txstatus/status/"+txid.String())
+		if err != nil || !ok {
 			return err
 		}
-		v, err := r.Value()
-		if err != nil {
-			return err
-		}
-		if rows, _ := v.([]any); len(rows) > 0 {
-			out, _ = rows[len(rows)-1].(map[string]any)["record"].(map[string]any)
-		}
-		return nil
+		out, err = record(v, f.Record)
+		return err
 	}); err != nil {
 		w.t.Fatal(err)
 	}
@@ -710,8 +750,8 @@ func TestSubmitFromAppIsFollowed(t *testing.T) {
 			path string
 			tx   *transaction.Transaction
 		}{{"/txstatus/make", a}, {"/txstatus/checkmake", b}} {
-			if m := w.commit("ts", x.path, chaintest.BEEF(t, x.tx)); m["committed"] == nil {
-				t.Fatalf("%s: %v", x.path, m)
+			if e := w.commit("ts", x.path, chaintest.BEEF(t, x.tx)); !e.Wrote {
+				t.Fatalf("%s: %v", x.path, shown(e))
 			}
 			w.waitStatus("ts", *x.tx.TxID(), "pending")
 		}

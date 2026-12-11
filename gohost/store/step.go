@@ -216,6 +216,7 @@ type SettledStep struct {
 	Ended  bool
 	Client cid.Cid // cid.Undef: none
 	Kernel cid.Cid
+	Facts  []string // the names of the facts it states, in order
 }
 
 // factAt: an instance fact key and its value read as a FactAt.
@@ -247,6 +248,26 @@ func Latest(s Store, name string) (FactAt, bool, error) {
 	}
 	f, err := factAt(kvs[0])
 	return f, err == nil, err
+}
+
+// First: the oldest version of the fact name; false: none.
+func First(s Store, name string) (FactAt, bool, error) {
+	kvs, err := s.Keys(FactPrefix(name, true), append(FactPrefix(name, false), 1), 1, false)
+	if err != nil || len(kvs) == 0 {
+		return FactAt{}, false, err
+	}
+	f, err := factAt(kvs[0])
+	return f, err == nil, err
+}
+
+// FirstStep: the instance's first settled step; false: none (not made).
+func FirstStep(s Store) (SettledStep, bool, error) {
+	f, ok, err := First(s, StepFact)
+	if err != nil || !ok {
+		return SettledStep{}, false, err
+	}
+	st, err := ReadStep(s, f.Record)
+	return st, err == nil, err
 }
 
 // Under: every version of every fact whose name starts with prefix, in key order (name, then
@@ -338,6 +359,15 @@ func ReadStep(s Store, c cid.Cid) (SettledStep, error) {
 		if st.Client, ok = x.(cid.Cid); !ok {
 			return SettledStep{}, fmt.Errorf("store: the settled step %s: client is no link", c)
 		}
+	}
+	fs, _ := m["facts"].([]any)
+	for _, f := range fs {
+		fm, _ := f.(map[string]any)
+		name, ok := fm["name"].(string)
+		if !ok {
+			return SettledStep{}, fmt.Errorf("store: the settled step %s: a fact with no name", c)
+		}
+		st.Facts = append(st.Facts, name)
 	}
 	return st, nil
 }

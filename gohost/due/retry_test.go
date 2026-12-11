@@ -12,11 +12,8 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/due"
-	"github.com/shruggr/skein/gohost/kernel"
-	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/pebble"
-	"github.com/shruggr/skein/gohost/testsupport/fixture"
 )
 
 // h2: a second instance of the txstatus fixture.
@@ -78,62 +75,39 @@ func (w *holdingWriter) Chain(p store.ChainPart) error {
 // boot: the txstatus fixture as instance handle.
 func (n *node) boot(handle string) {
 	n.t.Helper()
-	src, err := n.s.Writer("boot/" + handle)
-	if err != nil {
-		n.t.Fatal(err)
-	}
-	if _, err := n.p.Boot(n.ctx, handle, src, fixture.TxstatusArgs(n.t, src, handle)); err != nil {
-		n.t.Fatal(err)
+	given, in := txstatusImage(n.t, handle)
+	if out, err := n.p.Image(n.ctx, handle, given, in, time.Unix(1764547200, 0)); err != nil || !out.Wrote {
+		n.t.Fatalf("the image: %+v %v", out, err)
 	}
 }
 
-// sayN: a say request of its own (value v).
-func sayN(v int64) map[string]any {
+// sayN: a say request of its own (value v), and its time.
+func sayN(v int64) (map[string]any, time.Time) {
 	body := dagcbor.MustEncode(map[string]any{"name": said, "value": v})
-	return map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": "/txstatus/say", "query": "", "headers": map[string]any{}, "body": body}},
-		"time": []any{int64(1764547300) + v, int64(0)}}
+	return map[string]any{"request": map[string]any{"record": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": "/txstatus/say", "query": "", "headers": map[string]any{}, "body": body}}}},
+		time.Unix(1764547300+v, 0)
 }
 
-// commit: a's CHECK on a view and its COMMIT in a job of handle; the thread it opened.
-func (n *node) commit(handle string, a map[string]any) cid.Cid {
+// commit: say request v's view pass and its one job on handle (pool.Pool.Enter), which writes its
+// admitting step; the thread it opened.
+func (n *node) commit(handle string, v int64) cid.Cid {
 	n.t.Helper()
-	var r kernel.Reply
-	if err := n.p.View(n.ctx, handle, func(c *pool.Call) (err error) { r, err = c.Check(a); return err }); err != nil {
-		n.t.Fatal(err)
+	a, at := sayN(v)
+	e, err := n.p.Enter(n.ctx, handle, a, at)
+	if err != nil || !e.Wrote || !e.Thread.Defined() {
+		n.t.Fatalf("the request: %+v %v", e, err)
 	}
-	var c pool.Committed
-	if err := n.p.Job(n.ctx, handle, func(w *pool.Writer) (err error) { c, err = w.Commit(a, r); return err }); err != nil {
-		n.t.Fatal(err)
-	}
-	v, err := c.Reply.Value()
-	m, _ := v.(map[string]any)
-	com, _ := m["committed"].(map[string]any)
-	th, _ := com["thread"].(cid.Cid)
-	if err != nil || !th.Defined() {
-		n.t.Fatalf("the COMMIT: %v %v", v, err)
-	}
-	return th
+	return e.Thread
 }
 
 // stepsOn: the steps of thread on handle (its place-0 rows of kernel/thread/<thread>).
 func (n *node) stepsOn(handle string, thread cid.Cid) int {
 	n.t.Helper()
 	k := 0
-	if err := n.p.View(n.ctx, handle, func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": due.ThreadFacts + thread.String()})
-		if err != nil || r.Error != "" {
-			n.t.Fatalf("events: %v %s", err, r.Error)
+	for _, f := range n.factsOn(handle, due.ThreadFacts+thread.String()) {
+		if f.I == 0 {
+			k++
 		}
-		v, err := r.Value()
-		rows, _ := v.([]any)
-		for _, x := range rows {
-			if ver, _ := x.(map[string]any)["version"].(map[string]any); ver["i"] == int64(0) {
-				k++
-			}
-		}
-		return err
-	}); err != nil {
-		n.t.Fatal(err)
 	}
 	return k
 }
@@ -141,20 +115,7 @@ func (n *node) stepsOn(handle string, thread cid.Cid) int {
 // saidOn: how many times handle's say handlers stated `said`.
 func (n *node) saidOn(handle string) int {
 	n.t.Helper()
-	k := 0
-	if err := n.p.View(n.ctx, handle, func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": said})
-		if err != nil || r.Error != "" {
-			n.t.Fatalf("events: %v %s", err, r.Error)
-		}
-		v, err := r.Value()
-		rows, _ := v.([]any)
-		k = len(rows)
-		return err
-	}); err != nil {
-		n.t.Fatal(err)
-	}
-	return k
+	return len(n.factsOn(handle, said))
 }
 
 // waitFor: cond true within 20 s, or the test fails.
@@ -181,9 +142,9 @@ func TestHeldStepHoldsNoOther(t *testing.T) {
 	defer n.close()
 	n.boot(h)
 	n.boot(h2)
-	x := n.commit(h, sayN(1))
-	y := n.commit(h, sayN(2))
-	z := n.commit(h2, sayN(3))
+	x := n.commit(h, 1)
+	y := n.commit(h, 2)
+	z := n.commit(h2, 3)
 	e.hold(x)
 	n.start()
 	waitFor(t, "y's handler step (same instance)", func() bool { return n.stepsOn(h, y) == 2 })
@@ -213,8 +174,8 @@ func TestCrashHeldChild(t *testing.T) {
 	e := &holding{Engine: base}
 	n := newNode(t, e)
 	n.boot(h)
-	x := n.commit(h, sayN(1))
-	y := n.commit(h, sayN(2))
+	x := n.commit(h, 1)
+	y := n.commit(h, 2)
 	e.hold(x)
 	n.start()
 	waitFor(t, "y's handler step", func() bool { return n.stepsOn(h, y) == 2 })
@@ -254,10 +215,21 @@ func TestCrashWithOneHeld(t *testing.T) {
 		t.Fatalf("said %d times, want x's and y's, once each", got)
 	}
 	var threads []cid.Cid
-	for _, r := range n.rows("kernel/step") {
-		if th, ok := r.(map[string]any)["record"].(map[string]any)["thread"].(cid.Cid); ok {
-			threads = append(threads, th)
+	if err := n.p.View(n.ctx, h, func(v store.View) error {
+		fs, err := store.Under(v, store.StepFact)
+		for _, f := range fs {
+			if f.Name != store.StepFact {
+				continue
+			}
+			st, err := store.ReadStep(v, f.Record)
+			if err != nil {
+				return err
+			}
+			threads = append(threads, st.Thread)
 		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 	for _, th := range threads {
 		if k := n.stepsOn(h, th); k > 2 {

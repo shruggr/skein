@@ -12,16 +12,17 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 )
 
-// eventsUnder: the facts of h under the name prefix (the kernel's `events` op on a view).
-func (v *env) eventsUnder(h, prefix string) []any {
+// eventsUnder: every version of every fact of h under the name prefix (store.Under, on a view).
+func (v *env) eventsUnder(h, prefix string) []store.FactAt {
 	v.t.Helper()
-	var out []any
-	if err := v.h.Pool().View(context.Background(), h, func(c *pool.Call) error {
-		out, _ = okv(v.t)(c.Op("events", map[string]any{"prefix": prefix})).([]any)
-		return nil
+	var out []store.FactAt
+	if err := v.h.Pool().View(context.Background(), h, func(s store.View) error {
+		var err error
+		out, err = store.Under(s, prefix)
+		return err
 	}); err != nil {
 		v.t.Fatal(err)
 	}

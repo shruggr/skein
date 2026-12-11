@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/ipfs/go-cid"
@@ -17,22 +18,17 @@ import (
 )
 
 // bootTxstatus: instance h made from the default image with the chain slice's fixture app txstatus
-// (kernel-zig/test/call/txstatus) installed.
+// (kernel-zig/test/call/txstatus) installed, through Pool.Image (the {image} arrival, its given
+// side the walked blobs and the boot input object).
 func bootTxstatus(t testing.TB, p *Pool, s store.Engine, h string) {
 	t.Helper()
-	src, err := s.Writer("boot/" + h)
-	if err != nil {
-		t.Fatal(err)
-	}
-	img := walk(t, src, filepath.Join(root, "images", "default"))
-	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(t, src, []byte(`{"install": ["../txstatus"]}`))})
-	app := walk(t, src, filepath.Join(root, "kernel-zig", "test", "call", "txstatus"))
-	ans, err := p.Boot(context.Background(), h, src, bootArgs(img, map[string]any{"../txstatus": app}, h))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m, _ := dagcbor.Map(ans); m["genesis"] == nil {
-		t.Fatalf("not made: %v", m)
+	given := map[string][]byte{}
+	img := walk(t, given, filepath.Join(root, "images", "default"))
+	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(given, []byte(`{"install": ["../txstatus"]}`))})
+	app := walk(t, given, filepath.Join(root, "kernel-zig", "test", "call", "txstatus"))
+	out, err := p.Image(context.Background(), h, given, bootInput(t, given, img, map[string]any{"../txstatus": app}, h), time.Unix(1764547200, 0))
+	if err != nil || !out.Wrote {
+		t.Fatalf("not made: %+v %s %v", out, bodyOf(out.Response), err)
 	}
 }
 
@@ -75,15 +71,15 @@ func statusOf(t testing.TB, svc *chain.Service, tx *transaction.Transaction) any
 	return r.Fields["status"]
 }
 
-// The chain at the pool (kernel-app section 6; design-agreed-2026-12-05 section 2b): the fixture app's
-// submit is checked in its CHECK (kernel.beef: the chain's one host function, its whole half kept
-// with the call) and its COMMIT is ONE write of the admitting step and that half (the join). A second
-// spend of the same output, checked before the first committed, loses the chain's condition at its
-// COMMIT (the output its half read unspent is spent): `again`, its CHECK runs again and the chain,
-// reading as it stands, refuses it with ERR_SPENT naming the spender; nothing of its batch is
-// written, its transaction's blocks included; the chain holds nothing of it; the kernel stays the
-// writer. A transaction the chain already holds spent is refused at the CHECK. The kernel reads the chain's fact through the one read (`events` with source
-// `chain`) on a view.
+// The chain at the pool (kernel-app section 6; design-agreed-2026-12-05 section 2b; plan-ka-stage5
+// section 0): the fixture app's submit is checked in its call (kernel.beef: the chain's one host
+// function, its whole half kept with the call) and its write is ONE write of the admitting step and
+// that half (the join). A second spend of the same output, passed before the first was written,
+// loses the chain's condition at its write (the output its half read unspent is spent): refused,
+// its call runs again and the chain, reading as it stands, refuses it with ERR_SPENT naming the
+// spender; nothing of its call is written, its transaction's blocks included; the chain holds
+// nothing of it. A transaction the chain already holds spent is refused at the view pass. The
+// chain's fact of the first is there to read by name.
 func TestJoin(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -93,21 +89,16 @@ func TestJoin(t *testing.T) {
 			a, b := c.Spend(f, 0, 900, nil), c.Spend(f, 0, 800, nil)
 			ba, bb := chaintest.BEEF(t, a), chaintest.BEEF(t, b)
 			n0 := logLen(t, p, "ts")
-			var ca, cb Committed
+			var ca, cb Entered
 			if err := p.Job(ctx, "ts", func(w *Writer) error {
 				aa, ab := request("/txstatus/submit", ba), request("/txstatus/submit", bb)
-				ra, err := w.Check(aa)
-				if err != nil {
+				ra := checkW(t, w, aa)
+				rb := checkW(t, w, ab)
+				var err error
+				if ca, err = commitIn(w, aa, ra); err != nil {
 					return err
 				}
-				rb, err := w.Check(ab)
-				if err != nil {
-					return err
-				}
-				if ca, err = w.Commit(aa, ra); err != nil {
-					return err
-				}
-				cb, err = w.Commit(ab, rb)
+				cb, err = commitIn(w, ab, rb)
 				return err
 			}); err != nil {
 				t.Fatal(err)
@@ -119,16 +110,16 @@ func TestJoin(t *testing.T) {
 			if body := asMap(t, mustDecode(t, ans["body"].([]byte))); body["txid"] != a.TxID().String() {
 				t.Fatalf("%v", body)
 			}
-			// b's half read the output unspent; a spent it: b's write lost that condition (-3 →
-			// `again`), its CHECK ran again and the chain refused it, ERR_SPENT naming a.
-			ref := refusalIn(asMap(t, mustDecode(t, cb.Reply.OK)))
+			// b's half read the output unspent; a spent it: b's write lost that condition (refused),
+			// its call ran again and the chain refused it, ERR_SPENT naming a.
+			ref := refusedOf(cb)
 			if cb.Reruns != 1 || ref["status"] != int64(409) || ref["code"] != "ERR_SPENT" || !strings.Contains(ref["reason"].(string), a.TxID().String()) {
 				t.Fatalf("%d reruns: %v", cb.Reruns, ref)
 			}
 			if n := logLen(t, p, "ts"); n != n0+1 {
 				t.Fatalf("log %d, want %d", n, n0+1)
 			}
-			// The whole batch dropped, blocks included; the chain holds nothing of b.
+			// The whole call dropped, blocks included; the chain holds nothing of b.
 			v, err := s.View("ts")
 			if err != nil {
 				t.Fatal(err)
@@ -157,20 +148,18 @@ func TestJoin(t *testing.T) {
 			if st := statusOf(t, svc, b); st != nil {
 				t.Fatalf("b: %v", st)
 			}
-			// Now the chain holds a: a spend of the same output is refused at the CHECK.
-			if err := p.View(ctx, "ts", func(c *Call) error {
-				r := asMap(t, ok(t)(c.Check(request("/txstatus/submit", bb))))
-				if code := refusalIn(r)["code"]; code != "ERR_SPENT" {
-					t.Errorf("%v", r)
-				}
-				// The one read: the chain's fact of a, by the kernel.
-				rows := ok(t)(c.Op("events", map[string]any{"source": "chain", "name": chain.TxName(*a.TxID()), "latest": true})).([]any)
-				if len(rows) != 1 || asMap(t, asMap(t, rows[0])["record"])["status"] != "pending" {
-					t.Errorf("%v", rows)
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
+			// Now the chain holds a: a spend of the same output is refused at the view pass.
+			if r := passOn(t, p, "ts", request("/txstatus/submit", bb)); refusalOf(r.Response)["code"] != "ERR_SPENT" {
+				t.Errorf("%+v %s", r.Out, bodyOf(r.Response))
+			}
+			// The chain's fact of a, read by name on the chain's committed state.
+			name := chain.TxName(*a.TxID())
+			kvs, err := cv.Keys(store.FactPrefix(name, true), append(store.FactPrefix(name, false), 1), 1, true)
+			if err != nil || len(kvs) != 1 {
+				t.Fatalf("%s: %d versions %v", name, len(kvs), err)
+			}
+			if rec := readMap(t, cv, mustDecode(t, kvs[0].Value).(cid.Cid)); rec["status"] != "pending" {
+				t.Errorf("%v", rec)
 			}
 		})
 	})
@@ -193,46 +182,50 @@ func testHalf(t testing.TB, n string) *store.ChainPart {
 	}
 }
 
-// The half rides only the admitting write (a COMMIT's): a write that is not one takes none, and is
-// written without it; the admitting write lands with it.
+// The half rides the write of the call that worked it out (plan-ka-stage5 section 0, C-4): a call's
+// Entered with a chain half is written with it (Writer.Commit: the step, held to its reads, and the
+// half); one with no half carries none; an answer with no step writes nothing, its half included.
 func TestJoinHalfOnlyAdmitting(t *testing.T) {
-	eachStore(t, func(t *testing.T, s store.Engine) {
-		block := cid.NewCidV1(cid.Raw, []byte("\x00block")).Bytes()
-		held := func() bool {
-			v, err := s.ChainView()
-			if err != nil {
-				t.Fatal(err)
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			p, _ := newPool(t, e, s, Config{})
+			makeInstance(t, p, "a")
+			held := func(n string) bool {
+				v, err := s.ChainView()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer v.Close()
+				_, ok, err := v.Key(store.FactKey("chain/test/"+n, 1))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return ok
 			}
-			defer v.Close()
-			_, ok, err := v.Key(store.FactKey("chain/test/x", 1))
-			if err != nil {
-				t.Fatal(err)
+			write := func(x arrival, half *store.ChainPart) {
+				t.Helper()
+				e := passOn(t, p, "a", x)
+				if e.Half != nil {
+					t.Fatalf("a call that asked no chain has a half: %+v", e.Half)
+				}
+				e.Half = half
+				if err := p.Job(context.Background(), "a", func(w *Writer) error { return w.Commit(e) }); err != nil {
+					t.Fatal(err)
+				}
 			}
-			return ok
-		}
-		try := func(admitting bool) error {
-			w, err := s.Writer("x")
-			if err != nil {
-				t.Fatal(err)
+			// An answer with no step (a read): nothing written, its half neither.
+			write(request("/r", nil), testHalf(t, "r"))
+			if held("r") {
+				t.Fatal("an answer with no step wrote its half")
 			}
-			j := &joined{Store: w, c: &call{p: &Pool{}, ctx: context.Background()}}
-			j.Begin()
-			j.Put(block, []byte("b"))
-			j.half, j.admitting = testHalf(t, "x"), admitting // Writer.commit sets both
-			return j.Commit()
-		}
-		if err := try(false); err != nil {
-			t.Fatal(err)
-		}
-		if held() {
-			t.Fatal("a write that is not the admitting step's carried the half")
-		}
-		if err := try(true); err != nil {
-			t.Fatal(err)
-		}
-		if !held() {
-			t.Fatal("the admitting write did not carry the half")
-		}
+			// A step with no half: written alone.
+			write(request("/c", []byte("no half")), nil)
+			// A step with its call's half: written with it.
+			write(request("/c", []byte("a half")), testHalf(t, "x"))
+			if !held("x") {
+				t.Fatal("the step's write did not carry its call's half")
+			}
+		})
 	})
 }
 

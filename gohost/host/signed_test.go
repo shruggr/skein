@@ -22,7 +22,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/auth"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 )
 
 // sent: one request as the client sent it, to send again (a replay) or altered.
@@ -132,16 +132,19 @@ func signedReply(r reply) bool { return r.header.Get("x-bsv-auth-signature") != 
 // COMMIT's step, `kernel.commit`, links the door it admitted by, a block of its own).
 func (v *env) tipAdmitted(h string) (k, d map[string]any) {
 	v.t.Helper()
-	if err := v.h.Pool().View(context.Background(), h, func(c *pool.Call) error {
-		rows := okv(v.t)(c.Op("events", map[string]any{"name": "kernel/step"})).([]any)
+	if err := v.h.Pool().View(context.Background(), h, func(s store.View) error {
+		rows := versionsOf(v.t, s, store.StepFact)
 		for i := len(rows) - 1; i >= 0; i-- {
-			st := rows[i].(map[string]any)["record"].(map[string]any)
-			kp := okv(v.t)(c.Op("get", st["kernel"].(cid.Cid))).(map[string]any)
+			st, err := store.ReadStep(s, rows[i].Record)
+			if err != nil {
+				return err
+			}
+			kp := getMap(v.t, s, st.Kernel)
 			dc, ok := kp["door"].(cid.Cid)
 			if kp["method"] != "kernel.commit" || !ok {
 				continue
 			}
-			k, d = kp, okv(v.t)(c.Op("get", dc)).(map[string]any)
+			k, d = kp, getMap(v.t, s, dc)
 			return nil
 		}
 		return nil
@@ -200,8 +203,8 @@ func TestSigned(t *testing.T) {
 		}
 		// The record's signature is the module's map; its path the path as sent, base 0.
 		var rec map[string]any
-		if err := v.h.Pool().View(context.Background(), "appa", func(c *pool.Call) error {
-			rec = okv(t)(c.Op("get", e["request"].(cid.Cid))).(map[string]any)
+		if err := v.h.Pool().View(context.Background(), "appa", func(s store.View) error {
+			rec = getMap(t, s, e["request"].(cid.Cid))
 			return nil
 		}); err != nil {
 			t.Fatal(err)

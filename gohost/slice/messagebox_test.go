@@ -32,8 +32,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/kernel"
-	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
@@ -63,8 +62,8 @@ func TestMessagebox(t *testing.T) {
 		out := mbHarness(t, node, filepath.Join("..", "cmd", "skein", "testdata", "messagebox.mjs"), "http://"+mbHandle+".localhost:"+port, modules, oneSat)
 		mbCheck(t, out, oneSat != "", func(q map[string]any) []mbRow {
 			var rows []mbRow
-			e.view(mbHandle, func(c *pool.Call, ok func(kernel.Reply, error) any) {
-				rows = mbRows(t, ok(c.Op("events", q)))
+			e.view(mbHandle, func(s store.View) {
+				rows = mbRows(t, eventsIn(t, s, q))
 			})
 			return rows
 		})

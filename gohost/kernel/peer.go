@@ -62,9 +62,9 @@ func (k *Kernel) request(op string, v []byte) ([]byte, error) {
 		}
 		return dagcbor.Encode(ans)
 	case "chain.check":
-		// The chain's one host function (Peers.ChainCheck): the half of a pass joined to the frame's
-		// half so far (store.JoinChain; plan-ka-chain 8.2) — the frame's one half, its step's write's
-		// (Reply.Chain for a CHECK; storeCommit for a due call). A refusal adds nothing.
+		// The chain's one host function (Peers.ChainCheck): the half of a pass joined to the call's
+		// half so far (store.JoinChain; plan-ka-chain 8.2) — the call's one half, its step's write's
+		// (Entered.Half). A refusal adds nothing.
 		if k.peers.ChainCheck == nil {
 			return nil, errors.New("this host answers no chain")
 		}

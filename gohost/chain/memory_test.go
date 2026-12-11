@@ -186,7 +186,7 @@ func TestHeaderPathReadsNoHeaderFacts(t *testing.T) {
 		e.headers(base+1, e.c.Empty(), e.c.Empty(), e.c.Empty())
 		_ = e.s.Tip()
 		x := e.check("b", beefOf(t, e.c.Spend(f, 1, 900, nil)))
-		if _, ref := answerOf(x.reply); ref != nil {
+		if ref := refusedOf(x); ref != nil {
 			t.Fatal(ref)
 		}
 		if reads := e.st.counted(); len(reads) != 0 {

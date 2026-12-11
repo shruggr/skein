@@ -25,12 +25,12 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/front"
-	"github.com/shruggr/skein/gohost/kernel"
-	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/tell"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 	"github.com/shruggr/skein/gohost/testsupport/fixture"
+	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
 // The repository root (gohost/host → ..).
@@ -297,8 +297,9 @@ func rawCID(b []byte) cid.Cid {
 	return cid.NewCidV1(cid.Raw, h)
 }
 
-// app: an instance h of the test app made by hand with the `append` op (run while it is written, as a
-// boot's Booted does), then (start) started as a host program starts it (StartInstance).
+// app: an instance h of the test app made by the {image} arrival (gohost/testsupport/imagetest: the
+// app `next`, the rows appRows) on the pool while it is written, as a boot's Booted does, then (start)
+// started as a host program starts it (StartInstance).
 func (v *env) app(h string, start bool) {
 	t := v.t
 	t.Helper()
@@ -306,20 +307,14 @@ func (v *env) app(h string, start bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok := okv(t)
+	im := imagetest.MustBuild(t, imagetest.Spec{Rows: appRows, Apps: []imagetest.App{imagetest.Next(wasm)}, Identity: identity, Handle: h})
 	v.h.setRunning(h, true, nil)
-	err = v.h.Pool().Job(context.Background(), h, func(w *pool.Writer) error {
-		put := func(x any) cid.Cid { return ok(w.Op("put", x)).(cid.Cid) }
-		ok(w.Op("putblock", map[string]any{"cid": rawCID(wasm), "bytes": wasm}))
-		prog := put(map[string]any{"kind": "program", "name": "next", "app": "next", "code": map[string]any{"wasm": rawCID(wasm)}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
-		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
-		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "routes": appRows,
-			"heads": map[string]any{"next/app": app}})
-		ok(w.Op("image", map[string]any{"image": g, "time": []any{1, 0}}))
-		return nil
-	})
+	out, err := v.h.Pool().Image(context.Background(), h, im.Given, im.Input, time.Unix(1, 0))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !out.Wrote {
+		t.Fatalf("%s not made: %+v", h, out.Response)
 	}
 	v.h.setRunning(h, false, nil)
 	if start {
@@ -330,21 +325,34 @@ func (v *env) app(h string, start bool) {
 	}
 }
 
-func okv(t testing.TB) func(kernel.Reply, error) any {
-	return func(r kernel.Reply, err error) any {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if r.Error != "" {
-			t.Fatalf("frame error %q", r.Error)
-		}
-		x, err := r.Value()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return x
+// getMap: the dag-cbor map block c of s.
+func getMap(t testing.TB, s store.Store, c cid.Cid) map[string]any {
+	t.Helper()
+	b, ok, err := s.Get(c.Bytes())
+	if err != nil || !ok {
+		t.Fatalf("the block %s: %v %v", c, ok, err)
 	}
+	m, err := dagcbor.Map(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// versionsOf: every version of the fact name in s, oldest first.
+func versionsOf(t testing.TB, s store.Store, name string) []store.FactAt {
+	t.Helper()
+	fs, err := store.Under(s, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []store.FactAt
+	for _, f := range fs {
+		if f.Name == name {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // spend: a p2pkh spend of a freshly funded, mined transaction (its header taken).
@@ -389,14 +397,17 @@ func has(b []byte, parts ...string) bool {
 	return true
 }
 
-// tipOf: h's newest settled step (nothing written leaves it as it was).
-func (v *env) tipOf(h string) any {
+// tipOf: h's newest settled step (nothing written leaves it as it was): its kernel/step version.
+func (v *env) tipOf(h string) store.FactAt {
 	v.t.Helper()
-	var tip any
-	if err := v.h.Pool().View(context.Background(), h, func(c *pool.Call) error {
-		rows := okv(v.t)(c.Op("events", map[string]any{"name": "kernel/step", "latest": true})).([]any)
-		tip = rows[0].(map[string]any)["id"]
-		return nil
+	var tip store.FactAt
+	if err := v.h.Pool().View(context.Background(), h, func(s store.View) error {
+		f, ok, err := store.Latest(s, store.StepFact)
+		if err == nil && !ok {
+			err = fmt.Errorf("%s has no step", h)
+		}
+		tip = f
+		return err
 	}); err != nil {
 		v.t.Fatal(err)
 	}
@@ -487,15 +498,4 @@ func (v *env) wantStatus(h string, txid chainhash.Hash, want string) {
 // position in that step.
 type version struct {
 	tick, i int64
-}
-
-// versionOf: {tick, i} decoded (exactly those two).
-func versionOf(x any) (version, bool) {
-	m, ok := x.(map[string]any)
-	if !ok || len(m) != 2 {
-		return version{}, false
-	}
-	tick, okt := m["tick"].(int64)
-	i, oki := m["i"].(int64)
-	return version{tick, i}, okt && oki
 }

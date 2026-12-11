@@ -21,8 +21,9 @@
 //   - a `kernel/srv/sub/…` statement of an instance that does not end its route: one delivery to that
 //     route (the kernel takes the fact's latest when the route took none).
 //
-// A DELIVERY is the arrival {name: <route>, event: {source, fact}, time} through the subscriber's
-// CHECK and COMMIT, repeated in one job until the kernel answers that no version is newer
+// A DELIVERY is the `sub` answer {answer: {from: "sub", name: "kernel/srv/sub/<source>/<fact>", body:
+// {route}}} to the subscriber, one call and its write in a job of its own (pool.Writer.Enter),
+// repeated, each in its own job, until the kernel answers that no version is newer
 // (ERR_NOT_NEWER): the kernel reads the fact itself from its source and takes ONE version a time — the
 // latest when the route took none, else the one after the version it took (its `taken` mark per
 // route) — so nothing the service says is trusted, every version is delivered in order, and a
@@ -52,7 +53,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"sort"
 	"strings"
@@ -471,30 +471,32 @@ func (f *Follower) ended(ws []*tell.Work) {
 	}
 }
 
-// deliver: the arrival through j's instance: CHECK, then COMMIT, in one job, again until the kernel
-// answers that no version is newer. → the kernel's refusal code ("" at least one version taken and the
-// last answer ERR_NOT_NEWER); an error is the host's (tried again).
+// deliver: the arrival through j's instance, each version its own job (D-13: the stock host writes
+// one step per instance at a time, and a loop holding the queue across versions would keep other
+// requests waiting), again until the kernel answers that no version is newer. → the kernel's refusal
+// code ("" at least one version taken and the last answer ERR_NOT_NEWER); an error is the host's
+// (tried again).
 func (f *Follower) deliver(handle string, j job) (string, error) {
 	var code string
 	taken := false
-	err := f.c.Pool.Job(f.ctx, handle, func(w *pool.Writer) error {
-		for {
-			c, err := f.deliverOne(w, j)
-			if err != nil {
-				return err
-			}
-			if c != "" {
-				code = c
-				if c == "ERR_NOT_NEWER" && taken {
-					code = ""
-				}
-				return nil
-			}
-			taken = true
+	for {
+		var c string
+		err := f.c.Pool.Job(f.ctx, handle, func(w *pool.Writer) error {
+			var err error
+			c, err = f.deliverOne(w, j)
+			return err
+		})
+		if err != nil {
+			return "", err
 		}
-	})
-	if err != nil {
-		return "", err
+		if c != "" {
+			code = c
+			if c == "ERR_NOT_NEWER" && taken {
+				code = ""
+			}
+			break
+		}
+		taken = true
 	}
 	switch code {
 	case "", "ERR_NOT_NEWER", "ERR_NOT_SUBSCRIBED", "ERR_NO_FACT":
@@ -504,54 +506,25 @@ func (f *Follower) deliver(handle string, j job) (string, error) {
 	return code, nil
 }
 
-// deliverOne: one arrival of j's route on w: its CHECK and COMMIT. → the refusal's code ("" when a
-// version was taken).
+// deliverOne: one ping of j's route on w — the `sub` answer {from: "sub", name:
+// "kernel/srv/sub/<source>/<fact>", body: {route}} (plan-ka-stage5 B-1). → the refusal's code ("" when
+// a version was taken).
 func (f *Follower) deliverOne(w *pool.Writer, j job) (string, error) {
-	arrival := map[string]any{"name": j.route, "event": map[string]any{"source": j.at.source, "fact": j.at.name}, "time": stamp(time.Now())}
-	r, err := w.Check(arrival)
+	arrival := map[string]any{"answer": map[string]any{"from": "sub", "name": "kernel/srv/sub/" + j.at.source + "/" + j.at.name, "body": map[string]any{"route": j.route}}}
+	e, err := w.Enter(arrival, time.Now())
 	if err != nil {
 		return "", err
 	}
-	if r.Error != "" {
-		return "", fmt.Errorf("check: %s", r.Error)
-	}
-	fs, err := dagcbor.Fields(r.OK)
-	if err != nil {
-		return "", err
-	}
-	if ref, ok := fs["response"]; ok {
-		return refusalCode(ref)
-	}
-	if _, ok := fs["ready"]; !ok {
-		return "", errors.New("check answered neither a response nor ready")
-	}
-	cm, err := w.Commit(arrival, r)
-	if err != nil {
-		return "", err
-	}
-	if cm.Reply.Error != "" {
-		return "", fmt.Errorf("commit: %s", cm.Reply.Error)
-	}
-	cf, err := dagcbor.Fields(cm.Reply.OK)
-	if err != nil {
-		return "", err
-	}
-	if ref, ok := cf["response"]; ok {
-		return refusalCode(ref)
+	if e.Response != nil {
+		return refusalCode(*e.Response), nil
 	}
 	return "", nil
 }
 
-// refusalCode: a refusal's code, read from the kernel's JSON body ("?": a refusal with none).
-func refusalCode(raw dagcbor.Raw) (string, error) {
-	r, err := kernel.ParseResponse(raw)
-	if err != nil {
-		return "", err
-	}
+// refusalCode: a refusal's code, read from the kernel's JSON body ("?": a response with none).
+func refusalCode(r kernel.Response) string {
 	if c := r.Code(); c != "" {
-		return c, nil
+		return c
 	}
-	return "?", nil
+	return "?"
 }
-
-func stamp(t time.Time) []any { return []any{t.Unix(), int64(t.Nanosecond())} }

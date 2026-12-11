@@ -13,7 +13,9 @@ import (
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 
+	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 )
 
 func TestHandleOf(t *testing.T) {
@@ -274,12 +276,40 @@ func TestHostHandle(t *testing.T) {
 	}
 }
 
-// A COMMIT that recorded nothing is 503 (send it again).
+// A write that recorded nothing is 503 (send it again): pool.ErrNotAppended as the front answers it,
+// and a request whose admitting write the store fails (its job's one write: Pool.Enter answers
+// ErrNotAppended), nothing of it written.
 func TestFailedNotAppended(t *testing.T) {
 	f := New(Options{Log: slog.New(slog.NewTextHandler(new(bytes.Buffer), nil))})
 	w := httptest.NewRecorder()
 	f.failed(w, t.Context(), "a", "the commit", pool.ErrNotAppended)
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	f, s, _ := waitFrontOn(t, enginetest.Backends()[0])
+	s.mu.Lock()
+	s.fail = 1 // the request's admitting write
+	s.mu.Unlock()
+	w = serve(f, "/ping")
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"code":"ERR_NOT_APPENDED"`) {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	entries := func() int {
+		n := 0
+		if err := f.o.Pool.View(t.Context(), "a", func(v store.View) error {
+			rs, err := store.Under(v, "kernel/request/ping")
+			n = len(rs)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := entries(); n != 0 {
+		t.Fatalf("a failed write recorded the request: %d entries", n)
+	}
+	// Sent again: recorded once.
+	if w := serve(f, "/ping"); w.Code != 200 || entries() != 1 {
+		t.Fatalf("sent again: %d %s; %d entries", w.Code, w.Body, entries())
 	}
 }

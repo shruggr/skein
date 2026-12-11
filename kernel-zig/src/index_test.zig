@@ -1,6 +1,7 @@
 // index.zig over an in-memory backend: the steps (Part B: one per write, settled by the store at
 // its commit — stated under `kernel/step` and `kernel/thread/<T>`, its facts beside it), the
-// writes, and what a write depends on (its reads; `log`).
+// writes (plan-ka-stage5: the host's — the index only reads, and puts the format key with the first
+// step), and what a write depends on (its reads).
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -45,28 +46,23 @@ const Mem = struct {
         m.puts += 1;
         try m.blocks.put(try m.gpa.dupe(u8, cid), try m.gpa.dupe(u8, bytes));
     }
-    fn begin(ctx: *anyopaque) anyerror!void {
-        self(ctx).keys.begin();
+    /// A call opened (as the host does): what it reads from here is held at its write.
+    fn open(m: *Mem) void {
+        m.keys.begin();
     }
-    fn commit(ctx: *anyopaque, step_: ?[]const u8) anyerror!void {
-        const m = self(ctx);
-        if (step_) |b| {
-            var arena = std.heap.ArenaAllocator.init(m.gpa);
-            defer arena.deinit();
-            const st = m.keys.settle(arena.allocator(), b) catch |err| {
-                m.keys.rollback();
-                return err;
-            };
-            m.keys.checkHolds() catch |err| {
-                m.keys.rollback();
-                return err;
-            };
-            try put(m, st.cid, st.bytes);
-        }
+    /// The host's write (plan-ka-stage5): the call's step (dag-cbor) settled, the format key the
+    /// index puts with a step (formatPut), held to what the call read since `open` (opened here if
+    /// it was not) — all or nothing (on an error nothing is written).
+    fn write(m: *Mem, ix: *index.Index, step_: []const u8) !void {
+        if (m.keys.batch == null) m.keys.begin();
+        errdefer m.keys.rollback();
+        try ix.formatPut();
+        var arena = std.heap.ArenaAllocator.init(m.gpa);
+        defer arena.deinit();
+        const st = try m.keys.settle(arena.allocator(), step_);
+        try m.keys.checkHolds();
+        try put(m, st.cid, st.bytes);
         try m.keys.commit();
-    }
-    fn rollback(ctx: *anyopaque) void {
-        self(ctx).keys.rollback();
     }
     fn keyGet(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
         return self(ctx).keys.readKey(a, key);
@@ -77,7 +73,7 @@ const Mem = struct {
     fn keyPut(ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
         return self(ctx).keys.put(key, value);
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = noSource };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = noSource };
     fn noSource(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;
     }
@@ -102,11 +98,9 @@ fn thread(a: std.mem.Allocator, at: i64, nonce: []const u8) !Value {
     return m.value();
 }
 
-/// Part B: a step of `t` on the request `in`, stating `items` (its facts), ending "continue now",
-/// handed to the open write (the write opened if it is not): its kernel part put, the step
-/// {thread, facts, ended, kernel} — not committed.
-fn stepOnly(a: std.mem.Allocator, s: storem.Store, t: []const u8, in: []const u8, items: []const logm.Item) !void {
-    try s.begin();
+/// Part B: a step of `t` on the request `in`, stating `items` (its facts), ending "continue now":
+/// its kernel part put, the step {thread, facts, ended, kernel} (dag-cbor) — not written.
+fn stepOnly(a: std.mem.Allocator, s: storem.Store, t: []const u8, in: []const u8, items: []const logm.Item) ![]const u8 {
     var c = cbor.MapBuilder.init(a);
     try c.put("wait", .{ .array = &.{} });
     try c.put("method", cbor.string("next"));
@@ -125,15 +119,15 @@ fn stepOnly(a: std.mem.Allocator, s: storem.Store, t: []const u8, in: []const u8
     try m.put("facts", .{ .array = xs });
     try m.put("ended", .{ .bool = false });
     try m.put("kernel", cbor.cidv(try s.put(a, k.value())));
-    try s.stepPut(m.value());
+    return cbor.encode(a, m.value());
 }
 
-/// The same, committed (a write of its own, with what the write held before it): the store settles
-/// it. The settled step's tick and CID.
-fn step(a: std.mem.Allocator, s: storem.Store, t: []const u8, in: []const u8, items: []const logm.Item) !storem.StepAt {
-    try stepOnly(a, s, t, in, items);
-    try s.commit();
-    return (try s.latestStep(a)).?;
+/// The same, written (a write of its own, held to what was read since the call opened): the store
+/// settles it. The settled step's tick and CID.
+fn step(a: std.mem.Allocator, mem: *Mem, ix: *index.Index, t: []const u8, in: []const u8, items: []const logm.Item) !storem.StepAt {
+    const st = try stepOnly(a, ix.store(), t, in, items);
+    try mem.write(ix, st);
+    return (try ix.store().latestStep(a)).?;
 }
 
 test "index (Part B): steps — each write's step settled by the store at its commit: the next tick, its parent the newest step; the newest step is the last `kernel/step`; a reopened index reads the same" {
@@ -143,7 +137,7 @@ test "index (Part B): steps — each write's step settled by the store at its co
     const a = arena.allocator();
     var mem = Mem.init(gpa);
     defer mem.deinit();
-    const ix = try index.Index.init(gpa, mem.backend(), false);
+    const ix = try index.Index.init(gpa, mem.backend());
     defer ix.deinit();
     const s = ix.store();
 
@@ -153,9 +147,9 @@ test "index (Part B): steps — each write's step settled by the store at its co
     const t1 = try putV(s, a, try thread(a, 10, "a"));
     const t2 = try putV(s, a, try thread(a, 5, "b"));
     try std.testing.expect((try s.latestStep(a)) == null);
-    const s1 = try step(a, s, t1, env, &.{});
-    const s2 = try step(a, s, t2, env, &.{});
-    const s3 = try step(a, s, t1, env, &.{});
+    const s1 = try step(a, &mem, ix, t1, env, &.{});
+    const s2 = try step(a, &mem, ix, t2, env, &.{});
+    const s3 = try step(a, &mem, ix, t1, env, &.{});
     try std.testing.expectEqual(@as(i64, 1), s1.tick);
     try std.testing.expectEqual(@as(i64, 2), s2.tick);
     try std.testing.expectEqual(@as(i64, 3), s3.tick);
@@ -175,20 +169,14 @@ test "index (Part B): steps — each write's step settled by the store at its co
     try std.testing.expectEqualSlices(u8, t1, Value.cidOf(st3.get("thread")).?);
     try std.testing.expectEqualSlices(u8, s2.cid, Value.cidOf(st3.get("parent")).?);
     try std.testing.expect((try s.get(a, s1.cid)).?.get("parent") == null);
-    // One step per write; a step that names no thread is refused at the commit (nothing written).
-    try stepOnly(a, s, t1, env, &.{});
-    try std.testing.expectError(error.OneStepPerWrite, s.stepPut(.{ .map = &.{} }));
-    s.rollback();
-    try s.begin();
-    try s.stepPut(.{ .map = &.{} });
-    try std.testing.expectError(error.BadStep, s.commit());
-    s.rollback();
+    // A step that names no thread is refused at the write (nothing written).
+    try std.testing.expectError(error.BadStep, mem.write(ix, try cbor.encode(a, .{ .map = &.{} })));
     try std.testing.expectEqual(@as(i64, 3), (try s.latestStep(a)).?.tick);
     const want = try keyDump(a, mem.backend());
     try std.testing.expect(want.len > 0);
 
     // reopen: the same keys answer the same
-    const ix3 = try index.Index.init(gpa, mem.backend(), false);
+    const ix3 = try index.Index.init(gpa, mem.backend());
     defer ix3.deinit();
     try std.testing.expect(try ix3.load()); // written: it has its format
     const l = (try ix3.store().latestStep(a)).?;
@@ -231,7 +219,7 @@ test "index: the event index (0.5.0) — facts by name and version; prefix, afte
     const a = arena.allocator();
     var mem = Mem.init(gpa);
     defer mem.deinit();
-    const ix = try index.Index.init(gpa, mem.backend(), false);
+    const ix = try index.Index.init(gpa, mem.backend());
     defer ix.deinit();
     const s = ix.store();
 
@@ -245,9 +233,9 @@ test "index: the event index (0.5.0) — facts by name and version; prefix, afte
     const x2 = try putV(s, a, try evRec(a, "x", 2));
     // Runtime stage B (objects): every item is a fact, its name the item's (whether a name is the
     // stating app's own is the kernel's check when it is stated: scheduler.zig factName).
-    _ = try step(a, s, t1, e3, &.{ item("amm/pool/x", x1), item("amm/pool/y", y1) });
-    _ = try step(a, s, t2, e3, &.{item("amm/output/o", o1)});
-    _ = try step(a, s, t1, e4, &.{item("amm/pool/x", x2)});
+    _ = try step(a, &mem, ix, t1, e3, &.{ item("amm/pool/x", x1), item("amm/pool/y", y1) });
+    _ = try step(a, &mem, ix, t2, e3, &.{item("amm/output/o", o1)});
+    _ = try step(a, &mem, ix, t1, e4, &.{item("amm/pool/x", x2)});
     // The four facts, and each step's own two statements (`kernel/step`, `kernel/thread/<T>`).
     try std.testing.expectEqual(@as(usize, 4 + 3 * 2), (try ix.all(a, .events)).len);
 
@@ -290,9 +278,8 @@ test "index: the event index (0.5.0) — facts by name and version; prefix, afte
     try std.testing.expectEqualSlices(u8, y1, one[0].record);
     try std.testing.expectEqual(@as(usize, 0), (try s.events(a, .{ .name = "amm/pool/", .prefix = true, .after = pool[2].version })).len);
 
-    // Committed and reopened: the same answers.
-    try s.commit();
-    const ix2 = try index.Index.init(gpa, mem.backend(), true);
+    // Reopened: the same answers.
+    const ix2 = try index.Index.init(gpa, mem.backend());
     defer ix2.deinit();
     _ = try ix2.load();
     try sameRows(all, try ix2.store().events(a, .{ .name = "amm/", .prefix = true }));
@@ -327,7 +314,7 @@ test "facts rows (kernel-app, heads): a fact whose content is no dag-cbor record
     const a = arena.allocator();
     var mem = Mem.init(gpa);
     defer mem.deinit();
-    const ix = try index.Index.init(gpa, mem.backend(), false);
+    const ix = try index.Index.init(gpa, mem.backend());
     defer ix.deinit();
     const s = ix.store();
     const tr = try @import("tree.zig").hashTree(a, &.{});
@@ -335,8 +322,7 @@ test "facts rows (kernel-app, heads): a fact whose content is no dag-cbor record
     const rec = try putV(s, a, try evRec(a, "r", 1));
     const t = try putV(s, a, try thread(a, 1, "t"));
     const e = try entry(a, s, 1);
-    _ = try step(a, s, t, e, &.{ item("x/r", rec), item("x/t", tr.cid) });
-    try s.commit();
+    _ = try step(a, &mem, ix, t, e, &.{ item("x/r", rec), item("x/t", tr.cid) });
     // An own lookup (the `facts` import's and the host's `events` op's answer).
     const own = (try program.eventsValue(a, s, .{ .name = "x/", .prefix = true })).array;
     try std.testing.expectEqual(@as(usize, 2), own.len);
@@ -355,7 +341,7 @@ test "facts rows (kernel-app, heads): a fact whose content is no dag-cbor record
     try std.testing.expectEqualSlices(u8, tr.cid, Value.cidOf(src[1].get("cid")).?);
     // A content not in the store: NotFound, as before (its codec decides only whether it is decoded).
     const gone = try cidm.create(a, cidm.GIT_RAW, cidm.SHA1, &([_]u8{7} ** 20));
-    _ = try step(a, s, t, e, &.{item("x/gone", gone)});
+    _ = try step(a, &mem, ix, t, e, &.{item("x/gone", gone)});
     try std.testing.expectError(error.NotFound, program.eventsValue(a, s, .{ .name = "x/gone" }));
 }
 
@@ -366,7 +352,7 @@ test "events (0.8.0): a step's own facts, read before its update, are exactly wh
     const a = arena.allocator();
     var mem = Mem.init(gpa);
     defer mem.deinit();
-    const ix = try index.Index.init(gpa, mem.backend(), false);
+    const ix = try index.Index.init(gpa, mem.backend());
     defer ix.deinit();
     const s = ix.store();
 
@@ -379,10 +365,10 @@ test "events (0.8.0): a step's own facts, read before its update, are exactly wh
     const z5 = try putV(s, a, try evRec(a, "z", 5));
     const x5 = try putV(s, a, try evRec(a, "x", 50));
     // Committed: t1 step 1 at entry 3 (step number 1); t2 steps 1, 2 at entry 3, step 3 at entry 5 (step numbers 2, 3, 4).
-    _ = try step(a, s, t1, e3, &.{ item("amm/pool/x", x0), item("amm/pool/y", y0) });
-    _ = try step(a, s, t2, e3, &.{});
-    _ = try step(a, s, t2, e3, &.{});
-    _ = try step(a, s, t2, e5, &.{ item("amm/pool/z", z5), item("amm/pool/x", x5) });
+    _ = try step(a, &mem, ix, t1, e3, &.{ item("amm/pool/x", x0), item("amm/pool/y", y0) });
+    _ = try step(a, &mem, ix, t2, e3, &.{});
+    _ = try step(a, &mem, ix, t2, e3, &.{});
+    _ = try step(a, &mem, ix, t2, e5, &.{ item("amm/pool/z", z5), item("amm/pool/x", x5) });
 
     // The running step: t1's step 2 at entry 5, the instance's step 5 — stated p1 (x), p2 (y), p3 (x).
     const p1 = try putV(s, a, try evRec(a, "x", 1));
@@ -428,7 +414,7 @@ test "events (0.8.0): a step's own facts, read before its update, are exactly wh
 
     // The step is settled: the index now holds its facts at its tick and the same places, and
     // answers the same (its own record at position 0, under `kernel/`).
-    const st = try step(a, s, t1, e5, &.{ item("amm/pool/x", p1), item("amm/pool/y", p2), item("amm/pool/x", p3) });
+    const st = try step(a, &mem, ix, t1, e5, &.{ item("amm/pool/x", p1), item("amm/pool/y", p2), item("amm/pool/x", p3) });
     try std.testing.expectEqual(@as(i64, 5), st.tick);
     for (qs.items, before) |q, b| try sameRowsAt(b, try s.events(a, q), st.tick);
     // Nothing pending: exactly the index.
@@ -441,7 +427,7 @@ test "index (design 2c, Part B; kernel-app stage 4): the writes — each a step 
     const a = arena.allocator();
     var mem = Mem.init(std.testing.allocator);
     defer mem.deinit();
-    const ix = try index.Index.init(std.testing.allocator, mem.backend(), false);
+    const ix = try index.Index.init(std.testing.allocator, mem.backend());
     defer ix.deinit();
     try std.testing.expect(!try ix.load()); // never written: no format key
     const s = ix.store();
@@ -449,9 +435,9 @@ test "index (design 2c, Part B; kernel-app stage 4): the writes — each a step 
 
     // Write 1: a step (the format key with it).
     const r0 = try putV(s, a, cbor.string("zero"));
-    const c0 = try step(a, s, t, r0, &.{});
+    const c0 = try step(a, &mem, ix, t, r0, &.{});
     {
-        const r = try index.Index.init(std.testing.allocator, mem.backend(), false);
+        const r = try index.Index.init(std.testing.allocator, mem.backend());
         defer r.deinit();
         try std.testing.expect(try r.load());
         const l = (try r.store().latestStep(a)).?;
@@ -459,23 +445,24 @@ test "index (design 2c, Part B; kernel-app stage 4): the writes — each a step 
         try std.testing.expectEqualSlices(u8, c0.cid, l.cid);
     }
     // Write 2: the next step, on its own.
-    const p0 = try step(a, s, t, r0, &.{});
+    const p0 = try step(a, &mem, ix, t, r0, &.{});
     const at1 = try keyDump(a, mem.backend());
 
-    // A third, rolled back: nothing of it.
-    try stepOnly(a, s, t, try putV(s, a, cbor.string("one")), &.{item("x/one", r0)});
-    s.rollback();
+    // A third, not written (the host drops it): nothing of it.
+    mem.open();
+    _ = try stepOnly(a, s, t, try putV(s, a, cbor.string("one")), &.{item("x/one", r0)});
+    mem.keys.rollback();
     const l1 = (try s.latestStep(a)).?;
     try std.testing.expectEqual(@as(i64, 2), l1.tick);
     try std.testing.expectEqualSlices(u8, p0.cid, l1.cid);
     try std.testing.expectEqualStrings(at1, try keyDump(a, mem.backend()));
 
     // Written again; then the next.
-    _ = try step(a, s, t, r0, &.{item("x/one", r0)});
-    _ = try step(a, s, t, r0, &.{});
+    _ = try step(a, &mem, ix, t, r0, &.{item("x/one", r0)});
+    _ = try step(a, &mem, ix, t, r0, &.{});
 
     // A reopened writer reads the newest step from the keys.
-    const ix2 = try index.Index.init(std.testing.allocator, mem.backend(), false);
+    const ix2 = try index.Index.init(std.testing.allocator, mem.backend());
     defer ix2.deinit();
     try std.testing.expect(try ix2.load());
     try std.testing.expectEqual(@as(i64, 4), (try ix2.store().latestStep(a)).?.tick);
@@ -489,41 +476,39 @@ test "index (Part B): no step guard — two writers loaded at one step both land
     defer mem.deinit();
 
     // A first step, written.
-    const w0 = try index.Index.init(std.testing.allocator, mem.backend(), false);
+    const w0 = try index.Index.init(std.testing.allocator, mem.backend());
     defer w0.deinit();
     const t = try putV(w0.store(), a, try thread(a, 1, "a"));
     const e0 = try putV(w0.store(), a, cbor.string("zero"));
-    _ = try step(a, w0.store(), t, e0, &.{});
+    _ = try step(a, &mem, w0, t, e0, &.{});
 
     // Two writers loaded at that step.
-    const wa = try index.Index.init(std.testing.allocator, mem.backend(), false);
+    const wa = try index.Index.init(std.testing.allocator, mem.backend());
     defer wa.deinit();
     try std.testing.expect(try wa.load());
-    const wb = try index.Index.init(std.testing.allocator, mem.backend(), false);
+    const wb = try index.Index.init(std.testing.allocator, mem.backend());
     defer wb.deinit();
     try std.testing.expect(try wb.load());
 
     // A steps, then B, which read nothing A wrote: both land, B's at the next tick after A's.
-    const sa = try step(a, wa.store(), t, e0, &.{});
-    const sb = try step(a, wb.store(), t, e0, &.{item("x/b", e0)});
+    const sa = try step(a, &mem, wa, t, e0, &.{});
+    const sb = try step(a, &mem, wb, t, e0, &.{item("x/b", e0)});
     try std.testing.expectEqual(sa.tick + 1, sb.tick);
     try std.testing.expectEqualSlices(u8, sa.cid, Value.cidOf((try wb.store().get(a, sb.cid)).?.get("parent")).?);
 
     // B reads x/b in its write; a newer version of x/b lands before B commits (another writer's,
     // put straight into the store's committed keys: this backend keeps one batch): B's write
     // depends on what it read, and is refused; nothing of it is written.
-    try wb.store().begin();
+    mem.open();
     try std.testing.expectEqual(@as(usize, 1), (try wb.store().events(a, .{ .name = "x/b", .latest = true })).len);
     const behind = try std.mem.concat(a, u8, &.{ "v", try index.Index.eventKey(a, "x/b", .{ .tick = sb.tick + 50, .i = 1 }) });
     try mem.keys.committed.put(try mem.gpa.dupe(u8, behind), try mem.gpa.dupe(u8, try cbor.encode(a, cbor.cidv(t))));
     const after_a = try keyDump(a, mem.backend());
-    try stepOnly(a, wb.store(), t, e0, &.{item("x/c", e0)});
-    try std.testing.expectError(error.ConditionLost, wb.store().commit());
-    wb.store().rollback();
+    const lost = try stepOnly(a, wb.store(), t, e0, &.{item("x/c", e0)});
+    try std.testing.expectError(error.ConditionLost, mem.write(wb, lost));
     try std.testing.expectEqualStrings(after_a, try keyDump(a, mem.backend()));
-    // Reloaded, B goes on: its next step is the one after the newest.
-    try wb.store().reload();
-    const sb2 = try step(a, wb.store(), t, e0, &.{item("x/c", e0)});
+    // Called again (the host's rerun), B goes on: its next step is the one after the newest.
+    const sb2 = try step(a, &mem, wb, t, e0, &.{item("x/c", e0)});
     try std.testing.expectEqual(sb.tick + 1, sb2.tick);
 }
 
@@ -534,7 +519,7 @@ test "index (WP-K4): the events read seeks to `after` for one name — the same 
     const a = arena.allocator();
     var mem = Mem.init(gpa);
     defer mem.deinit();
-    const ix = try index.Index.init(gpa, mem.backend(), false);
+    const ix = try index.Index.init(gpa, mem.backend());
     defer ix.deinit();
     const s = ix.store();
     const t1 = try putV(s, a, try thread(a, 1, "a"));
@@ -548,7 +533,7 @@ test "index (WP-K4): the events read seeks to `after` for one name — the same 
         if (@mod(n, 3) == 0) try list.append(item("chain/watch/b/cb", try putV(s, a, try evRec(a, "b", n))));
         if (@mod(n, 4) == 0) try list.append(item("chain/watch/a/cb", try putV(s, a, try evRec(a, "a", n + 100))));
         if (@mod(n, 5) == 0) try list.append(item("chain/watch/a/cbx", try putV(s, a, try evRec(a, "ax", n))));
-        _ = try step(a, s, if (@mod(n, 2) == 0) t1 else t2, e, list.items);
+        _ = try step(a, &mem, ix, if (@mod(n, 2) == 0) t1 else t2, e, list.items);
     }
     for ([_][]const u8{ "chain/watch/a/cb", "chain/watch/b/cb", "chain/watch/a/cbx" }) |name| {
         const every = try s.events(a, .{ .name = name });

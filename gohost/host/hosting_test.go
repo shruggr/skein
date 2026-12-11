@@ -15,7 +15,6 @@ import (
 	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/wallet"
-	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/boot"
 	"github.com/shruggr/skein/gohost/dagcbor"
@@ -404,7 +403,7 @@ func TestHostRemove(t *testing.T) {
 		if ok, _ := store.Made(w); ok {
 			t.Fatal("the removed instance's set still has its steps")
 		}
-		if err := v.h.Pool().View(context.Background(), "a", func(*pool.Call) error { return nil }); !errors.Is(err, pool.ErrNoState) && !errors.Is(err, pool.ErrStopped) {
+		if err := v.h.Pool().View(context.Background(), "a", func(store.View) error { return nil }); !errors.Is(err, pool.ErrNoState) && !errors.Is(err, pool.ErrStopped) {
 			t.Fatalf("a view of the removed instance: %v", err)
 		}
 		wantErr(t, v.get("/@a/txstatus/tx/"+hex.EncodeToString(make([]byte, 32))), 404, "ERR_NO_INSTANCE")
@@ -482,7 +481,7 @@ func TestProductInstances(t *testing.T) {
 		t.Fatal("after a restart: made, not run")
 	}
 	wantErr(t, v.get(read), 404, "ERR_NO_INSTANCE")
-	if err := v.h.Pool().View(context.Background(), "x", func(*pool.Call) error { return nil }); !errors.Is(err, pool.ErrStopped) {
+	if err := v.h.Pool().View(context.Background(), "x", func(store.View) error { return nil }); !errors.Is(err, pool.ErrStopped) {
 		t.Fatalf("a view of an instance not started: %v", err)
 	}
 	if err := v.h.StartInstance(context.Background(), "x"); err != nil {
@@ -577,34 +576,18 @@ func TestRestartFindsOwedWork(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		k, err := e.NewKernel()
+		// a pool on the store alone: its job writes the admitting step; no due service is told
+		p, err := pool.New(pool.Config{Engine: e, Store: st})
 		if err != nil {
 			t.Fatal(err)
 		}
-		w, _ := st.Writer("x")
-		if err := k.Open(w, kernel.Peers{}); err != nil {
-			t.Fatal(err)
+		rec := map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": "/ping", "query": "", "headers": map[string]any{}, "body": []byte("owed")}}
+		out, err := p.Enter(context.Background(), "x", map[string]any{"request": map[string]any{"record": rec}}, time.Now())
+		if err != nil || !out.Wrote || out.Response != nil {
+			t.Fatalf("the admission: %+v %v", out, err)
 		}
-		arr := map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": "/ping", "query": "", "headers": map[string]any{}, "body": []byte("owed")}},
-			"time": []any{time.Now().Unix(), int64(0)}}
-		ck, err := k.Check(arr)
-		if err != nil || ck.Error != "" {
-			t.Fatalf("check: %v %q", err, ck.Error)
-		}
-		fs, err := dagcbor.Fields(ck.OK)
-		if err != nil || fs["ready"] == nil {
-			t.Fatalf("check: %v %v", fs, err)
-		}
-		cm, err := k.Commit(fs["ready"])
-		if err != nil || cm.Error != "" {
-			t.Fatalf("commit: %v %q", err, cm.Error)
-		}
-		out, _ := dagcbor.Map(cm.OK)
-		th, _ := asMapAny(out["committed"])["thread"].(cid.Cid)
-		if !th.Defined() {
-			t.Fatalf("commit: %v", out)
-		}
-		k.Close()
+		th := out.Thread
+		p.Close()
 		e.Close()
 		st.Close()
 
@@ -616,10 +599,10 @@ func TestRestartFindsOwedWork(t *testing.T) {
 		if ans := asMapAny(v.answerOf("x", th)["answer"]); ans["status"] != int64(200) {
 			t.Fatalf("the thread's answer: %v", ans)
 		}
-		if err := v.h.Pool().View(context.Background(), "x", func(c *pool.Call) error {
+		if err := v.h.Pool().View(context.Background(), "x", func(s store.View) error {
 			n := 0
-			for _, x := range okv(t)(c.Op("events", map[string]any{"name": "kernel/thread/" + th.String()})).([]any) {
-				if asMapAny(asMapAny(x)["version"])["i"] == int64(0) {
+			for _, x := range versionsOf(t, s, "kernel/thread/"+th.String()) {
+				if x.I == 0 {
 					n++
 				}
 			}

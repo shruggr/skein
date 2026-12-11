@@ -1,7 +1,6 @@
 package pool
 
 import (
-	"context"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,6 +11,7 @@ import (
 	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/kernelwasm"
+	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
 )
 
@@ -44,26 +44,23 @@ func TestFuelCompilerRedeclared(t *testing.T) {
 			p, _ := newPool(t, both, s, Config{})
 			makeInstanceWith(t, p, "a", fuelRows)
 			root := newKey(t)
-			if c := commitSigned(t, p, "a", signedReq(t, root, "/claim", nil)); committed(c) == nil {
+			if c := commitSigned(t, p, "a", signedReq(t, root, "/claim", nil)); !committed(c) {
 				t.Fatalf("the claim: %+v", c)
 			}
 			commit(t, p, "a", "/c") // counted with A
 			body := dagcbor.MustEncode(map[string]any{"compiler": fuel.RawCID(other)})
 			c := commitSigned(t, p, "a", signedReq(t, root, "/kernel/fuel", body))
-			if committed(c) == nil {
-				t.Fatalf("kernel.fuel: %+v", c)
+			if !committed(c) {
+				t.Fatalf("kernel.fuel: %+v %s", c, bodyOf(c.Response))
 			}
 			n := logLen(t, p, "a")
 			p.Close()
 
 			// A host with A only: the check (next.main.pass) cannot be counted; nothing written.
 			pa, _ := newPool(t, onlyA, s, Config{})
-			err = pa.View(context.Background(), "a", func(c *Call) error {
-				_, err := c.Check(request("/c", []byte("x")))
-				return err
-			})
+			r, err := enter(t, pa, "a", request("/c", []byte("x")))
 			if err == nil || !strings.Contains(err.Error(), "this host does not have the declared fuel compiler") {
-				t.Fatalf("a host without A': %v", err)
+				t.Fatalf("a host without A': %+v %s %v", r, bodyOf(r.Response), err)
 			}
 			pa.Close()
 
@@ -94,23 +91,17 @@ func TestTwoHostsOneCount(t *testing.T) {
 				p, _ := newPool(t, e, mem.New(), Config{})
 				makeInstance(t, p, "a")
 				c, err := commitOn(t, p, "a", arrival, checkOn(t, p, "a", arrival))
-				if err != nil || committed(c) == nil {
+				if err != nil || !committed(c) {
 					t.Fatalf("%+v %v", c, err)
 				}
 				if err := runDue(p, "a"); err != nil { // the handler's step: the due service's call
 					t.Fatal(err)
 				}
-				if err := p.View(context.Background(), "a", func(c *Call) error {
-					rows, _ := ok(t)(c.Op("events", map[string]any{"name": "kernel/step", "latest": true})).([]any)
-					if len(rows) != 1 {
-						t.Fatalf("%d kernel/step rows", len(rows))
-					}
-					steps = append(steps, asMap(t, rows[0]))
-					parts = append(parts, kernelPartOf(t, c, asMap(t, asMap(t, rows[0])["record"])))
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
+				onView(t, p, "a", func(v store.View) {
+					st := readMap(t, v, latestOn(t, v, store.StepFact).Record)
+					steps = append(steps, st)
+					parts = append(parts, kernelPartOf(t, v, st))
+				})
 			}
 			rec := parts[0]
 			if f, _ := rec["fuel"].(int64); f <= 0 {

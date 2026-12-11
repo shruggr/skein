@@ -3,7 +3,6 @@ package kernel
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -12,13 +11,13 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// THE TABLE of the kernel's 27 imports (kernel-zig/src/wasm_store.zig `shim`, engine_host.zig `shim`,
+// THE TABLE of the kernel's 23 imports (kernel-zig/src/wasm_store.zig `shim`, engine_host.zig `shim`,
 // wasm.zig `peer`): defined once per Engine. An import is added or changed here, and only here;
 // NewEngine refuses a kernel whose import list differs.
 //
 // Each import finds its Kernel with c.Data(). A failure inside an import (an error returned by
 // `impl`) unwinds the kernel's call and kills the Kernel (ErrDead): store errors where the import
-// has no error answer (get, has, rollback, begin other than a view's refusal), an
+// has no error answer (get, has), an
 // address outside the kernel's memory, a store id or program instance that does not exist.
 func imports() []engine.HostDef {
 	return []engine.HostDef{
@@ -26,9 +25,6 @@ func imports() []engine.HostDef {
 		def("skein_store", "take", i32s(1), nil, take),
 		def("skein_store", "has", i32s(3), i32s(1), storeHas),
 		def("skein_store", "put", i32s(5), i32s(1), storePut),
-		def("skein_store", "begin", i32s(1), nil, storeBegin),
-		def("skein_store", "commit", i32s(3), i32s(1), storeCommit),
-		def("skein_store", "rollback", i32s(1), nil, storeRollback),
 		def("skein_store", "key_get", i32s(3), i32s(1), keyGet),
 		def("skein_store", "key_range", i32s(7), i32s(1), keyRange),
 		def("skein_store", "key_put", i32s(5), i32s(1), keyPut),
@@ -111,16 +107,12 @@ func (k *Kernel) store(id uint32) (store.Store, error) {
 	return k.stores[id], nil
 }
 
-// reader: the store id a key read goes through — the instance's own writer, while its batch is open,
-// noted (plan-ka-stage3 B.7: a step's reads of its own keys are what it depends on; held at its
-// commit); a CHECK's own store is noted already (Check).
+// reader: the store id a key read goes through — the call's own store (id 1) noted (plan-ka-stage5:
+// every read the call makes of its own keys, on a view or the writer, is a condition of its write).
 func (k *Kernel) reader(id uint32) (store.Store, error) {
 	st, err := k.store(id)
-	if err != nil || id != 1 || !k.writing {
+	if err != nil || id != 1 {
 		return st, err
-	}
-	if _, ok := st.(*noted); ok {
-		return st, nil
 	}
 	return &noted{Store: st, k: k, own: true}, nil
 }
@@ -138,7 +130,10 @@ func storeGet(k *Kernel, s []uint64) error {
 	if err != nil {
 		return err
 	}
-	b, ok, err := st.Get(c)
+	b, ok, err := k.own(arg(s, 0), c)
+	if !ok && err == nil {
+		b, ok, err = st.Get(c)
+	}
 	if err != nil {
 		return err // no error answer: -1 would read as "absent"
 	}
@@ -168,7 +163,10 @@ func storeHas(k *Kernel, s []uint64) error {
 	if err != nil {
 		return err
 	}
-	ok, err := st.Has(c)
+	_, ok, err := k.own(arg(s, 0), c)
+	if !ok && err == nil {
+		ok, err = st.Has(c)
+	}
 	if err != nil {
 		return err
 	}
@@ -180,7 +178,21 @@ func storeHas(k *Kernel, s []uint64) error {
 	return nil
 }
 
-// put: 0 stored; -1 refused or failed (the kernel's error.Store).
+// own: a block the call put (its buffer) or was given (an image's input and files), read before
+// the call's store — of store id 1 only.
+func (k *Kernel) own(id uint32, c []byte) ([]byte, bool, error) {
+	if id != 1 {
+		return nil, false, nil
+	}
+	if b, ok := k.buf.blocks[string(c)]; ok {
+		return b, true, nil
+	}
+	b, ok := k.given[string(c)]
+	return b, ok, nil
+}
+
+// put: 0 put — the call's own store's (id 1) into the call's buffer (Entered.Writes), never the store;
+// -1 refused (another source).
 func storePut(k *Kernel, s []uint64) error {
 	st, err := k.store(arg(s, 0))
 	if err != nil {
@@ -194,89 +206,12 @@ func storePut(k *Kernel, s []uint64) error {
 	if err != nil {
 		return err
 	}
-	if st.Put(c, b) != nil {
-		set(s, -1)
-	} else {
-		set(s, 0)
+	if arg(s, 0) != 1 {
+		answer(s, st.Put(c, b))
+		return nil
 	}
-	return nil
-}
-
-// begin has no answer: a view's refusal is let through (the batch's writes answer it); any other
-// error fails the call. The reads noted so far are dropped: from here, every read of the instance's
-// own keys (while its batch is open) and of another source is noted, and held at the commit
-// (plan-ka-stage3 B.7: what the step read is what it depends on). The frame's chain half is dropped
-// with them: a due call that runs its step again (a lost condition) works out its chain calls again.
-func storeBegin(k *Kernel, s []uint64) error {
-	st, err := k.store(arg(s, 0))
-	if err != nil {
-		return err
-	}
-	if err := st.Begin(); err != nil && !errors.Is(err, store.ErrReadOnly) {
-		return err
-	}
-	k.reads, k.half = nil, nil
-	k.writing = arg(s, 0) == 1
-	return nil
-}
-
-// commit(id, step, step_len): the batch, settling the step it carries (dag-cbor {thread, facts,
-// ended, client?, kernel}; step_len 0: none; store.Conditional.Step), held to the reads the frame
-// noted since its begin. 0 written; -1 a store error (a view's refusal, a step that is not one, a
-// store that settles none, included); -3 a condition of the write no longer held (store.ErrRefused: a read it depends on changed, or one of the chain's half's), nothing of
-// the batch written.
-func storeCommit(k *Kernel, s []uint64) error {
-	st, err := k.store(arg(s, 0))
-	if err != nil {
-		return err
-	}
-	k.writing = false
-	var b []byte
-	if arg(s, 2) > 0 {
-		if b, err = k.memCopy(arg(s, 1), arg(s, 2)); err != nil {
-			return err
-		}
-	}
-	refuse := func() error { set(s, -1); return nil }
-	c, ok := st.(store.Conditional)
-	if b != nil {
-		step, err := store.ParseStep(b)
-		if err != nil || !ok {
-			return refuse()
-		}
-		if c.Step(step) != nil {
-			return refuse()
-		}
-	}
-	// The reads this frame noted since its begin are the write's conditions (the step's reads of its
-	// own keys; of other sources, e.g. a ping's fact at the tip).
-	if ok && len(k.reads) > 0 {
-		if err := c.Hold(k.reads...); err != nil {
-			return refuse()
-		}
-	}
-	// The chain's half of the step's own chain calls (a due call's `submit`s, joined; plan-ka-chain
-	// 8.1): with this write, all or nothing — its conditions refuse it (-3) when what the chain read
-	// changed. A CHECK's half is not here: it leaves with the CHECK (Reply.Chain) for the admitting
-	// write (the pool's join).
-	half := k.half
-	k.half = nil
-	if half != nil {
-		if !ok {
-			return refuse()
-		}
-		if err := c.Chain(*half); err != nil {
-			return refuse()
-		}
-	}
-	switch err := st.Commit(); {
-	case err == nil:
-		set(s, 0)
-	case errors.Is(err, store.ErrRefused):
-		set(s, -3)
-	default:
-		set(s, -1)
-	}
+	k.buf.putBlock(c, b)
+	set(s, 0)
 	return nil
 }
 
@@ -305,12 +240,12 @@ func storeSource(k *Kernel, s []uint64) error {
 	return nil
 }
 
-// noted: a store as the kernel reads it, every key read noted on the Kernel (Reply.Reads) by the
+// noted: a store as the kernel reads it, every key read noted on the Kernel (Entered.Reads) by the
 // names and versions it found, its fact keys (store.Range.Got; design-agreed-2026-12-05 section 2b-2,
-// narrowed 2026-12-08: what a check read is a condition of its commit; kernel-app-agreed-2026-12-10
+// narrowed 2026-12-08: what a call read is a condition of its write; kernel-app-agreed-2026-12-10
 // section 3: "its version was x"): another source's view (the host serves every read of another source,
-// so the host notes it), and the instance's own store while a CHECK runs (Check: own, filed as the
-// instance's own, Range.Own, whatever its width). A read of another source across more than one fact
+// so the host notes it), and the call's own store (reader: own, filed as the instance's own,
+// Range.Own, whatever its width). A read of another source across more than one fact
 // (a prefix: store.FactOf false) is NOT noted: it is not compared and holds nothing (the owner,
 // plan-chain-instance.md section 9: "Dependant atomic writes dependant on a fact must read that fact
 // explicitly. Ranges can be used to locate which facts are present."). Blocks need none: they never
@@ -358,7 +293,7 @@ func (n *noted) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error)
 	return rows, err
 }
 
-// note: r among the frame's reads, once (a read made again that found the same keys adds nothing).
+// note: r among the call's reads, once (a read made again that found the same keys adds nothing).
 func (k *Kernel) note(r store.Range) {
 	for _, x := range k.reads {
 		if x.Own == r.Own && x.Source == r.Source && x.Limit == r.Limit && x.Reverse == r.Reverse && sameKeys(x.Got, r.Got) &&
@@ -382,18 +317,6 @@ func sameKeys(a, b [][]byte) bool {
 	return true
 }
 
-func storeRollback(k *Kernel, s []uint64) error {
-	st, err := k.store(arg(s, 0))
-	if err != nil {
-		return err
-	}
-	if arg(s, 0) == 1 {
-		k.writing = false
-		k.half = nil // the frame's chain half goes with its write
-	}
-	return st.Rollback()
-}
-
 // ------------------------------------------------------------------ the index operations (plan-facts-index R-b)
 
 // key_get: the value's length (its bytes by take), or -1 absent. A store error has no answer (-1
@@ -407,9 +330,12 @@ func keyGet(k *Kernel, s []uint64) error {
 	if err != nil {
 		return err
 	}
-	v, ok, err := st.Key(key)
-	if err != nil {
-		return err
+	v, ok := k.buf.keys[string(key)]
+	if !ok || arg(s, 0) != 1 {
+		var err error
+		if v, ok, err = st.Key(key); err != nil {
+			return err
+		}
 	}
 	if !ok {
 		set(s, -1)
@@ -461,7 +387,8 @@ func keyRange(k *Kernel, s []uint64) error {
 	return nil
 }
 
-// key_put: into the open batch; 0, or -1 (no batch, a view, a store error).
+// key_put: the call's own store's (id 1) into the call's buffer (Entered.Writes); 0, or -1 (another
+// source).
 func keyPut(k *Kernel, s []uint64) error {
 	st, err := k.store(arg(s, 0))
 	if err != nil {
@@ -475,7 +402,12 @@ func keyPut(k *Kernel, s []uint64) error {
 	if err != nil {
 		return err
 	}
-	answer(s, st.PutKey(key, v))
+	if arg(s, 0) != 1 {
+		answer(s, st.PutKey(key, v))
+		return nil
+	}
+	k.buf.putKey(key, v)
+	set(s, 0)
 	return nil
 }
 

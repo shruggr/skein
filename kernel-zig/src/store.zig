@@ -87,21 +87,6 @@ pub const VTable = struct {
     bytes: *const fn (ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8,
     has: *const fn (ctx: *anyopaque, cid: []const u8) anyerror!bool,
     putBlock: *const fn (ctx: *anyopaque, cid: []const u8, bytes: []const u8) anyerror!void,
-    /// Part B: the one step the open write settles — {thread, facts: [{name, id}], ended, client?,
-    /// kernel: <the kernel's part>} — handed to the store with its commit, which settles it (its
-    /// tick, its parent; index.zig header). A second in one write: error.OneStepPerWrite.
-    stepPut: *const fn (ctx: *anyopaque, step: Value) anyerror!void,
-    /// The write opened before its first read (B.7): what it reads from here is what it depends on.
-    begin: *const fn (ctx: *anyopaque) anyerror!void,
-    /// THE WRITE (index.zig commit): the blocks and the step it settles, all or nothing, held to
-    /// what the write read since its begin (a read it depends on changed: error.ConditionLost) —
-    /// nothing written; `reload`. On an error the caller rolls back.
-    commit: *const fn (ctx: *anyopaque) anyerror!void,
-    /// Nothing of the write since the last commit is written.
-    rollback: *const fn (ctx: *anyopaque) void,
-    /// Design 2b-2: the write dropped and the store as it holds it taken in again: after a write a
-    /// changed read refused.
-    reload: *const fn (ctx: *anyopaque) anyerror!void,
     /// 0.5.0: the event index read (index.zig `events`), newest last.
     events: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror![]EventRow,
     /// The chain slice: the event index read of another source (`q.source`), in key order (name, then
@@ -136,12 +121,6 @@ pub const Store = struct {
         try s.putBlock(blk.cid, blk.bytes);
         return blk.cid;
     }
-    pub fn stepPut(s: Store, step: Value) !void {
-        return s.vt.stepPut(s.ctx, step);
-    }
-    pub fn begin(s: Store) !void {
-        return s.vt.begin(s.ctx);
-    }
     /// The newest settled step, read through `events` (kernel/step, latest): its tick and its
     /// record's CID; null: none.
     pub fn latestStep(s: Store, a: std.mem.Allocator) !?StepAt {
@@ -155,15 +134,6 @@ pub const Store = struct {
         const rows = try s.events(a, .{ .name = STEP_FACT, .limit = 1 });
         if (rows.len == 0) return null;
         return rows[0].record;
-    }
-    pub fn commit(s: Store) !void {
-        return s.vt.commit(s.ctx);
-    }
-    pub fn rollback(s: Store) void {
-        s.vt.rollback(s.ctx);
-    }
-    pub fn reload(s: Store) !void {
-        return s.vt.reload(s.ctx);
     }
     pub fn events(s: Store, a: std.mem.Allocator, q: EventsQuery) ![]EventRow {
         return s.vt.events(s.ctx, a, q);

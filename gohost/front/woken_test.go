@@ -12,9 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/wallet/substrates"
 	"github.com/ipfs/go-cid"
 
-	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/tell"
 )
@@ -47,32 +45,41 @@ func (h *heard) markers(thread cid.Cid) []store.Fact {
 	return out
 }
 
+// row: one row of kernel/thread/<thread>; a step's (place 0) with its kernel part (the settled step
+// links it) as part.
+type row struct {
+	store.FactAt
+	part map[string]any
+}
+
 // rowsOf: the rows of kernel/thread/<thread> on a view of a: its steps (place 0) and its markers.
-func rowsOf(t *testing.T, f *Front, thread cid.Cid) (steps, marks []map[string]any) {
+func rowsOf(t *testing.T, f *Front, thread cid.Cid) (steps, marks []row) {
 	t.Helper()
-	if err := f.o.Pool.View(context.Background(), "a", func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": ThreadFacts + thread.String()})
-		if err != nil || r.Error != "" {
-			t.Fatalf("events: %v %s", err, r.Error)
+	name := ThreadFacts + thread.String()
+	if err := f.o.Pool.View(context.Background(), "a", func(v store.View) error {
+		fs, err := store.Under(v, name)
+		if err != nil {
+			return err
 		}
-		rows, err := dagcbor.Decode(r.OK)
-		for _, x := range rows.([]any) {
-			m := x.(map[string]any)
-			if m["version"].(map[string]any)["i"] == int64(0) {
-				// A step: its kernel part (the settled step links it) as "part".
-				p, err := c.Op("get", m["record"].(map[string]any)["kernel"])
-				if err != nil || p.Error != "" {
-					t.Fatalf("get: %v %s", err, p.Error)
-				}
-				if m["part"], err = dagcbor.Decode(p.OK); err != nil {
-					t.Fatal(err)
-				}
-				steps = append(steps, m)
-			} else {
-				marks = append(marks, m)
+		for _, x := range fs {
+			if x.Name != name {
+				continue
 			}
+			if x.I != 0 {
+				marks = append(marks, row{FactAt: x})
+				continue
+			}
+			st, err := store.ReadStep(v, x.Record)
+			if err != nil {
+				return err
+			}
+			part, err := recordOn(v, st.Kernel)
+			if err != nil {
+				return err
+			}
+			steps = append(steps, row{FactAt: x, part: part})
 		}
-		return err
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -118,25 +125,24 @@ func TestWokenTwice(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cm := commitRecord(t, f, signedRecord(t, stranger, ik, "/selfwait", encFrame(t)))
-			w, _ := cm["thread"].(cid.Cid)
+			w := commitRecord(t, f, signedRecord(t, stranger, ik, "/selfwait", encFrame(t))).Thread
 			// S1 answered with S2's id: W woken once, now waiting on S2 (W's three steps, S1's between).
 			until(t, "W's third step", func() bool { st, _ := rowsOf(t, f, w); return len(st) == 3 })
 			steps, marks := rowsOf(t, f, w)
 			if len(steps) != 3 || len(marks) != 1 {
 				t.Fatalf("after S1: %d steps, %d markers of W", len(steps), len(marks))
 			}
-			end, _ := steps[2]["part"].(map[string]any)["end"].(map[string]any)
+			end, _ := steps[2].part["end"].(map[string]any)
 			if wait, _ := end["continue"].(map[string]any)["wait"].([]any); len(wait) != 1 || !s2.Equals(wait[0].(cid.Cid)) {
 				t.Fatalf("W's third step waits on %v, want S2", end)
 			}
 			release2()
 			until(t, "W's fourth step", func() bool { st, _ := rowsOf(t, f, w); return len(st) == 4 })
 			steps, marks = rowsOf(t, f, w)
-			if len(marks) != 2 || !marks[0]["id"].(cid.Cid).Equals(w) || !marks[1]["id"].(cid.Cid).Equals(w) {
+			if len(marks) != 2 || !marks[0].Record.Equals(w) || !marks[1].Record.Equals(w) {
 				t.Fatalf("W's markers: %v", marks)
 			}
-			v := func(r map[string]any) int64 { return r["version"].(map[string]any)["tick"].(int64) }
+			v := func(r row) int64 { return r.Tick }
 			if v(marks[0]) >= v(marks[1]) || v(steps[3]) <= v(marks[1]) {
 				t.Fatalf("ticks: markers %d, %d; W's fourth step %d", v(marks[0]), v(marks[1]), v(steps[3]))
 			}

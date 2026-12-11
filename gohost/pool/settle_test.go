@@ -2,7 +2,6 @@ package pool
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -100,82 +99,67 @@ func (s *watchedStore) Chain(p store.ChainPart) error {
 	return s.Store.(store.Conditional).Chain(p)
 }
 
-// commitAlone: CHECK and COMMIT of x on the writer, its job's follow-on not made (as a crash right
-// after its write leaves it): the thread it opened is due.
-func commitAlone(t testing.TB, c *call, w *Writer, x map[string]any) cid.Cid {
+// commitAlone: x on the writer (its call and write: the admitting step), its due call not made (as
+// a crash right after its write leaves it): the thread it opened is due.
+func commitAlone(t testing.TB, w *Writer, x arrival) cid.Cid {
 	t.Helper()
-	ready, err := readyIn(checkW(t, w, x))
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, err := c.frame(false, func() (kernel.Reply, error) { return c.k.Commit(ready) })
-	if err != nil || r.Error != "" {
-		t.Fatalf("%v %q", err, r.Error)
-	}
-	return threadOf(Committed{Reply: r})
+	return threadOf(enterW(t, w, x))
 }
 
-// stepRow: thread's newest step row {name, version, record: the settled step, id}, on a view of h.
-func stepRow(t testing.TB, p *Pool, h string, thread cid.Cid) map[string]any {
+// stepRow: thread's newest step (store.ThreadStep), on a view of h.
+func stepRow(t testing.TB, p *Pool, h string, thread cid.Cid) store.SettledStep {
 	t.Helper()
-	var out map[string]any
-	if err := p.View(context.Background(), h, func(c *Call) error {
-		rows, _ := ok(t)(c.Op("events", map[string]any{"name": ThreadFacts + thread.String()})).([]any)
-		for _, r := range rows {
-			if m := asMap(t, r); asMap(t, m["version"])["i"] == int64(0) {
-				out = m
-			}
+	var out store.SettledStep
+	onView(t, p, h, func(v store.View) {
+		st, found, err := store.ThreadStep(v, thread)
+		if err != nil || !found {
+			t.Fatalf("no step of %s: %v", thread, err)
 		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if out == nil {
-		t.Fatalf("no step of %s", thread)
-	}
+		out = st
+	})
 	return out
 }
 
-// parentChain: on a view of h, the settled steps form one chain — kernel/step's rows at ticks 1..N,
-// each step's tick its row's, its parent the step before (the first has none); walked by `parent`
-// from the newest, the chain reaches the first in N steps.
+// parentChain: on a view of h, the settled steps form one chain — kernel/step's versions at ticks
+// 1..N, each step's tick its version's, its parent the step before (the first has none); walked by
+// `parent` from the newest, the chain reaches the first in N steps.
 func parentChain(t testing.TB, p *Pool, h string) {
 	t.Helper()
-	if err := p.View(context.Background(), h, func(c *Call) error {
-		rows, _ := ok(t)(c.Op("events", map[string]any{"name": store.StepFact})).([]any)
+	onView(t, p, h, func(v store.View) {
+		rows := versionsOf(t, v, store.StepFact)
 		if len(rows) == 0 {
 			t.Fatal("no step")
 		}
-		for i, r := range rows {
-			m := asMap(t, r)
-			rec := asMap(t, m["record"])
-			if rec["tick"] != int64(i+1) || asMap(t, m["version"])["tick"] != int64(i+1) {
-				t.Fatalf("step %d: tick %v at %v", i, rec["tick"], m["version"])
+		for i, f := range rows {
+			st, err := store.ReadStep(v, f.Record)
+			if err != nil {
+				t.Fatal(err)
 			}
-			parent, has := rec["parent"]
-			if i == 0 && has {
-				t.Fatalf("the first step has a parent: %v", parent)
+			if st.Tick != int64(i+1) || f.Tick != int64(i+1) {
+				t.Fatalf("step %d: tick %d at %d", i, st.Tick, f.Tick)
 			}
-			if i > 0 && parent != asMap(t, rows[i-1])["id"] {
-				t.Fatalf("step %d: parent %v, the step before %v", i+1, parent, asMap(t, rows[i-1])["id"])
+			if i == 0 && st.Parent.Defined() {
+				t.Fatalf("the first step has a parent: %v", st.Parent)
+			}
+			if i > 0 && !st.Parent.Equals(rows[i-1].Record) {
+				t.Fatalf("step %d: parent %v, the step before %v", i+1, st.Parent, rows[i-1].Record)
 			}
 		}
-		n, at := 1, asMap(t, rows[len(rows)-1])["id"]
+		n, at := 1, rows[len(rows)-1].Record
 		for {
-			rec := asMap(t, ok(t)(c.Op("get", at)))
-			parent, has := rec["parent"]
-			if !has {
+			st, err := store.ReadStep(v, at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !st.Parent.Defined() {
 				break
 			}
-			at, n = parent, n+1
+			at, n = st.Parent, n+1
 		}
-		if n != len(rows) || at != asMap(t, rows[0])["id"] {
-			t.Fatalf("the parent walk: %d steps to %v; %d steps from %v", n, at, len(rows), asMap(t, rows[0])["id"])
+		if n != len(rows) || !at.Equals(rows[0].Record) {
+			t.Fatalf("the parent walk: %d steps to %v; %d steps from %v", n, at, len(rows), rows[0].Record)
 		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 }
 
 // refusedOn: err is the store's refusal of a read of the writer's own keys whose key names name.
@@ -198,39 +182,41 @@ func TestSettleDisjointRaced(t *testing.T) {
 			makeInstance(t, p, "a")
 			emits := len(rec.emits("a"))
 			var ta, tb cid.Cid
-			below(t, p, "a", func(c *call, w *Writer) {
-				ta = commitAlone(t, c, w, request("/ping", []byte("A")))
-				tb = commitAlone(t, c, w, request("/ping", []byte("B")))
+			below(t, p, "a", func(w *Writer) {
+				ta = commitAlone(t, w, request("/ping", []byte("A")))
+				tb = commitAlone(t, w, request("/ping", []byte("B")))
 			})
 			from := ws.count()
-			var dA, dB map[string]any
-			below(t, p, "a", func(ca *call, _ *Writer) {
-				below(t, p, "a", func(cb *call, _ *Writer) {
+			var dA, dB DueOut
+			below(t, p, "a", func(wa *Writer) {
+				below(t, p, "a", func(wb *Writer) {
 					fired := false
 					ws.setBefore(func(set string) {
 						if set != "a" || fired {
 							return
 						}
 						fired = true
-						dB = dueW(t, cb, tb)
+						dB = dueW(t, wb, tb)
 					})
-					dA = dueW(t, ca, ta)
+					dA = dueW(t, wa, ta)
 					ws.setBefore(nil)
 				})
 			})
-			for _, d := range []map[string]any{dA, dB} {
-				if d["stepped"] != true || d["state"] != "finished" {
-					t.Fatalf("a handler's due call: %v", d)
+			for _, d := range []DueOut{dA, dB} {
+				if !d.Stepped {
+					t.Fatalf("a handler's due call: %+v", d)
 				}
+			}
+			if !endedOn(t, p, "a", ta) || !endedOn(t, p, "a", tb) {
+				t.Fatal("a handler did not end its thread")
 			}
 			cs := ws.since(from)
 			if len(cs) != 2 || cs[0].err != nil || cs[1].err != nil {
 				t.Fatalf("%d commits: %+v", len(cs), cs)
 			}
 			sa, sb := stepRow(t, p, "a", ta), stepRow(t, p, "a", tb)
-			ra, rb := asMap(t, sa["record"]), asMap(t, sb["record"])
-			if ra["tick"] != rb["tick"].(int64)+1 || ra["parent"] != sb["id"] {
-				t.Fatalf("A's step %v (parent %v), B's %v (%v)", ra["tick"], ra["parent"], rb["tick"], sb["id"])
+			if sa.Tick != sb.Tick+1 || !sa.Parent.Equals(sb.CID) {
+				t.Fatalf("A's step %d (parent %v), B's %d (%v)", sa.Tick, sa.Parent, sb.Tick, sb.CID)
 			}
 			if got := len(rec.emits("a")) - emits; got != 2 {
 				t.Fatalf("%d handler facts", got)
@@ -252,22 +238,25 @@ func TestSettleParentChain(t *testing.T) {
 			parentChain(t, p, "a")
 			commit(t, p, "a", "/ping")
 			commit(t, p, "a", "/c")
+			if r, err := enter(t, p, "a", request("/r", nil)); err != nil || r.Response == nil || r.Response.Status != 200 {
+				t.Fatalf("the read: %+v %v", r, err)
+			}
 			var ta, tb cid.Cid
-			below(t, p, "a", func(c *call, w *Writer) {
-				ta = commitAlone(t, c, w, request("/ping", []byte("A")))
-				tb = commitAlone(t, c, w, request("/c", []byte("B")))
+			below(t, p, "a", func(w *Writer) {
+				ta = commitAlone(t, w, request("/ping", []byte("A")))
+				tb = commitAlone(t, w, request("/c", []byte("B")))
 			})
-			below(t, p, "a", func(ca *call, _ *Writer) {
-				below(t, p, "a", func(cb *call, _ *Writer) {
+			below(t, p, "a", func(wa *Writer) {
+				below(t, p, "a", func(wb *Writer) {
 					fired := false
 					ws.setBefore(func(set string) {
 						if set != "a" || fired {
 							return
 						}
 						fired = true
-						dueW(t, cb, tb)
+						dueW(t, wb, tb)
 					})
-					dueW(t, ca, ta)
+					dueW(t, wa, ta)
 					ws.setBefore(nil)
 				})
 			})
@@ -288,30 +277,30 @@ func TestSettleSameThreadRefused(t *testing.T) {
 			makeInstance(t, p, "a")
 			emits, before := len(rec.emits("a")), len(rec.of("a"))
 			var ta cid.Cid
-			below(t, p, "a", func(c *call, w *Writer) {
-				ta = commitAlone(t, c, w, request("/ping", []byte("A")))
+			below(t, p, "a", func(w *Writer) {
+				ta = commitAlone(t, w, request("/ping", []byte("A")))
 			})
 			from := ws.count()
-			var first, second map[string]any
-			below(t, p, "a", func(ca *call, _ *Writer) {
-				below(t, p, "a", func(cb *call, _ *Writer) {
+			var first, second DueOut
+			below(t, p, "a", func(wa *Writer) {
+				below(t, p, "a", func(wb *Writer) {
 					fired := false
 					ws.setBefore(func(set string) {
 						if set != "a" || fired {
 							return
 						}
 						fired = true
-						first = dueW(t, cb, ta)
+						first = dueW(t, wb, ta)
 					})
-					second = dueW(t, ca, ta)
+					second = dueW(t, wa, ta)
 					ws.setBefore(nil)
 				})
 			})
-			if first["stepped"] != true || first["state"] != "finished" {
-				t.Fatalf("the first due call: %v", first)
+			if !first.Stepped || !endedOn(t, p, "a", ta) {
+				t.Fatalf("the first due call: %+v", first)
 			}
-			if second["stepped"] != false {
-				t.Fatalf("the second due call: %v", second)
+			if second.Stepped {
+				t.Fatalf("the second due call: %+v", second)
 			}
 			cs := ws.since(from)
 			if len(cs) != 2 || cs[0].err != nil {
@@ -349,16 +338,11 @@ func TestSettleStampedVersionNoted(t *testing.T) {
 			// versions: next/ping's keys as the index holds them, from the versions the reads answer.
 			versions := func() [][]byte {
 				var out [][]byte
-				if err := p.View(context.Background(), "a", func(c *Call) error {
-					rows, _ := ok(t)(c.Op("events", map[string]any{"name": "next/ping"})).([]any)
-					for _, r := range rows {
-						v := asMap(t, asMap(t, r)["version"])
-						out = append(out, store.InstanceFactKey("next/ping", v["tick"].(int64), v["i"].(int64)))
+				onView(t, p, "a", func(v store.View) {
+					for _, f := range versionsOf(t, v, "next/ping") {
+						out = append(out, store.InstanceFactKey("next/ping", f.Tick, f.I))
 					}
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
+				})
 				return out
 			}
 			x := versions()
@@ -387,11 +371,11 @@ func TestSettleStampedVersionNoted(t *testing.T) {
 					}
 				}
 			}
-			below(t, p, "a", func(c *call, w *Writer) {
-				tp := commitAlone(t, c, w, request("/pings", []byte("a")))
+			below(t, p, "a", func(w *Writer) {
+				tp := commitAlone(t, w, request("/pings", []byte("a")))
 				from := ws.count()
-				if d := dueW(t, c, tp); d["stepped"] != true || d["state"] != "finished" {
-					t.Fatalf("/pings: %v", d)
+				if d := dueW(t, w, tp); !d.Stepped || !endedOn(t, p, "a", tp) {
+					t.Fatalf("/pings: %+v", d)
 				}
 				cs := ws.since(from)
 				if len(cs) != 1 || cs[0].err != nil {
@@ -400,9 +384,9 @@ func TestSettleStampedVersionNoted(t *testing.T) {
 				want(heldOn(cs[0]), x...)
 				x = versions() // and the one /pings stated
 			})
-			below(t, p, "a", func(cb *call, wb *Writer) {
-				below(t, p, "a", func(cc *call, wc *Writer) {
-					tp := commitAlone(t, cb, wb, request("/pings", []byte("b")))
+			below(t, p, "a", func(wb *Writer) {
+				below(t, p, "a", func(wc *Writer) {
+					tp := commitAlone(t, wb, request("/pings", []byte("b")))
 					from := ws.count()
 					fired := false
 					ws.setBefore(func(set string) {
@@ -411,10 +395,10 @@ func TestSettleStampedVersionNoted(t *testing.T) {
 						}
 						fired = true
 						r := request("/ping", []byte("R")) // landed with its handler's step: the restatement
-						landW(t, cc, wc, r, checkW(t, wc, r))
+						landW(t, wc, r, checkW(t, wc, r))
 					})
-					if d := dueW(t, cb, tp); d["stepped"] != true || d["state"] != "finished" {
-						t.Fatalf("/pings again: %v", d)
+					if d := dueW(t, wb, tp); !d.Stepped || !endedOn(t, p, "a", tp) {
+						t.Fatalf("/pings again: %+v", d)
 					}
 					ws.setBefore(nil)
 					cs := ws.since(from)

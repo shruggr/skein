@@ -1,8 +1,16 @@
-// Package pool runs the host's kernels (step1-plan.md WP-H3, wp/H3-plan.md): any number of reads
-// and checks at once, each on its own borrowed kernel over a VIEW of the instance at the store's
-// durable pointer; ONE writer at a time per instance, through a queue the pool keeps for that
-// instance only while it has work. A kernel holds no instance's data between calls: it is opened
-// on the instance a call is for, closed after it, and given back.
+// Package pool runs the host's kernels (step1-plan.md WP-H3, wp/H3-plan.md; plan-ka-stage5): every
+// call is ONE kernel call (skein_enter) on its own borrowed kernel, over the store the pool binds for
+// it — a VIEW of the instance for a request's VIEW PASS (any number at once, beside every other
+// call), the instance's WRITER inside a JOB. A pass whose answer carries a step becomes ONE writer
+// job: it writes that pass's buffer and step, held to what the pass read; when a read changed, the
+// job calls the kernel again with the same arrival and time and writes that call's answer. Each job
+// writes one step. A kernel holds no instance's data between calls.
+//
+// NO GUARANTEE RESTS ON THE ORDER THE POOL RUNS THINGS IN: every write is held to what its call read,
+// so two calls that would contradict each other cannot both land, whatever their order. The queue
+// below — one job per instance at a time, first in first out — is this host's own choice (the stock
+// host writes one step per instance at a time), not something any answer relies on. A request never
+// waits for its own handler: the handler is its thread's next step, a due call of its own.
 //
 // The pool has three things, all in memory and none per idle instance:
 //   - SLOTS: at most Config.Size kernels run calls at once; a call waits for a slot.
@@ -42,9 +50,9 @@ var (
 	ErrDone = errors.New("pool: the call is over")
 	// ErrStopped: a call for an instance the host has STOPPED (Config.Stopped): nothing is run on it.
 	ErrStopped = errors.New("pool: the instance is stopped")
-	// ErrNotAppended: a COMMIT failed with nothing of it in the log (K2 ERR_NOT_APPENDED; the writer
-	// made fresh); the READY may be sent again.
-	ErrNotAppended = errors.New("pool: the commit was not appended")
+	// ErrNotAppended: a write failed with nothing of it in the store (not a refusal: the store's
+	// error); the arrival may be sent again.
+	ErrNotAppended = errors.New("pool: the write was not appended")
 )
 
 // Config of a Pool. Engine and Store are required.
@@ -68,8 +76,8 @@ type Config struct {
 	// Log: `say` lines (Debug), discards (Warn). Nil: slog.Default().
 	Log *slog.Logger
 	// Stopped: whether the host does not run the instance handle (BUILD-host H5: the host's own
-	// knowledge, not the instance's). A top-level call for such a handle — View, Job, Due —
-	// runs nothing and answers ErrStopped; calls already running finish. Boot does not ask
+	// knowledge, not the instance's). A top-level call for such a handle — View, Enter, Job, Due —
+	// runs nothing and answers ErrStopped; calls already running finish. Image does not ask
 	// it (the set it writes is not an instance yet). Called on every such call: it must be cheap and
 	// must not call the pool. Nil: none is stopped.
 	Stopped func(handle string) bool
@@ -93,7 +101,7 @@ type Stats struct {
 	Made      int // kernels made
 	Discarded int // kernels discarded
 	Queues    int // handles with a job running or waiting
-	Reruns    int // CHECKs run again inside a commit because a condition was lost (Committed.Reruns, summed; read by the measured run)
+	Reruns    int // calls made again inside a job because their write was refused (Entered.Reruns, summed; read by the measured run)
 }
 
 // Pool: see the package comment. Safe for concurrent use.
@@ -227,27 +235,10 @@ func (p *Pool) discard(k *kernel.Kernel) {
 
 // ------------------------------------------------------------------ the calls
 
-// View runs fn on a kernel opened as a VIEW of handle (its keys and pointers at one snapshot of the
-// set), then closes the kernel and gives it back. Any number at once.
-func (p *Pool) View(ctx context.Context, handle string, fn func(c *Call) error) error {
-	if err := p.enter(); err != nil {
-		return err
-	}
-	defer p.running.Done()
-	if err := p.takeSlot(ctx); err != nil {
-		return err
-	}
-	defer p.freeSlot()
-	if p.stopped(handle) {
-		return ErrStopped
-	}
-	return p.with(ctx, handle, false, p.openView(handle), func(c *call) error { return fn(&Call{c}) })
-}
-
-// Read runs fn on a store VIEW of handle (its keys at one snapshot of the set): the host's reads by
+// View runs fn on a store VIEW of handle (its keys at one snapshot of the set): the host's reads by
 // name (store.ThreadStep, store.Latest, store.LatestUnder), no kernel. Any number at once.
 // ErrNoState: the set holds no settled step.
-func (p *Pool) Read(ctx context.Context, handle string, fn func(v store.View) error) error {
+func (p *Pool) View(ctx context.Context, handle string, fn func(v store.View) error) error {
 	if err := p.enter(); err != nil {
 		return err
 	}
@@ -255,81 +246,127 @@ func (p *Pool) Read(ctx context.Context, handle string, fn func(v store.View) er
 	if p.stopped(handle) {
 		return ErrStopped
 	}
-	v, err := p.cfg.Store.View(handle)
+	v, err := p.view(handle)
 	if err != nil {
 		return err
 	}
 	defer v.Close()
-	if ok, err := store.Made(v); err != nil {
-		return err
-	} else if !ok {
-		return ErrNoState
-	}
 	return fn(v)
+}
+
+// view: a store view of a made instance (ErrNoState: none).
+func (p *Pool) view(handle string) (store.View, error) {
+	v, err := p.cfg.Store.View(handle)
+	if err != nil {
+		return nil, err
+	}
+	if ok, err := store.Made(v); err != nil || !ok {
+		v.Close()
+		if err == nil {
+			err = ErrNoState
+		}
+		return nil, err
+	}
+	return v, nil
 }
 
 // ThreadFacts: the names of a thread's steps and markers, `kernel/thread/<thread, base32>`: a saved
 // one owes its thread a due call (kernel-app stage 3).
 const ThreadFacts = store.ThreadFacts
 
-// Job runs fn on handle's commit queue — after every job of handle queued before it, one at a
-// time — on a kernel opened as handle's WRITER; then closes it and gives it back. What fn's writes
-// make due is the due service's calls, each a job of its own. fn must not call the pool: finish a
-// view, then commit.
-func (p *Pool) Job(ctx context.Context, handle string, fn func(w *Writer) error) error {
-	open := p.openWriter(handle)
-	return p.job(ctx, handle, true, open, func(c *call) error {
-		c.reopen = open
-		return fn(&Writer{c})
-	})
-}
-
-// Boot: skein_boot into handle's set (it must be empty), on handle's queue (kernel-app stage 4: the
-// kernel makes the instance's first step from the image in the boot's one write; nothing is left
-// due). src holds the files as git blob objects; args the dag-cbor arguments (A6). The answer's
-// dag-cbor ({genesis, tree, apps} | {need}); a rule's refusal is a *kernel.Refusal; a first step
-// that ended failed, an error (the kernel's, its step written failed).
-// Config.Stopped is not asked: it is of made instances, and the set Boot writes is empty (the
-// kernel refuses any other).
-func (p *Pool) Boot(ctx context.Context, handle string, src store.Store, args []byte) ([]byte, error) {
-	var out []byte
-	none := func(*call) error { return nil }
-	err := p.job(ctx, handle, false, none, func(c *call) error {
-		dst, err := p.cfg.Store.Writer(handle)
-		if err != nil {
+// Enter: an arrival from outside a job (a front request): its VIEW PASS — one call over a view of
+// handle, beside every other call — and, when that call built a step, ONE JOB on handle's queue
+// that writes it (Writer.Commit), held to what the pass read; refused (a read changed): the call
+// again inside the job, on the writer, with the same arrival and time (Writer.Enter's rule). A
+// response or a thread followed: no job. at: the host's clock for the arrival.
+func (p *Pool) Enter(ctx context.Context, handle string, arrival any, at time.Time) (Entered, error) {
+	in, err := frame(arrival, at)
+	if err != nil {
+		return Entered{}, err
+	}
+	pass, err := p.pass(ctx, handle, in)
+	if err != nil {
+		return Entered{}, err
+	}
+	if pass.Step == nil {
+		return Entered{Thread: pass.Thread, Response: pass.Response}, nil
+	}
+	var out Entered
+	err = p.Job(ctx, handle, func(w *Writer) error {
+		err := w.Commit(pass)
+		if err == nil {
+			out = Entered{Thread: pass.Thread, Wrote: true}
+			return nil
+		}
+		if !errors.Is(err, store.ErrRefused) {
 			return err
 		}
-		if err := c.ready(); err != nil {
-			return err
-		}
-		b, err := c.k.Boot(src, dst, args, c.peers())
-		out = b
+		p.reruns.Add(1)
+		out, err = w.run(in, nil, MaxReruns-1)
+		out.Reruns++
 		return err
 	})
 	return out, err
 }
 
-// DueOut: what a due call did — Stepped: the thread ran its one next step (one write); else it was
-// not due and nothing was written — and the thread's state after it (the `answer` op's states:
-// new, waiting, finished, errored).
-type DueOut struct {
-	Stepped bool
-	State   string
+// pass: the view pass of in: one call over a view of handle, on a slot.
+func (p *Pool) pass(ctx context.Context, handle string, in []byte) (kernel.Entered, error) {
+	if err := p.enter(); err != nil {
+		return kernel.Entered{}, err
+	}
+	defer p.running.Done()
+	if err := p.takeSlot(ctx); err != nil {
+		return kernel.Entered{}, err
+	}
+	defer p.freeSlot()
+	if p.stopped(handle) {
+		return kernel.Entered{}, ErrStopped
+	}
+	v, err := p.view(handle)
+	if err != nil {
+		return kernel.Entered{}, err
+	}
+	defer v.Close()
+	return p.call(ctx, handle, v, in, nil)
 }
 
-// Due: the due call for thread on handle's queue (kernel-app stage 3; the kernel's `due` op): the
-// thread runs its one next step, in a write of its own, when it is due; else nothing is written. The
-// kernel decides; a repeat is nothing. The host's due service makes it once per told
-// `kernel/thread/<T>` fact: what this step makes due is that service's next calls, each a job of its
-// own. A failed write: an error (the writer made fresh); the call may be made again. at: the host's
-// clock for the call (the step's `at` and its clock).
+// Job runs fn on handle's queue — after every job of handle queued before it, one at a time — with
+// handle's WRITER (Writer.Enter, Writer.Commit). Each call fn makes borrows its own kernel. What its
+// writes make due is the due service's calls, each a job of its own. fn must not call the pool.
+func (p *Pool) Job(ctx context.Context, handle string, fn func(w *Writer) error) error {
+	return p.job(ctx, handle, true, fn)
+}
+
+// Image: the {image} arrival into handle's set (it must hold no step), on handle's queue (C-2): input
+// the boot input object's CID, given every block the call may read beside the store (the input
+// object and the files' git blobs, by CID bytes), written only if the kernel puts them. The answer:
+// Wrote (the instance's first step written) or the kernel's Response (409: made already; 400
+// ERR_IMAGE; 200 {need: [...]}). Config.Stopped is not asked: it is of made instances.
+func (p *Pool) Image(ctx context.Context, handle string, given map[string][]byte, input cid.Cid, at time.Time) (Entered, error) {
+	in, err := frame(map[string]any{"image": input}, at)
+	if err != nil {
+		return Entered{}, err
+	}
+	var out Entered
+	err = p.job(ctx, handle, false, func(w *Writer) error {
+		var err error
+		out, err = w.run(in, given, MaxReruns)
+		return err
+	})
+	return out, err
+}
+
+// Due: the due call for thread on handle's queue (kernel-app stage 3): the thread runs its one next
+// step, in a write of its own, when it is due; else nothing is written. The kernel decides; a repeat
+// is nothing. The host's due service makes it once per told `kernel/thread/<T>` fact: what this step
+// makes due is that service's next calls, each a job of its own. A write refused because a read
+// changed: the call again, until written (D-1). at: the host's clock for the call (the step's `at`
+// and its clock).
 func (p *Pool) Due(ctx context.Context, handle string, thread cid.Cid, at time.Time) (DueOut, error) {
 	var out DueOut
-	open := p.openWriter(handle)
-	err := p.job(ctx, handle, true, open, func(c *call) error {
-		c.reopen = open
+	err := p.job(ctx, handle, true, func(w *Writer) error {
 		var err error
-		out, err = c.due(thread, at, false)
+		out, err = w.due(thread, at)
 		return err
 	})
 	return out, err
@@ -351,9 +388,9 @@ func (p *Pool) Exclusive(ctx context.Context, handle string, fn func() error) er
 	return fn()
 }
 
-// job: body on handle's commit queue, on a kernel opened by open; stoppable: refused (ErrStopped)
-// when the host has stopped handle (Config.Stopped), asked once the turn is had.
-func (p *Pool) job(ctx context.Context, handle string, stoppable bool, open, body func(*call) error) error {
+// job: fn on handle's queue with its writer; stoppable: refused (ErrStopped) when the host has
+// stopped handle (Config.Stopped), asked once the turn is had.
+func (p *Pool) job(ctx context.Context, handle string, stoppable bool, fn func(w *Writer) error) error {
 	if err := p.enter(); err != nil {
 		return err
 	}
@@ -370,70 +407,14 @@ func (p *Pool) job(ctx context.Context, handle string, stoppable bool, open, bod
 	if stoppable && p.stopped(handle) {
 		return ErrStopped
 	}
-	return p.with(ctx, handle, true, open, body)
+	st, err := p.cfg.Store.Writer(handle)
+	if err != nil {
+		return err
+	}
+	w := &Writer{p: p, ctx: ctx, handle: handle, st: st}
+	defer func() { w.done = true }()
+	return fn(w)
 }
 
 // stopped: whether the host has stopped handle (Config.Stopped).
 func (p *Pool) stopped(handle string) bool { return p.cfg.Stopped != nil && p.cfg.Stopped(handle) }
-
-func (p *Pool) openView(handle string) func(*call) error {
-	return func(c *call) error {
-		v, err := p.cfg.Store.View(handle)
-		if err != nil {
-			return err
-		}
-		c.view = v // closed by with, after the kernel
-		if ok, err := store.Made(v); err != nil {
-			return err
-		} else if !ok {
-			return ErrNoState
-		}
-		return c.k.OpenView(v, c.peers())
-	}
-}
-
-func (p *Pool) openWriter(handle string) func(*call) error {
-	return func(c *call) error {
-		w, err := p.cfg.Store.Writer(handle)
-		if err != nil {
-			return err
-		}
-		c.join = &joined{Store: w, c: c}
-		return c.k.Open(c.join, c.peers())
-	}
-}
-
-// with: borrow, open, body, close, give back. A panic in body discards the kernel (it may be
-// mid-call) and is raised again after everything is released.
-func (p *Pool) with(ctx context.Context, handle string, writer bool, open, body func(*call) error) (err error) {
-	k, err := p.borrow()
-	if err != nil {
-		return err
-	}
-	c := &call{p: p, ctx: ctx, handle: handle, k: k, writer: writer}
-	broken := true
-	defer func() {
-		c.done = true
-		if c.k != nil {
-			p.giveBack(c.k, broken)
-		}
-		// The view's snapshot is released once the kernel reading it is closed or discarded.
-		if c.view != nil {
-			c.view.Close()
-		}
-	}()
-	if err := open(c); err != nil {
-		broken = false
-		return err
-	}
-	err = body(c)
-	if c.k == nil { // a fresh writer could not be had (Writer.Commit)
-		broken = false
-		return err
-	}
-	if cerr := c.k.Close(); cerr != nil && err == nil {
-		err = cerr
-	}
-	broken = false
-	return err
-}

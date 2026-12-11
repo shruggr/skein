@@ -633,7 +633,9 @@ func (e *env) chainKeys() string {
 
 // ------------------------------------------------------------------ the instances
 
-func gitBlob(t testing.TB, src store.Store, b []byte) cid.Cid {
+// gitBlob: b as a git blob object, handed in given by its CID's bytes (the {image} call's given read
+// side, plan-ka-stage5 C-2: written only if the kernel puts it).
+func gitBlob(t testing.TB, given map[string][]byte, b []byte) cid.Cid {
 	t.Helper()
 	obj := append([]byte(fmt.Sprintf("blob %d\x00", len(b))), b...)
 	sum := sha1.Sum(obj)
@@ -642,14 +644,13 @@ func gitBlob(t testing.TB, src store.Store, b []byte) cid.Cid {
 		t.Fatal(err)
 	}
 	c := cid.NewCidV1(cid.GitRaw, h)
-	if err := src.Put(c.Bytes(), obj); err != nil {
-		t.Fatal(err)
-	}
+	given[string(c.Bytes())] = obj
 	return c
 }
 
-// walk: every regular file under dir (`.git` skipped) as {path, mode, blob}, put into src.
-func walk(t testing.TB, src store.Store, dir string) []any {
+// walk: every regular file under dir (`.git` skipped) as {path, mode, blob}, its blob in given (as
+// gohost/boot/source.go walks a folder).
+func walk(t testing.TB, given map[string][]byte, dir string) []any {
 	t.Helper()
 	var paths []string
 	err := filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
@@ -681,13 +682,29 @@ func walk(t testing.TB, src store.Store, dir string) []any {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out = append(out, map[string]any{"path": filepath.ToSlash(rel), "mode": mode, "blob": gitBlob(t, src, b)})
+		out = append(out, map[string]any{"path": filepath.ToSlash(rel), "mode": mode, "blob": gitBlob(t, given, b)})
 	}
 	return out
 }
 
-func bootArgs(image []any, apps map[string]any, handle string) []byte {
-	return dagcbor.MustEncode(map[string]any{"image": image, "apps": apps, "identity": identity, "handle": handle, "time": []any{1764547200, 0}})
+// image: instance h made by the {image} arrival (pool.Pool.Image): given (the walked blobs) and the
+// boot input object {image, apps, identity, handle}, encoded, by its CID; the instance's first step
+// must be written.
+func (e *env) image(h string, given map[string][]byte, image []any, apps map[string]any) {
+	e.t.Helper()
+	in := dagcbor.MustEncode(map[string]any{"image": image, "apps": apps, "identity": identity, "handle": h})
+	c, err := cid.Prefix{Version: 1, Codec: cid.DagCBOR, MhType: mh.SHA2_256, MhLength: -1}.Sum(in)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	given[string(c.Bytes())] = in
+	out, err := e.p.Image(e.ctx, h, given, c, time.Unix(1764547200, 0))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if !out.Wrote {
+		e.t.Fatalf("not made: %+v", out.Response)
+	}
 }
 
 // boot: instance h made (once) from the default image with the fixture app txstatus installed
@@ -697,146 +714,196 @@ func (e *env) boot(h string) {
 	if e.booted[h] {
 		return
 	}
-	src, err := e.st.Writer("boot/" + h)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	img := walk(e.t, src, filepath.Join(root, "images", "default"))
-	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(e.t, src, []byte(`{"install": ["../txstatus"]}`))})
-	app := walk(e.t, src, filepath.Join(root, "kernel-zig", "test", "call", "txstatus"))
-	ans, err := e.p.Boot(e.ctx, h, src, bootArgs(img, map[string]any{"../txstatus": app}, h))
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	if m, _ := dagcbor.Map(ans); m["genesis"] == nil {
-		e.t.Fatalf("not made: %v", m)
-	}
+	given := map[string][]byte{}
+	img := walk(e.t, given, filepath.Join(root, "images", "default"))
+	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": gitBlob(e.t, given, []byte(`{"install": ["../txstatus"]}`))})
+	app := walk(e.t, given, filepath.Join(root, "kernel-zig", "test", "call", "txstatus"))
+	e.image(h, given, img, map[string]any{"../txstatus": app})
 	e.booted[h] = true
 }
 
 var clock atomic.Int64
 
-// submit: the submit's arrival (unsigned; a time that moves forward), the BEEF its body.
-func submit(beef []byte) map[string]any { return arrivalTo("/txstatus/submit", beef) }
+// arrival: an arrival and the host's clock for it (a time that moves forward).
+type arrival struct {
+	a  any
+	at time.Time
+}
 
-// arrivalTo: an unsigned request to path with body (a time that moves forward).
-func arrivalTo(path string, body []byte) map[string]any {
+// tick: the next time of the tests' clock.
+func tick() time.Time {
 	n := clock.Add(1)
-	return map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}},
-		"time": []any{int64(1764547200) + n/1000000, (n % 1000000) * 1000}}
+	return time.Unix(int64(1764547200)+n/1000000, (n%1000000)*1000)
 }
 
-// checked: a CHECK's arrival and answer.
+// submit: the submit's arrival (unsigned), the BEEF its body.
+func submit(beef []byte) arrival { return arrivalTo("/txstatus/submit", beef) }
+
+// arrivalTo: an unsigned request to path with body.
+func arrivalTo(path string, body []byte) arrival {
+	rec := map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}}
+	return arrival{a: map[string]any{"request": map[string]any{"record": rec}}, at: tick()}
+}
+
+// checked: an arrival's VIEW PASS and what it came to (the step it built with its reads and chain
+// half, or a response).
 type checked struct {
-	arrival any
-	reply   kernel.Reply
+	arrival
+	e kernel.Entered
 }
 
-// check: the submit of beef CHECKed on a view of instance h (booted first).
+// check: the submit of beef's view pass on instance h (booted first).
 func (e *env) check(h string, beef []byte) checked {
 	e.t.Helper()
 	return e.checkArrival(h, submit(beef))
 }
 
-// checkArrival: arrival CHECKed on a view of instance h (booted first).
-func (e *env) checkArrival(h string, arrival any) checked {
+// checkArrival: arrival's VIEW PASS on instance h (booted first) — one kernel call over a store view of
+// h with the pool's peers (the chain, other sources), as pool.Pool.Enter makes it, made here so a test
+// can act between the pass and its job (pool.Pool.Enter makes both at once).
+func (e *env) checkArrival(h string, a arrival) checked {
 	e.t.Helper()
 	e.boot(h)
-	x := checked{arrival: arrival}
-	if err := e.p.View(e.ctx, h, func(c *pool.Call) (err error) {
-		x.reply, err = c.Check(x.arrival)
-		return err
-	}); err != nil {
+	in := dagcbor.MustEncode(map[string]any{"arrival": a.a, "time": a.at.UnixNano()})
+	k, err := e.eng.NewKernel()
+	if err != nil {
 		e.t.Fatal(err)
 	}
-	if x.reply.Error != "" {
-		e.t.Fatalf("CHECK at %s: %s", h, x.reply.Error)
+	defer k.Discard()
+	v, err := e.st.View(h)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer v.Close()
+	x := checked{arrival: a}
+	x.e, err = k.Enter(v, in, nil, kernel.Peers{
+		ChainCheck: func(b []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error) {
+			return e.sw.Check(e.ctx, b, pending)
+		},
+		Source: func(name string) (store.View, error) {
+			v, err := store.Source(e.st, name)
+			if err != nil || name == store.ChainSource {
+				return v, err
+			}
+			if ok, err := store.Made(v); err != nil || !ok {
+				v.Close()
+				return nil, err
+			}
+			return v, nil
+		},
+		Notify: func(string, []byte) {},
+	})
+	if err != nil {
+		e.t.Fatalf("the view pass at %s: %v", h, err)
 	}
 	return x
 }
 
-// commitChecked: its COMMIT in a job of h, then its thread's due calls (the due service's, each a job
-// of its own: kernel-app stage 3) until a call steps nothing. The thread's answer, read as the front
-// reads it (`answer`), is put in the committed map's `answer` for the tests' reading.
-func (e *env) commitChecked(h string, x checked) (pool.Committed, error) {
-	var out pool.Committed
-	err := e.p.Job(e.ctx, h, func(w *pool.Writer) (err error) {
-		out, err = w.Commit(x.arrival, x.reply)
-		return err
-	})
-	if err != nil {
-		return out, err
-	}
-	com, _ := answerOf(out.Reply)
-	if com == nil {
-		return out, nil
-	}
-	if th, ok := com["thread"].(cid.Cid); ok {
-		for {
-			d, err := e.p.Due(e.ctx, h, th, time.Now())
-			if err != nil {
-				return out, err
-			}
-			if !d.Stepped {
-				break
-			}
-		}
-		if err := e.p.View(e.ctx, h, func(c *pool.Call) error {
-			r, err := c.Op("answer", th)
-			if err != nil || r.Error != "" {
-				return fmt.Errorf("answer: %v %s", err, r.Error)
-			}
-			m, err := dagcbor.Map(r.OK)
-			if a, has := m["answer"]; has {
-				com["answer"] = a
-			}
-			return err
-		}); err != nil {
-			return out, err
-		}
-		out.Reply.OK = dagcbor.MustEncode(map[string]any{"committed": com})
-	}
-	return out, nil
-}
-
-// answerOf: an answer's {committed} and its refusal (refusalIn).
-func answerOf(r kernel.Reply) (committed, refused map[string]any) {
-	v, err := r.Value()
-	if err != nil {
-		return nil, nil
-	}
-	m, _ := v.(map[string]any)
-	committed, _ = m["committed"].(map[string]any)
-	refused = refusalIn(m)
-	return
-}
-
-// result: what a submit came to.
+// result: what an arrival came to: the pool's answer, the thread's answer (its client's: the
+// thread's ending step's `client`, read as the front reads it) and the refusal (the view pass's
+// response, or a rerun's).
 type result struct {
-	c       pool.Committed
-	refused map[string]any // the CHECK's refusal, or the COMMIT's (the module at COMMIT, or a rerun's CHECK)
+	c       pool.Entered
+	answer  map[string]any
+	refused map[string]any
 }
 
 func (r result) code() string { s, _ := r.refused["code"].(string); return s }
 
-// commit: the front's flow at instance h — CHECK on a view, then COMMIT in a job when it passed.
+// commitOf: the JOB of a view pass made earlier, as pool.Pool.Enter makes it: its step written
+// (pool.Writer.Commit), held to what the pass read; refused (a read changed): the arrival again inside
+// the job, the same arrival and time (pool.Writer.Enter), the reruns counted. A response: no job.
+func (e *env) commitOf(h string, x checked) (result, error) {
+	e.t.Helper()
+	if x.e.Step == nil {
+		return e.settled(h, pool.Entered{Thread: x.e.Thread, Response: x.e.Response})
+	}
+	var out pool.Entered
+	err := e.p.Job(e.ctx, h, func(w *pool.Writer) error {
+		err := w.Commit(x.e)
+		if err == nil {
+			out = pool.Entered{Thread: x.e.Thread, Wrote: true}
+			return nil
+		}
+		if !errors.Is(err, store.ErrRefused) {
+			return err
+		}
+		out, err = w.Enter(x.a, x.at)
+		out.Reruns++
+		return err
+	})
+	if err != nil {
+		return result{c: out}, err
+	}
+	return e.settled(h, out)
+}
+
+// settled: what an arrival came to (out): a response is its refusal; a thread runs its due calls (the
+// due service's, each a job of its own: kernel-app stage 3) until a call steps nothing, then its
+// client's answer is read (store.ThreadStep → client).
+func (e *env) settled(h string, out pool.Entered) (result, error) {
+	r := result{c: out}
+	if out.Response != nil {
+		r.refused = refusalIn(map[string]any{"response": out.Response.Map()})
+		return r, nil
+	}
+	if !out.Thread.Defined() {
+		return r, nil
+	}
+	for {
+		d, err := e.p.Due(e.ctx, h, out.Thread, time.Now())
+		if err != nil {
+			return r, err
+		}
+		if !d.Stepped {
+			break
+		}
+	}
+	err := e.p.View(e.ctx, h, func(v store.View) error {
+		st, ok, err := store.ThreadStep(v, out.Thread)
+		if err != nil || !ok || !st.Ended || !st.Client.Defined() {
+			return err
+		}
+		b, ok, err := v.Get(st.Client.Bytes())
+		if err != nil || !ok {
+			return fmt.Errorf("the answer of %s: %v %v", out.Thread, ok, err)
+		}
+		r.answer, err = dagcbor.Map(b)
+		return err
+	})
+	return r, err
+}
+
+// refusedOf: the refusal a view pass answered (refusalIn); nil: none.
+func refusedOf(x checked) map[string]any {
+	if x.e.Response == nil {
+		return nil
+	}
+	return refusalIn(map[string]any{"response": x.e.Response.Map()})
+}
+
+// commit: the front's flow at instance h (pool.Pool.Enter): the view pass, then the job when it
+// built a step.
 func (e *env) commit(h string, beef []byte) (result, error) {
 	e.t.Helper()
-	x := e.check(h, beef)
-	if _, ref := answerOf(x.reply); ref != nil {
-		return result{c: pool.Committed{Reply: x.reply}, refused: ref}, nil
-	}
-	return e.commitOf(h, x)
+	return e.enter(h, submit(beef))
 }
 
 // post: the front's flow for a request to path with body at instance h (as commit).
 func (e *env) post(h, path string, body []byte) (result, error) {
 	e.t.Helper()
-	x := e.checkArrival(h, arrivalTo(path, body))
-	if _, ref := answerOf(x.reply); ref != nil {
-		return result{c: pool.Committed{Reply: x.reply}, refused: ref}, nil
+	return e.enter(h, arrivalTo(path, body))
+}
+
+// enter: a's front flow at instance h (booted first): pool.Pool.Enter, then settled.
+func (e *env) enter(h string, a arrival) (result, error) {
+	e.t.Helper()
+	e.boot(h)
+	out, err := e.p.Enter(e.ctx, h, a.a, a.at)
+	if err != nil {
+		return result{c: out}, err
 	}
-	return e.commitOf(h, x)
+	return e.settled(h, out)
 }
 
 // handled: the thread's answer of a committed request {status, body: <decoded dag-cbor>}.
@@ -845,35 +912,38 @@ func handled(t testing.TB, r result, err error) (status int64, body map[string]a
 	if err != nil {
 		t.Fatal(err)
 	}
-	com, _ := answerOf(r.c.Reply)
-	if r.refused != nil || com == nil {
+	if r.refused != nil || r.answer == nil {
 		t.Fatalf("not committed: %v", r.refused)
 	}
-	ans, _ := com["answer"].(map[string]any)
-	status, _ = ans["status"].(int64)
-	if b, ok := ans["body"].([]byte); ok {
+	status, _ = r.answer["status"].(int64)
+	if b, ok := r.answer["body"].([]byte); ok {
 		body, _ = dagcbor.Map(b)
 	}
 	return status, body
 }
 
-// follows: every version of instance h's follow fact of tx (kernel/chain/tx/<txid>), oldest first.
-func (e *env) follows(h string, tx *transaction.Transaction) []map[string]any {
+// versions: every version of instance h's fact name, oldest first, each its record decoded.
+func (e *env) versions(h, name string) []map[string]any {
 	e.t.Helper()
 	var out []map[string]any
-	if err := e.p.View(e.ctx, h, func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": "kernel/chain/tx/" + tx.TxID().String()})
+	if err := e.p.View(e.ctx, h, func(v store.View) error {
+		fs, err := store.Under(v, name)
 		if err != nil {
 			return err
 		}
-		v, err := r.Value()
-		if err != nil {
-			return err
-		}
-		rows, _ := v.([]any)
-		for _, x := range rows {
-			rec, _ := x.(map[string]any)["record"].(map[string]any)
-			out = append(out, rec)
+		for _, f := range fs {
+			if f.Name != name {
+				continue
+			}
+			b, ok, err := v.Get(f.Record.Bytes())
+			if err != nil || !ok {
+				return fmt.Errorf("the record of %s: %v %v", name, ok, err)
+			}
+			m, err := dagcbor.Map(b)
+			if err != nil {
+				return err
+			}
+			out = append(out, m)
 		}
 		return nil
 	}); err != nil {
@@ -882,29 +952,22 @@ func (e *env) follows(h string, tx *transaction.Transaction) []map[string]any {
 	return out
 }
 
-// commitOf: the COMMIT of a CHECK made earlier.
-func (e *env) commitOf(h string, x checked) (result, error) {
+// follows: every version of instance h's follow fact of tx (kernel/chain/tx/<txid>), oldest first.
+func (e *env) follows(h string, tx *transaction.Transaction) []map[string]any {
 	e.t.Helper()
-	c, err := e.commitChecked(h, x)
-	if err != nil {
-		return result{}, err
-	}
-	_, ref := answerOf(c.Reply)
-	return result{c: c, refused: ref}, nil
+	return e.versions(h, "kernel/chain/tx/"+tx.TxID().String())
 }
 
 // wantCommitted: r is a committed submit of tx (200, the txid answered).
 func wantCommitted(t testing.TB, r result, tx *transaction.Transaction) {
 	t.Helper()
-	com, _ := answerOf(r.c.Reply)
-	if r.refused != nil || com == nil {
+	if r.refused != nil || r.answer == nil {
 		t.Fatalf("not committed: %v (%d reruns)", r.refused, r.c.Reruns)
 	}
-	ans, _ := com["answer"].(map[string]any)
-	if ans["status"] != int64(200) {
-		t.Fatalf("the answer %v", ans)
+	if r.answer["status"] != int64(200) {
+		t.Fatalf("the answer %v", r.answer)
 	}
-	body, err := dagcbor.Map(ans["body"].([]byte))
+	body, err := dagcbor.Map(r.answer["body"].([]byte))
 	if err != nil || body["txid"] != tx.TxID().String() {
 		t.Fatalf("the answer's body %v %v", body, err)
 	}
@@ -931,32 +994,35 @@ func wantRefusal(t testing.TB, r result, err error, code string) {
 }
 
 // logLen: the arrivals instance h admitted (its admitting steps, `kernel.commit`, and its first,
-// `kernel.genesis`; 0: no instance).
+// `kernel.genesis`; 0: no instance): every version of kernel/step whose step's kernel part is one.
 func (e *env) logLen(h string) int64 {
 	e.t.Helper()
 	if !e.booted[h] {
 		return 0
 	}
 	var n int64
-	if err := e.p.View(e.ctx, h, func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": "kernel/step"})
+	if err := e.p.View(e.ctx, h, func(v store.View) error {
+		fs, err := store.Under(v, store.StepFact)
 		if err != nil {
 			return err
 		}
-		rows, err := r.Value()
-		if err != nil {
-			return err
-		}
-		for _, x := range rows.([]any) {
-			kr, err := c.Op("get", x.(map[string]any)["record"].(map[string]any)["kernel"])
+		for _, f := range fs {
+			if f.Name != store.StepFact {
+				continue
+			}
+			st, err := store.ReadStep(v, f.Record)
 			if err != nil {
 				return err
 			}
-			k, err := kr.Value()
+			b, ok, err := v.Get(st.Kernel.Bytes())
+			if err != nil || !ok {
+				return fmt.Errorf("the kernel part of %s: %v %v", st.CID, ok, err)
+			}
+			k, err := dagcbor.Map(b)
 			if err != nil {
 				return err
 			}
-			if m := k.(map[string]any)["method"]; m == "kernel.commit" || m == "kernel.genesis" {
+			if m := k["method"]; m == "kernel.commit" || m == "kernel.genesis" {
 				n++
 			}
 		}

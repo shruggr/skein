@@ -14,7 +14,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 )
 
 // raw: one HTTP/1.1 request written byte for byte on a TCP connection to the host (Go's client
@@ -48,13 +48,16 @@ func (v *env) logged(h string) []map[string]any {
 	t := v.t
 	t.Helper()
 	var out []map[string]any
-	if err := v.h.Pool().View(context.Background(), h, func(c *pool.Call) error {
-		rows := okv(t)(c.Op("events", map[string]any{"name": "kernel/step"})).([]any)
+	if err := v.h.Pool().View(context.Background(), h, func(s store.View) error {
+		rows := versionsOf(t, s, store.StepFact)
 		for i := len(rows) - 1; i >= 0; i-- {
-			st := rows[i].(map[string]any)["record"].(map[string]any)
-			k := okv(t)(c.Op("get", st["kernel"].(cid.Cid))).(map[string]any)
+			st, err := store.ReadStep(s, rows[i].Record)
+			if err != nil {
+				return err
+			}
+			k := getMap(t, s, st.Kernel)
 			if rc, ok := k["request"].(cid.Cid); ok && k["method"] == "kernel.commit" {
-				rec := okv(t)(c.Op("get", rc)).(map[string]any)
+				rec := getMap(t, s, rc)
 				out = append(out, rec["payload"].(map[string]any))
 			}
 		}

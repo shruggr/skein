@@ -2,13 +2,16 @@ package kernel
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ipfs/go-cid"
+	mh "github.com/multiformats/go-multihash"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine"
@@ -17,6 +20,7 @@ import (
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
+	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
 // The import table is the kernel's import list; a module whose imports differ is refused, named.
@@ -31,7 +35,7 @@ func TestImportTable(t *testing.T) {
 			}
 			got := m.FuncImports()
 			m.Close()
-			if len(got) != 26 {
+			if len(got) != 23 {
 				t.Fatalf("%d imports", len(got))
 			}
 			if err := sameImports(got, imports()); err != nil {
@@ -39,12 +43,12 @@ func TestImportTable(t *testing.T) {
 			}
 			changed := append([]engine.FuncImport(nil), got...)
 			for i, f := range changed {
-				if f.Name == "commit" {
-					changed[i].Params = f.Params[:1] // a kernel before Part B (no step handed)
+				if f.Name == "key_put" {
+					changed[i].Params = f.Params[:1] // a kernel whose key_put takes other arguments
 				}
 			}
 			err = sameImports(changed, imports())
-			if err == nil || !strings.Contains(err.Error(), "skein_store.commit(i32) -> (i32); this host defines skein_store.commit(i32, i32, i32) -> (i32)") {
+			if err == nil || !strings.Contains(err.Error(), "skein_store.key_put(i32) -> (i32); this host defines skein_store.key_put(i32, i32, i32, i32, i32) -> (i32)") {
 				t.Fatalf("%v", err)
 			}
 			if _, err := NewEngine(b.New(), enginetest.EmptyModule()); err == nil || !strings.Contains(err.Error(), "env.x() -> (); this host defines no such import") {
@@ -54,116 +58,39 @@ func TestImportTable(t *testing.T) {
 	}
 }
 
-// A minimal instance: its first step made (the `image` op), its newest step, routes, a refused check
-// (kernel.test.js test 1), over the real store.
+// A minimal instance: its first step made (the {image} arrival), its newest step, routes, a refused
+// request (kernel.test.js test 1), over the real store.
 func TestGenesis(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		eachStore(t, func(t *testing.T, se store.Engine) {
 			k := newKernel(t, e)
-			w, _ := se.Writer("a")
-			if err := k.Open(w, quiet); err != nil {
-				t.Fatal(err)
-			}
-			first := genesis(t, k, "a", []any{row}, nil)
-			if !newest(t, k).Equals(first) {
+			w := mustWriter(t, se, "a")
+			first := made(t, k, w, spec("a", []any{row}), quiet)
+			if !newest(t, w).Equals(first.CID) {
 				t.Fatal("the first step is not the newest")
 			}
 			if ok, err := store.Made(w); err != nil || !ok {
 				t.Fatalf("made %v %v", ok, err)
 			}
-			routes := asMap(t, ok(t)(k.Routes()))
-			if rows := routes["rows"].([]any); len(rows) != 1 || asMap(t, rows[0])["path"] != "/kernel/head" {
-				t.Fatalf("routes %v", routes)
+			routes, err := store.LatestUnder(w, "kernel/route/")
+			if err != nil || len(routes) != 1 || record(t, w, routes[0].Record)["path"] != "/kernel/head" {
+				t.Fatalf("routes %v %v", routes, err)
 			}
-			c := asMap(t, ok(t)(k.Check(map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "GET", "path": "/nothing", "query": "", "headers": map[string]any{}, "body": []byte{}}}, "time": []any{2, 0}})))
-			ref := refusalIn(c)
-			if ref["status"] != int64(404) || ref["code"] != "ERR_NOT_FOUND" {
-				t.Fatalf("check %v", c)
+			v := mustView(t, se, "a")
+			defer v.Close()
+			r := pass(t, k, v, request("GET", "/nothing", nil), time.Unix(2, 0), quiet)
+			if ref := refusalOf(r.Response); ref["status"] != int64(404) || ref["code"] != "ERR_NOT_FOUND" || r.Step != nil {
+				t.Fatalf("check %+v %v", r, ref)
 			}
 			// The first step declared the kernel's fuel compiler: the one this host carries (fuelwasm).
-			fr := ok(t)(k.Events(map[string]any{"name": "kernel/fuel", "latest": true})).([]any)
-			if len(fr) != 1 || !bytes.Equal(asMap(t, asMap(t, fr[0])["record"])["compiler"].([]byte), fuelwasm.CID()) {
+			fr, ok, err := store.Latest(w, "kernel/fuel")
+			if err != nil || !ok || !bytes.Equal(record(t, w, fr.Record)["compiler"].([]byte), fuelwasm.CID()) {
 				t.Fatalf("kernel/fuel %v, want the compiler %x", fr, fuelwasm.CID())
 			}
-			r, err := k.Op("nonsense", nil)
-			if err != nil || r.Error != "unknown op" {
-				t.Fatalf("%+v %v", r, err)
-			}
-			if err := k.Close(); err != nil {
-				t.Fatal(err)
-			}
-		})
-	})
-}
-
-// One kernel: opened on an instance, viewed, closed, reopened on ANOTHER instance; a view refuses
-// every write; one open at a time; close twice.
-func TestOpenViewCloseReopen(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *Engine) {
-		eachStore(t, func(t *testing.T, se store.Engine) {
-			k := newKernel(t, e)
-			tips := map[string]cid.Cid{}
-			for _, h := range []string{"a", "b"} {
-				w, _ := se.Writer(h)
-				if err := k.Open(w, quiet); err != nil {
-					t.Fatal(err)
-				}
-				tips[h] = genesis(t, k, h, []any{row}, nil)
-				if err := k.Close(); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if tips["a"].Equals(tips["b"]) {
-				t.Fatal("two instances, one first step")
-			}
-			wa, _ := se.Writer("a")
-			if err := k.Open(wa, quiet); err != nil {
-				t.Fatal(err)
-			}
 			var ref *Refusal
-			wb, _ := se.Writer("b")
-			if err := k.Open(wb, quiet); !errors.As(err, &ref) || ref.Text != "already open" {
-				t.Fatalf("second open: %v", err)
+			if _, err := k.Enter(w, frame(t, map[string]any{"nonsense": nil}, time.Unix(3, 0)), nil, quiet); !errors.As(err, &ref) || ref.Text != "enter: an arrival is one of {request}, {due}, {answer}, {image}" {
+				t.Fatalf("%v", err)
 			}
-			if !newest(t, k).Equals(tips["a"]) {
-				t.Fatal("a's newest step")
-			}
-			k.Close()
-			va, _ := se.View("a")
-			if err := k.OpenView(va, quiet); err != nil {
-				t.Fatal(err)
-			}
-			if !newest(t, k).Equals(tips["a"]) {
-				t.Fatal("a's newest step on the view")
-			}
-			for _, op := range []string{"commit", "due", "image", "put", "putblock"} {
-				r, err := k.Op(op, map[string]any{})
-				if err != nil || r.Error != "a view writes nothing" {
-					t.Fatalf("%s on a view: %+v %v", op, r, err)
-				}
-			}
-			if err := k.PutBlock(rawCID([]byte("x")).Bytes(), []byte("x")); !errors.As(err, &ref) || ref.Text != "a view writes nothing" {
-				t.Fatalf("put_block on a view: %v", err)
-			}
-			if err := k.Close(); err != nil {
-				t.Fatal(err)
-			}
-			va.Close()                        // after the kernel reading it
-			if err := k.Close(); err != nil { // nothing open: still 0
-				t.Fatal(err)
-			}
-			r, err := k.Routes()
-			if err != nil || r.Error != "no store open" {
-				t.Fatalf("%+v %v", r, err)
-			}
-			// Reopened on the OTHER instance.
-			if err := k.Open(wb, quiet); err != nil {
-				t.Fatal(err)
-			}
-			if !newest(t, k).Equals(tips["b"]) {
-				t.Fatal("b's newest step")
-			}
-			k.Close()
 			if k.Dead() != nil {
 				t.Fatal(k.Dead())
 			}
@@ -172,7 +99,7 @@ func TestOpenViewCloseReopen(t *testing.T) {
 }
 
 // refusingCommit: a writer whose commit of a batch settling a step fails (the store's error, not a
-// lost condition); other batches (a put's) are written.
+// lost condition); other batches are written.
 type refusingCommit struct {
 	store.Store
 	step bool
@@ -198,176 +125,258 @@ func (r *refusingCommit) Step(st store.Step) error {
 	return r.Store.(store.Conditional).Step(st)
 }
 
-// WP-K2: the store fails the write (the first step's) → the frame `failed` ERR_NOT_APPENDED, nothing
-// written; the kernel answers it to the ops that write (image, due) until closed.
+// The store fails the write (the first step's): the write fails with the store's error and nothing
+// is written; the kernel lives on, and the same image called again builds the same first step (the
+// instance is still not made). (The kernel never writes, plan-ka-stage5 D-4: there is no `failed`
+// state for it to answer after.)
 func TestWriteFailed(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		eachStore(t, func(t *testing.T, se store.Engine) {
 			k := newKernel(t, e)
-			w, _ := se.Writer("a")
-			if err := k.Open(&refusingCommit{Store: w}, quiet); err != nil {
-				t.Fatal(err)
+			w := &refusingCommit{Store: mustWriter(t, se, "a")}
+			b := imagetest.MustBuild(t, spec("a", []any{row}))
+			in := frame(t, b.Arrival(), time.Unix(1, 0))
+			en, err := k.Enter(w, in, b.Given, quiet)
+			if err != nil || en.Step == nil {
+				t.Fatalf("%+v %v", en, err)
 			}
-			g := asCID(t, ok(t)(k.Op("put", map[string]any{"kind": "genesis", "identity": identity, "handle": "a", "routes": []any{row}})))
-			img := map[string]any{"image": g, "time": []any{1, 0}}
-			r, err := k.Op("image", img)
-			if err != nil || r.Error != "Store" || r.Failed == nil || r.Failed.Code != FailedNotAppended {
-				t.Fatalf("%+v %v", r, err)
-			}
-			for _, f := range []func() (Reply, error){func() (Reply, error) { return k.Op("due", dueArg(g)) }, func() (Reply, error) { return k.Op("image", img) }} {
-				r, err := f()
-				if err != nil || r.Failed == nil || r.Failed.Code != FailedNotAppended {
-					t.Fatalf("%+v %v", r, err)
-				}
+			if err := write(w, en); err == nil || err.Error() != "disk on fire" {
+				t.Fatalf("%v", err)
 			}
 			if ks, _ := w.Keys(nil, nil, 0, false); len(ks) != 0 {
 				t.Fatalf("%d keys written", len(ks))
 			}
-			k.Close()
 			if k.Dead() != nil {
 				t.Fatal(k.Dead())
+			}
+			again, err := k.Enter(w, in, b.Given, quiet)
+			if err != nil || !bytes.Equal(again.Step, en.Step) {
+				t.Fatalf("the image again: %+v %v", again, err)
 			}
 		})
 	})
 }
 
-// skein_boot through the engine of images/default installing the fixture app txstatus: first the
-// entry it needs (nothing written), then made (its answer names no `own_chain`: the node is gone);
-// opened. A refusal writes nothing.
+// The {image} arrival of images/default installing the fixture app txstatus (the given side a walk
+// of the folders, as the boot maker hands it): first the entry it needs (nothing written), then
+// made. A refusal writes nothing.
 func TestBoot(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		eachStore(t, func(t *testing.T, se store.Engine) {
 			k := newKernel(t, e)
-			src, _ := se.Writer("boot/1")
-			dst, _ := se.Writer("ts")
-			img := image(t, src, `{"install": ["../txstatus"]}`)
-			ans, err := k.Boot(src, dst, bootArgs(img, map[string]any{}, "ts"), quiet)
-			if err != nil {
-				t.Fatal(err)
+			dst := mustWriter(t, se, "ts")
+			given := map[string][]byte{}
+			img := image(t, given, `{"install": ["../txstatus"]}`)
+			at := time.Unix(1764547200, 0)
+			need, err := k.Enter(dst, frame(t, map[string]any{"image": bootInput(given, img, map[string]any{}, "ts")}, at), given, quiet)
+			if err != nil || need.Response == nil || need.Response.Status != 200 || need.Step != nil {
+				t.Fatalf("%+v", need)
 			}
-			need, _ := dagcbor.Map(ans)
-			if l, _ := need["need"].([]any); len(l) != 1 || l[0] != "../txstatus" {
-				t.Fatalf("%v", need)
+			nm, _ := dagcbor.Map(need.Response.Body)
+			if l, _ := nm["need"].([]any); len(l) != 1 || l[0] != "../txstatus" {
+				t.Fatalf("%v", nm)
 			}
 			if has, _ := store.Made(dst); has {
 				t.Fatal("a need wrote a step")
 			}
-			app := walk(t, src, root+"/kernel-zig/test/call/txstatus")
-			args := bootArgs(img, map[string]any{"../txstatus": app}, "ts")
-			ans, err = k.Boot(src, dst, args, quiet)
-			if err != nil {
-				t.Fatal(err)
+			app := walk(t, given, root+"/kernel-zig/test/call/txstatus")
+			input := bootInput(given, img, map[string]any{"../txstatus": app}, "ts")
+			arrival := map[string]any{"image": input}
+			en, _, err := run(k, dst, frame(t, arrival, at), given, quiet, 4)
+			if err != nil || en.Step == nil {
+				t.Fatalf("%+v %v", en, err)
 			}
-			made, _ := dagcbor.Map(ans)
-			if _, gone := made["own_chain"]; gone || len(made["apps"].([]any)) != 1 {
-				t.Fatalf("%v", made)
-			}
-			// Nothing open after: a writer opens; the first step made (kernel-app stage 4: one step,
-			// tick 1, of the image's thread).
-			if err := k.Open(dst, quiet); err != nil {
-				t.Fatal(err)
-			}
-			first := asMap(t, ok(t)(k.Events(map[string]any{"name": "kernel/step", "latest": true})).([]any)[0])
-			if v := asMap(t, first["version"]); toInt(v["tick"]) != 1 {
-				t.Fatalf("first step %v", first)
+			// The first step made (kernel-app stage 4: one step, tick 1, of the image's thread).
+			first, ok, err := store.FirstStep(dst)
+			if err != nil || !ok || first.Tick != 1 || !newest(t, dst).Equals(first.CID) {
+				t.Fatalf("first step %+v %v", first, err)
 			}
 			// The first step (§4.3 2): no parent; ended; method kernel.genesis; at the boot call's
-			// time; its thread opened by the image ({kind: thread, arrival: {image}}); the image
-			// record's identity and handle stated as the instance's facts.
-			if steps := ok(t)(k.Events(map[string]any{"name": "kernel/step"})).([]any); len(steps) != 1 {
+			// time; its thread opened by the image ({kind: thread, arrival: {image}}: the image
+			// record the kernel made from the input); the instance's identity and handle stated as
+			// its facts.
+			if steps, _ := store.Under(dst, store.StepFact); len(steps) != 1 {
 				t.Fatalf("%d steps after the boot", len(steps))
 			}
-			st := asMap(t, first["record"])
-			if _, has := st["parent"]; has || st["ended"] != true {
-				t.Fatalf("first step %v", st)
+			if first.Parent.Defined() || !first.Ended {
+				t.Fatalf("first step %+v", first)
 			}
-			part := asMap(t, ok(t)(k.Get(asCID(t, st["kernel"]))))
+			part := record(t, dst, first.Kernel)
 			if part["method"] != "kernel.genesis" || toInt(part["at"]) != 1764547200000 {
 				t.Fatalf("first step's kernel part %v", part)
 			}
-			opening := asMap(t, ok(t)(k.Get(asCID(t, st["thread"]))))
-			if arr := asMap(t, opening["arrival"]); opening["kind"] != "thread" || len(arr) != 1 || !asCID(t, arr["image"]).Equals(asCID(t, made["genesis"])) {
+			opening := record(t, dst, first.Thread)
+			arr := asMap(t, opening["arrival"])
+			if opening["kind"] != "thread" || len(arr) != 1 {
 				t.Fatalf("opening %v", opening)
+			}
+			genesis := record(t, dst, asCID(t, arr["image"]))
+			if genesis["kind"] != "genesis" || genesis["handle"] != "ts" {
+				t.Fatalf("the opening's image %v", genesis)
 			}
 			self := func(name string) map[string]any {
 				t.Helper()
-				rows := ok(t)(k.Events(map[string]any{"name": name, "latest": true})).([]any)
-				if len(rows) != 1 || toInt(asMap(t, asMap(t, rows[0])["version"])["tick"]) != 1 {
-					t.Fatalf("%s: %v", name, rows)
+				f, ok, err := store.Latest(dst, name)
+				if err != nil || !ok || f.Tick != 1 {
+					t.Fatalf("%s: %+v %v", name, f, err)
 				}
-				return asMap(t, asMap(t, rows[0])["record"])
+				return record(t, dst, f.Record)
 			}
 			if !bytes.Equal(self("kernel/identity")["key"].([]byte), identity) || self("kernel/handle")["handle"] != "ts" {
 				t.Fatal("the instance's self facts")
 			}
-			if !asCID(t, ok(t)(k.Head("main"))).Equals(asCID(t, made["tree"])) {
+			if h, ok, _ := store.Latest(dst, "kernel/head/main"); !ok || !h.Record.Equals(asCID(t, genesis["tree"])) {
 				t.Fatal("head main")
 			}
-			found := false
-			for _, r := range asMap(t, ok(t)(k.Routes()))["rows"].([]any) {
-				found = found || asMap(t, r)["path"] == "/txstatus/submit"
+			// The one app installed (what boot.Apps reads from the first step).
+			var apps []string
+			for _, f := range first.Facts {
+				if strings.HasPrefix(f, "kernel/head/") && strings.HasSuffix(f, "/app") {
+					apps = append(apps, f)
+				}
 			}
-			if !found {
+			if len(apps) != 1 || apps[0] != "kernel/head/txstatus/app" {
+				t.Fatalf("apps %v", apps)
+			}
+			if _, ok, _ := store.Latest(dst, "kernel/route/path/"+hex.EncodeToString([]byte("/txstatus/submit"))); !ok {
 				t.Fatal("no /txstatus/submit row")
 			}
-			k.Close()
 
 			// Into an instance: refused, nothing changed.
 			var ref *Refusal
-			if _, err := k.Boot(src, dst, args, quiet); !errors.As(err, &ref) || ref.Text != "dst not empty: it has a step" {
-				t.Fatalf("%v", err)
+			tip := newest(t, dst)
+			again, _, err := run(k, dst, frame(t, arrival, at), given, quiet, 4)
+			if err != nil || again.Step != nil || refusalOf(again.Response)["status"] != int64(409) || refusalOf(again.Response)["code"] != "ERR_MADE" || refusalOf(again.Response)["reason"] != "dst not empty: it has a step" {
+				t.Fatalf("%+v", again)
+			}
+			if !newest(t, dst).Equals(tip) {
+				t.Fatal("a refused image wrote")
 			}
 			// A refused image (no etc/routes.json) leaves no step.
-			bad, _ := se.Writer("bad")
-			_, err = k.Boot(src, bad, bootArgs([]any{map[string]any{"path": "x", "mode": "100644", "blob": gitBlob(t, src, []byte("x"))}}, map[string]any{}, "bad"), quiet)
-			if !errors.As(err, &ref) || !strings.Contains(ref.Text, "etc/routes.json") {
-				t.Fatalf("%v", err)
+			bad := mustWriter(t, se, "bad")
+			badIn := bootInput(given, []any{map[string]any{"path": "x", "mode": "100644", "blob": gitBlob(given, []byte("x"))}}, map[string]any{}, "bad")
+			r, _, err := run(k, bad, frame(t, map[string]any{"image": badIn}, at), given, quiet, 4)
+			if ref := refusalOf(r.Response); err != nil || r.Step != nil || ref["code"] != "ERR_IMAGE" || !strings.Contains(ref["reason"].(string), "etc/routes.json") {
+				t.Fatalf("%+v %v", r, ref)
 			}
 			if has, _ := store.Made(bad); has {
 				t.Fatal("a refusal wrote a step")
 			}
-			if _, err := k.Boot(src, bad, []byte{0xff}, quiet); !errors.As(err, &ref) || ref.Text != "args malformed: not dag-cbor" {
-				t.Fatalf("%v", err)
+			// A boot input that is not dag-cbor: the call fails (the kernel's text: its decoder's
+			// error), nothing made; the kernel lives on.
+			junk := cidOfCBOR([]byte{0xff})
+			given[string(junk.Bytes())] = []byte{0xff}
+			if _, err := k.Enter(bad, frame(t, map[string]any{"image": junk}, at), given, quiet); !errors.As(err, &ref) || ref.Text != "Cbor" || k.Dead() != nil {
+				t.Fatalf("an input that is not dag-cbor: %v (dead: %v)", err, k.Dead())
+			}
+			if has, _ := store.Made(bad); has {
+				t.Fatal("a failed call wrote a step")
 			}
 		})
 	})
 }
 
-// A program call (next.wasm `pass`) and every trap class through the kernel, on each backend; the
-// fuel of the same call is the same number on every backend.
+func cidOfCBOR(b []byte) cid.Cid {
+	c, _ := cid.Prefix{Version: 1, Codec: cid.DagCBOR, MhType: mh.SHA2_256, MhLength: -1}.Sum(b)
+	return c
+}
+
+// ------------------------------------------------------------------ programs through a read route (D-8)
+
+// readRow: a read row at path whose handler is fn ("<app>.<role>.<fn>").
+func readRow(path, fn string) map[string]any {
+	return map[string]any{"kind": "read", "path": path, "role": "anyone", "handler": fn}
+}
+
+// app1: an app of one program (role "main", the program named name).
+func app1(app, name string, wasm []byte) imagetest.App {
+	return imagetest.App{Name: app, Programs: []imagetest.Program{{Role: "main", Name: name, Wasm: wasm}}}
+}
+
+// ran: a GET of path on k over st — a read row's program run — its answer: 200 with the handler's
+// body, or 500 with the kernel's {error} (the run failed, or answered no {status, body}).
+func ran(t testing.TB, k *Kernel, st store.Store, path string) (int64, map[string]any) {
+	t.Helper()
+	e := pass(t, k, st, request("GET", path, nil), time.Unix(0, 1_000_000), quiet)
+	if e.Response == nil || e.Step != nil {
+		t.Fatalf("a read of %s: %+v", path, e)
+	}
+	m, err := dagcbor.Map(e.Response.Body)
+	if err != nil {
+		t.Fatalf("a read of %s: %d %q", path, e.Response.Status, e.Response.Body)
+	}
+	return e.Response.Status, m
+}
+
+// stepRow: a request row at path (role anyone, its check next.wasm's `pass`: the app next installed)
+// whose handler is fn ("<app>.<role>.<fn>"): the program runs as the thread's handler step, which
+// records its fuel and keeps its stderr.
+func stepRow(path, fn string) map[string]any {
+	return map[string]any{"kind": "request", "path": path, "role": "anyone", "checks": []any{"next.main.pass"}, "handler": fn}
+}
+
+// handled: a POST of path with body on k over the writer w (the admitting step written; one body, one
+// request, one thread), then its handler — the
+// thread's due call at 1 ms (the old `call`'s `now` 1) — written: the kernel part of the step that ran
+// the program.
+func handled(t testing.TB, k *Kernel, w store.Store, path string, body []byte) map[string]any {
+	t.Helper()
+	at := time.Unix(0, 1_000_000)
+	e := enter(t, k, w, request("POST", path, body), at, quiet)
+	if e.Step == nil {
+		t.Fatalf("POST %s admitted nothing: %+v %s", path, e.Response, bodyOf(e.Response))
+	}
+	if _, _, err := run(k, w, frame(t, map[string]any{"due": e.Thread}, at), nil, quiet, -1); err != nil {
+		t.Fatal(err)
+	}
+	st, ok, err := store.ThreadStep(w, e.Thread)
+	if err != nil || !ok {
+		t.Fatalf("thread %s: %v", e.Thread, err)
+	}
+	return record(t, w, st.Kernel)
+}
+
+// noAnswer: what a read row's program that ran and wrote no {status, body} is answered.
+const noAnswer = "the read's handler answered no {status, body}"
+
+// A program (next.wasm's read handler) and every trap class through the kernel, on each backend —
+// each run by a read row, its failure the 500 {error} the kernel answers.
 func TestProgramsAndTraps(t *testing.T) {
 	next := readFile(t, "kernel-zig/test/call/next.wasm")
+	apps := []imagetest.App{imagetest.Next(next), app1("empty", "empty", enginetest.EmptyModule())}
+	rows := []any{row, readRow("/next", "next.main.read"), readRow("/empty", "empty.main.f"), stepRow("/pass", "next.main.handle")}
+	for i, c := range enginetest.TrapCases {
+		name := fmt.Sprintf("trap%d", i)
+		apps = append(apps, app1(name, "trap", c.Module()))
+		rows = append(rows, readRow("/"+name, name+".main.f"))
+	}
 	fuels := map[string]any{}
 	es, names := allEngines(t)
 	for i, e := range es {
 		t.Run(names[i], func(t *testing.T) {
 			k := newKernel(t, e)
-			s := mem.New()
-			w, _ := s.Writer("a")
-			if err := k.Open(w, quiet); err != nil {
-				t.Fatal(err)
+			w := mustWriter(t, mem.New(), "a")
+			made(t, k, w, spec("a", rows, apps...), quiet)
+			if st, body := ran(t, k, w, "/next"); st != 200 || body["read"] != "/next" {
+				t.Fatalf("%d %v", st, body)
 			}
-			genesis(t, k, "a", []any{row}, nil)
-			p := putProgram(t, k, "next", next, nil)
-			r := asMap(t, ok(t)(k.CallProgram(map[string]any{"program": p, "fn": "pass", "arg": []byte{}, "now": 1})))
-			if r["ok"] != true {
-				t.Fatalf("%v", r)
+			kp := handled(t, k, w, "/pass", nil)
+			if _, done := asMap(t, kp["end"])["done"]; !done {
+				t.Fatalf("the handler step did not end done: %v", kp["end"])
 			}
-			fuels[names[i]] = r["fuel"]
-			for _, c := range enginetest.TrapCases {
+			fuels[names[i]] = kp["fuel"]
+			for j, c := range enginetest.TrapCases {
 				t.Run(c.Name, func(t *testing.T) {
-					tp := putProgram(t, k, "trap", c.Module(), nil)
-					r := asMap(t, ok(t)(k.CallProgram(map[string]any{"program": tp, "fn": "f", "arg": []byte{}, "now": 1})))
-					if r["ok"] != false || r["error"] != c.Text {
-						t.Fatalf("%v, want %q", r, c.Text)
+					st, body := ran(t, k, w, fmt.Sprintf("/trap%d", j))
+					if st != 500 || body["error"] != c.Text {
+						t.Fatalf("%d %v, want %q", st, body, c.Text)
 					}
 				})
 			}
-			ep := putProgram(t, k, "empty", enginetest.EmptyModule(), nil)
-			if r := asMap(t, ok(t)(k.CallProgram(map[string]any{"program": ep, "fn": "f", "arg": []byte{}, "now": 1}))); r["ok"] != true {
-				t.Fatalf("%v", r)
+			// The empty program runs and returns: it wrote no answer (no failure).
+			if st, body := ran(t, k, w, "/empty"); st != 500 || body["error"] != noAnswer {
+				t.Fatalf("%d %v", st, body)
 			}
-			k.Close()
 			if k.Dead() != nil || len(k.guests) != 0 {
 				t.Fatalf("dead %v, %d program instances left", k.Dead(), len(k.guests))
 			}
@@ -375,16 +384,22 @@ func TestProgramsAndTraps(t *testing.T) {
 	}
 	for n, f := range fuels {
 		if f != passFuel {
-			t.Fatalf("fuel of next.wasm's pass on %s: %v, want %d (pinned): %v", n, f, passFuel, fuels)
+			t.Fatalf("fuel of next.wasm's handler step on %s: %v, want %d (pinned): %v", n, f, passFuel, fuels)
 		}
 	}
 }
 
-// passFuel: the fuel of this kernel call of next.wasm's `pass` (its input: this test's instance), the same
-// number on every backend.
-const passFuel = int64(20953)
+// passFuel: the fuel of next.wasm run as the handler `next.main.handle` of a POST /pass (the handler
+// step's recorded `fuel`, at 1 ms; that test's instance), the same number on every backend. It was
+// 20953 for the kernel's `call` of next.wasm's `pass` (a call input {kind: "call", fn: "pass", arg}
+// and the call branch writing {pass: null}); that op is gone (plan-ka-stage5 D-8) and next.wasm has
+// no `pass` in step mode, so the program is pinned as a handler: it reads the step input (kind step,
+// class handle, method start, fields, the arrival with the whole request record) and runs start's
+// `handle` branch over the path to its done answer — more input decoded and more code run.
+const passFuel = int64(44576)
 
-// clockFuel, clockRead: a call of clock.wasm at `now` 1 — its fuel and its two clock readings, pinned here
+// clockFuel, clockRead: clock.wasm run as a handler step at 1 ms — its fuel (the step's `fuel`) and its
+// two clock readings (the step's kept stderr), pinned here
 // and in the kernel's own native tests (kernel-zig/src/runtime_test.zig CLOCK_FUEL, CLOCK_READ): one count
 // on every host.
 const (
@@ -399,37 +414,37 @@ func TestClockAdvancesWithFuel(t *testing.T) {
 	prog := readFile(t, "kernel-zig/test/call/clock.wasm")
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		k := newKernel(t, e)
-		defer k.Close()
-		w, _ := mem.New().Writer("a")
-		if err := k.Open(w, quiet); err != nil {
-			t.Fatal(err)
+		w := mustWriter(t, mem.New(), "a")
+		made(t, k, w, spec("a", []any{row, readRow("/clock", "clock.main.f"), stepRow("/clockstep", "clock.main.f")}, app1("clock", "clock", prog), imagetest.Next(readFile(t, "kernel-zig/test/call/next.wasm"))), quiet)
+		// clock.wasm run by the read row returns with an empty stdout (its readings go to stderr): no
+		// {status, body}, the kernel answers that.
+		if st, body := ran(t, k, w, "/clock"); st != 500 || body["error"] != noAnswer || k.Dead() != nil {
+			t.Fatalf("%d %v %v", st, body, k.Dead())
 		}
-		genesis(t, k, "a", []any{row}, nil)
-		p := putProgram(t, k, "clock", prog, nil)
-		var got []string
-		for range 2 {
-			r := asMap(t, ok(t)(k.CallProgram(map[string]any{"program": p, "fn": "f", "arg": []byte{}, "now": 1})))
-			if r["ok"] != true {
-				t.Fatalf("%v", r)
+		// Twice as a handler step at 1 ms: the same fuel and the same readings, the pinned ones (its
+		// output is no step output, so each step ends failed; its fuel and stderr are kept).
+		for i := range 2 {
+			kp := handled(t, k, w, "/clockstep", []byte{byte(i)})
+			if kp["fuel"] != clockFuel {
+				t.Fatalf("clock.wasm's fuel: %v, want %d (pinned)", kp["fuel"], clockFuel)
 			}
-			if r["fuel"] != clockFuel {
-				t.Fatalf("clock.wasm's fuel: %v, want %d (pinned)", r["fuel"], clockFuel)
+			ec, ok := kp["stderr"].(cid.Cid)
+			if !ok {
+				t.Fatalf("no stderr kept: %v", kp)
 			}
-			res, _ := r["result"].([]byte)
-			got = append(got, string(res))
-		}
-		if got[0] != got[1] {
-			t.Fatalf("the same call read other times: %q, %q", got[0], got[1])
-		}
-		var t0, t1 int64
-		if _, err := fmt.Sscanf(got[0], "%d %d", &t0, &t1); err != nil {
-			t.Fatalf("%q: %v", got[0], err)
-		}
-		if t1-t0 < 10000 {
-			t.Fatalf("the clock moved %d ns over a loop of 10000: %q", t1-t0, got[0])
-		}
-		if got[0] != clockRead {
-			t.Fatalf("clock.wasm read %q, want %q (pinned)", got[0], clockRead)
+			b, _, err := w.Get(ec.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			v, err := dagcbor.Decode(b)
+			got, _ := v.([]byte)
+			if err != nil || string(got) != clockRead {
+				t.Fatalf("clock.wasm's readings: %q, want %q (pinned)", got, clockRead)
+			}
+			var t0, t1 int64
+			if _, err := fmt.Sscanf(string(got), "%d %d", &t0, &t1); err != nil || t1-t0 < 10000 {
+				t.Fatalf("the clock did not advance with fuel: %q", got)
+			}
 		}
 	})
 }
@@ -444,19 +459,18 @@ func TestRefusedProgramFailsAtRun(t *testing.T) {
 	tagged := []byte{0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 13, 3, 1, 0, 0}
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		k := newKernel(t, e)
-		defer k.Close()
-		w, _ := mem.New().Writer("a")
-		if err := k.Open(w, quiet); err != nil {
-			t.Fatal(err)
-		}
-		genesis(t, k, "a", []any{row}, nil)
-		p := putProgram(t, k, "tagged", tagged, nil)
-		r := asMap(t, ok(t)(k.CallProgram(map[string]any{"program": p, "fn": "f", "arg": []byte{}, "now": 1})))
-		if r["ok"] != false || r["error"] != taggedRefused || r["fuel"] != int64(0) {
-			t.Fatalf("%v, want %q", r, taggedRefused)
+		w := mustWriter(t, mem.New(), "a")
+		made(t, k, w, spec("a", []any{row, readRow("/tagged", "tagged.main.f"), stepRow("/taggedstep", "tagged.main.f")}, app1("tagged", "tagged", tagged), imagetest.Next(readFile(t, "kernel-zig/test/call/next.wasm"))), quiet)
+		st, body := ran(t, k, w, "/tagged")
+		if st != 500 || body["error"] != taggedRefused {
+			t.Fatalf("%d %v, want %q", st, body, taggedRefused)
 		}
 		if k.Dead() != nil {
 			t.Fatal(k.Dead())
+		}
+		// Run as a handler step it is refused before it runs: the step records fuel 0.
+		if kp := handled(t, k, w, "/taggedstep", nil); kp["fuel"] != int64(0) {
+			t.Fatalf("the refused run's fuel: %v, want 0", kp["fuel"])
 		}
 	})
 }
@@ -468,22 +482,18 @@ func TestProgramInstancesClosed(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		s := mem.New()
 		var ks [2]*Kernel
-		var progs [2]cid.Cid
+		var ws [2]store.Store
 		for i := range ks {
 			ks[i] = newKernel(t, e)
-			w, _ := s.Writer([]string{"a", "b"}[i])
-			if err := ks[i].Open(w, quiet); err != nil {
-				t.Fatal(err)
-			}
-			genesis(t, ks[i], []string{"a", "b"}[i], []any{row}, nil)
-			progs[i] = putProgram(t, ks[i], "next", next, nil)
+			h := []string{"a", "b"}[i]
+			ws[i] = mustWriter(t, s, h)
+			made(t, ks[i], ws[i], spec(h, []any{row, readRow("/r", "next.main.read")}, imagetest.Next(next)), quiet)
 		}
 		compiled := e.compiled.Load()
 		for n := 0; n < 200; n++ {
 			for i, k := range ks {
-				r := asMap(t, ok(t)(k.CallProgram(map[string]any{"program": progs[i], "fn": "pass", "arg": []byte{}, "now": 1})))
-				if r["ok"] != true {
-					t.Fatalf("%v", r)
+				if st, body := ran(t, k, ws[i], "/r"); st != 200 {
+					t.Fatalf("%d %v", st, body)
 				}
 			}
 		}
@@ -493,11 +503,8 @@ func TestProgramInstancesClosed(t *testing.T) {
 		if got := e.compiled.Load() - compiled; got > 1 {
 			t.Fatalf("next.wasm compiled %d more times", got)
 		}
-		if newest(t, ks[0]).Equals(newest(t, ks[1])) {
+		if newest(t, ws[0]).Equals(newest(t, ws[1])) {
 			t.Fatal("two kernels, one state")
-		}
-		for _, k := range ks {
-			k.Close()
 		}
 	})
 }
@@ -515,24 +522,16 @@ func TestStoreFaultKillsTheKernel(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		s := mem.New()
 		k := newKernel(t, e)
-		w, _ := s.Writer("a")
-		if err := k.Open(w, quiet); err != nil {
-			t.Fatal(err)
-		}
-		genesis(t, k, "a", []any{row}, nil)
-		k.Close()
-		w2, _ := s.Writer("a")
-		if err := k.Open(failingStore{w2}, quiet); err != nil {
-			t.Fatal(err) // the open reads no block (the instance's self is read per frame, from its facts)
-		}
-		_, err := k.Routes()
+		made(t, k, mustWriter(t, s, "a"), spec("a", []any{row}), quiet)
+		in := frame(t, request("GET", "/nothing", nil), time.Unix(2, 0))
+		_, err := k.Enter(failingStore{mustWriter(t, s, "a")}, in, nil, quiet)
 		if !errors.Is(err, ErrDead) || !strings.Contains(err.Error(), "skein_store.get: disk on fire") {
 			t.Fatalf("%v", err)
 		}
 		if k.Dead() == nil {
 			t.Fatal("not dead")
 		}
-		if _, err := k.Routes(); !errors.Is(err, ErrDead) {
+		if _, err := k.Enter(mustWriter(t, s, "a"), in, nil, quiet); !errors.Is(err, ErrDead) {
 			t.Fatalf("%v", err)
 		}
 		k.Discard()
@@ -540,12 +539,9 @@ func TestStoreFaultKillsTheKernel(t *testing.T) {
 			t.Fatal(k.Dead())
 		}
 		k2 := newKernel(t, e)
-		w3, _ := s.Writer("a")
-		if err := k2.Open(w3, quiet); err != nil {
-			t.Fatal(err)
+		if r, err := k2.Enter(mustWriter(t, s, "a"), in, nil, quiet); err != nil || refusalOf(r.Response)["code"] != "ERR_NOT_FOUND" {
+			t.Fatalf("%+v %v", r, err)
 		}
-		newest(t, k2)
-		k2.Close()
 	})
 }
 
@@ -580,41 +576,32 @@ func TestConcurrentKernels(t *testing.T) {
 		s := mem.New()
 		const n = 8
 		ks := make([]*Kernel, n)
-		ps := make([]cid.Cid, n)
 		for g := range ks {
 			ks[g] = newKernel(t, e)
 			h := string(rune('a' + g))
-			w, _ := s.Writer(h)
-			if err := ks[g].Open(w, quiet); err != nil {
-				t.Fatal(err)
-			}
-			genesis(t, ks[g], h, []any{row}, nil)
-			ps[g] = putProgram(t, ks[g], "next", next, nil)
-			ks[g].Close()
+			made(t, ks[g], mustWriter(t, s, h), spec(h, []any{row, readRow("/r", "next.main.read")}, imagetest.Next(next)), quiet)
 		}
 		var wg sync.WaitGroup
 		errs := make(chan error, n)
 		for g := range ks {
 			wg.Add(1)
-			go func(k *Kernel, h string, p cid.Cid) {
+			go func(k *Kernel, h string) {
 				defer wg.Done()
 				for i := 0; i < 20; i++ {
-					w, _ := s.Writer(h)
-					if err := k.Open(w, quiet); err != nil {
+					v, err := s.View(h)
+					if err != nil {
 						errs <- err
 						return
 					}
-					r, err := k.CallProgram(map[string]any{"program": p, "fn": "pass", "arg": []byte{}, "now": 1})
-					if err != nil || r.Error != "" {
-						errs <- errors.Join(err, errors.New(r.Error))
-						return
-					}
-					if err := k.Close(); err != nil {
-						errs <- err
+					in, _ := dagcbor.Encode(map[string]any{"arrival": request("GET", "/r", nil), "time": int64(1_000_000)})
+					r, err := k.Enter(v, in, nil, quiet)
+					v.Close()
+					if err != nil || r.Response == nil || r.Response.Status != 200 {
+						errs <- errors.Join(err, fmt.Errorf("%+v", r))
 						return
 					}
 				}
-			}(ks[g], string(rune('a'+g)), ps[g])
+			}(ks[g], string(rune('a'+g)))
 		}
 		wg.Wait()
 		close(errs)

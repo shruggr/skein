@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +17,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/keys"
-	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 )
 
 func wazeroOnly() enginetest.Backend { return enginetest.Backends()[0] }
@@ -160,17 +161,13 @@ func TestRunFails(t *testing.T) {
 	v.create(root, "good", "ts")
 	v.create(root, "bad", "ts")
 	var first cid.Cid
-	if err := v.h.p.View(context.Background(), "bad", func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": "kernel/step", "limit": 1})
-		if err != nil {
-			return err
+	if err := v.h.p.View(context.Background(), "bad", func(s store.View) error {
+		f, ok, err := store.First(s, store.StepFact)
+		if err == nil && !ok {
+			err = errors.New("no first step")
 		}
-		x, err := r.Value()
-		if err != nil {
-			return err
-		}
-		first = x.([]any)[0].(map[string]any)["id"].(cid.Cid)
-		return nil
+		first = f.Record
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}

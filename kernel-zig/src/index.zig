@@ -30,13 +30,10 @@
 // `kernel/step` and `kernel/thread/<T>` at (tick, 0), each fact at (tick, its place). The store
 // writes every `v` key; this index writes only the format key (at the first write) and reads.
 //
-// THE WRITES (design 2c and 2b-2; kernel-app stage 4: no pointer, no entry). Each write: `begin`
-// opens the store's batch before the write's first read (the store notes what the write reads from
-// there, and holds it at the commit: a read it depends on that changed refuses the write,
-// error.ConditionLost); the blocks go into the batch as they are put (and are read back from it);
-// `commit` commits it with the step it settles — all or nothing. Two writes that read nothing of
-// each other both land, at consecutive ticks. `rollback` drops it all. A write refused wrote
-// nothing: `reload` takes in the store as it holds it and the writer goes on.
+// THE WRITE IS THE HOST'S (plan-ka-stage5): the kernel opens, commits and rolls back nothing. A
+// call (wasm.zig skein_enter) reads the store; its blocks and the format key go to the host's
+// buffer for that call (`put`, `keyPut`, read back by `get`); the one step it builds is handed out
+// with its answer. The host writes the buffer and the step in one write, held to what the call read.
 //
 const std = @import("std");
 const cbor = @import("cbor");
@@ -52,14 +49,10 @@ pub const Backend = struct {
         get: *const fn (ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8,
         has: *const fn (ctx: *anyopaque, cid: []const u8) anyerror!bool,
         put: *const fn (ctx: *anyopaque, cid: []const u8, bytes: []const u8) anyerror!void,
-        begin: *const fn (ctx: *anyopaque) anyerror!void,
-        /// The batch, with the one step it settles (dag-cbor; null: none) — all or nothing.
-        commit: *const fn (ctx: *anyopaque, step: ?[]const u8) anyerror!void,
-        rollback: *const fn (ctx: *anyopaque) void,
 
         // The index operations (plan-facts-index R-b): ordered keys of the store's own, beside its
-        // blocks. Reads read the committed keys (a view: its snapshot); writes go into
-        // the open batch (outside one: error.NoTransaction) and land with it, all or nothing.
+        // blocks. Reads read the committed keys (a view: its snapshot); a write goes to the host's
+        // buffer of the call and lands with the call's step, or not at all.
         /// The value at `key`, or null.
         keyGet: *const fn (ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8,
         /// The keys in [lo, hi) in key order (reverse: from the last), at most `limit` (0: all).
@@ -110,37 +103,21 @@ pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — 
 pub const Index = struct {
     gpa: std.mem.Allocator,
     backend: Backend,
-    read_only: bool,
-    /// Scratch for reads (reset at each commit and rollback).
+    /// Scratch for reads (reset after each read that uses it).
     arena: std.heap.ArenaAllocator,
-    /// The write's own: its step (reset at each commit and rollback).
-    ov_arena: std.heap.ArenaAllocator,
-    /// The step the write settles (dag-cbor, in ov_arena), handed to the store with the commit;
-    /// null: none.
-    step: ?[]const u8 = null,
-    /// The store's batch is open (opened at the write's first block or at its commit).
-    batch: bool = false,
-    /// The store holds its format key (it was written): the first write that settles a step puts it.
+    /// The store holds its format key (it was written): the call that builds the first step puts it
+    /// (formatPut).
     formatted: bool = false,
     /// The store is in another format than FORMAT (refused, unread).
     old_format: bool = false,
 
-    pub fn init(gpa: std.mem.Allocator, backend: Backend, read_only: bool) !*Index {
+    pub fn init(gpa: std.mem.Allocator, backend: Backend) !*Index {
         const ix = try gpa.create(Index);
-        ix.* = .{
-            .gpa = gpa,
-            .backend = backend,
-            .read_only = read_only,
-            .arena = std.heap.ArenaAllocator.init(gpa),
-            .ov_arena = std.heap.ArenaAllocator.init(gpa),
-        };
+        ix.* = .{ .gpa = gpa, .backend = backend, .arena = std.heap.ArenaAllocator.init(gpa) };
         return ix;
     }
 
-    /// Freed; an open batch is dropped (nothing of an uncommitted write is written).
     pub fn deinit(ix: *Index) void {
-        if (ix.batch) ix.backend.vt.rollback(ix.backend.ctx);
-        ix.ov_arena.deinit();
         ix.arena.deinit();
         ix.gpa.destroy(ix);
     }
@@ -148,7 +125,7 @@ pub const Index = struct {
     // ------------------------------------------------------------ open
 
     /// Read the store's format (a meta key): absent, a store never written; another than FORMAT:
-    /// `old_format`, nothing more read (the caller refuses it). Called again by `reload` (a write
+    /// `old_format`, nothing more read (the caller refuses it).
     /// refused because a read it depends on changed). true: the store was written (it has its format).
     pub fn load(ix: *Index) !bool {
         const s = ix.scratch();
@@ -162,14 +139,6 @@ pub const Index = struct {
         return ix.formatted;
     }
 
-    /// The store as it holds it again (design 2b-2: a write refused because a read it depends on
-    /// changed wrote nothing): the write dropped, everything `load` reads read again. The index goes
-    /// on from there.
-    pub fn reload(ix: *Index) !void {
-        ix.rollback();
-        _ = try ix.load();
-    }
-
     fn metaInt(ix: *Index, a: std.mem.Allocator, name: []const u8) !?i64 {
         const k = try cat(a, .{ &[_]u8{Map.meta.tag()}, name });
         const b = (try ix.backend.vt.keyGet(ix.backend.ctx, a, k)) orelse return null;
@@ -177,49 +146,15 @@ pub const Index = struct {
         return @intCast(Value.intOf(v) orelse return error.BadIndex);
     }
 
-    // ------------------------------------------------------------ the write
+    // ------------------------------------------------------------ the format key
 
-    fn ensureBatch(ix: *Index) !void {
-        if (ix.batch) return;
-        try ix.backend.vt.begin(ix.backend.ctx);
-        ix.batch = true;
-    }
-
-    /// The write opened (Store.begin): the store's batch, before the write's first read — what the
-    /// write reads from here is what it depends on (the store holds it at the commit).
-    pub fn begin(ix: *Index) !void {
-        if (ix.read_only) return;
-        try ix.ensureBatch();
-    }
-
-    /// The write: the format key at the store's first write that settles a step; committed with the
-    /// step it settles. On any error nothing is written: the caller rolls back (error.ConditionLost: a
-    /// read the write depends on changed — `reload`, and go on).
-    pub fn commit(ix: *Index) !void {
-        if (ix.read_only) return;
-        const b = ix.backend;
+    /// The format key, put by the call that builds a step on a store that holds none yet (its first
+    /// step): into the host's buffer, written with that step.
+    pub fn formatPut(ix: *Index) !void {
+        if (ix.formatted) return;
         const s = ix.scratch();
-        const first = ix.step != null and !ix.formatted;
-        try ix.ensureBatch();
-        if (first) try b.vt.keyPut(b.ctx, try fullKey(s, .meta, "format"), try cbor.encode(s, cbor.int(FORMAT)));
-        ix.batch = false;
-        try b.vt.commit(b.ctx, ix.step);
-        if (first) ix.formatted = true;
-        ix.resetWrite();
-    }
-
-    /// Nothing of the write is written: the batch dropped, the step and the position back to the last
-    /// commit.
-    pub fn rollback(ix: *Index) void {
-        if (ix.batch) ix.backend.vt.rollback(ix.backend.ctx);
-        ix.batch = false;
-        ix.resetWrite();
-    }
-
-    fn resetWrite(ix: *Index) void {
-        ix.step = null;
-        _ = ix.ov_arena.reset(.retain_capacity);
-        ix.resetScratch();
+        defer ix.resetScratch();
+        try ix.backend.vt.keyPut(ix.backend.ctx, try fullKey(s, .meta, "format"), try cbor.encode(s, cbor.int(FORMAT)));
     }
 
     fn resetScratch(ix: *Index) void {
@@ -422,28 +357,9 @@ pub const Index = struct {
         .bytes = bytesFn,
         .has = hasFn,
         .putBlock = putBlockFn,
-        .stepPut = stepPutFn,
-        .begin = beginFn,
-        .commit = commitFn,
-        .rollback = rollbackFn,
-        .reload = reloadFn,
         .events = eventsFn,
         .sourceEvents = sourceEventsFn,
     };
-
-    /// Part B: the step the write settles (store.zig stepPut) — {thread, facts, ended, client?,
-    /// kernel}, handed to the store with the write's commit (one per write).
-    fn stepPutFn(ctx: *anyopaque, step: Value) anyerror!void {
-        const ix = self(ctx);
-        if (ix.read_only) return error.ReadOnly;
-        if (ix.step != null) return error.OneStepPerWrite;
-        try ix.ensureBatch();
-        ix.step = try cbor.encode(ix.ov_arena.allocator(), step);
-    }
-
-    fn beginFn(ctx: *anyopaque) anyerror!void {
-        return self(ctx).begin();
-    }
 
     fn eventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror![]storem.EventRow {
         return self(ctx).eventsRead(a, q);
@@ -459,7 +375,7 @@ pub const Index = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
-    /// Scratch for one operation (reset at the next commit or rollback).
+    /// Scratch for one read (reset after it).
     fn scratch(ix: *Index) std.mem.Allocator {
         return ix.arena.allocator();
     }
@@ -472,25 +388,10 @@ pub const Index = struct {
         const ix = self(ctx);
         return ix.backend.vt.has(ix.backend.ctx, cid);
     }
-    /// A block into the write's batch (opened here at its first block): it lands with the write's
-    /// commit, or not at all.
+    /// A block into the host's buffer of the call: it lands with the call's step, or not at all.
     fn putBlockFn(ctx: *anyopaque, cid: []const u8, b: []const u8) anyerror!void {
         const ix = self(ctx);
-        if (ix.read_only) return error.ReadOnly;
-        try ix.ensureBatch();
         return ix.backend.vt.put(ix.backend.ctx, cid, b);
-    }
-
-    fn commitFn(ctx: *anyopaque) anyerror!void {
-        return self(ctx).commit();
-    }
-
-    fn reloadFn(ctx: *anyopaque) anyerror!void {
-        return self(ctx).reload();
-    }
-
-    fn rollbackFn(ctx: *anyopaque) void {
-        self(ctx).rollback();
     }
 
     // ------------------------------------------------------------ reading it all (dump)

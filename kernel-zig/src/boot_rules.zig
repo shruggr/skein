@@ -78,13 +78,14 @@ pub const Outcome = union(enum) { ok: Plan, refused: []const u8, need: []const [
 
 pub const InputOut = union(enum) { ok: Input, bad: []const u8 };
 
-const args_want = "args malformed: want {image: [{path, mode, blob}], apps: {<entry>: [{path, mode, blob}]}, identity: bytes(33), handle: text, time: [sec, nsec]}";
+const args_want = "args malformed: want {image: [{path, mode, blob}], apps: {<entry>: [{path, mode, blob}]}, identity: bytes(33), handle: text}";
 
-/// The operation's arguments as dag-cbor (R1, R2): their shape only; `plan` checks the values.
-pub fn inputOf(a: Allocator, v: Value) !InputOut {
+/// The boot input object as dag-cbor (R1, R2): its shape only; `plan` checks the values. `time`: the
+/// call's (the first step's).
+pub fn inputOf(a: Allocator, v: Value, time: syscalls.Stamp) !InputOut {
     if (v != .map) return .{ .bad = args_want };
     for (v.map) |e| {
-        const known = for ([_][]const u8{ "image", "apps", "identity", "handle", "time" }) |k| {
+        const known = for ([_][]const u8{ "image", "apps", "identity", "handle" }) |k| {
             if (std.mem.eql(u8, k, e.key)) break true;
         } else false;
         if (!known) return .{ .bad = try std.fmt.allocPrint(a, "args malformed: {s}: not an argument", .{e.key}) };
@@ -96,17 +97,12 @@ pub fn inputOf(a: Allocator, v: Value) !InputOut {
     for (av.map) |e| try apps.append(.{ .entry = e.key, .files = (try filesOf(a, e.value)) orelse return .{ .bad = try std.fmt.allocPrint(a, "{s} (apps.{s})", .{ args_want, e.key }) } });
     const identity = Value.bytesOf(v.get("identity")) orelse return .{ .bad = args_want };
     const handle = Value.str(v.get("handle")) orelse return .{ .bad = args_want };
-    const t = v.get("time") orelse return .{ .bad = args_want };
-    if (t != .array or t.array.len != 2) return .{ .bad = args_want };
-    const sec = Value.intOf(t.array[0]) orelse return .{ .bad = args_want };
-    const nsec = Value.intOf(t.array[1]) orelse return .{ .bad = args_want };
-    if (sec < 0 or sec > std.math.maxInt(i64) or nsec < 0 or nsec >= 1_000_000_000) return .{ .bad = "args malformed: time is [sec ≥ 0, 0 ≤ nsec < 10^9]" }; // R79
     return .{ .ok = .{
         .image = image,
         .apps = apps.items,
         .identity = identity,
         .handle = handle,
-        .time = .{ .sec = @intCast(sec), .nsec = @intCast(nsec) },
+        .time = time,
     } };
 }
 

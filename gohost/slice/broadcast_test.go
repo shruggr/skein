@@ -196,7 +196,7 @@ func TestBroadcastMinedBeforeHeader(t *testing.T) {
 		h2 := e.mine(tk) // height 2, its header not taken yet
 		a.Mined(hexID(tk), tk.MerklePath.Bytes(), 2, "")
 		proven := func() int {
-			return len(e.eventsOf("ts", map[string]any{"source": "chain", "prefix": "chain/proven/" + hexID(tk) + "/", "latest": true}))
+			return len(e.chainLatestUnder("chain/proven/" + hexID(tk) + "/"))
 		}
 		eventually(t, time.Minute, "the proof taken at the chain", func() bool { return proven() == 1 })
 		time.Sleep(300 * time.Millisecond)

@@ -113,7 +113,7 @@ func (h *Host) startHosting(ctx context.Context) error {
 // read).
 func (h *Host) readFacts(ctx context.Context) ([]hostFact, error) {
 	var out []hostFact
-	err := h.p.Read(ctx, h.hostHandle, func(v store.View) error {
+	err := h.p.View(ctx, h.hostHandle, func(v store.View) error {
 		fs, err := store.LatestUnder(v, InstanceFacts)
 		if err != nil {
 			return err
@@ -127,7 +127,7 @@ func (h *Host) readFacts(ctx context.Context) ([]hostFact, error) {
 // readFact: the host instance's latest fact of handle; false: none.
 func (h *Host) readFact(ctx context.Context, handle string) (hostFact, bool, error) {
 	var out []hostFact
-	err := h.p.Read(ctx, h.hostHandle, func(v store.View) error {
+	err := h.p.View(ctx, h.hostHandle, func(v store.View) error {
 		f, ok, err := store.Latest(v, InstanceFacts+handle)
 		if err != nil || !ok {
 			return err

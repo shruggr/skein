@@ -3,6 +3,7 @@ package host
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,8 +18,9 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/front"
-	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/signed"
+	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
 // Design 6 (plan-signing-thread.md) and kernel-app stage 8 (plan-ka-wallet.md): a step's key work is a
@@ -60,7 +62,7 @@ func (v *env) stillApp(h string) []byte {
 	if err != nil {
 		v.t.Fatal(err)
 	}
-	id := v.signAppWith(h, stillRows, map[string]any{"root": []any{root.PubKey().Compressed()}})
+	id := v.signAppWith(h, stillRows, map[string][]string{"root": {hex.EncodeToString(root.PubKey().Compressed())}})
 	opening := dagcbor.MustEncode(map[string]any{"kind": "thread", "note": "never due"})
 	c, err := cid.V1Builder{Codec: cid.DagCBOR, MhType: 0x12}.Sum(opening)
 	if err != nil {
@@ -89,8 +91,9 @@ func waited(t testing.TB, r reply) {
 // the host's key for h (keys.Keys.Wallet), started; that identity.
 func (v *env) signApp(h string) []byte { return v.signAppWith(h, signRows, nil) }
 
-// signAppWith: signApp with rows and the genesis's starting grants (nil: none).
-func (v *env) signAppWith(h string, rows []any, grants map[string]any) []byte {
+// signAppWith: signApp with rows and the image's starting grants ({role: [identity key hex]}; nil:
+// none): the app `next` holding the service `signer`, made by the {image} arrival (imagetest).
+func (v *env) signAppWith(h string, rows []any, grants map[string][]string) []byte {
 	t := v.t
 	t.Helper()
 	wasm, err := os.ReadFile(filepath.Join(root, "kernel-zig", "test", "call", "next.wasm"))
@@ -101,24 +104,16 @@ func (v *env) signAppWith(h string, rows []any, grants map[string]any) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok := okv(t)
+	app := imagetest.Next(wasm)
+	app.Services = []string{"signer"}
+	im := imagetest.MustBuild(t, imagetest.Spec{Rows: rows, Apps: []imagetest.App{app}, Grants: grants, Identity: id, Handle: h})
 	v.h.setRunning(h, true, nil)
-	err = v.h.Pool().Job(context.Background(), h, func(w *pool.Writer) error {
-		put := func(x any) cid.Cid { return ok(w.Op("put", x)).(cid.Cid) }
-		ok(w.Op("putblock", map[string]any{"cid": rawCID(wasm), "bytes": wasm}))
-		prog := put(map[string]any{"kind": "program", "name": "next", "app": "next", "code": map[string]any{"wasm": rawCID(wasm)}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
-		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
-		gen := map[string]any{"kind": "genesis", "identity": id, "handle": h, "routes": rows,
-			"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": []any{"signer"}}}
-		if grants != nil {
-			gen["grants"] = grants
-		}
-		g := put(gen)
-		ok(w.Op("image", map[string]any{"image": g, "time": []any{1, 0}}))
-		return nil
-	})
+	out, err := v.h.Pool().Image(context.Background(), h, im.Given, im.Input, time.Unix(1, 0))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !out.Wrote {
+		t.Fatalf("%s not made: %+v", h, out.Response)
 	}
 	v.h.setRunning(h, false, nil)
 	if err := v.h.StartInstance(context.Background(), h); err != nil {
@@ -175,13 +170,20 @@ func sigFrame(data []byte) []byte {
 	return fw.frame
 }
 
-// answerOf: the kernel's `answer` of the thread th of h: {state, answer?}.
+// answerOf: the thread th of h as its newest step left it (store.ThreadStep): {ended, answer?} —
+// answer the client's answer of an ended thread (its `client`, decoded); nil: no step.
 func (v *env) answerOf(h string, th cid.Cid) map[string]any {
 	v.t.Helper()
 	var out map[string]any
-	if err := v.h.Pool().View(context.Background(), h, func(c *pool.Call) error {
-		x, _ := okv(v.t)(c.Op("answer", th)).(map[string]any)
-		out = x
+	if err := v.h.Pool().View(context.Background(), h, func(s store.View) error {
+		st, ok, err := store.ThreadStep(s, th)
+		if err != nil || !ok {
+			return err
+		}
+		out = map[string]any{"ended": st.Ended}
+		if st.Ended && st.Client.Defined() {
+			out["answer"] = getMap(v.t, s, st.Client)
+		}
 		return nil
 	}); err != nil {
 		v.t.Fatal(err)

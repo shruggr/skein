@@ -1,15 +1,16 @@
 // Package boot makes instances (step1-plan.md WP-H5, wp/H5-plan.md). Making an instance from app
-// folders is ONE kernel operation, skein_boot (wp/K6b-build.md): the kernel reads the image's files,
-// applies skein's install rules, writes the instance and answers what it made. The host only walks
-// the folders, hands the kernel their files (a read-only source over the disk) and maps an install
-// entry the kernel asks for to a folder.
+// folders is ONE kernel call, the {image} arrival (plan-ka-stage5 C-2, pool.Pool.Image): the kernel
+// reads the image's files, applies skein's install rules and builds the instance's first step; the
+// pool writes what it put and that step in one write. The host only walks the folders, hands the
+// kernel their files (the call's given read side) and maps an install entry the kernel asks for to
+// a folder.
 //
 // The host here reads no manifest and no etc/apps.json, decides nothing about which files count or
 // which entries are inside the image, and checks no rule about a handle, a network or a domain: the
 // kernel does all of that and its refusal is passed on as given.
 //
-// What a made instance leaves: the kernel's write to the set named by the handle, ONE write (rolled
-// back whole when the boot fails), its first step settled in it: a set with a settled step is a made
+// What a made instance leaves: ONE write to the set named by the handle (none when the boot fails),
+// its first step settled in it: a set with a settled step is a made
 // instance (Made, store.Made), and there is no half-made one. The host writes nothing of its own: which instances
 // run is the host's (the stock host's from its host instance's facts; a product's from its program).
 package boot
@@ -23,12 +24,12 @@ import (
 	"log/slog"
 	"path"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/ipfs/go-cid"
-
 	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/keys"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
@@ -61,12 +62,10 @@ type Config struct {
 	Booted func(Instance)
 }
 
-// Instance: a made instance, as the kernel's answer to its boot says.
+// Instance: a made instance: its handle and the apps its first step installed (Apps).
 type Instance struct {
-	Handle  string
-	Genesis cid.Cid
-	Tree    cid.Cid
-	Apps    []string
+	Handle string
+	Apps   []string
 }
 
 // Maker makes instances. Safe for concurrent use.
@@ -138,11 +137,7 @@ func (m *Maker) Make(ctx context.Context, handle string, im Image, grants map[st
 	} else if made {
 		return Instance{}, fmt.Errorf("%w: %q", ErrExists, handle)
 	}
-	ans, err := m.boot(ctx, handle, im, grants)
-	if err != nil {
-		return Instance{}, err
-	}
-	in, err := decode(handle, ans)
+	in, err := m.boot(ctx, handle, im, grants)
 	if err != nil {
 		return Instance{}, err
 	}
@@ -161,60 +156,94 @@ func (m *Maker) Made(handle string) (bool, error) {
 	return store.Made(w)
 }
 
-// boot: walk the image, call skein_boot; on a need, walk the entries asked for and call once more.
-// Returns the kernel's MADE answer bytes.
-func (m *Maker) boot(ctx context.Context, handle string, im Image, grants map[string][]string) ([]byte, error) {
+// boot: walk the image and hand the kernel the {image} arrival (pool.Pool.Image): the walked blobs and
+// the boot input object {image, apps, identity, handle} as the call's given read side, by their
+// CIDs; the kernel puts what its plan names. A 200 {need: [...]}: walk those entries, a new input
+// object, call once more. Returns the instance made, read from its first step.
+func (m *Maker) boot(ctx context.Context, handle string, im Image, grants map[string][]string) (Instance, error) {
 	identity, err := m.identity(ctx, handle)
 	if err != nil {
-		return nil, err
+		return Instance{}, err
 	}
 	src := newSource()
 	files, err := src.walk(im, im.Root)
 	if err != nil {
-		return nil, err
+		return Instance{}, err
 	}
 	if len(grants) > 0 {
 		if files, err = granted(src, im, files, grants); err != nil {
-			return nil, err
+			return Instance{}, err
 		}
 	}
 	now := time.Now()
-	args := map[string]any{
+	input := map[string]any{
 		"image":    files,
 		"apps":     map[string]any{},
 		"identity": identity,
 		"handle":   handle,
-		"time":     []any{now.Unix(), int64(now.Nanosecond())},
 	}
 	for call := 0; ; call++ {
-		b, err := dagcbor.Encode(args)
+		given, in, err := src.given(input)
 		if err != nil {
-			return nil, err
+			return Instance{}, err
 		}
-		ans, err := m.c.Pool.Boot(ctx, handle, src, b)
+		e, err := m.c.Pool.Image(ctx, handle, given, in, now)
 		if err != nil {
-			return nil, err
+			return Instance{}, err
 		}
-		need, err := needOf(ans)
+		if e.Wrote {
+			return m.made(handle)
+		}
+		need, err := needOf(e.Response)
 		if err != nil {
-			return nil, err
-		}
-		if need == nil {
-			return ans, nil
+			return Instance{}, err
 		}
 		if call > 0 {
-			return nil, fmt.Errorf("%w: %q", ErrAskedAgain, need)
+			return Instance{}, fmt.Errorf("%w: %q", ErrAskedAgain, need)
 		}
 		apps := map[string]any{}
 		for _, e := range need {
 			l, err := src.walk(im, im.entry(e))
 			if err != nil {
-				return nil, err
+				return Instance{}, err
 			}
 			apps[e] = l
 		}
-		args["apps"] = apps
+		input["apps"] = apps
 	}
+}
+
+// made: the instance the boot wrote, read from its first step — on a view of the store, not the
+// pool's (the host runs the instance only once it is made: Pool.View refuses it until then).
+func (m *Maker) made(handle string) (Instance, error) {
+	v, err := m.c.Store.View(handle)
+	if err != nil {
+		return Instance{}, err
+	}
+	defer v.Close()
+	first, ok, err := store.FirstStep(v)
+	if err != nil {
+		return Instance{}, err
+	}
+	if !ok {
+		return Instance{}, errors.New("boot: the written instance has no first step")
+	}
+	return Instance{Handle: handle, Apps: Apps(first)}, nil
+}
+
+// Apps: the apps a first step installed — its `kernel/head/<app>/app` facts, one per app the image
+// installed (kernel-zig/src/boot_rules.zig; the chain instance's image has none), sorted.
+func Apps(first store.SettledStep) []string {
+	apps := []string{}
+	for _, name := range first.Facts {
+		if head, ok := strings.CutPrefix(name, "kernel/head/"); ok {
+			if app, ok := strings.CutSuffix(head, "/app"); ok {
+				apps = append(apps, app)
+			}
+		}
+	}
+	slices.Sort(apps)
+	return apps
 }
 
 // configPath: the image file the kernel reads an instance's defaults and grants from.
@@ -290,15 +319,22 @@ func (m *Maker) identity(ctx context.Context, handle string) ([]byte, error) {
 	return id, nil
 }
 
-// needOf: the entries of a {need: [...]} answer; nil for any other answer.
-func needOf(ans []byte) ([]string, error) {
-	f, err := dagcbor.Fields(ans)
+// needOf: the entries of the kernel's 200 {need: [...]} response; any other response is the
+// kernel's refusal (*kernel.Refusal with its body).
+func needOf(r *kernel.Response) ([]string, error) {
+	if r == nil {
+		return nil, errors.New("boot: the kernel wrote nothing and answered nothing")
+	}
+	if r.Status != 200 {
+		return nil, &kernel.Refusal{Text: string(r.Body)}
+	}
+	f, err := dagcbor.Fields(r.Body)
 	if err != nil {
 		return nil, fmt.Errorf("boot: the kernel's answer: %w", err)
 	}
 	raw, ok := f["need"]
 	if !ok {
-		return nil, nil
+		return nil, errors.New("boot: the kernel's 200 names no need")
 	}
 	v, err := dagcbor.Decode(raw)
 	if err != nil {
@@ -320,36 +356,4 @@ func needOf(ans []byte) ([]string, error) {
 		return nil, fmt.Errorf("boot: the kernel's need is empty")
 	}
 	return out, nil
-}
-
-// decode: the kernel's MADE answer as an Instance.
-func decode(handle string, b []byte) (Instance, error) {
-	v, err := dagcbor.Map(b)
-	if err != nil {
-		return Instance{}, fmt.Errorf("boot: the answer for %q: %w", handle, err)
-	}
-	in := Instance{Handle: handle}
-	bad := func(f string) (Instance, error) {
-		return Instance{}, fmt.Errorf("boot: the answer for %q: %s", handle, f)
-	}
-	var ok bool
-	if in.Genesis, ok = v["genesis"].(cid.Cid); !ok {
-		return bad("genesis")
-	}
-	if in.Tree, ok = v["tree"].(cid.Cid); !ok {
-		return bad("tree")
-	}
-	apps, ok := v["apps"].([]any)
-	if !ok {
-		return bad("apps")
-	}
-	in.Apps = make([]string, 0, len(apps))
-	for _, a := range apps {
-		s, ok := a.(string)
-		if !ok {
-			return bad("apps")
-		}
-		in.Apps = append(in.Apps, s)
-	}
-	return in, nil
 }

@@ -4,7 +4,7 @@ package host
 // `chain` (store.ChainSource names the chain's own records as a source; the instance's own log is
 // nobody's source): the kernel honours its row POST /kernel/reject (handler kernel.reject, role
 // chain.status, gohost/chainimage) only in the instance of that handle. A rejection is a signed request
-// to it; its CHECK hands it to the chain's one host function (chain.check {reject}), whose half —
+// to it; its call hands it to the chain's one host function (chain.check {reject}), whose half —
 // chain/tx/<txid> rejected, the request's record the statement it links — rides the write of its
 // admitting step.
 //

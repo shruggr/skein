@@ -12,7 +12,6 @@ import (
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/front"
-	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/tell"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
@@ -74,9 +73,9 @@ func TestServiceToldInOrder(t *testing.T) {
 			}()
 		}
 		wg.Wait()
-		var index []any
-		if err := v.h.Pool().View(context.Background(), "app", func(c *pool.Call) error {
-			index = okv(t)(c.Op("events", map[string]any{"name": "next/ping"})).([]any)
+		var index []store.FactAt
+		if err := v.h.Pool().View(context.Background(), "app", func(s store.View) error {
+			index = versionsOf(t, s, "next/ping")
 			return nil
 		}); err != nil {
 			t.Fatal(err)
@@ -90,9 +89,9 @@ func TestServiceToldInOrder(t *testing.T) {
 			t.Fatalf("the service was told %d facts, the index holds %d; want 30", len(got), len(index))
 		}
 		for i, x := range index {
-			p, ok := versionOf(x.(map[string]any)["version"])
+			p := version{x.Tick, x.I}
 			f := got[i]
-			if !ok || len(f.Version) != 16 || ordered(f.Version) != p.tick || ordered(f.Version[8:]) != p.i {
+			if len(f.Version) != 16 || ordered(f.Version) != p.tick || ordered(f.Version[8:]) != p.i {
 				t.Fatalf("fact %d: told %x, the index's version %+v", i, f.Version, p)
 			}
 			if i > 0 && bytes.Compare(f.Version[:8], got[i-1].Version[:8]) <= 0 {
@@ -128,13 +127,12 @@ func total(by map[string]int) int {
 func (v *env) lastTick(h string) int64 {
 	v.t.Helper()
 	var tick int64
-	if err := v.h.Pool().View(context.Background(), h, func(c *pool.Call) error {
-		rows, _ := okv(v.t)(c.Op("events", map[string]any{"name": "kernel/step", "latest": true})).([]any)
-		if len(rows) != 1 {
-			v.t.Fatalf("no step of %s", h)
+	if err := v.h.Pool().View(context.Background(), h, func(s store.View) error {
+		f, ok, err := store.Latest(s, store.StepFact)
+		if err != nil || !ok {
+			v.t.Fatalf("no step of %s: %v", h, err)
 		}
-		ver, _ := rows[0].(map[string]any)["version"].(map[string]any)
-		tick, _ = ver["tick"].(int64)
+		tick = f.Tick
 		return nil
 	}); err != nil {
 		v.t.Fatal(err)

@@ -28,6 +28,7 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/store/pebble"
+	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
 // The repository root (gohost/pool → ..).
@@ -147,40 +148,96 @@ func (r *recorder) emits(h string) []store.Fact {
 // facts: h's threads' steps `kernel/thread/<thread>` (stage S2: every step), in order.
 func (r *recorder) facts(h string) []store.Fact { return stepsIn(r.of(h)) }
 
-// lastStep: the latest step record of `thread` on a view of h (its latest kernel/thread/<thread>).
-func lastStep(t testing.TB, p *Pool, h string, thread cid.Cid) map[string]any {
+// ------------------------------------------------------------------ the host's reads by name
+
+// onView: fn on a store view of h (Pool.View: the host's reads by name, no kernel).
+func onView(t testing.TB, p *Pool, h string, fn func(v store.View)) {
 	t.Helper()
-	var out map[string]any
-	if err := p.View(context.Background(), h, func(c *Call) error {
-		rows, _ := ok(t)(c.Op("events", map[string]any{"name": "kernel/thread/" + thread.String(), "latest": true})).([]any)
-		if len(rows) != 1 {
-			t.Fatalf("no step of %s", thread)
-		}
-		out = asMap(t, asMap(t, rows[0])["record"])
-		return nil
-	}); err != nil {
+	if err := p.View(context.Background(), h, func(v store.View) error { fn(v); return nil }); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// readMap: the block c of s, decoded.
+func readMap(t testing.TB, s store.Store, c cid.Cid) map[string]any {
+	t.Helper()
+	b, found, err := s.Get(c.Bytes())
+	if err != nil || !found {
+		t.Fatalf("the block %s: %v %v", c, found, err)
+	}
+	m, err := dagcbor.Map(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// versionsOf: every version of the fact name on s, oldest first (store.Under, the name exactly).
+func versionsOf(t testing.TB, s store.Store, name string) []store.FactAt {
+	t.Helper()
+	all, err := store.Under(s, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []store.FactAt
+	for _, f := range all {
+		if f.Name == name {
+			out = append(out, f)
+		}
 	}
 	return out
 }
 
-// kernelPartOf: the kernel's part a settled step links (its in, method, end, vars, fuel, …).
-func kernelPartOf(t testing.TB, c opper, settled map[string]any) map[string]any {
+// latestOn: the newest version of name on s (store.Latest), or the test fails.
+func latestOn(t testing.TB, s store.Store, name string) store.FactAt {
 	t.Helper()
-	return asMap(t, ok(t)(c.Op("get", settled["kernel"])))
+	f, found, err := store.Latest(s, name)
+	if err != nil || !found {
+		t.Fatalf("%s: %v %v", name, found, err)
+	}
+	return f
+}
+
+// latestOf: the newest version of name on a view of h.
+func latestOf(t testing.TB, p *Pool, h, name string) store.FactAt {
+	t.Helper()
+	var out store.FactAt
+	onView(t, p, h, func(v store.View) { out = latestOn(t, v, name) })
+	return out
+}
+
+// lastStep: the latest settled step of `thread` on a view of h (store.ThreadStep), decoded.
+func lastStep(t testing.TB, p *Pool, h string, thread cid.Cid) map[string]any {
+	t.Helper()
+	var out map[string]any
+	onView(t, p, h, func(v store.View) {
+		st, found, err := store.ThreadStep(v, thread)
+		if err != nil || !found {
+			t.Fatalf("no step of %s: %v", thread, err)
+		}
+		out = readMap(t, v, st.CID)
+	})
+	return out
+}
+
+// kernelPartOf: the kernel's part a settled step links (its in, method, end, vars, fuel, …).
+func kernelPartOf(t testing.TB, s store.Store, settled map[string]any) map[string]any {
+	t.Helper()
+	k, isCID := settled["kernel"].(cid.Cid)
+	if !isCID {
+		t.Fatalf("not a settled step: %v", settled)
+	}
+	return readMap(t, s, k)
 }
 
 // doneOf: a settled step's done value (its kernel part's end's link, read on a view of h).
 func doneOf(t testing.TB, p *Pool, h string, rec map[string]any) map[string]any {
 	t.Helper()
 	var out map[string]any
-	if err := p.View(context.Background(), h, func(c *Call) error {
-		end := asMap(t, kernelPartOf(t, c, rec)["end"])
-		out = asMap(t, ok(t)(c.Op("get", end["done"])))
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	onView(t, p, h, func(v store.View) {
+		end := asMap(t, kernelPartOf(t, v, rec)["end"])
+		out = readMap(t, v, end["done"].(cid.Cid))
+	})
 	return out
 }
 
@@ -190,51 +247,41 @@ func doneOf(t testing.TB, p *Pool, h string, rec map[string]any) map[string]any 
 // its record X's opening.
 func stepInvariant(t testing.TB, p *Pool, h string) {
 	t.Helper()
-	rowsOf := func(c *Call, q map[string]any) []map[string]any {
-		rs, _ := ok(t)(c.Op("events", q)).([]any)
-		out := make([]map[string]any, len(rs))
-		for i, r := range rs {
-			out[i] = asMap(t, r)
-		}
-		return out
-	}
-	tickOf := func(r map[string]any) int64 { return asMap(t, r["version"])["tick"].(int64) }
-	if err := p.View(context.Background(), h, func(c *Call) error {
-		steps := rowsOf(c, map[string]any{"name": "kernel/step"})
-		byTick := map[int64]map[string]any{}
-		for i, r := range steps {
-			if tk := tickOf(r); tk != int64(i+1) || asMap(t, r["version"])["i"] != int64(0) {
-				t.Fatalf("kernel/step %d at %v", i, r["version"])
+	onView(t, p, h, func(v store.View) {
+		byTick := map[int64]store.FactAt{}
+		for i, f := range versionsOf(t, v, store.StepFact) {
+			if f.Tick != int64(i+1) || f.I != 0 {
+				t.Fatalf("kernel/step %d at (%d, %d)", i, f.Tick, f.I)
 			}
-			byTick[tickOf(r)] = r
+			byTick[f.Tick] = f
 		}
 		for _, prefix := range []string{"kernel/", "next/", "probe/"} {
-			for _, r := range rowsOf(c, map[string]any{"prefix": prefix}) {
-				st := byTick[tickOf(r)]
-				if st == nil {
-					t.Fatalf("%s at tick %d: no step", r["name"], tickOf(r))
+			fs, err := store.Under(v, prefix)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range fs {
+				st, has := byTick[f.Tick]
+				if !has {
+					t.Fatalf("%s at tick %d: no step", f.Name, f.Tick)
 				}
-				name, _ := r["name"].(string)
-				if !strings.HasPrefix(name, "kernel/thread/") {
+				if !strings.HasPrefix(f.Name, "kernel/thread/") {
 					continue
 				}
-				if asMap(t, r["version"])["i"] != int64(0) {
+				if f.I != 0 {
 					// A marker (kernel-app stage 3): it names the thread, its record the thread's opening.
-					if id, _ := r["id"].(cid.Cid); "kernel/thread/"+id.String() != name {
-						t.Fatalf("%s at %v: not a marker of its thread (%v)", name, r["version"], r["id"])
+					if "kernel/thread/"+f.Record.String() != f.Name {
+						t.Fatalf("%s at (%d, %d): not a marker of its thread (%s)", f.Name, f.Tick, f.I, f.Record)
 					}
 					continue
 				}
-				th, _ := asMap(t, r["record"])["thread"].(cid.Cid)
-				if r["id"] != st["id"] || "kernel/thread/"+th.String() != name {
-					t.Fatalf("%s at %v: not its step's record (%v)", name, r["version"], st["id"])
+				th, _ := readMap(t, v, f.Record)["thread"].(cid.Cid)
+				if !f.Record.Equals(st.Record) || "kernel/thread/"+th.String() != f.Name {
+					t.Fatalf("%s at (%d, %d): not its step's record (%s)", f.Name, f.Tick, f.I, st.Record)
 				}
 			}
 		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 }
 
 // stepsIn: the threads' steps (`kernel/thread/<thread>` at place 0: isStep) among fs, in order.
@@ -256,22 +303,14 @@ func (r *recorder) record(t testing.TB, h string, f store.Fact) map[string]any {
 		t.Fatal(err)
 	}
 	defer v.Close()
-	b, ok, err := v.Get(f.Record.Bytes())
-	if err != nil || !ok {
-		t.Fatalf("the record of %s: %v %v", f.Name, ok, err)
-	}
-	m, err := dagcbor.Map(b)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return m
+	return readMap(t, v, f.Record)
 }
 
 // kernelOf: the kernel's part a settled step links (its in, method, end, vars, …: plan-ka-stage3 B.3).
 func (r *recorder) kernelOf(t testing.TB, h string, settled map[string]any) map[string]any {
 	t.Helper()
-	k, ok := settled["kernel"].(cid.Cid)
-	if !ok {
+	k, isCID := settled["kernel"].(cid.Cid)
+	if !isCID {
 		t.Fatalf("not a settled step: %v", settled)
 	}
 	return r.record(t, h, store.Fact{Name: "kernel", Record: k})
@@ -362,32 +401,49 @@ func runDue(p *Pool, h string) error {
 	}
 }
 
-// answered: the answer of the thread c opened (its `answer` op's), once the due service has run
-// what is due (runDue: its handler's step, a job of its own).
-func answered(t testing.TB, p *Pool, h string, c Committed) map[string]any {
+// answered: the answer of the thread c opened, once the due service has run what is due (runDue:
+// its handler's step, a job of its own).
+func answered(t testing.TB, p *Pool, h string, c Entered) map[string]any {
 	t.Helper()
 	if err := runDue(p, h); err != nil { // the due service's calls first, each its own job
 		t.Fatal(err)
 	}
-	th, isCID := committed(c)["thread"].(cid.Cid)
-	if !isCID {
-		t.Fatalf("no thread: %v", committed(c))
+	if !c.Thread.Defined() {
+		t.Fatalf("no thread: %+v", c)
 	}
-	a, _ := answerOf(t, p, h, th)["answer"].(map[string]any)
+	a, _ := answerOf(t, p, h, c.Thread)["answer"].(map[string]any)
 	return a
 }
 
-// answerOf: the `answer` op's {answer?} of thread on a view of h.
+// answerOf: {answer?} of thread on a view of h — its newest step (store.ThreadStep) ended with the
+// client's answer: that answer (the record `client` links), decoded; else {}.
 func answerOf(t testing.TB, p *Pool, h string, thread cid.Cid) map[string]any {
 	t.Helper()
-	var out map[string]any
-	if err := p.View(context.Background(), h, func(c *Call) error {
-		out = asMap(t, ok(t)(c.Op("answer", thread)))
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	out := map[string]any{}
+	onView(t, p, h, func(v store.View) {
+		st, found, err := store.ThreadStep(v, thread)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found && st.Ended && st.Client.Defined() {
+			out["answer"] = readMap(t, v, st.Client)
+		}
+	})
 	return out
+}
+
+// endedOn: whether thread's newest step on a view of h ended it.
+func endedOn(t testing.TB, p *Pool, h string, thread cid.Cid) bool {
+	t.Helper()
+	var ended bool
+	onView(t, p, h, func(v store.View) {
+		st, found, err := store.ThreadStep(v, thread)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ended = found && st.Ended
+	})
+	return ended
 }
 
 func readFile(t testing.TB, rel string) []byte {
@@ -402,24 +458,6 @@ func readFile(t testing.TB, rel string) []byte {
 func rawCID(b []byte) cid.Cid {
 	h, _ := mh.Sum(b, mh.SHA2_256, -1)
 	return cid.NewCidV1(cid.Raw, h)
-}
-
-// ok: the frame answered ok; its value.
-func ok(t testing.TB) func(kernel.Reply, error) any {
-	return func(r kernel.Reply, err error) any {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if r.Error != "" {
-			t.Fatalf("frame error %q (failed %+v)", r.Error, r.Failed)
-		}
-		v, err := r.Value()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return v
-	}
 }
 
 func asMap(t testing.TB, v any) map[string]any {
@@ -442,10 +480,12 @@ var rows = []any{
 	map[string]any{"kind": "read", "path": "/r", "role": "anyone", "handler": "next.main.read"},
 }
 
-// progs: the program records' CIDs (the same in every instance: same content).
+// progs: the program records' CIDs (the same in every instance: same content), read from the
+// installed app records (kernel/head/<app>/app → the app record → its programs).
 type progs struct{ next, probe cid.Cid }
 
-// makeInstance: genesis of instance h through the pool (a Job), then the due calls it leaves.
+// makeInstance: instance h made through the pool by its {image} arrival (imagetest: the system
+// tree's rows, the apps next and probe).
 func makeInstance(t testing.TB, p *Pool, h string) progs {
 	t.Helper()
 	return makeInstanceWith(t, p, h, rows)
@@ -454,97 +494,165 @@ func makeInstance(t testing.TB, p *Pool, h string) progs {
 // makeInstanceWith: makeInstance with the route table rows.
 func makeInstanceWith(t testing.TB, p *Pool, h string, rows []any) progs {
 	t.Helper()
-	var ps progs
 	next := readFile(t, "kernel-zig/test/call/next.wasm")
 	probe := readFile(t, "kernel-zig/test/call/probe.wasm")
-	err := p.Job(context.Background(), h, func(w *Writer) error {
-		put := func(v any) cid.Cid { return ok(t)(w.Op("put", v)).(cid.Cid) }
-		program := func(name, app string, wasm []byte) cid.Cid {
-			ok(t)(w.Op("putblock", map[string]any{"cid": rawCID(wasm), "bytes": wasm}))
-			return put(map[string]any{"kind": "program", "name": name, "app": app, "code": map[string]any{"wasm": rawCID(wasm)}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
-		}
-		ps.next = program("next", "next", next)
-		ps.probe = program("probe", "probe", probe)
-		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": ps.next}})
-		probeApp := put(map[string]any{"kind": "app", "name": "probe", "programs": map[string]any{"probe": ps.probe}})
-		g := put(map[string]any{"kind": "genesis", "identity": identity, "handle": h, "routes": rows,
-			"heads": map[string]any{"next/app": app, "probe/app": probeApp}})
-		ok(t)(w.Op("image", map[string]any{"image": g, "time": []any{1, 0}}))
-		return nil
+	makeImage(t, p, h, imagetest.Spec{Rows: rows, Apps: []imagetest.App{imagetest.Next(next), imagetest.Probe(probe)}, Identity: identity, Handle: h})
+	var ps progs
+	onView(t, p, h, func(v store.View) {
+		ps.next = programOf(t, v, "next", "main")
+		ps.probe = programOf(t, v, "probe", "probe")
 	})
+	return ps
+}
+
+// makeImage: the instance spec makes, through Pool.Image (its first step written), or the test fails.
+func makeImage(t testing.TB, p *Pool, h string, spec imagetest.Spec) {
+	t.Helper()
+	b := imagetest.MustBuild(t, spec)
+	out, err := p.Image(context.Background(), h, b.Given, b.Input, time.Unix(1, 0))
+	if err != nil || !out.Wrote {
+		t.Fatalf("the image of %s: %+v %s %v", h, out, bodyOf(out.Response), err)
+	}
+}
+
+// programOf: the program record of app's role, read from its installed app record.
+func programOf(t testing.TB, s store.Store, app, role string) cid.Cid {
+	t.Helper()
+	rec := readMap(t, s, latestOn(t, s, "kernel/head/"+app+"/app").Record)
+	c, isCID := asMap(t, rec["programs"])[role].(cid.Cid)
+	if !isCID {
+		t.Fatalf("the app record of %s names no program %s: %v", app, role, rec)
+	}
+	return c
+}
+
+// arrival: an arrival as Pool.Enter takes it, and the host's clock for it.
+type arrival struct {
+	a  map[string]any
+	at time.Time
+}
+
+// in: the arrival as skein_enter takes it (frame).
+func (x arrival) in(t testing.TB) []byte {
+	t.Helper()
+	b, err := frame(x.a, x.at)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ps
+	return b
 }
 
 var clock atomic.Int64
 
-// request: a request arrival for path (unsigned; a time that moves forward).
-func request(path string, body []byte) map[string]any {
+// tick: a time that moves forward.
+func tick() time.Time {
 	n := clock.Add(1)
-	return map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}},
-		"time": []any{int64(1764547200) + n/1000000, (n % 1000000) * 1000}}
+	return time.Unix(int64(1764547200)+n/1000000, (n%1000000)*1000)
 }
 
-// readyOf: a CHECK's READY (the raw value), or the test fails.
-func readyOf(t testing.TB, r kernel.Reply, err error) dagcbor.Raw {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
-	fs, ferr := dagcbor.Fields(r.OK)
-	if ferr != nil || fs["ready"] == nil {
-		t.Fatalf("no ready: %v %v %q", fs, ferr, r.Error)
-	}
-	return fs["ready"]
+// requestOf: the {request: {record}} arrival of a request record.
+func requestOf(rec map[string]any) arrival {
+	return arrival{map[string]any{"request": map[string]any{"record": rec}}, tick()}
 }
 
-// pend: a request checked (its arrival and the CHECK's answer, a READY), to be committed.
+// request: a request arrival for path (unsigned; a time that moves forward).
+func request(path string, body []byte) arrival {
+	return requestOf(map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": path, "query": "", "headers": map[string]any{}, "body": body}})
+}
+
+// committed: whether an arrival came to a thread (written, or there already), not a response.
+func committed(c Entered) bool { return c.Thread.Defined() && c.Response == nil }
+
+// threadOf: the thread a committed request opened.
+func threadOf(c Entered) cid.Cid { return c.Thread }
+
+// pend: a request's view pass (its arrival and the pass's answer: a step built), to be committed.
 type pend struct {
-	arrival any
-	reply   kernel.Reply
+	x arrival
+	e kernel.Entered
 }
 
-// in: its COMMIT on w.
-func (x pend) in(w *Writer) (Committed, error) { return w.Commit(x.arrival, x.reply) }
+// in: its job's body on w (commitIn).
+func (x pend) in(w *Writer) (Entered, error) { return commitIn(w, x.x, x.e) }
 
 // bodies: what makes each request of check its own (kernel-app stage 1: the same request twice is
 // one thread; check's callers each send another request).
 var bodies atomic.Int64
 
-// check: CHECK on a view of h of a request of its own (its body a fresh number) → the READY, pending.
-func check(t testing.TB, p *Pool, h, path string) pend {
+// passOn: the view pass of x on h (Pool.Enter's first half: one call over a view); its answer.
+func passOn(t testing.TB, p *Pool, h string, x arrival) kernel.Entered {
 	t.Helper()
-	var x pend
-	err := p.View(context.Background(), h, func(c *Call) error {
-		x.arrival = request(path, []byte(fmt.Sprint(bodies.Add(1))))
-		r, err := c.Check(x.arrival)
-		readyOf(t, r, err)
-		x.reply = r
-		return nil
-	})
+	e, err := p.pass(context.Background(), h, x.in(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return x
+	return e
 }
 
-// commit: the front's flow — CHECK on a view, then COMMIT in a job.
-func commit(t testing.TB, p *Pool, h, path string) Committed {
+// checkOn: the view pass of x on h, which built a step (to be written), or the test fails.
+func checkOn(t testing.TB, p *Pool, h string, x arrival) kernel.Entered {
 	t.Helper()
-	ready := check(t, p, h, path)
-	var out Committed
-	err := p.Job(context.Background(), h, func(w *Writer) error {
-		var err error
-		out, err = ready.in(w)
+	e := passOn(t, p, h, x)
+	if e.Step == nil {
+		t.Fatalf("the pass built no step: %+v", e.Out)
+	}
+	return e
+}
+
+// check: the view pass on h of a request of its own (its body a fresh number), pending.
+func check(t testing.TB, p *Pool, h, path string) pend {
+	t.Helper()
+	x := request(path, []byte(fmt.Sprint(bodies.Add(1))))
+	return pend{x, checkOn(t, p, h, x)}
+}
+
+// commitIn: Pool.Enter's job for a view pass e of x, on w (pool.go Enter): its write (Writer.Commit);
+// refused because a read it made changed: the call again on the writer, the same arrival and time.
+func commitIn(w *Writer, x arrival, e kernel.Entered) (Entered, error) {
+	err := w.Commit(e)
+	if err == nil {
+		return Entered{Thread: e.Thread, Response: e.Response, Wrote: e.Step != nil}, nil
+	}
+	if !errors.Is(err, store.ErrRefused) {
+		return Entered{}, err
+	}
+	w.p.reruns.Add(1)
+	in, err := frame(x.a, x.at)
+	if err != nil {
+		return Entered{}, err
+	}
+	out, err := w.run(in, nil, MaxReruns-1)
+	out.Reruns++
+	return out, err
+}
+
+// commitOn: the job of a view pass e of x, on h's queue (commitIn).
+func commitOn(t testing.TB, p *Pool, h string, x arrival, e kernel.Entered) (Entered, error) {
+	t.Helper()
+	var out Entered
+	err := p.Job(context.Background(), h, func(w *Writer) (err error) {
+		out, err = commitIn(w, x, e)
 		return err
 	})
+	return out, err
+}
+
+// enter: Pool.Enter of x on h.
+func enter(t testing.TB, p *Pool, h string, x arrival) (Entered, error) {
+	t.Helper()
+	return p.Enter(context.Background(), h, x.a, x.at)
+}
+
+// commit: the front's flow — Pool.Enter of a request of its own (its view pass, then its job), then
+// the due service's calls (runDue).
+func commit(t testing.TB, p *Pool, h, path string) Entered {
+	t.Helper()
+	out, err := enter(t, p, h, request(path, []byte(fmt.Sprint(bodies.Add(1)))))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if committed(out) == nil {
-		t.Fatalf("not committed: %+v", out)
+	if !committed(out) {
+		t.Fatalf("not committed: %+v %s", out, bodyOf(out.Response))
 	}
 	if err := runDue(p, h); err != nil { // the due service's calls, each its own job
 		t.Fatal(err)
@@ -552,28 +660,21 @@ func commit(t testing.TB, p *Pool, h, path string) Committed {
 	return out
 }
 
-func committed(c Committed) map[string]any {
-	v, err := c.Reply.Value()
-	if err != nil {
-		return nil
+// bodyOf: a response's body as text, for messages.
+func bodyOf(r *kernel.Response) string {
+	if r == nil {
+		return ""
 	}
-	m, _ := v.(map[string]any)
-	x, _ := m["committed"].(map[string]any)
-	return x
-}
-
-// opper: a Call or a Writer (their ops).
-type opper interface {
-	Op(op string, val any) (kernel.Reply, error)
+	return fmt.Sprintf("%d %s", r.Status, r.Body)
 }
 
 // logLenOf: the arrivals admitted (kernel-app stage 4: the steps that admit one, `kernel.commit`,
-// and the first, `kernel.genesis`).
-func logLenOf(t testing.TB, c opper) int64 {
+// and the first, `kernel.genesis`), read on s.
+func logLenOf(t testing.TB, s store.Store) int64 {
 	t.Helper()
 	var n int64
-	for _, x := range ok(t)(c.Op("events", map[string]any{"name": "kernel/step"})).([]any) {
-		switch kernelPartOf(t, c, asMap(t, asMap(t, x)["record"]))["method"] {
+	for _, f := range versionsOf(t, s, store.StepFact) {
+		switch kernelPartOf(t, s, readMap(t, s, f.Record))["method"] {
 		case "kernel.commit", "kernel.genesis":
 			n++
 		}
@@ -583,12 +684,13 @@ func logLenOf(t testing.TB, c opper) int64 {
 
 // processedOf: the arrivals processed (stage S2: their count, less one while the latest
 // kernel/step — the newest admitting step — ends "continue now": its processing is due).
-func processedOf(t testing.TB, c opper) int64 {
+func processedOf(t testing.TB, s store.Store) int64 {
 	t.Helper()
-	n := logLenOf(t, c)
-	rows, _ := ok(t)(c.Op("events", map[string]any{"name": "kernel/step", "latest": true})).([]any)
-	if len(rows) == 1 {
-		end, _ := kernelPartOf(t, c, asMap(t, asMap(t, rows[0])["record"]))["end"].(map[string]any)
+	n := logLenOf(t, s)
+	if f, found, err := store.Latest(s, store.StepFact); err != nil {
+		t.Fatal(err)
+	} else if found {
+		end, _ := kernelPartOf(t, s, readMap(t, s, f.Record))["end"].(map[string]any)
 		if cont, isCont := end["continue"].(map[string]any); isCont {
 			w, _ := cont["wait"].([]any)
 			if _, door := cont["from"]; len(w) == 0 && !door {
@@ -603,12 +705,15 @@ func processedOf(t testing.TB, c opper) int64 {
 func processed(t testing.TB, p *Pool, h string) int64 {
 	t.Helper()
 	var n int64
-	if err := p.View(context.Background(), h, func(c *Call) error {
-		n = processedOf(t, c)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	onView(t, p, h, func(v store.View) { n = processedOf(t, v) })
+	return n
+}
+
+// logLen: the arrivals admitted (logLenOf on a view of h).
+func logLen(t testing.TB, p *Pool, h string) int64 {
+	t.Helper()
+	var n int64
+	onView(t, p, h, func(v store.View) { n = logLenOf(t, v) })
 	return n
 }
 
@@ -628,19 +733,6 @@ func dump(t testing.TB, s store.Engine, set string) string {
 		fmt.Fprintf(&b, "%x = %x\n", kv.Key, kv.Value)
 	}
 	return b.String()
-}
-
-// logLen: the log's length (logLenOf on a view of h).
-func logLen(t testing.TB, p *Pool, h string) int64 {
-	t.Helper()
-	var n int64
-	if err := p.View(context.Background(), h, func(c *Call) error {
-		n = logLenOf(t, c)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return n
 }
 
 func eventually(t testing.TB, what string, f func() bool) {
@@ -666,11 +758,11 @@ func (p *Pool) waiting(h string) int {
 
 // ------------------------------------------------------------------ a store that fails on demand
 
-// faulty wraps a store.Engine: hooks on a set's pointer-moving commits and on its reads.
+// faulty wraps a store.Engine: hooks on a set's commits and on its reads.
 type faulty struct {
 	store.Engine
 	mu sync.Mutex
-	// onSave: called before a pointer-moving Commit of set; a non-nil error is that Commit's answer
+	// onSave: called before a Commit of a batch of set; a non-nil error is that Commit's answer
 	// (nothing written).
 	onSave func(set string) error
 	// onGet: called before every Get of a store id of set.
@@ -712,8 +804,7 @@ type faultyStore struct {
 	moving bool
 }
 
-// Begin: every batch is a write (a due write moves no pointer; it settles a step) — each is counted
-// at its commit.
+// Begin: every batch is a write (it settles a step) — each is counted at its commit.
 func (s *faultyStore) Begin() error { s.moving = true; return s.Store.Begin() }
 
 func (s *faultyStore) Commit() error {
@@ -729,8 +820,7 @@ func (s *faultyStore) Commit() error {
 	return s.Store.Commit()
 }
 
-// Step, Hold and Chain: store.Conditional, passed on (what a write and its CHECK read are its
-// commit's conditions).
+// Step, Hold and Chain: store.Conditional, passed on (what a call read is its write's conditions).
 func (s *faultyStore) Step(st store.Step) error { return s.Store.(store.Conditional).Step(st) }
 
 func (s *faultyStore) Hold(rs ...store.Range) error {
@@ -765,8 +855,8 @@ func (v *faultyView) Get(c []byte) ([]byte, bool, error) {
 	return v.View.Get(c)
 }
 
-// failNth: a save hook failing the n-th pointer-moving save (1 = the next) of set with err, then
-// passing; times: how many in a row fail from there (0: all).
+// failNth: a save hook failing the n-th save (1 = the next) of set with err, then passing; times:
+// how many in a row fail from there (0: all).
 func failNth(set string, n, times int, err error) func(string) error {
 	var mu sync.Mutex
 	seen, failed := 0, 0
@@ -787,21 +877,22 @@ func failNth(set string, n, times int, err error) func(string) error {
 
 var errDisk = errors.New("disk on fire")
 
-// refusalIn: the refusal an answer carries — its {response}, the kernel's JSON body
+// refusalOf: the refusal a response carries — the kernel's JSON body
 // {"status":"error","code","description"} (D-11) — as {status, code?, reason}; nil: none.
-func refusalIn(m map[string]any) map[string]any {
-	r, ok := m["response"].(map[string]any)
-	if !ok {
+func refusalOf(r *kernel.Response) map[string]any {
+	if r == nil {
 		return nil
 	}
 	var b struct{ Status, Code, Description string }
-	body, _ := r["body"].([]byte)
-	if json.Unmarshal(body, &b) != nil || b.Status != "error" {
+	if json.Unmarshal(r.Body, &b) != nil || b.Status != "error" {
 		return nil
 	}
-	out := map[string]any{"status": r["status"], "reason": b.Description}
+	out := map[string]any{"status": r.Status, "reason": b.Description}
 	if b.Code != "" {
 		out["code"] = b.Code
 	}
 	return out
 }
+
+// refusedOf: the refusal an arrival came to (refusalOf its response), or nil.
+func refusedOf(c Entered) map[string]any { return refusalOf(c.Response) }

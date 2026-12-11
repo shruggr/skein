@@ -13,266 +13,206 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// call: one open of one borrowed kernel.
-type call struct {
-	p      *Pool
-	ctx    context.Context
-	handle string
-	k      *kernel.Kernel
-	writer bool
-	view   store.View // the store view a view call's kernel reads (closed after it)
-	done   bool
-	reopen func(*call) error // a writer's open, for a fresh writer after a failed save
-	join   *joined           // a writer's store id (openWriter)
-}
-
-// peers: what the kernel reaches while this call runs. Notify: `say` logged (`panic` kills the
+// peers: what a kernel reaches during one call for handle. Notify: `say` logged (`panic` kills the
 // kernel, kernel.peerNotify); the kernel hands the host no fact (the store reports every save).
-func (c *call) peers() kernel.Peers {
-	p := c.p
+func (p *Pool) peers(ctx context.Context, handle string) kernel.Peers {
 	var ps kernel.Peers
 	if p.cfg.Wallet != nil {
 		ps.Wallet = func(frame []byte, draw func(int) ([]byte, error)) ([]byte, error) {
-			return p.cfg.Wallet(c.ctx, c.handle, frame, draw)
+			return p.cfg.Wallet(ctx, handle, frame, draw)
 		}
 	}
 	if p.cfg.Chain != nil {
 		ps.ChainCheck = func(v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error) {
-			return p.cfg.Chain.Check(c.ctx, v, pending)
+			return p.cfg.Chain.Check(ctx, v, pending)
 		}
 	}
 	ps.Source = p.source
 	ps.Notify = func(op string, v []byte) {
 		switch op {
 		case "say":
-			p.log.Debug(string(v), "handle", c.handle)
+			p.log.Debug(string(v), "handle", handle)
 		default:
-			p.log.Warn("pool: a notice of an unknown kind", "handle", c.handle, "op", op)
+			p.log.Warn("pool: a notice of an unknown kind", "handle", handle, "op", op)
 		}
 	}
 	return ps
 }
 
-// ready: the call may start a frame.
-func (c *call) ready() error {
-	if c.done {
-		return ErrDone
-	}
-	return c.ctx.Err()
-}
-
-// frame: one frame. always: run even if ctx is done (housekeeping inside a turn already held).
-func (c *call) frame(always bool, f func() (kernel.Reply, error)) (kernel.Reply, error) {
-	if c.done {
-		return kernel.Reply{}, ErrDone
-	}
-	if !always {
-		if err := c.ctx.Err(); err != nil {
-			return kernel.Reply{}, err
-		}
-	}
-	return f()
-}
-
-// fresh: close this kernel and open a fresh writer (a new store id) on it — or on another kernel
-// when this one died.
-func (c *call) fresh() error {
-	if err := c.k.Close(); err != nil {
-		c.p.giveBack(c.k, false)
-		k, berr := c.p.borrow()
-		if berr != nil {
-			c.k = nil
-			return berr
-		}
-		c.k = k
-	}
-	return c.reopen(c)
-}
-
-// due: the kernel's `due` op for thread on this writer: its one next step in a write of its own,
-// when it is due; else nothing written. at: the host's clock for this call (kernel-app stage 4: the
-// step's `at` and its clock). always: as frame's. A failed write: an error, the writer made fresh.
-func (c *call) due(thread cid.Cid, at time.Time, always bool) (DueOut, error) {
-	var out DueOut
-	r, err := c.frame(always, func() (kernel.Reply, error) {
-		return c.k.Op("due", map[string]any{"thread": thread, "time": Stamp(at)})
-	})
+// call: ONE CALL on its own borrowed kernel (plan-ka-stage5 S5-b): borrow, skein_enter over st,
+// give back. The call's notes leave with its answer. A panic inside discards the kernel and is
+// raised again.
+func (p *Pool) call(ctx context.Context, handle string, st store.Store, in []byte, given map[string][]byte) (e kernel.Entered, err error) {
+	k, err := p.borrow()
 	if err != nil {
-		return out, err
+		return kernel.Entered{}, err
 	}
-	if r.Failed != nil {
-		return out, errors.Join(fmt.Errorf("pool: a due call failed with %q: %s", r.Failed.Code, r.Error), c.fresh())
-	}
-	if r.Error != "" {
-		return out, fmt.Errorf("pool: due: %s", r.Error)
-	}
-	m, err := dagcbor.Map(r.OK)
-	if err != nil {
-		return out, err
-	}
-	out.Stepped, _ = m["stepped"].(bool)
-	out.State, _ = m["state"].(string)
-	return out, nil
+	broken := true
+	defer func() { p.giveBack(k, broken) }()
+	e, err = k.Enter(st, in, given, p.peers(ctx, handle))
+	broken = false
+	return e, err
 }
 
-// ------------------------------------------------------------------ Call: a view
-
-// Call: a kernel opened as a VIEW, valid only inside the function it was given to.
-type Call struct{ c *call }
-
-// Handle: the instance viewed.
-func (v *Call) Handle() string { return v.c.handle }
-
-// Check: CHECK of an arrival: {refused} | {ready} | {read} | {thread} (the same request's thread,
-// there already).
-func (v *Call) Check(arrival any) (kernel.Reply, error) {
-	return v.c.frame(false, func() (kernel.Reply, error) { return v.c.k.Check(arrival) })
+// frame: an arrival as skein_enter takes it, {arrival, time} (time: the host's clock for the call,
+// ns), encoded once: every call of one arrival — the view pass and the job's reruns — hands the
+// kernel the same bytes.
+func frame(arrival any, at time.Time) ([]byte, error) {
+	return dagcbor.Encode(map[string]any{"arrival": arrival, "time": at.UnixNano()})
 }
 
-// Op: any skein_call op (head, get, events, routes, call, …); a write answers "a view writes
-// nothing".
-func (v *Call) Op(op string, val any) (kernel.Reply, error) {
-	return v.c.frame(false, func() (kernel.Reply, error) { return v.c.k.Op(op, val) })
-}
-
-// ------------------------------------------------------------------ Writer: a job's kernel
-
-// Writer: a kernel opened as an instance's WRITER inside its turn, valid only inside the function
-// it was given to.
-type Writer struct{ c *call }
-
-// Handle: the instance written.
-func (w *Writer) Handle() string { return w.c.handle }
-
-// Check: CHECK of an arrival on the writer (an event's check inside its job, A4 (c)).
-func (w *Writer) Check(arrival any) (kernel.Reply, error) {
-	return w.c.frame(false, func() (kernel.Reply, error) { return w.c.k.Check(arrival) })
-}
-
-// Op: a skein_call op other than commit and due (those are Commit's and Pool.Due's). What an op's
-// write states `kernel/thread/<T>` for is given its due calls at the end of the job (Pool.Job).
-func (w *Writer) Op(op string, val any) (kernel.Reply, error) {
-	switch op {
-	case "commit", "due":
-		return kernel.Reply{}, fmt.Errorf("pool: Writer.Op(%q): not here (Commit, Pool.Due)", op)
-	}
-	return w.c.frame(false, func() (kernel.Reply, error) { return w.c.k.Op(op, val) })
-}
-
-// Committed: the outcome of Writer.Commit.
-type Committed struct {
-	// Reply: the COMMIT's answer: {ok: {committed: …}}, {ok: {refused: …}} or {ok: {thread: …}}
-	// (another copy of the same request committed first: nothing written), or a frame error for an
-	// invalid READY; after a rerun whose CHECK did not pass, that CHECK's answer ({ok: {refused: …}},
-	// {ok: {read: …}} or {ok: {thread: …}}: the truth at the new tip).
-	Reply kernel.Reply
-	// Reruns: how often the CHECK ran again on this writer (the kernel answered `again`, kind
-	// "store": a condition lost).
+// Entered: what one arrival came to.
+type Entered struct {
+	// Thread: the thread the arrival belongs to, to follow for its answer (a step was written for
+	// it, or it was there already); cid.Undef with a Response.
+	Thread cid.Cid
+	// Response: an answer the kernel made (a read route's, a refusal's, a due call's 204): nothing
+	// was written.
+	Response *kernel.Response
+	// Wrote: this arrival's step was written.
+	Wrote bool
+	// Reruns: how often the call ran again inside the job because its write was refused (a read it
+	// made changed).
 	Reruns int
 }
 
-// MaxReruns: how often a request whose commit lost a condition (design-agreed-2026-12-05 section
-// 2b-2: the kernel's `again` — a key the CHECK read, of this instance, another source or the chain,
-// changed) is committed again before the caller is told to send it again (ErrContended).
+// MaxReruns: how often a request or an answer whose write was refused (a read its call made — of
+// this instance, another source or the chain — changed) is called again before the caller is told
+// to send it again (ErrContended). A due call runs again until written (D-1).
 const MaxReruns = 4
 
 // ErrContended: the reruns' bound was reached (MaxReruns): nothing was recorded; the caller may send
 // the request again. It is an ErrNotAppended.
 var ErrContended = fmt.Errorf("%w: the store kept changing under it", ErrNotAppended)
 
-// Commit: COMMIT of a CHECK's READY (checked: the CHECK's answer, on a view of the instance or on
-// this writer, which must be {ready}), its reads — of the instance's own keys and of other sources —
-// the write's conditions. When the kernel answers `again` (a condition lost) nothing was written:
-// the CHECK runs again on arrival HERE, inside this writer's turn, and its answer is the truth: a
-// refusal is what the caller gets, a READY is committed; at most MaxReruns times (then
-// ErrContended). A COMMIT saves its admitting step, one write; that write failing otherwise writes
-// nothing: ERR_NOT_APPENDED
-// (ErrNotAppended; the writer made fresh). The COMMIT writes that one step and returns: the
-// handler's step is the host's due service's call, a job of its own (kernel-app stage 3; the stock
-// host writes one step at a time).
-func (w *Writer) Commit(arrival any, checked kernel.Reply) (Committed, error) {
-	return w.commitAll(arrival, checked)
+// ------------------------------------------------------------------ Writer: a job
+
+// Writer: an instance's writer inside its job (its turn on the instance's queue), valid only inside
+// the function it was given to.
+type Writer struct {
+	p      *Pool
+	ctx    context.Context
+	handle string
+	st     store.Store
+	done   bool
 }
 
-func (w *Writer) commitAll(arrival any, checked kernel.Reply) (Committed, error) {
-	ready, err := readyIn(checked)
+// Handle: the instance written.
+func (w *Writer) Handle() string { return w.handle }
+
+// Enter: one arrival on the writer — a call, its step written with what it put, held to what it
+// read; a refused write: the call again (the same arrival bytes, the same time), its answer the
+// truth, at most MaxReruns times (then ErrContended).
+func (w *Writer) Enter(arrival any, at time.Time) (Entered, error) {
+	in, err := frame(arrival, at)
 	if err != nil {
-		return Committed{}, err
+		return Entered{}, err
 	}
-	reads, half := checked.Reads, checked.Chain
-	var out Committed
+	return w.run(in, nil, MaxReruns)
+}
+
+// run: in on the writer and its write, again while the write is refused (max < 0: no bound).
+func (w *Writer) run(in []byte, given map[string][]byte, max int) (Entered, error) {
+	var out Entered
 	for {
-		r, err := w.commit(ready, reads, half)
-		if err != nil {
-			return Committed{}, err
+		if w.done {
+			return Entered{}, ErrDone
 		}
-		if !again(r) {
-			out.Reply = r
+		if err := w.ctx.Err(); err != nil {
+			return Entered{}, err
+		}
+		e, err := w.p.call(w.ctx, w.handle, w.st, in, given)
+		if err != nil {
+			return Entered{}, err
+		}
+		err = w.Commit(e)
+		if !errors.Is(err, store.ErrRefused) {
+			if err != nil {
+				return Entered{}, err
+			}
+			out.Thread, out.Response, out.Wrote = e.Thread, e.Response, e.Step != nil
 			return out, nil
 		}
-		if out.Reruns >= MaxReruns {
-			return Committed{}, ErrContended
+		if max >= 0 && out.Reruns >= max {
+			return Entered{}, ErrContended
 		}
 		out.Reruns++
-		w.c.p.reruns.Add(1)
-		ck, err := w.Check(arrival)
-		if err != nil {
-			return Committed{}, err
-		}
-		if ck.Error != "" {
-			out.Reply = ck
-			return out, nil
-		}
-		if ready, err = readyIn(ck); err != nil {
-			out.Reply = ck
-			return out, nil // refused (or a read row): the truth
-		}
-		reads, half = ck.Reads, ck.Chain
+		w.p.reruns.Add(1)
 	}
 }
 
-// readyIn: the READY of a CHECK's answer; an error when it answered anything else.
-func readyIn(checked kernel.Reply) (dagcbor.Raw, error) {
-	if checked.Error != "" {
-		return nil, fmt.Errorf("pool: the check failed: %s", checked.Error)
+// Commit: ONE WRITE of one call's answer (plan-ka-stage5 section 0, 3a): what it put and the step
+// it built, held to every read it made and carrying its chain half — all or nothing. An answer with
+// no step: nothing written. store.ErrRefused: a read it made changed (nothing written; call again);
+// another failure: an ErrNotAppended. A job whose ctx is done writes nothing (ctx's error), as no
+// call starts once it is done (run).
+func (w *Writer) Commit(e kernel.Entered) error {
+	if e.Step == nil {
+		return nil
 	}
-	fs, err := dagcbor.Fields(checked.OK)
-	if err != nil || fs["ready"] == nil || len(fs) != 1 {
-		return nil, errors.New("pool: Commit of a check that answered no READY")
+	if err := w.ctx.Err(); err != nil {
+		return err
 	}
-	return fs["ready"], nil
-}
-
-// again: a COMMIT answered `again` (a condition lost: nothing written).
-func again(r kernel.Reply) bool {
-	if r.Error != "" || r.OK == nil {
-		return false
+	c, ok := w.st.(store.Conditional)
+	if !ok {
+		return fmt.Errorf("pool: the store %T settles no step", w.st)
 	}
-	fs, err := dagcbor.Fields(r.OK)
-	return err == nil && fs["again"] != nil
-}
-
-// commit: one COMMIT of ready, reads the conditions of its write and half (the CHECK's chain half)
-// carried by it; ERR_NOT_APPENDED an ErrNotAppended — the writer made fresh.
-func (w *Writer) commit(ready dagcbor.Raw, reads []store.Range, half *store.ChainPart) (kernel.Reply, error) {
-	c := w.c
-	if c.reopen == nil {
-		return kernel.Reply{}, errors.New("pool: Commit on a writer that cannot reopen")
-	}
-	c.join.reads, c.join.half, c.join.admitting = reads, half, true
-	r, err := c.frame(false, func() (kernel.Reply, error) { return c.k.Commit(ready) })
-	c.join.reads, c.join.half, c.join.admitting = nil, nil, false
+	step, err := store.ParseStep(e.Step)
 	if err != nil {
-		return kernel.Reply{}, err
+		return err
 	}
-	if r.Failed != nil && r.Failed.Code == kernel.FailedNotAppended {
-		return kernel.Reply{}, errors.Join(fmt.Errorf("%w: %s", ErrNotAppended, r.Error), c.fresh())
+	if err := w.st.Begin(); err != nil {
+		return err
 	}
-	if r.Failed != nil {
-		return kernel.Reply{}, errors.Join(fmt.Errorf("pool: a commit failed with %q: %s", r.Failed.Code, r.Error), c.fresh())
+	err = func() error {
+		for _, b := range e.Writes.Blocks {
+			if err := w.st.Put(b.Key, b.Value); err != nil {
+				return err
+			}
+		}
+		for _, kv := range e.Writes.Keys {
+			if err := w.st.PutKey(kv.Key, kv.Value); err != nil {
+				return err
+			}
+		}
+		if err := c.Step(step); err != nil {
+			return err
+		}
+		if len(e.Reads) > 0 {
+			if err := c.Hold(e.Reads...); err != nil {
+				return err
+			}
+		}
+		if e.Half != nil {
+			if err := c.Chain(*e.Half); err != nil {
+				return err
+			}
+		}
+		return w.st.Commit()
+	}()
+	if err == nil {
+		return nil
 	}
-	return r, nil
+	w.st.Rollback()
+	if errors.Is(err, store.ErrRefused) {
+		return err
+	}
+	return fmt.Errorf("%w: %v", ErrNotAppended, err)
 }
 
-// Stamp: a time as the kernel takes it, [sec, nsec].
-func Stamp(t time.Time) []any { return []any{t.Unix(), int64(t.Nanosecond())} }
+// DueOut: what a due call did — Stepped: the thread ran its one next step (one write); else it was
+// not due and nothing was written.
+type DueOut struct {
+	Stepped bool
+}
+
+// due: the due call for thread on this writer: its one next step, written; else nothing. A refused
+// write: the call again, until written (D-1).
+func (w *Writer) due(thread cid.Cid, at time.Time) (DueOut, error) {
+	in, err := frame(map[string]any{"due": thread}, at)
+	if err != nil {
+		return DueOut{}, err
+	}
+	e, err := w.run(in, nil, -1)
+	return DueOut{Stepped: e.Wrote}, err
+}

@@ -6,11 +6,14 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ipfs/go-cid"
+	mh "github.com/multiformats/go-multihash"
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
@@ -24,6 +27,7 @@ import (
 	"github.com/shruggr/skein/gohost/store/pebble"
 	"github.com/shruggr/skein/gohost/tell"
 	"github.com/shruggr/skein/gohost/testsupport/fixture"
+	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
 const h = "ts"
@@ -98,24 +102,89 @@ func (n *node) close() {
 	n.p.Close()
 }
 
-// say: the say request's arrival (body {name: said, value: 1}).
+// say: the say request's arrival (body {name: said, value: 1}); its time is the call's.
 func say() map[string]any {
 	body := dagcbor.MustEncode(map[string]any{"name": said, "value": int64(1)})
-	return map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": "/txstatus/say", "query": "", "headers": map[string]any{}, "body": body}},
-		"time": []any{int64(1764547300), int64(0)}}
+	return map[string]any{"request": map[string]any{"record": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": "/txstatus/say", "query": "", "headers": map[string]any{}, "body": body}}}}
 }
 
-// rows: h's facts of name (events), on a view.
-func (n *node) rows(name string) []any {
-	n.t.Helper()
-	var out []any
-	if err := n.p.View(n.ctx, h, func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": name})
-		if err != nil || r.Error != "" {
-			n.t.Fatalf("events: %v %s", err, r.Error)
+// sayAt: the say request's time (the old arrival's [1764547300, 0]).
+var sayAt = time.Unix(1764547300, 0)
+
+// txstatusImage: the txstatus fixture as instance handle — images/default with ../txstatus installed
+// (fixture.TxstatusArgs's files) — as the {image} call's given side (every file's git blob and the
+// input object, by CID bytes) and the input object's CID.
+func txstatusImage(t testing.TB, handle string) (map[string][]byte, cid.Cid) {
+	t.Helper()
+	given := map[string][]byte{}
+	blob := func(b []byte) cid.Cid {
+		c, obj := imagetest.Blob(b)
+		given[string(c.Bytes())] = obj
+		return c
+	}
+	files := func(dir string) []any {
+		var paths []string
+		if err := filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				if info.Name() == ".git" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			paths = append(paths, p)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
-		v, err := r.Value()
-		out, _ = v.([]any)
+		sort.Strings(paths)
+		var out []any
+		for _, p := range paths {
+			info, _ := os.Stat(p)
+			rel, _ := filepath.Rel(dir, p)
+			mode := "100644"
+			if info.Mode()&0o100 != 0 {
+				mode = "100755"
+			}
+			b, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, map[string]any{"path": filepath.ToSlash(rel), "mode": mode, "blob": blob(b)})
+		}
+		return out
+	}
+	img := files(filepath.Join(fixture.Root(), "images", "default"))
+	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": blob([]byte(`{"install": ["../txstatus"]}`))})
+	apps := map[string]any{"../txstatus": files(fixture.Txstatus())}
+	b := dagcbor.MustEncode(map[string]any{"image": img, "apps": apps, "identity": fixture.Identity, "handle": handle})
+	in, err := cid.Prefix{Version: 1, Codec: cid.DagCBOR, MhType: mh.SHA2_256, MhLength: -1}.Sum(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	given[string(in.Bytes())] = b
+	return given, in
+}
+
+// facts: h's versions of the fact name, read from a store view.
+func (n *node) facts(name string) []store.FactAt {
+	n.t.Helper()
+	return n.factsOn(h, name)
+}
+
+// factsOn: handle's versions of the fact name, read from a store view.
+func (n *node) factsOn(handle, name string) []store.FactAt {
+	n.t.Helper()
+	var out []store.FactAt
+	if err := n.p.View(n.ctx, handle, func(v store.View) error {
+		fs, err := store.Under(v, name)
+		for _, f := range fs {
+			if f.Name == name {
+				out = append(out, f)
+			}
+		}
 		return err
 	}); err != nil {
 		n.t.Fatal(err)
@@ -125,13 +194,40 @@ func (n *node) rows(name string) []any {
 
 // steps: the place-0 rows of kernel/thread/<thread> (its steps).
 func (n *node) steps(thread cid.Cid) int {
-	k := 0
-	for _, x := range n.rows(due.ThreadFacts + thread.String()) {
-		if v, _ := x.(map[string]any)["version"].(map[string]any); v["i"] == int64(0) {
-			k++
+	n.t.Helper()
+	return n.stepsOn(h, thread)
+}
+
+// lastThread: the thread of h's newest settled step.
+func (n *node) lastThread() cid.Cid {
+	n.t.Helper()
+	var th cid.Cid
+	if err := n.p.View(n.ctx, h, func(v store.View) error {
+		f, ok, err := store.Latest(v, store.StepFact)
+		if err != nil || !ok {
+			n.t.Fatalf("no settled step: %v", err)
 		}
+		st, err := store.ReadStep(v, f.Record)
+		th = st.Thread
+		return err
+	}); err != nil {
+		n.t.Fatal(err)
 	}
-	return k
+	return th
+}
+
+// ended: whether thread's newest step ended it (the old `answer` op's "finished").
+func (n *node) ended(thread cid.Cid) bool {
+	n.t.Helper()
+	var ended bool
+	if err := n.p.View(n.ctx, h, func(v store.View) error {
+		st, ok, err := store.ThreadStep(v, thread)
+		ended = ok && st.Ended
+		return err
+	}); err != nil {
+		n.t.Fatal(err)
+	}
+	return ended
 }
 
 // exitAt: a store whose writers of h exit the process (code 3) at the given commit of a batch, as a
@@ -184,32 +280,19 @@ func TestCrashChild(t *testing.T) {
 	}
 	s := &exitAt{Engine: base, at: 2}
 	n := newNode(t, s)
-	src, err := s.Writer("boot/" + h)
-	if err != nil {
-		t.Fatal(err)
+	given, in := txstatusImage(t, h)
+	if out, err := n.p.Image(n.ctx, h, given, in, time.Unix(1764547200, 0)); err != nil || !out.Wrote {
+		t.Fatalf("the image: %+v %v", out, err)
 	}
-	if _, err := n.p.Boot(n.ctx, h, src, fixture.TxstatusArgs(t, src, h)); err != nil {
-		t.Fatal(err)
-	}
-	a := say()
-	var r kernel.Reply
-	if err := n.p.View(n.ctx, h, func(c *pool.Call) (err error) { r, err = c.Check(a); return err }); err != nil {
-		t.Fatal(err)
-	}
+	// The request's view pass and its one job, which writes its admitting step (the first write armed).
 	s.armed.Store(true)
-	var c pool.Committed
-	if err := n.p.Job(n.ctx, h, func(w *pool.Writer) (err error) { c, err = w.Commit(a, r); return err }); err != nil {
-		t.Fatal(err)
+	e, err := n.p.Enter(n.ctx, h, say(), sayAt)
+	if err != nil || !e.Wrote || !e.Thread.Defined() {
+		t.Fatalf("the request: %+v %v", e, err)
 	}
+	th := e.Thread
 	// The handler's due call, its own job (the due service's; made here at once, or by the node's
 	// service first): the process exits at its write.
-	v, err := c.Reply.Value()
-	m, _ := v.(map[string]any)
-	com, _ := m["committed"].(map[string]any)
-	th, _ := com["thread"].(cid.Cid)
-	if err != nil || !th.Defined() {
-		t.Fatalf("the COMMIT: %v %v", v, err)
-	}
 	_, err = n.p.Due(n.ctx, h, th, time.Now())
 	t.Fatalf("the child was not stopped at the handler's due call: %v", err)
 }
@@ -239,31 +322,26 @@ func TestCrashBetweenCommitAndHandler(t *testing.T) {
 	defer s.Close()
 	n := newNode(t, s)
 	// After the crash: the entry and its commit step, nothing of the handler.
-	if got := len(n.rows(said)); got != 0 {
+	if got := len(n.facts(said)); got != 0 {
 		t.Fatalf("the handler ran before the crash: %d", got)
 	}
-	rq := n.rows("kernel/step")
-	last, _ := rq[len(rq)-1].(map[string]any)["record"].(map[string]any)
-	th, ok := last["thread"].(cid.Cid)
-	if !ok {
-		t.Fatalf("the latest step: %v", last)
-	}
+	th := n.lastThread()
 	if k := n.steps(th); k != 1 {
 		t.Fatalf("%d steps of the request's thread", k)
 	}
 	n.start()
 	n.caughtUp()
-	if got := len(n.rows(said)); got != 1 {
+	if got := len(n.facts(said)); got != 1 {
 		t.Fatalf("the handler's fact stated %d times", got)
 	}
 	if k := n.steps(th); k != 2 {
 		t.Fatalf("%d steps of the request's thread: want the commit step and the handler's", k)
 	}
-	// A repeat Pool.Due writes nothing (no save takes a number).
+	// A repeat Pool.Due writes nothing (no save takes a number); the thread stays ended.
 	low := s.Low()
 	d, err := n.p.Due(n.ctx, h, th, time.Now())
-	if err != nil || d.Stepped || d.State != "finished" || s.Low() != low {
-		t.Fatalf("%+v %v: %d saves", d, err, s.Low()-low)
+	if err != nil || d.Stepped || !n.ended(th) || s.Low() != low {
+		t.Fatalf("%+v %v: ended %v, %d saves", d, err, n.ended(th), s.Low()-low)
 	}
 	n.close()
 	// A start again: told from its progress, nothing owed; nothing written.
@@ -272,7 +350,7 @@ func TestCrashBetweenCommitAndHandler(t *testing.T) {
 	low = s.Low()
 	n2.start()
 	n2.caughtUp()
-	if got := len(n2.rows(said)); got != 1 || n2.steps(th) != 2 || s.Low() != low {
+	if got := len(n2.facts(said)); got != 1 || n2.steps(th) != 2 || s.Low() != low {
 		t.Fatalf("after a start again: %d facts, %d steps, %d saves", got, n2.steps(th), s.Low()-low)
 	}
 }

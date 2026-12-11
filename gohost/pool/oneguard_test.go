@@ -3,10 +3,8 @@ package pool
 import (
 	"context"
 	"log/slog"
-	"reflect"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
@@ -21,10 +19,10 @@ import (
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
-// One guard (design-agreed-2026-12-05 section 2b-2; plan-one-guard.md G1-G3): what a check read —
-// the instance's own keys, noted by the host as another source's are — is its commit's condition,
-// as is what the write itself reads (kernel-app stage 3 B.7); the `log` pointer is the slot.
-// Different reads do not conflict.
+// One guard (design-agreed-2026-12-05 section 2b-2; plan-one-guard.md G1-G3): what a call read —
+// the instance's own keys, noted by the host as another source's are — is its write's condition
+// (plan-ka-stage5 section 0: the view pass's reads held by the job's write; a due call's by its
+// own). Different reads do not conflict.
 
 // guardRows: the test instance's rows and the kernel operations, roles and checks these tests need.
 var guardRows = append(append([]any{}, rows...),
@@ -37,23 +35,23 @@ var guardRows = append(append([]any{}, rows...),
 	map[string]any{"kind": "request", "path": "/spend", "role": "anyone", "checks": []any{"next.main.unspent"}, "handler": "next.main.handle"},
 )
 
-// below: fn on a writer of h opened past h's commit queue. Test only: the host runs an instance's
-// jobs single file; this is how a test has two writers on one instance.
-func below(t testing.TB, p *Pool, h string, fn func(c *call, w *Writer)) {
+// below: fn with a writer of h opened past h's queue. Test only: the host runs an instance's jobs
+// single file; this is how a test has two writers on one instance (each call on it borrows its own
+// kernel, as in a job).
+func below(t testing.TB, p *Pool, h string, fn func(w *Writer)) {
 	t.Helper()
-	open := p.openWriter(h)
-	if err := p.with(context.Background(), h, true, open, func(c *call) error {
-		c.reopen = open
-		fn(c, &Writer{c})
-		return nil
-	}); err != nil {
+	st, err := p.cfg.Store.Writer(h)
+	if err != nil {
 		t.Fatal(err)
 	}
+	w := &Writer{p: p, ctx: context.Background(), handle: h, st: st}
+	defer func() { w.done = true }()
+	fn(w)
 }
 
 // signedReq: a `signed` request arrival from k to the test instance (identity), as a host service
 // hands one in (gohost/signed).
-func signedReq(t testing.TB, k *ec.PrivateKey, path string, body []byte) map[string]any {
+func signedReq(t testing.TB, k *ec.PrivateKey, path string, body []byte) arrival {
 	t.Helper()
 	w, err := wallet.NewCompletedProtoWallet(k)
 	if err != nil {
@@ -67,9 +65,7 @@ func signedReq(t testing.TB, k *ec.PrivateKey, path string, body []byte) map[str
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := clock.Add(1)
-	return map[string]any{"request": map[string]any{"kind": "request", "payload": payload, "signature": sig},
-		"time": []any{int64(1764547200) + n/1000000, (n % 1000000) * 1000}}
+	return requestOf(map[string]any{"kind": "request", "payload": payload, "signature": sig})
 }
 
 func newKey(t testing.TB) *ec.PrivateKey {
@@ -81,19 +77,35 @@ func newKey(t testing.TB) *ec.PrivateKey {
 	return k
 }
 
-// checkW: CHECK of arrival on the writer w; its answer (a READY).
-func checkW(t testing.TB, w *Writer, arrival any) kernel.Reply {
+// checkW: a pass of x on the writer w (one call over the writer's store, nothing written), which
+// built a step; its answer.
+func checkW(t testing.TB, w *Writer, x arrival) kernel.Entered {
 	t.Helper()
-	r, err := w.Check(arrival)
-	readyOf(t, r, err)
-	return r
+	e, err := w.p.call(w.ctx, w.handle, w.st, x.in(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Step == nil {
+		t.Fatalf("the pass built no step: %+v", e.Out)
+	}
+	return e
 }
 
-// commitW: COMMIT on w; committed, or the test fails.
-func commitW(t testing.TB, w *Writer, arrival any, r kernel.Reply) Committed {
+// commitW: the write of the pass e of x on w (commitIn); written, or the test fails.
+func commitW(t testing.TB, w *Writer, x arrival, e kernel.Entered) Entered {
 	t.Helper()
-	c, err := w.Commit(arrival, r)
-	if err != nil || committed(c) == nil {
+	c, err := commitIn(w, x, e)
+	if err != nil || !committed(c) {
+		t.Fatalf("%+v %v", c, err)
+	}
+	return c
+}
+
+// enterW: x on the writer w (Writer.Enter: its call and write); written, or the test fails.
+func enterW(t testing.TB, w *Writer, x arrival) Entered {
+	t.Helper()
+	c, err := w.Enter(x.a, x.at)
+	if err != nil || !committed(c) || !c.Wrote {
 		t.Fatalf("%+v %v", c, err)
 	}
 	return c
@@ -101,69 +113,48 @@ func commitW(t testing.TB, w *Writer, arrival any, r kernel.Reply) Committed {
 
 // landW: commitW, then its handler's step — the thread's due call on the same writer, as the host's
 // due service makes it (a job of its own; here, below the queue, the test makes it).
-func landW(t testing.TB, c *call, w *Writer, arrival any, r kernel.Reply) Committed {
+func landW(t testing.TB, w *Writer, x arrival, e kernel.Entered) Entered {
 	t.Helper()
-	out := commitW(t, w, arrival, r)
-	if d := dueW(t, c, threadOf(out)); d["stepped"] != true {
-		t.Fatalf("the handler's due call: %v", d)
+	out := commitW(t, w, x, e)
+	if d := dueW(t, w, threadOf(out)); !d.Stepped {
+		t.Fatalf("the handler's due call: %+v", d)
 	}
 	return out
 }
 
-// refusedOf: the refusal of an answer (refusalIn), or nil.
-func refusedOf(c Committed) map[string]any {
-	v, err := c.Reply.Value()
-	if err != nil {
-		return nil
-	}
-	m, _ := v.(map[string]any)
-	return refusalIn(m)
-}
-
-// admittedOf: the admitting step of thread th (its first settled step: the row of its first
-// `kernel/thread/<th>` fact), read on a view of h — its CID, its record and its tick.
-func admittedOf(t testing.TB, p *Pool, h string, th cid.Cid) (cid.Cid, map[string]any, int64) {
+// admittedOf: the admitting step of thread th (its first settled step: its first
+// `kernel/thread/<th>` fact), read on a view of h.
+func admittedOf(t testing.TB, p *Pool, h string, th cid.Cid) store.SettledStep {
 	t.Helper()
-	var id cid.Cid
-	var rec map[string]any
-	var tick int64
-	if err := p.View(context.Background(), h, func(c *Call) error {
-		rows := ok(t)(c.Op("events", map[string]any{"name": ThreadFacts + th.String(), "limit": 1})).([]any)
-		r := asMap(t, rows[0])
-		id, rec, tick = r["id"].(cid.Cid), asMap(t, r["record"]), asMap(t, r["version"])["tick"].(int64)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return id, rec, tick
+	var out store.SettledStep
+	onView(t, p, h, func(v store.View) {
+		f, found, err := store.First(v, ThreadFacts+th.String())
+		if err != nil || !found {
+			t.Fatalf("no step of %s: %v", th, err)
+		}
+		if out, err = store.ReadStep(v, f.Record); err != nil {
+			t.Fatal(err)
+		}
+	})
+	return out
 }
 
 // prevOf: the parent of thread th's admitting step (the newest step when it landed).
 func prevOf(t testing.TB, p *Pool, h string, th cid.Cid) cid.Cid {
 	t.Helper()
-	_, rec, _ := admittedOf(t, p, h, th)
-	return rec["parent"].(cid.Cid)
+	return admittedOf(t, p, h, th).Parent
 }
 
 // tickOf: the tick of thread th's admitting step.
 func tickOf(t testing.TB, p *Pool, h string, th cid.Cid) int64 {
 	t.Helper()
-	_, _, tick := admittedOf(t, p, h, th)
-	return tick
+	return admittedOf(t, p, h, th).Tick
 }
 
 // tipOn: the newest settled step, on a view of h.
 func tipOn(t testing.TB, p *Pool, h string) cid.Cid {
 	t.Helper()
-	var out cid.Cid
-	if err := p.View(context.Background(), h, func(c *Call) error {
-		rows := ok(t)(c.Op("events", map[string]any{"name": "kernel/step", "latest": true})).([]any)
-		out = asMap(t, rows[0])["id"].(cid.Cid)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return out
+	return latestOf(t, p, h, store.StepFact).Record
 }
 
 // wantOneChain: h's settled steps form one chain (kernel-app stage 4: the store settles tick and
@@ -171,49 +162,40 @@ func tipOn(t testing.TB, p *Pool, h string) cid.Cid {
 // tick below.
 func wantOneChain(t testing.TB, p *Pool, h string) {
 	t.Helper()
-	if err := p.View(context.Background(), h, func(c *Call) error {
-		var prev any
-		for i, x := range ok(t)(c.Op("events", map[string]any{"name": "kernel/step"})).([]any) {
-			r := asMap(t, x)
-			if tick := asMap(t, r["version"])["tick"].(int64); tick != int64(i+1) {
-				t.Fatalf("step %d at tick %d", i, tick)
+	onView(t, p, h, func(v store.View) {
+		prev := cid.Undef
+		for i, f := range versionsOf(t, v, store.StepFact) {
+			if f.Tick != int64(i+1) {
+				t.Fatalf("step %d at tick %d", i, f.Tick)
 			}
-			if parent := asMap(t, r["record"])["parent"]; !reflect.DeepEqual(parent, prev) {
-				t.Fatalf("the step at tick %d: parent %v, want %v", i+1, parent, prev)
+			st, err := store.ReadStep(v, f.Record)
+			if err != nil {
+				t.Fatal(err)
 			}
-			prev = r["id"]
+			if !st.Parent.Equals(prev) {
+				t.Fatalf("the step at tick %d: parent %v, want %v", i+1, st.Parent, prev)
+			}
+			prev = f.Record
 		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 }
 
-// threadOf: the thread a committed request opened.
-func threadOf(c Committed) cid.Cid { return committed(c)["thread"].(cid.Cid) }
-
-// dueW: the `due` op for th on a writer below the pool (kernel-app stage 3: the due service's call,
-// made on that writer); the kernel's answer.
-func dueW(t testing.TB, c *call, th cid.Cid) map[string]any {
+// dueW: the due call for th on a writer below the pool (kernel-app stage 3: the due service's call,
+// made on that writer: its call and write, again until written).
+func dueW(t testing.TB, w *Writer, th cid.Cid) DueOut {
 	t.Helper()
-	r, err := c.frame(false, func() (kernel.Reply, error) {
-		return c.k.Op("due", map[string]any{"thread": th, "time": Stamp(time.Now())})
-	})
-	if err != nil || r.Error != "" {
-		t.Fatalf("%v %q", err, r.Error)
-	}
-	v, err := r.Value()
+	d, err := w.due(th, tick())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return v.(map[string]any)
+	return d
 }
 
-// commitSigned: the front's flow for a signed request: CHECK on a view, COMMIT in a job, then the
-// due service's calls (runDue), each its own job; the COMMIT's outcome.
-func commitSigned(t testing.TB, p *Pool, h string, arrival any) Committed {
+// commitSigned: the front's flow for a signed request: Pool.Enter (its view pass, then its job),
+// then the due service's calls (runDue), each its own job; what the arrival came to.
+func commitSigned(t testing.TB, p *Pool, h string, x arrival) Entered {
 	t.Helper()
-	c, err := commitOn(t, p, h, arrival, checkOn(t, p, h, arrival))
+	c, err := enter(t, p, h, x)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,15 +210,15 @@ func claimed(t testing.TB, p *Pool, h string) *ec.PrivateKey {
 	t.Helper()
 	makeInstanceWith(t, p, h, guardRows)
 	root := newKey(t)
-	if c := commitSigned(t, p, h, signedReq(t, root, "/claim", nil)); committed(c) == nil {
-		t.Fatalf("the claim: %+v", c)
+	if c := commitSigned(t, p, h, signedReq(t, root, "/claim", nil)); !committed(c) {
+		t.Fatalf("the claim: %+v %s", c, bodyOf(c.Response))
 	}
 	return root
 }
 
 // 2b-2: "two requests that read different facts never conflict". Two signed requests from two
-// keys, checked at one tip (each reads its own replay key), committed one after the other: both
-// written, ZERO reruns, nothing placed again.
+// keys, passed at one state (each reads its own replay key), written one after the other: both
+// written, ZERO reruns.
 func TestGuardDifferentFactsNoRerun(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -245,14 +227,14 @@ func TestGuardDifferentFactsNoRerun(t *testing.T) {
 			x, y := signedReq(t, newKey(t), "/user", []byte("x")), signedReq(t, newKey(t), "/user", []byte("y"))
 			rx, ry := checkOn(t, p, "a", x), checkOn(t, p, "a", y)
 			if len(rx.Reads) == 0 {
-				t.Fatal("the check's own reads were not noted")
+				t.Fatal("the pass's own reads were not noted")
 			}
 			for _, a := range []struct {
-				arr any
-				r   kernel.Reply
+				arr arrival
+				r   kernel.Entered
 			}{{x, rx}, {y, ry}} {
 				c, err := commitOn(t, p, "a", a.arr, a.r)
-				if err != nil || committed(c) == nil || c.Reruns != 0 {
+				if err != nil || !committed(c) || c.Reruns != 0 {
 					t.Fatalf("%+v %v", c, err)
 				}
 			}
@@ -260,12 +242,12 @@ func TestGuardDifferentFactsNoRerun(t *testing.T) {
 	})
 }
 
-// 2b-2, one step at a time: two /spend checked together (the row check `unspent` reads next/spent:
-// absent for both) are both admitted — the first's handler has not run when the second commits, so
-// nothing the second's CHECK read changed (no rerun; the check is an early refusal that promises
+// 2b-2, one step at a time: two /spend passed together (the row check `unspent` reads next/spent:
+// absent for both) are both admitted — the first's handler has not run when the second is written,
+// so nothing the second's pass read changed (no rerun; the check is an early refusal that promises
 // nothing). The handlers decide: one writes next/spent and answers 200, the other reads it and
 // answers 409 ERR_SPENT, writing nothing; next/spent is written once. Which is which: the due calls
-// run in the order told (runDue), x's COMMIT saved first, so x's handler runs first — this test fixes
+// run in the order told (runDue), x's write saved first, so x's handler runs first — this test fixes
 // that order.
 func TestGuardSameFactHandlerRefuses(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -276,11 +258,11 @@ func TestGuardSameFactHandlerRefuses(t *testing.T) {
 			x, y := request("/spend", []byte("x")), request("/spend", []byte("y"))
 			rx, ry := checkOn(t, p, "a", x), checkOn(t, p, "a", y)
 			cx, err := commitOn(t, p, "a", x, rx)
-			if err != nil || committed(cx) == nil || cx.Reruns != 0 {
+			if err != nil || !committed(cx) || cx.Reruns != 0 {
 				t.Fatalf("%+v %v", cx, err)
 			}
 			cy, err := commitOn(t, p, "a", y, ry)
-			if err != nil || committed(cy) == nil || cy.Reruns != 0 {
+			if err != nil || !committed(cy) || cy.Reruns != 0 {
 				t.Fatalf("%+v %v", cy, err)
 			}
 			if ax := answered(t, p, "a", cx); ax["status"] != int64(200) {
@@ -298,17 +280,14 @@ func TestGuardSameFactHandlerRefuses(t *testing.T) {
 // spentOnce: next/spent written once — its head moved once (`kernel/head/next/spent`).
 func spentOnce(t testing.TB, p *Pool, h string) {
 	t.Helper()
-	if err := p.View(context.Background(), h, func(c *Call) error {
-		if rows, _ := ok(t)(c.Op("events", map[string]any{"name": "kernel/head/next/spent"})).([]any); len(rows) != 1 {
-			t.Fatalf("next/spent written %d times", len(rows))
+	onView(t, p, h, func(v store.View) {
+		if n := len(versionsOf(t, v, "kernel/head/next/spent")); n != 1 {
+			t.Fatalf("next/spent written %d times", n)
 		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 }
 
-// 2b-2: a role removed between a check and its commit: the grants key the check read changed; the
+// 2b-2: a role removed between a pass and its write: the grants key the pass read changed; the
 // rerun refuses (403); nothing written.
 func TestGuardRoleRemoved(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -317,8 +296,8 @@ func TestGuardRoleRemoved(t *testing.T) {
 		admin := newKey(t)
 		grant := func(op string) {
 			body := dagcbor.MustEncode(map[string]any{"op": op, "role": "next.admin", "principal": admin.PubKey().Compressed()})
-			if c := commitSigned(t, p, "a", signedReq(t, root, "/kernel/grant", body)); committed(c) == nil {
-				t.Fatalf("grant %s: %+v", op, c)
+			if c := commitSigned(t, p, "a", signedReq(t, root, "/kernel/grant", body)); !committed(c) {
+				t.Fatalf("grant %s: %+v %s", op, c, bodyOf(c.Response))
 			}
 		}
 		grant("add")
@@ -331,7 +310,7 @@ func TestGuardRoleRemoved(t *testing.T) {
 			t.Fatalf("%+v %v", c, err)
 		}
 		if ref := refusedOf(c); ref == nil || ref["status"] != int64(403) {
-			t.Fatalf("%+v", c)
+			t.Fatalf("%+v %s", c, bodyOf(c.Response))
 		}
 		if logLen(t, p, "a") != n {
 			t.Fatal("written")
@@ -339,17 +318,17 @@ func TestGuardRoleRemoved(t *testing.T) {
 	})
 }
 
-// 2b-2 and P7: a route changed between a check and its commit (a statement under `kernel/route/`,
-// the range the check read once, came in): removed — the rerun finds no row (404); changed in place to role root —
-// the rerun's gate refuses (403). Nothing written.
+// 2b-2 and P7: a route changed between a pass and its write (a statement under `kernel/route/`,
+// the range the pass read once, came in): removed — the rerun finds no row (404); changed in place
+// to role root — the rerun's gate refuses (403). Nothing written.
 func TestGuardRouteChanged(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		p, _ := newPool(t, e, mem.New(), Config{})
 		root := claimed(t, p, "a")
 		route := func(op string, row map[string]any) {
 			body := dagcbor.MustEncode(map[string]any{"op": op, "row": row})
-			if c := commitSigned(t, p, "a", signedReq(t, root, "/kernel/route", body)); committed(c) == nil {
-				t.Fatalf("route %s: %+v", op, c)
+			if c := commitSigned(t, p, "a", signedReq(t, root, "/kernel/route", body)); !committed(c) {
+				t.Fatalf("route %s: %+v %s", op, c, bodyOf(c.Response))
 			}
 		}
 		for _, tc := range []struct {
@@ -369,7 +348,7 @@ func TestGuardRouteChanged(t *testing.T) {
 				t.Fatalf("%s: %+v %v", tc.path, c, err)
 			}
 			if ref := refusedOf(c); ref == nil || ref["status"] != tc.status {
-				t.Fatalf("%s: %+v", tc.path, c)
+				t.Fatalf("%s: %+v %s", tc.path, c, bodyOf(c.Response))
 			}
 			if logLen(t, p, "a") != n {
 				t.Fatalf("%s: written", tc.path)
@@ -378,17 +357,17 @@ func TestGuardRouteChanged(t *testing.T) {
 	})
 }
 
-// 2b-2: what a check read of the route table is the whole table — a change to ANY row between a
-// check and its commit fails it (one rerun; the rerun passes and commits); a route command that changes
-// nothing (the same row added again) changes nothing a check read: no rerun.
+// 2b-2: what a pass read of the route table is the whole table — a change to ANY row between a
+// pass and its write fails it (one rerun; the rerun passes and writes); a route command that changes
+// nothing (the same row added again) changes nothing a pass read: no rerun.
 func TestGuardAnyRouteChange(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		p, _ := newPool(t, e, mem.New(), Config{})
 		root := claimed(t, p, "a")
 		route := func(op string, row map[string]any) {
 			body := dagcbor.MustEncode(map[string]any{"op": op, "row": row})
-			if c := commitSigned(t, p, "a", signedReq(t, root, "/kernel/route", body)); committed(c) == nil {
-				t.Fatalf("route %s: %+v", op, c)
+			if c := commitSigned(t, p, "a", signedReq(t, root, "/kernel/route", body)); !committed(c) {
+				t.Fatalf("route %s: %+v %s", op, c, bodyOf(c.Response))
 			}
 		}
 		elsewhere := map[string]any{"kind": "request", "path": "/elsewhere", "role": "user", "handler": "next.main.handle"}
@@ -396,65 +375,73 @@ func TestGuardAnyRouteChange(t *testing.T) {
 		r := checkOn(t, p, "a", arr)
 		route("add", elsewhere)
 		c, err := commitOn(t, p, "a", arr, r)
-		if err != nil || c.Reruns != 1 || committed(c) == nil {
+		if err != nil || c.Reruns != 1 || !committed(c) {
 			t.Fatalf("another row added: %+v %v", c, err)
 		}
 		arr = signedReq(t, newKey(t), "/user", nil)
 		r = checkOn(t, p, "a", arr)
 		route("add", elsewhere)
 		c, err = commitOn(t, p, "a", arr, r)
-		if err != nil || c.Reruns != 0 || committed(c) == nil {
+		if err != nil || c.Reruns != 0 || !committed(c) {
 			t.Fatalf("a route command that changes nothing: %+v %v", c, err)
 		}
 	})
 }
 
-// 2b-2 ("the installed programs, heads"): a check that resolved an app's function read the app's
-// install. The app reinstalled (root's `head` moving `next/app` to another record) between the check
-// and its commit: one rerun, which passes and commits. The install set again to the record it names
-// changes nothing a check read: no rerun.
+// 2b-2 ("the installed programs, heads"): a pass that resolved an app's function read the app's
+// install. The app reinstalled (root's `head` moving `next/app` to another record) between the pass
+// and its write: one rerun, which passes and writes. The install set again to the record it names
+// changes nothing a pass read: no rerun.
 func TestGuardAppReinstalled(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		p, _ := newPool(t, e, mem.New(), Config{})
-		ps := makeInstanceWith(t, p, "a", guardRows)
+		makeInstanceWith(t, p, "a", guardRows)
 		root := newKey(t)
-		if c := commitSigned(t, p, "a", signedReq(t, root, "/claim", nil)); committed(c) == nil {
+		if c := commitSigned(t, p, "a", signedReq(t, root, "/claim", nil)); !committed(c) {
 			t.Fatalf("the claim: %+v", c)
 		}
+		// v2: the installed app record with one field more, put into the instance's store (the
+		// test's own block; the kernel's `put` op is gone).
 		var v2 cid.Cid
 		if err := p.Job(context.Background(), "a", func(w *Writer) error {
-			v2 = ok(t)(w.Op("put", map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": ps.next}, "description": "v2"})).(cid.Cid)
-			return nil
+			app := readMap(t, w.st, latestOn(t, w.st, "kernel/head/next/app").Record)
+			app["description"] = "v2"
+			b := dagcbor.MustEncode(app)
+			var err error
+			if v2, err = (cid.V1Builder{Codec: cid.DagCBOR, MhType: 0x12}).Sum(b); err != nil {
+				return err
+			}
+			return w.st.Put(v2.Bytes(), b)
 		}); err != nil {
 			t.Fatal(err)
 		}
 		install := func() {
 			body := dagcbor.MustEncode(map[string]any{"name": "next/app", "tree": v2})
-			if c := commitSigned(t, p, "a", signedReq(t, root, "/kernel/head", body)); committed(c) == nil {
-				t.Fatalf("head: %+v", c)
+			if c := commitSigned(t, p, "a", signedReq(t, root, "/kernel/head", body)); !committed(c) {
+				t.Fatalf("head: %+v %s", c, bodyOf(c.Response))
 			}
 		}
 		arr := request("/c", []byte("reinstalled"))
 		r := checkOn(t, p, "a", arr)
 		install()
 		c, err := commitOn(t, p, "a", arr, r)
-		if err != nil || c.Reruns != 1 || committed(c) == nil {
+		if err != nil || c.Reruns != 1 || !committed(c) {
 			t.Fatalf("reinstalled: %+v %v", c, err)
 		}
 		arr = request("/c", []byte("set again"))
 		r = checkOn(t, p, "a", arr)
 		install()
 		c, err = commitOn(t, p, "a", arr, r)
-		if err != nil || c.Reruns != 0 || committed(c) == nil {
+		if err != nil || c.Reruns != 0 || !committed(c) {
 			t.Fatalf("set again: %+v %v", c, err)
 		}
 	})
 }
 
-// 2b-2 and P5: two identical signed requests racing (both checked before either is written): one
-// admitted; the other is refused at its COMMIT by the log's own duplicate check (409
-// "duplicate-envelope"), which runs before the store reads the conditions again; nothing written.
-// Checked again, the kernel's ERR_REPLAYED.
+// 2b-2, P5 and D-5/D-10: two identical signed requests racing (both passed before either is
+// written): one admitted; the other's write is refused (its read of the request's unique fact
+// changed) and its call again answers 409 ERR_REPLAYED (one rerun); nothing written. Passed again,
+// the same ERR_REPLAYED at the view pass.
 func TestGuardIdenticalSignedRacing(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -462,7 +449,7 @@ func TestGuardIdenticalSignedRacing(t *testing.T) {
 			claimed(t, p, "a")
 			arr := signedReq(t, newKey(t), "/user", []byte("once"))
 			r1, r2 := checkOn(t, p, "a", arr), checkOn(t, p, "a", arr)
-			if c, err := commitOn(t, p, "a", arr, r1); err != nil || committed(c) == nil {
+			if c, err := commitOn(t, p, "a", arr, r1); err != nil || !committed(c) {
 				t.Fatalf("%+v %v", c, err)
 			}
 			n := logLen(t, p, "a")
@@ -471,17 +458,13 @@ func TestGuardIdenticalSignedRacing(t *testing.T) {
 				t.Fatal(err)
 			}
 			ref := refusedOf(c)
-			if ref == nil || ref["status"] != int64(409) || ref["code"] != "duplicate-envelope" || c.Reruns != 0 {
+			if ref == nil || ref["status"] != int64(409) || ref["code"] != "ERR_REPLAYED" || c.Reruns != 1 {
 				t.Fatalf("%+v %v", c, ref)
 			}
 			if logLen(t, p, "a") != n {
 				t.Fatal("the duplicate was written")
 			}
-			var again kernel.Reply
-			if err := p.View(context.Background(), "a", func(v *Call) (err error) { again, err = v.Check(arr); return err }); err != nil {
-				t.Fatal(err)
-			}
-			if ref := refusalIn(asMap(t, ok(t)(again, nil))); ref["code"] != "ERR_REPLAYED" {
+			if ref := refusalOf(passOn(t, p, "a", arr).Response); ref["code"] != "ERR_REPLAYED" {
 				t.Fatalf("%v", ref)
 			}
 		})
@@ -489,8 +472,8 @@ func TestGuardIdenticalSignedRacing(t *testing.T) {
 }
 
 // 2b-2, one step at a time: a second claim that arrives after the first claim's step landed (root
-// granted, the claim row removed) is refused at CHECK — the row is gone (404 ERR_NOT_FOUND) — and
-// nothing is written. (Two claims admitted before either step runs: the claim step decides,
+// granted, the claim row removed) is refused at its view pass — the row is gone (404 ERR_NOT_FOUND)
+// — and nothing is written. (Two claims admitted before either step runs: the claim step decides,
 // kernel-zig runtime_test "plan-ka-onestep 9"; no raced claim test here.)
 func TestGuardSecondClaimRefused(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -503,17 +486,10 @@ func TestGuardSecondClaimRefused(t *testing.T) {
 				t.Fatalf("the first claim: %v", ax)
 			}
 			n := logLen(t, p, "a")
-			var r kernel.Reply
-			if err := p.View(context.Background(), "a", func(c *Call) (err error) {
-				r, err = c.Check(signedReq(t, newKey(t), "/claim", nil))
-				return err
-			}); err != nil {
-				t.Fatal(err)
-			}
-			v, err := r.Value()
-			ref := refusalIn(asMap(t, v))
-			if err != nil || ref == nil || ref["status"] != int64(404) || ref["code"] != "ERR_NOT_FOUND" {
-				t.Fatalf("the second claim's CHECK: %v %v", v, err)
+			r := passOn(t, p, "a", signedReq(t, newKey(t), "/claim", nil))
+			ref := refusalOf(r.Response)
+			if r.Step != nil || ref == nil || ref["status"] != int64(404) || ref["code"] != "ERR_NOT_FOUND" {
+				t.Fatalf("the second claim's pass: %+v %v", r.Out, ref)
 			}
 			if logLen(t, p, "a") != n {
 				t.Fatal("the second claim was written")
@@ -523,11 +499,11 @@ func TestGuardSecondClaimRefused(t *testing.T) {
 }
 
 // 2b-2 and G2/G3 (kernel-app stage 4): two writers on one instance (below the pool's queue), each
-// checking its request on itself at the same state: both land at once, no rerun (they read nothing
-// of each other: there is no slot), each handler ran once by its due call on its writer (step lines: three commits, three times a
-// plain commit's; one emit each), the admitting steps in commit order (the first's parent the
-// newest step before it), every arrival processed in both writers (each reads the store as it
-// holds it) and on a view; the first writer then goes on past the second.
+// passing its request on itself at the same state: both land at once, no rerun (they read nothing
+// of each other), each handler ran once by its due call on its writer (step lines: three commits,
+// three times a plain commit's; one emit each), the admitting steps in commit order (the first's
+// parent the newest step before it), every arrival processed in both writers (each reads the store
+// as it holds it) and on a view; the first writer then goes on past the second.
 func TestGuardTwoWritersOneState(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -540,28 +516,28 @@ func TestGuardTwoWritersOneState(t *testing.T) {
 			n, tip := logLen(t, p, "a"), tipOn(t, p, "a")
 			emits := len(rec.emits("a"))
 			var ea, eb, e3 cid.Cid
-			below(t, p, "a", func(kca *call, a *Writer) {
-				below(t, p, "a", func(kcb *call, b *Writer) {
+			below(t, p, "a", func(a *Writer) {
+				below(t, p, "a", func(b *Writer) {
 					xa, xb := request("/ping", []byte("a")), request("/ping", []byte("b"))
 					ra, rb := checkW(t, a, xa), checkW(t, b, xb)
-					ca := landW(t, kca, a, xa, ra)
-					cb := landW(t, kcb, b, xb, rb)
+					ca := landW(t, a, xa, ra)
+					cb := landW(t, b, xb, rb)
 					if ca.Reruns != 0 || cb.Reruns != 0 {
 						t.Fatalf("reruns %d/%d", ca.Reruns, cb.Reruns)
 					}
 					ea, eb = threadOf(ca), threadOf(cb)
 					// each writer reads the store as it holds it (no pointer of its own): both see both
-					if processedOf(t, a) != n+2 || processedOf(t, b) != n+2 {
-						t.Fatalf("processed %d, %d", processedOf(t, a), processedOf(t, b))
+					if processedOf(t, a.st) != n+2 || processedOf(t, b.st) != n+2 {
+						t.Fatalf("processed %d, %d", processedOf(t, a.st), processedOf(t, b.st))
 					}
 					x3 := request("/ping", []byte("a3"))
-					c3 := landW(t, kca, a, x3, checkW(t, a, x3))
+					c3 := landW(t, a, x3, checkW(t, a, x3))
 					if c3.Reruns != 0 {
 						t.Fatalf("%+v", c3)
 					}
 					e3 = threadOf(c3)
-					if processedOf(t, a) != n+3 {
-						t.Fatalf("processed %d", processedOf(t, a))
+					if processedOf(t, a.st) != n+3 {
+						t.Fatalf("processed %d", processedOf(t, a.st))
 					}
 				})
 			})
@@ -587,15 +563,15 @@ func TestGuardTwoWritersOneState(t *testing.T) {
 	})
 }
 
-// 2b-2 (kernel-app stage 4): a writer stale across several foreign commits: its COMMIT lands at
-// once, after the last (its admitting step's parent the newest step), its handler run once, no
-// check again.
+// 2b-2 (kernel-app stage 4): a writer stale across several foreign writes: its write lands at once,
+// after the last (its admitting step's parent the newest step), its handler run once, no call
+// again.
 func TestGuardStaleWriter(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			p, rec := newPool(t, e, s, Config{})
 			makeInstance(t, p, "a")
-			below(t, p, "a", func(kc *call, w *Writer) {
+			below(t, p, "a", func(w *Writer) {
 				x := request("/ping", []byte("late"))
 				r := checkW(t, w, x)
 				for i := 0; i < 3; i++ {
@@ -609,8 +585,8 @@ func TestGuardStaleWriter(t *testing.T) {
 				if !prevOf(t, p, "a", threadOf(c)).Equals(last) || logLen(t, p, "a") != n+1 {
 					t.Fatal("not after the last foreign step")
 				}
-				if d := dueW(t, kc, threadOf(c)); d["stepped"] != true { // its handler: its due call
-					t.Fatalf("%v", d)
+				if d := dueW(t, w, threadOf(c)); !d.Stepped { // its handler: its due call
+					t.Fatalf("%+v", d)
 				}
 				if len(rec.emits("a")) != emits+1 || processed(t, p, "a") != n+1 {
 					t.Fatalf("%d emits, processed %d", len(rec.emits("a"))-emits, processed(t, p, "a"))
@@ -620,39 +596,28 @@ func TestGuardStaleWriter(t *testing.T) {
 	})
 }
 
-// G3: two due calls for one entry's thread (committed, its handler not yet run; the due service's
-// calls): both writers open
-// at the same position; the first's due call processes it (one write, one emit); the second finds
-// nothing due (its write reads the thread's newest step, the first's: plan-ka-stage3 B.7 — had it
-// read before the first landed, that read changed and its write is refused): nothing written
-// (the store's keys unchanged), no fact reported; it took in the new position and goes on (its next
-// commit lands after the newest step).
+// G3: two due calls for one entry's thread (written, its handler not yet run; the due service's
+// calls) on two writers: the first's due call processes it (one write, one emit); the second finds
+// nothing due (its call reads the thread's newest step, the first's: plan-ka-stage3 B.7 — had it
+// read before the first landed, that read changed and its write is refused): nothing written (the
+// store's keys unchanged), no fact reported; its next write lands after the newest step.
 func TestGuardTwoProcessors(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			f := &faulty{Engine: s}
 			p, rec := newPool(t, e, f, Config{})
 			makeInstance(t, p, "a")
-			// The COMMIT alone: the thread is due.
+			// The admitting step alone: the thread is due.
 			var th cid.Cid
-			below(t, p, "a", func(c *call, w *Writer) {
-				ready, err := readyIn(checkW(t, w, request("/ping", nil)))
-				if err != nil {
-					t.Fatal(err)
-				}
-				r, err := c.frame(false, func() (kernel.Reply, error) { return c.k.Commit(ready) })
-				if err != nil || r.Error != "" {
-					t.Fatalf("%v %q", err, r.Error)
-				}
-				th = threadOf(Committed{Reply: r})
+			below(t, p, "a", func(w *Writer) {
+				th = threadOf(enterW(t, w, request("/ping", nil)))
 			})
 			n := logLen(t, p, "a")
 			emits := len(rec.emits("a"))
 			var saves atomic.Int32
-			start := func(c *call) { dueW(t, c, th) }
-			below(t, p, "a", func(cb *call, _ *Writer) {
-				below(t, p, "a", func(cc *call, wc *Writer) {
-					start(cb)
+			below(t, p, "a", func(wb *Writer) {
+				below(t, p, "a", func(wc *Writer) {
+					dueW(t, wb, th)
 					if len(rec.emits("a")) != emits+1 || processed(t, p, "a") != n {
 						t.Fatalf("the first processor: %d emits, processed %d", len(rec.emits("a"))-emits, processed(t, p, "a"))
 					}
@@ -663,7 +628,9 @@ func TestGuardTwoProcessors(t *testing.T) {
 						}
 						return nil
 					}, nil)
-					start(cc)
+					if d := dueW(t, wc, th); d.Stepped {
+						t.Fatalf("the second processor stepped: %+v", d)
+					}
 					f.set(nil, nil)
 					if saves.Load() > 1 || dump(t, s, "a") != keys {
 						t.Fatalf("the second processor: %d saves, keys changed %v", saves.Load(), dump(t, s, "a") != keys)
@@ -671,12 +638,12 @@ func TestGuardTwoProcessors(t *testing.T) {
 					if len(rec.emits("a")) != emits+1 {
 						t.Fatal("the second processor saved a fact")
 					}
-					if got := processedOf(t, wc); got != n {
+					if got := processedOf(t, wc.st); got != n {
 						t.Fatalf("processed %d", got)
 					}
 					tip := tipOn(t, p, "a")
 					x := request("/c", nil)
-					c := landW(t, cc, wc, x, checkW(t, wc, x))
+					c := landW(t, wc, x, checkW(t, wc, x))
 					if c.Reruns != 0 || !prevOf(t, p, "a", threadOf(c)).Equals(tip) {
 						t.Fatalf("%+v", c)
 					}
@@ -690,11 +657,11 @@ func TestGuardTwoProcessors(t *testing.T) {
 }
 
 // Kernel-app stage 3, A.9 3: two requests' steps interleave, each handler's step lands exactly once.
-// Two writers at one position: A's COMMIT lands (its handler not run); B's COMMIT, on the other
+// Two writers at one state: A's admitting step lands (its handler not run); B's, on the other
 // writer, lands at once (no rerun) and B's handler's due call on B's writer runs it; then A's
 // handler's due call on A's writer runs A's handler (B's steps changed nothing it read; its step
-// takes the next tick). Each thread: its commit step and its handler's, once;
-// each handler's fact stated once; a due call again for either writes nothing.
+// takes the next tick). Each thread: its commit step and its handler's, once; each handler's fact
+// stated once; a due call again for either writes nothing.
 func TestInterleavedHandlersOnce(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -702,30 +669,22 @@ func TestInterleavedHandlersOnce(t *testing.T) {
 			makeInstance(t, p, "a")
 			emits, before := len(rec.emits("a")), len(rec.of("a"))
 			var ta, tb cid.Cid
-			below(t, p, "a", func(ca *call, wa *Writer) {
-				below(t, p, "a", func(cbk *call, wb *Writer) {
+			below(t, p, "a", func(wa *Writer) {
+				below(t, p, "a", func(wb *Writer) {
 					xa, xb := request("/ping", []byte("A")), request("/ping", []byte("B"))
 					ra, rb := checkW(t, wa, xa), checkW(t, wb, xb)
-					ready, err := readyIn(ra)
-					if err != nil {
-						t.Fatal(err)
-					}
-					r, err := ca.frame(false, func() (kernel.Reply, error) { return ca.k.Commit(ready) })
-					if err != nil || r.Error != "" {
-						t.Fatalf("%v %q", err, r.Error)
-					}
-					ta = threadOf(Committed{Reply: r})
-					cb := landW(t, cbk, wb, xb, rb)
+					ta = threadOf(commitW(t, wa, xa, ra))
+					cb := landW(t, wb, xb, rb)
 					if cb.Reruns != 0 {
 						t.Fatalf("%+v", cb)
 					}
 					tb = threadOf(cb)
-					if d := dueW(t, ca, ta); d["stepped"] != true || d["state"] != "finished" {
-						t.Fatalf("A's handler: %v", d)
+					if d := dueW(t, wa, ta); !d.Stepped || !endedOn(t, p, "a", ta) {
+						t.Fatalf("A's handler: %+v", d)
 					}
 					for _, th := range []cid.Cid{ta, tb} {
-						if d := dueW(t, ca, th); d["stepped"] != false {
-							t.Fatalf("again: %v", d)
+						if d := dueW(t, wa, th); d.Stepped {
+							t.Fatalf("again: %+v", d)
 						}
 					}
 				})
@@ -756,9 +715,9 @@ func (c *countingChain) Check(ctx context.Context, v []byte, pending *store.Chai
 	return c.Chain.Check(ctx, v, pending)
 }
 
-// 2b-2 and P6 (kernel-app stage 4): another writer's COMMIT alone does NOT run the check again. Two
-// submits of two transactions on one instance, each checked on its own writer at the same state (two
-// checks ran kernel.beef); the second written after the first, at once — no rerun, no third check;
+// 2b-2 and P6 (kernel-app stage 4): another writer's write alone does NOT run the call again. Two
+// submits of two transactions on one instance, each passed on its own writer at the same state (two
+// passes ran kernel.beef); the second written after the first, at once — no rerun, no third check;
 // both on the chain.
 func TestGuardNoCheckAgain(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -768,16 +727,16 @@ func TestGuardNoCheckAgain(t *testing.T) {
 			bootTxstatus(t, p, s, "ts")
 			a, b := ch.Spend(fund, 0, 900, nil), ch.Spend(fund, 1, 900, nil)
 			xa, xb := request("/txstatus/submit", chaintest.BEEF(t, a)), request("/txstatus/submit", chaintest.BEEF(t, b))
-			below(t, p, "ts", func(_ *call, wb *Writer) {
+			below(t, p, "ts", func(wb *Writer) {
 				rb := checkW(t, wb, xb)
-				below(t, p, "ts", func(_ *call, wa *Writer) {
+				below(t, p, "ts", func(wa *Writer) {
 					if c := commitW(t, wa, xa, checkW(t, wa, xa)); c.Reruns != 0 {
 						t.Fatalf("%+v", c)
 					}
 				})
 				asked := cc.asked.Load()
 				if asked != 2 {
-					t.Fatalf("the chain asked %d times by two checks", asked)
+					t.Fatalf("the chain asked %d times by two passes", asked)
 				}
 				c := commitW(t, wb, xb, rb)
 				if c.Reruns != 0 || cc.asked.Load() != asked {
@@ -794,7 +753,8 @@ func TestGuardNoCheckAgain(t *testing.T) {
 // Kernel-app stage 4 (§4.3 1): an instance runs from its first step alone. Made from its image (one
 // write), its set holds the first step's fact keys and the index's format key, nothing else: no
 // pointer, no log; one step, tick 1, no parent, method kernel.genesis. A request then round-trips
-// (CHECK, COMMIT, its due call) and answers; its admitting step lands at tick 2 after the first.
+// (its view pass, its job, its due call) and answers; its admitting step lands at tick 2 after the
+// first.
 func TestRunsFromFirstStepAlone(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -825,25 +785,16 @@ func TestRunsFromFirstStepAlone(t *testing.T) {
 				t.Fatalf("%d format keys", format)
 			}
 			first := tipOn(t, p, "a")
-			if err := p.View(context.Background(), "a", func(c *Call) error {
-				rows := ok(t)(c.Op("events", map[string]any{"name": "kernel/step"})).([]any)
-				st := asMap(t, asMap(t, rows[0])["record"])
-				if _, has := st["parent"]; len(rows) != 1 || has || asMap(t, ok(t)(c.Op("get", st["kernel"])))["method"] != "kernel.genesis" {
-					t.Fatalf("the first step: %d steps, %v", len(rows), st)
+			onView(t, p, "a", func(v store.View) {
+				steps := versionsOf(t, v, store.StepFact)
+				st := readMap(t, v, steps[0].Record)
+				if _, has := st["parent"]; len(steps) != 1 || has || kernelPartOf(t, v, st)["method"] != "kernel.genesis" {
+					t.Fatalf("the first step: %d steps, %v", len(steps), st)
 				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
+			})
 			c := commit(t, p, "a", "/ping")
-			if err := p.View(context.Background(), "a", func(v *Call) error {
-				a, _ := asMap(t, ok(t)(v.Op("answer", threadOf(c))))["answer"].(map[string]any)
-				if a["status"] != int64(200) {
-					t.Fatalf("the request's answer: %v", a)
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
+			if a, _ := answerOf(t, p, "a", threadOf(c))["answer"].(map[string]any); a["status"] != int64(200) {
+				t.Fatalf("the request's answer: %v", a)
 			}
 			if tickOf(t, p, "a", threadOf(c)) != 2 || !prevOf(t, p, "a", threadOf(c)).Equals(first) {
 				t.Fatal("the request's admitting step is not right after the first step")
@@ -853,9 +804,10 @@ func TestRunsFromFirstStepAlone(t *testing.T) {
 	})
 }
 
-// One step at a time (plan-ka-onestep 4): a request is not behind another's handler. A's COMMIT job
-// returns with A's thread due (no answer: its handler has not run); B's COMMIT job then lands while
-// A's handler is still not run. The due service's calls (runDue), each a job of its own, run both
+// One step at a time (plan-ka-onestep 4; plan-ka-stage5 7.2 New 10): a request is not behind
+// another's handler. A's Pool.Enter returns with A's thread due (no answer: its handler has not
+// run); B's Pool.Enter then writes B's admitting step while A's handler is still not run (the test
+// holds the due calls). The due service's calls (runDue), each a job of its own, then run both
 // handlers, A's first (its thread told first); both are answered; each thread has its commit step
 // and its handler's step, once.
 func TestRequestNotBehindHandler(t *testing.T) {
@@ -867,16 +819,16 @@ func TestRequestNotBehindHandler(t *testing.T) {
 				t.Fatal(err)
 			}
 			x, y := request("/ping", []byte("A")), request("/ping", []byte("B"))
-			ca, err := commitOn(t, p, "a", x, checkOn(t, p, "a", x))
-			if err != nil || committed(ca) == nil || ca.Reruns != 0 {
+			ca, err := enter(t, p, "a", x)
+			if err != nil || !committed(ca) || !ca.Wrote || ca.Reruns != 0 {
 				t.Fatalf("A: %+v %v", ca, err)
 			}
 			ta := threadOf(ca)
 			if a := answerOf(t, p, "a", ta)["answer"]; a != nil {
-				t.Fatalf("A answered at its COMMIT: %v", a)
+				t.Fatalf("A answered at its admission: %v", a)
 			}
-			cb, err := commitOn(t, p, "a", y, checkOn(t, p, "a", y))
-			if err != nil || committed(cb) == nil || cb.Reruns != 0 {
+			cb, err := enter(t, p, "a", y)
+			if err != nil || !committed(cb) || !cb.Wrote || cb.Reruns != 0 {
 				t.Fatalf("B: %+v %v", cb, err)
 			}
 			tb := threadOf(cb)
@@ -906,17 +858,13 @@ func TestRequestNotBehindHandler(t *testing.T) {
 func handlerTick(t testing.TB, p *Pool, h string, th cid.Cid) int64 {
 	t.Helper()
 	var ticks []int64
-	if err := p.View(context.Background(), h, func(c *Call) error {
-		for _, x := range ok(t)(c.Op("events", map[string]any{"name": ThreadFacts + th.String()})).([]any) {
-			v := asMap(t, asMap(t, x)["version"])
-			if v["i"] == int64(0) {
-				ticks = append(ticks, v["tick"].(int64))
+	onView(t, p, h, func(v store.View) {
+		for _, f := range versionsOf(t, v, ThreadFacts+th.String()) {
+			if f.I == 0 {
+				ticks = append(ticks, f.Tick)
 			}
 		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	if len(ticks) != 2 {
 		t.Fatalf("thread %s: %d steps", th, len(ticks))
 	}
@@ -924,11 +872,11 @@ func handlerTick(t testing.TB, p *Pool, h string, th cid.Cid) int64 {
 }
 
 // One step at a time, two writers on one store with no shared queue (below): two /spend are
-// admitted; on two writers opened at the same position, B's handler's due call reads next/spent
-// absent, and A's handler's due call lands before B's write (next/spent written, 200); B's write is
-// refused because a read it holds changed (the due batch opens before the step runs: the step's reads are held at its
-// write) — not by any queue. The kernel runs that one call again on the store as it holds it: B
-// answers 409 {code: ERR_SPENT}. next/spent written once; each thread's handler step once.
+// admitted; on two writers, B's handler's due call reads next/spent absent, and A's handler's due
+// call lands before B's write (next/spent written, 200); B's write is refused because a read it
+// holds changed (the step's reads are held at its write) — not by any queue. The host calls again,
+// the same arrival and time, on the store as it holds it: B answers 409 {code: ERR_SPENT}, written
+// as B's ending step. next/spent written once; each thread's handler step once.
 func TestSpendRaceTwoWriters(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -939,19 +887,19 @@ func TestSpendRaceTwoWriters(t *testing.T) {
 				t.Fatal(err)
 			}
 			x, y := request("/spend", []byte("x")), request("/spend", []byte("y"))
-			cx, err := commitOn(t, p, "a", x, checkOn(t, p, "a", x))
-			if err != nil || committed(cx) == nil {
+			cx, err := enter(t, p, "a", x)
+			if err != nil || !committed(cx) || !cx.Wrote {
 				t.Fatalf("%+v %v", cx, err)
 			}
-			cy, err := commitOn(t, p, "a", y, checkOn(t, p, "a", y))
-			if err != nil || committed(cy) == nil || cy.Reruns != 0 {
+			cy, err := enter(t, p, "a", y)
+			if err != nil || !committed(cy) || !cy.Wrote || cy.Reruns != 0 {
 				t.Fatalf("%+v %v", cy, err)
 			}
 			tx, ty := threadOf(cx), threadOf(cy)
-			below(t, p, "a", func(ca *call, _ *Writer) {
-				below(t, p, "a", func(cb *call, _ *Writer) {
-					// B's handler step runs on cb and reads next/spent absent; just before its write,
-					// A's handler's due call lands on ca (writes next/spent).
+			below(t, p, "a", func(wa *Writer) {
+				below(t, p, "a", func(wb *Writer) {
+					// B's handler step runs on wb and reads next/spent absent; just before its write,
+					// A's handler's due call lands on wa (writes next/spent).
 					from := ws.count()
 					fired := false
 					ws.setBefore(func(set string) {
@@ -959,12 +907,12 @@ func TestSpendRaceTwoWriters(t *testing.T) {
 							return
 						}
 						fired = true
-						if d := dueW(t, ca, tx); d["stepped"] != true || d["state"] != "finished" {
-							t.Fatalf("A's handler: %v", d)
+						if d := dueW(t, wa, tx); !d.Stepped || !endedOn(t, p, "a", tx) {
+							t.Fatalf("A's handler: %+v", d)
 						}
 					})
-					if d := dueW(t, cb, ty); d["stepped"] != true || d["state"] != "finished" {
-						t.Fatalf("B's handler: %v", d)
+					if d := dueW(t, wb, ty); !d.Stepped || !endedOn(t, p, "a", ty) {
+						t.Fatalf("B's handler: %+v", d)
 					}
 					ws.setBefore(nil)
 					// A's write; B's, refused on its read of next/spent; B's again, landed.

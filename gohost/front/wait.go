@@ -142,7 +142,7 @@ func (f *Front) await(ctx, client context.Context, w http.ResponseWriter, h stri
 // answered (true).
 func (f *Front) answered(ctx, client context.Context, w http.ResponseWriter, h string, thread cid.Cid) bool {
 	var ans map[string]any
-	err := f.o.Pool.Read(ctx, h, func(v store.View) error {
+	err := f.o.Pool.View(ctx, h, func(v store.View) error {
 		st, ok, err := store.ThreadStep(v, thread)
 		if err != nil || !ok || !st.Ended || !st.Client.Defined() {
 			return err

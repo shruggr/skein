@@ -3,6 +3,7 @@ package boot
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,7 +11,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
@@ -26,6 +26,16 @@ func refusal(t testing.TB, err error) string {
 		t.Fatalf("not a kernel refusal: %v", err)
 	}
 	return ref.Text
+}
+
+// refusalBody: a kernel refusal's JSON body {"status":"error","code","description"}: code, description.
+func refusalBody(t testing.TB, err error) (string, string) {
+	t.Helper()
+	var b struct{ Status, Code, Description string }
+	if txt := refusal(t, err); json.Unmarshal([]byte(txt), &b) != nil || b.Status != "error" {
+		t.Fatalf("not a refusal body: %q", txt)
+	}
+	return b.Code, b.Description
 }
 
 // The chain fixture app and an overlay, made from folders: their apps and rows; the record is the
@@ -68,32 +78,19 @@ func TestTxstatusAndOverlay(t *testing.T) {
 			if err := s.ScanRecords([]byte{'i'}, func(k, _ []byte) error { return errors.New("a host record " + string(k)) }); err != nil {
 				t.Error(err)
 			}
-			if err := p.Job(bg, "ov1", func(w *pool.Writer) error {
-				// its one entry (the genesis) processed: the latest kernel/step (the genesis's own) ends
-				// done, nothing due
-				r, err := w.Op("events", map[string]any{"name": "kernel/step", "latest": true})
+			if err := p.View(bg, "ov1", func(v store.View) error {
+				// its one step (the first) settled: the latest kernel/step (the first's own) ends done,
+				// nothing due
+				f, ok, err := store.Latest(v, store.StepFact)
+				if err != nil || !ok {
+					t.Fatalf("no kernel/step: %v", err)
+				}
+				st, err := store.ReadStep(v, f.Record)
 				if err != nil {
 					return err
 				}
-				v, err := r.Value()
-				if err != nil {
-					return err
-				}
-				rows, _ := v.([]any)
-				if len(rows) != 1 {
-					t.Fatalf("%v", v)
-				}
-				st, _ := rows[0].(map[string]any)["record"].(map[string]any)
-				k, err := w.Op("get", st["kernel"])
-				if err != nil {
-					return err
-				}
-				kv, err := k.Value()
-				if err != nil {
-					return err
-				}
-				rec, _ := kv.(map[string]any)
-				if end, _ := rec["end"].(map[string]any); end["done"] == nil || rec["method"] != "kernel.genesis" || st["ended"] != true {
+				rec := getMap(t, v, st.Kernel)
+				if end, _ := rec["end"].(map[string]any); end["done"] == nil || rec["method"] != "kernel.genesis" || !st.Ended {
 					t.Errorf("%v", rec)
 				}
 				return nil
@@ -177,8 +174,9 @@ func TestHandlesRefusedByTheKernel(t *testing.T) {
 		for _, h := range []string{"a b", "a\tb", "x/y", "boot/abc", "host/chain", "w&x+y%=#"} {
 			_, err := m.Create(bg, h, l.ts)
 			want := `handle "` + strings.ReplaceAll(h, "\t", `\t`) + `": one or more of ASCII letters, digits, -, _ and .`
-			if txt := refusal(t, err); txt != want {
-				t.Errorf("%q: %q, want %q", h, txt, want)
+			// the refusal's text is the kernel's JSON body (plan-ka-stage5 D-11): its description is the rule's
+			if code, txt := refusalBody(t, err); code != "ERR_IMAGE" || txt != want {
+				t.Errorf("%q: %s %q, want %q", h, code, txt, want)
 			}
 		}
 		// the store's own name rule answers first for an empty handle (M4)
@@ -207,18 +205,17 @@ func TestExists(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Its self: the first step states the handle (kernel/handle), read where the genesis was.
-	var g any
-	if err := p.View(bg, "ov1", func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": "kernel/handle", "latest": true})
-		if err == nil {
-			g, err = r.Value()
+	if err := p.View(bg, "ov1", func(v store.View) error {
+		f, ok, err := store.Latest(v, "kernel/handle")
+		if err != nil || !ok {
+			t.Fatalf("no kernel/handle: %v", err)
 		}
-		return err
+		if g := getMap(t, v, f.Record); g["handle"] != "ov1" {
+			t.Fatal(g)
+		}
+		return nil
 	}); err != nil {
 		t.Fatal(err)
-	}
-	if rs, _ := g.([]any); len(rs) != 1 || rs[0].(map[string]any)["record"].(map[string]any)["handle"] != "ov1" {
-		t.Fatal(g)
 	}
 	if n := rows(t, p, "ov1"); n != 20 || in.Handle != "ov1" {
 		t.Errorf("%d rows", n)
@@ -271,8 +268,8 @@ func TestConcurrent(t *testing.T) {
 	}
 }
 
-// A boot whose write fails (format 14: a boot is one write): the kernel's text as given; nothing
-// written: not made.
+// A boot whose write fails (format 14: a boot is one write; plan-ka-stage5: the host writes the
+// kernel's answer): the store's failure as pool.ErrNotAppended; nothing written: not made.
 func TestFailedBoot(t *testing.T) {
 	eachStore(t, func(t *testing.T, base store.Engine) {
 		for _, n := range []int{1} {
@@ -282,8 +279,8 @@ func TestFailedBoot(t *testing.T) {
 			m, _, _ := newMaker(t, firstEngine(t), s)
 			l := newLayout(t, "")
 			_, err := m.Create(bg, h, l.ov)
-			if txt := refusal(t, err); !strings.HasPrefix(txt, "boot: ") {
-				t.Errorf("save %d: %q", n, txt)
+			if !errors.Is(err, pool.ErrNotAppended) {
+				t.Errorf("save %d: %v", n, err)
 			}
 			if hasState(t, s, h) {
 				t.Errorf("save %d: the set kept a step", n)
@@ -348,21 +345,21 @@ func TestIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var g map[string]any
-		if err := p.View(bg, h, func(c *pool.Call) error {
-			r, err := c.Op("get", in.Genesis)
-			if err != nil {
-				return err
+		var id []byte
+		if err := p.View(bg, h, func(v store.View) error {
+			// the instance's identity: its first step states it (kernel/identity, {key})
+			f, ok, err := store.Latest(v, "kernel/identity")
+			if err != nil || !ok {
+				t.Fatalf("no kernel/identity: %v", err)
 			}
-			g, err = dagcbor.Map(r.OK)
-			return err
+			id, _ = getMap(t, v, f.Record)["key"].([]byte)
+			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
 		pk, _ := k.Identity(h)
-		id, _ := g["identity"].([]byte)
-		if len(id) != 33 || !bytes.Equal(id, pk) {
-			t.Errorf("%s: genesis identity %x, key %x", h, id, pk)
+		if in.Handle != h || len(id) != 33 || !bytes.Equal(id, pk) {
+			t.Errorf("%s: identity %x, key %x", h, id, pk)
 		}
 		ids = append(ids, id)
 	}

@@ -3,7 +3,6 @@ package boot
 import (
 	"bytes"
 	"crypto/sha1"
-	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -18,7 +17,7 @@ import (
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 
-	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/dagcbor"
 )
 
 // FolderError: the walk could not take a folder (a symlink or another non-regular entry inside it,
@@ -27,9 +26,6 @@ import (
 type FolderError struct{ Path, Why string }
 
 func (e *FolderError) Error() string { return e.Path + ": " + e.Why }
-
-// ErrReadOnly: a write to the folder source (skein_boot only reads its source).
-var ErrReadOnly = errors.New("boot: the folder source is read-only")
 
 // Image: an image to boot from — the folder Root (a slash path, fs.ValidPath) of FS. An install entry
 // the kernel asks for is the folder the entry's text names, relative to Root (an absolute text: from
@@ -84,9 +80,9 @@ type file struct {
 	data []byte
 }
 
-// source is the store.Store handed to skein_boot as `src`: the walked folders' files as git blob
-// objects, read from their FS when the kernel asks for them. Nothing of it is ever written to the
-// database; the kernel copies into the new instance only the blobs it keeps.
+// source: the walked folders' files as git blob objects, read from their FS for the {image} call's
+// given side (given). Nothing of it is written by the host; the kernel puts into the new instance
+// only the blobs its plan names.
 type source struct {
 	mu    sync.Mutex
 	files map[string]file // by the CID's bytes
@@ -118,7 +114,7 @@ func (s *source) walk(im Image, root string) ([]any, error) {
 			return nil
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
-			return &FolderError{im.show(p), "a symbolic link (skein_boot takes regular files only)"}
+			return &FolderError{im.show(p), "a symbolic link (the boot takes regular files only)"}
 		}
 		if !d.Type().IsRegular() {
 			return &FolderError{im.show(p), "not a regular file"}
@@ -244,6 +240,36 @@ func (s *source) Get(c []byte) ([]byte, bool, error) {
 	return obj, true, nil
 }
 
+// given: the {image} call's given read side (pool.Pool.Image) — every walked file's git blob,
+// read now and checked against its CID (Get), and the boot input object, encoded — by CID bytes, and
+// the input object's CID.
+func (s *source) given(input map[string]any) (map[string][]byte, cid.Cid, error) {
+	b, err := dagcbor.Encode(input)
+	if err != nil {
+		return nil, cid.Undef, err
+	}
+	in, err := cid.Prefix{Version: 1, Codec: cid.DagCBOR, MhType: mh.SHA2_256, MhLength: -1}.Sum(b)
+	if err != nil {
+		return nil, cid.Undef, err
+	}
+	s.mu.Lock()
+	keys := make([]string, 0, len(s.files))
+	for k := range s.files {
+		keys = append(keys, k)
+	}
+	s.mu.Unlock()
+	out := make(map[string][]byte, len(keys)+1)
+	for _, k := range keys {
+		obj, _, err := s.Get([]byte(k))
+		if err != nil {
+			return nil, cid.Undef, err
+		}
+		out[k] = obj
+	}
+	out[string(in.Bytes())] = b
+	return out, in, nil
+}
+
 // Has: whether a walked file has this CID.
 func (s *source) Has(c []byte) (bool, error) {
 	s.mu.Lock()
@@ -251,13 +277,3 @@ func (s *source) Has(c []byte) (bool, error) {
 	_, ok := s.files[string(c)]
 	return ok, nil
 }
-
-func (s *source) Put([]byte, []byte) error { return ErrReadOnly }
-func (s *source) Begin() error             { return ErrReadOnly }
-func (s *source) Rollback() error          { return ErrReadOnly }
-func (s *source) Commit() error            { return ErrReadOnly }
-
-// The source holds no index keys (the boot reads only its blocks).
-func (s *source) Key([]byte) ([]byte, bool, error)                   { return nil, false, nil }
-func (s *source) Keys([]byte, []byte, int, bool) ([]store.KV, error) { return nil, nil }
-func (s *source) PutKey([]byte, []byte) error                        { return ErrReadOnly }

@@ -273,7 +273,7 @@ func TestCommit(t *testing.T) {
 		f := e.funded(2)
 		s := e.c.Spend(f, 0, 900, nil)
 		x := e.check("a", beefOf(t, s))
-		if _, ref := answerOf(x.reply); ref != nil {
+		if ref := refusedOf(x); ref != nil {
 			t.Fatalf("the check: %v", ref)
 		}
 		if len(e.broadcasts()) != 0 {
@@ -398,7 +398,7 @@ func TestModuleReadsAreNotChainRanges(t *testing.T) {
 		e.mustCommit("a", beefOf(t, f), f)
 		a, b := e.c.Spend(f, 0, 900, nil), e.c.Spend(f, 1, 900, nil)
 		x := e.check("a", beefOf(t, a))
-		for _, r := range x.reply.Reads {
+		for _, r := range x.e.Reads {
 			if r.Source == store.ChainSource {
 				t.Fatalf("a CHECK noted a chain read: %+v", r)
 			}
@@ -1076,7 +1076,7 @@ func TestValidatedCache(t *testing.T) {
 			t.Fatalf("the first check verified %v", verified)
 		}
 		x := e.check("x", beefOf(t, b))
-		if _, ref := answerOf(x.reply); ref != nil {
+		if ref := refusedOf(x); ref != nil {
 			t.Fatal(ref)
 		}
 		verified, asked, _ := e.sw.noted()

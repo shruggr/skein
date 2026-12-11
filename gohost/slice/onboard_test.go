@@ -40,8 +40,8 @@ import (
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/host"
-	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/tell"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
@@ -93,8 +93,8 @@ func TestOnboard(t *testing.T) {
 				continue
 			}
 			var row map[string]any
-			e.view(obHandle, func(c *pool.Call, ok func(kernel.Reply, error) any) {
-				row, _ = ok(c.Op("get", link)).(map[string]any)
+			e.view(obHandle, func(s store.View) {
+				row, _ = getIn(t, s, link).(map[string]any)
 			})
 			if row["path"] == "/account/register" {
 				regs++
@@ -105,8 +105,8 @@ func TestOnboard(t *testing.T) {
 		}
 		q := func(q map[string]any) []obRow {
 			var rows []obRow
-			e.view(obHandle, func(c *pool.Call, ok func(kernel.Reply, error) any) {
-				rows = obRows(t, ok(c.Op("events", q)))
+			e.view(obHandle, func(s store.View) {
+				rows = obRows(t, eventsIn(t, s, q))
 			})
 			return rows
 		}
@@ -130,20 +130,16 @@ func TestOnboard(t *testing.T) {
 func (e *env) signingThreads(h string) int {
 	e.t.Helper()
 	n := 0
-	e.view(h, func(c *pool.Call, ok func(kernel.Reply, error) any) {
+	e.view(h, func(s store.View) {
 		seen := map[cid.Cid]bool{}
-		for _, x := range ok(c.Op("events", map[string]any{"name": "kernel/step"})).([]any) {
+		for _, x := range eventsIn(e.t, s, map[string]any{"name": store.StepFact}) {
 			th, _ := x.(map[string]any)["record"].(map[string]any)["thread"].(cid.Cid)
 			if seen[th] {
 				continue
 			}
 			seen[th] = true
-			if r, err := c.Op("get", th); err == nil && r.Error == "" {
-				if v, err := r.Value(); err == nil {
-					if o, _ := v.(map[string]any); o["sign"] != nil {
-						n++
-					}
-				}
+			if o, _ := getIn(e.t, s, th).(map[string]any); o["sign"] != nil {
+				n++
 			}
 		}
 	})
@@ -207,17 +203,14 @@ func (o *obHold) hold() {
 	}
 	// Held: a view (no turn) reads the certificate facts: none stated yet.
 	var n int
-	err := h.Pool().View(context.Background(), o.handle, func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": cert})
-		if err != nil {
-			return err
+	err := h.Pool().View(context.Background(), o.handle, func(s store.View) error {
+		fs, err := store.Under(s, cert)
+		for _, f := range fs {
+			if f.Name == cert {
+				n++
+			}
 		}
-		v, err := r.Value()
-		if err != nil {
-			return err
-		}
-		n = len(v.([]any))
-		return nil
+		return err
 	})
 	if err == nil && n != 0 {
 		err = errors.New(cert + " was stated before the hold: the certificate was not held back")

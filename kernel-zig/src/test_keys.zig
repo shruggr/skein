@@ -3,7 +3,9 @@
 // dropped at rollback. Reads read the committed keys, never the batch. As the Go host's stores
 // (plan-ka-stage3 Part B): a read made while a batch is open is noted (`read`) and held at its
 // commit — another answer refuses the batch (error.ConditionLost); the commit SETTLES the step the
-// batch carries (`settle`, gohost/store/step.go Settle).
+// batch carries (`settle`, gohost/store/step.go Settle). Plan-ka-stage5: a call's noted reads can be
+// taken out of the batch (`takeHolds`) and held again at its write (`putHolds`), so a host makes
+// two passes before either writes.
 const std = @import("std");
 const cbor = @import("cbor");
 const index = @import("index.zig");
@@ -19,7 +21,7 @@ pub const Keys = struct {
     /// the commit (and by a backend at its pointer moves, `checkHolds`).
     holds: std.ArrayListUnmanaged(Hold) = .empty,
 
-    const Hold = struct { lo: []u8, hi: ?[]u8, limit: usize, reverse: bool, got: [][]u8 };
+    pub const Hold = struct { lo: []u8, hi: ?[]u8, limit: usize, reverse: bool, got: [][]u8 };
 
     pub fn init(gpa: std.mem.Allocator) Keys {
         return .{ .gpa = gpa, .committed = std.StringHashMap([]u8).init(gpa) };
@@ -50,6 +52,10 @@ pub const Keys = struct {
             b.deinit();
         }
         k.batch = null;
+        k.dropHolds();
+    }
+
+    fn dropHolds(k: *Keys) void {
         for (k.holds.items) |h| {
             k.gpa.free(h.lo);
             if (h.hi) |x| k.gpa.free(x);
@@ -136,6 +142,27 @@ pub const Keys = struct {
             if (rows.len != h.got.len) return error.ConditionLost;
             for (rows, h.got) |r, g| if (!std.mem.eql(u8, r.key, g)) return error.ConditionLost;
         }
+    }
+
+    /// A call's noted reads, detached from the open batch (plan-ka-stage5: a pass made now, written
+    /// later — the host keeps them with the call's out): copied into `a`, the batch's freed (the
+    /// batch stays open, holding none). Handed back at the write with `putHolds`.
+    pub fn takeHolds(k: *Keys, a: std.mem.Allocator) ![]Hold {
+        const out = try a.alloc(Hold, k.holds.items.len);
+        for (k.holds.items, out) |h, *o| o.* = try dupeHold(a, h);
+        k.dropHolds();
+        return out;
+    }
+
+    /// A pass's noted reads, held again by the open batch: its write's conditions (copied in).
+    pub fn putHolds(k: *Keys, hs: []const Hold) !void {
+        for (hs) |h| try k.holds.append(k.gpa, try dupeHold(k.gpa, h));
+    }
+
+    fn dupeHold(a: std.mem.Allocator, h: Hold) !Hold {
+        const got = try a.alloc([]u8, h.got.len);
+        for (h.got, got) |g, *x| x.* = try a.dupe(u8, g);
+        return .{ .lo = try a.dupe(u8, h.lo), .hi = if (h.hi) |x| try a.dupe(u8, x) else null, .limit = h.limit, .reverse = h.reverse, .got = got };
     }
 
     pub fn begin(k: *Keys) void {

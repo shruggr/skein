@@ -14,7 +14,6 @@ import (
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
-	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/signed"
 )
@@ -33,34 +32,25 @@ func (e *env) bootChainInstance(k *ec.PrivateKey) {
 	if e.booted[chainInstance] {
 		return
 	}
-	src, err := e.st.Writer("boot/" + chainInstance)
-	if err != nil {
-		e.t.Fatal(err)
-	}
+	given := map[string][]byte{}
 	dir := filepath.Join(root, "gohost", "chainimage")
 	var img []any
-	for _, f := range walk(e.t, src, filepath.Join(dir, "image")) {
+	for _, f := range walk(e.t, given, filepath.Join(dir, "image")) {
 		if f.(map[string]any)["path"] != "etc/config.json" {
 			img = append(img, f)
 		}
 	}
 	conf, _ := json.Marshal(map[string]any{"grants": map[string][]string{"chain.status": {hex.EncodeToString(k.PubKey().Compressed())}}})
-	img = append(img, map[string]any{"path": "etc/config.json", "mode": "100644", "blob": gitBlob(e.t, src, conf)})
-	ans, err := e.p.Boot(e.ctx, chainInstance, src, bootArgs(img, map[string]any{}, chainInstance))
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	if m, _ := dagcbor.Map(ans); m["genesis"] == nil {
-		e.t.Fatalf("not made: %v", m)
-	}
+	img = append(img, map[string]any{"path": "etc/config.json", "mode": "100644", "blob": gitBlob(e.t, given, conf)})
+	e.image(chainInstance, given, img, map[string]any{})
 	e.booted[chainInstance] = true
 }
 
 // reject: the broadcaster's rejection of txid as the host sends it (host.Host.Reject): POST
-// /kernel/reject, dag-cbor {txid, reason}, signed by k to the chain instance; its CHECK on a view, its
-// COMMIT in a job. → the answer's status and body (the CHECK's refusal, or the COMMIT's answer: the
-// kernel operation's `done`), and the COMMIT.
-func (e *env) reject(k *ec.PrivateKey, txid chainhash.Hash, reason string) (int64, map[string]any, pool.Committed) {
+// /kernel/reject, dag-cbor {txid, reason}, signed by k to the chain instance; its view pass, then its
+// job. → the answer's status and body (the view pass's refusal, or the thread's answer: the kernel
+// operation's `done`), and what the arrival came to.
+func (e *env) reject(k *ec.PrivateKey, txid chainhash.Hash, reason string) (int64, map[string]any, result) {
 	e.t.Helper()
 	e.bootChainInstance(k)
 	w, err := wallet.NewCompletedProtoWallet(k)
@@ -73,37 +63,27 @@ func (e *env) reject(k *ec.PrivateKey, txid chainhash.Hash, reason string) (int6
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	n := clock.Add(1)
-	arrival := map[string]any{"request": map[string]any{"kind": "request", "payload": payload, "signature": sig},
-		"time": []any{int64(1764547200) + n/1000000, (n % 1000000) * 1000}}
-	var r kernel.Reply
-	if err := e.p.View(e.ctx, chainInstance, func(c *pool.Call) (err error) { r, err = c.Check(arrival); return err }); err != nil {
-		e.t.Fatal(err)
-	}
-	if r.Error != "" {
-		e.t.Fatalf("CHECK: %s", r.Error)
-	}
-	if _, ref := answerOf(r); ref != nil {
+	rec := map[string]any{"kind": "request", "payload": payload, "signature": sig}
+	x := e.checkArrival(chainInstance, arrival{a: map[string]any{"request": map[string]any{"record": rec}}, at: tick()})
+	if ref := refusedOf(x); ref != nil {
 		st, _ := ref["status"].(int64)
-		return st, ref, pool.Committed{Reply: r}
+		return st, ref, result{c: pool.Entered{Response: x.e.Response}, refused: ref}
 	}
-	c, err := e.commitChecked(chainInstance, checked{arrival: arrival, reply: r})
+	r, err := e.commitOf(chainInstance, x)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	com, ref := answerOf(c.Reply)
-	if ref != nil {
-		st, _ := ref["status"].(int64)
-		return st, ref, c
+	if r.refused != nil {
+		st, _ := r.refused["status"].(int64)
+		return st, r.refused, r
 	}
-	ans, _ := com["answer"].(map[string]any)
-	st, _ := ans["status"].(int64)
+	st, _ := r.answer["status"].(int64)
 	var out map[string]any
-	if b, ok := ans["body"].([]byte); ok {
+	if b, ok := r.answer["body"].([]byte); ok {
 		m, _ := dagcbor.Map(b)
 		out, _ = m["done"].(map[string]any)
 	}
-	return st, out, c
+	return st, out, r
 }
 
 func newKey(t testing.TB) *ec.PrivateKey {
@@ -130,8 +110,8 @@ func TestRejectAndProof(t *testing.T) {
 		e.mustCommit("a", beefOf(t, s), s)
 		c := e.c.Spend(s, 0, 800, nil)
 		beefC := txidOnly(t, c, s)
-		if x := e.check("a", beefC); func() bool { _, ref := answerOf(x.reply); return ref != nil }() {
-			t.Fatalf("a child of a held parent named by txid alone: %v", x.reply)
+		if x := e.check("a", beefC); refusedOf(x) != nil {
+			t.Fatalf("a child of a held parent named by txid alone: %v", refusedOf(x))
 		}
 		e.mustCommit("a", beefC, c)
 		e.wantStatus(c, "pending")
@@ -160,8 +140,8 @@ func TestRejectAndProof(t *testing.T) {
 		if e.status(gc) != "" {
 			t.Fatal("the refused child was written")
 		}
-		if x := e.check("z", txidOnly(t, gc, g)); func() bool { _, ref := answerOf(x.reply); return ref == nil || ref["code"] != "ERR_HELD" }() {
-			t.Fatalf("the child of a rejected parent: %v", x.reply)
+		if x := e.check("z", txidOnly(t, gc, g)); refusedOf(x) == nil || refusedOf(x)["code"] != "ERR_HELD" {
+			t.Fatalf("the child of a rejected parent: %v", refusedOf(x))
 		}
 
 		// The rejection and its cascade.

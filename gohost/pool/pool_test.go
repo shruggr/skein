@@ -19,31 +19,33 @@ import (
 	"github.com/shruggr/skein/gohost/store/mem"
 )
 
-// The flows a caller uses: a read, a refusal, READY then a commit, a hand-off-free event job.
+// The flows a caller uses: a read (a response from the view pass, nothing written), a refusal, a
+// request's view pass then its job, its handler's due call.
 func TestFlows(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			p, rec := newPool(t, e, s, Config{})
 			makeInstance(t, p, "a")
-			// A read: the read row answers at CHECK.
-			if err := p.View(context.Background(), "a", func(c *Call) error {
-				r := asMap(t, ok(t)(c.Check(request("/r", nil))))
-				if r["read"] == nil {
-					t.Fatalf("%v", r)
-				}
-				if c.Handle() != "a" {
+			before := logLen(t, p, "a")
+			// A read: the read row answers at the view pass; no job.
+			if r, err := enter(t, p, "a", request("/r", nil)); err != nil || r.Response == nil || r.Response.Status != 200 || r.Wrote || r.Thread.Defined() {
+				t.Fatalf("%+v %v", r, err)
+			}
+			// A refusal: no row.
+			if r, err := enter(t, p, "a", request("/nothing", nil)); err != nil || refusedOf(r)["status"] != int64(404) || r.Wrote {
+				t.Fatalf("%+v %s %v", r, bodyOf(r.Response), err)
+			}
+			if logLen(t, p, "a") != before {
+				t.Fatal("a read or a refusal was written")
+			}
+			if err := p.Job(context.Background(), "a", func(w *Writer) error {
+				if w.Handle() != "a" {
 					t.Fatal("Handle")
-				}
-				// A refusal: no row.
-				f := asMap(t, ok(t)(c.Check(request("/nothing", nil))))
-				if refusalIn(f)["status"] != int64(404) {
-					t.Fatalf("%v", f)
 				}
 				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
-			before := logLen(t, p, "a")
 			c := commit(t, p, "a", "/c")
 			if answered(t, p, "a", c) == nil {
 				t.Fatalf("%+v", c)
@@ -51,30 +53,27 @@ func TestFlows(t *testing.T) {
 			if logLen(t, p, "a") != before+1 {
 				t.Fatal("one entry")
 			}
-			// An app's fact is saved and reported, by the handler's due call; and every step (stage S2): /ping's
-			// commit step and its handler's, each under kernel/thread/<its thread>, the latest its record
-			// ending done; the response read with the `answer` op.
-			pc := committed(commit(t, p, "a", "/ping"))
+			// An app's fact is saved and reported, by the handler's due call; and every step (stage S2):
+			// /ping's commit step and its handler's, each under kernel/thread/<its thread>, the latest
+			// its record ending done; the response read from the thread's newest step.
+			pc := threadOf(commit(t, p, "a", "/ping"))
 			if len(rec.emits("a")) != 1 {
 				t.Fatalf("%v", rec.of("a"))
 			}
-			pf, k := factOf(rec.facts("a"), pc["thread"].(cid.Cid))
+			pf, k := factOf(rec.facts("a"), pc)
 			fm := rec.record(t, "a", pf)
 			end, _ := rec.kernelOf(t, "a", fm)["end"].(map[string]any)
-			if th, _ := fm["thread"].(cid.Cid); k != 2 || !th.Equals(pc["thread"].(cid.Cid)) || end["done"] == nil {
+			if th, _ := fm["thread"].(cid.Cid); k != 2 || !th.Equals(pc) || end["done"] == nil {
 				t.Fatalf("%d %v", k, fm)
 			}
-			if err := p.View(context.Background(), "a", func(c *Call) error {
-				r := asMap(t, ok(t)(c.Op("answer", pc["thread"])))
-				if asMap(t, r["answer"])["status"] == nil {
-					t.Fatalf("%v", r)
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
+			if a, _ := answerOf(t, p, "a", pc)["answer"].(map[string]any); a["status"] == nil {
+				t.Fatalf("%v", a)
 			}
 			// A view of a set with no state.
-			if err := p.View(context.Background(), "nobody", func(*Call) error { return nil }); !errors.Is(err, ErrNoState) {
+			if err := p.View(context.Background(), "nobody", func(store.View) error { return nil }); !errors.Is(err, ErrNoState) {
+				t.Fatal(err)
+			}
+			if _, err := enter(t, p, "nobody", request("/r", nil)); !errors.Is(err, ErrNoState) {
 				t.Fatal(err)
 			}
 			st := p.Stats()
@@ -85,8 +84,9 @@ func TestFlows(t *testing.T) {
 	})
 }
 
-// Many views of one instance while it commits: every view answers at its own state; a view of an
-// instance whose turn is held completes (reads never wait for commits).
+// Many views of one instance while it writes — store views (the host's reads by name) and view
+// passes (a read route) — every view answers at its own state; while the instance's turn is held,
+// views and view passes complete (reads never wait for writes).
 func TestViewsWhileCommitting(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -105,20 +105,21 @@ func TestViewsWhileCommitting(t *testing.T) {
 							return
 						default:
 						}
-						err := p.View(context.Background(), "a", func(c *Call) error {
-							// One snapshot while the writer commits: the newest admission processed, or
-							// (between its COMMIT and its handler's due call, each a job of its own)
-							// saved and not yet.
-							if n, done := logLenOf(t, c), processedOf(t, c); done != n && done != n-1 {
+						err := p.View(context.Background(), "a", func(v store.View) error {
+							// One snapshot while the writer writes: the newest admission processed, or
+							// (between its job and its handler's due call, each a job of its own) saved
+							// and not yet.
+							if n, done := logLenOf(t, v), processedOf(t, v); done != n && done != n-1 {
 								t.Errorf("a view at %d entries with %d processed", n, done)
-							}
-							if r := asMap(t, ok(t)(c.Check(request("/r", nil)))); r["read"] == nil {
-								t.Errorf("%v", r)
 							}
 							return nil
 						})
 						if err != nil {
 							t.Error(err)
+							return
+						}
+						if r, err := enter(t, p, "a", request("/r", nil)); err != nil || r.Response == nil || r.Response.Status != 200 {
+							t.Errorf("%+v %v", r, err)
 							return
 						}
 						views.Add(1)
@@ -128,7 +129,7 @@ func TestViewsWhileCommitting(t *testing.T) {
 			for i := 0; i < 40; i++ {
 				commit(t, p, "a", "/c")
 			}
-			// The turn held: a view still completes.
+			// The turn held: views and view passes still complete.
 			hold, held := make(chan struct{}), make(chan struct{})
 			go p.Job(context.Background(), "a", func(*Writer) error { close(held); <-hold; return nil })
 			<-held
@@ -168,7 +169,7 @@ func TestCommitsInOrder(t *testing.T) {
 					defer inflight.Add(-1)
 					order = append(order, i)
 					c, err := readies[i].in(w)
-					if err == nil && committed(c) == nil {
+					if err == nil && !committed(c) {
 						t.Errorf("%d: %+v", i, c)
 					}
 					return err
@@ -222,8 +223,8 @@ func TestInstancesOverlap(t *testing.T) {
 	})
 }
 
-// Another writer commits between the pool's open and its save (kernel-app stage 4): no slot to
-// take — the pool's COMMIT lands at once after the other's (no `again`, no CHECK again), both
+// Another writer writes between the pool's view pass and its job's write (kernel-app stage 4): no
+// slot to take — the pool's write lands at once after the other's (no refusal, no call again), both
 // admitted.
 func TestAnotherWriterFirstBothLand(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -241,25 +242,20 @@ func TestAnotherWriterFirstBothLand(t *testing.T) {
 				}
 				saves++
 				once.Do(func() {
-					// Another writer, outside the pool, commits first.
-					k, err := e.NewKernel()
+					// Another writer, outside the pool's queue (on the store beneath), writes first.
+					w, err := s.Writer("a")
 					if err != nil {
 						t.Fatal(err)
 					}
-					defer k.Discard()
-					w, _ := s.Writer("a")
-					if err := k.Open(w, kernel.Peers{Notify: func(string, []byte) {}}); err != nil {
-						t.Fatal(err)
+					other := &Writer{p: p, ctx: context.Background(), handle: "a", st: w}
+					x := request("/c", nil)
+					if c, err := other.Enter(x.a, x.at); err != nil || !committed(c) || !c.Wrote {
+						t.Fatalf("%+v %v", c, err)
 					}
-					r, err := k.Check(request("/c", nil))
-					if c := asMap(t, ok(t)(k.Commit(readyOf(t, r, err)))); c["committed"] == nil {
-						t.Fatalf("%v", c)
-					}
-					k.Close()
 				})
 				return nil
 			}, nil)
-			var c Committed
+			var c Entered
 			if err := p.Job(context.Background(), "a", func(w *Writer) error {
 				var err error
 				c, err = ready.in(w)
@@ -268,10 +264,10 @@ func TestAnotherWriterFirstBothLand(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.set(nil, nil)
-			if committed(c) == nil || c.Reruns != 0 || logLen(t, p, "a") != before+2 {
+			if !committed(c) || c.Reruns != 0 || logLen(t, p, "a") != before+2 {
 				t.Fatalf("%+v, admitted %d → %d", c, before, logLen(t, p, "a"))
 			}
-			// The pool's COMMIT wrote its admitting step alone: its handler's step is the due service's
+			// The pool's job wrote its admitting step alone: its handler's step is the due service's
 			// call, a job of its own.
 			if saves != 1 {
 				t.Fatalf("%d saves", saves)
@@ -280,17 +276,16 @@ func TestAnotherWriterFirstBothLand(t *testing.T) {
 	})
 }
 
-// A COMMIT's write fails (a store error): nothing of it written or emitted, ERR_NOT_APPENDED
-// (ErrNotAppended; the writer made fresh, no second attempt); the instance goes on, the same READY
-// committed again lands once.
+// A job's write fails (a store error): nothing of it written or emitted, ErrNotAppended (no second
+// attempt); the instance goes on, the same view pass's step written again lands once.
 func TestFailedWriteWritesNothing(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			f := &faulty{Engine: s}
 			p, rec := newPool(t, e, f, Config{})
 			makeInstance(t, p, "a")
-			job := func(ready pend) (Committed, error) {
-				var c Committed
+			job := func(ready pend) (Entered, error) {
+				var c Entered
 				err := p.Job(context.Background(), "a", func(w *Writer) error {
 					var err error
 					c, err = ready.in(w)
@@ -307,7 +302,7 @@ func TestFailedWriteWritesNothing(t *testing.T) {
 				t.Fatalf("%v: %d emits, log %d", err, len(rec.emits("a")), logLen(t, p, "a")-before)
 			}
 			c, err := job(ready)
-			if err != nil || committed(c) == nil {
+			if err != nil || !committed(c) {
 				t.Fatalf("%+v %v", c, err)
 			}
 			if err := runDue(p, "a"); err != nil { // its handler's step: the due service's call
@@ -323,14 +318,14 @@ func TestFailedWriteWritesNothing(t *testing.T) {
 	})
 }
 
-// A kernel killed mid-call (a store read fails inside the kernel): discarded, never reused; the
-// instance's next job and view work; the one slot was freed.
+// A kernel killed mid-call (a store read fails inside the kernel): discarded, never reused — in a
+// job (a call on the writer) and in a view pass; the instance's next request works; the one slot was
+// freed.
 func TestKernelDies(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		f := &faulty{Engine: mem.New()}
 		p, _ := newPool(t, e, f, Config{Size: 1})
 		makeInstance(t, p, "a")
-		ready := check(t, p, "a", "/c")
 		fail := func(set string) error {
 			if set == "a" {
 				return errDisk
@@ -338,21 +333,19 @@ func TestKernelDies(t *testing.T) {
 			return nil
 		}
 		gone := p.Stats().Discarded
+		x := request("/c", nil)
 		err := p.Job(context.Background(), "a", func(w *Writer) error {
 			f.set(nil, fail)
 			defer f.set(nil, nil)
-			_, err := ready.in(w)
+			_, err := w.Enter(x.a, x.at)
 			return err
 		})
 		if !errors.Is(err, kernel.ErrDead) || p.Stats().Discarded != gone+1 {
 			t.Fatalf("%v %+v", err, p.Stats())
 		}
-		err = p.View(context.Background(), "a", func(c *Call) error {
-			f.set(nil, fail)
-			defer f.set(nil, nil)
-			_, err := c.Check(request("/r", nil))
-			return err
-		})
+		f.set(nil, fail)
+		_, err = enter(t, p, "a", request("/r", nil))
+		f.set(nil, nil)
 		if !errors.Is(err, kernel.ErrDead) || p.Stats().Discarded != gone+2 {
 			t.Fatalf("%v %+v", err, p.Stats())
 		}
@@ -369,23 +362,27 @@ type brokenStore struct{ store.Engine }
 func (brokenStore) Writer(string) (store.Store, error) { return nil, errDisk }
 func (brokenStore) View(string) (store.View, error)    { return nil, errDisk }
 
-// The store fails at the open: the error; the kernel goes back unopened (not discarded).
+// The store fails at the open: the error; no kernel is borrowed (a job and a view open no kernel; a
+// view pass opens its view before it borrows), none discarded.
 func TestStoreFails(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		p, _ := newPool(t, e, brokenStore{mem.New()}, Config{Size: 1})
 		if err := p.Job(context.Background(), "a", func(*Writer) error { return nil }); !errors.Is(err, errDisk) {
 			t.Fatal(err)
 		}
-		if err := p.View(context.Background(), "a", func(*Call) error { return nil }); !errors.Is(err, errDisk) {
+		if err := p.View(context.Background(), "a", func(store.View) error { return nil }); !errors.Is(err, errDisk) {
 			t.Fatal(err)
 		}
-		if st := p.Stats(); st.Discarded != 0 || st.Idle != 1 || st.Made != 1 || st.Queues != 0 {
+		if _, err := enter(t, p, "a", request("/r", nil)); !errors.Is(err, errDisk) {
+			t.Fatal(err)
+		}
+		if st := p.Stats(); st.Discarded != 0 || st.Idle != 0 || st.Made != 0 || st.Queues != 0 {
 			t.Fatalf("%+v", st)
 		}
 	})
 }
 
-// Cancelled while queued, while waiting for a slot, between frames.
+// Cancelled while queued, while waiting for a slot.
 func TestCancel(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		p, _ := newPool(t, e, mem.New(), Config{Size: 1})
@@ -411,28 +408,34 @@ func TestCancel(t *testing.T) {
 		<-cRan
 		eventually(t, "no queue", func() bool { return p.Stats().Queues == 0 })
 
-		// Waiting for the one slot, then cancelled.
+		// Waiting for the one slot (held by a job of another set), then cancelled: a view pass.
 		hold, held = make(chan struct{}), make(chan struct{})
-		go p.View(context.Background(), "a", func(*Call) error { close(held); <-hold; return nil })
+		go p.Job(context.Background(), "b", func(*Writer) error { close(held); <-hold; return nil })
 		<-held
 		ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond)
-		if err := p.View(ctx, "a", func(*Call) error { return nil }); !errors.Is(err, context.DeadlineExceeded) {
+		if _, err := p.Enter(ctx, "a", request("/r", nil).a, time.Now()); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal(err)
 		}
 		cancel()
 		close(hold)
+	})
+}
 
-		// Cancelled between the check and the commit: the commit is not started; nothing written.
+// Cancelled between the view pass and the job's write: the write is not started; nothing written.
+func TestCancelBetweenPassAndWrite(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		p, _ := newPool(t, e, mem.New(), Config{Size: 1})
+		makeInstance(t, p, "a")
 		ready := check(t, p, "a", "/c")
 		before := logLen(t, p, "a")
-		ctx, cancel = context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(context.Background())
 		err := p.Job(ctx, "a", func(w *Writer) error {
 			cancel()
 			_, err := ready.in(w)
 			return err
 		})
 		if !errors.Is(err, context.Canceled) || logLen(t, p, "a") != before {
-			t.Fatal(err)
+			t.Fatalf("a job whose context is done wrote: %v, admitted %d → %d", err, before, logLen(t, p, "a"))
 		}
 	})
 }
@@ -531,8 +534,8 @@ func TestSavesInOrder(t *testing.T) {
 		}
 		// answered: a thread that waits on a signing thread, woken by its end (the due service's calls).
 		makeSigner(t, p, "s", ik)
-		w := committed(commitSigned(t, p, "s", signedTo(t, newKey(t), ik, "/sign", sigRequest(t, []byte("x")))))
-		if _, k := factOf(rec.facts("s"), w["thread"].(cid.Cid)); k != 3 {
+		w := threadOf(commitSigned(t, p, "s", signedTo(t, newKey(t), ik, "/sign", sigRequest(t, []byte("x")))))
+		if _, k := factOf(rec.facts("s"), w); k != 3 {
 			t.Fatalf("%d steps of the woken thread (its commit step, its handler's, its step on the outcome)", k)
 		}
 		stepInvariant(t, p, "a")
@@ -540,33 +543,44 @@ func TestSavesInOrder(t *testing.T) {
 	})
 }
 
-// The memory bound: a small one discards a kernel that ran a 16 MiB program; the default keeps a
-// kernel that runs one program nested in another.
+// nestRows: the test rows and /nest, whose handler step (next's `callref`) calls the function its
+// body names in the VM: one program nested in another.
+var nestRows = append(append([]any{}, rows...),
+	map[string]any{"kind": "request", "path": "/nest", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.callref"},
+)
+
+// The memory bound: a small one discards a kernel that ran a 16 MiB program (next.wasm, through the
+// read route /r); the default keeps a kernel that runs one program nested in another (/nest: next's
+// step calling probe's `echo`).
 func TestMemoryBound(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		s := mem.New()
 		p, _ := newPool(t, e, s, Config{Size: 1, MaxMemory: 20 << 20})
-		ps := makeInstance(t, p, "a")
-		call := func(p *Pool, prog cid.Cid, fn string, arg []byte) {
-			if err := p.View(context.Background(), "a", func(c *Call) error {
-				r := asMap(t, ok(t)(c.Op("call", map[string]any{"program": prog, "fn": fn, "arg": arg, "now": 1})))
-				if r["ok"] != true {
-					t.Errorf("%v", r)
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
+		makeInstanceWith(t, p, "a", nestRows)
+		read := func(p *Pool) {
+			t.Helper()
+			if r, err := enter(t, p, "a", request("/r", nil)); err != nil || r.Response == nil || r.Response.Status != 200 {
+				t.Fatalf("%+v %s %v", r, bodyOf(r.Response), err)
 			}
 		}
 		gone := p.Stats().Discarded
-		call(p, ps.next, "pass", []byte{})
+		read(p)
 		if st := p.Stats(); st.Discarded != gone+1 || st.Idle != 0 {
 			t.Fatalf("%+v", st)
 		}
 		p2, _ := newPool(t, e, s, Config{Size: 1})
 		for i := 0; i < 20; i++ {
-			call(p2, ps.probe, "nest", []byte("probe.echo"))
-			call(p2, ps.next, "pass", []byte{})
+			// Each its own request (its query), its body the function called in the VM.
+			x := requestOf(map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": "/nest", "query": fmt.Sprint("n=", i), "headers": map[string]any{}, "body": []byte("probe.echo")}})
+			c, err := enter(t, p2, "a", x)
+			if err != nil || !committed(c) {
+				t.Fatalf("%+v %s %v", c, bodyOf(c.Response), err)
+			}
+			a := answered(t, p2, "a", c)
+			if body, _ := a["body"].([]byte); a["status"] != int64(200) || asMap(t, mustDecode(t, body))["out"] == nil {
+				t.Fatalf("the nested call: %v", a)
+			}
+			read(p2)
 		}
 		if st := p2.Stats(); st.Discarded != 0 || st.Made != 1 {
 			t.Fatalf("%+v", st)
@@ -588,8 +602,8 @@ func TestThousandsLeaveNothing(t *testing.T) {
 				for i := w; i < n; i += g {
 					h := fmt.Sprint("i", i)
 					makeInstance(t, p, h)
-					if err := p.View(context.Background(), h, func(c *Call) error {
-						_, err := c.Op("head", "main")
+					if err := p.View(context.Background(), h, func(v store.View) error {
+						_, _, err := store.Latest(v, "kernel/head/next/app")
 						return err
 					}); err != nil {
 						t.Error(err)
@@ -605,7 +619,8 @@ func TestThousandsLeaveNothing(t *testing.T) {
 	})
 }
 
-// A panic in fn: raised to the caller; the kernel discarded; the instance's next job runs.
+// A panic in fn: raised to the caller; the queue released (a job holds no kernel: none discarded);
+// the instance's next job runs.
 func TestPanic(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		p, _ := newPool(t, e, mem.New(), Config{Size: 1})
@@ -619,7 +634,7 @@ func TestPanic(t *testing.T) {
 			}()
 			p.Job(context.Background(), "a", func(*Writer) error { panic("boom") })
 		}()
-		if st := p.Stats(); st.Discarded != gone+1 || st.Queues != 0 {
+		if st := p.Stats(); st.Discarded != gone || st.Queues != 0 {
 			t.Fatalf("%+v", st)
 		}
 		commit(t, p, "a", "/c")
@@ -640,7 +655,7 @@ func TestClose(t *testing.T) {
 		closed := make(chan struct{})
 		go func() { p.Close(); close(closed) }()
 		eventually(t, "closed to new calls", func() bool {
-			return errors.Is(p.View(context.Background(), "a", func(*Call) error { return nil }), ErrClosed)
+			return errors.Is(p.View(context.Background(), "a", func(store.View) error { return nil }), ErrClosed)
 		})
 		select {
 		case <-closed:
@@ -658,28 +673,15 @@ func TestClose(t *testing.T) {
 	})
 }
 
-// Writer.Op refuses the frames that are Commit's and Due's; a Call or Writer kept past its fn
-// answers ErrDone.
+// A Writer kept past its fn answers ErrDone.
 func TestMisuse(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		p, _ := newPool(t, e, mem.New(), Config{})
 		makeInstance(t, p, "a")
 		var kw *Writer
-		p.Job(context.Background(), "a", func(w *Writer) error {
-			for _, op := range []string{"commit", "due"} {
-				if _, err := w.Op(op, nil); err == nil {
-					t.Errorf("Op(%q) allowed", op)
-				}
-			}
-			kw = w
-			return nil
-		})
-		if _, err := kw.Op("head", "main"); !errors.Is(err, ErrDone) {
-			t.Fatal(err)
-		}
-		var kc *Call
-		p.View(context.Background(), "a", func(c *Call) error { kc = c; return nil })
-		if _, err := kc.Op("head", "main"); !errors.Is(err, ErrDone) {
+		p.Job(context.Background(), "a", func(w *Writer) error { kw = w; return nil })
+		x := request("/c", nil)
+		if _, err := kw.Enter(x.a, x.at); !errors.Is(err, ErrDone) {
 			t.Fatal(err)
 		}
 	})
@@ -687,10 +689,11 @@ func TestMisuse(t *testing.T) {
 
 // ------------------------------------------------------------------ WP-K9: what an open costs
 
-// readCounter: every Get through a writer or a view, counted.
+// readCounter: every Get through a writer or a view, counted, and every key a Keys read answered.
 type readCounter struct {
 	store.Engine
 	gets atomic.Int64
+	keys atomic.Int64
 }
 
 func (r *readCounter) Writer(set string) (store.Store, error) {
@@ -706,7 +709,7 @@ func (r *readCounter) View(set string) (store.View, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &countedView{View: v, n: &r.gets}, nil
+	return &countedView{View: v, n: &r.gets, k: &r.keys}, nil
 }
 
 type countedStore struct {
@@ -716,7 +719,7 @@ type countedStore struct {
 
 func (s *countedStore) Get(c []byte) ([]byte, bool, error) { s.n.Add(1); return s.Store.Get(c) }
 
-// Hold and Chain: store.Conditional, passed on (a CHECK's reads are its commit's conditions).
+// Hold and Chain: store.Conditional, passed on (a call's reads are its write's conditions).
 func (s *countedStore) Step(st store.Step) error { return s.Store.(store.Conditional).Step(st) }
 
 func (s *countedStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
@@ -725,14 +728,20 @@ func (s *countedStore) Chain(p store.ChainPart) error { return s.Store.(store.Co
 
 type countedView struct {
 	store.View
-	n *atomic.Int64
+	n, k *atomic.Int64
 }
 
 func (v *countedView) Get(c []byte) ([]byte, bool, error) { v.n.Add(1); return v.View.Get(c) }
 
-// TestOpenReadsDoNotGrow (WP-K9): an empty Job (the writer open and close) and a view's CHECK read
-// the same number of blocks with 1 log entry and with 2,000 (within the log map's depth): no open
-// reads the whole log.
+func (v *countedView) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
+	kvs, err := v.View.Keys(lo, hi, limit, reverse)
+	v.k.Add(int64(len(kvs)))
+	return kvs, err
+}
+
+// TestOpenReadsDoNotGrow (WP-K9): an empty Job (the writer open and close) and a view pass of a
+// request read the same number of blocks with 1 log entry and with 2,000 (within the maps' depth): no
+// open reads the whole log.
 func TestOpenReadsDoNotGrow(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		rc := &readCounter{Engine: mem.New()}
@@ -752,12 +761,8 @@ func TestOpenReadsDoNotGrow(t *testing.T) {
 		j0, v0 := reads()
 		err := p.Job(ctx, h, func(w *Writer) error {
 			for i := 0; i < 2000; i++ {
-				a := request("/ping", []byte(fmt.Sprint(bodies.Add(1)))) // each its own request
-				r, err := w.Check(a)
-				if err != nil {
-					return err
-				}
-				if _, err := w.Commit(a, r); err != nil {
+				x := request("/ping", []byte(fmt.Sprint(bodies.Add(1)))) // each its own request
+				if _, err := w.Enter(x.a, x.at); err != nil {
 					return err
 				}
 			}
@@ -770,18 +775,19 @@ func TestOpenReadsDoNotGrow(t *testing.T) {
 			t.Fatalf("log %d", n)
 		}
 		j1, v1 := reads()
-		t.Logf("reads at 1 / 2,000 entries: job %d / %d, view CHECK %d / %d", j0, j1, v0, v1)
+		t.Logf("reads at 1 / 2,000 entries: job %d / %d, view pass %d / %d", j0, j1, v0, v1)
 		// The allowance is the maps' depth: from 1 entry to 2,000 each map a path crosses gains up to 2
-		// levels (the job: the log map; a CHECK: ~4 maps).
+		// levels (the job: the log map; a pass: ~4 maps).
 		if j1 > j0+3 || v1 > v0+8 {
-			t.Fatalf("reads grew with the log: job %d → %d, view CHECK %d → %d", j0, j1, v0, v1)
+			t.Fatalf("reads grew with the log: job %d → %d, view pass %d → %d", j0, j1, v0, v1)
 		}
 	})
 }
 
-// TestEventsPageReadsDoNotGrow (WP-S2): an `events` page of one on a view — from the start, and past
-// `after` — reads the same number of blocks with 100 events of the name and with 2,000 (within the
-// map's depth): a page costs the page, not the name's history.
+// TestEventsPageReadsDoNotGrow (WP-S2; plan-ka-stage5 commit 1: the host's reads by name): the
+// newest and the oldest version of a name, each read on a fresh view (store.Latest, store.First),
+// read the same number of blocks and keys with 100 versions of the name and with 2,000: a read by
+// name costs its one version, not the name's history.
 func TestEventsPageReadsDoNotGrow(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		rc := &readCounter{Engine: mem.New()}
@@ -792,12 +798,8 @@ func TestEventsPageReadsDoNotGrow(t *testing.T) {
 		grow := func(n int) {
 			if err := p.Job(ctx, h, func(w *Writer) error {
 				for i := 0; i < n; i++ {
-					a := request("/ping", []byte(fmt.Sprint(bodies.Add(1)))) // each its own request
-					r, err := w.Check(a)
-					if err != nil {
-						return err
-					}
-					if _, err := w.Commit(a, r); err != nil {
+					x := request("/ping", []byte(fmt.Sprint(bodies.Add(1)))) // each its own request
+					if _, err := w.Enter(x.a, x.at); err != nil {
 						return err
 					}
 				}
@@ -809,38 +811,33 @@ func TestEventsPageReadsDoNotGrow(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		// Each read on a fresh view (a cold cache: every block it needs comes from the store).
-		cold := func(q map[string]any) ([]any, int64) {
-			var got []any
+		// Each read on a fresh view (a cold cache: every block and key it needs comes from the store).
+		cold := func(read func(v store.View) (store.FactAt, bool, error)) int64 {
 			var n int64
-			if err := p.View(ctx, h, func(c *Call) error {
-				g := rc.gets.Load()
-				got = ok(t)(c.Op("events", q)).([]any)
-				n = rc.gets.Load() - g
-				return nil
+			if err := p.View(ctx, h, func(v store.View) error {
+				g := rc.gets.Load() + rc.keys.Load()
+				_, found, err := read(v)
+				if err == nil && !found {
+					err = errors.New("no version of next/ping")
+				}
+				n = rc.gets.Load() + rc.keys.Load() - g
+				return err
 			}); err != nil {
 				t.Fatal(err)
 			}
-			return got, n
+			return n
 		}
-		reads := func() (first, past int64) {
-			page, f := cold(map[string]any{"name": "next/ping", "limit": 1})
-			if len(page) != 1 {
-				t.Fatalf("a page of %d", len(page))
-			}
-			next, pa := cold(map[string]any{"name": "next/ping", "limit": 1, "after": asMap(t, page[0])["version"]})
-			if len(next) != 1 {
-				t.Fatalf("past after: %d", len(next))
-			}
-			return f, pa
+		reads := func() (newest, oldest int64) {
+			return cold(func(v store.View) (store.FactAt, bool, error) { return store.Latest(v, "next/ping") }),
+				cold(func(v store.View) (store.FactAt, bool, error) { return store.First(v, "next/ping") })
 		}
 		grow(100)
-		f0, p0 := reads()
+		l0, f0 := reads()
 		grow(1900)
-		f1, p1 := reads()
-		t.Logf("reads of a page of one at 100 / 2,000 events: from the start %d / %d, past after %d / %d", f0, f1, p0, p1)
-		if f1 > f0+3 || p1 > p0+3 {
-			t.Fatalf("a page's reads grew with the name's events: %d → %d, %d → %d", f0, f1, p0, p1)
+		l1, f1 := reads()
+		t.Logf("reads of one version at 100 / 2,000 versions: the newest %d / %d, the oldest %d / %d", l0, l1, f0, f1)
+		if l1 > l0 || f1 > f0 {
+			t.Fatalf("a read by name grew with the name's versions: %d → %d, %d → %d", l0, l1, f0, f1)
 		}
 	})
 }

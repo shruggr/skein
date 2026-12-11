@@ -25,7 +25,7 @@ func Walk(ctx context.Context, p *pool.Pool, h string, seen *int64) error {
 			name    string
 		}
 		var rs []row
-		if err := p.Read(ctx, h, func(v store.View) error {
+		if err := p.View(ctx, h, func(v store.View) error {
 			fs, err := store.Under(v, due.ThreadFacts)
 			for _, f := range fs {
 				if f.Tick > *seen {

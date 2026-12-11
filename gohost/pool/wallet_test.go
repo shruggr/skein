@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ipfs/go-cid"
-
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store/mem"
 )
@@ -55,7 +53,7 @@ func TestSignStepNoRoundTrip(t *testing.T) {
 		if asked.Load() != 1 {
 			t.Fatalf("the wallet was asked %d times", asked.Load())
 		}
-		s := signingThreadOf(t, rec, "a", committed(c)["thread"].(cid.Cid))
+		s := signingThreadOf(t, rec, "a", threadOf(c))
 		if _, n := factOf(rec.facts("a"), s); n != 1 {
 			t.Fatalf("%d steps of the signing thread", n)
 		}
@@ -83,13 +81,13 @@ func TestSignNoWalletIsHostFault(t *testing.T) {
 		makeSigner(t, p, "a", ik)
 		arrival := signedTo(t, newKey(t), ik, "/sign", sigRequest(t, []byte("x")))
 		c, err := commitOn(t, p, "a", arrival, checkOn(t, p, "a", arrival))
-		if err != nil || committed(c) == nil {
-			t.Fatalf("the COMMIT's job: %+v %v", c, err)
+		if err != nil || !committed(c) {
+			t.Fatalf("the admission's job: %+v %v", c, err)
 		}
 		if err := runDue(p, "a"); err == nil || !strings.Contains(err.Error(), "answers no wallet") {
 			t.Fatalf("the due calls: %v", err)
 		}
-		th := committed(c)["thread"].(cid.Cid)
+		th := threadOf(c)
 		st := signingThreadOf(t, rec, "a", th)
 		if _, n := factOf(rec.facts("a"), st); n != 0 {
 			t.Fatalf("a host with no wallet wrote %d steps of the signing thread", n)
@@ -192,13 +190,13 @@ func TestFailingDrawIsHostFault(t *testing.T) {
 		makeSigner(t, p, "a", ik)
 		arrival := signedTo(t, client, ik, "/sign", encFrame(t, client, "a field key"))
 		c, err := commitOn(t, p, "a", arrival, checkOn(t, p, "a", arrival))
-		if err != nil || committed(c) == nil {
-			t.Fatalf("the COMMIT's job: %+v %v", c, err)
+		if err != nil || !committed(c) {
+			t.Fatalf("the admission's job: %+v %v", c, err)
 		}
 		if err := runDue(p, "a"); err == nil {
 			t.Fatal("a failing draw: the due calls answered no error")
 		}
-		th := committed(c)["thread"].(cid.Cid)
+		th := threadOf(c)
 		st := signingThreadOf(t, rec, "a", th)
 		if _, n := factOf(rec.facts("a"), st); n != 0 {
 			t.Fatalf("a failing draw wrote %d steps of the signing thread", n)

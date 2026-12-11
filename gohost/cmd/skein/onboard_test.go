@@ -42,7 +42,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/host"
-	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
 )
 
@@ -94,19 +94,8 @@ func TestBinaryOnboard(t *testing.T) {
 	}
 	q := func(query map[string]any) []obRow {
 		var rows []obRow
-		err := h.Pool().View(context.Background(), obHandle, func(c *pool.Call) error {
-			r, err := c.Op("events", query)
-			if err != nil {
-				return err
-			}
-			if r.Error != "" {
-				t.Fatalf("events %v: %s", query, r.Error)
-			}
-			v, err := r.Value()
-			if err != nil {
-				return err
-			}
-			rows = obRows(t, v)
+		err := h.Pool().View(context.Background(), obHandle, func(s store.View) error {
+			rows = obRows(t, eventsIn(t, s, query))
 			return nil
 		})
 		if err != nil {
@@ -125,19 +114,15 @@ func TestBinaryOnboard(t *testing.T) {
 	signing := 0
 	seen := map[cid.Cid]bool{}
 	steps := q(map[string]any{"name": "kernel/step"})
-	if err := h.Pool().View(context.Background(), obHandle, func(c *pool.Call) error {
+	if err := h.Pool().View(context.Background(), obHandle, func(v store.View) error {
 		for _, s := range steps {
 			th, _ := s.rec["thread"].(cid.Cid)
 			if seen[th] {
 				continue
 			}
 			seen[th] = true
-			if r, err := c.Op("get", th); err == nil && r.Error == "" {
-				if v, err := r.Value(); err == nil {
-					if o, _ := v.(map[string]any); o["sign"] != nil {
-						signing++
-					}
-				}
+			if o, _ := getIn(t, v, th).(map[string]any); o["sign"] != nil {
+				signing++
 			}
 		}
 		return nil

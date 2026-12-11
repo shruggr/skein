@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"testing"
+	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
@@ -19,6 +20,7 @@ import (
 	"github.com/shruggr/skein/gohost/signerwasm"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
+	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
 // drawCaptured: a wallet wire that keeps the request frame go-sdk's client makes (and answers nothing).
@@ -49,16 +51,20 @@ func TestDrawReentersTheSuspendedKernel(t *testing.T) {
 	plaintext := []byte("a field key")
 	c := &drawCaptured{}
 	_, _ = (&substrates.WalletWireTransceiver{Wire: c}).Encrypt(context.Background(), wallet.EncryptArgs{EncryptionArgs: enc, Plaintext: plaintext}, "")
-	frame := c.frame
+	encrypt := c.frame
 	// The POST /sign arrival, signed by the client to the instance (role "user": any proven sender).
 	cw, _ := wallet.NewCompletedProtoWallet(client)
-	payload := map[string]any{"method": "POST", "path": "/sign", "query": "", "headers": map[string]any{}, "body": frame}
+	payload := map[string]any{"method": "POST", "path": "/sign", "query": "", "headers": map[string]any{}, "body": encrypt}
 	sig, err := signed.Signature(context.Background(), cw, ik.PubKey().Compressed(), payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	arrival := map[string]any{"request": map[string]any{"kind": "request", "payload": payload, "signature": sig}, "time": []any{1764547301, 0}}
+	arrival := map[string]any{"request": map[string]any{"record": map[string]any{"kind": "request", "payload": payload, "signature": sig}}}
+	at := time.Unix(1764547301, 0)
 	rows := []any{map[string]any{"kind": "request", "path": "/sign", "role": "user", "handler": "next.main.sign"}}
+	nextApp := imagetest.Next(next)
+	nextApp.Services = []string{"signer"}
+	inst := imagetest.Spec{Rows: rows, Apps: []imagetest.App{nextApp}, Identity: ik.PubKey().Compressed(), Handle: "a"}
 
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		sg, err := signer.New(e.rt, signerwasm.Bytes())
@@ -67,15 +73,15 @@ func TestDrawReentersTheSuspendedKernel(t *testing.T) {
 		}
 		defer sg.Close()
 
-		// run: instance "a" on se, made if new; the POST /sign through CHECK, COMMIT and the due
-		// calls, with the wallet the signer whose draw re-enters k. Its answer's frame, the draw the
-		// signer got, the signing thread; failDraw: the draw fails instead (the due calls' error).
+		// sign: instance "a" on se, made; the POST /sign entered and written, then the due calls,
+		// with the wallet the signer whose draw re-enters k. Its answer's frame, the draw the signer
+		// got, the signing thread; failDraw: the draw fails instead (the due call's error).
 		type ran struct {
 			frame, drawn []byte
 			signing      cid.Cid
 			dueErr       error
 		}
-		run := func(se store.Engine, fresh, failDraw bool) ran {
+		sign := func(se store.Engine, failDraw bool) ran {
 			t.Helper()
 			k := newKernel(t, e)
 			var out ran
@@ -92,85 +98,63 @@ func TestDrawReentersTheSuspendedKernel(t *testing.T) {
 					return d, err
 				}, nil)
 			}}
-			w, _ := se.Writer("a")
-			if err := k.Open(w, peers); err != nil {
-				t.Fatal(err)
+			w := mustWriter(t, se, "a")
+			made(t, k, w, inst, peers)
+			admitted := enter(t, k, w, arrival, at, peers)
+			if admitted.Step == nil {
+				t.Fatalf("not admitted: %+v %s", admitted, bodyOf(admitted.Response))
 			}
-			var th cid.Cid
-			if fresh {
-				put := func(v any) cid.Cid { return asCID(t, ok(t)(k.Op("put", v))) }
-				ok(t)(k.Op("putblock", map[string]any{"cid": rawCID(next), "bytes": next}))
-				prog := put(map[string]any{"kind": "program", "name": "next", "app": "next", "code": map[string]any{"wasm": rawCID(next)}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
-				app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
-				g := put(map[string]any{"kind": "genesis", "identity": ik.PubKey().Compressed(), "handle": "a", "routes": rows,
-					"heads": map[string]any{"next/app": app}, "services": map[string]any{"next": []any{"signer"}}})
-				ok(t)(k.Op("image", map[string]any{"image": g, "time": []any{1, 0}}))
-				r, err := k.Check(arrival)
-				if err != nil {
-					t.Fatal(err)
-				}
-				fs, _ := dagcbor.Fields(r.OK)
-				if fs["ready"] == nil {
-					t.Fatalf("not ready: %v %q", asMap(t, ok(t)(r, nil)), r.Error)
-				}
-				th = asCID(t, asMap(t, asMap(t, ok(t)(k.Commit(fs["ready"])))["committed"])["thread"])
-			}
+			th := admitted.Thread
 			// The test fixes the order itself: the handler's step (its own due call; it launches the
 			// signing thread S and waits on it), then S's own due call.
-			if fresh {
-				ok(t)(k.Op("due", dueArg(th)))
+			enter(t, k, w, map[string]any{"due": th}, time.Now(), peers)
+			fs, err := store.Under(w, store.ThreadFacts)
+			if err != nil {
+				t.Fatal(err)
 			}
-			for _, x := range ok(t)(k.Op("events", map[string]any{"prefix": "kernel/thread/"})).([]any) {
-				m := asMap(t, x)
-				id := asCID(t, m["id"])
-				if toInt(asMap(t, m["version"])["i"]) == 0 {
-					id = asCID(t, asMap(t, m["record"])["thread"])
-				}
-				if !id.Equals(th) && fresh {
+			// S: the thread the handler's step launched (stated at its write), neither the image's
+			// thread nor the request's.
+			image, _, _ := store.FirstStep(w)
+			for _, f := range fs {
+				if id := threadOf(t, f.Name); !id.Equals(th) && !id.Equals(image.Thread) {
 					out.signing = id
 				}
 			}
 			if failDraw {
-				r, err := k.Op("due", dueArg(out.signing))
-				if err == nil && r.Error == "" {
-					t.Fatalf("a failing draw: the due call answered %v", r)
+				_, err := k.Enter(w, frame(t, map[string]any{"due": out.signing}, time.Now()), nil, peers)
+				if err == nil {
+					t.Fatal("a failing draw: the due call answered")
 				}
-				out.dueErr = errors.Join(err, errors.New(r.Error))
+				out.dueErr = err
 				if k.Dead() == nil { // the host's fault: the import failed, the kernel copy is discarded
 					t.Fatal("a failing draw: the kernel is not dead")
 				}
 				if depth != 0 {
 					t.Fatal("unwound unevenly")
 				}
-				k.Close()
 				return out
 			}
-			runDue(t, k, 0)
+			runDue(t, k, w, peers, 0)
 			if depth != 0 {
 				t.Fatal("unwound unevenly")
 			}
-			if fresh {
-				body := asMap(t, ok(t)(k.Op("answer", th)))["answer"]
-				ans, err := dagcbor.Map(asMap(t, body)["body"].([]byte))
-				if err != nil || ans["state"] != "finished" {
-					t.Fatalf("the request's answer: %v %v", ans, err)
-				}
-				res := asMap(t, ans["result"])
-				if res["check"] != "host" {
-					t.Fatalf("the check %v", res["check"])
-				}
-				out.frame = res["frame"].([]byte)
+			ans := answerOf(t, w, th)
+			body, err := dagcbor.Map(ans["body"].([]byte))
+			if err != nil || body["state"] != "finished" {
+				t.Fatalf("the request's answer: %v %v", body, err)
 			}
+			res := asMap(t, body["result"])
+			if res["check"] != "host" {
+				t.Fatalf("the check %v", res["check"])
+			}
+			out.frame = res["frame"].([]byte)
 			if k.Dead() != nil {
 				t.Fatalf("the kernel died: %v", k.Dead())
-			}
-			if err := k.Close(); err != nil {
-				t.Fatal(err)
 			}
 			return out
 		}
 
-		got := run(mem.New(), true, false)
+		got := sign(mem.New(), false)
 		if !got.signing.Defined() || got.frame[0] != 0 {
 			t.Fatalf("signing thread %v, answer %x", got.signing, got.frame)
 		}
@@ -201,7 +185,7 @@ func TestDrawReentersTheSuspendedKernel(t *testing.T) {
 		}
 
 		// A rerun on a fresh store: the same bytes.
-		if again := run(mem.New(), true, false); !bytes.Equal(again.frame, got.frame) || !again.signing.Equals(got.signing) {
+		if again := sign(mem.New(), false); !bytes.Equal(again.frame, got.frame) || !again.signing.Equals(got.signing) {
 			t.Fatalf("a rerun answered %x", again.frame)
 		}
 
@@ -209,42 +193,29 @@ func TestDrawReentersTheSuspendedKernel(t *testing.T) {
 		// is dead); nothing of it is written — the due call after it, on a fresh kernel with a draw
 		// that works, answers the same bytes.
 		se := mem.New()
-		failed := run(se, true, true)
+		failed := sign(se, true)
 		if failed.dueErr == nil {
 			t.Fatal("no error")
 		}
 		t.Logf("a failing draw: %v", failed.dueErr)
 		k := newKernel(t, e)
 		var drawn []byte
-		if err := k.Open(mustWriter(t, se, "a"), Peers{Notify: quiet.Notify, Wallet: func(f []byte, draw func(int) ([]byte, error)) ([]byte, error) {
+		peers := Peers{Notify: quiet.Notify, Wallet: func(f []byte, draw func(int) ([]byte, error)) ([]byte, error) {
 			return sg.Answer(key, f, func(n int) ([]byte, error) { d, err := draw(n); drawn = d; return d, err }, nil)
-		}}); err != nil {
-			t.Fatal(err)
-		}
+		}}
 		// Outside a wallet call the kernel refuses the draw and stays alive.
 		if d, err := k.draw(32); err == nil || k.Dead() != nil {
 			t.Fatalf("a draw outside a wallet call: %x %v (dead: %v)", d, err, k.Dead())
 		}
-		runDue(t, k, 0)
+		runDue(t, k, mustWriter(t, se, "a"), peers, 0)
 		if !bytes.Equal(drawn, got.drawn) {
 			t.Fatalf("after the failed call: the draw %x", drawn)
 		}
-		if err := k.Close(); err != nil {
-			t.Fatal(err)
-		}
+		// After the calls, none in progress: refused again, the kernel alive.
 		if _, err := k.draw(32); err == nil || k.Dead() != nil {
-			t.Fatalf("a draw with nothing open: %v (dead: %v)", err, k.Dead())
+			t.Fatalf("a draw with no call in progress: %v (dead: %v)", err, k.Dead())
 		}
 	})
-}
-
-func mustWriter(t testing.TB, se store.Engine, h string) store.Store {
-	t.Helper()
-	w, err := se.Writer(h)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return w
 }
 
 // reentrantView: a source's view that, at its first key read, runs onRead (from inside the kernel's
@@ -271,31 +242,29 @@ func (v *reentrantView) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV
 
 func (v *reentrantView) Close() error { v.closed++; return v.View.Close() }
 
-// A re-entrant export call does not release the op's sources (the coordinator's ruling, plan-ka-signer
-// C-2): inside an `events` op over another instance's facts, while the kernel reads the source it
-// bound, the host calls the kernel's `skein_draw` (refused there: no wallet call is drawing; the
-// kernel unharmed) — the source stays bound and open through it, the op answers exactly what it
-// answers with no re-entry, and the source is closed once, when the op returns.
+// A re-entrant export call does not release the call's sources (the coordinator's ruling,
+// plan-ka-signer C-2): inside one call — a read row whose program reads another instance's facts
+// (next.wasm `srcevents`) — while the kernel reads the source it bound, the host calls the kernel's
+// `skein_draw` (refused there: no wallet call is drawing; the kernel unharmed) — the source stays
+// bound and open through it, the call answers exactly what it answers with no re-entry, and the
+// source is closed once, when the call returns.
 func TestReentryKeepsTheOpsSources(t *testing.T) {
+	next := readFile(t, "kernel-zig/test/call/next.wasm")
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		eachStore(t, func(t *testing.T, se store.Engine) {
 			k := newKernel(t, e)
-			for _, h := range []string{"a", "b"} {
-				if err := k.Open(mustWriter(t, se, h), quiet); err != nil {
-					t.Fatal(err)
-				}
-				genesis(t, k, h, []any{row}, nil)
-				k.Close()
-			}
-			q := map[string]any{"source": "b", "prefix": "kernel/"}
-			read := func(reenter bool) ([]any, *reentrantView) {
+			src := map[string]any{"kind": "read", "path": "/src", "role": "anyone", "handler": "next.main.srcevents",
+				"frame": map[string]any{"source": "b", "prefix": "kernel/"}}
+			made(t, k, mustWriter(t, se, "a"), spec("a", []any{row, src}, imagetest.Next(next)), quiet)
+			made(t, k, mustWriter(t, se, "b"), spec("b", []any{row}), quiet)
+			read := func(reenter bool) ([]byte, *reentrantView) {
 				t.Helper()
 				var rv *reentrantView
-				src := sourcesOf(se)
-				av, _ := se.View("a")
+				sources := sourcesOf(se)
+				av := mustView(t, se, "a")
 				defer av.Close()
-				if err := k.OpenView(av, Peers{Notify: quiet.Notify, Source: func(name string) (store.View, error) {
-					v, err := src(name)
+				peers := Peers{Notify: quiet.Notify, Source: func(name string) (store.View, error) {
+					v, err := sources(name)
 					if v == nil || err != nil {
 						return v, err
 					}
@@ -314,23 +283,24 @@ func TestReentryKeepsTheOpsSources(t *testing.T) {
 						}
 					}
 					return rv, nil
-				}}); err != nil {
-					t.Fatal(err)
-				}
-				defer k.Close()
-				rows := ok(t)(k.Events(q)).([]any)
+				}}
+				r := pass(t, k, av, request("GET", "/src", nil), time.Unix(2, 0), peers)
 				if rv == nil || rv.closed != 1 || len(k.sources) != 0 {
-					t.Fatalf("after the op: the source %+v, %d bound", rv, len(k.sources))
+					t.Fatalf("after the call: the source %+v, %d bound", rv, len(k.sources))
 				}
-				return rows, rv
+				if r.Response == nil || r.Response.Status != 200 {
+					t.Fatalf("%+v", r)
+				}
+				return r.Response.Body, rv
 			}
 			plain, _ := read(false)
 			got, rv := read(true)
 			if rv.onRead != nil {
 				t.Fatal("the re-entry did not run")
 			}
-			if len(plain) == 0 || !bytes.Equal(dagcbor.MustEncode(plain), dagcbor.MustEncode(got)) {
-				t.Fatalf("with the re-entry %v, without %v", got, plain)
+			rows, _ := dagcbor.Map(plain)
+			if l, _ := rows["rows"].([]any); len(l) == 0 || !bytes.Equal(plain, got) {
+				t.Fatalf("with the re-entry %v, without %v", got, rows)
 			}
 		})
 	})

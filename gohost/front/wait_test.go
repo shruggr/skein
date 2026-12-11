@@ -16,7 +16,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/bsv-blockchain/go-sdk/wallet/substrates"
 	"github.com/ipfs/go-cid"
-	mh "github.com/multiformats/go-multihash"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/due"
@@ -29,6 +28,7 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/tell"
+	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
 // Design 2d, the front's wait over a real pool: an instance "a" of the kernel's test program
@@ -205,50 +205,38 @@ func waitFrontWith(t *testing.T, b enginetest.Backend, more ...tell.Service) (*F
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, _ := mh.Sum(wasm, mh.SHA2_256, -1)
-	code := cid.NewCidV1(cid.Raw, h)
-	err = p.Job(context.Background(), "a", func(w *pool.Writer) error {
-		put := func(v any) cid.Cid {
-			r, err := w.Op("put", v)
-			if err != nil || r.Error != "" {
-				t.Fatalf("put: %v %s", err, r.Error)
-			}
-			c, _ := dagcbor.Decode(r.OK)
-			return c.(cid.Cid)
-		}
-		if r, err := w.Op("putblock", map[string]any{"cid": code, "bytes": wasm}); err != nil || r.Error != "" {
-			t.Fatalf("putblock: %v %s", err, r.Error)
-		}
-		prog := put(map[string]any{"kind": "program", "name": "next", "app": "next", "code": map[string]any{"wasm": code}, "inputs": map[string]any{}, "services": []any{}, "description": ""})
-		app := put(map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": prog}})
-		g := put(map[string]any{"kind": "genesis", "identity": ik.PubKey().Compressed(), "handle": "a", "routes": waitRows, "heads": map[string]any{"next/app": app},
-			"services": map[string]any{"next": []any{"signer"}}})
-		if r, err := w.Op("image", map[string]any{"image": g, "time": []any{1, 0}}); err != nil || r.Error != "" {
-			t.Fatalf("image: %v %s", err, r.Error)
-		}
-		return nil
-	})
+	// The instance: rows waitRows, the app next holding the kernel service `signer`, the test key's
+	// identity — made by the {image} arrival.
+	next := imagetest.Next(wasm)
+	next.Services = []string{"signer"}
+	im := imagetest.MustBuild(t, imagetest.Spec{Rows: waitRows, Apps: []imagetest.App{next}, Identity: ik.PubKey().Compressed(), Handle: "a"})
+	out, err := p.Image(context.Background(), "a", im.Given, im.Input, time.Unix(1, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The genesis's step ran in the append's job (kernel-app stage 3).
-	if answerOn(t, f, threadOfFirstStep(t, f))["answer"] == nil {
-		t.Fatal("the genesis's step did not run in its job")
+	if !out.Wrote {
+		if out.Response != nil {
+			t.Fatalf("the image: %d %s", out.Response.Status, out.Response.Body)
+		}
+		t.Fatalf("the image: %+v", out)
+	}
+	// The image's step ran in its job and ended its thread (kernel-app stage 4: one step).
+	if st, _ := threadOn(t, f, threadOfFirstStep(t, f)); !st.Ended {
+		t.Fatal("the image's step did not end its thread in its job")
 	}
 	return f, s, ik
 }
 
-// threadOfFirstStep: the thread of instance a's first step (the genesis's).
+// threadOfFirstStep: the thread of instance a's first step (the image's).
 func threadOfFirstStep(t *testing.T, f *Front) cid.Cid {
 	t.Helper()
 	var th cid.Cid
-	if err := f.o.Pool.View(context.Background(), "a", func(c *pool.Call) error {
-		r, err := c.Op("events", map[string]any{"name": "kernel/step", "limit": 1})
-		if err != nil || r.Error != "" {
-			t.Fatalf("events: %v %s", err, r.Error)
+	if err := f.o.Pool.View(context.Background(), "a", func(v store.View) error {
+		first, ok, err := store.FirstStep(v)
+		if err != nil || !ok {
+			t.Fatalf("the first step: %v %v", ok, err)
 		}
-		rows, _ := dagcbor.Decode(r.OK)
-		th, _ = rows.([]any)[0].(map[string]any)["record"].(map[string]any)["thread"].(cid.Cid)
+		th = first.Thread
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -256,21 +244,44 @@ func threadOfFirstStep(t *testing.T, f *Front) cid.Cid {
 	return th
 }
 
-// answerOn: the `answer` op's {answer?} of thread on a view of a.
-func answerOn(t *testing.T, f *Front, thread cid.Cid) map[string]any {
+// threadOn: thread's newest step on a view of a (store.ThreadStep; its zero value: none), and the
+// client's answer it ended with (nil: not ended, or no client) — what the old `answer` op answered.
+func threadOn(t *testing.T, f *Front, thread cid.Cid) (store.SettledStep, map[string]any) {
 	t.Helper()
-	var out map[string]any
-	if err := f.o.Pool.View(context.Background(), "a", func(c *pool.Call) error {
-		r, err := c.Op("answer", thread)
-		if err != nil || r.Error != "" {
-			t.Fatalf("answer: %v %s", err, r.Error)
+	var st store.SettledStep
+	var ans map[string]any
+	if err := f.o.Pool.View(context.Background(), "a", func(v store.View) error {
+		var ok bool
+		var err error
+		st, ok, err = store.ThreadStep(v, thread)
+		if err != nil || !ok || !st.Ended || !st.Client.Defined() {
+			return err
 		}
-		out, err = dagcbor.Map(r.OK)
+		ans, err = recordOn(v, st.Client)
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return out
+	return st, ans
+}
+
+// answerOn: the client's answer thread ended with (nil: none yet).
+func answerOn(t *testing.T, f *Front, thread cid.Cid) map[string]any {
+	t.Helper()
+	_, ans := threadOn(t, f, thread)
+	return ans
+}
+
+// recordOn: the record c read from v, decoded.
+func recordOn(v store.View, c cid.Cid) (map[string]any, error) {
+	b, ok, err := v.Get(c.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errors.New("no record " + c.String())
+	}
+	return dagcbor.Map(b)
 }
 
 // until: f true within a while (the due service's work is its own goroutine's).
@@ -283,39 +294,30 @@ func until(t *testing.T, what string, f func() bool) {
 	}
 }
 
-// commitOnly: CHECK and COMMIT of a request to path, as the front makes them, without the front's
-// wait: the committed map.
-func commitOnly(t *testing.T, f *Front, path string) map[string]any {
+// commitOnly: a request to path as the front makes it (its view pass and its one job:
+// pool.Pool.Enter), without the front's wait: what it came to, its admitting step written.
+func commitOnly(t *testing.T, f *Front, path string) pool.Entered {
 	t.Helper()
 	return commitRecord(t, f, Record{Method: "POST", Path: path}.value())
 }
 
 // commitRecord: commitOnly of a request record.
-func commitRecord(t *testing.T, f *Front, rec map[string]any) map[string]any {
+func commitRecord(t *testing.T, f *Front, rec map[string]any) pool.Entered {
 	t.Helper()
-	a := arrival(rec, 0, time.Now())
-	var checked kernel.Reply
-	if err := f.o.Pool.View(context.Background(), "a", func(c *pool.Call) (err error) {
-		checked, err = c.Check(a)
-		return err
-	}); err != nil {
+	e, err := f.o.Pool.Enter(context.Background(), "a", arrival(rec, 0), time.Now())
+	if err != nil {
 		t.Fatal(err)
 	}
-	var c pool.Committed
-	if err := f.o.Pool.Job(context.Background(), "a", func(w *pool.Writer) (err error) {
-		c, err = w.Commit(a, checked)
-		return err
-	}); err != nil {
-		t.Fatal(err)
+	if !e.Wrote || !e.Thread.Defined() {
+		if e.Response != nil {
+			t.Fatalf("not committed: %d %s", e.Response.Status, e.Response.Body)
+		}
+		t.Fatalf("not committed: %+v", e)
 	}
-	cm, ok := committedOf(c.Reply)
-	if !ok {
-		t.Fatalf("not committed: %s", c.Reply.Error)
-	}
-	return cm
+	return e
 }
 
-// serve: a request to path through the whole front flow (CHECK, COMMIT, the wait).
+// serve: a request to path through the whole front flow (the call, its job, the wait).
 func serve(f *Front, path string) *httptest.ResponseRecorder {
 	return serveRecord(f, Record{Method: "POST", Path: path}.value())
 }
@@ -353,9 +355,9 @@ func (c *captured) TransmitToWallet(_ context.Context, m []byte) ([]byte, error)
 }
 
 // signingThread: a signing thread of instance "a" (/sign-nowait: go-sdk's createSignature frame)
-// whose step is held (holdStep: the third step written after arming — after /sign-nowait's COMMIT and
-// its handler's step, each the due service's call in turn), and the release that lets the due
-// service land it.
+// whose step is held (holdStep: the third step written after arming — after /sign-nowait's admitting
+// step and its handler's step, the due service's call), and the release that lets the due service
+// land it.
 func signingThread(t *testing.T, f *Front, fs *failing, ik *ec.PrivateKey) (cid.Cid, func()) {
 	t.Helper()
 	c := &captured{}
@@ -370,11 +372,9 @@ func signingThread(t *testing.T, f *Front, fs *failing, ik *ec.PrivateKey) (cid.
 		t.Fatal(err)
 	}
 	release := fs.holdStep(2)
-	cm := commitRecord(t, f, signedRecord(t, stranger, ik, "/sign-nowait", c.frame))
-	th, _ := cm["thread"].(cid.Cid)
-	until(t, "/sign-nowait answered", func() bool { return answerOn(t, f, th)["answer"] != nil })
-	ans, _ := answerOn(t, f, th)["answer"].(map[string]any)
-	body, _ := ans["body"].([]byte)
+	th := commitRecord(t, f, signedRecord(t, stranger, ik, "/sign-nowait", c.frame)).Thread
+	until(t, "/sign-nowait answered", func() bool { return answerOn(t, f, th) != nil })
+	body, _ := answerOn(t, f, th)["body"].([]byte)
 	m, err := dagcbor.Map(body)
 	st, _ := m["thread"].(cid.Cid)
 	until(t, "the signing step held", func() bool { return fs.heldThread().Defined() })
@@ -394,8 +394,8 @@ func awaiting(t *testing.T, ik *ec.PrivateKey, st cid.Cid) map[string]any {
 	return signedRecord(t, stranger, ik, "/awaitthread", st.Bytes())
 }
 
-// Stage S2: a request that must wait registers, then reads its thread's answer (the kernel's `answer`
-// op), then waits. A waiter registered AFTER the thread's last step was saved (told to the front's
+// Stage S2: a request that must wait registers, then reads its thread's answer (its newest step,
+// store.ThreadStep: ended, and the client's answer), then waits. A waiter registered AFTER the thread's last step was saved (told to the front's
 // service with no waiter) still answers, at once. One that waits is woken by each step's save told,
 // and reads again. A failed thread's client gets its error (500); its latest step ends failed.
 func TestWaitThreadFact(t *testing.T) {
@@ -406,13 +406,12 @@ func TestWaitThreadFact(t *testing.T) {
 			// Committed waiting on a signing thread; then woken and finished when its step lands (its
 			// fact saved, handed over with no waiter); only then the waiter.
 			st, release := signingThread(t, f, fs, ik)
-			cm := commitRecord(t, f, awaiting(t, ik, st))
-			thread, _ := cm["thread"].(cid.Cid)
-			if cm["state"] != "waiting" || !thread.Defined() {
-				t.Fatalf("%v", cm)
+			thread := commitRecord(t, f, awaiting(t, ik, st)).Thread
+			if s, _ := threadOn(t, f, thread); s.Ended {
+				t.Fatalf("the request's thread ended while its signing thread is held: %+v", s)
 			}
 			release()
-			until(t, "the request's thread finished", func() bool { return answerOn(t, f, thread)["answer"] != nil })
+			until(t, "the request's thread finished", func() bool { return answerOn(t, f, thread) != nil })
 			if f.Waiting() != 0 {
 				t.Fatal("a waiter before any wait")
 			}
@@ -447,28 +446,21 @@ func TestWaitThreadFact(t *testing.T) {
 			}
 			// A failed thread (the handler exits 1): its fact says errored; the client's error is the
 			// fact's thread's response (500, the error's text), read as any waiter reads it.
-			bm := commitOnly(t, f, "/boom")
-			bt, _ := bm["thread"].(cid.Cid)
+			bt := commitOnly(t, f, "/boom").Thread
 			w = httptest.NewRecorder()
 			f.await(ctx, ctx, w, "a", bt)
 			if w.Code != 500 {
 				t.Fatalf("the failed thread's client: %d %s", w.Code, w.Body)
 			}
 			var fact map[string]any
-			if err := f.o.Pool.View(ctx, "a", func(c *pool.Call) error {
-				r, err := c.Op("events", map[string]any{"name": threadFact(bt), "latest": true})
-				if err != nil || r.Error != "" {
-					return errors.Join(err, errors.New(r.Error))
+			if err := f.o.Pool.View(ctx, "a", func(v store.View) error {
+				st, ok, err := store.ThreadStep(v, bt)
+				if err != nil || !ok {
+					return errors.Join(err, errors.New("the failed thread has no step"))
 				}
-				rows, _ := dagcbor.Decode(r.OK)
-				fact = rows.([]any)[0].(map[string]any)["record"].(map[string]any)
-				p, err := c.Op("get", fact["kernel"])
-				if err != nil || p.Error != "" {
-					return errors.Join(err, errors.New(p.Error))
-				}
-				part, _ := dagcbor.Decode(p.OK)
-				fact["part"] = part
-				return nil
+				part, err := recordOn(v, st.Kernel)
+				fact = map[string]any{"thread": st.Thread, "part": part}
+				return err
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -493,15 +485,14 @@ func TestWaitNotProcessed(t *testing.T) {
 			if w := serve(f, "/ping"); w.Code != 200 {
 				t.Fatalf("%d %s", w.Code, w.Body)
 			}
-			if err := f.o.Pool.View(context.Background(), "a", func(c *pool.Call) error {
-				r, err := c.Op("events", map[string]any{"prefix": ThreadFacts})
-				if err != nil || r.Error != "" {
-					t.Fatalf("events: %v %s", err, r.Error)
+			if err := f.o.Pool.View(context.Background(), "a", func(v store.View) error {
+				rows, err := store.Under(v, ThreadFacts)
+				if err != nil {
+					t.Fatalf("the thread facts: %v", err)
 				}
-				rows, _ := dagcbor.Decode(r.OK)
 				by := map[string]int{}
-				for _, x := range rows.([]any) {
-					by[x.(map[string]any)["name"].(string)]++
+				for _, x := range rows {
+					by[x.Name]++
 				}
 				// the image's thread (its one step, kernel.genesis: kernel-app stage 4) and the
 				// request's (its admitting step and its handler's)
@@ -538,10 +529,9 @@ func TestService(t *testing.T) {
 		t.Fatalf("%+v", sv)
 	}
 	st, release := signingThread(t, f, fs, ik)
-	cm := commitRecord(t, f, awaiting(t, ik, st))
-	th, _ := cm["thread"].(cid.Cid)
-	if cm["state"] != "waiting" || !th.Defined() {
-		t.Fatalf("%v", cm)
+	th := commitRecord(t, f, awaiting(t, ik, st)).Thread
+	if s, _ := threadOn(t, f, th); s.Ended {
+		t.Fatalf("the request's thread ended while its signing thread is held: %+v", s)
 	}
 	k, ch := f.ws.add("a", th)
 	defer f.ws.remove(k, ch)
@@ -573,8 +563,9 @@ func TestService(t *testing.T) {
 }
 
 // Kernel-app stage 1: the same unsigned request twice is one thread. A copy sent while the first
-// waits is not logged again: its CHECK names the thread and the front follows it, so both are
-// woken by the one thread's end and answered the same; a copy sent after it ended is answered at once.
+// waits is not logged again: its call names the thread (plan-ka-stage5 2.2) and the front follows it,
+// so both are woken by the one thread's end and answered the same, from the thread's `client`; a copy
+// sent after it ended is answered at once.
 func TestSameRequestFollowsItsThread(t *testing.T) {
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
@@ -619,15 +610,14 @@ func TestSameRequestFollowsItsThread(t *testing.T) {
 				t.Fatalf("the copy after: %d %s after %v", w.Code, w.Body, time.Since(start))
 			}
 			// One entry: the route's request fact stated once.
-			if err := f.o.Pool.View(context.Background(), "a", func(c *pool.Call) error {
-				r, err := c.Op("events", map[string]any{"prefix": "kernel/request/"})
-				if err != nil || r.Error != "" {
-					return errors.Join(err, errors.New(r.Error))
+			if err := f.o.Pool.View(context.Background(), "a", func(v store.View) error {
+				rows, err := store.Under(v, "kernel/request/")
+				if err != nil {
+					return err
 				}
-				rows, _ := dagcbor.Decode(r.OK)
 				n := 0
-				for _, x := range rows.([]any) {
-					if strings.Contains(x.(map[string]any)["name"].(string), "awaitthread-open") {
+				for _, x := range rows {
+					if strings.Contains(x.Name, "awaitthread-open") {
 						n++
 					}
 				}

@@ -1,9 +1,10 @@
 // Package kernel runs skein's wasm kernel (kernel-zig, `zig build wasm`) as Go values, to the
 // kernel's own interface (kernel-zig/src/wasm.zig, wasm_store.zig, engine_host.zig): an Engine is the
-// kernel compiled once with its 31 imports defined once; a Kernel is one instance of it, opened on
-// one instance's store at a time (a writer, a view, the host chain holder) or used for one
-// skein_boot. Every import finds the Kernel it serves from the call itself (engine.Caller.Data), and
-// the Kernel holds what it is open on: its stores by kernel store id and its Peers. No globals.
+// kernel compiled once with its 23 imports defined once; a Kernel is one instance of it, used for
+// one call at a time (Enter: skein_enter over the store the host binds for that call, a view or the
+// instance's writer) and holding nothing of an instance between calls. Every import finds the Kernel
+// it serves from the call itself (engine.Caller.Data), and the Kernel holds what the call is bound
+// to: its store, its Peers and the call's notes. No globals.
 //
 // Programs (an app's wasm) are counted for fuel by the fuel compiler the instance declares (its
 // `kernel/fuel`, named in the kernel's compile call; kernel-app fuel stage) — one of the compilers

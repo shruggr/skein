@@ -1,7 +1,7 @@
 // Package front is the host's HTTP front: one request record per HTTP request, handed to the
-// kernel of the instance the path names, and the client answered from what the kernel's CHECK ends
-// in (kernel-zig/src/scheduler.zig): a refusal, a read's answer, or READY (committed on the
-// instance's queue).
+// kernel of the instance the path names (pool.Pool.Enter: its view pass, and its one job when the
+// pass built a step), and the client answered from what the call ends in (kernel-zig/src/scheduler.zig
+// enter): the kernel's response (a refusal, a read's answer), or a thread followed for its answer.
 //
 // The host matches no route: the only rules here name the instance — a path starting `/@<handle>`,
 // else the host-name table, else the request's host name `<handle>.<…>`, else the default instance when
@@ -19,7 +19,7 @@
 //
 // Other carriers (H2, ServeRecord): a request record that did not come over HTTP (a host service's
 // `signed` request) goes through the same flow from its record on — whether the host runs the
-// instance, CHECK, the refusal, read or READY, the wait for the thread's fact — and is answered as
+// instance, the call, the response or the wait for the thread's fact — and is answered as
 // ServeHTTP answers before any BRC-104 signing. Its caller names the instance with InstanceOf.
 //
 // CORS (H2): every answer ServeHTTP writes carries the four `Access-Control-*: *` headers, and a
@@ -30,24 +30,20 @@ package front
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
 	"time"
 	"unicode/utf8"
 
-	"github.com/ipfs/go-cid"
-
 	"github.com/shruggr/skein/gohost/auth"
-	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
 )
 
 const (
 	// DefaultMaxBody: the largest request body taken. The body is copied into the kernel's memory
-	// several times per CHECK and the pool discards a kernel past 128 MiB.
+	// several times per call and the pool discards a kernel past 128 MiB.
 	DefaultMaxBody = 4 << 20
 	// DefaultAnswerWait: how long a request waits for its answer after the commit: a waiting
 	// thread's fact `kernel/thread/<thread>` (design 2d). Then 202.
@@ -57,7 +53,7 @@ const (
 )
 
 // Options of a Front. Pool and Stopped are required. The chain is the pool's (pool.Config.Chain): a
-// request whose check asks it is validated in its CHECK and joined in its COMMIT.
+// request whose check asks it is validated in its call and its half written with its step.
 type Options struct {
 	Pool           *pool.Pool
 	MaxBody        int64         // 0 → DefaultMaxBody
@@ -268,8 +264,8 @@ func writeNoInstance(w http.ResponseWriter, h string) {
 
 // ServeRecord: one request record that did NOT come over HTTP (first: a host service's `signed`
 // request), through the same flow as an HTTP request after its record is built: whether the host runs
-// the instance checked (404 ERR_NO_INSTANCE), the record's text checked (400 ERR_BAD_REQUEST), CHECK under
-// RequestTimeout, then the refusal, read or READY (COMMIT and the wait for the thread's fact) —
+// the instance checked (404 ERR_NO_INSTANCE), the record's text checked (400 ERR_BAD_REQUEST), the call
+// under RequestTimeout, then the response or the wait for the thread's fact —
 // answered into w exactly as ServeHTTP answers before any BRC-104 signing and without its CORS
 // headers. The answer is written UNSIGNED. A panic is recovered as ServeHTTP recovers it (500
 // ERR_HOST when nothing was written).
@@ -312,54 +308,26 @@ func (f *Front) ServeRecord(ctx context.Context, rw http.ResponseWriter, handle 
 }
 
 // answer: the flow from a record on, for both carriers. ctx: the request's (RequestTimeout);
-// client: the carrier's own (done = the client is gone: nothing is written).
+// client: the carrier's own (done = the client is gone: nothing is written). The arrival's view pass
+// and, when it built a step, its one job (pool.Pool.Enter): the kernel's answer written as it is; a
+// thread (written now, or there already: the same request is one thread) followed for its answer.
 func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h string, base int, rec map[string]any) {
-	var rep kernel.Reply
-	a := arrival(rec, base, time.Now())
-	err := f.o.Pool.View(ctx, h, func(c *pool.Call) error {
-		var err error
-		rep, err = c.Check(a)
-		return err
-	})
+	e, err := f.o.Pool.Enter(ctx, h, arrival(rec, base), time.Now())
 	if err != nil {
-		f.failed(w, client, h, "the check", err)
+		var r *kernel.Refusal
+		if errors.As(err, &r) {
+			f.log.Error("front: the kernel took the arrival as invalid", "handle", h, "error", r.Text)
+			writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host made an arrival the kernel refuses: "+r.Text)
+			return
+		}
+		f.failed(w, client, h, "the request", err)
 		return
 	}
-	if rep.Error != "" {
-		f.log.Error("front: the kernel took the arrival as invalid", "handle", h, "error", rep.Error)
-		writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host made an arrival the kernel refuses: "+rep.Error)
+	if e.Response != nil {
+		f.writeAnswer(w, e.Response.Map())
 		return
 	}
-	fs, err := dagcbor.Fields(rep.OK)
-	if err != nil {
-		f.defect(w, h, "the check's answer", err)
-		return
-	}
-	switch {
-	case fs["response"] != nil:
-		f.response(w, h, fs["response"])
-	case fs["read"] != nil:
-		f.read(w, h, fs["read"])
-	case fs["ready"] != nil:
-		f.ready(ctx, client, w, h, a, rep)
-	case fs["thread"] != nil:
-		f.follow(ctx, client, w, h, fs["thread"])
-	default:
-		f.defect(w, h, "the check's answer", fmt.Errorf("neither a response, read, ready nor thread"))
-	}
-}
-
-// follow: the same request's thread is there already (kernel-app stage 1: the same request is one
-// thread, handled once) — nothing was written; this copy is answered from that thread as the first
-// copy is (await).
-func (f *Front) follow(ctx, client context.Context, w http.ResponseWriter, h string, raw dagcbor.Raw) {
-	v, err := dagcbor.Decode(raw)
-	t, ok := v.(cid.Cid)
-	if err != nil || !ok {
-		f.defect(w, h, "the thread answer", fmt.Errorf("not a thread's CID (%v)", err))
-		return
-	}
-	f.await(ctx, client, w, h, t)
+	f.await(ctx, client, w, h, e.Thread)
 }
 
 // failed: a pool or service error, mapped to what the client is told. wrote: whether the failed
@@ -384,97 +352,4 @@ func (f *Front) failed(w http.ResponseWriter, client context.Context, h, what st
 		f.log.Error("front: a request failed", "handle", h, "during", what, "error", err)
 		writeError(w, http.StatusInternalServerError, "ERR_HOST", what+" failed")
 	}
-}
-
-// defect: an answer of the kernel or a service the host cannot read (a host defect).
-func (f *Front) defect(w http.ResponseWriter, h, what string, err error) {
-	f.log.Error("front: an answer the host cannot read", "handle", h, "what", what, "error", err)
-	writeError(w, http.StatusInternalServerError, "ERR_HOST", what+": the host could not read it")
-}
-
-// response: an answer the kernel made (a refusal's body its JSON, D-11), written as it is.
-func (f *Front) response(w http.ResponseWriter, h string, raw dagcbor.Raw) {
-	m, err := dagcbor.Map(raw)
-	if err != nil {
-		f.defect(w, h, "a response", err)
-		return
-	}
-	f.writeAnswer(w, m)
-}
-
-func (f *Front) read(w http.ResponseWriter, h string, raw dagcbor.Raw) {
-	m, err := dagcbor.Map(raw)
-	if err != nil {
-		f.defect(w, h, "a read's answer", err)
-		return
-	}
-	ans, ok := m["answer"].(map[string]any)
-	if !ok {
-		f.defect(w, h, "a read's answer", errors.New("no answer"))
-		return
-	}
-	f.writeAnswer(w, ans)
-}
-
-// ready: COMMIT on the instance's queue (the CHECK's reads its conditions; on the kernel's `again`
-// the CHECK runs again in the turn and its answer is the truth: pool.Writer.Commit); the committed
-// answer, or the refusal of a rerun, or (a thread still waiting) the response its fact says it has
-// (await).
-func (f *Front) ready(ctx, client context.Context, w http.ResponseWriter, h string, a any, checked kernel.Reply) {
-	var c pool.Committed
-	err := f.o.Pool.Job(ctx, h, func(wr *pool.Writer) error {
-		var err error
-		c, err = wr.Commit(a, checked)
-		return err
-	})
-	if err != nil {
-		f.failed(w, client, h, "the commit", err)
-		return
-	}
-	if c.Reply.Error != "" {
-		f.defect(w, h, "the commit", errors.New(c.Reply.Error))
-		return
-	}
-	fs, err := dagcbor.Fields(c.Reply.OK)
-	if err != nil {
-		f.defect(w, h, "the commit's answer", err)
-		return
-	}
-	switch {
-	case fs["response"] != nil:
-		f.response(w, h, fs["response"])
-		return
-	case fs["read"] != nil: // a rerun's CHECK answered a read (the row's role changed under it)
-		f.read(w, h, fs["read"])
-		return
-	case fs["thread"] != nil: // another copy of the same request committed first (COMMIT, or a rerun's CHECK)
-		f.follow(ctx, client, w, h, fs["thread"])
-		return
-	}
-	cm, ok := committedOf(c.Reply)
-	if !ok {
-		f.defect(w, h, "the commit's answer", errors.New("neither committed nor a response"))
-		return
-	}
-	// Kernel-app stage 3: the COMMIT ends at the commit step; the thread's answer comes by its due
-	// calls (the host's due service), awaited.
-	thread, ok := cm["thread"].(cid.Cid)
-	if !ok {
-		f.defect(w, h, "the commit's answer", errors.New("committed, naming no thread"))
-		return
-	}
-	f.await(ctx, client, w, h, thread)
-}
-
-// committedOf: the `committed` map of a COMMIT's answer.
-func committedOf(r kernel.Reply) (map[string]any, bool) {
-	if r.OK == nil {
-		return nil, false
-	}
-	m, err := dagcbor.Map(r.OK)
-	if err != nil {
-		return nil, false
-	}
-	cm, ok := m["committed"].(map[string]any)
-	return cm, ok
 }

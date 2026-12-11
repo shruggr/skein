@@ -4,12 +4,14 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/pebble"
+	"github.com/shruggr/skein/gohost/testsupport/imagetest"
 )
 
-// A check's read of another source across facts is not noted (plan-chain-instance.md section 9, the
+// A call's read of another source across facts is not noted (plan-chain-instance.md section 9, the
 // owner: "Dependant atomic writes dependant on a fact must read that fact explicitly. Ranges can be
 // used to locate which facts are present."): its commit is not refused when a new fact appears under
 // the prefix. A read of one fact by name is noted, and its commit is refused when that fact moves.
@@ -39,7 +41,7 @@ func TestPrefixReadOfAnotherSourceIsNotNoted(t *testing.T) {
 	put("b", fk("b/item/1", 1))
 	chainPut(fk("chain/tx/1", 1))
 
-	// check: what a CHECK of instance a reads through the host (another set, the chain, its own),
+	// check: what a call on instance a reads through the host (another set, the chain, its own),
 	// noted as the kernel notes them; the reads it noted.
 	check := func(reads func(b, ch, own store.Store)) []store.Range {
 		t.Helper()
@@ -183,4 +185,55 @@ func TestReadsAreNotedByTheVersionsFound(t *testing.T) {
 			t.Fatalf("read %d noted %q, want %q", i, r.Got, want[i])
 		}
 	}
+}
+
+// The reads one call makes are noted over that call (plan-ka-stage5 section 5) and handed out with
+// its answer (Entered.Reads), on a view as on the writer: its own reads (Own), a read of one fact of
+// another source by name (that source's), and not a read of another source across facts; the next
+// call starts with none.
+func TestReadsNotedOverOneEnter(t *testing.T) {
+	next := readFile(t, "kernel-zig/test/call/next.wasm")
+	eachEngine(t, func(t *testing.T, e *Engine) {
+		eachStore(t, func(t *testing.T, se store.Engine) {
+			k := newKernel(t, e)
+			src := func(path string, frame map[string]any) map[string]any {
+				return map[string]any{"kind": "read", "path": path, "role": "anyone", "handler": "next.main.srcevents", "frame": frame}
+			}
+			rows := []any{row, src("/one", map[string]any{"source": "b", "name": "kernel/handle", "latest": true}), src("/many", map[string]any{"source": "b", "prefix": "kernel/"})}
+			made(t, k, mustWriter(t, se, "a"), spec("a", rows, imagetest.Next(next)), quiet)
+			made(t, k, mustWriter(t, se, "b"), spec("b", []any{row}), quiet)
+			peers := Peers{Notify: quiet.Notify, Source: sourcesOf(se)}
+			// of: the reads a GET of path over st noted — its own, and another source's.
+			of := func(st store.Store, path string) (own, other []store.Range) {
+				t.Helper()
+				r := pass(t, k, st, request("GET", path, nil), time.Unix(2, 0), peers)
+				if r.Response == nil || r.Response.Status != 200 {
+					t.Fatalf("%s: %+v", path, r)
+				}
+				if k.reads != nil {
+					t.Fatalf("%d reads kept on the kernel after the call", len(k.reads))
+				}
+				for _, x := range r.Reads {
+					if x.Own {
+						own = append(own, x)
+					} else {
+						other = append(other, x)
+					}
+				}
+				return own, other
+			}
+			v := mustView(t, se, "a")
+			defer v.Close()
+			for name, st := range map[string]store.Store{"view": v, "writer": mustWriter(t, se, "a")} {
+				own, other := of(st, "/one")
+				if len(own) == 0 || len(other) != 1 || other[0].Source != "b" || len(other[0].Got) != 1 {
+					t.Fatalf("%s /one: own %+v, other %+v", name, own, other)
+				}
+				own, other = of(st, "/many")
+				if len(own) == 0 || len(other) != 0 {
+					t.Fatalf("%s /many: own %+v, other %+v", name, own, other)
+				}
+			}
+		})
+	})
 }

@@ -20,8 +20,8 @@
 //
 // A DELIVERY is the chain module's body for the transaction (or output) as the chain holds it NOW
 // (chain.Service.StatusBody: its latest version, record and proof), handed to the follower as the
-// arrival {answer: {from: "chain", name: "kernel/chain/tx/<txid hex>", body}, time} through its CHECK
-// and COMMIT. The kernel checks every proof itself and takes a status only when it is newer than the
+// arrival {answer: {from: "chain", name: "kernel/chain/tx/<txid hex>", body}}: one call and its write
+// in a job (pool.Writer.Enter). The kernel checks every proof itself and takes a status only when it is newer than the
 // one its fact holds (409 ERR_NOT_NEWER otherwise), so nothing the service says is trusted and a
 // delivery too many costs one refused check. Taking the latest is enough: each version of the
 // follow fact restates the transaction's whole status.
@@ -34,7 +34,6 @@ package status
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -44,7 +43,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 
 	"github.com/shruggr/skein/gohost/chain"
-	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
@@ -381,7 +379,8 @@ func (s *Service) ended(ws []*tell.Work) {
 	}
 }
 
-// deliver: the status j asks for, as the chain holds it now, through handle's CHECK and COMMIT. → the
+// deliver: the status j asks for, as the chain holds it now, as the `chain` answer to handle — one
+// call on its writer, in one job, its step written (pool.Writer.Enter). → the
 // kernel's refusal code ("" taken, or the same answer's thread there already, or nothing held to
 // deliver); an error is the host's (tried again).
 func (s *Service) deliver(handle string, j job) (string, error) {
@@ -393,7 +392,7 @@ func (s *Service) deliver(handle string, j job) (string, error) {
 	if err != nil || body == nil {
 		return "", err
 	}
-	arrival := map[string]any{"answer": map[string]any{"from": "chain", "name": FollowName(j.txid), "body": body}, "time": stamp(time.Now())}
+	arrival := map[string]any{"answer": map[string]any{"from": "chain", "name": FollowName(j.txid), "body": body}}
 	var code string
 	err = s.c.Pool.Job(s.ctx, handle, func(w *pool.Writer) error {
 		var err error
@@ -412,53 +411,20 @@ func (s *Service) deliver(handle string, j job) (string, error) {
 }
 
 func deliverOne(w *pool.Writer, arrival map[string]any) (string, error) {
-	r, err := w.Check(arrival)
+	e, err := w.Enter(arrival, time.Now())
 	if err != nil {
 		return "", err
 	}
-	if r.Error != "" {
-		return "", fmt.Errorf("check: %s", r.Error)
-	}
-	fs, err := dagcbor.Fields(r.OK)
-	if err != nil {
-		return "", err
-	}
-	if ref, ok := fs["response"]; ok {
-		return refusalCode(ref)
-	}
-	if _, ok := fs["thread"]; ok {
-		return "", nil
-	}
-	if _, ok := fs["ready"]; !ok {
-		return "", errors.New("check answered neither a response, thread nor ready")
-	}
-	cm, err := w.Commit(arrival, r)
-	if err != nil {
-		return "", err
-	}
-	if cm.Reply.Error != "" {
-		return "", fmt.Errorf("commit: %s", cm.Reply.Error)
-	}
-	cf, err := dagcbor.Fields(cm.Reply.OK)
-	if err != nil {
-		return "", err
-	}
-	if ref, ok := cf["response"]; ok {
-		return refusalCode(ref)
+	if e.Response != nil {
+		return refusalCode(*e.Response), nil
 	}
 	return "", nil
 }
 
-// refusalCode: a refusal's code, read from the kernel's JSON body ("?": a refusal with none).
-func refusalCode(raw dagcbor.Raw) (string, error) {
-	r, err := kernel.ParseResponse(raw)
-	if err != nil {
-		return "", err
-	}
+// refusalCode: a refusal's code, read from the kernel's JSON body ("?": a response with none).
+func refusalCode(r kernel.Response) string {
 	if c := r.Code(); c != "" {
-		return c, nil
+		return c
 	}
-	return "?", nil
+	return "?"
 }
-
-func stamp(t time.Time) []any { return []any{t.Unix(), int64(t.Nanosecond())} }
