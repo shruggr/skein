@@ -79,6 +79,7 @@ const cbor = @import("cbor");
 const cidm = @import("cid");
 const json = @import("json.zig");
 const logm = @import("log.zig");
+const chain_status = @import("chain_status.zig");
 const bsvz = @import("bsvz");
 const heads = @import("heads.zig");
 const dispatch = @import("dispatch.zig");
@@ -596,13 +597,19 @@ pub const Runtime = struct {
         return null;
     }
 
-    /// CHECK (SPEC 4): an arrival {request: <record>, time} | {event: <record>, name, time}.
+    /// CHECK (SPEC 4): an arrival {request: <record>, time} | {event: <record>, name, time} |
+    /// {answer: {from: "chain", name, body}, time} (the chain's status of a followed transaction,
+    /// statusCheck).
     pub fn checkIn(rt: *Runtime, a: std.mem.Allocator, store: Store, self: ?Self, arrival: Value) !CheckOut {
         const g = self orelse return .{ .invalid = "check: no first step" };
         if (arrival != .map) return .{ .invalid = "check: want {request, time} or {event, name, time}" };
         if (logm.stampOf(arrival.get("time")) == null) return .{ .invalid = "check: the arrival's stamp, `time: [sec, nsec]`, the host's clock at arrival" };
         const at = logm.stampOf(arrival.get("time")).?.ms();
         if (retiredField(arrival)) |why| return .{ .invalid = why };
+        if (arrival.get("answer")) |ans| {
+            if (arrival.get("request") != null or arrival.get("event") != null) return .{ .invalid = "check: a request, an event or an answer, one of them" };
+            return statusCheck(a, store, ans, arrival.get("time").?);
+        }
         const rows = try dispatch.current(a, store, null);
         const identity_key = g.identity;
         if (arrival.get("request")) |received| {
@@ -1122,8 +1129,9 @@ pub const Runtime = struct {
         const self = (try selfOf(a, rt.store, null)) orelse return .{ .invalid = "commit: no first step" };
         if (ready != .map or !std.mem.eql(u8, Value.str(ready.get("kind")) orelse "", "ready")) return .{ .invalid = "commit: want the READY package CHECK made ({kind: \"ready\", …})" };
         const kind = Value.str(ready.get("arrival")) orelse return .{ .invalid = "commit: no arrival kind" };
+        if (std.mem.eql(u8, kind, "answer")) return rt.statusCommit(a, ready);
         const is_request = std.mem.eql(u8, kind, "request");
-        if (!is_request and !std.mem.eql(u8, kind, "event")) return .{ .invalid = "commit: arrival is request or event" };
+        if (!is_request and !std.mem.eql(u8, kind, "event")) return .{ .invalid = "commit: arrival is request, event or answer" };
         const time = ready.get("time") orelse return .{ .invalid = "commit: no time" };
         if (logm.stampOf(time) == null) return .{ .invalid = "commit: time is [sec, nsec]" };
         const rec = ready.get("record") orelse return .{ .invalid = "commit: no record" };
@@ -1458,6 +1466,116 @@ pub const Runtime = struct {
         try rt.putStep(a, thread, rec.value(), try rt.withMarkers(a, thread, before, try saidItems(a, &said, &.{}, thread), &.{}, end.value()));
         rt.say("committed → {s} {s}", .{ short(a, thread), method });
         return if (waiting == null) thread else null;
+    }
+
+    /// What the kernel reads of the chain's status answer (kernel-app section 6; chain_status.zig), at
+    /// CHECK and again at COMMIT: the answer's shape; its thread (the CID of the opening {kind:
+    /// "thread", arrival: {answer: <the answer's link>}}: the same answer is one thread, handled once);
+    /// the follow fact it names, read (a noted read: the write's condition) — absent: 403
+    /// ERR_NOT_SUBSCRIBED; the body's version of what it speaks of (the transaction, or one of its
+    /// outputs) not above the one the fact holds: 409 ERR_NOT_NEWER.
+    const StatusRead = union(enum) {
+        invalid: []const u8,
+        thread: []const u8,
+        refused: Refusal,
+        ok: struct { name: []const u8, body: chain_status.Body, answer: []const u8, thread: []const u8, content: Value },
+    };
+
+    fn statusRead(a: std.mem.Allocator, store: Store, ans: Value) !StatusRead {
+        if (ans != .map or !std.mem.eql(u8, Value.str(ans.get("from")) orelse "", "chain"))
+            return .{ .invalid = "check: an answer is {from: \"chain\", name: \"kernel/chain/tx/<txid hex>\", body}" };
+        const name = Value.str(ans.get("name")) orelse return .{ .invalid = "check: an answer names the follow fact it is for" };
+        const body = chain_status.bodyOf(ans.get("body") orelse .null) orelse
+            return .{ .invalid = "check: an answer's body is a status {txid, version, record, tx, vout?, proof?, spender?} (chain_status.zig)" };
+        const hex = chain_status.hexOf(body.txid);
+        if (!std.mem.eql(u8, name, try logm.chainTxFactName(a, &hex))) return .{ .invalid = "check: an answer's name is not the follow fact of its body's transaction" };
+        const answer = try cbor.cidOfValue(a, ans);
+        const thread = try cbor.cidOfValue(a, try statusOpening(a, store, answer));
+        if (try lastStepIn(a, store, thread)) |_| return .{ .thread = thread };
+        const held = (try latestFact(a, store, name)) orelse
+            return .{ .refused = refusal(403, "ERR_NOT_SUBSCRIBED", try std.fmt.allocPrint(a, "{s}: the instance does not follow the transaction", .{name})) };
+        const content = (try store.get(a, held)) orelse return error.NotFound;
+        const had = chain_status.heldVersion(content, body.vout);
+        if (body.version <= had) return .{ .refused = refusal(409, "ERR_NOT_NEWER", try std.fmt.allocPrint(a, "{s}: version {d} is not after the one followed ({d})", .{ name, body.version, had })) };
+        return .{ .ok = .{ .name = name, .body = body, .answer = answer, .thread = thread, .content = content } };
+    }
+
+    /// A status answer's thread opening: {kind: "thread", arrival: {answer: <its link>}}.
+    fn statusOpening(a: std.mem.Allocator, store: Store, answer: []const u8) !Value {
+        var arr = cbor.MapBuilder.init(a);
+        try arr.put("answer", cbor.cidv(answer));
+        return openingFor(a, store, null, arr.value());
+    }
+
+    /// CHECK of the chain's status answer (kernel-app section 6; plan-ka-chain 2.5): the kernel's own
+    /// check, no row and no app check — statusRead, then the proof, verified by the kernel itself
+    /// (chain_status.verify) → else 422 ERR_PROOF. READY: {kind: "ready", arrival: "answer", time,
+    /// record: <the answer>, state: <the follow fact's new content>, fuel: 0}.
+    fn statusCheck(a: std.mem.Allocator, store: Store, ans: Value, time: Value) !CheckOut {
+        const s = switch (try statusRead(a, store, ans)) {
+            .invalid => |why| return .{ .invalid = why },
+            .thread => |t| return .{ .thread = t },
+            .refused => |x| return .{ .refused = x },
+            .ok => |x| x,
+        };
+        if (try chain_status.verify(a, s.body)) |why|
+            return .{ .refused = refusal(422, "ERR_PROOF", try std.fmt.allocPrint(a, "{s}: {s}", .{ s.name, why })) };
+        var m = cbor.MapBuilder.init(a);
+        try m.put("kind", cbor.string("ready"));
+        try m.put("arrival", cbor.string("answer"));
+        try m.put("time", time);
+        try m.put("record", ans);
+        try m.put("state", try chain_status.next(a, s.content, s.body, s.answer));
+        try m.put("fuel", cbor.int(0));
+        return .{ .ready = m.value() };
+    }
+
+    /// COMMIT of a status answer's READY: ONE step, in one write (plan-ka-chain M-2) — the thread
+    /// statusRead names, opened and ended by it: method `kernel.chain`, it states the follow fact's
+    /// new content (made again here from the answer and the fact as read, chain_status.next; its `last`
+    /// the answer, a block of the write) and ends done. Its conditions are what CHECK read (the
+    /// follow fact's version among them): a status that committed between them refuses this write
+    /// (`again`), and CHECK again answers ERR_NOT_NEWER or a fresh READY. The same answer committed
+    /// already: its thread, nothing written.
+    fn statusCommit(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
+        const time = ready.get("time") orelse return .{ .invalid = "commit: no time" };
+        const at = logm.stampOf(time) orelse return .{ .invalid = "commit: time is [sec, nsec]" };
+        const ans = ready.get("record") orelse return .{ .invalid = "commit: no record" };
+        const s = switch (try statusRead(a, rt.store, ans)) {
+            .invalid => |why| return .{ .invalid = why },
+            .thread => |t| return .{ .thread = t },
+            .refused => |x| return .{ .refused = x },
+            .ok => |x| x,
+        };
+        const t = rt.statusStep(a, s, ans, at) catch |err| blk: {
+            rt.failed = err;
+            break :blk null;
+        };
+        rt.save();
+        if (rt.failed) |err| {
+            if (rt.lostGuard()) return .{ .again = .store };
+            return .{ .failed = .{ .err = err } };
+        }
+        const r = try rt.answerOf(a, t.?);
+        return .{ .committed = .{ .thread = t.?, .state = r.state } };
+    }
+
+    fn statusStep(rt: *Runtime, a: std.mem.Allocator, s: @FieldType(StatusRead, "ok"), ans: Value, at: syscalls.Stamp) !?[]const u8 {
+        if (!std.mem.eql(u8, try rt.store.put(a, ans), s.answer)) return error.BadEntry;
+        const thread = try rt.store.put(a, try statusOpening(a, rt.store, s.answer));
+        if (!std.mem.eql(u8, thread, s.thread)) return error.BadEntry;
+        var said = program.Said.init(a);
+        _ = try said.list(s.name, try rt.store.put(a, try chain_status.next(a, s.content, s.body, s.answer)));
+        const end = try rt.doneEnd(a, .{ .map = &.{} });
+        var rec = cbor.MapBuilder.init(a);
+        try rec.put("at", cbor.int(at.ms()));
+        try rec.put("method", cbor.string("kernel.chain"));
+        try rec.put("launched", .{ .array = &.{} });
+        try rec.put("end", end);
+        try rec.put("fuel", cbor.int(0));
+        try rt.putStep(a, thread, rec.value(), try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end));
+        rt.say("committed → {s} kernel.chain {s}", .{ short(a, thread), s.name });
+        return thread;
     }
 
     /// THE FOLLOW FACT (kernel-app section 6; the chain stage's ruling R1): `kernel/chain/tx/<txid

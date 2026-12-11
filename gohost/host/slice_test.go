@@ -15,17 +15,16 @@ import (
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/follow"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
 // THE CHAIN SLICE through the whole host (plan-chain-slice-go.md; design-agreed-2026-12-05): the
-// fixture app txstatus, every request over HTTP. A submit is validated by the chain in its CHECK and
-// joined in its COMMIT; the follower delivers the subscription the handler stated; the chain's change
-// (mined) is delivered again; the pending transaction reaches a service on the chain's facts (as the
-// broadcaster).
+// fixture app txstatus, every request over HTTP. A submit is checked by the chain in its CHECK and
+// its half joined in its COMMIT; the instance follows the transaction (kernel/chain/tx/<txid>); the
+// chain's change (mined) is delivered by the chain status service; the pending transaction reaches a
+// service on the chain's facts (as the broadcaster).
 func TestChainSlice(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
@@ -38,7 +37,7 @@ func TestChainSlice(t *testing.T) {
 			t.Fatalf("%s", r)
 		}
 		v.wantStatus("ts", *tx.TxID(), "pending")
-		if got, err := v.h.Store().Holders(follow.SubFacts + store.ChainSource + "/" + chain.TxName(*tx.TxID())); err != nil || len(got) != 1 || got[0] != "ts" {
+		if got, err := v.h.Store().Holders(store.ChainTxPrefix + tx.TxID().String()); err != nil || len(got) != 1 || got[0] != "ts" {
 			t.Fatalf("following: %v %v", got, err)
 		}
 		if v.recorded() != 1 {

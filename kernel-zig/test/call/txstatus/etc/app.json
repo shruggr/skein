@@ -17,11 +17,6 @@
       "handler": "txstatus.submitted"
     },
     {
-      "kind": "event",
-      "name": "txstatus/status",
-      "handler": "txstatus.status"
-    },
-    {
       "kind": "request",
       "path": "/txstatus/say",
       "role": "anyone",
@@ -50,5 +45,5 @@
       "handler": "txstatus.read"
     }
   ],
-  "description": "The chain slice's fixture app (kernel-zig/test/call/txstatus): a submit whose body is a BEEF, validated by the host's chain service (kernel.beef); its handler records the transaction as the fact txstatus/tx/<txid> and states the subscription, the service request sub chain/chain/tx/<txid> {route: txstatus/status} (the kernel's fact kernel/srv/sub/chain/chain/tx/<txid>); the ping route txstatus/status records the status the chain's fact gave as txstatus/status/<txid>; the read row /txstatus/tx/<txid> answers what it recorded. /txstatus/say states a fact {value} under a name given; /txstatus/peek's check reads another instance's latest fact (the one read with a source) and hands it on, its handler records it as txstatus/peeked/<source>/<name>, and the read row /txstatus/peeked/<source>/<name> answers it."
+  "description": "The chain stage's fixture app (kernel-zig/test/call/txstatus): a submit whose body is a BEEF, checked by the host's chain (kernel.beef), the instance following the transaction from then on (kernel/chain/tx/<txid>); its handler records the transaction as the fact txstatus/tx/<txid> and subscribes its class status to the follow fact (on kernel/chain/tx/<txid>), which records each status the instance takes as txstatus/status/<txid>; the read row /txstatus/tx/<txid> answers what it recorded. /txstatus/say states a fact {value} under a name given; /txstatus/peek's check reads another instance's latest fact (the one read with a source) and hands it on, its handler records it as txstatus/peeked/<source>/<name>, and the read row /txstatus/peeked/<source>/<name> answers it."
 }

@@ -1,7 +1,7 @@
 // Package host is the whole server program as one Go value: it opens the store, the keys and the
 // kernel pool, wires the chain service (gohost/chain: the chain is a host service, every host has
 // it), takes the store's report of every save with the host's tool (gohost/tell) and its services —
-// the delivery service (gohost/follow), the front's waiting requests, the signing answerer
+// the delivery service (gohost/follow), the chain status service (gohost/chain/status), the front's waiting requests, the signing answerer
 // (sign.go), the due service (gohost/due), the hosting (hosting.go) and a product's own
 // (Config.Services) — boots or runs the host instance and makes the hosting match its facts, runs
 // every other instance, starts the tool (each durable service resumes from its progress: what a stop
@@ -33,6 +33,7 @@ import (
 	"github.com/shruggr/skein/gohost/authwasm"
 	"github.com/shruggr/skein/gohost/boot"
 	"github.com/shruggr/skein/gohost/chain"
+	chainstatus "github.com/shruggr/skein/gohost/chain/status"
 	"github.com/shruggr/skein/gohost/due"
 	"github.com/shruggr/skein/gohost/engine"
 	"github.com/shruggr/skein/gohost/engine/wazero"
@@ -112,7 +113,7 @@ type Config struct {
 	// own goroutine; a durable one resumes from its progress at the next start). Their Instance is
 	// called after StopInstance stopped an instance and after StartInstance started one (BUILD-host
 	// H5), on the caller's goroutine. The broadcaster is one (gohost/broadcast; none: no transaction is
-	// sent anywhere). Names must differ from the host's own: follow, front, sign, hosting.
+	// sent anywhere). Names must differ from the host's own: follow, chain-status, front, sign, hosting.
 	Services []tell.Service
 
 	// HostInstance (design section 8): the host instance's handle; "" → DefaultHostInstance. A start
@@ -161,8 +162,9 @@ type Host struct {
 	ses  *auth.Sessions
 	p    *pool.Pool
 	svc  *chain.Service
-	tool *tell.Tool       // the store's report of every save, and the services it tells (gohost/tell)
-	fl   *follow.Follower // the delivery service (gohost/follow)
+	tool *tell.Tool           // the store's report of every save, and the services it tells (gohost/tell)
+	fl   *follow.Follower     // the delivery service (gohost/follow)
+	cs   *chainstatus.Service // the chain status service (gohost/chain/status)
 	m    *boot.Maker
 	fr   *front.Front
 	web  *http.Server
@@ -274,10 +276,13 @@ func (h *Host) start(ctx context.Context) error {
 	if h.fl, err = follow.New(follow.Config{Pool: h.p, Store: st, Log: h.log}); err != nil {
 		return err
 	}
+	if h.cs, err = chainstatus.New(chainstatus.Config{Pool: h.p, Store: st, Chain: h.svc, Log: h.log}); err != nil {
+		return err
+	}
 	// 5a. The tool (gohost/tell) takes the store's report before the process's first save (the chain's
 	// block 0, a boot), with every service: the host's own, then the product's.
 	h.du = due.New(h.p, h.log)
-	services := append([]tell.Service{h.fl.Service(), h.fr.Service(), h.signService(), h.du.Service(), h.hostingService()}, c.Services...)
+	services := append([]tell.Service{h.fl.Service(), h.cs.Service(), h.fr.Service(), h.signService(), h.du.Service(), h.hostingService()}, c.Services...)
 	if h.tool, err = tell.New(tell.Config{Store: st, Stopped: h.Stopped, Log: h.log}, services...); err != nil {
 		return err
 	}
@@ -450,6 +455,9 @@ func (h *Host) close() error {
 	}
 	if h.fl != nil {
 		h.fl.Close()
+	}
+	if h.cs != nil {
+		h.cs.Close()
 	}
 	if h.tool != nil {
 		errs = append(errs, h.tool.Close())

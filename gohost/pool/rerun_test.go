@@ -3,7 +3,6 @@ package pool
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"strings"
 	"sync"
@@ -149,10 +148,11 @@ func TestRerunStore(t *testing.T) {
 	})
 }
 
-// A ping whose fact moved again between its CHECK and its COMMIT: the CHECK's read of the chain's
-// fact is the write's condition, lost at the COMMIT (`again`, kind store); the CHECK again reads the
-// newest version, and the entry records it.
-func TestRerunPing(t *testing.T) {
+// Two statuses of one followed transaction checked against the same version of the follow fact
+// (plan-ka-chain 2.5): the one committed first is taken; the other's COMMIT reads the follow fact
+// again in its own write (it makes the fact's next content from it) and refuses it, 409
+// ERR_NOT_NEWER, nothing of it written.
+func TestRerunStatus(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			ctx := context.Background()
@@ -163,34 +163,49 @@ func TestRerunPing(t *testing.T) {
 			if cs, err := commitOn(t, p, "ts", sub, checkOn(t, p, "ts", sub)); err != nil || committed(cs) == nil {
 				t.Fatalf("%+v %v", cs, err)
 			}
-			fact := chain.TxName(*tx.TxID())
-			ping := map[string]any{"name": "txstatus/status", "event": map[string]any{"source": store.ChainSource, "fact": fact}, "time": request("", nil)["time"]}
-			r := checkOn(t, p, "ts", ping)
-			if len(r.Reads) == 0 {
-				t.Fatal("the ping's CHECK noted no read of the chain")
-			}
-			// The fact moves: mined.
 			if _, err := svc.TakeHeaders(ctx, c.Height()+1, [][]byte{c.Mine(tx)}); err != nil {
 				t.Fatal(err)
 			}
 			if err := svc.OfferProof(ctx, *tx.TxID(), tx.MerklePath.Bytes()); err != nil {
 				t.Fatal(err)
 			}
-			cp, err := commitOn(t, p, "ts", ping, r)
-			if err != nil || committed(cp) == nil || cp.Reruns != 1 {
-				t.Fatalf("%+v %v", cp, err)
+			name := store.ChainTxPrefix + tx.TxID().String()
+			answer := func(body any) map[string]any {
+				return map[string]any{"answer": map[string]any{"from": "chain", "name": name, "body": body}, "time": request("", nil)["time"]}
 			}
-			latest, err := svc.Latest(fact)
+			// mined, its proof: the chain's own body.
+			b1, err := svc.StatusBody(ctx, *tx.TxID(), nil)
+			if err != nil || b1 == nil {
+				t.Fatalf("%v %v", b1, err)
+			}
+			// a later word, no proof: the same body a version on.
+			later, err := dagcbor.Map(b1)
 			if err != nil {
 				t.Fatal(err)
 			}
+			v, _ := later["version"].(int64)
+			later["version"] = v + 1
+			rec := later["record"].(map[string]any)
+			rec["status"] = "rejected"
+			delete(rec, "height")
+			delete(later, "proof")
+			a1, a2 := answer(b1), answer(later)
+			r1 := checkOn(t, p, "ts", a1)
+			if len(r1.Reads) == 0 {
+				t.Fatal("the status's CHECK noted no read")
+			}
+			if c2, err := commitOn(t, p, "ts", a2, checkOn(t, p, "ts", a2)); err != nil || committed(c2) == nil {
+				t.Fatalf("%+v %v", c2, err)
+			}
+			c1, err := commitOn(t, p, "ts", a1, r1)
+			if err != nil || c1.Reruns != 0 || refusedOf(c1)["code"] != "ERR_NOT_NEWER" {
+				t.Fatalf("%+v %v", c1, err)
+			}
 			if err := p.View(ctx, "ts", func(c *Call) error {
-				rows := ok(t)(c.Op("events", map[string]any{"name": "txstatus/status/" + tx.TxID().String(), "latest": true})).([]any)
-				rec := asMap(t, asMap(t, rows[0])["record"])
-				fc, _ := rec["fact"].(cid.Cid)
-				ver, _ := rec["version"].([]byte)
-				if len(rows) != 1 || rec["status"] != "mined" || !fc.Equals(latest.CID) || len(ver) != 8 || binary.BigEndian.Uint64(ver) != latest.Version {
-					t.Errorf("%v, want the chain's newest %s", rec, latest.CID)
+				rows := ok(t)(c.Op("events", map[string]any{"name": name, "latest": true})).([]any)
+				got := asMap(t, asMap(t, rows[0])["record"])
+				if len(rows) != 1 || got["status"] != "rejected" || got["version"] != v+1 {
+					t.Errorf("%v, want the later status", got)
 				}
 				return nil
 			}); err != nil {

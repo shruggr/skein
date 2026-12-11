@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/follow"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
@@ -187,8 +186,8 @@ func TestStockServices(t *testing.T) {
 				} else if len(rec.got) != 0 {
 					t.Fatal("a service not given was told")
 				}
-				// The follower: a submit to the fixture app states a subscription to its transaction's
-				// chain fact, which exists: delivered, its status recorded.
+				// Following: a submit to the fixture app states the instance's follow fact of its
+				// transaction (kernel/chain/tx/<txid>), told to the service.
 				v.txstatus("ts")
 				f := v.chain.Fund(1)
 				v.headers(v.chain.Mine(f))
@@ -197,8 +196,8 @@ func TestStockServices(t *testing.T) {
 					t.Fatalf("submit: %s", r)
 				}
 				v.wantStatus("ts", *tx.TxID(), "pending")
-				if withHook && len(rec.facts("ts", follow.SubFacts+"chain/chain/tx/"+tx.TxID().String())) != 1 {
-					t.Fatal("the service was not told the subscription's statement")
+				if withHook && len(rec.facts("ts", store.ChainTxPrefix+tx.TxID().String())) != 1 {
+					t.Fatal("the service was not told the follow fact")
 				}
 			})
 		}

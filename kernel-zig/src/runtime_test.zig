@@ -5216,7 +5216,7 @@ test "plan-host-events 9: two apps follow one fact — two statements under kern
 
 // ---------------------------------------------------------------- the chain slice's fixture app (test/call/txstatus)
 
-test "the fixture app txstatus: booted from its folder; a submit names its transaction and states the subscription; the ping records the chain's status; the read row answers it" {
+test "the fixture app txstatus: booted from its folder; a submit follows its transaction (kernel/chain/tx/<txid>) and its handler `on`s the follow fact; a status with its proof is checked by the kernel and taken once; stale, unproven, unfollowed statuses are refused; the read row answers the status taken" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -5224,9 +5224,6 @@ test "the fixture app txstatus: booted from its folder; a submit names its trans
     var src = bt.Mem.init(a);
     var d = Mem.init(testing.allocator);
     defer d.deinit();
-    var chain = Mem.init(testing.allocator);
-    defer chain.deinit();
-    try d.sources.put(testing.allocator, "chain", chain.backend());
     const app = br.AppFiles{ .entry = "../txstatus", .files = try bt.walkDir(a, &src, "test/call/txstatus", false) };
     var img = try bt.image(a, &src, "{\"install\": [\"../txstatus\"]}");
     _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{app})));
@@ -5255,47 +5252,102 @@ test "the fixture app txstatus: booted from its folder; a submit names its trans
     try testing.expectEqual(@as(i128, 200), o.committed.answer.?.status);
     try testing.expectEqualStrings(txid, (try bodyOf(a, o.committed.answer)).get("txid").?.string);
     try testing.expectEqual(@as(usize, 1), d.parts.items.len);
-    // The subscription the submit stated: the kernel's fact kernel/srv/sub/chain/chain/tx/<txid>,
-    // from txstatus, naming its route.
-    const subs = try k.store().events(a, .{ .name = try std.mem.concat(a, u8, &.{ "kernel/srv/sub/chain/chain/tx/", txid }) });
-    try testing.expectEqual(@as(usize, 1), subs.len);
-    const sr = (try k.store().get(a, subs[0].record)).?;
-    try testing.expectEqualStrings("txstatus", sr.get("from").?.string);
-    try testing.expectEqualStrings("txstatus/status", sr.get("request").?.get("route").?.string);
+    // The instance follows the transaction: kernel/chain/tx/<txid>, the chain's pass (version 1, pending).
+    const followed = try std.mem.concat(a, u8, &.{ "kernel/chain/tx/", txid });
+    const f1 = (try k.store().events(a, .{ .name = followed, .latest = true }))[0];
+    const fc1 = (try k.store().get(a, f1.record)).?;
+    try testing.expectEqualStrings(txid, fc1.get("txid").?.string);
+    try testing.expectEqual(@as(i128, 1), fc1.get("version").?.int);
+    try testing.expectEqualStrings("pending", fc1.get("status").?.string);
+    try testing.expect(fc1.get("last") == null);
     // The chain was read by the check, and by nothing after.
     const asked = svc.asked.items.len;
     try testing.expect(asked > 0);
-    const txname = try std.mem.concat(a, u8, &.{ "chain/tx/", txid });
-    // Read before any status: submitted, no status.
+    // Read before any status: submitted, the status followed (the pass's), nothing heard.
     const r0 = try rt.check(a, try at(a, "request", try plain(a, try std.mem.concat(a, u8, &.{ "/txstatus/tx/", txid }), ""), 3));
     const b0 = try cbor.decode(a, r0.read.answer.body);
     try testing.expect(b0.get("submitted").?.bool);
-    try testing.expect(b0.get("status").? == .null);
-    // The chain's fact for the transaction, version 1 (as the host writes it); the ping.
-    var rec = cbor.MapBuilder.init(a);
-    try rec.put("kind", S("event"));
-    try rec.put("event", S(txname));
-    try rec.put("app", S("chain"));
-    try rec.put("status", S("mined"));
-    try rec.put("height", cbor.int(800000));
-    _ = try chain.putFact(a, txname, try be8(a, 1), rec.value());
-    var ping = cbor.MapBuilder.init(a);
-    try ping.put("source", S("chain"));
-    try ping.put("fact", S(txname));
-    var pa = cbor.MapBuilder.init(a);
-    try pa.put("name", S("txstatus/status"));
-    try pa.put("event", ping.value());
-    try pa.put("time", try stamp(a, 4));
-    const pc = try rt.check(a, pa.value());
-    try testing.expect(pc == .ready);
-    try testing.expect((try commitDue(a, rt, pc.ready)) == .committed);
-    // The read row answers what the ping recorded.
+    try testing.expectEqualStrings("pending", b0.get("status").?.string);
+    try testing.expect(b0.get("heard").? == .null);
+    // The chain's status, version 2: mined at 2, with the BUMP and the header (regtest's target).
+    const sp = try svc.spend(0);
+    const mined = try statusAnswer(a, sp, 2, "mined", 2, try minedProof(a, sp, 2, null));
+    const mc = try rt.check(a, try at(a, "answer", mined, 4));
+    try testing.expect(mc == .ready);
+    const mo = try commitDue(a, rt, mc.ready);
+    try testing.expect(mo == .committed);
+    try testing.expectEqualStrings("finished", mo.committed.state);
+    // The follow fact's version 2: the status taken, `last` the answer.
+    const f2 = (try k.store().events(a, .{ .name = followed, .latest = true }))[0];
+    const fc2 = (try k.store().get(a, f2.record)).?;
+    try testing.expectEqual(@as(i128, 2), fc2.get("version").?.int);
+    try testing.expectEqualStrings("mined", fc2.get("status").?.string);
+    try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, mined), Value.cidOf(fc2.get("last")).?);
+    // The handler's `on` heard it: the read row answers the status taken.
     const r1 = try rt.check(a, try at(a, "request", try plain(a, try std.mem.concat(a, u8, &.{ "/txstatus/tx/", txid }), ""), 5));
     const b1 = try cbor.decode(a, r1.read.answer.body);
     try testing.expectEqualStrings("mined", b1.get("status").?.string);
-    try testing.expectEqual(@as(i128, 800000), b1.get("height").?.int);
-    try testing.expectEqual(@as(i128, 404), (try rt.check(a, try at(a, "request", try plain(a, "/txstatus/tx/00", ""), 6))).read.answer.status);
+    try testing.expectEqualStrings("mined", b1.get("heard").?.string);
+    // The same answer again: its thread, nothing written.
+    const n_facts = (try k.store().events(a, .{ .name = followed })).len;
+    try testing.expectEqualSlices(u8, mo.committed.thread.?, (try rt.check(a, try at(a, "answer", mined, 6))).thread);
+    // A status not newer (version 2 again, another word): 409 ERR_NOT_NEWER.
+    const stale = try statusAnswer(a, sp, 2, "rejected", null, null);
+    try testing.expectEqualStrings("ERR_NOT_NEWER", (try rt.check(a, try at(a, "answer", stale, 7))).refused.code.?);
+    // A proof the kernel does not take: the header's root is not the BUMP's — 422 ERR_PROOF; mined
+    // with no proof — 422.
+    const bad = try statusAnswer(a, sp, 3, "mined", 2, try minedProof(a, sp, 2, [_]u8{0x22} ** 32));
+    const br_ = (try rt.check(a, try at(a, "answer", bad, 8))).refused;
+    try testing.expectEqual(@as(i128, 422), br_.status);
+    try testing.expectEqualStrings("ERR_PROOF", br_.code.?);
+    try testing.expectEqualStrings("ERR_PROOF", (try rt.check(a, try at(a, "answer", try statusAnswer(a, sp, 3, "mined", 2, null), 9))).refused.code.?);
+    // A transaction the instance does not follow: 403 ERR_NOT_SUBSCRIBED.
+    const other = try svc.spend(1);
+    try testing.expectEqualStrings("ERR_NOT_SUBSCRIBED", (try rt.check(a, try at(a, "answer", try statusAnswer(a, other, 2, "rejected", null, null), 10))).refused.code.?);
+    try testing.expectEqual(n_facts, (try k.store().events(a, .{ .name = followed })).len);
+    try testing.expectEqual(@as(i128, 404), (try rt.check(a, try at(a, "request", try plain(a, "/txstatus/tx/00", ""), 11))).read.answer.status);
     try testing.expectEqual(asked, svc.asked.items.len);
+}
+
+/// A mined status's proof for the transaction `raw`: its BUMP in a block of its own at `height`, and
+/// that block's header at regtest's target (a nonce found); `root` the header's merkle root (null: the
+/// txid's, the block's own; another: a proof that does not hold).
+fn minedProof(a: std.mem.Allocator, raw: []const u8, height: u32, root: ?[32]u8) !Value {
+    const txid = chainlib.beef.txidOf(raw);
+    const PE = std.meta.Elem(std.meta.Elem(@FieldType(bsvz.spv.MerklePath, "path")));
+    const lv = try a.dupe(PE, &.{.{ .offset = 0, .hash = .{ .bytes = txid }, .txid = true }});
+    const mp: bsvz.spv.MerklePath = .{ .block_height = height, .path = try a.dupe([]PE, &.{lv}) };
+    var h: chainlib.header.Header = .{ .version = 1, .prev_hash = [_]u8{0} ** 32, .merkle_root = root orelse txid, .time = 1_700_000_000, .bits = 0x207fffff, .nonce = 0 };
+    while (!chainlib.header.powOk(&h.serialize())) h.nonce += 1;
+    var m = cbor.MapBuilder.init(a);
+    try m.put("bump", .{ .bytes = try mp.bytes(a) });
+    try m.put("header", .{ .bytes = try a.dupe(u8, &h.serialize()) });
+    return m.value();
+}
+
+/// The chain's status answer for the transaction `raw` (chain_status.zig): {from: "chain", name:
+/// kernel/chain/tx/<txid hex>, body: {txid, version, record: {kind, event, app, status, height?}, tx,
+/// proof?}}.
+fn statusAnswer(a: std.mem.Allocator, raw: []const u8, version: i64, word: []const u8, height: ?i64, proof: ?Value) !Value {
+    const txid = chainlib.beef.txidOf(raw);
+    const hex = chainlib.header.toHex(txid);
+    var rec = cbor.MapBuilder.init(a);
+    try rec.put("kind", S("event"));
+    try rec.put("event", S(try std.mem.concat(a, u8, &.{ "chain/tx/", &hex })));
+    try rec.put("app", S("chain"));
+    try rec.put("status", S(word));
+    if (height) |x| try rec.put("height", cbor.int(x));
+    var b = cbor.MapBuilder.init(a);
+    try b.put("txid", .{ .bytes = try a.dupe(u8, &txid) });
+    try b.put("version", cbor.int(version));
+    try b.put("record", rec.value());
+    try b.put("tx", .{ .bytes = raw });
+    if (proof) |p| try b.put("proof", p);
+    var m = cbor.MapBuilder.init(a);
+    try m.put("from", S("chain"));
+    try m.put("name", S(try std.mem.concat(a, u8, &.{ "kernel/chain/tx/", &hex })));
+    try m.put("body", b.value());
+    return m.value();
 }
 
 test "the fixture app txstatus: say on instance A; peek on instance B reads A's latest fact through the one read with a source, records it, and its read row answers it; A says again and the next peek records the newer version" {

@@ -451,6 +451,38 @@ func (s *Service) Status(_ context.Context, txid chainhash.Hash) (*Record, error
 	return s.Latest(TxName(txid))
 }
 
+// StatusBody: a followed transaction's status as the chain holds it now, with its proof — the body
+// the host delivers to each instance following it (kernel-app section 6; the module's `status`,
+// module.statusOf; the kernel checks it, chain_status.zig): its dag-cbor `{txid, version, record, tx,
+// vout?, proof?, spender?}`. vout nil: `chain/tx/<txid>`; else `chain/output/<txid>.<vout>`. nil: the
+// transaction is not held, or the output has no fact.
+func (s *Service) StatusBody(ctx context.Context, txid chainhash.Hash, vout *uint32) (dagcbor.Raw, error) {
+	v := map[string]any{"txid": txid[:]}
+	if vout != nil {
+		v["vout"] = uint64(*vout)
+	}
+	b, err := s.mod(ctx, dagcbor.MustEncode(map[string]any{"op": "status", "v": v}))
+	if err != nil {
+		return nil, err
+	}
+	fs, err := dagcbor.Fields(b)
+	if err != nil {
+		return nil, bad("status", err)
+	}
+	ok, err := dagcbor.Fields(fs["ok"])
+	if err != nil {
+		return nil, bad("status", "an answer with no {status}")
+	}
+	st, has := ok["status"]
+	if !has {
+		return nil, bad("status", "an answer with no {status}")
+	}
+	if len(st) == 1 && st[0] == 0xf6 { // null
+		return nil, nil
+	}
+	return st, nil
+}
+
 // Latest: the latest version of a chain fact (nil: none).
 func (s *Service) Latest(name string) (*Record, error) {
 	v, err := s.st.ChainView()

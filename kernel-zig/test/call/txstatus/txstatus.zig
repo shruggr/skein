@@ -1,7 +1,8 @@
 //! The chain slice's fixture app `txstatus` (wasm32-wasi; build.sh builds it into bin/txstatus.wasm,
-//! committed; README.md says how a host boots it). The smallest app that proves the slice: a submit
-//! whose BEEF the host's chain service validates, a subscription to the transaction's chain fact, the
-//! ping that records its status, and a read of what it recorded. And, for a read of ANOTHER instance
+//! committed; README.md says how a host boots it). The smallest app that proves the chain stage: a
+//! submit whose BEEF the host's chain validates (kernel.beef; the instance follows the transaction from
+//! then on, `kernel/chain/tx/<txid hex>`), a subscription (`on`) to that follow fact, the step that
+//! records each status the instance takes, and a read of what it recorded. And, for a read of ANOTHER instance
 //! as a condition of the commit: a route that states a fact (say) and one whose check reads another
 //! instance's latest fact through the one read with a source (peek), recorded and read back. Written against the raw `skein`
 //! imports and the SDK's dag-cbor codec only, as test/call/next.zig.
@@ -10,8 +11,10 @@
 //!   admits     the submit row's own check (before `kernel.beef`): {pass: null} when the request's body
 //!              is bytes and not empty; else {refuse: {status: 400, code: "ERR_EMPTY", reason}}
 //!   read       the read row /txstatus/tx/<txid hex>: {status: 200, body: dag-cbor {txid, submitted:
-//!              bool, status: <text | null>, height: <int | null>}} from this instance's own facts
-//!              txstatus/tx/<txid> and txstatus/status/<txid> (latest); 404 when it holds neither
+//!              bool, status: <text | null>, heard: <text | null>}} from this instance's own facts
+//!              (latest): txstatus/tx/<txid> (submitted), the follow fact kernel/chain/tx/<txid> (the
+//!              status the instance follows) and txstatus/status/<txid> (the status its `on` class
+//!              heard last); 404 when it holds none
 //!   peeks      the peek row's check: the body dag-cbor {source, name}; `facts` {source, name,
 //!              latest: true} (the one read with a source); the newest row {name, version, cid,
 //!              record}, with the source, handed on to the handler: {pass: {source, name, version,
@@ -27,13 +30,13 @@
 //!   submitted  the submit row's handler: its request's body is the envelope kernel.beef handed on
 //!              ({form, beef: <the BEEF's pointer record>, subject?, txid: <hex>}); the txid is the
 //!              envelope's `txid` (the one the check proved, the door's tx); states the fact
-//!              txstatus/tx/<txid hex> {beef: <the envelope's pointer>},
-//!              states the subscription — the service request srv("sub", "chain/chain/tx/<txid
-//!              hex>", {route: "txstatus/status"}), the kernel's fact kernel/srv/sub/chain/chain/tx/
-//!              <txid hex> — answers {status: 200, body: dag-cbor {txid: <hex>}}
-//!   status     the event row txstatus/status (a ping route): its firing's record, the package
-//!              {source, name, version, cid, record} the kernel read from the chain; states the fact txstatus/status/<txid
-//!              hex> {status: record.status, height: record.height, version, fact: <the record's CID>}
+//!              txstatus/tx/<txid hex> {beef: <the envelope's pointer>}, subscribes its class `status`
+//!              to the instance's follow fact — on("kernel/chain/tx/<txid hex>", "status") — and
+//!              answers {status: 200, body: dag-cbor {txid: <hex>}}
+//!   status     each new version of the follow fact (a firing {name, record, passed, id}: the
+//!              record {txid, version, status, outputs?, last?}, the status the instance took from
+//!              the chain); states the fact txstatus/status/<txid hex> {status: record.status,
+//!              version: record.version, fact: <the firing's id>}
 //!   say        the say row's handler: the body dag-cbor {name, value}; `name` under txstatus/ (else
 //!              {status: 400, body: {error}}, nothing stated); states the fact <name> {value}, answers
 //!              {status: 200, body: dag-cbor {fact: <name>}}
@@ -47,13 +50,11 @@ const Value = cbor.Value;
 const sk = struct {
     extern "skein" fn input(out: [*]u8, cap: u32) i32;
     extern "skein" fn state(msg: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
-    extern "skein" fn srv(service: [*]const u8, service_len: u32, path: [*]const u8, path_len: u32, rec: [*]const u8, rec_len: u32) i32;
+    extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     extern "skein" fn facts(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
     extern "skein" fn take(out: [*]u8, cap: u32) i32;
     extern "skein" fn @"error"(out: [*]u8, cap: u32) i32;
 };
-
-const ROUTE = "txstatus/status";
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -168,28 +169,24 @@ pub fn main() u8 {
         f.put("event", cbor.string(std.mem.concat(a, u8, &.{ "txstatus/tx/", txid }) catch fail("oom"))) catch fail("oom");
         f.put("beef", cbor.cidv(pointer)) catch fail("oom");
         state(a, f.value());
-        var s = cbor.MapBuilder.init(a);
-        s.put("route", cbor.string(ROUTE)) catch fail("oom");
-        const sb = cbor.encode(a, s.value()) catch fail("encode");
-        const sp = std.mem.concat(a, u8, &.{ "chain/chain/tx/", txid }) catch fail("oom");
-        if (sk.srv("sub", 3, sp.ptr, @intCast(sp.len), sb.ptr, @intCast(sb.len)) < 0) fail("srv");
+        const follow = std.mem.concat(a, u8, &.{ "kernel/chain/tx/", txid }) catch fail("oom");
+        if (sk.on(follow.ptr, @intCast(follow.len), "status", 6) < 0) fail("on");
         var b = cbor.MapBuilder.init(a);
         b.put("txid", cbor.string(txid)) catch fail("oom");
         done(a, 200, b.value());
         return 0;
     }
     if (std.mem.eql(u8, func, "status")) {
-        const pkg = (arr.get("firing") orelse fail("no firing")).get("record") orelse fail("no record");
-        const name = Value.str(pkg.get("name")) orelse fail("no name");
-        const prefix = "chain/tx/";
-        if (!std.mem.startsWith(u8, name, prefix)) fail("not a chain/tx fact");
-        const rec = pkg.get("record") orelse Value.null;
+        const firing = arr.get("firing") orelse fail("no firing");
+        const name = Value.str(firing.get("name")) orelse fail("no name");
+        const prefix = "kernel/chain/tx/";
+        if (!std.mem.startsWith(u8, name, prefix)) fail("not a follow fact");
+        const rec = firing.get("record") orelse Value.null;
         var f = cbor.MapBuilder.init(a);
         f.put("event", cbor.string(std.mem.concat(a, u8, &.{ "txstatus/status/", name[prefix.len..] }) catch fail("oom"))) catch fail("oom");
         f.put("status", rec.get("status") orelse Value.null) catch fail("oom");
-        f.put("height", rec.get("height") orelse Value.null) catch fail("oom");
-        f.put("version", pkg.get("version") orelse Value.null) catch fail("oom");
-        f.put("fact", pkg.get("cid") orelse Value.null) catch fail("oom");
+        f.put("version", rec.get("version") orelse Value.null) catch fail("oom");
+        f.put("fact", firing.get("id") orelse Value.null) catch fail("oom");
         state(a, f.value());
         doneNull(a);
         return 0;
@@ -306,17 +303,18 @@ fn call(a: std.mem.Allocator, in: Value) u8 {
         const prefix = "/txstatus/tx/";
         const txid = if (std.mem.startsWith(u8, path, prefix)) path[prefix.len..] else "";
         const tx = latest(a, std.mem.concat(a, u8, &.{ "txstatus/tx/", txid }) catch fail("oom"));
+        const followed = latest(a, std.mem.concat(a, u8, &.{ "kernel/chain/tx/", txid }) catch fail("oom"));
         const st = latest(a, std.mem.concat(a, u8, &.{ "txstatus/status/", txid }) catch fail("oom"));
         var b = cbor.MapBuilder.init(a);
         b.put("txid", cbor.string(txid)) catch fail("oom");
-        if (tx == null and st == null) {
+        if (tx == null and followed == null and st == null) {
             b.put("error", cbor.string("no such transaction here")) catch fail("oom");
             answer(a, 404, b.value());
             return 0;
         }
         b.put("submitted", .{ .bool = tx != null }) catch fail("oom");
-        b.put("status", if (st) |x| x.get("status") orelse Value.null else Value.null) catch fail("oom");
-        b.put("height", if (st) |x| x.get("height") orelse Value.null else Value.null) catch fail("oom");
+        b.put("status", if (followed) |x| x.get("status") orelse Value.null else Value.null) catch fail("oom");
+        b.put("heard", if (st) |x| x.get("status") orelse Value.null else Value.null) catch fail("oom");
         answer(a, 200, b.value());
         return 0;
     }

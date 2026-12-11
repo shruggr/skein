@@ -64,7 +64,9 @@ func eachStore(t *testing.T, f func(t *testing.T, s store.Engine)) {
 }
 
 // world: a pool over s (through a store that fails on demand) with the chain service; the store's
-// saves told to the follower by a tell.Tool (both replaceable: a restart); instances of txstatus.
+// saves told to the follower by a tell.Tool (both replaceable: a restart); instances of the apps next
+// and listen (bootTwo), whose /follow states a subscription; the chain's transactions held by the chain
+// service's own write (submit).
 type world struct {
 	t       *testing.T
 	ctx     context.Context
@@ -172,15 +174,10 @@ func (w *world) read(what string) int {
 	return w.reads[what]
 }
 
+// boot: an instance h of the apps next and listen (bootTwo).
 func (w *world) boot(h string) {
 	w.t.Helper()
-	src, err := w.s.Writer("boot/" + h)
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	if _, err := w.p.Boot(w.ctx, h, src, fixture.TxstatusArgs(w.t, src, h)); err != nil {
-		w.t.Fatal(err)
-	}
+	w.bootTwo(h)
 }
 
 func (w *world) request(method, path string, body []byte) map[string]any {
@@ -189,10 +186,26 @@ func (w *world) request(method, path string, body []byte) map[string]any {
 		"time": []any{time.Now().Unix() + n, int64(0)}}
 }
 
-// submit: tx's BEEF through h's submit row (CHECK on a view, COMMIT in a job).
+// submit: tx held by the chain (its BEEF checked by the chain service, the half written alone, as the
+// chain's own writes are; once), and h following its status fact: next's /follow states the
+// subscription kernel/srv/sub/chain/chain/tx/<txid> {route: next/heard}.
 func (w *world) submit(h string, tx *transaction.Transaction) {
 	w.t.Helper()
-	w.commit(h, "/txstatus/submit", chaintest.BEEF(w.t, tx))
+	name := chain.TxName(*tx.TxID())
+	held, err := w.svc.Latest(name)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	if held == nil {
+		ans, half, err := w.svc.Check(w.ctx, dagcbor.MustEncode(map[string]any{"beef": chaintest.BEEF(w.t, tx)}))
+		if err != nil || half == nil {
+			w.t.Fatalf("chain.check: %v %x", err, ans)
+		}
+		if err := w.s.ChainCommit(*half); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+	w.commit(h, "/follow", dagcbor.MustEncode(map[string]any{"source": store.ChainSource, "fact": name, "route": "next/heard"}))
 }
 
 // commit: a request to path with body through h (CHECK on a view, COMMIT in a job), committed.
@@ -217,26 +230,26 @@ func (w *world) commit(h, path string, body []byte) {
 	}
 }
 
-// status: what h recorded of tx (the read row): {submitted, status, height}.
+// status: what h took of tx's chain fact: {status: the status of the version its route next/heard
+// took last (nil: none taken)}.
 func (w *world) status(h string, tx *transaction.Transaction) map[string]any {
 	w.t.Helper()
-	var out map[string]any
-	if err := w.p.View(w.ctx, h, func(c *pool.Call) error {
-		r, err := c.Check(w.request("GET", "/txstatus/tx/"+tx.TxID().String(), nil))
-		if err != nil {
-			return err
-		}
-		m, _ := dagcbor.Map(r.OK)
-		read, _ := m["read"].(map[string]any)
-		ans, _ := read["answer"].(map[string]any)
-		body, _ := ans["body"].([]byte)
-		v, _ := dagcbor.Decode(body)
-		out, _ = v.(map[string]any)
-		return nil
-	}); err != nil {
+	name := chain.TxName(*tx.TxID())
+	taken := w.takenBy(h, "next/heard", store.ChainSource, name)
+	if len(taken) == 0 {
+		return map[string]any{"status": nil}
+	}
+	last := binary.BigEndian.Uint64(taken[len(taken)-1])
+	vs, err := w.svc.Versions(name)
+	if err != nil {
 		w.t.Fatal(err)
 	}
-	return out
+	for _, v := range vs {
+		if v.Version == last {
+			return map[string]any{"status": v.Text("status"), "version": last}
+		}
+	}
+	return map[string]any{"status": nil, "version": last}
 }
 
 func (w *world) wantStatus(h string, tx *transaction.Transaction, want string) {
@@ -338,9 +351,9 @@ func (w *world) mine(tx *transaction.Transaction) {
 	}
 }
 
-// The one follower end to end with the fixture app: a submit's handler states a subscription to its
-// transaction's chain fact, which exists already (the submit wrote it): the statement is delivered
-// once to its route, the status `pending` recorded. The chain's change (mined) is delivered. A restart
+// The one follower end to end: a route's subscription to a transaction's chain fact, which exists
+// already (the chain holds the transaction): the statement is delivered once to its route, the
+// version `pending` taken. The chain's change (mined) is delivered. A restart
 // reads nothing: every save was handled, the progress is Low(). A stopped instance is not pinged; its
 // start delivers what it was owed.
 func TestFollow(t *testing.T) {
@@ -671,30 +684,14 @@ func TestDeliveryTakesEveryVersionInOrder(t *testing.T) {
 		w.wantStatus("ts", a, vs[2].Text("status"))
 		w.quiet()
 
-		// The instance's status fact, every version: the chain's versions 1, 2, 3 in order, each with
-		// its status; two new entries.
-		var rows []any
-		if err := w.p.View(w.ctx, "ts", func(c *pool.Call) error {
-			r, err := c.Op("events", map[string]any{"name": "txstatus/status/" + a.TxID().String()})
-			if err != nil {
-				return err
-			}
-			if r.Error != "" {
-				return fmt.Errorf("%s", r.Error)
-			}
-			v, err := dagcbor.Decode(r.OK)
-			rows, _ = v.([]any)
-			return err
-		}); err != nil {
-			t.Fatal(err)
+		// The versions the route took: the chain's versions 1, 2, 3 in order; two new entries.
+		taken := w.takenBy("ts", "next/heard", store.ChainSource, name)
+		if len(taken) != 3 {
+			t.Fatalf("%d versions taken", len(taken))
 		}
-		if len(rows) != 3 {
-			t.Fatalf("%d versions recorded: %v", len(rows), rows)
-		}
-		for i, row := range rows {
-			rec, _ := row.(map[string]any)["record"].(map[string]any)
-			if v, _ := rec["version"].([]byte); len(v) != 8 || binary.BigEndian.Uint64(v) != uint64(i+1) || vs[i].Version != uint64(i+1) || rec["status"] != vs[i].Text("status") {
-				t.Fatalf("recorded %d: %v, want version %d %q", i, rec, i+1, vs[i].Text("status"))
+		for i, v := range taken {
+			if len(v) != 8 || binary.BigEndian.Uint64(v) != uint64(i+1) || vs[i].Version != uint64(i+1) {
+				t.Fatalf("taken %d: %x, want version %d", i, v, i+1)
 			}
 		}
 		if got := w.logLen("ts"); got != n+2 {
@@ -1008,7 +1005,7 @@ func TestNotProcessedThenNewer(t *testing.T) {
 			t.Fatalf("%d %v", len(vs), err)
 		}
 		w.wantStatus("ts", a, vs[2].Text("status"))
-		w.wantVersions("ts", "txstatus/status", store.ChainSource, name, 3)
+		w.wantVersions("ts", "next/heard", store.ChainSource, name, 3)
 	})
 }
 

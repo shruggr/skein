@@ -34,6 +34,9 @@
 //       hands the kernel `{pass}` (or `{refused}`) as it is.
 //   reject {txid: bytes(32) (internal order), reason, statement: bytes (the signed request record)}
 //       → {ok: {pass: {txid}, part}} | {refused} — `chain.check` for kernel.reject (module.rejectRecord)
+//   status {txid: bytes(32) (internal order), vout?} → {ok: {status: null | <the body>}} — a followed
+//       transaction's status as the chain holds it now, with its proof (module.statusOf): the body the
+//       host delivers to each follower (chain_status.zig reads it); null: not held, or no such output
 // A part (module.Part, the half the host keeps with a `chain.check` call and adds to the write of
 // the step that carries it):
 //   {writes: [{name, base, was?, cid}], relied: [{name, version, cid?}], blocks: [{cid, bytes}]}
@@ -304,6 +307,17 @@ pub fn handle(a: Allocator, reads: *Reads, frame: []const u8) !V {
                 .{ .key = "part", .value = try partValue(a, p) },
             }) }),
         };
+    }
+    if (std.mem.eql(u8, op, "status")) {
+        const t = v.getBytes("txid") orelse return error.BadFrame;
+        if (t.len != 32) return error.BadFrame;
+        const vout: ?u32 = if (v.get("vout")) |o| switch (o) {
+            .uint => |n| std.math.cast(u32, n) orelse return error.BadFrame,
+            .null => null,
+            else => return error.BadFrame,
+        } else null;
+        const body: V = (try module.statusOf(a, r, t[0..32].*, vout)) orelse .null;
+        return okValue(a, .{ .map = try a.dupe(E, &.{.{ .key = "status", .value = body }}) });
     }
     if (std.mem.eql(u8, op, "proof")) {
         const t = v.getBytes("txid") orelse return error.BadFrame;

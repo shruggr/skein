@@ -5,6 +5,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/store"
@@ -239,11 +241,13 @@ func againOf(t *testing.T, v any) string {
 // host); the half it kept rides the COMMIT's write (the join). A second spend of an output, checked
 // before another instance's spend of it was written, loses the chain's condition at its write (-3 →
 // {again: {kind: "store"}}): nothing written, its transaction included, the kernel still the writer; the CHECK again refuses with the module's ERR_SPENT. Two READYs checked at one tip reading different
-// facts both commit (design 2b-2). The ping: the subscription the
-// handler stated admits it, the kernel reads the chain's fact and the route records it; the same
-// version again is 409 ERR_NOT_NEWER; a fact not subscribed to is 403 ERR_NOT_SUBSCRIBED; after a
-// proof the next ping records `mined`.
-func TestSubmitAndPing(t *testing.T) {
+// facts both commit (design 2b-2). Following: the admitting step stated the follow fact
+// kernel/chain/tx/<txid>; the chain's status of it (chain.Service.StatusBody, as the chain status
+// service hands it) at the version the half wrote is 409 ERR_NOT_NEWER; a transaction the instance
+// does not follow is 403 ERR_NOT_SUBSCRIBED; after a proof the status `mined`, its proof checked by
+// the kernel, is taken (the follow fact's next version), the handler's `on` records it, and the same
+// answer again is its thread.
+func TestSubmitAndFollow(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		eachStore(t, func(t *testing.T, se store.Engine) {
 			ctx := context.Background()
@@ -349,7 +353,6 @@ func TestSubmitAndPing(t *testing.T) {
 			runDue(t, k, 0)
 			k.Close()
 
-			txd, txb := chain.TxName(*d.TxID()), chain.TxName(*b.TxID())
 			read := func(n int64) map[string]any {
 				t.Helper()
 				r := asMap(t, asMap(t, asMap(t, ok(t)(k.Check(get("/txstatus/tx/"+d.TxID().String(), n))))["read"])["answer"])
@@ -359,15 +362,22 @@ func TestSubmitAndPing(t *testing.T) {
 				}
 				return asMap(t, body)
 			}
-			commitPing := func(fact string, n int64) map[string]any {
+			// deliver: the chain's status of txid as it holds it now, through CHECK and COMMIT. → the
+			// CHECK's answer when it is not ready ({refused} or {thread}), else nil.
+			deliver := func(txid chainhash.Hash, n int64) map[string]any {
 				t.Helper()
-				r, err := k.Check(ping("txstatus/status", "chain", fact, n))
+				body, err := svc.StatusBody(ctx, txid, nil)
+				if err != nil || body == nil {
+					t.Fatalf("status body: %v %v", body, err)
+				}
+				arrival := map[string]any{"answer": map[string]any{"from": "chain", "name": store.ChainTxPrefix + txid.String(), "body": body}, "time": []any{1764547300 + n, 0}}
+				r, err := k.Check(arrival)
 				if err != nil || r.Error != "" {
 					t.Fatalf("%v %q", err, r.Error)
 				}
 				fs, _ := dagcbor.Fields(r.OK)
 				if fs["ready"] == nil {
-					return asMap(t, asMap(t, ok(t)(r, nil))["refused"])
+					return asMap(t, ok(t)(r, nil))
 				}
 				out := asMap(t, ok(t)(k.Commit(fs["ready"])))
 				if out["committed"] == nil {
@@ -376,31 +386,41 @@ func TestSubmitAndPing(t *testing.T) {
 				runDue(t, k, 0)
 				return nil
 			}
-			open("ts")
-			if ref := commitPing(txd, 7); ref != nil {
-				t.Fatalf("%v", ref)
+			refused := func(m map[string]any) string {
+				if m == nil || m["refused"] == nil {
+					return ""
+				}
+				c, _ := asMap(t, m["refused"])["code"].(string)
+				return c
 			}
-			if got := read(8); got["submitted"] != true || got["status"] != "pending" {
+			open("ts")
+			if got := read(7); got["submitted"] != true || got["status"] != "pending" || got["heard"] != nil {
 				t.Fatalf("%v", got)
 			}
-			if ref := commitPing(txd, 9); ref == nil || ref["code"] != "ERR_NOT_NEWER" {
-				t.Fatalf("%v", ref)
+			// The status at the version the half wrote: the follow fact holds it already.
+			if code := refused(deliver(*d.TxID(), 8)); code != "ERR_NOT_NEWER" {
+				t.Fatalf("%q", code)
 			}
-			if ref := commitPing(txb, 10); ref == nil || ref["code"] != "ERR_NOT_SUBSCRIBED" {
-				t.Fatalf("%v", ref)
+			// a is held by the chain (the other instance's), not followed here.
+			if code := refused(deliver(*a.TxID(), 9)); code != "ERR_NOT_SUBSCRIBED" {
+				t.Fatalf("%q", code)
 			}
-			// Mined: the header, then the proof; the next ping records it.
+			// Mined: the header, then the proof; the status delivered is taken, the handler records it.
 			if _, err := svc.TakeHeaders(ctx, c.Height()+1, [][]byte{c.Mine(d)}); err != nil {
 				t.Fatal(err)
 			}
 			if err := svc.OfferProof(ctx, *d.TxID(), d.MerklePath.Bytes()); err != nil {
 				t.Fatal(err)
 			}
-			if ref := commitPing(txd, 11); ref != nil {
-				t.Fatalf("%v", ref)
+			if ans := deliver(*d.TxID(), 10); ans != nil {
+				t.Fatalf("%v", ans)
 			}
-			if got := read(12); got["status"] != "mined" || got["height"] != int64(c.Height()) {
+			if got := read(11); got["status"] != "mined" || got["heard"] != "mined" {
 				t.Fatalf("%v", got)
+			}
+			// The same answer again: its thread, nothing written.
+			if ans := deliver(*d.TxID(), 12); ans == nil || ans["thread"] == nil {
+				t.Fatalf("%v", ans)
 			}
 			k.Close()
 		})

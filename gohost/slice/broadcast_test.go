@@ -163,8 +163,8 @@ func (e *env) recorded(tx *transaction.Transaction) map[string]any {
 	return m
 }
 
-// waitRecorded: the instance's record of tx reaches status want (the follower's ping of its
-// subscription).
+// waitRecorded: the instance's record of tx reaches status want (the status it follows,
+// kernel/chain/tx/<txid>, delivered by the chain status service).
 func (e *env) waitRecorded(tx *transaction.Transaction, want string) {
 	e.t.Helper()
 	eventually(e.t, time.Minute, "ts records "+hexID(tx)+" "+want, func() bool { return e.recorded(tx)["status"] == want })
@@ -176,8 +176,8 @@ func postsOf(a *arctest.Arcade, tx *transaction.Transaction) []arctest.Post {
 
 // plan-facts-index step 4: MINED before its block's header — the proof is offered to the chain once
 // and taken (recorded under its root: `chain/proven/<txid>/<root>`), the status stays pending and the
-// instance's record with it; the header run then states it mined, and the instance's subscription is
-// pinged: its record says mined.
+// instance's record with it; the header run then states it mined, and the chain status service
+// delivers it: the instance takes it (its proof checked by the kernel) and its handler hears it.
 func TestBroadcastMinedBeforeHeader(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		e := tsEnv(t, b)
@@ -210,7 +210,7 @@ func TestBroadcastMinedBeforeHeader(t *testing.T) {
 		e.headers(h2)
 		e.waitStatus(tk, "mined", 2)
 		e.waitRecorded(tk, "mined")
-		if r := e.recorded(tk); r["height"] != int64(2) {
+		if r := e.recorded(tk); r["heard"] != "mined" {
 			t.Fatalf("the instance's record: %v", r)
 		}
 		if n := len(postsOf(a, tk)); n != 1 {
