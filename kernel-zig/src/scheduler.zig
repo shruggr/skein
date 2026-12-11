@@ -286,8 +286,25 @@ pub const Runtime = struct {
     pub const Step = struct { cid: []const u8, rec: Value, tick: i64 = 0 };
 
     pub fn lastStepIn(a: std.mem.Allocator, store: Store, thread: []const u8) !?Step {
-        const c = (try latestFact(a, store, try logm.threadFactName(a, thread))) orelse return null;
-        return .{ .cid = c, .rec = (try store.get(a, c)) orelse return error.NotFound };
+        const r = (try newestStepRow(a, store, thread)) orelse return null;
+        return .{ .cid = r.record, .rec = (try store.get(a, r.record)) orelse return error.NotFound };
+    }
+
+    /// The thread's own newest step: its newest `kernel/thread/<it>` row at place 0. A row at a
+    /// place > 0 is another step's statement naming the thread (it made the thread due), never the
+    /// thread's own step. Null: the thread has no step.
+    pub fn newestStepRow(a: std.mem.Allocator, store: Store, thread: []const u8) !?storem.EventRow {
+        const name = try logm.threadFactName(a, thread);
+        const latest = try store.events(a, .{ .name = name, .latest = true });
+        if (latest.len == 0) return null;
+        if (latest[latest.len - 1].version.i == 0) return latest[latest.len - 1];
+        const rows = try store.events(a, .{ .name = name });
+        var k = rows.len;
+        while (k > 0) {
+            k -= 1;
+            if (rows[k].version.i == 0) return rows[k];
+        }
+        return null;
     }
 
     fn lastStepOf(rt: *Runtime, a: std.mem.Allocator, thread: []const u8) !?Step {
@@ -1527,6 +1544,7 @@ pub const Runtime = struct {
     fn stepBefore(rt: *Runtime, a: std.mem.Allocator, t: []const u8, tick: i64) !?[]const u8 {
         var before: ?[]const u8 = null;
         for (try rt.store.events(a, .{ .name = try logm.threadFactName(a, t) })) |r| {
+            if (r.version.i != 0) continue; // another step's statement naming the thread
             if (r.version.tick == tick) return before;
             before = r.record;
         }
