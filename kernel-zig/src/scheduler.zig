@@ -1798,10 +1798,13 @@ pub const Runtime = struct {
     // ------------------------------------------------------------ the kernel's operations (SPEC 3)
 
     /// A request at a kernel row: the kernel itself performs it and RETURNS DATA. It is checked
-    /// before its entry exists — at CHECK (kernelOpProblem; COMMIT's conditions keep the state the
-    /// same): a refusal is 400 ERR_KERNEL_OP with the reason, nothing written. The entry opens a
-    /// thread; its step `kernel.<op>` performs it under the entry and ends done with the answer: the
-    /// state is the one CHECK checked, so it refuses nothing. What can fail comes first — the reads,
+    /// before its entry exists — at CHECK (kernelOpProblem): a refusal is 400 ERR_KERNEL_OP with the
+    /// reason, nothing written; an early refusal that promises nothing. The entry opens a thread; its
+    /// step `kernel.<op>` decides: what the state decides (kernelOpState) read again over the state
+    /// the step reads, before anything is stated (each read a condition of its write: a write that
+    /// lost a read is refused and the step runs again) — refused, it states nothing and ends done
+    /// with that same refusal as its client's answer (refusalAnswer); else it performs the operation
+    /// under the entry and ends done with the answer. What can fail comes first — the reads,
     /// the step's statements (a head, a grant, the claim: `said`), the answer (kernelOp) and its
     /// end; nothing is written directly. The body is the
     /// payload's body, dag-cbor. The row's role gated the sender already (root; the claim: user).
@@ -1838,6 +1841,14 @@ pub const Runtime = struct {
         return .{ .status = 200, .type = "application/cbor", .body = try cbor.encode(a, m.value()) };
     }
 
+    /// A refusal as its client is answered (status, code, reason): the body the host answers a
+    /// CHECK refusal with (gohost/front/reply.go writeRefusal: JSON {status: "error", code,
+    /// description}), so a refusal made in the operation's step reads as the same refusal.
+    fn refusalAnswer(a: std.mem.Allocator, status: i128, code: []const u8, reason: []const u8) !Answer {
+        const body = try std.fmt.allocPrint(a, "{{\"status\":\"error\",\"code\":{s},\"description\":{s}}}", .{ try json.quoted(a, code), try json.quoted(a, reason) });
+        return .{ .status = status, .type = "application/json", .body = body };
+    }
+
     /// A rejection's answer, {txid, reason} (its body, checked at CHECK).
     fn rejectDone(a: std.mem.Allocator, payload: Value) !Value {
         const b = switch (try rejectBody(a, payload)) {
@@ -1861,16 +1872,23 @@ pub const Runtime = struct {
     }
 
     /// Why a kernel operation is refused over `store` as it stands, or null (read only): every
-    /// refusal the operation has, the state-dependent ones (root held, a tree or root not in the
-    /// store) included. CHECK runs it; COMMIT's head condition keeps that state.
+    /// refusal the operation has — its body's shape (kernelOpShape), then what the state decides
+    /// (kernelOpState). CHECK runs it: an early refusal that promises nothing; the operation's step
+    /// runs kernelOpState again over the state it reads, and decides.
     pub fn kernelOpProblem(a: std.mem.Allocator, store: Store, op: []const u8, payload: Value, principal: ?[]const u8, row: dispatch.Row) !?[]const u8 {
         _ = row;
+        if (try kernelOpShape(a, op, payload, principal)) |why| return why;
+        return kernelOpState(a, store, op, (try kernelOpBodyOf(a, payload)).?, null);
+    }
+
+    /// A kernel operation's refusals that no state changes (its body, its sender: the request as
+    /// signed), or null. CHECK only.
+    fn kernelOpShape(a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8) !?[]const u8 {
         const body = (try kernelOpBodyOf(a, payload)) orelse return "the body is not dag-cbor";
         if (std.mem.eql(u8, op, "claim")) {
             const sender = principal orelse return "no proven sender";
             if (body != .map) return "the body is not a map";
             if (!logm.isKey(sender)) return "the sender is not an identity key: the claimant is the claim's sender";
-            if (try grants.hasRoot(a, store, null)) return "root is held already: this instance is claimed";
             return null;
         }
         if (body != .map) return "the body is not a map";
@@ -1883,26 +1901,19 @@ pub const Runtime = struct {
                 if (!cidm.hashMatches(c, bytes)) return try std.fmt.allocPrint(a, "record {d}: bytes do not hash to {s}", .{ i, fmtCid(a, c) });
             }
             if (body.get("root")) |x| if (x != .null) {
-                const t = Value.cidOf(x) orelse return "root: not a CID";
-                if ((try heads.latest(a, store, null, "main")) == null) {
-                    const among = for (records.array) |r| {
-                        if (std.mem.eql(u8, Value.cidOf(r.get("cid")).?, t)) break true;
-                    } else false;
-                    if (!among and !(try store.has(t))) return try std.fmt.allocPrint(a, "root {s} is not in the store", .{fmtCid(a, t)});
-                }
+                if (Value.cidOf(x) == null) return "root: not a CID";
             };
             return null;
         }
         if (std.mem.eql(u8, op, "head")) {
             const name = Value.str(body.get("name")) orelse return try std.fmt.allocPrint(a, "want {{name, tree}}", .{});
-            const tree = Value.cidOf(body.get("tree")) orelse Value.cidOf(body.get("root")) orelse return try std.fmt.allocPrint(a, "want {{name, tree}}", .{});
+            _ = Value.cidOf(body.get("tree")) orelse Value.cidOf(body.get("root")) orelse return try std.fmt.allocPrint(a, "want {{name, tree}}", .{});
             if (!heads.isHeadName(name)) return try std.fmt.allocPrint(a, "bad head name {s}", .{try json.quoted(a, name)});
             if (std.mem.eql(u8, name, "grants")) return try std.fmt.allocPrint(a, "the head {s} is the kernel's own (the grants; the `grant` operation changes them)", .{"grants"});
             // R38 where root installs an app at runtime, as the image build does: no app takes a
             // reserved name (`kernel`'s facts are the kernel's own, design 2d).
             if (std.mem.endsWith(u8, name, "/app")) for (bm.reserved_names) |r| if (std.mem.eql(u8, name[0 .. name.len - 4], r))
                 return try std.fmt.allocPrint(a, "the head {s}: {s} is the kernel's (no app takes a reserved name)", .{ name, r });
-            if (!(try store.has(tree))) return try std.fmt.allocPrint(a, "tree {s} is not in the store", .{fmtCid(a, tree)});
             return null;
         }
         if (std.mem.eql(u8, op, "route")) {
@@ -1910,8 +1921,6 @@ pub const Runtime = struct {
             if (!std.mem.eql(u8, what, "add") and !std.mem.eql(u8, what, "remove")) return try std.fmt.allocPrint(a, "op {s}: add or remove", .{try json.quoted(a, what)});
             const r = body.get("row") orelse return try std.fmt.allocPrint(a, "want {{op: add|remove, row}}", .{});
             if (try dispatch.problem(a, r)) |bad| return try std.fmt.allocPrint(a, "row: {s}", .{bad});
-            const rr = dispatch.rowOf(r).?;
-            if (std.mem.eql(u8, what, "add") and rr.op != null and std.mem.eql(u8, rr.op.?, "claim") and try grants.hasRoot(a, store, null)) return "a claim row: root is held already (the claim grants root to a claimant of an unclaimed instance)";
             return null;
         }
         if (std.mem.eql(u8, op, "grant")) {
@@ -1943,7 +1952,45 @@ pub const Runtime = struct {
         return "no such operation";
     }
 
-    /// A kernel operation's answer (kernelOpProblem passed it at CHECK, over this state): what it
+    /// A kernel operation's refusals that the state decides, over `store` (and `pending`: a step's
+    /// own statements first), on a body kernelOpShape passed, or null (read only; in a step, each
+    /// read a condition of its write): the claim while root is held; objects whose root is in
+    /// neither its records nor the store while there is no `main`; a head's tree not in the store;
+    /// a claim row added while root is held. CHECK runs it after kernelOpShape; the operation's
+    /// step runs it first, before it states anything (plan-ka-onestep section 9).
+    pub fn kernelOpState(a: std.mem.Allocator, store: Store, op: []const u8, body: Value, pending: ?program.Pending) !?[]const u8 {
+        if (std.mem.eql(u8, op, "claim")) {
+            if (try grants.hasRoot(a, store, pending)) return "root is held already: this instance is claimed";
+            return null;
+        }
+        if (std.mem.eql(u8, op, "objects")) {
+            const records = body.get("records").?;
+            if (body.get("root")) |x| if (x != .null) {
+                const t = Value.cidOf(x).?;
+                if ((try heads.latest(a, store, pending, "main")) == null) {
+                    const among = for (records.array) |r| {
+                        if (std.mem.eql(u8, Value.cidOf(r.get("cid")).?, t)) break true;
+                    } else false;
+                    if (!among and !(try store.has(t))) return try std.fmt.allocPrint(a, "root {s} is not in the store", .{fmtCid(a, t)});
+                }
+            };
+            return null;
+        }
+        if (std.mem.eql(u8, op, "head")) {
+            const tree = Value.cidOf(body.get("tree")) orelse Value.cidOf(body.get("root")).?;
+            if (!(try store.has(tree))) return try std.fmt.allocPrint(a, "tree {s} is not in the store", .{fmtCid(a, tree)});
+            return null;
+        }
+        if (std.mem.eql(u8, op, "route")) {
+            const what = Value.str(body.get("op")).?;
+            const rr = dispatch.rowOf(body.get("row").?).?;
+            if (std.mem.eql(u8, what, "add") and rr.op != null and std.mem.eql(u8, rr.op.?, "claim") and try grants.hasRoot(a, store, pending)) return "a claim row: root is held already (the claim grants root to a claimant of an unclaimed instance)";
+            return null;
+        }
+        return null;
+    }
+
+    /// A kernel operation's answer (kernelOpState passed it in this step, over this state): what it
     /// reads, the blocks it stores (`objects`: content no fact names until a head does) and what the
     /// step states (`objects`' `main`, `head`, `route`, `grant`); nothing else written.
     fn kernelOpDone(rt: *Runtime, a: std.mem.Allocator, op: []const u8, body: Value, said: *program.Said) !Value {
@@ -2019,7 +2066,7 @@ pub const Runtime = struct {
     }
 
     /// The claim (#89, #127, #143): root to the sender, the claim's row removed, in one step
-    /// (kernelOpProblem passed it at CHECK, over this state). Stated: `kernel/grant/root/<the
+    /// (kernelOpState passed it in this step, over this state: root not held). Stated: `kernel/grant/root/<the
     /// sender, hex>` {held: true}, `kernel/claim` → the claim's entry (its sender the claimant, its
     /// request's body the handle and domain it names), then the claim's own row's removal
     /// (`kernel/route/…`, dispatch.set).
@@ -2135,8 +2182,9 @@ pub const Runtime = struct {
     /// request and door) — (the first step, `kernel.genesis`, is firstStep's). It lists what it states
     /// in its `said` (program.Said, as an app step does) and reads it first; it writes nothing
     /// directly (blocks only):
-    ///   kernel.<op>      a kernel command's (objects, head, route, grant, claim, reject): kernelOp
-    ///                    — ends done with its answer, {status, type, body};
+    ///   kernel.<op>      a kernel command's (objects, head, route, grant, claim, reject, fuel):
+    ///                    kernelOpState, then kernelOp — ends done with its answer, {status, type,
+    ///                    body}, or with the refusal the state decided (nothing stated);
     ///   kernel.sign      a signing thread's first: its request stated, `kernel/sign/<it>` — ends
     ///                    waiting for the answer from outside (`from: "door"`, then kernel.sign.end);
     ///   kernel.sign.end  the host's answer (the request the hand-in carried, admitted by signCheck) read — ends done with
@@ -2178,6 +2226,14 @@ pub const Runtime = struct {
         // M5: what the operation names as its admission (`kernel/claim`) is the admitting step's
         // kernel part — the thread's step before this one.
         const admitting = Value.cidOf((prev orelse return error.BadEntry).settled.get("kernel")) orelse return error.BadStep;
+        // The step decides (plan-ka-onestep section 9): what the state decides, read here before
+        // anything is stated (each read a condition of this step's write). Refused: nothing stated,
+        // the thread done with CHECK's own refusal as its client's answer.
+        const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
+        if (try kernelOpState(a, rt.store, op, body, said.pending())) |why| {
+            rt.say("{s} kernel {s} → refused: {s}", .{ short(a, thread), op, why });
+            return .{ .end = try rt.doneEnd(a, try (try refusalAnswer(a, 400, "ERR_KERNEL_OP", why)).value(a)) };
+        }
         const done = try rt.kernelOp(a, op, payload, Value.bytesOf(door.get("principal")), admitting, row, &said);
         const end = try rt.doneEnd(a, try (try kernelAnswer(a, done)).value(a));
         return .{ .stated = try saidItems(a, &said, &.{}, thread), .end = end };

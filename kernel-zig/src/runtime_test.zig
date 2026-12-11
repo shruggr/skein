@@ -1826,6 +1826,133 @@ test "skein next (K2-2): a kernel operation refused on the state at COMMIT — n
     try testing.expectEqualSlices(u8, blk.cid, (try w2.head("main")).?);
 }
 
+test "plan-ka-onestep 9: two claims admitted at one state — the claim step decides: one root, one kernel/claim; the other ends done with CHECK's refusal (400 ERR_KERNEL_OP), stating nothing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(al);
+    try rs.appendSlice(try startRows(al));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/claim") }, .{ "role", S("user") }, .{ "handler", S("kernel.claim") } }));
+    const w = try World.init(testing.allocator, rs.items, false);
+    defer w.deinit();
+    const a = w.a();
+    // Both checked at one state (no root), both admitted: CHECK's verdict promises nothing.
+    const rx = try w.rt.check(a, try w.arrival(try signedBy(a, kk().stranger, "/claim", "", "rc1"), 0));
+    const ry = try w.rt.check(a, try w.arrival(try signedBy(a, kk().admin, "/claim", "", "rc2"), 0));
+    try testing.expect(rx == .ready and ry == .ready);
+    const cx = try w.rt.commit(a, rx.ready);
+    const cy = try w.rt.commit(a, ry.ready);
+    try testing.expect(cx == .committed and cy == .committed);
+    const tx = cx.committed.thread.?;
+    const ty = cy.committed.thread.?;
+    // Each thread's one step, in turn: the first grants root; the second reads root held.
+    const mark = try w.mark();
+    _ = try w.rt.due(tx, DUE_AT);
+    const between = try w.mark();
+    _ = try w.rt.due(ty, DUE_AT);
+    const x = try w.rt.answerOf(a, tx);
+    const y = try w.rt.answerOf(a, ty);
+    try testing.expectEqualStrings("finished", x.state);
+    try testing.expectEqual(@as(i128, 200), x.answer.?.status);
+    try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf((try bodyOf(a, x.answer)).get("done").?.get("root")).?);
+    // The second: done (finished, not errored), with the refusal CHECK gives — its status, code and
+    // reason, as the host answers a refusal.
+    try testing.expectEqualStrings("finished", y.state);
+    try testing.expectEqual(@as(i128, 400), y.answer.?.status);
+    try testing.expectEqualStrings("application/json", y.answer.?.type.?);
+    try testing.expectEqualStrings("{\"status\":\"error\",\"code\":\"ERR_KERNEL_OP\",\"description\":\"root is held already: this instance is claimed\"}", y.answer.?.body);
+    // One root grant, one `kernel/claim`, the first claimant's; the second's step stated nothing.
+    try testing.expectEqual(@as(usize, 1), (try w.store().events(a, .{ .name = try logm.grantFactsOf(a, grants.ROOT), .prefix = true })).len);
+    try testing.expectEqual(@as(usize, 1), (try factsNamed(w, logm.CLAIM_FACT)).len);
+    try testing.expect(try grants.holds(a, w.store(), null, grants.ROOT, &kk().stranger.public));
+    try testing.expect(!try grants.holds(a, w.store(), null, grants.ROOT, &kk().admin.public));
+    // The second step's write: its own step only (`kernel/thread/<T>` at place 0, the step fact) —
+    // no statement of its own.
+    _ = mark;
+    for (try w.stated(between)) |r| try testing.expect(r.version.i == 0 and (std.mem.startsWith(u8, r.name, logm.THREAD_FACTS) or std.mem.eql(u8, r.name, logm.STEP_FACT)));
+}
+
+test "plan-ka-onestep 9: objects admitted together with no main — the first step sets main; the second reads main there and moves nothing (its root check passes over the state it reads)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(al);
+    try rs.appendSlice(try startRows(al));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/objects") }, .{ "role", S("root") }, .{ "handler", S("kernel.objects") } }));
+    const w = try World.init(testing.allocator, rs.items, true);
+    defer w.deinit();
+    const a = w.a();
+    try testing.expect((try w.head("main")) == null);
+    var bodies: [2][]const u8 = undefined;
+    var roots: [2][]const u8 = undefined;
+    for (&bodies, &roots, 0..) |*b, *r, i| {
+        const blk = try cbor.block(a, cbor.int(@as(i64, @intCast(i))));
+        var rec = cbor.MapBuilder.init(a);
+        try rec.put("cid", cbor.cidv(blk.cid));
+        try rec.put("bytes", .{ .bytes = blk.bytes });
+        var ob = cbor.MapBuilder.init(a);
+        try ob.put("records", .{ .array = try a.dupe(Value, &.{rec.value()}) });
+        try ob.put("root", cbor.cidv(blk.cid));
+        b.* = try cbor.encode(a, ob.value());
+        r.* = blk.cid;
+    }
+    const r1 = try w.rt.check(a, try w.arrival(try signedBy(a, kk().root, "/kernel/objects", bodies[0], "oc1"), 0));
+    const r2 = try w.rt.check(a, try w.arrival(try signedBy(a, kk().root, "/kernel/objects", bodies[1], "oc2"), 0));
+    try testing.expect(r1 == .ready and r2 == .ready);
+    const c1 = try w.rt.commit(a, r1.ready);
+    const c2 = try w.rt.commit(a, r2.ready);
+    _ = try w.rt.due(c1.committed.thread.?, DUE_AT);
+    _ = try w.rt.due(c2.committed.thread.?, DUE_AT);
+    const x = try w.rt.answerOf(a, c1.committed.thread.?);
+    const y = try w.rt.answerOf(a, c2.committed.thread.?);
+    try testing.expectEqual(@as(i128, 200), x.answer.?.status);
+    try testing.expectEqual(@as(i128, 200), y.answer.?.status);
+    try testing.expectEqualSlices(u8, roots[0], Value.cidOf((try bodyOf(a, x.answer)).get("done").?.get("main")).?);
+    try testing.expect((try bodyOf(a, y.answer)).get("done").?.get("main") == null);
+    try testing.expectEqualSlices(u8, roots[0], (try w.head("main")).?);
+    try testing.expect(try w.store().has(roots[1]));
+}
+
+test "plan-ka-onestep 9: what the state decides of a kernel operation (kernelOpState, the step's first reads): root held refuses a claim and a claim row's add; a head's tree must be in the store; objects' root, while there is no main" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(al);
+    try rs.appendSlice(try startRows(al));
+    const w = try World.init(testing.allocator, rs.items, true);
+    defer w.deinit();
+    const a = w.a();
+    const st = scheduler.Runtime.kernelOpState;
+    // Root is held (with_root).
+    try testing.expectEqualStrings("root is held already: this instance is claimed", (try st(a, w.store(), "claim", .{ .map = &.{} }, null)).?);
+    const claim_row = try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/c") }, .{ "role", S("user") }, .{ "handler", S("kernel.claim") } });
+    var add = cbor.MapBuilder.init(a);
+    try add.put("op", S("add"));
+    try add.put("row", claim_row);
+    try testing.expect(std.mem.indexOf(u8, (try st(a, w.store(), "route", add.value(), null)).?, "root is held already") != null);
+    var remove = cbor.MapBuilder.init(a);
+    try remove.put("op", S("remove"));
+    try remove.put("row", claim_row);
+    try testing.expect((try st(a, w.store(), "route", remove.value(), null)) == null);
+    // A tree not in the store; then in it.
+    const blk = try cbor.block(a, S("a tree"));
+    var hb = cbor.MapBuilder.init(a);
+    try hb.put("name", S("x/app"));
+    try hb.put("tree", cbor.cidv(blk.cid));
+    try testing.expect(std.mem.indexOf(u8, (try st(a, w.store(), "head", hb.value(), null)).?, "is not in the store") != null);
+    // Objects whose root is nowhere, with no main: refused; among its records: passes.
+    var ob = cbor.MapBuilder.init(a);
+    try ob.put("records", .{ .array = &.{} });
+    try ob.put("root", cbor.cidv(blk.cid));
+    try testing.expect(std.mem.indexOf(u8, (try st(a, w.store(), "objects", ob.value(), null)).?, "is not in the store") != null);
+    try w.store().putBlock(blk.cid, blk.bytes);
+    try testing.expect((try st(a, w.store(), "head", hb.value(), null)) == null);
+    try testing.expect((try st(a, w.store(), "objects", ob.value(), null)) == null);
+    // No state precondition: grant, fuel.
+    try testing.expect((try st(a, w.store(), "grant", .{ .map = &.{} }, null)) == null);
+    try testing.expect((try st(a, w.store(), "fuel", .{ .map = &.{} }, null)) == null);
+}
+
 test "skein next: claim — root to the claimant's key and the claim row removed, in one step" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
