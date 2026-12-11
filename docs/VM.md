@@ -991,7 +991,8 @@ program's clock (`clock_time_get`, realtime and monotonic alike) reads
 
     t = max(last + 1, stamp + fuel × 1 ns)
 
-where `stamp` is the time of the log entry that started the step, `fuel` is
+where `stamp` is the time of the call that runs the step (its `at`: a
+COMMIT's arrival time, a due call's own time; kernel-app stage 4), `fuel` is
 what the step has burnt so far (its shared meter: a shell and every program
 it spawns read one clock), and `last` is the previous read, so no two reads
 are equal and time never goes back. **1 fuel unit = 1 ns**, a fixed
@@ -1011,16 +1012,20 @@ state process: the log is every package that arrived, as received, and an
 entry is one of
 
 ```
+(kernel-app stage 4: no log entry — an arrival is its admitting step, whose kernel part is
+ {at, request?, door?, method: "kernel.commit", …}; the instance's first is the kernel's own
+ step from the image, {kind: "thread", arrival: {image}}; the rest of this section is history)
 entry  {kind: "log", prev, n, time, genesis | request+transport (+ door | refused, #121) | mail | event+box}
 mail   {kind: "mail", op: "put", sender, recipient, box, body: <cid>, subject?, json?,
         session?: {payload, signature, nonce, yourNonce} | nonce?, signature?}
         (#127: a claim, box `claim`, may name no recipient: signed before the instance existed, forwarded into it)
 ```
 
-`time` is the entry's stamp, the host's clock at admission; the kernel
-assigns the sequence (`prev`, `n`: #163, on every path — the host hands over
-the body and its stamp, never the place in the log; the genesis alone is
-built by the host, n = 0 with no `prev`).
+`time` is the call's stamp, the host's clock at the call (a step's `at`,
+never raised); the STORE assigns the order — each step's tick and parent,
+settled at its commit after the newest step (kernel-app stage 4: no `prev`,
+no `n`, no slot). The host never names a place, and builds no step: the
+first is the kernel's, made at boot from the image record it builds.
 
 - **`request`**: a package as a transport carried it in (an HTTP request, a
   GossipSub message, a stream frame), which the front door is stepped on

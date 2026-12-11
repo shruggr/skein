@@ -204,9 +204,10 @@ five frames: in, **admit** (append an entry and run the steps it drives),
 function, no entry, no writes); out, **wallet** (signing requests) and
 **emit** (what a committed step sent). `admit` takes requests and events,
 never a message as the host's word: a message comes in inside the package
-that carried it, and the front door verifies it. The host's `append` frame
-writes only the genesis entry, as the log's first; every other entry is
-admitted. `skein-kernel serve` answers more than
+that carried it, and the front door verifies it. There is no log entry
+(kernel-app stage 4): the host hands boot its files, the kernel builds the
+image record and writes the instance's first step from it (tick 1, no
+parent); every later step is a COMMIT's admitting step or a due call's. `skein-kernel serve` answers more than
 these (`kernel-zig/src/serve.zig`): reads (`get`, `has`, `tip`, `head`,
 `genesis`, `dispatch`, `boxes`, `byEnvelope`, `programs`), blocks at boot
 (`put`, `putblock`, `restore`), and process control (`start`, `running`,
@@ -342,8 +343,9 @@ The node host (`skein-host run`, `src/host/router.ts` and its neighbours):
   (`$SKEIN_HOME/master.key`); each instance's root key is a BRC-42 child of
   it (key ID = the handle), answered by a ProtoWallet in the host process.
   The kernel and programs see only public keys and the signatures they ask
-  for. Entries are not signed: the sender signed its request, `prev` fixes
-  the order, and the stamp is the host's word.
+  for. Steps are not signed: the sender signed its request, the store
+  settles each step's tick and parent (kernel-app stage 4), and a step's
+  time is its call's, the host's word.
 - **Kernels**: `skein-kernel serve` per instance (`src/host/kernel.ts`,
   length-prefixed dag-cbor frames on stdin/stdout), started on demand and
   not stopped unless `SKEIN_IDLE_MS` is set. Recovery after a crash is

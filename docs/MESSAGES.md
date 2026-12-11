@@ -206,8 +206,10 @@ are apart. Every HTTP request goes to the kernel's door
 
 ```
 request {kind: "http", method, path, route, query, headers: {name: value}, body: bytes}
-entry   {kind: "log", prev, n, time, request: <that record, as the filters handed it back>, transport: "http", door}
+admitted {at, request: <that record, as the checks handed it back>, door, method: "kernel.commit", …}
 ```
+
+(Kernel-app stage 4: no log entry; the admitting step's kernel part holds the request and the door.)
 
 `path` is what the client sent (what BRC-104 signs), `route` what the route
 table sees (the host strips `/@<handle>`), header names lower-cased. A
@@ -405,11 +407,11 @@ mail     {kind: "mail", op: "put", sender: bytes(33), recipient: bytes(33), box,
           | nonce?: bytes(16), signature?: bytes}
 ```
 
-Entries are unsigned (#9): the sender signed its request, `prev` fixes the
-order, `time` is the host's clock at admission (#10); the kernel assigns
-the sequence (#163: the host hands over the body and its stamp, the kernel
-appends — `prev` and `n` its own tip's, the stamp raised to the tip's when
-the host's clock is behind; only the genesis is host-built). A `request` names
+(Kernel-app stage 4: the entry above is history. An arrival is its admitting step; the store
+settles each step's tick and parent; a step's `at` is its call's time, never raised; the first
+step is the kernel's, from the image.) Steps are unsigned (#9): the sender signed its request, the
+store fixes the order, `at` is the host's clock at the call (#10); the host hands over the body and
+its stamp, never a place. A `request` names
 the package as received (#121: as the door hands it back — a BEEF replaced by its pointer record on a row whose `filter` is `beef`) and its transport, whose middleware the kernel
 steps on it (the genesis's front door for `http`, `libp2p` and `local`; a
 genesis may name others in `middleware: {<transport>: <program>}`). A
