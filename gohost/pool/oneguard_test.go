@@ -313,6 +313,48 @@ func TestGuardAnyRouteChange(t *testing.T) {
 	})
 }
 
+// 2b-2 ("the installed programs, heads"): a check that resolved an app's function read the app's
+// install. The app reinstalled (root's `head` moving `next/app` to another record) between the check
+// and its commit: one rerun, which passes and commits. The install set again to the record it names
+// changes nothing a check read: no rerun.
+func TestGuardAppReinstalled(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		p, _ := newPool(t, e, mem.New(), Config{})
+		ps := makeInstanceWith(t, p, "a", guardRows)
+		root := newKey(t)
+		if c := commitSigned(t, p, "a", signedReq(t, root, "/claim", nil)); committed(c) == nil {
+			t.Fatalf("the claim: %+v", c)
+		}
+		var v2 cid.Cid
+		if err := p.Job(context.Background(), "a", func(w *Writer) error {
+			v2 = ok(t)(w.Op("put", map[string]any{"kind": "app", "name": "next", "programs": map[string]any{"main": ps.next}, "description": "v2"})).(cid.Cid)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		install := func() {
+			body := dagcbor.MustEncode(map[string]any{"name": "next/app", "tree": v2})
+			if c := commitSigned(t, p, "a", signedReq(t, root, "/kernel/head", body)); committed(c) == nil {
+				t.Fatalf("head: %+v", c)
+			}
+		}
+		arr := request("/c", []byte("reinstalled"))
+		r := checkOn(t, p, "a", arr)
+		install()
+		c, err := commitOn(t, p, "a", arr, r)
+		if err != nil || c.Reruns != 1 || committed(c) == nil {
+			t.Fatalf("reinstalled: %+v %v", c, err)
+		}
+		arr = request("/c", []byte("set again"))
+		r = checkOn(t, p, "a", arr)
+		install()
+		c, err = commitOn(t, p, "a", arr, r)
+		if err != nil || c.Reruns != 0 || committed(c) == nil {
+			t.Fatalf("set again: %+v %v", c, err)
+		}
+	})
+}
+
 // 2b-2 and P5: two identical signed requests racing (both checked before either is written): one
 // admitted; the other is refused at its COMMIT by the log's own duplicate check (409
 // "duplicate-envelope"), which runs before the store reads the conditions again; nothing written.
