@@ -214,6 +214,7 @@ pub const Fn = enum {
     on,
     off,
     srv,
+    submit,
     take,
     @"error",
 };

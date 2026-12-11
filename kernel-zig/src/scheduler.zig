@@ -169,6 +169,10 @@ pub const Peers = struct {
     /// The chain's one host function, `chain.check` (kernel-app section 6; chainSubmit): a dag-cbor
     /// request → the host's answer, or its failure text. Absent: this host has no chain.
     chain_check: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!PeerAnswer = null,
+    /// plan-ka-chain 8 (M-15): the step running made chain calls (`submit`) and ends failed — the
+    /// host drops what they would record (the frame's chain half): a failed step lands nothing,
+    /// in the chain area too. Absent: this host has no chain.
+    chain_drop: ?*const fn (ctx: *anyopaque) anyerror!void = null,
 };
 
 /// A peer's answer: the dag-cbor bytes, or the text it failed with.
@@ -254,6 +258,9 @@ pub const Runtime = struct {
     /// write is rolled back (nothing of it written); from then on this runtime writes nothing more —
     /// COMMIT, `due` and `append` answer it until the kernel is closed.
     failed: ?anyerror = null,
+    /// The step running made a chain call (`submit`, its in-VM callees' included): its frame holds a
+    /// chain half on the host (plan-ka-chain 8), dropped if the step ends failed (step).
+    chain_called: bool = false,
 
 
     pub fn init(gpa: std.mem.Allocator, s: Store, r: *runner.Runner, peers: Peers) !*Runtime {
@@ -469,7 +476,36 @@ pub const Runtime = struct {
         /// Every fact row a check read from another source (plan-chain-module 5.3.5 `door.relied`,
         /// Q-D): what the decision stood on.
         relied: std.ArrayListUnmanaged(Read) = .empty,
+        /// What an app check's `submit`s passed (plan-ka-chain 8, READY.follow): the admitting step
+        /// follows each (followStatement), as it does what kernel.beef proved (`tx`).
+        follow: std.ArrayListUnmanaged(Follow) = .empty,
     };
+
+    /// What a chain pass names of its subject (passTx): its txid (32 bytes, display order), the
+    /// version of its `chain/tx/<txid>` and its word — the follow fact's first content.
+    const Follow = struct { txid: []const u8, version: u64, status: []const u8 };
+
+    /// {txid: bytes(32), version, status}: a pass as a step's `submit` is handed it, as READY.follow
+    /// carries it, and as followStatement takes it.
+    fn followValue(a: std.mem.Allocator, f: Follow) !Value {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("txid", .{ .bytes = f.txid });
+        try m.put("version", cbor.int(f.version));
+        try m.put("status", cbor.string(f.status));
+        return m.value();
+    }
+
+    /// The subject a chain pass names (`{txid: bytes(32) internal order, version, status, …}`), or
+    /// null when the pass is not one.
+    fn passTx(a: std.mem.Allocator, p: Value) !?Follow {
+        const internal = Value.bytesOf(p.get("txid")) orelse return null;
+        const version = Value.intOf(p.get("version")) orelse return null;
+        const status = Value.str(p.get("status")) orelse return null;
+        if (internal.len != 32 or version < 0 or status.len == 0) return null;
+        const txid = try a.dupe(u8, internal);
+        std.mem.reverse(u8, txid);
+        return .{ .txid = txid, .version = @intCast(version), .status = status };
+    }
 
     /// The transaction a COMMIT names (READY.tx, door.tx): its BEEF's pointer record CID (dag-cbor),
     /// its txid (32 bytes, display order: their hex is the txid as the chain's facts name it), and its
@@ -738,6 +774,11 @@ pub const Runtime = struct {
         if (pkg.tx) |t| try m.put("tx", try txValue(a, t));
         if (pkg.read) |r| try m.put("read", try readValue(a, r));
         if (pkg.relied.items.len > 0) try m.put("relied", try reliedValue(a, pkg.relied.items));
+        if (pkg.follow.items.len > 0) {
+            const fs = try a.alloc(Value, pkg.follow.items.len);
+            for (pkg.follow.items, fs) |f, *o| o.* = try followValue(a, f);
+            try m.put("follow", .{ .array = fs });
+        }
         try m.put("fuel", cbor.int(pkg.fuel));
         return m.value();
     }
@@ -761,6 +802,9 @@ pub const Runtime = struct {
         const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, arg), null, at, .{ .seed = seed, .routes = rows });
         pkg.fuel += res.result.fuel;
         try pkg.relied.appendSlice(a, res.relied);
+        // A chain call that faulted (plan-ka-chain 8, M-17): the host's fault, the check's whatever
+        // the app answered — kernel.beef's code and text.
+        if (res.chain_fault) |t| return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "check {s}: the chain: {s}", .{ name, t }));
         if (!res.result.ok) return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} failed: {s}", .{ what, name, res.result.err }));
         const out = cbor.decode(a, res.result.result) catch return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered no dag-cbor", .{ what, name }));
         if (out.get("refuse")) |x| {
@@ -769,6 +813,7 @@ pub const Runtime = struct {
         }
         const pass = out.get("pass") orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s} answered neither refuse nor pass", .{ what, name }));
         try pkg.passed.append(a, pass);
+        try pkg.follow.appendSlice(a, res.follows);
         return null;
     }
 
@@ -859,13 +904,11 @@ pub const Runtime = struct {
                 return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(al, "check {s}: the chain: BadAnswer", .{check_name}));
             }
         }.f;
-        const internal = Value.bytesOf(p.get("txid")) orelse return try bad(a, name);
+        const subject = (try passTx(a, p)) orelse return try bad(a, name);
         const envelope = p.get("envelope") orelse return try bad(a, name);
         const pointer = Value.cidOf(p.get("pointer")) orelse return try bad(a, name);
         const bs = p.get("blocks") orelse return try bad(a, name);
-        const version = Value.intOf(p.get("version")) orelse return try bad(a, name);
-        const status = Value.str(p.get("status")) orelse return try bad(a, name);
-        if (internal.len != 32 or bs != .array or version < 0 or status.len == 0) return try bad(a, name);
+        if (bs != .array) return try bad(a, name);
         var blocks = std.StringArrayHashMapUnmanaged(?[]const u8).empty;
         for (bs.array) |b| {
             const c = Value.cidOf(b.get("cid")) orelse return try bad(a, name);
@@ -874,8 +917,7 @@ pub const Runtime = struct {
             try blocks.put(a, c, bytes);
         }
         if (!blocks.contains(pointer)) return try bad(a, name);
-        var txid: [32]u8 = internal[0..32].*;
-        std.mem.reverse(u8, &txid);
+        const txid: [32]u8 = subject.txid[0..32].*;
         // The envelope where the body was, naming the txid the check proved (the door's `tx.txid`).
         var pl = cbor.MapBuilder.init(a);
         for (payload.map) |e| try pl.put(e.key, if (std.mem.eql(u8, e.key, "body")) envelope else e.value);
@@ -884,7 +926,7 @@ pub const Runtime = struct {
         pkg.record = try withEnvelopeTxid(a, m.value(), txid);
         var it = blocks.iterator();
         while (it.next()) |e| try pkg.blocks.put(a, e.key_ptr.*, e.value_ptr.*);
-        pkg.tx = .{ .beef = pointer, .txid = try a.dupe(u8, &txid), .version = @intCast(version), .status = status };
+        pkg.tx = .{ .beef = pointer, .txid = subject.txid, .version = subject.version, .status = subject.status };
         return null;
     }
 
@@ -1186,6 +1228,20 @@ pub const Runtime = struct {
             tx = .{ .beef = bc, .txid = txid, .version = @intCast(version), .status = status };
         };
         if (asks_beef and tx == null) return .{ .invalid = "commit: the row's kernel.beef passed, and READY names no tx" };
+        // What the row's app checks' `submit`s passed (plan-ka-chain 8): the admitting step follows
+        // each, as it does kernel.beef's transaction. Not in the door: the follow facts are the record.
+        var follow = std.array_list.Managed(Value).init(a);
+        if (ready.get("follow")) |x| if (x != .null) {
+            const want = "commit: follow: [{txid: bytes(32), version, status}]";
+            if (x != .array) return .{ .invalid = want };
+            for (x.array) |f| {
+                const txid = Value.bytesOf(f.get("txid")) orelse return .{ .invalid = want };
+                const version = Value.intOf(f.get("version")) orelse return .{ .invalid = want };
+                const status = Value.str(f.get("status")) orelse return .{ .invalid = want };
+                if (txid.len != 32 or version < 0 or status.len == 0) return .{ .invalid = want };
+                try follow.append(f);
+            }
+        };
         // door.relied (5.3.5): the fact rows the checks read of other sources (READY.relied).
         var relied = std.array_list.Managed(Value).init(a);
         if (ready.get("relied")) |x| if (x != .null) {
@@ -1258,6 +1314,7 @@ pub const Runtime = struct {
             .name = name,
             .door = door_link,
             .door_value = d.value(),
+            .follow = follow.items,
         }) catch |err| blk: {
             rt.failed = err;
             break :blk null;
@@ -1347,6 +1404,8 @@ pub const Runtime = struct {
         name: ?[]const u8 = null,
         door: ?[]const u8 = null,
         door_value: Value = .null,
+        /// What the row's app checks' `submit`s passed (READY.follow): {txid, version, status} each.
+        follow: []const Value = &.{},
     };
 
     /// Write 1's step (A8, plan 3.2): the admitting step — the first step of the new thread that
@@ -1403,6 +1462,7 @@ pub const Runtime = struct {
         if (uniqueOf(adm.request, door)) |u| _ = try said.list(try logm.uniqueFactName(a, u), kpart);
         // Kernel-app section 6: the step that carries the chain's half states the follow fact.
         if (door.get("tx")) |t| if (t != .null) try rt.followStatement(a, &said, t);
+        for (adm.follow) |f| try rt.followStatement(a, &said, f);
         if (Value.cidOf(door.get("read"))) |rc| {
             const r = readOf(try rt.getOrNotFound(a, rc)) orelse return error.BadEntry;
             const route = adm.name orelse return error.BadEntry;
@@ -1527,13 +1587,14 @@ pub const Runtime = struct {
 
     /// THE FOLLOW FACT (kernel-app section 6; the chain stage's ruling R1): `kernel/chain/tx/<txid
     /// hex>` — submitting is following. Not a service request: the chain is part of the host
-    /// interface. Stated by the step that carries the chain's half (a route's admitting step; a
-    /// step's submit, when it is built, through this same function), and only when the instance does
-    /// not follow the transaction yet (that read is noted: a condition of the write), so a version
-    /// the status handler wrote is never set back. Its first content is the chain's pass: {txid
-    /// (hex), version (of the chain's `chain/tx/<txid>`), status}; the chain's status handler
-    /// (kernel.chain) restates it. `tx`: READY's (door.tx) {txid: bytes(32) display order, version,
-    /// status}.
+    /// interface. Stated by the step that carries the chain's half (a route's admitting step, for
+    /// kernel.beef and its app checks' `submit`s; a step, for its own `submit`s: plan-ka-chain 8),
+    /// and only when the instance does not follow the transaction yet (that read is noted: a
+    /// condition of the write), so a version the status handler wrote is never set back. Its first
+    /// content is the chain's pass: {txid (hex), version (of the chain's `chain/tx/<txid>`),
+    /// status}; the chain's status handler (kernel.chain) restates it. The same content twice in one
+    /// step is listed once (program.Said). `tx`: {txid: bytes(32) display order, version, status}
+    /// (door.tx, READY.follow, a step's pass).
     fn followStatement(rt: *Runtime, a: std.mem.Allocator, said: *program.Said, tx: Value) !void {
         const txid = Value.bytesOf(tx.get("txid")) orelse return error.BadEntry;
         if (txid.len != 32) return error.BadEntry;
@@ -2521,6 +2582,9 @@ pub const Runtime = struct {
         children: std.array_list.Managed(Value),
         /// The program running now (the thread's, and under it each in-VM callee): its write scope.
         progs: std.array_list.Managed(Running),
+        /// A chain call (`submit`) that faulted: the host's fault (plan-ka-chain 8, M-17) — the step
+        /// does not end, the due call fails (error.ChainFault), whatever the program did with it.
+        chain_fault: ?[]const u8 = null,
         /// The facts the step stated (`state`, `stateId`, `srv`), in order (program.Said): its
         /// record's `stated` when it ends without error, and what the step's `facts` reads see
         /// beside the index (program.zig eventsRows).
@@ -2585,6 +2649,7 @@ pub const Runtime = struct {
         // (kernel-app stage 1; the door, stage 4).
         const carried = try rt.carriedOf(a, prev);
         var ran: Ran = undefined;
+        rt.chain_called = false;
         {
             const t0: ?u64 = if (rt.peers.now_ns) |f| f(rt.peers.ctx) else null;
             last_error = "";
@@ -2593,9 +2658,10 @@ pub const Runtime = struct {
             else
                 rt.stepBody(a, t, method, vars_in, before, carried, time, cont, self orelse return error.NoFirstStep, &meter, t0);
             ran = body catch |err| blk: {
-                // The host has no wallet for the instance (signStep): the host's fault, not the
-                // step's — nothing is written.
-                if (err == error.NoWallet) return err;
+                // The host has no wallet for the instance (signStep), or a chain call faulted
+                // (hSubmit: no chain, the module failed, an answer that is not one): the host's
+                // fault, not the step's — nothing is written, the thread stays due.
+                if (err == error.NoWallet or err == error.ChainFault) return err;
                 const exhausted = err == error.FuelExhausted;
                 const msg = if (exhausted) runner.FUEL_EXHAUSTED else if (err == error.Failed or err == error.Fatal) last_error else @errorName(err);
                 rt.say("{s} {s} step failed{s}: {s}", .{ short(a, t), method, try rt.timing(a, t0, &meter), msg });
@@ -2604,6 +2670,13 @@ pub const Runtime = struct {
             };
         }
         if (rt.stopped) return;
+        // plan-ka-chain 8 (M-15): a failed step lands nothing — its statements are dropped, and so is
+        // what its chain calls would record (the frame's chain half, the host's): the kernel says so
+        // before the step is written.
+        if (rt.chain_called and ran.end.get("failed") != null) {
+            const drop = rt.peers.chain_drop orelse return error.ChainFault;
+            try drop(rt.peers.ctx);
+        }
         var rec = cbor.MapBuilder.init(a);
         try rec.put("at", cbor.int(time.ms()));
         if (vars_in) |v| try rec.put("vars_in", cbor.cidv(v));
@@ -2754,6 +2827,7 @@ pub const Runtime = struct {
             .state = hState,
             .stateId = hStateId,
             .srv = hSrv,
+            .submit = hSubmit,
             .call = hCall,
             .callAs = hCallAs,
             .facts = hFacts,
@@ -2771,6 +2845,7 @@ pub const Runtime = struct {
         const name = Value.str(prog.get("name")).?;
         const out = program.runProgram(a, rt.runner, mod, name, &host, &svc) catch |err| switch (err) {
             error.Fatal => {
+                if (st.chain_fault != null) return error.ChainFault;
                 const f = rs.fatal orelse wasi.Fatal{ .message = "fatal" };
                 last_error = f.message;
                 return switch (f.kind) {
@@ -2780,6 +2855,10 @@ pub const Runtime = struct {
             },
             else => return err,
         };
+        if (st.chain_fault) |t| {
+            rt.say("{s} {s}: the chain: {s} (the host's fault: nothing is written)", .{ short(a, origin), method, t });
+            return error.ChainFault;
+        }
 
         if (rt.stopped) return .{ .end = .null };
         // The step's end (2.2): its output, or its failure — an exit that is not 0 (`failed`, the
@@ -3292,6 +3371,79 @@ pub const Runtime = struct {
         _ = try listContent(st, imp, f.name, f.record);
     }
 
+    /// What one BEEF handed to the chain came to (chainOne): passed (its subject), refused (the
+    /// chain's word), or the host's fault.
+    const Submitted = union(enum) { pass: Follow, refused: Refusal, fault: []const u8 };
+
+    /// One BEEF to the chain's one host function, exactly as kernel.beef hands its body (chainSubmit):
+    /// the pass read as kernel.beef reads it (passTx); a pass that is not one is the host's fault.
+    fn chainOne(rt: *Runtime, a: std.mem.Allocator, beef: []const u8) !Submitted {
+        var req = cbor.MapBuilder.init(a);
+        try req.put("beef", .{ .bytes = beef });
+        return switch (try rt.chainSubmit(a, req.value())) {
+            .fault => |t| .{ .fault = t },
+            .refused => |x| .{ .refused = x },
+            .pass => |p| if (try passTx(a, p)) |f| .{ .pass = f } else .{ .fault = "BadAnswer" },
+        };
+    }
+
+    /// What `submit` hands the program: {pass: {txid, version, status}} | {refused: {status, code?,
+    /// reason}}.
+    fn submittedBytes(a: std.mem.Allocator, r: Submitted) ![]const u8 {
+        var m = cbor.MapBuilder.init(a);
+        switch (r) {
+            .pass => |f| try m.put("pass", try followValue(a, f)),
+            .refused => |x| {
+                var e = cbor.MapBuilder.init(a);
+                try e.put("status", cbor.int(x.status));
+                if (x.code) |c| try e.put("code", cbor.string(c));
+                try e.put("reason", cbor.string(x.reason));
+                try m.put("refused", e.value());
+            },
+            .fault => unreachable,
+        }
+        return cbor.encode(a, m.value());
+    }
+
+    /// THE `submit` IMPORT in a step (plan-ka-chain 8): a BEEF handed to the chain through its one
+    /// host function, the same tool and the same input as a route's kernel.beef. The calling app
+    /// (the program running now: an in-VM callee's own) holds the kernel service `chain` (the rule
+    /// kernel.beef asks of its row's app). Passed: the step follows the transaction
+    /// (followStatement), and what the chain would record — its half, worked out over the step's
+    /// earlier calls' (the host's pending read) — rides the step's write, or is dropped with the step
+    /// when it fails (step). Refused: the chain's word, handed as it is; nothing kept. A fault is the
+    /// host's: the step does not end, nothing is written (error.ChainFault, M-17). Any number per step.
+    fn hSubmit(imp: *program.Imports, beef: []const u8) program.Err![]const u8 {
+        const st = stepOf(imp);
+        const a = st.a;
+        const app = (try callingApp(st, imp)) orelse return imp.failWith("submit: the calling program is not installed (an app's program), so it submits nothing");
+        const holds = grants.holdsService(a, st.rt.store, st.said.pending(), app, grants.CHAIN) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return imp.failWith("store error"),
+        };
+        if (!holds) return imp.failFmt("submit: the calling app ({s}) does not hold the chain service", .{app});
+        st.rt.chain_called = true;
+        const r = st.rt.chainOne(a, beef) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return imp.failWith("store error"),
+        };
+        switch (r) {
+            .fault => |t| {
+                st.chain_fault = t;
+                return imp.failFmt("submit: the chain: {s}", .{t});
+            },
+            .refused => {},
+            .pass => |f| st.rt.followStatement(a, &st.said, try followValue(a, f)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return imp.failWith("store error"),
+            },
+        }
+        return submittedBytes(a, r) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return imp.failWith("submit: the answer"),
+        };
+    }
+
     /// Put a fact's content (its block, under its own hash) and list it under `name`: its CID,
     /// handed to the step from then on (R3: what it stated).
     fn listContent(st: *StepState, imp: *program.Imports, name: []const u8, content: Value) program.Err![]const u8 {
@@ -3494,6 +3646,10 @@ pub const Runtime = struct {
         result: CallResult,
         /// Every fact row the call read from another source (a check's: door.relied, Q-D).
         relied: []const Read = &.{},
+        /// A check's `submit`s that passed (READY.follow), in order.
+        follows: []const Follow = &.{},
+        /// A check's `submit` that faulted (the host's fault, M-17): its text.
+        chain_fault: ?[]const u8 = null,
     };
 
     /// A call (#40), a check's in the deterministic profile (CHECK), or a read
@@ -3502,7 +3658,7 @@ pub const Runtime = struct {
     /// (program, fn); a plain call's by its input (program, fn, arg, caller) alone.
     fn callIn(rt: *Runtime, a: std.mem.Allocator, store: Store, self: ?Self, prog: []const u8, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64, mode: CallMode) !CallOut {
         const g = self orelse return .{ .result = .{ .ok = false, .err = "call: no first step", .fuel = 0 } };
-        var cs = CallState{ .rt = rt, .store = store, .a = a, .meter = undefined, .random = undefined, .self = g, .progs = .init(a) };
+        var cs = CallState{ .rt = rt, .store = store, .a = a, .meter = undefined, .random = undefined, .self = g, .progs = .init(a), .check = mode.seed != null };
         var meter = engine.Meter.init(callFuelLimit(g.defaults));
         cs.meter = &meter;
         if (mode.seed orelse mode.read) |rc| {
@@ -3543,12 +3699,12 @@ pub const Runtime = struct {
         const out = program.runProgramLimit(a, rt.runner, loaded.mod, loaded.name, &host, &svc, CALL_OUTPUT_LIMIT) catch |err| switch (err) {
             error.Fatal => {
                 const f = rs.fatal orelse wasi.Fatal{ .message = "fatal" };
-                return .{ .result = .{ .ok = false, .err = if (f.kind == .fuel) runner.FUEL_EXHAUSTED else f.message, .fuel = meter.used() } };
+                return .{ .result = .{ .ok = false, .err = if (f.kind == .fuel) runner.FUEL_EXHAUSTED else f.message, .fuel = meter.used() }, .chain_fault = cs.chain_fault };
             },
             error.OutOfMemory => return error.OutOfMemory,
         };
-        if (out.exit_code != 0) return .{ .result = .{ .ok = false, .err = lastLine(a, out.stderr, out.exit_code), .fuel = meter.used() } };
-        return .{ .result = .{ .ok = true, .result = out.stdout, .fuel = meter.used() }, .relied = cs.relied.items };
+        if (out.exit_code != 0) return .{ .result = .{ .ok = false, .err = lastLine(a, out.stderr, out.exit_code), .fuel = meter.used() }, .chain_fault = cs.chain_fault };
+        return .{ .result = .{ .ok = true, .result = out.stdout, .fuel = meter.used() }, .relied = cs.relied.items, .follows = cs.follows.items, .chain_fault = cs.chain_fault };
     }
 
     /// A call's world: the store it reads (it writes nothing), its clock, its random, its fuel.
@@ -3573,6 +3729,13 @@ pub const Runtime = struct {
         progs: std.array_list.Managed(Running),
         /// Every fact row it read from another source (`facts` with a source), in order.
         relied: std.ArrayListUnmanaged(Read) = .empty,
+        /// A check's call (CallMode.seed): `submit` is bound (its half rides the admitting step); in
+        /// a read row or a plain call it is not (they write nothing).
+        check: bool = false,
+        /// A check's `submit`s that passed, in order.
+        follows: std.ArrayListUnmanaged(Follow) = .empty,
+        /// A check's `submit` that faulted (the host's fault): its text.
+        chain_fault: ?[]const u8 = null,
     };
 
     const callHost = program.Host{
@@ -3583,6 +3746,7 @@ pub const Runtime = struct {
         .state = cState,
         .stateId = cStateId,
         .srv = cSrv,
+        .submit = cSubmit,
         .call = cCall,
         .callAs = cCallAs,
         .facts = cFacts,
@@ -3631,6 +3795,40 @@ pub const Runtime = struct {
     /// A kernel call states nothing: a service request is made by a step.
     fn cSrv(imp: *program.Imports, _: []const u8, _: []const u8, _: []const u8) program.Err!void {
         return imp.failWith("srv: not in a check or a read (a service request is made by a step)");
+    }
+    /// The `submit` import in a call (plan-ka-chain 8). In a check (and its in-VM callees): as a
+    /// step's (hSubmit), its half riding the admitting step's write (the CHECK's half), its pass
+    /// followed by that step (READY.follow); a fault is the CHECK's 500 ERR_CHECK whatever the check
+    /// answers (runCheck). In a read row or a plain call: the rule of every writing import in a call
+    /// (M-16) — it writes nothing, so a submit has no write to ride.
+    fn cSubmit(imp: *program.Imports, beef: []const u8) program.Err![]const u8 {
+        const cs = callOf(imp);
+        if (!cs.check) return readOnly(imp, "submit");
+        const a = cs.a;
+        const run_ = &cs.progs.items[cs.progs.items.len - 1];
+        if (run_.install == null) run_.install = installedIn(a, cs.store, run_.cid, run_.record) catch return imp.failWith("store error");
+        const app = if (run_.install.? == .none) return imp.failWith("submit: the calling program is not installed (an app's program), so it submits nothing") else Value.str(run_.record.get("app")) orelse return imp.failWith("submit: the calling program names no app");
+        const holds = grants.holdsService(a, cs.store, null, app, grants.CHAIN) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return imp.failWith("store error"),
+        };
+        if (!holds) return imp.failFmt("submit: the calling app ({s}) does not hold the chain service", .{app});
+        const r = cs.rt.chainOne(a, beef) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return imp.failWith("store error"),
+        };
+        switch (r) {
+            .fault => |t| {
+                cs.chain_fault = t;
+                return imp.failFmt("submit: the chain: {s}", .{t});
+            },
+            .refused => {},
+            .pass => |f| try cs.follows.append(a, f),
+        }
+        return submittedBytes(a, r) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return imp.failWith("submit: the answer"),
+        };
     }
     fn cOn(imp: *program.Imports, _: []const u8, _: []const u8) program.Err!void {
         return readOnly(imp, "on");

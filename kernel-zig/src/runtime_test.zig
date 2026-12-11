@@ -478,6 +478,9 @@ const ChainHost = struct {
     half: ?[]const u8 = null,
     /// `chain.check` requests answered, counted.
     checks: usize = 0,
+    /// `chain.drop` calls (plan-ka-chain 8, M-15: a failed step's chain calls), counted; each drops
+    /// `half`.
+    drops: usize = 0,
 
     const CV = chain_methods.cv.Value;
     const CE = chain_methods.cv.Entry;
@@ -693,6 +696,11 @@ const World = struct {
         const w: *World = @ptrCast(@alignCast(ctx));
         return w.chain.check(al, req);
     }
+    fn drop_(ctx: *anyopaque) anyerror!void {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        w.chain.drops += 1;
+        w.chain.half = null;
+    }
     /// The i-th read the chain module asked, decoded.
     fn asked(w: *World, i: usize) !Value {
         return cbor.decode(w.a(), w.chain.asked.items[i]);
@@ -855,7 +863,7 @@ const World = struct {
         if (extra.defaults) |d| try g.put("defaults", d);
         try testing.expect(logm.isGenesis(g.value()));
         const gc = try s.put(a_, g.value());
-        w.rt = try scheduler.Runtime.init(gpa, s, w.run, .{ .ctx = w, .wallet = wallet_, .say = say, .chain_check = chain_ });
+        w.rt = try scheduler.Runtime.init(gpa, s, w.run, .{ .ctx = w, .wallet = wallet_, .say = say, .chain_check = chain_, .chain_drop = drop_ });
         // Kernel-app stage 4: the instance's first step, made from the image record (one step).
         const made = try w.rt.firstStep(a_, gc, logm.stampOf(try stamp(a_, 0)).?);
         // (An image whose tree or a head's record is absent: the first step ends failed, stage S4 (F).)
@@ -2605,10 +2613,10 @@ const Kern = struct {
     }
 
     fn writerPeers(w: *World) scheduler.Peers {
-        return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain_check = World.chain_ };
+        return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain_check = World.chain_, .chain_drop = World.drop_ };
     }
     fn viewPeers(w: *World) scheduler.Peers {
-        return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain_check = World.chain_ };
+        return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain_check = World.chain_, .chain_drop = World.drop_ };
     }
 
     /// A writer at the backend's pointer; null: refused (the reason in `why`), nothing open.
@@ -4951,6 +4959,218 @@ test "the chain stage: the chain's refusal is the check's refusal exactly (kerne
     defer u.deinit();
     try expectCheckFault(try u.check(try plain(u.a(), "/submit", try u.beef(0))), "the row's app (next) does not hold the chain service");
     try testing.expectEqual(@as(usize, 0), u.chain.asked.items.len);
+}
+
+// ---------------------------------------------------------------- plan-ka-chain 8: the chain call `submit`
+//
+// A program hands a BEEF to the chain's one host function itself (`submit`), as a route's
+// kernel.beef hands its body: from a step, a check and their in-VM callees, any number per step. The
+// test app `sub` (test/call/sub.zig) submits the BEEFs its request names. The stand-in chain
+// (ChainHost) answers each call alone; the host's join of several halves is the Go host's (8.2).
+
+fn submitterRows(a: std.mem.Allocator) ![]const Value {
+    var rs = std.array_list.Managed(Value).init(a);
+    try rs.appendSlice(try startRows(a));
+    try rs.appendSlice(&.{
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/s") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("sub.submit") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/sfail") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("sub.fail") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/svia") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("sub.via") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/scheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"sub.check"}) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/sviacheck") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"sub.viacheck"}) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/sread") }, .{ "role", S("anyone") }, .{ "handler", S("sub.via") } }),
+    });
+    return rs.items;
+}
+
+/// `sub` installed beside `next`; it holds the chain service (the genesis's `services: {sub:
+/// ["chain"]}`) unless `granted` is false.
+fn submitterWorld(granted: bool) !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var sv = cbor.MapBuilder.init(aa);
+    try sv.put("sub", try strs(aa, &.{"chain"}));
+    return World.initFull(testing.allocator, try submitterRows(aa), true, &.{"sub"}, if (granted) sv.value() else null);
+}
+
+/// The request body `sub` reads: dag-cbor {beefs: [bytes]}.
+fn beefsBody(a: std.mem.Allocator, bs: []const []const u8) ![]const u8 {
+    const vs = try a.alloc(Value, bs.len);
+    for (bs, vs) |b, *v| v.* = .{ .bytes = b };
+    var m = cbor.MapBuilder.init(a);
+    try m.put("beefs", .{ .array = vs });
+    return cbor.encode(a, m.value());
+}
+
+/// The follow facts of the spend of the funding output i: `kernel/chain/tx/<txid hex>`.
+fn followsOf(w: *World, i: u32) ![]const storem.EventRow {
+    return factsNamed(w, try std.mem.concat(w.a(), u8, &.{ "kernel/chain/tx/", try w.chain.txidHex(i) }));
+}
+
+/// A request to `path` with `body` committed; its thread's handler step run by one due call.
+fn submitterHandled(w: *World, path: []const u8, body: []const u8) ![]const u8 {
+    const c = try commitOnly(w, try plain(w.a(), path, body));
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread, DUE_AT));
+    return c.thread;
+}
+
+fn answersIn(v: Value) []const Value {
+    return v.get("answers").?.array;
+}
+
+/// A pass as `submit` hands it, for the spend of the funding output i: {txid (display order),
+/// version 1, status pending}.
+fn expectPassOf(w: *World, x: Value, i: u32) !void {
+    const p = x.get("pass") orelse {
+        std.debug.print("not a pass: {any}\n", .{x});
+        return error.TestUnexpectedResult;
+    };
+    try testing.expectEqualStrings(try w.chain.txidHex(i), &std.fmt.bytesToHex(Value.bytesOf(p.get("txid")).?[0..32].*, .lower));
+    try testing.expectEqual(@as(i128, 1), Value.intOf(p.get("version")).?);
+    try testing.expectEqualStrings("pending", Value.str(p.get("status")).?);
+}
+
+test "plan-ka-chain 8: `submit` in a step — a pass is handed {txid, version, status} and the step states the follow fact kernel/chain/tx/<txid> with it; the same txid twice is one statement, two txids two; the chain's refusal is handed as it is and states nothing; an app not holding the chain service gets the import's error and the chain is not asked; a step that ends done asks no chain.drop" {
+    const w = try submitterWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    const b0 = try w.beef(0);
+    const t = try submitterHandled(w, "/s", try beefsBody(a, &.{ b0, b0, try w.beef(1) }));
+    try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), a, t)));
+    const xs = answersIn(try threadAnswer(w, t));
+    try testing.expectEqual(@as(usize, 3), xs.len);
+    try expectPassOf(w, xs[0], 0);
+    try expectPassOf(w, xs[1], 0);
+    try expectPassOf(w, xs[2], 1);
+    try testing.expectEqual(@as(usize, 3), w.chain.checks);
+    for ([_]u32{ 0, 1 }) |i| {
+        const f = try followsOf(w, i);
+        try testing.expectEqual(@as(usize, 1), f.len);
+        const r = (try w.store().get(a, f[0].record)).?;
+        try testing.expectEqualStrings(try w.chain.txidHex(i), Value.str(r.get("txid")).?);
+        try testing.expectEqual(@as(i128, 1), Value.intOf(r.get("version")).?);
+        try testing.expectEqualStrings("pending", Value.str(r.get("status")).?);
+    }
+    // Both follow facts are the handler step's own statements.
+    const step = (try stepRows(w.store(), a, t));
+    try testing.expectEqual((try followsOf(w, 0))[0].version.tick, step[step.len - 1].version.tick);
+    try testing.expectEqual(@as(usize, 0), w.chain.drops);
+    // The chain's refusal, as it is: no follow fact.
+    const from = try w.mark();
+    const r = answersIn(try threadAnswer(w, try submitterHandled(w, "/s", try beefsBody(a, &.{"x"}))));
+    const no = r[0].get("refused") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(i128, 400), Value.intOf(no.get("status")).?);
+    try testing.expectEqualStrings("ERR_BEEF", Value.str(no.get("code")).?);
+    for (try w.stated(from)) |s| try testing.expect(!std.mem.startsWith(u8, s.name, "kernel/chain/tx/"));
+    // Not held: the import fails (-1, its text), the chain is not asked.
+    const u = try submitterWorld(false);
+    defer u.deinit();
+    const ux = answersIn(try threadAnswer(u, try submitterHandled(u, "/s", try beefsBody(u.a(), &.{try u.beef(0)}))));
+    try testing.expectEqualStrings("submit: the calling app (sub) does not hold the chain service", Value.str(ux[0].get("error")).?);
+    try testing.expectEqual(@as(usize, 0), u.chain.checks);
+    try testing.expectEqual(@as(usize, 0), (try followsOf(u, 0)).len);
+}
+
+test "plan-ka-chain 8: `submit` in an in-VM callee of a step is its caller's — the step states the follow fact" {
+    const w = try submitterWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    const t = try submitterHandled(w, "/svia", try beefsBody(a, &.{try w.beef(2)}));
+    try testing.expectEqualStrings("finished", stateOf(try lastOf(w.store(), a, t)));
+    try expectPassOf(w, answersIn(try threadAnswer(w, t))[0], 2);
+    const f = try followsOf(w, 2);
+    try testing.expectEqual(@as(usize, 1), f.len);
+    const step = (try stepRows(w.store(), a, t));
+    try testing.expectEqual(f[0].version.tick, step[step.len - 1].version.tick);
+}
+
+test "plan-ka-chain 8: `submit` in a check (and its in-VM callee) — READY.follow names each pass; the ADMITTING step states their follow facts; a READY.follow that is not one is `invalid`" {
+    const w = try submitterWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    const c = try w.check(try plain(a, "/scheck", try beefsBody(a, &.{ try w.beef(0), try w.beef(1) })));
+    try testing.expect(c == .ready);
+    const fs = c.ready.get("follow").?.array;
+    try testing.expectEqual(@as(usize, 2), fs.len);
+    try testing.expectEqualStrings(try w.chain.txidHex(1), &std.fmt.bytesToHex(Value.bytesOf(fs[1].get("txid")).?[0..32].*, .lower));
+    try testing.expectEqual(@as(usize, 0), (try followsOf(w, 0)).len); // CHECK writes nothing
+    // Malformed: invalid, nothing written.
+    const tip = try w.tip();
+    const bad = try row(a, &.{ .{ "txid", .{ .bytes = "short" } }, .{ "version", cbor.int(1) }, .{ "status", S("pending") } });
+    for ([_]Value{ S("x"), .{ .array = try a.dupe(Value, &.{bad}) } }) |x|
+        try testing.expect((try commitDue(a, w.rt, try withField(a, c.ready, "follow", x))) == .invalid);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .committed);
+    for ([_]u32{ 0, 1 }) |i| {
+        const f = try followsOf(w, i);
+        try testing.expectEqual(@as(usize, 1), f.len);
+        try testing.expectEqualStrings("pending", Value.str((try w.store().get(a, f[0].record)).?.get("status")).?);
+        const at = for (try w.store().events(a, .{ .name = logm.STEP_FACT })) |r| {
+            if (r.version.tick == f[0].version.tick) break Value.cidOf((try w.store().get(a, r.record)).?.get("kernel")).?;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqualSlices(u8, o.committed.admitted, at);
+    }
+    // Through the check's in-VM callee.
+    const v = try w.check(try plain(a, "/sviacheck", try beefsBody(a, &.{try w.beef(3)})));
+    try testing.expect(v == .ready);
+    try testing.expectEqual(@as(usize, 1), v.ready.get("follow").?.array.len);
+    try testing.expect((try w.commit(v.ready)) == .committed);
+    try testing.expectEqual(@as(usize, 1), (try followsOf(w, 3)).len);
+}
+
+test "plan-ka-chain 8 (M-16): `submit` in a read row and in a kernel call is the import's read-only error — the chain is not asked" {
+    const w = try submitterWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    const want = "submit: a call reads only (no entry, no writes)";
+    const r = try w.check(try plain(a, "/sread", try beefsBody(a, &.{try w.beef(0)})));
+    try testing.expect(r == .read);
+    try testing.expectEqualStrings(want, Value.str(answersIn(try cbor.decode(a, r.read.answer.body))[0].get("error")).?);
+    const prog = (try scheduler.Runtime.resolveFn(a, w.store(), "sub.via")).?.program;
+    const res = try w.rt.call(a, prog, "via", try cbor.encode(a, try row(a, &.{.{ "beefs", .{ .array = try a.dupe(Value, &.{.{ .bytes = try w.beef(0) }}) } }})), null, 1_800_000_000_000);
+    try testing.expect(res.ok);
+    try testing.expectEqualStrings(want, Value.str(answersIn(try cbor.decode(a, res.result))[0].get("error")).?);
+    try testing.expectEqual(@as(usize, 0), w.chain.checks);
+}
+
+test "plan-ka-chain 8 (M-15): a step that submits and then fails — chain.drop is asked (the frame's chain half dropped) before the failed step is written, with no follow fact" {
+    const w = try submitterWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    const t = try submitterHandled(w, "/sfail", try beefsBody(a, &.{try w.beef(0)}));
+    try testing.expectEqualStrings("errored", stateOf(try lastOf(w.store(), a, t)));
+    try testing.expectEqual(@as(usize, 1), w.chain.checks);
+    try testing.expectEqual(@as(usize, 1), w.chain.drops);
+    try testing.expect(w.chain.half == null);
+    try testing.expectEqual(@as(usize, 0), (try followsOf(w, 0)).len);
+}
+
+test "plan-ka-chain 8 (M-17): a host fault on `submit` — in a step the due call fails (error.ChainFault) though the program caught the error and ended done, nothing written, the thread stays due; in a check 500 ERR_CHECK though the app's check passed" {
+    const w = try submitterWorld(true);
+    defer w.deinit();
+    const a = w.a();
+    const c = try commitOnly(w, try plain(a, "/s", try beefsBody(a, &.{try w.beef(0)})));
+    const tip = try w.tip();
+    const n = try w.threadFacts(c.thread);
+    w.chain.fail = "the chain is down";
+    try testing.expectError(error.ChainFault, w.rt.due(c.thread, DUE_AT));
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqual(n, try w.threadFacts(c.thread));
+    try testing.expectEqual(@as(usize, 0), (try followsOf(w, 0)).len);
+    // A fresh writer over the same store, its chain up: the thread is due and lands once.
+    w.chain.fail = null;
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    try runDue(k.rt(), 0);
+    try testing.expectEqualStrings("finished", stateOf(try lastOf(k.store(), a, c.thread)));
+    try testing.expectEqual(@as(usize, 1), (try k.store().events(a, .{ .name = try std.mem.concat(a, u8, &.{ "kernel/chain/tx/", try w.chain.txidHex(0) }) })).len);
+    // In a check.
+    const v = try submitterWorld(true);
+    defer v.deinit();
+    v.chain.fail = "the chain is down";
+    try expectCheckFault(try v.check(try plain(v.a(), "/scheck", try beefsBody(v.a(), &.{try v.beef(0)}))), "check sub.check: the chain: the chain is down");
 }
 
 // ---------------------------------------------------------------- the chain instance (B): kernel.reject

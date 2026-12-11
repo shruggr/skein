@@ -74,6 +74,11 @@ func (k *Kernel) request(op string, v []byte) ([]byte, error) {
 			k.half = j
 		}
 		return ans, nil
+	case "chain.drop":
+		// plan-ka-chain 8 (M-15): the step running made chain calls and ends failed — what they
+		// would record goes with it (the kernel says so before it writes the step).
+		k.half = nil
+		return nil, nil
 	}
 	return nil, fmt.Errorf("this host answers no %s", op)
 }

@@ -72,6 +72,16 @@
 //   off(name, len, fn, fn_len) → 0 (0.5.3) the calling app's one subscription of `fn` to
 //                                  `name` ends (the same two arguments as `on`; its others to
 //                                  `name` stay), when the step ends without error
+//   submit(beef, len, out, cap) → n   (plan-ka-chain 8) a BEEF handed to the chain through its one
+//                                  host function, as a route's `kernel.beef` hands its body: dag-cbor
+//                                  {pass: {txid: bytes(32) display order, version, status}} or
+//                                  {refused: {status, code, reason}} (the chain's word). What the chain
+//                                  would record rides the write of the step (a check's: the admitting
+//                                  step's), all or nothing; a pass states the follow fact
+//                                  `kernel/chain/tx/<txid hex>` there. Any number per step. The
+//                                  calling app holds the kernel service `chain`. A step, a check and
+//                                  their in-VM callees; a read row or a kernel call: -1 (it writes
+//                                  nothing)
 // No import opens a block by its hash (runtime stage B): `get`, `put`, `putblock`, `head`,
 // `advance`, `emit` and `events` are gone. A module importing any of them still links (wasi.zig
 // `bind`: an unknown name) and a call answers 52 — as for the earlier `chain`, `facts`-as-was,
@@ -109,6 +119,8 @@ pub const Host = struct {
     /// {from: <the calling app>, request: <the record, dag-cbor>}. No answer. Bound in a step and its
     /// in-VM callees only.
     srv: *const fn (imp: *Imports, service: []const u8, path: []const u8, record: []const u8) Err!void,
+    /// A BEEF handed to the chain (plan-ka-chain 8): its bytes → dag-cbor {pass} | {refused}.
+    submit: *const fn (imp: *Imports, beef: []const u8) Err![]const u8 = noSubmit,
     /// An in-VM call (#40): run the function `ref` ("<app>.<fn>" or "<app>.<role>.<fn>") — its
     /// program's entry with `input()` = {kind: "call", fn, arg, …} — and return what it wrote to
     /// stdout. From a step it is part of the step (its facts and file writes are the step's); from a
@@ -149,6 +161,10 @@ fn noOn(imp: *Imports, _: []const u8, _: []const u8) Err!void {
 
 fn noOff(imp: *Imports, _: []const u8, _: []const u8) Err!void {
     return imp.failWith("off: this host keeps no subscriptions");
+}
+
+fn noSubmit(imp: *Imports, _: []const u8) Err![]const u8 {
+    return imp.failWith("submit: this host has no chain");
 }
 
 fn noFacts(imp: *Imports, _: []const u8) Err![]const u8 {
@@ -463,6 +479,7 @@ pub const Imports = struct {
                 try h.stateId(imp, name, try imp.alloc.dupe(u8, p.slice(a[2], a[3]) catch return error.OutOfMemory));
                 return 0;
             },
+            .submit => return imp.out(p, try h.submit(imp, try imp.alloc.dupe(u8, p.slice(a[0], a[1]) catch return error.OutOfMemory)), a[2], a[3]),
             .srv => {
                 const service = try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1]));
                 const path = try imp.alloc.dupe(u8, try imp.strAt(p, a[2], a[3]));

@@ -161,6 +161,7 @@ export fn skein_open(store: u32) i32 {
         .say = pSay,
         .now_ns = pNow,
         .chain_check = pChainCheck,
+        .chain_drop = pChainDrop,
     });
 }
 
@@ -241,6 +242,24 @@ fn pChainCheck(_: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!sc
     if (len > 0) peer.take(out.ptr);
     if (n < 0) return .{ .failed = out };
     return .{ .answer = out };
+}
+
+/// plan-ka-chain 8 (M-15): the step running made chain calls and ends failed — the host drops the
+/// frame's chain half (what they would record). A host failure fails the call (nothing written).
+fn pChainDrop(_: *anyopaque) anyerror!void {
+    const n = peer.request("chain.drop", 10, "".ptr, 0);
+    if (n < 0) {
+        const len: usize = @intCast(-(n + 1));
+        const out = try gpa.alloc(u8, len);
+        defer gpa.free(out);
+        if (len > 0) peer.take(out.ptr);
+        setPeerError(out);
+        return error.PeerError;
+    }
+    if (n > 0) {
+        var buf: [64]u8 = undefined;
+        if (n <= buf.len) peer.take(&buf) else return error.BadAnswer;
+    }
 }
 
 /// 0.9.1: the monotonic clock for a step line's duration (never recorded).
