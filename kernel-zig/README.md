@@ -10,62 +10,76 @@ entries, records, CIDs, derived state and fuel on every replay.
 **skein next (store format 30, the step model, 2026-12-10; kernel-app stage 4 and the chain stage, 2026-12-11; plans/skein-next/SPEC.md).** An instance is its steps, a
 store, a route table with roles, and programs. An arrival earns its admitting step in one of two ways: its
 SENDER is proven (a signed request: `brc104` or `signed`, door.zig) or its CONTENT is proven (its
-row's checks: the kernel's `kernel.beef`, which asks the host's chain; a proof check). Two kernel calls: CHECK (reads only;
-signature, row, role gate, the same request's thread there already: `{thread}`, checks; a refusal
-writes nothing; a read row answers; else READY) and COMMIT (design 2c and 2b-2). Every step is a
+row's checks: the kernel's `kernel.beef`, which asks the host's chain; a proof check). ONE KERNEL
+CALL (plan-ka-stage5): `skein_enter(store, {arrival, time})` — the arrival a request `{request:
+{record, base}}`, a due call `{due: <thread>}`, an answer `{answer: {from: "chain" | "sub", name,
+body}}` (the chain's status for a followed transaction; a ping of a subscribed fact), or an image
+`{image: <the boot input>}` — answers `{commit: {thread, batch?}}` (`batch`: the ONE step the call
+built; none: the thread followed, e.g. the same request's thread there already) or `{response:
+{status, type, headers, body}}` (a read row's answer, a refusal — its JSON body
+`{"status":"error","code","description"}` rendered by the kernel — a due call's 204). The kernel
+WRITES NOTHING: what it puts goes to the host's buffer of the call, and every key it reads, on a
+view or the instance's writer, is noted. The HOST writes the buffer and the step in ONE write held
+to every read the call made (and the chain's half), or drops them; a write refused because a read
+changed is followed by the host calling `enter` again with the same arrival and the same time — the
+kernel reruns nothing itself. NO GUARANTEE RESTS ON THE ORDER A HOST RUNS CALLS IN: two calls that
+would contradict each other cannot both be written, whatever their order, because each write is held
+to what its call read; one step per instance at a time is skein's stock host's own choice, and a
+request never waits for its own handler (the handler is its thread's next step, a due call of its
+own). Every step is a
 fact, one per write, SETTLED by the store at the commit (format 29, kernel-app stages 3 Part B and 4): the
 settled step `{parent?, tick, thread, facts: [{name, id}], ended, client?, kernel}` is stated under
 `kernel/step` and `kernel/thread/<its thread>` at its version (tick, 0), its facts at (tick, 1),
 (tick, 2), …; the tick is the newest `kernel/step`'s + 1 and the parent that step, given by the
 store; `client` the answer a request thread's ending step gives its client; `kernel` links the
 kernel's own part `{at, vars_in?, request?, door?, method, launched, vars?, end, fuel, stderr?}`
-(`at`: the time of the call that ran the step — a COMMIT's arrival, a due call's own — never
+(`at`: the time of the call that ran the step — the request's or answer's arrival, a due call's own — never
 raised; `request` and `door`: a request thread's stored record and its door, a block of its own,
 both carried forward from the admitting step). There is no log and no entry (kernel-app stage 4):
-an instance is its steps, made by its FIRST STEP — the kernel's, written by boot (or the `image`
-op) from the image record: one write, tick 1, no parent, method `kernel.genesis`, its thread's
+an instance is its steps, made by its FIRST STEP — the kernel's, built by the `{image}` call from
+the image record it makes of the files the host hands with the call (its given read side; only what
+the install plan names is put): one write, tick 1, no parent, method `kernel.genesis`, its thread's
 arrival `{image: <the image record>}`; it states the genesis facts and the instance's self
-(`kernel/identity`, `kernel/handle`, `kernel/defaults`), and ends done (or failed: written failed,
-boot errors). An end is `{done: <link>}`, `{failed: <link to {kind,
+(`kernel/identity`, `kernel/handle`, `kernel/defaults`), and ends done (a first step that fails makes
+nothing: the call fails). An end is `{done: <link>}`, `{failed: <link to {kind,
 message}>}`, or `{continue: {wait: [threads], method}}` — `wait: []` is "continue now", and `from:
-"door"` waits for an answer from outside. COMMIT writes ONE step, its ADMITTING STEP (method
+"door"` waits for an answer from outside. An admitted request or ping is ONE step, its ADMITTING STEP (method
 `kernel.commit`: its blocks and transaction with it; it states `kernel/request/<route>`, a signed
 request's `kernel/unique/<key>`, a ping's `kernel/taken/<source>/<fact>/<route>`, and ends
 "continue now" naming the handler's method — or, an answer to a waiting thread, that thread's next
-step); its conditions are what the check read — the instance's own keys exactly as another source's
-or the chain's, noted by the host and read again by the store's commit — one lost is `again`
-(store: check again). Another writer's step alone refuses nothing: two writes that read nothing of
+step); its conditions are what its call read — the instance's own keys exactly as another source's
+or the chain's, noted by the host and read again by the store's commit — one lost refuses the write
+and the host calls again. Another writer's step alone refuses nothing: two writes that read nothing of
 each other both land, each after the newest step when it commits (there is no slot). THE CHAIN is
 part of the host interface (the chain stage, format 30): the kernel asks it through one host
 function, `chain.check` — `{beef}` for a route's `kernel.beef`, `{reject}` for `kernel.reject` — and
 gets `{pass}` or `{refused}`; the chain module runs in the host, as its own wasm, and the host keeps
-the chain's HALF (the records it would write, the versions it read) with the CHECK and adds it to
-the admitting step's write, only that one (a version it read that changed is `again`). That step
+the chain's HALF (the records it would write, the versions it read) with the call and adds it to
+that call's write, only that one (a version it read that changed refuses the write). That step
 states the FOLLOW FACT `kernel/chain/tx/<txid hex>` `{txid, version, status}` when the instance does
 not follow the transaction yet. The host's chain status service hands each follower the chain's
-status as CHECK's third arrival `{answer: {from: "chain", name, body}, time}`: the kernel verifies
+status as the arrival `{answer: {from: "chain", name, body}}`: the kernel verifies
 its proof itself (`chain_status.zig`: mined, lost, an output spent; else the chain's word), takes it
-only when newer than what the fact holds, and COMMIT writes ONE step, `kernel.chain`, stating the
+only when newer than what the fact holds, and builds ONE step, `kernel.chain`, stating the
 fact's next version `{txid, version, status, outputs?, last}`; an app hears it with `on`. A PROGRAM
 hands the chain a BEEF itself with the import `submit` (plan-ka-chain 8) — the same one host function,
 the same input as `kernel.beef`; its app holds the `chain` service — from a step, a check and their
 in-VM callees, any number per step: it gets `{pass: {txid, version, status}}` or the chain's
-`{refused}`. A later call is checked over the frame's earlier halves (the host's pending read) and
+`{refused}`. A later submit is checked over the call's earlier halves (the host's pending read) and
 the host joins them into one: in a step the half rides the step's write and the step states the
-follow fact; in a check it rides the admitting write, which states the follow facts READY.follow
-names. A step that made chain calls and ends failed has the host drop the half (`chain.drop`): a
+follow fact; in a check it rides the admitting write, which states the follow facts of what the
+checks submitted. A step that made chain calls and ends failed has the host drop the half (`chain.drop`): a
 failed step lands nothing, in the chain neither. A read row or a kernel call gets the import's
 read-only error. A chain fault (no chain, the module failed) is the host's: the due call fails,
-nothing written, or the CHECK is 500 ERR_CHECK. The COMMIT ends there (kernel-app stage 3: ONE STEP PER WRITE): the commit
-step leaves its thread due, and the handler's step is a DUE CALL of its own — the `due` op, the
-thread named: the kernel runs its one next step in a write of its own, or answers that nothing is to
-do. A step that creates a thread or makes one due (a launch, a subscription's firing, the end of a
+nothing written, or the request is 500 ERR_CHECK. The admitting call ends there (kernel-app stage 3: ONE STEP PER WRITE): the admitting
+step leaves its thread due, and the handler's step is a DUE CALL of its own — `{due: <thread>}`: the
+kernel builds its one next step for a write of its own, or answers 204 (nothing to do). A step that creates a thread or makes one due (a launch, a subscription's firing, the end of a
 thread another waits on) states that thread's own name `kernel/thread/<it>` among its facts, after
 its own (a MARKER, at a place > 0; a thread's own steps are its place-0 rows); the host's due
 service, told of each `kernel/thread/` fact, makes one due call per fact. A due call's write holds
-what it read of its thread (its newest step): a write refused by it wrote nothing, and the kernel
-takes in the store as it holds it and makes the call again, with the same time. A due call that
-fails writes nothing; the thread stays due and the call is made again.
+what it read of its thread (its newest step): a write refused by it wrote nothing, and the host
+makes the call again, with the same time, until written. A due call that fails writes nothing; the
+thread stays due and the call is made again.
 The row's handler runs directly — an app's
 class (the request's thread) or a kernel operation (objects, head, route, grant, claim, fuel; reject only in the chain instance) that
 returns data. A kernel step (`kernel.<op>`, `kernel.genesis`, `kernel.commit`, `kernel.sign`) lists
@@ -92,8 +106,9 @@ stated: `kernel/on/<fact name, hex>/<app, hex>/<role, hex>/<fn, hex>`, content `
 states nothing); the subscriptions to a name are the names under `kernel/on/<fact name, hex>/` whose
 latest statement is `{on: true}`, firing in the order of those statements' versions. The opening record names what runs and what caused it, no copies, no entry, no tick
 (kernel-app stage 1): a request thread's `arrival: {request: <the content hash of the request
-record as received, bytes>}` — the same request to the same handler is one thread, found at CHECK
-before any check runs (`{thread}`; COMMIT answers the same when another copy committed first); the
+record as received, bytes>}` — the same request to the same handler is one thread, found by its call
+before any check runs (`{commit: {thread}}` with no step; a copy whose write was refused because
+another copy's landed first answers the same on its rerun); the
 stored record (the checks' rewrite, when they rewrote it) is the admitting step's, its link carried
 by the thread's step records (`request`, copied forward step to step); a ping's `{firing: {name,
 value: <link to the fact's content>, read: <link to the version read>}}`; a subscriber's `{firing:
@@ -106,7 +121,7 @@ fuel run out `cant-do`; a failed step lands nothing. Gone: `await`, `keep`, `res
 `serve` mode, mail and the address book, the front door / mail / resolve programs, middleware,
 `kernel.brc104` sessions, `kernel.beef` (now the chain app's, skein-sdk chain/door), `deadline`,
 `authfetch`, the shell and component runners (extras/ at the repo root). The interface as built —
-records, rows, the CHECK and COMMIT frames, what a check / handler receives and returns,
+records, rows, the `skein_enter` arrivals and answers, what a check / handler receives and returns,
 the import table, the genesis — is "The host surface" below; the sections after it describe the
 kernel up to v0.9.1 and are history until they are rewritten.
 
@@ -114,9 +129,9 @@ kernel up to v0.9.1 and are history until they are rewritten.
 
 See plans/skein-next/build-K.md, "THE INTERFACE AS BUILT" (the planner's copy), and the source:
 src/log.zig (records, steps, the image record), src/dispatch.zig (rows), src/grants.zig (roles),
-src/door.zig (signature schemes), src/scheduler.zig (CHECK, COMMIT, the handler contract,
-`checkOutValue` / `commitOutValue`, `firstStep`), src/wasm.zig (the frames; the ops `tip`, `state`,
-`genesis`, `append` and the export `skein_state` are gone, the `image` op makes a first step),
+src/door.zig (signature schemes), src/scheduler.zig (`Runtime.enter` and its arrivals, the handler
+contract, `enterOutValue`, `firstStepIn`), src/wasm.zig (`skein_enter`, `skein_draw`; the ops and the
+other exports are gone),
 src/program.zig
 (the import table).
 
@@ -440,11 +455,12 @@ stated under `kernel/step` and `kernel/thread/<T>` at (tick, 0), each fact at (t
 Keys: numbers 8-byte big-endian with the sign bit flipped; binary CIDs (prefix-free, so
 concatenations split); strings uvarint-length-prefixed. The keys are a function of the steps.
 
-**Commits.** Each write is one batch: its blocks, its ONE step, what it read since its begin (the
-host notes it and reads it again at the commit: a read the write depends on that changed refuses
-it; another writer's step alone refuses nothing), and — an admitting step only — the chain's half
-the host kept with its CHECK, all or nothing; the format key goes with the instance's first step. A COMMIT saves its admitting step;
-each due call saves one step. A crash between them leaves the thread due: its `kernel/thread/<it>`
+**Writes.** Each write is the host's, one batch per call that built a step: what the call put (its
+blocks, keys), its ONE step, what it read (the host notes every read and the store reads it again at
+the commit: a read the write depends on that changed refuses it, and the host calls again with the
+same arrival and time; another writer's step alone refuses nothing), and the chain's half the host
+kept with the call, all or nothing; the format key goes with the instance's first step. An admitting
+call saves its admitting step; each due call saves one step. A crash between them leaves the thread due: its `kernel/thread/<it>`
 fact stays told-not-done in the host's due service, which makes the call again at the next start,
 in an ordinary write.
 

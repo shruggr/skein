@@ -687,9 +687,13 @@ boxes and answers, intentions, delivery to a messagebox (`deliver`) — is docs/
 
 ### Calls: reading the state without an entry (#40)
 
-Beside the one call in that writes — **admit** an entry, and the steps it
-drives — the kernel has a second call in, **`call`**: run a program as a
-function over the current state and return a value. It writes nothing.
+The host has ONE call into the kernel, `skein_enter` (plan-ka-stage5): an
+arrival in, `{commit: {thread, batch?}}` or `{response}` out; the kernel
+writes nothing and the host writes the one step a call built, held to what
+the call read. Inside that call a program may also run as a **call** — a
+function over the current state returning a value: a row's check, a read
+row's handler, an in-VM callee. A call writes nothing. (There is no host
+`call` op any more: a program the host wants run is a row's handler.)
 
 - **The ABI** is the program's ordinary entry (`_start`, or `wasi:cli/run`
   for a component), so it is the same for preview1 modules and components.
@@ -701,10 +705,9 @@ function over the current state and return a value. It writes nothing.
   `pending`)
   (an in-VM call from a step adds `step: {thread, step, entry, at}`);
   the program dispatches on `fn` and writes its result to stdout. A non-zero
-  exit is the error, with the last line of stderr as its message. The
-  serve frame is `{op: "call", v: {program: <CID or a genesis program's
-  name>, fn, arg, caller?, now?}}` → `{ok, result | error, fuel}`; the
-  browser build takes the same frame through `skein_call`.
+  exit is the error, with the last line of stderr as its message. A read
+  row answers the result as the response `{status, type?, headers?, body}`;
+  a check's result is its verdict.
 - **No entry, no writes.** `get`, `head` and the store read as they stand;
   `put` and `putblock` keep their records in the call's write cache only (so
   a program can build a record and read it back), and `keep`, `launch`, `await`, `advance`,
@@ -991,8 +994,8 @@ program's clock (`clock_time_get`, realtime and monotonic alike) reads
 
     t = max(last + 1, stamp + fuel × 1 ns)
 
-where `stamp` is the time of the call that runs the step (its `at`: a
-COMMIT's arrival time, a due call's own time; kernel-app stage 4), `fuel` is
+where `stamp` is the time of the call that runs the step (its `at`:
+an admitting call's arrival time, a due call's own time; kernel-app stage 4), `fuel` is
 what the step has burnt so far (its shared meter: a shell and every program
 it spawns read one clock), and `last` is the previous read, so no two reads
 are equal and time never goes back. **1 fuel unit = 1 ns**, a fixed
