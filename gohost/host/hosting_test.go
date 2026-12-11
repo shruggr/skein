@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,12 +15,17 @@ import (
 	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/boot"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/fuelwasm"
+	"github.com/shruggr/skein/gohost/kernel"
+	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/store/pebble"
 )
 
 // The host instance over HTTP, with go-sdk's BRC-104 client (design section 8): each test names the
@@ -398,6 +404,9 @@ func TestHostRemove(t *testing.T) {
 		if ok, _ := store.Made(w); ok {
 			t.Fatal("the removed instance's set still has its steps")
 		}
+		if err := v.h.Pool().View(context.Background(), "a", func(*pool.Call) error { return nil }); !errors.Is(err, pool.ErrNoState) && !errors.Is(err, pool.ErrStopped) {
+			t.Fatalf("a view of the removed instance: %v", err)
+		}
 		wantErr(t, v.get("/@a/txstatus/tx/"+hex.EncodeToString(make([]byte, 32))), 404, "ERR_NO_INSTANCE")
 		if r := peek(); r.status != 404 || !has(r.body, "ERR_NO_SOURCE") {
 			t.Fatalf("a reader of the removed instance: %s", r)
@@ -548,3 +557,114 @@ func TestChainInstanceGenesis(t *testing.T) {
 		}
 	})
 }
+
+// Kernel-app stage 4 (§4.3 6): a host restart finds every instance and its owed work. Instance x's
+// request is admitted while the host is down (its COMMIT made on the store alone: its admitting step
+// written, its handler step due, its due call never made); a new host on the same home runs the host
+// instance, the chain instance and x, with nothing but steps in the store to find them by, and x's
+// handler step lands once (the due service's call) and the thread's answer is readable.
+func TestRestartFindsOwedWork(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{})
+		v.app("x", true)
+		v.stop()
+
+		st, err := pebble.Open(filepath.Join(v.cfg.Home, StoreDir), pebble.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		k, err := e.NewKernel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, _ := st.Writer("x")
+		if err := k.Open(w, kernel.Peers{}); err != nil {
+			t.Fatal(err)
+		}
+		arr := map[string]any{"request": map[string]any{"kind": "request", "payload": map[string]any{"method": "POST", "path": "/ping", "query": "", "headers": map[string]any{}, "body": []byte("owed")}},
+			"time": []any{time.Now().Unix(), int64(0)}}
+		ck, err := k.Check(arr)
+		if err != nil || ck.Error != "" {
+			t.Fatalf("check: %v %q", err, ck.Error)
+		}
+		fs, err := dagcbor.Fields(ck.OK)
+		if err != nil || fs["ready"] == nil {
+			t.Fatalf("check: %v %v", fs, err)
+		}
+		cm, err := k.Commit(fs["ready"])
+		if err != nil || cm.Error != "" {
+			t.Fatalf("commit: %v %q", err, cm.Error)
+		}
+		out, _ := dagcbor.Map(cm.OK)
+		th, _ := asMapAny(out["committed"])["thread"].(cid.Cid)
+		if !th.Defined() {
+			t.Fatalf("commit: %v", out)
+		}
+		k.Close()
+		e.Close()
+		st.Close()
+
+		v.start()
+		if l := v.h.Instances(); len(l) != 3 || l[0].Handle != ChainInstance || l[1].Handle != "host" || l[2].Handle != "x" {
+			t.Fatalf("Instances after the restart: %+v", l)
+		}
+		v.until("x's owed handler step", func() bool { return v.answerOf("x", th)["answer"] != nil })
+		if ans := asMapAny(v.answerOf("x", th)["answer"]); ans["status"] != int64(200) {
+			t.Fatalf("the thread's answer: %v", ans)
+		}
+		if err := v.h.Pool().View(context.Background(), "x", func(c *pool.Call) error {
+			n := 0
+			for _, x := range okv(t)(c.Op("events", map[string]any{"name": "kernel/thread/" + th.String()})).([]any) {
+				if asMapAny(asMapAny(x)["version"])["i"] == int64(0) {
+					n++
+				}
+			}
+			if n != 2 {
+				t.Fatalf("thread %s: %d steps, want its admitting step and its handler step once", th, n)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// Kernel-app stage 4 (§4.3 4): the same request sent twice at once is one thread; both callers get
+// its answer (the handler's 200), and it is admitted once.
+func TestSameRequestRacedOneAnswer(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{answerWait: 20 * time.Second})
+		v.app("app", true)
+		body := []byte("raced " + fmt.Sprint(time.Now().UnixNano()))
+		type res struct {
+			r   reply
+			err error
+		}
+		out := make(chan res, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				r, err := v.do(context.Background(), "POST", "/@app/ping", body, nil)
+				out <- res{r, err}
+			}()
+		}
+		a, c := <-out, <-out
+		if a.err != nil || c.err != nil || a.r.status != 200 || c.r.status != 200 || !bytes.Equal(a.r.body, c.r.body) {
+			t.Fatalf("%v %v / %v %v", a.r, a.err, c.r, c.err)
+		}
+		n := 0
+		for _, p := range v.logged("app") {
+			if p["path"] == "/@app/ping" && bytes.Equal(p["body"].([]byte), body) {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("the request admitted %d times", n)
+		}
+	})
+}
+
+func asMapAny(x any) map[string]any { m, _ := x.(map[string]any); return m }

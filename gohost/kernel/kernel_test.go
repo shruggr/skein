@@ -271,9 +271,34 @@ func TestBoot(t *testing.T) {
 			if v := asMap(t, first["version"]); toInt(v["tick"]) != 1 {
 				t.Fatalf("first step %v", first)
 			}
-			opening := asMap(t, ok(t)(k.Get(asCID(t, asMap(t, first["record"])["thread"]))))
-			if !asCID(t, asMap(t, opening["arrival"])["image"]).Equals(asCID(t, made["genesis"])) {
+			// The first step (§4.3 2): no parent; ended; method kernel.genesis; at the boot call's
+			// time; its thread opened by the image ({kind: thread, arrival: {image}}); the image
+			// record's identity and handle stated as the instance's facts.
+			if steps := ok(t)(k.Events(map[string]any{"name": "kernel/step"})).([]any); len(steps) != 1 {
+				t.Fatalf("%d steps after the boot", len(steps))
+			}
+			st := asMap(t, first["record"])
+			if _, has := st["parent"]; has || st["ended"] != true {
+				t.Fatalf("first step %v", st)
+			}
+			part := asMap(t, ok(t)(k.Get(asCID(t, st["kernel"]))))
+			if part["method"] != "kernel.genesis" || toInt(part["at"]) != 1764547200000 {
+				t.Fatalf("first step's kernel part %v", part)
+			}
+			opening := asMap(t, ok(t)(k.Get(asCID(t, st["thread"]))))
+			if arr := asMap(t, opening["arrival"]); opening["kind"] != "thread" || len(arr) != 1 || !asCID(t, arr["image"]).Equals(asCID(t, made["genesis"])) {
 				t.Fatalf("opening %v", opening)
+			}
+			self := func(name string) map[string]any {
+				t.Helper()
+				rows := ok(t)(k.Events(map[string]any{"name": name, "latest": true})).([]any)
+				if len(rows) != 1 || toInt(asMap(t, asMap(t, rows[0])["version"])["tick"]) != 1 {
+					t.Fatalf("%s: %v", name, rows)
+				}
+				return asMap(t, asMap(t, rows[0])["record"])
+			}
+			if !bytes.Equal(self("kernel/identity")["key"].([]byte), identity) || self("kernel/handle")["handle"] != "ts" {
+				t.Fatal("the instance's self facts")
 			}
 			if !asCID(t, ok(t)(k.Head("main"))).Equals(asCID(t, made["tree"])) {
 				t.Fatal("head main")

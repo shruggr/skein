@@ -36,8 +36,8 @@ const DefaultMaxMemory = 256 << 20
 var (
 	// ErrClosed: a call made after Close.
 	ErrClosed = errors.New("pool: closed")
-	// ErrNoState: a view of a set that has no `log` pointer (not an instance).
-	ErrNoState = errors.New("pool: the set has no log")
+	// ErrNoState: a view of a set that holds no settled step (not an instance: store.Made).
+	ErrNoState = errors.New("pool: the set has no step")
 	// ErrDone: a Call or Writer used after the function it was given to returned.
 	ErrDone = errors.New("pool: the call is over")
 	// ErrStopped: a call for an instance the host has STOPPED (Config.Stopped): nothing is run on it.

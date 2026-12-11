@@ -341,7 +341,7 @@ func Run(t *testing.T, eng Engine) {
 		}
 	})
 
-	t.Run("delete a set", func(t *testing.T) {
+	t.Run("delete a set: its blocks, its keys, its instance (store.Made) gone; another set's untouched", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		s := writer(t, e, "boot/x")
@@ -351,9 +351,24 @@ func Run(t *testing.T, eng Engine) {
 		must(t, s.Put(c, d))
 		must(t, s.Put(o, od))
 		must(t, move(s, StreamTip, p))
+		// a settled step's key: the set holds an instance (store.Made) until it is deleted
+		must(t, s.Begin())
+		must(t, s.PutKey(store.FactKey(store.StepFact, 1), []byte("step")))
+		must(t, s.Commit())
+		if made, err := store.Made(s); err != nil || !made {
+			t.Fatalf("Made before the delete: %v %v", made, err)
+		}
 		a := writer(t, e, "a")
 		must(t, a.Put(c, d))
 		must(t, e.DeleteSet("boot/x"))
+		if made, err := store.Made(s); err != nil || made {
+			t.Fatalf("Made after the delete: %v %v", made, err)
+		}
+		gone := view(t, e, "boot/x")
+		defer gone.Close()
+		if made, err := store.Made(gone); err != nil || made {
+			t.Fatalf("Made on a view after the delete: %v %v", made, err)
+		}
 		wantGet(t, s, c, nil)
 		wantGet(t, s, o, nil)
 		wantTip(t, s, StreamTip, nil)

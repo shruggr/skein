@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"log/slog"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -153,6 +154,29 @@ func tipOn(t testing.TB, p *Pool, h string) cid.Cid {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// wantOneChain: h's settled steps form one chain (kernel-app stage 4: the store settles tick and
+// parent): ticks 1, 2, … with no gap, the first with no parent, each other's parent the step one
+// tick below.
+func wantOneChain(t testing.TB, p *Pool, h string) {
+	t.Helper()
+	if err := p.View(context.Background(), h, func(c *Call) error {
+		var prev any
+		for i, x := range ok(t)(c.Op("events", map[string]any{"name": "kernel/step"})).([]any) {
+			r := asMap(t, x)
+			if tick := asMap(t, r["version"])["tick"].(int64); tick != int64(i+1) {
+				t.Fatalf("step %d at tick %d", i, tick)
+			}
+			if parent := asMap(t, r["record"])["parent"]; !reflect.DeepEqual(parent, prev) {
+				t.Fatalf("the step at tick %d: parent %v, want %v", i+1, parent, prev)
+			}
+			prev = r["id"]
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // threadOf: the thread a committed request opened.
@@ -509,6 +533,12 @@ func TestGuardTwoWritersOneState(t *testing.T) {
 			if logLen(t, p, "a") != n+3 || processed(t, p, "a") != n+3 {
 				t.Fatalf("log %d, processed %d", logLen(t, p, "a"), processed(t, p, "a"))
 			}
+			// The second admitting step lands right after the first's job (its admitting step, then
+			// its handler's step), its parent that handler step: one chain, no gap.
+			if tickOf(t, p, "a", eb) != tickOf(t, p, "a", ea)+2 {
+				t.Fatalf("admitting steps at ticks %d and %d", tickOf(t, p, "a", ea), tickOf(t, p, "a", eb))
+			}
+			wantOneChain(t, p, "a")
 			if got := len(rec.emits("a")) - emits; got != 3 {
 				t.Fatalf("%d emits", got)
 			}
@@ -720,6 +750,68 @@ func TestGuardNoCheckAgain(t *testing.T) {
 			if statusOf(t, svc, a) == nil || statusOf(t, svc, b) == nil {
 				t.Fatal("not both on the chain")
 			}
+		})
+	})
+}
+
+// Kernel-app stage 4 (§4.3 1): an instance runs from its first step alone. Made from its image (one
+// write), its set holds the first step's fact keys and the index's format key, nothing else: no
+// pointer, no log; one step, tick 1, no parent, method kernel.genesis. A request then round-trips
+// (CHECK, COMMIT, its due call) and answers; its admitting step lands at tick 2 after the first.
+func TestRunsFromFirstStepAlone(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			p, _ := newPool(t, e, s, Config{})
+			makeInstance(t, p, "a")
+			w, err := s.Writer("a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			kvs, err := w.Keys(nil, nil, 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			format := 0
+			for _, kv := range kvs {
+				switch {
+				case string(kv.Key) == "mformat":
+					format++
+				case kv.Key[0] == 'v' && len(kv.Key) > 17 && kv.Key[len(kv.Key)-17] == 0:
+					if tick, _, err := store.ParseInstanceVersion(kv.Key[len(kv.Key)-16:]); err != nil || tick != 1 {
+						t.Fatalf("a fact key of no first step: %q", kv.Key)
+					}
+				default:
+					t.Fatalf("a key that is neither a fact's nor the format's: %q", kv.Key)
+				}
+			}
+			if format != 1 {
+				t.Fatalf("%d format keys", format)
+			}
+			first := tipOn(t, p, "a")
+			if err := p.View(context.Background(), "a", func(c *Call) error {
+				rows := ok(t)(c.Op("events", map[string]any{"name": "kernel/step"})).([]any)
+				st := asMap(t, asMap(t, rows[0])["record"])
+				if _, has := st["parent"]; len(rows) != 1 || has || asMap(t, ok(t)(c.Op("get", st["kernel"])))["method"] != "kernel.genesis" {
+					t.Fatalf("the first step: %d steps, %v", len(rows), st)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			c := commit(t, p, "a", "/ping")
+			if err := p.View(context.Background(), "a", func(v *Call) error {
+				a, _ := asMap(t, ok(t)(v.Op("answer", threadOf(c))))["answer"].(map[string]any)
+				if a["status"] != int64(200) {
+					t.Fatalf("the request's answer: %v", a)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tickOf(t, p, "a", threadOf(c)) != 2 || !prevOf(t, p, "a", threadOf(c)).Equals(first) {
+				t.Fatal("the request's admitting step is not right after the first step")
+			}
+			wantOneChain(t, p, "a")
 		})
 	})
 }

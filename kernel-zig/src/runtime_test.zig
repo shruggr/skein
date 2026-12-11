@@ -7812,7 +7812,12 @@ test "kernel-app stage 4 (time): a handler step's `at` is its own due call's tim
     try testing.expect(c == .committed);
     const t = c.committed.thread.?;
     const later = Stamp{ .sec = 1_900_000_000, .nsec = 7_000_000 };
+    // The due write's condition is lost once (the store's -3): the kernel takes in the store as it
+    // holds it and makes the due call again, inside the same call, with the same time.
+    w.mem.refuse_processing = error.ConditionLost;
     try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(t, later));
+    try testing.expect(w.mem.refuse_processing == null);
+    try testing.expect(w.rt.failed == null);
     const ss = try stepsOf(w.store(), a, t);
     try testing.expectEqual(@as(usize, 2), ss.len);
     try testing.expectEqual(@as(i128, logm.stampOf(arr.get("time")).?.ms()), Value.intOf(ss[0].get("at")).?);
@@ -7820,4 +7825,59 @@ test "kernel-app stage 4 (time): a handler step's `at` is its own due call's tim
     // The handler step carries the admitting step's request and door.
     try testing.expectEqualSlices(u8, doorLink(ss[0]), doorLink(ss[1]));
     try testing.expectEqualSlices(u8, Value.cidOf(ss[0].get("request")).?, Value.cidOf(ss[1].get("request")).?);
+}
+
+test "kernel-app stage 4 (time): a COMMIT stamped before the newest step's `at` is neither raised nor refused — its step's `at` is its own call's time, settled after the newest step" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const newest = (try w.store().latestStep(a)).?;
+    const newest_at = Value.intOf((try stepView(a, w.store(), newest.cid)).get("at")).?;
+    // An arrival stamped a day before the first step's time.
+    const early = Stamp{ .sec = 1_800_000_000 - 86_400, .nsec = 0 };
+    var m = cbor.MapBuilder.init(a);
+    try m.put("request", try plain(a, "/proven", "early"));
+    try m.put("time", .{ .array = try a.dupe(Value, &.{ cbor.int(early.sec), cbor.int(early.nsec) }) });
+    const ck = try w.rt.check(a, m.value());
+    try testing.expect(ck == .ready);
+    const out = try w.commit(ck.ready);
+    try testing.expect(out == .committed);
+    try testing.expectEqual(@as(i128, 200), out.committed.answer.?.status);
+    const st = try settledOf(w.store(), a, out.committed.admitted);
+    const at = Value.intOf((try w.store().get(a, out.committed.admitted)).?.get("at")).?;
+    try testing.expectEqual(@as(i128, early.ms()), at);
+    try testing.expect(at < newest_at);
+    try testing.expectEqual(@as(i128, newest.tick + 1), Value.intOf(st.get("tick")).?);
+    try testing.expectEqualSlices(u8, newest.cid, Value.cidOf(st.get("parent")).?);
+}
+
+test "kernel-app stage 4 (§4.3 1, 2): an instance runs from its first step alone — one step, tick 1, no parent, the image's thread ({kind: thread, arrival: {image}}), kernel.genesis, ended; no log entry among its blocks; a request then lands after it and answers" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const rows = try w.store().events(a, .{ .name = logm.STEP_FACT });
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    const first = (try w.store().latestStep(a)).?;
+    try testing.expectEqual(@as(i64, 1), first.tick);
+    const v = try stepView(a, w.store(), first.cid);
+    try testing.expect(v.get("parent") == null);
+    try testing.expect(v.get("ended").?.bool);
+    try testing.expectEqualStrings("kernel.genesis", Value.str(v.get("method")).?);
+    try testing.expectEqualStrings("finished", stateOf(v));
+    const opening = (try w.store().get(a, Value.cidOf(v.get("thread")).?)).?;
+    try testing.expectEqualStrings("thread", Value.str(opening.get("kind")).?);
+    try testing.expectEqual(@as(usize, 1), opening.get("arrival").?.map.len);
+    const image = Value.cidOf(opening.get("arrival").?.get("image")).?;
+    try testing.expect(logm.isGenesis(w.store().getOpt(a, image)));
+    var it = w.mem.blocks.iterator();
+    while (it.next()) |e| {
+        const b = cbor.decode(a, e.value_ptr.*) catch continue;
+        if (b == .map) if (Value.str(b.get("kind"))) |k| try testing.expect(!std.mem.eql(u8, k, "log"));
+    }
+    const c = try w.arrive(try plain(a, "/proven", "after the first step"));
+    try testing.expectEqual(@as(i128, 200), c.answer.?.status);
+    const adm = try settledOf(w.store(), a, c.admitted);
+    try testing.expectEqual(@as(i128, 2), Value.intOf(adm.get("tick")).?);
+    try testing.expectEqualSlices(u8, first.cid, Value.cidOf(adm.get("parent")).?);
+    try testing.expectEqual(@as(usize, 2), try admittedCount(a, w.store()));
 }

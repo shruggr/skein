@@ -393,6 +393,50 @@ func TestSameRequestOneThread(t *testing.T) {
 			if logLen(t, p, "a") != n+1 {
 				t.Fatalf("log %d, want %d: the same request logged twice", logLen(t, p, "a"), n+1)
 			}
+			wantOneThread(t, p, "a", th)
+
+			// Raced on two writers (§4.3 4): both CHECK the same request at one state; A commits, then
+			// B's COMMIT answers {thread: T} (at most one rerun), nothing written.
+			x2 := request("/ping", []byte("raced"))
+			var t2 cid.Cid
+			below(t, p, "a", func(_ *call, wa *Writer) {
+				below(t, p, "a", func(_ *call, wb *Writer) {
+					ra, rb := checkW(t, wa, x2), checkW(t, wb, x2)
+					t2 = threadOf(commitW(t, wa, x2, ra))
+					m := logLen(t, p, "a")
+					cb, err := wb.Commit(x2, rb)
+					m2, _ := dagcbor.Map(cb.Reply.OK)
+					if got, _ := m2["thread"].(cid.Cid); err != nil || cb.Reruns > 1 || len(m2) != 1 || !got.Equals(t2) {
+						t.Fatalf("want {thread: %s}: %+v %v", t2, cb, err)
+					}
+					if logLen(t, p, "a") != m {
+						t.Fatal("the second copy was written")
+					}
+				})
+			})
+			wantOneThread(t, p, "a", t2)
 		})
 	})
+}
+
+// wantOneThread: thread th of h has one admitting step (`kernel.commit`, its first, place 0) and its
+// handler ran once (one more step of its own, place 0).
+func wantOneThread(t testing.TB, p *Pool, h string, th cid.Cid) {
+	t.Helper()
+	if err := p.View(context.Background(), h, func(c *Call) error {
+		var methods []any
+		for _, x := range ok(t)(c.Op("events", map[string]any{"name": ThreadFacts + th.String()})).([]any) {
+			r := asMap(t, x)
+			if asMap(t, r["version"])["i"] != int64(0) {
+				continue // a marker naming th
+			}
+			methods = append(methods, asMap(t, ok(t)(c.Op("get", asMap(t, r["record"])["kernel"])))["method"])
+		}
+		if len(methods) != 2 || methods[0] != "kernel.commit" || methods[1] == "kernel.commit" {
+			t.Fatalf("thread %s: steps %v, want its admitting step and one handler step", th, methods)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
