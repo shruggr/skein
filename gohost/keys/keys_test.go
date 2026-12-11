@@ -495,22 +495,71 @@ func TestNodeKeyIsNoIdentity(t *testing.T) {
 	}
 }
 
-// Q-P6: the kernel's direct key function answers getPublicKey (8) and nothing else; the same frame
-// through Answer is answered alike.
-func TestPublicKeyOnly(t *testing.T) {
+// Kernel-app stage 8: the kernel's key function answers the seven ProtoWallet calls (8, 11-16), each
+// as Answer does; any other call (the linkage reveals 9 and 10, an action call) and an empty frame
+// get an error frame.
+func TestCallTheSevenOnly(t *testing.T) {
 	ctx := context.Background()
 	k := mkKeys(t, key(t, "11"), "", 0)
 	id := identity(t, k, "ov")
 	frame := append([]byte{8, 0, 1}, 0xff, 0xff, 0) // identityKey: privileged none, no reason, seekPermission false
-	ans := k.PublicKey(ctx, "ov", frame)
+	ans := k.Call(ctx, "ov", frame)
 	if len(ans) != 34 || ans[0] != 0 || !bytes.Equal(ans[1:], id) {
 		t.Fatalf("getPublicKey: %x", ans)
 	}
 	if !bytes.Equal(ans, k.Answer(ctx, "ov", frame)) {
-		t.Fatal("PublicKey and Answer differ on getPublicKey")
+		t.Fatal("Call and Answer differ on getPublicKey")
 	}
-	for _, code := range []byte{11, 12, 13, 14, 15, 16} {
-		wantRefused(t, fmt.Sprintf("call %d", code), k.PublicKey(ctx, "ov", []byte{code, 0}))
+	w, err := k.Wallet("ov")
+	if err != nil {
+		t.Fatal(err)
 	}
-	wantRefused(t, "an empty frame", k.PublicKey(ctx, "ov", nil))
+	proto := wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "call test"}
+	self := wallet.Counterparty{Type: wallet.CounterpartyTypeSelf}
+	enc := wallet.EncryptionArgs{ProtocolID: proto, KeyID: "k1", Counterparty: self}
+	data := []byte("the data")
+	ct, err := w.Encrypt(ctx, wallet.EncryptArgs{EncryptionArgs: enc, Plaintext: data}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hm, err := w.CreateHMAC(ctx, wallet.CreateHMACArgs{EncryptionArgs: enc, Data: data}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := w.CreateSignature(ctx, wallet.CreateSignatureArgs{EncryptionArgs: enc, Data: data}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := map[string][]byte{}
+	put := func(name string, call substrates.Call, f []byte, err error) {
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		frames[name] = serializer.WriteRequestFrame(serializer.RequestFrame{Call: byte(call), Params: f})
+	}
+	f, err := serializer.SerializeEncryptArgs(&wallet.EncryptArgs{EncryptionArgs: enc, Plaintext: data})
+	put("encrypt", substrates.CallEncrypt, f, err)
+	f, err = serializer.SerializeDecryptArgs(&wallet.DecryptArgs{EncryptionArgs: enc, Ciphertext: ct.Ciphertext})
+	put("decrypt", substrates.CallDecrypt, f, err)
+	f, err = serializer.SerializeCreateHMACArgs(&wallet.CreateHMACArgs{EncryptionArgs: enc, Data: data})
+	put("createHMAC", substrates.CallCreateHMAC, f, err)
+	f, err = serializer.SerializeVerifyHMACArgs(&wallet.VerifyHMACArgs{EncryptionArgs: enc, Data: data, HMAC: hm.HMAC})
+	put("verifyHMAC", substrates.CallVerifyHMAC, f, err)
+	f, err = serializer.SerializeCreateSignatureArgs(&wallet.CreateSignatureArgs{EncryptionArgs: enc, Data: data})
+	put("createSignature", substrates.CallCreateSignature, f, err)
+	f, err = serializer.SerializeVerifySignatureArgs(&wallet.VerifySignatureArgs{EncryptionArgs: enc, Data: data, Signature: sig.Signature})
+	put("verifySignature", substrates.CallVerifySignature, f, err)
+	for name, fr := range frames {
+		got := k.Call(ctx, "ov", fr)
+		if len(got) == 0 || got[0] != 0 {
+			t.Fatalf("%s: not answered: %x", name, got)
+		}
+		if name != "encrypt" && !bytes.Equal(got, k.Answer(ctx, "ov", fr)) { // encrypt draws its own IV
+			t.Fatalf("%s: Call and Answer differ", name)
+		}
+	}
+	for _, code := range []byte{9, 10, 1, 2} {
+		wantRefused(t, fmt.Sprintf("call %d", code), k.Call(ctx, "ov", []byte{code, 0}))
+	}
+	wantRefused(t, "an empty frame", k.Call(ctx, "ov", nil))
 }

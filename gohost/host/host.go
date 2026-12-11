@@ -264,7 +264,7 @@ func (h *Host) start(ctx context.Context) error {
 		return err
 	}
 	// 5. The pool, the front, the delivery service.
-	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.PublicKey, Log: h.log, Stopped: h.Stopped,
+	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.Call, Log: h.log, Stopped: h.Stopped,
 		Chain: h.svc}
 	if h.p, err = pool.New(pc); err != nil {
 		return err

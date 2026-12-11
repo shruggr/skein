@@ -1,12 +1,11 @@
 // Package keys is the host's key work (step1-plan.md WP-H4, wp/H4-plan.md). The kernel holds no
-// keys: when its check needs a BRC-104 sender's key as derived for the instance (it verifies the
-// signature itself) it asks the host directly (PublicKey: getPublicKey only); when an app's step
-// needs key work it launches a signing thread (design 6) whose request the host's answerer reads
-// and answers (Answer) as a signed hand-in. Either way the request is a BRC-100 wallet wire frame
-// and the answer its result frame. Here that wallet is go-sdk's, over the instance's key; go-sdk does all of the key
-// work (frame parsing, argument rules, the operation, the answer frame). This package only picks
-// the instance's key, keeps the built wallets in a bounded cache, and turns a go-sdk error into
-// go-sdk's own error frame.
+// keys: when it needs key work it asks the host directly, mid-call (Call: the seven ProtoWallet
+// calls) — its door's, for a BRC-104 sender's key as derived for the instance (it verifies the
+// signature itself), and a signing thread's one step (design 6, kernel-app stage 8: the wallet as
+// host calls). The request is a BRC-100 wallet wire frame and the answer its result frame. Here that
+// wallet is go-sdk's, over the instance's key; go-sdk does all of the key work (frame parsing,
+// argument rules, the operation, the answer frame). This package only picks the instance's key,
+// keeps the built wallets in a bounded cache, and turns a go-sdk error into go-sdk's own error frame.
 //
 // One master key; every instance's key is derived from it by a NAME (design section 8, KEYS): the
 // master's BRC-42 child [2, "skein instance"], key ID the name, counterparty self (the Node host's
@@ -209,10 +208,9 @@ func (k *Keys) Wallet(handle string) (wallet.Interface, error) {
 	return e.w, nil
 }
 
-// Answer answers one BRC-100 request frame for the instance with its result frame: a signing
-// thread's request (design 6, the host's answerer) and the BRC-103/104 module's own key work. It
-// never fails: an error (go-sdk's, or the instance's key) is answered with go-sdk's error frame,
-// code 1.
+// Answer answers one BRC-100 request frame for the instance with its result frame: the kernel's
+// key work (Call) and the BRC-103/104 module's own. It never fails: an error (go-sdk's, or the
+// instance's key) is answered with go-sdk's error frame, code 1.
 func (k *Keys) Answer(ctx context.Context, handle string, frame []byte) []byte {
 	e, err := k.entry(handle)
 	if err == nil {
@@ -224,13 +222,18 @@ func (k *Keys) Answer(ctx context.Context, handle string, frame []byte) []byte {
 	return serializer.WriteResultFrame(nil, &wallet.Error{Code: 1, Message: err.Error()})
 }
 
-// PublicKey answers the kernel's one direct key question (Q-P6): its door's, for a brc104 request —
-// the sender's key as derived for the instance (getPublicKey, call 8; kernel-zig door.zig brc104,
-// which verifies the signature itself). Any other call is answered with an error frame: a
-// program's key work is a signing thread, answered through the kernel's log (Answer).
-func (k *Keys) PublicKey(ctx context.Context, handle string, frame []byte) []byte {
-	if len(frame) == 0 || frame[0] != 8 {
-		return serializer.WriteResultFrame(nil, &wallet.Error{Code: 1, Message: "keys: the kernel's direct key question is getPublicKey only (a program's key work is a signing thread)"})
+// Call answers the kernel's key work (its `wallet` request): the seven ProtoWallet calls —
+// getPublicKey (8), encrypt (11), decrypt (12), createHMAC (13), verifyHMAC (14), createSignature
+// (15), verifySignature (16) — through Answer. Any other call is answered with an error frame. What
+// a program may ask is the kernel's to decide (its `sign_calls`); this is only the host's fence.
+func (k *Keys) Call(ctx context.Context, handle string, frame []byte) []byte {
+	if len(frame) == 0 || !kernelCall(frame[0]) {
+		return serializer.WriteResultFrame(nil, &wallet.Error{Code: 1, Message: "keys: the kernel's key work is getPublicKey, encrypt, decrypt, createHMAC, verifyHMAC, createSignature or verifySignature"})
 	}
 	return k.Answer(ctx, handle, frame)
+}
+
+// kernelCall: whether a BRC-100 call code is one of the seven ProtoWallet calls Call answers.
+func kernelCall(code byte) bool {
+	return code == 8 || (code >= 11 && code <= 16)
 }

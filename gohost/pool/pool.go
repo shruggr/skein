@@ -56,8 +56,8 @@ type Config struct {
 	// MaxMemory: bytes of a kernel's wasm memory length past which it is discarded when given
 	// back; 0: DefaultMaxMemory.
 	MaxMemory int
-	// Wallet answers the kernel's `wallet` request — its door's one key question for a brc104
-	// request, getPublicKey (keys.Keys.PublicKey, Q-P6). Nil: "this host answers no wallet".
+	// Wallet answers the kernel's `wallet` request — its key work, asked mid-call: the seven
+	// ProtoWallet calls (keys.Keys.Call). Nil: "this host answers no wallet".
 	Wallet func(ctx context.Context, handle string, frame []byte) []byte
 	// Chain: the host's half of the chain — its one host function, `chain.check` (the kernel's
 	// request of that name). Nil: "this host answers no chain".
