@@ -965,12 +965,19 @@ message: "fuel exhausted"}` and `fuel` equal to the limit — deterministic,
 never retried. Per-tree limits (depth, steps) need no field: both are
 countable from the chains.
 
-The same count on every engine (issue #35): in the browser build the kernel
-runs programs on V8, which has no fuel, so it rewrites each module to count
-its own — the same costs, accounting points and checks as wasmtime's
-(`kernel-zig/src/wasm_fuel.zig`, README "The browser build") — and meters that
-counter. The fuel on an update does not depend on where the step ran: the
-corpus replays in Chrome with identical updates and state.
+The same count on every host (issue #35; kernel-app fuel stage): every module
+is rewritten to count its own fuel — the same costs, accounting points and
+checks as wasmtime's — by a **fuel compiler**, a wasm module the host runs
+(`kernel-zig/src/fuel_module.zig` over `wasm_fuel.zig`; the Go host's copy is
+`gohost/fuelwasm`). The instance declares the compiler its code is counted
+with, by its raw CID: the fact `kernel/fuel` → `{compiler}`, stated by its
+first step and re-declared by root (`kernel.fuel`). The kernel hands the host
+the code and the declared compiler; the host counts, compiles and meters each
+run (it is handed the limit — what the step has left — and a run inside
+another's host call leaves that run with what it left). A refusal of the
+compiler is the program's compile error, the same text on every host; a host
+that does not have the declared compiler does not run the instance. The fuel
+on an update does not depend on where the step ran.
 
 Fuel accounting is a query over the log: the sum of `fuel` per thread, instance or
 period (`skein-kernel fuel <db> [--since n]`), verifiable by anyone who
@@ -994,8 +1001,7 @@ that waits on the clock inside a step (a busy-wait, a timeout loop) sees it
 pass and ends on its own instead of spinning until fuel runs out, and
 mid-step timestamps spread with real work. A shell's sleep takes its
 deadline from this clock and rests the thread on a `deadline` event (#69,
-#126); the answer's stamp starts the next segment, its fuel counted from
-zero. (Before #38: the stamp, then
+#126). (Before #38: the stamp, then
 +1 ns per read.)
 
 ## Messages

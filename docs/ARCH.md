@@ -447,8 +447,8 @@ sequence and the records: docs/MESSAGES.md "Registering a handle" and
 ## The browser host
 
 The same kernel compiled for `wasm32-freestanding` (`zig build web --release`) runs
-in a Worker, programs on V8 with fuel counted by instrumentation (the same
-numbers as wasmtime's), the store in IndexedDB, preview1 modules only
+in a Worker, programs on V8 with fuel counted by the instance's declared fuel
+compiler (`kernel/fuel`; the same numbers as on every host), the store in IndexedDB, preview1 modules only
 (`web/kernel/host.ts`). One instance whose identity is the connected
 wallet's: `wallet` goes to the page's BRC-100 wallet, `emit` to the page's
 own providers (fetch, waker: the intentions, signed by the page's wallet as

@@ -116,23 +116,35 @@ code for module bytes, not state. `SKEIN_WASMTIME_CACHE=0` turns it off.
 
 ## Fuel (issue #5)
 
-One fuel rule on every engine: each module the kernel runs is rewritten by
-`wasm_fuel.zig` to count its own fuel (below, "Fuel by instrumentation"), on
-wasmtime natively as under V8 in the browser; wasmtime's own counting
-(`consume_fuel`) is off. Fuel is an instruction count, not a clock: the same
-module and input burn the same fuel on every machine, so it is recorded and
-replayed like any other field.
+One fuel rule on every host (kernel-app fuel stage): the code a step runs is
+counted by a **fuel compiler**, a wasm module the HOST runs
+(`src/fuel_module.zig` over `wasm_fuel.zig`, `zig build fuel` →
+`zig-out/fuel/skein-fuel.wasm`, always ReleaseSafe: its bytes are its name).
+The instance declares which compiler its code is counted with: the fact
+`kernel/fuel` → `{compiler: <the compiler's raw CID>}`, stated by its first step
+(the kernel carries that CID as a build-time constant, `fuel_compiler.cid`,
+made by `src/fuel_name.zig`) and re-declared by root with the kernel operation
+`fuel` (`{compiler: <bytes>}`; stated only when it changes). The kernel hands
+the host each program's code and the declared compiler
+(`skein_engine.compile`); the host counts and compiles it (Go:
+`gohost/fuel`, `gohost/fuelwasm`, cached per {code, compiler}; the tests' host:
+`engine_wasmtime.zig` over `fuel_host.zig`) and lists the counted code's
+imports for the kernel (`imports`). A refusal is the program's compile error,
+the compiler's text on every host. A host without the declared compiler
+does not run the instance (its kernel call fails; nothing is written); an
+instance with no `kernel/fuel` records the step failed ("no fuel compiler is
+declared (kernel/fuel)"). wasmtime's own counting (`consume_fuel`) is off.
+Fuel is an instruction count, not a clock: the same module and input burn the
+same fuel on every machine, so it is recorded and replayed like any other
+field.
 
-- **Per step, one budget** (`engine.Meter`): a handler program's step, or a
-  shell step — the shell and every child it spawns (`skein.spawn`, pipes),
-  nested instances drawing on one pool. The meter settles the running
-  instance before a child starts and after it ends, so a step's fuel is the
-  sum over everything that ran in it. A shell thread's steps are its
-  segments: from a `running` update to the `waiting`/`finished`/`errored`
-  that ends it (a sleep ends one; the wake starts the next with a full
-  budget). Re-executing a thread from its origin on wake burns the same fuel
-  again, and every recomputed update — its fuel included — is verified
-  against the chain.
+- **Per step, one budget** (`engine.Meter`): a handler program and every
+  program it calls in-VM draw on one budget, metered by the host: each run is
+  handed the limit (what the step has left, `Meter.give`), the host answers
+  what a running instance has left (`fuel_left`), and a run started inside
+  another's host call leaves the enclosing run with what it left. A step's
+  fuel is the limit less what is left: the sum over everything that ran in it.
+  Re-executing a thread burns the same fuel again.
 - **The field**: every update that ends a step (`finished`, `errored`,
   `waiting`) has `fuel` (an integer); `running` updates have none. A step that failed before running wasm
   records `fuel: 0`.
@@ -172,15 +184,14 @@ replayed like any other field.
 `clock_time_get` inside a step (realtime and monotonic alike) returns
 `max(last + 1, stamp + fuel × 1 ns)` (`syscalls.ThreadClock`): `stamp` is the
 time of the entry driving the step, `fuel` the step's `engine.Meter.used()`
-so far — one meter for a handler step, one for a shell and every child it
-spawns, so they read one clock — and `last` the previous read (the +1 ns
+so far — one meter for a step, its program and every program it calls, so
+they read one clock — and `last` the previous read (the +1 ns
 tie-break: no two reads equal). **1 fuel unit = 1 ns** (`NS_PER_FUEL`), fixed.
 Deterministic because fuel is; nothing is recorded. A busy-wait on the clock
 ends on its own: `equiv/serve.ts`'s clock scenario waits 50 ms on qjs
 `Date.now()` and on python `time.monotonic()` and the shell's step burns
 ~3.6·10^8 fuel, under a 10^9 limit. A shell sleep's deadline is this clock
-plus the sleep; the waker's answer drives the next segment's stamp and the
-meter's new segment counts from zero. Outside a thread (`skein-kernel
+plus the sleep. Outside a thread (`skein-kernel
 shell`, no meter) the clock is `shell.Fixed`, as before.
 
 Changed by it: an update's `until` (a sleep's deadline) moves by the fuel
@@ -606,8 +617,9 @@ still open them.
 | `rocksdb_store.zig`, `host.zig` | the one-process kernel (#158): the RocksDB backend (a set of one database, its gate, a call's committed `View`); `skein-kernel host` (the I/O thread, the worker pool and run queue, the host-read socket) |
 | `index.zig` | the index as ordered keys beside the log (format 27: the maps `v`, `m`; every head a fact `kernel/head/<name>`; every step a fact under `kernel/step` and `kernel/thread/<T>`; the one pointer `log`; the one guard, the latest `kernel/step`) |
 | `log.zig`, `heads.zig`, `dispatch.zig`, `programs.zig`, `syscalls.zig` | `log.ts`, `records.ts`, `heads.ts`, the dispatch table (#77; `src/runtime/dispatch.ts` reads it), `programs.ts`, `syscalls.ts` |
-| `engine.zig`, `engine_wasmtime.zig` | the engine interface; wasmtime behind compile/run/one host callback; traps in classes every engine can report (`Trap`); the fuel meter (#5) |
-| `engine_host.zig`, `wasm_store.zig`, `wasm.zig`, `wasm_fuel.zig` | the wasm kernel the Go host embeds: the host's engine, the host's stores, preview1 only, the exported ABI, fuel by instrumentation |
+| `engine.zig`, `engine_wasmtime.zig`, `fuel_host.zig` | the engine interface and the one fuel meter (#5; the host meters each run); the tests' host: wasmtime behind compile/run/one host callback, running the fuel compiler module; traps in classes every engine can report (`Trap`) |
+| `engine_host.zig`, `wasm_store.zig`, `wasm.zig` | the wasm kernel the Go host embeds: the host's engine (code and the declared fuel compiler handed to the host), the host's stores, preview1 only, the exported ABI |
+| `fuel_module.zig`, `wasm_fuel.zig`, `fuel_name.zig`, `fuel_module_test.zig` | the fuel compiler (kernel-app fuel stage): the module a host runs, its source (wasmtime's rules), the build tool that names it for the kernel (`fuel_compiler.cid`), the test that its output is the source's byte for byte |
 | `wasi.zig`, `vfs.zig`, `tree.zig` | the WASI host and vfs (deleted); `tree.ts` |
 | `objects.zig` | none: the synthetic `.git/objects` (issue #2, docs/VM.md), loose-object framing over git-raw records |
 | `runner.zig`, `shell.zig`, `program.zig` | module cache and `runModule`; the shell; one program step and the `skein` imports (deleted) |
