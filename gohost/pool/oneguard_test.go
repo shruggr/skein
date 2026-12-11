@@ -752,9 +752,9 @@ type countingChain struct {
 	asked atomic.Int32
 }
 
-func (c *countingChain) Check(ctx context.Context, v []byte) ([]byte, *store.ChainPart, error) {
+func (c *countingChain) Check(ctx context.Context, v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error) {
 	c.asked.Add(1)
-	return c.Chain.Check(ctx, v)
+	return c.Chain.Check(ctx, v, pending)
 }
 
 // 2b-2 and P6 (kernel-app stage 4): another writer's COMMIT alone does NOT run the check again. Two

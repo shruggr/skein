@@ -79,7 +79,9 @@ type Chain interface {
 	// goroutine while it waits: a dag-cbor {beef} or {reject} → {pass} | {refused}; with a pass, the
 	// chain's whole half as the store's conditions (it rides the write of the step the call belongs
 	// to: the join). It must not call the pool.
-	Check(ctx context.Context, v []byte) ([]byte, *store.ChainPart, error)
+	// pending: what the frame's earlier chain calls would record (their joined half; nil: none): this
+	// call is worked out with it on top (plan-ka-chain 8.2).
+	Check(ctx context.Context, v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error)
 }
 
 // Stats: the pool's counters now.

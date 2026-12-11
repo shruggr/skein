@@ -22,7 +22,10 @@ type Peers struct {
 	// chain's whole half as the store's conditions — kept on the frame running and handed out with
 	// its answer (Reply.Chain), for the write of the step it belongs to. Nil: "this host answers no
 	// chain".
-	ChainCheck func(v []byte) ([]byte, *store.ChainPart, error)
+	// A frame may call it any number of times (a step's submits; a check's): each call is handed the
+	// frame's half so far (pending), and its own half is joined to it (store.JoinChain) — one half,
+	// the frame's, written with the frame's step or dropped with it (plan-ka-chain 8).
+	ChainCheck func(v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error)
 	// Source answers skein_store.source (the one read): a read-only view of the committed
 	// state of another source, an instance by its handle or the chain (store.ChainSource); a nil
 	// view: no such source. The Kernel closes it when the export call that opened it returns (there

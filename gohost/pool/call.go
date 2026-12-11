@@ -35,7 +35,9 @@ func (c *call) peers() kernel.Peers {
 		ps.Wallet = func(frame []byte) ([]byte, error) { return p.cfg.Wallet(c.ctx, c.handle, frame), nil }
 	}
 	if p.cfg.Chain != nil {
-		ps.ChainCheck = func(v []byte) ([]byte, *store.ChainPart, error) { return p.cfg.Chain.Check(c.ctx, v) }
+		ps.ChainCheck = func(v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error) {
+			return p.cfg.Chain.Check(c.ctx, v, pending)
+		}
 	}
 	ps.Source = p.source
 	ps.Notify = func(op string, v []byte) {

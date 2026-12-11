@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/store"
 )
 
 // skein_peer.request(op, n, v, vn) → the answer's length (bytes via take) | -(len+1) with the error
@@ -55,16 +56,23 @@ func (k *Kernel) request(op string, v []byte) ([]byte, error) {
 		}
 		return dagcbor.Encode(ans)
 	case "chain.check":
-		// The chain's one host function (Peers.ChainCheck): the half of a pass kept on the frame
-		// running (Reply.Chain).
+		// The chain's one host function (Peers.ChainCheck): the half of a pass joined to the frame's
+		// half so far (store.JoinChain; plan-ka-chain 8.2) — the frame's one half, its step's write's
+		// (Reply.Chain for a CHECK; storeCommit for a due call). A refusal adds nothing.
 		if k.peers.ChainCheck == nil {
 			return nil, errors.New("this host answers no chain")
 		}
-		ans, half, err := k.peers.ChainCheck(v)
+		ans, half, err := k.peers.ChainCheck(v, k.half)
 		if err != nil {
 			return nil, err
 		}
-		k.half = half
+		if half != nil {
+			j, err := store.JoinChain(k.half, half)
+			if err != nil {
+				return nil, err
+			}
+			k.half = j
+		}
 		return ans, nil
 	}
 	return nil, fmt.Errorf("this host answers no %s", op)

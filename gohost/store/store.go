@@ -149,6 +149,63 @@ func (p ChainPart) Empty() bool {
 	return len(p.Conds) == 0 && len(p.Puts) == 0 && len(p.Dels) == 0 && len(p.Blocks) == 0
 }
 
+// ErrJoin: a later chain half of a frame has a condition on a key an earlier half of the same frame
+// writes that the earlier write can never meet. A half worked out over the earlier ones (the chain's
+// pending read) never has one: it is the host's defect, and the call that made it fails.
+var ErrJoin = errors.New("store: a chain half's condition the frame's earlier half can never meet")
+
+// JoinChain: the half of a later chain call of a frame added to the frame's half so far (earlier; nil:
+// none) — one part for one write (plan-ka-chain 8.2). Every condition is checked against the
+// committed state before any put of the write; a later half worked out over the earlier ones reads
+// their writes as if committed, so a condition of it on a key the earlier half writes is met by that
+// write and goes (or, wanting what that write is not, the join fails: ErrJoin). Every other condition
+// stays, the earlier half's included. Puts and deletes follow each other in call order; each block
+// once. Neither part is changed.
+func JoinChain(earlier, later *ChainPart) (*ChainPart, error) {
+	if later == nil {
+		return earlier, nil
+	}
+	if earlier == nil {
+		earlier = &ChainPart{}
+	}
+	out := &ChainPart{
+		Conds: append([]Cond(nil), earlier.Conds...),
+		Puts:  append([]KV(nil), earlier.Puts...),
+		Dels:  append([][]byte(nil), earlier.Dels...),
+	}
+	// What the earlier half leaves each key it writes holding (absent: deleted).
+	type after struct {
+		v  []byte
+		ok bool
+	}
+	wrote := map[string]after{}
+	for _, kv := range earlier.Puts {
+		wrote[string(kv.Key)] = after{kv.Value, true}
+	}
+	for _, k := range earlier.Dels {
+		wrote[string(k)] = after{nil, false}
+	}
+	for _, c := range later.Conds {
+		if w, ok := wrote[string(c.Key)]; ok {
+			if !c.Holds(w.v, w.ok) {
+				return nil, fmt.Errorf("%w: key %x", ErrJoin, c.Key)
+			}
+			continue
+		}
+		out.Conds = append(out.Conds, c)
+	}
+	out.Puts = append(out.Puts, later.Puts...)
+	out.Dels = append(out.Dels, later.Dels...)
+	seen := map[string]bool{}
+	for _, b := range append(append([]KV(nil), earlier.Blocks...), later.Blocks...) {
+		if !seen[string(b.Key)] {
+			seen[string(b.Key)] = true
+			out.Blocks = append(out.Blocks, b)
+		}
+	}
+	return out, nil
+}
+
 // Range: a read a write relies on, noted as what it found (design-agreed-2026-12-05 section 2b-2;
 // kernel-app-agreed-2026-12-10 section 3: "its version was x"): the query Keys(Lo, Hi, Limit,
 // Reverse) — of the writer's own set (Own), of another set (Source: its name) or of the chain area

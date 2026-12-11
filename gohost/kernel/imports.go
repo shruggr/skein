@@ -205,7 +205,8 @@ func storePut(k *Kernel, s []uint64) error {
 // begin has no answer: a view's refusal is let through (the batch's writes answer it); any other
 // error fails the call. The reads noted so far are dropped: from here, every read of the instance's
 // own keys (while its batch is open) and of another source is noted, and held at the commit
-// (plan-ka-stage3 B.7: what the step read is what it depends on).
+// (plan-ka-stage3 B.7: what the step read is what it depends on). The frame's chain half is dropped
+// with them: a due call that runs its step again (a lost condition) works out its chain calls again.
 func storeBegin(k *Kernel, s []uint64) error {
 	st, err := k.store(arg(s, 0))
 	if err != nil {
@@ -214,7 +215,7 @@ func storeBegin(k *Kernel, s []uint64) error {
 	if err := st.Begin(); err != nil && !errors.Is(err, store.ErrReadOnly) {
 		return err
 	}
-	k.reads = nil
+	k.reads, k.half = nil, nil
 	k.writing = arg(s, 0) == 1
 	return nil
 }
@@ -251,6 +252,20 @@ func storeCommit(k *Kernel, s []uint64) error {
 	// own keys; of other sources, e.g. a ping's fact at the tip).
 	if ok && len(k.reads) > 0 {
 		if err := c.Hold(k.reads...); err != nil {
+			return refuse()
+		}
+	}
+	// The chain's half of the step's own chain calls (a due call's `submit`s, joined; plan-ka-chain
+	// 8.1): with this write, all or nothing — its conditions refuse it (-3) when what the chain read
+	// changed. A CHECK's half is not here: it leaves with the CHECK (Reply.Chain) for the admitting
+	// write (the pool's join).
+	half := k.half
+	k.half = nil
+	if half != nil {
+		if !ok {
+			return refuse()
+		}
+		if err := c.Chain(*half); err != nil {
 			return refuse()
 		}
 	}
@@ -374,6 +389,7 @@ func storeRollback(k *Kernel, s []uint64) error {
 	}
 	if arg(s, 0) == 1 {
 		k.writing = false
+		k.half = nil // the frame's chain half goes with its write
 	}
 	return st.Rollback()
 }

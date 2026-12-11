@@ -10,10 +10,11 @@ import (
 // Hooked: every read s's module asks is seen by f first (the tests' look at `validated` and
 // `verified`).
 func Hooked(s *Service, f func(v []byte)) {
-	s.mod = func(_ context.Context, frame []byte) ([]byte, error) {
+	s.mod = func(ctx context.Context, frame []byte) ([]byte, error) {
+		p := pendingOf(ctx)
 		return s.callWith(frame, func(view func() (store.View, error), v []byte) ([]byte, error) {
 			f(v)
-			return s.Read(view, v)
+			return s.Read(viewWith(view, p), v)
 		})
 	}
 }

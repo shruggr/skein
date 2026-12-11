@@ -263,7 +263,7 @@ func TestSubmitAndFollow(t *testing.T) {
 			k := newKernel(t, e)
 			bootTxstatus(t, k, se, "ts")
 			bootTxstatus(t, k, se, "other")
-			peers := Peers{Notify: quiet.Notify, Source: sourcesOf(se), ChainCheck: func(v []byte) ([]byte, *store.ChainPart, error) { return svc.Check(ctx, v) }}
+			peers := Peers{Notify: quiet.Notify, Source: sourcesOf(se), ChainCheck: func(v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error) { return svc.Check(ctx, v, pending) }}
 			open := func(h string) *joinWriter {
 				w, _ := se.Writer(h)
 				j := &joinWriter{Store: w}

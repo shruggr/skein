@@ -210,9 +210,9 @@ func TestBroadcastMinedBeforeHeader(t *testing.T) {
 		e.headers(h2)
 		e.waitStatus(tk, "mined", 2)
 		e.waitRecorded(tk, "mined")
-		if r := e.recorded(tk); r["heard"] != "mined" {
-			t.Fatalf("the instance's record: %v", r)
-		}
+		// The handler that hears the follow fact runs in a due call of its own, after the fact's
+		// version lands: nothing orders it before this read, so it is waited for.
+		eventually(t, time.Minute, "the instance's handler heard mined", func() bool { return e.recorded(tk)["heard"] == "mined" })
 		if n := len(postsOf(a, tk)); n != 1 {
 			t.Fatalf("posted %d times", n)
 		}

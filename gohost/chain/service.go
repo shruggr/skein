@@ -120,8 +120,11 @@ func (s *Service) Close() error { return s.m.close() }
 
 // run: one call of the chain module, its reads answered by Read over one chain view of the store,
 // opened at the call's first read that needs it and closed when the call returns.
-func (s *Service) run(_ context.Context, frame []byte) ([]byte, error) {
-	return s.callWith(frame, s.Read)
+func (s *Service) run(ctx context.Context, frame []byte) ([]byte, error) {
+	p := pendingOf(ctx)
+	return s.callWith(frame, func(view func() (store.View, error), v []byte) ([]byte, error) {
+		return s.Read(viewWith(view, p), v)
+	})
 }
 
 // callWith: one call of the chain module, its reads answered by read over the call's one chain view.
@@ -200,7 +203,13 @@ const retries = 16
 // that changed refuses that write (ErrRefused, the kernel's `again`), and the call is made again
 // from a fresh read — the scripts it passed are not run again (the validated set, Q-F). What the
 // write saves the store reports (store.Engine.OnSave), as every save.
-func (s *Service) Check(ctx context.Context, req []byte) ([]byte, *store.ChainPart, error) {
+//
+// pending: what the earlier chain calls of the same frame would record (their joined half;
+// plan-ka-chain 8.2): this call is worked out over the chain with it on top (pending.go), so a later
+// BEEF of a step may spend what an earlier one carried, and its half's conditions on what the earlier
+// half writes are met by those writes (store.JoinChain). nil: none.
+func (s *Service) Check(ctx context.Context, req []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error) {
+	ctx = withPending(ctx, pending)
 	m, err := dagcbor.Map(req)
 	if err != nil || len(m) != 1 {
 		return nil, nil, errors.New("chain.check: want {beef} or {reject}")

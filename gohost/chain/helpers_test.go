@@ -337,8 +337,8 @@ func (w *swap) read(v []byte) {
 	}
 }
 
-func (w *swap) Check(ctx context.Context, v []byte) ([]byte, *store.ChainPart, error) {
-	ans, half, err := w.svc().Check(ctx, v)
+func (w *swap) Check(ctx context.Context, v []byte, pending *store.ChainPart) ([]byte, *store.ChainPart, error) {
+	ans, half, err := w.svc().Check(ctx, v, pending)
 	if half != nil {
 		var names []string
 		for _, kv := range half.Puts {
