@@ -594,8 +594,6 @@ pub const Index = struct {
         .logAppend = logAppendFn,
         .logTip = logTipFn,
         .stepPut = stepPutFn,
-        .latestStep = latestStepFn,
-        .firstStep = firstStepFn,
         .commit = commitFn,
         .rollback = rollbackFn,
         .reload = reloadFn,
@@ -605,7 +603,8 @@ pub const Index = struct {
     };
 
     /// Stage S2: a step stated (store.zig stepPut) — its record put, stated under `kernel/step` and
-    /// `kernel/thread/<its thread>` at (tick, 0), the tick the next after the latest step's, and its
+    /// `kernel/thread/<its thread>` at (tick, 0), the tick the next after the newest step's (read
+    /// through `events`), and its
     /// `stated` items ({name, value: <link>}) each at (tick, its position: 1, 2, …), in the write.
     fn stepPutFn(ctx: *anyopaque, a: std.mem.Allocator, record: Value) anyerror!storem.StepAt {
         const ix = self(ctx);
@@ -613,7 +612,9 @@ pub const Index = struct {
         const s = ix.scratch();
         const thread = Value.cidOf(record.get("thread")) orelse return error.BadStep;
         const cid = try ix.putValue(a, record);
-        const t = ix.pos.tick + 1;
+        // The next tick after the newest step, as `events` reads it (store.zig latestStep).
+        const newest = try ix.eventsRead(s, .{ .name = logm.STEP_FACT, .latest = true });
+        const t = (if (newest.len > 0) newest[0].version.tick else 0) + 1;
         const link = Value{ .cid = cid };
         try ix.mapPut(.events, try eventKey(s, logm.STEP_FACT, .{ .tick = t, .i = 0 }), link);
         try ix.mapPut(.events, try eventKey(s, try logm.threadFactName(s, thread), .{ .tick = t, .i = 0 }), link);
@@ -627,22 +628,6 @@ pub const Index = struct {
         ix.pos.tick = t;
         ix.pos.step = Root.of(cid);
         return .{ .tick = t, .cid = cid };
-    }
-
-    fn latestStepFn(ctx: *anyopaque, a: std.mem.Allocator) anyerror!?storem.StepAt {
-        const ix = self(ctx);
-        const c = ix.pos.step.get() orelse return null;
-        return .{ .tick = ix.pos.tick, .cid = try a.dupe(u8, c) };
-    }
-
-    /// The first `kernel/step` (one forward step from the name's start), or null.
-    fn firstStepFn(ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8 {
-        const ix = self(ctx);
-        const s = ix.scratch();
-        const prefix = try cat(s, .{ logm.STEP_FACT, &[_]u8{0} });
-        const rows = try ix.range(s, .events, prefix, try successor(s, prefix), 1, false);
-        if (rows.len == 0) return null;
-        return try a.dupe(u8, Value.cidOf(rows[0].value) orelse return error.BadIndex);
     }
 
     fn eventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror![]storem.EventRow {

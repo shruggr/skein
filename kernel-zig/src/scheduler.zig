@@ -363,7 +363,9 @@ pub const Runtime = struct {
     /// The genesis, read from the first step's entry; none while there is no step (no log yet): the genesis's own step (kernel.genesis) sets it.
     pub fn loadGenesis(rt: *Runtime) !void {
         if (rt.genesis != null) return;
-        if ((try rt.store.latestStep(rt.life.allocator())) == null) return;
+        // The first step (a read whose answer never changes once there: a CHECK that reads it holds
+        // nothing another step moves).
+        if ((try rt.store.firstStep(rt.life.allocator())) == null) return;
         rt.genesis = try logm.genesisOf(rt.life.allocator(), rt.store);
     }
 

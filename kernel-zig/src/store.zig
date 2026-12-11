@@ -5,6 +5,8 @@
 // returned is allocated from the caller's allocator.
 const std = @import("std");
 const cbor = @import("cbor");
+/// The name every step is stated under (log.zig STEP_FACT).
+const STEP_FACT = @import("log.zig").STEP_FACT;
 const Value = cbor.Value;
 
 pub const Rejected = enum {
@@ -91,10 +93,6 @@ pub const VTable = struct {
     /// `kernel/thread/<its thread>` at (tick, 0), the tick the next after the latest step's, and each
     /// of its `stated` items at (tick, 1..), in the open write. The record's CID and its tick.
     stepPut: *const fn (ctx: *anyopaque, a: std.mem.Allocator, record: Value) anyerror!StepAt,
-    /// The latest step (this write's included), or null: none.
-    latestStep: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror!?StepAt,
-    /// The first step's record (the genesis is the first step), or null: none.
-    firstStep: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8,
     /// THE WRITE (index.zig commit): the blocks, the entry saved and the steps stated since the last
     /// commit, all or nothing, held to the one guard (the latest `kernel/step` this writer read is
     /// still the latest: else error.ConditionLost) and, a write that saves an entry, to `log` (another
@@ -153,11 +151,19 @@ pub const Store = struct {
     pub fn stepPut(s: Store, a: std.mem.Allocator, record: Value) !StepAt {
         return s.vt.stepPut(s.ctx, a, record);
     }
+    /// The newest step (this write's included), read through `events` (kernel/step, latest): its
+    /// tick and its record's CID; null: none.
     pub fn latestStep(s: Store, a: std.mem.Allocator) !?StepAt {
-        return s.vt.latestStep(s.ctx, a);
+        const rows = try s.events(a, .{ .name = STEP_FACT, .latest = true });
+        if (rows.len == 0) return null;
+        return .{ .tick = rows[0].version.tick, .cid = rows[0].record };
     }
+    /// The first step's record (the genesis is the first step), read through `events` (kernel/step,
+    /// limit 1); null: none.
     pub fn firstStep(s: Store, a: std.mem.Allocator) !?[]u8 {
-        return s.vt.firstStep(s.ctx, a);
+        const rows = try s.events(a, .{ .name = STEP_FACT, .limit = 1 });
+        if (rows.len == 0) return null;
+        return rows[0].record;
     }
     pub fn commit(s: Store) !void {
         return s.vt.commit(s.ctx);
