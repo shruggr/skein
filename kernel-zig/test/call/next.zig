@@ -10,6 +10,7 @@
 //!   reject      a check: {refuse: {status: 418, code: "ERR_NO", reason: "no"}} (after a `state` the
 //!               kernel refuses in a check: nothing is stated)
 //!   unspent     a check: refuses ("already spent") when the file next/spent/v is there, else passes
+//!               (an early refusal that promises nothing: /spend's handler decides)
 //!   read        a read row's handler: {status: 200, body: dag-cbor {read: path}}
 //!   fakepass    a check passing data that names a principal: {pass: {principal: <a 33-byte key>}}
 //!               (opaque data: it proves no sender)
@@ -31,7 +32,8 @@
 //! fields?, arrival, self}; output {fields, next: {done: <value>} | {wait: [<thread>], method}}). A
 //! request row's variants are told by its path (a step sees no row):
 //!   handle      {status: 200, type: "application/cbor", body: dag-cbor {path, caller?, body?}}
-//!               (caller: the request's sender's key); path /spend writes the file next/spent/v; path
+//!               (caller: the request's sender's key); path /spend reads the file next/spent/v: there,
+//!               {status: 409, body: dag-cbor {code: "ERR_SPENT"}} and nothing written; else writes it; path
 //!               /ping states the fact next/ping; path /watch states the fact next/watching/<the body
 //!               as text>; path /pings states, for each byte of the body, the fact next/ping {v: <that
 //!               byte as text>}, then answers with the step's own `facts` read of next/ping: {seen:
@@ -246,6 +248,15 @@ fn done(a: std.mem.Allocator, fields: []const u8, v: Value) u8 {
     m.put("next", n.value()) catch fail("oom");
     write(a, m.value());
     return 0;
+}
+
+/// The step done with the answer {status, type: "application/cbor", body: dag-cbor `body`}, no fields.
+fn answerStatus(a: std.mem.Allocator, status: i64, body: Value) u8 {
+    var m = cbor.MapBuilder.init(a);
+    m.put("status", cbor.int(status)) catch fail("oom");
+    m.put("type", cbor.string("application/cbor")) catch fail("oom");
+    m.put("body", .{ .bytes = cbor.encode(a, body) catch fail("encode") }) catch fail("oom");
+    return done(a, "", m.value());
 }
 
 /// The step done with the answer {status: 200, body: dag-cbor `body`}, no fields.
@@ -479,7 +490,13 @@ fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: 
             writeValue(a, "next/boomed/v", wrap(a, "boomed", cbor.string(path)));
             fail("boom");
         }
-        if (eql(u8, path, "/spend")) writeValue(a, "next/spent/v", wrap(a, "spent", cbor.string(path)));
+        // The spend: the handler decides. It reads next/spent/v first — there: 409 ERR_SPENT, nothing
+        // written; absent: it writes it (the write holds that read: a spend landing first refuses
+        // this write, and the step runs again and sees it).
+        if (eql(u8, path, "/spend")) {
+            if (readFile(a, "next/spent/v") != null) return answerStatus(a, 409, wrap(a, "code", cbor.string("ERR_SPENT")));
+            writeValue(a, "next/spent/v", wrap(a, "spent", cbor.string(path)));
+        }
         if (eql(u8, path, "/ping")) emitPing(a);
         // plan-facts-index step 5: a watch from app code — the fact next/watching/<the body as text>.
         if (eql(u8, path, "/watch")) {
