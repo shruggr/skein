@@ -148,6 +148,7 @@ func TestBinaryOnboard(t *testing.T) {
 		t.Fatalf("after the binary: %d signing threads, want 4 (one certificate)", signing)
 	}
 	obIssued(t, n("onboard/handle/alice")[0], n("onboard/certificate/alice")[0], identity, out1.A)
+	obKeyring(t, n("onboard/handle/alice")[0], n("onboard/certificate/alice")[0], identity, a)
 	if s := n("onboard/handle/alice")[0].rec["serialNumber"]; s != out1.Alice[0] {
 		t.Fatalf("the binding's serial %v, answered %s", s, out1.Alice[0])
 	}
@@ -295,6 +296,38 @@ func obIssued(t testing.TB, binding, cert obRow, identity, subject string) {
 				}
 			}
 		}
+	}
+}
+
+// obKeyring (a copy of slice/onboard_test.go's): the holder's keyring of a certificate fact opens its fields for the subject (plan-ka-signer:
+// the two field keys are encrypts by the instance's signer, each IV from its signing step's own draw):
+// go-sdk, as the subject (key subjectKey), decrypts each field key under [2, "certificate field
+// encryption"], key ID the field's name, the instance as counterparty, and with them the holder's
+// copy's fields — the plaintext handle and domain of the binding.
+func obKeyring(t testing.TB, binding, cert obRow, identity string, subjectKey *ec.PrivateKey) {
+	t.Helper()
+	holder, _ := cert.rec["holder"].(map[string]any)
+	ring, _ := holder["keyringForSubject"].(map[string]any)
+	keyring := map[wallet.CertificateFieldNameUnder50Bytes]wallet.StringBase64{}
+	for k, v := range ring {
+		s, _ := v.(string)
+		keyring[wallet.CertificateFieldNameUnder50Bytes(k)] = wallet.StringBase64(s)
+	}
+	inst, err := ec.PublicKeyFromString(identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw, err := wallet.NewCompletedProtoWallet(subjectKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := obCertificate(t, holder["certificate"])
+	got, err := certificates.DecryptFields(context.Background(), sw, keyring, x.Fields, wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: inst}, false, "")
+	if err != nil {
+		t.Fatalf("certificate fact %s: the subject cannot open the holder's copy: %v", cert.at, err)
+	}
+	if len(got) != 2 || got["handle"] != binding.rec["handle"] || got["domain"] != binding.rec["domain"] {
+		t.Fatalf("certificate fact %s: the holder's fields %v, the binding %v", cert.at, got, binding.rec)
 	}
 }
 
