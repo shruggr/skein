@@ -41,6 +41,11 @@
 //
 // Nothing is kept in memory but the deliveries waiting; nothing is read at a start but the saves
 // since the service's progress (the tool's catch-up).
+//
+// A transaction's status is not followed here: an instance follows a transaction by the kernel's own
+// follow fact `kernel/chain/tx/<txid hex>`, and the chain status service (gohost/chain/status) hands
+// it the chain's status with its proof. A subscription to a chain fact stays a subscription like any
+// other (its source `chain`).
 package follow
 
 import (

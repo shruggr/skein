@@ -7,10 +7,10 @@ kernel the Go host embeds (gohost/kernelwasm), its engine and store the host's i
 tests run natively, programs on wasmtime's C API, stores in memory. The same log gives the same
 entries, records, CIDs, derived state and fuel on every replay.
 
-**skein next (store format 29, the step model, 2026-12-10; kernel-app stage 4, 2026-12-11; plans/skein-next/SPEC.md).** An instance is its steps, a
+**skein next (store format 30, the step model, 2026-12-10; kernel-app stage 4 and the chain stage, 2026-12-11; plans/skein-next/SPEC.md).** An instance is its steps, a
 store, a route table with roles, and programs. An arrival earns its admitting step in one of two ways: its
 SENDER is proven (a signed request: `brc104` or `signed`, door.zig) or its CONTENT is proven (its
-row's checks: the chain service's `chain.beef`, a proof check). Two kernel calls: CHECK (reads only;
+row's checks: the kernel's `kernel.beef`, which asks the host's chain; a proof check). Two kernel calls: CHECK (reads only;
 signature, row, role gate, the same request's thread there already: `{thread}`, checks; a refusal
 writes nothing; a read row answers; else READY) and COMMIT (design 2c and 2b-2). Every step is a
 fact, one per write, SETTLED by the store at the commit (format 29, kernel-app stages 3 Part B and 4): the
@@ -35,8 +35,18 @@ request's `kernel/unique/<key>`, a ping's `kernel/taken/<source>/<fact>/<route>`
 step); its conditions are what the check read — the instance's own keys exactly as another source's
 or the chain's, noted by the host and read again by the store's commit — one lost is `again`
 (store: check again). Another writer's step alone refuses nothing: two writes that read nothing of
-each other both land, each after the newest step when it commits (there is no slot). A chain part
-goes only with an admitting step. The COMMIT ends there (kernel-app stage 3: ONE STEP PER WRITE): the commit
+each other both land, each after the newest step when it commits (there is no slot). THE CHAIN is
+part of the host interface (the chain stage, format 30): the kernel asks it through one host
+function, `chain.check` — `{beef}` for a route's `kernel.beef`, `{reject}` for `kernel.reject` — and
+gets `{pass}` or `{refused}`; the chain module runs in the host, as its own wasm, and the host keeps
+the chain's HALF (the records it would write, the versions it read) with the CHECK and adds it to
+the admitting step's write, only that one (a version it read that changed is `again`). That step
+states the FOLLOW FACT `kernel/chain/tx/<txid hex>` `{txid, version, status}` when the instance does
+not follow the transaction yet. The host's chain status service hands each follower the chain's
+status as CHECK's third arrival `{answer: {from: "chain", name, body}, time}`: the kernel verifies
+its proof itself (`chain_status.zig`: mined, lost, an output spent; else the chain's word), takes it
+only when newer than what the fact holds, and COMMIT writes ONE step, `kernel.chain`, stating the
+fact's next version `{txid, version, status, outputs?, last}`; an app hears it with `on`. The COMMIT ends there (kernel-app stage 3: ONE STEP PER WRITE): the commit
 step leaves its thread due, and the handler's step is a DUE CALL of its own — the `due` op, the
 thread named: the kernel runs its one next step in a write of its own, or answers that nothing is to
 do. A step that creates a thread or makes one due (a launch, a subscription's firing, the end of a
@@ -395,7 +405,7 @@ docs/BOOTSTRAP.md). The kernel adds only this:
 ## The index (issue #30)
 
 The store is a key→bytes map of blocks and ordered index keys, one map per query shape, a one-byte
-tag before each key (`index.zig`, its header is the authority; format 29). There is no pointer and
+tag before each key (`index.zig`, its header is the authority; format 30). There is no pointer and
 no log (kernel-app stage 4): an instance is its steps, and a set holds one when it has a
 `kernel/step` key:
 
@@ -416,8 +426,8 @@ concatenations split); strings uvarint-length-prefixed. The keys are a function 
 
 **Commits.** Each write is one batch: its blocks, its ONE step, what it read since its begin (the
 host notes it and reads it again at the commit: a read the write depends on that changed refuses
-it; another writer's step alone refuses nothing), and — an admitting step only — a chain part, all
-or nothing; the format key goes with the instance's first step. A COMMIT saves its admitting step;
+it; another writer's step alone refuses nothing), and — an admitting step only — the chain's half
+the host kept with its CHECK, all or nothing; the format key goes with the instance's first step. A COMMIT saves its admitting step;
 each due call saves one step. A crash between them leaves the thread due: its `kernel/thread/<it>`
 fact stays told-not-done in the host's due service, which makes the call again at the next start,
 in an ordinary write.
@@ -632,7 +642,7 @@ still open them.
 | `store.zig`, `sqlite.zig`, `sqlite_store.zig` | the store interface; the SQLite file as blocks and the index keys (an older format refused, nothing of it read) |
 | `any_store.zig`, `migrate.zig` | either backend for serve and the tools (a SQLite file or a RocksDB set; an `lmdb:` spec refused); `skein-kernel migrate` (a file into a RocksDB set) |
 | `rocksdb_store.zig`, `host.zig` | the one-process kernel (#158): the RocksDB backend (a set of one database, its gate, a call's committed `View`); `skein-kernel host` (the I/O thread, the worker pool and run queue, the host-read socket) |
-| `index.zig` | the index as ordered keys (format 29: the maps `v`, `m`; every head a fact `kernel/head/<name>`; every step a fact under `kernel/step` and `kernel/thread/<T>`, settled by the store; no pointer, no log) |
+| `index.zig` | the index as ordered keys (format 30: the maps `v`, `m`; every head a fact `kernel/head/<name>`; every step a fact under `kernel/step` and `kernel/thread/<T>`, settled by the store; no pointer, no log) |
 | `log.zig`, `heads.zig`, `dispatch.zig`, `programs.zig`, `syscalls.zig` | `log.ts`, `records.ts`, `heads.ts`, the dispatch table (#77; `src/runtime/dispatch.ts` reads it), `programs.ts`, `syscalls.ts` |
 | `engine.zig`, `engine_wasmtime.zig`, `fuel_host.zig` | the engine interface and the one fuel meter (#5; the host meters each run); the tests' host: wasmtime behind compile/run/one host callback, running the fuel compiler module; traps in classes every engine can report (`Trap`) |
 | `engine_host.zig`, `wasm_store.zig`, `wasm.zig` | the wasm kernel the Go host embeds: the host's engine (code and the declared fuel compiler handed to the host), the host's stores, preview1 only, the exported ABI |
@@ -648,6 +658,7 @@ still open them.
 | `addressbook.zig` | the address book (#70, #77): the head `peers`, lookup by key, the genesis's seed, the kernel's `peers` operation (`write`) |
 | `authfetch.zig` | BRC-104's SimplifiedFetchTransport framing (the payloads a request and a response sign), which the door checks; the in-step client it was (#126) is gone (#157) |
 | `beef.zig`, `door.zig`, `door_test.zig` | the door (#121): BEEF's pattern table, decoder and encoder, the BUMP's nodes and root; the row filters (`beef`) over a package, against `chain/state`'s headers; `restore` |
+| `chain_methods.zig`, `chain_module.zig`, `chain_status.zig` | the chain stage: the SDK chain module's methods as the host runs them (`chain.check`'s `beef` and `reject`, `status`, headers, follow, proof) and their reads; its wasm root (`zig build chain`, gohost/chainwasm); the kernel's check of a status answer and the follow fact's content |
 | `signer.zig` | the kernel's own key questions (#70, #126): bsvz's ProtoWallet over the instance's signer (`HostKeyOps`: the identity key, a derived key, a signature over a digest, each one SDK `brc100` frame answered at once). The door's BRC-104 check asks only the sender's derived key and verifies the signature itself (`verifySignature`); the auth module's handshake and reply sign with `createSignature` |
 
 ## What is not the same, or not here

@@ -468,7 +468,7 @@ pub fn main() u8 {
 fn start(a: std.mem.Allocator, class: []const u8, arr: Value, req: Value, path: []const u8, body: ?[]const u8) u8 {
     if (eql(u8, class, "handle")) {
         // Design 2c: a visible run count — a body "counted", or the path /submitcounted (its body a
-        // BEEF chain.beef takes), says so on stderr (the step's line).
+        // BEEF kernel.beef takes), says so on stderr (the step's line).
         const counted_body = if (body) |bd| eql(u8, bd, "counted") else false;
         if (counted_body or eql(u8, path, "/submitcounted")) {
             std.Io.File.stderr().writeStreamingAll(io(), "counted-run") catch {};
