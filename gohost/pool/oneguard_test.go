@@ -853,3 +853,139 @@ func TestRunsFromFirstStepAlone(t *testing.T) {
 		})
 	})
 }
+
+// One step at a time (plan-ka-onestep 4): a request is not behind another's handler. A's COMMIT job
+// returns with A's thread due (no answer: its handler has not run); B's COMMIT job then lands while
+// A's handler is still not run. The due service's calls (runDue), each a job of its own, run both
+// handlers, A's first (its thread told first); both are answered; each thread has its commit step
+// and its handler's step, once.
+func TestRequestNotBehindHandler(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			p, _ := newPool(t, e, s, Config{})
+			makeInstance(t, p, "a")
+			if err := runDue(p, "a"); err != nil {
+				t.Fatal(err)
+			}
+			x, y := request("/ping", []byte("A")), request("/ping", []byte("B"))
+			ca, err := commitOn(t, p, "a", x, checkOn(t, p, "a", x))
+			if err != nil || committed(ca) == nil || ca.Reruns != 0 {
+				t.Fatalf("A: %+v %v", ca, err)
+			}
+			ta := threadOf(ca)
+			if a := answerOf(t, p, "a", ta)["answer"]; a != nil {
+				t.Fatalf("A answered at its COMMIT: %v", a)
+			}
+			cb, err := commitOn(t, p, "a", y, checkOn(t, p, "a", y))
+			if err != nil || committed(cb) == nil || cb.Reruns != 0 {
+				t.Fatalf("B: %+v %v", cb, err)
+			}
+			tb := threadOf(cb)
+			for _, th := range []cid.Cid{ta, tb} {
+				if a := answerOf(t, p, "a", th)["answer"]; a != nil {
+					t.Fatalf("%s answered before the due service ran: %v", th, a)
+				}
+			}
+			if err := runDue(p, "a"); err != nil {
+				t.Fatal(err)
+			}
+			for _, th := range []cid.Cid{ta, tb} {
+				if a, _ := answerOf(t, p, "a", th)["answer"].(map[string]any); a["status"] != int64(200) {
+					t.Fatalf("%s: %v", th, a)
+				}
+				wantOneThread(t, p, "a", th)
+			}
+			// A's handler step first: its tick before B's.
+			if ha, hb := handlerTick(t, p, "a", ta), handlerTick(t, p, "a", tb); ha >= hb {
+				t.Fatalf("handler steps at ticks A %d, B %d", ha, hb)
+			}
+		})
+	})
+}
+
+// handlerTick: the tick of thread th's second own step (its handler's, after its commit step).
+func handlerTick(t testing.TB, p *Pool, h string, th cid.Cid) int64 {
+	t.Helper()
+	var ticks []int64
+	if err := p.View(context.Background(), h, func(c *Call) error {
+		for _, x := range ok(t)(c.Op("events", map[string]any{"name": ThreadFacts + th.String()})).([]any) {
+			v := asMap(t, asMap(t, x)["version"])
+			if v["i"] == int64(0) {
+				ticks = append(ticks, v["tick"].(int64))
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ticks) != 2 {
+		t.Fatalf("thread %s: %d steps", th, len(ticks))
+	}
+	return ticks[1]
+}
+
+// One step at a time, two writers on one store with no shared queue (below): two /spend are
+// admitted; on two writers opened at the same position, B's handler's due call reads next/spent
+// absent, and A's handler's due call lands before B's write (next/spent written, 200); B's write is
+// refused because a read it holds changed (the due batch opens before the step runs: the step's reads are held at its
+// write) — not by any queue. The kernel runs that one call again on the store as it holds it: B
+// answers 409 {code: ERR_SPENT}. next/spent written once; each thread's handler step once.
+func TestSpendRaceTwoWriters(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			ws := &watched{Engine: s}
+			p, _ := newPool(t, e, ws, Config{})
+			makeInstanceWith(t, p, "a", guardRows)
+			if err := runDue(p, "a"); err != nil {
+				t.Fatal(err)
+			}
+			x, y := request("/spend", []byte("x")), request("/spend", []byte("y"))
+			cx, err := commitOn(t, p, "a", x, checkOn(t, p, "a", x))
+			if err != nil || committed(cx) == nil {
+				t.Fatalf("%+v %v", cx, err)
+			}
+			cy, err := commitOn(t, p, "a", y, checkOn(t, p, "a", y))
+			if err != nil || committed(cy) == nil || cy.Reruns != 0 {
+				t.Fatalf("%+v %v", cy, err)
+			}
+			tx, ty := threadOf(cx), threadOf(cy)
+			below(t, p, "a", func(ca *call, _ *Writer) {
+				below(t, p, "a", func(cb *call, _ *Writer) {
+					// B's handler step runs on cb and reads next/spent absent; just before its write,
+					// A's handler's due call lands on ca (writes next/spent).
+					from := ws.count()
+					fired := false
+					ws.setBefore(func(set string) {
+						if set != "a" || fired {
+							return
+						}
+						fired = true
+						if d := dueW(t, ca, tx); d["stepped"] != true || d["state"] != "finished" {
+							t.Fatalf("A's handler: %v", d)
+						}
+					})
+					if d := dueW(t, cb, ty); d["stepped"] != true || d["state"] != "finished" {
+						t.Fatalf("B's handler: %v", d)
+					}
+					ws.setBefore(nil)
+					// A's write; B's, refused on its read of next/spent; B's again, landed.
+					cs := ws.since(from)
+					if len(cs) != 3 || cs[0].err != nil || cs[2].err != nil {
+						t.Fatalf("%d commits, want 3 (A's, B's refused, B's again): %+v", len(cs), cs)
+					}
+					refusedOn(t, cs[1].err, "next/spent")
+				})
+			})
+			if a, _ := answerOf(t, p, "a", tx)["answer"].(map[string]any); a["status"] != int64(200) {
+				t.Fatalf("x: %v", a)
+			}
+			ay, _ := answerOf(t, p, "a", ty)["answer"].(map[string]any)
+			if ay["status"] != int64(409) || asMap(t, mustDecode(t, ay["body"].([]byte)))["code"] != "ERR_SPENT" {
+				t.Fatalf("y: %v", ay)
+			}
+			spentOnce(t, p, "a")
+			wantOneThread(t, p, "a", tx)
+			wantOneThread(t, p, "a", ty)
+		})
+	})
+}
