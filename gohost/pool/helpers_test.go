@@ -711,8 +711,8 @@ type faultyStore struct {
 	moving bool
 }
 
-// Begin: every batch is a write (stage S2: write 2 moves no pointer; its guard is the latest
-// kernel/step, held) — each is counted at its commit.
+// Begin: every batch is a write (a due write moves no pointer; it settles a step) — each is counted
+// at its commit.
 func (s *faultyStore) Begin() error { s.moving = true; return s.Store.Begin() }
 
 func (s *faultyStore) Commit() error {
@@ -728,7 +728,8 @@ func (s *faultyStore) Commit() error {
 	return s.Store.Commit()
 }
 
-// Hold and Chain: store.Conditional, passed on (a CHECK's reads are its commit's conditions).
+// Step, Hold and Chain: store.Conditional, passed on (what a write and its CHECK read are its
+// commit's conditions).
 func (s *faultyStore) Step(st store.Step) error { return s.Store.(store.Conditional).Step(st) }
 
 func (s *faultyStore) Hold(rs ...store.Range) error {

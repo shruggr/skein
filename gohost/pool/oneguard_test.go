@@ -20,9 +20,9 @@ import (
 )
 
 // One guard (design-agreed-2026-12-05 section 2b-2; plan-one-guard.md G1-G3): what a check read —
-// the instance's own keys, noted by the host as another source's are — is its commit's condition;
-// the `log` pointer is the slot; the latest kernel/step held by every write. Different reads do not
-// conflict.
+// the instance's own keys, noted by the host as another source's are — is its commit's condition,
+// as is what the write itself reads (kernel-app stage 3 B.7); the `log` pointer is the slot.
+// Different reads do not conflict.
 
 // guardRows: the test instance's rows and the kernel operations, roles and checks these tests need.
 var guardRows = append(append([]any{}, rows...),
