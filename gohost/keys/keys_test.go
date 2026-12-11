@@ -653,3 +653,41 @@ func TestCallTheSevenOnly(t *testing.T) {
 	}
 	wantRefused(t, "an empty frame", got)
 }
+
+// Wallet: a host service's go-sdk wallet over the instance's key (its own key per handle, or the shared
+// name's), with or without a signer; its signature is the one the signer makes over the same key.
+func TestWalletForHostServices(t *testing.T) {
+	ctx := context.Background()
+	m := key(t, "11")
+	for _, name := range []string{"", "exchange"} {
+		for _, sg := range []*signer.Signer{testSigner(t), nil} {
+			k, err := Master(m, name, 0, sg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w, err := k.Wallet("ov")
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+			if err != nil || !bytes.Equal(id.PublicKey.Compressed(), identity(t, k, "ov")) {
+				t.Fatalf("name %q: the wallet's identity %v %v", name, id, err)
+			}
+			args := wallet.CreateSignatureArgs{EncryptionArgs: wallet.EncryptionArgs{ProtocolID: wallet.Protocol{SecurityLevel: 2, Protocol: "a host service"}, KeyID: "1", Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeAnyone}}, Data: []byte("beat")}
+			s, err := w.CreateSignature(ctx, args, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sg == nil {
+				continue
+			}
+			got, err := client(k, "ov").CreateSignature(ctx, args, "")
+			if err != nil || !bytes.Equal(got.Signature.Serialize(), s.Signature.Serialize()) {
+				t.Fatalf("name %q: the signer's signature differs: %v", name, err)
+			}
+		}
+	}
+	if _, err := mkKeys(t, m, "", 0).Wallet(""); err == nil {
+		t.Fatal("a bad handle: want an error")
+	}
+}

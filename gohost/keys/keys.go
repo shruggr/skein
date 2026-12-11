@@ -25,6 +25,9 @@
 // host service's secret (the broadcaster's callback token, follow-up D) is ServiceHMAC: go-sdk's wallet
 // HMAC under the same host's key and provider protocol.
 //
+// A host service that needs a go-sdk wallet object for go-sdk's own code takes the instance's from
+// Wallet (a ProtoWallet over the instance's key); the kernel's calls never go there.
+//
 // Not here: BRC-103/104
 // handshakes and sessions, reading settings, the dag-cbor wrap of the kernel's `wallet` request
 // (the engine's import), and the gate on a program's call codes (the kernel's `sign_calls`).
@@ -162,6 +165,18 @@ func (k *Keys) Identity(handle string) ([]byte, error) {
 		return nil, err
 	}
 	return ik.PubKey().Compressed(), nil
+}
+
+// Wallet: a go-sdk ProtoWallet over the instance's key, for a HOST SERVICE that needs a go-sdk wallet
+// object for go-sdk's own code (BRC-103: skein-messagebox's live socket, skein-overlay's signed beats),
+// as gohost/auth keeps go-sdk. The kernel's wallet calls never come here: they are answered only by
+// skein's signer (Call).
+func (k *Keys) Wallet(handle string) (wallet.Interface, error) {
+	ik, err := k.key(handle)
+	if err != nil {
+		return nil, err
+	}
+	return wallet.NewCompletedProtoWallet(ik)
 }
 
 // Call answers the kernel's key work (its `wallet` request; pool.Config.Wallet): one BRC-100 request
