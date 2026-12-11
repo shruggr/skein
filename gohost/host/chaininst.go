@@ -12,7 +12,7 @@ package host
 // claims it is root — the host instance's root and claim exactly. The one difference: the make grants
 // chain.status to the broadcaster's own service key (keys.Keys.ServiceWallet(BroadcastKeyID): the
 // provider derivation, key ID `broadcast`). Root grants the role to other keys with /kernel/grant. A
-// later start runs it (its Recover). Made by hand from the same image, it is the same instance; the
+// later start runs it. Made by hand from the same image, it is the same instance; the
 // role is then root's to grant. The host app's create refuses the handle `chain`: the host makes it.
 
 import (

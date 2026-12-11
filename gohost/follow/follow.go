@@ -34,8 +34,7 @@
 //
 // A told save is DONE (tell.Work.Done) when each delivery it asked for ended in a kernel answer
 // (taken, ERR_NOT_NEWER, any refusal) or was kept for an instance that does not run (tell.Work.Skip:
-// the instance's start delivers it), or dropped (no instance: removed). A host error and
-// ErrNotProcessed (the entry recorded, its processing the instance's next writer's) are NOT an end:
+// the instance's start delivers it), or dropped (no instance: removed). A host error is NOT an end:
 // the delivery is tried again after a back-off. So no delivery owed is missed: the fact's save has an
 // index entry in the same write, the service's progress never passes it until its deliveries ended,
 // and the kernel's `taken` makes any repeat a refused ERR_NOT_NEWER.
@@ -468,7 +467,7 @@ func (f *Follower) ended(ws []*tell.Work) {
 
 // deliver: the arrival through j's instance: CHECK, then COMMIT, in one job, again until the kernel
 // answers that no version is newer. → the kernel's refusal code ("" at least one version taken and the
-// last answer ERR_NOT_NEWER); an error is the host's (tried again), ErrNotProcessed among them.
+// last answer ERR_NOT_NEWER); an error is the host's (tried again).
 func (f *Follower) deliver(handle string, j job) (string, error) {
 	var code string
 	taken := false
@@ -522,8 +521,6 @@ func (f *Follower) deliverOne(w *pool.Writer, j job) (string, error) {
 	}
 	cm, err := w.Commit(arrival, r)
 	if err != nil {
-		// ErrNotProcessed among them (plan 6h-3): the version is recorded taken and its processing is
-		// the instance's next writer's; newer versions are asked for by the next try, never left.
 		return "", err
 	}
 	if cm.Reply.Error != "" {

@@ -445,7 +445,7 @@ fn plainEntry(a: std.mem.Allocator, s: anytype, prev: *Value, n: *i64, body: []c
     return r.ok;
 }
 
-test "index (stage S2, design 2c): the two writes — write 1 an entry and its commit step, `log` moved to it; write 2 a step on its own, `log` unmoved; a reopened writer finds the latest step; a rollback drops a write" {
+test "index (stage S2, design 2c): the two writes — write 1 an entry and its commit step, `log` moved to it; a due write a step on its own, `log` unmoved; a reopened writer finds the latest step; a rollback drops a write" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -533,7 +533,7 @@ test "index (stage S2, the one guard): every write holds the latest `kernel/step
     defer wb.deinit();
     try std.testing.expect(try wb.load());
 
-    // A steps (a write 2: no entry).
+    // A steps (a due write: no entry).
     const sa = try step(a, wa.store(), t, e0, &.{});
     try wa.store().commit();
     const after_a = try keyDump(a, mem.backend());

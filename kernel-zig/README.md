@@ -26,12 +26,16 @@ signed request's `kernel/unique/<key>`, a ping's `kernel/taken/<source>/<fact>/<
 step); its conditions are what the check read — the instance's own keys exactly as another source's
 or the chain's, noted by the host and read again by the store's commit — one lost is `again`
 (store: check again), the slot taken first by another writer is `again` (slot: the same READY
-placed again, no check). Then WRITE 2 in the same turn: what the commit step left due runs — the
-handler's step, every step that sets off — saved on its own; the answer returned when the thread the
-entry opened has one. Every write holds THE ONE GUARD: the latest `kernel/step` it loaded is still
-the latest; a write refused by it wrote nothing, and the writer takes the stored position in and
-goes on. A write 2 that fails leaves the entry recorded and its processing due — ERR_NOT_PROCESSED —
-for the next writer.
+placed again, no check). The COMMIT ends there (kernel-app stage 3: ONE STEP PER WRITE): the commit
+step leaves its thread due, and the handler's step is a DUE CALL of its own — the `due` op, the
+thread named: the kernel runs its one next step in a write of its own, or answers that nothing is to
+do. A step that creates a thread or makes one due (a launch, a subscription's firing, the end of a
+thread another waits on) states that thread's own name `kernel/thread/<it>` among its facts, after
+its own (a MARKER, at a place > 0; a thread's own steps are its place-0 rows); the host's due
+service, told of each `kernel/thread/` fact, makes one due call per fact. Every write holds THE ONE
+GUARD: the latest `kernel/step` it loaded is still the latest; a write refused by it wrote nothing,
+and the writer takes the stored position in and goes on. A due call that fails writes nothing; the
+thread stays due and the call is made again.
 The row's handler runs directly — an app's
 class (the request's thread) or a kernel operation (objects, head, route, grant, claim, sign; reject only in the chain instance) that
 returns data. A kernel step (`kernel.<op>`, `kernel.genesis`, `kernel.commit`, `kernel.sign`) lists
@@ -392,11 +396,11 @@ Keys: numbers 8-byte big-endian with the sign bit flipped; binary CIDs (prefix-f
 concatenations split); strings uvarint-length-prefixed. The keys are a function of the log.
 
 **Commits.** Each write is one batch: its blocks, its index keys, the hold of the one guard (the
-latest `kernel/step` it loaded), and — write 1 only — the move of `log`, all or nothing. Write 1
-saves the entry with its commit step; write 2 saves what that left due. A crash between them leaves
-the commit step's processing due, which the next writer runs, in an ordinary write (same CIDs). An
-entry and its commit step are always saved together, so no entry of the log is ever without its
-steps. A kick works until nothing is due: the latest step does not end "continue now".
+latest `kernel/step` it loaded), and — a COMMIT only — the move of `log`, all or nothing. A COMMIT
+saves the entry with its commit step; each due call saves one step. A crash between them leaves the
+thread due: its `kernel/thread/<it>` fact stays told-not-done in the host's due service, which makes
+the call again at the next start, in an ordinary write (same CIDs). An entry and its commit step are
+always saved together, so no entry of the log is ever without its steps.
 
 **Older stores.** A store in any other format than this kernel's is refused; nothing is imported
 or migrated. There is no rebuild of the index from the log and no replay write.
@@ -652,7 +656,7 @@ still open them.
   when a program prints what an import told it or a step fails that way.
 - **Engine limits**: wasmtime's default wasm stack (512 KiB) and V8's differ,
   so a deep enough recursion overflows at a different depth.
-- **The drain's own crash lines** (`runtime: <stack>`) are not stack traces.
+- **A due call's own crash lines** (`runtime: <stack>`) are not stack traces.
 - **The store file** (#30): blocks and the state pointer, not sqlite.ts's
   tables; the explorer, `skein-dev` and `skein-host` read it
   (`src/runtime/index-store.ts`, which ignores the state record's `format`).

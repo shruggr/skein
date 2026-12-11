@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -87,6 +88,7 @@ type recorder struct {
 	mu   sync.Mutex
 	got  map[string][]store.Fact
 	each map[string][][]store.Fact // the same, save by save
+	told map[string]int            // runDue: how many of h's facts were told to the due calls
 }
 
 func (r *recorder) report(s store.Save) {
@@ -169,7 +171,8 @@ func doneOf(t testing.TB, p *Pool, h string, rec map[string]any) map[string]any 
 
 // stepInvariant (stage S2, ruling 8): on a view of h, kernel/step's ticks are 1..N with no gap;
 // every fact's tick has a step; each step's record is one block, under kernel/step and under
-// kernel/thread/<its thread> at the same version.
+// kernel/thread/<its thread> at the same version; a `kernel/thread/<X>` at a place > 0 is a marker:
+// its record X's opening.
 func stepInvariant(t testing.TB, p *Pool, h string) {
 	t.Helper()
 	rowsOf := func(c *Call, q map[string]any) []map[string]any {
@@ -200,8 +203,15 @@ func stepInvariant(t testing.TB, p *Pool, h string) {
 				if !strings.HasPrefix(name, "kernel/thread/") {
 					continue
 				}
+				if asMap(t, r["version"])["i"] != int64(0) {
+					// A marker (kernel-app stage 3): it names the thread, its record the thread's opening.
+					if id, _ := r["id"].(cid.Cid); "kernel/thread/"+id.String() != name {
+						t.Fatalf("%s at %v: not a marker of its thread (%v)", name, r["version"], r["id"])
+					}
+					continue
+				}
 				th, _ := asMap(t, r["record"])["thread"].(cid.Cid)
-				if asMap(t, r["version"])["i"] != int64(0) || r["id"] != st["id"] || "kernel/thread/"+th.String() != name {
+				if r["id"] != st["id"] || "kernel/thread/"+th.String() != name {
 					t.Fatalf("%s at %v: not its step's record (%v)", name, r["version"], st["id"])
 				}
 			}
@@ -212,11 +222,11 @@ func stepInvariant(t testing.TB, p *Pool, h string) {
 	}
 }
 
-// stepsIn: the threads' steps (`kernel/thread/<thread>`) among fs, in order.
+// stepsIn: the threads' steps (`kernel/thread/<thread>` at place 0: isStep) among fs, in order.
 func stepsIn(fs []store.Fact) []store.Fact {
 	var out []store.Fact
 	for _, f := range fs {
-		if strings.HasPrefix(f.Name, "kernel/thread/") {
+		if strings.HasPrefix(f.Name, "kernel/thread/") && isStep(f) {
 			out = append(out, f)
 		}
 	}
@@ -252,12 +262,19 @@ func threadOfFact(f store.Fact) cid.Cid {
 	return c
 }
 
-// factOf: the one fact of `thread` among fs (its name names it), and how many.
+// isStep: whether a `kernel/thread/` fact is a step of its thread (place 0 of its version: tick ‖ i);
+// one at a place > 0 is a marker naming the thread (kernel-app stage 3).
+func isStep(f store.Fact) bool {
+	return len(f.Version) == 16 && binary.BigEndian.Uint64(f.Version[8:]) == 1<<63
+}
+
+// factOf: the latest step of `thread` among fs (its name names it, at place 0: a marker naming it,
+// at a place > 0, is not its step), and how many.
 func factOf(fs []store.Fact, thread cid.Cid) (store.Fact, int) {
 	var got store.Fact
 	n := 0
 	for _, f := range fs {
-		if f.Name == "kernel/thread/"+thread.String() {
+		if f.Name == "kernel/thread/"+thread.String() && isStep(f) {
 			got = f
 			n++
 		}
@@ -275,8 +292,74 @@ func newPool(t testing.TB, e *kernel.Engine, s store.Engine, c Config) (*Pool, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { p.Close() })
+	recorders.Store(p, rec)
+	t.Cleanup(func() { p.Close(); recorders.Delete(p) })
 	return p, rec
+}
+
+// recorders: each test pool's recorder (newPool), for runDue.
+var recorders sync.Map
+
+// runDue: the host's due service, as a test drives it (kernel-app stage 3): each `kernel/thread/<T>`
+// fact of h reported since the last runDue, in the order saved, one Pool.Due for T each, until no
+// new one is reported. An error: the first due call that failed (the rest are not made).
+func runDue(p *Pool, h string) error {
+	v, _ := recorders.Load(p)
+	r := v.(*recorder)
+	for {
+		fs := r.of(h)
+		r.mu.Lock()
+		if r.told == nil {
+			r.told = map[string]int{}
+		}
+		from := r.told[h]
+		r.told[h] = len(fs)
+		r.mu.Unlock()
+		if from >= len(fs) {
+			return nil
+		}
+		for _, f := range fs[from:] {
+			th, ok := strings.CutPrefix(f.Name, "kernel/thread/")
+			if !ok {
+				continue
+			}
+			c, err := cid.Decode(th)
+			if err != nil {
+				return err
+			}
+			if _, err := p.Due(context.Background(), h, c); err != nil {
+				r.mu.Lock()
+				r.told[h] = from // told again by the next runDue
+				r.mu.Unlock()
+				return err
+			}
+		}
+	}
+}
+
+// answered: the answer of the thread c opened (its `answer` op's; its handler ran in the commit's
+// job).
+func answered(t testing.TB, p *Pool, h string, c Committed) map[string]any {
+	t.Helper()
+	th, isCID := committed(c)["thread"].(cid.Cid)
+	if !isCID {
+		t.Fatalf("no thread: %v", committed(c))
+	}
+	a, _ := answerOf(t, p, h, th)["answer"].(map[string]any)
+	return a
+}
+
+// answerOf: the `answer` op's {answer?} of thread on a view of h.
+func answerOf(t testing.TB, p *Pool, h string, thread cid.Cid) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := p.View(context.Background(), h, func(c *Call) error {
+		out = asMap(t, ok(t)(c.Op("answer", thread)))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 func readFile(t testing.TB, rel string) []byte {
@@ -334,7 +417,7 @@ var rows = []any{
 // progs: the program records' CIDs (the same in every instance: same content).
 type progs struct{ next, probe cid.Cid }
 
-// makeInstance: genesis of instance h through the pool (a Job), then its start (Recover).
+// makeInstance: genesis of instance h through the pool (a Job), then the due calls it leaves.
 func makeInstance(t testing.TB, p *Pool, h string) progs {
 	t.Helper()
 	return makeInstanceWith(t, p, h, rows)
@@ -362,9 +445,6 @@ func makeInstanceWith(t testing.TB, p *Pool, h string, rows []any) progs {
 		return nil
 	})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Recover(context.Background(), h); err != nil {
 		t.Fatal(err)
 	}
 	return ps

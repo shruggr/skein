@@ -283,19 +283,10 @@ func TestHostHandle(t *testing.T) {
 	}
 }
 
-// Design 2c: a COMMIT whose entry is recorded (write 1) and whose processing failed is accepted
-// (202, naming the entry), never "send it again"; one that recorded nothing stays 503.
-func TestFailedNotProcessed(t *testing.T) {
+// A COMMIT that recorded nothing is 503 (send it again).
+func TestFailedNotAppended(t *testing.T) {
 	f := New(Options{Log: slog.New(slog.NewTextHandler(new(bytes.Buffer), nil))})
-	h, _ := mh.Sum([]byte("an entry"), mh.SHA2_256, -1)
-	entry := cid.NewCidV1(cid.DagCBOR, h)
 	w := httptest.NewRecorder()
-	f.failed(w, t.Context(), "a", "the commit", &pool.NotProcessed{Entry: entry, Cause: "Store"})
-	var b map[string]any
-	if err := json.Unmarshal(w.Body.Bytes(), &b); err != nil || w.Code != http.StatusAccepted || b["entry"] != entry.String() {
-		t.Fatalf("%d %s %v", w.Code, w.Body, err)
-	}
-	w = httptest.NewRecorder()
 	f.failed(w, t.Context(), "a", "the commit", pool.ErrNotAppended)
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("%d %s", w.Code, w.Body)

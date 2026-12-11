@@ -20,6 +20,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/chain"
 	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/due"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/fuelwasm"
@@ -69,6 +70,7 @@ type world struct {
 	c       *chaintest.Chain
 	p       *pool.Pool
 	f       atomic.Pointer[Follower]
+	du      atomic.Pointer[due.Runner]
 	tl      atomic.Pointer[tell.Tool]
 	stopped sync.Map
 	pings   atomic.Int64
@@ -105,10 +107,13 @@ func newWorld(t *testing.T, s store.Engine) *world {
 
 func (w *world) isStopped(h string) bool { _, ok := w.stopped.Load(h); return ok }
 
-// close: the follower, then the tool, closed (as the host's stop).
+// close: the follower and the due service, then the tool, closed (as the host's stop).
 func (w *world) close() {
 	if f := w.f.Load(); f != nil {
 		f.Close()
+	}
+	if d := w.du.Load(); d != nil {
+		d.Stop()
 	}
 	if tl := w.tl.Load(); tl != nil {
 		tl.Close()
@@ -136,11 +141,13 @@ func (w *world) follower() *Follower {
 	w.reads = map[string]int{}
 	w.rmu.Unlock()
 	f.onRead = func(what string) { w.rmu.Lock(); w.reads[what]++; w.rmu.Unlock() }
-	tl, err := tell.New(tell.Config{Store: w.s, Stopped: w.isStopped}, f.Service())
+	d := due.New(w.p, nil)
+	tl, err := tell.New(tell.Config{Store: w.s, Stopped: w.isStopped}, f.Service(), d.Service())
 	if err != nil {
 		w.t.Fatal(err)
 	}
 	w.f.Store(f)
+	w.du.Store(d)
 	w.tl.Store(tl)
 	if err := tl.Start(); err != nil {
 		w.t.Fatal(err)
@@ -278,11 +285,11 @@ func (w *world) quiet() {
 		busy := len(f.queues) > 0 && !allIdle(f)
 		f.mu.Unlock()
 		n := w.pings.Load()
-		if !busy && n == last && w.tl.Load().Progress(Name) == w.s.Low() {
+		if !busy && n == last && w.tl.Load().Progress(Name) == w.s.Low() && w.tl.Load().Progress(due.Name) == w.s.Low() {
 			return
 		}
 		if time.Now().After(end) {
-			w.t.Fatalf("not quiet: busy %v, progress %d, Low %d", busy, w.tl.Load().Progress(Name), w.s.Low())
+			w.t.Fatalf("not quiet: busy %v, progress %d (due %d), Low %d", busy, w.tl.Load().Progress(Name), w.tl.Load().Progress(due.Name), w.s.Low())
 		}
 		last = n
 	}
@@ -927,9 +934,6 @@ func (w *world) bootTwo(h string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w.p.Recover(w.ctx, h); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // Two apps of one instance follow one fact, each with its own route: each statement is delivered to
@@ -973,9 +977,9 @@ func TestTwoAppsEachTakeEveryVersionOnce(t *testing.T) {
 	})
 }
 
-// A delivery whose COMMIT recorded its entry but whose processing failed (ErrNotProcessed) is not
-// ended: it is tried again; a newer version saved meanwhile is delivered too. Both versions are taken,
-// in order, each once.
+// A delivery whose COMMIT recorded its entry but whose handler's due call failed (its write refused)
+// is not lost: the due service makes the call again; a newer version saved meanwhile is delivered
+// too. Both versions are taken, in order, each once.
 func TestNotProcessedThenNewer(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
 		w := newWorld(t, s)
@@ -989,18 +993,13 @@ func TestNotProcessedThenNewer(t *testing.T) {
 		w.wantStatus("ts", a, "pending")
 		w.quiet()
 		name := chain.TxName(*a.TxID())
-		w.s.arm("ts", 1, 1) // the next COMMIT's write 1 lands, its write 2 fails
+		w.s.arm("ts", 1, 1) // the next COMMIT lands, the next write (its handler's due call) fails
 		fork := w.c.Height()
 		w.mine(a) // version 2
-		eventually(t, "ErrNotProcessed", func() bool {
-			w.plog.Lock()
-			defer w.plog.Unlock()
-			for _, err := range w.errs {
-				if errors.Is(err, pool.ErrNotProcessed) {
-					return true
-				}
-			}
-			return false
+		eventually(t, "the due call's write refused", func() bool {
+			w.s.mu.Lock()
+			defer w.s.mu.Unlock()
+			return w.s.fail == 0
 		})
 		w.c.Fork(fork) // version 3: reorged out
 		if _, err := w.svc.TakeHeaders(w.ctx, fork+1, [][]byte{w.c.Empty(), w.c.Empty()}); err != nil {

@@ -26,7 +26,7 @@ func TestCrashChild(t *testing.T) {
 }
 
 // A crash at each point of a creation (the boot is ONE write): a start finds either no instance (nothing
-// a later Create trips on: it makes it) or a whole one (made: Recover runs it, a Create is refused).
+// a later Create trips on: it makes it) or a whole one (made: its due calls run it, a Create is refused).
 func TestCrash(t *testing.T) {
 	if os.Getenv("H5_CRASH") != "" {
 		t.Skip("in the child")
@@ -37,7 +37,7 @@ func TestCrash(t *testing.T) {
 		made  bool // the set has a `log` pointer after the crash: a made instance
 	}{
 		{"put:ov1", false},     // the kernel writing the instance's blocks, before its one write
-		{"commit:ov1:1", true}, // after the one write (entry 0 and its processing)
+		{"commit:ov1:1", true}, // after the one write (entry 0 and its commit step)
 	} {
 		t.Run(c.point, func(t *testing.T) {
 			dir := t.TempDir()
@@ -58,10 +58,8 @@ func TestCrash(t *testing.T) {
 				t.Fatalf("made %v %v", made, err)
 			}
 			if c.made {
-				// the host program starts it: its Recover
-				if err := p.Recover(bg, "ov1"); err != nil {
-					t.Fatal(err)
-				}
+				// the host program starts it: its due service told what it owes
+				dueAll(t, p, "ov1")
 				if n := rows(t, p, "ov1"); n != 20 {
 					t.Errorf("%d rows", n)
 				}

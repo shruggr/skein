@@ -15,9 +15,9 @@ package host
 // (tell.Work.Skip). Every service is told of a stop and a start by a Go call (tell.Service.Instance,
 // through tell.Tool.Stopped and Started). Nothing is deleted.
 //
-// A start runs the instance's Recover when this process has not booted or recovered it, reads its apps
-// from its genesis (the heads `<app>/app`, one per installed app), and tells the tool (tell.Tool.Started):
-// each durable service owed work for it is fed the saves since the first it skipped for it.
+// A start reads the instance's apps from its genesis (the heads `<app>/app`, one per installed app),
+// and tells the tool (tell.Tool.Started): each durable service owed work for it is fed the saves since
+// the first it skipped for it — the due service among them (gohost/due: what its threads owe).
 
 import (
 	"context"
@@ -67,32 +67,17 @@ func (h *Host) setRunning(handle string, on bool, apps []string) {
 	}
 }
 
-// booted: the Maker made in (boot.Config.Booted): it runs now, with the apps of its boot, and has had
-// its start in this process. (A new instance is owed nothing: what its boot saved is told as every
-// save.)
+// booted: the Maker made in (boot.Config.Booted): it runs now, with the apps of its boot. (A new
+// instance is owed nothing: what its boot saved is told as every save.)
 func (h *Host) booted(in boot.Instance) {
 	h.runMu.Lock()
 	h.running[in.Handle] = in.Apps
-	h.started[in.Handle] = true
 	h.runMu.Unlock()
 }
 
-// run: handle running: its Recover when this process has not had its start, its apps read from its
-// genesis. A failure leaves it not running.
+// run: handle running, its apps read from its genesis. A failure leaves it not running.
 func (h *Host) run(ctx context.Context, handle string) error {
-	h.runMu.Lock()
-	started := h.started[handle]
-	h.runMu.Unlock()
 	h.setRunning(handle, true, nil) // the pool runs nothing on a handle not running
-	if !started {
-		if err := h.p.Recover(ctx, handle); err != nil {
-			h.setRunning(handle, false, nil)
-			return fmt.Errorf("recovering %s: %w", handle, err)
-		}
-		h.runMu.Lock()
-		h.started[handle] = true
-		h.runMu.Unlock()
-	}
 	apps, err := h.appsOf(ctx, handle)
 	if err != nil {
 		h.setRunning(handle, false, nil)
@@ -166,7 +151,7 @@ func (h *Host) StopInstance(ctx context.Context, handle string) error {
 }
 
 // StartInstance: handle run (see the file comment); starting a running one changes nothing. An unknown
-// handle: boot.ErrNoInstance. A Recover that fails leaves it stopped.
+// handle: boot.ErrNoInstance. A run that fails leaves it stopped.
 func (h *Host) StartInstance(ctx context.Context, handle string) error {
 	h.stateOp.Lock()
 	defer h.stateOp.Unlock()

@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 
 	"github.com/ipfs/go-cid"
+	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store"
 )
@@ -45,24 +46,7 @@ var (
 	// ErrNotAppended: a COMMIT failed with nothing of it in the log (K2 ERR_NOT_APPENDED; the writer
 	// made fresh); the READY may be sent again.
 	ErrNotAppended = errors.New("pool: the commit was not appended")
-	// ErrNotProcessed: a COMMIT whose entry IS in the log (its write 1 saved) and whose processing
-	// (write 2) failed (K ERR_NOT_PROCESSED; design 2c): never committed again; the instance's next
-	// writer processes it (the next job's COMMIT kicks first; Recover at a start). *NotProcessed
-	// names the entry.
-	ErrNotProcessed = errors.New("pool: the commit is recorded and not yet processed")
 )
-
-// NotProcessed: an ErrNotProcessed naming the entry recorded.
-type NotProcessed struct {
-	Entry cid.Cid
-	Cause string
-}
-
-func (e *NotProcessed) Error() string {
-	return fmt.Sprintf("%v: entry %s: %s", ErrNotProcessed, e.Entry, e.Cause)
-}
-
-func (e *NotProcessed) Is(target error) bool { return target == ErrNotProcessed }
 
 // Config of a Pool. Engine and Store are required.
 type Config struct {
@@ -83,8 +67,8 @@ type Config struct {
 	// Log: `say` lines (Debug), discards (Warn). Nil: slog.Default().
 	Log *slog.Logger
 	// Stopped: whether the host does not run the instance handle (BUILD-host H5: the host's own
-	// knowledge, not the instance's). A top-level call for such a handle — View, Job, Recover,
-	// Rebuild — runs nothing and answers ErrStopped; calls already running finish. Boot does not ask
+	// knowledge, not the instance's). A top-level call for such a handle — View, Job, Due —
+	// runs nothing and answers ErrStopped; calls already running finish. Boot does not ask
 	// it (the set it writes is not an instance yet). Called on every such call: it must be cheap and
 	// must not call the pool. Nil: none is stopped.
 	Stopped func(handle string) bool
@@ -257,22 +241,31 @@ func (p *Pool) View(ctx context.Context, handle string, fn func(c *Call) error) 
 	return p.with(ctx, handle, false, p.openView(handle), func(c *call) error { return fn(&Call{c}) })
 }
 
+// ThreadFacts: the names of a thread's steps and markers, `kernel/thread/<thread, base32>`: a saved
+// one owes its thread a due call (kernel-app stage 3).
+const ThreadFacts = "kernel/thread/"
+
 // Job runs fn on handle's commit queue — after every job of handle queued before it, one at a
-// time — on a kernel opened as handle's WRITER; then closes it and gives it back. fn must not call
-// the pool: finish a view, then commit.
+// time — on a kernel opened as handle's WRITER; then what fn's writes set off (each its due call,
+// followOn); then closes it and gives it back. fn must not call the pool: finish a view, then commit.
 func (p *Pool) Job(ctx context.Context, handle string, fn func(w *Writer) error) error {
 	open := p.openWriter(handle)
 	return p.job(ctx, handle, true, open, func(c *call) error {
 		c.reopen = open
-		return fn(&Writer{c})
+		err := fn(&Writer{c})
+		c.followOn()
+		return err
 	})
 }
 
-// Boot: skein_boot into handle's set (it must be empty), on handle's queue. src holds the files as
-// git blob objects; args the dag-cbor arguments (A6). The answer's dag-cbor ({entry, genesis, tree,
-// apps} | {need}); a rule's refusal is a *kernel.Refusal. A booted instance has had its
-// start: no Recover for it in this process. Config.Stopped is not asked: it is of made instances,
-// and the set Boot writes is empty (the kernel refuses any other).
+// Boot: skein_boot into handle's set (it must be empty), on handle's queue, then in the same job the
+// due call for the genesis's thread and what it sets off (kernel-app stage 3: the boot ends at the
+// genesis's commit step; its step makes the instance). src holds the files as git blob objects; args
+// the dag-cbor arguments (A6). The
+// answer's dag-cbor ({entry, genesis, thread, tree, apps} | {need}); a rule's refusal is a
+// *kernel.Refusal; the genesis's step not ending done, an error (the kernel's NotProcessed).
+// Config.Stopped is not asked: it is of made instances, and the set Boot writes is empty (the
+// kernel refuses any other).
 func (p *Pool) Boot(ctx context.Context, handle string, src store.Store, args []byte) ([]byte, error) {
 	var out []byte
 	none := func(*call) error { return nil }
@@ -286,6 +279,57 @@ func (p *Pool) Boot(ctx context.Context, handle string, src store.Store, args []
 		}
 		b, err := c.k.Boot(src, dst, args, c.peers())
 		out = b
+		if err != nil {
+			return err
+		}
+		m, err := dagcbor.Map(out)
+		if err != nil {
+			return err
+		}
+		g, ok := m["thread"].(cid.Cid)
+		if !ok {
+			return nil // {need}: nothing was written
+		}
+		open := p.openWriter(handle)
+		if err := open(c); err != nil {
+			return err
+		}
+		c.reopen = open
+		d, err := c.due(g, false)
+		if err != nil {
+			return fmt.Errorf("pool: boot %s: the genesis's step: %w", handle, err)
+		}
+		c.followOn()
+		if d.State != "finished" {
+			return fmt.Errorf("pool: boot %s: NotProcessed: the genesis's thread is %s", handle, d.State)
+		}
+		return nil
+	})
+	return out, err
+}
+
+// DueOut: what a due call did — Stepped: the thread ran its one next step (one write); else it was
+// not due and nothing was written — and the thread's state after it (the `answer` op's states:
+// new, waiting, finished, errored).
+type DueOut struct {
+	Stepped bool
+	State   string
+}
+
+// Due: the due call for thread on handle's queue (kernel-app stage 3; the kernel's `due` op): the
+// thread runs its one next step, in a write of its own, when it is due; else nothing is written; then
+// in the same job what that step set off (followOn). The kernel decides; a repeat is nothing. The
+// host's due service makes it once per told `kernel/thread/<T>` fact (most already made by the job
+// that stated it: those answer nothing). A failed write: an error (the writer made fresh); the call
+// may be made again.
+func (p *Pool) Due(ctx context.Context, handle string, thread cid.Cid) (DueOut, error) {
+	var out DueOut
+	open := p.openWriter(handle)
+	err := p.job(ctx, handle, true, open, func(c *call) error {
+		c.reopen = open
+		var err error
+		out, err = c.due(thread, false)
+		c.followOn()
 		return err
 	})
 	return out, err
@@ -329,22 +373,6 @@ func (p *Pool) Exclusive(ctx context.Context, handle string, fn func() error) er
 	}
 	defer p.release(handle)
 	return fn()
-}
-
-// Recover: skein_start for handle on its queue — once per instance per process, before anything
-// else is served (the host's start calls it for every instance). Resting threads whose
-// first step never ended are resumed and leftover entries processed.
-func (p *Pool) Recover(ctx context.Context, handle string) error {
-	return p.job(ctx, handle, true, p.openWriter(handle), func(c *call) error {
-		r, err := c.frame(false, c.k.Start)
-		if err != nil {
-			return err
-		}
-		if r.Error != "" {
-			return fmt.Errorf("pool: start %s: %s", handle, r.Error)
-		}
-		return nil
-	})
 }
 
 // job: body on handle's commit queue, on a kernel opened by open; stoppable: refused (ErrStopped)

@@ -692,14 +692,39 @@ func (e *env) check(h string, beef []byte) checked {
 	return x
 }
 
-// commitChecked: its COMMIT in a job of h.
+// commitChecked: its COMMIT in a job of h (the handler's step, and what it sets off, run in the same
+// job: kernel-app stage 3). The thread's answer, read as the front reads it (`answer`), is put in the
+// committed map's `answer` for the tests' reading.
 func (e *env) commitChecked(h string, x checked) (pool.Committed, error) {
 	var out pool.Committed
 	err := e.p.Job(e.ctx, h, func(w *pool.Writer) (err error) {
 		out, err = w.Commit(x.arrival, x.reply)
 		return err
 	})
-	return out, err
+	if err != nil {
+		return out, err
+	}
+	com, _ := answerOf(out.Reply)
+	if com == nil {
+		return out, nil
+	}
+	if th, ok := com["thread"].(cid.Cid); ok {
+		if err := e.p.View(e.ctx, h, func(c *pool.Call) error {
+			r, err := c.Op("answer", th)
+			if err != nil || r.Error != "" {
+				return fmt.Errorf("answer: %v %s", err, r.Error)
+			}
+			m, err := dagcbor.Map(r.OK)
+			if a, has := m["answer"]; has {
+				com["answer"] = a
+			}
+			return err
+		}); err != nil {
+			return out, err
+		}
+		out.Reply.OK = dagcbor.MustEncode(map[string]any{"committed": com})
+	}
+	return out, nil
 }
 
 // answerOf: an answer's {committed} and {refused}.

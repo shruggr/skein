@@ -112,7 +112,7 @@ func TestJoin(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			ans := asMap(t, committed(ca)["answer"])
+			ans := answered(t, p, "ts", ca)
 			if ans["status"] != int64(200) {
 				t.Fatalf("%v", ans)
 			}

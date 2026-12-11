@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/ipfs/go-cid"
+
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/store"
@@ -22,6 +23,9 @@ type call struct {
 	done   bool
 	reopen func(*call) error // a writer's open, for a fresh writer after a failed save
 	join   *joined           // a writer's store id (openWriter)
+	// owed: the threads this job's saved writes stated `kernel/thread/<T>` for, not yet given their
+	// due call (followOn), first in first out.
+	owed []cid.Cid
 }
 
 // peers: what the kernel reaches while this call runs. Notify: `say` logged (`panic` kills the
@@ -83,6 +87,47 @@ func (c *call) fresh() error {
 	return c.reopen(c)
 }
 
+// due: the kernel's `due` op for thread on this writer: its one next step in a write of its own,
+// when it is due; else nothing written. always: as frame's. A failed write: an error, the writer made
+// fresh.
+func (c *call) due(thread cid.Cid, always bool) (DueOut, error) {
+	var out DueOut
+	r, err := c.frame(always, func() (kernel.Reply, error) { return c.k.Op("due", thread) })
+	if err != nil {
+		return out, err
+	}
+	if r.Failed != nil {
+		return out, errors.Join(fmt.Errorf("pool: a due call failed with %q: %s", r.Failed.Code, r.Error), c.fresh())
+	}
+	if r.Error != "" {
+		return out, fmt.Errorf("pool: due: %s", r.Error)
+	}
+	m, err := dagcbor.Map(r.OK)
+	if err != nil {
+		return out, err
+	}
+	out.Stepped, _ = m["stepped"].(bool)
+	out.State, _ = m["state"].(string)
+	return out, nil
+}
+
+// followOn: the rest of the job's arrival (the stock host runs an instance single file,
+// design-agreed-2026-12-05 2c): a due call for each thread the job's saved writes stated
+// `kernel/thread/<T>` for, in the order stated, and for what those calls' writes state in turn,
+// until none is owed — before the instance's next job. A due call that fails ends it (logged; the
+// writer made fresh): the host's due service, told the same facts, makes the calls again.
+func (c *call) followOn() {
+	for len(c.owed) > 0 && c.k != nil && !c.done {
+		t := c.owed[0]
+		c.owed = c.owed[1:]
+		if _, err := c.due(t, true); err != nil {
+			c.owed = nil
+			c.p.log.Warn("pool: a due call in the job failed (the due service makes it again)", "handle", c.handle, "thread", t, "err", err)
+			return
+		}
+	}
+}
+
 // ------------------------------------------------------------------ Call: a view
 
 // Call: a kernel opened as a VIEW, valid only inside the function it was given to.
@@ -117,11 +162,12 @@ func (w *Writer) Check(arrival any) (kernel.Reply, error) {
 	return w.c.frame(false, func() (kernel.Reply, error) { return w.c.k.Check(arrival) })
 }
 
-// Op: a skein_call op other than commit, start, drain (those are Commit's and Recover's).
+// Op: a skein_call op other than commit and due (those are Commit's and Pool.Due's). What an op's
+// write states `kernel/thread/<T>` for is given its due calls at the end of the job (Pool.Job).
 func (w *Writer) Op(op string, val any) (kernel.Reply, error) {
 	switch op {
-	case "commit", "start", "drain":
-		return kernel.Reply{}, fmt.Errorf("pool: Writer.Op(%q): not here (Commit, Recover)", op)
+	case "commit", "due":
+		return kernel.Reply{}, fmt.Errorf("pool: Writer.Op(%q): not here (Commit, Pool.Due)", op)
 	}
 	return w.c.frame(false, func() (kernel.Reply, error) { return w.c.k.Op(op, val) })
 }
@@ -157,11 +203,17 @@ var ErrContended = fmt.Errorf("%w: the store kept changing under it", ErrNotAppe
 // condition lost) — the CHECK runs again on arrival HERE, inside this writer's turn, and its answer
 // is the truth: a refusal is what the caller gets, a READY is committed; kind "slot" (another writer
 // saved an entry first; the kernel took in the new position) — the same READY is committed again,
-// no CHECK. Together at most MaxReruns times (then ErrContended). A COMMIT saves its entry alone
-// (write 1), then processes it (write 2; design 2c). Write 1 failing otherwise writes nothing:
-// ERR_NOT_APPENDED (ErrNotAppended; the writer made fresh). Write 2 failing: the entry is recorded —
-// a *NotProcessed, never committed again.
+// no CHECK. Together at most MaxReruns times (then ErrContended). A COMMIT saves its entry with its
+// commit step, one write; that write failing otherwise writes nothing: ERR_NOT_APPENDED
+// (ErrNotAppended; the writer made fresh). Then, in this job, what it set off (kernel-app stage 3:
+// the handler's step and what that sets off, each its own due call: followOn), before Commit returns.
 func (w *Writer) Commit(arrival any, checked kernel.Reply) (Committed, error) {
+	out, err := w.commitAll(arrival, checked)
+	w.c.followOn()
+	return out, err
+}
+
+func (w *Writer) commitAll(arrival any, checked kernel.Reply) (Committed, error) {
 	ready, err := readyIn(checked)
 	if err != nil {
 		return Committed{}, err
@@ -203,18 +255,6 @@ func (w *Writer) Commit(arrival any, checked kernel.Reply) (Committed, error) {
 	}
 }
 
-// notProcessed: a COMMIT's ERR_NOT_PROCESSED as a *NotProcessed; nil for any other answer.
-func notProcessed(r kernel.Reply) *NotProcessed {
-	if r.Failed == nil || r.Failed.Code != kernel.FailedNotProcessed {
-		return nil
-	}
-	e, err := cid.Cast(r.Failed.Entry)
-	if err != nil {
-		return &NotProcessed{Cause: fmt.Sprintf("%s (the entry named is not a CID: %v)", r.Error, err)}
-	}
-	return &NotProcessed{Entry: e, Cause: r.Error}
-}
-
 // readyIn: the READY of a CHECK's answer; an error when it answered anything else.
 func readyIn(checked kernel.Reply) (dagcbor.Raw, error) {
 	if checked.Error != "" {
@@ -247,8 +287,8 @@ func againOf(r kernel.Reply) string {
 	return k
 }
 
-// commit: one COMMIT of ready, reads the conditions of its write 1; ERR_NOT_PROCESSED (the entry
-// recorded) a *NotProcessed, ERR_NOT_APPENDED an ErrNotAppended — the writer made fresh either way.
+// commit: one COMMIT of ready, reads the conditions of its write; ERR_NOT_APPENDED an
+// ErrNotAppended — the writer made fresh.
 func (w *Writer) commit(ready dagcbor.Raw, reads []store.Range) (kernel.Reply, error) {
 	c := w.c
 	if c.reopen == nil {
@@ -259,9 +299,6 @@ func (w *Writer) commit(ready dagcbor.Raw, reads []store.Range) (kernel.Reply, e
 	c.join.reads = nil
 	if err != nil {
 		return kernel.Reply{}, err
-	}
-	if np := notProcessed(r); np != nil {
-		return kernel.Reply{}, errors.Join(np, c.fresh())
 	}
 	if r.Failed != nil && r.Failed.Code == kernel.FailedNotAppended {
 		return kernel.Reply{}, errors.Join(fmt.Errorf("%w: %s", ErrNotAppended, r.Error), c.fresh())

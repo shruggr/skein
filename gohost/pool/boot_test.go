@@ -79,7 +79,7 @@ func bootArgs(image []any, apps map[string]any, handle string) []byte {
 
 // Boot through the pool, on the handle's queue: the default image with the fixture app txstatus
 // (kernel-zig/test/call/txstatus), first the entry it needs, then made; a view and a job work on it
-// with no Recover; a second boot of the handle is refused.
+// with its genesis step run by the boot; a second boot of the handle is refused.
 func TestBoot(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {

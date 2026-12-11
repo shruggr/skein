@@ -3,7 +3,6 @@ package front
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"os"
@@ -20,6 +19,7 @@ import (
 	mh "github.com/multiformats/go-multihash"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/due"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/fuelwasm"
@@ -123,12 +123,13 @@ func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing, *ec.Priv
 	}
 	t.Cleanup(func() { p.Close() })
 	f := New(Options{Pool: p, Stopped: func(h string) bool { return h != "a" }, AnswerWait: 20 * time.Second, Log: quietLog()})
-	tl, err := tell.New(tell.Config{Store: s, Log: quietLog()}, f.Service())
+	d := due.New(p, quietLog())
+	tl, err := tell.New(tell.Config{Store: s, Log: quietLog()}, f.Service(), d.Service())
 	if err != nil {
 		t.Fatal(err)
 	}
 	tl.Start()
-	t.Cleanup(func() { tl.Close() })
+	t.Cleanup(func() { d.Stop(); tl.Close() })
 	wasm, err := os.ReadFile(filepath.Join("..", "..", "kernel-zig", "test", "call", "next.wasm"))
 	if err != nil {
 		t.Fatal(err)
@@ -159,10 +160,56 @@ func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing, *ec.Priv
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Recover(context.Background(), "a"); err != nil {
-		t.Fatal(err)
+	// The genesis's step ran in the append's job (kernel-app stage 3).
+	if answerOn(t, f, threadOfFirstStep(t, f))["answer"] == nil {
+		t.Fatal("the genesis's step did not run in its job")
 	}
 	return f, s, ik
+}
+
+// threadOfFirstStep: the thread of instance a's first step (the genesis's).
+func threadOfFirstStep(t *testing.T, f *Front) cid.Cid {
+	t.Helper()
+	var th cid.Cid
+	if err := f.o.Pool.View(context.Background(), "a", func(c *pool.Call) error {
+		r, err := c.Op("events", map[string]any{"name": "kernel/step", "limit": 1})
+		if err != nil || r.Error != "" {
+			t.Fatalf("events: %v %s", err, r.Error)
+		}
+		rows, _ := dagcbor.Decode(r.OK)
+		th, _ = rows.([]any)[0].(map[string]any)["record"].(map[string]any)["thread"].(cid.Cid)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return th
+}
+
+// answerOn: the `answer` op's {answer?} of thread on a view of a.
+func answerOn(t *testing.T, f *Front, thread cid.Cid) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := f.o.Pool.View(context.Background(), "a", func(c *pool.Call) error {
+		r, err := c.Op("answer", thread)
+		if err != nil || r.Error != "" {
+			t.Fatalf("answer: %v %s", err, r.Error)
+		}
+		out, err = dagcbor.Map(r.OK)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// until: f true within a while (the due service's work is its own goroutine's).
+func until(t *testing.T, what string, f func() bool) {
+	t.Helper()
+	for end := time.Now().Add(20 * time.Second); !f(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%s: not within 20s", what)
+		}
+	}
 }
 
 // commitOnly: CHECK and COMMIT of a request to path, as the front makes them, without the front's
@@ -251,7 +298,9 @@ func signingThread(t *testing.T, f *Front, ik *ec.PrivateKey) (cid.Cid, map[stri
 		t.Fatal(err)
 	}
 	cm := commitRecord(t, f, signedRecord(t, stranger, ik, "/sign-nowait", c.frame))
-	ans, _ := cm["answer"].(map[string]any)
+	th, _ := cm["thread"].(cid.Cid)
+	until(t, "/sign-nowait answered", func() bool { return answerOn(t, f, th)["answer"] != nil })
+	ans, _ := answerOn(t, f, th)["answer"].(map[string]any)
 	body, _ := ans["body"].([]byte)
 	m, err := dagcbor.Map(body)
 	st, _ := m["thread"].(cid.Cid)
@@ -364,25 +413,18 @@ func TestWaitThreadFact(t *testing.T) {
 	}
 }
 
-// The not-processed case (design 2c): a COMMIT whose entry was saved (write 1) and whose processing
-// failed (write 2) answers 202 naming the entry; the next request's COMMIT processes it first, and
-// its thread's handler step is stated then (no client waits on it).
+// A handler's due call that fails (kernel-app stage 3: its write refused) is made again by the due
+// service: the COMMIT landed, the client waits, and is answered once the call is made again; each
+// thread's steps stated once.
 func TestWaitNotProcessed(t *testing.T) {
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
 			f, s, _ := waitFrontOn(t, b)
 			s.mu.Lock()
-			s.skip, s.fail = 1, 1 // write 1 passes; write 2 fails
+			s.skip, s.fail = 1, 1 // the COMMIT passes; the handler's due call fails
 			s.mu.Unlock()
-			w := serve(f, "/ping")
-			var acc struct{ Status, Entry, Thread string }
-			if err := json.Unmarshal(w.Body.Bytes(), &acc); err != nil || w.Code != 202 || acc.Status != "accepted" || acc.Entry == "" || acc.Thread != "" {
+			if w := serve(f, "/ping"); w.Code != 200 {
 				t.Fatalf("%d %s", w.Code, w.Body)
-			}
-			// The next request is another request (another body): the same request again would be
-			// the leftover's thread (kernel-app stage 1), which this request's COMMIT processes.
-			if w := serveRecord(f, Record{Method: "POST", Path: "/ping", Body: []byte("next")}.value()); w.Code != 200 {
-				t.Fatalf("the next request: %d %s", w.Code, w.Body)
 			}
 			if err := f.o.Pool.View(context.Background(), "a", func(c *pool.Call) error {
 				r, err := c.Op("events", map[string]any{"prefix": ThreadFacts})
@@ -394,10 +436,10 @@ func TestWaitNotProcessed(t *testing.T) {
 				for _, x := range rows.([]any) {
 					by[x.(map[string]any)["name"].(string)]++
 				}
-				// the genesis's thread, the leftover's and the next request's: each its commit step
-				// and its handler's (kernel.genesis for the genesis)
-				if len(by) != 3 {
-					t.Fatalf("%v: want the genesis's, the leftover's and the next request's threads", by)
+				// the genesis's thread and the request's: each its commit step and its handler's
+				// (kernel.genesis for the genesis)
+				if len(by) != 2 {
+					t.Fatalf("%v: want the genesis's and the request's threads", by)
 				}
 				for name, n := range by {
 					if n != 2 {

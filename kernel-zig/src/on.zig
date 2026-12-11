@@ -17,8 +17,8 @@
 // have states nothing. The subscriptions to a name are one lookup: the names under
 // `kernel/on/<the fact name, hex>/`, each name's latest statement, those {on: true}, in the order of
 // those statements' versions — the order they were made (a repeat `on` keeps its place; `off` then
-// `on` comes last). A fact (the kernel's own `kernel/…` too, design 2e) steps each, the scheduler's one
-// launching path `launchFor`.
+// `on` comes last). A fact (the kernel's own `kernel/…` too, design 2e) starts each, the scheduler's one
+// path `fireMarks`: the stating step states each started thread's marker; it runs by its own due call.
 //
 // The step model: `on` always names a class (an empty one is refused); no thread rests on a
 // fact's name.
@@ -58,11 +58,12 @@ fn subOf(a: std.mem.Allocator, tail: []const u8) !Sub {
 }
 
 /// The subscriptions to `name` exactly: each name under `kernel/on/<name, hex>/` whose latest
-/// statement is {on: true}, in the order of those statements' versions.
-pub fn subscribers(a: std.mem.Allocator, s: Store, name: []const u8) ![]Sub {
+/// statement is {on: true} — `pending`, a step's own statements so far, included — in the order of
+/// those statements' versions.
+pub fn subscribersWith(a: std.mem.Allocator, s: Store, name: []const u8, pending: ?program.Pending) ![]Sub {
     const prefix = try logm.onFactsOf(a, name);
     var out = std.array_list.Managed(Sub).init(a);
-    for (try s.events(a, .{ .name = prefix, .prefix = true, .latest = true })) |r| {
+    for (try program.eventsRows(a, s, .{ .name = prefix, .prefix = true, .latest = true }, pending)) |r| {
         if (!try isOn(a, s, r.record)) continue;
         try out.append(try subOf(a, r.name[prefix.len..]));
     }

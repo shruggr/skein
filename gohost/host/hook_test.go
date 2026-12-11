@@ -171,7 +171,7 @@ func TestStockServices(t *testing.T) {
 					since := func() map[string]int {
 						by := map[string]int{}
 						for _, f := range rec.facts("sg", front.ThreadFacts) {
-							if ordered(f.Version[:8]) > tick {
+							if ordered(f.Version[:8]) > tick && ordered(f.Version[8:]) == 0 { // a step (a marker sits at a place > 0)
 								by[f.Name]++
 							}
 						}

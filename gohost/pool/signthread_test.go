@@ -45,9 +45,6 @@ func makeSigner(t testing.TB, p *Pool, h string, ik *ec.PrivateKey) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Recover(context.Background(), h); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // captured: a wallet wire that keeps the request frame go-sdk's client makes (and answers nothing).
@@ -103,7 +100,7 @@ func waitOnSigning(t testing.TB, p *Pool, h string, ik *ec.PrivateKey) (w map[st
 	t.Helper()
 	data := []byte("the waited-on bytes")
 	launched := commitSigned(t, p, h, signedTo(t, newKey(t), ik, "/sign-nowait", sigRequest(t, data)))
-	st = asMap(t, mustDecode(t, asMap(t, committed(launched)["answer"])["body"].([]byte)))["thread"].(cid.Cid)
+	st = asMap(t, mustDecode(t, answered(t, p, h, launched)["body"].([]byte)))["thread"].(cid.Cid)
 	w = committed(commitSigned(t, p, h, signedTo(t, newKey(t), ik, "/awaitthread", st.Bytes())))
 	if w["state"] != "waiting" {
 		t.Fatalf("the request on the signing thread: %v", w)
@@ -131,7 +128,7 @@ func TestSignTwoAnswersSecondReruns(t *testing.T) {
 			makeSigner(t, p, "a", ik)
 			data := []byte("the certificate's bytes")
 			launched := commitSigned(t, p, "a", signedTo(t, newKey(t), ik, "/sign-nowait", sigRequest(t, data)))
-			ans := asMap(t, committed(launched)["answer"])
+			ans := answered(t, p, "a", launched)
 			st := asMap(t, mustDecode(t, ans["body"].([]byte)))["thread"].(cid.Cid)
 			w, err := wallet.NewCompletedProtoWallet(ik)
 			if err != nil {

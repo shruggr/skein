@@ -45,13 +45,13 @@ func TestFlows(t *testing.T) {
 			}
 			before := logLen(t, p, "a")
 			c := commit(t, p, "a", "/c")
-			if committed(c)["answer"] == nil {
+			if answered(t, p, "a", c) == nil {
 				t.Fatalf("%+v", c)
 			}
 			if logLen(t, p, "a") != before+1 {
 				t.Fatal("one entry")
 			}
-			// An app's fact is saved and reported, in the commit's job; and every step (stage S2): /ping's
+			// An app's fact is saved and reported, by the handler's due call; and every step (stage S2): /ping's
 			// commit step and its handler's, each under kernel/thread/<its thread>, the latest its record
 			// ending done; the response read with the `answer` op.
 			pc := committed(commit(t, p, "a", "/ping"))
@@ -66,7 +66,7 @@ func TestFlows(t *testing.T) {
 			}
 			if err := p.View(context.Background(), "a", func(c *Call) error {
 				r := asMap(t, ok(t)(c.Op("answer", pc["thread"])))
-				if asMap(t, r["answer"])["status"] != asMap(t, pc["answer"])["status"] {
+				if asMap(t, r["answer"])["status"] == nil {
 					t.Fatalf("%v", r)
 				}
 				return nil
@@ -275,8 +275,8 @@ func TestPointerMovedPlacedAgain(t *testing.T) {
 			if committed(c) == nil || c.Placed != 1 || c.Reruns != 0 || logLen(t, p, "a") != before+2 {
 				t.Fatalf("%+v, log %d → %d", c, before, logLen(t, p, "a"))
 			}
-			// The pool's first write 1 was refused (the store's own compare), then placed again it wrote
-			// its entry (write 1) and its processing (write 2; design 2c).
+			// The pool's first COMMIT write was refused (the store's own compare), then placed again it
+			// wrote its entry (the COMMIT's write) and, in the same job, its handler's step (its due call).
 			if saves != 3 {
 				t.Fatalf("%d pointer-moving saves", saves)
 			}
@@ -317,7 +317,7 @@ func TestSlotLostEveryTime(t *testing.T) {
 	})
 }
 
-// A COMMIT's write 1 fails (a store error): nothing of it written or emitted, ERR_NOT_APPENDED
+// A COMMIT's write fails (a store error): nothing of it written or emitted, ERR_NOT_APPENDED
 // (ErrNotAppended; the writer made fresh, no second attempt); the instance goes on, the same READY
 // committed again lands once.
 func TestFailedWriteWritesNothing(t *testing.T) {
@@ -694,7 +694,7 @@ func TestClose(t *testing.T) {
 	})
 }
 
-// Writer.Op refuses the frames that are Commit's and Recover's; a Call or Writer kept past its fn
+// Writer.Op refuses the frames that are Commit's and Due's; a Call or Writer kept past its fn
 // answers ErrDone.
 func TestMisuse(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -702,7 +702,7 @@ func TestMisuse(t *testing.T) {
 		makeInstance(t, p, "a")
 		var kw *Writer
 		p.Job(context.Background(), "a", func(w *Writer) error {
-			for _, op := range []string{"commit", "start", "drain"} {
+			for _, op := range []string{"commit", "due"} {
 				if _, err := w.Op(op, nil); err == nil {
 					t.Errorf("Op(%q) allowed", op)
 				}
@@ -764,9 +764,9 @@ type countedView struct {
 
 func (v *countedView) Get(c []byte) ([]byte, bool, error) { v.n.Add(1); return v.View.Get(c) }
 
-// TestOpenReadsDoNotGrow (WP-K9): an empty Job (the writer open and close), a view's CHECK and a
-// Recover read the same number of blocks with 1 log entry and with 2,000 (within the log map's
-// depth): no open reads the whole log, no start reads every resting thread.
+// TestOpenReadsDoNotGrow (WP-K9): an empty Job (the writer open and close) and a view's CHECK read
+// the same number of blocks with 1 log entry and with 2,000 (within the log map's depth): no open
+// reads the whole log.
 func TestOpenReadsDoNotGrow(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		rc := &readCounter{Engine: mem.New()}
@@ -774,20 +774,16 @@ func TestOpenReadsDoNotGrow(t *testing.T) {
 		const h = "k9"
 		makeInstance(t, p, h)
 		ctx := context.Background()
-		reads := func() (job, view, recover int64) {
+		reads := func() (job, view int64) {
 			g := rc.gets.Load()
 			if err := p.Job(ctx, h, func(*Writer) error { return nil }); err != nil {
 				t.Fatal(err)
 			}
 			job, g = rc.gets.Load()-g, rc.gets.Load()
 			check(t, p, h, "/c")
-			view, g = rc.gets.Load()-g, rc.gets.Load()
-			if err := p.Recover(ctx, h); err != nil {
-				t.Fatal(err)
-			}
-			return job, view, rc.gets.Load() - g
+			return job, rc.gets.Load() - g
 		}
-		j0, v0, r0 := reads()
+		j0, v0 := reads()
 		err := p.Job(ctx, h, func(w *Writer) error {
 			for i := 0; i < 2000; i++ {
 				a := request("/ping", []byte(fmt.Sprint(bodies.Add(1)))) // each its own request
@@ -807,12 +803,12 @@ func TestOpenReadsDoNotGrow(t *testing.T) {
 		if n := logLen(t, p, h); n < 2000 {
 			t.Fatalf("log %d", n)
 		}
-		j1, v1, r1 := reads()
-		t.Logf("reads at 1 / 2,000 entries: job %d / %d, view CHECK %d / %d, Recover %d / %d", j0, j1, v0, v1, r0, r1)
+		j1, v1 := reads()
+		t.Logf("reads at 1 / 2,000 entries: job %d / %d, view CHECK %d / %d", j0, j1, v0, v1)
 		// The allowance is the maps' depth: from 1 entry to 2,000 each map a path crosses gains up to 2
-		// levels (the job: the log map; a CHECK: ~4 maps; a Recover: log, chains, resting, log again).
-		if j1 > j0+3 || v1 > v0+8 || r1 > r0+10 {
-			t.Fatalf("reads grew with the log: job %d → %d, view CHECK %d → %d, Recover %d → %d", j0, j1, v0, v1, r0, r1)
+		// levels (the job: the log map; a CHECK: ~4 maps).
+		if j1 > j0+3 || v1 > v0+8 {
+			t.Fatalf("reads grew with the log: job %d → %d, view CHECK %d → %d", j0, j1, v0, v1)
 		}
 	})
 }

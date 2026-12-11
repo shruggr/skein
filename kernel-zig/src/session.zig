@@ -3,9 +3,8 @@
 // the host's stores (skein_open, skein_open_view, skein_close); the kernel suite runs it natively over
 // an in-memory backend (runtime_test.zig).
 //
-// A WRITER is opened at the store's `log` pointer (index.zig): the genesis loaded, the runtime started
-// (skein_start, once per instance per host process: what the latest step leaves due runs at the first
-// kick). A VIEW is opened read-only
+// A WRITER is opened at the store's `log` pointer (index.zig): the genesis loaded (what is due runs by
+// the host's due calls, kernel-app stage 3). A VIEW is opened read-only
 // at the store's snapshot (the backend's): it answers reads and CHECK there and refuses every op that
 // writes. A store in an older format is refused, not read. A close frees the runtime and writes
 // nothing; the index is the caller's to drop (an open write dropped with it). What a kernel keeps across a close is only its
@@ -25,7 +24,7 @@ pub const Kind = enum { writer, view };
 pub const VIEW_WRITES_NOTHING = "a view writes nothing";
 
 /// The ops a view refuses (every other op is a read; skein-call ops and the exports that reach them).
-const view_refuses = [_][]const u8{ "commit", "start", "drain", "append", "put", "putblock" };
+const view_refuses = [_][]const u8{ "commit", "due", "append", "put", "putblock" };
 
 pub const Session = struct {
     gpa: std.mem.Allocator,
@@ -59,10 +58,7 @@ pub fn open(gpa: std.mem.Allocator, ix: *index.Index, r: *runner.Runner, peers: 
     if (ix.old_format) return .{ .refused = index.OLD_FORMAT_REFUSAL };
     const rt = try scheduler.Runtime.init(gpa, ix.store(), r, peers);
     errdefer rt.deinit();
-    if (kind == .writer) {
-        try rt.loadGenesis();
-        rt.started = true;
-    }
+    if (kind == .writer) try rt.loadGenesis();
     const s = try gpa.create(Session);
     s.* = .{ .gpa = gpa, .ix = ix, .rt = rt, .kind = kind };
     return .{ .ok = s };
@@ -76,6 +72,8 @@ pub const Answer = struct {
     entry: []const u8,
     /// The genesis record.
     genesis: []const u8,
+    /// The genesis's thread: its step, which makes the instance, is the host's due call for it.
+    thread: []const u8,
     /// The image's root git tree (the genesis `tree`).
     tree: []const u8,
     /// The installed apps' names, in install order.
@@ -96,10 +94,9 @@ pub const DST_NOT_EMPTY = "dst not empty: it has a log";
 /// checked first (boot_rules.plan, pure): a refusal or a need writes nothing. Then a writer session on
 /// `ix` (closed before this returns: nothing stays open), the blobs copied from `src`, the plan's other
 /// blocks put, entry 0 appended as the `append` op does (appendGenesis: WRITE 1, the blobs, the blocks,
-/// entry 0 and the step that commits it) and processed as the `start` op does (start, then kick: WRITE 2,
-/// the genesis's own step). A failure is an error (the store's, or error.PointerMoved under WP-K2,
-/// error.SourceChanged, error.NotAppended, error.NotProcessed): the write it struck is rolled back
-/// (one in write 2 leaves entry 0 and its commit step: the next writer runs what it left due).
+/// entry 0 and the step that commits it). The genesis's own step is the host's one due call for its
+/// thread (the answer's `thread`). A failure is an error (the store's, or error.PointerMoved under
+/// WP-K2, error.SourceChanged, error.NotAppended): the write it struck is rolled back.
 pub fn boot(gpa: std.mem.Allocator, a: std.mem.Allocator, ix: *index.Index, r: *runner.Runner, peers: scheduler.Peers, src: boot_rules.Source, args: Value) !Booted {
     const in = switch (try boot_rules.inputOf(a, args)) {
         .ok => |x| x,
@@ -132,10 +129,8 @@ pub fn boot(gpa: std.mem.Allocator, a: std.mem.Allocator, ix: *index.Index, r: *
         .ok => |c| c,
         .rejected, .invalid => return error.NotAppended,
     };
-    // Processed, as the `start` op does it: a first start (start: kick, then nothing due).
-    try rt.start(); // WP-K2: a failed write (rolled back) is its error
-    if (!(try rt.genesisDone(a))) return error.NotProcessed;
-    return .{ .ok = .{ .entry = entry, .genesis = p.genesis_cid, .tree = p.tree, .apps = p.apps } };
+    // Its thread (the genesis's) is due: its step is the host's due call for it (`thread`).
+    return .{ .ok = .{ .entry = entry, .genesis = p.genesis_cid, .thread = try scheduler.Runtime.genesisThread(a, rt.store, p.genesis_cid), .tree = p.tree, .apps = p.apps } };
 }
 
 /// skein_boot's answer: {entry, genesis, tree, apps} | {need: [<entry>]}.
@@ -151,6 +146,7 @@ pub fn bootValue(a: std.mem.Allocator, b: Booted) !?Value {
         .ok => |x| {
             try m.put("entry", cbor.cidv(x.entry));
             try m.put("genesis", cbor.cidv(x.genesis));
+            try m.put("thread", cbor.cidv(x.thread));
             try m.put("tree", cbor.cidv(x.tree));
             const l = try a.alloc(Value, x.apps.len);
             for (x.apps, l) |n, *o| o.* = cbor.string(n);

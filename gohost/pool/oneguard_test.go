@@ -2,7 +2,6 @@ package pool
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"sync/atomic"
 	"testing"
@@ -135,6 +134,24 @@ func tipOn(t testing.TB, p *Pool, h string) cid.Cid {
 }
 
 func entryOf(c Committed) cid.Cid { return committed(c)["entry"].(cid.Cid) }
+
+// threadOf: the thread a committed entry opened.
+func threadOf(c Committed) cid.Cid { return committed(c)["thread"].(cid.Cid) }
+
+// dueW: the `due` op for th on a writer below the pool (kernel-app stage 3: the due service's call,
+// made on that writer); the kernel's answer.
+func dueW(t testing.TB, c *call, th cid.Cid) map[string]any {
+	t.Helper()
+	r, err := c.frame(false, func() (kernel.Reply, error) { return c.k.Op("due", th) })
+	if err != nil || r.Error != "" {
+		t.Fatalf("%v %q", err, r.Error)
+	}
+	v, err := r.Value()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v.(map[string]any)
+}
 
 // commitSigned: the front's flow for a signed request: CHECK on a view, COMMIT in a job; the outcome.
 func commitSigned(t testing.TB, p *Pool, h string, arrival any) Committed {
@@ -507,32 +524,36 @@ func TestGuardStaleWriter(t *testing.T) {
 	})
 }
 
-// G3: two processors of one entry (saved, its processing failed): both writers open at the same
-// position; the first's start processes it (one write 2, one emit); the second's write is refused by
-// the one guard (the latest kernel/step): nothing written (the store's keys unchanged), no fact reported; it
-// took in the new position and goes on (its next commit lands at the next slot).
+// G3: two due calls for one entry's thread (committed, its handler not yet run: the COMMIT's job cut
+// off after its write; the due service's calls): both writers open
+// at the same position; the first's due call processes it (one write, one emit); the second's write
+// is refused by the one guard (the latest kernel/step), or it finds nothing due: nothing written
+// (the store's keys unchanged), no fact reported; it took in the new position and goes on (its next
+// commit lands at the next slot).
 func TestGuardTwoProcessors(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			f := &faulty{Engine: s}
 			p, rec := newPool(t, e, f, Config{})
 			makeInstance(t, p, "a")
-			ready := check(t, p, "a", "/ping")
-			f.set(failNth("a", 2, 1, errDisk), nil)
-			err := p.Job(context.Background(), "a", func(w *Writer) error { _, err := ready.in(w); return err })
-			f.set(nil, nil)
-			if !errors.Is(err, ErrNotProcessed) {
-				t.Fatal(err)
-			}
-			n := logLen(t, p, "a")
-			emits := len(rec.emits("a"))
-			var saves atomic.Int32
-			start := func(c *call) {
-				r, err := c.frame(false, c.k.Start)
+			// The COMMIT alone, its job's follow-on not made (as a crash right after its write leaves
+			// it): the thread is due.
+			var th cid.Cid
+			below(t, p, "a", func(c *call, w *Writer) {
+				ready, err := readyIn(checkW(t, w, request("/ping", nil)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				r, err := c.frame(false, func() (kernel.Reply, error) { return c.k.Commit(ready) })
 				if err != nil || r.Error != "" {
 					t.Fatalf("%v %q", err, r.Error)
 				}
-			}
+				th = threadOf(Committed{Reply: r})
+			})
+			n := logLen(t, p, "a")
+			emits := len(rec.emits("a"))
+			var saves atomic.Int32
+			start := func(c *call) { dueW(t, c, th) }
 			below(t, p, "a", func(cb *call, _ *Writer) {
 				below(t, p, "a", func(cc *call, wc *Writer) {
 					start(cb)
@@ -548,7 +569,7 @@ func TestGuardTwoProcessors(t *testing.T) {
 					}, nil)
 					start(cc)
 					f.set(nil, nil)
-					if saves.Load() != 1 || dump(t, s, "a") != keys {
+					if saves.Load() > 1 || dump(t, s, "a") != keys {
 						t.Fatalf("the second processor: %d saves, keys changed %v", saves.Load(), dump(t, s, "a") != keys)
 					}
 					if len(rec.emits("a")) != emits+1 {

@@ -2,9 +2,10 @@
 // kernel pool, wires the chain service (gohost/chain: the chain is a host service, every host has
 // it), takes the store's report of every save with the host's tool (gohost/tell) and its services —
 // the delivery service (gohost/follow), the front's waiting requests, the signing answerer
-// (sign.go), the hosting (hosting.go) and a product's own (Config.Services) — boots or recovers the
-// host instance and makes the hosting match its facts, finishes what a stop left half-done (Recover
-// of every other instance), starts the tool (each durable service resumes from its progress), then
+// (sign.go), the due service (gohost/due), the hosting (hosting.go) and a product's own
+// (Config.Services) — boots or runs the host instance and makes the hosting match its facts, runs
+// every other instance, starts the tool (each durable service resumes from its progress: what a stop
+// left half-done is the due service's), then
 // serves HTTP. Stop undoes it in order. The binary (cmd/skein) and the end-to-end tests drive this
 // same code; nothing in it is a test operation.
 //
@@ -32,12 +33,13 @@ import (
 	"github.com/shruggr/skein/gohost/authwasm"
 	"github.com/shruggr/skein/gohost/boot"
 	"github.com/shruggr/skein/gohost/chain"
+	"github.com/shruggr/skein/gohost/due"
 	"github.com/shruggr/skein/gohost/engine"
 	"github.com/shruggr/skein/gohost/engine/wazero"
 	"github.com/shruggr/skein/gohost/follow"
 	"github.com/shruggr/skein/gohost/front"
-	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/fuelwasm"
+	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/keys"
 	"github.com/shruggr/skein/gohost/pool"
@@ -169,14 +171,13 @@ type Host struct {
 	stopOnce sync.Once
 	stopErr  error
 
-	// H5: the instances the host runs (stopped.go), each with its apps; started: booted or recovered in
-	// this process (no Recover again). runMu guards both (running is read on every pool call); stateOp
-	// makes stops and starts one at a time.
+	// H5: the instances the host runs (stopped.go), each with its apps. runMu guards it (running is
+	// read on every pool call); stateOp makes stops and starts one at a time.
 	runMu   sync.RWMutex
 	running map[string][]string
-	started map[string]bool
 	stateOp sync.Mutex
-	sg      *signer // the signing answerer (sign.go)
+	sg      *signer     // the signing answerer (sign.go)
+	du      *due.Runner // the due service (gohost/due)
 
 	// The host instance (hosting.go): its handle; the loop that applies its facts told after the
 	// start, by handle.
@@ -213,7 +214,7 @@ func Start(ctx context.Context, c Config) (*Host, error) {
 		c.HostInstance = DefaultHostInstance
 	}
 	h := &Host{c: c, log: c.Log, hostHandle: c.HostInstance, hostingWake: make(chan struct{}, 1), hostingTold: map[string]bool{},
-		running: map[string][]string{}, started: map[string]bool{}, sg: newSigner()}
+		running: map[string][]string{}, sg: newSigner()}
 	if h.log == nil {
 		h.log = slog.Default()
 	}
@@ -274,8 +275,9 @@ func (h *Host) start(ctx context.Context) error {
 		return err
 	}
 	// 5a. The tool (gohost/tell) takes the store's report before the process's first save (the chain's
-	// block 0, a boot, a Recover), with every service: the host's own, then the product's.
-	services := append([]tell.Service{h.fl.Service(), h.fr.Service(), h.signService(), h.hostingService()}, c.Services...)
+	// block 0, a boot), with every service: the host's own, then the product's.
+	h.du = due.New(h.p, h.log)
+	services := append([]tell.Service{h.fl.Service(), h.fr.Service(), h.signService(), h.du.Service(), h.hostingService()}, c.Services...)
 	if h.tool, err = tell.New(tell.Config{Store: st, Stopped: h.Stopped, Log: h.log}, services...); err != nil {
 		return err
 	}
@@ -320,8 +322,9 @@ func (h *Host) start(ctx context.Context) error {
 	return nil
 }
 
-// recoverAll: every handle run (its Recover, its apps), through Kernels workers. Any failure: the host
-// does not start, every failed handle named (planner's ruling Q2).
+// recoverAll: every handle run (its apps read), through Kernels workers. Any failure: the host does
+// not start, every failed handle named (planner's ruling Q2). What an instance's threads owe is the
+// due service's (gohost/due), told from its progress when the tool starts.
 func (h *Host) recoverAll(ctx context.Context, handles []string) error {
 	work := make(chan string)
 	var mu sync.Mutex
@@ -349,7 +352,7 @@ func (h *Host) recoverAll(ctx context.Context, handles []string) error {
 	wg.Wait()
 	if len(failed) > 0 {
 		sort.Strings(failed)
-		return fmt.Errorf("host: not started: Recover failed for %s: %w", strings.Join(failed, ", "), errors.Join(errs...))
+		return fmt.Errorf("host: not started: running failed for %s: %w", strings.Join(failed, ", "), errors.Join(errs...))
 	}
 	return nil
 }
@@ -430,11 +433,14 @@ func (h *Host) Stop(ctx context.Context) error {
 	return h.stopErr
 }
 
-// close: the signing answers, the hosting loop, the delivery service, the tool (each durable
+// close: the signing answers, the due calls, the hosting loop, the delivery service, the tool (each durable
 // service's progress stored), the pool, the kernel, the store, as far as they were opened.
 func (h *Host) close() error {
 	var errs []error
 	h.stopSigning() // after the HTTP grace (a request in it may await a signing thread), before the pool
+	if h.du != nil {
+		h.du.Stop() // likewise: a request in the grace awaits its thread's due calls
+	}
 	if h.hostingCancel != nil {
 		h.hostingCancel()
 		h.hostingDone.Wait()

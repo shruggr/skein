@@ -154,9 +154,9 @@ func TestStopInFlight(t *testing.T) {
 	})
 }
 
-// Recover failing at start for an instance the host instance's facts say runs (its log's tip block
+// Running failing at start for an instance the host instance's facts say runs (its log's tip block
 // removed while the host was stopped): the host does not start, and says which instance.
-func TestRecoverFails(t *testing.T) {
+func TestRunFails(t *testing.T) {
 	v := hostingEnv(t, wazeroOnly(), opt{})
 	root := v.rootClient()
 	v.create(root, "good", "ts")
@@ -177,7 +177,7 @@ func TestRecoverFails(t *testing.T) {
 	}
 	db.Close()
 	_, err = Start(context.Background(), v.cfg)
-	if err == nil || !strings.Contains(err.Error(), "Recover failed for bad") || strings.Contains(err.Error(), "good") {
+	if err == nil || !strings.Contains(err.Error(), "running failed for bad") || strings.Contains(err.Error(), "good") {
 		t.Fatalf("%v", err)
 	}
 }

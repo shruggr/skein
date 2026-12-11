@@ -143,8 +143,58 @@ func genesis(t testing.TB, k *Kernel, handle string, routes []any, extra map[str
 	}
 	gc := asCID(t, ok(t)(k.Op("put", g)))
 	e := asCID(t, ok(t)(k.Op("append", map[string]any{"kind": "log", "prev": nil, "time": []any{1, 0}, "genesis": gc})))
-	ok(t)(k.Start())
+	runDue(t, k, 0)
 	return e
+}
+
+// runDue: the host's due service over k (a writer), as a test drives it (kernel-app stage 3): every
+// `kernel/thread/<T>` row with a tick after `from`, in version order, one `due` call for T each, until
+// no new row is stated.
+func runDue(t testing.TB, k *Kernel, from int64) {
+	t.Helper()
+	seen := from
+	for {
+		type row struct {
+			tick, i int64
+			thread  cid.Cid
+		}
+		var rows []row
+		for _, x := range ok(t)(k.Op("events", map[string]any{"prefix": "kernel/thread/"})).([]any) {
+			m := asMap(t, x)
+			v := asMap(t, m["version"])
+			tick, i := toInt(v["tick"]), toInt(v["i"])
+			if tick <= seen {
+				continue
+			}
+			th := asCID(t, m["id"])
+			if i == 0 {
+				th = asCID(t, asMap(t, m["record"])["thread"])
+			}
+			rows = append(rows, row{tick, i, th})
+		}
+		if len(rows) == 0 {
+			return
+		}
+		sort.Slice(rows, func(a, b int) bool {
+			return rows[a].tick < rows[b].tick || (rows[a].tick == rows[b].tick && rows[a].i < rows[b].i)
+		})
+		for _, r := range rows {
+			ok(t)(k.Op("due", r.thread))
+		}
+		seen = rows[len(rows)-1].tick
+	}
+}
+
+func toInt(v any) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case uint64:
+		return int64(n)
+	case int:
+		return int64(n)
+	}
+	return 0
 }
 
 // putProgram: a program record for wasm (its module block put first).

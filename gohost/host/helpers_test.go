@@ -303,7 +303,7 @@ func rawCID(b []byte) cid.Cid {
 }
 
 // app: an instance h of the test app made by hand with the `append` op (run while it is written, as a
-// boot's Booted does), then (start) started as a host program starts it (StartInstance: its Recover).
+// boot's Booted does), then (start) started as a host program starts it (StartInstance).
 func (v *env) app(h string, start bool) {
 	t := v.t
 	t.Helper()

@@ -134,7 +134,7 @@ func TestOpenViewCloseReopen(t *testing.T) {
 			if !asCID(t, ok(t)(k.Tip())).Equals(tips["a"]) {
 				t.Fatal("a's tip on the view")
 			}
-			for _, op := range []string{"commit", "start", "drain", "append", "put", "putblock"} {
+			for _, op := range []string{"commit", "due", "append", "put", "putblock"} {
 				r, err := k.Op(op, map[string]any{})
 				if err != nil || r.Error != "a view writes nothing" {
 					t.Fatalf("%s on a view: %+v %v", op, r, err)
@@ -192,7 +192,7 @@ func TestPointerMoved(t *testing.T) {
 			if err != nil || r.Error != "PointerMoved" || r.Failed == nil || r.Failed.Code != FailedNotAppended {
 				t.Fatalf("%+v %v", r, err)
 			}
-			for _, f := range []func() (Reply, error){k.Start, k.Drain, func() (Reply, error) { return k.Op("append", app) }} {
+			for _, f := range []func() (Reply, error){func() (Reply, error) { return k.Op("due", g) }, func() (Reply, error) { return k.Op("append", app) }} {
 				r, err := f()
 				if err != nil || r.Failed == nil || r.Failed.Code != FailedNotAppended {
 					t.Fatalf("%+v %v", r, err)
@@ -248,7 +248,7 @@ func TestBoot(t *testing.T) {
 			if err := k.Open(dst, quiet); err != nil {
 				t.Fatal(err)
 			}
-			ok(t)(k.Start())
+			runDue(t, k, 0)
 			if !asCID(t, ok(t)(k.Tip())).Equals(asCID(t, made["entry"])) {
 				t.Fatal("tip")
 			}

@@ -39,8 +39,9 @@
 // `kernel/thread/<its thread>` (position 0, at the next tick: the clock) — and what it states besides
 // (its `stated`: an app's facts, `kernel/await/<S>` for each thread it waits on; a commit step's
 // `kernel/request/<route>`, `kernel/unique/<key>`, `kernel/taken/…`; a signing thread's
-// `kernel/sign/<it>`) at positions 1, 2, …. Every statement, alike, steps its subscriptions through
-// the one path (`launchFor`). An entry's handler is its thread's next step after the commit step: a
+// `kernel/sign/<it>`) at positions 1, 2, …, then the MARKERS of the threads it sets going (kernel-app
+// stage 3: `kernel/thread/<it>` naming its opening, withMarkers). Every statement, alike, starts its
+// subscriptions through the one path (`fireMarks`); a thread runs only by its own due call. An entry's handler is its thread's next step after the commit step: a
 // kernel command's `kernel.<op>` (objects, head, route, grant, claim, reject: its answer the done
 // value) or an app's class, whose done value is the answer. The genesis's thread states the
 // starting grants and the starting route table (`kernel.genesis`).
@@ -49,7 +50,7 @@
 // of its class. A step is one run of one method over the fields and ONE arrival — the request, a
 // fact (`firing`), its launch value, or a continuation — and its output is its end: {fields, next:
 // {done: <value>} | {wait: [<threads>], method}}. A wait names threads waited on together: the
-// method runs once ALL of them are at rest ("all in", `rested`), with their outcomes in the wait's
+// method runs once ALL of them are at rest ("all in": the ending step marks it, `waiterMarks`), with their outcomes in the wait's
 // order. A step that fails lands nothing. Later work is `launch(class, value)` (a thread of a class
 // of the launching program's app; the launcher does not wait), the wait, and `on(name, class)` (a
 // class of the app started on each fact of that name). A step states
@@ -232,17 +233,12 @@ pub const Runtime = struct {
 
     life: std.heap.ArenaAllocator,
     genesis: ?Value = null,
-    started: bool = false,
     stopped: bool = false,
-    /// Write 2 under way (kick is not entered again from inside it).
-    draining: bool = false,
-    /// WP-K2: a write that failed (the store failed, or an entry's processing did not complete): its
-    /// error. The write is rolled back
-    /// (nothing of it written); from then on this runtime writes nothing more — `kick` does nothing,
-    /// and COMMIT (and the host's start, drain and append) answer it until the kernel is closed.
+    /// WP-K2: a write that failed (the store failed, or a step's kernel failure): its error. The
+    /// write is rolled back (nothing of it written); from then on this runtime writes nothing more —
+    /// COMMIT, `due` and `append` answer it until the kernel is closed.
     failed: ?anyerror = null,
 
-    stepping: std.StringHashMap(void),
 
     pub fn init(gpa: std.mem.Allocator, s: Store, r: *runner.Runner, peers: Peers) !*Runtime {
         const rt = try gpa.create(Runtime);
@@ -252,7 +248,6 @@ pub const Runtime = struct {
             .runner = r,
             .peers = peers,
             .life = std.heap.ArenaAllocator.init(gpa),
-            .stepping = std.StringHashMap(void).init(gpa),
         };
         return rt;
     }
@@ -372,28 +367,12 @@ pub const Runtime = struct {
         rt.genesis = try logm.genesisOf(rt.life.allocator(), rt.store);
     }
 
-    /// Start-up (plan 2.9): kick — what the latest step leaves due run — and then nothing is due
-    /// (settled: asserted, error.Due).
-    pub fn start(rt: *Runtime) !void {
-        var arena = std.heap.ArenaAllocator.init(rt.gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
-        try rt.loadGenesis(); // (none yet if the index has no step: the genesis's step sets it)
-        rt.started = true;
-        rt.kick();
-        try rt.settled(a);
-        try rt.loadGenesis();
-        const tick: i64 = if (try rt.store.latestStep(a)) |l| l.tick else 0;
-        rt.say("runtime {s} · {d} steps", .{ shortKey(rt.identity()), tick });
-    }
-
-    /// The genesis's thread (the first step's) has ended done: the instance is made.
-    pub fn genesisDone(rt: *Runtime, a: std.mem.Allocator) !bool {
-        const first = (try rt.store.firstStep(a)) orelse return false;
-        const rec = try rt.getOrNotFound(a, first);
-        const t = Value.cidOf(rec.get("thread")) orelse return false;
-        const l = (try rt.lastStepOf(a, t)) orelse return false;
-        return endKind(l.rec) == .done;
+    /// The genesis's thread: its opening's CID ({kind: "thread", arrival: {genesis: <the record>}},
+    /// as its commit step opens it).
+    pub fn genesisThread(a: std.mem.Allocator, store: Store, gc: []const u8) ![]const u8 {
+        var arr = cbor.MapBuilder.init(a);
+        try arr.put("genesis", cbor.cidv(gc));
+        return cbor.cidOfValue(a, try openingFor(a, store, null, arr.value()));
     }
 
     pub fn stop(rt: *Runtime) void {
@@ -403,7 +382,6 @@ pub const Runtime = struct {
     /// Free the runtime (the host closes an instance). Stopped first.
     pub fn deinit(rt: *Runtime) void {
         rt.stop();
-        rt.stepping.deinit();
         rt.life.deinit();
         rt.gpa.destroy(rt);
         // WP-K1: no slice into this runtime's freed memory survives it (a kernel opened again).
@@ -1024,10 +1002,6 @@ pub const Runtime = struct {
     pub const CommitOut = union(enum) {
         committed: struct {
             entry: []const u8,
-            /// The answer of the thread the entry opened, when it ended in this call (answerOf, the
-            /// one path); null: it has not (its `kernel/thread/<thread>` statements tell the host
-            /// when it does, design 2d), or the entry opened none.
-            answer: ?Answer = null,
             /// The thread the entry opened; null: it opened none (an answer to a waiting thread:
             /// that thread's next step).
             thread: ?[]const u8 = null,
@@ -1042,36 +1016,28 @@ pub const Runtime = struct {
         /// check this arrival again and commit again; `slot`: another writer saved an entry first
         /// (`log` moved) — the position taken in, commit the same READY again (no check).
         again: Again,
-        /// WP-K2: a save failed (the store's error, an entry's processing that did not complete),
-        /// and this kernel writes nothing more. `entry` null: write 1 failed, nothing of this COMMIT
-        /// is in the log; `entry` set: write 1 saved the entry and its processing (write 2) failed —
-        /// the host must never commit it again; the next writer processes it (its first kick, or
-        /// `start`).
+        /// WP-K2: a save failed (the store's error): nothing of this COMMIT is in the log, and this
+        /// kernel writes nothing more.
         failed: Failed,
         /// Kernel-app stage 1: the request's thread exists already (another copy committed first):
         /// nothing written; the host follows that thread for its answer.
         thread: []const u8,
     };
 
-    pub const Failed = struct { err: anyerror, entry: ?[]const u8 = null };
+    pub const Failed = struct { err: anyerror };
     pub const Again = enum { store, slot };
 
-    /// COMMIT (SPEC 4): the READY package CHECK made, on a writer of the instance. First what is due
-    /// runs (kick), then nothing is (asserted: error.Due). Then write 1: the blocks, the entry
-    /// appended with its `door` at the next slot, the transaction it names, the step that commits it
-    /// (commitStep) — saved alone, its conditions what the check read (design 2b-2, the host's to
+    /// COMMIT (SPEC 4): the READY package CHECK made, on a writer of the instance. One write: the
+    /// blocks, the entry appended with its `door` at the next slot, the transaction it names, the step
+    /// that commits it (commitStep) — its conditions what the check read (design 2b-2, the host's to
     /// note and the store's to read again) and the one guard; `again` (nothing written) when the
-    /// store finds one lost (`store`) or another writer took the slot first (`slot`). Then write 2
-    /// (design 2c): what the commit step left due — the handler's step, every step it sets off —
-    /// saved on its own; the entry and, for the thread it opened, that thread's answer returned. The host calls CHECK then COMMIT; the READY package is the host's to carry
-    /// between them (the host is the kernel's one driver, as it is for the genesis).
+    /// store finds one lost (`store`) or another writer took the slot first (`slot`). The commit step
+    /// leaves its thread due: the handler's step is the host's due call for it (kernel-app stage 3);
+    /// the entry and the thread it opened returned. The host calls CHECK then COMMIT; the READY
+    /// package is the host's to carry between them (the host is the kernel's one driver, as it is for
+    /// the genesis).
     pub fn commit(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
         if (rt.failed) |err| return .{ .failed = .{ .err = err } };
-        // What is due runs first (base 2.2 step 3) — what the latest step leaves due run — then
-        // nothing is: the commit asserts it (settled), and a breach fails (never built around).
-        // WP-K2: a leftover's write failed: nothing of this COMMIT is in the log.
-        rt.kick();
-        rt.settled(a) catch |err| return .{ .failed = .{ .err = err } };
         try rt.loadGenesis();
         if (rt.genesis == null) return .{ .invalid = "commit: no genesis" };
         if (ready != .map or !std.mem.eql(u8, Value.str(ready.get("kind")) orelse "", "ready")) return .{ .invalid = "commit: want the READY package CHECK made ({kind: \"ready\", …})" };
@@ -1271,16 +1237,13 @@ pub const Runtime = struct {
             if (rt.lostGuard()) return .{ .again = if (err == error.PointerMoved) .slot else .store };
             return .{ .failed = .{ .err = err } };
         }
-        // Write 2, in the same turn (before the next arrival is committed): what write 1 left due —
-        // the handler's step, every step that sets off — saved on its own. A failure here leaves the
-        // entry in the log with its commit step: the next writer runs what it left due.
-        rt.kick();
-        if (rt.failed) |err| return .{ .failed = .{ .err = err, .entry = entry } };
-        // The sender waits on the thread its entry opened (runtime point 4); an entry that is a
-        // waiting thread's next step opened none: it is told its entry is committed.
+        // The COMMIT ends here: the commit step is the thread's step, which leaves it due; its next
+        // step is run by a call of its own (`due`), as every due thread's is. The sender waits on
+        // the thread its entry opened (runtime point 4); an entry that is a waiting thread's next
+        // step opened none: it is told its entry is committed.
         const t = opened orelse return .{ .committed = .{ .entry = entry, .state = "none" } };
         const r = try rt.answerOf(a, t);
-        return .{ .committed = .{ .entry = entry, .thread = t, .state = r.state, .answer = r.answer } };
+        return .{ .committed = .{ .entry = entry, .thread = t, .state = r.state } };
     }
 
     /// #163: `e` as the next entry of the log as it stands — {kind: "log", prev: <the tip>, time:
@@ -1307,8 +1270,7 @@ pub const Runtime = struct {
     /// The host's `append` frame (K24): the genesis entry and nothing else, only as the log's
     /// first entry, its record in the store and well formed (log.zig isGenesis). Every other
     /// entry comes in through CHECK and COMMIT. Write 1, as any entry's: the entry and its commit
-    /// step (the first step), saved; the genesis's own step runs in write 2 (the kick that follows:
-    /// the `append` op's, or the `start`'s).
+    /// step (the first step), saved; the genesis's own step is the host's due call for its thread.
     pub fn appendGenesis(rt: *Runtime, a: std.mem.Allocator, entry: Value) !AppendResult {
         if (rt.failed) |err| return err; // WP-K2: this kernel writes nothing more
         if (!logm.isLogEntry(entry) or entry.get("genesis") == null) return .{ .invalid = "append: only the genesis entry is appended (every other entry is checked and committed)" };
@@ -1345,8 +1307,8 @@ pub const Runtime = struct {
     /// program), or, an answer to a waiting thread (the `sign` row), that thread's next step. It
     /// states `kernel/request/<route>`, `kernel/unique/<hex>` (a signed request) and
     /// `kernel/taken/…` (a ping), and ends "continue, wait for nothing", naming the handler's method
-    /// (`start`, `kernel.<op>`, `kernel.genesis`, or the waiting end's). Also a rebuild's (kick),
-    /// from the entry alone. The thread it opened, or null (an answer: it opened none).
+    /// (`start`, `kernel.<op>`, `kernel.genesis`, or the waiting end's). The thread it opened, or
+    /// null (an answer: it opened none).
     fn commitStep(rt: *Runtime, a: std.mem.Allocator, entry: []const u8, e: Value) !?[]const u8 {
         const at = logm.stampOf(e.get("time")).?.ms();
         var said = program.Said.init(a);
@@ -1382,6 +1344,8 @@ pub const Runtime = struct {
         // request thread's steps are handed): the entry's for a thread it opens; a waiting thread's
         // from its step before.
         var req: ?[]const u8 = null;
+        // The thread's step before this one (a waiting thread's; a new thread has none).
+        var before: ?[]const u8 = null;
         if (waiting) |s| {
             // CHECK found S waiting for its answer from outside (signCheck); no longer so here (another
             // answer for S committed first): what CHECK read is lost — the write's condition, as the
@@ -1391,6 +1355,7 @@ pub const Runtime = struct {
             method = endMethod(prev.rec) orelse return error.ConditionLost;
             vars = prev.rec.get("vars");
             req = Value.cidOf(prev.rec.get("request"));
+            before = prev.cid;
             thread = s;
         } else {
             // Kernel-app stage 1: the opening names what runs and what caused it — no entry, no
@@ -1420,7 +1385,10 @@ pub const Runtime = struct {
         if (vars) |v| try rec.put("vars_in", v);
         if (req) |r| try rec.put("request", cbor.cidv(r));
         try rec.put("method", cbor.string("kernel.commit"));
-        try rec.put("stated", .{ .array = try saidItems(a, &said, &.{}, thread) });
+        // Its statements, and the markers of what they set going (withMarkers: the subscriptions
+        // they fire; the thread itself is due by this step's own place-0 row).
+        const tick: i64 = (if (try rt.store.latestStep(a)) |l| l.tick else 0) + 1;
+        try rec.put("stated", .{ .array = try rt.withMarkers(a, thread, before, try saidItems(a, &said, &.{}, thread), &.{}, end.value(), tick) });
         try rec.put("launched", .{ .array = &.{} });
         if (vars) |v| try rec.put("vars", v);
         try rec.put("end", end.value());
@@ -1468,87 +1436,53 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ the loop
 
-    /// What is due runs, until nothing is (nothingDue): one loop. Each round, what the latest step
-    /// leaves due runs (processDue: an entry whose write 2 did not land, an ordinary write). A write
-    /// the guard refused (another writer stepped first) is dropped, the position taken in again,
-    /// and the loop goes round. It ends when nothing is due, or stopped, or failed.
-    pub fn kick(rt: *Runtime) void {
-        if (!rt.started or rt.stopped or rt.failed != null or rt.draining) return;
-        while (rt.failed == null and !rt.stopped) {
-            // The genesis, once a step is there (the position taken in may hold its step now).
-            rt.loadGenesis() catch |err| {
-                rt.failed = err;
-                return;
-            };
-            if (!rt.processDue()) return; // nothing is due
-            if (rt.failed != null and !rt.lostGuard()) return;
-        }
-    }
+    /// What a due call did: the thread stepped (one step, one write), or nothing was to do.
+    pub const DueOut = enum { stepped, nothing };
 
-    /// Nothing is due: the latest step does not end "continue now" (dueStep).
-    fn nothingDue(rt: *Runtime, a: std.mem.Allocator) !bool {
-        return (try rt.dueStep(a)) == null;
-    }
-
-    /// After a kick: its failure, or nothing due — asserted (error.Due on a breach, kept: this
-    /// kernel writes nothing more).
-    pub fn settled(rt: *Runtime, a: std.mem.Allocator) !void {
+    /// A DUE CALL (kernel-app stage 3): the thread `t` runs its one next step, in a write of its own,
+    /// when it is due — its newest step ends "continue now", or waits on threads that have all
+    /// ended, or it has no step yet and a step named it (a launch, a subscription's firing); else
+    /// nothing is done and nothing written (it ended, waits for an answer from outside, waits on a
+    /// thread that has not ended, or is no thread). The kernel decides; the host only names the
+    /// thread, told of a new `kernel/thread/<t>` statement. A write refused (another writer stepped
+    /// first, or a condition lost) is dropped, the position taken in, and the decision made again.
+    pub fn due(rt: *Runtime, t: []const u8) !DueOut {
         if (rt.failed) |err| return err;
-        if (try rt.nothingDue(a)) return;
-        rt.failed = error.Due;
-        return error.Due;
-    }
-
-    /// One write 2: false when nothing is due (no write made).
-    fn processDue(rt: *Runtime) bool {
-        var arena = std.heap.ArenaAllocator.init(rt.gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const due = (rt.dueStep(a) catch |err| {
-            rt.failed = err;
-            return false;
-        }) orelse return false;
-        rt.draining = true;
-        last_error = "";
-        rt.runDue(a, due) catch |err| {
-            // A kernel failure, not a handler's error: the write is not made and this kernel writes
-            // nothing more; what is due stays due, for the next writer (its first kick, or `start`).
-            rt.say("runtime: {s}", .{rt.errText(err)});
-            rt.failed = err;
-        };
-        rt.draining = false;
-        rt.save();
-        return true;
-    }
-
-    /// The latest step when it ends "continue now" (a commit step: write 2 is due), else null.
-    fn dueStep(rt: *Runtime, a: std.mem.Allocator) !?Step {
-        const l = (try rt.store.latestStep(a)) orelse return null;
-        const rec = try rt.getOrNotFound(a, l.cid);
-        if (endKind(rec) != .now) return null;
-        return .{ .cid = l.cid, .rec = rec, .tick = l.tick };
-    }
-
-    /// The due step's thread runs (the method its end names), then the due step's statements are
-    /// heard (its subscriptions: they run after the handler, which runs first).
-    fn runDue(rt: *Runtime, a: std.mem.Allocator, due: Step) !void {
-        const t = Value.cidOf(due.rec.get("thread")) orelse return error.BadStep;
-        const ctx = try rt.ctxOf(a, due.rec);
-        const before = try rt.stepBefore(a, t, due.tick);
-        try rt.step(a, t, ctx, null);
-        try rt.hear(a, ctx, due, before);
-    }
-
-    /// The step of thread `t` before its step at `tick` (its `kernel/thread/<t>` statements, in
-    /// order); null: that step is its first.
-    fn stepBefore(rt: *Runtime, a: std.mem.Allocator, t: []const u8, tick: i64) !?[]const u8 {
-        var before: ?[]const u8 = null;
-        for (try rt.store.events(a, .{ .name = try logm.threadFactName(a, t) })) |r| {
-            if (r.version.i != 0) continue; // another step's statement naming the thread
-            if (r.version.tick == tick) return before;
-            before = r.record;
+        while (true) {
+            var arena = std.heap.ArenaAllocator.init(rt.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            try rt.loadGenesis();
+            const newest = try rt.store.events(a, .{ .name = try logm.threadFactName(a, t), .latest = true });
+            if (newest.len == 0) return .nothing;
+            const prev = try rt.lastStepOf(a, t);
+            const cont: ?Value = if (prev) |p| (if (endKind(p.rec) == .wait) try rt.allIn(a, p.rec) else null) else null;
+            if ((try rt.nextMethod(a, t, prev, cont)) == null) return .nothing;
+            const ctx = try rt.dueCtx(a, newest[newest.len - 1]);
+            last_error = "";
+            rt.step(a, t, ctx, cont) catch |err| {
+                // A kernel failure, not a handler's error: the write is not made and this kernel
+                // writes nothing more; the thread stays due.
+                rt.say("runtime: {s}", .{rt.errText(err)});
+                rt.failed = err;
+            };
+            rt.save();
+            if (rt.failed) |err| {
+                if (rt.lostGuard()) continue;
+                return err;
+            }
+            return .stepped;
         }
-        return error.BadStep;
+    }
+
+    /// The entry a due thread's step runs under: the `in` of the step that holds the thread's newest
+    /// `kernel/thread/<it>` row — its own step (place 0), or the step that named it (a place > 0:
+    /// the step at that row's tick).
+    fn dueCtx(rt: *Runtime, a: std.mem.Allocator, row: storem.EventRow) !Ctx {
+        if (row.version.i == 0) return rt.ctxOf(a, try rt.getOrNotFound(a, row.record));
+        const at = try rt.store.events(a, .{ .name = logm.STEP_FACT, .after = .{ .tick = row.version.tick - 1, .i = std.math.maxInt(i64) }, .limit = 1 });
+        if (at.len == 0 or at[0].version.tick != row.version.tick) return error.BadStep;
+        return rt.ctxOf(a, try rt.getOrNotFound(a, at[0].record));
     }
 
     /// The entry a step ran under (its `in`).
@@ -2101,26 +2035,78 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ facts heard (0.5.2: on)
 
-    /// Design 2e: a fact stated in the instance: its content's CID, its name, and what caused a
-    /// thread it starts (kernel-app stage 1: the stating step and the statement's place in it).
-    const Fact = struct { cid: []const u8, name: []const u8, cause: Value };
-
-    /// A step's statements heard (P-B: every one, alike): position 0 — `kernel/step` and
-    /// `kernel/thread/<its thread>`, the step's record — then its `stated`, in order; each sets going
-    /// every subscription to its name (launchFor), caused by the step (its thread and `before`, the
-    /// thread's step before it; null: its first) at the statement's place. A function of the record
-    /// and the state, so a replay steps the same threads.
-    fn hear(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, s: Step, before: ?[]const u8) !void {
-        const t = Value.cidOf(s.rec.get("thread")) orelse return error.BadStep;
-        const c0 = try causeValue(a, t, before, 0);
-        try rt.launchFor(a, ctx, .{ .cid = s.cid, .name = logm.STEP_FACT, .cause = c0 });
-        try rt.launchFor(a, ctx, .{ .cid = s.cid, .name = try logm.threadFactName(a, t), .cause = c0 });
-        const st = s.rec.get("stated") orelse return;
-        if (st != .array) return error.BadStep;
-        for (st.array, 0..) |x, k| {
-            if (rt.stopped) return;
+    /// Kernel-app stage 3: a step's statements, then the MARKERS it states after them — for each
+    /// thread the step creates or makes due, that thread's own name `kernel/thread/<it>` naming its
+    /// opening (a statement at a place > 0; the thread's own steps are its place-0 rows). Nothing
+    /// runs here: the host, told of the statement, calls `due` for the thread, and the kernel decides
+    /// there. A thread is created by a launch (`launched`) and by a subscription's firing — each
+    /// subscription to `kernel/step` and `kernel/thread/<t>` (the step itself, place 0) and to each
+    /// statement's name (its place), in the order they were made, caused by the step (its thread and
+    /// `before`, the thread's step before it; null: its first) at that place; one with a step already
+    /// is met again (no marker). A thread is made due when this step ends it (done or failed): each
+    /// thread waiting on it (`kernel/await/<t>`) whose newest end still waits on it and whose wait is
+    /// now all in. A function of the step and the state: the same step states the same markers.
+    fn withMarkers(rt: *Runtime, a: std.mem.Allocator, t: []const u8, before: ?[]const u8, stated: []const Value, launched: []const []const u8, end: Value, tick: i64) ![]Value {
+        var said = program.Said.init(a);
+        for (stated) |x| {
             const it = logm.itemOf(x) orelse return error.BadStep;
-            try rt.launchFor(a, ctx, .{ .cid = it.value, .name = it.name, .cause = try causeValue(a, t, before, k + 1) });
+            _ = try said.list(it.name, it.value);
+        }
+        const c0 = try causeValue(a, t, before, 0);
+        try rt.fireMarks(a, &said, tick, logm.STEP_FACT, null, c0);
+        try rt.fireMarks(a, &said, tick, try logm.threadFactName(a, t), null, c0);
+        for (stated, 0..) |x, k| {
+            const it = logm.itemOf(x).?;
+            try rt.fireMarks(a, &said, tick, it.name, it.value, try causeValue(a, t, before, k + 1));
+        }
+        for (launched) |c| if ((try rt.lastStepOf(a, c)) == null) {
+            _ = try said.list(try logm.threadFactName(a, c), c);
+        };
+        var own = cbor.MapBuilder.init(a);
+        try own.put("end", end);
+        switch (endKind(own.value())) {
+            .done, .failed => try rt.waiterMarks(a, &said, t, own.value()),
+            else => {},
+        }
+        // A marker is a statement as any: each is heard at its place (the subscriptions to its name),
+        // and what that sets going is stated after it, till no statement is left unheard.
+        var heard = stated.len;
+        while (heard < said.facts.items.len) : (heard += 1) {
+            const f = said.facts.items[heard];
+            try rt.fireMarks(a, &said, tick, f.name, f.record, try causeValue(a, t, before, heard + 1));
+        }
+        const out = try a.alloc(Value, said.facts.items.len);
+        for (said.facts.items, out) |f, *o| o.* = try logm.itemValue(a, .{ .name = f.name, .value = f.record });
+        return out;
+    }
+
+    /// Design 2e: every subscription to `name` (an `on` a step made, on.zig, the step's own
+    /// statements so far included): a thread of the subscription's class on {firing: {name, value?:
+    /// <the content's link>}} — no value for the step's own place 0, which the thread reads when it
+    /// runs (openingArrival) — caused by `cause` (D15: two listings of one content are two
+    /// threads), its opening put and its marker stated.
+    fn fireMarks(rt: *Runtime, a: std.mem.Allocator, said: *program.Said, tick: i64, name: []const u8, value: ?[]const u8, cause: Value) !void {
+        for (try onm.subscribersWith(a, rt.store, name, said.pending(tick))) |sub| {
+            const ps = try onm.programsOf(a, rt.store, sub.app);
+            const prog = (if (ps) |x| if (x == .map) Value.cidOf(x.get(sub.role)) else null else null) orelse {
+                rt.say("event {s}: app {s} names no program {s} now; nothing runs", .{ name, sub.app, sub.role });
+                continue;
+            };
+            var f = cbor.MapBuilder.init(a);
+            try f.put("name", cbor.string(name));
+            if (value) |v| try f.put("value", cbor.cidv(v));
+            var arrival = cbor.MapBuilder.init(a);
+            try arrival.put("firing", f.value());
+            var o = cbor.MapBuilder.init(a);
+            try o.put("kind", cbor.string("thread"));
+            try o.put("program", cbor.cidv(prog));
+            try o.put("class", cbor.string(sub.func));
+            try o.put("arrival", arrival.value());
+            try o.put("cause", cause);
+            const th = try rt.store.put(a, o.value());
+            if ((try rt.lastStepOf(a, th)) != null) continue; // a thread already: met again
+            _ = try said.list(try logm.threadFactName(a, th), th);
+            rt.say("event {s} → {s}.{s} {s}", .{ name, sub.app, sub.func, short(a, th) });
         }
     }
 
@@ -2134,49 +2120,6 @@ pub const Runtime = struct {
         if (before) |b| try m.put("step", cbor.cidv(b));
         try m.put("place", cbor.int(@as(i64, @intCast(place))));
         return m.value();
-    }
-
-    /// Design 2e: every subscription to the fact's name (an `on` a step made, on.zig: a class
-    /// started on {firing: {name, value: <the content's link>}}), in the order they were made, under
-    /// the entry `ctx`.
-    fn launchFor(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, f: Fact) !void {
-        for (try onm.subscribers(a, rt.store, f.name)) |sub| {
-            if (rt.stopped) return;
-            const ps = try onm.programsOf(a, rt.store, sub.app);
-            const prog = (if (ps) |x| if (x == .map) Value.cidOf(x.get(sub.role)) else null else null) orelse {
-                rt.say("event {s} {s}: app {s} names no program {s} now; nothing runs", .{ f.name, short(a, f.cid), sub.app, sub.role });
-                continue;
-            };
-            var arrival = cbor.MapBuilder.init(a);
-            try arrival.put("firing", try firingLink(a, f.name, f.cid, null));
-            // D15: the opening names its cause, the statement that fired it (the stating step and
-            // its place) — two listings of one content (by one step or two) are two threads.
-            const t = try rt.launchOne(a, ctx, prog, sub.func, arrival.value(), f.cause);
-            rt.say("event {s} {s} → {s}.{s} {s}", .{ f.name, short(a, f.cid), sub.app, sub.func, short(a, t) });
-        }
-    }
-
-    /// A thread of `prog`'s class `class` on `arrival` (links; `cause`: the statement that fired
-    /// it, causeValue), its opening put and its first step run under the entry `ctx` — unless it is
-    /// a thread already (a `kernel/thread/<it>` statement: the same opening met again). Its
-    /// opening's CID.
-    fn launchOne(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, prog: []const u8, class: []const u8, arrival: Value, cause: Value) ![]const u8 {
-        var o = cbor.MapBuilder.init(a);
-        try o.put("kind", cbor.string("thread"));
-        try o.put("program", cbor.cidv(prog));
-        try o.put("class", cbor.string(class));
-        try o.put("arrival", arrival);
-        try o.put("cause", cause);
-        const t = try rt.store.put(a, o.value());
-        try rt.runNew(a, t, ctx);
-        return t;
-    }
-
-    /// A thread with no step yet (a launched one, a subscription's): its first step, under `ctx`.
-    /// One with a step already: nothing (met again).
-    fn runNew(rt: *Runtime, a: std.mem.Allocator, t: []const u8, ctx: Ctx) !void {
-        if ((try rt.lastStepOf(a, t)) != null) return;
-        try rt.step(a, t, ctx, null);
     }
 
     /// Runtime stage B (objects): a firing as a thread's opening record holds it, {name, value:
@@ -2223,7 +2166,9 @@ pub const Runtime = struct {
         } else {
             const fv = k.value;
             const name = Value.str(fv.get("name")) orelse return rt.failf(a, "the thread's firing names no name", .{});
-            const vc = Value.cidOf(fv.get("value")) orelse return rt.failf(a, "the thread's firing names no value", .{});
+            // A firing of a step's own place 0 (`kernel/step`, `kernel/thread/<T>`) names no value:
+            // the thread reads the step it hears, its cause's thread's step after its `step`.
+            const vc = Value.cidOf(fv.get("value")) orelse try rt.heardStep(a, o.get("cause") orelse return rt.failf(a, "the thread's firing names no value", .{}));
             try m.put("name", cbor.string(name));
             try m.put("record", rt.store.getOpt(a, vc) orelse .null);
             try m.put("passed", if (answers) door.get("passed") orelse no_passed else no_passed);
@@ -2232,6 +2177,20 @@ pub const Runtime = struct {
         var out = cbor.MapBuilder.init(a);
         try out.put(k.key, m.value());
         return out.value();
+    }
+
+    /// The step a place-0 firing heard (kernel-app stage 3): of the cause's thread, its step after
+    /// the cause's `step` (the step before the one heard), or its first when the cause names none.
+    fn heardStep(rt: *Runtime, a: std.mem.Allocator, cause: Value) ![]const u8 {
+        const t = Value.cidOf(cause.get("thread")) orelse return error.BadStep;
+        const b = Value.cidOf(cause.get("step"));
+        var next = b == null;
+        for (try rt.store.events(a, .{ .name = try logm.threadFactName(a, t) })) |r| {
+            if (r.version.i != 0) continue;
+            if (next) return r.record;
+            if (std.mem.eql(u8, r.record, b.?)) next = true;
+        }
+        return error.BadStep;
     }
 
     /// Runtime stage B (objects, R3): the link the thread's opening record holds to what it was
@@ -2279,25 +2238,18 @@ pub const Runtime = struct {
         return code.get("wasm") != null;
     }
 
-    /// A thread ended (done or failed): every thread that stated it waits on it
-    /// (`kernel/await/<it>`), whose latest end still waits on it and whose wait is now ALL IN —
-    /// every thread it names ended — continues, once, with {continuation: {outcomes}} in the wait's
-    /// order, under the entry that ended this one.
-    fn rested(rt: *Runtime, a: std.mem.Allocator, child: []const u8) anyerror!void {
-        const cl = (try rt.lastStepOf(a, child)) orelse return;
-        const k = endKind(cl.rec);
-        if (k != .done and k != .failed) return;
-        const rows = try rt.store.events(a, .{ .name = try logm.awaitFactName(a, child) });
-        if (rows.len == 0) return;
-        const driver = try rt.ctxOf(a, cl.rec);
-        for (rows) |r| {
-            if (rt.stopped) return;
+    /// A thread ending in this step (done or failed; `own` holds the step's end): every thread
+    /// that stated it waits on it (`kernel/await/<it>`), whose newest end still waits on it and whose
+    /// wait is now ALL IN — every thread it names ended, this one by this step — is made due: its
+    /// marker stated. It runs, by its own call, with {continuation: {outcomes}} (allIn).
+    fn waiterMarks(rt: *Runtime, a: std.mem.Allocator, said: *program.Said, child: []const u8, own: Value) !void {
+        for (try rt.store.events(a, .{ .name = try logm.awaitFactName(a, child) })) |r| {
             const w = r.record;
             const wl = (try rt.lastStepOf(a, w)) orelse continue;
             if (endKind(wl.rec) != .wait or !cidIn(waitOf(wl.rec), child)) continue;
-            const cont = (try rt.allIn(a, wl.rec)) orelse continue;
+            if ((try rt.allInWith(a, wl.rec, child, own)) == null) continue;
             rt.say("{s} → {s} (all it waits on are in)", .{ short(a, child), short(a, w) });
-            try rt.step(a, w, driver, cont);
+            _ = try said.list(try logm.threadFactName(a, w), w);
         }
     }
 
@@ -2305,16 +2257,21 @@ pub const Runtime = struct {
     /// {outcomes}}, each thread's {value: <its done value>} or {failed: {kind, message}}, in the
     /// wait's order (read by the ends' links). Null: not all in.
     fn allIn(rt: *Runtime, a: std.mem.Allocator, rec: Value) !?Value {
+        return rt.allInWith(a, rec, null, .null);
+    }
+
+    /// allIn, with the thread `ending` taken as ending as `own` says (a step not yet written).
+    fn allInWith(rt: *Runtime, a: std.mem.Allocator, rec: Value, ending: ?[]const u8, own: Value) !?Value {
         const w = waitOf(rec) orelse return null;
         if (w != .array or w.array.len == 0) return null;
         const outs = try a.alloc(Value, w.array.len);
         for (w.array, outs) |x, *o| {
             const c = Value.cidOf(x) orelse return null;
-            const cl = (try rt.lastStepOf(a, c)) orelse return null;
+            const crec: Value = if (ending != null and std.mem.eql(u8, ending.?, c)) own else ((try rt.lastStepOf(a, c)) orelse return null).rec;
             var m = cbor.MapBuilder.init(a);
-            switch (endKind(cl.rec)) {
-                .done => try m.put("value", try rt.endValue(a, cl.rec, "done")),
-                .failed => try m.put("failed", try rt.endValue(a, cl.rec, "failed")),
+            switch (endKind(crec)) {
+                .done => try m.put("value", try rt.endValue(a, crec, "done")),
+                .failed => try m.put("failed", try rt.endValue(a, crec, "failed")),
                 else => return null,
             }
             o.* = m.value();
@@ -2383,16 +2340,14 @@ pub const Runtime = struct {
 
     /// One step of the thread `t` under the entry `ctx` (on the continuation `cont`, when its wait is
     /// all in): the method its latest end names, an app's or the kernel's (`kernel.<act>`), run; its
-    /// record stated (`kernel/step`, `kernel/thread/<t>`, at the next tick); its statements heard;
-    /// what it launched run; ended, the threads waiting on it continued (rested); ended waiting
-    /// with its wait all in already, it continues at once (Q-T4). A step that fails — the program's
-    /// error, the kernel's — ends `failed`, alike.
+    /// record stated (`kernel/step`, `kernel/thread/<t>`, at the next tick) with its statements and
+    /// the markers of what it sets going (withMarkers) — nothing else runs in its write
+    /// (kernel-app stage 3: each thread it makes due runs by its own due call). A step that fails —
+    /// the program's error, the kernel's — ends `failed`, alike.
     fn step(rt: *Runtime, a: std.mem.Allocator, t: []const u8, ctx: Ctx, cont: ?Value) anyerror!void {
-        if (rt.stepping.contains(t) or rt.stopped) return;
+        if (rt.stopped) return;
         const prev = try rt.lastStepOf(a, t);
         const method = (try rt.nextMethod(a, t, prev, cont)) orelse return;
-        const key = try rt.gpa.dupe(u8, t);
-        try rt.stepping.put(key, {});
         const tick: i64 = (if (try rt.store.latestStep(a)) |l| l.tick else 0) + 1;
         var meter = engine.Meter.init(fuelPerStep(rt.genesis));
         const vars_in: ?[]const u8 = if (prev) |p| Value.cidOf(p.rec.get("vars")) else null;
@@ -2401,10 +2356,6 @@ pub const Runtime = struct {
         const req: ?[]const u8 = if (prev) |p| Value.cidOf(p.rec.get("request")) else null;
         var ran: Ran = undefined;
         {
-            defer {
-                _ = rt.stepping.remove(key);
-                rt.gpa.free(key);
-            }
             const t0: ?u64 = if (rt.peers.now_ns) |f| f(rt.peers.ctx) else null;
             last_error = "";
             const body = if (std.mem.startsWith(u8, method, "kernel."))
@@ -2427,7 +2378,9 @@ pub const Runtime = struct {
         if (vars_in) |v| try rec.put("vars_in", cbor.cidv(v));
         if (req) |r| try rec.put("request", cbor.cidv(r));
         try rec.put("method", cbor.string(method));
-        try rec.put("stated", .{ .array = @constCast(ran.stated) });
+        // Kernel-app stage 3: what the step sets going is stated, not run here — each thread it
+        // creates or makes due is named among its statements (markers), and runs by its own call.
+        try rec.put("stated", .{ .array = try rt.withMarkers(a, t, before, ran.stated, ran.launched, ran.end, tick) });
         const ls = try a.alloc(Value, ran.launched.len);
         for (ran.launched, ls) |c, *x| x.* = cbor.cidv(c);
         try rec.put("launched", .{ .array = ls });
@@ -2438,24 +2391,6 @@ pub const Runtime = struct {
         const r = rec.value();
         const at = try rt.store.stepPut(a, r);
         if (at.tick != tick) return error.TickMoved;
-        const s = Step{ .cid = at.cid, .rec = r, .tick = at.tick };
-        // What the step stated is heard (its subscriptions); what it launched runs (the launcher
-        // does not wait for it); ended, its waiters continue.
-        try rt.hear(a, ctx, s, before);
-        for (ran.launched) |c| {
-            if (rt.stopped) return;
-            try rt.runNew(a, c, ctx);
-        }
-        switch (endKind(r)) {
-            .done, .failed => try rt.rested(a, t),
-            // Q-T4: a wait all in already — the threads it names ended before it, or brought to
-            // end by what it launched — continues at once, in a fresh step under the same entry.
-            // Only while this step is still the thread's latest.
-            .wait => if (!rt.stopped) if (try rt.lastStepOf(a, t)) |l| if (std.mem.eql(u8, l.cid, at.cid)) {
-                if (try rt.allIn(a, r)) |c| try rt.step(a, t, ctx, c);
-            },
-            else => {},
-        }
     }
 
     /// 0.8.0: a step's log line is a summary, bounded by construction: each list (stated, launched,
@@ -3646,7 +3581,6 @@ pub fn commitOutValue(a: std.mem.Allocator, out: Runtime.CommitOut) !?Value {
             try x.put("entry", cbor.cidv(c.entry));
             try x.put("state", cbor.string(c.state));
             if (c.thread) |t| try x.put("thread", cbor.cidv(t));
-            if (c.answer) |ans| try x.put("answer", try ans.value(a));
             try m.put("committed", x.value());
         },
     }
@@ -3654,16 +3588,12 @@ pub fn commitOutValue(a: std.mem.Allocator, out: Runtime.CommitOut) !?Value {
 }
 
 /// WP-K2: a failed write as the host frame's `failed` field. {code: "ERR_NOT_APPENDED"}: nothing of
-/// this COMMIT is in the log — the same READY may be committed again on a fresh writer. {code:
-/// "ERR_NOT_PROCESSED", entry}: a COMMIT's entry IS saved (write 1) and its processing (write 2)
-/// failed — never committed again; the next writer processes it (design 2c). The frame's `error` is
-/// the error's name.
+/// the write is in the store — a COMMIT's READY may be committed again on a fresh writer. The
+/// frame's `error` is the error's name.
 pub const FAILED_NOT_APPENDED = "ERR_NOT_APPENDED";
-pub const FAILED_NOT_PROCESSED = "ERR_NOT_PROCESSED";
-pub fn failedValue(a: std.mem.Allocator, entry: ?[]const u8) !Value {
+pub fn failedValue(a: std.mem.Allocator) !Value {
     var m = cbor.MapBuilder.init(a);
-    try m.put("code", cbor.string(if (entry != null) FAILED_NOT_PROCESSED else FAILED_NOT_APPENDED));
-    if (entry) |e| try m.put("entry", cbor.cidv(e));
+    try m.put("code", cbor.string(FAILED_NOT_APPENDED));
     return m.value();
 }
 

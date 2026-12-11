@@ -2,7 +2,6 @@ package pool
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -77,10 +76,12 @@ func TestTwoWritesRerunRunsHandlerOnce(t *testing.T) {
 	})
 }
 
-// A failure after write 1 (write 2, the entry's processing) is not "not appended": the entry is
-// recorded; the COMMIT answers *NotProcessed naming it and is never committed again; nothing is
-// answered yet. The instance's next job processes it first (its COMMIT kicks), once: the request's
-// thread's fact (design 2d) is raised then.
+// A COMMIT's write is its entry and commit step alone (kernel-app stage 3); the handler's step is its
+// due call, in the same job. That due call failing (its write refused) writes nothing, the writer is
+// made fresh and the COMMIT still answers committed: the entry is recorded, nothing of the handler
+// ran; the thread stays due, and the due call made again (the durable due service's) processes it,
+// once: the request's thread's step (design 2d) is stated then, its first step's entry the one the
+// COMMIT named.
 func TestTwoWritesNotProcessed(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
@@ -89,92 +90,56 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 			makeInstance(t, p, "a")
 			ready := check(t, p, "a", "/ping")
 			n, before := logLen(t, p, "a"), len(rec.of("a"))
-			f.set(failNth("a", 2, 1, errDisk), nil) // write 1 passes; write 2 fails
 			var c Committed
+			f.set(failNth("a", 2, 1, errDisk), nil) // the job's second write: the handler's due call
 			err := p.Job(context.Background(), "a", func(w *Writer) error {
 				var err error
 				c, err = ready.in(w)
 				return err
 			})
 			f.set(nil, nil)
-			var np *NotProcessed
-			if !errors.Is(err, ErrNotProcessed) || errors.Is(err, ErrNotAppended) || !errors.As(err, &np) || !np.Entry.Defined() {
+			if err != nil || committed(c) == nil {
 				t.Fatalf("%+v %v", c, err)
+			}
+			entry := entryOf(c)
+			if _, has := committed(c)["answer"]; has {
+				t.Fatalf("the COMMIT answered the thread: %v", committed(c))
 			}
 			if logLen(t, p, "a") != n+1 {
 				t.Fatal("the entry is not recorded once")
 			}
 			st := stateOf(t, p, "a")
-			if lg, _ := st["log"].(cid.Cid); !lg.Equals(np.Entry) || processed(t, p, "a") != n {
+			if lg, _ := st["log"].(cid.Cid); !lg.Equals(entry) || processed(t, p, "a") != n {
 				t.Fatalf("processed already: %v", st)
 			}
-			// Write 1's statements only: the commit step (kernel/step, kernel/thread/<T>) and its
+			// The COMMIT's statements only: the commit step (kernel/step, kernel/thread/<T>) and its
 			// request (kernel/request/ping); nothing of the handler.
 			if got := rec.of("a")[before:]; len(got) != 3 || len(stepsIn(got)) != 1 || len(rec.emits("a")) != 0 {
 				t.Fatalf("%v", got)
 			}
-			// The next job: its COMMIT processes the leftover first, then its own entry.
-			commit(t, p, "a", "/c")
-			if logLen(t, p, "a") != n+2 {
-				t.Fatal("committed again, or the next not written")
+			// Made again, as the due service is told the COMMIT's save (twice: a repeat is nothing):
+			// processed, once.
+			for i := 0; i < 2; i++ {
+				if err := runDue(p, "a"); err != nil {
+					t.Fatal(err)
+				}
+				rec.mu.Lock()
+				rec.told = nil
+				rec.mu.Unlock()
 			}
-			if got := processed(t, p, "a"); got != n+2 {
-				t.Fatalf("processed %d", got)
+			if logLen(t, p, "a") != n+1 || processed(t, p, "a") != n+1 {
+				t.Fatalf("log %d, processed %d", logLen(t, p, "a"), processed(t, p, "a"))
 			}
-			// The leftover's thread (its commit step, then its handler's) and the next request's (the
-			// same two), the leftover's first, its first step's entry the one the COMMIT named.
 			fs := stepsIn(rec.of("a")[before:])
-			if len(fs) != 4 {
+			if len(fs) != 2 {
 				t.Fatalf("%d steps of threads", len(fs))
 			}
-			if in, _ := rec.record(t, "a", fs[0])["in"].(cid.Cid); !in.Equals(np.Entry) {
+			if in, _ := rec.record(t, "a", fs[0])["in"].(cid.Cid); !in.Equals(entry) {
 				t.Fatalf("the first step's entry: %v", rec.record(t, "a", fs[0]))
 			}
+			if in, _ := rec.record(t, "a", fs[1])["in"].(cid.Cid); !in.Equals(entry) {
+				t.Fatalf("the handler step's entry: %v", rec.record(t, "a", fs[1]))
+			}
 		})
-	})
-}
-
-// O-7: a processing failure at kernel level stops that writer, and the entry is found again at the
-// next start: here every write 2 fails, so Recover (the host's start of the instance) fails too — the
-// host then does not start (host.go recoverAll). Once the store writes again, Recover processes it,
-// and its facts, stated now for the first time, are reported (no replay: plan-host-events.md
-// section 11).
-func TestTwoWritesNotProcessedAtStart(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		f := &faulty{Engine: mem.New()}
-		p, rec := newPool(t, e, f, Config{})
-		makeInstance(t, p, "a")
-		ready := check(t, p, "a", "/ping")
-		n, before := logLen(t, p, "a"), len(rec.of("a"))
-		f.set(failNth("a", 2, 0, errDisk), nil) // write 1 passes; every later write fails
-		err := p.Job(context.Background(), "a", func(w *Writer) error {
-			_, err := ready.in(w)
-			return err
-		})
-		if !errors.Is(err, ErrNotProcessed) {
-			t.Fatal(err)
-		}
-		rerr := p.Recover(context.Background(), "a")
-		f.set(nil, nil)
-		if rerr == nil || !strings.Contains(rerr.Error(), "pool: start a:") {
-			t.Fatalf("Recover: %v", rerr)
-		}
-		t.Logf("Recover with the entry's processing failing: %v", rerr)
-		if got := processed(t, p, "a"); got != n || logLen(t, p, "a") != n+1 {
-			t.Fatalf("skipped or lost: processed %d", got)
-		}
-		emits := len(rec.emits("a"))
-		if len(stepsIn(rec.of("a")[before:])) != 1 {
-			t.Fatalf("%v", rec.of("a")[before:])
-		}
-		if err := p.Recover(context.Background(), "a"); err != nil {
-			t.Fatal(err)
-		}
-		if got := processed(t, p, "a"); got != n+1 {
-			t.Fatalf("processed %d", got)
-		}
-		if len(stepsIn(rec.of("a")[before:])) != 2 || len(rec.emits("a")) <= emits {
-			t.Fatalf("the entry's facts not reported: %v", rec.of("a"))
-		}
 	})
 }

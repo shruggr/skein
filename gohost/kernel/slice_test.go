@@ -102,7 +102,7 @@ func bootTxstatus(t *testing.T, k *Kernel, se store.Engine, h string) {
 	if err := k.Open(dst, quiet); err != nil {
 		t.Fatal(err)
 	}
-	ok(t)(k.Start())
+	runDue(t, k, 0)
 	k.Close()
 }
 
@@ -347,6 +347,7 @@ func TestSubmitAndPing(t *testing.T) {
 			if cx := asMap(t, ok(t)(k.Commit(rx))); cx["committed"] == nil || bytes.Equal(tipOf("ts"), tip) {
 				t.Fatalf("%v", cx)
 			}
+			runDue(t, k, 0)
 			k.Close()
 
 			txd, txb := chain.TxName(*d.TxID()), chain.TxName(*b.TxID())
@@ -373,6 +374,7 @@ func TestSubmitAndPing(t *testing.T) {
 				if out["committed"] == nil {
 					t.Fatalf("%v", out)
 				}
+				runDue(t, k, 0)
 				return nil
 			}
 			open("ts")

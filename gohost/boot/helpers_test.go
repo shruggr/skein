@@ -25,6 +25,7 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/store/pebble"
+	"github.com/shruggr/skein/gohost/testsupport/duetest"
 )
 
 // The repository root (gohost/boot → ..).
@@ -191,6 +192,16 @@ func newLayout(t testing.TB, overlayDir string) layout {
 		copyDir(t, filepath.Join(overlayDir, "bin"), filepath.Join(l.overlay, "bin"))
 	}
 	return l
+}
+
+// dueAll: the host's due service over h as a restart tells it (kernel-app stage 3): every
+// `kernel/thread/<T>` fact of h, in version order, one Pool.Due for T each.
+func dueAll(t testing.TB, p *pool.Pool, h string) {
+	t.Helper()
+	var seen int64
+	if err := duetest.Walk(context.Background(), p, h, &seen); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // rows: how many rows the instance's routes hold (a view).

@@ -101,6 +101,9 @@ func (v *env) records() map[string]string {
 			if k[0] == 'h' && bytes.HasSuffix(k, []byte{0, 'p'}) {
 				return nil // a service's progress (gohost/tell): moves with every save
 			}
+			if z := bytes.IndexByte(k, 0); k[0] == 'h' && z > 0 && z+1 < len(k) && k[z+1] == 's' {
+				return nil // the number a durable service kept for an instance it did not run (tell Work.Skip: the due service's, told an instance's saves while it is made or stopped)
+			}
 			out[string(k)] = string(val)
 			return nil
 		}); err != nil {

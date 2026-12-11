@@ -71,8 +71,8 @@ func (h *Host) hostImage() (boot.Image, error) {
 }
 
 // startHosting: the start's part (before every other instance runs): the host instance booted when it
-// is not made, else run (its Recover); its facts read whole and applied; the instances they say run
-// recovered through Kernels workers (any failure: the host does not start).
+// is not made, else run; its facts read whole and applied; the instances they say run run through
+// Kernels workers (any failure: the host does not start).
 func (h *Host) startHosting(ctx context.Context) error {
 	hi := h.hostHandle
 	made, err := h.m.Made(hi)
@@ -341,9 +341,6 @@ func (h *Host) removeInstance(ctx context.Context, handle string) error {
 	defer h.stateOp.Unlock()
 	running := !h.Stopped(handle)
 	h.setRunning(handle, false, nil)
-	h.runMu.Lock()
-	delete(h.started, handle)
-	h.runMu.Unlock()
 	have := false
 	err := h.p.Exclusive(ctx, handle, func() error {
 		made, err := h.m.Made(handle)

@@ -85,64 +85,6 @@ func BenchmarkPool(b *testing.B) {
 	}
 }
 
-// BenchmarkRecover: Recover over 1,000 instances (Pebble), GOMAXPROCS workers: with nothing to
-// recover, and with a leftover entry in 10 of them (made before each round, outside the timer).
-func BenchmarkRecover(b *testing.B) {
-	for _, be := range enginetest.Backends() {
-		b.Run(be.Name, func(b *testing.B) {
-			e, err := kernel.NewEngine(be.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer e.Close()
-			f := &faulty{Engine: benchStore(b, "pebble")}
-			p, rec := newPool(b, e, f, Config{})
-			const n = 1000
-			for i := 0; i < n; i++ {
-				makeInstance(b, p, fmt.Sprint("i", i))
-			}
-			for _, left := range []int{0, 10} {
-				b.Run(fmt.Sprintf("inst=%d/leftovers=%d", n, left), func(b *testing.B) {
-					for r := 0; r < b.N; r++ {
-						b.StopTimer()
-						for i := 0; i < left; i++ {
-							h := fmt.Sprint("i", i*(n/left))
-							ready := check(b, p, h, "/ping")
-							f.set(failNth(h, 2, 2, errDisk), nil)
-							p.Job(context.Background(), h, func(w *Writer) error { _, err := ready.in(w); return err })
-							f.set(nil, nil)
-						}
-						before := len(rec.of(""))
-						b.StartTimer()
-						recoverAll(b, p, n)
-						b.StopTimer()
-						_ = before
-						b.StartTimer()
-					}
-					b.ReportMetric(float64(b.Elapsed().Milliseconds())/float64(b.N), "ms/recover-all")
-				})
-			}
-		})
-	}
-}
-
-func recoverAll(b *testing.B, p *Pool, n int) {
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	for w := 0; w < runtime.GOMAXPROCS(0); w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := next.Add(1) - 1; i < int64(n); i = next.Add(1) - 1 {
-				if err := p.Recover(context.Background(), fmt.Sprint("i", i)); err != nil {
-					panic(err)
-				}
-			}
-		}()
-	}
-	wg.Wait()
-}
-
 func benchStore(b *testing.B, kind string) store.Engine {
 	if kind == "mem" {
 		return mem.New()

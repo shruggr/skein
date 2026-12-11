@@ -358,12 +358,6 @@ func (k *Kernel) Chain(frame []byte, p Peers) ([]byte, error) {
 
 // ------------------------------------------------------------------ the frame exports
 
-// Start: skein_start — once per instance per host process, right after its first writer open.
-func (k *Kernel) Start() (Reply, error) { return k.frame(k.x("skein_start")) }
-
-// Drain: skein_drain.
-func (k *Kernel) Drain() (Reply, error) { return k.frame(k.x("skein_drain")) }
-
 // State: skein_state — {log}.
 func (k *Kernel) State() (Reply, error) { return k.frame(k.x("skein_state")) }
 
