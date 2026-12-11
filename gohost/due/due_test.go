@@ -3,11 +3,13 @@ package due_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +26,7 @@ import (
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/store/mem"
 	"github.com/shruggr/skein/gohost/store/pebble"
 	"github.com/shruggr/skein/gohost/tell"
 	"github.com/shruggr/skein/gohost/testsupport/fixture"
@@ -353,4 +356,59 @@ func TestCrashBetweenCommitAndHandler(t *testing.T) {
 	if got := len(n2.facts(said)); got != 1 || n2.steps(th) != 2 || s.Low() != low {
 		t.Fatalf("after a start again: %d facts, %d steps, %d saves", got, n2.steps(th), s.Low()-low)
 	}
+}
+
+// plan-ka-stage5 7.2-7 (D-3): a due call for a thread with nothing to do — a say request's thread,
+// its handler's step written, ended — is answered 204 with an empty body by the kernel, and nothing
+// is written: on the writer (Writer.Enter of {due: T}) the response is 204, empty, Wrote false; the
+// pool's due call (Pool.Due) has Stepped false; no save took a number and the instance's keys are
+// as they were.
+func TestDueNothingToDo(t *testing.T) {
+	s := mem.New()
+	t.Cleanup(func() { s.Close() })
+	n := newNode(t, s)
+	defer n.close()
+	n.boot(h)
+	th := n.commit(h, 1)
+	if d, err := n.p.Due(n.ctx, h, th, time.Now()); err != nil || !d.Stepped || !n.ended(th) {
+		t.Fatalf("the handler's due call: %+v %v, ended %v", d, err, n.ended(th))
+	}
+	low, keys := s.Low(), n.keys(h)
+	if keys == "" {
+		t.Fatal("the set's dump is empty")
+	}
+	var out pool.Entered
+	if err := n.p.Job(n.ctx, h, func(w *pool.Writer) error {
+		var err error
+		out, err = w.Enter(map[string]any{"due": th}, time.Now())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if out.Response == nil || out.Response.Status != 204 || len(out.Response.Body) != 0 || out.Wrote || out.Reruns != 0 {
+		t.Fatalf("{due: T} on an ended thread: %+v (response %+v), want 204, an empty body, nothing written", out, out.Response)
+	}
+	d, err := n.p.Due(n.ctx, h, th, time.Now())
+	if err != nil || d.Stepped {
+		t.Fatalf("Pool.Due on an ended thread: %+v %v", d, err)
+	}
+	if s.Low() != low || n.keys(h) != keys || n.steps(th) != 2 {
+		t.Fatalf("written: %d saves, keys changed %v, %d steps of T", s.Low()-low, n.keys(h) != keys, n.steps(th))
+	}
+}
+
+// keys: every key of handle's set with its value, as text (a dump to compare).
+func (n *node) keys(handle string) string {
+	n.t.Helper()
+	var b strings.Builder
+	if err := n.p.View(n.ctx, handle, func(v store.View) error {
+		rows, err := v.Keys(nil, nil, 0, false)
+		for _, r := range rows {
+			fmt.Fprintf(&b, "%x=%x\n", r.Key, r.Value)
+		}
+		return err
+	}); err != nil {
+		n.t.Fatal(err)
+	}
+	return b.String()
 }

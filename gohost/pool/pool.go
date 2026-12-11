@@ -280,6 +280,7 @@ const ThreadFacts = store.ThreadFacts
 // again inside the job, on the writer, with the same arrival and time (Writer.Enter's rule). A
 // response or a thread followed: no job. at: the host's clock for the arrival.
 func (p *Pool) Enter(ctx context.Context, handle string, arrival any, at time.Time) (Entered, error) {
+	ctx = store.WithPassed(ctx) // one note for the pass and the job's reruns (A-2)
 	in, err := frame(arrival, at)
 	if err != nil {
 		return Entered{}, err
@@ -391,6 +392,7 @@ func (p *Pool) Exclusive(ctx context.Context, handle string, fn func() error) er
 // job: fn on handle's queue with its writer; stoppable: refused (ErrStopped) when the host has
 // stopped handle (Config.Stopped), asked once the turn is had.
 func (p *Pool) job(ctx context.Context, handle string, stoppable bool, fn func(w *Writer) error) error {
+	ctx = store.WithPassed(ctx) // the note of an arrival that starts in a job: its reruns' (A-2)
 	if err := p.enter(); err != nil {
 		return err
 	}

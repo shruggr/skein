@@ -242,41 +242,6 @@ func TestGuardDifferentFactsNoRerun(t *testing.T) {
 	})
 }
 
-// 2b-2, one step at a time: two /spend passed together (the row check `unspent` reads next/spent:
-// absent for both) are both admitted — the first's handler has not run when the second is written,
-// so nothing the second's pass read changed (no rerun; the check is an early refusal that promises
-// nothing). The handlers decide: one writes next/spent and answers 200, the other reads it and
-// answers 409 ERR_SPENT, writing nothing; next/spent is written once. Which is which: the due calls
-// run in the order told (runDue), x's write saved first, so x's handler runs first — this test fixes
-// that order.
-func TestGuardSameFactHandlerRefuses(t *testing.T) {
-	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
-		eachStore(t, func(t *testing.T, s store.Engine) {
-			p, _ := newPool(t, e, s, Config{})
-			makeInstanceWith(t, p, "a", guardRows)
-			// Two requests (each its own body; the same request twice is one thread, kernel-app stage 1).
-			x, y := request("/spend", []byte("x")), request("/spend", []byte("y"))
-			rx, ry := checkOn(t, p, "a", x), checkOn(t, p, "a", y)
-			cx, err := commitOn(t, p, "a", x, rx)
-			if err != nil || !committed(cx) || cx.Reruns != 0 {
-				t.Fatalf("%+v %v", cx, err)
-			}
-			cy, err := commitOn(t, p, "a", y, ry)
-			if err != nil || !committed(cy) || cy.Reruns != 0 {
-				t.Fatalf("%+v %v", cy, err)
-			}
-			if ax := answered(t, p, "a", cx); ax["status"] != int64(200) {
-				t.Fatalf("x: %v", ax)
-			}
-			ay := answered(t, p, "a", cy)
-			if ay["status"] != int64(409) || asMap(t, mustDecode(t, ay["body"].([]byte)))["code"] != "ERR_SPENT" {
-				t.Fatalf("y: %v", ay)
-			}
-			spentOnce(t, p, "a")
-		})
-	})
-}
-
 // spentOnce: next/spent written once — its head moved once (`kernel/head/next/spent`).
 func spentOnce(t testing.TB, p *Pool, h string) {
 	t.Helper()
@@ -438,31 +403,45 @@ func TestGuardAppReinstalled(t *testing.T) {
 	})
 }
 
-// 2b-2, P5 and D-5/D-10: two identical signed requests racing (both passed before either is
-// written): one admitted; the other's write is refused (its read of the request's unique fact
-// changed) and its call again answers 409 ERR_REPLAYED (one rerun); nothing written. Passed again,
-// the same ERR_REPLAYED at the view pass.
+// 2b-2, P5 and D-5/D-10 (plan-ka-stage5 2.2, 7.2 race (d)): the same SIGNED envelope twice, on two
+// writers below the queue (two writers sharing no queue). THE INTERLEAVING: both passes made at one
+// state (each admits: each builds a step), the first's write lands, then the second's: refused — its
+// read of the request's unique fact `kernel/unique/<key>` changed (watched, refusedOn) — and its call
+// again, the same arrival and time, answers 409 ERR_REPLAYED (one rerun); nothing of it written (the
+// log and the set's keys unchanged). This is what lets COMMIT's old duplicate_envelope re-check go:
+// the unique read held by the write decides. Passed again, the same ERR_REPLAYED at the view pass.
 func TestGuardIdenticalSignedRacing(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
-			p, _ := newPool(t, e, s, Config{})
+			ws := &watched{Engine: s}
+			p, _ := newPool(t, e, ws, Config{})
 			claimed(t, p, "a")
 			arr := signedReq(t, newKey(t), "/user", []byte("once"))
-			r1, r2 := checkOn(t, p, "a", arr), checkOn(t, p, "a", arr)
-			if c, err := commitOn(t, p, "a", arr, r1); err != nil || !committed(c) {
-				t.Fatalf("%+v %v", c, err)
-			}
-			n := logLen(t, p, "a")
-			c, err := commitOn(t, p, "a", arr, r2)
-			if err != nil {
-				t.Fatal(err)
-			}
+			var c Entered
+			below(t, p, "a", func(wa *Writer) {
+				below(t, p, "a", func(wb *Writer) {
+					r1, r2 := checkW(t, wa, arr), checkW(t, wb, arr)
+					commitW(t, wa, arr, r1)
+					n, keys := logLen(t, p, "a"), dump(t, s, "a")
+					from := ws.count()
+					var err error
+					if c, err = commitIn(wb, arr, r2); err != nil {
+						t.Fatal(err)
+					}
+					// the second's write refused; its call again built no step: no other write
+					cs := ws.since(from)
+					if len(cs) != 1 {
+						t.Fatalf("%d commits, want 1 (the second's, refused): %+v", len(cs), cs)
+					}
+					refusedOn(t, cs[0].err, "kernel/unique/")
+					if logLen(t, p, "a") != n || dump(t, s, "a") != keys {
+						t.Fatal("the duplicate was written")
+					}
+				})
+			})
 			ref := refusedOf(c)
-			if ref == nil || ref["status"] != int64(409) || ref["code"] != "ERR_REPLAYED" || c.Reruns != 1 {
+			if ref == nil || ref["status"] != int64(409) || ref["code"] != "ERR_REPLAYED" || c.Reruns != 1 || c.Wrote {
 				t.Fatalf("%+v %v", c, ref)
-			}
-			if logLen(t, p, "a") != n {
-				t.Fatal("the duplicate was written")
 			}
 			if ref := refusalOf(passOn(t, p, "a", arr).Response); ref["code"] != "ERR_REPLAYED" {
 				t.Fatalf("%v", ref)

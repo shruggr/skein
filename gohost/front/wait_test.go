@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,7 +52,9 @@ var waitRows = []any{
 // failing: a store whose writers' batch commits fail while `fail` is above 0 and the
 // `skip` before them have passed (each failure counts `fail` down); and that refuses every step of
 // the held thread (holdStep). reply: the wallet's answer to an encrypt frame, if set (the test's
-// scripted answer; else the instance's wallet answers).
+// scripted answer; else the instance's wallet answers). inCommit: run once, inside the next batch's
+// Commit before it commits (the test's seam to land another writer's write between a job's view
+// pass and its write).
 type failing struct {
 	store.Engine
 	mu         sync.Mutex
@@ -60,6 +63,7 @@ type failing struct {
 	holdAfter  int
 	held       cid.Cid
 	reply      []byte
+	inCommit   func()
 }
 
 // holdStep: the step written after the next n is refused, and every later step of its thread, until
@@ -103,6 +107,13 @@ func (s *failingStore) Begin() error { s.batch, s.refuse = true, false; return s
 func (s *failingStore) Commit() error {
 	if s.batch {
 		s.batch = false
+		s.e.mu.Lock()
+		in := s.e.inCommit
+		s.e.inCommit = nil
+		s.e.mu.Unlock()
+		if in != nil {
+			in()
+		}
 		s.e.mu.Lock()
 		fail := s.refuse
 		if fail {
@@ -623,6 +634,140 @@ func TestSameRequestFollowsItsThread(t *testing.T) {
 				}
 				if n != 1 {
 					t.Fatalf("%d entries of the request, want 1", n)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// plan-ka-stage5 7.2-1, the front part (race (b), worked case 2.2): the same unsigned request from two
+// front callers at once, BOTH VIEW PASSES DONE BEFORE EITHER WRITE, from two writers that share no
+// queue: front 1 over the instance's pool, front 2 over a second pool over the same store (its own
+// engine and queue; the store's one report taken by the one tell tool, which tells both fronts and
+// the due service). Unlike TestSameRequestFollowsItsThread — where the copy is sent after the first's
+// admitting step landed, so its view pass already finds thread T and no job runs — here neither pass
+// can see T, and the race is settled at the write: the first's write is refused and its rerun names T.
+//
+// The interleaving the test fixes:
+//  1. caller 1 (front 1): its view pass of /ping finds no T and builds T's admitting step; its job's
+//     write is held inside its Commit (failing.inCommit) before the store commits.
+//  2. there caller 2 (front 2) is sent the same record: its view pass finds no T either; its job, on
+//     the second pool, writes T's admitting step. The hook lets caller 1's Commit go on once that
+//     save is told (the tell tool's first `kernel/thread/` fact since).
+//  3. caller 1's write is refused (its noted read of `kernel/thread/<T>` found a step now); inside its
+//     job it runs again with the same arrival and time: the kernel answers {commit: {thread: T}},
+//     nothing written. Reruns 1 on pool 1; none on pool 2.
+//  4. T's handler is its own due call, made by the due service (told of T's admitting step; a job on
+//     pool 1's queue, after caller 1's): both callers wait for T's ending step and get the same body
+//     bytes, its `client` (ThreadStep → Client).
+func TestIdenticalUnsignedTwiceAtOnce(t *testing.T) {
+	for _, b := range enginetest.Backends() {
+		t.Run(b.Name, func(t *testing.T) {
+			var second atomic.Pointer[Front]
+			var armed atomic.Bool
+			landed := make(chan cid.Cid, 1)
+			// front 2's service (the one tool tells both fronts), and the first thread fact saved once
+			// armed: caller 2's admitting step.
+			front2 := tell.Service{Name: "front2", Patterns: []tell.Pattern{{Prefix: ThreadFacts}}, Handle: func(w *tell.Work) {
+				if f2 := second.Load(); f2 != nil {
+					f2.Service().Handle(w)
+					return
+				}
+				w.Done()
+			}}
+			saved := tell.Service{Name: "landed", Patterns: []tell.Pattern{{Prefix: ThreadFacts}}, Handle: func(w *tell.Work) {
+				for _, fa := range w.Facts {
+					if c, err := cid.Decode(strings.TrimPrefix(fa.Name, ThreadFacts)); err == nil && armed.CompareAndSwap(true, false) {
+						landed <- c
+					}
+				}
+				w.Done()
+			}}
+			f1, fs, _ := waitFrontWith(t, b, front2, saved)
+			e2, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			p2, err := pool.New(pool.Config{Engine: e2, Store: fs.Engine, Size: 2}) // the same store, no shared queue
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { p2.Close() })
+			f2 := New(Options{Pool: p2, Stopped: func(h string) bool { return h != "a" }, AnswerWait: 20 * time.Second, Log: quietLog()})
+			second.Store(f2)
+			p1 := f1.o.Pool
+			before := p1.Stats().Reruns
+
+			rec := Record{Method: "POST", Path: "/ping", Body: []byte("twice at once")}.value()
+			done2 := make(chan *httptest.ResponseRecorder, 1)
+			var thread cid.Cid
+			fs.mu.Lock()
+			fs.inCommit = func() { // inside caller 1's write, its view pass done
+				armed.Store(true)
+				go func() { done2 <- serveRecord(f2, rec) }()
+				select {
+				case thread = <-landed:
+				case <-time.After(15 * time.Second):
+					t.Error("caller 2's admitting step was not saved")
+				}
+			}
+			fs.mu.Unlock()
+			w1 := serveRecord(f1, rec)
+			var w2 *httptest.ResponseRecorder
+			select {
+			case w2 = <-done2:
+			case <-time.After(15 * time.Second):
+				t.Fatal("caller 2 was not answered")
+			}
+			if !thread.Defined() {
+				t.Fatal("no thread landed between caller 1's view pass and its write")
+			}
+			if n := p1.Stats().Reruns - before; n != 1 {
+				t.Fatalf("pool 1: %d reruns, want 1 (caller 1's refused write)", n)
+			}
+			if n := p2.Stats().Reruns; n != 0 {
+				t.Fatalf("pool 2: %d reruns, want 0 (caller 2's write landed)", n)
+			}
+			// Both answered the same bytes: T's ending step's client.
+			ans := answerOn(t, f1, thread)
+			body, _ := ans["body"].([]byte)
+			if ans == nil || ans["status"] != int64(200) || body == nil {
+				t.Fatalf("T's client: %v", ans)
+			}
+			for i, w := range []*httptest.ResponseRecorder{w1, w2} {
+				if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), body) {
+					t.Fatalf("caller %d: %d %q, want T's client %q", i+1, w.Code, w.Body, body)
+				}
+			}
+			// One admitting step of T (caller 2's), then its handler's: caller 1 wrote nothing.
+			if err := p1.View(context.Background(), "a", func(v store.View) error {
+				rows, err := store.Under(v, ThreadFacts+thread.String())
+				if err != nil {
+					return err
+				}
+				admitting, steps := 0, 0
+				for _, fa := range rows {
+					if fa.I != 0 {
+						continue
+					}
+					steps++
+					st, err := store.ReadStep(v, fa.Record)
+					if err != nil {
+						return err
+					}
+					part, err := recordOn(v, st.Kernel)
+					if err != nil {
+						return err
+					}
+					if part["method"] == "kernel.commit" {
+						admitting++
+					}
+				}
+				if admitting != 1 || steps != 2 {
+					t.Fatalf("T: %d admitting steps of %d, want 1 of 2", admitting, steps)
 				}
 				return nil
 			}); err != nil {

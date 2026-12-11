@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -124,66 +125,126 @@ func TestRerunStore(t *testing.T) {
 	})
 }
 
-// Two statuses of one followed transaction passed against the same version of the follow fact
-// (plan-ka-chain 2.5): the one written first is taken; the other's write is refused (the follow fact
-// its call read changed), its call again reads the newer version and refuses it, 409 ERR_NOT_NEWER,
-// nothing of it written.
+// Race (e) (plan-ka-chain 2.5; plan-ka-stage5 7.2): two chain status answers of one followed
+// transaction {answer: {from: "chain", name: "kernel/chain/tx/<txid>", body}}, each passed on its own
+// writer below the queue (two deliveries on two writers sharing no queue), both against the same
+// version of the follow fact. THE INTERLEAVING: pass on wa, pass on wb, wa's write lands (it takes
+// its version), then wb's write: refused — the follow fact its call read changed (watched,
+// refusedOn) — and its call again, the same arrival and time, decides:
+//   - "later first": the later word (version v+1, rejected) lands first; the mined word's (v, its
+//     proof) call again reads v+1: 409 ERR_NOT_NEWER, nothing of it written;
+//   - "next lands": the mined word (v) lands first; the later word's call again reads v and takes
+//     v+1: written (one rerun);
+//   - "same twice": the same mined word delivered twice: one answer, one thread (kernel-zig
+//     scheduler.zig statusRead reads the answer's thread before the follow fact): wb's write is
+//     refused on its read of kernel/thread/<T> (the follow fact it read changed too; the store names
+//     the first changed read it holds), and its call again finds T written: {commit: {thread: T}},
+//     nothing written.
+//
+// This is what lets COMMIT's old already_taken re-check go: the follow fact's read held by the write
+// decides.
 func TestRerunStatus(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			ctx := context.Background()
-			svc, p, _, c, f := chainEnv(t, e, s, 1, nil, Config{})
-			bootTxstatus(t, p, s, "ts")
-			tx := c.Spend(f, 0, 900, nil)
-			sub := request("/txstatus/submit", chaintest.BEEF(t, tx))
-			if cs, err := commitOn(t, p, "ts", sub, checkOn(t, p, "ts", sub)); err != nil || !committed(cs) {
-				t.Fatalf("%+v %v", cs, err)
-			}
-			if _, err := svc.TakeHeaders(ctx, c.Height()+1, [][]byte{c.Mine(tx)}); err != nil {
-				t.Fatal(err)
-			}
-			if err := svc.OfferProof(ctx, *tx.TxID(), tx.MerklePath.Bytes()); err != nil {
-				t.Fatal(err)
-			}
-			name := store.ChainTxPrefix + tx.TxID().String()
-			answer := func(body any) arrival {
-				return arrival{map[string]any{"answer": map[string]any{"from": "chain", "name": name, "body": body}}, tick()}
-			}
-			// mined, its proof: the chain's own body.
-			b1, err := svc.StatusBody(ctx, *tx.TxID(), nil)
-			if err != nil || b1 == nil {
-				t.Fatalf("%v %v", b1, err)
-			}
-			// a later word, no proof: the same body a version on.
-			later, err := dagcbor.Map(b1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			v, _ := later["version"].(int64)
-			later["version"] = v + 1
-			rec := later["record"].(map[string]any)
-			rec["status"] = "rejected"
-			delete(rec, "height")
-			delete(later, "proof")
-			a1, a2 := answer(b1), answer(later)
-			r1 := checkOn(t, p, "ts", a1)
-			if len(r1.Reads) == 0 {
-				t.Fatal("the status's pass noted no read")
-			}
-			if c2, err := commitOn(t, p, "ts", a2, checkOn(t, p, "ts", a2)); err != nil || !committed(c2) {
-				t.Fatalf("%+v %v", c2, err)
-			}
-			c1, err := commitOn(t, p, "ts", a1, r1)
-			if err != nil || c1.Reruns != 1 || refusedOf(c1)["code"] != "ERR_NOT_NEWER" {
-				t.Fatalf("%+v %v", c1, err)
-			}
-			onView(t, p, "ts", func(v2 store.View) {
-				rows := versionsOf(t, v2, name)
-				got := readMap(t, v2, latestOn(t, v2, name).Record)
-				if len(rows) == 0 || got["status"] != "rejected" || got["version"] != v+1 {
-					t.Errorf("%v, want the later status", got)
+			ws := &watched{Engine: s}
+			svc, p, _, c, f := chainEnv(t, e, ws, 3, nil, Config{})
+			for i, tc := range []string{"later first", "next lands", "same twice"} {
+				h := fmt.Sprintf("ts%d", i)
+				bootTxstatus(t, p, ws, h)
+				tx := c.Spend(f, uint32(i), 900, nil)
+				sub := request("/txstatus/submit", chaintest.BEEF(t, tx))
+				if cs, err := commitOn(t, p, h, sub, checkOn(t, p, h, sub)); err != nil || !committed(cs) {
+					t.Fatalf("%s: %+v %v", tc, cs, err)
 				}
-			})
+				if _, err := svc.TakeHeaders(ctx, c.Height()+1, [][]byte{c.Mine(tx)}); err != nil {
+					t.Fatal(err)
+				}
+				if err := svc.OfferProof(ctx, *tx.TxID(), tx.MerklePath.Bytes()); err != nil {
+					t.Fatal(err)
+				}
+				name := store.ChainTxPrefix + tx.TxID().String()
+				answer := func(body any) arrival {
+					return arrival{map[string]any{"answer": map[string]any{"from": "chain", "name": name, "body": body}}, tick()}
+				}
+				// mined, its proof: the chain's own body.
+				b1, err := svc.StatusBody(ctx, *tx.TxID(), nil)
+				if err != nil || b1 == nil {
+					t.Fatalf("%v %v", b1, err)
+				}
+				// a later word, no proof: the same body a version on.
+				later, err := dagcbor.Map(b1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				v, _ := later["version"].(int64)
+				later["version"] = v + 1
+				rec := later["record"].(map[string]any)
+				rec["status"] = "rejected"
+				delete(rec, "height")
+				delete(later, "proof")
+				var x, y arrival
+				switch tc {
+				case "later first":
+					x, y = answer(later), answer(b1)
+				case "next lands":
+					x, y = answer(b1), answer(later)
+				case "same twice":
+					x, y = answer(b1), answer(b1)
+				}
+				below(t, p, h, func(wa *Writer) {
+					below(t, p, h, func(wb *Writer) {
+						rx, ry := checkW(t, wa, x), checkW(t, wb, y)
+						if len(ry.Reads) == 0 {
+							t.Fatalf("%s: the status's pass noted no read", tc)
+						}
+						cx := commitW(t, wa, x, rx)
+						n, keys := logLen(t, p, h), dump(t, s, h)
+						from := ws.count()
+						cy, err := commitIn(wb, y, ry)
+						if err != nil {
+							t.Fatalf("%s: %v", tc, err)
+						}
+						cs := ws.since(from)
+						if len(cs) == 0 {
+							t.Fatalf("%s: no write", tc)
+						}
+						if tc == "same twice" {
+							// both reads changed; the store names the first it holds: the answer's thread
+							refusedOn(t, cs[0].err, ThreadFacts+cx.Thread.String())
+						} else {
+							refusedOn(t, cs[0].err, name)
+						}
+						if cy.Reruns != 1 {
+							t.Fatalf("%s: %+v", tc, cy)
+						}
+						switch tc {
+						case "later first":
+							if cy.Wrote || cy.Response == nil || cy.Response.Code() != "ERR_NOT_NEWER" {
+								t.Fatalf("%s: %+v %s", tc, cy, bodyOf(cy.Response))
+							}
+						case "next lands":
+							if !cy.Wrote || !committed(cy) || len(cs) != 2 || cs[1].err != nil {
+								t.Fatalf("%s: %+v %s; writes %+v", tc, cy, bodyOf(cy.Response), cs)
+							}
+						case "same twice":
+							if cy.Wrote || !committed(cy) || !cy.Thread.Equals(cx.Thread) {
+								t.Fatalf("%s: %+v %s, want {thread: %s}", tc, cy, bodyOf(cy.Response), cx.Thread)
+							}
+						}
+						if !cy.Wrote && (len(cs) != 1 || logLen(t, p, h) != n || dump(t, s, h) != keys) {
+							t.Fatalf("%s: the refused answer wrote something", tc)
+						}
+					})
+				})
+				want := map[string]any{"later first": "rejected", "next lands": "rejected", "same twice": "mined"}[tc]
+				onView(t, p, h, func(v2 store.View) {
+					got := readMap(t, v2, latestOn(t, v2, name).Record)
+					if got["status"] != want {
+						t.Errorf("%s: %v, want status %v", tc, got, want)
+					}
+				})
+			}
 		})
 	})
 }
@@ -349,58 +410,34 @@ func TestRerunPeek(t *testing.T) {
 	})
 }
 
-// Kernel-app stage 1: the same unsigned request twice is one thread, handled once. Passed after the
-// first was written, the view pass answers {commit: {thread}} naming it (no step built, no check
-// run); a pass made before the first was written built a step: its write is refused (its read of
-// kernel/thread/<T> changed) and the call again inside the job answers {thread} (one rerun, D-18),
-// nothing written. One entry.
+// Kernel-app stage 1: the same unsigned request twice is one thread, handled once. Entered after the
+// first was written: its view pass answers {commit: {thread}} naming it (no step built, no check
+// run), and Pool.Enter queues no job — no rerun, nothing written. One entry. (The race — both passes
+// made before either write, on two pools sharing no queue — is TestIdenticalUnsignedTwiceAtOnce.)
 func TestSameRequestOneThread(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		eachStore(t, func(t *testing.T, s store.Engine) {
 			p, _ := newPool(t, e, s, Config{})
 			makeInstance(t, p, "a")
 			x := request("/ping", []byte("same"))
-			early := checkOn(t, p, "a", x)
 			n := logLen(t, p, "a")
-			c, err := commitOn(t, p, "a", x, early)
+			c, err := enter(t, p, "a", x)
 			if err != nil || !committed(c) || !c.Wrote {
 				t.Fatalf("%+v %v", c, err)
 			}
 			th := threadOf(c)
-			// After: the view pass names the thread.
 			if r := passOn(t, p, "a", x); r.Step != nil || r.Response != nil || !r.Thread.Equals(th) {
 				t.Fatalf("want {thread: %s}: %+v", th, r.Out)
 			}
-			// Before: the pass made before the first was written — its write refused, the call again
-			// names the thread.
-			c2, err := commitOn(t, p, "a", x, early)
-			if err != nil || c2.Reruns != 1 || c2.Wrote || !committed(c2) || !c2.Thread.Equals(th) {
-				t.Fatalf("want {thread: %s} after one rerun: %+v %v", th, c2, err)
+			keys := dump(t, s, "a")
+			c2, err := enter(t, p, "a", request("/ping", []byte("same")))
+			if err != nil || c2.Reruns != 0 || c2.Wrote || !committed(c2) || !c2.Thread.Equals(th) {
+				t.Fatalf("want {thread: %s}, nothing written: %+v %v", th, c2, err)
 			}
-			if logLen(t, p, "a") != n+1 {
+			if logLen(t, p, "a") != n+1 || dump(t, s, "a") != keys {
 				t.Fatalf("log %d, want %d: the same request logged twice", logLen(t, p, "a"), n+1)
 			}
 			wantOneThread(t, p, "a", th)
-
-			// Raced on two writers (§4.3 4): both pass the same request at one state; A writes, then
-			// B's write is refused and its call again answers {thread: T} (one rerun), nothing written.
-			x2 := request("/ping", []byte("raced"))
-			var t2 cid.Cid
-			below(t, p, "a", func(wa *Writer) {
-				below(t, p, "a", func(wb *Writer) {
-					ra, rb := checkW(t, wa, x2), checkW(t, wb, x2)
-					t2 = threadOf(commitW(t, wa, x2, ra))
-					m := logLen(t, p, "a")
-					cb, err := commitIn(wb, x2, rb)
-					if err != nil || cb.Reruns != 1 || cb.Wrote || !committed(cb) || !cb.Thread.Equals(t2) {
-						t.Fatalf("want {thread: %s}: %+v %v", t2, cb, err)
-					}
-					if logLen(t, p, "a") != m {
-						t.Fatal("the second copy was written")
-					}
-				})
-			})
-			wantOneThread(t, p, "a", t2)
 		})
 	})
 }

@@ -8763,3 +8763,349 @@ test "kernel-app stage 4 (§4.3 1, 2): an instance runs from its first step alon
     try testing.expectEqualSlices(u8, first.cid, Value.cidOf(adm.get("parent")).?);
     try testing.expectEqual(@as(usize, 2), try admittedCount(a, w.store()));
 }
+
+// ---------------------------------------------------------------- plan-ka-stage5 7.1: the new tests, and the races
+//
+// One call per `enter`; a pass is written by the host's write, held to the reads the pass noted; a
+// write whose reads changed is refused (the store's -3) and the host calls `enter` again with the
+// same in (the same time). The race tests fix the interleaving themselves: two writers that share no
+// queue (two kernels with runners of their own over one store; a view's pass written by the writer),
+// every pass made before the writes it races, the writes in the order each test names.
+
+/// The counts a write changes: the store's blocks, committed keys, writes.
+const Saved = struct {
+    blocks: usize,
+    keys: usize,
+    commits: usize,
+    fn of(m: *Mem) Saved {
+        return .{ .blocks = m.blocks.count(), .keys = m.keys.committed.count(), .commits = m.commits };
+    }
+    fn same(x: Saved, m: *Mem) !void {
+        try testing.expectEqual(x, Saved.of(m));
+    }
+};
+
+/// Whether a pass holds a read of a fact under `prefix` (a read whose range starts at "v" ‖ name).
+fn holdsOn(p: Pass, prefix: []const u8) bool {
+    for (p.holds) |h| if (h.lo.len > 1 and h.lo[0] == 'v' and std.mem.startsWith(u8, h.lo[1..], prefix)) return true;
+    return false;
+}
+
+/// A pass's holds on facts under `prefix`, alone.
+fn holdsOnly(a: std.mem.Allocator, p: Pass, prefix: []const u8) ![]test_keys.Keys.Hold {
+    var out = std.array_list.Managed(test_keys.Keys.Hold).init(a);
+    for (p.holds) |h| if (h.lo.len > 1 and h.lo[0] == 'v' and std.mem.startsWith(u8, h.lo[1..], prefix)) try out.append(h);
+    return out.items;
+}
+
+/// The thread a pass's out names.
+fn threadOfPass(p: Pass) []const u8 {
+    return p.out.commit.thread;
+}
+
+/// The status and dag-cbor body `code` of a thread's answer (its newest step's).
+fn answerCode(h: Host, t: []const u8) !struct { status: i128, code: ?[]const u8 } {
+    const r = try h.answerOf(t);
+    const ans = r.answer orelse return error.NoAnswer;
+    const b = cbor.decode(h.a, ans.body) catch return .{ .status = ans.status, .code = null };
+    return .{ .status = ans.status, .code = if (b == .map) Value.str(b.get("code")) else null };
+}
+
+test "7.1-1: a read-only route — its call answers {response}; the host's write of it writes nothing: the store saves nothing" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const before = Saved.of(&w.mem);
+    const tip = try w.tip();
+    var p = try w.host().pass(try w.arrival(try plain(a, "/read/x", ""), 0));
+    try testing.expect(p.out == .response);
+    try testing.expectEqual(@as(i128, 200), p.out.response.status);
+    try testing.expectEqual(@as(usize, 0), try w.host().write(&p));
+    try before.same(&w.mem);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+}
+
+test "7.1-2 (race b): the same unsigned request twice at once — two writers each make a pass before either writes: both build a step for one thread T; the first write lands; the second is refused (its read of kernel/thread/<T> changed) and its rerun answers {commit: {thread: T}} with no step, nothing written; both are answered from T" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    var kb = try Kern.writer(try Kern.fresh(), w);
+    defer kb.close();
+    const ha = w.host();
+    const hb = kb.host();
+    const rec = try plain(a, "/proven", "twice");
+    // The interleaving: pass A, pass B (each over the store as it stands: nothing of T), write A, write B.
+    var pa = try ha.pass(try w.arrival(rec, 0));
+    var pb = try hb.pass(try w.arrival(rec, 0));
+    try testing.expect(pa.out == .commit and pa.out.commit.step != null);
+    try testing.expect(pb.out == .commit and pb.out.commit.step != null);
+    const t = threadOfPass(pa);
+    try testing.expectEqualSlices(u8, t, threadOfPass(pb));
+    try testing.expect(holdsOn(pb, try logm.threadFactName(a, t)));
+    try testing.expectEqual(@as(usize, 0), try ha.write(&pa));
+    const after_a = Saved.of(&w.mem);
+    const tip = try w.tip();
+    // Held to its read of kernel/thread/<T> alone, B's write is refused: that read is what makes it.
+    try testing.expectError(error.ConditionLost, w.mem.write(pb.buf, try holdsOnly(a, pb, try logm.threadFactName(a, t)), try cbor.encode(a, pb.step()), pb.half));
+    try testing.expectEqual(@as(usize, 1), try hb.write(&pb));
+    try testing.expect(pb.out == .commit and pb.out.commit.step == null);
+    try testing.expectEqualSlices(u8, t, pb.out.commit.thread);
+    try after_a.same(&w.mem);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    // One thread, one admitting step; its handler by its own due call; both callers read T's answer.
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(t));
+    try testing.expectEqual(Due.stepped, try w.due(t, DUE_AT));
+    try testing.expectEqual(@as(i128, 200), (try answerCode(ha, t)).status);
+    try testing.expectEqual(@as(i128, 200), (try answerCode(hb, t)).status);
+}
+
+test "7.1-3 (race a): /spend twice — both admitted before either handler runs; Tx's due call answers 200 and writes next/spent/v; Ty's due call, made after, reads it and its handler answers 409 ERR_SPENT, no refusal" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    var kb = try Kern.writer(try Kern.fresh(), w);
+    defer kb.close();
+    const ha = w.host();
+    const hb = kb.host();
+    // The interleaving: x's pass and y's pass (unspent reads next/spent/v: absent, both), write x,
+    // write y (no handler has run: y's reads unchanged), then Tx's due call, then Ty's.
+    var px = try ha.pass(try w.arrival(try plain(a, "/spend", "x"), 0));
+    var py = try hb.pass(try w.arrival(try plain(a, "/spend", "y"), 0));
+    try testing.expect(px.out == .commit and px.out.commit.step != null);
+    try testing.expect(py.out == .commit and py.out.commit.step != null);
+    try testing.expectEqual(@as(usize, 0), try ha.write(&px));
+    try testing.expectEqual(@as(usize, 0), try hb.write(&py));
+    const tx = threadOfPass(px);
+    const ty = threadOfPass(py);
+    try testing.expectEqual(Due.stepped, try ha.due(tx, DUE_AT));
+    try testing.expectEqual(@as(usize, 0), w.mem.reruns);
+    try testing.expectEqual(Due.stepped, try hb.due(ty, DUE_AT));
+    try testing.expectEqual(@as(usize, 0), w.mem.reruns);
+    const ax = try answerCode(ha, tx);
+    try testing.expectEqual(@as(i128, 200), ax.status);
+    const ay = try answerCode(ha, ty);
+    try testing.expectEqual(@as(i128, 409), ay.status);
+    try testing.expectEqualStrings("ERR_SPENT", ay.code.?);
+}
+
+test "7.1-3 (race a, the overlap): /spend twice, both admitted; both due passes made before either is written — Tx's write lands; Ty's is refused on its read of next/spent/v, and its rerun (the same in, the same time) reads the file and its handler answers 409, written as Ty's ending step (held to its read of the next/spent head alone, still refused)" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    var kb = try Kern.writer(try Kern.fresh(), w);
+    defer kb.close();
+    const ha = w.host();
+    const hb = kb.host();
+    const tx = (try commitOnly(w, try plain(a, "/spend", "x"))).thread;
+    const ty = (try commitOnly(w, try plain(a, "/spend", "y"))).thread;
+    // The interleaving: Tx's due pass on writer A, Ty's due pass on writer B (each handler reads
+    // next/spent/v: absent), write Tx, write Ty.
+    const ty_at = Stamp{ .sec = DUE_AT.sec + 5, .nsec = 0 };
+    var pdx = try ha.pass(try dueIn(a, tx, DUE_AT));
+    var pdy = try hb.pass(try dueIn(a, ty, ty_at));
+    try testing.expect(pdx.out == .commit and pdx.out.commit.step != null);
+    try testing.expect(pdy.out == .commit and pdy.out.commit.step != null);
+    try testing.expectEqual(@as(usize, 0), try ha.write(&pdx));
+    try testing.expectEqual(@as(i128, 200), (try answerCode(ha, tx)).status);
+    // The handler's read of the file is a read of the heads it resolves through (kernel/head/next…).
+    try testing.expect(holdsOn(pdy, "kernel/head/next"));
+    try testing.expectError(error.ConditionLost, w.mem.write(pdy.buf, try holdsOnly(a, pdy, "kernel/head/next"), try cbor.encode(a, pdy.step()), pdy.half));
+    try testing.expectEqual(@as(usize, 1), try hb.write(&pdy));
+    const ay = try answerCode(ha, ty);
+    try testing.expectEqual(@as(i128, 409), ay.status);
+    try testing.expectEqualStrings("ERR_SPENT", ay.code.?);
+    // Ty's ending step is the rerun's, at Ty's own call's time.
+    const ss = try stepsOf(w.store(), a, ty);
+    try testing.expectEqual(@as(usize, 2), ss.len);
+    try testing.expectEqual(@as(i128, ty_at.ms()), Value.intOf(ss[1].get("at")).?);
+}
+
+test "race c: a read changed under a view pass — y's view pass reads next/spent/v absent; Tx's handler step then writes it; y's pass, written by the writer, is refused on that read (held to it alone, still refused), and its rerun on the writer (the same in, the same time) is refused 409 ERR_SPENT by the check: y never admitted, nothing written" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const tx = (try commitOnly(w, try plain(a, "/spend", "x"))).thread;
+    // The interleaving: y's pass over a view made now; Tx's due call written; y's pass written.
+    var v = try Kern.view(try Kern.fresh(), w);
+    defer v.close();
+    var py = try v.host().pass(try w.arrival(try plain(a, "/spend", "y"), 0));
+    try testing.expect(py.out == .commit and py.out.commit.step != null);
+    try testing.expectEqual(Due.stepped, try w.due(tx, DUE_AT));
+    try testing.expectEqual(@as(i128, 200), (try answerCode(w.host(), tx)).status);
+    const before = Saved.of(&w.mem);
+    const tip = try w.tip();
+    // The check's read of the file (the heads it resolves through) alone refuses the write.
+    try testing.expect(holdsOn(py, "kernel/head/next"));
+    try testing.expectError(error.ConditionLost, w.mem.write(py.buf, try holdsOnly(a, py, "kernel/head/next"), try cbor.encode(a, py.step()), py.half));
+    try testing.expectEqual(@as(usize, 1), try w.host().write(&py));
+    const r = (try checkedOf(a, py)).refused;
+    try testing.expectEqual(@as(i128, 409), r.status);
+    try testing.expectEqualStrings("ERR_SPENT", r.code.?);
+    try before.same(&w.mem);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+}
+
+test "race d: the same SIGNED envelope twice from two writers — both passes admit it (each holds its read of kernel/unique/<key>); the first write lands; the second is refused on that read (held to it alone, still refused), and its rerun answers 409 ERR_REPLAYED; nothing second is written" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    var kb = try Kern.writer(try Kern.fresh(), w);
+    defer kb.close();
+    const ha = w.host();
+    const hb = kb.host();
+    const rec = try signedBy(a, kk().stranger, "/user", "once", "race-d");
+    // The interleaving: pass A, pass B, write A, write B.
+    var pa = try ha.pass(try w.arrival(rec, 0));
+    var pb = try hb.pass(try w.arrival(rec, 0));
+    try testing.expect(pa.out == .commit and pa.out.commit.step != null);
+    try testing.expect(pb.out == .commit and pb.out.commit.step != null);
+    try testing.expect(holdsOn(pb, logm.UNIQUE_FACTS));
+    try testing.expectEqual(@as(usize, 0), try ha.write(&pa));
+    const after_a = Saved.of(&w.mem);
+    const tip = try w.tip();
+    // Held to its kernel/unique read alone, B's write is refused: that read is what makes it.
+    try testing.expectError(error.ConditionLost, w.mem.write(pb.buf, try holdsOnly(a, pb, logm.UNIQUE_FACTS), try cbor.encode(a, pb.step()), pb.half));
+    try testing.expectEqual(@as(usize, 1), try hb.write(&pb));
+    const r = (try checkedOf(a, pb)).refused;
+    try testing.expectEqual(@as(i128, 409), r.status);
+    try testing.expectEqualStrings("ERR_REPLAYED", r.code.?);
+    try after_a.same(&w.mem);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqual(@as(usize, 1), (try w.store().events(a, .{ .name = logm.UNIQUE_FACTS, .prefix = true })).len);
+}
+
+test "race e: two pings taking the same version from two writers — both passes take it (each holds its read of kernel/taken/…); one write lands; the other is refused on that read (held to it alone, still refused) and its rerun decides: 409 ERR_NOT_NEWER with nothing newer, nothing written; with a newer version, it takes that one" {
+    var r = try ReadWorld.init();
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    var kb = try Kern.writer(try Kern.fresh(), w);
+    defer kb.close();
+    const ha = w.host();
+    const hb = kb.host();
+    const tx = "chain/tx/ab";
+    const taken = try logm.takenFactName(a, "chain", tx, "next/heard");
+    try follow(w, "chain", tx, "next/heard", "re1");
+    _ = try r.chain.putFact(a, tx, try be8(a, 1), try chainRec(a, tx, &.{.{ "status", S("pending") }}));
+    // Round 1, the interleaving: pass A, pass B (both take version 1), write A, write B.
+    var pa = try ha.pass(try pingArrival(w, "next/heard", "chain", tx));
+    var pb = try hb.pass(try pingArrival(w, "next/heard", "chain", tx));
+    try testing.expect(pa.out == .commit and pa.out.commit.step != null);
+    try testing.expect(pb.out == .commit and pb.out.commit.step != null);
+    try testing.expect(holdsOn(pb, taken));
+    try testing.expectEqual(@as(usize, 0), try ha.write(&pa));
+    try testing.expectEqualSlices(u8, try be8(a, 1), (try takenOf(a, w.store(), "chain", tx, "next/heard")).?.version);
+    const after_a = Saved.of(&w.mem);
+    try testing.expectError(error.ConditionLost, w.mem.write(pb.buf, try holdsOnly(a, pb, taken), try cbor.encode(a, pb.step()), pb.half));
+    try testing.expectEqual(@as(usize, 1), try hb.write(&pb));
+    const no = (try checkedOf(a, pb)).refused;
+    try testing.expectEqual(@as(i128, 409), no.status);
+    try testing.expectEqualStrings("ERR_NOT_NEWER", no.code.?);
+    try after_a.same(&w.mem);
+    // Round 2: versions 2 and 3 there; pass A, pass B (both take 2), write A, write B: B's rerun takes 3.
+    _ = try r.chain.putFact(a, tx, try be8(a, 2), try chainRec(a, tx, &.{.{ "status", S("seen") }}));
+    _ = try r.chain.putFact(a, tx, try be8(a, 3), try chainRec(a, tx, &.{.{ "status", S("mined") }}));
+    var qa = try ha.pass(try pingArrival(w, "next/heard", "chain", tx));
+    var qb = try hb.pass(try pingArrival(w, "next/heard", "chain", tx));
+    try testing.expect(qa.out == .commit and qb.out == .commit);
+    try testing.expectEqual(@as(usize, 0), try ha.write(&qa));
+    try testing.expectEqualSlices(u8, try be8(a, 2), (try takenOf(a, w.store(), "chain", tx, "next/heard")).?.version);
+    try testing.expectEqual(@as(usize, 1), try hb.write(&qb));
+    try testing.expect(qb.out == .commit and qb.out.commit.step != null);
+    try testing.expectEqualSlices(u8, try be8(a, 3), (try takenOf(a, w.store(), "chain", tx, "next/heard")).?.version);
+    try testing.expectEqual(@as(usize, 3), (try w.store().events(a, .{ .name = taken })).len);
+}
+
+test "7.1-4: a due call with nothing to do (its thread ended) answers 204; nothing is written" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const c = try w.arrive(try plain(a, "/proven", "done"));
+    try testing.expectEqualStrings("finished", c.state);
+    const before = Saved.of(&w.mem);
+    const tip = try w.tip();
+    var p = try w.host().pass(try dueIn(a, c.thread.?, DUE_AT));
+    try testing.expect(p.out == .response);
+    try testing.expectEqual(@as(i128, 204), p.out.response.status);
+    try testing.expectEqual(@as(usize, 0), try w.host().write(&p));
+    try before.same(&w.mem);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+}
+
+test "7.1-5: {image} on a made instance answers 409 ERR_MADE, nothing written; {image} whose given side holds a blob the plan does not name — that blob is not in the call's buffer, nor written; the boot input object is not either" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = try Kern.fresh();
+    var src = bt.Mem.init(a);
+    var img = try bt.image(a, &src, null);
+    const stray = try src.blob(a, "a blob no plan names");
+    const args = try bootArgs(a, img.items(), &.{});
+    var d = Mem.init(testing.allocator);
+    defer d.deinit();
+    // The call made by hand, as bootInto makes it, so its buffer is read before the write.
+    var given: Given = .empty;
+    const ib = try cbor.block(a, args);
+    try given.put(a, ib.cid, ib.bytes);
+    var it = src.map.iterator();
+    while (it.next()) |e| try given.put(a, e.key_ptr.*, e.value_ptr.*);
+    try testing.expect(given.contains(stray));
+    const ix = try index.Index.init(testing.allocator, d.backend());
+    defer ix.deinit();
+    const h = Host{ .a = a, .side = .{ .mem = &d }, .run = run, .peers = .{ .ctx = &d }, .ix = ix, .given = &given };
+    const in = try inOf(a, "image", cbor.cidv(ib.cid), nsOf(.{ .sec = BOOT_TIME[0], .nsec = BOOT_TIME[1] }));
+    var p = try h.pass(in);
+    try testing.expect(p.out == .commit and p.out.commit.step != null);
+    try testing.expect(p.buf.blocks.get(stray) == null);
+    try testing.expect(p.buf.blocks.get(ib.cid) == null);
+    try testing.expectEqual(@as(usize, 0), try h.write(&p));
+    try testing.expect(!d.blocks.contains(stray));
+    try testing.expect(!d.blocks.contains(ib.cid));
+    // Made: the same call again answers 409, nothing written.
+    const before = Saved.of(&d);
+    var q = try h.pass(in);
+    const r = (try checkedOf(a, q)).refused;
+    try testing.expectEqual(@as(i128, 409), r.status);
+    try testing.expectEqualStrings("ERR_MADE", r.code.?);
+    try testing.expectEqualStrings(scheduler.Runtime.DST_NOT_EMPTY, r.reason);
+    try testing.expectEqual(@as(usize, 0), try h.write(&q));
+    try before.same(&d);
+}
+
+test "7.1-7: a ping as a `sub` answer — admitted, kernel/taken/<source>/<fact>/<route> stated by its admitting step; the same version again answers 409 ERR_NOT_NEWER, nothing written" {
+    var r = try ReadWorld.init();
+    defer r.deinit();
+    const w = r.w;
+    const a = w.a();
+    const tx = "chain/tx/cd";
+    try follow(w, "chain", tx, "next/heard", "p71");
+    const rc = try r.chain.putFact(a, tx, try be8(a, 1), try chainRec(a, tx, &.{.{ "status", S("pending") }}));
+    const c = try w.enter(try pingArrival(w, "next/heard", "chain", tx));
+    try testing.expect(c == .ready);
+    const o = try w.commit(c.ready);
+    try testing.expect(o == .committed);
+    const tk = (try takenOf(a, w.store(), "chain", tx, "next/heard")).?;
+    try testing.expectEqualSlices(u8, try be8(a, 1), tk.version);
+    try testing.expectEqualSlices(u8, o.committed.admitted, tk.admitted);
+    try testing.expect(try w.store().has(rc));
+    const before = Saved.of(&w.mem);
+    var p = try w.host().pass(try pingArrival(w, "next/heard", "chain", tx));
+    const no = (try checkedOf(a, p)).refused;
+    try testing.expectEqual(@as(i128, 409), no.status);
+    try testing.expectEqualStrings("ERR_NOT_NEWER", no.code.?);
+    try testing.expectEqual(@as(usize, 0), try w.host().write(&p));
+    try before.same(&w.mem);
+}
+
+test "7.1-8: a refused write (a lost condition, nothing changed) — `enter` again with the same arrival and time gives the same step, and that step is the one written" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    var p = try w.host().pass(try w.arrival(try signedBy(a, kk().stranger, "/proven", "again", "s78"), 0));
+    try testing.expect(p.out == .commit and p.out.commit.step != null);
+    const first = try cbor.encode(a, p.step());
+    w.mem.condition_lost = true;
+    try testing.expectEqual(@as(usize, 1), try w.host().write(&p));
+    try testing.expectEqualSlices(u8, first, try cbor.encode(a, p.step()));
+    try testing.expectEqualSlices(u8, Value.cidOf(p.step().get("kernel")).?, try admittedStep(a, w.store()));
+}

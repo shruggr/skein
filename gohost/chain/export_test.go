@@ -8,14 +8,28 @@ import (
 )
 
 // Hooked: every read s's module asks is seen by f first (the tests' look at `validated` and
-// `verified`).
+// `verified`), then answered as production's run answers it (service.go run): the arrival's Passed
+// note included (store.PassedIn).
 func Hooked(s *Service, f func(v []byte)) {
 	s.mod = func(ctx context.Context, frame []byte) ([]byte, error) {
-		p := pendingOf(ctx)
+		p, note := pendingOf(ctx), store.PassedIn(ctx)
 		return s.callWith(frame, func(view func() (store.View, error), v []byte) ([]byte, error) {
 			f(v)
-			return s.Read(viewWith(view, p), v)
+			return s.read(viewWith(view, p), v, note)
 		})
+	}
+}
+
+// KeepValidated: s's shared validated set keeps at most n txids from now (0: none; what it holds
+// beyond n is dropped), so a test can tell the arrival's Passed note from the shared set.
+func KeepValidated(s *Service, n int) {
+	r := &s.validated
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.max = n
+	for len(r.order) > r.max {
+		delete(r.set, r.order[0])
+		r.order = r.order[1:]
 	}
 }
 

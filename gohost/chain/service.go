@@ -119,11 +119,12 @@ func New(c Config) (*Service, error) {
 func (s *Service) Close() error { return s.m.close() }
 
 // run: one call of the chain module, its reads answered by Read over one chain view of the store,
-// opened at the call's first read that needs it and closed when the call returns.
+// opened at the call's first read that needs it and closed when the call returns; `validated` and
+// `verified` also through the arrival's Passed note when ctx carries one (store.WithPassed).
 func (s *Service) run(ctx context.Context, frame []byte) ([]byte, error) {
-	p := pendingOf(ctx)
+	p, note := pendingOf(ctx), store.PassedIn(ctx)
 	return s.callWith(frame, func(view func() (store.View, error), v []byte) ([]byte, error) {
-		return s.Read(viewWith(view, p), v)
+		return s.read(viewWith(view, p), v, note)
 	})
 }
 

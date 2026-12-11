@@ -19,6 +19,12 @@ import (
 // running scripts again, never a fact). None of these reads is a Range: the module states what it
 // relied on itself.
 func (s *Service) Read(view func() (store.View, error), v []byte) ([]byte, error) {
+	return s.read(view, v, nil)
+}
+
+// read: Read, `validated` asking the arrival's Passed note first and `verified` adding to it too
+// (note nil: none; plan-ka-stage5 A-2).
+func (s *Service) read(view func() (store.View, error), v []byte, note *store.Passed) ([]byte, error) {
 	m, err := dagcbor.Map(v)
 	if err != nil {
 		return nil, err
@@ -96,13 +102,14 @@ func (s *Service) Read(view func() (store.View, error), v []byte) ([]byte, error
 		if !ok {
 			return nil, errors.New("chain: validated: want {txid}")
 		}
-		return dagcbor.Encode(s.validated.has(t))
+		return dagcbor.Encode(note.Has(t) || s.validated.has(t))
 	case "verified":
 		for _, x := range asList(m["txids"]) {
 			t, ok := asHash(x)
 			if !ok {
 				return nil, errors.New("chain: verified: want {txids: [bytes(32)]}")
 			}
+			note.Add(t)
 			s.validated.add(t)
 		}
 		return dagcbor.Encode(nil)
