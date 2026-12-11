@@ -140,8 +140,8 @@ pub fn holdsService(a: std.mem.Allocator, s: Store, pending: ?program.Pending, c
 /// A grant changed by a kernel step: `name` (a grant's, a call's or a service's) stated {held} in
 /// the step's `said`, when that changes what its latest statement says (none stated: not held).
 /// Whether it changed.
-pub fn set(a: std.mem.Allocator, s: Store, said: *program.Said, tick: i64, name: []const u8, held: bool) !bool {
-    const now = (try heldAt(a, s, said.pending(tick), name)) orelse false;
+pub fn set(a: std.mem.Allocator, s: Store, said: *program.Said, name: []const u8, held: bool) !bool {
+    const now = (try heldAt(a, s, said.pending(), name)) orelse false;
     if (now == held) return false;
     var m = cbor.MapBuilder.init(a);
     try m.put("held", .{ .bool = held });

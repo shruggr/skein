@@ -1,6 +1,6 @@
-// The kernel's index (issue #30; format 27, plan-facts-index R-c): ORDERED KEYS the store keeps
-// beside its blocks and pointers — the index operations of the storage interface (Backend: keyGet, keyRange, keyPut,
-// keyDel; each engine does them its own way). Each query shape the scheduler asks is its
+// The kernel's index (issue #30; format 28, plan-facts-index R-c): ORDERED KEYS the store keeps
+// beside its blocks and pointers — the index operations of the storage interface (Backend: keyGet,
+// keyRange, keyPut; each engine does them its own way). Each query shape the scheduler asks is its
 // own map, a one-byte tag before the map's key, so that the question is a lookup, a range or a
 // prefix (numbers are 8-byte big-endian with the sign bit flipped, so they order as numbers; CIDs
 // are prefix-free in binary, so concatenations of them split unambiguously; strings are
@@ -10,35 +10,35 @@
 //                                                                its name (raw bytes, then a 0) and its
 //                                                                version — the tick of the step that
 //                                                                stated it and its position in that
-//                                                                step (0 the step's own statement: its
-//                                                                record under `kernel/step` and
+//                                                                step (0 the step itself: the settled
+//                                                                step under `kernel/step` and
 //                                                                `kernel/thread/<T>`; 1, 2, … its
-//                                                                `stated`, in order); the value links the
+//                                                                facts, in order); the value links the
 //                                                                content, so one content under many names
 //                                                                is one block; heads, grants, routes,
 //                                                                subscriptions are facts like any:
 //                                                                no other map)
-//   m meta      "format"                   → 27                  (this index's format)
+//   m meta      "format"                   → 28                  (this index's format)
 //
 // Every map is a function of the log: two runtimes that consumed the same log hold the same keys.
 //
-// THE CLOCK (stage S2): every step is stated — `kernel/step` and `kernel/thread/<its thread>` at
-// (tick, 0), one record, two keys — and the tick is the version of the latest `kernel/step`: nothing
-// takes a tick without a step. A thread's state is its latest statement under its name.
+// THE COMMIT SETTLES THE STEP (kernel-app-agreed-2026-12-10 section 3; plan-ka-stage3 Part B): a
+// write carries at most ONE step — {thread, facts: [{name, id}], ended, client?, kernel: <the
+// kernel's own part>}, naming no tick and no parent — handed to the store with the write's commit.
+// The store settles it there: the next tick after the newest `kernel/step`, the parent that step,
+// the settled step {parent?, tick, thread, facts, ended, client?, kernel} a block stated under
+// `kernel/step` and `kernel/thread/<T>` at (tick, 0), each fact at (tick, its place). The store
+// writes every `v` key; this index writes only the format key (at the first write) and reads.
 //
 // THE WRITES (design 2c and 2b-2). One pointer: `log` names the log's tip (the last entry's CID).
 // An entry is saved ALONE with its commit step (write 1: its blocks, the step that commits it, the
-// transaction it names), moving `log` — the slot; then what that leaves due runs in a write of its
-// own (write 2). Each write: the blocks go into the store's open batch as they are put (and are read
-// back from it), the index changes are held here (the overlay, below), and `commit` puts the overlay
-// into the batch, holds THE ONE GUARD — the latest `kernel/step` this writer loaded or last wrote is
-// still the latest (Backend.hold: the store reads it again at its commit) — moves `log` "from what
-// this writer loaded or last wrote, only if still it" when it moves, and commits — all or nothing.
-// `rollback` drops it all. A write refused (another writer stepped, or took the slot, first) wrote
-// nothing: `reload` takes in the stored position and the writer goes on.
-//
-// A step's own uncommitted changes are seen by its own reads: the overlay (key → value | deleted)
-// answers a point read first; a range read merges it over the store's rows.
+// transaction it names), moving `log` — the slot. Each write: `begin` opens the store's batch before
+// the write's first read (the store notes what the write reads from there, and holds it at the
+// commit: a read it depends on that changed refuses the write, error.ConditionLost); the blocks go
+// into the batch as they are put (and are read back from it); `commit` moves `log` "from what this
+// writer loaded or last wrote, only if still it" when it moves, and commits with the step — all or
+// nothing. `rollback` drops it all. A write refused wrote nothing: `reload` takes in the stored
+// position and the writer goes on.
 //
 const std = @import("std");
 const cbor = @import("cbor");
@@ -56,7 +56,8 @@ pub const Backend = struct {
         has: *const fn (ctx: *anyopaque, cid: []const u8) anyerror!bool,
         put: *const fn (ctx: *anyopaque, cid: []const u8, bytes: []const u8) anyerror!void,
         begin: *const fn (ctx: *anyopaque) anyerror!void,
-        commit: *const fn (ctx: *anyopaque) anyerror!void,
+        /// The batch, with the one step it settles (dag-cbor; null: none) — all or nothing.
+        commit: *const fn (ctx: *anyopaque, step: ?[]const u8) anyerror!void,
         rollback: *const fn (ctx: *anyopaque) void,
         pointer: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8,
         /// WP-K2: the move "from `expected` to `cid` only if the pointer is still `expected`" (null: the
@@ -73,7 +74,6 @@ pub const Backend = struct {
         /// hi null: no upper bound.
         keyRange: *const fn (ctx: *anyopaque, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) anyerror![]KV,
         keyPut: *const fn (ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void,
-        keyDel: *const fn (ctx: *anyopaque, key: []const u8) anyerror!void,
 
         /// The chain slice: a read-only backend over another source — another instance by its handle, or `chain` — read with
         /// get/has/keyGet/keyRange; null: no such source. Its keys are an index's (the events map,
@@ -86,13 +86,6 @@ pub const Backend = struct {
         /// error.ConditionLost when a condition of it no longer holds (the chain's, or the host's on
         /// another source's keys a check read): nothing written. A read-only backend refuses it.
         chainPart: *const fn (ctx: *anyopaque, part: []const u8) anyerror!void,
-        /// A read of the store's own keys the open batch relies on (design 2b-2: "commit these writes
-        /// if what was read is unchanged"; kernel-app-agreed §3: "its version was x"):
-        /// `keyRange(lo, hi, limit, reverse)` found the keys `got` (each a fact's name and version),
-        /// in that order. At the commit the store reads the same range again from its committed
-        /// keys; other keys refuse the batch with error.ConditionLost, nothing written. Outside a
-        /// batch, or a read-only backend: refused.
-        hold: *const fn (ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, got: []const []const u8) anyerror!void,
     };
 };
 
@@ -116,12 +109,13 @@ pub const Map = enum(u8) {
 };
 
 /// The store format this kernel writes (see the header): the maps `v`, `m`; every
-/// step stated under `kernel/step` and `kernel/thread/<T>` at its version (tick, 0), its statements
-/// at (tick, 1, 2, …) — the commit step's `kernel/request`, `kernel/unique`, `kernel/taken`, a wait's
-/// `kernel/await/<S>`, a head's `kernel/head/<name>` (an app's files git trees at heads
-/// `<app>/<head>`); the one pointer `log`. A store in any other format is refused
-/// (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
-pub const FORMAT: i64 = 27;
+/// step settled by the store — {parent?, tick, thread, facts, ended, client?, kernel} — stated under
+/// `kernel/step` and `kernel/thread/<T>` at its version (tick, 0), its facts at (tick, 1, 2, …) — the
+/// commit step's `kernel/request`, `kernel/unique`, `kernel/taken`, a wait's `kernel/await/<S>`, a
+/// head's `kernel/head/<name>` (an app's files git trees at heads `<app>/<head>`); the one pointer
+/// `log`. A store in any other format is refused (OLD_FORMAT_REFUSAL); the history of the formats is
+/// in the repository's log.
+pub const FORMAT: i64 = 28;
 
 /// Why a store in another format than FORMAT is refused (one written before format 14 included), one line.
 pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";
@@ -148,12 +142,9 @@ pub const Root = struct {
     }
 };
 
-/// The index's own position: the log's tip (null: none) and the latest step — its tick (0: none)
-/// and its record.
+/// The index's own position: the log's tip (null: none).
 const Pos = struct {
     tip: Root = .{},
-    tick: i64 = 0,
-    step: Root = .{},
 };
 
 pub const Index = struct {
@@ -162,10 +153,11 @@ pub const Index = struct {
     read_only: bool,
     /// Scratch for reads (reset at each commit and rollback).
     arena: std.heap.ArenaAllocator,
-    /// The write's index changes, full key (tag ‖ map key) → dag-cbor value | null (deleted); keys
-    /// and values in `ov_arena`.
-    overlay: std.StringHashMapUnmanaged(?[]u8) = .empty,
+    /// The write's own: its step and its chain part (reset at each commit and rollback).
     ov_arena: std.heap.ArenaAllocator,
+    /// The step the write settles (dag-cbor, in ov_arena), handed to the store with the commit;
+    /// null: none.
+    step: ?[]const u8 = null,
     /// The store's batch is open (opened at the write's first block or at its commit).
     batch: bool = false,
     pos: Pos = .{},
@@ -193,7 +185,6 @@ pub const Index = struct {
     /// Freed; an open batch is dropped (nothing of an uncommitted write is written).
     pub fn deinit(ix: *Index) void {
         if (ix.batch) ix.backend.vt.rollback(ix.backend.ctx);
-        ix.overlay.deinit(ix.gpa);
         ix.ov_arena.deinit();
         ix.arena.deinit();
         ix.gpa.destroy(ix);
@@ -206,8 +197,7 @@ pub const Index = struct {
 
     // ------------------------------------------------------------ open
 
-    /// Read the store's position: the `log` pointer, the format (a meta key), the latest step (the
-    /// last `kernel/step` key). A store with a `state` pointer and no `log` was written before format
+    /// Read the store's position: the `log` pointer, the format (a meta key). A store with a `state` pointer and no `log` was written before format
     /// 14: `old_format`, nothing read (the caller refuses it). Called again by `reload` (a write
     /// refused because another writer stepped or moved `log` first). true: the store has a log.
     pub fn load(ix: *Index) !bool {
@@ -224,47 +214,15 @@ pub const Index = struct {
             return false;
         };
         if (lp != null and fmt == null) return error.BadIndex;
-        var p = Pos{ .tip = Root.of(lp) };
-        const lo = try stepLo(s);
-        const last = try ix.backend.vt.keyRange(ix.backend.ctx, s, lo, try stepHi(s), 1, true);
-        if (last.len == 1) {
-            const rest = last[0].key[lo.len..];
-            if (rest.len != 16 or readBe64(rest[8..16]) != 0) return error.BadIndex;
-            p.tick = readBe64(rest[0..8]);
-            const v = cbor.decode(s, last[0].value) catch return error.BadIndex;
-            p.step = Root.of(Value.cidOf(v) orelse return error.BadIndex);
-        }
+        const p = Pos{ .tip = Root.of(lp) };
         ix.log_ptr = Root.of(lp);
         ix.pos = p;
         ix.committed = p;
         return lp != null;
     }
 
-    /// The keys of `kernel/step` (its full keys, the map's tag first): [lo, hi).
-    fn stepLo(a: std.mem.Allocator) ![]u8 {
-        return cat(a, .{ &[_]u8{Map.events.tag()}, logm.STEP_FACT, &[_]u8{0} });
-    }
-    fn stepHi(a: std.mem.Allocator) ![]u8 {
-        return cat(a, .{ &[_]u8{Map.events.tag()}, logm.STEP_FACT, &[_]u8{1} });
-    }
-
-    /// THE ONE GUARD (stage S2), held on the open batch: the latest `kernel/step` is still the one
-    /// this writer loaded or last wrote (none: there is none) — the store reads it again at the
-    /// commit and refuses the batch (error.ConditionLost) when another writer stepped first.
-    fn holdGuard(ix: *Index, a: std.mem.Allocator) !void {
-        const b = ix.backend;
-        const lo = try stepLo(a);
-        var key: [1][]const u8 = undefined;
-        var got: []const []const u8 = &.{};
-        if (ix.committed.step.get() != null) {
-            key[0] = try cat(a, .{ lo, try versionKey(a, .{ .tick = ix.committed.tick, .i = 0 }) });
-            got = &key;
-        }
-        try b.vt.hold(b.ctx, lo, try stepHi(a), 1, true, got);
-    }
-
-    /// The position as the store holds it again (design 2b-2: a write refused because another writer
-    /// stepped or moved `log` first wrote nothing): the write dropped, everything `load` reads read
+    /// The position as the store holds it again (design 2b-2: a write refused because a read it
+    /// depends on changed, or another writer moved `log` first, wrote nothing): the write dropped, everything `load` reads read
     /// again. The index goes on from there.
     pub fn reload(ix: *Index) !void {
         ix.rollback();
@@ -287,28 +245,28 @@ pub const Index = struct {
     }
 
     fn changed(ix: *Index) bool {
-        const p = ix.pos;
-        const c = ix.committed;
-        return ix.overlay.count() > 0 or !optEq(p.tip.get(), c.tip.get()) or p.tick != c.tick;
+        return ix.step != null or !optEq(ix.pos.tip.get(), ix.committed.tip.get());
     }
 
-    /// The write: the overlay into the batch; the one guard held (holdGuard) — by every write, one
-    /// that changed nothing too (a writer whose position another writer stepped past learns it
-    /// here); `log` moved from the tip this index loaded or last wrote, only if still it (a write
-    /// that saves an entry: the slot); committed. On any error nothing is written: the caller rolls
-    /// back (error.ConditionLost: another writer stepped first; error.PointerMoved: another writer
+    /// The write opened (Store.begin): the store's batch, before the write's first read — what the
+    /// write reads from here is what it depends on (the store holds it at the commit).
+    pub fn begin(ix: *Index) !void {
+        if (ix.read_only) return;
+        try ix.ensureBatch();
+    }
+
+    /// The write: the format key at the store's first write; `log` moved from the tip this index
+    /// loaded or last wrote, only if still it (a write that saves an entry: the slot); committed with
+    /// the step it settles. On any error nothing is written: the caller rolls back
+    /// (error.ConditionLost: a read the write depends on changed; error.PointerMoved: another writer
     /// took the slot first — `reload`, and go on).
     pub fn commit(ix: *Index) !void {
         if (ix.read_only) return;
         const b = ix.backend;
         const s = ix.scratch();
-        if (ix.changed() and ix.log_ptr.get() == null and ix.committed.tip.get() == null) try ix.metaPut("format", FORMAT);
+        const first = ix.changed() and ix.log_ptr.get() == null and ix.committed.tip.get() == null;
         try ix.ensureBatch();
-        var it = ix.overlay.iterator();
-        while (it.next()) |e| {
-            if (e.value_ptr.*) |v| try b.vt.keyPut(b.ctx, e.key_ptr.*, v) else try b.vt.keyDel(b.ctx, e.key_ptr.*);
-        }
-        try ix.holdGuard(s);
+        if (first) try b.vt.keyPut(b.ctx, try fullKey(s, .meta, "format"), try cbor.encode(s, cbor.int(FORMAT)));
         const to = ix.pos.tip.get();
         const moves = !optEq(to, ix.log_ptr.get());
         // The chain module's part of this write, handed to the batch (only a write that moves `log`
@@ -319,14 +277,14 @@ pub const Index = struct {
         }
         if (moves) try b.vt.setPointer(b.ctx, POINTER, to.?, ix.log_ptr.get());
         ix.batch = false;
-        try b.vt.commit(b.ctx);
+        try b.vt.commit(b.ctx, ix.step);
         ix.log_ptr = Root.of(to);
         ix.committed = ix.pos;
         ix.resetWrite();
     }
 
-    /// Nothing of the write is written: the batch dropped, the overlay and the position back to the
-    /// last commit.
+    /// Nothing of the write is written: the batch dropped, the step and the position back to the last
+    /// commit.
     pub fn rollback(ix: *Index) void {
         if (ix.batch) ix.backend.vt.rollback(ix.backend.ctx);
         ix.batch = false;
@@ -336,17 +294,13 @@ pub const Index = struct {
 
     fn resetWrite(ix: *Index) void {
         ix.chain_part = null;
-        ix.overlay.clearRetainingCapacity();
+        ix.step = null;
         _ = ix.ov_arena.reset(.retain_capacity);
         ix.resetScratch();
     }
 
     fn resetScratch(ix: *Index) void {
         _ = ix.arena.reset(.retain_capacity);
-    }
-
-    fn metaPut(ix: *Index, name: []const u8, n: i64) !void {
-        try ix.mapPut(.meta, name, cbor.int(n));
     }
 
     // ------------------------------------------------------------ keys
@@ -379,16 +333,6 @@ pub const Index = struct {
         return k;
     }
 
-    fn mapSet(ix: *Index, m: Map, key: []const u8, v: ?Value) !void {
-        const oa = ix.ov_arena.allocator();
-        const k = try fullKey(oa, m, key);
-        const b: ?[]u8 = if (v) |x| try cbor.encode(oa, x) else null;
-        try ix.overlay.put(ix.gpa, k, b);
-    }
-    fn mapPut(ix: *Index, m: Map, key: []const u8, v: Value) !void {
-        return ix.mapSet(m, key, v);
-    }
-
     /// The least key after every key `p` starts (null: none — p is empty or all 0xff).
     fn successor(a: std.mem.Allocator, p: []const u8) !?[]u8 {
         var i = p.len;
@@ -401,37 +345,14 @@ pub const Index = struct {
     }
 
     /// The map's keys in [lo, hi) (lo null: from the first; hi null: to the last), in key order or
-    /// reverse, at most `limit` (null: all): the store's rows with the write's own changes over them.
+    /// reverse, at most `limit` (null: all): the store's committed rows (a step's own facts are its
+    /// Said, program.zig eventsRows).
     fn range(ix: *Index, a: std.mem.Allocator, m: Map, lo: ?[]const u8, hi: ?[]const u8, limit: ?usize, reverse: bool) ![]Row {
         const flo = try fullKey(a, m, lo orelse "");
         const fhi = if (hi) |h| try fullKey(a, m, h) else try a.dupe(u8, &[_]u8{m.tag() + 1});
-        const In = struct {
-            fn in(k: []const u8, l: []const u8, h: []const u8) bool {
-                return std.mem.order(u8, k, l) != .lt and std.mem.order(u8, k, h) == .lt;
-            }
-        };
-        var dels: usize = 0;
-        var mine = std.StringHashMap(?[]u8).init(a);
-        var it = ix.overlay.iterator();
-        while (it.next()) |e| if (In.in(e.key_ptr.*, flo, fhi)) {
-            try mine.put(e.key_ptr.*, e.value_ptr.*);
-            if (e.value_ptr.* == null) dels += 1;
-        };
-        const rows: []KV = try ix.backend.vt.keyRange(ix.backend.ctx, a, flo, fhi, if (limit) |l| l + dels else 0, reverse);
-        var out = std.array_list.Managed(KV).init(a);
-        for (rows) |r| if (!mine.contains(r.key)) try out.append(r);
-        var mi = mine.iterator();
-        while (mi.next()) |e| if (e.value_ptr.*) |v| try out.append(.{ .key = @constCast(e.key_ptr.*), .value = v });
-        const Ord = struct {
-            fn lt(rev: bool, x: KV, y: KV) bool {
-                const o = std.mem.order(u8, x.key, y.key);
-                return if (rev) o == .gt else o == .lt;
-            }
-        };
-        if (mine.count() > 0) std.mem.sort(KV, out.items, reverse, Ord.lt);
-        const n = if (limit) |l| @min(l, out.items.len) else out.items.len;
-        const res = try a.alloc(Row, n);
-        for (out.items[0..n], res) |kv, *r| r.* = .{ .key = kv.key[1..], .value = cbor.decode(a, kv.value) catch return error.BadIndex };
+        const rows: []KV = try ix.backend.vt.keyRange(ix.backend.ctx, a, flo, fhi, limit orelse 0, reverse);
+        const res = try a.alloc(Row, rows.len);
+        for (rows, res) |kv, *r| r.* = .{ .key = kv.key[1..], .value = cbor.decode(a, kv.value) catch return error.BadIndex };
         return res;
     }
     fn scan(ix: *Index, a: std.mem.Allocator, m: Map, lo: ?[]const u8, hi: ?[]const u8) ![]Row {
@@ -594,6 +515,7 @@ pub const Index = struct {
         .logAppend = logAppendFn,
         .logTip = logTipFn,
         .stepPut = stepPutFn,
+        .begin = beginFn,
         .commit = commitFn,
         .rollback = rollbackFn,
         .reload = reloadFn,
@@ -602,32 +524,18 @@ pub const Index = struct {
         .chainPart = chainPartFn,
     };
 
-    /// Stage S2: a step stated (store.zig stepPut) — its record put, stated under `kernel/step` and
-    /// `kernel/thread/<its thread>` at (tick, 0), the tick the next after the newest step's (read
-    /// through `events`), and its
-    /// `stated` items ({name, value: <link>}) each at (tick, its position: 1, 2, …), in the write.
-    fn stepPutFn(ctx: *anyopaque, a: std.mem.Allocator, record: Value) anyerror!storem.StepAt {
+    /// Part B: the step the write settles (store.zig stepPut) — {thread, facts, ended, client?,
+    /// kernel}, handed to the store with the write's commit (one per write).
+    fn stepPutFn(ctx: *anyopaque, step: Value) anyerror!void {
         const ix = self(ctx);
         if (ix.read_only) return error.ReadOnly;
-        const s = ix.scratch();
-        const thread = Value.cidOf(record.get("thread")) orelse return error.BadStep;
-        const cid = try ix.putValue(a, record);
-        // The next tick after the newest step, as `events` reads it (store.zig latestStep).
-        const newest = try ix.eventsRead(s, .{ .name = logm.STEP_FACT, .latest = true });
-        const t = (if (newest.len > 0) newest[0].version.tick else 0) + 1;
-        const link = Value{ .cid = cid };
-        try ix.mapPut(.events, try eventKey(s, logm.STEP_FACT, .{ .tick = t, .i = 0 }), link);
-        try ix.mapPut(.events, try eventKey(s, try logm.threadFactName(s, thread), .{ .tick = t, .i = 0 }), link);
-        if (record.get("stated")) |st| {
-            if (st != .array) return error.BadStep;
-            for (st.array, 0..) |x, i| {
-                const it = logm.itemOf(x) orelse return error.BadStep;
-                try ix.mapPut(.events, try eventKey(s, it.name, .{ .tick = t, .i = @intCast(i + 1) }), .{ .cid = it.value });
-            }
-        }
-        ix.pos.tick = t;
-        ix.pos.step = Root.of(cid);
-        return .{ .tick = t, .cid = cid };
+        if (ix.step != null) return error.OneStepPerWrite;
+        try ix.ensureBatch();
+        ix.step = try cbor.encode(ix.ov_arena.allocator(), step);
+    }
+
+    fn beginFn(ctx: *anyopaque) anyerror!void {
+        return self(ctx).begin();
     }
 
     fn eventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror![]storem.EventRow {

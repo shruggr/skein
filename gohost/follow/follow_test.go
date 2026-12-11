@@ -746,6 +746,8 @@ func (s *failingStore) Commit() error {
 	return s.Store.Commit()
 }
 
+func (s *failingStore) Step(st store.Step) error { return s.Store.(store.Conditional).Step(st) }
+
 func (s *failingStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
 
 func (s *failingStore) Chain(p store.ChainPart) error { return s.Store.(store.Conditional).Chain(p) }

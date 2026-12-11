@@ -90,23 +90,22 @@ pub fn contentOf(a: std.mem.Allocator, fact: Value) !Value {
     return rec.value();
 }
 
-/// Runtime stage B (objects): one item of a step's list of what it stated (its step record's `stated`),
-/// {name, value: <the content's link>} — a list, in step order: a name may repeat, an item's version
-/// is the step's tick and its position (its index + 1: 0 is the step's own statement). The index keys
-/// a fact by the item's name and links the item's value.
+/// One fact of a step (its settled step's `facts`), {name, id: <the content's link>} — a list, in
+/// step order: a name may repeat, a fact's version is the step's tick and its place (its index + 1:
+/// 0 is the step itself). The index keys a fact by its name and links its content.
 pub const Item = struct { name: []const u8, value: []const u8 };
 
 pub fn itemValue(a: std.mem.Allocator, it: Item) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("name", cbor.string(it.name));
-    try m.put("value", cbor.cidv(it.value));
+    try m.put("id", cbor.cidv(it.value));
     return m.value();
 }
 
-/// An item as the step record holds it, or null when it is not one.
+/// A fact as the settled step holds it, or null when it is not one.
 pub fn itemOf(v: Value) ?Item {
     if (v != .map) return null;
-    return .{ .name = Value.str(v.get("name")) orelse return null, .value = Value.cidOf(v.get("value")) orelse return null };
+    return .{ .name = Value.str(v.get("name")) orelse return null, .value = Value.cidOf(v.get("id")) orelse return null };
 }
 
 /// Whether `name` is an event name (0.5.0): a slash path of segments — not empty, no empty segment
@@ -128,10 +127,22 @@ pub fn underApp(name: []const u8, app: []const u8) bool {
 /// The kernel's own name (design 2d): its facts are stated under it, as `/kernel/claim` is its own
 /// route. No app takes it (boot_manifest.zig reserved_names; the `head` operation, scheduler.zig).
 pub const KERNEL = "kernel";
-/// Every step is stated (stage S2): its record under `kernel/step` and under `kernel/thread/<the
-/// thread, base32>`, both at the step's version (its tick, position 0) — one record, two keys. The
-/// tick is the version of the latest `kernel/step`; a thread's state is its latest statement.
+/// Every step is stated (stage S2; Part B: settled by the store at its commit): the settled step
+/// {parent?, tick, thread, facts, ended, client?, kernel} under `kernel/step` and under
+/// `kernel/thread/<the thread, base32>`, both at the step's version (its tick, position 0) — one
+/// record, two keys. The tick is the version of the newest `kernel/step`; a thread's state is its
+/// newest step (its newest place-0 row).
 pub const STEP_FACT = "kernel/step";
+
+/// A settled step and the kernel's own part it links ({in, at, vars_in?, request?, method, launched,
+/// vars?, end, fuel, stderr?}): read by the settled step's CID.
+pub const StepParts = struct { settled: Value, kernel: Value };
+
+pub fn stepParts(a: std.mem.Allocator, s: Store, settled: []const u8) !StepParts {
+    const st = (try s.get(a, settled)) orelse return error.NotFound;
+    const kc = Value.cidOf(st.get("kernel")) orelse return error.BadStep;
+    return .{ .settled = st, .kernel = (try s.get(a, kc)) orelse return error.NotFound };
+}
 pub const THREAD_FACTS = "kernel/thread/";
 
 /// `kernel/thread/<thread, base32>`.
@@ -624,7 +635,7 @@ pub fn isGenesis(x: ?Value) bool {
 pub fn genesisOf(a: std.mem.Allocator, s: Store) !Value {
     // The first step's entry (the genesis is the first step), by one lookup.
     const step = (try s.firstStep(a)) orelse return error.EmptyLog;
-    const rec = (try s.get(a, step)) orelse return error.NotFound;
+    const rec = (try stepParts(a, s, step)).kernel;
     const first = Value.cidOf(rec.get("in")) orelse return error.NotFound;
     const e = (try s.get(a, first)) orelse return error.NotFound;
     const gc = Value.cidOf(e.get("genesis")) orelse return error.NoGenesis;

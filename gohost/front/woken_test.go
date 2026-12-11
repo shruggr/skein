@@ -59,6 +59,14 @@ func rowsOf(t *testing.T, f *Front, thread cid.Cid) (steps, marks []map[string]a
 		for _, x := range rows.([]any) {
 			m := x.(map[string]any)
 			if m["version"].(map[string]any)["i"] == int64(0) {
+				// A step: its kernel part (the settled step links it) as "part".
+				p, err := c.Op("get", m["record"].(map[string]any)["kernel"])
+				if err != nil || p.Error != "" {
+					t.Fatalf("get: %v %s", err, p.Error)
+				}
+				if m["part"], err = dagcbor.Decode(p.OK); err != nil {
+					t.Fatal(err)
+				}
 				steps = append(steps, m)
 			} else {
 				marks = append(marks, m)
@@ -112,7 +120,7 @@ func TestWokenTwice(t *testing.T) {
 			if len(steps) != 2 {
 				t.Fatalf("%d steps of W", len(steps))
 			}
-			end, _ := steps[1]["record"].(map[string]any)["end"].(map[string]any)
+			end, _ := steps[1]["part"].(map[string]any)["end"].(map[string]any)
 			wait, _ := end["continue"].(map[string]any)["wait"].([]any)
 			s1, _ := wait[0].(cid.Cid)
 			// S1 answered with S2's id: W woken once, now waiting on S2.

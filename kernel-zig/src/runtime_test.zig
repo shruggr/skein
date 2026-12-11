@@ -153,7 +153,7 @@ const Mem = struct {
         self(ctx).keys.begin();
         self(ctx).moved_log = false;
     }
-    fn commit(ctx: *anyopaque) anyerror!void {
+    fn commit(ctx: *anyopaque, step: ?[]const u8) anyerror!void {
         const m = self(ctx);
         const moved = m.moved_log;
         m.moved_log = false;
@@ -167,6 +167,20 @@ const Mem = struct {
             m.keys.rollback();
             return error.Disk;
         };
+        // Part B: the step settled, as the host's store does (test_keys.zig settle).
+        if (step) |b| {
+            var arena = std.heap.ArenaAllocator.init(m.gpa);
+            defer arena.deinit();
+            const st = m.keys.settle(arena.allocator(), b) catch |err| {
+                m.keys.rollback();
+                return err;
+            };
+            m.keys.checkHolds() catch |err| {
+                m.keys.rollback();
+                return err;
+            };
+            try put(m, st.cid, st.bytes);
+        }
         try m.keys.commit();
         m.commits += 1;
     }
@@ -177,18 +191,15 @@ const Mem = struct {
     }
     fn keyGet(ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
         self(ctx).rows += 1;
-        return self(ctx).keys.get(a, key);
+        return self(ctx).keys.readKey(a, key);
     }
     fn keyRange(ctx: *anyopaque, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) anyerror![]index.KV {
-        const r = try self(ctx).keys.range(a, lo, hi, limit, reverse);
+        const r = try self(ctx).keys.read(a, lo, hi, limit, reverse);
         self(ctx).rows += r.len;
         return r;
     }
     fn keyPut(ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
         return self(ctx).keys.put(key, value);
-    }
-    fn keyDel(ctx: *anyopaque, key: []const u8) anyerror!void {
-        return self(ctx).keys.del(key);
     }
     fn pointer(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
         const p = self(ctx).ptrs.get(name) orelse return null;
@@ -228,10 +239,7 @@ const Mem = struct {
         }
         try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .source = source, .chainPart = chainPart, .hold = hold };
-    fn hold(ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, got: []const []const u8) anyerror!void {
-        return self(ctx).keys.hold(lo, hi, limit, reverse, got);
-    }
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = source, .chainPart = chainPart };
     fn backend(m: *Mem) index.Backend {
         return .{ .ctx = m, .vt = &vt };
     }
@@ -291,7 +299,7 @@ const Snap = struct {
     fn keyPut(_: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
         return error.ReadOnly;
     }
-    fn keyDel(_: *anyopaque, _: []const u8) anyerror!void {
+    fn commit(_: *anyopaque, _: ?[]const u8) anyerror!void {
         return error.ReadOnly;
     }
     fn pointer(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?[]u8 {
@@ -301,10 +309,7 @@ const Snap = struct {
     fn setPointer(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!void {
         return error.ReadOnly;
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = begin, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .source = noSource, .chainPart = noTx, .hold = noHold };
-    fn noHold(_: *anyopaque, _: []const u8, _: ?[]const u8, _: usize, _: bool, _: []const []const u8) anyerror!void {
-        return error.ReadOnly;
-    }
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = noSource, .chainPart = noTx };
     fn noSource(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;
     }
@@ -925,7 +930,7 @@ fn takenOf(a: std.mem.Allocator, s: Store, source: []const u8, fact: []const u8,
     if (rows.len == 0) return null;
     const read = (try s.get(a, rows[0].record)).?;
     for (try s.events(a, .{ .name = logm.STEP_FACT })) |r| if (r.version.tick == rows[0].version.tick)
-        return .{ .version = Value.bytesOf(read.get("version")).?, .entry = Value.cidOf((try s.get(a, r.record)).?.get("in")).? };
+        return .{ .version = Value.bytesOf(read.get("version")).?, .entry = Value.cidOf((try stepView(a, s, r.record)).get("in")).? };
     return error.NotFound;
 }
 
@@ -1012,18 +1017,29 @@ fn commitDue(a: std.mem.Allocator, rt: *scheduler.Runtime, ready: Value) !Out {
 /// The latest step ends "continue now": its processing (its due write) is due.
 fn dueNow(a: std.mem.Allocator, s: Store) !bool {
     const l = (try s.latestStep(a)) orelse return false;
-    return scheduler.Runtime.endKind((try s.get(a, l.cid)).?) == .now;
+    return scheduler.Runtime.endKind(try stepView(a, s, l.cid)) == .now;
 }
 
 /// A thread's latest step's record (its latest `kernel/thread/<it>`).
 fn lastOf(s: Store, a: std.mem.Allocator, t: []const u8) !Value {
-    return (try scheduler.Runtime.lastStepIn(a, s, t)).?.rec;
+    return stepView(a, s, (try scheduler.Runtime.lastStepIn(a, s, t)).?.cid);
+}
+
+/// A step as the tests read it (Part B): the settled step's fields (tick, parent?, thread, facts,
+/// ended, client?, kernel) and its kernel part's (in, at, vars_in?, request?, method, launched,
+/// vars?, end, fuel, stderr?) in one map — no name is in both.
+fn stepView(a: std.mem.Allocator, s: Store, settled: []const u8) !Value {
+    const p = try logm.stepParts(a, s, settled);
+    var m = cbor.MapBuilder.init(a);
+    for (p.settled.map) |e| try m.put(e.key, e.value);
+    for (p.kernel.map) |e| try m.put(e.key, e.value);
+    return m.value();
 }
 
 /// Every step of a thread, in order (its `kernel/thread/<it>` statements), commit steps included.
 fn stepsOf(s: Store, a: std.mem.Allocator, t: []const u8) ![]Value {
     var out = std.array_list.Managed(Value).init(a);
-    for (try stepRows(s, a, t)) |r| try out.append((try s.get(a, r.record)).?);
+    for (try stepRows(s, a, t)) |r| try out.append(try stepView(a, s, r.record));
     return out.items;
 }
 
@@ -1057,7 +1073,7 @@ fn stepRows(s: Store, a: std.mem.Allocator, t: []const u8) ![]storem.EventRow {
 
 /// A step's own statements (its `stated`, the markers — `kernel/thread/<it>` — left out).
 fn ownStated(rec: Value) []const Value {
-    const all = rec.get("stated").?.array;
+    const all = rec.get("facts").?.array;
     var n: usize = all.len;
     while (n > 0 and std.mem.startsWith(u8, Value.str(all[n - 1].get("name")) orelse "", logm.THREAD_FACTS)) n -= 1;
     return all[0..n];
@@ -1616,8 +1632,7 @@ test "kernel-app stage 1: a request's thread ID does not move when other steps l
     try testing.expectEqualSlices(u8, g, Value.cidOf(go.get("arrival").?.get("genesis")).?);
 }
 
-/// The lines saying a write was refused by the one guard (a condition lost: another writer stepped
-/// first).
+/// The lines saying a write was refused (a condition lost: what it or its check read changed).
 fn lostLines(w: *World) usize {
     var n: usize = 0;
     for (w.lines.items) |l| if (std.mem.indexOf(u8, l, "condition of the write lost") != null) {
@@ -1802,7 +1817,7 @@ test "skein next: claim — root to the claimant's key and the claim row removed
     // `kernel/claim` → the claim's entry — and moved no head `claim`; stage S5: then its row's
     // removal, {removed: <the row>}.
     const last = (try scheduler.Runtime.lastStepIn(a, w.store(), c.thread.?)).?;
-    const st = last.rec.get("stated").?.array;
+    const st = last.settled.get("facts").?.array;
     try testing.expectEqual(@as(usize, 3), st.len);
     try testing.expectEqualStrings(try logm.routeFactName(a, dispatch.rowOf(claim_row).?), logm.itemOf(st[2]).?.name);
     const removed = (try w.store().get(a, logm.itemOf(st[2]).?.value)).?;
@@ -1834,7 +1849,7 @@ test "stage S4: a grant is a fact its kernel step states — {held}, only when i
             const c = try ww.arrive(try signedBy(al, kk().root, "/kernel/grant", try cbor.encode(al, body), nonce));
             try testing.expectEqualStrings("finished", c.state);
             const last = (try scheduler.Runtime.lastStepIn(al, ww.store(), c.thread.?)).?;
-            return .{ .changed = (try bodyOf(al, c.answer)).get("done").?.get("changed").?.bool, .stated = last.rec.get("stated").?.array };
+            return .{ .changed = (try bodyOf(al, c.answer)).get("done").?.get("changed").?.bool, .stated = last.settled.get("facts").?.array };
         }
         fn role(al: std.mem.Allocator, op: []const u8) !Value {
             var m = cbor.MapBuilder.init(al);
@@ -1903,7 +1918,7 @@ test "stage S4: the genesis's step states its grants (role order, keys as listed
     const t = Value.cidOf((try w.store().get(a, first)).?.get("thread")).?;
     const last = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?;
     try testing.expectEqualStrings("kernel.genesis", Value.str(last.rec.get("method")).?);
-    const st = last.rec.get("stated").?.array;
+    const st = last.settled.get("facts").?.array;
     // Its grants, then (stage S5) its routes, then (heads as facts) its image's installed app:
     // `kernel/head/next/app` → the app record (this genesis has no system tree), then (the fuel stage)
     // the fuel compiler the kernel declares.
@@ -1929,7 +1944,7 @@ test "stage S4 (F): a genesis whose tree, or a head's record, is not in the stor
         const last = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?;
         try testing.expectEqualStrings("kernel.genesis", Value.str(last.rec.get("method")).?);
         try testing.expectEqual(scheduler.Runtime.EndKind.failed, scheduler.Runtime.endKind(last.rec));
-        try testing.expectEqual(@as(usize, 0), last.rec.get("stated").?.array.len);
+        try testing.expectEqual(@as(usize, 0), last.settled.get("facts").?.array.len);
         try testing.expectEqual(@as(usize, 0), (try dispatch.current(a, w.store(), null)).len); // no route stated
         try testing.expect((try w.head("next/app")) == null);
         try testing.expect((try w.head("main")) == null);
@@ -2060,9 +2075,9 @@ fn pingV(v: Value) []const u8 {
     return Value.str(v.get("v")) orelse "?";
 }
 
-/// Runtime stage B (objects): the content link of an item of a step's `stated` ({name, value}).
+/// Runtime stage B (objects): the content link of an item of a settled step's `facts` ({name, id}).
 fn itemValue(x: Value) []const u8 {
-    return Value.cidOf(x.get("value")).?;
+    return Value.cidOf(x.get("id")).?;
 }
 
 /// `v` of each value of a list, joined ("aba").
@@ -2173,15 +2188,17 @@ test "runtime stage B (objects, P1): one content under many names — {x: 1} sta
     const content = (try w.store().get(a, id)).?;
     try testing.expectEqual(@as(usize, 1), content.map.len);
     try testing.expectEqual(@as(i128, 1), Value.intOf(content.get("x")).?);
-    // What the request added: its entry, request package, opening record, its two steps' records
-    // and what they link (the done value, the vars), the request fact's {} — and ONE content.
+    // What the request added: its entry, request package, opening record, its two steps (each a
+    // settled step and the kernel part it links) and what they link (the done value, the vars), the
+    // request fact's {} — and ONE content.
     const entry = (try w.store().get(a, c.entry)).?;
     const pkg = Value.cidOf(entry.get("request")).?;
     const rows = try stepRows(w.store(), a, c.thread.?);
     try testing.expectEqual(@as(usize, 2), rows.len);
     const upd = rows[1].record;
-    const urec = (try w.store().get(a, upd)).?;
-    const links = [_]?[]const u8{ c.entry, pkg, c.thread.?, rows[0].record, upd, Value.cidOf(urec.get("end").?.get("done")), Value.cidOf(urec.get("vars")), try w.store().put(a, logm.requestFact()), id };
+    const urec = try stepView(a, w.store(), upd);
+    const k0 = Value.cidOf((try w.store().get(a, rows[0].record)).?.get("kernel"));
+    const links = [_]?[]const u8{ c.entry, pkg, c.thread.?, rows[0].record, k0, upd, Value.cidOf(urec.get("kernel")), Value.cidOf(urec.get("end").?.get("done")), Value.cidOf(urec.get("vars")), try w.store().put(a, logm.requestFact()), id };
     for (try newBlocks(a, &w.mem, before)) |x| {
         var known = false;
         for (links) |l| if (l) |y| {
@@ -2190,7 +2207,7 @@ test "runtime stage B (objects, P1): one content under many names — {x: 1} sta
         try testing.expect(known);
     }
     // The handler's step states three items {name, value}, every value the one content.
-    const em = urec.get("stated").?.array;
+    const em = urec.get("facts").?.array;
     try testing.expectEqual(@as(usize, 3), em.len);
     for (em, [_][]const u8{ "next/a", "next/b", "next/c" }) |x, n| {
         try testing.expectEqualStrings(n, Value.str(x.get("name")).?);
@@ -2279,7 +2296,7 @@ fn stateIdErr(w: *World, id: []const u8, nonce: []const u8) ![]const u8 {
     const err = Value.str((try bodyOf(a, c.answer)).get("error")) orelse return error.NotRefused;
     // Nothing listed: the step states nothing.
     const upd = try lastOf(w.store(), a, c.thread.?);
-    try testing.expectEqual(@as(usize, 0), upd.get("stated").?.array.len);
+    try testing.expectEqual(@as(usize, 0), upd.get("facts").?.array.len);
     return err;
 }
 
@@ -2448,7 +2465,7 @@ fn arrivalAt(a: std.mem.Allocator, rec: Value, n: i64) !Value {
 fn threadsOpenedBy(s: Store, a: std.mem.Allocator, entry: []const u8) ![][]const u8 {
     var out = std.array_list.Managed([]const u8).init(a);
     for (try s.events(a, .{ .name = logm.STEP_FACT })) |r| {
-        const rec = (try s.get(a, r.record)).?;
+        const rec = try stepView(a, s, r.record);
         if (!std.mem.eql(u8, Value.str(rec.get("method")).?, "kernel.commit")) continue;
         if (!std.mem.eql(u8, Value.cidOf(rec.get("in")).?, entry)) continue;
         try out.append(Value.cidOf(rec.get("thread")).?);
@@ -2646,7 +2663,7 @@ fn atPointer(a: std.mem.Allocator, m: *Mem) !struct { tip: []u8, tick: i64, done
     const s = ix.store();
     const tip = (try s.logTip(a)).?;
     const l = (try s.latestStep(a)).?;
-    const rec = (try s.get(a, l.cid)).?;
+    const rec = try stepView(a, s, l.cid);
     const done = std.mem.eql(u8, tip, Value.cidOf(rec.get("in")).?) and scheduler.Runtime.endKind(rec) != .now;
     return .{ .tip = tip, .tick = l.tick, .done = done };
 }
@@ -3264,7 +3281,7 @@ test "T1 (G4, Q-T3): a wait is the step's output — the step's emits and launch
     try testing.expectEqual(@as(usize, 1), u[0].get("launched").?.array.len);
     // Its statements: the fact it emitted, then `kernel/await/<the child>`; then the marker of the
     // thread it launched (`kernel/thread/<the child>`).
-    const all = u[0].get("stated").?.array;
+    const all = u[0].get("facts").?.array;
     try testing.expectEqual(@as(usize, 3), all.len);
     try testing.expectEqualStrings(try logm.threadFactName(a, Value.cidOf(u[0].get("launched").?.array[0]).?), Value.str(all[2].get("name")).?);
     const st = ownStated(u[0]);
@@ -3287,7 +3304,7 @@ test "T1 (G4, Q-T3): a wait is the step's output — the step's emits and launch
     const tr = try stepRows(w.store(), a, c.thread.?);
     try testing.expectEqual(tr[2].version.tick, hf[0].version.tick);
     var named = false;
-    for (u[1].get("stated").?.array) |x| if (std.mem.eql(u8, Value.str(x.get("name")).?, "kernel/head/next/after-await")) {
+    for (u[1].get("facts").?.array) |x| if (std.mem.eql(u8, Value.str(x.get("name")).?, "kernel/head/next/after-await")) {
         named = true;
     };
     try testing.expect(named);
@@ -3986,10 +4003,15 @@ test "WP-K9: genesisOf — a log with no step is EmptyLog; a first step whose en
     try e.put("time", try stamp(a, 0));
     const ec = (try ix.store().logAppend(a, e.value())).ok;
     try testing.expectError(error.EmptyLog, logm.genesisOf(a, ix.store()));
+    var k = cbor.MapBuilder.init(a);
+    try k.put("in", cbor.cidv(ec));
     var r = cbor.MapBuilder.init(a);
     try r.put("thread", cbor.cidv(try ix.store().put(a, .{ .map = &.{} })));
-    try r.put("in", cbor.cidv(ec));
-    _ = try ix.store().stepPut(a, r.value());
+    try r.put("facts", .{ .array = &.{} });
+    try r.put("ended", .{ .bool = false });
+    try r.put("kernel", cbor.cidv(try ix.store().put(a, k.value())));
+    try ix.store().stepPut(r.value());
+    try ix.store().commit();
     try testing.expectError(error.NoGenesis, logm.genesisOf(a, ix.store()));
 }
 
@@ -4903,7 +4925,7 @@ test "chain slice (K-4): a ping from another instance — its fact's version is 
     try testing.expect(std.mem.order(u8, (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?.version, v1) == .gt);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 27 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 28 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -4928,7 +4950,7 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 27), (try cbor.decode(a, f)).int);
+    try testing.expectEqual(@as(i128, 28), (try cbor.decode(a, f)).int);
     // A store of an older format — 26 (before runtime stage B: kernel facts holding hashes), 25
     // (before the step model: threads of `args`, `awaits`, `result`), 22 (before the chain module:
     // the BEEF a raw block, no door.relied) — is refused, nothing read of it (no migration).
@@ -5023,7 +5045,7 @@ test "plan-host-events 9: the general service call — a step (and its in-VM cal
     try testing.expectEqual(@as(i128, 1), rec.get("request").?.get("x").?.int);
     // Listed in the step's record, at its version: the step's tick, its position there (its index + 1).
     const u = try lastOf(w.store(), a, c.thread.?);
-    const em = u.get("stated").?.array;
+    const em = u.get("facts").?.array;
     try testing.expectEqual(@as(usize, 1), em.len);
     try testing.expectEqualSlices(u8, rows1[0].record, itemValue(em[0]));
     try testing.expectEqualStrings(name, Value.str(em[0].get("name")).?);
@@ -5409,13 +5431,13 @@ test "stage S2: every step is a fact — /txstatus/say: its commit step in write
     try testing.expectEqual(mark0 + 2, rows[1].version.tick);
     for (rows) |r| try testing.expectEqual(@as(i64, 0), r.version.i);
     try testing.expectEqualSlices(u8, t, try threadOfFact(a, rows[1]));
-    const commit = (try k.store().get(a, rows[0].record)).?;
+    const commit = try stepView(a, k.store(), rows[0].record);
     try testing.expectEqualStrings("kernel.commit", Value.str(commit.get("method")).?);
     try testing.expectEqualSlices(u8, s.committed.entry, Value.cidOf(commit.get("in")).?);
     try testing.expectEqualStrings("start", Value.str(commit.get("end").?.get("continue").?.get("method")).?);
     try testing.expectEqual(@as(usize, 0), commit.get("end").?.get("continue").?.get("wait").?.array.len);
     try testing.expectEqual(@as(i128, 0), Value.intOf(commit.get("fuel")).?);
-    const rec = (try k.store().get(a, rows[1].record)).?;
+    const rec = try stepView(a, k.store(), rows[1].record);
     try testing.expectEqualStrings("finished", stateOf(rec));
     try testing.expectEqualSlices(u8, t, Value.cidOf(rec.get("thread")).?);
     try testing.expectEqualSlices(u8, s.committed.entry, Value.cidOf(rec.get("in")).?);
@@ -5442,10 +5464,10 @@ test "stage S2: every step is a fact — /txstatus/say: its commit step in write
     try testing.expectEqual(@as(i64, 1), notes[5].version.i);
     try testing.expectEqualSlices(u8, notes[3].record, notes[4].record);
     // What one say adds: six `v` keys, no other; its blocks: the entry, the package, the opening,
-    // two step records, the done value, the stated content (the request's {} is the warm-up's block;
-    // the handler keeps no vars).
+    // two steps (each a settled step and its kernel part), the done value, the stated content (the
+    // request's {} is the warm-up's block; the handler keeps no vars).
     const h1 = Held.of(&d);
-    try testing.expectEqualStrings("v+6 · blocks +7", try h1.added(a, h0));
+    try testing.expectEqualStrings("v+6 · blocks +9", try h1.added(a, h0));
 }
 
 test "stage S2: another instance reads kernel/thread/<a thread of A> by source — the thread's latest step record; its end links the answer, which B neither got nor can read" {
@@ -5487,9 +5509,12 @@ test "stage S2: another instance reads kernel/thread/<a thread of A> by source �
     try rq.put("time", try stamp(a, n));
     const r = (try kb.rt().check(a, rq.value())).read.answer;
     try testing.expectEqual(@as(i128, 200), r.status);
+    // The record B read is A's settled step (plan-ka-stage3 B.2): ended, its kernel part a link.
     const got = (try cbor.decode(a, r.body)).get("record").?;
-    try testing.expectEqualSlices(u8, try cbor.encode(a, last), try cbor.encode(a, got));
-    try testing.expectEqualStrings("finished", stateOf(got));
+    const settled = (try ka.store().get(a, (try scheduler.Runtime.lastStepIn(a, ka.store(), t)).?.cid)).?;
+    try testing.expectEqualSlices(u8, try cbor.encode(a, settled), try cbor.encode(a, got));
+    try testing.expect(got.get("ended").?.bool);
+    try testing.expect(got.get("end") == null);
     // The body is A's done block's, which B neither got nor can read.
     const stdout = Value.bytesOf((try ka.store().get(a, done)).?.get("body")).?;
     try testing.expect(std.mem.indexOf(u8, r.body, stdout) == null);
@@ -5533,7 +5558,7 @@ test "stage S2: every step of every thread is stated — a launched child and it
         try testing.expectEqualStrings("finished", ko.state);
         const kf = try w.threadFactsSince(n1);
         try testing.expectEqual(@as(usize, 2), kf.len);
-        const kr = (try w.store().get(a, kf[1].record)).?;
+        const kr = try stepView(a, w.store(), kf[1].record);
         try testing.expectEqualStrings("kernel.route", Value.str(kr.get("method")).?);
         try testing.expectEqual(@as(i128, 0), Value.intOf(kr.get("fuel")).?);
         try testing.expectEqual(@as(i128, 200), Value.intOf((try endOf(w.store(), a, kr, "done")).get("status")).?);
@@ -5622,7 +5647,7 @@ test "design 2d: an app cannot state a fact under kernel/ — its `state` of ker
     try testing.expectEqual(@as(usize, 2), (try w.store().events(a, .{ .name = forged })).len);
     try testing.expectEqual(@as(usize, 0), (try w.store().events(a, .{ .name = "kernel/thread/x" })).len);
     for (try w.threadFactsSince(n0)) |o| {
-        const rec = (try w.store().get(a, o.record)).?;
+        const rec = try stepView(a, w.store(), o.record);
         try testing.expect(rec.get("thread") != null and rec.get("end") != null);
         try testing.expect(!std.mem.eql(u8, o.name, forged));
     }
@@ -5756,7 +5781,7 @@ test "design 2e: an admitted request states kernel/request/<its route's address>
 fn firstOrd(w: *World, thread: []const u8) !i64 {
     const a = w.a();
     for (try stepRows(w.store(), a, thread)) |r| {
-        const rec = (try w.store().get(a, r.record)).?;
+        const rec = try stepView(a, w.store(), r.record);
         if (!std.mem.eql(u8, Value.str(rec.get("method")).?, "kernel.commit")) return r.version.tick;
     }
     return error.NotFound;
@@ -6138,12 +6163,12 @@ test "runtime stage B (7.3.4): a read of <app>/app/etc/app.json gives the instal
 fn lastStepOf(w: *World, t: []const u8) !struct { rec: Value, tick: i64 } {
     const a = w.a();
     const rows = try w.store().events(a, .{ .name = try logm.threadFactName(a, t), .latest = true });
-    return .{ .rec = (try w.store().get(a, rows[0].record)).?, .tick = rows[0].version.tick };
+    return .{ .rec = try stepView(a, w.store(), rows[0].record), .tick = rows[0].version.tick };
 }
 
 /// Where in a step record's `stated` the name is (null: not there).
 fn statedAt(rec: Value, name: []const u8) ?usize {
-    for (rec.get("stated").?.array, 0..) |x, i| if (std.mem.eql(u8, logm.itemOf(x).?.name, name)) return i;
+    for (rec.get("facts").?.array, 0..) |x, i| if (std.mem.eql(u8, logm.itemOf(x).?.name, name)) return i;
     return null;
 }
 
@@ -6168,7 +6193,7 @@ test "heads as facts: a head move is a fact under the kernel's name, `kernel/hea
     const g = try lastStepOf(w, gt);
     var last_route: usize = 0;
     var heads_seen: usize = 0;
-    for (g.rec.get("stated").?.array, 0..) |x, i| {
+    for (g.rec.get("facts").?.array, 0..) |x, i| {
         const it = logm.itemOf(x).?;
         if (std.mem.startsWith(u8, it.name, "kernel/route/")) last_route = i;
         if (std.mem.startsWith(u8, it.name, logm.HEAD_FACTS)) {
@@ -6188,7 +6213,7 @@ test "heads as facts: a head move is a fact under the kernel's name, `kernel/hea
     const docs = (try w.head("next/docs")).?;
     const ws = try lastStepOf(w, wr.thread.?);
     const at = statedAt(ws.rec, "kernel/head/next/docs").?;
-    try testing.expectEqualSlices(u8, docs, logm.itemOf(ws.rec.get("stated").?.array[at]).?.value);
+    try testing.expectEqualSlices(u8, docs, logm.itemOf(ws.rec.get("facts").?.array[at]).?.value);
     const hf = try w.store().events(a, .{ .name = "kernel/head/next/docs", .latest = true });
     try testing.expectEqual(@as(usize, 1), hf.len);
     try testing.expectEqual(ws.tick, hf[0].version.tick);
@@ -6285,7 +6310,7 @@ test "heads as facts: a reinstall is the install's next version — both version
     try testing.expectEqualStrings("hello", Value.bytesOf((try filesOp(w, "/files-write", "next/docs/a/v", "hello", "hr2")).get("back")).?);
 }
 
-test "runtime stage B (7.3.5): a `facts` lookup in a step sees the step's own earlier fact with its version; rows are {name, version: {tick, i}, record, id}, no `cid`, no `place` (objects: `id` the content's)" {
+test "runtime stage B (7.3.5): a `facts` lookup in a step sees the step's own earlier fact with its version; rows are {name, version, record, id}, no `cid`, no `place` (objects: `id` the content's); the step's own fact's version is {i} (plan-ka-stage3: this step, place i — its tick the store's at the settle)" {
     const w = try filesWorld(false);
     defer w.deinit();
     const a = w.a();
@@ -6299,11 +6324,12 @@ test "runtime stage B (7.3.5): a `facts` lookup in a step sees the step's own ea
     try testing.expectEqualStrings("s", Value.str(rows[0].get("record").?.get("v")).?);
     try testing.expect(rows[0].get("place") == null);
     const pl = rows[0].get("version").?;
-    try testing.expectEqual(@as(usize, 2), pl.map.len);
-    // The version the index gives the same fact once committed.
+    try testing.expectEqual(@as(usize, 1), pl.map.len);
+    try testing.expect(pl.get("tick") == null);
+    // The place the index gives the same fact once settled (at the step's tick).
     const ix = (try w.store().events(a, .{ .name = "next/ping" }))[0];
     try testing.expectEqualSlices(u8, ix.record, Value.cidOf(rows[0].get("id")).?);
-    try testing.expectEqual(ix.version.tick, @as(i64, @intCast(Value.intOf(pl.get("tick")).?)));
+    try testing.expectEqual((try lastStepOf(w, c.thread.?)).tick, ix.version.tick);
     try testing.expectEqual(ix.version.i, @as(i64, @intCast(Value.intOf(pl.get("i")).?)));
     try testing.expectEqual(@as(i64, 1), ix.version.i);
 }
@@ -6959,7 +6985,7 @@ fn reactionsTo(w: *World, since: i64, name: []const u8) ![]const []const u8 {
     var out: std.ArrayListUnmanaged([]const u8) = .empty;
     for (try w.store().events(a, .{ .name = logm.STEP_FACT })) |r| {
         if (r.version.tick <= since) continue;
-        const rec = (try w.store().get(a, r.record)).?;
+        const rec = try stepView(a, w.store(), r.record);
         if (!std.mem.eql(u8, Value.str(rec.get("method")).?, "start")) continue;
         const o = (try w.store().get(a, Value.cidOf(rec.get("thread")).?)).?;
         const f = (o.get("arrival") orelse continue).get("firing") orelse continue;
@@ -7043,7 +7069,7 @@ test "subscriptions: a step that subscribes and then fails subscribes nothing" {
 fn onStated(w: *World, path: []const u8, name: []const u8, nonce: []const u8) ![]const Value {
     const c = try w.arrive(try signedBy(w.a(), kk().stranger, path, name, nonce));
     try testing.expectEqualStrings("finished", c.state);
-    return (try lastOf(w.store(), w.a(), c.thread.?)).get("stated").?.array;
+    return (try lastOf(w.store(), w.a(), c.thread.?)).get("facts").?.array;
 }
 
 test "stage S6: a subscription is a fact the step stated — kernel/on/<hex>/<hex app>/<hex role>/<hex fn> {on}, in its `stated`, only when it changes; a failed step states none; heard like any statement" {
@@ -7492,7 +7518,7 @@ fn routeStated(w: *World, op: []const u8, r: Value, nonce: []const u8) !struct {
     const c = try w.arrive(try signedBy(a, kk().root, "/kernel/route", try cbor.encode(a, m.value()), nonce));
     try testing.expectEqualStrings("finished", c.state);
     const last = (try scheduler.Runtime.lastStepIn(a, w.store(), c.thread.?)).?;
-    return .{ .changed = (try bodyOf(a, c.answer)).get("done").?.get("changed").?.bool, .stated = last.rec.get("stated").?.array };
+    return .{ .changed = (try bodyOf(a, c.answer)).get("done").?.get("changed").?.bool, .stated = last.settled.get("facts").?.array };
 }
 
 test "stage S5: a route change is a fact its kernel step states — `kernel/route/path|prefix|event/<hex>`, the row's own block or {removed: <the row>}; only on change; the genesis's step states its routes in order" {
@@ -7504,7 +7530,7 @@ test "stage S5: a route change is a fact its kernel step states — `kernel/rout
     // content (then its installed app's head, then its fuel compiler).
     const first = (try w.store().firstStep(a)).?;
     const t = Value.cidOf((try w.store().get(a, first)).?.get("thread")).?;
-    const g = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?.rec.get("stated").?.array;
+    const g = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?.settled.get("facts").?.array;
     const start = try startRows(a);
     try testing.expectEqual(2 + start.len + 2, g.len);
     for (start, g[2 .. 2 + start.len]) |r, it| {
@@ -7591,7 +7617,7 @@ fn stepOfAt(w: *World, thread: []const u8, i: usize) !Value {
 
 /// The markers a step states (its `stated` items under `kernel/thread/`), each {name, value}.
 fn markersOf(rec: Value) []const Value {
-    const all = rec.get("stated").?.array;
+    const all = rec.get("facts").?.array;
     return all[ownStated(rec).len..];
 }
 

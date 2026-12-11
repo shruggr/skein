@@ -291,12 +291,12 @@ fn latestOf(a: std.mem.Allocator, s: Store, pending: ?program.Pending, name: []c
 /// `said` when it changes what the name's latest statement (the step's own first) says: an add of the
 /// row the name holds already, and a remove of a name holding none, state nothing. A removal's content
 /// links the row it removes. Whether it changed.
-pub fn set(a: std.mem.Allocator, s: Store, said: *program.Said, tick: i64, op: []const u8, v: Value) !bool {
+pub fn set(a: std.mem.Allocator, s: Store, said: *program.Said, op: []const u8, v: Value) !bool {
     const r = rowOf(v) orelse return error.BadRow;
     const add = std.mem.eql(u8, op, "add");
     if (!add and !std.mem.eql(u8, op, "remove")) return error.BadRow;
     const name = try logm.routeFactName(a, r);
-    const now = try latestOf(a, s, said.pending(tick), name);
+    const now = try latestOf(a, s, said.pending(), name);
     if (add) {
         const c = try cbor.cidOfValue(a, v);
         if (now) |x| if (x.row and std.mem.eql(u8, x.cid, c)) return false;

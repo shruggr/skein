@@ -526,8 +526,9 @@ func TestGuardStaleWriter(t *testing.T) {
 
 // G3: two due calls for one entry's thread (committed, its handler not yet run: the COMMIT's job cut
 // off after its write; the due service's calls): both writers open
-// at the same position; the first's due call processes it (one write, one emit); the second's write
-// is refused by the one guard (the latest kernel/step), or it finds nothing due: nothing written
+// at the same position; the first's due call processes it (one write, one emit); the second finds
+// nothing due (its write reads the thread's newest step, the first's: plan-ka-stage3 B.7 — had it
+// read before the first landed, that read changed and its write is refused): nothing written
 // (the store's keys unchanged), no fact reported; it took in the new position and goes on (its next
 // commit lands at the next slot).
 func TestGuardTwoProcessors(t *testing.T) {
@@ -596,8 +597,8 @@ func TestGuardTwoProcessors(t *testing.T) {
 // Kernel-app stage 3, A.9 3: two requests' steps interleave, each handler's step lands exactly once.
 // Two writers at one position: A's COMMIT lands (its job cut off after its write: its handler not
 // run); B's COMMIT, on the other writer, takes the slot (placed again) and its job runs B's handler;
-// then A's handler's due call on A's writer — its guard lost (B's steps came after its position) — takes
-// the stored position in and runs A's handler. Each thread: its commit step and its handler's, once;
+// then A's handler's due call on A's writer runs A's handler (B's steps changed nothing it read; its
+// step takes the next tick). Each thread: its commit step and its handler's, once;
 // each handler's fact stated once; a due call again for either writes nothing.
 func TestInterleavedHandlersOnce(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {

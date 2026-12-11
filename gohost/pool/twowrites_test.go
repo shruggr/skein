@@ -134,11 +134,10 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 			if len(fs) != 2 {
 				t.Fatalf("%d steps of threads", len(fs))
 			}
-			if in, _ := rec.record(t, "a", fs[0])["in"].(cid.Cid); !in.Equals(entry) {
-				t.Fatalf("the first step's entry: %v", rec.record(t, "a", fs[0]))
-			}
-			if in, _ := rec.record(t, "a", fs[1])["in"].(cid.Cid); !in.Equals(entry) {
-				t.Fatalf("the handler step's entry: %v", rec.record(t, "a", fs[1]))
+			for i, f := range fs {
+				if k := rec.kernelOf(t, "a", rec.record(t, "a", f)); k["in"] != entry {
+					t.Fatalf("step %d's entry: %v", i, k)
+				}
 			}
 		})
 	})

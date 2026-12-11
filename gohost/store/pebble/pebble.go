@@ -458,6 +458,7 @@ type writer struct {
 	facts map[string]bool // the set's facts the batch writes (by key prefix): held exclusive at Commit
 	puts  []store.KV      // the fact keys the batch puts, in put order (the save index); Key nil: deleted again
 	putAt map[string]int  // a fact key in puts → its place
+	step  *store.Step     // the step the batch settles at Commit (store.Conditional.Step)
 }
 
 // putFact: the batch puts key k; a fact's key keeps the place of its first put (the last value wins).
@@ -575,7 +576,7 @@ func (w *writer) Rollback() error {
 		w.tx.Close()
 	}
 	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts = nil, nil, nil, false, false, store.ChainPart{}, nil, nil
-	w.puts, w.putAt = nil, nil
+	w.puts, w.putAt, w.step = nil, nil, nil
 	return nil
 }
 
@@ -599,6 +600,21 @@ func cloneHi(b []byte) []byte {
 		return nil
 	}
 	return clone(b)
+}
+
+// Step: store.Conditional — the step settled at Commit; its facts held exclusive there.
+func (w *writer) Step(s store.Step) error {
+	if w.tx == nil {
+		return store.ErrNoBatch
+	}
+	if w.step != nil {
+		return store.ErrOneStep
+	}
+	for _, n := range s.Names() {
+		w.wrote(store.FactPrefix(n, true))
+	}
+	w.step = &s
+	return nil
 }
 
 // Chain: store.Conditional.
@@ -639,18 +655,18 @@ func (w *writer) SetPointer(name string, cid, expected []byte) error {
 }
 
 func (w *writer) Commit() error {
-	t, moves, order, bad, keyed, part, holds, facts, puts := w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts, w.puts
+	t, moves, order, bad, keyed, part, holds, facts, puts, step := w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts, w.puts, w.step
 	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts = nil, nil, nil, false, false, store.ChainPart{}, nil, nil
-	w.puts, w.putAt = nil, nil
+	w.puts, w.putAt, w.step = nil, nil, nil
 	if t == nil {
 		return nil
 	}
 	defer t.Close()
 	chained := !part.Empty()
-	if t.Empty() && !chained && len(holds) == 0 {
+	if t.Empty() && !chained && len(holds) == 0 && step == nil {
 		return nil
 	}
-	if len(order) == 0 && !keyed && !chained && len(holds) == 0 {
+	if len(order) == 0 && !keyed && !chained && len(holds) == 0 && step == nil {
 		return t.Commit(pebble.NoSync)
 	}
 	units, err := unitsOf(part, holds, facts)
@@ -698,6 +714,31 @@ func (w *writer) Commit() error {
 	if chained {
 		if err := w.e.addChain(t, part); err != nil {
 			return err
+		}
+	}
+	if step != nil {
+		// SETTLE (store/step.go): after the newest committed step, under the set's commit lock.
+		lo, hi := store.NewestStepRange()
+		rows, err := keys(w.e.db, w.set, lo, hi, 1, true)
+		if err != nil {
+			return err
+		}
+		var newest *store.KV
+		if len(rows) == 1 {
+			newest = &rows[0]
+		}
+		st, err := store.Settle(newest, *step)
+		if err != nil {
+			return err
+		}
+		if err := w.put(t, batchGetter{t}, st.CID.Bytes(), st.Block); err != nil {
+			return err
+		}
+		for _, kv := range st.Puts {
+			if err := t.Set(indexKey(w.set, kv.Key), kv.Value, nil); err != nil {
+				return err
+			}
+			puts = append(puts, store.KV{Key: clone(kv.Key), Value: clone(kv.Value)})
 		}
 	}
 	return w.e.save(t, factsOf(w.set, puts, part.Puts))

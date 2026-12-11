@@ -73,9 +73,9 @@ pub fn subscribersWith(a: std.mem.Allocator, s: Store, name: []const u8, pending
 /// An `on` (`on` true) or `off` of the app's `fn` (of its program `role`) for `name`, by a step:
 /// stated {on} in the step's `said` when that changes what the subscription's latest statement (the
 /// step's own first; none: off) says. Whether it changed.
-pub fn set(a: std.mem.Allocator, s: Store, said: *program.Said, tick: i64, name: []const u8, app: []const u8, role: []const u8, func: []const u8, on: bool) !bool {
+pub fn set(a: std.mem.Allocator, s: Store, said: *program.Said, name: []const u8, app: []const u8, role: []const u8, func: []const u8, on: bool) !bool {
     const n = try logm.onFactName(a, name, app, role, func);
-    const rows = try program.eventsRows(a, s, .{ .name = n, .latest = true }, said.pending(tick));
+    const rows = try program.eventsRows(a, s, .{ .name = n, .latest = true }, said.pending());
     const now = if (rows.len == 0) false else try isOn(a, s, rows[rows.len - 1].record);
     if (now == on) return false;
     var m = cbor.MapBuilder.init(a);

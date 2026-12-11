@@ -243,7 +243,7 @@ func (p *Pool) View(ctx context.Context, handle string, fn func(c *Call) error) 
 
 // ThreadFacts: the names of a thread's steps and markers, `kernel/thread/<thread, base32>`: a saved
 // one owes its thread a due call (kernel-app stage 3).
-const ThreadFacts = "kernel/thread/"
+const ThreadFacts = store.ThreadFacts
 
 // Job runs fn on handle's commit queue — after every job of handle queued before it, one at a
 // time — on a kernel opened as handle's WRITER; then what fn's writes set off (each its due call,

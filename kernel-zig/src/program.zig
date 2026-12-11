@@ -205,11 +205,11 @@ pub fn eventsQueryOfValue(q: Value) EventsQueryOf {
 /// (`i`: its index in the step's `stated` + 1; 0 is the step's own statement), its content's CID.
 pub const PendingFact = struct { name: []const u8, i: i64, record: []const u8 };
 
-/// 0.8.0: the facts the running step stated so far, at the versions its step record will give them —
-/// the step's tick, their `i` — each listed once (one per CID, in `i`
-/// order); `by_name`: name → indices into `facts`, in `i` order.
+/// 0.8.0: the facts the running step stated so far, at the places its step will give them — no tick
+/// yet (the store gives it when it settles the step: storem.Version.this_step, handed as {i}), their
+/// `i` — each listed once (one per CID, in `i` order); `by_name`: name → indices into `facts`, in `i`
+/// order.
 pub const Pending = struct {
-    tick: i64,
     facts: []const PendingFact,
     by_name: ?*const std.StringHashMap(std.ArrayListUnmanaged(u32)) = null,
 };
@@ -243,9 +243,9 @@ pub const Said = struct {
         return c;
     }
 
-    /// The statements so far as the step's reads see them, at the step's `tick`.
-    pub fn pending(s: *const Said, tick: i64) Pending {
-        return .{ .tick = tick, .facts = s.facts.items, .by_name = &s.by_name };
+    /// The statements so far as the step's reads see them: this step's, after every settled one.
+    pub fn pending(s: *const Said) Pending {
+        return .{ .facts = s.facts.items, .by_name = &s.by_name };
     }
 };
 
@@ -260,11 +260,11 @@ pub fn versionOrder(x: storem.Version, y: storem.Version) std.math.Order {
 /// No pending fact matching: exactly the index's answer.
 pub fn eventsRows(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, pending: ?Pending) ![]storem.EventRow {
     const pd = pending orelse return s.events(a, q);
-    // The step's own facts the query takes, in `i` order (so in version order: `tick` is one).
+    // The step's own facts the query takes, in `i` order (so in version order: this step's).
     var mine = std.array_list.Managed(storem.EventRow).init(a);
     const take = struct {
-        fn f(out: *std.array_list.Managed(storem.EventRow), p: Pending, qq: storem.EventsQuery, x: PendingFact) !void {
-            const version = storem.Version{ .tick = p.tick, .i = x.i };
+        fn f(out: *std.array_list.Managed(storem.EventRow), _: Pending, qq: storem.EventsQuery, x: PendingFact) !void {
+            const version = storem.Version{ .tick = storem.Version.this_step, .i = x.i };
             if (qq.after) |af| if (versionOrder(version, af) != .gt) return;
             try out.append(.{ .name = @constCast(x.name), .version = version, .record = @constCast(x.record) });
         }

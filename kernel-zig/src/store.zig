@@ -32,13 +32,18 @@ pub const Rejected = enum {
 
 pub const AppendResult = union(enum) { ok: []u8, rejected: struct { reason: Rejected, message: []u8 } };
 
-/// A fact's version: the tick of the step that stated it (every step takes the next one: the tick is
-/// the version of the latest `kernel/step`) and the statement's position in that step (`i`: 0 the
-/// step's own statement — its record under `kernel/step` and `kernel/thread/<T>` — then 1, 2, … what
-/// the step stated, its `stated`, in order). The order, `tick` then `i`; the event index's key tail.
+/// A fact's version: the tick of the step that stated it (the store gives each step the next one
+/// when it settles it: the tick is the version of the newest `kernel/step`) and the statement's
+/// position in that step (`i`: 0 the step itself — the settled step under `kernel/step` and
+/// `kernel/thread/<T>` — then 1, 2, … its facts, in order). The order, `tick` then `i`; the event
+/// index's key tail. A fact the running step stated is at no tick yet: `this_step` (it sorts after
+/// every settled one), handed as {i} (versionValue: "this step, place i").
 pub const Version = struct {
     tick: i64,
     i: i64,
+
+    /// The tick of the running step's own facts: none yet (the store gives it at the commit).
+    pub const this_step: i64 = std.math.maxInt(i64);
 
     /// The order of versions: `tick`, then `i`. The event index's key order (index.zig eventKey)
     /// and `after`'s.
@@ -48,10 +53,10 @@ pub const Version = struct {
     }
 };
 
-/// A version as rows and records hand it: {tick, i}.
+/// A version as rows and records hand it: {tick, i}; the running step's own: {i}.
 pub fn versionValue(a: std.mem.Allocator, v: Version) !Value {
     var m = cbor.MapBuilder.init(a);
-    try m.put("tick", cbor.int(v.tick));
+    if (v.tick != Version.this_step) try m.put("tick", cbor.int(v.tick));
     try m.put("i", cbor.int(v.i));
     return m.value();
 }
@@ -73,7 +78,7 @@ pub const EventsQuery = struct {
     after_version: ?[]const u8 = null,
 };
 
-/// The latest step (stage S2): its tick (the version of the latest `kernel/step`) and its record's CID.
+/// The newest step: its tick (the version of the newest `kernel/step`) and its settled record's CID.
 pub const StepAt = struct { tick: i64, cid: []u8 };
 
 /// One fact of another source (the chain slice): its name, its version (opaque bytes, the key's
@@ -89,20 +94,21 @@ pub const VTable = struct {
     putBlock: *const fn (ctx: *anyopaque, cid: []const u8, bytes: []const u8) anyerror!void,
     logAppend: *const fn (ctx: *anyopaque, a: std.mem.Allocator, entry: Value) anyerror!AppendResult,
     logTip: *const fn (ctx: *anyopaque, a: std.mem.Allocator) anyerror!?[]u8,
-    /// Stage S2: a step stated — its record put, and stated under `kernel/step` and
-    /// `kernel/thread/<its thread>` at (tick, 0), the tick the next after the latest step's, and each
-    /// of its `stated` items at (tick, 1..), in the open write. The record's CID and its tick.
-    stepPut: *const fn (ctx: *anyopaque, a: std.mem.Allocator, record: Value) anyerror!StepAt,
-    /// THE WRITE (index.zig commit): the blocks, the entry saved and the steps stated since the last
-    /// commit, all or nothing, held to the one guard (the latest `kernel/step` this writer read is
-    /// still the latest: else error.ConditionLost) and, a write that saves an entry, to `log` (another
-    /// writer moved it first: error.PointerMoved) — nothing written; `reload`. On an error the caller
-    /// rolls back.
+    /// Part B: the one step the open write settles — {thread, facts: [{name, id}], ended, client?,
+    /// kernel: <the kernel's part>} — handed to the store with its commit, which settles it (its
+    /// tick, its parent; index.zig header). A second in one write: error.OneStepPerWrite.
+    stepPut: *const fn (ctx: *anyopaque, step: Value) anyerror!void,
+    /// The write opened before its first read (B.7): what it reads from here is what it depends on.
+    begin: *const fn (ctx: *anyopaque) anyerror!void,
+    /// THE WRITE (index.zig commit): the blocks, the entry saved and the step it settles, all or
+    /// nothing, held to what the write read since its begin (a read it depends on changed:
+    /// error.ConditionLost) and, a write that saves an entry, to `log` (another writer moved it first:
+    /// error.PointerMoved) — nothing written; `reload`. On an error the caller rolls back.
     commit: *const fn (ctx: *anyopaque) anyerror!void,
     /// Nothing of the write since the last commit is written.
     rollback: *const fn (ctx: *anyopaque) void,
     /// Design 2b-2: the write dropped and the position the store holds taken in again (the `log`
-    /// tip, the latest step): after a write the guard or another writer's move refused.
+    /// tip): after a write a changed read or another writer's move refused.
     reload: *const fn (ctx: *anyopaque) anyerror!void,
     /// 0.5.0: the event index read (index.zig `events`), newest last.
     events: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror![]EventRow,
@@ -148,17 +154,20 @@ pub const Store = struct {
     pub fn logTip(s: Store, a: std.mem.Allocator) !?[]u8 {
         return s.vt.logTip(s.ctx, a);
     }
-    pub fn stepPut(s: Store, a: std.mem.Allocator, record: Value) !StepAt {
-        return s.vt.stepPut(s.ctx, a, record);
+    pub fn stepPut(s: Store, step: Value) !void {
+        return s.vt.stepPut(s.ctx, step);
     }
-    /// The newest step (this write's included), read through `events` (kernel/step, latest): its
-    /// tick and its record's CID; null: none.
+    pub fn begin(s: Store) !void {
+        return s.vt.begin(s.ctx);
+    }
+    /// The newest settled step, read through `events` (kernel/step, latest): its tick and its
+    /// record's CID; null: none.
     pub fn latestStep(s: Store, a: std.mem.Allocator) !?StepAt {
         const rows = try s.events(a, .{ .name = STEP_FACT, .latest = true });
         if (rows.len == 0) return null;
         return .{ .tick = rows[0].version.tick, .cid = rows[0].record };
     }
-    /// The first step's record (the genesis is the first step), read through `events` (kernel/step,
+    /// The first settled step's CID (the genesis is the first step), read through `events` (kernel/step,
     /// limit 1); null: none.
     pub fn firstStep(s: Store, a: std.mem.Allocator) !?[]u8 {
         const rows = try s.events(a, .{ .name = STEP_FACT, .limit = 1 });

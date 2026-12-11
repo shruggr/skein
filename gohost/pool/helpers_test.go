@@ -155,12 +155,18 @@ func lastStep(t testing.TB, p *Pool, h string, thread cid.Cid) map[string]any {
 	return out
 }
 
-// doneOf: a step record's done value (its end's link, read on a view of h).
+// kernelPartOf: the kernel's part a settled step links (its in, method, end, vars, fuel, …).
+func kernelPartOf(t testing.TB, c opper, settled map[string]any) map[string]any {
+	t.Helper()
+	return asMap(t, ok(t)(c.Op("get", settled["kernel"])))
+}
+
+// doneOf: a settled step's done value (its kernel part's end's link, read on a view of h).
 func doneOf(t testing.TB, p *Pool, h string, rec map[string]any) map[string]any {
 	t.Helper()
-	end := asMap(t, rec["end"])
 	var out map[string]any
 	if err := p.View(context.Background(), h, func(c *Call) error {
+		end := asMap(t, kernelPartOf(t, c, rec)["end"])
 		out = asMap(t, ok(t)(c.Op("get", end["done"])))
 		return nil
 	}); err != nil {
@@ -250,6 +256,16 @@ func (r *recorder) record(t testing.TB, h string, f store.Fact) map[string]any {
 		t.Fatal(err)
 	}
 	return m
+}
+
+// kernelOf: the kernel's part a settled step links (its in, method, end, vars, …: plan-ka-stage3 B.3).
+func (r *recorder) kernelOf(t testing.TB, h string, settled map[string]any) map[string]any {
+	t.Helper()
+	k, ok := settled["kernel"].(cid.Cid)
+	if !ok {
+		t.Fatalf("not a settled step: %v", settled)
+	}
+	return r.record(t, h, store.Fact{Name: "kernel", Record: k})
 }
 
 // threadOfFact: the thread a `kernel/thread/<T>` fact names, by its name (a fact's version, tick ‖
@@ -566,7 +582,7 @@ func processedOf(t testing.TB, c opper) int64 {
 	n := logLenOf(t, c)
 	rows, _ := ok(t)(c.Op("events", map[string]any{"name": "kernel/step", "latest": true})).([]any)
 	if len(rows) == 1 {
-		end, _ := asMap(t, asMap(t, rows[0])["record"])["end"].(map[string]any)
+		end, _ := kernelPartOf(t, c, asMap(t, asMap(t, rows[0])["record"]))["end"].(map[string]any)
 		if cont, isCont := end["continue"].(map[string]any); isCont {
 			w, _ := cont["wait"].([]any)
 			if _, door := cont["from"]; len(w) == 0 && !door {
@@ -713,6 +729,8 @@ func (s *faultyStore) Commit() error {
 }
 
 // Hold and Chain: store.Conditional, passed on (a CHECK's reads are its commit's conditions).
+func (s *faultyStore) Step(st store.Step) error { return s.Store.(store.Conditional).Step(st) }
+
 func (s *faultyStore) Hold(rs ...store.Range) error {
 	return s.Store.(store.Conditional).Hold(rs...)
 }

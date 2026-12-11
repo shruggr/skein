@@ -85,8 +85,17 @@ func TestTxstatusAndOverlay(t *testing.T) {
 				if len(rows) != 1 {
 					t.Fatalf("%v", v)
 				}
-				rec, _ := rows[0].(map[string]any)["record"].(map[string]any)
-				if end, _ := rec["end"].(map[string]any); end["done"] == nil || rec["method"] != "kernel.genesis" {
+				st, _ := rows[0].(map[string]any)["record"].(map[string]any)
+				k, err := w.Op("get", st["kernel"])
+				if err != nil {
+					return err
+				}
+				kv, err := k.Value()
+				if err != nil {
+					return err
+				}
+				rec, _ := kv.(map[string]any)
+				if end, _ := rec["end"].(map[string]any); end["done"] == nil || rec["method"] != "kernel.genesis" || st["ended"] != true {
 					t.Errorf("%v", rec)
 				}
 				return nil

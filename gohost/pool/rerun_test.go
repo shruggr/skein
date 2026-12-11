@@ -247,7 +247,7 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 				if len(fs) != 3 || n != 1 || ns != 2 || gotEmits != 0 {
 					t.Fatalf("%d steps of threads (the waiter's %d, the signing thread's %d), %d app facts: want the signing thread's two (the hand-in's commit step, kernel.sign.end) and the waiter's one, no app fact, from the commit that saved", len(fs), n, ns, gotEmits)
 				}
-				m := rec.record(t, "a", wf)
+				m := rec.kernelOf(t, "a", rec.record(t, "a", wf))
 				if end, _ := m["end"].(map[string]any); end["done"] == nil {
 					t.Fatalf("%v", m)
 				}

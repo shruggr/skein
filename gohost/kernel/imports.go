@@ -12,7 +12,7 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// THE TABLE of the kernel's 31 imports (kernel-zig/src/wasm_store.zig `shim`, engine_host.zig `shim`,
+// THE TABLE of the kernel's 29 imports (kernel-zig/src/wasm_store.zig `shim`, engine_host.zig `shim`,
 // wasm.zig `peer`): defined once per Engine. An import is added or changed here, and only here;
 // NewEngine refuses a kernel whose import list differs.
 //
@@ -27,17 +27,15 @@ func imports() []engine.HostDef {
 		def("skein_store", "has", i32s(3), i32s(1), storeHas),
 		def("skein_store", "put", i32s(5), i32s(1), storePut),
 		def("skein_store", "begin", i32s(1), nil, storeBegin),
-		def("skein_store", "commit", i32s(1), i32s(1), storeCommit),
+		def("skein_store", "commit", i32s(3), i32s(1), storeCommit),
 		def("skein_store", "rollback", i32s(1), nil, storeRollback),
 		def("skein_store", "pointer_get", i32s(3), i32s(1), pointerGet),
 		def("skein_store", "pointer_set", i32s(7), i32s(1), pointerSet),
 		def("skein_store", "key_get", i32s(3), i32s(1), keyGet),
 		def("skein_store", "key_range", i32s(7), i32s(1), keyRange),
 		def("skein_store", "key_put", i32s(5), i32s(1), keyPut),
-		def("skein_store", "key_del", i32s(3), i32s(1), keyDel),
 		def("skein_store", "source", i32s(2), i32s(1), storeSource),
 		def("skein_store", "chain_part", i32s(3), i32s(1), chainPart),
-		def("skein_store", "hold", i32s(9), i32s(1), storeHold),
 		def("skein_engine", "compile", i32s(4), i32s(1), engCompile),
 		def("skein_engine", "imports", i32s(1), i32s(1), engImports),
 		def("skein_engine", "take", i32s(1), nil, take),
@@ -114,6 +112,20 @@ func (k *Kernel) store(id uint32) (store.Store, error) {
 		return nil, fmt.Errorf("no store %d is bound", id)
 	}
 	return k.stores[id], nil
+}
+
+// reader: the store id a key read goes through — the instance's own writer, while its batch is open,
+// noted (plan-ka-stage3 B.7: a step's reads of its own keys are what it depends on; held at its
+// commit); a CHECK's own store is noted already (Check).
+func (k *Kernel) reader(id uint32) (store.Store, error) {
+	st, err := k.store(id)
+	if err != nil || id != 1 || !k.writing {
+		return st, err
+	}
+	if _, ok := st.(*noted); ok {
+		return st, nil
+	}
+	return &noted{Store: st, k: k, own: true}, nil
 }
 
 func (k *Kernel) hold(b []byte) int32 { k.held = b; return int32(len(b)) }
@@ -194,7 +206,9 @@ func storePut(k *Kernel, s []uint64) error {
 }
 
 // begin has no answer: a view's refusal is let through (the batch's writes answer it); any other
-// error fails the call.
+// error fails the call. The reads noted so far are dropped: from here, every read of the instance's
+// own keys (while its batch is open) and of another source is noted, and held at the commit
+// (plan-ka-stage3 B.7: what the step read is what it depends on).
 func storeBegin(k *Kernel, s []uint64) error {
 	st, err := k.store(arg(s, 0))
 	if err != nil {
@@ -203,23 +217,45 @@ func storeBegin(k *Kernel, s []uint64) error {
 	if err := st.Begin(); err != nil && !errors.Is(err, store.ErrReadOnly) {
 		return err
 	}
+	k.reads = nil
+	k.writing = arg(s, 0) == 1
 	return nil
 }
 
-// commit: 0 written; -1 a store error (a view's refusal included); -2 a pointer moved (WP-K2); -3
-// refused by the chain (store.ErrRefused: a condition of the chain's part no longer held), nothing of
+// commit(id, step, step_len): the batch, settling the step it carries (dag-cbor {thread, facts,
+// ended, client?, kernel}; step_len 0: none; store.Conditional.Step), held to the reads the frame
+// noted since its begin. 0 written; -1 a store error (a view's refusal, a step that is not one, a
+// store that settles none, included); -2 a pointer moved (WP-K2); -3 a condition of the write no
+// longer held (store.ErrRefused: a read it depends on changed, or the chain's part's), nothing of
 // the batch written.
 func storeCommit(k *Kernel, s []uint64) error {
 	st, err := k.store(arg(s, 0))
 	if err != nil {
 		return err
 	}
-	// The reads of other sources this frame made so far are the write's conditions too (the COMMIT's
-	// own reads, e.g. a ping's fact at the tip).
-	if c, ok := st.(store.Conditional); ok && len(k.reads) > 0 {
+	k.writing = false
+	var b []byte
+	if arg(s, 2) > 0 {
+		if b, err = k.memCopy(arg(s, 1), arg(s, 2)); err != nil {
+			return err
+		}
+	}
+	refuse := func() error { set(s, -1); return nil }
+	c, ok := st.(store.Conditional)
+	if b != nil {
+		step, err := store.ParseStep(b)
+		if err != nil || !ok {
+			return refuse()
+		}
+		if c.Step(step) != nil {
+			return refuse()
+		}
+	}
+	// The reads this frame noted since its begin are the write's conditions (the step's reads of its
+	// own keys; of other sources, e.g. a ping's fact at the tip).
+	if ok && len(k.reads) > 0 {
 		if err := c.Hold(k.reads...); err != nil {
-			set(s, -1)
-			return nil
+			return refuse()
 		}
 	}
 	switch err := st.Commit(); {
@@ -368,6 +404,9 @@ func storeRollback(k *Kernel, s []uint64) error {
 	if err != nil {
 		return err
 	}
+	if arg(s, 0) == 1 {
+		k.writing = false
+	}
 	return st.Rollback()
 }
 
@@ -425,7 +464,7 @@ func pointerSet(k *Kernel, s []uint64) error {
 // key_get: the value's length (its bytes by take), or -1 absent. A store error has no answer (-1
 // would read as "absent"): it fails the call.
 func keyGet(k *Kernel, s []uint64) error {
-	st, err := k.store(arg(s, 0))
+	st, err := k.reader(arg(s, 0))
 	if err != nil {
 		return err
 	}
@@ -449,7 +488,7 @@ func keyGet(k *Kernel, s []uint64) error {
 // limit (0: all), as rows u32le klen ‖ key ‖ u32le vlen ‖ value: their length (the bytes by take);
 // -1 a store error.
 func keyRange(k *Kernel, s []uint64) error {
-	st, err := k.store(arg(s, 0))
+	st, err := k.reader(arg(s, 0))
 	if err != nil {
 		return err
 	}
@@ -487,7 +526,7 @@ func keyRange(k *Kernel, s []uint64) error {
 	return nil
 }
 
-// key_put, key_del: into the open batch; 0, or -1 (no batch, a view, a store error).
+// key_put: into the open batch; 0, or -1 (no batch, a view, a store error).
 func keyPut(k *Kernel, s []uint64) error {
 	st, err := k.store(arg(s, 0))
 	if err != nil {
@@ -502,63 +541,6 @@ func keyPut(k *Kernel, s []uint64) error {
 		return err
 	}
 	answer(s, st.PutKey(key, v))
-	return nil
-}
-
-func keyDel(k *Kernel, s []uint64) error {
-	st, err := k.store(arg(s, 0))
-	if err != nil {
-		return err
-	}
-	key, err := k.memCopy(arg(s, 1), arg(s, 2))
-	if err != nil {
-		return err
-	}
-	answer(s, st.DeleteKey(key))
-	return nil
-}
-
-// hold: a read of the instance's own keys the open batch relies on — the keys in [lo, hi) (hi_len 0:
-// no upper bound), at most limit (0: all), in key order or reverse, that found the keys at got (rows
-// u32le klen ‖ key, the framing key_range answers in, without values; got_len 0: none) — held on the
-// writer as an own Range (store.Conditional, Got): its commit reads the same keys again and is
-// refused (-3) when they are other keys. 0, or -1 (no batch, a view, a store that holds no
-// conditions). Keys not so framed: the kernel's defect, the call fails.
-func storeHold(k *Kernel, s []uint64) error {
-	st, err := k.store(arg(s, 0))
-	if err != nil {
-		return err
-	}
-	lo, err := k.memCopy(arg(s, 1), arg(s, 2))
-	if err != nil {
-		return err
-	}
-	var hi []byte
-	if arg(s, 4) > 0 {
-		if hi, err = k.memCopy(arg(s, 3), arg(s, 4)); err != nil {
-			return err
-		}
-	}
-	b, err := k.memCopy(arg(s, 7), arg(s, 8))
-	if err != nil {
-		return err
-	}
-	var got [][]byte
-	for len(b) > 0 {
-		if len(b) < 4 || uint64(len(b)-4) < uint64(binary.LittleEndian.Uint32(b)) {
-			return errors.New("the keys held are not rows u32le klen ‖ key")
-		}
-		n := binary.LittleEndian.Uint32(b)
-		got = append(got, b[4:4+n])
-		b = b[4+n:]
-	}
-	c, ok := st.(store.Conditional)
-	if !ok {
-		set(s, -1)
-		return nil
-	}
-	r := store.Range{Own: true, Lo: lo, Hi: hi, Limit: int(arg(s, 5)), Reverse: arg(s, 6) != 0, Got: got}
-	answer(s, c.Hold(r))
 	return nil
 }
 

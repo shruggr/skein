@@ -13,10 +13,13 @@ SENDER is proven (a signed request: `brc104` or `signed`, door.zig) or its CONTE
 row's checks: the chain service's `chain.beef`, a proof check). Two kernel calls: CHECK (reads only;
 signature, row, role gate, the same request's thread there already: `{thread}`, checks; a refusal
 writes nothing; a read row answers; else READY) and COMMIT (design 2c and 2b-2). Every step is a
-fact: its record `{thread, in, at, vars_in?, request?, method, stated: [{name, value}], launched,
-vars?, end, fuel, stderr?}` (`request`: a request thread's stored record, copied forward) is stated under `kernel/step` and
-`kernel/thread/<its thread>` at its version (tick, 0), what it stated at (tick, 1), (tick, 2), …;
-the tick is the latest `kernel/step`'s + 1. An end is `{done: <link>}`, `{failed: <link to {kind,
+fact, one per write, SETTLED by the store at the commit (format 28, kernel-app stage 3 Part B): the
+settled step `{parent?, tick, thread, facts: [{name, id}], ended, client?, kernel}` is stated under
+`kernel/step` and `kernel/thread/<its thread>` at its version (tick, 0), its facts at (tick, 1),
+(tick, 2), …; the tick is the newest `kernel/step`'s + 1 and the parent that step, given by the
+store; `client` the answer a request thread's ending step gives its client; `kernel` links the
+kernel's own part `{in, at, vars_in?, request?, method, launched, vars?, end, fuel, stderr?}`
+(`request`: a request thread's stored record, copied forward). An end is `{done: <link>}`, `{failed: <link to {kind,
 message}>}`, or `{continue: {wait: [threads], method}}` — `wait: []` is "continue now", and `from:
 "door"` waits for an answer from outside. COMMIT first runs what is due (a latest step that ends "continue now"),
 and appends only when nothing is. Then WRITE 1: the blocks and the entry saved alone at the next slot, with its
@@ -225,13 +228,14 @@ imports in `program.zig`):
   thread's opening arrival link, the `id` of the step's request or firing, the `id` of every row a
   `facts` lookup of this step answered (its in-VM callees' included), or what this step stated —
   else the call fails and says why. One content under many names is one block. `facts(query)` (was
-  `events`) answers rows `{name, version: {tick, i}, record, id}`, no `cid` (`id` the content's; a `source`
+  `events`) answers rows `{name, version: {tick, i}, record, id}` (the running step's own facts:
+`version: {i}`, "this step, place i": they have no tick until the store settles the step), no `cid` (`id` the content's; a `source`
   lookup's rows are unchanged, with no `id`). The index entry `v ‖ name ‖ 0 ‖ tick ‖ i` links
   the content: a fact's version is the tick of the step that stated it and its position in that
   step — 0 the step's own record (under `kernel/step` and `kernel/thread/<id>`); 1, 2, … what the
   step stated, in order; `after` takes a version; the step's random is seeded by its thread
-  and the thread's step before it. A step record lists what it
-  stated in `stated` as items `{name, value: <content link>}` in order (a name may repeat; the
+  and the thread's step before it. A settled step lists what it
+  stated in `facts` as items `{name, id: <content link>}` in order (a name may repeat; the
   version's `i` is the position + 1; a name is listed again only when its latest in the step
   differs). The kernel's facts: `kernel/step` and `kernel/thread/<id>` (the step record),
   `kernel/request/<address>` `{}`, `kernel/unique/<key, hex>` (a link to the entry),
@@ -382,21 +386,27 @@ docs/BOOTSTRAP.md). The kernel adds only this:
 
 The store is a key→bytes map of blocks, one pointer — `log` (the log's tip; each entry names its
 `prev`) — and ordered index keys, one map per query shape, a one-byte tag before each key
-(`index.zig`, its header is the authority; format 27):
+(`index.zig`, its header is the authority; format 28):
 
 | map | key → value | answers |
 |---|---|---|
 | `events` (`v`) | name ‖ 0 ‖ tick ‖ i → content | the facts, by name and version: every step (`kernel/step`, `kernel/thread/<T>`), and every statement — `kernel/request`, `kernel/unique`, `kernel/taken`, `kernel/await`, `kernel/sign`, `kernel/srv`, `kernel/on`, `kernel/head/<name>` (a head: what it names now is its latest, `head`), an app's |
 | `meta` (`m`) | "format" → the format | the index's format |
 
-A thread's state is its latest `kernel/thread/<T>`; the instance's clock is the latest
-`kernel/step`'s tick; nothing takes a tick without a step.
+A thread's state is its newest step (its newest place-0 `kernel/thread/<T>`); the instance's clock
+is the newest `kernel/step`'s tick; nothing takes a tick without a step. The store, not the kernel,
+writes every `v` key: a write hands it ONE step — {thread, facts, ended, client?, kernel: <the
+kernel's own part>}, no tick, no parent — and the store SETTLES it at the commit: the next tick, the
+newest step its parent, the settled step {parent?, tick, thread, facts, ended, client?, kernel}
+stated under `kernel/step` and `kernel/thread/<T>` at (tick, 0), each fact at (tick, its place).
 
 Keys: numbers 8-byte big-endian with the sign bit flipped; binary CIDs (prefix-free, so
 concatenations split); strings uvarint-length-prefixed. The keys are a function of the log.
 
-**Commits.** Each write is one batch: its blocks, its index keys, the hold of the one guard (the
-latest `kernel/step` it loaded), and — a COMMIT only — the move of `log`, all or nothing. A COMMIT
+**Commits.** Each write is one batch: its blocks, its step, what it read since its begin (the host
+notes it and reads it again at the commit: a read the write depends on that changed refuses it;
+another writer's step alone refuses nothing), and — a COMMIT only — the move of `log`, all or
+nothing. A COMMIT
 saves the entry with its commit step; each due call saves one step. A crash between them leaves the
 thread due: its `kernel/thread/<it>` fact stays told-not-done in the host's due service, which makes
 the call again at the next start, in an ordinary write (same CIDs). An entry and its commit step are
@@ -612,7 +622,7 @@ still open them.
 | `store.zig`, `sqlite.zig`, `sqlite_store.zig` | the store interface; the SQLite file as blocks, pointers and the index keys (an older format refused, nothing of it read) |
 | `any_store.zig`, `migrate.zig` | either backend for serve and the tools (a SQLite file or a RocksDB set; an `lmdb:` spec refused); `skein-kernel migrate` (a file into a RocksDB set) |
 | `rocksdb_store.zig`, `host.zig` | the one-process kernel (#158): the RocksDB backend (a set of one database, its gate, a call's committed `View`); `skein-kernel host` (the I/O thread, the worker pool and run queue, the host-read socket) |
-| `index.zig` | the index as ordered keys beside the log (format 27: the maps `v`, `m`; every head a fact `kernel/head/<name>`; every step a fact under `kernel/step` and `kernel/thread/<T>`; the one pointer `log`; the one guard, the latest `kernel/step`) |
+| `index.zig` | the index as ordered keys beside the log (format 28: the maps `v`, `m`; every head a fact `kernel/head/<name>`; every step a fact under `kernel/step` and `kernel/thread/<T>`, settled by the store; the one pointer `log`) |
 | `log.zig`, `heads.zig`, `dispatch.zig`, `programs.zig`, `syscalls.zig` | `log.ts`, `records.ts`, `heads.ts`, the dispatch table (#77; `src/runtime/dispatch.ts` reads it), `programs.ts`, `syscalls.ts` |
 | `engine.zig`, `engine_wasmtime.zig`, `fuel_host.zig` | the engine interface and the one fuel meter (#5; the host meters each run); the tests' host: wasmtime behind compile/run/one host callback, running the fuel compiler module; traps in classes every engine can report (`Trap`) |
 | `engine_host.zig`, `wasm_store.zig`, `wasm.zig` | the wasm kernel the Go host embeds: the host's engine (code and the declared fuel compiler handed to the host), the host's stores, preview1 only, the exported ABI |

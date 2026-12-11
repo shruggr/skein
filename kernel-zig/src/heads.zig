@@ -47,8 +47,8 @@ pub fn latest(a: std.mem.Allocator, s: Store, pending: ?program.Pending, name: [
 
 /// A head moved by a step: `kernel/head/<name>` → `to` listed in the step's `said`, when that changes
 /// what it names (its latest, the step's own first). Whether it changed.
-pub fn set(a: std.mem.Allocator, s: Store, said: *program.Said, tick: i64, name: []const u8, to: []const u8) !bool {
-    if (try latest(a, s, said.pending(tick), name)) |now| if (std.mem.eql(u8, now, to)) return false;
+pub fn set(a: std.mem.Allocator, s: Store, said: *program.Said, name: []const u8, to: []const u8) !bool {
+    if (try latest(a, s, said.pending(), name)) |now| if (std.mem.eql(u8, now, to)) return false;
     _ = try said.list(try logm.headFactName(a, name), try a.dupe(u8, to));
     return true;
 }

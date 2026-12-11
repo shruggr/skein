@@ -250,6 +250,8 @@ func (s *hookedStore) Commit() error {
 }
 
 // Hold and Chain: store.Conditional, passed on.
+func (s *hookedStore) Step(st store.Step) error { return s.Store.(store.Conditional).Step(st) }
+
 func (s *hookedStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
 
 func (s *hookedStore) Chain(p store.ChainPart) error { return s.Store.(store.Conditional).Chain(p) }

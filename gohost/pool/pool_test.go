@@ -60,7 +60,7 @@ func TestFlows(t *testing.T) {
 			}
 			pf, k := factOf(rec.facts("a"), pc["thread"].(cid.Cid))
 			fm := rec.record(t, "a", pf)
-			end, _ := fm["end"].(map[string]any)
+			end, _ := rec.kernelOf(t, "a", fm)["end"].(map[string]any)
 			if th, _ := fm["thread"].(cid.Cid); k != 2 || !th.Equals(pc["thread"].(cid.Cid)) || end["done"] == nil {
 				t.Fatalf("%d %v", k, fm)
 			}
@@ -753,6 +753,8 @@ type countedStore struct {
 func (s *countedStore) Get(c []byte) ([]byte, bool, error) { s.n.Add(1); return s.Store.Get(c) }
 
 // Hold and Chain: store.Conditional, passed on (a CHECK's reads are its commit's conditions).
+func (s *countedStore) Step(st store.Step) error { return s.Store.(store.Conditional).Step(st) }
+
 func (s *countedStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
 
 func (s *countedStore) Chain(p store.ChainPart) error { return s.Store.(store.Conditional).Chain(p) }

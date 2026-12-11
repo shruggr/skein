@@ -52,7 +52,8 @@ type Kernel struct {
 	stores  [4]store.Store // by kernel store id (1..3); set by an open or Boot, cleared by Close
 	sources []*noted       // skein_store.source's views, ids 4…; closed when the export call returns
 	chainV  store.View     // the chain module's reads' one view (Peers.Chain); closed when the export call returns
-	reads   []store.Range  // the reads made through them in the frame running (Reply.Reads)
+	reads   []store.Range  // the reads made through them in the frame running (Reply.Reads); since its begin, in a write
+	writing bool           // the instance's own batch (store id 1) is open: its key reads are noted (reader)
 	peers   Peers
 
 	held      []byte // what `take` writes (store, peer and engine answers)

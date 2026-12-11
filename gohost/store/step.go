@@ -1,0 +1,196 @@
+package store
+
+// THE STEP A COMMIT SETTLES (kernel-app-agreed-2026-12-10 section 3; plan-ka-stage3 B.1-B.4). The
+// kernel hands a set writer's open batch ONE step (Conditional.Step), naming no tick and no parent:
+//
+//	{thread: link, facts: [{name, id: link}], ended: bool, client?: link, kernel: link}
+//
+// At its commit, the writer SETTLES it, under the set's commit lock, after its compares: the
+// newest committed `kernel/step` gives the tick (its tick + 1; 1 for the first) and the parent (its
+// record), and the SETTLED STEP — {parent?, tick, thread, facts, ended, client?, kernel}, a block
+// named by its CID — is stated under `kernel/step` and `kernel/thread/<thread>` at (tick, 0), each of
+// its facts at (tick, its place: index + 1). The fact keys are the writer's own puts (the save
+// index sees them). No step reads the newest `kernel/step`: a step race refuses nothing; the later
+// commit takes the next tick.
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+
+	"github.com/ipfs/go-cid"
+	mh "github.com/multiformats/go-multihash"
+
+	"github.com/shruggr/skein/gohost/dagcbor"
+)
+
+// StepFact: the name every settled step is stated under (kernel-zig/src/log.zig STEP_FACT).
+const StepFact = "kernel/step"
+
+// ThreadFacts: the names of a thread's steps (place 0) and markers (a place > 0),
+// `kernel/thread/<thread, base32>` (kernel-zig/src/log.zig THREAD_FACTS).
+const ThreadFacts = "kernel/thread/"
+
+// StepFactOf: one statement of a step, its name and the content's ID.
+type StepFactOf struct {
+	Name string
+	ID   cid.Cid
+}
+
+// Step: the step a batch carries, as the kernel handed it.
+type Step struct {
+	Thread cid.Cid
+	Facts  []StepFactOf
+	Ended  bool
+	Client cid.Cid // cid.Undef: none
+	Kernel cid.Cid
+}
+
+// Names: the facts the step's settling writes: `kernel/step`, `kernel/thread/<thread>`, then its
+// facts' names, in order.
+func (s Step) Names() []string {
+	out := []string{StepFact, ThreadFacts + s.Thread.String()}
+	for _, f := range s.Facts {
+		out = append(out, f.Name)
+	}
+	return out
+}
+
+// ParseStep: a batch's step from its dag-cbor, or why it is not one.
+func ParseStep(b []byte) (Step, error) {
+	m, err := dagcbor.Map(b)
+	if err != nil {
+		return Step{}, fmt.Errorf("store: the step is not a dag-cbor map: %w", err)
+	}
+	bad := func(what string) (Step, error) { return Step{}, fmt.Errorf("store: the step's %s", what) }
+	var s Step
+	var ok bool
+	if s.Thread, ok = m["thread"].(cid.Cid); !ok {
+		return bad("thread is no link")
+	}
+	if s.Kernel, ok = m["kernel"].(cid.Cid); !ok {
+		return bad("kernel is no link")
+	}
+	if s.Ended, ok = m["ended"].(bool); !ok {
+		return bad("ended is no bool")
+	}
+	if c, there := m["client"]; there {
+		if s.Client, ok = c.(cid.Cid); !ok {
+			return bad("client is no link")
+		}
+	}
+	fs, ok := m["facts"].([]any)
+	if !ok {
+		return bad("facts is no list")
+	}
+	for _, x := range fs {
+		f, ok := x.(map[string]any)
+		if !ok || len(f) != 2 {
+			return bad("fact is no {name, id}")
+		}
+		name, nok := f["name"].(string)
+		id, iok := f["id"].(cid.Cid)
+		if !nok || !iok || name == "" || bytes.IndexByte([]byte(name), 0) >= 0 {
+			return bad("fact is no {name, id}")
+		}
+		s.Facts = append(s.Facts, StepFactOf{Name: name, ID: id})
+	}
+	if len(m) != 4+boolInt(s.Client.Defined()) {
+		return bad("fields are not {thread, facts, ended, client?, kernel}")
+	}
+	return s, nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// InstanceVersion: an instance fact's version, 16 bytes: tick ‖ i, each 8 bytes big-endian with the
+// sign bit flipped (kernel-zig/src/index.zig versionKey), so versions order as (tick, i).
+func InstanceVersion(tick, i int64) []byte {
+	b := binary.BigEndian.AppendUint64(nil, uint64(tick)^(1<<63))
+	return binary.BigEndian.AppendUint64(b, uint64(i)^(1<<63))
+}
+
+// InstanceFactKey: the key of an instance fact's version (tick, i): `v ‖ name ‖ 0 ‖ tick ‖ i`.
+func InstanceFactKey(name string, tick, i int64) []byte {
+	return append(FactPrefix(name, true), InstanceVersion(tick, i)...)
+}
+
+// ParseInstanceVersion: the (tick, i) of a 16-byte instance version.
+func ParseInstanceVersion(v []byte) (tick, i int64, err error) {
+	if len(v) != 16 {
+		return 0, 0, fmt.Errorf("store: an instance version is 16 bytes, not %d", len(v))
+	}
+	return int64(binary.BigEndian.Uint64(v[:8]) ^ (1 << 63)), int64(binary.BigEndian.Uint64(v[8:]) ^ (1 << 63)), nil
+}
+
+// NewestStepRange: the read of the newest committed `kernel/step` key: Keys(lo, hi, 1, reverse).
+func NewestStepRange() (lo, hi []byte) {
+	return FactPrefix(StepFact, true), append(FactPrefix(StepFact, false), 1)
+}
+
+// Settled: a settled step: its CID and block, and the fact keys that state it (`kernel/step` and
+// `kernel/thread/<thread>` at (tick, 0), each fact at (tick, place)), in that order.
+type Settled struct {
+	CID   cid.Cid
+	Block []byte
+	Tick  int64
+	Puts  []KV
+}
+
+// Settle: s settled after newest, the newest committed `kernel/step` key and its value (nil: there
+// is none, s is the first step).
+func Settle(newest *KV, s Step) (Settled, error) {
+	tick := int64(1)
+	rec := map[string]any{"thread": s.Thread, "ended": s.Ended, "kernel": s.Kernel}
+	if newest != nil {
+		name, ok := FactName(newest.Key)
+		if !ok || name != StepFact {
+			return Settled{}, fmt.Errorf("store: the newest step key is not a %s key: %x", StepFact, newest.Key)
+		}
+		t, _, err := ParseInstanceVersion(newest.Key[1+len(name)+1:])
+		if err != nil {
+			return Settled{}, err
+		}
+		parent, err := dagcbor.Decode(newest.Value)
+		if err != nil {
+			return Settled{}, err
+		}
+		pc, ok := parent.(cid.Cid)
+		if !ok {
+			return Settled{}, fmt.Errorf("store: the newest step key links no record")
+		}
+		tick = t + 1
+		rec["parent"] = pc
+	}
+	rec["tick"] = tick
+	facts := make([]any, len(s.Facts))
+	for i, f := range s.Facts {
+		facts[i] = map[string]any{"name": f.Name, "id": f.ID}
+	}
+	rec["facts"] = facts
+	if s.Client.Defined() {
+		rec["client"] = s.Client
+	}
+	block, err := dagcbor.Encode(rec)
+	if err != nil {
+		return Settled{}, err
+	}
+	c, err := cid.Prefix{Version: 1, Codec: cid.DagCBOR, MhType: mh.SHA2_256, MhLength: -1}.Sum(block)
+	if err != nil {
+		return Settled{}, err
+	}
+	link := func(x cid.Cid) []byte { return dagcbor.MustEncode(x) }
+	out := Settled{CID: c, Block: block, Tick: tick}
+	out.Puts = append(out.Puts,
+		KV{Key: InstanceFactKey(StepFact, tick, 0), Value: link(c)},
+		KV{Key: InstanceFactKey(ThreadFacts+s.Thread.String(), tick, 0), Value: link(c)})
+	for i, f := range s.Facts {
+		out.Puts = append(out.Puts, KV{Key: InstanceFactKey(f.Name, tick, int64(i+1)), Value: link(f.ID)})
+	}
+	return out, nil
+}

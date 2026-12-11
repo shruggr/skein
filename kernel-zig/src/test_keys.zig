@@ -1,16 +1,22 @@
 // The index operations (plan-facts-index R-b) over memory, for the tests' in-memory backends
-// (index_test.zig, runtime_test.zig): committed keys, and a batch of puts and deletes
-// that lands at commit or is dropped at rollback. Reads read the committed keys, never the batch.
+// (index_test.zig, runtime_test.zig): committed keys, and a batch of puts that lands at commit or is
+// dropped at rollback. Reads read the committed keys, never the batch. As the Go host's stores
+// (plan-ka-stage3 Part B): a read made while a batch is open is noted (`read`) and held at its
+// commit — another answer refuses the batch (error.ConditionLost); the commit SETTLES the step the
+// batch carries (`settle`, gohost/store/step.go Settle).
 const std = @import("std");
+const cbor = @import("cbor");
 const index = @import("index.zig");
+const logm = @import("log.zig");
+const Value = cbor.Value;
 
 pub const Keys = struct {
     gpa: std.mem.Allocator,
     committed: std.StringHashMap([]u8),
-    /// The open batch: key → value, or null for a delete (gpa-owned).
+    /// The open batch: key → value (gpa-owned).
     batch: ?std.StringHashMap(?[]u8) = null,
-    /// The open batch's held reads (Backend.VT.hold; gpa-owned bounds): compared with the committed
-    /// keys at the commit (and by a backend at its pointer moves, `checkHolds`).
+    /// The open batch's noted reads (`read`; gpa-owned bounds): compared with the committed keys at
+    /// the commit (and by a backend at its pointer moves, `checkHolds`).
     holds: std.ArrayListUnmanaged(Hold) = .empty,
 
     const Hold = struct { lo: []u8, hi: ?[]u8, limit: usize, reverse: bool, got: [][]u8 };
@@ -53,12 +59,72 @@ pub const Keys = struct {
         k.holds.clearAndFree(k.gpa);
     }
 
-    /// A read the open batch relies on (Backend.VT.hold).
-    pub fn hold(k: *Keys, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, got: []const []const u8) !void {
-        _ = try k.open();
+    /// A read the open batch relies on: held to the keys it found.
+    fn hold(k: *Keys, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, got: []const index.KV) !void {
         const g = try k.gpa.alloc([]u8, got.len);
-        for (got, g) |x, *y| y.* = try k.gpa.dupe(u8, x);
+        for (got, g) |x, *y| y.* = try k.gpa.dupe(u8, x.key);
         try k.holds.append(k.gpa, .{ .lo = try k.gpa.dupe(u8, lo), .hi = if (hi) |x| try k.gpa.dupe(u8, x) else null, .limit = limit, .reverse = reverse, .got = g });
+    }
+
+    /// A read through the backend (keyRange): the committed keys; noted while a batch is open.
+    pub fn read(k: *Keys, a: std.mem.Allocator, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool) ![]index.KV {
+        const rows = try k.range(a, lo, hi, limit, reverse);
+        if (k.batch != null) try k.hold(lo, hi, limit, reverse, rows);
+        return rows;
+    }
+
+    /// A read of one key through the backend (keyGet): noted while a batch is open, as the range
+    /// [key, key ‖ 0), limit 1.
+    pub fn readKey(k: *Keys, a: std.mem.Allocator, key: []const u8) !?[]u8 {
+        if (k.batch != null) {
+            const hi = try std.mem.concat(a, u8, &.{ key, &[_]u8{0} });
+            _ = try k.read(a, key, hi, 1, false);
+        }
+        return k.get(a, key);
+    }
+
+    /// A settled step (`settle`): its CID and block.
+    pub const Settled = struct { cid: []u8, bytes: []u8 };
+
+    /// Part B, as the Go host's stores settle it (gohost/store/step.go Settle): the step the batch
+    /// carries ({thread, facts: [{name, id}], ended, client?, kernel}, dag-cbor) after the newest
+    /// committed `kernel/step` — the next tick, that step its parent — the settled step {parent?,
+    /// tick, thread, facts, ended, client?, kernel} stated in the batch under `kernel/step` and
+    /// `kernel/thread/<thread>` at (tick, 0), each fact at (tick, place). Its block (the caller puts it).
+    pub fn settle(k: *Keys, a: std.mem.Allocator, step: []const u8) !Settled {
+        const v = try cbor.decode(a, step);
+        const thread = Value.cidOf(v.get("thread")) orelse return error.BadStep;
+        const facts = v.get("facts") orelse return error.BadStep;
+        if (facts != .array) return error.BadStep;
+        const lo = try std.mem.concat(a, u8, &.{ "v", logm.STEP_FACT, &[_]u8{0} });
+        const hi = try std.mem.concat(a, u8, &.{ "v", logm.STEP_FACT, &[_]u8{1} });
+        const newest = try k.range(a, lo, hi, 1, true);
+        var m = cbor.MapBuilder.init(a);
+        var tick: i64 = 1;
+        if (newest.len == 1) {
+            const rest = newest[0].key[lo.len..];
+            tick = @as(i64, @bitCast(std.mem.readInt(u64, rest[0..8], .big) ^ (1 << 63))) + 1;
+            try m.put("parent", cbor.cidv(Value.cidOf(try cbor.decode(a, newest[0].value)) orelse return error.BadIndex));
+        }
+        try m.put("tick", cbor.int(tick));
+        try m.put("thread", cbor.cidv(thread));
+        try m.put("facts", facts);
+        try m.put("ended", v.get("ended") orelse return error.BadStep);
+        if (v.get("client")) |c| try m.put("client", c);
+        try m.put("kernel", v.get("kernel") orelse return error.BadStep);
+        const blk = try cbor.block(a, m.value());
+        const link = try cbor.encode(a, cbor.cidv(blk.cid));
+        try k.put(try factKey(a, logm.STEP_FACT, tick, 0), link);
+        try k.put(try factKey(a, try logm.threadFactName(a, thread), tick, 0), link);
+        for (facts.array, 0..) |f, i| {
+            const it = logm.itemOf(f) orelse return error.BadStep;
+            try k.put(try factKey(a, it.name, tick, @intCast(i + 1)), try cbor.encode(a, cbor.cidv(it.value)));
+        }
+        return .{ .cid = blk.cid, .bytes = blk.bytes };
+    }
+
+    fn factKey(a: std.mem.Allocator, name: []const u8, tick: i64, i: i64) ![]u8 {
+        return std.mem.concat(a, u8, &.{ "v", try index.Index.eventKey(a, name, .{ .tick = tick, .i = i }) });
     }
 
     /// Every held read finds the keys it found, in order: else error.ConditionLost.
@@ -140,9 +206,5 @@ pub const Keys = struct {
 
     pub fn put(k: *Keys, key: []const u8, value: []const u8) !void {
         return k.set(key, value);
-    }
-
-    pub fn del(k: *Keys, key: []const u8) !void {
-        return k.set(key, null);
     }
 };

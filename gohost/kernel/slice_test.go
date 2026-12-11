@@ -41,7 +41,9 @@ type joinWriter struct {
 	before func()
 }
 
-// Hold: the writer's own conditions (the kernel's one guard among them), as the pool's join holds them.
+// Hold: the writer's own conditions (what the write read), as the pool's join holds them.
+func (j *joinWriter) Step(st store.Step) error { return j.Store.(store.Conditional).Step(st) }
+
 func (j *joinWriter) Hold(rs ...store.Range) error { return j.Store.(store.Conditional).Hold(rs...) }
 
 // Chain: a chain part added to the open batch.

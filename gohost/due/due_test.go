@@ -162,6 +162,8 @@ func (w *exitWriter) Commit() error {
 	return w.Store.Commit()
 }
 
+func (w *exitWriter) Step(st store.Step) error { return w.Store.(store.Conditional).Step(st) }
+
 func (w *exitWriter) Hold(rs ...store.Range) error { return w.Store.(store.Conditional).Hold(rs...) }
 func (w *exitWriter) Chain(p store.ChainPart) error {
 	return w.Store.(store.Conditional).Chain(p)

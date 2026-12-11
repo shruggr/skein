@@ -93,6 +93,8 @@ func (s *failingStore) Commit() error {
 	return s.Store.Commit()
 }
 
+func (s *failingStore) Step(st store.Step) error { return s.Store.(store.Conditional).Step(st) }
+
 func (s *failingStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
 
 func (s *failingStore) Chain(p store.ChainPart) error {
@@ -408,12 +410,18 @@ func TestWaitThreadFact(t *testing.T) {
 				}
 				rows, _ := dagcbor.Decode(r.OK)
 				fact = rows.([]any)[0].(map[string]any)["record"].(map[string]any)
+				p, err := c.Op("get", fact["kernel"])
+				if err != nil || p.Error != "" {
+					return errors.Join(err, errors.New(p.Error))
+				}
+				part, _ := dagcbor.Decode(p.OK)
+				fact["part"] = part
 				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
 			// its latest step: the handler's, ending failed (a link to {kind, message})
-			if end, _ := fact["end"].(map[string]any); end["failed"] == nil || fact["thread"] != bt {
+			if end, _ := fact["part"].(map[string]any)["end"].(map[string]any); end["failed"] == nil || fact["thread"] != bt {
 				t.Fatalf("the failed thread's latest step: %v", fact)
 			}
 		})

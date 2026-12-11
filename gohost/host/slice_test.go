@@ -327,11 +327,11 @@ func TestPeekThreadFact(t *testing.T) {
 		if r.status != 200 || err != nil {
 			t.Fatalf("peeked: %s", r)
 		}
+		// The settled step (plan-ka-stage3 B.2): its thread, ended, its facts, its kernel part's link.
 		rec, _ := m["record"].(map[string]any)
-		end, _ := rec["end"].(map[string]any)
-		stated, _ := rec["stated"].([]any)
-		done, isLink := end["done"].(cid.Cid)
-		if th, _ := rec["thread"].(cid.Cid); !th.Equals(thread) || !isLink || !done.Defined() || len(stated) != 1 || stated[0].(map[string]any)["name"] != said {
+		stated, _ := rec["facts"].([]any)
+		kc, isLink := rec["kernel"].(cid.Cid)
+		if th, _ := rec["thread"].(cid.Cid); !th.Equals(thread) || !isLink || !kc.Defined() || rec["ended"] != true || len(stated) != 1 || stated[0].(map[string]any)["name"] != said {
 			t.Fatalf("the fact tb read: %v", rec)
 		}
 		if err := v.h.Pool().View(context.Background(), "tb", func(c *pool.Call) error {

@@ -17,12 +17,13 @@ const shim = struct {
     /// 0 stored; < 0 refused (a read-only store).
     extern "skein_store" fn put(store: u32, cid: [*]const u8, cid_len: usize, bytes: [*]const u8, len: usize) i32;
     extern "skein_store" fn begin(store: u32) void;
-    /// 0 written; -1 a store error; -2 (WP-K2) a pointer the batch moves no longer holds its expected
-    /// value (`log`: the slot taken); -3 (K-5) a condition of the write no longer holds — the one
-    /// guard (the latest `kernel/step` is no longer the one this writer held: another writer stepped
-    /// first), the chain's for the transaction the batch names, or one the host attached for what the
-    /// request's check read, of this instance or another source — nothing of the batch written.
-    extern "skein_store" fn commit(store: u32) i32;
+    /// The batch, with the one step it settles (dag-cbor {thread, facts, ended, client?, kernel};
+    /// step_len 0: none; the host settles it: index.zig header). 0 written; -1 a store error; -2
+    /// (WP-K2) a pointer the batch moves no longer holds its expected value (`log`: the slot taken);
+    /// -3 (K-5) a condition of the write no longer holds — a read the write made since its begin (of
+    /// this instance's keys, or of another source) that changed, the chain's for the transaction the
+    /// batch names, or what the request's check read — nothing of the batch written.
+    extern "skein_store" fn commit(store: u32, step: [*]const u8, step_len: usize) i32;
     extern "skein_store" fn rollback(store: u32) void;
     extern "skein_store" fn pointer_get(store: u32, name: [*]const u8, name_len: usize) i32;
     /// WP-K2: the move recorded in the batch with the CID the pointer must still hold when the batch
@@ -37,7 +38,6 @@ const shim = struct {
     extern "skein_store" fn key_range(store: u32, lo: [*]const u8, lo_len: usize, hi: [*]const u8, hi_len: usize, limit: u32, reverse: u32) i32;
     /// Into the open batch: 0, or < 0 (no batch, or a read-only store).
     extern "skein_store" fn key_put(store: u32, key: [*]const u8, key_len: usize, value: [*]const u8, value_len: usize) i32;
-    extern "skein_store" fn key_del(store: u32, key: [*]const u8, key_len: usize) i32;
     /// The chain slice (the one read): a read-only store id over another source — another instance
     /// by its handle, or `chain` (I-4: through that source's gate) — read with get, has, key_get,
     /// key_range and take; < 0: no such source. No close: the host keeps it.
@@ -46,12 +46,6 @@ const shim = struct {
     /// the store's conditions and puts in the chain area, committed with the batch. 0, or < 0 refused.
     /// The host refuses (commit -1) a batch carrying one that does not move `log`.
     extern "skein_store" fn chain_part(store: u32, part: [*]const u8, part_len: usize) i32;
-    /// A read of the store's own keys the open batch relies on: the keys in [lo, hi) (hi_len 0: no
-    /// upper bound), in key order or reverse (reverse 1), at most `limit` (0: all), that found the
-    /// keys at `got` (rows u32le klen ‖ key, as `key_range` frames them, without values; got_len 0:
-    /// none), which the commit compares with the keys the same read of the committed keys finds;
-    /// other keys refuse the commit (-3). 0, or < 0 (no batch, or a read-only store).
-    extern "skein_store" fn hold(store: u32, lo: [*]const u8, lo_len: usize, hi: [*]const u8, hi_len: usize, limit: u32, reverse: u32, got: [*]const u8, got_len: usize) i32;
 };
 
 pub const WasmStore = struct {
@@ -108,25 +102,9 @@ pub const WasmStore = struct {
         .keyGet = keyGetFn,
         .keyRange = keyRangeFn,
         .keyPut = keyPutFn,
-        .keyDel = keyDelFn,
         .source = sourceFn,
         .chainPart = chainPartFn,
-        .hold = holdFn,
     };
-
-    fn holdFn(ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, got: []const []const u8) anyerror!void {
-        const s = self(ctx);
-        const h: []const u8 = hi orelse "";
-        var rows = std.array_list.Managed(u8).init(s.alloc);
-        defer rows.deinit();
-        for (got) |k| {
-            var n: [4]u8 = undefined;
-            std.mem.writeInt(u32, &n, @intCast(k.len), .little);
-            try rows.appendSlice(&n);
-            try rows.appendSlice(k);
-        }
-        if (shim.hold(s.id, lo.ptr, lo.len, h.ptr, h.len, @intCast(@min(limit, std.math.maxInt(u32))), @intFromBool(reverse), rows.items.ptr, rows.items.len) < 0) return error.Store;
-    }
 
     fn chainPartFn(ctx: *anyopaque, part: []const u8) anyerror!void {
         if (shim.chain_part(self(ctx).id, part.ptr, part.len) < 0) return error.Store;
@@ -147,19 +125,17 @@ pub const WasmStore = struct {
         .has = hasFn,
         .put = putFn,
         .begin = refuseFn,
-        .commit = refuseFn,
+        .commit = refuseCommitFn,
         .rollback = noopFn,
         .pointer = pointerFn,
         .setPointer = refuseMoveFn,
         .keyGet = keyGetFn,
         .keyRange = keyRangeFn,
         .keyPut = refusePutFn,
-        .keyDel = refuseDelFn,
         .source = noSourceFn,
         .chainPart = refusePartFn,
-        .hold = refuseHoldFn,
     };
-    fn refuseHoldFn(_: *anyopaque, _: []const u8, _: ?[]const u8, _: usize, _: bool, _: []const []const u8) anyerror!void {
+    fn refuseCommitFn(_: *anyopaque, _: ?[]const u8) anyerror!void {
         return error.ReadOnly;
     }
     fn noSourceFn(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
@@ -176,9 +152,6 @@ pub const WasmStore = struct {
         return error.ReadOnly;
     }
     fn refusePutFn(_: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
-        return error.ReadOnly;
-    }
-    fn refuseDelFn(_: *anyopaque, _: []const u8) anyerror!void {
         return error.ReadOnly;
     }
 
@@ -217,9 +190,6 @@ pub const WasmStore = struct {
     fn keyPutFn(ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
         if (shim.key_put(self(ctx).id, key.ptr, key.len, value.ptr, value.len) < 0) return error.Store;
     }
-    fn keyDelFn(ctx: *anyopaque, key: []const u8) anyerror!void {
-        if (shim.key_del(self(ctx).id, key.ptr, key.len) < 0) return error.Store;
-    }
 
     fn self(ctx: *anyopaque) *WasmStore {
         return @ptrCast(@alignCast(ctx));
@@ -245,11 +215,12 @@ pub const WasmStore = struct {
     fn beginFn(ctx: *anyopaque) anyerror!void {
         shim.begin(self(ctx).id);
     }
-    fn commitFn(ctx: *anyopaque) anyerror!void {
-        const r = shim.commit(self(ctx).id);
+    fn commitFn(ctx: *anyopaque, step: ?[]const u8) anyerror!void {
+        const st: []const u8 = step orelse "";
+        const r = shim.commit(self(ctx).id, st.ptr, st.len);
         if (r == -2) return error.PointerMoved;
-        // K-5: a condition of the write lost — the chain's for its transaction, or the host's on
-        // what a check read of this instance or another source (one code): nothing of the batch written.
+        // K-5: a condition of the write lost — a read it depends on (its own, the check's, another
+        // source's), or the chain's for its transaction (one code): nothing of the batch written.
         if (r == -3) return error.ConditionLost;
         if (r < 0) return error.Store;
     }

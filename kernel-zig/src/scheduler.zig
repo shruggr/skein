@@ -35,9 +35,10 @@
 // rejection is the kernel operation `reject`, honoured only in the chain instance (handle `chain`). Every event row is
 // a ping route: the host's word only wakes it; the kernel's own check reads the fact from its source.
 //
-// Design 2e and stage S2: every step is a fact — its record stated under `kernel/step` and
-// `kernel/thread/<its thread>` (position 0, at the next tick: the clock) — and what it states besides
-// (its `stated`: an app's facts, `kernel/await/<S>` for each thread it waits on; a commit step's
+// Design 2e and stage S2: every step is a fact — one per write, handed to the store, which settles
+// it at the commit (Part B: {parent?, tick, thread, facts, ended, client?, kernel: <this kernel's
+// part>}, stated under `kernel/step` and `kernel/thread/<its thread>` at (the next tick, 0): the
+// clock) — and what it states besides (its `facts`: an app's facts, `kernel/await/<S>` for each thread it waits on; a commit step's
 // `kernel/request/<route>`, `kernel/unique/<key>`, `kernel/taken/…`; a signing thread's
 // `kernel/sign/<it>`) at positions 1, 2, …, then the MARKERS of the threads it sets going (kernel-app
 // stage 3: `kernel/thread/<it>` naming its opening, withMarkers). Every statement, alike, starts its
@@ -276,13 +277,15 @@ pub const Runtime = struct {
         return cidm.format(a, c) catch "?";
     }
 
-    /// A thread's latest step (stage S2: its latest statement under `kernel/thread/<it>`): the
-    /// record and its CID; null: it has none.
-    pub const Step = struct { cid: []const u8, rec: Value, tick: i64 = 0 };
+    /// A thread's newest step (its newest place-0 row under `kernel/thread/<it>`): the settled
+    /// step's CID (Part B: what "the step before" names), the kernel's part it links (`rec`: its
+    /// in, vars, request, method, end, …) and the settled step itself; null: it has none.
+    pub const Step = struct { cid: []const u8, rec: Value, settled: Value };
 
     pub fn lastStepIn(a: std.mem.Allocator, store: Store, thread: []const u8) !?Step {
         const r = (try newestStepRow(a, store, thread)) orelse return null;
-        return .{ .cid = r.record, .rec = (try store.get(a, r.record)) orelse return error.NotFound };
+        const p = try logm.stepParts(a, store, r.record);
+        return .{ .cid = r.record, .rec = p.kernel, .settled = p.settled };
     }
 
     /// The thread's own newest step: its newest `kernel/thread/<it>` row at place 0. A row at a
@@ -1031,15 +1034,28 @@ pub const Runtime = struct {
 
     /// COMMIT (SPEC 4): the READY package CHECK made, on a writer of the instance. One write: the
     /// blocks, the entry appended with its `door` at the next slot, the transaction it names, the step
-    /// that commits it (commitStep) — its conditions what the check read (design 2b-2, the host's to
-    /// note and the store's to read again) and the one guard; `again` (nothing written) when the
-    /// store finds one lost (`store`) or another writer took the slot first (`slot`). The commit step
+    /// that commits it (commitStep) — its conditions what the check read and what COMMIT reads in its
+    /// write (design 2b-2, the host's to note and the store's to read again); `again` (nothing
+    /// written) when the store finds one changed (`store`) or another writer took the slot first
+    /// (`slot`). The commit step
     /// leaves its thread due: the handler's step is the host's due call for it (kernel-app stage 3);
     /// the entry and the thread it opened returned. The host calls CHECK then COMMIT; the READY
     /// package is the host's to carry between them (the host is the kernel's one driver, as it is for
     /// the genesis).
     pub fn commit(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
         if (rt.failed) |err| return .{ .failed = .{ .err = err } };
+        // Write 1 is opened before COMMIT's first read: what it reads (its own checks: unique,
+        // thread, door) is what the write depends on. A COMMIT that writes nothing drops it.
+        try rt.store.begin();
+        const out = rt.commitIn(a, ready) catch |err| {
+            rt.store.rollback();
+            return err;
+        };
+        if (out != .committed) rt.store.rollback();
+        return out;
+    }
+
+    fn commitIn(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
         try rt.loadGenesis();
         if (rt.genesis == null) return .{ .invalid = "commit: no genesis" };
         if (ready != .map or !std.mem.eql(u8, Value.str(ready.get("kind")) orelse "", "ready")) return .{ .invalid = "commit: want the READY package CHECK made ({kind: \"ready\", …})" };
@@ -1226,8 +1242,8 @@ pub const Runtime = struct {
         };
         // Write 1: the entry and the step that commits it (A8: of the thread it opens, or of the
         // waiting thread it answers), saved alone (design 2c: nothing of the handler has run).
-        // Design 2b-2: a condition the store found lost (-3: what the check read, or the one guard —
-        // another writer stepped first) is `again` (store); the slot taken first by another writer is
+        // Design 2b-2: a condition the store found lost (-3: what the check or this write read
+        // changed) is `again` (store); the slot taken first by another writer is
         // `again` (slot); either way the position is taken in again and nothing was written. Any
         // other failure: nothing of this COMMIT is in the log, and this kernel writes nothing more.
         const opened = rt.commitStep(a, entry, extended) catch |err| blk: {
@@ -1279,6 +1295,7 @@ pub const Runtime = struct {
         if ((try rt.store.logTip(a)) != null) return .{ .invalid = "append: the log has its genesis already" };
         const gc = Value.cidOf(entry.get("genesis")).?;
         if (!logm.isGenesis(rt.store.getOpt(a, gc))) return .{ .invalid = "append: the genesis record is not in the store, or is malformed (put it first)" };
+        try rt.store.begin();
         const appended = rt.store.logAppend(a, entry) catch |err| {
             rt.store.rollback();
             rt.failed = err; // WP-K2: kept, as at COMMIT
@@ -1381,21 +1398,18 @@ pub const Runtime = struct {
         var end = cbor.MapBuilder.init(a);
         try end.put("continue", c.value());
         var rec = cbor.MapBuilder.init(a);
-        try rec.put("thread", cbor.cidv(thread));
         try rec.put("in", cbor.cidv(entry));
         try rec.put("at", cbor.int(at));
         if (vars) |v| try rec.put("vars_in", v);
         if (req) |r| try rec.put("request", cbor.cidv(r));
         try rec.put("method", cbor.string("kernel.commit"));
-        // Its statements, and the markers of what they set going (withMarkers: the subscriptions
-        // they fire; the thread itself is due by this step's own place-0 row).
-        const tick: i64 = (if (try rt.store.latestStep(a)) |l| l.tick else 0) + 1;
-        try rec.put("stated", .{ .array = try rt.withMarkers(a, thread, before, try saidItems(a, &said, &.{}, thread), &.{}, end.value(), tick) });
         try rec.put("launched", .{ .array = &.{} });
         if (vars) |v| try rec.put("vars", v);
         try rec.put("end", end.value());
         try rec.put("fuel", cbor.int(0));
-        _ = try rt.store.stepPut(a, rec.value());
+        // Its statements, and the markers of what they set going (withMarkers: the subscriptions
+        // they fire; the thread itself is due by this step's own place-0 row).
+        try rt.putStep(a, thread, rec.value(), try rt.withMarkers(a, thread, before, try saidItems(a, &said, &.{}, thread), &.{}, end.value()));
         rt.say("{s} committed → {s} {s}", .{ short(a, entry), short(a, thread), method });
         return if (waiting == null) thread else null;
     }
@@ -1446,23 +1460,26 @@ pub const Runtime = struct {
     /// ended, or it has no step yet and a step named it (a launch, a subscription's firing); else
     /// nothing is done and nothing written (it ended, waits for an answer from outside, waits on a
     /// thread that has not ended, or is no thread). The kernel decides; the host only names the
-    /// thread, told of a new `kernel/thread/<t>` statement. A write refused (another writer stepped
-    /// first, or a condition lost) is dropped, the position taken in, and the decision made again.
+    /// thread, told of a new `kernel/thread/<t>` statement. The write is opened before the call's
+    /// first read: what it reads is what its step depends on. A write refused (a read it depends on
+    /// changed) is dropped, the position taken in, and the decision made again.
     pub fn due(rt: *Runtime, t: []const u8) !DueOut {
         if (rt.failed) |err| return err;
         while (true) {
             var arena = std.heap.ArenaAllocator.init(rt.gpa);
             defer arena.deinit();
             const a = arena.allocator();
-            try rt.loadGenesis();
-            const newest = try rt.store.events(a, .{ .name = try logm.threadFactName(a, t), .latest = true });
-            if (newest.len == 0) return .nothing;
-            const prev = try rt.lastStepOf(a, t);
-            const cont: ?Value = if (prev) |p| (if (endKind(p.rec) == .wait) try rt.allIn(a, p.rec) else null) else null;
-            if ((try rt.nextMethod(a, t, prev, cont)) == null) return .nothing;
-            const ctx = try rt.dueCtx(a, newest[newest.len - 1]);
+            try rt.store.begin();
+            const runs = rt.dueRuns(a, t) catch |err| {
+                rt.store.rollback();
+                return err;
+            };
+            const r = runs orelse {
+                rt.store.rollback();
+                return .nothing;
+            };
             last_error = "";
-            rt.step(a, t, ctx, cont) catch |err| {
+            rt.step(a, t, r.ctx, r.cont) catch |err| {
                 // A kernel failure, not a handler's error: the write is not made and this kernel
                 // writes nothing more; the thread stays due.
                 rt.say("runtime: {s}", .{rt.errText(err)});
@@ -1477,14 +1494,26 @@ pub const Runtime = struct {
         }
     }
 
+    /// What a due call of `t` runs on, read in its open write: the entry (ctx) and the continuation;
+    /// null: `t` is not due.
+    fn dueRuns(rt: *Runtime, a: std.mem.Allocator, t: []const u8) !?struct { ctx: Ctx, cont: ?Value } {
+        try rt.loadGenesis();
+        const newest = try rt.store.events(a, .{ .name = try logm.threadFactName(a, t), .latest = true });
+        if (newest.len == 0) return null;
+        const prev = try rt.lastStepOf(a, t);
+        const cont: ?Value = if (prev) |p| (if (endKind(p.rec) == .wait) try rt.allIn(a, p.rec) else null) else null;
+        if ((try rt.nextMethod(a, t, prev, cont)) == null) return null;
+        return .{ .ctx = try rt.dueCtx(a, newest[newest.len - 1]), .cont = cont };
+    }
+
     /// The entry a due thread's step runs under: the `in` of the step that holds the thread's newest
     /// `kernel/thread/<it>` row — its own step (place 0), or the step that named it (a place > 0:
     /// the step at that row's tick).
     fn dueCtx(rt: *Runtime, a: std.mem.Allocator, row: storem.EventRow) !Ctx {
-        if (row.version.i == 0) return rt.ctxOf(a, try rt.getOrNotFound(a, row.record));
+        if (row.version.i == 0) return rt.ctxOf(a, (try logm.stepParts(a, rt.store, row.record)).kernel);
         const at = try rt.store.events(a, .{ .name = logm.STEP_FACT, .after = .{ .tick = row.version.tick - 1, .i = std.math.maxInt(i64) }, .limit = 1 });
         if (at.len == 0 or at[0].version.tick != row.version.tick) return error.BadStep;
-        return rt.ctxOf(a, try rt.getOrNotFound(a, at[0].record));
+        return rt.ctxOf(a, (try logm.stepParts(a, rt.store, at[0].record)).kernel);
     }
 
     /// The entry a step ran under (its `in`).
@@ -1503,7 +1532,7 @@ pub const Runtime = struct {
         if (rt.failed) |err| {
             rt.store.rollback();
             if (err == error.ConditionLost)
-                rt.say("runtime: the store found a condition of the write lost (another writer stepped first, or what the check read changed); nothing of this write is written", .{})
+                rt.say("runtime: the store found a condition of the write lost (what the write or its check read changed); nothing of this write is written", .{})
             else if (err == error.PointerMoved)
                 rt.say("runtime: another writer took the slot first; nothing of this write is written", .{})
             else
@@ -1511,8 +1540,8 @@ pub const Runtime = struct {
         }
     }
 
-    /// Design 2b-2: after `save`, a write the store refused — a condition lost (the one guard:
-    /// another writer stepped first; or what the check read) or the slot taken first: it wrote
+    /// Design 2b-2: after `save`, a write the store refused — a condition lost (what the write or its
+    /// check read changed) or the slot taken first: it wrote
     /// nothing; what it did is dropped, the position the store holds taken in (index.zig reload),
     /// and the kernel goes on. true: it was that (`failed` cleared).
     fn lostGuard(rt: *Runtime) bool {
@@ -1541,17 +1570,43 @@ pub const Runtime = struct {
     /// it has not ended.
     pub fn answerOf(rt: *Runtime, a: std.mem.Allocator, thread: []const u8) !RequestAnswer {
         const l = (try rt.lastStepOf(a, thread)) orelse return .{ .state = "new" };
-        switch (endKind(l.rec)) {
+        return rt.answerIn(a, l.rec);
+    }
+
+    /// The state and answer a step's kernel part (`rec`, its end) gives its thread.
+    fn answerIn(rt: *Runtime, a: std.mem.Allocator, rec: Value) !RequestAnswer {
+        switch (endKind(rec)) {
             .done => {
-                const v = try rt.endValue(a, l.rec, "done");
+                const v = try rt.endValue(a, rec, "done");
                 return .{ .state = "finished", .answer = Answer.ofValue(v) orelse try errAnswer(a, 500, "the handler finished with no {status, body} as its done value") };
             },
             .failed => {
-                const f = try rt.endValue(a, l.rec, "failed");
+                const f = try rt.endValue(a, rec, "failed");
                 return .{ .state = "errored", .answer = try errAnswer(a, 500, Value.str(f.get("message")) orelse "errored") };
             },
             else => return .{ .state = "waiting" },
         }
+    }
+
+    /// Part B: the write's step handed to the store (stepPut), which settles it at the commit —
+    /// {thread, facts: [{name, id}] (its statements and markers, place = index + 1), ended (its end
+    /// is done or failed), client? (a request thread's ending step: the answer its client is given,
+    /// {status, type?, headers?, body}), kernel: <its kernel part `rec`, put>}. No tick, no parent.
+    fn putStep(rt: *Runtime, a: std.mem.Allocator, t: []const u8, rec: Value, facts: []const Value) !void {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("thread", cbor.cidv(t));
+        try m.put("facts", .{ .array = @constCast(facts) });
+        const ended = switch (endKind(rec)) {
+            .done, .failed => true,
+            else => false,
+        };
+        try m.put("ended", .{ .bool = ended });
+        if (ended and rec.get("request") != null) {
+            const ans = (try rt.answerIn(a, rec)).answer.?;
+            try m.put("client", cbor.cidv(try rt.store.put(a, try ans.value(a))));
+        }
+        try m.put("kernel", cbor.cidv(try rt.store.put(a, rec)));
+        try rt.store.stepPut(m.value());
     }
 
     /// The last 8 hex digits of a key's bytes, for log lines.
@@ -1597,11 +1652,11 @@ pub const Runtime = struct {
     ///   fuel      {compiler: <bytes: a raw CID>} → {done: {compiler, changed}}: the fuel compiler the
     ///             instance's code is counted with, `kernel/fuel` stated when it changes (the next
     ///             step's code is counted with it; the kernel does not know which compilers hosts have)
-    fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, entry: []const u8, row: dispatch.Row, said: *program.Said, tick: i64) !Value {
+    fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, entry: []const u8, row: dispatch.Row, said: *program.Said) !Value {
         const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
-        if (std.mem.eql(u8, op, "claim")) return rt.claim(a, principal.?, entry, row, said, tick);
+        if (std.mem.eql(u8, op, "claim")) return rt.claim(a, principal.?, entry, row, said);
         if (std.mem.eql(u8, op, "reject")) return rejectDone(a, payload);
-        return rt.kernelOpDone(a, op, body, said, tick);
+        return rt.kernelOpDone(a, op, body, said);
     }
 
     /// An answer's done value as the request thread's: {status, type, body: {done: <value>}}.
@@ -1719,11 +1774,11 @@ pub const Runtime = struct {
     /// A kernel operation's answer (kernelOpProblem passed it at CHECK, over this state): what it
     /// reads, the blocks it stores (`objects`: content no fact names until a head does) and what the
     /// step states (`objects`' `main`, `head`, `route`, `grant`); nothing else written.
-    fn kernelOpDone(rt: *Runtime, a: std.mem.Allocator, op: []const u8, body: Value, said: *program.Said, tick: i64) !Value {
+    fn kernelOpDone(rt: *Runtime, a: std.mem.Allocator, op: []const u8, body: Value, said: *program.Said) !Value {
         var out = cbor.MapBuilder.init(a);
         if (std.mem.eql(u8, op, "fuel")) {
             const compiler = Value.bytesOf(body.get("compiler")).?;
-            const now = try fuelCompiler(a, rt.store, said.pending(tick));
+            const now = try fuelCompiler(a, rt.store, said.pending());
             const changed = now == null or !std.mem.eql(u8, now.?, compiler);
             if (changed) _ = try said.list(logm.FUEL_FACT, try rt.store.put(a, try logm.fuelFact(a, compiler)));
             rt.say("kernel fuel: {s}{s}", .{ fmtCid(a, compiler), if (changed) "" else " (no change)" });
@@ -1736,8 +1791,8 @@ pub const Runtime = struct {
             for (records.array) |r| try rt.store.putBlock(Value.cidOf(r.get("cid")).?, Value.bytesOf(r.get("bytes")).?);
             rt.say("kernel objects: {d} record{s} stored", .{ records.array.len, if (records.array.len == 1) "" else "s" });
             try out.put("stored", cbor.int(records.array.len));
-            if (body.get("root")) |x| if (Value.cidOf(x)) |t| if ((try heads.latest(a, rt.store, said.pending(tick), "main")) == null) {
-                _ = try heads.set(a, rt.store, said, tick, "main", t);
+            if (body.get("root")) |x| if (Value.cidOf(x)) |t| if ((try heads.latest(a, rt.store, said.pending(), "main")) == null) {
+                _ = try heads.set(a, rt.store, said, "main", t);
                 rt.say("kernel objects: main → {s}", .{short(a, t)});
                 try out.put("main", cbor.cidv(t));
             };
@@ -1746,7 +1801,7 @@ pub const Runtime = struct {
         if (std.mem.eql(u8, op, "head")) {
             const name = Value.str(body.get("name")).?;
             const tree = Value.cidOf(body.get("tree")) orelse Value.cidOf(body.get("root")).?;
-            _ = try heads.set(a, rt.store, said, tick, name, tree);
+            _ = try heads.set(a, rt.store, said, name, tree);
             rt.say("kernel head: {s} → {s} (owner {s})", .{ name, short(a, tree), heads.ownerOf(name) });
             try out.put("name", cbor.string(name));
             try out.put("tree", cbor.cidv(tree));
@@ -1756,7 +1811,7 @@ pub const Runtime = struct {
             const what = Value.str(body.get("op")).?;
             const row = body.get("row").?;
             const r = dispatch.rowOf(row).?;
-            const changed = try dispatch.set(a, rt.store, said, tick, what, row);
+            const changed = try dispatch.set(a, rt.store, said, what, row);
             rt.say("kernel route: {s} {s} {s}{s} → {s}{s}", .{ what, @tagName(r.kind), r.key, if (r.prefix) "*" else "", r.handler orelse "(no handler)", if (changed) "" else " (no change)" });
             try out.put("op", cbor.string(what));
             try out.put("changed", .{ .bool = changed });
@@ -1771,18 +1826,18 @@ pub const Runtime = struct {
                 const caller = Value.str(c.get("caller")).?;
                 const callee = Value.str(c.get("callee")).?;
                 const name = Value.str(c.get("name")).?;
-                changed = try grants.set(a, rt.store, said, tick, try logm.callFactName(a, caller, callee, name), held);
+                changed = try grants.set(a, rt.store, said, try logm.callFactName(a, caller, callee, name), held);
                 rt.say("kernel grant: {s} calls {s} → {s} as {s}{s}", .{ what, caller, callee, try json.quoted(a, name), if (changed) "" else " (no change)" });
             } else if (body.get("service")) |c| {
                 // A kernel service (the raw signer: "signer").
                 const caller = Value.str(c.get("caller")).?;
                 const service = Value.str(c.get("service")).?;
-                changed = try grants.set(a, rt.store, said, tick, try logm.serviceFactName(a, caller, service), held);
+                changed = try grants.set(a, rt.store, said, try logm.serviceFactName(a, caller, service), held);
                 rt.say("kernel grant: {s} service {s} to {s}{s}", .{ what, service, caller, if (changed) "" else " (no change)" });
             } else {
                 const role = Value.str(body.get("role")).?;
                 const key = grants.keyOf(a, body.get("principal")).?;
-                changed = try grants.set(a, rt.store, said, tick, try logm.grantFactName(a, role, key), held);
+                changed = try grants.set(a, rt.store, said, try logm.grantFactName(a, role, key), held);
                 rt.say("kernel grant: {s} {s} {s}{s}", .{ what, role, shortKey(key), if (changed) "" else " (no change)" });
             }
             try out.put("changed", .{ .bool = changed });
@@ -1796,10 +1851,10 @@ pub const Runtime = struct {
     /// sender, hex>` {held: true}, `kernel/claim` → the claim's entry (its sender the claimant, its
     /// request's body the handle and domain it names), then the claim's own row's removal
     /// (`kernel/route/…`, dispatch.set).
-    fn claim(rt: *Runtime, a: std.mem.Allocator, sender: []const u8, entry: []const u8, row: dispatch.Row, said: *program.Said, tick: i64) !Value {
-        _ = try grants.set(a, rt.store, said, tick, try logm.grantFactName(a, grants.ROOT, sender), true);
+    fn claim(rt: *Runtime, a: std.mem.Allocator, sender: []const u8, entry: []const u8, row: dispatch.Row, said: *program.Said) !Value {
+        _ = try grants.set(a, rt.store, said, try logm.grantFactName(a, grants.ROOT, sender), true);
         _ = try said.list(logm.CLAIM_FACT, entry);
-        _ = try dispatch.set(a, rt.store, said, tick, "remove", row.value);
+        _ = try dispatch.set(a, rt.store, said, "remove", row.value);
         rt.say("kernel claim: root {s}; the claim row removed", .{shortKey(sender)});
         var out = cbor.MapBuilder.init(a);
         try out.put("root", .{ .bytes = sender });
@@ -1917,10 +1972,10 @@ pub const Runtime = struct {
     ///   kernel.sign.end  the host's answer (the entry, admitted by signCheck) read — ends done with
     ///                    {frame, check: <the verdict>}, or failed (cant-do) when the kernel found
     ///                    the answer is not the instance's or the wallet answered its error.
-    fn kernelStep(rt: *Runtime, a: std.mem.Allocator, thread: []const u8, method: []const u8, ctx: Ctx, tick: i64) !Ran {
+    fn kernelStep(rt: *Runtime, a: std.mem.Allocator, thread: []const u8, method: []const u8, ctx: Ctx) !Ran {
         var said = program.Said.init(a);
         if (std.mem.eql(u8, method, "kernel.genesis")) {
-            try rt.genesisStates(a, ctx, &said, tick);
+            try rt.genesisStates(a, ctx, &said);
             const end = try rt.doneEnd(a, logm.requestFact());
             return .{ .stated = try saidItems(a, &said, &.{}, thread), .end = end };
         }
@@ -1954,7 +2009,7 @@ pub const Runtime = struct {
         if (!std.mem.startsWith(u8, method, "kernel.")) return error.NoSuchOperation;
         const op = method["kernel.".len..];
         const row = (try rt.doorRow(a, door)) orelse return error.BadEntry;
-        const done = try rt.kernelOp(a, op, payload, Value.bytesOf(door.get("principal")), ctx.cid, row, &said, tick);
+        const done = try rt.kernelOp(a, op, payload, Value.bytesOf(door.get("principal")), ctx.cid, row, &said);
         const end = try rt.doneEnd(a, try (try kernelAnswer(a, done)).value(a));
         return .{ .stated = try saidItems(a, &said, &.{}, thread), .end = end };
     }
@@ -1987,7 +2042,7 @@ pub const Runtime = struct {
     /// (`said`): the starting grants, call permissions, kernel services and route table, then the
     /// system tree as `main` and each of `heads` (`kernel/head/<name>`, heads.zig), then the fuel
     /// compiler the kernel declares (`kernel/fuel`). Nothing written.
-    fn genesisStates(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, said: *program.Said, tick: i64) !void {
+    fn genesisStates(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, said: *program.Said) !void {
         const gc = Value.cidOf(ctx.e.get("genesis")) orelse return error.BadEntry;
         const bytes = (try rt.store.bytes(rt.life.allocator(), gc)) orelse return error.NotFound;
         const g = cbor.decode(rt.life.allocator(), bytes) catch return error.Cbor;
@@ -2004,31 +2059,31 @@ pub const Runtime = struct {
         // The starting grants (who builds the image decides what they hold).
         var granted: usize = 0;
         if (g.get("grants")) |gs| for (gs.map) |e2| for (e2.value.array) |k| {
-            if (try grants.set(a, rt.store, said, tick, try logm.grantFactName(a, e2.key, Value.bytesOf(k).?), true)) granted += 1;
+            if (try grants.set(a, rt.store, said, try logm.grantFactName(a, e2.key, Value.bytesOf(k).?), true)) granted += 1;
         };
         // Call permissions (grants.zig): the genesis's approvals and kernel services, stated at birth like any grant.
         if (g.get("calls")) |cs| if (cs == .map) for (cs.map) |byc| if (byc.value == .map) for (byc.value.map) |byt| {
             if (Value.str(byt.value)) |nm| {
-                _ = try grants.set(a, rt.store, said, tick, try logm.callFactName(a, byc.key, byt.key, nm), true);
+                _ = try grants.set(a, rt.store, said, try logm.callFactName(a, byc.key, byt.key, nm), true);
             } else if (byt.value == .array) for (byt.value.array) |x| if (Value.str(x)) |nm| {
-                _ = try grants.set(a, rt.store, said, tick, try logm.callFactName(a, byc.key, byt.key, nm), true);
+                _ = try grants.set(a, rt.store, said, try logm.callFactName(a, byc.key, byt.key, nm), true);
             };
         };
         if (g.get("services")) |sv| if (sv == .map) for (sv.map) |se| if (se.value == .array) for (se.value.array) |x| if (Value.str(x)) |svc| {
-            _ = try grants.set(a, rt.store, said, tick, try logm.serviceFactName(a, se.key, svc), true);
+            _ = try grants.set(a, rt.store, said, try logm.serviceFactName(a, se.key, svc), true);
         };
         // The starting route table (dispatch.zig: `kernel/route/…`), each row in order.
         const rows = g.get("routes").?.array;
-        for (rows) |r| _ = try dispatch.set(a, rt.store, said, tick, "add", r);
-        rt.say("genesis: {s}, {d} routes, {d} grant{s}{s}", .{ Value.str(g.get("handle")).?, rows.len, granted, if (granted == 1) "" else "s", if (try grants.hasRoot(a, rt.store, said.pending(tick))) "" else " (no root)" });
+        for (rows) |r| _ = try dispatch.set(a, rt.store, said, "add", r);
+        rt.say("genesis: {s}, {d} routes, {d} grant{s}{s}", .{ Value.str(g.get("handle")).?, rows.len, granted, if (granted == 1) "" else "s", if (try grants.hasRoot(a, rt.store, said.pending())) "" else " (no root)" });
         // The system tree as `main`, then each of `heads` (an image's installed apps).
         if (Value.cidOf(g.get("tree"))) |tree| {
-            _ = try heads.set(a, rt.store, said, tick, "main", tree);
+            _ = try heads.set(a, rt.store, said, "main", tree);
             rt.say("genesis: main → {s} (system tree)", .{short(a, tree)});
         }
         if (g.get("heads")) |hs| for (hs.map) |h| {
             const root = Value.cidOf(h.value).?;
-            _ = try heads.set(a, rt.store, said, tick, h.key, root);
+            _ = try heads.set(a, rt.store, said, h.key, root);
             rt.say("genesis: {s} → {s}", .{ h.key, short(a, root) });
         };
         // Kernel-app fuel stage: the fuel compiler this kernel declares (its build-time constant).
@@ -2048,18 +2103,18 @@ pub const Runtime = struct {
     /// is met again (no marker). A thread is made due when this step ends it (done or failed): each
     /// thread waiting on it (`kernel/await/<t>`) whose newest end still waits on it and whose wait is
     /// now all in. A function of the step and the state: the same step states the same markers.
-    fn withMarkers(rt: *Runtime, a: std.mem.Allocator, t: []const u8, before: ?[]const u8, stated: []const Value, launched: []const []const u8, end: Value, tick: i64) ![]Value {
+    fn withMarkers(rt: *Runtime, a: std.mem.Allocator, t: []const u8, before: ?[]const u8, stated: []const Value, launched: []const []const u8, end: Value) ![]Value {
         var said = program.Said.init(a);
         for (stated) |x| {
             const it = logm.itemOf(x) orelse return error.BadStep;
             _ = try said.list(it.name, it.value);
         }
         const c0 = try causeValue(a, t, before, 0);
-        try rt.fireMarks(a, &said, tick, logm.STEP_FACT, null, c0);
-        try rt.fireMarks(a, &said, tick, try logm.threadFactName(a, t), null, c0);
+        try rt.fireMarks(a, &said, logm.STEP_FACT, null, c0);
+        try rt.fireMarks(a, &said, try logm.threadFactName(a, t), null, c0);
         for (stated, 0..) |x, k| {
             const it = logm.itemOf(x).?;
-            try rt.fireMarks(a, &said, tick, it.name, it.value, try causeValue(a, t, before, k + 1));
+            try rt.fireMarks(a, &said, it.name, it.value, try causeValue(a, t, before, k + 1));
         }
         for (launched) |c| if ((try rt.lastStepOf(a, c)) == null) {
             _ = try said.list(try logm.threadFactName(a, c), c);
@@ -2075,7 +2130,7 @@ pub const Runtime = struct {
         var heard = stated.len;
         while (heard < said.facts.items.len) : (heard += 1) {
             const f = said.facts.items[heard];
-            try rt.fireMarks(a, &said, tick, f.name, f.record, try causeValue(a, t, before, heard + 1));
+            try rt.fireMarks(a, &said, f.name, f.record, try causeValue(a, t, before, heard + 1));
         }
         const out = try a.alloc(Value, said.facts.items.len);
         for (said.facts.items, out) |f, *o| o.* = try logm.itemValue(a, .{ .name = f.name, .value = f.record });
@@ -2087,8 +2142,8 @@ pub const Runtime = struct {
     /// <the content's link>}} — no value for the step's own place 0, which the thread reads when it
     /// runs (openingArrival) — caused by `cause` (D15: two listings of one content are two
     /// threads), its opening put and its marker stated.
-    fn fireMarks(rt: *Runtime, a: std.mem.Allocator, said: *program.Said, tick: i64, name: []const u8, value: ?[]const u8, cause: Value) !void {
-        for (try onm.subscribersWith(a, rt.store, name, said.pending(tick))) |sub| {
+    fn fireMarks(rt: *Runtime, a: std.mem.Allocator, said: *program.Said, name: []const u8, value: ?[]const u8, cause: Value) !void {
+        for (try onm.subscribersWith(a, rt.store, name, said.pending())) |sub| {
             const ps = try onm.programsOf(a, rt.store, sub.app);
             const prog = (if (ps) |x| if (x == .map) Value.cidOf(x.get(sub.role)) else null else null) orelse {
                 rt.say("event {s}: app {s} names no program {s} now; nothing runs", .{ name, sub.app, sub.role });
@@ -2315,8 +2370,6 @@ pub const Runtime = struct {
         /// StepState), and every content this step itself stated. `stateId` takes these only. Built
         /// from what the step was handed: no index, no store lookup.
         handed: std.StringHashMap(void),
-        /// The step's tick (its statements' version `tick`).
-        tick: i64,
         /// For in-VM calls (#40): the step's host and services, and how deep the calls nest.
         host: ?*const program.Host = null,
         svc: ?*wasi.Services = null,
@@ -2350,7 +2403,6 @@ pub const Runtime = struct {
         if (rt.stopped) return;
         const prev = try rt.lastStepOf(a, t);
         const method = (try rt.nextMethod(a, t, prev, cont)) orelse return;
-        const tick: i64 = (if (try rt.store.latestStep(a)) |l| l.tick else 0) + 1;
         var meter = engine.Meter.init(fuelPerStep(rt.genesis));
         const vars_in: ?[]const u8 = if (prev) |p| Value.cidOf(p.rec.get("vars")) else null;
         const before: ?[]const u8 = if (prev) |p| p.cid else null;
@@ -2361,9 +2413,9 @@ pub const Runtime = struct {
             const t0: ?u64 = if (rt.peers.now_ns) |f| f(rt.peers.ctx) else null;
             last_error = "";
             const body = if (std.mem.startsWith(u8, method, "kernel."))
-                rt.kernelStep(a, t, method, ctx, tick)
+                rt.kernelStep(a, t, method, ctx)
             else
-                rt.stepBody(a, t, method, vars_in, before, req, ctx, cont, tick, &meter, t0);
+                rt.stepBody(a, t, method, vars_in, before, req, ctx, cont, &meter, t0);
             ran = body catch |err| blk: {
                 const exhausted = err == error.FuelExhausted;
                 const msg = if (exhausted) runner.FUEL_EXHAUSTED else if (err == error.Failed or err == error.Fatal) last_error else @errorName(err);
@@ -2374,15 +2426,11 @@ pub const Runtime = struct {
         }
         if (rt.stopped) return;
         var rec = cbor.MapBuilder.init(a);
-        try rec.put("thread", cbor.cidv(t));
         try rec.put("in", cbor.cidv(ctx.cid));
         try rec.put("at", cbor.int(logm.stampOf(ctx.e.get("time")).?.ms()));
         if (vars_in) |v| try rec.put("vars_in", cbor.cidv(v));
         if (req) |r| try rec.put("request", cbor.cidv(r));
         try rec.put("method", cbor.string(method));
-        // Kernel-app stage 3: what the step sets going is stated, not run here — each thread it
-        // creates or makes due is named among its statements (markers), and runs by its own call.
-        try rec.put("stated", .{ .array = try rt.withMarkers(a, t, before, ran.stated, ran.launched, ran.end, tick) });
         const ls = try a.alloc(Value, ran.launched.len);
         for (ran.launched, ls) |c, *x| x.* = cbor.cidv(c);
         try rec.put("launched", .{ .array = ls });
@@ -2390,9 +2438,9 @@ pub const Runtime = struct {
         try rec.put("end", ran.end);
         try rec.put("fuel", cbor.int(@as(i64, @intCast(ran.fuel))));
         if (ran.stderr) |s| try rec.put("stderr", cbor.cidv(s));
-        const r = rec.value();
-        const at = try rt.store.stepPut(a, r);
-        if (at.tick != tick) return error.TickMoved;
+        // Kernel-app stage 3: what the step sets going is stated, not run here — each thread it
+        // creates or makes due is named among its facts (markers), and runs by its own call.
+        try rt.putStep(a, t, rec.value(), try rt.withMarkers(a, t, before, ran.stated, ran.launched, ran.end));
     }
 
     /// 0.8.0: a step's log line is a summary, bounded by construction: each list (stated, launched,
@@ -2455,7 +2503,7 @@ pub const Runtime = struct {
     /// (put together from the links it holds: openingArrival), else on the continuation — over the
     /// vars the previous step left. `before`: the thread's step before this one (null: its first);
     /// `req`: the stored request record a request thread's step records carry (from `before`).
-    fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, method: []const u8, vars_in: ?[]const u8, before: ?[]const u8, req: ?[]const u8, ctx: Ctx, cont: ?Value, tick: i64, meter: *engine.Meter, t0: ?u64) anyerror!Ran {
+    fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, method: []const u8, vars_in: ?[]const u8, before: ?[]const u8, req: ?[]const u8, ctx: Ctx, cont: ?Value, meter: *engine.Meter, t0: ?u64) anyerror!Ran {
         const o = try rt.getOrNotFound(a, origin);
         const prog = try rt.programOf(a, o, ctx);
         if (!hasWasm(prog)) return rt.failf(a, "not a wasm program", .{});
@@ -2498,7 +2546,6 @@ pub const Runtime = struct {
             .progs = .init(a),
             .said = .init(a),
             .handed = .init(a),
-            .tick = tick,
         };
         // R3: what the thread was started on is taken on every step of it — a request thread's
         // stored record, carried by its step records (from the step before); any other thread's
@@ -2511,7 +2558,7 @@ pub const Runtime = struct {
 
         // Kernel-app fuel stage: the host counts the code with the compiler the instance declares;
         // none declared, the step fails (recorded: the instance's state, the same on every host).
-        st.compiler = (try fuelCompiler(a, rt.store, st.said.pending(st.tick))) orelse {
+        st.compiler = (try fuelCompiler(a, rt.store, st.said.pending())) orelse {
             last_error = NO_FUEL_COMPILER;
             return error.Failed;
         };
@@ -2559,13 +2606,6 @@ pub const Runtime = struct {
         };
 
         if (rt.stopped) return .{ .end = .null };
-        // 0.8.0: an invariant, checked before anything of the step is written: no step was stated
-        // while its program ran (in-VM calls state none), so its record takes `tick`, the tick its
-        // facts were read at. Were it ever otherwise the step fails here, nothing of it written.
-        {
-            const now: i64 = if (try rt.store.latestStep(a)) |l| l.tick else 0;
-            if (now + 1 != tick) return rt.failf(a, "the instance's tick moved to {d} while step {d} ran: the version of its facts is not known", .{ now, tick });
-        }
         // The step's end (2.2): its output, or its failure — an exit that is not 0 (`failed`, the
         // last line of its stderr; a trap: `blew-up`), an output not of the shape, a wait that names
         // no thread, the thread itself, or what is no thread of this instance (`failed`).
@@ -2708,7 +2748,7 @@ pub const Runtime = struct {
     /// A head's value as the step sees it: its own statements first (a callee's write is read by its
     /// caller in the same step), then the store's (heads.latest).
     fn stepHead(st: *StepState, name: []const u8) !?[]const u8 {
-        return heads.latest(st.a, st.rt.store, st.said.pending(st.tick), name);
+        return heads.latest(st.a, st.rt.store, st.said.pending(), name);
     }
 
     /// Where heads are read from for a path: a step (its own statements seen) or a store as it stands (a
@@ -2919,7 +2959,7 @@ pub const Runtime = struct {
             v.unlink(dir, last) catch |err| return fail(imp, v, what, path, err);
         }
         const new_root = v.commit() catch |err| return fail(imp, v, what, path, err);
-        _ = heads.set(a, store, &st.said, st.tick, head, new_root) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failWith("store error");
+        _ = heads.set(a, store, &st.said, head, new_root) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failWith("store error");
     }
 
     /// A program running in a step (the thread's, or an in-VM callee): its record, the record's
@@ -3111,7 +3151,7 @@ pub const Runtime = struct {
         const ps = onm.programsOf(a, st.rt.store, app) catch return imp.failWith("store error");
         switch (onm.handlerOf(a, func, app, ps) catch return error.OutOfMemory) {
             .bad => |why| return imp.failFmt("on: {s}", .{why}),
-            .ok => |h| _ = onm.set(a, st.rt.store, &st.said, st.tick, name, app, h.role, h.func, true) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failWith("store error"),
+            .ok => |h| _ = onm.set(a, st.rt.store, &st.said, name, app, h.role, h.func, true) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failWith("store error"),
         }
     }
 
@@ -3125,7 +3165,7 @@ pub const Runtime = struct {
         const ps = onm.programsOf(a, st.rt.store, app) catch return imp.failWith("store error");
         switch (onm.handlerOf(a, func, app, ps) catch return error.OutOfMemory) {
             .bad => |why| return imp.failFmt("off: {s}", .{why}),
-            .ok => |h| _ = onm.set(a, st.rt.store, &st.said, st.tick, name, app, h.role, h.func, false) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failWith("store error"),
+            .ok => |h| _ = onm.set(a, st.rt.store, &st.said, name, app, h.role, h.func, false) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failWith("store error"),
         }
     }
 
@@ -3140,7 +3180,7 @@ pub const Runtime = struct {
             .bad => |why| return imp.failWith(why),
         };
         if (q.source != null) return imp.failWith("facts: source: a step reads only what its instance holds");
-        const pending = st.said.pending(st.tick);
+        const pending = st.said.pending();
         const rows = program.eventsValueWith(a, st.rt.store, q, pending) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
         for (rows.array) |r| if (Value.cidOf(r.get("id"))) |c| try st.handed.put(c, {});
         return cbor.encode(a, rows) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
@@ -3183,7 +3223,7 @@ pub const Runtime = struct {
         // #77: the callee's writes are the step's, in the callee's own write scope.
         try st.progs.append(.{ .record = loaded.record, .cid = f.program });
         defer _ = st.progs.pop();
-        var ctx = callContext(a, st.rt.store, st.rt.genesis, f.func, arg, st.origin, st.at, null, st.said.pending(st.tick)) catch |err| return imp.failFmt("call: {s}", .{@errorName(err)});
+        var ctx = callContext(a, st.rt.store, st.rt.genesis, f.func, arg, st.origin, st.at, null, st.said.pending()) catch |err| return imp.failFmt("call: {s}", .{@errorName(err)});
         // Call permissions: the checked name, written by the kernel only (a nameless call has none).
         if (name) |n| try ctx.put("as", cbor.string(n));
         const saved = st.input;

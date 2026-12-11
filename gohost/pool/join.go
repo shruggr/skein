@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/ipfs/go-cid"
@@ -54,44 +53,40 @@ type joined struct {
 	part  []byte        // the chain part the open batch carries
 	moved bool          // the open batch moves `log` to a new entry (a COMMIT's write)
 	reads []store.Range // the CHECK's reads (the instance's own keys, other sources): conditions of the write that moves `log`
-	// threads: the open batch's `kernel/thread/<T>` facts (ThreadFacts), each its version and T —
-	// once saved, owed a due call in this job (call.owed, call.followOn).
-	threads []stated
-}
-
-// stated: a `kernel/thread/<T>` fact of a batch: its version (tick ‖ i) and T.
-type stated struct {
-	version []byte
-	thread  cid.Cid
+	// threads: the `kernel/thread/<T>` facts (ThreadFacts) of the step the open batch settles, in
+	// the order of their places (its own thread at place 0, then its markers) — once saved, owed a
+	// due call in this job (call.owed, call.followOn).
+	threads []cid.Cid
 }
 
 func (j *joined) reset() { j.part, j.moved, j.threads = nil, false, nil }
 
-// PutKey: the key into the open batch; a `kernel/thread/<T>` fact key noted (stated).
-func (j *joined) PutKey(k, v []byte) error {
-	if err := j.Store.PutKey(k, v); err != nil {
+// Step: store.Conditional — the step the batch settles; its thread facts noted (threads).
+func (j *joined) Step(s store.Step) error {
+	c, ok := j.Store.(store.Conditional)
+	if !ok {
+		return fmt.Errorf("pool: the store %T settles no step", j.Store)
+	}
+	ts := []cid.Cid{s.Thread}
+	for _, f := range s.Facts {
+		if !strings.HasPrefix(f.Name, ThreadFacts) {
+			continue
+		}
+		t, err := cid.Decode(strings.TrimPrefix(f.Name, ThreadFacts))
+		if err != nil {
+			return fmt.Errorf("pool: a thread fact that names no thread: %q", f.Name)
+		}
+		ts = append(ts, t)
+	}
+	if err := c.Step(s); err != nil {
 		return err
 	}
-	name, ok := store.FactName(k)
-	if !ok || !strings.HasPrefix(name, ThreadFacts) {
-		return nil
-	}
-	t, err := cid.Decode(strings.TrimPrefix(name, ThreadFacts))
-	if err != nil {
-		return fmt.Errorf("pool: a thread fact that names no thread: %q", name)
-	}
-	j.threads = append(j.threads, stated{version: append([]byte(nil), k[1+len(name)+1:]...), thread: t})
+	j.threads = ts
 	return nil
 }
 
-// saved: the batch's thread facts, now saved, owed their due calls in this job, in the order stated
-// (their versions: the kernel puts a batch's keys in no set order).
-func (j *joined) saved(ts []stated) {
-	sort.SliceStable(ts, func(a, b int) bool { return bytes.Compare(ts[a].version, ts[b].version) < 0 })
-	for _, t := range ts {
-		j.c.owed = append(j.c.owed, t.thread)
-	}
-}
+// saved: the step's thread facts, now saved, owed their due calls in this job, in place order.
+func (j *joined) saved(ts []cid.Cid) { j.c.owed = append(j.c.owed, ts...) }
 
 func (j *joined) Begin() error    { j.reset(); return j.Store.Begin() }
 func (j *joined) Rollback() error { j.reset(); return j.Store.Rollback() }

@@ -298,7 +298,9 @@ func (w *spyStore) Put(c, b []byte) error {
 // kernel/step, held) — each is counted at its commit.
 func (w *spyStore) Begin() error { w.moves = true; return w.Store.Begin() }
 
-// Hold and Chain: store.Conditional, passed on (the kernel's one guard among the holds).
+// Hold, Chain and Step: store.Conditional, passed on.
+func (w *spyStore) Step(st store.Step) error { return w.Store.(store.Conditional).Step(st) }
+
 func (w *spyStore) Hold(rs ...store.Range) error { return w.Store.(store.Conditional).Hold(rs...) }
 
 func (w *spyStore) Chain(p store.ChainPart) error { return w.Store.(store.Conditional).Chain(p) }

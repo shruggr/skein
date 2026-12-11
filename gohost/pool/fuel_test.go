@@ -85,7 +85,7 @@ func TestTwoHostsOneCount(t *testing.T) {
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
 			arrival := request("/c", []byte("two hosts"))
-			var steps []map[string]any
+			var steps, parts []map[string]any
 			for range 2 {
 				e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
 				if err != nil {
@@ -104,12 +104,13 @@ func TestTwoHostsOneCount(t *testing.T) {
 						t.Fatalf("%d kernel/step rows", len(rows))
 					}
 					steps = append(steps, asMap(t, rows[0]))
+					parts = append(parts, kernelPartOf(t, c, asMap(t, asMap(t, rows[0])["record"])))
 					return nil
 				}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			rec := asMap(t, steps[0]["record"])
+			rec := parts[0]
 			if f, _ := rec["fuel"].(int64); f <= 0 {
 				t.Fatalf("the step ran no counted code: %v", rec)
 			}

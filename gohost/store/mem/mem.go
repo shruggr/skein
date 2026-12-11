@@ -299,6 +299,7 @@ type batch struct {
 	keyOps   []keyOp // in order
 	chain    store.ChainPart
 	reads    []store.Range
+	step     *store.Step // the step the batch settles at Commit (store.Conditional.Step)
 }
 
 // keyOp: a put (del false) or a delete.
@@ -427,6 +428,18 @@ func (w *writer) Chain(p store.ChainPart) error {
 	w.tx.chain.Puts = append(w.tx.chain.Puts, c.Puts...)
 	w.tx.chain.Dels = append(w.tx.chain.Dels, c.Dels...)
 	w.tx.chain.Blocks = append(w.tx.chain.Blocks, c.Blocks...)
+	return nil
+}
+
+// Step: store.Conditional — the step settled at Commit.
+func (w *writer) Step(s store.Step) error {
+	if w.tx == nil {
+		return store.ErrNoBatch
+	}
+	if w.tx.step != nil {
+		return store.ErrOneStep
+	}
+	w.tx.step = &s
 	return nil
 }
 
@@ -678,6 +691,24 @@ func (w *writer) commitLocked(t *batch) (*saved, error) {
 	}
 	if err := w.e.checkChainLocked(t.chain); err != nil {
 		return nil, err
+	}
+	if t.step != nil {
+		// SETTLE (store/step.go): after the newest committed step, with e.mu held.
+		lo, hi := store.NewestStepRange()
+		var newest *store.KV
+		if rows := keyRange(w.e.keys[w.set], lo, hi, 1, true); len(rows) == 1 {
+			newest = &rows[0]
+		}
+		st, err := store.Settle(newest, *t.step)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := t.blocks[string(st.CID.Bytes())]; !ok {
+			t.blocks[string(st.CID.Bytes())] = st.Block
+		}
+		for _, kv := range st.Puts {
+			t.keyOps = append(t.keyOps, keyOp{k: kv.Key, v: kv.Value})
+		}
 	}
 	s := w.e.saveLocked(factsOf(w.set, t.keyOps, t.chain.Puts))
 	w.e.applyChainLocked(t.chain)

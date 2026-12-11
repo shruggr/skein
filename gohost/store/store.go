@@ -3,7 +3,7 @@
 // per instance, its handle) lists the blocks it holds, has named pointers — an instance's `log` (the
 // log's tip) and the signer's recorded answers (`signer/…`) — and ordered index keys. The kernel does
 // the storage work itself (its log entries are blocks; its index is the set's keys) over the
-// seventeen skein_store imports (kernel-zig/src/wasm_store.zig); a Store is one store id those
+// skein_store imports (kernel-zig/src/wasm_store.zig); a Store is one store id those
 // imports reach.
 //
 // A store id (a Writer or a View of a set) reads the set's own blocks, pointers and keys only; a
@@ -99,6 +99,8 @@ var (
 	// ErrNotOneFact: a commit holds a read of another source (a set, or the chain area) that is not
 	// inside one fact (FactOf): there is no fact to hold it by. A caller's fault; nothing written.
 	ErrNotOneFact = errors.New("store: a held read of another source is not of one fact")
+	// ErrOneStep: a second step handed to one batch (a batch settles one step).
+	ErrOneStep = errors.New("store: a batch settles one step")
 )
 
 // Refused: the chain condition that failed (errors.Is(err, ErrRefused)).
@@ -211,17 +213,21 @@ func KeyRange(source string, k []byte, ok bool) Range {
 	return r
 }
 
-// Conditional is a set writer whose open batch can carry conditions: the chain's part and reads (its
-// own, of other sources). Its Commit takes the commit lock of the writer's own set, then its holds
-// (the package comment's FACTS: one per fact, sorted, each once), checks its pointers, then every
-// Range (read again from the committed state: its keys), then every chain condition, and writes the set's
-// writes and the chain part in one synced write, or nothing (ErrPointerMoved, ErrRefused or
-// ErrNotOneFact).
+// Conditional is a set writer whose open batch can carry conditions — the chain's part and reads (its
+// own, of other sources) — and the step it settles (step.go). Its Commit takes the commit lock of the
+// writer's own set, then its holds (the package comment's FACTS: one per fact, sorted, each once; the
+// step's facts exclusive), checks its pointers, then every Range (read again from the committed
+// state: its keys), then every chain condition, then SETTLES the step (Settle, after the newest
+// committed `kernel/step`), and writes the set's writes, the settled step and the chain part in one
+// synced write, or nothing (ErrPointerMoved, ErrRefused or ErrNotOneFact).
 type Conditional interface {
 	// Chain adds p to the open batch (outside one: ErrNoBatch); called again, the parts add up.
 	Chain(p ChainPart) error
 	// Hold adds the reads rs to the open batch's conditions (outside one: ErrNoBatch).
 	Hold(rs ...Range) error
+	// Step: the one step the open batch settles at its commit (outside one: ErrNoBatch; a second:
+	// ErrOneStep).
+	Step(s Step) error
 }
 
 // ChainSource: the reserved source name of the chain area.
