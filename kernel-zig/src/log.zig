@@ -206,6 +206,25 @@ pub fn headFactName(a: std.mem.Allocator, name: []const u8) ![]u8 {
     return std.mem.concat(a, u8, &.{ HEAD_FACTS, name });
 }
 
+/// Kernel-app fuel stage: the instance's fuel compiler — `kernel/fuel` → {compiler: <bytes: the
+/// compiler's raw CID>} (bytes, not a link: the compiler's code is not in the instance). The host
+/// counts every app's code with that compiler before it runs it. Stated first by the instance's first
+/// step (the kernel's own compiler, its build-time constant `fuel_compiler`); root re-declares it
+/// (`kernel.fuel`).
+pub const FUEL_FACT = "kernel/fuel";
+
+/// `kernel/fuel`'s content naming `compiler`.
+pub fn fuelFact(a: std.mem.Allocator, compiler: []const u8) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("compiler", .{ .bytes = compiler });
+    return m.value();
+}
+
+/// The compiler a `kernel/fuel` content names, or null.
+pub fn compilerOf(v: Value) ?[]const u8 {
+    return Value.bytesOf(v.get("compiler"));
+}
+
 /// A subscription (on.zig) is a fact the step that called `on` / `off` stated:
 /// `kernel/on/<fact name, hex>/<app, hex>/<role, hex>/<fn, hex>`, its content {on: bool}. Every
 /// part hex: each may hold a `/` (a fact name is a slash path; an app is what a head name allows;

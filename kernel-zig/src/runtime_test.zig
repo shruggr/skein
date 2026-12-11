@@ -23,6 +23,7 @@ const dispatch = @import("dispatch.zig");
 const heads = @import("heads.zig");
 const onm = @import("on.zig");
 const brc100 = @import("brc100");
+const fuel_compiler = @import("fuel_compiler");
 const chain_peer = @import("chain_peer.zig");
 const chainlib = @import("chain");
 const Value = cbor.Value;
@@ -1961,6 +1962,55 @@ test "skein next: kernel operations return data — done, or refused at CHECK wi
     try testing.expectEqualSlices(u8, tip, try w.tip());
 }
 
+test "fuel stage: the genesis declares the kernel's fuel compiler; root re-declares it (kernel.fuel), stated only when it changes; a body without bytes refused at CHECK; a fuel row not gated by root is no row" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(al);
+    try rs.appendSlice(try startRows(al));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/fuel") }, .{ "role", S("root") }, .{ "handler", S("kernel.fuel") } }));
+    const w = try World.init(testing.allocator, rs.items, true);
+    defer w.deinit();
+    const a = w.a();
+    // The first step declared the kernel's own compiler: its build-time name, a raw CID.
+    try testing.expectEqualSlices(u8, fuel_compiler.cid, (try scheduler.Runtime.fuelCompiler(a, w.store(), null)).?);
+    try testing.expectEqual(@as(usize, 36), fuel_compiler.cid.len);
+    try testing.expectEqualSlices(u8, "\x01\x55\x12\x20", fuel_compiler.cid[0..4]);
+    // Root re-declares: stated, the newest names it.
+    const other = fuel_compiler.cid[0 .. fuel_compiler.cid.len - 1] ++ [_]u8{fuel_compiler.cid[fuel_compiler.cid.len - 1] ^ 1};
+    var body = cbor.MapBuilder.init(a);
+    try body.put("compiler", .{ .bytes = other });
+    const mark = try w.mark();
+    const c = try w.arrive(try signedBy(a, kk().root, "/kernel/fuel", try cbor.encode(a, body.value()), "f1"));
+    try testing.expectEqualStrings("finished", c.state);
+    const done = (try bodyOf(a, c.answer)).get("done").?;
+    try testing.expect(done.get("changed").?.bool);
+    try testing.expectEqualSlices(u8, other, Value.bytesOf(done.get("compiler")).?);
+    try testing.expectEqualSlices(u8, other, (try scheduler.Runtime.fuelCompiler(a, w.store(), null)).?);
+    var fuel_rows: usize = 0;
+    for (try w.stated(mark)) |r| if (std.mem.eql(u8, r.name, logm.FUEL_FACT)) {
+        fuel_rows += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), fuel_rows);
+    // The same again: no change, nothing stated.
+    const mark2 = try w.mark();
+    const c2 = try w.arrive(try signedBy(a, kk().root, "/kernel/fuel", try cbor.encode(a, body.value()), "f2"));
+    try testing.expect(!(try bodyOf(a, c2.answer)).get("done").?.get("changed").?.bool);
+    for (try w.stated(mark2)) |r| try testing.expect(!std.mem.eql(u8, r.name, logm.FUEL_FACT));
+    // A body whose compiler is not bytes: refused at CHECK, nothing written.
+    var bad = cbor.MapBuilder.init(a);
+    try bad.put("compiler", S("skein-fuel"));
+    const tip = try w.tip();
+    const r = try w.check(try signedBy(a, kk().root, "/kernel/fuel", try cbor.encode(a, bad.value()), "f3"));
+    try testing.expect(r == .refused);
+    try testing.expectEqual(@as(i128, 400), r.refused.status);
+    try testing.expect(std.mem.indexOf(u8, r.refused.reason, "want {compiler") != null);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    // A fuel row for anyone but root is no row.
+    const user_row = try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/f") }, .{ "role", S("user") }, .{ "handler", S("kernel.fuel") } });
+    try testing.expectEqualStrings("role: kernel.fuel is gated by root", (try dispatch.problem(a, user_row)).?);
+}
+
 test "skein next (K2-2): a kernel operation refused on the state at COMMIT — nothing written; objects whose root is nowhere refused at CHECK, nothing stored" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2138,10 +2188,12 @@ test "stage S4: the genesis's step states its grants (role order, keys as listed
     try testing.expectEqualStrings("kernel.genesis", Value.str(last.rec.get("method")).?);
     const st = last.rec.get("stated").?.array;
     // Its grants, then (stage S5) its routes, then (heads as facts) its image's installed app:
-    // `kernel/head/next/app` → the app record (this genesis has no system tree).
-    try testing.expectEqual(2 + (try startRows(a)).len + 1, st.len);
-    try testing.expectEqualStrings("kernel/head/next/app", logm.itemOf(st[st.len - 1]).?.name);
-    try testing.expectEqualSlices(u8, (try w.head("next/app")).?, logm.itemOf(st[st.len - 1]).?.value);
+    // `kernel/head/next/app` → the app record (this genesis has no system tree), then (the fuel stage)
+    // the fuel compiler the kernel declares.
+    try testing.expectEqual(2 + (try startRows(a)).len + 2, st.len);
+    try testing.expectEqualStrings("kernel/head/next/app", logm.itemOf(st[st.len - 2]).?.name);
+    try testing.expectEqualSlices(u8, (try w.head("next/app")).?, logm.itemOf(st[st.len - 2]).?.value);
+    try testing.expectEqualStrings(logm.FUEL_FACT, logm.itemOf(st[st.len - 1]).?.name);
     try testing.expectEqualStrings(try logm.grantFactName(a, "root", &kk().root.public), logm.itemOf(st[0]).?.name);
     try testing.expectEqualStrings(try logm.grantFactName(a, "next.admin", &kk().admin.public), logm.itemOf(st[1]).?.name);
     try testing.expect(try grants.hasRoot(a, w.store(), null));
@@ -7926,12 +7978,12 @@ test "stage S5: a route change is a fact its kernel step states — `kernel/rout
     const a = w.a();
     const T = Value{ .bool = true };
     // The genesis's step: its grants, then each of its routes, in order, the row's block its
-    // content (then its installed app's head).
+    // content (then its installed app's head, then its fuel compiler).
     const first = (try w.store().firstStep(a)).?;
     const t = Value.cidOf((try w.store().get(a, first)).?.get("thread")).?;
     const g = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?.rec.get("stated").?.array;
     const start = try startRows(a);
-    try testing.expectEqual(2 + start.len + 1, g.len);
+    try testing.expectEqual(2 + start.len + 2, g.len);
     for (start, g[2 .. 2 + start.len]) |r, it| {
         try testing.expectEqualStrings(try logm.routeFactName(a, dispatch.rowOf(r).?), logm.itemOf(it).?.name);
         try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, r), logm.itemOf(it).?.value);

@@ -37,6 +37,9 @@ pub fn build(b: *std.Build) void {
     b.step("auth", "the BRC-103/104 library module (WP-Z1): zig-out/auth/skein-auth.wasm").dependOn(&auth.step);
     const fuel = fuelModule(b, wasm_target);
     b.step("fuel", "the fuel compiler (kernel-app fuel stage): zig-out/fuel/skein-fuel.wasm").dependOn(&fuel.step);
+    // The compiler's name as a constant the kernel imports (`fuel_compiler`): its first step declares it.
+    const fuel_name = fuelName(b, fuel);
+    kernel.artifact.root_module.addAnonymousImport("fuel_compiler", .{ .root_source_file = fuel_name });
     b.getInstallStep().dependOn(&kernel.step);
     b.getInstallStep().dependOn(&auth.step);
     b.getInstallStep().dependOn(&fuel.step);
@@ -56,8 +59,9 @@ pub fn build(b: *std.Build) void {
     });
     link(b, tmod, wt);
     sdkImports(b, tmod, target, optimize);
-    // The tests' host runs the fuel compiler module (fuel_host.zig): its bytes, as built.
+    // The tests' host runs the fuel compiler module (fuel_host.zig): its bytes, as built; the kernel its name.
     tmod.addAnonymousImport("fuel_compiler_wasm", .{ .root_source_file = fuel.artifact.getEmittedBin() });
+    tmod.addAnonymousImport("fuel_compiler", .{ .root_source_file = fuel_name });
     // LLVM and LLD in every mode: Zig's own x86_64 backend and linker (its Debug default there)
     // leave every symbol of the static libwasmtime.a undefined.
     const tests = b.addTest(.{ .root_module = tmod, .use_llvm = true, .use_lld = true });
@@ -117,6 +121,19 @@ fn fuelModule(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.I
     exe.entry = .disabled;
     exe.rdynamic = true;
     return b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "fuel" } } });
+}
+
+/// The fuel compiler's name (src/fuel_name.zig, run on the build machine): a generated Zig file,
+/// `pub const cid = "<the raw CIDv1 of the module's bytes>";`.
+fn fuelName(b: *std.Build, fuel: *std.Build.Step.InstallArtifact) std.Build.LazyPath {
+    const tool = b.addExecutable(.{ .name = "fuel_name", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/fuel_name.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    }) });
+    const run = b.addRunArtifact(tool);
+    run.addFileArg(fuel.artifact.getEmittedBin());
+    return run.addOutputFileArg("fuel_compiler.zig");
 }
 
 /// The SDK's codecs, as the modules the kernel imports by name.

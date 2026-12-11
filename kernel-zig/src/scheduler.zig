@@ -96,6 +96,7 @@ const treem = @import("tree.zig");
 const Store = @import("store.zig").Store;
 const Rejected = @import("store.zig").Rejected;
 const brc100 = @import("brc100");
+const fuel_compiler = @import("fuel_compiler");
 const Value = cbor.Value;
 
 /// Fuel per step when the genesis's `defaults` do not set `fuelPerStep` (issue #5):
@@ -1707,6 +1708,9 @@ pub const Runtime = struct {
     ///   reject    {txid, reason} → {done: {txid, reason}}: a rejection of a held transaction, only in
     ///             the chain instance (rejectHere, rejectCheck at CHECK); its recording, the chain's
     ///             part, went on the entry's own write at COMMIT: the step writes nothing more.
+    ///   fuel      {compiler: <bytes: a raw CID>} → {done: {compiler, changed}}: the fuel compiler the
+    ///             instance's code is counted with, `kernel/fuel` stated when it changes (the next
+    ///             step's code is counted with it; the kernel does not know which compilers hosts have)
     fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, entry: []const u8, row: dispatch.Row, said: *program.Said, tick: i64) !Value {
         const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
         if (std.mem.eql(u8, op, "claim")) return rt.claim(a, principal.?, entry, row, said, tick);
@@ -1819,6 +1823,10 @@ pub const Runtime = struct {
             }
             return null;
         }
+        if (std.mem.eql(u8, op, "fuel")) {
+            if (Value.bytesOf(body.get("compiler")) == null) return "want {compiler: <the fuel compiler's CID, bytes>}";
+            return null;
+        }
         return "no such operation";
     }
 
@@ -1827,6 +1835,16 @@ pub const Runtime = struct {
     /// step states (`objects`' `main`, `head`, `route`, `grant`); nothing else written.
     fn kernelOpDone(rt: *Runtime, a: std.mem.Allocator, op: []const u8, body: Value, said: *program.Said, tick: i64) !Value {
         var out = cbor.MapBuilder.init(a);
+        if (std.mem.eql(u8, op, "fuel")) {
+            const compiler = Value.bytesOf(body.get("compiler")).?;
+            const now = try fuelCompiler(a, rt.store, said.pending(tick));
+            const changed = now == null or !std.mem.eql(u8, now.?, compiler);
+            if (changed) _ = try said.list(logm.FUEL_FACT, try rt.store.put(a, try logm.fuelFact(a, compiler)));
+            rt.say("kernel fuel: {s}{s}", .{ fmtCid(a, compiler), if (changed) "" else " (no change)" });
+            try out.put("compiler", .{ .bytes = compiler });
+            try out.put("changed", .{ .bool = changed });
+            return out.value();
+        }
         if (std.mem.eql(u8, op, "objects")) {
             const records = body.get("records").?;
             for (records.array) |r| try rt.store.putBlock(Value.cidOf(r.get("cid")).?, Value.bytesOf(r.get("bytes")).?);
@@ -2066,10 +2084,20 @@ pub const Runtime = struct {
         return items;
     }
 
+    /// Kernel-app fuel stage: the fuel compiler the instance declares — its newest `kernel/fuel`
+    /// (`pending`: a step's own statements first) — or null: none declared.
+    pub fn fuelCompiler(a: std.mem.Allocator, store: Store, pending: ?program.Pending) !?[]const u8 {
+        const rows = try program.eventsRows(a, store, .{ .name = logm.FUEL_FACT, .latest = true }, pending);
+        if (rows.len == 0) return null;
+        const v = (try store.get(a, rows[rows.len - 1].record)) orelse return error.NotFound;
+        return logm.compilerOf(v) orelse error.BadFuelFact;
+    }
+
     /// The genesis's step (kernel.genesis): the record read and checked, the system tree and an
     /// image's installed apps (`<app>/app`, the app records) found in the store, then stated
     /// (`said`): the starting grants, call permissions, kernel services and route table, then the
-    /// system tree as `main` and each of `heads` (`kernel/head/<name>`, heads.zig). Nothing written.
+    /// system tree as `main` and each of `heads` (`kernel/head/<name>`, heads.zig), then the fuel
+    /// compiler the kernel declares (`kernel/fuel`). Nothing written.
     fn genesisStates(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, said: *program.Said, tick: i64) !void {
         const gc = Value.cidOf(ctx.e.get("genesis")) orelse return error.BadEntry;
         const bytes = (try rt.store.bytes(rt.life.allocator(), gc)) orelse return error.NotFound;
@@ -2114,6 +2142,8 @@ pub const Runtime = struct {
             _ = try heads.set(a, rt.store, said, tick, h.key, root);
             rt.say("genesis: {s} → {s}", .{ h.key, short(a, root) });
         };
+        // Kernel-app fuel stage: the fuel compiler this kernel declares (its build-time constant).
+        _ = try said.list(logm.FUEL_FACT, try rt.store.put(a, try logm.fuelFact(a, fuel_compiler.cid)));
     }
 
     // ------------------------------------------------------------ facts heard (0.5.2: on)

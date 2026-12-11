@@ -13,6 +13,7 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
@@ -76,6 +77,11 @@ func TestGenesis(t *testing.T) {
 			ref := asMap(t, c["refused"])
 			if ref["status"] != int64(404) || ref["code"] != "ERR_NOT_FOUND" {
 				t.Fatalf("check %v", c)
+			}
+			// The first step declared the kernel's fuel compiler: the one this host carries (fuelwasm).
+			fr := ok(t)(k.Events(map[string]any{"name": "kernel/fuel", "latest": true})).([]any)
+			if len(fr) != 1 || !bytes.Equal(asMap(t, asMap(t, fr[0])["record"])["compiler"].([]byte), fuelwasm.CID()) {
+				t.Fatalf("kernel/fuel %v, want the compiler %x", fr, fuelwasm.CID())
 			}
 			r, err := k.Op("nonsense", nil)
 			if err != nil || r.Error != "unknown op" {

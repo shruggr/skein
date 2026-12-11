@@ -53,7 +53,8 @@ pub const Kind = enum { request, event, read };
 /// `reject` (plan-chain-instance.md section 11): a rejection of a held transaction, honoured only in
 /// the chain instance (the genesis handle CHAIN_INSTANCE; scheduler.zig rejectHere); its row names
 /// whatever role its image or root gives it.
-pub const kernel_ops = [_][]const u8{ "objects", "head", "route", "grant", "claim", "sign", "reject" };
+/// `fuel` (kernel-app fuel stage): root declares the instance's fuel compiler (`kernel/fuel`).
+pub const kernel_ops = [_][]const u8{ "objects", "head", "route", "grant", "claim", "sign", "reject", "fuel" };
 
 /// The handle of the one instance that honours `kernel.reject` (and the name of the chain's own
 /// source): elsewhere a reject row is refused when called (403 ERR_FORBIDDEN).
@@ -159,7 +160,7 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
     const h = Value.str(v.get("handler")) orelse return try a.dupe(u8, "handler: \"<app>.<fn>\" or \"kernel.<op>\"");
     if (std.mem.startsWith(u8, h, "kernel.")) {
         const op = h["kernel.".len..];
-        if (!isKernelOp(op)) return try std.fmt.allocPrint(a, "handler {s}: a kernel operation is objects, head, route, grant, claim, sign or reject", .{try json.quoted(a, h)});
+        if (!isKernelOp(op)) return try std.fmt.allocPrint(a, "handler {s}: a kernel operation is objects, head, route, grant, claim, sign, reject or fuel", .{try json.quoted(a, h)});
         if (kind != .request) return try a.dupe(u8, "handler: a kernel operation is a request row's");
         if (n_checks > 0) return try a.dupe(u8, "checks: a kernel row has none (its operation checks the request itself)");
         const role = Value.str(v.get("role")).?;
