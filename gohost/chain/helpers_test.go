@@ -33,10 +33,10 @@ import (
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
 )
 
-// The chain service run as the host runs it: the chain module in pooled kernels (pool.Pool.Chain),
-// its reads answered by the service, an instance's commit the fixture app txstatus's submit — CHECK
-// (chain.beef) on a view, then COMMIT in a job, its chain part joined to the instance's entry (the
-// pool's join). Every test runs on each engine and on both stores.
+// The chain service run as the host runs it: the chain module run by the service (module.go), its
+// reads answered by the service, an instance's commit the fixture app txstatus's submit — CHECK
+// (kernel.beef: chain.check, the half kept with it) on a view, then COMMIT in a job, the half joined
+// to the admitting step's write (the pool's join). Every test runs on each engine and on both stores.
 
 // The repository root (gohost/chain → ..).
 var root = filepath.Join("..", "..")
@@ -299,48 +299,57 @@ func (v *countingView) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV,
 // ------------------------------------------------------------------ the pool's chain, swappable
 
 // swap: the pool's Chain — the service now running (a restart makes a new one over the same store),
-// and what the module asked and decided: the `verified` txids it reported and each part's writes.
+// and what the module asked and decided: the `verified` txids it reported, the `validated` it asked,
+// and each half chain.check handed back: the names it writes.
 type swap struct {
 	mu       sync.Mutex
 	s        *chain.Service
 	verified []chainhash.Hash
 	asked    []chainhash.Hash // `validated` asked
-	parts    [][]string       // each COMMIT's part: the names it writes
+	parts    [][]string       // each half handed back: the names it writes
 }
 
-func (w *swap) set(s *chain.Service) { w.mu.Lock(); w.s = s; w.mu.Unlock() }
+// set: s made the pool's chain, its module's reads seen (read).
+func (w *swap) set(s *chain.Service) {
+	chain.Hooked(s, w.read)
+	w.mu.Lock()
+	w.s = s
+	w.mu.Unlock()
+}
 
 func (w *swap) svc() *chain.Service { w.mu.Lock(); defer w.mu.Unlock(); return w.s }
 
-func (w *swap) Read(view func() (store.View, error), v []byte) ([]byte, error) {
-	if m, err := dagcbor.Map(v); err == nil {
-		w.mu.Lock()
-		switch m["op"] {
-		case "verified":
-			for _, x := range m["txids"].([]any) {
-				w.verified = append(w.verified, chainhash.Hash(x.([]byte)))
-			}
-		case "validated":
-			w.asked = append(w.asked, chainhash.Hash(m["txid"].([]byte)))
-		}
-		w.mu.Unlock()
+func (w *swap) read(v []byte) {
+	m, err := dagcbor.Map(v)
+	if err != nil {
+		return
 	}
-	return w.svc().Read(view, v)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	switch m["op"] {
+	case "verified":
+		for _, x := range m["txids"].([]any) {
+			w.verified = append(w.verified, chainhash.Hash(x.([]byte)))
+		}
+	case "validated":
+		w.asked = append(w.asked, chainhash.Hash(m["txid"].([]byte)))
+	}
 }
 
-func (w *swap) Part(b []byte) (store.ChainPart, error) {
-	if m, err := dagcbor.Map(b); err == nil {
+func (w *swap) Check(ctx context.Context, v []byte) ([]byte, *store.ChainPart, error) {
+	ans, half, err := w.svc().Check(ctx, v)
+	if half != nil {
 		var names []string
-		ws, _ := m["writes"].([]any)
-		for _, x := range ws {
-			n, _ := x.(map[string]any)["name"].(string)
-			names = append(names, n)
+		for _, kv := range half.Puts {
+			if n, _, err := store.ParseFactKey(kv.Key); err == nil {
+				names = append(names, n)
+			}
 		}
 		w.mu.Lock()
 		w.parts = append(w.parts, names)
 		w.mu.Unlock()
 	}
-	return w.svc().Part(b)
+	return ans, half, err
 }
 
 // noted: what the module reported since the last reset, and reset.
@@ -420,12 +429,14 @@ func (e *env) service() *chain.Service {
 
 // start: a service of c made the pool's chain and started.
 func (e *env) start(c chain.Config) (*chain.Service, error) {
+	c.Runtime = e.eng.Runtime()
 	s, err := chain.New(c)
 	if err != nil {
 		return nil, err
 	}
+	e.t.Cleanup(func() { s.Close() })
 	e.sw.set(s)
-	return s, s.Start(e.ctx, e.p.Chain)
+	return s, s.Start(e.ctx)
 }
 
 // broadcasts: the transactions whose status the store reported saved pending, once per (txid,

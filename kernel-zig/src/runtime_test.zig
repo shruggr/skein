@@ -24,7 +24,7 @@ const heads = @import("heads.zig");
 const onm = @import("on.zig");
 const brc100 = @import("brc100");
 const fuel_compiler = @import("fuel_compiler");
-const chain_peer = @import("chain_peer.zig");
+const chain_methods = @import("chain_methods.zig");
 const chainlib = @import("chain");
 const Value = cbor.Value;
 const curve = bsvz.primitives.ec;
@@ -52,8 +52,8 @@ const Mem = struct {
     /// The chain slice, test only: the other sources this store's host serves, by name (a handle,
     /// or `chain`): their backends, read through `source` (not owned).
     sources: std.StringHashMapUnmanaged(index.Backend) = .empty,
-    /// The chain, test only: the chain parts handed over (skein_store.chain_part: the module's
-    /// recording at a COMMIT, dag-cbor), each landed with its arrival write (gpa-owned), and the
+    /// The chain, test only: the halves the host joined to an arrival write (the module's whole half
+    /// for the CHECK's BEEF, dag-cbor; join), each landed with its arrival write (gpa-owned), and the
     /// one the open write carries.
     parts: std.ArrayListUnmanaged([]u8) = .empty,
     part_open: ?[]u8 = null,
@@ -90,8 +90,9 @@ const Mem = struct {
         m.parts.deinit(m.gpa);
         if (m.part_open) |x| m.gpa.free(x);
     }
-    fn chainPart(ctx: *anyopaque, part: []const u8) anyerror!void {
-        const m = self(ctx);
+    /// The host's join, stood in: the half the host kept with a CHECK (ChainHost.half) carried by the
+    /// arrival write its COMMIT makes (World.commit), landed with it or dropped with it.
+    fn join(m: *Mem, part: []const u8) !void {
         if (m.part_open != null) return error.OnePartPerBatch;
         m.part_open = try m.gpa.dupe(u8, part);
     }
@@ -220,7 +221,7 @@ const Mem = struct {
     fn keyPut(ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
         return self(ctx).keys.put(key, value);
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = source, .chainPart = chainPart };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = source };
     fn backend(m: *Mem) index.Backend {
         return .{ .ctx = m, .vt = &vt };
     }
@@ -274,12 +275,9 @@ const Snap = struct {
     fn commit(_: *anyopaque, _: ?[]const u8) anyerror!void {
         return error.ReadOnly;
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = noSource, .chainPart = noTx };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = noSource };
     fn noSource(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;
-    }
-    fn noTx(_: *anyopaque, _: []const u8) anyerror!void {
-        return error.ReadOnly;
     }
     fn backend(v: *Snap) index.Backend {
         return .{ .ctx = v, .vt = &vt };
@@ -407,10 +405,13 @@ const Wallet = struct {
 
 // ---------------------------------------------------------------- the host's half of the chain, stood in
 
-/// The host's answers to the chain module's reads (Peers.chain; kernel-zig/src/chain_peer.zig), over
-/// a chain of one block above block 0: height 1 holds the funding transaction `fund` alone (its
+/// The host's half of the chain, stood in: its one host function `chain.check` (Peers.chain_check;
+/// `check`) runs the chain module's methods natively (chain_methods.zig, as the host runs its wasm)
+/// over the host's answers to the module's reads, keeps the half of a pass (`half`, which the
+/// World's COMMIT joins to its arrival write, as the host does), and answers {pass} | {refused}. The
+/// chain: one block above block 0: height 1 holds the funding transaction `fund` alone (its
 /// merkle root is its txid), the tip. The chain area holds no fact: every transaction is new. Each
-/// request is kept (`asked`); `fail` answers every read with that failure text, `reply` with those
+/// read is kept (`asked`); `fail` answers every read with that failure text, `reply` with those
 /// bytes. `beef(i)` is a BEEF of `fund` (proven by its BUMP at height 1) and a spend of its output i
 /// (an empty unlocking script verifies: `<tag> OP_DROP OP_TRUE`), each i its own transaction.
 const ChainHost = struct {
@@ -421,9 +422,14 @@ const ChainHost = struct {
     validated: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     fund: []const u8 = "",
     fund_txid: [32]u8 = undefined,
+    /// The half of the last `chain.check` that passed (dag-cbor, arena-owned), kept with the call
+    /// until the COMMIT's write carries it (World.commit); null: none.
+    half: ?[]const u8 = null,
+    /// `chain.check` requests answered, counted.
+    checks: usize = 0,
 
-    const CV = chain_peer.cv.Value;
-    const CE = chain_peer.cv.Entry;
+    const CV = chain_methods.cv.Value;
+    const CE = chain_methods.cv.Entry;
     const OUTS = 16;
     const HASH1 = [_]u8{0x11} ** 32;
 
@@ -489,11 +495,11 @@ const ChainHost = struct {
     }
 
     /// A read's answer.
-    fn answer(c: *ChainHost, a: std.mem.Allocator, req: []const u8) !chain_peer.Answer {
+    fn answer(c: *ChainHost, a: std.mem.Allocator, req: []const u8) !chain_methods.Answer {
         try c.asked.append(c.al(), try c.al().dupe(u8, req));
         if (c.fail) |t| return .{ .failed = t };
         if (c.reply) |r| return .{ .answer = r };
-        const q = chain_peer.cv.decode(a, req) catch return .{ .failed = "not dag-cbor" };
+        const q = chain_methods.cv.decode(a, req) catch return .{ .failed = "not dag-cbor" };
         const op = q.getText("op") orelse "";
         const v: CV = if (std.mem.eql(u8, op, "header")) blk: {
             const ht = q.get("height") orelse return .{ .failed = "no height" };
@@ -508,10 +514,10 @@ const ChainHost = struct {
                 .{ .key = "time", .value = .{ .uint = if (ht.uint == 0) 1296688602 else 1_700_000_000 } },
                 .{ .key = "bits", .value = .{ .uint = 0x207fffff } },
             });
-            const hc = chain_peer.cv.cidOf(if (ht.uint == 0) "chain/header/0000000000 version 1" else "chain/header/0000000001 version 1");
+            const hc = chain_methods.cv.cidOf(if (ht.uint == 0) "chain/header/0000000000 version 1" else "chain/header/0000000001 version 1");
             break :blk .{ .map = try a.dupe(CE, &.{ .{ .key = "version", .value = .{ .uint = 1 } }, .{ .key = "cid", .value = .{ .cid = try a.dupe(u8, &hc) } }, .{ .key = "header", .value = .{ .map = h } } }) };
         } else if (std.mem.eql(u8, op, "tip")) blk: {
-            const tc = chain_peer.cv.cidOf("chain/tip version 1");
+            const tc = chain_methods.cv.cidOf("chain/tip version 1");
             break :blk .{ .map = try a.dupe(CE, &.{ .{ .key = "height", .value = .{ .uint = 1 } }, .{ .key = "hash", .value = .{ .bytes = &HASH1 } }, .{ .key = "version", .value = .{ .uint = 1 } }, .{ .key = "cid", .value = .{ .cid = try a.dupe(u8, &tc) } } }) };
         } else if (std.mem.eql(u8, op, "latest") or std.mem.eql(u8, op, "get"))
             .null
@@ -524,18 +530,46 @@ const ChainHost = struct {
             for (ts.array) |t| try c.validated.put(c.al(), t.bytes[0..32].*, {});
             break :blk .null;
         } else return .{ .failed = "no such read" };
-        return .{ .answer = try chain_peer.cv.encode(a, v) };
+        return .{ .answer = try chain_methods.cv.encode(a, v) };
     }
 
-    /// Peers.chain over a *ChainHost ctx.
-    fn call(ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!chain_peer.Answer {
+    /// The module's reads over a *ChainHost ctx.
+    fn call(ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!chain_methods.Answer {
         const c: *ChainHost = @ptrCast(@alignCast(ctx));
         return c.answer(a, req);
     }
 
-    /// The part a COMMIT handed over, decoded: the names it writes.
+    /// `chain.check` (kernel-app section 6), as the host answers it: `{beef}` → the module's `beef`,
+    /// `{reject}` → its `reject`; a pass's part kept as `half`, {pass} answered; a refusal answered as
+    /// it is; the module's failure (a read's text) is the call's failure.
+    fn check(c: *ChainHost, a: std.mem.Allocator, req: []const u8) !scheduler.PeerAnswer {
+        c.checks += 1;
+        c.half = null;
+        const q = chain_methods.cv.decode(a, req) catch return .{ .failed = "not dag-cbor" };
+        const frame: CV = if (q.get("beef")) |b|
+            .{ .map = try a.dupe(CE, &.{ .{ .key = "op", .value = .{ .text = "beef" } }, .{ .key = "v", .value = .{ .map = try a.dupe(CE, &.{.{ .key = "beef", .value = b }}) } } }) }
+        else if (q.get("reject")) |r|
+            .{ .map = try a.dupe(CE, &.{ .{ .key = "op", .value = .{ .text = "reject" } }, .{ .key = "v", .value = r } }) }
+        else
+            return .{ .failed = "not a chain.check request" };
+        var reads = chain_methods.Reads{ .ask = .{ .ctx = c, .call = call } };
+        const out = chain_methods.handle(a, &reads, try chain_methods.cv.encode(a, frame)) catch |err|
+            return .{ .failed = reads.failed orelse @errorName(err) };
+        if (out.get("refused") != null) return .{ .answer = try chain_methods.cv.encode(a, out) };
+        const ok = out.get("ok") orelse return .{ .failed = "BadAnswer" };
+        c.half = try c.al().dupe(u8, try chain_methods.cv.encode(a, ok.get("part") orelse return .{ .failed = "BadAnswer" }));
+        return .{ .answer = try chain_methods.cv.encode(a, .{ .map = try a.dupe(CE, &.{.{ .key = "pass", .value = ok.get("pass") orelse return .{ .failed = "BadAnswer" } }}) }) };
+    }
+
+    /// Peers.chain_check over a *ChainHost ctx.
+    fn checkFn(ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!scheduler.PeerAnswer {
+        const c: *ChainHost = @ptrCast(@alignCast(ctx));
+        return c.check(a, req);
+    }
+
+    /// A half the host joined to a write, decoded: the names it writes.
     fn writes(a: std.mem.Allocator, part: []const u8) ![]const []const u8 {
-        const v = try chain_peer.cv.decode(a, part);
+        const v = try chain_methods.cv.decode(a, part);
         var out: std.ArrayList([]const u8) = .empty;
         const ws = v.get("writes") orelse return error.NoWrites;
         for (ws.array) |w| try out.append(a, w.getText("name").?);
@@ -556,7 +590,7 @@ const World = struct {
     prog: []const u8 = "",
     lines: std.array_list.Managed([]u8),
     n: i64 = 1,
-    /// The stand-in for the host's half of the chain (`Peers.chain`: the module's reads; ChainHost).
+    /// The stand-in for the host's half of the chain (`Peers.chain_check`; ChainHost).
     chain: ChainHost,
 
     fn a(w: *World) std.mem.Allocator {
@@ -604,9 +638,9 @@ const World = struct {
         const w: *World = @ptrCast(@alignCast(ctx));
         return Wallet.call(&w.wallet, al, frame);
     }
-    fn chain_(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!chain_peer.Answer {
+    fn chain_(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!scheduler.PeerAnswer {
         const w: *World = @ptrCast(@alignCast(ctx));
-        return w.chain.answer(al, req);
+        return w.chain.check(al, req);
     }
     /// The i-th read the chain module asked, decoded.
     fn asked(w: *World, i: usize) !Value {
@@ -770,7 +804,7 @@ const World = struct {
         if (extra.defaults) |d| try g.put("defaults", d);
         try testing.expect(logm.isGenesis(g.value()));
         const gc = try s.put(a_, g.value());
-        w.rt = try scheduler.Runtime.init(gpa, s, w.run, .{ .ctx = w, .wallet = wallet_, .say = say, .chain = chain_ });
+        w.rt = try scheduler.Runtime.init(gpa, s, w.run, .{ .ctx = w, .wallet = wallet_, .say = say, .chain_check = chain_ });
         // Kernel-app stage 4: the instance's first step, made from the image record (one step).
         const made = try w.rt.firstStep(a_, gc, logm.stampOf(try stamp(a_, 0)).?);
         // (An image whose tree or a head's record is absent: the first step ends failed, stage S4 (F).)
@@ -816,8 +850,19 @@ const World = struct {
         return w.rt.check(w.a(), try w.arrival(rec, base));
     }
 
+    /// COMMIT, with the half the host kept with the CHECK (ChainHost.half) joined to its write.
     fn commit(w: *World, ready: Value) !Out {
+        w.joinHalf();
         return commitDue(w.a(), w.rt, ready);
+    }
+
+    /// The host's join: the half of the last `chain.check` that passed, carried by the next write.
+    fn joinHalf(w: *World) void {
+        if (w.chain.half) |h| {
+            w.mem.dropTx();
+            w.mem.join(h) catch unreachable;
+            w.chain.half = null;
+        }
     }
 
     /// CHECK then COMMIT: the committed outcome (the test fails on a refusal).
@@ -2387,10 +2432,10 @@ const Kern = struct {
     }
 
     fn writerPeers(w: *World) scheduler.Peers {
-        return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain = World.chain_ };
+        return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain_check = World.chain_ };
     }
     fn viewPeers(w: *World) scheduler.Peers {
-        return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain = World.chain_ };
+        return .{ .ctx = w, .wallet = World.wallet_, .say = World.say, .chain_check = World.chain_ };
     }
 
     /// A writer at the backend's pointer; null: refused (the reason in `why`), nothing open.
@@ -3043,9 +3088,11 @@ test "design 2c (T0) — nothing of the handler runs before the entry's save: a 
     try testing.expectEqual(@as(usize, 0), w.mem.parts.items.len);
     try testing.expectEqual(facts, try w.facts());
     try testing.expect(w.rt.failed == null);
-    // Only the check runs again (the chain's reads asked again); the commit lands; the handler runs once.
+    // The COMMIT asked the chain nothing (the half the host kept with the CHECK rode its write, and
+    // was dropped with it). Only the check runs again (the chain asked again, a fresh half); the
+    // commit lands; the handler runs once.
     const asked2 = w.chain.asked.items.len;
-    try testing.expect(asked2 > asked1);
+    try testing.expectEqual(asked1, asked2);
     const c2 = try w.rt.check(a, arr);
     try testing.expect(w.chain.asked.items.len > asked2);
     const o = try w.commit(c2.ready);
@@ -3135,7 +3182,7 @@ test "design 2c (T0) — a handler's error is its own saved state: the admitting
     const aa = arena.allocator();
     var rs = std.array_list.Managed(Value).init(aa);
     try rs.appendSlice(try submitRows(aa));
-    try rs.append(try row(aa, &.{ .{ "kind", S("request") }, .{ "path", S("/submitboom") }, .{ "role", S("anyone") }, .{ "checks", try strs(aa, &.{ "chain.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }));
+    try rs.append(try row(aa, &.{ .{ "kind", S("request") }, .{ "path", S("/submitboom") }, .{ "role", S("anyone") }, .{ "checks", try strs(aa, &.{ "kernel.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }));
     var sv = cbor.MapBuilder.init(aa);
     try sv.put("next", try strs(aa, &.{"chain"}));
     const w = try World.initFull(testing.allocator, rs.items, true, &.{}, sv.value());
@@ -4542,23 +4589,25 @@ test "chain slice (K-2): a step reads only its own instance — events with a so
     try testing.expectEqualStrings("facts: source: a step reads only what its instance holds", (try bodyOf(a, s.answer)).get("error").?.string);
 }
 
-// ---------------------------------------------------------------- the chain module's checks and the commit's chain part (K-3)
+// ---------------------------------------------------------------- the chain stage: kernel.beef and the half riding the commit
 //
-// `chain.beef` runs the chain module in the kernel over the host's reads (Peers.chain; ChainHost
-// stands in): on a pass the BEEF is taken apart into blocks READY carries and its pointer record
-// names it (READY.tx, door.tx); COMMIT records it with the module (recordBeef) and hands the part on
-// its one write (skein_store chain_part), which lands with the chain's conditions or not at all (K-5:
-// -3 is `again`, rolled back in place: the host checks the arrival again and commits again).
+// `kernel.beef` hands the BEEF to the chain's one host function, `chain.check` (Peers.chain_check;
+// ChainHost runs the chain module's methods natively, as the host runs its wasm): the chain checks it
+// and works out its whole half, kept by the host with the call; on a pass the BEEF is taken apart
+// into blocks READY carries and its pointer record names it (READY.tx, door.tx, with the status). The
+// host's join adds the half to the COMMIT's one write (World.commit), which lands with the chain's
+// conditions or not at all (K-5: -3 is `again`: the host checks the arrival again and commits
+// again).
 // A rejection is the kernel operation `reject` (its test: "chain instance (B)" below).
 
 fn submitRows(a: std.mem.Allocator) ![]const Value {
     var rs = std.array_list.Managed(Value).init(a);
     try rs.appendSlice(try startRows(a));
     try rs.appendSlice(&.{
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "kernel.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/fake") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"next.main.fakepass"}) }, .{ "handler", S("next.main.handle") } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/twice") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "chain.beef" }) }, .{ "handler", S("next.main.handle") } }),
-        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submitcounted") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/twice") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "kernel.beef", "kernel.beef" }) }, .{ "handler", S("next.main.handle") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/submitcounted") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "kernel.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }),
     });
     return rs.items;
 }
@@ -4588,7 +4637,7 @@ fn carriedIn(ready: Value, c: []const u8) ?[]const u8 {
     return null;
 }
 
-test "chain module (K-3): a submit — chain.beef runs the module over the host's reads; READY.tx names the BEEF's pointer record (dag-cbor) and the txid; the BEEF taken apart into blocks READY carries; COMMIT hands the chain part on the one write; door.tx, door.blocks, door.relied; the handler ran; a commit without one hands none" {
+test "the chain stage: a submit — kernel.beef hands the BEEF to the chain's one host function; READY.tx names the BEEF's pointer record (dag-cbor), the txid and its status after the chain's half; the BEEF taken apart into blocks READY carries; the half the host kept with the CHECK rides the admitting step's write, once; door.tx, door.blocks; the follow fact kernel/chain/tx/<txid>; the handler ran; a commit without one carries none" {
     const w = try submitWorld(true);
     defer w.deinit();
     const a = w.a();
@@ -4622,13 +4671,26 @@ test "chain module (K-3): a submit — chain.beef runs the module over the host'
     try testing.expectEqualSlices(u8, Value.bytesOf(tx.get("txid")).?, Value.bytesOf(d.get("tx").?.get("txid")).?);
     try testing.expect(hasCidIn(d.get("blocks").?.array, ptr));
     try testing.expect(try w.store().has(ptr));
-    // door.relied: the chain recording's reliances on facts that hold (the header at the BUMP's height).
-    const relied = d.get("relied").?.array;
-    const on_header = for (relied) |r| {
-        if (std.mem.eql(u8, Value.str(r.get("source")).?, "chain") and std.mem.eql(u8, Value.str(r.get("name")).?, "chain/header/0000000001")) break true;
+    // READY.tx and door.tx carry the subject's status after the half: chain/tx/<txid> version 1, pending.
+    try testing.expectEqual(@as(i128, 1), Value.intOf(tx.get("version")).?);
+    try testing.expectEqualStrings("pending", Value.str(tx.get("status")).?);
+    try testing.expectEqual(@as(i128, 1), Value.intOf(d.get("tx").?.get("version")).?);
+    // door.relied names no chain fact: the chain's reliances are its half's conditions (the header at
+    // the BUMP's height among them), the host's.
+    try testing.expect(d.get("relied") == null);
+    const half = try chain_methods.cv.decode(a, w.mem.parts.items[0]);
+    const on_header = for (half.get("relied").?.array) |r| {
+        if (std.mem.eql(u8, r.getText("name").?, "chain/header/0000000001")) break true;
     } else false;
     try testing.expect(on_header);
-    // The part, handed on the admitting step's write, once: the status fact among its writes.
+    // Submitting is following: the admitting step states kernel/chain/tx/<txid hex> {txid, version, status}.
+    const followed = try w.store().events(a, .{ .name = try std.mem.concat(a, u8, &.{ "kernel/chain/tx/", hex }) });
+    try testing.expectEqual(@as(usize, 1), followed.len);
+    const fr = (try w.store().get(a, followed[0].record)).?;
+    try testing.expectEqualStrings(hex, Value.str(fr.get("txid")).?);
+    try testing.expectEqual(@as(i128, 1), Value.intOf(fr.get("version")).?);
+    try testing.expectEqualStrings("pending", Value.str(fr.get("status")).?);
+    // The half, carried by the admitting step's write, once: the status fact among its writes.
     try testing.expectEqual(@as(usize, 1), w.mem.parts.items.len);
     try testing.expectEqualSlices(u8, o.committed.admitted, (try atPointer(a, &w.mem)).tip);
     const names = try ChainHost.writes(a, w.mem.parts.items[0]);
@@ -4643,7 +4705,7 @@ test "chain module (K-3): a submit — chain.beef runs the module over the host'
     try testing.expect(f.ready.get("tx") == null);
     _ = try w.commit(f.ready);
     try testing.expectEqual(@as(usize, 1), w.mem.parts.items.len);
-    // COMMIT takes no tx a row does not ask for, and no READY of a chain.beef row without one.
+    // COMMIT takes no tx a row does not ask for, and no READY of a kernel.beef row without one.
     const c2 = try w.check(try plain(a, "/submit", try w.beef(1)));
     try testing.expect((try w.commit(try withField(a, c2.ready, "tx", null))) == .invalid);
     const p2 = try w.check(try plain(a, "/proven", "p2"));
@@ -4663,7 +4725,7 @@ fn withField(a: std.mem.Allocator, m: Value, key: []const u8, v: ?Value) !Value 
     return b.value();
 }
 
-test "chain module (K-3): the module's refusal is the check's refusal exactly (chain.beef); every wiring fault is 500 ERR_CHECK with nothing kept or written — no grant, no chain, a failed read, malformed answers, two BEEFs" {
+test "the chain stage: the chain's refusal is the check's refusal exactly (kernel.beef); every wiring fault is 500 ERR_CHECK with nothing kept or written — no grant, no chain, a failed read, malformed answers, two BEEFs" {
     const w = try submitWorld(true);
     defer w.deinit();
     const a = w.a();
@@ -4672,21 +4734,21 @@ test "chain module (K-3): the module's refusal is the check's refusal exactly (c
     const r = try w.check(try plain(a, "/submit", "x"));
     try testing.expectEqual(@as(i128, 400), r.refused.status);
     try testing.expectEqualStrings("ERR_BEEF", r.refused.code.?);
-    try testing.expectEqualStrings(chainlib.module.NOT_A_BEEF_BODY, r.refused.reason);
+    try testing.expectEqualStrings(scheduler.NOT_A_BEEF_BODY, r.refused.reason);
     // Malformed answers to the reads.
-    for ([_][]const u8{ "\xff", try chain_peer.cv.encode(a, .{ .text = "x" }), try chain_peer.cv.encode(a, .{ .map = &.{} }) }) |bad| {
+    for ([_][]const u8{ "\xff", try chain_methods.cv.encode(a, .{ .text = "x" }), try chain_methods.cv.encode(a, .{ .map = &.{} }) }) |bad| {
         w.chain.reply = bad;
-        try expectCheckFault(try w.check(try plain(a, "/submit", try w.beef(0))), "check chain.beef: the chain: BadAnswer");
+        try expectCheckFault(try w.check(try plain(a, "/submit", try w.beef(0))), "check kernel.beef: the chain: BadAnswer");
     }
     w.chain.reply = null;
     // A failed read; no chain.
     w.chain.fail = "the chain is down";
-    try expectCheckFault(try w.check(try plain(a, "/submit", try w.beef(0))), "check chain.beef: the chain: the chain is down");
+    try expectCheckFault(try w.check(try plain(a, "/submit", try w.beef(0))), "check kernel.beef: the chain: the chain is down");
     w.chain.fail = null;
-    const keep = w.rt.peers.chain;
-    w.rt.peers.chain = null;
+    const keep = w.rt.peers.chain_check;
+    w.rt.peers.chain_check = null;
     try expectCheckFault(try w.check(try plain(a, "/submit", try w.beef(0))), "this host has no chain");
-    w.rt.peers.chain = keep;
+    w.rt.peers.chain_check = keep;
     // Two BEEFs in one arrival.
     try expectCheckFault(try w.check(try plain(a, "/twice", try w.beef(0))), "one BEEF per commit");
     try testing.expectEqualSlices(u8, tip, (try newestStep(a, &w.mem)).?);
@@ -4702,7 +4764,8 @@ test "chain module (K-3): the module's refusal is the check's refusal exactly (c
 //
 // plan-chain-instance.md section 11: a rejection is the kernel operation `reject`, honoured only in
 // the instance whose genesis handle is `chain` — one rule (scheduler.zig rejectHere), asked at CHECK
-// and again at COMMIT where the recording is made. No refusal at boot, none at `kernel.route`; the row
+// (before the chain's one host function works out the rejection's half) and again at COMMIT, whose
+// write carries that half. No refusal at boot, none at `kernel.route`; the row
 // names whatever role it is given. Elsewhere the row is refused when called: 403 ERR_FORBIDDEN.
 
 fn rejectRow(a: std.mem.Allocator) !Value {
@@ -4728,7 +4791,7 @@ fn rejectBodyOf(a: std.mem.Allocator, txid: []const u8, reason: []const u8) ![]c
     return cbor.encode(a, m.value());
 }
 
-test "chain instance (B): kernel.reject is honoured only where the genesis handle is chain — at CHECK and again at COMMIT; elsewhere 403 ERR_FORBIDDEN, nothing written; no refusal at boot or kernel.route; in the chain instance the module's refusal is the operation's" {
+test "chain instance (B): kernel.reject is honoured only where the genesis handle is chain — at CHECK and again at COMMIT; elsewhere 403 ERR_FORBIDDEN, nothing written; no refusal at boot or kernel.route; in the chain instance the chain's refusal (its one host function) is the operation's" {
     // Another instance: its boot took the row, and kernel.route adds it (any role): no refusal there.
     const w = try rejectWorld("t");
     defer w.deinit();
@@ -4768,11 +4831,8 @@ test "chain instance (B): kernel.reject is honoured only where the genesis handl
     try testing.expectEqual(@as(i128, 404), rj.refused.status);
     try testing.expectEqualStrings("ERR_UNKNOWN", rj.refused.code.?);
     try testing.expect(c.chain.asked.items.len > 0);
-    // At COMMIT the rule passes and the recording runs: its refusal is the COMMIT's, nothing written.
-    const cok = try c.check(try signedBy(ca, kk().admin, "/admin", "", "cr2"));
-    const cco = try c.commit(try withField(ca, try withField(ca, cok.ready, "row", try rejectRow(ca)), "record", try signedBy(ca, kk().admin, "/kernel/reject", cbody, "cr3")));
-    try testing.expect(cco == .refused);
-    try testing.expectEqual(@as(i128, 404), cco.refused.status);
+    // The chain's refusal leaves no half with the host: nothing rides a write.
+    try testing.expect(c.chain.half == null);
     try testing.expectEqual(@as(usize, 0), c.mem.parts.items.len);
     // A body that is not {txid, reason} dag-cbor: 400 ERR_BAD_REQUEST; the role gates it first.
     const rb = try c.check(try signedBy(ca, kk().admin, "/kernel/reject", "x", "cr4"));
@@ -4786,11 +4846,11 @@ test "chain instance (B): kernel.reject is honoured only where the genesis handl
     try testing.expectEqual(@as(i128, 500), rf.refused.status);
     try testing.expectEqualStrings("ERR_CHAIN", rf.refused.code.?);
     c.chain.fail = null;
-    const keep = c.rt.peers.chain;
-    c.rt.peers.chain = null;
+    const keep = c.rt.peers.chain_check;
+    c.rt.peers.chain_check = null;
     const rn = try c.check(try signedBy(ca, kk().admin, "/kernel/reject", cbody, "cr7"));
     try testing.expectEqualStrings("ERR_CHAIN", rn.refused.code.?);
-    c.rt.peers.chain = keep;
+    c.rt.peers.chain_check = keep;
 }
 
 // ---------------------------------------------------------------- the chain slice: subscriptions and the ping (K-4)
@@ -4942,7 +5002,7 @@ test "chain slice (K-4): a ping from another instance — its fact's version is 
     try testing.expect(std.mem.order(u8, (try takenOf(a, w.store(), "peer", "next/ping", "next/heard")).?.version, v1) == .gt);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 29 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, an event that is no ping, a READY of an event naming no read; FORMAT 30 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -4967,7 +5027,7 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 29), (try cbor.decode(a, f)).int);
+    try testing.expectEqual(@as(i128, 30), (try cbor.decode(a, f)).int);
     // A store of an older format — 26 (before runtime stage B: kernel facts holding hashes), 25
     // (before the step model: threads of `args`, `awaits`, `result`), 22 (before the chain module:
     // the BEEF a raw block, no door.relied) — is refused, nothing read of it (no migration).
@@ -5172,7 +5232,7 @@ test "the fixture app txstatus: booted from its folder; a submit names its trans
     _ = try booted(try bootInto(a, k.run, &d, &src, try bootArgs(a, img.items(), &.{app})));
     var svc = try ChainHost.init(testing.allocator);
     defer svc.deinit();
-    try testing.expect((try k.openWriter(d.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
+    try testing.expect((try k.openWriter(d.backend(), .{ .ctx = &svc, .chain_check = ChainHost.checkFn })) == null);
     defer k.close();
     const rt = k.rt();
     try testing.expect(try grants.holdsService(a, k.store(), null, "txstatus", grants.CHAIN));
@@ -5185,9 +5245,11 @@ test "the fixture app txstatus: booted from its folder; a submit names its trans
             return m.value();
         }
     }.of;
-    // The submit: admits, then chain.beef; the handler answers the txid.
+    // The submit: admits, then kernel.beef; the handler answers the txid.
     try testing.expectEqual(@as(i128, 400), (try rt.check(a, try at(a, "request", try plain(a, "/txstatus/submit", ""), 1))).refused.status);
     const c = try rt.check(a, try at(a, "request", try plain(a, "/txstatus/submit", try svc.beef(0)), 2));
+    // The host's join: the half kept with the CHECK rides the COMMIT's write.
+    try d.join(svc.half.?);
     const o = try commitDue(a, rt, c.ready);
     try testing.expect(o == .committed);
     try testing.expectEqual(@as(i128, 200), o.committed.answer.?.status);
@@ -5200,7 +5262,7 @@ test "the fixture app txstatus: booted from its folder; a submit names its trans
     const sr = (try k.store().get(a, subs[0].record)).?;
     try testing.expectEqualStrings("txstatus", sr.get("from").?.string);
     try testing.expectEqualStrings("txstatus/status", sr.get("request").?.get("route").?.string);
-    // The chain was read by the check and the COMMIT, and by nothing after.
+    // The chain was read by the check, and by nothing after.
     const asked = svc.asked.items.len;
     try testing.expect(asked > 0);
     const txname = try std.mem.concat(a, u8, &.{ "chain/tx/", txid });
@@ -5254,9 +5316,9 @@ test "the fixture app txstatus: say on instance A; peek on instance B reads A's 
     _ = try booted(try bootInto(a, kb.run, &db, &src, try bootArgs(a, img.items(), &.{app})));
     var svc = try ChainHost.init(testing.allocator);
     defer svc.deinit();
-    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
+    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain_check = ChainHost.checkFn })) == null);
     defer ka.close();
-    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
+    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain_check = ChainHost.checkFn })) == null);
     defer kb.close();
     var n: i64 = 1;
     const go = struct {
@@ -5395,11 +5457,11 @@ const TxPeers = struct {
     chain: ChainHost,
     al: std.mem.Allocator,
     fn peers(t: *TxPeers) scheduler.Peers {
-        return .{ .ctx = t, .chain = chainFn };
+        return .{ .ctx = t, .chain_check = chainFn };
     }
-    fn chainFn(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!chain_peer.Answer {
+    fn chainFn(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!scheduler.PeerAnswer {
         const t: *TxPeers = @ptrCast(@alignCast(ctx));
-        return t.chain.answer(al, req);
+        return t.chain.check(al, req);
     }
 };
 
@@ -5504,9 +5566,9 @@ test "stage S2: another instance reads kernel/thread/<a thread of A> by source �
     _ = try booted(try bootInto(a, kb.run, &db, &src, try bootArgs(a, img.items(), &.{app})));
     var svc = try ChainHost.init(testing.allocator);
     defer svc.deinit();
-    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
+    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain_check = ChainHost.checkFn })) == null);
     defer ka.close();
-    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
+    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain_check = ChainHost.checkFn })) == null);
     defer kb.close();
     var n: i64 = 1;
     const s = try TxReq.req(a, ka.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/x", 1), &n);
@@ -5991,9 +6053,9 @@ test "design 2e: another instance reads kernel/request/<a route of A> by source 
     _ = try booted(try bootInto(a, kb.run, &db, &src, try bootArgs(a, img.items(), &.{app})));
     var svc = try ChainHost.init(testing.allocator);
     defer svc.deinit();
-    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
+    try testing.expect((try ka.openWriter(da.backend(), .{ .ctx = &svc, .chain_check = ChainHost.checkFn })) == null);
     defer ka.close();
-    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain = ChainHost.call })) == null);
+    try testing.expect((try kb.openWriter(db.backend(), .{ .ctx = &svc, .chain_check = ChainHost.checkFn })) == null);
     defer kb.close();
     var n: i64 = 1;
     const s = try TxReq.req(a, ka.rt(), "/txstatus/say", try TxReq.named(a, "txstatus/said/secret", 4242), &n);
@@ -7317,7 +7379,7 @@ fn signs(w: *World, nonce: []const u8) !bool {
     return true;
 }
 
-/// A `chain.beef` row of `next`: past the chain service (the module's own refusal of a body that is
+/// A `kernel.beef` row of `next`: past the chain service (the module's own refusal of a body that is
 /// no BEEF) or refused for want of it.
 fn chainPasses(w: *World) !bool {
     const r = try w.check(try plain(w.a(), "/submit", "x"));
@@ -7327,7 +7389,7 @@ fn chainPasses(w: *World) !bool {
         return false;
     }
     try testing.expectEqual(@as(i128, 400), r.refused.status);
-    try testing.expectEqualStrings(chainlib.module.NOT_A_BEEF_BODY, r.refused.reason);
+    try testing.expectEqualStrings(scheduler.NOT_A_BEEF_BODY, r.refused.reason);
     return true;
 }
 
@@ -7338,7 +7400,7 @@ test "kernel services by root's `grant`: granted again changes nothing; removed,
     var rs = std.array_list.Managed(Value).init(al);
     try rs.appendSlice(try startRows(al));
     try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/sign-nowait") }, .{ "role", S("user") }, .{ "handler", S("next.main.sign") }, .{ "nowait", .{ .bool = true } } }));
-    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(al, &.{ "chain.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(al, &.{ "kernel.beef", "next.main.pass" }) }, .{ "handler", S("next.main.handle") } }));
     const w = try World.init(testing.allocator, rs.items, true);
     defer w.deinit();
     try testing.expect(!try signs(w, "s0"));

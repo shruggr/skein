@@ -20,8 +20,8 @@ const shim = struct {
     /// The batch, with the one step it settles (dag-cbor {thread, facts, ended, client?, kernel};
     /// step_len 0: none; the host settles it: index.zig header). 0 written; -1 a store error;
     /// -3 (K-5) a condition of the write no longer holds — a read the write made since its begin (of
-    /// this instance's keys, or of another source) that changed, the chain's for the transaction the
-    /// batch names, or what the request's check read — nothing of the batch written.
+    /// this instance's keys, or of another source) that changed, or what the request's check read (the
+    /// chain's half the host kept with that check among it) — nothing of the batch written.
     extern "skein_store" fn commit(store: u32, step: [*]const u8, step_len: usize) i32;
     extern "skein_store" fn rollback(store: u32) void;
     /// The index operations (plan-facts-index R-b). key_get: the value's length, or -1 if absent;
@@ -37,10 +37,6 @@ const shim = struct {
     /// by its handle, or `chain` (I-4: through that source's gate) — read with get, has, key_get,
     /// key_range and take; < 0: no such source. No close: the host keeps it.
     extern "skein_store" fn source(name: [*]const u8, name_len: usize) i32;
-    /// The chain module's part of the open batch (dag-cbor, chain_peer.zig): its fact writes become
-    /// the store's conditions and puts in the chain area, committed with the batch. 0, or < 0 refused.
-    /// The host refuses (commit -1) a batch carrying one that does not move `log`.
-    extern "skein_store" fn chain_part(store: u32, part: [*]const u8, part_len: usize) i32;
 };
 
 pub const WasmStore = struct {
@@ -96,12 +92,7 @@ pub const WasmStore = struct {
         .keyRange = keyRangeFn,
         .keyPut = keyPutFn,
         .source = sourceFn,
-        .chainPart = chainPartFn,
     };
-
-    fn chainPartFn(ctx: *anyopaque, part: []const u8) anyerror!void {
-        if (shim.chain_part(self(ctx).id, part.ptr, part.len) < 0) return error.Store;
-    }
 
     /// Another source's store (the chain slice): read only, by the host's id; null: no such source.
     fn sourceFn(_: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?index.Backend {
@@ -124,16 +115,12 @@ pub const WasmStore = struct {
         .keyRange = keyRangeFn,
         .keyPut = refusePutFn,
         .source = noSourceFn,
-        .chainPart = refusePartFn,
     };
     fn refuseCommitFn(_: *anyopaque, _: ?[]const u8) anyerror!void {
         return error.ReadOnly;
     }
     fn noSourceFn(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;
-    }
-    fn refusePartFn(_: *anyopaque, _: []const u8) anyerror!void {
-        return error.ReadOnly;
     }
     fn refuseFn(_: *anyopaque) anyerror!void {
         return error.ReadOnly;
@@ -207,7 +194,7 @@ pub const WasmStore = struct {
         const st: []const u8 = step orelse "";
         const r = shim.commit(self(ctx).id, st.ptr, st.len);
         // K-5: a condition of the write lost — a read it depends on (its own, the check's, another
-        // source's), or the chain's for its transaction (one code): nothing of the batch written.
+        // source's; the chain's half the host kept with the check): nothing of the batch written.
         if (r == -3) return error.ConditionLost;
         if (r < 0) return error.Store;
     }

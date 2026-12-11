@@ -1,5 +1,8 @@
-// The chain module in the kernel (plan-chain-module.md 5.0): its reads answered by the host over the
-// peer channel `chain`, and its public methods (`skein_chain`, wasm.zig) and its outputs on the wire.
+// The chain module's methods as the host runs them (kernel-app section 6): the SDK's chain module,
+// built to its own wasm (chain_module.zig, `zig build chain`; the Go host's loader gohost/chain, its
+// copy gohost/chainwasm) and run by the host as it runs the auth and fuel modules — never inside the
+// kernel. Its reads are answered by the host over the peer channel `chain`; its public methods and
+// their outputs on the wire are here (a test host runs them natively: runtime_test.zig ChainHost).
 //
 // THE READS (5.2.0). Each is one dag-cbor request {op, …} to the host; the host answers headers and
 // the tip from its memory and every other read from ONE chain view it opens at the frame's first
@@ -16,7 +19,7 @@
 //   {op: "verified", txids}  → null (the check's passes, added to that set; Q-F: only ever a reason to
 //                              skip running scripts again)
 //
-// THE PUBLIC METHODS (`skein_chain(frame)`, no instance open): a frame {op, v} →
+// THE PUBLIC METHODS (chain_module.zig `skein_call(frame)`): a frame {op, v} →
 //   headers {from?, raws: [bytes(80)], network?: "main" | "test" | "regtest"} →
 //       {ok: {result: {added, replaced, known, ignored, tip}, part, owed: {replaced, taken: [{height,
 //       root}]}, headers: [{height, hash, root, time, bits}]}} | {refused: {status: 400, code, reason}}
@@ -24,7 +27,15 @@
 //   proof {txid, path: bytes (BRC-74)} → {ok: {part}} | {refused: {status, code, reason}}
 //   network {} → {ok: {network: "main" | "test" | "regtest" | null}} (the chain's, its block 0's;
 //       null: no chain yet)
-// A part (module.Part, also what COMMIT hands the host as `skein_store.chain_part`):
+//   beef {beef: bytes} → {ok: {pass: {txid: bytes(32) (internal order), envelope, pointer: <cid>,
+//       blocks: [{cid, bytes}], version, status}, part}} | {refused} — the host's `chain.check`
+//       (kernel-app section 6: the check and its whole half, module.checkBeef; the scripts that
+//       passed told to the host's validated set, `verified`). The host keeps `part` with the call and
+//       hands the kernel `{pass}` (or `{refused}`) as it is.
+//   reject {txid: bytes(32) (internal order), reason, statement: bytes (the signed request record)}
+//       → {ok: {pass: {txid}, part}} | {refused} — `chain.check` for kernel.reject (module.rejectRecord)
+// A part (module.Part, the half the host keeps with a `chain.check` call and adds to the write of
+// the step that carries it):
 //   {writes: [{name, base, was?, cid}], relied: [{name, version, cid?}], blocks: [{cid, bytes}]}
 //   (no hand-off list: the broadcaster reads each pending status fact, plan-host-events.md section 9)
 const std = @import("std");
@@ -204,9 +215,11 @@ fn rootsOf(a: Allocator, v: ?V) ![]const module.RootAt {
     return out;
 }
 
-/// `skein_chain`: one public method over the reads → its answer (see the file comment).
-/// error.BadFrame: the frame is not one; any other error: the method failed.
-pub fn handle(a: Allocator, r: read.Reader, frame: []const u8) !V {
+/// One public method over the reads → its answer (see the file comment).
+/// error.BadFrame: the frame is not one; any other error: the method failed (a read's failure text in
+/// `reads.failed`).
+pub fn handle(a: Allocator, reads: *Reads, frame: []const u8) !V {
+    const r = reads.reader();
     const f = cv.decode(a, frame) catch return error.BadFrame;
     const op = f.getText("op") orelse return error.BadFrame;
     const v = f.get("v") orelse return error.BadFrame;
@@ -256,6 +269,41 @@ pub fn handle(a: Allocator, r: read.Reader, frame: []const u8) !V {
     if (std.mem.eql(u8, op, "network")) {
         const n: V = if (try read.network(r, a)) |x| .{ .text = @tagName(x) } else .null;
         return okValue(a, .{ .map = try a.dupe(E, &.{.{ .key = "network", .value = n }}) });
+    }
+    if (std.mem.eql(u8, op, "beef")) {
+        const bytes = v.getBytes("beef") orelse return error.BadFrame;
+        return switch (try module.checkBeef(a, r, bytes)) {
+            .refused => |x| refusedValue(a, x),
+            .pass => |x| blk: {
+                try reads.verified(a, x.pass.verified);
+                const bs = try a.alloc(V, x.pass.blocks.len);
+                for (x.pass.blocks, bs) |b, *o| o.* = .{ .map = try a.dupe(E, &.{ .{ .key = "cid", .value = .{ .cid = b.cid } }, .{ .key = "bytes", .value = .{ .bytes = b.bytes } } }) };
+                break :blk okValue(a, .{ .map = try a.dupe(E, &.{
+                    .{ .key = "pass", .value = .{ .map = try a.dupe(E, &.{
+                        .{ .key = "txid", .value = .{ .bytes = try a.dupe(u8, &x.pass.txid) } },
+                        .{ .key = "envelope", .value = x.pass.envelope },
+                        .{ .key = "pointer", .value = .{ .cid = x.pass.pointer } },
+                        .{ .key = "blocks", .value = .{ .array = bs } },
+                        .{ .key = "version", .value = .{ .uint = x.version } },
+                        .{ .key = "status", .value = .{ .text = x.status } },
+                    }) } },
+                    .{ .key = "part", .value = try partValue(a, x.part) },
+                }) });
+            },
+        };
+    }
+    if (std.mem.eql(u8, op, "reject")) {
+        const t = v.getBytes("txid") orelse return error.BadFrame;
+        if (t.len != 32) return error.BadFrame;
+        const reason = v.getText("reason") orelse return error.BadFrame;
+        const st = v.getBytes("statement") orelse return error.BadFrame;
+        return switch (try module.rejectRecord(a, r, t[0..32].*, reason, try a.dupe(u8, &cv.cidOf(st)), st)) {
+            .refused => |x| refusedValue(a, x),
+            .ok => |p| okValue(a, .{ .map = try a.dupe(E, &.{
+                .{ .key = "pass", .value = .{ .map = try a.dupe(E, &.{.{ .key = "txid", .value = .{ .bytes = t } }}) } },
+                .{ .key = "part", .value = try partValue(a, p) },
+            }) }),
+        };
     }
     if (std.mem.eql(u8, op, "proof")) {
         const t = v.getBytes("txid") orelse return error.BadFrame;

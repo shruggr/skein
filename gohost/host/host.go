@@ -237,12 +237,6 @@ func (h *Host) start(ctx context.Context) error {
 		return fmt.Errorf("host: could not open %s (is another host running on this home?): %w", filepath.Join(c.Home, StoreDir), err)
 	}
 	h.st = st
-	// 2a. The chain service (every host has it): its memory loaded from the store's chain; its
-	// stored block 0 is read (or a new chain's written, of Config.Network) once the pool reaches the
-	// module (5b).
-	if h.svc, err = chain.New(chain.Config{Store: st, Network: chain.Network(c.Network), Log: h.log}); err != nil {
-		return err
-	}
 	// 3. The keys: the home's master key (made when absent), each instance's derived by the key name.
 	root, err := keys.MasterKeyFile(c.Home)
 	if err != nil {
@@ -255,6 +249,12 @@ func (h *Host) start(ctx context.Context) error {
 	// instance's first step).
 	h.rt = c.Runtime()
 	if h.eng, err = kernel.NewEngine(h.rt, kernelwasm.Bytes(), fuelwasm.Bytes()); err != nil {
+		return err
+	}
+	// 4a. The chain service (every host has it; kernel-app section 6: part of the host interface): the
+	// chain module on the same engine, its memory loaded from the store's chain; its stored block 0 is
+	// read (or a new chain's written, of Config.Network) at its start (5b).
+	if h.svc, err = chain.New(chain.Config{Store: st, Network: chain.Network(c.Network), Log: h.log, Runtime: h.rt}); err != nil {
 		return err
 	}
 	// WP-H9: the BRC-103/104 module on the same engine, its key work the instances' own keys.
@@ -281,10 +281,10 @@ func (h *Host) start(ctx context.Context) error {
 	if h.tool, err = tell.New(tell.Config{Store: st, Stopped: h.Stopped, Log: h.log}, services...); err != nil {
 		return err
 	}
-	// 5b. The chain module reached (a pooled kernel's skein_chain): a new chain's block 0 written, a
-	// stored chain's network compared with Config.Network (refused: nothing else is written), and the
-	// follow-on of every owed note a stop left written (plan-chain-module.md 5.2.8).
-	if err := h.svc.Start(ctx, h.p.Chain); err != nil {
+	// 5b. The chain started: a new chain's block 0 written, a stored chain's network compared with
+	// Config.Network (refused: nothing else is written), and the follow-on of every owed note a stop
+	// left written (plan-chain-module.md 5.2.8).
+	if err := h.svc.Start(ctx); err != nil {
 		return err
 	}
 	h.m = boot.New(boot.Config{Pool: h.p, Store: st, Keys: h.ks, Log: h.log, Booted: h.booted})
@@ -462,6 +462,9 @@ func (h *Host) close() error {
 	}
 	if h.au != nil {
 		errs = append(errs, h.au.Close())
+	}
+	if h.svc != nil {
+		errs = append(errs, h.svc.Close())
 	}
 	if h.rt != nil {
 		errs = append(errs, h.rt.Close())

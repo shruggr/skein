@@ -88,11 +88,13 @@ type world struct {
 func newWorld(t *testing.T, s store.Engine) *world {
 	w := &world{t: t, ctx: context.Background(), s: &failing{Engine: s}, c: chaintest.New(t)}
 	var err error
-	w.svc, err = chain.New(chain.Config{Store: w.s, Network: chain.Regtest})
+	eng := engine(t)
+	w.svc, err = chain.New(chain.Config{Store: w.s, Network: chain.Regtest, Runtime: eng.Runtime()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.p, err = pool.New(pool.Config{Engine: engine(t), Store: w.s, Chain: w.svc, Size: 4, // a blocked job takes one slot
+	t.Cleanup(func() { w.svc.Close() })
+	w.p, err = pool.New(pool.Config{Engine: eng, Store: w.s, Chain: w.svc, Size: 4, // a blocked job takes one slot
 		Stopped: w.isStopped})
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +104,7 @@ func newWorld(t *testing.T, s store.Engine) *world {
 		w.p.Close()
 	})
 	w.follower()
-	if err := w.svc.Start(w.ctx, w.p.Chain); err != nil {
+	if err := w.svc.Start(w.ctx); err != nil {
 		t.Fatal(err)
 	}
 	return w

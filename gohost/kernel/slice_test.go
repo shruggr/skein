@@ -3,8 +3,6 @@ package kernel
 import (
 	"bytes"
 	"context"
-	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/shruggr/skein/gohost/chain"
@@ -40,14 +38,13 @@ func lastStepKey(s store.Store) []byte {
 	return kvs[0].Key
 }
 
-// joinWriter: a writer that takes chain_part and commits it with its batch (the pool's join,
-// pool/join.go, in its smallest form); parts: every part it was given; before: called after the part
-// is added and before the batch's commit (a race made in the test).
+// joinWriter: a writer whose next batch carries the chain half of the CHECK its COMMIT follows
+// (Reply.Chain; the pool's join, pool/join.go, in its smallest form); halves: every half it carried;
+// before: called after the half is added and before the batch's commit (a race made in the test).
 type joinWriter struct {
 	store.Store
-	svc    *chain.Service
-	part   []byte
-	parts  [][]byte
+	half   *store.ChainPart
+	halves []store.ChainPart
 	before func()
 }
 
@@ -56,49 +53,48 @@ func (j *joinWriter) Step(st store.Step) error { return j.Store.(store.Condition
 
 func (j *joinWriter) Hold(rs ...store.Range) error { return j.Store.(store.Conditional).Hold(rs...) }
 
-// Chain: a chain part added to the open batch.
+// Chain: a chain half added to the open batch.
 func (j *joinWriter) Chain(p store.ChainPart) error { return j.Store.(store.Conditional).Chain(p) }
 
-func (j *joinWriter) ChainPart(b []byte) error {
-	j.part = append([]byte(nil), b...)
-	j.parts = append(j.parts, j.part)
-	return nil
-}
-
 func (j *joinWriter) Commit() error {
-	part := j.part
-	j.part = nil
-	if part == nil {
+	half := j.half
+	j.half = nil
+	if half == nil {
 		return j.Store.Commit()
 	}
-	cp, err := j.svc.Part(part)
-	if err != nil {
-		j.Store.Rollback()
-		return err
-	}
-	j.Store.(store.Conditional).Chain(cp)
+	j.halves = append(j.halves, *half)
+	j.Store.(store.Conditional).Chain(*half)
 	if j.before != nil {
 		j.before()
 	}
 	return j.Store.Commit()
 }
 
-// chainOn: a chain service on se (regtest), its module the embedded kernel's skein_chain on a kernel
-// of its own with nothing open (as the pool's Chain), started (block 0 written).
+// chainOn: a chain service on se (regtest), its module on the engine's runtime, started (block 0
+// written).
 func chainOn(t *testing.T, e *Engine, se store.Engine) *chain.Service {
 	t.Helper()
-	svc, err := chain.New(chain.Config{Store: se, Network: chain.Regtest})
+	svc, err := chain.New(chain.Config{Store: se, Network: chain.Regtest, Runtime: e.rt})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mk := newKernel(t, e)
-	mod := func(_ context.Context, frame []byte) ([]byte, error) {
-		return mk.Chain(frame, Peers{Chain: svc.Read, Source: sourcesOf(se)})
-	}
-	if err := svc.Start(context.Background(), mod); err != nil {
+	t.Cleanup(func() { svc.Close() })
+	if err := svc.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	return svc
+}
+
+// checked: a CHECK's READY and the chain half the host kept with it.
+type checked struct {
+	ready dagcbor.Raw
+	half  *store.ChainPart
+}
+
+// commitOn: COMMIT of c on k, its half carried by j's write (the join).
+func commitOn(k *Kernel, j *joinWriter, c checked) (Reply, error) {
+	j.half = c.half
+	return k.Commit(c.ready)
 }
 
 // bootTxstatus: instance h from the default image with the fixture app txstatus.
@@ -239,11 +235,10 @@ func againOf(t *testing.T, v any) string {
 }
 
 // The fixture app txstatus (kernel-zig/test/call/txstatus) through the embedded kernel: a submit's
-// CHECK runs chain.beef (the chain module in the kernel over the host's reads); its COMMIT records it
-// with the module and hands the part to the store (chain_part), written with the entry. A second
-// spend of an output, recorded before another instance's spend of it was written, loses the chain's
-// condition at its write (-3 → {again: {kind: "store"}}): nothing written, its transaction included,
-// the kernel still the writer; the CHECK again refuses with the module's ERR_SPENT. Two READYs checked at one tip reading different
+// CHECK runs kernel.beef (the chain's one host function, chain.check: the chain module run by the
+// host); the half it kept rides the COMMIT's write (the join). A second spend of an output, checked
+// before another instance's spend of it was written, loses the chain's condition at its write (-3 →
+// {again: {kind: "store"}}): nothing written, its transaction included, the kernel still the writer; the CHECK again refuses with the module's ERR_SPENT. Two READYs checked at one tip reading different
 // facts both commit (design 2b-2). The ping: the subscription the
 // handler stated admits it, the kernel reads the chain's fact and the route records it; the same
 // version again is 409 ERR_NOT_NEWER; a fact not subscribed to is 403 ERR_NOT_SUBSCRIBED; after a
@@ -264,16 +259,16 @@ func TestSubmitAndPing(t *testing.T) {
 			k := newKernel(t, e)
 			bootTxstatus(t, k, se, "ts")
 			bootTxstatus(t, k, se, "other")
-			peers := Peers{Notify: quiet.Notify, Source: sourcesOf(se), Chain: svc.Read}
+			peers := Peers{Notify: quiet.Notify, Source: sourcesOf(se), ChainCheck: func(v []byte) ([]byte, *store.ChainPart, error) { return svc.Check(ctx, v) }}
 			open := func(h string) *joinWriter {
 				w, _ := se.Writer(h)
-				j := &joinWriter{Store: w, svc: svc}
+				j := &joinWriter{Store: w}
 				if err := k.Open(j, peers); err != nil {
 					t.Fatal(err)
 				}
 				return j
 			}
-			check2 := func(k *Kernel, arrival any) dagcbor.Raw {
+			check2 := func(k *Kernel, arrival any) checked {
 				t.Helper()
 				r, err := k.Check(arrival)
 				if err != nil {
@@ -283,31 +278,20 @@ func TestSubmitAndPing(t *testing.T) {
 				if fs["ready"] == nil {
 					t.Fatalf("not ready: %v %q", asMap(t, ok(t)(r, nil)), r.Error)
 				}
-				return fs["ready"]
+				return checked{fs["ready"], r.Chain}
 			}
-			check := func(arrival any) dagcbor.Raw {
-				t.Helper()
-				r, err := k.Check(arrival)
-				if err != nil {
-					t.Fatal(err)
-				}
-				fs, _ := dagcbor.Fields(r.OK)
-				if fs["ready"] == nil {
-					t.Fatalf("not ready: %v %q", asMap(t, ok(t)(r, nil)), r.Error)
-				}
-				return fs["ready"]
-			}
+			check := func(arrival any) checked { t.Helper(); return check2(k, arrival) }
 			tipOf := func(h string) []byte {
 				v, _ := se.View(h)
 				defer v.Close()
 				return lastStepKey(v)
 			}
-			// a checked on another instance (its own kernel, k2); b checked on ts. b's COMMIT records it
-			// with the module (the output unspent as it reads), and before its write lands a is written
-			// by the other instance: b's write loses the chain's condition (-3 → again, kind store).
+			// a checked on another instance (its own kernel, k2); b checked on ts: its half read the
+			// output unspent. Before b's write lands a is written by the other instance: b's write loses
+			// the chain's condition (-3 → again, kind store).
 			k2 := newKernel(t, e)
 			wo, _ := se.Writer("other")
-			jo := &joinWriter{Store: wo, svc: svc}
+			jo := &joinWriter{Store: wo}
 			if err := k2.Open(jo, peers); err != nil {
 				t.Fatal(err)
 			}
@@ -317,11 +301,11 @@ func TestSubmitAndPing(t *testing.T) {
 			tip := tipOf("ts")
 			j.before = func() {
 				j.before = nil
-				if ca := asMap(t, ok(t)(k2.Commit(ra))); ca["committed"] == nil || len(jo.parts) != 1 {
-					t.Fatalf("%v %d", ca, len(jo.parts))
+				if ca := asMap(t, ok(t)(commitOn(k2, jo, ra))); ca["committed"] == nil || len(jo.halves) != 1 {
+					t.Fatalf("%v %d", ca, len(jo.halves))
 				}
 			}
-			if kind := againOf(t, ok(t)(k.Commit(rb))); kind != "store" {
+			if kind := againOf(t, ok(t)(commitOn(k, j, rb))); kind != "store" {
 				t.Fatalf("again %q", kind)
 			}
 			k2.Close()
@@ -333,9 +317,13 @@ func TestSubmitAndPing(t *testing.T) {
 				t.Fatal("the lost commit's transaction was written")
 			}
 			v.Close()
-			// The part a's COMMIT handed over named a's status fact.
-			if got, _ := dagcbor.Map(jo.parts[0]); got == nil || !strings.Contains(fmt.Sprint(got["writes"]), chain.TxName(*a.TxID())) {
-				t.Fatalf("a's part: %v", got)
+			// The half a's COMMIT carried wrote a's status fact.
+			writesA := false
+			for _, kv := range jo.halves[0].Puts {
+				writesA = writesA || bytes.HasPrefix(kv.Key, store.FactPrefix(chain.TxName(*a.TxID()), true))
+			}
+			if !writesA {
+				t.Fatalf("a's half: %+v", jo.halves[0])
 			}
 			if st, err := svc.Status(ctx, *b.TxID()); err != nil || st != nil {
 				t.Fatalf("the chain holds the loser: %+v %v", st, err)
@@ -351,11 +339,11 @@ func TestSubmitAndPing(t *testing.T) {
 			// Two READYs checked at one tip, reading different facts (two transactions): both written,
 			// neither sent back (design 2b-2: a commit between a check and its COMMIT is no condition).
 			rd, rx := check(post("/txstatus/submit", bd, 4)), check(post("/txstatus/submit", bx, 5))
-			if cd := asMap(t, ok(t)(k.Commit(rd))); cd["committed"] == nil {
+			if cd := asMap(t, ok(t)(commitOn(k, j, rd))); cd["committed"] == nil {
 				t.Fatalf("%v", cd)
 			}
 			tip = tipOf("ts")
-			if cx := asMap(t, ok(t)(k.Commit(rx))); cx["committed"] == nil || bytes.Equal(tipOf("ts"), tip) {
+			if cx := asMap(t, ok(t)(commitOn(k, j, rx))); cx["committed"] == nil || bytes.Equal(tipOf("ts"), tip) {
 				t.Fatalf("%v", cx)
 			}
 			runDue(t, k, 0)

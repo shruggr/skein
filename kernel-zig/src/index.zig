@@ -1,4 +1,4 @@
-// The kernel's index (issue #30; format 29, plan-facts-index R-c): ORDERED KEYS the store keeps
+// The kernel's index (issue #30; format 30, plan-facts-index R-c): ORDERED KEYS the store keeps
 // beside its blocks — the index operations of the storage interface (Backend: keyGet,
 // keyRange, keyPut; each engine does them its own way). Each query shape the scheduler asks is its
 // own map, a one-byte tag before the map's key, so that the question is a lookup, a range or a
@@ -18,7 +18,7 @@
 //                                                                is one block; heads, grants, routes,
 //                                                                subscriptions are facts like any:
 //                                                                no other map)
-//   m meta      "format"                   → 29                  (this index's format)
+//   m meta      "format"                   → 30                  (this index's format)
 //
 // Every map is a function of the steps: two stores that settled the same steps hold the same keys.
 //
@@ -72,12 +72,6 @@ pub const Backend = struct {
         /// `v ‖ name ‖ 0 ‖ version` → the record's CID as dag-cbor); its blocks hold the records.
         /// A backend with no other source (a source's own) answers null.
         source: *const fn (ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) anyerror!?Backend,
-        /// The chain module's part of the open batch (plan-chain-module.md 5.2.4-5: its fact writes, the
-        /// blocks, what it relied on; dag-cbor, chain_peer.zig), committed with it into the chain area.
-        /// Only a batch that settles an admitting step (COMMIT's, `kernel.commit`) carries one. The batch's commit then answers
-        /// error.ConditionLost when a condition of it no longer holds (the chain's, or the host's on
-        /// another source's keys a check read): nothing written. A read-only backend refuses it.
-        chainPart: *const fn (ctx: *anyopaque, part: []const u8) anyerror!void,
     };
 };
 
@@ -103,11 +97,11 @@ pub const Map = enum(u8) {
 /// The store format this kernel writes (see the header): the maps `v`, `m`; every
 /// step settled by the store — {parent?, tick, thread, facts, ended, client?, kernel} — stated under
 /// `kernel/step` and `kernel/thread/<T>` at its version (tick, 0), its facts at (tick, 1, 2, …) — the
-/// commit step's `kernel/request`, `kernel/unique`, `kernel/taken`, a wait's `kernel/await/<S>`, a
-/// head's `kernel/head/<name>` (an app's files git trees at heads `<app>/<head>`); no pointer (an
+/// commit step's `kernel/request`, `kernel/unique`, `kernel/taken`, `kernel/chain/tx/<txid>` (format 30:
+/// the follow fact; door.tx with the status), a wait's `kernel/await/<S>`, a head's `kernel/head/<name>` (an app's files git trees at heads `<app>/<head>`); no pointer (an
 /// instance is its settled steps). A store in any other format is refused (OLD_FORMAT_REFUSAL); the
 /// history of the formats is in the repository's log.
-pub const FORMAT: i64 = 29;
+pub const FORMAT: i64 = 30;
 
 /// Why a store in another format than FORMAT is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";
@@ -118,7 +112,7 @@ pub const Index = struct {
     read_only: bool,
     /// Scratch for reads (reset at each commit and rollback).
     arena: std.heap.ArenaAllocator,
-    /// The write's own: its step and its chain part (reset at each commit and rollback).
+    /// The write's own: its step (reset at each commit and rollback).
     ov_arena: std.heap.ArenaAllocator,
     /// The step the write settles (dag-cbor, in ov_arena), handed to the store with the commit;
     /// null: none.
@@ -129,9 +123,6 @@ pub const Index = struct {
     formatted: bool = false,
     /// The store is in another format than FORMAT (refused, unread).
     old_format: bool = false,
-    /// The chain module's part of this write (dag-cbor, in ov_arena), handed to the batch at the
-    /// commit; null: none.
-    chain_part: ?[]const u8 = null,
 
     pub fn init(gpa: std.mem.Allocator, backend: Backend, read_only: bool) !*Index {
         const ix = try gpa.create(Index);
@@ -210,23 +201,10 @@ pub const Index = struct {
         const first = ix.step != null and !ix.formatted;
         try ix.ensureBatch();
         if (first) try b.vt.keyPut(b.ctx, try fullKey(s, .meta, "format"), try cbor.encode(s, cbor.int(FORMAT)));
-        // The chain module's part of this write, handed to the batch: only the write of an
-        // admitting step (COMMIT's) carries one.
-        if (ix.chain_part) |p| {
-            if (!try ix.admits(s)) return error.PartWithoutAdmission;
-            try b.vt.chainPart(b.ctx, p);
-        }
         ix.batch = false;
         try b.vt.commit(b.ctx, ix.step);
         if (first) ix.formatted = true;
         ix.resetWrite();
-    }
-
-    /// The write settles an admitting step: its kernel part's method is `kernel.commit`.
-    fn admits(ix: *Index, a: std.mem.Allocator) !bool {
-        const st = cbor.decode(a, ix.step orelse return false) catch return error.BadStep;
-        const k = try ix.blockValue(a, Value.cidOf(st.get("kernel")) orelse return error.BadStep);
-        return std.mem.eql(u8, Value.str(k.get("method")) orelse "", "kernel.commit");
     }
 
     /// Nothing of the write is written: the batch dropped, the step and the position back to the last
@@ -238,7 +216,6 @@ pub const Index = struct {
     }
 
     fn resetWrite(ix: *Index) void {
-        ix.chain_part = null;
         ix.step = null;
         _ = ix.ov_arena.reset(.retain_capacity);
         ix.resetScratch();
@@ -451,7 +428,6 @@ pub const Index = struct {
         .reload = reloadFn,
         .events = eventsFn,
         .sourceEvents = sourceEventsFn,
-        .chainPart = chainPartFn,
     };
 
     /// Part B: the step the write settles (store.zig stepPut) — {thread, facts, ended, client?,
@@ -470,13 +446,6 @@ pub const Index = struct {
 
     fn eventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror![]storem.EventRow {
         return self(ctx).eventsRead(a, q);
-    }
-
-    fn chainPartFn(ctx: *anyopaque, part: []const u8) anyerror!void {
-        const ix = self(ctx);
-        if (ix.read_only) return error.ReadOnly;
-        if (ix.chain_part != null) return error.OnePartPerWrite;
-        ix.chain_part = try ix.ov_arena.allocator().dupe(u8, part);
     }
 
     fn sourceEventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror!?[]storem.SourceRow {

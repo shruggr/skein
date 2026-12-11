@@ -38,7 +38,7 @@ func (c *call) peers() kernel.Peers {
 		ps.Wallet = func(frame []byte) ([]byte, error) { return p.cfg.Wallet(c.ctx, c.handle, frame), nil }
 	}
 	if p.cfg.Chain != nil {
-		ps.Chain = p.cfg.Chain.Read
+		ps.ChainCheck = func(v []byte) ([]byte, *store.ChainPart, error) { return p.cfg.Chain.Check(c.ctx, v) }
 	}
 	ps.Source = p.source
 	ps.Notify = func(op string, v []byte) {
@@ -216,10 +216,10 @@ func (w *Writer) commitAll(arrival any, checked kernel.Reply) (Committed, error)
 	if err != nil {
 		return Committed{}, err
 	}
-	reads := checked.Reads
+	reads, half := checked.Reads, checked.Chain
 	var out Committed
 	for {
-		r, err := w.commit(ready, reads)
+		r, err := w.commit(ready, reads, half)
 		if err != nil {
 			return Committed{}, err
 		}
@@ -244,7 +244,7 @@ func (w *Writer) commitAll(arrival any, checked kernel.Reply) (Committed, error)
 			out.Reply = ck
 			return out, nil // refused (or a read row): the truth
 		}
-		reads = ck.Reads
+		reads, half = ck.Reads, ck.Chain
 	}
 }
 
@@ -269,16 +269,16 @@ func again(r kernel.Reply) bool {
 	return err == nil && fs["again"] != nil
 }
 
-// commit: one COMMIT of ready, reads the conditions of its write; ERR_NOT_APPENDED an
-// ErrNotAppended — the writer made fresh.
-func (w *Writer) commit(ready dagcbor.Raw, reads []store.Range) (kernel.Reply, error) {
+// commit: one COMMIT of ready, reads the conditions of its write and half (the CHECK's chain half)
+// carried by it; ERR_NOT_APPENDED an ErrNotAppended — the writer made fresh.
+func (w *Writer) commit(ready dagcbor.Raw, reads []store.Range, half *store.ChainPart) (kernel.Reply, error) {
 	c := w.c
 	if c.reopen == nil {
 		return kernel.Reply{}, errors.New("pool: Commit on a writer that cannot reopen")
 	}
-	c.join.reads, c.join.admitting = reads, true
+	c.join.reads, c.join.half, c.join.admitting = reads, half, true
 	r, err := c.frame(false, func() (kernel.Reply, error) { return c.k.Commit(ready) })
-	c.join.reads, c.join.admitting = nil, false
+	c.join.reads, c.join.half, c.join.admitting = nil, nil, false
 	if err != nil {
 		return kernel.Reply{}, err
 	}

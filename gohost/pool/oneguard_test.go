@@ -705,23 +705,20 @@ func TestInterleavedHandlersOnce(t *testing.T) {
 	})
 }
 
-// countingChain: the chain service, the checks that passed chain.beef counted (each tells the host
-// its passes once: the module's `verified` read).
+// countingChain: the chain service, its one host function's calls counted (kernel.beef's chain.check).
 type countingChain struct {
 	Chain
 	asked atomic.Int32
 }
 
-func (c *countingChain) Read(view func() (store.View, error), v []byte) ([]byte, error) {
-	if m, err := dagcbor.Map(v); err == nil && m["op"] == "verified" {
-		c.asked.Add(1)
-	}
-	return c.Chain.Read(view, v)
+func (c *countingChain) Check(ctx context.Context, v []byte) ([]byte, *store.ChainPart, error) {
+	c.asked.Add(1)
+	return c.Chain.Check(ctx, v)
 }
 
 // 2b-2 and P6 (kernel-app stage 4): another writer's COMMIT alone does NOT run the check again. Two
 // submits of two transactions on one instance, each checked on its own writer at the same state (two
-// checks ran chain.beef); the second written after the first, at once — no rerun, no third check;
+// checks ran kernel.beef); the second written after the first, at once — no rerun, no third check;
 // both on the chain.
 func TestGuardNoCheckAgain(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {

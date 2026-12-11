@@ -626,8 +626,8 @@ func TestCommitMinedOnHeldProofReliesOnItsHeader(t *testing.T) {
 			t.Fatalf("g's proof is not held: %v", err)
 		}
 		e.wantStatus(g, "")
-		x := e.check("b", beefOf(t, g))
 		e.sw.noted()
+		x := e.check("b", beefOf(t, g)) // its half handed back with the check, riding the save
 		e.st.saveOnce("b", func() {
 			_, _, parts := e.sw.noted()
 			if len(parts) != 1 || !slices.Contains(parts[0], chain.TxName(*g.TxID())) {
@@ -705,9 +705,9 @@ func TestPartBeforeHeaderNeverLeavesProvenPending(t *testing.T) {
 
 // The reorg's guarantee: a header write states only headers; a save that marks a transaction mined
 // relies on its header, so it lands before the header write — and the follow-on sends it back — or
-// not at all (its part made before the header write, saved after: the store refuses it, one rerun);
-// a part made after the header write reads the chain as it stands and never says mined under the
-// replaced header.
+// not at all (its half made at the CHECK, before the header write, saved after: the store refuses it,
+// one rerun, and the CHECK again reads the chain as it stands and never says mined under the replaced
+// header).
 func TestReorgRevertsCommitLandedDuringIt(t *testing.T) {
 	for _, when := range []string{"before the header write", "part before, save after", "between the write and its follow-on"} {
 		t.Run(when, func(t *testing.T) {
@@ -758,19 +758,13 @@ func TestReorgRevertsCommitLandedDuringIt(t *testing.T) {
 						t.Fatalf("a save before the header write: %d reruns", r.c.Reruns)
 					}
 					e.wantReorged(g)
-				case "part before, save after":
+				default:
+					// The half was made at the CHECK, before the header write; its save, after it,
+					// relies on the replaced header: refused, one rerun, and the CHECK again, from the
+					// chain as it stands, refuses g's BUMP (its root is no header of ours now).
 					wantRefusal(t, r, err, "ERR_BEEF")
 					if r.c.Reruns != 1 {
 						t.Fatalf("a save after the header write: %d reruns, want 1", r.c.Reruns)
-					}
-					e.wantStatus(g, "")
-				default:
-					// The part made after the header write, from the chain as it stands: g's BUMP proves
-					// nothing on our chain now and its BEEF carries no parent (go-sdk stops at a proven
-					// transaction), so the module refuses it at COMMIT (ERR_HELD); no store race.
-					wantRefusal(t, r, err, "ERR_HELD")
-					if r.c.Reruns != 0 {
-						t.Fatalf("%d reruns", r.c.Reruns)
 					}
 					e.wantStatus(g, "")
 				}

@@ -10,6 +10,10 @@
 // `zig build auth --release` → zig-out/auth/skein-auth.wasm: WP-Z1, skein's first library module
 // (BRC-103/104; src/auth_module.zig), a wasm a host loads beside the kernel (gohost/authwasm).
 //
+// `zig build chain --release` → zig-out/chain/skein-chain.wasm: the chain module (kernel-app section 6;
+// src/chain_module.zig over chain_methods.zig and the SDK's chain module), part of the host interface:
+// the host runs it (gohost/chainwasm), never the kernel.
+//
 // The tests' engine is wasmtime's C API (engine_wasmtime.zig), linked into the test binary only: the
 // release, not vendored. Its directory comes from -Dwasmtime=<dir> or $WASMTIME_C_API, default
 // ~/.local/wasmtime-c-api/wasmtime-v49.0.1-<arch>-<os>-c-api for the machine building
@@ -17,8 +21,8 @@
 // in memory (runtime_test.zig, index_test.zig).
 //
 // The codecs (cid, cbor, mst, secp) are the SDK's (shruggr/skein-sdk, a Zig package dependency by
-// URL+hash in build.zig.zon, #75; with -Dwallet=false). The kernel links the SDK's chain module
-// (plan-chain-module.md 5.0, Q-A): the chain's checking and stating run inside the kernel. scripts/sdk-local.sh overrides the SDK with a sibling checkout for development.
+// URL+hash in build.zig.zon, #75; with -Dwallet=false). The kernel links the SDK's chain codecs (a BEEF
+// recognised, a proof checked); the chain's checking and stating are the chain module's. scripts/sdk-local.sh overrides the SDK with a sibling checkout for development.
 const std = @import("std");
 
 /// The wasmtime C API release the kernel is built against (scripts/wasmtime-c-api.sh fetches it).
@@ -35,6 +39,9 @@ pub fn build(b: *std.Build) void {
     const auth = authModule(b, wasm_target, optimize);
     sdkImports(b, auth.artifact.root_module, wasm_target, optimize);
     b.step("auth", "the BRC-103/104 library module (WP-Z1): zig-out/auth/skein-auth.wasm").dependOn(&auth.step);
+    const chain = chainModule(b, wasm_target, optimize);
+    sdkImports(b, chain.artifact.root_module, wasm_target, optimize);
+    b.step("chain", "the chain module the host runs (kernel-app section 6): zig-out/chain/skein-chain.wasm").dependOn(&chain.step);
     const fuel = fuelModule(b, wasm_target);
     b.step("fuel", "the fuel compiler (kernel-app fuel stage): zig-out/fuel/skein-fuel.wasm").dependOn(&fuel.step);
     // The compiler's name as a constant the kernel imports (`fuel_compiler`): its first step declares it.
@@ -42,6 +49,7 @@ pub fn build(b: *std.Build) void {
     kernel.artifact.root_module.addAnonymousImport("fuel_compiler", .{ .root_source_file = fuel_name });
     b.getInstallStep().dependOn(&kernel.step);
     b.getInstallStep().dependOn(&auth.step);
+    b.getInstallStep().dependOn(&chain.step);
     b.getInstallStep().dependOn(&fuel.step);
     if (target.result.cpu.arch.isWasm()) return;
 
@@ -103,6 +111,23 @@ fn authModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     exe.entry = .disabled;
     exe.rdynamic = true;
     return b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "auth" } } });
+}
+
+/// The chain module (kernel-app section 6; src/chain_module.zig over chain_methods.zig) →
+/// zig-out/chain/skein-chain.wasm. `zig build chain --release`, as the kernel: a plain build is Debug.
+fn chainModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.InstallArtifact {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/chain_module.zig"),
+        .target = target,
+        .optimize = optimize,
+        .single_threaded = true,
+        .strip = true,
+    });
+    const exe = b.addExecutable(.{ .name = "skein-chain", .root_module = mod, .use_llvm = true, .use_lld = true });
+    exe.entry = .disabled;
+    exe.rdynamic = true;
+    exe.stack_size = 8 << 20;
+    return b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "chain" } } });
 }
 
 /// The fuel compiler (kernel-app fuel stage; src/fuel_module.zig, over wasm_fuel.zig) →

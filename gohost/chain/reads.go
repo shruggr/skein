@@ -12,9 +12,9 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// Read: the module's reads (plan-chain-module.md 5.2.0; kernel-zig/src/chain_peer.zig): a dag-cbor
+// Read: the module's reads (plan-chain-module.md 5.2.0; kernel-zig/src/chain_methods.zig): a dag-cbor
 // request {op, …} → its answer. `header` and `tip` from memory; `latest`, `under` and `get` from the
-// one chain view the kernel opened at the frame's first chain read (view; closed when the export
+// one chain view of the module's call (view: opened at its first read, closed when the call
 // returns); `validated` and `verified` the host's validated set (Q-F: only ever a reason to skip
 // running scripts again, never a fact). None of these reads is a Range: the module states what it
 // relied on itself.

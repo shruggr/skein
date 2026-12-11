@@ -59,9 +59,8 @@ type Config struct {
 	// Wallet answers the kernel's `wallet` request — its door's one key question for a brc104
 	// request, getPublicKey (keys.Keys.PublicKey, Q-P6). Nil: "this host answers no wallet".
 	Wallet func(ctx context.Context, handle string, frame []byte) []byte
-	// Chain: the host's half of the chain — the chain module's reads (the kernel's `chain`
-	// request), and the conversion of a COMMIT's chain part (skein_store.chain_part). Nil: "this host
-	// answers no chain", and a batch carrying a chain part is not written.
+	// Chain: the host's half of the chain — its one host function, `chain.check` (the kernel's
+	// request of that name). Nil: "this host answers no chain".
 	Chain Chain
 	// Log: `say` lines (Debug), discards (Warn). Nil: slog.Default().
 	Log *slog.Logger
@@ -73,13 +72,13 @@ type Config struct {
 	Stopped func(handle string) bool
 }
 
-// Chain: the host's half of the chain as the pool reaches it (plan-chain-module.md 5.0).
+// Chain: the host's half of the chain as the pool reaches it (kernel-app section 6; chain.Service).
 type Chain interface {
-	// Read: one of the chain module's reads (kernel.Peers.Chain), on the requesting kernel's
-	// goroutine while it waits, over the export's one chain view (view). It must not call the pool.
-	Read(view func() (store.View, error), v []byte) ([]byte, error)
-	// Part: a COMMIT's chain part (the module's recording, dag-cbor) as the store's conditions.
-	Part(b []byte) (store.ChainPart, error)
+	// Check: the chain's one host function (kernel.Peers.ChainCheck), on the requesting kernel's
+	// goroutine while it waits: a dag-cbor {beef} or {reject} → {pass} | {refused}; with a pass, the
+	// chain's whole half as the store's conditions (it rides the write of the step the call belongs
+	// to: the join). It must not call the pool.
+	Check(ctx context.Context, v []byte) ([]byte, *store.ChainPart, error)
 }
 
 // Stats: the pool's counters now.
@@ -304,30 +303,6 @@ func (p *Pool) Due(ctx context.Context, handle string, thread cid.Cid, at time.T
 		var err error
 		out, err = c.due(thread, at, false)
 		c.followOn()
-		return err
-	})
-	return out, err
-}
-
-// Chain: skein_chain — one of the chain module's public methods (plan-chain-module.md 5.0) — on a
-// borrowed kernel with nothing open: a slot, a kernel from the idle stack (or a new one), the call,
-// the kernel given back, as every call. No handle, no queue: the module keeps nothing between calls
-// and writes nothing; its caller commits what it decided (chain.Service). fn must not be called from
-// inside another pool call.
-func (p *Pool) Chain(ctx context.Context, frame []byte) ([]byte, error) {
-	if err := p.enter(); err != nil {
-		return nil, err
-	}
-	defer p.running.Done()
-	if err := p.takeSlot(ctx); err != nil {
-		return nil, err
-	}
-	defer p.freeSlot()
-	var out []byte
-	none := func(*call) error { return nil }
-	err := p.with(ctx, "", false, none, func(c *call) error {
-		b, err := c.k.Chain(frame, c.peers())
-		out = b
 		return err
 	})
 	return out, err

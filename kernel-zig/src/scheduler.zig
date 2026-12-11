@@ -24,11 +24,16 @@
 //                   again. The admitting step leaves its thread due: its next step is the host's
 //                   due call for it, at that call's time.
 //
-// The chain (plan-chain-module.md): never an app in an instance. Its checking and stating is the SDK's
-// chain module, linked in: a submit is an ordinary row whose checks include `chain.beef` (the BEEF
-// proven at CHECK); its COMMIT records it — the chain's part carried by the admitting step's write. A
-// rejection is the kernel operation `reject`, honoured only in the chain instance (handle `chain`). Every event row is
-// a ping route: the host's word only wakes it; the kernel's own check reads the fact from its source.
+// The chain (kernel-app section 6): part of the host interface, never an app in an instance. The
+// kernel hands a BEEF to the chain through ONE host function, `chain.check` (chainSubmit): the chain
+// (the SDK's chain module, run by the host) validates it, works out its whole half — the records it
+// would write and the versions it read — keeps the half with the call and answers pass or refuse at
+// once, writing and reserving nothing. The half rides the write of the step that carries the call (a
+// route's `kernel.beef` check: the admitting step), its reads that write's conditions. That step
+// states the instance's follow fact, `kernel/chain/tx/<txid hex>`: submitting is following. A
+// rejection is the kernel operation `reject`, honoured only in the chain instance (handle `chain`),
+// through the same host function. Every event row is a ping route: the host's word only wakes it; the
+// kernel's own check reads the fact from its source.
 //
 // Design 2e and stage S2: every step is a fact — one per write, handed to the store, which settles
 // it at the commit (Part B: {parent?, tick, thread, facts, ended, client?, kernel: <this kernel's
@@ -69,7 +74,6 @@
 // head only in its write scope (an app's `<app>/…`, the kernel stating it for the app), and
 // everything else is a request at a kernel row, taken by the kernel itself.
 const std = @import("std");
-const chain_peer = @import("chain_peer.zig");
 const chainlib = @import("chain");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -125,10 +129,14 @@ pub fn callFuelLimit(defaults: ?Value) u64 {
 /// How deep in-VM calls may nest.
 const MAX_CALL_DEPTH = 8;
 
-/// The chain module's built-in check (plan-chain-module.md 5.1 D69): `chain.beef`, a request whose
-/// whole body is a BEEF (the module's transaction check, in the kernel). A rejection is the kernel
-/// operation `reject` (plan-chain-instance.md section 11: rejectHere, rejectCheck).
-pub const BEEF_CHECK = "chain.beef";
+/// The kernel's BEEF check (kernel-app section 6): `kernel.beef`, a request whose whole body is a BEEF,
+/// handed to the chain (chainSubmit). A rejection is the kernel operation `reject`
+/// (plan-chain-instance.md section 11: rejectHere, rejectCheck).
+pub const BEEF_CHECK = "kernel.beef";
+/// What `kernel.beef` refuses before the chain is asked: a package that is not a request, a body
+/// that is not a BEEF (the request's shape is the kernel's to check).
+pub const NOT_A_REQUEST = "not a request: kernel.beef takes a request whose whole body is a BEEF";
+pub const NOT_A_BEEF_BODY = "the body is not a BEEF (kernel.beef takes a request whose whole body is a BEEF)";
 /// A call's result (its stdout) may be this big: a listing, a page of the log.
 const CALL_OUTPUT_LIMIT = 64 << 20;
 
@@ -157,10 +165,13 @@ pub const Peers = struct {
     /// 0.9.1: a monotonic clock (ns), read around a step only for the duration on its log line —
     /// never into a step record, a record, an event, the in-step clock or anything a replay reads.
     now_ns: ?*const fn (ctx: *anyopaque) u64 = null,
-    /// The chain module's reads (chain_peer.zig): a dag-cbor request → the host's answer, or its
-    /// failure text. Absent: this host has no chain.
-    chain: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!chain_peer.Answer = null,
+    /// The chain's one host function, `chain.check` (kernel-app section 6; chainSubmit): a dag-cbor
+    /// request → the host's answer, or its failure text. Absent: this host has no chain.
+    chain_check: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!PeerAnswer = null,
 };
+
+/// A peer's answer: the dag-cbor bytes, or the text it failed with.
+pub const PeerAnswer = union(enum) { answer: []const u8, failed: []const u8 };
 
 /// A log entry the processing of which drives a step.
 /// What a thread carries step to step (kernel-app stage 4), each a link its steps' kernel parts hold
@@ -450,8 +461,9 @@ pub const Runtime = struct {
         ran: std.array_list.Managed(Value),
         blocks: std.StringArrayHashMapUnmanaged(?[]const u8) = .empty,
         fuel: u64 = 0,
-        /// What `chain.beef` proved — the BEEF's pointer record (in `blocks`, with the transactions
-        /// and nodes it was taken apart into) and its subject's txid. Only the kernel's check sets it.
+        /// What `kernel.beef` proved — the BEEF's pointer record (in `blocks`, with the transactions
+        /// and nodes it was taken apart into), its subject's txid, and the subject's status after the
+        /// chain's half (its version and word). Only the kernel's check sets it.
         tx: ?Tx = null,
         /// The chain slice: what a ping read (only the kernel's own ping check sets it).
         read: ?Read = null,
@@ -462,9 +474,11 @@ pub const Runtime = struct {
         sign: ?[]const u8 = null,
     };
 
-    /// The transaction a COMMIT names (READY.tx, door.tx): its BEEF's pointer record CID (dag-cbor)
-    /// and its txid (32 bytes, display order: their hex is the txid as the chain's facts name it).
-    const Tx = struct { beef: []const u8, txid: []const u8 };
+    /// The transaction a COMMIT names (READY.tx, door.tx): its BEEF's pointer record CID (dag-cbor),
+    /// its txid (32 bytes, display order: their hex is the txid as the chain's facts name it), and its
+    /// status as the chain's pass gave it — the version of its `chain/tx/<txid>` fact and the word —
+    /// the follow fact's first content (followStatement).
+    const Tx = struct { beef: []const u8, txid: []const u8, version: u64, status: []const u8 };
 
     /// What a ping read (READY.read, door.read): the source, the fact's name, its version (opaque
     /// bytes, newer sorts after) and its record's CID.
@@ -649,7 +663,7 @@ pub const Runtime = struct {
                         .verdict => |v| verdict = v,
                     }
                 } else if (std.mem.eql(u8, op, "reject")) {
-                    if (try rt.rejectCheck(a, g, rec.get("payload").?)) |x| return .{ .refused = .{ .status = x.status, .code = x.code, .reason = x.reason, .principal = principal } };
+                    if (try rt.rejectCheck(a, g, rec)) |x| return .{ .refused = .{ .status = x.status, .code = x.code, .reason = x.reason, .principal = principal } };
                 } else if (try kernelOpProblem(a, store, op, rec.get("payload").?, principal, row)) |why|
                     return .{ .refused = .{ .status = 400, .code = "ERR_KERNEL_OP", .reason = why, .principal = principal } };
             }
@@ -695,7 +709,7 @@ pub const Runtime = struct {
     /// scheme?, base? (K2-3, absent when 0), checks, passed (what each check passed on, in row order;
     /// a kernel check's null), request? | event? (the package as the checks
     /// handed it back, when they rewrote it), blocks: [{cid, bytes?}], tx? ({beef: <the BEEF's pointer
-    /// record CID>, txid: bytes(32)}, what chain.beef proved), read? (a ping's: {source, name,
+    /// record CID>, txid: bytes(32), version, status}, what kernel.beef proved), read? (a ping's: {source, name,
     /// version, cid}), relied? (the fact rows the checks read of other sources), sign? (design 6: a
     /// `/kernel/sign` answer's verdict), fuel}. What
     /// the check read of the instance is not in it: the
@@ -737,7 +751,7 @@ pub const Runtime = struct {
     /// a function of an app's program, run as a call in the deterministic profile — its clock the
     /// arrival's time, its random seeded by the arrival record's CID, nothing written. It answers {refuse: {status, code?, reason}} or
     /// {pass: <value> | null}, the value handed on to the handler (`passed`, in row order) as
-    /// opaque data. Null: passed on (`pkg` updated); else the refusal. The kernel's own chain.beef
+    /// opaque data. Null: passed on (`pkg` updated); else the refusal. The kernel's own kernel.beef
     /// passes null.
     fn runCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Self, rows: []const dispatch.Row, name: []const u8, row: dispatch.Row, pkg: *Pkg, seed: []const u8, at: i64) !?Refusal {
         try pkg.ran.append(cbor.string(name));
@@ -763,58 +777,58 @@ pub const Runtime = struct {
         return null;
     }
 
-    /// The blocks a COMMIT's chain recording reads its pointer record and transactions from: READY's
-    /// (the check's, not yet written), the instance's, the chain area's.
-    const PendingBlocks = struct {
-        pending: *const std.StringHashMap([]const u8),
-        store: Store,
-        reads: *chain_peer.Reads,
-
-        fn blocks(b: *PendingBlocks) chainlib.read.Blocks {
-            return .{ .ptr = b, .getFn = get };
-        }
-        fn get(ptr: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]const u8 {
-            const b: *PendingBlocks = @ptrCast(@alignCast(ptr));
-            if (b.pending.get(cid)) |x| return x;
-            if (try b.store.bytes(a, cid)) |x| return x;
-            return b.reads.reader().get(a, cid);
-        }
-    };
-
-    /// The chain's recording at a COMMIT: the BEEF's (`tx`, module.recordBeef) or the rejection's
-    /// (`kernel.reject`, module.rejectRecord: the statement is the request record as received, `rc`,
-    /// with its signature).
-    fn chainRecord(rt: *Runtime, a: std.mem.Allocator, r: chainlib.read.Reader, bs: *PendingBlocks, tx: ?Tx, rec: Value, rc: []const u8) !chainlib.module.PartOut {
-        _ = rt;
-        if (tx) |t| return switch (try chainlib.module.recordBeef(a, r, t.beef, bs.blocks())) {
-            .refused => |x| .{ .refused = x },
-            .ok => |x| .{ .ok = x.part },
-        };
-        const body = switch (try rejectBody(a, rec.get("payload").?)) {
-            .bad => |why| return .{ .refused = .{ .status = 400, .code = "ERR_BAD_REQUEST", .reason = why } },
-            .ok => |b| b,
-        };
-        return chainlib.module.rejectRecord(a, r, body.txid, body.reason, rc, try cbor.encode(a, rec));
-    }
-
-    /// {beef: <cid>, txid: bytes}.
+    /// {beef: <cid>, txid: bytes, version, status}.
     fn txValue(a: std.mem.Allocator, t: Tx) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("beef", cbor.cidv(t.beef));
         try m.put("txid", .{ .bytes = t.txid });
+        try m.put("version", cbor.int(t.version));
+        try m.put("status", cbor.string(t.status));
         return m.value();
     }
 
-    /// The chain module's built-in check (plan-chain-module.md 5.2.3), run in the kernel over the
-    /// chain's reads (chain_peer.zig); a check writes nothing, and nothing it read is a condition (the
-    /// recording at COMMIT is the decision). `chain.beef`: the request's whole body is a BEEF, proven
-    /// (module.check). Passed: the body is replaced by the BEEF's envelope (KF3: the record as received
-    /// is not stored, door.received keeps its hash), the BEEF's blocks (its transactions, the nodes its
-    /// BUMPs reveal, its pointer record) go with the entry (READY.blocks), and READY.tx names the
-    /// pointer record and the subject; the transactions whose scripts passed are told to the host (its
-    /// validated set). The chain's refusal is passed on as it is. Every wiring fault — an event row, a
-    /// second BEEF, the row's app not holding the chain service, no chain, a read that failed — is 500
-    /// ERR_CHECK, nothing kept.
+    /// What the chain's one host function answered (chainSubmit): its pass (a map), its refusal (the
+    /// chain's word, passed on as it is), or a fault (no chain, the host's failure text, an answer
+    /// that is not one).
+    const ChainAnswer = union(enum) { pass: Value, refused: Refusal, fault: []const u8 };
+
+    /// THE CHAIN'S ONE HOST FUNCTION (kernel-app section 6): `chain.check` — `{beef: bytes}` (a BEEF,
+    /// whoever hands it: a route's `kernel.beef` check now, a step's submit when it is built) or
+    /// `{reject: {txid, reason, statement}}` (kernel.reject). The chain validates it and works out its
+    /// WHOLE HALF — the records it would write and the versions it read — keeps the half with this
+    /// call (the host's, never the kernel's), and answers at once: `{pass: {…}}` or `{refused:
+    /// {status, code, reason}}`. Nothing is written or reserved: the half rides the write of the step
+    /// this call belongs to (the host adds it there), and a version it read that changed refuses that
+    /// write, so the check (or the handler) runs again; the scripts it passed are not run again (the
+    /// host's validated set). The input names no route and no request: every caller hands the same.
+    fn chainSubmit(rt: *Runtime, a: std.mem.Allocator, req: Value) !ChainAnswer {
+        const ask = rt.peers.chain_check orelse return .{ .fault = "this host has no chain" };
+        const bad: ChainAnswer = .{ .fault = "BadAnswer" };
+        const ans = switch (try ask(rt.peers.ctx, a, try cbor.encode(a, req))) {
+            .failed => |t| return .{ .fault = t },
+            .answer => |b| cbor.decode(a, b) catch return bad,
+        };
+        if (ans != .map) return bad;
+        if (ans.get("refused")) |x| {
+            if (x != .map) return bad;
+            const st = Value.intOf(x.get("status")) orelse return bad;
+            return .{ .refused = refusal(st, Value.str(x.get("code")), Value.str(x.get("reason")) orelse return bad) };
+        }
+        const p = ans.get("pass") orelse return bad;
+        if (p != .map) return bad;
+        return .{ .pass = p };
+    }
+
+    /// The kernel's BEEF check (kernel-app section 6), `kernel.beef`: the request's WHOLE body is a
+    /// BEEF (the kernel checks the request's shape: no field of a body is looked into; an event row
+    /// does not take it), handed to the chain (chainSubmit), whose word is the check's. Passed: the body
+    /// is replaced by the BEEF's envelope with the proved txid (KF3: the record as received is not
+    /// stored, door.received keeps its hash), the BEEF's blocks (its transactions, the nodes its BUMPs
+    /// reveal, its pointer record) go with the admitting step (READY.blocks), and READY.tx names the
+    /// pointer record, the subject and its status after the chain's half (the follow fact's first
+    /// content). The chain's refusal is passed on as it is. Every wiring fault — an event row, a second
+    /// BEEF, the row's app not holding the chain service, no chain, a failed or malformed answer — is
+    /// 500 ERR_CHECK, nothing kept.
     fn chainCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, row: dispatch.Row, pkg: *Pkg, name: []const u8) !?Refusal {
         const no = struct {
             fn f(al: std.mem.Allocator, check_name: []const u8, comptime fmt: []const u8, args: anytype) !Refusal {
@@ -825,21 +839,57 @@ pub const Runtime = struct {
         const app: ?[]const u8 = if (row.handler) |h| (if (dispatch.fnRef(h)) |f| f.app else null) else null;
         if (app == null or !try grants.holdsService(a, store, null, app.?, grants.CHAIN))
             return try no(a, name, "the row's app ({s}) does not hold the chain service", .{app orelse "none"});
-        const ask = rt.peers.chain orelse return try no(a, name, "this host has no chain", .{});
-        var reads = chain_peer.Reads{ .ask = .{ .ctx = rt.peers.ctx, .call = ask } };
-        const r = reads.reader();
+        if (rt.peers.chain_check == null) return try no(a, name, "this host has no chain", .{});
         if (pkg.tx != null) return try no(a, name, "one BEEF per commit", .{});
-        const out = chainlib.module.check(a, r, try toChain(a, pkg.record)) catch |err| return try no(a, name, "the chain: {s}", .{reads.failed orelse @errorName(err)});
-        if (out.refused) |x| return .{ .status = x.status, .code = x.code, .reason = x.reason };
-        const p = out.pass.?;
-        var txid = p.txid;
+        const shape = struct {
+            fn f(x: []const u8) Refusal {
+                return refusal(400, "ERR_BEEF", x);
+            }
+        }.f;
+        const package = pkg.record;
+        if (package != .map) return shape("the package is not a map");
+        if (!std.mem.eql(u8, Value.str(package.get("kind")) orelse "", "request")) return shape(NOT_A_REQUEST);
+        const payload = package.get("payload") orelse return shape("a request with no payload");
+        const body = Value.bytesOf(payload.get("body")) orelse return shape(NOT_A_BEEF_BODY);
+        if (chainlib.beef.recognize(body) == null) return shape(NOT_A_BEEF_BODY);
+        var req = cbor.MapBuilder.init(a);
+        try req.put("beef", .{ .bytes = body });
+        const p = switch (try rt.chainSubmit(a, req.value())) {
+            .fault => |t| return try no(a, name, "the chain: {s}", .{t}),
+            .refused => |x| return x,
+            .pass => |x| x,
+        };
+        const bad = struct {
+            fn f(al: std.mem.Allocator, check_name: []const u8) !Refusal {
+                return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(al, "check {s}: the chain: BadAnswer", .{check_name}));
+            }
+        }.f;
+        const internal = Value.bytesOf(p.get("txid")) orelse return try bad(a, name);
+        const envelope = p.get("envelope") orelse return try bad(a, name);
+        const pointer = Value.cidOf(p.get("pointer")) orelse return try bad(a, name);
+        const bs = p.get("blocks") orelse return try bad(a, name);
+        const version = Value.intOf(p.get("version")) orelse return try bad(a, name);
+        const status = Value.str(p.get("status")) orelse return try bad(a, name);
+        if (internal.len != 32 or bs != .array or version < 0 or status.len == 0) return try bad(a, name);
+        var blocks = std.StringArrayHashMapUnmanaged(?[]const u8).empty;
+        for (bs.array) |b| {
+            const c = Value.cidOf(b.get("cid")) orelse return try bad(a, name);
+            const bytes = Value.bytesOf(b.get("bytes")) orelse return try bad(a, name);
+            if (!cidm.hashMatches(c, bytes)) return try bad(a, name);
+            try blocks.put(a, c, bytes);
+        }
+        if (!blocks.contains(pointer)) return try bad(a, name);
+        var txid: [32]u8 = internal[0..32].*;
         std.mem.reverse(u8, &txid);
-        // Runtime stage B (E5): the envelope also names the txid the check proved (the door's
-        // `tx.txid`), hex; its `beef` pointer stays as it is until the chain stage.
-        pkg.record = try withEnvelopeTxid(a, try fromChain(a, out.package), txid);
-        for (p.blocks) |b| try pkg.blocks.put(a, b.cid, b.bytes);
-        pkg.tx = .{ .beef = p.pointer, .txid = try a.dupe(u8, &txid) };
-        reads.verified(a, p.verified) catch |err| return try no(a, name, "the chain: {s}", .{reads.failed orelse @errorName(err)});
+        // The envelope where the body was, naming the txid the check proved (the door's `tx.txid`).
+        var pl = cbor.MapBuilder.init(a);
+        for (payload.map) |e| try pl.put(e.key, if (std.mem.eql(u8, e.key, "body")) envelope else e.value);
+        var m = cbor.MapBuilder.init(a);
+        for (package.map) |e| try m.put(e.key, if (std.mem.eql(u8, e.key, "payload")) pl.value() else e.value);
+        pkg.record = try withEnvelopeTxid(a, m.value(), txid);
+        var it = blocks.iterator();
+        while (it.next()) |e| try pkg.blocks.put(a, e.key_ptr.*, e.value_ptr.*);
+        pkg.tx = .{ .beef = pointer, .txid = try a.dupe(u8, &txid), .version = @intCast(version), .status = status };
         return null;
     }
 
@@ -859,14 +909,6 @@ pub const Runtime = struct {
         return m.value();
     }
 
-    /// A value of the kernel's codec as the chain module's (and back): the same dag-cbor.
-    fn toChain(a: std.mem.Allocator, v: Value) !chain_peer.cv.Value {
-        return chain_peer.cv.decode(a, try cbor.encode(a, v)) catch error.BadValue;
-    }
-    fn fromChain(a: std.mem.Allocator, v: chain_peer.cv.Value) !Value {
-        return cbor.decode(a, try chain_peer.cv.encode(a, v)) catch error.BadValue;
-    }
-
     /// THE REJECTION (`kernel.reject`, plan-chain-instance.md section 11): a request at a kernel row,
     /// honoured only in the chain instance, the one whose handle (`kernel/handle`) is `chain`
     /// (dispatch.CHAIN_INSTANCE); in any other instance it is refused when called. rejectHere is that
@@ -877,22 +919,29 @@ pub const Runtime = struct {
         return refusal(403, "ERR_FORBIDDEN", "kernel.reject: only the chain instance (handle chain) records a rejection");
     }
 
-    /// CHECK of a rejection: rejectHere; the body (rejectBody); then the chain module's rejectCheck
-    /// over the chain's reads — refused when the transaction is not held (404 ERR_UNKNOWN), or it or
-    /// a descendant is proven on our chain (409 ERR_PROVEN), passed on as it is. No chain, or a read
-    /// that failed: 500 ERR_CHAIN. Nothing written.
-    fn rejectCheck(rt: *Runtime, a: std.mem.Allocator, g: Self, payload: Value) !?Refusal {
+    /// CHECK of a rejection: rejectHere; the body (rejectBody); then the chain's one host function
+    /// with `{reject: {txid (internal order), reason, statement: <the request record as received,
+    /// its signature with it>}}` — the chain works out the rejection's whole half and keeps it with
+    /// this call (it rides the admitting step's write), or refuses: not held (404 ERR_UNKNOWN), it or
+    /// a descendant proven on our chain (409 ERR_PROVEN), passed on as it is. No chain, or a failed
+    /// answer: 500 ERR_CHAIN. Nothing written.
+    fn rejectCheck(rt: *Runtime, a: std.mem.Allocator, g: Self, rec: Value) !?Refusal {
         if (rejectHere(g)) |x| return x;
-        const b = switch (try rejectBody(a, payload)) {
+        const b = switch (try rejectBody(a, rec.get("payload").?)) {
             .bad => |why| return refusal(400, "ERR_BAD_REQUEST", why),
             .ok => |b| b,
         };
-        const ask = rt.peers.chain orelse return refusal(500, "ERR_CHAIN", "kernel.reject: this host has no chain");
-        var reads = chain_peer.Reads{ .ask = .{ .ctx = rt.peers.ctx, .call = ask } };
-        const why = chainlib.module.rejectCheck(a, reads.reader(), b.txid) catch |err|
-            return refusal(500, "ERR_CHAIN", try std.fmt.allocPrint(a, "kernel.reject: the chain: {s}", .{reads.failed orelse @errorName(err)}));
-        if (why) |x| return refusal(x.status, x.code, x.reason);
-        return null;
+        var r = cbor.MapBuilder.init(a);
+        try r.put("txid", .{ .bytes = try a.dupe(u8, &b.txid) });
+        try r.put("reason", cbor.string(b.reason));
+        try r.put("statement", .{ .bytes = try cbor.encode(a, rec) });
+        var req = cbor.MapBuilder.init(a);
+        try req.put("reject", r.value());
+        return switch (try rt.chainSubmit(a, req.value())) {
+            .fault => |t| refusal(500, "ERR_CHAIN", try std.fmt.allocPrint(a, "kernel.reject: the chain: {s}", .{t})),
+            .refused => |x| x,
+            .pass => null,
+        };
     }
 
     /// The body of a rejection, dag-cbor as every kernel operation's: {txid: <64 hex, display
@@ -1116,9 +1165,10 @@ pub const Runtime = struct {
             } else if (!(try rt.store.has(c))) return .{ .invalid = try std.fmt.allocPrint(a, "commit: block {s} is named, not carried, and not in the store", .{fmtCid(a, c)}) };
             try blocks.append(cbor.cidv(c));
         };
-        // The chain: the transaction chain.beef proved (READY.tx) — on a request row whose checks
-        // name chain.beef, its pointer record a block READY carries — recorded below; a rejection at
-        // a `kernel.reject` row, recorded from its body (rejectHere asked again first).
+        // The chain: the transaction kernel.beef proved (READY.tx) — on a request row whose checks
+        // name kernel.beef, its pointer record a block READY carries; the chain's half for it (and for
+        // a rejection at a `kernel.reject` row) is the host's, kept with the CHECK and added by the
+        // host to this write (rejectHere asked again first).
         const names = struct {
             fn f(r: dispatch.Row, which: []const u8) bool {
                 return for (r.checks) |c| {
@@ -1130,16 +1180,18 @@ pub const Runtime = struct {
         const asks_reject = if (row.op) |op| std.mem.eql(u8, op, "reject") else false;
         var tx: ?Tx = null;
         if (ready.get("tx")) |x| if (x != .null) {
-            if (!is_request or !asks_beef) return .{ .invalid = "commit: tx: only a request row whose checks name chain.beef names a transaction" };
-            const bc = Value.cidOf(x.get("beef")) orelse return .{ .invalid = "commit: tx: {beef: <cid>, txid: bytes(32)}" };
-            const txid = Value.bytesOf(x.get("txid")) orelse return .{ .invalid = "commit: tx: {beef: <cid>, txid: bytes(32)}" };
-            if (txid.len != 32 or cidm.codecOf(bc) != cidm.DAG_CBOR) return .{ .invalid = "commit: tx: {beef: <the pointer record's cid (dag-cbor)>, txid: bytes(32)}" };
+            const want = "commit: tx: {beef: <the pointer record's cid (dag-cbor)>, txid: bytes(32), version, status}";
+            if (!is_request or !asks_beef) return .{ .invalid = "commit: tx: only a request row whose checks name kernel.beef names a transaction" };
+            const bc = Value.cidOf(x.get("beef")) orelse return .{ .invalid = want };
+            const txid = Value.bytesOf(x.get("txid")) orelse return .{ .invalid = want };
+            const version = Value.intOf(x.get("version")) orelse return .{ .invalid = want };
+            const status = Value.str(x.get("status")) orelse return .{ .invalid = want };
+            if (txid.len != 32 or cidm.codecOf(bc) != cidm.DAG_CBOR or version < 0 or status.len == 0) return .{ .invalid = want };
             if (!pending.contains(bc)) return .{ .invalid = "commit: tx: READY does not carry the BEEF's pointer record" };
-            tx = .{ .beef = bc, .txid = txid };
+            tx = .{ .beef = bc, .txid = txid, .version = @intCast(version), .status = status };
         };
-        if (asks_beef and tx == null) return .{ .invalid = "commit: the row's chain.beef passed, and READY names no tx" };
-        // door.relied (5.3.5): the fact rows the checks read of other sources (READY.relied), then the
-        // chain recording's reliances.
+        if (asks_beef and tx == null) return .{ .invalid = "commit: the row's kernel.beef passed, and READY names no tx" };
+        // door.relied (5.3.5): the fact rows the checks read of other sources (READY.relied).
         var relied = std.array_list.Managed(Value).init(a);
         if (ready.get("relied")) |x| if (x != .null) {
             if (x != .array) return .{ .invalid = "commit: relied: [{source, name, version: bytes, cid}]" };
@@ -1176,28 +1228,8 @@ pub const Runtime = struct {
             if (!std.mem.eql(u8, p.source, r.source) or !std.mem.eql(u8, p.fact, r.name)) return .{ .invalid = "commit: read: not the ping's source and fact" };
             if (!pending.contains(r.cid)) return .{ .invalid = "commit: read: READY does not carry the fact's record" };
         }
-        // The chain's recording (plan-chain-module.md 5.2.4-5), from the chain as it stands now: the
-        // part write 1 carries into the chain area (its conditions the store's), what it relied on
-        // into door.relied. The chain's refusal is this COMMIT's: nothing written.
-        var part: ?[]const u8 = null;
+        // A rejection is honoured only in the chain instance, asked again where its write is made.
         if (asks_reject) if (rejectHere(self)) |x| return .{ .refused = x };
-        if (tx != null or asks_reject) {
-            const ask = rt.peers.chain orelse return .{ .refused = refusal(500, "ERR_CHAIN", "commit: this host has no chain") };
-            var reads = chain_peer.Reads{ .ask = .{ .ctx = rt.peers.ctx, .call = ask } };
-            var bs = PendingBlocks{ .pending = &pending, .store = rt.store, .reads = &reads };
-            const out = rt.chainRecord(a, reads.reader(), &bs, tx, rec, rc) catch |err| return .{ .refused = refusal(500, "ERR_CHAIN", try std.fmt.allocPrint(a, "commit: the chain: {s}", .{reads.failed orelse @errorName(err)})) };
-            const p = switch (out) {
-                .refused => |x| return .{ .refused = refusal(x.status, x.code, x.reason) },
-                .ok => |x| x,
-            };
-            for (p.relied) |r| {
-                const c = r.cid orelse continue; // "no fact": nothing to name
-                var vb: [8]u8 = undefined;
-                std.mem.writeInt(u64, &vb, r.version, .big);
-                try relied.append(try readValue(a, .{ .source = "chain", .name = r.name, .version = try a.dupe(u8, &vb), .cid = c }));
-            }
-            part = try chain_peer.cv.encode(a, try chain_peer.partValue(a, p));
-        }
         // The chain slice: a ping takes a version newer than the one its route took (CHECK tests it
         // first; COMMIT again: already-taken).
         if (read) |r| if (try takenVersion(a, rt.store, r.source, r.name, name.?)) |held| if (std.mem.order(u8, r.version, held) != .gt)
@@ -1232,12 +1264,6 @@ pub const Runtime = struct {
         // Kernel-app stage 4: the door is a block of its own, linked by the admitting step's kernel
         // part (`door`) and carried step to step as the request is.
         const door_link = try rt.store.put(a, d.value());
-        // Write 1 carries the chain's part: it lands with the chain's or not at all.
-        if (part) |p| rt.store.chainPart(p) catch |err| {
-            rt.store.rollback();
-            rt.failed = err;
-            return .{ .failed = .{ .err = err } };
-        };
         // Write 1: the admitting step (A8: of the thread it opens, or of the waiting thread it
         // answers), saved alone (design 2c: nothing of the handler has run). Design 2b-2: a
         // condition the store found lost (-3: what the check or this write read changed) is `again`
@@ -1420,6 +1446,8 @@ pub const Runtime = struct {
             } else rt.say("{s}: the route's address {s} makes no fact's name; no fact stated", .{ short(a, thread), r.key });
         }
         if (uniqueOf(adm.request, door)) |u| _ = try said.list(try logm.uniqueFactName(a, u), kpart);
+        // Kernel-app section 6: the step that carries the chain's half states the follow fact.
+        if (door.get("tx")) |t| if (t != .null) try rt.followStatement(a, &said, t);
         if (Value.cidOf(door.get("read"))) |rc| {
             const r = readOf(try rt.getOrNotFound(a, rc)) orelse return error.BadEntry;
             const route = adm.name orelse return error.BadEntry;
@@ -1430,6 +1458,28 @@ pub const Runtime = struct {
         try rt.putStep(a, thread, rec.value(), try rt.withMarkers(a, thread, before, try saidItems(a, &said, &.{}, thread), &.{}, end.value()));
         rt.say("committed → {s} {s}", .{ short(a, thread), method });
         return if (waiting == null) thread else null;
+    }
+
+    /// THE FOLLOW FACT (kernel-app section 6; the chain stage's ruling R1): `kernel/chain/tx/<txid
+    /// hex>` — submitting is following. Not a service request: the chain is part of the host
+    /// interface. Stated by the step that carries the chain's half (a route's admitting step; a
+    /// step's submit, when it is built, through this same function), and only when the instance does
+    /// not follow the transaction yet (that read is noted: a condition of the write), so a version
+    /// the status handler wrote is never set back. Its first content is the chain's pass: {txid
+    /// (hex), version (of the chain's `chain/tx/<txid>`), status}; the chain's status handler
+    /// (kernel.chain) restates it. `tx`: READY's (door.tx) {txid: bytes(32) display order, version,
+    /// status}.
+    fn followStatement(rt: *Runtime, a: std.mem.Allocator, said: *program.Said, tx: Value) !void {
+        const txid = Value.bytesOf(tx.get("txid")) orelse return error.BadEntry;
+        if (txid.len != 32) return error.BadEntry;
+        const hex = std.fmt.bytesToHex(txid[0..32].*, .lower);
+        const name = try logm.chainTxFactName(a, &hex);
+        if (try latestFact(a, rt.store, name)) |_| return;
+        var m = cbor.MapBuilder.init(a);
+        try m.put("txid", cbor.string(try a.dupe(u8, &hex)));
+        try m.put("version", tx.get("version") orelse return error.BadEntry);
+        try m.put("status", tx.get("status") orelse return error.BadEntry);
+        _ = try said.list(name, try rt.store.put(a, m.value()));
     }
 
     /// A thread's opening (kernel-app stage 1): {kind: "thread", program?, class?, arrival} — the

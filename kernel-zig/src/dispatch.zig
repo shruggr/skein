@@ -356,7 +356,7 @@ test "rows: kinds, roles on every request and read row, anyone needs a check, ke
     }.f;
     // A signed request row; a content-proven one names its check; anyone with no check is refused.
     try std.testing.expect(try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/amm/admin") }, .{ "role", S("amm.admin") }, .{ "handler", S("amm.token.admin") } })));
-    try std.testing.expect(try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/overlay/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "chain.beef", "overlay.admits" }) }, .{ "handler", S("overlay.submit") } })));
+    try std.testing.expect(try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/overlay/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "kernel.beef", "overlay.admits" }) }, .{ "handler", S("overlay.submit") } })));
     try std.testing.expect(!try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/open") }, .{ "role", S("anyone") }, .{ "handler", S("x.y") } })));
     // A row without a role is refused: nothing is open by omission.
     try std.testing.expect(!try ok(a, try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x") }, .{ "handler", S("x.y") } })));
@@ -440,7 +440,7 @@ test "rows (the chain slice): every row names a handler; callback, answer and se
     const S = cbor.string;
     const checks = try strs(a, &.{"x.c"});
     // The submit row: an ordinary row with checks (the chain's among them) and a handler.
-    const submit = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "x.admits", "chain.beef" }) }, .{ "handler", S("x.submitted") } });
+    const submit = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "x.admits", "kernel.beef" }) }, .{ "handler", S("x.submitted") } });
     try std.testing.expect((try problem(a, submit)) == null);
     try std.testing.expectEqualStrings("submitted", rowOf(submit).?.func.?);
     // No handler: no row, whatever else it names.

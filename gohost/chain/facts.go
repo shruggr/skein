@@ -1,7 +1,10 @@
-// Package chain is the host's half of the chain (plan-chain-module.md, design-agreed-2026-12-05 as
-// revised 2026-12-08): the chain's checking and stating is the chain module in the kernel (the SDK's
-// chain/src/module.zig); the host keeps the headers in memory, answers the module's reads, turns what
-// the module decided into the store's conditions and commits it, and redoes a refused write. What it
+// Package chain is the host's half of the chain (plan-chain-module.md; kernel-app section 6: the chain
+// is part of the host interface): the chain's checking and stating is the chain module (the SDK's
+// chain/src/module.zig, built to its own wasm: gohost/chainwasm), run here (module.go), never in the
+// kernel. The kernel reaches it by ONE host function, `chain.check` (Service.Check: a BEEF or a
+// rejection → pass or refuse, its whole half kept with the call, riding the write of the step that
+// made it). The host keeps the headers in memory, answers the module's reads, turns what the module
+// decided into the store's conditions and commits it, and redoes a refused write. What it
 // writes the store reports as every save (store.Engine.OnSave): the host's services take it from
 // there (gohost/tell; the broadcaster: gohost/broadcast).
 //

@@ -477,7 +477,7 @@ test "boot: install across apps — another app's function, twice installed, a k
         .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"y.constructor.ok\"], \"handler\": \"x.a\"}", "app y has no program constructor" },
         .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"z.ok\"], \"handler\": \"x.a\"}", "z.ok: no app z is installed" },
         .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"x.ok\"], \"recheck\": \"x.ok\", \"handler\": \"x.a\"}", "recheck: a row has none" },
-        .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"chain.beef\"], \"handler\": \"x.a\"}", "chain.beef: the row's app does not ask the chain service" },
+        .{ "{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"kernel.beef\"], \"handler\": \"x.a\"}", "kernel.beef: the row's app does not ask the chain service" },
     };
     for (cases) |cs| {
         var img = try image(a, &mem, both);
@@ -489,19 +489,19 @@ test "boot: install across apps — another app's function, twice installed, a k
     var after = try image(a, &mem, "{\"install\": [\"../x\", \"../y\"]}");
     const x1 = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xm.m(a, cases[0][0]), &.{"bin/main.wasm"}) };
     try refused(try boot(a, &mem, after.items(), &.{ x1, y }), "y.p.ok: no app y is installed");
-    // The chain module's check, `chain.beef`, for an app asking the chain service; no other chain.<fn> (chain.reject is gone: a rejection is kernel.reject).
+    // The kernel's BEEF check, `kernel.beef`, for an app asking the chain service; the chain is no app (no chain.<fn>: a rejection is kernel.reject).
     const xs = struct {
         fn m(al: Allocator, check: []const u8) ![]const u8 {
             return std.fmt.allocPrint(al, "{{\"kind\": \"app\", \"name\": \"x\", \"version\": \"1.0.0\", \"programs\": {{\"main\": \"bin/main.wasm\"}}, \"services\": [\"chain\"], \"routes\": [{{\"kind\": \"request\", \"path\": \"/x/a\", \"role\": \"user\", \"checks\": [\"{s}\"], \"handler\": \"x.a\"}}]}}", .{check});
         }
     };
     var cimg = try image(a, &mem, "{\"install\": [\"../x\"]}");
-    const xc = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xs.m(a, "chain.beef"), &.{"bin/main.wasm"}) };
+    const xc = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xs.m(a, "kernel.beef"), &.{"bin/main.wasm"}) };
     _ = try ok(try boot(a, &mem, cimg.items(), &.{xc}));
     const xr = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xs.m(a, "chain.reject"), &.{"bin/main.wasm"}) };
-    try refused(try boot(a, &mem, cimg.items(), &.{xr}), "chain.reject: the chain's check is chain.beef");
+    try refused(try boot(a, &mem, cimg.items(), &.{xr}), "chain.reject: no app chain is installed");
     const xp = br.AppFiles{ .entry = "../x", .files = try app(a, &mem, try xs.m(a, "chain.proof"), &.{"bin/main.wasm"}) };
-    try refused(try boot(a, &mem, cimg.items(), &.{xp}), "chain.proof: the chain's check is chain.beef");
+    try refused(try boot(a, &mem, cimg.items(), &.{xp}), "chain.proof: no app chain is installed");
     // The same name twice (R65; J11).
     var twice = try image(a, &mem, "{\"install\": [\"../y\", \"../y2\"]}");
     try refused(try boot(a, &mem, twice.items(), &.{ y, .{ .entry = "../y2", .files = y.files } }), "app y installed twice (by ../y and ../y2)");

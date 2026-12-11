@@ -2,7 +2,6 @@ package pool
 
 import (
 	"context"
-	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -37,22 +36,23 @@ func bootTxstatus(t testing.TB, p *Pool, s store.Engine, h string) {
 	}
 }
 
-// chainEnv: a chain service on s (regtest) and a pool over it (its Chain the service, or what wrap
-// makes of it), the chain module started (block 0 written through the pool's skein_chain); a chain
-// made in the test, one funding transaction of n outputs mined and its header taken.
+// chainEnv: a chain service on s (regtest), its module on e's runtime, and a pool over it (its Chain
+// the service, or what wrap makes of it), the chain started (block 0 written); a chain made in the
+// test, one funding transaction of n outputs mined and its header taken.
 func chainEnv(t testing.TB, e *kernel.Engine, s store.Engine, n int, wrap func(*chain.Service) Chain, c Config) (*chain.Service, *Pool, *recorder, *chaintest.Chain, *transaction.Transaction) {
 	t.Helper()
-	svc, err := chain.New(chain.Config{Store: s, Network: chain.Regtest})
+	svc, err := chain.New(chain.Config{Store: s, Network: chain.Regtest, Runtime: e.Runtime()})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { svc.Close() })
 	c.Chain = svc
 	if wrap != nil {
 		c.Chain = wrap(svc)
 	}
 	p, rec := newPool(t, e, s, c)
 	ctx := context.Background()
-	if err := svc.Start(ctx, p.Chain); err != nil {
+	if err := svc.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	ch := chaintest.New(t)
@@ -75,14 +75,14 @@ func statusOf(t testing.TB, svc *chain.Service, tx *transaction.Transaction) any
 	return r.Fields["status"]
 }
 
-// The chain module at the pool (plan-chain-module.md 5.2.4-5.2.5; design-agreed-2026-12-05 section
-// 2b): the fixture app's submit is checked in its CHECK (chain.beef: the module in the kernel over the
-// host's reads) and its COMMIT is ONE write of the entry and the chain's part (the join). A second
+// The chain at the pool (kernel-app section 6; design-agreed-2026-12-05 section 2b): the fixture app's
+// submit is checked in its CHECK (kernel.beef: the chain's one host function, its whole half kept
+// with the call) and its COMMIT is ONE write of the admitting step and that half (the join). A second
 // spend of the same output, checked before the first committed, loses the chain's condition at its
-// COMMIT: the module's recording there reads the chain as it stands and refuses it with ERR_SPENT
-// naming the spender; nothing of its batch is written, its transaction's blocks included; the chain
-// holds nothing of it; the kernel stays the writer. A transaction the chain already holds spent is
-// refused at the CHECK. The kernel reads the chain's fact through the one read (`events` with source
+// COMMIT (the output its half read unspent is spent): `again`, its CHECK runs again and the chain,
+// reading as it stands, refuses it with ERR_SPENT naming the spender; nothing of its batch is
+// written, its transaction's blocks included; the chain holds nothing of it; the kernel stays the
+// writer. A transaction the chain already holds spent is refused at the CHECK. The kernel reads the chain's fact through the one read (`events` with source
 // `chain`) on a view.
 func TestJoin(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -119,11 +119,10 @@ func TestJoin(t *testing.T) {
 			if body := asMap(t, mustDecode(t, ans["body"].([]byte))); body["txid"] != a.TxID().String() {
 				t.Fatalf("%v", body)
 			}
-			// b's COMMIT records it with the module over the chain as it stands: a spent the output, so
-			// the module refuses it there, with ERR_SPENT naming a (no rerun: the store's lost condition,
-			// -3 → `again`, is TestRerunStore's race).
+			// b's half read the output unspent; a spent it: b's write lost that condition (-3 →
+			// `again`), its CHECK ran again and the chain refused it, ERR_SPENT naming a.
 			ref := asMap(t, asMap(t, mustDecode(t, cb.Reply.OK))["refused"])
-			if cb.Reruns != 0 || ref["status"] != int64(409) || ref["code"] != "ERR_SPENT" || !strings.Contains(ref["reason"].(string), a.TxID().String()) {
+			if cb.Reruns != 1 || ref["status"] != int64(409) || ref["code"] != "ERR_SPENT" || !strings.Contains(ref["reason"].(string), a.TxID().String()) {
 				t.Fatalf("%d reruns: %v", cb.Reruns, ref)
 			}
 			if n := logLen(t, p, "ts"); n != n0+1 {
@@ -177,81 +176,62 @@ func TestJoin(t *testing.T) {
 	})
 }
 
-// testPart: a chain part as the module writes one: one new fact (version 1 of chain/test/<n>), its
-// record a block.
-func testPart(t testing.TB, n string) []byte {
+// testHalf: a chain half as the chain's one host function hands it (the store's conditions): one new
+// fact, version 1 of chain/test/<n>, its record a block.
+func testHalf(t testing.TB, n string) *store.ChainPart {
 	t.Helper()
 	rec := dagcbor.MustEncode(map[string]any{"kind": "event", "event": "chain/test/" + n, "app": "chain"})
 	c, err := cid.V1Builder{Codec: cid.DagCBOR, MhType: 0x12}.Sum(rec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return dagcbor.MustEncode(map[string]any{
-		"writes":    []any{map[string]any{"name": "chain/test/" + n, "base": 0, "cid": c}},
-		"relied":    []any{},
-		"blocks":    []any{map[string]any{"cid": c, "bytes": rec}},
-		"broadcast": []any{},
-	})
+	k := store.FactKey("chain/test/"+n, 1)
+	return &store.ChainPart{
+		Conds:  []store.Cond{{Key: k, Absent: true}},
+		Puts:   []store.KV{{Key: k, Value: dagcbor.MustEncode(c)}},
+		Blocks: []store.KV{{Key: c.Bytes(), Value: rec}},
+	}
 }
 
-// The join's faults are the store's -1, never the chain's -3, and write nothing: a batch carrying a
-// chain part that is no COMMIT's; a second part on one batch; a pool with no chain.
-func TestJoinFaults(t *testing.T) {
+// The half rides only the admitting write (a COMMIT's): a write that is not one takes none, and is
+// written without it; the admitting write lands with it.
+func TestJoinHalfOnlyAdmitting(t *testing.T) {
 	eachStore(t, func(t *testing.T, s store.Engine) {
-		svc, err := chain.New(chain.Config{Store: s, Network: chain.Regtest})
-		if err != nil {
-			t.Fatal(err)
-		}
-		part := testPart(t, "x")
 		block := cid.NewCidV1(cid.Raw, []byte("\x00block")).Bytes()
-		try := func(ch Chain, admitting, twice bool) error {
+		held := func() bool {
+			v, err := s.ChainView()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v.Close()
+			_, ok, err := v.Key(store.FactKey("chain/test/x", 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ok
+		}
+		try := func(admitting bool) error {
 			w, err := s.Writer("x")
 			if err != nil {
 				t.Fatal(err)
 			}
-			j := &joined{Store: w, c: &call{p: &Pool{cfg: Config{Chain: ch}}, ctx: context.Background()}}
+			j := &joined{Store: w, c: &call{p: &Pool{}, ctx: context.Background()}}
 			j.Begin()
-			if err := j.ChainPart(part); err != nil {
-				t.Fatal(err)
-			}
-			if twice {
-				if err := j.ChainPart(part); !errors.Is(err, ErrPartNamed) {
-					t.Fatalf("a second part: %v", err)
-				}
-				j.Rollback()
-				return ErrPartNamed
-			}
 			j.Put(block, []byte("b"))
-			j.admitting = admitting // a COMMIT frame's write (Writer.commit sets it)
+			j.half, j.admitting = testHalf(t, "x"), admitting // Writer.commit sets both
 			return j.Commit()
 		}
-		for _, x := range []struct {
-			ch           Chain
-			moved, twice bool
-			want         error
-		}{
-			{svc, false, false, ErrTxNotAdmitted},
-			{svc, true, true, ErrPartNamed},
-			{nil, true, false, ErrNoChain},
-		} {
-			if err := try(x.ch, x.moved, x.twice); !errors.Is(err, x.want) || errors.Is(err, store.ErrRefused) {
-				t.Fatalf("%v, want %v", err, x.want)
-			}
-			v, _ := s.View("x")
-			if has, _ := v.Has(block); has {
-				t.Fatal("written: the batch's block")
-			}
-			v.Close()
-			if r, _ := svc.Latest("chain/test/x"); r != nil {
-				t.Fatal("the chain part was written")
-			}
-		}
-		// And the join itself: the same batch moving log is written with the chain's part.
-		if err := try(svc, true, false); err != nil {
+		if err := try(false); err != nil {
 			t.Fatal(err)
 		}
-		if r, _ := svc.Latest("chain/test/x"); r == nil || r.Version != 1 {
-			t.Fatalf("the chain part: %+v", r)
+		if held() {
+			t.Fatal("a write that is not the admitting step's carried the half")
+		}
+		if err := try(true); err != nil {
+			t.Fatal(err)
+		}
+		if !held() {
+			t.Fatal("the admitting write did not carry the half")
 		}
 	})
 }

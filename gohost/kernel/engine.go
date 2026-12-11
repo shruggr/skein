@@ -131,6 +131,10 @@ func sameImports(got []engine.FuncImport, defs []engine.HostDef) error {
 // Name: the engine backend's name.
 func (e *Engine) Name() string { return e.rt.Name() }
 
+// Runtime: the engine runtime the kernel runs on (a module the host runs beside it runs on the same:
+// chain.Config.Runtime).
+func (e *Engine) Runtime() engine.Runtime { return e.rt }
+
 // Close frees the compiled kernel and programs. Every Kernel must be discarded first.
 func (e *Engine) Close() error {
 	e.mu.Lock()

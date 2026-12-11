@@ -34,15 +34,14 @@
 //                                                   {need: [<entry>]} (the instance's first step
 //                                                   written, at `time`); nothing open before or after
 //                                                   (session.zig boot)
-//   skein_chain(frame, n) → n | < 0                  the chain module's public methods (chain_peer.zig): {op, v}
-//                                                   → {ok} | {refused}; nothing open before or after
 //   skein_host_call(instance, index, nargs, memlen) → 0 | 1   a program's import (engine_host.zig)
 //
 // Imports: `skein_engine` (engine_host.zig), `skein_store` (wasm_store.zig; the chain slice: `source(name)`
 // → a read-only store id over another instance or `chain`), and `skein_peer`:
 // request(op, v) → the answer (blocking: `wallet`, the door's getPublicKey for a brc104 request (a
-// program's key work is a signing thread, answered by a request at /kernel/sign); `chain`, the chain module's reads
-// (chain_peer.zig: header, tip, latest, under, get, validated, verified), or a failure text), notify(op, v)
+// program's key work is a signing thread, answered by a request at /kernel/sign); `chain.check`, the chain's one
+// host function (scheduler.zig chainSubmit: a BEEF or a rejection → pass | refused, its half kept by
+// the host with the call), or a failure text), notify(op, v)
 // (`say`: a log line; `panic`: the kernel's last words), take. The kernel hands no fact to the host:
 // the host's store indexes what a write saves (plan-host-events.md section 9).
 const std = @import("std");
@@ -57,7 +56,6 @@ const engine_host = @import("engine_host.zig");
 const dispatchm = @import("dispatch.zig");
 const WasmStore = @import("wasm_store.zig").WasmStore;
 const indexm = @import("index.zig");
-const chain_peer = @import("chain_peer.zig");
 const session = @import("session.zig");
 const boot_rules = @import("boot_rules.zig");
 const program = @import("program.zig");
@@ -161,17 +159,17 @@ export fn skein_open(store: u32) i32 {
         .wallet = pWallet,
         .say = pSay,
         .now_ns = pNow,
-        .chain = pChain,
+        .chain_check = pChainCheck,
     });
 }
 
 /// A view: read only, over the host's store `store` (the host's view of the instance's set: its reads
-/// at one snapshot). Its peers: the wallet (the brc104 check's getPublicKey), the chain's reads (its
-/// `chain.beef` check and `kernel.reject`) and say.
+/// at one snapshot). Its peers: the wallet (the brc104 check's getPublicKey), the chain's one host
+/// function (its `kernel.beef` check and `kernel.reject`) and say.
 export fn skein_open_view(store: u32) i32 {
     if (sess != null) return fail("already open");
     const s = WasmStore.open(gpa, store, true) catch |err| return fail(@errorName(err));
-    return begin(s, .view, .{ .ctx = @ptrCast(s), .wallet = pWallet, .say = pSay, .chain = pChain });
+    return begin(s, .view, .{ .ctx = @ptrCast(s), .wallet = pWallet, .say = pSay, .chain_check = pChainCheck });
 }
 
 /// The session over `s`, or the refusal: on any failure `s` is dropped (never committed: a refused
@@ -233,10 +231,10 @@ fn pWallet(_: *anyopaque, a: std.mem.Allocator, fr: []const u8) anyerror![]u8 {
     return @constCast(Value.bytesOf(r) orelse return error.BadAnswer);
 }
 
-/// The chain module's reads (chain_peer.zig): the request's dag-cbor in, the answer's out; a host
-/// failure's text is carried (the module's caller names it).
-fn pChain(_: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!chain_peer.Answer {
-    const n = peer.request("chain", 5, req.ptr, req.len);
+/// The chain's one host function, `chain.check` (scheduler.zig chainSubmit): the request's dag-cbor
+/// in, the answer's out; a host failure's text is carried (the caller names it).
+fn pChainCheck(_: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!scheduler.PeerAnswer {
+    const n = peer.request("chain.check", 11, req.ptr, req.len);
     const len: usize = @intCast(if (n < 0) -(n + 1) else n);
     const out = try a.alloc(u8, len);
     if (len > 0) peer.take(out.ptr);
@@ -469,22 +467,4 @@ export fn skein_boot(src: u32, dst: u32, args: [*]const u8, args_len: usize) i32
 
 fn bootFailed(a: std.mem.Allocator, err: anyerror) i32 {
     return fail(std.fmt.allocPrint(a, "boot: {s}", .{@errorName(err)}) catch "boot: failed");
-}
-
-
-/// skein_chain(frame, n) → n | < 0: one of the chain module's public methods (chain_peer.zig: headers,
-/// follow, proof), with nothing open (plan-chain-module.md 5.0): its reads over the peer channel
-/// `chain`, its answer {ok} | {refused} in the result buffer; < 0: "already open", a frame that is not
-/// one, or the method's failure (a host read's failure text included).
-export fn skein_chain(fr: [*]const u8, n: usize) i32 {
-    if (sess != null) return fail("already open");
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var reads = chain_peer.Reads{ .ask = .{ .ctx = undefined, .call = pChain } };
-    const out = chain_peer.handle(a, reads.reader(), fr[0..n]) catch |err| {
-        if (reads.failed) |t| return fail(std.fmt.allocPrint(a, "chain: {s}", .{t}) catch "chain: a read failed");
-        return fail(std.fmt.allocPrint(a, "chain: {s}", .{@errorName(err)}) catch "chain: failed");
-    };
-    return setResult(chain_peer.cv.encode(a, out) catch return fail("chain: out of memory"));
 }

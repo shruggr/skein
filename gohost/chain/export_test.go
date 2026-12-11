@@ -1,6 +1,22 @@
 package chain
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+
+	"github.com/shruggr/skein/gohost/store"
+)
+
+// Hooked: every read s's module asks is seen by f first (the tests' look at `validated` and
+// `verified`).
+func Hooked(s *Service, f func(v []byte)) {
+	s.mod = func(_ context.Context, frame []byte) ([]byte, error) {
+		return s.callWith(frame, func(view func() (store.View, error), v []byte) ([]byte, error) {
+			f(v)
+			return s.Read(view, v)
+		})
+	}
+}
 
 // What the external tests (package chain_test) read of the package's insides.
 

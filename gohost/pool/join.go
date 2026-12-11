@@ -1,7 +1,6 @@
 package pool
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 
@@ -11,7 +10,7 @@ import (
 )
 
 // The kernel store's two chain halves on the host: the one read of another source
-// (skein_store.source) and the commit carrying the chain module's part (skein_store.chain_part,
+// (skein_store.source) and the commit carrying the chain's half of the CHECK it follows (kernel.Reply.Chain,
 // commit -3).
 
 // source: Peers.Source — a view of the committed state of the chain (store.ChainSource) or
@@ -31,36 +30,27 @@ func (p *Pool) source(name string) (store.View, error) {
 	return v, nil
 }
 
-// Errors of a batch that carries a chain part (the commit answers -1: a fault, not the chain's word).
-var (
-	// ErrNoChain: a batch carries a chain part on a pool with no chain.
-	ErrNoChain = errors.New("pool: this host has no chain")
-	// ErrTxNotAdmitted: a batch carries a chain part and is not a COMMIT's (the chain's part goes
-	// only with the write of an admitting step).
-	ErrTxNotAdmitted = errors.New("pool: a batch carries a chain part and is not a COMMIT's")
-	// ErrPartNamed: a second chain part on one batch.
-	ErrPartNamed = errors.New("pool: a batch carries one chain part")
-)
-
-// joined: a writer's store id as the kernel holds it. A batch that carries the chain module's part
-// (skein_store.chain_part) is committed with it — the part turned into the store's conditions
-// (Config.Chain.Part) — or not at all: one write (a COMMIT's), and a lost condition is the
-// store's (ErrRefused: the kernel's -3; nothing of the batch written, its blocks included).
+// joined: a writer's store id as the kernel holds it. THE HALF RIDING THE COMMIT (kernel-app section
+// 6): the chain's half a CHECK's `chain.check` worked out (kernel.Reply.Chain: the records it would
+// write and the versions it read, as the store's conditions) is added to the write of that request's
+// admitting step — the COMMIT's one write — which lands with it or not at all; a lost condition is
+// the store's (ErrRefused: the kernel's -3, `again`: the CHECK runs again, a fresh half; nothing of
+// the batch written, its blocks included).
 type joined struct {
 	store.Store
-	c    *call
-	part []byte // the chain part the open batch carries
+	c *call
 	// admitting: the kernel is answering a COMMIT frame (Writer.commit): its one write is the
 	// admitting step's (kernel-app stage 4: a COMMIT runs no other step).
 	admitting bool
-	reads     []store.Range // the CHECK's reads (the instance's own keys, other sources): conditions of the admitting write
+	reads     []store.Range    // the CHECK's reads (the instance's own keys, other sources): conditions of the admitting write
+	half      *store.ChainPart // the CHECK's chain half (kernel.Reply.Chain): the admitting write's, with it
 	// threads: the `kernel/thread/<T>` facts (ThreadFacts) of the step the open batch settles, in
 	// the order of their places (its own thread at place 0, then its markers) — once saved, owed a
 	// due call in this job (call.owed, call.followOn).
 	threads []cid.Cid
 }
 
-func (j *joined) reset() { j.part, j.threads = nil, nil }
+func (j *joined) reset() { j.threads = nil }
 
 // Step: store.Conditional — the step the batch settles; its thread facts noted (threads).
 func (j *joined) Step(s store.Step) error {
@@ -111,21 +101,11 @@ func (j *joined) Chain(p store.ChainPart) error {
 	return c.Chain(p)
 }
 
-// ChainPart: kernel.ChainPartTaker — the chain module's part of the open batch.
-func (j *joined) ChainPart(b []byte) error {
-	if j.part != nil {
-		return ErrPartNamed
-	}
-	j.part = append([]byte(nil), b...)
-	return nil
-}
-
 // Commit: the batch; when it is a COMMIT's (the admitting step), with the CHECK's reads as
-// conditions; with the chain's part, as the store's conditions, when it carries one. A due call's
-// write carries no chain part and takes none of the CHECK's reads. What it saved, the chain's facts
-// among them, the store reports (store.Engine.OnSave).
+// conditions and the CHECK's chain half, when it has one. A due call's write takes neither. What it
+// saved, the chain's facts among them, the store reports (store.Engine.OnSave).
 func (j *joined) Commit() error {
-	part, moved, ts := j.part, j.admitting, j.threads
+	moved, ts := j.admitting, j.threads
 	j.reset()
 	drop := func(err error) error {
 		j.Store.Rollback()
@@ -137,29 +117,16 @@ func (j *joined) Commit() error {
 		}
 		j.reads = nil
 	}
-	commit := func() error {
-		if err := j.Store.Commit(); err != nil {
-			return err
+	if moved && j.half != nil {
+		h := *j.half
+		j.half = nil
+		if err := j.Chain(h); err != nil {
+			return drop(err)
 		}
-		j.saved(ts)
-		return nil
 	}
-	if part == nil {
-		return commit()
+	if err := j.Store.Commit(); err != nil {
+		return err
 	}
-	ch := j.c.p.cfg.Chain
-	switch {
-	case ch == nil:
-		return drop(ErrNoChain)
-	case !moved:
-		return drop(ErrTxNotAdmitted)
-	}
-	cp, err := ch.Part(part)
-	if err != nil {
-		return drop(err)
-	}
-	if err := j.Chain(cp); err != nil {
-		return drop(err)
-	}
-	return commit()
+	j.saved(ts)
+	return nil
 }

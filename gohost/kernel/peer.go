@@ -45,12 +45,18 @@ func (k *Kernel) request(op string, v []byte) ([]byte, error) {
 			return nil, err
 		}
 		return dagcbor.Encode(ans)
-	case "chain":
-		// The chain module's reads (Peers.Chain), over the export's one chain view.
-		if k.peers.Chain == nil {
+	case "chain.check":
+		// The chain's one host function (Peers.ChainCheck): the half of a pass kept on the frame
+		// running (Reply.Chain).
+		if k.peers.ChainCheck == nil {
 			return nil, errors.New("this host answers no chain")
 		}
-		return k.peers.Chain(k.chainView, v)
+		ans, half, err := k.peers.ChainCheck(v)
+		if err != nil {
+			return nil, err
+		}
+		k.half = half
+		return ans, nil
 	}
 	return nil, fmt.Errorf("this host answers no %s", op)
 }

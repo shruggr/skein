@@ -7,7 +7,7 @@
 //! imports and the SDK's dag-cbor codec only, as test/call/next.zig.
 //!
 //! As a call (input kind "call"), by `fn`:
-//!   admits     the submit row's own check (before `chain.beef`): {pass: null} when the request's body
+//!   admits     the submit row's own check (before `kernel.beef`): {pass: null} when the request's body
 //!              is bytes and not empty; else {refuse: {status: 400, code: "ERR_EMPTY", reason}}
 //!   read       the read row /txstatus/tx/<txid hex>: {status: 200, body: dag-cbor {txid, submitted:
 //!              bool, status: <text | null>, height: <int | null>}} from this instance's own facts
@@ -24,7 +24,7 @@
 //!              <name>; 404 {error} when it holds none
 //! As a step (input kind "step": {class, method, arrival, …}; output {fields, next: {done}}), by
 //! `class` (each has one method, `start`):
-//!   submitted  the submit row's handler: its request's body is the envelope chain.beef handed on
+//!   submitted  the submit row's handler: its request's body is the envelope kernel.beef handed on
 //!              ({form, beef: <the BEEF's pointer record>, subject?, txid: <hex>}); the txid is the
 //!              envelope's `txid` (the one the check proved, the door's tx); states the fact
 //!              txstatus/tx/<txid hex> {beef: <the envelope's pointer>},
@@ -159,7 +159,7 @@ pub fn main() u8 {
     const arr = in.get("arrival") orelse fail("no arrival");
     const req = arr.get("request") orelse Value.null;
     if (std.mem.eql(u8, func, "submitted")) {
-        // What chain.beef handed on: the body is the envelope {form, beef: <pointer record>,
+        // What kernel.beef handed on: the body is the envelope {form, beef: <pointer record>,
         // subject?, txid: <hex>} — the txid the check proved.
         const env = req.get("body") orelse fail("no body");
         const pointer = Value.cidOf(env.get("beef")) orelse fail("the body is no envelope");

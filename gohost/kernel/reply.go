@@ -23,6 +23,11 @@ type Reply struct {
 	// (Range.Own), as the host served them, each once (design-agreed-2026-12-05 sections 2b, 2b-2): a
 	// CHECK's are the conditions of its request's commit.
 	Reads []store.Range
+	// Chain: the chain's half of this frame (kernel-app section 6): what the chain's one host
+	// function worked out for the BEEF or the rejection the frame handed it — the records it would
+	// write and the versions it read, as the store's conditions. A CHECK's rides the write of its
+	// request's commit (the pool's join); nil: none.
+	Chain *store.ChainPart
 }
 
 // Failed (WP-K2): Code FailedNotAppended — nothing of the write is in the store and the kernel

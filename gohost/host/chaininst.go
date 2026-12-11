@@ -4,8 +4,9 @@ package host
 // `chain` (store.ChainSource names the chain's own records as a source; the instance's own log is
 // nobody's source): the kernel honours its row POST /kernel/reject (handler kernel.reject, role
 // chain.status, gohost/chainimage) only in the instance of that handle. A rejection is a signed request
-// to it; its COMMIT records chain/tx/<txid> rejected — the chain module's part in the write that saves
-// the entry, the request's record the statement it links.
+// to it; its CHECK hands it to the chain's one host function (chain.check {reject}), whose half —
+// chain/tx/<txid> rejected, the request's record the statement it links — rides the write of its
+// admitting step.
 //
 // The stock host makes it at a home's first start the way it makes the host instance (hosting.go):
 // from its embedded image, which carries the claim row and no root, so it is born UNCLAIMED and whoever

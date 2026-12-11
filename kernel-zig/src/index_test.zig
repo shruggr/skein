@@ -77,12 +77,9 @@ const Mem = struct {
     fn keyPut(ctx: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
         return self(ctx).keys.put(key, value);
     }
-    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = noSource, .chainPart = noTx };
+    const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .source = noSource };
     fn noSource(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {
         return null;
-    }
-    fn noTx(_: *anyopaque, _: []const u8) anyerror!void {
-        return error.ReadOnly;
     }
     fn backend(m: *Mem) index.Backend {
         return .{ .ctx = m, .vt = &vt };

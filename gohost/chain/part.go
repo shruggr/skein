@@ -12,8 +12,8 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// Module: the kernel's `skein_chain` export on a pooled kernel with nothing open (pool.Pool.Chain):
-// a frame {op, v} → its answer {ok} | {refused} (kernel-zig/src/chain_peer.zig).
+// Module: the chain module's one export (module.go; kernel-zig/src/chain_methods.zig): a frame {op, v}
+// → its answer {ok} | {refused}.
 type Module func(ctx context.Context, frame []byte) ([]byte, error)
 
 // What the module decided (module.Part), as it comes over the wire.
@@ -249,7 +249,7 @@ func (r *Refusal) Error() string { return fmt.Sprintf("chain: %d %s: %s", r.Stat
 // call: one public method → its `ok` value, or the module's refusal.
 func call(ctx context.Context, m Module, op string, v map[string]any) (map[string]any, *Refusal, error) {
 	if m == nil {
-		return nil, nil, errors.New("chain: the module is not started (Service.Start)")
+		return nil, nil, errors.New("chain: no module")
 	}
 	b, err := m(ctx, dagcbor.MustEncode(map[string]any{"op": op, "v": v}))
 	if err != nil {

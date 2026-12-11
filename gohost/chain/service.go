@@ -11,7 +11,9 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
+	"github.com/shruggr/skein/gohost/chainwasm"
 	"github.com/shruggr/skein/gohost/dagcbor"
+	"github.com/shruggr/skein/gohost/engine"
 	"github.com/shruggr/skein/gohost/store"
 )
 
@@ -51,6 +53,10 @@ type Config struct {
 	// its network: a Network given that is not it is refused (ErrNetwork).
 	Network Network
 	Log     *slog.Logger
+	// Runtime: the engine the chain module runs on (required: the host's, as its kernel's).
+	Runtime engine.Runtime
+	// Wasm: the chain module's bytes; nil: gohost/chainwasm's.
+	Wasm []byte
 }
 
 // Service: the host's half of the chain (the package comment).
@@ -58,7 +64,8 @@ type Service struct {
 	st  store.Engine
 	c   Config
 	log *slog.Logger
-	mod Module
+	m   *module // the chain module (module.go)
+	mod Module  // its one export over this service's reads (run)
 	net Network
 
 	mu  sync.Mutex // the header writes and memory's apply, one at a time (plan 5.1 C45)
@@ -67,9 +74,9 @@ type Service struct {
 	validated recent[chainhash.Hash] // the txids whose scripts this host's module passed lately (Q-F)
 }
 
-// New: the chain service over the store, its memory loaded from the store's chain (none yet: a new
-// chain, made at Start, of Config.Network). Nothing is written and the module is not called until
-// Start.
+// New: the chain service over the store, its module compiled on Config.Runtime, its memory loaded
+// from the store's chain (none yet: a new chain, made at Start, of Config.Network). Nothing is
+// written and the module is not called until Start. Close frees the module.
 func New(c Config) (*Service, error) {
 	if c.Store == nil {
 		return nil, errors.New("chain: Config.Store is required")
@@ -94,14 +101,54 @@ func New(c Config) (*Service, error) {
 		m = &memory{}
 	}
 	s.mem = m
+	if c.Runtime == nil {
+		return nil, errors.New("chain: Config.Runtime is required (the chain module runs on it)")
+	}
+	wasm := c.Wasm
+	if wasm == nil {
+		wasm = chainwasm.Bytes()
+	}
+	if s.m, err = newModule(c.Runtime, wasm); err != nil {
+		return nil, err
+	}
+	s.mod = s.run
 	return s, nil
 }
 
-// Start: the module reached (the pool's skein_chain). A new chain's block 0 is written — the header
-// method's first run, block 0 stated as every header is — and a stored chain's network compared with
-// Config.Network; then the follow-on of every owed note a stop left is written (plan 5.2.8, G9).
-func (s *Service) Start(ctx context.Context, m Module) error {
-	s.mod = m
+// Close frees the chain module. Calls running finish; later calls fail (ErrClosed).
+func (s *Service) Close() error { return s.m.close() }
+
+// run: one call of the chain module, its reads answered by Read over one chain view of the store,
+// opened at the call's first read that needs it and closed when the call returns.
+func (s *Service) run(_ context.Context, frame []byte) ([]byte, error) {
+	return s.callWith(frame, s.Read)
+}
+
+// callWith: one call of the chain module, its reads answered by read over the call's one chain view.
+func (s *Service) callWith(frame []byte, read func(view func() (store.View, error), v []byte) ([]byte, error)) ([]byte, error) {
+	var v store.View
+	defer func() {
+		if v != nil {
+			v.Close()
+		}
+	}()
+	view := func() (store.View, error) {
+		if v == nil {
+			x, err := s.st.ChainView()
+			if err != nil {
+				return nil, err
+			}
+			v = x
+		}
+		return v, nil
+	}
+	return s.m.call(frame, func(req []byte) ([]byte, error) { return read(view, req) })
+}
+
+// Start: a new chain's block 0 is written — the header method's first run, block 0 stated as every
+// header is — and a stored chain's network compared with Config.Network; then the follow-on of every
+// owed note a stop left is written (plan 5.2.8, G9).
+func (s *Service) Start(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, v, _ := s.mem.tipNow(); v == 0 {
@@ -143,19 +190,59 @@ func (s *Service) Tip() Tip {
 // module called again from a fresh read — when a commit changed a fact it relied on.
 const retries = 16
 
-// Part: an instance's COMMIT's chain part (skein_store.chain_part: the module's recording, dag-cbor)
-// as the store's conditions. The pool's join adds it to the instance's batch; what it saves the store
-// reports (store.Engine.OnSave), as every save.
-func (s *Service) Part(b []byte) (store.ChainPart, error) {
-	x, err := dagcbor.Decode(b)
+// Check: THE CHAIN'S ONE HOST FUNCTION, `chain.check` (kernel-app section 6; the kernel's
+// scheduler.zig chainSubmit; pool.Chain): a dag-cbor `{beef: bytes}` (a BEEF, whoever hands it) or
+// `{reject: {txid, reason, statement}}` (kernel.reject). The module validates it and works out its
+// WHOLE HALF over the chain as it stands — the records it would write and the versions it read —
+// and the call answers at once: `{pass: {…}}` with the half as the store's conditions, or
+// `{refused: {status, code, reason}}` (the chain's word) with none. Nothing is written or reserved:
+// the half rides the write of the step this call belongs to (the pool's join); a version it read
+// that changed refuses that write (ErrRefused, the kernel's `again`), and the call is made again
+// from a fresh read — the scripts it passed are not run again (the validated set, Q-F). What the
+// write saves the store reports (store.Engine.OnSave), as every save.
+func (s *Service) Check(ctx context.Context, req []byte) ([]byte, *store.ChainPart, error) {
+	m, err := dagcbor.Map(req)
+	if err != nil || len(m) != 1 {
+		return nil, nil, errors.New("chain.check: want {beef} or {reject}")
+	}
+	var op string
+	var v map[string]any
+	if b, ok := m["beef"].([]byte); ok {
+		op, v = "beef", map[string]any{"beef": b}
+	} else if r, ok := m["reject"].(map[string]any); ok {
+		op, v = "reject", r
+	} else {
+		return nil, nil, errors.New("chain.check: want {beef} or {reject}")
+	}
+	b, err := s.mod(ctx, dagcbor.MustEncode(map[string]any{"op": op, "v": v}))
 	if err != nil {
-		return store.ChainPart{}, bad("a commit's part", err)
+		return nil, nil, err
+	}
+	fs, err := dagcbor.Fields(b)
+	if err != nil {
+		return nil, nil, bad(op, err)
+	}
+	if fs["refused"] != nil {
+		return b, nil, nil // the chain's word, as it is
+	}
+	ok, err := dagcbor.Fields(fs["ok"])
+	if err != nil || ok["pass"] == nil || ok["part"] == nil {
+		return nil, nil, bad(op, "an answer with neither refused nor {pass, part}")
+	}
+	x, err := dagcbor.Decode(ok["part"])
+	if err != nil {
+		return nil, nil, bad(op, err)
 	}
 	p, err := partOf(x)
 	if err != nil {
-		return store.ChainPart{}, err
+		return nil, nil, err
 	}
-	return p.chainPart(), nil
+	cp := p.chainPart()
+	ans, err := dagcbor.Encode(map[string]any{"pass": ok["pass"]})
+	if err != nil {
+		return nil, nil, err
+	}
+	return ans, &cp, nil
 }
 
 // write: one of the host's own writes made from a public method (a proof, a follow-on): the method

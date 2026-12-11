@@ -49,14 +49,15 @@ func newNode(t *testing.T, s store.Engine) *node {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc, err := chain.New(chain.Config{Store: s, Network: chain.Regtest})
+	svc, err := chain.New(chain.Config{Store: s, Network: chain.Regtest, Runtime: eng.Runtime()})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { svc.Close() })
 	if n.p, err = pool.New(pool.Config{Engine: eng, Store: s, Chain: svc}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Start(n.ctx, n.p.Chain); err != nil {
+	if err := svc.Start(n.ctx); err != nil {
 		t.Fatal(err)
 	}
 	return n

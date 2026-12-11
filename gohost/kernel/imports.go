@@ -33,7 +33,6 @@ func imports() []engine.HostDef {
 		def("skein_store", "key_range", i32s(7), i32s(1), keyRange),
 		def("skein_store", "key_put", i32s(5), i32s(1), keyPut),
 		def("skein_store", "source", i32s(2), i32s(1), storeSource),
-		def("skein_store", "chain_part", i32s(3), i32s(1), chainPart),
 		def("skein_engine", "compile", i32s(4), i32s(1), engCompile),
 		def("skein_engine", "imports", i32s(1), i32s(1), engImports),
 		def("skein_engine", "take", i32s(1), nil, take),
@@ -223,7 +222,7 @@ func storeBegin(k *Kernel, s []uint64) error {
 // commit(id, step, step_len): the batch, settling the step it carries (dag-cbor {thread, facts,
 // ended, client?, kernel}; step_len 0: none; store.Conditional.Step), held to the reads the frame
 // noted since its begin. 0 written; -1 a store error (a view's refusal, a step that is not one, a
-// store that settles none, included); -3 a condition of the write no longer held (store.ErrRefused: a read it depends on changed, or the chain's part's), nothing of
+// store that settles none, included); -3 a condition of the write no longer held (store.ErrRefused: a read it depends on changed, or one of the chain's half's), nothing of
 // the batch written.
 func storeCommit(k *Kernel, s []uint64) error {
 	st, err := k.store(arg(s, 0))
@@ -366,32 +365,6 @@ func sameKeys(a, b [][]byte) bool {
 		}
 	}
 	return true
-}
-
-// ChainPartTaker: a writer that takes skein_store.chain_part — the host's join (pool), which turns
-// the chain module's part into the store's conditions and commits it with the batch.
-type ChainPartTaker interface {
-	ChainPart(part []byte) error
-}
-
-// chain_part: the chain module's part of the open batch (its recording at a COMMIT, dag-cbor): 0, or
-// -1 (a store that joins no chain, a second part, no batch).
-func chainPart(k *Kernel, s []uint64) error {
-	st, err := k.store(arg(s, 0))
-	if err != nil {
-		return err
-	}
-	b, err := k.memCopy(arg(s, 1), arg(s, 2))
-	if err != nil {
-		return err
-	}
-	n, ok := st.(ChainPartTaker)
-	if !ok {
-		set(s, -1)
-		return nil
-	}
-	answer(s, n.ChainPart(b))
-	return nil
 }
 
 func storeRollback(k *Kernel, s []uint64) error {

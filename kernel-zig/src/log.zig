@@ -13,15 +13,17 @@
 //            {principal?: bytes(33), scheme?: text, base?: uint, row: <link to the matched row's
 //            block, the block its `kernel/route/…` statement links>, checks:
 //            [<names that ran>], blocks?: [<cids the checks stored>], tx?: {beef: <cid>, txid:
-//            bytes(32)}, read?: {source, name, version: bytes, cid}, relied?: [{source, name,
+//            bytes(32), version, status}, read?: {source, name, version: bytes, cid}, relied?: [{source, name,
 //            version: bytes, cid}], received?: <cid>, unique?: <cid>}. `unique` (WP-K12): a signed request's
 //            replay key, the CID of what its signature covers (door.zig replayKey). `blocks`: every
-//            block written for the entry. `tx` (format 23): what `chain.beef` proved — the BEEF's
+//            block written for the entry. `tx` (format 30): what `kernel.beef` proved — the BEEF's
 //            pointer record (dag-cbor, among `blocks` with the transactions and merkle nodes it was
-//            taken apart into; no raw block) and its subject's txid; the entry's write carried the
-//            chain's part and landed with it. `read`: a ping's — the version after the one taken.
-//            `relied` (format 23): every fact the decision stood on — the chain recording's
-//            reliances and the fact rows a check read of another source. `base`
+//            taken apart into; no raw block), its subject's txid, and the subject's status after the
+//            chain's half (the version of its `chain/tx/<txid>` and the word: the follow fact's
+//            first content); the entry's write carried the chain's half (the host's, kept with the
+//            CHECK) and landed with it. `read`: a ping's — the version after the one taken.
+//            `relied` (format 23): the fact rows a check read of another source (format 30: the
+//            chain's own reliances are its half's conditions, not named here). `base`
 //            (a request's; absent when 0): the bytes of the signed `path` before the route — the
 //            host names it with the arrival, the route is path[base..]. When a check handed the
 //            package back rewritten, the entry's `request` (or `event`) names the REWRITTEN record,
@@ -303,6 +305,19 @@ fn hexOf(a: std.mem.Allocator, b: []const u8) ![]u8 {
 
 /// Design 2e: the facts of admitted entries: `kernel/request/<the route's address>`.
 pub const REQUEST_FACTS = "kernel/request/";
+
+/// Kernel-app section 6: an instance's follow facts, `kernel/chain/tx/<txid hex>` — the chain is part
+/// of the host interface, not a service by name, so the fact is not a service request (not under
+/// `kernel/srv/`); only the kernel states it (the step that carries the chain's half, and the
+/// chain's status handler). The host finds the instances following a transaction by its name
+/// (the store's name keys).
+pub const CHAIN_TX_FACTS = "kernel/chain/tx/";
+
+/// The follow fact of a transaction: `kernel/chain/tx/<txid hex>`, the hex in display order (as the
+/// chain's own `chain/tx/<txid hex>` names it).
+pub fn chainTxFactName(a: std.mem.Allocator, txid_hex: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ CHAIN_TX_FACTS, txid_hex });
+}
 
 /// Design 2e: an admitted entry is a fact named by its route's address — a request or read row's
 /// `path`, an event row's `name` (dispatch.zig Row.key) — after `kernel/request/`, one leading `/`

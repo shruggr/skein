@@ -15,12 +15,13 @@ type Peers struct {
 	// Wallet answers a BRC-100 request frame with a result frame (raw frames: the dag-cbor byte
 	// string around them is this package's). Nil: "this host answers no wallet".
 	Wallet func(frame []byte) ([]byte, error)
-	// Chain answers the chain module's reads (kernel-zig/src/chain_peer.zig: header, tip, latest,
-	// under, get, validated, verified): a dag-cbor request in, its answer out, or an error whose
-	// text the kernel carries. `view` is the one chain view of the export running, opened by the
-	// Kernel at the first read that asks for it (through Source(store.ChainSource)) and closed when
-	// the export returns. Nil: "this host answers no chain".
-	Chain func(view func() (store.View, error), v []byte) ([]byte, error)
+	// ChainCheck: the chain's one host function, `chain.check` (kernel-app section 6;
+	// kernel-zig/src/scheduler.zig chainSubmit): a dag-cbor request ({beef} or {reject}) in, the
+	// answer ({pass} or {refused}) out, or an error whose text the kernel carries; with a pass, the
+	// chain's whole half as the store's conditions — kept on the frame running and handed out with
+	// its answer (Reply.Chain), for the write of the step it belongs to. Nil: "this host answers no
+	// chain".
+	ChainCheck func(v []byte) ([]byte, *store.ChainPart, error)
 	// Source answers skein_store.source (the one read): a read-only view of the committed
 	// state of another source, an instance by its handle or the chain (store.ChainSource); a nil
 	// view: no such source. The Kernel closes it when the export call that opened it returns (there
@@ -51,7 +52,7 @@ type Kernel struct {
 
 	stores  [4]store.Store // by kernel store id (1..3); set by an open or Boot, cleared by Close
 	sources []*noted       // skein_store.source's views, ids 4…; closed when the export call returns
-	chainV  store.View     // the chain module's reads' one view (Peers.Chain); closed when the export call returns
+	half    *store.ChainPart // the chain's half of the frame running (Peers.ChainCheck; Reply.Chain)
 	reads   []store.Range  // the reads made through them in the frame running (Reply.Reads); since its begin, in a write
 	writing bool           // the instance's own batch (store id 1) is open: its key reads are noted (reader)
 	peers   Peers
@@ -121,35 +122,12 @@ func (k *Kernel) bind(p Peers, ss ...store.Store) {
 
 func (k *Kernel) unbind() { k.release(); k.stores = [4]store.Store{}; k.peers = Peers{} }
 
-// release: every source the kernel bound in the call just ended, closed, and the chain reads' view.
+// release: every source the kernel bound in the call just ended, closed.
 func (k *Kernel) release() {
 	for _, v := range k.sources {
 		v.Store.(store.View).Close()
 	}
 	k.sources = nil
-	if k.chainV != nil {
-		k.chainV.Close()
-		k.chainV = nil
-	}
-}
-
-// chainView: the chain reads' one view of the export running (opened at its first use).
-func (k *Kernel) chainView() (store.View, error) {
-	if k.chainV != nil {
-		return k.chainV, nil
-	}
-	if k.peers.Source == nil {
-		return nil, errors.New("this host gives no chain view")
-	}
-	v, err := k.peers.Source(store.ChainSource)
-	if err != nil {
-		return nil, err
-	}
-	if v == nil {
-		return nil, errors.New("this host gives no chain view")
-	}
-	k.chainV = v
-	return v, nil
 }
 
 // ------------------------------------------------------------------ calling the kernel's exports
@@ -333,33 +311,6 @@ func (k *Kernel) Boot(src, dst store.Store, args []byte, p Peers) ([]byte, error
 	return k.result(r)
 }
 
-// Chain: skein_chain — one of the chain module's public methods (headers, follow, proof, network),
-// with nothing open before or after: a frame {op, v} → its answer {ok} | {refused} (dag-cbor); a
-// *Refusal for a frame that is not one or a method that failed (a read's failure text included).
-// Its reads go to p.Chain, over the chain view it opens at the first (closed when it returns).
-func (k *Kernel) Chain(frame []byte, p Peers) ([]byte, error) {
-	if err := k.usable(); err != nil {
-		return nil, err
-	}
-	k.bind(p)
-	defer k.unbind()
-	fp, fn, err := k.push(frame)
-	if err != nil {
-		return nil, err
-	}
-	r, err := k.x("skein_chain", fp, fn)
-	if err != nil {
-		return nil, err
-	}
-	if err := k.free(fp, fn); err != nil {
-		return nil, err
-	}
-	if r < 0 {
-		return nil, k.status(r)
-	}
-	return k.result(r)
-}
-
 // ------------------------------------------------------------------ the frame exports
 
 // Op: skein_call with the frame {op, v}; v any dagcbor value (nil is null).
@@ -372,7 +323,7 @@ func (k *Kernel) Op(op string, v any) (Reply, error) {
 	if err != nil {
 		return Reply{}, err
 	}
-	k.reads = nil
+	k.reads, k.half = nil, nil
 	r, err := k.x("skein_call", p, n)
 	if err != nil {
 		return Reply{}, err
@@ -382,6 +333,7 @@ func (k *Kernel) Op(op string, v any) (Reply, error) {
 		return Reply{}, err
 	}
 	rep.Reads, k.reads = k.reads, nil
+	rep.Chain, k.half = k.half, nil
 	return rep, k.free(p, n)
 }
 
