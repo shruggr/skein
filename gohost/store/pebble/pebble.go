@@ -711,7 +711,7 @@ func (w *writer) Commit() error {
 		if err != nil {
 			return err
 		}
-		if store.Digest(rows) != r.Digest {
+		if !r.Holds(rows) {
 			if r.Own {
 				return &store.Refused{Own: true, Key: clone(r.Lo)}
 			}

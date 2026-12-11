@@ -11,7 +11,7 @@ import (
 )
 
 // Reads of another source relied on (store.Range; design-agreed-2026-12-05 section 2b): the write
-// goes through only if reading the same keys again gives the same answer. Run by Run and
+// goes through only if reading the same keys again finds the same keys (the names and versions). Run by Run and
 // RunConcurrent.
 
 // putKeys: k=v pairs committed into set's keys (a batch of its own).
@@ -53,7 +53,7 @@ func read(t testing.TB, e store.Engine, source, lo, hi string, limit int, revers
 	}
 	rows, err := v.Keys([]byte(lo), h, limit, reverse)
 	must(t, err)
-	return store.Range{Source: source, Lo: []byte(lo), Hi: h, Limit: limit, Reverse: reverse, Digest: store.Digest(rows)}
+	return store.Range{Source: source, Lo: []byte(lo), Hi: h, Limit: limit, Reverse: reverse, Got: store.Found(rows)}
 }
 
 // readFact: every version of fact name of source (limit 0), the first (limit 1) or the latest
@@ -74,7 +74,7 @@ func own(t testing.TB, e store.Engine, set, lo, hi string) store.Range {
 	}
 	rows, err := v.Keys([]byte(lo), h, 0, false)
 	must(t, err)
-	return store.Range{Own: true, Lo: []byte(lo), Hi: h, Digest: store.Digest(rows)}
+	return store.Range{Own: true, Lo: []byte(lo), Hi: h, Got: store.Found(rows)}
 }
 
 // relying: a set batch moving the stream pointer, holding rs; the commit's answer.
@@ -116,12 +116,12 @@ func runReads(t *testing.T, eng Engine) {
 		must(t, err)
 		wantViewPtr(t, e, "a", tip)
 	})
-	t.Run("reads: a changed read of another set refuses the whole write; nothing of it written", func(t *testing.T) {
+	t.Run("reads: a changed read of another set (a new version of its fact) refuses the whole write; nothing of it written", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		putKeys(t, e, "b", fk("f", "1"), "one")
 		r := readFact(t, e, "b", "f", 0, false)
-		putKeys(t, e, "b", fk("f", "1"), "ONE")
+		putKeys(t, e, "b", fk("f", "2"), "two")
 		c, err := relying(t, writer(t, e, "a"), nil, "a one", r)
 		wantReadRefused(t, err, "b")
 		wantViewPtr(t, e, "a", nil)
@@ -154,16 +154,16 @@ func runReads(t *testing.T, eng Engine) {
 		e := eng.New(t)
 		defer e.Close()
 		v := view(t, e, "b")
-		k, ok, err := v.Key([]byte(fk("name/x", "1")))
+		_, ok, err := v.Key([]byte(fk("name/x", "1")))
 		must(t, err)
 		v.Close()
-		none := store.KeyRange("b", []byte(fk("name/x", "1")), k, ok)
+		none := store.KeyRange("b", []byte(fk("name/x", "1")), ok)
 		putKeys(t, e, "b", fk("name/x", "1"), "taken")
 		_, err = relying(t, writer(t, e, "a"), nil, "a one", none)
 		wantReadRefused(t, err, "b")
 		putChainKeys(t, e, fk("tx/1", "1"), "pending")
 		r := readFact(t, e, store.ChainSource, "tx/1", 0, false)
-		putChainKeys(t, e, fk("tx/1", "1"), "mined")
+		putChainKeys(t, e, fk("tx/1", "2"), "mined")
 		_, err = relying(t, writer(t, e, "a"), nil, "a one", r)
 		wantReadRefused(t, err, store.ChainSource)
 		wantViewPtr(t, e, "a", nil)
@@ -184,18 +184,19 @@ func runReads(t *testing.T, eng Engine) {
 	t.Run("reads: an own read is of the writer's committed keys, any width; changed: refused (Refused.Own)", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
-		putKeys(t, e, "a", "k", "1")
+		putKeys(t, e, "a", fk("k", "1"), "1")
 		r := own(t, e, "a", "", "")
 		w := writer(t, e, "a")
 		c, d := blk("a one")
 		must(t, w.Begin())
 		must(t, w.Put(c, d))
-		must(t, w.PutKey([]byte("k"), []byte("2"))) // the batch's own write is not what was read
+		must(t, w.PutKey([]byte(fk("k", "2")), []byte("2"))) // the batch's own write is not what was read
 		must(t, w.SetPointer(Pointer, c, nil))
 		must(t, chainer(t, w).Hold(r))
 		must(t, w.Commit())
-		stale := own(t, e, "a", "k", "k\x00")
-		putKeys(t, e, "a", "k", "3")
+		klo, khi := fact("k")
+		stale := own(t, e, "a", klo, khi)
+		putKeys(t, e, "a", fk("k", "3"), "3")
 		_, err := relying(t, writer(t, e, "a"), c, "a two", stale)
 		wantOwnRefused(t, err)
 	})
@@ -221,7 +222,7 @@ func runReads(t *testing.T, eng Engine) {
 			t.Fatal(err)
 		}
 		lo, hi := fact("f")
-		stale := store.Range{Source: "b", Lo: []byte(lo), Hi: []byte(hi), Digest: store.Digest(nil)}
+		stale := store.Range{Source: "b", Lo: []byte(lo), Hi: []byte(hi)}
 		putKeys(t, e, "b", fk("f", "1"), "1")
 		must(t, w.Begin())
 		must(t, chainer(t, w).Hold(stale))

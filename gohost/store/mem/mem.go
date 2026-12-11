@@ -477,7 +477,7 @@ func (e *Engine) checkReadsLocked(set string, rs []store.Range) error {
 		case r.Source == store.ChainSource:
 			m = e.chainKeys
 		}
-		if store.Digest(keyRange(m, r.Lo, r.Hi, r.Limit, r.Reverse)) != r.Digest {
+		if !r.Holds(keyRange(m, r.Lo, r.Hi, r.Limit, r.Reverse)) {
 			if r.Own {
 				return &store.Refused{Own: true, Key: clone(r.Lo)}
 			}

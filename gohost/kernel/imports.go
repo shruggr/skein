@@ -39,7 +39,7 @@ func imports() []engine.HostDef {
 		def("skein_store", "source", i32s(2), i32s(1), storeSource),
 		def("skein_store", "chain_part", i32s(3), i32s(1), chainPart),
 		def("skein_store", "replay", i32s(1), i32s(1), storeReplay),
-		def("skein_store", "hold", i32s(8), i32s(1), storeHold),
+		def("skein_store", "hold", i32s(9), i32s(1), storeHold),
 		def("skein_engine", "compile", i32s(4), i32s(1), engCompile),
 		def("skein_engine", "instantiate", i32s(1), i32s(1), engInstantiate),
 		def("skein_engine", "run", i32s(4), i32s(1), engRun),
@@ -261,9 +261,10 @@ func storeSource(k *Kernel, s []uint64) error {
 	return nil
 }
 
-// noted: a store as the kernel reads it, every key read noted on the Kernel (Reply.Reads) with a
-// digest of its answer (design-agreed-2026-12-05 section 2b-2, narrowed 2026-12-08: what a check read
-// is a condition of its commit): another source's view (the host serves every read of another source,
+// noted: a store as the kernel reads it, every key read noted on the Kernel (Reply.Reads) by the
+// names and versions it found, its fact keys (store.Range.Got; design-agreed-2026-12-05 section 2b-2,
+// narrowed 2026-12-08: what a check read is a condition of its commit; kernel-app-agreed-2026-12-10
+// section 3: "its version was x"): another source's view (the host serves every read of another source,
 // so the host notes it), and the instance's own store while a CHECK runs (Check: own, filed as the
 // instance's own, Range.Own, whatever its width). A read of another source across more than one fact
 // (a prefix: store.FactOf false) is NOT noted: it is not compared and holds nothing (the owner,
@@ -291,7 +292,7 @@ func (n *noted) Key(key []byte) ([]byte, bool, error) {
 	v, ok, err := n.Store.Key(key)
 	if err == nil {
 		// The same rule as Keys: of another source only a fact's key is held.
-		r := n.rangeOf(store.KeyRange("", key, v, ok))
+		r := n.rangeOf(store.KeyRange("", key, ok))
 		if _, one := store.FactOf(r); r.Own || one {
 			n.k.note(r)
 		}
@@ -302,7 +303,7 @@ func (n *noted) Key(key []byte) ([]byte, bool, error) {
 func (n *noted) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
 	rows, err := n.Store.Keys(lo, hi, limit, reverse)
 	if err == nil {
-		r := n.rangeOf(store.Range{Lo: append([]byte(nil), lo...), Limit: limit, Reverse: reverse, Digest: store.Digest(rows)})
+		r := n.rangeOf(store.Range{Lo: append([]byte(nil), lo...), Limit: limit, Reverse: reverse, Got: store.Found(rows)})
 		if hi != nil {
 			r.Hi = append([]byte(nil), hi...)
 		}
@@ -313,15 +314,28 @@ func (n *noted) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error)
 	return rows, err
 }
 
-// note: r among the frame's reads, once (a read made again with the same answer adds nothing).
+// note: r among the frame's reads, once (a read made again that found the same keys adds nothing).
 func (k *Kernel) note(r store.Range) {
 	for _, x := range k.reads {
-		if x.Own == r.Own && x.Source == r.Source && x.Limit == r.Limit && x.Reverse == r.Reverse && x.Digest == r.Digest &&
+		if x.Own == r.Own && x.Source == r.Source && x.Limit == r.Limit && x.Reverse == r.Reverse && sameKeys(x.Got, r.Got) &&
 			bytes.Equal(x.Lo, r.Lo) && bytes.Equal(x.Hi, r.Hi) && (x.Hi == nil) == (r.Hi == nil) {
 			return
 		}
 	}
 	k.reads = append(k.reads, r)
+}
+
+// sameKeys: the same keys in the same order.
+func sameKeys(a, b [][]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !bytes.Equal(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // ChainPartTaker: a writer that takes skein_store.chain_part — the host's join (pool), which turns
@@ -526,10 +540,11 @@ func storeReplay(k *Kernel, s []uint64) error {
 }
 
 // hold: a read of the instance's own keys the open batch relies on — the keys in [lo, hi) (hi_len 0:
-// no upper bound), at most limit (0: all), in key order or reverse, answered rows whose digest
-// (store.Digest) is the 32 bytes at digest — held on the writer as an own Range (store.Conditional):
-// its commit reads the same keys again and is refused (-3) when they answer otherwise. 0, or -1 (no
-// batch, a view, a store that holds no conditions).
+// no upper bound), at most limit (0: all), in key order or reverse, that found the keys at got (rows
+// u32le klen ‖ key, the framing key_range answers in, without values; got_len 0: none) — held on the
+// writer as an own Range (store.Conditional, Got): its commit reads the same keys again and is
+// refused (-3) when they are other keys. 0, or -1 (no batch, a view, a store that holds no
+// conditions). Keys not so framed: the kernel's defect, the call fails.
 func storeHold(k *Kernel, s []uint64) error {
 	st, err := k.store(arg(s, 0))
 	if err != nil {
@@ -545,17 +560,25 @@ func storeHold(k *Kernel, s []uint64) error {
 			return err
 		}
 	}
-	d, err := k.memCopy(arg(s, 7), 32)
+	b, err := k.memCopy(arg(s, 7), arg(s, 8))
 	if err != nil {
 		return err
+	}
+	var got [][]byte
+	for len(b) > 0 {
+		if len(b) < 4 || uint64(len(b)-4) < uint64(binary.LittleEndian.Uint32(b)) {
+			return errors.New("the keys held are not rows u32le klen ‖ key")
+		}
+		n := binary.LittleEndian.Uint32(b)
+		got = append(got, b[4:4+n])
+		b = b[4+n:]
 	}
 	c, ok := st.(store.Conditional)
 	if !ok {
 		set(s, -1)
 		return nil
 	}
-	r := store.Range{Own: true, Lo: lo, Hi: hi, Limit: int(arg(s, 5)), Reverse: arg(s, 6) != 0}
-	copy(r.Digest[:], d)
+	r := store.Range{Own: true, Lo: lo, Hi: hi, Limit: int(arg(s, 5)), Reverse: arg(s, 6) != 0, Got: got}
 	answer(s, c.Hold(r))
 	return nil
 }

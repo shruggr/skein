@@ -245,8 +245,8 @@ const Mem = struct {
         try m.ptrs.put(try m.gpa.dupe(u8, name), try m.gpa.dupe(u8, cid));
     }
     const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = commit, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = keyClear, .source = source, .chainPart = chainPart, .replay = replay, .hold = hold };
-    fn hold(ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, digest: [32]u8) anyerror!void {
-        return self(ctx).keys.hold(lo, hi, limit, reverse, digest);
+    fn hold(ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, got: []const []const u8) anyerror!void {
+        return self(ctx).keys.hold(lo, hi, limit, reverse, got);
     }
     fn backend(m: *Mem) index.Backend {
         return .{ .ctx = m, .vt = &vt };
@@ -318,7 +318,7 @@ const Snap = struct {
         return error.ReadOnly;
     }
     const vt = index.Backend.VT{ .get = get, .has = has, .put = put, .begin = begin, .commit = begin, .rollback = rollback, .pointer = pointer, .setPointer = setPointer, .keyGet = keyGet, .keyRange = keyRange, .keyPut = keyPut, .keyDel = keyDel, .keyClear = begin, .source = noSource, .chainPart = noTx, .replay = begin, .hold = noHold };
-    fn noHold(_: *anyopaque, _: []const u8, _: ?[]const u8, _: usize, _: bool, _: [32]u8) anyerror!void {
+    fn noHold(_: *anyopaque, _: []const u8, _: ?[]const u8, _: usize, _: bool, _: []const []const u8) anyerror!void {
         return error.ReadOnly;
     }
     fn noSource(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {

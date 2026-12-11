@@ -14,7 +14,7 @@ pub const Keys = struct {
     /// keys at the commit (and by a backend at its pointer moves, `checkHolds`).
     holds: std.ArrayListUnmanaged(Hold) = .empty,
 
-    const Hold = struct { lo: []u8, hi: ?[]u8, limit: usize, reverse: bool, digest: [32]u8 };
+    const Hold = struct { lo: []u8, hi: ?[]u8, limit: usize, reverse: bool, got: [][]u8 };
 
     pub fn init(gpa: std.mem.Allocator) Keys {
         return .{ .gpa = gpa, .committed = std.StringHashMap([]u8).init(gpa) };
@@ -49,23 +49,28 @@ pub const Keys = struct {
         for (k.holds.items) |h| {
             k.gpa.free(h.lo);
             if (h.hi) |x| k.gpa.free(x);
+            for (h.got) |g| k.gpa.free(g);
+            k.gpa.free(h.got);
         }
         k.holds.clearAndFree(k.gpa);
     }
 
     /// A read the open batch relies on (Backend.VT.hold).
-    pub fn hold(k: *Keys, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, digest: [32]u8) !void {
+    pub fn hold(k: *Keys, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, got: []const []const u8) !void {
         _ = try k.open();
-        try k.holds.append(k.gpa, .{ .lo = try k.gpa.dupe(u8, lo), .hi = if (hi) |x| try k.gpa.dupe(u8, x) else null, .limit = limit, .reverse = reverse, .digest = digest });
+        const g = try k.gpa.alloc([]u8, got.len);
+        for (got, g) |x, *y| y.* = try k.gpa.dupe(u8, x);
+        try k.holds.append(k.gpa, .{ .lo = try k.gpa.dupe(u8, lo), .hi = if (hi) |x| try k.gpa.dupe(u8, x) else null, .limit = limit, .reverse = reverse, .got = g });
     }
 
-    /// Every held read answers as it did: else error.ConditionLost.
+    /// Every held read finds the keys it found, in order: else error.ConditionLost.
     pub fn checkHolds(k: *Keys) !void {
         var arena = std.heap.ArenaAllocator.init(k.gpa);
         defer arena.deinit();
         for (k.holds.items) |h| {
             const rows = try k.range(arena.allocator(), h.lo, h.hi, h.limit, h.reverse);
-            if (!std.mem.eql(u8, &index.rowsDigest(rows), &h.digest)) return error.ConditionLost;
+            if (rows.len != h.got.len) return error.ConditionLost;
+            for (rows, h.got) |r, g| if (!std.mem.eql(u8, r.key, g)) return error.ConditionLost;
         }
     }
 

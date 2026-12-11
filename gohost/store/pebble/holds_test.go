@@ -131,7 +131,7 @@ func factRead(t *testing.T, e store.Engine, source, name string) store.Range {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return store.Range{Source: source, Lo: lo, Hi: hi, Digest: store.Digest(rows)}
+	return store.Range{Source: source, Lo: lo, Hi: hi, Got: store.Found(rows)}
 }
 
 // commitSet: a batch of set moving its pointer to a block of body (from expected), putting keys kv
@@ -302,7 +302,7 @@ func TestCompareAndWriteIsOneStep(t *testing.T) {
 		}
 		// Its own read of fact y (absent), as the host files it: the instance's own.
 		k := fk("y", "1")
-		r := store.KeyRange("", k, nil, false)
+		r := store.KeyRange("", k, false)
 		r.Own = true
 		tip2, err := commitSet(h.e, set, tip, "own two", [][]byte{k, []byte("now here")}) // another commit of the set writes it
 		if err != nil {
@@ -315,9 +315,9 @@ func TestCompareAndWriteIsOneStep(t *testing.T) {
 		// Unchanged own keys, the chain area's same key changed: written.
 		v, _ := h.e.View(set)
 		cur, _ := storetest.At(v)
-		x, ok, _ := v.Key(fk("x", "1"))
+		_, ok, _ := v.Key(fk("x", "1"))
 		v.Close()
-		r2 := store.KeyRange("", fk("x", "1"), x, ok)
+		r2 := store.KeyRange("", fk("x", "1"), ok)
 		r2.Own = true
 		if err := h.e.ChainCommit(store.ChainPart{Puts: []store.KV{{Key: fk("x", "2"), Value: []byte("chain's next")}}}); err != nil {
 			t.Fatal(err)

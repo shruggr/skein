@@ -103,33 +103,17 @@ pub const Backend = struct {
         /// entry, no name key, nothing reported. Outside a batch, or a read-only backend: refused.
         replay: *const fn (ctx: *anyopaque) anyerror!void,
         /// A read of the store's own keys the open batch relies on (design 2b-2: "commit these writes
-        /// if what was read is unchanged"): `keyRange(lo, hi, limit, reverse)` answered rows whose
-        /// `rowsDigest` is `digest`. At the commit the store reads the same range again from its
-        /// committed keys; a different answer refuses the batch with error.ConditionLost, nothing
-        /// written. Outside a batch, or a read-only backend: refused.
-        hold: *const fn (ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, digest: [32]u8) anyerror!void,
+        /// if what was read is unchanged"; kernel-app-agreed §3: "its version was x"):
+        /// `keyRange(lo, hi, limit, reverse)` found the keys `got` (each a fact's name and version),
+        /// in that order. At the commit the store reads the same range again from its committed
+        /// keys; other keys refuse the batch with error.ConditionLost, nothing written. Outside a
+        /// batch, or a read-only backend: refused.
+        hold: *const fn (ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, got: []const []const u8) anyerror!void,
     };
 };
 
 /// One key and its value, as `keyRange` answers them.
 pub const KV = struct { key: []u8, value: []u8 };
-
-/// The digest of a `keyRange` answer, as the store compares a held read (Backend.VT.hold; the Go
-/// host's store.Digest): SHA-256 over u32be(len key) ‖ key ‖ u32be(len value) ‖ value per row, in
-/// the order answered.
-pub fn rowsDigest(rows: []const KV) [32]u8 {
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    var n: [4]u8 = undefined;
-    for (rows) |r| {
-        std.mem.writeInt(u32, &n, @intCast(r.key.len), .big);
-        h.update(&n);
-        h.update(r.key);
-        std.mem.writeInt(u32, &n, @intCast(r.value.len), .big);
-        h.update(&n);
-        h.update(r.value);
-    }
-    return h.finalResult();
-}
 
 /// One key of a map (without its tag) and its value, decoded.
 pub const Row = struct { key: []const u8, value: Value };
@@ -289,13 +273,13 @@ pub const Index = struct {
     fn holdGuard(ix: *Index, a: std.mem.Allocator) !void {
         const b = ix.backend;
         const lo = try stepLo(a);
-        var row: [1]KV = undefined;
-        var rows: []const KV = &.{};
-        if (ix.committed.step.get()) |c| {
-            row[0] = .{ .key = try cat(a, .{ lo, try versionKey(a, .{ .tick = ix.committed.tick, .i = 0 }) }), .value = try cbor.encode(a, .{ .cid = c }) };
-            rows = &row;
+        var key: [1][]const u8 = undefined;
+        var got: []const []const u8 = &.{};
+        if (ix.committed.step.get() != null) {
+            key[0] = try cat(a, .{ lo, try versionKey(a, .{ .tick = ix.committed.tick, .i = 0 }) });
+            got = &key;
         }
-        try b.vt.hold(b.ctx, lo, try stepHi(a), 1, true, rowsDigest(rows));
+        try b.vt.hold(b.ctx, lo, try stepHi(a), 1, true, got);
     }
 
     /// The position as the store holds it again (design 2b-2: a write refused because another writer

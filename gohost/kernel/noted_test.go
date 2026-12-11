@@ -137,3 +137,50 @@ func TestPrefixReadOfAnotherSourceIsNotNoted(t *testing.T) {
 		t.Fatalf("an own read whose keys changed: %v, want refused (own)", err)
 	}
 }
+
+// kernel-app-agreed §3: a read is noted by the names and versions it found (store.Range.Got), not
+// by its answer: the newest of a fact by name is "its version was x"; a fact read absent is "there
+// was none"; a range read is every name and version it returned, in order.
+func TestReadsAreNotedByTheVersionsFound(t *testing.T) {
+	e, err := pebble.Open(filepath.Join(t.TempDir(), "db"), pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	fk := func(name string, v uint64) []byte { return store.FactKey(name, v) }
+	for _, set := range []string{"a", "b"} {
+		w, _ := e.Writer(set)
+		w.Begin()
+		for _, k := range [][]byte{fk("f", 1), fk("f", 2), fk("x/a", 1), fk("x/b", 3)} {
+			w.PutKey(k, []byte("record"))
+		}
+		if err := w.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	k := &Kernel{}
+	bv, _ := e.View("b")
+	ov, _ := e.View("a")
+	defer bv.Close()
+	defer ov.Close()
+	b, own := &noted{Store: bv, k: k, name: "b"}, &noted{Store: ov, k: k, own: true}
+	f, fEnd := store.FactPrefix("f", true), append(store.FactPrefix("f", false), 1)
+	if _, err := b.Keys(f, fEnd, 1, true); err != nil { // the newest of f
+		t.Fatal(err)
+	}
+	if _, _, err := b.Key(fk("g", 1)); err != nil { // g: none
+		t.Fatal(err)
+	}
+	if _, err := own.Keys(store.FactPrefix("x/", false), store.FactPrefix("x0", false), 0, false); err != nil {
+		t.Fatal(err)
+	}
+	want := [][][]byte{{fk("f", 2)}, nil, {fk("x/a", 1), fk("x/b", 3)}}
+	if len(k.reads) != len(want) {
+		t.Fatalf("noted %d reads, want %d: %+v", len(k.reads), len(want), k.reads)
+	}
+	for i, r := range k.reads {
+		if !sameKeys(r.Got, want[i]) {
+			t.Fatalf("read %d noted %q, want %q", i, r.Got, want[i])
+		}
+	}
+}

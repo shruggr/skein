@@ -54,11 +54,11 @@ const shim = struct {
     /// ordinary write is never marked. 0, or < 0 (no batch, or a read-only store).
     extern "skein_store" fn replay(store: u32) i32;
     /// A read of the store's own keys the open batch relies on: the keys in [lo, hi) (hi_len 0: no
-    /// upper bound), in key order or reverse (reverse 1), at most `limit` (0: all), answered rows
-    /// whose digest (index.rowsDigest, 32 bytes at `digest`) the commit compares with the same read
-    /// of the committed keys; another answer refuses the commit (-3). 0, or < 0 (no batch, or a
-    /// read-only store).
-    extern "skein_store" fn hold(store: u32, lo: [*]const u8, lo_len: usize, hi: [*]const u8, hi_len: usize, limit: u32, reverse: u32, digest: [*]const u8) i32;
+    /// upper bound), in key order or reverse (reverse 1), at most `limit` (0: all), that found the
+    /// keys at `got` (rows u32le klen ‖ key, as `key_range` frames them, without values; got_len 0:
+    /// none), which the commit compares with the keys the same read of the committed keys finds;
+    /// other keys refuse the commit (-3). 0, or < 0 (no batch, or a read-only store).
+    extern "skein_store" fn hold(store: u32, lo: [*]const u8, lo_len: usize, hi: [*]const u8, hi_len: usize, limit: u32, reverse: u32, got: [*]const u8, got_len: usize) i32;
 };
 
 pub const WasmStore = struct {
@@ -127,9 +127,18 @@ pub const WasmStore = struct {
         if (shim.replay(self(ctx).id) < 0) return error.Store;
     }
 
-    fn holdFn(ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, digest: [32]u8) anyerror!void {
+    fn holdFn(ctx: *anyopaque, lo: []const u8, hi: ?[]const u8, limit: usize, reverse: bool, got: []const []const u8) anyerror!void {
+        const s = self(ctx);
         const h: []const u8 = hi orelse "";
-        if (shim.hold(self(ctx).id, lo.ptr, lo.len, h.ptr, h.len, @intCast(@min(limit, std.math.maxInt(u32))), @intFromBool(reverse), &digest) < 0) return error.Store;
+        var rows = std.array_list.Managed(u8).init(s.alloc);
+        defer rows.deinit();
+        for (got) |k| {
+            var n: [4]u8 = undefined;
+            std.mem.writeInt(u32, &n, @intCast(k.len), .little);
+            try rows.appendSlice(&n);
+            try rows.appendSlice(k);
+        }
+        if (shim.hold(s.id, lo.ptr, lo.len, h.ptr, h.len, @intCast(@min(limit, std.math.maxInt(u32))), @intFromBool(reverse), rows.items.ptr, rows.items.len) < 0) return error.Store;
     }
 
     fn chainPartFn(ctx: *anyopaque, part: []const u8) anyerror!void {
@@ -165,7 +174,7 @@ pub const WasmStore = struct {
         .replay = refuseFn,
         .hold = refuseHoldFn,
     };
-    fn refuseHoldFn(_: *anyopaque, _: []const u8, _: ?[]const u8, _: usize, _: bool, _: [32]u8) anyerror!void {
+    fn refuseHoldFn(_: *anyopaque, _: []const u8, _: ?[]const u8, _: usize, _: bool, _: []const []const u8) anyerror!void {
         return error.ReadOnly;
     }
     fn noSourceFn(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?index.Backend {

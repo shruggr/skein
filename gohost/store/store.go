@@ -80,7 +80,6 @@ package store
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -166,47 +165,56 @@ func (p ChainPart) Empty() bool {
 	return len(p.Conds) == 0 && len(p.Puts) == 0 && len(p.Dels) == 0 && len(p.Blocks) == 0
 }
 
-// Range: a read a write relies on (design-agreed-2026-12-05 section 2b: "commit these writes if what
-// the check read is unchanged"): Keys(Lo, Hi, Limit, Reverse) — of the writer's own set (Own), of
-// another set (Source: its name) or of the chain area (Source: ChainSource) — answered rows whose
-// Digest is Digest. At the commit the same Keys are read again from the committed state; a different
-// digest refuses the write (ErrRefused). A single key's read (Key) is the range [k, k‖0x00) with
-// Limit 1. A read of another source must lie inside one fact (FactOf; else ErrNotOneFact): it is held
-// by that fact. An own read may be of any keys: the writer's own set lock holds it.
+// Range: a read a write relies on, noted as what it found (design-agreed-2026-12-05 section 2b-2;
+// kernel-app-agreed-2026-12-10 section 3: "its version was x"): the query Keys(Lo, Hi, Limit,
+// Reverse) — of the writer's own set (Own), of another set (Source: its name) or of the chain area
+// (Source: ChainSource) — and Got, the keys it answered, in the order answered: each a fact's key
+// `v ‖ name ‖ 0 ‖ version`, a name and a version (none: nothing was there). A read by name of the
+// newest version (Reverse, Limit 1, inside the fact) is "its newest version was x" or "there was
+// none"; a range or prefix read is the names and versions it returned. At the commit the same Keys
+// are read again from the committed state; another list of keys refuses the write (ErrRefused): a
+// new name under it, a newer version of a name it returned, a name gone. A version of a fact never
+// changes once written, so its value is not compared. A single key's read (Key) is the range
+// [k, k‖0x00) with Limit 1. A read of another source must lie inside one fact (FactOf; else
+// ErrNotOneFact): it is held by that fact. An own read may be of any keys: the writer's own set lock
+// holds it.
 type Range struct {
 	Own     bool // a read of the writer's own set (Source empty)
 	Source  string
 	Lo, Hi  []byte // Hi nil: no upper bound
 	Limit   int    // 0: all
 	Reverse bool
-	Digest  [32]byte
+	Got     [][]byte // the keys the read answered, in order
 }
 
-// Digest: the digest of a Keys answer: SHA-256 over u32be(len k) ‖ k ‖ u32be(len v) ‖ v per row,
-// in the order given.
-func Digest(rows []KV) [32]byte {
-	h := sha256.New()
-	var n [4]byte
-	for _, r := range rows {
-		binary.BigEndian.PutUint32(n[:], uint32(len(r.Key)))
-		h.Write(n[:])
-		h.Write(r.Key)
-		binary.BigEndian.PutUint32(n[:], uint32(len(r.Value)))
-		h.Write(n[:])
-		h.Write(r.Value)
+// Found: the keys of a Keys answer, in order (what a read is noted by).
+func Found(rows []KV) [][]byte {
+	out := make([][]byte, len(rows))
+	for i, r := range rows {
+		out[i] = append([]byte(nil), r.Key...)
 	}
-	var out [32]byte
-	h.Sum(out[:0])
 	return out
 }
 
-// KeyRange: the range a single key's read (Key) is: [k, k‖0x00), Limit 1.
-func KeyRange(source string, k []byte, v []byte, ok bool) Range {
+// Holds: rows, the same read made again, answer the keys the read found, in the same order.
+func (r Range) Holds(rows []KV) bool {
+	if len(rows) != len(r.Got) {
+		return false
+	}
+	for i, x := range rows {
+		if !bytes.Equal(x.Key, r.Got[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// KeyRange: the range a single key's read (Key) is: [k, k‖0x00), Limit 1; Got the key when it was
+// there (ok), else none.
+func KeyRange(source string, k []byte, ok bool) Range {
 	r := Range{Source: source, Lo: append([]byte(nil), k...), Hi: append(append([]byte(nil), k...), 0), Limit: 1}
 	if ok {
-		r.Digest = Digest([]KV{{Key: k, Value: v}})
-	} else {
-		r.Digest = Digest(nil)
+		r.Got = [][]byte{append([]byte(nil), k...)}
 	}
 	return r
 }
@@ -214,7 +222,7 @@ func KeyRange(source string, k []byte, v []byte, ok bool) Range {
 // Conditional is a set writer whose open batch can carry conditions: the chain's part and reads (its
 // own, of other sources). Its Commit takes the commit lock of the writer's own set, then its holds
 // (the package comment's FACTS: one per fact, sorted, each once), checks its pointers, then every
-// Range (read again from the committed state), then every chain condition, and writes the set's
+// Range (read again from the committed state: its keys), then every chain condition, and writes the set's
 // writes and the chain part in one synced write, or nothing (ErrPointerMoved, ErrRefused or
 // ErrNotOneFact).
 type Conditional interface {
