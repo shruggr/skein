@@ -7581,3 +7581,182 @@ test "stage S5 (H): a subscription to a route's name hears its change" {
     try testing.expect((try routeStated(w, "add", r, "h2")).changed);
     try expectClasses(&.{"heard"}, try reactionsTo(w, n, name));
 }
+
+// ---------------------------------------------------------------- kernel-app stage 3: markers and due calls
+
+/// The step of `thread` at its place-0 row `i` (0: its first): its record.
+fn stepOfAt(w: *World, thread: []const u8, i: usize) !Value {
+    return (try stepsOf(w.store(), w.a(), thread))[i];
+}
+
+/// The markers a step states (its `stated` items under `kernel/thread/`), each {name, value}.
+fn markersOf(rec: Value) []const Value {
+    const all = rec.get("stated").?.array;
+    return all[ownStated(rec).len..];
+}
+
+/// COMMIT alone (no due call): the committed outcome.
+fn commitOnly(w: *World, rec: Value) !@FieldType(scheduler.Runtime.CommitOut, "committed") {
+    const c = try w.checkAt(rec, 0);
+    if (c != .ready) return error.NotReady;
+    const o = try w.rt.commit(w.a(), c.ready);
+    if (o != .committed) return error.NotCommitted;
+    return o.committed;
+}
+
+test "kernel-app stage 3: a COMMIT ends at its commit step — the handler runs only by the thread's due call; a due call on a thread not due (ended, unknown) writes nothing" {
+    const w = try threadWorld();
+    defer w.deinit();
+    const a = w.a();
+    const commits = w.mem.commits;
+    const c = try commitOnly(w, try signedBy(a, kk().stranger, "/launch-nowait", "", "m1"));
+    try testing.expectEqual(commits + 1, w.mem.commits);
+    try testing.expectEqualStrings("waiting", c.state);
+    try testing.expectEqual(@as(usize, 1), try w.threadFacts(c.thread.?));
+    // The commit step is the thread's own place-0 row, ending "continue now": it is due.
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread.?));
+    try testing.expectEqual(commits + 2, w.mem.commits);
+    try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, c.thread.?)).state);
+    // Ended: a due call again writes nothing.
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(c.thread.?));
+    try testing.expectEqual(commits + 2, w.mem.commits);
+    // No thread: nothing.
+    const none = (try cbor.block(a, cbor.string("no thread"))).cid;
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(none));
+    try testing.expectEqual(commits + 2, w.mem.commits);
+}
+
+test "kernel-app stage 3 (A.4 1): a launch — the launching step states the launched thread's marker (`kernel/thread/<it>` → its opening, after its own statements); the thread has no step until its due call" {
+    const w = try threadWorld();
+    defer w.deinit();
+    const a = w.a();
+    const c = try commitOnly(w, try signedBy(a, kk().stranger, "/launch-nowait", "", "m2"));
+    _ = try w.rt.due(c.thread.?);
+    const h = try lastOf(w.store(), a, c.thread.?);
+    const child = Value.cidOf(h.get("launched").?.array[0]).?;
+    const ms = markersOf(h);
+    try testing.expectEqual(@as(usize, 1), ms.len);
+    try testing.expectEqualStrings(try logm.threadFactName(a, child), Value.str(ms[0].get("name")).?);
+    try testing.expectEqualSlices(u8, child, logm.itemOf(ms[0]).?.value);
+    // At a place > 0 of the launching step's tick, the same name as the child's own steps.
+    const rows = try w.store().events(a, .{ .name = try logm.threadFactName(a, child) });
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expect(rows[0].version.i > 0);
+    try testing.expectEqual((try stepRows(w.store(), a, c.thread.?))[1].version.tick, rows[0].version.tick);
+    try testing.expectEqualStrings("new", (try w.rt.answerOf(a, child)).state);
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(child));
+    try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, child)).state);
+    // Its step runs under its launcher's entry (A.3: the `in` of the step holding the marker).
+    try testing.expectEqualSlices(u8, Value.cidOf(h.get("in")).?, Value.cidOf((try stepOfAt(w, child, 0)).get("in")).?);
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(child));
+}
+
+test "kernel-app stage 3 (A.4 3): a subscriber fired by a stated fact — the stating step puts its opening ({firing: {name, value}}, its cause) and states its marker; it runs by its due call, handed the firing" {
+    const w = try objWorld();
+    defer w.deinit();
+    const a = w.a();
+    _ = try w.arrive(try signedBy(a, kk().stranger, "/on", "", "m3a"));
+    const c = try commitOnly(w, try signedBy(a, kk().stranger, "/ping", "", "m3b"));
+    _ = try w.rt.due(c.thread.?);
+    const h = try lastOf(w.store(), a, c.thread.?);
+    const own = ownStated(h);
+    const ms = markersOf(h);
+    try testing.expectEqual(@as(usize, 1), ms.len);
+    const sub = logm.itemOf(ms[0]).?.value;
+    const o = (try w.store().get(a, sub)).?;
+    try testing.expectEqualStrings("next/ping", Value.str(o.get("arrival").?.get("firing").?.get("name")).?);
+    try testing.expectEqualSlices(u8, logm.itemOf(own[own.len - 1]).?.value, Value.cidOf(o.get("arrival").?.get("firing").?.get("value")).?);
+    try testing.expectEqualSlices(u8, c.thread.?, Value.cidOf(o.get("cause").?.get("thread")).?);
+    try testing.expectEqualStrings("new", (try w.rt.answerOf(a, sub)).state);
+    try testing.expect((try w.fileAt("next/pinged/v")) == null);
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(sub));
+    try testing.expect((try w.fileAt("next/pinged/v")) != null);
+}
+
+test "kernel-app stage 3 (A.4 4): a subscriber of kernel/thread/<T> at place 0 — its opening names no value ({firing: {name}}, caused at place 0); it reads the step it heard when it runs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(al);
+    try rs.appendSlice(try signRows(al, true));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/listen/on") }, .{ "role", S("user") }, .{ "handler", S("listen.on") } }));
+    const sv = try row(al, &.{.{ "next", try strs(al, &.{grants.SIGNER}) }});
+    const w = try World.initFull(testing.allocator, rs.items, true, &.{"listen"}, sv);
+    defer w.deinit();
+    const a = w.a();
+    const x = try askSign(w, "/sign", try sigFrame(a), "m4a");
+    try listenOn(w, try logm.threadFactName(a, x.s), "m4b");
+    const c = try commitOnly(w, try handIn(a, kk().instance, x.s, try sigAnswer(a, SIGNED_DATA), "m4c"));
+    _ = c;
+    // The hand-in's commit step is S's place-0 row: it states the listener's marker.
+    const cs = (try stepsOf(w.store(), a, x.s))[1];
+    const ms = markersOf(cs);
+    try testing.expectEqual(@as(usize, 1), ms.len);
+    const l = logm.itemOf(ms[0]).?.value;
+    const o = (try w.store().get(a, l)).?;
+    const f = o.get("arrival").?.get("firing").?;
+    try testing.expectEqualStrings(try logm.threadFactName(a, x.s), Value.str(f.get("name")).?);
+    try testing.expect(f.get("value") == null);
+    try testing.expectEqual(@as(i128, 0), Value.intOf(o.get("cause").?.get("place")).?);
+    // Run (with what S's commit step left due first): the listener records the step it heard.
+    try runDue(w.rt, 0);
+    const heard = try factsNamed(w, "listen/heard");
+    try testing.expect(heard.len >= 1);
+    const hr = (try w.store().get(a, heard[0].record)).?;
+    try testing.expectEqualSlices(u8, (try stepRows(w.store(), a, x.s))[1].record, Value.cidOf(hr.get("id")).?);
+}
+
+test "kernel-app stage 3 (A.4 5): a waiter — the step that ends the thread it waits on states its marker when its wait is all in; one still waiting on another is not marked" {
+    const w = try threadWorld();
+    defer w.deinit();
+    const a = w.a();
+    const c = try commitOnly(w, try signedBy(a, kk().stranger, "/launch2", "", "m5"));
+    _ = try w.rt.due(c.thread.?); // launches child2 then child, waits on both
+    const h = try lastOf(w.store(), a, c.thread.?);
+    try testing.expectEqualStrings("waiting", stateOf(h));
+    const l = h.get("launched").?.array;
+    const first = Value.cidOf(l[0]).?;
+    const second = Value.cidOf(l[1]).?;
+    // The first to end: its wait is not all in — no marker for the waiter.
+    _ = try w.rt.due(first);
+    try testing.expectEqual(@as(usize, 0), markersOf(try lastOf(w.store(), a, first)).len);
+    try testing.expectEqual(scheduler.Runtime.DueOut.nothing, try w.rt.due(c.thread.?));
+    // The second: all in — the waiter's marker.
+    _ = try w.rt.due(second);
+    const ms = markersOf(try lastOf(w.store(), a, second));
+    try testing.expectEqual(@as(usize, 1), ms.len);
+    try testing.expectEqualSlices(u8, c.thread.?, logm.itemOf(ms[0]).?.value);
+    try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try w.rt.due(c.thread.?));
+    try testing.expectEqualStrings("finished", (try w.rt.answerOf(a, c.thread.?)).state);
+}
+
+test "kernel-app stage 3 (ruling 2): woken twice — W waits on S1, is woken by the marker S1's end states, runs, waits on S2, and is woken by the marker S2's end states: two markers of one content at two steps, both kept; W's second continuation lands" {
+    const w = try signWorld(true, true);
+    defer w.deinit();
+    const a = w.a();
+    // S2: a signing thread still waiting (another request waits on it).
+    const y = try askSign(w, "/sign", try sigFrame(a), "wt1");
+    // W: waits on S1; its `self` then waits on the thread S1's answer names (S2).
+    const x = try askSign(w, "/selfwait", try encFrame(a), "wt2");
+    _ = try w.arrive(try handIn(a, kk().instance, x.s, try brc100.okFrame(a, y.s), "wt3"));
+    const wn = try logm.threadFactName(a, x.t);
+    var marks: usize = 0;
+    for (try w.store().events(a, .{ .name = wn })) |r| if (r.version.i != 0) {
+        marks += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), marks);
+    try testing.expectEqual(@as(usize, 3), try w.threadFacts(x.t)); // commit, start (waits S1), self (waits S2)
+    try testing.expectEqualStrings("waiting", stateOf(try lastOf(w.store(), a, x.t)));
+    // S2 answered: its end marks W again — the same name and content at a later step.
+    _ = try w.arrive(try handIn(a, kk().instance, y.s, try sigAnswer(a, SIGNED_DATA), "wt4"));
+    var rows = std.array_list.Managed(storem.EventRow).init(a);
+    for (try w.store().events(a, .{ .name = wn })) |r| if (r.version.i != 0) try rows.append(r);
+    try testing.expectEqual(@as(usize, 2), rows.items.len);
+    try testing.expect(rows.items[0].version.tick < rows.items[1].version.tick);
+    try testing.expectEqualSlices(u8, rows.items[0].record, rows.items[1].record);
+    try testing.expectEqualSlices(u8, x.t, rows.items[1].record);
+    // W ran the second time: its fourth step (the method `self` named) landed, after the second marker.
+    const ws = try stepRows(w.store(), a, x.t);
+    try testing.expectEqual(@as(usize, 4), ws.len);
+    try testing.expect(ws[3].version.tick > rows.items[1].version.tick);
+}

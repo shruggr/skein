@@ -43,6 +43,7 @@ var waitRows = []any{
 	map[string]any{"kind": "request", "path": "/sign-nowait", "role": "user", "handler": "next.main.sign"},
 	map[string]any{"kind": "request", "path": "/awaitthread", "role": "user", "handler": "next.main.awaitthread"},
 	map[string]any{"kind": "request", "path": "/awaitthread-open", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.awaitthread"},
+	map[string]any{"kind": "request", "path": "/selfwait", "role": "user", "handler": "next.main.selfwait"},
 	map[string]any{"kind": "request", "path": "/kernel/sign", "role": "user", "handler": "kernel.sign"},
 }
 
@@ -108,6 +109,12 @@ func waitFront(t *testing.T, b enginetest.Backend) (*Front, *ec.PrivateKey) {
 // waitFrontOn: the same, with its store (one that fails on demand).
 func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing, *ec.PrivateKey) {
 	t.Helper()
+	return waitFrontWith(t, b)
+}
+
+// waitFrontWith: waitFrontOn, with more services told by the tool.
+func waitFrontWith(t *testing.T, b enginetest.Backend, more ...tell.Service) (*Front, *failing, *ec.PrivateKey) {
+	t.Helper()
 	ik, err := ec.NewPrivateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +131,7 @@ func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing, *ec.Priv
 	t.Cleanup(func() { p.Close() })
 	f := New(Options{Pool: p, Stopped: func(h string) bool { return h != "a" }, AnswerWait: 20 * time.Second, Log: quietLog()})
 	d := due.New(p, quietLog())
-	tl, err := tell.New(tell.Config{Store: s, Log: quietLog()}, f.Service(), d.Service())
+	tl, err := tell.New(tell.Config{Store: s, Log: quietLog()}, append([]tell.Service{f.Service(), d.Service()}, more...)...)
 	if err != nil {
 		t.Fatal(err)
 	}

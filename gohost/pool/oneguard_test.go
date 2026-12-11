@@ -593,6 +593,62 @@ func TestGuardTwoProcessors(t *testing.T) {
 	})
 }
 
+// Kernel-app stage 3, A.9 3: two requests' steps interleave, each handler's step lands exactly once.
+// Two writers at one position: A's COMMIT lands (its job cut off after its write: its handler not
+// run); B's COMMIT, on the other writer, takes the slot (placed again) and its job runs B's handler;
+// then A's handler's due call on A's writer — its guard lost (B's steps came after its position) — takes
+// the stored position in and runs A's handler. Each thread: its commit step and its handler's, once;
+// each handler's fact stated once; a due call again for either writes nothing.
+func TestInterleavedHandlersOnce(t *testing.T) {
+	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
+		eachStore(t, func(t *testing.T, s store.Engine) {
+			p, rec := newPool(t, e, s, Config{})
+			makeInstance(t, p, "a")
+			emits, before := len(rec.emits("a")), len(rec.of("a"))
+			var ta, tb cid.Cid
+			below(t, p, "a", func(ca *call, wa *Writer) {
+				below(t, p, "a", func(_ *call, wb *Writer) {
+					xa, xb := request("/ping", []byte("A")), request("/ping", []byte("B"))
+					ra, rb := checkW(t, wa, xa), checkW(t, wb, xb)
+					ready, err := readyIn(ra)
+					if err != nil {
+						t.Fatal(err)
+					}
+					r, err := ca.frame(false, func() (kernel.Reply, error) { return ca.k.Commit(ready) })
+					if err != nil || r.Error != "" {
+						t.Fatalf("%v %q", err, r.Error)
+					}
+					ta = threadOf(Committed{Reply: r})
+					cb := commitW(t, wb, xb, rb)
+					if cb.Placed != 1 {
+						t.Fatalf("%+v", cb)
+					}
+					tb = threadOf(cb)
+					if d := dueW(t, ca, ta); d["stepped"] != true || d["state"] != "finished" {
+						t.Fatalf("A's handler: %v", d)
+					}
+					for _, th := range []cid.Cid{ta, tb} {
+						if d := dueW(t, ca, th); d["stepped"] != false {
+							t.Fatalf("again: %v", d)
+						}
+					}
+				})
+			})
+			fs := rec.of("a")[before:]
+			if _, k := factOf(fs, ta); k != 2 {
+				t.Fatalf("%d steps of A's thread", k)
+			}
+			if _, k := factOf(fs, tb); k != 2 {
+				t.Fatalf("%d steps of B's thread", k)
+			}
+			if got := len(rec.emits("a")) - emits; got != 2 {
+				t.Fatalf("%d handler facts", got)
+			}
+			stepInvariant(t, p, "a")
+		})
+	})
+}
+
 // countingChain: the chain service, the checks that passed chain.beef counted (each tells the host
 // its passes once: the module's `verified` read).
 type countingChain struct {
