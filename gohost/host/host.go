@@ -37,6 +37,7 @@ import (
 	"github.com/shruggr/skein/gohost/follow"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/kernel"
+	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/keys"
 	"github.com/shruggr/skein/gohost/pool"
@@ -249,9 +250,10 @@ func (h *Host) start(ctx context.Context) error {
 	if h.ks, err = keys.Master(root, c.KeyName, 0); err != nil {
 		return fmt.Errorf("host: the key name %q: %w", c.KeyName, err)
 	}
-	// 4. The kernel.
+	// 4. The kernel, and the fuel compiler this host has (skein's: the one the kernel declares in an
+	// instance's first step).
 	h.rt = c.Runtime()
-	if h.eng, err = kernel.NewEngine(h.rt, kernelwasm.Bytes()); err != nil {
+	if h.eng, err = kernel.NewEngine(h.rt, kernelwasm.Bytes(), fuelwasm.Bytes()); err != nil {
 		return err
 	}
 	// WP-H9: the BRC-103/104 module on the same engine, its key work the instances' own keys.

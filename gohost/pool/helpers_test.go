@@ -19,6 +19,7 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/kernel"
+	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
@@ -42,7 +43,7 @@ var (
 func allEngines(t testing.TB) ([]*kernel.Engine, []string) {
 	enginesOnce.Do(func() {
 		for _, b := range enginetest.Backends() {
-			e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes())
+			e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
 			if err != nil {
 				enginesErr = fmt.Errorf("%s: %w", b.Name, err)
 				return

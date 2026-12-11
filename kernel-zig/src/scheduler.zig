@@ -2084,6 +2084,9 @@ pub const Runtime = struct {
         return items;
     }
 
+    /// What a step or call records when the instance declares no fuel compiler.
+    pub const NO_FUEL_COMPILER = "no fuel compiler is declared (kernel/fuel)";
+
     /// Kernel-app fuel stage: the fuel compiler the instance declares — its newest `kernel/fuel`
     /// (`pending`: a step's own statements first) — or null: none declared.
     pub fn fuelCompiler(a: std.mem.Allocator, store: Store, pending: ?program.Pending) !?[]const u8 {
@@ -2384,6 +2387,8 @@ pub const Runtime = struct {
         before: ?[]const u8,
         at: i64,
         input: []const u8,
+        /// The fuel compiler the host counts the step's code with (the instance's `kernel/fuel`).
+        compiler: []const u8 = "",
         clock: syscalls.ThreadClock = .{},
         random: syscalls.Entropy,
         /// The threads this step launched (a class's, `launch`; a signing thread, `sign`), in order.
@@ -2617,8 +2622,14 @@ pub const Runtime = struct {
         st.clock.drive(time.ns());
         st.clock.meter = meter; // the in-step clock runs on the step's fuel (issue #38)
 
+        // Kernel-app fuel stage: the host counts the code with the compiler the instance declares;
+        // none declared, the step fails (recorded: the instance's state, the same on every host).
+        st.compiler = (try fuelCompiler(a, rt.store, st.said.pending(st.tick))) orelse {
+            last_error = NO_FUEL_COMPILER;
+            return error.Failed;
+        };
         var msg: []const u8 = "";
-        const mod = rt.runner.load(rt.store, a, programs.wasmOf(prog) orelse return rt.failf(a, "not a wasm program", .{}), &msg) catch |err| switch (err) {
+        const mod = rt.runner.load(rt.store, a, programs.wasmOf(prog) orelse return rt.failf(a, "not a wasm program", .{}), st.compiler, &msg) catch |err| switch (err) {
             error.NotInStore, error.BadHash, error.Compile => {
                 last_error = msg;
                 return error.Failed;
@@ -3280,7 +3291,7 @@ pub const Runtime = struct {
         const a = st.a;
         if (st.depth >= MAX_CALL_DEPTH) return imp.failWith("call: nested too deep");
         const f = try resolveCallee(imp, a, st.rt.store, ref);
-        const loaded = try loadCallee(st.rt, st.rt.store, imp, a, f.program, ref);
+        const loaded = try loadCallee(st.rt, st.rt.store, imp, a, f.program, st.compiler, ref);
         if (name) |n| if (namedCallProblem(a, st.rt.store, &st.progs.items[st.progs.items.len - 1], f.program, loaded.record, n) catch return imp.failWith("store error")) |why| return imp.failWith(why);
         // #77: the callee's writes are the step's, in the callee's own write scope.
         try st.progs.append(.{ .record = loaded.record, .cid = f.program });
@@ -3306,11 +3317,12 @@ pub const Runtime = struct {
 
     const Callee = struct { mod: *runner.Compiled, name: []const u8, record: Value };
 
-    fn loadCallee(rt: *Runtime, store: Store, imp: *program.Imports, a: std.mem.Allocator, prog: []const u8, ref: []const u8) program.Err!Callee {
+    /// `compiler`: the fuel compiler the step or call runs under (its `kernel/fuel`).
+    fn loadCallee(rt: *Runtime, store: Store, imp: *program.Imports, a: std.mem.Allocator, prog: []const u8, compiler: []const u8, ref: []const u8) program.Err!Callee {
         const p = store.getOpt(a, prog);
         if (!programs.isProgram(p) or !hasWasm(p.?)) return imp.failFmt("call {s}: its program is not a wasm program record in the store", .{ref});
         var msg: []const u8 = "";
-        const mod = rt.runner.load(store, a, programs.wasmOf(p.?).?, &msg) catch |err| return switch (err) {
+        const mod = rt.runner.load(store, a, programs.wasmOf(p.?).?, compiler, &msg) catch |err| return switch (err) {
             error.NotInStore, error.BadHash, error.Compile => imp.failFmt("call {s}: {s}", .{ ref, msg }),
             error.OutOfMemory => error.OutOfMemory,
             else => imp.failFmt("call {s}: {s}", .{ ref, @errorName(err) }),
@@ -3416,7 +3428,8 @@ pub const Runtime = struct {
         cs.svc = &svc;
         cs.host = &host;
         var imp = program.Imports{ .host = &host, .alloc = a };
-        const loaded = loadCallee(rt, store, &imp, a, prog, func) catch |err| switch (err) {
+        cs.compiler = (try fuelCompiler(a, store, null)) orelse return .{ .result = .{ .ok = false, .err = NO_FUEL_COMPILER, .fuel = 0 } };
+        const loaded = loadCallee(rt, store, &imp, a, prog, cs.compiler, func) catch |err| switch (err) {
             error.Failed => return .{ .result = .{ .ok = false, .err = imp.last_error, .fuel = 0 } },
             else => return err,
         };
@@ -3439,6 +3452,8 @@ pub const Runtime = struct {
         store: Store,
         a: std.mem.Allocator,
         meter: *engine.Meter,
+        /// The fuel compiler the host counts the call's code with (the instance's `kernel/fuel`).
+        compiler: []const u8 = "",
         clock: syscalls.ThreadClock = .{},
         random: syscalls.Entropy,
         input: []const u8 = "",
@@ -3569,7 +3584,7 @@ pub const Runtime = struct {
         const f = try resolveCallee(imp, a, cs.store, ref);
         const prog = f.program;
         const func = f.func;
-        const loaded = try loadCallee(cs.rt, cs.store, imp, a, prog, ref);
+        const loaded = try loadCallee(cs.rt, cs.store, imp, a, prog, cs.compiler, ref);
         if (name) |n| if (namedCallProblem(a, cs.store, &cs.progs.items[cs.progs.items.len - 1], prog, loaded.record, n) catch return imp.failWith("store error")) |why| return imp.failWith(why);
         const outer = cbor.decode(a, cs.input) catch return imp.failWith("call: bad input");
         var m = cbor.MapBuilder.init(a);

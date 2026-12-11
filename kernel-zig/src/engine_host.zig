@@ -1,9 +1,12 @@
 // The host's engine backend (engine.zig is the interface): the `skein_engine`
-// imports (the Go host: gohost/engine). The kernel is itself a wasm instance
-// here, so it cannot run a program: it hands the host the program's bytes,
-// rewritten to count its own fuel (wasm_fuel.zig), and the host compiles, instantiates and runs it with an import object whose every
+// imports (the Go host: gohost/kernel programs.go). The kernel is itself a wasm instance
+// here, so it cannot run a program: it hands the host the program's code and the
+// name of the fuel compiler the instance declares (`kernel/fuel`); the host counts
+// the code with that compiler (kernel-app fuel stage: the counted copy is the host's,
+// never the instance's), compiles, instantiates and runs it with an import object whose every
 // function calls back into the kernel (`skein_host_call`, wasm.zig) — the same
-// host callback, by import index, as wasmtime's.
+// host callback, by import index, as wasmtime's. The host lists the counted code's
+// function imports (`imports`), in order: the kernel binds them by index.
 //
 // Memory: a program's linear memory is not the kernel's. During a host call
 // the callback gets `mem`, a mirror of the program's memory in the kernel's
@@ -25,8 +28,8 @@
 // global; the host reads and writes it (fuel_get/fuel_set), so the Meter here
 // is the wasmtime one over that counter, and the fuel is the same number.
 const std = @import("std");
+const cbor = @import("cbor");
 const iface = @import("engine.zig");
-const wasm_fuel = @import("wasm_fuel.zig");
 const Import = iface.Import;
 const Ret = iface.Ret;
 const HostFn = iface.HostFn;
@@ -36,19 +39,24 @@ const UNMETERED = iface.UNMETERED;
 
 // The host's engine (`skein_engine`).
 const shim = struct {
-    /// Compile instrumented bytes; `desc` is one record per function import
-    /// (result kind u8: 0 none, 1 i32, 2 i64; the index of its first
-    /// occurrence u32 LE). A module handle, or < 0 (the message: take_error).
-    extern "skein_engine" fn compile(ptr: [*]const u8, len: usize, desc: [*]const u8, desc_len: usize) i32;
+    /// Count the code with the fuel compiler named (its raw CID: the instance's `kernel/fuel`),
+    /// then compile the counted code. A module handle, or < 0 (the message: take_error — the
+    /// compiler's refusal, or the engine's compile error). A host that does not have the
+    /// compiler does not answer: the kernel's call fails.
+    extern "skein_engine" fn compile(ptr: [*]const u8, len: usize, compiler: [*]const u8, compiler_len: usize) i32;
+    /// The module's function imports, in order: dag-cbor [[module, name], …], its length; the
+    /// bytes through `take`.
+    extern "skein_engine" fn imports(module: i32) i32;
+    extern "skein_engine" fn take(ptr: [*]u8) void;
     /// A new instance of a module, instantiated (no code runs: the start
     /// function is an export). An instance handle, or < 0 (take_error).
     extern "skein_engine" fn instantiate(module: i32) i32;
-    /// Run it: the start function first when `has_start`, then the entry
-    /// export. 0 returned; 1 the kernel aborted it; 3 out of fuel; 16 + t
-    /// trapped, t the trap's index in engine.zig `Trap` (the host maps its
-    /// engine's trap to it; the kernel writes the text, `Trap.text`); < 0
-    /// another failure (take_error).
-    extern "skein_engine" fn run(instance: i32, has_start: i32, entry: [*]const u8, entry_len: usize) i32;
+    /// Run it: the counted code's start function first when it has one (the
+    /// compiler's `__skein_start`), then the entry export. 0 returned; 1 the
+    /// kernel aborted it; 3 out of fuel; 16 + t trapped, t the trap's index in
+    /// engine.zig `Trap` (the host maps its engine's trap to it; the kernel
+    /// writes the text, `Trap.text`); < 0 another failure (take_error).
+    extern "skein_engine" fn run(instance: i32, entry: [*]const u8, entry_len: usize) i32;
     extern "skein_engine" fn release(instance: i32) void;
     extern "skein_engine" fn fuel_get(instance: i32) i64;
     extern "skein_engine" fn fuel_set(instance: i32, v: i64) void;
@@ -78,38 +86,31 @@ pub const Module = struct {
     imports: []Import,
     /// The export to run; `_start` unless a test says otherwise.
     entry: ?[]const u8 = null,
-    has_start: bool,
 
-    /// Instrument (fuel), then compile in the host. On failure `err_msg` gets the reason.
-    pub fn compile(eng: *Engine, alloc: std.mem.Allocator, bytes: []const u8, err_msg: *[]const u8) !*Module {
+    /// The host counts `code` with the fuel compiler `compiler` (a raw CID) and compiles it. On
+    /// failure `err_msg` gets the reason (the compiler's refusal, or the engine's).
+    pub fn compile(eng: *Engine, alloc: std.mem.Allocator, code: []const u8, compiler: []const u8, err_msg: *[]const u8) !*Module {
         _ = eng;
-        const ins = wasm_fuel.instrument(alloc, bytes) catch |err| {
-            err_msg.* = switch (err) {
-                error.Unsupported => "a wasm feature the kernel does not meter (exceptions, GC, typed function references, memory64, components)",
-                error.Malformed => "malformed module",
-                error.OutOfMemory => "out of memory",
-            };
-            return error.Compile;
-        };
-        var desc = try alloc.alloc(u8, ins.imports.len * 5);
-        for (ins.imports, 0..) |imp, i| {
-            desc[i * 5] = if (imp.nresults == 0) 0 else if (imp.result_i64) 2 else 1;
-            var first: u32 = @intCast(i);
-            for (ins.imports[0..i], 0..) |p, j| if (std.mem.eql(u8, p.module, imp.module) and std.mem.eql(u8, p.name, imp.name)) {
-                first = @intCast(j);
-                break;
-            };
-            std.mem.writeInt(u32, desc[i * 5 + 1 ..][0..4], first, .little);
-        }
-        const h = shim.compile(ins.bytes.ptr, ins.bytes.len, desc.ptr, desc.len);
+        const h = shim.compile(code.ptr, code.len, compiler.ptr, compiler.len);
         if (h < 0) {
             err_msg.* = takeError(alloc);
             return error.Compile;
         }
-        const imports = try alloc.alloc(Import, ins.imports.len);
-        for (ins.imports, 0..) |imp, i| imports[i] = .{ .module = try alloc.dupe(u8, imp.module), .name = try alloc.dupe(u8, imp.name), .nparams = imp.nparams, .nresults = imp.nresults, .result_i64 = imp.result_i64 };
+        const n: usize = @intCast(shim.imports(h));
+        const b = try alloc.alloc(u8, n);
+        if (n > 0) shim.take(b.ptr);
+        const list = cbor.decode(alloc, b) catch return error.BadImports;
+        if (list != .array) return error.BadImports;
+        const imports = try alloc.alloc(Import, list.array.len);
+        for (list.array, imports) |x, *imp| {
+            if (x != .array or x.array.len != 2) return error.BadImports;
+            imp.* = .{
+                .module = try alloc.dupe(u8, cbor.Value.str(x.array[0]) orelse return error.BadImports),
+                .name = try alloc.dupe(u8, cbor.Value.str(x.array[1]) orelse return error.BadImports),
+            };
+        }
         const m = try alloc.create(Module);
-        m.* = .{ .handle = h, .imports = imports, .has_start = ins.has_start };
+        m.* = .{ .handle = h, .imports = imports };
         return m;
     }
 
@@ -134,7 +135,7 @@ pub const Module = struct {
         if (meter) |m| m.enter(&frame) else frameSet(&frame, UNMETERED);
         defer if (meter) |m| m.exit(&frame);
         const entry = if (mod.entry) |e| e else "_start";
-        const code = shim.run(inst, @intFromBool(mod.has_start), entry.ptr, entry.len);
+        const code = shim.run(inst, entry.ptr, entry.len);
         return switch (code) {
             0 => .returned,
             1 => .aborted,

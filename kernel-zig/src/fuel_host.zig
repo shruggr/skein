@@ -4,7 +4,6 @@
 // embeds it in the test binary as `fuel_compiler_wasm`) on wasmtime: a fresh instance per count,
 // skein_alloc, the code copied in, skein_fuel, the answer read back. Native only.
 const std = @import("std");
-const cidm = @import("cid");
 const c = @import("engine_wasmtime.zig").c;
 
 /// The compiler module's bytes, as the build made them.
@@ -20,21 +19,22 @@ pub const Answer = union(enum) {
 pub const Compiler = struct {
     engine: *c.wasm_engine_t,
     module: *c.wasmtime_module_t,
-    /// Its name: the raw CID of its bytes.
-    cid: []const u8,
+    /// Its name: the raw CID of its bytes (CIDv1, raw, sha2-256).
+    cid: [36]u8,
 
-    pub fn init(gpa: std.mem.Allocator, engine: *c.wasm_engine_t, bytes: []const u8) !Compiler {
+    pub fn init(engine: *c.wasm_engine_t, bytes: []const u8) !Compiler {
         var m: ?*c.wasmtime_module_t = null;
         if (c.wasmtime_module_new(engine, bytes.ptr, bytes.len, &m)) |err| {
             c.wasmtime_error_delete(err);
             return error.CompilerModule;
         }
-        return .{ .engine = engine, .module = m.?, .cid = try cidm.ofRaw(gpa, bytes) };
+        var cid: [36]u8 = .{ 0x01, 0x55, 0x12, 0x20 } ++ @as([32]u8, undefined);
+        std.crypto.hash.sha2.Sha256.hash(bytes, cid[4..], .{});
+        return .{ .engine = engine, .module = m.?, .cid = cid };
     }
 
-    pub fn deinit(k: *Compiler, gpa: std.mem.Allocator) void {
+    pub fn deinit(k: *Compiler) void {
         c.wasmtime_module_delete(k.module);
-        gpa.free(k.cid);
     }
 
     /// Count `code`. An error: the compiler module itself failed (a trap, an engine failure) — not an

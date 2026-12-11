@@ -12,6 +12,7 @@ import (
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/kernel"
+	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/mem"
@@ -38,7 +39,7 @@ import (
 func BenchmarkPool(b *testing.B) {
 	for _, be := range enginetest.Backends() {
 		b.Run(be.Name, func(b *testing.B) {
-			e, err := kernel.NewEngine(be.New(), kernelwasm.Bytes())
+			e, err := kernel.NewEngine(be.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -89,7 +90,7 @@ func BenchmarkPool(b *testing.B) {
 func BenchmarkRecover(b *testing.B) {
 	for _, be := range enginetest.Backends() {
 		b.Run(be.Name, func(b *testing.B) {
-			e, err := kernel.NewEngine(be.New(), kernelwasm.Bytes())
+			e, err := kernel.NewEngine(be.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
 			if err != nil {
 				b.Fatal(err)
 			}

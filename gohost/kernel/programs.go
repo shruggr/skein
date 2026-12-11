@@ -5,13 +5,17 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ipfs/go-cid"
+	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine"
 )
 
-// The kernel's programs (skein_engine, engine_host.zig): `compile` hands over the fuel-instrumented
-// bytes (compiled once per content per Engine); `instantiate` makes an instance; `run` runs its start
-// function and entry; `release` closes it — after every run, so no program instance outlives its run.
-// A program's every function import is a trampoline into the kernel's skein_host_call.
+// The kernel's programs (skein_engine, engine_host.zig): `compile` hands over a program's code and the
+// fuel compiler the instance declares; this host counts the code with that compiler and compiles the
+// counted code (once per {content, compiler} per Engine); `imports` lists the counted code's function
+// imports for the kernel; `instantiate` makes an instance; `run` runs its start function and entry;
+// `release` closes it — after every run, so no program instance outlives its run. A program's every
+// function import is a trampoline into the kernel's skein_host_call.
 
 // guestRef: what a program instance's imports find with Caller.Data.
 type guestRef struct {
@@ -19,15 +23,26 @@ type guestRef struct {
 	id int32
 }
 
-// compile(bytes, n, desc, dn) → module handle | -1 (error_take). `desc` (kernel.js's import object
-// recipe: result kinds and first occurrences) is not needed: each import's own type gives its result,
-// and imports are linked by module and name.
+// compile(code, n, compiler, cn) → module handle | -1 (error_take: the compiler's refusal, or the
+// engine's compile error). A compiler this host does not have fails the kernel's call (a host fault:
+// the instance runs where its compiler is; nothing of the call is written).
 func engCompile(k *Kernel, s []uint64) error {
 	b, err := k.memCopy(arg(s, 0), arg(s, 1))
 	if err != nil {
 		return err
 	}
-	p := k.e.program(b)
+	name, err := k.memCopy(arg(s, 2), arg(s, 3))
+	if err != nil {
+		return err
+	}
+	c := k.e.compilers[string(name)]
+	if c == nil {
+		return fmt.Errorf("this host does not have the declared fuel compiler %s", compilerName(name))
+	}
+	p := k.e.program(b, c)
+	if p.fault != nil {
+		return p.fault
+	}
 	if p.err != "" {
 		k.engineErr = p.err
 		set(s, -1)
@@ -35,6 +50,34 @@ func engCompile(k *Kernel, s []uint64) error {
 	}
 	k.progs = append(k.progs, p)
 	set(s, int32(len(k.progs)-1))
+	return nil
+}
+
+// compilerName: a compiler's raw CID as text (its bytes in hex when they are no CID).
+func compilerName(b []byte) string {
+	if c, err := cid.Cast(b); err == nil {
+		return c.String()
+	}
+	return fmt.Sprintf("%x", b)
+}
+
+// imports(module) → n: the counted code's function imports, in order, dag-cbor [[module, name], …]
+// (taken with skein_engine.take): the kernel binds them by index.
+func engImports(k *Kernel, s []uint64) error {
+	h := int32(arg(s, 0))
+	if h < 0 || int(h) >= len(k.progs) {
+		return fmt.Errorf("no module %d", h)
+	}
+	fis := k.progs[h].mod.FuncImports()
+	list := make([]any, len(fis))
+	for i, f := range fis {
+		list[i] = []any{f.Module, f.Name}
+	}
+	b, err := dagcbor.Encode(list)
+	if err != nil {
+		return err
+	}
+	set(s, k.hold(b))
 	return nil
 }
 
@@ -147,11 +190,11 @@ func memWrite(k *Kernel, s []uint64) error {
 	return nil
 }
 
-// run(instance, has_start, entry, n), in WP-K3's order: 1 the kernel aborted the program; a failure
+// run(instance, entry, n), in WP-K3's order: 1 the kernel aborted the program; a failure
 // of the kernel itself inside the run fails the kernel's call; -2 no such entry ("no <entry>"); 3 out
 // of fuel (`__skein_oog`); 16 + t a trap of class t; -1 anything else (its text); 0 returned.
 func engRun(k *Kernel, s []uint64) error {
-	e, err := k.memCopy(arg(s, 2), arg(s, 3))
+	e, err := k.memCopy(arg(s, 1), arg(s, 2))
 	if err != nil {
 		return err
 	}
@@ -159,7 +202,7 @@ func engRun(k *Kernel, s []uint64) error {
 	if err != nil {
 		return err
 	}
-	r, err := k.run(g, arg(s, 1) != 0, string(e))
+	r, err := k.run(g, string(e))
 	if err != nil {
 		return err
 	}
@@ -169,12 +212,13 @@ func engRun(k *Kernel, s []uint64) error {
 
 var errAbort = errors.New("the kernel aborted the program")
 
-func (k *Kernel) run(g engine.Instance, hasStart bool, entry string) (int32, error) {
+func (k *Kernel) run(g engine.Instance, entry string) (int32, error) {
 	outer := k.aborted
 	k.aborted = false
 	defer func() { k.aborted = outer }()
 	var err error
-	if hasStart {
+	// The counted code's start function first, when it exports one (the compiler's __skein_start).
+	if g.HasExport("__skein_start") {
 		_, err = g.Call("__skein_start")
 	}
 	if err == nil {

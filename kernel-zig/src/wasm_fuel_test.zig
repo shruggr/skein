@@ -27,7 +27,7 @@ const Trace = struct { out: engine.Outcome, reads: []u64, used: u64 };
 
 fn trace(a: std.mem.Allocator, eng: *engine.Engine, bytes: []const u8, entry: []const u8, limit: u64) !Trace {
     var em: []const u8 = "";
-    const mod = engine.Module.compile(eng, a, bytes, &em) catch |err| {
+    const mod = engine.Module.compile(eng, a, bytes, &eng.compiler.cid, &em) catch |err| {
         std.debug.print("compile: {s}\n", .{em});
         return err;
     };

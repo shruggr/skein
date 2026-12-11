@@ -1,9 +1,11 @@
 // The tests' engine backend (engine.zig is the interface): wasmtime's C API.
 // Compile a module, run its `_start` with every function import answered by
-// one host callback (by import index), and report how it ended. Fuel is
-// skein's own rule on every engine: each module is rewritten by wasm_fuel.zig
-// to count its own fuel in an exported global, here on wasmtime as under the
-// host's engine (engine_host.zig); wasmtime's own counting is off.
+// one host callback (by import index), and report how it ended. This is the
+// tests' HOST, as the Go host is the wasm kernel's (kernel-app fuel stage): it
+// counts each module's fuel with the fuel compiler the instance declares,
+// running the compiler module (fuel_host.zig) — the one the build made, the
+// only compiler it has — so the counted code keeps its fuel in an exported
+// global here as under the Go host; wasmtime's own counting is off.
 const std = @import("std");
 const envm = @import("env.zig");
 pub const c = @cImport(@cInclude("wasmtime.h"));
@@ -14,10 +16,14 @@ const Ret = iface.Ret;
 const HostFn = iface.HostFn;
 const Trap = iface.Trap;
 const Outcome = iface.Outcome;
+/// The counted code's interface (its exports' names): the compiler's.
 const wasm_fuel = @import("wasm_fuel.zig");
+const fuel_host = @import("fuel_host.zig");
 
 pub const Engine = struct {
     e: *c.wasm_engine_t,
+    /// The fuel compiler this host has (the build's compiler module).
+    compiler: fuel_host.Compiler,
 
     pub fn init() !Engine {
         const cfg = c.wasm_config_new() orelse return error.Engine;
@@ -32,10 +38,12 @@ pub const Engine = struct {
         // so it is recorded and replays exactly. wasmtime's own counting is off.
         c.wasmtime_config_consume_fuel_set(cfg, false);
         const e = c.wasm_engine_new_with_config(cfg) orelse return error.Engine;
-        return .{ .e = e };
+        errdefer c.wasm_engine_delete(e);
+        return .{ .e = e, .compiler = try fuel_host.Compiler.init(e, fuel_host.wasm) };
     }
 
     pub fn deinit(eng: *Engine) void {
+        eng.compiler.deinit();
         c.wasm_engine_delete(eng.e);
     }
 };
@@ -44,19 +52,27 @@ pub const Module = struct {
     m: *c.wasmtime_module_t,
     linker: *c.wasmtime_linker_t,
     imports: []Import,
+    /// Per import: its result is an i64 (the callback answers in the import's type).
+    wide: []bool,
     /// The export to run; `_start` unless a test says otherwise.
     entry: ?[]const u8 = null,
-    has_start: bool = false,
 
-    /// Rewrite (wasm_fuel.zig: the module counts its own fuel), then compile.
-    /// On failure `err_msg` gets the reason.
-    pub fn compile(eng: *Engine, alloc: std.mem.Allocator, original: []const u8, err_msg: *[]const u8) !*Module {
-        const ins = wasm_fuel.instrument(alloc, original) catch |err| {
-            err_msg.* = @errorName(err);
-            return error.Compile;
+    /// Count `code` with the fuel compiler `compiler` (a raw CID), then compile the counted code.
+    /// On failure `err_msg` gets the reason (the compiler's refusal, or wasmtime's). A compiler
+    /// this host does not have, or one that fails, is the test host's own failure: a panic (the
+    /// Go host's is a host fault, gohost/kernel programs.go).
+    pub fn compile(eng: *Engine, alloc: std.mem.Allocator, code: []const u8, compiler: []const u8, err_msg: *[]const u8) !*Module {
+        if (!std.mem.eql(u8, compiler, &eng.compiler.cid)) @panic("the test host does not have the declared fuel compiler");
+        const bytes = switch (eng.compiler.count(alloc, code) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => @panic("the fuel compiler failed"),
+        }) {
+            .counted => |b| b,
+            .refused => |text| {
+                err_msg.* = text;
+                return error.Compile;
+            },
         };
-        const bytes = ins.bytes;
-        const has_start = ins.has_start;
         var m: ?*c.wasmtime_module_t = null;
         if (c.wasmtime_module_new(eng.e, bytes.ptr, bytes.len, &m)) |err| {
             err_msg.* = errorText(alloc, err);
@@ -70,23 +86,21 @@ pub const Module = struct {
         c.wasmtime_module_imports(m.?, &vec);
         defer c.wasm_importtype_vec_delete(&vec);
         var list = std.array_list.Managed(Import).init(alloc);
+        var wide = std.array_list.Managed(bool).init(alloc);
         for (0..vec.size) |i| {
             const it = vec.data[i];
             const et = c.wasm_importtype_type(it);
             const ft = c.wasm_externtype_as_functype_const(et) orelse continue; // not a function: left to fail at link
             const mn = c.wasm_importtype_module(it);
             const nn = c.wasm_importtype_name(it);
-            const params = c.wasm_functype_params(ft);
             const results = c.wasm_functype_results(ft);
             const imp = Import{
                 .module = try alloc.dupe(u8, mn.*.data[0..mn.*.size]),
                 .name = try alloc.dupe(u8, nn.*.data[0..nn.*.size]),
-                .nparams = params.*.size,
-                .nresults = results.*.size,
-                .result_i64 = results.*.size > 0 and c.wasm_valtype_kind(results.*.data[0]) == c.WASM_I64,
             };
             const index = list.items.len;
             try list.append(imp);
+            try wide.append(results.*.size > 0 and c.wasm_valtype_kind(results.*.data[0]) == c.WASM_I64);
             // A module may import one function twice (Go does): one definition serves both.
             var dup = false;
             for (list.items[0..index]) |p| if (std.mem.eql(u8, p.module, imp.module) and std.mem.eql(u8, p.name, imp.name)) {
@@ -99,7 +113,7 @@ pub const Module = struct {
             }
         }
         const mod = try alloc.create(Module);
-        mod.* = .{ .m = m.?, .linker = linker, .imports = try list.toOwnedSlice(), .has_start = has_start };
+        mod.* = .{ .m = m.?, .linker = linker, .imports = try list.toOwnedSlice(), .wide = try wide.toOwnedSlice() };
         return mod;
     }
 
@@ -127,8 +141,12 @@ pub const Module = struct {
         var frame = Meter.Frame{ .ctx = ctx, .global = g.of.global };
         if (meter) |m| m.enter(&frame) else frameSet(&frame, UNMETERED);
         defer if (meter) |m| m.exit(&frame);
+        // The counted code's start function first, when it exports one (wasm_fuel.zig: a module's
+        // start function is exported, not run at instantiation).
+        var st: c.wasmtime_extern_t = undefined;
+        const has_start = c.wasmtime_instance_export_get(ctx, &inst, wasm_fuel.START_EXPORT, wasm_fuel.START_EXPORT.len, &st);
         const names = [2][]const u8{ wasm_fuel.START_EXPORT, if (mod.entry) |e| e else "_start" };
-        const first: usize = if (mod.has_start) 0 else 1;
+        const first: usize = if (has_start) 0 else 1;
         for (names[first..]) |name| {
             var ext: c.wasmtime_extern_t = undefined;
             if (!c.wasmtime_instance_export_get(ctx, &inst, name.ptr, name.len, &ext) or ext.kind != c.WASMTIME_EXTERN_FUNC) {
@@ -306,7 +324,6 @@ fn callback(env: ?*anyopaque, caller: ?*c.wasmtime_caller_t, args: [*c]const c.w
             else => 0,
         };
     }
-    const imp = s.mod.imports[index];
     switch (s.host(s.ctx, index, a[0..n], mem)) {
         .abort => {
             s.aborted = true;
@@ -314,7 +331,7 @@ fn callback(env: ?*anyopaque, caller: ?*c.wasmtime_caller_t, args: [*c]const c.w
         },
         .value => |v| {
             if (nresults > 0) {
-                if (imp.result_i64) {
+                if (s.mod.wide[index]) {
                     results[0].kind = c.WASMTIME_I64;
                     results[0].of.i64 = v;
                 } else {

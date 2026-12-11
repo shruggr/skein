@@ -31,7 +31,7 @@ func TestImportTable(t *testing.T) {
 			}
 			got := m.FuncImports()
 			m.Close()
-			if len(got) != 32 {
+			if len(got) != 34 {
 				t.Fatalf("%d imports", len(got))
 			}
 			if err := sameImports(got, imports()); err != nil {
@@ -386,6 +386,33 @@ func TestClockAdvancesWithFuel(t *testing.T) {
 		}
 		if got[0] != clockRead {
 			t.Fatalf("clock.wasm read %q, want %q (pinned)", got[0], clockRead)
+		}
+	})
+}
+
+// taggedRefused: what a call of a program the fuel compiler refuses records — the same text on every
+// host (kernel-zig/src/runtime_test.zig TAGGED_REFUSED).
+const taggedRefused = "call f: WebAssembly.compile(): a wasm feature the fuel compiler does not count (exceptions, GC, typed function references, memory64, components)"
+
+// A program the fuel compiler refuses (a tag section: exceptions) installs, and its first run fails
+// with the compiler's text, on every backend; the kernel copy lives on.
+func TestRefusedProgramFailsAtRun(t *testing.T) {
+	tagged := []byte{0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 13, 3, 1, 0, 0}
+	eachEngine(t, func(t *testing.T, e *Engine) {
+		k := newKernel(t, e)
+		defer k.Close()
+		w, _ := mem.New().Writer("a")
+		if err := k.Open(w, quiet); err != nil {
+			t.Fatal(err)
+		}
+		genesis(t, k, "a", []any{row}, nil)
+		p := putProgram(t, k, "tagged", tagged, nil)
+		r := asMap(t, ok(t)(k.CallProgram(map[string]any{"program": p, "fn": "f", "arg": []byte{}, "now": 1})))
+		if r["ok"] != false || r["error"] != taggedRefused || r["fuel"] != int64(0) {
+			t.Fatalf("%v, want %q", r, taggedRefused)
+		}
+		if k.Dead() != nil {
+			t.Fatal(k.Dead())
 		}
 	})
 }

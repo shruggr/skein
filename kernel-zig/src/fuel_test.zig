@@ -45,7 +45,7 @@ const T = struct {
 
     fn compile(t: *T, bytes: []const u8) !*engine.Module {
         var em: []const u8 = "";
-        const mod = engine.Module.compile(&t.eng, t.a, bytes, &em) catch |err| {
+        const mod = engine.Module.compile(&t.eng, t.a, bytes, &t.eng.compiler.cid, &em) catch |err| {
             std.debug.print("compile: {s}\n", .{em});
             return err;
         };

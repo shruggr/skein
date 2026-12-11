@@ -1,13 +1,15 @@
 // Package kernel runs skein's wasm kernel (kernel-zig, `zig build wasm`) as Go values, to the
 // kernel's own interface (kernel-zig/src/wasm.zig, wasm_store.zig, engine_host.zig): an Engine is the
-// kernel compiled once with its 28 imports defined once; a Kernel is one instance of it, opened on
+// kernel compiled once with its 34 imports defined once; a Kernel is one instance of it, opened on
 // one instance's store at a time (a writer, a view, the host chain holder) or used for one
 // skein_boot. Every import finds the Kernel it serves from the call itself (engine.Caller.Data), and
 // the Kernel holds what it is open on: its stores by kernel store id and its Peers. No globals.
 //
-// Programs (an app's wasm, fuel-instrumented by the kernel) are compiled once per content (SHA-256)
-// per Engine and shared by every Kernel; each program instance is closed when the kernel releases
-// it at the end of its run.
+// Programs (an app's wasm) are counted for fuel by the fuel compiler the instance declares (its
+// `kernel/fuel`, named in the kernel's compile call; kernel-app fuel stage) — one of the compilers
+// this Engine has — then compiled, once per {content (SHA-256), compiler} per Engine, and shared by
+// every Kernel; nothing of it is stored. Each program instance is closed when the kernel releases it
+// at the end of its run.
 package kernel
 
 import (
@@ -20,6 +22,7 @@ import (
 	"time"
 
 	"github.com/shruggr/skein/gohost/engine"
+	"github.com/shruggr/skein/gohost/fuel"
 )
 
 // Engine: the kernel compiled once. Safe for concurrent use.
@@ -28,26 +31,36 @@ type Engine struct {
 	kernel engine.Module
 	hosts  engine.Hosts
 	t0     time.Time
+	// The fuel compilers this Engine has, by name (raw CID).
+	compilers map[string]*fuel.Compiler
 
 	mu    sync.Mutex
-	progs map[[32]byte]*program
+	progs map[progKey]*program
 
 	compiled atomic.Int64 // program modules compiled
 	live     atomic.Int64 // program instances not yet closed
 }
 
-// program: one compiled program module and its imports' trampolines, defined once.
+// progKey: a program's code (SHA-256) and the fuel compiler it is counted with (its raw CID).
+type progKey struct {
+	code     [32]byte
+	compiler string
+}
+
+// program: one counted, compiled program module and its imports' trampolines, defined once.
 type program struct {
 	once  sync.Once
 	mod   engine.Module
 	hosts engine.Hosts
-	err   string
+	err   string // the compiler's refusal, or the engine's compile error: the kernel's answer
+	fault error  // the compiler itself failed: a host fault
 }
 
-// NewEngine compiles the kernel and defines its imports. The kernel's import list must be exactly
-// the table this package defines (imports.go): a kernel whose imports differ is refused, the import
-// named.
-func NewEngine(rt engine.Runtime, wasm []byte) (*Engine, error) {
+// NewEngine compiles the kernel and defines its imports, and compiles the fuel compilers this
+// Engine has (each a compiler module's bytes; gohost/fuelwasm is skein's). The kernel's import list
+// must be exactly the table this package defines (imports.go): a kernel whose imports differ is
+// refused, the import named.
+func NewEngine(rt engine.Runtime, wasm []byte, compilers ...[]byte) (*Engine, error) {
 	m, err := rt.Compile(wasm)
 	if err != nil {
 		return nil, fmt.Errorf("kernel: compiling the kernel: %w", err)
@@ -62,7 +75,16 @@ func NewEngine(rt engine.Runtime, wasm []byte) (*Engine, error) {
 		m.Close()
 		return nil, fmt.Errorf("kernel: defining the kernel's imports: %w", err)
 	}
-	return &Engine{rt: rt, kernel: m, hosts: h, t0: time.Now(), progs: map[[32]byte]*program{}}, nil
+	e := &Engine{rt: rt, kernel: m, hosts: h, t0: time.Now(), compilers: map[string]*fuel.Compiler{}, progs: map[progKey]*program{}}
+	for _, b := range compilers {
+		c, err := fuel.New(rt, b)
+		if err != nil {
+			e.Close()
+			return nil, err
+		}
+		e.compilers[string(c.Name())] = c
+	}
+	return e, nil
 }
 
 func sig(module, name string, params, results []engine.ValType) string {
@@ -122,21 +144,35 @@ func (e *Engine) Close() error {
 		}
 	}
 	e.progs = nil
+	for _, c := range e.compilers {
+		c.Close()
+	}
+	e.compilers = nil
 	e.hosts.Close()
 	return e.kernel.Close()
 }
 
-// program: the compiled module for these (instrumented) bytes, compiled once per content.
-func (e *Engine) program(b []byte) *program {
-	sum := sha256.Sum256(b)
+// program: the module for code counted by compiler c, counted and compiled once per {content,
+// compiler}.
+func (e *Engine) program(code []byte, c *fuel.Compiler) *program {
+	key := progKey{code: sha256.Sum256(code), compiler: string(c.Name())}
 	e.mu.Lock()
-	p := e.progs[sum]
+	p := e.progs[key]
 	if p == nil {
 		p = &program{}
-		e.progs[sum] = p
+		e.progs[key] = p
 	}
 	e.mu.Unlock()
 	p.once.Do(func() {
+		b, refused, err := c.Count(code)
+		if err != nil {
+			p.fault = err
+			return
+		}
+		if refused != "" {
+			p.err = refused
+			return
+		}
 		m, err := e.rt.Compile(b)
 		if err != nil {
 			p.err = err.Error()

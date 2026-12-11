@@ -10,6 +10,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/store/mem"
 )
@@ -25,7 +26,7 @@ func BenchmarkKernel(b *testing.B) {
 	next := readFile(b, "kernel-zig/test/call/next.wasm")
 	for _, be := range enginetest.Backends() {
 		b.Run(be.Name, func(b *testing.B) {
-			e, err := NewEngine(be.New(), kernelwasm.Bytes())
+			e, err := NewEngine(be.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -34,7 +35,7 @@ func BenchmarkKernel(b *testing.B) {
 				b.Run(fmt.Sprintf("compile/g=%d", g), func(b *testing.B) {
 					par(b, g, func(int) func() {
 						return func() {
-							e2, err := NewEngine(be.New(), kernelwasm.Bytes())
+							e2, err := NewEngine(be.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
 							if err != nil {
 								panic(err)
 							}

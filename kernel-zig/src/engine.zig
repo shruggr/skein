@@ -1,8 +1,9 @@
 // The wasm engine behind a small interface: compile a module, run its
 // `_start` with every function import answered by one host callback (by
 // import index), meter it with fuel (issue #5), and report how it ended.
-// One fuel rule on both backends: every module is rewritten by wasm_fuel.zig
-// to count its own fuel, and the Meter works over that counter.
+// One fuel rule on both backends (kernel-app fuel stage): the HOST counts every
+// module's fuel with the compiler the instance declares (`kernel/fuel`; `compile`
+// is handed its name), and the Meter works over the counted code's counter.
 // Two backends, chosen by the target: the host's engine (the `skein_engine`
 // imports) when the kernel itself is compiled to wasm (engine_host.zig), and
 // wasmtime's C API natively, for the tests (engine_wasmtime.zig). Nothing
@@ -33,13 +34,10 @@ pub inline fn touch(mem: []u8, start: usize, n: usize) void {
 /// listing): far beyond anything real, below wasmtime's i64 bound.
 pub const UNMETERED: u64 = 1 << 62;
 
+/// A function import of a compiled module, in the module's order (the host answers them by index).
 pub const Import = struct {
     module: []const u8,
     name: []const u8,
-    nparams: usize,
-    /// 0 or 1; `result_i64` says which width.
-    nresults: usize,
-    result_i64: bool,
 };
 
 pub const Ret = union(enum) {

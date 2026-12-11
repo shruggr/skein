@@ -4700,6 +4700,35 @@ test "fuel (kernel-app fuel stage): a call of clock.wasm uses the pinned fuel; i
     try testing.expect(t1 - t0 >= 10000);
 }
 
+test "fuel (kernel-app fuel stage): a program the fuel compiler refuses installs, and its first run fails with the compiler's text" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const s = w.ix.store();
+    // A tag section (exceptions): a wasm feature the compiler does not count.
+    const wasm = [_]u8{ 0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 13, 3, 1, 0, 0 };
+    const mc = try cidm.ofRaw(a, &wasm);
+    try s.putBlock(mc, &wasm);
+    var code = cbor.MapBuilder.init(a);
+    try code.put("wasm", cbor.cidv(mc));
+    var p = cbor.MapBuilder.init(a);
+    try p.put("kind", cbor.string("program"));
+    try p.put("name", cbor.string("tagged"));
+    try p.put("code", code.value());
+    try p.put("inputs", .{ .map = &.{} });
+    try p.put("services", .{ .array = &.{} });
+    try p.put("description", cbor.string(""));
+    const prog = try s.put(a, p.value());
+    const cr = try w.rt.call(a, prog, "f", "", null, 1);
+    try testing.expect(!cr.ok);
+    try testing.expectEqualStrings(TAGGED_REFUSED, cr.err);
+    try testing.expectEqual(@as(u64, 0), cr.fuel);
+}
+
+/// What a call of a program the fuel compiler refuses records — the same text on every host
+/// (gohost/kernel kernel_test.go taggedRefused).
+const TAGGED_REFUSED = "call f: WebAssembly.compile(): a wasm feature the fuel compiler does not count (exceptions, GC, typed function references, memory64, components)";
+
 test "chain slice (K-2): events with source — the chain's facts and another instance's in a check, a read and a kernel call; after a version; latest and limit; an unknown source answered; nothing recorded" {
     var r = try ReadWorld.init();
     defer r.deinit();

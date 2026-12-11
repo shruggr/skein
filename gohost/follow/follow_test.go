@@ -22,6 +22,7 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/kernel"
+	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
@@ -39,7 +40,7 @@ var (
 )
 
 func engine(t testing.TB) *kernel.Engine {
-	engOnce.Do(func() { eng, engErr = kernel.NewEngine(enginetest.Backends()[0].New(), kernelwasm.Bytes()) })
+	engOnce.Do(func() { eng, engErr = kernel.NewEngine(enginetest.Backends()[0].New(), kernelwasm.Bytes(), fuelwasm.Bytes()) })
 	if engErr != nil {
 		t.Fatal(engErr)
 	}

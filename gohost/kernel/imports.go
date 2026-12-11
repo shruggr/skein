@@ -12,7 +12,7 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// THE TABLE of the kernel's 32 imports (kernel-zig/src/wasm_store.zig `shim`, engine_host.zig `shim`,
+// THE TABLE of the kernel's 34 imports (kernel-zig/src/wasm_store.zig `shim`, engine_host.zig `shim`,
 // wasm.zig `peer`): defined once per Engine. An import is added or changed here, and only here;
 // NewEngine refuses a kernel whose import list differs.
 //
@@ -41,8 +41,10 @@ func imports() []engine.HostDef {
 		def("skein_store", "replay", i32s(1), i32s(1), storeReplay),
 		def("skein_store", "hold", i32s(9), i32s(1), storeHold),
 		def("skein_engine", "compile", i32s(4), i32s(1), engCompile),
+		def("skein_engine", "imports", i32s(1), i32s(1), engImports),
+		def("skein_engine", "take", i32s(1), nil, take),
 		def("skein_engine", "instantiate", i32s(1), i32s(1), engInstantiate),
-		def("skein_engine", "run", i32s(4), i32s(1), engRun),
+		def("skein_engine", "run", i32s(3), i32s(1), engRun),
 		def("skein_engine", "release", i32s(1), nil, engRelease),
 		def("skein_engine", "fuel_get", i32s(1), []engine.ValType{engine.I64}, fuelGet),
 		def("skein_engine", "fuel_set", []engine.ValType{engine.I32, engine.I64}, nil, fuelSet),

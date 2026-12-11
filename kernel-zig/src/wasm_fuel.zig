@@ -42,23 +42,20 @@
 // trampoline that is metered like a function of one call (entry 1, call 1):
 // the wrapper is exactly that. (No pinned program has a start function.)
 const std = @import("std");
-const engine = @import("engine.zig");
 
 pub const FUEL_EXPORT = "__skein_fuel";
 pub const OOG_EXPORT = "__skein_oog";
 pub const START_EXPORT = "__skein_start";
 
 pub const Instrumented = struct {
+    /// The counted code (a start function exported as START_EXPORT; its host runs that first when
+    /// it is exported).
     bytes: []u8,
-    /// The function imports, in import order (the engine answers them by index).
-    imports: []engine.Import,
-    /// The module had a start function (exported as START_EXPORT).
-    has_start: bool,
 };
 
 pub const Error = error{ Malformed, Unsupported, OutOfMemory };
 
-const FuncType = struct { nparams: u32, nresults: u32, result_i64: bool };
+const FuncType = struct { nparams: u32, nresults: u32 };
 
 const Reader = struct {
     b: []const u8,
@@ -178,7 +175,6 @@ pub fn instrument(a: std.mem.Allocator, wasm: []const u8) Error!Instrumented {
     if (!std.mem.eql(u8, head[4..8], "\x01\x00\x00\x00")) return error.Unsupported; // a component, or another version
 
     var types = std.array_list.Managed(FuncType).init(a);
-    var imports = std.array_list.Managed(engine.Import).init(a);
     var func_types = std.array_list.Managed(u32).init(a); // every function: imports, then defined
     var n_imported_funcs: u32 = 0;
     var n_imported_globals: u32 = 0;
@@ -203,26 +199,20 @@ pub fn instrument(a: std.mem.Allocator, wasm: []const u8) Error!Instrumented {
                     const np = try sr.u32_();
                     for (0..np) |_| _ = try valType(&sr);
                     const nr = try sr.u32_();
-                    var r64 = false;
-                    for (0..nr) |k| {
-                        const t = try valType(&sr);
-                        if (k == 0) r64 = t == 0x7e;
-                    }
-                    try types.append(.{ .nparams = np, .nresults = nr, .result_i64 = r64 });
+                    for (0..nr) |_| _ = try valType(&sr);
+                    try types.append(.{ .nparams = np, .nresults = nr });
                 }
             },
             2 => {
                 const n = try sr.u32_();
                 for (0..n) |_| {
-                    const mod = try sr.name();
-                    const nm = try sr.name();
+                    _ = try sr.name(); // module
+                    _ = try sr.name(); // name
                     const kind = try sr.byte();
                     switch (kind) {
                         0 => {
                             const ti = try sr.u32_();
                             if (ti >= types.items.len) return error.Malformed;
-                            const ft = types.items[ti];
-                            try imports.append(.{ .module = mod, .name = nm, .nparams = ft.nparams, .nresults = ft.nresults, .result_i64 = ft.result_i64 });
                             try func_types.append(ti);
                             n_imported_funcs += 1;
                         },
@@ -383,7 +373,7 @@ pub fn instrument(a: std.mem.Allocator, wasm: []const u8) Error!Instrumented {
     if (!wrote_globals) try globalsSection(&out, &sec_buf, 0, "");
     if (!wrote_exports) try exportsSection(&out, &sec_buf, null, 0, fuel_global, oog_global, wrapper);
 
-    return .{ .bytes = try out.toOwnedSlice(), .imports = try imports.toOwnedSlice(), .has_start = start != null };
+    return .{ .bytes = try out.toOwnedSlice() };
 }
 
 /// The global section: the `n` old entries, then the counter and the flag.

@@ -1,4 +1,4 @@
-// Running WASI modules: the engine, compiled modules by CID (cached for the
+// Running WASI modules: the engine, compiled modules by code CID and fuel compiler (cached for the
 // life of the process), and runModule: instantiate, run to exit, record a trap by its class (engine.zig `Trap`).
 // A module is a preview1 core module (skein next: the WASI 0.2 component runner moved out of the
 // kernel, to extras/component-runner/).
@@ -30,8 +30,9 @@ pub const Runner = struct {
         return r;
     }
 
-    pub fn compile(r: *Runner, bytes: []const u8, err_msg: *[]const u8) !*Compiled {
-        const mod = try engine.Module.compile(&r.eng, r.gpa, bytes, err_msg);
+    /// `compiler`: the fuel compiler the host counts the code with (the instance's `kernel/fuel`).
+    pub fn compile(r: *Runner, bytes: []const u8, compiler: []const u8, err_msg: *[]const u8) !*Compiled {
+        const mod = try engine.Module.compile(&r.eng, r.gpa, bytes, compiler, err_msg);
         const c = try r.gpa.create(Compiled);
         c.* = .{
             .mod = mod,
@@ -43,10 +44,13 @@ pub const Runner = struct {
 
     pub const LoadError = error{ NotInStore, BadHash, Compile, OutOfMemory, Store };
 
-    /// A module from the store by CID, compiled once. `msg` gets the message on failure.
-    pub fn load(r: *Runner, s: Store, a: std.mem.Allocator, cid: []const u8, msg: *[]const u8) LoadError!*Compiled {
+    /// A module from the store by CID, counted with the fuel compiler `compiler` (a raw CID) and
+    /// compiled once per the two: code counted by one compiler is never run for another (kernel-app
+    /// fuel stage). `msg` gets the message on failure.
+    pub fn load(r: *Runner, s: Store, a: std.mem.Allocator, cid: []const u8, compiler: []const u8, msg: *[]const u8) LoadError!*Compiled {
         const k = cidm.format(a, cid) catch return error.OutOfMemory;
-        if (r.cache.get(k)) |c| {
+        const key = std.mem.concat(a, u8, &.{ cid, compiler }) catch return error.OutOfMemory;
+        if (r.cache.get(key)) |c| {
             // WP-K1: a hit answers as a miss would — the module must be in this store (a kernel's answer
             // never depends on the instances it served before; the bytes were hashed on the miss).
             if (!(s.has(cid) catch return error.Store)) {
@@ -65,11 +69,11 @@ pub const Runner = struct {
             return error.BadHash;
         }
         var em: []const u8 = "";
-        const c = r.compile(bytes, &em) catch {
+        const c = r.compile(bytes, compiler, &em) catch {
             msg.* = std.fmt.allocPrint(a, "WebAssembly.compile(): {s}", .{em}) catch "compile failed";
             return error.Compile;
         };
-        r.cache.put(r.gpa.dupe(u8, k) catch return error.OutOfMemory, c) catch return error.OutOfMemory;
+        r.cache.put(r.gpa.dupe(u8, key) catch return error.OutOfMemory, c) catch return error.OutOfMemory;
         return c;
     }
 

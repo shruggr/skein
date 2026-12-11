@@ -55,7 +55,7 @@ type Kernel struct {
 	reads   []store.Range  // the reads made through them in the frame running (Reply.Reads)
 	peers   Peers
 
-	held      []byte // what `take` writes (store and peer answers)
+	held      []byte // what `take` writes (store, peer and engine answers)
 	engineErr string // what error_len / error_take give
 	progs     []*program
 	guests    map[int32]engine.Instance

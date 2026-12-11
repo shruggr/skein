@@ -151,7 +151,7 @@ test "traps come back in the kernel's classes, one text each (the same on every 
     defer eng.deinit();
     for (trap_cases) |cs| {
         var em: []const u8 = "";
-        const mod = engine.Module.compile(&eng, a, try trapModule(a, cs, "f"), &em) catch |err| {
+        const mod = engine.Module.compile(&eng, a, try trapModule(a, cs, "f"), &eng.compiler.cid, &em) catch |err| {
             std.debug.print("{s}: compile: {s}\n", .{ cs.name, em });
             return err;
         };

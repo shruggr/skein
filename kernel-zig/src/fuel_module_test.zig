@@ -13,8 +13,7 @@ test "fuel compiler: the module counts every test program byte for byte as wasm_
     const a = arena.allocator();
     var eng = try engine.Engine.init();
     defer eng.deinit();
-    var k = try fuel_host.Compiler.init(std.testing.allocator, eng.e, fuel_host.wasm);
-    defer k.deinit(std.testing.allocator);
+    const k = &eng.compiler;
     const io = std.testing.io;
     var n: usize = 0;
     for ([_][]const u8{ "test/call", "test/fuel" }) |path| {
@@ -45,8 +44,7 @@ test "fuel compiler: a module it cannot count gets the refusal's text" {
     const a = arena.allocator();
     var eng = try engine.Engine.init();
     defer eng.deinit();
-    var k = try fuel_host.Compiler.init(std.testing.allocator, eng.e, fuel_host.wasm);
-    defer k.deinit(std.testing.allocator);
+    const k = &eng.compiler;
     // A tag section (exceptions): refused.
     const tagged = [_]u8{ 0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 13, 3, 1, 0, 0 };
     const r = try k.count(a, &tagged);

@@ -22,6 +22,7 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/kernel"
+	"github.com/shruggr/skein/gohost/fuelwasm"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/pool"
 	signedreq "github.com/shruggr/skein/gohost/signed"
@@ -111,7 +112,7 @@ func waitFrontOn(t *testing.T, b enginetest.Backend) (*Front, *failing, *ec.Priv
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes())
+	e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
