@@ -229,6 +229,92 @@ func runReads(t *testing.T, eng Engine) {
 		_, err := relying(t, w, nil, "a one")
 		must(t, err)
 	})
+	runNotes(t, eng)
+}
+
+// prefix: the bounds of every version of every fact name starts ([v‖name, v‖name+1)).
+func prefix(name string) (string, string) {
+	hi := []byte("v" + name)
+	hi[len(hi)-1]++
+	return "v" + name, string(hi)
+}
+
+// runNotes: what a read is noted by (kernel-app-agreed §3: "its version was x"; a lookup by prefix or
+// range by the names and versions it returned, read again at the write) — what refuses a write that
+// relied on it, and what does not.
+func runNotes(t *testing.T, eng Engine) {
+	t.Run("notes: a range read whose set of names changes is refused — a new name under it, a name gone", func(t *testing.T) {
+		e := eng.New(t)
+		defer e.Close()
+		putKeys(t, e, "a", fk("x/a", "1"), "a1", fk("x/b", "1"), "b1")
+		lo, hi := prefix("x/")
+		r := own(t, e, "a", lo, hi)
+		putKeys(t, e, "a", fk("x/c", "1"), "c1")
+		_, err := relying(t, writer(t, e, "a"), nil, "a one", r)
+		wantOwnRefused(t, err)
+		r = own(t, e, "a", lo, hi)
+		w := writer(t, e, "a") // x/c gone: the keys cleared, x/a and x/b put back as they were
+		must(t, w.Begin())
+		must(t, w.ClearKeys())
+		must(t, w.PutKey([]byte(fk("x/a", "1")), []byte("a1")))
+		must(t, w.PutKey([]byte(fk("x/b", "1")), []byte("b1")))
+		must(t, w.Commit())
+		_, err = relying(t, writer(t, e, "a"), nil, "a one", r)
+		wantOwnRefused(t, err)
+		wantViewPtr(t, e, "a", nil)
+	})
+	t.Run("notes: a range read where one returned name gets a newer version is refused; a by-name read too", func(t *testing.T) {
+		e := eng.New(t)
+		defer e.Close()
+		putKeys(t, e, "a", fk("x/a", "1"), "a1", fk("x/b", "1"), "b1")
+		putKeys(t, e, "b", fk("f", "1"), "f1")
+		lo, hi := prefix("x/")
+		r := own(t, e, "a", lo, hi)
+		all, latest := readFact(t, e, "b", "f", 0, false), readFact(t, e, "b", "f", 1, true)
+		putKeys(t, e, "a", fk("x/a", "2"), "a2")
+		putKeys(t, e, "b", fk("f", "2"), "f2")
+		_, err := relying(t, writer(t, e, "a"), nil, "a one", r)
+		wantOwnRefused(t, err)
+		for _, x := range []store.Range{all, latest} {
+			_, err = relying(t, writer(t, e, "a"), nil, "a one", x)
+			wantReadRefused(t, err, "b")
+		}
+		wantViewPtr(t, e, "a", nil)
+	})
+	t.Run("notes: a by-name read of an absent fact is refused once the fact exists — another set's, the chain's, its own", func(t *testing.T) {
+		e := eng.New(t)
+		defer e.Close()
+		other, chain := readFact(t, e, "b", "f", 1, true), readFact(t, e, store.ChainSource, "tx/1", 1, true)
+		flo, fhi := fact("f")
+		mine := own(t, e, "a", flo, fhi)
+		putKeys(t, e, "b", fk("f", "1"), "f1")
+		putChainKeys(t, e, fk("tx/1", "1"), "pending")
+		putKeys(t, e, "a", fk("f", "1"), "f1")
+		_, err := relying(t, writer(t, e, "a"), nil, "a one", other)
+		wantReadRefused(t, err, "b")
+		_, err = relying(t, writer(t, e, "a"), nil, "a one", chain)
+		wantReadRefused(t, err, store.ChainSource)
+		_, err = relying(t, writer(t, e, "a"), nil, "a one", mine)
+		wantOwnRefused(t, err)
+		wantViewPtr(t, e, "a", nil)
+	})
+	t.Run("notes: an unrelated write does not refuse — a name outside the range, the same name in another set, another fact, another chain fact", func(t *testing.T) {
+		e := eng.New(t)
+		defer e.Close()
+		putKeys(t, e, "a", fk("x/a", "1"), "a1")
+		putKeys(t, e, "b", fk("f", "1"), "f1")
+		putChainKeys(t, e, fk("tx/1", "1"), "pending")
+		lo, hi := prefix("x/")
+		rs := []store.Range{own(t, e, "a", lo, hi), readFact(t, e, "b", "f", 1, true), readFact(t, e, "b", "f", 0, false),
+			readFact(t, e, store.ChainSource, "tx/1", 1, true), readFact(t, e, "b", "none", 1, true)}
+		putKeys(t, e, "a", fk("y/a", "1"), "y1")
+		putKeys(t, e, "c", fk("f", "2"), "c's f")
+		putKeys(t, e, "b", fk("g", "1"), "g1")
+		putChainKeys(t, e, fk("tx/2", "1"), "pending")
+		tip, err := relying(t, writer(t, e, "a"), nil, "a one", rs...)
+		must(t, err)
+		wantViewPtr(t, e, "a", tip)
+	})
 }
 
 // runReadsConcurrent: instances that read each other's facts and commit at once never deadlock, and
