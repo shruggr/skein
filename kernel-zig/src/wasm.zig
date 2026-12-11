@@ -12,7 +12,7 @@
 //   skein_result() → ptr                            the last call's result bytes
 //   skein_args() → ptr                              16 × i64: a host call's arguments / result
 //   skein_open(store) → 0 | < 0                     a WRITER over the host's store `store`, at its `log`
-//                                                   pointer (WP-K1: genesis read; nothing run — a due
+//                                                   pointer (WP-K1: nothing loaded, nothing run — a due
 //                                                   thread runs by the `due` op); a store in an older
 //                                                   format is refused, not read
 //   skein_open_view(store) → 0 | < 0                a VIEW: read only, over the host's store `store` (a view
@@ -26,7 +26,7 @@
 //   skein_get_block(cid, n) → n | -1                a block's bytes
 //   skein_state() → n                               dag-cbor {log}
 //   skein_call(frame, n) → n                        an op: {op, v} → {ok} | {error, rejected?} — tip get put has
-//                                                   putblock append head genesis routes check commit due
+//                                                   putblock append head routes check commit due
 //                                                   call state (kernel-zig/README.md, "The host surface")
 //   skein_boot(src, dst, args, n) → n | < 0         WP-K6b: an instance made from a tree of files (A6): the
 //                                                   files' git blobs in store `src`, the new instance's store
@@ -372,7 +372,6 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
         const name = Value.str(v) orelse return error.BadRequest;
         return reply(a, cbor.optCid(try heads.latest(a, s, null, name)) orelse .null, null, null);
     }
-    if (eq(u8, op, "genesis")) return reply(a, logm.genesisOf(a, s) catch .null, null, null);
     if (eq(u8, op, "check")) {
         // CHECK (SPEC 4): reads only, nothing written — {refused} | {ready} | {read} | {thread}.
         const out = try r.check(a, v);
@@ -403,8 +402,7 @@ fn handleOp(a: std.mem.Allocator, op: []const u8, v: Value) !i32 {
     }
     if (eq(u8, op, "call")) {
         // The kernel's `call` (#40): {program: <cid>, fn, arg, caller?, now} → {ok, result | error, fuel}.
-        try r.loadGenesis();
-        if (r.genesis == null) return reply(a, null, "call: no genesis", null);
+        if ((try scheduler.Runtime.selfOf(a, s, null)) == null) return reply(a, null, "call: no first step", null);
         const prog = Value.cidOf(v.get("program")) orelse return reply(a, null, "call: `program` is a program record's CID", null);
         const now = Value.intOf(v.get("now")) orelse return reply(a, null, "call: `now` (ms) is required", null);
         const res = try r.call(a, prog, Value.str(v.get("fn")) orelse return error.BadRequest, Value.bytesOf(v.get("arg")) orelse "", Value.bytesOf(v.get("caller")), @intCast(now));

@@ -15,7 +15,7 @@ package host
 // (tell.Work.Skip). Every service is told of a stop and a start by a Go call (tell.Service.Instance,
 // through tell.Tool.Stopped and Started). Nothing is deleted.
 //
-// A start reads the instance's apps from its genesis (the heads `<app>/app`, one per installed app),
+// A start reads the instance's apps from its first step (its facts `kernel/head/<app>/app`, one per installed app),
 // and tells the tool (tell.Tool.Started): each durable service owed work for it is fed the saves since
 // the first it skipped for it — the due service among them (gohost/due: what its threads owe).
 
@@ -75,7 +75,7 @@ func (h *Host) booted(in boot.Instance) {
 	h.runMu.Unlock()
 }
 
-// run: handle running, its apps read from its genesis. A failure leaves it not running.
+// run: handle running, its apps read from its first step. A failure leaves it not running.
 func (h *Host) run(ctx context.Context, handle string) error {
 	h.setRunning(handle, true, nil) // the pool runs nothing on a handle not running
 	apps, err := h.appsOf(ctx, handle)
@@ -87,31 +87,40 @@ func (h *Host) run(ctx context.Context, handle string) error {
 	return nil
 }
 
-// appsOf: the apps installed in handle, from its genesis's heads (`<app>/app`, one per installed app:
-// the same set the boot answered), sorted. A genesis with no heads installed none (the boot writes no
-// `heads` then: kernel-zig/src/boot_rules.zig; the chain instance's image has no apps).
+// appsOf: the apps installed in handle, from its first step's facts (`kernel/head/<app>/app`, one per
+// app the image installed: the same set the boot answered), sorted. An image with no apps states no
+// such fact (kernel-zig/src/boot_rules.zig; the chain instance's image has no apps).
 func (h *Host) appsOf(ctx context.Context, handle string) ([]string, error) {
 	var apps []string
 	err := h.p.View(ctx, handle, func(c *pool.Call) error {
-		r, err := c.Op("genesis", nil)
+		r, err := c.Op("events", map[string]any{"name": "kernel/step", "limit": 1})
 		if err != nil {
 			return err
 		}
 		if r.Error != "" {
-			return fmt.Errorf("genesis: %s", r.Error)
+			return fmt.Errorf("the first step: %s", r.Error)
 		}
 		v, err := r.Value()
 		if err != nil {
 			return err
 		}
-		g, ok := v.(map[string]any)
-		if !ok {
-			return fmt.Errorf("genesis: not a map")
+		rows, _ := v.([]any)
+		if len(rows) != 1 {
+			return fmt.Errorf("the first step: %d rows", len(rows))
 		}
-		heads, _ := g["heads"].(map[string]any)
-		for k := range heads {
-			if app, ok := strings.CutSuffix(k, "/app"); ok {
-				apps = append(apps, app)
+		row, _ := rows[0].(map[string]any)
+		step, _ := row["record"].(map[string]any)
+		facts, ok := step["facts"].([]any)
+		if !ok {
+			return fmt.Errorf("the first step: no facts")
+		}
+		for _, f := range facts {
+			m, _ := f.(map[string]any)
+			name, _ := m["name"].(string)
+			if head, ok := strings.CutPrefix(name, "kernel/head/"); ok {
+				if app, ok := strings.CutSuffix(head, "/app"); ok {
+					apps = append(apps, app)
+				}
 			}
 		}
 		return nil

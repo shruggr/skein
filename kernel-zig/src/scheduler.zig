@@ -101,26 +101,26 @@ const brc100 = @import("brc100");
 const fuel_compiler = @import("fuel_compiler");
 const Value = cbor.Value;
 
-/// Fuel per step when the genesis's `defaults` do not set `fuelPerStep` (issue #5):
+/// Fuel per step when the instance's defaults (`kernel/defaults`) do not set `fuelPerStep` (issue #5):
 /// 10^12 wasm instructions, generous until something hits it.
 pub const FUEL_PER_STEP: u64 = 1_000_000_000_000;
 
-/// The one limit on a step's fuel: the genesis's `defaults.fuelPerStep` (a
-/// decimal string, as every default is), else FUEL_PER_STEP.
-pub fn fuelPerStep(g: ?Value) u64 {
-    const d = (g orelse return FUEL_PER_STEP).get("defaults") orelse return FUEL_PER_STEP;
+/// The one limit on a step's fuel: the defaults' `fuelPerStep` (a decimal string, as every default
+/// is), else FUEL_PER_STEP. `defaults`: the instance's `kernel/defaults` (Self.defaults).
+pub fn fuelPerStep(defaults: ?Value) u64 {
+    const d = defaults orelse return FUEL_PER_STEP;
     const v = Value.str(d.get("fuelPerStep")) orelse return FUEL_PER_STEP;
     const n = std.fmt.parseInt(u64, v, 10) catch return FUEL_PER_STEP;
     return if (n == 0 or n > engine.UNMETERED) FUEL_PER_STEP else n;
 }
 
-/// Fuel for a kernel `call` (#40), a check and a read, when the genesis's `defaults` do not set
+/// Fuel for a kernel `call` (#40), a check and a read, when the instance's defaults do not set
 /// `callFuelLimit`: 10^10 wasm instructions.
 pub const CALL_FUEL: u64 = 10_000_000_000;
 
-/// The one limit on a call's fuel (a check's, a read's): the genesis's `defaults.callFuelLimit`, else CALL_FUEL.
-pub fn callFuelLimit(g: ?Value) u64 {
-    const d = (g orelse return CALL_FUEL).get("defaults") orelse return CALL_FUEL;
+/// The one limit on a call's fuel (a check's, a read's): the defaults' `callFuelLimit`, else CALL_FUEL.
+pub fn callFuelLimit(defaults: ?Value) u64 {
+    const d = defaults orelse return CALL_FUEL;
     const v = Value.str(d.get("callFuelLimit")) orelse return CALL_FUEL;
     const n = std.fmt.parseInt(u64, v, 10) catch return CALL_FUEL;
     return if (n == 0 or n > engine.UNMETERED) CALL_FUEL else n;
@@ -233,7 +233,6 @@ pub const Runtime = struct {
     peers: Peers,
 
     life: std.heap.ArenaAllocator,
-    genesis: ?Value = null,
     stopped: bool = false,
     /// WP-K2: a write that failed (the store failed, or a step's kernel failure): its error. The
     /// write is rolled back (nothing of it written); from then on this runtime writes nothing more —
@@ -259,12 +258,6 @@ pub const Runtime = struct {
         defer buf.deinit();
         buf.print(f, args) catch return;
         s(rt.peers.ctx, buf.items);
-    }
-
-    /// The instance's identity key (33 bytes).
-    pub fn identity(rt: *Runtime) []const u8 {
-        const g = rt.genesis orelse return "";
-        return Value.bytesOf(g.get("identity")) orelse "";
     }
 
     // ------------------------------------------------------------ small helpers
@@ -363,13 +356,34 @@ pub const Runtime = struct {
 
     // ------------------------------------------------------------ lifecycle
 
-    /// The genesis, read from the first step's entry; none while there is no step (no log yet): the genesis's own step (kernel.genesis) sets it.
-    pub fn loadGenesis(rt: *Runtime) !void {
-        if (rt.genesis != null) return;
-        // The first step (a read whose answer never changes once there: a CHECK that reads it holds
-        // nothing another step moves).
-        if ((try rt.store.firstStep(rt.life.allocator())) == null) return;
-        rt.genesis = try logm.genesisOf(rt.life.allocator(), rt.store);
+    /// The instance's self (kernel-app stage 4): the facts its first step states from the image
+    /// record — `kernel/identity`, `kernel/handle`, `kernel/defaults` (log.zig) — read where the
+    /// genesis record was. Nothing restates them: a read of them holds nothing another step moves.
+    pub const Self = struct {
+        /// The identity key (33 bytes).
+        identity: []const u8,
+        handle: []const u8,
+        /// The image's `defaults` map; null: it had none.
+        defaults: ?Value = null,
+    };
+
+    /// The instance's self from its facts (`pending`: a step's own statements first), or null: no
+    /// first step yet (no `kernel/identity`).
+    pub fn selfOf(a: std.mem.Allocator, store: Store, pending: ?program.Pending) !?Self {
+        const id = (try newestContent(a, store, logm.IDENTITY_FACT, pending)) orelse return null;
+        const h = (try newestContent(a, store, logm.HANDLE_FACT, pending)) orelse return error.BadSelf;
+        return .{
+            .identity = Value.bytesOf(id.get("key")) orelse return error.BadSelf,
+            .handle = Value.str(h.get("handle")) orelse return error.BadSelf,
+            .defaults = try newestContent(a, store, logm.DEFAULTS_FACT, pending),
+        };
+    }
+
+    /// The newest content stated under `name` (`pending` first), or null: none.
+    fn newestContent(a: std.mem.Allocator, store: Store, name: []const u8, pending: ?program.Pending) !?Value {
+        const rows = try program.eventsRows(a, store, .{ .name = name, .latest = true }, pending);
+        if (rows.len == 0) return null;
+        return (try store.get(a, rows[rows.len - 1].record)) orelse error.NotFound;
     }
 
     /// The genesis's thread: its opening's CID ({kind: "thread", arrival: {genesis: <the record>}},
@@ -412,8 +426,7 @@ pub const Runtime = struct {
 
     /// CHECK over the runtime's own state.
     pub fn check(rt: *Runtime, a: std.mem.Allocator, arrival: Value) !CheckOut {
-        try rt.loadGenesis();
-        return rt.checkIn(a, rt.store, rt.genesis, arrival);
+        return rt.checkIn(a, rt.store, try selfOf(a, rt.store, null), arrival);
     }
 
     /// The package as the checks hand it on: the record (kind "request"), who it is from, what they
@@ -566,14 +579,14 @@ pub const Runtime = struct {
     }
 
     /// CHECK (SPEC 4): an arrival {request: <record>, time} | {event: <record>, name, time}.
-    pub fn checkIn(rt: *Runtime, a: std.mem.Allocator, store: Store, genesis: ?Value, arrival: Value) !CheckOut {
-        const g = genesis orelse return .{ .invalid = "check: no genesis" };
+    pub fn checkIn(rt: *Runtime, a: std.mem.Allocator, store: Store, self: ?Self, arrival: Value) !CheckOut {
+        const g = self orelse return .{ .invalid = "check: no first step" };
         if (arrival != .map) return .{ .invalid = "check: want {request, time} or {event, name, time}" };
         if (logm.stampOf(arrival.get("time")) == null) return .{ .invalid = "check: the arrival's stamp, `time: [sec, nsec]`, the host's clock at arrival" };
         const at = logm.stampOf(arrival.get("time")).?.ms();
         if (retiredField(arrival)) |why| return .{ .invalid = why };
         const rows = try dispatch.current(a, store, null);
-        const identity_key = Value.bytesOf(g.get("identity")).?;
+        const identity_key = g.identity;
         if (arrival.get("request")) |received| {
             if (arrival.get("event") != null) return .{ .invalid = "check: a request or an event, not both" };
             if (!logm.isRequest(received)) return .{ .invalid = "check: a request record {kind: \"request\", payload: {method, path, query, headers, body}, signature?} (log.zig)" };
@@ -722,7 +735,7 @@ pub const Runtime = struct {
     /// {pass: <value> | null}, the value handed on to the handler (`passed`, in row order) as
     /// opaque data. Null: passed on (`pkg` updated); else the refusal. The kernel's own chain.beef
     /// passes null.
-    fn runCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Value, rows: []const dispatch.Row, name: []const u8, row: dispatch.Row, pkg: *Pkg, seed: []const u8, at: i64) !?Refusal {
+    fn runCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Self, rows: []const dispatch.Row, name: []const u8, row: dispatch.Row, pkg: *Pkg, seed: []const u8, at: i64) !?Refusal {
         try pkg.ran.append(cbor.string(name));
         if (std.mem.eql(u8, name, BEEF_CHECK)) {
             const no = try rt.chainCheck(a, store, row, pkg, name);
@@ -851,12 +864,12 @@ pub const Runtime = struct {
     }
 
     /// THE REJECTION (`kernel.reject`, plan-chain-instance.md section 11): a request at a kernel row,
-    /// honoured only in the chain instance, the one whose genesis handle is `chain`
+    /// honoured only in the chain instance, the one whose handle (`kernel/handle`) is `chain`
     /// (dispatch.CHAIN_INSTANCE); in any other instance it is refused when called. rejectHere is that
     /// one rule, asked at CHECK (rejectCheck) and again at COMMIT where the recording is made, so the
     /// guarantee stands at the write whatever led to it. No refusal at boot or at `kernel.route`.
-    fn rejectHere(g: Value) ?Refusal {
-        if (std.mem.eql(u8, Value.str(g.get("handle")) orelse "", dispatch.CHAIN_INSTANCE)) return null;
+    fn rejectHere(g: Self) ?Refusal {
+        if (std.mem.eql(u8, g.handle, dispatch.CHAIN_INSTANCE)) return null;
         return refusal(403, "ERR_FORBIDDEN", "kernel.reject: only the chain instance (handle chain) records a rejection");
     }
 
@@ -864,7 +877,7 @@ pub const Runtime = struct {
     /// over the chain's reads — refused when the transaction is not held (404 ERR_UNKNOWN), or it or
     /// a descendant is proven on our chain (409 ERR_PROVEN), passed on as it is. No chain, or a read
     /// that failed: 500 ERR_CHAIN. Nothing written.
-    fn rejectCheck(rt: *Runtime, a: std.mem.Allocator, g: Value, payload: Value) !?Refusal {
+    fn rejectCheck(rt: *Runtime, a: std.mem.Allocator, g: Self, payload: Value) !?Refusal {
         if (rejectHere(g)) |x| return x;
         const b = switch (try rejectBody(a, payload)) {
             .bad => |why| return refusal(400, "ERR_BAD_REQUEST", why),
@@ -926,7 +939,7 @@ pub const Runtime = struct {
     /// fn the row's function, arg dag-cbor {method, path, query, headers, body, sender?, passed,
     /// row} (the request as a handler gets it; a read row runs no checks, so `passed` is empty) —
     /// its stdout the answer {status, type?, headers?, body}. Nothing is written.
-    fn readRow(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Value, row: dispatch.Row, rec: Value, rc: []const u8, principal: ?[]const u8, scheme: ?[]const u8, base: usize, at: i64) !CheckOut {
+    fn readRow(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Self, row: dispatch.Row, rec: Value, rc: []const u8, principal: ?[]const u8, scheme: ?[]const u8, base: usize, at: i64) !CheckOut {
         const f = (try resolveFn(a, store, row.handler.?)) orelse return .{ .refused = refusal(500, "ERR_HANDLER", try std.fmt.allocPrint(a, "read {s}: no such function (the app's record names no program for it)", .{row.handler.?})) };
         var m = cbor.MapBuilder.init(a);
         try putPayload(&m, rec.get("payload").?, base);
@@ -1056,8 +1069,7 @@ pub const Runtime = struct {
     }
 
     fn commitIn(rt: *Runtime, a: std.mem.Allocator, ready: Value) !CommitOut {
-        try rt.loadGenesis();
-        if (rt.genesis == null) return .{ .invalid = "commit: no genesis" };
+        const self = (try selfOf(a, rt.store, null)) orelse return .{ .invalid = "commit: no first step" };
         if (ready != .map or !std.mem.eql(u8, Value.str(ready.get("kind")) orelse "", "ready")) return .{ .invalid = "commit: want the READY package CHECK made ({kind: \"ready\", …})" };
         const kind = Value.str(ready.get("arrival")) orelse return .{ .invalid = "commit: no arrival kind" };
         const is_request = std.mem.eql(u8, kind, "request");
@@ -1167,7 +1179,7 @@ pub const Runtime = struct {
         // part write 1 carries into the chain area (its conditions the store's), what it relied on
         // into door.relied. The chain's refusal is this COMMIT's: nothing written.
         var part: ?[]const u8 = null;
-        if (asks_reject) if (rejectHere(rt.genesis.?)) |x| return .{ .refused = x };
+        if (asks_reject) if (rejectHere(self)) |x| return .{ .refused = x };
         if (tx != null or asks_reject) {
             const ask = rt.peers.chain orelse return .{ .refused = refusal(500, "ERR_CHAIN", "commit: this host has no chain") };
             var reads = chain_peer.Reads{ .ask = .{ .ctx = rt.peers.ctx, .call = ask } };
@@ -1497,7 +1509,6 @@ pub const Runtime = struct {
     /// What a due call of `t` runs on, read in its open write: the entry (ctx) and the continuation;
     /// null: `t` is not due.
     fn dueRuns(rt: *Runtime, a: std.mem.Allocator, t: []const u8) !?struct { ctx: Ctx, cont: ?Value } {
-        try rt.loadGenesis();
         const newest = try rt.store.events(a, .{ .name = try logm.threadFactName(a, t), .latest = true });
         if (newest.len == 0) return null;
         const prev = try rt.lastStepOf(a, t);
@@ -2041,13 +2052,14 @@ pub const Runtime = struct {
     /// image's installed apps (`<app>/app`, the app records) found in the store, then stated
     /// (`said`): the starting grants, call permissions, kernel services and route table, then the
     /// system tree as `main` and each of `heads` (`kernel/head/<name>`, heads.zig), then the fuel
-    /// compiler the kernel declares (`kernel/fuel`). Nothing written.
+    /// compiler the kernel declares (`kernel/fuel`), then the instance's self (kernel-app stage 4:
+    /// `kernel/identity`, `kernel/handle`, `kernel/defaults` when the image has defaults — read
+    /// from these facts from then on, never from the record). Nothing written.
     fn genesisStates(rt: *Runtime, a: std.mem.Allocator, ctx: Ctx, said: *program.Said) !void {
         const gc = Value.cidOf(ctx.e.get("genesis")) orelse return error.BadEntry;
         const bytes = (try rt.store.bytes(rt.life.allocator(), gc)) orelse return error.NotFound;
-        const g = cbor.decode(rt.life.allocator(), bytes) catch return error.Cbor;
+        const g = cbor.decode(a, bytes) catch return error.Cbor;
         if (!logm.isGenesis(g)) return rt.failf(a, "the genesis record is malformed", .{});
-        rt.genesis = g;
         // A system tree (issue #4): the loader pre-filled its objects; `main` starts there.
         if (Value.cidOf(g.get("tree"))) |tree| if (!(try rt.store.has(tree)))
             return rt.failf(a, "the genesis tree {s} is not in the store", .{fmtCid(a, tree)});
@@ -2088,6 +2100,10 @@ pub const Runtime = struct {
         };
         // Kernel-app fuel stage: the fuel compiler this kernel declares (its build-time constant).
         _ = try said.list(logm.FUEL_FACT, try rt.store.put(a, try logm.fuelFact(a, fuel_compiler.cid)));
+        // Kernel-app stage 4: the instance's self, last (every fact above keeps its place).
+        _ = try said.list(logm.IDENTITY_FACT, try rt.store.put(a, try logm.identityFact(a, Value.bytesOf(g.get("identity")).?)));
+        _ = try said.list(logm.HANDLE_FACT, try rt.store.put(a, try logm.handleFact(a, Value.str(g.get("handle")).?)));
+        if (g.get("defaults")) |d| _ = try said.list(logm.DEFAULTS_FACT, try rt.store.put(a, d));
     }
 
     // ------------------------------------------------------------ facts heard (0.5.2: on)
@@ -2349,6 +2365,8 @@ pub const Runtime = struct {
         /// The thread's step before this one (null: its first): with `origin`, what this step is —
         /// its random's seed and the cause of what it launches.
         before: ?[]const u8,
+        /// The instance's self (its first step's facts): the step's `self`, a call's.
+        self: Self,
         at: i64,
         input: []const u8,
         /// The fuel compiler the host counts the step's code with (the instance's `kernel/fuel`).
@@ -2403,7 +2421,9 @@ pub const Runtime = struct {
         if (rt.stopped) return;
         const prev = try rt.lastStepOf(a, t);
         const method = (try rt.nextMethod(a, t, prev, cont)) orelse return;
-        var meter = engine.Meter.init(fuelPerStep(rt.genesis));
+        // The instance's self (its first step's facts); none only for the first step itself.
+        const self = try selfOf(a, rt.store, null);
+        var meter = engine.Meter.init(fuelPerStep(if (self) |x| x.defaults else null));
         const vars_in: ?[]const u8 = if (prev) |p| Value.cidOf(p.rec.get("vars")) else null;
         const before: ?[]const u8 = if (prev) |p| p.cid else null;
         // A request thread's stored request record, copied forward step to step (kernel-app stage 1).
@@ -2415,7 +2435,7 @@ pub const Runtime = struct {
             const body = if (std.mem.startsWith(u8, method, "kernel."))
                 rt.kernelStep(a, t, method, ctx)
             else
-                rt.stepBody(a, t, method, vars_in, before, req, ctx, cont, &meter, t0);
+                rt.stepBody(a, t, method, vars_in, before, req, ctx, cont, self orelse return error.NoFirstStep, &meter, t0);
             ran = body catch |err| blk: {
                 const exhausted = err == error.FuelExhausted;
                 const msg = if (exhausted) runner.FUEL_EXHAUSTED else if (err == error.Failed or err == error.Fatal) last_error else @errorName(err);
@@ -2503,14 +2523,13 @@ pub const Runtime = struct {
     /// (put together from the links it holds: openingArrival), else on the continuation — over the
     /// vars the previous step left. `before`: the thread's step before this one (null: its first);
     /// `req`: the stored request record a request thread's step records carry (from `before`).
-    fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, method: []const u8, vars_in: ?[]const u8, before: ?[]const u8, req: ?[]const u8, ctx: Ctx, cont: ?Value, meter: *engine.Meter, t0: ?u64) anyerror!Ran {
+    fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, method: []const u8, vars_in: ?[]const u8, before: ?[]const u8, req: ?[]const u8, ctx: Ctx, cont: ?Value, self: Self, meter: *engine.Meter, t0: ?u64) anyerror!Ran {
         const o = try rt.getOrNotFound(a, origin);
         const prog = try rt.programOf(a, o, ctx);
         if (!hasWasm(prog)) return rt.failf(a, "not a wasm program", .{});
         const class = Value.str(o.get("class")) orelse return rt.failf(a, "the thread's origin names no class", .{});
         const time = logm.stampOf(ctx.e.get("time")).?;
         const at = time.ms();
-        const g = rt.genesis.?;
 
         var arrival = cbor.MapBuilder.init(a);
         try arrival.put("at", cbor.int(at));
@@ -2525,10 +2544,7 @@ pub const Runtime = struct {
         try input.put("method", cbor.string(method));
         if (fields) |f| try input.put("fields", .{ .bytes = f });
         try input.put("arrival", arrival.value());
-        var self = cbor.MapBuilder.init(a);
-        try self.put("handle", g.get("handle"));
-        try self.put("identity", g.get("identity"));
-        try input.put("self", self.value());
+        try input.put("self", try selfValue(a, self));
 
         // The step's random (M3/D3, kernel-app stage 1): the thread and its step before this one
         // (none for its first) — what the step is, wherever it lands: a rerun draws the same bytes,
@@ -2538,6 +2554,7 @@ pub const Runtime = struct {
             .a = a,
             .origin = origin,
             .before = before,
+            .self = self,
             .at = at,
             .input = try cbor.encode(a, input.value()),
             .random = syscalls.Entropy.seeded(origin, before orelse ""),
@@ -3223,7 +3240,7 @@ pub const Runtime = struct {
         // #77: the callee's writes are the step's, in the callee's own write scope.
         try st.progs.append(.{ .record = loaded.record, .cid = f.program });
         defer _ = st.progs.pop();
-        var ctx = callContext(a, st.rt.store, st.rt.genesis, f.func, arg, st.origin, st.at, null, st.said.pending()) catch |err| return imp.failFmt("call: {s}", .{@errorName(err)});
+        var ctx = callContext(a, st.rt.store, st.self, f.func, arg, st.origin, st.at, null, st.said.pending()) catch |err| return imp.failFmt("call: {s}", .{@errorName(err)});
         // Call permissions: the checked name, written by the kernel only (a nameless call has none).
         if (name) |n| try ctx.put("as", cbor.string(n));
         const saved = st.input;
@@ -3270,22 +3287,26 @@ pub const Runtime = struct {
         return out.stdout;
     }
 
+    /// What a step and a call are handed as `self`: {handle, identity} (the instance's facts).
+    fn selfValue(a: std.mem.Allocator, g: Self) !Value {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("handle", cbor.string(g.handle));
+        try m.put("identity", .{ .bytes = g.identity });
+        return m.value();
+    }
+
     /// The input a called program reads (`kind: "call"`): what it is asked, by whom, and the
-    /// instance it runs in — the genesis's facts and the route table as it stands (`routes`, the one a
+    /// instance it runs in — its self (identity, handle, defaults) and the route table as it stands (`routes`, the one a
     /// check read; else read here, in a step with its own statements first: `pending`).
-    fn callContext(a: std.mem.Allocator, store: Store, genesis: ?Value, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64, routes: ?[]const dispatch.Row, pending: ?program.Pending) !cbor.MapBuilder {
-        const g = genesis orelse return error.NoGenesis;
+    fn callContext(a: std.mem.Allocator, store: Store, g: Self, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64, routes: ?[]const dispatch.Row, pending: ?program.Pending) !cbor.MapBuilder {
         var m = cbor.MapBuilder.init(a);
         try m.put("kind", cbor.string("call"));
         try m.put("fn", cbor.string(func));
         try m.put("arg", .{ .bytes = arg });
         if (caller) |c| try m.put("caller", .{ .bytes = c });
         try m.put("now", cbor.int(now));
-        var self = cbor.MapBuilder.init(a);
-        try self.put("handle", g.get("handle"));
-        try self.put("identity", g.get("identity"));
-        try m.put("self", self.value());
-        try m.put("defaults", g.get("defaults"));
+        try m.put("self", try selfValue(a, g));
+        try m.put("defaults", g.defaults);
         const rows = routes orelse try dispatch.current(a, store, pending);
         try m.put("routes", try dispatch.valueOf(a, rows));
         return m;
@@ -3298,8 +3319,7 @@ pub const Runtime = struct {
     /// It launches nothing: no key work (`sign` is refused). Fuel is limited by `callFuelLimit` and
     /// reported.
     pub fn call(rt: *Runtime, a: std.mem.Allocator, prog: []const u8, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64) !CallResult {
-        try rt.loadGenesis();
-        return (try rt.callIn(a, rt.store, rt.genesis, prog, func, arg, caller, now, .{})).result;
+        return (try rt.callIn(a, rt.store, try selfOf(a, rt.store, null), prog, func, arg, caller, now, .{})).result;
     }
 
     /// How a call runs: a plain call; a check's (`seed`: the arrival record's CID — the
@@ -3321,10 +3341,10 @@ pub const Runtime = struct {
     /// row's. Its random is the one rule (syscalls.Entropy.seeded), seeded by what it runs on and
     /// never by a head: a check's and a read row's by the request record's CID and what runs,
     /// (program, fn); a plain call's by its input (program, fn, arg, caller) alone.
-    fn callIn(rt: *Runtime, a: std.mem.Allocator, store: Store, genesis: ?Value, prog: []const u8, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64, mode: CallMode) !CallOut {
-        var cs = CallState{ .rt = rt, .store = store, .a = a, .meter = undefined, .random = undefined, .genesis = genesis, .progs = .init(a) };
-        if (genesis == null) return .{ .result = .{ .ok = false, .err = "call: no genesis", .fuel = 0 } };
-        var meter = engine.Meter.init(callFuelLimit(genesis));
+    fn callIn(rt: *Runtime, a: std.mem.Allocator, store: Store, self: ?Self, prog: []const u8, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64, mode: CallMode) !CallOut {
+        const g = self orelse return .{ .result = .{ .ok = false, .err = "call: no first step", .fuel = 0 } };
+        var cs = CallState{ .rt = rt, .store = store, .a = a, .meter = undefined, .random = undefined, .self = g, .progs = .init(a) };
+        var meter = engine.Meter.init(callFuelLimit(g.defaults));
         cs.meter = &meter;
         if (mode.seed orelse mode.read) |rc| {
             // Design 2b-2: a check's (and a read row's) random is seeded by its request (the arrival
@@ -3341,7 +3361,7 @@ pub const Runtime = struct {
         }
         cs.clock.drive(@as(i128, now) * 1_000_000);
         cs.clock.meter = &meter;
-        var ctx = try callContext(a, store, genesis, func, arg, caller, now, mode.routes, null);
+        var ctx = try callContext(a, store, g, func, arg, caller, now, mode.routes, null);
         if (mode.seed != null) {
             try ctx.put("check", .{ .bool = true });
         } else if (mode.read != null) {
@@ -3387,8 +3407,8 @@ pub const Runtime = struct {
         svc: ?*wasi.Services = null,
         host: ?*const program.Host = null,
         depth: u8 = 0,
-        /// What the call reads as its genesis (the runtime's, or the view's).
-        genesis: ?Value = null,
+        /// The instance's self as the call reads it (the runtime's store, or the view's).
+        self: Self,
         /// The program running now (the call's, and under it each nested callee): who makes a named
         /// call (call permissions).
         progs: std.array_list.Managed(Running),

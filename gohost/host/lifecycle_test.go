@@ -9,12 +9,14 @@ import (
 	"time"
 
 	pdb "github.com/cockroachdb/pebble/v2"
+	"github.com/ipfs/go-cid"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/keys"
+	"github.com/shruggr/skein/gohost/pool"
 )
 
 func wazeroOnly() enginetest.Backend { return enginetest.Backends()[0] }
@@ -154,25 +156,34 @@ func TestStopInFlight(t *testing.T) {
 	})
 }
 
-// Running failing at start for an instance the host instance's facts say runs (its log's tip block
-// removed while the host was stopped): the host does not start, and says which instance.
+// Running failing at start for an instance the host instance's facts say runs (its first step's
+// block removed while the host was stopped): the host does not start, and says which instance.
 func TestRunFails(t *testing.T) {
 	v := hostingEnv(t, wazeroOnly(), opt{})
 	root := v.rootClient()
 	v.create(root, "good", "ts")
 	v.create(root, "bad", "ts")
+	var first cid.Cid
+	if err := v.h.p.View(context.Background(), "bad", func(c *pool.Call) error {
+		r, err := c.Op("events", map[string]any{"name": "kernel/step", "limit": 1})
+		if err != nil {
+			return err
+		}
+		x, err := r.Value()
+		if err != nil {
+			return err
+		}
+		first = x.([]any)[0].(map[string]any)["id"].(cid.Cid)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	v.stop()
 	db, err := pdb.Open(filepath.Join(v.cfg.Home, StoreDir), &pdb.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ptr, closer, err := db.Get(append([]byte("pbad\x00"), "log"...))
-	if err != nil {
-		t.Fatal(err)
-	}
-	state := append([]byte{'b'}, ptr...)
-	closer.Close()
-	if err := db.Delete(state, pdb.Sync); err != nil {
+	if err := db.Delete(append([]byte{'b'}, first.Bytes()...), pdb.Sync); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()

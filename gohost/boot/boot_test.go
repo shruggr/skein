@@ -208,15 +208,19 @@ func TestExists(t *testing.T) {
 	if _, err := m.Create(bg, "ov1", l.ov); !errors.Is(err, ErrExists) {
 		t.Fatal(err)
 	}
+	// Its self: the first step states the handle (kernel/handle), read where the genesis was.
 	var g any
 	if err := p.View(bg, "ov1", func(c *pool.Call) error {
-		r, err := c.Op("genesis", nil)
+		r, err := c.Op("events", map[string]any{"name": "kernel/handle", "latest": true})
 		if err == nil {
 			g, err = r.Value()
 		}
 		return err
-	}); err != nil || g == nil {
-		t.Fatal(g, err)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rs, _ := g.([]any); len(rs) != 1 || rs[0].(map[string]any)["record"].(map[string]any)["handle"] != "ov1" {
+		t.Fatal(g)
 	}
 	if n := rows(t, p, "ov1"); n != 20 || in.Handle != "ov1" {
 		t.Errorf("%d rows", n)

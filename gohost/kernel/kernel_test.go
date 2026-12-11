@@ -478,7 +478,10 @@ func TestStoreFaultKillsTheKernel(t *testing.T) {
 		genesis(t, k, "a", []any{row}, nil)
 		k.Close()
 		w2, _ := s.Writer("a")
-		err := k.Open(failingStore{w2}, quiet)
+		if err := k.Open(failingStore{w2}, quiet); err != nil {
+			t.Fatal(err) // the open reads no block (the instance's self is read per frame, from its facts)
+		}
+		_, err := k.Routes()
 		if !errors.Is(err, ErrDead) || !strings.Contains(err.Error(), "skein_store.get: disk on fire") {
 			t.Fatalf("%v", err)
 		}

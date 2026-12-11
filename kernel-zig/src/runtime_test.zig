@@ -678,7 +678,7 @@ const World = struct {
     /// More of the genesis: its `calls` approvals, and the real signer app (test/boot/signer, the
     /// skein-signer build) installed at head `signer/app`, its program `signer`; `twin`: the test
     /// program installed again as the app so named (its program `main`, the same code), files and all.
-    const Extra = struct { calls: ?Value = null, signer_app: bool = false, handle: []const u8 = "t", twin: ?[]const u8 = null, absent: Absent = .none };
+    const Extra = struct { calls: ?Value = null, signer_app: bool = false, handle: []const u8 = "t", twin: ?[]const u8 = null, absent: Absent = .none, defaults: ?Value = null };
 
     /// Stage S4, test only: the genesis names a system tree, or a head's record, that is not in the store.
     const Absent = enum { none, tree, head };
@@ -808,6 +808,7 @@ const World = struct {
         try g.put("heads", hs.value());
         if (services) |sv| try g.put("services", sv);
         if (extra.calls) |cs| try g.put("calls", cs);
+        if (extra.defaults) |d| try g.put("defaults", d);
         try testing.expect(logm.isGenesis(g.value()));
         const gc = try s.put(a_, g.value());
         w.rt = try scheduler.Runtime.init(gpa, s, w.run, .{ .ctx = w, .wallet = wallet_, .say = say, .chain = chain_ });
@@ -1921,15 +1922,43 @@ test "stage S4: the genesis's step states its grants (role order, keys as listed
     const st = last.settled.get("facts").?.array;
     // Its grants, then (stage S5) its routes, then (heads as facts) its image's installed app:
     // `kernel/head/next/app` → the app record (this genesis has no system tree), then (the fuel stage)
-    // the fuel compiler the kernel declares.
-    try testing.expectEqual(2 + (try startRows(a)).len + 2, st.len);
-    try testing.expectEqualStrings("kernel/head/next/app", logm.itemOf(st[st.len - 2]).?.name);
-    try testing.expectEqualSlices(u8, (try w.head("next/app")).?, logm.itemOf(st[st.len - 2]).?.value);
-    try testing.expectEqualStrings(logm.FUEL_FACT, logm.itemOf(st[st.len - 1]).?.name);
+    // the fuel compiler the kernel declares, then (stage 4) its identity and handle (no defaults).
+    try testing.expectEqual(2 + (try startRows(a)).len + 4, st.len);
+    try testing.expectEqualStrings("kernel/head/next/app", logm.itemOf(st[st.len - 4]).?.name);
+    try testing.expectEqualSlices(u8, (try w.head("next/app")).?, logm.itemOf(st[st.len - 4]).?.value);
+    try testing.expectEqualStrings(logm.FUEL_FACT, logm.itemOf(st[st.len - 3]).?.name);
+    try testing.expectEqualStrings(logm.IDENTITY_FACT, logm.itemOf(st[st.len - 2]).?.name);
+    try testing.expectEqualStrings(logm.HANDLE_FACT, logm.itemOf(st[st.len - 1]).?.name);
     try testing.expectEqualStrings(try logm.grantFactName(a, "root", &kk().root.public), logm.itemOf(st[0]).?.name);
     try testing.expectEqualStrings(try logm.grantFactName(a, "next.admin", &kk().admin.public), logm.itemOf(st[1]).?.name);
     try testing.expect(try grants.hasRoot(a, w.store(), null));
     try testing.expect((try w.head("grants")) == null);
+}
+
+test "kernel-app stage 4: the first step states the instance's self last — `kernel/identity`, `kernel/handle`, `kernel/defaults` (when the image has defaults), each the image record's; a step and a call are handed `self` from them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var df = cbor.MapBuilder.init(a);
+    try df.put("greeting", S("hi"));
+    const w = try World.initExtra(testing.allocator, try startRows(a), true, &.{}, null, .{ .handle = "selfy", .defaults = df.value() });
+    defer w.deinit();
+    const first = (try w.store().firstStep(a)).?;
+    const t = Value.cidOf((try w.store().get(a, first)).?.get("thread")).?;
+    const last = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?;
+    const st = last.settled.get("facts").?.array;
+    const names = [_][]const u8{ logm.FUEL_FACT, logm.IDENTITY_FACT, logm.HANDLE_FACT, logm.DEFAULTS_FACT };
+    for (names, st[st.len - 4 ..]) |n, x| try testing.expectEqualStrings(n, logm.itemOf(x).?.name);
+    const idv = (try w.store().get(a, logm.itemOf(st[st.len - 3]).?.value)).?;
+    try testing.expectEqualSlices(u8, &kk().instance.public, Value.bytesOf(idv.get("key")).?);
+    const hv = (try w.store().get(a, logm.itemOf(st[st.len - 2]).?.value)).?;
+    try testing.expectEqualStrings("selfy", Value.str(hv.get("handle")).?);
+    const dv = (try w.store().get(a, logm.itemOf(st[st.len - 1]).?.value)).?;
+    try testing.expectEqualStrings("hi", Value.str(dv.get("greeting")).?);
+    const me = (try scheduler.Runtime.selfOf(a, w.store(), null)).?;
+    try testing.expectEqualSlices(u8, &kk().instance.public, me.identity);
+    try testing.expectEqualStrings("selfy", me.handle);
+    try testing.expectEqualStrings("hi", Value.str(me.defaults.?.get("greeting")).?);
 }
 
 test "stage S4 (F): a genesis whose tree, or a head's record, is not in the store ends failed — no route row, no head moved, nothing stated" {
@@ -3606,7 +3635,6 @@ fn bootInto(a: std.mem.Allocator, r: *runner.Runner, dst: *Mem, src: *bt.Mem, ar
     if (out == .ok) {
         const rt = try scheduler.Runtime.init(testing.allocator, ix.store(), r, .{ .ctx = dst });
         defer rt.deinit();
-        try rt.loadGenesis();
         try testing.expectEqual(scheduler.Runtime.DueOut.stepped, try rt.due(out.ok.thread));
     }
     return out;
@@ -3652,8 +3680,13 @@ fn expectWriterAt(a: std.mem.Allocator, k: *Kern, dst: *Mem, ans: session.Answer
     try testing.expectEqual(@as(usize, 1), try logLen(a, k.store()));
     try testing.expectEqualSlices(u8, ans.entry, (try k.store().logTip(a)).?);
     try testing.expectEqualSlices(u8, ans.tree, (try heads.latest(a, k.store(), null, "main")).?);
-    const g = (try logm.genesisOf(a, k.store()));
-    try testing.expectEqualSlices(u8, ans.genesis, try cbor.cidOfValue(a, g));
+    // Kernel-app stage 4: the image record's identity and handle are the instance's facts.
+    const g = k.store().getOpt(a, ans.genesis).?;
+    try testing.expect(logm.isGenesis(g));
+    const me = (try scheduler.Runtime.selfOf(a, k.store(), null)).?;
+    try testing.expectEqualSlices(u8, Value.bytesOf(g.get("identity")).?, me.identity);
+    try testing.expectEqualStrings(Value.str(g.get("handle")).?, me.handle);
+    try testing.expectEqual(g.get("defaults") == null, me.defaults == null);
 }
 
 test "K6b-1 skein_boot: the default image alone, and the overlay — booted, opened: routes, heads, genesis, no grants" {
@@ -3701,8 +3734,9 @@ test "K6b-1 skein_boot: the default image alone, and the overlay — booted, ope
     }
     try testing.expect(try k.store().has(rec.get("tree").?.cid));
     try testing.expect(try grants.holdsService(a, k.store(), null, "overlay", grants.CHAIN));
-    const g2 = try logm.genesisOf(a, k.store());
+    const g2 = k.store().getOpt(a, x2.genesis).?;
     for ([_][]const u8{ "domain", "defaults" }) |x| try testing.expect(g2.get(x) == null); // the host's domain and network are no instance's facts
+    try testing.expect((try scheduler.Runtime.selfOf(a, k.store(), null)).?.defaults == null);
     k.close();
 }
 
@@ -3968,27 +4002,29 @@ test "WP-K9: a writer open reads at most 8 blocks whatever the log's length — 
     try testing.expect(large <= small);
 }
 
-test "WP-K9: a view's CHECK finds the genesis by one lookup — genesisOf reads at most 6 blocks, and the CHECK reads no more at 1,100 entries than at 3 but for the maps' depth" {
+test "WP-K9: a view's CHECK finds the instance's self by its facts — selfOf, and the CHECK, read no more at 1,100 entries than at 3 but for the maps' depth" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
     var reads: [2]usize = undefined;
+    var selfs: [2]usize = undefined;
     for ([_]usize{ 3, 1100 }, 0..) |n, i| {
         try growTo(w, n);
         var k = Kern{ .run = w.run };
         try testing.expect((try k.openView(&w.mem, Kern.viewPeers(w))) == null);
         defer k.close();
         const g0 = w.mem.gets;
-        _ = try logm.genesisOf(a, k.store());
-        try testing.expect(w.mem.gets - g0 <= 6);
+        _ = (try scheduler.Runtime.selfOf(a, k.store(), null)).?;
+        selfs[i] = w.mem.gets - g0;
         const c0 = w.mem.gets;
         _ = try k.check(a, try w.arrival(try plain(a, "/proven", "view"), 0));
         reads[i] = w.mem.gets - c0;
     }
+    try testing.expect(selfs[1] <= selfs[0] + 8);
     try testing.expect(reads[1] <= reads[0] + 8);
 }
 
-test "WP-K9: genesisOf — a log with no step is EmptyLog; a first step whose entry names no genesis record is NoGenesis" {
+test "kernel-app stage 4: selfOf — a store with no first step has no self" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3996,23 +4032,7 @@ test "WP-K9: genesisOf — a log with no step is EmptyLog; a first step whose en
     defer m.deinit();
     const ix = try index.Index.init(testing.allocator, m.backend(), false);
     defer ix.deinit();
-    try testing.expectError(error.EmptyLog, logm.genesisOf(a, ix.store()));
-    var e = cbor.MapBuilder.init(a);
-    try e.put("kind", S("log"));
-    try e.put("prev", .null);
-    try e.put("time", try stamp(a, 0));
-    const ec = (try ix.store().logAppend(a, e.value())).ok;
-    try testing.expectError(error.EmptyLog, logm.genesisOf(a, ix.store()));
-    var k = cbor.MapBuilder.init(a);
-    try k.put("in", cbor.cidv(ec));
-    var r = cbor.MapBuilder.init(a);
-    try r.put("thread", cbor.cidv(try ix.store().put(a, .{ .map = &.{} })));
-    try r.put("facts", .{ .array = &.{} });
-    try r.put("ended", .{ .bool = false });
-    try r.put("kernel", cbor.cidv(try ix.store().put(a, k.value())));
-    try ix.store().stepPut(r.value());
-    try ix.store().commit();
-    try testing.expectError(error.NoGenesis, logm.genesisOf(a, ix.store()));
+    try testing.expect((try scheduler.Runtime.selfOf(a, ix.store(), null)) == null);
 }
 
 test "WP-K9: a writer's open reads the same blocks with 0 and with 200 threads waiting (on an unanswered signing thread)" {
@@ -5575,20 +5595,17 @@ test "stage S2: every step of every thread is stated — a launched child and it
         const bv = try scheduler.answerValue(x.rt, a, bo.thread.?);
         try testing.expectEqual(@as(i128, 500), bv.get("answer").?.get("status").?.int);
         try testing.expect(std.mem.indexOf(u8, bv.get("answer").?.get("body").?.bytes, "boom") != null);
-        // A step that fails in the kernel (out of fuel: the scheduler's own failed end).
-        var g = cbor.MapBuilder.init(a);
-        for (x.rt.genesis.?.map) |e| if (!std.mem.eql(u8, e.key, "defaults")) try g.put(e.key, e.value);
+        // A step that fails in the kernel (out of fuel: the scheduler's own failed end), in an
+        // instance whose defaults (`kernel/defaults`) give each step 1000 fuel.
         var df = cbor.MapBuilder.init(a);
         try df.put("fuelPerStep", S("1000"));
-        try g.put("defaults", df.value());
-        const kept = x.rt.genesis;
-        x.rt.genesis = g.value();
-        const fo = try x.arrive(try signedBy(a, kk().stranger, "/user", "", "d7"));
-        x.rt.genesis = kept;
+        const y = try World.initExtra(testing.allocator, try startRows(a), true, &.{}, null, .{ .defaults = df.value() });
+        defer y.deinit();
+        const fo = try y.arrive(try signedBy(a, kk().stranger, "/user", "", "d7"));
         try testing.expectEqualStrings("errored", fo.state);
-        const fu = try lastOf(x.store(), a, fo.thread.?);
-        try testing.expectEqualStrings("cant-do", Value.str((try endOf(x.store(), a, fu, "failed")).get("kind")).?);
-        try testing.expectEqual(@as(usize, 2), try x.threadFacts(fo.thread.?));
+        const fu = try lastOf(y.store(), a, fo.thread.?);
+        try testing.expectEqualStrings("cant-do", Value.str((try endOf(y.store(), a, fu, "failed")).get("kind")).?);
+        try testing.expectEqual(@as(usize, 2), try y.threadFacts(fo.thread.?));
     }
     // A ping's thread (an event entry's handler).
     {
@@ -7532,7 +7549,7 @@ test "stage S5: a route change is a fact its kernel step states — `kernel/rout
     const t = Value.cidOf((try w.store().get(a, first)).?.get("thread")).?;
     const g = (try scheduler.Runtime.lastStepIn(a, w.store(), t)).?.settled.get("facts").?.array;
     const start = try startRows(a);
-    try testing.expectEqual(2 + start.len + 2, g.len);
+    try testing.expectEqual(2 + start.len + 4, g.len); // + the app head, the fuel compiler, identity and handle (stage 4)
     for (start, g[2 .. 2 + start.len]) |r, it| {
         try testing.expectEqualStrings(try logm.routeFactName(a, dispatch.rowOf(r).?), logm.itemOf(it).?.name);
         try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, r), logm.itemOf(it).?.value);

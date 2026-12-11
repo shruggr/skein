@@ -32,7 +32,6 @@ func (k *Kernel) Tip() (Reply, error)             { return k.Op("tip", nil) }
 func (k *Kernel) Get(c cid.Cid) (Reply, error)    { return k.Op("get", c) }
 func (k *Kernel) Has(c cid.Cid) (Reply, error)    { return k.Op("has", c) }
 func (k *Kernel) Head(name string) (Reply, error) { return k.Op("head", name) }
-func (k *Kernel) Genesis() (Reply, error)         { return k.Op("genesis", nil) }
 func (k *Kernel) Routes() (Reply, error)          { return k.Op("routes", nil) }
 
 // Events: `events` {name | prefix, after?, limit?, latest?, source?}; with source, the rows of that

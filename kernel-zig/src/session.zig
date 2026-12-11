@@ -51,14 +51,13 @@ pub const Opened = union(enum) { ok: *Session, refused: []const u8 };
 
 /// A session over `ix` — loaded by the caller (a writer; a view: `ix.read_only`, at its backend's
 /// snapshot). A store in an older format than this kernel's is refused (index.zig OLD_FORMAT_REFUSAL;
-/// nothing read, nothing done: the caller drops the index unwritten). A writer: the genesis loaded,
-/// started.
+/// nothing read, nothing done: the caller drops the index unwritten). Nothing is loaded: each frame
+/// reads the instance's self from its facts.
 pub fn open(gpa: std.mem.Allocator, ix: *index.Index, r: *runner.Runner, peers: scheduler.Peers, kind: Kind) !Opened {
     if (kind == .view and !ix.read_only) return error.ViewNotReadOnly;
     if (ix.old_format) return .{ .refused = index.OLD_FORMAT_REFUSAL };
     const rt = try scheduler.Runtime.init(gpa, ix.store(), r, peers);
     errdefer rt.deinit();
-    if (kind == .writer) try rt.loadGenesis();
     const s = try gpa.create(Session);
     s.* = .{ .gpa = gpa, .ix = ix, .rt = rt, .kind = kind };
     return .{ .ok = s };

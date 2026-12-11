@@ -236,6 +236,33 @@ pub fn compilerOf(v: Value) ?[]const u8 {
     return Value.bytesOf(v.get("compiler"));
 }
 
+/// Kernel-app stage 4: the instance's self, three facts the first step states last (after
+/// `kernel/fuel`, in this order) from the image record, each read where the image record was:
+///   `kernel/identity` → {key: bytes(33)}: the instance's identity key (the door's verify, a signing
+///                       thread's answer, a step's and a call's `self.identity`);
+///   `kernel/handle`   → {handle: text}: its handle (a step's and a call's `self.handle`; only the
+///                       chain instance records a rejection);
+///   `kernel/defaults` → the image's `defaults` map as it is, stated only when the image has one (a
+///                       step's and a call's fuel limit; a call's `defaults`).
+/// Separate facts, as all config is; nothing restates them.
+pub const IDENTITY_FACT = "kernel/identity";
+pub const HANDLE_FACT = "kernel/handle";
+pub const DEFAULTS_FACT = "kernel/defaults";
+
+/// `kernel/identity`'s content.
+pub fn identityFact(a: std.mem.Allocator, key: []const u8) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("key", .{ .bytes = key });
+    return m.value();
+}
+
+/// `kernel/handle`'s content.
+pub fn handleFact(a: std.mem.Allocator, handle: []const u8) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("handle", cbor.string(handle));
+    return m.value();
+}
+
 /// A subscription (on.zig) is a fact the step that called `on` / `off` stated:
 /// `kernel/on/<fact name, hex>/<app, hex>/<role, hex>/<fn, hex>`, its content {on: bool}. Every
 /// part hex: each may hold a `/` (a fact name is a slash path; an app is what a head name allows;
@@ -629,19 +656,6 @@ pub fn isGenesis(x: ?Value) bool {
         }
     }
     return true;
-}
-
-/// The genesis a log starts with.
-pub fn genesisOf(a: std.mem.Allocator, s: Store) !Value {
-    // The first step's entry (the genesis is the first step), by one lookup.
-    const step = (try s.firstStep(a)) orelse return error.EmptyLog;
-    const rec = (try stepParts(a, s, step)).kernel;
-    const first = Value.cidOf(rec.get("in")) orelse return error.NotFound;
-    const e = (try s.get(a, first)) orelse return error.NotFound;
-    const gc = Value.cidOf(e.get("genesis")) orelse return error.NoGenesis;
-    const g = s.getOpt(a, gc);
-    if (!isGenesis(g)) return error.NoGenesis;
-    return g.?;
 }
 
 fn k10Record(a: std.mem.Allocator, headers: []const [2][]const u8, sig: ?Value) !Value {
