@@ -121,25 +121,32 @@ func (k *Kernel) guest(s []uint64) (engine.Instance, error) {
 	return g, nil
 }
 
-func fuelGet(k *Kernel, s []uint64) error {
+// fuel_left(instance) → what its run has left: minus its counter (`__skein_fuel`), 0 once out of
+// fuel.
+func fuelLeft(k *Kernel, s []uint64) error {
 	g, err := k.guest(s)
 	if err != nil {
 		return err
 	}
-	v, ok := g.GlobalGet("__skein_fuel")
-	if !ok {
-		return errors.New("the program exports no __skein_fuel")
+	left, err := leftOf(g)
+	if err != nil {
+		return err
 	}
-	s[0] = v
+	s[0] = uint64(left)
 	return nil
 }
 
-func fuelSet(k *Kernel, s []uint64) error {
-	g, err := k.guest(s)
-	if err != nil {
-		return err
+func leftOf(g engine.Instance) (int64, error) {
+	v, ok := g.GlobalGet("__skein_fuel")
+	if !ok {
+		return 0, errors.New("the program exports no __skein_fuel")
 	}
-	if !g.GlobalSet("__skein_fuel", s[1]) {
+	return max(-int64(v), 0), nil
+}
+
+// setLeft: the run of g has `left` fuel (its counter: minus it).
+func setLeft(g engine.Instance, left int64) error {
+	if !g.GlobalSet("__skein_fuel", uint64(-left)) {
 		return errors.New("the program exports no mutable __skein_fuel")
 	}
 	return nil
@@ -190,9 +197,12 @@ func memWrite(k *Kernel, s []uint64) error {
 	return nil
 }
 
-// run(instance, entry, n), in WP-K3's order: 1 the kernel aborted the program; a failure
-// of the kernel itself inside the run fails the kernel's call; -2 no such entry ("no <entry>"); 3 out
-// of fuel (`__skein_oog`); 16 + t a trap of class t; -1 anything else (its text); 0 returned.
+// run(instance, entry, n, limit): the run is given `limit` fuel; a run started inside another's host
+// call (a program calling another in-VM) leaves the enclosing run with what it left (the fuel stage's
+// host rule A1: one budget for the step). The answer, in WP-K3's order: 1 the kernel aborted the
+// program; a failure of the kernel itself inside the run fails the kernel's call; -2 no such entry
+// ("no <entry>"); 3 out of fuel (`__skein_oog`); 16 + t a trap of class t; -1 anything else (its
+// text); 0 returned.
 func engRun(k *Kernel, s []uint64) error {
 	e, err := k.memCopy(arg(s, 1), arg(s, 2))
 	if err != nil {
@@ -202,7 +212,21 @@ func engRun(k *Kernel, s []uint64) error {
 	if err != nil {
 		return err
 	}
+	if err := setLeft(g, int64(s[3])); err != nil {
+		return err
+	}
+	k.runs = append(k.runs, g)
 	r, err := k.run(g, string(e))
+	k.runs = k.runs[:len(k.runs)-1]
+	if n := len(k.runs); n > 0 {
+		left, lerr := leftOf(g)
+		if lerr == nil {
+			lerr = setLeft(k.runs[n-1], left)
+		}
+		if err == nil {
+			err = lerr
+		}
+	}
 	if err != nil {
 		return err
 	}

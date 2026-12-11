@@ -21,9 +21,9 @@ pub const Stamp = struct {
 
 /// A step's clock: `max(last + 1, base + fuel × 1 ns)`. `base` is the stamp of
 /// the entry driving the step (ns); `fuel` is the step's shared meter's
-/// `used()` (every instance of the run: a shell and its children read one
-/// clock), which restarts at a shell's new segment when a wake drives a new
-/// base. Deterministic, as fuel is: nothing is recorded.
+/// `used()` (every instance of the run: a program and the programs it calls
+/// read one clock) — the limit less what the host says the running instance
+/// has left (`fuel_left`). Deterministic, as fuel is: nothing is recorded.
 pub const ThreadClock = struct {
     base: i128 = 0,
     last: ?i128 = null,

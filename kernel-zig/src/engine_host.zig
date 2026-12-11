@@ -24,9 +24,10 @@
 // (wasi.zig's accessors call touch first), and only pages fetched in the call
 // are written back.
 //
-// Fuel: the instrumented module keeps wasmtime's counter in its exported
-// global; the host reads and writes it (fuel_get/fuel_set), so the Meter here
-// is the wasmtime one over that counter, and the fuel is the same number.
+// Fuel: the host meters a run (engine.zig Meter): `run` is handed the limit,
+// `fuel_left` answers what a running instance has left, and a run inside
+// another's host call leaves its enclosing run with what it left (the host's
+// rule). The kernel writes no counter.
 const std = @import("std");
 const cbor = @import("cbor");
 const iface = @import("engine.zig");
@@ -35,6 +36,7 @@ const Ret = iface.Ret;
 const HostFn = iface.HostFn;
 const Trap = iface.Trap;
 const Outcome = iface.Outcome;
+const Meter = iface.Meter;
 const UNMETERED = iface.UNMETERED;
 
 // The host's engine (`skein_engine`).
@@ -51,15 +53,16 @@ const shim = struct {
     /// A new instance of a module, instantiated (no code runs: the start
     /// function is an export). An instance handle, or < 0 (take_error).
     extern "skein_engine" fn instantiate(module: i32) i32;
-    /// Run it: the counted code's start function first when it has one (the
-    /// compiler's `__skein_start`), then the entry export. 0 returned; 1 the
-    /// kernel aborted it; 3 out of fuel; 16 + t trapped, t the trap's index in
-    /// engine.zig `Trap` (the host maps its engine's trap to it; the kernel
-    /// writes the text, `Trap.text`); < 0 another failure (take_error).
-    extern "skein_engine" fn run(instance: i32, entry: [*]const u8, entry_len: usize) i32;
+    /// Run it with `limit` fuel: the counted code's start function first when
+    /// it has one (the compiler's `__skein_start`), then the entry export; a run
+    /// inside another's host call leaves that run with what it left. 0 returned;
+    /// 1 the kernel aborted it; 3 out of fuel; 16 + t trapped, t the trap's
+    /// index in engine.zig `Trap` (the host maps its engine's trap to it; the
+    /// kernel writes the text, `Trap.text`); < 0 another failure (take_error).
+    extern "skein_engine" fn run(instance: i32, entry: [*]const u8, entry_len: usize, limit: i64) i32;
     extern "skein_engine" fn release(instance: i32) void;
-    extern "skein_engine" fn fuel_get(instance: i32) i64;
-    extern "skein_engine" fn fuel_set(instance: i32, v: i64) void;
+    /// What the instance's run has left (0 once out of fuel).
+    extern "skein_engine" fn fuel_left(instance: i32) i64;
     /// The program's memory [at, at+len) ↔ the kernel's [ptr, ptr+len).
     extern "skein_engine" fn mem_read(instance: i32, at: u32, len: u32, ptr: [*]u8) void;
     extern "skein_engine" fn mem_write(instance: i32, at: u32, len: u32, ptr: [*]const u8) void;
@@ -131,11 +134,12 @@ pub const Module = struct {
             active = session.prev;
             session.deinit();
         }
-        var frame = Meter.Frame{ .inst = inst };
-        if (meter) |m| m.enter(&frame) else frameSet(&frame, UNMETERED);
+        var frame = Frame{ .inst = inst };
+        const limit = if (meter) |m| m.give() else UNMETERED;
+        if (meter) |m| m.enter(&frame);
         defer if (meter) |m| m.exit(&frame);
         const entry = if (mod.entry) |e| e else "_start";
-        const code = shim.run(inst, entry.ptr, entry.len);
+        const code = shim.run(inst, entry.ptr, entry.len, @intCast(limit));
         return switch (code) {
             0 => .returned,
             1 => .aborted,
@@ -152,80 +156,16 @@ pub const Module = struct {
 
 // ------------------------------------------------------------------ fuel
 
-pub fn setFuel(inst: i32, f: u64) void {
-    shim.fuel_set(inst, -@as(i64, @intCast(f)));
-}
-
-pub fn getFuel(inst: i32) u64 {
-    const v = shim.fuel_get(inst);
-    return if (v < 0) @intCast(-v) else 0;
-}
-
-fn frameGet(f: *const Meter.Frame) u64 {
-    return getFuel(f.inst);
-}
-
-fn frameSet(f: *Meter.Frame, fuel: u64) void {
-    setFuel(f.inst, fuel);
-}
-
-/// One step's fuel (engine_wasmtime.zig's Meter, over the instrumented counter).
-pub const Meter = struct {
-    limit: u64,
-    spent: u64 = 0,
-    base: u64 = 0,
-    top: ?*Frame = null,
-
-    pub const Frame = struct {
-        inst: i32,
-        given: u64 = 0,
-        prev: ?*Frame = null,
-    };
-
-    pub fn init(limit: u64) Meter {
-        return .{ .limit = limit };
-    }
-
-    fn budget(m: *const Meter) u64 {
-        return m.limit -| (m.spent - m.base);
-    }
-
-    fn settle(m: *Meter) void {
-        const f = m.top orelse return;
-        const rem = frameGet(f);
-        m.spent += f.given -| rem;
-        f.given = rem;
-    }
-
-    fn give(m: *Meter, f: *Frame) void {
-        f.given = m.budget();
-        frameSet(f, f.given);
-    }
-
-    pub fn enter(m: *Meter, f: *Frame) void {
-        m.settle();
-        f.prev = m.top;
-        m.top = f;
-        m.give(f);
-    }
-
-    pub fn exit(m: *Meter, f: *Frame) void {
-        m.settle();
-        m.top = f.prev;
-        if (m.top) |p| m.give(p);
-    }
-
-    pub fn used(m: *Meter) u64 {
-        m.settle();
-        return @min(m.spent - m.base, m.limit);
-    }
-
-    pub fn segment(m: *Meter) void {
-        m.settle();
-        m.base = m.spent;
-        if (m.top) |f| m.give(f);
-    }
+/// A running instance, as the Meter knows it.
+pub const Frame = struct {
+    inst: i32,
+    prev: ?*Frame = null,
 };
+
+/// What the instance's run has left (the host's answer).
+pub fn fuelLeft(f: *const Frame) u64 {
+    return @intCast(@max(shim.fuel_left(f.inst), 0));
+}
 
 // ------------------------------------------------------------------ host calls and the memory mirror
 

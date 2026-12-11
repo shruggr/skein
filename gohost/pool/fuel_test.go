@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ipfs/go-cid"
+
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/fuel"
@@ -72,6 +74,48 @@ func TestFuelCompilerRedeclared(t *testing.T) {
 				t.Fatal("written by the host without the compiler")
 			}
 			commit(t, pb, "a", "/c")
+		})
+	}
+}
+
+// Two hosts, one count (kernel-app fuel stage): two Engines — each its own fuel compiler and cache of
+// counted programs — over two stores made alike, the same request: the same step record, its fuel
+// included, on every backend.
+func TestTwoHostsOneCount(t *testing.T) {
+	for _, b := range enginetest.Backends() {
+		t.Run(b.Name, func(t *testing.T) {
+			arrival := request("/c", []byte("two hosts"))
+			var steps []map[string]any
+			for range 2 {
+				e, err := kernel.NewEngine(b.New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer e.Close()
+				p, _ := newPool(t, e, mem.New(), Config{})
+				makeInstance(t, p, "a")
+				c, err := commitOn(t, p, "a", arrival, checkOn(t, p, "a", arrival))
+				if err != nil || committed(c) == nil {
+					t.Fatalf("%+v %v", c, err)
+				}
+				if err := p.View(context.Background(), "a", func(c *Call) error {
+					rows, _ := ok(t)(c.Op("events", map[string]any{"name": "kernel/step", "latest": true})).([]any)
+					if len(rows) != 1 {
+						t.Fatalf("%d kernel/step rows", len(rows))
+					}
+					steps = append(steps, asMap(t, rows[0]))
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rec := asMap(t, steps[0]["record"])
+			if f, _ := rec["fuel"].(int64); f <= 0 {
+				t.Fatalf("the step ran no counted code: %v", rec)
+			}
+			if !steps[0]["id"].(cid.Cid).Equals(steps[1]["id"].(cid.Cid)) {
+				t.Fatalf("the two hosts recorded other steps:\n%v\n%v", steps[0], steps[1])
+			}
 		})
 	}
 }

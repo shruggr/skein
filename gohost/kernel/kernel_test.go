@@ -31,7 +31,7 @@ func TestImportTable(t *testing.T) {
 			}
 			got := m.FuncImports()
 			m.Close()
-			if len(got) != 34 {
+			if len(got) != 33 {
 				t.Fatalf("%d imports", len(got))
 			}
 			if err := sameImports(got, imports()); err != nil {

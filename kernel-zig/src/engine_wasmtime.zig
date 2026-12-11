@@ -24,6 +24,9 @@ pub const Engine = struct {
     e: *c.wasm_engine_t,
     /// The fuel compiler this host has (the build's compiler module).
     compiler: fuel_host.Compiler,
+    /// The runs in progress, innermost first: a run inside another's host call leaves that run
+    /// with what it left (the host's rule, as the Go host's).
+    runs: ?*Frame = null,
 
     pub fn init() !Engine {
         const cfg = c.wasm_config_new() orelse return error.Engine;
@@ -119,9 +122,9 @@ pub const Module = struct {
 
     /// Instantiate in a store of its own (nothing runs: the start function is
     /// an export), then run the start function and `_start`, metered by the
-    /// module's own counter. With a meter the instance draws on its budget (and
-    /// what it burns is added to it); without one it runs unmetered (UNMETERED
-    /// fuel: runs outside a step).
+    /// counted code's counter, set to the limit first: with a meter what the
+    /// step has left (Meter.give); without one UNMETERED (runs outside a step).
+    /// A run inside another's host call leaves that run with what it left.
     pub fn run(mod: *Module, eng: *Engine, host_ctx: *anyopaque, host: HostFn, err_msg: *[]const u8, alloc: std.mem.Allocator, meter: ?*Meter) !Outcome {
         var session = Session{ .ctx = host_ctx, .host = host, .mod = mod };
         const store = c.wasmtime_store_new(eng.e, &session, null) orelse return error.Engine;
@@ -138,8 +141,14 @@ pub const Module = struct {
         var oog: c.wasmtime_extern_t = undefined;
         if (!c.wasmtime_instance_export_get(ctx, &inst, wasm_fuel.FUEL_EXPORT, wasm_fuel.FUEL_EXPORT.len, &g) or g.kind != c.WASMTIME_EXTERN_GLOBAL) return error.Instantiate;
         if (!c.wasmtime_instance_export_get(ctx, &inst, wasm_fuel.OOG_EXPORT, wasm_fuel.OOG_EXPORT.len, &oog) or oog.kind != c.WASMTIME_EXTERN_GLOBAL) return error.Instantiate;
-        var frame = Meter.Frame{ .ctx = ctx, .global = g.of.global };
-        if (meter) |m| m.enter(&frame) else frameSet(&frame, UNMETERED);
+        var frame = Frame{ .ctx = ctx, .global = g.of.global, .outer = eng.runs };
+        counterSet(&frame, if (meter) |m| m.give() else UNMETERED);
+        eng.runs = &frame;
+        defer {
+            eng.runs = frame.outer;
+            if (frame.outer) |o| counterSet(o, fuelLeft(&frame));
+        }
+        if (meter) |m| m.enter(&frame);
         defer if (meter) |m| m.exit(&frame);
         // The counted code's start function first, when it exports one (wasm_fuel.zig: a module's
         // start function is exported, not run at instantiation).
@@ -175,92 +184,30 @@ pub const Module = struct {
     }
 };
 
+/// A running instance: its counter (the counted code's exported global).
+pub const Frame = struct {
+    ctx: *c.wasmtime_context_t,
+    global: c.wasmtime_global_t,
+    /// The run this one is inside (the host's run stack).
+    outer: ?*Frame = null,
+    /// The Meter's stack.
+    prev: ?*Frame = null,
+};
+
 /// What an instance has left: its counter's negation (−counter, 0 once ≥ 0).
-fn frameGet(f: *const Meter.Frame) u64 {
+pub fn fuelLeft(f: *const Frame) u64 {
     var v: c.wasmtime_val_t = undefined;
     c.wasmtime_global_get(f.ctx, &f.global, &v);
     return if (v.of.i64 < 0) @intCast(-v.of.i64) else 0;
 }
 
-fn frameSet(f: *Meter.Frame, fuel: u64) void {
+fn counterSet(f: *Frame, fuel: u64) void {
     var v = c.wasmtime_val_t{ .kind = c.WASMTIME_I64, .of = .{ .i64 = -@as(i64, @intCast(fuel)) } };
     if (c.wasmtime_global_set(f.ctx, &f.global, &v)) |err| c.wasmtime_error_delete(err);
 }
 
 const UNMETERED = iface.UNMETERED;
-
-/// One step's fuel (issue #5): a single budget shared by every instance that
-/// runs in the step — the handler program, or the shell and each child it
-/// spawns. Instances nest (a child runs while its parent waits in a host
-/// call), so the running ones form a stack: entering a child first settles
-/// what its parent burnt so far and gives the child what is left; leaving it
-/// settles the child and gives the parent what is left. `used` is the fuel
-/// burnt since the last `segment()` (a shell thread's step ends at each
-/// sleep); a run that exhausts the budget has used exactly `limit`.
-pub const Meter = struct {
-    limit: u64,
-    /// Fuel burnt over the meter's life by settled instances.
-    spent: u64 = 0,
-    /// `spent` when the current segment began.
-    base: u64 = 0,
-    top: ?*Frame = null,
-
-    pub const Frame = struct {
-        ctx: *c.wasmtime_context_t,
-        /// The module's fuel counter (wasm_fuel.zig's exported global).
-        global: c.wasmtime_global_t,
-        /// The fuel this instance held when last settled.
-        given: u64 = 0,
-        prev: ?*Frame = null,
-    };
-
-    pub fn init(limit: u64) Meter {
-        return .{ .limit = limit };
-    }
-
-    fn budget(m: *const Meter) u64 {
-        return m.limit -| (m.spent - m.base);
-    }
-
-    /// Add what the running instance burnt since it was last settled.
-    fn settle(m: *Meter) void {
-        const f = m.top orelse return;
-        const rem = frameGet(f);
-        m.spent += f.given -| rem;
-        f.given = rem;
-    }
-
-    fn give(m: *Meter, f: *Frame) void {
-        f.given = m.budget();
-        frameSet(f, f.given);
-    }
-
-    pub fn enter(m: *Meter, f: *Frame) void {
-        m.settle();
-        f.prev = m.top;
-        m.top = f;
-        m.give(f);
-    }
-
-    pub fn exit(m: *Meter, f: *Frame) void {
-        m.settle();
-        m.top = f.prev;
-        if (m.top) |p| m.give(p);
-    }
-
-    /// Fuel used in the current segment, the running instances included.
-    pub fn used(m: *Meter) u64 {
-        m.settle();
-        return @min(m.spent - m.base, m.limit);
-    }
-
-    /// Start a new segment with a full budget (a shell thread resumed after a sleep).
-    pub fn segment(m: *Meter) void {
-        m.settle();
-        m.base = m.spent;
-        if (m.top) |f| m.give(f);
-    }
-};
+const Meter = iface.Meter;
 
 const Session = struct {
     ctx: *anyopaque,

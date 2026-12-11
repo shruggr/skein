@@ -3,7 +3,9 @@
 // import index), meter it with fuel (issue #5), and report how it ended.
 // One fuel rule on both backends (kernel-app fuel stage): the HOST counts every
 // module's fuel with the compiler the instance declares (`kernel/fuel`; `compile`
-// is handed its name), and the Meter works over the counted code's counter.
+// is handed its name) and meters the run: `run` is handed the limit (what the step
+// has left, Meter.give) and the host answers what a running instance has left
+// (`fuelLeft`). The Meter here is one, for both backends.
 // Two backends, chosen by the target: the host's engine (the `skein_engine`
 // imports) when the kernel itself is compiled to wasm (engine_host.zig), and
 // wasmtime's C API natively, for the tests (engine_wasmtime.zig). Nothing
@@ -17,7 +19,6 @@ const impl = if (in_wasm) @import("engine_host.zig") else @import("engine_wasmti
 
 pub const Engine = impl.Engine;
 pub const Module = impl.Module;
-pub const Meter = impl.Meter;
 /// wasmtime's C API (native only: the component host, component.zig).
 pub const c = impl.c;
 
@@ -33,6 +34,49 @@ pub inline fn touch(mem: []u8, start: usize, n: usize) void {
 /// Fuel for a run outside any step (the shell test driver, the coreutils
 /// listing): far beyond anything real, below wasmtime's i64 bound.
 pub const UNMETERED: u64 = 1 << 62;
+
+/// One step's fuel (issue #5): a single budget shared by every instance that runs in the step — the
+/// handler program, and each program it calls in-VM (a callee runs while its caller waits in a host
+/// call). The host meters a run: it starts with the limit the kernel hands it (`give`: what the
+/// step has left), and a run started inside another's host call leaves its enclosing run with
+/// what it left (the host's rule, kernel-app fuel stage A1). So what the step has used is the
+/// limit less what the innermost running instance has left, or, with none running, less what the
+/// last one left. A run that exhausts the budget has used exactly `limit`.
+pub const Meter = struct {
+    limit: u64,
+    /// What the step has used, as the last outermost run ended.
+    spent: u64 = 0,
+    /// The running instances, innermost first.
+    top: ?*Frame = null,
+
+    /// A running instance (the backend's handle on it).
+    pub const Frame = impl.Frame;
+
+    pub fn init(limit: u64) Meter {
+        return .{ .limit = limit };
+    }
+
+    /// What a run starting now is given: what the step has left.
+    pub fn give(m: *const Meter) u64 {
+        return m.limit -| m.used();
+    }
+
+    pub fn enter(m: *Meter, f: *Frame) void {
+        f.prev = m.top;
+        m.top = f;
+    }
+
+    pub fn exit(m: *Meter, f: *Frame) void {
+        m.top = f.prev;
+        if (m.top == null) m.spent = m.limit -| impl.fuelLeft(f);
+    }
+
+    /// Fuel the step has used, the running instances included.
+    pub fn used(m: *const Meter) u64 {
+        const f = m.top orelse return m.spent;
+        return m.limit -| impl.fuelLeft(f);
+    }
+};
 
 /// A function import of a compiled module, in the module's order (the host answers them by index).
 pub const Import = struct {

@@ -165,25 +165,6 @@ test "fuel: nested instances draw on one budget; a step's fuel is their sum" {
     try std.testing.expectEqual(c_alone / 2, small.used());
 }
 
-test "fuel: a segment starts a new step's count with a full budget" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var t = T{ .eng = try engine.Engine.init(), .a = arena.allocator() };
-    defer t.eng.deinit();
-    const m = try t.compile(try counter(t.a, false, 1000));
-    const need = (try burn(&t, m, 1 << 40)).used;
-    var meter = engine.Meter.init(need + need / 2);
-    var em: []const u8 = "";
-    var dummy: u8 = 0;
-    try std.testing.expect((try m.run(&t.eng, &dummy, noop, &em, t.a, &meter)) == .returned);
-    try std.testing.expectEqual(need, meter.used());
-    meter.segment();
-    try std.testing.expectEqual(@as(u64, 0), meter.used());
-    // Without the segment the second run would exceed the limit; with it, it fits.
-    try std.testing.expect((try m.run(&t.eng, &dummy, noop, &em, t.a, &meter)) == .returned);
-    try std.testing.expectEqual(need, meter.used());
-}
-
 // ------------------------------------------------ the in-step clock on fuel (issue #38)
 
 const ThreadClock = @import("syscalls.zig").ThreadClock;
@@ -264,10 +245,9 @@ test "clock: stamp + fuel × 1 ns; reads around work differ by the fuel it burnt
     try std.testing.expect((try m.run(&t.eng, &r2, Reader.call, &em, t.a, &meter2)) == .returned);
     try std.testing.expectEqualSlices(i128, x, r2.reads.items);
 
-    // A new segment (a shell woken by a later entry): the new stamp, fuel counted afresh.
-    meter.segment();
+    // A later stamp: the clock runs from it, the fuel used still counted.
     clock.drive(base + 5_000_000_000);
-    try std.testing.expectEqual(base + 5_000_000_000, clock.read());
+    try std.testing.expectEqual(base + 5_000_000_000 + meter.used(), clock.read());
     // A stamp behind the clock (the wall clock stepped back): never repeats, never goes back.
     const before = clock.read();
     clock.drive(base - 1_000_000);

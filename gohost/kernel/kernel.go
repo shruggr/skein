@@ -59,6 +59,7 @@ type Kernel struct {
 	engineErr string // what error_len / error_take give
 	progs     []*program
 	guests    map[int32]engine.Instance
+	runs      []engine.Instance // the program runs in progress, innermost last (engRun)
 	next      int32
 	aborted   bool
 
