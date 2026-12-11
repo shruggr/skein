@@ -21,9 +21,10 @@ package due
 //
 // A told save is DONE when each of its facts had its call answered, or its instance does not run and
 // the work is kept for its start (tell.Work.Skip), or it is no instance (dropped). Any other failure
-// is logged and the call made again after a back-off: nothing times out. So a crash between a
-// commit step and its handler's step loses nothing: the fact's save stays below the service's
-// progress until its call is answered, and the next start tells it again.
+// is logged and that call made again ON ITS OWN after a back-off while every other call goes on (one
+// owed step that cannot run holds up no other, in its own instance or another): nothing times out.
+// So a crash between a commit step and its handler's step loses nothing: the fact's save stays below
+// the service's progress until its call is answered, and the next start tells it again.
 
 import (
 	"context"
@@ -31,6 +32,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ipfs/go-cid"
@@ -73,18 +75,24 @@ func (d *Runner) Service() tell.Service {
 }
 
 // told: the tool's handler, on the service's goroutine: one due call per fact of w (of w.For
-// only, at an instance's start), in order; then w done. An instance that does not run: w kept for
-// its start (or dropped: no instance), its other facts not called. Nothing once the host's stop
-// began (w is told again at the next start).
+// only, at an instance's start), in order. A call that fails is retried ON ITS OWN (retry: its own
+// goroutine, the back-off tell.Pause) while told goes on: one owed step that cannot run holds up no
+// other, in its own instance or another (plan-ka-onestep section 10). w is done once each of its
+// calls is answered or kept. An instance that does not run: w kept for its start (or dropped: no
+// instance), its other facts not called. Nothing once the host's stop began (w is told again at the
+// next start).
 func (d *Runner) told(w *tell.Work) {
-	d.mu.Lock()
-	if d.stopping {
-		d.mu.Unlock()
+	if !d.enter() {
 		return
 	}
-	d.wg.Add(1)
-	d.mu.Unlock()
 	defer d.wg.Done()
+	left := &atomic.Int64{}
+	left.Store(1) // told's own: done when the loop ends
+	done := func() {
+		if left.Add(-1) == 0 {
+			w.Done()
+		}
+	}
 	kept := map[string]bool{}
 	for _, f := range w.Facts {
 		if (w.For != "" && f.Source != w.For) || kept[f.Source] {
@@ -95,33 +103,79 @@ func (d *Runner) told(w *tell.Work) {
 			d.log.Error("host: a thread fact names no thread", "handle", f.Source, "fact", f.Name, "error", err)
 			continue
 		}
-		for failures := 0; ; failures++ {
-			_, err := d.p.Due(d.ctx, f.Source, thread, time.Now())
-			if err == nil {
-				break
+		switch d.call(w, f.Source, thread) {
+		case answered:
+		case keptFor:
+			kept[f.Source] = true
+		case failed:
+			if d.ctx.Err() != nil || !d.enter() {
+				return // the host stops: w is told again at the next start
 			}
-			if errors.Is(err, pool.ErrStopped) || errors.Is(err, pool.ErrNoState) {
-				k, serr := w.Skip(f.Source)
-				if serr == nil && k {
-					kept[f.Source] = true
-					break
-				}
-				if serr != nil {
-					d.log.Warn("host: keeping a due thread for its instance's start; again later", "handle", f.Source, "error", serr)
-				}
-			} else if d.ctx.Err() == nil {
-				d.log.Warn("host: a due call failed; again later", "handle", f.Source, "thread", thread, "error", err)
-			}
-			if tell.Pause(d.ctx, failures) != nil {
-				return // the host stops: the next start tells it again
-			}
+			left.Add(1)
+			go d.retry(w, f.Source, thread, done)
 		}
 	}
-	w.Done()
+	done()
 }
 
-// Stop: no due call starts from now; the one in flight is cancelled and waited for (before the
-// tool, the pool and the store close). What is not done stays below the service's progress: the
+// outcome: what one due call came to.
+type outcome int
+
+const (
+	answered outcome = iota // the kernel answered (a step, or nothing to do)
+	keptFor                 // the instance does not run: w kept for its start (Work.Skip)
+	failed                  // anything else: made again later
+)
+
+// call: thread's one due call on handle; stopped / no state: w.Skip as at any time.
+func (d *Runner) call(w *tell.Work, handle string, thread cid.Cid) outcome {
+	_, err := d.p.Due(d.ctx, handle, thread, time.Now())
+	if err == nil {
+		return answered
+	}
+	if errors.Is(err, pool.ErrStopped) || errors.Is(err, pool.ErrNoState) {
+		k, serr := w.Skip(handle)
+		if serr == nil && k {
+			return keptFor
+		}
+		if serr != nil {
+			d.log.Warn("host: keeping a due thread for its instance's start; again later", "handle", handle, "error", serr)
+		}
+	} else if d.ctx.Err() == nil {
+		d.log.Warn("host: a due call failed; again later", "handle", handle, "thread", thread, "error", err)
+	}
+	return failed
+}
+
+// retry: one failed due call made again on its own after the back-off (tell.Pause), until it is
+// answered or kept (then done), or the host stops (not done: told again at the next start).
+func (d *Runner) retry(w *tell.Work, handle string, thread cid.Cid, done func()) {
+	defer d.wg.Done()
+	for failures := 0; ; failures++ {
+		if tell.Pause(d.ctx, failures) != nil {
+			return
+		}
+		if d.call(w, handle, thread) != failed {
+			done()
+			return
+		}
+	}
+}
+
+// enter: one more of the service's goroutines (told's call, a retry) counted for Stop; false once
+// the stop began.
+func (d *Runner) enter() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.stopping {
+		return false
+	}
+	d.wg.Add(1)
+	return true
+}
+
+// Stop: no due call starts from now; those in flight (told's, every retry's) are cancelled and
+// waited for (before the tool, the pool and the store close). What is not done stays below the service's progress: the
 // next start tells it again.
 func (d *Runner) Stop() {
 	d.mu.Lock()
