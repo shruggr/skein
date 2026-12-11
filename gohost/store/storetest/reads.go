@@ -244,7 +244,7 @@ func prefix(name string) (string, string) {
 // range by the names and versions it returned, read again at the write) — what refuses a write that
 // relied on it, and what does not.
 func runNotes(t *testing.T, eng Engine) {
-	t.Run("notes: a range read whose set of names changes is refused — a new name under it, a name gone", func(t *testing.T) {
+	t.Run("notes: a range read whose set of names changes is refused — a new name under it", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		putKeys(t, e, "a", fk("x/a", "1"), "a1", fk("x/b", "1"), "b1")
@@ -252,13 +252,6 @@ func runNotes(t *testing.T, eng Engine) {
 		r := own(t, e, "a", lo, hi)
 		putKeys(t, e, "a", fk("x/c", "1"), "c1")
 		_, err := relying(t, writer(t, e, "a"), nil, "a one", r)
-		wantOwnRefused(t, err)
-		r = own(t, e, "a", lo, hi)
-		w := writer(t, e, "a") // x/c gone: x/a and x/b as they were
-		must(t, w.Begin())
-		must(t, w.DeleteKey([]byte(fk("x/c", "1"))))
-		must(t, w.Commit())
-		_, err = relying(t, writer(t, e, "a"), nil, "a one", r)
 		wantOwnRefused(t, err)
 		wantViewPtr(t, e, "a", nil)
 	})

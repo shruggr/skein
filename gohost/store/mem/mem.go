@@ -256,7 +256,6 @@ func (v *view) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) 
 }
 
 func (v *view) PutKey([]byte, []byte) error { return store.ErrReadOnly }
-func (v *view) DeleteKey([]byte) error      { return store.ErrReadOnly }
 
 func (v *view) Get(cid []byte) ([]byte, bool, error) {
 	k := string(cid)
@@ -305,7 +304,6 @@ type batch struct {
 // keyOp: a put (del false) or a delete.
 type keyOp struct {
 	k, v []byte
-	del  bool
 }
 
 type writer struct {
@@ -409,7 +407,6 @@ func (w *writer) keyOp(op keyOp) error {
 }
 
 func (w *writer) PutKey(k, v []byte) error { return w.keyOp(keyOp{k: clone(k), v: clone(v)}) }
-func (w *writer) DeleteKey(k []byte) error { return w.keyOp(keyOp{k: clone(k), del: true}) }
 
 func (w *writer) Begin() error {
 	w.tx = &batch{blocks: map[string][]byte{}, pointers: map[string][]byte{}, expected: map[string][]byte{}}
@@ -637,7 +634,6 @@ func (v *chainView) Rollback() error                         { return nil }
 func (v *chainView) Commit() error                           { return store.ErrReadOnly }
 func (v *chainView) SetPointer(string, []byte, []byte) error { return store.ErrReadOnly }
 func (v *chainView) PutKey([]byte, []byte) error             { return store.ErrReadOnly }
-func (v *chainView) DeleteKey([]byte) error                  { return store.ErrReadOnly }
 
 func (w *writer) SetPointer(name string, cid, expected []byte) error {
 	if w.tx == nil {
@@ -720,11 +716,7 @@ func (w *writer) commitLocked(t *batch) (*saved, error) {
 			w.e.keys[w.set] = ks
 		}
 		for _, op := range t.keyOps {
-			if op.del {
-				delete(ks, string(op.k))
-			} else {
-				ks[string(op.k)] = op.v
-			}
+			ks[string(op.k)] = op.v
 		}
 	}
 	if len(t.order) > 0 {
@@ -752,30 +744,22 @@ type fact struct {
 	value []byte
 }
 
-// factsOf: a save's facts in put order: the set's fact keys its key operations leave put (a put
-// keeps the place of its first put, the last value wins; a delete drops what was put
-// before it), then the chain part's puts that are fact keys (an owed note is none).
+// factsOf: a save's facts in put order: the set's fact keys its key operations put (a put keeps the
+// place of its first put, the last value wins), then the chain part's puts that are fact keys (an
+// owed note is none).
 func factsOf(set string, ops []keyOp, chain []store.KV) []fact {
 	var puts []store.KV
 	at := map[string]int{}
 	for _, op := range ops {
-		switch {
-		case op.del:
-			if i, ok := at[string(op.k)]; ok {
-				puts[i].Key = nil
-				delete(at, string(op.k))
-			}
-		default:
-			if _, ok := store.FactName(op.k); !ok {
-				continue
-			}
-			if i, ok := at[string(op.k)]; ok {
-				puts[i].Value = op.v
-				continue
-			}
-			at[string(op.k)] = len(puts)
-			puts = append(puts, store.KV{Key: op.k, Value: op.v})
+		if _, ok := store.FactName(op.k); !ok {
+			continue
 		}
+		if i, ok := at[string(op.k)]; ok {
+			puts[i].Value = op.v
+			continue
+		}
+		at[string(op.k)] = len(puts)
+		puts = append(puts, store.KV{Key: op.k, Value: op.v})
 	}
 	var out []fact
 	add := func(isChain bool, source string, kv store.KV) {
@@ -786,9 +770,7 @@ func factsOf(set string, ops []keyOp, chain []store.KV) []fact {
 		out = append(out, fact{store.Fact{Chain: isChain, Source: source, Name: name, Version: clone(kv.Key[1+len(name)+1:])}, kv.Value})
 	}
 	for _, kv := range puts {
-		if kv.Key != nil {
-			add(false, set, kv)
-		}
+		add(false, set, kv)
 	}
 	for _, kv := range chain {
 		add(true, store.ChainSource, kv)

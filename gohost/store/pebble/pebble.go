@@ -420,7 +420,6 @@ func (v *view) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) 
 }
 
 func (v *view) PutKey([]byte, []byte) error { return store.ErrReadOnly }
-func (v *view) DeleteKey([]byte) error      { return store.ErrReadOnly }
 
 func (v *view) Get(cid []byte) ([]byte, bool, error) { return v.get(dbGetter{v.e.db}, cid) }
 func (v *view) Has(cid []byte) (bool, error)         { return v.holds(dbGetter{v.e.db}, cid) }
@@ -456,7 +455,7 @@ type writer struct {
 	chain store.ChainPart // the chain part (store.Conditional), checked and written at Commit
 	reads []store.Range   // the reads relied on (store.Conditional), checked at Commit
 	facts map[string]bool // the set's facts the batch writes (by key prefix): held exclusive at Commit
-	puts  []store.KV      // the fact keys the batch puts, in put order (the save index); Key nil: deleted again
+	puts  []store.KV      // the fact keys the batch puts, in put order (the save index)
 	putAt map[string]int  // a fact key in puts → its place
 	step  *store.Step     // the step the batch settles at Commit (store.Conditional.Step)
 }
@@ -475,14 +474,6 @@ func (w *writer) putFact(k, v []byte) {
 	}
 	w.putAt[string(k)] = len(w.puts)
 	w.puts = append(w.puts, store.KV{Key: clone(k), Value: clone(v)})
-}
-
-// dropFact: the batch deletes key k: a put of it earlier in the batch is no fact put.
-func (w *writer) dropFact(k []byte) {
-	if i, ok := w.putAt[string(k)]; ok {
-		w.puts[i].Key = nil
-		delete(w.putAt, string(k))
-	}
 }
 
 // wrote: the batch writes key k of the set; a fact's key marks the fact held exclusive at Commit.
@@ -553,16 +544,6 @@ func (w *writer) PutKey(k, v []byte) error {
 	w.wrote(k)
 	w.putFact(k, v)
 	return w.tx.Set(indexKey(w.set, k), v, nil)
-}
-
-func (w *writer) DeleteKey(k []byte) error {
-	if w.tx == nil {
-		return store.ErrNoBatch
-	}
-	w.keyed = true
-	w.wrote(k)
-	w.dropFact(k)
-	return w.tx.Delete(indexKey(w.set, k), nil)
 }
 
 func (w *writer) Begin() error {
@@ -1012,7 +993,6 @@ func (v *chainView) Rollback() error                         { return nil }
 func (v *chainView) Commit() error                           { return store.ErrReadOnly }
 func (v *chainView) SetPointer(string, []byte, []byte) error { return store.ErrReadOnly }
 func (v *chainView) PutKey([]byte, []byte) error             { return store.ErrReadOnly }
-func (v *chainView) DeleteKey([]byte) error                  { return store.ErrReadOnly }
 
 // Record: a host record's committed value.
 func (e *Engine) Record(k []byte) ([]byte, bool, error) {
@@ -1106,8 +1086,8 @@ type fact struct {
 	value []byte
 }
 
-// factsOf: a save's facts in put order: the set's fact keys (puts; none deleted again), then the
-// chain part's puts that are fact keys (an owed note is none).
+// factsOf: a save's facts in put order: the set's fact keys (puts), then the chain part's puts that
+// are fact keys (an owed note is none).
 func factsOf(set string, puts, chain []store.KV) []fact {
 	var out []fact
 	add := func(isChain bool, source string, kv store.KV) {
@@ -1118,9 +1098,7 @@ func factsOf(set string, puts, chain []store.KV) []fact {
 		out = append(out, fact{store.Fact{Chain: isChain, Source: source, Name: name, Version: clone(kv.Key[1+len(name)+1:])}, kv.Value})
 	}
 	for _, kv := range puts {
-		if kv.Key != nil {
-			add(false, set, kv)
-		}
+		add(false, set, kv)
 	}
 	for _, kv := range chain {
 		add(true, store.ChainSource, kv)

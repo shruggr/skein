@@ -238,7 +238,6 @@ func Run(t *testing.T, eng Engine) {
 			"SetPointer": v.SetPointer(Pointer, c, nil),
 			"Commit":     v.Commit(),
 			"PutKey":     v.PutKey([]byte("k"), d),
-			"DeleteKey":  v.DeleteKey([]byte("k")),
 		} {
 			if !errors.Is(err, store.ErrReadOnly) {
 				t.Fatalf("a view's %s: %v, want ErrReadOnly", name, err)
@@ -446,13 +445,8 @@ func Run(t *testing.T, eng Engine) {
 		w := writer(t, e, "a")
 		wantKey(t, w, "k", nil)
 		wantKeys(t, w, nil, nil, 0, false, "")
-		for name, err := range map[string]error{
-			"PutKey":    w.PutKey([]byte("k"), []byte("v")),
-			"DeleteKey": w.DeleteKey([]byte("k")),
-		} {
-			if !errors.Is(err, store.ErrNoBatch) {
-				t.Fatalf("%s outside a batch: %v, want ErrNoBatch", name, err)
-			}
+		if err := w.PutKey([]byte("k"), []byte("v")); !errors.Is(err, store.ErrNoBatch) {
+			t.Fatalf("PutKey outside a batch: %v, want ErrNoBatch", err)
 		}
 		must(t, w.Begin())
 		for _, kv := range [][2]string{{"a1", "1"}, {"a2", "2"}, {"a3", "3"}, {"b1", "4"}, {"b2", "5"}, {"c", ""}, {"a\x00z", "6"}} {
@@ -482,7 +476,7 @@ func Run(t *testing.T, eng Engine) {
 		wantKey(t, v, "b1", []byte("4"))
 	})
 
-	t.Run("keys: rolled back, deleted, cleared; a clear then puts in one batch; another set's keys untouched", func(t *testing.T) {
+	t.Run("keys: rolled back, put again; another set's keys untouched", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		w := writer(t, e, "a")
@@ -497,16 +491,12 @@ func Run(t *testing.T, eng Engine) {
 		must(t, other.Commit())
 		must(t, w.Begin())
 		must(t, w.PutKey([]byte("a2"), []byte("rolled")))
-		must(t, w.DeleteKey([]byte("a1")))
 		must(t, w.Rollback())
 		wantKeys(t, w, nil, nil, 0, false, "a1=va1 a2=va2 b1=vb1")
 		must(t, w.Begin())
-		must(t, w.DeleteKey([]byte("a1")))
-		must(t, w.DeleteKey([]byte("absent")))
-		must(t, w.DeleteKey([]byte("b1")))
 		must(t, w.PutKey([]byte("b1"), []byte("again")))
 		must(t, w.Commit())
-		wantKeys(t, w, nil, nil, 0, false, "a2=va2 b1=again")
+		wantKeys(t, w, nil, nil, 0, false, "a1=va1 a2=va2 b1=again")
 		wantKeys(t, other, nil, nil, 0, false, "a1=other")
 		wantKeys(t, writer(t, e, "abc"), nil, nil, 0, false, "")
 	})
@@ -548,16 +538,16 @@ func Run(t *testing.T, eng Engine) {
 		wantKey(t, v, "k1", []byte("1")) // the snapshot is taken here
 		must(t, w.Begin())
 		must(t, w.PutKey([]byte("k3"), []byte("3")))
-		must(t, w.DeleteKey([]byte("k1")))
+		must(t, w.PutKey([]byte("k1"), []byte("4")))
 		must(t, w.SetPointer("log", p2, p1))
 		must(t, w.Commit())
 		wantKeys(t, v, nil, nil, 0, false, "k1=1 k2=2")
 		wantPtr(t, v, "log", p1)
-		wantKeys(t, w, nil, nil, 0, false, "k2=2 k3=3")
+		wantKeys(t, w, nil, nil, 0, false, "k1=4 k2=2 k3=3")
 		wantPtr(t, w, "log", p2)
 		v2 := view(t, e, "a")
 		defer v2.Close()
-		wantKeys(t, v2, nil, nil, 0, false, "k2=2 k3=3")
+		wantKeys(t, v2, nil, nil, 0, false, "k1=4 k2=2 k3=3")
 		wantPtr(t, v2, "log", p2)
 		must(t, v.Close())
 	})
@@ -634,7 +624,7 @@ func Run(t *testing.T, eng Engine) {
 		must(t, a.Commit())
 		must(t, a.Begin())
 		must(t, a.PutKey([]byte("lost"), []byte("2")))
-		must(t, a.DeleteKey([]byte("kept")))
+		must(t, a.PutKey([]byte("kept"), []byte("3")))
 		must(t, e.Close())
 		e, err = eng.OpenDir(dir)
 		must(t, err)

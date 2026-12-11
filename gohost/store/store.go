@@ -18,7 +18,7 @@
 // cannot both win. A stale expected → ErrPointerMoved, and nothing of that batch is written.
 //
 // The index operations (plan-facts-index R-b): each set also has ordered KEYS of its own (the
-// kernel's index), read by Key and Keys and written by PutKey and DeleteKey. Reads read
+// kernel's index), read by Key and Keys and written by PutKey. Reads read
 // the committed keys (a view: at its snapshot), never the open batch; writes go into the open batch
 // (outside one: ErrNoBatch) and land with it, all or nothing.
 //
@@ -272,8 +272,6 @@ type Store interface {
 	Keys(lo, hi []byte, limit int, reverse bool) ([]KV, error)
 	// PutKey sets k to v in the open batch.
 	PutKey(k, v []byte) error
-	// DeleteKey deletes k in the open batch (an absent key: nothing).
-	DeleteKey(k []byte) error
 }
 
 // View is a read-only store id whose pointers and keys stay at one snapshot of its set.

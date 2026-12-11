@@ -194,7 +194,6 @@ func runSaves(t *testing.T, eng Engine) {
 		must(t, w.PutKey([]byte(fk("x/b", "1")), link(fk("x/b", "1"))))
 		must(t, w.PutKey([]byte("tno fact"), []byte("x")))
 		must(t, w.PutKey([]byte(fk("x/a", "s1")), link(fk("x/a", "s1"))))
-		must(t, w.DeleteKey([]byte(fk("x/c", "1"))))
 		must(t, w.SetPointer(Pointer, c, nil))
 		puts := append(chainPuts(fk("chain/t", "1")), kv("ofollow/1", "owed"))
 		must(t, chainer(t, w).Chain(store.ChainPart{Puts: append(puts, chainPuts(fk("chain/p", "1"))...), Dels: [][]byte{[]byte("ofollow/0")}}))
@@ -238,10 +237,6 @@ func runSaves(t *testing.T, eng Engine) {
 		}
 		tip, err = saveSet(t, w, tip, "no fact", store.ChainPart{}, nil, "tnot a fact") // written, no number
 		must(t, err)
-		must(t, w.Begin())
-		must(t, w.PutKey([]byte(fk("x/gone", "1")), link(fk("x/gone", "1"))))
-		must(t, w.DeleteKey([]byte(fk("x/gone", "1"))))
-		must(t, w.Commit()) // its one fact deleted again: no number
 		_, err = saveSet(t, w, tip, "two", store.ChainPart{}, nil, fk("x/a", "2"))
 		must(t, err)
 		want := []string{`1 x a x/a "1"`, `2 c chain chain/k "1"`, `3 x b b/f "1"`, `4 x a x/a "2"`}
@@ -250,7 +245,7 @@ func runSaves(t *testing.T, eng Engine) {
 		wantLow(t, e, 5)
 	})
 
-	t.Run("saves: inside one batch a fact put twice is one entry at its first place; a delete drops what it put before", func(t *testing.T) {
+	t.Run("saves: inside one batch a fact put twice is one entry at its first place", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		r := onSave(t, e)
@@ -261,18 +256,15 @@ func runSaves(t *testing.T, eng Engine) {
 		for _, k := range []string{fk("x/a", "1"), fk("x/b", "1"), fk("x/c", "1"), fk("x/b", "1")} {
 			must(t, w.PutKey([]byte(k), link(k)))
 		}
-		must(t, w.DeleteKey([]byte(fk("x/a", "1"))))
 		must(t, w.SetPointer(Pointer, c, nil))
 		must(t, w.Commit())
 		c2, d2 := blk("two")
 		must(t, w.Begin())
 		must(t, w.Put(c2, d2))
-		must(t, w.PutKey([]byte(fk("x/d", "1")), link(fk("x/d", "1"))))
-		must(t, w.DeleteKey([]byte(fk("x/d", "1"))))
 		must(t, w.PutKey([]byte(fk("x/e", "1")), link(fk("x/e", "1"))))
 		must(t, w.SetPointer(Pointer, c2, c))
 		must(t, w.Commit())
-		want := []string{`1 x a x/b "1"`, `1 x a x/c "1"`, `2 x a x/e "1"`}
+		want := []string{`1 x a x/a "1"`, `1 x a x/b "1"`, `1 x a x/c "1"`, `2 x a x/e "1"`}
 		wantLines(t, "the index", indexed(t, e, 1), want...)
 		wantLines(t, "the reports", r.lines(), want...)
 	})
