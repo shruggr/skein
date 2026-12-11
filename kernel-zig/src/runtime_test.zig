@@ -3554,7 +3554,7 @@ test "D15: the same record stated by two threads under one entry fires a subscri
     try w.expectReplayAndRebuildSame();
 }
 
-test "D3: two steps of one thread under one entry draw different random bytes (the step number is in the seed); a replay and a rebuild draw the same" {
+test "D3: two steps of one thread under one entry draw different random bytes (each step's seed is its thread and its step before); a replay and a rebuild draw the same" {
     const w = try threadWorld();
     defer w.deinit();
     const a = w.a();
@@ -3570,6 +3570,51 @@ test "D3: two steps of one thread under one entry draw different random bytes (t
     try testing.expect(!std.mem.eql(u8, first, second));
     // The bytes are the log's: the same keys (each update, its answer with them) on a replay and a rebuild.
     try w.expectReplayAndRebuildSame();
+}
+
+/// The first `n` bytes a step seeded by (thread, before) draws (syscalls.Entropy, the one rule).
+fn drawn(thread: []const u8, before: []const u8, comptime n: usize) [n]u8 {
+    var r = @import("syscalls.zig").Entropy.seeded(thread, before);
+    var out: [n]u8 = undefined;
+    r.fill(&out);
+    return out;
+}
+
+test "kernel-app stage 1: a step's random is its thread and its step before — the first handler step draws from (thread, its commit step), the next from (thread, the step before it); a rerun of the handler step (its write 2 cut off, run by the next writer) draws the same bytes as a kernel that never stopped" {
+    const w = try threadWorld();
+    defer w.deinit();
+    const v = try threadWorld();
+    defer v.deinit();
+    const a = w.a();
+    const arr = try w.arrival(try signedBy(a, kk().stranger, "/rand", "", "rerun"), 0);
+    w.mem.refuse_processing = error.Disk;
+    try testing.expect((try w.commit((try w.rt.check(a, arr)).ready)) == .failed);
+    {
+        var k = Kern{ .run = w.run };
+        try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+        defer k.close();
+        try k.rt().start();
+        k.rt().kick();
+        try testing.expect(k.rt().failed == null);
+    }
+    const ov = try v.commit((try v.rt.check(a, arr)).ready);
+    try testing.expect(ov == .committed);
+    const t = ov.committed.thread.?;
+    const steps = try stepRows(w.store(), a, t);
+    try testing.expectEqual(@as(usize, 3), steps.len);
+    const b = try bodyOf(a, ov.committed.answer);
+    const want1 = drawn(t, steps[0].record, 16);
+    const want2 = drawn(t, steps[1].record, 16);
+    try testing.expectEqualSlices(u8, &want1, Value.bytesOf(b.get("first")).?);
+    try testing.expectEqualSlices(u8, &want2, Value.bytesOf(b.get("second")).?);
+    // The rerun's answer is the same: the thread's last step's end on the writer that stopped.
+    var k = Kern{ .run = w.run };
+    try testing.expect((try k.openWriter(w.mem.backend(), Kern.writerPeers(w))) == null);
+    defer k.close();
+    const rb = try bodyOf(a, (try k.rt().answerOf(a, t)).answer);
+    try testing.expectEqualSlices(u8, &want1, Value.bytesOf(rb.get("first")).?);
+    try testing.expectEqualSlices(u8, &want2, Value.bytesOf(rb.get("second")).?);
+    try testing.expectEqualStrings(try keyDump(a, v.mem.backend()), try keyDump(a, w.mem.backend()));
 }
 
 /// N9: the request thread at `path` errored with kind `failed`, its message holding `says`, nothing landed.

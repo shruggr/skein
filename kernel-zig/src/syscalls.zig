@@ -58,19 +58,16 @@ pub const Entropy = struct {
     buf: [32]u8 = undefined,
     off: usize = 32,
 
-    /// The one randomness rule (David, 2026-10-31): seed = sha256(the instance's head at that
-    /// moment ‖ the input being processed ‖ the thread or call it runs in), then the counter
-    /// stream. Nothing else feeds it: no host or OS entropy anywhere in the kernel. A step passes
-    /// its entry's CID as the input and an empty head — the entry names its predecessor (`prev`),
-    /// so its CID already commits to the head; and as the thread, the thread ‖ its step number (u64
-    /// big-endian; format 26), so two steps of one thread under one entry draw different bytes:
-    /// sha256(entry CID ‖ thread ‖ step). A check: an empty head ‖ the request record's CID ‖
-    /// (program, fn) — design 2b-2: no head, so a check's answer does not depend on the slot its
-    /// commit lands at. A call: the log's tip ‖ the call's input (program, fn, arg, caller). A nonce
-    /// made from it travels in the clear: it needs to be unique, not secret.
-    pub fn seeded(head: []const u8, input: []const u8, thread: []const u8) Entropy {
+    /// The one randomness rule (David, 2026-10-31; kernel-app stage 1): seed = sha256(what runs
+    /// ‖ what it runs in), then the counter stream. Nothing else feeds it: no head, no tick, no
+    /// log entry, no host or OS entropy anywhere in the kernel — so a rerun draws the same bytes
+    /// wherever it lands. A step: its thread ‖ the thread's step before it (nothing for its first),
+    /// so two steps of one thread draw different bytes. A check and a read row: the request
+    /// record's CID ‖ (program, fn) — no head, so the answer does not depend on the slot a commit
+    /// lands at. A plain call: its input (program, fn, arg, caller) ‖ nothing. A nonce made from it
+    /// travels in the clear: it needs to be unique, not secret.
+    pub fn seeded(input: []const u8, thread: []const u8) Entropy {
         var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update(head);
         h.update(input);
         h.update(thread);
         return .{ .key = h.finalResult() };

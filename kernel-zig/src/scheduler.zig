@@ -613,7 +613,7 @@ pub const Runtime = struct {
                 .no_principal => return .{ .refused = .{ .status = 401, .code = "ERR_UNAUTHORIZED", .reason = try std.fmt.allocPrint(a, "{s} names role {s}: the request names no proven sender (sign it)", .{ row.key, row.role.? }) } },
                 .not_granted => return .{ .refused = .{ .status = 403, .code = "ERR_FORBIDDEN", .reason = try std.fmt.allocPrint(a, "{s} names role {s}, which the sender does not hold", .{ row.key, row.role.? }), .principal = principal } },
             }
-            if (row.isRead()) return rt.readRow(a, store, g, row, rec, principal, scheme, base, at);
+            if (row.isRead()) return rt.readRow(a, store, g, row, rec, rc, principal, scheme, base, at);
             // A kernel operation is checked before its entry (its row has no checks): refused here,
             // nothing written. Design 6: a signing thread's answer — its verdict carried in READY.
             var verdict: ?[]const u8 = null;
@@ -918,14 +918,14 @@ pub const Runtime = struct {
     /// fn the row's function, arg dag-cbor {method, path, query, headers, body, sender?, passed,
     /// row} (the request as a handler gets it; a read row runs no checks, so `passed` is empty) —
     /// its stdout the answer {status, type?, headers?, body}. Nothing is written.
-    fn readRow(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Value, row: dispatch.Row, rec: Value, principal: ?[]const u8, scheme: ?[]const u8, base: usize, at: i64) !CheckOut {
+    fn readRow(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Value, row: dispatch.Row, rec: Value, rc: []const u8, principal: ?[]const u8, scheme: ?[]const u8, base: usize, at: i64) !CheckOut {
         const f = (try resolveFn(a, store, row.handler.?)) orelse return .{ .refused = refusal(500, "ERR_HANDLER", try std.fmt.allocPrint(a, "read {s}: no such function (the app's record names no program for it)", .{row.handler.?})) };
         var m = cbor.MapBuilder.init(a);
         try putPayload(&m, rec.get("payload").?, base);
         try m.put("sender", try senderValue(a, principal, scheme));
         try m.put("passed", .{ .array = &.{} });
         try m.put("row", row.value);
-        const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, m.value()), principal, at, .{ .read = true });
+        const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, m.value()), principal, at, .{ .read = rc });
         if (!res.result.ok) return .{ .read = .{ .answer = try errAnswer(a, 500, res.result.err), .fuel = res.result.fuel, .principal = principal } };
         const ans = Answer.of(a, res.result.result) orelse return .{ .read = .{ .answer = try errAnswer(a, 500, "the read's handler answered no {status, body}"), .fuel = res.result.fuel, .principal = principal } };
         return .{ .read = .{ .answer = ans, .fuel = res.result.fuel, .principal = principal } };
@@ -2344,6 +2344,7 @@ pub const Runtime = struct {
         const tick: i64 = (if (try rt.store.latestStep(a)) |l| l.tick else 0) + 1;
         var meter = engine.Meter.init(fuelPerStep(rt.genesis));
         const vars_in: ?[]const u8 = if (prev) |p| Value.cidOf(p.rec.get("vars")) else null;
+        const before: ?[]const u8 = if (prev) |p| p.cid else null;
         var ran: Ran = undefined;
         {
             defer {
@@ -2355,7 +2356,7 @@ pub const Runtime = struct {
             const body = if (std.mem.startsWith(u8, method, "kernel."))
                 rt.kernelStep(a, t, method, ctx, tick)
             else
-                rt.stepBody(a, t, method, vars_in, ctx, cont, tick, &meter, t0);
+                rt.stepBody(a, t, method, vars_in, before, ctx, cont, tick, &meter, t0);
             ran = body catch |err| blk: {
                 const exhausted = err == error.FuelExhausted;
                 const msg = if (exhausted) runner.FUEL_EXHAUSTED else if (err == error.Failed or err == error.Fatal) last_error else @errorName(err);
@@ -2460,8 +2461,8 @@ pub const Runtime = struct {
 
     /// An app's step: the thread's program run, `method` on its arrival — `start` on the opening's
     /// (put together from the links it holds: openingArrival), else on the continuation — over the
-    /// vars the previous step left.
-    fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, method: []const u8, vars_in: ?[]const u8, ctx: Ctx, cont: ?Value, tick: i64, meter: *engine.Meter, t0: ?u64) anyerror!Ran {
+    /// vars the previous step left. `before`: the thread's step before this one (null: its first).
+    fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, method: []const u8, vars_in: ?[]const u8, before: ?[]const u8, ctx: Ctx, cont: ?Value, tick: i64, meter: *engine.Meter, t0: ?u64) anyerror!Ran {
         const o = try rt.getOrNotFound(a, origin);
         const prog = try rt.programOf(a, o);
         if (!hasWasm(prog)) return rt.failf(a, "not a wasm program", .{});
@@ -2488,10 +2489,9 @@ pub const Runtime = struct {
         try self.put("identity", g.get("identity"));
         try input.put("self", self.value());
 
-        // The step's random (M3/D3): the entry, the thread and the step's tick, so two steps of one
-        // thread under one entry draw different bytes.
-        var nb: [8]u8 = undefined;
-        std.mem.writeInt(u64, &nb, @intCast(tick), .big);
+        // The step's random (M3/D3, kernel-app stage 1): the thread and its step before this one
+        // (none for its first) — what the step is, wherever it lands: a rerun draws the same bytes,
+        // and two steps of one thread draw different ones.
         var st = StepState{
             .rt = rt,
             .a = a,
@@ -2499,7 +2499,7 @@ pub const Runtime = struct {
             .entry = ctx.cid,
             .at = at,
             .input = try cbor.encode(a, input.value()),
-            .random = syscalls.Entropy.seeded("", ctx.cid, try std.mem.concat(a, u8, &.{ origin, &nb })),
+            .random = syscalls.Entropy.seeded(origin, before orelse ""),
             .launched = .init(a),
             .moves = .init(a),
             .children = .init(a),
@@ -3274,11 +3274,11 @@ pub const Runtime = struct {
 
     /// How a call runs: a plain call; a check's (`seed`: the arrival record's CID — the
     /// deterministic profile; `routes`: the route table the CHECK read, read once per check); a
-    /// read's.
+    /// read row's (`read`: the request record's CID).
     const CallMode = struct {
         seed: ?[]const u8 = null,
         routes: ?[]const dispatch.Row = null,
-        read: bool = false,
+        read: ?[]const u8 = null,
     };
 
     const CallOut = struct {
@@ -3288,34 +3288,33 @@ pub const Runtime = struct {
     };
 
     /// A call (#40), a check's in the deterministic profile (CHECK), or a read
-    /// row's. Its random is the one rule (syscalls.Entropy.seeded): a check's is seeded by the arrival
-    /// record's CID and what it runs, (program, fn), and by no head (design 2b-2); a call's by the
-    /// log's tip as the call reads it and its input (program, fn, arg, caller), nothing else.
+    /// row's. Its random is the one rule (syscalls.Entropy.seeded), seeded by what it runs on and
+    /// never by a head: a check's and a read row's by the request record's CID and what runs,
+    /// (program, fn); a plain call's by its input (program, fn, arg, caller) alone.
     fn callIn(rt: *Runtime, a: std.mem.Allocator, store: Store, genesis: ?Value, prog: []const u8, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64, mode: CallMode) !CallOut {
         var cs = CallState{ .rt = rt, .store = store, .a = a, .meter = undefined, .random = undefined, .genesis = genesis, .progs = .init(a) };
         if (genesis == null) return .{ .result = .{ .ok = false, .err = "call: no genesis", .fuel = 0 } };
         var meter = engine.Meter.init(callFuelLimit(genesis));
         cs.meter = &meter;
-        if (mode.seed) |rc| {
-            // Design 2b-2: a check's random is seeded by its request (the arrival record's CID) and
-            // what runs, never by the log's tip — the entry may take a later slot than the one the
-            // check saw, and the check does not run again for that.
-            cs.random = syscalls.Entropy.seeded("", rc, try std.mem.concat(a, u8, &.{ prog, func }));
+        if (mode.seed orelse mode.read) |rc| {
+            // Design 2b-2: a check's (and a read row's) random is seeded by its request (the arrival
+            // record's CID) and what runs, never by the log's tip — the entry may take a later slot
+            // than the one the check saw, and the check does not run again for that.
+            cs.random = syscalls.Entropy.seeded(rc, try std.mem.concat(a, u8, &.{ prog, func }));
         } else {
-            const head: []const u8 = (try store.logTip(a)) orelse "";
             var in = cbor.MapBuilder.init(a);
             try in.put("program", cbor.cidv(prog));
             try in.put("fn", cbor.string(func));
             try in.put("arg", .{ .bytes = arg });
             try in.put("caller", if (caller) |c| Value{ .bytes = c } else .null);
-            cs.random = syscalls.Entropy.seeded(head, try cbor.encode(a, in.value()), "");
+            cs.random = syscalls.Entropy.seeded(try cbor.encode(a, in.value()), "");
         }
         cs.clock.drive(@as(i128, now) * 1_000_000);
         cs.clock.meter = &meter;
         var ctx = try callContext(a, store, genesis, func, arg, caller, now, mode.routes, null);
         if (mode.seed != null) {
             try ctx.put("check", .{ .bool = true });
-        } else if (mode.read) {
+        } else if (mode.read != null) {
             try ctx.put("read", .{ .bool = true });
         }
         cs.input = try cbor.encode(a, ctx.value());

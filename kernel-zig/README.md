@@ -205,8 +205,8 @@ imports in `program.zig`):
   lookup's rows are unchanged, with no `id`). The index entry `v ‖ name ‖ 0 ‖ tick ‖ i` links
   the content: a fact's version is the tick of the step that stated it and its position in that
   step — 0 the step's own record (under `kernel/step` and `kernel/thread/<id>`); 1, 2, … what the
-  step stated, in order; `after` takes a version; the step's random is seeded by the entry, the
-  thread and the tick, a launched thread's nonce is `<tick>.<k>`. A step record lists what it
+  step stated, in order; `after` takes a version; the step's random is seeded by its thread
+  and the thread's step before it, a launched thread's nonce is `<tick>.<k>`. A step record lists what it
   stated in `stated` as items `{name, value: <content link>}` in order (a name may repeat; the
   version's `i` is the position + 1; a name is listed again only when its latest in the step
   differs). The kernel's facts: `kernel/step` and `kernel/thread/<id>` (the step record),
@@ -478,7 +478,7 @@ state, after its request's thread; the broadcaster's questions later, #65).
 No entry and no writes: `put`/`putblock` go to the call's write cache,
 dropped with it, `launch`/`sign`/`advance`/`emit`/`srv`/`on`/`off` are refused (a call sends nothing;
 `deadline` and `authfetch` are gone), `wallet`
-is answered by the host and not recorded, random is real. Fuel is limited by
+is answered by the host and not recorded, random is the one rule's (seeded by the call's input). Fuel is limited by
 `defaults.callFuelLimit` (default 10^10) and reported. The `call` import
 (preview1 `call(prog, prog_len, fn, fn_len, arg, arg_len, out, cap)`, WIT
 `call: func(program, fn, arg)`) is the same from inside a program, where (format 27) the callee is

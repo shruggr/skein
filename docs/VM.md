@@ -213,8 +213,8 @@ refusal write no entry: the transport answers at once (`admit` answers
 handler runs as the request's logged step. An app's filter is the function
 its app record lists under `filters`, run as a kernel call in the
 **deterministic profile**: the clock is the entry's time (and fuel), the
-randomness is the one rule's ("Randomness", below: the log's tip ‖ the
-request record's CID ‖ (program, fn)), nothing pending in its input,
+randomness is the one rule's ("Randomness", below: the request record's
+CID ‖ (program, fn)), nothing pending in its input,
 no network, no writes (a call's imports); the blocks it put are kept only
 if its `pass` names them.
 
@@ -321,17 +321,16 @@ replay re-executes it and gets the same tree and the same output (the
 signer's answers — and, in a log written before #157, authfetch's
 exchanges — are served from the recorded calls).
 
-**Randomness** (David, 2026-10-31): one rule, no branches, no host or OS
-entropy anywhere in the kernel. seed = sha256(the instance's head at that
-moment ‖ the input being processed ‖ the thread or call it runs in), then
-the counter stream (block i = sha256(seed ‖ i as 8 bytes big-endian)). A
-step: its input is the entry's CID and the head is carried in it (the entry
-names its `prev`), so the seed is sha256(entry CID ‖ thread) — the bytes
-every step has drawn since format 2, unchanged. A door filter: the log's tip
-‖ the request record's CID ‖ (program, fn). A kernel call (a read): the
-log's tip ‖ the call's input (dag-cbor {program, fn, arg, caller}) ‖
-nothing. A nonce made from it travels in the clear: it needs to be unique,
-not secret (syscalls.zig `Entropy.seeded`).
+**Randomness** (David, 2026-10-31; kernel-app stage 1): one rule, no
+branches, no host or OS entropy anywhere in the kernel. seed = sha256(what
+runs ‖ what it runs in), then the counter stream (block i = sha256(seed ‖ i
+as 8 bytes big-endian)); no head, no tick, no log entry feeds it, so a rerun
+draws the same bytes wherever it lands. A step: its thread ‖ the thread's
+step before it (nothing for its first). A door filter (a check) and a read
+row: the request record's CID ‖ (program, fn). A kernel call: its input
+(dag-cbor {program, fn, arg, caller}) ‖ nothing. A nonce made from it
+travels in the clear: it needs to be unique, not secret (syscalls.zig
+`Entropy.seeded`).
 
 The LLM-facing `bash` tool is a **wasm shell**: a bash-compatible shell
 compiled to WASI (brush) running programs that are themselves WASI modules
@@ -382,7 +381,7 @@ implementation itself:
 - a `descriptor` is a process fd, and a stream reads and writes through
   `fd_read` and `fd_write`;
 - the tree, errors and inode numbers are the same;
-- the clock is the entry's stamp, and random is the entry-derived stream;
+- the clock is the entry's stamp, and random is the step's stream (its thread and its step before);
 - the skein calls reach the same host functions.
 
 Fuel is per wasmtime store, so a component draws on the step's budget the
@@ -713,8 +712,8 @@ function over the current state and return a value. It writes nothing.
   (`wallet`) is answered by the host and **not recorded**.
 - **Not replayed.** Nothing replays a call: its clock is the host's `now`
   (plus fuel, as in a step), and the host's answers are whatever they are
-  at the time. Its random is the one rule's ("Randomness", above): the
-  log's tip ‖ (program, fn, arg, caller) — no host entropy.
+  at the time. Its random is the one rule's ("Randomness", above): its
+  input (program, fn, arg, caller) — no head, no host entropy.
 - **Fuel** is limited by `callFuelLimit` in the genesis's `defaults`
   (default 10^10) and reported with every answer, success or not, for the
   host's ledger; it is never in the log.
