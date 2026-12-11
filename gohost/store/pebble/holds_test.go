@@ -19,7 +19,7 @@ import (
 // The store's holds (plan-chain-instance.md sections 7-10; the owner's 7.1): a check reads the
 // database as it is (no lock before a snapshot); a commit compares what it relied on and writes as one
 // step; a hold covers only the facts a write touches (exclusive) or relied on (shared). Each test holds
-// one write's WAL sync (Pebble's errorfs wrapper, as TestSyncWhenAPointerMoves): Pebble has applied and
+// one write's WAL sync (Pebble's errorfs wrapper, as TestSyncWhenAKeyChanges): Pebble has applied and
 // published that write by then, and every later synced commit's Sync waits on the same WAL, so "does
 // not wait" shows as "its write is applied and visible", never as "its Sync returned".
 
@@ -102,7 +102,7 @@ func (h *heldWAL) within(d time.Duration, cond func() bool) bool {
 	}
 }
 
-// at: the stream pointer as a fresh view of set reads it now.
+// at: the stream's tip as a fresh view of set reads it now.
 func (h *heldWAL) at(set string) []byte {
 	v, _ := h.e.View(set)
 	defer v.Close()
@@ -134,10 +134,14 @@ func factRead(t *testing.T, e store.Engine, source, name string) store.Range {
 	return store.Range{Source: source, Lo: lo, Hi: hi, Got: store.Found(rows)}
 }
 
-// commitSet: a batch of set moving its pointer to a block of body (from expected), putting keys kv
-// (k, v, k, v…), holding rs. → the block's CID and the commit's answer.
-func commitSet(e store.Engine, set string, expected []byte, body string, kv [][]byte, rs ...store.Range) ([]byte, error) {
+// commitSet: a batch of set moving its tip (from the tip it holds now) to a block of body, putting
+// keys kv (k, v, k, v…), holding rs. → the block's CID and the commit's answer.
+func commitSet(e store.Engine, set string, body string, kv [][]byte, rs ...store.Range) ([]byte, error) {
 	w, err := e.Writer(set)
+	if err != nil {
+		return nil, err
+	}
+	from, err := storetest.ReadTip(w, storetest.StreamTip)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +152,7 @@ func commitSet(e store.Engine, set string, expected []byte, body string, kv [][]
 	for i := 0; i+1 < len(kv); i += 2 {
 		w.PutKey(kv[i], kv[i+1])
 	}
-	w.SetPointer(storetest.Pointer, c, expected)
+	storetest.MoveTip(w, storetest.StreamTip, c, from)
 	w.(store.Conditional).Hold(rs...)
 	return c, w.Commit()
 }
@@ -160,7 +164,7 @@ const soon = 2 * time.Second
 // included); a view whose snapshot came before keeps what it read.
 func TestViewsReadTheDatabaseNow(t *testing.T) {
 	h := newHeldWAL(t)
-	c1, err := commitSet(h.e, "a", nil, "tip one", nil)
+	c1, err := commitSet(h.e, "a", "tip one", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,9 +185,10 @@ func TestViewsReadTheDatabaseNow(t *testing.T) {
 	c2 := storetest.RawCID([]byte("tip two"))
 	done := h.held(t, func() error {
 		w, _ := h.e.Writer("a")
+		from, _ := storetest.ReadTip(w, storetest.StreamTip)
 		w.Begin()
 		w.Put(c2, []byte("tip two"))
-		w.SetPointer(storetest.Pointer, c2, c1)
+		storetest.MoveTip(w, storetest.StreamTip, c2, from)
 		w.(store.Conditional).Chain(store.ChainPart{Conds: []store.Cond{{Key: k, Want: []byte("one")}},
 			Puts: []store.KV{{Key: k, Value: []byte("two")}}})
 		return w.Commit()
@@ -212,18 +217,18 @@ func TestViewsReadTheDatabaseNow(t *testing.T) {
 func TestHoldsAreFactsOnly(t *testing.T) {
 	t.Run("another instance's fact", func(t *testing.T) {
 		h := newHeldWAL(t)
-		xt, err := commitSet(h.e, "x", nil, "x one", [][]byte{fk("x/a", "1"), []byte("a1"), fk("x/b", "1"), []byte("b1")})
+		_, err := commitSet(h.e, "x", "x one", [][]byte{fk("x/a", "1"), []byte("a1"), fk("x/b", "1"), []byte("b1")})
 		if err != nil {
 			t.Fatal(err)
 		}
 		rb := factRead(t, h.e, "x", "x/b")
 		done := h.held(t, func() error {
-			_, err := commitSet(h.e, "x", xt, "x two", [][]byte{fk("x/a", "2"), []byte("a2")})
+			_, err := commitSet(h.e, "x", "x two", [][]byte{fk("x/a", "2"), []byte("a2")})
 			return err
 		})
 		yc := storetest.RawCID([]byte("y one"))
 		ydone := make(chan error, 1)
-		go func() { _, err := commitSet(h.e, "y", nil, "y one", nil, rb); ydone <- err }()
+		go func() { _, err := commitSet(h.e, "y", "y one", nil, rb); ydone <- err }()
 		if !h.within(soon, func() bool { return bytes.Equal(h.at("y"), yc) }) {
 			t.Fatal("a commit relying on x's fact B was not applied while x's write of fact A was held")
 		}
@@ -247,7 +252,7 @@ func TestHoldsAreFactsOnly(t *testing.T) {
 		})
 		zc := storetest.RawCID([]byte("z one"))
 		zdone := make(chan error, 1)
-		go func() { _, err := commitSet(h.e, "z", nil, "z one", nil, rb); zdone <- err }()
+		go func() { _, err := commitSet(h.e, "z", "z one", nil, rb); zdone <- err }()
 		if !h.within(soon, func() bool { return bytes.Equal(h.at("z"), zc) }) {
 			t.Fatal("a commit relying on chain fact B was not applied while a chain write of fact A was held")
 		}
@@ -293,7 +298,7 @@ func TestCompareAndWriteIsOneStep(t *testing.T) {
 	t.Run("an own read of a set named chain is compared with its own keys", func(t *testing.T) {
 		h := newHeldWAL(t)
 		set := store.ChainSource // an instance whose handle is `chain`
-		tip, err := commitSet(h.e, set, nil, "own one", [][]byte{fk("x", "1"), []byte("own")})
+		_, err := commitSet(h.e, set, "own one", [][]byte{fk("x", "1"), []byte("own")})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -304,17 +309,16 @@ func TestCompareAndWriteIsOneStep(t *testing.T) {
 		k := fk("y", "1")
 		r := store.KeyRange("", k, false)
 		r.Own = true
-		tip2, err := commitSet(h.e, set, tip, "own two", [][]byte{k, []byte("now here")}) // another commit of the set writes it
+		_, err = commitSet(h.e, set, "own two", [][]byte{k, []byte("now here")}) // another commit of the set writes it
 		if err != nil {
 			t.Fatal(err)
 		}
 		var ref *store.Refused
-		if _, err := commitSet(h.e, set, tip2, "own three", nil, r); !errors.As(err, &ref) || !ref.Own {
+		if _, err := commitSet(h.e, set, "own three", nil, r); !errors.As(err, &ref) || !ref.Own {
 			t.Fatalf("a changed own key: %v, want refused (Refused.Own)", err)
 		}
 		// Unchanged own keys, the chain area's same key changed: written.
 		v, _ := h.e.View(set)
-		cur, _ := storetest.At(v)
 		_, ok, _ := v.Key(fk("x", "1"))
 		v.Close()
 		r2 := store.KeyRange("", fk("x", "1"), ok)
@@ -322,24 +326,24 @@ func TestCompareAndWriteIsOneStep(t *testing.T) {
 		if err := h.e.ChainCommit(store.ChainPart{Puts: []store.KV{{Key: fk("x", "2"), Value: []byte("chain's next")}}}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := commitSet(h.e, set, cur, "own four", nil, r2); err != nil {
+		if _, err := commitSet(h.e, set, "own four", nil, r2); err != nil {
 			t.Fatalf("own keys unchanged, the chain area moved: %v", err)
 		}
 	})
 	t.Run("a reliance on a fact being written waits for that write, then is refused", func(t *testing.T) {
 		h := newHeldWAL(t)
-		xt, err := commitSet(h.e, "x", nil, "x one", [][]byte{fk("x/a", "1"), []byte("a1")})
+		_, err := commitSet(h.e, "x", "x one", [][]byte{fk("x/a", "1"), []byte("a1")})
 		if err != nil {
 			t.Fatal(err)
 		}
 		ra := factRead(t, h.e, "x", "x/a")
 		done := h.held(t, func() error {
-			_, err := commitSet(h.e, "x", xt, "x two", [][]byte{fk("x/a", "2"), []byte("a2")})
+			_, err := commitSet(h.e, "x", "x two", [][]byte{fk("x/a", "2"), []byte("a2")})
 			return err
 		})
 		yc := storetest.RawCID([]byte("y one"))
 		ydone := make(chan error, 1)
-		go func() { _, err := commitSet(h.e, "y", nil, "y one", nil, ra); ydone <- err }()
+		go func() { _, err := commitSet(h.e, "y", "y one", nil, ra); ydone <- err }()
 		if h.within(300*time.Millisecond, func() bool { return bytes.Equal(h.at("y"), yc) }) {
 			t.Fatal("a commit relying on x's fact A was applied while x's write of A was held")
 		}

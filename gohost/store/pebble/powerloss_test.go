@@ -23,7 +23,7 @@ func (p place) before(q place) bool { return p.n < q.n || (p.n == q.n && p.kind 
 
 // A power loss: Pebble's crashable in-memory FS, cloned at random moments while several sets run
 // the stream at once, keeping exactly the synced data (0%) or that plus a random 10% of what was
-// not synced (as Pebble's own error_test.go does). Each clone, opened: every set's durable pointer
+// not synced (as Pebble's own error_test.go does). Each clone, opened: every set's durable tip
 // resolves, everything it reaches is present and hashes to its CID, and it is at or after the last
 // save whose Commit had returned before the clone was taken.
 func TestPowerLoss(t *testing.T) {

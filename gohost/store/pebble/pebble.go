@@ -8,7 +8,8 @@
 //
 //	b ‖ cid                  → the block's bytes (once per database; never overwritten or deleted)
 //	m ‖ set ‖ 0x00 ‖ cid     → empty: the set holds the block
-//	p ‖ set ‖ 0x00 ‖ name    → the pointer's CID
+//	p ‖ …                    → retired (kernel-app stage 4: a set's pointers); nothing writes or
+//	                           reads it, databases written before may hold it (store.CheckRecordKey)
 //	x ‖ set ‖ 0x00 ‖ key     → the set's index key's value (plan-facts-index R-d)
 //	c ‖ m ‖ cid              → empty: the chain area holds the block (plan-chain-slice-go.md A2)
 //	c ‖ x ‖ key              → the chain area's key's value
@@ -24,7 +25,7 @@
 //     crashes, then a recent write may be lost. This is due to the recently written data being
 //     buffered inside the process running Pebble" (options.go, WriteOptions.Sync). So a process kill
 //     as well as a power loss can lose the latest unsynced writes.
-//   - A batch that moves a pointer is committed with pebble.Sync: it returns once the WAL is synced
+//   - A batch that changes a key is committed with pebble.Sync: it returns once the WAL is synced
 //     through its record, and the WAL writer flushes in order, so "any record written to the
 //     LogWriter to this point will be flushed to the OS and synced to disk" (record/log_writer.go,
 //     SyncRecordGeneralized).
@@ -33,8 +34,8 @@
 //     nothing; on open the newest WAL's torn tail is dropped (open.go replayWAL) and memtables flush
 //     oldest first. So what survives a crash is always every write up to some point: a prefix.
 //
-// Hence a pointer is never durable without every block written before it — the blocks its log
-// reaches. A failed WAL write or sync is sticky: every later sync gets the error and nothing more is
+// Hence a step is never durable without every block written before it — the blocks its records
+// reach. A failed WAL write or sync is sticky: every later sync gets the error and nothing more is
 // written (record/log_writer.go), so no write lands on top of a write that was lost.
 //
 // Reads read the database as it is: a view (a set's, or the chain area's) takes a Pebble snapshot at
@@ -43,10 +44,10 @@
 // data before the WAL has synced", commit.go); a view may see such a write (plan-chain-instance.md
 // 7.1: "We read the database, not the disk").
 //
-// HOLDS (plan-chain-instance.md section 8; store.go's FACTS). A batch that moves a pointer, changes a
-// key, carries a chain part or relies on a read takes, in this order: (1) its own set's commit lock
-// (only that set's writers and DeleteSet take it: the pointer compare-and-move and the own reads'
-// compare with no other writer of the set between); (2) one RWMutex per fact it touches, sorted by
+// HOLDS (plan-chain-instance.md section 8; store.go's FACTS). A batch that changes a key, carries a
+// chain part, relies on a read or settles a step takes, in this order: (1) its own set's commit lock
+// (only that set's writers and DeleteSet take it: the own reads' compare and the step's settling
+// with no other writer of the set between); (2) one RWMutex per fact it touches, sorted by
 // the fact's key prefix, each once — exclusive for a fact it writes (a set key `v‖name‖0…` it puts
 // or deletes; a chain key its part puts or deletes), shared for one it only relied on (a Range of
 // another source inside one fact; a chain condition it does not write); a chain key that is no fact
@@ -130,8 +131,8 @@ type unitLock struct {
 	n int
 }
 
-// setState: one set's lock, held by a writer of that set through a keyed or pointer-moving batch's
-// compare and Sync commit, and by DeleteSet.
+// setState: one set's lock, held by a writer of that set through a keyed batch's compare and Sync
+// commit, and by DeleteSet.
 type setState struct {
 	commit sync.Mutex
 }
@@ -188,7 +189,6 @@ var sep = []byte{0}
 
 func memberKey(set string, cid []byte) []byte { return key('m', []byte(set), sep, cid) }
 func blockKey(cid []byte) []byte              { return key('b', cid) }
-func pointerKey(set, name string) []byte      { return key('p', []byte(set), sep, []byte(name)) }
 func indexKey(set string, k []byte) []byte    { return key('x', []byte(set), sep, k) }
 func chainMemberKey(cid []byte) []byte        { return key('c', []byte{'m'}, cid) }
 func chainKey(k []byte) []byte                { return key('c', []byte{'x'}, k) }
@@ -336,7 +336,7 @@ func (e *Engine) Writer(set string) (store.Store, error) {
 	return &writer{reader: reader{e: e, set: set}}, nil
 }
 
-// View: a view of set: its pointers and keys at one snapshot, taken at its first such read.
+// View: a view of set: its keys at one snapshot, taken at its first key read.
 func (e *Engine) View(set string) (store.View, error) {
 	if err := store.CheckName(set); err != nil {
 		return nil, err
@@ -366,8 +366,8 @@ func (r *reader) get(g getter, cid []byte) ([]byte, bool, error) {
 	return v, ok, err
 }
 
-// view: a read-only store id; its pointers and its keys from one snapshot of the database as it is,
-// taken at the first such read (no lock).
+// view: a read-only store id; its keys from one snapshot of the database as it is, taken at the
+// first key read (no lock).
 type view struct {
 	reader
 
@@ -428,29 +428,10 @@ func (v *view) Begin() error                         { return store.ErrReadOnly 
 func (v *view) Rollback() error                      { return nil }
 func (v *view) Commit() error                        { return store.ErrReadOnly }
 
-func (v *view) SetPointer(string, []byte, []byte) error { return store.ErrReadOnly }
-
-// Pointer: as the snapshot holds it.
-func (v *view) Pointer(name string) ([]byte, bool, error) {
-	sn, err := v.snapshot()
-	if err != nil {
-		return nil, false, err
-	}
-	return get(snapGetter{sn}, pointerKey(v.set, name))
-}
-
-// move: one pointer move of a batch.
-type move struct {
-	cid, expected []byte
-}
-
 // writer: a store id that writes its set. One goroutine at a time.
 type writer struct {
 	reader
 	tx    *pebble.Batch
-	moves map[string]*move
-	order []string
-	bad   bool            // a second SetPointer of a name did not expect the batch's own value
 	keyed bool            // the batch changes index keys
 	chain store.ChainPart // the chain part (store.Conditional), checked and written at Commit
 	reads []store.Range   // the reads relied on (store.Conditional), checked at Commit
@@ -522,10 +503,6 @@ func (w *writer) Put(cid, data []byte) error {
 	return b.Commit(pebble.NoSync)
 }
 
-func (w *writer) Pointer(name string) ([]byte, bool, error) {
-	return get(w.g(), pointerKey(w.set, name))
-}
-
 // Key: the committed value (never the open batch).
 func (w *writer) Key(k []byte) ([]byte, bool, error) {
 	return get(dbGetter{w.e.db}, indexKey(w.set, k))
@@ -556,7 +533,7 @@ func (w *writer) Rollback() error {
 	if w.tx != nil {
 		w.tx.Close()
 	}
-	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts = nil, nil, nil, false, false, store.ChainPart{}, nil, nil
+	w.tx, w.keyed, w.chain, w.reads, w.facts = nil, false, store.ChainPart{}, nil, nil
 	w.puts, w.putAt, w.step = nil, nil, nil
 	return nil
 }
@@ -610,34 +587,9 @@ func (w *writer) Chain(p store.ChainPart) error {
 	return nil
 }
 
-func (w *writer) SetPointer(name string, cid, expected []byte) error {
-	if w.tx == nil {
-		return store.ErrNoBatch
-	}
-	if len(expected) == 0 {
-		expected = nil
-	}
-	if w.moves == nil {
-		w.moves = map[string]*move{}
-	}
-	if m := w.moves[name]; m != nil {
-		if !bytes.Equal(m.cid, expected) {
-			w.bad = true
-		}
-		m.cid = append([]byte(nil), cid...)
-	} else {
-		w.moves[name] = &move{cid: append([]byte(nil), cid...), expected: append([]byte(nil), expected...)}
-		if expected == nil {
-			w.moves[name].expected = nil
-		}
-		w.order = append(w.order, name)
-	}
-	return w.tx.Set(pointerKey(w.set, name), cid, nil)
-}
-
 func (w *writer) Commit() error {
-	t, moves, order, bad, keyed, part, holds, facts, puts, step := w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts, w.puts, w.step
-	w.tx, w.moves, w.order, w.bad, w.keyed, w.chain, w.reads, w.facts = nil, nil, nil, false, false, store.ChainPart{}, nil, nil
+	t, keyed, part, holds, facts, puts, step := w.tx, w.keyed, w.chain, w.reads, w.facts, w.puts, w.step
+	w.tx, w.keyed, w.chain, w.reads, w.facts = nil, false, store.ChainPart{}, nil, nil
 	w.puts, w.putAt, w.step = nil, nil, nil
 	if t == nil {
 		return nil
@@ -647,7 +599,7 @@ func (w *writer) Commit() error {
 	if t.Empty() && !chained && len(holds) == 0 && step == nil {
 		return nil
 	}
-	if len(order) == 0 && !keyed && !chained && len(holds) == 0 && step == nil {
+	if !keyed && !chained && len(holds) == 0 && step == nil {
 		return t.Commit(pebble.NoSync)
 	}
 	units, err := unitsOf(part, holds, facts)
@@ -658,19 +610,6 @@ func (w *writer) Commit() error {
 	s.commit.Lock()
 	defer s.commit.Unlock()
 	defer w.e.lockUnits(units)()
-	if bad {
-		return store.ErrPointerMoved
-	}
-	for _, n := range order {
-		cur, ok, err := get(dbGetter{w.e.db}, pointerKey(w.set, n))
-		if err != nil {
-			return err
-		}
-		exp := moves[n].expected
-		if (exp == nil) == ok || (ok && !bytes.Equal(cur, exp)) {
-			return store.ErrPointerMoved
-		}
-	}
 	for _, r := range holds {
 		var rows []store.KV
 		var err error
@@ -986,13 +925,11 @@ func (v *chainView) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, er
 	return keysUnder(sn, chainKeyPrefix, lo, hi, limit, reverse)
 }
 
-func (v *chainView) Pointer(string) ([]byte, bool, error)    { return nil, false, nil }
-func (v *chainView) Put([]byte, []byte) error                { return store.ErrReadOnly }
-func (v *chainView) Begin() error                            { return store.ErrReadOnly }
-func (v *chainView) Rollback() error                         { return nil }
-func (v *chainView) Commit() error                           { return store.ErrReadOnly }
-func (v *chainView) SetPointer(string, []byte, []byte) error { return store.ErrReadOnly }
-func (v *chainView) PutKey([]byte, []byte) error             { return store.ErrReadOnly }
+func (v *chainView) Put([]byte, []byte) error    { return store.ErrReadOnly }
+func (v *chainView) Begin() error                { return store.ErrReadOnly }
+func (v *chainView) Rollback() error             { return nil }
+func (v *chainView) Commit() error               { return store.ErrReadOnly }
+func (v *chainView) PutKey([]byte, []byte) error { return store.ErrReadOnly }
 
 // Record: a host record's committed value.
 func (e *Engine) Record(k []byte) ([]byte, bool, error) {
@@ -1060,7 +997,7 @@ func (e *Engine) ScanRecords(prefix []byte, fn func(k, v []byte) error) error {
 	return it.Error()
 }
 
-// DeleteSet: the set's member, pointer and key rows, in one synced write (block bytes stay; the
+// DeleteSet: the set's member and key rows, in one synced write (block bytes stay; the
 // save index's entries and name keys stay: they are permanent).
 func (e *Engine) DeleteSet(set string) error {
 	if err := store.CheckName(set); err != nil {
@@ -1071,7 +1008,7 @@ func (e *Engine) DeleteSet(set string) error {
 	defer s.commit.Unlock()
 	b := e.db.NewBatch()
 	defer b.Close()
-	for _, tag := range []byte{'m', 'p', 'x'} {
+	for _, tag := range []byte{'m', 'x'} {
 		p := key(tag, []byte(set), sep)
 		if err := b.DeleteRange(p, succ(p), nil); err != nil {
 			return err

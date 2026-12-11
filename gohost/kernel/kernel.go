@@ -362,7 +362,6 @@ func (k *Kernel) Chain(frame []byte, p Peers) ([]byte, error) {
 
 // ------------------------------------------------------------------ the frame exports
 
-
 // Op: skein_call with the frame {op, v}; v any dagcbor value (nil is null).
 func (k *Kernel) Op(op string, v any) (Reply, error) {
 	f, err := dagcbor.Encode(map[string]any{"op": op, "v": v})

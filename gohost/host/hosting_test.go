@@ -139,8 +139,7 @@ func (v *env) create(c *client, h, image string) {
 	if r := v.hostReq(c, "/host/create", fmt.Sprintf(`{"handle":%q,"image":%q}`, h, image)); r.status != 200 {
 		v.t.Fatalf("create %s: %s", h, r)
 	}
-	// made (its `log` pointer: the boot's write 1, its genesis step's write 2 after) and running (the
-	// host starts it once both are written)
+	// made (its first step: the boot's one write) and running
 	v.until(h+" made and running", func() bool { return v.made(h) && !v.h.Stopped(h) })
 }
 
@@ -344,7 +343,7 @@ func TestHostCreateFinishedAtStart(t *testing.T) {
 }
 
 // Section 8: "Removing deletes an instance's data and frees its handle". Remove, then the list and
-// "root of": the instance gone from both; its set holds nothing (no `log` pointer); a request to it is
+// "root of": the instance gone from both; its set holds nothing (no step); a request to it is
 // 404 ERR_NO_INSTANCE; a reader of it from another instance (the one read with a source) meets
 // ERR_NO_SOURCE. The handle created again is a new instance (another genesis) whose facts' versions
 // start again: a fact it states again has a version that sorts BEFORE the version the removed instance

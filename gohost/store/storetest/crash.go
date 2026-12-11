@@ -22,7 +22,7 @@ import (
 // logs, so we are not pointing to data which didn't get saved." The crash test: a child process
 // runs the stream (stream.go: blocks put straight, then save 1, then save 2, per step) and is killed
 // with SIGKILL at a random moment, many times; after each kill the database is reopened and checked
-// — the durable pointer resolves, everything it reaches is present and hashes to its CID, and it is
+// — the durable tip resolves, everything it reaches is present and hashes to its CID, and it is
 // the state before the interrupted save or the one after, never anything else. A process kill loses
 // whatever Pebble still held in its own WAL buffer (unsynced writes); the power-loss case is
 // pebble's powerloss_test.go.
@@ -101,13 +101,9 @@ func CrashChild(t *testing.T, open func(dir string) (store.Engine, error)) {
 }
 
 // bulk: content as fast as it goes — 64 blocks of 1 KiB put straight, then a batch moving the
-// pointer to the last — for the open-time test's kill mid-write.
+// tip `bulk` to the last — for the open-time test's kill mid-write.
 func bulk(s store.Store, seed uint64, fail func(error)) {
 	rng := rand.New(rand.NewPCG(seed, 7))
-	var prev []byte
-	if p, ok, err := s.Pointer("bulk"); err == nil && ok {
-		prev = p
-	}
 	for {
 		var last []byte
 		for k := 0; k < 64; k++ {
@@ -120,10 +116,9 @@ func bulk(s store.Store, seed uint64, fail func(error)) {
 				fail(err)
 			}
 		}
-		if err := move(s, "bulk", last, prev); err != nil {
+		if err := move(s, "bulk", last); err != nil {
 			fail(err)
 		}
-		prev = last
 	}
 }
 
@@ -238,7 +233,7 @@ func Crash(t *testing.T, eng Engine, iterations int) {
 		case lastBegun != nil && bytes.Equal(p, lastBegun):
 			advanced++
 		default:
-			t.Fatalf("iteration %d: the pointer %x is neither the last saved state %x nor the interrupted one %x", it, p, lastDone, lastBegun)
+			t.Fatalf("iteration %d: the tip %x is neither the last saved state %x nor the interrupted one %x", it, p, lastDone, lastBegun)
 		}
 		before = p
 	}

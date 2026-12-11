@@ -21,8 +21,8 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/due"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/fuelwasm"
+	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/pool"
 	signedreq "github.com/shruggr/skein/gohost/signed"
@@ -47,7 +47,7 @@ var waitRows = []any{
 	map[string]any{"kind": "request", "path": "/kernel/sign", "role": "user", "handler": "kernel.sign"},
 }
 
-// failing: a store whose writers' pointer-moving commits fail while `fail` is above 0 and the
+// failing: a store whose writers' batch commits fail while `fail` is above 0 and the
 // `skip` before them have passed (each failure counts `fail` down).
 type failing struct {
 	store.Engine
@@ -65,17 +65,16 @@ func (e *failing) Writer(set string) (store.Store, error) {
 
 type failingStore struct {
 	store.Store
-	e      *failing
-	moving bool
+	e     *failing
+	batch bool
 }
 
-// Begin: every batch is a write (stage S2: write 2 moves no pointer; its guard is the latest
-// kernel/step, held) — each is counted at its commit.
-func (s *failingStore) Begin() error { s.moving = true; return s.Store.Begin() }
+// Begin: every batch is a write — each is counted at its commit (a Commit with no batch is none).
+func (s *failingStore) Begin() error { s.batch = true; return s.Store.Begin() }
 
 func (s *failingStore) Commit() error {
-	if s.moving {
-		s.moving = false
+	if s.batch {
+		s.batch = false
 		s.e.mu.Lock()
 		fail := false
 		if s.e.skip > 0 {

@@ -48,7 +48,7 @@ var (
 // store's (ErrRefused: the kernel's -3; nothing of the batch written, its blocks included).
 type joined struct {
 	store.Store
-	c     *call
+	c    *call
 	part []byte // the chain part the open batch carries
 	// admitting: the kernel is answering a COMMIT frame (Writer.commit): its one write is the
 	// admitting step's (kernel-app stage 4: a COMMIT runs no other step).

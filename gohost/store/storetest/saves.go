@@ -30,9 +30,18 @@ func recordOf(k string) cid.Cid {
 // link: fact key k's value, the dag-cbor link to recordOf(k), as the kernel and the chain write it.
 func link(k string) []byte { return dagcbor.MustEncode(recordOf(k)) }
 
-// saveSet: a set batch moving the stream pointer (from expected) to a block of body, putting each
-// key of keys (fact keys or not) with value link(key), carrying p and holding rs; the commit's answer.
-func saveSet(t testing.TB, w store.Store, expected []byte, body string, p store.ChainPart, rs []store.Range, keys ...string) ([]byte, error) {
+// saveSet: a set batch moving the stream's tip (from the tip w holds now) to a block of body, putting
+// each key of keys (fact keys or not) with value link(key), carrying p and holding rs; the commit's
+// answer.
+func saveSet(t testing.TB, w store.Store, body string, p store.ChainPart, rs []store.Range, keys ...string) ([]byte, error) {
+	t.Helper()
+	from, err := ReadTip(w, StreamTip)
+	must(t, err)
+	return saveSetFrom(t, w, from, body, p, rs, keys...)
+}
+
+// saveSetFrom: saveSet moving the tip from `from` (Tip{}: none; stale once a tip exists).
+func saveSetFrom(t testing.TB, w store.Store, from Tip, body string, p store.ChainPart, rs []store.Range, keys ...string) ([]byte, error) {
 	t.Helper()
 	c, d := blk(body)
 	must(t, w.Begin())
@@ -40,7 +49,7 @@ func saveSet(t testing.TB, w store.Store, expected []byte, body string, p store.
 	for _, k := range keys {
 		must(t, w.PutKey([]byte(k), link(k)))
 	}
-	must(t, w.SetPointer(Pointer, c, expected))
+	must(t, MoveTip(w, StreamTip, c, from))
 	must(t, chainer(t, w).Chain(p))
 	must(t, chainer(t, w).Hold(rs...))
 	return c, w.Commit()
@@ -194,7 +203,6 @@ func runSaves(t *testing.T, eng Engine) {
 		must(t, w.PutKey([]byte(fk("x/b", "1")), link(fk("x/b", "1"))))
 		must(t, w.PutKey([]byte("tno fact"), []byte("x")))
 		must(t, w.PutKey([]byte(fk("x/a", "s1")), link(fk("x/a", "s1"))))
-		must(t, w.SetPointer(Pointer, c, nil))
 		puts := append(chainPuts(fk("chain/t", "1")), kv("ofollow/1", "owed"))
 		must(t, chainer(t, w).Chain(store.ChainPart{Puts: append(puts, chainPuts(fk("chain/p", "1"))...), Dels: [][]byte{[]byte("ofollow/0")}}))
 		must(t, w.Commit())
@@ -217,27 +225,26 @@ func runSaves(t *testing.T, eng Engine) {
 		defer e.Close()
 		r := onSave(t, e)
 		w := writer(t, e, "a")
-		tip, err := saveSet(t, w, nil, "one", store.ChainPart{}, nil, fk("x/a", "1"))
+		_, err := saveSet(t, w, "one", store.ChainPart{}, nil, fk("x/a", "1"))
 		must(t, err)
-		if _, err := saveSet(t, w, nil, "moved", store.ChainPart{}, nil, fk("x/a", "2")); !errors.Is(err, store.ErrPointerMoved) {
-			t.Fatalf("a stale pointer: %v", err)
-		}
+		_, err = saveSetFrom(t, w, Tip{}, "moved", store.ChainPart{}, nil, fk("x/a", "2")) // a stale tip
+		wantOwnRefused(t, err)
 		must(t, e.ChainCommit(store.ChainPart{Puts: chainPuts(fk("chain/k", "1"))}))
 		claim := store.ChainPart{Conds: []store.Cond{absent(fk("chain/k", "1"))}, Puts: chainPuts(fk("chain/k", "1"))}
 		wantRefused(t, e.ChainCommit(claim), fk("chain/k", "1"))
-		_, err = saveSet(t, w, tip, "chain refused", claim, nil, fk("x/a", "2"))
+		_, err = saveSet(t, w, "chain refused", claim, nil, fk("x/a", "2"))
 		wantRefused(t, err, fk("chain/k", "1"))
 		stale := readFact(t, e, "b", "b/f", 0, false)
 		putKeys(t, e, "b", fk("b/f", "1"), string(link(fk("b/f", "1")))) // a save of b's: number 3
-		_, err = saveSet(t, w, tip, "read refused", store.ChainPart{}, []store.Range{stale}, fk("x/a", "2"))
+		_, err = saveSet(t, w, "read refused", store.ChainPart{}, []store.Range{stale}, fk("x/a", "2"))
 		wantReadRefused(t, err, "b")
 		across := read(t, e, "b", "v", "w", 0, false)
-		if _, err := saveSet(t, w, tip, "not one fact", store.ChainPart{}, []store.Range{across}, fk("x/a", "2")); !errors.Is(err, store.ErrNotOneFact) {
+		if _, err := saveSet(t, w, "not one fact", store.ChainPart{}, []store.Range{across}, fk("x/a", "2")); !errors.Is(err, store.ErrNotOneFact) {
 			t.Fatalf("a held read across facts: %v", err)
 		}
-		tip, err = saveSet(t, w, tip, "no fact", store.ChainPart{}, nil, "tnot a fact") // written, no number
+		_, err = saveSet(t, w, "no fact", store.ChainPart{}, nil, "tnot a fact") // written, no number
 		must(t, err)
-		_, err = saveSet(t, w, tip, "two", store.ChainPart{}, nil, fk("x/a", "2"))
+		_, err = saveSet(t, w, "two", store.ChainPart{}, nil, fk("x/a", "2"))
 		must(t, err)
 		want := []string{`1 x a x/a "1"`, `2 c chain chain/k "1"`, `3 x b b/f "1"`, `4 x a x/a "2"`}
 		wantLines(t, "the index", indexed(t, e, 1), want...)
@@ -256,13 +263,11 @@ func runSaves(t *testing.T, eng Engine) {
 		for _, k := range []string{fk("x/a", "1"), fk("x/b", "1"), fk("x/c", "1"), fk("x/b", "1")} {
 			must(t, w.PutKey([]byte(k), link(k)))
 		}
-		must(t, w.SetPointer(Pointer, c, nil))
 		must(t, w.Commit())
 		c2, d2 := blk("two")
 		must(t, w.Begin())
 		must(t, w.Put(c2, d2))
 		must(t, w.PutKey([]byte(fk("x/e", "1")), link(fk("x/e", "1"))))
-		must(t, w.SetPointer(Pointer, c2, c))
 		must(t, w.Commit())
 		want := []string{`1 x a x/a "1"`, `1 x a x/b "1"`, `1 x a x/c "1"`, `2 x a x/e "1"`}
 		wantLines(t, "the index", indexed(t, e, 1), want...)
@@ -287,7 +292,7 @@ func runSaves(t *testing.T, eng Engine) {
 		})
 		done := make(chan error, 1)
 		go func() {
-			_, err := saveSet(t, writer(t, e, "a"), nil, "a one", store.ChainPart{}, nil, fk("a/f", "1"))
+			_, err := saveSet(t, writer(t, e, "a"), "a one", store.ChainPart{}, nil, fk("a/f", "1"))
 			done <- err
 		}()
 		var na uint64
@@ -298,7 +303,7 @@ func runSaves(t *testing.T, eng Engine) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("a's save was never reported")
 		}
-		_, err := saveSet(t, writer(t, e, "b"), nil, "b one", store.ChainPart{}, nil, fk("b/f", "1"))
+		_, err := saveSet(t, writer(t, e, "b"), "b one", store.ChainPart{}, nil, fk("b/f", "1"))
 		must(t, err)
 		must(t, e.ChainCommit(store.ChainPart{Puts: chainPuts(fk("chain/f", "1"))}))
 		if got := r.numbers(); len(got) != 3 || got[1] <= na || got[2] <= na {
@@ -314,20 +319,19 @@ func runSaves(t *testing.T, eng Engine) {
 		e := eng.New(t)
 		defer e.Close()
 		sub := "kernel/srv/sub/x/f"
-		ta, err := saveSet(t, writer(t, e, "a"), nil, "a one", store.ChainPart{}, nil, fk(sub, "1"), fk("a/other", "1"))
+		_, err := saveSet(t, writer(t, e, "a"), "a one", store.ChainPart{}, nil, fk(sub, "1"), fk("a/other", "1"))
 		must(t, err)
-		_, err = saveSet(t, writer(t, e, "b"), nil, "b one", store.ChainPart{}, nil, fk(sub, "1"))
+		_, err = saveSet(t, writer(t, e, "b"), "b one", store.ChainPart{}, nil, fk(sub, "1"))
 		must(t, err)
-		_, err = saveSet(t, writer(t, e, "c"), nil, "c one", store.ChainPart{}, nil, fk("kernel/sign/1", "1"), fk("kernel/srvx/1", "1"), fk("kernel/srv", "1"))
+		_, err = saveSet(t, writer(t, e, "c"), "c one", store.ChainPart{}, nil, fk("kernel/sign/1", "1"), fk("kernel/srvx/1", "1"), fk("kernel/srv", "1"))
 		must(t, err)
 		must(t, e.ChainCommit(store.ChainPart{Puts: chainPuts(fk("kernel/srv/sub/chain/c", "1"))}))
 		d := writer(t, e, "d")
-		_, err = saveSet(t, d, nil, "d one", store.ChainPart{}, nil)
+		_, err = saveSet(t, d, "d one", store.ChainPart{}, nil)
 		must(t, err)
-		if _, err := saveSet(t, d, nil, "d refused", store.ChainPart{}, nil, fk(sub, "1")); !errors.Is(err, store.ErrPointerMoved) {
-			t.Fatalf("d's stale pointer: %v", err)
-		}
-		_, err = saveSet(t, writer(t, e, "a"), ta, "a two", store.ChainPart{}, nil, fk(sub, "2")) // a second version: the same key
+		_, err = saveSetFrom(t, d, Tip{}, "d refused", store.ChainPart{}, nil, fk(sub, "1")) // a stale tip
+		wantOwnRefused(t, err)
+		_, err = saveSet(t, writer(t, e, "a"), "a two", store.ChainPart{}, nil, fk(sub, "2")) // a second version: the same key
 		must(t, err)
 		wantHolders(t, e, sub, "a", "b")
 		for _, n := range []string{"kernel/sign/1", "kernel/srvx/1", "kernel/srv", "kernel/srv/sub/chain/c", "kernel/srv/sub/x", "a/other", "kernel/srv/sub/x/f/g"} {
@@ -338,12 +342,12 @@ func runSaves(t *testing.T, eng Engine) {
 	t.Run("saves: DeleteSet leaves the set's entries and name keys", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
-		_, err := saveSet(t, writer(t, e, "a"), nil, "one", store.ChainPart{}, nil, fk("kernel/srv/sub/x/f", "1"), fk("a/f", "1"))
+		_, err := saveSet(t, writer(t, e, "a"), "one", store.ChainPart{}, nil, fk("kernel/srv/sub/x/f", "1"), fk("a/f", "1"))
 		must(t, err)
 		must(t, e.DeleteSet("a"))
 		wantLines(t, "the index", indexed(t, e, 0), `1 x a kernel/srv/sub/x/f "1"`, `1 x a a/f "1"`)
 		wantHolders(t, e, "kernel/srv/sub/x/f", "a")
-		_, err = saveSet(t, writer(t, e, "a"), nil, "again", store.ChainPart{}, nil, fk("a/f", "1")) // made again: a new number
+		_, err = saveSet(t, writer(t, e, "a"), "again", store.ChainPart{}, nil, fk("a/f", "1")) // made again: a new number
 		must(t, err)
 		if got := numbers(t, e, 0); fmt.Sprint(got) != "[1 2]" {
 			t.Fatalf("numbers: %v", got)
@@ -354,14 +358,12 @@ func runSaves(t *testing.T, eng Engine) {
 		e := eng.New(t)
 		defer e.Close()
 		w := writer(t, e, "a")
-		var tip []byte
 		for i := 1; i <= 5; i++ {
 			if i%2 == 0 {
 				must(t, e.ChainCommit(store.ChainPart{Puts: chainPuts(fk(fmt.Sprint("chain/z", i), "1"), fk(fmt.Sprint("chain/a", i), "1"))}))
 				continue
 			}
-			var err error
-			tip, err = saveSet(t, w, tip, fmt.Sprint("step ", i), store.ChainPart{}, nil, fk(fmt.Sprint("x/z", i), "1"), fk(fmt.Sprint("x/a", i), "1"))
+			_, err := saveSet(t, w, fmt.Sprint("step ", i), store.ChainPart{}, nil, fk(fmt.Sprint("x/z", i), "1"), fk(fmt.Sprint("x/a", i), "1"))
 			must(t, err)
 		}
 		wantLines(t, "Saves(3)", indexed(t, e, 3),
@@ -389,7 +391,7 @@ func runSaves(t *testing.T, eng Engine) {
 		e, err := eng.OpenDir(dir)
 		must(t, err)
 		wantLow(t, e, 1)
-		tip, err := saveSet(t, writer(t, e, "a"), nil, "one", store.ChainPart{}, nil, fk("x/a", "1"))
+		_, err = saveSet(t, writer(t, e, "a"), "one", store.ChainPart{}, nil, fk("x/a", "1"))
 		must(t, err)
 		must(t, e.ChainCommit(store.ChainPart{Puts: chainPuts(fk("chain/k", "1"))}))
 		must(t, e.Close())
@@ -398,7 +400,7 @@ func runSaves(t *testing.T, eng Engine) {
 		defer e.Close()
 		wantLow(t, e, 3)
 		r := onSave(t, e)
-		_, err = saveSet(t, writer(t, e, "a"), tip, "two", store.ChainPart{}, nil, fk("x/a", "2"), fk("kernel/srv/sub/x/f", "1"))
+		_, err = saveSet(t, writer(t, e, "a"), "two", store.ChainPart{}, nil, fk("x/a", "2"), fk("kernel/srv/sub/x/f", "1"))
 		must(t, err)
 		wantLines(t, "the index", indexed(t, e, 0), `1 x a x/a "1"`, `2 c chain chain/k "1"`, `3 x a x/a "2"`, `3 x a kernel/srv/sub/x/f "1"`)
 		wantLines(t, "the reports", r.lines(), `3 x a x/a "2"`, `3 x a kernel/srv/sub/x/f "1"`)
@@ -424,7 +426,6 @@ func runSavesConcurrent(t *testing.T, eng Engine) {
 					errs <- err
 					return
 				}
-				var tip []byte
 				for s := 0; s < steps; s++ {
 					c, d := blk(fmt.Sprint("inst-", i, " step ", s))
 					k1, k2 := fk(fmt.Sprint("i/f", s%3), fmt.Sprint(s)), fk("kernel/srv/sub/x/f", fmt.Sprint(s))
@@ -432,12 +433,10 @@ func runSavesConcurrent(t *testing.T, eng Engine) {
 					w.Put(c, d)
 					w.PutKey([]byte(k1), link(k1))
 					w.PutKey([]byte(k2), link(k2))
-					w.SetPointer(Pointer, c, tip)
 					if err := w.Commit(); err != nil {
 						errs <- err
 						return
 					}
-					tip = c
 				}
 			}()
 		}

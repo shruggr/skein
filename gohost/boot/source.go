@@ -252,14 +252,10 @@ func (s *source) Has(c []byte) (bool, error) {
 	return ok, nil
 }
 
-// Pointer: the source has none.
-func (s *source) Pointer(string) ([]byte, bool, error) { return nil, false, nil }
-
-func (s *source) Put([]byte, []byte) error                { return ErrReadOnly }
-func (s *source) Begin() error                            { return ErrReadOnly }
-func (s *source) Rollback() error                         { return ErrReadOnly }
-func (s *source) SetPointer(string, []byte, []byte) error { return ErrReadOnly }
-func (s *source) Commit() error                           { return ErrReadOnly }
+func (s *source) Put([]byte, []byte) error { return ErrReadOnly }
+func (s *source) Begin() error             { return ErrReadOnly }
+func (s *source) Rollback() error          { return ErrReadOnly }
+func (s *source) Commit() error            { return ErrReadOnly }
 
 // The source holds no index keys (the boot reads only its blocks).
 func (s *source) Key([]byte) ([]byte, bool, error)                   { return nil, false, nil }

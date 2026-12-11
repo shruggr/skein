@@ -142,7 +142,7 @@ func RunConcurrent(t *testing.T, eng Engine) {
 					if g%2 == 0 {
 						err = w.Put(c, d)
 					} else {
-						err = move(w, Pointer, c, nil, d)
+						err = move(w, StreamTip, c, d)
 					}
 				}
 				if err != nil {
@@ -160,7 +160,7 @@ func RunConcurrent(t *testing.T, eng Engine) {
 		}
 	})
 
-	t.Run("two writers of one set race: the store's compare lets exactly one chain win", func(t *testing.T) {
+	t.Run("two writers of one set race on one read: the store's condition lets exactly one chain win", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		const per = 60
@@ -180,19 +180,19 @@ func RunConcurrent(t *testing.T, eng Engine) {
 					return
 				}
 				for k := 0; k < per; k++ {
-					cur, _, err := w.Pointer(Pointer)
+					cur, err := ReadTip(w, StreamTip)
 					if err != nil {
 						errs <- err
 						return
 					}
 					next := RawCID([]byte(fmt.Sprint(g, "/", k)))
-					err = move(w, Pointer, next, cur, []byte(fmt.Sprint(g, "/", k)))
+					err = moveFrom(w, StreamTip, next, cur, []byte(fmt.Sprint(g, "/", k)))
 					switch {
 					case err == nil:
 						mu.Lock()
-						wins = append(wins, win{string(cur), string(next)})
+						wins = append(wins, win{string(cur.CID), string(next)})
 						mu.Unlock()
-					case errors.Is(err, store.ErrPointerMoved):
+					case errors.Is(err, store.ErrRefused):
 						moved.Add(1)
 					default:
 						errs <- err
@@ -206,7 +206,7 @@ func RunConcurrent(t *testing.T, eng Engine) {
 		for err := range errs {
 			t.Fatal(err)
 		}
-		// Every win moved from the previous winner's value: one chain from "absent" to the pointer.
+		// Every win moved from the previous winner's value: one chain from "absent" to the tip.
 		from := map[string]string{}
 		for _, x := range wins {
 			if _, dup := from[x.from]; dup {
@@ -225,9 +225,9 @@ func RunConcurrent(t *testing.T, eng Engine) {
 		if n != len(wins) {
 			t.Fatalf("the winners do not form one chain: %d of %d", n, len(wins))
 		}
-		wantPtr(t, writer(t, e, "a"), Pointer, []byte(at))
-		wantViewPtr(t, e, "a", []byte(at))
-		t.Logf("%d moves won, %d refused ErrPointerMoved", len(wins), moved.Load())
+		wantTip(t, writer(t, e, "a"), StreamTip, []byte(at))
+		wantViewTip(t, e, "a", []byte(at))
+		t.Logf("%d moves won, %d refused (ErrRefused, own)", len(wins), moved.Load())
 	})
 
 	t.Run("records from many goroutines", func(t *testing.T) {

@@ -63,7 +63,7 @@ func TestTxstatusAndOverlay(t *testing.T) {
 			if n := rows(t, p, "ov1"); n != 20 {
 				t.Errorf("overlay: %d rows", n)
 			}
-			// made: its set's `log` pointer; nothing of the host's written
+			// made: its set's first step; nothing of the host's written
 			if made, err := m.Made("ov1"); err != nil || !made {
 				t.Fatal(made, err)
 			}
@@ -136,7 +136,7 @@ func TestInsideEntry(t *testing.T) {
 	}
 }
 
-// Refusals by the kernel leave nothing: no pointer, nothing put into the set: not made.
+// Refusals by the kernel leave nothing: no step, nothing put into the set: not made.
 func TestRefusals(t *testing.T) {
 	eachStore(t, func(t *testing.T, base store.Engine) {
 		s := newSpy(base)
@@ -288,7 +288,7 @@ func TestFailedBoot(t *testing.T) {
 				t.Errorf("save %d: %q", n, txt)
 			}
 			if hasState(t, s, h) {
-				t.Errorf("save %d: the set kept a log pointer", n)
+				t.Errorf("save %d: the set kept a step", n)
 			}
 		}
 	})

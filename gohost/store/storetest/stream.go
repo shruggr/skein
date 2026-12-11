@@ -11,12 +11,12 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// A stream of commits in the kernel's PATTERN (index.zig writeState, scheduler.zig commit), without
-// its formats: each step puts its content blocks and its entry block straight to the store
-// (unsynced), then SAVE 1 — one batch with the entry's state record and the `state` pointer moved
-// from the previous state — then the step's processed block (straight), then SAVE 2 — one batch
-// with the processed state record and the pointer moved again. Every block is raw bytes under a
-// CIDv1 raw-codec sha2-256 CID, so a reader checks each one against its CID.
+// A stream of commits in the kernel's PATTERN, without its formats: each step puts its content
+// blocks and its entry block straight to the store (unsynced), then SAVE 1 — one batch with the
+// entry's state record and the stream's tip moved to it from the previous state (MoveTip) — then
+// the step's processed block (straight), then SAVE 2 — one batch with the processed state record and
+// the tip moved again. Every block is raw bytes under a CIDv1 raw-codec sha2-256 CID, so a reader
+// checks each one against its CID.
 //
 //	entry     'E' ‖ n u64 ‖ prev (u8 len ‖ cid) ‖ count u8 ‖ content cids (36 bytes each)
 //	state 1   'S' ‖ '1' ‖ entry cid ‖ cursor u64 (= n: the entry is not processed)
@@ -31,16 +31,66 @@ func RawCID(b []byte) []byte {
 
 const cidLen = 36
 
-// Pointer is the pointer the stream moves (an instance's: the log's tip).
-const Pointer = "log"
+// TIPS (kernel-app stage 4: a set has no pointers; what it holds is its keys, only ever added). The
+// suite's tip named name is the newest key under 't' ‖ name ‖ 0x00 — 't' ‖ name ‖ 0x00 ‖ be64(k),
+// k counting its moves from 1 — its value a CID. MoveTip moves it inside a batch: the next key put,
+// and the read of the newest it moves from held as the batch's own condition (store.Conditional
+// Hold, Range.Own): a tip another batch moved first refuses the batch (store.ErrRefused,
+// Refused.Own) and nothing of it is written. Tips are no facts (no 'v' key): they take no save
+// number.
 
-// At: the stream's pointer as the view's snapshot holds it (nil: none).
-func At(v store.View) ([]byte, error) {
-	p, ok, err := v.Pointer(Pointer)
-	if err != nil || !ok {
-		return nil, err
+// StreamTip: the tip the stream moves.
+const StreamTip = "stream"
+
+// Tip: a tip as read: its newest key (nil: none) and its CID.
+type Tip struct{ Key, CID []byte }
+
+func tipRange(name string) (lo, hi []byte) {
+	lo = append(append([]byte{'t'}, name...), 0)
+	return lo, append(append([]byte{'t'}, name...), 1)
+}
+
+// ReadTip: tip name as s holds it, committed (a view: at its snapshot).
+func ReadTip(s store.Store, name string) (Tip, error) {
+	lo, hi := tipRange(name)
+	kvs, err := s.Keys(lo, hi, 1, true)
+	if err != nil || len(kvs) == 0 {
+		return Tip{}, err
 	}
-	return p, nil
+	return Tip{Key: kvs[0].Key, CID: kvs[0].Value}, nil
+}
+
+// next: the key the move after t puts.
+func (t Tip) next(name string) []byte {
+	lo, _ := tipRange(name)
+	k := uint64(1)
+	if t.Key != nil {
+		k = binary.BigEndian.Uint64(t.Key[len(lo):]) + 1
+	}
+	return append(lo, u64(k)...)
+}
+
+// MoveTip: inside w's open batch, tip name moved to cid from `from` (as read; Tip{}: none yet).
+func MoveTip(w store.Store, name string, cid []byte, from Tip) error {
+	lo, hi := tipRange(name)
+	r := store.Range{Own: true, Lo: lo, Hi: hi, Limit: 1, Reverse: true}
+	if from.Key != nil {
+		r.Got = [][]byte{append([]byte(nil), from.Key...)}
+	}
+	if err := w.PutKey(from.next(name), cid); err != nil {
+		return err
+	}
+	c, ok := w.(store.Conditional)
+	if !ok {
+		return errors.New("storetest: the writer holds no conditions")
+	}
+	return c.Hold(r)
+}
+
+// At: the stream's tip as the view's snapshot holds it (nil: none).
+func At(v store.View) ([]byte, error) {
+	t, err := ReadTip(v, StreamTip)
+	return t.CID, err
 }
 
 // Stream: one set's stream in one process.
@@ -48,7 +98,8 @@ type Stream struct {
 	S     store.Store
 	n     uint64 // the next entry's number
 	tip   []byte // the last entry's CID
-	State []byte // the pointer as this stream last moved it (nil: none)
+	State []byte // the stream's tip as this stream last moved it (nil: none)
+	at    Tip    // the same, as MoveTip moves from
 	rng   *rand.Rand
 }
 
@@ -71,15 +122,15 @@ func (w *Stream) randBytes(min, spread int) []byte {
 // A state left after save 1 is completed (its save 2) first.
 func NewStream(s store.Store, r store.Store, seed uint64) (*Stream, error) {
 	w := &Stream{S: s, rng: rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))}
-	p, ok, err := r.Pointer(Pointer)
-	if err != nil || !ok {
+	at, err := ReadTip(r, StreamTip)
+	if err != nil || at.Key == nil {
 		return w, err
 	}
-	st, err := Verify(r, p)
+	st, err := Verify(r, at.CID)
 	if err != nil {
 		return nil, fmt.Errorf("resume: %w", err)
 	}
-	w.State, w.tip, w.n = p, st.Entry, st.N+1
+	w.State, w.at, w.tip, w.n = at.CID, at, st.Entry, st.N+1
 	if st.Kind == '1' {
 		if _, err := w.Save2(st.N); err != nil {
 			return nil, err
@@ -123,7 +174,7 @@ func state2(entry []byte, n uint64, processed []byte) []byte {
 	return append(append(append([]byte{'S', '2'}, entry...), u64(n+1)...), processed...)
 }
 
-// commit: one save — the state record and the pointer moved from w.State, in one batch.
+// commit: one save — the state record and the tip moved from w.State, in one batch.
 func (w *Stream) commit(rec []byte) ([]byte, error) {
 	if err := w.S.Begin(); err != nil {
 		return nil, err
@@ -133,14 +184,14 @@ func (w *Stream) commit(rec []byte) ([]byte, error) {
 		w.S.Rollback()
 		return nil, err
 	}
-	if err := w.S.SetPointer(Pointer, sc, w.State); err != nil {
+	if err := MoveTip(w.S, StreamTip, sc, w.at); err != nil {
 		w.S.Rollback()
 		return nil, err
 	}
 	if err := w.S.Commit(); err != nil {
 		return nil, err
 	}
-	w.State = sc
+	w.State, w.at = sc, Tip{Key: w.at.next(StreamTip), CID: sc}
 	return sc, nil
 }
 
@@ -184,7 +235,7 @@ func (w *Stream) Step() error {
 	return err
 }
 
-// Verified: what a state pointer reaches.
+// Verified: what a state tip reaches.
 type Verified struct {
 	Kind  byte   // '1' or '2'
 	Entry []byte // the tip entry

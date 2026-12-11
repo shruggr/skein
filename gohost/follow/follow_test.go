@@ -23,8 +23,8 @@ import (
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/due"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/fuelwasm"
+	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
@@ -42,7 +42,9 @@ var (
 )
 
 func engine(t testing.TB) *kernel.Engine {
-	engOnce.Do(func() { eng, engErr = kernel.NewEngine(enginetest.Backends()[0].New(), kernelwasm.Bytes(), fuelwasm.Bytes()) })
+	engOnce.Do(func() {
+		eng, engErr = kernel.NewEngine(enginetest.Backends()[0].New(), kernelwasm.Bytes(), fuelwasm.Bytes())
+	})
 	if engErr != nil {
 		t.Fatal(engErr)
 	}
@@ -421,7 +423,8 @@ func TestRoutesFold(t *testing.T) {
 	})
 }
 
-// state: set h's statements under name, in order (each a version; its record a block of the batch).
+// state: set h's statements under name, in order (each a version; its record a block of the batch),
+// and a settled step's `kernel/step` key (the set holds an instance: store.Made).
 func state(t *testing.T, s store.Engine, h, name string, recs ...map[string]any) {
 	t.Helper()
 	w, err := s.Writer(h)
@@ -443,13 +446,13 @@ func state(t *testing.T, s store.Engine, h, name string, recs ...map[string]any)
 			t.Fatal(err)
 		}
 	}
-	tip := []byte("tip of " + h)
-	hs, _ := mh.Sum(tip, mh.SHA2_256, -1)
+	step := []byte("a step of " + h)
+	hs, _ := mh.Sum(step, mh.SHA2_256, -1)
 	tc := cid.NewCidV1(cid.Raw, hs)
-	if err := w.Put(tc.Bytes(), tip); err != nil {
+	if err := w.Put(tc.Bytes(), step); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.SetPointer("log", tc.Bytes(), nil); err != nil {
+	if err := w.PutKey(append(store.FactPrefix(store.StepFact, true), binary.BigEndian.AppendUint64(nil, uint64(len(recs)))...), dagcbor.MustEncode(tc)); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.Commit(); err != nil {
@@ -700,8 +703,8 @@ func TestDeliveryTakesEveryVersionInOrder(t *testing.T) {
 
 // ------------------------------------------------------------------ plan-host-events.md stage 3
 
-// failing: a store whose writers' pointer-moving commits of one set fail while armed: `skip` of them
-// pass first, then `fail` fail (a COMMIT's write 1 records the entry, its write 2 the processing).
+// failing: a store whose writers' batch commits of one set fail while armed: `skip` of them pass
+// first, then `fail` fail (a COMMIT's write records its admitting step, its due write the processing).
 type failing struct {
 	store.Engine
 	mu         sync.Mutex
@@ -725,18 +728,17 @@ func (e *failing) Writer(set string) (store.Store, error) {
 
 type failingStore struct {
 	store.Store
-	e      *failing
-	set    string
-	moving bool
+	e     *failing
+	set   string
+	batch bool
 }
 
-// Begin: every batch is a write (stage S2: write 2 moves no pointer; its guard is the latest
-// kernel/step, held) — each is counted at its commit.
-func (s *failingStore) Begin() error { s.moving = true; return s.Store.Begin() }
+// Begin: every batch is a write — each is counted at its commit (a Commit with no batch is none).
+func (s *failingStore) Begin() error { s.batch = true; return s.Store.Begin() }
 
 func (s *failingStore) Commit() error {
-	if s.moving {
-		s.moving = false
+	if s.batch {
+		s.batch = false
 		s.e.mu.Lock()
 		fail := false
 		if s.e.set == s.set {

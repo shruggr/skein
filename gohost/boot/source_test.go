@@ -113,7 +113,7 @@ func TestSource(t *testing.T) {
 	if ok, _ := s.Has(other.Bytes()); ok {
 		t.Error("has other")
 	}
-	for name, err := range map[string]error{"Put": s.Put(c.Bytes(), nil), "Begin": s.Begin(), "Rollback": s.Rollback(), "SetPointer": s.SetPointer("log", c.Bytes(), nil), "Commit": s.Commit()} {
+	for name, err := range map[string]error{"Put": s.Put(c.Bytes(), nil), "Begin": s.Begin(), "Rollback": s.Rollback(), "Commit": s.Commit()} {
 		if !errors.Is(err, ErrReadOnly) {
 			t.Errorf("%s: %v", name, err)
 		}

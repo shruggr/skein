@@ -44,14 +44,14 @@ func absent(k string) store.Cond          { return store.Cond{Key: []byte(k), Ab
 func holds(k, v string) store.Cond        { return store.Cond{Key: []byte(k), Want: []byte(v)} }
 func blockKV(s string) (store.KV, []byte) { c, d := blk(s); return store.KV{Key: c, Value: d}, c }
 
-// entry: a set batch moving the stream pointer to a new block (expected: the old tip), with a chain
+// entry: a set batch moving the stream's tip to a new block (from `from`, as read), with a chain
 // part; the commit's answer.
-func entry(t testing.TB, w store.Store, tip, expected []byte, body string, p store.ChainPart) ([]byte, error) {
+func entry(t testing.TB, w store.Store, from Tip, body string, p store.ChainPart) ([]byte, error) {
 	t.Helper()
 	c, d := blk(body)
 	must(t, w.Begin())
 	must(t, w.Put(c, d))
-	must(t, w.SetPointer(Pointer, c, expected))
+	must(t, MoveTip(w, StreamTip, c, from))
 	must(t, chainer(t, w).Chain(p))
 	return c, w.Commit()
 }
@@ -70,10 +70,10 @@ func runChain(t *testing.T, eng Engine) {
 		defer e.Close()
 		w := writer(t, e, "a")
 		b, bc := blockKV("a raw tx")
-		tip, err := entry(t, w, nil, nil, "entry one", store.ChainPart{
+		tip, err := entry(t, w, Tip{}, "entry one", store.ChainPart{
 			Conds: []store.Cond{absent("out/1")}, Puts: []store.KV{kv("out/1", "spent by t1")}, Blocks: []store.KV{b}})
 		must(t, err)
-		wantViewPtr(t, e, "a", tip)
+		wantViewTip(t, e, "a", tip)
 		wantChainKey(t, e, "out/1", []byte("spent by t1"))
 		cv := chainView(t, e)
 		defer cv.Close()
@@ -90,12 +90,12 @@ func runChain(t *testing.T, eng Engine) {
 		must(t, e.ChainCommit(store.ChainPart{Puts: []store.KV{kv("out/1", "spent by t0")}}))
 		w := writer(t, e, "a")
 		b, bc := blockKV("a second raw tx")
-		_, err := entry(t, w, nil, nil, "entry lost", store.ChainPart{
+		_, err := entry(t, w, Tip{}, "entry lost", store.ChainPart{
 			Conds:  []store.Cond{absent("out/2"), absent("out/1")},
 			Puts:   []store.KV{kv("out/1", "spent by t1"), kv("out/2", "spent by t1")},
 			Blocks: []store.KV{b}})
 		wantRefused(t, err, "out/1")
-		wantViewPtr(t, e, "a", nil)
+		wantViewTip(t, e, "a", nil)
 		cl, _ := blk("entry lost")
 		wantGet(t, writer(t, e, "a"), cl, nil)
 		wantChainKey(t, e, "out/1", []byte("spent by t0"))
@@ -119,19 +119,19 @@ func runChain(t *testing.T, eng Engine) {
 		wantChainKey(t, e, "claim", []byte("t1"))
 	})
 
-	t.Run("chain: the pointer is compared first; a moved pointer is not a chain refusal", func(t *testing.T) {
+	t.Run("chain: the writer's own reads are checked first; a changed one is refused as its own, not by the chain", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		w := writer(t, e, "a")
-		tip, err := entry(t, w, nil, nil, "first", store.ChainPart{})
+		tip, err := entry(t, w, Tip{}, "first", store.ChainPart{})
 		must(t, err)
-		_, err = entry(t, w, nil, nil, "second", store.ChainPart{Conds: []store.Cond{holds("never", "x")}})
-		if !errors.Is(err, store.ErrPointerMoved) || errors.Is(err, store.ErrRefused) {
-			t.Fatalf("commit: %v, want ErrPointerMoved", err)
-		}
-		_, err = entry(t, w, tip, tip, "third", store.ChainPart{Conds: []store.Cond{holds("never", "x")}})
+		_, err = entry(t, w, Tip{}, "second", store.ChainPart{Conds: []store.Cond{holds("never", "x")}})
+		wantOwnRefused(t, err)
+		from, err := ReadTip(w, StreamTip)
+		must(t, err)
+		_, err = entry(t, w, from, "third", store.ChainPart{Conds: []store.Cond{holds("never", "x")}})
 		wantRefused(t, err, "never")
-		wantViewPtr(t, e, "a", tip)
+		wantViewTip(t, e, "a", tip)
 	})
 
 	t.Run("chain: a part deletes a key under a condition on it, alone or with an entry", func(t *testing.T) {
@@ -148,7 +148,7 @@ func runChain(t *testing.T, eng Engine) {
 		// A deleted key is absent for the next condition; a delete of an absent key is nothing.
 		must(t, e.ChainCommit(store.ChainPart{Conds: []store.Cond{absent("note/1")}, Dels: [][]byte{[]byte("note/1")}}))
 		w := writer(t, e, "a")
-		_, err = entry(t, w, nil, nil, "entry with a delete", store.ChainPart{Conds: []store.Cond{holds("note/2", "owed")}, Dels: [][]byte{[]byte("note/2")}})
+		_, err = entry(t, w, Tip{}, "entry with a delete", store.ChainPart{Conds: []store.Cond{holds("note/2", "owed")}, Dels: [][]byte{[]byte("note/2")}})
 		must(t, err)
 		wantChainKey(t, e, "note/2", nil)
 		v := chainView(t, e)
@@ -194,14 +194,11 @@ func runChain(t *testing.T, eng Engine) {
 		wantChainKey(t, e, "v/a\x00\x03", []byte("4"))
 		for what, err := range map[string]error{
 			"Put": v.Put([]byte("c"), []byte("d")), "Begin": v.Begin(), "Commit": v.Commit(),
-			"SetPointer": v.SetPointer("p", []byte("c"), nil), "PutKey": v.PutKey([]byte("k"), []byte("v")),
+			"PutKey": v.PutKey([]byte("k"), []byte("v")),
 		} {
 			if !errors.Is(err, store.ErrReadOnly) {
 				t.Fatalf("%s through a chain view: %v", what, err)
 			}
-		}
-		if _, ok, err := v.Pointer("log"); ok || err != nil {
-			t.Fatalf("a chain view's pointer: %v %v", ok, err)
 		}
 		// The chain's keys are not a set's, nor a set's the chain's.
 		w := writer(t, e, "a")
@@ -256,13 +253,13 @@ func runChainConcurrent(t *testing.T, eng Engine) {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					set := fmt.Sprintf("s%d", c%4) // two claimants per set: some race the pointer too
+					set := fmt.Sprintf("s%d", c%4) // two claimants per set: some race the tip too
 					w, err := e.Writer(set)
 					if err != nil {
 						errs <- err
 						return
 					}
-					tip, _, err := w.Pointer(Pointer)
+					tip, err := ReadTip(w, StreamTip)
 					if err != nil {
 						errs <- err
 						return
@@ -271,13 +268,13 @@ func runChainConcurrent(t *testing.T, eng Engine) {
 					<-start
 					must(t, w.Begin())
 					must(t, w.Put(RawCID(body), body))
-					must(t, w.SetPointer(Pointer, RawCID(body), tip))
+					must(t, MoveTip(w, StreamTip, RawCID(body), tip))
 					must(t, w.(store.Conditional).Chain(store.ChainPart{Conds: []store.Cond{{Key: []byte(key), Absent: true}},
 						Puts: []store.KV{{Key: []byte(key), Value: body}}}))
 					switch err := w.Commit(); {
 					case err == nil:
 						won.Add(1)
-					case errors.Is(err, store.ErrRefused), errors.Is(err, store.ErrPointerMoved):
+					case errors.Is(err, store.ErrRefused):
 					default:
 						errs <- err
 					}
@@ -303,10 +300,10 @@ func runChainConcurrent(t *testing.T, eng Engine) {
 			found := false
 			for s := 0; s < 4; s++ {
 				sv := view(t, e, fmt.Sprintf("s%d", s))
-				p, _, err := sv.Pointer(Pointer)
+				p, err := ReadTip(sv, StreamTip)
 				sv.Close()
 				must(t, err)
-				found = found || bytes.Equal(p, RawCID(body))
+				found = found || bytes.Equal(p.CID, RawCID(body))
 			}
 			if !found {
 				t.Fatalf("round %d: the winning claim's entry is no set's tip", r)

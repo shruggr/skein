@@ -7,7 +7,7 @@ import (
 	"github.com/shruggr/skein/gohost/store/storetest"
 )
 
-// A batch carrying a chain part is always synced, even with no pointer move and no key change
+// A batch carrying a chain part is always synced, even with no key change
 // (plan-chain-slice-go.md A3); a refused one is not.
 func TestChainPartIsSynced(t *testing.T) {
 	e, n, done := syncCounting(t)

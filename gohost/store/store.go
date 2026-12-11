@@ -1,38 +1,30 @@
 // Package store is the Go host's storage (step1-plan.md A2, wp/H2-plan.md): one database per
 // install, shared by every instance. Blocks are named by their content and stored once; a SET (one
-// per instance, its handle) lists the blocks it holds, has named pointers — an instance's `log` (the
-// log's tip) and the signer's recorded answers (`signer/…`) — and ordered index keys. The kernel does
-// the storage work itself (its log entries are blocks; its index is the set's keys) over the
-// skein_store imports (kernel-zig/src/wasm_store.zig); a Store is one store id those
-// imports reach.
+// per instance, its handle) lists the blocks it holds and has ordered index keys. The kernel does
+// the storage work itself (its records are blocks; its facts and index are the set's keys) over the
+// skein_store imports (kernel-zig/src/wasm_store.zig); a Store is one store id those imports reach.
+// An instance is its settled steps (Made: a `kernel/step` key); nothing else marks it.
 //
-// A store id (a Writer or a View of a set) reads the set's own blocks, pointers and keys only; a
-// writer writes the set's. Another set, or the chain area, is read through a view of its own
-// (Source).
-
-// Pointers are always the set's own. A writer's Pointer answers its open batch, else the set's
-// committed value.
-//
-// A pointer moves only inside a batch, "from expected to cid only if it is still expected": the
-// compare and the write are made atomic by the store's own lock per set, so two writers of one set
-// cannot both win. A stale expected → ErrPointerMoved, and nothing of that batch is written.
+// A store id (a Writer or a View of a set) reads the set's own blocks and keys only; a writer writes
+// the set's. Another set, or the chain area, is read through a view of its own (Source).
 //
 // The index operations (plan-facts-index R-b): each set also has ordered KEYS of its own (the
 // kernel's index), read by Key and Keys and written by PutKey. Reads read
 // the committed keys (a view: at its snapshot), never the open batch; writes go into the open batch
 // (outside one: ErrNoBatch) and land with it, all or nothing.
 //
-// A view reads its pointers and keys from one snapshot of the engine, taken at its first pointer or
-// key read and released by Close; blocks need none (they never change). It reads the database as it
+// A view reads its keys from one snapshot of the engine, taken at its first key read and released by
+// Close; blocks need none (they never change). It reads the database as it
 // is: a write it sees may not be synced yet. A write whose sync fails fails every later write (the
 // engine's log is one, in order), so nothing is ever written on top of a write that was lost.
 //
 // Host records (the broadcaster's queue, a product's markers and the like) live in the same database
-// under keys whose first byte is none of the block, member, pointer, key, chain and save index tags.
+// under keys whose first byte is none of the block, member, key, chain and save index tags, nor the
+// retired pointer tag (CheckRecordKey).
 //
 // THE CHAIN AREA (plan-chain-slice-go.md A2-A7; design-agreed-2026-12-05 sections 2, 3): one more
 // space beside the sets, owned by the host's chain service. It holds blocks (its own membership) and
-// ordered keys, like a set, and no pointers. It is written only with a ChainPart: either added to a
+// ordered keys, like a set. It is written only with a ChainPart: either added to a
 // set writer's open batch (Conditional.Chain: "commit these writes if these keys still hold these
 // values", the instance's entry and the chain part in ONE synced write) or on its own
 // (Engine.ChainCommit). A condition that no longer holds refuses the whole write with an error that
@@ -80,17 +72,14 @@ import (
 )
 
 var (
-	// ErrPointerMoved: a pointer the batch moves no longer holds its expected value; nothing of the
-	// batch was written (the kernel's commit import answers -2).
-	ErrPointerMoved = errors.New("store: a pointer moved")
 	// ErrReadOnly: a write through a view.
 	ErrReadOnly = errors.New("store: a view writes nothing")
-	// ErrNoBatch: SetPointer or a key write outside Begin … Commit.
+	// ErrNoBatch: a key write, a condition or a step outside Begin … Commit.
 	ErrNoBatch = errors.New("store: no batch is open")
 	// ErrBadName: a set name that is empty or holds a 0x00 byte.
 	ErrBadName = errors.New("store: a set name is not empty and holds no 0x00 byte")
-	// ErrNotRecord: a host record key that is empty or starts with a block, member, pointer, key,
-	// chain or save index tag.
+	// ErrNotRecord: a host record key that is empty or starts with a block, member, key, chain or
+	// save index tag, or the retired pointer tag.
 	ErrNotRecord = errors.New("store: not a host record key")
 	// ErrRefused: a condition no longer holds — a chain condition, or a read of another source
 	// (Range); nothing of the batch was written (the kernel's commit import answers -3). The error is
@@ -216,10 +205,10 @@ func KeyRange(source string, k []byte, ok bool) Range {
 // Conditional is a set writer whose open batch can carry conditions — the chain's part and reads (its
 // own, of other sources) — and the step it settles (step.go). Its Commit takes the commit lock of the
 // writer's own set, then its holds (the package comment's FACTS: one per fact, sorted, each once; the
-// step's facts exclusive), checks its pointers, then every Range (read again from the committed
+// step's facts exclusive), then checks every Range (read again from the committed
 // state: its keys), then every chain condition, then SETTLES the step (Settle, after the newest
 // committed `kernel/step`), and writes the set's writes, the settled step and the chain part in one
-// synced write, or nothing (ErrPointerMoved, ErrRefused or ErrNotOneFact).
+// synced write, or nothing (ErrRefused or ErrNotOneFact).
 type Conditional interface {
 	// Chain adds p to the open batch (outside one: ErrNoBatch); called again, the parts add up.
 	Chain(p ChainPart) error
@@ -262,17 +251,12 @@ type Store interface {
 	// Put: the block (its bytes stored once per database; a CID already stored keeps its bytes) and
 	// the set's membership. Inside a batch it is buffered; outside it is written at once, unsynced.
 	Put(cid, data []byte) error
-	// Pointer: a writer's open batch first, then the committed value; a view's at its snapshot.
-	Pointer(name string) (cid []byte, ok bool, err error)
 	// Begin opens a batch (an open one is dropped).
 	Begin() error
 	// Rollback drops the open batch (none: nothing happens).
 	Rollback() error
-	// SetPointer records a move of `name` to cid inside the open batch, to be made only if the
-	// pointer still holds expected when the batch commits; expected nil or empty: it must not exist.
-	SetPointer(name string, cid, expected []byte) error
-	// Commit writes the whole batch or nothing: nil; ErrPointerMoved; another error. Synced when a
-	// pointer moves or a key changes, unsynced otherwise. No batch, or an empty one: nil.
+	// Commit writes the whole batch or nothing: nil, or an error. Synced when a key changes,
+	// unsynced otherwise. No batch, or an empty one: nil.
 	Commit() error
 
 	// Key: the set's index key k as committed (a view: at its snapshot); never the open batch.
@@ -284,7 +268,7 @@ type Store interface {
 	PutKey(k, v []byte) error
 }
 
-// View is a read-only store id whose pointers and keys stay at one snapshot of its set.
+// View is a read-only store id whose keys stay at one snapshot of its set.
 type View interface {
 	Store
 	// Close releases the view's snapshot (if it took one). The view is not used after.
@@ -298,7 +282,7 @@ type KV struct{ Key, Value []byte }
 type Engine interface {
 	// Writer: a writer of set (costs nothing).
 	Writer(set string) (Store, error)
-	// View: a view of set (its snapshot taken at its first pointer or key read).
+	// View: a view of set (its snapshot taken at its first key read).
 	View(set string) (View, error)
 	// Record: a host record's committed value.
 	Record(key []byte) (value []byte, ok bool, err error)
@@ -308,11 +292,11 @@ type Engine interface {
 	DeleteRecords(keys ...[]byte) error
 	// ScanRecords calls fn for every host record whose key starts with prefix, in key order.
 	ScanRecords(prefix []byte, fn func(key, value []byte) error) error
-	// DeleteSet removes the set's memberships, pointers and keys (block bytes stay: nothing collects
+	// DeleteSet removes the set's memberships and keys (block bytes stay: nothing collects
 	// unreferenced blocks in step 1): a scratch set, or a removed instance's.
 	DeleteSet(set string) error
 	// ChainView: a read-only view of the chain area: its keys, and the blocks it holds, at one
-	// snapshot of the database as it is (taken at its first read). No pointers.
+	// snapshot of the database as it is (taken at its first read).
 	ChainView() (View, error)
 	// ChainCommit writes p to the chain area alone, in one synced write, if every condition holds;
 	// else ErrRefused (a *Refused) and nothing.
@@ -374,8 +358,10 @@ func CheckName(set string) error {
 	return nil
 }
 
-// CheckRecordKey: a host record key is not empty and does not start with 'b', 'm', 'p', 'x', 'c'
-// (the chain area), 'n' or 'w' (the save index's entries and name keys).
+// CheckRecordKey: a host record key is not empty and does not start with 'b', 'm', 'x', 'c' (the
+// chain area), 'n' or 'w' (the save index's entries and name keys), or 'p': the retired pointer tag
+// (kernel-app stage 4), kept reserved because databases written before still hold 'p' keys, which
+// nothing reads.
 func CheckRecordKey(key []byte) error {
 	if len(key) == 0 {
 		return ErrNotRecord

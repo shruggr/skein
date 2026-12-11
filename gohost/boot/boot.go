@@ -9,8 +9,8 @@
 // kernel does all of that and its refusal is passed on as given.
 //
 // What a made instance leaves: the kernel's write to the set named by the handle, ONE write (rolled
-// back whole when the boot fails), its `log` pointer among it: a set with a `log` pointer is a made
-// instance (Made), and there is no half-made one. The host writes nothing of its own: which instances
+// back whole when the boot fails), its first step settled in it: a set with a settled step is a made
+// instance (Made, store.Made), and there is no half-made one. The host writes nothing of its own: which instances
 // run is the host's (the stock host's from its host instance's facts; a product's from its program).
 package boot
 
@@ -36,7 +36,7 @@ import (
 )
 
 var (
-	// ErrExists: the handle already names an instance (its set has a `log` pointer: Made).
+	// ErrExists: the handle already names an instance (its set has a settled step: Made).
 	ErrExists = errors.New("boot: the instance exists")
 	// ErrNoInstance: the handle names no instance here (not Made): the host's stop and start of an
 	// instance (BUILD-host H5) answer it.

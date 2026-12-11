@@ -10,12 +10,12 @@ package host
 //   running   the instance made when it is not (from the configured image the fact names, Config.Images,
 //             born with root = the fact's root: the key that signed the create), run (stopped.go)
 //   stopped   made when it is not; not run
-//   removed   not run; its set deleted (memberships, pointers, keys); the handle free. Block bytes
+//   removed   not run; its set deleted (memberships, keys); the handle free. Block bytes
 //             stay (no collector).
 //
 // The facts are the list: the host keeps no record of its own (which instances run is in memory,
 // stopped.go). Every action is a function of the latest fact and whether the handle is made (its
-// set's `log` pointer: the boot's one write), so it is done at most once and again only when undone:
+// set's first step: the boot's one write, store.Made), so it is done at most once and again only when undone:
 // the start reads the facts WHOLE (after the host instance runs, before any other instance does) and
 // applies them; after the start, the hosting is a live service of the host's tool (gohost/tell, plan
 // 5.4): told a save of the host instance's `host/instance/<handle>` fact, a loop applies that handle's
@@ -329,7 +329,7 @@ func (h *Host) hostingPass(ctx context.Context) bool {
 	return ok
 }
 
-// removeInstance: handle not run, its set deleted (its memberships, pointers and keys) on its queue,
+// removeInstance: handle not run, its set deleted (its memberships and keys) on its queue,
 // after every job queued before it; its handle free. Block bytes stay. The services told it stopped
 // when it was running, and what they kept for it dropped (tell.Tool.Removed). A handle that is no
 // instance here: nothing.

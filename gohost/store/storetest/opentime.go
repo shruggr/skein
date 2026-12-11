@@ -35,7 +35,7 @@ func (x timing) String() string {
 	return fmt.Sprintf("open %v, first read +%v, first commit +%v (total %v)", x.open.Round(time.Microsecond), x.read.Round(time.Microsecond), x.commit.Round(time.Microsecond), x.total().Round(time.Microsecond))
 }
 
-// timeOpen: open the engine, read `probe` through a view of `name`, commit one block and a pointer.
+// timeOpen: open the engine, read `probe` through a view of `name`, commit one block and a tip move.
 func timeOpen(t testing.TB, eng Engine, dir, name string, probe []byte) timing {
 	t.Helper()
 	var x timing
@@ -55,9 +55,7 @@ func timeOpen(t testing.TB, eng Engine, dir, name string, probe []byte) timing {
 	w, err := e.Writer(name)
 	must(t, err)
 	b := []byte(fmt.Sprint("first commit ", time.Now().UnixNano()))
-	prev, _, err := w.Pointer("first")
-	must(t, err)
-	must(t, move(w, "first", RawCID(b), prev, b))
+	must(t, move(w, "first", RawCID(b), b))
 	x.commit = time.Since(t2)
 	return x
 }
@@ -137,7 +135,8 @@ func generate(t *testing.T, eng Engine, dir string) []byte {
 	must(t, err)
 	t0 := time.Now()
 	rng := rand.New(rand.NewPCG(42, 42))
-	var probe, prev []byte
+	var probe []byte
+	var prev Tip
 	for i := 0; i < LargeBlocks; {
 		must(t, w.Begin())
 		for k := 0; k < 2000 && i < LargeBlocks; k, i = k+1, i+1 {
@@ -153,9 +152,10 @@ func generate(t *testing.T, eng Engine, dir string) []byte {
 		}
 		g := []byte(fmt.Sprint("gen ", i))
 		must(t, w.Put(RawCID(g), g))
-		must(t, w.SetPointer("gen", RawCID(g), prev))
+		must(t, MoveTip(w, "gen", RawCID(g), prev))
 		must(t, w.Commit())
-		prev = RawCID(g)
+		prev, err = ReadTip(w, "gen")
+		must(t, err)
 	}
 	must(t, e.PutRecords(store.KV{Key: []byte("Tprobe"), Value: probe}, store.KV{Key: []byte("Tgenerated"), Value: []byte(fmt.Sprint(LargeBlocks))}))
 	t.Logf("generated the large set: %d blocks in %v (%s)", LargeBlocks, time.Since(t0).Round(time.Millisecond), size(dir))

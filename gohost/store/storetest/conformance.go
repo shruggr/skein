@@ -67,31 +67,41 @@ func wantGet(t testing.TB, s store.Store, cid, want []byte) {
 	}
 }
 
-func wantPtr(t testing.TB, s store.Store, name string, want []byte) {
+// wantTip: tip name as s holds it committed (a view: at its snapshot) is want (nil: none).
+func wantTip(t testing.TB, s store.Store, name string, want []byte) {
 	t.Helper()
-	got, ok, err := s.Pointer(name)
+	got, err := ReadTip(s, name)
 	must(t, err)
 	if want == nil {
-		if ok {
-			t.Fatalf("Pointer %s: %x, want absent", name, got)
+		if got.Key != nil {
+			t.Fatalf("tip %s: %x, want none", name, got.CID)
 		}
 		return
 	}
-	if !ok || !bytes.Equal(got, want) {
-		t.Fatalf("Pointer %s: %x %v, want %x", name, got, ok, want)
+	if !bytes.Equal(got.CID, want) {
+		t.Fatalf("tip %s: %x, want %x", name, got.CID, want)
 	}
 }
 
-// move: one batch moving name from expected to cid, with blocks put in it.
-// wantViewPtr: a new view of set reads the stream's pointer as want (nil: absent); closed after.
-func wantViewPtr(t testing.TB, e store.Engine, set string, want []byte) {
+// wantViewTip: a new view of set reads the stream's tip as want (nil: none); closed after.
+func wantViewTip(t testing.TB, e store.Engine, set string, want []byte) {
 	t.Helper()
 	v := view(t, e, set)
 	defer v.Close()
-	wantPtr(t, v, Pointer, want)
+	wantTip(t, v, StreamTip, want)
 }
 
-func move(s store.Store, name string, cid, expected []byte, blocks ...[]byte) error {
+// move: one batch moving tip name to cid from the tip s holds committed now, with blocks put in it.
+func move(s store.Store, name string, cid []byte, blocks ...[]byte) error {
+	from, err := ReadTip(s, name)
+	if err != nil {
+		return err
+	}
+	return moveFrom(s, name, cid, from, blocks...)
+}
+
+// moveFrom: one batch moving tip name to cid from `from` (as read earlier), with blocks put in it.
+func moveFrom(s store.Store, name string, cid []byte, from Tip, blocks ...[]byte) error {
 	if err := s.Begin(); err != nil {
 		return err
 	}
@@ -101,7 +111,7 @@ func move(s store.Store, name string, cid, expected []byte, blocks ...[]byte) er
 			return err
 		}
 	}
-	if err := s.SetPointer(name, cid, expected); err != nil {
+	if err := MoveTip(s, name, cid, from); err != nil {
 		s.Rollback()
 		return err
 	}
@@ -118,10 +128,10 @@ func Run(t *testing.T, eng Engine) {
 		defer e.Close()
 		c, _ := blk("x")
 		wantGet(t, writer(t, e, "a"), c, nil)
-		wantPtr(t, writer(t, e, "a"), Pointer, nil)
+		wantTip(t, writer(t, e, "a"), StreamTip, nil)
 		v := view(t, e, "a")
 		defer v.Close()
-		wantPtr(t, v, Pointer, nil)
+		wantTip(t, v, StreamTip, nil)
 	})
 
 	t.Run("put outside a batch is written at once; slices are the caller's", func(t *testing.T) {
@@ -157,7 +167,7 @@ func Run(t *testing.T, eng Engine) {
 		wantGet(t, b, c, d)
 	})
 
-	t.Run("a batch: the writer reads it first, a view sees it at commit, whole", func(t *testing.T) {
+	t.Run("a batch: the writer reads its blocks first, a view sees it at commit, whole", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		s := writer(t, e, "a")
@@ -165,21 +175,23 @@ func Run(t *testing.T, eng Engine) {
 		c2, d2 := blk("b2")
 		p0, _ := blk("p0")
 		p1, _ := blk("p1")
-		must(t, move(s, Pointer, p0, nil))
+		must(t, move(s, StreamTip, p0))
+		from, err := ReadTip(s, StreamTip)
+		must(t, err)
 		must(t, s.Begin())
 		must(t, s.Put(c1, d1))
 		must(t, s.Put(c2, d2))
-		must(t, s.SetPointer(Pointer, p1, p0))
+		must(t, MoveTip(s, StreamTip, p1, from))
 		wantGet(t, s, c1, d1)
-		wantPtr(t, s, Pointer, p1)
+		wantTip(t, s, StreamTip, p0) // keys: as committed, never the open batch
 		v := view(t, e, "a")
 		wantGet(t, v, c1, nil)
-		wantPtr(t, v, Pointer, p0)
+		wantTip(t, v, StreamTip, p0)
 		must(t, s.Commit())
 		v = view(t, e, "a")
 		wantGet(t, v, c1, d1)
 		wantGet(t, v, c2, d2)
-		wantPtr(t, v, Pointer, p1)
+		wantTip(t, v, StreamTip, p1)
 		must(t, s.Commit()) // no batch
 		must(t, s.Begin())
 		must(t, s.Commit()) // an empty batch
@@ -194,10 +206,10 @@ func Run(t *testing.T, eng Engine) {
 		p, _ := blk("p")
 		must(t, s.Begin())
 		must(t, s.Put(c1, d1))
-		must(t, s.SetPointer(Pointer, p, nil))
+		must(t, MoveTip(s, StreamTip, p, Tip{}))
 		must(t, s.Rollback())
 		wantGet(t, s, c1, nil)
-		wantPtr(t, s, Pointer, nil)
+		wantTip(t, s, StreamTip, nil)
 		must(t, s.Begin())
 		must(t, s.Put(c1, d1))
 		must(t, s.Begin())
@@ -209,19 +221,19 @@ func Run(t *testing.T, eng Engine) {
 		wantGet(t, s, c2, d2)
 	})
 
-	t.Run("pointers are per set", func(t *testing.T) {
+	t.Run("keys are per set", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		a := writer(t, e, "a")
 		p1, _ := blk("1")
 		p2, _ := blk("2")
-		must(t, move(a, Pointer, p1, nil))
-		must(t, move(a, "other", p2, nil))
-		must(t, move(a, Pointer, p2, p1))
-		wantPtr(t, a, Pointer, p2)
-		wantPtr(t, a, "other", p2)
-		wantPtr(t, view(t, e, "a"), "other", p2)
-		wantPtr(t, writer(t, e, "b"), Pointer, nil)
+		must(t, move(a, StreamTip, p1))
+		must(t, move(a, "other", p2))
+		must(t, move(a, StreamTip, p2))
+		wantTip(t, a, StreamTip, p2)
+		wantTip(t, a, "other", p2)
+		wantTip(t, view(t, e, "a"), "other", p2)
+		wantTip(t, writer(t, e, "b"), StreamTip, nil)
 	})
 
 	t.Run("a view refuses every write and writes nothing", func(t *testing.T) {
@@ -233,11 +245,10 @@ func Run(t *testing.T, eng Engine) {
 		v := view(t, e, "a")
 		c, d := blk("ro")
 		for name, err := range map[string]error{
-			"Put":        v.Put(c, d),
-			"Begin":      v.Begin(),
-			"SetPointer": v.SetPointer(Pointer, c, nil),
-			"Commit":     v.Commit(),
-			"PutKey":     v.PutKey([]byte("k"), d),
+			"Put":    v.Put(c, d),
+			"Begin":  v.Begin(),
+			"Commit": v.Commit(),
+			"PutKey": v.PutKey([]byte("k"), d),
 		} {
 			if !errors.Is(err, store.ErrReadOnly) {
 				t.Fatalf("a view's %s: %v, want ErrReadOnly", name, err)
@@ -245,7 +256,6 @@ func Run(t *testing.T, eng Engine) {
 		}
 		must(t, v.Rollback())
 		wantGet(t, w, c, nil)
-		wantPtr(t, w, Pointer, nil)
 		wantGet(t, v, c0, d0)
 	})
 
@@ -269,93 +279,6 @@ func Run(t *testing.T, eng Engine) {
 		// Putting another set's block makes it the set's own as well.
 		must(t, wa.Put(bc, bd))
 		wantGet(t, wa, bc, bd)
-	})
-
-	t.Run("a view's pointers stay at its snapshot, taken at its first pointer read", func(t *testing.T) {
-		e := eng.New(t)
-		defer e.Close()
-		w := writer(t, e, "a")
-		p1, d1 := blk("s1")
-		p2, d2 := blk("s2")
-		must(t, move(w, Pointer, p1, nil, d1))
-		v := view(t, e, "a")
-		defer v.Close()
-		wantPtr(t, v, Pointer, p1)
-		must(t, move(w, Pointer, p2, p1, d2))
-		wantPtr(t, v, Pointer, p1)
-		wantGet(t, v, p1, d1)
-		wantPtr(t, w, Pointer, p2)
-		v2 := view(t, e, "a")
-		defer v2.Close()
-		wantPtr(t, v2, Pointer, p2)
-	})
-
-	t.Run("a pointer moves only inside a batch", func(t *testing.T) {
-		e := eng.New(t)
-		defer e.Close()
-		w := writer(t, e, "a")
-		p, _ := blk("p")
-		if err := w.SetPointer(Pointer, p, nil); !errors.Is(err, store.ErrNoBatch) {
-			t.Fatalf("SetPointer outside a batch: %v, want ErrNoBatch", err)
-		}
-		wantPtr(t, w, Pointer, nil)
-	})
-
-	t.Run("the compare: absent, present, stale, matching", func(t *testing.T) {
-		e := eng.New(t)
-		defer e.Close()
-		w := writer(t, e, "a")
-		p1, _ := blk("p1")
-		p2, _ := blk("p2")
-		p3, _ := blk("p3")
-		must(t, move(w, Pointer, p1, nil))                                            // must not exist: it does not
-		if err := move(w, Pointer, p2, nil); !errors.Is(err, store.ErrPointerMoved) { // it does now
-			t.Fatalf("expected absent over a present pointer: %v", err)
-		}
-		if err := move(w, Pointer, p2, []byte{}); !errors.Is(err, store.ErrPointerMoved) { // empty = absent
-			t.Fatalf("expected empty over a present pointer: %v", err)
-		}
-		lost, lostBytes := blk("the moved batch's block")
-		if err := move(w, Pointer, p3, p2, lostBytes); !errors.Is(err, store.ErrPointerMoved) { // stale
-			t.Fatalf("a stale expected: %v", err)
-		}
-		wantGet(t, w, lost, nil)
-		wantGet(t, view(t, e, "a"), lost, nil)
-		wantPtr(t, w, Pointer, p1)
-		wantViewPtr(t, e, "a", p1)        // a refused move changed nothing
-		must(t, move(w, Pointer, p2, p1)) // matching
-		wantPtr(t, w, Pointer, p2)
-	})
-
-	t.Run("the compare: two pointers in one batch, one stale, neither moves", func(t *testing.T) {
-		e := eng.New(t)
-		defer e.Close()
-		w := writer(t, e, "a")
-		x, _ := blk("x")
-		y, _ := blk("y")
-		must(t, move(w, "one", x, nil))
-		must(t, move(w, "two", x, nil))
-		must(t, w.Begin())
-		must(t, w.SetPointer("one", y, x))
-		must(t, w.SetPointer("two", y, y)) // stale
-		if err := w.Commit(); !errors.Is(err, store.ErrPointerMoved) {
-			t.Fatalf("commit: %v", err)
-		}
-		wantPtr(t, w, "one", x)
-		wantPtr(t, w, "two", x)
-		// The same name twice in one batch: the second must expect the first's value.
-		must(t, w.Begin())
-		must(t, w.SetPointer("one", y, x))
-		must(t, w.SetPointer("one", x, y))
-		must(t, w.Commit())
-		wantPtr(t, w, "one", x)
-		must(t, w.Begin())
-		must(t, w.SetPointer("one", y, x))
-		must(t, w.SetPointer("one", x, x)) // not the batch's own value
-		if err := w.Commit(); !errors.Is(err, store.ErrPointerMoved) {
-			t.Fatalf("a second move not expecting the first: %v", err)
-		}
-		wantPtr(t, w, "one", x)
 	})
 
 	t.Run("host records", func(t *testing.T) {
@@ -427,16 +350,16 @@ func Run(t *testing.T, eng Engine) {
 		p, _ := blk("p")
 		must(t, s.Put(c, d))
 		must(t, s.Put(o, od))
-		must(t, move(s, Pointer, p, nil))
+		must(t, move(s, StreamTip, p))
 		a := writer(t, e, "a")
 		must(t, a.Put(c, d))
 		must(t, e.DeleteSet("boot/x"))
 		wantGet(t, s, c, nil)
 		wantGet(t, s, o, nil)
-		wantPtr(t, s, Pointer, nil)
-		wantViewPtr(t, e, "boot/x", nil) // a deleted set's view has no log
+		wantTip(t, s, StreamTip, nil)
+		wantViewTip(t, e, "boot/x", nil) // a deleted set's view has no keys
 		wantGet(t, a, c, d)
-		must(t, move(s, Pointer, p, nil)) // the set may be made again
+		must(t, moveFrom(s, StreamTip, p, Tip{})) // the set may be made again
 	})
 
 	t.Run("keys: written only in a batch, read as committed, in order, bounded, reversed, limited", func(t *testing.T) {
@@ -501,37 +424,35 @@ func Run(t *testing.T, eng Engine) {
 		wantKeys(t, writer(t, e, "abc"), nil, nil, 0, false, "")
 	})
 
-	t.Run("keys: a refused pointer move drops its batch's keys", func(t *testing.T) {
+	t.Run("keys: a refused write (its own read changed) drops its batch's keys and blocks", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		w := writer(t, e, "a")
-		p1, d1 := blk("log1")
+		p1, d1 := blk("tip1")
+		p2, d2 := blk("tip2")
 		must(t, w.Begin())
 		must(t, w.PutKey([]byte("f"), []byte("9")))
 		must(t, w.Put(p1, d1))
-		must(t, w.SetPointer("log", p1, nil))
+		must(t, MoveTip(w, StreamTip, p1, Tip{}))
 		must(t, w.Commit())
 		must(t, w.Begin())
 		must(t, w.PutKey([]byte("g"), []byte("10")))
-		must(t, w.SetPointer("log", p1, nil)) // stale: log exists
-		if err := w.Commit(); !errors.Is(err, store.ErrPointerMoved) {
-			t.Fatalf("commit: %v, want ErrPointerMoved", err)
-		}
-		wantKeys(t, w, nil, nil, 0, false, "f=9")
-		wantPtr(t, w, "log", p1)
+		must(t, w.Put(p2, d2))
+		must(t, MoveTip(w, StreamTip, p2, Tip{})) // stale: the tip was moved
+		wantOwnRefused(t, w.Commit())
+		wantKeys(t, w, []byte("f"), []byte("h"), 0, false, "f=9")
+		wantTip(t, w, StreamTip, p1)
 		wantGet(t, w, p1, d1)
+		wantGet(t, w, p2, nil)
 	})
 
-	t.Run("keys: a view's keys and pointers stay at its snapshot while the writer commits", func(t *testing.T) {
+	t.Run("keys: a view's keys stay at its snapshot, taken at its first key read, while the writer commits", func(t *testing.T) {
 		e := eng.New(t)
 		defer e.Close()
 		w := writer(t, e, "a")
-		p1, _ := blk("t1")
-		p2, _ := blk("t2")
 		must(t, w.Begin())
 		must(t, w.PutKey([]byte("k1"), []byte("1")))
 		must(t, w.PutKey([]byte("k2"), []byte("2")))
-		must(t, w.SetPointer("log", p1, nil))
 		must(t, w.Commit())
 		v := view(t, e, "a")
 		defer v.Close()
@@ -539,16 +460,12 @@ func Run(t *testing.T, eng Engine) {
 		must(t, w.Begin())
 		must(t, w.PutKey([]byte("k3"), []byte("3")))
 		must(t, w.PutKey([]byte("k1"), []byte("4")))
-		must(t, w.SetPointer("log", p2, p1))
 		must(t, w.Commit())
 		wantKeys(t, v, nil, nil, 0, false, "k1=1 k2=2")
-		wantPtr(t, v, "log", p1)
 		wantKeys(t, w, nil, nil, 0, false, "k1=4 k2=2 k3=3")
-		wantPtr(t, w, "log", p2)
 		v2 := view(t, e, "a")
 		defer v2.Close()
 		wantKeys(t, v2, nil, nil, 0, false, "k1=4 k2=2 k3=3")
-		wantPtr(t, v2, "log", p2)
 		must(t, v.Close())
 	})
 
@@ -595,10 +512,12 @@ func Run(t *testing.T, eng Engine) {
 		c2, d2 := blk("lost")
 		p1, _ := blk("p1")
 		p2, _ := blk("p2")
-		must(t, move(a, Pointer, p1, nil, d1))
+		must(t, move(a, StreamTip, p1, d1))
+		from, err := ReadTip(a, StreamTip)
+		must(t, err)
 		must(t, a.Begin())
 		must(t, a.Put(c2, d2))
-		must(t, a.SetPointer(Pointer, p2, p1))
+		must(t, MoveTip(a, StreamTip, p2, from))
 		must(t, e.PutRecords(store.KV{Key: RecordKey("a"), Value: []byte("rec")}))
 		must(t, e.Close())
 		e, err = eng.OpenDir(dir)
@@ -607,11 +526,11 @@ func Run(t *testing.T, eng Engine) {
 		v := view(t, e, "a")
 		wantGet(t, v, c1, d1)
 		wantGet(t, v, c2, nil)
-		wantPtr(t, v, Pointer, p1)
+		wantTip(t, v, StreamTip, p1)
 		if r, ok, _ := e.Record(RecordKey("a")); !ok || string(r) != "rec" {
 			t.Fatal("the record after reopen")
 		}
-		must(t, move(writer(t, e, "a"), Pointer, p2, p1)) // the compare after reopen
+		must(t, moveFrom(writer(t, e, "a"), StreamTip, p2, from)) // the condition after reopen
 	})
 
 	t.Run("reopen: committed keys are there; an open batch's are not", func(t *testing.T) {

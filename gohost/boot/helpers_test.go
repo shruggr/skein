@@ -17,8 +17,8 @@ import (
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/fuelwasm"
+	"github.com/shruggr/skein/gohost/kernel"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/keys"
 	"github.com/shruggr/skein/gohost/pool"
@@ -243,7 +243,7 @@ func hasState(t testing.TB, s store.Engine, h string) bool {
 }
 
 // spy: a store.Engine that counts what is written to each set, and can fail (or exit the process
-// at) a set's n-th pointer-moving commit, or its first Put.
+// at) a set's n-th batch commit, or its first Put.
 type spy struct {
 	store.Engine
 
@@ -252,7 +252,7 @@ type spy struct {
 	writers map[string]int
 	commits map[string]int
 
-	failCommit map[string]int // set → which pointer-moving commit fails (1-based)
+	failCommit map[string]int // set → which batch commit fails (1-based)
 	exitAt     string         // "put:<set>" | "commit:<set>:<n>"
 }
 
@@ -281,7 +281,7 @@ type spyStore struct {
 	store.Store
 	s     *spy
 	set   string
-	moves bool
+	batch bool
 }
 
 func (w *spyStore) Put(c, b []byte) error {
@@ -294,9 +294,8 @@ func (w *spyStore) Put(c, b []byte) error {
 	return w.Store.Put(c, b)
 }
 
-// Begin: every batch is a write (stage S2: write 2 moves no pointer; its guard is the latest
-// kernel/step, held) — each is counted at its commit.
-func (w *spyStore) Begin() error { w.moves = true; return w.Store.Begin() }
+// Begin: every batch is a write — each is counted at its commit (a Commit with no batch is none).
+func (w *spyStore) Begin() error { w.batch = true; return w.Store.Begin() }
 
 // Hold, Chain and Step: store.Conditional, passed on.
 func (w *spyStore) Step(st store.Step) error { return w.Store.(store.Conditional).Step(st) }
@@ -306,10 +305,10 @@ func (w *spyStore) Hold(rs ...store.Range) error { return w.Store.(store.Conditi
 func (w *spyStore) Chain(p store.ChainPart) error { return w.Store.(store.Conditional).Chain(p) }
 
 func (w *spyStore) Commit() error {
-	if !w.moves {
+	if !w.batch {
 		return w.Store.Commit()
 	}
-	w.moves = false
+	w.batch = false
 	w.s.mu.Lock()
 	w.s.commits[w.set]++
 	n := w.s.commits[w.set]

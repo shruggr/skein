@@ -27,11 +27,11 @@ func linkOf(k []byte) []byte {
 	return dagcbor.MustEncode(c)
 }
 
-// saveFact: a batch of set moving its pointer (from expected) to a block of body and putting fact
-// key fk(name, ver); the block's CID and the commit's answer.
-func saveFact(e store.Engine, set string, expected []byte, body, name, ver string) ([]byte, error) {
+// saveFact: a batch of set moving its tip to a block of body and putting fact key fk(name, ver); the
+// block's CID and the commit's answer.
+func saveFact(e store.Engine, set string, body, name, ver string) ([]byte, error) {
 	k := fk(name, ver)
-	return commitSet(e, set, expected, body, [][]byte{k, linkOf(k)})
+	return commitSet(e, set, body, [][]byte{k, linkOf(k)})
 }
 
 // told: an OnSave function keeping the numbers reported.
@@ -69,12 +69,12 @@ func TestFailedSyncReportsNothing(t *testing.T) {
 	defer func() { recover(); e.Close() }() // after a failed WAL sync Pebble may refuse or panic at close
 	var r told
 	e.OnSave(r.add)
-	tip, err := saveFact(e, "a", nil, "one", "x/a", "1")
+	_, err = saveFact(e, "a", "one", "x/a", "1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	fail.Store(true)
-	if _, err := saveFact(e, "a", tip, "two", "x/a", "2"); err == nil {
+	if _, err := saveFact(e, "a", "two", "x/a", "2"); err == nil {
 		t.Fatal("a save whose sync failed returned nil")
 	}
 	if got := r.String(); got != "[1]" {
@@ -93,16 +93,16 @@ func TestLowHeldInSync(t *testing.T) {
 	h := newHeldWAL(t)
 	var r told
 	h.e.OnSave(r.add)
-	if _, err := saveFact(h.e, "a", nil, "a one", "a/f", "1"); err != nil {
+	if _, err := saveFact(h.e, "a", "a one", "a/f", "1"); err != nil {
 		t.Fatal(err)
 	}
 	done := h.held(t, func() error {
-		_, err := saveFact(h.e, "b", nil, "b one", "b/f", "1")
+		_, err := saveFact(h.e, "b", "b one", "b/f", "1")
 		return err
 	})
 	second := make(chan error, 1)
 	go func() {
-		_, err := saveFact(h.e, "c", nil, "c one", "c/f", "1")
+		_, err := saveFact(h.e, "c", "c one", "c/f", "1")
 		second <- err
 	}()
 	if !h.within(soon, func() bool { return h.e.Low() == 2 && listed(t, h.e) == "[1 2 3]" }) {
@@ -147,7 +147,6 @@ func TestSavesAfterACrash(t *testing.T) {
 	var released sync.Once
 	release := func() { released.Do(func() { close(hold) }) }
 	defer func() { release(); e.Close() }()
-	var tip []byte
 	for i := 1; i <= 4; i++ {
 		if i%2 == 0 {
 			if err := e.ChainCommit(store.ChainPart{Puts: []store.KV{{Key: fk(fmt.Sprint("chain/f", i), "1"), Value: linkOf(nil)}}}); err != nil {
@@ -155,13 +154,13 @@ func TestSavesAfterACrash(t *testing.T) {
 			}
 			continue
 		}
-		if tip, err = saveFact(e, "a", tip, fmt.Sprint("step ", i), "a/f", fmt.Sprint(i)); err != nil {
+		if _, err = saveFact(e, "a", fmt.Sprint("step ", i), "a/f", fmt.Sprint(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	holding.Store(true)
 	done := make(chan error, 1)
-	go func() { _, err := saveFact(e, "a", tip, "step 5", "a/f", "5"); done <- err }()
+	go func() { _, err := saveFact(e, "a", "step 5", "a/f", "5"); done <- err }()
 	select {
 	case <-entered:
 	case err := <-done:

@@ -94,8 +94,8 @@ func syncCounting(t *testing.T) (*pebble.Engine, *atomic.Int64, func()) {
 	return e, &n, func() { e.Close() }
 }
 
-// Synced only when a pointer moves (and records always).
-func TestSyncWhenAPointerMoves(t *testing.T) {
+// Synced only when a key changes (and records always).
+func TestSyncWhenAKeyChanges(t *testing.T) {
 	e, n, done := syncCounting(t)
 	defer done()
 	w, _ := e.Writer("a")
@@ -111,24 +111,26 @@ func TestSyncWhenAPointerMoves(t *testing.T) {
 	}
 	b := []byte("a block")
 	step("a put outside a batch", func() error { return w.Put(storetest.RawCID(b), b) }, false)
-	step("a batch without a pointer", func() error {
+	step("a batch without a key", func() error {
 		w.Begin()
 		c := []byte("in a batch")
 		w.Put(storetest.RawCID(c), c)
 		return w.Commit()
 	}, false)
-	step("a batch moving a pointer", func() error {
+	step("a batch changing a key", func() error {
 		w.Begin()
-		w.SetPointer(storetest.Pointer, storetest.RawCID(b), nil)
+		storetest.MoveTip(w, storetest.StreamTip, storetest.RawCID(b), storetest.Tip{})
 		return w.Commit()
 	}, true)
 	step("PutRecords", func() error {
 		return e.PutRecords(store.KV{Key: storetest.RecordKey("a"), Value: []byte("x")})
 	}, true)
-	step("a refused move", func() error {
+	step("a refused write (its own read changed)", func() error {
 		w.Begin()
-		w.SetPointer(storetest.Pointer, storetest.RawCID(b), nil)
-		if err := w.Commit(); !errors.Is(err, store.ErrPointerMoved) {
+		if err := storetest.MoveTip(w, storetest.StreamTip, storetest.RawCID(b), storetest.Tip{}); err != nil { // stale: moved above
+			return err
+		}
+		if err := w.Commit(); !errors.Is(err, store.ErrRefused) {
 			return err
 		}
 		return nil

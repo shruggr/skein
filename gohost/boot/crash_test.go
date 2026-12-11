@@ -34,7 +34,7 @@ func TestCrash(t *testing.T) {
 	l := newLayout(t, "")
 	for _, c := range []struct {
 		point string
-		made  bool // the set has a `log` pointer after the crash: a made instance
+		made  bool // the set has a settled step after the crash: a made instance
 	}{
 		{"put:ov1", false},     // the kernel writing the instance's blocks, before its one write
 		{"commit:ov1:1", true}, // after the one write (entry 0 and its commit step)
