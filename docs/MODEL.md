@@ -1,8 +1,208 @@
-# The skein model (v1), historical
+# The skein model
 
-This file described the 2026-09 v1 model (threads of blocks woken by a
-TypeScript scheduler, with runners for the model, the shell and the
-person), agreed on 2026-09-24. That code is gone: the kernel is
-`kernel-zig`, and the machine is described in `VM.md` and `ARCH.md`. It is
-kept only so older references resolve; the full text is in git history
-(`git log -- docs/MODEL.md`).
+This is the model every other document builds on. It says what an instance is, how it changes, and
+what each part guarantees. The kernel's records, fact names and store keys are in
+[`kernel-zig/README.md`](../kernel-zig/README.md); this file links there rather than repeat them.
+
+## The instance
+
+An **instance** is one skein: a named machine with its own state. A host can run many instances; each
+has a **handle** (its name on the host, such as `demo`) and an **identity key** (a public key that is
+the instance's own).
+
+An instance's whole state is **facts**. A fact is a name and an ordered run of statements under it.
+Each statement points at a content (a dag-cbor value, stored once under its own hash). The latest
+statement under a name is what the fact says now; the earlier ones stay.
+
+An instance changes only by **steps**. A step is one act: something arrived, some code ran, and the
+step stated facts. Steps are counted. The count is the instance's clock, the **tick**: the first step is
+tick 1, the next tick 2, and so on. Nothing takes a tick without being a step.
+
+A statement's **version** is the tick of the step that made it and its place in that step:
+`{tick, i}`. Place 0 is the step's own record; places 1, 2, … are the facts it stated, in order.
+Versions order every statement of the instance.
+
+Every step is itself a fact: its record is stated under `kernel/step` and under `kernel/thread/<its
+thread>`. So the instance's history is readable by name like everything else.
+<!-- kernel-zig/README.md:33-41; index.zig header -->
+
+## Threads, classes and steps
+
+A **thread** is an object the kernel holds: its **fields** (the thread's variables) and the
+**methods** of its **class**. Every step is a step of exactly one thread.
+
+A step runs one method of the thread's class over two inputs: the thread's fields as they stand, and
+the **one thing that arrived**. The method returns:
+
+- the fields as they now stand,
+- the facts it stated (and threads it launched, files it wrote), and
+- exactly one end:
+  - **done** with a value: the thread is over and the value is its result; or
+  - **wait** for named threads, then run a named method: the thread rests until every thread it named
+    has ended, then that method runs once, handed their outcomes in the order named.
+
+This is the promise model: a step is a pure function of its inputs, and it either resolves or says
+what to continue with. A method that fails (returns an error, traps, runs out of fuel) **lands
+nothing**: no facts, no change to the fields. The thread's waiters see it as failed.
+
+Everything a thread waits for is a thread: a thread the app launched, a signing thread (key work), a
+transaction's submit. A thread at rest is only data: its fields, the method that continues, and what
+it waits for.
+
+The first method of every class is `start`. A request's thread starts on the request; a launched
+thread starts on the value it was launched with; a thread started by a fact starts on that fact.
+
+## Arrivals and the one kernel call
+
+The host drives an instance by calling the kernel's one entry point, `skein_enter`, once for each
+thing that arrives. One call is one **arrival** and builds **at most one step**. The arrivals are:
+
+- **a request**: an HTTP request (or a request record handed in by a host service);
+- **a due thread**: a thread that has something to do next (its handler step, a launched thread's
+  first step, a waiter whose threads have ended);
+- **an answer**: a followed transaction's new status from the chain, or a delivered fact of another
+  instance the instance subscribed to;
+- **an image**: the files an instance is made from (its first step).
+
+The call returns one of two things:
+
+- a **commit**: the one step the call built, for the host to write; or
+- a **response** `{status, headers, body}` with nothing to write: a read row's answer, or a refusal.
+
+The kernel keeps nothing between calls. During a call it asks the host questions that change nothing:
+read a fact, ask the wallet, ask the chain, run an app's code.
+<!-- kernel-app-agreed section 2; kernel-zig/src/scheduler.zig enter -->
+
+## The commit
+
+While a call runs, the host notes every fact version the call read. When the host writes the call's
+step, the write lands **only if nothing the call read has changed**. If something changed, the write
+is refused and the host calls the kernel again with the same arrival and the same time. That call
+reads the new state and may decide differently.
+
+Another step landing in between refuses nothing by itself: the step count moving is not a change to
+what the call read. The step simply takes the next tick when it lands.
+
+This is why **no guarantee in skein rests on the order a host runs things in.** Two calls that would
+contradict each other cannot both land, whatever their order, because each write is held to what its
+call read. A host may line calls up however it likes; skein's own host runs one step per instance at a
+time, which is its choice, not something any answer relies on.
+
+A request does **not** wait for its own handler. A request's first step only admits it; the route's
+handler runs as that thread's next step, a separate call. Other requests can be handled in between.
+
+## Routes, the door and checks
+
+An instance's **route table** says, for each kind of request, who may send it, which checks apply and
+which handler starts. Routes come from the apps' manifests and root's own rows (see
+[APPS.md](APPS.md) §2). A route (a **row**) is one of:
+
+- `request`: a request that may change state; its handler is a class whose thread the request starts;
+- `read`: a request that changes nothing; its handler answers at once and writes nothing;
+- `event`: a delivered fact (a subscription), not an HTTP path.
+
+When a request arrives, the kernel:
+
+1. finds the row by path (an exact path first, then the longest prefix row);
+2. applies the **door**: if the request is signed, the kernel verifies the signature itself and
+   records the sender; the row's **role** says who may send (`anyone`, `user` = any proven sender,
+   `root`, or `<app>.<role>`, a role an app declares and root grants);
+3. runs the row's **checks**, in order. A check is a function of an app: it reads the instance and
+   answers **pass** (optionally handing a value on to the handler) or **refuse** (`{status, code?,
+   reason}`). A check writes nothing.
+4. If every check passes, the call's step is the request's **admitting step**. The handler is the next
+   step.
+
+**What a check's pass guarantees.** A check's reads are held at the admitting step only: if a fact a
+check read changes before the admitting step lands, the write is refused and the checks run again.
+The handler runs at a later step. By then the state may have changed again. So `passed` is what the
+check saw, not a promise that it still holds. **A handler decides over the state it reads itself.** A
+check is an early refusal that saves work; the handler's own reads are what the commit protects.
+
+A **refusal** is a response the kernel renders: `{"status":"error","code":"…","description":"…"}` with
+its HTTP status. A refusal writes nothing, and it ends that arrival, just as a web request that gets a
+4xx is finished. A host fault (no answer at all: a crash, a store error) is not a refusal; the host
+tries again.
+<!-- kernel-zig/src/scheduler.zig:690-737 (door, gate, checks); dispatch.zig:301 (match) -->
+
+## The same request is the same thread
+
+A thread's ID is the hash of what it is: what it runs, what caused it, and its place among what that
+cause created. Nothing is added to make two IDs differ. So the same unsigned request (same method,
+path, query, headers and body) to the same route is **one thread**, however often it arrives: it is
+handled once, and every copy gets that thread's answer. A signed request carries its signature and
+nonce, so each signed request is its own thread; a signed request is admitted at most once.
+
+## Time, randomness and fuel
+
+- **Time.** The host gives the time with each arrival. Inside a step, reading the clock gives that time
+  plus one nanosecond per unit of fuel used so far, and never the same value twice. Time orders
+  nothing; it is there for apps that want to read it.
+- **Randomness.** A step's random bytes are drawn from a stream seeded by its thread and the thread's
+  step before it. A rerun draws the same bytes. It is deterministic, not secret: anyone holding the
+  instance can compute it.
+- **Fuel.** Every step's code is counted in fuel (an instruction count, the same on every machine). A
+  step that runs out ends failed and lands nothing.
+
+Skein keeps no secrets. Its point is determinism and audit: from its steps, anyone can follow
+everything an instance did.
+<!-- kernel-zig/README.md:184-237; kernel-zig/src/syscalls.zig -->
+
+## Namespaces
+
+Each thing lives under its own name, and the kernel is what crosses between names:
+
+- an app states facts only under its own name (`<app>/…`);
+- names under `kernel/` are stated only by the kernel;
+- an app writes files only under its own heads (`<app>/<head>/…`); the app's installed tree,
+  `<app>/app`, is never writable by a program;
+- what reaches an instance from outside comes through a door: a request, a chain status, a delivered
+  fact.
+
+Reading is wider today: an app may look up any fact of its own instance, the kernel's and other apps'
+included, and read any head's files. What an app should be able to see is an open question (see the
+[README](../README.md#state-of-things)).
+
+## Subscriptions
+
+Two kinds, one idea: a fact being stated starts a thread.
+
+- **Inside an instance**, an app calls `on(name, class)`: each later statement of exactly that name
+  starts a new thread of that class with the fact. `off` ends it. The subscription is itself a fact the
+  step states.
+- **Between instances**, an app subscribes one of its `event` rows to another instance's fact. No
+  instance ever reads another instance. When the fact changes, the host hands the fact itself (its name,
+  version and content) to the subscriber as an arrival. The kernel checks that the subscription is live
+  and that the version is newer than the last one this row took; then the row's checks run on it, as on
+  any arrival. Each change is delivered once. A refusal ends that delivery. The kernel does **not** vouch
+  that the content is really the other instance's: it is the delivering host's word. Content that must
+  be trusted carries its own proof (a signature inside it), and the row's check verifies it.
+<!-- plans: plan-ka-no-cross-read.md section R (being built on rt-b) -->
+
+## The kernel is the instance's own app
+
+The kernel's code is installed in the instance like an app, under the name `kernel`. The fact
+`kernel/code` names the code the instance runs. The host reads it at the start of every call and runs
+that code; the read is held like any other, so a call that ran a kernel an install has replaced is
+refused and runs again on the new one. The first step of an instance is the kernel's own, made from
+its image. A host's shipped kernel is only added to an image that carries none.
+<!-- kernel-zig/README.md:202-213 -->
+
+## The host interface
+
+The boundary between an instance and its host is fixed and small. The kernel decides; the host does
+what it is told.
+
+Fixed, asked mid-call and answered before the call goes on:
+
+- **storage**: read facts and blocks; one write at the end;
+- **the wallet**: the seven ProtoWallet methods (BRC-100) for the instance's key, through a signing
+  thread; the key never enters the kernel;
+- **the chain**: check a BEEF and work out what it would record; statuses come back as arrivals;
+- **run code**: compile and run an app's module, counting its fuel.
+
+By name, **host services**: the kernel states a fact `kernel/srv/<service>/<path>`; a host that has that
+service acts on it, and a host that does not ignores it. Adding a service changes no contract.
+
+The logic of the fixed part ships as wasm modules (the kernel, the chain module, the signer, the fuel
+compiler, the BRC-103/104 module), so a different host is mostly wiring. See [HOST.md](HOST.md).

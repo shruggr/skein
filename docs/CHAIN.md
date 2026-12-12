@@ -1,69 +1,126 @@
-# The chain state: proofs and settlement
+# The chain
 
-The chain state is the chain app's ([shruggr/skein-chain](https://github.com/shruggr/skein-chain),
-its docs/CHAIN.md the reference), under the head `chain/state`; every other
-app reads it by CID. This file keeps the two parts the kernel's docs cite:
-how proofs are stored (the kernel's bitcoin codecs make them a DAG) and
-what settlement is. (Before 0.7.0 this was docs/WALLET.md, beside the
-genesis wallet program; that program is gone — a wallet is an app,
-shruggr/skein-wallet.)
+The chain is part of the host interface. The host holds the chain's data (headers, transactions,
+proofs) and runs the chain's rules as a wasm module. An instance never reads the chain: it hands a BEEF
+to the chain and gets an answer, and later statuses arrive with their proof. This file describes the
+interface from an app's side and from the host's.
 
-## Proofs: the merkle tree as IPLD nodes (#29)
+Terms used here: a **BEEF** is a transaction with its ancestry and merkle proofs (BRC-62, BRC-95,
+BRC-96, BRC-233 forms); a **BUMP** is a merkle path (BRC-74).
 
-The chain app's (shruggr/skein-chain, over the SDK's `chain` module): a
-reader builds BEEFs from the proofs in the chain state (`proofFor`, below)
-and never writes them. What the chain state stores:
+## The one host function
 
-A merkle node is 64 bytes, left hash ‖ right hash, and its hash is the
-dbl-sha256 of those bytes; as a 64-byte `bitcoin-tx` block (dbl-sha2-256;
-IPLD's convention, #42: a node is `[left, right]`) **its CID is its merkle
-hash**. The header's merkle
-root names the root node; each node names its two children — nodes, or at the
-bottom transactions (bitcoin-tx CIDs: the txids). The tree is **sparse**: we
-hold only the nodes on the paths to the transactions held; the other children are
-hashes we cannot dereference. Verification is the DAG itself: a node's hash
-is the hash of its children.
+The kernel asks the chain through one host function, `chain.check`:
 
-- **Receiving a merkle path** (a BUMP, BRC-74: a `proof` / `status` entry,
-  ARC's answer, a BEEF's BUMPs at internalize or submit) checks the path's
-  root against our header at its height, then `putblock`s every node the
-  path reveals — each pair of siblings it gives (a `duplicate` sibling is the
-  left one again) makes a node, whose hash is the parent one level up —
-  hash-checked, nothing rewritten (the SDK's `wallet/src/merkle.zig` `reveal`). A
-  path that also gives a node at a position with another hash than its
-  children make is refused (`ConflictingNode`); one whose root is not our
-  header's is refused (`RootMismatch`) and puts nothing. `proofs[txid]` then
-  names the header (a bitcoin-block link) and the transaction's position in
-  the tree — the BUMP's height as `depth` and the txid's leaf offset as
-  `position` (#42, decided 2026-09-30), written once when the proof arrives
-  (a submission's decoded proofs carry them in the submit entry, #50);
-  `proofHeights` keeps its height (what a reorg re-settles). The
-  per-transaction path records are gone.
-- **Merging is free.** Nodes are shared by every transaction of the block:
-  two BUMPs of one block give one set of node blocks, deduplicated by CID,
-  whatever order they arrive in.
-- **A proof is rebuilt on demand** (the chain state's `proofFor` → `merkle.pathFor`):
-  from the header's merkle root, one node read per level down to the
-  transaction, turning left or right by the position's bits (most
-  significant first) — no search, no branching: `depth` reads. The siblings
-  read on the way are the BUMP (a right sibling equal to the left is BRC-74's
-  `duplicate`): the minimal one for that transaction. A descent that meets a
-  node we do not hold, or ends elsewhere than the txid, proves nothing.
-  `beefOf` / `atomicBeef` / `beefOfMany` embed these, merged per block.
-  (The position is not optional: a store written before it — `proofs[txid]`
-  a bare header link — reads as `BadIndex`; such state is re-genesised, not
-  migrated.)
-- **An orphaned header** behaves as before: the proof names a block no longer
-  on our best chain, so the transaction is `unproven` (settlement reverts);
-  the nodes stay, and a new path against the new block adds its own.
+- `{beef}`: check this BEEF and work out what the chain would record for it;
+- `{reject}`: the chain instance's rejection (below).
 
-## Settlement (#37), the chain app's
+The answer is `{pass}` or `{refused}`. With a pass, the host also keeps the chain's **half** with the
+call: the chain records it would write and the chain versions it read. The chain writes nothing and
+reserves nothing when it answers. The half is written **with the step of the call that asked**, in the
+same write, or not at all. If another instance spent one of the inputs first, a version the half read
+has changed: the write is refused and the call runs again, and this time the chain answers with what
+it now holds.
+<!-- kernel-zig/README.md:68-88; gohost/kernel/kernel.go Peers.ChainCheck -->
 
-Every transaction has a settlement state, kept by the chain app (its
-docs/CHAIN.md): `unproven`, `proven` (a merkle path against a header on its
-best chain) or `rejected` (a status provider's rejection, a competing spend
-proven, abandonment at `abandonMs`, or something it spends rejected —
-`input-rejected`). A reorg turns a proven transaction back to unproven. Every status is a
-fact the chain app emits (`chain/tx/<txid>`, the latest wins), and every
-reader computes settlement from the chain state at read time: nothing a
-reader keeps is rewritten on a rejection.
+Submitting is following. The step that carries a passed BEEF states the **follow fact**
+`kernel/chain/tx/<txid hex>` (display order) when the instance does not follow that transaction yet.
+Several instances may follow one transaction.
+
+## From an app
+
+An app that hands BEEFs to the chain holds the kernel service `chain`: its manifest says
+`"services": ["chain"]` and root approves it at install (the image's install does this).
+<!-- kernel-zig/src/grants.zig services_known; kernel-zig/test/call/txstatus/etc/app.json -->
+
+### `submit`
+
+`submit(beef)` is the SDK call (`s.submit`, `c.submit` on a `Step`, `Check` or `Call`). It answers:
+
+- `.pass`: `{txid, version, status}`, the transaction's txid (32 bytes), the version of the chain's
+  record for it and its status word after the BEEF (`pending`, `mined`, …); or
+- `.refused`: the chain's refusal as it is, `{status, code?, reason}` (for example `ERR_SPENT`,
+  `ERR_HELD`, `ERR_BEEF`).
+
+A step, a check and the functions they call in-VM may submit any number of times. A later BEEF in the
+same call is checked over the call's earlier halves, so it may spend what an earlier one carried. From
+a step, the half rides that step's write; from a check, it rides the admitting step's write. A step that
+submits and then fails lands nothing, in the chain neither. A read row cannot submit.
+<!-- skein-sdk lib/thread.zig Step.submit (:236-249), Passed/Submitted (:331-333) -->
+
+### `kernel.beef` as a row's check
+
+A request row may name the kernel's own check `kernel.beef` among its checks: the request's body is
+the BEEF, and the check hands it to the chain exactly as `submit` does. One BEEF per request. A refusal
+from the chain is the request's refusal (`400 ERR_BEEF` for a body that is no BEEF). Wiring faults (the
+row's app does not hold `chain`, the host has no chain) are `500 ERR_CHECK`.
+
+When it passes, the request the handler is handed carries, in place of its body, the BEEF's envelope
+with the proved `txid` added. **Today the SDK's `Request` takes a body as bytes only and fails the run
+on a map** (`lib/thread.zig:673-680`), so an app written with the SDK takes a BEEF with `submit` from its
+check or its handler, not with a `kernel.beef` row. The kernel's own test fixture that uses
+`kernel.beef` (`kernel-zig/test/call/txstatus`) reads its input without the SDK.
+<!-- kernel-zig/src/scheduler.zig:856-924 chainCheck -->
+
+### Hearing statuses
+
+Every change of a followed transaction's status arrives at the instance with its proof. The kernel
+checks it itself: a `mined` status against its BUMP and header, a `lost` status against the winning
+transaction's proof, an output spent against the spender. What no proof can say (`rejected`, a reorg
+sending it back to `pending`, an output's spend rolled back) is the chain's word. A status is taken only
+when it is newer than what the follow fact holds; it becomes one step, `kernel.chain`, that states the
+follow fact's next version:
+
+```
+kernel/chain/tx/<txid hex>  {txid, version, status, outputs?: {"<vout>": {state, version, by?}}, last?}
+```
+
+An app hears it like any fact: `on("kernel/chain/tx/<txid hex>", "<class>")` starts a thread of that
+class on each later version. Or it looks the fact up with `facts`.
+<!-- kernel-zig/src/chain_status.zig:1-16; gohost/chain/status/status.go:1-30 -->
+
+The statuses the chain gives a transaction are `pending`, `mined`, `lost` and `rejected`; an output is
+`spent` or `rolledBack`. These are the chain's own facts (`chain/tx/<txid>`, `chain/output/<txid>.<vout>`,
+names in skein-sdk `chain/src/facts.zig:1-30`), held by the host, not by the instance.
+
+## Proofs as blocks
+
+The chain keeps merkle proofs as content-addressed blocks: a node is 64 bytes, left ‖ right, stored as a
+`bitcoin-tx` block whose CID is its merkle hash. A block's tree is sparse: only the nodes some proof
+needs. A BUMP is taken apart into nodes (refused if it disagrees with a node already held); two proofs in
+one block share their nodes; a transaction's proof is rebuilt by walking down from the root by its
+position. The fact `chain/proof/<root>/<txid>` `{offset, depth, root}` says where a transaction sits
+under a root. A BUMP whose root is not our header's at that height is refused.
+<!-- skein-sdk chain/src/merkle.zig, chain/src/read.zig:187-205, chain/src/facts.zig:27, chain/src/module.zig:930 -->
+
+## From the host
+
+- **The network.** A new home names its network once (`skein run -network main | test | regtest`): the
+  chain writes that network's block 0 as its first header, and from then on the chain's block 0 says
+  the home's network.
+- **Headers.** `-headers <url>` follows a chaintracks service for new headers. Without it, the chain
+  knows only what it was given.
+- **Broadcasting.** `-arc <url>` with `-arc-events <url>` sends every transaction the chain holds
+  unproven to an ARC / Arcade broadcaster and reads its status stream. Without them, nothing is sent.
+- **The chain module.** `gohost/chainwasm` is the committed build of the chain module
+  (`kernel-zig/src/chain_module.zig` over skein-sdk `chain`); `gohost/chain` runs it, keeps the header
+  memory and writes the chain's records with the step that carries them.
+- **The status service.** `gohost/chain/status` delivers each followed transaction's status to each
+  follower as the arrival `{answer: {from: "chain", name: "kernel/chain/tx/<txid hex>", body}}`. It
+  hands the chain's latest version; the kernel refuses one that is not newer (`409 ERR_NOT_NEWER`), so a
+  delivery too many costs one refused call.
+<!-- gohost/host/host.go:52-62; gohost/hostflags/hostflags.go:81-115; gohost/chain/status/status.go:1-30 -->
+
+## Subject to change
+
+These are built and work as described, and are not settled:
+
+- **The chain instance and `kernel.reject`.** A new home also makes an instance with the handle
+  `chain`, born unclaimed like the host instance. Its row `POST /kernel/reject` (role `chain.status`,
+  granted at the make to the broadcaster's own service key) is the only place the kernel honours
+  `kernel.reject`: a signed rejection of a transaction, recorded as the chain's word.
+  <!-- gohost/host/chaininst.go:1-20; kernel-zig/src/dispatch.zig:161-171 -->
+- **`chain` as a source.** A check or a read may look up the chain's own facts with
+  `facts({..., source: "chain"})`, and an app may subscribe an event row to a chain fact. A step may
+  not. Rows from the chain carry `version` as the chain's opaque bytes and no `id`.
+  <!-- kernel-zig/src/program.zig:150-186; skein-sdk lib/sk.zig sourceQuery -->
