@@ -50,8 +50,20 @@ async function getJson (path) {
   return { status: r.status, body }
 }
 
+// post: a signed POST through AuthFetch. A refusal (a check's, the kernel's) is a plain answer, which
+// AuthFetch throws as "without valid BSV authentication" with its status and a preview of its body in
+// error.details: that is read as the answer, marked plain.
 async function post (p, path, body) {
-  const r = await p.af.fetch(`${origin}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  let r
+  try {
+    r = await p.af.fetch(`${origin}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  } catch (e) {
+    const d = e?.details
+    if (typeof d?.status !== 'number' || !String(e.message).includes('without valid BSV authentication')) throw e
+    let v
+    try { v = JSON.parse(d.bodyPreview) } catch { v = undefined }
+    return { status: d.status, body: v, plain: true }
+  }
   let v
   try { v = await r.json() } catch { v = undefined }
   return { status: r.status, body: v }
@@ -100,6 +112,7 @@ async function resolverChecks (p, name, r) {
 
 function refused (r, status, code, what) {
   expect(r.status === status && r.body?.status === 'error' && r.body?.code === code, `${what}: want ${status} ${code}, got ${r.status} ${JSON.stringify(r.body)}`)
+  expect(r.plain === true, `${what}: a refusal is a plain answer`)
 }
 
 async function profile (p, name, record) {
