@@ -388,9 +388,9 @@ func TestCommitIsOneWrite(t *testing.T) {
 
 var errDisk = errors.New("disk on fire")
 
-// G6: the module's reads add no store.Range to a commit's conditions (they are not the CHECK's reads
-// of other sources): a CHECK of a submit notes no chain read, and chain facts written between its
-// CHECK and its COMMIT — another transaction's commit, a new block, a fact of its own — refuse
+// G6: the module's reads add no store.Range to a commit's conditions (they are not the view pass's reads
+// of other sources): a view pass of a submit notes no chain read, and chain facts written between its
+// view pass and its job's write — another transaction's commit, a new block, a fact of its own — refuse
 // nothing: it is committed first time.
 func TestModuleReadsAreNotChainRanges(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
@@ -400,7 +400,7 @@ func TestModuleReadsAreNotChainRanges(t *testing.T) {
 		x := e.check("a", beefOf(t, a))
 		for _, r := range x.e.Reads {
 			if r.Source == store.ChainSource {
-				t.Fatalf("a CHECK noted a chain read: %+v", r)
+				t.Fatalf("a view pass noted a chain read: %+v", r)
 			}
 		}
 		e.mustCommit("b", beefOf(t, b), b)
@@ -428,8 +428,8 @@ func TestModuleReadsAreNotChainRanges(t *testing.T) {
 }
 
 // Two spends of one output, each checked before either is saved: exactly one save holds; the other
-// loses the chain's condition at the store (its COMMIT's part was made before the first landed: the
-// kernel's `again`, one rerun), its CHECK again refuses ERR_SPENT, and nothing of it is written
+// loses the chain's condition at the store (its part was made before the first landed: one rerun),
+// its view pass again refuses ERR_SPENT, and nothing of it is written
 // anywhere or broadcast.
 func TestCommitRace(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
@@ -577,7 +577,7 @@ func TestProvenDoubleSpend(t *testing.T) {
 
 // A reorg: what was mined under a replaced header goes back (pending, reorged) and is broadcast
 // again; a commit whose part relied on a header replaced before it landed loses that condition at the
-// store (one rerun) and its CHECK again refuses its BEEF (its BUMP's root is no longer ours).
+// store (one rerun) and its view pass again refuses its BEEF (its BUMP's root is no longer ours).
 func TestReorg(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		f := e.funded(2)
@@ -651,7 +651,7 @@ func TestCommitMinedOnHeldProofReliesOnItsHeader(t *testing.T) {
 // A part made while a transaction's held proof is under a root that is not ours yet says pending, and
 // relies on the header at that height being still absent: whichever lands first, the transaction ends
 // mined once that header is ours — the part first: the header's follow-on mines it; the header first
-// (taken between the part and its save): the save loses that condition, and the CHECK and COMMIT
+// (taken between the part and its save): the save loses that condition, and the view pass and the job's write
 // again say mined.
 func TestPartBeforeHeaderNeverLeavesProvenPending(t *testing.T) {
 	for _, partFirst := range []bool{true, false} {
@@ -705,8 +705,8 @@ func TestPartBeforeHeaderNeverLeavesProvenPending(t *testing.T) {
 
 // The reorg's guarantee: a header write states only headers; a save that marks a transaction mined
 // relies on its header, so it lands before the header write — and the follow-on sends it back — or
-// not at all (its half made at the CHECK, before the header write, saved after: the store refuses it,
-// one rerun, and the CHECK again reads the chain as it stands and never says mined under the replaced
+// not at all (its half made at the view pass, before the header write, saved after: the store refuses it,
+// one rerun, and the view pass again reads the chain as it stands and never says mined under the replaced
 // header).
 func TestReorgRevertsCommitLandedDuringIt(t *testing.T) {
 	for _, when := range []string{"before the header write", "part before, save after", "between the write and its follow-on"} {
@@ -759,8 +759,8 @@ func TestReorgRevertsCommitLandedDuringIt(t *testing.T) {
 					}
 					e.wantReorged(g)
 				default:
-					// The half was made at the CHECK, before the header write; its save, after it,
-					// relies on the replaced header: refused, one rerun, and the CHECK again, from the
+					// The half was made at the view pass, before the header write; its save, after it,
+					// relies on the replaced header: refused, one rerun, and the view pass again, from the
 					// chain as it stands, refuses g's BUMP (its root is no header of ours now).
 					wantRefusal(t, r, err, "ERR_BEEF")
 					if r.c.Reruns != 1 {

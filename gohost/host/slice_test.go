@@ -20,8 +20,8 @@ import (
 )
 
 // THE CHAIN SLICE through the whole host (plan-chain-slice-go.md; design-agreed-2026-12-05): the
-// fixture app txstatus, every request over HTTP. A submit is checked by the chain in its CHECK and
-// its half joined in its COMMIT; the instance follows the transaction (kernel/chain/tx/<txid>); the
+// fixture app txstatus, every request over HTTP. A submit is checked by the chain in its view pass and
+// its half joined in its job's write; the instance follows the transaction (kernel/chain/tx/<txid>); the
 // chain's change (mined) is delivered by the chain status service; the pending transaction reaches a
 // service on the chain's facts (as the broadcaster).
 func TestChainSlice(t *testing.T) {
@@ -52,7 +52,7 @@ func TestChainSlice(t *testing.T) {
 	})
 }
 
-// race: each (instance, BEEF) submitted over HTTP at once, every CHECK made before any COMMIT (the
+// race: each (instance, BEEF) submitted over HTTP at once, every view pass made before any job's write (the
 // instances' turns held until all are waiting); the answers in order.
 func (v *env) race(subs ...[2]any) []reply {
 	v.t.Helper()
@@ -73,7 +73,7 @@ func (v *env) race(subs ...[2]any) []reply {
 			got[i], _ = v.do(context.Background(), "POST", "/@"+s[0].(string)+"/txstatus/submit", s[1].([]byte), nil)
 		}()
 	}
-	time.Sleep(time.Second) // every CHECK made: each request waits for its instance's turn
+	time.Sleep(time.Second) // every view pass made: each request waits for its instance's turn
 	for _, r := range releases {
 		r()
 	}
@@ -104,8 +104,8 @@ func (v *env) broadcasts(txid chainhash.Hash) int {
 	return n
 }
 
-// Races through the host, each CHECK made before any COMMIT (design-agreed-2026-12-05 2b): two
-// different BEEFs spending one output → one written; the other's COMMIT is `again`, its CHECK again
+// Races through the host, each view pass made before any job's write (design-agreed-2026-12-05 2b): two
+// different BEEFs spending one output → one written; the other's job's write is refused, its view pass again
 // refuses with the chain's reject naming the spender, and nothing of it is anywhere. One BEEF at two
 // instances → both written, the chain holds it once, one broadcast. Two BEEFs sharing a parent the
 // chain did not hold → both written, the parent held once.
@@ -179,10 +179,10 @@ func TestChainRaces(t *testing.T) {
 	})
 }
 
-// A CHECK that read ANOTHER instance's fact, through the whole host (the fixture app's /txstatus/say
-// on ta and /txstatus/peek on tb: tb's CHECK reads ta's fact through the one read with a source, a
+// A view pass that read ANOTHER instance's fact, through the whole host (the fixture app's /txstatus/say
+// on ta and /txstatus/peek on tb: tb's view pass reads ta's fact through the one read with a source, a
 // condition of tb's commit). Nothing changed: answered, the newest recorded. ta says again between
-// tb's CHECK and tb's COMMIT (tb's turn held meanwhile): tb's commit loses the condition, its CHECK
+// tb's view pass and tb's job's write (tb's turn held meanwhile): tb's commit loses the condition, its view pass
 // runs again, and its entry records the NEWER version.
 func TestPeekRace(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
@@ -206,7 +206,7 @@ func TestPeekRace(t *testing.T) {
 			}
 			return m
 		}
-		// Nothing changed between the CHECK and the COMMIT.
+		// Nothing changed between the view pass and the job's write.
 		say(1)
 		r := v.post("/@tb/txstatus/peek", peekBody)
 		a1, err := dagcbor.Map(r.body)
@@ -219,14 +219,14 @@ func TestPeekRace(t *testing.T) {
 			t.Fatalf("plain: %v", m)
 		}
 
-		// ta says again between tb's CHECK and tb's COMMIT.
+		// ta says again between tb's view pass and tb's job's write.
 		release := hold(t, v, "tb")
 		got := make(chan reply, 1)
 		// `/txstatus/peek` polls ta's state: the same request again would be the first peek's thread
 		// (kernel-app stage 1), so this peek carries a field the app ignores, `n`.
 		peek2 := dagcbor.MustEncode(map[string]any{"source": "ta", "name": name, "n": 2})
 		go func() { r, _ := v.do(context.Background(), "POST", "/@tb/txstatus/peek", peek2, nil); got <- r }()
-		time.Sleep(time.Second) // tb's CHECK made: the request waits for tb's turn
+		time.Sleep(time.Second) // tb's view pass made: the request waits for tb's turn
 		say(2)
 		release()
 		r = <-got
@@ -242,7 +242,7 @@ func TestPeekRace(t *testing.T) {
 	})
 }
 
-// The chain's own block 0 (David, 2026-12-07) is read by an instance's CHECK as any header is: the
+// The chain's own block 0 (David, 2026-12-07) is read by an instance's view pass as any header is: the
 // fixture app's peek reads `chain/header/0000000000` from the source chain, the fact a new home's chain
 // stated; then header 1, taken after it, the same way.
 func TestBlock0BySource(t *testing.T) {

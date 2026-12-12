@@ -518,10 +518,10 @@ func (h *Host) Server(handler http.Handler) *http.Server {
 // Front: the HTTP handler (for httptest).
 func (h *Host) Front() *front.Front { return h.fr }
 
-// Pool: the kernel pool (views of an instance, e.g. `events`).
+// Pool: the kernel pool (views of an instance).
 func (h *Host) Pool() *pool.Pool { return h.p }
 
-// Chain: the chain service (TakeHeaders, OfferProof, Reject, Status, Tx).
+// Chain: the chain service (TakeHeaders, OfferProof, Status, Tx; a rejection is Host.Reject).
 func (h *Host) Chain() *chain.Service { return h.svc }
 
 // Tool: the host's tool (gohost/tell): a service's own list (Tool.List), a fact's record, a durable

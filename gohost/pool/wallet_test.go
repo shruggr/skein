@@ -70,7 +70,7 @@ func TestSignStepNoRoundTrip(t *testing.T) {
 
 // Stage 8 (M-7) "a host with no wallet is the host's fault": the signing step's due call fails and
 // writes nothing (the waiter still waiting, the signing thread with no step): the kernel dies of it
-// and that due call answers the error (the COMMIT and the handler's step, each its own job, written
+// and that due call answers the error (the admitting step and the handler's step, each its own job, written
 // before it; the host's due service makes it again after a back-off); a pool whose host has a wallet,
 // over the same store, steps it once, and the waiter's due call after it.
 func TestSignNoWalletIsHostFault(t *testing.T) {
@@ -80,7 +80,7 @@ func TestSignNoWalletIsHostFault(t *testing.T) {
 		p, rec := newPool(t, e, s, Config{})
 		makeSigner(t, p, "a", ik)
 		arrival := signedTo(t, newKey(t), ik, "/sign", sigRequest(t, []byte("x")))
-		c, err := commitOn(t, p, "a", arrival, checkOn(t, p, "a", arrival))
+		c, err := commitOn(t, p, "a", arrival, passWithStep(t, p, "a", arrival))
 		if err != nil || !committed(c) {
 			t.Fatalf("the admission's job: %+v %v", c, err)
 		}
@@ -189,7 +189,7 @@ func TestFailingDrawIsHostFault(t *testing.T) {
 		p, rec := newPool(t, e, mem.New(), Config{Wallet: flaky})
 		makeSigner(t, p, "a", ik)
 		arrival := signedTo(t, client, ik, "/sign", encFrame(t, client, "a field key"))
-		c, err := commitOn(t, p, "a", arrival, checkOn(t, p, "a", arrival))
+		c, err := commitOn(t, p, "a", arrival, passWithStep(t, p, "a", arrival))
 		if err != nil || !committed(c) {
 			t.Fatalf("the admission's job: %+v %v", c, err)
 		}

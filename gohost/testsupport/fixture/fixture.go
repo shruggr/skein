@@ -15,7 +15,6 @@ import (
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 
-	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/store"
 )
 
@@ -83,14 +82,4 @@ func Files(t testing.TB, src store.Store, dir string) []any {
 		out = append(out, map[string]any{"path": filepath.ToSlash(rel), "mode": mode, "blob": blob(t, src, b)})
 	}
 	return out
-}
-
-// TxstatusArgs: skein_boot's arguments for instance handle: images/default with txstatus installed
-// (`../txstatus`), regtest.
-func TxstatusArgs(t testing.TB, src store.Store, handle string) []byte {
-	t.Helper()
-	img := Files(t, src, filepath.Join(Root(), "images", "default"))
-	img = append(img, map[string]any{"path": "etc/apps.json", "mode": "100644", "blob": blob(t, src, []byte(`{"install": ["../txstatus"]}`))})
-	apps := map[string]any{"../txstatus": Files(t, src, Txstatus())}
-	return dagcbor.MustEncode(map[string]any{"image": img, "apps": apps, "identity": Identity, "handle": handle, "time": []any{1764547200, 0}})
 }

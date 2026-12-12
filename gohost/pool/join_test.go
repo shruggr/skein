@@ -94,8 +94,8 @@ func TestJoin(t *testing.T) {
 			var ca, cb Entered
 			if err := p.Job(ctx, "ts", func(w *Writer) error {
 				aa, ab := request("/txstatus/submit", ba), request("/txstatus/submit", bb)
-				ra := checkW(t, w, aa)
-				rb := checkW(t, w, ab)
+				ra := passW(t, w, aa)
+				rb := passW(t, w, ab)
 				var err error
 				if ca, err = commitIn(w, aa, ra); err != nil {
 					return err

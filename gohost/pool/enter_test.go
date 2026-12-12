@@ -674,7 +674,7 @@ func TestPingRacing(t *testing.T) {
 				x, y := pingOf("a"), pingOf("a")
 				below(t, p, "a", func(wa *Writer) {
 					below(t, p, "a", func(wb *Writer) {
-						rx, ry := checkW(t, wa, x), checkW(t, wb, y)
+						rx, ry := passW(t, wa, x), passW(t, wb, y)
 						commitW(t, wa, x, rx)
 						n, keys := logLen(t, p, "a"), dump(t, s, "a")
 						from := ws.count()

@@ -45,7 +45,6 @@ type Status struct {
 	TxStatus    string `json:"txStatus"`
 	StatusCode  int    `json:"status,omitempty"`
 	Timestamp   string `json:"timestamp"`
-	BlockHash   string `json:"blockHash,omitempty"`
 	BlockHeight uint64 `json:"blockHeight,omitempty"`
 	MerklePath  string `json:"merklePath,omitempty"`
 	ExtraInfo   string `json:"extraInfo,omitempty"`

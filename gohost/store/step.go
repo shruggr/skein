@@ -1,6 +1,6 @@
 package store
 
-// THE STEP A COMMIT SETTLES (kernel-app-agreed-2026-12-10 section 3; plan-ka-stage3 B.1-B.4). The
+// THE STEP THE STORE SETTLES AT ITS COMMIT (kernel-app-agreed-2026-12-10 section 3; plan-ka-stage3 B.1-B.4). The
 // kernel hands a set writer's open batch ONE step (Conditional.Step), naming no tick and no parent:
 //
 //	{thread: link, facts: [{name, id: link}], ended: bool, client?: link, kernel: link}

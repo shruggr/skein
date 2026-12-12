@@ -54,7 +54,7 @@ func Root(t testing.TB) *wallet.CompletedProtoWallet {
 }
 
 // Send: one signed POST to the instance — the record {method POST, path, query "", headers, body,
-// signature} handed in (front.ServeRecord, or a CHECK and COMMIT on the pool): its status and body.
+// signature} handed in (front.ServeRecord, or a view pass and the job's write on the pool): its status and body.
 type Send func(path string, headers map[string]string, body []byte, signature dagcbor.Raw) (int, []byte, error)
 
 // SetUpDemo: the demo overlay instance (made from Overlay(t); its identity key `identity`) claimed by

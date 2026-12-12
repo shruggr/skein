@@ -177,8 +177,8 @@ func (w *world) boot(h string) {
 }
 
 // txstatusImage: the txstatus fixture as instance handle — images/default with ../txstatus installed
-// (fixture.TxstatusArgs's files) — as the {image} call's given side (every file's git blob and the
-// input object, by CID bytes) and the input object's CID.
+// (images/default and fixture.Txstatus(), walked by files below) — as the {image} call's given side
+// (every file's git blob and the input object, by CID bytes) and the input object's CID.
 func txstatusImage(t testing.TB, handle string) (map[string][]byte, cid.Cid) {
 	t.Helper()
 	given := map[string][]byte{}
@@ -737,7 +737,7 @@ func (w *world) heard(h string, txid chainhash.Hash) map[string]any {
 
 // plan-ka-chain 8.6 test 4: an app hears the status of a transaction it handed to the chain itself.
 // /txstatus/make's handler submits A (its step states the follow fact and subscribes `status` to
-// it); /txstatus/checkmake's check submits B (the ADMITTING step states B's follow fact, READY.follow;
+// it); /txstatus/checkmake's check submits B (the ADMITTING step states B's follow fact, its `follow`;
 // the handler subscribes). Each mined status is delivered once and taken (its proof checked by the
 // kernel), and the app's class hears it. Nothing here waits on the order the host runs things in:
 // each outcome is waited for.

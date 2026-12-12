@@ -15,7 +15,7 @@ import (
 )
 
 // plan-ka-chain 8: the chain call `submit` from a handler (txstatus's /txstatus/make, make2 and
-// makefail), end to end through the pool: CHECK on a view, COMMIT in a job, the thread's due calls.
+// makefail), end to end through the pool: the view pass on a view, the job's write in a job, the thread's due calls.
 
 // make2Body: txstatus's make2 body, dag-cbor {beefs: [bytes]}.
 func make2Body(beefs ...[]byte) []byte {
@@ -47,7 +47,7 @@ func refusedCode(m map[string]any) string {
 // same half. Two hosts over fresh stores of the same chain: one admits A through the kernel.beef
 // row, the other through /txstatus/make, whose handler submits it. The chain areas after are the
 // same, and so is the follow fact's {txid, version, status}. At the chain package: the service's
-// Check with nothing pending and the CHECK frame's Reply.Chain for the same BEEF are the same part.
+// Check with nothing pending and the view pass frame's Reply.Chain for the same BEEF are the same part.
 func TestSubmitSameHalfAsRoute(t *testing.T) {
 	eachEnv(t, func(t *testing.T, e *env) {
 		var base store.Engine = memStore(t)
@@ -71,7 +71,7 @@ func TestSubmitSameHalfAsRoute(t *testing.T) {
 		}
 		x := e.check("x", beefOf(t, a))
 		if !reflect.DeepEqual(*half, *x.e.Half) {
-			t.Fatalf("the service's half and the CHECK frame's differ:\n%+v\n%+v", *half, *x.e.Half)
+			t.Fatalf("the service's half and the view pass frame's differ:\n%+v\n%+v", *half, *x.e.Half)
 		}
 		r, err := e.commitOf("x", x)
 		if err != nil {

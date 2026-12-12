@@ -20,10 +20,10 @@
 //
 // The host's libp2p node key (gohost/p2p: one node per host) is NodeKey: a host service's key, the
 // ProviderKey derivation ([2, "skein provider"], key ID `libp2p`, counterparty self) applied to the
-// host's key — the name's key when a name is set, else the master key (plan-host-cleanups.md stage 4 and
-// follow-up A). Under another protocol than the instances' keys, it is no instance's identity key. A
+// derivation key — the name's key when a name is set, else the master key (plan-host-cleanups.md stage
+// 4 and follow-up A). Under another protocol than the instances' keys, it is no instance's identity key. A
 // host service's secret (the broadcaster's callback token, follow-up D) is ServiceHMAC: go-sdk's wallet
-// HMAC under the same host's key and provider protocol.
+// HMAC under the same derivation key and provider protocol.
 //
 // A host service that needs a go-sdk wallet object for go-sdk's own code takes the instance's from
 // Wallet (a ProtoWallet over the instance's key); the kernel's calls never go there.
@@ -68,7 +68,7 @@ type Keys struct {
 	name   string         // the shared name; "": each instance's own handle
 	shared *ec.PrivateKey // a shared name's one key (nil: a key per handle, in the cache)
 	peer   []byte         // a shared name: the node key's public half, compressed (the peer-key lookup)
-	host   *ec.PrivateKey // the host's key: the name's key when a name is set, else the master key
+	host   *ec.PrivateKey // the derivation key: the name's key when a name is set, else the master key
 	node   *ec.PrivateKey
 	cache  *cache         // derived keys by handle (no shared name)
 	sg     *signer.Signer // nil: this Keys answers no frame
@@ -106,7 +106,7 @@ func Master(master *ec.PrivateKey, name string, cacheSize int, sg *signer.Signer
 	return &Keys{master: master, cache: newCache(cacheSize), host: master, node: node, sg: sg}, nil
 }
 
-// nodeKey: the node key under the host's key hk: the host service `libp2p`'s key (ProviderKey).
+// nodeKey: the node key under the derivation key hk: the host service `libp2p`'s key (ProviderKey).
 func nodeKey(hk *ec.PrivateKey) (*ec.PrivateKey, error) { return ProviderKey(hk, "libp2p") }
 
 // Name: the derivation name every instance's key uses; "": each instance's own handle.
@@ -127,12 +127,12 @@ func (k *Keys) key(handle string) (*ec.PrivateKey, error) {
 	return k.cache.put(handle, ik), nil
 }
 
-// NodeKey: the key of the host's one libp2p node (its peer ID): ProviderKey(the host's key, "libp2p") —
-// the host's key being the name's key when a name is set, else the master key.
+// NodeKey: the key of the host's one libp2p node (its peer ID): ProviderKey(the derivation key,
+// "libp2p") — the derivation key being the name's key when a name is set, else the master key.
 func (k *Keys) NodeKey() *ec.PrivateKey { return k.node }
 
-// ServiceHMAC: the host service id's secret over data: go-sdk's wallet HMAC under the host's key (the
-// name's key when a name is set, else the master key), protocol [2, "skein provider"], key ID id,
+// ServiceHMAC: the host service id's secret over data: go-sdk's wallet HMAC under the derivation key
+// (the name's key when a name is set, else the master key), protocol [2, "skein provider"], key ID id,
 // counterparty self.
 func (k *Keys) ServiceHMAC(ctx context.Context, id string, data []byte) ([32]byte, error) {
 	w, err := wallet.NewCompletedProtoWallet(k.host)
@@ -148,8 +148,8 @@ func (k *Keys) ServiceHMAC(ctx context.Context, id string, data []byte) ([32]byt
 }
 
 // ServiceWallet: the wallet (go-sdk's) of the host service named id: its identity key is
-// ProviderKey(the host's key, id) — the host's key being the name's key when a name is set, else the
-// master key, as NodeKey's. The broadcaster signs its rejections with ServiceWallet("broadcast").
+// ProviderKey(the derivation key, id) — the derivation key being the name's key when a name is set,
+// else the master key, as NodeKey's. The broadcaster signs its rejections with ServiceWallet("broadcast").
 func (k *Keys) ServiceWallet(id string) (wallet.Interface, error) {
 	sk, err := ProviderKey(k.host, id)
 	if err != nil {

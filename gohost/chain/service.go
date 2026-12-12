@@ -201,7 +201,7 @@ const retries = 16
 // and the call answers at once: `{pass: {…}}` with the half as the store's conditions, or
 // `{refused: {status, code, reason}}` (the chain's word) with none. Nothing is written or reserved:
 // the half rides the write of the step this call belongs to (the pool's join); a version it read
-// that changed refuses that write (ErrRefused, the kernel's `again`), and the call is made again
+// that changed refuses that write (store.ErrRefused), and the call is made again
 // from a fresh read — the scripts it passed are not run again (the validated set, Q-F). What the
 // write saves the store reports (store.Engine.OnSave), as every save.
 //

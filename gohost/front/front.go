@@ -44,10 +44,10 @@ import (
 
 const (
 	// DefaultMaxBody: the largest request body taken. The body is copied into the kernel's memory
-	// several times per call and the pool discards a kernel past 128 MiB.
+	// several times per call and the pool discards a kernel past pool.DefaultMaxMemory.
 	DefaultMaxBody = 4 << 20
 	// DefaultAnswerWait: how long a request waits for its answer after the commit: a waiting
-	// thread's fact `kernel/thread/<thread>` (design 2d). Then 202.
+	// thread's fact `kernel/thread/<thread>` (kernel-app section 7). Then 202.
 	DefaultAnswerWait = 30 * time.Second
 	// DefaultRequestTimeout: the whole request, the waits for a turn and a slot included.
 	DefaultRequestTimeout = 60 * time.Second
@@ -290,7 +290,8 @@ func writeNoInstance(w http.ResponseWriter, h string) {
 //     rec.Payload(), the {method, path, query, headers, body} the kernel gets.
 //
 // Whatever the caller did, this entry never reads rec.Signature: the kernel's check verifies it and
-// refuses a signed request admitted once (its replay map), and the row's role decides who may call.
+// refuses a signed request admitted once (its `kernel/unique` fact), and the row's role decides who
+// may call.
 //
 // Also the caller's: bounding the body (MaxBody is the HTTP body's), and not calling this from inside
 // an instance's job (it calls the pool) or after the host's Stop began (the store closes).
@@ -332,8 +333,7 @@ func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h str
 	f.await(ctx, client, w, h, e.Thread)
 }
 
-// failed: a pool or service error, mapped to what the client is told. wrote: whether the failed
-// step may have written (a commit), for the text.
+// failed: a pool or service error, mapped to what the client is told.
 func (f *Front) failed(w http.ResponseWriter, client context.Context, h, what string, err error) {
 	if client.Err() != nil {
 		return // the client is gone; nobody to answer

@@ -710,7 +710,7 @@ func TestDeliveryTakesEveryVersionInOrder(t *testing.T) {
 // ------------------------------------------------------------------ plan-host-events.md stage 3
 
 // failing: a store whose writers' batch commits of one set fail while armed: `skip` of them pass
-// first, then `fail` fail (a COMMIT's write records its admitting step, its due write the processing).
+// first, then `fail` fail (a request's job's write records its admitting step, its due write the handler's step).
 type failing struct {
 	store.Engine
 	mu         sync.Mutex
@@ -964,7 +964,7 @@ func TestTwoAppsEachTakeEveryVersionOnce(t *testing.T) {
 	})
 }
 
-// A delivery whose COMMIT recorded its entry but whose handler's due call failed (its write refused)
+// A delivery whose job's write recorded its admitting step but whose handler's due call failed (its write refused)
 // is not lost: the due service makes the call again; a newer version saved meanwhile is delivered
 // too. Both versions are taken, in order, each once.
 func TestNotProcessedThenNewer(t *testing.T) {
@@ -980,7 +980,7 @@ func TestNotProcessedThenNewer(t *testing.T) {
 		w.wantStatus("ts", a, "pending")
 		w.quiet()
 		name := chain.TxName(*a.TxID())
-		w.s.arm("ts", 1, 1) // the next COMMIT lands, the next write (its handler's due call) fails
+		w.s.arm("ts", 1, 1) // the next job's write lands, the next write (its handler's due call) fails
 		fork := w.c.Height()
 		w.mine(a) // version 2
 		eventually(t, "the due call's write refused", func() bool {

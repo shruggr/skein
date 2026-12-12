@@ -79,11 +79,6 @@ func at(n int64) time.Time { return time.Unix(1764547300+n, 0) }
 
 func post(path string, body []byte) map[string]any { return request("POST", path, body) }
 
-// ping: the {answer} arrival of a ping (B-1): `source`'s `fact` changed, for the event row `route`.
-func ping(route, source, fact string) map[string]any {
-	return map[string]any{"answer": map[string]any{"from": "sub", "name": "kernel/srv/sub/" + source + "/" + fact, "body": map[string]any{"route": route}}}
-}
-
 // THE PIN of the chain's facts layout (one writer, Go; one reader, the kernel): facts the Go chain
 // service wrote, read by the embedded kernel with source `chain` — every version of one fact in
 // order, its latest, a prefix — exactly as the service reads them back; another instance's facts by

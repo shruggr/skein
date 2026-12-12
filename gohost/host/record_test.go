@@ -98,7 +98,7 @@ func sameAnswer(t testing.TB, what string, http, rec reply) {
 	}
 }
 
-// H1, H2: a record handed in answers as the same request over HTTP: a read, a READY commit, the
+// H1, H2: a record handed in answers as the same request over HTTP: a read, a committed request, the
 // kernel's refusal, the host's 404, an instance named by host name, the wait for a thread's fact, a
 // submit to the fixture app, and the text refusals; the two /ping are the same request: logged once
 // (kernel-app stage 1: one thread), both answered from it.
@@ -149,7 +149,7 @@ func TestServeRecordSame(t *testing.T) {
 			handed := v.handIn("example.com", front.Record{Method: "POST", Path: "/@sg/fieldsrun-sign", Headers: map[string]string{"content-length": fmt.Sprint(len(waitFrame))}, Body: waitFrame})
 			waited(t, handed)
 			sameAnswer(t, "await", overHTTP, handed)
-			// A submit to the fixture app (the chain's CHECK and the joined COMMIT): each with its own
+			// A submit to the fixture app (the chain's view pass and the joined job's write): each with its own
 			// spend, both answered {txid}.
 			v.txstatus("ts")
 			f := v.chain.Fund(2)
@@ -237,7 +237,7 @@ func (v *env) signedRecord(t testing.TB, s sent, gate bool) (string, front.Recor
 // H1: a signed record handed in is checked by the kernel. The answers equal the HTTP answers to the
 // same routes before signing; the door names brc104 and the client's key; a signature that does
 // not verify gets the kernel's 401 and nothing is logged; the same record handed in again (no gate)
-// gets the kernel's 409 (its replay map).
+// gets the kernel's 409 (its `kernel/unique` fact).
 func TestServeRecordSigned(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
@@ -291,7 +291,7 @@ func TestServeRecordSigned(t *testing.T) {
 		if d["scheme"] != "brc104" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
 			t.Fatalf("door %v", d)
 		}
-		// Again, past no gate: the kernel's replay map refuses it.
+		// Again, past no gate: the kernel's `kernel/unique` fact refuses it.
 		r = v.handIn(hostP, recP)
 		wantErr(t, r, 409, "ERR_REPLAYED")
 		if _, _, desc := hostErr(t, r); !strings.Contains(desc, "admitted already") {

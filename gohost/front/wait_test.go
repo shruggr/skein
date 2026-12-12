@@ -483,14 +483,14 @@ func TestWaitThreadFact(t *testing.T) {
 }
 
 // A handler's due call that fails (kernel-app stage 3: its write refused) is made again by the due
-// service: the COMMIT landed, the client waits, and is answered once the call is made again; each
+// service: the job's write landed, the client waits, and is answered once the call is made again; each
 // thread's steps stated once.
 func TestWaitNotProcessed(t *testing.T) {
 	for _, b := range enginetest.Backends() {
 		t.Run(b.Name, func(t *testing.T) {
 			f, s, _ := waitFrontOn(t, b)
 			s.mu.Lock()
-			s.skip, s.fail = 1, 1 // the COMMIT passes; the handler's due call fails
+			s.skip, s.fail = 1, 1 // the job's write passes; the handler's due call fails
 			s.mu.Unlock()
 			if w := serve(f, "/ping"); w.Code != 200 {
 				t.Fatalf("%d %s", w.Code, w.Body)

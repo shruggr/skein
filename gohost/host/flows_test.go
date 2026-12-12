@@ -61,10 +61,10 @@ func TestHostAnswers(t *testing.T) {
 	})
 }
 
-// A read row's answer, as the kernel gave it (status, type, body); a READY's committed answer; a
+// A read row's answer, as the kernel gave it (status, type, body); a committed request's answer; a
 // waiting thread answered later, once its fact `kernel/thread/<thread>` is handed over (design 2d):
 // it waits on a signing thread (its one step asks the instance's wallet).
-func TestReadAndReady(t *testing.T) {
+func TestReadAndAnswer(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{answerWait: 20 * time.Second})
 		v.app("app", true)
@@ -92,7 +92,7 @@ func TestReadAndReady(t *testing.T) {
 // A request whose thread does not end within answerWait is answered 202 accepted, naming its thread,
 // and its waiter let go; the host goes on. (Since kernel-app stage 8 nothing waits for an answer from
 // outside: the request waits on a thread that is never due, stillApp.)
-func TestReadyTimeout(t *testing.T) {
+func TestAnswerTimeout(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{answerWait: 300 * time.Millisecond})
 		v.app("app", true)

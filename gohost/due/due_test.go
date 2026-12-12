@@ -115,8 +115,8 @@ func say() map[string]any {
 var sayAt = time.Unix(1764547300, 0)
 
 // txstatusImage: the txstatus fixture as instance handle — images/default with ../txstatus installed
-// (fixture.TxstatusArgs's files) — as the {image} call's given side (every file's git blob and the
-// input object, by CID bytes) and the input object's CID.
+// (images/default and fixture.Txstatus(), walked by files below) — as the {image} call's given side
+// (every file's git blob and the input object, by CID bytes) and the input object's CID.
 func txstatusImage(t testing.TB, handle string) (map[string][]byte, cid.Cid) {
 	t.Helper()
 	given := map[string][]byte{}
@@ -303,7 +303,7 @@ func TestCrashChild(t *testing.T) {
 
 // Kernel-app stage 3, A.9 1 and 2. A crash between a request's commit step and its handler's step
 // (the process killed at the job's due call) loses nothing: a new host on the same pebble home starts
-// its durable due service, which is told the COMMIT's save again from its progress and makes the
+// its durable due service, which is told the admitting step's save again from its progress and makes the
 // due call; the handler's step lands once (its fact stated once; the thread's steps: the commit step
 // and the handler's). A start again tells everything again: nothing more is written. And a repeat
 // Pool.Due for the thread writes nothing: no save, "nothing to do".

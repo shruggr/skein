@@ -45,7 +45,7 @@ type Run struct {
 	Headers   string
 	Arc       string // -arc: the broadcaster's API (POST /tx, GET /tx/<txid>)
 	ArcEvents string // -arc-events: the broadcaster's status stream (GET /events)
-	ArcToken  string // -arc-token: the callback token; "" → derived from the host's key (broadcast.Token)
+	ArcToken  string // -arc-token: the callback token; "" → derived from the derivation key (broadcast.Token)
 
 	P2PListen    Strings // -p2p-listen (repeatable): the host's libp2p node's addresses; none: no libp2p
 	P2PBootstrap Strings // -p2p-bootstrap (repeatable): peers the node dials
@@ -205,7 +205,7 @@ func (r *Run) Broadcast(log *slog.Logger) (*broadcast.Service, error) {
 		Events: arcadeclient.New(strings.TrimRight(r.ArcEvents, "/"), token, nil, log), Log: log})
 }
 
-// arcToken: -arc-token when given; else the token derived from the host's key (broadcast.Token: the
+// arcToken: -arc-token when given; else the token derived from the derivation key (broadcast.Token: the
 // home's master key, made when absent as the host makes it, and -key-name).
 func (r *Run) arcToken() (string, error) {
 	if r.ArcToken != "" {

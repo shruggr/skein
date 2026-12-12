@@ -12,7 +12,7 @@ package due
 // next step in a write of its own, or answers that nothing is to do (a repeat, a thread not due).
 // Calls are never merged: two facts naming one thread are two calls.
 //
-// The stock host writes ONE STEP AT A TIME: a COMMIT's job writes its admitting step and ends; this
+// The stock host writes ONE STEP AT A TIME: a request's job writes its admitting step and ends; this
 // service makes every step after it — a handler's, a launched thread's, a woken waiter's — each
 // call a job of its own in the instance's queue, after the jobs queued before it (other requests are
 // handled before a handler's step runs). No guarantee rests on that order: a step's write holds what

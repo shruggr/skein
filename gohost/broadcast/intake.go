@@ -95,8 +95,8 @@ func (s *Service) offer(ctx context.Context, txid chainhash.Hash, path []byte, h
 }
 
 // reject: the broadcaster's rejection word to the chain: a signed request to the chain instance
-// (host.Host.Reject: POST /kernel/reject, signed with the broadcaster's own key), whose check and
-// COMMIT are the kernel's, the chain module's decision (never a proven transaction or one with a proven descendant; its spenders follow). A
+// (host.Host.Reject: POST /kernel/reject, signed with the broadcaster's own key), whose view pass
+// and the job's write are the kernel's, the chain module's decision (never a proven transaction or one with a proven descendant; its spenders follow). A
 // transaction the chain does not hold (404) or a proven one (409) → logged.
 func (s *Service) reject(ctx context.Context, txid chainhash.Hash, word string) error {
 	status, body, err := s.h.Reject(ctx, txid, word)

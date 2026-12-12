@@ -19,8 +19,8 @@
 // engine's log is one, in order), so nothing is ever written on top of a write that was lost.
 //
 // Host records (the broadcaster's queue, a product's markers and the like) live in the same database
-// under keys whose first byte is none of the block, member, key, chain and save index tags, nor the
-// retired pointer tag (CheckRecordKey).
+// under keys whose first byte is none of the block, member, key, chain and save index tags
+// (CheckRecordKey).
 //
 // THE CHAIN AREA (plan-chain-slice-go.md A2-A7; design-agreed-2026-12-05 sections 2, 3): one more
 // space beside the sets, owned by the host's chain service. It holds blocks (its own membership) and
@@ -80,11 +80,10 @@ var (
 	// ErrBadName: a set name that is empty or holds a 0x00 byte.
 	ErrBadName = errors.New("store: a set name is not empty and holds no 0x00 byte")
 	// ErrNotRecord: a host record key that is empty or starts with a block, member, key, chain or
-	// save index tag, or the retired pointer tag.
+	// save index tag.
 	ErrNotRecord = errors.New("store: not a host record key")
-	// ErrRefused: a condition no longer holds — a chain condition, or a read of another source
-	// (Range); nothing of the batch was written (the kernel's commit import answers -3). The error is
-	// a *Refused naming it.
+	// ErrRefused: a read the write depends on changed — a chain condition, or a read of another
+	// source (Range); nothing of the batch was written. The error is a *Refused naming it.
 	ErrRefused = errors.New("store: refused by the chain")
 	// ErrNotOneFact: a commit holds a read of another source (a set, or the chain area) that is not
 	// inside one fact (FactOf): there is no fact to hold it by. A caller's fault; nothing written.
@@ -93,7 +92,7 @@ var (
 	ErrOneStep = errors.New("store: a batch settles one step")
 )
 
-// Refused: the chain condition that failed (errors.Is(err, ErrRefused)).
+// Refused: the read that changed (errors.Is(err, ErrRefused)).
 type Refused struct {
 	Source string // "" a chain condition, or (Own) the writer's own read; else the Range's source (a set, or ChainSource)
 	Own    bool   // a read of the writer's own set (Range.Own)

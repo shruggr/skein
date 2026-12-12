@@ -14,7 +14,8 @@ import (
 	"github.com/shruggr/skein/gohost/store/mem"
 )
 
-// Design 2c (format 16): a COMMIT saves its entry alone (write 1), then processes it (write 2).
+// Design 2c: a request's job's write saves its admitting step alone, then the handler's due call
+// runs its handler.
 
 // stepLines: a pool log that counts the kernel's step lines (`say`, at Debug; each, ended or
 // failed, carries the step's fuel: " · fuel <n>", scheduler.zig timing): how often a handler ran,
@@ -58,7 +59,7 @@ func TestTwoWritesRerunRunsHandlerOnce(t *testing.T) {
 			t.Fatalf("%d step lines for a plain commit", plain)
 		}
 		a := request("/ping", []byte("x"))
-		r := checkOn(t, p, "a", a)
+		r := passWithStep(t, p, "a", a)
 		n := logLen(t, p, "a")
 		before = lines.count()
 		f.set(failNth("a", 1, 1, &store.Refused{Key: []byte("k")}), nil)
@@ -91,7 +92,7 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 			f := &faulty{Engine: s}
 			p, rec := newPool(t, e, f, Config{})
 			makeInstance(t, p, "a")
-			ready := check(t, p, "a", "/ping")
+			ready := passOf(t, p, "a", "/ping")
 			n, before := logLen(t, p, "a"), len(rec.of("a"))
 			var c Entered
 			err := p.Job(context.Background(), "a", func(w *Writer) error {

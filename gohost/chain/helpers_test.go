@@ -38,8 +38,8 @@ import (
 )
 
 // The chain service run as the host runs it: the chain module run by the service (module.go), its
-// reads answered by the service, an instance's commit the fixture app txstatus's submit — CHECK
-// (kernel.beef: chain.check, the half kept with it) on a view, then COMMIT in a job, the half joined
+// reads answered by the service, an instance's commit the fixture app txstatus's submit — the view
+// pass (kernel.beef: chain.check, the half kept with it) on a view, then the job's write, the half joined
 // to the admitting step's write (the pool's join). Every test runs on each engine and on both stores.
 
 // The repository root (gohost/chain → ..).
@@ -108,18 +108,18 @@ func eachEnv(t *testing.T, f func(t *testing.T, e *env)) {
 
 // ------------------------------------------------------------------ the store, hooked
 
-// hooked: the install's store with hooks: on an instance's save (the commit of an admitting step: a
-// COMMIT's write, kernel-app stage 4), on the
+// hooked: the install's store with hooks: on an instance's save (the commit of an admitting step: the
+// job's write, kernel-app stage 4), on the
 // chain area's own writes (Engine.ChainCommit: the service's header writes, follow-ons, proofs), and
 // a count of the chain views' reads of header facts, the tip and header blocks.
 type hooked struct {
 	store.Engine
 	mu sync.Mutex
-	// onSave: called before a Commit of set that settles an admitting step (a COMMIT's write, with
+	// onSave: called before a Commit of set that settles an admitting step (the job's write, with
 	// its chain part); a non-nil error is that Commit's answer, nothing written.
 	onSave func(set string) error
 	// onChained: called before a Commit of set that carries a chain part (store.Conditional.Chain:
-	// a COMMIT's, or a due write's whose step made chain calls); a non-nil error is that Commit's
+	// a request's job's write, or a due write's whose step made chain calls); a non-nil error is that Commit's
 	// answer, nothing written.
 	onChained func(set string) error
 	// The n-th ChainCommit from now first runs before; then, with err, returns it instead of writing

@@ -89,7 +89,7 @@ func TestTwoHostsOneCount(t *testing.T) {
 				defer e.Close()
 				p, _ := newPool(t, e, mem.New(), Config{})
 				makeInstance(t, p, "a")
-				c, err := commitOn(t, p, "a", arrival, checkOn(t, p, "a", arrival))
+				c, err := commitOn(t, p, "a", arrival, passWithStep(t, p, "a", arrival))
 				if err != nil || !committed(c) {
 					t.Fatalf("%+v %v", c, err)
 				}

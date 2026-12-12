@@ -150,7 +150,7 @@ func TestCommitsInOrder(t *testing.T) {
 		const n = 50
 		readies := make([]pend, n)
 		for i := range readies {
-			readies[i] = check(t, p, "a", "/c")
+			readies[i] = passOf(t, p, "a", "/c")
 		}
 		hold, held := make(chan struct{}), make(chan struct{})
 		go p.Job(context.Background(), "a", func(*Writer) error { close(held); <-hold; return nil })
@@ -232,7 +232,7 @@ func TestAnotherWriterFirstBothLand(t *testing.T) {
 			f := &faulty{Engine: s}
 			p, _ := newPool(t, e, f, Config{})
 			makeInstance(t, p, "a")
-			ready := check(t, p, "a", "/c")
+			ready := passOf(t, p, "a", "/c")
 			before := logLen(t, p, "a")
 			var once sync.Once
 			saves := 0
@@ -294,7 +294,7 @@ func TestFailedWriteWritesNothing(t *testing.T) {
 				return c, err
 			}
 			before := logLen(t, p, "a")
-			ready := check(t, p, "a", "/ping")
+			ready := passOf(t, p, "a", "/ping")
 			f.set(failNth("a", 1, 1, errDisk), nil)
 			_, err := job(ready)
 			f.set(nil, nil)
@@ -432,7 +432,7 @@ func TestCancelBetweenPassAndWrite(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
 		p, _ := newPool(t, e, mem.New(), Config{Size: 1})
 		makeInstance(t, p, "a")
-		ready := check(t, p, "a", "/c")
+		ready := passOf(t, p, "a", "/c")
 		before := logLen(t, p, "a")
 		ctx, cancel := context.WithCancel(context.Background())
 		err := p.Job(ctx, "a", func(w *Writer) error {
@@ -761,7 +761,7 @@ func TestOpenReadsDoNotGrow(t *testing.T) {
 				t.Fatal(err)
 			}
 			job, g = rc.gets.Load()-g, rc.gets.Load()
-			check(t, p, h, "/c")
+			passOf(t, p, h, "/c")
 			return job, rc.gets.Load() - g
 		}
 		j0, v0 := reads()

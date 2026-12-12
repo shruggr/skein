@@ -77,9 +77,9 @@ func newKey(t testing.TB) *ec.PrivateKey {
 	return k
 }
 
-// checkW: a pass of x on the writer w (one call over the writer's store, nothing written), which
+// passW: a pass of x on the writer w (one call over the writer's store, nothing written), which
 // built a step; its answer.
-func checkW(t testing.TB, w *Writer, x arrival) kernel.Entered {
+func passW(t testing.TB, w *Writer, x arrival) kernel.Entered {
 	t.Helper()
 	e, err := w.p.call(w.ctx, w.handle, w.st, x.in(t), nil, nil)
 	if err != nil {
@@ -225,7 +225,7 @@ func TestGuardDifferentFactsNoRerun(t *testing.T) {
 			p, _ := newPool(t, e, s, Config{})
 			claimed(t, p, "a")
 			x, y := signedReq(t, newKey(t), "/user", []byte("x")), signedReq(t, newKey(t), "/user", []byte("y"))
-			rx, ry := checkOn(t, p, "a", x), checkOn(t, p, "a", y)
+			rx, ry := passWithStep(t, p, "a", x), passWithStep(t, p, "a", y)
 			if len(rx.Reads) == 0 {
 				t.Fatal("the pass's own reads were not noted")
 			}
@@ -267,7 +267,7 @@ func TestGuardRoleRemoved(t *testing.T) {
 		}
 		grant("add")
 		arr := signedReq(t, admin, "/admin", nil)
-		r := checkOn(t, p, "a", arr)
+		r := passWithStep(t, p, "a", arr)
 		grant("remove")
 		n := logLen(t, p, "a")
 		c, err := commitOn(t, p, "a", arr, r)
@@ -305,7 +305,7 @@ func TestGuardRouteChanged(t *testing.T) {
 			{"/user", "add", map[string]any{"kind": "request", "path": "/user", "role": "root", "handler": "next.main.handle"}, 403},
 		} {
 			arr := signedReq(t, newKey(t), tc.path, nil)
-			r := checkOn(t, p, "a", arr)
+			r := passWithStep(t, p, "a", arr)
 			route(tc.op, tc.row)
 			n := logLen(t, p, "a")
 			c, err := commitOn(t, p, "a", arr, r)
@@ -337,14 +337,14 @@ func TestGuardAnyRouteChange(t *testing.T) {
 		}
 		elsewhere := map[string]any{"kind": "request", "path": "/elsewhere", "role": "user", "handler": "next.main.handle"}
 		arr := signedReq(t, newKey(t), "/user", nil)
-		r := checkOn(t, p, "a", arr)
+		r := passWithStep(t, p, "a", arr)
 		route("add", elsewhere)
 		c, err := commitOn(t, p, "a", arr, r)
 		if err != nil || c.Reruns != 1 || !committed(c) {
 			t.Fatalf("another row added: %+v %v", c, err)
 		}
 		arr = signedReq(t, newKey(t), "/user", nil)
-		r = checkOn(t, p, "a", arr)
+		r = passWithStep(t, p, "a", arr)
 		route("add", elsewhere)
 		c, err = commitOn(t, p, "a", arr, r)
 		if err != nil || c.Reruns != 0 || !committed(c) {
@@ -387,14 +387,14 @@ func TestGuardAppReinstalled(t *testing.T) {
 			}
 		}
 		arr := request("/c", []byte("reinstalled"))
-		r := checkOn(t, p, "a", arr)
+		r := passWithStep(t, p, "a", arr)
 		install()
 		c, err := commitOn(t, p, "a", arr, r)
 		if err != nil || c.Reruns != 1 || !committed(c) {
 			t.Fatalf("reinstalled: %+v %v", c, err)
 		}
 		arr = request("/c", []byte("set again"))
-		r = checkOn(t, p, "a", arr)
+		r = passWithStep(t, p, "a", arr)
 		install()
 		c, err = commitOn(t, p, "a", arr, r)
 		if err != nil || c.Reruns != 0 || !committed(c) {
@@ -408,7 +408,7 @@ func TestGuardAppReinstalled(t *testing.T) {
 // state (each admits: each builds a step), the first's write lands, then the second's: refused — its
 // read of the request's unique fact `kernel/unique/<key>` changed (watched, refusedOn) — and its call
 // again, the same arrival and time, answers 409 ERR_REPLAYED (one rerun); nothing of it written (the
-// log and the set's keys unchanged). This is what lets COMMIT's old duplicate_envelope re-check go:
+// log and the set's keys unchanged). This is what lets the old duplicate_envelope re-check go:
 // the unique read held by the write decides. Passed again, the same ERR_REPLAYED at the view pass.
 func TestGuardIdenticalSignedRacing(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -420,7 +420,7 @@ func TestGuardIdenticalSignedRacing(t *testing.T) {
 			var c Entered
 			below(t, p, "a", func(wa *Writer) {
 				below(t, p, "a", func(wb *Writer) {
-					r1, r2 := checkW(t, wa, arr), checkW(t, wb, arr)
+					r1, r2 := passW(t, wa, arr), passW(t, wb, arr)
 					commitW(t, wa, arr, r1)
 					n, keys := logLen(t, p, "a"), dump(t, s, "a")
 					from := ws.count()
@@ -498,7 +498,7 @@ func TestGuardTwoWritersOneState(t *testing.T) {
 			below(t, p, "a", func(a *Writer) {
 				below(t, p, "a", func(b *Writer) {
 					xa, xb := request("/ping", []byte("a")), request("/ping", []byte("b"))
-					ra, rb := checkW(t, a, xa), checkW(t, b, xb)
+					ra, rb := passW(t, a, xa), passW(t, b, xb)
 					ca := landW(t, a, xa, ra)
 					cb := landW(t, b, xb, rb)
 					if ca.Reruns != 0 || cb.Reruns != 0 {
@@ -510,7 +510,7 @@ func TestGuardTwoWritersOneState(t *testing.T) {
 						t.Fatalf("processed %d, %d", processedOf(t, a.st), processedOf(t, b.st))
 					}
 					x3 := request("/ping", []byte("a3"))
-					c3 := landW(t, a, x3, checkW(t, a, x3))
+					c3 := landW(t, a, x3, passW(t, a, x3))
 					if c3.Reruns != 0 {
 						t.Fatalf("%+v", c3)
 					}
@@ -552,7 +552,7 @@ func TestGuardStaleWriter(t *testing.T) {
 			makeInstance(t, p, "a")
 			below(t, p, "a", func(w *Writer) {
 				x := request("/ping", []byte("late"))
-				r := checkW(t, w, x)
+				r := passW(t, w, x)
 				for i := 0; i < 3; i++ {
 					commit(t, p, "a", "/c")
 				}
@@ -622,7 +622,7 @@ func TestGuardTwoProcessors(t *testing.T) {
 					}
 					tip := tipOn(t, p, "a")
 					x := request("/c", nil)
-					c := landW(t, wc, x, checkW(t, wc, x))
+					c := landW(t, wc, x, passW(t, wc, x))
 					if c.Reruns != 0 || !prevOf(t, p, "a", threadOf(c)).Equals(tip) {
 						t.Fatalf("%+v", c)
 					}
@@ -651,7 +651,7 @@ func TestInterleavedHandlersOnce(t *testing.T) {
 			below(t, p, "a", func(wa *Writer) {
 				below(t, p, "a", func(wb *Writer) {
 					xa, xb := request("/ping", []byte("A")), request("/ping", []byte("B"))
-					ra, rb := checkW(t, wa, xa), checkW(t, wb, xb)
+					ra, rb := passW(t, wa, xa), passW(t, wb, xb)
 					ta = threadOf(commitW(t, wa, xa, ra))
 					cb := landW(t, wb, xb, rb)
 					if cb.Reruns != 0 {
@@ -707,9 +707,9 @@ func TestGuardNoCheckAgain(t *testing.T) {
 			a, b := ch.Spend(fund, 0, 900, nil), ch.Spend(fund, 1, 900, nil)
 			xa, xb := request("/txstatus/submit", chaintest.BEEF(t, a)), request("/txstatus/submit", chaintest.BEEF(t, b))
 			below(t, p, "ts", func(wb *Writer) {
-				rb := checkW(t, wb, xb)
+				rb := passW(t, wb, xb)
 				below(t, p, "ts", func(wa *Writer) {
-					if c := commitW(t, wa, xa, checkW(t, wa, xa)); c.Reruns != 0 {
+					if c := commitW(t, wa, xa, passW(t, wa, xa)); c.Reruns != 0 {
 						t.Fatalf("%+v", c)
 					}
 				})

@@ -33,7 +33,7 @@ func TestNoRerunForAnotherCommit(t *testing.T) {
 		p, _ := newPool(t, e, s, Config{})
 		makeInstance(t, p, "a")
 		a := request("/ping", []byte("x"))
-		r := checkOn(t, p, "a", a)
+		r := passWithStep(t, p, "a", a)
 		commit(t, p, "a", "/ping")
 		n := logLen(t, p, "a")
 		c, err := commitOn(t, p, "a", a, r)
@@ -55,7 +55,7 @@ func TestRerunBound(t *testing.T) {
 		p, _ := newPool(t, e, f, Config{Size: 1})
 		makeInstance(t, p, "a")
 		a := request("/ping", nil)
-		r := checkOn(t, p, "a", a)
+		r := passWithStep(t, p, "a", a)
 		n := logLen(t, p, "a")
 		saves := 0
 		f.set(func(set string) error {
@@ -91,7 +91,7 @@ func TestRerunStore(t *testing.T) {
 			bootTxstatus(t, p, fs, "tu")
 			a, b := c.Spend(f, 0, 900, nil), c.Spend(f, 0, 800, nil)
 			aa, ab := request("/txstatus/submit", chaintest.BEEF(t, a)), request("/txstatus/submit", chaintest.BEEF(t, b))
-			ra, rb := checkOn(t, p, "ts", aa), checkOn(t, p, "tu", ab)
+			ra, rb := passWithStep(t, p, "ts", aa), passWithStep(t, p, "tu", ab)
 			n := logLen(t, p, "tu")
 			var once sync.Once
 			fs.set(func(set string) error {
@@ -141,7 +141,7 @@ func TestRerunStore(t *testing.T) {
 //     the first changed read it holds), and its call again finds T written: {commit: {thread: T}},
 //     nothing written.
 //
-// This is what lets COMMIT's old already_taken re-check go: the follow fact's read held by the write
+// This is what lets the old already_taken re-check go: the follow fact's read held by the write
 // decides.
 func TestRerunStatus(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *kernel.Engine) {
@@ -154,7 +154,7 @@ func TestRerunStatus(t *testing.T) {
 				bootTxstatus(t, p, ws, h)
 				tx := c.Spend(f, uint32(i), 900, nil)
 				sub := request("/txstatus/submit", chaintest.BEEF(t, tx))
-				if cs, err := commitOn(t, p, h, sub, checkOn(t, p, h, sub)); err != nil || !committed(cs) {
+				if cs, err := commitOn(t, p, h, sub, passWithStep(t, p, h, sub)); err != nil || !committed(cs) {
 					t.Fatalf("%s: %+v %v", tc, cs, err)
 				}
 				if _, err := svc.TakeHeaders(ctx, c.Height()+1, [][]byte{c.Mine(tx)}); err != nil {
@@ -194,7 +194,7 @@ func TestRerunStatus(t *testing.T) {
 				}
 				below(t, p, h, func(wa *Writer) {
 					below(t, p, h, func(wb *Writer) {
-						rx, ry := checkW(t, wa, x), checkW(t, wb, y)
+						rx, ry := passW(t, wa, x), passW(t, wb, y)
 						if len(ry.Reads) == 0 {
 							t.Fatalf("%s: the status's pass noted no read", tc)
 						}
@@ -283,7 +283,7 @@ func TestRerunAnswersAfterSave(t *testing.T) {
 					emits := len(rec.emits("a"))
 					f.set(c.fail(), nil)
 					arr := signedTo(t, client, ik, "/sign", frame)
-					out, err := commitOn(t, p, "a", arr, checkOn(t, p, "a", arr))
+					out, err := commitOn(t, p, "a", arr, passWithStep(t, p, "a", arr))
 					if err != nil {
 						t.Fatalf("%s: %v", name, err)
 					}
@@ -352,7 +352,7 @@ func TestRerunPeek(t *testing.T) {
 			say := func(v int64) {
 				t.Helper()
 				r := request("/txstatus/say", dagcbor.MustEncode(map[string]any{"name": name, "value": v}))
-				if c, err := commitOn(t, p, "a", r, checkOn(t, p, "a", r)); err != nil || !committed(c) {
+				if c, err := commitOn(t, p, "a", r, passWithStep(t, p, "a", r)); err != nil || !committed(c) {
 					t.Fatalf("say %d: %+v %v", v, c, err)
 				}
 				if err := runDue(p, "a"); err != nil { // its handler's step says it
@@ -371,7 +371,7 @@ func TestRerunPeek(t *testing.T) {
 
 			// Nothing changed between the pass and the write: one call, written.
 			say(1)
-			r := checkOn(t, p, "b", peek)
+			r := passWithStep(t, p, "b", peek)
 			if len(r.Reads) == 0 {
 				t.Fatal("the peek's pass noted no read of a")
 			}
@@ -390,7 +390,7 @@ func TestRerunPeek(t *testing.T) {
 			// request again is the first peek's thread, kernel-app stage 1 — this peek carries a field
 			// the app ignores, `n`, to be a request of its own.)
 			peek2 := request("/txstatus/peek", dagcbor.MustEncode(map[string]any{"source": "a", "name": name, "n": int64(2)}))
-			r = checkOn(t, p, "b", peek2)
+			r = passWithStep(t, p, "b", peek2)
 			say(2)
 			a2 := latestOf(t, p, "a", name).Record
 			n := logLen(t, p, "b")

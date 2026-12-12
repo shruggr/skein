@@ -395,7 +395,7 @@ func TestSettleStampedVersionNoted(t *testing.T) {
 						}
 						fired = true
 						r := request("/ping", []byte("R")) // landed with its handler's step: the restatement
-						landW(t, wc, r, checkW(t, wc, r))
+						landW(t, wc, r, passW(t, wc, r))
 					})
 					if d := dueW(t, wb, tp); !d.Stepped || !endedOn(t, p, "a", tp) {
 						t.Fatalf("/pings again: %+v", d)

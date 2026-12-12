@@ -96,8 +96,8 @@ func newKey(t testing.TB) *ec.PrivateKey {
 }
 
 // THE REJECTION THROUGH THE CHAIN INSTANCE (plan-chain-module 5.4; carried TestRejectAndProof). A
-// child named with its held parent by txid alone; a COMMIT whose part relied on a parent that is
-// rejected before its write lands is refused (the store's lost condition; the rerun's CHECK refuses it
+// child named with its held parent by txid alone; a job's write whose part relied on a parent that is
+// rejected before its write lands is refused (the store's lost condition; the rerun's view pass refuses it
 // held); the parent rejected by a signed request to the chain instance: rejected, the statement its
 // request record; the child follows, `reason: "input"`; the output rolled back. A proof of the parent
 // overrides the rejection: mined, the child revived and handed on again. A proven transaction is never
@@ -117,7 +117,7 @@ func TestRejectAndProof(t *testing.T) {
 		e.wantStatus(c, "pending")
 
 		// A part made relying on its parent, then the parent rejected before the write lands: the
-		// write is refused (`again`, kind store); the CHECK again refuses it: its parent is held and
+		// write is refused (a read changed); the view pass again refuses it: its parent is held and
 		// rejected.
 		g := e.c.Spend(f, 1, 900, nil)
 		e.mustCommit("a", beefOf(t, g), g)

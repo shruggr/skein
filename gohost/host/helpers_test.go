@@ -381,12 +381,6 @@ func tokenOf(t testing.TB, v *env, f *transaction.Transaction, vout uint32, amou
 	return chaintest.BEEF(t, v.chain.Spend(f, vout, amount, v.chain.DemoLock()))
 }
 
-// spendOf: a p2pkh spend of f:vout.
-func spendOf(t testing.TB, v *env, f *transaction.Transaction, vout uint32) []byte {
-	t.Helper()
-	return chaintest.BEEF(t, v.chain.Spend(f, vout, 900, nil))
-}
-
 // has: whether b holds every part (tests only).
 func has(b []byte, parts ...string) bool {
 	for _, p := range parts {

@@ -31,7 +31,7 @@
 // whose work for it was skipped (one host record per instance, not per delivery), and when the host
 // starts the instance (Started) feeds the service the saves from that number up to Low() then, as
 // Works FOR that instance (Work.For): the service does only that instance's part of them. Work for a
-// handle that is no instance (removed: no `log`) is dropped (plan 6f), and Removed drops what was
+// handle that is no instance (removed) is dropped (plan 6f), and Removed drops what was
 // kept for it.
 //
 // A service is told of an instance's stop and start by a Go call (Service.Instance), as before.

@@ -63,13 +63,7 @@ func TestSecondOpenRefused(t *testing.T) {
 	}
 }
 
-// walSyncs: Pebble's own errorfs wrapper, counting syncs of WAL files (and, when gate is set,
-// holding each one until gate is closed).
-type walSyncs struct {
-	n    chan struct{}
-	gate chan chan struct{}
-}
-
+// isWALSync: whether op is a sync of a WAL file.
 func isWALSync(op errorfs.Op) bool {
 	switch op.Kind {
 	case errorfs.OpFileSync, errorfs.OpFileSyncData, errorfs.OpFileSyncTo:

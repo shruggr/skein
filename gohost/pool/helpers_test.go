@@ -471,7 +471,7 @@ func asMap(t testing.TB, v any) map[string]any {
 // ------------------------------------------------------------------ the test instance
 
 // The rows every test instance has (kernel-zig/test/call/next.wasm as the app "next"; probe.wasm
-// as the app "probe", its functions reached by reference "probe.<fn>").
+// as the app "probe", its `echo` reached by reference "probe.echo").
 var rows = []any{
 	map[string]any{"kind": "request", "path": "/kernel/head", "role": "root", "handler": "kernel.head"},
 	map[string]any{"kind": "request", "path": "/c", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
@@ -481,7 +481,7 @@ var rows = []any{
 
 // progs: the program records' CIDs (the same in every instance: same content), read from the
 // installed app records (kernel/head/<app>/app → the app record → its programs).
-type progs struct{ next, probe cid.Cid }
+type progs struct{ next cid.Cid }
 
 // makeInstance: instance h made through the pool by its {image} arrival (imagetest: the system
 // tree's rows, the apps next and probe).
@@ -499,7 +499,6 @@ func makeInstanceWith(t testing.TB, p *Pool, h string, rows []any) progs {
 	var ps progs
 	onView(t, p, h, func(v store.View) {
 		ps.next = programOf(t, v, "next", "main")
-		ps.probe = programOf(t, v, "probe", "probe")
 	})
 	return ps
 }
@@ -574,8 +573,8 @@ type pend struct {
 // in: its job's body on w (commitIn).
 func (x pend) in(w *Writer) (Entered, error) { return commitIn(w, x.x, x.e) }
 
-// bodies: what makes each request of check its own (kernel-app stage 1: the same request twice is
-// one thread; check's callers each send another request).
+// bodies: what makes each request of passOf its own (kernel-app stage 1: the same request twice is
+// one thread; passOf's callers each send another request).
 var bodies atomic.Int64
 
 // passOn: the view pass of x on h (Pool.Enter's first half: one call over a view); its answer.
@@ -588,8 +587,8 @@ func passOn(t testing.TB, p *Pool, h string, x arrival) kernel.Entered {
 	return e
 }
 
-// checkOn: the view pass of x on h, which built a step (to be written), or the test fails.
-func checkOn(t testing.TB, p *Pool, h string, x arrival) kernel.Entered {
+// passWithStep: the view pass of x on h, which built a step (to be written), or the test fails.
+func passWithStep(t testing.TB, p *Pool, h string, x arrival) kernel.Entered {
 	t.Helper()
 	e := passOn(t, p, h, x)
 	if e.Step == nil {
@@ -598,11 +597,11 @@ func checkOn(t testing.TB, p *Pool, h string, x arrival) kernel.Entered {
 	return e
 }
 
-// check: the view pass on h of a request of its own (its body a fresh number), pending.
-func check(t testing.TB, p *Pool, h, path string) pend {
+// passOf: the view pass on h of a request of its own (its body a fresh number), pending.
+func passOf(t testing.TB, p *Pool, h, path string) pend {
 	t.Helper()
 	x := request(path, []byte(fmt.Sprint(bodies.Add(1))))
-	return pend{x, checkOn(t, p, h, x)}
+	return pend{x, passWithStep(t, p, h, x)}
 }
 
 // commitIn: Pool.Enter's job for a view pass e of x, on w (pool.go Enter): its write (Writer.Commit);

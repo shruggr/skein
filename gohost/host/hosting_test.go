@@ -557,7 +557,7 @@ func TestChainInstanceGenesis(t *testing.T) {
 }
 
 // Kernel-app stage 4 (§4.3 6): a host restart finds every instance and its owed work. Instance x's
-// request is admitted while the host is down (its COMMIT made on the store alone: its admitting step
+// request is admitted while the host is down (its job's write made on the store alone: its admitting step
 // written, its handler step due, its due call never made); a new host on the same home runs the host
 // instance, the chain instance and x, with nothing but steps in the store to find them by, and x's
 // handler step lands once (the due service's call) and the thread's answer is readable.

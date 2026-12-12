@@ -129,7 +129,7 @@ func (v *env) again(t testing.TB, s sent, alter func(h http.Header)) reply {
 func signedReply(r reply) bool { return r.header.Get("x-bsv-auth-signature") != "" }
 
 // tipAdmitted: h's newest admitting step's kernel part and the door it links (kernel-app stage 4:
-// COMMIT's step, `kernel.commit`, links the door it admitted by, a block of its own).
+// the admitting step, `kernel.commit`, links the door it admitted by, a block of its own).
 func (v *env) tipAdmitted(h string) (k, d map[string]any) {
 	v.t.Helper()
 	if err := v.h.Pool().View(context.Background(), h, func(s store.View) error {
@@ -187,7 +187,7 @@ func TestSigned(t *testing.T) {
 		v.app("appb", true)
 		c := v.client()
 
-		// A signed read and a signed READY commit: the client accepted both signed replies.
+		// A signed read and a signed committed request: the client accepted both signed replies.
 		if r := c.fetch(t, "GET", v.at("appa", "/read"), "", nil); r.status != 200 {
 			t.Fatalf("read: %s", r)
 		}
@@ -314,7 +314,7 @@ func TestSigned(t *testing.T) {
 			t.Fatalf("a new client: %s", r)
 		}
 
-		// A submit to the fixture app (the chain's CHECK, the joined COMMIT): the client accepts the
+		// A submit to the fixture app (the chain's view pass, the joined job's write): the client accepts the
 		// signed answer.
 		v.txstatus("ts")
 		if r := v.client().fetch(t, "POST", v.at("ts", "/txstatus/submit"), "application/octet-stream", v.spend()); r.status != 200 {

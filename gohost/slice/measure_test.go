@@ -31,7 +31,7 @@ const (
 // transactions one by one: a header over a block holding it, then its proof, so its fact moves to
 // mined and is delivered again. Reported, not gated: commits a second (submits answered 200),
 // deliveries a second (event entries landed in the instances' logs), refusals (submits not answered
-// 200, by status and code), the pool's reruns (a CHECK run again after a lost condition), header and
+// 200, by status and code), the pool's reruns (a view pass run again after a lost condition), header and
 // proof writes made. The transactions are built before the clock starts.
 func TestCommitsMeasure(t *testing.T) {
 	n, _ := strconv.Atoi(os.Getenv("SKEIN_COMMITS_MEASURE"))
