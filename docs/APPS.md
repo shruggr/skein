@@ -137,8 +137,17 @@ call:          fn (*sk.Call, sk.Value) anyerror!sk.Value
 
 Each function gets a **context** whose methods are the kernel calls it may make. A `Step` and a `Call`
 may state facts, write files, launch threads and call other apps. A `Check` and a `Read` may only look:
-they have no method that writes. Every context has `a` (an allocator for this run) and `self` (the
-instance's `handle` and `identity` key).
+they have no method that writes. Every context has `a` (an allocator for this run), `context()` and
+`now()`.
+
+A method is handed exactly three things: its routing (the class and method `sk.program` calls by name),
+its input (the `sk.Arrival`) and its thread's fields. Whatever else it runs in, it asks for:
+
+- `context()` answers an `sk.Context`. In a class method: `thread` (the thread's ID), `class`,
+  `method`, `arrival` and `fields` as the method was handed them, and `self` (the instance's `handle`
+  and `identity` key). In a call made from a step: `thread` and `self`. In a check, a read and their
+  calls: `self` only (no step runs, so there is no thread).
+- `now()` answers the time in milliseconds, read from the clock (§11).
 
 A function that returns an error ends the run. For a step, the step fails: it is recorded as failed,
 nothing it did lands, and the thread is over. `sk.report("why")` returns an error with your message.
@@ -241,9 +250,10 @@ fn claim(_: *None, arr: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
     var f = cbor.MapBuilder.init(s.a);
     try f.put("event", cbor.string(try factName(s.a, name)));
     try f.put("name", cbor.string(name));
-    try f.put("at", cbor.int(arr.at));
+    const at = s.now();
+    try f.put("at", cbor.int(at));
     _ = try s.state(f.value());
-    try out.put("at", cbor.int(arr.at));
+    try out.put("at", cbor.int(at));
     return s.done(try answer(s.a, 200, out.value()));
 }
 
@@ -291,7 +301,7 @@ the admitting step is written, the checks run again. Keep checks free of anythin
 A request row's handler is a class. Its `start` runs as the thread's first step, after the admitting
 step, with `arr.kind.request`: the same fields as the check's input plus `passed` (what the checks
 handed on) and `id` (the stored request's ID). For a delivered fact it gets `arr.kind.firing` instead
-(§5). `arr.at` is the time in milliseconds.
+(§5). The time is `s.now()` (§11).
 
 The thread's `done` value is the HTTP answer: `{status, type?, headers?, body}` with `body` as bytes or
 text. A thread that fails answers 500 with its error message. A done value that is not an answer
@@ -498,7 +508,7 @@ STEP_OUTPUT_LIMIT; grants.zig:64 MAX_NAME -->
 
 ## 9. Keys: the signing thread
 
-An app never holds a key. The instance has one identity key (`s.self.identity` is its public key).
+An app never holds a key. The instance has one identity key (`(try s.context()).self.identity` is its public key).
 Every operation with a private key is a **signing thread** that asks the instance's wallet.
 
 Only one app may start signing threads: the signer app ([skein-signer](https://github.com/shruggr/skein-signer)),
@@ -551,8 +561,9 @@ An app that hands transactions to the chain asks for the service in its manifest
 
 ## 11. Time, randomness and fuel
 
-- `arr.at`: the arrival's time in milliseconds. The WASI clock reads that time plus the step's fuel so
-  far in nanoseconds, and never the same value twice.
+- `s.now()` (every context has it): the time in milliseconds, read from the WASI clock. The clock
+  reads the time of the call that runs the step (or the check, or the read) plus the fuel spent so far
+  in nanoseconds, and never the same value twice. Nothing handed to a method holds a time.
 - `s.random(buf)` (or the WASI random function): bytes seeded by the thread and its step before. A rerun
   draws the same; anyone holding the instance can compute them. Do not use them as secrets.
 - Fuel: a step may run 10^12 wasm instructions, a check or a read 10^10, unless the image's `defaults`

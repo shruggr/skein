@@ -2807,9 +2807,8 @@ pub const Runtime = struct {
         /// The thread's step before this one (null: its first): with `origin`, what this step is —
         /// its random's seed and the cause of what it launches.
         before: ?[]const u8,
-        /// The instance's self (its first step's facts): the step's `self`, a call's.
+        /// The instance's self (its first step's facts): what `context()` answers as `self`.
         self: Self,
-        at: i64,
         input: []const u8,
         /// What `context()` answers the step's own program (plan-ka-step-context): {thread, class,
         /// method, arrival, fields?, self}, dag-cbor — built with the input; an in-VM callee is
@@ -2998,17 +2997,17 @@ pub const Runtime = struct {
     /// An app's step: the thread's program run, `method` on its arrival — `start` on the opening's
     /// (put together from the links it holds: openingArrival), else on the continuation — over the
     /// vars the previous step left. `before`: the thread's step before this one (null: its first);
-    /// `carried`: what its first step holds (carriedOf).
+    /// `carried`: what its first step holds (carriedOf). The program is handed its routing, its
+    /// input and its variables — {kind: "step", class, method, fields?, arrival: {<kind>}}; what
+    /// else it runs in it asks for (`context()`), and the time the clock gives (`time`).
     fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, method: []const u8, vars_in: ?[]const u8, before: ?[]const u8, carried: Carried, time: syscalls.Stamp, cont: ?Value, self: Self, meter: *engine.Meter, t0: ?u64) anyerror!Ran {
         const req = carried.request;
         const o = try rt.getOrNotFound(a, origin);
         const prog = try rt.programOf(a, o, carried.door_value);
         if (!hasWasm(prog)) return rt.failf(a, "not a wasm program", .{});
         const class = Value.str(o.get("class")) orelse return rt.failf(a, "the thread's origin names no class", .{});
-        const at = time.ms();
 
         var arrival = cbor.MapBuilder.init(a);
-        try arrival.put("at", cbor.int(at));
         const kind = cont orelse try rt.openingArrival(a, o, carried.door_value, req);
         if (kind != .map or kind.map.len != 1) return rt.failf(a, "the thread's arrival is not one of request, firing, launched, continuation", .{});
         try arrival.put(kind.map[0].key, kind.map[0].value);
@@ -3020,7 +3019,6 @@ pub const Runtime = struct {
         try input.put("method", cbor.string(method));
         if (fields) |f| try input.put("fields", .{ .bytes = f });
         try input.put("arrival", arrival.value());
-        try input.put("self", try selfValue(a, self));
 
         // kernel.context(): the thread, the routing, the input and the variables as handed, the
         // instance's self; no time (the clock gives it).
@@ -3041,7 +3039,6 @@ pub const Runtime = struct {
             .origin = origin,
             .before = before,
             .self = self,
-            .at = at,
             .input = try cbor.encode(a, input.value()),
             .context = try cbor.encode(a, ctx.value()),
             .random = syscalls.Entropy.seeded(origin, before orelse ""),
@@ -3536,7 +3533,7 @@ pub const Runtime = struct {
     }
 
     /// Why `frame` is not a request a signing thread does, or null (design 6): a BRC-100 request
-    /// frame that decodes, of a served call (sign_calls), not the identity key (the input's
+    /// frame that decodes, of a served call (sign_calls), not the identity key (the context's
     /// `self.identity`: no key work).
     fn signFrameProblem(a: std.mem.Allocator, frame: []const u8) !?[]const u8 {
         const q = brc100.decode(frame) catch |err| return switch (err) {
@@ -3546,7 +3543,7 @@ pub const Runtime = struct {
         for (sign_calls) |op| {
             if (op == q.op) break;
         } else return try std.fmt.allocPrint(a, "sign: call {d} is not served (a verdict is the program's own: verifyHmac, verifySignature)", .{@intFromEnum(q.op)});
-        if (q.op == .get_public_key and q.identity) return "sign: the identity key is the input's self.identity (no key work)";
+        if (q.op == .get_public_key and q.identity) return "sign: the identity key is the context's self.identity (no key work)";
         return null;
     }
 
@@ -3818,7 +3815,7 @@ pub const Runtime = struct {
         // #77: the callee's writes are the step's, in the callee's own write scope.
         try st.progs.append(.{ .record = loaded.record, .cid = f.program });
         defer _ = st.progs.pop();
-        var ctx = callContext(a, st.rt.store, st.self, f.func, arg, st.origin, st.at, null, st.said.pending()) catch |err| return imp.failFmt("call: {s}", .{@errorName(err)});
+        var ctx = callContext(a, st.rt.store, st.self, f.func, arg, st.origin, null, st.said.pending()) catch |err| return imp.failFmt("call: {s}", .{@errorName(err)});
         // Call permissions: the checked name, written by the kernel only (a nameless call has none).
         if (name) |n| try ctx.put("as", cbor.string(n));
         const saved = st.input;
@@ -3865,7 +3862,7 @@ pub const Runtime = struct {
         return out.stdout;
     }
 
-    /// What a step and a call are handed as `self`: {handle, identity} (the instance's facts).
+    /// What `context()` answers as `self`: {handle, identity} (the instance's facts).
     fn selfValue(a: std.mem.Allocator, g: Self) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("handle", cbor.string(g.handle));
@@ -3874,16 +3871,15 @@ pub const Runtime = struct {
     }
 
     /// The input a called program reads (`kind: "call"`): what it is asked, by whom, and the
-    /// instance it runs in — its self (identity, handle, defaults) and the route table as it stands (`routes`, the one a
-    /// check read; else read here, in a step with its own statements first: `pending`).
-    fn callContext(a: std.mem.Allocator, store: Store, g: Self, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64, routes: ?[]const dispatch.Row, pending: ?program.Pending) !cbor.MapBuilder {
+    /// instance it runs in — its defaults and the route table as it stands (`routes`, the one a
+    /// check read; else read here, in a step with its own statements first: `pending`). Its self
+    /// `context()` answers; the time the clock gives.
+    fn callContext(a: std.mem.Allocator, store: Store, g: Self, func: []const u8, arg: []const u8, caller: ?[]const u8, routes: ?[]const dispatch.Row, pending: ?program.Pending) !cbor.MapBuilder {
         var m = cbor.MapBuilder.init(a);
         try m.put("kind", cbor.string("call"));
         try m.put("fn", cbor.string(func));
         try m.put("arg", .{ .bytes = arg });
         if (caller) |c| try m.put("caller", .{ .bytes = c });
-        try m.put("now", cbor.int(now));
-        try m.put("self", try selfValue(a, g));
         try m.put("defaults", g.defaults);
         const rows = routes orelse try dispatch.current(a, store, pending);
         try m.put("routes", try dispatch.valueOf(a, rows));
@@ -3926,7 +3922,7 @@ pub const Runtime = struct {
         cs.random = syscalls.Entropy.seeded(rc, try std.mem.concat(a, u8, &.{ prog, func }));
         cs.clock.drive(@as(i128, now) * 1_000_000);
         cs.clock.meter = &meter;
-        var ctx = try callContext(a, store, g, func, arg, caller, now, mode.routes, null);
+        var ctx = try callContext(a, store, g, func, arg, caller, mode.routes, null);
         if (mode.seed != null) {
             try ctx.put("check", .{ .bool = true });
         } else if (mode.read != null) {

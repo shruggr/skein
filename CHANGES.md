@@ -54,6 +54,10 @@ A new design in place of the released line; it does not read the released stores
   method, arrival, fields?, self}` (the thread's ID, the routing, the input and fields as handed, the
   instance's handle and identity); in a call made from a step `{thread, self}`; in a check or a read
   `{self}`. No time: the clock gives it.
+- A method is handed its routing, its input and its fields only. A step's input is `{kind: "step",
+  class, method, fields?, arrival: {<kind>}}`: the arrival holds no `at` and the input no `self`. A
+  call's input holds no `now` and no `self`. The SDK's `sk.Arrival` has no `at` and the contexts no
+  `self`; every context has `context()` and `now()` (the clock, in ms).
 - One native Go host, `skein` (`gohost/`), with a host instance that makes, stops, starts and removes
   instances, and a chain instance.
 - Docs rewritten: MODEL.md, APPS.md, HOST.md (new), CHAIN.md, the README and the image READMEs.

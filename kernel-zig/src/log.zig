@@ -126,8 +126,8 @@ pub fn underApp(name: []const u8, app: []const u8) bool {
 /// newest step (its newest place-0 row).
 pub const STEP_FACT = "kernel/step";
 
-/// A settled step and the kernel's own part it links ({at, vars_in?, request?, door?, method,
-/// launched, vars?, end, fuel, stderr?}): read by the settled step's CID.
+/// A settled step and the kernel's own part it links ({vars_in?, door?, method, launched, vars?,
+/// end, stderr?}): read by the settled step's CID.
 pub const StepParts = struct { settled: Value, kernel: Value };
 
 pub fn stepParts(a: std.mem.Allocator, s: Store, settled: []const u8) !StepParts {

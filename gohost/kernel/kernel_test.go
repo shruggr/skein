@@ -401,8 +401,9 @@ func TestProgramsAndTraps(t *testing.T) {
 // and the call branch writing {pass: null}); that op is gone (plan-ka-stage5 D-8) and next.wasm has
 // no `pass` in step mode, so the program is pinned as a handler: it reads the step input (kind step,
 // class handle, method start, fields, the arrival with the whole request record) and runs start's
-// `handle` branch over the path to its done answer — more input decoded and more code run.
-const passFuel = int64(44576)
+// `handle` branch over the path to its done answer — more input decoded and more code run. 44576
+// until plan-ka-step-context, whose step input holds no `at` and no `self`: less input decoded.
+const passFuel = int64(40017)
 
 // clockFuel, clockRead: clock.wasm run as a handler step at 1 ms — its fuel (the step's `fuel`) and its
 // two clock readings (the step's kept stderr), pinned here

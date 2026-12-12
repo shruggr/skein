@@ -139,8 +139,9 @@ wallet mid-step (the `skein_peer.request("wallet")` import, the BRC-100 frame it
 stream, `skein_draw`, so it answers the same).
 
 THE STEP MODEL: a thread is a kernel-held object of a CLASS, fields and methods; a STEP is one
-method run over ONE arrival — input `{kind: "step", class, method, fields?, arrival: {at, request |
-firing | launched | continuation}, self: {handle, identity}}`, output `{fields: bytes, next: {done:
+method run over ONE arrival — input `{kind: "step", class, method, fields?, arrival: {request |
+firing | launched | continuation}}` (its routing, its input and its variables; no time, no self),
+output `{fields: bytes, next: {done:
 value} | {wait: [thread CIDs], method}}`. What else the step runs in, the program asks for: the
 import `context` answers its own program `{thread: <the thread's ID, a link>, class, method,
 arrival: {<kind>}, fields?, self: {handle, identity}}` (the routing, the input and the fields as
@@ -166,7 +167,7 @@ thread reads from that first step; a delivery's `{firing: {name, value: <link to
 fact's content>, read: <link to the version taken>}}`; a subscriber's `{firing: {name, value}}`; the
 image's `{image: <link>}`. The kernel builds the arrival a step is handed when the step runs, from
 its call and its thread (the stored record's payload; `sender` and `passed` from the door its first step
-links; `id` the stored record's link; `at` the call's time). A step that exits non-zero is
+links; `id` the stored record's link). A step that exits non-zero is
 `failed` (the last stderr line), a trap `blew-up`, fuel run out `cant-do`; a failed step lands
 nothing.
 

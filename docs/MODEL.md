@@ -37,8 +37,9 @@ in, what it counted and what it settled:
   `client`, and the `tick` and `parent` the store gave it.
 
 Beside them the record links the **kernel's own part**, a block of the kernel's shaping (the method it
-ran, the thread's variables, the door's verdicts, its end): the kernel's business, never handed to an
-app.
+ran, the thread's variables, on a thread's admitting step the door's verdicts, its end): the kernel's
+business, never handed to an app. A thread's later steps read the door and the request from its first
+step.
 
 Like a BEEF, a step is a tree of blocks: nothing is stored twice, and reading the fact hands the whole
 of it in one answer. An app reading `kernel/step` or `kernel/thread/<T>` gets each step's record with
@@ -61,6 +62,11 @@ the **one thing that arrived**. The method returns:
   - **done** with a value: the thread is over and the value is its result; or
   - **wait** for named threads, then run a named method: the thread rests until every thread it named
     has ended, then that method runs once, handed their outcomes in the order named.
+
+A method is handed its routing (the class and the method), its input (the one thing that arrived) and
+the thread's fields, nothing else. What else it runs in, it asks the kernel for (`context()`: the
+thread's ID and the instance's handle and identity; in a check or a read, the instance only), and the
+time it reads from the clock.
 
 This is the promise model: a step is a pure function of its inputs, and it either resolves or says
 what to continue with. A method that fails (returns an error, traps, runs out of fuel) **lands
@@ -170,8 +176,9 @@ nonce, so each signed request is its own thread; a signed request is admitted at
 
 ## Time, randomness and fuel
 
-- **Time.** The host gives the time with each arrival. Inside a step, reading the clock gives that time
-  plus one nanosecond per unit of fuel used so far, and never the same value twice. Time orders
+- **Time.** The host gives the time with each arrival; the step records it (`at`). Nothing handed to a
+  method holds a time: inside a step (or a check, or a read), reading the clock gives that time plus
+  one nanosecond per unit of fuel used so far, and never the same value twice. Time orders
   nothing; it is there for apps that want to read it.
 - **Randomness.** A step's random bytes are drawn from a stream seeded by its thread and the thread's
   step before it. A rerun draws the same bytes. It is deterministic, not secret: anyone holding the
