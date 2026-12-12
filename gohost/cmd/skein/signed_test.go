@@ -29,8 +29,9 @@ import (
 // naming it; set but unusable (no node, no SDK, a failing client): it FAILS.
 const NodeModulesEnv = "SKEIN_NODE_MODULES"
 
-// signedHost: the binary built, run on a fresh home at a fixed port (so a restart keeps the origin),
-// an overlay instance `ov`; ov's own origin http://ov.localhost:<port>.
+// signedHost: the binary built, run on a fresh home at a fixed port (so a restart keeps the origin);
+// the host instance's own origin http://host.localhost:<port> — its rows are skein's own handled rows
+// (the claim; /host/instances, root's).
 type signedHost struct {
 	bin, home, port, origin string
 	p                       *proc
@@ -41,7 +42,6 @@ func startSigned(t *testing.T) *signedHost {
 	if runtime.GOOS == "windows" {
 		t.Skip("signals")
 	}
-	overlayDir := apptest.Overlay(t)
 	s := &signedHost{bin: filepath.Join(t.TempDir(), "skein"), home: filepath.Join(t.TempDir(), "home")}
 	build := exec.Command("go", "build", "-o", s.bin, ".")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
@@ -54,10 +54,9 @@ func startSigned(t *testing.T) *signedHost {
 	}
 	_, s.port, _ = net.SplitHostPort(ln.Addr().String())
 	ln.Close()
-	s.origin = "http://ov.localhost:" + s.port
-	s.p = runHost(t, s.bin, "-home", s.home, "-network", "regtest", "-listen", "127.0.0.1:"+s.port, "-image", "ov="+image(t, overlayDir))
+	s.origin = "http://host.localhost:" + s.port
+	s.p = runHost(t, s.bin, "-home", s.home, "-network", "regtest", "-listen", "127.0.0.1:"+s.port)
 	t.Cleanup(func() { s.stop(t) })
-	setUpDemoHTTP(t, hostCreate(t, s.p.addr, "ov", "ov"), s.origin)
 	return s
 }
 
@@ -72,9 +71,20 @@ func (s *signedHost) stop(t *testing.T) {
 	s.p = nil
 }
 
+// restart: a NEW process over the same home, at the same address.
 func (s *signedHost) restart(t *testing.T) {
 	s.stop(t)
 	s.p = runHost(t, s.bin, "-home", s.home, "-listen", "127.0.0.1:"+s.port)
+}
+
+// remake: the home made again (a new master key, new instances) at the same address: the same origin
+// names a new host instance.
+func (s *signedHost) remake(t *testing.T) {
+	s.stop(t)
+	if err := os.RemoveAll(s.home); err != nil {
+		t.Fatal(err)
+	}
+	s.p = runHost(t, s.bin, "-home", s.home, "-network", "regtest", "-listen", "127.0.0.1:"+s.port)
 }
 
 // goClient: go-sdk's own client, dialing the binary whatever the host name says; seen counts its
@@ -150,40 +160,55 @@ func goFetch(t *testing.T, af *authhttp.AuthFetch, method, url string, o *authht
 	return resp.StatusCode, string(b), nil
 }
 
-// THE BINARY, go-sdk's own client at ov's own host name: a signed GET and a signed JSON POST (kept
-// away from go-sdk's framing cases: no escaped path, no empty JSON body), their signed replies
-// verified by the client; after a restart the client meets the host's 401, shakes hands again once by
-// itself (go-sdk v1.7.10) and is answered 200.
+// THE BINARY, go-sdk's own client at the host instance's own host name: it claims the instance and
+// lists its instances (handled rows: signed answers the client verifies). 7.3-5: after a restart — a
+// NEW process over the same home — the same client's request on its old session is admitted and
+// answered signed, with no new handshake and no 401: the session is the instance's fact. 7.3-6: after
+// the home is made again (a new instance at the same origin) the old session names no session there:
+// the kernel's plain 401 ERR_SESSION, and go-sdk's client (v1.7.10, "[Auth] Re-handshake once when the
+// server drops the session (#449)") shakes hands again once by itself and sends the request again:
+// answered 200, signed.
 func TestBinaryGoClient(t *testing.T) {
 	s := startSigned(t)
 	af, sn := goClient(s.p.addr)
-	st, body, err := goFetch(t, af, "GET", s.origin+"/overlay/listTopicManagers", &authhttp.SimplifiedFetchRequestOptions{})
-	if err != nil || st != 200 || !strings.Contains(body, "tm_demo") {
-		t.Fatalf("GET: %d %s %v", st, body, err)
+	claim := func() (int, string, error) {
+		return goFetch(t, af, "POST", s.origin+"/kernel/claim", &authhttp.SimplifiedFetchRequestOptions{
+			Headers: map[string]string{"content-type": "application/octet-stream"}, Body: dagcbor.MustEncode(map[string]any{})})
 	}
-	st, body, err = goFetch(t, af, "POST", s.origin+"/overlay/lookup", &authhttp.SimplifiedFetchRequestOptions{
-		Headers: map[string]string{"content-type": "application/json"}, Body: []byte(`{"service":"ls_demo","query":{}}`)})
-	if err != nil || st >= 500 {
-		t.Fatalf("POST: %d %s %v", st, body, err)
+	list := func() (int, string, error) {
+		return goFetch(t, af, "POST", s.origin+"/host/instances", &authhttp.SimplifiedFetchRequestOptions{
+			Headers: map[string]string{"content-type": "application/json"}, Body: []byte(`{"list":true}`)})
 	}
-	t.Logf("signed lookup: %d %s", st, body)
+	if st, body, err := claim(); err != nil || st != 200 {
+		t.Fatalf("the claim: %d %s %v", st, body, err)
+	}
+	if st, body, err := list(); err != nil || st != 200 || !strings.Contains(body, `"instances"`) {
+		t.Fatalf("the list: %d %s %v", st, body, err)
+	}
+	if h, u := sn.counts(); h != 1 || u != 0 {
+		t.Fatalf("before the restart: %d handshakes, %d 401s (want 1, 0)", h, u)
+	}
 	s.restart(t)
-	// go-sdk v1.7.10 ("[Auth] Re-handshake once when the server drops the session (#449)"): the
-	// restarted host's unsigned 401 ERR_SESSION is the client's ErrServerLostSession; it shakes hands
-	// again once by itself and is answered 200, as the TypeScript client is.
-	h0, u0 := sn.counts()
-	st, body, err = goFetch(t, af, "GET", s.origin+"/overlay/listTopicManagers", &authhttp.SimplifiedFetchRequestOptions{})
-	if err != nil || st != 200 || !strings.Contains(body, "tm_demo") {
-		t.Fatalf("go-sdk's client after the restart: %d %s %v", st, body, err)
+	if st, body, err := list(); err != nil || st != 200 || !strings.Contains(body, `"instances"`) {
+		t.Fatalf("the list on the old session after a restart: %d %s %v", st, body, err)
 	}
-	if h, u := sn.counts(); h-h0 != 1 || u-u0 != 1 {
-		t.Fatalf("go-sdk's client after the restart: %d handshakes, %d 401s (want 1, 1)", h-h0, u-u0)
+	if h, u := sn.counts(); h != 1 || u != 0 {
+		t.Fatalf("after the restart: %d handshakes, %d 401s (want 1, 0)", h, u)
+	}
+	s.remake(t)
+	if st, body, err := claim(); err != nil || st != 200 {
+		t.Fatalf("go-sdk's client at the remade instance: %d %s %v", st, body, err)
+	}
+	if h, u := sn.counts(); h != 2 || u != 1 {
+		t.Fatalf("at the remade instance: %d handshakes, %d 401s (want 2, 1)", h, u)
 	}
 }
 
-// THE BINARY, the stock TypeScript AuthFetch at http://ov.localhost:<port> (Node resolves
-// *.localhost): a signed GET and a signed JSON POST; then the binary is restarted and the client's
-// next request meets the host's 401, shakes hands again by itself and is answered 200.
+// THE BINARY, the stock TypeScript AuthFetch at http://host.localhost:<port> (Node resolves
+// *.localhost): it claims the host instance and lists its instances (signed answers it verifies);
+// after a restart (a new process over the same home) the list on its old session is answered with no
+// new handshake and no 401 (7.3-5); after the home is made again its claim meets the kernel's plain
+// 401, and it shakes hands again by itself and is answered 200 (7.3-6).
 func TestBinaryTSClient(t *testing.T) {
 	dir := os.Getenv(NodeModulesEnv)
 	if dir == "" {
@@ -220,14 +245,20 @@ func TestBinaryTSClient(t *testing.T) {
 		return m
 	}
 	one := next()
-	if one["get"] != 200.0 || one["demo"] != true || one["post"].(float64) >= 500 || one["handshakes"] != 1.0 {
+	if one["claim"] != 200.0 || one["list"] != 200.0 || one["handshakes"] != 1.0 {
 		t.Fatalf("phase 1: %v\n%s", one, stderr.String())
 	}
 	s.restart(t)
 	io.WriteString(stdin, "go\n")
 	two := next()
-	if two["get"] != 200.0 || two["handshakes"] != 2.0 || two["saw401"] != true {
+	if two["list"] != 200.0 || two["handshakes"] != 1.0 || two["saw401"] != false {
 		t.Fatalf("after the restart: %v\n%s", two, stderr.String())
+	}
+	s.remake(t)
+	io.WriteString(stdin, "go\n")
+	three := next()
+	if three["claim"] != 200.0 || three["handshakes"] != 2.0 || three["saw401"] != true {
+		t.Fatalf("at the remade instance: %v\n%s", three, stderr.String())
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("the TypeScript client: %v\n%s", err, stderr.String())

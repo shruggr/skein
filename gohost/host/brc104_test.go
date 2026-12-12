@@ -55,17 +55,49 @@ type signSeen struct {
 	inst    map[*kernel.Kernel]engine.Instance
 	pending map[*kernel.Kernel]pendingCall // the call whose answer (or error text) the kernel's next take copies
 	calls   []brcCall
-	sigs    int // the kernel's wallet frames asking createSignature (call 15)
+	sigs    int      // the kernel's wallet frames asking createSignature (call 15)
+	made    [][]byte // every signature a wallet answer handed any module (the kernel, the BRC-104 module)
+	keys    int      // the getPublicKey frames (call 8) answered
 	frame   []byte
 	reached chan struct{}
 	release chan struct{}
 }
 
 // pendingCall: a call's index in calls, the length the kernel was told, and whether it is the signer's
-// answer (else the error text).
+// answer (else the error text); wallet: a wallet request's frame instead (its answer kept by
+// walletAnswer).
 type pendingCall struct {
 	idx, n int
 	ok     bool
+	wallet []byte
+}
+
+// walletAnswer: a wallet request (v: the dag-cbor byte string of its frame) and its answer: a
+// createSignature's signature kept, a getPublicKey counted.
+func (s *signSeen) walletAnswer(v, ans []byte) {
+	x, err := dagcbor.Decode(v)
+	f, _ := x.([]byte)
+	if err != nil || len(f) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch f[0] {
+	case 8:
+		s.keys++
+	case 15:
+		if sig := madeSignature(ans); sig != nil {
+			s.made = append(s.made, sig)
+		}
+	}
+}
+
+// walletSignatures: the signatures wallet answers handed any module, and how many getPublicKey frames
+// were answered.
+func (s *signSeen) walletSignatures() ([][]byte, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([][]byte(nil), s.made...), s.keys
 }
 
 func newSignSeen() *signSeen {
@@ -152,7 +184,20 @@ func (r *signTrace) Hosts(defs []engine.HostDef) (engine.Hosts, error) {
 			out[i].Fn = func(c engine.Caller, st []uint64) error {
 				k, ok := c.Data().(*kernel.Kernel)
 				if !ok {
-					return fn(c, st)
+					// Another module's (the BRC-104 module's): its wallet answer is held in its PeerState.
+					p, isPeer := c.Data().(engine.Peered)
+					if !isPeer {
+						return fn(c, st)
+					}
+					mem := p.Peer().Inst.Memory()
+					op, _ := engine.Span(mem, uint32(st[0]), uint32(st[1]))
+					v, _ := engine.Span(mem, uint32(st[2]), uint32(st[3]))
+					op, v = append([]byte(nil), op...), append([]byte(nil), v...)
+					err := fn(c, st)
+					if err == nil && string(op) == "wallet" && int32(uint32(st[0])) >= 0 {
+						r.s.walletAnswer(v, p.Peer().Held)
+					}
+					return err
 				}
 				op := string(r.s.mem(k, uint64(uint32(st[0])), uint64(uint32(st[1]))))
 				v := r.s.mem(k, uint64(uint32(st[2])), uint64(uint32(st[3])))
@@ -167,6 +212,13 @@ func (r *signTrace) Hosts(defs []engine.HostDef) (engine.Hosts, error) {
 					r.s.gate(v)
 				}
 				err := fn(c, st)
+				if op == "wallet" && err == nil {
+					if n := int(int32(uint32(st[0]))); n >= 0 {
+						r.s.mu.Lock()
+						r.s.pending[k] = pendingCall{n: n, ok: true, wallet: v}
+						r.s.mu.Unlock()
+					}
+				}
 				if op == "brc104.sign" && err == nil {
 					// skein_peer.request answers the answer's length, or -(len+1) with the error text.
 					in, _ := dagcbor.Map(v)
@@ -199,6 +251,10 @@ func (r *signTrace) Hosts(defs []engine.HostDef) (engine.Hosts, error) {
 				}
 				// The kernel took what it was told the length of: read it back from where it put it.
 				b := r.s.mem(k, uint64(uint32(st[0])), uint64(hd.n))
+				if hd.wallet != nil {
+					r.s.walletAnswer(hd.wallet, b)
+					return nil
+				}
 				r.s.mu.Lock()
 				if hd.ok {
 					r.s.calls[hd.idx].out, _ = dagcbor.Map(b)

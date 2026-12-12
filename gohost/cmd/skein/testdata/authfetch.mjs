@@ -1,8 +1,10 @@
 // The stock TypeScript client (@bsv/sdk AuthFetch) against the built binary (signed_test.go
-// TestBinaryTSClient), at an instance's own host name. Phase 1: a signed GET and a signed JSON POST;
-// prints one JSON line. Then it waits for a line on stdin (the test restarts the binary meanwhile),
-// sends the GET again on its old session and prints a second JSON line: the status, how many
-// handshakes the client made, and whether it saw the host's 401 (its stale-session path).
+// TestBinaryTSClient), at the host instance's own host name. Phase 1: a signed claim of the instance
+// and a signed list of its instances; prints one JSON line. Then it waits for a line on stdin (the
+// test restarts the binary meanwhile) and lists again on its old session (phase 2); then it waits for
+// another (the test makes the home again) and claims the new instance on its old session (phase 3).
+// Each line: the statuses, how many handshakes the client made, and whether it saw a 401 (its
+// stale-session path).
 // Usage: node authfetch.mjs <instance base url> <a node_modules directory holding @bsv/sdk>
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
@@ -20,18 +22,24 @@ const counting = async (input, init) => {
   if (r.status === 401) saw401 = true
   return r
 }
+const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]()
 try {
   const af = new AuthFetch(new ProtoWallet(PrivateKey.fromRandom()), undefined, undefined, undefined, {}, counting)
-  const a = await af.fetch(`${base}/overlay/listTopicManagers`, { method: 'GET' })
-  const at = await a.text()
-  const b = await af.fetch(`${base}/overlay/lookup`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ service: 'ls_demo', query: {} }) })
-  await b.text()
-  console.log(JSON.stringify({ phase: 1, get: a.status, demo: at.includes('tm_demo'), post: b.status, handshakes }))
-  const rl = createInterface({ input: process.stdin })
-  for await (const _ of rl) break
-  const c = await af.fetch(`${base}/overlay/listTopicManagers`, { method: 'GET' })
-  await c.text()
-  console.log(JSON.stringify({ phase: 2, get: c.status, handshakes, saw401 }))
+  const claim = async () => {
+    const r = await af.fetch(`${base}/kernel/claim`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: new Uint8Array([0xa0]) })
+    await r.arrayBuffer()
+    return r.status
+  }
+  const list = async () => {
+    const r = await af.fetch(`${base}/host/instances`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ list: true }) })
+    await r.text()
+    return r.status
+  }
+  console.log(JSON.stringify({ phase: 1, claim: await claim(), list: await list(), handshakes }))
+  await lines.next()
+  console.log(JSON.stringify({ phase: 2, list: await list(), handshakes, saw401 }))
+  await lines.next()
+  console.log(JSON.stringify({ phase: 3, claim: await claim(), handshakes, saw401 }))
   process.exit(0)
 } catch (e) {
   console.error(e)
