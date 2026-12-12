@@ -312,6 +312,9 @@ etc/dispatch.json        the routes (#77, #143): [{transport?: mailbox | event |
                          operation; no program: an http or libp2p "/<protocol>" read route (its filters answer, #154). No sender (#143). Required.
                          A tree that names no http route gets the default ones (each dropped when its program is lacking).
 etc/apps.json            optional (#141, #152): {install: [<directory> | {url, hash}], routes?: [<root's own route>]} ("Apps at birth")
+etc/kernel.wasm          optional (plan-ka-kernelcode): the kernel the instance starts with, made the app named `kernel`
+                         (`kernel/head/kernel/app`) and named by `kernel/code`, which the host reads for every call;
+                         an image that carries none gets the host's own; root installs another under `kernel/app`
 …                        anything else: the instance's own files (SOUL.md, skills/, …)
 ```
 

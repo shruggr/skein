@@ -25,6 +25,12 @@ and the userland is anything compiled to plain WASI (Zig, Rust
 `wasm32-wasip1`, wasi-sdk C/C++, Go `wasip1`, interpreters as modules).
 Programs run as WASI preview1 modules or WASI 0.2 components over wasmtime.
 
+The kernel's own code lives in the instance (plan-ka-kernelcode): the app named `kernel`, made from an
+image's `etc/kernel.wasm` (a host adds its own to an image that carries none), and the fact
+`kernel/code` naming its module. The host reads `kernel/code` for every call and runs that code; root
+installs another under `kernel/app` like any app, and calls that ran the replaced kernel are refused at
+their write and run again on the new one.
+
 Inside:
 
 - the **store**: records by CID (skein's dag-cbor records, git objects,

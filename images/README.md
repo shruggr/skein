@@ -18,6 +18,8 @@ etc/routes.json    the starting rows, as the kernel takes them: {kind, path | na
                    handler, …settings}
 etc/config.json    optional: {defaults?, grants?: {<role>: [<identity key, hex>]}}
 etc/apps.json      optional: the apps installed at birth, and root's own rows
+etc/kernel.wasm    optional: the kernel the instance starts with, made the app `kernel` and named by
+                   `kernel/code` (a host adds its own when absent)
 ```
 
 `etc/apps.json`:

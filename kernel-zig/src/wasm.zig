@@ -1,7 +1,9 @@
 // The kernel compiled to wasm (issue #35): the root of `zig build wasm` (→
-// zig-out/wasm/skein-kernel.wasm): the kernel the Go host embeds (gohost/kernelwasm) — log,
-// scheduler, index, programs — with the engine and the store the host's imports (engine_host.zig,
-// wasm_store.zig). ONE ENTRY POINT (plan-ka-stage5): `skein_enter`; what the kernel asks and tells
+// zig-out/wasm/skein-kernel.wasm): the kernel skein ships (gohost/kernelwasm) — log, scheduler,
+// index, programs — with the engine and the store the host's imports (engine_host.zig,
+// wasm_store.zig). An instance runs the kernel its `kernel/code` names (plan-ka-kernelcode): an
+// image's etc/kernel.wasm, made the app `kernel` by the {image} call and stated by its first step
+// (heads.zig install); the host reads that fact for every call. ONE ENTRY POINT (plan-ka-stage5): `skein_enter`; what the kernel asks and tells
 // the host goes through `skein_peer`.
 //
 // Exports (pointers are into this module's memory; a result is left in the result buffer:

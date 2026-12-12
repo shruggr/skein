@@ -3,7 +3,9 @@
 The skein kernel in Zig: the block store, the input log, the index (ordered keys beside the
 blocks), the scheduler, the kernel's table (objects) and its facts (the heads,
 grants, the claim and the route table among them), the WASI preview1 imports and the `skein` imports. It builds for `wasm32-freestanding`: the wasm
-kernel the Go host embeds (gohost/kernelwasm), its engine and store the host's imports. Its unit
+kernel skein ships (gohost/kernelwasm), its engine and store the host's imports. An instance runs the
+kernel it names, `kernel/code` (below), not the host's: the host's own is only added to an image that
+carries none. Its unit
 tests run natively, programs on wasmtime's C API, stores in memory. The same log gives the same
 entries, records, CIDs, derived state and fuel on every replay.
 
@@ -193,6 +195,19 @@ declared (kernel/fuel)"). wasmtime's own counting (`consume_fuel`) is off.
 Fuel is an instruction count, not a clock: the same module and input burn the
 same fuel on every machine, so it is recorded and replayed like any other
 field.
+
+**The kernel's own code (plan-ka-kernelcode).** The kernel is installed in the instance as the app
+named `kernel`: its app record `{kind: "app", name: "kernel", programs: {kernel: <program record>},
+tree}`, the program's `code.wasm` the kernel's wasm module (a raw block in the instance). The fact
+`kernel/code` → `{code: <link to that module>}` names the code the instance runs. ONE rule states it
+(`heads.zig` `install`): a step that moves `kernel/head/kernel/app` to a record whose `programs.kernel`
+names other code states `kernel/code` right after the head (a record naming no such code: the head
+alone). The image builder makes the app `kernel` from the image's `etc/kernel.wasm` (the last of the
+genesis `heads`), so the first step states it; root installs another with `kernel.objects` then
+`kernel.head {name: "kernel/app", tree}`, run by the old kernel. The host reads the newest `kernel/code`
+on the call's own store for every call, runs that code, and holds the read at the call's write: a call
+that ran a kernel an install replaced is refused and runs again on the new one, and a thread in flight
+continues on the code named when its next step runs.
 
 - **Per step, one budget** (`engine.Meter`): a handler program and every
   program it calls in-VM draw on one budget, metered by the host: each run is
