@@ -1570,8 +1570,8 @@ fn creationArrival(a: std.mem.Allocator, s: Store, tick: i64) !Value {
 }
 
 /// A step as the tests read it (Part B): the settled step's fields (tick, parent?, thread, at, fuel,
-/// arrival, facts, ended, client?, kernel) and its kernel part's (vars_in?, request?, door?, method,
-/// launched, vars?, end, stderr?) in one map — no name is in both.
+/// arrival, facts, ended, client?, kernel) and its kernel part's (vars_in?, door?, method, launched,
+/// vars?, end, stderr?) in one map — no name is in both.
 fn stepView(a: std.mem.Allocator, s: Store, settled: []const u8) !Value {
     const p = try logm.stepParts(a, s, settled);
     var m = cbor.MapBuilder.init(a);
@@ -5570,7 +5570,7 @@ test "plan-ka-step-contract: an app reads a step by a fact's version (kernel/ste
     try testing.expectEqualStrings("tick tock", Value.bytesOf(rq.get("body")).?);
     try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(rq.get("sender").?.get("key")).?);
     try testing.expectEqualStrings("signed", Value.str(rq.get("sender").?.get("scheme")).?);
-    // Its id: the stored request record, the block the kernel part's `request` links too (one block).
+    // Its id: the stored request record, the block its arrival links (one block).
     try testing.expectEqualSlices(u8, try admRequest(w.store(), a, c.admitted), Value.cidOf(rq.get("id")).?);
 
     // A brc104 request, on its session: its sender the session's key.
@@ -10120,4 +10120,111 @@ test "7.1-8: a refused write (a lost condition, nothing changed) — `enter` aga
     try testing.expectEqual(@as(usize, 1), try w.host().write(&p));
     try testing.expectEqualSlices(u8, first, try cbor.encode(a, p.step()));
     try testing.expectEqualSlices(u8, try admKernel(w.store(), a, try admittedStep(a, w.store())), Value.cidOf(p.step().get("kernel")).?);
+}
+
+// ---------------------------------------------------------------- plan-ka-step-context: context()
+
+/// The step-context probe (test/call/context.wasm) as the app `ctx`: request rows `/ask` and `/wake`
+/// (role user), `/askc` (anyone, its check `ctx.ctx.see`), and the read row `/see`.
+fn contextWorld(a: std.mem.Allocator) !*World {
+    const wasm = try std.Io.Dir.cwd().readFileAlloc(testing.io, "test/call/context.wasm", a, .limited(1 << 22));
+    var rs = std.array_list.Managed(Value).init(a);
+    try rs.appendSlice(try startRows(a));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/ask") }, .{ "role", S("user") }, .{ "handler", S("ctx.ctx.ask") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/wake") }, .{ "role", S("user") }, .{ "handler", S("ctx.ctx.wake") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/askc") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{"ctx.ctx.see"}) }, .{ "handler", S("ctx.ctx.ask") } }));
+    try rs.append(try row(a, &.{ .{ "kind", S("read") }, .{ "path", S("/see") }, .{ "role", S("anyone") }, .{ "handler", S("ctx.ctx.see") } }));
+    return World.initExtra(testing.allocator, rs.items, true, &.{}, null, .{ .handle = "ctxi", .wasms = &.{.{ .name = "ctx", .bytes = wasm }} });
+}
+
+/// `self` as `context()` answers it: the instance's `kernel/handle` and `kernel/identity`.
+fn expectSelf(w: *World, self: Value) !void {
+    const a = w.a();
+    const me = (try scheduler.Runtime.selfOf(a, w.store(), null)).?;
+    try testing.expectEqual(@as(usize, 2), self.map.len);
+    try testing.expectEqualStrings(me.handle, Value.str(self.get("handle")).?);
+    try testing.expectEqualStrings("ctxi", Value.str(self.get("handle")).?);
+    try testing.expectEqualSlices(u8, me.identity, Value.bytesOf(self.get("identity")).?);
+    try testing.expectEqualSlices(u8, &kk().instance.public, Value.bytesOf(self.get("identity")).?);
+}
+
+/// A step's own `context()`: {thread, class, method, arrival, fields?, self} — the thread `t`, the
+/// routing, the input's arrival kind and fields as handed (`in`), and the instance.
+fn expectStepContext(w: *World, ctx: Value, in: Value, t: []const u8) !void {
+    const a = w.a();
+    try testing.expectEqualSlices(u8, t, Value.cidOf(ctx.get("thread")).?);
+    try testing.expectEqualStrings(Value.str(in.get("class")).?, Value.str(ctx.get("class")).?);
+    try testing.expectEqualStrings(Value.str(in.get("method")).?, Value.str(ctx.get("method")).?);
+    const arr = ctx.get("arrival").?;
+    try testing.expectEqual(@as(usize, 1), arr.map.len);
+    const kind = arr.map[0].key;
+    try testing.expect(!std.mem.eql(u8, kind, "at"));
+    try testing.expectEqualSlices(u8, try cbor.encode(a, arr.map[0].value), try cbor.encode(a, in.get("arrival").?.get(kind).?));
+    if (in.get("fields")) |f| {
+        try testing.expectEqualSlices(u8, Value.bytesOf(f).?, Value.bytesOf(ctx.get("fields")).?);
+    } else try testing.expect(ctx.get("fields") == null);
+    try testing.expectEqual(@as(usize, 5 + @as(usize, if (ctx.get("fields") != null) 1 else 0)), ctx.map.len);
+    try expectSelf(w, ctx.get("self").?);
+}
+
+test "plan-ka-step-context (N2): context() in a step answers its thread, its routing, its input and fields as handed, and the instance — a request step (`ask`), a launched thread's (`kid`), a woken step (`woke`); an in-VM callee's answers {thread, self}" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const w = try contextWorld(arena.allocator());
+    defer w.deinit();
+    const a = w.a();
+    // `ask`: a request thread's first handler step, and its callee `peek`.
+    const c = try w.arriveEv(try reqIn(a, try signedBy(a, kk().stranger, "/ask", "hi", "cx1"), 0, cbor.int(AT_1MS)));
+    try testing.expectEqualStrings("finished", c.state);
+    const r = try bodyOf(a, c.answer);
+    const hs = (try stepsOf(w.store(), a, c.thread.?))[1];
+    try testing.expectEqualSlices(u8, c.thread.?, Value.cidOf(hs.get("thread")).?);
+    try expectStepContext(w, r.get("context").?, r.get("input").?, c.thread.?);
+    try testing.expectEqualStrings("ask", Value.str(r.get("context").?.get("class")).?);
+    try testing.expectEqualStrings("start", Value.str(r.get("context").?.get("method")).?);
+    try testing.expectEqualStrings("/ask", Value.str(r.get("context").?.get("arrival").?.get("request").?.get("path")).?);
+    const callee = r.get("callee").?.get("context").?;
+    try testing.expectEqual(@as(usize, 2), callee.map.len);
+    try testing.expectEqualSlices(u8, c.thread.?, Value.cidOf(callee.get("thread")).?);
+    try expectSelf(w, callee.get("self").?);
+
+    // `wake` launches `kid` and waits; `woke` runs on kid's outcome.
+    const k = try w.arriveEv(try reqIn(a, try signedBy(a, kk().stranger, "/wake", "", "cx2"), 0, cbor.int(AT_1MS)));
+    try testing.expectEqualStrings("finished", k.state);
+    const wr = try bodyOf(a, k.answer);
+    const win = wr.get("input").?;
+    try expectStepContext(w, wr.get("context").?, win, k.thread.?);
+    try testing.expectEqualStrings("woke", Value.str(wr.get("context").?.get("method")).?);
+    try testing.expect(wr.get("context").?.get("arrival").?.get("continuation") != null);
+    // kid's report, its done value, is woke's one outcome.
+    const kr = win.get("arrival").?.get("continuation").?.get("outcomes").?.array[0].get("value").?;
+    const kid = Value.cidOf((try stepsOf(w.store(), a, k.thread.?))[1].get("end").?.get("continue").?.get("wait").?.array[0]).?;
+    try expectStepContext(w, kr.get("context").?, kr.get("input").?, kid);
+    try testing.expectEqualStrings("kid", Value.str(kr.get("context").?.get("class")).?);
+    try testing.expect(kr.get("context").?.get("arrival").?.get("launched") != null);
+}
+
+test "plan-ka-step-context (N3, the context): context() in a check and in a read answers {self} — no step runs, no thread" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const w = try contextWorld(arena.allocator());
+    defer w.deinit();
+    const a = w.a();
+    // The check passes its report on; the handler is handed it as passed[0].
+    const c = try w.arriveEv(try reqIn(a, try plain(a, "/askc", "c"), 0, cbor.int(AT_1MS)));
+    try testing.expectEqualStrings("finished", c.state);
+    const ck = (try bodyOf(a, c.answer)).get("input").?.get("arrival").?.get("request").?.get("passed").?.array[0];
+    const cc = ck.get("context").?;
+    try testing.expectEqual(@as(usize, 1), cc.map.len);
+    try expectSelf(w, cc.get("self").?);
+    try testing.expect(ck.get("input").?.get("check").?.bool);
+    // The read row: its report is its answer.
+    const rd = try w.enter(try reqIn(a, try plain(a, "/see", ""), 0, cbor.int(AT_1MS)));
+    try testing.expect(rd == .read);
+    try testing.expectEqual(@as(i128, 200), rd.read.answer.status);
+    const rr = try cbor.decode(a, rd.read.answer.body);
+    const rc = rr.get("context").?;
+    try testing.expectEqual(@as(usize, 1), rc.map.len);
+    try expectSelf(w, rc.get("self").?);
+    try testing.expect(rr.get("input").?.get("read").?.bool);
 }

@@ -2811,6 +2811,10 @@ pub const Runtime = struct {
         self: Self,
         at: i64,
         input: []const u8,
+        /// What `context()` answers the step's own program (plan-ka-step-context): {thread, class,
+        /// method, arrival, fields?, self}, dag-cbor — built with the input; an in-VM callee is
+        /// answered {thread, self} (hContext).
+        context: []const u8 = "",
         /// The fuel compiler the host counts the step's code with (the instance's `kernel/fuel`).
         compiler: []const u8 = "",
         clock: syscalls.ThreadClock = .{},
@@ -3018,6 +3022,16 @@ pub const Runtime = struct {
         try input.put("arrival", arrival.value());
         try input.put("self", try selfValue(a, self));
 
+        // kernel.context(): the thread, the routing, the input and the variables as handed, the
+        // instance's self; no time (the clock gives it).
+        var ctx = cbor.MapBuilder.init(a);
+        try ctx.put("thread", cbor.cidv(origin));
+        try ctx.put("class", cbor.string(class));
+        try ctx.put("method", cbor.string(method));
+        try ctx.put("arrival", kind);
+        if (fields) |f| try ctx.put("fields", .{ .bytes = f });
+        try ctx.put("self", try selfValue(a, self));
+
         // The step's random (M3/D3, kernel-app stage 1): the thread and its step before this one
         // (none for its first) — what the step is, wherever it lands: a rerun draws the same bytes,
         // and two steps of one thread draw different ones.
@@ -3029,6 +3043,7 @@ pub const Runtime = struct {
             .self = self,
             .at = at,
             .input = try cbor.encode(a, input.value()),
+            .context = try cbor.encode(a, ctx.value()),
             .random = syscalls.Entropy.seeded(origin, before orelse ""),
             .launched = .init(a),
             .children = .init(a),
@@ -3077,6 +3092,7 @@ pub const Runtime = struct {
             .remove = hRemove,
             .on = hOn,
             .off = hOff,
+            .context = hContext,
         };
         var rs = wasi.RunState{ .meter = meter };
         var svc = wasi.Services{ .ctx = &st, .state = &rs, .clock = stClock, .random = stRandom };
@@ -3206,6 +3222,17 @@ pub const Runtime = struct {
 
     fn hInput(imp: *program.Imports) []const u8 {
         return stepOf(imp).input;
+    }
+
+    /// `context()` in a step: its own program's context (StepState.context); an in-VM callee's — it
+    /// runs as part of the step, not on the step's input — {thread, self}.
+    fn hContext(imp: *program.Imports) program.Err![]const u8 {
+        const st = stepOf(imp);
+        if (st.depth == 0) return st.context;
+        var m = cbor.MapBuilder.init(st.a);
+        try m.put("thread", cbor.cidv(st.origin));
+        try m.put("self", try selfValue(st.a, st.self));
+        return cbor.encode(st.a, m.value()) catch error.OutOfMemory;
     }
     /// `launch(class, value)` (the step model): a thread of `class` — a class of the launching
     /// program's app, "<class>" or "<role>.<class>" (on.zig handlerOf) — on `value` (dag-cbor), its
@@ -3979,6 +4006,7 @@ pub const Runtime = struct {
         .remove = cRemove,
         .on = cOn,
         .off = cOff,
+        .context = cContext,
     };
 
     fn callOf(imp: *program.Imports) *CallState {
@@ -3997,6 +4025,13 @@ pub const Runtime = struct {
     }
     fn cInput(imp: *program.Imports) []const u8 {
         return callOf(imp).input;
+    }
+    /// `context()` in a check or a read (and their in-VM calls): no step, no thread — {self}.
+    fn cContext(imp: *program.Imports) program.Err![]const u8 {
+        const cs = callOf(imp);
+        var m = cbor.MapBuilder.init(cs.a);
+        try m.put("self", try selfValue(cs.a, cs.self));
+        return cbor.encode(cs.a, m.value()) catch error.OutOfMemory;
     }
     fn cLaunch(imp: *program.Imports, _: []const u8, _: []const u8) program.Err![]const u8 {
         return readOnly(imp, "launch");

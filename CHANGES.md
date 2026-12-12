@@ -8,7 +8,7 @@ A new design in place of the released line; it does not read the released stores
 - An instance's state is facts; it changes only by steps, and the step count is its clock.
 - The kernel is a wasm module with one call per arrival; it writes nothing, and the host writes each
   step held to every read its call made.
-- Apps are plain wasm32-wasi modules over 18 `skein` imports, written with skein-sdk's step model:
+- Apps are plain wasm32-wasi modules over 19 `skein` imports, written with skein-sdk's step model:
   classes, checks, reads and calls.
 - A request's handler runs as its thread's next step; a check's pass holds at the admitting step only.
 - Key work is a signing thread through the signer app; the chain is part of the host interface.
@@ -50,6 +50,10 @@ A new design in place of the released line; it does not read the released stores
   step's arrival links the stored request), and only a thread's admitting step's holds `door`. A
   thread's later steps read both from its first step (`kernel/thread/<T>` at place 0). Two admitting
   steps by one door that end alike now share one kernel part.
+- A program asks for what it runs in: the import `context` answers, in a step, `{thread, class,
+  method, arrival, fields?, self}` (the thread's ID, the routing, the input and fields as handed, the
+  instance's handle and identity); in a call made from a step `{thread, self}`; in a check or a read
+  `{self}`. No time: the clock gives it.
 - One native Go host, `skein` (`gohost/`), with a host instance that makes, stops, starts and removes
   instances, and a chain instance.
 - Docs rewritten: MODEL.md, APPS.md, HOST.md (new), CHAIN.md, the README and the image READMEs.

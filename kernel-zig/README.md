@@ -141,7 +141,11 @@ stream, `skein_draw`, so it answers the same).
 THE STEP MODEL: a thread is a kernel-held object of a CLASS, fields and methods; a STEP is one
 method run over ONE arrival — input `{kind: "step", class, method, fields?, arrival: {at, request |
 firing | launched | continuation}, self: {handle, identity}}`, output `{fields: bytes, next: {done:
-value} | {wait: [thread CIDs], method}}`. A wait's method runs once every thread it names is at
+value} | {wait: [thread CIDs], method}}`. What else the step runs in, the program asks for: the
+import `context` answers its own program `{thread: <the thread's ID, a link>, class, method,
+arrival: {<kind>}, fields?, self: {handle, identity}}` (the routing, the input and the fields as
+handed, the instance's self), an in-VM callee of the step `{thread, self}`, a check or a read and
+their callees `{self}` (scheduler.zig hContext, cContext); no time, which the clock gives. A wait's method runs once every thread it names is at
 rest, with their outcomes in the wait's order (`continuation: {outcomes: [{value} | {failed: {kind,
 message}}]}`); `launch(class, value)` starts a thread whose `start` runs on `{launched: {value}}`
 once the launching step lands; `on(name, class)` starts the class on each later fact of that name

@@ -12,7 +12,7 @@ An app is a folder: a manifest, `etc/app.json`, and one or more WebAssembly prog
 instance installs apps from its image when it is made. Once installed, the app's files live in the
 instance under the head `<app>/app`, and its routes are rows of the instance's route table.
 
-A program is a plain `wasm32-wasi` module. It talks to the kernel only through the 18 imports of the
+A program is a plain `wasm32-wasi` module. It talks to the kernel only through the 19 imports of the
 module `skein` (listed in the SDK's README) and the WASI clock and random functions. The kernel runs
 the program for each thing the app is asked to do:
 

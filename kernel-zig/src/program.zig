@@ -82,6 +82,12 @@
 //                                  calling app holds the kernel service `chain`. A step, a check and
 //                                  their in-VM callees; a read row or a kernel call: -1 (it writes
 //                                  nothing)
+//   context(out, cap) → n          (plan-ka-step-context) the running program's context, dag-cbor:
+//                                  in a step {thread: <the thread's ID, a link>, class, method,
+//                                  arrival, fields?, self: {handle, identity}} — the routing, the
+//                                  input and the variables as handed, the thread and the instance;
+//                                  in an in-VM call from a step {thread, self}; in a check or a read
+//                                  (and their in-VM calls) {self}. No time: the clock gives it
 // No import opens a block by its hash (runtime stage B): `get`, `put`, `putblock`, `head`,
 // `advance`, `emit` and `events` are gone. A module importing any of them still links (wasi.zig
 // `bind`: an unknown name) and a call answers 52 — as for the earlier `chain`, `facts`-as-was,
@@ -145,6 +151,11 @@ pub const Host = struct {
     on: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void,
     /// 0.5.3: end the calling app's one subscription of a function to a name (on.zig).
     off: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void,
+    /// `context()` (plan-ka-step-context): the running program's context, dag-cbor — in a step
+    /// {thread, class, method, arrival, fields?, self: {handle, identity}}; in an in-VM call made
+    /// from a step {thread, self}; in a check or a read (and their calls) {self}. No time: the clock
+    /// gives it.
+    context: *const fn (imp: *Imports) Err![]const u8,
 };
 
 pub const EVENTS_WANT = "facts: want {name: <a name> | prefix: <a name prefix>, after?: {tick, i}, limit?: <n > 0>, latest?: bool, source?: \"chain\"} (with the source, after: <a version: bytes>)";
@@ -436,6 +447,7 @@ pub const Imports = struct {
         const h = imp.host;
         switch (f) {
             .input => return imp.out(p, h.input(imp), a[0], a[1]),
+            .context => return imp.out(p, try h.context(imp), a[0], a[1]),
             .launch => {
                 const class = try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1]));
                 return imp.out(p, try h.launch(imp, class, try imp.alloc.dupe(u8, p.slice(a[2], a[3]) catch return error.OutOfMemory)), a[4], a[5]);
