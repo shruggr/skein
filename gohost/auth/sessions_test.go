@@ -75,3 +75,40 @@ func TestSessions(t *testing.T) {
 		t.Fatal("not cleared")
 	}
 }
+
+// Find (plan-ka-brc104 A-2): the session Take would find — this instance's, this client's, named
+// exactly — with no message nonce claimed and nothing refreshed: a later Take of the same message
+// nonce is Live, and the idle clock runs on from the session's last real use.
+func TestFind(t *testing.T) {
+	now := time.Unix(1000, 0)
+	s := NewSessions(4, 2, time.Hour)
+	s.now = func() time.Time { return now }
+	a, b := key(t), key(t)
+	if err := s.Add("ov", Session{Nonce: "n1", Peer: a, PeerNonce: "p1"}); err != nil {
+		t.Fatal(err)
+	}
+	if se, ok := s.Find("ov", "n1", a); !ok || se.Nonce != "n1" || se.PeerNonce != "p1" || !bytes.Equal(se.Peer, a) {
+		t.Fatalf("%v %+v", ok, se)
+	}
+	for _, c := range []struct {
+		h, n string
+		p    []byte
+	}{{"ov2", "n1", a}, {"ov", "n1", b}, {"ov", "nx", a}} {
+		if _, ok := s.Find(c.h, c.n, c.p); ok {
+			t.Fatalf("%+v found", c)
+		}
+	}
+	// No claim: the message nonce is still the client's to use once.
+	if _, out := s.Take("ov", "n1", a, "m1"); out != Live {
+		t.Fatalf("after Find, Take: %v", out)
+	}
+	// No refresh: a Find just before the idle bound does not keep the session past it.
+	now = now.Add(time.Hour - time.Second)
+	if _, ok := s.Find("ov", "n1", a); !ok {
+		t.Fatal("not found inside the idle bound")
+	}
+	now = now.Add(time.Second)
+	if _, ok := s.Find("ov", "n1", a); ok {
+		t.Fatal("found past the idle bound: Find refreshed it")
+	}
+}

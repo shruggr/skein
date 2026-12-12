@@ -162,6 +162,30 @@ func (s *Sessions) Take(handle, yourNonce string, peer []byte, nonce string) (Se
 	return Session{Nonce: ps.SessionNonce, Peer: append([]byte(nil), e.peer...), PeerNonce: ps.PeerNonce}, Live
 }
 
+// Find: the live session of the instance `handle` named by yourNonce for the client `peer` — the
+// lookup and the tests Take makes — WITHOUT claiming a message nonce, and refreshing neither its idle
+// clock nor its place in the bounds' order (plan-ka-brc104 A-2, D-8): signing an answer on a session is
+// not a new use of it. false: no such live session.
+func (s *Sessions) Find(handle, yourNonce string, peer []byte) (Session, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expire(s.now())
+	in := s.insts[handle]
+	el := s.index[handle+"\x00"+yourNonce]
+	if in == nil || el == nil {
+		return Session{}, false
+	}
+	ps, err := in.m.GetSession(yourNonce)
+	if err != nil || ps == nil || ps.SessionNonce != yourNonce || !ps.IsAuthenticated {
+		return Session{}, false
+	}
+	e := el.Value.(*entry)
+	if !bytes.Equal(e.peer, peer) || !bytes.Equal(ps.PeerIdentityKey.Compressed(), peer) {
+		return Session{}, false
+	}
+	return Session{Nonce: ps.SessionNonce, Peer: append([]byte(nil), e.peer...), PeerNonce: ps.PeerNonce}, true
+}
+
 // expire removes the sessions idle past the bound (the least recently used are at the back).
 func (s *Sessions) expire(now time.Time) {
 	for b := s.lru.Back(); b != nil && now.Sub(b.Value.(*entry).used) >= s.idle; b = s.lru.Back() {

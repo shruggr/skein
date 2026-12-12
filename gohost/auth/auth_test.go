@@ -440,3 +440,63 @@ func TestTSClient(t *testing.T) {
 		}
 	})
 }
+
+// Signer.Answer (plan-ka-brc104 A-3): the kernel's {session, peer, request_id, status, headers, body}
+// signed on the instance's session: {version, identityKey, nonce, signature}, the signature the
+// module's reply over the stated answer under key ID "<nonce> <the client's initialNonce>" (as
+// TestReplySignature); an unknown session is an error naming it.
+func TestSignerAnswer(t *testing.T) {
+	each(t, func(t *testing.T, x *fixture) {
+		ctx := context.Background()
+		ses := auth.NewSessions(0, 0, 0)
+		peer := x.client.PubKey().Compressed()
+		if err := ses.Add("ov", auth.Session{Nonce: "our-nonce", Peer: peer, PeerNonce: "their-nonce"}); err != nil {
+			t.Fatal(err)
+		}
+		sg := &auth.Signer{M: x.m, S: ses}
+		rid := bytes.Repeat([]byte{9}, 32)
+		in := map[string]any{"session": "our-nonce", "peer": peer, "request_id": base64.StdEncoding.EncodeToString(rid),
+			"status": int64(201), "headers": map[string]any{"x-bsv-topic": "t", "content-type": "application/cbor"}, "body": []byte("hello")}
+		out, err := sg.Answer(ctx, "ov", dagcbor.MustEncode(in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := dagcbor.Map(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inst := x.identity(t, "ov")
+		id, _ := m["identityKey"].([]byte)
+		nonce, _ := m["nonce"].(string)
+		sb, _ := m["signature"].([]byte)
+		if len(m) != 4 || m["version"] != "0.1" || !bytes.Equal(id, inst.Compressed()) || nonce == "" || len(sb) == 0 {
+			t.Fatalf("%v", m)
+		}
+		payload, err := authpayload.FromResponse(rid, authpayload.SimplifiedHttpResponse{StatusCode: 201,
+			Header: http.Header{"X-Bsv-Topic": {"t"}, "Content-Type": {"application/cbor"}}, Body: []byte("hello")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ds, err := ec.ParseSignature(sb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cw, _ := wallet.NewCompletedProtoWallet(x.client)
+		v, err := cw.VerifySignature(ctx, wallet.VerifySignatureArgs{Data: payload, Signature: ds,
+			EncryptionArgs: wallet.EncryptionArgs{ProtocolID: protocol, KeyID: nonce + " their-nonce",
+				Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: inst}}}, "")
+		if err != nil || !v.Valid {
+			t.Fatalf("the client's check: %v %+v", err, v)
+		}
+		// Each answer draws its own nonce.
+		again, err := sg.Answer(ctx, "ov", dagcbor.MustEncode(in))
+		if a2, _ := dagcbor.Map(again); err != nil || a2["nonce"] == nonce {
+			t.Fatalf("the second answer: %v %v", a2, err)
+		}
+		// No such session: an error naming it.
+		in["session"] = "other"
+		if _, err := sg.Answer(ctx, "ov", dagcbor.MustEncode(in)); err == nil || !strings.Contains(err.Error(), "no live session") {
+			t.Fatalf("%v", err)
+		}
+	})
+}
