@@ -29,8 +29,6 @@ pub const ROOT = "root";
 pub const USER = "user";
 /// No proven sender required (a row's role only; never granted).
 pub const ANYONE = "anyone";
-/// The kernel's admin operation.
-pub const OP = "grant";
 
 /// Whether `role` may be granted: `root`, or `<app>.<role>` (`user` and `anyone` are never granted).
 pub fn isGrantable(role: []const u8) bool {

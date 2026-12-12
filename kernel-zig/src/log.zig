@@ -126,10 +126,6 @@ pub fn underApp(name: []const u8, app: []const u8) bool {
     return std.mem.eql(u8, name[0..end], app);
 }
 
-/// The kernel's own name (design 2d): its facts are stated under it, as `/kernel/claim` is its own
-/// route. The app named `kernel` is the kernel's own install (plan-ka-kernelcode): its record's
-/// program `kernel` is the code the instance runs (`kernel/code`, CODE_FACT).
-pub const KERNEL = "kernel";
 /// Every step is stated (stage S2; Part B: settled by the store at its commit): the settled step
 /// {parent?, tick, thread, facts, ended, client?, kernel} under `kernel/step` and under
 /// `kernel/thread/<the thread, base32>`, both at the step's version (its tick, position 0) — one
@@ -501,14 +497,6 @@ test "contentOf (runtime stage B, objects): the stated map without `event`, the 
     try std.testing.expectEqual(@as(usize, 0), (try contentOf(a, e.value())).map.len);
 }
 
-pub fn stampOf(v: ?Value) ?syscalls.Stamp {
-    const t = v orelse return null;
-    if (t != .array or t.array.len != 2) return null;
-    const s = Value.intOf(t.array[0]) orelse return null;
-    const n = Value.intOf(t.array[1]) orelse return null;
-    return .{ .sec = @intCast(s), .nsec = @intCast(n) };
-}
-
 /// A request record (SPEC 2): {kind: "request", payload: {method, path, query, headers: {name:
 /// text}, body: bytes}, signature?: {scheme: text, …}}. Its form only; who it is from is door.zig's.
 pub fn isRequest(x: ?Value) bool {
@@ -569,9 +557,6 @@ pub fn isSigned(r: Value) bool {
     return r.get("signature") != null;
 }
 
-/// The BRC-43 protocol and key the `signed` scheme signs under (BRC-169 §7.2's message signing).
-pub const MESSAGE_PROTOCOL = "metanet handles envelope";
-pub const MESSAGE_KEY_ID = "send";
 
 fn isCidMap(v: ?Value) bool {
     const m = v orelse return false;

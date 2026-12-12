@@ -6,7 +6,6 @@ const bsvz = @import("bsvz");
 const Value = cbor.Value;
 
 pub const AUTH_PROTOCOL = "auth message signature";
-pub const WELL_KNOWN = "/.well-known/auth";
 pub const VERSION = "0.1";
 
 pub const Header = struct { name: []const u8, value: []const u8 };

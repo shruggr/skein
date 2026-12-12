@@ -24,9 +24,9 @@
 // (scripts/wasmtime-c-api.sh puts it there). The static libwasmtime.a is linked. The tests' stores are
 // in memory (runtime_test.zig, index_test.zig).
 //
-// The codecs (cid, cbor, mst, secp) are the SDK's (shruggr/skein-sdk, a Zig package dependency by
-// URL+hash in build.zig.zon, #75; with -Dwallet=false). The kernel links the SDK's chain codecs (a BEEF
-// recognised, a proof checked); the chain's checking and stating are the chain module's. scripts/sdk-local.sh overrides the SDK with a sibling checkout for development.
+// The codecs (cid, cbor) are the SDK's (shruggr/skein-sdk, a path dependency in build.zig.zon; with
+// -Dwallet=false). The kernel links the SDK's chain codecs (a BEEF recognised, a proof checked); the
+// chain's checking and stating are the chain module's.
 const std = @import("std");
 
 /// The wasmtime C API release the kernel is built against (scripts/wasmtime-c-api.sh fetches it).
@@ -194,7 +194,7 @@ fn fuelName(b: *std.Build, fuel: *std.Build.Step.InstallArtifact) std.Build.Lazy
 /// The SDK's codecs, as the modules the kernel imports by name.
 fn sdkImports(b: *std.Build, m: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
     const sdk = b.dependency("skein_sdk", .{ .target = target, .optimize = optimize, .wallet = false, .chain = true });
-    for ([_][]const u8{ "cid", "cbor", "mst", "bsvz", "brc100", "chain" }) |name| m.addImport(name, sdk.module(name));
+    for ([_][]const u8{ "cid", "cbor", "bsvz", "brc100", "chain" }) |name| m.addImport(name, sdk.module(name));
 }
 
 fn link(b: *std.Build, m: *std.Build.Module, wt: []const u8) void {

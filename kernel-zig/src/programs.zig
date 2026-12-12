@@ -28,9 +28,3 @@ pub fn wasmOf(p: Value) ?[]const u8 {
     return Value.cidOf(code.get("wasm"));
 }
 
-pub fn hasService(p: Value, s: []const u8) bool {
-    const services = p.get("services") orelse return false;
-    if (services != .array) return false;
-    for (services.array) |x| if (x == .string and std.mem.eql(u8, x.string, s)) return true;
-    return false;
-}

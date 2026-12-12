@@ -1631,7 +1631,7 @@ fn signedBy(a: std.mem.Allocator, k: Key, path: []const u8, body: []const u8, no
 /// A request signed by `k` under the `signed` scheme over the payload `p` as it is.
 fn signedOver(a: std.mem.Allocator, k: Key, p: Value, nonce: []const u8) !Value {
     const pre = try doorm.signedPreimage(a, &k.public, &kk().instance.public, nonce, p);
-    const der = try k.signAnyone(a, logm.MESSAGE_PROTOCOL, logm.MESSAGE_KEY_ID, pre);
+    const der = try k.signAnyone(a, doorm.MESSAGE_PROTOCOL, doorm.MESSAGE_KEY_ID, pre);
     var sig = cbor.MapBuilder.init(a);
     try sig.put("scheme", cbor.string("signed"));
     try sig.put("sender", .{ .bytes = try a.dupe(u8, &k.public) });

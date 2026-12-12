@@ -216,14 +216,6 @@ pub const Index = struct {
     fn scan(ix: *Index, a: std.mem.Allocator, m: Map, lo: ?[]const u8, hi: ?[]const u8) ![]Row {
         return ix.range(a, m, lo, hi, null, false);
     }
-    fn scanPrefix(ix: *Index, a: std.mem.Allocator, m: Map, prefix: []const u8) ![]Row {
-        return ix.range(a, m, prefix, try successor(a, prefix), null, false);
-    }
-
-    fn blockValue(ix: *Index, a: std.mem.Allocator, c: []const u8) !Value {
-        const b = (try ix.backend.vt.get(ix.backend.ctx, a, c)) orelse return error.NotFound;
-        return cbor.decode(a, b);
-    }
 
     // ------------------------------------------------------------ derivation
 

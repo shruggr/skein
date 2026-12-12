@@ -69,12 +69,9 @@ pub const Row = struct {
     /// The checks, in order, as stored (each a text value; an empty list when it names none).
     checks: []const Value,
     /// The handler as written: "<app>.<fn>" or "kernel.<op>" (every row names one).
-    handler: ?[]const u8,
+    handler: []const u8,
     /// The kernel operation, when the handler is `kernel.<op>`.
     op: ?[]const u8,
-    /// The app whose function handles it, and that function ("<role>.<fn>" or "<fn>"); null for a kernel row.
-    app: ?[]const u8,
-    func: ?[]const u8,
     /// The row as stored (every field, the handler's settings included).
     value: Value,
 
@@ -182,18 +179,12 @@ pub fn rowOf(v: Value) ?Row {
     if (v != .map) return null;
     const kind = std.meta.stringToEnum(Kind, Value.str(v.get("kind")) orelse return null) orelse return null;
     const key = (if (kind == .event) Value.str(v.get("name")) else Value.str(v.get("path"))) orelse return null;
-    const h: ?[]const u8 = Value.str(v.get("handler")) orelse return null;
+    const h = Value.str(v.get("handler")) orelse return null;
     var op: ?[]const u8 = null;
-    var app: ?[]const u8 = null;
-    var func: ?[]const u8 = null;
-    if (h) |hh| {
-        if (std.mem.startsWith(u8, hh, "kernel.")) {
-            op = hh["kernel.".len..];
-        } else {
-            const f = fnRef(hh) orelse return null;
-            app = f.app;
-            func = f.func;
-        }
+    if (std.mem.startsWith(u8, h, "kernel.")) {
+        op = h["kernel.".len..];
+    } else {
+        _ = fnRef(h) orelse return null;
     }
     const p = v.get("prefix");
     return .{
@@ -204,8 +195,6 @@ pub fn rowOf(v: Value) ?Row {
         .checks = checksOf(v),
         .handler = h,
         .op = op,
-        .app = app,
-        .func = func,
         .value = v,
     };
 }
@@ -418,12 +407,12 @@ test "rows: fold by name — a path takes one row, request or read; events by na
     try std.testing.expectEqualStrings("kernel/route/event/2f736974652f78", try logm.routeFactName(a, rowOf(ev).?));
     // The handler split: app and function; a kernel row's operation.
     const r = rowOf(deeper).?;
-    try std.testing.expectEqualStrings("site", r.app.?);
-    try std.testing.expectEqualStrings("put", r.func.?);
+    try std.testing.expectEqualStrings("site", fnRef(r.handler).?.app);
+    try std.testing.expectEqualStrings("put", fnRef(r.handler).?.func);
     try std.testing.expectEqualStrings("root", r.role.?);
     const k = rowOf(try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/g") }, .{ "role", S("root") }, .{ "handler", S("kernel.grant") } })).?;
     try std.testing.expectEqualStrings("grant", k.op.?);
-    try std.testing.expect(k.app == null);
+    try std.testing.expectEqualStrings("kernel.grant", k.handler);
     try std.testing.expectEqualStrings("validator.check", fnRef("amm.validator.check").?.func);
     try std.testing.expect(fnRef("amm") == null);
     try std.testing.expect(fnRef("amm.a.b.c") == null);
@@ -438,7 +427,7 @@ test "rows (the chain slice): every row names a handler; callback, answer and se
     // The submit row: an ordinary row with checks (the chain's among them) and a handler.
     const submit = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/submit") }, .{ "role", S("anyone") }, .{ "checks", try strs(a, &.{ "x.admits", "kernel.beef" }) }, .{ "handler", S("x.submitted") } });
     try std.testing.expect((try problem(a, submit)) == null);
-    try std.testing.expectEqualStrings("submitted", rowOf(submit).?.func.?);
+    try std.testing.expectEqualStrings("submitted", fnRef(rowOf(submit).?.handler).?.func);
     // No handler: no row, whatever else it names.
     const nohandler = try testRow(a, &.{ .{ "kind", S("request") }, .{ "path", S("/x/s") }, .{ "role", S("anyone") }, .{ "checks", checks } });
     try std.testing.expectEqualStrings("handler: \"<app>.<fn>\" or \"kernel.<op>\"", (try problem(a, nohandler)).?);

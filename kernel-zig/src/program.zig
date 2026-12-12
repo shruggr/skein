@@ -114,13 +114,13 @@ pub const Host = struct {
     state: *const fn (imp: *Imports, message: []const u8) Err![]const u8,
     /// Runtime stage B (objects): state the fact `name` whose content `id` names (an ID handed into
     /// the step): listed, nothing put.
-    stateId: *const fn (imp: *Imports, name: []const u8, id: []const u8) Err!void = noStateId,
+    stateId: *const fn (imp: *Imports, name: []const u8, id: []const u8) Err!void,
     /// A service request (plan-host-events.md section 9): the kernel states `kernel/srv/<service>/<path>`
     /// {from: <the calling app>, request: <the record, dag-cbor>}. No answer. Bound in a step and its
     /// in-VM callees only.
     srv: *const fn (imp: *Imports, service: []const u8, path: []const u8, record: []const u8) Err!void,
     /// A BEEF handed to the chain (plan-ka-chain 8): its bytes → dag-cbor {pass} | {refused}.
-    submit: *const fn (imp: *Imports, beef: []const u8) Err![]const u8 = noSubmit,
+    submit: *const fn (imp: *Imports, beef: []const u8) Err![]const u8,
     /// An in-VM call (#40): run the function `ref` ("<app>.<fn>" or "<app>.<role>.<fn>") — its
     /// program's entry with `input()` = {kind: "call", fn, arg, …} — and return what it wrote to
     /// stdout. From a step it is part of the step (its facts and file writes are the step's); from a
@@ -130,9 +130,9 @@ pub const Host = struct {
     /// when the calling app is approved to call the callee's app under that exact name (the grants
     /// head's `calls`, grants.zig), and hands the callee the name as `as` in its input; otherwise the
     /// call fails (an error to the caller; the callee does not run).
-    callAs: *const fn (imp: *Imports, ref: []const u8, name: []const u8, arg: []const u8) Err![]const u8 = noCallAs,
-    /// The fact index read: dag-cbor query → dag-cbor rows (eventsRead).
-    facts: *const fn (imp: *Imports, query: []const u8) Err![]const u8 = noFacts,
+    callAs: *const fn (imp: *Imports, ref: []const u8, name: []const u8, arg: []const u8) Err![]const u8,
+    /// The fact index read: dag-cbor query → dag-cbor rows (eventsReadWith).
+    facts: *const fn (imp: *Imports, query: []const u8) Err![]const u8,
     /// Runtime stage B: a file's bytes by path (the first part a head's name).
     read: *const fn (imp: *Imports, path: []const u8) Err![]const u8,
     /// A directory's entries by path: dag-cbor [{name, kind, size}].
@@ -142,34 +142,10 @@ pub const Host = struct {
     /// The file at such a path removed, landing with the step.
     remove: *const fn (imp: *Imports, path: []const u8) Err!void,
     /// 0.5.2: subscribe a function of the calling app to a fact's name (on.zig).
-    on: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void = noOn,
+    on: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void,
     /// 0.5.3: end the calling app's one subscription of a function to a name (on.zig).
-    off: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void = noOff,
+    off: *const fn (imp: *Imports, name: []const u8, func: []const u8) Err!void,
 };
-
-fn noStateId(imp: *Imports, _: []const u8, _: []const u8) Err!void {
-    return imp.failWith("stateId: this host states nothing");
-}
-
-fn noCallAs(imp: *Imports, _: []const u8, _: []const u8, _: []const u8) Err![]const u8 {
-    return imp.failWith("callAs: this host makes no named calls");
-}
-
-fn noOn(imp: *Imports, _: []const u8, _: []const u8) Err!void {
-    return imp.failWith("on: this host keeps no subscriptions");
-}
-
-fn noOff(imp: *Imports, _: []const u8, _: []const u8) Err!void {
-    return imp.failWith("off: this host keeps no subscriptions");
-}
-
-fn noSubmit(imp: *Imports, _: []const u8) Err![]const u8 {
-    return imp.failWith("submit: this host has no chain");
-}
-
-fn noFacts(imp: *Imports, _: []const u8) Err![]const u8 {
-    return imp.failWith("facts: this host keeps no index");
-}
 
 pub const EVENTS_WANT = "facts: want {name: <a name> | prefix: <a name prefix>, after?: {tick, i}, limit?: <n > 0>, latest?: bool, source?: <a handle | \"chain\">} (with a source, after: <a version: bytes>)";
 
@@ -360,10 +336,6 @@ pub fn eventsRows(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, 
 /// its content, as dag-cbor [{name, version: {tick, i}, record, id}] (runtime stage B: `record`
 /// the content as stored, `id` its ID — the link the index holds; objects, R3); 0.8.0: in a step,
 /// with the step's own facts so far (`pending`, eventsRows).
-pub fn eventsRead(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery) ![]u8 {
-    return eventsReadWith(a, s, q, null);
-}
-
 pub fn eventsReadWith(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, pending: ?Pending) ![]u8 {
     return cbor.encode(a, try eventsValueWith(a, s, q, pending));
 }
@@ -430,10 +402,6 @@ pub const Imports = struct {
     pub fn failFmt(imp: *Imports, comptime f: []const u8, args: anytype) Err {
         imp.last_error = std.fmt.allocPrint(imp.alloc, f, args) catch "out of memory";
         return error.Failed;
-    }
-    pub fn fatalWith(imp: *Imports, kind: @TypeOf(@as(wasi.Fatal, undefined).kind), msg: []const u8) Err {
-        imp.fatal = .{ .kind = kind, .message = msg };
-        return error.Fatal;
     }
 
     fn strAt(imp: *Imports, p: *wasi.Process, ptr: i64, n: i64) Err![]const u8 {

@@ -8,25 +8,6 @@ const cbor = @import("cbor");
 const STEP_FACT = @import("log.zig").STEP_FACT;
 const Value = cbor.Value;
 
-pub const Rejected = enum {
-    bad_signature,
-    duplicate_seq,
-    duplicate_envelope,
-    duplicate_outcome,
-    /// The chain slice: a ping whose fact's version is not newer than the one its route took last
-    /// for that source and fact (its latest `kernel/taken/…`): a version is taken once per route, in order.
-    already_taken,
-    pub fn text(r: Rejected) []const u8 {
-        return switch (r) {
-            .bad_signature => "bad-signature",
-            .duplicate_seq => "duplicate-seq",
-            .duplicate_envelope => "duplicate-envelope",
-            .duplicate_outcome => "duplicate-outcome",
-            .already_taken => "already-taken",
-        };
-    }
-};
-
 /// A fact's version: the tick of the step that stated it (the store gives each step the next one
 /// when it settles it: the tick is the version of the newest `kernel/step`) and the statement's
 /// position in that step (`i`: 0 the step itself — the settled step under `kernel/step` and

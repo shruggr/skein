@@ -101,7 +101,6 @@ const storem = @import("store.zig");
 const vfsm = @import("vfs.zig");
 const treem = @import("tree.zig");
 const Store = @import("store.zig").Store;
-const Rejected = @import("store.zig").Rejected;
 const brc100 = @import("brc100");
 const fuel_compiler = @import("fuel_compiler");
 const Value = cbor.Value;
@@ -238,14 +237,11 @@ pub const Answer = struct {
     }
 };
 
-/// A refusal (CHECK's or COMMIT's): nothing was stored or logged. `principal`: who the signature
-/// said it was from, if it got that far; `fuel`: what the checks spent (the host's ledger).
+/// A refusal: the call's answer, with nothing built and nothing written.
 pub const Refusal = struct {
     status: i128,
     code: ?[]const u8 = null,
     reason: []const u8,
-    principal: ?[]const u8 = null,
-    fuel: u64 = 0,
 
     /// The refusal as its client is answered (D-11: the kernel renders the body of every refusal it
     /// answers): status, type application/json, no headers, body the JSON bytes
@@ -268,7 +264,6 @@ pub const Runtime = struct {
     peers: Peers,
 
     life: std.heap.ArenaAllocator,
-    stopped: bool = false,
     /// The one step this call built (putStep): handed out with its answer (enter), null at its start.
     step_out: ?Value = null,
     /// The step running made a chain call (`submit`, its in-VM callees' included): its frame holds a
@@ -439,13 +434,8 @@ pub const Runtime = struct {
         return openingFor(a, store, null, arr.value());
     }
 
-    pub fn stop(rt: *Runtime) void {
-        rt.stopped = true;
-    }
-
-    /// Free the runtime (the host closes an instance). Stopped first.
+    /// Free the runtime (the host closes an instance).
     pub fn deinit(rt: *Runtime) void {
-        rt.stop();
         rt.life.deinit();
         rt.gpa.destroy(rt);
         // WP-K1: no slice into this runtime's freed memory survives it (a kernel opened again).
@@ -455,7 +445,7 @@ pub const Runtime = struct {
     // ------------------------------------------------------------ the checks (SPEC 4)
 
     /// The package as the checks hand it on: the record (kind "request"), who it is from, what they
-    /// stored (CID → bytes; null bytes: a block the store held already), what ran, the fuel.
+    /// stored (CID → bytes; null bytes: a block the store held already), what ran.
     const Pkg = struct {
         record: Value,
         principal: ?[]const u8 = null,
@@ -470,7 +460,6 @@ pub const Runtime = struct {
         base: usize = 0,
         ran: std.array_list.Managed(Value),
         blocks: std.StringArrayHashMapUnmanaged(?[]const u8) = .empty,
-        fuel: u64 = 0,
         /// What `kernel.beef` proved — the BEEF's pointer record (in `blocks`, with the transactions
         /// and nodes it was taken apart into), its subject's txid, and the subject's status after the
         /// chain's half (its version and word). Only the kernel's check sets it.
@@ -574,9 +563,8 @@ pub const Runtime = struct {
     ///   the one taken: 409 ERR_NOT_NEWER.
     /// The package the app's checks and the handler get: {source, name, version, cid, record} (the
     /// record inline); the record's block is kept with the entry (READY.blocks, door.blocks).
-    fn pingCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, row: dispatch.Row, route: []const u8, p: Ping, pkg: *Pkg) !PingOut {
-        _ = rt;
-        const app = (dispatch.fnRef(row.handler orelse "") orelse return .{ .refused = refusal(500, "ERR_CHECK", "the event row names no handler of an app") }).app;
+    fn pingCheck(a: std.mem.Allocator, store: Store, row: dispatch.Row, route: []const u8, p: Ping, pkg: *Pkg) !PingOut {
+        const app = (dispatch.fnRef(row.handler) orelse return .{ .refused = refusal(500, "ERR_CHECK", "the event row names no handler of an app") }).app;
         const sub = try logm.subFactName(a, p.source, p.fact);
         var live: ?bool = null;
         for (try store.events(a, .{ .name = sub })) |r| {
@@ -750,7 +738,7 @@ pub const Runtime = struct {
         if (row.op) |op| {
             if (std.mem.eql(u8, op, "reject")) {
                 if (try rt.rejectCheck(a, g, rec)) |x| return refused(a, x);
-            } else if (try kernelOpProblem(a, store, op, rec.get("payload").?, principal, row)) |why|
+            } else if (try kernelOpProblem(a, store, op, rec.get("payload").?, principal)) |why|
                 return refused(a, refusal(400, "ERR_KERNEL_OP", why));
         }
         var pkg = Pkg{ .record = rec, .principal = principal, .scheme = scheme, .base = base, .ran = .init(a) };
@@ -785,7 +773,7 @@ pub const Runtime = struct {
         const ec = try cbor.cidOfValue(a, rec);
         const row = dispatch.forName(rows, name) orelse return refused(a, refusal(404, "ERR_NOT_FOUND", try std.fmt.allocPrint(a, "no event row for {s}", .{name})));
         var pkg = Pkg{ .record = rec, .name = name, .ran = .init(a) };
-        pkg.read = switch (try rt.pingCheck(a, store, row, name, ping, &pkg)) {
+        pkg.read = switch (try pingCheck(a, store, row, name, ping, &pkg)) {
             .ok => |r| r,
             .refused => |x| {
                 rt.say("enter: a ping {s} refused: {s}", .{ name, x.reason });
@@ -818,7 +806,6 @@ pub const Runtime = struct {
         const f = (try resolveFn(a, store, name)) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: no such function (the app's record at <app>/app names no program for it)", .{ what, name }));
         const arg = try checkArg(a, row, pkg);
         const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, arg), null, at, .{ .seed = seed, .routes = rows });
-        pkg.fuel += res.result.fuel;
         try pkg.relied.appendSlice(a, res.relied);
         // A chain call that faulted (plan-ka-chain 8, M-17): the host's fault, the check's whatever
         // the app answered — kernel.beef's code and text.
@@ -894,7 +881,7 @@ pub const Runtime = struct {
             }
         }.f;
         if (row.kind != .request) return try no(a, name, "a request row's (no event row takes it)", .{});
-        const app: ?[]const u8 = if (row.handler) |h| (if (dispatch.fnRef(h)) |f| f.app else null) else null;
+        const app: ?[]const u8 = if (dispatch.fnRef(row.handler)) |f| f.app else null;
         if (app == null or !try grants.holdsService(a, store, null, app.?, grants.CHAIN))
             return try no(a, name, "the row's app ({s}) does not hold the chain service", .{app orelse "none"});
         if (rt.peers.chain_check == null) return try no(a, name, "this host has no chain", .{});
@@ -1048,7 +1035,7 @@ pub const Runtime = struct {
     /// row} (the request as a handler gets it; a read row runs no checks, so `passed` is empty) —
     /// its stdout the answer {status, type?, headers?, body}. Nothing is written.
     fn readRow(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Self, row: dispatch.Row, rec: Value, rc: []const u8, principal: ?[]const u8, scheme: ?[]const u8, base: usize, at: i64) !Answer {
-        const f = (try resolveFn(a, store, row.handler.?)) orelse return refusal(500, "ERR_HANDLER", try std.fmt.allocPrint(a, "read {s}: no such function (the app's record names no program for it)", .{row.handler.?})).response(a);
+        const f = (try resolveFn(a, store, row.handler)) orelse return refusal(500, "ERR_HANDLER", try std.fmt.allocPrint(a, "read {s}: no such function (the app's record names no program for it)", .{row.handler})).response(a);
         var m = cbor.MapBuilder.init(a);
         try putPayload(&m, rec.get("payload").?, base);
         try m.put("sender", try senderValue(a, principal, scheme));
@@ -1455,7 +1442,7 @@ pub const Runtime = struct {
     fn openingFor(a: std.mem.Allocator, store: Store, row: ?dispatch.Row, arrival: Value) !Value {
         var o = cbor.MapBuilder.init(a);
         try o.put("kind", cbor.string("thread"));
-        if (row) |r| if (r.op == null) if (r.handler) |h| if (try resolveFn(a, store, h)) |f| {
+        if (row) |r| if (r.op == null) if (try resolveFn(a, store, r.handler)) |f| {
             try o.put("program", cbor.cidv(f.program));
             try o.put("class", cbor.string(f.func));
         };
@@ -1671,8 +1658,7 @@ pub const Runtime = struct {
     /// refusal the operation has — its body's shape (kernelOpShape), then what the state decides
     /// (kernelOpState). CHECK runs it: an early refusal that promises nothing; the operation's step
     /// runs kernelOpState again over the state it reads, and decides.
-    pub fn kernelOpProblem(a: std.mem.Allocator, store: Store, op: []const u8, payload: Value, principal: ?[]const u8, row: dispatch.Row) !?[]const u8 {
-        _ = row;
+    pub fn kernelOpProblem(a: std.mem.Allocator, store: Store, op: []const u8, payload: Value, principal: ?[]const u8) !?[]const u8 {
         if (try kernelOpShape(a, op, payload, principal)) |why| return why;
         return kernelOpState(a, store, op, (try kernelOpBodyOf(a, payload)).?, null);
     }
@@ -1827,7 +1813,7 @@ pub const Runtime = struct {
             const row = body.get("row").?;
             const r = dispatch.rowOf(row).?;
             const changed = try dispatch.set(a, rt.store, said, what, row);
-            rt.say("kernel route: {s} {s} {s}{s} → {s}{s}", .{ what, @tagName(r.kind), r.key, if (r.prefix) "*" else "", r.handler orelse "(no handler)", if (changed) "" else " (no change)" });
+            rt.say("kernel route: {s} {s} {s}{s} → {s}{s}", .{ what, @tagName(r.kind), r.key, if (r.prefix) "*" else "", r.handler, if (changed) "" else " (no change)" });
             try out.put("op", cbor.string(what));
             try out.put("changed", .{ .bool = changed });
             return out.value();
@@ -2431,7 +2417,6 @@ pub const Runtime = struct {
     /// (kernel-app stage 3: each thread it makes due runs by its own due call). A step that fails —
     /// the program's error, the kernel's — ends `failed`, alike.
     fn step(rt: *Runtime, a: std.mem.Allocator, t: []const u8, time: syscalls.Stamp, cont: ?Value) anyerror!void {
-        if (rt.stopped) return;
         const prev = try rt.lastStepOf(a, t);
         const method = (try rt.nextMethod(a, t, prev, cont)) orelse return;
         // The instance's self (its first step's facts); none only for the first step itself.
@@ -2463,7 +2448,6 @@ pub const Runtime = struct {
                 break :blk .{ .end = try rt.failedEnd(a, if (exhausted) "cant-do" else "blew-up", msg), .fuel = meter.used() };
             };
         }
-        if (rt.stopped) return;
         // plan-ka-chain 8 (M-15): a failed step lands nothing — its statements are dropped, and so is
         // what its chain calls would record (the frame's chain half, the host's): the kernel says so
         // before the step is written.
@@ -2654,7 +2638,6 @@ pub const Runtime = struct {
             return error.ChainFault;
         }
 
-        if (rt.stopped) return .{ .end = .null };
         // The step's end (2.2): its output, or its failure — an exit that is not 0 (`failed`, the
         // last line of its stderr; a trap: `blew-up`), an output not of the shape, a wait that names
         // no thread, the thread itself, or what is no thread of this instance (`failed`).
@@ -3292,7 +3275,7 @@ pub const Runtime = struct {
     }
 
     /// The `facts` import (runtime stage B; was `events`): the fact index read (program.zig
-    /// eventsRead); 0.8.0: with the facts this step (and its in-VM callees, one list) stated so
+    /// eventsReadWith); 0.8.0: with the facts this step (and its in-VM callees, one list) stated so
     /// far, at the versions its step record will give them. Each row's `id` is handed to the step (R3).
     fn hFacts(imp: *program.Imports, query: []const u8) program.Err![]const u8 {
         const st = stepOf(imp);
@@ -3419,9 +3402,9 @@ pub const Runtime = struct {
 
     pub const CallResult = struct { ok: bool, result: []const u8 = "", err: []const u8 = "", fuel: u64 };
 
-    /// How a call runs: a plain call; a check's (`seed`: the arrival record's CID — the
-    /// deterministic profile; `routes`: the route table the CHECK read, read once per check); a
-    /// read row's (`read`: the request record's CID).
+    /// How a call runs: a check's (`seed`: the arrival record's CID — the deterministic profile;
+    /// `routes`: the route table the admitting call read, read once per check), or a read row's
+    /// (`read`: the request record's CID). Every call is one of the two.
     const CallMode = struct {
         seed: ?[]const u8 = null,
         routes: ?[]const dispatch.Row = null,
@@ -3438,28 +3421,19 @@ pub const Runtime = struct {
         chain_fault: ?[]const u8 = null,
     };
 
-    /// A call (#40), a check's in the deterministic profile (CHECK), or a read
-    /// row's. Its random is the one rule (syscalls.Entropy.seeded), seeded by what it runs on and
-    /// never by a head: a check's and a read row's by the request record's CID and what runs,
-    /// (program, fn); a plain call's by its input (program, fn, arg, caller) alone.
+    /// A check's call, in the deterministic profile, or a read row's. Its random is the one rule
+    /// (syscalls.Entropy.seeded), seeded by what it runs on and never by a head: the request
+    /// record's CID and what runs (program, fn).
     fn callIn(rt: *Runtime, a: std.mem.Allocator, store: Store, self: ?Self, prog: []const u8, func: []const u8, arg: []const u8, caller: ?[]const u8, now: i64, mode: CallMode) !CallOut {
         const g = self orelse return .{ .result = .{ .ok = false, .err = "call: no first step", .fuel = 0 } };
         var cs = CallState{ .rt = rt, .store = store, .a = a, .meter = undefined, .random = undefined, .self = g, .progs = .init(a), .check = mode.seed != null };
         var meter = engine.Meter.init(callFuelLimit(g.defaults));
         cs.meter = &meter;
-        if (mode.seed orelse mode.read) |rc| {
-            // Design 2b-2: a check's (and a read row's) random is seeded by its request (the arrival
-            // record's CID) and what runs, never by the newest step — the admitting step may land
-            // after steps the check did not see, and the check does not run again for that.
-            cs.random = syscalls.Entropy.seeded(rc, try std.mem.concat(a, u8, &.{ prog, func }));
-        } else {
-            var in = cbor.MapBuilder.init(a);
-            try in.put("program", cbor.cidv(prog));
-            try in.put("fn", cbor.string(func));
-            try in.put("arg", .{ .bytes = arg });
-            try in.put("caller", if (caller) |c| Value{ .bytes = c } else .null);
-            cs.random = syscalls.Entropy.seeded(try cbor.encode(a, in.value()), "");
-        }
+        // Design 2b-2: a check's (and a read row's) random is seeded by its request (the arrival
+        // record's CID) and what runs, never by the newest step — the admitting step may land after
+        // steps the check did not see, and the check does not run again for that.
+        const rc = mode.seed orelse mode.read.?;
+        cs.random = syscalls.Entropy.seeded(rc, try std.mem.concat(a, u8, &.{ prog, func }));
         cs.clock.drive(@as(i128, now) * 1_000_000);
         cs.clock.meter = &meter;
         var ctx = try callContext(a, store, g, func, arg, caller, now, mode.routes, null);
@@ -3705,12 +3679,6 @@ fn isThreadIn(st: anytype, c: []const u8) bool {
     for (st.launched.items) |x| if (std.mem.eql(u8, x, c)) return true;
     const o = st.rt.store.getOpt(st.a, c) orelse return false;
     return std.mem.eql(u8, Value.str(o.get("kind")) orelse "", "thread");
-}
-
-fn hasJsSpace(s: []const u8) bool {
-    var it = std.unicode.Utf8View.initUnchecked(s).iterator();
-    while (it.nextCodepoint()) |c| if (heads.isJsSpace(c)) return true;
-    return false;
 }
 
 /// Buffer.toString("utf8").trim().
