@@ -83,6 +83,7 @@ func eventsIn(t testing.TB, s store.Store, q map[string]any) []any {
 type entry struct {
 	id  cid.Cid
 	m   map[string]any
+	req cid.Cid // the stored request record its arrival links (none: cid.Undef)
 	pos int64
 }
 
@@ -117,7 +118,8 @@ func (e *env) entriesAfter(h string, after int64) []entry {
 			if f, isPing := arrival["firing"].(map[string]any); isPing {
 				m["name"] = f["name"]
 			}
-			all = append(all, entry{id: st.CID, m: m, pos: int64(len(all))})
+			req, _ := st.Arrival["request"].(cid.Cid)
+			all = append(all, entry{id: st.CID, m: m, req: req, pos: int64(len(all))})
 		}
 	})
 	var out []entry
@@ -215,11 +217,10 @@ func (e *env) quiet() {
 // payload: a request entry's payload (its request record read from h's set; nil for any other).
 func (e *env) payload(h string, x entry) map[string]any {
 	e.t.Helper()
-	c, ok := x.m["request"].(cid.Cid)
-	if !ok {
+	if !x.req.Defined() {
 		return nil
 	}
-	r, _ := e.getRec(h, c).(map[string]any)
+	r, _ := e.getRec(h, x.req).(map[string]any)
 	p, _ := r["payload"].(map[string]any)
 	return p
 }

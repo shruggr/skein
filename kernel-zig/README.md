@@ -49,9 +49,10 @@ what it counted, `fuel` (the step's programs', by the instance's `kernel/fuel` m
 step), and what it settles: `thread`, `facts`, `ended`, `client` (a link to the answer a request
 thread's ending step gives its client), the `tick` (the newest `kernel/step`'s + 1) and the `parent`
 (that step), given by the store. `kernel` links the kernel's OWN PART, a block of its shaping, never a
-fact's content and never handed to an app: `{vars_in?, request?, door?, method, launched, vars?, end,
-stderr?}` (`request` and `door`: a request thread's stored record and its door, a block of its own,
-both carried forward from the admitting step for the kernel's own work).
+fact's content and never handed to an app: `{vars_in?, door?, method, launched, vars?, end,
+stderr?}` (`door`: on a thread's admitting step only, the door it was admitted by, a block of its
+own; the thread's later steps read it, and the stored request its arrival links, from the thread's
+first step, `kernel/thread/<T>` at place 0 — scheduler.zig carriedOf).
 
 **An app reads a step whole** (`scheduler.zig` factView): a `kernel/step` row's record, or a
 `kernel/thread/<T>` row's at place 0, is the step's contract `{tick, parent?, thread, at, fuel,
@@ -156,12 +157,12 @@ copies, no tick (kernel-app stage 1): a request thread's `arrival: {request: <th
 request record as received, bytes>}` — the same request to the same handler is one thread, found by
 its call before any check runs (`{commit: {thread}}` with no step; a copy whose write was refused
 because another copy's landed first answers the same on its rerun); the stored record (the checks'
-rewrite, when they rewrote it) is the admitting step's, its link carried by the thread's step
-records (`request`, copied forward step to step); a delivery's `{firing: {name, value: <link to the
+rewrite, when they rewrote it) is the admitting step's arrival, which every later step of the
+thread reads from that first step; a delivery's `{firing: {name, value: <link to the
 fact's content>, read: <link to the version taken>}}`; a subscriber's `{firing: {name, value}}`; the
 image's `{image: <link>}`. The kernel builds the arrival a step is handed when the step runs, from
-its call and its thread (the stored record's payload; `sender` and `passed` from the door its thread
-carries; `id` the stored record's link; `at` the call's time). A step that exits non-zero is
+its call and its thread (the stored record's payload; `sender` and `passed` from the door its first step
+links; `id` the stored record's link; `at` the call's time). A step that exits non-zero is
 `failed` (the last stderr line), a trap `blew-up`, fuel run out `cant-do`; a failed step lands
 nothing.
 

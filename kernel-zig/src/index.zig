@@ -18,7 +18,7 @@
 //                                                                is one block; heads, grants, routes,
 //                                                                subscriptions are facts like any:
 //                                                                no other map)
-//   m meta      "format"                   → 33                  (this index's format, FORMAT)
+//   m meta      "format"                   → 35                  (this index's format, FORMAT)
 //
 // Every map is a function of the steps: two stores that settled the same steps hold the same keys.
 //
@@ -101,9 +101,12 @@ pub const Map = enum(u8) {
 /// handshake's step states `kernel/session/<hex>`; a brc104 answer's signature part names its
 /// `yourNonce`); the step the contract with the host (format 34, plan-ka-step-contract: the settled
 /// step holds its time, its fuel and its own arrival, a link to the block it arrived as; the kernel's
-/// own part holds neither; `kernel/unique/<hex>` and `kernel/claim` state {}). A store in any other
-/// format is refused (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
-pub const FORMAT: i64 = 34;
+/// own part holds neither; `kernel/unique/<hex>` and `kernel/claim` state {}); the kernel's own part
+/// without the notes' leftovers (format 35, plan-ka-step-context: no step's part holds `request`, and
+/// only a thread's admitting step's holds `door`; the later steps read both from the thread's first
+/// step). A store in any other format is refused (OLD_FORMAT_REFUSAL); the history of the formats is
+/// in the repository's log.
+pub const FORMAT: i64 = 35;
 
 /// Why a store in another format than FORMAT is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";

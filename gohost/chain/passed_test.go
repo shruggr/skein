@@ -115,8 +115,8 @@ func TestRerunSameArrivalSameTimeScriptsOnce(t *testing.T) {
 			// (scheduler.zig chainCheck, KF3); the record as received is named by its hash, the
 			// door's `received`: it must be the hash of the arrival's record.
 			dc, ok := k["door"].(cid.Cid)
-			if _, req := k["request"].(cid.Cid); !ok || !req {
-				t.Fatalf("the kernel part names no door or request record: %v", k)
+			if _, req := st.Arrival["request"].(cid.Cid); !ok || !req || k["request"] != nil {
+				t.Fatalf("the kernel part names no door, or the arrival no request record: %v %v", k, st.Arrival)
 			}
 			db, ok, err := v.Get(dc.Bytes())
 			if err != nil || !ok {

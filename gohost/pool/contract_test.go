@@ -86,9 +86,9 @@ func TestStepContractTwoWriters(t *testing.T) {
 					at time.Time
 				}{{sa, atA}, {sb, atB}} {
 					adm, h := w.s[0], w.s[1]
-					req, ok := kernelPartOf(t, v, readMap(t, v, adm.CID))["request"].(cid.Cid)
-					if got, _ := adm.Arrival["request"].(cid.Cid); !ok || got != req || adm.Fuel != 0 {
-						t.Fatalf("writer %d's admitting step: arrival %v, its kernel part's request %v, fuel %d", i, adm.Arrival, req, adm.Fuel)
+					kp := kernelPartOf(t, v, readMap(t, v, adm.CID))
+					if _, ok := adm.Arrival["request"].(cid.Cid); !ok || kp["request"] != nil || adm.Fuel != 0 {
+						t.Fatalf("writer %d's admitting step: arrival %v, its kernel part %v, fuel %d", i, adm.Arrival, kp, adm.Fuel)
 					}
 					if d, there := h.Arrival["due"]; !there || d != nil || len(h.Arrival) != 1 {
 						t.Fatalf("writer %d's handler step: arrival %v", i, h.Arrival)

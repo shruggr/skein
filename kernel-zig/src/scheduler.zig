@@ -189,13 +189,12 @@ pub const Peers = struct {
     brc104: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!doorm.PeerAnswer = null,
 };
 
-/// What a thread carries step to step (kernel-app stage 4), each a link its steps' kernel parts hold
-/// from the admitting step on: a request thread's stored request record (`request`) and the door
-/// it was admitted by (`door`, its own block; `door_value` that block read). A launched or
-/// subscriber thread carries neither.
+/// What a thread's later steps read from its first step (carriedOf): a request thread's stored
+/// request record (`request`, its admitting step's `arrival`) and the door it was admitted by
+/// (`door_value`, the block that step's kernel part links as `door`). A launched, subscriber or
+/// signing thread has neither.
 const Carried = struct {
     request: ?[]const u8 = null,
-    door: ?[]const u8 = null,
     door_value: Value = .null,
 };
 
@@ -1304,7 +1303,7 @@ pub const Runtime = struct {
         if (handed != null) try d.put("received", cbor.cidv(rc));
         if (unique) |uk| try d.put("unique", cbor.cidv(uk));
         // Kernel-app stage 4: the door is a block of its own, linked by the admitting step's kernel
-        // part (`door`) and carried step to step as the request is.
+        // part (`door`); the thread's later steps read it there (carriedOf).
         const door_link = try store.put(a, d.value());
         const follow = try a.alloc(Value, pkg.follow.items.len);
         for (pkg.follow.items, follow) |f, *o| o.* = try followValue(a, f);
@@ -1397,14 +1396,13 @@ pub const Runtime = struct {
         };
         const rec = try kernelPart(a, .{ .method = "kernel.genesis", .end = end });
         const stated: []const Value = if (failed) &.{} else try saidItems(a, &said, &.{}, thread);
-        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, stated, &.{}, end), .{ .at = time.ms(), .arrival = try arrivalLink(a, "image", image) });
+        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, stated, &.{}, end), .{ .at = time.ms(), .arrival = try arrivalLink(a, "image", image) }, null);
         return .{ .thread = thread, .failed = failed };
     }
 
     /// A step's kernel part, as kernelPart writes it.
     const KernelPart = struct {
         vars_in: ?[]const u8 = null,
-        request: ?[]const u8 = null,
         door: ?[]const u8 = null,
         method: []const u8,
         launched: []const []const u8 = &.{},
@@ -1413,13 +1411,12 @@ pub const Runtime = struct {
         stderr: ?[]const u8 = null,
     };
 
-    /// The kernel's own part of a step: {vars_in?, request?, door?, method, launched, vars?, end,
-    /// stderr?} — the optional ones only when set. Never a fact's content and never handed: an app
-    /// reads a step's contract (stepView).
+    /// The kernel's own part of a step: {vars_in?, door?, method, launched, vars?, end, stderr?} —
+    /// the optional ones only when set (`door` on a thread's admitting step only). Never a fact's
+    /// content and never handed: an app reads a step's contract (stepView).
     fn kernelPart(a: std.mem.Allocator, k: KernelPart) !Value {
         var rec = cbor.MapBuilder.init(a);
         if (k.vars_in) |v| try rec.put("vars_in", cbor.cidv(v));
-        if (k.request) |r| try rec.put("request", cbor.cidv(r));
         if (k.door) |d| try rec.put("door", cbor.cidv(d));
         try rec.put("method", cbor.string(k.method));
         const ls = try a.alloc(Value, k.launched.len);
@@ -1448,10 +1445,10 @@ pub const Runtime = struct {
     /// The admitting step (A8, plan 3.2): the first step of the new thread that handles what the
     /// admitting call admitted (`adm`; its opening put: an app handler's {kind: "thread",
     /// program?, class?, arrival} (openingFor) — no program when the handler names none of its app
-    /// now: that thread's handler step fails; a kernel command's, no program). Its kernel part links
-    /// the stored request (`request`) and the door (`door`), carried by the thread's steps after it.
-    /// It states `kernel/request/<route>`, `kernel/unique/<hex>` (a signed request: → this kernel
-    /// part) and `kernel/taken/…` (a delivery), and ends "continue, wait for nothing", naming the
+    /// now: that thread's handler step fails; a kernel command's, no program). Its arrival links the
+    /// stored request (or the delivery's package) and its kernel part the door (`door`): the
+    /// thread's later steps read both here (carriedOf). It states `kernel/request/<route>`,
+    /// `kernel/unique/<hex>` (a signed request: `{}`) and `kernel/taken/…` (a delivery), and ends "continue, wait for nothing", naming the
     /// handler's method (`start`, `kernel.<op>`). The thread it opened.
     fn commitStep(rt: *Runtime, a: std.mem.Allocator, adm: Admit) ![]const u8 {
         const at = adm.time.ms();
@@ -1462,9 +1459,6 @@ pub const Runtime = struct {
         if (row) |r| if (r.op) |op| {
             method = try std.fmt.allocPrint(a, "kernel.{s}", .{op});
         };
-        // The stored request record's link, carried by the thread's step records (the request a
-        // request thread's steps are handed).
-        const req: ?[]const u8 = adm.request;
         // Kernel-app stage 1: the opening names what runs and what caused it — no entry, no tick. A
         // request: its record as received (requestThread); a delivery: the fact's record and the
         // version taken (`read`).
@@ -1481,7 +1475,7 @@ pub const Runtime = struct {
         try c.put("method", cbor.string(method));
         var end = cbor.MapBuilder.init(a);
         try end.put("continue", c.value());
-        const rec = try kernelPart(a, .{ .request = req, .door = adm.door, .method = "kernel.commit", .end = end.value() });
+        const rec = try kernelPart(a, .{ .door = adm.door, .method = "kernel.commit", .end = end.value() });
         if (row) |r| {
             if (try logm.requestFactName(a, r.key)) |n| {
                 _ = try said.list(n, try rt.store.put(a, logm.requestFact()));
@@ -1500,7 +1494,7 @@ pub const Runtime = struct {
         // they fire; the thread itself is due by this step's own place-0 row).
         // Its own arrival: the stored request record, or the delivery's stored package.
         const arrival = if (adm.request) |pc| try arrivalLink(a, "request", pc) else try arrivalLink(a, "firing", adm.event.?);
-        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end.value()), .{ .at = at, .arrival = arrival });
+        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end.value()), .{ .at = at, .arrival = arrival }, null);
         rt.say("committed → {s} {s}", .{ short(a, thread), method });
         return thread;
     }
@@ -1577,7 +1571,7 @@ pub const Runtime = struct {
         _ = try said.list(s.name, try rt.store.put(a, try chain_status.next(a, s.content, s.body, record)));
         const end = try rt.doneEnd(a, .{ .map = &.{} });
         const rec = try kernelPart(a, .{ .method = "kernel.chain", .end = end });
-        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end), .{ .at = at.ms(), .arrival = try arrivalLink(a, "answer", record) });
+        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end), .{ .at = at.ms(), .arrival = try arrivalLink(a, "answer", record) }, null);
         rt.say("committed → {s} kernel.chain {s}", .{ short(a, thread), s.name });
         return thread;
     }
@@ -1623,7 +1617,7 @@ pub const Runtime = struct {
     /// arrival: {request: <the content hash of the record as received, bytes>}}. What runs and what
     /// caused it, nothing else: the same request to the same handler is the same thread, known in
     /// the admitting call before any check runs. Bytes, not a link: a record a check rewrote is not
-    /// stored as received (KF3); the stored one is the admitting step's, carried by the thread's step records.
+    /// stored as received (KF3); the stored one is the admitting step's arrival.
     fn requestThread(a: std.mem.Allocator, store: Store, rc: []const u8, row: dispatch.Row) ![]const u8 {
         var arr = cbor.MapBuilder.init(a);
         try arr.put("request", .{ .bytes = rc });
@@ -1731,8 +1725,10 @@ pub const Runtime = struct {
     /// {thread, at, fuel, arrival, facts: [{name, id}] (its statements and markers, place = index +
     /// 1), ended (its end is done or failed), client? (a request thread's ending step: a link to the
     /// answer its client is given, {status, type?, headers?, body, signature?}), kernel: <its kernel
-    /// part `rec`, put>}. No tick, no parent.
-    fn putStep(rt: *Runtime, a: std.mem.Allocator, t: []const u8, rec: Value, facts: []const Value, c: Contract) !void {
+    /// part `rec`, put>}. No tick, no parent. `req`: the thread's stored request record (its first
+    /// step's arrival, carriedOf), for a request thread's ending step; null for the steps that end
+    /// no request thread (the genesis, the admitting step, a status step).
+    fn putStep(rt: *Runtime, a: std.mem.Allocator, t: []const u8, rec: Value, facts: []const Value, c: Contract, req: ?[]const u8) !void {
         var m = cbor.MapBuilder.init(a);
         try m.put("thread", cbor.cidv(t));
         try m.put("at", cbor.int(c.at));
@@ -1749,7 +1745,7 @@ pub const Runtime = struct {
             // plan-ka-brc104 3.1: an answer to a brc104 request carries its signature part, made by
             // the host's signer while the step is built (the request record read by its ID, the
             // session by the record's yourNonce).
-            if (Value.cidOf(rec.get("request"))) |rq| if (try rt.store.get(a, rq)) |r| if (doorm.isBrc104(r)) {
+            if (req) |rq| if (try rt.store.get(a, rq)) |r| if (doorm.isBrc104(r)) {
                 ans.signature = try rt.signAnswer(a, r, ans);
             };
             try m.put("client", cbor.cidv(try rt.store.put(a, try ans.value(a))));
@@ -2490,8 +2486,8 @@ pub const Runtime = struct {
     /// its opening holds (no copy) and the door the thread carries (`carried_door`: of the request or
     /// ping it answers):
     ///   {request: <the record's hash as received>} → {request: {method, path, query, headers, body,
-    ///     sender?, passed, id}} — the stored record (`req`: the link the thread's step records carry,
-    ///     the admitting step's), its payload's fields with the path rebased by the door's base (the
+    ///     sender?, passed, id}} — the stored record (`req`: the admitting step's arrival link, read from
+    ///     the thread's first step), its payload's fields with the path rebased by the door's base (the
     ///     body, where the door names a `tx`, the BEEF's bytes kernel.beef took apart: beefBody), the
     ///     sender from that door's principal and scheme, `passed` from its door.passed, `id` the
     ///     stored record's link;
@@ -2713,8 +2709,8 @@ pub const Runtime = struct {
     }
 
     /// Runtime stage B (objects, R3): the link the thread's opening record holds to what it was
-    /// started on (a firing's value), or null (a request's — its stored record is carried by its
-    /// step records, StepState.handed — a launched or signing thread's, the genesis's).
+    /// started on (a firing's value), or null (a request's — its stored record is its first step's
+    /// arrival, StepState.handed — a launched or signing thread's, the genesis's).
     fn openingLink(o: Value) ?[]const u8 {
         const arr = o.get("arrival") orelse return null;
         const f = arr.get("firing") orelse return null;
@@ -2832,7 +2828,7 @@ pub const Runtime = struct {
         /// beside the index (program.zig eventsRows).
         said: program.Said,
         /// Runtime stage B (objects, R3): the IDs handed into this step — what the thread was started
-        /// on (a request thread's stored record, carried by its step records from the step before; a
+        /// on (a request thread's stored record, read from its first step; a
         /// firing's value, its opening's link), every `facts` row's id (in-VM callees included: one
         /// StepState), and every content this step itself stated. `stateId` takes these only. Built
         /// from what the step was handed: no index, no store lookup.
@@ -2847,14 +2843,20 @@ pub const Runtime = struct {
         return @ptrCast(@alignCast(imp.host.ctx));
     }
 
-    /// What a thread's step before (`prev`) carries on to the next: its request and door links, the
-    /// door read; a first step carries nothing.
-    fn carriedOf(rt: *Runtime, a: std.mem.Allocator, prev: ?Step) !Carried {
-        const p = prev orelse return .{};
-        const d = Value.cidOf(p.rec.get("door"));
+    /// What the thread `t`'s later steps read from its first step: the first row of
+    /// `kernel/thread/<t>`. At place 0 it is the thread's admitting step — its arrival's `request`
+    /// (the stored request record; a delivery's is a `firing`: none) and its kernel part's `door`; at
+    /// a place > 0 it is the marker of a launch, a subscription's firing or a signing request: such a
+    /// thread has neither. Nothing for the thread's first step itself (`prev` null). The read is a
+    /// name's first row: rows only come after it, and no fact of an instance is deleted.
+    fn carriedOf(rt: *Runtime, a: std.mem.Allocator, t: []const u8, prev: ?Step) !Carried {
+        if (prev == null) return .{};
+        const rows = try rt.store.events(a, .{ .name = try logm.threadFactName(a, t), .limit = 1 });
+        if (rows.len == 0 or rows[0].version.i != 0) return .{};
+        const first = try logm.stepParts(a, rt.store, rows[0].record);
+        const d = Value.cidOf(first.kernel.get("door"));
         return .{
-            .request = Value.cidOf(p.rec.get("request")),
-            .door = d,
+            .request = if (first.settled.get("arrival")) |arr| Value.cidOf(arr.get("request")) else null,
             .door_value = if (d) |x| try rt.getOrNotFound(a, x) else .null,
         };
     }
@@ -2886,9 +2888,8 @@ pub const Runtime = struct {
         var meter = engine.Meter.init(fuelPerStep(if (self) |x| x.defaults else null));
         const vars_in: ?[]const u8 = if (prev) |p| Value.cidOf(p.rec.get("vars")) else null;
         const before: ?[]const u8 = if (prev) |p| p.cid else null;
-        // A request thread's stored request record and its door, copied forward step to step
-        // (kernel-app stage 1; the door, stage 4).
-        const carried = try rt.carriedOf(a, prev);
+        // A request thread's stored request record and its door, read from its first step.
+        const carried = try rt.carriedOf(a, t, prev);
         var ran: Ran = undefined;
         rt.chain_called = false;
         {
@@ -2920,8 +2921,6 @@ pub const Runtime = struct {
         }
         const rec = try kernelPart(a, .{
             .vars_in = vars_in,
-            .request = carried.request,
-            .door = carried.door,
             .method = method,
             .launched = ran.launched,
             .vars = ran.vars,
@@ -2933,7 +2932,7 @@ pub const Runtime = struct {
         const arrival: Value = if (cont != null) try rt.waitedEnds(a, prev.?.rec) else try dueArrival(a);
         // Kernel-app stage 3: what the step sets going is stated, not run here — each thread it
         // creates or makes due is named among its facts (markers), and runs by its own call.
-        try rt.putStep(a, t, rec, try rt.withMarkers(a, t, before, ran.stated, ran.launched, ran.end), .{ .at = time.ms(), .fuel = ran.fuel, .arrival = arrival });
+        try rt.putStep(a, t, rec, try rt.withMarkers(a, t, before, ran.stated, ran.launched, ran.end), .{ .at = time.ms(), .fuel = ran.fuel, .arrival = arrival }, carried.request);
     }
 
     /// 0.8.0: a step's log line is a summary, bounded by construction: each list (stated, launched,
@@ -2995,7 +2994,7 @@ pub const Runtime = struct {
     /// An app's step: the thread's program run, `method` on its arrival — `start` on the opening's
     /// (put together from the links it holds: openingArrival), else on the continuation — over the
     /// vars the previous step left. `before`: the thread's step before this one (null: its first);
-    /// `req`: the stored request record a request thread's step records carry (from `before`).
+    /// `carried`: what its first step holds (carriedOf).
     fn stepBody(rt: *Runtime, a: std.mem.Allocator, origin: []const u8, method: []const u8, vars_in: ?[]const u8, before: ?[]const u8, carried: Carried, time: syscalls.Stamp, cont: ?Value, self: Self, meter: *engine.Meter, t0: ?u64) anyerror!Ran {
         const req = carried.request;
         const o = try rt.getOrNotFound(a, origin);
@@ -3038,7 +3037,7 @@ pub const Runtime = struct {
             .handed = .init(a),
         };
         // R3: what the thread was started on is taken on every step of it — a request thread's
-        // stored record, carried by its step records (from the step before); any other thread's
+        // stored record (its first step's arrival); any other thread's
         // opening link.
         if (req) |r| try st.handed.put(r, {});
         if (openingLink(o)) |c| try st.handed.put(c, {});

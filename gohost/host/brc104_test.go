@@ -396,7 +396,7 @@ func (v *env) onStore(h string, fn func(s store.View) error) {
 }
 
 // threadOfRequest: the thread of h admitted for the brc104 request whose request ID is rid (its
-// admitting step, `kernel.commit`, links the request record).
+// admitting step, `kernel.commit`, links the request record as its arrival).
 func (v *env) threadOfRequest(h, rid string) cid.Cid {
 	v.t.Helper()
 	var th cid.Cid
@@ -408,7 +408,7 @@ func (v *env) threadOfRequest(h, rid string) cid.Cid {
 				return err
 			}
 			kp := getMap(v.t, s, st.Kernel)
-			rc, ok := kp["request"].(cid.Cid)
+			rc, ok := st.Arrival["request"].(cid.Cid)
 			if kp["method"] != "kernel.commit" || !ok {
 				continue
 			}
@@ -666,7 +666,7 @@ func TestHandshakeIsAStep(t *testing.T) {
 					return err
 				}
 				kp := getMap(t, s, st.Kernel)
-				rc, ok := kp["request"].(cid.Cid)
+				rc, ok := st.Arrival["request"].(cid.Cid)
 				if kp["method"] != "kernel.commit" || !ok {
 					continue
 				}

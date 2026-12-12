@@ -56,7 +56,7 @@ func (v *env) logged(h string) []map[string]any {
 				return err
 			}
 			k := getMap(t, s, st.Kernel)
-			if rc, ok := k["request"].(cid.Cid); ok && k["method"] == "kernel.commit" {
+			if rc, ok := st.Arrival["request"].(cid.Cid); ok && k["method"] == "kernel.commit" {
 				rec := getMap(t, s, rc)
 				out = append(out, rec["payload"].(map[string]any))
 			}

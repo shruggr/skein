@@ -137,15 +137,13 @@ func TestTwoWritesNotProcessed(t *testing.T) {
 			if len(fs) != 2 {
 				t.Fatalf("%d steps of threads", len(fs))
 			}
-			// Both steps carry the door the request was admitted by (kernel-app stage 4).
-			var door any
+			// The admitting step's notes hold the door the request was admitted by; the handler's
+			// step's hold none (it reads the door from the thread's first step). Neither holds the
+			// request: the admitting step's arrival links it.
 			for i, f := range fs {
 				k := rec.kernelOf(t, "a", rec.record(t, "a", f))
-				if i == 0 {
-					door = k["door"]
-				}
-				if _, ok := k["door"].(cid.Cid); !ok || k["door"] != door {
-					t.Fatalf("step %d's door: %v", i, k)
+				if _, ok := k["door"].(cid.Cid); ok != (i == 0) || k["request"] != nil {
+					t.Fatalf("step %d's notes: %v", i, k)
 				}
 			}
 		})

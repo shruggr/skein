@@ -164,9 +164,10 @@ func (v *env) again(t testing.TB, s sent, alter func(h http.Header)) reply {
 
 func signedReply(r reply) bool { return r.header.Get("x-bsv-auth-signature") != "" }
 
-// tipAdmitted: h's newest admitting step's kernel part and the door it links (kernel-app stage 4:
-// the admitting step, `kernel.commit`, links the door it admitted by, a block of its own).
-func (v *env) tipAdmitted(h string) (k, d map[string]any) {
+// tipAdmitted: h's newest admitting step's arrival and the door its kernel part links (kernel-app
+// stage 4: the admitting step, `kernel.commit`, links the door it admitted by, a block of its own;
+// its arrival the stored request record).
+func (v *env) tipAdmitted(h string) (arr, d map[string]any) {
 	v.t.Helper()
 	if err := v.h.Pool().View(context.Background(), h, func(s store.View) error {
 		rows := versionsOf(v.t, s, store.StepFact)
@@ -180,14 +181,14 @@ func (v *env) tipAdmitted(h string) (k, d map[string]any) {
 			if kp["method"] != "kernel.commit" || !ok {
 				continue
 			}
-			k, d = kp, getMap(v.t, s, dc)
+			arr, d = st.Arrival, getMap(v.t, s, dc)
 			return nil
 		}
 		return nil
 	}); err != nil {
 		v.t.Fatal(err)
 	}
-	return k, d
+	return arr, d
 }
 
 // tipDoor: the door of h's newest admitting step.

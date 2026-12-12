@@ -22,7 +22,7 @@ A new design in place of the released line; it does not read the released stores
   (`sk.Passed.of`). A status taken is kept as links (the transaction, the chain's status record and
   what it links, each once by the chain area's CIDs), never as the answer; the follow fact's `last`
   links the chain's status record.
-- Store format 34. A home made at an earlier format is not read; it is made again.
+- Store format 35. A home made at an earlier format is not read; it is made again.
 - The step is the contract between the kernel and the host (format 34). The settled step holds its
   time (`at`), its `fuel` and its own `arrival` — a link to the block it arrived as (the request
   record, a delivery's package, the chain's status record, the image record), `{due: null}`, or the
@@ -46,6 +46,10 @@ A new design in place of the released line; it does not read the released stores
   the request up to the commit; `-answer-wait` alone governs the wait after it, 0 (no limit) by
   default; a set wait run out is `504 ERR_TIMEOUT`, the host stopping `503 ERR_STOPPING`, both plain.
   The overlay importer no longer resends on 202.
+- The kernel's own part holds no leftovers (format 35): no step's part holds `request` (the admitting
+  step's arrival links the stored request), and only a thread's admitting step's holds `door`. A
+  thread's later steps read both from its first step (`kernel/thread/<T>` at place 0). Two admitting
+  steps by one door that end alike now share one kernel part.
 - One native Go host, `skein` (`gohost/`), with a host instance that makes, stops, starts and removes
   instances, and a chain instance.
 - Docs rewritten: MODEL.md, APPS.md, HOST.md (new), CHAIN.md, the README and the image READMEs.
