@@ -1393,15 +1393,14 @@ pub const Runtime = struct {
             };
             break :blk try rt.doneEnd(a, logm.requestFact());
         };
-        const rec = try kernelPart(a, .{ .at = time.ms(), .method = "kernel.genesis", .end = end });
+        const rec = try kernelPart(a, .{ .method = "kernel.genesis", .end = end });
         const stated: []const Value = if (failed) &.{} else try saidItems(a, &said, &.{}, thread);
-        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, stated, &.{}, end));
+        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, stated, &.{}, end), .{ .at = time.ms(), .arrival = try arrivalLink(a, "image", image) });
         return .{ .thread = thread, .failed = failed };
     }
 
     /// A step's kernel part, as kernelPart writes it.
     const KernelPart = struct {
-        at: i64,
         vars_in: ?[]const u8 = null,
         request: ?[]const u8 = null,
         door: ?[]const u8 = null,
@@ -1409,15 +1408,14 @@ pub const Runtime = struct {
         launched: []const []const u8 = &.{},
         vars: ?[]const u8 = null,
         end: Value,
-        fuel: u64 = 0,
         stderr: ?[]const u8 = null,
     };
 
-    /// The kernel's own part of a step: {at, vars_in?, request?, door?, method, launched, vars?, end,
-    /// fuel, stderr?} — the optional ones only when set.
+    /// The kernel's own part of a step: {vars_in?, request?, door?, method, launched, vars?, end,
+    /// stderr?} — the optional ones only when set. Never a fact's content and never handed: an app
+    /// reads a step's contract (stepView).
     fn kernelPart(a: std.mem.Allocator, k: KernelPart) !Value {
         var rec = cbor.MapBuilder.init(a);
-        try rec.put("at", cbor.int(k.at));
         if (k.vars_in) |v| try rec.put("vars_in", cbor.cidv(v));
         if (k.request) |r| try rec.put("request", cbor.cidv(r));
         if (k.door) |d| try rec.put("door", cbor.cidv(d));
@@ -1427,7 +1425,6 @@ pub const Runtime = struct {
         try rec.put("launched", .{ .array = ls });
         if (k.vars) |v| try rec.put("vars", cbor.cidv(v));
         try rec.put("end", k.end);
-        try rec.put("fuel", cbor.int(k.fuel));
         if (k.stderr) |s| try rec.put("stderr", cbor.cidv(s));
         return rec.value();
     }
@@ -1482,15 +1479,13 @@ pub const Runtime = struct {
         try c.put("method", cbor.string(method));
         var end = cbor.MapBuilder.init(a);
         try end.put("continue", c.value());
-        const rec = try kernelPart(a, .{ .at = at, .request = req, .door = adm.door, .method = "kernel.commit", .end = end.value() });
-        // The kernel part's link (it lists no facts: its own facts may link it, M5).
-        const kpart = try rt.store.put(a, rec);
+        const rec = try kernelPart(a, .{ .request = req, .door = adm.door, .method = "kernel.commit", .end = end.value() });
         if (row) |r| {
             if (try logm.requestFactName(a, r.key)) |n| {
                 _ = try said.list(n, try rt.store.put(a, logm.requestFact()));
             } else rt.say("{s}: the route's address {s} makes no fact's name; no fact stated", .{ short(a, thread), r.key });
         }
-        if (uniqueOf(door)) |u| _ = try said.list(try logm.uniqueFactName(a, u), kpart);
+        if (uniqueOf(door)) |u| _ = try said.list(try logm.uniqueFactName(a, u), try rt.store.put(a, logm.requestFact()));
         // Kernel-app section 6: the step that carries the chain's half states the follow fact.
         if (door.get("tx")) |t| if (t != .null) try rt.followStatement(a, &said, t);
         for (adm.follow) |f| try rt.followStatement(a, &said, f);
@@ -1501,7 +1496,9 @@ pub const Runtime = struct {
         }
         // Its statements, and the markers of what they set going (withMarkers: the subscriptions
         // they fire; the thread itself is due by this step's own place-0 row).
-        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end.value()));
+        // Its own arrival: the stored request record, or the delivery's stored package.
+        const arrival = if (adm.request) |pc| try arrivalLink(a, "request", pc) else try arrivalLink(a, "firing", adm.event.?);
+        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end.value()), .{ .at = at, .arrival = arrival });
         rt.say("committed → {s} {s}", .{ short(a, thread), method });
         return thread;
     }
@@ -1577,8 +1574,8 @@ pub const Runtime = struct {
         var said = program.Said.init(a);
         _ = try said.list(s.name, try rt.store.put(a, try chain_status.next(a, s.content, s.body, record)));
         const end = try rt.doneEnd(a, .{ .map = &.{} });
-        const rec = try kernelPart(a, .{ .at = at.ms(), .method = "kernel.chain", .end = end });
-        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end));
+        const rec = try kernelPart(a, .{ .method = "kernel.chain", .end = end });
+        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end), .{ .at = at.ms(), .arrival = try arrivalLink(a, "answer", record) });
         rt.say("committed → {s} kernel.chain {s}", .{ short(a, thread), s.name });
         return thread;
     }
@@ -1694,14 +1691,51 @@ pub const Runtime = struct {
         }
     }
 
+    /// What a step holds beside its kernel part (the contract with the host): the time of the call
+    /// that made it (ms), the fuel the host counted for its programs (0: a kernel step), and its
+    /// own arrival — {request | firing | answer | image: <a link to the block it arrived as, stored
+    /// once>}, {due: null} (the due call's "continue now"), or {continuation: [<the ending step of
+    /// each thread it waited for, in the wait's order>]}.
+    const Contract = struct { at: i64, fuel: u64 = 0, arrival: Value };
+
+    /// An arrival that links the block it arrived as: {<kind>: <link>}.
+    fn arrivalLink(a: std.mem.Allocator, kind: []const u8, link: []const u8) !Value {
+        var m = cbor.MapBuilder.init(a);
+        try m.put(kind, cbor.cidv(link));
+        return m.value();
+    }
+
+    /// A due call's arrival: {due: null}.
+    fn dueArrival(a: std.mem.Allocator) !Value {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("due", .null);
+        return m.value();
+    }
+
+    /// A woken step's arrival (its wait all in, `rec` the waiting step's kernel part): {continuation:
+    /// [<each waited thread's ending step, a link>]}, in the wait's order — the steps allIn read.
+    fn waitedEnds(rt: *Runtime, a: std.mem.Allocator, rec: Value) !Value {
+        const w = waitOf(rec) orelse return error.BadStep;
+        if (w != .array) return error.BadStep;
+        const ls = try a.alloc(Value, w.array.len);
+        for (w.array, ls) |x, *o| o.* = cbor.cidv(((try rt.lastStepOf(a, Value.cidOf(x) orelse return error.BadStep)) orelse return error.BadStep).cid);
+        var m = cbor.MapBuilder.init(a);
+        try m.put("continuation", .{ .array = ls });
+        return m.value();
+    }
+
     /// Part B: the call's step (`step_out`, handed out with the call's answer; the host's store
     /// settles it at the write) —
-    /// {thread, facts: [{name, id}] (its statements and markers, place = index + 1), ended (its end
-    /// is done or failed), client? (a request thread's ending step: the answer its client is given,
-    /// {status, type?, headers?, body}), kernel: <its kernel part `rec`, put>}. No tick, no parent.
-    fn putStep(rt: *Runtime, a: std.mem.Allocator, t: []const u8, rec: Value, facts: []const Value) !void {
+    /// {thread, at, fuel, arrival, facts: [{name, id}] (its statements and markers, place = index +
+    /// 1), ended (its end is done or failed), client? (a request thread's ending step: a link to the
+    /// answer its client is given, {status, type?, headers?, body, signature?}), kernel: <its kernel
+    /// part `rec`, put>}. No tick, no parent.
+    fn putStep(rt: *Runtime, a: std.mem.Allocator, t: []const u8, rec: Value, facts: []const Value, c: Contract) !void {
         var m = cbor.MapBuilder.init(a);
         try m.put("thread", cbor.cidv(t));
+        try m.put("at", cbor.int(c.at));
+        try m.put("fuel", cbor.int(c.fuel));
+        try m.put("arrival", c.arrival);
         try m.put("facts", .{ .array = @constCast(facts) });
         const ended = switch (endKind(rec)) {
             .done, .failed => true,
@@ -1810,8 +1844,8 @@ pub const Runtime = struct {
     ///             {caller, service}} → {done: {changed}}: the grant stated when it changes
     ///             (grants.zig: `kernel/grant/…`, `kernel/call/…`, `kernel/service/…`)
     ///   claim     {handle?, domain?} → {done: {root: <the claimant>}}: in one step, root granted to
-    ///             the sender (`kernel/grant/root/<key, hex>`), `kernel/claim` → the claim's
-    ///             admitting step (its kernel part), the claim's own row's removal stated. Refused when root is held already.
+    ///             the sender (`kernel/grant/root/<key, hex>`), `kernel/claim` {}, the claim's own
+    ///             row's removal stated. Refused when root is held already.
     ///   reject    {txid, reason} → {done: {txid, reason}}: a rejection of a held transaction, only in
     ///             the chain instance (rejectHere, rejectCheck in the admitting call); its recording,
     ///             the chain's part, went on the admitting step's write: the step writes nothing more.
@@ -1821,9 +1855,9 @@ pub const Runtime = struct {
     ///   session   BRC-103's initialRequest (JSON, not dag-cbor; its refusals in the admitting call:
     ///             sessionProblem, 400 ERR_AUTH_MALFORMED / ERR_AUTH_UNSUPPORTED) → the initialResponse
     ///             JSON as the answer itself (sessionStep): the session `kernel/session/<hex>` stated
-    fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, entry: []const u8, row: dispatch.Row, said: *program.Said) !Value {
+    fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, row: dispatch.Row, said: *program.Said) !Value {
         const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
-        if (std.mem.eql(u8, op, "claim")) return rt.claim(a, principal.?, entry, row, said);
+        if (std.mem.eql(u8, op, "claim")) return rt.claim(a, principal.?, row, said);
         if (std.mem.eql(u8, op, "reject")) return rejectDone(a, payload);
         return rt.kernelOpDone(a, op, body, said);
     }
@@ -2052,12 +2086,12 @@ pub const Runtime = struct {
 
     /// The claim (#89, #127, #143): root to the sender, the claim's row removed, in one step
     /// (kernelOpState passed it in this step, over this state: root not held). Stated:
-    /// `kernel/grant/root/<the sender, hex>` {held: true}, `kernel/claim` → the claim's admitting
-    /// step's kernel part (its request's sender the claimant, its request's body the handle and
-    /// domain it names), then the claim's own row's removal (`kernel/route/…`, dispatch.set).
-    fn claim(rt: *Runtime, a: std.mem.Allocator, sender: []const u8, entry: []const u8, row: dispatch.Row, said: *program.Said) !Value {
+    /// `kernel/grant/root/<the sender, hex>` {held: true}, `kernel/claim` {} (its step's thread's
+    /// first step is the claim's admitting step: its request, the claimant its sender), then the
+    /// claim's own row's removal (`kernel/route/…`, dispatch.set).
+    fn claim(rt: *Runtime, a: std.mem.Allocator, sender: []const u8, row: dispatch.Row, said: *program.Said) !Value {
         _ = try grants.set(a, rt.store, said, try logm.grantFactName(a, grants.ROOT, sender), true);
-        _ = try said.list(logm.CLAIM_FACT, entry);
+        _ = try said.list(logm.CLAIM_FACT, try rt.store.put(a, logm.requestFact()));
         _ = try dispatch.set(a, rt.store, said, "remove", row.value);
         rt.say("kernel claim: root {s}; the claim row removed", .{shortKey(sender)});
         var out = cbor.MapBuilder.init(a);
@@ -2246,7 +2280,7 @@ pub const Runtime = struct {
     ///                    {frame, check: <the verdict>}, or failed (cant-do);
     ///   kernel.session   the handshake's one step (sessionStep): the wallet asked to sign — states
     ///                    the session, ends done with the initialResponse, or failed (cant-do).
-    fn kernelStep(rt: *Runtime, a: std.mem.Allocator, thread: []const u8, method: []const u8, prev: ?Step, carried: Carried) !Ran {
+    fn kernelStep(rt: *Runtime, a: std.mem.Allocator, thread: []const u8, method: []const u8, carried: Carried) !Ran {
         if (std.mem.eql(u8, method, "kernel.sign")) return rt.signStep(a, thread);
         if (std.mem.eql(u8, method, "kernel.session")) return rt.sessionStep(a, thread, carried);
         var said = program.Said.init(a);
@@ -2257,9 +2291,6 @@ pub const Runtime = struct {
         if (!std.mem.startsWith(u8, method, "kernel.")) return error.NoSuchOperation;
         const op = method["kernel.".len..];
         const row = (try rt.doorRow(a, door)) orelse return error.BadEntry;
-        // M5: what the operation names as its admission (`kernel/claim`) is the admitting step's
-        // kernel part — the thread's step before this one.
-        const admitting = Value.cidOf((prev orelse return error.BadEntry).settled.get("kernel")) orelse return error.BadStep;
         // The step decides (plan-ka-onestep section 9): what the state decides, read here before
         // anything is stated (each read a condition of this step's write). Refused: nothing stated,
         // the thread done with the admitting call's own refusal as its client's answer.
@@ -2268,7 +2299,7 @@ pub const Runtime = struct {
             rt.say("{s} kernel {s} → refused: {s}", .{ short(a, thread), op, why });
             return .{ .end = try rt.doneEnd(a, try (try refusal(400, "ERR_KERNEL_OP", why).response(a)).value(a)) };
         }
-        const done = try rt.kernelOp(a, op, payload, Value.bytesOf(door.get("principal")), admitting, row, &said);
+        const done = try rt.kernelOp(a, op, payload, Value.bytesOf(door.get("principal")), row, &said);
         const end = try rt.doneEnd(a, try (try kernelAnswer(a, done)).value(a));
         return .{ .stated = try saidItems(a, &said, &.{}, thread), .end = end };
     }
@@ -2492,9 +2523,11 @@ pub const Runtime = struct {
             const name = Value.str(fv.get("name")) orelse return rt.failf(a, "the thread's firing names no name", .{});
             // A firing of a step's own place 0 (`kernel/step`, `kernel/thread/<T>`) names no value:
             // the thread reads the step it hears, its cause's thread's step after its `step`.
-            const vc = Value.cidOf(fv.get("value")) orelse try rt.heardStep(a, o.get("cause") orelse return rt.failf(a, "the thread's firing names no value", .{}));
+            const value = Value.cidOf(fv.get("value"));
+            const vc = value orelse try rt.heardStep(a, o.get("cause") orelse return rt.failf(a, "the thread's firing names no value", .{}));
             try m.put("name", cbor.string(name));
-            try m.put("record", rt.store.getOpt(a, vc) orelse .null);
+            // A step's own facts are handed as an app reads them (factView).
+            try m.put("record", if (logm.isStepName(name)) try factView(a, rt.store, if (value == null) 0 else 1, vc) else rt.store.getOpt(a, vc) orelse .null);
             // A delivery whose door proved a sender: who (a request row's delivery, doorOf).
             if (answers) if (Value.bytesOf(door.get("principal"))) |p| try m.put("sender", try senderValue(a, p, Value.str(door.get("scheme"))));
             try m.put("passed", if (answers) door.get("passed") orelse no_passed else no_passed);
@@ -2508,15 +2541,158 @@ pub const Runtime = struct {
     /// The step a place-0 firing heard (kernel-app stage 3): of the cause's thread, its step after
     /// the cause's `step` (the step before the one heard), or its first when the cause names none.
     fn heardStep(rt: *Runtime, a: std.mem.Allocator, cause: Value) ![]const u8 {
+        return heardStepIn(a, rt.store, cause);
+    }
+
+    fn heardStepIn(a: std.mem.Allocator, store: Store, cause: Value) ![]const u8 {
         const t = Value.cidOf(cause.get("thread")) orelse return error.BadStep;
         const b = Value.cidOf(cause.get("step"));
         var next = b == null;
-        for (try rt.store.events(a, .{ .name = try logm.threadFactName(a, t) })) |r| {
+        for (try store.events(a, .{ .name = try logm.threadFactName(a, t) })) |r| {
             if (r.version.i != 0) continue;
             if (next) return r.record;
             if (std.mem.eql(u8, r.record, b.?)) next = true;
         }
         return error.BadStep;
+    }
+
+    // ------------------------------------------------------------ the step as an app reads it
+
+    /// THE STEP AS AN APP READS IT (plan-ka-step-contract): the record of a `kernel/step` or
+    /// `kernel/thread/<T>` row (`i` its place, `id` its content). A settled step is one fact whose
+    /// record links the blocks it is made of — each stored once — and reading it hands its whole
+    /// contract in one answer (stepView). A row at a place > 0 of `kernel/thread/<T>` (a marker:
+    /// another step opened T, or woke it) is T's opening (openingView).
+    pub fn factView(a: std.mem.Allocator, store: Store, i: i64, id: []const u8) !Value {
+        return if (i == 0) stepView(a, store, id) else openingView(a, store, id);
+    }
+
+    /// A settled step as an app reads it: {tick, parent?, thread, at, fuel, arrival, facts, ended,
+    /// client?} — its arrival as its handler is handed it (stepArrival), `client` the answer its
+    /// client was given (read by its link), and not the kernel's own part.
+    fn stepView(a: std.mem.Allocator, store: Store, settled: []const u8) !Value {
+        const st = (try store.get(a, settled)) orelse return error.NotFound;
+        if (st != .map) return error.BadStep;
+        const kp = (try store.get(a, Value.cidOf(st.get("kernel")) orelse return error.BadStep)) orelse return error.NotFound;
+        var m = cbor.MapBuilder.init(a);
+        for (st.map) |e| {
+            if (std.mem.eql(u8, e.key, "kernel")) continue;
+            if (std.mem.eql(u8, e.key, "arrival")) {
+                try m.put("arrival", try stepArrival(a, store, st, kp));
+            } else if (std.mem.eql(u8, e.key, "client")) {
+                try m.put("client", (try store.get(a, Value.cidOf(e.value) orelse return error.BadStep)) orelse return error.NotFound);
+            } else try m.put(e.key, e.value);
+        }
+        return m.value();
+    }
+
+    /// A step's arrival as an app reads it (`st` the settled step, `kp` its kernel part):
+    ///   {request: <link>} → {request: {method, path, query, headers, body, sender?, id}} — the
+    ///     stored record as its handler is handed it (putRequestPayload: the path rebased by the
+    ///     door's base, a kernel.beef row's body the BEEF's bytes), the sender its door proved;
+    ///   {firing: <link>} → {firing: {name, record, sender?, id}} — a delivery as its handler is
+    ///     handed it (name the route, its thread's opening's; the record the stored package);
+    ///   {answer | image: <link>} → the record read by the link;
+    ///   {continuation: [<ending steps>]} → {continuation: {outcomes}} — each {value} or {failed},
+    ///     as its handler is handed it;
+    ///   {due: null} as it is.
+    /// What the door's checks passed is the kernel's own (the door), not handed.
+    fn stepArrival(a: std.mem.Allocator, store: Store, st: Value, kp: Value) !Value {
+        const arr = st.get("arrival") orelse return error.BadStep;
+        if (arr != .map or arr.map.len != 1) return error.BadStep;
+        const k = arr.map[0];
+        const door: Value = if (Value.cidOf(kp.get("door"))) |d| (try store.get(a, d)) orelse return error.NotFound else .null;
+        var m = cbor.MapBuilder.init(a);
+        if (std.mem.eql(u8, k.key, "request")) {
+            const pc = Value.cidOf(k.value) orelse return error.BadStep;
+            const pkg = (try store.get(a, pc)) orelse return error.NotFound;
+            var src = BeefBlocks{ .store = store };
+            const beef = if (door.get("tx")) |t| t != .null else false;
+            try putRequestPayload(a, &m, pkg.get("payload") orelse .null, @intCast(std.math.clamp(Value.intOf(door.get("base")) orelse 0, 0, std.math.maxInt(u32))), if (beef) &src else null);
+            try m.put("sender", try senderValue(a, Value.bytesOf(door.get("principal")), Value.str(door.get("scheme"))));
+            try m.put("id", cbor.cidv(pc));
+        } else if (std.mem.eql(u8, k.key, "firing")) {
+            const pc = Value.cidOf(k.value) orelse return error.BadStep;
+            const o = (try store.get(a, Value.cidOf(st.get("thread")) orelse return error.BadStep)) orelse return error.NotFound;
+            const f = (o.get("arrival") orelse return error.BadStep).get("firing") orelse return error.BadStep;
+            try m.put("name", f.get("name") orelse return error.BadStep);
+            try m.put("record", try deliveredRecord(a, store, pc));
+            if (Value.bytesOf(door.get("principal"))) |p| try m.put("sender", try senderValue(a, p, Value.str(door.get("scheme"))));
+            try m.put("id", cbor.cidv(pc));
+        } else if (std.mem.eql(u8, k.key, "answer") or std.mem.eql(u8, k.key, "image")) {
+            const c = Value.cidOf(k.value) orelse return error.BadStep;
+            var out = cbor.MapBuilder.init(a);
+            try out.put(k.key, (try store.get(a, c)) orelse return error.NotFound);
+            return out.value();
+        } else if (std.mem.eql(u8, k.key, "continuation")) {
+            if (k.value != .array) return error.BadStep;
+            const outs = try a.alloc(Value, k.value.array.len);
+            for (k.value.array, outs) |x, *o| {
+                const ended = (try store.get(a, Value.cidOf(x) orelse return error.BadStep)) orelse return error.NotFound;
+                const crec = (try store.get(a, Value.cidOf(ended.get("kernel")) orelse return error.BadStep)) orelse return error.NotFound;
+                var e = cbor.MapBuilder.init(a);
+                switch (endKind(crec)) {
+                    .done => try e.put("value", try endValueIn(a, store, crec, "done")),
+                    .failed => try e.put("failed", try endValueIn(a, store, crec, "failed")),
+                    else => return error.BadStep,
+                }
+                o.* = e.value();
+            }
+            try m.put("outcomes", .{ .array = outs });
+        } else return arr;
+        var out = cbor.MapBuilder.init(a);
+        try out.put(k.key, m.value());
+        return out.value();
+    }
+
+    /// A delivery's stored package as its handler is handed it (`pc` its link).
+    fn deliveredRecord(a: std.mem.Allocator, store: Store, pc: []const u8) !Value {
+        return (try store.get(a, pc)) orelse error.NotFound;
+    }
+
+    /// A step's end's done value or failed record (`which`), read by its link.
+    fn endValueIn(a: std.mem.Allocator, store: Store, rec: Value, which: []const u8) !Value {
+        const c = Value.cidOf((rec.get("end") orelse return .null).get(which)) orelse return .null;
+        return (try store.get(a, c)) orelse error.NotFound;
+    }
+
+    /// A thread's opening as an app reads it (a marker's content): the opening, its firing — the
+    /// fact that set the thread going — as the thread's first step is handed it ({name, record,
+    /// id}: the record read by its link, a step's own fact as factView hands it); any other arrival
+    /// as it is.
+    fn openingView(a: std.mem.Allocator, store: Store, opening: []const u8) !Value {
+        const o = (try store.get(a, opening)) orelse return error.NotFound;
+        const arr = o.get("arrival") orelse return o;
+        const f = arr.get("firing") orelse return o;
+        const name = Value.str(f.get("name")) orelse return error.BadStep;
+        const value = Value.cidOf(f.get("value"));
+        const vc = value orelse try heardStepIn(a, store, o.get("cause") orelse return error.BadStep);
+        var fm = cbor.MapBuilder.init(a);
+        try fm.put("name", cbor.string(name));
+        try fm.put("record", if (logm.isStepName(name)) try factView(a, store, if (value == null) 0 else 1, vc) else store.getOpt(a, vc) orelse .null);
+        try fm.put("id", cbor.cidv(vc));
+        var am = cbor.MapBuilder.init(a);
+        try am.put("firing", fm.value());
+        var m = cbor.MapBuilder.init(a);
+        for (o.map) |e| try m.put(e.key, if (std.mem.eql(u8, e.key, "arrival")) am.value() else e.value);
+        return m.value();
+    }
+
+    /// `facts` rows as an app reads them: a step's own facts' records by factView.
+    fn viewRows(a: std.mem.Allocator, store: Store, rows: Value) !Value {
+        if (rows != .array) return rows;
+        const out = try a.alloc(Value, rows.array.len);
+        for (rows.array, out) |r, *o| {
+            o.* = r;
+            if (!logm.isStepName(Value.str(r.get("name")) orelse continue)) continue;
+            const i = Value.intOf((r.get("version") orelse continue).get("i")) orelse continue;
+            const id = Value.cidOf(r.get("id")) orelse continue;
+            const v = try factView(a, store, @intCast(i), id);
+            var m = cbor.MapBuilder.init(a);
+            for (r.map) |e| try m.put(e.key, if (std.mem.eql(u8, e.key, "record")) v else e.value);
+            o.* = m.value();
+        }
+        return .{ .array = out };
     }
 
     /// Runtime stage B (objects, R3): the link the thread's opening record holds to what it was
@@ -2702,7 +2878,7 @@ pub const Runtime = struct {
             const t0: ?u64 = if (rt.peers.now_ns) |f| f(rt.peers.ctx) else null;
             last_error = "";
             const body = if (std.mem.startsWith(u8, method, "kernel."))
-                rt.kernelStep(a, t, method, prev, carried)
+                rt.kernelStep(a, t, method, carried)
             else
                 rt.stepBody(a, t, method, vars_in, before, carried, time, cont, self orelse return error.NoFirstStep, &meter, t0);
             ran = body catch |err| blk: {
@@ -2726,7 +2902,6 @@ pub const Runtime = struct {
             try drop(rt.peers.ctx);
         }
         const rec = try kernelPart(a, .{
-            .at = time.ms(),
             .vars_in = vars_in,
             .request = carried.request,
             .door = carried.door,
@@ -2734,12 +2909,14 @@ pub const Runtime = struct {
             .launched = ran.launched,
             .vars = ran.vars,
             .end = ran.end,
-            .fuel = ran.fuel,
             .stderr = ran.stderr,
         });
+        // Its own arrival: the due call's "continue now", or, woken with its wait all in, the
+        // ending steps of the threads it waited for (each a link: what allIn read).
+        const arrival: Value = if (cont != null) try rt.waitedEnds(a, prev.?.rec) else try dueArrival(a);
         // Kernel-app stage 3: what the step sets going is stated, not run here — each thread it
         // creates or makes due is named among its facts (markers), and runs by its own call.
-        try rt.putStep(a, t, rec, try rt.withMarkers(a, t, before, ran.stated, ran.launched, ran.end));
+        try rt.putStep(a, t, rec, try rt.withMarkers(a, t, before, ran.stated, ran.launched, ran.end), .{ .at = time.ms(), .fuel = ran.fuel, .arrival = arrival });
     }
 
     /// 0.8.0: a step's log line is a summary, bounded by construction: each list (stated, launched,
@@ -3553,7 +3730,7 @@ pub const Runtime = struct {
         };
         if (q.source != null) return imp.failWith("facts: source: a step reads only what its instance holds");
         const pending = st.said.pending();
-        const rows = program.eventsValueWith(a, st.rt.store, q, pending) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
+        const rows = viewRows(a, st.rt.store, program.eventsValueWith(a, st.rt.store, q, pending) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)})) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
         for (rows.array) |r| if (Value.cidOf(r.get("id"))) |c| try st.handed.put(c, {});
         return cbor.encode(a, rows) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
     }
@@ -3563,11 +3740,14 @@ pub const Runtime = struct {
             .ok => |x| x,
             .bad => |why| return imp.failWith(why),
         };
-        return program.eventsReadWith(a, store, q, pending) catch |err| switch (err) {
+        const rows = program.eventsValueWith(a, store, q, pending) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.UnknownSource => imp.failFmt("facts: source {s}: no such source", .{q.source.?}),
             else => imp.failFmt("facts: {s}", .{@errorName(err)}),
         };
+        // The chain area's rows (a source) are its own; the instance's own step facts by factView.
+        const out = if (q.source != null) rows else viewRows(a, store, rows) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
+        return cbor.encode(a, out) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
     }
 
     // ------------------------------------------------------------ calls (#40)

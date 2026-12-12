@@ -99,7 +99,8 @@ fn thread(a: std.mem.Allocator, at: i64, nonce: []const u8) !Value {
 }
 
 /// Part B: a step of `t` on the request `in`, stating `items` (its facts), ending "continue now":
-/// its kernel part put, the step {thread, facts, ended, kernel} (dag-cbor) — not written.
+/// its kernel part put, the step {thread, at, fuel, arrival, facts, ended, kernel} (dag-cbor) — not
+/// written.
 fn stepOnly(a: std.mem.Allocator, s: storem.Store, t: []const u8, in: []const u8, items: []const logm.Item) ![]const u8 {
     var c = cbor.MapBuilder.init(a);
     try c.put("wait", .{ .array = &.{} });
@@ -111,11 +112,15 @@ fn stepOnly(a: std.mem.Allocator, s: storem.Store, t: []const u8, in: []const u8
     try k.put("method", cbor.string("start"));
     try k.put("launched", .{ .array = &.{} });
     try k.put("end", end.value());
-    try k.put("fuel", cbor.int(0));
     const xs = try a.alloc(Value, items.len);
     for (items, xs) |x, *o| o.* = try logm.itemValue(a, x);
     var m = cbor.MapBuilder.init(a);
     try m.put("thread", cbor.cidv(t));
+    try m.put("at", cbor.int(0));
+    try m.put("fuel", cbor.int(0));
+    var arr = cbor.MapBuilder.init(a);
+    try arr.put("request", cbor.cidv(in));
+    try m.put("arrival", arr.value());
     try m.put("facts", .{ .array = xs });
     try m.put("ended", .{ .bool = false });
     try m.put("kernel", cbor.cidv(try s.put(a, k.value())));

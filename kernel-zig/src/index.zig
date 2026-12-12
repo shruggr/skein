@@ -1,4 +1,4 @@
-// The kernel's index (issue #30; format 33, plan-facts-index R-c): ORDERED KEYS the store keeps
+// The kernel's index (issue #30; format 34, plan-facts-index R-c): ORDERED KEYS the store keeps
 // beside its blocks — the index operations of the storage interface (Backend: keyGet,
 // keyRange, keyPut; each engine does them its own way). Each query shape the scheduler asks is its
 // own map, a one-byte tag before the map's key, so that the question is a lookup, a range or a
@@ -88,7 +88,8 @@ pub const Map = enum(u8) {
 };
 
 /// The store format this kernel writes (see the header): the maps `v`, `m`; every
-/// step settled by the store — {parent?, tick, thread, facts, ended, client?, kernel} — stated under
+/// step settled by the store — {parent?, tick, thread, at, fuel, arrival, facts, ended, client?,
+/// kernel} — stated under
 /// `kernel/step` and `kernel/thread/<T>` at its version (tick, 0), its facts at (tick, 1, 2, …) — the
 /// commit step's `kernel/request`, `kernel/unique`, `kernel/taken`, `kernel/chain/tx/<txid>` (format 30:
 /// the follow fact; door.tx with the status), a wait's `kernel/await/<S>`, a head's `kernel/head/<name>` (an app's files git trees at heads `<app>/<head>`); no pointer (an
@@ -98,9 +99,11 @@ pub const Map = enum(u8) {
 /// by its hash, bytes; the follow fact's `last` links the chain's status record; kernel.beef's door
 /// `passed` entry is the chain's pass); a BRC-103 session a fact of the instance (format 33: the
 /// handshake's step states `kernel/session/<hex>`; a brc104 answer's signature part names its
-/// `yourNonce`). A store in any other format is refused
-/// (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
-pub const FORMAT: i64 = 33;
+/// `yourNonce`); the step the contract with the host (format 34, plan-ka-step-contract: the settled
+/// step holds its time, its fuel and its own arrival, a link to the block it arrived as; the kernel's
+/// own part holds neither; `kernel/unique/<hex>` and `kernel/claim` state {}). A store in any other
+/// format is refused (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
+pub const FORMAT: i64 = 34;
 
 /// Why a store in another format than FORMAT is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";

@@ -93,9 +93,9 @@ pub const Keys = struct {
     pub const Settled = struct { cid: []u8, bytes: []u8 };
 
     /// Part B, as the Go host's stores settle it (gohost/store/step.go Settle): the step the batch
-    /// carries ({thread, facts: [{name, id}], ended, client?, kernel}, dag-cbor) after the newest
-    /// committed `kernel/step` — the next tick, that step its parent — the settled step {parent?,
-    /// tick, thread, facts, ended, client?, kernel} stated in the batch under `kernel/step` and
+    /// carries ({thread, at, fuel, arrival, facts: [{name, id}], ended, client?, kernel}, dag-cbor)
+    /// after the newest committed `kernel/step` — the next tick, that step its parent — the settled
+    /// step {parent?, tick, thread, at, fuel, arrival, facts, ended, client?, kernel} stated in the batch under `kernel/step` and
     /// `kernel/thread/<thread>` at (tick, 0), each fact at (tick, place). Its block (the caller puts it).
     pub fn settle(k: *Keys, a: std.mem.Allocator, step: []const u8) !Settled {
         const v = try cbor.decode(a, step);
@@ -114,6 +114,9 @@ pub const Keys = struct {
         }
         try m.put("tick", cbor.int(tick));
         try m.put("thread", cbor.cidv(thread));
+        try m.put("at", v.get("at") orelse return error.BadStep);
+        try m.put("fuel", v.get("fuel") orelse return error.BadStep);
+        try m.put("arrival", v.get("arrival") orelse return error.BadStep);
         try m.put("facts", facts);
         try m.put("ended", v.get("ended") orelse return error.BadStep);
         if (v.get("client")) |c| try m.put("client", c);

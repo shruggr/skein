@@ -203,6 +203,26 @@ For each arrival, the host:
    the call made** (and the chain's half). If a read changed, it calls again with the same arrival and
    the same time.
 
+**The step is the contract.** The batch's step is `{thread, at, fuel, arrival, facts: [{name, id}],
+ended, client?, kernel}`:
+
+- `at` is the time the host handed the call (ms), `arrival` the step's own arrival (a one-key map:
+  `{request | firing | answer | image: <a link to the block it arrived as>}`, `{due: null}`, or
+  `{continuation: [<links to the ending steps of the threads it waited for>]}`), `fuel` what the host
+  counted for the step's code, by the method the instance states (`kernel/fuel`; a host without that
+  method fails the call: no step);
+- `thread`, `facts`, `ended` and `client` (a link to the answer a request thread's ending step gives
+  its client) are what the host settles and serves;
+- `kernel` links the kernel's own part, a block of the kernel's shaping that the host stores and never
+  reads.
+
+The store SETTLES the step at the write: the next tick and the newest step as its parent, the settled
+step `{parent?, tick, thread, at, fuel, arrival, facts, ended, client?, kernel}` stated under
+`kernel/step` and `kernel/thread/<thread>` at (tick, 0), each fact at (tick, its place). In Go,
+`store.ParseStep` reads the batch's step, `store.Settle` settles it and `store.ReadStep` reads a
+settled one.
+<!-- gohost/store/step.go; kernel-zig/src/scheduler.zig putStep -->
+
 In Go, that is `kernel.Kernel.Enter(st, in, given, peers)`, which answers `Entered` with the output, the
 reads, the chain's half and the writes. `kernel.Peers` is what the host answers mid-call:
 

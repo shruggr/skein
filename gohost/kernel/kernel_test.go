@@ -206,8 +206,8 @@ func TestBoot(t *testing.T) {
 				t.Fatalf("first step %+v", first)
 			}
 			part := record(t, dst, first.Kernel)
-			if part["method"] != "kernel.genesis" || toInt(part["at"]) != 1764547200000 {
-				t.Fatalf("first step's kernel part %v", part)
+			if part["method"] != "kernel.genesis" || first.At != 1764547200000 || first.Fuel != 0 {
+				t.Fatalf("first step %+v, its kernel part %v", first, part)
 			}
 			opening := record(t, dst, first.Thread)
 			arr := asMap(t, opening["arrival"])
@@ -323,9 +323,9 @@ func stepRow(path, fn string) map[string]any {
 
 // handled: a POST of path with body on k over the writer w (the admitting step written; one body, one
 // request, one thread), then its handler — the
-// thread's due call at 1 ms (the old `call`'s `now` 1) — written: the kernel part of the step that ran
-// the program.
-func handled(t testing.TB, k *Kernel, w store.Writer, path string, body []byte) map[string]any {
+// thread's due call at 1 ms (the old `call`'s `now` 1) — written: the settled step that ran the program
+// (its `fuel`) and its kernel part (its end, its stderr).
+func handled(t testing.TB, k *Kernel, w store.Writer, path string, body []byte) (store.SettledStep, map[string]any) {
 	t.Helper()
 	at := time.Unix(0, 1_000_000)
 	e := enter(t, k, w, request("POST", path, body), at, quiet)
@@ -339,7 +339,7 @@ func handled(t testing.TB, k *Kernel, w store.Writer, path string, body []byte) 
 	if err != nil || !ok {
 		t.Fatalf("thread %s: %v", e.Thread, err)
 	}
-	return record(t, w, st.Kernel)
+	return st, record(t, w, st.Kernel)
 }
 
 // noAnswer: what a read row's program that ran and wrote no {status, body} is answered.
@@ -366,11 +366,11 @@ func TestProgramsAndTraps(t *testing.T) {
 			if st, body := ran(t, k, w, "/next"); st != 200 || body["read"] != "/next" {
 				t.Fatalf("%d %v", st, body)
 			}
-			kp := handled(t, k, w, "/pass", nil)
+			st, kp := handled(t, k, w, "/pass", nil)
 			if _, done := asMap(t, kp["end"])["done"]; !done {
 				t.Fatalf("the handler step did not end done: %v", kp["end"])
 			}
-			fuels[names[i]] = kp["fuel"]
+			fuels[names[i]] = st.Fuel
 			for j, c := range enginetest.TrapCases {
 				t.Run(c.Name, func(t *testing.T) {
 					st, body := ran(t, k, w, fmt.Sprintf("/trap%d", j))
@@ -430,9 +430,9 @@ func TestClockAdvancesWithFuel(t *testing.T) {
 		// Twice as a handler step at 1 ms: the same fuel and the same readings, the pinned ones (its
 		// output is no step output, so each step ends failed; its fuel and stderr are kept).
 		for i := range 2 {
-			kp := handled(t, k, w, "/clockstep", []byte{byte(i)})
-			if kp["fuel"] != clockFuel {
-				t.Fatalf("clock.wasm's fuel: %v, want %d (pinned)", kp["fuel"], clockFuel)
+			st, kp := handled(t, k, w, "/clockstep", []byte{byte(i)})
+			if st.Fuel != clockFuel {
+				t.Fatalf("clock.wasm's fuel: %v, want %d (pinned)", st.Fuel, clockFuel)
 			}
 			ec, ok := kp["stderr"].(cid.Cid)
 			if !ok {
@@ -475,8 +475,8 @@ func TestRefusedProgramFailsAtRun(t *testing.T) {
 			t.Fatal(k.Dead())
 		}
 		// Run as a handler step it is refused before it runs: the step records fuel 0.
-		if kp := handled(t, k, w, "/taggedstep", nil); kp["fuel"] != int64(0) {
-			t.Fatalf("the refused run's fuel: %v, want 0", kp["fuel"])
+		if st, _ := handled(t, k, w, "/taggedstep", nil); st.Fuel != 0 {
+			t.Fatalf("the refused run's fuel: %v, want 0", st.Fuel)
 		}
 	})
 }

@@ -341,6 +341,42 @@ stated so far are included. Every fact a step or check looks up is part of what 
 Today an app may look up any fact of its own instance, including `kernel/…` names and other apps'
 facts. Whether that stays is open (README, "State of things").
 
+### Reading a step: from a fact to its cause
+
+The kernel states every step under `kernel/step` and `kernel/thread/<its thread>`. A row of either
+hands the whole step in its `record` (`sk.stepRecordOf` decodes it into an `sk.StepRecord`):
+
+- `tick`, `parent` (null for the first step), `thread`;
+- `at`: the time of the call that made it (ms); `fuel`: what its code used;
+- `arrival`: what it ran on, as its handler was handed it: `request` (an admitting step's: method,
+  path, query, headers, body, its proven `sender`), `firing` (a delivery's), `answer` (the chain's
+  status record), `image` (the first step's), `due` (a due call's "continue now") or `continuation`
+  (the outcomes of the threads it waited for);
+- `facts`: what it stated, `[{name, id}]`; `ended`; `client`: the answer a request thread's ending
+  step gave its client.
+
+What the door's checks passed and the kernel's own bookkeeping are not in it. A `kernel/thread/<T>` row
+at a place above 0 is the step that opened T (or woke it); its record is T's opening (`sk.openingOf`:
+its `firing` or `launched` value).
+
+The walk from any fact to the request that caused it, in a step, a check or a read:
+
+```zig
+const row = (try s.facts(q)).array[0];                         // any fact: its version {tick, i}
+const tick: i64 = @intCast(Value.intOf(row.get("version").?.get("tick")).?);
+const step = try sk.stepRecordOf(a, (try s.facts(try sk.stepQuery(a, tick))).array[0].get("record").?);
+const first = (try s.facts(try sk.threadQuery(a, step.thread))).array[0];
+const made = try sk.stepRecordOf(a, first.get("record").?);   // a request thread's admitting step
+const req = made.arrival.request;                             // req.sender, req.body; step.at
+```
+
+`sk.stepQuery(a, tick)` is `{name: "kernel/step", after: {tick, i: -1}, limit: 1}`: the step at that
+tick. `sk.threadQuery(a, t)` is `{name: "kernel/thread/<t>", limit: 1}`: the thread's first row.
+`sender` is the key the kernel proved (a `brc104` request's identity key, a `signed` request's
+sender); an unsigned request has none. A step exists only because the kernel admitted what arrived,
+so what the walk finds is what the kernel checked.
+<!-- skein-sdk lib/thread.zig StepRecord, stepRecordOf, stepQuery, threadQuery; kernel-zig/src/scheduler.zig factView -->
+
 ### `on`: a fact starts a thread
 
 `sk.on(name, class)` in a step: from then on, each statement of exactly `name` starts a thread of

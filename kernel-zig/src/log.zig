@@ -1,4 +1,4 @@
-// The record shapes the kernel reads and builds, and the names of its facts (format 33: index.zig
+// The record shapes the kernel reads and builds, and the names of its facts (format 34: index.zig
 // FORMAT). An instance is its settled steps, a store, a route table with roles, and programs. An
 // arrival is admitted in one of two ways: its SENDER is proven (a signed request) or its CONTENT is
 // proven (the route's checks). The admitting call checks it and builds the admitting step; the
@@ -136,6 +136,12 @@ pub fn stepParts(a: std.mem.Allocator, s: Store, settled: []const u8) !StepParts
     return .{ .settled = st, .kernel = (try s.get(a, kc)) orelse return error.NotFound };
 }
 pub const THREAD_FACTS = "kernel/thread/";
+
+/// A step's own facts: `kernel/step` and `kernel/thread/<T>` (an app reads them as the kernel hands
+/// them: scheduler.zig factView).
+pub fn isStepName(name: []const u8) bool {
+    return std.mem.eql(u8, name, STEP_FACT) or std.mem.startsWith(u8, name, THREAD_FACTS);
+}
 
 /// `kernel/thread/<thread, base32>`.
 pub fn threadFactName(a: std.mem.Allocator, thread: []const u8) ![]u8 {

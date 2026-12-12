@@ -102,17 +102,13 @@ func TestTwoHostsOneCount(t *testing.T) {
 					parts = append(parts, kernelPartOf(t, v, st))
 				})
 			}
-			rec := parts[0]
-			if f, _ := rec["fuel"].(int64); f <= 0 {
-				t.Fatalf("the step ran no counted code: %v", rec)
+			if f, _ := steps[0]["fuel"].(int64); f <= 0 {
+				t.Fatalf("the step ran no counted code: %v", steps[0])
 			}
-			// Each host's due call tells its own time (kernel-app stage 4: a step's `at` is its call's):
-			// the kernel parts are the same but for `at`, the fuel included.
-			for _, p := range parts {
-				delete(p, "at")
-			}
-			if !reflect.DeepEqual(parts[0], parts[1]) {
-				t.Fatalf("the two hosts recorded other steps:\n%v\n%v", parts[0], parts[1])
+			// Each host's due call tells its own time (a step's `at` is its call's): the steps' fuel
+			// and arrival are the same, and so are their kernel parts.
+			if steps[0]["fuel"] != steps[1]["fuel"] || !reflect.DeepEqual(steps[0]["arrival"], steps[1]["arrival"]) || !reflect.DeepEqual(parts[0], parts[1]) {
+				t.Fatalf("the two hosts recorded other steps:\n%v %v\n%v %v", steps[0], parts[0], steps[1], parts[1])
 			}
 		})
 	}

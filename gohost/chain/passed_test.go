@@ -108,8 +108,8 @@ func TestRerunSameArrivalSameTimeScriptsOnce(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if k["method"] != "kernel.commit" || k["at"] != x.at.UnixMilli() {
-				t.Fatalf("the admitting step's kernel part: method %v, at %v; want kernel.commit at %d", k["method"], k["at"], x.at.UnixMilli())
+			if k["method"] != "kernel.commit" || st.At != x.at.UnixMilli() {
+				t.Fatalf("the admitting step: method %v, at %v; want kernel.commit at %d", k["method"], st.At, x.at.UnixMilli())
 			}
 			// A kernel.beef request's record is stored with its body replaced by the BEEF's envelope
 			// (scheduler.zig chainCheck, KF3); the record as received is named by its hash, the

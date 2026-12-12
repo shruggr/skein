@@ -1550,9 +1550,22 @@ fn lastOf(s: Store, a: std.mem.Allocator, t: []const u8) !Value {
     return stepView(a, s, (try scheduler.Runtime.lastStepIn(a, s, t)).?.cid);
 }
 
-/// A step as the tests read it (Part B): the settled step's fields (tick, parent?, thread, facts,
-/// ended, client?, kernel) and its kernel part's (in, at, vars_in?, request?, method, launched,
-/// vars?, end, fuel, stderr?) in one map — no name is in both.
+/// THE WALK (plan-ka-step-contract), as an app reads it: the step at `tick` (`kernel/step` after
+/// {tick, i: -1}, limit 1) → its thread's first row (`kernel/thread/<T>`, limit 1) → that step's
+/// arrival, as factView hands it.
+fn creationArrival(a: std.mem.Allocator, s: Store, tick: i64) !Value {
+    const sr = try program.eventsValue(a, s, .{ .name = logm.STEP_FACT, .after = .{ .tick = tick, .i = -1 }, .limit = 1 });
+    try testing.expectEqual(@as(usize, 1), sr.array.len);
+    const v0 = try scheduler.Runtime.factView(a, s, 0, Value.cidOf(sr.array[0].get("id")).?);
+    try testing.expectEqual(@as(i128, tick), Value.intOf(v0.get("tick")).?);
+    const tr = try program.eventsValue(a, s, .{ .name = try logm.threadFactName(a, Value.cidOf(v0.get("thread")).?), .limit = 1 });
+    const first = tr.array[0];
+    return (try scheduler.Runtime.factView(a, s, @intCast(Value.intOf(first.get("version").?.get("i")).?), Value.cidOf(first.get("id")).?)).get("arrival").?;
+}
+
+/// A step as the tests read it (Part B): the settled step's fields (tick, parent?, thread, at, fuel,
+/// arrival, facts, ended, client?, kernel) and its kernel part's (vars_in?, request?, door?, method,
+/// launched, vars?, end, stderr?) in one map — no name is in both.
 fn stepView(a: std.mem.Allocator, s: Store, settled: []const u8) !Value {
     const p = try logm.stepParts(a, s, settled);
     var m = cbor.MapBuilder.init(a);
@@ -2722,12 +2735,14 @@ test "skein next: claim — root to the claimant's key and the claim row removed
     try testing.expectEqualStrings(gname, logm.itemOf(st[0]).?.name);
     try testing.expectEqual(true, (try w.store().get(a, logm.itemOf(st[0]).?.value)).?.get("held").?.bool);
     try testing.expectEqualStrings(logm.CLAIM_FACT, logm.itemOf(st[1]).?.name);
-    // M5: `kernel/claim` → the claim's admitting step's kernel part (its request, its door: the claimant).
-    try testing.expectEqualSlices(u8, c.admitted, logm.itemOf(st[1]).?.value);
+    // `kernel/claim` {} (plan-ka-step-contract: no fact's content is a kernel part); the claimant is
+    // read by the walk — the fact's step, its thread's first step: the claim's request, its sender.
+    try testing.expectEqualSlices(u8, try cbor.cidOfValue(a, logm.requestFact()), logm.itemOf(st[1]).?.value);
     const cl = try w.store().events(a, .{ .name = logm.CLAIM_FACT, .latest = true });
     try testing.expectEqual(@as(usize, 1), cl.len);
-    try testing.expectEqualSlices(u8, c.admitted, cl[0].record);
-    try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf((try admDoor(w.store(), a, c.admitted)).get("principal")).?);
+    const req = (try creationArrival(a, w.store(), cl[0].version.tick)).get("request").?;
+    try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(req.get("sender").?.get("key")).?);
+    try testing.expectEqualStrings("/claim", Value.str(req.get("path")).?);
     try testing.expect((try w.head("claim")) == null);
     try testing.expect((try w.head("grants")) == null);
     // The row is gone: a second claim finds none.
@@ -3822,10 +3837,13 @@ test "stage S2 (ruling 2): every statement is heard, position 0 too — an `on` 
     const want = [_]storem.EventRow{ ss[0], mark.?, ts[2] };
     const heard = try factsNamed(w, "listen/heard");
     try testing.expectEqual(want.len, heard.len);
+    // Each record handed as an app reads the fact (plan-ka-step-contract: a step's contract, a
+    // marker's opening), never the kernel's own part.
     for (heard, want) |h, s| {
         const hr = (try w.store().get(a, h.record)).?;
         try testing.expectEqualStrings(s.name, Value.str(hr.get("box")).?);
-        try testing.expectEqualSlices(u8, (try w.store().bytes(a, s.record)).?, try cbor.encode(a, hr.get("record").?));
+        try testing.expectEqualSlices(u8, try cbor.encode(a, try scheduler.Runtime.factView(a, w.store(), s.version.i, s.record)), try cbor.encode(a, hr.get("record").?));
+        try testing.expect(hr.get("record").?.get("kernel") == null);
         try testing.expectEqualSlices(u8, s.record, Value.cidOf(hr.get("id")).?);
     }
 }
@@ -5454,6 +5472,179 @@ test "fuel (kernel-app fuel stage): a program the fuel compiler refuses installs
 /// (gohost/kernel kernel_test.go taggedRefused).
 const TAGGED_REFUSED = "call f: WebAssembly.compile(): a wasm feature the fuel compiler does not count (exceptions, GC, typed function references, memory64, components)";
 
+// ---------------------------------------------------------------- the step as an app reads it
+
+/// plan-ka-step-contract: the start rows, the app `clock` (clock.wasm: a request row `/clockstep`,
+/// role user) and a read row `/facts` whose handler (next.wasm's srcevents) reads the `facts` the
+/// request's body names — an app's read of the instance's facts, as any app reads them.
+fn contractWorld(clock: []const u8) !*World {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var rs = std.array_list.Managed(Value).init(al);
+    try rs.appendSlice(try startRows(al));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/clockstep") }, .{ "role", S("user") }, .{ "handler", S("clock.clock.f") } }));
+    try rs.append(try row(al, &.{ .{ "kind", S("read") }, .{ "path", S("/facts") }, .{ "role", S("anyone") }, .{ "handler", S("next.main.srcevents") } }));
+    try rs.append(try row(al, &.{ .{ "kind", S("request") }, .{ "path", S("/stateid") }, .{ "role", S("user") }, .{ "handler", S("next.main.handle") } }));
+    return World.initExtra(testing.allocator, rs.items, true, &.{}, null, .{ .wasms = &.{.{ .name = "clock", .bytes = clock }} });
+}
+
+/// The rows an app's `facts` read of `q` answers (the read row `/facts`).
+fn appFacts(w: *World, q: Value) ![]const Value {
+    const a = w.a();
+    const rd = try w.check(try plain(a, "/facts", try cbor.encode(a, q)));
+    try testing.expect(rd == .read);
+    try testing.expectEqual(@as(i128, 200), rd.read.answer.status);
+    const b = try cbor.decode(a, rd.read.answer.body);
+    if (b.get("error")) |e| {
+        std.debug.print("facts: {s}\n", .{Value.str(e) orelse "?"});
+        return error.FactsFailed;
+    }
+    return b.get("rows").?.array;
+}
+
+/// The step at `tick` as an app reads it: `kernel/step` after {tick, i: -1}, limit 1.
+fn appStepAt(w: *World, tick: i128) !Value {
+    const a = w.a();
+    const rows = try appFacts(w, try query(a, &.{ .{ "name", S(logm.STEP_FACT) }, .{ "after", try query(a, &.{ .{ "tick", cbor.int(tick) }, .{ "i", cbor.int(-1) } }) }, .{ "limit", cbor.int(1) } }));
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqual(tick, Value.intOf(rows[0].get("version").?.get("tick")).?);
+    try testing.expectEqual(@as(i128, 0), Value.intOf(rows[0].get("version").?.get("i")).?);
+    return rows[0].get("record").?;
+}
+
+/// Thread `t`'s first row as an app reads it (`kernel/thread/<t>`, limit 1): the row.
+fn appThreadFirst(w: *World, t: []const u8) !Value {
+    const a = w.a();
+    const rows = try appFacts(w, try query(a, &.{ .{ "name", S(try logm.threadFactName(a, t)) }, .{ "limit", cbor.int(1) } }));
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    return rows[0];
+}
+
+/// What the kernel keeps as its own (the kernel part's names, the door's): none in a view.
+fn expectContractOnly(v: Value) !void {
+    for ([_][]const u8{ "kernel", "door", "passed", "method", "vars", "vars_in", "launched", "end", "stderr", "request", "checks", "principal" }) |k|
+        try testing.expect(v.get(k) == null);
+    const arr = v.get("arrival").?;
+    if (arr.get("request")) |r| for ([_][]const u8{ "passed", "door", "checks", "principal", "signature" }) |k| try testing.expect(r.get(k) == null);
+}
+
+test "plan-ka-step-contract: an app reads a step by a fact's version (kernel/step after {tick, -1}, limit 1) — its time, its fuel, its own arrival; the thread's first step holds the request, its sender and body (signed, brc104, unsigned); the kernel's own part is not handed" {
+    const wasm = try std.Io.Dir.cwd().readFileAlloc(testing.io, "test/call/clock.wasm", testing.allocator, .limited(1 << 22));
+    defer testing.allocator.free(wasm);
+    const w = try contractWorld(wasm);
+    defer w.deinit();
+    const a = w.a();
+    // A signed request to clock.wasm's handler at 1 ms: the handler step, its fuel the pinned one.
+    const c = try w.arriveEv(try reqIn(a, try signedBy(a, kk().stranger, "/clockstep", "tick tock", "sc1"), 0, cbor.int(AT_1MS)));
+    const last = (try scheduler.Runtime.lastStepIn(a, w.store(), c.thread.?)).?;
+    const tick = Value.intOf(last.settled.get("tick")).?;
+    const sv = try appStepAt(w, tick);
+    try expectContractOnly(sv);
+    try testing.expectEqual(tick, Value.intOf(sv.get("tick")).?);
+    try testing.expectEqualSlices(u8, c.thread.?, Value.cidOf(sv.get("thread")).?);
+    try testing.expectEqual(@as(i128, 1), Value.intOf(sv.get("at")).?);
+    try testing.expectEqual(@as(i128, CLOCK_FUEL), Value.intOf(sv.get("fuel")).?);
+    try testing.expect(sv.get("arrival").?.get("due").? == .null);
+    try testing.expect(sv.get("ended").?.bool);
+    // The answer its client is given, read by its link.
+    try testing.expectEqual(@as(i128, 500), Value.intOf(sv.get("client").?.get("status")).?);
+    // Its thread's first step: the admitting step, holding the request — the sender its door
+    // proved, the body as sent; no fuel (a kernel step).
+    const first = try appThreadFirst(w, c.thread.?);
+    try testing.expectEqual(@as(i128, 0), Value.intOf(first.get("version").?.get("i")).?);
+    const cv = first.get("record").?;
+    try expectContractOnly(cv);
+    try testing.expectEqual(@as(i128, 1), Value.intOf(cv.get("at")).?);
+    try testing.expectEqual(@as(i128, 0), Value.intOf(cv.get("fuel")).?);
+    try testing.expect(!cv.get("ended").?.bool);
+    const rq = cv.get("arrival").?.get("request").?;
+    try testing.expectEqualStrings("/clockstep", Value.str(rq.get("path")).?);
+    try testing.expectEqualStrings("tick tock", Value.bytesOf(rq.get("body")).?);
+    try testing.expectEqualSlices(u8, &kk().stranger.public, Value.bytesOf(rq.get("sender").?.get("key")).?);
+    try testing.expectEqualStrings("signed", Value.str(rq.get("sender").?.get("scheme")).?);
+    // Its id: the stored request record, the block the kernel part's `request` links too (one block).
+    try testing.expectEqualSlices(u8, Value.cidOf((try w.store().get(a, c.admitted)).?.get("request")).?, Value.cidOf(rq.get("id")).?);
+
+    // A brc104 request, on its session: its sender the session's key.
+    const sid = try w.sid(kk().admin, "contract");
+    const b = try w.arrive(try brc104By(a, kk().admin, "/admin", sid, true));
+    try testing.expectEqualStrings("finished", b.state);
+    const bv = (try appThreadFirst(w, b.thread.?)).get("record").?;
+    const brq = bv.get("arrival").?.get("request").?;
+    try testing.expectEqualStrings("/admin", Value.str(brq.get("path")).?);
+    try testing.expectEqualSlices(u8, &kk().admin.public, Value.bytesOf(brq.get("sender").?.get("key")).?);
+    try testing.expectEqualStrings("brc104", Value.str(brq.get("sender").?.get("scheme")).?);
+    // Its ending step's client answer: 200, with the signature part its client was given.
+    const bl = (try scheduler.Runtime.lastStepIn(a, w.store(), b.thread.?)).?;
+    const bend = try appStepAt(w, Value.intOf(bl.settled.get("tick")).?);
+    try testing.expectEqual(@as(i128, 200), Value.intOf(bend.get("client").?.get("status")).?);
+    try testing.expect(bend.get("client").?.get("signature") != null);
+
+    // An unsigned request: no sender.
+    const u = try w.arrive(try plain(a, "/proven", "an unsigned body"));
+    const urq = (try appThreadFirst(w, u.thread.?)).get("record").?.get("arrival").?.get("request").?;
+    try testing.expectEqualStrings("an unsigned body", Value.bytesOf(urq.get("body")).?);
+    try testing.expect(urq.get("sender") == null);
+}
+
+test "plan-ka-step-contract: nothing is stored twice — a request's body is in one block (its stored record), the step links it as its arrival; no call opens a hash it was not handed (the kernel part, another thread's request)" {
+    const wasm = try std.Io.Dir.cwd().readFileAlloc(testing.io, "test/call/clock.wasm", testing.allocator, .limited(1 << 22));
+    defer testing.allocator.free(wasm);
+    const w = try contractWorld(wasm);
+    defer w.deinit();
+    const a = w.a();
+    // clock.wasm's handler step answers nothing of the body (next.wasm's echoes it in its answer).
+    const marker = "a body stored once, 7f3c9e";
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/clockstep", marker, "once1"));
+    try testing.expectEqualStrings("errored", c.state);
+    var n: usize = 0;
+    var it = w.mem.blocks.valueIterator();
+    while (it.next()) |v| {
+        if (std.mem.indexOf(u8, v.*, marker) != null) n += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), n);
+    // The admitting step's arrival and its kernel part's `request` link that one block.
+    const st = try settledOf(w.store(), a, c.admitted);
+    const req = Value.cidOf((try w.store().get(a, c.admitted)).?.get("request")).?;
+    try testing.expectEqualSlices(u8, req, Value.cidOf(st.get("arrival").?.get("request")).?);
+    try testing.expect(std.mem.indexOf(u8, (try w.store().bytes(a, req)).?, marker) != null);
+    // stateId of the kernel part's ID and of that request's ID from another thread's step: refused
+    // (neither was handed to it); a step reads only what it is handed.
+    for ([_][]const u8{ c.admitted, req }) |id| {
+        const s = try w.arrive(try signedBy(a, kk().stranger, "/stateid", id, try std.fmt.allocPrint(a, "sid-{x}", .{id[id.len - 4 ..]})));
+        try testing.expectEqualStrings("finished", s.state);
+        try testing.expect((try bodyOf(a, s.answer)).get("error") != null);
+    }
+}
+
+test "plan-ka-step-contract: a woken step's arrival links the ending steps of the threads it waited for, and an app reads their outcomes; a launched thread's first row is its opening, its launch value" {
+    const wasm = try std.Io.Dir.cwd().readFileAlloc(testing.io, "test/call/clock.wasm", testing.allocator, .limited(1 << 22));
+    defer testing.allocator.free(wasm);
+    const w = try contractWorld(wasm);
+    defer w.deinit();
+    const a = w.a();
+    const c = try w.arrive(try signedBy(a, kk().stranger, "/launch", "", "lw1"));
+    try testing.expectEqualStrings("finished", c.state);
+    const last = (try scheduler.Runtime.lastStepIn(a, w.store(), c.thread.?)).?;
+    // Stored: {continuation: [<the child's ending step>]}.
+    const ends = last.settled.get("arrival").?.get("continuation").?.array;
+    try testing.expectEqual(@as(usize, 1), ends.len);
+    const child_end = (try w.store().get(a, Value.cidOf(ends[0]).?)).?;
+    try testing.expect(child_end.get("ended").?.bool);
+    const child = Value.cidOf(child_end.get("thread")).?;
+    // Read: {continuation: {outcomes: [{value: "child"}]}}, as the handler was handed it.
+    const v = try appStepAt(w, Value.intOf(last.settled.get("tick")).?);
+    try expectContractOnly(v);
+    const outs = v.get("arrival").?.get("continuation").?.get("outcomes").?.array;
+    try testing.expectEqual(@as(usize, 1), outs.len);
+    try testing.expectEqualStrings("child", Value.bytesOf(outs[0].get("value")).?);
+    // The child's first row: the marker the launching step stated — the child's opening.
+    const fr = try appThreadFirst(w, child);
+    try testing.expect(Value.intOf(fr.get("version").?.get("i")).? > 0);
+    try testing.expectEqualStrings("go", Value.str(fr.get("record").?.get("arrival").?.get("launched").?.get("value")) orelse Value.bytesOf(fr.get("record").?.get("arrival").?.get("launched").?.get("value")).?);
+}
+
 test "chain slice (K-2): events with source — the chain's facts in a check and reads; after a version; latest and limit; a handle as source is a malformed query (no instance reads another), whatever that instance holds; nothing recorded" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -6362,7 +6553,7 @@ test "a delivery's door from two writers sharing no queue: the signer's role rev
     try testing.expect((try takenOf(a, w.store(), "peer", "next/msg", "/heard2")) == null);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, a subscription's arrival that is not {from: \"sub\", name: kernel/srv/sub/<source>/<fact>, body: {route}} (source chain) or body {route, version, record} (an instance); FORMAT 33 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, a subscription's arrival that is not {from: \"sub\", name: kernel/srv/sub/<source>/<fact>, body: {route}} (source chain) or body {route, version, record} (an instance); FORMAT 34 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -6402,7 +6593,7 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 33), (try cbor.decode(a, f)).int);
+    try testing.expectEqual(@as(i128, 34), (try cbor.decode(a, f)).int);
     // A store of an older format — 32 (before the session facts: the host kept BRC-103 sessions), 26 (before runtime stage B: kernel facts holding hashes), 25
     // (before the step model: threads of `args`, `awaits`, `result`), 22 (before the chain module:
     // the BEEF a raw block, no door.relied) — is refused, nothing read of it (no migration).
@@ -9411,7 +9602,7 @@ test "kernel-app stage 4 (time): an admitting call stamped before the newest ste
     try testing.expect(out == .committed);
     try testing.expectEqual(@as(i128, 200), out.committed.answer.?.status);
     const st = try settledOf(w.store(), a, out.committed.admitted);
-    const at = Value.intOf((try w.store().get(a, out.committed.admitted)).?.get("at")).?;
+    const at = Value.intOf(st.get("at")).?;
     try testing.expectEqual(@as(i128, early.ms()), at);
     try testing.expect(at < newest_at);
     try testing.expectEqual(@as(i128, newest.tick + 1), Value.intOf(st.get("tick")).?);

@@ -24,7 +24,28 @@ Versions order every statement of the instance.
 
 Every step is itself a fact: its record is stated under `kernel/step` and under `kernel/thread/<its
 thread>`. So the instance's history is readable by name like everything else.
-<!-- kernel-zig/README.md:33-41; index.zig header -->
+
+**The step is the contract between the kernel and the host.** Its record holds what the host handed
+in, what it counted and what it settled:
+
+- `at`: the time of the call that made the step (ms);
+- `arrival`: the step's own arrival — a link to the block it arrived as (the request record, a
+  delivery's package, the chain's status record, the image record), the due call's "continue now", or
+  the ending steps of the threads it waited for;
+- `fuel`: the fuel its code used, counted by the method the instance states (`kernel/fuel`);
+- `thread`, the `facts` it stated, whether it `ended` its thread, the answer it gave a request's
+  `client`, and the `tick` and `parent` the store gave it.
+
+Beside them the record links the **kernel's own part**, a block of the kernel's shaping (the method it
+ran, the thread's variables, the door's verdicts, its end): the kernel's business, never handed to an
+app.
+
+Like a BEEF, a step is a tree of blocks: nothing is stored twice, and reading the fact hands the whole
+of it in one answer. An app reading `kernel/step` or `kernel/thread/<T>` gets each step's record with
+its arrival as its handler was handed it (a request: method, path, headers, body and its proven
+sender) and its client's answer. So a fact leads to its cause: the fact's version gives its step, the
+step its thread, and the thread's first step the request that started it.
+<!-- kernel-zig/README.md:38-60; scheduler.zig putStep, factView; gohost/store/step.go -->
 
 ## Threads, classes and steps
 

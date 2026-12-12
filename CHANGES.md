@@ -22,7 +22,16 @@ A new design in place of the released line; it does not read the released stores
   (`sk.Passed.of`). A status taken is kept as links (the transaction, the chain's status record and
   what it links, each once by the chain area's CIDs), never as the answer; the follow fact's `last`
   links the chain's status record.
-- Store format 33. A home made at an earlier format is not read; it is made again.
+- Store format 34. A home made at an earlier format is not read; it is made again.
+- The step is the contract between the kernel and the host (format 34). The settled step holds its
+  time (`at`), its `fuel` and its own `arrival` — a link to the block it arrived as (the request
+  record, a delivery's package, the chain's status record, the image record), `{due: null}`, or the
+  ending steps of the threads a woken step waited for — beside `thread`, `facts`, `ended`, `client`,
+  `tick` and `parent`; `at` and `fuel` left the kernel's own part. Reading `kernel/step` or
+  `kernel/thread/<T>` hands an app the whole step (its arrival as its handler was handed it, its
+  client's answer), never the kernel's own part; the SDK reads it with `sk.stepRecordOf` and walks
+  from a fact to its cause with `sk.stepQuery` and `sk.threadQuery`. `kernel/unique/<hex>` and
+  `kernel/claim` state `{}`: no fact's content is the kernel's own part.
 - BRC-104 sessions are the instance's facts. The handshake is the image's row `POST
   /.well-known/auth` → `kernel.session` (one step; its nonce the SHA-384 of the stored request record;
   it states `kernel/session/<hex>` `{nonce, peer, peer_nonce}`); the door admits a brc104 request only

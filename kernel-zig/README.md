@@ -9,7 +9,7 @@ An instance runs the kernel it names, `kernel/code` (below), not the host's: the
 added to an image that carries none. Its unit tests run natively, programs on wasmtime's C API,
 stores in memory.
 
-**skein next (store format 33).** An
+**skein next (store format 34).** An
 instance is its steps, a store, a route table with roles, and programs. An arrival earns its
 admitting step in one of two ways: its SENDER is proven (a signed request: `brc104` or `signed`,
 door.zig) or its CONTENT is proven (its row's checks: the kernel's `kernel.beef`, which asks the
@@ -36,14 +36,32 @@ host's own choice, and a request never waits for its own handler (the handler is
 step, a due call of its own).
 
 Every step is a fact, one per write, SETTLED by the store at the commit: the settled step `{parent?,
-tick, thread, facts: [{name, id}], ended, client?, kernel}` is stated under `kernel/step` and
-`kernel/thread/<its thread>` at its version (tick, 0), its facts at (tick, 1), (tick, 2), …; the
-tick is the newest `kernel/step`'s + 1 and the parent that step, given by the store; `client` the
-answer a request thread's ending step gives its client; `kernel` links the kernel's own part `{at,
-vars_in?, request?, door?, method, launched, vars?, end, fuel, stderr?}` (`at`: the time of the call
-that ran the step — the request's or answer's arrival, a due call's own — never raised; `request`
-and `door`: a request thread's stored record and its door, a block of its own, both carried forward
-from the admitting step). There is no log: an instance is its steps, made by its FIRST STEP — the
+tick, thread, at, fuel, arrival, facts: [{name, id}], ended, client?, kernel}` is stated under
+`kernel/step` and `kernel/thread/<its thread>` at its version (tick, 0), its facts at (tick, 1),
+(tick, 2), …. THE STEP IS THE CONTRACT WITH THE HOST: what the host handed in — `at`, the time of the
+call that ran the step (ms: the request's or answer's arrival, a due call's own; never raised), and
+`arrival`, the step's own arrival, a one-key map linking the block it arrived as (`{request: <the
+stored request record>}`, `{firing: <a delivery's stored package>}`, `{answer: <the chain's status
+record>}`, `{image: <the image record>}`), or `{due: null}` (a due call's "continue now"), or
+`{continuation: [<the ending step of each thread a woken step waited for, in the wait's order>]}` —
+what it counted, `fuel` (the step's programs', by the instance's `kernel/fuel` method; 0 for a kernel
+step), and what it settles: `thread`, `facts`, `ended`, `client` (a link to the answer a request
+thread's ending step gives its client), the `tick` (the newest `kernel/step`'s + 1) and the `parent`
+(that step), given by the store. `kernel` links the kernel's OWN PART, a block of its shaping, never a
+fact's content and never handed to an app: `{vars_in?, request?, door?, method, launched, vars?, end,
+stderr?}` (`request` and `door`: a request thread's stored record and its door, a block of its own,
+both carried forward from the admitting step for the kernel's own work).
+
+**An app reads a step whole** (`scheduler.zig` factView): a `kernel/step` row's record, or a
+`kernel/thread/<T>` row's at place 0, is the step's contract `{tick, parent?, thread, at, fuel,
+arrival, facts, ended, client?}` — its arrival as its handler was handed it (a request `{method, path,
+query, headers, body, sender?, id}`: the path rebased by the door's base, a kernel.beef row's body the
+BEEF's bytes, the sender the door proved; a delivery `{name, record, sender?, id}`; the status or
+image record; a continuation's `{outcomes}`), `client` the answer read by its link; the door's
+`passed` and the kernel part are not handed. A `kernel/thread/<T>` row at a place > 0 (a marker) is T's
+opening, its firing's record read by its link. The same view is a firing's record when an `on` hears a
+step. So a fact leads to its cause: its version's tick → `kernel/step` after `{tick, i: -1}`, limit 1
+→ its thread → `kernel/thread/<thread>`, limit 1 → the admitting step's request and sender. There is no log: an instance is its steps, made by its FIRST STEP — the
 kernel's, built by the `{image}` call from the image record it makes of the files the host hands
 with the call (its given read side; only what the install plan names is put): one write, tick 1, no
 parent, method `kernel.genesis`, its thread's arrival `{image: <the image record>}`; it states the
@@ -236,8 +254,9 @@ and a thread in flight continues on the code named when its next step runs.
   inside another's host call leaves the enclosing run with what it left. A step's fuel is the limit
   less what is left: the sum over everything that ran in it. Re-running a step burns the same fuel
   again.
-- **The field**: the step's kernel part records `fuel` (an integer); a step that failed before
-  running wasm, and a kernel step, records `fuel: 0`.
+- **The field**: the step records `fuel` (an integer); a step that failed before running wasm, and a
+  kernel step, records `fuel: 0`. The method it was counted by is the instance's `kernel/fuel` at the
+  step's version.
 - **The limit**: `fuelPerStep` in the instance's defaults (`kernel/defaults`, a decimal string, as
   every default is), read at the start of each step; without it 10^12 (`scheduler.FUEL_PER_STEP`).
   Out of fuel (the counter running out, in whichever instance) the step ends failed, `{kind:
@@ -286,7 +305,7 @@ imports in `program.zig`):
   in `facts` as items `{name, id: <content link>}` in order (a name may repeat; the version's `i` is
   the position + 1; a name is listed again only when its latest in the step differs). The kernel's
   facts: `kernel/step` and `kernel/thread/<id>` (the step record), `kernel/request/<address>` `{}`,
-  `kernel/unique/<key, hex>` (a link to the admitting step's kernel part),
+  `kernel/unique/<key, hex>` `{}`,
   `kernel/taken/<source>/<fact, hex>/<route, hex>` (a link to the delivery's read: the version taken), `kernel/await/<S>` (a
   link to the opening of a thread that waits on S), `kernel/srv/<service>/<path>` `{from, request}`,
   and the grants, `{held: bool}` each — `kernel/grant/<role>/<key, hex>` (the key holds the role),
@@ -294,8 +313,9 @@ imports in `program.zig`):
   `2a`: any name) and `kernel/service/<caller>/<service>` — stated by the genesis's step, the claim's
   and `grant`'s, each only when it changes what is held (`grant` answers `changed`); who holds what is
   each name's latest statement. The claim's step states `kernel/grant/root/<the sender, hex>`, then
-  `kernel/claim` (a link to the claim's admitting step's kernel part: its request's sender is the
-  claimant; its body is a dag-cbor map the kernel does not read), then its own row's removal; there is no grants record
+  `kernel/claim` `{}` (its step's thread's first step is the claim's admitting step: its request's
+  sender is the claimant; its body is a dag-cbor map the kernel does not read), then its own row's
+  removal; there is no grants record
   and no head `grants` or `claim` (the names stay refused as heads). The route table, one name per
   row's key — `kernel/route/path/<path, hex>` (a request or read row, not a prefix),
   `kernel/route/prefix/<path, hex>`, `kernel/route/event/<name, hex>` — its content the row's own
@@ -309,7 +329,7 @@ imports in `program.zig`):
 ## The index (issue #30)
 
 The store is a key→bytes map of blocks and ordered index keys, one map per query shape, a one-byte
-tag before each key (`index.zig`, its header is the authority; format 33). There is no pointer and
+tag before each key (`index.zig`, its header is the authority; format 34). There is no pointer and
 no log: an instance is its steps, and a set holds one when it has a `kernel/step` key:
 
 | map | key → value | answers |
@@ -319,9 +339,10 @@ no log: an instance is its steps, and a set holds one when it has a `kernel/step
 
 A thread's state is its newest step (its newest place-0 `kernel/thread/<T>`); the instance's clock
 is the newest `kernel/step`'s tick; nothing takes a tick without a step. The store, not the kernel,
-writes every `v` key: a write hands it ONE step — {thread, facts, ended, client?, kernel: <the
-kernel's own part>}, no tick, no parent — and the store SETTLES it at the commit: the next tick, the
-newest step its parent, the settled step {parent?, tick, thread, facts, ended, client?, kernel}
+writes every `v` key: a write hands it ONE step — {thread, at, fuel, arrival, facts, ended, client?,
+kernel: <the kernel's own part>}, no tick, no parent — and the store SETTLES it at the commit: the
+next tick, the newest step its parent, the settled step {parent?, tick, thread, at, fuel, arrival,
+facts, ended, client?, kernel}
 stated under `kernel/step` and `kernel/thread/<T>` at (tick, 0), each fact at (tick, its place).
 
 Keys: numbers 8-byte big-endian with the sign bit flipped; binary CIDs (prefix-free, so

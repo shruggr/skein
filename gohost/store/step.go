@@ -3,11 +3,20 @@ package store
 // THE STEP THE STORE SETTLES AT ITS COMMIT (kernel-app-agreed-2026-12-10 section 3; plan-ka-stage3 B.1-B.4). The
 // kernel hands a set writer's open batch ONE step (Writer.Step), naming no tick and no parent:
 //
-//	{thread: link, facts: [{name, id: link}], ended: bool, client?: link, kernel: link}
+//	{thread: link, at: int, fuel: int, arrival: {<kind>: …}, facts: [{name, id: link}], ended: bool,
+//	 client?: link, kernel: link}
+//
+// THE STEP IS THE CONTRACT WITH THE HOST: what the host handed in (`at`, the call's time in ms;
+// `arrival`, the step's own arrival: {request | firing | answer | image: <a link to the block it
+// arrived as>}, {due: null}, or {continuation: [<links to the ending steps of the threads it waited
+// for>]}), what it counted (`fuel`, the step's programs' fuel by the instance's `kernel/fuel`
+// method; 0 for a kernel step), and what it settles (thread, facts, ended, the client's answer,
+// tick, parent). `kernel` links the kernel's own part, a block of the kernel's shaping.
 //
 // At its commit, the writer SETTLES it, under the set's commit lock, after its compares: the
 // newest committed `kernel/step` gives the tick (its tick + 1; 1 for the first) and the parent (its
-// record), and the SETTLED STEP — {parent?, tick, thread, facts, ended, client?, kernel}, a block
+// record), and the SETTLED STEP — {parent?, tick, thread, at, fuel, arrival, facts, ended, client?,
+// kernel}, a block
 // named by its CID — is stated under `kernel/step` and `kernel/thread/<thread>` at (tick, 0), each of
 // its facts at (tick, its place: index + 1). The fact keys are the writer's own puts (the save
 // index sees them). No step reads the newest `kernel/step`: a step race refuses nothing; the later
@@ -39,8 +48,11 @@ type StepFactOf struct {
 
 // Step: the step a batch carries, as the kernel handed it.
 type Step struct {
-	Thread cid.Cid
-	Facts  []StepFactOf
+	Thread  cid.Cid
+	At      int64
+	Fuel    int64
+	Arrival map[string]any // one kind
+	Facts   []StepFactOf
 	Ended  bool
 	Client cid.Cid // cid.Undef: none
 	Kernel cid.Cid
@@ -74,6 +86,15 @@ func ParseStep(b []byte) (Step, error) {
 	if s.Ended, ok = m["ended"].(bool); !ok {
 		return bad("ended is no bool")
 	}
+	if s.At, ok = asInt64(m["at"]); !ok {
+		return bad("at is no integer")
+	}
+	if s.Fuel, ok = asInt64(m["fuel"]); !ok || s.Fuel < 0 {
+		return bad("fuel is no count")
+	}
+	if s.Arrival, ok = m["arrival"].(map[string]any); !ok || len(s.Arrival) != 1 {
+		return bad("arrival is no {<kind>: …}")
+	}
 	if c, there := m["client"]; there {
 		if s.Client, ok = c.(cid.Cid); !ok {
 			return bad("client is no link")
@@ -95,8 +116,8 @@ func ParseStep(b []byte) (Step, error) {
 		}
 		s.Facts = append(s.Facts, StepFactOf{Name: name, ID: id})
 	}
-	if len(m) != 4+boolInt(s.Client.Defined()) {
-		return bad("fields are not {thread, facts, ended, client?, kernel}")
+	if len(m) != 7+boolInt(s.Client.Defined()) {
+		return bad("fields are not {thread, at, fuel, arrival, facts, ended, client?, kernel}")
 	}
 	return s, nil
 }
@@ -146,7 +167,7 @@ type Settled struct {
 // is none, s is the first step).
 func Settle(newest *KV, s Step) (Settled, error) {
 	tick := int64(1)
-	rec := map[string]any{"thread": s.Thread, "ended": s.Ended, "kernel": s.Kernel}
+	rec := map[string]any{"thread": s.Thread, "at": s.At, "fuel": s.Fuel, "arrival": s.Arrival, "ended": s.Ended, "kernel": s.Kernel}
 	if newest != nil {
 		name, ok := FactName(newest.Key)
 		if !ok || name != StepFact {
@@ -211,12 +232,15 @@ type FactAt struct {
 type SettledStep struct {
 	CID    cid.Cid
 	Parent cid.Cid // cid.Undef: the first step
-	Tick   int64
-	Thread cid.Cid
-	Ended  bool
-	Client cid.Cid // cid.Undef: none
-	Kernel cid.Cid
-	Facts  []string // the names of the facts it states, in order
+	Tick    int64
+	Thread  cid.Cid
+	At      int64 // the time of the call that made it, ms
+	Fuel    int64 // the fuel its programs used
+	Arrival map[string]any
+	Ended   bool
+	Client  cid.Cid // cid.Undef: none
+	Kernel  cid.Cid
+	Facts   []string // the names of the facts it states, in order
 }
 
 // factAt: an instance fact key and its value read as a FactAt.
@@ -342,12 +366,15 @@ func ReadStep(s Store, c cid.Cid) (SettledStep, error) {
 		return SettledStep{}, fmt.Errorf("store: the settled step %s: %w", c, err)
 	}
 	st := SettledStep{CID: c}
-	var tok, thok, eok, kok bool
+	var tok, thok, eok, kok, aok, fok, rok bool
 	st.Tick, tok = asInt64(m["tick"])
 	st.Thread, thok = m["thread"].(cid.Cid)
+	st.At, aok = asInt64(m["at"])
+	st.Fuel, fok = asInt64(m["fuel"])
+	st.Arrival, rok = m["arrival"].(map[string]any)
 	st.Ended, eok = m["ended"].(bool)
 	st.Kernel, kok = m["kernel"].(cid.Cid)
-	if !tok || !thok || !eok || !kok {
+	if !tok || !thok || !aok || !fok || !rok || !eok || !kok {
 		return SettledStep{}, fmt.Errorf("store: %s is not a settled step", c)
 	}
 	if p, there := m["parent"]; there {

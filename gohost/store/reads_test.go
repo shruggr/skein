@@ -51,11 +51,11 @@ func TestReadsByName(t *testing.T) {
 	ans := block(t, w, map[string]any{"status": int64(200), "body": []byte("hi")})
 	// tick 1: a's first step, stating host/instance/p.
 	write(func(w store.Store) store.Step {
-		return store.Step{Thread: ta, Kernel: k1, Facts: []store.StepFactOf{{Name: "host/instance/p", ID: block(t, w, "p1")}}}
+		return store.Step{Thread: ta, At: 1000, Arrival: map[string]any{"request": block(t, w, "request a")}, Kernel: k1, Facts: []store.StepFactOf{{Name: "host/instance/p", ID: block(t, w, "p1")}}}
 	})
 	// tick 2: b's step, stating a marker of a and host/instance/p and host/instance/q again.
 	write(func(w store.Store) store.Step {
-		return store.Step{Thread: tb, Kernel: k2, Facts: []store.StepFactOf{
+		return store.Step{Thread: tb, At: 2000, Fuel: 7, Arrival: map[string]any{"due": nil}, Kernel: k2, Facts: []store.StepFactOf{
 			{Name: store.ThreadFacts + ta.String(), ID: tb},
 			{Name: "host/instance/p", ID: block(t, w, "p2")},
 			{Name: "host/instance/q", ID: block(t, w, "q1")},
@@ -63,7 +63,7 @@ func TestReadsByName(t *testing.T) {
 	})
 	// tick 3: a ends, its client's answer.
 	write(func(w store.Store) store.Step {
-		return store.Step{Thread: ta, Kernel: k2, Ended: true, Client: ans}
+		return store.Step{Thread: ta, At: 3000, Fuel: 11, Arrival: map[string]any{"due": nil}, Kernel: k2, Ended: true, Client: ans}
 	})
 	v, err := e.View("x")
 	if err != nil {
@@ -74,7 +74,7 @@ func TestReadsByName(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	if st.Tick != 3 || !st.Ended || st.Client != ans || st.Thread != ta || !st.Parent.Defined() {
+	if st.Tick != 3 || !st.Ended || st.Client != ans || st.Thread != ta || !st.Parent.Defined() || st.At != 3000 || st.Fuel != 11 || len(st.Arrival) != 1 {
 		t.Fatalf("thread a's newest step: %+v", st)
 	}
 	if _, ok, _ := store.ThreadStep(v, block(t, w, "none")); ok {
