@@ -654,7 +654,7 @@ const ChainHost = struct {
     /// `chain.check` (kernel-app section 6), as the host answers it: `{beef}` → the module's `beef`,
     /// `{reject}` → its `reject`; a pass's part kept as `half`, {pass} answered; a refusal answered as
     /// it is; the module's failure (a read's text) is the call's failure.
-    fn check(c: *ChainHost, a: std.mem.Allocator, req: []const u8) !scheduler.PeerAnswer {
+    fn check(c: *ChainHost, a: std.mem.Allocator, req: []const u8) !doorm.PeerAnswer {
         c.checks += 1;
         c.half = null;
         const q = chain_methods.cv.decode(a, req) catch return .{ .failed = "not dag-cbor" };
@@ -674,7 +674,7 @@ const ChainHost = struct {
     }
 
     /// Peers.chain_check over a *ChainHost ctx.
-    fn checkFn(ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!scheduler.PeerAnswer {
+    fn checkFn(ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!doorm.PeerAnswer {
         const c: *ChainHost = @ptrCast(@alignCast(ctx));
         return c.check(a, req);
     }
@@ -1034,7 +1034,7 @@ const World = struct {
     }
     /// The test signer of brc104 answers: records what it is handed; answers a fixed part, its nonce
     /// the call's count ("n1", "n2", …), or fails with `sign_fail`.
-    fn sign_(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!@import("door.zig").SignAnswer {
+    fn sign_(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!doorm.PeerAnswer {
         const w: *World = @ptrCast(@alignCast(ctx));
         try w.signs.append(w.a(), try w.a().dupe(u8, req));
         if (w.sign_fail) |t| return .{ .failed = try al.dupe(u8, t) };
@@ -1045,7 +1045,7 @@ const World = struct {
         try m.put("signature", .{ .bytes = "sig" });
         return .{ .answer = try cbor.encode(al, m.value()) };
     }
-    fn chain_(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!scheduler.PeerAnswer {
+    fn chain_(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!doorm.PeerAnswer {
         const w: *World = @ptrCast(@alignCast(ctx));
         return w.chain.check(al, req);
     }
@@ -6431,7 +6431,7 @@ const TxPeers = struct {
     fn peers(t: *TxPeers) scheduler.Peers {
         return .{ .ctx = t, .chain_check = chainFn };
     }
-    fn chainFn(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!scheduler.PeerAnswer {
+    fn chainFn(ctx: *anyopaque, al: std.mem.Allocator, req: []const u8) anyerror!doorm.PeerAnswer {
         const t: *TxPeers = @ptrCast(@alignCast(ctx));
         return t.chain.check(al, req);
     }

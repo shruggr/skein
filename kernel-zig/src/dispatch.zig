@@ -263,9 +263,7 @@ pub fn valueOf(a: std.mem.Allocator, rows: []const Row) !Value {
 const Latest = struct { cid: []const u8, row: bool };
 
 fn latestOf(a: std.mem.Allocator, s: Store, pending: ?program.Pending, name: []const u8) !?Latest {
-    const rows = try program.eventsRows(a, s, .{ .name = name, .latest = true }, pending);
-    if (rows.len == 0) return null;
-    const c = rows[rows.len - 1].record;
+    const c = (try program.latestRecord(a, s, name, pending)) orelse return null;
     const v = (try s.get(a, c)) orelse return error.NotFound;
     if (rowOf(v) != null) return .{ .cid = c, .row = true };
     if (isRemoval(v)) return .{ .cid = c, .row = false };

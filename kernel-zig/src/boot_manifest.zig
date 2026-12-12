@@ -289,7 +289,7 @@ pub fn isSemver(s: []const u8) bool {
 /// INTERFACE: ^[a-z0-9][a-z0-9._-]*/\d+$
 pub fn isInterface(s: []const u8) bool {
     const slash = std.mem.indexOfScalar(u8, s, '/') orelse return false;
-    if (!grants.isParty(s[0..slash])) return false;
+    if (!grants.isAppName(s[0..slash])) return false;
     const major = s[slash + 1 ..];
     if (major.len == 0) return false;
     for (major) |c| if (!std.ascii.isDigit(c)) return false;
@@ -555,7 +555,7 @@ pub fn checkManifest(a: Allocator, v: Value, files: []const []const u8) !Manifes
         if (c != .map) {
             try bad.append("calls: want {<callee>: [<name> …] | \"*\"}");
         } else for (c.map) |e| {
-            if (!grants.isParty(e.key)) try bad.append(try std.fmt.allocPrint(a, "calls: {s} is not an app's name", .{try q(a, e.key)}));
+            if (!grants.isAppName(e.key)) try bad.append(try std.fmt.allocPrint(a, "calls: {s} is not an app's name", .{try q(a, e.key)}));
             if (Value.str(e.value)) |s| if (eql(s, grants.ANY)) continue;
             const ok = e.value == .array and e.value.array.len > 0 and for (e.value.array) |n| {
                 if (!grants.isCallName(Value.str(n) orelse "")) break false;

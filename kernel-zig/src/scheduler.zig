@@ -174,7 +174,7 @@ pub const Peers = struct {
     now_ns: ?*const fn (ctx: *anyopaque) u64 = null,
     /// The chain's one host function, `chain.check` (kernel-app section 6; chainSubmit): a dag-cbor
     /// request → the host's answer, or its failure text. Absent: this host has no chain.
-    chain_check: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!PeerAnswer = null,
+    chain_check: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!doorm.PeerAnswer = null,
     /// plan-ka-chain 8 (M-15): the step running made chain calls (`submit`) and ends failed — the
     /// host drops what they would record (the frame's chain half): a failed step lands nothing,
     /// in the chain area too. Absent: this host has no chain.
@@ -183,11 +183,8 @@ pub const Peers = struct {
     /// once per answer to a brc104 request — the ending step's `client`, or a `{response}` — with the
     /// answer as stated; its part, or the host's failure text (the answer then stands unsigned).
     /// Absent: this host answers no brc104.sign.
-    brc104: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!doorm.SignAnswer = null,
+    brc104: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!doorm.PeerAnswer = null,
 };
-
-/// A peer's answer: the dag-cbor bytes, or the text it failed with.
-pub const PeerAnswer = union(enum) { answer: []const u8, failed: []const u8 };
 
 /// What a thread carries step to step (kernel-app stage 4), each a link its steps' kernel parts hold
 /// from the admitting step on: a request thread's stored request record (`request`) and the door
@@ -343,13 +340,6 @@ pub const Runtime = struct {
         return lastStepIn(a, rt.store, thread);
     }
 
-    /// The record the latest statement of `name` links (its content's CID), or null: none.
-    fn latestFact(a: std.mem.Allocator, store: Store, name: []const u8) !?[]const u8 {
-        const rows = try store.events(a, .{ .name = name, .latest = true });
-        if (rows.len == 0) return null;
-        return rows[rows.len - 1].record;
-    }
-
     /// How a step ended (its `end`, told apart by shape only): done, failed, waiting for threads
     /// (`continue` naming some), continue now (`continue` naming none).
     pub const EndKind = enum { done, failed, wait, now, bad };
@@ -420,9 +410,8 @@ pub const Runtime = struct {
 
     /// The newest content stated under `name` (`pending` first), or null: none.
     fn newestContent(a: std.mem.Allocator, store: Store, name: []const u8, pending: ?program.Pending) !?Value {
-        const rows = try program.eventsRows(a, store, .{ .name = name, .latest = true }, pending);
-        if (rows.len == 0) return null;
-        return (try store.get(a, rows[rows.len - 1].record)) orelse error.NotFound;
+        const c = (try program.latestRecord(a, store, name, pending)) orelse return null;
+        return (try store.get(a, c)) orelse error.NotFound;
     }
 
     /// The image's thread, the instance's first: its opening ({kind: "thread", arrival: {image:
@@ -603,7 +592,7 @@ pub const Runtime = struct {
     /// The version of `source`'s `fact` the route took last (LATEST(`kernel/taken/…`): the `read`
     /// block a ping's commit step linked), or null: none taken.
     fn takenVersion(a: std.mem.Allocator, store: Store, source: []const u8, fact: []const u8, route: []const u8) !?[]const u8 {
-        const c = (try latestFact(a, store, try logm.takenFactName(a, source, fact, route))) orelse return null;
+        const c = (try program.latestRecord(a, store, try logm.takenFactName(a, source, fact, route), null)) orelse return null;
         const r = (try store.get(a, c)) orelse return error.NotFound;
         return Value.bytesOf(r.get("version")) orelse error.BadIndex;
     }
@@ -707,7 +696,7 @@ pub const Runtime = struct {
             // `kernel/unique/<key>`; the read is the write's condition: a copy admitted between this
             // call and its write refuses the write, and the call again answers this).
             const uk = (try doorm.replayKey(a, rec)) orelse rc;
-            if (try latestFact(a, store, try logm.uniqueFactName(a, uk))) |_| return refused(a, refusal(409, "ERR_REPLAYED", "this signed request is admitted already (a request signed once is admitted once)"));
+            if (try program.latestRecord(a, store, try logm.uniqueFactName(a, uk), null)) |_| return refused(a, refusal(409, "ERR_REPLAYED", "this signed request is admitted already (a request signed once is admitted once)"));
             const w: ?doorm.Signer = if (rt.peers.wallet) |f| .{ .ctx = rt.peers.ctx, .call = f } else null;
             switch (try doorm.verify(a, w, g.identity, rec)) {
                 .refused => |x| return refused(a, .{ .status = x.status, .code = x.code, .reason = x.reason }),
@@ -1090,22 +1079,12 @@ pub const Runtime = struct {
     pub const Resolved = struct { program: []const u8, func: []const u8, app: []const u8 };
     pub fn resolveFn(a: std.mem.Allocator, store: Store, ref: []const u8) !?Resolved {
         const f = dispatch.fnRef(ref) orelse return null;
-        const rec = (try appRecord(a, store, f.app)) orelse return null;
+        const rec = (try onm.appRecord(a, store, f.app)) orelse return null;
         const ps = rec.get("programs");
         switch (try onm.handlerOf(a, f.func, f.app, ps)) {
             .bad => return null,
             .ok => |h| return .{ .program = Value.cidOf(ps.?.get(h.role)).?, .func = h.func, .app = f.app },
         }
-    }
-
-    /// The app record at `<app>/app`, or null.
-    fn appRecord(a: std.mem.Allocator, s: Store, app: []const u8) !?Value {
-        const head = try std.fmt.allocPrint(a, "{s}/app", .{app});
-        if (!heads.isHeadName(head)) return null;
-        const root = (try heads.latest(a, s, null, head)) orelse return null;
-        const v = s.getOpt(a, root) orelse return null;
-        if (!std.mem.eql(u8, Value.str(v.get("kind")) orelse "", "app")) return null;
-        return v;
     }
 
     // ------------------------------------------------------------ ADMIT
@@ -1243,15 +1222,43 @@ pub const Runtime = struct {
             };
             break :blk try rt.doneEnd(a, logm.requestFact());
         };
-        var rec = cbor.MapBuilder.init(a);
-        try rec.put("at", cbor.int(time.ms()));
-        try rec.put("method", cbor.string("kernel.genesis"));
-        try rec.put("launched", .{ .array = &.{} });
-        try rec.put("end", end);
-        try rec.put("fuel", cbor.int(0));
+        const rec = try kernelPart(a, .{ .at = time.ms(), .method = "kernel.genesis", .end = end });
         const stated: []const Value = if (failed) &.{} else try saidItems(a, &said, &.{}, thread);
-        try rt.putStep(a, thread, rec.value(), try rt.withMarkers(a, thread, null, stated, &.{}, end));
+        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, stated, &.{}, end));
         return .{ .thread = thread, .failed = failed };
+    }
+
+    /// A step's kernel part, as kernelPart writes it.
+    const KernelPart = struct {
+        at: i64,
+        vars_in: ?[]const u8 = null,
+        request: ?[]const u8 = null,
+        door: ?[]const u8 = null,
+        method: []const u8,
+        launched: []const []const u8 = &.{},
+        vars: ?[]const u8 = null,
+        end: Value,
+        fuel: u64 = 0,
+        stderr: ?[]const u8 = null,
+    };
+
+    /// The kernel's own part of a step: {at, vars_in?, request?, door?, method, launched, vars?, end,
+    /// fuel, stderr?} — the optional ones only when set.
+    fn kernelPart(a: std.mem.Allocator, k: KernelPart) !Value {
+        var rec = cbor.MapBuilder.init(a);
+        try rec.put("at", cbor.int(k.at));
+        if (k.vars_in) |v| try rec.put("vars_in", cbor.cidv(v));
+        if (k.request) |r| try rec.put("request", cbor.cidv(r));
+        if (k.door) |d| try rec.put("door", cbor.cidv(d));
+        try rec.put("method", cbor.string(k.method));
+        const ls = try a.alloc(Value, k.launched.len);
+        for (k.launched, ls) |c, *x| x.* = cbor.cidv(c);
+        try rec.put("launched", .{ .array = ls });
+        if (k.vars) |v| try rec.put("vars", cbor.cidv(v));
+        try rec.put("end", k.end);
+        try rec.put("fuel", cbor.int(k.fuel));
+        if (k.stderr) |s| try rec.put("stderr", cbor.cidv(s));
+        return rec.value();
     }
 
     /// What the admitting call built for its step (kernel-app stage 4): the call's time and what the step
@@ -1304,16 +1311,9 @@ pub const Runtime = struct {
         try c.put("method", cbor.string(method));
         var end = cbor.MapBuilder.init(a);
         try end.put("continue", c.value());
-        var rec = cbor.MapBuilder.init(a);
-        try rec.put("at", cbor.int(at));
-        if (req) |r| try rec.put("request", cbor.cidv(r));
-        if (adm.door) |d| try rec.put("door", cbor.cidv(d));
-        try rec.put("method", cbor.string("kernel.commit"));
-        try rec.put("launched", .{ .array = &.{} });
-        try rec.put("end", end.value());
-        try rec.put("fuel", cbor.int(0));
+        const rec = try kernelPart(a, .{ .at = at, .request = req, .door = adm.door, .method = "kernel.commit", .end = end.value() });
         // The kernel part's link (it lists no facts: its own facts may link it, M5).
-        const kpart = try rt.store.put(a, rec.value());
+        const kpart = try rt.store.put(a, rec);
         if (row) |r| {
             if (try logm.requestFactName(a, r.key)) |n| {
                 _ = try said.list(n, try rt.store.put(a, logm.requestFact()));
@@ -1330,7 +1330,7 @@ pub const Runtime = struct {
         }
         // Its statements, and the markers of what they set going (withMarkers: the subscriptions
         // they fire; the thread itself is due by this step's own place-0 row).
-        try rt.putStep(a, thread, rec.value(), try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end.value()));
+        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end.value()));
         rt.say("committed → {s} {s}", .{ short(a, thread), method });
         return thread;
     }
@@ -1359,7 +1359,7 @@ pub const Runtime = struct {
         const answer = try cbor.cidOfValue(a, ans);
         const thread = try cbor.cidOfValue(a, try statusOpening(a, store, answer));
         if (try lastStepIn(a, store, thread)) |_| return .{ .thread = thread };
-        const held = (try latestFact(a, store, name)) orelse
+        const held = (try program.latestRecord(a, store, name, null)) orelse
             return .{ .refused = refusal(403, "ERR_NOT_SUBSCRIBED", try std.fmt.allocPrint(a, "{s}: the instance does not follow the transaction", .{name})) };
         const content = (try store.get(a, held)) orelse return error.NotFound;
         const had = chain_status.heldVersion(content, body.vout);
@@ -1400,13 +1400,8 @@ pub const Runtime = struct {
         var said = program.Said.init(a);
         _ = try said.list(s.name, try rt.store.put(a, try chain_status.next(a, s.content, s.body, s.answer)));
         const end = try rt.doneEnd(a, .{ .map = &.{} });
-        var rec = cbor.MapBuilder.init(a);
-        try rec.put("at", cbor.int(at.ms()));
-        try rec.put("method", cbor.string("kernel.chain"));
-        try rec.put("launched", .{ .array = &.{} });
-        try rec.put("end", end);
-        try rec.put("fuel", cbor.int(0));
-        try rt.putStep(a, thread, rec.value(), try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end));
+        const rec = try kernelPart(a, .{ .at = at.ms(), .method = "kernel.chain", .end = end });
+        try rt.putStep(a, thread, rec, try rt.withMarkers(a, thread, null, try saidItems(a, &said, &.{}, thread), &.{}, end));
         rt.say("committed → {s} kernel.chain {s}", .{ short(a, thread), s.name });
         return thread;
     }
@@ -1426,7 +1421,7 @@ pub const Runtime = struct {
         if (txid.len != 32) return error.BadEntry;
         const hex = std.fmt.bytesToHex(txid[0..32].*, .lower);
         const name = try logm.chainTxFactName(a, &hex);
-        if (try latestFact(a, rt.store, name)) |_| return;
+        if (try program.latestRecord(a, rt.store, name, null)) |_| return;
         var m = cbor.MapBuilder.init(a);
         try m.put("txid", cbor.string(try a.dupe(u8, &hex)));
         try m.put("version", tx.get("version") orelse return error.BadEntry);
@@ -1710,13 +1705,13 @@ pub const Runtime = struct {
                 const caller = Value.str(c.get("caller")) orelse "";
                 const callee = Value.str(c.get("callee")) orelse "";
                 const name = Value.str(c.get("name")) orelse "";
-                if (!grants.isParty(caller)) return try std.fmt.allocPrint(a, "calls.caller {s}: an app's name", .{try json.quoted(a, caller)});
-                if (!grants.isParty(callee)) return try std.fmt.allocPrint(a, "calls.callee {s}: an app's name", .{try json.quoted(a, callee)});
+                if (!grants.isAppName(caller)) return try std.fmt.allocPrint(a, "calls.caller {s}: an app's name", .{try json.quoted(a, caller)});
+                if (!grants.isAppName(callee)) return try std.fmt.allocPrint(a, "calls.callee {s}: an app's name", .{try json.quoted(a, callee)});
                 if (!grants.isCallName(name)) return try std.fmt.allocPrint(a, "calls.name: 1 to {d} bytes of UTF-8 with no NUL (\"*\": any name)", .{grants.MAX_NAME});
             } else if (body.get("service")) |c| {
                 const caller = Value.str(c.get("caller")) orelse "";
                 const service = Value.str(c.get("service")) orelse "";
-                if (!grants.isParty(caller)) return try std.fmt.allocPrint(a, "service.caller {s}: an app's name", .{try json.quoted(a, caller)});
+                if (!grants.isAppName(caller)) return try std.fmt.allocPrint(a, "service.caller {s}: an app's name", .{try json.quoted(a, caller)});
                 if (!grants.isService(service)) return try std.fmt.allocPrint(a, "service {s}: not a kernel service ({s})", .{ try json.quoted(a, service), try std.mem.join(a, ", ", &grants.services_known) });
             } else {
                 const role = Value.str(body.get("role")) orelse return try std.fmt.allocPrint(a, "want {{op: add|remove, role, principal}}", .{});
@@ -2026,9 +2021,8 @@ pub const Runtime = struct {
     /// Kernel-app fuel stage: the fuel compiler the instance declares — its newest `kernel/fuel`
     /// (`pending`: a step's own statements first) — or null: none declared.
     pub fn fuelCompiler(a: std.mem.Allocator, store: Store, pending: ?program.Pending) !?[]const u8 {
-        const rows = try program.eventsRows(a, store, .{ .name = logm.FUEL_FACT, .latest = true }, pending);
-        if (rows.len == 0) return null;
-        const v = (try store.get(a, rows[rows.len - 1].record)) orelse return error.NotFound;
+        const c = (try program.latestRecord(a, store, logm.FUEL_FACT, pending)) orelse return null;
+        const v = (try store.get(a, c)) orelse return error.NotFound;
         return logm.compilerOf(v) orelse error.BadFuelFact;
     }
 
@@ -2455,22 +2449,21 @@ pub const Runtime = struct {
             const drop = rt.peers.chain_drop orelse return error.ChainFault;
             try drop(rt.peers.ctx);
         }
-        var rec = cbor.MapBuilder.init(a);
-        try rec.put("at", cbor.int(time.ms()));
-        if (vars_in) |v| try rec.put("vars_in", cbor.cidv(v));
-        if (carried.request) |r| try rec.put("request", cbor.cidv(r));
-        if (carried.door) |d| try rec.put("door", cbor.cidv(d));
-        try rec.put("method", cbor.string(method));
-        const ls = try a.alloc(Value, ran.launched.len);
-        for (ran.launched, ls) |c, *x| x.* = cbor.cidv(c);
-        try rec.put("launched", .{ .array = ls });
-        if (ran.vars) |v| try rec.put("vars", cbor.cidv(v));
-        try rec.put("end", ran.end);
-        try rec.put("fuel", cbor.int(@as(i64, @intCast(ran.fuel))));
-        if (ran.stderr) |s| try rec.put("stderr", cbor.cidv(s));
+        const rec = try kernelPart(a, .{
+            .at = time.ms(),
+            .vars_in = vars_in,
+            .request = carried.request,
+            .door = carried.door,
+            .method = method,
+            .launched = ran.launched,
+            .vars = ran.vars,
+            .end = ran.end,
+            .fuel = ran.fuel,
+            .stderr = ran.stderr,
+        });
         // Kernel-app stage 3: what the step sets going is stated, not run here — each thread it
         // creates or makes due is named among its facts (markers), and runs by its own call.
-        try rt.putStep(a, t, rec.value(), try rt.withMarkers(a, t, before, ran.stated, ran.launched, ran.end));
+        try rt.putStep(a, t, rec, try rt.withMarkers(a, t, before, ran.stated, ran.launched, ran.end));
     }
 
     /// 0.8.0: a step's log line is a summary, bounded by construction: each list (stated, launched,
@@ -3014,7 +3007,7 @@ pub const Runtime = struct {
     /// The lookup over the tables as they stand (the store's state as the call reads it).
     pub fn installedIn(a: std.mem.Allocator, store: Store, c: []const u8, record: Value) !Install {
         const app = Value.str(record.get("app")) orelse return .none;
-        const ar = (try appRecord(a, store, app)) orelse return .none;
+        const ar = (try onm.appRecord(a, store, app)) orelse return .none;
         return if (mapHasCid(ar.get("programs"), c)) .app else .none;
     }
 

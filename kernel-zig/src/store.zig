@@ -6,6 +6,7 @@ const std = @import("std");
 const cbor = @import("cbor");
 /// The name every step is stated under (log.zig STEP_FACT).
 const STEP_FACT = @import("log.zig").STEP_FACT;
+const Index = @import("index.zig").Index;
 const Value = cbor.Value;
 
 /// A fact's version: the tick of the step that stated it (the store gives each step the next one
@@ -64,23 +65,11 @@ pub const SourceRow = struct { name: []u8, version: []u8, cid: []u8, record: []u
 /// One indexed event: its name, its version, its record's CID.
 pub const EventRow = struct { name: []u8, version: Version, record: []u8 };
 
-pub const VTable = struct {
-    bytes: *const fn (ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8,
-    has: *const fn (ctx: *anyopaque, cid: []const u8) anyerror!bool,
-    putBlock: *const fn (ctx: *anyopaque, cid: []const u8, bytes: []const u8) anyerror!void,
-    /// 0.5.0: the event index read (index.zig `events`), newest last.
-    events: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror![]EventRow,
-    /// The chain slice: the event index read of another source (`q.source`), in key order (name, then
-    /// version); null: no such source.
-    sourceEvents: *const fn (ctx: *anyopaque, a: std.mem.Allocator, q: EventsQuery) anyerror!?[]SourceRow,
-};
-
 pub const Store = struct {
-    ctx: *anyopaque,
-    vt: *const VTable,
+    ix: *Index,
 
     pub fn bytes(s: Store, a: std.mem.Allocator, cid: []const u8) !?[]u8 {
-        return s.vt.bytes(s.ctx, a, cid);
+        return s.ix.backend.vt.get(s.ix.backend.ctx, a, cid);
     }
     /// The decoded record, or null if absent. A block that is not dag-cbor fails.
     pub fn get(s: Store, a: std.mem.Allocator, cid: []const u8) !?Value {
@@ -92,10 +81,11 @@ pub const Store = struct {
         return s.get(a, cid) catch null;
     }
     pub fn has(s: Store, cid: []const u8) !bool {
-        return s.vt.has(s.ctx, cid);
+        return s.ix.backend.vt.has(s.ix.backend.ctx, cid);
     }
+    /// A block into the host's buffer of the call: it lands with the call's step, or not at all.
     pub fn putBlock(s: Store, cid: []const u8, b: []const u8) !void {
-        return s.vt.putBlock(s.ctx, cid, b);
+        return s.ix.backend.vt.put(s.ix.backend.ctx, cid, b);
     }
     pub fn put(s: Store, a: std.mem.Allocator, v: Value) ![]u8 {
         const blk = try cbor.block(a, v);
@@ -116,10 +106,14 @@ pub const Store = struct {
         if (rows.len == 0) return null;
         return rows[0].record;
     }
+    /// The event index read (index.zig `eventsRead`), newest last.
     pub fn events(s: Store, a: std.mem.Allocator, q: EventsQuery) ![]EventRow {
-        return s.vt.events(s.ctx, a, q);
+        return s.ix.eventsRead(a, q);
     }
+    /// The chain slice: the event index read of another source (`q.source`), in key order (name, then
+    /// version); null: no such source.
     pub fn sourceEvents(s: Store, a: std.mem.Allocator, q: EventsQuery) !?[]SourceRow {
-        return s.vt.sourceEvents(s.ctx, a, q);
+        const b = (try s.ix.backend.vt.source(s.ix.backend.ctx, a, q.source orelse return error.NoSource)) orelse return null;
+        return try Index.sourceRead(a, b, q);
     }
 };

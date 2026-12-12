@@ -293,7 +293,7 @@ fn sameRows(want: []const storem.EventRow, got: []const storem.EventRow) !void {
     for (want, got) |w, g| {
         try std.testing.expectEqualStrings(w.name, g.name);
         try std.testing.expectEqualSlices(u8, w.record, g.record);
-        try std.testing.expectEqual(std.math.Order.eq, program.versionOrder(w.version, g.version));
+        try std.testing.expectEqual(std.math.Order.eq, w.version.order(g.version));
     }
 }
 

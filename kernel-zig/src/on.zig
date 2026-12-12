@@ -75,8 +75,7 @@ pub fn subscribersWith(a: std.mem.Allocator, s: Store, name: []const u8, pending
 /// step's own first; none: off) says. Whether it changed.
 pub fn set(a: std.mem.Allocator, s: Store, said: *program.Said, name: []const u8, app: []const u8, role: []const u8, func: []const u8, on: bool) !bool {
     const n = try logm.onFactName(a, name, app, role, func);
-    const rows = try program.eventsRows(a, s, .{ .name = n, .latest = true }, said.pending());
-    const now = if (rows.len == 0) false else try isOn(a, s, rows[rows.len - 1].record);
+    const now = if (try program.latestRecord(a, s, n, said.pending())) |c| try isOn(a, s, c) else false;
     if (now == on) return false;
     var m = cbor.MapBuilder.init(a);
     try m.put("on", .{ .bool = on });
@@ -105,14 +104,19 @@ pub fn handlerOf(a: std.mem.Allocator, h: []const u8, app: []const u8, programs:
     return .{ .ok = .{ .role = role, .func = func } };
 }
 
-/// The app record's `programs` map (`<app>/app`), or null when the app has no record.
-pub fn programsOf(a: std.mem.Allocator, s: Store, app: []const u8) !?Value {
+/// The app record at `<app>/app`, or null.
+pub fn appRecord(a: std.mem.Allocator, s: Store, app: []const u8) !?Value {
     const head = try std.fmt.allocPrint(a, "{s}/app", .{app});
     if (!heads.isHeadName(head)) return null;
     const root = (try heads.latest(a, s, null, head)) orelse return null;
-    const ar = s.getOpt(a, root) orelse return null;
-    if (!std.mem.eql(u8, Value.str(ar.get("kind")) orelse "", "app")) return null;
-    return ar.get("programs");
+    const v = s.getOpt(a, root) orelse return null;
+    if (!std.mem.eql(u8, Value.str(v.get("kind")) orelse "", "app")) return null;
+    return v;
+}
+
+/// The app record's `programs` map (`<app>/app`), or null when the app has no record.
+pub fn programsOf(a: std.mem.Allocator, s: Store, app: []const u8) !?Value {
+    return (try appRecord(a, s, app) orelse return null).get("programs");
 }
 
 test "a subscription's name: every part hex, read back whole — a `/`, a dot, a space or a NUL in a part, an empty app; a name not of the shape is error.BadIndex" {

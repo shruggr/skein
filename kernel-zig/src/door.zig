@@ -172,9 +172,10 @@ pub const MESSAGE_KEY_ID = "send";
 /// its answer or the host's failure text.
 pub const AnswerSigner = struct {
     ctx: *anyopaque,
-    call: *const fn (ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!SignAnswer,
+    call: *const fn (ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!PeerAnswer,
 };
-pub const SignAnswer = union(enum) { answer: []const u8, failed: []const u8 };
+/// A peer's answer (`brc104.sign`, `chain.check`): the dag-cbor bytes, or the text it failed with.
+pub const PeerAnswer = union(enum) { answer: []const u8, failed: []const u8 };
 
 /// Whether a request record's signature is brc104's (its answer is signed: answerSignature).
 pub fn isBrc104(rec: Value) bool {

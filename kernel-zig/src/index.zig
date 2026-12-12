@@ -342,48 +342,12 @@ pub const Index = struct {
     // ------------------------------------------------------------ the Store
 
     pub fn store(ix: *Index) storem.Store {
-        return .{ .ctx = ix, .vt = &vtable };
-    }
-
-    const vtable = storem.VTable{
-        .bytes = bytesFn,
-        .has = hasFn,
-        .putBlock = putBlockFn,
-        .events = eventsFn,
-        .sourceEvents = sourceEventsFn,
-    };
-
-    fn eventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror![]storem.EventRow {
-        return self(ctx).eventsRead(a, q);
-    }
-
-    fn sourceEventsFn(ctx: *anyopaque, a: std.mem.Allocator, q: storem.EventsQuery) anyerror!?[]storem.SourceRow {
-        const ix = self(ctx);
-        const b = (try ix.backend.vt.source(ix.backend.ctx, a, q.source orelse return error.NoSource)) orelse return null;
-        return try sourceRead(a, b, q);
-    }
-
-    fn self(ctx: *anyopaque) *Index {
-        return @ptrCast(@alignCast(ctx));
+        return .{ .ix = ix };
     }
 
     /// Scratch for one read (reset after it).
     fn scratch(ix: *Index) std.mem.Allocator {
         return ix.arena.allocator();
-    }
-
-    fn bytesFn(ctx: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]u8 {
-        const ix = self(ctx);
-        return ix.backend.vt.get(ix.backend.ctx, a, cid);
-    }
-    fn hasFn(ctx: *anyopaque, cid: []const u8) anyerror!bool {
-        const ix = self(ctx);
-        return ix.backend.vt.has(ix.backend.ctx, cid);
-    }
-    /// A block into the host's buffer of the call: it lands with the call's step, or not at all.
-    fn putBlockFn(ctx: *anyopaque, cid: []const u8, b: []const u8) anyerror!void {
-        const ix = self(ctx);
-        return ix.backend.vt.put(ix.backend.ctx, cid, b);
     }
 
     // ------------------------------------------------------------ reading it all (dump)

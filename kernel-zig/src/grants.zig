@@ -72,11 +72,7 @@ pub const services_known = [_][]const u8{ SIGNER, CHAIN };
 /// Whether `s` names a caller or callee: an app's name — the manifest's name grammar:
 /// [a-z0-9][a-z0-9._-]*. (Roles keep `isName`, with no dot: a role is
 /// `<app>.<role>`.) A grant's name holds a party whole; nothing splits it.
-pub fn isParty(s: []const u8) bool {
-    return isAppName(s);
-}
-
-fn isAppName(s: []const u8) bool {
+pub fn isAppName(s: []const u8) bool {
     if (s.len == 0) return false;
     if (!std.ascii.isLower(s[0]) and !std.ascii.isDigit(s[0])) return false;
     for (s) |c| if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '.' or c == '_' or c == '-')) return false;
@@ -98,9 +94,8 @@ pub fn isService(s: []const u8) bool {
 
 /// What a grant's latest statement says (the step's own first: `pending`), or null: none stated.
 fn heldAt(a: std.mem.Allocator, s: Store, pending: ?program.Pending, name: []const u8) !?bool {
-    const rows = try program.eventsRows(a, s, .{ .name = name, .latest = true }, pending);
-    if (rows.len == 0) return null;
-    return try heldOf(a, s, rows[rows.len - 1].record);
+    const c = (try program.latestRecord(a, s, name, pending)) orelse return null;
+    return try heldOf(a, s, c);
 }
 
 fn heldOf(a: std.mem.Allocator, s: Store, c: []const u8) !bool {
@@ -180,8 +175,8 @@ pub fn keyOf(a: std.mem.Allocator, v: ?Value) ?[]const u8 {
 test "the names a grant may take: roles, parties, call names, services" {
     try std.testing.expect(isGrantable("root") and isGrantable("amm.admin"));
     try std.testing.expect(!isGrantable("user") and !isGrantable("anyone") and !isGrantable("admin"));
-    try std.testing.expect(isParty("amm") and !isParty("genesis:frontdoor") and !isParty("Amm"));
-    try std.testing.expect(isParty("foo.bar") and isParty("wire-probe") and !isParty("foo bar") and !isParty(".foo"));
+    try std.testing.expect(isAppName("amm") and !isAppName("genesis:frontdoor") and !isAppName("Amm"));
+    try std.testing.expect(isAppName("foo.bar") and isAppName("wire-probe") and !isAppName("foo bar") and !isAppName(".foo"));
     try std.testing.expect(isCallName("1/amm pool") and !isCallName("") and !isCallName("a\x00b"));
     try std.testing.expect(isService("signer") and isService("chain") and !isService("http") and !isService("facts"));
 }

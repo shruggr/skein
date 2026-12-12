@@ -52,6 +52,7 @@ const runner = @import("runner.zig");
 const scheduler = @import("scheduler.zig");
 const engine_host = @import("engine_host.zig");
 const WasmStore = @import("wasm_store.zig").WasmStore;
+const PeerAnswer = @import("door.zig").PeerAnswer;
 const Value = cbor.Value;
 
 const gpa = std.heap.wasm_allocator;
@@ -211,10 +212,10 @@ fn pWallet(_: *anyopaque, a: std.mem.Allocator, fr: []const u8) anyerror![]u8 {
     return @constCast(Value.bytesOf(r) orelse return error.BadAnswer);
 }
 
-/// The chain's one host function, `chain.check` (scheduler.zig chainSubmit): the request's dag-cbor
-/// in, the answer's out; a host failure's text is carried (the caller names it).
-fn pChainCheck(_: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!scheduler.PeerAnswer {
-    const n = peer.request("chain.check", 11, req.ptr, req.len);
+/// A peer request whose answer is dag-cbor bytes: the request's dag-cbor in, the answer's out; a host
+/// failure's text is carried (the caller names it).
+fn peerCall(a: std.mem.Allocator, op: []const u8, req: []const u8) !PeerAnswer {
+    const n = peer.request(op.ptr, op.len, req.ptr, req.len);
     const len: usize = @intCast(if (n < 0) -(n + 1) else n);
     const out = try a.alloc(u8, len);
     if (len > 0) peer.take(out.ptr);
@@ -222,16 +223,15 @@ fn pChainCheck(_: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!sc
     return .{ .answer = out };
 }
 
+/// The chain's one host function, `chain.check` (scheduler.zig chainSubmit).
+fn pChainCheck(_: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!PeerAnswer {
+    return peerCall(a, "chain.check", req);
+}
+
 /// plan-ka-brc104: the brc104 answer's signer, `brc104.sign` (door.zig answerSignature): the
-/// answer's dag-cbor in, the signature's out; a host failure's text is carried (the answer then
-/// stands unsigned).
-fn pBrc104(_: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!@import("door.zig").SignAnswer {
-    const n = peer.request("brc104.sign", 11, req.ptr, req.len);
-    const len: usize = @intCast(if (n < 0) -(n + 1) else n);
-    const out = try a.alloc(u8, len);
-    if (len > 0) peer.take(out.ptr);
-    if (n < 0) return .{ .failed = out };
-    return .{ .answer = out };
+/// answer's dag-cbor in, the signature's out (a host failure: the answer then stands unsigned).
+fn pBrc104(_: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!PeerAnswer {
+    return peerCall(a, "brc104.sign", req);
 }
 
 /// plan-ka-chain 8 (M-15): the step running made chain calls and ends failed — the host drops the

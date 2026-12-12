@@ -170,7 +170,7 @@ pub fn takenFactName(a: std.mem.Allocator, source: []const u8, fact: []const u8,
 /// `kernel/grant/<role>/<key, hex>` — the key holds the role; `kernel/call/<caller>/<callee>/<name,
 /// hex>` — the caller may call the callee under the name ("*", hex `2a`: any name);
 /// `kernel/service/<caller>/<service>` — the caller holds the kernel service. A role, a caller, a
-/// callee and a service are restricted names (grants.isGrantable, isParty, isService): as they are.
+/// callee and a service are restricted names (grants.isGrantable, isAppName, isService): as they are.
 pub const GRANT_FACTS = "kernel/grant/";
 pub const CALL_FACTS = "kernel/call/";
 pub const SERVICE_FACTS = "kernel/service/";
@@ -592,9 +592,9 @@ pub fn isGenesis(x: ?Value) bool {
     if (g.get("calls")) |cs| {
         if (cs != .map) return false;
         for (cs.map) |byc| {
-            if (!grants.isParty(byc.key) or byc.value != .map) return false;
+            if (!grants.isAppName(byc.key) or byc.value != .map) return false;
             for (byc.value.map) |byt| {
-                if (!grants.isParty(byt.key)) return false;
+                if (!grants.isAppName(byt.key)) return false;
                 if (Value.str(byt.value)) |any| {
                     if (!std.mem.eql(u8, any, grants.ANY)) return false;
                 } else if (byt.value == .array) {
@@ -606,7 +606,7 @@ pub fn isGenesis(x: ?Value) bool {
     if (g.get("services")) |sv| {
         if (sv != .map) return false;
         for (sv.map) |e| {
-            if (!grants.isParty(e.key) or e.value != .array) return false;
+            if (!grants.isAppName(e.key) or e.value != .array) return false;
             for (e.value.array) |svc| if (!grants.isService(Value.str(svc) orelse return false)) return false;
         }
     }

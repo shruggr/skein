@@ -42,9 +42,7 @@ pub fn ownerOf(name: []const u8) []const u8 {
 /// What the head `name` names now — LATEST(`kernel/head/<name>`), a step's own statements first
 /// (`pending`) — or null: it never moved.
 pub fn latest(a: std.mem.Allocator, s: Store, pending: ?program.Pending, name: []const u8) !?[]const u8 {
-    const rows = try program.eventsRows(a, s, .{ .name = try logm.headFactName(a, name), .latest = true }, pending);
-    if (rows.len == 0) return null;
-    return rows[rows.len - 1].record;
+    return program.latestRecord(a, s, try logm.headFactName(a, name), pending);
 }
 
 /// A head moved by a step: `kernel/head/<name>` → `to` listed in the step's `said`, when that changes
@@ -68,8 +66,7 @@ pub fn install(a: std.mem.Allocator, s: Store, said: *program.Said, name: []cons
     if (!try set(a, s, said, name, record)) return .{ .changed = false };
     if (!std.mem.eql(u8, name, logm.KERNEL_APP)) return .{ .changed = true };
     const code = (try kernelCode(a, s, record)) orelse return .{ .changed = true };
-    const rows = try program.eventsRows(a, s, .{ .name = logm.CODE_FACT, .latest = true }, said.pending());
-    if (rows.len > 0) if (try s.get(a, rows[rows.len - 1].record)) |v| if (logm.codeOf(v)) |now|
+    if (try program.latestRecord(a, s, logm.CODE_FACT, said.pending())) |c| if (try s.get(a, c)) |v| if (logm.codeOf(v)) |now|
         if (std.mem.eql(u8, now, code)) return .{ .changed = true };
     _ = try said.list(logm.CODE_FACT, try s.put(a, try logm.codeFact(a, code)));
     return .{ .changed = true, .code = code };

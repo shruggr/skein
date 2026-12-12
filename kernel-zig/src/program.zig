@@ -149,16 +149,11 @@ pub const Host = struct {
 
 pub const EVENTS_WANT = "facts: want {name: <a name> | prefix: <a name prefix>, after?: {tick, i}, limit?: <n > 0>, latest?: bool, source?: <a handle | \"chain\">} (with a source, after: <a version: bytes>)";
 
+pub const EventsQueryOf = union(enum) { ok: storem.EventsQuery, bad: []const u8 };
+
 /// The read's query (0.5.0) from its dag-cbor, or why it is not one.
 pub fn eventsQueryOf(a: std.mem.Allocator, bytes: []const u8) !EventsQueryOf {
     const q = cbor.decode(a, bytes) catch return .{ .bad = "facts: the query is not dag-cbor" };
-    return eventsQueryOfValue(q);
-}
-
-pub const EventsQueryOf = union(enum) { ok: storem.EventsQuery, bad: []const u8 };
-
-/// WP-K4: the same, from the query as a value (the host's `events` op).
-pub fn eventsQueryOfValue(q: Value) EventsQueryOf {
     if (q != .map) return .{ .bad = EVENTS_WANT };
     const name = Value.str(q.get("name"));
     const prefix = Value.str(q.get("prefix"));
@@ -241,15 +236,19 @@ pub const Said = struct {
     }
 };
 
-/// The order of the event index (index.zig versionKey: tick ‖ i).
-pub fn versionOrder(x: storem.Version, y: storem.Version) std.math.Order {
-    return x.order(y);
-}
 
 /// 0.8.0: the event index read as it will stand once the running step's update is written: the
 /// index's rows and the step's own pending facts, one ordering (the version), `after`, `latest`
 /// (the last per name by version) and `limit` (the first, after the merge) applied to both alike.
 /// No pending fact matching: exactly the index's answer.
+/// The record the latest statement of `name` links (its content's CID; the step's own statements
+/// first: `pending`), or null: none.
+pub fn latestRecord(a: std.mem.Allocator, s: storem.Store, name: []const u8, pending: ?Pending) !?[]const u8 {
+    const rows = try eventsRows(a, s, .{ .name = name, .latest = true }, pending);
+    if (rows.len == 0) return null;
+    return rows[rows.len - 1].record;
+}
+
 pub fn eventsRows(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, pending: ?Pending) ![]storem.EventRow {
     const pd = pending orelse return s.events(a, q);
     // The step's own facts the query takes, in `i` order (so in version order: this step's).
@@ -257,7 +256,7 @@ pub fn eventsRows(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, 
     const take = struct {
         fn f(out: *std.array_list.Managed(storem.EventRow), _: Pending, qq: storem.EventsQuery, x: PendingFact) !void {
             const version = storem.Version{ .tick = storem.Version.this_step, .i = x.i };
-            if (qq.after) |af| if (versionOrder(version, af) != .gt) return;
+            if (qq.after) |af| if (version.order(af) != .gt) return;
             try out.append(.{ .name = @constCast(x.name), .version = version, .record = @constCast(x.record) });
         }
     }.f;
@@ -305,7 +304,7 @@ pub fn eventsRows(a: std.mem.Allocator, s: storem.Store, q: storem.EventsQuery, 
     var ci: usize = 0;
     var pi: usize = 0;
     while (ci < committed.len or pi < mine.items.len) {
-        if (pi >= mine.items.len or (ci < committed.len and versionOrder(committed[ci].version, mine.items[pi].version) == .lt)) {
+        if (pi >= mine.items.len or (ci < committed.len and committed[ci].version.order(mine.items[pi].version) == .lt)) {
             all.appendAssumeCapacity(committed[ci]);
             ci += 1;
         } else {
