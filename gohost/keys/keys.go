@@ -1,8 +1,10 @@
 // Package keys is the host's key work (step1-plan.md WP-H4, wp/H4-plan.md). The kernel holds no
 // keys: when it needs key work it asks the host directly, mid-call (Call: the seven ProtoWallet
 // calls) — its door's, for a BRC-104 sender's key as derived for the instance (it verifies the
-// signature itself), and a signing thread's one step (design 6, kernel-app stage 8: the wallet as
-// host calls). The request is a BRC-100 wallet wire frame and the answer its result frame. That
+// signature itself), the BRC-104 handshake's step (`kernel.session`: its signature), and a signing
+// thread's one step (design 6, kernel-app stage 8: the wallet as host calls). A signed answer to a
+// BRC-104 request is the host's signer (gohost/auth Signer → Answer), asked by the thread's ending
+// step. The request is a BRC-100 wallet wire frame and the answer its result frame. That
 // wallet is skein's signer (gohost/signer, plan-ka-signer): a wasm module handed the instance's key
 // for one call, its encrypt taking its number from the asking kernel's draw. This package only picks
 // the instance's key (go-sdk derives it), keeps the derived keys in a bounded cache, and hands the
@@ -28,8 +30,7 @@
 // A host service that needs a go-sdk wallet object for go-sdk's own code takes the instance's from
 // Wallet (a ProtoWallet over the instance's key); the kernel's calls never go there.
 //
-// Not here: BRC-103/104
-// handshakes and sessions, reading settings, the dag-cbor wrap of the kernel's `wallet` request
+// Not here: BRC-104 sessions (the instance's facts), reading settings, the dag-cbor wrap of the kernel's `wallet` request
 // (the engine's import), and the gate on a program's call codes (the kernel's `sign_calls`).
 package keys
 
@@ -198,9 +199,9 @@ func (k *Keys) Call(_ context.Context, handle string, frame []byte, draw func(n 
 	return k.sg.Answer(key, frame, draw, k.peer)
 }
 
-// Answer: the BRC-103/104 module's frames for the instance (auth.Wallet): Call with no kernel to
-// draw from (the module asks getPublicKey and createSignature only; an encrypt would answer the
-// signer's error frame).
+// Answer: the BRC-104 module's frames for the instance (auth.Wallet; its `reply`, asked by the
+// kernel's `brc104.sign` in a thread's ending step): Call with no kernel to draw from (the module asks
+// getPublicKey and createSignature only; an encrypt would answer the signer's error frame).
 func (k *Keys) Answer(ctx context.Context, handle string, frame []byte) ([]byte, error) {
 	return k.Call(ctx, handle, frame, nil)
 }

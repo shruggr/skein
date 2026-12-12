@@ -22,7 +22,15 @@ A new design in place of the released line; it does not read the released stores
   (`sk.Passed.of`). A status taken is kept as links (the transaction, the chain's status record and
   what it links, each once by the chain area's CIDs), never as the answer; the follow fact's `last`
   links the chain's status record.
-- Store format 32.
+- Store format 33. A home made at an earlier format is not read; it is made again.
+- BRC-104 sessions are the instance's facts. The handshake is the image's row `POST
+  /.well-known/auth` → `kernel.session` (one step; its nonce the SHA-384 of the stored request record;
+  it states `kernel/session/<hex>` `{nonce, peer, peer_nonce}`); the door admits a brc104 request only
+  on such a fact (`401 ERR_SESSION`). The host keeps no sessions: its session table, the front's
+  handshake intercept, its session gate and signing writer, and the flags `-max-sessions`,
+  `-max-sessions-per-instance` and `-session-idle` are gone. Every refusal and a read's answer are
+  plain; only a handled thread's answer is signed, by its ending step. The host instance's
+  `/host/instances` and `/host/roots/` are request rows (a signed client gets a signed answer).
 - One native Go host, `skein` (`gohost/`), with a host instance that makes, stops, starts and removes
   instances, and a chain instance.
 - Docs rewritten: MODEL.md, APPS.md, HOST.md (new), CHAIN.md, the README and the image READMEs.

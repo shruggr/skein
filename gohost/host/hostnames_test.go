@@ -10,7 +10,6 @@ import (
 	"sync"
 	"testing"
 
-	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
@@ -37,10 +36,11 @@ func TestHostNameTable(t *testing.T) {
 				t.Fatalf("InstanceOf(%q): %q %d %v", host, h, base, ok)
 			}
 		}
-		// Signed, at each name: go-sdk's authhttp shakes hands at that origin; both commits are app's.
+		// Signed, at each name: go-sdk's authhttp shakes hands at that origin; both handshakes and both
+		// commits are app's.
 		k, _ := ec.NewPrivateKey()
 		w, _ := wallet.NewCompletedProtoWallet(k)
-		c := &client{key: k, af: authhttp.New(w, authhttp.WithHttpClientTransport(dialer(v.h.Addr().String())), authhttp.WithoutLogging())}
+		c := newClient(k, w, dialer(v.h.Addr().String()))
 		before := len(v.logged("app"))
 		for _, host := range []string{"id", "app"} {
 			if r := c.fetch(t, "POST", v.at(host, "/ping"), "application/octet-stream", []byte(host)); r.status != 200 {
@@ -51,8 +51,8 @@ func TestHostNameTable(t *testing.T) {
 				t.Fatalf("at %s: door %v", host, d)
 			}
 		}
-		if n := len(v.logged("app")) - before; n != 2 {
-			t.Fatalf("app logged %d requests, want 2", n)
+		if n := len(v.logged("app")) - before; n != 4 {
+			t.Fatalf("app logged %d requests, want 4 (a handshake and a /ping at each name)", n)
 		}
 	})
 	for _, names := range []map[string]string{{"": "app"}, {"id.localhost": ""}, {"Id.Localhost": "a", "id.localhost.:8080": "b"}} {
@@ -112,7 +112,7 @@ func corsReadable(t testing.TB, h http.Header, names ...string) {
 }
 
 // H2: CORS on the host. A preflight (at the table's name, to the handshake and to an app route) gets
-// 204 and the headers, and reaches nothing: the log is unchanged and no session is made. A
+// 204 and the headers, and reaches nothing: the log is unchanged (no session fact is stated). A
 // cross-origin signed request (go-sdk's authhttp, an Origin header on every request): the
 // handshake's answer and the signed answer are readable by script at that origin, every header the
 // stock AuthFetch reads exposed (SDK SimplifiedFetchTransport.js:155-166, 208, 250-256); an unsigned
@@ -135,13 +135,13 @@ func TestCORSHost(t *testing.T) {
 				}
 			}
 		}
-		if v.tipOf("app") != tip || v.h.Sessions().Len() != 0 {
-			t.Fatal("a preflight reached the kernel or the session gate")
+		if v.tipOf("app") != tip {
+			t.Fatal("a preflight reached the kernel")
 		}
 		k, _ := ec.NewPrivateKey()
 		w, _ := wallet.NewCompletedProtoWallet(k)
 		tr := &wireAll{origin: "https://accounts.localhost", got: map[string]http.Header{}, base: dialer(v.h.Addr().String())}
-		c := &client{key: k, af: authhttp.New(w, authhttp.WithHttpClientTransport(tr), authhttp.WithoutLogging())}
+		c := newClient(k, w, tr)
 		if r := c.fetch(t, "POST", v.at("id", "/ping"), "application/json", []byte(`{"a":1}`)); r.status != 200 {
 			t.Fatalf("cross-origin signed: %s", r)
 		}

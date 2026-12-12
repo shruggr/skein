@@ -108,12 +108,12 @@ func (f *Front) Stopping() { f.ws.end() }
 // await: a committed request whose thread is waiting: its waiter, then its answer read; an answer →
 // written; else the wait for the thread's next step (and its answer read again), AnswerWait in all at
 // most, then 202 naming the thread. ctx: the request's; client: the carrier's own.
-func (f *Front) await(ctx, client context.Context, w http.ResponseWriter, h string, thread cid.Cid) {
+func (f *Front) await(ctx, client context.Context, w http.ResponseWriter, h string, thread cid.Cid, brc104 bool) {
 	timer := time.NewTimer(f.o.AnswerWait)
 	defer timer.Stop()
 	for {
 		k, ch := f.ws.add(h, thread)
-		if f.answered(ctx, client, w, h, thread) {
+		if f.answered(ctx, client, w, h, thread, brc104) {
 			f.ws.remove(k, ch)
 			return
 		}
@@ -137,7 +137,7 @@ func (f *Front) await(ctx, client context.Context, w http.ResponseWriter, h stri
 // answered: the thread's newest step read on a store view (store.ThreadStep): ended with a client's
 // answer → that answer written, and true. False: not ended yet, nothing written. A failed read is
 // answered (true).
-func (f *Front) answered(ctx, client context.Context, w http.ResponseWriter, h string, thread cid.Cid) bool {
+func (f *Front) answered(ctx, client context.Context, w http.ResponseWriter, h string, thread cid.Cid, brc104 bool) bool {
 	var ans map[string]any
 	err := f.o.Pool.View(ctx, h, func(v store.View) error {
 		st, ok, err := store.ThreadStep(v, thread)
@@ -159,7 +159,7 @@ func (f *Front) answered(ctx, client context.Context, w http.ResponseWriter, h s
 		return true
 	}
 	if ans != nil {
-		f.writeAnswer(w, ans)
+		f.writeAnswer(w, ans, brc104)
 		return true
 	}
 	return false

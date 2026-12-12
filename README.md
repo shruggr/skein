@@ -216,7 +216,8 @@ Tools: `mise install` (Zig 0.16.0, Go 1.27.2, from `mise.toml`).
 
 - `kernel-zig/`: the kernel, Zig, built for wasm32; its tests run natively over wasmtime.
 - `gohost/`: skein's host, Go. `cmd/skein` is the binary; HOST.md part 2 sorts the packages.
-- `images/default/`: the default image: root's kernel operations and the claim row, no apps.
+- `images/default/`: the default image: root's kernel operations, the claim row and the BRC-104
+  handshake row, no apps.
 - `docs/`: these docs.
 - `scripts/`: `wasmtime-c-api.sh`, `sdk-local.sh`.
 - `programs/test/`, `extras/`: programs and runners kept from the released line; not built here.

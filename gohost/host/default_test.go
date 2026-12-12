@@ -6,7 +6,6 @@ import (
 	"net"
 	"testing"
 
-	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
@@ -83,7 +82,7 @@ func TestDefaultInstance(t *testing.T) {
 		// its principal) and logged.
 		k, _ := ec.NewPrivateKey()
 		w, _ := wallet.NewCompletedProtoWallet(k)
-		c := &client{key: k, af: authhttp.New(w, authhttp.WithHttpClientTransport(dialer(v.h.Addr().String())), authhttp.WithoutLogging())}
+		c := newClient(k, w, dialer(v.h.Addr().String()))
 		if r := c.fetch(t, "POST", "http://"+bare+"/ping", "application/octet-stream", []byte("root")); r.status != 200 {
 			t.Fatalf("signed at the bare origin: %s", r)
 		}

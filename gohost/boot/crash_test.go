@@ -60,7 +60,7 @@ func TestCrash(t *testing.T) {
 			if c.made {
 				// the host program starts it: its due service told what it owes
 				dueAll(t, p, "ov1")
-				if n := rows(t, p, "ov1"); n != 20 {
+				if n := rows(t, p, "ov1"); n != 21 {
 					t.Errorf("%d rows", n)
 				}
 				if _, err := m.Create(bg, "ov1", l.ov); !errors.Is(err, ErrExists) {
@@ -71,7 +71,7 @@ func TestCrash(t *testing.T) {
 			if _, err := m.Create(bg, "ov1", l.ov); err != nil {
 				t.Fatal(err)
 			}
-			if n := rows(t, p, "ov1"); n != 20 {
+			if n := rows(t, p, "ov1"); n != 21 {
 				t.Errorf("%d rows", n)
 			}
 		})

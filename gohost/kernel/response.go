@@ -16,7 +16,8 @@ type Response struct {
 	Headers map[string]any
 	Body    []byte
 	// Signature: the answer's brc104 signature part, made by the host's signer through the kernel's
-	// call (plan-ka-brc104 3.1): {scheme, version, identityKey, nonce, requestId, signature}; nil: none.
+	// call (plan-ka-brc104 3.1) in a thread's ending step: {scheme, version, identityKey, nonce,
+	// yourNonce, requestId, signature}; nil: none (a refusal, a read's answer, an unsigned request).
 	Signature map[string]any
 }
 

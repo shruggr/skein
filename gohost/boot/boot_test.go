@@ -58,7 +58,7 @@ func TestTxstatusAndOverlay(t *testing.T) {
 			if n := sp.count(sp.writers, tsHandle); n != 3 {
 				t.Errorf("ts: %d writers of the set", n)
 			}
-			if n := rows(t, p, tsHandle); n != 14 { // the default image's 5 and txstatus's 9
+			if n := rows(t, p, tsHandle); n != 15 { // the default image's 6 and txstatus's 9
 				t.Errorf("ts: %d rows", n)
 			}
 			ov, err := m.Create(bg, "ov1", l.ov)
@@ -68,7 +68,7 @@ func TestTxstatusAndOverlay(t *testing.T) {
 			if strings.Join(ov.Apps, ",") != "kernel,overlay" {
 				t.Fatalf("%+v", ov)
 			}
-			if n := rows(t, p, "ov1"); n != 20 {
+			if n := rows(t, p, "ov1"); n != 21 {
 				t.Errorf("overlay: %d rows", n)
 			}
 			// made: its set's first step; nothing of the host's written
@@ -126,7 +126,7 @@ func TestInsideEntry(t *testing.T) {
 	if n := s.count(s.writers, "inside"); n != 2 {
 		t.Errorf("%d writers: want Made's and one skein_boot", n)
 	}
-	if n := rows(t, p, "inside"); n != 14 { // the default image's 5 and txstatus's 9
+	if n := rows(t, p, "inside"); n != 15 { // the default image's 6 and txstatus's 9
 		t.Errorf("%d rows", n)
 	}
 }
@@ -217,7 +217,7 @@ func TestExists(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if n := rows(t, p, "ov1"); n != 20 || in.Handle != "ov1" {
+	if n := rows(t, p, "ov1"); n != 21 || in.Handle != "ov1" {
 		t.Errorf("%d rows", n)
 	}
 }
@@ -380,7 +380,7 @@ func TestRealFolders(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if n := rows(t, p, "ov1"); n != 23 {
+		if n := rows(t, p, "ov1"); n != 24 {
 			t.Fatalf("overlay %d rows %v", n, ov.Apps)
 		}
 	})

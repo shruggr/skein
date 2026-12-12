@@ -19,7 +19,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -195,26 +194,14 @@ func TestBinaryAccountsPage(t *testing.T) {
 		t.Fatalf("/account/status: %v %v", err, status)
 	}
 
-	// 3. Signed: AuthFetch (node), /account/status and /, answered and signed by the instance. (The
-	//    Response AuthFetch hands back carries only the headers BRC-104 signs — no Content-Type; the
-	//    unsigned answers above show the host's.)
+	// 3. Signed: AuthFetch (node), /account/status and /. Both are read rows: their answers are plain
+	//    (only a handled thread's answer is signed), so AuthFetch refuses each (until the accounts port
+	//    maps these rows).
 	signed := acHarness(t, node, filepath.Join("testdata", "accounts.mjs"), byName, modules)
-	for name, x := range map[string]struct {
-		got  acSigned
-		want []byte
-	}{"account/status": {signed.Status, file("account/status")}, "index.html": {signed.Index, file("index.html")}} {
-		body, err := base64.StdEncoding.DecodeString(x.got.Body)
-		if err != nil || x.got.Status != 200 || !bytes.Equal(body, x.want) {
-			t.Fatalf("signed GET %s: %d, %d bytes (%v); want 200, %d bytes", name, x.got.Status, len(body), err, len(x.want))
+	for name, x := range map[string]acSigned{"account/status": signed.Status, "index.html": signed.Index} {
+		if !x.Threw || !strings.Contains(x.Error, "without valid BSV authentication") {
+			t.Fatalf("signed GET %s: %+v, want AuthFetch's refusal of a plain answer", name, x)
 		}
-		if !identityHex.MatchString(x.got.Signer) {
-			t.Fatalf("signed GET %s: signed by %q", name, x.got.Signer)
-		}
-	}
-	t.Logf("signed answers through AuthFetch: Content-Type %q (status), %q (index)", signed.Status.Type, signed.Index.Type)
-	var parsed map[string]any
-	if b, _ := base64.StdEncoding.DecodeString(signed.Status.Body); json.Unmarshal(b, &parsed) != nil || parsed["accountsEnabled"] != true {
-		t.Fatalf("signed /account/status does not parse as the status: %v", parsed)
 	}
 
 	// 4. A missing path, and a file named as a directory: 404.
@@ -308,6 +295,8 @@ type acSigned struct {
 	Status     int
 	Type, Body string
 	Signer     string
+	Threw      bool
+	Error      string
 }
 
 // acHarness: accounts.mjs against origin; its JSON line.

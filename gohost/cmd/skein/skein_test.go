@@ -124,7 +124,8 @@ func (p *proc) wait(t *testing.T) int {
 // (-network regtest; its first start boots the host instance);
 // an instance of the chain slice's fixture app txstatus made by a signed create to the host instance
 // (go-sdk's BRC-104 client, its first claimant; the image named as the run was given it, -image with a
-// relative folder); one HTTP request; stopped and started by signed requests (an unknown handle: 404);
+// relative folder); one HTTP request; stopped and started by signed requests (an unknown handle: the
+// check's 404, plain);
 // a clean stop (exit 0, no socket in the home); `skein create` is no command; a new run on the home;
 // two signals (the next run starts).
 func TestBinary(t *testing.T) {
@@ -184,8 +185,12 @@ func TestBinary(t *testing.T) {
 		t.Fatalf("stop: %d %s", st, body)
 	}
 	until("ov stopped", func() bool { _, body := status(); return strings.Contains(body, "ERR_NO_INSTANCE") })
-	if st, body := hostReq(t, af, p.addr, "/host/stop", `{"handle":"nobody"}`); st != 404 || !strings.Contains(body, "ERR_NO_INSTANCE") {
-		t.Fatalf("stop of an unknown handle: %d %s", st, body)
+	// The check's refusal is plain: go-sdk's client takes no unsigned answer, and names it.
+	_, port, _ := net.SplitHostPort(p.addr)
+	if _, _, err := goFetch(t, af, "POST", "http://host.localhost:"+port+"/host/stop", &authhttp.SimplifiedFetchRequestOptions{
+		Headers: map[string]string{"content-type": "application/json"}, Body: []byte(`{"handle":"nobody"}`)}); err == nil ||
+		!strings.Contains(err.Error(), "(status 404)") || !strings.Contains(err.Error(), "ERR_NO_INSTANCE") {
+		t.Fatalf("stop of an unknown handle: %v", err)
 	}
 	if st, body := hostReq(t, af, p.addr, "/host/start", `{"handle":"ov"}`); st != 200 || !strings.Contains(body, `"running"`) {
 		t.Fatalf("start: %d %s", st, body)

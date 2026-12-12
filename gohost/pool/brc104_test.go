@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"sync"
@@ -70,9 +71,11 @@ func (s *brcSigner) of(rid string) []signCall {
 	return out
 }
 
-// brcRows: /spend (the check `unspent`; the handler reads next/spent/v and writes it, or answers 409
-// ERR_SPENT when it is there) and /ping, for any proven sender or none.
+// brcRows: the handshake (`kernel.session`), /spend (the check `unspent`; the handler reads
+// next/spent/v and writes it, or answers 409 ERR_SPENT when it is there) and /ping, for any proven
+// sender or none.
 var brcRows = []any{
+	map[string]any{"kind": "request", "path": "/.well-known/auth", "role": "anyone", "handler": "kernel.session"},
 	map[string]any{"kind": "request", "path": "/spend", "role": "anyone", "checks": []any{"next.main.unspent"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 }
@@ -86,16 +89,38 @@ func rand32(t testing.TB) []byte {
 	return b
 }
 
+// shake: from's handshake with instance h (an unsigned POST /.well-known/auth, its step run): the
+// session's nonce, the instance's (base64) — the yourNonce of from's requests.
+func shake(t testing.TB, p *Pool, h string, from *ec.PrivateKey) string {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"version": "0.1", "messageType": "initialRequest", "identityKey": from.PubKey().ToDERHex(),
+		"initialNonce": base64.StdEncoding.EncodeToString(rand32(t)), "requestedCertificates": map[string]any{"certifiers": []any{}, "types": map[string]any{}}})
+	out, err := enter(t, p, h, request("/.well-known/auth", body))
+	if err != nil || !committed(out) {
+		t.Fatalf("the handshake: %+v %v", out, err)
+	}
+	if err := runDue(p, h); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := answerOf(t, p, h, out.Thread)["answer"].(map[string]any)
+	b, _ := a["body"].([]byte)
+	var r struct{ InitialNonce string }
+	if err := json.Unmarshal(b, &r); err != nil || r.InitialNonce == "" {
+		t.Fatalf("the handshake's answer: %v %q %v", a, b, err)
+	}
+	return r.InitialNonce
+}
+
 // brc104To: a brc104 request record from `from` to the instance whose identity is to's public key, as
 // a stock client signs it (go-sdk: BRC-104's request payload, authpayload.FromHTTPRequest; its
 // BRC-42 child toward the instance, [2, "auth message signature"], key ID "<nonce> <yourNonce>") and
 // the host's module gathers it: POST path, content-type application/octet-stream, body. Its
-// requestId (base64), the signer's request_id.
-func brc104To(t testing.TB, from, to *ec.PrivateKey, path string, body []byte) (arrival, string) {
+// requestId (base64), the signer's request_id. your: the session's nonce (shake).
+func brc104To(t testing.TB, from, to *ec.PrivateKey, your, path string, body []byte) (arrival, string) {
 	t.Helper()
 	ctx := context.Background()
 	rid := rand32(t)
-	nonce, your := base64.StdEncoding.EncodeToString(rand32(t)), base64.StdEncoding.EncodeToString(rand32(t))
+	nonce := base64.StdEncoding.EncodeToString(rand32(t))
 	req, err := http.NewRequest(http.MethodPost, "http://a.localhost"+path, bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -155,8 +180,9 @@ func TestBRC104RerunAsksAgain(t *testing.T) {
 			p, _ := newPool(t, e, ws, Config{Wallet: wl, BRC104: sg.sign})
 			makeImage(t, p, "a", imagetest.Spec{Rows: brcRows, Apps: []imagetest.App{imagetest.Next(readFile(t, "kernel-zig/test/call/next.wasm"))},
 				Identity: ik.PubKey().Compressed(), Handle: "a"})
-			x, rx := brc104To(t, client, ik, "/spend", []byte("x"))
-			y, ry := brc104To(t, client, ik, "/spend", []byte("y"))
+			your := shake(t, p, "a", client)
+			x, rx := brc104To(t, client, ik, your, "/spend", []byte("x"))
+			y, ry := brc104To(t, client, ik, your, "/spend", []byte("y"))
 			var tx, ty cid.Cid
 			below(t, p, "a", func(w *Writer) {
 				tx, ty = commitAlone(t, w, x), commitAlone(t, w, y)

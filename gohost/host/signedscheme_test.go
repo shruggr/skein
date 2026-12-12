@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/ipfs/go-cid"
@@ -85,13 +84,13 @@ func TestServeRecordSignedScheme(t *testing.T) {
 		ping := front.Record{Method: "POST", Path: "/@app/ping", Headers: map[string]string{"content-type": "application/octet-stream"}, Body: []byte("hi")}
 
 		// A signed read: the same answer as the unsigned read over HTTP.
-		read, _ := certifierSign(t, k, identity, front.Record{Method: "GET", Path: "/@app/read"})
+		read, _ := certifierSign(t, k, v.identity("app"), front.Record{Method: "GET", Path: "/@app/read"})
 		sameAnswer(t, "signed read", v.rawAt("GET", "/@app/read", "example.com", nil, nil), v.handIn("example.com", read))
 
-		good, pre := certifierSign(t, k, identity, ping)
+		good, pre := certifierSign(t, k, v.identity("app"), ping)
 		tip := v.tipOf("app")
 		// Changed signature bytes: another valid signature (over other data); one byte flipped.
-		other, _ := certifierSign(t, k, identity, front.Record{Method: "POST", Path: "/@app/ping", Body: []byte("other")})
+		other, _ := certifierSign(t, k, v.identity("app"), front.Record{Method: "POST", Path: "/@app/ping", Body: []byte("other")})
 		os, _ := dagcbor.Map(other.Signature)
 		for what, bad := range map[string]front.Record{
 			"another signature": withSig(t, good, func(m map[string]any) { m["signature"] = os["signature"] }),
@@ -142,7 +141,7 @@ func TestServeRecordSignedScheme(t *testing.T) {
 
 		// Comparable over HTTP: the same /ping by go-sdk's authhttp with the same key (brc104).
 		w, _ := wallet.NewCompletedProtoWallet(k)
-		c := &client{key: k, af: authhttp.New(w, authhttp.WithHttpClientTransport(dialer(v.h.Addr().String())), authhttp.WithoutLogging())}
+		c := newClient(k, w, dialer(v.h.Addr().String()))
 		h := c.fetch(t, "POST", v.at("app", "/ping"), "application/octet-stream", []byte("hi"))
 		if h.status != 200 || !bytes.Equal(h.body, v.signedPingBody(t, k)) {
 			t.Fatalf("over HTTP %s", h)
@@ -153,7 +152,7 @@ func TestServeRecordSignedScheme(t *testing.T) {
 // signedPingBody: the answer body of one more `signed` /ping by k (a fresh nonce).
 func (v *env) signedPingBody(t testing.TB, k *ec.PrivateKey) []byte {
 	t.Helper()
-	rec, _ := certifierSign(t, k, identity, front.Record{Method: "POST", Path: "/@app/ping", Headers: map[string]string{"content-type": "application/octet-stream"}, Body: []byte("hi")})
+	rec, _ := certifierSign(t, k, v.identity("app"), front.Record{Method: "POST", Path: "/@app/ping", Headers: map[string]string{"content-type": "application/octet-stream"}, Body: []byte("hi")})
 	r := v.handIn("example.com", rec)
 	if r.status != 200 {
 		t.Fatalf("signed ping: %s", r)

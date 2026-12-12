@@ -95,6 +95,7 @@ const runner = @import("runner.zig");
 const wasi = @import("wasi.zig");
 const engine = @import("engine.zig");
 const doorm = @import("door.zig");
+const authm = @import("auth.zig");
 const grants = @import("grants.zig");
 const onm = @import("on.zig");
 const bm = @import("boot_manifest.zig");
@@ -181,9 +182,10 @@ pub const Peers = struct {
     /// in the chain area too. Absent: this host has no chain.
     chain_drop: ?*const fn (ctx: *anyopaque) anyerror!void = null,
     /// plan-ka-brc104: the brc104 answer's signer, `brc104.sign` (door.zig answerSignature): asked
-    /// once per answer to a brc104 request — the ending step's `client`, or a `{response}` — with the
-    /// answer as stated; its part, or the host's failure text (the answer then stands unsigned).
-    /// Absent: this host answers no brc104.sign.
+    /// once per ENDING STEP of a brc104 request's thread, while the step is built, with the answer as
+    /// stated and the client's initialNonce from the session fact; its part, or the host's failure
+    /// text (the answer then stands unsigned). No other answer is signed: a read's answer and every
+    /// refusal are plain. Absent: this host answers no brc104.sign.
     brc104: ?*const fn (ctx: *anyopaque, a: std.mem.Allocator, req: []const u8) anyerror!doorm.PeerAnswer = null,
 };
 
@@ -205,7 +207,8 @@ pub const Answer = struct {
     headers: ?Value = null,
     body: []const u8 = "",
     /// plan-ka-brc104: the answer's signature part (door.zig answerSignature), added by the kernel
-    /// only, to an answer to a brc104 request; a handler's value never carries it (ofValue).
+    /// only, to the ending step's answer to a brc104 request; a handler's value never carries it
+    /// (ofValue).
     signature: ?Value = null,
 
     pub fn value(x: Answer, a: std.mem.Allocator) !Value {
@@ -656,11 +659,6 @@ pub const Runtime = struct {
             const g = (try selfOf(a, rt.store, null)) orelse return .{ .invalid = "enter: the instance has no first step" };
             if (std.mem.eql(u8, kind, "request")) {
                 out = try rt.enterRequest(a, g, v, time);
-                // plan-ka-brc104 2.4: an answer with no commit to a brc104 request (a read row's, a
-                // refusal's) carries its signature part too.
-                if (out == .response) if (v.get("record")) |r| if (logm.isRequest(r) and doorm.isBrc104(r)) {
-                    out.response.signature = try rt.signAnswer(a, r, out.response);
-                };
             } else if (std.mem.eql(u8, kind, "due")) {
                 out = try rt.enterDue(a, Value.cidOf(v) orelse return .{ .invalid = "enter: due: a thread's ID" }, time);
             } else if (std.mem.eql(u8, kind, "answer")) {
@@ -729,6 +727,8 @@ pub const Runtime = struct {
         if (row.op) |op| {
             if (std.mem.eql(u8, op, "reject")) {
                 if (try rt.rejectCheck(a, g, rec)) |x| return refused(a, x);
+            } else if (std.mem.eql(u8, op, "session")) {
+                if (try sessionProblem(a, rec.get("payload").?)) |x| return refused(a, x);
             } else if (try kernelOpProblem(a, store, op, rec.get("payload").?, principal)) |why|
                 return refused(a, refusal(400, "ERR_KERNEL_OP", why));
         }
@@ -752,7 +752,9 @@ pub const Runtime = struct {
     /// (its `kernel/unique/<key>`; the read is the write's condition: a copy admitted between this
     /// call and its write refuses the write, and the call again answers this) — and its signature
     /// verified HERE, by scheme (door.zig verify: `signed` takes only what is addressed to this
-    /// instance's key; `brc104` only its own sessions); then the row of `route` (404), and the row's
+    /// instance's key; `brc104` only on its own sessions: the fact `kernel/session/<hex>` its
+    /// `yourNonce` names, made for its `identityKey` — none: 401 ERR_SESSION, before the wallet is
+    /// asked; the read is the write's condition); then the row of `route` (404), and the row's
     /// role gated with the proven sender, or none (grants.gate: no sender passes only `anyone`).
     fn doorOf(rt: *Runtime, a: std.mem.Allocator, g: Self, rec: ?Value, rows: []const dispatch.Row, route: []const u8) !Door {
         const store = rt.store;
@@ -762,6 +764,13 @@ pub const Runtime = struct {
         if (rec) |r| if (logm.isSigned(r)) {
             const uk = (try doorm.replayKey(a, r)) orelse try cbor.cidOfValue(a, r);
             if (try program.latestRecord(a, store, try logm.uniqueFactName(a, uk), null)) |_| return .{ .refused = refusal(409, "ERR_REPLAYED", "this signed request is admitted already (a request signed once is admitted once)") };
+            if (doorm.isBrc104(r)) {
+                const sig = r.get("signature").?;
+                if (Value.str(sig.get("yourNonce"))) |your| {
+                    const s = (try sessionOf(a, store, your)) orelse return .{ .refused = refusal(401, "ERR_SESSION", "no session of this instance has this x-bsv-auth-your-nonce (shake hands at /.well-known/auth)") };
+                    if (!std.mem.eql(u8, Value.bytesOf(s.get("peer")) orelse "", Value.bytesOf(sig.get("identityKey")) orelse "")) return .{ .refused = refusal(401, "ERR_SESSION", "the session this x-bsv-auth-your-nonce names is another key's") };
+                }
+            }
             const w: ?doorm.Signer = if (rt.peers.wallet) |f| .{ .ctx = rt.peers.ctx, .call = f } else null;
             switch (try doorm.verify(a, w, g.identity, r)) {
                 .refused => |x| return .{ .refused = .{ .status = x.status, .code = x.code, .reason = x.reason } },
@@ -1702,7 +1711,8 @@ pub const Runtime = struct {
         if (ended and try rt.isRequestThread(a, t)) {
             var ans = (try rt.answerIn(a, rec)).answer.?;
             // plan-ka-brc104 3.1: an answer to a brc104 request carries its signature part, made by
-            // the host's signer while the step is built (the request record read by its ID).
+            // the host's signer while the step is built (the request record read by its ID, the
+            // session by the record's yourNonce).
             if (Value.cidOf(rec.get("request"))) |rq| if (try rt.store.get(a, rq)) |r| if (doorm.isBrc104(r)) {
                 ans.signature = try rt.signAnswer(a, r, ans);
             };
@@ -1714,13 +1724,43 @@ pub const Runtime = struct {
     }
 
     /// plan-ka-brc104: the signature part of `ans`, the answer to the brc104 request `r`, from the
-    /// host's signer; null when it signs nothing (C-2 (a): the answer stands unsigned, said).
+    /// host's signer, the reply's key ID naming the client's initialNonce from the session fact `r`'s
+    /// yourNonce names; null when it signs nothing (no session — a damaged store: the door admitted
+    /// `r` on it — or the signer's failure: the answer stands unsigned, said).
     fn signAnswer(rt: *Runtime, a: std.mem.Allocator, r: Value, ans: Answer) !?Value {
         const s: ?doorm.AnswerSigner = if (rt.peers.brc104) |f| .{ .ctx = rt.peers.ctx, .call = f } else null;
         var why: []const u8 = "";
-        const part = try doorm.answerSignature(a, s, r, ans.status, ans.headers, ans.body, &why);
+        const session = try sessionOf(a, rt.store, Value.str(r.get("signature").?.get("yourNonce")) orelse "");
+        const peer_nonce = if (session) |x| Value.str(x.get("peer_nonce")) else null;
+        const part = if (peer_nonce) |pn| try doorm.answerSignature(a, s, r, pn, ans.status, ans.headers, ans.body, &why) else blk: {
+            why = "no session of this instance has the request's yourNonce";
+            break :blk null;
+        };
         if (part == null) rt.say("brc104: the answer is not signed: {s}", .{why});
         return part;
+    }
+
+    /// The session `your` names (a brc104 request's yourNonce: our session nonce, base64): the content
+    /// of `kernel/session/<hex>` (log.zig), or null — none stated, or text that is not canonical base64
+    /// of SESSION_NONCE bytes (it names none). A store read: the call's write is held to it.
+    fn sessionOf(a: std.mem.Allocator, store: Store, your: []const u8) !?Value {
+        const d = std.base64.standard.Decoder;
+        const n = d.calcSizeForSlice(your) catch return null;
+        if (n != authm.SESSION_NONCE) return null;
+        var b: [authm.SESSION_NONCE]u8 = undefined;
+        d.decode(&b, your) catch return null;
+        const c = (try program.latestRecord(a, store, try logm.sessionFactName(a, &b), null)) orelse return null;
+        return try store.get(a, c);
+    }
+
+    /// The handshake's refusal in the admitting call (`kernel.session`: its operation checks the
+    /// request itself): a body that is not BRC-103's initialRequest — 400 ERR_AUTH_MALFORMED or
+    /// ERR_AUTH_UNSUPPORTED, plain, nothing written; or null.
+    fn sessionProblem(a: std.mem.Allocator, payload: Value) !?Refusal {
+        return switch (try authm.initialRequestOf(a, Value.bytesOf(payload.get("body")) orelse "")) {
+            .ok => null,
+            .refused => |r| refusal(r.status, r.code, r.reason),
+        };
     }
 
     /// Whether `t` is a request thread (its opening's arrival is a request): its ending step names
@@ -1778,6 +1818,9 @@ pub const Runtime = struct {
     ///   fuel      {compiler: <bytes: a raw CID>} → {done: {compiler, changed}}: the fuel compiler the
     ///             instance's code is counted with, `kernel/fuel` stated when it changes (the next
     ///             step's code is counted with it; the kernel does not know which compilers hosts have)
+    ///   session   BRC-103's initialRequest (JSON, not dag-cbor; its refusals in the admitting call:
+    ///             sessionProblem, 400 ERR_AUTH_MALFORMED / ERR_AUTH_UNSUPPORTED) → the initialResponse
+    ///             JSON as the answer itself (sessionStep): the session `kernel/session/<hex>` stated
     fn kernelOp(rt: *Runtime, a: std.mem.Allocator, op: []const u8, payload: Value, principal: ?[]const u8, entry: []const u8, row: dispatch.Row, said: *program.Said) !Value {
         const body = (try kernelOpBodyOf(a, payload)) orelse return error.Cbor;
         if (std.mem.eql(u8, op, "claim")) return rt.claim(a, principal.?, entry, row, said);
@@ -2092,6 +2135,63 @@ pub const Runtime = struct {
         return .{ .end = try rt.doneEnd(a, res.value()) };
     }
 
+    /// The wallet as the handshake's step asks it: the instance's wallet (Peers.wallet), noting a
+    /// failure of the host's own (no wallet for the instance) apart from the wallet's error frame.
+    const StepWallet = struct {
+        ask: *const fn (ctx: *anyopaque, a: std.mem.Allocator, frame: []const u8) anyerror![]u8,
+        ctx: *anyopaque,
+        host_failed: bool = false,
+        fn call(ctx: *anyopaque, a: std.mem.Allocator, frame: []const u8) anyerror![]u8 {
+            const w: *StepWallet = @ptrCast(@alignCast(ctx));
+            return w.ask(w.ctx, a, frame) catch |err| {
+                if (err != error.OutOfMemory) w.host_failed = true;
+                return err;
+            };
+        }
+    };
+
+    /// BRC-103's handshake, the `kernel.session` row's one step (its request checked in the admitting
+    /// call: sessionProblem). Our session nonce is SHA-384 of the stored request record's dag-cbor
+    /// bytes (the bytes whose sha-256 is the thread's arrival: one request, one thread, one session),
+    /// 48 bytes. The instance's wallet is asked mid-step (Peers.wallet; none, or the host's failure:
+    /// error.NoWallet — the call fails, nothing is written, the thread stays due) for one
+    /// createSignature over theirs ‖ ours (auth.zig initialResponse), the identity key the instance's
+    /// own (`kernel/identity`). It states `kernel/session/<ours, hex>` {nonce, peer, peer_nonce} and
+    /// ends done with its answer {status: 200, type: application/json, body: <the initialResponse>},
+    /// its client's answer as it is (plain: the answer carries its signature in its body); or failed
+    /// (cant-do) with the wallet's error.
+    fn sessionStep(rt: *Runtime, a: std.mem.Allocator, thread: []const u8, carried: Carried) !Ran {
+        const rq = carried.request orelse return error.BadEntry;
+        const bytes = (try rt.store.bytes(a, rq)) orelse return error.NotFound;
+        const rec = try cbor.decode(a, bytes);
+        const payload = rec.get("payload") orelse return error.BadEntry;
+        const ir = switch (try authm.initialRequestOf(a, Value.bytesOf(payload.get("body")) orelse "")) {
+            .ok => |x| x,
+            .refused => return error.BadEntry,
+        };
+        const self = (try selfOf(a, rt.store, null)) orelse return error.NoFirstStep;
+        const ask = rt.peers.wallet orelse return error.NoWallet;
+        var ours: [authm.SESSION_NONCE]u8 = undefined;
+        std.crypto.hash.sha2.Sha384.hash(bytes, &ours, .{});
+        var sw = StepWallet{ .ask = ask, .ctx = rt.peers.ctx };
+        const made = switch (try authm.initialResponse(a, .{ .ctx = &sw, .call = StepWallet.call }, self.identity, ir, &ours)) {
+            .ok => |x| x,
+            .err => |m| {
+                if (sw.host_failed) {
+                    rt.say("{s} session: the host's wallet failed: {s}", .{ short(a, thread), m });
+                    return error.NoWallet;
+                }
+                rt.say("{s} session → failed (the wallet's error)", .{short(a, thread)});
+                return .{ .end = try rt.failedEnd(a, "cant-do", m) };
+            },
+        };
+        var said = program.Said.init(a);
+        _ = try said.list(try logm.sessionFactName(a, &ours), try rt.store.put(a, made.session));
+        rt.say("{s} session: {s} for {s}", .{ short(a, thread), shortKey(&ours), shortKey(&ir.client) });
+        const ans = Answer{ .status = 200, .type = "application/json", .body = made.body };
+        return .{ .stated = try saidItems(a, &said, &.{}, thread), .end = try rt.doneEnd(a, try ans.value(a)) };
+    }
+
     // ------------------------------------------------------------ kernel steps
 
     /// What a step's body leaves (an app's or the kernel's): its statements (items {name, value:
@@ -2143,9 +2243,12 @@ pub const Runtime = struct {
     ///                    kernelOpState, then kernelOp — ends done with its answer, {status, type,
     ///                    body}, or with the refusal the state decided (nothing stated);
     ///   kernel.sign      a signing thread's one step (signStep): the wallet asked — ends done with
-    ///                    {frame, check: <the verdict>}, or failed (cant-do).
+    ///                    {frame, check: <the verdict>}, or failed (cant-do);
+    ///   kernel.session   the handshake's one step (sessionStep): the wallet asked to sign — states
+    ///                    the session, ends done with the initialResponse, or failed (cant-do).
     fn kernelStep(rt: *Runtime, a: std.mem.Allocator, thread: []const u8, method: []const u8, prev: ?Step, carried: Carried) !Ran {
         if (std.mem.eql(u8, method, "kernel.sign")) return rt.signStep(a, thread);
+        if (std.mem.eql(u8, method, "kernel.session")) return rt.sessionStep(a, thread, carried);
         var said = program.Said.init(a);
         const door = carried.door_value;
         if (door == .null) return error.BadEntry;

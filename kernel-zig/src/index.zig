@@ -1,4 +1,4 @@
-// The kernel's index (issue #30; format 32, plan-facts-index R-c): ORDERED KEYS the store keeps
+// The kernel's index (issue #30; format 33, plan-facts-index R-c): ORDERED KEYS the store keeps
 // beside its blocks — the index operations of the storage interface (Backend: keyGet,
 // keyRange, keyPut; each engine does them its own way). Each query shape the scheduler asks is its
 // own map, a one-byte tag before the map's key, so that the question is a lookup, a range or a
@@ -18,7 +18,7 @@
 //                                                                is one block; heads, grants, routes,
 //                                                                subscriptions are facts like any:
 //                                                                no other map)
-//   m meta      "format"                   → 31                  (this index's format, FORMAT)
+//   m meta      "format"                   → 33                  (this index's format, FORMAT)
 //
 // Every map is a function of the steps: two stores that settled the same steps hold the same keys.
 //
@@ -96,9 +96,11 @@ pub const Map = enum(u8) {
 /// `kernel/sign/<S>`, no end waiting `from` outside, no door `sign`); a status taken kept as links
 /// (format 32, plan-ka-beef-boundary: no answer block — the status thread's opening names the answer
 /// by its hash, bytes; the follow fact's `last` links the chain's status record; kernel.beef's door
-/// `passed` entry is the chain's pass). A store in any other format is refused
+/// `passed` entry is the chain's pass); a BRC-103 session a fact of the instance (format 33: the
+/// handshake's step states `kernel/session/<hex>`; a brc104 answer's signature part names its
+/// `yourNonce`). A store in any other format is refused
 /// (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
-pub const FORMAT: i64 = 32;
+pub const FORMAT: i64 = 33;
 
 /// Why a store in another format than FORMAT is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";

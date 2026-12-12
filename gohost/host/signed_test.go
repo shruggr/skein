@@ -20,7 +20,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/ipfs/go-cid"
 
-	"github.com/shruggr/skein/gohost/auth"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/store"
 )
@@ -33,10 +32,12 @@ type sent struct {
 }
 
 // capture: an http.RoundTripper that dials the host whatever the URL's host name (so
-// `<handle>.localhost` needs no resolver) and keeps every request it carried.
+// `<handle>.localhost` needs no resolver) and keeps every request it carried, and the last answer to
+// one that is not a handshake (as it came on the wire).
 type capture struct {
 	mu   sync.Mutex
 	got  []sent
+	ans  *reply
 	base http.RoundTripper
 }
 
@@ -55,7 +56,17 @@ func (c *capture) RoundTrip(r *http.Request) (*http.Response, error) {
 	c.mu.Lock()
 	c.got = append(c.got, sent{r.Method, r.URL.String(), r.Header.Clone(), b})
 	c.mu.Unlock()
-	return c.base.RoundTrip(r)
+	resp, err := c.base.RoundTrip(r)
+	if err != nil || strings.HasSuffix(r.URL.Path, "/.well-known/auth") {
+		return resp, err
+	}
+	rb, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(rb))
+	c.mu.Lock()
+	c.ans = &reply{resp.StatusCode, resp.Header.Clone(), rb}
+	c.mu.Unlock()
+	return resp, nil
 }
 
 func (c *capture) last(t testing.TB, path string) sent {
@@ -71,7 +82,9 @@ func (c *capture) last(t testing.TB, path string) sent {
 	return sent{}
 }
 
-// client: go-sdk's own BRC-104 client (authhttp.AuthFetch) with a fresh key.
+// client: go-sdk's own BRC-104 client (authhttp.AuthFetch) with a fresh key. fetch answers with the
+// headers as they came on the wire, and a plain answer (every refusal, a read's) as it came: go-sdk's
+// client takes none.
 type client struct {
 	key *ec.PrivateKey
 	af  *authhttp.AuthFetch
@@ -81,7 +94,12 @@ type client struct {
 func (v *env) client() *client {
 	k, _ := ec.NewPrivateKey()
 	w, _ := wallet.NewCompletedProtoWallet(k)
-	c := &capture{base: dialer(v.h.Addr().String())}
+	return newClient(k, w, dialer(v.h.Addr().String()))
+}
+
+// newClient: go-sdk's client for k (its wallet w) over rt.
+func newClient(k *ec.PrivateKey, w wallet.Interface, rt http.RoundTripper) *client {
+	c := &capture{base: rt}
 	return &client{key: k, af: authhttp.New(w, authhttp.WithHttpClientTransport(c), authhttp.WithoutLogging()), cap: c}
 }
 
@@ -97,13 +115,31 @@ func (c *client) fetch(t testing.TB, method, url, ctype string, body []byte) rep
 	if ctype != "" {
 		o.Headers = map[string]string{"content-type": ctype}
 	}
+	c.cap.mu.Lock()
+	c.cap.ans = nil
+	c.cap.mu.Unlock()
 	resp, err := c.af.Fetch(context.Background(), url, o)
+	if err != nil && strings.Contains(err.Error(), "failed to authenticate") {
+		// A plain answer (a refusal, a read's): go-sdk's client refuses it; the answer as it came.
+		c.cap.mu.Lock()
+		defer c.cap.mu.Unlock()
+		if c.cap.ans == nil || signedReply(*c.cap.ans) {
+			t.Fatalf("%s %s: %v", method, url, err)
+		}
+		return *c.cap.ans
+	}
 	if err != nil {
 		t.Fatalf("%s %s: %v", method, url, err)
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
-	return reply{resp.StatusCode, resp.Header, b}
+	hd := resp.Header
+	c.cap.mu.Lock()
+	if c.cap.ans != nil {
+		hd = c.cap.ans.header // as it came on the wire: go-sdk does not hand the x-bsv-auth-* headers on
+	}
+	c.cap.mu.Unlock()
+	return reply{resp.StatusCode, hd, b}
 }
 
 // again: s sent again by a plain client (no BRC-104 of its own), after alter.
@@ -179,7 +215,9 @@ func otherS(t testing.TB, derHex string) string {
 	return hex.EncodeToString(append([]byte{0x30, byte(len(body))}, body...))
 }
 
-// THE GATE AND THE SIGNED REPLY, with go-sdk's own client at an instance's own host name.
+// THE SESSION DOOR AND THE SIGNED REPLY, with go-sdk's own client at an instance's own host name. The
+// handshake is the instance's row; a handled request's answer is signed (the kernel's call); every
+// refusal — the front's 400 and the kernel's 401, 409 — and a read's answer are plain.
 func TestSigned(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
@@ -187,15 +225,12 @@ func TestSigned(t *testing.T) {
 		v.app("appb", true)
 		c := v.client()
 
-		// A signed read and a signed committed request: the client accepted both signed replies.
-		if r := c.fetch(t, "GET", v.at("appa", "/read"), "", nil); r.status != 200 {
-			t.Fatalf("read: %s", r)
+		// A signed committed request: the client accepted the signed reply.
+		if r := c.fetch(t, "POST", v.at("appa", "/ping"), "application/octet-stream", []byte("hi")); r.status != 200 || !has(r.body, "/ping") {
+			t.Fatalf("ping: %s", r)
 		}
 		if hs := c.cap.last(t, "/.well-known/auth"); !strings.HasPrefix(hs.url, "http://appa.localhost:") {
 			t.Fatalf("the handshake went to %s", hs.url)
-		}
-		if r := c.fetch(t, "POST", v.at("appa", "/ping"), "application/octet-stream", []byte("hi")); r.status != 200 || !has(r.body, "/ping") {
-			t.Fatalf("ping: %s", r)
 		}
 		e, d := v.tipAdmitted("appa")
 		if d["scheme"] != "brc104" || !bytes.Equal(d["principal"].([]byte), c.key.PubKey().Compressed()) || d["unique"] == nil {
@@ -212,13 +247,19 @@ func TestSigned(t *testing.T) {
 		if p := rec["payload"].(map[string]any)["path"]; p != "/ping" || rec["signature"].(map[string]any)["scheme"] != "brc104" || d["base"] != nil {
 			t.Fatalf("record %v", rec)
 		}
+		// A signed read: the read's answer, plain — go-sdk's client refuses it.
+		if _, err := c.af.Fetch(context.Background(), v.at("appa", "/read"), &authhttp.SimplifiedFetchRequestOptions{Method: "GET"}); err == nil || !strings.Contains(err.Error(), "failed to authenticate") {
+			t.Fatalf("a signed read: %v", err)
+		}
 		read, ping := c.cap.last(t, "/read"), c.cap.last(t, "/ping")
 		tip := v.tipOf("appa")
+		if r := v.again(t, read, nil); r.status != 200 || signedReply(r) { // a read writes nothing: sent again, answered again
+			t.Fatalf("the read again: %s", r)
+		}
 
-		// Refused by the HOST before the kernel, unsigned.
-		r := v.again(t, read, nil) // a replayed read
-		wantErr(t, r, 409, "ERR_REPLAYED")
-		r = v.again(t, ping, nil) // a replayed write
+		// Refused, every one plain, nothing written: copies of the admitted write (the kernel's replay
+		// key, WP-K12), no session of this instance (the kernel's door), malformed headers (the front).
+		r := v.again(t, ping, nil) // a replayed write
 		wantErr(t, r, 409, "ERR_REPLAYED")
 		r = v.again(t, ping, func(h http.Header) { h.Set("Content-Type", "application/octet-stream; x=1") }) // the K10 copy
 		wantErr(t, r, 409, "ERR_REPLAYED")
@@ -238,79 +279,24 @@ func TestSigned(t *testing.T) {
 		atB.url = strings.Replace(read.url, "appa.localhost", "appb.localhost", 1)
 		wantErr(t, v.again(t, atB, nil), 401, "ERR_SESSION") // a session made with appa, at appb
 		wantErr(t, v.again(t, read, func(h http.Header) { h.Del("X-Bsv-Auth-Signature") }), 400, "ERR_AUTH_MALFORMED")
-		for _, r := range []reply{v.again(t, read, nil), v.again(t, atB, nil)} {
-			if signedReply(r) {
-				t.Fatalf("a host refusal signed: %v", r.header)
-			}
-		}
-		if v.tipOf("appa") != tip {
-			t.Fatal("a refused request wrote")
-		}
-
-		// After the gate, the KERNEL: a fresh nonce under the old signature does not verify — its 401,
-		// signed.
+		// A fresh nonce under the old signature does not verify: the kernel's 401.
 		r = v.again(t, ping, func(h http.Header) {
 			n := make([]byte, 32)
 			rand.Read(n)
 			h.Set("X-Bsv-Auth-Nonce", base64.StdEncoding.EncodeToString(n))
 		})
 		wantErr(t, r, 401, "ERR_AUTH_FAILED")
-		if !signedReply(r) {
-			t.Fatalf("the kernel's refusal is not signed: %v", r.header)
-		}
-
-		// WP-K12, by the kernel: the host's sessions cleared and the same session kept again (so the
-		// gate's used nonces are gone): the content-type copy and the high-S copy of the admitted
-		// write are the kernel's 409, signed.
-		var sess auth.Session
-		hsk := c.cap.last(t, "/.well-known/auth")
-		var req struct{ InitialNonce string }
-		json.Unmarshal(hsk.body, &req)
-		sess.Peer, sess.PeerNonce = c.key.PubKey().Compressed(), req.InitialNonce
-		sess.Nonce = ping.header.Get("X-Bsv-Auth-Your-Nonce")
-		for _, alter := range []func(h http.Header){
-			func(h http.Header) { h.Set("Content-Type", "application/octet-stream; x=1") },
-			func(h http.Header) { h.Set("X-Bsv-Auth-Signature", otherS(t, h.Get("X-Bsv-Auth-Signature"))) },
-		} {
-			v.h.Sessions().Clear()
-			if err := v.h.Sessions().Add("appa", sess); err != nil {
-				t.Fatal(err)
-			}
-			r = v.again(t, ping, alter)
-			wantErr(t, r, 409, "ERR_REPLAYED")
-			if !signedReply(r) {
-				t.Fatalf("the kernel's 409 is not signed: %v", r.header)
+		for _, r := range []reply{v.again(t, ping, nil), v.again(t, atB, nil), r} {
+			if signedReply(r) {
+				t.Fatalf("a refusal signed: %v", r.header)
 			}
 		}
 		if v.tipOf("appa") != tip {
-			t.Fatal("a copy wrote")
+			t.Fatal("a refused request wrote")
 		}
 
-		// go-sdk's client on a session the host forgot (v1.7.10, "[Auth] Re-handshake once when the server
-		// drops the session (#449)"): the host's unsigned 401 ERR_SESSION is its ErrServerLostSession
-		// (G/auth/transports/simplified_http_transport.go generalResponseIndicatesLostSession: status
-		// 401); it drops that session, shakes hands again ONCE and sends the request again: 200.
-		count := func(path string) int {
-			c.cap.mu.Lock()
-			defer c.cap.mu.Unlock()
-			n := 0
-			for _, x := range c.cap.got {
-				if strings.HasSuffix(strings.SplitN(x.url, "?", 2)[0], path) {
-					n++
-				}
-			}
-			return n
-		}
-		hs0, rd0 := count("/.well-known/auth"), count("/read")
-		v.h.Sessions().Clear()
-		if r := c.fetch(t, "GET", v.at("appa", "/read"), "", nil); r.status != 200 {
-			t.Fatalf("go-sdk's client on a forgotten session: %s", r)
-		}
-		if hs, rd := count("/.well-known/auth")-hs0, count("/read")-rd0; hs != 1 || rd != 2 {
-			t.Fatalf("go-sdk's client on a forgotten session: %d handshakes, %d sends of the read (want 1, 2)", hs, rd)
-		}
 		// A new client shakes hands and is served.
-		if r := v.client().fetch(t, "GET", v.at("appa", "/read"), "", nil); r.status != 200 {
+		if r := v.client().fetch(t, "POST", v.at("appa", "/ping"), "application/octet-stream", []byte("new")); r.status != 200 {
 			t.Fatalf("a new client: %s", r)
 		}
 
@@ -321,11 +307,12 @@ func TestSigned(t *testing.T) {
 			t.Fatalf("submit: %s", r)
 		}
 
-		// The handshake by path: POST /@appa/.well-known/auth (a client that sets its own base).
+		// The handshake by path: POST /@appa/.well-known/auth (a client that sets its own base): the
+		// instance's row answers it; a message that is no initialRequest is its 400, plain.
 		body, _ := json.Marshal(map[string]any{"version": "0.1", "messageType": "initialRequest", "identityKey": c.key.PubKey().ToDERHex(),
 			"initialNonce": base64.StdEncoding.EncodeToString(make([]byte, 48)), "requestedCertificates": map[string]any{"certifiers": []any{}, "types": map[string]any{}}})
 		r = v.post("/@appa/.well-known/auth", body)
-		if r.status != 200 || !has(r.body, `"messageType":"initialResponse"`) {
+		if r.status != 200 || !has(r.body, `"messageType":"initialResponse"`) || signedReply(r) {
 			t.Fatalf("handshake by path: %s", r)
 		}
 		wantErr(t, v.post("/@appa/.well-known/auth", []byte(`{"messageType":"certificateRequest","version":"0.1"}`)), 400, "ERR_AUTH_UNSUPPORTED")

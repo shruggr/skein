@@ -81,8 +81,9 @@ func (k *Kernel) request(op string, v []byte) ([]byte, error) {
 		}
 		return ans, nil
 	case "brc104.sign":
-		// The host's signer of a brc104 request's answer (Peers.BRC104; plan-ka-brc104 2.1): a fixed
-		// call, answered before the kernel goes on; a failure is its text (the answer stands unsigned).
+		// The host's signer of a brc104 request's answer (Peers.BRC104; plan-ka-brc104 2.1), asked by
+		// the thread's ending step only: a fixed call, answered before the kernel goes on; a failure is
+		// its text (the answer stands unsigned).
 		if k.peers.BRC104 == nil {
 			return nil, errors.New("this host answers no brc104.sign")
 		}

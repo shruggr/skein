@@ -3,7 +3,6 @@ package host
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
@@ -38,8 +37,16 @@ var root = filepath.Join("..", "..")
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
-// The secp256k1 generator, compressed: a valid identity key (the test app's genesis).
-var identity, _ = hex.DecodeString("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+// identity: the identity key h's wallet answers as (the test app's genesis states it: the key the
+// kernel checks a request addressed to h against and signs h's handshake with).
+func (v *env) identity(h string) []byte {
+	v.t.Helper()
+	id, err := v.h.Keys().Identity(h)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	return id
+}
 
 // eachBackend: f on every engine backend of this build (wazero; + wasmtime under the tag).
 func eachBackend(t *testing.T, f func(t *testing.T, b enginetest.Backend)) {
@@ -284,8 +291,13 @@ func (v *env) headers(raws ...[]byte) {
 
 // ------------------------------------------------------------------ the test app `next`
 
-// appRows: the test app's rows (kernel-zig/test/call/next.wasm as the app `next`).
+// handshakeRow: BRC-103's handshake, the kernel's operation `kernel.session` (role anyone), as every
+// image that takes BRC-104 carries it (images/default/etc/routes.json).
+var handshakeRow = map[string]any{"kind": "request", "path": "/.well-known/auth", "role": "anyone", "handler": "kernel.session"}
+
+// appRows: the test app's rows (kernel-zig/test/call/next.wasm as the app `next`) and the handshake's.
 var appRows = []any{
+	handshakeRow,
 	map[string]any{"kind": "read", "path": "/read", "role": "anyone", "handler": "next.main.read"},
 	map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
 	map[string]any{"kind": "request", "path": "/echo/", "prefix": true, "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"}, // WP-H11: any route under /echo/, answered with the route as the kernel gave it
@@ -307,7 +319,7 @@ func (v *env) app(h string, start bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	im := imagetest.MustBuild(t, imagetest.Spec{Rows: appRows, Apps: []imagetest.App{imagetest.Next(wasm)}, Identity: identity, Handle: h})
+	im := imagetest.MustBuild(t, imagetest.Spec{Rows: appRows, Apps: []imagetest.App{imagetest.Next(wasm)}, Identity: v.identity(h), Handle: h})
 	v.h.setRunning(h, true, nil)
 	out, err := v.h.Pool().Image(context.Background(), h, im.Kernel, im.Given, im.Input, time.Unix(1, 0))
 	if err != nil {

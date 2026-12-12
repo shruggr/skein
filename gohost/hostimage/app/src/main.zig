@@ -1,7 +1,8 @@
 //! host: the stock host's host-instance app (skein next, design section 8). The host instance is
 //! booted as the genesis of a home; create, stop, start and remove are signed requests to it, each a
 //! fact the host follows (gohost/host/hosting.go); list and "which instances is this key root of" are
-//! reads of its facts. Its storage is facts, no head.
+//! requests too, each a recorded thread answering from its facts in one step (a signed client's
+//! answer is signed only when a thread handled it). Its storage is facts, no head.
 //!
 //! The rows (etc/app.json), every one role root (root can change a row's role and grant it):
 //!
@@ -9,10 +10,10 @@
 //!   POST /host/stop       check host.stoppable  → class stop     body {handle}
 //!   POST /host/start      check host.startable  → class start    body {handle}
 //!   POST /host/remove     check host.removable  → class remove   body {handle}
-//!   GET  /host/instances  read host.instances
-//!   GET  /host/roots/<k>  read host.roots       (k: an identity key, hex)
+//!   GET  /host/instances                       → class instances
+//!   GET  /host/roots/<k>                       → class roots   (k: an identity key, hex)
 //!
-//! A program of the step model (sk.program): each request's thread is one of four classes, one
+//! A program of the step model (sk.program): each request's thread is one of six classes, one
 //! method `start`, no fields, done with its answer in one step.
 //!
 //! ONE fact per handle, `host/instance/<handle>`, its latest record the instance's state:
@@ -41,7 +42,7 @@ const eql = std.mem.eql;
 pub const NAME = "host";
 /// The one fact name per handle: this prefix and the handle.
 pub const PREFIX = "host/instance/";
-/// The read row's prefix for "which instances is this key root of".
+/// The row's prefix for "which instances is this key root of".
 pub const ROOTS_PATH = "/host/roots/";
 
 /// The chain instance's handle (gohost/host ChainInstance; the kernel honours kernel.reject only
@@ -57,13 +58,15 @@ pub const Op = enum { create, stop, start, remove };
 /// A request's class holds no fields: it is done in its one step.
 pub const None = struct {};
 
-/// The program: the four classes, their four checks, the two reads.
+/// The program: the six classes, the four checks.
 pub const spec = .{
     .classes = .{
         .create = sk.Class(None, .{ .start = classOf(.create) }),
         .stop = sk.Class(None, .{ .start = classOf(.stop) }),
         .start = sk.Class(None, .{ .start = classOf(.start) }),
         .remove = sk.Class(None, .{ .start = classOf(.remove) }),
+        .instances = sk.Class(None, .{ .start = listOf(instances) }),
+        .roots = sk.Class(None, .{ .start = listOf(roots) }),
     },
     .checks = .{
         .creatable = checkOf(.create),
@@ -71,7 +74,6 @@ pub const spec = .{
         .startable = checkOf(.start),
         .removable = checkOf(.remove),
     },
-    .reads = .{ .instances = instances, .roots = roots },
 };
 
 pub fn main() u8 {
@@ -163,8 +165,8 @@ fn latest(c: anytype, handle: []const u8) !?Value {
     return rows.array[rows.array.len - 1].get("record");
 }
 
-/// Every handle's latest record (`r` a read's context).
-fn all(r: *sk.Read) ![]const Value {
+/// Every handle's latest record (`r` a step).
+fn all(r: *sk.Step) ![]const Value {
     const a = r.a;
     var q = cbor.MapBuilder.init(a);
     try q.put("prefix", cbor.string(PREFIX));
@@ -234,7 +236,21 @@ fn step(s: *sk.Step, op: Op, req: sk.Request, at: i64) !Value {
     return jsonAnswer(a, 200, body.value());
 }
 
-// ---------------------------------------------------------------- the reads
+// ---------------------------------------------------------------- the lists
+
+/// The class of a list: its one method, `start`, over the request — done with the list's answer;
+/// nothing stated.
+fn listOf(comptime f: fn (*sk.Step, sk.Request) anyerror!Value) fn (*None, sk.Arrival, *sk.Step) anyerror!sk.Next {
+    return struct {
+        fn g(_: *None, arr: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
+            const req = switch (arr.kind) {
+                .request => |r| r,
+                else => return sk.report("host: a list's class starts on a request"),
+            };
+            return s.done(try f(s, req));
+        }
+    }.g;
+}
 
 /// The entry of a list: {handle, state, image, root, at}.
 fn entry(a: Allocator, rec: Value) !Value {
@@ -259,14 +275,14 @@ pub fn pick(a: Allocator, recs: []const Value, key: ?[]const u8) ![]Value {
     return out.items;
 }
 
-fn instances(r: *sk.Read, _: sk.Request) anyerror!Value {
+fn instances(r: *sk.Step, _: sk.Request) anyerror!Value {
     const a = r.a;
     var m = cbor.MapBuilder.init(a);
     try m.put("instances", .{ .array = try pick(a, try all(r), null) });
     return jsonAnswer(a, 200, m.value());
 }
 
-fn roots(r: *sk.Read, req: sk.Request) anyerror!Value {
+fn roots(r: *sk.Step, req: sk.Request) anyerror!Value {
     const a = r.a;
     const path = req.path;
     const key = if (std.mem.startsWith(u8, path, ROOTS_PATH)) path[ROOTS_PATH.len..] else "";
@@ -279,7 +295,7 @@ fn roots(r: *sk.Read, req: sk.Request) anyerror!Value {
 
 // ---------------------------------------------------------------- answers
 
-/// A read's or a step's answer: `{status, type, body}`, the body JSON.
+/// A step's answer: `{status, type, body}`, the body JSON.
 pub fn jsonAnswer(a: Allocator, status: u16, v: Value) !Value {
     var m = cbor.MapBuilder.init(a);
     try m.put("status", cbor.int(status));
@@ -392,6 +408,6 @@ test "the manifest names the six rows and every function" {
     const text = @import("app_json").text;
     for ([_][]const u8{ "/host/create", "/host/stop", "/host/start", "/host/remove", "/host/instances", "/host/roots/" }) |p|
         try testing.expect(std.mem.indexOf(u8, text, p) != null);
-    inline for (.{ spec.classes, spec.checks, spec.reads }) |group|
+    inline for (.{ spec.classes, spec.checks }) |group|
         inline for (@typeInfo(@TypeOf(group)).@"struct".fields) |f| try testing.expect(std.mem.indexOf(u8, text, "\"host." ++ f.name ++ "\"") != null);
 }

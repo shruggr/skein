@@ -21,7 +21,6 @@ import (
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
-	"github.com/shruggr/skein/gohost/auth"
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/front"
@@ -206,8 +205,9 @@ func (h *held) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 // signedRecord: what a carrier does with a signed request before ServeRecord — the signature
-// gathered by the host's module, the session gate passed — and the Record.
-func (v *env) signedRecord(t testing.TB, s sent, gate bool) (string, front.Record) {
+// gathered by the host's module — and the Record. (The session is the instance's fact: the door reads
+// it.)
+func (v *env) signedRecord(t testing.TB, s sent) (string, front.Record) {
 	t.Helper()
 	u, err := url.Parse(s.url)
 	if err != nil {
@@ -221,12 +221,6 @@ func (v *env) signedRecord(t testing.TB, s sent, gate bool) (string, front.Recor
 	if err != nil || req.Refused != nil {
 		t.Fatalf("gathering: %v %+v", err, req.Refused)
 	}
-	h, _, _ := v.h.Front().InstanceOf(u.Host, u.EscapedPath())
-	if gate {
-		if _, out := v.h.Sessions().Take(h, req.Session, req.Peer, req.Nonce); out != auth.Live {
-			t.Fatalf("the session gate: %v", out)
-		}
-	}
 	q := ""
 	if u.RawQuery != "" {
 		q = "?" + u.RawQuery
@@ -235,9 +229,9 @@ func (v *env) signedRecord(t testing.TB, s sent, gate bool) (string, front.Recor
 }
 
 // H1: a signed record handed in is checked by the kernel. The answers equal the HTTP answers to the
-// same routes before signing; the door names brc104 and the client's key; a signature that does
-// not verify gets the kernel's 401 and nothing is logged; the same record handed in again (no gate)
-// gets the kernel's 409 (its `kernel/unique` fact).
+// same routes; the door names brc104 and the client's key; a signature that does not verify gets the
+// kernel's 401 and nothing is logged; the same record handed in again gets the kernel's 409 (its
+// `kernel/unique` fact). A read row's answer to a signed record is the read's, plain.
 func TestServeRecordSigned(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{})
@@ -245,13 +239,11 @@ func TestServeRecordSigned(t *testing.T) {
 		k, _ := ec.NewPrivateKey()
 		w, _ := wallet.NewCompletedProtoWallet(k)
 		tr := &held{base: dialer(v.h.Addr().String())}
-		c := &client{key: k, af: authhttp.New(w, authhttp.WithHttpClientTransport(tr), authhttp.WithoutLogging())}
-		read := c.fetch(t, "GET", v.at("appa", "/read"), "", nil)
-		read.header = tr.last
+		c := newClient(k, w, tr)
 		ping := c.fetch(t, "POST", v.at("appa", "/ping"), "application/octet-stream", []byte("hi"))
 		ping.header = tr.last
-		if read.status != 200 || ping.status != 200 || !signedReply(read) || !signedReply(ping) {
-			t.Fatalf("over HTTP: %s %s", read, ping)
+		if ping.status != 200 || !signedReply(ping) {
+			t.Fatalf("over HTTP: %s", ping)
 		}
 		tr.mu.Lock()
 		tr.hold = true
@@ -269,9 +261,11 @@ func TestServeRecordSigned(t *testing.T) {
 		if len(tr.got) < 2 {
 			t.Fatalf("held %d requests", len(tr.got))
 		}
-		hostR, recR := v.signedRecord(t, tr.got[0], true)
-		hostP, recP := v.signedRecord(t, tr.got[1], true)
-		sameAnswer(t, "signed read", read, v.handIn(hostR, recR))
+		hostR, recR := v.signedRecord(t, tr.got[0])
+		hostP, recP := v.signedRecord(t, tr.got[1])
+		if rr := v.handIn(hostR, recR); rr.status != 200 || signedReply(rr) {
+			t.Fatalf("a signed read handed in: %s", rr)
+		}
 
 		// A signature that does not verify (the read's, on the /ping record): the kernel's 401.
 		tip := v.tipOf("appa")
@@ -291,7 +285,7 @@ func TestServeRecordSigned(t *testing.T) {
 		if d["scheme"] != "brc104" || !bytes.Equal(d["principal"].([]byte), k.PubKey().Compressed()) {
 			t.Fatalf("door %v", d)
 		}
-		// Again, past no gate: the kernel's `kernel/unique` fact refuses it.
+		// Again: the kernel's `kernel/unique` fact refuses it.
 		r = v.handIn(hostP, recP)
 		wantErr(t, r, 409, "ERR_REPLAYED")
 		if _, _, desc := hostErr(t, r); !strings.Contains(desc, "admitted already") {

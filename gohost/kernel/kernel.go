@@ -36,8 +36,9 @@ type Peers struct {
 	// Notify: say and panic (text). The kernel hands the host no fact: the store reports every save.
 	Notify func(op string, v []byte)
 	// BRC104: the host's signer of the kernel's answers to brc104 requests, the kernel's named call
-	// `brc104.sign` (plan-ka-brc104 2.1; auth.Signer.Answer): the answer as stated, dag-cbor
-	// {session, peer, request_id, status, headers, body} → {version, identityKey, nonce, signature}.
+	// `brc104.sign` (plan-ka-brc104 2.1; auth.Signer.Answer), asked only by a brc104 thread's ending
+	// step: the answer as stated, dag-cbor {peer, peer_nonce, request_id, status, headers, body} (peer
+	// and peer_nonce from the instance's session fact) → {version, identityKey, nonce, signature}.
 	// An error is carried to the kernel as its text (the answer then stands unsigned). Nil: "this host
 	// answers no brc104.sign".
 	BRC104 func(v []byte) ([]byte, error)

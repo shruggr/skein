@@ -11,8 +11,8 @@ import (
 
 // dropped: answer headers the host does not pass from a kernel answer: the framing and connection
 // fields net/http owns (RFC 9110 §7.6.1; an app's Content-Length would be written as given and break
-// the response), content-type (the answer's `type` sets it), and the BRC-104 reply headers (the
-// host's own: front/signed.go signAndWrite).
+// the response), content-type (the answer's `type` sets it), and the BRC-104 reply headers (rendered
+// from the answer's signature part only: front/signed.go rendered).
 var dropped = map[string]bool{
 	"content-length": true, "transfer-encoding": true, "connection": true, "keep-alive": true,
 	"proxy-connection": true, "te": true, "trailer": true, "upgrade": true, "content-type": true,
@@ -23,18 +23,28 @@ var dropped = map[string]bool{
 func validStatus(s int64) bool { return s >= 200 && s <= 599 }
 
 // writeAnswer: a kernel answer {status, type?, headers?, body, signature?} as given (kernel-zig/src/
-// scheduler.zig Answer). The body is never parsed or rewritten. A brc104 request's answer carries the
-// signature part the kernel's call made (signAndWrite renders it).
-func (f *Front) writeAnswer(w http.ResponseWriter, ans map[string]any) {
+// scheduler.zig Answer). The body is never parsed or rewritten. brc104: the answer is a handled
+// thread's ending step's to a brc104 request: its signature part (made by the kernel's call
+// `brc104.sign` while that step was built) is rendered as the six x-bsv-auth-* headers; none (the
+// signer signed none) is 500 ERR_HOST, plain. Every other answer (a read's, a refusal) is written as
+// it is, plain.
+func (f *Front) writeAnswer(w http.ResponseWriter, ans map[string]any, brc104 bool) {
 	status, _ := ans["status"].(int64)
 	if !validStatus(status) {
 		f.log.Warn("front: an answer with a status net/http does not write", "status", ans["status"])
 		writeError(w, http.StatusInternalServerError, "ERR_HOST", fmt.Sprintf("the handler answered status %v", ans["status"]))
 		return
 	}
-	if sw, ok := w.(*signingWriter); ok { // a brc104 request: the kernel's answer, its part (plan-ka-brc104)
-		sw.kernel = true
-		sw.part, _ = ans["signature"].(map[string]any)
+	var auth map[string]string
+	if brc104 {
+		part, _ := ans["signature"].(map[string]any)
+		hs, ok := rendered(part)
+		if !ok {
+			f.log.Error("front: a kernel answer to a brc104 request carries no signature")
+			writeError(w, http.StatusInternalServerError, "ERR_HOST", "the host could not sign its answer")
+			return
+		}
+		auth = hs
 	}
 	hd := w.Header()
 	if hs, ok := ans["headers"].(map[string]any); ok {
@@ -52,6 +62,9 @@ func (f *Front) writeAnswer(w http.ResponseWriter, ans map[string]any) {
 		hd.Set("Content-Type", t)
 	} else {
 		hd["Content-Type"] = nil // no Content-Type, and no sniffing by net/http
+	}
+	for k, v := range auth {
+		hd.Set(k, v)
 	}
 	body, _ := ans["body"].([]byte)
 	w.WriteHeader(int(status))

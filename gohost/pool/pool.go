@@ -83,8 +83,8 @@ type Config struct {
 	// request of that name). Nil: "this host answers no chain".
 	Chain Chain
 	// BRC104: the host's signer of the kernel's answers to brc104 requests (`brc104.sign`;
-	// kernel.Peers.BRC104), bound with the call's ctx and handle for every call, a view pass's and a
-	// job's alike. Nil: "this host answers no brc104.sign" (the answers stand unsigned).
+	// kernel.Peers.BRC104; asked only by a brc104 thread's ending step), bound with the call's ctx and
+	// handle. Nil: "this host answers no brc104.sign" (the answers stand unsigned).
 	BRC104 func(ctx context.Context, handle string, v []byte) ([]byte, error)
 	// Log: `say` lines (Debug), discards (Warn). Nil: slog.Default().
 	Log *slog.Logger

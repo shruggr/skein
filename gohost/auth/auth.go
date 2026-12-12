@@ -1,14 +1,15 @@
-// Package auth loads and calls skein's BRC-103/104 library module (WP-Z1; gohost/authwasm, built
-// from kernel-zig/src/auth_module.zig): BRC-103's handshake answer, the gathering of a BRC-104
-// request's x-bsv-auth-* headers into the request record's brc104 signature, and BRC-104's reply
-// signing — of the host's own answers (the front) and of the kernel's, through its call `brc104.sign`
-// (Signer, plan-ka-brc104). The logic is the module's (Zig, the kernel's own framing in authfetch.zig);
-// this package is the loader and the three calls. The module asks for key work in BRC-100 wallet frames, which
-// the Wallet given to New answers (keys.Answer: the instance's key, as the kernel's check uses).
+// Package auth loads and calls skein's BRC-104 library module (WP-Z1; gohost/authwasm, built from
+// kernel-zig/src/auth_module.zig): the gathering of a BRC-104 request's x-bsv-auth-* headers into the
+// request record's brc104 signature, and BRC-104's reply signing of the kernel's answers, through its
+// call `brc104.sign` while a handled thread's ending step is built (Signer, plan-ka-brc104). The
+// BRC-103 handshake is the instance's own step (the kernel's operation `kernel.session`) and the
+// sessions are its facts: nothing here answers a handshake or keeps a session. The logic is the
+// module's (Zig, the kernel's own framing in authfetch.zig); this package is the loader and the two
+// calls. The module asks for key work in BRC-100 wallet frames, which the Wallet given to New answers
+// (keys.Answer: the instance's key, as the kernel's check uses).
 //
-// The module keeps nothing between calls: the sessions are the host's (WP-H9), every random value is
-// the caller's. A Module is safe for concurrent use: each call borrows an idle module instance (or
-// makes one) and gives it back.
+// The module keeps nothing between calls; the reply's random nonce is the caller's. A Module is safe
+// for concurrent use: each call borrows an idle module instance (or makes one) and gives it back.
 package auth
 
 import (

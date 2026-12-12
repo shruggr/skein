@@ -5,8 +5,10 @@ The kernel makes the instance's first step from it. Making an instance from an i
 [HOST.md](../docs/HOST.md) ("Making instances"); writing one for an app is
 [APPS.md](../docs/APPS.md) §14.
 
-- `default/`: root's kernel operations and the claim row; no apps. An app's own image starts from its
-  `etc/routes.json`.
+- `default/`: root's kernel operations, the claim row and the BRC-104 handshake row (`POST
+  /.well-known/auth`, role `anyone`, `kernel.session`); no apps. An app's own image starts from its
+  `etc/routes.json`. An image without the handshake row serves no BRC-104 client: its sessions are the
+  instance's facts, made only by that row.
 
 ## An image's files
 

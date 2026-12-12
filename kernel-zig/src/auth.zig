@@ -1,12 +1,12 @@
-// WP-Z1: BRC-103's handshake answer and BRC-104's request gathering and reply signing — the logic of
-// skein's first library module (auth_module.zig is its wasm root: `zig build auth --release` →
-// zig-out/auth/skein-auth.wasm). The framing is the kernel's own (authfetch.zig), the wallet frames
-// the kernel's own (signer.zig): one source for both builds.
+// WP-Z1: BRC-103's handshake answer and BRC-104's request gathering and reply signing. The handshake
+// is the kernel's (its operation `kernel.session`, scheduler.zig: initialRequestOf in the admitting
+// call, initialResponse in the step, which signs through the instance's wallet and states the session
+// `kernel/session/<hex>`). The request gathering and the reply signing are skein's first library
+// module (auth_module.zig is its wasm root: `zig build auth --release` → zig-out/auth/skein-auth.wasm).
+// The framing is the kernel's own (authfetch.zig), the wallet frames the kernel's own (signer.zig): one
+// source for both builds.
 //
-// One call: a dag-cbor frame {op, v} → {ok: <value>} | {error: <text>}. Three ops:
-//   handshake  {body: bytes, random: bytes(48)}
-//              → {answer: {status: 200, type: "application/json", body: bytes}, session: {nonce: text,
-//                 peer: bytes(33), peer_nonce: text}} | {refused: {status, code, reason}}
+// The module: one call, a dag-cbor frame {op, v} → {ok: <value>} | {error: <text>}. Two ops:
 //   request    {headers: {name: text}}
 //              → {signature: <the record's brc104 map>, session: text, peer: bytes(33), nonce: text}
 //                | {refused: {status, code, reason}}
@@ -16,8 +16,8 @@
 //                 -signature: text}}
 // `refused` is the CLIENT's fault (its request is malformed); `error` is the host's (a frame it made
 // wrong, or its wallet failed). Key work goes through the wallet frames (getPublicKey for the
-// identity, createSignature); nothing is kept between calls: the host keeps the sessions and gives
-// every random value. Nothing here verifies a client's signature: that is the kernel's (door.zig).
+// identity, createSignature); nothing is kept between calls; the host gives the reply's random nonce.
+// Nothing here verifies a client's signature: that is the kernel's (door.zig).
 //
 // The two nonce lengths are the clients' rules (both SDKs make and check them so):
 //   SESSION_NONCE = 48 bytes: our session nonce, the handshake answer's initialNonce, which a request
@@ -25,7 +25,8 @@
 //     (dist/esm/src/auth/AuthMessageValidation.js:291 initialResponse.initialNonce, :313
 //     general.yourNonce; ts-stack-main src/auth/AuthMessageValidation.ts:359, :389). Both SDKs make
 //     theirs as 16 random bytes ‖ a 32-byte HMAC (go-sdk auth/utils/create_nonce.go:17, :44); ours is
-//     48 random bytes from the host: no HMAC, the host's session table is the check.
+//     SHA-384 of the handshake's stored request record (dag-cbor): one request, one session; the
+//     session fact is the check.
 //   MESSAGE_NONCE = 32 bytes: a reply's x-bsv-auth-nonce (AuthMessageValidation.js:312 general.nonce;
 //     ts-stack-main AuthMessageValidation.ts:388; go-sdk auth/peer.go:275 RandomBase64(32)).
 const std = @import("std");
@@ -71,10 +72,9 @@ pub fn call(a: std.mem.Allocator, w: Wallet, frame: []const u8) !Out {
     const op = Value.str(f.get("op")) orelse return fail("frame: no op");
     const v = f.get("v") orelse .null;
     if (v != .map) return fail(try std.fmt.allocPrint(a, "{s}: v is a map", .{op}));
-    if (std.mem.eql(u8, op, "handshake")) return handshake(a, w, v);
     if (std.mem.eql(u8, op, "request")) return request(a, v);
     if (std.mem.eql(u8, op, "reply")) return reply(a, w, v);
-    return fail(try std.fmt.allocPrint(a, "frame: no op {s} (handshake, request, reply)", .{op}));
+    return fail(try std.fmt.allocPrint(a, "frame: no op {s} (request, reply)", .{op}));
 }
 
 // ---------------------------------------------------------------- the wallet
@@ -128,73 +128,86 @@ fn hexLower(a: std.mem.Allocator, bytes: []const u8) ![]u8 {
     return std.fmt.allocPrint(a, "{x}", .{bytes});
 }
 
-// ---------------------------------------------------------------- handshake (BRC-103 §6.1, BRC-104 §6.5)
+// ---------------------------------------------------------------- the handshake (BRC-103 §6.1, BRC-104 §6.5)
+//
+// The kernel's operation `kernel.session` (scheduler.zig): its admitting call refuses what
+// initialRequestOf refuses, plain, with nothing written; its step signs and states the session.
 
-fn handshake(a: std.mem.Allocator, w: Wallet, v: Value) !Out {
-    const body = Value.bytesOf(v.get("body")) orelse return fail("handshake: v.body: want bytes (the POST body as received)");
-    // Our session nonce: SESSION_NONCE (48) random bytes from the host (BRC-103 §6.2; @bsv/sdk
-    // AuthMessageValidation.js:291 refuses any other length).
-    const random = Value.bytesOf(v.get("random")) orelse return fail("handshake: v.random: want 48 bytes");
-    if (random.len != SESSION_NONCE) return fail("handshake: v.random: want 48 bytes");
-    const j = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return refused(a, 400, MALFORMED, "the handshake is a JSON AuthMessage (BRC-104 §6.5)");
-    if (j != .object) return refused(a, 400, MALFORMED, "the handshake is a JSON AuthMessage (BRC-104 §6.5)");
+/// A client's initialRequest, as initialRequestOf took it.
+pub const InitialRequest = struct {
+    /// The client's identity key.
+    client: [33]u8,
+    /// The client's initialNonce, as sent (base64 text), and its bytes.
+    their: []const u8,
+    their_bytes: []const u8,
+};
+
+/// A client's refusal: its request is not a handshake this instance answers (400).
+pub const Refused = struct { status: i64, code: []const u8, reason: []const u8 };
+
+/// The body of a POST to the handshake's row, read as BRC-103's initialRequest, or why not. Pure.
+pub fn initialRequestOf(a: std.mem.Allocator, body: []const u8) !union(enum) { ok: InitialRequest, refused: Refused } {
+    const R = struct {
+        fn f(code: []const u8, reason: []const u8) Refused {
+            return .{ .status = 400, .code = code, .reason = reason };
+        }
+    };
+    const j = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        return .{ .refused = R.f(MALFORMED, "the handshake is a JSON AuthMessage (BRC-104 §6.5)") };
+    };
+    if (j != .object) return .{ .refused = R.f(MALFORMED, "the handshake is a JSON AuthMessage (BRC-104 §6.5)") };
     const o = j.object;
-    const mtype = textOf(o, "messageType") orelse return refused(a, 400, MALFORMED, "the AuthMessage names no messageType");
-    if (!std.mem.eql(u8, mtype, "initialRequest")) return refused(a, 400, UNSUPPORTED, "this host takes only an initialRequest here: no certificates are requested or sent");
+    const mtype = textOf(o, "messageType") orelse return .{ .refused = R.f(MALFORMED, "the AuthMessage names no messageType") };
+    if (!std.mem.eql(u8, mtype, "initialRequest")) return .{ .refused = R.f(UNSUPPORTED, "this instance takes only an initialRequest here: no certificates are requested or sent") };
     const version = textOf(o, "version") orelse "";
-    if (!std.mem.eql(u8, version, authfetch.VERSION)) return refused(a, 400, MALFORMED, "version: this host speaks 0.1");
+    if (!std.mem.eql(u8, version, authfetch.VERSION)) return .{ .refused = R.f(MALFORMED, "version: this instance speaks 0.1") };
     const key_hex = textOf(o, "identityKey") orelse "";
     var client: [33]u8 = undefined;
-    if (key_hex.len != 66) return refused(a, 400, MALFORMED, "identityKey: not an identity key (33 bytes, hex)");
-    _ = std.fmt.hexToBytes(&client, key_hex) catch return refused(a, 400, MALFORMED, "identityKey: not an identity key (33 bytes, hex)");
-    if (client[0] != 2 and client[0] != 3) return refused(a, 400, MALFORMED, "identityKey: not an identity key (33 bytes, hex)");
+    if (key_hex.len != 66) return .{ .refused = R.f(MALFORMED, "identityKey: not an identity key (33 bytes, hex)") };
+    _ = std.fmt.hexToBytes(&client, key_hex) catch return .{ .refused = R.f(MALFORMED, "identityKey: not an identity key (33 bytes, hex)") };
+    if (client[0] != 2 and client[0] != 3) return .{ .refused = R.f(MALFORMED, "identityKey: not an identity key (33 bytes, hex)") };
     const their = textOf(o, "initialNonce") orelse "";
-    if (their.len == 0 or their.len > MAX_CLIENT_NONCE) return refused(a, 400, MALFORMED, "initialNonce: base64, at most 512 characters");
-    const their_bytes = unb64(a, their) orelse return refused(a, 400, MALFORMED, "initialNonce: base64, at most 512 characters");
-    if (their_bytes.len == 0) return refused(a, 400, MALFORMED, "initialNonce: base64, at most 512 characters");
+    const bad_nonce = R.f(MALFORMED, "initialNonce: base64, at most 512 characters");
+    if (their.len == 0 or their.len > MAX_CLIENT_NONCE) return .{ .refused = bad_nonce };
+    const their_bytes = unb64(a, their) orelse return .{ .refused = bad_nonce };
+    if (their_bytes.len == 0) return .{ .refused = bad_nonce };
+    return .{ .ok = .{ .client = client, .their = their, .their_bytes = their_bytes } };
+}
 
-    const ours = try b64(a, random);
-    const id = switch (try identity(a, w, "handshake")) {
-        .ok => |k| k,
-        .err => |m| return fail(m),
-    };
-    // The response is signed over theirs ‖ ours, key ID "<theirs> <ours>" (@bsv/sdk Peer
-    // processInitialRequest; go-sdk peer.go handleInitialRequest).
-    const data = try std.mem.concat(a, u8, &.{ their_bytes, random });
-    const key_id = try std.fmt.allocPrint(a, "{s} {s}", .{ their, ours });
-    const sig = switch (try sign(a, w, "handshake", key_id, &client, data)) {
+/// The handshake's answer to `ir`: the initialResponse JSON, signed through the instance's wallet
+/// `w` over theirs ‖ ours under key ID "<theirs> <ours>", counterparty the client (@bsv/sdk Peer
+/// processInitialRequest; go-sdk peer.go handleInitialRequest); `ours`
+/// our SESSION_NONCE (48) bytes; `instance` the instance's key. Also the session {nonce: <ours, base64>, peer: <the client's key>,
+/// peer_nonce: <theirs, as sent>}. `err`: the wallet's failure text.
+pub fn initialResponse(a: std.mem.Allocator, w: Wallet, instance: []const u8, ir: InitialRequest, ours_bytes: *const [SESSION_NONCE]u8) !union(enum) { ok: struct { body: []u8, session: Value }, err: []const u8 } {
+    const ours = try b64(a, ours_bytes);
+    const data = try std.mem.concat(a, u8, &.{ ir.their_bytes, ours_bytes });
+    const key_id = try std.fmt.allocPrint(a, "{s} {s}", .{ ir.their, ours });
+    const sig = switch (try sign(a, w, "handshake", key_id, &ir.client, data)) {
         .ok => |s| s,
-        .err => |m| return fail(m),
+        .err => |m| return .{ .err = m },
     };
-
     var out = std.array_list.Managed(u8).init(a);
     try out.appendSlice("{\"version\":");
     try json.quote(&out, authfetch.VERSION);
     try out.appendSlice(",\"messageType\":\"initialResponse\",\"identityKey\":");
-    try json.quote(&out, try hexLower(a, id));
+    try json.quote(&out, try hexLower(a, instance));
     try out.appendSlice(",\"initialNonce\":");
     try json.quote(&out, ours);
     try out.appendSlice(",\"yourNonce\":");
-    try json.quote(&out, their);
+    try json.quote(&out, ir.their);
     try out.appendSlice(",\"requestedCertificates\":{\"certifiers\":[],\"types\":{}},\"signature\":[");
     for (sig, 0..) |b, i| {
         if (i > 0) try out.append(',');
         try out.print("{d}", .{b});
     }
     try out.appendSlice("]}");
-
-    var ans = cbor.MapBuilder.init(a);
-    try ans.put("status", cbor.int(200));
-    try ans.put("type", cbor.string("application/json"));
-    try ans.put("body", .{ .bytes = out.items });
     var sess = cbor.MapBuilder.init(a);
     try sess.put("nonce", cbor.string(ours));
-    try sess.put("peer", .{ .bytes = try a.dupe(u8, &client) });
-    try sess.put("peer_nonce", cbor.string(their));
-    var m = cbor.MapBuilder.init(a);
-    try m.put("answer", ans.value());
-    try m.put("session", sess.value());
-    return .{ .ok = m.value() };
+    try sess.put("peer", .{ .bytes = try a.dupe(u8, &ir.client) });
+    try sess.put("peer_nonce", cbor.string(ir.their));
+    return .{ .ok = .{ .body = out.items, .session = sess.value() } };
 }
 
 fn textOf(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -334,39 +347,36 @@ fn initialRequest(a: std.mem.Allocator, mtype: []const u8, version: []const u8, 
     return std.fmt.allocPrint(a, "{{\"version\":\"{s}\",\"messageType\":\"{s}\",\"identityKey\":\"{s}\",\"initialNonce\":\"{s}\",\"requestedCertificates\":{{\"certifiers\":[],\"types\":{{}}}}}}", .{ version, mtype, key, nonce });
 }
 
-test "auth (WP-Z1): handshake — the initialResponse, signed over theirs ‖ ours under key ID \"<theirs> <ours>\", counterparty the client; the session" {
+test "auth (WP-Z1): the handshake — the initialResponse, signed over theirs ‖ ours under key ID \"<theirs> <ours>\", counterparty the client; the session" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tw = TestWallet{ .frames = .init(a) };
     const body = try initialRequest(a, "initialRequest", "0.1", CLIENT_HEX, THEIRS);
-    const out = try call(a, tw.wallet(), try frameOf(a, "handshake", try map(a, .{ .{ "body", Value{ .bytes = body } }, .{ "random", Value{ .bytes = &RANDOM } } })));
-    const ok = out.ok;
+    const ir = (try initialRequestOf(a, body)).ok;
+    const out = (try initialResponse(a, tw.wallet(), &TestWallet.KEY, ir, &RANDOM)).ok;
     const ours = "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpa";
-    // The wallet was asked exactly: the identity key, then the signature.
-    try testing.expectEqual(@as(usize, 2), tw.frames.items.len);
-    try testing.expectEqualSlices(u8, &.{ 8, 0, 1, 0, 0xff, 0 }, tw.frames.items[0]);
+    // The wallet was asked exactly: the signature (the identity is the caller's).
+    try testing.expectEqual(@as(usize, 1), tw.frames.items.len);
     const want_data = [_]u8{ 0xab, 0xcd, 0xef, 0x12, 0x34, 0x56, 0x78, 0x90 } ++ RANDOM;
-    try testing.expectEqualSlices(u8, try signFrame(a, THEIRS ++ " " ++ ours, &want_data), tw.frames.items[1]);
-    // The answer.
-    const ans = ok.get("answer").?;
-    try testing.expectEqual(@as(i128, 200), Value.intOf(ans.get("status")).?);
-    try testing.expectEqualStrings("application/json", Value.str(ans.get("type")).?);
+    try testing.expectEqualSlices(u8, try signFrame(a, THEIRS ++ " " ++ ours, &want_data), tw.frames.items[0]);
     const want_json = "{\"version\":\"0.1\",\"messageType\":\"initialResponse\",\"identityKey\":\"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" ++ "\",\"initialNonce\":\"" ++ ours ++ "\",\"yourNonce\":\"" ++ THEIRS ++ "\",\"requestedCertificates\":{\"certifiers\":[],\"types\":{}},\"signature\":[48,6,2,1,1,2,1,2]}";
-    try testing.expectEqualStrings(want_json, Value.bytesOf(ans.get("body")).?);
-    // The session the host keeps.
-    const s = ok.get("session").?;
+    try testing.expectEqualStrings(want_json, out.body);
+    const s = out.session;
     try testing.expectEqualStrings(ours, Value.str(s.get("nonce")).?);
     try testing.expectEqualSlices(u8, &CLIENT, Value.bytesOf(s.get("peer")).?);
     try testing.expectEqualStrings(THEIRS, Value.str(s.get("peer_nonce")).?);
+    // The wallet's failure: its text.
+    tw.fail_sig = true;
+    try testing.expectEqualStrings("handshake: the wallet's signature: no key!", (try initialResponse(a, tw.wallet(), &TestWallet.KEY, ir, &RANDOM)).err);
 }
 
-test "auth (WP-Z1): handshake refusals — the client's: 400, no wallet call; the host's: an error" {
+test "auth (WP-Z1): the handshake's refusals — the client's: 400, nothing asked of a wallet" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var tw = TestWallet{ .frames = .init(a) };
     const cases = [_]struct { body: []const u8, code: []const u8 }{
+        .{ .body = "", .code = MALFORMED },
         .{ .body = "{", .code = MALFORMED },
         .{ .body = "[1]", .code = MALFORMED },
         .{ .body = "{\"version\":\"0.1\"}", .code = MALFORMED },
@@ -382,17 +392,10 @@ test "auth (WP-Z1): handshake refusals — the client's: 400, no wallet call; th
         .{ .body = try initialRequest(a, "initialRequest", "0.1", CLIENT_HEX, "QUFB" ** 129), .code = MALFORMED }, // 516 characters
     };
     for (cases) |c| {
-        const out = try call(a, tw.wallet(), try frameOf(a, "handshake", try map(a, .{ .{ "body", Value{ .bytes = c.body } }, .{ "random", Value{ .bytes = &RANDOM } } })));
-        const r = out.ok.get("refused").?;
-        try testing.expectEqual(@as(i128, 400), Value.intOf(r.get("status")).?);
-        try testing.expectEqualStrings(c.code, Value.str(r.get("code")).?);
+        const r = (try initialRequestOf(a, c.body)).refused;
+        try testing.expectEqual(@as(i64, 400), r.status);
+        try testing.expectEqualStrings(c.code, r.code);
     }
-    try testing.expectEqual(@as(usize, 0), tw.frames.items.len);
-    // The host's own defects and its wallet's failure: errors, not refusals.
-    const good = try initialRequest(a, "initialRequest", "0.1", CLIENT_HEX, THEIRS);
-    try testing.expectEqualStrings("handshake: v.random: want 48 bytes", (try call(a, tw.wallet(), try frameOf(a, "handshake", try map(a, .{ .{ "body", Value{ .bytes = good } }, .{ "random", Value{ .bytes = &RANDOM32 } } })))).err);
-    tw.fail_sig = true;
-    try testing.expectEqualStrings("handshake: the wallet's signature: no key!", (try call(a, tw.wallet(), try frameOf(a, "handshake", try map(a, .{ .{ "body", Value{ .bytes = good } }, .{ "random", Value{ .bytes = &RANDOM } } })))).err);
 }
 
 /// A request's six x-bsv-auth-* headers (mixed case) and others.
@@ -413,7 +416,7 @@ test "auth (WP-Z1): request — the record's brc104 signature from the headers, 
     defer arena.deinit();
     const a = arena.allocator();
     var tw = TestWallet{ .frames = .init(a) };
-    // Any yourNonce text (WP-K7: the session is the host's; the door checks the signature only).
+    // The module gathers any yourNonce text (whether it names a session is the kernel's door's).
     const your = "server-nonce";
     const out = try call(a, tw.wallet(), try frameOf(a, "request", try map(a, .{.{ "headers", try authHeaders(a, your) }})));
     const ok = out.ok;
@@ -556,7 +559,7 @@ test "auth (WP-Z1): frame errors" {
     var tw = TestWallet{ .frames = .init(a) };
     try testing.expectEqualStrings("frame: not dag-cbor", (try call(a, tw.wallet(), &.{0xff})).err);
     try testing.expectEqualStrings("frame: no op", (try call(a, tw.wallet(), try cbor.encode(a, try map(a, .{.{ "v", cbor.int(1) }})))).err);
-    try testing.expectEqualStrings("frame: no op verify (handshake, request, reply)", (try call(a, tw.wallet(), try frameOf(a, "verify", try map(a, .{.{ "x", cbor.int(1) }})))).err);
+    try testing.expectEqualStrings("frame: no op verify (request, reply)", (try call(a, tw.wallet(), try frameOf(a, "verify", try map(a, .{.{ "x", cbor.int(1) }})))).err);
     try testing.expectEqualStrings("request: v is a map", (try call(a, tw.wallet(), try frameOf(a, "request", .null))).err);
 }
 
@@ -566,11 +569,11 @@ test "auth (WP-Z1): the nonce lengths the clients require — the handshake answ
     const a = arena.allocator();
     var tw = TestWallet{ .frames = .init(a) };
     const body = try initialRequest(a, "initialRequest", "0.1", CLIENT_HEX, THEIRS);
-    const hs = (try call(a, tw.wallet(), try frameOf(a, "handshake", try map(a, .{ .{ "body", Value{ .bytes = body } }, .{ "random", Value{ .bytes = &RANDOM } } })))).ok;
-    const j = try std.json.parseFromSliceLeaky(std.json.Value, a, Value.bytesOf(hs.get("answer").?.get("body")).?, .{});
+    const hs = (try initialResponse(a, tw.wallet(), &TestWallet.KEY, (try initialRequestOf(a, body)).ok, &RANDOM)).ok;
+    const j = try std.json.parseFromSliceLeaky(std.json.Value, a, hs.body, .{});
     const initial = j.object.get("initialNonce").?.string;
     try testing.expectEqual(@as(usize, 48), unb64(a, initial).?.len);
-    try testing.expectEqual(@as(usize, 48), unb64(a, Value.str(hs.get("session").?.get("nonce")).?).?.len);
+    try testing.expectEqual(@as(usize, 48), unb64(a, Value.str(hs.session.get("nonce")).?).?.len);
     const rp = (try call(a, tw.wallet(), try frameOf(a, "reply", try map(a, .{ .{ "request_id", cbor.string("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=") }, .{ "status", cbor.int(200) }, .{ "headers", try map(a, .{}) }, .{ "body", Value{ .bytes = "" } }, .{ "peer", Value{ .bytes = &CLIENT } }, .{ "peer_nonce", cbor.string(initial) }, .{ "random", Value{ .bytes = &RANDOM32 } } })))).ok;
     try testing.expectEqual(@as(usize, 32), unb64(a, Value.str(rp.get("headers").?.get("x-bsv-auth-nonce")).?).?.len);
 }

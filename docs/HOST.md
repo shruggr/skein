@@ -105,9 +105,15 @@ A request is unsigned or signed.
 
 - **Unsigned**: plain HTTP. The same unsigned request is the same thread (MODEL.md).
 - **BRC-104**: the client shakes hands at the instance's `POST /.well-known/auth` and signs each request
-  with BRC-104 headers (go-sdk's `authhttp.AuthFetch`, ts-sdk's `AuthFetch`). The host checks the request
-  names a live session and an unused nonce (`401 ERR_SESSION`, `409 ERR_REPLAYED`); the kernel checks the
-  signature itself. Every answer after that gate is signed for the client.
+  with BRC-104 headers (go-sdk's `authhttp.AuthFetch`, ts-sdk's `AuthFetch`). The handshake is the
+  instance's own row (`kernel.session`): a recorded thread whose one step states the session as a fact
+  of the instance (MODEL.md). The host only gathers the six `x-bsv-auth-*` headers into the record's
+  signature (`400 ERR_AUTH_MALFORMED` when they are not all there); the kernel checks the session (`401
+  ERR_SESSION`), the nonce (`409 ERR_REPLAYED`) and the signature itself. The answer of a thread that
+  handled the request is signed for the client: the host renders the signature part its ending step
+  keeps as the `x-bsv-auth-*` headers. Every refusal and a read row's answer are plain; a BRC-104
+  client library takes a plain answer as an error (go-sdk: `server failed to authenticate`), and on a
+  plain `401` it shakes hands again and sends the request once more.
 - **`signed`**: a request record a host service hands in (not over HTTP), signed by its sender under
   `[2, "metanet handles envelope"]`, key ID `send`, counterparty anyone, over dag-cbor
   `{sender, recipient, nonce, payload}` (`gohost/signed`). The kernel checks it.
@@ -115,7 +121,7 @@ A request is unsigned or signed.
 The kernel's refusals and the host's own errors are JSON `{"status":"error","code","description"}`. The
 host's codes: `ERR_NO_INSTANCE` 404, `ERR_BAD_REQUEST` 400, `ERR_TOO_LARGE` 413, `ERR_BUSY` 503,
 `ERR_STOPPING` 503, `ERR_SIGNED` 401 (a host started without BRC-104), `ERR_HOST` 500.
-<!-- gohost/front/front.go:176-189, 263, 343-355; record.go:145-155; signed.go:141-189 -->
+<!-- gohost/front/front.go; record.go; signed.go gather, rendered; reply.go writeAnswer -->
 
 A request that starts a thread waits for the thread's answer up to `-answer-wait` (30 s). If the
 thread has not ended by then, the client gets `202 {"status":"accepted","description","thread"}`. An
@@ -167,8 +173,6 @@ The chain and peers:
 Limits:
 
 - `-max-body` (4 MiB), `-request-timeout` (60 s), `-answer-wait` (30 s);
-- `-max-sessions` (65,536), `-max-sessions-per-instance` (1,024), `-session-idle` (1 h): BRC-104
-  sessions;
 - `-kernels` (16): kernel calls running at once; `-kernel-memory` (256 MiB): a kernel copy whose memory
   grew past this is not reused; `-cache` (128 MiB): the store's block cache;
 - `-log-level` (`info`).

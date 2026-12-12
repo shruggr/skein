@@ -101,12 +101,6 @@ type Config struct {
 	AnswerWait     time.Duration // 0 → front.DefaultAnswerWait
 	RequestTimeout time.Duration // 0 → front.DefaultRequestTimeout
 
-	// WP-H9: the BRC-103 sessions' bounds (auth.Sessions); 0 → the defaults (65,536 over the host,
-	// 1,024 per instance, 1 h idle).
-	MaxSessions            int
-	MaxSessionsPerInstance int
-	SessionIdle            time.Duration
-
 	Runtime func() engine.Runtime // nil → wazero (mmap memory on linux)
 	Log     *slog.Logger          // nil → slog.Default()
 
@@ -162,7 +156,6 @@ type Host struct {
 	au   *auth.Module
 	sg   *signer.Signer
 	ks   *keys.Keys
-	ses  *auth.Sessions
 	p    *pool.Pool
 	svc  *chain.Service
 	tool *tell.Tool           // the store's report of every save, and the services it tells (gohost/tell)
@@ -270,16 +263,15 @@ func (h *Host) start(ctx context.Context) error {
 	if h.au, err = auth.New(h.rt, authwasm.Bytes(), h.ks.Answer); err != nil {
 		return err
 	}
-	// 5. The sessions, the pool (its brc104 answers signed on them through the module: auth.Signer,
-	// plan-ka-brc104), the front, the delivery service.
-	h.ses = auth.NewSessions(c.MaxSessions, c.MaxSessionsPerInstance, c.SessionIdle)
+	// 5. The pool (a handled thread's answer to a brc104 request signed through the module while its
+	// ending step is built: auth.Signer, plan-ka-brc104), the front, the delivery service.
 	pc := pool.Config{Engine: h.eng, Store: st, Size: c.Kernels, MaxMemory: c.KernelMemory, Wallet: h.ks.Call, Log: h.log, Stopped: h.Stopped,
-		Chain: h.svc, BRC104: (&auth.Signer{M: h.au, S: h.ses}).Answer}
+		Chain: h.svc, BRC104: (&auth.Signer{M: h.au}).Answer}
 	if h.p, err = pool.New(pc); err != nil {
 		return err
 	}
 	h.fr = front.New(front.Options{Pool: h.p, MaxBody: c.MaxBody, AnswerWait: c.AnswerWait, RequestTimeout: c.RequestTimeout, Log: h.log,
-		Auth: h.au, Sessions: h.ses, HostNames: c.HostNames, Stopped: h.Stopped, Default: c.DefaultInstance,
+		Auth: h.au, HostNames: c.HostNames, Stopped: h.Stopped, Default: c.DefaultInstance,
 		Card: h.Card}) // BUILD-host-3 (card.go)
 	if h.fl, err = follow.New(follow.Config{Pool: h.p, Store: st, Log: h.log}); err != nil {
 		return err
@@ -534,9 +526,6 @@ func (h *Host) Maker() *boot.Maker { return h.m }
 
 // Store: the store.
 func (h *Host) Store() store.Engine { return h.st }
-
-// Sessions: the host's BRC-103 sessions (WP-H9; in memory, empty at every start).
-func (h *Host) Sessions() *auth.Sessions { return h.ses }
 
 // Keys: the host's keys, the ones the pool, the BRC-103/104 module and the maker use (H1: a product's
 // own service takes an instance's go-sdk wallet from them, Keys.Wallet).

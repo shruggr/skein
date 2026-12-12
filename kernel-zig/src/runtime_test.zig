@@ -17,6 +17,7 @@ const tree = @import("tree.zig");
 const Store = @import("store.zig").Store;
 const storem = @import("store.zig");
 const authfetch = @import("authfetch.zig");
+const authm = @import("auth.zig");
 const signer = @import("signer.zig");
 const vfsm = @import("vfs.zig");
 const dispatch = @import("dispatch.zig");
@@ -962,8 +963,10 @@ const World = struct {
     no_chain: bool = false,
     /// plan-ka-brc104: what the kernel handed the test signer (`brc104.sign`), each call's dag-cbor in.
     signs: std.ArrayListUnmanaged([]const u8) = .empty,
-    /// The test signer fails with this text (no live session, say).
+    /// The test signer fails with this text.
     sign_fail: ?[]const u8 = null,
+    /// The sessions the World's handshakes made (`sid`): "<key, hex> <label>" → our session nonce.
+    sessions: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     fn a(w: *World) std.mem.Allocator {
         return w.arena.allocator();
@@ -1313,6 +1316,28 @@ const World = struct {
         return w.host().answerOf(t);
     }
 
+    /// BRC-103's handshake by `k` at /.well-known/auth (the row `kernel.session`), its initialNonce
+    /// the base64 of `label`: admitted and its step run (once per key and label); our session nonce
+    /// (base64), as the initialResponse names it — the yourNonce of `k`'s brc104 requests on it. The
+    /// wallet's counts are left as they were before it (the handshake's frame is its own tests').
+    fn sid(w: *World, k: Key, label: []const u8) ![]const u8 {
+        const al = w.a();
+        const name = try std.fmt.allocPrint(al, "{x} {s}", .{ &k.public, label });
+        if (w.sessions.get(name)) |n| return n;
+        const calls = w.wallet.calls;
+        const codes = w.wallet.n_codes;
+        const n_signs = w.wallet.signs;
+        const c = try w.arrive(try plain(al, "/.well-known/auth", try initialRequestBy(al, k, label)));
+        w.wallet.calls = calls;
+        w.wallet.n_codes = codes;
+        w.wallet.signs = n_signs;
+        if (c.answer.?.status != 200) return error.NoSession;
+        const j = try std.json.parseFromSliceLeaky(std.json.Value, al, c.answer.?.body, .{});
+        const ours = j.object.get("initialNonce").?.string;
+        try w.sessions.put(al, name, ours);
+        return ours;
+    }
+
     /// A pass then its write: the committed outcome (the test fails on a refusal).
     fn arrive(w: *World, rec: Value) !Committed {
         return w.arriveAt(rec, 0);
@@ -1650,6 +1675,14 @@ fn signedOverTo(a: std.mem.Allocator, k: Key, recipient: []const u8, p: Value, n
     return m.value();
 }
 
+/// BRC-103's initialRequest by `k` (a stock client's body), its initialNonce the base64 of `label`.
+fn initialRequestBy(a: std.mem.Allocator, k: Key, label: []const u8) ![]u8 {
+    const e = std.base64.standard.Encoder;
+    const nonce = try a.alloc(u8, e.calcSize(label.len));
+    _ = e.encode(nonce, label);
+    return std.fmt.allocPrint(a, "{{\"version\":\"0.1\",\"messageType\":\"initialRequest\",\"identityKey\":\"{x}\",\"initialNonce\":\"{s}\",\"requestedCertificates\":{{\"certifiers\":[],\"types\":{{}}}}}}", .{ &k.public, nonce });
+}
+
 /// A brc104 request from `k` as the host gathers it: x-bsv-auth-* into the signature. `good`: signed
 /// by `k` as a stock client signs it (brc104Signed); else signed by `k` over other bytes (it does
 /// not verify).
@@ -1720,6 +1753,7 @@ fn startRows(a: std.mem.Allocator) ![]const Value {
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/emitkey") }, .{ "role", S("user") }, .{ "handler", S("next.main.emitkey") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/route") }, .{ "role", S("root") }, .{ "handler", S("kernel.route") } }),
         try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/kernel/grant") }, .{ "role", S("root") }, .{ "handler", S("kernel.grant") } }),
+        try row(a, &.{ .{ "kind", S("request") }, .{ "path", S("/.well-known/auth") }, .{ "role", S("anyone") }, .{ "handler", S("kernel.session") } }),
         try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/ev") }, .{ "checks", try strs(a, &.{"next.main.pass"}) }, .{ "handler", S("next.main.event") } }),
     });
 }
@@ -1785,27 +1819,142 @@ test "skein next: a signed request (signed scheme) is admitted, its sender the p
     try testing.expectEqualSlices(u8, after, try w.tip());
 }
 
-test "skein next (WP-K7, item 98): a brc104 request — the signer derives the sender's key, the kernel checks the signature; any yourNonce text taken (the session is the host's)" {
+/// The session `ours` names (kernel/session/<hex>), as stated.
+fn sessionFact(w: *World, ours: []const u8) !?Value {
+    const a = w.a();
+    var b: [authm.SESSION_NONCE]u8 = undefined;
+    try std.base64.standard.Decoder.decode(&b, ours);
+    const rows = try w.store().events(a, .{ .name = try logm.sessionFactName(a, &b), .latest = true });
+    if (rows.len == 0) return null;
+    return try w.store().get(a, rows[0].record);
+}
+
+test "session door: the handshake is the instance's step — POST /.well-known/auth: an admitting step, then ONE kernel.session step whose answer is the initialResponse (plain), signed by the instance's wallet over theirs ‖ ours; ours = SHA-384 of the stored request record; kernel/session/<hex> stated" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    const c = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
+    const before = w.wallet.signs;
+    const rec = try plain(a, "/.well-known/auth", try initialRequestBy(a, kk().admin, "hello-nonce"));
+    const c = try w.arrive(rec);
+    try testing.expectEqualStrings("finished", c.state);
+    // One wallet frame: createSignature (15), asked by the step.
+    try testing.expectEqual(before + 1, w.wallet.signs);
+    try testing.expectEqualSlices(u8, &.{15}, w.wallet.sent());
+    // Two steps: the admitting step and the handler's one (kernel.session, fuel 0).
+    try testing.expectEqual(@as(usize, 2), try w.threadFacts(c.thread.?));
+    const ans = c.answer.?;
+    try testing.expectEqual(@as(i128, 200), ans.status);
+    try testing.expectEqualStrings("application/json", ans.type.?);
+    try testing.expect(ans.signature == null);
+    try testing.expect((try clientOf(w, c.thread.?)).get("signature") == null);
+    const j = (try std.json.parseFromSliceLeaky(std.json.Value, a, ans.body, .{})).object;
+    try testing.expectEqualStrings("initialResponse", j.get("messageType").?.string);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{x}", .{&kk().instance.public}), j.get("identityKey").?.string);
+    const theirs = j.get("yourNonce").?.string;
+    try testing.expectEqualStrings("aGVsbG8tbm9uY2U=", theirs);
+    // Ours: SHA-384 of the stored request record's dag-cbor bytes (the record the thread carries).
+    const stored = Value.cidOf((try w.store().get(a, c.admitted)).?.get("request")).?;
+    var want: [48]u8 = undefined;
+    std.crypto.hash.sha2.Sha384.hash((try w.store().bytes(a, stored)).?, &want, .{});
+    const ours = j.get("initialNonce").?.string;
+    var got: [48]u8 = undefined;
+    try std.base64.standard.Decoder.decode(&got, ours);
+    try testing.expectEqualSlices(u8, &want, &got);
+    // The signature: the instance's, toward the client, over theirs ‖ ours, key ID "<theirs> <ours>".
+    const sig_items = j.get("signature").?.array.items;
+    const der = try a.alloc(u8, sig_items.len);
+    for (sig_items, der) |x, *o| o.* = @intCast(x.integer);
+    const instance_from_client = bsvz.wallet.proto_wallet.ProtoWallet.init(try bsvz.primitives.ec.PrivateKey.fromBytes(kk().admin.secret));
+    try instance_from_client.verifySignature(a, .{ .protocol = .{ .security_level = 2, .name = authfetch.AUTH_PROTOCOL }, .key_id = try std.fmt.allocPrint(a, "{s} {s}", .{ theirs, ours }), .counterparty = .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(&kk().instance.public) }, .data = try std.mem.concat(a, u8, &.{ "hello-nonce", &want }), .signature = der });
+    // The session, a fact of the instance.
+    const f = (try sessionFact(w, ours)).?;
+    try testing.expectEqualStrings(ours, Value.str(f.get("nonce")).?);
+    try testing.expectEqualSlices(u8, &kk().admin.public, Value.bytesOf(f.get("peer")).?);
+    try testing.expectEqualStrings(theirs, Value.str(f.get("peer_nonce")).?);
+    // It re-checks from the store alone, plus one key derivation by the instance (forSelf: not an
+    // attestation): the answer stored as the step's `client`, the two nonces, the client's key.
+    const stored_ans = try clientOf(w, c.thread.?);
+    try testing.expectEqualSlices(u8, ans.body, Value.bytesOf(stored_ans.get("body")).?);
+    const inst = bsvz.wallet.proto_wallet.ProtoWallet.init(try bsvz.primitives.ec.PrivateKey.fromBytes(kk().instance.secret));
+    try inst.verifySignature(a, .{ .protocol = .{ .security_level = 2, .name = authfetch.AUTH_PROTOCOL }, .key_id = try std.fmt.allocPrint(a, "{s} {s}", .{ Value.str(f.get("peer_nonce")).?, Value.str(f.get("nonce")).? }), .counterparty = .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(Value.bytesOf(f.get("peer")).?) }, .for_self = true, .data = try std.mem.concat(a, u8, &.{ "hello-nonce", &want }), .signature = der });
+}
+
+test "session door: the handshake's refusals — not an initialRequest: 400 ERR_AUTH_MALFORMED / ERR_AUTH_UNSUPPORTED, plain, nothing written, no wallet frame" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const tip = try w.tip();
+    const k = kk().admin;
+    const cases = [_]struct { body: []const u8, code: []const u8 }{
+        .{ .body = "", .code = "ERR_AUTH_MALFORMED" },
+        .{ .body = "{", .code = "ERR_AUTH_MALFORMED" },
+        .{ .body = try std.fmt.allocPrint(a, "{{\"version\":\"0.1\",\"messageType\":\"general\",\"identityKey\":\"{x}\",\"initialNonce\":\"AAAA\"}}", .{&k.public}), .code = "ERR_AUTH_UNSUPPORTED" },
+        .{ .body = try std.fmt.allocPrint(a, "{{\"version\":\"0.2\",\"messageType\":\"initialRequest\",\"identityKey\":\"{x}\",\"initialNonce\":\"AAAA\"}}", .{&k.public}), .code = "ERR_AUTH_MALFORMED" },
+        .{ .body = "{\"version\":\"0.1\",\"messageType\":\"initialRequest\",\"identityKey\":\"04\",\"initialNonce\":\"AAAA\"}", .code = "ERR_AUTH_MALFORMED" },
+        .{ .body = try std.fmt.allocPrint(a, "{{\"version\":\"0.1\",\"messageType\":\"initialRequest\",\"identityKey\":\"{x}\",\"initialNonce\":\"not base64!\"}}", .{&k.public}), .code = "ERR_AUTH_MALFORMED" },
+    };
+    for (cases) |cs| {
+        const r = try w.check(try plain(a, "/.well-known/auth", cs.body));
+        try testing.expect(r == .refused);
+        try testing.expectEqual(@as(i128, 400), r.refused.status);
+        try testing.expectEqualStrings(cs.code, r.refused.code.?);
+    }
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqual(@as(usize, 0), w.wallet.calls);
+    try testing.expectEqual(@as(usize, 0), w.signs.items.len);
+}
+
+test "session door: the same handshake again is the same thread — no step, the same answer byte for byte, one session" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const rec = try plain(a, "/.well-known/auth", try initialRequestBy(a, kk().stranger, "again"));
+    const first = try w.arrive(rec);
+    const tip = try w.tip();
+    const n_signs = w.wallet.signs;
+    const r = try w.check(rec);
+    try testing.expect(r == .thread);
+    try testing.expectEqualSlices(u8, first.thread.?, r.thread);
+    const again = try w.answerOf(first.thread.?);
+    try testing.expectEqualSlices(u8, first.answer.?.body, again.answer.?.body);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqual(n_signs, w.wallet.signs);
+    try testing.expectEqual(@as(usize, 1), try sessionCount(w));
+}
+
+test "session door: a brc104 request is admitted only on a session of this instance — a made-up yourNonce, or another key's session: 401 ERR_SESSION, plain, no wallet asked; on its own session: admitted" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    const mine = try w.sid(kk().admin, "admin-session");
+    const theirs = try w.sid(kk().stranger, "stranger-session");
+    const tip = try w.tip();
+    // A yourNonce no handshake made (not even 48 bytes), and one of 48 bytes no handshake made.
+    for ([_][]const u8{ "made-up-nonce", "QUFB" ** 16 }) |your| {
+        const r = try w.check(try brc104By(a, kk().admin, "/admin", your, true));
+        try testing.expect(r == .refused and r.refused.status == 401);
+        try testing.expectEqualStrings("ERR_SESSION", r.refused.code.?);
+    }
+    // Another key's session.
+    const other = try w.check(try brc104By(a, kk().admin, "/admin", theirs, true));
+    try testing.expect(other == .refused and other.refused.status == 401);
+    try testing.expectEqualStrings("ERR_SESSION", other.refused.code.?);
+    try testing.expectEqual(@as(usize, 0), w.wallet.calls);
+    try testing.expectEqualSlices(u8, tip, try w.tip());
+    // Its own session: the signer derives the sender's key, the kernel checks the signature.
+    const c = try w.arrive(try brc104By(a, kk().admin, "/admin", mine, true));
     try testing.expectEqualStrings("finished", c.state);
     const ed = try admDoor(w.store(), a, c.admitted);
     try testing.expectEqualStrings("brc104", Value.str(ed.get("scheme")).?);
     try testing.expectEqualSlices(u8, &kk().admin.public, Value.bytesOf(ed.get("principal")).?);
     try testing.expectEqual(@as(usize, 1), w.wallet.calls); // getPublicKey only
     try testing.expectEqualSlices(u8, &.{8}, w.wallet.sent());
-    // A yourNonce no host ever made: ADMITTED when the signature verifies (the host's gate decides
-    // whether a session is live; the kernel decides who sent it and what was signed).
-    const made_up = try w.arrive(try brc104By(a, kk().admin, "/admin", "made-up-nonce", true));
-    try testing.expectEqualStrings("finished", made_up.state);
-    const tip = try w.tip();
-    // A signature that does not verify: 401 (a fresh nonce pair: a bad copy of an admitted request is
-    // its replay first, WP-K12).
-    const r2 = try w.check(try brc104By(a, kk().admin, "/admin", "server-nonce-3", false));
+    // A signature that does not verify, on the session: 401 ERR_AUTH_FAILED.
+    const tip2 = try w.tip();
+    const r2 = try w.check(try brc104By(a, kk().admin, "/admin", try w.sid(kk().admin, "admin-session-3"), false));
     try testing.expect(r2 == .refused and r2.refused.status == 401);
-    try testing.expectEqualSlices(u8, tip, try w.tip());
+    try testing.expectEqualStrings("ERR_AUTH_FAILED", r2.refused.code.?);
+    _ = tip2;
 }
 
 /// plan-ka-brc104: the `client` of thread t's ending step (its newest), read as the host reads it.
@@ -1815,30 +1964,32 @@ fn clientOf(w: *World, t: []const u8) !Value {
     return (try w.store().get(a, Value.cidOf(l.settled.get("client")).?)).?;
 }
 
-test "plan-ka-brc104 3, 3.1: the ending step of a brc104 request's thread asks the host's signer once with exactly {session, peer, request_id, status, headers, body} — no client nonce — and its `client` carries the part {scheme, version, identityKey, nonce, requestId, signature}" {
+test "plan-ka-brc104 3, 3.1 (session door): the ending step of a brc104 request's thread asks the host's signer once with exactly {peer, peer_nonce, request_id, status, headers, body} — peer_nonce the client's initialNonce from the session fact — and its `client` carries the part {scheme, version, identityKey, nonce, yourNonce, requestId, signature}" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    const rec = try brc104By(a, kk().admin, "/admin", "server-nonce", true);
+    const your = try w.sid(kk().admin, "server-nonce");
+    const rec = try brc104By(a, kk().admin, "/admin", your, true);
     const c = try w.arrive(rec);
     try testing.expectEqualStrings("finished", c.state);
     try testing.expectEqual(@as(usize, 1), w.signs.items.len);
     const in = try cbor.decode(a, w.signs.items[0]);
     try testing.expectEqual(@as(usize, 6), in.map.len);
     const sig = rec.get("signature").?;
-    try testing.expectEqualStrings("server-nonce", Value.str(in.get("session")).?);
     try testing.expectEqualSlices(u8, &kk().admin.public, Value.bytesOf(in.get("peer")).?);
+    try testing.expectEqualStrings("c2VydmVyLW5vbmNl", Value.str(in.get("peer_nonce")).?); // base64 "server-nonce"
     try testing.expectEqualStrings(Value.str(sig.get("requestId")).?, Value.str(in.get("request_id")).?);
     const ans = c.answer.?;
     try testing.expectEqual(ans.status, Value.intOf(in.get("status")).?);
     try testing.expectEqualSlices(u8, ans.body, Value.bytesOf(in.get("body")).?);
     try testing.expect(in.get("headers").? == .map);
     const part = (try clientOf(w, c.thread.?)).get("signature").?;
-    try testing.expectEqual(@as(usize, 6), part.map.len);
+    try testing.expectEqual(@as(usize, 7), part.map.len);
     try testing.expectEqualStrings("brc104", Value.str(part.get("scheme")).?);
     try testing.expectEqualStrings("0.1", Value.str(part.get("version")).?);
     try testing.expectEqualSlices(u8, &kk().instance.public, Value.bytesOf(part.get("identityKey")).?);
     try testing.expectEqualStrings("n1", Value.str(part.get("nonce")).?);
+    try testing.expectEqualStrings("c2VydmVyLW5vbmNl", Value.str(part.get("yourNonce")).?);
     try testing.expectEqualStrings(Value.str(sig.get("requestId")).?, Value.str(part.get("requestId")).?);
     try testing.expectEqualStrings("sig", Value.bytesOf(part.get("signature")).?);
 }
@@ -1855,41 +2006,50 @@ test "plan-ka-brc104 7.3-2: no signer call for an unsigned or a `signed` request
     try testing.expectEqual(@as(usize, 0), w.signs.items.len);
 }
 
-test "plan-ka-brc104 7.3-4: answers with no commit to a brc104 request are signed by the call — the door's 401, the 409 of a signed copy, a read row's answer — each one call, the part on the response" {
+test "session door 7.3-7, 7.3-8: every answer with no commit to a brc104 request is plain — no session, a bad signature, a role, no row, a check's refusal, a replay, a kernel op's refusal, a read row's answer: no signature part, the signer never asked" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
     const h = w.host();
-    // The door's 401 (a signature that does not verify).
-    const bad = try h.pass(try w.arrival(try brc104By(a, kk().admin, "/admin", "nonce-bad", false), 0));
-    try testing.expect(bad.out == .response and bad.out.response.status == 401);
-    try testing.expectEqualStrings("n1", Value.str(bad.out.response.signature.?.get("nonce")).?);
-    // The 409 of a signed copy.
-    const good = try brc104By(a, kk().admin, "/admin", "nonce-good", true);
+    const your = try w.sid(kk().admin, "refusals");
+    const stranger = try w.sid(kk().stranger, "refusals");
+    const cases = [_]struct { rec: Value, status: i128 }{
+        .{ .rec = try brc104By(a, kk().admin, "/admin", "no-such-session", true), .status = 401 },
+        .{ .rec = try brc104By(a, kk().admin, "/admin", your, false), .status = 401 },
+        .{ .rec = try brc104By(a, kk().stranger, "/admin", stranger, true), .status = 403 },
+        .{ .rec = try brc104By(a, kk().stranger, "/root", stranger, true), .status = 403 },
+        .{ .rec = try brc104By(a, kk().admin, "/nowhere", your, true), .status = 404 },
+        .{ .rec = try brc104By(a, kk().admin, "/refused", your, true), .status = 418 },
+        .{ .rec = try brc104By(a, kk().root, "/kernel/route", try w.sid(kk().root, "refusals"), true), .status = 400 },
+    };
+    for (cases) |cs| {
+        const p = try h.pass(try w.arrival(cs.rec, 0));
+        if (p.out != .response) std.debug.print("not a response: {s}\n", .{@tagName(p.out)});
+        try testing.expect(p.out == .response);
+        try testing.expectEqual(cs.status, p.out.response.status);
+        try testing.expect(p.out.response.signature == null);
+    }
+    // A replay: the admitted request again.
+    const good = try brc104By(a, kk().admin, "/admin", your, true);
     _ = try w.arrive(good);
-    try testing.expectEqual(@as(usize, 2), w.signs.items.len); // its ending step's
+    try testing.expectEqual(@as(usize, 1), w.signs.items.len); // its ending step's
     const copy = try h.pass(try w.arrival(good, 0));
     try testing.expect(copy.out == .response and copy.out.response.status == 409);
-    try testing.expectEqual(@as(usize, 3), w.signs.items.len);
-    try testing.expect(copy.out.response.signature != null);
-    // A read row's answer.
-    const rd = try h.pass(try w.arrival(try brc104By(a, kk().admin, "/read/x", "nonce-read", true), 0));
+    try testing.expect(copy.out.response.signature == null);
+    // A read row's answer to a brc104 request: as the read stated it, plain.
+    const rd = try h.pass(try w.arrival(try brc104By(a, kk().admin, "/read/x", your, true), 0));
     try testing.expect(rd.out == .response and rd.out.response.status == 200);
-    try testing.expectEqual(@as(usize, 4), w.signs.items.len);
-    try testing.expectEqualStrings("n4", Value.str(rd.out.response.signature.?.get("nonce")).?);
-    const in = try cbor.decode(a, w.signs.items[3]);
-    try testing.expectEqualSlices(u8, rd.out.response.body, Value.bytesOf(in.get("body")).?);
-    // An unsigned read: no call.
-    _ = try h.pass(try w.arrival(try plain(a, "/read/y", ""), 0));
-    try testing.expectEqual(@as(usize, 4), w.signs.items.len);
+    try testing.expect(rd.out.response.signature == null);
+    try testing.expectEqual(@as(usize, 1), w.signs.items.len);
 }
 
-test "plan-ka-brc104 C-2 (a): the signer cannot sign (no live session) — the step lands, the thread ends, its `client` has no signature part; nothing refused" {
+test "plan-ka-brc104 C-2 (a), D-6: the signer cannot sign (its failure) — the step lands, the thread ends, its `client` has no signature part; nothing refused" {
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    w.sign_fail = "no live session of this instance names this x-bsv-auth-your-nonce";
-    const c = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
+    const your = try w.sid(kk().admin, "server-nonce");
+    w.sign_fail = "the host's signer failed";
+    const c = try w.arrive(try brc104By(a, kk().admin, "/admin", your, true));
     try testing.expectEqualStrings("finished", c.state);
     try testing.expectEqual(@as(usize, 1), w.signs.items.len);
     try testing.expect((try clientOf(w, c.thread.?)).get("signature") == null);
@@ -1906,16 +2066,19 @@ test "item 98: the kernel checks a brc104 signature itself — a wallet that wou
     defer w.deinit();
     const a = w.a();
     w.wallet.yes_to_verify = true;
+    const na = try w.sid(kk().admin, "nonce-a");
+    const nb = try w.sid(kk().admin, "nonce-b");
+    const nc = try w.sid(kk().admin, "nonce-c");
     const tip = try w.tip();
     // The sender's own child key, over other bytes.
-    try expectAuthFailed(try w.check(try brc104By(a, kk().admin, "/admin", "nonce-a", false)));
+    try expectAuthFailed(try w.check(try brc104By(a, kk().admin, "/admin", na, false)));
     // The right bytes, signed by another key's child: the record names admin, the stranger signed.
-    try expectAuthFailed(try w.check(try brc104Signed(a, try brc104By(a, kk().admin, "/admin", "nonce-b", true), kk().stranger)));
+    try expectAuthFailed(try w.check(try brc104Signed(a, try brc104By(a, kk().admin, "/admin", nb, true), kk().stranger)));
     try testing.expectEqualSlices(u8, tip, try w.tip());
     // The wallet was asked for the sender's key, and nothing else.
     try testing.expectEqualSlices(u8, &.{ 8, 8 }, w.wallet.sent());
     // Signed as the client signs: admitted.
-    const c = try w.arrive(try brc104By(a, kk().admin, "/admin", "nonce-c", true));
+    const c = try w.arrive(try brc104By(a, kk().admin, "/admin", nc, true));
     try testing.expectEqualStrings("finished", c.state);
     try testing.expectEqualSlices(u8, &.{ 8, 8, 8 }, w.wallet.sent());
 }
@@ -1924,17 +2087,21 @@ test "item 98: the one frame the kernel sends for a brc104 request is getPublicK
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
-    const want = try brc100.encode(a, brc100.derivePublicKey(.{ .security_level = 2, .name = authfetch.AUTH_PROTOCOL }, "client-nonce server-nonce", .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(&kk().admin.public) }, false));
+    const your = try w.sid(kk().admin, "server-nonce");
+    _ = try w.arrive(try brc104By(a, kk().admin, "/admin", your, true));
+    const want = try brc100.encode(a, brc100.derivePublicKey(.{ .security_level = 2, .name = authfetch.AUTH_PROTOCOL }, try std.fmt.allocPrint(a, "client-nonce {s}", .{your}), .{ .type_ = .other, .public_key = try curve.PublicKey.fromSec1(&kk().admin.public) }, false));
     try testing.expectEqualSlices(u8, want, w.wallet.last[0..w.wallet.last_len]);
     // 8, an empty originator, identityKey false, level 2, the protocol (22 bytes) …
     try testing.expectEqualSlices(u8, &.{ 8, 0, 0, 2, 22 }, want[0..5]);
     // … the client's key, privileged false, no reason, forSelf false, seekPermission false.
     try testing.expectEqualSlices(u8, &(kk().admin.public ++ [_]u8{ 0, 0xff, 0, 0 }), want[want.len - 37 ..]);
     // Refused, admitted at a base, signed by another: getPublicKey every time, nothing else.
-    try expectAuthFailed(try w.check(try brc104By(a, kk().admin, "/admin", "server-nonce-x", false)));
-    _ = try w.arriveAt(try brc104By(a, kk().admin, "/@t/admin", "server-nonce-y", true), 3);
-    _ = try w.arrive(try brc104By(a, kk().stranger, "/user", "server-nonce-z", true));
+    const x = try w.sid(kk().admin, "server-nonce-x");
+    const y = try w.sid(kk().admin, "server-nonce-y");
+    const z = try w.sid(kk().stranger, "server-nonce-z");
+    try expectAuthFailed(try w.check(try brc104By(a, kk().admin, "/admin", x, false)));
+    _ = try w.arriveAt(try brc104By(a, kk().admin, "/@t/admin", y, true), 3);
+    _ = try w.arrive(try brc104By(a, kk().stranger, "/user", z, true));
     try testing.expectEqualSlices(u8, &.{ 8, 8, 8, 8 }, w.wallet.sent());
 }
 
@@ -1942,7 +2109,7 @@ test "item 98: a brc104 signature is read as strict DER, the `signed` scheme's r
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    const good = try brc104By(a, kk().admin, "/admin", "server-nonce", true);
+    const good = try brc104By(a, kk().admin, "/admin", try w.sid(kk().admin, "server-nonce"), true);
     const der = Value.bytesOf(good.get("signature").?.get("signature")).?;
     // 30 L 02 rl r 02 sl s → 30 L+1 02 rl+1 00 r 02 sl s: r with one zero byte too many.
     const rl = der[3];
@@ -1988,7 +2155,7 @@ test "skein next (K2-3): the host names where the route starts — brc104 over /
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    const signed_at = try brc104By(a, kk().admin, "/@t/admin", "server-nonce", true);
+    const signed_at = try brc104By(a, kk().admin, "/@t/admin", try w.sid(kk().admin, "server-nonce"), true);
     const c = try w.arriveAt(signed_at, 3);
     try testing.expectEqualStrings("finished", c.state);
     // The handler sees the route.
@@ -2000,18 +2167,18 @@ test "skein next (K2-3): the host names where the route starts — brc104 over /
     // The record keeps the path as signed.
     try testing.expectEqualStrings("/@t/admin", Value.str((try w.store().get(a, Value.cidOf(e.get("request")).?)).?.get("payload").?.get("path")).?);
     // The signature is over the signed path: a request whose payload path differs does not verify.
-    const bad = try w.check(try withSig(a, try brc104By(a, kk().admin, "/admin", "server-nonce", true), "signature", signed_at.get("signature").?.get("signature").?));
+    const bad = try w.check(try withSig(a, try brc104By(a, kk().admin, "/admin", try w.sid(kk().admin, "server-nonce"), true), "signature", signed_at.get("signature").?.get("signature").?));
     try testing.expect(bad == .refused and bad.refused.status == 401);
     // Base 0 over /@t/admin: the route is the whole path — no row (the kernel strips nothing).
     const whole = try w.check(try plain(a, "/@t/admin", ""));
     try testing.expect(whole == .refused and whole.refused.status == 404);
     // A bad base is the host's defect: inside a segment, or past the end.
     const tip = try w.tip();
-    try testing.expect((try w.checkAt(try brc104By(a, kk().admin, "/@t/admin", "server-nonce", true), 2)) == .invalid);
-    try testing.expect((try w.checkAt(try brc104By(a, kk().admin, "/@t/admin", "server-nonce", true), 10)) == .invalid);
+    try testing.expect((try w.checkAt(try brc104By(a, kk().admin, "/@t/admin", try w.sid(kk().admin, "server-nonce"), true), 2)) == .invalid);
+    try testing.expect((try w.checkAt(try brc104By(a, kk().admin, "/@t/admin", try w.sid(kk().admin, "server-nonce"), true), 10)) == .invalid);
     try testing.expectEqualSlices(u8, tip, try w.tip());
     // Base 0, the bare route: matches; door.base omitted.
-    const b0 = try w.arrive(try brc104By(a, kk().admin, "/admin", "server-nonce", true));
+    const b0 = try w.arrive(try brc104By(a, kk().admin, "/admin", try w.sid(kk().admin, "server-nonce"), true));
     try testing.expect((try admDoor(w.store(), a, b0.admitted)).get("base") == null);
     // The whole path as the base (`/@t` and nothing after): the route "/".
     try testing.expect((try w.checkAt(try plain(a, "/@t", "x"), 3)) == .refused); // no row "/" here: 404, not invalid
@@ -4468,10 +4635,10 @@ test "K6b-1 the {image} call: the default image alone, and the overlay — boote
     var img = try bt.image(a, &src, null);
     const x1 = try booted(try bootInto(a, k.run, &d1, &src, try bootArgs(a, img.items(), &.{})));
     try testing.expectEqual(@as(usize, 0), x1.apps.len);
-    try testing.expectEqualStrings("4858612cd8a8cdaba475994220dcf2a8fc351b22", try std.fmt.allocPrint(a, "{x}", .{@import("tree.zig").gitDigest(x1.tree).?}));
+    try testing.expectEqualStrings("7e28b67021d915b6f78fd86414774cb46c795958", try std.fmt.allocPrint(a, "{x}", .{@import("tree.zig").gitDigest(x1.tree).?}));
     try testing.expectEqual(@as(usize, 1), d1.arrived.items.len); // one write: the first step
     try expectWriterAt(a, &k, &d1, x1);
-    const want1 = [_][]const u8{ "request /kernel/objects", "request /kernel/head", "request /kernel/route", "request /kernel/grant", "request /kernel/claim" };
+    const want1 = [_][]const u8{ "request /kernel/objects", "request /kernel/head", "request /kernel/route", "request /kernel/grant", "request /kernel/claim", "request /.well-known/auth" };
     const got1 = try routeKeys(a, &k);
     try testing.expectEqual(want1.len, got1.len);
     for (want1, got1) |w, g| try testing.expectEqualStrings(w, g);
@@ -4488,8 +4655,8 @@ test "K6b-1 the {image} call: the default image alone, and the overlay — boote
     try testing.expectEqualStrings("overlay", x2.apps[0]);
     try expectWriterAt(a, &k, &d2, x2);
     const got2 = try routeKeys(a, &k);
-    try testing.expectEqual(@as(usize, 20), got2.len);
-    try testing.expectEqualStrings("request /overlay/submit", got2[5]);
+    try testing.expectEqual(@as(usize, 21), got2.len);
+    try testing.expectEqualStrings("request /overlay/submit", got2[6]);
     const rec_cid = (try heads.latest(a, k.store(), null, "overlay/app")).?;
     const rec = k.store().getOpt(a, rec_cid).?;
     try testing.expectEqualStrings("app", Value.str(rec.get("kind")).?);
@@ -4565,7 +4732,7 @@ test "K6b-3 the {image} call: grants at birth (no claim row); a view at the boot
     try testing.expectEqualStrings("kernel/grant/root/" ++ k1, root[1].name);
     try testing.expect(try grants.hasRoot(a, k.store(), null));
     const keys = try routeKeys(a, &k);
-    try testing.expectEqual(@as(usize, 4), keys.len);
+    try testing.expectEqual(@as(usize, 5), keys.len);
     for (keys) |key| try testing.expect(!std.mem.eql(u8, key, "request /kernel/claim"));
     k.close();
 
@@ -4668,7 +4835,7 @@ test "K6b-5 the {image} call: every refusal and a need leave dst without a block
         \\{"install": ["../signer"],
         \\ "routes": [{"kind": "request", "path": "/kernel/sign", "role": "user", "handler": "kernel.sign"}]}
     );
-    try cases.append(.{ .args = try bootArgs(a, signrow.items(), &.{chain}), .want = "a kernel operation is objects, head, route, grant, claim, reject or fuel" });
+    try cases.append(.{ .args = try bootArgs(a, signrow.items(), &.{chain}), .want = "a kernel operation is objects, head, route, grant, claim, session, reject or fuel" });
 
     for (cases.items) |c| {
         var d = Mem.init(testing.allocator);
@@ -5006,7 +5173,7 @@ test "skein next (WP-K10): a brc104 request with unsigned headers verifies over 
     var hs: [k10_kept.len]authfetch.Header = undefined;
     for (k10_kept, 0..) |x, i| hs[i] = .{ .name = x[0], .value = x[1] };
     const signed_bytes = try authfetch.requestPayload(a, &rid, "POST", "/admin", "", &hs, "");
-    const bare = try withHeaders(a, try brc104By(a, kk().admin, "/admin", "server-nonce", true), &k10_extras);
+    const bare = try withHeaders(a, try brc104By(a, kk().admin, "/admin", try w.sid(kk().admin, "server-nonce"), true), &k10_extras);
     // Signed over another payload: refused (the payload is what is checked).
     const no = try w.check(try brc104SignedOver(a, bare, kk().admin, try authfetch.requestPayload(a, &rid, "POST", "/admin", "", &.{.{ .name = "x-bsv-topic", .value = "U" }}, "")));
     try testing.expect(no == .refused and no.refused.status == 401);
@@ -5075,7 +5242,7 @@ test "skein next (WP-K12): one brc104 request is admitted once — a content-typ
     const w = try world(true);
     defer w.deinit();
     const a = w.a();
-    const base = try brc104Signed(a, try withHeaders(a, try brc104By(a, kk().admin, "/admin", "server-nonce", true), &.{.{ "content-type", "application/cbor" }}), kk().admin);
+    const base = try brc104Signed(a, try withHeaders(a, try brc104By(a, kk().admin, "/admin", try w.sid(kk().admin, "server-nonce"), true), &.{.{ "content-type", "application/cbor" }}), kk().admin);
     const first = try w.arrive(base);
     try testing.expectEqualStrings("finished", first.state);
     // The admitting step's door names the replay key: the CID of what the signature covers.
@@ -5095,7 +5262,7 @@ test "skein next (WP-K12): one brc104 request is admitted once — a content-typ
         try testing.expect(r == .refused and std.mem.eql(u8, r.refused.code.?, "ERR_REPLAYED"));
     }
     // Another nonce pair is another signed request: admitted.
-    const other = try w.arrive(try brc104Signed(a, try withHeaders(a, try brc104By(a, kk().admin, "/admin", "server-nonce-2", true), &.{.{ "content-type", "application/cbor" }}), kk().admin));
+    const other = try w.arrive(try brc104Signed(a, try withHeaders(a, try brc104By(a, kk().admin, "/admin", try w.sid(kk().admin, "server-nonce-2"), true), &.{.{ "content-type", "application/cbor" }}), kk().admin));
     try testing.expectEqualStrings("finished", other.state);
 }
 
@@ -6195,7 +6362,7 @@ test "a delivery's door from two writers sharing no queue: the signer's role rev
     try testing.expect((try takenOf(a, w.store(), "peer", "next/msg", "/heard2")) == null);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, a subscription's arrival that is not {from: \"sub\", name: kernel/srv/sub/<source>/<fact>, body: {route}} (source chain) or body {route, version, record} (an instance); FORMAT 32 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, a subscription's arrival that is not {from: \"sub\", name: kernel/srv/sub/<source>/<fact>, body: {route}} (source chain) or body {route, version, record} (an instance); FORMAT 33 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -6235,11 +6402,11 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 32), (try cbor.decode(a, f)).int);
-    // A store of an older format — 26 (before runtime stage B: kernel facts holding hashes), 25
+    try testing.expectEqual(@as(i128, 33), (try cbor.decode(a, f)).int);
+    // A store of an older format — 32 (before the session facts: the host kept BRC-103 sessions), 26 (before runtime stage B: kernel facts holding hashes), 25
     // (before the step model: threads of `args`, `awaits`, `result`), 22 (before the chain module:
     // the BEEF a raw block, no door.relied) — is refused, nothing read of it (no migration).
-    for ([_]i64{ 26, 25, 22 }) |older| {
+    for ([_]i64{ 32, 26, 25, 22 }) |older| {
         w.mem.keys.begin();
         try w.mem.keys.put("mformat", try cbor.encode(a, cbor.int(older)));
         try w.mem.keys.commit();
@@ -8226,7 +8393,7 @@ test "design 6 (WP-K9 bound): a writer's open reads do not grow with the instanc
     try testing.expect(try openReads(w) <= none + 4);
 }
 
-test "design 6 (guard) \"the wallet is asked in two places only\": the door's brc104 lookup and the signing step; no recorded answer, witness or `wallet` import is left" {
+test "design 6 (guard) \"the wallet is asked in three places only\": the door's brc104 lookup, the signing step and the handshake's step; no recorded answer, witness or `wallet` import is left" {
     const a = testing.allocator;
     const src = try std.Io.Dir.cwd().readFileAlloc(testing.io, "src/scheduler.zig", a, .limited(1 << 24));
     defer a.free(src);
@@ -8236,7 +8403,7 @@ test "design 6 (guard) \"the wallet is asked in two places only\": the door's br
         n += 1;
         try testing.expect(std.mem.indexOf(u8, l, "doorm.Signer") != null or std.mem.indexOf(u8, l, "orelse return error.NoWallet") != null);
     };
-    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectEqual(@as(usize, 3), n);
     for ([_][]const u8{ "hWallet", "cWallet", "signerCall", "Witness", "\"oracle\"", ".wallet = ", "signCheck", "kernel.sign.end" }) |gone| try testing.expect(std.mem.indexOf(u8, src, gone) == null);
     const prog = try std.Io.Dir.cwd().readFileAlloc(testing.io, "src/wasi.zig", a, .limited(1 << 22));
     defer a.free(prog);
@@ -9490,6 +9657,89 @@ test "race d: the same SIGNED envelope twice from two writers — both passes ad
     try after_a.same(&w.mem);
     try testing.expectEqualSlices(u8, tip, try w.tip());
     try testing.expectEqual(@as(usize, 1), (try w.store().events(a, .{ .name = logm.UNIQUE_FACTS, .prefix = true })).len);
+}
+
+/// How many `kernel/session/…` facts w's instance states.
+fn sessionCount(w: *World) !usize {
+    var n: usize = 0;
+    for (try w.stated(0)) |row_| if (std.mem.startsWith(u8, row_.name, logm.SESSION_FACTS)) {
+        n += 1;
+    };
+    return n;
+}
+
+/// Two handshakes (keys x and y) whose admitting passes are made on two writers before either is
+/// written, written x first when `x_first`; then both kernel.session passes before either write,
+/// written in the same order: every write lands (no rerun), two session facts.
+fn twoHandshakes(x_first: bool) !void {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    var kb = try Kern.writer(try Kern.fresh(), w);
+    defer kb.close();
+    const ha = w.host();
+    const hb = kb.host();
+    var px = try ha.pass(try w.arrival(try plain(a, "/.well-known/auth", try initialRequestBy(a, kk().admin, "x-nonce")), 0));
+    var py = try hb.pass(try w.arrival(try plain(a, "/.well-known/auth", try initialRequestBy(a, kk().stranger, "y-nonce")), 0));
+    try testing.expect(px.out == .commit and px.out.commit.step != null);
+    try testing.expect(py.out == .commit and py.out.commit.step != null);
+    if (x_first) {
+        try testing.expectEqual(@as(usize, 0), try ha.write(&px));
+        try testing.expectEqual(@as(usize, 0), try hb.write(&py));
+    } else {
+        try testing.expectEqual(@as(usize, 0), try hb.write(&py));
+        try testing.expectEqual(@as(usize, 0), try ha.write(&px));
+    }
+    const tx = threadOfPass(px);
+    const ty = threadOfPass(py);
+    const ty_at = Stamp{ .sec = DUE_AT.sec + 5, .nsec = 0 };
+    var pdx = try ha.pass(try dueIn(a, tx, DUE_AT));
+    var pdy = try hb.pass(try dueIn(a, ty, ty_at));
+    try testing.expect(pdx.out == .commit and pdx.out.commit.step != null);
+    try testing.expect(pdy.out == .commit and pdy.out.commit.step != null);
+    if (x_first) {
+        try testing.expectEqual(@as(usize, 0), try ha.write(&pdx));
+        try testing.expectEqual(@as(usize, 0), try hb.write(&pdy));
+    } else {
+        try testing.expectEqual(@as(usize, 0), try hb.write(&pdy));
+        try testing.expectEqual(@as(usize, 0), try ha.write(&pdx));
+    }
+    try testing.expectEqual(@as(usize, 0), w.mem.reruns);
+    try testing.expectEqual(@as(i128, 200), (try answerCode(ha, tx)).status);
+    try testing.expectEqual(@as(i128, 200), (try answerCode(ha, ty)).status);
+    try testing.expectEqual(@as(usize, 2), try sessionCount(w));
+}
+
+test "session door 7.3-4: two handshakes at once from two writers sharing no queue — both admitting passes made before either write, written in either order: both land; both kernel.session passes made before either write: both land; two session facts" {
+    try twoHandshakes(true);
+    try twoHandshakes(false);
+}
+
+test "session door 7.3-4: the same handshake twice at once from two writers sharing no queue — both passes build a step for one thread T; the first write lands; the second is refused on its read of kernel/thread/<T> and its rerun follows T, nothing written; T's one kernel.session step states one session" {
+    const w = try world(true);
+    defer w.deinit();
+    const a = w.a();
+    var kb = try Kern.writer(try Kern.fresh(), w);
+    defer kb.close();
+    const ha = w.host();
+    const hb = kb.host();
+    const rec = try plain(a, "/.well-known/auth", try initialRequestBy(a, kk().admin, "twice"));
+    var pa = try ha.pass(try w.arrival(rec, 0));
+    var pb = try hb.pass(try w.arrival(rec, 0));
+    try testing.expect(pa.out == .commit and pa.out.commit.step != null);
+    try testing.expect(pb.out == .commit and pb.out.commit.step != null);
+    const t = threadOfPass(pa);
+    try testing.expectEqualSlices(u8, t, threadOfPass(pb));
+    try testing.expectEqual(@as(usize, 0), try ha.write(&pa));
+    const after_a = Saved.of(&w.mem);
+    try testing.expectError(error.ConditionLost, w.mem.write(pb.buf, try holdsOnly(a, pb, try logm.threadFactName(a, t)), try cbor.encode(a, pb.step()), pb.half));
+    try testing.expectEqual(@as(usize, 1), try hb.write(&pb));
+    try testing.expect(pb.out == .commit and pb.out.commit.step == null);
+    try testing.expectEqualSlices(u8, t, pb.out.commit.thread);
+    try after_a.same(&w.mem);
+    try testing.expectEqual(Due.stepped, try w.due(t, DUE_AT));
+    try testing.expectEqual(@as(i128, 200), (try answerCode(hb, t)).status);
+    try testing.expectEqual(@as(usize, 1), try sessionCount(w));
 }
 
 test "race e: two pings taking the same version from two writers — both passes take it (each holds its read of kernel/taken/…); one write lands; the other is refused on that read (held to it alone, still refused) and its rerun decides: 409 ERR_NOT_NEWER with nothing newer, nothing written; with a newer version, it takes that one" {

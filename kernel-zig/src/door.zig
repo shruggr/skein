@@ -1,6 +1,7 @@
 // What the kernel checks in the admitting call, before anything is built: a request's signature, by
 // scheme (`verify`: brc104, signed); and the brc104 answer's signature part (`answerSignature`,
-// plan-ka-brc104: made by the host's signer, the kernel's call `brc104.sign`). The admitting call
+// plan-ka-brc104: made by the host's signer, the kernel's call `brc104.sign`, while a handled
+// thread's ending step is built; no other answer is signed). The admitting call
 // verifies it, then matches the row, gates it and runs the row's checks (scheduler.zig). The BEEF check
 // (`kernel.beef`) and the rejection (`kernel.reject`) go to the chain's one host function
 // (scheduler.zig chainSubmit: the SDK's chain module, run by the host); none of them is here.
@@ -35,7 +36,7 @@ fn refused(status: i64, code: []const u8, reason: []const u8) Verified {
 }
 
 /// A request record's signature checked (log.zig isRequest; the record has one): `brc104` — a wallet
-/// over HTTP, the host's one handshake — or `signed` — a host service, or the host's root key,
+/// over HTTP, on a session of this instance's handshake — or `signed` — a host service, or the host's root key,
 /// handing a request in. `identity` is this instance's key; `w` the instance's signer (brc104 needs
 /// it for one thing: the sender's key as derived for this instance; the signature is checked here).
 pub fn verify(a: std.mem.Allocator, w: ?Signer, identity: []const u8, rec: Value) !Verified {
@@ -47,10 +48,11 @@ pub fn verify(a: std.mem.Allocator, w: ?Signer, identity: []const u8, rec: Value
     return refused(401, "ERR_AUTH_SCHEME", try std.fmt.allocPrint(a, "signature scheme {s}: want brc104 or signed", .{scheme}));
 }
 
-/// `brc104` (review points 3, 33): the host answered the BRC-103 handshake and keeps the
-/// sessions (WP-H9, gohost/front and gohost/auth): it passes a request in only when its `yourNonce`
-/// names a live session of this instance for this `identityKey` and its `nonce` was not used on that
-/// session before. It gathered the request's x-bsv-auth-* headers into the signature:
+/// `brc104` (review points 3, 33): the BRC-103 handshake is this instance's own step
+/// (`kernel.session`), and the session it made is its fact `kernel/session/<hex>`: the admitting call
+/// (scheduler.zig doorOf) reads the fact `yourNonce` names and refuses a request with none, or one made
+/// for another key (401 ERR_SESSION), before this check. The host gathered the request's x-bsv-auth-*
+/// headers into the signature:
 /// {identityKey: bytes(33), nonce, yourNonce, requestId (base64 of 32 bytes), signature: bytes,
 /// version}. Checked HERE, nothing stored: the wallet is asked only for `identityKey`'s child key
 /// under [2, "auth message signature"], key "<nonce> <yourNonce>", counterparty `identityKey`,
@@ -61,9 +63,7 @@ pub fn verify(a: std.mem.Allocator, w: ?Signer, identity: []const u8, rec: Value
 /// refused before the wallet is asked when BRC-43 refuses them). The DER is read by Zig std's reader
 /// (through bsvz), the `signed` scheme's rule: bytes after the sequence and a 33-byte integer's pad
 /// are refused, though a BER reader (go-sdk's) would take them; high S is taken. An `identityKey`
-/// that is no curve point derives no key (401). Any non-empty
-/// `yourNonce` text is taken (WP-K7): the session is the host's, who sent it and what was signed is
-/// the kernel's.
+/// that is no curve point derives no key (401).
 fn brc104(a: std.mem.Allocator, w: ?Signer, sig: Value, payload: Value) !Verified {
     const MALFORMED = "ERR_AUTH_MALFORMED";
     const peer = Value.bytesOf(sig.get("identityKey")) orelse return refused(400, MALFORMED, "brc104: identityKey: want 33 bytes");
@@ -184,13 +184,14 @@ pub fn isBrc104(rec: Value) bool {
 }
 
 /// The signature part of the answer {status, headers, body} to the brc104 request `rec`, made by the
-/// host's signer (plan-ka-brc104 2.1, 3.1): the kernel hands {session: the request's yourNonce (OUR
-/// session nonce, naming the session), peer: its identityKey, request_id: its requestId, status,
-/// headers (the text ones), body} — no client nonce — and the signer frames, draws the reply's nonce
-/// and signs. The part: {scheme: "brc104", version, identityKey, nonce, requestId, signature}. Null
-/// when the host signs nothing (no signer, no live session, its refusal: C-2 (a), the answer stands
-/// unsigned) — `why` then names it.
-pub fn answerSignature(a: std.mem.Allocator, s: ?AnswerSigner, rec: Value, status: i128, headers: ?Value, body: []const u8, why: *[]const u8) !?Value {
+/// host's signer while the thread's ending step is built (plan-ka-brc104 2.1, 3.1): the kernel hands
+/// {peer: the request's identityKey, peer_nonce: the client's initialNonce (its session's fact,
+/// `kernel/session/<hex>`: the reply's key ID names it), request_id: its requestId, status, headers
+/// (the text ones), body} and the signer frames, draws the reply's nonce and signs. The part:
+/// {scheme: "brc104", version, identityKey, nonce, yourNonce: <peer_nonce>, requestId, signature} —
+/// everything the reply's six headers carry. Null when the host signs nothing (no signer, its failure:
+/// the answer stands unsigned) — `why` then names it.
+pub fn answerSignature(a: std.mem.Allocator, s: ?AnswerSigner, rec: Value, peer_nonce: []const u8, status: i128, headers: ?Value, body: []const u8, why: *[]const u8) !?Value {
     const sig = rec.get("signature").?;
     const sg = s orelse {
         why.* = "this host answers no brc104.sign";
@@ -199,8 +200,8 @@ pub fn answerSignature(a: std.mem.Allocator, s: ?AnswerSigner, rec: Value, statu
     var hs = cbor.MapBuilder.init(a);
     if (headers) |h| if (h == .map) for (h.map) |e| if (e.value == .string) try hs.put(e.key, e.value);
     var in = cbor.MapBuilder.init(a);
-    try in.put("session", sig.get("yourNonce").?);
     try in.put("peer", sig.get("identityKey").?);
+    try in.put("peer_nonce", cbor.string(peer_nonce));
     try in.put("request_id", sig.get("requestId").?);
     try in.put("status", cbor.int(status));
     try in.put("headers", hs.value());
@@ -229,6 +230,7 @@ pub fn answerSignature(a: std.mem.Allocator, s: ?AnswerSigner, rec: Value, statu
     try p.put("version", cbor.string(version.?));
     try p.put("identityKey", .{ .bytes = id.? });
     try p.put("nonce", cbor.string(nonce.?));
+    try p.put("yourNonce", cbor.string(peer_nonce));
     try p.put("requestId", sig.get("requestId").?);
     try p.put("signature", .{ .bytes = signature.? });
     return p.value();

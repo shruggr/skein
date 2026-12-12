@@ -91,8 +91,9 @@ func waited(t testing.TB, r reply) {
 // the host's key for h (keys.Keys.Wallet), started; that identity.
 func (v *env) signApp(h string) []byte { return v.signAppWith(h, signRows, nil) }
 
-// signAppWith: signApp with rows and the image's starting grants ({role: [identity key hex]}; nil:
-// none): the app `next` holding the service `signer`, made by the {image} arrival (imagetest).
+// signAppWith: signApp with rows (and the handshake's) and the image's starting grants ({role:
+// [identity key hex]}; nil: none): the app `next` holding the service `signer`, made by the {image}
+// arrival (imagetest).
 func (v *env) signAppWith(h string, rows []any, grants map[string][]string) []byte {
 	t := v.t
 	t.Helper()
@@ -106,6 +107,7 @@ func (v *env) signAppWith(h string, rows []any, grants map[string][]string) []by
 	}
 	app := imagetest.Next(wasm)
 	app.Services = []string{"signer"}
+	rows = append([]any{handshakeRow}, rows...)
 	im := imagetest.MustBuild(t, imagetest.Spec{Rows: rows, Apps: []imagetest.App{app}, Grants: grants, Identity: id, Handle: h})
 	v.h.setRunning(h, true, nil)
 	out, err := v.h.Pool().Image(context.Background(), h, im.Kernel, im.Given, im.Input, time.Unix(1, 0))

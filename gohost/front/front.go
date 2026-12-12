@@ -5,18 +5,16 @@
 //
 // The host matches no route: the only rules here name the instance — a path starting `/@<handle>`,
 // else the host-name table, else the request's host name `<handle>.<…>`, else the default instance when
-// the host has one (InstanceOf) — and the
-// BRC-103 handshake,
-// `POST /.well-known/auth` at an instance (signed.go), and the instance card, `GET /.well-known/skein`
-// at an instance (card.go, the host's own read). Dispatch is the kernel's one layer. The host parses
-// no body.
+// the host has one (InstanceOf) — and the instance card, `GET /.well-known/skein` at an instance
+// (card.go, the host's own read). Dispatch is the kernel's one layer. The host parses no body.
 //
-// Signed requests (BRC-103/104, WP-H9, signed.go): the handshake is answered through the BRC-103/104
-// module (gohost/auth) and its session kept in go-sdk's session manager (auth.Sessions). A request
-// with x-bsv-auth-* headers reaches the kernel only if it names a live session of its instance for
-// its identity key and its nonce is unused there; the kernel checks its signature itself. Every answer
-// after that gate is signed: the kernel's by the kernel's own call to the host's signer (its part,
-// rendered here: plan-ka-brc104), the host's own through the module; every refusal before it is not.
+// Signed requests (BRC-103/104, signed.go): the BRC-103 handshake, `POST /.well-known/auth`, is a
+// request like any other: the instance's row `kernel.session` answers it in a step and states the
+// session as its fact. A request with x-bsv-auth-* headers has them gathered into its record's
+// signature (the module's `request` op; malformed: 400 plain) and goes to the kernel, whose door reads
+// the session and checks the signature. Nothing is signed here: a handled thread's answer carries the
+// signature part the kernel's call to the host's signer made (rendered here: plan-ka-brc104); every
+// other answer — a read's, every refusal, the host's own — is plain.
 //
 // Other carriers (H2, ServeRecord): a request record that did not come over HTTP (a host service's
 // `signed` request) goes through the same flow from its record on — whether the host runs the
@@ -61,10 +59,9 @@ type Options struct {
 	AnswerWait     time.Duration // 0 → DefaultAnswerWait
 	RequestTimeout time.Duration // 0 → DefaultRequestTimeout
 	Log            *slog.Logger  // nil → slog.Default()
-	// Auth and Sessions (WP-H9): the BRC-103/104 module and the host's sessions, both or neither.
-	// Neither: a request with x-bsv-auth-* headers is refused 401 ERR_SIGNED, nothing of it read.
-	Auth     *auth.Module
-	Sessions *auth.Sessions
+	// Auth (WP-H9): the BRC-104 module (its `request` op gathers a signed request's headers). Nil: a
+	// request with x-bsv-auth-* headers is refused 401 ERR_SIGNED, nothing of it read.
+	Auth *auth.Module
 	// HostNames (H2): exact host names that name an instance ("id.1sat.app" → "accounts"),
 	// consulted by InstanceOf after a `/@<handle>` path and before the first-label rule; names are
 	// compared as HostKey gives them. Nil: none.
@@ -81,8 +78,7 @@ type Options struct {
 	Default string
 	// Card (BUILD-host-3, card.go): the instance card of a running instance, for a `GET` whose route is
 	// CardPath at the instance the request names (the same rules as for any request; a missing or
-	// stopped one: its 404 first). Answered here, before the handshake, the session gate and the
-	// kernel; unsigned. Nil: that path goes to the instance as any other.
+	// stopped one: its 404 first). Answered here, before the kernel; unsigned. Nil: that path goes to the instance as any other.
 	Card func(ctx context.Context, handle string) (Card, error)
 }
 
@@ -146,7 +142,7 @@ func (t *tracked) Write(b []byte) (int, error) {
 }
 
 // ServeHTTP: see the package comment. The CORS headers first, on every answer; a preflight is
-// answered 204 here and goes no further (no instance, no session, no kernel).
+// answered 204 here and goes no further (no instance, no kernel).
 func (f *Front) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	hd := rw.Header()
 	for _, c := range cors {
@@ -193,17 +189,13 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// BUILD-host-3: the instance card, the host's own read (the released router answered it first,
-	// v0.9.1 router.ts:2035): no session gate, no kernel request, unsigned.
+	// v0.9.1 router.ts:2035): no kernel request, unsigned.
 	if f.o.Card != nil && isCard(r.Method, path, base) {
 		f.card(r.Context(), w, h)
 		return
 	}
 	if !utf8.ValidString(path) {
 		writeHostError(w, errPathText)
-		return
-	}
-	if f.o.Auth != nil && r.Method == http.MethodPost && routeOf(path, base) == wellKnownAuth {
-		f.handshake(w, r, h)
 		return
 	}
 	query, err := queryOf(r.URL)
@@ -229,21 +221,13 @@ func (f *Front) serve(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), f.o.RequestTimeout)
 	defer cancel()
 	if isSigned {
-		g, ok := f.gate(ctx, w, h, headers)
+		sig, ok := f.gather(ctx, w, h, headers)
 		if !ok {
-			return // refused before the kernel, unsigned
+			return // refused before the kernel, plain
 		}
-		rec.Signature = g.signature
-		sw, out := newSigningWriter(), w
-		defer func() {
-			if x := recover(); x != nil {
-				panic(x) // nothing signed: ServeHTTP's recovery answers (unsigned)
-			}
-			f.signAndWrite(r.Context(), out, sw, h, g)
-		}()
-		w = sw
+		rec.Signature = sig
 	}
-	f.answer(ctx, r.Context(), w, h, base, rec.value())
+	f.answer(ctx, r.Context(), w, h, base, rec.value(), isSigned)
 }
 
 // known: whether the host runs h (Options.Stopped); if not, answered 404.
@@ -267,9 +251,9 @@ func writeNoInstance(w http.ResponseWriter, h string) {
 // request), through the same flow as an HTTP request after its record is built: whether the host runs
 // the instance checked (404 ERR_NO_INSTANCE), the record's text checked (400 ERR_BAD_REQUEST), the call
 // under RequestTimeout, then the response or the wait for the thread's fact —
-// answered into w exactly as ServeHTTP answers before any BRC-104 signing and without its CORS
-// headers. The answer is written UNSIGNED (a kernel answer's signature part, if any, is not rendered:
-// no session is held here). A panic is recovered as ServeHTTP recovers it (500
+// answered into w as ServeHTTP answers an unsigned request and without its CORS headers. The answer
+// is written as it is (a kernel answer's signature part, if any, is not rendered as headers: the
+// carrier is not HTTP). A panic is recovered as ServeHTTP recovers it (500
 // ERR_HOST when nothing was written).
 //
 // handle, base: f.InstanceOf over the caller's host name and rec.Path. ctx: the caller's; done means
@@ -279,11 +263,9 @@ func writeNoInstance(w http.ResponseWriter, h string) {
 //   - unsigned (rec.Signature nil): nothing more; the row's role decides, as for an unsigned HTTP
 //     request.
 //   - `brc104` (a wallet's BRC-104 request taken off some carrier): the signature gathered (the
-//     host's module) and the session gate ServeHTTP runs itself for HTTP passed —
-//     Sessions.Take(handle, yourNonce, identity key, nonce) answering Live, a live session of THIS
-//     instance for that identity key, the message nonce claimed now; on Unknown or Replayed it
-//     refuses and does not call this (the kernel no longer checks the nonce: that gate is the host's).
-//   - `signed` (a host service handing a request in, SPEC 2): no session and no gate. The caller
+//     host's module, as ServeHTTP gathers it). The kernel's door reads the session the record's
+//     yourNonce names (a fact of THIS instance, made by its handshake) and checks the signature.
+//   - `signed` (a host service handing a request in, SPEC 2): no session. The caller
 //     signed with its own key under [2, "metanet handles envelope"], key "send", counterparty anyone
 //     (go-sdk CreateSignature), over the dag-cbor of {sender, recipient, nonce, payload}: recipient
 //     the instance's identity key (its genesis `identity`), nonce fresh random bytes, payload exactly
@@ -307,14 +289,16 @@ func (f *Front) ServeRecord(ctx context.Context, rw http.ResponseWriter, handle 
 	}
 	ctx2, cancel := context.WithTimeout(ctx, f.o.RequestTimeout)
 	defer cancel()
-	f.answer(ctx2, ctx, w, handle, base, rec.value())
+	f.answer(ctx2, ctx, w, handle, base, rec.value(), false)
 }
 
 // answer: the flow from a record on, for both carriers. ctx: the request's (RequestTimeout);
 // client: the carrier's own (done = the client is gone: nothing is written). The arrival's view pass
 // and, when it built a step, its one job (pool.Pool.Enter): the kernel's answer written as it is; a
 // thread (written now, or there already: the same request is one thread) followed for its answer.
-func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h string, base int, rec map[string]any) {
+// brc104: an HTTP request signed under BRC-104 — its thread's answer is written with the signature
+// part's six headers (writeAnswer).
+func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h string, base int, rec map[string]any, brc104 bool) {
 	e, err := f.o.Pool.Enter(ctx, h, arrival(rec, base), time.Now())
 	if err != nil {
 		var r *kernel.Refusal
@@ -327,10 +311,10 @@ func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h str
 		return
 	}
 	if e.Response != nil {
-		f.writeAnswer(w, e.Response.Map())
+		f.writeAnswer(w, e.Response.Map(), false)
 		return
 	}
-	f.await(ctx, client, w, h, e.Thread)
+	f.await(ctx, client, w, h, e.Thread, brc104)
 }
 
 // failed: a pool or service error, mapped to what the client is told.

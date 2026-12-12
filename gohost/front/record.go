@@ -22,8 +22,8 @@ type hostError struct {
 func (e *hostError) Error() string { return e.desc }
 
 // signedPrefix: the BRC-104 headers (the kernel's own prefix, kernel-zig/src/authfetch.zig:47).
-// A request with any of them is a signed request (signed.go): it reaches the kernel only through the
-// session gate (WP-H9).
+// A request with any of them is a signed request (signed.go): its headers are gathered into its
+// record's signature; the kernel's door reads its session and checks it.
 const signedPrefix = "x-bsv-auth"
 
 // signed: whether any request header is a BRC-104 auth header.

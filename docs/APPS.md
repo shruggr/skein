@@ -601,7 +601,8 @@ adds `chain`.
 An app runs in an instance, and an instance is made from an **image**: a folder with
 
 ```
-etc/routes.json   required: the instance's first rows (root's kernel operations and the claim row)
+etc/routes.json   required: the instance's first rows (root's kernel operations, the claim row and
+                  the BRC-104 handshake row)
 etc/config.json   optional: {defaults?: {<name>: "<text>"}, grants?: {<role>: [<key hex>]}}
 etc/apps.json     optional: {install: [<app folder>, …], routes?: [<rows>]}
 etc/kernel.wasm   optional: the kernel the instance starts with

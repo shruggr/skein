@@ -6,21 +6,13 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/bsv-blockchain/go-sdk/auth/authpayload"
-	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
@@ -83,87 +75,6 @@ func (x *fixture) identity(t *testing.T, handle string) *ec.PublicKey {
 func random32() (r [auth.MessageNonceLen]byte) {
 	rand.Read(r[:])
 	return
-}
-
-func random48() (r [auth.SessionNonceLen]byte) {
-	rand.Read(r[:])
-	return
-}
-
-func initialRequest(key *ec.PublicKey, nonce string) []byte {
-	b, _ := json.Marshal(map[string]any{"version": "0.1", "messageType": "initialRequest", "identityKey": key.ToDERHex(),
-		"initialNonce": nonce, "requestedCertificates": map[string]any{"certifiers": []any{}, "types": map[string]any{}}})
-	return b
-}
-
-// The handshake answer: the instance's identity (the wallet's, keys' key for the handle), our nonce =
-// base64 of the given random, and a signature go-sdk's wallet verifies for the client.
-func TestHandshakeSignature(t *testing.T) {
-	each(t, func(t *testing.T, x *fixture) {
-		ctx := context.Background()
-		theirs := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xab}, 48))
-		rnd := random48()
-		h, err := x.m.Handshake(ctx, "ov", initialRequest(x.client.PubKey(), theirs), rnd)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if h.Refused != nil || h.Answer.Status != 200 || h.Answer.Type != "application/json" {
-			t.Fatalf("%+v %+v", h.Refused, h.Answer)
-		}
-		ours := base64.StdEncoding.EncodeToString(rnd[:])
-		if h.Session.Nonce != ours || h.Session.PeerNonce != theirs || !bytes.Equal(h.Session.Peer, x.client.PubKey().Compressed()) {
-			t.Fatalf("session %+v", h.Session)
-		}
-		var resp struct {
-			Version, MessageType, IdentityKey, InitialNonce, YourNonce string
-			Signature                                                  []byte
-		}
-		var raw map[string]any
-		json.Unmarshal(h.Answer.Body, &raw)
-		sig := []byte{}
-		for _, n := range raw["signature"].([]any) {
-			sig = append(sig, byte(n.(float64)))
-		}
-		json.Unmarshal(h.Answer.Body, &resp)
-		inst := x.identity(t, "ov")
-		if resp.Version != "0.1" || resp.MessageType != "initialResponse" || resp.IdentityKey != inst.ToDERHex() || resp.InitialNonce != ours || resp.YourNonce != theirs {
-			t.Fatalf("answer %s", h.Answer.Body)
-		}
-		// The client's check (go-sdk peer.go handleInitialResponse): over theirs ‖ ours, key ID
-		// "<theirs> <ours>", counterparty the instance.
-		cw, _ := wallet.NewCompletedProtoWallet(x.client)
-		tb, _ := base64.StdEncoding.DecodeString(theirs)
-		ds, err := ec.ParseSignature(sig)
-		if err != nil {
-			t.Fatal(err)
-		}
-		v, err := cw.VerifySignature(ctx, wallet.VerifySignatureArgs{Data: append(tb, rnd[:]...), Signature: ds,
-			EncryptionArgs: wallet.EncryptionArgs{ProtocolID: protocol, KeyID: theirs + " " + ours,
-				Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: inst}}}, "")
-		if err != nil || !v.Valid {
-			t.Fatalf("the client's check: %v %+v", err, v)
-		}
-		// Another handle answers with another key.
-		h2, _ := x.m.Handshake(ctx, "other", initialRequest(x.client.PubKey(), theirs), rnd)
-		if bytes.Equal(h2.Answer.Body, h.Answer.Body) {
-			t.Fatal("two instances answered alike")
-		}
-	})
-}
-
-func TestHandshakeRefused(t *testing.T) {
-	each(t, func(t *testing.T, x *fixture) {
-		for _, c := range []struct{ body, code string }{
-			{"{", "ERR_AUTH_MALFORMED"},
-			{`{"version":"0.1","messageType":"certificateRequest"}`, "ERR_AUTH_UNSUPPORTED"},
-			{`{"version":"0.1","messageType":"initialRequest","identityKey":"02","initialNonce":"AAAA"}`, "ERR_AUTH_MALFORMED"},
-		} {
-			h, err := x.m.Handshake(context.Background(), "ov", []byte(c.body), random48())
-			if err != nil || h.Refused == nil || h.Refused.Status != 400 || h.Refused.Code != c.code || h.Answer != nil || h.Session != nil {
-				t.Fatalf("%s: %v %+v", c.body, err, h)
-			}
-		}
-	})
 }
 
 // A request's headers gathered into the record's signature, the dag-cbor the module made.
@@ -249,8 +160,9 @@ func TestReplySignature(t *testing.T) {
 // A wallet failure (a handle go-sdk refuses as a key ID) is the call's error, naming the wallet's text.
 func TestWalletFailure(t *testing.T) {
 	each(t, func(t *testing.T, x *fixture) {
-		_, err := x.m.Handshake(context.Background(), "", initialRequest(x.client.PubKey(), "AAAA"), random48())
-		if err == nil || !strings.Contains(err.Error(), "handshake: the wallet's identity key:") {
+		_, err := x.m.Reply(context.Background(), "", auth.ReplyIn{RequestID: base64.StdEncoding.EncodeToString(make([]byte, 32)), Status: 200,
+			Peer: x.client.PubKey().Compressed(), PeerNonce: "AAAA", Random: random32()})
+		if err == nil || !strings.Contains(err.Error(), "reply: the wallet's identity key:") {
 			t.Fatal(err)
 		}
 	})
@@ -265,13 +177,10 @@ func TestConcurrent(t *testing.T) {
 			go func(i int) {
 				defer wg.Done()
 				h := fmt.Sprintf("i%d", i%8)
-				hs, err := x.m.Handshake(context.Background(), h, initialRequest(x.client.PubKey(), "AAAA"), random48())
-				if err == nil && hs.Answer == nil {
-					err = fmt.Errorf("no answer")
-				}
-				if err == nil {
-					_, err = x.m.Reply(context.Background(), h, auth.ReplyIn{RequestID: base64.StdEncoding.EncodeToString(make([]byte, 32)), Status: 200,
-						Peer: x.client.PubKey().Compressed(), PeerNonce: "AAAA", Random: random32()})
+				hs, err := x.m.Reply(context.Background(), h, auth.ReplyIn{RequestID: base64.StdEncoding.EncodeToString(make([]byte, 32)), Status: 200,
+					Peer: x.client.PubKey().Compressed(), PeerNonce: "AAAA", Random: random32()})
+				if err == nil && len(hs) != 6 {
+					err = fmt.Errorf("headers %v", hs)
 				}
 				errs <- err
 			}(i)
@@ -286,176 +195,17 @@ func TestConcurrent(t *testing.T) {
 	})
 }
 
-// ---------------------------------------------------------------- the stock go-sdk client
-
-// server: a test-only HTTP server around the module (WP-H9 builds the host's): the handshake at
-// /.well-known/auth, sessions in a map, every other request gathered by the module, looked up, and
-// answered "hello" with a reply signed by the module. The request's signature is not checked here
-// (the kernel's, through the record; kernel-zig/src/auth.zig tests that round trip).
-func server(t *testing.T, m *auth.Module, handle string) *httptest.Server {
-	var mu sync.Mutex
-	sessions := map[string]*auth.Session{}
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		if r.URL.Path == "/.well-known/auth" {
-			body, _ := io.ReadAll(r.Body)
-			h, err := m.Handshake(ctx, handle, body, random48())
-			if err != nil {
-				http.Error(w, err.Error(), 500)
-				return
-			}
-			if h.Refused != nil {
-				http.Error(w, h.Refused.Reason, h.Refused.Status)
-				return
-			}
-			mu.Lock()
-			sessions[h.Session.Nonce] = h.Session
-			mu.Unlock()
-			w.Header().Set("Content-Type", h.Answer.Type)
-			w.WriteHeader(h.Answer.Status)
-			w.Write(h.Answer.Body)
-			return
-		}
-		hs := map[string]string{}
-		for k, v := range r.Header {
-			hs[strings.ToLower(k)] = strings.Join(v, ", ")
-		}
-		req, err := m.Request(ctx, hs)
-		if err != nil || req.Refused != nil {
-			http.Error(w, "malformed", 400)
-			return
-		}
-		mu.Lock()
-		s := sessions[req.Session]
-		mu.Unlock()
-		if s == nil || !bytes.Equal(s.Peer, req.Peer) {
-			http.Error(w, "no session", 401)
-			return
-		}
-		out := map[string]string{"x-bsv-topic": "t1", "content-type": "text/plain"}
-		ah, err := m.Reply(ctx, handle, auth.ReplyIn{RequestID: hs["x-bsv-auth-request-id"], Status: 200, Headers: out,
-			Body: []byte("hello"), Peer: s.Peer, PeerNonce: s.PeerNonce, Random: random32()})
-		if err != nil {
-			http.Error(w, err.Error(), 500)
-			return
-		}
-		for k, v := range out {
-			w.Header().Set(k, v)
-		}
-		for k, v := range ah {
-			w.Header().Set(k, v)
-		}
-		w.WriteHeader(200)
-		w.Write([]byte("hello"))
-	}))
-}
-
-// go-sdk's own client (authhttp.AuthFetch, its Peer and transport) takes the module's handshake
-// answer and verifies the module's signed reply: a request through it succeeds only if both verify.
-func TestGoSDKClient(t *testing.T) {
-	each(t, func(t *testing.T, x *fixture) {
-		srv := server(t, x.m, "ov")
-		defer srv.Close()
-		cw, _ := wallet.NewCompletedProtoWallet(x.client)
-		af := authhttp.New(cw, authhttp.WithoutLogging())
-		for i := 0; i < 2; i++ { // the second on the same session
-			resp, err := af.Fetch(context.Background(), srv.URL+"/read", &authhttp.SimplifiedFetchRequestOptions{Method: "GET",
-				Headers: map[string]string{"x-bsv-topic": "q"}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			b, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode != 200 || string(b) != "hello" || resp.Header.Get("x-bsv-topic") != "t1" {
-				t.Fatalf("%d %q %v", resp.StatusCode, b, resp.Header)
-			}
-		}
-		// A reply signed by another instance's key is refused by the client.
-		srv2 := server(t, x.m, "ov")
-		defer srv2.Close()
-		bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/.well-known/auth" {
-				srv2.Config.Handler.ServeHTTP(w, r)
-				return
-			}
-			rec := httptest.NewRecorder()
-			srv2.Config.Handler.ServeHTTP(rec, r)
-			for k, v := range rec.Header() {
-				w.Header()[k] = v
-			}
-			w.Header().Set("x-bsv-topic", "changed") // a signed header altered after signing
-			w.WriteHeader(rec.Code)
-			w.Write(rec.Body.Bytes())
-		}))
-		defer bad.Close()
-		af2 := authhttp.New(cw, authhttp.WithoutLogging())
-		if resp, err := af2.Fetch(context.Background(), bad.URL+"/read", &authhttp.SimplifiedFetchRequestOptions{Method: "GET"}); err == nil || !strings.Contains(err.Error(), "signature") {
-			if err != nil {
-				t.Fatalf("an altered reply refused, but not for its signature: %v", err)
-			}
-			resp.Body.Close()
-			t.Fatalf("an altered reply accepted: %d", resp.StatusCode)
-		}
-	})
-}
-
-// ---------------------------------------------------------------- the stock TypeScript client
-
-// NodeModulesEnv names a node_modules directory holding @bsv/sdk (the browser clients' SDK). Unset:
-// TestTSClient is SKIPPED, naming it. Set but unusable (no `node` on PATH, no SDK, a failing client):
-// the test FAILS (the rule of gohost/testsupport/apptest).
-const NodeModulesEnv = "SKEIN_NODE_MODULES"
-
-// The stock TypeScript client (@bsv/sdk AuthFetch, its Peer and SimplifiedFetchTransport) takes the
-// module's handshake answer and verifies the module's signed replies, twice on one session.
-func TestTSClient(t *testing.T) {
-	dir := os.Getenv(NodeModulesEnv)
-	if dir == "" {
-		t.Skipf("%s is not set: set it to a node_modules directory holding @bsv/sdk to run this test", NodeModulesEnv)
-	}
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Fatalf("%s=%s but no node on PATH: %v", NodeModulesEnv, dir, err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "@bsv", "sdk", "package.json")); err != nil {
-		t.Fatalf("%s=%s: no @bsv/sdk there: %v", NodeModulesEnv, dir, err)
-	}
-	each(t, func(t *testing.T, x *fixture) {
-		srv := server(t, x.m, "ov")
-		defer srv.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-		out, err := exec.CommandContext(ctx, node, filepath.Join("testdata", "authfetch.mjs"), srv.URL, dir).CombinedOutput()
-		if err != nil {
-			t.Fatalf("the TypeScript client: %v\n%s", err, out)
-		}
-		var lines []string
-		for _, l := range strings.Split(string(out), "\n") {
-			if strings.HasPrefix(l, "200 ") || strings.HasPrefix(l, "4") || strings.HasPrefix(l, "5") {
-				lines = append(lines, l)
-			}
-		}
-		if len(lines) != 2 || lines[0] != "200 hello t1" || lines[1] != "200 hello t1" {
-			t.Fatalf("the TypeScript client said:\n%s", out)
-		}
-	})
-}
-
-// Signer.Answer (plan-ka-brc104 A-3): the kernel's {session, peer, request_id, status, headers, body}
-// signed on the instance's session: {version, identityKey, nonce, signature}, the signature the
-// module's reply over the stated answer under key ID "<nonce> <the client's initialNonce>" (as
-// TestReplySignature); an unknown session is an error naming it.
+// Signer.Answer (plan-ka-brc104 A-3, the session door): the kernel's {peer, peer_nonce, request_id,
+// status, headers, body} signed for the instance: {version, identityKey, nonce, signature}, the
+// signature the module's reply over the stated answer under key ID "<nonce> <peer_nonce>" (as
+// TestReplySignature); an input without the client's initialNonce is an error naming its shape.
 func TestSignerAnswer(t *testing.T) {
 	each(t, func(t *testing.T, x *fixture) {
 		ctx := context.Background()
-		ses := auth.NewSessions(0, 0, 0)
 		peer := x.client.PubKey().Compressed()
-		if err := ses.Add("ov", auth.Session{Nonce: "our-nonce", Peer: peer, PeerNonce: "their-nonce"}); err != nil {
-			t.Fatal(err)
-		}
-		sg := &auth.Signer{M: x.m, S: ses}
+		sg := &auth.Signer{M: x.m}
 		rid := bytes.Repeat([]byte{9}, 32)
-		in := map[string]any{"session": "our-nonce", "peer": peer, "request_id": base64.StdEncoding.EncodeToString(rid),
+		in := map[string]any{"peer": peer, "peer_nonce": "their-nonce", "request_id": base64.StdEncoding.EncodeToString(rid),
 			"status": int64(201), "headers": map[string]any{"x-bsv-topic": "t", "content-type": "application/cbor"}, "body": []byte("hello")}
 		out, err := sg.Answer(ctx, "ov", dagcbor.MustEncode(in))
 		if err != nil {
@@ -493,9 +243,9 @@ func TestSignerAnswer(t *testing.T) {
 		if a2, _ := dagcbor.Map(again); err != nil || a2["nonce"] == nonce {
 			t.Fatalf("the second answer: %v %v", a2, err)
 		}
-		// No such session: an error naming it.
-		in["session"] = "other"
-		if _, err := sg.Answer(ctx, "ov", dagcbor.MustEncode(in)); err == nil || !strings.Contains(err.Error(), "no live session") {
+		// No client initialNonce: an error naming the shape.
+		delete(in, "peer_nonce")
+		if _, err := sg.Answer(ctx, "ov", dagcbor.MustEncode(in)); err == nil || !strings.Contains(err.Error(), "want {peer: bytes(33), peer_nonce") {
 			t.Fatalf("%v", err)
 		}
 	})

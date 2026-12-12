@@ -9,7 +9,8 @@
 //        prefix?: true,              request and read rows: `path` is a prefix
 //        role: text,                 request and read rows (required: nothing is open by omission):
 //                                    "anyone" (no proven sender required; a request row naming it
-//                                    names at least one check), "user" (any proven sender), "root",
+//                                    names at least one check, or a kernel operation, which checks
+//                                    the request itself), "user" (any proven sender), "root",
 //                                    or "<app>.<role>". An event row names none (an event has no
 //                                    principal)
 //        checks?: ["<app>.<fn>" …],  request and event rows: run in order before anything is written
@@ -17,8 +18,9 @@
 //                                    the function the admitted thread's step runs (an app's: "<app>.<role>.<fn>"
 //                                    or "<app>.<fn>" for an app with one program, as `on` names one),
 //                                    or a kernel operation (request rows only: objects, head, route,
-//                                    grant, fuel — role "root" — or claim — role "user" — or reject,
-//                                    honoured only in the chain instance). Every row names one
+//                                    grant, fuel — role "root" — or claim — role "user" — or session
+//                                    — BRC-103's handshake, role "anyone" — or reject, honoured only
+//                                    in the chain instance). Every row names one
 //        …}                          a handler's own settings, carried to it as `row`
 //
 // (The chain slice, 2026-12-05: `callback`, `answer` and `service` are no row fields any more — a
@@ -54,7 +56,9 @@ pub const Kind = enum { request, event, read };
 /// the chain instance (the genesis handle CHAIN_INSTANCE; scheduler.zig rejectHere); its row names
 /// whatever role its image or root gives it.
 /// `fuel` (kernel-app fuel stage): root declares the instance's fuel compiler (`kernel/fuel`).
-pub const kernel_ops = [_][]const u8{ "objects", "head", "route", "grant", "claim", "reject", "fuel" };
+/// `session`: BRC-103's handshake (role anyone): its step answers the client's initialRequest and
+/// states the session (`kernel/session/<hex>`, log.zig).
+pub const kernel_ops = [_][]const u8{ "objects", "head", "route", "grant", "claim", "reject", "fuel", "session" };
 
 /// The handle of the one instance that honours `kernel.reject` (and the name of the chain's own
 /// source): elsewhere a reject row is refused when called (403 ERR_FORBIDDEN).
@@ -157,20 +161,23 @@ pub fn problem(a: std.mem.Allocator, v: Value) !?[]u8 {
     const h = Value.str(v.get("handler")) orelse return try a.dupe(u8, "handler: \"<app>.<fn>\" or \"kernel.<op>\"");
     if (std.mem.startsWith(u8, h, "kernel.")) {
         const op = h["kernel.".len..];
-        if (!isKernelOp(op)) return try std.fmt.allocPrint(a, "handler {s}: a kernel operation is objects, head, route, grant, claim, reject or fuel", .{try json.quoted(a, h)});
+        if (!isKernelOp(op)) return try std.fmt.allocPrint(a, "handler {s}: a kernel operation is objects, head, route, grant, claim, session, reject or fuel", .{try json.quoted(a, h)});
         if (kind != .request) return try a.dupe(u8, "handler: a kernel operation is a request row's");
         if (n_checks > 0) return try a.dupe(u8, "checks: a kernel row has none (its operation checks the request itself)");
         const role = Value.str(v.get("role")).?;
         if (std.mem.eql(u8, op, "claim")) {
             if (!std.mem.eql(u8, role, grants.USER)) return try a.dupe(u8, "role: the claim's row names user (any proven sender)");
+        } else if (std.mem.eql(u8, op, "session")) {
+            if (!std.mem.eql(u8, role, grants.ANYONE)) return try a.dupe(u8, "role: the handshake's row names anyone (a client with no session yet)");
         } else if (std.mem.eql(u8, op, "reject")) {
             // The rejection's row names any role its image or root gives it (the chain image's:
             // chain.status); the kernel honours it only in the chain instance (asked once, in the admitting call).
         } else if (!std.mem.eql(u8, role, grants.ROOT)) return try std.fmt.allocPrint(a, "role: kernel.{s} is gated by root", .{op});
     } else if (fnRef(h) == null) return try std.fmt.allocPrint(a, "handler {s}: \"<app>.<fn>\" or \"kernel.<op>\"", .{try json.quoted(a, h)});
-    if (kind == .request) {
+    // A kernel row is exempt: its operation checks the request itself, in the admitting call.
+    if (kind == .request and !std.mem.startsWith(u8, h, "kernel.")) {
         const role = Value.str(v.get("role")).?;
-        if (std.mem.eql(u8, role, grants.ANYONE) and n_checks == 0) return try a.dupe(u8, "checks: a request row whose role is anyone names at least one check (no proven sender: its content is proven)");
+        if (std.mem.eql(u8, role, grants.ANYONE) and n_checks == 0) return try a.dupe(u8, "checks: a request row whose role is anyone names at least one check, or is a kernel operation's (no proven sender: its content is proven)");
     }
     return null;
 }

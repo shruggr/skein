@@ -9,7 +9,7 @@ An instance runs the kernel it names, `kernel/code` (below), not the host's: the
 added to an image that carries none. Its unit tests run natively, programs on wasmtime's C API,
 stores in memory.
 
-**skein next (store format 32).** An
+**skein next (store format 33).** An
 instance is its steps, a store, a route table with roles, and programs. An arrival earns its
 admitting step in one of two ways: its SENDER is proven (a signed request: `brc104` or `signed`,
 door.zig) or its CONTENT is proven (its row's checks: the kernel's `kernel.beef`, which asks the
@@ -100,7 +100,14 @@ chain, the module failed) is the host's: the due call fails, nothing written, or
 ERR_CHECK.
 
 The row's handler runs directly — an app's class (the request's thread) or a kernel operation
-(objects, head, route, grant, claim, fuel; reject only in the chain instance) that returns data. A
+(objects, head, route, grant, claim, session, fuel; reject only in the chain instance) that returns
+data. `kernel.session` is the BRC-104 handshake (`POST /.well-known/auth`, role anyone; auth.zig
+initialRequestOf, initialResponse): checked in the admitting call, answered by one step that asks the
+wallet for the signature, states `kernel/session/<hex>` `{nonce, peer, peer_nonce}` (nonce: SHA-384 of
+the stored request record) and ends done with the initialResponse. The door admits a brc104 request
+only on such a fact of this instance naming the request's key (401 ERR_SESSION); a brc104 thread's
+ending step asks the host's `brc104.sign` with `{peer, peer_nonce, request_id, status, headers, body}`
+and keeps the part on its `client`. A refusal and a read's answer are never signed. A
 kernel step (`kernel.<op>`, `kernel.genesis`, `kernel.commit`, `kernel.sign`) lists what it states
 as an app step does (`program.Said`) and reads it first — its reads, its statements (a head moved
 among them: `kernel/head/<name>`), its answer and its end; it writes nothing directly. A SIGNING
@@ -302,7 +309,7 @@ imports in `program.zig`):
 ## The index (issue #30)
 
 The store is a key→bytes map of blocks and ordered index keys, one map per query shape, a one-byte
-tag before each key (`index.zig`, its header is the authority; format 32). There is no pointer and
+tag before each key (`index.zig`, its header is the authority; format 33). There is no pointer and
 no log: an instance is its steps, and a set holds one when it has a `kernel/step` key:
 
 | map | key → value | answers |

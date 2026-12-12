@@ -106,8 +106,9 @@ When a request arrives, the kernel:
 
 1. finds the row by path (an exact path first, then the longest prefix row);
 2. applies the **door**: if the request is signed, the kernel verifies the signature itself and
-   records the sender; the row's **role** says who may send (`anyone`, `user` = any proven sender,
-   `root`, or `<app>.<role>`, a role an app declares and root grants);
+   records the sender (a BRC-104 request must also name a session of this instance, below); the
+   row's **role** says who may send (`anyone`, `user` = any proven sender, `root`, or
+   `<app>.<role>`, a role an app declares and root grants);
 3. runs the row's **checks**, in order. A check is a function of an app: it reads the instance and
    answers **pass** (optionally handing a value on to the handler) or **refuse** (`{status, code?,
    reason}`). A check writes nothing.
@@ -122,8 +123,20 @@ check is an early refusal that saves work; the handler's own reads are what the 
 
 A **refusal** is a response the kernel renders: `{"status":"error","code":"…","description":"…"}` with
 its HTTP status. A refusal writes nothing, and it ends that arrival, just as a web request that gets a
-4xx is finished. A host fault (no answer at all: a crash, a store error) is not a refusal; the host
-tries again.
+4xx is finished. A refusal is never signed, nor is a read row's answer. A host fault (no answer at
+all: a crash, a store error) is not a refusal; the host tries again.
+
+**BRC-104 sessions are the instance's facts.** The handshake is a request row of the instance's own,
+`POST /.well-known/auth`, role `anyone`, handler `kernel.session` (every image carries it). It is
+checked in the admitting call (an `initialRequest`, else `400`) and answered by one kernel step: the
+instance's nonce is the SHA-384 of the stored request record, 48 bytes; the step asks the instance's
+wallet for the signature over the client's nonce and its own, states `kernel/session/<hex of the
+nonce>` `{nonce, peer, peer_nonce}` and ends done with the `initialResponse`. The door admits a
+BRC-104 request only when its `x-bsv-auth-your-nonce` names such a fact of this instance and the
+fact's `peer` is the request's key (else `401 ERR_SESSION`). A BRC-104 request's answer is signed
+when its thread ends: the ending step asks the host's signer and keeps the signature part on the
+step's `client`, `{scheme, version, identityKey, nonce, yourNonce, requestId, signature}`. So every
+signature made with an instance's key is made in a step and kept in it.
 <!-- kernel-zig/src/scheduler.zig:690-798 (enterRequest, doorOf: replay, signature, row, gate); dispatch.zig:301 (match) -->
 
 ## The same request is the same thread

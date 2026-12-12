@@ -2,6 +2,7 @@ package front
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -151,7 +152,7 @@ func TestWriteAnswer(t *testing.T) {
 	w := httptest.NewRecorder()
 	f.writeAnswer(w, map[string]any{"status": int64(201), "type": "text/plain", "body": []byte("hi"),
 		"headers": map[string]any{"X-App": "a", "content-length": "999", "connection": "close", "x-bsv-auth-signature": "s",
-			"content-type": "evil", "x-num": int64(1)}})
+			"content-type": "evil", "x-num": int64(1)}}, false)
 	if w.Code != 201 || w.Body.String() != "hi" || w.Header().Get("Content-Type") != "text/plain" || w.Header().Get("x-app") != "a" {
 		t.Fatalf("%d %q %v", w.Code, w.Body, w.Header())
 	}
@@ -162,7 +163,7 @@ func TestWriteAnswer(t *testing.T) {
 	}
 	// no type: no Content-Type, no sniffing
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f.writeAnswer(w, map[string]any{"status": int64(200), "body": []byte("<html>")})
+		f.writeAnswer(w, map[string]any{"status": int64(200), "body": []byte("<html>")}, false)
 	}))
 	defer srv.Close()
 	resp, err := http.Get(srv.URL)
@@ -175,10 +176,42 @@ func TestWriteAnswer(t *testing.T) {
 	}
 	for _, s := range []int64{99, 100, 600} {
 		w := httptest.NewRecorder()
-		f.writeAnswer(w, map[string]any{"status": s, "body": []byte("x")})
+		f.writeAnswer(w, map[string]any{"status": s, "body": []byte("x")}, false)
 		if w.Code != 500 {
 			t.Errorf("status %d written as %d", s, w.Code)
 		}
+	}
+}
+
+// A handled thread's answer to a brc104 request: its signature part rendered as the six
+// x-bsv-auth-* headers, all from the part (your-nonce the part's yourNonce); no part: 500, plain. A
+// part on an answer not written as brc104 (a read's, a refusal): not rendered.
+func TestWriteAnswerSigned(t *testing.T) {
+	f := newTestFront()
+	id := bytes.Repeat([]byte{2}, 33)
+	part := map[string]any{"scheme": "brc104", "version": "0.1", "identityKey": id, "nonce": "rn", "yourNonce": "theirs",
+		"requestId": "rid", "signature": []byte{0x30, 1}}
+	w := httptest.NewRecorder()
+	f.writeAnswer(w, map[string]any{"status": int64(200), "type": "text/plain", "body": []byte("hi"), "signature": part}, true)
+	want := map[string]string{"X-Bsv-Auth-Version": "0.1", "X-Bsv-Auth-Identity-Key": hex.EncodeToString(id), "X-Bsv-Auth-Nonce": "rn",
+		"X-Bsv-Auth-Your-Nonce": "theirs", "X-Bsv-Auth-Request-Id": "rid", "X-Bsv-Auth-Signature": "3001"}
+	for k, v := range want {
+		if w.Header().Get(k) != v {
+			t.Errorf("%s = %q, want %q", k, w.Header().Get(k), v)
+		}
+	}
+	if w.Code != 200 || w.Body.String() != "hi" {
+		t.Fatalf("%d %q", w.Code, w.Body)
+	}
+	w = httptest.NewRecorder()
+	f.writeAnswer(w, map[string]any{"status": int64(200), "body": []byte("hi")}, true)
+	if w.Code != 500 || w.Header().Get("X-Bsv-Auth-Signature") != "" {
+		t.Fatalf("no part: %d %v", w.Code, w.Header())
+	}
+	w = httptest.NewRecorder()
+	f.writeAnswer(w, map[string]any{"status": int64(200), "body": []byte("hi"), "signature": part}, false)
+	if w.Code != 200 || w.Header().Get("X-Bsv-Auth-Signature") != "" {
+		t.Fatalf("plain: %d %v", w.Code, w.Header())
 	}
 }
 

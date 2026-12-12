@@ -10,7 +10,6 @@ import (
 	"sync"
 	"testing"
 
-	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
@@ -46,8 +45,8 @@ func TestKeys(t *testing.T) {
 		k, _ := ec.NewPrivateKey()
 		w, _ := wallet.NewCompletedProtoWallet(k)
 		tr := &wire{base: dialer(v.h.Addr().String())}
-		c := &client{key: k, af: authhttp.New(w, authhttp.WithHttpClientTransport(tr), authhttp.WithoutLogging())}
-		r := c.fetch(t, "GET", v.at("appa", "/read"), "", nil)
+		c := newClient(k, w, tr)
+		r := c.fetch(t, "POST", v.at("appa", "/ping"), "application/octet-stream", []byte("hi"))
 		r.header = tr.last
 		if r.status != 200 || !signedReply(r) {
 			t.Fatalf("%s", r)

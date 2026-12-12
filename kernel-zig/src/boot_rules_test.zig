@@ -168,7 +168,7 @@ fn hexCid(a: Allocator, c: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "{x}", .{tree.gitDigest(c).?});
 }
 
-const kernel_rows = [_][]const u8{ "path /kernel/objects", "path /kernel/head", "path /kernel/route", "path /kernel/grant", "path /kernel/claim" };
+const kernel_rows = [_][]const u8{ "path /kernel/objects", "path /kernel/head", "path /kernel/route", "path /kernel/grant", "path /kernel/claim", "path /.well-known/auth" };
 
 /// The default image's files plus `etc/apps.json` = `apps_json` (if any).
 pub fn image(a: Allocator, mem: *Mem, apps_json: ?[]const u8) !Files {
@@ -188,7 +188,7 @@ pub fn entry(a: Allocator, mem: *Mem, name: []const u8) !br.AppFiles {
 
 // ---------------------------------------------------------------- the cases on disk
 
-test "boot: the default image alone — its git tree, the five kernel rows, no apps (R7, R12, R21, R80-R82)" {
+test "boot: the default image alone — its git tree, the six kernel rows, no apps (R7, R12, R21, R80-R82)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -196,7 +196,7 @@ test "boot: the default image alone — its git tree, the five kernel rows, no a
     var img = try image(a, &mem, null);
     const p = try ok(try boot(a, &mem, img.items(), &.{}));
     // The git tree id of images/default (git rev-parse HEAD:images/default while the image is unchanged).
-    try testing.expectEqualStrings("4858612cd8a8cdaba475994220dcf2a8fc351b22", try hexCid(a, p.tree));
+    try testing.expectEqualStrings("7e28b67021d915b6f78fd86414774cb46c795958", try hexCid(a, p.tree));
     try expectKeys(a, p, &kernel_rows);
     for ([_][]const u8{ "grants", "calls", "services", "heads", "defaults" }) |k| try testing.expect(p.genesis.get(k) == null);
     try testing.expect(logm.isGenesis(p.genesis));
@@ -224,8 +224,8 @@ test "boot: the overlay as it is today — alone, asking the chain service (the 
     var img = try image(a, &mem, "{\"install\": [\"../overlay\"]}");
     const p = try ok(try boot(a, &mem, img.items(), &.{overlay}));
     const keys = try keysOf(a, p);
-    try testing.expectEqual(@as(usize, 5 + 15), keys.len);
-    try testing.expectEqualStrings("path /overlay/submit", keys[5]);
+    try testing.expectEqual(@as(usize, 6 + 15), keys.len);
+    try testing.expectEqualStrings("path /overlay/submit", keys[6]);
     try testing.expectEqualStrings("path /overlay/syncFrame", keys[keys.len - 1]);
     const rec = try recordOf(a, p, p.genesis.get("heads").?.get("overlay/app").?.cid);
     try testing.expectEqual(@as(usize, 4), rec.get("programs").?.map.len);
@@ -712,7 +712,7 @@ test "boot: grants at birth and the claim row; the instance's facts (R18-R22, R7
     try testing.expectEqual(@as(usize, 2), root.len);
     try testing.expectEqual(@as(u8, 0x02), root[0].bytes[0]);
     try testing.expect(p.genesis.get("grants").?.get("x.y") == null);
-    try testing.expectEqual(@as(usize, 4), p.genesis.get("routes").?.array.len); // the claim row dropped
+    try testing.expectEqual(@as(usize, 5), p.genesis.get("routes").?.array.len); // the claim row dropped
     // No root at birth and no claim row: booted as it is — its rows exactly, no root.
     var nc = try image(a, &mem, null);
     try nc.set("etc/routes.json", "[{\"kind\": \"request\", \"path\": \"/kernel/head\", \"role\": \"root\", \"handler\": \"kernel.head\"}]");

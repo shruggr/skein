@@ -3,7 +3,12 @@ package host
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -11,9 +16,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/auth/authpayload"
 	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/util"
 	"github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/bsv-blockchain/go-sdk/wallet/substrates"
 	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
@@ -23,14 +31,15 @@ import (
 	"github.com/shruggr/skein/gohost/store"
 )
 
-// plan-ka-brc104 (7.1, 7.3 items 1, 6, 7): a brc104 request's answer is signed by the kernel's call
-// `brc104.sign` to the host's signer (auth.Signer on the host's sessions). The host builds its pool
+// plan-ka-brc104 (7.1, 7.3 items 1, 6, 7) and the session door (7.3-1, 7.3-11): a brc104 request's
+// answer is signed by the kernel's call `brc104.sign` to the host's signer (auth.Signer); the
+// handshake is the instance's `kernel.session` step. The host builds its pool
 // itself (no hook on pool.Config.BRC104), so these tests see the call where the host lets a test
 // in: the engine runtime (Config.Runtime). signTrace wraps the kernel's import skein_peer.request
 // and skein_peer.take: each `brc104.sign` call is kept with what the kernel handed the signer and
 // what the signer answered (or the error text the kernel got). Test only.
 
-// brcCall: one `brc104.sign` call: the kernel's {session, peer, request_id, status, headers, body},
+// brcCall: one `brc104.sign` call: the kernel's {peer, peer_nonce, request_id, status, headers, body},
 // and the signer's {version, identityKey, nonce, signature} (nil: it failed; why: its text).
 type brcCall struct {
 	in  map[string]any
@@ -46,6 +55,7 @@ type signSeen struct {
 	inst    map[*kernel.Kernel]engine.Instance
 	pending map[*kernel.Kernel]pendingCall // the call whose answer (or error text) the kernel's next take copies
 	calls   []brcCall
+	sigs    int // the kernel's wallet frames asking createSignature (call 15)
 	frame   []byte
 	reached chan struct{}
 	release chan struct{}
@@ -74,6 +84,13 @@ func (s *signSeen) all() []brcCall {
 }
 
 func (s *signSeen) count() int { return len(s.all()) }
+
+// signatures: how many createSignature frames the kernel sent its wallet.
+func (s *signSeen) signatures() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sigs
+}
 
 // of: the calls for the request whose request ID is rid.
 func (s *signSeen) of(rid string) []brcCall {
@@ -140,6 +157,13 @@ func (r *signTrace) Hosts(defs []engine.HostDef) (engine.Hosts, error) {
 				op := string(r.s.mem(k, uint64(uint32(st[0])), uint64(uint32(st[1]))))
 				v := r.s.mem(k, uint64(uint32(st[2])), uint64(uint32(st[3])))
 				if op == "wallet" {
+					if x, err := dagcbor.Decode(v); err == nil {
+						if f, _ := x.([]byte); len(f) > 0 && f[0] == 15 {
+							r.s.mu.Lock()
+							r.s.sigs++
+							r.s.mu.Unlock()
+						}
+					}
 					r.s.gate(v)
 				}
 				err := fn(c, st)
@@ -286,7 +310,7 @@ func (v *env) tapClient() (*client, *tap) {
 	k, _ := ec.NewPrivateKey()
 	w, _ := wallet.NewCompletedProtoWallet(k)
 	p := &tap{base: dialer(v.h.Addr().String())}
-	return &client{key: k, af: authhttp.New(w, authhttp.WithHttpClientTransport(p), authhttp.WithoutLogging())}, p
+	return newClient(k, w, p), p
 }
 
 // ------------------------------------------------------------------ the instance and its threads
@@ -368,28 +392,30 @@ func (v *env) ending(h string, th cid.Cid) (ended bool, client map[string]any, s
 	return
 }
 
-// sameAsPart: the answer's six x-bsv-auth-* headers are the signer's answer (the part's version,
-// identity key, nonce, signature), the request's ID, and the client's initialNonce.
+// sameAsPart: the answer's six x-bsv-auth-* headers are the part's (version, identity key, nonce,
+// your-nonce, signature) and the request's ID.
 func sameAsPart(t testing.TB, what string, x exchange, part map[string]any) {
 	t.Helper()
 	h := x.resp
 	sig, _ := part["signature"].([]byte)
 	id, _ := part["identityKey"].([]byte)
+	your, _ := part["yourNonce"].(string)
 	if len(sig) == 0 || h.Get("x-bsv-auth-signature") != hex.EncodeToString(sig) || h.Get("x-bsv-auth-nonce") != part["nonce"] ||
 		h.Get("x-bsv-auth-identity-key") != hex.EncodeToString(id) || h.Get("x-bsv-auth-version") != part["version"] ||
-		h.Get("x-bsv-auth-request-id") != x.req.Get("x-bsv-auth-request-id") {
+		your == "" || h.Get("x-bsv-auth-your-nonce") != your || h.Get("x-bsv-auth-request-id") != x.req.Get("x-bsv-auth-request-id") {
 		t.Fatalf("%s: the answer's headers %v, the part %v", what, h, part)
 	}
 }
 
-// 7.1 and 7.3-1 (both backends): go-sdk's own client verifies answers signed through the kernel's
-// call, for a read (the kernel's `{response}`), a request ending in its FIRST handler step (/ping)
-// and one ending in a LATER step (/launch: it waits on a launched thread and answers from its
-// `resumed` step). Each answer made exactly one `brc104.sign` call, handed the request's session
-// (its x-bsv-auth-your-nonce), the client's key, the request ID and the answer's status; each
-// answer's x-bsv-auth-signature (and nonce, identity key, version) is the signer's answer to that
-// call — for a request, the part stored on its ending step's `client`, the very bytes the client
-// got. (D-7, a handler's own headers, is not here: no test program answers with headers.)
+// 7.1, 7.3-1 and 7.3-8 (both backends): go-sdk's own client verifies answers signed through the
+// kernel's call for a request ending in its FIRST handler step (/ping) and one ending in a LATER step
+// (/launch: it waits on a launched thread and answers from its `resumed` step). Each answer made
+// exactly one `brc104.sign` call, handed the client's key, the client's initialNonce (the session
+// fact's peer_nonce: the answer's x-bsv-auth-your-nonce), the request ID and the answer's status;
+// each answer's six headers are the part stored on its ending step's `client`, the very bytes the
+// client got. A READ row's answer to the same client is plain (no call, no x-bsv-auth-* header) and
+// go-sdk's client refuses it. (D-7, a handler's own headers, is not here: no test program answers
+// with headers.)
 func TestBRC104SignedByTheKernelsCall(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		seen := newSignSeen()
@@ -397,21 +423,15 @@ func TestBRC104SignedByTheKernelsCall(t *testing.T) {
 		v.signAppWith("sk", brcRows, nil)
 		c, wire := v.tapClient()
 		for _, x := range []struct {
-			method, path string
-			steps        int // the ending step's place in its thread (0: a read, no thread)
-			want         func(m map[string]any) bool
+			path  string
+			steps int // the ending step's place in its thread
+			want  func(m map[string]any) bool
 		}{
-			{"GET", "/read", 0, func(m map[string]any) bool { return m["read"] == "/read" }},
-			{"POST", "/ping", 2, func(m map[string]any) bool { return m["path"] == "/ping" }},
-			{"POST", "/launch", 3, func(m map[string]any) bool { r, _ := m["resolved"].([]byte); return string(r) == "child" }},
+			{"/ping", 2, func(m map[string]any) bool { return m["path"] == "/ping" }},
+			{"/launch", 3, func(m map[string]any) bool { r, _ := m["resolved"].([]byte); return string(r) == "child" }},
 		} {
 			before := seen.count()
-			var r reply
-			if x.method == "GET" {
-				r = c.fetch(t, "GET", v.at("sk", x.path), "", nil)
-			} else {
-				r = c.fetch(t, "POST", v.at("sk", x.path), "application/octet-stream", []byte(x.path))
-			}
+			r := c.fetch(t, "POST", v.at("sk", x.path), "application/octet-stream", []byte(x.path))
 			if m, err := dagcbor.Map(r.body); r.status != 200 || err != nil || !x.want(m) {
 				t.Fatalf("%s: %s %v", x.path, r, m)
 			}
@@ -422,13 +442,9 @@ func TestBRC104SignedByTheKernelsCall(t *testing.T) {
 				t.Fatalf("%s: %d brc104.sign calls for one answer: %+v", x.path, len(calls), calls)
 			}
 			in := calls[0].in
-			if in["request_id"] != rid || in["session"] != ex.req.Get("x-bsv-auth-your-nonce") || in["status"] != int64(200) ||
+			if len(in) != 6 || in["request_id"] != rid || in["peer_nonce"] != ex.resp.Get("x-bsv-auth-your-nonce") || in["status"] != int64(200) ||
 				!bytes.Equal(in["peer"].([]byte), c.key.PubKey().Compressed()) {
 				t.Fatalf("%s: what the kernel handed the signer: %v", x.path, in)
-			}
-			sameAsPart(t, x.path, ex, calls[0].out)
-			if x.steps == 0 {
-				continue
 			}
 			th := v.threadOfRequest("sk", rid)
 			ended, cl, steps := v.ending("sk", th)
@@ -440,129 +456,260 @@ func TestBRC104SignedByTheKernelsCall(t *testing.T) {
 				t.Fatalf("%s: the stored part %v, the signer's answer %v", x.path, part, calls[0].out)
 			}
 			sameAsPart(t, x.path+" (stored)", ex, part)
+			v.recheckPart(t, "sk", cl, c.key.PubKey())
+		}
+		// A read row: its answer as the read stated it, plain; go-sdk's client refuses it.
+		before := seen.count()
+		_, err := c.af.Fetch(context.Background(), v.at("sk", "/read"), &authhttp.SimplifiedFetchRequestOptions{Method: "GET"})
+		if err == nil || !strings.Contains(err.Error(), "failed to authenticate") {
+			t.Fatalf("a read row's plain answer to go-sdk's client: %v", err)
+		}
+		ex, _ := wire.last(t, "/read")
+		if m, _ := dagcbor.Map(ex.body); ex.status != 200 || m["read"] != "/read" {
+			t.Fatalf("the read's answer on the wire: %d %v", ex.status, m)
+		}
+		for k := range ex.resp {
+			if strings.HasPrefix(strings.ToLower(k), "x-bsv-auth") {
+				t.Fatalf("a read's answer carries %s", k)
+			}
+		}
+		if n := seen.count() - before; n != 0 {
+			t.Fatalf("a read made %d brc104.sign calls", n)
 		}
 	})
 }
 
-// 7.3-6 THE SESSION IS GONE (C-2 (a)), both backends. (1) A request on /fieldsrun-sign waits on the
-// signing thread its first step started; that thread's one step is held at its wallet call (the
-// request's thread waits on a launched thread); the host's sessions are cleared; the step is let
-// go: the request's thread ends in `next`, its ending step lands with its answer (200 {n: 2, note})
-// and NO signature part — the one brc104.sign call it made failed, "no live session" — and the
-// waiting client gets 500 ERR_HOST, unsigned, sent once. (2) Restart: another such request, its
-// signing step held; the instance stopped (StopInstance: the call running finishes, nothing more
-// runs on it); the step let go and landed; the host stopped and started again (the sessions gone
-// with the process): the due service runs the request's thread's `next` step — its one call fails,
-// "no live session" — and the step lands, ending the thread with its answer and no part; nothing
-// refused.
-func TestBRC104SessionGone(t *testing.T) {
+// keyWire: the instance h's wallet as go-sdk's wire client (each frame answered by Keys.Answer).
+type keyWire struct {
+	v *env
+	h string
+}
+
+func (k keyWire) TransmitToWallet(ctx context.Context, m []byte) ([]byte, error) {
+	return k.v.h.Keys().Answer(ctx, k.h, m)
+}
+
+// derivedForSelf: the instance h's own child key toward peer under [2, "auth message signature"] and
+// keyID — one getPublicKey (forSelf) by its wallet: what a stored signature of h's re-checks against.
+func (v *env) derivedForSelf(t testing.TB, h, keyID string, peer *ec.PublicKey) *ec.PublicKey {
+	t.Helper()
+	w := &substrates.WalletWireTransceiver{Wire: keyWire{v, h}}
+	r, err := w.GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{ForSelf: util.BoolPtr(true), EncryptionArgs: wallet.EncryptionArgs{
+		ProtocolID: wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "auth message signature"},
+		KeyID:      keyID, Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: peer}}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r.PublicKey
+}
+
+// verifiesAs: der is a signature by pub over data (sha256, as go-sdk's ProtoWallet signs).
+func verifiesAs(t testing.TB, what string, der, data []byte, pub *ec.PublicKey) {
+	t.Helper()
+	sig, err := ec.ParseSignature(der)
+	if err != nil {
+		t.Fatalf("%s: %v", what, err)
+	}
+	if h := sha256.Sum256(data); !sig.Verify(h[:], pub) {
+		t.Fatalf("%s: the stored signature does not verify", what)
+	}
+}
+
+// 7.3-11 (a handled answer): a stored `client.signature` part re-checks from the store alone plus one
+// derivation by the instance: the response payload rebuilt from the stored client (request ID,
+// status, headers, body), key ID "<nonce> <yourNonce>", the client's key.
+func (v *env) recheckPart(t testing.TB, h string, cl map[string]any, peer *ec.PublicKey) {
+	t.Helper()
+	part, _ := cl["signature"].(map[string]any)
+	rid, err := base64.StdEncoding.DecodeString(part["requestId"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hd := http.Header{}
+	if hs, ok := cl["headers"].(map[string]any); ok {
+		for k, x := range hs {
+			hd.Set(k, x.(string))
+		}
+	}
+	st, _ := cl["status"].(int64)
+	body, _ := cl["body"].([]byte)
+	payload, err := authpayload.FromResponse(rid, authpayload.SimplifiedHttpResponse{StatusCode: int(st), Header: hd, Body: body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := part["nonce"].(string) + " " + part["yourNonce"].(string)
+	verifiesAs(t, "the stored part", part["signature"].([]byte), payload, v.derivedForSelf(t, h, kid, peer))
+}
+
+// 7.3-1, 7.3-11 THE HANDSHAKE IS A STEP (through the host): POST /.well-known/auth is admitted and its
+// thread's one `kernel.session` step answers the initialResponse, plain (no x-bsv-auth-* header);
+// its signature verifies with go-sdk's own VerifySignature (key ID "<theirs> <ours>", counterparty the
+// instance); ours is base64(SHA-384(the stored request record's bytes)), 48 bytes; the instance
+// states kernel/session/<hex of ours> {nonce, peer, peer_nonce}; and the stored answer re-checks from
+// the store alone plus one forSelf derivation by the instance's wallet.
+func TestHandshakeIsAStep(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		v := newEnv(t, b, opt{})
+		v.app("appa", true)
+		k, _ := ec.NewPrivateKey()
+		theirs := make([]byte, 32)
+		rand.Read(theirs)
+		body, _ := json.Marshal(map[string]any{"version": "0.1", "messageType": "initialRequest", "identityKey": k.PubKey().ToDERHex(),
+			"initialNonce": base64.StdEncoding.EncodeToString(theirs), "requestedCertificates": map[string]any{"certifiers": []any{}, "types": map[string]any{}}})
+		r := v.post("/@appa/.well-known/auth", body)
+		if r.status != 200 || r.header.Get("Content-Type") != "application/json" {
+			t.Fatalf("the handshake: %s", r)
+		}
+		for h := range r.header {
+			if strings.HasPrefix(strings.ToLower(h), "x-bsv-auth") {
+				t.Fatalf("the handshake's answer carries %s", h)
+			}
+		}
+		var resp struct {
+			MessageType, IdentityKey, InitialNonce, YourNonce string
+			Signature                                         []int
+		}
+		if err := json.Unmarshal(r.body, &resp); err != nil || resp.MessageType != "initialResponse" || resp.YourNonce != base64.StdEncoding.EncodeToString(theirs) {
+			t.Fatalf("the initialResponse: %s %v", r.body, err)
+		}
+		if resp.IdentityKey != hex.EncodeToString(v.identity("appa")) {
+			t.Fatalf("the identity %s, the instance's %x", resp.IdentityKey, v.identity("appa"))
+		}
+		der := make([]byte, len(resp.Signature))
+		for i, x := range resp.Signature {
+			der[i] = byte(x)
+		}
+		ours, err := base64.StdEncoding.DecodeString(resp.InitialNonce)
+		if err != nil || len(ours) != 48 {
+			t.Fatalf("ours %q: %v", resp.InitialNonce, err)
+		}
+		srv, _ := ec.PublicKeyFromString(resp.IdentityKey)
+		cw, _ := wallet.NewCompletedProtoWallet(k)
+		kid := base64.StdEncoding.EncodeToString(theirs) + " " + resp.InitialNonce
+		sig, err := ec.ParseSignature(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := append(append([]byte{}, theirs...), ours...)
+		vr, err := cw.VerifySignature(context.Background(), wallet.VerifySignatureArgs{EncryptionArgs: wallet.EncryptionArgs{
+			ProtocolID: wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "auth message signature"},
+			KeyID:      kid, Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: srv}}, Data: data, Signature: sig}, "")
+		if err != nil || !vr.Valid {
+			t.Fatalf("go-sdk's VerifySignature: %v %v", vr, err)
+		}
+
+		// The thread: its admitting step and ONE kernel.session step; ours is SHA-384 of the record's
+		// bytes; the session fact; the stored answer the bytes the client got.
+		var th cid.Cid
+		var sess map[string]any
+		v.onStore("appa", func(s store.View) error {
+			rows := versionsOf(t, s, store.StepFact)
+			for i := len(rows) - 1; i >= 0; i-- {
+				st, err := store.ReadStep(s, rows[i].Record)
+				if err != nil {
+					return err
+				}
+				kp := getMap(t, s, st.Kernel)
+				rc, ok := kp["request"].(cid.Cid)
+				if kp["method"] != "kernel.commit" || !ok {
+					continue
+				}
+				raw, found, err := s.Get(rc.Bytes())
+				if err != nil || !found {
+					t.Fatalf("the record: %v %v", found, err)
+				}
+				if sum := sha512.Sum384(raw); bytes.Equal(sum[:], ours) {
+					th = st.Thread
+					break
+				}
+			}
+			f := versionsOf(t, s, "kernel/session/"+hex.EncodeToString(ours))
+			if len(f) != 1 {
+				t.Fatalf("%d session facts", len(f))
+			}
+			sess = getMap(t, s, f[0].Record)
+			return nil
+		})
+		if !th.Defined() {
+			t.Fatal("no admitted record hashes to ours")
+		}
+		ended, cl, steps := v.ending("appa", th)
+		if !ended || steps != 2 || !bytes.Equal(cl["body"].([]byte), r.body) || cl["signature"] != nil {
+			t.Fatalf("the thread: ended %v, %d steps, client %v", ended, steps, cl)
+		}
+		if len(sess) != 3 || sess["nonce"] != resp.InitialNonce || sess["peer_nonce"] != resp.YourNonce || !bytes.Equal(sess["peer"].([]byte), k.PubKey().Compressed()) {
+			t.Fatalf("the session fact %v", sess)
+		}
+		// 7.3-11: from the store alone (the session fact, the stored answer) plus one derivation.
+		peer, err := ec.PublicKeyFromBytes(sess["peer"].([]byte))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stored struct{ Signature []int }
+		json.Unmarshal(cl["body"].([]byte), &stored)
+		sd := make([]byte, len(stored.Signature))
+		for i, x := range stored.Signature {
+			sd[i] = byte(x)
+		}
+		pn, _ := base64.StdEncoding.DecodeString(sess["peer_nonce"].(string))
+		on, _ := base64.StdEncoding.DecodeString(sess["nonce"].(string))
+		verifiesAs(t, "the stored initialResponse", sd, append(pn, on...), v.derivedForSelf(t, "appa", sess["peer_nonce"].(string)+" "+sess["nonce"].(string), peer))
+	})
+}
+
+// 7.3-7 EVERY REFUSAL UNSIGNED (through the host, go-sdk's own client): no session, a bad signature,
+// malformed headers, a role, no row, a check's refusal, a replay, a kernel operation's refusal — each
+// a plain answer (no x-bsv-auth-* header), nothing written; neither the signer nor the wallet was
+// asked for a signature by any of them.
+func TestBRC104RefusalsPlain(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		seen := newSignSeen()
 		v := newEnv(t, seen.backend(b), opt{answerWait: 20 * time.Second})
-		v.signAppWith("sk", brcRows, nil)
-		var c *client
-		var wire *tap
-		send := func(frame []byte) (<-chan error, func()) {
+		k, _ := ec.NewPrivateKey()
+		w, _ := wallet.NewCompletedProtoWallet(k)
+		v.signAppWith("sk", []any{
+			map[string]any{"kind": "request", "path": "/ping", "role": "anyone", "checks": []any{"next.main.pass"}, "handler": "next.main.handle"},
+			map[string]any{"kind": "request", "path": "/admin", "role": "next.admin", "handler": "next.main.handle"},
+			map[string]any{"kind": "request", "path": "/refused", "role": "anyone", "checks": []any{"next.main.pass", "next.main.reject"}, "handler": "next.main.handle"},
+			map[string]any{"kind": "request", "path": "/kernel/route", "role": "root", "handler": "kernel.route"},
+		}, map[string][]string{"root": {hex.EncodeToString(k.PubKey().Compressed())}})
+		c := newClient(k, w, dialer(v.h.Addr().String()))
+		if r := c.fetch(t, "POST", v.at("sk", "/ping"), "application/octet-stream", []byte("first")); r.status != 200 || !signedReply(r) {
+			t.Fatalf("ping: %s", r)
+		}
+		calls, sigs, tip := seen.count(), seen.signatures(), v.tipOf("sk")
+		plain := func(what string, r reply, status int) {
 			t.Helper()
-			reached, release := seen.hold(frame)
-			done := make(chan error, 1)
-			go func() {
-				_, err := c.af.Fetch(context.Background(), v.at("sk", "/fieldsrun-sign"),
-					&authhttp.SimplifiedFetchRequestOptions{Method: "POST", Body: frame, Headers: map[string]string{"content-type": "application/octet-stream"}})
-				done <- err
-			}()
-			select {
-			case err := <-done:
-				release()
-				t.Fatalf("answered before the signing step asked the wallet: %v", err)
-			case <-reached:
-			case <-time.After(20 * time.Second):
-				release()
-				t.Fatal("the signing step never asked the wallet")
+			if r.status != status {
+				t.Fatalf("%s: %s (want %d)", what, r, status)
 			}
-			return done, release
-		}
-		landed := func(what string, frame []byte, rid string) {
-			t.Helper()
-			th := v.threadOfRequest("sk", rid)
-			until(t, what+": the request's thread ends", func() bool { e, _, _ := v.ending("sk", th); return e })
-			_, cl, steps := v.ending("sk", th)
-			body, _ := cl["body"].([]byte)
-			m, err := dagcbor.Map(body)
-			if cl["status"] != int64(200) || err != nil || m["n"] != int64(2) || !bytes.Equal(m["note"].([]byte), frame) || steps != 3 {
-				t.Fatalf("%s: the ending step's client %v (%v), %d steps", what, cl, m, steps)
-			}
-			if _, has := cl["signature"]; has {
-				t.Fatalf("%s: the client carries a signature part: %v", what, cl["signature"])
-			}
-			calls := seen.of(rid)
-			if len(calls) != 1 || calls[0].out != nil || !strings.Contains(calls[0].why, "no live session") {
-				t.Fatalf("%s: the brc104.sign calls: %+v", what, calls)
+			for h := range r.header {
+				if strings.HasPrefix(strings.ToLower(h), "x-bsv-auth") {
+					t.Fatalf("%s: the refusal carries %s", what, h)
+				}
 			}
 		}
-
-		// (1) Cleared while the request's thread waits on its signing thread.
-		c, wire = v.tapClient()
-		frame := sigFrame([]byte("gone"))
-		done, release := send(frame)
-		v.h.Sessions().Clear()
-		release()
-		if err := <-done; err == nil {
-			t.Fatal("go-sdk's client accepted an unsigned answer")
+		plain("a role", c.fetch(t, "POST", v.at("sk", "/admin"), "application/octet-stream", []byte("a")), 403)
+		plain("no row", c.fetch(t, "POST", v.at("sk", "/nowhere"), "application/octet-stream", []byte("n")), 404)
+		plain("a check's refusal", c.fetch(t, "POST", v.at("sk", "/refused"), "application/octet-stream", []byte("r")), 418)
+		plain("a kernel operation's refusal", c.fetch(t, "POST", v.at("sk", "/kernel/route"), "application/cbor", dagcbor.MustEncode(map[string]any{"no": "row"})), 400)
+		ping := c.cap.last(t, "/ping")
+		plain("a replay", v.again(t, ping, nil), 409)
+		plain("a bad signature", v.again(t, ping, func(h http.Header) {
+			n := make([]byte, 32)
+			rand.Read(n)
+			h.Set("X-Bsv-Auth-Nonce", base64.StdEncoding.EncodeToString(n))
+		}), 401)
+		plain("no session", v.again(t, ping, func(h http.Header) {
+			h.Set("X-Bsv-Auth-Your-Nonce", base64.StdEncoding.EncodeToString(make([]byte, 48)))
+		}), 401)
+		plain("malformed", v.again(t, ping, func(h http.Header) { h.Del("X-Bsv-Auth-Request-Id") }), 400)
+		if n, m := seen.count()-calls, seen.signatures()-sigs; n != 0 || m != 0 {
+			t.Fatalf("the refusals asked the signer %d times and the wallet for %d signatures", n, m)
 		}
-		ex, n := wire.last(t, "/fieldsrun-sign")
-		if n != 1 || ex.status != 500 || signedReply(reply{ex.status, ex.resp, ex.body}) {
-			t.Fatalf("the waiting client: %d sends, %d %v %s", n, ex.status, ex.resp, ex.body)
+		if v.tipOf("sk") != tip {
+			t.Fatal("a refusal wrote")
 		}
-		wantErr(t, reply{ex.status, ex.resp, ex.body}, 500, "ERR_HOST")
-		landed("cleared", frame, ex.req.Get("x-bsv-auth-request-id"))
-
-		// (2) A restart while the request's thread waits (a new client: the first's session is gone).
-		c, wire = v.tapClient()
-		frame = sigFrame([]byte("restart"))
-		done, release = send(frame)
-		if err := v.h.StopInstance(context.Background(), "sk"); err != nil {
-			release()
-			t.Fatal(err)
-		}
-		release()
-		ex, _ = wire.last(t, "/fieldsrun-sign")
-		rid := ex.req.Get("x-bsv-auth-request-id")
-		th := v.threadOfRequest("sk", rid)
-		if e, _, _ := v.ending("sk", th); e {
-			t.Fatal("the request's thread ended on a stopped instance")
-		}
-		v.stop()
-		<-done
-		if len(seen.of(rid)) != 0 {
-			t.Fatalf("a brc104.sign call before the restart: %+v", seen.of(rid))
-		}
-		v.start()
-		landed("restarted", frame, rid)
 	})
 }
 
-// 7.3-7 A HOST ANSWER IS SIGNED BY THE FRONT (C-1 (a)), both backends: a brc104 request whose thread
-// outlives AnswerWait (it waits on a thread that is never due: stillApp) gets the front's 202
-// accepted, signed by the front through the module on the request's session — go-sdk's client
-// accepts it — and the kernel made no brc104.sign call.
-func TestBRC104AcceptedSignedByTheFront(t *testing.T) {
-	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		seen := newSignSeen()
-		v := newEnv(t, seen.backend(b), opt{answerWait: 300 * time.Millisecond})
-		still := v.stillApp("sg")
-		c, wire := v.tapClient()
-		before := seen.count()
-		r := c.fetch(t, "POST", v.at("sg", "/awaitthread"), "application/octet-stream", still)
-		if r.status != 202 || !has(r.body, `"status":"accepted"`) {
-			t.Fatalf("%s", r)
-		}
-		ex, _ := wire.last(t, "/awaitthread")
-		if !signedReply(reply{ex.status, ex.resp, ex.body}) || ex.resp.Get("x-bsv-auth-request-id") != ex.req.Get("x-bsv-auth-request-id") {
-			t.Fatalf("the 202's headers: %v", ex.resp)
-		}
-		if n := seen.count() - before; n != 0 {
-			t.Fatalf("%d brc104.sign calls for the front's own answer", n)
-		}
-	})
-}

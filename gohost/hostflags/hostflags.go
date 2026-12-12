@@ -1,7 +1,7 @@
 // Package hostflags: the `run` flags every binary built on the host shares (the stock `skein` and
 // each product binary: skein-opns, later Open Exchange's), defined once so they read the same
 // everywhere — the home, the shared key, listening, the domain, host names, the network, the header
-// source, the broadcaster, the pool, the store, request and session bounds, the log level — and what
+// source, the broadcaster, the pool, the store, request bounds, the log level — and what
 // they make: a host.Config, a logger, the header follower, the broadcast service.
 //
 // A product registers these on its own FlagSet, adds its own flags beside them, parses, and builds
@@ -26,7 +26,6 @@ import (
 	ctclient "github.com/bsv-blockchain/go-chaintracks/client"
 	"github.com/bsv-blockchain/go-sdk/transaction/broadcaster"
 
-	"github.com/shruggr/skein/gohost/auth"
 	"github.com/shruggr/skein/gohost/broadcast"
 	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/headers"
@@ -57,9 +56,6 @@ type Run struct {
 	MaxBody        int64
 	AnswerWait     time.Duration
 	RequestTimeout time.Duration
-	MaxSessions    int
-	MaxPerInstance int
-	SessionIdle    time.Duration
 
 	HostInstance    string // -host-instance: the host instance's handle
 	HostImage       string // -host-image: the host instance's image folder in place of the embedded one
@@ -105,9 +101,6 @@ func Register(fs *flag.FlagSet, home string) *Run {
 	fs.Int64Var(&r.MaxBody, "max-body", front.DefaultMaxBody, "the largest request body, bytes")
 	fs.DurationVar(&r.AnswerWait, "answer-wait", front.DefaultAnswerWait, "how long a request waits for its answer after the commit, then 202")
 	fs.DurationVar(&r.RequestTimeout, "request-timeout", front.DefaultRequestTimeout, "the whole request")
-	fs.IntVar(&r.MaxSessions, "max-sessions", auth.DefaultMaxSessions, "BRC-103 sessions kept over the host; past it the least recently used goes")
-	fs.IntVar(&r.MaxPerInstance, "max-sessions-per-instance", auth.DefaultMaxPerInstance, "BRC-103 sessions kept per instance")
-	fs.DurationVar(&r.SessionIdle, "session-idle", auth.DefaultSessionIdle, "a BRC-103 session not used for this long is forgotten")
 	fs.StringVar(&r.HostInstance, "host-instance", os.Getenv("SKEIN_HOST_INSTANCE"), "the host instance's handle: booted as the genesis of a new home; create, stop, start and remove are signed requests to it (SKEIN_HOST_INSTANCE); none: "+host.DefaultHostInstance)
 	fs.StringVar(&r.HostImage, "host-image", os.Getenv("SKEIN_HOST_IMAGE"), "the folder of the image the host instance is booted from (SKEIN_HOST_IMAGE); none: the stock host app's image, in this binary")
 	fs.Var(r.Images, "image", "`name=folder`: an image a create request to the host instance may name (repeatable)")
@@ -163,7 +156,6 @@ func (r *Run) Config(log *slog.Logger) host.Config {
 	return host.Config{Home: r.Home, KeyName: r.KeyName, Listen: r.Listen, Network: r.Network,
 		Kernels: r.Kernels, KernelMemory: r.KernelMemory, Cache: r.Cache, MaxBody: r.MaxBody,
 		AnswerWait: r.AnswerWait, RequestTimeout: r.RequestTimeout, Log: log,
-		MaxSessions: r.MaxSessions, MaxSessionsPerInstance: r.MaxPerInstance, SessionIdle: r.SessionIdle,
 		HostInstance: r.HostInstance, HostImage: hostImage, Images: r.Images,
 		HostNames: r.HostNames, DefaultInstance: r.DefaultInstance, Origin: r.Origin, InstanceOrigin: r.InstanceOrigin}
 }

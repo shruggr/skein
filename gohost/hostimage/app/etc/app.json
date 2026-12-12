@@ -10,8 +10,8 @@
     { "kind": "request", "path": "/host/stop", "role": "root", "checks": ["host.stoppable"], "handler": "host.stop" },
     { "kind": "request", "path": "/host/start", "role": "root", "checks": ["host.startable"], "handler": "host.start" },
     { "kind": "request", "path": "/host/remove", "role": "root", "checks": ["host.removable"], "handler": "host.remove" },
-    { "kind": "read", "path": "/host/instances", "role": "root", "handler": "host.instances" },
-    { "kind": "read", "path": "/host/roots/", "prefix": true, "role": "root", "handler": "host.roots" }
+    { "kind": "request", "path": "/host/instances", "role": "root", "handler": "host.instances" },
+    { "kind": "request", "path": "/host/roots/", "prefix": true, "role": "root", "handler": "host.roots" }
   ],
-  "description": "The stock host's host-instance app (skein next, design section 8). One fact per handle, host/instance/<handle> {handle, state: running | stopped | removed, image, root, at}: the host makes, stops, starts and removes instances from these facts. POST /host/create {handle, image} (image: one of the host's configured images by name; the made instance's root is the key that signed the create), /host/stop, /host/start, /host/remove {handle}; GET /host/instances and /host/roots/<key hex> (the instances whose recorded root is the key). Every row role root. The host instance itself is not created, stopped, started or removed by request."
+  "description": "The stock host's host-instance app (skein next, design section 8). One fact per handle, host/instance/<handle> {handle, state: running | stopped | removed, image, root, at}: the host makes, stops, starts and removes instances from these facts. POST /host/create {handle, image} (image: one of the host's configured images by name; the made instance's root is the key that signed the create), /host/stop, /host/start, /host/remove {handle}; GET /host/instances and /host/roots/<key hex> (the instances whose recorded root is the key), each a request answered in one step. Every row role root. The host instance itself is not created, stopped, started or removed by request."
 }

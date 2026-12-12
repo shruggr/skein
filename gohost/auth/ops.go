@@ -15,29 +15,6 @@ type Refusal struct {
 	Reason string
 }
 
-// Answer: an HTTP answer the module made.
-type Answer struct {
-	Status int
-	Type   string
-	Body   []byte
-}
-
-// Session: what the host keeps of a handshake (BRC-103 §5.3): our session nonce (the key a signed
-// request names in x-bsv-auth-your-nonce), the client's identity key, and the client's initialNonce
-// (what a reply names in x-bsv-auth-your-nonce and signs under).
-type Session struct {
-	Nonce     string
-	Peer      []byte
-	PeerNonce string
-}
-
-// Handshake: the answer to POST /.well-known/auth and the session to keep, or a refusal.
-type Handshake struct {
-	Answer  *Answer
-	Session *Session
-	Refused *Refusal
-}
-
 // Request: a signed request's x-bsv-auth-* headers gathered, or a refusal.
 type Request struct {
 	// Signature: the request record's `signature` (kernel-zig/src/log.zig brc104), dag-cbor as the
@@ -57,60 +34,15 @@ type ReplyIn struct {
 	Status    int                   // 100-599, as it will be written
 	Headers   map[string]string     // every header that will be written (the module signs the x-bsv-* and authorization ones)
 	Body      []byte                // the body as it will be written
-	Peer      []byte                // the session's client key (33 bytes)
-	PeerNonce string                // the session's client initialNonce
+	Peer      []byte                // the request's client key (33 bytes)
+	PeerNonce string                // the client's initialNonce (its session's, as the kernel hands it)
 	Random    [MessageNonceLen]byte // the reply's nonce (32 random bytes)
 }
 
-// SessionNonceLen and MessageNonceLen: the bytes of the server's session nonce (the handshake's
-// random) and of a reply's nonce (ReplyIn.Random) — the clients' rules: @bsv/sdk 2.8.6 refuses any
-// other length (dist/esm/src/auth/AuthMessageValidation.js:291, :313 for the session nonce, :312 for
-// a message nonce); go-sdk makes its own so (auth/utils/create_nonce.go:17,44: 16 random ‖ a 32-byte
-// HMAC; auth/peer.go:275 RandomBase64(32)). Ours are random bytes only: no HMAC.
-const (
-	SessionNonceLen = 48
-	MessageNonceLen = 32
-)
-
-// Handshake answers an initialRequest (the POST body as received) for the instance `handle`: the
-// module asks the wallet for the instance's identity key and its signature. random: the server's
-// session nonce (48 random bytes; SessionNonceLen).
-func (m *Module) Handshake(ctx context.Context, handle string, body []byte, random [SessionNonceLen]byte) (Handshake, error) {
-	if body == nil {
-		body = []byte{}
-	}
-	ok, err := m.call(ctx, handle, m.wallet, "handshake", map[string]any{"body": body, "random": random[:]})
-	if err != nil {
-		return Handshake{}, err
-	}
-	fs, err := dagcbor.Fields(ok)
-	if err != nil {
-		return Handshake{}, fmt.Errorf("auth: handshake: the answer: %w", err)
-	}
-	if r, isRefusal, err := refusalOf(fs); isRefusal || err != nil {
-		return Handshake{Refused: r}, err
-	}
-	a, err := dagcbor.Map(fs["answer"])
-	if err != nil {
-		return Handshake{}, fmt.Errorf("auth: handshake: the answer: %w", err)
-	}
-	s, err := dagcbor.Map(fs["session"])
-	if err != nil {
-		return Handshake{}, fmt.Errorf("auth: handshake: the session: %w", err)
-	}
-	h := Handshake{Answer: &Answer{}, Session: &Session{}}
-	st, _ := a["status"].(int64)
-	h.Answer.Status = int(st)
-	h.Answer.Type, _ = a["type"].(string)
-	h.Answer.Body, _ = a["body"].([]byte)
-	h.Session.Nonce, _ = s["nonce"].(string)
-	h.Session.Peer, _ = s["peer"].([]byte)
-	h.Session.PeerNonce, _ = s["peer_nonce"].(string)
-	if h.Answer.Status == 0 || h.Answer.Body == nil || h.Session.Nonce == "" || len(h.Session.Peer) != 33 || h.Session.PeerNonce == "" {
-		return Handshake{}, fmt.Errorf("auth: handshake: an answer of another shape")
-	}
-	return h, nil
-}
+// MessageNonceLen: the bytes of a reply's nonce (ReplyIn.Random) — the clients' rule: @bsv/sdk 2.8.6
+// refuses any other length (dist/esm/src/auth/AuthMessageValidation.js:312); go-sdk makes its own so
+// (auth/peer.go:275 RandomBase64(32)).
+const MessageNonceLen = 32
 
 // Request gathers a request's x-bsv-auth-* headers (names lower-cased; other headers are ignored)
 // into the record's brc104 signature. No key work, no check of the signature (the kernel's).
@@ -149,8 +81,8 @@ func (m *Module) Request(ctx context.Context, headers map[string]string) (Reques
 	return r, nil
 }
 
-// Reply signs a reply for the instance `handle` on a session: the six x-bsv-auth-* headers to write
-// beside the reply's own.
+// Reply signs a reply for the instance `handle` to a client's request on its session: the six
+// x-bsv-auth-* headers its answer is written with.
 func (m *Module) Reply(ctx context.Context, handle string, in ReplyIn) (map[string]string, error) {
 	hs := make(map[string]any, len(in.Headers))
 	for k, v := range in.Headers {

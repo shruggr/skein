@@ -1,4 +1,4 @@
-// The record shapes the kernel reads and builds, and the names of its facts (format 32: index.zig
+// The record shapes the kernel reads and builds, and the names of its facts (format 33: index.zig
 // FORMAT). An instance is its settled steps, a store, a route table with roles, and programs. An
 // arrival is admitted in one of two ways: its SENDER is proven (a signed request) or its CONTENT is
 // proven (the route's checks). The admitting call checks it and builds the admitting step; the
@@ -156,6 +156,16 @@ pub const UNIQUE_FACTS = "kernel/unique/";
 
 pub fn uniqueFactName(a: std.mem.Allocator, key: []const u8) ![]u8 {
     return std.mem.concat(a, u8, &.{ UNIQUE_FACTS, try hexOf(a, key) });
+}
+
+/// A BRC-103 session of this instance: the handshake's step (`kernel.session`) states
+/// `kernel/session/<our session nonce's 48 bytes, hex>` → {nonce: <ours, base64>, peer: <the client's
+/// key, bytes(33)>, peer_nonce: <the client's initialNonce, as sent>}. Stated once, never restated;
+/// the door reads it for a brc104 request's `yourNonce`, the ending step for the reply's key ID.
+pub const SESSION_FACTS = "kernel/session/";
+
+pub fn sessionFactName(a: std.mem.Allocator, nonce: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{ SESSION_FACTS, try hexOf(a, nonce) });
 }
 
 /// A subscription's admitting step states `kernel/taken/<source>/<fact, hex>/<route, hex>` → a link to
