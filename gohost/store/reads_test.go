@@ -37,7 +37,7 @@ func TestReadsByName(t *testing.T) {
 		if err := w.Begin(); err != nil {
 			t.Fatal(err)
 		}
-		if err := w.(store.Conditional).Step(s(w)); err != nil {
+		if err := w.Step(s(w)); err != nil {
 			t.Fatal(err)
 		}
 		if err := w.Commit(); err != nil {

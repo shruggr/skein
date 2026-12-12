@@ -24,7 +24,7 @@ type heard struct {
 }
 
 func (h *heard) service() tell.Service {
-	return tell.Service{Name: "heard", Patterns: []tell.Pattern{{Prefix: ThreadFacts}}, Handle: func(w *tell.Work) {
+	return tell.Service{Name: "heard", Patterns: []tell.Pattern{{Prefix: store.ThreadFacts}}, Handle: func(w *tell.Work) {
 		h.mu.Lock()
 		h.fs = append(h.fs, w.Facts...)
 		h.mu.Unlock()
@@ -38,7 +38,7 @@ func (h *heard) markers(thread cid.Cid) []store.Fact {
 	defer h.mu.Unlock()
 	var out []store.Fact
 	for _, f := range h.fs {
-		if f.Name == ThreadFacts+thread.String() && len(f.Version) == 16 && binary.BigEndian.Uint64(f.Version[8:]) != 1<<63 {
+		if f.Name == store.ThreadFacts+thread.String() && len(f.Version) == 16 && binary.BigEndian.Uint64(f.Version[8:]) != 1<<63 {
 			out = append(out, f)
 		}
 	}
@@ -55,7 +55,7 @@ type row struct {
 // rowsOf: the rows of kernel/thread/<thread> on a view of a: its steps (place 0) and its markers.
 func rowsOf(t *testing.T, f *Front, thread cid.Cid) (steps, marks []row) {
 	t.Helper()
-	name := ThreadFacts + thread.String()
+	name := store.ThreadFacts + thread.String()
 	if err := f.o.Pool.View(context.Background(), "a", func(v store.View) error {
 		fs, err := store.Under(v, name)
 		if err != nil {

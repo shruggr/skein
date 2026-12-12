@@ -11,7 +11,6 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
-	"github.com/shruggr/skein/gohost/due"
 	"github.com/shruggr/skein/gohost/kernelwasm"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/store/pebble"
@@ -36,41 +35,36 @@ func (e *holding) isHeld(th cid.Cid) bool {
 	return e.held.Defined() && e.held.Equals(th)
 }
 
-func (e *holding) Writer(set string) (store.Store, error) {
+func (e *holding) Writer(set string) (store.Writer, error) {
 	w, err := e.Engine.Writer(set)
 	if err != nil {
 		return w, err
 	}
-	return &holdingWriter{Store: w, e: e}, nil
+	return &holdingWriter{Writer: w, e: e}, nil
 }
 
 type holdingWriter struct {
-	store.Store
+	store.Writer
 	e      *holding
 	refuse bool
 }
 
-func (w *holdingWriter) Begin() error { w.refuse = false; return w.Store.Begin() }
+func (w *holdingWriter) Begin() error { w.refuse = false; return w.Writer.Begin() }
 
 func (w *holdingWriter) Step(st store.Step) error {
 	if w.e.isHeld(st.Thread) {
 		w.refuse = true
 	}
-	return w.Store.(store.Conditional).Step(st)
+	return w.Writer.Step(st)
 }
 
 func (w *holdingWriter) Commit() error {
 	if w.refuse {
 		w.refuse = false
-		w.Store.Rollback()
+		w.Writer.Rollback()
 		return errors.New("held: the thread's step is refused")
 	}
-	return w.Store.Commit()
-}
-
-func (w *holdingWriter) Hold(rs ...store.Range) error { return w.Store.(store.Conditional).Hold(rs...) }
-func (w *holdingWriter) Chain(p store.ChainPart) error {
-	return w.Store.(store.Conditional).Chain(p)
+	return w.Writer.Commit()
 }
 
 // boot: the txstatus fixture as instance handle.
@@ -105,7 +99,7 @@ func (n *node) commit(handle string, v int64) cid.Cid {
 func (n *node) stepsOn(handle string, thread cid.Cid) int {
 	n.t.Helper()
 	k := 0
-	for _, f := range n.factsOn(handle, due.ThreadFacts+thread.String()) {
+	for _, f := range n.factsOn(handle, store.ThreadFacts+thread.String()) {
 		if f.I == 0 {
 			k++
 		}

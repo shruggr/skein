@@ -59,7 +59,7 @@ func TestPrefixReadOfAnotherSourceIsNotNoted(t *testing.T) {
 		w, _ := e.Writer("a")
 		w.Begin()
 		w.PutKey(fk("a/seen", 1), []byte("y"))
-		if err := w.(store.Conditional).Hold(rs...); err != nil {
+		if err := w.Hold(rs...); err != nil {
 			t.Fatal(err)
 		}
 		return w.Commit()

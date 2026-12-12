@@ -85,23 +85,23 @@ func (e *failing) heldThread() cid.Cid {
 	return e.held
 }
 
-func (e *failing) Writer(set string) (store.Store, error) {
+func (e *failing) Writer(set string) (store.Writer, error) {
 	w, err := e.Engine.Writer(set)
 	if err != nil {
 		return nil, err
 	}
-	return &failingStore{Store: w, e: e}, nil
+	return &failingStore{Writer: w, e: e}, nil
 }
 
 type failingStore struct {
-	store.Store
+	store.Writer
 	e      *failing
 	batch  bool
 	refuse bool
 }
 
 // Begin: every batch is a write — each is counted at its commit (a Commit with no batch is none).
-func (s *failingStore) Begin() error { s.batch, s.refuse = true, false; return s.Store.Begin() }
+func (s *failingStore) Begin() error { s.batch, s.refuse = true, false; return s.Writer.Begin() }
 
 func (s *failingStore) Commit() error {
 	if s.batch {
@@ -125,11 +125,11 @@ func (s *failingStore) Commit() error {
 		}
 		s.e.mu.Unlock()
 		if fail {
-			s.Store.Rollback()
+			s.Writer.Rollback()
 			return errors.New("disk on fire")
 		}
 	}
-	return s.Store.Commit()
+	return s.Writer.Commit()
 }
 
 // Step: the batch's step — refused at its commit if it is the held thread's (holdStep).
@@ -146,13 +146,7 @@ func (s *failingStore) Step(st store.Step) error {
 		s.refuse = true
 	}
 	s.e.mu.Unlock()
-	return s.Store.(store.Conditional).Step(st)
-}
-
-func (s *failingStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
-
-func (s *failingStore) Chain(p store.ChainPart) error {
-	return s.Store.(store.Conditional).Chain(p)
+	return s.Writer.Step(st)
 }
 
 // waitFront: a Front over a pool of b's engine with instance "a" (its identity ik); the store's
@@ -496,7 +490,7 @@ func TestWaitNotProcessed(t *testing.T) {
 				t.Fatalf("%d %s", w.Code, w.Body)
 			}
 			if err := f.o.Pool.View(context.Background(), "a", func(v store.View) error {
-				rows, err := store.Under(v, ThreadFacts)
+				rows, err := store.Under(v, store.ThreadFacts)
 				if err != nil {
 					t.Fatalf("the thread facts: %v", err)
 				}
@@ -535,7 +529,7 @@ func TestWaitNotProcessed(t *testing.T) {
 func TestService(t *testing.T) {
 	b := enginetest.Backends()[0]
 	f, fs, ik := waitFrontOn(t, b)
-	if sv := f.Service(); sv.Durable || len(sv.Patterns) != 1 || sv.Patterns[0] != (tell.Pattern{Prefix: ThreadFacts}) {
+	if sv := f.Service(); sv.Durable || len(sv.Patterns) != 1 || sv.Patterns[0] != (tell.Pattern{Prefix: store.ThreadFacts}) {
 		t.Fatalf("%+v", sv)
 	}
 	st, release := signingThread(t, f, fs, ik)
@@ -561,7 +555,7 @@ func TestService(t *testing.T) {
 	if !woken(ch, 15*time.Second) || woken(cho, 200*time.Millisecond) || woken(cht, 200*time.Millisecond) || f.Waiting() != 2 {
 		t.Fatal("the thread's fact did not wake its waiter alone")
 	}
-	if threadFact(th) != ThreadFacts+th.String() {
+	if threadFact(th) != store.ThreadFacts+th.String() {
 		t.Fatalf("the fact's name: %s", threadFact(th))
 	}
 	f.Stopping()
@@ -670,16 +664,16 @@ func TestIdenticalUnsignedTwiceAtOnce(t *testing.T) {
 			landed := make(chan cid.Cid, 1)
 			// front 2's service (the one tool tells both fronts), and the first thread fact saved once
 			// armed: caller 2's admitting step.
-			front2 := tell.Service{Name: "front2", Patterns: []tell.Pattern{{Prefix: ThreadFacts}}, Handle: func(w *tell.Work) {
+			front2 := tell.Service{Name: "front2", Patterns: []tell.Pattern{{Prefix: store.ThreadFacts}}, Handle: func(w *tell.Work) {
 				if f2 := second.Load(); f2 != nil {
 					f2.Service().Handle(w)
 					return
 				}
 				w.Done()
 			}}
-			saved := tell.Service{Name: "landed", Patterns: []tell.Pattern{{Prefix: ThreadFacts}}, Handle: func(w *tell.Work) {
+			saved := tell.Service{Name: "landed", Patterns: []tell.Pattern{{Prefix: store.ThreadFacts}}, Handle: func(w *tell.Work) {
 				for _, fa := range w.Facts {
-					if c, err := cid.Decode(strings.TrimPrefix(fa.Name, ThreadFacts)); err == nil && armed.CompareAndSwap(true, false) {
+					if c, err := cid.Decode(strings.TrimPrefix(fa.Name, store.ThreadFacts)); err == nil && armed.CompareAndSwap(true, false) {
 						landed <- c
 					}
 				}
@@ -743,7 +737,7 @@ func TestIdenticalUnsignedTwiceAtOnce(t *testing.T) {
 			}
 			// One admitting step of T (caller 2's), then its handler's: caller 1 wrote nothing.
 			if err := p1.View(context.Background(), "a", func(v store.View) error {
-				rows, err := store.Under(v, ThreadFacts+thread.String())
+				rows, err := store.Under(v, store.ThreadFacts+thread.String())
 				if err != nil {
 					return err
 				}

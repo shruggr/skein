@@ -17,7 +17,7 @@ import (
 // step alone refuses nothing; a read the write depends on that changed refuses it, and it runs again.
 
 // watched: a store.Engine whose writers record, per Commit, the reads the batch held (store.
-// Conditional.Hold: what the write read) and what the Commit answered. before, when set, is called
+// Writer.Hold: what the write read) and what the Commit answered. before, when set, is called
 // before each Commit of a set: the batch has read and not landed, so a test runs another writer's
 // work there.
 type watched struct {
@@ -53,24 +53,24 @@ func (w *watched) count() int {
 	return len(w.commits)
 }
 
-func (w *watched) Writer(set string) (store.Store, error) {
+func (w *watched) Writer(set string) (store.Writer, error) {
 	s, err := w.Engine.Writer(set)
 	if err != nil {
 		return nil, err
 	}
-	return &watchedStore{Store: s, w: w, set: set}, nil
+	return &watchedStore{Writer: s, w: w, set: set}, nil
 }
 
 type watchedStore struct {
-	store.Store
+	store.Writer
 	w    *watched
 	set  string
 	held []store.Range
 }
 
-func (s *watchedStore) Begin() error { s.held = nil; return s.Store.Begin() }
+func (s *watchedStore) Begin() error { s.held = nil; return s.Writer.Begin() }
 
-func (s *watchedStore) Rollback() error { s.held = nil; return s.Store.Rollback() }
+func (s *watchedStore) Rollback() error { s.held = nil; return s.Writer.Rollback() }
 
 func (s *watchedStore) Commit() error {
 	s.w.mu.Lock()
@@ -79,7 +79,7 @@ func (s *watchedStore) Commit() error {
 	if before != nil {
 		before(s.set)
 	}
-	err := s.Store.Commit()
+	err := s.Writer.Commit()
 	s.w.mu.Lock()
 	s.w.commits = append(s.w.commits, seen{set: s.set, held: s.held, err: err})
 	s.w.mu.Unlock()
@@ -87,16 +87,10 @@ func (s *watchedStore) Commit() error {
 	return err
 }
 
-// Step, Hold and Chain: store.Conditional, passed on (Hold recorded).
-func (s *watchedStore) Step(st store.Step) error { return s.Store.(store.Conditional).Step(st) }
-
+// Hold: passed on, recorded.
 func (s *watchedStore) Hold(rs ...store.Range) error {
 	s.held = append(s.held, rs...)
-	return s.Store.(store.Conditional).Hold(rs...)
-}
-
-func (s *watchedStore) Chain(p store.ChainPart) error {
-	return s.Store.(store.Conditional).Chain(p)
+	return s.Writer.Hold(rs...)
 }
 
 // commitAlone: x on the writer (its call and write: the admitting step), its due call not made (as
@@ -306,7 +300,7 @@ func TestSettleSameThreadRefused(t *testing.T) {
 			if len(cs) != 2 || cs[0].err != nil {
 				t.Fatalf("%d commits: %+v", len(cs), cs)
 			}
-			refusedOn(t, cs[1].err, ThreadFacts+ta.String())
+			refusedOn(t, cs[1].err, store.ThreadFacts+ta.String())
 			if _, k := factOf(rec.of("a")[before:], ta); k != 2 {
 				t.Fatalf("%d steps of the thread (its commit step, its handler's)", k)
 			}

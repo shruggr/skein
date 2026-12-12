@@ -97,14 +97,13 @@ func (k *Kernel) memCopy(p, n uint32) ([]byte, error) {
 }
 
 func (k *Kernel) store(id uint32) (store.Store, error) {
-	n := uint32(len(k.stores))
-	if id >= n && id-n < uint32(len(k.sources)) {
-		return k.sources[id-n], nil
+	if id >= firstSource && id-firstSource < uint32(len(k.sources)) {
+		return k.sources[id-firstSource], nil
 	}
-	if id == 0 || id >= n || k.stores[id] == nil {
+	if id != 1 || k.st == nil {
 		return nil, fmt.Errorf("no store %d is bound", id)
 	}
-	return k.stores[id], nil
+	return k.st, nil
 }
 
 // reader: the store id a key read goes through — the call's own store (id 1) noted (plan-ka-stage5:
@@ -236,7 +235,7 @@ func storeSource(k *Kernel, s []uint64) error {
 		return nil
 	}
 	k.sources = append(k.sources, &noted{Store: v, k: k, name: string(name)})
-	set(s, int32(len(k.stores)+len(k.sources)-1))
+	set(s, int32(firstSource+len(k.sources)-1))
 	return nil
 }
 

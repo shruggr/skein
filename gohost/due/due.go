@@ -38,11 +38,9 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/pool"
+	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/tell"
 )
-
-// ThreadFacts: the names of a thread's steps and markers, `kernel/thread/<thread, base32>`.
-const ThreadFacts = pool.ThreadFacts
 
 // Runner: the due service of one pool, and its stop (its calls cancelled and waited for).
 type Runner struct {
@@ -71,7 +69,7 @@ const Name = "due"
 // facts.
 func (d *Runner) Service() tell.Service {
 	return tell.Service{Name: Name, Durable: true, Handle: d.told,
-		Patterns: []tell.Pattern{{Prefix: ThreadFacts}}}
+		Patterns: []tell.Pattern{{Prefix: store.ThreadFacts}}}
 }
 
 // told: the tool's handler, on the service's goroutine: one due call per fact of w (of w.For
@@ -98,7 +96,7 @@ func (d *Runner) told(w *tell.Work) {
 		if (w.For != "" && f.Source != w.For) || kept[f.Source] {
 			continue
 		}
-		thread, err := cid.Decode(strings.TrimPrefix(f.Name, ThreadFacts))
+		thread, err := cid.Decode(strings.TrimPrefix(f.Name, store.ThreadFacts))
 		if err != nil {
 			d.log.Error("host: a thread fact names no thread", "handle", f.Source, "fact", f.Name, "error", err)
 			continue

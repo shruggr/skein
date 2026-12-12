@@ -211,7 +211,7 @@ func TestRerunStatus(t *testing.T) {
 						}
 						if tc == "same twice" {
 							// both reads changed; the store names the first it holds: the answer's thread
-							refusedOn(t, cs[0].err, ThreadFacts+cx.Thread.String())
+							refusedOn(t, cs[0].err, store.ThreadFacts+cx.Thread.String())
 						} else {
 							refusedOn(t, cs[0].err, name)
 						}
@@ -452,7 +452,7 @@ func wantOneThread(t testing.TB, p *Pool, h string, th cid.Cid) {
 	}
 	onView(t, p, h, func(v store.View) {
 		var methods []any
-		for _, f := range versionsOf(t, v, ThreadFacts+th.String()) {
+		for _, f := range versionsOf(t, v, store.ThreadFacts+th.String()) {
 			if f.I != 0 {
 				continue // a marker naming th
 			}

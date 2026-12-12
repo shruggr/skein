@@ -263,7 +263,7 @@ func TestSubmitAndFollow(t *testing.T) {
 			// job: a view pass's write on the writer w, as the pool's job makes it (pool.Pool.Enter):
 			// written; refused (a read changed) → the call again on the writer, the same bytes, and
 			// how often it ran again.
-			job := func(k *Kernel, w store.Store, p viewPass) (Entered, int) {
+			job := func(k *Kernel, w store.Writer, p viewPass) (Entered, int) {
 				t.Helper()
 				err := write(w, p.Entered)
 				if err == nil {

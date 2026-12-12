@@ -7,20 +7,10 @@
 // signerwasm_test.go fails when a fresh build in kernel-zig/zig-out differs from the copy.
 package signerwasm
 
-import (
-	"crypto/sha256"
-	_ "embed"
-	"encoding/hex"
-)
+import _ "embed"
 
 //go:embed skein-signer.wasm
 var wasm []byte
 
 // Bytes: the module (do not modify the slice).
 func Bytes() []byte { return wasm }
-
-// SHA256: the copy's sha256, hex.
-func SHA256() string {
-	s := sha256.Sum256(wasm)
-	return hex.EncodeToString(s[:])
-}

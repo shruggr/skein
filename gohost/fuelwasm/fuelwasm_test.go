@@ -42,7 +42,7 @@ func TestCopyMatchesAFreshBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(b, Bytes()) {
-		s := sha256.Sum256(b)
-		t.Fatalf("the module build (%d B, sha256 %s) differs from the committed copy (%d B, sha256 %s): run gohost/fuelwasm/update.sh and commit the copy with the module change", len(b), hex.EncodeToString(s[:]), len(Bytes()), hex.EncodeToString(CID()[4:]))
+		s, c := sha256.Sum256(b), sha256.Sum256(Bytes())
+		t.Fatalf("the module build (%d B, sha256 %s) differs from the committed copy (%d B, sha256 %s): run gohost/fuelwasm/update.sh and commit the copy with the module change", len(b), hex.EncodeToString(s[:]), len(Bytes()), hex.EncodeToString(c[:]))
 	}
 }

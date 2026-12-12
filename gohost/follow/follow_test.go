@@ -724,23 +724,23 @@ func (e *failing) arm(set string, skip, fail int) {
 	e.mu.Unlock()
 }
 
-func (e *failing) Writer(set string) (store.Store, error) {
+func (e *failing) Writer(set string) (store.Writer, error) {
 	w, err := e.Engine.Writer(set)
 	if err != nil {
 		return nil, err
 	}
-	return &failingStore{Store: w, e: e, set: set}, nil
+	return &failingStore{Writer: w, e: e, set: set}, nil
 }
 
 type failingStore struct {
-	store.Store
+	store.Writer
 	e     *failing
 	set   string
 	batch bool
 }
 
 // Begin: every batch is a write — each is counted at its commit (a Commit with no batch is none).
-func (s *failingStore) Begin() error { s.batch = true; return s.Store.Begin() }
+func (s *failingStore) Begin() error { s.batch = true; return s.Writer.Begin() }
 
 func (s *failingStore) Commit() error {
 	if s.batch {
@@ -757,18 +757,12 @@ func (s *failingStore) Commit() error {
 		}
 		s.e.mu.Unlock()
 		if fail {
-			s.Store.Rollback()
+			s.Writer.Rollback()
 			return errors.New("disk on fire")
 		}
 	}
-	return s.Store.Commit()
+	return s.Writer.Commit()
 }
-
-func (s *failingStore) Step(st store.Step) error { return s.Store.(store.Conditional).Step(st) }
-
-func (s *failingStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
-
-func (s *failingStore) Chain(p store.ChainPart) error { return s.Store.(store.Conditional).Chain(p) }
 
 // takenBy: the versions route took of (source, name) in h, oldest first (each admitting step of a
 // ping stated `kernel/taken/<source>/<name, hex>/<route, hex>`, linking its read: the version it took).

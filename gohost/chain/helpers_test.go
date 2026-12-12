@@ -118,7 +118,7 @@ type hooked struct {
 	// onSave: called before a Commit of set that settles an admitting step (the job's write, with
 	// its chain part); a non-nil error is that Commit's answer, nothing written.
 	onSave func(set string) error
-	// onChained: called before a Commit of set that carries a chain part (store.Conditional.Chain:
+	// onChained: called before a Commit of set that carries a chain part (store.Writer.Chain:
 	// a request's job's write, or a due write's whose step made chain calls); a non-nil error is that Commit's
 	// answer, nothing written.
 	onChained func(set string) error
@@ -205,12 +205,12 @@ func (h *hooked) ChainCommit(p store.ChainPart) error {
 	return nil
 }
 
-func (h *hooked) Writer(set string) (store.Store, error) {
+func (h *hooked) Writer(set string) (store.Writer, error) {
 	w, err := h.Engine.Writer(set)
 	if err != nil {
 		return nil, err
 	}
-	return &hookedStore{Store: w, h: h, set: set}, nil
+	return &hookedStore{Writer: w, h: h, set: set}, nil
 }
 
 func (h *hooked) ChainView() (store.View, error) {
@@ -239,16 +239,16 @@ func (h *hooked) counted() []string {
 }
 
 type hookedStore struct {
-	store.Store
+	store.Writer
 	h       *hooked
 	set     string
 	moving  bool
 	chained bool
 }
 
-func (s *hookedStore) Begin() error { s.moving, s.chained = false, false; return s.Store.Begin() }
+func (s *hookedStore) Begin() error { s.moving, s.chained = false, false; return s.Writer.Begin() }
 
-func (s *hookedStore) Rollback() error { s.moving, s.chained = false, false; return s.Store.Rollback() }
+func (s *hookedStore) Rollback() error { s.moving, s.chained = false, false; return s.Writer.Rollback() }
 
 
 func (s *hookedStore) Commit() error {
@@ -259,7 +259,7 @@ func (s *hookedStore) Commit() error {
 		s.h.mu.Unlock()
 		if f != nil {
 			if err := f(s.set); err != nil {
-				s.Store.Rollback()
+				s.Writer.Rollback()
 				return err
 			}
 		}
@@ -271,32 +271,29 @@ func (s *hookedStore) Commit() error {
 		s.h.mu.Unlock()
 		if save != nil {
 			if err := save(s.set); err != nil {
-				s.Store.Rollback()
+				s.Writer.Rollback()
 				return err
 			}
 		}
 	}
-	return s.Store.Commit()
+	return s.Writer.Commit()
 }
 
-// Step: store.Conditional, passed on; a step whose kernel part (put in this batch) is `kernel.commit`
+// Step: passed on; a step whose kernel part (put in this batch) is `kernel.commit`
 // makes the batch an admitting write (a save, onSave).
 func (s *hookedStore) Step(st store.Step) error {
-	if b, ok, err := s.Store.Get(st.Kernel.Bytes()); err == nil && ok {
+	if b, ok, err := s.Writer.Get(st.Kernel.Bytes()); err == nil && ok {
 		if k, err := dagcbor.Map(b); err == nil && k["method"] == "kernel.commit" {
 			s.moving = true
 		}
 	}
-	return s.Store.(store.Conditional).Step(st)
+	return s.Writer.Step(st)
 }
 
-// Hold and Chain: store.Conditional, passed on.
-
-func (s *hookedStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
-
+// Chain: passed on, the batch marked as carrying a chain part (onChained).
 func (s *hookedStore) Chain(p store.ChainPart) error {
 	s.chained = true
-	return s.Store.(store.Conditional).Chain(p)
+	return s.Writer.Chain(p)
 }
 
 type countingView struct {

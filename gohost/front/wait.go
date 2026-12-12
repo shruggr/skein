@@ -21,11 +21,8 @@ import (
 // (the answer the kernel made for the request's sender) → written; not ended → the waiter woken by
 // the thread's next step reads again, till AnswerWait.
 
-// ThreadFacts: the names of the kernel's thread facts, `kernel/thread/<thread, base32>`.
-const ThreadFacts = "kernel/thread/"
-
 // threadFact: the fact's name of a thread.
-func threadFact(thread cid.Cid) string { return ThreadFacts + thread.String() }
+func threadFact(thread cid.Cid) string { return store.ThreadFacts + thread.String() }
 
 type waitKey struct {
 	handle string
@@ -86,7 +83,7 @@ func (ws *waiters) len() int {
 // restart, a timed-out request, a thread nobody waits on): nothing. No progress: no waiter outlives
 // the process.
 func (f *Front) Service() tell.Service {
-	return tell.Service{Name: "front", Patterns: []tell.Pattern{{Prefix: ThreadFacts}}, Handle: func(w *tell.Work) {
+	return tell.Service{Name: "front", Patterns: []tell.Pattern{{Prefix: store.ThreadFacts}}, Handle: func(w *tell.Work) {
 		for _, fa := range w.Facts {
 			k := waitKey{fa.Source, fa.Name}
 			f.ws.mu.Lock()

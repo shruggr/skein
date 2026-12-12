@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/shruggr/skein/gohost/engine/enginetest"
-	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/tell"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
@@ -167,7 +166,7 @@ func TestStockServices(t *testing.T) {
 					// thread's one (kernel.sign: it asked the wallet).
 					since := func() map[string]int {
 						by := map[string]int{}
-						for _, f := range rec.facts("sg", front.ThreadFacts) {
+						for _, f := range rec.facts("sg", store.ThreadFacts) {
 							if ordered(f.Version[:8]) > tick && ordered(f.Version[8:]) == 0 { // a step (a marker sits at a place > 0)
 								by[f.Name]++
 							}

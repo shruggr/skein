@@ -138,7 +138,7 @@ func readFile(t testing.TB, rel string) []byte {
 	return b
 }
 
-func mustWriter(t testing.TB, se store.Engine, h string) store.Store {
+func mustWriter(t testing.TB, se store.Engine, h string) store.Writer {
 	t.Helper()
 	w, err := se.Writer(h)
 	if err != nil {
@@ -172,13 +172,9 @@ func frame(t testing.TB, arrival any, at time.Time) []byte {
 // kernel cannot import the pool): Begin; what it put, its blocks then its keys; its step; held to
 // every read it made; its chain half; Commit — Rollback on any error. An answer with no step:
 // nothing written. store.ErrRefused passes through (a read it made changed).
-func write(w store.Store, e Entered) error {
+func write(w store.Writer, e Entered) error {
 	if e.Step == nil {
 		return nil
-	}
-	c, ok := w.(store.Conditional)
-	if !ok {
-		return fmt.Errorf("the store %T settles no step", w)
 	}
 	step, err := store.ParseStep(e.Step)
 	if err != nil {
@@ -198,16 +194,16 @@ func write(w store.Store, e Entered) error {
 				return err
 			}
 		}
-		if err := c.Step(step); err != nil {
+		if err := w.Step(step); err != nil {
 			return err
 		}
 		if len(e.Reads) > 0 {
-			if err := c.Hold(e.Reads...); err != nil {
+			if err := w.Hold(e.Reads...); err != nil {
 				return err
 			}
 		}
 		if e.Half != nil {
-			if err := c.Chain(*e.Half); err != nil {
+			if err := w.Chain(*e.Half); err != nil {
 				return err
 			}
 		}
@@ -225,7 +221,7 @@ var errContended = errors.New("the store kept changing under it")
 // run: in called on k over the writer w and its answer written (write); a refused write: the call
 // again, the same bytes, until written or max reruns (max < 0: no bound) — the pool's Writer.run.
 // The answer and how often it ran again.
-func run(k *Kernel, w store.Store, in []byte, given map[string][]byte, p Peers, max int) (Entered, int, error) {
+func run(k *Kernel, w store.Writer, in []byte, given map[string][]byte, p Peers, max int) (Entered, int, error) {
 	for reruns := 0; ; reruns++ {
 		e, err := k.Enter(w, in, given, p)
 		if err != nil {
@@ -243,7 +239,7 @@ func run(k *Kernel, w store.Store, in []byte, given map[string][]byte, p Peers, 
 
 // enter: arrival at `at` on k over the writer w, its step written (run, at most 4 reruns: the
 // pool's MaxReruns); the test fails on an error.
-func enter(t testing.TB, k *Kernel, w store.Store, arrival any, at time.Time, p Peers) Entered {
+func enter(t testing.TB, k *Kernel, w store.Writer, arrival any, at time.Time, p Peers) Entered {
 	t.Helper()
 	e, _, err := run(k, w, frame(t, arrival, at), nil, p, 4)
 	if err != nil {
@@ -280,7 +276,7 @@ func spec(handle string, rows []any, apps ...imagetest.App) imagetest.Spec {
 
 // made: the instance of s written through k onto the writer w (its {image} call at 1 s, its Entered
 // written as the host writes it): its first step.
-func made(t testing.TB, k *Kernel, w store.Store, s imagetest.Spec, p Peers) store.SettledStep {
+func made(t testing.TB, k *Kernel, w store.Writer, s imagetest.Spec, p Peers) store.SettledStep {
 	t.Helper()
 	b := imagetest.MustBuild(t, s)
 	e, _, err := run(k, w, frame(t, b.Arrival(), time.Unix(1, 0)), b.Given, p, 4)
@@ -322,7 +318,7 @@ func newest(t testing.TB, s store.Store) cid.Cid {
 // runDue: the host's due service over k and the writer w, as a test drives it (kernel-app stage 3;
 // testsupport/duetest): every `kernel/thread/<T>` fact with a tick after `from`, in version order,
 // one {due: T} call for T each, written (again until written, D-1), until no new fact is stated.
-func runDue(t testing.TB, k *Kernel, w store.Store, p Peers, from int64) {
+func runDue(t testing.TB, k *Kernel, w store.Writer, p Peers, from int64) {
 	t.Helper()
 	seen := from
 	for {

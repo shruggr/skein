@@ -128,7 +128,7 @@ func admittedOf(t testing.TB, p *Pool, h string, th cid.Cid) store.SettledStep {
 	t.Helper()
 	var out store.SettledStep
 	onView(t, p, h, func(v store.View) {
-		f, found, err := store.First(v, ThreadFacts+th.String())
+		f, found, err := store.First(v, store.ThreadFacts+th.String())
 		if err != nil || !found {
 			t.Fatalf("no step of %s: %v", th, err)
 		}
@@ -838,7 +838,7 @@ func handlerTick(t testing.TB, p *Pool, h string, th cid.Cid) int64 {
 	t.Helper()
 	var ticks []int64
 	onView(t, p, h, func(v store.View) {
-		for _, f := range versionsOf(t, v, ThreadFacts+th.String()) {
+		for _, f := range versionsOf(t, v, store.ThreadFacts+th.String()) {
 			if f.I == 0 {
 				ticks = append(ticks, f.Tick)
 			}

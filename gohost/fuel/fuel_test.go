@@ -53,8 +53,8 @@ func TestCountsTheTestPrograms(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			if !bytes.Equal(c.Name(), fuelwasm.CID()) || !bytes.Equal(c.Name(), fuel.RawCID(fuelwasm.Bytes())) {
-				t.Fatalf("name %x, want %x", c.Name(), fuelwasm.CID())
+			if !bytes.Equal(c.Name(), fuel.RawCID(fuelwasm.Bytes())) {
+				t.Fatalf("name %x, want %x", c.Name(), fuel.RawCID(fuelwasm.Bytes()))
 			}
 			for name, code := range progs {
 				counted, refused, err := c.Count(code)

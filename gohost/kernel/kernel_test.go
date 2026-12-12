@@ -94,8 +94,8 @@ func TestGenesis(t *testing.T) {
 			}
 			// The first step declared the kernel's fuel compiler: the one this host carries (fuelwasm).
 			fr, ok, err := store.Latest(w, "kernel/fuel")
-			if err != nil || !ok || !bytes.Equal(record(t, w, fr.Record)["compiler"].([]byte), fuelwasm.CID()) {
-				t.Fatalf("kernel/fuel %v, want the compiler %x", fr, fuelwasm.CID())
+			if err != nil || !ok || !bytes.Equal(record(t, w, fr.Record)["compiler"].([]byte), fuel.RawCID(fuelwasm.Bytes())) {
+				t.Fatalf("kernel/fuel %v, want the compiler %x", fr, fuel.RawCID(fuelwasm.Bytes()))
 			}
 			var ref *Refusal
 			if _, err := k.Enter(w, frame(t, map[string]any{"nonsense": nil}, time.Unix(3, 0)), nil, quiet); !errors.As(err, &ref) || ref.Text != "enter: an arrival is one of {request}, {due}, {answer}, {image}" {
@@ -111,28 +111,22 @@ func TestGenesis(t *testing.T) {
 // refusingCommit: a writer whose commit of a batch settling a step fails (the store's error, not a
 // lost condition); other batches are written.
 type refusingCommit struct {
-	store.Store
+	store.Writer
 	step bool
 }
 
-func (r *refusingCommit) Begin() error { r.step = false; return r.Store.Begin() }
+func (r *refusingCommit) Begin() error { r.step = false; return r.Writer.Begin() }
 func (r *refusingCommit) Commit() error {
 	if r.step {
 		r.step = false
-		r.Store.Rollback()
+		r.Writer.Rollback()
 		return errors.New("disk on fire")
 	}
-	return r.Store.Commit()
-}
-func (r *refusingCommit) Chain(p store.ChainPart) error {
-	return r.Store.(store.Conditional).Chain(p)
-}
-func (r *refusingCommit) Hold(rs ...store.Range) error {
-	return r.Store.(store.Conditional).Hold(rs...)
+	return r.Writer.Commit()
 }
 func (r *refusingCommit) Step(st store.Step) error {
 	r.step = true
-	return r.Store.(store.Conditional).Step(st)
+	return r.Writer.Step(st)
 }
 
 // The store fails the write (the first step's): the write fails with the store's error and nothing
@@ -143,7 +137,7 @@ func TestWriteFailed(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		eachStore(t, func(t *testing.T, se store.Engine) {
 			k := newKernel(t, e)
-			w := &refusingCommit{Store: mustWriter(t, se, "a")}
+			w := &refusingCommit{Writer: mustWriter(t, se, "a")}
 			b := imagetest.MustBuild(t, spec("a", []any{row}))
 			in := frame(t, b.Arrival(), time.Unix(1, 0))
 			en, err := k.Enter(w, in, b.Given, quiet)
@@ -331,7 +325,7 @@ func stepRow(path, fn string) map[string]any {
 // request, one thread), then its handler — the
 // thread's due call at 1 ms (the old `call`'s `now` 1) — written: the kernel part of the step that ran
 // the program.
-func handled(t testing.TB, k *Kernel, w store.Store, path string, body []byte) map[string]any {
+func handled(t testing.TB, k *Kernel, w store.Writer, path string, body []byte) map[string]any {
 	t.Helper()
 	at := time.Unix(0, 1_000_000)
 	e := enter(t, k, w, request("POST", path, body), at, quiet)
@@ -494,7 +488,7 @@ func TestProgramInstancesClosed(t *testing.T) {
 	eachEngine(t, func(t *testing.T, e *Engine) {
 		s := mem.New()
 		var ks [2]*Kernel
-		var ws [2]store.Store
+		var ws [2]store.Writer
 		for i := range ks {
 			ks[i] = newKernel(t, e)
 			h := []string{"a", "b"}[i]

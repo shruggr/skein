@@ -33,7 +33,7 @@ func link(k string) []byte { return dagcbor.MustEncode(recordOf(k)) }
 // saveSet: a set batch moving the stream's tip (from the tip w holds now) to a block of body, putting
 // each key of keys (fact keys or not) with value link(key), carrying p and holding rs; the commit's
 // answer.
-func saveSet(t testing.TB, w store.Store, body string, p store.ChainPart, rs []store.Range, keys ...string) ([]byte, error) {
+func saveSet(t testing.TB, w store.Writer, body string, p store.ChainPart, rs []store.Range, keys ...string) ([]byte, error) {
 	t.Helper()
 	from, err := ReadTip(w, StreamTip)
 	must(t, err)
@@ -41,7 +41,7 @@ func saveSet(t testing.TB, w store.Store, body string, p store.ChainPart, rs []s
 }
 
 // saveSetFrom: saveSet moving the tip from `from` (Tip{}: none; stale once a tip exists).
-func saveSetFrom(t testing.TB, w store.Store, from Tip, body string, p store.ChainPart, rs []store.Range, keys ...string) ([]byte, error) {
+func saveSetFrom(t testing.TB, w store.Writer, from Tip, body string, p store.ChainPart, rs []store.Range, keys ...string) ([]byte, error) {
 	t.Helper()
 	c, d := blk(body)
 	must(t, w.Begin())
@@ -50,8 +50,8 @@ func saveSetFrom(t testing.TB, w store.Store, from Tip, body string, p store.Cha
 		must(t, w.PutKey([]byte(k), link(k)))
 	}
 	must(t, MoveTip(w, StreamTip, c, from))
-	must(t, chainer(t, w).Chain(p))
-	must(t, chainer(t, w).Hold(rs...))
+	must(t, w.Chain(p))
+	must(t, w.Hold(rs...))
 	return c, w.Commit()
 }
 
@@ -204,7 +204,7 @@ func runSaves(t *testing.T, eng Engine) {
 		must(t, w.PutKey([]byte("tno fact"), []byte("x")))
 		must(t, w.PutKey([]byte(fk("x/a", "s1")), link(fk("x/a", "s1"))))
 		puts := append(chainPuts(fk("chain/t", "1")), kv("ofollow/1", "owed"))
-		must(t, chainer(t, w).Chain(store.ChainPart{Puts: append(puts, chainPuts(fk("chain/p", "1"))...), Dels: [][]byte{[]byte("ofollow/0")}}))
+		must(t, w.Chain(store.ChainPart{Puts: append(puts, chainPuts(fk("chain/p", "1"))...), Dels: [][]byte{[]byte("ofollow/0")}}))
 		must(t, w.Commit())
 		must(t, e.ChainCommit(store.ChainPart{Puts: append([]store.KV{kv("ofollow/2", "owed")}, chainPuts(fk("chain/u", "\x00\x01"))...)}))
 		must(t, e.ChainCommit(store.ChainPart{Puts: []store.KV{kv("ofollow/3", "owed")}, Dels: [][]byte{[]byte("ofollow/1")}})) // no fact: no save

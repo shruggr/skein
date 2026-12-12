@@ -166,7 +166,7 @@ type Writer struct {
 	p      *Pool
 	ctx    context.Context
 	handle string
-	st     store.Store
+	st     store.Writer
 	done   bool
 	kernel []byte // the {image} call's kernel (Pool.Image); nil: the instance's `kernel/code`
 }
@@ -227,10 +227,6 @@ func (w *Writer) Commit(e kernel.Entered) error {
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
-	c, ok := w.st.(store.Conditional)
-	if !ok {
-		return fmt.Errorf("pool: the store %T settles no step", w.st)
-	}
 	step, err := store.ParseStep(e.Step)
 	if err != nil {
 		return err
@@ -249,16 +245,16 @@ func (w *Writer) Commit(e kernel.Entered) error {
 				return err
 			}
 		}
-		if err := c.Step(step); err != nil {
+		if err := w.st.Step(step); err != nil {
 			return err
 		}
 		if len(e.Reads) > 0 {
-			if err := c.Hold(e.Reads...); err != nil {
+			if err := w.st.Hold(e.Reads...); err != nil {
 				return err
 			}
 		}
 		if e.Half != nil {
-			if err := c.Chain(*e.Half); err != nil {
+			if err := w.st.Chain(*e.Half); err != nil {
 				return err
 			}
 		}

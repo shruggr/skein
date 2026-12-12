@@ -279,7 +279,7 @@ func (s *spy) count(m map[string]int, k string) int {
 	return m[k]
 }
 
-func (s *spy) Writer(set string) (store.Store, error) {
+func (s *spy) Writer(set string) (store.Writer, error) {
 	w, err := s.Engine.Writer(set)
 	if err != nil {
 		return nil, err
@@ -287,11 +287,11 @@ func (s *spy) Writer(set string) (store.Store, error) {
 	s.mu.Lock()
 	s.writers[set]++
 	s.mu.Unlock()
-	return &spyStore{Store: w, s: s, set: set}, nil
+	return &spyStore{Writer: w, s: s, set: set}, nil
 }
 
 type spyStore struct {
-	store.Store
+	store.Writer
 	s     *spy
 	set   string
 	batch bool
@@ -304,22 +304,15 @@ func (w *spyStore) Put(c, b []byte) error {
 	w.s.mu.Lock()
 	w.s.puts[w.set]++
 	w.s.mu.Unlock()
-	return w.Store.Put(c, b)
+	return w.Writer.Put(c, b)
 }
 
 // Begin: every batch is a write — each is counted at its commit (a Commit with no batch is none).
-func (w *spyStore) Begin() error { w.batch = true; return w.Store.Begin() }
-
-// Hold, Chain and Step: store.Conditional, passed on.
-func (w *spyStore) Step(st store.Step) error { return w.Store.(store.Conditional).Step(st) }
-
-func (w *spyStore) Hold(rs ...store.Range) error { return w.Store.(store.Conditional).Hold(rs...) }
-
-func (w *spyStore) Chain(p store.ChainPart) error { return w.Store.(store.Conditional).Chain(p) }
+func (w *spyStore) Begin() error { w.batch = true; return w.Writer.Begin() }
 
 func (w *spyStore) Commit() error {
 	if !w.batch {
-		return w.Store.Commit()
+		return w.Writer.Commit()
 	}
 	w.batch = false
 	w.s.mu.Lock()
@@ -328,10 +321,10 @@ func (w *spyStore) Commit() error {
 	fail := w.s.failCommit[w.set] == n
 	w.s.mu.Unlock()
 	if fail {
-		w.Store.Rollback()
+		w.Writer.Rollback()
 		return errors.New("spy: the disk is full")
 	}
-	err := w.Store.Commit()
+	err := w.Writer.Commit()
 	if err == nil && w.s.exitAt == fmt.Sprintf("commit:%s:%d", w.set, n) {
 		os.Exit(3)
 	}

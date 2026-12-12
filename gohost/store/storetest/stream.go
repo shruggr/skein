@@ -34,7 +34,7 @@ const cidLen = 36
 // TIPS (kernel-app stage 4: a set has no pointers; what it holds is its keys, only ever added). The
 // suite's tip named name is the newest key under 't' ‖ name ‖ 0x00 — 't' ‖ name ‖ 0x00 ‖ be64(k),
 // k counting its moves from 1 — its value a CID. MoveTip moves it inside a batch: the next key put,
-// and the read of the newest it moves from held as the batch's own condition (store.Conditional
+// and the read of the newest it moves from held as the batch's own condition (store.Writer
 // Hold, Range.Own): a tip another batch moved first refuses the batch (store.ErrRefused,
 // Refused.Own) and nothing of it is written. Tips are no facts (no 'v' key): they take no save
 // number.
@@ -71,7 +71,7 @@ func (t Tip) next(name string) []byte {
 }
 
 // MoveTip: inside w's open batch, tip name moved to cid from `from` (as read; Tip{}: none yet).
-func MoveTip(w store.Store, name string, cid []byte, from Tip) error {
+func MoveTip(w store.Writer, name string, cid []byte, from Tip) error {
 	lo, hi := tipRange(name)
 	r := store.Range{Own: true, Lo: lo, Hi: hi, Limit: 1, Reverse: true}
 	if from.Key != nil {
@@ -80,11 +80,7 @@ func MoveTip(w store.Store, name string, cid []byte, from Tip) error {
 	if err := w.PutKey(from.next(name), cid); err != nil {
 		return err
 	}
-	c, ok := w.(store.Conditional)
-	if !ok {
-		return errors.New("storetest: the writer holds no conditions")
-	}
-	return c.Hold(r)
+	return w.Hold(r)
 }
 
 // At: the stream's tip as the view's snapshot holds it (nil: none).
@@ -95,7 +91,7 @@ func At(v store.View) ([]byte, error) {
 
 // Stream: one set's stream in one process.
 type Stream struct {
-	S     store.Store
+	S     store.Writer
 	n     uint64 // the next entry's number
 	tip   []byte // the last entry's CID
 	State []byte // the stream's tip as this stream last moved it (nil: none)
@@ -120,7 +116,7 @@ func (w *Stream) randBytes(min, spread int) []byte {
 
 // NewStream continues the stream set s holds (r reads it: a view of the same set, or s itself).
 // A state left after save 1 is completed (its save 2) first.
-func NewStream(s store.Store, r store.Store, seed uint64) (*Stream, error) {
+func NewStream(s store.Writer, r store.Store, seed uint64) (*Stream, error) {
 	w := &Stream{S: s, rng: rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))}
 	at, err := ReadTip(r, StreamTip)
 	if err != nil || at.Key == nil {

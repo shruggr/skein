@@ -36,7 +36,7 @@ func must(t testing.TB, err error) {
 	}
 }
 
-func writer(t testing.TB, e store.Engine, set string) store.Store {
+func writer(t testing.TB, e store.Engine, set string) store.Writer {
 	t.Helper()
 	s, err := e.Writer(set)
 	must(t, err)
@@ -92,7 +92,7 @@ func wantViewTip(t testing.TB, e store.Engine, set string, want []byte) {
 }
 
 // move: one batch moving tip name to cid from the tip s holds committed now, with blocks put in it.
-func move(s store.Store, name string, cid []byte, blocks ...[]byte) error {
+func move(s store.Writer, name string, cid []byte, blocks ...[]byte) error {
 	from, err := ReadTip(s, name)
 	if err != nil {
 		return err
@@ -101,7 +101,7 @@ func move(s store.Store, name string, cid []byte, blocks ...[]byte) error {
 }
 
 // moveFrom: one batch moving tip name to cid from `from` (as read earlier), with blocks put in it.
-func moveFrom(s store.Store, name string, cid []byte, from Tip, blocks ...[]byte) error {
+func moveFrom(s store.Writer, name string, cid []byte, from Tip, blocks ...[]byte) error {
 	if err := s.Begin(); err != nil {
 		return err
 	}

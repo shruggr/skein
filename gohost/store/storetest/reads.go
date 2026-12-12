@@ -79,7 +79,7 @@ func own(t testing.TB, e store.Engine, set, lo, hi string) store.Range {
 
 // relying: a set batch moving the stream's tip (from the tip w holds now) to a block of body,
 // holding rs; the commit's answer.
-func relying(t testing.TB, w store.Store, body string, rs ...store.Range) ([]byte, error) {
+func relying(t testing.TB, w store.Writer, body string, rs ...store.Range) ([]byte, error) {
 	t.Helper()
 	c, d := blk(body)
 	from, err := ReadTip(w, StreamTip)
@@ -87,7 +87,7 @@ func relying(t testing.TB, w store.Store, body string, rs ...store.Range) ([]byt
 	must(t, w.Begin())
 	must(t, w.Put(c, d))
 	must(t, MoveTip(w, StreamTip, c, from))
-	must(t, chainer(t, w).Hold(rs...))
+	must(t, w.Hold(rs...))
 	return c, w.Commit()
 }
 
@@ -194,7 +194,7 @@ func runReads(t *testing.T, eng Engine) {
 		must(t, w.Begin())
 		must(t, w.Put(c, d))
 		must(t, w.PutKey([]byte(fk("k", "2")), []byte("2"))) // the batch's own write is not what was read
-		must(t, chainer(t, w).Hold(r))
+		must(t, w.Hold(r))
 		must(t, w.Commit())
 		klo, khi := fact("k")
 		stale := own(t, e, "a", klo, khi)
@@ -220,14 +220,14 @@ func runReads(t *testing.T, eng Engine) {
 		e := eng.New(t)
 		defer e.Close()
 		w := writer(t, e, "a")
-		if err := chainer(t, w).Hold(readFact(t, e, "b", "f", 0, false)); !errors.Is(err, store.ErrNoBatch) {
+		if err := w.Hold(readFact(t, e, "b", "f", 0, false)); !errors.Is(err, store.ErrNoBatch) {
 			t.Fatal(err)
 		}
 		lo, hi := fact("f")
 		stale := store.Range{Source: "b", Lo: []byte(lo), Hi: []byte(hi)}
 		putKeys(t, e, "b", fk("f", "1"), "1")
 		must(t, w.Begin())
-		must(t, chainer(t, w).Hold(stale))
+		must(t, w.Hold(stale))
 		must(t, w.Rollback())
 		_, err := relying(t, w, "a one")
 		must(t, err)
@@ -342,7 +342,7 @@ func runReadsConcurrent(t *testing.T, eng Engine) {
 					w.Begin()
 					w.Put(c, d)
 					w.PutKey([]byte(fk("c", fmt.Sprintf("%03d", r+1))), []byte(fmt.Sprint(r+1)))
-					w.(store.Conditional).Hold(rs...)
+					w.Hold(rs...)
 					switch err := w.Commit(); {
 					case err == nil:
 						wrote.Add(1)

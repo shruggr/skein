@@ -102,7 +102,7 @@ func CrashChild(t *testing.T, open func(dir string) (store.Engine, error)) {
 
 // bulk: content as fast as it goes — 64 blocks of 1 KiB put straight, then a batch moving the
 // tip `bulk` to the last — for the open-time test's kill mid-write.
-func bulk(s store.Store, seed uint64, fail func(error)) {
+func bulk(s store.Writer, seed uint64, fail func(error)) {
 	rng := rand.New(rand.NewPCG(seed, 7))
 	for {
 		var last []byte

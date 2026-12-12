@@ -779,12 +779,12 @@ func (f *faulty) set(save, get func(string) error) {
 	f.mu.Unlock()
 }
 
-func (f *faulty) Writer(set string) (store.Store, error) {
+func (f *faulty) Writer(set string) (store.Writer, error) {
 	w, err := f.Engine.Writer(set)
 	if err != nil {
 		return nil, err
 	}
-	return &faultyStore{Store: w, f: f, set: set}, nil
+	return &faultyStore{Writer: w, f: f, set: set}, nil
 }
 
 func (f *faulty) View(set string) (store.View, error) {
@@ -796,37 +796,26 @@ func (f *faulty) View(set string) (store.View, error) {
 }
 
 type faultyStore struct {
-	store.Store
+	store.Writer
 	f      *faulty
 	set    string
 	moving bool
 }
 
 // Begin: every batch is a write (it settles a step) — each is counted at its commit.
-func (s *faultyStore) Begin() error { s.moving = true; return s.Store.Begin() }
+func (s *faultyStore) Begin() error { s.moving = true; return s.Writer.Begin() }
 
 func (s *faultyStore) Commit() error {
 	if s.moving {
 		s.moving = false
 		if save, _ := s.f.hooks(); save != nil {
 			if err := save(s.set); err != nil {
-				s.Store.Rollback()
+				s.Writer.Rollback()
 				return err
 			}
 		}
 	}
-	return s.Store.Commit()
-}
-
-// Step, Hold and Chain: store.Conditional, passed on (what a call read is its write's conditions).
-func (s *faultyStore) Step(st store.Step) error { return s.Store.(store.Conditional).Step(st) }
-
-func (s *faultyStore) Hold(rs ...store.Range) error {
-	return s.Store.(store.Conditional).Hold(rs...)
-}
-
-func (s *faultyStore) Chain(p store.ChainPart) error {
-	return s.Store.(store.Conditional).Chain(p)
+	return s.Writer.Commit()
 }
 
 func (s *faultyStore) Get(c []byte) ([]byte, bool, error) {
@@ -835,7 +824,7 @@ func (s *faultyStore) Get(c []byte) ([]byte, bool, error) {
 			return nil, false, err
 		}
 	}
-	return s.Store.Get(c)
+	return s.Writer.Get(c)
 }
 
 type faultyView struct {

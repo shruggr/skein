@@ -10,7 +10,6 @@ import (
 
 	"github.com/ipfs/go-cid"
 
-	"github.com/shruggr/skein/gohost/due"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 )
@@ -26,7 +25,7 @@ func Walk(ctx context.Context, p *pool.Pool, h string, seen *int64) error {
 		}
 		var rs []row
 		if err := p.View(ctx, h, func(v store.View) error {
-			fs, err := store.Under(v, due.ThreadFacts)
+			fs, err := store.Under(v, store.ThreadFacts)
 			for _, f := range fs {
 				if f.Tick > *seen {
 					rs = append(rs, row{f.Tick, f.I, f.Name})
@@ -43,7 +42,7 @@ func Walk(ctx context.Context, p *pool.Pool, h string, seen *int64) error {
 			return rs[a].tick < rs[b].tick || (rs[a].tick == rs[b].tick && rs[a].i < rs[b].i)
 		})
 		for _, r := range rs {
-			th, err := cid.Decode(strings.TrimPrefix(r.name, due.ThreadFacts))
+			th, err := cid.Decode(strings.TrimPrefix(r.name, store.ThreadFacts))
 			if err != nil {
 				return err
 			}

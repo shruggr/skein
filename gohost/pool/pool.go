@@ -286,10 +286,6 @@ func (p *Pool) view(handle string) (store.View, error) {
 	return v, nil
 }
 
-// ThreadFacts: the names of a thread's steps and markers, `kernel/thread/<thread, base32>`: a saved
-// one owes its thread a due call (kernel-app stage 3).
-const ThreadFacts = store.ThreadFacts
-
 // Enter: an arrival from outside a job (a front request): its VIEW PASS — one call over a view of
 // handle, beside every other call — and, when that call built a step, ONE JOB on handle's queue
 // that writes it (Writer.Commit), held to what the pass read; refused (a read changed): the call

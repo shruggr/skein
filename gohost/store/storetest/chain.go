@@ -14,15 +14,6 @@ import (
 // The chain area (plan-chain-slice-go.md A2-A10): the conditional commit, its refusal, the chain view
 // and the source read. Run by Run and RunConcurrent.
 
-func chainer(t testing.TB, s store.Store) store.Conditional {
-	t.Helper()
-	c, ok := s.(store.Conditional)
-	if !ok {
-		t.Fatalf("a writer is not a store.Conditional")
-	}
-	return c
-}
-
 func chainView(t testing.TB, e store.Engine) store.View {
 	t.Helper()
 	v, err := e.ChainView()
@@ -46,13 +37,13 @@ func blockKV(s string) (store.KV, []byte) { c, d := blk(s); return store.KV{Key:
 
 // entry: a set batch moving the stream's tip to a new block (from `from`, as read), with a chain
 // part; the commit's answer.
-func entry(t testing.TB, w store.Store, from Tip, body string, p store.ChainPart) ([]byte, error) {
+func entry(t testing.TB, w store.Writer, from Tip, body string, p store.ChainPart) ([]byte, error) {
 	t.Helper()
 	c, d := blk(body)
 	must(t, w.Begin())
 	must(t, w.Put(c, d))
 	must(t, MoveTip(w, StreamTip, c, from))
-	must(t, chainer(t, w).Chain(p))
+	must(t, w.Chain(p))
 	return c, w.Commit()
 }
 
@@ -164,18 +155,18 @@ func runChain(t *testing.T, eng Engine) {
 		e := eng.New(t)
 		defer e.Close()
 		w := writer(t, e, "a")
-		if err := chainer(t, w).Chain(store.ChainPart{}); !errors.Is(err, store.ErrNoBatch) {
+		if err := w.Chain(store.ChainPart{}); !errors.Is(err, store.ErrNoBatch) {
 			t.Fatalf("Chain outside a batch: %v", err)
 		}
 		must(t, w.Begin())
-		must(t, chainer(t, w).Chain(store.ChainPart{Puts: []store.KV{kv("k", "1")}}))
-		must(t, chainer(t, w).Chain(store.ChainPart{Puts: []store.KV{kv("l", "2")}}))
+		must(t, w.Chain(store.ChainPart{Puts: []store.KV{kv("k", "1")}}))
+		must(t, w.Chain(store.ChainPart{Puts: []store.KV{kv("l", "2")}}))
 		must(t, w.Commit())
 		wantChainKey(t, e, "k", []byte("1"))
 		wantChainKey(t, e, "l", []byte("2"))
 		// A rollback drops the part.
 		must(t, w.Begin())
-		must(t, chainer(t, w).Chain(store.ChainPart{Puts: []store.KV{kv("m", "3")}}))
+		must(t, w.Chain(store.ChainPart{Puts: []store.KV{kv("m", "3")}}))
 		must(t, w.Rollback())
 		must(t, w.Begin())
 		must(t, w.Commit())
@@ -269,7 +260,7 @@ func runChainConcurrent(t *testing.T, eng Engine) {
 					must(t, w.Begin())
 					must(t, w.Put(RawCID(body), body))
 					must(t, MoveTip(w, StreamTip, RawCID(body), tip))
-					must(t, w.(store.Conditional).Chain(store.ChainPart{Conds: []store.Cond{{Key: []byte(key), Absent: true}},
+					must(t, w.Chain(store.ChainPart{Conds: []store.Cond{{Key: []byte(key), Absent: true}},
 						Puts: []store.KV{{Key: []byte(key), Value: body}}}))
 					switch err := w.Commit(); {
 					case err == nil:

@@ -71,7 +71,7 @@ func (e *Engine) holdsLocked(set string, k string) bool {
 	return ok
 }
 
-func (e *Engine) Writer(set string) (store.Store, error) {
+func (e *Engine) Writer(set string) (store.Writer, error) {
 	if err := store.CheckName(set); err != nil {
 		return nil, err
 	}
@@ -268,7 +268,7 @@ type batch struct {
 	keyOps []keyOp // in order
 	chain  store.ChainPart
 	reads  []store.Range
-	step   *store.Step // the step the batch settles at Commit (store.Conditional.Step)
+	step   *store.Step // the step the batch settles at Commit (store.Writer.Step)
 }
 
 // keyOp: a put (del false) or a delete.
@@ -375,7 +375,7 @@ func (w *writer) Begin() error {
 
 func (w *writer) Rollback() error { w.tx = nil; return nil }
 
-// Chain: store.Conditional.
+// Chain: store.Writer.
 func (w *writer) Chain(p store.ChainPart) error {
 	if w.tx == nil {
 		return store.ErrNoBatch
@@ -388,7 +388,7 @@ func (w *writer) Chain(p store.ChainPart) error {
 	return nil
 }
 
-// Step: store.Conditional — the step settled at Commit.
+// Step: store.Writer — the step settled at Commit.
 func (w *writer) Step(s store.Step) error {
 	if w.tx == nil {
 		return store.ErrNoBatch
@@ -400,7 +400,7 @@ func (w *writer) Step(s store.Step) error {
 	return nil
 }
 
-// Hold: store.Conditional.
+// Hold: store.Writer.
 func (w *writer) Hold(rs ...store.Range) error {
 	if w.tx == nil {
 		return store.ErrNoBatch
@@ -804,9 +804,8 @@ func (e *Engine) Holders(name string) ([]string, error) {
 }
 
 var (
-	_ store.Engine      = (*Engine)(nil)
-	_ store.Store       = (*writer)(nil)
-	_ store.View        = (*view)(nil)
-	_ store.View        = (*chainView)(nil)
-	_ store.Conditional = (*writer)(nil)
+	_ store.Engine = (*Engine)(nil)
+	_ store.Writer = (*writer)(nil)
+	_ store.View   = (*view)(nil)
+	_ store.View   = (*chainView)(nil)
 )

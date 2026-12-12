@@ -25,7 +25,7 @@
 // THE CHAIN AREA (plan-chain-slice-go.md A2-A7; design-agreed-2026-12-05 sections 2, 3): one more
 // space beside the sets, owned by the host's chain service. It holds blocks (its own membership) and
 // ordered keys, like a set. It is written only with a ChainPart: either added to a
-// set writer's open batch (Conditional.Chain: "commit these writes if these keys still hold these
+// set writer's open batch (Writer.Chain: "commit these writes if these keys still hold these
 // values", the instance's entry and the chain part in ONE synced write) or on its own
 // (Engine.ChainCommit). A condition that no longer holds refuses the whole write with an error that
 // is ErrRefused (a *Refused naming the key); nothing of the batch, set or chain, is written. A chain
@@ -259,14 +259,15 @@ func KeyRange(source string, k []byte, ok bool) Range {
 	return r
 }
 
-// Conditional is a set writer whose open batch can carry conditions — the chain's part and reads (its
-// own, of other sources) — and the step it settles (step.go). Its Commit takes the commit lock of the
+// Writer is a set writer (Engine.Writer): a Store whose open batch can carry conditions — the chain's
+// part and reads (its own, of other sources) — and the step it settles (step.go). Its Commit takes the commit lock of the
 // writer's own set, then its holds (the package comment's FACTS: one per fact, sorted, each once; the
 // step's facts exclusive), then checks every Range (read again from the committed
 // state: its keys), then every chain condition, then SETTLES the step (Settle, after the newest
 // committed `kernel/step`), and writes the set's writes, the settled step and the chain part in one
 // synced write, or nothing (ErrRefused or ErrNotOneFact).
-type Conditional interface {
+type Writer interface {
+	Store
 	// Chain adds p to the open batch (outside one: ErrNoBatch); called again, the parts add up.
 	Chain(p ChainPart) error
 	// Hold adds the reads rs to the open batch's conditions (outside one: ErrNoBatch).
@@ -338,7 +339,7 @@ type KV struct{ Key, Value []byte }
 // Engine is one install's database. Every method is safe for concurrent use.
 type Engine interface {
 	// Writer: a writer of set (costs nothing).
-	Writer(set string) (Store, error)
+	Writer(set string) (Writer, error)
 	// View: a view of set (its snapshot taken at its first key read).
 	View(set string) (View, error)
 	// Record: a host record's committed value.

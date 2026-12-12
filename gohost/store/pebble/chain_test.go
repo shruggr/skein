@@ -28,13 +28,13 @@ func TestChainPartIsSynced(t *testing.T) {
 		w.Begin()
 		c := []byte("in a batch")
 		w.Put(storetest.RawCID(c), c)
-		w.(store.Conditional).Chain(part)
+		w.Chain(part)
 		return w.Commit()
 	}, true)
 	step("ChainCommit", func() error { return e.ChainCommit(part) }, true)
 	step("a refused chain part", func() error {
 		w.Begin()
-		w.(store.Conditional).Chain(store.ChainPart{Conds: []store.Cond{{Key: []byte("k"), Absent: true}}})
+		w.Chain(store.ChainPart{Conds: []store.Cond{{Key: []byte("k"), Absent: true}}})
 		if err := w.Commit(); err == nil {
 			return errNotRefused
 		}

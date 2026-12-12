@@ -18,8 +18,6 @@ package signer
 import (
 	"errors"
 	"fmt"
-	"sort"
-	"strings"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine"
@@ -39,18 +37,16 @@ type Signer struct {
 
 // call: what one module instance's imports see (Caller.Data).
 type call struct {
-	inst  engine.Instance
-	draw  Draw
-	held  []byte
-	fault error
+	engine.PeerState
+	draw Draw
 }
 
 func imports() []engine.HostDef {
 	i32 := engine.I32
 	return []engine.HostDef{
 		{Module: "skein_peer", Name: "request", Params: []engine.ValType{i32, i32, i32, i32}, Results: []engine.ValType{i32}, Fn: hostRequest},
-		{Module: "skein_peer", Name: "take", Params: []engine.ValType{i32}, Fn: hostTake},
-		{Module: "skein_peer", Name: "notify", Params: []engine.ValType{i32, i32, i32, i32}, Fn: hostNotify},
+		{Module: "skein_peer", Name: "take", Params: []engine.ValType{i32}, Fn: engine.PeerTake("signer: ")},
+		{Module: "skein_peer", Name: "notify", Params: []engine.ValType{i32, i32, i32, i32}, Fn: engine.PeerNotify("signer: ")},
 	}
 }
 
@@ -61,7 +57,7 @@ func New(rt engine.Runtime, wasm []byte) (*Signer, error) {
 		return nil, fmt.Errorf("signer: compiling the module: %w", err)
 	}
 	defs := imports()
-	if err := sameImports(m.FuncImports(), defs); err != nil {
+	if err := engine.CheckImports("signer", m.FuncImports(), defs); err != nil {
 		m.Close()
 		return nil, err
 	}
@@ -71,28 +67,6 @@ func New(rt engine.Runtime, wasm []byte) (*Signer, error) {
 		return nil, fmt.Errorf("signer: defining the module's imports: %w", err)
 	}
 	return &Signer{mod: m, hosts: h}, nil
-}
-
-func sameImports(got []engine.FuncImport, defs []engine.HostDef) error {
-	sig := func(mod, name string, ps, rs []engine.ValType) string {
-		return fmt.Sprintf("%s.%s%v%v", mod, name, ps, rs)
-	}
-	want := map[string]string{}
-	for _, d := range defs {
-		want[d.Module+"."+d.Name] = sig(d.Module, d.Name, d.Params, d.Results)
-	}
-	var diff []string
-	for _, f := range got {
-		s := sig(f.Module, f.Name, f.Params, f.Results)
-		if w, ok := want[f.Module+"."+f.Name]; !ok || w != s {
-			diff = append(diff, "the module imports "+s)
-		}
-	}
-	if len(diff) > 0 {
-		sort.Strings(diff)
-		return fmt.Errorf("signer: the module's imports are not this host's: %s", strings.Join(diff, "; "))
-	}
-	return nil
 }
 
 // Close frees the compiled module.
@@ -125,16 +99,16 @@ func (s *Signer) Answer(key, frame []byte, draw Draw, peer []byte) ([]byte, erro
 		return nil, fmt.Errorf("signer: instantiating the module: %w", err)
 	}
 	defer inst.Close() // the instance, and the key in its memory, go with the call
-	c.inst = inst
+	c.Inst = inst
 	return c.run(b)
 }
 
 // run: push the input, skein_sign, read the result frame.
 func (c *call) run(in []byte) ([]byte, error) {
 	x := func(name string, args ...uint64) (int32, error) {
-		r, err := c.inst.Call(name, args...)
-		if c.fault != nil {
-			return 0, c.fault
+		r, err := c.Inst.Call(name, args...)
+		if c.Fault != nil {
+			return 0, c.Fault
 		}
 		if err != nil {
 			return 0, fmt.Errorf("signer: %s: %w", name, err)
@@ -148,7 +122,7 @@ func (c *call) run(in []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	mem := c.inst.Memory()
+	mem := c.Inst.Memory()
 	if p == 0 || uint64(uint32(p))+uint64(len(in)) > uint64(len(mem)) {
 		return nil, errors.New("signer: skein_alloc: no room for the input")
 	}
@@ -165,7 +139,7 @@ func (c *call) run(in []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	mem = c.inst.Memory()
+	mem = c.Inst.Memory()
 	if uint64(uint32(rp))+uint64(uint32(ln)) > uint64(len(mem)) {
 		return nil, errors.New("signer: skein_result: an address outside the module's memory")
 	}
@@ -178,31 +152,24 @@ func (c *call) run(in []byte) ([]byte, error) {
 
 // ---------------------------------------------------------------- the imports
 
-func span(mem []byte, p, n uint32) ([]byte, error) {
-	if uint64(p)+uint64(n) > uint64(len(mem)) {
-		return nil, fmt.Errorf("[%d, %d) is outside the module's %d bytes", p, uint64(p)+uint64(n), len(mem))
-	}
-	return mem[p : p+n], nil
-}
-
 // skein_peer.request(op, n, v, vn) → the answer's length (its bytes via take) | -(len+1) with the
 // failure text. Only `draw`: v is dag-cbor {n}; the answer dag-cbor bytes(n). No draw for this call:
 // the failure text (the module answers encrypt's error frame). The draw's own error: the host's
 // fault — the module's call fails.
 func hostRequest(cl engine.Caller, s []uint64) error {
 	c := cl.Data().(*call)
-	mem := c.inst.Memory()
-	op, err := span(mem, uint32(s[0]), uint32(s[1]))
+	mem := c.Inst.Memory()
+	op, err := engine.Span(mem, uint32(s[0]), uint32(s[1]))
 	if err != nil {
-		c.fault = fmt.Errorf("signer: skein_peer.request: %w", err)
-		return c.fault
+		c.Fault = fmt.Errorf("signer: skein_peer.request: %w", err)
+		return c.Fault
 	}
-	v, err := span(mem, uint32(s[2]), uint32(s[3]))
+	v, err := engine.Span(mem, uint32(s[2]), uint32(s[3]))
 	if err != nil {
-		c.fault = fmt.Errorf("signer: skein_peer.request: %w", err)
-		return c.fault
+		c.Fault = fmt.Errorf("signer: skein_peer.request: %w", err)
+		return c.Fault
 	}
-	refuse := func(t string) { c.held = []byte(t); s[0] = uint64(uint32(int32(-len(t) - 1))) }
+	refuse := func(t string) { c.Held = []byte(t); s[0] = uint64(uint32(int32(-len(t) - 1))) }
 	if string(op) != "draw" {
 		refuse("this host answers no " + string(op))
 		return nil
@@ -222,43 +189,15 @@ func hostRequest(cl engine.Caller, s []uint64) error {
 		err = fmt.Errorf("the draw gave %d bytes, not %d", len(d), n)
 	}
 	if err != nil {
-		c.fault = fmt.Errorf("signer: the draw: %w", err)
-		return c.fault
+		c.Fault = fmt.Errorf("signer: the draw: %w", err)
+		return c.Fault
 	}
 	b, err := dagcbor.Encode(d)
 	if err != nil {
-		c.fault = fmt.Errorf("signer: the draw: %w", err)
-		return c.fault
+		c.Fault = fmt.Errorf("signer: the draw: %w", err)
+		return c.Fault
 	}
-	c.held = b
+	c.Held = b
 	s[0] = uint64(uint32(int32(len(b))))
-	return nil
-}
-
-// skein_peer.take(ptr): the held answer into the module's memory.
-func hostTake(cl engine.Caller, s []uint64) error {
-	c := cl.Data().(*call)
-	d, err := span(c.inst.Memory(), uint32(s[0]), uint32(len(c.held)))
-	if err != nil {
-		c.fault = fmt.Errorf("signer: skein_peer.take: %w", err)
-		return c.fault
-	}
-	copy(d, c.held)
-	c.held = nil
-	return nil
-}
-
-// skein_peer.notify(op, n, v, vn): `panic` (the module traps next); anything else is ignored.
-func hostNotify(cl engine.Caller, s []uint64) error {
-	c := cl.Data().(*call)
-	mem := c.inst.Memory()
-	op, err := span(mem, uint32(s[0]), uint32(s[1]))
-	if err != nil {
-		return nil
-	}
-	if string(op) == "panic" {
-		v, _ := span(mem, uint32(s[2]), uint32(s[3]))
-		c.fault = fmt.Errorf("signer: %s", v)
-	}
 	return nil
 }

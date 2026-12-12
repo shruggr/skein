@@ -365,8 +365,8 @@ func TestKernelDies(t *testing.T) {
 // brokenStore: every Writer and View fails.
 type brokenStore struct{ store.Engine }
 
-func (brokenStore) Writer(string) (store.Store, error) { return nil, errDisk }
-func (brokenStore) View(string) (store.View, error)    { return nil, errDisk }
+func (brokenStore) Writer(string) (store.Writer, error) { return nil, errDisk }
+func (brokenStore) View(string) (store.View, error)     { return nil, errDisk }
 
 // The store fails at the open: the error; no kernel is borrowed (a job and a view open no kernel; a
 // view pass opens its view before it borrows), none discarded.
@@ -702,12 +702,12 @@ type readCounter struct {
 	keys atomic.Int64
 }
 
-func (r *readCounter) Writer(set string) (store.Store, error) {
+func (r *readCounter) Writer(set string) (store.Writer, error) {
 	w, err := r.Engine.Writer(set)
 	if err != nil {
 		return nil, err
 	}
-	return &countedStore{Store: w, n: &r.gets}, nil
+	return &countedStore{Writer: w, n: &r.gets}, nil
 }
 
 func (r *readCounter) View(set string) (store.View, error) {
@@ -719,18 +719,11 @@ func (r *readCounter) View(set string) (store.View, error) {
 }
 
 type countedStore struct {
-	store.Store
+	store.Writer
 	n *atomic.Int64
 }
 
-func (s *countedStore) Get(c []byte) ([]byte, bool, error) { s.n.Add(1); return s.Store.Get(c) }
-
-// Hold and Chain: store.Conditional, passed on (a call's reads are its write's conditions).
-func (s *countedStore) Step(st store.Step) error { return s.Store.(store.Conditional).Step(st) }
-
-func (s *countedStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
-
-func (s *countedStore) Chain(p store.ChainPart) error { return s.Store.(store.Conditional).Chain(p) }
+func (s *countedStore) Get(c []byte) ([]byte, bool, error) { s.n.Add(1); return s.Writer.Get(c) }
 
 type countedView struct {
 	store.View

@@ -131,7 +131,7 @@ func TestIdenticalUnsignedTwiceAtOnce(t *testing.T) {
 			if len(cs) != 2 || cs[0].err != nil {
 				t.Fatalf("%d commits, want 2 (p2's, p1's refused): %+v", len(cs), cs)
 			}
-			refusedOn(t, cs[1].err, ThreadFacts+th.String())
+			refusedOn(t, cs[1].err, store.ThreadFacts+th.String())
 			if logLen(t, p1, "a") != n+1 {
 				t.Fatalf("log %d, want %d", logLen(t, p1, "a"), n+1)
 			}
@@ -314,12 +314,12 @@ type splitReads struct {
 	writer, view atomic.Int64
 }
 
-func (r *splitReads) Writer(set string) (store.Store, error) {
+func (r *splitReads) Writer(set string) (store.Writer, error) {
 	w, err := r.Engine.Writer(set)
 	if err != nil {
 		return nil, err
 	}
-	return &splitStore{Store: w, n: &r.writer}, nil
+	return &splitStore{Writer: w, n: &r.writer}, nil
 }
 
 func (r *splitReads) View(set string) (store.View, error) {
@@ -331,23 +331,16 @@ func (r *splitReads) View(set string) (store.View, error) {
 }
 
 type splitStore struct {
-	store.Store
+	store.Writer
 	n *atomic.Int64
 }
 
-func (s *splitStore) Get(c []byte) ([]byte, bool, error) { s.n.Add(1); return s.Store.Get(c) }
-func (s *splitStore) Has(c []byte) (bool, error)         { s.n.Add(1); return s.Store.Has(c) }
-func (s *splitStore) Key(k []byte) ([]byte, bool, error) { s.n.Add(1); return s.Store.Key(k) }
+func (s *splitStore) Get(c []byte) ([]byte, bool, error) { s.n.Add(1); return s.Writer.Get(c) }
+func (s *splitStore) Has(c []byte) (bool, error)         { s.n.Add(1); return s.Writer.Has(c) }
+func (s *splitStore) Key(k []byte) ([]byte, bool, error) { s.n.Add(1); return s.Writer.Key(k) }
 func (s *splitStore) Keys(lo, hi []byte, limit int, reverse bool) ([]store.KV, error) {
 	s.n.Add(1)
-	return s.Store.Keys(lo, hi, limit, reverse)
-}
-
-// Step, Hold and Chain: store.Conditional, passed on.
-func (s *splitStore) Step(st store.Step) error     { return s.Store.(store.Conditional).Step(st) }
-func (s *splitStore) Hold(rs ...store.Range) error { return s.Store.(store.Conditional).Hold(rs...) }
-func (s *splitStore) Chain(p store.ChainPart) error {
-	return s.Store.(store.Conditional).Chain(p)
+	return s.Writer.Keys(lo, hi, limit, reverse)
 }
 
 type splitView struct {

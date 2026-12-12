@@ -326,7 +326,7 @@ func (e *Engine) state(set string) *setState {
 }
 
 // Writer: a writer of set.
-func (e *Engine) Writer(set string) (store.Store, error) {
+func (e *Engine) Writer(set string) (store.Writer, error) {
 	if err := store.CheckName(set); err != nil {
 		return nil, err
 	}
@@ -430,12 +430,12 @@ type writer struct {
 	reader
 	tx    *pebble.Batch
 	keyed bool            // the batch changes index keys
-	chain store.ChainPart // the chain part (store.Conditional), checked and written at Commit
-	reads []store.Range   // the reads relied on (store.Conditional), checked at Commit
+	chain store.ChainPart // the chain part (store.Writer), checked and written at Commit
+	reads []store.Range   // the reads relied on (store.Writer), checked at Commit
 	facts map[string]bool // the set's facts the batch writes (by key prefix): held exclusive at Commit
 	puts  []store.KV      // the fact keys the batch puts, in put order (the save index)
 	putAt map[string]int  // a fact key in puts → its place
-	step  *store.Step     // the step the batch settles at Commit (store.Conditional.Step)
+	step  *store.Step     // the step the batch settles at Commit (store.Writer.Step)
 }
 
 // putFact: the batch puts key k; a fact's key keeps the place of its first put (the last value wins).
@@ -535,7 +535,7 @@ func (w *writer) Rollback() error {
 	return nil
 }
 
-// Hold: store.Conditional.
+// Hold: store.Writer.
 func (w *writer) Hold(rs ...store.Range) error {
 	if w.tx == nil {
 		return store.ErrNoBatch
@@ -557,7 +557,7 @@ func cloneHi(b []byte) []byte {
 	return clone(b)
 }
 
-// Step: store.Conditional — the step settled at Commit; its facts held exclusive there.
+// Step: store.Writer — the step settled at Commit; its facts held exclusive there.
 func (w *writer) Step(s store.Step) error {
 	if w.tx == nil {
 		return store.ErrNoBatch
@@ -572,7 +572,7 @@ func (w *writer) Step(s store.Step) error {
 	return nil
 }
 
-// Chain: store.Conditional.
+// Chain: store.Writer.
 func (w *writer) Chain(p store.ChainPart) error {
 	if w.tx == nil {
 		return store.ErrNoBatch
@@ -1226,9 +1226,8 @@ func (e *Engine) Holders(name string) ([]string, error) {
 }
 
 var (
-	_ store.Engine      = (*Engine)(nil)
-	_ store.Store       = (*writer)(nil)
-	_ store.View        = (*view)(nil)
-	_ store.View        = (*chainView)(nil)
-	_ store.Conditional = (*writer)(nil)
+	_ store.Engine = (*Engine)(nil)
+	_ store.Writer = (*writer)(nil)
+	_ store.View   = (*view)(nil)
+	_ store.View   = (*chainView)(nil)
 )

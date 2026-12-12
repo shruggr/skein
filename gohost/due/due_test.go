@@ -243,16 +243,16 @@ type exitAt struct {
 	at    int32
 }
 
-func (e *exitAt) Writer(set string) (store.Store, error) {
+func (e *exitAt) Writer(set string) (store.Writer, error) {
 	w, err := e.Engine.Writer(set)
 	if err != nil || set != h {
 		return w, err
 	}
-	return &exitWriter{Store: w, e: e}, nil
+	return &exitWriter{Writer: w, e: e}, nil
 }
 
 type exitWriter struct {
-	store.Store
+	store.Writer
 	e *exitAt
 }
 
@@ -260,14 +260,7 @@ func (w *exitWriter) Commit() error {
 	if w.e.armed.Load() && w.e.n.Add(1) == w.e.at {
 		os.Exit(3)
 	}
-	return w.Store.Commit()
-}
-
-func (w *exitWriter) Step(st store.Step) error { return w.Store.(store.Conditional).Step(st) }
-
-func (w *exitWriter) Hold(rs ...store.Range) error { return w.Store.(store.Conditional).Hold(rs...) }
-func (w *exitWriter) Chain(p store.ChainPart) error {
-	return w.Store.(store.Conditional).Chain(p)
+	return w.Writer.Commit()
 }
 
 // TestCrashChild is the child of TestCrashBetweenCommitAndHandler: it makes h and commits a say

@@ -153,7 +153,7 @@ func commitSet(e store.Engine, set string, body string, kv [][]byte, rs ...store
 		w.PutKey(kv[i], kv[i+1])
 	}
 	storetest.MoveTip(w, storetest.StreamTip, c, from)
-	w.(store.Conditional).Hold(rs...)
+	w.Hold(rs...)
 	return c, w.Commit()
 }
 
@@ -189,7 +189,7 @@ func TestViewsReadTheDatabaseNow(t *testing.T) {
 		w.Begin()
 		w.Put(c2, []byte("tip two"))
 		storetest.MoveTip(w, storetest.StreamTip, c2, from)
-		w.(store.Conditional).Chain(store.ChainPart{Conds: []store.Cond{{Key: k, Want: []byte("one")}},
+		w.Chain(store.ChainPart{Conds: []store.Cond{{Key: k, Want: []byte("one")}},
 			Puts: []store.KV{{Key: k, Value: []byte("two")}}})
 		return w.Commit()
 	})

@@ -67,8 +67,8 @@ type Kernel struct {
 	// THE CALL'S NOTES (plan-ka-stage5 section 5), set by Enter for its one call and handed out with
 	// its answer (Entered): the store it reads (id 1) and the sources it opened, the reads it made, the
 	// chain's half, the write buffer (what it put), the given read side.
-	stores  [4]store.Store    // by kernel store id: 1 the call's store; bound by Enter, cleared after it
-	sources []*noted          // skein_store.source's views, ids 4…; closed when the outermost export call returns
+	st      store.Store       // the call's store (kernel store id 1); bound by Enter, cleared after it
+	sources []*noted          // skein_store.source's views, ids firstSource…; closed when the outermost export call returns
 	depth   int               // export calls in progress: >1 while one re-enters the kernel from an import
 	half    *store.ChainPart  // the chain's half of the call running (Peers.ChainCheck; Entered.Half)
 	reads   []store.Range     // the reads the call made (Entered.Reads): of its own store's keys and of other sources
@@ -140,17 +140,16 @@ func (k *Kernel) Discard() {
 	k.unbind()
 }
 
-func (k *Kernel) bind(p Peers, ss ...store.Store) {
-	k.stores = [4]store.Store{}
-	for i, s := range ss {
-		k.stores[i+1] = s
-	}
-	k.peers = p
+// firstSource: the kernel store id of the first view skein_store.source opens (1 is the call's store).
+const firstSource = 4
+
+func (k *Kernel) bind(p Peers, st store.Store) {
+	k.st, k.peers = st, p
 }
 
 func (k *Kernel) unbind() {
 	k.release()
-	k.stores, k.peers = [4]store.Store{}, Peers{}
+	k.st, k.peers = nil, Peers{}
 	k.reads, k.half, k.buf, k.given = nil, nil, buffer{}, nil
 }
 
