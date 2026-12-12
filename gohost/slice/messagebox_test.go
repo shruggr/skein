@@ -25,12 +25,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ipfs/go-cid"
 
+	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/apptest"
@@ -63,7 +65,7 @@ func TestMessagebox(t *testing.T) {
 		mbCheck(t, out, oneSat != "", func(q map[string]any) []mbRow {
 			var rows []mbRow
 			e.view(mbHandle, func(s store.View) {
-				rows = mbRows(t, eventsIn(t, s, q))
+				rows = mbRows(t, s, eventsIn(t, s, q))
 			})
 			return rows
 		})
@@ -157,11 +159,68 @@ type mbRow struct {
 	name    string
 	tick, i int64
 	at      string // the version, "<tick>.<i>" (rows carry no cid since format 27)
-	id      string // the in fact's messageId (E2)
+	id      string // an in fact's message id, <thread hex>.<i> (the walk)
+	sender  string // an in fact's proven sender (the walk), a permission's (its name), hex
+	thread  string // an in fact's thread (the walk)
 	rec     map[string]any
 }
 
-func mbRows(t testing.TB, v any) []mbRow {
+// mbStepAt: the settled step at tick (`kernel/step` at (tick, 0)), read from s.
+func mbStepAt(t testing.TB, s store.Store, tick int64) store.SettledStep {
+	t.Helper()
+	b, ok, err := s.Key(store.InstanceFactKey(store.StepFact, tick, 0))
+	if err != nil || !ok {
+		t.Fatalf("kernel/step at tick %d: %v (there: %v)", tick, err, ok)
+	}
+	v, err := dagcbor.Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, ok := v.(cid.Cid)
+	if !ok {
+		t.Fatalf("kernel/step at tick %d links no record: %v", tick, v)
+	}
+	st, err := store.ReadStep(s, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// mbSentBy: the proven sender (hex) of the request that made thread: its first step (its admitting
+// step) arrived as the request record {kind, payload, signature}; the signature's identityKey (brc104)
+// or sender (signed).
+func mbSentBy(t testing.TB, s store.Store, thread cid.Cid) string {
+	t.Helper()
+	f, ok, err := store.First(s, store.ThreadFacts+thread.String())
+	if err != nil || !ok {
+		t.Fatalf("thread %s: no steps: %v", thread, err)
+	}
+	made, err := store.ReadStep(s, f.Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, ok := made.Arrival["request"].(cid.Cid)
+	if !ok {
+		t.Fatalf("thread %s: its first step's arrival is no request: %v", thread, made.Arrival)
+	}
+	rec, _ := getIn(t, s, link).(map[string]any)
+	sig, _ := rec["signature"].(map[string]any)
+	if k, ok := sig["identityKey"].([]byte); ok {
+		return hex.EncodeToString(k)
+	}
+	if k, ok := sig["sender"].([]byte); ok {
+		return hex.EncodeToString(k)
+	}
+	t.Fatalf("thread %s: its request has no proven sender: %v", thread, rec)
+	return ""
+}
+
+// mbRows: the rows of an eventsIn answer. An `in` fact's id and sender are the walk's (the
+// skein-messagebox contract): the step at its tick gives its thread, and the id is `<the thread's
+// 36 bytes as hex>.<i>`; the thread's admitting step's request gives the sender. A permission's
+// sender is its name's (the last segment; none for `all`).
+func mbRows(t testing.TB, s store.Store, v any) []mbRow {
 	t.Helper()
 	xs, ok := v.([]any)
 	if !ok {
@@ -172,9 +231,20 @@ func mbRows(t testing.TB, v any) []mbRow {
 		m := x.(map[string]any)
 		p := m["version"].(map[string]any)
 		rec, _ := m["record"].(map[string]any)
-		id, _ := rec["messageId"].(string)
 		tick, i := p["tick"].(int64), p["i"].(int64)
-		out = append(out, mbRow{name: m["name"].(string), tick: tick, i: i, at: fmt.Sprintf("%d.%d", tick, i), id: id, rec: rec})
+		row := mbRow{name: m["name"].(string), tick: tick, i: i, at: fmt.Sprintf("%d.%d", tick, i), rec: rec}
+		switch {
+		case strings.HasPrefix(row.name, "messagebox/in/"):
+			th := mbStepAt(t, s, tick).Thread
+			row.thread = th.String()
+			row.id = hex.EncodeToString(th.Bytes()) + "." + strconv.FormatInt(i, 10)
+			row.sender = mbSentBy(t, s, th)
+		case strings.HasPrefix(row.name, "messagebox/perm/"):
+			if seg := row.name[strings.LastIndexByte(row.name, '/')+1:]; seg != "all" {
+				row.sender = seg
+			}
+		}
+		out = append(out, row)
 	}
 	return out
 }
@@ -183,20 +253,37 @@ func mbName(kind, keyHex, box string) string {
 	return "messagebox/" + kind + "/" + keyHex + "/" + hex.EncodeToString([]byte(box))
 }
 
-func cidStrings(t testing.TB, v any) []string {
+// mbVersions: a list of versions {tick, i} (an ack fact's `above` or `acked`) as "<tick>.<i>".
+func mbVersions(t testing.TB, v any) []string {
 	t.Helper()
 	xs, _ := v.([]any)
 	out := []string{}
 	for _, x := range xs {
-		out = append(out, x.(cid.Cid).String())
+		m, _ := x.(map[string]any)
+		tick, ok1 := m["tick"].(int64)
+		i, ok2 := m["i"].(int64)
+		if !ok1 || !ok2 || len(m) != 2 {
+			t.Fatalf("not a version: %v", x)
+		}
+		out = append(out, fmt.Sprintf("%d.%d", tick, i))
+	}
+	return out
+}
+
+// mbAts: the versions of rows, "<tick>.<i>".
+func mbAts(rows ...mbRow) []string {
+	out := []string{}
+	for _, r := range rows {
+		out = append(out, r.at)
 	}
 	return out
 }
 
 func same(a, b []string) bool { return strings.Join(a, ",") == strings.Join(b, ",") }
 
-// mbAck: the one ack fact of a box, its floor the version of `at`, `acked` exactly ids, `above` empty.
-func mbAck(t testing.TB, q func(map[string]any) []mbRow, keyHex, box string, at mbRow, ids []string) mbRow {
+// mbAck: the one ack fact of a box, {floor, above, acked}: its floor the version of `at`, `acked`
+// exactly the versions of the rows given, `above` empty.
+func mbAck(t testing.TB, q func(map[string]any) []mbRow, keyHex, box string, at mbRow, acked ...mbRow) mbRow {
 	t.Helper()
 	acks := q(map[string]any{"name": mbName("ack", keyHex, box)})
 	if len(acks) != 1 {
@@ -207,14 +294,14 @@ func mbAck(t testing.TB, q func(map[string]any) []mbRow, keyHex, box string, at 
 	if !ok || len(f) != 2 || f["tick"] != at.tick || f["i"] != at.i {
 		t.Fatalf("%s: floor %v, want the version of %s (%d, %d)", box, r["floor"], at.at, at.tick, at.i)
 	}
-	if got := cidStrings(t, r["acked"]); !same(got, ids) {
-		t.Fatalf("%s: acked %v, want %v", box, got, ids)
+	if got := mbVersions(t, r["acked"]); !same(got, mbAts(acked...)) {
+		t.Fatalf("%s: acked %v, want %v", box, got, mbAts(acked...))
 	}
-	if got := cidStrings(t, r["above"]); len(got) != 0 {
+	if got := mbVersions(t, r["above"]); len(got) != 0 {
 		t.Fatalf("%s: above %v, want none", box, got)
 	}
-	if r["box"] != box {
-		t.Fatalf("ack box %v, want %q", r["box"], box)
+	if len(r) != 3 {
+		t.Fatalf("%s: the ack fact %v holds more than {floor, above, acked}", box, r)
 	}
 	return acks[0]
 }
@@ -232,7 +319,8 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 	facts := 0
 	for _, r := range out.Runs {
 		t.Logf("stock client: @bsv/message-box-client %s on @bsv/sdk %s (%s)", r.Client, r.Sdk, r.Install)
-		if !strings.Contains(r.Unhosted, "HTTP 403 (ERR_ACCOUNT_REQUIRED)") {
+		// The check's refusal is plain: the stock client reports it as a failed send.
+		if !strings.Contains(r.Unhosted, "Failed to send message.") || !strings.Contains(r.Unhosted, "plain 403") || !strings.Contains(r.Unhosted, "ERR_ACCOUNT_REQUIRED") {
 			t.Fatalf("%s: a send to an unhosted key: %q", r.Install, r.Unhosted)
 		}
 		if r.Reack == "" {
@@ -246,18 +334,19 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 		if !same([]string{inbox[0].id, inbox[1].id}, r.Inbox) || two[0].id != r.BoxTwo[0] {
 			t.Fatalf("%s: the in facts %v %v are not the ids listed %v %v", r.Install, inbox, two, r.Inbox, r.BoxTwo)
 		}
+		// An in fact holds nothing: its sender is its send's request's.
 		for _, x := range append(inbox, two...) {
-			if x.rec["sender"] == nil || hex.EncodeToString(x.rec["sender"].([]byte)) != r.A || x.rec["json"] != true {
-				t.Fatalf("%s: in fact %s: %v", r.Install, x.at, x.rec)
+			if len(x.rec) != 0 || x.sender != r.A {
+				t.Fatalf("%s: in fact %s: %v, sent by %s", r.Install, x.at, x.rec, x.sender)
 			}
 		}
-		a1 := mbAck(t, q, r.B, "inbox", inbox[0], r.Inbox[:1])
-		a2 := mbAck(t, q, r.B, "box two", two[0], r.BoxTwo)
+		a1 := mbAck(t, q, r.B, "inbox", inbox[0], inbox[0])
+		a2 := mbAck(t, q, r.B, "box two", two[0], two[0])
 		if a1.tick != a2.tick || a1.i == a2.i {
 			t.Fatalf("%s: the two ack facts are not one request's (one step): (%d, %d) (%d, %d)", r.Install, a1.tick, a1.i, a2.tick, a2.i)
 		}
 		// Hosted = the onboard app's key fact: B's and K's (K's after its refusal), one message to K.
-		if !strings.Contains(r.Late, "HTTP 403 (ERR_ACCOUNT_REQUIRED)") {
+		if !strings.Contains(r.Late, "Failed to send message.") || !strings.Contains(r.Late, "plain 403") || !strings.Contains(r.Late, "ERR_ACCOUNT_REQUIRED") {
 			t.Fatalf("%s: a send to K before it registered: %q", r.Install, r.Late)
 		}
 		mbHostedFact(t, q, r.B, 1)
@@ -280,14 +369,15 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 			t.Fatal("the relay did not run")
 		}
 		t.Logf("1sat-sdk relay %s (sha256 %s) on @bsv/sdk %s", r.File, r.Sha256, r.Sdk)
-		if !strings.Contains(r.Unhosted, "sendMessage 403") {
+		// The check's plain refusal, as AuthFetch throws it (its body in the message).
+		if !strings.Contains(r.Unhosted, "HTTP 403") || !strings.Contains(r.Unhosted, "ERR_ACCOUNT_REQUIRED") {
 			t.Fatalf("relay: a send to an unhosted key: %q", r.Unhosted)
 		}
 		in := q(map[string]any{"name": mbName("in", r.E, "transaction-delivery")})
-		if len(in) != 1 || in[0].id != r.MessageID || hex.EncodeToString(in[0].rec["sender"].([]byte)) != r.D || in[0].rec["json"] != nil {
+		if len(in) != 1 || in[0].id != r.MessageID || in[0].sender != r.D || len(in[0].rec) != 0 {
 			t.Fatalf("relay: in facts %v, want one, %s from %s", in, r.MessageID, r.D)
 		}
-		mbAck(t, q, r.E, "transaction-delivery", in[0], []string{r.MessageID})
+		mbAck(t, q, r.E, "transaction-delivery", in[0], in[0])
 		mbHostedFact(t, q, r.E, 1)
 		facts += 2
 	} else if out.Relay != nil {

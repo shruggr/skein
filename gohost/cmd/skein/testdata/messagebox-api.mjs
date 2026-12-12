@@ -13,8 +13,8 @@
 //    paging — A sends 7 to B's `paged`; B lists them in pages of 2; one page with maxPages 1 throws
 //    (the server said hasMore; listMessagesLite, which throws it as it is); a limit of 3; B acknowledges the 2nd and 4th; pages of 2 again list the
 //    other 5; an offset of 4 lists the last; listMessagesLite in pages of 2.
-//    permissions — B blocks A in `inbox`; the get, the blocked send (403 ERR_DELIVERY_BLOCKED, and the
-//    client's own refusal after its quote), the quote; B blocks the box and allows A: A sends, G is
+//    permissions — B blocks A in `inbox`; the get, the blocked send (the check's plain 403
+//    ERR_DELIVERY_BLOCKED, and the client's own refusal after its quote), the quote; B blocks the box and allows A: A sends, G is
 //    blocked; the list and a page of it; a positive fee refused (no payments yet); notifications: B
 //    denies A, the status, the peers; G's quote is 0 and its notification arrives (no 10-satoshi
 //    default); A's is refused; C (not hosted) may not set a permission but may ask for a quote.
@@ -63,6 +63,24 @@ const sdkPath = req.resolve('@bsv/sdk')
 const { AuthFetch, ProtoWallet, PrivateKey, Utils } = await import(sdkPath)
 
 const keyHex = (k) => k.toPublicKey().toString()
+
+/**
+ * A sendMessage of `message` signed by `k`, as AuthFetch hands its answer back: `signed <status>
+ * <body>` for a thread's answer, or `plain <status> <body>` for a refusal before the handler ran (a
+ * row's check, the kernel's 401): a plain answer is what AuthFetch throws, its status and body's preview
+ * in the error's `details`. The stock client folds a thrown send into "Failed to send message.".
+ */
+async function sendAnswer (k, message) {
+  try {
+    const r = await new AuthFetch(new ProtoWallet(k)).fetch(`${base}/sendMessage`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message })
+    })
+    return `signed ${r.status} ${await r.text()}`
+  } catch (err) {
+    if (err.details?.status == null) throw err
+    return `plain ${err.details.status} ${err.details.bodyPreview ?? ''}`
+  }
+}
 
 // The stock-client installs to run: the node_modules given, then 1sat-sdk's.
 const installs = [{ label: 'node_modules', root: modules }]
@@ -157,7 +175,8 @@ for (const [n, inst] of installs.entries()) {
     const none = await B.getMessageBoxPermission({ recipient: run.b, messageBox: box }, base)
     expect(none === null, `get box-wide before any: ${JSON.stringify(none)}`)
     run.blocked = await refused(A.sendMessage({ recipient: run.b, messageBox: box, body: 'blocked 1' }, base), 'a send A is blocked from')
-    expect(run.blocked.includes('HTTP 403 (ERR_DELIVERY_BLOCKED)'), `blocked send: ${run.blocked}`)
+    run.blocked += ' | ' + await sendAnswer(p.a, { recipient: run.b, messageBox: box, body: 'blocked 1' })
+    expect(run.blocked.includes('Failed to send message.') && run.blocked.includes('plain 403') && run.blocked.includes('ERR_DELIVERY_BLOCKED'), `blocked send: ${run.blocked}`)
     run.blockedChecked = await refused(A.sendMessage({ recipient: run.b, messageBox: box, body: 'blocked 2', checkPermissions: true }, base), 'a checked send A is blocked from')
     expect(run.blockedChecked.includes('You have been blocked'), `blocked checked send: ${run.blockedChecked}`)
     const q = await A.getMessageBoxQuote({ recipient: run.b, messageBox: box }, base)
@@ -169,7 +188,8 @@ for (const [n, inst] of installs.entries()) {
     const sent = await A.sendMessage({ recipient: run.b, messageBox: box, body: 'allowed 1', checkPermissions: true }, base)
     expect(sent.status === 'success', `A's send after it is allowed: ${JSON.stringify(sent)}`)
     run.gBlocked = await refused(G.sendMessage({ recipient: run.b, messageBox: box, body: 'blocked 3' }, base), 'a send G is blocked from (box-wide)')
-    expect(run.gBlocked.includes('HTTP 403 (ERR_DELIVERY_BLOCKED)'), `G's send: ${run.gBlocked}`)
+    run.gBlocked += ' | ' + await sendAnswer(p.g, { recipient: run.b, messageBox: box, body: 'blocked 3' })
+    expect(run.gBlocked.includes('Failed to send message.') && run.gBlocked.includes('plain 403') && run.gBlocked.includes('ERR_DELIVERY_BLOCKED'), `G's send: ${run.gBlocked}`)
     const inbox = await B.listMessages({ messageBox: box, host: base })
     expect(same(inbox.map((m) => m.body), ['allowed 1']) && inbox[0].sender === run.a, `B's inbox: ${JSON.stringify(inbox)}`)
     const perms = await B.listMessageBoxPermissions(undefined, base)
@@ -250,10 +270,17 @@ for (const [n, inst] of installs.entries()) {
     const one = await B.listRegisteredDevices(base, { limit: 1, offset: 1 })
     expect(one.length === 1 && one[0].id === r1.deviceId, `B's devices, limit 1 offset 1: ${JSON.stringify(one)}`)
     // unregisterDevice: no stock client has a call for it; a signed request as the client signs its own.
+    // A refusal before the handler (the row's check) is plain: AuthFetch throws it, its status and body's
+    // preview in the error's details.
     const unregister = async (k, token) => {
       const af = new csdk.AuthFetch(new csdk.ProtoWallet(csdk.PrivateKey.fromHex(k.toHex())))
-      const res = await af.fetch(`${base}/unregisterDevice`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fcmToken: token }) })
-      return { status: res.status, body: await res.json() }
+      try {
+        const res = await af.fetch(`${base}/unregisterDevice`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fcmToken: token }) })
+        return { status: res.status, body: await res.json() }
+      } catch (err) {
+        if (err.details?.status == null) throw err
+        return { status: err.details.status, body: JSON.parse(err.details.bodyPreview ?? '{}'), plain: true }
+      }
     }
     const u1 = await unregister(p.b, run.t1)
     expect(u1.status === 200 && u1.body.status === 'success' && u1.body.message === 'Device unregistered from push notifications', `unregister t1: ${JSON.stringify(u1)}`)
@@ -269,7 +296,7 @@ for (const [n, inst] of installs.entries()) {
     run.cRegister = await refused(C.registerDevice({ fcmToken: 'c-token' }, base), "C's register")
     expect(run.cRegister.includes('HTTP 403'), `C's register: ${run.cRegister}`)
     const uc = await unregister(c, 'c-token')
-    expect(uc.status === 403 && uc.body.code === 'ERR_ACCOUNT_REQUIRED', `C's unregister: ${JSON.stringify(uc)}`)
+    expect(uc.status === 403 && uc.plain === true && uc.body.code === 'ERR_ACCOUNT_REQUIRED', `C's unregister: ${JSON.stringify(uc)}`)
     const cl = await C.listRegisteredDevices(base)
     expect(cl.length === 0, `C's devices (a read, open): ${JSON.stringify(cl)}`)
     run.devices = { b1: r1.deviceId, b2: r2.deviceId, f2: rf.deviceId }

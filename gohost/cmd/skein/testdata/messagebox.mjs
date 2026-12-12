@@ -13,11 +13,12 @@
 // 2. The stock client, once from the node_modules given and, with a 1sat-sdk checkout, once more from
 //    its packages/actions install: A sends 2 to B's `inbox` and 1 to B's `box two`; B lists both; B
 //    acknowledges the older inbox message and the box-two one in ONE request; B lists both again (the
-//    acknowledged ones gone); acknowledging an acknowledged id fails; a send to C (not hosted) fails 403;
-//    K is refused 403 until K registers through onboard, then A's send to K succeeds.
+//    acknowledged ones gone); acknowledging an acknowledged id fails; a send to C (not hosted) fails: the
+//    check's refusal is plain (403 ERR_ACCOUNT_REQUIRED, which the stock client reports as "Failed to send
+//    message."); K is refused so until K registers through onboard, then A's send to K succeeds.
 // 3. With a 1sat-sdk checkout: its relay.ts run in place (read only): D sends to E's
 //    `transaction-delivery`, E lists (the bytes, the sender), acknowledges, lists again (gone); a send
-//    to C fails 403.
+//    to C fails (AuthFetch throws the plain 403 ERR_ACCOUNT_REQUIRED, its body in the message).
 // Prints one JSON line (keys, ids, versions, the relay file's sha256) for the Go test to check the
 // instance's event index against. Any expectation not met: the error on stderr, exit 1. No network
 // call but to the origin given.
@@ -53,6 +54,24 @@ const sdkPath = req.resolve('@bsv/sdk')
 const { AuthFetch, ProtoWallet, PrivateKey, Utils } = await import(sdkPath)
 
 const keyHex = (k) => k.toPublicKey().toString()
+
+/**
+ * A sendMessage of `message` signed by `k`, as AuthFetch hands its answer back: `signed <status>
+ * <body>` for a thread's answer, or `plain <status> <body>` for a refusal before the handler ran (a
+ * row's check, the kernel's 401): a plain answer is what AuthFetch throws, its status and body's preview
+ * in the error's `details`. The stock client folds a thrown send into "Failed to send message.".
+ */
+async function sendAnswer (k, message) {
+  try {
+    const r = await new AuthFetch(new ProtoWallet(k)).fetch(`${base}/sendMessage`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message })
+    })
+    return `signed ${r.status} ${await r.text()}`
+  } catch (err) {
+    if (err.details?.status == null) throw err
+    return `plain ${err.details.status} ${err.details.bodyPreview ?? ''}`
+  }
+}
 
 // The stock-client installs to run: the node_modules given, then 1sat-sdk's.
 const installs = [{ label: 'node_modules', root: modules }]
@@ -131,11 +150,13 @@ for (const [n, inst] of installs.entries()) {
   expect(inbox2.length === 1 && inbox2[0].id === newer.id && two2.length === 0, `lists after the acknowledgment: ${JSON.stringify({ inbox2, two2 })}`)
   run.reack = await B.acknowledgeMessage({ messageIds: [older.id], host: base }).then((x) => fail(`acknowledged twice: ${x}`), (err) => String(err.message))
   run.unhosted = await A.sendMessage({ recipient: out.c, messageBox: 'inbox', body: 'nobody' }, base).then((x) => fail(`sent to C: ${JSON.stringify(x)}`), (err) => String(err.message))
+  run.unhosted += ' | ' + await sendAnswer(a, { recipient: out.c, messageBox: 'inbox', body: 'nobody' })
   // K: refused until it registers through onboard, then hosted.
   const k = PrivateKey.fromRandom()
   run.k = keyHex(k)
   run.late = await A.sendMessage({ recipient: run.k, messageBox: 'inbox', body: 'too early' }, base).then((x) => fail(`sent to K before it registered: ${JSON.stringify(x)}`), (err) => String(err.message))
-  expect(run.late.includes('HTTP 403 (ERR_ACCOUNT_REQUIRED)'), `K before it registered: ${run.late}`)
+  run.late += ' | ' + await sendAnswer(a, { recipient: run.k, messageBox: 'inbox', body: 'too early' })
+  expect(run.late.includes('Failed to send message.') && run.late.includes('plain 403') && run.late.includes('ERR_ACCOUNT_REQUIRED'), `K before it registered: ${run.late}`)
   await register([{ key: k, handle: `k${n}` }])
   const sentK = await A.sendMessage({ recipient: run.k, messageBox: 'inbox', body: 'in time' }, base)
   expect(sentK.status === 'success', `A to K after it registered: ${JSON.stringify(sentK)}`)

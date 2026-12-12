@@ -33,6 +33,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -99,7 +100,7 @@ func TestBinaryMessagebox(t *testing.T) {
 	mbCheck(t, out, oneSat != "", func(q map[string]any) []mbRow {
 		var rows []mbRow
 		err := h.Pool().View(context.Background(), mbHandle, func(s store.View) error {
-			rows = mbRows(t, eventsIn(t, s, q))
+			rows = mbRows(t, s, eventsIn(t, s, q))
 			return nil
 		})
 		if err != nil {
@@ -196,7 +197,9 @@ type mbRow struct {
 	name    string
 	tick, i int64
 	at      string // the version, "<tick>.<i>" (rows carry no cid since format 27)
-	id      string // the in fact's messageId (E2)
+	id      string // an in fact's message id, <thread hex>.<i> (the walk)
+	sender  string // an in fact's proven sender (the walk), a permission's (its name), hex
+	thread  string // an in fact's thread (the walk)
 	rec     map[string]any
 }
 
@@ -252,7 +255,62 @@ func getIn(t testing.TB, s store.Store, c cid.Cid) any {
 	return v
 }
 
-func mbRows(t testing.TB, v any) []mbRow {
+// mbStepAt: the settled step at tick (`kernel/step` at (tick, 0)), read from s.
+func mbStepAt(t testing.TB, s store.Store, tick int64) store.SettledStep {
+	t.Helper()
+	b, ok, err := s.Key(store.InstanceFactKey(store.StepFact, tick, 0))
+	if err != nil || !ok {
+		t.Fatalf("kernel/step at tick %d: %v (there: %v)", tick, err, ok)
+	}
+	v, err := dagcbor.Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, ok := v.(cid.Cid)
+	if !ok {
+		t.Fatalf("kernel/step at tick %d links no record: %v", tick, v)
+	}
+	st, err := store.ReadStep(s, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// mbSentBy: the proven sender (hex) of the request that made thread: its first step (its admitting
+// step) arrived as the request record {kind, payload, signature}; the signature's identityKey (brc104)
+// or sender (signed).
+func mbSentBy(t testing.TB, s store.Store, thread cid.Cid) string {
+	t.Helper()
+	f, ok, err := store.First(s, store.ThreadFacts+thread.String())
+	if err != nil || !ok {
+		t.Fatalf("thread %s: no steps: %v", thread, err)
+	}
+	made, err := store.ReadStep(s, f.Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, ok := made.Arrival["request"].(cid.Cid)
+	if !ok {
+		t.Fatalf("thread %s: its first step's arrival is no request: %v", thread, made.Arrival)
+	}
+	rec, _ := getIn(t, s, link).(map[string]any)
+	sig, _ := rec["signature"].(map[string]any)
+	if k, ok := sig["identityKey"].([]byte); ok {
+		return hex.EncodeToString(k)
+	}
+	if k, ok := sig["sender"].([]byte); ok {
+		return hex.EncodeToString(k)
+	}
+	t.Fatalf("thread %s: its request has no proven sender: %v", thread, rec)
+	return ""
+}
+
+// mbRows: the rows of an eventsIn answer. An `in` fact's id and sender are the walk's (the
+// skein-messagebox contract): the step at its tick gives its thread, and the id is `<the thread's
+// 36 bytes as hex>.<i>`; the thread's admitting step's request gives the sender. A permission's
+// sender is its name's (the last segment; none for `all`).
+func mbRows(t testing.TB, s store.Store, v any) []mbRow {
 	t.Helper()
 	xs, ok := v.([]any)
 	if !ok {
@@ -263,9 +321,20 @@ func mbRows(t testing.TB, v any) []mbRow {
 		m := x.(map[string]any)
 		p := m["version"].(map[string]any)
 		rec, _ := m["record"].(map[string]any)
-		id, _ := rec["messageId"].(string)
 		tick, i := p["tick"].(int64), p["i"].(int64)
-		out = append(out, mbRow{name: m["name"].(string), tick: tick, i: i, at: fmt.Sprintf("%d.%d", tick, i), id: id, rec: rec})
+		row := mbRow{name: m["name"].(string), tick: tick, i: i, at: fmt.Sprintf("%d.%d", tick, i), rec: rec}
+		switch {
+		case strings.HasPrefix(row.name, "messagebox/in/"):
+			th := mbStepAt(t, s, tick).Thread
+			row.thread = th.String()
+			row.id = hex.EncodeToString(th.Bytes()) + "." + strconv.FormatInt(i, 10)
+			row.sender = mbSentBy(t, s, th)
+		case strings.HasPrefix(row.name, "messagebox/perm/"):
+			if seg := row.name[strings.LastIndexByte(row.name, '/')+1:]; seg != "all" {
+				row.sender = seg
+			}
+		}
+		out = append(out, row)
 	}
 	return out
 }
@@ -274,20 +343,37 @@ func mbName(kind, keyHex, box string) string {
 	return "messagebox/" + kind + "/" + keyHex + "/" + hex.EncodeToString([]byte(box))
 }
 
-func cidStrings(t testing.TB, v any) []string {
+// mbVersions: a list of versions {tick, i} (an ack fact's `above` or `acked`) as "<tick>.<i>".
+func mbVersions(t testing.TB, v any) []string {
 	t.Helper()
 	xs, _ := v.([]any)
 	out := []string{}
 	for _, x := range xs {
-		out = append(out, x.(cid.Cid).String())
+		m, _ := x.(map[string]any)
+		tick, ok1 := m["tick"].(int64)
+		i, ok2 := m["i"].(int64)
+		if !ok1 || !ok2 || len(m) != 2 {
+			t.Fatalf("not a version: %v", x)
+		}
+		out = append(out, fmt.Sprintf("%d.%d", tick, i))
+	}
+	return out
+}
+
+// mbAts: the versions of rows, "<tick>.<i>".
+func mbAts(rows ...mbRow) []string {
+	out := []string{}
+	for _, r := range rows {
+		out = append(out, r.at)
 	}
 	return out
 }
 
 func same(a, b []string) bool { return strings.Join(a, ",") == strings.Join(b, ",") }
 
-// mbAck: the one ack fact of a box, its floor the version of `at`, `acked` exactly ids, `above` empty.
-func mbAck(t testing.TB, q func(map[string]any) []mbRow, keyHex, box string, at mbRow, ids []string) mbRow {
+// mbAck: the one ack fact of a box, {floor, above, acked}: its floor the version of `at`, `acked`
+// exactly the versions of the rows given, `above` empty.
+func mbAck(t testing.TB, q func(map[string]any) []mbRow, keyHex, box string, at mbRow, acked ...mbRow) mbRow {
 	t.Helper()
 	acks := q(map[string]any{"name": mbName("ack", keyHex, box)})
 	if len(acks) != 1 {
@@ -298,14 +384,14 @@ func mbAck(t testing.TB, q func(map[string]any) []mbRow, keyHex, box string, at 
 	if !ok || len(f) != 2 || f["tick"] != at.tick || f["i"] != at.i {
 		t.Fatalf("%s: floor %v, want the version of %s (%d, %d)", box, r["floor"], at.at, at.tick, at.i)
 	}
-	if got := cidStrings(t, r["acked"]); !same(got, ids) {
-		t.Fatalf("%s: acked %v, want %v", box, got, ids)
+	if got := mbVersions(t, r["acked"]); !same(got, mbAts(acked...)) {
+		t.Fatalf("%s: acked %v, want %v", box, got, mbAts(acked...))
 	}
-	if got := cidStrings(t, r["above"]); len(got) != 0 {
+	if got := mbVersions(t, r["above"]); len(got) != 0 {
 		t.Fatalf("%s: above %v, want none", box, got)
 	}
-	if r["box"] != box {
-		t.Fatalf("ack box %v, want %q", r["box"], box)
+	if len(r) != 3 {
+		t.Fatalf("%s: the ack fact %v holds more than {floor, above, acked}", box, r)
 	}
 	return acks[0]
 }
@@ -323,7 +409,8 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 	facts := 0
 	for _, r := range out.Runs {
 		t.Logf("stock client: @bsv/message-box-client %s on @bsv/sdk %s (%s)", r.Client, r.Sdk, r.Install)
-		if !strings.Contains(r.Unhosted, "HTTP 403 (ERR_ACCOUNT_REQUIRED)") {
+		// The check's refusal is plain: the stock client reports it as a failed send.
+		if !strings.Contains(r.Unhosted, "Failed to send message.") || !strings.Contains(r.Unhosted, "plain 403") || !strings.Contains(r.Unhosted, "ERR_ACCOUNT_REQUIRED") {
 			t.Fatalf("%s: a send to an unhosted key: %q", r.Install, r.Unhosted)
 		}
 		if r.Reack == "" {
@@ -337,18 +424,19 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 		if !same([]string{inbox[0].id, inbox[1].id}, r.Inbox) || two[0].id != r.BoxTwo[0] {
 			t.Fatalf("%s: the in facts %v %v are not the ids listed %v %v", r.Install, inbox, two, r.Inbox, r.BoxTwo)
 		}
+		// An in fact holds nothing: its sender is its send's request's.
 		for _, x := range append(inbox, two...) {
-			if x.rec["sender"] == nil || hex.EncodeToString(x.rec["sender"].([]byte)) != r.A || x.rec["json"] != true {
-				t.Fatalf("%s: in fact %s: %v", r.Install, x.at, x.rec)
+			if len(x.rec) != 0 || x.sender != r.A {
+				t.Fatalf("%s: in fact %s: %v, sent by %s", r.Install, x.at, x.rec, x.sender)
 			}
 		}
-		a1 := mbAck(t, q, r.B, "inbox", inbox[0], r.Inbox[:1])
-		a2 := mbAck(t, q, r.B, "box two", two[0], r.BoxTwo)
+		a1 := mbAck(t, q, r.B, "inbox", inbox[0], inbox[0])
+		a2 := mbAck(t, q, r.B, "box two", two[0], two[0])
 		if a1.tick != a2.tick || a1.i == a2.i {
 			t.Fatalf("%s: the two ack facts are not one request's (one step): (%d, %d) (%d, %d)", r.Install, a1.tick, a1.i, a2.tick, a2.i)
 		}
 		// Hosted = the onboard app's key fact: B's and K's (K's after its refusal), one message to K.
-		if !strings.Contains(r.Late, "HTTP 403 (ERR_ACCOUNT_REQUIRED)") {
+		if !strings.Contains(r.Late, "Failed to send message.") || !strings.Contains(r.Late, "plain 403") || !strings.Contains(r.Late, "ERR_ACCOUNT_REQUIRED") {
 			t.Fatalf("%s: a send to K before it registered: %q", r.Install, r.Late)
 		}
 		mbHostedFact(t, q, r.B, 1)
@@ -371,14 +459,15 @@ func mbCheck(t testing.TB, out mbOut, oneSat bool, q func(map[string]any) []mbRo
 			t.Fatal("the relay did not run")
 		}
 		t.Logf("1sat-sdk relay %s (sha256 %s) on @bsv/sdk %s", r.File, r.Sha256, r.Sdk)
-		if !strings.Contains(r.Unhosted, "sendMessage 403") {
+		// The check's plain refusal, as AuthFetch throws it (its body in the message).
+		if !strings.Contains(r.Unhosted, "HTTP 403") || !strings.Contains(r.Unhosted, "ERR_ACCOUNT_REQUIRED") {
 			t.Fatalf("relay: a send to an unhosted key: %q", r.Unhosted)
 		}
 		in := q(map[string]any{"name": mbName("in", r.E, "transaction-delivery")})
-		if len(in) != 1 || in[0].id != r.MessageID || hex.EncodeToString(in[0].rec["sender"].([]byte)) != r.D || in[0].rec["json"] != nil {
+		if len(in) != 1 || in[0].id != r.MessageID || in[0].sender != r.D || len(in[0].rec) != 0 {
 			t.Fatalf("relay: in facts %v, want one, %s from %s", in, r.MessageID, r.D)
 		}
-		mbAck(t, q, r.E, "transaction-delivery", in[0], []string{r.MessageID})
+		mbAck(t, q, r.E, "transaction-delivery", in[0], in[0])
 		mbHostedFact(t, q, r.E, 1)
 		facts += 2
 	} else if out.Relay != nil {
@@ -445,7 +534,7 @@ func TestBinaryMessageboxAPI(t *testing.T) {
 	mbAPICheck(t, out, oneSat != "", func(q map[string]any) []mbRow {
 		var rows []mbRow
 		err := h.Pool().View(context.Background(), mbHandle, func(s store.View) error {
-			rows = mbRows(t, eventsIn(t, s, q))
+			rows = mbRows(t, s, eventsIn(t, s, q))
 			return nil
 		})
 		if err != nil {
@@ -567,7 +656,7 @@ func mbAPICheck(t testing.TB, out mbAPIOut, oneSat bool, q func(map[string]any) 
 			t.Fatalf("%s: paged in facts %v, the client listed %v", r.Install, mbIds(paged), r.PagedIDs)
 		}
 		acks := q(map[string]any{"name": mbName("ack", r.B, "paged")})
-		if len(acks) != 1 || acks[0].rec["floor"] != nil || !same(cidStrings(t, acks[0].rec["above"]), r.PagedAcked) || !same(r.PagedAcked, []string{r.PagedIDs[1], r.PagedIDs[3]}) {
+		if len(acks) != 1 || acks[0].rec["floor"] != nil || !same(mbVersions(t, acks[0].rec["above"]), mbAts(paged[1], paged[3])) || !same(r.PagedAcked, []string{r.PagedIDs[1], r.PagedIDs[3]}) {
 			t.Fatalf("%s: paged ack facts %v", r.Install, acks)
 		}
 		facts += 8
@@ -577,26 +666,22 @@ func mbAPICheck(t testing.TB, out mbAPIOut, oneSat bool, q func(map[string]any) 
 			mbHostedFact(t, q, k, 0)
 		}
 
-		// Permissions: the facts of the sets that were taken, none of the refused ones.
-		sender := func(row mbRow) string {
-			b, _ := row.rec["sender"].([]byte)
-			return hex.EncodeToString(b)
-		}
+		// Permissions: the facts of the sets that were taken, none of the refused ones; each {fee}, the
+		// recipient, the box and the sender its name's.
 		fee := func(row mbRow) int64 { f, _ := row.rec["fee"].(int64); return f }
 		permA := q(map[string]any{"name": mbPerm(r.B, "inbox", r.A)})
-		if len(permA) != 2 || fee(permA[0]) != -1 || fee(permA[1]) != 0 || sender(permA[1]) != r.A ||
-			permA[1].rec["created"] != permA[0].rec["at"] || permA[0].rec["created"] != permA[0].rec["at"] {
+		if len(permA) != 2 || fee(permA[0]) != -1 || fee(permA[1]) != 0 || permA[1].sender != r.A || len(permA[0].rec) != 1 || len(permA[1].rec) != 1 {
 			t.Fatalf("%s: A's inbox permission facts %v", r.Install, permA)
 		}
 		wide := q(map[string]any{"name": mbPerm(r.B, "inbox", "")})
-		if len(wide) != 1 || fee(wide[0]) != -1 || wide[0].rec["sender"] != nil || wide[0].rec["box"] != "inbox" {
+		if len(wide) != 1 || fee(wide[0]) != -1 || wide[0].sender != "" || len(wide[0].rec) != 1 {
 			t.Fatalf("%s: the box-wide inbox permission facts %v", r.Install, wide)
 		}
 		note := q(map[string]any{"name": mbPerm(r.B, "notifications", r.A)})
 		if len(note) != 1 || fee(note[0]) != -1 {
 			t.Fatalf("%s: A's notifications permission facts %v", r.Install, note)
 		}
-		if odd := q(map[string]any{"name": mbPerm(r.B, "box two/\u00e9", r.G)}); len(odd) != 1 || odd[0].rec["box"] != "box two/\u00e9" {
+		if odd := q(map[string]any{"name": mbPerm(r.B, "box two/\u00e9", r.G)}); len(odd) != 1 || fee(odd[0]) != -1 {
 			t.Fatalf("%s: the escaped box's permission facts %v", r.Install, odd)
 		}
 		if n := len(q(map[string]any{"prefix": "messagebox/perm/" + r.B + "/"})); n != 5 {
@@ -609,17 +694,21 @@ func mbAPICheck(t testing.TB, out mbAPIOut, oneSat bool, q func(map[string]any) 
 		}
 		// The blocked sends left nothing: B's inbox holds A's one allowed message; its notifications G's.
 		inbox := q(map[string]any{"name": mbName("in", r.B, "inbox")})
-		if len(inbox) != 1 || sender(inbox[0]) != r.A {
+		if len(inbox) != 1 || inbox[0].sender != r.A {
 			t.Fatalf("%s: B's inbox in facts %v", r.Install, inbox)
 		}
 		notes := q(map[string]any{"name": mbName("in", r.B, "notifications")})
-		if len(notes) != 1 || sender(notes[0]) != r.G {
+		if len(notes) != 1 || notes[0].sender != r.G {
 			t.Fatalf("%s: B's notifications in facts %v", r.Install, notes)
 		}
 		for _, x := range []struct{ what, got, want string }{
-			{"blocked send", r.Blocked, "HTTP 403 (ERR_DELIVERY_BLOCKED)"},
+			// The check's refusal is plain: the stock client reports a failed send.
+			{"blocked send", r.Blocked, "plain 403"},
+			{"blocked send", r.Blocked, "ERR_DELIVERY_BLOCKED"},
+			{"blocked send", r.Blocked, "Failed to send message."},
 			{"blocked checked send", r.BlockedChecked, "You have been blocked"},
-			{"G's blocked send", r.GBlocked, "HTTP 403 (ERR_DELIVERY_BLOCKED)"},
+			{"G's blocked send", r.GBlocked, "plain 403"},
+			{"G's blocked send", r.GBlocked, "ERR_DELIVERY_BLOCKED"},
 			{"positive fee", r.Paid, "does not take payments"},
 			{"C's set", r.CSet, "HTTP 403"},
 			{"A's denied notification", r.ANotify, "You have been blocked"},
@@ -633,17 +722,18 @@ func mbAPICheck(t testing.TB, out mbAPIOut, oneSat bool, q func(map[string]any) 
 		}
 		facts += 5 + 2
 
-		// The batch: one step's two in facts (the same step, positions i 1 and 2), then B's alone.
+		// The batch: one step's two in facts (the same step, positions i 1 and 2; one thread, one
+		// request), then B's alone.
 		bNews := q(map[string]any{"name": mbName("in", r.B, "news")})
 		fNews := q(map[string]any{"name": mbName("in", r.F, "news")})
 		if len(bNews) != 2 || len(fNews) != 1 {
 			t.Fatalf("%s: news in facts: B %d, F %d (want 2, 1)", r.Install, len(bNews), len(fNews))
 		}
-		if bNews[0].tick != fNews[0].tick || bNews[0].i != 1 || fNews[0].i != 2 || sender(fNews[0]) != r.A {
+		if bNews[0].tick != fNews[0].tick || bNews[0].i != 1 || fNews[0].i != 2 || fNews[0].sender != r.A {
 			t.Fatalf("%s: the batch's facts are not one step's: %v %v", r.Install, bNews[0], fNews[0])
 		}
-		if bNews[0].rec["body"] != fNews[0].rec["body"] {
-			t.Fatalf("%s: the batch's two facts link different bodies", r.Install)
+		if bNews[0].thread != fNews[0].thread {
+			t.Fatalf("%s: the batch's two facts are not one send's: %v %v", r.Install, bNews[0], fNews[0])
 		}
 		if fPerm := q(map[string]any{"prefix": "messagebox/perm/" + r.F + "/"}); len(fPerm) != 1 || fee(fPerm[0]) != -1 {
 			t.Fatalf("%s: F's permission facts %v", r.Install, fPerm)
@@ -653,16 +743,18 @@ func mbAPICheck(t testing.TB, out mbAPIOut, oneSat bool, q func(map[string]any) 
 		}
 		facts += 3 + 1
 
-		// Devices: B/t1 registered twice then unregistered (the id carried), B/t2 and F/t2 once each.
+		// Devices: B/t1 registered twice then unregistered (the id on every fact), B/t2 and F/t2 once
+		// each; each {device, platform, active, id}, the key and the token its name's; an id is the
+		// device's number among its key's devices.
 		t1 := q(map[string]any{"name": mbDevice(r.B, r.T1)})
-		if len(t1) != 3 || t1[0].rec["id"] != nil || t1[0].tick != r.Devices.B1 || t1[1].rec["id"] != r.Devices.B1 || t1[2].rec["id"] != r.Devices.B1 ||
+		if len(t1) != 3 || r.Devices.B1 != 1 || t1[0].rec["id"] != r.Devices.B1 || t1[1].rec["id"] != r.Devices.B1 || t1[2].rec["id"] != r.Devices.B1 ||
 			t1[0].rec["active"] != true || t1[1].rec["active"] != true || t1[2].rec["active"] != false ||
-			t1[1].rec["created"] != t1[0].rec["at"] || t1[0].rec["token"] != r.T1 || t1[0].rec["device"] != "phone" || t1[0].rec["platform"] != "ios" {
+			t1[0].rec["device"] != "phone" || t1[0].rec["platform"] != "ios" || len(t1[0].rec) != 4 {
 			t.Fatalf("%s: B's t1 device facts %v (id %d)", r.Install, t1, r.Devices.B1)
 		}
 		b2 := q(map[string]any{"name": mbDevice(r.B, r.T2)})
 		f2 := q(map[string]any{"name": mbDevice(r.F, r.T2)})
-		if len(b2) != 1 || b2[0].tick != r.Devices.B2 || len(f2) != 1 || f2[0].tick != r.Devices.F2 || b2[0].rec["device"] != nil {
+		if len(b2) != 1 || r.Devices.B2 != 2 || b2[0].rec["id"] != r.Devices.B2 || len(f2) != 1 || r.Devices.F2 != 1 || f2[0].rec["id"] != r.Devices.F2 || b2[0].rec["device"] != nil {
 			t.Fatalf("%s: the t2 device facts B %v F %v", r.Install, b2, f2)
 		}
 		if n := len(q(map[string]any{"prefix": "messagebox/device/" + out.C + "/"})); n != 0 || !strings.Contains(r.CRegister, "HTTP 403") {

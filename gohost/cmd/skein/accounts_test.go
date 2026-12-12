@@ -4,10 +4,11 @@ package main
 // next's `row` and `path`; agent-env plans/accounts-next/wp/FP-plan.md section 3) on the BUILT `skein`
 // binary: an instance made from an image installing only the page app, with the app's own root row
 // (`/`, prefix, root www) and, for this test, one exact row. The page and the files below it with
-// their content types, the fixed /account/status unsigned and signed (@bsv/sdk AuthFetch, as
-// released Yours fetches it), a missing path, the relative 301 under a host name and under
-// /@<handle>, the app's own row /accounts, the exact row, HEAD and another method. The one file not
-// served as it is: /manifest.json, answered as the page's file with `metanet.trust.publicKey` set to the
+// their content types, the fixed /account/status signed (@bsv/sdk AuthFetch, as released Yours
+// fetches it) and unsigned, a missing path, the relative 301 under a host name and under
+// /@<handle>, the app's own row /accounts, the exact row, HEAD and another method. /account/status is
+// the image's request row (role user, handler accounts.status): signed, the fixed file in a signed
+// answer; unsigned, the kernel's plain 401. The one file not served as it is: /manifest.json, answered as the page's file with `metanet.trust.publicKey` set to the
 // instance's own identity key (its card's `identity`; accounts 0.8.0, plan-one-key: nothing key-derived
 // at image assembly), the file otherwise unchanged; its ETag the file's blob.
 //
@@ -19,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -187,21 +189,31 @@ func TestBinaryAccountsPage(t *testing.T) {
 		}
 	}
 
-	// 2. /account/status unsigned: the fixed file, JSON.
-	st := serves(byName+"/account/status", "account/status", octet)
-	var status map[string]any
-	if err := json.Unmarshal(st.body, &status); err != nil || status["accountsEnabled"] != true {
-		t.Fatalf("/account/status: %v %v", err, status)
+	// 2. /account/status unsigned: a request row of role user, so the kernel's plain 401; through
+	//    /@<handle> too.
+	for _, u := range []string{byName + "/account/status", byPath + "/account/status"} {
+		if a := do("GET", u, nil); a.status != 401 || a.h.Get("X-Bsv-Auth-Signature") != "" {
+			t.Fatalf("unsigned GET %s: %d %q %q, want a plain 401", u, a.status, a.h.Get("Content-Type"), a.body)
+		}
 	}
 
-	// 3. Signed: AuthFetch (node), /account/status and /. Both are read rows: their answers are plain
-	//    (only a handled thread's answer is signed), so AuthFetch refuses each (until the accounts port
-	//    maps these rows).
+	// 3. Signed: AuthFetch (node), /account/status and /. /account/status is a handled request: the
+	//    fixed file in an answer the instance signs (the class accounts.status). / is a read row: its
+	//    answer is plain, so AuthFetch refuses it.
 	signed := acHarness(t, node, filepath.Join("testdata", "accounts.mjs"), byName, modules)
-	for name, x := range map[string]acSigned{"account/status": signed.Status, "index.html": signed.Index} {
-		if !x.Threw || !strings.Contains(x.Error, "without valid BSV authentication") {
-			t.Fatalf("signed GET %s: %+v, want AuthFetch's refusal of a plain answer", name, x)
+	{
+		x := signed.Status
+		body, err := base64.StdEncoding.DecodeString(x.Body)
+		if x.Threw || err != nil || x.Status != 200 || !bytes.Equal(body, file("account/status")) || x.Signer != identity {
+			t.Fatalf("signed GET /account/status: %+v (%v), want 200, the bytes of www/account/status, signed by %s", x, err, identity)
 		}
+		var status map[string]any
+		if err := json.Unmarshal(body, &status); err != nil || status["accountsEnabled"] != true {
+			t.Fatalf("/account/status: %v %v", err, status)
+		}
+	}
+	if x := signed.Index; !x.Threw || !strings.Contains(x.Error, "without valid BSV authentication") {
+		t.Fatalf("signed GET /: %+v, want AuthFetch's refusal of a plain answer", x)
 	}
 
 	// 4. A missing path, and a file named as a directory: 404.
@@ -253,7 +265,6 @@ func TestBinaryAccountsPage(t *testing.T) {
 	serves(byPath+"/", "index.html", html)
 	serves(byPath+"/style.css", "style.css", css)
 	serves(byPath+"/accounts/style.css", "style.css", css)
-	serves(byPath+"/account/status", "account/status", octet)
 
 	// 7. The exact row: its one file.
 	if a := do("GET", byName+"/status.json", nil); a.status != 200 || !bytes.Equal(a.body, file("account/status")) || a.h.Get("Content-Type") != octet {
