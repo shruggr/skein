@@ -22,7 +22,7 @@
 //!
 //! `image` the name of one of the host's configured images the create named, `root` the key that
 //! signed the create (lower-case hex: the made instance is born with that root), `at` the instance's
-//! clock (the arrival's time). Stop, start and remove carry image and root on. A removed handle is
+//! clock (the step's `now()`). Stop, start and remove carry image and root on. A removed handle is
 //! free: a create of it states the fact again.
 //!
 //! Refused (nothing written): a body not of that shape, a handle the kernel's boot would refuse, the
@@ -188,7 +188,7 @@ fn checkOf(comptime op: Op) fn (*sk.Check, sk.CheckInput) anyerror!sk.Verdict {
                 .ok => |x| x,
                 .fail => |r| return .{ .refuse = .{ .status = r.status, .code = r.code, .reason = r.reason } },
             };
-            return switch (decide(op, ask, c.self.handle, try latest(c, ask.handle))) {
+            return switch (decide(op, ask, (try c.context()).self.handle, try latest(c, ask.handle))) {
                 .state => .{ .pass = null },
                 .refused => |r| .{ .refuse = .{ .status = r.status, .code = r.code, .reason = r.reason } },
             };
@@ -206,7 +206,7 @@ fn classOf(comptime op: Op) fn (*None, sk.Arrival, *sk.Step) anyerror!sk.Next {
                 .request => |r| r,
                 else => return sk.report("host: a request's class starts on a request"),
             };
-            return s.done(try step(s, op, req, arr.at));
+            return s.done(try step(s, op, req, s.now()));
         }
     }.f;
 }
@@ -219,7 +219,7 @@ fn step(s: *sk.Step, op: Op, req: sk.Request, at: i64) !Value {
         .fail => |r| return errorAnswer(a, r),
     };
     const rec = try latest(s, ask.handle);
-    const state = switch (decide(op, ask, s.self.handle, rec)) {
+    const state = switch (decide(op, ask, (try s.context()).self.handle, rec)) {
         .state => |x| x,
         // The check passed over the committed view; the tip moved (another request of the handle).
         .refused => |r| return errorAnswer(a, r),
