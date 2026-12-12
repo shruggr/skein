@@ -8,7 +8,7 @@ A new design in place of the released line; it does not read the released stores
 - An instance's state is facts; it changes only by steps, and the step count is its clock.
 - The kernel is a wasm module with one call per arrival; it writes nothing, and the host writes each
   step held to every read its call made.
-- Apps are plain wasm32-wasi modules over 19 `skein` imports, written with skein-sdk's step model:
+- Apps are plain wasm32-wasi modules over 20 `skein` imports, written with skein-sdk's step model:
   classes, checks, reads and calls.
 - A request's handler runs as its thread's next step; a check's pass holds at the admitting step only.
 - Key work is a signing thread through the signer app; the chain is part of the host interface.
@@ -22,7 +22,13 @@ A new design in place of the released line; it does not read the released stores
   (`sk.Passed.of`). A status taken is kept as links (the transaction, the chain's status record and
   what it links, each once by the chain area's CIDs), never as the answer; the follow fact's `last`
   links the chain's status record.
-- Store format 35. A home made at an earlier format is not read; it is made again.
+- Request types by hash. A request row may name a type (`type`: the CID text of a wasm type module the
+  instance holds; an app carries its types in its manifest's `types`). The kernel maps the body with
+  it before the checks, checks that the stored form gives the body back, stores the stored form as
+  the request's body and names the type in the door; the checks, the handler and an app reading the
+  step are handed the type's object and its `ids`. `stateTyped` states a typed fact the same way. A
+  type's refusal is answered as given. The SDK has the `types` module and the BRC-33 type.
+- Store format 36. A home made at an earlier format is not read; it is made again.
 - The step is the contract between the kernel and the host (format 34). The settled step holds its
   time (`at`), its `fuel` and its own `arrival` — a link to the block it arrived as (the request
   record, a delivery's package, the chain's status record, the image record), `{due: null}`, or the

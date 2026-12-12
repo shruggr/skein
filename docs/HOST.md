@@ -216,6 +216,11 @@ ended, client?, kernel}`:
 - `kernel` links the kernel's own part, a block of the kernel's shaping that the host stores and never
   reads.
 
+Request types (a row's `type`, a typed fact, [MODEL.md](MODEL.md)) ask nothing new of the host: the
+kernel runs a type module through the same engine calls as an app's code, and the stored form, its
+blocks and the kernel's part are blocks the host stores like any other.
+<!-- kernel-zig/src/types.zig -->
+
 The store SETTLES the step at the write: the next tick and the newest step as its parent, the settled
 step `{parent?, tick, thread, at, fuel, arrival, facts, ended, client?, kernel}` stated under
 `kernel/step` and `kernel/thread/<thread>` at (tick, 0), each fact at (tick, its place). In Go,

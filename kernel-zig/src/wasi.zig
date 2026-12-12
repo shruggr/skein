@@ -204,6 +204,7 @@ pub const Fn = enum {
     sign,
     state,
     stateId,
+    stateTyped,
     call,
     callAs,
     facts,

@@ -37,8 +37,8 @@ in, what it counted and what it settled:
   `client`, and the `tick` and `parent` the store gave it.
 
 Beside them the record links the **kernel's own part**, a block of the kernel's shaping (the method it
-ran, the thread's variables, on a thread's admitting step the door's verdicts, its end): the kernel's
-business, never handed to an app. A thread's later steps read the door and the request from its first
+ran, the thread's variables, on a thread's admitting step the door's verdicts, the types of the typed
+facts it stated, its end): the kernel's business, never handed to an app. A thread's later steps read the door and the request from its first
 step.
 
 Like a BEEF, a step is a tree of blocks: nothing is stored twice, and reading the fact hands the whole
@@ -136,11 +136,27 @@ When a request arrives, the kernel:
    records the sender (a BRC-104 request must also name a session of this instance, below); the
    row's **role** says who may send (`anyone`, `user` = any proven sender, `root`, or
    `<app>.<role>`, a role an app declares and root grants);
-3. runs the row's **checks**, in order. A check is a function of an app: it reads the instance and
+3. if the row names a **type** (below), maps the request's body with it;
+4. runs the row's **checks**, in order. A check is a function of an app: it reads the instance and
    answers **pass** (optionally handing a value on to the handler) or **refuse** (`{status, code?,
    reason}`). A check writes nothing.
-4. If every check passes, the call's step is the request's **admitting step**. The handler is the next
+5. If every check passes, the call's step is the request's **admitting step**. The handler is the next
    step.
+
+**Request types.** A row may name a type: the hash of a **type module**, a wasm module in the instance
+that maps a body into the store (`map`: a stored form and the blocks it links) and back (`hydrate`: the
+body's bytes, the body resolved as an **object**, and the IDs it resolved). The kernel maps the body
+before the checks, and hydrates what `map` gave: the bytes must be the body exactly, or the request is
+refused as the module's fault. The type's own refusal of a body is answered as the type gives it. The
+stored request then holds the stored form as its body, the door names the type, and the type's blocks
+go with the admitting step. Wherever the request is handed out (the checks, the handler, a step read
+by an app) the kernel hydrates it with the door's type: the body handed is the object, with `ids`
+beside it. A step states a **typed fact** the same way (`stateTyped`): the stored form is the fact's
+content, the step's own part names its type, and a read of the fact hands the object. The signature
+of a signed request covers the body as sent: re-checking it means hydrating first. A type module runs
+like a check, on its own fuel, with no import but its input; none of it counts in a step's `fuel`.
+The kernel holds no list of types; a row with no type, and a fact stated with `state` or `stateId`,
+are as they were.
 
 **What a check's pass guarantees.** A check's reads are held at the admitting step only: if a fact a
 check read changes before the admitting step lands, the write is refused and the checks run again.

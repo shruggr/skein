@@ -1562,11 +1562,11 @@ fn lastOf(s: Store, a: std.mem.Allocator, t: []const u8) !Value {
 fn creationArrival(a: std.mem.Allocator, s: Store, tick: i64) !Value {
     const sr = try program.eventsValue(a, s, .{ .name = logm.STEP_FACT, .after = .{ .tick = tick, .i = -1 }, .limit = 1 });
     try testing.expectEqual(@as(usize, 1), sr.array.len);
-    const v0 = try scheduler.Runtime.factView(a, s, 0, Value.cidOf(sr.array[0].get("id")).?);
+    const v0 = try scheduler.Runtime.factView(a, s, null, 0, Value.cidOf(sr.array[0].get("id")).?);
     try testing.expectEqual(@as(i128, tick), Value.intOf(v0.get("tick")).?);
     const tr = try program.eventsValue(a, s, .{ .name = try logm.threadFactName(a, Value.cidOf(v0.get("thread")).?), .limit = 1 });
     const first = tr.array[0];
-    return (try scheduler.Runtime.factView(a, s, @intCast(Value.intOf(first.get("version").?.get("i")).?), Value.cidOf(first.get("id")).?)).get("arrival").?;
+    return (try scheduler.Runtime.factView(a, s, null, @intCast(Value.intOf(first.get("version").?.get("i")).?), Value.cidOf(first.get("id")).?)).get("arrival").?;
 }
 
 /// A step as the tests read it (Part B): the settled step's fields (tick, parent?, thread, at, fuel,
@@ -3855,7 +3855,7 @@ test "stage S2 (ruling 2): every statement is heard, position 0 too — an `on` 
     for (heard, want) |h, s| {
         const hr = (try w.store().get(a, h.record)).?;
         try testing.expectEqualStrings(s.name, Value.str(hr.get("box")).?);
-        try testing.expectEqualSlices(u8, try cbor.encode(a, try scheduler.Runtime.factView(a, w.store(), s.version.i, s.record)), try cbor.encode(a, hr.get("record").?));
+        try testing.expectEqualSlices(u8, try cbor.encode(a, try scheduler.Runtime.factView(a, w.store(), null, s.version.i, s.record)), try cbor.encode(a, hr.get("record").?));
         try testing.expect(hr.get("record").?.get("kernel") == null);
         try testing.expectEqualSlices(u8, s.record, Value.cidOf(hr.get("id")).?);
     }
@@ -6592,7 +6592,7 @@ test "a delivery's door from two writers sharing no queue: the signer's role rev
     try testing.expect((try takenOf(a, w.store(), "peer", "next/msg", "/heard2")) == null);
 }
 
-test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, a subscription's arrival that is not {from: \"sub\", name: kernel/srv/sub/<source>/<fact>, body: {route}} (source chain) or body {route, version, record} (an instance); FORMAT 35 written" {
+test "chain slice (K-4): what is gone is refused — an arrival naming service, place or blocks, a subscription's arrival that is not {from: \"sub\", name: kernel/srv/sub/<source>/<fact>, body: {route}} (source chain) or body {route, version, record} (an instance); FORMAT 36 written" {
     var r = try ReadWorld.init();
     defer r.deinit();
     const w = r.w;
@@ -6632,7 +6632,7 @@ test "chain slice (K-4): what is gone is refused — an arrival naming service, 
     try testing.expect((try dispatch.problem(a, try row(a, &.{ .{ "kind", S("event") }, .{ "name", S("next/x") }, .{ "service", S("chain") }, .{ "handler", S("next.main.event") } }))) != null);
     // The store's format.
     const f = (try w.mem.keys.get(a, "mformat")).?;
-    try testing.expectEqual(@as(i128, 35), (try cbor.decode(a, f)).int);
+    try testing.expectEqual(@as(i128, 36), (try cbor.decode(a, f)).int);
     // A store of an older format — 32 (before the session facts: the host kept BRC-103 sessions), 26 (before runtime stage B: kernel facts holding hashes), 25
     // (before the step model: threads of `args`, `awaits`, `result`), 22 (before the chain module:
     // the BEEF a raw block, no door.relied) — is refused, nothing read of it (no migration).
@@ -10332,4 +10332,219 @@ test "plan-ka-step-context (N6): a brc104 request to a handler that waits — it
     const end = try appStepAt(w, Value.intOf(us[2].get("tick")).?);
     try testing.expectEqual(@as(i128, 200), Value.intOf(end.get("client").?.get("status")).?);
     try testing.expect(end.get("client").?.get("signature") != null);
+}
+
+// ---------------------------------------------------------------- request types by hash
+
+fn bootTyped(a: std.mem.Allocator, run: *runner.Runner, d: *Mem) !void {
+    var src = bt.Mem.init(a);
+    const app = br.AppFiles{ .entry = "../typed", .files = try bt.walkDir(a, &src, "test/call/typed", true) };
+    var img = try bt.image(a, &src, "{\"install\": [\"../typed\"]}");
+    _ = try booted(try bootInto(a, run, d, &src, try bootArgs(a, img.items(), &.{app})));
+}
+
+/// A type module of the fixture app `typed` (bin/<name>.wasm): its raw CID.
+fn typedModule(a: std.mem.Allocator, name: []const u8) ![]const u8 {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fmt.allocPrint(a, "test/call/typed/bin/{s}.wasm", .{name}), a, .unlimited);
+    return cidm.ofRaw(a, bytes);
+}
+
+/// The fixture's row for `path`, as its manifest names it.
+fn typedRowType(a: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const text = try std.Io.Dir.cwd().readFileAlloc(testing.io, "test/call/typed/etc/app.json", a, .unlimited);
+    const j = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
+    for (j.object.get("routes").?.array.items) |r| if (std.mem.eql(u8, r.object.get("path").?.string, path)) return r.object.get("type").?.string;
+    return error.NotFound;
+}
+
+fn hasHex(a: std.mem.Allocator, xs: Value, c: []const u8) bool {
+    _ = a;
+    for (xs.array) |x| if (std.mem.eql(u8, Value.cidOf(x) orelse "", c)) return true;
+    return false;
+}
+
+test "request types by hash: the fixture's manifest names each type by the CID of its module file (the BRC-33 type is the SDK's), and install puts each as a raw block the app record names" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{ .{ "/typed/split", "split" }, .{ "/typed/lossy", "lossy" }, .{ "/typed/brc33", "brc33" } }) |x| {
+        try testing.expectEqualStrings(try cidm.format(a, try typedModule(a, x[1])), try typedRowType(a, x[0]));
+    }
+    const run = try Kern.fresh();
+    var d = Mem.init(testing.allocator);
+    defer d.deinit();
+    try bootTyped(a, run, &d);
+    var k = try Kern.over(run, a, &d, .{ .ctx = &d }, false);
+    defer k.close();
+    const rec = (try @import("on.zig").appRecord(a, k.store(), "typed")).?;
+    const ts = rec.get("types").?;
+    try testing.expectEqual(@as(usize, 3), ts.array.len);
+    for ([_][]const u8{ "split", "lossy", "brc33" }, ts.array) |n, l| {
+        const m = try typedModule(a, n);
+        try testing.expectEqualSlices(u8, m, Value.cidOf(l).?);
+        try testing.expect(try k.store().has(m));
+    }
+}
+
+test "request types by hash: a typed row end to end — map, the round trip, the stored form, door.type; the check and the handler handed the object and ids; the handler's stateId of a handed id; a typed fact stated and read back hydrated with the kernel part's `types`; the admitting step read by an app hydrated" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = try Kern.fresh();
+    var d = Mem.init(testing.allocator);
+    defer d.deinit();
+    try bootTyped(a, run, &d);
+    var k = try Kern.over(run, a, &d, .{ .ctx = &d }, false);
+    defer k.close();
+    const split = try typedModule(a, "split");
+    const sent = "a,bb,c";
+    const c = try k.enter(try reqIn(a, try plain(a, "/typed/split", sent), 0, try stamp(a, 1)));
+    const o = try commitDue(k.host(), c.ready);
+    try testing.expectEqualStrings("finished", o.committed.state);
+    const b = try bodyOf(a, o.committed.answer);
+    const part = (try cbor.block(a, S("a"))).cid;
+    // The stored request: the body is the type's stored form ({parts: [<link>]}), its blocks held.
+    const rq = (try k.store().get(a, try admRequest(k.store(), a, o.committed.admitted))).?;
+    const stored = rq.get("payload").?.get("body").?;
+    try testing.expectEqual(@as(usize, 3), stored.get("parts").?.array.len);
+    try testing.expectEqualSlices(u8, part, Value.cidOf(stored.get("parts").?.array[0]).?);
+    try testing.expect(try k.store().has(part));
+    // The door names the type and lists its blocks; `received` keeps the request as sent.
+    const door = try admDoor(k.store(), a, o.committed.admitted);
+    try testing.expectEqualSlices(u8, split, Value.cidOf(door.get("type")).?);
+    try testing.expect(hasHex(a, door.get("blocks").?, part));
+    try testing.expect(door.get("received") != null);
+    // The handler: the object and its ids; the check before it was handed the same.
+    const obj = b.get("object").?;
+    try testing.expectEqualStrings("bb", Value.str(obj.get("parts").?.array[1]).?);
+    try testing.expectEqual(@as(usize, 3), b.get("ids").?.array.len);
+    try testing.expectEqualSlices(u8, part, Value.cidOf(b.get("ids").?.array[0]).?);
+    try testing.expectEqual(@as(i128, 3), Value.intOf(b.get("seen").?.get("ids")).?);
+    try testing.expectEqualSlices(u8, try cbor.encode(a, obj), try cbor.encode(a, b.get("seen").?.get("object").?));
+    // stateId of a handed id: `typed/part` names the part's block.
+    const pr = try program.eventsValue(a, k.store(), .{ .name = "typed/part" });
+    try testing.expectEqualSlices(u8, part, Value.cidOf(pr.array[0].get("id")).?);
+    // The typed fact: stated as its stored form, read back (in the step) as the object with its ids.
+    try testing.expectEqualStrings("y", Value.str(b.get("note").?.get("parts").?.array[1]).?);
+    try testing.expectEqual(@as(usize, 2), b.get("note_ids").?.array.len);
+    const nr = try program.eventsValue(a, k.store(), .{ .name = "typed/note" });
+    const note = nr.array[0];
+    try testing.expectEqualSlices(u8, Value.cidOf(b.get("note_id")).?, Value.cidOf(note.get("id")).?);
+    try testing.expect(note.get("record").?.get("parts").?.array[0] == .cid);
+    // The handler's step's kernel part: types [{i, type}] at the note's place.
+    const hs = try lastOf(k.store(), a, o.committed.thread.?);
+    const ts = hs.get("types").?.array;
+    try testing.expectEqual(@as(usize, 1), ts.len);
+    try testing.expectEqual(Value.intOf(note.get("version").?.get("i")).?, Value.intOf(ts[0].get("i")).?);
+    try testing.expectEqualSlices(u8, split, Value.cidOf(ts[0].get("type")).?);
+    // An app reading the facts later (a check's or a step's `facts`): the note hydrated.
+    const hyd = scheduler.Runtime.Hyd{ .runner = run };
+    const later = try scheduler.Runtime.viewRows(a, k.store(), hyd, nr);
+    try testing.expectEqualStrings("x", Value.str(later.array[0].get("record").?.get("parts").?.array[0]).?);
+    try testing.expectEqual(@as(usize, 2), later.array[0].get("ids").?.array.len);
+    // The admitting step as an app reads it (the handler's walk, and a read later): the object.
+    try testing.expectEqualSlices(u8, try cbor.encode(a, obj), try cbor.encode(a, b.get("walked").?));
+    try testing.expectEqual(@as(usize, 3), b.get("walked_ids").?.array.len);
+    const adm = try settledOf(k.store(), a, o.committed.admitted);
+    const sv = try scheduler.Runtime.factView(a, k.store(), hyd, 0, try admittedFactId(a, k.store(), Value.intOf(adm.get("tick")).?));
+    try testing.expectEqualStrings("a", Value.str(sv.get("arrival").?.get("request").?.get("body").?.get("parts").?.array[0]).?);
+    // With no runner a typed body is not read: the type's fault.
+    try testing.expectError(error.TypeFault, scheduler.Runtime.factView(a, k.store(), null, 0, try admittedFactId(a, k.store(), Value.intOf(adm.get("tick")).?)));
+}
+
+/// The `kernel/step` row's id at `tick`.
+fn admittedFactId(a: std.mem.Allocator, s: Store, tick: i128) ![]const u8 {
+    const sr = try program.eventsValue(a, s, .{ .name = logm.STEP_FACT, .after = .{ .tick = @intCast(tick), .i = -1 }, .limit = 1 });
+    return Value.cidOf(sr.array[0].get("id")).?;
+}
+
+test "request types by hash: the type's own refusal from map is answered as given; a check's refusal after it; a stored form that does not give the body back is the module's fault (500 ERR_CHECK naming the type); nothing written" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = try Kern.fresh();
+    var d = Mem.init(testing.allocator);
+    defer d.deinit();
+    try bootTyped(a, run, &d);
+    var k = try Kern.over(run, a, &d, .{ .ctx = &d }, false);
+    defer k.close();
+    const before = (try k.store().latestStep(a)).?.cid;
+    const e = try k.enter(try reqIn(a, try plain(a, "/typed/split", ""), 0, try stamp(a, 1)));
+    try testing.expect(e == .refused);
+    try testing.expectEqual(@as(i128, 400), e.refused.status);
+    try testing.expectEqualStrings("ERR_EMPTY", e.refused.code.?);
+    try testing.expectEqualStrings("split: an empty body has no parts", e.refused.reason);
+    const no = try k.enter(try reqIn(a, try plain(a, "/typed/split", "a,no"), 0, try stamp(a, 2)));
+    try testing.expectEqual(@as(i128, 403), no.refused.status);
+    try testing.expectEqualStrings("ERR_NO", no.refused.code.?);
+    const l = try k.enter(try reqIn(a, try plain(a, "/typed/lossy", "a,b"), 0, try stamp(a, 3)));
+    try testing.expectEqual(@as(i128, 500), l.refused.status);
+    try testing.expectEqualStrings("ERR_CHECK", l.refused.code.?);
+    const want = try std.fmt.allocPrint(a, "type {s}: the stored form does not give the body back", .{try cidm.format(a, try typedModule(a, "lossy"))});
+    try testing.expectEqualStrings(want, l.refused.reason);
+    try testing.expectEqualSlices(u8, before, (try k.store().latestStep(a)).?.cid);
+}
+
+test "request types by hash: the BRC-33 type (the SDK's) on a row — a JSON send and a BRC-231 send stored and handed back exactly; its refusals the messagebox's" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = try Kern.fresh();
+    var d = Mem.init(testing.allocator);
+    defer d.deinit();
+    try bootTyped(a, run, &d);
+    var k = try Kern.over(run, a, &d, .{ .ctx = &d }, false);
+    defer k.close();
+    const json_send = " {\"message\": {\"recipient\":\"02aa\", \"messageBox\":\"inbox\", \"body\":\"{\\\"z\\\": 1, \\\"a\\\": 2}\"}}";
+    const o = try commitDue(k.host(), (try k.enter(try reqIn(a, try plain(a, "/typed/brc33", json_send), 0, try stamp(a, 1)))).ready);
+    try testing.expectEqualStrings("finished", o.committed.state);
+    const b = try bodyOf(a, o.committed.answer);
+    const m = b.get("object").?.get("message").?.get("body").?;
+    try testing.expectEqual(@as(i128, 1), Value.intOf(m.get("z")).?);
+    try testing.expectEqual(@as(usize, 1), b.get("ids").?.array.len);
+    try testing.expectEqualSlices(u8, (try cbor.block(a, m)).cid, Value.cidOf(b.get("ids").?.array[0]).?);
+    // The request as sent comes back from its stored form: re-admitting the same bytes is the same
+    // request (its thread followed, nothing new).
+    const again = try k.enter(try reqIn(a, try plain(a, "/typed/brc33", json_send), 0, try stamp(a, 2)));
+    try testing.expect(again == .thread);
+    // dag-cbor (BRC-231).
+    var inner = cbor.MapBuilder.init(a);
+    try inner.put("text", S("hi"));
+    var msg = cbor.MapBuilder.init(a);
+    try msg.put("messageBox", S("inbox"));
+    try msg.put("body", .{ .bytes = try cbor.encode(a, inner.value()) });
+    var top = cbor.MapBuilder.init(a);
+    try top.put("message", msg.value());
+    const cb = try cbor.encode(a, top.value());
+    const oc = try commitDue(k.host(), (try k.enter(try reqIn(a, try withHeaders(a, try plain(a, "/typed/brc33", cb), &.{.{ "content-type", "application/cbor" }}), 0, try stamp(a, 3)))).ready);
+    try testing.expectEqualStrings("finished", oc.committed.state);
+    try testing.expectEqualStrings("hi", Value.str((try bodyOf(a, oc.committed.answer)).get("object").?.get("message").?.get("body").?.get("text")).?);
+    // Refusals.
+    const r1 = try k.enter(try reqIn(a, try plain(a, "/typed/brc33", "{\"payload\":1}"), 0, try stamp(a, 4)));
+    try testing.expectEqualStrings("ERR_MESSAGE_REQUIRED", r1.refused.code.?);
+    const r2 = try k.enter(try reqIn(a, try plain(a, "/typed/brc33", "{\"message\":{\"body\":\"a\",\"body\":\"b\"}}"), 0, try stamp(a, 5)));
+    try testing.expectEqualStrings("ERR_BAD_BODY", r2.refused.code.?);
+    try testing.expectEqualStrings("The body is not dag-cbor or JSON.", r2.refused.reason);
+}
+
+test "request types by hash: a row that names no type is as before — its body bytes as sent, no `ids`, no door type, the step's kernel part no `types`" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = try Kern.fresh();
+    var d = Mem.init(testing.allocator);
+    defer d.deinit();
+    try bootTyped(a, run, &d);
+    var k = try Kern.over(run, a, &d, .{ .ctx = &d }, false);
+    defer k.close();
+    const o = try commitDue(k.host(), (try k.enter(try reqIn(a, try plain(a, "/typed/plain", "raw,bytes"), 0, try stamp(a, 1)))).ready);
+    try testing.expectEqualStrings("finished", o.committed.state);
+    const b = try bodyOf(a, o.committed.answer);
+    try testing.expectEqualStrings("raw,bytes", Value.bytesOf(b.get("body")).?);
+    try testing.expectEqual(@as(i128, 0), Value.intOf(b.get("ids")).?);
+    const rq = (try k.store().get(a, try admRequest(k.store(), a, o.committed.admitted))).?;
+    try testing.expectEqualStrings("raw,bytes", Value.bytesOf(rq.get("payload").?.get("body")).?);
+    const door = try admDoor(k.store(), a, o.committed.admitted);
+    try testing.expect(door.get("type") == null and door.get("received") == null);
+    try testing.expect((try lastOf(k.store(), a, o.committed.thread.?)).get("types") == null);
 }

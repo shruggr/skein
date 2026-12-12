@@ -664,10 +664,22 @@ fn readApp(c: *Ctx, entry: []const u8, files: []const File, where: []const u8) E
         try r.put("app", cbor.string(checked.name));
         try programs.append(.{ .key = p.role, .value = cbor.cidv(try c.record(r.value())) });
     }
-    // R66: the app record — the manifest as kept, `programs` → program record CIDs, `tree`.
+    // Request types by hash: each type module installed as its raw block, as a program's module
+    // (R59); the app record names them (`types`, links).
+    const types = try a.alloc(Value, checked.types.len);
+    for (checked.types, types) |p, *o| {
+        const bytes = try c.body(find(files, p).file.?, where);
+        if (!isWasm(bytes)) return c.no("{s}{s}: not a wasm module or component", .{ where, p });
+        const module = try cidm.ofRaw(a, bytes);
+        try c.add(.{ .cid = module, .bytes = bytes });
+        o.* = cbor.cidv(module);
+    }
+    // R66: the app record — the manifest as kept, `programs` → program record CIDs, `types` → the
+    // type modules' CIDs, `tree`.
     var rec = cbor.MapBuilder.init(a);
     for (checked.fields) |e| try rec.put(e.key, e.value);
     try rec.put("programs", .{ .map = programs.items });
+    if (types.len > 0) try rec.put("types", .{ .array = types });
     try rec.put("tree", cbor.cidv(at.root));
     return .{ .entry = entry, .files = files, .checked = checked, .programs = programs.items, .tree = at.root, .record = try c.record(rec.value()) };
 }

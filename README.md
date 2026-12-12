@@ -20,7 +20,7 @@ default image and these docs. Apps live in their own repositories, written again
   `skein` imports, the store's index, building the kernel.
 - [images/README.md](images/README.md): images.
 - [skein-sdk's README](https://github.com/shruggr/skein-sdk/blob/rt-b/README.md): the SDK's modules
-  and the 19 imports.
+  and the 20 imports.
 
 ## State of things (2026-12-12)
 

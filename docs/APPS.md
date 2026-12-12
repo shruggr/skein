@@ -12,7 +12,7 @@ An app is a folder: a manifest, `etc/app.json`, and one or more WebAssembly prog
 instance installs apps from its image when it is made. Once installed, the app's files live in the
 instance under the head `<app>/app`, and its routes are rows of the instance's route table.
 
-A program is a plain `wasm32-wasi` module. It talks to the kernel only through the 19 imports of the
+A program is a plain `wasm32-wasi` module. It talks to the kernel only through the 20 imports of the
 module `skein` (listed in the SDK's README) and the WASI clock and random functions. The kernel runs
 the program for each thing the app is asked to do:
 
@@ -64,6 +64,8 @@ The fields. Any other field refuses the install. <!-- kernel-zig/src/boot_manife
 - `programs`: `{<program>: "bin/<x>.wasm"}`. The key is the program's name; a function of the app is
   named `<app>.<fn>` when the app has one program, and `<app>.<program>.<fn>` when it has several. The
   file must be in the tree.
+- `types`: optional `["<x>", …]`: the type modules the app carries, each the file `bin/<x>.wasm` in the
+  tree. The install puts each as a block; a row or a step names it by its hash (§4, "Request types").
 - `roles`: optional `{<role>: "<what it may do>"}`. The roles the app declares. A row names one as
   `<app>.<role>`; root grants it to keys. Not `root`, `user` or `anyone`.
 - `routes`: the app's rows (below).
@@ -81,8 +83,9 @@ The fields. Any other field refuses the install. <!-- kernel-zig/src/boot_manife
 
 A row says which requests reach which function. Every row has a `kind` and a `handler`.
 
-- `request`: `{kind, path, prefix?, role, checks?, handler}`. A request that may change state. The
-  handler is a **class** of the app: the request starts a thread of it.
+- `request`: `{kind, path, prefix?, role, type?, checks?, handler}`. A request that may change state.
+  The handler is a **class** of the app: the request starts a thread of it. `type` is the CID text of a
+  type module (§4, "Request types").
 - `read`: `{kind, path, prefix?, role, handler}`. A request that changes nothing. The handler is a
   **read** function and answers at once. A read row has no checks.
 - `event`: `{kind, name, checks?, handler}`. A chain fact the app subscribed to (§5, CHAIN.md). No
@@ -313,6 +316,33 @@ sent again is the same thread and gets the same answer, and is handled once. A s
 `brc104` or `signed` scheme, see [HOST.md](HOST.md)) is admitted once; sending the same signed request
 again is refused `409 ERR_REPLAYED`. `sender` names the proven key and its scheme.
 
+### Request types
+
+A request row may name a **type**: `"type": "<CID text>"`, the hash (raw CID) of a type module the
+instance holds, usually one the app carries in `types`. A type module is a wasm module with two
+operations: `map` takes a body apart into a stored form and blocks, and `hydrate` gives the body back
+from them, with the body resolved (an **object**) and the IDs it resolved. On such a row:
+
+1. Before the checks, the kernel maps the request's body with the type. A body the type cannot map is
+   refused with the type's own status, code and description. Then it hydrates what `map` answered:
+   the bytes must be the body exactly, else the request is refused 500 `ERR_CHECK` naming the type
+   ("the stored form does not give the body back"), as for any other fault of the module.
+2. The stored request holds the stored form as its body; its blocks are stored with the admitting
+   step, and the door names the type.
+3. The checks and the handler are handed the object as `body`, and `ids`. A step can state any of
+   those IDs with `s.stateId`. Reading the admitting step later (§5) hands the object again.
+
+A function declares the body it takes by its parameter: `sk.CheckInputOf(sk.Value)`,
+`sk.ArrivalOf(sk.Value)` (or a struct the fields codec decodes the object into). `sk.CheckInput` and
+`sk.Arrival` take bytes, for a row with no type. A type is opt-in: a row with no type is handed the
+body's bytes as sent.
+
+The kernel holds no list of types. Any app can write one with the SDK's `types` module and ship it in
+its tree. The SDK carries the BRC-33 type (a messagebox send), built as `brc33.wasm` and named by
+`brc33_name`. A type module runs like a check, on its own fuel (`callFuelLimit`), with `input` as its
+only import: it reads nothing else and writes nothing.
+<!-- kernel-zig/src/types.zig; scheduler.zig typedAdmit, handOut; skein-sdk lib/types.zig, lib/brc33.zig -->
+
 ### Read rows
 
 A read function gets `sk.Request` (no `passed`, no `id`) and `r.row`, and answers `{status, type?,
@@ -335,7 +365,13 @@ app's own name (`names/name/alice`), a slash path with no empty segment, no spac
 content stored is the map without `event`. It returns the content's ID.
 
 `s.stateId(name, id)` states, under a name of the app's, an ID the step was handed (the request's or
-firing's `id`, a `facts` row's `id`, what the step stated). Nothing is copied.
+firing's `id`, the `ids` a typed request or a typed fact handed, a `facts` row's `id`, what the step
+stated). Nothing is copied.
+
+`s.stateTyped(name, type, bytes)` states a **typed fact**: the bytes mapped by the type module `type`
+(its binary CID). The kernel maps them, checks that hydrating gives the bytes back, stores the blocks
+and states the stored form under `name`. It returns the stored form's ID. A `facts` read of the fact
+hands the type's object as `record`, with `ids`. A type's refusal or fault fails the call.
 
 Facts land with the step or not at all.
 <!-- kernel-zig/src/scheduler.zig:3256-3295 -->

@@ -1,0 +1,92 @@
+//! The fixture app `typed` (request types by hash): rows that name types, a check and a handler that
+//! take the type's object (`sk.CheckInputOf(sk.Value)`, `sk.ArrivalOf(sk.Value)`), and a row that names
+//! none. Built by `zig build bin` into bin/typed.wasm (committed); the kernel's test boots this folder
+//! (src/runtime_test.zig, "typed").
+//!
+//!   sees   a typed row's check: passes {object: <its body, the object>, ids: <how many>}; a body
+//!          whose object holds a part "no": refused 403 ERR_NO
+//!   take   a typed row's handler: states `typed/part` with the first id it was handed (stateId),
+//!          states the typed fact `typed/note` (the type `split` on "x,y"), reads it back, reads its
+//!          thread's first step (the admitting step, as an app reads it); answers 200 dag-cbor {object,
+//!          ids, seen: <what sees passed>, note: <the note's row record>, note_ids, note_id: <its
+//!          stored form's ID>, walked: <the admitting step's request body>}
+//!   plain  an untyped row's check and handler: the body as bytes; answers {body}
+const std = @import("std");
+const cbor = @import("cbor");
+const sk = @import("sk");
+const cid = @import("cid");
+const Value = cbor.Value;
+
+const None = struct {};
+
+/// The type `split`'s name (bin/split.wasm's raw CID), as the program states a typed fact with it:
+/// the same text etc/app.json names, parsed.
+const split_text = "bafkreihnqcia3n7w3bi5q2yx6brspvccqsyiw4ev2iy6at2ngysodgxhmm";
+
+pub fn main() u8 {
+    return sk.program(.{
+        .classes = .{ .take = sk.Class(None, .{ .start = take }), .plain = sk.Class(None, .{ .start = plainTake }) },
+        .checks = .{ .sees = sees, .plain = plainSees },
+    });
+}
+
+fn sees(c: *sk.Check, in: sk.CheckInputOf(Value)) anyerror!sk.Verdict {
+    if (in.body.get("parts")) |ps| if (ps == .array) for (ps.array) |p| if (std.mem.eql(u8, Value.str(p) orelse "", "no"))
+        return .{ .refuse = .{ .status = 403, .code = "ERR_NO", .reason = "a part says no" } };
+    var m = cbor.MapBuilder.init(c.a);
+    try m.put("object", in.body);
+    try m.put("ids", cbor.int(@as(i64, @intCast(in.ids.len))));
+    return .{ .pass = m.value() };
+}
+
+fn idsValue(a: std.mem.Allocator, ids: []const sk.Id) !Value {
+    const out = try a.alloc(Value, ids.len);
+    for (ids, out) |*x, *o| o.* = cbor.cidv(x.cid());
+    return .{ .array = out };
+}
+
+fn take(_: *None, arr: sk.ArrivalOf(Value), s: *sk.Step) anyerror!sk.Next {
+    const req = arr.kind.request;
+    var body = cbor.MapBuilder.init(s.a);
+    try body.put("object", req.body);
+    try body.put("ids", try idsValue(s.a, req.ids));
+    try body.put("seen", req.passed[0] orelse .null);
+    if (req.ids.len > 0) try s.stateId("typed/part", req.ids[0]);
+    // A typed fact: stated, then read back as the type's object.
+    const split = try cid.parse(s.a, split_text);
+    const note = try s.stateTyped("typed/note", split, "x,y");
+    try body.put("note_id", cbor.cidv(note.cid()));
+    var q = cbor.MapBuilder.init(s.a);
+    try q.put("name", cbor.string("typed/note"));
+    const rows = try s.facts(q.value());
+    const last = rows.array[rows.array.len - 1];
+    try body.put("note", last.get("record") orelse .null);
+    try body.put("note_ids", last.get("ids") orelse .null);
+    // The admitting step as an app reads it: its arrival's request, hydrated.
+    const ctx = try s.contextAs(Value);
+    const first = try s.facts(try sk.threadQuery(s.a, ctx.thread.?));
+    const st = try sk.stepRecordAs(Value, s.a, first.array[0].get("record").?);
+    try body.put("walked", st.arrival.request.body);
+    try body.put("walked_ids", try idsValue(s.a, st.arrival.request.ids));
+    var m = cbor.MapBuilder.init(s.a);
+    try m.put("status", cbor.int(200));
+    try m.put("type", cbor.string("application/cbor"));
+    try m.put("body", .{ .bytes = try cbor.encode(s.a, body.value()) });
+    return s.done(m.value());
+}
+
+fn plainSees(_: *sk.Check, in: sk.CheckInput) anyerror!sk.Verdict {
+    return .{ .pass = .{ .bytes = in.body } };
+}
+
+fn plainTake(_: *None, arr: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
+    const req = arr.kind.request;
+    var body = cbor.MapBuilder.init(s.a);
+    try body.put("body", .{ .bytes = req.body });
+    try body.put("ids", cbor.int(@as(i64, @intCast(req.ids.len))));
+    var m = cbor.MapBuilder.init(s.a);
+    try m.put("status", cbor.int(200));
+    try m.put("type", cbor.string("application/cbor"));
+    try m.put("body", .{ .bytes = try cbor.encode(s.a, body.value()) });
+    return s.done(m.value());
+}

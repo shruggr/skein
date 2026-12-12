@@ -199,6 +199,9 @@ pub const Checked = struct {
     version: []const u8,
     /// The programs, in the manifest's order.
     programs: []const Program,
+    /// Request types by hash: the type modules the app carries (`types: ["<x>"]`), each its file
+    /// `bin/<x>.wasm`, in the manifest's order.
+    types: []const []const u8 = &.{},
     /// The declared role names.
     declared: []const []const u8,
     routes: []const Value,
@@ -208,7 +211,7 @@ pub const Checked = struct {
     calls: ?Value,
     /// `services` as written.
     services: []const []const u8,
-    /// The manifest as kept (R58): every field as written but `programs`, with `routes`,
+    /// The manifest as kept (R58): every field as written but `programs` and `types`, with `routes`,
     /// `provides` and `requires` present (an empty list when absent).
     fields: []const cbor.Entry,
 
@@ -230,7 +233,7 @@ pub const ManifestOut = union(enum) { ok: Checked, bad: []const u8 };
 /// Names no app may take.
 pub const reserved_names = [_][]const u8{ "grants", "main", "root", "user", "anyone", "routes", "dispatch" };
 /// The top-level fields an app manifest may name (Q8 strict).
-pub const manifest_fields = [_][]const u8{ "kind", "name", "version", "programs", "roles", "routes", "config", "provides", "requires", "calls", "services", "description" };
+pub const manifest_fields = [_][]const u8{ "kind", "name", "version", "programs", "types", "roles", "routes", "config", "provides", "requires", "calls", "services", "description" };
 /// The fields gone, refused with why.
 const manifest_gone = [_][2][]const u8{
     .{ "handler", "the form before #77 is gone: name routes" },
@@ -470,6 +473,27 @@ pub fn checkManifest(a: Allocator, v: Value, files: []const []const u8) !Manifes
         try programs.append(.{ .role = e.key, .kind = f.kind, .path = p, .name = f.name });
     }
 
+    // types (request types by hash): the type modules the app carries, each `bin/<x>.wasm`.
+    var types = std.array_list.Managed([]const u8).init(a);
+    if (v.get("types")) |tv| {
+        if (tv != .array) {
+            try bad.append("types: want [\"<x>\"] (each a type module, bin/<x>.wasm)");
+        } else for (tv.array) |x| {
+            const n = Value.str(x) orelse "";
+            const p = try std.fmt.allocPrint(a, "bin/{s}.wasm", .{n});
+            const f = (if (x == .string) programFile(p) else null) orelse {
+                try bad.append(try std.fmt.allocPrint(a, "types: {s} does not name a file bin/<x>.wasm", .{if (x == .string) try q(a, n) else "(not text)"}));
+                continue;
+            };
+            _ = f;
+            if (!inList(files, p)) {
+                try bad.append(try std.fmt.allocPrint(a, "types: {s} is not in the tree", .{p}));
+                continue;
+            }
+            try types.append(p);
+        }
+    }
+
     // roles (R43)
     var declared = std.array_list.Managed([]const u8).init(a);
     if (v.get("roles")) |rv| {
@@ -577,7 +601,7 @@ pub fn checkManifest(a: Allocator, v: Value, files: []const []const u8) !Manifes
 
     // R58: the manifest as kept.
     var fields = cbor.MapBuilder.init(a);
-    for (v.map) |e| if (!eql(e.key, "programs")) try fields.put(e.key, e.value);
+    for (v.map) |e| if (!eql(e.key, "programs") and !eql(e.key, "types")) try fields.put(e.key, e.value);
     try fields.put("routes", .{ .array = routes.items });
     try fields.put("provides", .{ .array = provides.items });
     if (v.get("requires") == null) try fields.put("requires", .{ .array = &.{} });
@@ -585,6 +609,7 @@ pub fn checkManifest(a: Allocator, v: Value, files: []const []const u8) !Manifes
         .name = name,
         .version = version,
         .programs = programs.items,
+        .types = types.items,
         .declared = declared.items,
         .routes = routes.items,
         .provides = provides.items,

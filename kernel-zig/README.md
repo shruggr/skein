@@ -301,8 +301,12 @@ imports in `program.zig`):
   CID). `stateId(name, len, id, len)` lists an ID under a name with nothing put and nothing hashed;
   the ID is taken only if it was handed into this step — its thread's opening arrival link, the `id`
   of the step's request or firing, the `id` of every row a `facts` lookup of this step answered (its
-  in-VM callees' included), or what this step stated — else the call fails and says why. One content
-  under many names is one block. `facts(query)` answers rows `{name, version: {tick, i}, record, id}`
+  in-VM callees' included, and the `ids` a typed request or a typed fact handed), or what this step
+  stated — else the call fails and says why. `stateTyped(name, len, type, len, bytes, len, out, cap)`
+  states a typed fact: the bytes mapped by the type module `type` (its binary CID; `types.zig`), the
+  round trip checked, the blocks put, the stored form listed under the name and its type recorded in
+  the step's own part (`types: [{i, type}]`); it answers the stored form's ID, and a `facts` row of
+  it hands the type's object as `record`, with `ids`. One content under many names is one block. `facts(query)` answers rows `{name, version: {tick, i}, record, id}`
   (the running step's own facts: `version: {i}`, "this step, place i": they have no tick until the
   store settles the step), no `cid` (`id` the content's; a `source` lookup's rows have no `id`). The
   index key `v ‖ name ‖ 0 ‖ tick ‖ i` links the content: a fact's version is the tick of the step

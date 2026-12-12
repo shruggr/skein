@@ -18,7 +18,7 @@
 //                                                                is one block; heads, grants, routes,
 //                                                                subscriptions are facts like any:
 //                                                                no other map)
-//   m meta      "format"                   → 35                  (this index's format, FORMAT)
+//   m meta      "format"                   → 36                  (this index's format, FORMAT)
 //
 // Every map is a function of the steps: two stores that settled the same steps hold the same keys.
 //
@@ -104,9 +104,11 @@ pub const Map = enum(u8) {
 /// own part holds neither; `kernel/unique/<hex>` and `kernel/claim` state {}); the kernel's own part
 /// without the notes' leftovers (format 35, plan-ka-step-context: no step's part holds `request`, and
 /// only a thread's admitting step's holds `door`; the later steps read both from the thread's first
-/// step). A store in any other format is refused (OLD_FORMAT_REFUSAL); the history of the formats is
-/// in the repository's log.
-pub const FORMAT: i64 = 35;
+/// step); request types by hash (format 36: a request row may name a type, and its request is
+/// stored with the type's stored form as its body, the door naming the type, `door.type`; a step that
+/// states a typed fact names each one's type in its own part, `types: [{i, type}]`). A store in any
+/// other format is refused (OLD_FORMAT_REFUSAL); the history of the formats is in the repository's log.
+pub const FORMAT: i64 = 36;
 
 /// Why a store in another format than FORMAT is refused, one line.
 pub const OLD_FORMAT_REFUSAL = "a store written in an older format: refused — this kernel reads only the format it writes and does not migrate an older one";

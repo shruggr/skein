@@ -19,6 +19,15 @@
 //                                  its thread's opening arrival (`id` of a request or a firing), a
 //                                  `facts` row's `id`, what the step stated — else -1. A step and its
 //                                  in-VM callees only
+//   stateTyped(name, len, type, len, bytes, len, out, cap) → n   (request types by hash) a TYPED
+//                                  fact: `bytes` mapped by the type module `type` (its binary CID;
+//                                  types.zig) — map, each block's hash, hydrate, the bytes given back
+//                                  byte for byte, else -1 (the type's refusal or fault named) — its
+//                                  blocks put, the stored form put and listed under `name` (as
+//                                  `state`'s), the IDs the object resolved handed to the step, the
+//                                  type recorded in the step's kernel part (`types: [{i, type}]`). A
+//                                  read of the fact hands the type's object. → the stored form's ID.
+//                                  A step and its in-VM callees only
 //   srv(service, len, path, len, rec, len) → 0   a service request (plan-host-events.md section 9):
 //                                  the kernel states `kernel/srv/<service>/<path>` under its own
 //                                  name, its content {from: <the calling app>, request: <rec,
@@ -121,6 +130,9 @@ pub const Host = struct {
     /// Runtime stage B (objects): state the fact `name` whose content `id` names (an ID handed into
     /// the step): listed, nothing put.
     stateId: *const fn (imp: *Imports, name: []const u8, id: []const u8) Err!void,
+    /// Request types by hash: state the typed fact `name` — `bytes` mapped by the type module
+    /// `type` (its binary CID) → the stored form's ID.
+    stateTyped: *const fn (imp: *Imports, name: []const u8, type: []const u8, bytes: []const u8) Err![]const u8,
     /// A service request (plan-host-events.md section 9): the kernel states `kernel/srv/<service>/<path>`
     /// {from: <the calling app>, request: <the record, dag-cbor>}. No answer. Bound in a step and its
     /// in-VM callees only.
@@ -458,6 +470,12 @@ pub const Imports = struct {
                 const name = try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1]));
                 try h.stateId(imp, name, try imp.alloc.dupe(u8, p.slice(a[2], a[3]) catch return error.OutOfMemory));
                 return 0;
+            },
+            .stateTyped => {
+                const name = try imp.alloc.dupe(u8, try imp.strAt(p, a[0], a[1]));
+                const ty = try imp.alloc.dupe(u8, p.slice(a[2], a[3]) catch return error.OutOfMemory);
+                const bytes = try imp.alloc.dupe(u8, p.slice(a[4], a[5]) catch return error.OutOfMemory);
+                return imp.out(p, try h.stateTyped(imp, name, ty, bytes), a[6], a[7]);
             },
             .submit => return imp.out(p, try h.submit(imp, try imp.alloc.dupe(u8, p.slice(a[0], a[1]) catch return error.OutOfMemory)), a[2], a[3]),
             .srv => {

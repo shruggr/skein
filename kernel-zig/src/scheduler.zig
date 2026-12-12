@@ -105,6 +105,7 @@ const treem = @import("tree.zig");
 const Store = @import("store.zig").Store;
 const brc100 = @import("brc100");
 const fuel_compiler = @import("fuel_compiler");
+const typesm = @import("types.zig");
 const Value = cbor.Value;
 
 /// Fuel per step when the instance's defaults (`kernel/defaults`) do not set `fuelPerStep` (issue #5):
@@ -466,6 +467,12 @@ pub const Runtime = struct {
         /// What an app check's `submit`s passed (plan-ka-chain 8): the admitting step
         /// follows each (followStatement), as it does what kernel.beef proved (`tx`).
         follow: std.ArrayListUnmanaged(Follow) = .empty,
+        /// Request types by hash: the type the row names (its module's CID; the door's `type`), and
+        /// what its hydrate gave at admission — the object and its ids — which the checks are handed.
+        /// Null: the row names none.
+        type: ?[]const u8 = null,
+        object: Value = .null,
+        ids: []const []const u8 = &.{},
     };
 
     /// What a chain pass names of its subject (passTx): its txid (32 bytes, display order), the
@@ -732,10 +739,97 @@ pub const Runtime = struct {
                 return refused(a, refusal(400, "ERR_KERNEL_OP", why));
         }
         var pkg = Pkg{ .record = rec, .principal = principal, .scheme = scheme, .unique = d.unique, .base = base, .ran = .init(a) };
+        // Request types by hash: a row that names a type has its body mapped before its checks.
+        if (row.type) |tv| if (try rt.typedAdmit(a, tv, &pkg)) |no| return refused(a, no);
         for (row.checks) |c| {
             if (try rt.runCheck(a, store, g, rows, c.string, row, &pkg, rc, at)) |no| return refused(a, no);
         }
         return rt.admit(a, rec, null, row, &pkg, time);
+    }
+
+    /// REQUEST TYPES BY HASH, at entry: the row names a type (`type: "<CID text>"`, its module's
+    /// raw CID), and the request's body is MAPPED by that module (types.zig admit) — the type's own
+    /// refusal answered as given; then hydrating what it answered must give the body back byte for
+    /// byte. The package's body becomes the stored form, its blocks go with the admitting step
+    /// (door.blocks), and the object and ids are kept for the checks. A type that is not a CID, not
+    /// held, does not compile, answers no form, or whose stored form does not give the body back:
+    /// the module's fault, 500 ERR_CHECK naming the type. Null: mapped.
+    fn typedAdmit(rt: *Runtime, a: std.mem.Allocator, tv: Value, pkg: *Pkg) !?Refusal {
+        const text = Value.str(tv) orelse return refusal(500, "ERR_CHECK", "the row's type is not a CID's text");
+        const ty = cidm.parse(a, text) catch return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "type {s}: not a CID", .{text}));
+        const c = (try typeCtxIn(a, rt.store, rt.runner, null)) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "type {s}: {s}", .{ text, NO_FUEL_COMPILER }));
+        const package = pkg.record;
+        const payload = package.get("payload").?;
+        const body = Value.bytesOf(payload.get("body")) orelse "";
+        switch (try typesm.admit(c, a, ty, body, payload.get("headers"))) {
+            .refuse => |r| return .{ .status = r.status, .code = r.code, .reason = r.description },
+            .fault => |f| return refusal(500, "ERR_CHECK", f),
+            .ok => |x| {
+                var pl = cbor.MapBuilder.init(a);
+                for (payload.map) |e| try pl.put(e.key, if (std.mem.eql(u8, e.key, "body")) x.stored else e.value);
+                var m = cbor.MapBuilder.init(a);
+                for (package.map) |e| try m.put(e.key, if (std.mem.eql(u8, e.key, "payload")) pl.value() else e.value);
+                pkg.record = m.value();
+                var it = x.blocks.iterator();
+                while (it.next()) |e| try pkg.blocks.put(a, e.key_ptr.*, e.value_ptr.*);
+                pkg.type = ty;
+                pkg.object = x.object;
+                pkg.ids = x.ids;
+                return null;
+            },
+        }
+    }
+
+    /// How the instance runs a type module (types.zig): `rn` over `store`, the fuel compiler the
+    /// instance declares (`pending`: a step's own statements first), a check's fuel limit (the
+    /// defaults' callFuelLimit). Null: no fuel compiler is declared.
+    fn typeCtxIn(a: std.mem.Allocator, store: Store, rn: *runner.Runner, pending: ?program.Pending) !?typesm.Ctx {
+        const compiler = (try fuelCompiler(a, store, pending)) orelse return null;
+        const self = try selfOf(a, store, pending);
+        return .{ .runner = rn, .store = store, .compiler = compiler, .limit = callFuelLimit(if (self) |x| x.defaults else null), .output_limit = CALL_OUTPUT_LIMIT };
+    }
+
+    /// What a hand-out reads a typed body with (request types by hash): the runner, and in a running
+    /// step its own statements (`pending`: the fuel compiler and self as the step sees them) and its
+    /// own typed facts (`own`, read before they land).
+    pub const Hyd = struct {
+        runner: *runner.Runner,
+        pending: ?program.Pending = null,
+        own: []const TypedFact = &.{},
+    };
+
+    /// A typed fact a step stated: its position in the step and its type (the module's CID).
+    pub const TypedFact = struct { i: i64, type: []const u8 };
+
+    /// A typed body handed out: the type's object and the IDs it resolved.
+    const Handed = struct { object: Value, ids: []const []const u8 };
+
+    /// HYDRATE a stored form for a hand-out with the type `ty`: its object and ids. The module's fault
+    /// is error.TypeFault (`last_error` its text); a block it links not held, error.BlockNotHeld
+    /// (the host's fault). No runner (a read with none): error.TypeFault.
+    fn handOut(a: std.mem.Allocator, store: Store, hyd: ?Hyd, ty: []const u8, stored: Value) !Handed {
+        const h = hyd orelse {
+            last_error = try std.fmt.allocPrint(a, "type {s}: no runner to hydrate with", .{typesm.nameOf(a, ty)});
+            return error.TypeFault;
+        };
+        const c = (try typeCtxIn(a, store, h.runner, h.pending)) orelse {
+            last_error = try std.fmt.allocPrint(a, "type {s}: {s}", .{ typesm.nameOf(a, ty), NO_FUEL_COMPILER });
+            return error.TypeFault;
+        };
+        switch (try typesm.hydrate(c, a, ty, stored, null)) {
+            .fault => |f| {
+                last_error = f;
+                return error.TypeFault;
+            },
+            .ok => |x| return .{ .object = x.object, .ids = x.ids },
+        }
+    }
+
+    /// IDs as links.
+    fn idsValue(a: std.mem.Allocator, ids: []const []const u8) !Value {
+        const out = try a.alloc(Value, ids.len);
+        for (ids, out) |c, *o| o.* = cbor.cidv(c);
+        return .{ .array = out };
     }
 
     /// What the door let in: the row, the proven sender (none: no signature), its scheme, and the
@@ -1158,7 +1252,8 @@ pub const Runtime = struct {
     /// package stands; the sender the signature proved); an event's {row, firing: {name, record}}
     /// (the record as it stands); a delivery at a request row's {row, firing: {name, record: the
     /// package, sender: {key, scheme} | null}} (who its door proved). After kernel.beef the body is
-    /// the BEEF's bytes (beefBody, over the blocks the package names), not the envelope stored.
+    /// the BEEF's bytes (beefBody, over the blocks the package names), not the envelope stored. On a
+    /// row that names a type the body is the type's object, with `ids` (typedAdmit).
     fn checkArg(a: std.mem.Allocator, store: Store, row: dispatch.Row, pkg: *const Pkg) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("row", row.value);
@@ -1173,6 +1268,11 @@ pub const Runtime = struct {
         }
         var src = BeefBlocks{ .store = store, .local = &pkg.blocks };
         if (pkg.record.get("payload")) |p| if (p == .map) try putRequestPayload(a, &m, p, pkg.base, if (pkg.tx != null) &src else null);
+        // A typed row's checks are handed the type's object and its ids (typedAdmit).
+        if (pkg.type != null) {
+            try m.put("body", pkg.object);
+            try m.put("ids", try idsValue(a, pkg.ids));
+        }
         try m.put("sender", try senderValue(a, pkg.principal, pkg.scheme));
         return m.value();
     }
@@ -1296,6 +1396,8 @@ pub const Runtime = struct {
         try d.put("passed", .{ .array = pkg.passed.items });
         if (blocks.items.len > 0) try d.put("blocks", .{ .array = blocks.items });
         if (pkg.tx) |t| try d.put("tx", try txValue(a, t));
+        // Request types by hash: the type the request's body was mapped by (its stored form).
+        if (pkg.type) |ty| try d.put("type", cbor.cidv(ty));
         // The delivery's read (the version taken), a block of its own (linked by its commit step's
         // `kernel/taken/…`).
         if (pkg.read) |r| try d.put("read", cbor.cidv(try store.put(a, try readValue(a, r))));
@@ -1409,11 +1511,13 @@ pub const Runtime = struct {
         vars: ?[]const u8 = null,
         end: Value,
         stderr: ?[]const u8 = null,
+        types: []const TypedFact = &.{},
     };
 
-    /// The kernel's own part of a step: {vars_in?, door?, method, launched, vars?, end, stderr?} —
-    /// the optional ones only when set (`door` on a thread's admitting step only). Never a fact's
-    /// content and never handed: an app reads a step's contract (stepView).
+    /// The kernel's own part of a step: {vars_in?, door?, method, launched, vars?, end, stderr?,
+    /// types?} — the optional ones only when set (`door` on a thread's admitting step only; `types`
+    /// on a step that stated a typed fact: [{i: its position, type: <the module's CID>}]). Never a
+    /// fact's content and never handed: an app reads a step's contract (stepView).
     fn kernelPart(a: std.mem.Allocator, k: KernelPart) !Value {
         var rec = cbor.MapBuilder.init(a);
         if (k.vars_in) |v| try rec.put("vars_in", cbor.cidv(v));
@@ -1425,6 +1529,16 @@ pub const Runtime = struct {
         if (k.vars) |v| try rec.put("vars", cbor.cidv(v));
         try rec.put("end", k.end);
         if (k.stderr) |s| try rec.put("stderr", cbor.cidv(s));
+        if (k.types.len > 0) {
+            const ts = try a.alloc(Value, k.types.len);
+            for (k.types, ts) |t, *x| {
+                var m = cbor.MapBuilder.init(a);
+                try m.put("i", cbor.int(t.i));
+                try m.put("type", cbor.cidv(t.type));
+                x.* = m.value();
+            }
+            try rec.put("types", .{ .array = ts });
+        }
         return rec.value();
     }
 
@@ -2231,6 +2345,8 @@ pub const Runtime = struct {
     /// it used, its stderr block.
     const Ran = struct {
         stated: []const Value = &.{},
+        /// Its typed facts (`stateTyped`): its kernel part's `types`.
+        types: []const TypedFact = &.{},
         launched: []const []const u8 = &.{},
         vars: ?[]const u8 = null,
         end: Value,
@@ -2490,7 +2606,8 @@ pub const Runtime = struct {
     ///     the thread's first step), its payload's fields with the path rebased by the door's base (the
     ///     body, where the door names a `tx`, the BEEF's bytes kernel.beef took apart: beefBody), the
     ///     sender from that door's principal and scheme, `passed` from its door.passed, `id` the
-    ///     stored record's link;
+    ///     stored record's link; where the door names a type, the body is the type's object (its
+    ///     hydrate over the stored form), with `ids`;
     ///   {firing: {name, value, read?}} → {firing: {name, record, passed, id}} — the record read by
     ///     the link, `passed` the door's `passed` when the thread answers it (a ping's: an event
     ///     row's handler, `read` named) else [], `id` the link.
@@ -2513,6 +2630,15 @@ pub const Runtime = struct {
             // handed the BEEF's bytes (beefBody).
             var src = BeefBlocks{ .store = rt.store };
             try putRequestPayload(a, &m, pkg.get("payload") orelse .null, @intCast(std.math.clamp(Value.intOf(door.get("base")) orelse 0, 0, std.math.maxInt(u32))), if (if (door.get("tx")) |t| t != .null else false) &src else null);
+            // A typed row's request: the body hydrated by the door's type, and its ids.
+            if (Value.cidOf(door.get("type"))) |ty| {
+                const h = handOut(a, rt.store, .{ .runner = rt.runner }, ty, (pkg.get("payload") orelse @as(Value, .null)).get("body") orelse @as(Value, .null)) catch |err| switch (err) {
+                    error.TypeFault => return rt.failf(a, "{s}", .{last_error}),
+                    else => return err,
+                };
+                try m.put("body", h.object);
+                try m.put("ids", try idsValue(a, h.ids));
+            }
             try m.put("sender", try senderValue(a, Value.bytesOf(door.get("principal")), Value.str(door.get("scheme"))));
             try m.put("passed", door.get("passed") orelse no_passed);
             try m.put("id", cbor.cidv(pc));
@@ -2525,7 +2651,7 @@ pub const Runtime = struct {
             const vc = value orelse try rt.heardStep(a, o.get("cause") orelse return rt.failf(a, "the thread's firing names no value", .{}));
             try m.put("name", cbor.string(name));
             // A step's own facts are handed as an app reads them (factView).
-            try m.put("record", if (fv.get("read") != null) try deliveredRecord(a, rt.store, vc) else if (logm.isStepName(name)) try factView(a, rt.store, if (value == null) 0 else 1, vc) else rt.store.getOpt(a, vc) orelse .null);
+            try m.put("record", if (fv.get("read") != null) try deliveredRecord(a, rt.store, vc) else if (logm.isStepName(name)) try rt.viewOrFail(a, if (value == null) 0 else 1, vc) else rt.store.getOpt(a, vc) orelse .null);
             // A delivery whose door proved a sender: who (a request row's delivery, doorOf).
             if (answers) if (Value.bytesOf(door.get("principal"))) |p| try m.put("sender", try senderValue(a, p, Value.str(door.get("scheme"))));
             try m.put("passed", if (answers) door.get("passed") orelse no_passed else no_passed);
@@ -2561,14 +2687,23 @@ pub const Runtime = struct {
     /// record links the blocks it is made of — each stored once — and reading it hands its whole
     /// contract in one answer (stepView). A row at a place > 0 of `kernel/thread/<T>` (a marker:
     /// another step opened T, or woke it) is T's opening (openingView).
-    pub fn factView(a: std.mem.Allocator, store: Store, i: i64, id: []const u8) !Value {
-        return if (i == 0) stepView(a, store, id) else openingView(a, store, id);
+    /// `hyd`: what a typed request's body is hydrated with (null: none; a typed one then fails).
+    pub fn factView(a: std.mem.Allocator, store: Store, hyd: ?Hyd, i: i64, id: []const u8) !Value {
+        return if (i == 0) stepView(a, store, hyd, id) else openingView(a, store, hyd, id);
+    }
+
+    /// factView in a step's opening: a type's fault fails the step.
+    fn viewOrFail(rt: *Runtime, a: std.mem.Allocator, i: i64, id: []const u8) !Value {
+        return factView(a, rt.store, .{ .runner = rt.runner }, i, id) catch |err| switch (err) {
+            error.TypeFault => rt.failf(a, "{s}", .{last_error}),
+            else => err,
+        };
     }
 
     /// A settled step as an app reads it: {tick, parent?, thread, at, fuel, arrival, facts, ended,
     /// client?} — its arrival as its handler is handed it (stepArrival), `client` the answer its
     /// client was given (read by its link), and not the kernel's own part.
-    fn stepView(a: std.mem.Allocator, store: Store, settled: []const u8) !Value {
+    fn stepView(a: std.mem.Allocator, store: Store, hyd: ?Hyd, settled: []const u8) !Value {
         const st = (try store.get(a, settled)) orelse return error.NotFound;
         if (st != .map) return error.BadStep;
         const kp = (try store.get(a, Value.cidOf(st.get("kernel")) orelse return error.BadStep)) orelse return error.NotFound;
@@ -2576,7 +2711,7 @@ pub const Runtime = struct {
         for (st.map) |e| {
             if (std.mem.eql(u8, e.key, "kernel")) continue;
             if (std.mem.eql(u8, e.key, "arrival")) {
-                try m.put("arrival", try stepArrival(a, store, st, kp));
+                try m.put("arrival", try stepArrival(a, store, hyd, st, kp));
             } else if (std.mem.eql(u8, e.key, "client")) {
                 try m.put("client", (try store.get(a, Value.cidOf(e.value) orelse return error.BadStep)) orelse return error.NotFound);
             } else try m.put(e.key, e.value);
@@ -2587,7 +2722,8 @@ pub const Runtime = struct {
     /// A step's arrival as an app reads it (`st` the settled step, `kp` its kernel part):
     ///   {request: <link>} → {request: {method, path, query, headers, body, sender?, id}} — the
     ///     stored record as its handler is handed it (putRequestPayload: the path rebased by the
-    ///     door's base, a kernel.beef row's body the BEEF's bytes), the sender its door proved;
+    ///     door's base, a kernel.beef row's body the BEEF's bytes, a typed row's the type's object
+    ///     with `ids`), the sender its door proved;
     ///   {firing: <link>} → {firing: {name, record, sender?, id}} — a delivery as its handler is
     ///     handed it (name the route, its thread's opening's; the record the stored package);
     ///   {answer | image: <link>} → the record read by the link;
@@ -2595,7 +2731,7 @@ pub const Runtime = struct {
     ///     as its handler is handed it;
     ///   {due: null} as it is.
     /// What the door's checks passed is the kernel's own (the door), not handed.
-    fn stepArrival(a: std.mem.Allocator, store: Store, st: Value, kp: Value) !Value {
+    fn stepArrival(a: std.mem.Allocator, store: Store, hyd: ?Hyd, st: Value, kp: Value) !Value {
         const arr = st.get("arrival") orelse return error.BadStep;
         if (arr != .map or arr.map.len != 1) return error.BadStep;
         const k = arr.map[0];
@@ -2607,6 +2743,12 @@ pub const Runtime = struct {
             var src = BeefBlocks{ .store = store };
             const beef = if (door.get("tx")) |t| t != .null else false;
             try putRequestPayload(a, &m, pkg.get("payload") orelse .null, @intCast(std.math.clamp(Value.intOf(door.get("base")) orelse 0, 0, std.math.maxInt(u32))), if (beef) &src else null);
+            // A typed row's request: the body hydrated by the door's type, and its ids.
+            if (Value.cidOf(door.get("type"))) |ty| {
+                const h = try handOut(a, store, hyd, ty, (pkg.get("payload") orelse @as(Value, .null)).get("body") orelse @as(Value, .null));
+                try m.put("body", h.object);
+                try m.put("ids", try idsValue(a, h.ids));
+            }
             try m.put("sender", try senderValue(a, Value.bytesOf(door.get("principal")), Value.str(door.get("scheme"))));
             try m.put("id", cbor.cidv(pc));
         } else if (std.mem.eql(u8, k.key, "firing")) {
@@ -2673,7 +2815,7 @@ pub const Runtime = struct {
     /// fact that set the thread going — as the thread's first step is handed it ({name, record,
     /// id}: the record read by its link, a step's own fact as factView hands it); any other arrival
     /// as it is.
-    fn openingView(a: std.mem.Allocator, store: Store, opening: []const u8) !Value {
+    fn openingView(a: std.mem.Allocator, store: Store, hyd: ?Hyd, opening: []const u8) !Value {
         const o = (try store.get(a, opening)) orelse return error.NotFound;
         const arr = o.get("arrival") orelse return o;
         const f = arr.get("firing") orelse return o;
@@ -2682,7 +2824,7 @@ pub const Runtime = struct {
         const vc = value orelse try heardStepIn(a, store, o.get("cause") orelse return error.BadStep);
         var fm = cbor.MapBuilder.init(a);
         try fm.put("name", cbor.string(name));
-        try fm.put("record", if (logm.isStepName(name)) try factView(a, store, if (value == null) 0 else 1, vc) else store.getOpt(a, vc) orelse .null);
+        try fm.put("record", if (logm.isStepName(name)) try factView(a, store, hyd, if (value == null) 0 else 1, vc) else store.getOpt(a, vc) orelse .null);
         try fm.put("id", cbor.cidv(vc));
         var am = cbor.MapBuilder.init(a);
         try am.put("firing", fm.value());
@@ -2691,21 +2833,60 @@ pub const Runtime = struct {
         return m.value();
     }
 
-    /// `facts` rows as an app reads them: a step's own facts' records by factView.
-    fn viewRows(a: std.mem.Allocator, store: Store, rows: Value) !Value {
+    /// `facts` rows as an app reads them: a step's own facts' records by factView; a TYPED fact's
+    /// (a `stateTyped` statement: its step's kernel part names its type at its position, `types`;
+    /// a running step's own, `hyd.own`) by its type — `record` the object, with `ids`.
+    pub fn viewRows(a: std.mem.Allocator, store: Store, hyd: ?Hyd, rows: Value) !Value {
         if (rows != .array) return rows;
+        var steps = std.AutoHashMap(i64, []const Value).init(a);
         const out = try a.alloc(Value, rows.array.len);
         for (rows.array, out) |r, *o| {
             o.* = r;
-            if (!logm.isStepName(Value.str(r.get("name")) orelse continue)) continue;
-            const i = Value.intOf((r.get("version") orelse continue).get("i")) orelse continue;
+            const name = Value.str(r.get("name")) orelse continue;
+            const ver = r.get("version") orelse continue;
+            const i = Value.intOf(ver.get("i")) orelse continue;
             const id = Value.cidOf(r.get("id")) orelse continue;
-            const v = try factView(a, store, @intCast(i), id);
+            const v = if (logm.isStepName(name))
+                try factView(a, store, hyd, @intCast(i), id)
+            else {
+                const ty = (try typeAt(a, store, hyd, &steps, Value.intOf(ver.get("tick")), @intCast(i))) orelse continue;
+                const h = try handOut(a, store, hyd, ty, (try store.get(a, id)) orelse return error.NotFound);
+                var m = cbor.MapBuilder.init(a);
+                for (r.map) |e| try m.put(e.key, if (std.mem.eql(u8, e.key, "record")) h.object else e.value);
+                try m.put("ids", try idsValue(a, h.ids));
+                o.* = m.value();
+                continue;
+            };
             var m = cbor.MapBuilder.init(a);
             for (r.map) |e| try m.put(e.key, if (std.mem.eql(u8, e.key, "record")) v else e.value);
             o.* = m.value();
         }
         return .{ .array = out };
+    }
+
+    /// The type of the fact at {tick, i} — its step's kernel part's `types` ({i, type}; `steps`
+    /// caches each step's by tick) — or, at no tick (a running step's own), `hyd.own`; null: untyped.
+    fn typeAt(a: std.mem.Allocator, store: Store, hyd: ?Hyd, steps: *std.AutoHashMap(i64, []const Value), tick: ?i128, i: i64) !?[]const u8 {
+        const t = tick orelse {
+            const h = hyd orelse return null;
+            for (h.own) |x| if (x.i == i) return x.type;
+            return null;
+        };
+        const tk: i64 = @intCast(std.math.clamp(t, std.math.minInt(i64), std.math.maxInt(i64)));
+        const ts = steps.get(tk) orelse blk: {
+            var got: []const Value = &.{};
+            const rows = try store.events(a, .{ .name = logm.STEP_FACT, .after = .{ .tick = tk, .i = -1 }, .limit = 1 });
+            if (rows.len == 1 and rows[0].version.tick == tk) {
+                const parts = try logm.stepParts(a, store, rows[0].record);
+                if (parts.kernel.get("types")) |x| if (x == .array) {
+                    got = x.array;
+                };
+            }
+            try steps.put(tk, got);
+            break :blk got;
+        };
+        for (ts) |x| if (Value.intOf(x.get("i")) == i) return Value.cidOf(x.get("type"));
+        return null;
     }
 
     /// Runtime stage B (objects, R3): the link the thread's opening record holds to what it was
@@ -2840,6 +3021,12 @@ pub const Runtime = struct {
         host: ?*const program.Host = null,
         svc: ?*wasi.Services = null,
         depth: u8 = 0,
+        /// Request types by hash: the typed facts it stated (`stateTyped`), each its position and
+        /// type — its kernel part's `types`.
+        types: std.ArrayListUnmanaged(TypedFact) = .empty,
+        /// A block a typed fact's stored form links was not held when a read hydrated it: the
+        /// host's fault (error.BlockNotHeld) — the step does not end, nothing is written.
+        block_fault: bool = false,
     };
 
     fn stepOf(imp: *program.Imports) *StepState {
@@ -2907,7 +3094,8 @@ pub const Runtime = struct {
                 // (hSubmit: no chain, the module failed, an answer that is not one): the host's
                 // fault, not the step's — nothing is written, the thread stays due.
                 // A BEEF's block not held when its bytes are rebuilt (beefBody) is the host's too.
-                if (err == error.NoWallet or err == error.ChainFault or err == error.BeefNotHeld) return err;
+                // So is a block a typed body's stored form links (types.zig, error.BlockNotHeld).
+                if (err == error.NoWallet or err == error.ChainFault or err == error.BeefNotHeld or err == error.BlockNotHeld) return err;
                 const exhausted = err == error.FuelExhausted;
                 const msg = if (exhausted) runner.FUEL_EXHAUSTED else if (err == error.Failed or err == error.Fatal) last_error else @errorName(err);
                 rt.say("{s} {s} step failed{s}: {s}", .{ short(a, t), method, try rt.timing(a, t0, &meter), msg });
@@ -2929,6 +3117,7 @@ pub const Runtime = struct {
             .vars = ran.vars,
             .end = ran.end,
             .stderr = ran.stderr,
+            .types = ran.types,
         });
         // Its own arrival: the due call's "continue now", or, woken with its wait all in, the
         // ending steps of the threads it waited for (each a link: what allIn read).
@@ -3053,6 +3242,8 @@ pub const Runtime = struct {
         // opening link.
         if (req) |r| try st.handed.put(r, {});
         if (openingLink(o)) |c| try st.handed.put(c, {});
+        // A typed request's ids: handed with its object (openingArrival).
+        if (cont == null) if (kind.map[0].value.get("ids")) |ids| if (ids == .array) for (ids.array) |x| if (Value.cidOf(x)) |c| try st.handed.put(c, {});
         try st.progs.append(.{ .record = prog, .cid = Value.cidOf(o.get("program")).? });
         st.clock.drive(time.ns());
         st.clock.meter = meter; // the in-step clock runs on the step's fuel (issue #38)
@@ -3078,6 +3269,7 @@ pub const Runtime = struct {
             .sign = hSign,
             .state = hState,
             .stateId = hStateId,
+            .stateTyped = hStateTyped,
             .srv = hSrv,
             .submit = hSubmit,
             .call = hCall,
@@ -3099,6 +3291,7 @@ pub const Runtime = struct {
         const out = program.runProgram(a, rt.runner, mod, name, &host, &svc) catch |err| switch (err) {
             error.Fatal => {
                 if (st.chain_fault != null) return error.ChainFault;
+                if (st.block_fault) return error.BlockNotHeld;
                 const f = rs.fatal orelse wasi.Fatal{ .message = "fatal" };
                 last_error = f.message;
                 return switch (f.kind) {
@@ -3112,6 +3305,7 @@ pub const Runtime = struct {
             rt.say("{s} {s}: the chain: {s} (the host's fault: nothing is written)", .{ short(a, origin), method, t });
             return error.ChainFault;
         }
+        if (st.block_fault) return error.BlockNotHeld;
 
         // The step's end (2.2): its output, or its failure — an exit that is not 0 (`failed`, the
         // last line of its stderr; a trap: `blew-up`), an output not of the shape, a wait that names
@@ -3162,6 +3356,7 @@ pub const Runtime = struct {
             const waits: []const []const u8 = if (waiting) end_out.wait.threads else &.{};
             ran.stated = try saidItems(a, &st.said, waits, origin);
             ran.launched = st.launched.items;
+            ran.types = st.types.items;
             switch (end_out) {
                 .done => |d| {
                     ran.end = try rt.doneEnd(a, d.value);
@@ -3600,6 +3795,34 @@ pub const Runtime = struct {
         _ = try st.said.list(try a.dupe(u8, name), try a.dupe(u8, id));
     }
 
+    /// The `stateTyped` import (request types by hash): the TYPED fact `name` (under the stating
+    /// app's name, as `state`'s) — `bytes` mapped by the type module `ty` (its CID; types.zig
+    /// admit): each block's hash checked, then hydrate must give `bytes` back byte for byte. The
+    /// blocks are put, the stored form put and listed under `name`, the IDs its object resolved
+    /// handed to the step, and the step's kernel part records the type at the fact's position
+    /// (`types`). A type's refusal or fault fails the import, naming it. → the stored form's ID.
+    fn hStateTyped(imp: *program.Imports, name: []const u8, ty: []const u8, bytes: []const u8) program.Err![]const u8 {
+        const st = stepOf(imp);
+        const a = st.a;
+        try factName(st, imp, "stateTyped", name);
+        const store = st.rt.store;
+        const c = (typeCtxIn(a, store, st.rt.runner, st.said.pending()) catch return imp.failWith("stateTyped: store error")) orelse return imp.failFmt("stateTyped: {s}", .{NO_FUEL_COMPILER});
+        const r = typesm.admit(c, a, ty, bytes, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("stateTyped: {s}", .{@errorName(err)});
+        const x = switch (r) {
+            .refuse => |no| return imp.failFmt("stateTyped: type {s} refused it: {d} {s}: {s}", .{ typesm.nameOf(a, ty), no.status, no.code orelse "", no.description }),
+            .fault => |f| return imp.failFmt("stateTyped: {s}", .{f}),
+            .ok => |x| x,
+        };
+        var it = x.blocks.iterator();
+        while (it.next()) |e| if (!(store.has(e.key_ptr.*) catch return imp.failWith("stateTyped: store error")))
+            store.putBlock(e.key_ptr.*, e.value_ptr.*) catch return imp.failWith("stateTyped: store error");
+        for (x.ids) |id| try st.handed.put(id, {});
+        const n = st.said.facts.items.len;
+        const id = try listContent(st, imp, try a.dupe(u8, name), x.stored);
+        if (st.said.facts.items.len > n) try st.types.append(a, .{ .i = @intCast(st.said.facts.items.len), .type = try a.dupe(u8, ty) });
+        return id;
+    }
+
     /// Why `name` is no fact the program running now may state (`what`: the import), as an import
     /// error: a name not empty with no space or NUL, a slash path of segments (0.5.0), under the
     /// stating app's own name — the event index's key (index.zig `events`), as a head is under its
@@ -3770,12 +3993,25 @@ pub const Runtime = struct {
         };
         if (q.source != null) return imp.failWith("facts: source: a step reads only what its instance holds");
         const pending = st.said.pending();
-        const rows = viewRows(a, st.rt.store, program.eventsValueWith(a, st.rt.store, q, pending) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)})) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
-        for (rows.array) |r| if (Value.cidOf(r.get("id"))) |c| try st.handed.put(c, {});
+        const hyd = Hyd{ .runner = st.rt.runner, .pending = pending, .own = st.types.items };
+        const rows = viewRows(a, st.rt.store, hyd, program.eventsValueWith(a, st.rt.store, q, pending) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)})) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TypeFault => imp.failFmt("facts: {s}", .{last_error}),
+            error.BlockNotHeld => blk: {
+                st.block_fault = true;
+                break :blk imp.failFmt("facts: {s}", .{@errorName(err)});
+            },
+            else => imp.failFmt("facts: {s}", .{@errorName(err)}),
+        };
+        for (rows.array) |r| {
+            if (Value.cidOf(r.get("id"))) |c| try st.handed.put(c, {});
+            // A typed fact's ids are handed with it.
+            if (r.get("ids")) |ids| if (ids == .array) for (ids.array) |x| if (Value.cidOf(x)) |c| try st.handed.put(c, {});
+        }
         return cbor.encode(a, rows) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
     }
 
-    fn eventsAnswer(imp: *program.Imports, a: std.mem.Allocator, store: Store, query: []const u8, pending: ?program.Pending) program.Err![]const u8 {
+    fn eventsAnswer(imp: *program.Imports, a: std.mem.Allocator, store: Store, hyd: ?Hyd, query: []const u8, pending: ?program.Pending) program.Err![]const u8 {
         const q = switch (program.eventsQueryOf(a, query) catch return error.OutOfMemory) {
             .ok => |x| x,
             .bad => |why| return imp.failWith(why),
@@ -3786,7 +4022,11 @@ pub const Runtime = struct {
             else => imp.failFmt("facts: {s}", .{@errorName(err)}),
         };
         // The chain area's rows (a source) are its own; the instance's own step facts by factView.
-        const out = if (q.source != null) rows else viewRows(a, store, rows) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
+        const out = if (q.source != null) rows else viewRows(a, store, hyd, rows) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TypeFault => imp.failFmt("facts: {s}", .{last_error}),
+            else => imp.failFmt("facts: {s}", .{@errorName(err)}),
+        };
         return cbor.encode(a, out) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else imp.failFmt("facts: {s}", .{@errorName(err)});
     }
 
@@ -3991,6 +4231,7 @@ pub const Runtime = struct {
         .sign = cSign,
         .state = cState,
         .stateId = cStateId,
+        .stateTyped = cStateTyped,
         .srv = cSrv,
         .submit = cSubmit,
         .call = cCall,
@@ -4046,6 +4287,9 @@ pub const Runtime = struct {
     fn cStateId(imp: *program.Imports, _: []const u8, _: []const u8) program.Err!void {
         return imp.failWith("stateId: a kernel call states nothing (state from a step)");
     }
+    fn cStateTyped(imp: *program.Imports, _: []const u8, _: []const u8, _: []const u8) program.Err![]const u8 {
+        return imp.failWith("stateTyped: a kernel call states nothing (state from a step)");
+    }
     /// A kernel call states nothing: a service request is made by a step.
     fn cSrv(imp: *program.Imports, _: []const u8, _: []const u8, _: []const u8) program.Err!void {
         return imp.failWith("srv: not in a check or a read (a service request is made by a step)");
@@ -4096,7 +4340,7 @@ pub const Runtime = struct {
             .ok => |x| x,
             .bad => |why| return imp.failWith(why),
         };
-        const src = q.source orelse return eventsAnswer(imp, cs.a, cs.store, query, null);
+        const src = q.source orelse return eventsAnswer(imp, cs.a, cs.store, .{ .runner = cs.rt.runner }, query, null);
         // The chain area's facts (the only source): each row read is one the call stood on
         // (door.relied, Q-D).
         const rows = (cs.store.sourceEvents(cs.a, q) catch |err| switch (err) {

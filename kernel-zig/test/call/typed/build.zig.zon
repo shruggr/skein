@@ -1,0 +1,17 @@
+.{
+    .name = .skein_typed_fixture,
+    .version = "0.1.0",
+    .fingerprint = 0xb96dd10aff72168c,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        // The local skein-sdk worktree, a path dependency as the kernel's (kernel-zig/build.zig.zon).
+        .skein_sdk = .{ .path = "../../../../../wt-skein-sdk-next" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "etc",
+        "bin",
+    },
+}

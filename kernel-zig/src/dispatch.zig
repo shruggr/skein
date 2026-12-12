@@ -77,6 +77,9 @@ pub const Row = struct {
     handler: []const u8,
     /// The kernel operation, when the handler is `kernel.<op>`.
     op: ?[]const u8,
+    /// Request types by hash: the type a request row names, `type: "<CID text of its module>"`, as
+    /// stored (null: none). Its body is mapped by that module at entry (scheduler.zig typedAdmit).
+    type: ?Value = null,
     /// The row as stored (every field, the handler's settings included).
     value: Value,
 
@@ -203,6 +206,7 @@ pub fn rowOf(v: Value) ?Row {
         .checks = checksOf(v),
         .handler = h,
         .op = op,
+        .type = if (v.get("type")) |t| (if (t == .null) null else t) else null,
         .value = v,
     };
 }
