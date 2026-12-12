@@ -43,7 +43,8 @@ the **one thing that arrived**. The method returns:
 
 This is the promise model: a step is a pure function of its inputs, and it either resolves or says
 what to continue with. A method that fails (returns an error, traps, runs out of fuel) **lands
-nothing**: no facts, no change to the fields. The thread's waiters see it as failed.
+nothing**: no facts, no change to the fields. The step is recorded as failed, the thread is over, and
+the threads waiting on it see it as failed.
 
 Everything a thread waits for is a thread: a thread the app launched, a signing thread (key work), a
 transaction's submit. A thread at rest is only data: its fields, the method that continues, and what
