@@ -31,7 +31,9 @@ A new design in place of the released line; it does not read the released stores
   `kernel/thread/<T>` hands an app the whole step (its arrival as its handler was handed it, its
   client's answer), never the kernel's own part; the SDK reads it with `sk.stepRecordOf` and walks
   from a fact to its cause with `sk.stepQuery` and `sk.threadQuery`. `kernel/unique/<hex>` and
-  `kernel/claim` state `{}`: no fact's content is the kernel's own part.
+  `kernel/claim` state `{}`: no fact's content is the kernel's own part. A delivery's stored package
+  is `{source, name, version, cid}`: it links the fact's record (a block of its own) instead of
+  keeping it inline as well; its checks and handler are still handed `{…, record}`.
 - BRC-104 sessions are the instance's facts. The handshake is the image's row `POST
   /.well-known/auth` → `kernel.session` (one step; its nonce the SHA-384 of the stored request record;
   it states `kernel/session/<hex>` `{nonce, peer, peer_nonce}`); the door admits a brc104 request only

@@ -2328,10 +2328,15 @@ test "skein next: an event checked and committed; its row's handler runs (the ch
     // (kernel-app stage 1).
     const e = (try w.store().get(a, Value.cidOf((try settledOf(w.store(), a, o.committed.admitted)).get("thread")).?)).?.get("arrival").?.get("firing").?;
     try testing.expectEqualStrings("next/ev", Value.str(e.get("name")).?);
-    // The handler wrote the firing's record (dag-cbor) to next/event/v: the package the firing names.
-    try testing.expectEqualSlices(u8, (try w.store().bytes(a, Value.cidOf(e.get("value")).?)).?, (try w.fileAt("next/event/v")).?);
-    const pkg = (try w.store().get(a, Value.cidOf(e.get("value")).?)).?;
+    // The handler wrote the firing's record (dag-cbor) to next/event/v: the package the firing names,
+    // its record read by its link (plan-ka-step-contract: the stored package links the record, `cid`,
+    // and does not keep it inline as well).
+    const kept = (try w.store().get(a, Value.cidOf(e.get("value")).?)).?;
+    try testing.expect(kept.get("record") == null);
+    const pkg = try cbor.decode(a, (try w.fileAt("next/event/v")).?);
     try testing.expectEqual(@as(i128, 7), pkg.get("record").?.get("height").?.int);
+    try testing.expectEqualSlices(u8, (try w.store().bytes(a, Value.cidOf(kept.get("cid")).?)).?, try cbor.encode(a, pkg.get("record").?));
+    for (kept.map) |x| try testing.expectEqualSlices(u8, try cbor.encode(a, x.value), try cbor.encode(a, pkg.get(x.key).?));
     // An event with no row: refused, nothing written.
     try testing.expect((try w.enter(try pingArrival(w, "other", "chain", "chain/tip"))) == .refused);
 }
@@ -6359,6 +6364,19 @@ test "a delivery from another instance: the fact arrives whole — not subscribe
     try testing.expectEqualStrings("peer", pkg.get("source").?.string);
     try testing.expectEqualSlices(u8, h1.version, Value.bytesOf(pkg.get("version")).?);
     try testing.expectEqualSlices(u8, try cbor.encode(a, h1.record), try cbor.encode(a, pkg.get("record").?));
+    // plan-ka-step-contract: the stored package links the record (`cid`), the record a block of its
+    // own, not kept inline as well — nothing stored twice; the admitting step's arrival links the
+    // package, and an app reading that step gets the package with its record.
+    const st1 = try settledOf(w.store(), a, o1.committed.admitted);
+    const pl = Value.cidOf(st1.get("arrival").?.get("firing")).?;
+    const kept = (try w.store().get(a, pl)).?;
+    try testing.expect(kept.get("record") == null);
+    try testing.expectEqualSlices(u8, h1.cid, Value.cidOf(kept.get("cid")).?);
+    try testing.expectEqual(@as(usize, 4), kept.map.len); // {source, name, version, cid}
+    const fv = (try creationArrival(a, w.store(), @intCast(Value.intOf(st1.get("tick")).?))).get("firing").?;
+    try testing.expectEqualStrings("/heard", Value.str(fv.get("name")).?);
+    try testing.expectEqualSlices(u8, try cbor.encode(a, pkg), try cbor.encode(a, fv.get("record").?));
+    try testing.expectEqualSlices(u8, pl, Value.cidOf(fv.get("id")).?);
     // The same version again: 409, nothing written.
     const tip1 = try w.tip();
     try refusedAs(try w.enter(try deliveryArrival(w, "/heard", "peer", "next/ping", h1.version, h1.record)), 409, "ERR_NOT_NEWER");
@@ -6996,6 +7014,12 @@ test "plan-ka-beef-boundary S2: a kernel.beef row written with the SDK (beefsdk)
         // No block of the store is the BEEF's bytes.
         var it = d.blocks.valueIterator();
         while (it.next()) |v| try testing.expect(!std.mem.eql(u8, v.*, sent));
+        // plan-ka-step-contract: an app reading the admitting step gets the request's body as the
+        // BEEF's bytes as sent — the same translation the handler is handed.
+        const adm = try settledOf(k.store(), a, o.committed.admitted);
+        const rq = (try creationArrival(a, k.store(), @intCast(Value.intOf(adm.get("tick")).?))).get("request").?;
+        try testing.expectEqualSlices(u8, sent, Value.bytesOf(rq.get("body")).?);
+        try testing.expectEqualStrings("/beefsdk/take", Value.str(rq.get("path")).?);
     }
 }
 

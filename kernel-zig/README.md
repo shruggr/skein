@@ -41,8 +41,9 @@ tick, thread, at, fuel, arrival, facts: [{name, id}], ended, client?, kernel}` i
 (tick, 2), …. THE STEP IS THE CONTRACT WITH THE HOST: what the host handed in — `at`, the time of the
 call that ran the step (ms: the request's or answer's arrival, a due call's own; never raised), and
 `arrival`, the step's own arrival, a one-key map linking the block it arrived as (`{request: <the
-stored request record>}`, `{firing: <a delivery's stored package>}`, `{answer: <the chain's status
-record>}`, `{image: <the image record>}`), or `{due: null}` (a due call's "continue now"), or
+stored request record>}`, `{firing: <a delivery's stored package>}` — the package `{source, name,
+version, cid}`, its `cid` linking the fact's record, a block of its own, not kept inline as well —
+`{answer: <the chain's status record>}`, `{image: <the image record>}`), or `{due: null}` (a due call's "continue now"), or
 `{continuation: [<the ending step of each thread a woken step waited for, in the wait's order>]}` —
 what it counted, `fuel` (the step's programs', by the instance's `kernel/fuel` method; 0 for a kernel
 step), and what it settles: `thread`, `facts`, `ended`, `client` (a link to the answer a request

@@ -1284,7 +1284,9 @@ pub const Runtime = struct {
         }
         // KF3: the admitting step names the package as the checks handed it back, and only that
         // record is stored; the record as received is not — `door.received` keeps its content hash.
-        const named = try store.put(a, handed orelse rec);
+        // A delivery's package links the fact's record (`cid`: a block of its own, door.blocks), so
+        // the record is not kept inline as well (deliveredRecord reads it back).
+        const named = try store.put(a, if (is_request) handed orelse rec else try packageKept(a, handed orelse rec));
         var d = cbor.MapBuilder.init(a);
         if (pkg.principal) |p| try d.put("principal", .{ .bytes = p });
         try d.put("scheme", cbor.optStr(pkg.scheme));
@@ -2527,7 +2529,7 @@ pub const Runtime = struct {
             const vc = value orelse try rt.heardStep(a, o.get("cause") orelse return rt.failf(a, "the thread's firing names no value", .{}));
             try m.put("name", cbor.string(name));
             // A step's own facts are handed as an app reads them (factView).
-            try m.put("record", if (logm.isStepName(name)) try factView(a, rt.store, if (value == null) 0 else 1, vc) else rt.store.getOpt(a, vc) orelse .null);
+            try m.put("record", if (fv.get("read") != null) try deliveredRecord(a, rt.store, vc) else if (logm.isStepName(name)) try factView(a, rt.store, if (value == null) 0 else 1, vc) else rt.store.getOpt(a, vc) orelse .null);
             // A delivery whose door proved a sender: who (a request row's delivery, doorOf).
             if (answers) if (Value.bytesOf(door.get("principal"))) |p| try m.put("sender", try senderValue(a, p, Value.str(door.get("scheme"))));
             try m.put("passed", if (answers) door.get("passed") orelse no_passed else no_passed);
@@ -2645,9 +2647,24 @@ pub const Runtime = struct {
         return out.value();
     }
 
-    /// A delivery's stored package as its handler is handed it (`pc` its link).
+    /// A delivery's package as it is stored: {source, name, version, cid} — `cid` links the fact's
+    /// record, a block of its own; nothing of it twice.
+    fn packageKept(a: std.mem.Allocator, pkg: Value) !Value {
+        if (pkg != .map) return error.BadEntry;
+        var m = cbor.MapBuilder.init(a);
+        for (pkg.map) |e| if (!std.mem.eql(u8, e.key, "record")) try m.put(e.key, e.value);
+        return m.value();
+    }
+
+    /// A delivery's stored package as its checks and handler are handed it (`pc` its link):
+    /// {source, name, version, cid, record} — the record read by `cid`.
     fn deliveredRecord(a: std.mem.Allocator, store: Store, pc: []const u8) !Value {
-        return (try store.get(a, pc)) orelse error.NotFound;
+        const p = (try store.get(a, pc)) orelse return error.NotFound;
+        const rc = Value.cidOf(p.get("cid")) orelse return error.BadEntry;
+        var m = cbor.MapBuilder.init(a);
+        for (p.map) |e| try m.put(e.key, e.value);
+        try m.put("record", (try store.get(a, rc)) orelse return error.NotFound);
+        return m.value();
     }
 
     /// A step's end's done value or failed record (`which`), read by its link.
