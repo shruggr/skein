@@ -294,7 +294,7 @@ handed on) and `id` (the stored request's ID). `arr.at` is the time in milliseco
 The thread's `done` value is the HTTP answer: `{status, type?, headers?, body}` with `body` as bytes or
 text. A thread that fails answers 500 with its error message. A done value that is not an answer
 answers 500.
-<!-- kernel-zig/src/scheduler.zig:198-233, 1508-1520 -->
+<!-- kernel-zig/src/scheduler.zig:200-237, 1556-1568 -->
 
 A request is unsigned or signed. An unsigned request is identified by its content: the same request
 sent again is the same thread and gets the same answer, and is handled once. A signed request (the
@@ -321,7 +321,7 @@ content stored is the map without `event`. It returns the content's ID.
 firing's `id`, a `facts` row's `id`, what the step stated). Nothing is copied.
 
 Facts land with the step or not at all.
-<!-- kernel-zig/src/scheduler.zig:3083-3120 -->
+<!-- kernel-zig/src/scheduler.zig:3131-3170 -->
 
 ### Looking facts up
 
@@ -385,7 +385,7 @@ A path's first part names a head: `<app>/<head>/<file path>`. The app's installe
   never under `<app>/app`. The folders are made as needed. The files land with the step.
 
 Each part of a path is at most 255 bytes, not empty, `.` or `..`, and has no NUL.
-<!-- kernel-zig/src/scheduler.zig:2937; skein-sdk lib/thread.zig:200-222 -->
+<!-- kernel-zig/src/scheduler.zig:2985; skein-sdk lib/thread.zig:200-222 -->
 
 An app reads its own `config` from its installed manifest: `app.manifestOf(c, "<app>")` (SDK module
 `app`) answers the manifest, and `.get("config")` its config.
@@ -430,11 +430,11 @@ from a check or a read cannot write either.
 granted this app the right to call that app under that name (or under `*`). The callee sees the checked
 name as `c.as`. An app asks for its names in its manifest's `calls`, and the image's install grants
 them. A call with no name needs no grant.
-<!-- kernel-zig/src/grants.zig:122-126; scheduler.zig:3300-3330 -->
+<!-- kernel-zig/src/grants.zig:122-126; scheduler.zig:3350-3380 -->
 
 Calls nest at most 8 deep. A call name is 1 to 256 bytes. A program's output (its answer, and what it
 prints) is at most 64 MiB.
-<!-- kernel-zig/src/scheduler.zig:134 MAX_CALL_DEPTH, :145 CALL_OUTPUT_LIMIT; program.zig:510
+<!-- kernel-zig/src/scheduler.zig:135 MAX_CALL_DEPTH, :146 CALL_OUTPUT_LIMIT; program.zig:511
 STEP_OUTPUT_LIMIT; grants.zig:64 MAX_NAME -->
 
 ## 9. Keys: the signing thread
@@ -493,14 +493,14 @@ An app that hands transactions to the chain asks for the service in its manifest
   draws the same; anyone holding the instance can compute them. Do not use them as secrets.
 - Fuel: a step may run 10^12 wasm instructions, a check or a read 10^10, unless the image's `defaults`
   set `fuelPerStep` or `callFuelLimit`. A step that runs out fails (`cant-do`).
-<!-- kernel-zig/src/scheduler.zig:108-131; kernel-zig/README.md:215-237 -->
+<!-- kernel-zig/src/scheduler.zig:109-132; kernel-zig/README.md:215-237 -->
 
 ## 12. Host services
 
 `sk.srv(a, service, path, record)` in a step states the fact `kernel/srv/<service>/<path>`
 `{from: <this app>, request: record}`. A host that has a service of that name acts on it; one that does
 not ignores it. There is no answer. Skein's host runs one service, `sub` (subscriptions, §5).
-<!-- skein-sdk lib/sk.zig:95-105; kernel-zig/src/scheduler.zig:3122-3135 -->
+<!-- skein-sdk lib/sk.zig:95-105; kernel-zig/src/scheduler.zig:3170-3185 -->
 
 ## 13. Building
 

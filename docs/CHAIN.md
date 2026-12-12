@@ -60,7 +60,7 @@ with the proved `txid` added. **Today the SDK's `Request` takes a body as bytes 
 on a map** (`lib/thread.zig:673-680`), so an app written with the SDK takes a BEEF with `submit` from its
 check or its handler, not with a `kernel.beef` row. The kernel's own test fixture that uses
 `kernel.beef` (`kernel-zig/test/call/txstatus`) reads its input without the SDK.
-<!-- kernel-zig/src/scheduler.zig:856-924 chainCheck -->
+<!-- kernel-zig/src/scheduler.zig:905-970 chainCheck -->
 
 ### Hearing statuses
 

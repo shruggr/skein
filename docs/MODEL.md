@@ -124,7 +124,7 @@ A **refusal** is a response the kernel renders: `{"status":"error","code":"…",
 its HTTP status. A refusal writes nothing, and it ends that arrival, just as a web request that gets a
 4xx is finished. A host fault (no answer at all: a crash, a store error) is not a refusal; the host
 tries again.
-<!-- kernel-zig/src/scheduler.zig:690-737 (door, gate, checks); dispatch.zig:301 (match) -->
+<!-- kernel-zig/src/scheduler.zig:705-755 (door, gate, checks); dispatch.zig:301 (match) -->
 
 ## The same request is the same thread
 
