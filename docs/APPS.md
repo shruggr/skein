@@ -360,11 +360,19 @@ ERR_NOT_SUBSCRIBED`), and that the version is newer than the last one this row t
 ERR_NOT_NEWER`). Then the row's checks run on it, and the handler's thread starts with
 `arr.kind.firing = {name: <route>, record: {source, name, version, cid, record}, passed, id}`.
 
-Each change is delivered once. A refusal ends that delivery; the next change is delivered when it
-happens. The kernel does not vouch that the content is really the other instance's: it is the
-delivering host's word. If the content must be trusted, put a signature in it and verify it in the
-row's check.
-<!-- plans/skein-next/plan-ka-no-cross-read.md section R and section 0 (the build under way on rt-b) -->
+A new subscription is handed the fact's latest version; after that, each change is delivered once,
+when it happens. A refusal ends that delivery; the next change is delivered when it happens. No order
+is promised: an older version arriving after a newer one was taken is refused `409`. The kernel does
+not vouch that the content is really the other instance's: it is the delivering host's word. If the
+content must be trusted, put a signature in it and verify it in the row's check.
+
+After a crash, skein's host may offer a version it already offered once more (MODEL.md,
+"Subscriptions"): a taken one is refused `409`, a refused one goes through the row's checks again.
+
+`facts` cannot read another instance: its only `source` is `"chain"` (CHAIN.md), and any other source
+is refused as a malformed query.
+<!-- kernel-zig/src/scheduler.zig:554-575, 766-825; program.zig:150-165; skein-sdk lib/sk.zig:126-138
+(skein f1f4e3e, skein-sdk a25b5ba) -->
 
 ## 6. Files
 

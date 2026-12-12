@@ -175,10 +175,18 @@ Two kinds, one idea: a fact being stated starts a thread.
   instance ever reads another instance. When the fact changes, the host hands the fact itself (its name,
   version and content) to the subscriber as an arrival. The kernel checks that the subscription is live
   and that the version is newer than the last one this row took; then the row's checks run on it, as on
-  any arrival. Each change is delivered once. A refusal ends that delivery. The kernel does **not** vouch
-  that the content is really the other instance's: it is the delivering host's word. Content that must
-  be trusted carries its own proof (a signature inside it), and the row's check verifies it.
-<!-- plans: plan-ka-no-cross-read.md section R (being built on rt-b) -->
+  any arrival. A new subscription is handed the fact's latest version; after that, each change is
+  delivered once, when it happens. Any answer from the kernel ends a delivery: a refusal is final, as a
+  web request's is. No order is promised: a version that arrives after a newer one was taken is
+  refused as not newer. The kernel does **not** vouch that the content is really the other instance's:
+  it is the delivering host's word. Content that must be trusted carries its own proof (a signature
+  inside it), and the row's check verifies it.
+
+  One caveat of skein's host: if it crashes after the kernel answered a delivery but before it recorded
+  that, it offers the same version again. A version already taken is then refused as not newer; a
+  version that was refused has the row's checks run on it again. Write checks and handlers so that
+  seeing a delivery twice is harmless.
+<!-- kernel-zig/src/scheduler.zig:554-575, 766-825 enterSub; gohost/follow/follow.go:1-55 (skein f1f4e3e) -->
 
 ## The kernel is the instance's own app
 

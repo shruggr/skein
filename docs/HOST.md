@@ -126,6 +126,19 @@ A signed client has no way today to fetch that thread's answer (README, "State o
 Every answer carries `Access-Control-Allow-*: *` headers; a browser's preflight `OPTIONS` is answered
 `204` by the host.
 
+## Subscriptions between instances
+
+The host's `sub` service (`gohost/follow`) delivers subscribed facts. Told that an instance saved a
+fact some other instance subscribes to, it reads that version and its content from the source and hands
+them to each live subscription as `{answer: {from: "sub", name: "kernel/srv/sub/<handle>/<fact>", body:
+{route, version, record}}}`. A new subscription gets the latest version. Any answer from the kernel ends
+a delivery; a host fault (no answer) is retried after a back-off. Each instance's deliveries are handed
+in one at a time, in the order queued; nothing depends on that order. After a crash between the
+kernel's answer and the service's record of it, the same version is offered again: a taken version is
+refused `409 ERR_NOT_NEWER`, a refused one has its route's checks run again. A subscription whose source
+is `chain` gets `{route}` only, and the kernel reads the chain's fact itself.
+<!-- gohost/follow/follow.go:1-55 (skein f1f4e3e) -->
+
 ## Flags
 
 Home and network:
@@ -186,7 +199,7 @@ reads, the chain's half and the writes. `kernel.Peers` is what the host answers 
   answers it: `gohost/signer` over `gohost/signerwasm`);
 - `ChainCheck`: `chain.check` (`gohost/chain` over `gohost/chainwasm`);
 - `BRC104`: signs the kernel's answers to BRC-104 requests (`gohost/auth` over `gohost/authwasm`);
-- `Source`: a read-only view of another source (the chain's records);
+- `Source`: a read-only view of the chain's records (`store.ChainSource`); the kernel asks for no other;
 - `Notify`: the kernel's log lines.
 
 A nil peer answers "this host has none": a call that needs it fails or is refused.
