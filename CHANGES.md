@@ -12,7 +12,17 @@ A new design in place of the released line; it does not read the released stores
   classes, checks, reads and calls.
 - A request's handler runs as its thread's next step; a check's pass holds at the admitting step only.
 - Key work is a signing thread through the signer app; the chain is part of the host interface.
-- Subscriptions between instances deliver the fact itself; no instance reads another.
+- Subscriptions between instances deliver the fact itself; no instance reads another. The kernel
+  passes a delivered fact in as a request to the subscriber's request row and it meets that row's
+  door: a signed request record addressed to this instance proves its sender and is admitted once;
+  anything else has no sender and gets in only at a row whose role is `anyone`. The SDK's `Firing`
+  carries `sender`.
+- The boundary translates a BEEF. A `kernel.beef` row's later checks and its handler get the BEEF's
+  exact bytes, rebuilt from the pieces the instance keeps; its `passed` entry is the chain's pass
+  (`sk.Passed.of`). A status taken is kept as links (the transaction, the chain's status record and
+  what it links, each once by the chain area's CIDs), never as the answer; the follow fact's `last`
+  links the chain's status record.
+- Store format 32.
 - One native Go host, `skein` (`gohost/`), with a host instance that makes, stops, starts and removes
   instances, and a chain instance.
 - Docs rewritten: MODEL.md, APPS.md, HOST.md (new), CHAIN.md, the README and the image READMEs.

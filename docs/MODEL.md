@@ -100,7 +100,7 @@ which handler starts. Routes come from the apps' manifests and root's own rows (
 
 - `request`: a request that may change state; its handler is a class whose thread the request starts;
 - `read`: a request that changes nothing; its handler answers at once and writes nothing;
-- `event`: a delivered fact (a subscription), not an HTTP path.
+- `event`: a chain fact the app subscribed to (CHAIN.md), not an HTTP path.
 
 When a request arrives, the kernel:
 
@@ -124,7 +124,7 @@ A **refusal** is a response the kernel renders: `{"status":"error","code":"…",
 its HTTP status. A refusal writes nothing, and it ends that arrival, just as a web request that gets a
 4xx is finished. A host fault (no answer at all: a crash, a store error) is not a refusal; the host
 tries again.
-<!-- kernel-zig/src/scheduler.zig:705-755 (door, gate, checks); dispatch.zig:301 (match) -->
+<!-- kernel-zig/src/scheduler.zig:690-798 (enterRequest, doorOf: replay, signature, row, gate); dispatch.zig:301 (match) -->
 
 ## The same request is the same thread
 
@@ -171,22 +171,25 @@ Two kinds, one idea: a fact being stated starts a thread.
 - **Inside an instance**, an app calls `on(name, class)`: each later statement of exactly that name
   starts a new thread of that class with the fact. `off` ends it. The subscription is itself a fact the
   step states.
-- **Between instances**, an app subscribes one of its `event` rows to another instance's fact. No
-  instance ever reads another instance. When the fact changes, the host hands the fact itself (its name,
-  version and content) to the subscriber as an arrival. The kernel checks that the subscription is live
-  and that the version is newer than the last one this row took; then the row's checks run on it, as on
-  any arrival. A new subscription is handed the fact's latest version; after that, each change is
-  delivered once, when it happens. Any answer from the kernel ends a delivery: a refusal is final, as a
-  web request's is. No order is promised: a version that arrives after a newer one was taken is
-  refused as not newer. The kernel does **not** vouch that the content is really the other instance's:
-  it is the delivering host's word. Content that must be trusted carries its own proof (a signature
-  inside it), and the row's check verifies it.
+- **Between instances**, an app subscribes one of its `request` rows, by its path, to another
+  instance's fact. No instance ever reads another instance. When the fact changes, the host hands the
+  fact itself (its name, version and content) to the subscriber, and the kernel passes it in as a
+  request to that row. First comes bookkeeping that proves nothing: the subscription is live (else
+  `403`) and the version is newer than the last one this row took (else `409`). Then the fact meets the
+  door a request meets. If the fact is a signed request record addressed to this instance's key, the
+  kernel verifies the signature, the signer is the sender, and that record is admitted once in this
+  instance (`409 ERR_REPLAYED` after that). Anything else has no sender. The row's role decides who
+  gets in: with no sender, only a row whose role is `anyone`, which names at least one check. Then the
+  row's checks run, and the request is admitted. A new subscription is handed the fact's latest
+  version; after that, each change is delivered once, when it happens. Any answer from the kernel ends
+  a delivery: a refusal is final, as a web request's is. No order is promised: a version that arrives
+  after a newer one was taken is refused as not newer.
 
   One caveat of skein's host: if it crashes after the kernel answered a delivery but before it recorded
   that, it offers the same version again. A version already taken is then refused as not newer; a
-  version that was refused has the row's checks run on it again. Write checks and handlers so that
+  version that was refused meets the door and the row's checks again. Write checks and handlers so that
   seeing a delivery twice is harmless.
-<!-- kernel-zig/src/scheduler.zig:554-575, 766-825 enterSub; gohost/follow/follow.go:1-55 (skein f1f4e3e) -->
+<!-- kernel-zig/src/scheduler.zig:757-884 (doorOf, enterSub); gohost/follow/follow.go:1-55 (skein 7b884db) -->
 
 ## The kernel is the instance's own app
 

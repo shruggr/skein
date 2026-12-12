@@ -46,7 +46,7 @@ A step, a check and the functions they call in-VM may submit any number of times
 same call is checked over the call's earlier halves, so it may spend what an earlier one carried. From
 a step, the half rides that step's write; from a check, it rides the admitting step's write. A step that
 submits and then fails lands nothing, in the chain neither. A read row cannot submit.
-<!-- skein-sdk lib/thread.zig Step.submit (:236-249), Passed/Submitted (:331-333) -->
+<!-- skein-sdk lib/thread.zig Step.submit (:252-265), Passed/Submitted (:339-359) -->
 
 ### `kernel.beef` as a row's check
 
@@ -55,12 +55,15 @@ the BEEF, and the check hands it to the chain exactly as `submit` does. One BEEF
 from the chain is the request's refusal (`400 ERR_BEEF` for a body that is no BEEF). Wiring faults (the
 row's app does not hold `chain`, the host has no chain) are `500 ERR_CHECK`.
 
-When it passes, the request the handler is handed carries, in place of its body, the BEEF's envelope
-with the proved `txid` added. **Today the SDK's `Request` takes a body as bytes only and fails the run
-on a map** (`lib/thread.zig:673-680`), so an app written with the SDK takes a BEEF with `submit` from its
-check or its handler, not with a `kernel.beef` row. The kernel's own test fixture that uses
-`kernel.beef` (`kernel-zig/test/call/txstatus`) reads its input without the SDK.
-<!-- kernel-zig/src/scheduler.zig:905-970 chainCheck -->
+When it passes, the checks after it and the handler get `body` = the BEEF exactly as sent. Parse it
+with the SDK's `chain` module: `chain.beef.parse(a, req.body)`. Its entry in `passed` is the chain's
+pass: `sk.Passed.of(req.passed[i])` gives `{txid, version, status}`, as `submit` answers.
+
+The instance keeps the BEEF taken apart, never whole: each transaction once, by its txid; the merkle
+nodes its BUMPs reveal, each once; and a small pointer record that links them. The bytes the checks and
+the handler get are rebuilt from those pieces each time; nothing is stored again for them.
+<!-- kernel-zig/src/scheduler.zig:1021-1083 chainCheck, :963 beefBody, :1150-1170 checkArg;
+kernel-zig/test/call/beefsdk (a check and a handler written with the SDK) -->
 
 ### Hearing statuses
 
@@ -77,7 +80,13 @@ kernel/chain/tx/<txid hex>  {txid, version, status, outputs?: {"<vout>": {state,
 
 An app hears it like any fact: `on("kernel/chain/tx/<txid hex>", "<class>")` starts a thread of that
 class on each later version. Or it looks the fact up with `facts`.
-<!-- kernel-zig/src/chain_status.zig:1-16; gohost/chain/status/status.go:1-30 -->
+
+The instance keeps a status as links, not as the answer it arrived in. Each piece is kept once, under
+the chain area's own CIDs: the transaction, the chain's status record and what that record links (for
+`mined`: the proof record, the merkle nodes, the header record and the header; a spender when the
+record names one). The follow fact's `last` links the chain's status record: an ID the app may pass
+back, not open. An app cannot today get a status's transaction or proof as bytes.
+<!-- kernel-zig/src/chain_status.zig:1-26, :272; gohost/chain/status/status.go:1-30 -->
 
 The statuses the chain gives a transaction are `pending`, `mined`, `lost` and `rejected`; an output is
 `spent` or `rolledBack`. These are the chain's own facts (`chain/tx/<txid>`, `chain/output/<txid>.<vout>`,
@@ -91,7 +100,7 @@ needs. A BUMP is taken apart into nodes (refused if it disagrees with a node alr
 one block share their nodes; a transaction's proof is rebuilt by walking down from the root by its
 position. The fact `chain/proof/<root>/<txid>` `{offset, depth, root}` says where a transaction sits
 under a root. A BUMP whose root is not our header's at that height is refused.
-<!-- skein-sdk chain/src/merkle.zig, chain/src/read.zig:187-205, chain/src/facts.zig:27, chain/src/module.zig:930 -->
+<!-- skein-sdk chain/src/merkle.zig, chain/src/read.zig:187-205, chain/src/facts.zig:27, chain/src/module.zig:940 -->
 
 ## From the host
 

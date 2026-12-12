@@ -85,8 +85,8 @@ A row says which requests reach which function. Every row has a `kind` and a `ha
   handler is a **class** of the app: the request starts a thread of it.
 - `read`: `{kind, path, prefix?, role, handler}`. A request that changes nothing. The handler is a
   **read** function and answers at once. A read row has no checks.
-- `event`: `{kind, name, checks?, handler}`. A fact delivered from another instance (§5). No role, no
-  path.
+- `event`: `{kind, name, checks?, handler}`. A chain fact the app subscribed to (§5, CHAIN.md). No
+  role, no path.
 
 `path` is the request's path (the `/@<handle>` mount, when there is one, is cut off first). An app's
 own rows have paths under `/<app>` and event names under `<app>`; an image's own rows (§14) may take
@@ -275,7 +275,8 @@ Its build files are in §13.
 ### Checks
 
 A check is handed `sk.CheckInput`: the request's `method`, `path`, `query`, `headers`, `body` and
-`sender` (null when unsigned), and the `row`; for an event row, `firing` instead. It answers:
+`sender` (null when unsigned), and the `row`. For a delivered fact (§5) it gets `firing` and `sender`
+instead of the request's fields; for an event row, `firing`. It answers:
 
 - `.{ .pass = value }`: the value (or null) is handed to the handler in `passed`, one entry per check in
   row order; or
@@ -289,12 +290,13 @@ the admitting step is written, the checks run again. Keep checks free of anythin
 
 A request row's handler is a class. Its `start` runs as the thread's first step, after the admitting
 step, with `arr.kind.request`: the same fields as the check's input plus `passed` (what the checks
-handed on) and `id` (the stored request's ID). `arr.at` is the time in milliseconds.
+handed on) and `id` (the stored request's ID). For a delivered fact it gets `arr.kind.firing` instead
+(§5). `arr.at` is the time in milliseconds.
 
 The thread's `done` value is the HTTP answer: `{status, type?, headers?, body}` with `body` as bytes or
 text. A thread that fails answers 500 with its error message. A done value that is not an answer
 answers 500.
-<!-- kernel-zig/src/scheduler.zig:200-237, 1556-1568 -->
+<!-- kernel-zig/src/scheduler.zig:200-237, 1674-1686 -->
 
 A request is unsigned or signed. An unsigned request is identified by its content: the same request
 sent again is the same thread and gets the same answer, and is handled once. A signed request (the
@@ -321,7 +323,7 @@ content stored is the map without `event`. It returns the content's ID.
 firing's `id`, a `facts` row's `id`, what the step stated). Nothing is copied.
 
 Facts land with the step or not at all.
-<!-- kernel-zig/src/scheduler.zig:3131-3170 -->
+<!-- kernel-zig/src/scheduler.zig:3256-3295 -->
 
 ### Looking facts up
 
@@ -334,7 +336,7 @@ Facts land with the step or not at all.
 
 It answers rows `[{name, version: {tick, i}, record, id}]`, newest last. In a step, the facts the step
 stated so far are included. Every fact a step or check looks up is part of what its write is held to.
-<!-- skein-sdk lib/thread.zig:192-199 -->
+<!-- skein-sdk lib/thread.zig:199-206 -->
 
 Today an app may look up any fact of its own instance, including `kernel/…` names and other apps'
 facts. Whether that stays is open (README, "State of things").
@@ -345,34 +347,50 @@ facts. Whether that stays is open (README, "State of things").
 `class` (one of this app's classes) with `arr.kind.firing = {name, record, id}`. `sk.off(name, class)`
 ends it. The subscription lands with the step. Any fact of the instance may be named, `kernel/…` ones
 included: this is how an app hears a transaction's status (§10).
-<!-- skein-sdk lib/sk.zig:139-154 -->
+<!-- skein-sdk lib/sk.zig:151-165 -->
 
 ### Subscribing to another instance's fact
 
-An app subscribes one of its event rows to a fact of another instance with
-`sk.subscribe(a, source, fact, route)` in a step: `source` the other instance's handle, `fact` the
-fact's full name, `route` the name of the app's event row. It is a request to the host's service `sub`
-(§12); `sk.unsubscribe` with the same arguments ends it.
+An app follows a fact of another instance with `sk.subscribe(a, source, fact, route)` in a step:
+`source` the other instance's handle, `fact` the fact's full name, `route` the path of one of the app's
+`request` rows. It is a request to the host's service `sub` (§12); `sk.unsubscribe` with the same
+arguments ends it.
 
 When the fact changes, the host hands the subscriber the fact itself: its name, version and content.
-The kernel checks that the row exists (`404`), that the subscription is live (`403
-ERR_NOT_SUBSCRIBED`), and that the version is newer than the last one this row took (`409
-ERR_NOT_NEWER`). Then the row's checks run on it, and the handler's thread starts with
-`arr.kind.firing = {name: <route>, record: {source, name, version, cid, record}, passed, id}`.
+The kernel passes it in as a request to the row at `route`, and it is accepted or refused as a request
+is:
+
+1. the row: the `request` row that path matches (§2), else `404`;
+2. bookkeeping that proves nothing about the fact: the subscription is live, else `403
+   ERR_NOT_SUBSCRIBED`; the version is newer than the last one this row took, else `409
+   ERR_NOT_NEWER`;
+3. the door: if the fact is a signed request record, the kernel verifies its signature as it verifies a
+   request's (a `signed` record must be addressed to this instance's key, else `401`), and the signer is
+   the sender; that record is admitted once in this instance, and `409 ERR_REPLAYED` after that. Any
+   other fact has no sender;
+4. the row's role: `anyone` takes a fact with no sender, and such a row names at least one check, as
+   every `anyone` request row does; any other role needs a sender who holds it (`401` with no sender,
+   `403` when the sender does not hold it);
+5. the row's checks, each handed `in.firing = {name: <route>, record: {source, name, version, cid,
+   record}, sender}` and `in.sender`;
+6. admitted: the handler's thread starts with `arr.kind.firing`, the same `name`, `record` and `sender`,
+   plus `passed` and `id`.
 
 A new subscription is handed the fact's latest version; after that, each change is delivered once,
-when it happens. A refusal ends that delivery; the next change is delivered when it happens. No order
-is promised: an older version arriving after a newer one was taken is refused `409`. The kernel does
-not vouch that the content is really the other instance's: it is the delivering host's word. If the
-content must be trusted, put a signature in it and verify it in the row's check.
+when it happens. Every answered refusal ends that delivery; the next change is delivered when it
+happens. No order is promised: an older version arriving after a newer one was taken is refused `409`.
 
 After a crash, skein's host may offer a version it already offered once more (MODEL.md,
-"Subscriptions"): a taken one is refused `409`, a refused one goes through the row's checks again.
+"Subscriptions"): a taken one is refused `409`, a refused one meets the door and the row's checks again.
+
+A subscription to a chain fact (`source` `"chain"`) is to an `event` row instead, named by `route`; its
+checks get `in.firing = {name, record}` and no door applies (CHAIN.md, "Subject to change").
 
 `facts` cannot read another instance: its only `source` is `"chain"` (CHAIN.md), and any other source
 is refused as a malformed query.
-<!-- kernel-zig/src/scheduler.zig:554-575, 766-825; program.zig:150-165; skein-sdk lib/sk.zig:126-138
-(skein f1f4e3e, skein-sdk a25b5ba) -->
+<!-- kernel-zig/src/scheduler.zig:757-884 (doorOf, enterSub), :1150-1170 (checkArg), :2386-2398
+(the firing); program.zig:150-165; skein-sdk lib/thread.zig Firing, checkInputOf; lib/sk.zig subscribe
+(skein 7b884db, skein-sdk a14d9db) -->
 
 ## 6. Files
 
@@ -385,7 +403,7 @@ A path's first part names a head: `<app>/<head>/<file path>`. The app's installe
   never under `<app>/app`. The folders are made as needed. The files land with the step.
 
 Each part of a path is at most 255 bytes, not empty, `.` or `..`, and has no NUL.
-<!-- kernel-zig/src/scheduler.zig:2985; skein-sdk lib/thread.zig:200-222 -->
+<!-- kernel-zig/src/scheduler.zig:3109; skein-sdk lib/thread.zig:207-229 -->
 
 An app reads its own `config` from its installed manifest: `app.manifestOf(c, "<app>")` (SDK module
 `app`) answers the manifest, and `.get("config")` its config.
@@ -414,7 +432,7 @@ The launched thread's `start` runs as its own step after this step's write lands
 `F` are a Zig struct carried from method to method; the SDK encodes them as dag-cbor (booleans,
 integers, byte slices, arrays, optionals, structs, enums, tagged unions, `sk.ThreadId`, `cbor.Value`).
 They start zeroed.
-<!-- skein-sdk lib/thread.zig:150-170, 252-284; lib/fields.zig:1-17 -->
+<!-- skein-sdk lib/thread.zig:157-177, 259-291; lib/fields.zig:1-17 -->
 
 A request thread may wait too: its client gets the answer when the thread is done. Skein's host holds
 the client for up to `-answer-wait` (30 s by default); after that the client gets `202` with the thread's
@@ -430,7 +448,7 @@ from a check or a read cannot write either.
 granted this app the right to call that app under that name (or under `*`). The callee sees the checked
 name as `c.as`. An app asks for its names in its manifest's `calls`, and the image's install grants
 them. A call with no name needs no grant.
-<!-- kernel-zig/src/grants.zig:122-126; scheduler.zig:3350-3380 -->
+<!-- kernel-zig/src/grants.zig:122-126; scheduler.zig:3475-3505 -->
 
 Calls nest at most 8 deep. A call name is 1 to 256 bytes. A program's output (its answer, and what it
 prints) is at most 64 MiB.
@@ -480,6 +498,11 @@ An app that hands transactions to the chain asks for the service in its manifest
 
 - `c.submit(beef)` in a step, a check or a call: `.pass = {txid, version, status}` or `.refused`. What
   the chain would record lands with the step (a check's: with the admitting step), or not at all.
+- Or name the kernel's check `kernel.beef` in a request row's `checks`: the request's body is the BEEF.
+  The checks after it and the handler get `body` as the BEEF's exact bytes; parse them with the SDK's
+  `chain` module (`chain.beef.parse`). Its entry in `passed` is the chain's pass:
+  `sk.Passed.of(req.passed[i])` gives `{txid, version, status}`.
+<!-- kernel-zig/test/call/beefsdk (an SDK app on such a row); skein-sdk lib/thread.zig Passed.of -->
 - After a pass, the instance follows the transaction: `kernel/chain/tx/<txid hex>` is stated now and
   again for each later status. `sk.on("kernel/chain/tx/<txid hex>", "<class>")` starts a thread on each.
 
@@ -500,7 +523,7 @@ An app that hands transactions to the chain asks for the service in its manifest
 `sk.srv(a, service, path, record)` in a step states the fact `kernel/srv/<service>/<path>`
 `{from: <this app>, request: record}`. A host that has a service of that name acts on it; one that does
 not ignores it. There is no answer. Skein's host runs one service, `sub` (subscriptions, §5).
-<!-- skein-sdk lib/sk.zig:95-105; kernel-zig/src/scheduler.zig:3170-3185 -->
+<!-- skein-sdk lib/sk.zig:95-105; kernel-zig/src/scheduler.zig:3295-3310 -->
 
 ## 13. Building
 
@@ -570,7 +593,8 @@ zig build test    # the native tests
 
 `.wallet = false, .chain = false` leaves the SDK's wallet and chain modules out of the build. An app that
 signs adds the SDK module `signer` to its imports (and `brc100` comes with it); one that serves files
-adds `files`; one that reads its config adds `app`.
+adds `files`; one that reads its config adds `app`; one that parses a BEEF drops `.chain = false` and
+adds `chain`.
 
 ## 14. The image, and running the app
 

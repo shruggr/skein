@@ -131,13 +131,16 @@ Every answer carries `Access-Control-Allow-*: *` headers; a browser's preflight 
 The host's `sub` service (`gohost/follow`) delivers subscribed facts. Told that an instance saved a
 fact some other instance subscribes to, it reads that version and its content from the source and hands
 them to each live subscription as `{answer: {from: "sub", name: "kernel/srv/sub/<handle>/<fact>", body:
-{route, version, record}}}`. A new subscription gets the latest version. Any answer from the kernel ends
+{route, version, record}}}`; the kernel passes the fact in as a request to the subscriber's row at
+`route` and accepts or refuses it as it would a request (APPS.md §5). A new subscription gets the latest
+version. Any answer from the kernel ends
 a delivery; a host fault (no answer) is retried after a back-off. Each instance's deliveries are handed
 in one at a time, in the order queued; nothing depends on that order. After a crash between the
 kernel's answer and the service's record of it, the same version is offered again: a taken version is
-refused `409 ERR_NOT_NEWER`, a refused one has its route's checks run again. A subscription whose source
-is `chain` gets `{route}` only, and the kernel reads the chain's fact itself.
-<!-- gohost/follow/follow.go:1-55 (skein f1f4e3e) -->
+refused `409 ERR_NOT_NEWER`, a refused one meets the door and its row's checks again. A subscription
+whose source is `chain` gets `{route}` only, an event row's name, and the kernel reads the chain's fact
+itself.
+<!-- gohost/follow/follow.go:1-55; kernel-zig/src/scheduler.zig:800-884 enterSub (skein 7b884db) -->
 
 ## Flags
 
