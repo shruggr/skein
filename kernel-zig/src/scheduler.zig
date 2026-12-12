@@ -802,8 +802,8 @@ pub const Runtime = struct {
     const Handed = struct { bytes: []const u8, object: Value, ids: []const []const u8 };
 
     /// HYDRATE a stored form for a hand-out with the type `ty`: its object and ids. The module's fault
-    /// is error.TypeFault (`last_error` its text); a block it links not held, error.BlockNotHeld
-    /// (the host's fault). No runner (a read with none): error.TypeFault.
+    /// is error.TypeFault (`last_error` its text); a failure while a block it links was not held,
+    /// error.BlockNotHeld (the host's fault). No runner (a read with none): error.TypeFault.
     fn handOut(a: std.mem.Allocator, store: Store, hyd: ?Hyd, ty: []const u8, stored: Value) !Handed {
         const h = hyd orelse {
             last_error = try std.fmt.allocPrint(a, "type {s}: no runner to hydrate with", .{typesm.nameOf(a, ty)});
@@ -2967,8 +2967,8 @@ pub const Runtime = struct {
         /// Request types by hash: the typed facts it stated (`stateTyped`), each its position and
         /// type — its kernel part's `types`.
         types: std.ArrayListUnmanaged(TypedFact) = .empty,
-        /// A block a typed fact's stored form links was not held when a read hydrated it: the
-        /// host's fault (error.BlockNotHeld) — the step does not end, nothing is written.
+        /// A read's hydrate of a typed fact failed while a block its stored form links was not held:
+        /// the host's fault (error.BlockNotHeld) — the step does not end, nothing is written.
         block_fault: bool = false,
     };
 

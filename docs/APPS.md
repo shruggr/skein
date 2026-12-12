@@ -326,7 +326,9 @@ from them, with the body resolved (an **object**) and the IDs it resolved. On su
 1. Before the checks, the kernel maps the request's body with the type. A body the type cannot map is
    refused with the type's own status, code and description. Then it hydrates what `map` answered:
    the bytes must be the body exactly, else the request is refused 500 `ERR_CHECK` naming the type
-   ("the stored form does not give the body back"), as for any other fault of the module.
+   ("the stored form does not give the body back"), as for any other fault of the module. A stored
+   form may link a hash that names no block (a BUMP's sibling hash): such a link is not handed to
+   `hydrate`, and is no fault by itself.
 2. The stored request holds the stored form as its body; its blocks are stored with the admitting
    step, and the door names the type.
 3. The checks and the handler are handed the object as `body`, and `ids`. A step can state any of
@@ -467,6 +469,7 @@ is:
 A new subscription is handed the fact's latest version; after that, each change is delivered once,
 when it happens. Every answered refusal ends that delivery; the next change is delivered when it
 happens. No order is promised: an older version arriving after a newer one was taken is refused `409`.
+A typed fact delivered to another instance is handed as its stored form, not hydrated.
 
 After a crash, skein's host may offer a version it already offered once more (MODEL.md,
 "Subscriptions"): a taken one is refused `409`, a refused one meets the door and the row's checks again.

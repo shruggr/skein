@@ -101,7 +101,8 @@ row names the BEEF type (the SDK's `beef.wasm`; a row that names none: 500 ERR_C
 map stores the BEEF's envelope where the body was, with the pointer record, the transactions and the
 BUMPs' merkle nodes as blocks; kernel.beef hands the chain the request's BEEF object and only
 verifies and follows; a check after it and the handler are handed the BEEF object (the type's
-hydrate, rebuilt from the blocks the instance keeps; a block not held: the host's fault, nothing
+hydrate, rebuilt from the blocks the instance keeps; a hydrate that fails while a linked block is
+not held: the host's fault, nothing
 written), and kernel.beef's `passed` entry is the chain's pass `{txid, version, status}`. That step states the
 FOLLOW FACT `kernel/chain/tx/<txid hex>` `{txid, version, status}` when the instance does not follow
 the transaction yet. The host's chain status service hands each follower the chain's status as the

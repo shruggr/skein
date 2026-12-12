@@ -13,7 +13,9 @@
 //! Each run has its own meter (the instance's `callFuelLimit`, as a check's), never part of a step's
 //! recorded fuel. `admit` maps a body and checks that hydrating what it answered gives the body back
 //! byte for byte; `hydrate` resolves a stored form for a hand-out — the blocks it links read from the
-//! ones handed first, then the store.
+//! ones handed first, then the store. A stored form may link a hash that names no block the instance
+//! holds (a BUMP's sibling hash, a txid-only entry's transaction): such a link is not handed, and is
+//! no fault by itself. What the kernel checks is each block's hash against its CID and the round trip.
 const std = @import("std");
 const cbor = @import("cbor");
 const cidm = @import("cid");
@@ -55,8 +57,9 @@ pub const Hydrated = union(enum) {
     fault: []const u8,
 };
 
-/// A block a stored form links that neither the handed blocks nor the store hold: the host's fault
-/// (nothing is written; the call fails), as a BEEF block not held.
+/// A hand-out whose hydrate failed while a block the stored form links was not held: the host's
+/// fault (nothing is written; the call fails). With every linked block held, the failure is the
+/// module's (Hydrated.fault).
 pub const Error = error{BlockNotHeld};
 
 /// The type's name as text, for a fault.
@@ -69,8 +72,8 @@ fn faultf(a: std.mem.Allocator, type_cid: []const u8, comptime f: []const u8, ar
 }
 
 /// MAP, then the round trip (`admit` of a request's body, a typed fact's bytes): the map's answer,
-/// each block's bytes hashed against its CID, then hydrate over the blocks the stored form links;
-/// the bytes it gives must be `body` byte for byte. `headers`: the request's (null: a typed fact's,
+/// each block's bytes hashed against its CID, then hydrate over the blocks the stored form links that
+/// are there (the map's, then the store's); the bytes it gives must be `body` byte for byte. `headers`: the request's (null: a typed fact's,
 /// none).
 pub fn admit(c: Ctx, a: std.mem.Allocator, type_cid: []const u8, body: []const u8, headers: ?Value) !Admitted {
     var in = cbor.MapBuilder.init(a);
@@ -97,10 +100,8 @@ pub fn admit(c: Ctx, a: std.mem.Allocator, type_cid: []const u8, body: []const u
             try blocks.put(a, bc, bb);
         }
     };
-    const h = switch (hydrate(c, a, type_cid, stored, &blocks) catch |err| switch (err) {
-        error.BlockNotHeld => return .{ .fault = try faultf(a, type_cid, "map: the stored form links a block it does not give", .{}) },
-        else => return err,
-    }) {
+    var missing = false;
+    const h = switch (try hydrateOver(c, a, type_cid, stored, &blocks, &missing)) {
         .fault => |f| return .{ .fault = f },
         .ok => |x| x,
     };
@@ -108,11 +109,21 @@ pub fn admit(c: Ctx, a: std.mem.Allocator, type_cid: []const u8, body: []const u
     return .{ .ok = .{ .stored = stored, .blocks = blocks, .object = h.object, .ids = h.ids } };
 }
 
-/// HYDRATE a stored form: the blocks it links — and theirs, through every dag-cbor block — read
-/// from `local` first, then the store, handed with it in the order first linked.
+/// HYDRATE a stored form for a hand-out (hydrateOver). A failure (the module's fault) while a block
+/// the stored form links was not held: error.BlockNotHeld, the host's fault.
 pub fn hydrate(c: Ctx, a: std.mem.Allocator, type_cid: []const u8, stored: Value, local: ?*const Blocks) !Hydrated {
+    var missing = false;
+    const h = try hydrateOver(c, a, type_cid, stored, local, &missing);
+    if (h == .fault and missing) return error.BlockNotHeld;
+    return h;
+}
+
+/// The module's hydrate of a stored form: the blocks it links that are there — and theirs, through
+/// every dag-cbor block — read from `local` first, then the store, handed with it in the order first
+/// linked. `missing`: set when a link names no block held.
+fn hydrateOver(c: Ctx, a: std.mem.Allocator, type_cid: []const u8, stored: Value, local: ?*const Blocks, missing: *bool) !Hydrated {
     var got: Blocks = .empty;
-    try gather(c.store, a, stored, local, &got);
+    try gather(c.store, a, stored, local, &got, missing);
     const bs = try a.alloc(Value, got.count());
     var it = got.iterator();
     var k: usize = 0;
@@ -144,20 +155,24 @@ pub fn hydrate(c: Ctx, a: std.mem.Allocator, type_cid: []const u8, stored: Value
     return .{ .ok = .{ .bytes = bytes, .object = object, .ids = ids } };
 }
 
-/// The blocks `v` links, and theirs through every dag-cbor block, each once.
-fn gather(store: Store, a: std.mem.Allocator, v: Value, local: ?*const Blocks, got: *Blocks) !void {
+/// The blocks `v` links that are there, and theirs through every dag-cbor block, each once; a link
+/// with no block is not handed (`missing` set).
+fn gather(store: Store, a: std.mem.Allocator, v: Value, local: ?*const Blocks, got: *Blocks, missing: *bool) !void {
     switch (v) {
         .cid => |l| {
             if (got.contains(l)) return;
             const b: []const u8 = blk: {
                 if (local) |x| if (x.get(l)) |bytes| break :blk bytes;
-                break :blk (try store.bytes(a, l)) orelse return error.BlockNotHeld;
+                break :blk (try store.bytes(a, l)) orelse {
+                    missing.* = true;
+                    return;
+                };
             };
             try got.put(a, l, b);
-            if (cidm.codecOf(l) == cidm.DAG_CBOR) try gather(store, a, cbor.decode(a, b) catch return, local, got);
+            if (cidm.codecOf(l) == cidm.DAG_CBOR) try gather(store, a, cbor.decode(a, b) catch return, local, got, missing);
         },
-        .array => |xs| for (xs) |x| try gather(store, a, x, local, got),
-        .map => |es| for (es) |e| try gather(store, a, e.value, local, got),
+        .array => |xs| for (xs) |x| try gather(store, a, x, local, got, missing),
+        .map => |es| for (es) |e| try gather(store, a, e.value, local, got, missing),
         else => {},
     }
 }

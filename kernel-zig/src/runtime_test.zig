@@ -540,6 +540,9 @@ const ChainHost = struct {
     /// `chain.drop` calls (plan-ka-chain 8, M-15: a failed step's chain calls), counted; each drops
     /// `half`.
     drops: usize = 0,
+    /// Block 1 as a block of two transactions: this leaf at offset 0 (a transaction not ours, whose
+    /// bytes nobody has) and `fund` at offset 1 — the BUMP names a sibling hash. null: `fund` alone.
+    sibling: ?[32]u8 = null,
 
     const CV = chain_methods.cv.Value;
     const CE = chain_methods.cv.Entry;
@@ -586,11 +589,27 @@ const ChainHost = struct {
         return txRaw(c.al(), &.{c.fund_txid}, &.{i}, &.{1_000}, @intCast(0x40 + i));
     }
 
+    /// Block 1's merkle root: `fund`'s txid alone, or the parent of `sibling` and it.
+    fn fundRoot(c: *const ChainHost) [32]u8 {
+        const s = c.sibling orelse return c.fund_txid;
+        var one: [32]u8 = undefined;
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(&s);
+        h.update(&c.fund_txid);
+        h.final(&one);
+        var root: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(&one, &root, .{});
+        return root;
+    }
+
     /// A BEEF (V1) of `fund` with its BUMP and the spend of output i.
     fn beef(c: *ChainHost, i: u32) ![]const u8 {
         const a = c.al();
         const PE = std.meta.Elem(std.meta.Elem(@FieldType(bsvz.spv.MerklePath, "path")));
-        const lv = try a.dupe(PE, &.{.{ .offset = 0, .hash = .{ .bytes = c.fund_txid }, .txid = true }});
+        const lv = if (c.sibling) |sib|
+            try a.dupe(PE, &.{ .{ .offset = 0, .hash = .{ .bytes = sib } }, .{ .offset = 1, .hash = .{ .bytes = c.fund_txid }, .txid = true } })
+        else
+            try a.dupe(PE, &.{.{ .offset = 0, .hash = .{ .bytes = c.fund_txid }, .txid = true }});
         const bumps = try a.dupe(bsvz.spv.MerklePath, &.{.{ .block_height = 1, .path = try a.dupe([]PE, &.{lv}) }});
         const sp = try c.spend(i);
         const entries = try a.dupe(chainlib.beef.Entry, &.{
@@ -617,13 +636,14 @@ const ChainHost = struct {
         const v: CV = if (std.mem.eql(u8, op, "header")) blk: {
             const ht = q.get("height") orelse return .{ .failed = "no height" };
             if (ht != .uint or ht.uint > 1) break :blk .null;
-            // Block 0 is regtest's genesis (its hash names the network); block 1 holds `fund` alone.
+            // Block 0 is regtest's genesis (its hash names the network); block 1 holds `fund` (alone,
+            // or after `sibling`).
             const g = chainlib.chain.Network.regtest.genesis();
             const g_hash = chainlib.header.hash(&g);
             const g_root = (try chainlib.header.Header.parse(&g)).merkle_root;
             const h = try a.dupe(CE, &.{
                 .{ .key = "hash", .value = .{ .bytes = try a.dupe(u8, if (ht.uint == 0) &g_hash else &HASH1) } },
-                .{ .key = "root", .value = .{ .bytes = try a.dupe(u8, if (ht.uint == 0) &g_root else &c.fund_txid) } },
+                .{ .key = "root", .value = .{ .bytes = try a.dupe(u8, if (ht.uint == 0) &g_root else &c.fundRoot()) } },
                 .{ .key = "time", .value = .{ .uint = if (ht.uint == 0) 1296688602 else 1_700_000_000 } },
                 .{ .key = "bits", .value = .{ .uint = 0x207fffff } },
             });
@@ -7146,6 +7166,45 @@ test "the BEEF on the type mechanism: a kernel.beef row of the BEEF type written
     try testing.expectEqual(@as(i128, 400), r.refused.status);
     try testing.expectEqualStrings("ERR_BEEF", r.refused.code.?);
     try testing.expectEqualStrings(chainlib.record.NOT_CANONICAL, r.refused.reason);
+}
+
+test "the BEEF on the type mechanism: a BEEF whose BUMP is of a block of two transactions — its pointer record links the sibling's hash, a block nobody holds — is admitted (the type's round trip over the blocks that are there), its handler handed the object, and the admitting step hydrated later from what the instance holds" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = try Kern.fresh();
+    var d = Mem.init(testing.allocator);
+    defer d.deinit();
+    try bootBeefSdk(a, run, &d);
+    var svc = try ChainHost.init(testing.allocator);
+    defer svc.deinit();
+    svc.sibling = [_]u8{0x5a} ** 32;
+    var k = try Kern.chained(run, a, &d, &svc);
+    defer k.close();
+    const sent = try svc.beef(0);
+    const taken = (try chainlib.record.take(a, sent)).ok.stored;
+    const sibling = chainlib.store.hashCid(.tx, svc.sibling.?);
+    // The sibling's hash is a link of the pointer record, and no block: neither the type's map gives
+    // it nor does the instance hold it.
+    const ptr = try chainlib.cbor.decode(a, for (taken.blocks) |b| {
+        if (std.mem.eql(u8, b.cid, taken.pointer)) break b.bytes;
+    } else return error.TestUnexpectedResult);
+    const leaf0 = ptr.get("bumps").?.array[0].get("levels").?.array[0].array[0];
+    try testing.expectEqualSlices(u8, &sibling, leaf0.getCid("hash").?);
+    for (taken.blocks) |b| try testing.expect(!std.mem.eql(u8, b.cid, &sibling));
+    const c = try k.enter(try reqIn(a, try plain(a, "/beefsdk/take", sent), 0, try stamp(a, 1)));
+    const o = try commitDue(k.host(), c.ready);
+    try testing.expectEqualStrings("finished", o.committed.state);
+    try testing.expect(!try k.store().has(&sibling));
+    // The handler was handed the object: its wire is the bytes sent; the chain passed it.
+    const b = try bodyOf(a, o.committed.answer);
+    const sha = sha256Of(sent);
+    try testing.expectEqualSlices(u8, &sha, Value.bytesOf(b.get("sha256")).?);
+    try testing.expectEqualStrings("pending", Value.str(b.get("status")).?);
+    // Read later, the admitting step hydrates from what the instance holds (the sibling not among it).
+    const adm = try settledOf(k.store(), a, o.committed.admitted);
+    const rq = (try creationArrivalWith(a, k.store(), .{ .runner = run }, @intCast(Value.intOf(adm.get("tick")).?))).get("request").?;
+    try testing.expectEqualSlices(u8, sent, try chainlib.record.wireOfObject(a, try chainlib.cbor.decode(a, try cbor.encode(a, rq.get("body").?))));
 }
 
 /// A V1 BEEF re-encoded with its BUMP count as a non-minimal varint (0xfd + two bytes): the same BEEF,

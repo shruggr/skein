@@ -242,7 +242,8 @@ Two kinds, one idea: a fact being stated starts a thread.
   row's checks run, and the request is admitted. A new subscription is handed the fact's latest
   version; after that, each change is delivered once, when it happens. Any answer from the kernel ends
   a delivery: a refusal is final, as a web request's is. No order is promised: a version that arrives
-  after a newer one was taken is refused as not newer.
+  after a newer one was taken is refused as not newer. A typed fact delivered to another instance is
+  handed as its stored form, not hydrated.
 
   One caveat of skein's host: if it crashes after the kernel answered a delivery but before it recorded
   that, it offers the same version again. A version already taken is then refused as not newer; a
