@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-
-	"github.com/ipfs/go-cid"
 )
 
 // dropped: answer headers the host does not pass from a kernel answer: the framing and connection
@@ -79,13 +77,6 @@ type errorBody struct {
 	Description string `json:"description"`
 }
 
-// acceptedBody: 202 — committed, the answer not known here yet.
-type acceptedBody struct {
-	Status      string `json:"status"`
-	Description string `json:"description"`
-	Thread      string `json:"thread,omitempty"`
-}
-
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	b, _ := json.Marshal(v)
 	w.Header().Set("Content-Type", "application/json")
@@ -98,11 +89,3 @@ func writeError(w http.ResponseWriter, status int, code, desc string) {
 }
 
 func writeHostError(w http.ResponseWriter, e *hostError) { writeError(w, e.status, e.code, e.desc) }
-
-func writeAccepted(w http.ResponseWriter, desc string, thread cid.Cid) {
-	b := acceptedBody{Status: "accepted", Description: desc}
-	if thread.Defined() {
-		b.Thread = thread.String()
-	}
-	writeJSON(w, http.StatusAccepted, b)
-}

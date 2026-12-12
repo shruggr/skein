@@ -5,15 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
-	"github.com/ipfs/go-cid"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
+	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/pool"
 	"github.com/shruggr/skein/gohost/store"
 	"github.com/shruggr/skein/gohost/testsupport/chaintest"
@@ -89,32 +91,86 @@ func TestReadAndAnswer(t *testing.T) {
 	})
 }
 
-// A request whose thread does not end within answerWait is answered 202 accepted, naming its thread,
-// and its waiter let go; the host goes on. (Since kernel-app stage 8 nothing waits for an answer from
-// outside: the request waits on a thread that is never due, stillApp.)
+// 7.3-9 THE WAIT AT 0 (the default): no limit of the host's. A request whose thread ends long after
+// the request timeout (here 500 ms: the server's ReadTimeout, and WriteTimeout 500 ms + WriteMargin)
+// is answered when its thread ends — its write given WriteMargin from then. The thread waits on a
+// signing thread whose one step is held at its wallet frame, released after 11.5 s.
+func TestAnswerWaitNone(t *testing.T) {
+	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
+		seen := newSignSeen()
+		v := newEnv(t, seen.backend(b), opt{reqTimeout: 500 * time.Millisecond})
+		v.waitApp("sg")
+		reached, release := seen.hold(waitFrame)
+		defer release()
+		got := make(chan reply, 1)
+		start := time.Now()
+		// One connection, never reused (so net/http resends nothing on a connection the server cut).
+		hc := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+		go func() {
+			resp, err := hc.Post(v.base+"/@sg/fieldsrun-sign", "application/octet-stream", bytes.NewReader(waitFrame))
+			if err != nil {
+				got <- reply{status: -1, body: []byte(err.Error())}
+				return
+			}
+			defer resp.Body.Close()
+			b, err := io.ReadAll(resp.Body)
+			if err != nil {
+				got <- reply{status: -1, body: []byte(err.Error())}
+				return
+			}
+			got <- reply{resp.StatusCode, resp.Header, b}
+		}()
+		select {
+		case <-reached:
+		case <-time.After(15 * time.Second):
+			t.Fatal("the signing step was not reached")
+		}
+		held := 500*time.Millisecond + front.WriteMargin + time.Second
+		select {
+		case r := <-got:
+			t.Fatalf("answered while the thread waits: %s", r)
+		case <-time.After(time.Until(start.Add(held))):
+		}
+		release()
+		select {
+		case r := <-got:
+			waited(t, r)
+		case <-time.After(15 * time.Second):
+			t.Fatal("the request was not answered when its thread ended")
+		}
+		if v.h.Front().Waiting() != 0 {
+			t.Fatalf("a waiter left: %d", v.h.Front().Waiting())
+		}
+	})
+}
+
+// 7.3-9 A SET WAIT: a request whose thread does not end within -answer-wait is answered 504
+// ERR_TIMEOUT, plain — a signed request's too (no x-bsv-auth-* header) — and its waiter let go; its
+// thread is recorded and goes on; the host goes on. (Nothing waits for an answer from outside since
+// kernel-app stage 8: the request waits on a thread that is never due, stillApp.)
 func TestAnswerTimeout(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
 		v := newEnv(t, b, opt{answerWait: 300 * time.Millisecond})
 		v.app("app", true)
 		still := v.stillApp("sg")
 		start := time.Now()
+		tip := v.tipOf("sg")
 		r := v.post("/@sg/awaitthread", still)
-		if r.status != 202 || time.Since(start) < 300*time.Millisecond {
+		if time.Since(start) < 300*time.Millisecond {
 			t.Fatalf("%s after %v", r, time.Since(start))
 		}
-		var acc map[string]any
-		if err := json.Unmarshal(r.body, &acc); err != nil || acc["status"] != "accepted" || acc["thread"] == "" || acc["thread"] == nil || acc["entry"] != nil {
-			t.Fatalf("%s %+v", r, acc)
+		wantErr(t, r, 504, "ERR_TIMEOUT")
+		if v.tipOf("sg") == tip {
+			t.Fatal("the request was not recorded")
 		}
 		if v.h.Front().Waiting() != 0 {
 			t.Fatalf("a waiter left: %d", v.h.Front().Waiting())
 		}
-		th, err := cid.Decode(acc["thread"].(string))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if a := v.answerOf("sg", th); a["answer"] != nil {
-			t.Fatalf("the request's thread: %v", a)
+		c := v.client()
+		sr := c.fetch(t, "POST", v.at("sg", "/awaitthread"), "application/octet-stream", still)
+		wantErr(t, sr, 504, "ERR_TIMEOUT")
+		if signedReply(sr) {
+			t.Fatalf("the timeout to a signed request is signed: %v", sr.header)
 		}
 		if r := v.post("/@app/ping", nil); r.status != 200 {
 			t.Fatal(r)

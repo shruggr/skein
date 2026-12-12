@@ -12,9 +12,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shruggr/skein/gohost/broadcast"
 	"github.com/shruggr/skein/gohost/chain"
+	"github.com/shruggr/skein/gohost/front"
 	"github.com/shruggr/skein/gohost/keys"
 )
 
@@ -304,5 +306,26 @@ func TestOriginFlags(t *testing.T) {
 	}
 	if o, i := parse("-origin", "https://a", "-instance-origin", "https://b"); o != "https://a" || i != "https://b" {
 		t.Fatalf("the flags over the variables: %q %q", o, i)
+	}
+}
+
+// The wait (C-3): -answer-wait defaults to 0, no limit; a set value is the host's; -request-timeout
+// is the request up to the commit.
+func TestAnswerWaitFlag(t *testing.T) {
+	parse := func(args ...string) (time.Duration, time.Duration) {
+		fl := flag.NewFlagSet("run", flag.ContinueOnError)
+		fl.SetOutput(io.Discard)
+		r := Register(fl, t.TempDir())
+		if err := fl.Parse(append([]string{"-network", "regtest"}, args...)); err != nil {
+			t.Fatal(err)
+		}
+		c := r.Config(slog.New(slog.NewTextHandler(io.Discard, nil)))
+		return c.AnswerWait, c.RequestTimeout
+	}
+	if w, rt := parse(); w != 0 || rt != front.DefaultRequestTimeout {
+		t.Fatalf("defaults: -answer-wait %v, -request-timeout %v", w, rt)
+	}
+	if w, _ := parse("-answer-wait", "5s"); w != 5*time.Second {
+		t.Fatalf("-answer-wait 5s: %v", w)
 	}
 }

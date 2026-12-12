@@ -120,14 +120,17 @@ A request is unsigned or signed.
 
 The kernel's refusals and the host's own errors are JSON `{"status":"error","code","description"}`. The
 host's codes: `ERR_NO_INSTANCE` 404, `ERR_BAD_REQUEST` 400, `ERR_TOO_LARGE` 413, `ERR_BUSY` 503,
-`ERR_STOPPING` 503, `ERR_SIGNED` 401 (a host started without BRC-104), `ERR_HOST` 500.
+`ERR_STOPPING` 503, `ERR_TIMEOUT` 504 (a set `-answer-wait` run out), `ERR_SIGNED` 401 (a host started
+without BRC-104), `ERR_HOST` 500.
 <!-- gohost/front/front.go; record.go; signed.go gather, rendered; reply.go writeAnswer -->
 
-A request that starts a thread waits for the thread's answer up to `-answer-wait` (30 s). If the
-thread has not ended by then, the client gets `202 {"status":"accepted","description","thread"}`. An
-unsigned client gets the answer later by sending the identical request again: it is the same thread.
-A signed client has no way today to fetch that thread's answer (README, "State of things").
-<!-- gohost/front/wait.go; reply.go:88-95 -->
+A request that starts a thread waits for the thread's answer. `-request-timeout` covers the request
+up to the commit; the wait after it is `-answer-wait`'s alone: 0 (the default) is no limit, the
+answer is written when the thread ends. With a wait set and run out, the client gets `504
+ERR_TIMEOUT`; when the host stops, `503 ERR_STOPPING`; both plain, and the request is recorded and its
+thread goes on. An unsigned client gets the answer later by sending the identical request again: it
+is the same thread.
+<!-- gohost/front/wait.go await -->
 
 Every answer carries `Access-Control-Allow-*: *` headers; a browser's preflight `OPTIONS` is answered
 `204` by the host.
@@ -172,7 +175,8 @@ The chain and peers:
 
 Limits:
 
-- `-max-body` (4 MiB), `-request-timeout` (60 s), `-answer-wait` (30 s);
+- `-max-body` (4 MiB), `-request-timeout` (60 s: the request up to the commit), `-answer-wait` (0: no
+  limit);
 - `-kernels` (16): kernel calls running at once; `-kernel-memory` (256 MiB): a kernel copy whose memory
   grew past this is not reused; `-cache` (128 MiB): the store's block cache;
 - `-log-level` (`info`).

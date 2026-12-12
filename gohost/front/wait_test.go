@@ -421,7 +421,7 @@ func TestWaitThreadFact(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			start := time.Now()
-			f.await(ctx, ctx, w, "a", thread, false)
+			f.await(ctx, w, "a", thread, false)
 			if w.Code != 200 || time.Since(start) > 5*time.Second || f.Waiting() != 0 {
 				t.Fatalf("the late waiter: %d %s after %v", w.Code, w.Body, time.Since(start))
 			}
@@ -452,7 +452,7 @@ func TestWaitThreadFact(t *testing.T) {
 			// fact's thread's response (500, the error's text), read as any waiter reads it.
 			bt := commitOnly(t, f, "/boom").Thread
 			w = httptest.NewRecorder()
-			f.await(ctx, ctx, w, "a", bt, false)
+			f.await(ctx, w, "a", bt, false)
 			if w.Code != 500 {
 				t.Fatalf("the failed thread's client: %d %s", w.Code, w.Body)
 			}

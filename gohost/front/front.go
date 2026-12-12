@@ -44,11 +44,16 @@ const (
 	// DefaultMaxBody: the largest request body taken. The body is copied into the kernel's memory
 	// several times per call and the pool discards a kernel past pool.DefaultMaxMemory.
 	DefaultMaxBody = 4 << 20
-	// DefaultAnswerWait: how long a request waits for its answer after the commit: a waiting
-	// thread's fact `kernel/thread/<thread>` (kernel-app section 7). Then 202.
-	DefaultAnswerWait = 30 * time.Second
-	// DefaultRequestTimeout: the whole request, the waits for a turn and a slot included.
+	// DefaultAnswerWait: how long a request waits for its thread's answer after the commit (the
+	// thread's fact `kernel/thread/<thread>`, kernel-app section 7): 0, no limit — the wait ends when
+	// the thread ends, the client goes or the host stops. A set wait run out: 504 ERR_TIMEOUT, plain.
+	DefaultAnswerWait = 0
+	// DefaultRequestTimeout: the request up to the commit — its body, the waits for a turn and a
+	// slot, the call. The wait for the answer after it is AnswerWait's.
 	DefaultRequestTimeout = 60 * time.Second
+	// WriteMargin: the time an answer's write is given — the server's WriteTimeout past the request
+	// timeout (host.Server), and an answer written after a wait.
+	WriteMargin = 10 * time.Second
 )
 
 // Options of a Front. Pool and Stopped are required. The chain is the pool's (pool.Config.Chain): a
@@ -56,7 +61,7 @@ const (
 type Options struct {
 	Pool           *pool.Pool
 	MaxBody        int64         // 0 → DefaultMaxBody
-	AnswerWait     time.Duration // 0 → DefaultAnswerWait
+	AnswerWait     time.Duration // 0: no limit (DefaultAnswerWait)
 	RequestTimeout time.Duration // 0 → DefaultRequestTimeout
 	Log            *slog.Logger  // nil → slog.Default()
 	// Auth (WP-H9): the BRC-104 module (its `request` op gathers a signed request's headers). Nil: a
@@ -94,9 +99,6 @@ type Front struct {
 func New(o Options) *Front {
 	if o.MaxBody <= 0 {
 		o.MaxBody = DefaultMaxBody
-	}
-	if o.AnswerWait <= 0 {
-		o.AnswerWait = DefaultAnswerWait
 	}
 	if o.RequestTimeout <= 0 {
 		o.RequestTimeout = DefaultRequestTimeout
@@ -136,6 +138,9 @@ type tracked struct {
 }
 
 func (t *tracked) WriteHeader(s int) { t.wrote = true; t.ResponseWriter.WriteHeader(s) }
+
+// Unwrap: the carrier's writer (http.ResponseController: the wait's deadlines).
+func (t *tracked) Unwrap() http.ResponseWriter { return t.ResponseWriter }
 func (t *tracked) Write(b []byte) (int, error) {
 	t.wrote = true
 	return t.ResponseWriter.Write(b)
@@ -292,10 +297,11 @@ func (f *Front) ServeRecord(ctx context.Context, rw http.ResponseWriter, handle 
 	f.answer(ctx2, ctx, w, handle, base, rec.value(), false)
 }
 
-// answer: the flow from a record on, for both carriers. ctx: the request's (RequestTimeout);
-// client: the carrier's own (done = the client is gone: nothing is written). The arrival's view pass
-// and, when it built a step, its one job (pool.Pool.Enter): the kernel's answer written as it is; a
-// thread (written now, or there already: the same request is one thread) followed for its answer.
+// answer: the flow from a record on, for both carriers. ctx: the request's up to the commit
+// (RequestTimeout); client: the carrier's own (done = the client is gone: nothing is written). The
+// arrival's view pass and, when it built a step, its one job (pool.Pool.Enter): the kernel's answer
+// written as it is; a thread (written now, or there already: the same request is one thread) followed
+// for its answer (await: AnswerWait's and the client's, not ctx's).
 // brc104: an HTTP request signed under BRC-104 — its thread's answer is written with the signature
 // part's six headers (writeAnswer).
 func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h string, base int, rec map[string]any, brc104 bool) {
@@ -314,7 +320,7 @@ func (f *Front) answer(ctx, client context.Context, w http.ResponseWriter, h str
 		f.writeAnswer(w, e.Response.Map(), false)
 		return
 	}
-	f.await(ctx, client, w, h, e.Thread, brc104)
+	f.await(client, w, h, e.Thread, brc104)
 }
 
 // failed: a pool or service error, mapped to what the client is told.

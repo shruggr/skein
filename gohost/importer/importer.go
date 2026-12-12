@@ -18,7 +18,6 @@
 //   - 422 `Unknown: <topic>: MissingParents: <txid>,…`: the topic cannot judge it until those are in.
 //     They are fetched and submitted first (depth-first, at most MaxDepth deep), then it again. The
 //     txids are read from the refusal's description text (finding F6: no structured field yet).
-//   - 202 (the instance had not heard within the answer wait): sent again.
 //   - 422 NotAdmitted (the topic declined it), 409 (ERR_SPENT / ERR_HELD / ERR_REORGED / ERR_CONFLICT:
 //     a competing transaction holds its input): counted, skipped, the pass goes on.
 //   - A missing parent the source answers 404 for: the entry cannot be judged from this source;
@@ -63,7 +62,6 @@ import (
 const (
 	DefaultPage     = 1000 // list entries per request (go-overlay-services' own DefaultGASPSyncLimit)
 	DefaultMaxDepth = 64   // missing parents fetched on behalf of one entry, depth
-	DefaultRetries  = 5    // 202 answers before the pass stops at an entry
 	maxBEEF         = 64 << 20
 )
 
@@ -228,8 +226,6 @@ func (im *Importer) submit(ctx context.Context, txid string, st *Stats, depth in
 				st.Parents++
 			}
 			return nil
-		case status == http.StatusAccepted && try < DefaultRetries:
-			continue // recorded at the node; the instance had not heard yet: send it again
 		case status == http.StatusUnprocessableEntity && strings.HasPrefix(desc, "Unknown: "):
 			missing := missingParents(desc)
 			if len(missing) == 0 || depth >= im.c.MaxDepth || try > 0 {

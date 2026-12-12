@@ -123,11 +123,11 @@ func stop(t testing.TB, h *Host) {
 }
 
 // STOP with requests in flight: a request waiting for its thread's answer (it waits on a thread that
-// is never due: stillApp) is answered 202 at once; a start on the home works and
-// serves the instance.
+// is never due: stillApp; the wait has no limit, the default) is answered 503 ERR_STOPPING, plain, at
+// once; a start on the home works and serves the instance.
 func TestStopInFlight(t *testing.T) {
 	eachBackend(t, func(t *testing.T, b enginetest.Backend) {
-		v := newEnv(t, b, opt{answerWait: time.Minute})
+		v := newEnv(t, b, opt{})
 		v.app("app", true)
 		still := v.stillApp("sg")
 		got := make(chan reply, 1)
@@ -137,9 +137,7 @@ func TestStopInFlight(t *testing.T) {
 		v.stop()
 		select {
 		case r := <-got:
-			if s, _, _ := hostErr(t, r); r.status != 202 || s != "accepted" {
-				t.Fatalf("%s", r)
-			}
+			wantErr(t, r, 503, "ERR_STOPPING")
 		case <-time.After(5 * time.Second):
 			t.Fatal("the waiting request was not answered at the stop")
 		}

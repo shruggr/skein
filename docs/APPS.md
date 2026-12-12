@@ -435,8 +435,8 @@ They start zeroed.
 <!-- skein-sdk lib/thread.zig:157-177, 259-291; lib/fields.zig:1-17 -->
 
 A request thread may wait too: its client gets the answer when the thread is done. Skein's host holds
-the client for up to `-answer-wait` (30 s by default); after that the client gets `202` with the thread's
-ID (HOST.md).
+the client until then by default; a host started with `-answer-wait` set answers `504 ERR_TIMEOUT` past
+it, and the thread goes on (HOST.md).
 
 ## 8. Calling other apps
 

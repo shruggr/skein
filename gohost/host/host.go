@@ -98,8 +98,8 @@ type Config struct {
 	Cache        int64 // Pebble's block cache, bytes; 0 → DefaultCache
 
 	MaxBody        int64         // 0 → front.DefaultMaxBody
-	AnswerWait     time.Duration // 0 → front.DefaultAnswerWait
-	RequestTimeout time.Duration // 0 → front.DefaultRequestTimeout
+	AnswerWait     time.Duration // 0: no limit (front.DefaultAnswerWait)
+	RequestTimeout time.Duration // the request up to the commit; 0 → front.DefaultRequestTimeout
 
 	Runtime func() engine.Runtime // nil → wazero (mmap memory on linux)
 	Log     *slog.Logger          // nil → slog.Default()
@@ -492,8 +492,10 @@ func (h *Host) Network() string { return string(h.svc.Network()) }
 func (h *Host) Addr() net.Addr { return h.addr }
 
 // Server: an http.Server for handler with exactly the limits the host gives its own (H1):
-// ReadHeaderTimeout, ReadTimeout = the configured request timeout, WriteTimeout = that + 10 s,
-// IdleTimeout, MaxHeaderBytes, and the ErrorLog on the host's logger. Not listening, not started.
+// ReadHeaderTimeout, ReadTimeout = the configured request timeout, WriteTimeout = that +
+// front.WriteMargin (an answer written after a wait for its thread, which is AnswerWait's alone, is
+// given front.WriteMargin from then), IdleTimeout, MaxHeaderBytes, and the ErrorLog on the host's
+// logger. Not listening, not started.
 // For a product started with Listen "" that serves the front (Front()) beside its own handlers on one
 // listener: the product owns listening, serving and shutting it down, and stops it before Stop.
 // The host's own listener is built by this same function.
@@ -503,7 +505,7 @@ func (h *Host) Server(handler http.Handler) *http.Server {
 		rt = front.DefaultRequestTimeout
 	}
 	return &http.Server{Handler: handler, ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: rt,
-		WriteTimeout: rt + 10*time.Second, IdleTimeout: idleTimeout, MaxHeaderBytes: maxHeaderBytes,
+		WriteTimeout: rt + front.WriteMargin, IdleTimeout: idleTimeout, MaxHeaderBytes: maxHeaderBytes,
 		ErrorLog: slog.NewLogLogger(h.log.Handler(), slog.LevelWarn)}
 }
 

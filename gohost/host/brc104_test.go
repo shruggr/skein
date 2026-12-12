@@ -712,4 +712,3 @@ func TestBRC104RefusalsPlain(t *testing.T) {
 		}
 	})
 }
-

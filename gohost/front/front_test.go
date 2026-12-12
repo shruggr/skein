@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -215,18 +218,6 @@ func TestWriteAnswerSigned(t *testing.T) {
 	}
 }
 
-// The host's own 202 (an await that timed out): the thread it names.
-func TestWriteAccepted(t *testing.T) {
-	w := httptest.NewRecorder()
-	c := testCID()
-	writeAccepted(w, "later", c)
-	var b map[string]any
-	json.Unmarshal(w.Body.Bytes(), &b)
-	if w.Code != 202 || b["status"] != "accepted" || b["thread"] != c.String() || b["entry"] != nil {
-		t.Fatalf("%d %s", w.Code, w.Body)
-	}
-}
-
 // A signed request is refused before anything else: this Front has no pool, store or service, so
 // any other call would panic (answered 500 by the recover).
 func TestSignedRefusedFirst(t *testing.T) {
@@ -344,5 +335,35 @@ func TestFailedNotAppended(t *testing.T) {
 	// Sent again: recorded once.
 	if w := serve(f, "/ping"); w.Code != 200 || entries() != 1 {
 		t.Fatalf("sent again: %d %s; %d entries", w.Code, w.Body, entries())
+	}
+}
+
+// 7.3-9 NO 202 ANYWHERE: no source file of the front writes 202 / StatusAccepted — a committed
+// request is answered with its thread's answer, or a plain error (504 ERR_TIMEOUT past a set wait,
+// 503 ERR_STOPPING), never "accepted".
+func TestNo202(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("the front's sources: %v %v", files, err)
+	}
+	re := regexp.MustCompile(`StatusAccepted|\b202\b|"accepted"`)
+	n := 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n++
+		for i, line := range strings.Split(string(b), "\n") {
+			if re.MatchString(line) {
+				t.Errorf("%s:%d: %s", f, i+1, strings.TrimSpace(line))
+			}
+		}
+	}
+	if n < 5 {
+		t.Fatalf("read %d source files", n)
 	}
 }

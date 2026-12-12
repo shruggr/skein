@@ -31,6 +31,10 @@ A new design in place of the released line; it does not read the released stores
   `-max-sessions-per-instance` and `-session-idle` are gone. Every refusal and a read's answer are
   plain; only a handled thread's answer is signed, by its ending step. The host instance's
   `/host/instances` and `/host/roots/` are request rows (a signed client gets a signed answer).
+- No 202: a request that starts a thread is answered when its thread ends. `-request-timeout` covers
+  the request up to the commit; `-answer-wait` alone governs the wait after it, 0 (no limit) by
+  default; a set wait run out is `504 ERR_TIMEOUT`, the host stopping `503 ERR_STOPPING`, both plain.
+  The overlay importer no longer resends on 202.
 - One native Go host, `skein` (`gohost/`), with a host instance that makes, stops, starts and removes
   instances, and a chain instance.
 - Docs rewritten: MODEL.md, APPS.md, HOST.md (new), CHAIN.md, the README and the image READMEs.

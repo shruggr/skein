@@ -36,8 +36,9 @@ the signer app and the onboard app.
 
 Not built, or open:
 
-- A client that sent a signed request (`brc104` or `signed`) and got `202` has no way today to fetch
-  that thread's answer. An unsigned client sends the identical request again.
+- A signed client (`brc104` or `signed`) whose request got `504 ERR_TIMEOUT` (a host started with
+  `-answer-wait` set) or `503 ERR_STOPPING` has no way today to fetch that thread's answer. An unsigned
+  client sends the identical request again.
 - No tool builds an app's records for installing it into a running instance; apps are installed from
   an image when an instance is made.
 - An app cannot today get a followed transaction's status transaction or proof as bytes (CHAIN.md).

@@ -19,7 +19,8 @@ import (
 // after that write is saved, so a waiter is never woken by a write rolled back. The waiter is
 // registered, then the thread's newest step read by name (store.ThreadStep): ended, its `client`
 // (the answer the kernel made for the request's sender) → written; not ended → the waiter woken by
-// the thread's next step reads again, till AnswerWait.
+// the thread's next step reads again, till the thread ends (AnswerWait 0, the default), or till
+// AnswerWait when one is set.
 
 // threadFact: the fact's name of a thread.
 func threadFact(thread cid.Cid) string { return store.ThreadFacts + thread.String() }
@@ -101,33 +102,44 @@ func (f *Front) Service() tell.Service {
 // Waiting: how many requests wait for their thread's fact now.
 func (f *Front) Waiting() int { return f.ws.len() }
 
-// Stopping: every wait ends now (answered 202), and a wait begun later ends at once. Nothing else
-// is cut short. Called first in the host's stop.
+// Stopping: every wait ends now (answered 503 ERR_STOPPING, plain), and a wait begun later ends at
+// once. Nothing else is cut short. Called first in the host's stop.
 func (f *Front) Stopping() { f.ws.end() }
 
 // await: a committed request whose thread is waiting: its waiter, then its answer read; an answer →
-// written; else the wait for the thread's next step (and its answer read again), AnswerWait in all at
-// most, then 202 naming the thread. ctx: the request's; client: the carrier's own.
-func (f *Front) await(ctx, client context.Context, w http.ResponseWriter, h string, thread cid.Cid, brc104 bool) {
-	timer := time.NewTimer(f.o.AnswerWait)
-	defer timer.Stop()
+// written; else the wait for the thread's next step (and its answer read again). The wait is
+// AnswerWait's alone and the client's (RequestTimeout covered the request up to the commit): with
+// AnswerWait 0 it lasts till the thread ends; a set AnswerWait run out is 504 ERR_TIMEOUT; the host
+// stopping is 503 ERR_STOPPING; both plain (the request was recorded; its thread goes on). The
+// client gone (client done): nothing written. Whatever the wait took, the answer's write is given
+// WriteMargin from when it is written (the connection's write deadline set anew: the server's
+// WriteTimeout counted from the request's start; net/http itself lifts the read deadline once the
+// body is read). A carrier with no deadline (not HTTP/1, a recorder): nothing to set.
+func (f *Front) await(client context.Context, w http.ResponseWriter, h string, thread cid.Cid, brc104 bool) {
+	rc := http.NewResponseController(w)
+	writing := func() { _ = rc.SetWriteDeadline(time.Now().Add(WriteMargin)) }
+	var limit <-chan time.Time
+	if f.o.AnswerWait > 0 {
+		timer := time.NewTimer(f.o.AnswerWait)
+		defer timer.Stop()
+		limit = timer.C
+	}
 	for {
 		k, ch := f.ws.add(h, thread)
-		if f.answered(ctx, client, w, h, thread, brc104) {
+		if f.answered(client, w, h, thread, brc104, writing) {
 			f.ws.remove(k, ch)
 			return
 		}
 		select {
 		case <-ch:
 			continue
-		case <-timer.C:
-			writeAccepted(w, "committed; its answer is not known yet", thread)
+		case <-limit:
+			writing()
+			writeError(w, http.StatusGatewayTimeout, "ERR_TIMEOUT", "no answer within the host's wait; the request was recorded and its thread goes on")
 		case <-f.ws.stop.Done():
-			writeAccepted(w, "committed; its answer is not known yet (the host is stopping)", thread)
-		case <-ctx.Done():
-			if client.Err() == nil {
-				writeAccepted(w, "committed; its answer is not known yet", thread)
-			}
+			writing()
+			writeError(w, http.StatusServiceUnavailable, "ERR_STOPPING", "the host is stopping; the request was recorded and its thread goes on after a restart")
+		case <-client.Done():
 		}
 		f.ws.remove(k, ch)
 		return
@@ -135,11 +147,11 @@ func (f *Front) await(ctx, client context.Context, w http.ResponseWriter, h stri
 }
 
 // answered: the thread's newest step read on a store view (store.ThreadStep): ended with a client's
-// answer → that answer written, and true. False: not ended yet, nothing written. A failed read is
-// answered (true).
-func (f *Front) answered(ctx, client context.Context, w http.ResponseWriter, h string, thread cid.Cid, brc104 bool) bool {
+// answer → that answer written (writing first), and true. False: not ended yet, nothing written. A
+// failed read is answered (true).
+func (f *Front) answered(client context.Context, w http.ResponseWriter, h string, thread cid.Cid, brc104 bool, writing func()) bool {
 	var ans map[string]any
-	err := f.o.Pool.View(ctx, h, func(v store.View) error {
+	err := f.o.Pool.View(client, h, func(v store.View) error {
 		st, ok, err := store.ThreadStep(v, thread)
 		if err != nil || !ok || !st.Ended || !st.Client.Defined() {
 			return err
@@ -155,10 +167,12 @@ func (f *Front) answered(ctx, client context.Context, w http.ResponseWriter, h s
 		return err
 	})
 	if err != nil {
+		writing()
 		f.failed(w, client, h, "the thread's answer", err)
 		return true
 	}
 	if ans != nil {
+		writing()
 		f.writeAnswer(w, ans, brc104)
 		return true
 	}

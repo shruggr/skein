@@ -148,6 +148,7 @@ type env struct {
 
 type opt struct {
 	answerWait time.Duration
+	reqTimeout time.Duration // Config.RequestTimeout (0: the host's)
 	home       string
 	listen     string
 	log        *slog.Logger      // nil → quiet
@@ -175,7 +176,7 @@ func newEnv(t testing.TB, b enginetest.Backend, o opt) *env {
 		log = quiet
 	}
 	v.cfg = Config{Home: home, Network: Regtest, Listen: listen, Runtime: b.New, Kernels: 4, Log: log,
-		Services: append([]tell.Service{v.rec.service()}, o.services...), AnswerWait: o.answerWait, HostNames: o.hostNames, DefaultInstance: o.dflt, KeyName: o.keyName,
+		Services: append([]tell.Service{v.rec.service()}, o.services...), AnswerWait: o.answerWait, RequestTimeout: o.reqTimeout, HostNames: o.hostNames, DefaultInstance: o.dflt, KeyName: o.keyName,
 		Images: o.images, HostInstance: o.hostInst}
 	v.start()
 	t.Cleanup(func() { v.stop() })
