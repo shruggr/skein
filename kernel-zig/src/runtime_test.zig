@@ -6450,6 +6450,10 @@ test "the fixture app txstatus: booted from its folder; a submit follows its tra
     try testing.expect(o == .committed);
     try testing.expectEqual(@as(i128, 200), o.committed.answer.?.status);
     try testing.expectEqualStrings(txid, (try bodyOf(a, o.committed.answer)).get("txid").?.string);
+    // S2: the handler was handed the BEEF's bytes as sent (kernel.beef stored its envelope).
+    var sent_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(try svc.beef(0), &sent_sha, .{});
+    try testing.expectEqualSlices(u8, &sent_sha, Value.bytesOf((try bodyOf(a, o.committed.answer)).get("sha256")).?);
     try testing.expectEqual(@as(usize, 1), d.parts.items.len);
     // The instance follows the transaction: kernel/chain/tx/<txid>, the chain's pass (version 1, pending).
     const followed = try std.mem.concat(a, u8, &.{ "kernel/chain/tx/", txid });
@@ -6506,6 +6510,140 @@ test "the fixture app txstatus: booted from its folder; a submit follows its tra
     try testing.expectEqual(n_facts, (try k.store().events(a, .{ .name = followed })).len);
     try testing.expectEqual(@as(i128, 404), (try k.enter(try at(a, "request", try plain(a, "/txstatus/tx/00", ""), 11))).read.answer.status);
     try testing.expectEqual(asked, svc.asked.items.len);
+}
+
+/// The fixture app beefsdk (test/call/beefsdk: a kernel.beef row written with the SDK) booted into
+/// `d` from its folder (its build output left out).
+fn bootBeefSdk(a: std.mem.Allocator, run: *runner.Runner, d: *Mem) !void {
+    var src = bt.Mem.init(a);
+    const app = br.AppFiles{ .entry = "../beefsdk", .files = try bt.walkDir(a, &src, "test/call/beefsdk", true) };
+    var img = try bt.image(a, &src, "{\"install\": [\"../beefsdk\"]}");
+    _ = try booted(try bootInto(a, run, d, &src, try bootArgs(a, img.items(), &.{app})));
+}
+
+fn sha256Of(b: []const u8) [32]u8 {
+    var h: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(b, &h, .{});
+    return h;
+}
+
+/// The BEEF `svc.beef(i)` (V1) in another form: V2 (the same entries), or Atomic (BRC-95: its magic,
+/// the subject's txid, internal order, then the BEEF).
+const BeefForm = enum { v1, v2, atomic };
+
+fn beefAs(a: std.mem.Allocator, svc: *ChainHost, i: u32, form: BeefForm) ![]const u8 {
+    const v1 = try svc.beef(i);
+    switch (form) {
+        .v1 => return v1,
+        .v2 => {
+            var b = try chainlib.beef.parse(a, v1);
+            b.version = chainlib.beef.V2;
+            return chainlib.beef.serialize(a, b);
+        },
+        .atomic => {
+            var out: std.ArrayList(u8) = .empty;
+            try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, chainlib.beef.ATOMIC)));
+            try out.appendSlice(a, &chainlib.beef.txidOf(try svc.spend(i)));
+            try out.appendSlice(a, v1);
+            return out.items;
+        },
+    }
+}
+
+test "plan-ka-beef-boundary S2: a kernel.beef row written with the SDK (beefsdk) — its check after kernel.beef and its handler are handed the BEEF's exact bytes as sent (V1, V2, Atomic) and parse them with the SDK's chain library; kernel.beef's `passed` entry is the chain's pass; the request record keeps the envelope and no block is the BEEF whole; two BEEFs sharing a parent put it once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = try Kern.fresh();
+    var d = Mem.init(testing.allocator);
+    defer d.deinit();
+    try bootBeefSdk(a, run, &d);
+    var svc = try ChainHost.init(testing.allocator);
+    defer svc.deinit();
+    var k = try Kern.chained(run, a, &d, &svc);
+    defer k.close();
+    const parent = chainlib.store.hashCid(.tx, svc.fund_txid);
+    for ([_]BeefForm{ .v1, .v2, .atomic }, 0..) |form, n| {
+        const i: u32 = @intCast(n);
+        const sent = try beefAs(a, &svc, i, form);
+        const c = try k.enter(try reqIn(a, try plain(a, "/beefsdk/take", sent), 0, try stamp(a, @intCast(n + 1))));
+        // The parent the three BEEFs share is put by the first admit only; the later ones find it held.
+        try testing.expectEqual(n == 0, c.ready.buf.blocks.contains(&parent));
+        const o = try commitDue(k.host(), c.ready);
+        try testing.expectEqualStrings("finished", o.committed.state);
+        const b = try bodyOf(a, o.committed.answer);
+        const sha = sha256Of(sent);
+        const subject = chainlib.beef.txidOf(try svc.spend(i));
+        var display = subject;
+        std.mem.reverse(u8, &display);
+        // The handler (sk.Request.body, chain.beef.parse, sk.Passed.of over passed[0]).
+        try testing.expectEqualSlices(u8, &sha, Value.bytesOf(b.get("sha256")).?);
+        try testing.expectEqualSlices(u8, &subject, Value.bytesOf(b.get("subject")).?);
+        try testing.expectEqualSlices(u8, &display, Value.bytesOf(b.get("txid")).?);
+        try testing.expectEqualStrings("pending", Value.str(b.get("status")).?);
+        // The check after kernel.beef (sk.CheckInput.body), what it passed on.
+        try testing.expectEqualSlices(u8, &sha, Value.bytesOf(b.get("seen").?.get("sha256")).?);
+        try testing.expectEqualSlices(u8, &subject, Value.bytesOf(b.get("seen").?.get("subject")).?);
+        // The request record as stored: the envelope where the body was; the door's passed[0] the pass.
+        const kp = (try k.store().get(a, o.committed.admitted)).?;
+        const rec = (try k.store().get(a, Value.cidOf(kp.get("request")).?)).?;
+        const env = rec.get("payload").?.get("body").?;
+        try testing.expect(env == .map);
+        try testing.expectEqualStrings(@tagName(switch (form) {
+            .v1, .v2 => chainlib.beef.Form.beef,
+            .atomic => chainlib.beef.Form.atomic,
+        }), Value.str(env.get("form")).?);
+        const door = try admDoor(k.store(), a, o.committed.admitted);
+        const p0 = door.get("passed").?.array[0];
+        try testing.expectEqualSlices(u8, &display, Value.bytesOf(p0.get("txid")).?);
+        try testing.expectEqualStrings("pending", Value.str(p0.get("status")).?);
+        try testing.expect(p0.get("beef") == null);
+        // Both pointer records name the one parent block.
+        const ptr = (try k.store().get(a, Value.cidOf(door.get("tx").?.get("beef")).?)).?;
+        try testing.expectEqualSlices(u8, &parent, Value.cidOf(ptr.get("txs").?.array[0]).?);
+        // No block of the store is the BEEF's bytes.
+        var it = d.blocks.valueIterator();
+        while (it.next()) |v| try testing.expect(!std.mem.eql(u8, v.*, sent));
+    }
+}
+
+test "plan-ka-beef-boundary S2: a kernel.beef handler's step run twice over the same state is the same step (the BEEF's bytes rebuilt from the blocks each time); a block the bytes need not held is the host's fault — the due call fails, nothing written" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = try Kern.fresh();
+    var d = Mem.init(testing.allocator);
+    defer d.deinit();
+    try bootBeefSdk(a, run, &d);
+    var svc = try ChainHost.init(testing.allocator);
+    defer svc.deinit();
+    var k = try Kern.chained(run, a, &d, &svc);
+    defer k.close();
+    const h = k.host();
+    // Admitted only: the handler's step is due.
+    const sent = try svc.beef(3);
+    const in = try reqIn(a, try plain(a, "/beefsdk/take", sent), 0, try stamp(a, 1));
+    const o = try writeOnly_(h, (try k.enter(in)).ready);
+    const t = o.committed.thread.?;
+    // Two passes of the one due call before either writes: the same step, byte for byte.
+    var p1 = try h.pass(try dueIn(a, t, timeOf(in)));
+    const p2 = try h.pass(try dueIn(a, t, timeOf(in)));
+    try testing.expectEqualSlices(u8, try cbor.encode(a, try p1.kernel(a)), try cbor.encode(a, try p2.kernel(a)));
+    _ = try h.write(&p1);
+    const ans = (try h.answerOf(t)).answer;
+    try testing.expectEqualSlices(u8, &sha256Of(sent), Value.bytesOf((try bodyOf(a, ans)).get("sha256")).?);
+    // Another BEEF admitted, then its subject's block taken from the store (a host that lost it):
+    // its handler's due call fails with the host's fault and writes nothing.
+    const sent2 = try svc.beef(4);
+    const in2 = try reqIn(a, try plain(a, "/beefsdk/take", sent2), 0, try stamp(a, 2));
+    const t2 = (try writeOnly_(h, (try k.enter(in2)).ready)).committed.thread.?;
+    const gone = chainlib.store.hashCid(.tx, chainlib.beef.txidOf(try svc.spend(4)));
+    const kv = d.blocks.fetchRemove(&gone).?;
+    d.gpa.free(kv.key);
+    d.gpa.free(kv.value);
+    const before = try h.mark();
+    try testing.expectError(error.BeefNotHeld, h.pass(try dueIn(a, t2, timeOf(in2))));
+    try testing.expectEqual(before, try h.mark());
 }
 
 /// A mined status's proof for the transaction `raw`: its BUMP in a block of its own at `height`, and

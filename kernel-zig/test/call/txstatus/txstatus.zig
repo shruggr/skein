@@ -34,15 +34,15 @@
 //!              <name>; 404 {error} when it holds none
 //! As a step (input kind "step": {class, method, arrival, …}; output {fields, next: {done}}), by
 //! `class` (each has one method, `start`):
-//!   submitted  the submit row's handler: its request's body is the envelope kernel.beef handed on
-//!              ({form, beef: <the BEEF's pointer record>, subject?, txid: <hex>}); the txid is the
-//!              envelope's `txid` (the one the check proved, the door's tx); states the fact
-//!              txstatus/tx/<txid hex> {beef: <the envelope's pointer>}, subscribes its class `status`
-//!              to the instance's follow fact — on("kernel/chain/tx/<txid hex>", "status") — and
-//!              answers {status: 200, body: dag-cbor {txid: <hex>}}
+//!   submitted  the submit row's handler: its request's body is the BEEF's bytes as sent (kernel.beef
+//!              stored them taken apart; the kernel rebuilds them for the handler), and kernel.beef's
+//!              `passed` entry the chain's pass {txid: bytes(32), version, status} (the txid the check
+//!              proved); states the fact txstatus/tx/<txid hex> {submitted: true}, subscribes its class
+//!              `status` to the instance's follow fact — on("kernel/chain/tx/<txid hex>", "status") —
+//!              and answers {status: 200, body: dag-cbor {txid: <hex>, sha256: <of the body's bytes>}}
 //!   status     each new version of the follow fact (a firing {name, record, passed, id}: the
 //!              record {txid, version, status, outputs?, last?}, the status the instance took from
-//!              the chain); states the fact txstatus/status/<txid hex> {status: record.status,
+//!              the chain; `last` the link to the chain's record of it); states the fact txstatus/status/<txid hex> {status: record.status,
 //!              version: record.version, fact: <the firing's id>}
 //!   say        the say row's handler: the body dag-cbor {name, value}; `name` under txstatus/ (else
 //!              {status: 400, body: {error}}, nothing stated); states the fact <name> {value}, answers
@@ -212,19 +212,26 @@ pub fn main() u8 {
     const arr = in.get("arrival") orelse fail("no arrival");
     const req = arr.get("request") orelse Value.null;
     if (std.mem.eql(u8, func, "submitted")) {
-        // What kernel.beef handed on: the body is the envelope {form, beef: <pointer record>,
-        // subject?, txid: <hex>} — the txid the check proved.
-        const env = req.get("body") orelse fail("no body");
-        const pointer = Value.cidOf(env.get("beef")) orelse fail("the body is no envelope");
-        const txid = Value.str(env.get("txid")) orelse fail("the envelope names no txid");
+        // What kernel.beef handed on: the body is the BEEF's bytes as sent (the kernel rebuilt them
+        // from the blocks it keeps), and kernel.beef's `passed` entry (the row's second check) the
+        // chain's pass {txid: bytes(32), version, status} — the txid the check proved.
+        const beef = Value.bytesOf(req.get("body")) orelse fail("the body is not bytes");
+        const ps = req.get("passed") orelse fail("no passed");
+        if (ps != .array or ps.array.len != 2) fail("passed is not the row's two checks'");
+        const t = Value.bytesOf(ps.array[1].get("txid")) orelse fail("kernel.beef's pass names no txid");
+        if (t.len != 32) fail("kernel.beef's pass's txid is not 32 bytes");
+        const txid = std.fmt.allocPrint(a, "{x}", .{t}) catch fail("oom");
         var f = cbor.MapBuilder.init(a);
         f.put("event", cbor.string(std.mem.concat(a, u8, &.{ "txstatus/tx/", txid }) catch fail("oom"))) catch fail("oom");
-        f.put("beef", cbor.cidv(pointer)) catch fail("oom");
+        f.put("submitted", .{ .bool = true }) catch fail("oom");
         state(a, f.value());
         const follow = std.mem.concat(a, u8, &.{ "kernel/chain/tx/", txid }) catch fail("oom");
         if (sk.on(follow.ptr, @intCast(follow.len), "status", 6) < 0) fail("on");
+        var h: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(beef, &h, .{});
         var b = cbor.MapBuilder.init(a);
         b.put("txid", cbor.string(txid)) catch fail("oom");
+        b.put("sha256", .{ .bytes = &h }) catch fail("oom");
         done(a, 200, b.value());
         return 0;
     }

@@ -883,8 +883,8 @@ BRC-62/96/95/158/233). For each:
   `chain/state` (no chain app, or one that has seen no header) — a refusal,
   saying so;
 - it stores each transaction **once** as its `bitcoin-tx` block (CID =
-  txid), each BUMP as the raw block of its bytes and the merkle nodes it
-  reveals (a block the store holds is not written again);
+  txid) and the merkle nodes each BUMP reveals (a block the store holds is
+  not written again); no BEEF and no BUMP is stored whole;
 - it puts the **envelope** where the bytes were (#146: the envelope is not
   BEEF), beside a link to the **pointer record**, the BEEF alone — two
   envelopes over the same BEEF share one record:
@@ -897,10 +897,19 @@ envelope  {form: "beef" | "atomic" | "outpoint" | "subject",
 record    {kind: "beef", version: 1 | 2,
  txs: [<bitcoin-tx CID>, …],            every transaction in wire order (a V2 txid-only one too)
  marks: [<bump index> | null | "txid"], per transaction: what the wire says beside it
- bumps: [{height, path: <raw CID: the BUMP as received>,
-          block: <bitcoin-block CID: the header whose root it gives> | null,
-          proves: [<tx index>: proven by it, the verifier's]}]}
+ bumps: [{height, block: <bitcoin-block CID: the header whose root it gives> | null,
+          proves: [<tx index>: proven by it, the verifier's],
+          root: <bitcoin-tx CID: the root node of the tree it reveals>,
+          levels: [[{offset, flags, hash: <bitcoin-tx CID> | null}, …], …]}]}
+                                        the BUMP's own entries, level by level in wire order
 ```
+
+**The boundary translates** (plan-ka-beef-boundary S2): the stored request record keeps the envelope,
+and a check after `kernel.beef` and the handler are handed the BEEF's **exact wire bytes** where the body
+is, rebuilt from the envelope, the pointer record and the blocks they name (`chain.record.wireOf`):
+nothing is stored for them, and every rebuild (a rerun, a later step, a replay) gives the same bytes. A
+block they need that is not held is the host's fault: the call fails, nothing is written.
+`kernel.beef`'s entry in the handler's `passed` is the chain's pass `{txid, version, status}`.
 
 A rejection stores nothing (#143: no entry names it). With no
 BEEF in the package and no principal from a filter before it, `kernel.beef`

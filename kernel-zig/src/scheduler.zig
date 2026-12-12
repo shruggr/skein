@@ -445,8 +445,8 @@ pub const Runtime = struct {
         unique: ?[]const u8 = null,
         /// An event's name (the route): its firing's.
         name: ?[]const u8 = null,
-        /// What each check of the row passed on, in row order (a kernel check's: null): the
-        /// handler's `passed`.
+        /// What each check of the row passed on, in row order (kernel.beef's: the chain's pass,
+        /// {txid, version, status}): the handler's `passed`.
         passed: std.ArrayListUnmanaged(Value) = .empty,
         /// A request's base (K2-3): the bytes of the signed path before the route.
         base: usize = 0,
@@ -898,17 +898,18 @@ pub const Runtime = struct {
     /// arrival's time, its random seeded by the arrival record's CID, nothing written. It answers {refuse: {status, code?, reason}} or
     /// {pass: <value> | null}, the value handed on to the handler (`passed`, in row order) as
     /// opaque data. Null: passed on (`pkg` updated); else the refusal. The kernel's own kernel.beef
-    /// passes null.
+    /// passes the chain's pass {txid, version, status} (followValue: the shape a `submit` is handed).
     fn runCheck(rt: *Runtime, a: std.mem.Allocator, store: Store, g: Self, rows: []const dispatch.Row, name: []const u8, row: dispatch.Row, pkg: *Pkg, seed: []const u8, at: i64) !?Refusal {
         try pkg.ran.append(cbor.string(name));
         if (std.mem.eql(u8, name, BEEF_CHECK)) {
-            const no = try rt.chainCheck(a, store, row, pkg, name);
-            if (no == null) try pkg.passed.append(a, .null);
-            return no;
+            if (try rt.chainCheck(a, store, row, pkg, name)) |no| return no;
+            const t = pkg.tx.?;
+            try pkg.passed.append(a, try followValue(a, .{ .txid = t.txid, .version = t.version, .status = t.status }));
+            return null;
         }
         const what = "check";
         const f = (try resolveFn(a, store, name)) orelse return refusal(500, "ERR_CHECK", try std.fmt.allocPrint(a, "{s} {s}: no such function (the app's record at <app>/app names no program for it)", .{ what, name }));
-        const arg = try checkArg(a, row, pkg);
+        const arg = try checkArg(a, store, row, pkg);
         const res = try rt.callIn(a, store, g, f.program, f.func, try cbor.encode(a, arg), null, at, .{ .seed = seed, .routes = rows });
         try pkg.relied.appendSlice(a, res.relied);
         // A chain call that faulted (plan-ka-chain 8, M-17): the host's fault, the check's whatever
@@ -934,6 +935,45 @@ pub const Runtime = struct {
         try m.put("version", cbor.int(t.version));
         try m.put("status", cbor.string(t.status));
         return m.value();
+    }
+
+    /// The blocks a BEEF's bytes are rebuilt from (beefBody): a package's own first (`local`: what
+    /// the checks named in the admitting call, not yet written), then the instance's store.
+    const BeefBlocks = struct {
+        store: Store,
+        local: ?*const std.StringArrayHashMapUnmanaged(?[]const u8) = null,
+
+        fn get(ptr: *anyopaque, a: std.mem.Allocator, cid: []const u8) anyerror!?[]const u8 {
+            const s: *const BeefBlocks = @ptrCast(@alignCast(ptr));
+            if (s.local) |l| if (l.get(cid)) |b| if (b) |bytes| return bytes;
+            return s.store.bytes(a, cid);
+        }
+
+        fn blocks(s: *BeefBlocks) chainlib.read.Blocks {
+            return .{ .ptr = s, .getFn = get };
+        }
+    };
+
+    /// THE BOUNDARY TRANSLATES (plan-ka-beef-boundary S2): where kernel.beef stored a BEEF's
+    /// envelope in place of the request's body, a check and the handler are handed the BEEF's exact
+    /// wire bytes, rebuilt from the envelope, its pointer record and the blocks they name
+    /// (`chainlib.record.wireOf`) — nothing is stored for them, and every rebuild (a rerun, a later
+    /// step, a replay) gives the same bytes. A block it names that is not held is the host's fault
+    /// (error.BeefNotHeld): nothing is written, the call fails.
+    fn beefBody(a: std.mem.Allocator, src: *BeefBlocks, envelope: Value) ![]const u8 {
+        const env = chainlib.cbor.decode(a, try cbor.encode(a, envelope)) catch return error.BeefNotHeld;
+        return chainlib.record.wireOf(a, src.blocks(), env) catch |e| switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.BeefNotHeld,
+        };
+    }
+
+    /// A request's fields as a check or the handler gets them (putPayload), the body a kernel.beef
+    /// row's BEEF bytes where its envelope is stored (`beef`: what the door's `tx` names).
+    fn putRequestPayload(a: std.mem.Allocator, m: *cbor.MapBuilder, p: Value, base: usize, beef: ?*BeefBlocks) !void {
+        try putPayload(m, p, base);
+        const src = beef orelse return;
+        try m.put("body", .{ .bytes = try beefBody(a, src, p.get("body") orelse return error.BeefNotHeld) });
     }
 
     /// What the chain's one host function answered (chainSubmit): its pass (a map), its refusal (the
@@ -1109,8 +1149,9 @@ pub const Runtime = struct {
     /// {row, method, path, query, headers, body, sender?: {key, scheme}} (the payload's fields as the
     /// package stands; the sender the signature proved); an event's {row, firing: {name, record}}
     /// (the record as it stands); a delivery at a request row's {row, firing: {name, record: the
-    /// package, sender: {key, scheme} | null}} (who its door proved).
-    fn checkArg(a: std.mem.Allocator, row: dispatch.Row, pkg: *const Pkg) !Value {
+    /// package, sender: {key, scheme} | null}} (who its door proved). After kernel.beef the body is
+    /// the BEEF's bytes (beefBody, over the blocks the package names), not the envelope stored.
+    fn checkArg(a: std.mem.Allocator, store: Store, row: dispatch.Row, pkg: *const Pkg) !Value {
         var m = cbor.MapBuilder.init(a);
         try m.put("row", row.value);
         if (row.kind == .event or pkg.name != null) {
@@ -1122,7 +1163,8 @@ pub const Runtime = struct {
             try m.put("firing", f.value());
             return m.value();
         }
-        if (pkg.record.get("payload")) |p| if (p == .map) try putPayload(&m, p, pkg.base);
+        var src = BeefBlocks{ .store = store, .local = &pkg.blocks };
+        if (pkg.record.get("payload")) |p| if (p == .map) try putRequestPayload(a, &m, p, pkg.base, if (pkg.tx != null) &src else null);
         try m.put("sender", try senderValue(a, pkg.principal, pkg.scheme));
         return m.value();
     }
@@ -2307,7 +2349,8 @@ pub const Runtime = struct {
     /// ping it answers):
     ///   {request: <the record's hash as received>} → {request: {method, path, query, headers, body,
     ///     sender?, passed, id}} — the stored record (`req`: the link the thread's step records carry,
-    ///     the admitting step's), its payload's fields with the path rebased by the door's base, the
+    ///     the admitting step's), its payload's fields with the path rebased by the door's base (the
+    ///     body, where the door names a `tx`, the BEEF's bytes kernel.beef took apart: beefBody), the
     ///     sender from that door's principal and scheme, `passed` from its door.passed, `id` the
     ///     stored record's link;
     ///   {firing: {name, value, read?}} → {firing: {name, record, passed, id}} — the record read by
@@ -2328,7 +2371,10 @@ pub const Runtime = struct {
         if (is_request) {
             const pc = req orelse return rt.failf(a, "the thread's steps carry no request record", .{});
             const pkg = try rt.getOrNotFound(a, pc);
-            try putPayload(&m, pkg.get("payload") orelse .null, @intCast(std.math.clamp(Value.intOf(door.get("base")) orelse 0, 0, std.math.maxInt(u32))));
+            // kernel.beef stored the BEEF's envelope where the body was (door.tx): the handler is
+            // handed the BEEF's bytes (beefBody).
+            var src = BeefBlocks{ .store = rt.store };
+            try putRequestPayload(a, &m, pkg.get("payload") orelse .null, @intCast(std.math.clamp(Value.intOf(door.get("base")) orelse 0, 0, std.math.maxInt(u32))), if (if (door.get("tx")) |t| t != .null else false) &src else null);
             try m.put("sender", try senderValue(a, Value.bytesOf(door.get("principal")), Value.str(door.get("scheme"))));
             try m.put("passed", door.get("passed") orelse no_passed);
             try m.put("id", cbor.cidv(pc));
@@ -2554,7 +2600,8 @@ pub const Runtime = struct {
                 // The host has no wallet for the instance (signStep), or a chain call faulted
                 // (hSubmit: no chain, the module failed, an answer that is not one): the host's
                 // fault, not the step's — nothing is written, the thread stays due.
-                if (err == error.NoWallet or err == error.ChainFault) return err;
+                // A BEEF's block not held when its bytes are rebuilt (beefBody) is the host's too.
+                if (err == error.NoWallet or err == error.ChainFault or err == error.BeefNotHeld) return err;
                 const exhausted = err == error.FuelExhausted;
                 const msg = if (exhausted) runner.FUEL_EXHAUSTED else if (err == error.Failed or err == error.Fatal) last_error else @errorName(err);
                 rt.say("{s} {s} step failed{s}: {s}", .{ short(a, t), method, try rt.timing(a, t0, &meter), msg });

@@ -289,7 +289,7 @@ the entry that drove the step, `step: {thread, step, entry, at}`) with `arg`
 { caller?:     bytes(33)       the identity the BRC-104 session proved (absent for an unsigned request, on an open route)
   method, path, route, query,  the request as received (path as the client signed it; route as the table saw it)
   headers:     {name: value}   names lower-cased, x-bsv-auth-* included
-  body:        bytes | {envelope}  as received; #121: on a row whose `filter` is `beef`, the BEEF's envelope {form, beef: <pointer record>, subject?, vout?} (#146; docs/VM.md "The door")
+  body:        bytes           as received; on a `kernel.beef` row the BEEF's exact bytes, rebuilt from the blocks the kernel keeps (the stored request record holds the envelope {form, beef: <pointer record>, subject?, vout?} in its place: #146; docs/VM.md "The door")
   contentType: text            the media type alone
   session?:    {payload, signature, nonce, yourNonce}   the 104 proof, to keep in what the handler writes (no payload when a filter replaced the body or a header: reconstructible)
   match:       the dispatch row that matched, as the table holds it (`address`, `prefix: true` for a prefix row;

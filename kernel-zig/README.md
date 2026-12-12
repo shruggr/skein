@@ -75,7 +75,11 @@ THE CHAIN is part of the host interface: the kernel asks it through one host fun
 `chain.check` — `{beef}` for a route's `kernel.beef`, `{reject}` for `kernel.reject` — and gets
 `{pass}` or `{refused}`; the chain module runs in the host, as its own wasm, and the host keeps the
 chain's HALF (the records it would write, the versions it read) with the call and adds it to that
-call's write, only that one (a version it read that changed refuses the write). That step states the
+call's write, only that one (a version it read that changed refuses the write). A `kernel.beef`
+row's stored request record keeps the BEEF's envelope where the body was; a check after it and the
+handler are handed the BEEF's exact bytes, rebuilt from the blocks the instance keeps (a block not
+held: the host's fault, nothing written), and kernel.beef's `passed` entry is the chain's pass
+`{txid, version, status}`. That step states the
 FOLLOW FACT `kernel/chain/tx/<txid hex>` `{txid, version, status}` when the instance does not follow
 the transaction yet. The host's chain status service hands each follower the chain's status as the
 arrival `{answer: {from: "chain", name, body}}`: the kernel verifies its proof itself
